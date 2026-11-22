@@ -405,7 +405,13 @@ impl Parser<'_> {
         level: LevelNumber,
         start_span: SourceSpan,
     ) -> Result<DataEntry> {
-        let name = if self.consume_word("FILLER") {
+        let is_unnamed_88_val = level == LevelNumber::Condition88
+            && matches!(self.current_word(), Some("VALID" | "INVALID"))
+            && matches!(
+                self.peek_word_str_at(1),
+                Some("VALUE" | "VALUES" | "IS" | "ARE")
+            );
+        let name = if self.consume_word("FILLER") || is_unnamed_88_val {
             DataEntryName::Filler
         } else if !self.at_period() && !is_data_clause_starter(self.current_word()) {
             if let Some((sym, _, _)) = self.eat_word() {
@@ -593,6 +599,7 @@ impl Parser<'_> {
             entry.flags.type_role = TypeRole::SameAs(self.parse_simple_qualified_syms());
         } else if let Some(sn_role) = self.try_parse_special_names_data_role() {
             entry.flags.special_names_role = Some(sn_role);
+        } else if self.try_parse_data_validation_clause(entry)? {
         } else {
             if entry.picture.is_none()
                 && entry.usage.is_none()
@@ -864,27 +871,27 @@ impl Parser<'_> {
     /// Parses an `ALL <literal | figurative>` atom assuming `self.at_word("ALL")` is true.
     pub(crate) fn parse_all_figurative_atom(&mut self) -> ValueAtom {
         self.advance();
-        let bytes = match &self.peek().kind {
+        match &self.peek().kind {
             TokenKind::StringLit { bytes, .. } => {
                 let b = bytes.clone();
                 self.advance();
-                b
+                ValueAtom::Figurative(FigurativeValue::All(b))
             }
             TokenKind::Word { sym, .. } => {
-                let b = match self.sym_str(*sym) {
-                    "ZERO" | "ZEROS" | "ZEROES" => vec![b'0'],
-                    "SPACE" | "SPACES" => vec![b' '],
-                    "QUOTE" | "QUOTES" => vec![b'"'],
-                    "HIGH-VALUE" | "HIGH-VALUES" => vec![0xFF],
-                    "LOW-VALUE" | "LOW-VALUES" => vec![0x00],
-                    _ => Vec::new(),
+                let fig_opt = match self.sym_str(*sym) {
+                    "ZERO" | "ZEROS" | "ZEROES" => Some(FigurativeValue::Zero),
+                    "SPACE" | "SPACES" => Some(FigurativeValue::Space),
+                    "QUOTE" | "QUOTES" => Some(FigurativeValue::Quote),
+                    "HIGH-VALUE" | "HIGH-VALUES" => Some(FigurativeValue::HighValue),
+                    "LOW-VALUE" | "LOW-VALUES" => Some(FigurativeValue::LowValue),
+                    "NULL" | "NULLS" => Some(FigurativeValue::Null),
+                    _ => None,
                 };
                 self.advance();
-                b
+                ValueAtom::Figurative(fig_opt.unwrap_or_else(|| FigurativeValue::All(Vec::new())))
             }
-            _ => Vec::new(),
-        };
-        ValueAtom::Figurative(FigurativeValue::All(bytes))
+            _ => ValueAtom::Figurative(FigurativeValue::All(Vec::new())),
+        }
     }
 
     /// Parses a single literal, figurative constant, or constant identifier [`ValueAtom`].
@@ -1233,6 +1240,150 @@ fn is_non_value_clause_starter(w: Option<&str>) -> bool {
                     | "SAME"
                     | "CONSTANT"
                     | "SPECIAL-NAMES"
+                    | "VALIDATE-STATUS"
+                    | "DESTINATION"
             )
         )
+}
+
+impl Parser<'_> {
+    /// Parses ISO Data Division `VALIDATE` clauses (`DESTINATION`, `DEFAULT`, `PRESENT WHEN`,
+    /// `VALID`, `INVALID [WHEN]`, and `VALIDATE-STATUS`) onto `entry.flags.validation`.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Mutable [`DataEntry`] being populated.
+    fn try_parse_data_validation_clause(&mut self, entry: &mut DataEntry) -> Result<bool> {
+        use crate::ast::data_div::{DataValidationSpec, Validate88Role, ValidateDefaultSpec};
+
+        if self.consume_word("DESTINATION") {
+            let _ = self.consume_word("IS");
+            let v = entry
+                .flags
+                .validation
+                .get_or_insert_with(|| Box::new(DataValidationSpec::default()));
+            while !self.at_end_or_period()
+                && !is_data_clause_starter(self.current_word())
+                && !matches!(
+                    self.current_word(),
+                    Some("DEFAULT" | "PRESENT" | "INVALID" | "VALID")
+                )
+            {
+                let path = self.parse_simple_qualified_syms();
+                if path.is_empty() {
+                    break;
+                }
+                v.destinations.push(path);
+            }
+            return Ok(true);
+        }
+        if self.consume_word("DEFAULT") {
+            let _ = self.consume_word("IS");
+            let spec = if self.consume_word("NONE") {
+                ValidateDefaultSpec::NoneSpec
+            } else if let Some(atom) = self.parse_value_atom()? {
+                ValidateDefaultSpec::Atom(atom)
+            } else {
+                ValidateDefaultSpec::NoneSpec
+            };
+            entry
+                .flags
+                .validation
+                .get_or_insert_with(|| Box::new(DataValidationSpec::default()))
+                .default_value = Some(spec);
+            return Ok(true);
+        }
+        if self.consume_word("PRESENT") {
+            let _ = self.consume_word("WHEN");
+            let cond = self.parse_condition()?;
+            entry
+                .flags
+                .validation
+                .get_or_insert_with(|| Box::new(DataValidationSpec::default()))
+                .present_when = Some(Box::new(cond));
+            return Ok(true);
+        }
+        if self.consume_word("VALID") {
+            entry
+                .flags
+                .validation
+                .get_or_insert_with(|| Box::new(DataValidationSpec::default()))
+                .cond88_role = Some(Validate88Role::Valid);
+            return Ok(true);
+        }
+        if self.consume_word("INVALID") {
+            if entry.level == LevelNumber::Condition88 && !self.at_word("WHEN") {
+                entry
+                    .flags
+                    .validation
+                    .get_or_insert_with(|| Box::new(DataValidationSpec::default()))
+                    .cond88_role = Some(Validate88Role::Invalid);
+            } else {
+                let _ = self.consume_word("WHEN");
+                let cond = self.parse_condition()?;
+                entry
+                    .flags
+                    .validation
+                    .get_or_insert_with(|| Box::new(DataValidationSpec::default()))
+                    .invalid_when = Some(Box::new(cond));
+            }
+            return Ok(true);
+        }
+        if self.consume_word("VALIDATE-STATUS") {
+            let clause = self.parse_validate_status_clause()?;
+            entry
+                .flags
+                .validation
+                .get_or_insert_with(|| Box::new(DataValidationSpec::default()))
+                .status_clauses
+                .push(clause);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Parses the body of a `VALIDATE-STATUS [IS] ...` clause after `VALIDATE-STATUS` has been consumed.
+    fn parse_validate_status_clause(
+        &mut self,
+    ) -> Result<crate::ast::data_div::ValidateStatusClause> {
+        use crate::ast::data_div::{ValidateStageFilter, ValidateStatusClause};
+
+        let _ = self.consume_word("IS");
+        let saved = self.pos;
+        let atom_opt = self.parse_value_atom()?;
+        if let Some(err_val) = atom_opt
+            && self.consume_word("WHEN")
+        {
+            let _ = self.consume_word("ERROR");
+            let stage = if self.consume_word("ON") {
+                if self.consume_word("FORMAT") {
+                    ValidateStageFilter::Format
+                } else if self.consume_word("CONTENT") {
+                    ValidateStageFilter::Content
+                } else if self.consume_word("RELATION") {
+                    ValidateStageFilter::Relation
+                } else {
+                    let _ = self.consume_word("ALL");
+                    ValidateStageFilter::All
+                }
+            } else {
+                ValidateStageFilter::All
+            };
+            let _ = self.consume_any_word(&["TO", "INTO"]);
+            let target = self.parse_simple_qualified_syms();
+            Ok(ValidateStatusClause {
+                target,
+                error_value: Some(err_val),
+                stage,
+            })
+        } else {
+            self.pos = saved;
+            let target = self.parse_simple_qualified_syms();
+            Ok(ValidateStatusClause {
+                target,
+                error_value: None,
+                stage: ValidateStageFilter::All,
+            })
+        }
+    }
 }

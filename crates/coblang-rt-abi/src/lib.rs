@@ -40,11 +40,11 @@ use std::sync::{Mutex, OnceLock};
 
 pub use cob_builtins_abi::{
     C_CALLEDBY, C_COPY, C_DELETE, C_FILEINFO, C_GETPID, C_JUSTIFY, C_MAKEDIR, C_NARG, C_PARAMSIZE,
-    C_PRINTABLE, C_SLEEP, C_TOLOWER, C_TOUPPER, CBL_AND, CBL_CHANGE_DIR, CBL_CHECK_FILE_EXIST,
-    CBL_CLOSE_FILE, CBL_COPY_FILE, CBL_CREATE_DIR, CBL_CREATE_FILE, CBL_DELETE_DIR,
-    CBL_DELETE_FILE, CBL_EQ, CBL_FLUSH_FILE, CBL_GET_CURRENT_DIR, CBL_IMP, CBL_NIMP, CBL_NOR,
-    CBL_NOT, CBL_OC_NANOSLEEP, CBL_OPEN_FILE, CBL_OR, CBL_READ_FILE, CBL_RENAME_FILE, CBL_TOLOWER,
-    CBL_TOUPPER, CBL_WRITE_FILE, CBL_XOR, SYSTEM,
+    C_PRINTABLE, C_SLEEP, C_TOLOWER, C_TOUPPER, CBL_ALLOC_MEM, CBL_AND, CBL_CHANGE_DIR,
+    CBL_CHECK_FILE_EXIST, CBL_CLOSE_FILE, CBL_COPY_FILE, CBL_CREATE_DIR, CBL_CREATE_FILE,
+    CBL_DELETE_DIR, CBL_DELETE_FILE, CBL_EQ, CBL_FLUSH_FILE, CBL_FREE_MEM, CBL_GET_CURRENT_DIR,
+    CBL_IMP, CBL_NIMP, CBL_NOR, CBL_NOT, CBL_OC_NANOSLEEP, CBL_OPEN_FILE, CBL_OR, CBL_READ_FILE,
+    CBL_RENAME_FILE, CBL_TOLOWER, CBL_TOUPPER, CBL_WRITE_FILE, CBL_XOR, SYSTEM,
 };
 pub use cob_field_decimal_abi::{
     cob_add_int, cob_cmp, cob_cmp_int, cob_cmp_uint, cob_decimal_add, cob_decimal_clear,
@@ -105,6 +105,7 @@ pub use field_abi::{
     coblang_rt_set_switch, coblang_rt_sort_table, flush_staged_display_to, read_raw_slice,
     write_raw_slice,
 };
+pub use fileio_abi::{CBL_OC_COMMIT, CBL_OC_ROLLBACK};
 pub use m10_abi::{
     coblang_rt_accept, coblang_rt_disp_flush_env, coblang_rt_insp_begin, coblang_rt_insp_clear_win,
     coblang_rt_insp_convert, coblang_rt_insp_exec, coblang_rt_insp_get_delta,

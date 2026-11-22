@@ -309,6 +309,24 @@ impl Parser<'_> {
         } else {
             if self.dialect.relaxed_syntax == RelaxedSyntaxMode::Strict {
                 self.emit_syntax_error(self.current_span(), "missing `PROGRAM-ID.` paragraph");
+                if had_ident_header {
+                    while !self.at_eof()
+                        && !matches!(
+                            self.current_word(),
+                            Some(
+                                "OPTIONS"
+                                    | "ENVIRONMENT"
+                                    | "DATA"
+                                    | "PROCEDURE"
+                                    | "IDENTIFICATION"
+                                    | "ID"
+                                    | "END"
+                            )
+                        )
+                    {
+                        self.advance();
+                    }
+                }
             }
             let anon = self.interner.intern("__ANONYMOUS_PROGRAM")?;
             ProgramIdClause {

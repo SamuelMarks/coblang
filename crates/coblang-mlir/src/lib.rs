@@ -34,6 +34,8 @@ pub mod lower_to_llvm;
 pub mod ops;
 /// Fast-path classifier for fixed-length alphanumeric `MOVE`s and inline `i64`/`i128` `BINARY` arithmetic.
 pub mod opt_fastpath;
+/// Milestone M21 domain-specific `cobol.*` MLIR optimization passes (`promote_perform`, `const_fold_move`, `fuse_decimal`).
+pub mod passes;
 /// Compile-time Working-Storage layout grouping, initial `VALUE` byte encoding, and `INITIALIZE` plan builders.
 pub mod storage_init;
 /// Custom `cobol.*` dialect verifier and `VerifiedCobolMlirModule` typestate wrapper.
@@ -42,4 +44,5 @@ pub mod verifier;
 pub use context::CobolMlirContext;
 pub use lower_from_hir::lower_hir_to_cobol_mlir;
 pub use lower_to_llvm::{LoweredLlvmMlirModule, MainEntryMode, lower_cobol_to_llvm_mlir};
+pub use passes::run_cobol_opt_passes;
 pub use verifier::{VerifiedCobolMlirModule, verify_cobol_module};

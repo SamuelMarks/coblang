@@ -31,10 +31,8 @@ fn sema_check(src: &str, dialect: Dialect) -> Result<(Result<ResolvedHirModule>,
     Ok((res, sink))
 }
 
-/// Verifies positive resolution of all File I/O, ISAM, `LINAGE`, `SAME RECORD AREA`, `GLOBAL`/`EXTERNAL`, and `SORT`/`MERGE` clauses.
-#[test]
-fn m14_m16_positive_clauses_and_global_inheritance() -> Result<()> {
-    let src = "
+/// Positive multi-connector COBOL fixture exercising `SEQUENTIAL`, `LINE SEQUENTIAL`, `RELATIVE`, `INDEXED`, `SORT`, and `MERGE`.
+const M14_POS_SRC: &str = "
 IDENTIFICATION DIVISION.
 PROGRAM-ID. M14-MAIN.
 ENVIRONMENT DIVISION.
@@ -184,7 +182,11 @@ PROCEDURE DIVISION.
 END PROGRAM M14-CHILD.
 END PROGRAM M14-MAIN.
 ";
-    let (res, sink) = sema_check(src, Dialect::Default)?;
+
+/// Verifies positive resolution of all File I/O, ISAM, `LINAGE`, `SAME RECORD AREA`, `GLOBAL`/`EXTERNAL`, and `SORT`/`MERGE` clauses.
+#[test]
+fn m14_m16_positive_clauses_and_global_inheritance() -> Result<()> {
+    let (res, sink) = sema_check(M14_POS_SRC, Dialect::Default)?;
     assert!(
         !sink.has_errors(),
         "unexpected diagnostics: {:?}",

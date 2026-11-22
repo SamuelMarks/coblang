@@ -241,10 +241,12 @@ fn linker_executable_shared_module_and_error_paths() -> Result<()> {
         dir.join("rel_out.bin")
     );
 
-    // Runtime locator failure vs override hit vs current_exe hit.
+    // Runtime locator failure vs directory-named-like-lib vs override hit vs current_exe hit.
     assert!(!has_runtime_lib(&dir));
+    let dir_named_lib = dir.join("not_a_file");
+    fs::create_dir_all(dir_named_lib.join("libcoblang_rt.a"))?;
     assert!(matches!(
-        locate_runtime_lib_dir(Some(&dir), None, &[]),
+        locate_runtime_lib_dir(Some(&dir_named_lib), None, &[]),
         Err(CoblangError::LinkerInvocation { .. })
     ));
 
@@ -354,6 +356,306 @@ STOP RUN.
             exit_code: Some(_),
             ..
         })
+    ));
+    Ok(())
+}
+
+/// Lowers free-form COBOL `src` into `(SourceMap, SymbolInterner, ResolvedHirModule)`.
+///
+/// # Arguments
+///
+/// * `src` - Free-form COBOL source text.
+fn lower_cobol_hir(
+    src: &str,
+) -> Result<(SourceMap, SymbolInterner, coblang_hir::ResolvedHirModule)> {
+    let dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    let mut sm = SourceMap::new();
+    let mut interner = SymbolInterner::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 64);
+    let resolver = InMemoryCopybookResolver::new();
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &dcfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let pp = preprocess_source_file(
+        "dwarf_test.cob",
+        std::path::Path::new("."),
+        src,
+        &pp_cfg,
+        &mut sm,
+        &mut sink,
+    )?;
+    let group = parse_preprocessed_unit(&pp, &dcfg, &mut interner, &mut sink)?;
+    let hir = lower_compilation_group(&group, &dcfg, &mut interner, &mut sink)?;
+    Ok((sm, interner, hir))
+}
+
+/// Multi-unit COBOL source exercising UDFs, OO classes, nested programs, and all storage sections for DWARF tests.
+const RICH_DWARF_COBOL: &str = "
+IDENTIFICATION DIVISION.
+FUNCTION-ID. DBL-FN.
+DATA DIVISION.
+LINKAGE SECTION.
+01 LK-IN PIC 9(4) COMP-5.
+01 LK-OUT PIC 9(4) COMP-5.
+PROCEDURE DIVISION USING LK-IN RETURNING LK-OUT.
+    MOVE LK-IN TO LK-OUT.
+    GOBACK.
+END FUNCTION DBL-FN.
+
+IDENTIFICATION DIVISION.
+CLASS-ID. DEMO-CLS.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+REPOSITORY.
+OBJECT.
+PROCEDURE DIVISION.
+METHOD-ID. PING-M.
+PROCEDURE DIVISION.
+    EXIT METHOD.
+END METHOD PING-M.
+END OBJECT.
+END CLASS DEMO-CLS.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. MAIN-DBG.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-GRP.
+   05 WS-ALPHA PIC X(6) VALUE 'HELLO '.
+   05 FILLER PIC X(2) VALUE '!!'.
+   05 WS-DEC PIC S9(5)V99 COMP-3 VALUE -12.34.
+01 WS-UBIN PIC 9(4) COMP-5 VALUE 9.
+01 WS-FLT COMP-2 VALUE 1.5.
+01 WS-PTR USAGE POINTER.
+01 WS-IDX USAGE INDEX.
+LOCAL-STORAGE SECTION.
+01 LS-GRP.
+   05 LS-A PIC S9(4) COMP-5 VALUE -3.
+   05 LS-B PIC X(4) VALUE 'ABCD'.
+LINKAGE SECTION.
+01 LK-BUF PIC X(4).
+PROCEDURE DIVISION.
+P-START.
+    PERFORM P-WORK.
+    STOP RUN.
+P-WORK.
+    DISPLAY WS-ALPHA.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. MAIN-DBG.
+PROCEDURE DIVISION.
+    EXIT PROGRAM.
+END PROGRAM MAIN-DBG.
+END PROGRAM MAIN-DBG.
+";
+
+/// Appends duplicate/missing/declaration symbol entries to `cu_spec` to exercise all FFI guard branches.
+///
+/// # Arguments
+///
+/// * `cu_spec` - Mutable [`coblang_codegen::DwarfCompileUnitSpec`].
+fn augment_spec_with_guard_entries(cu_spec: &mut coblang_codegen::DwarfCompileUnitSpec) {
+    use coblang_codegen::debug_info::{
+        DwarfDataTypeKind, DwarfGlobalVarSpec, DwarfLocalVarSpec, DwarfSubprogramSpec,
+    };
+    if let Some(first_g) = cu_spec.global_variables.first().cloned() {
+        cu_spec.global_variables.push(DwarfGlobalVarSpec {
+            name: String::from("DUP-ROOT"),
+            byte_offset: 0,
+            ..first_g
+        });
+    }
+    cu_spec.global_variables.push(DwarfGlobalVarSpec {
+        name: String::from("MISSING-GLOB"),
+        global_symbol: String::from("__definitely_missing_global"),
+        line: 1,
+        byte_offset: 0,
+        byte_size: 4,
+        type_kind: DwarfDataTypeKind::UnsignedInteger,
+    });
+    for (nm, lnk) in [
+        ("MISSING-FN", "__definitely_missing_fn"),
+        ("EXT-DECL-FN", "coblang_rt_init"),
+    ] {
+        cu_spec.subprograms.push(DwarfSubprogramSpec {
+            name: String::from(nm),
+            linkage_name: String::from(lnk),
+            line: 1,
+            is_local_to_unit: false,
+            local_variables: Vec::new(),
+        });
+    }
+    if let Some(first_sp) = cu_spec.subprograms.first_mut() {
+        first_sp.local_variables.push(DwarfLocalVarSpec {
+            name: String::from("MISSING-BACKING-LOCAL"),
+            storage_symbol: String::from("__definitely_missing_local_backing"),
+            line: 1,
+            byte_offset: 0,
+            byte_size: 4,
+            type_kind: DwarfDataTypeKind::SignedInteger,
+        });
+    }
+}
+
+/// Exhaustively verifies DWARF debug info spec synthesis and LLVM IR/object emission across
+/// programs, UDFs, OO classes, nested units, and all COBOL data categories.
+#[test]
+fn dwarf_debug_info_emission_and_hir_type_coverage() -> Result<()> {
+    use coblang_codegen::debug_info::{
+        DwarfDataTypeKind, build_dwarf_compile_unit_spec, classify_hir_dwarf_type,
+        emit_dwarf_debug_info,
+    };
+    use coblang_common::{ByteLength, ByteOffset, DataItemId, SymbolId};
+    use coblang_hir::HirType;
+
+    let (sm, mut interner, mut resolved) = lower_cobol_hir(RICH_DWARF_COBOL)?;
+    let filler_sym = interner.intern("FILLER")?;
+    if let Some(first_prog) = resolved.0.programs.first_mut() {
+        let synthetic_span = coblang_common::SourceSpan::new(
+            coblang_common::FileId::new(999),
+            ByteOffset::ZERO,
+            ByteLength::new(1),
+            coblang_common::ExpansionId::ROOT,
+        );
+        first_prog.span = synthetic_span;
+        if let Some(base_item) = first_prog.data_items.first().cloned() {
+            for (id_raw, sym_opt, ty) in [
+                (9999, Some(SymbolId::new(99999)), HirType::Index),
+                (9998, Some(filler_sym), HirType::Pointer),
+                (9997, Some(first_prog.name), HirType::ProgramPointer),
+            ] {
+                let mut clone_it = base_item.clone();
+                clone_it.id = DataItemId::new(id_raw);
+                clone_it.name = sym_opt;
+                clone_it.ty = ty;
+                clone_it.span = synthetic_span;
+                first_prog.data_items.push(clone_it);
+            }
+        }
+    }
+    assert_eq!(
+        classify_hir_dwarf_type(&HirType::ObjectRef { class_sym: None }),
+        DwarfDataTypeKind::Pointer
+    );
+
+    let mut cu_spec = build_dwarf_compile_unit_spec(
+        &resolved.0,
+        &sm,
+        &interner,
+        std::path::Path::new(""),
+        OptimizationLevel::O0,
+    );
+    assert_eq!(cu_spec.source_filename, "stdin.cob");
+    augment_spec_with_guard_entries(&mut cu_spec);
+
+    let (sm_clean, int_clean, clean_hir) = lower_cobol_hir(RICH_DWARF_COBOL)?;
+    let mlir_ctx = CobolMlirContext::new();
+    let verified = lower_hir_to_cobol_mlir(&mlir_ctx, &clean_hir, &sm_clean, &int_clean)?;
+    let lowered = lower_cobol_to_llvm_mlir(
+        &mlir_ctx,
+        &verified,
+        OptimizationLevel::O1,
+        MainEntryMode::EmitMain,
+    )?;
+    let llvm_mod = translate_to_llvm_module(&lowered)?;
+    emit_dwarf_debug_info(&llvm_mod, &cu_spec)?;
+    emit_dwarf_debug_info(&llvm_mod, &cu_spec)?;
+
+    let ir_txt = emit_llvm_ir_text(&llvm_mod);
+    assert!(ir_txt.contains("!DICompileUnit("));
+    assert!(ir_txt.contains("!DISubprogram("));
+    assert!(ir_txt.contains("!DILocalVariable("));
+    assert!(ir_txt.contains("!DIGlobalVariableExpression("));
+    let obj = emit_target_object(
+        &llvm_mod,
+        &host_default_target_triple(),
+        OptimizationLevel::O1,
+    )?;
+    assert_ne!(obj.as_bytes().len(), 0);
+    Ok(())
+}
+
+/// Verifies DWARF module-flag bootstrap, external global declaration handling, `USAGE BIT` fallback,
+/// and `LLVMVerifyModule` error propagation.
+#[test]
+fn dwarf_debug_info_synthetic_module_and_verifier_guards() -> Result<()> {
+    use coblang_codegen::debug_info::{
+        DwarfDataTypeKind, DwarfGlobalVarSpec, build_dwarf_compile_unit_spec,
+        emit_dwarf_debug_info, new_synthetic_dwarf_test_module,
+    };
+
+    let (df_sm, df_int, df_hir) = lower_cobol_hir(
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. DFP.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 WS-DF USAGE FLOAT-DECIMAL-16.\nPROCEDURE DIVISION.\nSTOP RUN.\n",
+    )?;
+    assert_eq!(df_hir.0.programs.len(), 1);
+    let df_spec = build_dwarf_compile_unit_spec(
+        &df_hir.0,
+        &df_sm,
+        &df_int,
+        std::path::Path::new("df.cob"),
+        OptimizationLevel::O0,
+    );
+    assert_eq!(df_spec.subprograms.len(), 1);
+
+    let (sm_bit, mut int_bit, bit_hir) = lower_cobol_hir(
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. BITP.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 B PIC 1 USAGE BIT.\nPROCEDURE DIVISION.\nSTOP RUN.\n",
+    )?;
+    let bad_float_sym = int_bit.intern("NOT_A_VALID_FLOAT")?;
+    let mut bad_val_hir = bit_hir.0.clone();
+    if let Some(p0) = bad_val_hir.programs.first_mut()
+        && let Some(it0) = p0
+            .data_items
+            .iter_mut()
+            .find(|it| matches!(it.ty, coblang_hir::HirType::Bit { .. }))
+    {
+        it0.initial_value = Some(coblang_hir::HirConstValue::Float(bad_float_sym));
+    }
+    let bad_val_spec = build_dwarf_compile_unit_spec(
+        &bad_val_hir,
+        &sm_bit,
+        &int_bit,
+        std::path::Path::new("/tmp/bad_val.cob"),
+        OptimizationLevel::O0,
+    );
+    assert_eq!(bad_val_spec.global_variables.len(), 0);
+
+    let mut synth_spec = build_dwarf_compile_unit_spec(
+        &bit_hir.0,
+        &sm_bit,
+        &int_bit,
+        std::path::Path::new("/tmp/bit.cob"),
+        OptimizationLevel::O2,
+    );
+    assert!(synth_spec.is_optimized);
+    synth_spec.global_variables.push(DwarfGlobalVarSpec {
+        name: String::from("EXT-GLOB"),
+        global_symbol: String::from("__ext_decl_global"),
+        line: 1,
+        byte_offset: 0,
+        byte_size: 4,
+        type_kind: DwarfDataTypeKind::SignedInteger,
+    });
+    synth_spec
+        .subprograms
+        .push(coblang_codegen::DwarfSubprogramSpec {
+            name: String::from("EXT-FN"),
+            linkage_name: String::from("__ext_decl_fn"),
+            line: 1,
+            is_local_to_unit: false,
+            local_variables: Vec::new(),
+        });
+
+    let synth_ok = new_synthetic_dwarf_test_module(false);
+    emit_dwarf_debug_info(&synth_ok, &synth_spec)?;
+
+    let synth_bad = new_synthetic_dwarf_test_module(true);
+    assert!(matches!(
+        emit_dwarf_debug_info(&synth_bad, &synth_spec),
+        Err(CoblangError::CodegenTarget { .. })
     ));
     Ok(())
 }

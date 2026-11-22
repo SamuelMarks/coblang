@@ -222,15 +222,15 @@ pub fn execute_move(
             let dec = extract_decimal_source(src)?;
             encode_decimal_into_numeric_field(&dec, dst_bytes, dst_desc)
         }
-        HirType::Bit { .. }
-        | HirType::Pointer
+        HirType::Bit { bit_len } => move_to_bit(src, dst_bytes, *bit_len, dst_desc),
+        HirType::Pointer
         | HirType::ProgramPointer
         | HirType::ObjectRef { .. }
         | HirType::Group { .. } => move_raw_or_zero(src, dst_bytes),
     }
 }
 
-/// Decodes a numeric COBOL field (`ZonedDecimal`, `PackedDecimal`, `BinaryInt`, `FloatBinary`, `FloatDecimal`, `Index`) into `FixedDecimal`.
+/// Decodes a numeric COBOL field (`ZonedDecimal`, `PackedDecimal`, `BinaryInt`, `FloatBinary`, `FloatDecimal`, `Index`, `Bit`) into `FixedDecimal`.
 ///
 /// # Arguments
 ///
@@ -271,8 +271,9 @@ pub fn decode_numeric_field(bytes: &[u8], desc: &MoveFieldDesc) -> Result<FixedD
             let layout = build_binary_layout(*byte_width, *digits, *scale, *sign, *endian, *trunc);
             decode_binary(bytes, layout)
         }
-        HirType::FloatBinary { .. } | HirType::FloatDecimal { .. } => {
-            decode_float_field(bytes, &desc.ty)
+        HirType::FloatBinary { width } => decode_float_field(bytes, FloatFieldKind::Binary(*width)),
+        HirType::FloatDecimal { width } => {
+            decode_float_field(bytes, FloatFieldKind::Decimal(*width))
         }
         HirType::Index => {
             let layout = BinaryLayout {
@@ -281,6 +282,17 @@ pub fn decode_numeric_field(bytes: &[u8], desc: &MoveFieldDesc) -> Result<FixedD
                 scale: ScaleFactor::ZERO,
                 sign: BinarySignMode::Signed,
                 byte_order: BinaryByteOrder::NativeEndian,
+                trunc: BinaryTruncMode::FullBinaryRange,
+            };
+            decode_binary(bytes, layout)
+        }
+        HirType::Bit { .. } => {
+            let layout = BinaryLayout {
+                byte_width: u8::try_from(bytes.len().clamp(1, 16)).unwrap_or(1),
+                digits: DigitCount::ONE,
+                scale: ScaleFactor::ZERO,
+                sign: BinarySignMode::Unsigned,
+                byte_order: BinaryByteOrder::BigEndian,
                 trunc: BinaryTruncMode::FullBinaryRange,
             };
             decode_binary(bytes, layout)
@@ -315,35 +327,38 @@ pub fn decode_numeric_field(bytes: &[u8], desc: &MoveFieldDesc) -> Result<FixedD
     }
 }
 
+/// Strongly-typed floating-point width selector for [`decode_float_field`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloatFieldKind {
+    /// IEEE-754 binary floating-point (`COMP-1`, `COMP-2`, `FLOAT-EXTENDED`).
+    Binary(FloatBinaryWidth),
+    /// IEEE-754 decimal floating-point (`FLOAT-DECIMAL-16`, `FLOAT-DECIMAL-34`).
+    Decimal(FloatDecimalWidth),
+}
+
 /// Decodes a `FloatBinary` or `FloatDecimal` field into a [`FixedDecimal`].
 ///
 /// # Arguments
 ///
 /// * `bytes` - Raw IEEE-754 storage bytes.
-/// * `ty` - Floating-point [`HirType`].
-fn decode_float_field(bytes: &[u8], ty: &HirType) -> Result<FixedDecimal> {
-    match ty {
-        HirType::FloatBinary {
-            width: FloatBinaryWidth::Bits32,
-        } => {
+/// * `kind` - Floating-point width variant.
+fn decode_float_field(bytes: &[u8], kind: FloatFieldKind) -> Result<FixedDecimal> {
+    match kind {
+        FloatFieldKind::Binary(FloatBinaryWidth::Bits32) => {
             let arr: [u8; 4] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
                 operation: "decode_numeric_field(COMP-1)",
                 message: format!("expected 4 bytes, found {}", bytes.len()),
             })?;
             Ok(decode_comp1_ne(arr, 18, RoundingMode::NearestEven)?.0)
         }
-        HirType::FloatBinary {
-            width: FloatBinaryWidth::Bits64,
-        } => {
+        FloatFieldKind::Binary(FloatBinaryWidth::Bits64) => {
             let arr: [u8; 8] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
                 operation: "decode_numeric_field(COMP-2)",
                 message: format!("expected 8 bytes, found {}", bytes.len()),
             })?;
             Ok(decode_comp2_ne(arr, 18, RoundingMode::NearestEven)?.0)
         }
-        HirType::FloatBinary {
-            width: FloatBinaryWidth::Bits128,
-        } => {
+        FloatFieldKind::Binary(FloatBinaryWidth::Bits128) => {
             let arr: [u8; 16] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
                 operation: "decode_numeric_field(FLOAT-EXTENDED)",
                 message: format!("expected 16 bytes, found {}", bytes.len()),
@@ -351,26 +366,68 @@ fn decode_float_field(bytes: &[u8], ty: &HirType) -> Result<FixedDecimal> {
             let f = FloatBinary128::from_ne_bytes(arr).to_f64()?;
             Ok(FixedDecimal::from_f64(f, 18, RoundingMode::NearestEven)?.0)
         }
-        HirType::FloatDecimal {
-            width: FloatDecimalWidth::Decimal64,
-        } => {
+        FloatFieldKind::Decimal(FloatDecimalWidth::Decimal64) => {
             let arr: [u8; 8] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
                 operation: "decode_numeric_field(FLOAT-DECIMAL-16)",
                 message: format!("expected 8 bytes, found {}", bytes.len()),
             })?;
             Decimal64Bid::from_ne_bytes(arr).to_fixed_decimal()
         }
-        HirType::FloatDecimal {
-            width: FloatDecimalWidth::Decimal128,
-        } => {
+        FloatFieldKind::Decimal(FloatDecimalWidth::Decimal128) => {
             let arr: [u8; 16] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
                 operation: "decode_numeric_field(FLOAT-DECIMAL-34)",
                 message: format!("expected 16 bytes, found {}", bytes.len()),
             })?;
             Decimal128Bid::from_ne_bytes(arr).to_fixed_decimal()
         }
-        _ => unreachable!(),
     }
+}
+
+/// Formats a `ZonedDecimal` field into display output bytes for `DISPLAY`.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw storage bytes of the field.
+/// * `desc` - [`MoveFieldDesc`] of the field.
+/// * `digits` - Total `PICTURE` digit count.
+/// * `scale` - Decimal scale factor.
+/// * `sign` - [`NumericSignSpec`].
+/// * `blank_zero` - [`BlankZeroSpec`].
+fn format_zoned_for_display(
+    bytes: &[u8],
+    desc: &MoveFieldDesc,
+    digits: DigitCount,
+    scale: ScaleFactor,
+    sign: NumericSignSpec,
+    blank_zero: BlankZeroSpec,
+) -> Result<Vec<u8>> {
+    let sp = desc.overpunch.space_byte();
+    if blank_zero == BlankZeroSpec::BlankWhenZero && bytes.iter().all(|&b| b == sp) {
+        return Ok(vec![b' '; bytes.len()]);
+    }
+    if desc.display_style == HirDisplayStyle::GnuHardwareWidth {
+        return Ok(bytes.to_vec());
+    }
+    let val = decode_numeric_field(bytes, desc)?;
+    if sign == NumericSignSpec::SeparateTrailing {
+        let mut formatted = format_fixed_decimal_cobol_display(
+            &val,
+            digits.get(),
+            scale.get(),
+            false,
+            desc.decimal_char,
+        );
+        formatted.push(if val.is_negative() { b'-' } else { b'+' });
+        return Ok(formatted);
+    }
+    let is_signed = !matches!(sign, NumericSignSpec::Unsigned);
+    Ok(format_fixed_decimal_cobol_display(
+        &val,
+        digits.get(),
+        scale.get(),
+        is_signed,
+        desc.decimal_char,
+    ))
 }
 
 /// Formats a stored COBOL field into display output bytes for `DISPLAY`.
@@ -390,21 +447,7 @@ pub fn format_field_for_display(bytes: &[u8], desc: &MoveFieldDesc) -> Result<Ve
             scale,
             sign,
             blank_zero,
-        } => {
-            let sp = desc.overpunch.space_byte();
-            if *blank_zero == BlankZeroSpec::BlankWhenZero && bytes.iter().all(|&b| b == sp) {
-                return Ok(vec![b' '; bytes.len()]);
-            }
-            let val = decode_numeric_field(bytes, desc)?;
-            let is_signed = !matches!(sign, NumericSignSpec::Unsigned);
-            Ok(format_fixed_decimal_cobol_display(
-                &val,
-                digits.get(),
-                scale.get(),
-                is_signed,
-                desc.decimal_char,
-            ))
-        }
+        } => format_zoned_for_display(bytes, desc, *digits, *scale, *sign, *blank_zero),
         HirType::PackedDecimal {
             digits,
             scale,
@@ -430,9 +473,12 @@ pub fn format_field_for_display(bytes: &[u8], desc: &MoveFieldDesc) -> Result<Ve
         } => {
             let val = decode_numeric_field(bytes, desc)?;
             let (disp_digits, disp_scale) = match (desc.display_style, trunc) {
-                (HirDisplayStyle::IsoPicWidth, _) | (_, TruncationPolicy::TruncateToPic) => {
-                    (digits.get(), scale.get())
-                }
+                (HirDisplayStyle::GnuHardwareWidth, _) => (hw_display_digits(*byte_width), 0),
+                (HirDisplayStyle::IsoPicWidth, _)
+                | (
+                    HirDisplayStyle::GnuPrettyWidth,
+                    TruncationPolicy::TruncateToPic | TruncationPolicy::BinaryNoTrunc,
+                ) => (digits.get(), scale.get()),
                 (HirDisplayStyle::GnuPrettyWidth, TruncationPolicy::FullBinaryRange) => {
                     let has_p_scaling = scale.get() < 0 || scale.get() > i16::from(digits.get());
                     let eff_scale = if has_p_scaling { 0 } else { scale.get() };
@@ -447,11 +493,12 @@ pub fn format_field_for_display(bytes: &[u8], desc: &MoveFieldDesc) -> Result<Ve
                 desc.decimal_char,
             ))
         }
-        HirType::FloatBinary { .. } | HirType::FloatDecimal { .. } => {
+        HirType::FloatBinary { .. } | HirType::FloatDecimal { .. } | HirType::Index => {
             let val = decode_numeric_field(bytes, desc)?;
             Ok(val.to_string().into_bytes())
         }
-        HirType::Pointer | HirType::ProgramPointer => {
+        HirType::Bit { bit_len } => Ok(format_bit_field_display(bytes, *bit_len)),
+        HirType::Pointer | HirType::ProgramPointer | HirType::ObjectRef { .. } => {
             let mut raw = [0_u8; 8];
             for (dst_b, &src_b) in raw.iter_mut().zip(bytes.iter()) {
                 *dst_b = src_b;
@@ -493,7 +540,9 @@ const fn hw_display_digits(byte_width: u8) -> u8 {
         2 => 5,
         3 => 8,
         4 => 10,
-        5..=7 => 18,
+        5 => 13,
+        6 => 15,
+        7 => 17,
         8 => 20,
         _ => 38,
     }
@@ -985,7 +1034,9 @@ pub fn store_decimal_to_field(
     }
     let ((mut enc, status), pad_byte) =
         encode_decimal_payload(dec, dst_bytes.len(), dst_desc, mode, high_order)?;
-    if status.is_error() && high_order == HighOrderPolicy::FlagOverflow {
+    if status.is_error()
+        && (high_order == HighOrderPolicy::FlagOverflow || mode == RoundingMode::Prohibited)
+    {
         return Ok(status);
     }
     if matches!(dst_desc.ty, HirType::NumericEdited { .. })
@@ -1039,15 +1090,23 @@ fn encode_decimal_payload(
             scale,
             sign,
             unsigned_comp6,
-        } => (
-            encode_packed(
-                dec,
-                build_packed_layout(*digits, *scale, *sign, *unsigned_comp6),
-                mode,
-                high_order,
-            ),
-            0,
-        ),
+        } => {
+            let layout = build_packed_layout(*digits, *scale, *sign, *unsigned_comp6);
+            let mut res = encode_packed(dec, layout, mode, high_order);
+            if dst_desc.display_style != HirDisplayStyle::IsoPicWidth
+                && high_order == HighOrderPolicy::ModuloTruncate
+                && layout.kind == PackedKind::Comp3Signed
+                && let Ok((ref mut bytes, _)) = res
+                && decode_packed(bytes, layout).is_ok_and(|d| d.is_zero())
+                && dec
+                    .rescale(scale.get(), mode)
+                    .is_ok_and(|(rescaled, _)| rescaled.is_negative())
+                && let Some(last) = bytes.last_mut()
+            {
+                *last = (*last & 0xF0) | 0x0D;
+            }
+            (res, 0)
+        }
         HirType::BinaryInt {
             byte_width,
             digits,
@@ -1088,6 +1147,10 @@ fn encode_decimal_payload(
             ),
             dst_desc.overpunch.space_byte(),
         ),
+        HirType::Bit { bit_len } => (
+            encode_bit_decimal(dec, dst_len, *bit_len, mode, high_order),
+            0,
+        ),
         _ => (
             encode_binary(
                 dec,
@@ -1106,6 +1169,141 @@ fn encode_decimal_payload(
         ),
     };
     Ok((res?, pad_byte))
+}
+
+/// Encodes `dec` as an unsigned big-endian `bit_len`-bit field (`USAGE BIT`), flagging sub-byte overflow.
+///
+/// # Arguments
+///
+/// * `dec` - Source `FixedDecimal`.
+/// * `dst_len` - Destination storage byte count.
+/// * `bit_len` - Declared bit width (`PIC 1(n)`).
+/// * `mode` - Active [`RoundingMode`].
+/// * `high_order` - High-order overflow policy.
+fn encode_bit_decimal(
+    dec: &FixedDecimal,
+    dst_len: usize,
+    bit_len: u32,
+    mode: RoundingMode,
+    high_order: HighOrderPolicy,
+) -> Result<(Vec<u8>, SizeErrorStatus)> {
+    let (mut enc, mut status) = encode_binary(
+        dec,
+        BinaryLayout {
+            byte_width: u8::try_from(dst_len.clamp(1, 16)).unwrap_or(1),
+            digits: DigitCount::ONE,
+            scale: ScaleFactor::ZERO,
+            sign: BinarySignMode::Unsigned,
+            byte_order: BinaryByteOrder::BigEndian,
+            trunc: BinaryTruncMode::FullBinaryRange,
+        },
+        mode,
+        high_order,
+    )?;
+    let rem = bit_len % 8;
+    if rem != 0 {
+        for first in enc.iter_mut().take(1) {
+            let mask = (1_u8 << rem) - 1;
+            if (*first & !mask) != 0 {
+                status = SizeErrorStatus::Overflowed;
+            }
+            *first &= mask;
+        }
+    }
+    Ok((enc, status))
+}
+
+/// Masks unused high-order padding bits in the leading byte of `bytes` to `0` for `bit_len`.
+///
+/// # Arguments
+///
+/// * `bytes` - Big-endian bit storage buffer.
+/// * `bit_len` - Declared bit width (`PIC 1(n)`).
+fn mask_high_unused_bits(bytes: &mut [u8], bit_len: u32) {
+    let rem = bit_len % 8;
+    if rem != 0
+        && let Some(first) = bytes.first_mut()
+    {
+        *first &= (1_u8 << rem) - 1;
+    }
+}
+
+/// Formats the rightmost `bit_len` bits of `bytes` as `'0'` / `'1'` ASCII characters.
+///
+/// # Arguments
+///
+/// * `bytes` - Big-endian bit storage buffer.
+/// * `bit_len` - Declared bit width (`PIC 1(n)`).
+#[must_use]
+fn format_bit_field_display(bytes: &[u8], bit_len: u32) -> Vec<u8> {
+    let n = bit_len as usize;
+    let total_bits = bytes.len().saturating_mul(8);
+    let pad = total_bits.saturating_sub(n);
+    let mut out = Vec::with_capacity(n);
+    for idx in 0..n {
+        let pos = pad + idx;
+        let byte_val = bytes.get(pos / 8).copied().unwrap_or(0);
+        let shift = 7 - (pos % 8);
+        out.push(b'0' + ((byte_val >> shift) & 1));
+    }
+    out
+}
+
+/// Moves `src` into a `USAGE BIT` (`PIC 1(n)`) destination, right-aligning packed bits and masking high bits.
+///
+/// # Arguments
+///
+/// * `src` - Source operand.
+/// * `dst_bytes` - Mutable destination slice.
+/// * `bit_len` - Declared bit width (`PIC 1(n)`).
+/// * `dst_desc` - Destination field descriptor.
+fn move_to_bit(
+    src: MoveSource<'_>,
+    dst_bytes: &mut [u8],
+    bit_len: u32,
+    dst_desc: &MoveFieldDesc,
+) -> Result<()> {
+    match src {
+        MoveSource::Decimal(dec) => encode_decimal_into_numeric_field(&dec, dst_bytes, dst_desc),
+        MoveSource::Field { bytes, desc } if desc.category() == DataCategory::Numeric => {
+            let dec = decode_numeric_field(bytes, desc)?;
+            encode_decimal_into_numeric_field(&dec, dst_bytes, dst_desc)
+        }
+        MoveSource::Figurative(HirFigurative::HighValue) => {
+            dst_bytes.fill(0xFF);
+            mask_high_unused_bits(dst_bytes, bit_len);
+            Ok(())
+        }
+        MoveSource::Figurative(
+            HirFigurative::Zero
+            | HirFigurative::LowValue
+            | HirFigurative::Null
+            | HirFigurative::Space,
+        ) => {
+            dst_bytes.fill(0);
+            Ok(())
+        }
+        MoveSource::Figurative(other) => {
+            fill_figurative(dst_bytes, &other, 0);
+            mask_high_unused_bits(dst_bytes, bit_len);
+            Ok(())
+        }
+        MoveSource::Field { bytes, .. }
+        | MoveSource::AlphanumericLiteral(bytes)
+        | MoveSource::NationalLiteralUtf16Le(bytes)
+        | MoveSource::Utf8Literal(bytes) => {
+            dst_bytes.fill(0);
+            let copy_len = dst_bytes.len().min(bytes.len());
+            let s_off = bytes.len() - copy_len;
+            let d_off = dst_bytes.len() - copy_len;
+            dst_bytes
+                .get_mut(d_off..)
+                .unwrap_or(&mut [])
+                .copy_from_slice(bytes.get(s_off..).unwrap_or(&[]));
+            mask_high_unused_bits(dst_bytes, bit_len);
+            Ok(())
+        }
+    }
 }
 
 /// Encodes `dec` into a `FloatBinary` (`COMP-1`/`COMP-2`/`FLOAT-EXTENDED`) or `FloatDecimal` (`DECIMAL64`/`DECIMAL128`) field.
@@ -1264,6 +1462,13 @@ pub fn check_field_is_numeric(
             sign,
             unsigned_comp6,
         } => {
+            if *unsigned_comp6 == Comp6Mode::UnsignedComp6
+                && desc.overpunch == OverpunchDialect::MicroFocus
+                && (digits.get() & 1) == 1
+                && (bytes.first().copied().unwrap_or(0) >> 4) != 0
+            {
+                return false;
+            }
             let layout = build_packed_layout(*digits, *scale, *sign, *unsigned_comp6);
             is_valid_packed_bcd(bytes, layout, packed_sign)
         }
@@ -1373,9 +1578,16 @@ fn write_exact_or_prefix(dst: &mut [u8], src: &[u8], pad: u8) {
 #[must_use]
 const fn numeric_pic_digits(ty: &HirType) -> usize {
     match ty {
-        HirType::ZonedDecimal { digits, .. }
-        | HirType::PackedDecimal { digits, .. }
-        | HirType::BinaryInt { digits, .. } => digits.get() as usize,
+        HirType::ZonedDecimal { digits, scale, .. }
+        | HirType::PackedDecimal { digits, scale, .. }
+        | HirType::BinaryInt { digits, scale, .. } => {
+            let d = digits.get() as usize;
+            if scale.get() < 0 {
+                d + scale.get().unsigned_abs() as usize
+            } else {
+                d
+            }
+        }
         _ => 18,
     }
 }
@@ -1477,7 +1689,9 @@ const fn build_binary_layout(
         },
         trunc: match trunc {
             TruncationPolicy::TruncateToPic => BinaryTruncMode::TruncateToPic,
-            TruncationPolicy::FullBinaryRange => BinaryTruncMode::FullBinaryRange,
+            TruncationPolicy::FullBinaryRange | TruncationPolicy::BinaryNoTrunc => {
+                BinaryTruncMode::FullBinaryRange
+            }
         },
     }
 }

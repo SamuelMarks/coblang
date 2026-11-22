@@ -1240,7 +1240,7 @@ fn emit_declarative_invocation<'ctx, 'b, 'e: 'b>(
     let outer_blk = outer_then.append_block(Block::new(&[]));
 
     let u_val = emit_i32(
-        i32::try_from(dref.owner_unit.as_u32()).unwrap_or(0),
+        i32::from_ne_bytes(runtime_unit_key(dref.owner_unit, prog_ctx, state).to_ne_bytes()),
         &outer_blk,
         prog_ctx,
         state,
@@ -1307,6 +1307,30 @@ fn emit_declarative_invocation<'ctx, 'b, 'e: 'b>(
     Ok(())
 }
 
+/// Derives a module-global 32-bit FNV-1a key for `owner_unit` from its canonical mangled symbol.
+///
+/// # Arguments
+///
+/// * `owner_unit` - Defining [`coblang_common::ProgramUnitId`].
+/// * `prog_ctx` - Active program lowering context.
+/// * `state` - Module lowering state.
+fn runtime_unit_key(
+    owner_unit: coblang_common::ProgramUnitId,
+    prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
+    state: &ModuleLowerState<'_, '_>,
+) -> u32 {
+    let sym = state
+        .program_symbols
+        .get(&owner_unit)
+        .map_or(prog_ctx.canon_sym.as_str(), |(c, _)| c.as_str());
+    let mut hash = 0x811C_9DC5_u32;
+    for &b in sym.as_bytes() {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash ^ owner_unit.as_u32()
+}
+
 /// Converts a [`HirFileConnector`] into its serializable [`FileConnectorWireSpec`].
 ///
 /// # Arguments
@@ -1324,7 +1348,7 @@ fn build_connector_wire_spec(
             owner_unit,
             owner_fc,
         } => WireConnectorIdentity::UnitOwned {
-            owner_unit: owner_unit.as_u32(),
+            owner_unit: runtime_unit_key(*owner_unit, prog_ctx, state),
             owner_fc: owner_fc.as_u32(),
         },
         HirConnectorSharing::External { external_name } => {

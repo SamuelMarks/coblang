@@ -548,11 +548,13 @@ pub(crate) fn prepare_inherited_global_context(
             }
             ResolvedSymbol::File(fid) => {
                 let _ = global_files.insert(fid);
-                if let Some(fc) = parent_hir.files.get(fid.as_u32() as usize) {
-                    for did in crate::m14_fileio::collect_connector_referenced_items(fc) {
-                        let _ =
-                            global_roots.insert(primary_root_in_slice(did, &parent_hir.data_items));
-                    }
+                for did in parent_hir
+                    .files
+                    .get(fid.as_u32() as usize)
+                    .into_iter()
+                    .flat_map(crate::m14_fileio::collect_connector_referenced_items)
+                {
+                    let _ = global_roots.insert(primary_root_in_slice(did, &parent_hir.data_items));
                 }
             }
             _ => {}
@@ -680,22 +682,25 @@ fn remap_inherited_files(
     layout: &mut SolvedDataLayout,
 ) -> BTreeMap<coblang_common::FileConnectorId, coblang_common::FileConnectorId> {
     let mut fc_map = BTreeMap::new();
-    for old_fid in global_files {
-        if let Some(fc) = parent_hir.files.get(old_fid.as_u32() as usize) {
-            let new_fid = coblang_common::FileConnectorId::new(
-                u32::try_from(layout.inherited_files.len()).unwrap_or(0),
-            );
-            let mapped_fc = crate::m14_fileio::remap_inherited_file_connector(fc, new_fid, id_map);
-            layout.fd_bindings.push((
-                mapped_fc.name,
-                new_fid,
-                mapped_fc.records.clone(),
-                mapped_fc.max_record_bytes,
-                mapped_fc.span,
-            ));
-            layout.inherited_files.push(mapped_fc);
-            let _ = fc_map.insert(old_fid, new_fid);
-        }
+    for (old_fid, fc) in global_files.into_iter().filter_map(|old_fid| {
+        parent_hir
+            .files
+            .get(old_fid.as_u32() as usize)
+            .map(|fc| (old_fid, fc))
+    }) {
+        let new_fid = coblang_common::FileConnectorId::new(
+            u32::try_from(layout.inherited_files.len()).unwrap_or(0),
+        );
+        let mapped_fc = crate::m14_fileio::remap_inherited_file_connector(fc, new_fid, id_map);
+        layout.fd_bindings.push((
+            mapped_fc.name,
+            new_fid,
+            mapped_fc.records.clone(),
+            mapped_fc.max_record_bytes,
+            mapped_fc.span,
+        ));
+        layout.inherited_files.push(mapped_fc);
+        let _ = fc_map.insert(old_fid, new_fid);
     }
     fc_map
 }

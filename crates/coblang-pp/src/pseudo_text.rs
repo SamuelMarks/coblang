@@ -606,6 +606,20 @@ fn take_replacing_operand(tokens: &[PpToken], pos: usize) -> Option<(Vec<PpToken
             out.push(next.clone());
             out.push(qual.clone());
             cursor += 2;
+        } else if next.kind == PpTokenKind::LParen {
+            let mut depth = 1_usize;
+            out.push(next.clone());
+            cursor += 1;
+            while depth > 0 {
+                let inner = tokens.get(cursor)?;
+                if inner.kind == PpTokenKind::LParen {
+                    depth += 1;
+                } else if inner.kind == PpTokenKind::RParen {
+                    depth -= 1;
+                }
+                out.push(inner.clone());
+                cursor += 1;
+            }
         } else {
             break;
         }

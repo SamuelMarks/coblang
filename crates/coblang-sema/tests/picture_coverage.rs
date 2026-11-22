@@ -899,7 +899,7 @@ fn binary_endianness_and_truncation_modes() {
         ty_nt,
         HirType::BinaryInt {
             endian: BinaryEndianness::Native,
-            trunc: TruncationPolicy::FullBinaryRange,
+            trunc: TruncationPolicy::BinaryNoTrunc,
             ..
         }
     ));
@@ -955,9 +955,26 @@ fn binary_size_policies_across_digit_buckets() {
             assert!(!sink.has_errors());
             assert!(
                 matches!(ty, HirType::BinaryInt { byte_width, .. } if byte_width == expected_bytes),
-                "policy {policy:?} digits {digits}: got {ty:?}"
+                "policy {policy:?} digits={digits} got {ty:?}"
             );
         }
+    }
+    dialect.binary_size = BinarySizePolicy::OneToEight;
+    for (s_pic, exp_b) in [("S9(7)", 4_u8), ("S9(12)", 6_u8)] {
+        let (ty, sink) = compile_elem(
+            &ElementaryClauses {
+                raw_pic: Some((s_pic, span)),
+                entry_span: span,
+                pic_ctx: PictureContext::default(),
+                usage: Some(&UsageKind::Binary),
+                sign_clause: None,
+                justified: JustificationMode::StandardLeft,
+                blank_zero: BlankWhenZeroMode::Normal,
+            },
+            &dialect,
+        );
+        assert!(!sink.has_errors());
+        assert!(matches!(ty, HirType::BinaryInt { byte_width, .. } if byte_width == exp_b));
     }
 }
 

@@ -61,6 +61,12 @@ impl InitCategoryMask {
         (self.0 & Self::from_category(cat).0) != 0
     }
 
+    /// Returns `true` when no categories are enabled (`self == Self::NONE`).
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
     /// Returns the raw 16-bit category bitmask.
     #[must_use]
     pub const fn bits(self) -> u16 {
@@ -297,8 +303,11 @@ pub fn execute_initialize(
             continue;
         }
 
-        // If `REPLACING` was specified and did NOT match `cat` (and `to_value_mask` doesn't match),
-        // ISO COBOL leaves non-matching categories unchanged!
+        // If `TO VALUE` restricted categories (e.g. `NUMERIC TO VALUE`), leave other categories unchanged.
+        if !spec.to_value_mask.is_empty() && !spec.to_value_mask.contains(cat) {
+            continue;
+        }
+
         if spec.to_value_mask.contains(cat)
             && let Some(val_b) = field.value_bytes
         {

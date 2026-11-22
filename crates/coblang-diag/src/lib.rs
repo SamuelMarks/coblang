@@ -17,10 +17,10 @@ pub mod warning;
 
 pub use dialect_conf::{
     AssignClauseDefault, BinaryByteOrder, BinarySizePolicy, BoundCheckToggle,
-    CliIntrinsicImportMode, DefaultColSeqMode, DialectConfig, DisplayFormatMode, DisplaySignMode,
-    DpcInDataMode, FeatureDisposition, InitialBoundsChecks, OdoComplexity, OdoSlidePolicy,
-    PerformReturnStyle, RedefinesChainPolicy, RelaxedSyntaxMode, ScreenConflictPolicy,
-    ScreenSectionRules, StickyLinkageMode, TruncationMode, XmlParseMode,
+    CliIntrinsicImportMode, ConstantFoldingMode, DefaultColSeqMode, DialectConfig,
+    DisplayFormatMode, DisplaySignMode, DpcInDataMode, FeatureDisposition, InitialBoundsChecks,
+    OdoComplexity, OdoSlidePolicy, PerformReturnStyle, RedefinesChainPolicy, RelaxedSyntaxMode,
+    ScreenConflictPolicy, ScreenSectionRules, StickyLinkageMode, TruncationMode, XmlParseMode,
 };
 pub use ebcdic_table::{DEFAULT_EBCDIC_TO_ASCII, EbcdicTranslationTables, InternalCharsetMode};
 pub use emitter::{Diagnostic, DiagnosticCode, DiagnosticNote, DiagnosticSink};

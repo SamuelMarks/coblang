@@ -273,7 +273,7 @@ pub fn try_classify_fast_int_move<'a>(
     }
     let target_scale = scale.get();
     let bound_rule = match trunc {
-        TruncationPolicy::FullBinaryRange => {
+        TruncationPolicy::FullBinaryRange | TruncationPolicy::BinaryNoTrunc => {
             let (min_val, max_val) = hardware_bounds(*byte_width, *sign).unwrap_or((0, 0));
             FastIntBoundRule::FullBinary { min_val, max_val }
         }

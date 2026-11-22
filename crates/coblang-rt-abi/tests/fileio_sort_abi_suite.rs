@@ -97,82 +97,16 @@ fn base_spec(unit: u32, fc: u32, org: HirFileOrganization, path: &str) -> FileCo
     }
 }
 
-/// Exercises `SEQUENTIAL` `LINAGE`, `ADVANCING`, `CLOSE` reel/no-rewind dispositions, and `DECLARATIVES`.
-#[test]
+/// Exercises `LINAGE` `WRITE` `EOP` / page-advance modes and `CLOSE` reel dispositions on an open sequential file.
+///
+/// # Arguments
+///
+/// * `sb` - Encoded [`FileConnectorWireSpec`] byte slice.
 #[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
-fn sequential_linage_and_declaratives_abi() -> Result<()> {
-    let (dir, _guard) = fresh_dir("seq-lin")?;
-    let p_seq = dir.join("seq.dat");
-    let mut spec = base_spec(
-        1,
-        1,
-        HirFileOrganization::Sequential,
-        p_seq.to_str().unwrap_or("seq.dat"),
-    );
-    spec.print_mode = HirPrintAdvancingMode::LineAdvancing;
-    let sb = encode_file_connector_spec(&spec);
-    let mut st = [b'0', b'0'];
-
-    assert_eq!(coblang_rt_decl_enter(1, 10), 1);
-    assert_eq!(coblang_rt_decl_enter(1, 10), 0);
-    assert_eq!(coblang_rt_decl_leave(1, 10), 0);
-    assert_eq!(coblang_rt_decl_enter(1, 10), 1);
-    assert_eq!(coblang_rt_decl_leave(1, 10), 0);
-
+fn exercise_seq_linage_writes_and_close(sb: &[u8]) {
+    let mut st = *b"00";
     // SAFETY: All slice/buffer pointers and lengths passed to `coblang_rt_file_*` are valid in-bounds locals.
     unsafe {
-        let rc_miss = coblang_rt_file_open(
-            sb.as_ptr(),
-            sb.len(),
-            ptr::null(),
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            st.as_mut_ptr(),
-            DECL_MASK_INPUT,
-        );
-        assert_eq!(rc_miss, POST_IO_INVOKE_DECL_INPUT);
-        assert_eq!(&st, b"35");
-
-        let rc_open = coblang_rt_file_open(
-            sb.as_ptr(),
-            sb.len(),
-            ptr::null(),
-            0,
-            1,
-            0,
-            4,
-            3,
-            1,
-            1,
-            st.as_mut_ptr(),
-            DECL_MASK_FILE,
-        );
-        assert_eq!(rc_open, POST_IO_CONTINUE);
-        assert_eq!(&st, b"00");
-        assert_eq!(coblang_rt_file_last_linage_counter(), 1);
-
-        let rc_dup = coblang_rt_file_open(
-            sb.as_ptr(),
-            sb.len(),
-            ptr::null(),
-            0,
-            1,
-            0,
-            0,
-            0,
-            0,
-            0,
-            st.as_mut_ptr(),
-            DECL_MASK_OUTPUT,
-        );
-        assert_eq!(rc_dup, POST_IO_INVOKE_DECL_OUTPUT);
-        assert_eq!(&st, b"41");
-
         let _ = coblang_rt_file_set_linage(sb.as_ptr(), sb.len(), 4, 3, 1, 1);
         let _ = coblang_rt_file_set_linage(sb.as_ptr(), sb.len(), 0, 0, 0, 0);
         let eop_flags = INLINE_FLAG_HAS_ON | INLINE_FLAG_HAS_NOT_ON;
@@ -234,8 +168,174 @@ fn sequential_linage_and_declaratives_abi() -> Result<()> {
         );
         assert_eq!(&st, b"07");
     }
+}
+
+/// Exercises `SEQUENTIAL` `LINAGE`, `ADVANCING`, `CLOSE` reel/no-rewind dispositions, and `DECLARATIVES`.
+#[test]
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn sequential_linage_and_declaratives_abi() -> Result<()> {
+    let (dir, _guard) = fresh_dir("seq-lin")?;
+    let p_seq = dir.join("seq.dat");
+    let mut spec = base_spec(
+        1,
+        1,
+        HirFileOrganization::Sequential,
+        p_seq.to_str().unwrap_or("seq.dat"),
+    );
+    spec.print_mode = HirPrintAdvancingMode::LineAdvancing;
+    let sb = encode_file_connector_spec(&spec);
+    let mut st = *b"00";
+
+    assert_eq!(coblang_rt_decl_enter(1, 10), 1);
+    assert_eq!(coblang_rt_decl_enter(1, 10), 0);
+    assert_eq!(coblang_rt_decl_leave(1, 10), 0);
+    assert_eq!(coblang_rt_decl_enter(1, 10), 1);
+    assert_eq!(coblang_rt_decl_leave(1, 10), 0);
+
+    // SAFETY: All slice/buffer pointers and lengths passed to `coblang_rt_file_*` are valid in-bounds locals.
+    unsafe {
+        let rc_miss = coblang_rt_file_open(
+            sb.as_ptr(),
+            sb.len(),
+            ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            DECL_MASK_INPUT,
+        );
+        assert_eq!(rc_miss, POST_IO_INVOKE_DECL_INPUT);
+        assert_eq!(&st, b"35");
+
+        let rc_open = coblang_rt_file_open(
+            sb.as_ptr(),
+            sb.len(),
+            ptr::null(),
+            0,
+            1,
+            0,
+            4,
+            3,
+            1,
+            1,
+            st.as_mut_ptr(),
+            DECL_MASK_FILE,
+        );
+        assert_eq!(rc_open, POST_IO_CONTINUE);
+        assert_eq!(&st, b"00");
+        assert_eq!(coblang_rt_file_last_linage_counter(), 1);
+
+        let rc_dup = coblang_rt_file_open(
+            sb.as_ptr(),
+            sb.len(),
+            ptr::null(),
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            DECL_MASK_OUTPUT,
+        );
+        assert_eq!(rc_dup, POST_IO_INVOKE_DECL_OUTPUT);
+        assert_eq!(&st, b"41");
+    }
+    exercise_seq_linage_writes_and_close(&sb);
     let _ = fs::remove_dir_all(&dir);
     Ok(())
+}
+
+/// Exercises `I-O` `READ`, `REWRITE`, `DELETE` (`"49"`), `CLOSE WITH LOCK`, and `DELETE FILE` (`"38"`).
+///
+/// # Arguments
+///
+/// * `bsb` - Encoded binary sequential [`FileConnectorWireSpec`] byte slice.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn exercise_seq_binary_io_and_lock(bsb: &[u8]) {
+    let mut st = *b"00";
+    // SAFETY: All slice/buffer pointers and lengths passed to `coblang_rt_file_*` are valid in-bounds locals.
+    unsafe {
+        let mut buf = [0_u8; 8];
+        let read_rc = coblang_rt_file_read(
+            bsb.as_ptr(),
+            bsb.len(),
+            buf.as_mut_ptr(),
+            8,
+            0,
+            0,
+            ptr::null(),
+            0,
+            0,
+            0,
+            INLINE_FLAG_HAS_ON | INLINE_FLAG_HAS_NOT_ON,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(read_rc, POST_IO_FIRE_NOT_AT_END);
+        assert_eq!(&buf, b"ABCDEFGH");
+        assert_eq!(coblang_rt_file_last_rec_len(), 8);
+
+        let rewrite_rc = coblang_rt_file_rewrite(
+            bsb.as_ptr(),
+            bsb.len(),
+            b"12345678".as_ptr(),
+            8,
+            0,
+            INLINE_FLAG_HAS_NOT_ON,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(rewrite_rc, POST_IO_FIRE_NOT_INVALID_KEY);
+
+        let del_rec_rc = coblang_rt_file_delete(
+            bsb.as_ptr(),
+            bsb.len(),
+            buf.as_ptr(),
+            8,
+            0,
+            0,
+            st.as_mut_ptr(),
+            DECL_MASK_IO,
+        );
+        assert_eq!(del_rec_rc, POST_IO_INVOKE_DECL_IO);
+        assert_eq!(&st, b"49");
+
+        let r_eof = coblang_rt_file_read(
+            bsb.as_ptr(),
+            bsb.len(),
+            buf.as_mut_ptr(),
+            8,
+            0,
+            0,
+            ptr::null(),
+            0,
+            0,
+            0,
+            INLINE_FLAG_HAS_ON,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(r_eof, POST_IO_FIRE_AT_END);
+
+        let _ = coblang_rt_file_close(bsb.as_ptr(), bsb.len(), 1, st.as_mut_ptr(), 0);
+        let del_file_rc = coblang_rt_file_delete_physical(
+            bsb.as_ptr(),
+            bsb.len(),
+            ptr::null(),
+            0,
+            INLINE_FLAG_HAS_ON,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(del_file_rc, POST_IO_FIRE_INVALID_KEY);
+        assert_eq!(&st, b"38");
+    }
 }
 
 /// Exercises raw binary `SEQUENTIAL` `READ`, `REWRITE`, `DELETE` (`"49"`), `CLOSE WITH LOCK`, and `DELETE FILE` (`"38"`).
@@ -251,7 +351,7 @@ fn sequential_binary_rewrite_and_close_with_lock_abi() -> Result<()> {
         p_bin.to_str().unwrap_or("bin.dat"),
     );
     let bsb = encode_file_connector_spec(&bin_spec);
-    let mut st = [b'0', b'0'];
+    let mut st = *b"00";
 
     // SAFETY: All slice/buffer pointers and lengths passed to `coblang_rt_file_*` are valid in-bounds locals.
     unsafe {
@@ -298,81 +398,8 @@ fn sequential_binary_rewrite_and_close_with_lock_abi() -> Result<()> {
             st.as_mut_ptr(),
             0,
         );
-        let mut buf = [0_u8; 8];
-        let r_ok = coblang_rt_file_read(
-            bsb.as_ptr(),
-            bsb.len(),
-            buf.as_mut_ptr(),
-            8,
-            0,
-            0,
-            ptr::null(),
-            0,
-            0,
-            0,
-            INLINE_FLAG_HAS_ON | INLINE_FLAG_HAS_NOT_ON,
-            st.as_mut_ptr(),
-            0,
-        );
-        assert_eq!(r_ok, POST_IO_FIRE_NOT_AT_END);
-        assert_eq!(&buf, b"ABCDEFGH");
-        assert_eq!(coblang_rt_file_last_rec_len(), 8);
-
-        let rw_ok = coblang_rt_file_rewrite(
-            bsb.as_ptr(),
-            bsb.len(),
-            b"12345678".as_ptr(),
-            8,
-            0,
-            INLINE_FLAG_HAS_NOT_ON,
-            st.as_mut_ptr(),
-            0,
-        );
-        assert_eq!(rw_ok, POST_IO_FIRE_NOT_INVALID_KEY);
-
-        let d_rc = coblang_rt_file_delete(
-            bsb.as_ptr(),
-            bsb.len(),
-            buf.as_ptr(),
-            8,
-            0,
-            0,
-            st.as_mut_ptr(),
-            DECL_MASK_IO,
-        );
-        assert_eq!(d_rc, POST_IO_INVOKE_DECL_IO);
-        assert_eq!(&st, b"49");
-
-        let r_eof = coblang_rt_file_read(
-            bsb.as_ptr(),
-            bsb.len(),
-            buf.as_mut_ptr(),
-            8,
-            0,
-            0,
-            ptr::null(),
-            0,
-            0,
-            0,
-            INLINE_FLAG_HAS_ON,
-            st.as_mut_ptr(),
-            0,
-        );
-        assert_eq!(r_eof, POST_IO_FIRE_AT_END);
-
-        let _ = coblang_rt_file_close(bsb.as_ptr(), bsb.len(), 1, st.as_mut_ptr(), 0);
-        let df_rc = coblang_rt_file_delete_physical(
-            bsb.as_ptr(),
-            bsb.len(),
-            ptr::null(),
-            0,
-            INLINE_FLAG_HAS_ON,
-            st.as_mut_ptr(),
-            0,
-        );
-        assert_eq!(df_rc, POST_IO_FIRE_INVALID_KEY);
-        assert_eq!(&st, b"38");
     }
+    exercise_seq_binary_io_and_lock(&bsb);
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -389,7 +416,7 @@ fn line_sequential_pipes_abi() -> Result<()> {
     ls_spec.min_record_bytes = 1;
     ls_spec.max_record_bytes = 32;
     let lsb = encode_file_connector_spec(&ls_spec);
-    let mut st = [b'0', b'0'];
+    let mut st = *b"00";
     let out_cmd = format!("> cat > '{}'", pipe_target.display());
 
     // SAFETY: All slice/buffer pointers and lengths passed to `coblang_rt_file_*` are valid in-bounds locals.
@@ -470,6 +497,151 @@ fn line_sequential_pipes_abi() -> Result<()> {
     Ok(())
 }
 
+/// Exercises `RELATIVE` `I-O` `START FIRST`/`LAST`, `READ PREVIOUS`, and `UNLOCK`.
+///
+/// # Arguments
+///
+/// * `rsb` - Encoded relative [`FileConnectorWireSpec`] byte slice.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn exercise_relative_dynamic_io_ops(rsb: &[u8]) {
+    let mut st = *b"00";
+    // SAFETY: All slice/buffer pointers and lengths passed to `coblang_rt_file_*` are valid in-bounds locals.
+    unsafe {
+        let _ = coblang_rt_file_open(
+            rsb.as_ptr(),
+            rsb.len(),
+            ptr::null(),
+            0,
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        let _ = coblang_rt_file_start(
+            rsb.as_ptr(),
+            rsb.len(),
+            ptr::null(),
+            0,
+            5,
+            0,
+            ptr::null(),
+            0,
+            0,
+            INLINE_FLAG_HAS_ON,
+            st.as_mut_ptr(),
+            0,
+        );
+        let mut rbuf = [0_u8; 8];
+        let _ = coblang_rt_file_read(
+            rsb.as_ptr(),
+            rsb.len(),
+            rbuf.as_mut_ptr(),
+            8,
+            0,
+            0,
+            ptr::null(),
+            0,
+            0,
+            1,
+            INLINE_FLAG_HAS_ON,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(&rbuf, b"SLOT0002");
+        assert_eq!(coblang_rt_file_last_rel_key(), 2);
+        let _ = coblang_rt_file_unlock(rsb.as_ptr(), rsb.len(), st.as_mut_ptr(), 0);
+        assert_eq!(&st, b"00");
+    }
+    exercise_relative_random_rewrite_delete_close(rsb);
+}
+
+/// Exercises `RELATIVE` `START LAST`, `READ PREVIOUS`, random `READ`, `REWRITE`, `DELETE`, and `CLOSE`.
+///
+/// # Arguments
+///
+/// * `rsb` - Encoded relative [`FileConnectorWireSpec`] byte slice.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn exercise_relative_random_rewrite_delete_close(rsb: &[u8]) {
+    let mut st = *b"00";
+    let mut rbuf = [0_u8; 8];
+    // SAFETY: All slice/buffer pointers and lengths passed to `coblang_rt_file_*` are valid in-bounds locals.
+    unsafe {
+        let _ = coblang_rt_file_start(
+            rsb.as_ptr(),
+            rsb.len(),
+            ptr::null(),
+            0,
+            6,
+            0,
+            ptr::null(),
+            0,
+            0,
+            INLINE_FLAG_HAS_ON,
+            st.as_mut_ptr(),
+            0,
+        );
+        let _ = coblang_rt_file_read(
+            rsb.as_ptr(),
+            rsb.len(),
+            rbuf.as_mut_ptr(),
+            8,
+            1,
+            0,
+            ptr::null(),
+            0,
+            0,
+            2,
+            INLINE_FLAG_HAS_ON,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(&rbuf, b"SLOT0005");
+        let _ = coblang_rt_file_read(
+            rsb.as_ptr(),
+            rsb.len(),
+            rbuf.as_mut_ptr(),
+            8,
+            2,
+            0,
+            ptr::null(),
+            0,
+            5,
+            3,
+            INLINE_FLAG_HAS_ON,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(&rbuf, b"SLOT0005");
+        let _ = coblang_rt_file_rewrite(
+            rsb.as_ptr(),
+            rsb.len(),
+            b"UPD00005".as_ptr(),
+            8,
+            5,
+            INLINE_FLAG_HAS_ON,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(&st, b"00");
+        let _ = coblang_rt_file_delete(
+            rsb.as_ptr(),
+            rsb.len(),
+            rbuf.as_ptr(),
+            8,
+            5,
+            INLINE_FLAG_HAS_ON,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(&st, b"00");
+        let _ = coblang_rt_file_close(rsb.as_ptr(), rsb.len(), 0, st.as_mut_ptr(), 0);
+    }
+}
+
 /// Exercises `RELATIVE` dynamic I/O, digit-capacity overflow (`"24"`), `START FIRST`/`LAST`, `READ PREVIOUS`, and `UNLOCK`.
 #[test]
 #[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
@@ -485,7 +657,7 @@ fn relative_dynamic_and_overflow_abi() -> Result<()> {
     rel_spec.access_mode = HirFileAccessMode::Dynamic;
     rel_spec.relative_key_digits = 1;
     let rsb = encode_file_connector_spec(&rel_spec);
-    let mut st = [b'0', b'0'];
+    let mut st = *b"00";
 
     // SAFETY: All slice/buffer pointers and lengths passed to `coblang_rt_file_*` are valid in-bounds locals.
     unsafe {
@@ -546,208 +718,22 @@ fn relative_dynamic_and_overflow_abi() -> Result<()> {
         assert_eq!(ovf, POST_IO_FIRE_INVALID_KEY);
         assert_eq!(&st, b"24");
         let _ = coblang_rt_file_close(rsb.as_ptr(), rsb.len(), 0, st.as_mut_ptr(), 0);
-
-        let _ = coblang_rt_file_open(
-            rsb.as_ptr(),
-            rsb.len(),
-            ptr::null(),
-            0,
-            2,
-            0,
-            0,
-            0,
-            0,
-            0,
-            st.as_mut_ptr(),
-            0,
-        );
-        let _ = coblang_rt_file_start(
-            rsb.as_ptr(),
-            rsb.len(),
-            ptr::null(),
-            0,
-            5,
-            0,
-            ptr::null(),
-            0,
-            0,
-            INLINE_FLAG_HAS_ON,
-            st.as_mut_ptr(),
-            0,
-        );
-        let mut rbuf = [0_u8; 8];
-        let _ = coblang_rt_file_read(
-            rsb.as_ptr(),
-            rsb.len(),
-            rbuf.as_mut_ptr(),
-            8,
-            0,
-            0,
-            ptr::null(),
-            0,
-            0,
-            1,
-            INLINE_FLAG_HAS_ON,
-            st.as_mut_ptr(),
-            0,
-        );
-        assert_eq!(&rbuf, b"SLOT0002");
-        assert_eq!(coblang_rt_file_last_rel_key(), 2);
-        let _ = coblang_rt_file_unlock(rsb.as_ptr(), rsb.len(), st.as_mut_ptr(), 0);
-        assert_eq!(&st, b"00");
-
-        let _ = coblang_rt_file_start(
-            rsb.as_ptr(),
-            rsb.len(),
-            ptr::null(),
-            0,
-            6,
-            0,
-            ptr::null(),
-            0,
-            0,
-            INLINE_FLAG_HAS_ON,
-            st.as_mut_ptr(),
-            0,
-        );
-        let _ = coblang_rt_file_read(
-            rsb.as_ptr(),
-            rsb.len(),
-            rbuf.as_mut_ptr(),
-            8,
-            1,
-            0,
-            ptr::null(),
-            0,
-            0,
-            2,
-            INLINE_FLAG_HAS_ON,
-            st.as_mut_ptr(),
-            0,
-        );
-        assert_eq!(&rbuf, b"SLOT0005");
-
-        let _ = coblang_rt_file_read(
-            rsb.as_ptr(),
-            rsb.len(),
-            rbuf.as_mut_ptr(),
-            8,
-            2,
-            0,
-            ptr::null(),
-            0,
-            5,
-            3,
-            INLINE_FLAG_HAS_ON,
-            st.as_mut_ptr(),
-            0,
-        );
-        assert_eq!(&rbuf, b"SLOT0005");
-        let _ = coblang_rt_file_rewrite(
-            rsb.as_ptr(),
-            rsb.len(),
-            b"UPD00005".as_ptr(),
-            8,
-            5,
-            INLINE_FLAG_HAS_ON,
-            st.as_mut_ptr(),
-            0,
-        );
-        assert_eq!(&st, b"00");
-        let _ = coblang_rt_file_delete(
-            rsb.as_ptr(),
-            rsb.len(),
-            rbuf.as_ptr(),
-            8,
-            5,
-            INLINE_FLAG_HAS_ON,
-            st.as_mut_ptr(),
-            0,
-        );
-        assert_eq!(&st, b"00");
-        let _ = coblang_rt_file_close(rsb.as_ptr(), rsb.len(), 0, st.as_mut_ptr(), 0);
     }
+    exercise_relative_dynamic_io_ops(&rsb);
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
 
-/// Exercises `INDEXED` ISAM `SUPPRESS WHEN ALL '*'`, `START FIRST`/`LAST`, `REWRITE`, and `DELETE`.
-#[test]
+/// Exercises ISAM `I-O` `READ` on suppressed key (`"23"`) and `START` positioning.
+///
+/// # Arguments
+///
+/// * `isb` - Encoded indexed [`FileConnectorWireSpec`] byte slice.
 #[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
-fn isam_suppress_when_and_dynamic_ops_abi() -> Result<()> {
-    let (dir, _guard) = fresh_dir("isam")?;
-    let p_idx = dir.join("cust.idx");
-    let mut idx_spec = base_spec(
-        3,
-        1,
-        HirFileOrganization::Indexed,
-        p_idx.to_str().unwrap_or("cust.idx"),
-    );
-    idx_spec.access_mode = HirFileAccessMode::Dynamic;
-    idx_spec.primary_key_segments = vec![HirKeySegment {
-        offset: 0,
-        length: 4,
-    }];
-    idx_spec.alternate_keys = vec![WireAltKey {
-        segments: vec![HirKeySegment {
-            offset: 4,
-            length: 4,
-        }],
-        duplicates: HirDuplicateKeyPolicy::Unique,
-        suppression: Some(HirAltKeySuppression::WhenAllByte(b'*')),
-    }];
-    let isb = encode_file_connector_spec(&idx_spec);
-    let mut st = [b'0', b'0'];
-
+fn exercise_isam_dynamic_io_ops(isb: &[u8]) {
+    let mut st = *b"00";
     // SAFETY: All slice/buffer pointers and lengths passed to `coblang_rt_file_*` are valid in-bounds locals.
     unsafe {
-        let _ = coblang_rt_file_open(
-            isb.as_ptr(),
-            isb.len(),
-            ptr::null(),
-            0,
-            1,
-            0,
-            0,
-            0,
-            0,
-            0,
-            st.as_mut_ptr(),
-            0,
-        );
-        for rec in [b"0001****", b"0002****", b"0003AAAA"] {
-            let _ = coblang_rt_file_write(
-                isb.as_ptr(),
-                isb.len(),
-                rec.as_ptr(),
-                8,
-                0,
-                0,
-                0,
-                2,
-                INLINE_FLAG_HAS_ON,
-                st.as_mut_ptr(),
-                0,
-            );
-            assert_eq!(&st, b"00");
-        }
-        let dup_rc = coblang_rt_file_write(
-            isb.as_ptr(),
-            isb.len(),
-            b"0004AAAA".as_ptr(),
-            8,
-            0,
-            0,
-            0,
-            2,
-            INLINE_FLAG_HAS_ON,
-            st.as_mut_ptr(),
-            0,
-        );
-        assert_eq!(dup_rc, POST_IO_FIRE_INVALID_KEY);
-        assert_eq!(&st, b"22");
-        let _ = coblang_rt_file_close(isb.as_ptr(), isb.len(), 0, st.as_mut_ptr(), 0);
-
         let _ = coblang_rt_file_open(
             isb.as_ptr(),
             isb.len(),
@@ -811,7 +797,21 @@ fn isam_suppress_when_and_dynamic_ops_abi() -> Result<()> {
             0,
         );
         assert_eq!(&rbuf, b"0003AAAA");
+    }
+    exercise_isam_rewrite_delete_close(isb);
+}
 
+/// Exercises ISAM `START FIRST`/`LAST`, `REWRITE`, `DELETE`, and `CLOSE`.
+///
+/// # Arguments
+///
+/// * `isb` - Encoded indexed [`FileConnectorWireSpec`] byte slice.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn exercise_isam_rewrite_delete_close(isb: &[u8]) {
+    let mut st = *b"00";
+    let rbuf = *b"0003AAAA";
+    // SAFETY: All slice/buffer pointers and lengths passed to `coblang_rt_file_*` are valid in-bounds locals.
+    unsafe {
         for sk in [5, 6] {
             let _ = coblang_rt_file_start(
                 isb.as_ptr(),
@@ -853,28 +853,35 @@ fn isam_suppress_when_and_dynamic_ops_abi() -> Result<()> {
         assert_eq!(&st, b"00");
         let _ = coblang_rt_file_close(isb.as_ptr(), isb.len(), 0, st.as_mut_ptr(), 0);
     }
-    let _ = fs::remove_dir_all(&dir);
-    Ok(())
 }
 
-/// Exercises simulated ISAM B+Tree page CRC32 corruption (`"30"`), fatal abort, and physical `DELETE FILE`.
+/// Exercises `INDEXED` ISAM `SUPPRESS WHEN ALL '*'`, `START FIRST`/`LAST`, `REWRITE`, and `DELETE`.
 #[test]
 #[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
-fn isam_corrupted_page_crc32_and_physical_delete_abi() -> Result<()> {
-    let (dir, _guard) = fresh_dir("isam-crc")?;
-    let p_idx = dir.join("corrupt.idx");
+fn isam_suppress_when_and_dynamic_ops_abi() -> Result<()> {
+    let (dir, _guard) = fresh_dir("isam")?;
+    let p_idx = dir.join("cust.idx");
     let mut idx_spec = base_spec(
         3,
-        2,
+        1,
         HirFileOrganization::Indexed,
-        p_idx.to_str().unwrap_or("corrupt.idx"),
+        p_idx.to_str().unwrap_or("cust.idx"),
     );
+    idx_spec.access_mode = HirFileAccessMode::Dynamic;
     idx_spec.primary_key_segments = vec![HirKeySegment {
         offset: 0,
         length: 4,
     }];
+    idx_spec.alternate_keys = vec![WireAltKey {
+        segments: vec![HirKeySegment {
+            offset: 4,
+            length: 4,
+        }],
+        duplicates: HirDuplicateKeyPolicy::Unique,
+        suppression: Some(HirAltKeySuppression::WhenAllByte(b'*')),
+    }];
     let isb = encode_file_connector_spec(&idx_spec);
-    let mut st = [b'0', b'0'];
+    let mut st = *b"00";
 
     // SAFETY: All slice/buffer pointers and lengths passed to `coblang_rt_file_*` are valid in-bounds locals.
     unsafe {
@@ -892,27 +899,54 @@ fn isam_corrupted_page_crc32_and_physical_delete_abi() -> Result<()> {
             st.as_mut_ptr(),
             0,
         );
-        let _ = coblang_rt_file_write(
+        for rec in [b"0001****", b"0002****", b"0003AAAA"] {
+            let _ = coblang_rt_file_write(
+                isb.as_ptr(),
+                isb.len(),
+                rec.as_ptr(),
+                8,
+                0,
+                0,
+                0,
+                2,
+                INLINE_FLAG_HAS_ON,
+                st.as_mut_ptr(),
+                0,
+            );
+            assert_eq!(&st, b"00");
+        }
+        let dup_rc = coblang_rt_file_write(
             isb.as_ptr(),
             isb.len(),
-            b"0001DATA".as_ptr(),
+            b"0004AAAA".as_ptr(),
             8,
             0,
             0,
             0,
-            0,
-            0,
+            2,
+            INLINE_FLAG_HAS_ON,
             st.as_mut_ptr(),
             0,
         );
+        assert_eq!(dup_rc, POST_IO_FIRE_INVALID_KEY);
+        assert_eq!(&st, b"22");
         let _ = coblang_rt_file_close(isb.as_ptr(), isb.len(), 0, st.as_mut_ptr(), 0);
+    }
+    exercise_isam_dynamic_io_ops(&isb);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
 
-        let mut raw_pages = fs::read(&p_idx)?;
-        if let Some(byte_slot) = raw_pages.get_mut(24) {
-            *byte_slot ^= 0xFF;
-        }
-        fs::write(&p_idx, &raw_pages)?;
-
+/// Verifies CRC32 corruption status `"30"`, fatal abort, and physical `DELETE FILE` on `isb`.
+///
+/// # Arguments
+///
+/// * `isb` - Encoded indexed [`FileConnectorWireSpec`] byte slice.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn verify_corrupted_isam_and_physical_delete(isb: &[u8]) {
+    let mut st = *b"00";
+    // SAFETY: All slice/buffer pointers and lengths passed to `coblang_rt_file_*` are valid in-bounds locals.
+    unsafe {
         let corrupt_rc = coblang_rt_file_open(
             isb.as_ptr(),
             isb.len(),
@@ -972,6 +1006,64 @@ fn isam_corrupted_page_crc32_and_physical_delete_abi() -> Result<()> {
         assert_eq!(del_miss, POST_IO_CONTINUE);
         assert_eq!(&st, b"35");
     }
+}
+
+/// Exercises simulated ISAM B+Tree page CRC32 corruption (`"30"`), fatal abort, and physical `DELETE FILE`.
+#[test]
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn isam_corrupted_page_crc32_and_physical_delete_abi() -> Result<()> {
+    let (dir, _guard) = fresh_dir("isam-crc")?;
+    let p_idx = dir.join("corrupt.idx");
+    let mut idx_spec = base_spec(
+        3,
+        2,
+        HirFileOrganization::Indexed,
+        p_idx.to_str().unwrap_or("corrupt.idx"),
+    );
+    idx_spec.primary_key_segments = vec![HirKeySegment {
+        offset: 0,
+        length: 4,
+    }];
+    let isb = encode_file_connector_spec(&idx_spec);
+    let mut st = *b"00";
+
+    // SAFETY: All slice/buffer pointers and lengths passed to `coblang_rt_file_*` are valid in-bounds locals.
+    unsafe {
+        let _ = coblang_rt_file_open(
+            isb.as_ptr(),
+            isb.len(),
+            ptr::null(),
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        let _ = coblang_rt_file_write(
+            isb.as_ptr(),
+            isb.len(),
+            b"0001DATA".as_ptr(),
+            8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        let _ = coblang_rt_file_close(isb.as_ptr(), isb.len(), 0, st.as_mut_ptr(), 0);
+    }
+    let mut raw_pages = fs::read(&p_idx)?;
+    if let Some(byte_slot) = raw_pages.get_mut(24) {
+        *byte_slot ^= 0xFF;
+    }
+    fs::write(&p_idx, &raw_pages)?;
+    verify_corrupted_isam_and_physical_delete(&isb);
     close_all_open_connectors();
     let _ = fs::remove_dir_all(&dir);
     Ok(())
@@ -1109,14 +1201,71 @@ fn sort_and_merge_execution_abi() -> Result<()> {
     Ok(())
 }
 
-/// Exercises all `SortKeyType` numeric/float/national arms, `SORT-RETURN = 16` early abort, and session teardown.
-#[test]
-#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
-fn sort_all_key_types_and_abort_abi() -> Result<()> {
-    let _guard = lock_abi_test();
-    let d4 = DigitCount::try_new(4)?;
-    let d5 = DigitCount::try_new(5)?;
-    let rich_keys = vec![
+/// Appends float, decimal-float, national, and group sort keys onto `rich_keys`.
+///
+/// # Arguments
+///
+/// * `rich_keys` - Target [`RuntimeTableSortKey`] vector.
+fn append_rich_float_and_group_keys(rich_keys: &mut Vec<RuntimeTableSortKey>) {
+    rich_keys.extend([
+        make_sort_key(
+            23,
+            16,
+            HirSortDirection::Ascending,
+            HirType::FloatBinary {
+                width: FloatBinaryWidth::Bits128,
+            },
+            OverpunchDialect::AsciiGnu,
+        ),
+        make_sort_key(
+            39,
+            8,
+            HirSortDirection::Ascending,
+            HirType::FloatDecimal {
+                width: FloatDecimalWidth::Decimal64,
+            },
+            OverpunchDialect::AsciiGnu,
+        ),
+        make_sort_key(
+            47,
+            16,
+            HirSortDirection::Ascending,
+            HirType::FloatDecimal {
+                width: FloatDecimalWidth::Decimal128,
+            },
+            OverpunchDialect::AsciiGnu,
+        ),
+        make_sort_key(
+            63,
+            4,
+            HirSortDirection::Ascending,
+            HirType::National {
+                char_len: 2,
+                justified: JustifiedSpec::Left,
+            },
+            OverpunchDialect::AsciiGnu,
+        ),
+        make_sort_key(
+            67,
+            5,
+            HirSortDirection::Ascending,
+            HirType::Group {
+                static_byte_len: 5,
+                odo_presence: DynamicOdoPresence::StaticSize,
+            },
+            OverpunchDialect::EbcdicIbm,
+        ),
+    ]);
+}
+
+/// Builds the 10-key rich [`DecodedTableSortPlan`] covering packed, binary, index, float, national, and group keys.
+///
+/// # Arguments
+///
+/// * `d4` - Four-digit [`DigitCount`].
+/// * `d5` - Five-digit [`DigitCount`].
+fn build_rich_sort_plan_bytes(d4: DigitCount, d5: DigitCount) -> Vec<u8> {
+    let mut rich_keys = vec![
         make_sort_key(
             0,
             3,
@@ -1168,59 +1317,23 @@ fn sort_all_key_types_and_abort_abi() -> Result<()> {
             },
             OverpunchDialect::AsciiGnu,
         ),
-        make_sort_key(
-            23,
-            16,
-            HirSortDirection::Ascending,
-            HirType::FloatBinary {
-                width: FloatBinaryWidth::Bits128,
-            },
-            OverpunchDialect::AsciiGnu,
-        ),
-        make_sort_key(
-            39,
-            8,
-            HirSortDirection::Ascending,
-            HirType::FloatDecimal {
-                width: FloatDecimalWidth::Decimal64,
-            },
-            OverpunchDialect::AsciiGnu,
-        ),
-        make_sort_key(
-            47,
-            16,
-            HirSortDirection::Ascending,
-            HirType::FloatDecimal {
-                width: FloatDecimalWidth::Decimal128,
-            },
-            OverpunchDialect::AsciiGnu,
-        ),
-        make_sort_key(
-            63,
-            4,
-            HirSortDirection::Ascending,
-            HirType::National {
-                char_len: 2,
-                justified: JustifiedSpec::Left,
-            },
-            OverpunchDialect::AsciiGnu,
-        ),
-        make_sort_key(
-            67,
-            5,
-            HirSortDirection::Ascending,
-            HirType::Group {
-                static_byte_len: 5,
-                odo_presence: DynamicOdoPresence::StaticSize,
-            },
-            OverpunchDialect::EbcdicIbm,
-        ),
     ];
-    let rich_plan = encode_table_sort_plan(&DecodedTableSortPlan {
+    append_rich_float_and_group_keys(&mut rich_keys);
+    encode_table_sort_plan(&DecodedTableSortPlan {
         stride: 72,
         collating_ranks: None,
         keys: rich_keys,
-    });
+    })
+}
+
+/// Exercises all `SortKeyType` numeric/float/national arms, `SORT-RETURN = 16` early abort, and session teardown.
+#[test]
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn sort_all_key_types_and_abort_abi() -> Result<()> {
+    let _guard = lock_abi_test();
+    let d4 = DigitCount::try_new(4)?;
+    let d5 = DigitCount::try_new(5)?;
+    let rich_plan = build_rich_sort_plan_bytes(d4, d5);
 
     // SAFETY: All slice/buffer pointers and lengths passed to `coblang_rt_sort_*` are valid in-bounds locals.
     unsafe {
@@ -1258,13 +1371,13 @@ fn sort_all_key_types_and_abort_abi() -> Result<()> {
     Ok(())
 }
 
-/// Covers remaining `sort_abi` state-machine errors, null pointers, short-record padding, and sign/width variants.
-#[test]
-#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
-fn sort_abi_edge_cases_and_all_sign_modes() -> Result<()> {
-    let _guard = lock_abi_test();
-    let d4 = DigitCount::try_new(4)?;
-    let keys = vec![
+/// Builds zoned and packed decimal sort keys covering all sign and COMP-6 modes.
+///
+/// # Arguments
+///
+/// * `d4` - Four-digit [`DigitCount`].
+fn build_zoned_packed_edge_keys(d4: DigitCount) -> Vec<RuntimeTableSortKey> {
+    vec![
         make_sort_key(
             0,
             4,
@@ -1361,6 +1474,17 @@ fn sort_abi_edge_cases_and_all_sign_modes() -> Result<()> {
             },
             OverpunchDialect::AsciiGnu,
         ),
+    ]
+}
+
+/// Appends binary, float, national, and index edge-width sort keys onto `keys`.
+///
+/// # Arguments
+///
+/// * `keys` - Target [`RuntimeTableSortKey`] vector to extend.
+/// * `d4` - Four-digit [`DigitCount`].
+fn append_binary_float_edge_keys(keys: &mut Vec<RuntimeTableSortKey>, d4: DigitCount) {
+    keys.extend([
         make_sort_key(
             31,
             4,
@@ -1451,7 +1575,17 @@ fn sort_abi_edge_cases_and_all_sign_modes() -> Result<()> {
             },
             OverpunchDialect::AsciiGnu,
         ),
-    ];
+    ]);
+}
+
+/// Covers remaining `sort_abi` state-machine errors, null pointers, short-record padding, and sign/width variants.
+#[test]
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn sort_abi_edge_cases_and_all_sign_modes() -> Result<()> {
+    let _guard = lock_abi_test();
+    let d4 = DigitCount::try_new(4)?;
+    let mut keys = build_zoned_packed_edge_keys(d4);
+    append_binary_float_edge_keys(&mut keys, d4);
     let plan = encode_table_sort_plan(&DecodedTableSortPlan {
         stride: 72,
         collating_ranks: None,
@@ -1485,7 +1619,6 @@ fn sort_abi_edge_cases_and_all_sign_modes() -> Result<()> {
             coblang_rt_sort_begin(plan.as_ptr(), plan.len(), 72, 72, 0),
             0
         );
-        // Short record (< min=72) triggers padding; null rec_ptr returns 16; return before finish returns -2:
         assert_eq!(coblang_rt_sort_release(ptr::null(), 4, 0), 16);
         assert_eq!(coblang_rt_sort_release(b"AB".as_ptr(), 2, 0), 0);
         let mut buf = [0_u8; 4];
@@ -1493,11 +1626,9 @@ fn sort_abi_edge_cases_and_all_sign_modes() -> Result<()> {
             coblang_rt_sort_return(buf.as_mut_ptr(), 4, 32, 0),
             SORT_RETURN_ABORTED
         );
-        // begin_merge_stream on non-MERGE session returns 16:
         assert_eq!(coblang_rt_sort_begin_merge_stream(), 16);
         let _ = coblang_rt_sort_end();
 
-        // Release after finish_input + double finish_input + max_len=0 return:
         assert_eq!(
             coblang_rt_sort_begin(plan.as_ptr(), plan.len(), 72, 72, 0),
             0
@@ -1509,7 +1640,6 @@ fn sort_abi_edge_cases_and_all_sign_modes() -> Result<()> {
         assert_eq!(coblang_rt_sort_release(b"EF".as_ptr(), 2, 0), 16);
         let _ = coblang_rt_sort_end();
 
-        // MERGE release before begin_merge_stream returns 16:
         assert_eq!(
             coblang_rt_sort_begin(plan.as_ptr(), plan.len(), 72, 72, SORT_FLAG_IS_MERGE),
             0
@@ -1520,14 +1650,10 @@ fn sort_abi_edge_cases_and_all_sign_modes() -> Result<()> {
     Ok(())
 }
 
-/// Covers null/invalid wire pointers across all `coblang_rt_file_*` entrypoints, devices, sharing modes, lock contention (`"61"`), and `"02"` duplicates.
-#[test]
+/// Verifies null and malformed wire-spec pointer guards across all `coblang_rt_file_*` entrypoints.
 #[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
-fn fileio_abi_bad_pointers_devices_locks_and_duplicates() -> Result<()> {
-    let (dir, _guard) = fresh_dir("edge")?;
-    let mut st = [b'0', b'0'];
+fn check_fileio_null_and_malformed_specs() {
     let mut buf = [0_u8; 8];
-
     // SAFETY: Intentional null-pointer and malformed-spec boundary tests across every C-ABI entrypoint.
     unsafe {
         for (sp, sl) in [(ptr::null(), 4_usize), (b"bad".as_ptr(), 3_usize)] {
@@ -1600,8 +1726,16 @@ fn fileio_abi_bad_pointers_devices_locks_and_duplicates() -> Result<()> {
         assert_eq!(coblang_rt_file_fatal_abort(ptr::null(), 4), 1);
         set_suppress_fatal_exit_for_tests(false);
     }
+}
 
-    // Intra-process lock conflict ("61") + SharingMode::ReadOnly rejecting OUTPUT ("37"):
+/// Verifies `SharingMode::ReadOnly` (`"37"`) and `HirFileLockMode::Exclusive` (`"61"`) contention in `dir`.
+///
+/// # Arguments
+///
+/// * `dir` - Temporary scratch directory path.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn check_fileio_sharing_and_lock_contention(dir: &std::path::Path) {
+    let mut st = *b"00";
     let p_sh = dir.join("shared.dat");
     let mut s1 = base_spec(
         9,
@@ -1622,7 +1756,6 @@ fn fileio_abi_bad_pointers_devices_locks_and_duplicates() -> Result<()> {
 
     // SAFETY: Valid local slices/buffers.
     unsafe {
-        // ReadOnly connector opened OUTPUT -> "37":
         let _ = coblang_rt_file_open(
             sb2.as_ptr(),
             sb2.len(),
@@ -1639,7 +1772,6 @@ fn fileio_abi_bad_pointers_devices_locks_and_duplicates() -> Result<()> {
         );
         assert_eq!(&st, b"37");
 
-        // Exclusive s1 opens OUTPUT; s2 attempting INPUT gets "61" lock conflict; DELETE FILE while s1 open gets "61":
         let _ = coblang_rt_file_open(
             sb1.as_ptr(),
             sb1.len(),
@@ -1682,31 +1814,16 @@ fn fileio_abi_bad_pointers_devices_locks_and_duplicates() -> Result<()> {
         assert_eq!(&st, b"61");
         let _ = coblang_rt_file_close(sb1.as_ptr(), sb1.len(), 0, st.as_mut_ptr(), 0);
     }
+}
 
-    // WithDuplicates + SUPPRESS WHEN returning "02" on unsuppressed duplicate, and Sequential ISAM DELETE:
-    let p_dup = dir.join("dup02.idx");
-    let mut dup_spec = base_spec(
-        9,
-        3,
-        HirFileOrganization::Indexed,
-        p_dup.to_str().unwrap_or("dup02.idx"),
-    );
-    dup_spec.identity = WireConnectorIdentity::External(String::from("EXT-DUP02"));
-    dup_spec.lock_mode = HirFileLockMode::Manual;
-    dup_spec.primary_key_segments = vec![HirKeySegment {
-        offset: 0,
-        length: 4,
-    }];
-    dup_spec.alternate_keys = vec![WireAltKey {
-        segments: vec![HirKeySegment {
-            offset: 4,
-            length: 4,
-        }],
-        duplicates: HirDuplicateKeyPolicy::WithDuplicates,
-        suppression: Some(HirAltKeySuppression::WhenAllByte(b'*')),
-    }];
-    let dsb = encode_file_connector_spec(&dup_spec);
-
+/// Writes duplicate alternate keys to `dsb` and asserts status `"02"`.
+///
+/// # Arguments
+///
+/// * `dsb` - Encoded duplicate-alt-key [`FileConnectorWireSpec`] byte slice.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn check_fileio_dup02_writes(dsb: &[u8]) {
+    let mut st = *b"00";
     // SAFETY: Valid local slices/buffers.
     unsafe {
         let _ = coblang_rt_file_open(
@@ -1751,7 +1868,45 @@ fn fileio_abi_bad_pointers_devices_locks_and_duplicates() -> Result<()> {
         );
         assert_eq!(&st, b"02");
         let _ = coblang_rt_file_close(dsb.as_ptr(), dsb.len(), 0, st.as_mut_ptr(), 0);
+    }
+}
 
+/// Covers null/invalid wire pointers across all `coblang_rt_file_*` entrypoints, devices, sharing modes, lock contention (`"61"`), and `"02"` duplicates.
+#[test]
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn fileio_abi_bad_pointers_devices_locks_and_duplicates() -> Result<()> {
+    let (dir, _guard) = fresh_dir("edge")?;
+    let mut st = *b"00";
+    let mut buf = [0_u8; 8];
+    check_fileio_null_and_malformed_specs();
+    check_fileio_sharing_and_lock_contention(&dir);
+
+    let p_dup = dir.join("dup02.idx");
+    let mut dup_spec = base_spec(
+        9,
+        3,
+        HirFileOrganization::Indexed,
+        p_dup.to_str().unwrap_or("dup02.idx"),
+    );
+    dup_spec.identity = WireConnectorIdentity::External(String::from("EXT-DUP02"));
+    dup_spec.lock_mode = HirFileLockMode::Manual;
+    dup_spec.primary_key_segments = vec![HirKeySegment {
+        offset: 0,
+        length: 4,
+    }];
+    dup_spec.alternate_keys = vec![WireAltKey {
+        segments: vec![HirKeySegment {
+            offset: 4,
+            length: 4,
+        }],
+        duplicates: HirDuplicateKeyPolicy::WithDuplicates,
+        suppression: Some(HirAltKeySuppression::WhenAllByte(b'*')),
+    }];
+    let dsb = encode_file_connector_spec(&dup_spec);
+    check_fileio_dup02_writes(&dsb);
+
+    // SAFETY: Valid local slices/buffers.
+    unsafe {
         let _ = coblang_rt_file_open(
             dsb.as_ptr(),
             dsb.len(),
@@ -1798,4 +1953,14 @@ fn fileio_abi_bad_pointers_devices_locks_and_duplicates() -> Result<()> {
     close_all_open_connectors();
     let _ = fs::remove_dir_all(&dir);
     Ok(())
+}
+
+/// Exercises worker-thread `FILEIO_STATE` thread-local initialization and destructor teardown.
+#[test]
+fn fileio_thread_local_teardown_runs_cleanly() {
+    let _guard = lock_abi_test();
+    let handle = std::thread::spawn(|| {
+        close_all_open_connectors();
+    });
+    assert!(handle.join().is_ok());
 }

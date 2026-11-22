@@ -22,11 +22,24 @@ use coblang_syntax::ast::{
 use crate::picture::{ElementaryClauses, PictureContext, compile_elementary_type};
 use crate::symbols::{Condition88List, ResolvedSymbol, SymbolCandidate, SymbolTable};
 
+/// Collected ISO Data Division `VALIDATE` metadata for a single [`DataItemId`].
+#[derive(Debug, Clone, Default)]
+pub struct DataValidationRule {
+    /// Entry-level `DESTINATION`, `DEFAULT`, `PRESENT WHEN`, `INVALID WHEN`, and `VALIDATE-STATUS` clauses.
+    pub spec: Option<coblang_syntax::ast::DataValidationSpec>,
+    /// Indices into `SolvedDataLayout::conditions_88` marked `VALID`.
+    pub valid_88_indices: Vec<usize>,
+    /// Indices into `SolvedDataLayout::conditions_88` marked `INVALID`.
+    pub invalid_88_indices: Vec<usize>,
+}
+
 /// Output of Data Division layout analysis for a single program/function/method scope.
 #[derive(Debug, Default)]
 pub struct SolvedDataLayout {
     /// All resolved `HirDataItem`s in declaration + synthesized-index order.
     pub items: Vec<HirDataItem>,
+    /// Multi-occurrence table-format `VALUES` lists indexed by [`DataItemId`].
+    pub table_init_values: std::collections::BTreeMap<DataItemId, Vec<HirConstValue>>,
     /// All resolved level-`88` condition predicates.
     pub conditions_88: Condition88List,
     /// File connector record bindings `(file_name_sym, FileConnectorId, Vec<DataItemId>, max_bytes, span)`.
@@ -41,8 +54,21 @@ pub struct SolvedDataLayout {
     pub report_entry_items: std::collections::BTreeMap<(usize, usize), DataItemId>,
     /// Data items carrying `IS SPECIAL-NAMES {CRT STATUS | CURSOR}`.
     pub special_names_role_items: Vec<(coblang_syntax::ast::SpecialNamesDataRole, DataItemId)>,
+    /// Per-item ISO Data Division `VALIDATE` rules indexed by [`DataItemId`].
+    pub validation_rules: std::collections::BTreeMap<DataItemId, DataValidationRule>,
+    /// Data items declared with `ANY LENGTH` or `DYNAMIC LENGTH`.
+    pub dynamic_length_items: std::collections::BTreeSet<DataItemId>,
     /// Deferred `(table_item_id, dim_idx, occurs_clause)` records resolved after all items exist.
     pending_occurs: Vec<(DataItemId, usize, OccursClause)>,
+}
+
+/// Tracks whether a group has already closed a subordinate variably-sized `OCCURS DEPENDING ON` child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VariableChildState {
+    /// No subordinate variably-sized ODO child has been closed yet.
+    StaticSoFar,
+    /// At least one subordinate variably-sized ODO child has closed inside this group.
+    SeenVariableChild,
 }
 
 /// Active ancestor stack frame during hierarchical `01`..`49` layout traversal.
@@ -56,6 +82,8 @@ struct AncestorFrame {
     name: Option<SymbolId>,
     /// Optional explicit/inherited `USAGE` on the group.
     usage: Option<UsageKind>,
+    /// Optional explicit/inherited `SIGN` clause on the group.
+    sign: Option<coblang_syntax::ast::SignClause>,
     /// Inherited `GLOBAL` visibility.
     visibility: GlobalVisibility,
     /// Whether this group or an ancestor carries `REDEFINES`.
@@ -68,8 +96,10 @@ struct AncestorFrame {
     start_offset: u32,
     /// Current high-water byte offset inside this group.
     cursor_offset: u32,
-    /// Whether a subordinate variably-sized ODO child has already closed inside this `01` record.
-    seen_variable_child: bool,
+    /// Whether this group itself carries `OCCURS DEPENDING ON`.
+    has_own_odo: bool,
+    /// Subordinate variably-sized ODO child state inside this group.
+    variable_child_state: VariableChildState,
 }
 
 /// Solves all `DATA DIVISION` sections into `HirDataItem`s and populates `symtab` for `scope`.
@@ -175,17 +205,13 @@ pub fn solve_data_division_with_preload(
         solve_entry_slice(&fd.records, &mut out, &mut ctx);
         let mut rec_ids = Vec::new();
         let mut max_rec = 0_u32;
-        for item in out.items.get(start_item_len..).unwrap_or(&[]) {
+        for item in out.items.get_mut(start_item_len..).unwrap_or(&mut []) {
             if item.level == LevelNumber::Hierarchy(1) {
+                if let Some(&first_rec_id) = rec_ids.first() {
+                    item.redefines = Some(first_rec_id);
+                }
                 rec_ids.push(item.id);
                 max_rec = max_rec.max(item.total_byte_size);
-            }
-        }
-        if let Some(&first_rec_id) = rec_ids.first() {
-            for &rid in rec_ids.iter().skip(1) {
-                if let Some(rit) = out.items.get_mut(rid.as_u32() as usize) {
-                    rit.redefines = Some(first_rec_id);
-                }
             }
         }
         out.fd_bindings
@@ -371,6 +397,9 @@ pub(crate) fn solve_entry_slice_with_ids(
                 if let Some(sn_role) = entry.flags.special_names_role {
                     out.special_names_role_items.push((sn_role, id));
                 }
+                if let Some(val_spec) = &entry.flags.validation {
+                    out.validation_rules.entry(id).or_default().spec = Some((**val_spec).clone());
+                }
                 last_conditional_item = Some((id, vis));
                 mapped_ids.push(Some(id));
             }
@@ -398,6 +427,9 @@ pub(crate) fn solve_entry_slice_with_ids(
                     instantiate_hierarchy_or_77(entry, lvl, is_group, &mut stack, out, ctx);
                 if let Some(sn_role) = entry.flags.special_names_role {
                     out.special_names_role_items.push((sn_role, id));
+                }
+                if let Some(val_spec) = &entry.flags.validation {
+                    out.validation_rules.entry(id).or_default().spec = Some((**val_spec).clone());
                 }
                 if lvl == 1 {
                     current_01_root = Some(id);
@@ -461,6 +493,9 @@ fn instantiate_hierarchy_or_77(
         .usage
         .clone()
         .or_else(|| parent_frame.as_ref().and_then(|f| f.usage.clone()));
+    let inherited_sign = entry
+        .sign
+        .or_else(|| parent_frame.as_ref().and_then(|f| f.sign));
     let visibility = if entry.flags.global == GlobalVisibility::Global
         || ctx.inherited_global == GlobalVisibility::Global
     {
@@ -472,7 +507,7 @@ fn instantiate_hierarchy_or_77(
     };
 
     if let Some(pf) = &parent_frame
-        && pf.seen_variable_child
+        && pf.variable_child_state == VariableChildState::SeenVariableChild
         && entry.redefines.is_none()
         && ctx.dialect.complex_odo == OdoComplexity::SimpleIsoOnly
     {
@@ -494,7 +529,14 @@ fn instantiate_hierarchy_or_77(
     let under_odo = has_own_odo || parent_frame.as_ref().is_some_and(|f| f.under_odo);
 
     validate_occurs_rules(entry, lvl, parent_frame.as_ref(), ctx);
-    let ty = build_entry_hir_type(entry, is_group, has_own_odo, inherited_usage.as_ref(), ctx);
+    let ty = build_entry_hir_type(
+        entry,
+        is_group,
+        has_own_odo,
+        inherited_usage.as_ref(),
+        inherited_sign,
+        ctx,
+    );
     let aligned_offset = apply_sync_alignment(base_offset, entry.sync, &ty);
     let (dims, occurs_mult) = compute_entry_dims(
         entry,
@@ -529,35 +571,64 @@ fn instantiate_hierarchy_or_77(
                 DataEntryName::Filler => None,
             },
             usage: inherited_usage,
+            sign: inherited_sign,
             visibility,
             under_redefines: under_redef,
             under_odo,
             dims,
             start_offset: aligned_offset,
             cursor_offset: aligned_offset,
-            seen_variable_child: has_own_odo,
+            has_own_odo,
+            variable_child_state: VariableChildState::StaticSoFar,
         });
     } else {
-        maybe_upgrade_ibm_comp_redefined_by_pointer(
-            redef_target,
-            &ty,
-            &mut out.items,
-            ctx.dialect.base_dialect,
+        finalize_elementary_entry_in_stack(
+            (redef_target, lvl, entry.span),
+            (&ty, aligned_offset, occurs_mult, has_own_odo),
+            stack,
+            out,
+            ctx,
         );
-        let total_sz = ty.static_byte_size().saturating_mul(occurs_mult);
-        check_redefines_size(redef_target, lvl, total_sz, entry.span, &out.items, ctx);
-        if let Some(top) = stack.last_mut() {
-            let end_off = aligned_offset.saturating_add(total_sz);
-            if redef_target.is_none() || end_off > top.cursor_offset {
-                top.cursor_offset = top.cursor_offset.max(end_off);
-            }
-            if has_own_odo {
-                top.seen_variable_child = true;
-            }
-        }
     }
 
     (item_id, visibility)
+}
+
+/// Applies `REDEFINES` size checks and updates the enclosing group's cursor/ODO state for an elementary item.
+///
+/// # Arguments
+///
+/// * `redef_meta` - `(redef_target, lvl, span)` tuple.
+/// * `sizing` - `(ty, aligned_offset, occurs_mult, has_own_odo)` tuple.
+/// * `stack` - Active ancestor group stack.
+/// * `out` - Output [`SolvedDataLayout`].
+/// * `ctx` - Layout context.
+fn finalize_elementary_entry_in_stack(
+    redef_meta: (Option<DataItemId>, u8, SourceSpan),
+    sizing: (&HirType, u32, u32, bool),
+    stack: &mut [AncestorFrame],
+    out: &mut SolvedDataLayout,
+    ctx: &mut SectionLayoutCtx<'_>,
+) {
+    let (redef_target, lvl, span) = redef_meta;
+    let (ty, aligned_offset, occurs_mult, has_own_odo) = sizing;
+    maybe_upgrade_ibm_comp_redefined_by_pointer(
+        redef_target,
+        ty,
+        &mut out.items,
+        ctx.dialect.base_dialect,
+    );
+    let total_sz = ty.static_byte_size().saturating_mul(occurs_mult);
+    check_redefines_size(redef_target, lvl, total_sz, span, &out.items, ctx);
+    if let Some(top) = stack.last_mut() {
+        let end_off = aligned_offset.saturating_add(total_sz);
+        if redef_target.is_none() || end_off > top.cursor_offset {
+            top.cursor_offset = top.cursor_offset.max(end_off);
+        }
+        if has_own_odo {
+            top.variable_child_state = VariableChildState::SeenVariableChild;
+        }
+    }
 }
 
 /// Promotes a 4-byte `BINARY`/`COMP` item to 8-byte native full-range when redefined by `POINTER` under `-dialect ibm`.
@@ -609,12 +680,14 @@ fn maybe_upgrade_ibm_comp_redefined_by_pointer(
 /// * `is_group` - Whether `entry` has subordinate children.
 /// * `has_own_odo` - Whether `entry` carries `OCCURS DEPENDING ON`.
 /// * `inherited_usage` - Effective `USAGE` clause.
+/// * `inherited_sign` - Effective `SIGN` clause inherited from enclosing groups.
 /// * `ctx` - Layout context.
 fn build_entry_hir_type(
     entry: &DataEntry,
     is_group: bool,
     has_own_odo: bool,
     inherited_usage: Option<&UsageKind>,
+    inherited_sign: Option<coblang_syntax::ast::SignClause>,
     ctx: &mut SectionLayoutCtx<'_>,
 ) -> HirType {
     if is_group {
@@ -635,10 +708,8 @@ fn build_entry_hir_type(
         }
     } else {
         let raw_pic_owned = entry.picture.map(|(sym, sp)| {
-            (
-                ctx.interner.resolve_original(sym).unwrap_or("").to_owned(),
-                sp,
-            )
+            let orig = ctx.interner.resolve_original(sym).unwrap_or("");
+            (substitute_picture_const_repetitions(orig, ctx), sp)
         });
         let raw_pic = raw_pic_owned.as_ref().map(|(s, sp)| (s.as_str(), *sp));
         let clauses = ElementaryClauses {
@@ -650,7 +721,17 @@ fn build_entry_hir_type(
             justified: entry.justified,
             blank_zero: entry.blank_when_zero,
         };
-        compile_elementary_type(&clauses, ctx.dialect, ctx.sink)
+        let mut ty = compile_elementary_type(&clauses, ctx.dialect, ctx.sink);
+        if entry.sign.is_none()
+            && let Some(sc) = inherited_sign
+            && let HirType::ZonedDecimal {
+                sign: sign_slot @ coblang_hir::NumericSignSpec::EmbeddedTrailing,
+                ..
+            } = &mut ty
+        {
+            *sign_slot = crate::picture::map_sign_clause(sc);
+        }
+        ty
     }
 }
 
@@ -750,6 +831,7 @@ fn record_data_item(
         .and_then(|vr| {
             crate::m17_charset::atom_to_hir_const_m17(&vr.low, ctx.scope, ctx.symtab, ctx.dialect)
         });
+    record_table_init_values(entry, item_id, out, ctx);
     let parent_sec = parent_id
         .and_then(|pid| out.items.get(pid.as_u32() as usize))
         .map(|p| p.section);
@@ -786,6 +868,9 @@ fn record_data_item(
     } else {
         ctx.section
     };
+    if entry.flags.length_mode != coblang_syntax::ast::LengthVariability::Fixed {
+        out.dynamic_length_items.insert(item_id);
+    }
     out.items.push(HirDataItem {
         id: item_id,
         scope: ctx.scope,
@@ -803,6 +888,41 @@ fn record_data_item(
         span: entry.span,
     });
     item_id
+}
+
+/// Records multi-occurrence table-format `VALUES` constants for `item_id` when more than one literal is declared.
+///
+/// # Arguments
+///
+/// * `entry` - Parsed [`DataEntry`].
+/// * `item_id` - Allocated [`DataItemId`].
+/// * `out` - Output [`SolvedDataLayout`].
+/// * `ctx` - Layout context.
+fn record_table_init_values(
+    entry: &DataEntry,
+    item_id: DataItemId,
+    out: &mut SolvedDataLayout,
+    ctx: &mut SectionLayoutCtx<'_>,
+) {
+    if let Some(vc) = entry.value.as_ref()
+        && vc.values.len() > 1
+    {
+        let multi: Vec<HirConstValue> = vc
+            .values
+            .iter()
+            .filter_map(|vr| {
+                crate::m17_charset::atom_to_hir_const_m17(
+                    &vr.low,
+                    ctx.scope,
+                    ctx.symtab,
+                    ctx.dialect,
+                )
+            })
+            .collect();
+        if multi.len() > 1 {
+            out.table_init_values.insert(item_id, multi);
+        }
+    }
 }
 
 /// Resolves an `IS EXTERNAL [AS "alias"]` clause into [`HirStorageSection::ExternalWorkingStorage`],
@@ -876,9 +996,12 @@ fn close_stack_to_level(
                     });
             }
             let total = elem_len.saturating_mul(mult);
+            let group_is_variable = closed.variable_child_state
+                == VariableChildState::SeenVariableChild
+                || closed.has_own_odo;
             grp_item.ty = HirType::Group {
                 static_byte_len: elem_len,
-                odo_presence: if closed.seen_variable_child {
+                odo_presence: if group_is_variable {
                     DynamicOdoPresence::HasDynamicOdo
                 } else {
                     DynamicOdoPresence::StaticSize
@@ -890,8 +1013,8 @@ fn close_stack_to_level(
                 if grp_item.redefines.is_none() || end_off > parent_top.cursor_offset {
                     parent_top.cursor_offset = parent_top.cursor_offset.max(end_off);
                 }
-                if closed.seen_variable_child {
-                    parent_top.seen_variable_child = true;
+                if group_is_variable {
+                    parent_top.variable_child_state = VariableChildState::SeenVariableChild;
                 }
             }
         });
@@ -1364,13 +1487,18 @@ fn handle_condition_88(
         ));
         return;
     };
-    let DataEntryName::Named(sym) = entry.name else {
-        ctx.sink.emit(Diagnostic::error(
-            DiagnosticCode::E0007InvalidLayout,
-            Some(entry.span),
-            String::from("level `88` entry requires a condition-name"),
-        ));
-        return;
+    let val_role = entry.flags.validation.as_ref().and_then(|v| v.cond88_role);
+    let sym = match entry.name {
+        DataEntryName::Named(s) => Some(s),
+        DataEntryName::Filler if val_role.is_some() => None,
+        DataEntryName::Filler => {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(entry.span),
+                String::from("level `88` entry requires a condition-name"),
+            ));
+            return;
+        }
     };
     let Some(vc) = &entry.value else {
         ctx.sink.emit(Diagnostic::error(
@@ -1402,14 +1530,63 @@ fn handle_condition_88(
         crate::m17_charset::atom_to_hir_const_m17(fv, ctx.scope, ctx.symtab, ctx.dialect)
     });
     let idx = out.conditions_88.len();
+    let c88_sym = sym.unwrap_or_else(|| {
+        ctx.interner
+            .intern(&format!("__COBLANG_VAL88_{idx}"))
+            .unwrap_or(SymbolId::new(0))
+    });
     out.conditions_88.push(HirCondition88 {
-        name: sym,
+        name: c88_sym,
         parent_item: parent_id,
         ranges,
         false_value,
         span: entry.span,
     });
+    register_condition_88_entry(sym, val_role, idx, (parent_id, parent_vis), stack, out, ctx);
+}
 
+/// Records optional `VALIDATE` `88` role metadata and inserts a named level-`88` symbol into `ctx.symtab`.
+///
+/// # Arguments
+///
+/// * `sym` - Optional condition-88 identifier (`None` for unnamed `88 VALID`/`INVALID` entries).
+/// * `val_role` - Optional `VALIDATE` `88` role (`Valid` vs `Invalid`).
+/// * `idx` - Index in `out.conditions_88`.
+/// * `parent` - Owning conditional variable `(DataItemId, GlobalVisibility)`.
+/// * `stack` - Ancestor group stack.
+/// * `out` - Output [`SolvedDataLayout`].
+/// * `ctx` - Layout context.
+fn register_condition_88_entry(
+    sym: Option<SymbolId>,
+    val_role: Option<coblang_syntax::ast::Validate88Role>,
+    idx: usize,
+    parent: (DataItemId, GlobalVisibility),
+    stack: &[AncestorFrame],
+    out: &mut SolvedDataLayout,
+    ctx: &mut SectionLayoutCtx<'_>,
+) {
+    let (parent_id, parent_vis) = parent;
+    match val_role {
+        Some(coblang_syntax::ast::Validate88Role::Valid) => {
+            out.validation_rules
+                .entry(parent_id)
+                .or_default()
+                .valid_88_indices
+                .push(idx);
+        }
+        Some(coblang_syntax::ast::Validate88Role::Invalid) => {
+            out.validation_rules
+                .entry(parent_id)
+                .or_default()
+                .invalid_88_indices
+                .push(idx);
+        }
+        None => {}
+    }
+
+    let Some(sym) = sym else {
+        return;
+    };
     let mut quals = build_qualifiers(stack, ctx.file_qual);
     if let Some(p_name) = out
         .items
@@ -1680,15 +1857,17 @@ fn check_numeric_value_fit(
         } => {
             let eff_digits = match trunc {
                 TruncationPolicy::TruncateToPic => digits.get(),
-                TruncationPolicy::FullBinaryRange => match *byte_width {
-                    1 => 3,
-                    2 => 5,
-                    3 => 8,
-                    4 => 10,
-                    5..=7 => 18,
-                    8 => 20,
-                    _ => 38,
-                },
+                TruncationPolicy::FullBinaryRange | TruncationPolicy::BinaryNoTrunc => {
+                    match *byte_width {
+                        1 => 3,
+                        2 => 5,
+                        3 => 8,
+                        4 => 10,
+                        5..=7 => 18,
+                        8 => 20,
+                        _ => 38,
+                    }
+                }
             };
             (i16::from(eff_digits), scale.get())
         }
@@ -2143,4 +2322,86 @@ const fn is_unsigned_numeric(ty: &HirType) -> bool {
         }
         _ => false,
     }
+}
+
+/// Replaces `(...)` repetition factors containing level-`78` integer constants with decimal counts.
+///
+/// # Arguments
+///
+/// * `raw` - Raw `PICTURE` string.
+/// * `ctx` - Active section layout context.
+#[must_use]
+fn substitute_picture_const_repetitions(raw: &str, ctx: &SectionLayoutCtx<'_>) -> String {
+    if !raw.contains('(') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(open) = rest.find('(') {
+        out.push_str(rest.get(..=open).unwrap_or(""));
+        let after_open = rest.get(open + 1..).unwrap_or("");
+        let Some(close) = after_open.find(')') else {
+            out.push_str(after_open);
+            return out;
+        };
+        let inner = after_open.get(..close).unwrap_or("").trim();
+        if !inner.is_empty()
+            && !inner.bytes().all(|b| b.is_ascii_digit())
+            && let Some(val) = eval_pic_const_expr(inner, ctx)
+        {
+            out.push_str(&val.to_string());
+        } else {
+            out.push_str(after_open.get(..close).unwrap_or(""));
+        }
+        out.push(')');
+        rest = after_open.get(close + 1..).unwrap_or("");
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Evaluates an additive/multiplicative integer expression over literals and level-`78` constants inside `PIC (...)`.
+///
+/// # Arguments
+///
+/// * `expr` - Trimmed expression inside `(...)`.
+/// * `ctx` - Active section layout context.
+#[must_use]
+fn eval_pic_const_expr(expr: &str, ctx: &SectionLayoutCtx<'_>) -> Option<i128> {
+    let s = expr.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((lhs, rhs)) = s.rsplit_once('+')
+        && !lhs.trim().is_empty()
+    {
+        return eval_pic_const_expr(lhs, ctx)?.checked_add(eval_pic_const_expr(rhs, ctx)?);
+    }
+    if let Some((lhs, rhs)) = s.rsplit_once('*') {
+        return eval_pic_const_expr(lhs, ctx)?.checked_mul(eval_pic_const_expr(rhs, ctx)?);
+    }
+    if let Ok(v) = s.parse::<i128>() {
+        return Some(v);
+    }
+    let sym = ctx.interner.lookup(s)?;
+    let ResolvedSymbol::Constant(HirConstValue::Decimal { text, scale, sign }) =
+        ctx.symtab.resolve_symbol_silent(ctx.scope, sym, &[])?
+    else {
+        return None;
+    };
+    if scale.get() != 0 {
+        return None;
+    }
+    let mag = ctx
+        .interner
+        .resolve_original(text)
+        .ok()?
+        .trim_start_matches(['+', '-'])
+        .parse::<i128>()
+        .ok()?;
+    Some(if sign == HirDecimalSign::Negative {
+        -mag
+    } else {
+        mag
+    })
 }

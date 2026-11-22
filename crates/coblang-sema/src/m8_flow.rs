@@ -3,6 +3,7 @@
 use coblang_common::{
     ByteOffset, DataItemId, DigitCount, LevelNumber, ProcedureId, ScaleFactor, SourceSpan,
 };
+use coblang_diag::{Diagnostic, DiagnosticCode};
 use coblang_hir::{
     BinaryEndianness, Comp6Mode, DataCategory, ExceptionCheckMask, HirBinOp, HirCondition,
     HirConstValue, HirDataItem, HirDecimalSign, HirEnvTargetKind, HirExpr, HirFigurative,
@@ -927,8 +928,28 @@ fn lower_set_to_value_action(
         crate::m11_pointers::lower_set_pointer_to_value(targets, val_hir, span, out, ctx);
         return;
     }
+    let bad_fig_rhs = matches!(
+        &val_hir,
+        HirExpr::Const {
+            value: HirConstValue::Figurative(fig),
+            ..
+        } if *fig != HirFigurative::Zero
+    );
     for target in targets {
         if let Some(dst_pl) = resolve_place(target, ctx) {
+            let dst_cat = dst_pl.effective_ty.category();
+            let valid_dst = matches!(
+                dst_cat,
+                DataCategory::Index | DataCategory::Numeric | DataCategory::BooleanBit
+            ) || (dst_cat == DataCategory::Alphanumeric
+                && val_cat == DataCategory::Index);
+            if bad_fig_rhs || !valid_dst {
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0008TypeMismatch,
+                    Some(span),
+                    String::from("invalid `SET` statement operand/target category"),
+                ));
+            }
             out.push(HirStmt::AssignArith {
                 targets: vec![(dst_pl, HirRounding::Truncate)],
                 expr: val_hir.clone(),
@@ -1018,6 +1039,12 @@ fn lower_single_set_action(
                 ctx,
             );
         }
+        SetAction::SetLocale { category, source } => {
+            crate::m09a_verbs::lower_set_locale_action(*category, source, span, out, ctx);
+        }
+        SetAction::FromLocale { targets, category } => {
+            crate::m09a_verbs::lower_from_locale_action(targets, *category, span, out, ctx);
+        }
     }
 }
 
@@ -1104,26 +1131,61 @@ fn lower_set_condition_88(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
-    let Some(ResolvedSymbol::Condition88(idx)) = ctx.symtab.resolve_symbol(
-        ctx.scope,
-        target.name.base,
-        &target.name.qualifiers,
-        target.span,
-        ctx.interner,
-        ctx.sink,
-    ) else {
+    let Some(c88) = ctx
+        .symtab
+        .resolve_symbol(
+            ctx.scope,
+            target.name.base,
+            &target.name.qualifiers,
+            target.span,
+            ctx.interner,
+            ctx.sink,
+        )
+        .and_then(|res| match res {
+            ResolvedSymbol::Condition88(idx) => ctx.layout.conditions_88.get(idx).cloned(),
+            _ => None,
+        })
+    else {
         return;
     };
-    let Some((parent_id, chosen_val)) = ctx.layout.conditions_88.get(idx).and_then(|c88| {
-        let val = match state {
-            TruthValue::True => c88.ranges.first().map(|(lo, _)| lo.clone()),
-            TruthValue::False => c88.false_value.clone(),
-        }?;
-        Some((c88.parent_item, val))
-    }) else {
+    let chosen_opt = match state {
+        TruthValue::True => c88.ranges.first().map(|(lo, _)| lo.clone()),
+        TruthValue::False => c88.false_value,
+    };
+    let Some(chosen_val) = chosen_opt else {
         return;
     };
-    let dst_place = build_parent_place_with_subscripts(parent_id, target, ctx);
+    let dst_place = build_parent_place_with_subscripts(c88.parent_item, target, ctx);
+    let val_incompatible = match dst_place.effective_ty.category() {
+        DataCategory::Numeric => match &chosen_val {
+            HirConstValue::Decimal { .. }
+            | HirConstValue::Float(_)
+            | HirConstValue::Figurative(HirFigurative::Zero) => false,
+            HirConstValue::Bytes(_)
+            | HirConstValue::NationalBytes(_)
+            | HirConstValue::Utf8Bytes(_)
+            | HirConstValue::Figurative(_) => true,
+        },
+        DataCategory::Alphabetic
+        | DataCategory::Alphanumeric
+        | DataCategory::AlphanumericEdited => {
+            matches!(
+                chosen_val,
+                HirConstValue::Decimal { .. } | HirConstValue::Float(_)
+            )
+        }
+        _ => false,
+    };
+    if val_incompatible {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(span),
+            String::from(
+                "invalid `SET` statement: condition-name value conflicts with parent type",
+            ),
+        ));
+        return;
+    }
     out.push(HirStmt::Move {
         src: HirExpr::Const {
             value: chosen_val,

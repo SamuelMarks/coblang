@@ -120,6 +120,8 @@ version = "0.1.0"
 dependencies = [
  "coblang-common",
  "coblang-diag",
+ "coblang-dynload",
+ "coblang-hir",
  "coblang-mlir",
  "coblang-pp",
  "coblang-rt-abi",

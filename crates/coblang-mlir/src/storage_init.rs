@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use coblang_common::{CoblangError, DataItemId, FeatureTag, LevelNumber, ProgramUnitId, Result};
+use coblang_common::{DataItemId, LevelNumber, ProgramUnitId, Result};
 use coblang_decimal::{FixedDecimal, OverpunchDialect, PackedSignPolicy};
 use coblang_diag::{SourceMap, SymbolInterner};
 use coblang_hir::{
@@ -124,6 +124,7 @@ pub const fn make_runtime_field_spec(ty: HirType, fmt: HirProgramFormatting) -> 
         HirSignConvention::IbmMainframe => {
             (OverpunchDialect::Cobol85Standard, PackedSignPolicy::Ibm)
         }
+        HirSignConvention::MicroFocus => (OverpunchDialect::MicroFocus, PackedSignPolicy::Gnu),
         HirSignConvention::EbcdicNative => (OverpunchDialect::EbcdicIbm, PackedSignPolicy::Ibm),
     };
     RuntimeFieldSpec {
@@ -138,26 +139,13 @@ pub const fn make_runtime_field_spec(ty: HirType, fmt: HirProgramFormatting) -> 
     }
 }
 
-/// Validates that `ty` is supported in Milestone M5–M7 and returns its alignment (`1..=16`).
+/// Returns the required ABI byte alignment (`1..=16`) for any [`HirType`].
 ///
 /// # Arguments
 ///
-/// * `ty` - HIR type to validate.
-/// * `source_map` - Source map for diagnostics.
-/// * `span` - Item source span.
-///
-/// # Errors
-///
-/// Returns [`CoblangError::UnimplementedFeature`] on M9/M17/M20 types (`ODO`, `National`, `Utf8`, `Bit`, `ObjectRef`).
-pub fn validate_supported_type(
-    ty: &HirType,
-    source_map: &SourceMap,
-    span: coblang_common::SourceSpan,
-) -> Result<u32> {
-    let loc_str = source_map.resolve_span(span).map_or_else(
-        |_| String::from("<unknown>:1:1"),
-        |r| format!("{}:{}:{}", r.file_path, r.line.get(), r.column.get()),
-    );
+/// * `ty` - HIR type whose storage alignment is queried.
+#[must_use]
+pub const fn required_type_alignment(ty: &HirType) -> u32 {
     match ty {
         HirType::Alphabetic { .. }
         | HirType::Alphanumeric { .. }
@@ -166,32 +154,28 @@ pub fn validate_supported_type(
         | HirType::PackedDecimal { .. }
         | HirType::NumericEdited { .. }
         | HirType::Group { .. }
-        | HirType::Utf8 { .. } => Ok(1),
-        HirType::BinaryInt { byte_width, .. } => Ok(match *byte_width {
+        | HirType::Utf8 { .. }
+        | HirType::Bit { .. } => 1,
+        HirType::BinaryInt { byte_width, .. } => match *byte_width {
             1 => 1,
             2 => 2,
             3..=4 => 4,
             5..=8 => 8,
             _ => 16,
-        }),
-        HirType::FloatBinary { width } => Ok(match width {
+        },
+        HirType::FloatBinary { width } => match width {
             coblang_hir::FloatBinaryWidth::Bits32 => 4,
             coblang_hir::FloatBinaryWidth::Bits64 => 8,
             coblang_hir::FloatBinaryWidth::Bits128 => 16,
-        }),
-        HirType::FloatDecimal { width } => Ok(match width {
+        },
+        HirType::FloatDecimal { width } => match width {
             coblang_hir::FloatDecimalWidth::Decimal64 => 8,
             coblang_hir::FloatDecimalWidth::Decimal128 => 16,
-        }),
+        },
         HirType::Pointer | HirType::ProgramPointer | HirType::Index | HirType::ObjectRef { .. } => {
-            Ok(8)
+            8
         }
-        HirType::National { .. } | HirType::NationalEdited { .. } => Ok(2),
-        HirType::Bit { .. } => Err(CoblangError::UnimplementedFeature {
-            feature: FeatureTag::DialectIso2023,
-            construct: String::from("USAGE BIT"),
-            location: loc_str,
-        }),
+        HirType::National { .. } | HirType::NationalEdited { .. } => 2,
     }
 }
 
@@ -206,7 +190,7 @@ pub fn validate_supported_type(
 ///
 /// # Errors
 ///
-/// Returns [`CoblangError::UnimplementedFeature`] on `EXTERNAL`, `BASED`, `LINKAGE`, `FILE`, or `ODO` items.
+/// Returns [`coblang_common::CoblangError`] if pre-encoding an initial `VALUE` buffer fails.
 pub fn build_program_storage_plan(
     prog: &HirProgram,
     prog_sym: &str,
@@ -228,7 +212,7 @@ pub fn build_program_storage_plan(
 ///
 /// # Errors
 ///
-/// Returns [`CoblangError::UnimplementedFeature`] on `FILE` or unimplemented `USAGE` items.
+/// Returns [`coblang_common::CoblangError`] if pre-encoding an initial `VALUE` buffer fails.
 pub fn build_program_storage_plan_with_owners(
     prog: &HirProgram,
     prog_sym: &str,
@@ -236,6 +220,7 @@ pub fn build_program_storage_plan_with_owners(
     source_map: &SourceMap,
     interner: &SymbolInterner,
 ) -> Result<ProgramStoragePlan> {
+    let _ = source_map;
     let mut plan = ProgramStoragePlan {
         roots: Vec::new(),
         items: vec![None; prog.data_items.len()],
@@ -272,7 +257,7 @@ pub fn build_program_storage_plan_with_owners(
         {
             continue;
         }
-        let align = validate_supported_type(&item.ty, source_map, item.span)?;
+        let align = required_type_alignment(&item.ty);
 
         let root_id = resolve_primary_root_id(item, &prog.data_items);
         let root_sec = prog
@@ -402,7 +387,7 @@ fn upsert_storage_root(
     let (root_id, root_sec, root_sym) = root_meta;
     let (align, req_root_len, item_off) = sizing;
     if let Some(&r_idx) = root_idx_by_id.get(&root_id) {
-        if let Some(existing) = plan.roots.get_mut(r_idx) {
+        for existing in plan.roots.iter_mut().skip(r_idx).take(1) {
             existing.alignment = existing.alignment.max(align);
             existing.byte_size = existing.byte_size.max(req_root_len.max(1));
             if matches!(item.ty, HirType::Pointer | HirType::ProgramPointer)
@@ -619,9 +604,6 @@ fn populate_initial_root_images(
         ) {
             continue;
         }
-        let Some(val) = &item.initial_value else {
-            continue;
-        };
         let Some(Some(loc)) = plan.items.get(item.id.as_u32() as usize) else {
             continue;
         };
@@ -635,6 +617,26 @@ fn populate_initial_root_images(
         if init_bytes.is_empty() {
             continue;
         }
+        if let Some(multi) = prog.table_init_values.get(&item.id) {
+            let mut flat_idx = 0_usize;
+            apply_across_dims(
+                init_bytes,
+                loc.base_byte_offset as usize,
+                loc.elem_byte_len as usize,
+                &item.dimensions,
+                |slice| {
+                    if let Some(v) = multi.get(flat_idx) {
+                        encode_const_into_slice(v, slice, &loc.field_spec.desc, interner)?;
+                    }
+                    flat_idx = flat_idx.saturating_add(1);
+                    Ok(())
+                },
+            )?;
+            continue;
+        }
+        let Some(val) = &item.initial_value else {
+            continue;
+        };
         apply_across_dims(
             init_bytes,
             loc.base_byte_offset as usize,
@@ -661,13 +663,7 @@ fn build_root_startup_init_plan(
     let mut entries = Vec::new();
     let idx = root_id.as_u32() as usize;
     for base_item in prog.data_items.get(idx..=idx).unwrap_or(&[]) {
-        collect_item_or_group_init_entries(
-            base_item,
-            prog,
-            interner,
-            ElementaryDimInclusion::IncludeSelfDimensions,
-            &mut entries,
-        )?;
+        collect_item_or_group_init_entries(base_item, &[], prog, interner, &mut entries)?;
     }
     Ok(encode_init_plan(&DecodedInitPlan {
         filler_policy: FillerPolicy::IncludeFiller,
@@ -789,7 +785,7 @@ fn encode_default_category_bytes(slice: &mut [u8], desc: &MoveFieldDesc) {
 ///
 /// # Errors
 ///
-/// Returns [`CoblangError`] if decimal literal parsing or target encoding fails.
+/// Returns [`coblang_common::CoblangError`] if decimal literal parsing or target encoding fails.
 pub fn encode_const_into_slice(
     val: &HirConstValue,
     slice: &mut [u8],
@@ -839,7 +835,7 @@ pub fn encode_const_into_slice(
 ///
 /// # Errors
 ///
-/// Returns [`CoblangError::DecimalDomain`] if `text` is invalid.
+/// Returns [`coblang_common::CoblangError::DecimalDomain`] if `text` is invalid.
 pub fn parse_scientific_or_decimal(text: &str) -> Result<FixedDecimal> {
     if let Some(e_pos) = text.find(['e', 'E']) {
         let (mant_str, exp_part) = text.split_at(e_pos);
@@ -913,9 +909,120 @@ pub fn format_hir_decimal_ascii(
 ///
 /// # Errors
 ///
-/// Returns [`CoblangError`] if pre-encoding an item's `VALUE` fails.
+/// Returns [`coblang_common::CoblangError`] if pre-encoding an item's `VALUE` fails.
 pub fn build_serialized_init_plan(
     target: &HirPlace,
+    filler: HirInitFiller,
+    value_mode: HirInitValueMode,
+    prog: &HirProgram,
+    interner: &SymbolInterner,
+) -> Result<Vec<u8>> {
+    let zero_outer = vec![0_usize; target.subscripts.len()];
+    build_serialized_init_plan_for_outer(target, &zero_outer, filler, value_mode, prog, interner)
+}
+
+/// Pre-encoded `INITIALIZE ... TO VALUE` plan associated with one outer table element offset.
+pub struct SubscriptedInitPlan {
+    /// Byte offset of the outer subscripted element relative to the unsubscripted table base.
+    pub rel_offset: u32,
+    /// Serialized [`DecodedInitPlan`] payload for that element coordinate.
+    pub plan_bytes: Vec<u8>,
+}
+
+/// Enumerates [`SubscriptedInitPlan`] entries when a subscripted `INITIALIZE ... TO VALUE` target contains multi-`VALUES` table items.
+///
+/// # Arguments
+///
+/// * `target` - Resolved subscripted target [`HirPlace`].
+/// * `filler` - `WITH FILLER` inclusion policy.
+/// * `value_mode` - `TO VALUE` restoration policy.
+/// * `prog` - Enclosing [`HirProgram`].
+/// * `interner` - Symbol interner for literal text decoding.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if pre-encoding an item's `VALUE` fails.
+pub fn enumerate_subscripted_init_plans(
+    target: &HirPlace,
+    filler: HirInitFiller,
+    value_mode: HirInitValueMode,
+    prog: &HirProgram,
+    interner: &SymbolInterner,
+) -> Result<Option<Vec<SubscriptedInitPlan>>> {
+    if target.subscripts.is_empty()
+        || target.refmod.is_some()
+        || value_mode == HirInitValueMode::DefaultCategory
+        || !subtree_has_table_values(target.item, prog)
+    {
+        return Ok(None);
+    }
+    let Some(base_item) = prog.data_items.get(target.item.as_u32() as usize) else {
+        return Ok(None);
+    };
+    let outer_dims = base_item
+        .dimensions
+        .get(..target.subscripts.len())
+        .unwrap_or(&[]);
+    if outer_dims.is_empty() {
+        return Ok(None);
+    }
+    let mut coords_list = Vec::new();
+    let mut scratch = Vec::with_capacity(outer_dims.len());
+    collect_dim_coords(outer_dims, 0, &mut scratch, &mut coords_list);
+    let mut out = Vec::with_capacity(coords_list.len());
+    for (rel_off, coords) in coords_list {
+        let plan_bytes = build_serialized_init_plan_for_outer(
+            target, &coords, filler, value_mode, prog, interner,
+        )?;
+        out.push(SubscriptedInitPlan {
+            rel_offset: rel_off,
+            plan_bytes,
+        });
+    }
+    Ok((!out.is_empty()).then_some(out))
+}
+
+/// Returns `true` if `item_id` or any descendant of `item_id` has an entry in `prog.table_init_values`.
+///
+/// # Arguments
+///
+/// * `item_id` - Root or target [`DataItemId`].
+/// * `prog` - Enclosing [`HirProgram`].
+fn subtree_has_table_values(item_id: DataItemId, prog: &HirProgram) -> bool {
+    if prog.table_init_values.contains_key(&item_id) {
+        return true;
+    }
+    let start_idx = (item_id.as_u32() as usize).saturating_add(1);
+    for cand in prog.data_items.get(start_idx..).unwrap_or(&[]) {
+        if matches!(
+            cand.level,
+            LevelNumber::Condition88 | LevelNumber::Constant78 | LevelNumber::Renames66
+        ) {
+            continue;
+        }
+        if !is_descendant_of(cand, item_id, &prog.data_items) {
+            break;
+        }
+        if prog.table_init_values.contains_key(&cand.id) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Builds a serialized [`DecodedInitPlan`] for `target` at outer subscript coordinates `outer_coords`.
+///
+/// # Arguments
+///
+/// * `target` - Resolved target [`HirPlace`].
+/// * `outer_coords` - Zero-based outer subscript coordinates (`len == target.subscripts.len()`).
+/// * `filler` - `WITH FILLER` inclusion policy.
+/// * `value_mode` - `TO VALUE` restoration policy.
+/// * `prog` - Enclosing [`HirProgram`].
+/// * `interner` - Symbol interner for literal text decoding.
+fn build_serialized_init_plan_for_outer(
+    target: &HirPlace,
+    outer_coords: &[usize],
     filler: HirInitFiller,
     value_mode: HirInitValueMode,
     prog: &HirProgram,
@@ -928,6 +1035,7 @@ pub fn build_serialized_init_plan(
     let to_value_mask = match value_mode {
         HirInitValueMode::DefaultCategory => InitCategoryMask::NONE,
         HirInitValueMode::RestoreValue => InitCategoryMask::ALL,
+        HirInitValueMode::RestoreCategory(cat) => InitCategoryMask::from_category(cat),
     };
 
     if target.refmod.is_some() {
@@ -952,13 +1060,7 @@ pub fn build_serialized_init_plan(
     let mut entries = Vec::new();
     let idx = target.item.as_u32() as usize;
     for base_item in prog.data_items.get(idx..=idx).unwrap_or(&[]) {
-        collect_item_or_group_init_entries(
-            base_item,
-            prog,
-            interner,
-            ElementaryDimInclusion::SingleElement,
-            &mut entries,
-        )?;
+        collect_item_or_group_init_entries(base_item, outer_coords, prog, interner, &mut entries)?;
     }
 
     Ok(encode_init_plan(&DecodedInitPlan {
@@ -969,13 +1071,61 @@ pub fn build_serialized_init_plan(
     }))
 }
 
-/// Policy controlling whether `base_item.dimensions` are encoded into an elementary [`RuntimeInitEntry`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ElementaryDimInclusion {
-    /// Include `base_item.dimensions` (used for root `77` table startup initialization).
-    IncludeSelfDimensions,
-    /// Omit `base_item.dimensions` (used for `INITIALIZE` on an already-subscripted elementary item).
-    SingleElement,
+/// Enumerates `(byte_offset, zero_based_coords)` across `dims` in row-major order.
+///
+/// # Arguments
+///
+/// * `dims` - Slice of [`HirOccursDim`] dimensions.
+/// * `acc_off` - Accumulated byte offset so far.
+/// * `cur_coords` - Working coordinate stack.
+/// * `out` - Output vector of `(byte_offset, coords)` pairs.
+fn collect_dim_coords(
+    dims: &[HirOccursDim],
+    acc_off: u32,
+    cur_coords: &mut Vec<usize>,
+    out: &mut Vec<(u32, Vec<usize>)>,
+) {
+    if let Some((first, rest)) = dims.split_first() {
+        let count = first.max.clamp(1, 65_536) as usize;
+        for idx in 0..count {
+            cur_coords.push(idx);
+            let step = u32::try_from(idx)
+                .unwrap_or(0)
+                .saturating_mul(first.element_byte_stride);
+            collect_dim_coords(rest, acc_off.saturating_add(step), cur_coords, out);
+            let _ = cur_coords.pop();
+        }
+    } else {
+        out.push((acc_off, cur_coords.clone()));
+    }
+}
+
+/// Computes the row-major flat index across `all_dims` from `outer_coords` followed by `inner_coords`.
+///
+/// # Arguments
+///
+/// * `all_dims` - Complete outer-to-inner dimension slice of the item.
+/// * `outer_coords` - Outer subscript coordinates.
+/// * `inner_coords` - Inner occurrence coordinates.
+fn row_major_flat_index(
+    all_dims: &[HirOccursDim],
+    outer_coords: &[usize],
+    inner_coords: &[usize],
+) -> usize {
+    let mut flat = 0_usize;
+    for (dim_idx, dim) in all_dims.iter().enumerate() {
+        let coord = if let Some(&c) = outer_coords.get(dim_idx) {
+            c
+        } else {
+            inner_coords
+                .get(dim_idx.saturating_sub(outer_coords.len()))
+                .copied()
+                .unwrap_or(0)
+        };
+        let extent = dim.max.max(1) as usize;
+        flat = flat.saturating_mul(extent).saturating_add(coord);
+    }
+    flat
 }
 
 /// Appends [`RuntimeInitEntry`] records for `base_item` (either a `Group`'s elementary descendants or a single elementary item).
@@ -983,43 +1133,30 @@ enum ElementaryDimInclusion {
 /// # Arguments
 ///
 /// * `base_item` - Target root or `INITIALIZE` item.
+/// * `outer_coords` - Zero-based outer subscript coordinates (`empty` when unsubscripted).
 /// * `prog` - Enclosing [`HirProgram`].
 /// * `interner` - Symbol interner.
-/// * `dim_inclusion` - [`ElementaryDimInclusion`] mode (`IncludeSelfDimensions` vs `SingleElement`).
 /// * `entries` - Output entry accumulator.
 fn collect_item_or_group_init_entries(
     base_item: &HirDataItem,
+    outer_coords: &[usize],
     prog: &HirProgram,
     interner: &SymbolInterner,
-    dim_inclusion: ElementaryDimInclusion,
     entries: &mut Vec<RuntimeInitEntry>,
 ) -> Result<()> {
     if matches!(base_item.ty, HirType::Group { .. }) {
-        return collect_group_init_entries(base_item, prog, interner, entries);
+        return collect_group_init_entries(base_item, outer_coords, prog, interner, entries);
     }
-    let desc = make_runtime_field_spec(base_item.ty.clone(), prog.formatting).desc;
-    let len = base_item.ty.static_byte_size().max(1);
-    let vb =
-        encode_effective_init_value(base_item, &prog.data_items, len as usize, &desc, interner)?;
-    let dims = if dim_inclusion == ElementaryDimInclusion::IncludeSelfDimensions {
-        base_item
-            .dimensions
-            .iter()
-            .map(|d| (d.max.max(1), d.element_byte_stride))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    entries.push(RuntimeInitEntry {
-        offset: 0,
-        dims,
-        byte_len: len,
-        desc,
-        filler: FillerMembership::NamedField,
-        redefines: RedefinesMembership::PrimaryStorage,
-        value_bytes: vb,
-    });
-    Ok(())
+    append_elementary_init_entries(
+        base_item,
+        0,
+        outer_coords,
+        FillerMembership::NamedField,
+        RedefinesMembership::PrimaryStorage,
+        prog,
+        interner,
+        entries,
+    )
 }
 
 /// Collects [`RuntimeInitEntry`] records for all elementary descendants of `group_item`.
@@ -1027,16 +1164,18 @@ fn collect_item_or_group_init_entries(
 /// # Arguments
 ///
 /// * `group_item` - Target group [`HirDataItem`].
+/// * `outer_coords` - Zero-based outer subscript coordinates (`empty` when unsubscripted).
 /// * `prog` - Enclosing [`HirProgram`].
 /// * `interner` - Symbol interner.
 /// * `entries` - Output entry accumulator.
 fn collect_group_init_entries(
     group_item: &HirDataItem,
+    outer_coords: &[usize],
     prog: &HirProgram,
     interner: &SymbolInterner,
     entries: &mut Vec<RuntimeInitEntry>,
 ) -> Result<()> {
-    let base_dim_depth = group_item.dimensions.len();
+    let base_dim_depth = outer_coords.len();
     let start_idx = (group_item.id.as_u32() as usize).saturating_add(1);
     let tail = prog.data_items.get(start_idx..).unwrap_or(&[]);
     let mut odo_objects = BTreeSet::new();
@@ -1073,15 +1212,6 @@ fn collect_group_init_entries(
             .byte_offset
             .as_u32()
             .saturating_sub(group_item.byte_offset.as_u32());
-        let elem_len = cand.ty.static_byte_size().max(1);
-        let desc = make_runtime_field_spec(cand.ty.clone(), prog.formatting).desc;
-        let vb = encode_effective_init_value(
-            cand,
-            &prog.data_items,
-            elem_len as usize,
-            &desc,
-            interner,
-        )?;
         let filler = if cand.name.is_none() {
             FillerMembership::FillerField
         } else {
@@ -1094,21 +1224,86 @@ fn collect_group_init_entries(
         } else {
             RedefinesMembership::PrimaryStorage
         };
-        let inner_dims = cand.dimensions.get(base_dim_depth..).unwrap_or(&[]);
-        let dims = inner_dims
-            .iter()
-            .map(|d| (d.max.max(1), d.element_byte_stride))
-            .collect();
-        entries.push(RuntimeInitEntry {
-            offset: rel_off,
-            dims,
-            byte_len: elem_len,
-            desc,
+        append_elementary_init_entries(
+            cand,
+            rel_off,
+            outer_coords,
             filler,
             redefines,
-            value_bytes: vb,
-        });
+            prog,
+            interner,
+            entries,
+        )?;
     }
+    Ok(())
+}
+
+/// Appends one or more [`RuntimeInitEntry`] records for an elementary item (expanding per-occurrence `VALUES` lists when present).
+///
+/// # Arguments
+///
+/// * `cand` - Elementary [`HirDataItem`].
+/// * `rel_off` - Relative byte offset of element `(1, ...)` from the target base.
+/// * `outer_coords` - Zero-based outer subscript coordinates already applied on the target.
+/// * `filler` - `FILLER` membership classification.
+/// * `redefines` - `REDEFINES` / ODO-object alias classification.
+/// * `prog` - Enclosing [`HirProgram`].
+/// * `interner` - Symbol interner.
+/// * `entries` - Output entry accumulator.
+#[allow(clippy::too_many_arguments)]
+fn append_elementary_init_entries(
+    cand: &HirDataItem,
+    rel_off: u32,
+    outer_coords: &[usize],
+    filler: FillerMembership,
+    redefines: RedefinesMembership,
+    prog: &HirProgram,
+    interner: &SymbolInterner,
+    entries: &mut Vec<RuntimeInitEntry>,
+) -> Result<()> {
+    let elem_len = cand.ty.static_byte_size().max(1);
+    let desc = make_runtime_field_spec(cand.ty.clone(), prog.formatting).desc;
+    let inner_dims = cand.dimensions.get(outer_coords.len()..).unwrap_or(&[]);
+    if let Some(multi) = prog.table_init_values.get(&cand.id) {
+        let mut coords_list = Vec::new();
+        let mut scratch = Vec::with_capacity(inner_dims.len());
+        collect_dim_coords(inner_dims, 0, &mut scratch, &mut coords_list);
+        for (inner_off, inner_coords) in coords_list {
+            let flat_idx = row_major_flat_index(&cand.dimensions, outer_coords, &inner_coords);
+            let vb = if let Some(v) = multi.get(flat_idx) {
+                let mut buf = vec![0_u8; elem_len as usize];
+                encode_const_into_slice(v, &mut buf, &desc, interner)?;
+                Some(buf)
+            } else {
+                None
+            };
+            entries.push(RuntimeInitEntry {
+                offset: rel_off.saturating_add(inner_off),
+                dims: Vec::new(),
+                byte_len: elem_len,
+                desc: desc.clone(),
+                filler,
+                redefines,
+                value_bytes: vb,
+            });
+        }
+        return Ok(());
+    }
+    let vb =
+        encode_effective_init_value(cand, &prog.data_items, elem_len as usize, &desc, interner)?;
+    let dims = inner_dims
+        .iter()
+        .map(|d| (d.max.max(1), d.element_byte_stride))
+        .collect();
+    entries.push(RuntimeInitEntry {
+        offset: rel_off,
+        dims,
+        byte_len: elem_len,
+        desc,
+        filler,
+        redefines,
+        value_bytes: vb,
+    });
     Ok(())
 }
 

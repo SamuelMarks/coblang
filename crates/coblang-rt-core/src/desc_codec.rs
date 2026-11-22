@@ -320,6 +320,7 @@ fn write_field_spec_into(out: &mut Vec<u8>, spec: &RuntimeFieldSpec) {
     let ds_bit = match spec.desc.display_style {
         HirDisplayStyle::GnuPrettyWidth => 0_u8,
         HirDisplayStyle::IsoPicWidth => 4_u8,
+        HirDisplayStyle::GnuHardwareWidth => 16_u8,
     };
     let ps_bit = match spec.packed_sign_rule {
         PackedSignPolicy::Gnu => 0_u8,
@@ -344,7 +345,9 @@ fn read_field_spec_from(rdr: &mut ByteReader<'_>) -> Result<RuntimeFieldSpec> {
         2 => OverpunchDialect::EbcdicIbm,
         _ => OverpunchDialect::MicroFocus,
     };
-    let display_style = if (hdr & 4) != 0 {
+    let display_style = if (hdr & 16) != 0 {
+        HirDisplayStyle::GnuHardwareWidth
+    } else if (hdr & 4) != 0 {
         HirDisplayStyle::IsoPicWidth
     } else {
         HirDisplayStyle::GnuPrettyWidth
@@ -587,6 +590,7 @@ fn write_numeric_hir_type(out: &mut Vec<u8>, ty: &HirType) {
                 | (match trunc {
                     TruncationPolicy::TruncateToPic => 0,
                     TruncationPolicy::FullBinaryRange => 4,
+                    TruncationPolicy::BinaryNoTrunc => 8,
                 });
             out.push(flags);
         }
@@ -744,7 +748,9 @@ fn read_numeric_hir_type(tag: u8, rdr: &mut ByteReader<'_>) -> Result<HirType> {
             } else {
                 BinaryEndianness::Native
             };
-            let trunc = if (flags & 4) != 0 {
+            let trunc = if (flags & 8) != 0 {
+                TruncationPolicy::BinaryNoTrunc
+            } else if (flags & 4) != 0 {
                 TruncationPolicy::FullBinaryRange
             } else {
                 TruncationPolicy::TruncateToPic

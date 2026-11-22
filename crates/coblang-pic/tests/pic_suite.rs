@@ -1051,6 +1051,56 @@ fn move_engine_overflow_and_pretty_display_coverage() -> Result<()> {
     Ok(())
 }
 
+/// Verifies `GnuHardwareWidth` formatting on `5`..`7`-byte binaries and `P`-scaled integer-to-alpha moves.
+#[test]
+fn hardware_width_display_and_p_scaled_alpha_move_coverage() -> Result<()> {
+    use coblang_hir::HirDisplayStyle;
+
+    let d2 = DigitCount::try_new(2)?;
+    let mut hw_zd = MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
+        digits: d2,
+        scale: ScaleFactor::ZERO,
+        sign: NumericSignSpec::Unsigned,
+        blank_zero: BlankZeroSpec::RetainZero,
+    });
+    hw_zd.display_style = HirDisplayStyle::GnuHardwareWidth;
+    assert_eq!(format_field_for_display(b"42", &hw_zd)?, b"42");
+    for (bw, exp_len) in [(5_u8, 13_usize), (6, 15), (7, 17)] {
+        let mut hw_bin = MoveFieldDesc::standard_gnu(HirType::BinaryInt {
+            byte_width: bw,
+            digits: d2,
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Unsigned,
+            endian: BinaryEndianness::BigEndian,
+            trunc: TruncationPolicy::BinaryNoTrunc,
+        });
+        hw_bin.display_style = HirDisplayStyle::GnuHardwareWidth;
+        let raw_b = vec![0_u8; usize::from(bw)];
+        assert_eq!(format_field_for_display(&raw_b, &hw_bin)?.len(), exp_len);
+    }
+    let p_scaled_zd = MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
+        digits: DigitCount::try_new(1)?,
+        scale: ScaleFactor::try_new(-3)?,
+        sign: NumericSignSpec::Unsigned,
+        blank_zero: BlankZeroSpec::RetainZero,
+    });
+    let alpha4 = MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+        byte_len: 4,
+        justified: JustifiedSpec::Left,
+    });
+    let mut p_alpha = [0_u8; 4];
+    execute_move(
+        MoveSource::Field {
+            bytes: b"9",
+            desc: &p_scaled_zd,
+        },
+        &mut p_alpha,
+        &alpha4,
+    )?;
+    assert_eq!(&p_alpha, b"9000");
+    Ok(())
+}
+
 /// Verifies `store_decimal_to_field` `FlagOverflow` preservation and `check_field_is_numeric`.
 #[test]
 fn store_decimal_overflow_and_numeric_class_check_coverage() -> Result<()> {
@@ -1153,6 +1203,58 @@ fn store_decimal_overflow_and_numeric_class_check_coverage() -> Result<()> {
         )?,
         SizeErrorStatus::Overflowed
     );
+    Ok(())
+}
+
+/// Verifies `GnuPrettyWidth` vs `IsoPicWidth` negative-zero `COMP-3` truncation and `MicroFocus` odd-digit `COMP-6` checks.
+#[test]
+fn packed_neg_zero_and_mf_comp6_numeric_coverage() -> Result<()> {
+    use coblang_decimal::{HighOrderPolicy, PackedSignPolicy};
+    use coblang_pic::{check_field_is_numeric, store_decimal_to_field};
+
+    let sc0 = ScaleFactor::ZERO;
+    let mut pd_gnu = MoveFieldDesc::standard_gnu(HirType::PackedDecimal {
+        digits: DigitCount::ONE,
+        scale: sc0,
+        sign: Signedness::Signed,
+        unsigned_comp6: Comp6Mode::StandardComp3,
+    });
+    let mut pd_out = [0_u8; 1];
+    store_decimal_to_field(
+        &FixedDecimal::from_i64(-90),
+        &mut pd_out,
+        &pd_gnu,
+        RoundingMode::Truncation,
+        HighOrderPolicy::ModuloTruncate,
+    )?;
+    assert_eq!(pd_out, [0x0D]);
+    pd_gnu.display_style = coblang_hir::HirDisplayStyle::IsoPicWidth;
+    store_decimal_to_field(
+        &FixedDecimal::from_i64(-90),
+        &mut pd_out,
+        &pd_gnu,
+        RoundingMode::Truncation,
+        HighOrderPolicy::ModuloTruncate,
+    )?;
+    assert_eq!(pd_out, [0x0C]);
+
+    let mut mf_c6 = MoveFieldDesc::standard_gnu(HirType::PackedDecimal {
+        digits: DigitCount::try_new(3)?,
+        scale: sc0,
+        sign: Signedness::Unsigned,
+        unsigned_comp6: Comp6Mode::UnsignedComp6,
+    });
+    mf_c6.overpunch = OverpunchDialect::MicroFocus;
+    assert!(!check_field_is_numeric(
+        &[0x12, 0x34],
+        &mf_c6,
+        PackedSignPolicy::Gnu,
+    ));
+    assert!(check_field_is_numeric(
+        &[0x02, 0x34],
+        &mf_c6,
+        PackedSignPolicy::Gnu,
+    ));
     Ok(())
 }
 
@@ -1708,5 +1810,308 @@ fn m10_inspect_converting_and_zoned_coverage() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// Verifies `HirType::Bit` (`PIC 1(n)`), `HirType::Index`, and `HirType::ObjectRef` move, decode, overflow, and display branches.
+#[test]
+fn usage_bit_and_index_move_arith_display_coverage() -> Result<()> {
+    use coblang_decimal::{HighOrderPolicy, RoundingMode, SizeErrorStatus};
+    use coblang_pic::store_decimal_to_field;
+
+    let bit4_desc = MoveFieldDesc::standard_gnu(HirType::Bit { bit_len: 4 });
+    let bit8_desc = MoveFieldDesc::standard_gnu(HirType::Bit { bit_len: 8 });
+    let z2_desc = MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
+        digits: DigitCount::try_new(2)?,
+        scale: ScaleFactor::ZERO,
+        sign: NumericSignSpec::Unsigned,
+        blank_zero: BlankZeroSpec::RetainZero,
+    });
+
+    let mut b4 = [0_u8; 1];
+    execute_move(
+        MoveSource::Figurative(HirFigurative::HighValue),
+        &mut b4,
+        &bit4_desc,
+    )?;
+    assert_eq!(b4, [0x0F]);
+    assert_eq!(format_field_for_display(&b4, &bit4_desc)?, b"1111");
+    assert_eq!(
+        decode_numeric_field(&b4, &bit4_desc)?,
+        FixedDecimal::from_i64(15)
+    );
+
+    execute_move(
+        MoveSource::Figurative(HirFigurative::Zero),
+        &mut b4,
+        &bit4_desc,
+    )?;
+    assert_eq!(b4, [0x00]);
+    execute_move(
+        MoveSource::Figurative(HirFigurative::Quote),
+        &mut b4,
+        &bit4_desc,
+    )?;
+    assert_eq!(b4, [b'"' & 0x0F]);
+
+    execute_move(
+        MoveSource::Field {
+            bytes: b"10",
+            desc: &z2_desc,
+        },
+        &mut b4,
+        &bit4_desc,
+    )?;
+    assert_eq!(format_field_for_display(&b4, &bit4_desc)?, b"1010");
+
+    execute_move(
+        MoveSource::Field {
+            bytes: &[0xFF, 0x05],
+            desc: &bit8_desc,
+        },
+        &mut b4,
+        &bit4_desc,
+    )?;
+    assert_eq!(b4, [0x05]);
+
+    let in_range_res = store_decimal_to_field(
+        &FixedDecimal::from_i64(12),
+        &mut b4,
+        &bit4_desc,
+        RoundingMode::Truncation,
+        HighOrderPolicy::FlagOverflow,
+    )?;
+    assert!(!in_range_res.is_error());
+    assert_eq!(b4, [0x0C]);
+
+    let overflow_res = store_decimal_to_field(
+        &FixedDecimal::from_i64(19),
+        &mut b4,
+        &bit4_desc,
+        RoundingMode::Truncation,
+        HighOrderPolicy::FlagOverflow,
+    )?;
+    assert_eq!(overflow_res, SizeErrorStatus::Overflowed);
+    assert_eq!(b4, [0x0C]);
+
+    let mut b8 = [0_u8; 1];
+    execute_move(
+        MoveSource::Figurative(HirFigurative::HighValue),
+        &mut b8,
+        &bit8_desc,
+    )?;
+    assert_eq!(b8, [0xFF]);
+    execute_move(
+        MoveSource::Figurative(HirFigurative::Quote),
+        &mut b8,
+        &bit8_desc,
+    )?;
+    assert_eq!(b8, [b'"']);
+    let _ = store_decimal_to_field(
+        &FixedDecimal::from_i64(200),
+        &mut b8,
+        &bit8_desc,
+        RoundingMode::Truncation,
+        HighOrderPolicy::ModuloTruncate,
+    )?;
+    assert_eq!(b8, [200]);
+    Ok(())
+}
+
+/// Verifies empty `HirType::Bit` buffers and `HirType::Index` display formatting.
+#[test]
+fn usage_bit_empty_and_index_display_coverage() -> Result<()> {
+    use coblang_decimal::{HighOrderPolicy, RoundingMode};
+    use coblang_pic::store_decimal_to_field;
+
+    let bit4_desc = MoveFieldDesc::standard_gnu(HirType::Bit { bit_len: 4 });
+    let mut empty_bit: [u8; 0] = [];
+    let _ = store_decimal_to_field(
+        &FixedDecimal::from_i64(1),
+        &mut empty_bit,
+        &bit4_desc,
+        RoundingMode::Truncation,
+        HighOrderPolicy::ModuloTruncate,
+    )?;
+    let _ = format_field_for_display(&empty_bit, &bit4_desc)?;
+
+    let idx_desc = MoveFieldDesc::standard_gnu(HirType::Index);
+    let idx_bytes = 7_i64.to_ne_bytes();
+    assert_eq!(format_field_for_display(&idx_bytes, &idx_desc)?, b"7");
+
+    execute_move(
+        MoveSource::AlphanumericLiteral(b"1010"),
+        &mut empty_bit,
+        &bit4_desc,
+    )?;
+
+    Ok(())
+}
+
+/// Verifies `OverpunchDialect::EbcdicIbm`, `HirType::Utf8`, and `MoveSource::NationalLiteralUtf16Le`
+/// across `decode_numeric_field`, `format_field_for_display`, and `execute_move`.
+#[test]
+fn ebcdic_utf8_and_national_literal_move_and_display_coverage() -> Result<()> {
+    use coblang_common::{DigitCount, ScaleFactor};
+    use coblang_decimal::OverpunchDialect;
+    use coblang_hir::{BlankZeroSpec, JustifiedSpec, NumericSignSpec};
+    use coblang_pic::decode_numeric_field;
+
+    let mut ebcdic_alpha = MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+        byte_len: 2,
+        justified: JustifiedSpec::Left,
+    });
+    ebcdic_alpha.overpunch = OverpunchDialect::EbcdicIbm;
+
+    assert_eq!(
+        decode_numeric_field(&[0xF1, 0xF2], &ebcdic_alpha)?,
+        FixedDecimal::from_i64(12)
+    );
+    assert_eq!(
+        format_field_for_display(&[0xC1, 0xC2], &ebcdic_alpha)?,
+        b"AB"
+    );
+
+    let utf8_desc = MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 4 });
+    assert_eq!(
+        decode_numeric_field(b"34", &utf8_desc)?,
+        FixedDecimal::from_i64(34)
+    );
+    assert_eq!(format_field_for_display(b"HI", &utf8_desc)?, b"HI");
+
+    let ptr_desc = MoveFieldDesc::standard_gnu(HirType::Pointer);
+    assert!(decode_numeric_field(&[0; 8], &ptr_desc).is_err());
+
+    let nat_12: [u8; 4] = [b'1', 0, b'2', 0];
+    let mut u8_buf = [0_u8; 4];
+    execute_move(
+        MoveSource::NationalLiteralUtf16Le(&nat_12),
+        &mut u8_buf,
+        &utf8_desc,
+    )?;
+    assert_eq!(&u8_buf[..2], b"12");
+
+    let ascii_alpha = MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+        byte_len: 2,
+        justified: JustifiedSpec::Left,
+    });
+    assert_eq!(format_field_for_display(b"AB", &ascii_alpha)?, b"AB");
+    let mut a_buf = [0_u8; 2];
+    execute_move(
+        MoveSource::NationalLiteralUtf16Le(&nat_12),
+        &mut a_buf,
+        &ascii_alpha,
+    )?;
+    assert_eq!(&a_buf, b"12");
+
+    let mut e_buf = [0_u8; 2];
+    execute_move(
+        MoveSource::NationalLiteralUtf16Le(&nat_12),
+        &mut e_buf,
+        &ebcdic_alpha,
+    )?;
+    assert_eq!(e_buf, [0xF1, 0xF2]);
+
+    execute_move(
+        MoveSource::Decimal(FixedDecimal::from_i64(45)),
+        &mut e_buf,
+        &ebcdic_alpha,
+    )?;
+    assert_eq!(e_buf, [0xF4, 0xF5]);
+
+    let zoned_desc = MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
+        digits: DigitCount::try_new(2)?,
+        scale: ScaleFactor::ZERO,
+        sign: NumericSignSpec::Unsigned,
+        blank_zero: BlankZeroSpec::RetainZero,
+    });
+    let mut z_buf = *b"00";
+    execute_move(
+        MoveSource::NationalLiteralUtf16Le(&nat_12),
+        &mut z_buf,
+        &zoned_desc,
+    )?;
+    assert_eq!(&z_buf, b"12");
+    execute_move(
+        MoveSource::Field {
+            bytes: &z_buf,
+            desc: &zoned_desc,
+        },
+        &mut e_buf,
+        &ebcdic_alpha,
+    )?;
+    assert_eq!(e_buf, [0xF1, 0xF2]);
+
+    let mut ebcdic_nat = MoveFieldDesc::standard_gnu(HirType::National {
+        char_len: 2,
+        justified: JustifiedSpec::Left,
+    });
+    ebcdic_nat.overpunch = OverpunchDialect::EbcdicIbm;
+    let mut n_buf = [0_u8; 4];
+    execute_move(
+        MoveSource::AlphanumericLiteral(&[0xC1, 0xC2]),
+        &mut n_buf,
+        &ebcdic_nat,
+    )?;
+    assert_eq!(n_buf, [b'A', 0, b'B', 0]);
+
+    Ok(())
+}
+
+/// Verifies `NationalLiteralUtf16Le` / `Utf8Literal` moves into `National` and `EbcdicIbm` `NumericEdited` stores.
+#[test]
+fn ebcdic_numeric_edited_and_national_literal_targets_coverage() -> Result<()> {
+    use coblang_common::{DigitCount, ScaleFactor};
+    use coblang_decimal::{HighOrderPolicy, OverpunchDialect, RoundingMode};
+    use coblang_hir::{JustifiedSpec, PicEditOp};
+    use coblang_pic::store_decimal_to_field;
+
+    let nat_desc = MoveFieldDesc::standard_gnu(HirType::National {
+        char_len: 2,
+        justified: JustifiedSpec::Left,
+    });
+    let mut n_buf = [0_u8; 4];
+    execute_move(
+        MoveSource::NationalLiteralUtf16Le(&[b'X', 0, b'Y', 0]),
+        &mut n_buf,
+        &nat_desc,
+    )?;
+    assert_eq!(n_buf, [b'X', 0, b'Y', 0]);
+    execute_move(MoveSource::Utf8Literal(b"PQ"), &mut n_buf, &nat_desc)?;
+    assert_eq!(n_buf, [b'P', 0, b'Q', 0]);
+    assert_eq!(format_field_for_display(&n_buf, &nat_desc)?, b"PQ");
+
+    let u8_desc = MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 4 });
+    let mut u8_dst = [0_u8; 4];
+    execute_move(MoveSource::Utf8Literal(b"UV"), &mut u8_dst, &u8_desc)?;
+    assert_eq!(&u8_dst, b"UV  ");
+
+    let mut ebcdic_ned = MoveFieldDesc::standard_gnu(HirType::NumericEdited {
+        byte_len: 2,
+        digits: DigitCount::try_new(2)?,
+        scale: ScaleFactor::ZERO,
+        sign_capability: Signedness::Unsigned,
+        edit_ops: vec![PicEditOp::DigitSlot, PicEditOp::DigitSlot],
+        blank_zero: BlankZeroSpec::RetainZero,
+    });
+    ebcdic_ned.overpunch = OverpunchDialect::EbcdicIbm;
+    let mut ned_buf = [0_u8; 2];
+    let _ = store_decimal_to_field(
+        &FixedDecimal::from_i64(42),
+        &mut ned_buf,
+        &ebcdic_ned,
+        RoundingMode::Truncation,
+        HighOrderPolicy::ModuloTruncate,
+    )?;
+    assert_eq!(ned_buf, [0xF4, 0xF2]);
+
+    let sep_trail_desc = MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
+        digits: DigitCount::try_new(2)?,
+        scale: ScaleFactor::ZERO,
+        sign: NumericSignSpec::SeparateTrailing,
+        blank_zero: BlankZeroSpec::RetainZero,
+    });
+    assert_eq!(format_field_for_display(b"12+", &sep_trail_desc)?, b"12+");
+    assert_eq!(format_field_for_display(b"12-", &sep_trail_desc)?, b"12-");
     Ok(())
 }

@@ -1058,3 +1058,215 @@ fn m9_vendor_set_bound_free_and_continuation_coverage() -> Result<()> {
     assert_eq!(toks.len(), 0);
     Ok(())
 }
+
+/// Exercises `*<< ... *>>` block comments, `>>PUSH/POP SOURCE FORMAT`, `VARIABLE` format,
+/// fixed-form leading `*>`/`>>`, `$SET SSRANGE` validation, and `<builtin:xfhfcd3.cpy>`.
+#[test]
+fn block_comments_push_pop_variable_format_ssrange_and_xfhfcd3_coverage() -> Result<()> {
+    let mem = InMemoryCopybookResolver::new();
+    let cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    let fixed_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Fixed,
+        dialect_config: &cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &mem,
+    };
+    let mut sm = SourceMap::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 20);
+    let src = concat!(
+        "      >>POP SOURCE FORMAT\n",
+        "      >>PUSH SOURCE FORMAT\n",
+        "      >>SOURCE FORMAT IS VARIABLE\n",
+        "    *> floating comment starting before col 7\n",
+        "      >>DEFINE V1 AS 1\n",
+        "      >>TURN EC-ALL CHECKING OFF\n",
+        "      >>D DISPLAY \"ignored debug line\"\n",
+        "      >>D\n",
+        "*<< single line block comment *>>\n",
+        "*<<\n",
+        "multiline { ignored } text\n",
+        "*>>\n",
+        "      $SET SOURCEFORMAT \"VARIABLE\"\n",
+        "      $SET SSRANGE(1) SSRANGE \"2\" SSRANGE '2' SSRANGE (3) SSRANGE BOUND\n",
+        "      $SET SSRANGE NOSSRANGE NO-SSRANGE NOBOUND NO-BOUND\n",
+        "      $SET SSRANGE DPC-IN-DATA XML NO-DPC-IN-DATA NODPC-IN-DATA\n",
+        "      $SET SSRANGE ODOSLIDE SSRANGE SOURCEFORMAT\n",
+        "       01 FCD PIC X.\n",
+        "      >>POP SOURCE FORMAT\n",
+    );
+    let _ = preprocess_source_file(
+        "var_fmt.cob",
+        Path::new("."),
+        src,
+        &fixed_cfg,
+        &mut sm,
+        &mut sink,
+    )?;
+    assert!(!sink.has_errors(), "{:?}", sink.diagnostics());
+
+    let dbg_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Fixed,
+        dialect_config: &cfg,
+        debug_policy: DebugLinePolicy::CompileDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &mem,
+    };
+    let dbg_unit = preprocess_source_file(
+        "var_dbg.cob",
+        Path::new("."),
+        "      >>D DISPLAY \"kept\"\n",
+        &dbg_cfg,
+        &mut sm,
+        &mut sink,
+    )?;
+    assert!(dbg_unit.tokens.iter().any(|t| t.text == "DISPLAY"));
+
+    let mut err_sink = DiagnosticSink::new(WarningPolicy::new(), 20);
+    let bad_src = concat!(
+        "      $SET SSRANGE(0)\n",
+        "      $SET SSRANGE(4)\n",
+        "      $SET SSRANGE \"variable\"\n",
+        "*<<\n",
+        "unclosed at eof\n",
+    );
+    let _ = preprocess_source_file(
+        "bad_ssrange.cob",
+        Path::new("."),
+        bad_src,
+        &fixed_cfg,
+        &mut sm,
+        &mut err_sink,
+    )?;
+    assert_eq!(err_sink.diagnostics().len(), 3);
+    Ok(())
+}
+
+/// Covers free-format `>>D`/`>>d` debug lines (`StripDebugLines` & `CompileDebugLines`), `$SET DPC-IN-DATA`
+/// edge cases, `<builtin:gcwindow.cpy>` / `<builtin:screenio.cpy>`, and `MarginZone::AreaB` newline emission.
+#[test]
+fn free_debug_lines_dpc_in_data_builtin_copybooks_and_area_b_listing_coverage() -> Result<()> {
+    let fs_res = FilesystemCopybookResolver::default();
+    let cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    let mut sm = SourceMap::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 20);
+
+    let free_src = concat!(
+        "$SET DPC-IN-DATA=BOGUS\n",
+        "$SET DPC-IN-DATA\n",
+        ">>D DISPLAY \"stripped\"\n",
+        ">>d\n",
+        "COPY \"gcwindow.cpy\".\n",
+        "COPY \"SCREENIO.CPY\".\n",
+    );
+    let strip_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &fs_res,
+    };
+    let u1 = preprocess_source_file(
+        "free_dbg1.cob",
+        Path::new("."),
+        free_src,
+        &strip_cfg,
+        &mut sm,
+        &mut sink,
+    )?;
+    assert!(u1.tokens.len() > 2);
+
+    let keep_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &fs_res,
+    };
+    let u2 = preprocess_source_file(
+        "free_dbg2.cob",
+        Path::new("."),
+        concat!(
+            "SOURCE-COMPUTER. X WITH DEBUGGING MODE.\n",
+            ">>d DISPLAY \"kept\"\n",
+            ">>SOURCE FORMAT IS VARIABLE\n",
+            "        *> comment starting after col 7\n",
+        ),
+        &keep_cfg,
+        &mut sm,
+        &mut sink,
+    )?;
+    assert!(u2.tokens.iter().any(|t| t.text == "DISPLAY"));
+    assert!(
+        fs_res
+            .resolve_copybook("gcwindow", Some("SOMELIB"), Path::new("."))
+            .is_err()
+    );
+    Ok(())
+}
+
+/// Covers `MarginZone::AreaA`/`AreaB` newline emission, `SourceFormat::Auto` fixed detection,
+/// and free-format `AUTHOR.` comment paragraph termination.
+#[test]
+fn area_a_area_b_newline_and_auto_author_format_coverage() -> Result<()> {
+    let fs_res = FilesystemCopybookResolver::default();
+    let cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    let mut sm = SourceMap::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 20);
+
+    let sp = coblang_common::SourceSpan::new(
+        coblang_common::FileId::new(0),
+        coblang_common::ByteOffset::ZERO,
+        coblang_common::ByteLength::ZERO,
+        ExpansionId::ROOT,
+    );
+    let margin_a_tok = PpToken {
+        kind: PpTokenKind::Word,
+        text: String::from("P1."),
+        spacing: SpacingHint::Newline,
+        zone: MarginZone::AreaA,
+        span: sp,
+    };
+    let body_b_tok = PpToken {
+        kind: PpTokenKind::Word,
+        text: String::from("CONTINUE"),
+        spacing: SpacingHint::Newline,
+        zone: MarginZone::AreaB,
+        span: sp,
+    };
+    let rendered = emit_preprocessed_source("b.cob", &[margin_a_tok, body_b_tok]);
+    assert!(rendered.contains("       P1."));
+    assert!(rendered.contains("           CONTINUE"));
+
+    let auto_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Auto,
+        dialect_config: &cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &fs_res,
+    };
+    let _ = preprocess_source_file(
+        "auto_fixed.cob",
+        Path::new("."),
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. AF1.\n",
+        &auto_cfg,
+        &mut sm,
+        &mut sink,
+    )?;
+    let strip_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &fs_res,
+    };
+    let _ = preprocess_source_file(
+        "free_author.cob",
+        Path::new("."),
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. FA1.\nAUTHOR.\nwritten in free format\nDATE-WRITTEN. today.\nDATA DIVISION.\n01 DEBUGGING PIC X.\n",
+        &strip_cfg,
+        &mut sm,
+        &mut sink,
+    )?;
+    Ok(())
+}

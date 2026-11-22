@@ -13,6 +13,10 @@ pub enum WarningGroup {
     Obsolete,
     /// Incompatible or larger `REDEFINES` declarations (`-Wredefinition`).
     Redefinition,
+    /// Definite overlapping `MOVE` source/destination slices (`-Woverlap`).
+    Overlap,
+    /// Potential dynamic overlapping `MOVE` slices (`-Wpossible-overlap`).
+    PossibleOverlap,
     /// Potential literal or field truncation (`-Wtruncate`).
     Truncate,
     /// Strict category/type checking warnings (`-Wstrict-typing`).
@@ -31,6 +35,8 @@ pub enum WarningGroup {
     CallParams,
     /// Non-standard vendor dialect extensions (`-Wdialect`).
     DialectExtension,
+    /// Unfinished or pending implementation features (`-Wunfinished` / `-Wpending`).
+    Unfinished,
     /// Unreachable statements following `GO TO` / `STOP RUN` (`-Wunreachable`).
     Unreachable,
     /// Declared but unreferenced data items or paragraphs (`-Wunused`).
@@ -43,6 +49,8 @@ impl WarningGroup {
         Self::Archaic,
         Self::Obsolete,
         Self::Redefinition,
+        Self::Overlap,
+        Self::PossibleOverlap,
         Self::Truncate,
         Self::StrictTyping,
         Self::ImplicitDefine,
@@ -52,6 +60,7 @@ impl WarningGroup {
         Self::ColumnOverflow,
         Self::CallParams,
         Self::DialectExtension,
+        Self::Unfinished,
         Self::Unreachable,
         Self::Unused,
     ];
@@ -60,12 +69,15 @@ impl WarningGroup {
     pub const WALL_GROUPS: &'static [Self] = &[
         Self::Obsolete,
         Self::Redefinition,
+        Self::Overlap,
+        Self::PossibleOverlap,
         Self::Truncate,
         Self::ImplicitDefine,
         Self::Parentheses,
         Self::Terminator,
         Self::ColumnOverflow,
         Self::CallParams,
+        Self::Unfinished,
     ];
 
     /// Canonical CLI flag stem (following `-W` or `-Wno-`).
@@ -75,6 +87,8 @@ impl WarningGroup {
             Self::Archaic => "archaic",
             Self::Obsolete => "obsolete",
             Self::Redefinition => "redefinition",
+            Self::Overlap => "overlap",
+            Self::PossibleOverlap => "possible-overlap",
             Self::Truncate => "truncate",
             Self::StrictTyping => "strict-typing",
             Self::ImplicitDefine => "implicit-define",
@@ -84,6 +98,7 @@ impl WarningGroup {
             Self::ColumnOverflow => "column-overflow",
             Self::CallParams => "call-params",
             Self::DialectExtension => "dialect",
+            Self::Unfinished => "unfinished",
             Self::Unreachable => "unreachable",
             Self::Unused => "unused",
         }
@@ -99,7 +114,9 @@ impl WarningGroup {
         match name {
             "archaic" | "segment" => Some(Self::Archaic),
             "obsolete" => Some(Self::Obsolete),
-            "redefinition" | "possible-overlap" => Some(Self::Redefinition),
+            "redefinition" => Some(Self::Redefinition),
+            "overlap" => Some(Self::Overlap),
+            "possible-overlap" => Some(Self::PossibleOverlap),
             "truncate" | "truncation" | "possible-truncate" => Some(Self::Truncate),
             "strict-typing" | "typing" | "constant-expression" | "constant-numlit-expression" => {
                 Some(Self::StrictTyping)
@@ -111,9 +128,8 @@ impl WarningGroup {
             "column-overflow" => Some(Self::ColumnOverflow),
             "call-params" => Some(Self::CallParams),
             "dialect" | "additional" | "others" | "any-length" | "ibm-cdf" | "recording-mode"
-            | "unfinished" | "pending" | "unsupported" | "ignored-error" => {
-                Some(Self::DialectExtension)
-            }
+            | "unsupported" | "ignored-error" => Some(Self::DialectExtension),
+            "unfinished" | "pending" => Some(Self::Unfinished),
             "unreachable"
             | "goto-section"
             | "goto-different-section"
@@ -171,9 +187,12 @@ impl WarningPolicy {
             let default_level = match grp {
                 WarningGroup::Obsolete
                 | WarningGroup::Redefinition
+                | WarningGroup::Overlap
                 | WarningGroup::ColumnOverflow
-                | WarningGroup::CallParams => GroupLevel::Warn,
+                | WarningGroup::CallParams
+                | WarningGroup::Unfinished => GroupLevel::Warn,
                 WarningGroup::Archaic
+                | WarningGroup::PossibleOverlap
                 | WarningGroup::Truncate
                 | WarningGroup::StrictTyping
                 | WarningGroup::ImplicitDefine

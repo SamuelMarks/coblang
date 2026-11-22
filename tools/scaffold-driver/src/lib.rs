@@ -1,18 +1,25 @@
-//! Minimal zero-compiler scaffold CLI driver and compatibility shims (`coblang`, `cobc`, `cobcrun`, `gcobol`).
+//! MLIR/LLVM 20 compiler CLI driver and compatibility shims (`coblang`, `cobc`, `cobcrun`, `gcobol`).
+
+#![forbid(unsafe_code)]
 
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 
 use coblang_common::{
-    CoblangError, CompilationMode, Dialect, DriverFlavor, OptimizationLevel, Result, SourceFormat,
-    TextEncoding,
+    CoblangError, CompilationMode, Dialect, OptimizationLevel, Result, SourceFormat, TextEncoding,
 };
+pub use coblang_common::{CobolExitCode, DriverFlavor};
 
-/// Real incremental compiler pipeline runner (`-E` preprocessor, `-t`/`-T` listings, `-conf=`).
+/// Real MLIR/LLVM 20 compiler pipeline runner (`-E`, `-fsyntax-only`, `-S`, `-c`, `-m`, `-x`, `-g`, `-O0`..`-Os`).
 pub mod pipeline;
 pub use coblang_dynload::open_raw_pty_pair;
-pub use pipeline::{execute_cobcrun_driver, execute_compiler_driver};
+pub use pipeline::{
+    execute_cobcrun_driver, execute_compiler_driver, execute_compiler_driver_typed,
+};
+
+/// Canonical strongly-typed compiler CLI invocation alias (`DriverInvocation`).
+pub type DriverInvocation = ParsedDriverInvocation;
 
 /// Deterministic exit status (`78`) emitted when compilation or module loading is unimplemented.
 pub const EXIT_UNIMPLEMENTED: u8 = 78;
@@ -68,6 +75,22 @@ pub struct ParsedDriverInvocation {
     pub exceptions_enabled: bool,
     /// Output artifact path (`-o`).
     pub output_path: Option<String>,
+}
+
+impl ParsedDriverInvocation {
+    /// Returns `true` when DWARF debug info emission (`-g` and not overridden by `-g0`) is enabled.
+    #[must_use]
+    pub fn debug_info_enabled(&self) -> bool {
+        let mut enabled = false;
+        for flag in &self.extra_flags {
+            if flag == "-g0" {
+                enabled = false;
+            } else if flag.starts_with("-g") {
+                enabled = true;
+            }
+        }
+        enabled
+    }
 }
 
 /// Strongly-typed representation of a parsed `cobcrun` dynamic module invocation.

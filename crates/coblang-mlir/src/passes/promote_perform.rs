@@ -1,0 +1,454 @@
+//! Static single-exit `PERFORM` -> structured `func.call` promotion pass (`Milestone M21`).
+//!
+//! Analyzes intra-program paragraph control flow across `cobol.program` units to prove which
+//! paragraphs (`@__cobol_proc_<prog>_<pid>`) are **static single-exit** (free of `GO TO`, `ALTER`,
+//! `EXIT SECTION`, cross-range `PERFORM ... THRU`, and paragraph recursion cycles), annotates
+//! eligible `cobol.perform_range` operations in `cobol.*` MLIR with `promoted_callee`, and lowers
+//! promoted `PERFORM`s directly to structured `func.call @__cobol_proc_<prog>_<pid>() : () -> i32`
+//! operations without dispatcher switch or perform-stack traffic.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use coblang_common::Result;
+use melior::dialect::arith::CmpiPredicate;
+use melior::dialect::llvm::LoadStoreOptions;
+use melior::dialect::{arith, cf, func, llvm};
+use melior::ir::attribute::{FlatSymbolRefAttribute, StringAttribute};
+use melior::ir::block::BlockLike;
+use melior::ir::operation::{OperationBuilder, OperationLike};
+use melior::ir::r#type::IntegerType;
+use melior::ir::{
+    Block, BlockRef, Identifier, Location, Module, OperationRef, Region, RegionLike, Type,
+};
+
+use crate::context::CobolMlirContext;
+use crate::lower_to_llvm::{BlockTermination, FnCursor, LlvmRewriteState, append_res0};
+use crate::ops::CobolOpKind;
+use crate::passes::{
+    SsaRemap, build_safe_op, clone_op_into_block, emit_cloned_op_shell, finish_pass_module,
+    read_op_int_attr, read_op_str_attr, region_blocks,
+};
+use crate::verifier::VerifiedCobolMlirModule;
+
+/// Prefix shared by synthesized paragraph helper programs (`__cobol_proc_<prog>_<pid>`).
+const PROC_HELPER_PREFIX: &str = "__cobol_proc_";
+
+/// Prefix shared by `ALTER` slot globals (`__cobol_alter_<prog>_<pid>`).
+const ALTER_GLOBAL_PREFIX: &str = "__cobol_alter_";
+
+/// Summary of static single-exit paragraphs verified safe for direct `func.call` promotion.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PromotablePerformPlan {
+    /// Set of `(prog_sym, pid)` pairs verified to be cycle-free and static single-exit.
+    promotable: BTreeSet<(String, u32)>,
+}
+
+impl PromotablePerformPlan {
+    /// Returns `true` if paragraph `pid` in `prog_sym` is verified safe for `func.call` promotion.
+    ///
+    /// # Arguments
+    ///
+    /// * `prog_sym` - Canonical mangled owning program symbol.
+    /// * `pid` - Zero-based `ProcedureId` ordinal.
+    #[must_use]
+    pub fn is_promotable(&self, prog_sym: &str, pid: u32) -> bool {
+        self.promotable.contains(&(String::from(prog_sym), pid))
+    }
+
+    /// Returns the number of static single-exit paragraphs discovered in the module.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.promotable.len()
+    }
+
+    /// Returns `true` if no paragraphs in the module are promotable.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.promotable.is_empty()
+    }
+}
+
+/// Local structural summary of a single `@__cobol_proc_<prog>_<pid>` body before transitive closure.
+#[derive(Debug, Default)]
+struct LocalParaSummary {
+    /// `true` when the paragraph contains `GO TO`, `ALTER`, `EXIT SECTION`, or non-single `PERFORM`.
+    locally_disqualified: bool,
+    /// Intra-program single-paragraph `PERFORM` callees referenced inside this paragraph.
+    callees: BTreeSet<u32>,
+}
+
+/// Analyzes `module` (`cobol.*` dialect) to compute [`PromotablePerformPlan`].
+///
+/// # Arguments
+///
+/// * `module` - Verified `cobol.*` MLIR [`Module`] to inspect.
+#[must_use]
+pub fn analyze_promotable_performs(module: &Module<'_>) -> PromotablePerformPlan {
+    let mut altered_slots: BTreeSet<(String, u32)> = BTreeSet::new();
+    let mut local_paras: BTreeMap<(String, u32), LocalParaSummary> = BTreeMap::new();
+
+    let mut cur = module.body().first_operation();
+    while let Some(op) = cur {
+        let name_id = op.name();
+        let sym = read_op_str_attr(op, "sym_name");
+        if name_id.as_string_ref().as_str().unwrap_or("") == CobolOpKind::Storage.op_name() {
+            if let Some(pair) = parse_prog_and_pid(&sym, ALTER_GLOBAL_PREFIX) {
+                let _ = altered_slots.insert(pair);
+            }
+        } else if let Some((prog_sym, pid)) = parse_prog_and_pid(&sym, PROC_HELPER_PREFIX) {
+            let mut summary = LocalParaSummary::default();
+            inspect_op_regions_for_hazards(op, &mut summary);
+            let _ = local_paras.insert((prog_sym, pid), summary);
+        }
+        cur = op.next_in_block();
+    }
+
+    let mut promotable = BTreeSet::new();
+    for (prog_sym, pid) in local_paras.keys() {
+        let mut visiting = BTreeSet::new();
+        if is_para_transitively_safe(prog_sym, *pid, &local_paras, &altered_slots, &mut visiting) {
+            let _ = promotable.insert((prog_sym.clone(), *pid));
+        }
+    }
+
+    PromotablePerformPlan { promotable }
+}
+
+/// Annotates static single-exit `cobol.perform_range` operations in `verified` with `promoted_callee`.
+///
+/// # Arguments
+///
+/// * `ctx` - Owning [`CobolMlirContext`].
+/// * `verified` - Input [`VerifiedCobolMlirModule`].
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError::MlirVerification`] if post-pass verification fails.
+pub fn run_promote_perform_pass<'ctx>(
+    ctx: &'ctx CobolMlirContext,
+    verified: VerifiedCobolMlirModule<'ctx>,
+) -> Result<VerifiedCobolMlirModule<'ctx>> {
+    let plan = analyze_promotable_performs(verified.as_module());
+    if plan.is_empty() {
+        return Ok(verified);
+    }
+
+    let out_module = Module::new(ctx.unknown_location());
+    let mut top_remap = SsaRemap::new();
+    let mut cur = verified.as_module().body().first_operation();
+    while let Some(op) = cur {
+        let name_id = op.name();
+        if name_id.as_string_ref().as_str().unwrap_or("") == CobolOpKind::Program.op_name() {
+            let sym = read_op_str_attr(op, "sym_name");
+            let owning_prog = owning_program_symbol(&sym);
+            let rewritten = rewrite_program_performs(ctx, op, &owning_prog, &plan);
+            let _ = out_module.body().append_operation(rewritten);
+        } else {
+            clone_op_into_block(op, out_module.body(), &mut top_remap, &[]);
+        }
+        cur = op.next_in_block();
+    }
+    finish_pass_module(out_module)
+}
+
+/// Returns `Some(callee_sym)` if `op` was promoted by [`run_promote_perform_pass`].
+///
+/// # Arguments
+///
+/// * `op` - `cobol.perform_range` [`OperationRef`].
+#[must_use]
+pub(crate) fn promoted_callee_attr(op: OperationRef<'_, '_>) -> Option<String> {
+    let sym = read_op_str_attr(op, "promoted_callee");
+    if sym.is_empty() { None } else { Some(sym) }
+}
+
+/// Emits a structured `func.call @__cobol_proc_<prog>_<pid>() : () -> i32` + `GOBACK` propagation
+/// for a promoted `cobol.perform_range` operation.
+///
+/// # Arguments
+///
+/// * `callee_sym` - Promoted paragraph helper symbol (`"__cobol_proc_<prog>_<pid>"`).
+/// * `cursor` - Active [`FnCursor`].
+/// * `rw` - Module [`LlvmRewriteState`].
+/// * `loc` - Source [`Location`].
+pub(crate) fn emit_promoted_perform_func_call<'a, 'ctx>(
+    callee_sym: &str,
+    cursor: &mut FnCursor<'a, 'ctx>,
+    rw: &LlvmRewriteState<'ctx>,
+    loc: Location<'ctx>,
+) {
+    let raw = rw.ctx.raw();
+    let i32_ty: Type<'ctx> = IntegerType::new(raw, 32).into();
+    let call_op = func::call(
+        raw,
+        FlatSymbolRefAttribute::new(raw, callee_sym),
+        &[],
+        &[i32_ty],
+        loc,
+    );
+    let ret_code = append_res0(cursor.current_block, call_op, cursor.zero_i32);
+    let did_terminate = append_res0(
+        cursor.current_block,
+        arith::cmpi(raw, CmpiPredicate::Ne, ret_code, cursor.zero_i32, loc),
+        cursor.zero_i32,
+    );
+
+    let goback_blk = cursor.region.append_block(Block::new(&[]));
+    let cont_blk = cursor.region.append_block(Block::new(&[]));
+    let _ = cursor.current_block.append_operation(cf::cond_br(
+        raw,
+        did_terminate,
+        &goback_blk,
+        &cont_blk,
+        &[],
+        &[],
+        loc,
+    ));
+
+    if let Some(slot) = cursor.para_goback_slot {
+        let neg_one = append_res0(
+            goback_blk,
+            arith::constant(
+                raw,
+                melior::ir::attribute::IntegerAttribute::new(i32_ty, -1).into(),
+                loc,
+            ),
+            cursor.zero_i32,
+        );
+        let _ = goback_blk.append_operation(llvm::store(
+            raw,
+            neg_one,
+            slot,
+            loc,
+            LoadStoreOptions::new(),
+        ));
+    }
+    let _ = goback_blk.append_operation(cf::br(&cursor.exit_block, &[], loc));
+
+    cursor.current_block = cont_blk;
+    cursor.termination = BlockTermination::Open;
+}
+
+/// Rewrites `cobol.perform_range` ops inside `prog_op` (and nested regions) with `promoted_callee`.
+///
+/// # Arguments
+///
+/// * `ctx` - Owning [`CobolMlirContext`].
+/// * `prog_op` - Source `cobol.program` [`OperationRef`].
+/// * `owning_prog` - Canonical owning program symbol.
+/// * `plan` - Verified [`PromotablePerformPlan`].
+fn rewrite_program_performs<'ctx>(
+    ctx: &'ctx CobolMlirContext,
+    prog_op: OperationRef<'ctx, '_>,
+    owning_prog: &str,
+    plan: &PromotablePerformPlan,
+) -> melior::ir::Operation<'ctx> {
+    let loc = prog_op.location();
+    let attrs: Vec<_> = prog_op.attributes().collect();
+    let new_reg = Region::new();
+    let mut remap = SsaRemap::new();
+    for src_blk in region_blocks(prog_op, 0) {
+        let dst_blk = new_reg.append_block(Block::new(&[]));
+        rewrite_block_performs(ctx, src_blk, dst_blk, owning_prog, plan, &mut remap);
+    }
+    build_safe_op(
+        OperationBuilder::new(CobolOpKind::Program.op_name(), loc)
+            .add_attributes(&attrs)
+            .add_regions([new_reg]),
+        loc,
+    )
+}
+
+/// Recursively clones operations from `src_blk` into `dst_blk`, tagging promotable `cobol.perform_range` ops.
+///
+/// # Arguments
+///
+/// * `ctx` - Owning [`CobolMlirContext`].
+/// * `src_blk` - Source [`BlockRef`].
+/// * `dst_blk` - Destination [`BlockRef`].
+/// * `owning_prog` - Canonical owning program symbol.
+/// * `plan` - Verified [`PromotablePerformPlan`].
+/// * `remap` - Active [`SsaRemap`].
+fn rewrite_block_performs<'a, 'ctx>(
+    ctx: &'ctx CobolMlirContext,
+    src_blk: BlockRef<'ctx, '_>,
+    dst_blk: BlockRef<'ctx, 'a>,
+    owning_prog: &str,
+    plan: &PromotablePerformPlan,
+    remap: &mut SsaRemap<'a, 'ctx>,
+) {
+    let mut cur = src_blk.first_operation();
+    while let Some(op) = cur {
+        let name_id = op.name();
+        let op_name = name_id.as_string_ref().as_str().unwrap_or("");
+        if op_name == CobolOpKind::PerformRange.op_name()
+            && let Some(callee) = promotable_callee_for_op(op, owning_prog, plan)
+        {
+            let extra = [(
+                Identifier::new(ctx.raw(), "promoted_callee"),
+                StringAttribute::new(ctx.raw(), &callee).into(),
+            )];
+            clone_op_into_block(op, dst_blk, remap, &extra);
+        } else if op.region_count() > 0 {
+            let mut regions = Vec::with_capacity(op.region_count());
+            for r_idx in 0..op.region_count() {
+                let sub_reg = Region::new();
+                for s_b in region_blocks(op, r_idx) {
+                    let d_b = sub_reg.append_block(Block::new(&[]));
+                    rewrite_block_performs(ctx, s_b, d_b, owning_prog, plan, remap);
+                }
+                regions.push(sub_reg);
+            }
+            emit_cloned_op_shell(op, dst_blk, remap, &[], regions);
+        } else {
+            clone_op_into_block(op, dst_blk, remap, &[]);
+        }
+        cur = op.next_in_block();
+    }
+}
+
+/// Returns `Some("__cobol_proc_<prog>_<pid>")` if `op` is a promotable single-paragraph `PERFORM`.
+///
+/// # Arguments
+///
+/// * `op` - `cobol.perform_range` operation.
+/// * `owning_prog` - Canonical owning program symbol.
+/// * `plan` - Verified [`PromotablePerformPlan`].
+fn promotable_callee_for_op(
+    op: OperationRef<'_, '_>,
+    owning_prog: &str,
+    plan: &PromotablePerformPlan,
+) -> Option<String> {
+    if !read_op_str_attr(op, "target_prog").is_empty() {
+        return None;
+    }
+    let start = read_op_int_attr(op, "start_proc")?;
+    let end = read_op_int_attr(op, "end_proc")?;
+    if start < 0 || start != end {
+        return None;
+    }
+    let pid = u32::try_from(start).ok()?;
+    if !plan.is_promotable(owning_prog, pid) {
+        return None;
+    }
+    Some(format!("{PROC_HELPER_PREFIX}{owning_prog}_{pid}"))
+}
+
+/// Extracts `(prog_sym, pid)` from `<prefix><prog_sym>_<pid>` (rejecting `_entry` suffix).
+///
+/// # Arguments
+///
+/// * `sym` - Candidate symbol string.
+/// * `prefix` - Expected prefix (`"__cobol_proc_"` or `"__cobol_alter_"`).
+fn parse_prog_and_pid(sym: &str, prefix: &str) -> Option<(String, u32)> {
+    let rest = sym.strip_prefix(prefix)?;
+    let (prog, pid_str) = rest.rsplit_once('_')?;
+    if prog.is_empty() {
+        return None;
+    }
+    let pid = pid_str.parse::<u32>().ok()?;
+    Some((String::from(prog), pid))
+}
+
+/// Resolves the canonical owning program symbol for either `@<prog>` or `@__cobol_proc_<prog>_<suffix>`.
+///
+/// # Arguments
+///
+/// * `sym` - `cobol.program` `sym_name` attribute.
+fn owning_program_symbol(sym: &str) -> String {
+    sym.strip_prefix(PROC_HELPER_PREFIX)
+        .and_then(|rest| rest.rsplit_once('_'))
+        .map(|(prog, _)| prog)
+        .filter(|prog| !prog.is_empty())
+        .unwrap_or(sym)
+        .to_owned()
+}
+
+/// Recursively inspects all regions of `op` to record control-flow hazards and nested `PERFORM`s.
+///
+/// # Arguments
+///
+/// * `op` - Enclosing [`OperationRef`] whose regions are scanned.
+/// * `summary` - Mutable [`LocalParaSummary`] updated in place.
+fn inspect_op_regions_for_hazards(op: OperationRef<'_, '_>, summary: &mut LocalParaSummary) {
+    for r_idx in 0..op.region_count() {
+        for blk in region_blocks(op, r_idx) {
+            let mut child_cur = blk.first_operation();
+            while let Some(child) = child_cur {
+                let cid = child.name();
+                let cname = cid.as_string_ref().as_str().unwrap_or("");
+                if cname == CobolOpKind::Goto.op_name()
+                    || cname == CobolOpKind::Alter.op_name()
+                    || (cname == CobolOpKind::FlowExit.op_name()
+                        && read_op_str_attr(child, "exit_kind") == "section")
+                {
+                    summary.locally_disqualified = true;
+                } else if cname == CobolOpKind::PerformRange.op_name() {
+                    record_nested_perform(child, summary);
+                }
+                if child.region_count() > 0 {
+                    inspect_op_regions_for_hazards(child, summary);
+                }
+                child_cur = child.next_in_block();
+            }
+        }
+    }
+}
+
+/// Classifies a nested `cobol.perform_range` inside a paragraph body.
+///
+/// # Arguments
+///
+/// * `op` - Nested `cobol.perform_range` operation.
+/// * `summary` - Mutable [`LocalParaSummary`].
+fn record_nested_perform(op: OperationRef<'_, '_>, summary: &mut LocalParaSummary) {
+    if !read_op_str_attr(op, "target_prog").is_empty() {
+        summary.locally_disqualified = true;
+        return;
+    }
+    let s = read_op_int_attr(op, "start_proc").unwrap_or(-1);
+    let e = read_op_int_attr(op, "end_proc").unwrap_or(-1);
+    if let Ok(pid) =
+        u32::try_from(s).and_then(|p| if s == e { Ok(p) } else { u32::try_from(-1_i32) })
+    {
+        let _ = summary.callees.insert(pid);
+    } else {
+        summary.locally_disqualified = true;
+    }
+}
+
+/// Verifies recursively that `(prog_sym, pid)` and all reachable `PERFORM` callees are cycle-free and single-exit.
+///
+/// # Arguments
+///
+/// * `prog_sym` - Owning program symbol.
+/// * `pid` - Candidate paragraph ID.
+/// * `local_paras` - Local paragraph summaries across the module.
+/// * `altered_slots` - Set of `(prog_sym, pid)` pairs bearing `@__cobol_alter_*` globals.
+/// * `visiting` - Active DFS stack used to reject direct or mutual paragraph recursion.
+fn is_para_transitively_safe(
+    prog_sym: &str,
+    pid: u32,
+    local_paras: &BTreeMap<(String, u32), LocalParaSummary>,
+    altered_slots: &BTreeSet<(String, u32)>,
+    visiting: &mut BTreeSet<u32>,
+) -> bool {
+    let key = (String::from(prog_sym), pid);
+    if altered_slots.contains(&key) || !visiting.insert(pid) {
+        return false;
+    }
+    let safe = local_paras.get(&key).is_some_and(|summary| {
+        !summary.locally_disqualified
+            && summary.callees.iter().all(|&callee_pid| {
+                is_para_transitively_safe(
+                    prog_sym,
+                    callee_pid,
+                    local_paras,
+                    altered_slots,
+                    visiting,
+                )
+            })
+    });
+    let _ = visiting.remove(&pid);
+    safe
+}

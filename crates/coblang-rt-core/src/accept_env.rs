@@ -835,8 +835,7 @@ fn move_bytes_to_desc(bytes: &[u8], buf: &mut [u8], desc: &MoveFieldDesc) -> Res
             Codepage::Iso8859_1,
             Codepage::Cp1140,
             UnmappedCharPolicy::Substitute('?'),
-        )
-        .unwrap_or_else(|_| bytes.to_vec());
+        )?;
         return execute_move(MoveSource::AlphanumericLiteral(&ebc), buf, desc);
     }
     execute_move(MoveSource::AlphanumericLiteral(bytes), buf, desc)

@@ -262,6 +262,34 @@ impl DiagnosticSink {
         &self.items
     }
 
+    /// Downgrades any `Error` diagnostics recorded at or after `start_idx` into warnings governed by `group`.
+    ///
+    /// # Arguments
+    ///
+    /// * `start_idx` - Starting index in `self.diagnostics()`.
+    /// * `group` - Controlling [`WarningGroup`] for downgraded diagnostics.
+    pub fn downgrade_errors_since(&mut self, start_idx: usize, group: WarningGroup) {
+        let effective = self.warning_policy.classify(group);
+        let prefix_len = start_idx.min(self.items.len());
+        let tail = self.items.split_off(prefix_len);
+        for mut diag in tail {
+            if diag.severity == DiagnosticSeverity::Error {
+                self.error_count = self.error_count.saturating_sub(1);
+                let Some(sev) = effective else {
+                    continue;
+                };
+                diag.severity = sev;
+                diag.warning_group = Some(group);
+                if sev == DiagnosticSeverity::Error {
+                    self.error_count += 1;
+                } else {
+                    self.warning_count += 1;
+                }
+            }
+            self.items.push(diag);
+        }
+    }
+
     /// Renders all recorded diagnostics in canonical GCC/`cobc` single-line format.
     ///
     /// Each primary diagnostic renders as `{file}:{line}:{col}: {error|warning|note}: {msg}`

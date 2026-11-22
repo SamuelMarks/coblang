@@ -1816,3 +1816,105 @@ fn locate_cobcrun_shim_paths_coverage() -> Result<()> {
     std::fs::remove_dir_all(&tmp)?;
     Ok(())
 }
+
+/// Exercises `Vt100Screen` ANSI state transitions, prompt matching, bell handling, and `drain_nonblocking_pty`.
+#[test]
+fn vt100_screen_and_drain_nonblocking_pty_coverage() -> Result<()> {
+    use coblang_test_runner::process::{Vt100Screen, drain_nonblocking_pty};
+
+    let mut vt = Vt100Screen::default();
+    // Control bytes (< 0x20), ESC non-'[', CSI with intermediate byte, CSI 'm', CSI 'J', CR/LF, CSI 'H'.
+    vt.feed(b"\x01\x1bM\x1b[?25l\x1b[31m\x1b[2J\r\n\x1b[3;5HFunction key 01");
+    let mut paused = false;
+    assert_eq!(vt.next_operator_input(&mut paused), Some(&b"\x1bOP"[..]));
+
+    vt.feed(b"\x1b[2J\x1b[1;1Henter 'AB'\r\n");
+    assert_eq!(vt.next_operator_input(&mut paused), Some(&b"AB\r"[..]));
+
+    // Bell fallback when no row/screen prompt rule matches.
+    vt.feed(b"\x1b[2J\x07");
+    assert_eq!(
+        vt.next_operator_input(&mut paused),
+        Some(&b"YYYYYYYYYY\r"[..])
+    );
+    // Default CR fallback when neither prompt nor bell is active.
+    assert_eq!(vt.next_operator_input(&mut paused), Some(&b"\r"[..]));
+
+    // One-shot TIMEOUT TEST pause returns None first, then SCREEN_PROMPT_RULES reply on second poll.
+    vt.feed(b"\x1b[1;1HTIMEOUT TEST");
+    assert_eq!(vt.next_operator_input(&mut paused), None);
+    assert_eq!(vt.next_operator_input(&mut paused), Some(&b"ABCDEFGHY"[..]));
+
+    // Exercise `drain_nonblocking_pty` on a non-empty file followed by EOF.
+    let tmp = std::env::temp_dir().join(format!("coblang-vt-drain-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+    let log_path = tmp.join("pty.bin");
+    std::fs::write(&log_path, b"HELLO")?;
+    let mut f = std::fs::File::open(&log_path)?;
+    assert!(drain_nonblocking_pty(&mut f, &mut vt));
+    assert!(!drain_nonblocking_pty(&mut f, &mut vt));
+    std::fs::remove_dir_all(&tmp)?;
+    Ok(())
+}
+
+/// Exercises `run_command_with_timeout` with `use_pty: true` across interactive replies, `TIMEOUT TEST` pause,
+/// timeout kills, initial `stdin_bytes`/`env`, and missing-executable spawn errors.
+#[test]
+fn run_pty_command_with_timeout_coverage() -> Result<()> {
+    use coblang_test_runner::process::{CommandSpec, run_command_with_timeout};
+
+    let tmp = std::env::temp_dir().join(format!("coblang-pty-proc-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+
+    // 1. Spawn failure on missing binary.
+    let bad_spec = CommandSpec {
+        program: Path::new("/nonexistent/coblang_pty_missing_bin"),
+        args: &[],
+        cwd: &tmp,
+        env: &[(String::from("K"), String::from("V"))],
+        stdin_bytes: b"",
+        timeout_ms: 1_000,
+        use_pty: true,
+    };
+    assert!(run_command_with_timeout(&bad_spec, "pty/bad").is_err());
+
+    // 2. Interactive PTY child: emits prompt, waits for operator reply, exits 0; also exercises non-empty stdin_bytes & env.
+    let args_ok = vec![
+        String::from("-c"),
+        String::from(
+            "dd bs=1 count=1 >/dev/null 2>&1; printf '\\033[1;1HPASSWORD'; dd bs=1 count=1 >/dev/null 2>&1; exit 0",
+        ),
+    ];
+    let ok_spec = CommandSpec {
+        program: Path::new("/bin/sh"),
+        args: &args_ok,
+        cwd: &tmp,
+        env: &[(String::from("PTY_EXTRA"), String::from("1"))],
+        stdin_bytes: b"i",
+        timeout_ms: 4_000,
+        use_pty: true,
+    };
+    let out_ok = run_command_with_timeout(&ok_spec, "pty/ok")?;
+    assert!(!out_ok.timed_out);
+    assert_eq!(out_ok.exit_code, Some(0));
+
+    // 3. `TIMEOUT TEST` pause branch (`next_operator_input` returns `None` once) followed by timeout kill.
+    let args_to = vec![
+        String::from("-c"),
+        String::from("printf 'TIMEOUT TEST'; sleep 5"),
+    ];
+    let to_spec = CommandSpec {
+        program: Path::new("/bin/sh"),
+        args: &args_to,
+        cwd: &tmp,
+        env: &[],
+        stdin_bytes: b"",
+        timeout_ms: 120,
+        use_pty: true,
+    };
+    let out_to = run_command_with_timeout(&to_spec, "pty/timeout")?;
+    assert!(out_to.timed_out);
+
+    std::fs::remove_dir_all(&tmp)?;
+    Ok(())
+}

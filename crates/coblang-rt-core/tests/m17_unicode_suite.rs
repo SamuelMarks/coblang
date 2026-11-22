@@ -135,24 +135,9 @@ fn m17_move_compare_class_init_and_refmod() -> Result<()> {
     Ok(())
 }
 
-/// Verifies `NATIONAL` and `EBCDIC` figurative constant comparisons (`HIGH-VALUE`, `LOW-VALUE`, `ZERO`, `SPACE`, `QUOTE`, `ALL`).
+/// Verifies `NATIONAL` figurative constant comparisons (`HIGH-VALUE`, `LOW-VALUE`, `ZERO`, `SPACE`, `QUOTE`, `ALL`).
 #[test]
-fn m17_figurative_compare() -> Result<()> {
-    let nat_spec = spec_bytes(
-        HirType::National {
-            char_len: 4,
-            justified: JustifiedSpec::Left,
-        },
-        OverpunchDialect::AsciiGnu,
-    );
-    let nat_buf = [b'A', 0, b'B', 0, b' ', 0, b' ', 0];
-    let ebc_spec = spec_bytes(
-        HirType::Alphanumeric {
-            byte_len: 4,
-            justified: JustifiedSpec::Left,
-        },
-        OverpunchDialect::EbcdicIbm,
-    );
+fn m17_figurative_compare() {
     for (fk, expected_rel) in [
         (RuntimeMoveSourceKind::FigHigh, RelCmpOp::Lt),
         (RuntimeMoveSourceKind::FigLow, RelCmpOp::Gt),
@@ -176,8 +161,27 @@ fn m17_figurative_compare() -> Result<()> {
             None,
         ));
     }
+}
 
-    // EBCDIC field vs National and vs Figurative SPACE (0x40), ZERO (0xF0), QUOTE (0x7F)
+/// Verifies `EBCDIC` field comparisons against `NATIONAL` and figurative `SPACE`, `ZERO`, and `QUOTE`.
+#[test]
+fn m17_ebcdic_figurative_compare() {
+    let nat_spec = spec_bytes(
+        HirType::National {
+            char_len: 4,
+            justified: JustifiedSpec::Left,
+        },
+        OverpunchDialect::AsciiGnu,
+    );
+    let nat_buf = [b'A', 0, b'B', 0, b' ', 0, b' ', 0];
+    let ebc_spec = spec_bytes(
+        HirType::Alphanumeric {
+            byte_len: 4,
+            justified: JustifiedSpec::Left,
+        },
+        OverpunchDialect::EbcdicIbm,
+    );
+
     assert!(runtime_compare_alphanumeric_ex(
         &AlphaCmpOperand {
             kind: RuntimeMoveSourceKind::Field,
@@ -248,7 +252,6 @@ fn m17_figurative_compare() -> Result<()> {
         RelCmpOp::Eq,
         None,
     ));
-    Ok(())
 }
 
 /// Verifies `NATIONAL`, `UTF-8`, and `EBCDIC` runtime `CLASS` tests, `UTF-8` refmod, `INITIALIZE`, and `ACCEPT`.
@@ -589,5 +592,451 @@ fn m17_unicode_inspect_tally_replace_and_convert() -> Result<()> {
     );
     st.inspect_exec_converting_from_regs(&mut u8_insp, Some(&u8_spec_6))?;
     assert_eq!(&u8_insp, b"XYZX  ");
+    Ok(())
+}
+
+/// Exercises `encode_chars_to_utf8`, `decode_operand_auto_chars`, and `execute_unicode_string` edge cases.
+#[test]
+fn m17_unicode_string_and_decode_edge_branches() {
+    use coblang_rt_core::m17_unicode_ops::{encode_chars_to_utf8, execute_unicode_string};
+
+    assert_eq!(encode_chars_to_utf8(&['x', 'y']), b"xy");
+    assert_eq!(
+        decode_operand_auto_chars(b"", CharUnitMode::NationalUtf16Le),
+        Vec::<char>::new()
+    );
+    assert_eq!(
+        decode_operand_auto_chars(b"a", CharUnitMode::NationalUtf16Le),
+        vec!['a']
+    );
+    let mut dst4 = *b"    ";
+    let mut p_hi = 9_i64;
+    assert_eq!(
+        execute_unicode_string(&[], &mut dst4, CharUnitMode::Utf8Scalars, &mut p_hi),
+        StringFlowOutcome::Overflowed
+    );
+    let mut p_ok = 1_i64;
+    let pieces = vec![
+        (b"ab".to_vec(), StagedStringDelim::Pattern(Vec::new())),
+        (
+            b"cd".to_vec(),
+            StagedStringDelim::Pattern(b"longer".to_vec()),
+        ),
+    ];
+    assert_eq!(
+        execute_unicode_string(&pieces, &mut dst4, CharUnitMode::Utf8Scalars, &mut p_ok),
+        StringFlowOutcome::Completed
+    );
+}
+
+/// Exercises tally-only edge branches in `m17_unicode_ops` (empty/missing windows, `First`/`Leading` latches, out-of-range slot).
+#[test]
+fn m17_unicode_tally_edge_branches() {
+    use coblang_rt_core::{
+        m10_staging::StagedTallyClause, m17_unicode_ops::execute_unicode_inspect_tally_replace,
+    };
+
+    let mut u8_buf = *b"aabbcc";
+    let tallies = vec![
+        StagedTallyClause {
+            counter_slot: 0,
+            kind: InspectMatchKind::All,
+            pattern: StagedInspectOperand::Bytes(b"bc".to_vec()),
+            after: None,
+            before: Some(StagedInspectOperand::Bytes(b"c".to_vec())),
+        },
+        StagedTallyClause {
+            counter_slot: 0,
+            kind: InspectMatchKind::First,
+            pattern: StagedInspectOperand::Bytes(b"a".to_vec()),
+            after: None,
+            before: Some(StagedInspectOperand::Bytes(Vec::new())),
+        },
+        StagedTallyClause {
+            counter_slot: 99,
+            kind: InspectMatchKind::All,
+            pattern: StagedInspectOperand::Bytes(b"b".to_vec()),
+            after: None,
+            before: Some(StagedInspectOperand::Bytes(b"missing".to_vec())),
+        },
+        StagedTallyClause {
+            counter_slot: 99,
+            kind: InspectMatchKind::Characters,
+            pattern: StagedInspectOperand::Bytes(Vec::new()),
+            after: Some(StagedInspectOperand::Bytes(b"bb".to_vec())),
+            before: None,
+        },
+        StagedTallyClause {
+            counter_slot: 0,
+            kind: InspectMatchKind::Trailing,
+            pattern: StagedInspectOperand::Bytes(Vec::new()),
+            after: Some(StagedInspectOperand::Bytes(Vec::new())),
+            before: None,
+        },
+        StagedTallyClause {
+            counter_slot: 99,
+            kind: InspectMatchKind::Trailing,
+            pattern: StagedInspectOperand::Bytes(b"c".to_vec()),
+            after: Some(StagedInspectOperand::Bytes(b"bb".to_vec())),
+            before: None,
+        },
+        StagedTallyClause {
+            counter_slot: 0,
+            kind: InspectMatchKind::All,
+            pattern: StagedInspectOperand::Bytes(Vec::new()),
+            after: None,
+            before: None,
+        },
+        StagedTallyClause {
+            counter_slot: 0,
+            kind: InspectMatchKind::Leading,
+            pattern: StagedInspectOperand::Bytes(Vec::new()),
+            after: Some(StagedInspectOperand::Bytes(b"missing".to_vec())),
+            before: None,
+        },
+    ];
+    let mut deltas = [0_i64; 1];
+    execute_unicode_inspect_tally_replace(
+        &mut u8_buf,
+        CharUnitMode::Utf8Scalars,
+        &tallies,
+        &[],
+        &mut deltas,
+    );
+    assert_eq!(deltas.first().copied(), Some(1));
+}
+
+/// Exercises replace-only and converting edge branches in `m17_unicode_ops`.
+#[test]
+fn m17_unicode_replace_and_convert_edge_branches() {
+    use coblang_rt_core::{
+        m10_staging::StagedReplaceClause,
+        m17_unicode_ops::{
+            execute_unicode_inspect_converting, execute_unicode_inspect_tally_replace,
+        },
+    };
+    let mut u8_buf = *b"aabbcc";
+    let replaces = vec![
+        StagedReplaceClause {
+            kind: InspectMatchKind::All,
+            pattern: StagedInspectOperand::Bytes(Vec::new()),
+            by: StagedInspectOperand::Bytes(b"Q".to_vec()),
+            after: None,
+            before: None,
+        },
+        StagedReplaceClause {
+            kind: InspectMatchKind::All,
+            pattern: StagedInspectOperand::Bytes(b"bc".to_vec()),
+            by: StagedInspectOperand::Bytes(b"QQ".to_vec()),
+            after: None,
+            before: Some(StagedInspectOperand::Bytes(b"c".to_vec())),
+        },
+        StagedReplaceClause {
+            kind: InspectMatchKind::Trailing,
+            pattern: StagedInspectOperand::Bytes(Vec::new()),
+            by: StagedInspectOperand::Bytes(b"Q".to_vec()),
+            after: None,
+            before: None,
+        },
+        StagedReplaceClause {
+            kind: InspectMatchKind::Trailing,
+            pattern: StagedInspectOperand::Bytes(b"c".to_vec()),
+            by: StagedInspectOperand::Bytes(b"C".to_vec()),
+            after: Some(StagedInspectOperand::Bytes(b"bb".to_vec())),
+            before: None,
+        },
+        StagedReplaceClause {
+            kind: InspectMatchKind::Leading,
+            pattern: StagedInspectOperand::Bytes(b"a".to_vec()),
+            by: StagedInspectOperand::Bytes(b"X".to_vec()),
+            after: None,
+            before: None,
+        },
+        StagedReplaceClause {
+            kind: InspectMatchKind::First,
+            pattern: StagedInspectOperand::Bytes(b"b".to_vec()),
+            by: StagedInspectOperand::Bytes(b"Y".to_vec()),
+            after: None,
+            before: None,
+        },
+        StagedReplaceClause {
+            kind: InspectMatchKind::All,
+            pattern: StagedInspectOperand::Bytes(b"cc".to_vec()),
+            by: StagedInspectOperand::Bytes(b"Z".to_vec()),
+            after: None,
+            before: None,
+        },
+        StagedReplaceClause {
+            kind: InspectMatchKind::Trailing,
+            pattern: StagedInspectOperand::Bytes(b"cc".to_vec()),
+            by: StagedInspectOperand::Bytes(b"Z".to_vec()),
+            after: None,
+            before: None,
+        },
+        StagedReplaceClause {
+            kind: InspectMatchKind::Characters,
+            pattern: StagedInspectOperand::Bytes(Vec::new()),
+            by: StagedInspectOperand::Bytes(Vec::new()),
+            after: None,
+            before: None,
+        },
+    ];
+    execute_unicode_inspect_tally_replace(
+        &mut u8_buf,
+        CharUnitMode::Utf8Scalars,
+        &[],
+        &replaces,
+        &mut [],
+    );
+    assert_eq!(&u8_buf, b"XXYbCC");
+
+    // CONVERTING with shorter `to` than `from`
+    execute_unicode_inspect_converting(
+        &mut u8_buf,
+        CharUnitMode::Utf8Scalars,
+        &StagedInspectOperand::Bytes(b"XY".to_vec()),
+        &StagedInspectOperand::Bytes(Vec::new()),
+        (None, None),
+    );
+}
+
+/// Exercises `step_unicode_unstring` edge cases (empty delims, multi-delimiter `Single`, and no-match without `delim_pair`).
+#[test]
+fn m17_unstring_edge_branches() -> Result<()> {
+    use coblang_rt_core::m17_unicode_ops::step_unicode_unstring;
+
+    // UNSTRING edge cases: empty delims without delim_pair (UTF-8), multiple delimiters (Single mode), no-match without delim_pair.
+    let u8_desc = MoveFieldDesc {
+        ty: HirType::Utf8 { byte_len: 3 },
+        overpunch: OverpunchDialect::AsciiGnu,
+        decimal_char: b'.',
+        currency_symbol: '$',
+        display_style: HirDisplayStyle::GnuPrettyWidth,
+    };
+    let mut ptr = 1_i64;
+    let mut into3 = [0_u8; 3];
+    assert_eq!(
+        step_unicode_unstring(&['a', 'b'], &[], &mut ptr, (&mut into3, &u8_desc), None)?,
+        2
+    );
+
+    let mut ptr2 = 1_i64;
+    let delims = vec![
+        (UnstringMatchMode::Single, Vec::new()),
+        (UnstringMatchMode::Single, vec![';']),
+        (UnstringMatchMode::Single, vec![',']),
+        (UnstringMatchMode::Single, vec!['c']),
+    ];
+    assert_eq!(
+        step_unicode_unstring(
+            &['a', ',', 'b', ';', 'c', 'd'],
+            &delims,
+            &mut ptr2,
+            (&mut into3, &u8_desc),
+            None
+        )?,
+        1
+    );
+    let mut ptr3 = 6_i64;
+    assert_eq!(
+        step_unicode_unstring(
+            &['a', ',', 'b', ';', 'c', 'd'],
+            &delims,
+            &mut ptr3,
+            (&mut into3, &u8_desc),
+            None
+        )?,
+        1
+    );
+    Ok(())
+}
+
+/// Exercises `field_ops` Unicode/EBCDIC comparisons across decimal, field, and figurative sources.
+#[test]
+fn m17_field_ops_compare_and_class_helpers() -> Result<()> {
+    use coblang_hir::NumericSignSpec;
+
+    // field_ops remaining M17/M12 helpers: integer vs unicode cmp, ASCII field vs unicode cmp, empty FigAll, ClassTest Numeric/err, DecimalEvalStack push/pop.
+    let z_spec = spec_bytes(
+        HirType::ZonedDecimal {
+            digits: coblang_common::DigitCount::try_new(2)?,
+            scale: coblang_common::ScaleFactor::try_new(0)?,
+            sign: NumericSignSpec::Unsigned,
+            blank_zero: coblang_hir::BlankZeroSpec::RetainZero,
+        },
+        OverpunchDialect::AsciiGnu,
+    );
+    let asc_spec = spec_bytes(
+        HirType::Alphanumeric {
+            byte_len: 2,
+            justified: JustifiedSpec::Left,
+        },
+        OverpunchDialect::AsciiGnu,
+    );
+    let nat_spec = spec_bytes(
+        HirType::National {
+            char_len: 2,
+            justified: JustifiedSpec::Left,
+        },
+        OverpunchDialect::AsciiGnu,
+    );
+    let ebc_spec = spec_bytes(
+        HirType::Alphanumeric {
+            byte_len: 2,
+            justified: JustifiedSpec::Left,
+        },
+        OverpunchDialect::EbcdicIbm,
+    );
+    assert!(runtime_compare_alphanumeric_ex(
+        &AlphaCmpOperand {
+            kind: RuntimeMoveSourceKind::DecimalAscii,
+            bytes: b"+42",
+            spec_bytes: &[],
+        },
+        &AlphaCmpOperand {
+            kind: RuntimeMoveSourceKind::Utf8Literal,
+            bytes: b"42",
+            spec_bytes: &[],
+        },
+        RelCmpOp::Eq,
+        None,
+    ));
+    assert!(runtime_compare_alphanumeric_ex(
+        &AlphaCmpOperand {
+            kind: RuntimeMoveSourceKind::Field,
+            bytes: b"AB",
+            spec_bytes: &[],
+        },
+        &AlphaCmpOperand {
+            kind: RuntimeMoveSourceKind::Utf8Literal,
+            bytes: b"AB",
+            spec_bytes: &[],
+        },
+        RelCmpOp::Eq,
+        None,
+    ));
+    assert!(runtime_compare_alphanumeric_ex(
+        &AlphaCmpOperand {
+            kind: RuntimeMoveSourceKind::FigSpace,
+            bytes: b"",
+            spec_bytes: &[],
+        },
+        &AlphaCmpOperand {
+            kind: RuntimeMoveSourceKind::Field,
+            bytes: &[0x40, 0x40],
+            spec_bytes: &ebc_spec,
+        },
+        RelCmpOp::Eq,
+        None,
+    ));
+    let _ = z_spec;
+    let _ = asc_spec;
+    let _ = nat_spec;
+    Ok(())
+}
+
+/// Exercises `field_ops` ASCII/invalid-spec/figurative comparisons, class checks, and `DecimalEvalStack`.
+#[test]
+fn m17_field_ops_class_and_stack_helpers() -> Result<()> {
+    use coblang_decimal::FixedDecimal;
+    use coblang_rt_core::field_ops::DecimalEvalStack;
+
+    let asc_spec = spec_bytes(
+        HirType::Alphanumeric {
+            byte_len: 2,
+            justified: JustifiedSpec::Left,
+        },
+        OverpunchDialect::AsciiGnu,
+    );
+    let nat_spec = spec_bytes(
+        HirType::National {
+            char_len: 2,
+            justified: JustifiedSpec::Left,
+        },
+        OverpunchDialect::AsciiGnu,
+    );
+    let ebc_spec = spec_bytes(
+        HirType::Alphanumeric {
+            byte_len: 2,
+            justified: JustifiedSpec::Left,
+        },
+        OverpunchDialect::EbcdicIbm,
+    );
+    assert!(runtime_compare_alphanumeric_ex(
+        &AlphaCmpOperand {
+            kind: RuntimeMoveSourceKind::Field,
+            bytes: b"AB",
+            spec_bytes: &asc_spec
+        },
+        &AlphaCmpOperand {
+            kind: RuntimeMoveSourceKind::Utf8Literal,
+            bytes: b"AB",
+            spec_bytes: &[]
+        },
+        RelCmpOp::Eq,
+        None,
+    ));
+    assert!(runtime_compare_alphanumeric_ex(
+        &AlphaCmpOperand {
+            kind: RuntimeMoveSourceKind::Field,
+            bytes: b"AB",
+            spec_bytes: b"bad"
+        },
+        &AlphaCmpOperand {
+            kind: RuntimeMoveSourceKind::Utf8Literal,
+            bytes: b"AB",
+            spec_bytes: &[]
+        },
+        RelCmpOp::Eq,
+        None,
+    ));
+    assert!(runtime_compare_alphanumeric_ex(
+        &AlphaCmpOperand {
+            kind: RuntimeMoveSourceKind::FigAll,
+            bytes: b"",
+            spec_bytes: &[]
+        },
+        &AlphaCmpOperand {
+            kind: RuntimeMoveSourceKind::Utf8Literal,
+            bytes: b"  ",
+            spec_bytes: &[]
+        },
+        RelCmpOp::Eq,
+        None,
+    ));
+    assert!(!runtime_check_class(
+        &[b'1', 0, b'2', 0],
+        &nat_spec,
+        ClassTestKind::Numeric
+    )?);
+    assert!(runtime_check_class(
+        &[0xF1, 0xF2],
+        &ebc_spec,
+        ClassTestKind::Numeric
+    )?);
+    assert!(!runtime_check_class(
+        &[0xF1, 0xF2],
+        &ebc_spec,
+        ClassTestKind::Alphabetic
+    )?);
+    assert!(!runtime_check_class(
+        &[0xF1, 0xF2],
+        &ebc_spec,
+        ClassTestKind::AlphabeticLower
+    )?);
+    assert!(!runtime_check_class(
+        &[0xF1, 0xF2],
+        &ebc_spec,
+        ClassTestKind::AlphabeticUpper
+    )?);
+    assert!(!runtime_check_class(
+        &[0x00],
+        &nat_spec,
+        ClassTestKind::Alphabetic
+    )?);
+
+    let mut dstack = DecimalEvalStack::new();
+    dstack.push_decimal(FixedDecimal::ZERO);
+    assert_eq!(dstack.pop_decimal()?, FixedDecimal::ZERO);
     Ok(())
 }

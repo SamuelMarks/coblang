@@ -37,11 +37,11 @@ fn lower_all_to_llvm_ir(src: &str, dialect: Dialect) -> Result<String> {
         &mut sink,
     )?;
     let group = parse_preprocessed_unit(&unit, &dcfg, &mut interner, &mut sink)?;
-    let resolved: ResolvedHirModule =
+    let hir_module: ResolvedHirModule =
         lower_compilation_group(&group, &dcfg, &mut interner, &mut sink)?;
 
     let ctx = CobolMlirContext::new();
-    let verified = lower_hir_to_cobol_mlir(&ctx, &resolved, &sm, &interner)?;
+    let verified = lower_hir_to_cobol_mlir(&ctx, &hir_module, &sm, &interner)?;
     let lowered = lower_cobol_to_llvm_mlir(
         &ctx,
         &verified,

@@ -415,7 +415,29 @@ fn expand_copy_inner(
                     observed: state.emitted_tokens,
                 });
             }
-            out.push(tok.clone());
+            if tok.kind == PpTokenKind::Word
+                && let Some(rep) = state.cdf_env.lookup_raw_token(&tok.text)
+            {
+                let rep_lines = [crate::format::NormalizedLine {
+                    line_no: 1,
+                    sequence: String::new(),
+                    indicator: crate::format::LineIndicator::NormalSpace,
+                    zone: tok.zone,
+                    code: String::from(rep),
+                    span: tok.span,
+                }];
+                let mut rep_toks = tokenize_normalized_lines(&rep_lines, state.sink);
+                if let Some(first) = rep_toks.first_mut() {
+                    first.spacing = tok.spacing;
+                }
+                for rtok in &mut rep_toks {
+                    rtok.zone = tok.zone;
+                    rtok.span = tok.span;
+                }
+                out.extend(rep_toks);
+            } else {
+                out.push(tok.clone());
+            }
             idx += 1;
         }
     }
@@ -524,8 +546,11 @@ fn expand_single_copy_stmt(
     state: &mut CopyExpandState<'_, '_>,
 ) -> Result<(usize, Vec<PpToken>)> {
     let mut end_idx = copy_idx + 1;
+    let mut in_pseudo = false;
     while let Some(t) = tokens.get(end_idx) {
-        if t.kind == PpTokenKind::Period {
+        if t.kind == PpTokenKind::PseudoDelimiter {
+            in_pseudo = !in_pseudo;
+        } else if t.kind == PpTokenKind::Period && !in_pseudo {
             break;
         }
         end_idx += 1;

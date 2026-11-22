@@ -51,7 +51,7 @@ fn compile_free_to_hir(
 /// Verifies `XML GENERATE`, `XML PARSE`, `JSON GENERATE`, `JSON PARSE`, and M20 special registers lower to LLVM MLIR.
 #[test]
 fn m20_xml_and_json_verbs_lower_to_llvm_mlir() -> Result<()> {
-    let src = r#"
+    let src = r"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. M20-ML.
 DATA DIVISION.
@@ -95,7 +95,7 @@ HANDLE-XML.
     IF XML-EVENT = 'CONTENT-CHARACTERS'
         DISPLAY XML-TEXT(1:2) FUNCTION LENGTH(XML-TEXT)
     END-IF.
-"#;
+";
     let (sm, interner, hir) = compile_free_to_hir(src, Dialect::Cobol2023)?;
     let ctx = CobolMlirContext::new();
     let cobol_mod = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;

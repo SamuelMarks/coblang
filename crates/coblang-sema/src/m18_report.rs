@@ -52,6 +52,8 @@ pub struct UnitReportCatalog {
     pub inherited_groups: BTreeMap<SymbolId, (ReportId, String, String, ReportGroupType)>,
     /// Validated `USE [GLOBAL] BEFORE REPORTING` hooks per `ReportId`.
     pub hooks_by_report: BTreeMap<ReportId, Vec<(HirReportHookPlan, GlobalVisibility)>>,
+    /// File connector symbols associated with an `FD ... REPORT IS` clause.
+    pub report_file_syms: BTreeSet<SymbolId>,
     /// Undefined report symbols already diagnosed once (`syn_reportwriter/0001`).
     pub seen_undef_reports: std::cell::RefCell<BTreeSet<SymbolId>>,
 }
@@ -120,14 +122,14 @@ pub fn solve_report_section_storage(
         return Ok(());
     }
 
-    let pc_sym = interner.intern("PAGE-COUNTER")?;
-    let lc_sym = interner.intern("LINE-COUNTER")?;
-    let ps_sym = interner.intern("PRINT-SWITCH")?;
-    if let Some(sc) = symtab.scope_mut(scope) {
-        let _ = sc.by_name.remove(&pc_sym);
-        let _ = sc.by_name.remove(&lc_sym);
-        let _ = sc.by_name.remove(&ps_sym);
-    }
+    let page_counter_sym = interner.intern("PAGE-COUNTER")?;
+    let line_counter_sym = interner.intern("LINE-COUNTER")?;
+    let print_switch_sym = interner.intern("PRINT-SWITCH")?;
+    let _ = symtab.scope_mut(scope).map(|sc| {
+        let _ = sc.by_name.remove(&page_counter_sym);
+        let _ = sc.by_name.remove(&line_counter_sym);
+        let _ = sc.by_name.remove(&print_switch_sym);
+    });
 
     let s9_9 = HirType::BinaryInt {
         byte_width: 4,
@@ -139,9 +141,9 @@ pub fn solve_report_section_storage(
     };
 
     for (rd_idx, rd) in report_section.iter().enumerate() {
-        let pc_id = alloc_rd_special_reg(
+        let page_counter_id = alloc_rd_special_reg(
             scope,
-            pc_sym,
+            page_counter_sym,
             rd.report_name,
             rd.global,
             s9_9.clone(),
@@ -149,9 +151,9 @@ pub fn solve_report_section_storage(
             out,
             symtab,
         );
-        let lc_id = alloc_rd_special_reg(
+        let line_counter_id = alloc_rd_special_reg(
             scope,
-            lc_sym,
+            line_counter_sym,
             rd.report_name,
             rd.global,
             s9_9.clone(),
@@ -159,9 +161,9 @@ pub fn solve_report_section_storage(
             out,
             symtab,
         );
-        let ps_id = alloc_rd_special_reg(
+        let print_switch_id = alloc_rd_special_reg(
             scope,
-            ps_sym,
+            print_switch_sym,
             rd.report_name,
             rd.global,
             s9_9.clone(),
@@ -169,41 +171,9 @@ pub fn solve_report_section_storage(
             out,
             symtab,
         );
-        out.rd_special_regs.push((pc_id, lc_id, ps_id));
-
-        for g in &rd.groups {
-            if let Some(occ) = &g.occurs
-                && let Some((v_sym, _, _, v_sp)) = occ.varying
-                && symtab.resolve_symbol_silent(scope, v_sym, &[]).is_none()
-            {
-                let v_id = DataItemId::new(u32::try_from(out.items.len()).unwrap_or(0));
-                out.items.push(HirDataItem {
-                    id: v_id,
-                    scope,
-                    name: Some(v_sym),
-                    level: LevelNumber::Independent77,
-                    parent: None,
-                    children: Vec::new(),
-                    section: HirStorageSection::WorkingStorage,
-                    ty: s9_9.clone(),
-                    byte_offset: ByteOffset::ZERO,
-                    total_byte_size: 4,
-                    dimensions: Vec::new(),
-                    redefines: None,
-                    initial_value: None,
-                    span: v_sp,
-                });
-                symtab.insert_symbol(
-                    scope,
-                    v_sym,
-                    SymbolCandidate {
-                        target: ResolvedSymbol::DataItem(v_id),
-                        qualifiers: Vec::new(),
-                        visibility: rd.global,
-                    },
-                );
-            }
-        }
+        out.rd_special_regs
+            .push((page_counter_id, line_counter_id, print_switch_id));
+        alloc_rd_varying_vars(rd, scope, &s9_9, out, symtab);
 
         let synth_entries = synthesize_rd_data_entries(&rd.groups, pic_ctx, dialect, interner)?;
         let mut dummy_sink = DiagnosticSink::new(WarningPolicy::default(), 0);
@@ -220,14 +190,63 @@ pub fn solve_report_section_storage(
         };
         let ids = solve_entry_slice_with_ids(&synth_entries, out, &mut ctx);
         for (g_idx, opt_id) in ids.into_iter().enumerate() {
-            if let Some(id) = opt_id {
-                out.report_entry_items.insert((rd_idx, g_idx), id);
-            }
+            let _ = opt_id.map(|id| out.report_entry_items.insert((rd_idx, g_idx), id));
         }
         let _ = &sink;
     }
 
     Ok(())
+}
+
+/// Allocates implicit 4-byte signed binary items for undeclared `OCCURS ... VARYING` identifiers in `rd`.
+///
+/// # Arguments
+///
+/// * `rd` - `RD` entry whose report groups are scanned for `OCCURS ... VARYING`.
+/// * `scope` - Unit lexical [`ScopeId`].
+/// * `s9_9` - Synthesized 4-byte binary [`HirType`].
+/// * `out` - Mutable [`SolvedDataLayout`] receiving synthesized items.
+/// * `symtab` - Mutable [`SymbolTable`] receiving symbol bindings.
+fn alloc_rd_varying_vars(
+    rd: &RdEntry,
+    scope: ScopeId,
+    s9_9: &HirType,
+    out: &mut SolvedDataLayout,
+    symtab: &mut SymbolTable,
+) {
+    for g in &rd.groups {
+        if let Some(occ) = &g.occurs
+            && let Some((v_sym, _, _, v_sp)) = occ.varying
+            && symtab.resolve_symbol_silent(scope, v_sym, &[]).is_none()
+        {
+            let v_id = DataItemId::new(u32::try_from(out.items.len()).unwrap_or(0));
+            out.items.push(HirDataItem {
+                id: v_id,
+                scope,
+                name: Some(v_sym),
+                level: LevelNumber::Independent77,
+                parent: None,
+                children: Vec::new(),
+                section: HirStorageSection::WorkingStorage,
+                ty: s9_9.clone(),
+                byte_offset: ByteOffset::ZERO,
+                total_byte_size: 4,
+                dimensions: Vec::new(),
+                redefines: None,
+                initial_value: None,
+                span: v_sp,
+            });
+            symtab.insert_symbol(
+                scope,
+                v_sym,
+                SymbolCandidate {
+                    target: ResolvedSymbol::DataItem(v_id),
+                    qualifiers: Vec::new(),
+                    visibility: rd.global,
+                },
+            );
+        }
+    }
 }
 
 /// Allocates a single 4-byte binary special-register item qualified by `rd_sym`.
@@ -293,6 +312,10 @@ fn alloc_rd_special_reg(
 /// * `pic_ctx` - Active [`PictureContext`].
 /// * `dialect` - Active [`DialectConfig`].
 /// * `interner` - Shared [`SymbolInterner`].
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning fails.
 fn synthesize_rd_data_entries(
     groups: &[ReportGroupEntry],
     pic_ctx: PictureContext,
@@ -301,14 +324,10 @@ fn synthesize_rd_data_entries(
 ) -> Result<Vec<DataEntry>> {
     let mut out = Vec::with_capacity(groups.len());
     for (idx, g) in groups.iter().enumerate() {
-        let lvl_num = match g.level {
-            LevelNumber::Hierarchy(n) => n,
-            _ => 1,
-        };
-        let has_child = groups.get(idx + 1).is_some_and(|nxt| match nxt.level {
-            LevelNumber::Hierarchy(nl) => nl > lvl_num,
-            _ => false,
-        });
+        let lvl_num = g.level.as_u8();
+        let has_child = groups
+            .get(idx + 1)
+            .is_some_and(|nxt| nxt.level.as_u8() > lvl_num);
         let _ = (pic_ctx, dialect);
         let picture = if let Some(pic) = g.picture {
             Some(pic)
@@ -400,8 +419,9 @@ pub fn build_unit_report_catalog(
 ) -> UnitReportCatalog {
     let mut cat = UnitReportCatalog::default();
     if let Some(parent) = inherited {
-        cat.inherited_rds = parent.inherited_rds.clone();
-        cat.inherited_groups = parent.inherited_groups.clone();
+        cat.inherited_rds.clone_from(&parent.inherited_rds);
+        cat.inherited_groups.clone_from(&parent.inherited_groups);
+        cat.report_file_syms.clone_from(&parent.report_file_syms);
         for (&rid, hooks) in &parent.hooks_by_report {
             for (h, vis) in hooks {
                 if *vis == GlobalVisibility::Global {
@@ -418,6 +438,9 @@ pub fn build_unit_report_catalog(
     let rd_set: BTreeSet<SymbolId> = data.report_section.iter().map(|r| r.report_name).collect();
 
     for fd in &data.file_section {
+        if !fd.reports.is_empty() {
+            cat.report_file_syms.insert(fd.file_name);
+        }
         for &(rep_sym, _) in &fd.report_spans {
             fd_by_report.insert(rep_sym, fd.file_name);
         }
@@ -460,6 +483,38 @@ pub fn build_unit_report_catalog(
         }
     }
 
+    validate_fd_report_refs_and_hooks(
+        data,
+        proc_div,
+        normal_proc_cnt,
+        &rd_set,
+        &mut cat,
+        interner,
+        sink,
+    );
+    cat
+}
+
+/// Validates `FD ... REPORT IS` references and indexes `USE BEFORE REPORTING` hooks in `cat`.
+///
+/// # Arguments
+///
+/// * `data` - Unit `DATA DIVISION`.
+/// * `proc_div` - Unit `PROCEDURE DIVISION`.
+/// * `normal_proc_cnt` - Count of non-declarative procedures.
+/// * `rd_set` - Declared `RD` report symbols in `data.report_section`.
+/// * `cat` - Mutable [`UnitReportCatalog`] being populated.
+/// * `interner` - Shared [`SymbolInterner`].
+/// * `sink` - Diagnostic sink.
+fn validate_fd_report_refs_and_hooks(
+    data: &DataDivision,
+    proc_div: &ProcedureDivision,
+    normal_proc_cnt: u32,
+    rd_set: &BTreeSet<SymbolId>,
+    cat: &mut UnitReportCatalog,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
     for fd in &data.file_section {
         for &(rep_sym, rep_span) in &fd.report_spans {
             if !rd_set.contains(&rep_sym) {
@@ -515,11 +570,19 @@ pub fn build_unit_report_catalog(
             }
         }
     }
-
-    cat
 }
 
 /// Indexes named typed report groups (`01` or typed `02` under untyped `01`) in `cat`.
+///
+/// # Arguments
+///
+/// * `groups` - Report group entries under one `RD`.
+/// * `rid` - Assigned [`ReportId`].
+/// * `orig_rd` - Original `RD` report name text.
+/// * `rd_global` - `IS GLOBAL` visibility of the `RD`.
+/// * `has_detail` - Output flag set if any `TYPE DETAIL` group is encountered.
+/// * `cat` - Mutable [`UnitReportCatalog`] receiving group mappings.
+/// * `interner` - Shared [`SymbolInterner`].
 fn collect_typed_groups_into_catalog(
     groups: &[ReportGroupEntry],
     rid: ReportId,
@@ -531,15 +594,13 @@ fn collect_typed_groups_into_catalog(
 ) {
     let mut enclosing_01_typed = false;
     for g in groups {
-        let lvl = match g.level {
-            LevelNumber::Hierarchy(n) => n,
-            _ => 1,
-        };
+        let lvl = g.level.as_u8();
         if lvl == 1 {
             enclosing_01_typed = g.group_type.is_some();
         }
-        let is_valid_typed_group = g.group_type.is_some() && (lvl == 1 || !enclosing_01_typed);
-        if is_valid_typed_group && let Some(gt) = g.group_type {
+        if let Some(gt) = g.group_type
+            && (lvl == 1 || !enclosing_01_typed)
+        {
             if gt == ReportGroupType::Detail {
                 *has_detail = true;
             }
@@ -578,6 +639,12 @@ pub(crate) fn lower_unit_report_plans(
 }
 
 /// Validates `FD` dialect clauses (`LABEL RECORDS`, `DATA RECORDS`, `RECORD` on `LINE SEQUENTIAL`, missing `01`) in Report Writer units (`syn_reportwriter/0006`).
+///
+/// # Arguments
+///
+/// * `data` - Unit `DATA DIVISION`.
+/// * `catalog` - Pre-built [`UnitReportCatalog`].
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 fn validate_report_unit_fd_clauses(
     data: &DataDivision,
     catalog: &UnitReportCatalog,
@@ -642,6 +709,14 @@ fn validate_report_unit_fd_clauses(
 }
 
 /// Lowers one [`RdEntry`] into a [`HirReportPlan`], checking all ISO / `GnuCOBOL` semantic rules.
+///
+/// # Arguments
+///
+/// * `rd_idx` - Zero-based index of `rd` in `data.report_section`.
+/// * `rd` - `RD` entry to lower.
+/// * `data` - Unit `DATA DIVISION`.
+/// * `catalog` - Pre-built [`UnitReportCatalog`].
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 fn lower_single_rd_plan(
     rd_idx: usize,
     rd: &RdEntry,
@@ -674,11 +749,12 @@ fn lower_single_rd_plan(
 
     let (controls, ctrl_lookup) = lower_rd_controls(rd, ctx);
 
-    let (pc_id, lc_id, ps_id) = ctx.layout.rd_special_regs.get(rd_idx).copied().unwrap_or((
-        DataItemId::new(0),
-        DataItemId::new(0),
-        DataItemId::new(0),
-    ));
+    let (page_counter_id, line_counter_id, print_switch_id) = ctx
+        .layout
+        .rd_special_regs
+        .get(rd_idx)
+        .copied()
+        .unwrap_or((DataItemId::new(0), DataItemId::new(0), DataItemId::new(0)));
 
     let mut sum_counters = Vec::new();
     let mut sum_name_to_idx: BTreeMap<SymbolId, u32> = BTreeMap::new();
@@ -695,8 +771,9 @@ fn lower_single_rd_plan(
     let hooks = catalog
         .hooks_by_report
         .get(&rid)
-        .map(|list| list.iter().map(|(h, _)| h.clone()).collect())
-        .unwrap_or_default();
+        .map_or_else(Vec::new, |list| {
+            list.iter().map(|(h, _)| h.clone()).collect()
+        });
 
     HirReportPlan {
         report_id: rid,
@@ -713,13 +790,18 @@ fn lower_single_rd_plan(
         sum_counters,
         groups,
         hooks,
-        page_counter_item: pc_id,
-        line_counter_item: lc_id,
-        print_switch_item: ps_id,
+        page_counter_item: page_counter_id,
+        line_counter_item: line_counter_id,
+        print_switch_item: print_switch_id,
     }
 }
 
 /// Validates `PAGE LIMIT`, `HEADING`, `FIRST DETAIL`, `LAST DETAIL`, and `FOOTING` ordering & bounds.
+///
+/// # Arguments
+///
+/// * `rd` - `RD` entry whose page limits are validated.
+/// * `sink` - Diagnostic sink.
 fn validate_rd_page_limits(rd: &RdEntry, sink: &mut DiagnosticSink) {
     let Some(limit) = rd.page_limit else {
         return;
@@ -746,9 +828,9 @@ fn validate_rd_page_limits(rd: &RdEntry, sink: &mut DiagnosticSink) {
     }
     if let Some(ld) = rd.last_detail {
         let bad_hi = ld == 0 || ld > limit;
-        let bad_fd = rd.first_detail.is_some_and(|fd| fd <= limit && ld < fd);
-        let bad_h = rd.heading.is_some_and(|h| h <= limit && ld < h);
-        if bad_hi || bad_fd || bad_h {
+        let bad_first = rd.first_detail.is_some_and(|fd| fd <= limit && ld < fd);
+        let bad_head = rd.heading.is_some_and(|h| h <= limit && ld < h);
+        if bad_hi || bad_first || bad_head {
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0007InvalidLayout,
                 rd.last_detail_span.or(Some(rd.span)),
@@ -758,10 +840,10 @@ fn validate_rd_page_limits(rd: &RdEntry, sink: &mut DiagnosticSink) {
     }
     if let Some(ft) = rd.footing {
         let bad_hi = ft == 0 || ft > limit;
-        let bad_ld = rd.last_detail.is_some_and(|ld| ld <= limit && ft < ld);
-        let bad_fd = rd.first_detail.is_some_and(|fd| fd <= limit && ft < fd);
-        let bad_h = rd.heading.is_some_and(|h| h <= limit && ft < h);
-        if bad_hi || bad_ld || bad_fd || bad_h {
+        let bad_last = rd.last_detail.is_some_and(|ld| ld <= limit && ft < ld);
+        let bad_first = rd.first_detail.is_some_and(|fd| fd <= limit && ft < fd);
+        let bad_head = rd.heading.is_some_and(|h| h <= limit && ft < h);
+        if bad_hi || bad_last || bad_first || bad_head {
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0007InvalidLayout,
                 rd.footing_span.or(Some(rd.span)),
@@ -772,6 +854,12 @@ fn validate_rd_page_limits(rd: &RdEntry, sink: &mut DiagnosticSink) {
 }
 
 /// Resolves the `FD` file connector bound to `rd`.
+///
+/// # Arguments
+///
+/// * `rd` - `RD` entry to bind.
+/// * `data` - Unit `DATA DIVISION`.
+/// * `ctx` - Immutable [`UnitLowerCtx`].
 fn resolve_rd_file_binding(
     rd: &RdEntry,
     data: &DataDivision,
@@ -814,6 +902,11 @@ fn resolve_rd_file_binding(
 }
 
 /// Lowers `RD ... CODE IS ...`.
+///
+/// # Arguments
+///
+/// * `code` - Optional parsed `CODE IS` clause on the `RD`.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 fn lower_rd_code_clause(
     code: Option<&RdCodeClauseAst>,
     ctx: &mut UnitLowerCtx<'_>,
@@ -825,18 +918,18 @@ fn lower_rd_code_clause(
             HirReportCodeSpec::Literal(encode_text_bytes(raw, ctx.dialect))
         }
         Some(RdCodeClauseAst::DataName(path, sp)) => {
-            if let Some(dref) = path_to_dataref(path, *sp)
-                && let Some(pl) = resolve_place(&dref, ctx)
-            {
-                HirReportCodeSpec::Place(pl)
-            } else {
-                HirReportCodeSpec::None
-            }
+            let dref = path_to_dataref(path, *sp);
+            resolve_place(&dref, ctx).map_or(HirReportCodeSpec::None, HirReportCodeSpec::Place)
         }
     }
 }
 
 /// Lowers `PAGE LIMIT ... c COLUMNS` / `LINE LIMIT c`.
+///
+/// # Arguments
+///
+/// * `col_lim` - Optional parsed column/line width limit AST clause.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 fn lower_rd_col_limit(
     col_lim: Option<&RdColLimitAst>,
     ctx: &mut UnitLowerCtx<'_>,
@@ -847,7 +940,7 @@ fn lower_rd_col_limit(
             let sym = ctx
                 .interner
                 .intern(&n.to_string())
-                .unwrap_or_else(|_| ctx.builtins_get("0"));
+                .unwrap_or(SymbolId::new(0));
             Some(HirExpr::Const {
                 value: coblang_hir::HirConstValue::Decimal {
                     text: sym,
@@ -858,21 +951,24 @@ fn lower_rd_col_limit(
             })
         }
         Some(RdColLimitAst::DataName(path, sp)) => {
-            let dref = path_to_dataref(path, *sp)?;
-            let pl = resolve_place(&dref, ctx)?;
-            Some(HirExpr::Place(pl))
+            let dref = path_to_dataref(path, *sp);
+            resolve_place(&dref, ctx).map(HirExpr::Place)
         }
     }
 }
 
 /// Validates and lowers `RD ... CONTROLS ARE ...`.
+///
+/// # Arguments
+///
+/// * `rd` - `RD` entry whose control hierarchy is lowered.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 fn lower_rd_controls(
     rd: &RdEntry,
     ctx: &mut UnitLowerCtx<'_>,
 ) -> (Vec<HirReportControlSpec>, BTreeMap<DataItemId, u16>) {
     let mut out = Vec::new();
     let mut lookup = BTreeMap::new();
-    let mut seen_final = false;
 
     let has_implicit_final_ref = rd.groups.iter().any(|g| {
         matches!(g.type_control, Some(ReportControlAst::Final(_)))
@@ -888,7 +984,7 @@ fn lower_rd_controls(
     for (idx, item) in rd.control_items.iter().enumerate() {
         match item {
             ReportControlAst::Final(sp) => {
-                if idx > 0 || seen_final {
+                if idx > 0 {
                     ctx.sink.emit(Diagnostic::error(
                         DiagnosticCode::E0007InvalidLayout,
                         Some(*sp),
@@ -897,14 +993,12 @@ fn lower_rd_controls(
                         ),
                     ));
                 } else {
-                    seen_final = true;
                     out.push(HirReportControlSpec::Final);
                 }
             }
             ReportControlAst::Field(path, sp) => {
-                if let Some(dref) = path_to_dataref(path, *sp)
-                    && let Some(pl) = resolve_place(&dref, ctx)
-                {
+                let dref = path_to_dataref(path, *sp);
+                if let Some(pl) = resolve_place(&dref, ctx) {
                     let c_idx = u16::try_from(out.len()).unwrap_or(0);
                     let nm = path
                         .first()
@@ -925,22 +1019,23 @@ fn lower_rd_controls(
     for g in &rd.groups {
         if let Some(ReportPresentGateAst::AfterNew { triggers, .. }) = &g.present_gate {
             for trig in triggers {
-                if let ReportAfterNewAtomAst::Control(path, sp) = trig
-                    && let Some(dref) = path_to_dataref(path, *sp)
-                    && let Some(pl) = resolve_place(&dref, ctx)
-                    && !lookup.contains_key(&pl.item)
-                {
-                    let c_idx = u16::try_from(out.len()).unwrap_or(0);
-                    let nm = path
-                        .first()
-                        .and_then(|s| ctx.interner.resolve_canonical(*s).ok())
-                        .unwrap_or("CTRL")
-                        .to_owned();
-                    lookup.insert(pl.item, c_idx);
-                    out.push(HirReportControlSpec::Field {
-                        name: nm,
-                        place: pl,
-                    });
+                if let ReportAfterNewAtomAst::Control(path, sp) = trig {
+                    let dref = path_to_dataref(path, *sp);
+                    if let Some(pl) = resolve_place(&dref, ctx)
+                        && !lookup.contains_key(&pl.item)
+                    {
+                        let c_idx = u16::try_from(out.len()).unwrap_or(0);
+                        let nm = path
+                            .first()
+                            .and_then(|s| ctx.interner.resolve_canonical(*s).ok())
+                            .unwrap_or("CTRL")
+                            .to_owned();
+                        lookup.insert(pl.item, c_idx);
+                        out.push(HirReportControlSpec::Field {
+                            name: nm,
+                            place: pl,
+                        });
+                    }
                 }
             }
         }
@@ -949,10 +1044,16 @@ fn lower_rd_controls(
 }
 
 /// Validates and lowers all typed report groups under `rd`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Threads control table and sum-counter tables across group hierarchy lowering."
-)]
+///
+/// # Arguments
+///
+/// * `rd_idx` - Zero-based index of `rd` in `REPORT SECTION`.
+/// * `rd` - `RD` entry whose report groups are lowered.
+/// * `controls` - Ordered [`HirReportControlSpec`] table for `rd`.
+/// * `ctrl_lookup` - Map from control `DataItemId` to zero-based index in `controls`.
+/// * `sum_counters` - Output accumulator of [`HirReportSumSpec`] counters.
+/// * `sum_name_to_idx` - Map from named `SUM` item [`SymbolId`] to counter index.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 fn lower_rd_groups(
     rd_idx: usize,
     rd: &RdEntry,
@@ -966,14 +1067,22 @@ fn lower_rd_groups(
     let entries = &rd.groups;
     let mut i = 0;
 
+    let mut group_env = ReportGroupLowerEnv {
+        rd_idx,
+        owner_ctrl_idx: 0,
+        controls,
+        ctrl_lookup,
+        sum_counters,
+        sum_name_to_idx,
+    };
+
     while let Some(top) = entries.get(i) {
         let top_lvl = entry_level_u8(top);
         let end = find_subtree_end(entries, i, top_lvl);
 
         if let Some(gt) = top.group_type {
-            for (sub_idx, sub) in entries.get(i + 1..end).unwrap_or(&[]).iter().enumerate() {
+            for sub in entries.get(i + 1..end).unwrap_or(&[]) {
                 if sub.group_type.is_some() {
-                    let _ = sub_idx;
                     ctx.sink.emit(Diagnostic::error(
                         DiagnosticCode::E0007InvalidLayout,
                         sub.group_type_span.or(Some(sub.span)),
@@ -981,61 +1090,43 @@ fn lower_rd_groups(
                     ));
                 }
             }
-            if let Some(gp) = lower_typed_group_subtree(
-                rd_idx,
+            plans.push(lower_typed_group_subtree(
                 rd,
-                i,
-                end,
+                top,
+                (i, end),
                 gt,
-                controls,
-                ctrl_lookup,
-                sum_counters,
-                sum_name_to_idx,
+                &mut group_env,
                 ctx,
-            ) {
-                plans.push(gp);
-            }
+            ));
         } else {
             // Untyped `01` container (COBOL 2002 super-group, e.g. `01 HEADING-LINE` -> `02 TYPE PH ...`).
+            let sub_entries = entries.get(..end).unwrap_or(entries);
             let mut j = i + 1;
             let mut found_typed_sub = false;
-            while j < end {
-                let Some(sub) = entries.get(j) else {
-                    break;
-                };
+            while let Some(sub) = sub_entries.get(j) {
                 let sub_lvl = entry_level_u8(sub);
                 let sub_end = find_subtree_end(entries, j, sub_lvl);
                 if let Some(gt) = sub.group_type {
                     found_typed_sub = true;
-                    if let Some(gp) = lower_typed_group_subtree(
-                        rd_idx,
+                    plans.push(lower_typed_group_subtree(
                         rd,
-                        j,
-                        sub_end,
+                        sub,
+                        (j, sub_end),
                         gt,
-                        controls,
-                        ctrl_lookup,
-                        sum_counters,
-                        sum_name_to_idx,
+                        &mut group_env,
                         ctx,
-                    ) {
-                        plans.push(gp);
-                    }
+                    ));
                 }
                 j = sub_end;
             }
             if !found_typed_sub {
                 // Validate untyped `01` standalone items (`RW301M` / `syn_reportwriter/0006`).
                 let _ = lower_typed_group_subtree(
-                    rd_idx,
                     rd,
-                    i,
-                    end,
+                    top,
+                    (i, end),
                     ReportGroupType::Detail,
-                    controls,
-                    ctrl_lookup,
-                    sum_counters,
-                    sum_name_to_idx,
+                    &mut group_env,
                     ctx,
                 );
             }
@@ -1046,26 +1137,43 @@ fn lower_rd_groups(
     plans
 }
 
-/// Validates and lowers a single typed report group subtree `entries[root_idx..end_idx]`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Threads RD metadata, control hierarchy, and sum counter accumulators."
-)]
-fn lower_typed_group_subtree(
+/// Shared `RD` hierarchy and `SUM` counter accumulators threaded across report group lowering.
+struct ReportGroupLowerEnv<'a> {
+    /// Zero-based index of the owning `RD` in `REPORT SECTION`.
     rd_idx: usize,
+    /// Zero-based index of the active owning control in `controls`.
+    owner_ctrl_idx: u16,
+    /// Ordered [`HirReportControlSpec`] table for the owning `RD`.
+    controls: &'a [HirReportControlSpec],
+    /// Map from control [`DataItemId`] to zero-based index in `controls`.
+    ctrl_lookup: &'a BTreeMap<DataItemId, u16>,
+    /// Output accumulator of [`HirReportSumSpec`] counters.
+    sum_counters: &'a mut Vec<HirReportSumSpec>,
+    /// Map from named `SUM` item [`SymbolId`] to counter index.
+    sum_name_to_idx: &'a mut BTreeMap<SymbolId, u32>,
+}
+
+/// Validates and lowers a single typed report group subtree `entries[bounds.0..bounds.1]`.
+///
+/// # Arguments
+///
+/// * `rd` - Owning `RD` AST entry.
+/// * `root` - Root [`ReportGroupEntry`] of the subtree.
+/// * `bounds` - `(root_idx, end_idx)` range in `rd.groups`.
+/// * `gt` - Declared [`ReportGroupType`] of the subtree.
+/// * `env` - Shared `RD` control and `SUM` counter state.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn lower_typed_group_subtree(
     rd: &RdEntry,
-    root_idx: usize,
-    end_idx: usize,
+    root: &ReportGroupEntry,
+    bounds: (usize, usize),
     gt: ReportGroupType,
-    controls: &[HirReportControlSpec],
-    ctrl_lookup: &BTreeMap<DataItemId, u16>,
-    sum_counters: &mut Vec<HirReportSumSpec>,
-    sum_name_to_idx: &mut BTreeMap<SymbolId, u32>,
+    env: &mut ReportGroupLowerEnv<'_>,
     ctx: &mut UnitLowerCtx<'_>,
-) -> Option<HirReportGroupPlan> {
+) -> HirReportGroupPlan {
+    let (root_idx, end_idx) = bounds;
     let entries = &rd.groups;
-    let root = entries.get(root_idx)?;
-    let role = resolve_group_role(gt, root, controls, ctrl_lookup, ctx)?;
+    let role = resolve_group_role(gt, root, env.controls, env.ctrl_lookup, ctx);
 
     let mut line_tracker = GroupLineTracker {
         page_limit: rd.page_limit,
@@ -1089,42 +1197,37 @@ fn lower_typed_group_subtree(
         ReportNextGroupAst::Relative { offset, .. } => HirReportNextGroupSpec::Relative(offset),
         ReportNextGroupAst::NextPage { .. } => HirReportNextGroupSpec::NextPage,
     });
-    let present_when = lower_present_gate(root.present_gate.as_ref(), controls, ctrl_lookup, ctx);
+    let present_when = lower_present_gate(
+        root.present_gate.as_ref(),
+        env.controls,
+        env.ctrl_lookup,
+        ctx,
+    );
 
-    let owner_ctrl_idx = match role {
+    env.owner_ctrl_idx = match role {
         HirReportGroupRole::ControlFooting(ci) | HirReportGroupRole::ControlHeading(ci) => ci,
-        _ => u16::try_from(controls.len().saturating_sub(1)).unwrap_or(0),
+        _ => u16::try_from(env.controls.len().saturating_sub(1)).unwrap_or(0),
     };
 
     let mut first_on_line = root_line.is_some();
     let children = if root_has_children {
         lower_group_children(
-            rd_idx,
             entries,
             root_idx + 1,
             end_idx,
-            owner_ctrl_idx,
-            controls,
-            ctrl_lookup,
             &mut line_tracker,
             &mut first_on_line,
-            sum_counters,
-            sum_name_to_idx,
+            env,
             ctx,
         )
     } else if is_printable_leaf(root) {
         let elem = lower_elem_entry(
-            rd_idx,
             root_idx,
             root,
             None,
-            owner_ctrl_idx,
-            controls,
-            ctrl_lookup,
             &mut line_tracker,
             &mut first_on_line,
-            sum_counters,
-            sum_name_to_idx,
+            env,
             ctx,
         );
         vec![HirReportNodePlan::Elementary(elem)]
@@ -1140,12 +1243,12 @@ fn lower_typed_group_subtree(
     };
 
     let backing_root_item = if line_tracker.has_writable_elem {
-        find_enclosing_01_item(rd_idx, entries, root_idx, ctx.layout)
+        find_enclosing_01_item(env.rd_idx, entries, root_idx, ctx.layout)
     } else {
         None
     };
 
-    Some(HirReportGroupPlan {
+    HirReportGroupPlan {
         name,
         role,
         line: root_line,
@@ -1153,30 +1256,35 @@ fn lower_typed_group_subtree(
         present_when,
         backing_root_item,
         children,
-    })
+    }
 }
 
 /// Finds the synthesized `01` `(DataItemId, total_byte_size)` enclosing `entry_idx`.
+///
+/// # Arguments
+///
+/// * `rd_idx` - Zero-based index of the owning `RD`.
+/// * `entries` - Flat slice of [`ReportGroupEntry`] nodes in the `RD`.
+/// * `entry_idx` - Target entry index within `entries`.
+/// * `layout` - Solved data layout containing synthesized report items.
 fn find_enclosing_01_item(
     rd_idx: usize,
     entries: &[ReportGroupEntry],
     entry_idx: usize,
     layout: &SolvedDataLayout,
 ) -> Option<(DataItemId, u32)> {
-    let mut k = entry_idx;
-    loop {
-        if let Some(e) = entries.get(k)
-            && entry_level_u8(e) == 1
-        {
-            let id = *layout.report_entry_items.get(&(rd_idx, k))?;
-            let sz = layout.items.get(id.as_u32() as usize)?.total_byte_size;
-            return Some((id, sz));
-        }
-        if k == 0 {
-            return None;
-        }
-        k -= 1;
-    }
+    entries
+        .get(..=entry_idx)
+        .unwrap_or(&[])
+        .iter()
+        .rposition(|e| entry_level_u8(e) == 1)
+        .and_then(|k| layout.report_entry_items.get(&(rd_idx, k)).copied())
+        .and_then(|id| {
+            layout
+                .items
+                .get(id.as_u32() as usize)
+                .map(|it| (id, it.total_byte_size))
+        })
 }
 
 /// Line-order & `PAGE LIMIT` state tracked within one report group.
@@ -1195,7 +1303,87 @@ struct GroupLineTracker {
     has_writable_elem: bool,
 }
 
+/// Validates an absolute `LINE n` clause and updates `tracker` when valid.
+///
+/// # Arguments
+///
+/// * `line` - Absolute 1-based line coordinate.
+/// * `span` - Clause source span.
+/// * `is_elementary` - Whether the owning entry is an elementary report item.
+/// * `tracker` - Mutable [`GroupLineTracker`] state.
+/// * `dialect` - Active dialect configuration.
+/// * `sink` - Diagnostic sink receiving layout errors or warnings.
+fn validate_absolute_line_clause(
+    line: u32,
+    span: SourceSpan,
+    is_elementary: bool,
+    tracker: &mut GroupLineTracker,
+    dialect: &DialectConfig,
+    sink: &mut DiagnosticSink,
+) -> Option<HirReportLineSpec> {
+    if line == 0 {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0007InvalidLayout,
+            Some(span),
+            String::from("`LINE` integer must be > 0"),
+        ));
+        None
+    } else if tracker.page_limit.is_none()
+        && !matches!(dialect.base_dialect, Dialect::Gnu | Dialect::MicroFocus)
+    {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0007InvalidLayout,
+            Some(span),
+            format!("`LINE {line}` requires `PAGE LIMIT` in `RD`"),
+        ));
+        None
+    } else if let Some(lim) = tracker.page_limit
+        && line > lim
+    {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0007InvalidLayout,
+            Some(span),
+            format!("`LINE {line}` exceeds `PAGE LIMIT {lim}`"),
+        ));
+        None
+    } else if tracker.seen_relative {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0007InvalidLayout,
+            Some(span),
+            String::from("absolute `LINE` clause cannot follow relative `LINE PLUS` in same group"),
+        ));
+        None
+    } else if is_elementary && tracker.last_elem_abs == Some(line) {
+        sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            WarningGroup::Redefinition,
+            Some(span),
+            format!("duplicate `LINE {line}` ignored"),
+        ));
+        None
+    } else if tracker.last_group_abs.is_some_and(|prev| line <= prev) {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0007InvalidLayout,
+            Some(span),
+            format!("non-ascending `LINE {line}` in report group"),
+        ));
+        None
+    } else {
+        tracker.last_group_abs = Some(line);
+        tracker.last_elem_abs = Some(line);
+        Some(HirReportLineSpec::Absolute(line))
+    }
+}
+
 /// Validates `entry.line_clauses` against ISO / `GnuCOBOL` line ordering rules.
+///
+/// # Arguments
+///
+/// * `entry` - Report group entry whose `LINE` clauses are checked.
+/// * `is_elementary` - Whether `entry` has no subordinate children.
+/// * `tracker` - Mutable [`GroupLineTracker`] state.
+/// * `dialect` - Active dialect configuration.
+/// * `sink` - Diagnostic sink receiving layout diagnostics.
 fn validate_and_lower_entry_lines(
     entry: &ReportGroupEntry,
     is_elementary: bool,
@@ -1207,54 +1395,10 @@ fn validate_and_lower_entry_lines(
     for lc in &entry.line_clauses {
         match *lc {
             ReportLineClauseAst::Absolute { line, span } => {
-                if line == 0 {
-                    sink.emit(Diagnostic::error(
-                        DiagnosticCode::E0007InvalidLayout,
-                        Some(span),
-                        String::from("`LINE` integer must be > 0"),
-                    ));
-                } else if tracker.page_limit.is_none()
-                    && !matches!(dialect.base_dialect, Dialect::Gnu | Dialect::MicroFocus)
+                if let Some(spec) =
+                    validate_absolute_line_clause(line, span, is_elementary, tracker, dialect, sink)
                 {
-                    sink.emit(Diagnostic::error(
-                        DiagnosticCode::E0007InvalidLayout,
-                        Some(span),
-                        format!("`LINE {line}` requires `PAGE LIMIT` in `RD`"),
-                    ));
-                } else if let Some(lim) = tracker.page_limit
-                    && line > lim
-                {
-                    sink.emit(Diagnostic::error(
-                        DiagnosticCode::E0007InvalidLayout,
-                        Some(span),
-                        format!("`LINE {line}` exceeds `PAGE LIMIT {lim}`"),
-                    ));
-                } else if tracker.seen_relative {
-                    sink.emit(Diagnostic::error(
-                        DiagnosticCode::E0007InvalidLayout,
-                        Some(span),
-                        String::from(
-                            "absolute `LINE` clause cannot follow relative `LINE PLUS` in same group",
-                        ),
-                    ));
-                } else if is_elementary && tracker.last_elem_abs == Some(line) {
-                    sink.emit(Diagnostic::warning(
-                        DiagnosticCode::W0006GeneralWarning,
-                        WarningGroup::Redefinition,
-                        Some(span),
-                        format!("duplicate `LINE {line}` ignored"),
-                    ));
-                    // Duplicate elementary `LINE n` stays on the same line (`None` = no new line break).
-                } else if tracker.last_group_abs.is_some_and(|prev| line <= prev) {
-                    sink.emit(Diagnostic::error(
-                        DiagnosticCode::E0007InvalidLayout,
-                        Some(span),
-                        format!("non-ascending `LINE {line}` in report group"),
-                    ));
-                } else {
-                    tracker.last_group_abs = Some(line);
-                    tracker.last_elem_abs = Some(line);
-                    resolved = Some(HirReportLineSpec::Absolute(line));
+                    resolved = Some(spec);
                 }
             }
             ReportLineClauseAst::Relative { offset, span } => {
@@ -1298,9 +1442,11 @@ fn validate_and_lower_entry_lines(
                             "`ON NEXT PAGE` is not permitted on heading/page-footing groups",
                         ),
                     ));
-                } else if let Some(lim) = tracker.page_limit
-                    && (line == 0 || line > lim)
+                } else if tracker
+                    .page_limit
+                    .is_some_and(|lim| line == 0 || line > lim)
                 {
+                    let lim = tracker.page_limit.unwrap_or(0);
                     sink.emit(Diagnostic::error(
                         DiagnosticCode::E0007InvalidLayout,
                         Some(span),
@@ -1317,30 +1463,29 @@ fn validate_and_lower_entry_lines(
 }
 
 /// Recursively lowers subordinate nodes `entries[start..end]` inside a report group.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Recursive AST-to-HIR report subtree walker."
-)]
+///
+/// # Arguments
+///
+/// * `entries` - Flat slice of [`ReportGroupEntry`] nodes in the `RD`.
+/// * `start` - Inclusive starting index of subordinate entries.
+/// * `end` - Exclusive ending index of subordinate entries.
+/// * `line_tracker` - Mutable [`GroupLineTracker`] tracking vertical coordinates.
+/// * `first_on_line` - Tracks whether the next printable item is the first on the current line.
+/// * `env` - Shared `RD` control and `SUM` counter state.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 fn lower_group_children(
-    rd_idx: usize,
     entries: &[ReportGroupEntry],
     start: usize,
     end: usize,
-    owner_ctrl_idx: u16,
-    controls: &[HirReportControlSpec],
-    ctrl_lookup: &BTreeMap<DataItemId, u16>,
     line_tracker: &mut GroupLineTracker,
     first_on_line: &mut bool,
-    sum_counters: &mut Vec<HirReportSumSpec>,
-    sum_name_to_idx: &mut BTreeMap<SymbolId, u32>,
+    env: &mut ReportGroupLowerEnv<'_>,
     ctx: &mut UnitLowerCtx<'_>,
 ) -> Vec<HirReportNodePlan> {
     let mut nodes = Vec::new();
+    let bounded = entries.get(..end).unwrap_or(entries);
     let mut i = start;
-    while i < end {
-        let Some(entry) = entries.get(i) else {
-            break;
-        };
+    while let Some(entry) = bounded.get(i) {
         let lvl = entry_level_u8(entry);
         let sub_end = find_subtree_end(entries, i, lvl).min(end);
         let has_children = i + 1 < sub_end;
@@ -1356,21 +1501,20 @@ fn lower_group_children(
         }
         if has_children {
             let col_vec = lower_entry_columns(entry, first_on_line, false, ctx);
-            let present_when =
-                lower_present_gate(entry.present_gate.as_ref(), controls, ctrl_lookup, ctx);
-            let occurs = lower_report_occurs(rd_idx, i, entry, ctx);
+            let present_when = lower_present_gate(
+                entry.present_gate.as_ref(),
+                env.controls,
+                env.ctrl_lookup,
+                ctx,
+            );
+            let occurs = lower_report_occurs(env.rd_idx, i, entry, ctx);
             let sub_children = lower_group_children(
-                rd_idx,
                 entries,
                 i + 1,
                 sub_end,
-                owner_ctrl_idx,
-                controls,
-                ctrl_lookup,
                 line_tracker,
                 first_on_line,
-                sum_counters,
-                sum_name_to_idx,
+                env,
                 ctx,
             );
             let name = match entry.name {
@@ -1388,20 +1532,7 @@ fn lower_group_children(
                 children: sub_children,
             }));
         } else {
-            let elem = lower_elem_entry(
-                rd_idx,
-                i,
-                entry,
-                line,
-                owner_ctrl_idx,
-                controls,
-                ctrl_lookup,
-                line_tracker,
-                first_on_line,
-                sum_counters,
-                sum_name_to_idx,
-                ctx,
-            );
+            let elem = lower_elem_entry(i, entry, line, line_tracker, first_on_line, env, ctx);
             nodes.push(HirReportNodePlan::Elementary(elem));
         }
         i = sub_end;
@@ -1409,23 +1540,85 @@ fn lower_group_children(
     nodes
 }
 
+/// Resolves non-`SUM` data sources (`SOURCE`, `VALUE`, or writable backing slot) for an elementary item.
+///
+/// # Arguments
+///
+/// * `entry` - Elementary [`ReportGroupEntry`] being lowered.
+/// * `has_columns` - Whether `entry` resolved at least one `COLUMN` coordinate.
+/// * `item_id_opt` - Optional synthesized [`DataItemId`] backing `entry`.
+/// * `item_ty_opt` - Optional synthesized [`HirType`] of `entry`.
+/// * `line_tracker` - Mutable [`GroupLineTracker`] marking writable items.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
+fn lower_non_sum_elem_sources(
+    entry: &ReportGroupEntry,
+    has_columns: bool,
+    item_id_opt: Option<DataItemId>,
+    item_ty_opt: Option<&HirType>,
+    line_tracker: &mut GroupLineTracker,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> (Vec<HirReportSourceKind>, Option<HirPlace>) {
+    let mut sources = Vec::new();
+    let mut clear_place_after_present = None;
+    if !entry.sources.is_empty() {
+        if entry.picture.is_none() {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(entry.span),
+                String::from("`PICTURE` clause required for `SOURCE` report item"),
+            ));
+        }
+        for (src_expr, _) in &entry.sources {
+            sources.push(lower_report_source_kind(src_expr, ctx));
+        }
+    } else if !entry.values.is_empty() {
+        let target_w = item_ty_opt.map_or(1, |t| t.static_byte_size().max(1));
+        for (atom, _) in &entry.values {
+            sources.push(HirReportSourceKind::LiteralBytes(encode_value_atom_bytes(
+                atom,
+                target_w,
+                ctx.dialect,
+                ctx.interner,
+            )));
+        }
+    } else {
+        let _ = has_columns;
+        let _ = item_id_opt
+            .and_then(|own_id| ctx.layout.items.get(own_id.as_u32() as usize))
+            .map(|own_it| {
+                // COBOL 2002 / GnuCOBOL writable report item (`MOVE 100 TO NUMS(1)`): reads own backing slot
+                // as raw display bytes so post-`GENERATE` space-cleared slots render spaces instead of zeros.
+                let mut own_pl = simple_place_for_item(own_it, entry.span);
+                own_pl.effective_ty = HirType::Alphanumeric {
+                    byte_len: own_it.ty.static_byte_size(),
+                    justified: JustifiedSpec::Left,
+                };
+                line_tracker.has_writable_elem = true;
+                clear_place_after_present = Some(own_pl.clone());
+                sources.push(HirReportSourceKind::Place(own_pl));
+            });
+    }
+    (sources, clear_place_after_present)
+}
+
 /// Validates and lowers one elementary `ReportGroupEntry` into [`HirReportElemPlan`].
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Validates mutual-exclusion, SUM, COLUMN, and writable storage for one elementary entry."
-)]
+///
+/// # Arguments
+///
+/// * `entry_idx` - Zero-based index of `entry` in `rd.groups`.
+/// * `entry` - Elementary [`ReportGroupEntry`] AST node.
+/// * `line` - Optional lowered [`HirReportLineSpec`] on `entry`.
+/// * `line_tracker` - Mutable [`GroupLineTracker`] state.
+/// * `first_on_line` - Tracks whether `entry` is the first printable item on its line.
+/// * `env` - Shared `RD` control and `SUM` counter state.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 fn lower_elem_entry(
-    rd_idx: usize,
     entry_idx: usize,
     entry: &ReportGroupEntry,
     line: Option<HirReportLineSpec>,
-    owner_ctrl_idx: u16,
-    controls: &[HirReportControlSpec],
-    ctrl_lookup: &BTreeMap<DataItemId, u16>,
     line_tracker: &mut GroupLineTracker,
     first_on_line: &mut bool,
-    sum_counters: &mut Vec<HirReportSumSpec>,
-    sum_name_to_idx: &mut BTreeMap<SymbolId, u32>,
+    env: &mut ReportGroupLowerEnv<'_>,
     ctx: &mut UnitLowerCtx<'_>,
 ) -> HirReportElemPlan {
     let mut columns = lower_entry_columns(entry, first_on_line, true, ctx);
@@ -1444,7 +1637,7 @@ fn lower_elem_entry(
     let item_id_opt = ctx
         .layout
         .report_entry_items
-        .get(&(rd_idx, entry_idx))
+        .get(&(env.rd_idx, entry_idx))
         .copied();
     let item_ty_opt = item_id_opt
         .and_then(|id| ctx.layout.items.get(id.as_u32() as usize))
@@ -1452,55 +1645,19 @@ fn lower_elem_entry(
 
     validate_source_value_sum_exclusivity(entry, ctx.sink);
 
-    let mut sources = Vec::new();
-    let mut clear_place_after_present = None;
-
-    if !entry.sums.is_empty() {
-        let c_idx = lower_sum_clauses_for_elem(
+    let (sources, clear_place_after_present) = if entry.sums.is_empty() {
+        lower_non_sum_elem_sources(
             entry,
+            !columns.is_empty(),
             item_id_opt,
             item_ty_opt.as_ref(),
-            owner_ctrl_idx,
-            controls,
-            ctrl_lookup,
-            sum_counters,
-            sum_name_to_idx,
+            line_tracker,
             ctx,
-        );
-        sources.push(HirReportSourceKind::SumCounter(c_idx));
-    } else if !entry.sources.is_empty() {
-        if entry.picture.is_none() {
-            ctx.sink.emit(Diagnostic::error(
-                DiagnosticCode::E0007InvalidLayout,
-                Some(entry.span),
-                String::from("`PICTURE` clause required for `SOURCE` report item"),
-            ));
-        }
-        for (src_expr, _) in &entry.sources {
-            sources.push(lower_report_source_kind(src_expr, ctx));
-        }
-    } else if !entry.values.is_empty() {
-        let target_w = item_ty_opt
-            .as_ref()
-            .map_or(1, |t| t.static_byte_size().max(1));
-        for (atom, _) in &entry.values {
-            sources.push(HirReportSourceKind::LiteralBytes(encode_value_atom_bytes(
-                atom,
-                target_w,
-                ctx.dialect,
-                ctx.interner,
-            )));
-        }
-    } else if let Some(own_id) = item_id_opt
-        && (!columns.is_empty() || entry.picture.is_some())
-        && let Some(own_it) = ctx.layout.items.get(own_id.as_u32() as usize)
-    {
-        // COBOL 2002 / GnuCOBOL writable report item (`MOVE 100 TO NUMS(1)`): reads own backing slot.
-        let own_pl = simple_place_for_item(own_it, entry.span);
-        line_tracker.has_writable_elem = true;
-        clear_place_after_present = Some(own_pl.clone());
-        sources.push(HirReportSourceKind::Place(own_pl));
-    }
+        )
+    } else {
+        let c_idx = lower_sum_clauses_for_elem(entry, item_id_opt, item_ty_opt.as_ref(), env, ctx);
+        (vec![HirReportSourceKind::SumCounter(c_idx)], None)
+    };
 
     let formatter = if clear_place_after_present.is_some() {
         let space_byte = match ctx.dialect.internal_charset {
@@ -1530,8 +1687,13 @@ fn lower_elem_entry(
     } else {
         HirGroupIndicateMode::AlwaysDisplay
     };
-    let present_when = lower_present_gate(entry.present_gate.as_ref(), controls, ctrl_lookup, ctx);
-    let occurs = lower_report_occurs(rd_idx, entry_idx, entry, ctx);
+    let present_when = lower_present_gate(
+        entry.present_gate.as_ref(),
+        env.controls,
+        env.ctrl_lookup,
+        ctx,
+    );
+    let occurs = lower_report_occurs(env.rd_idx, entry_idx, entry, ctx);
     let name = match entry.name {
         DataEntryName::Named(s) => Some(String::from(
             ctx.interner.resolve_canonical(s).unwrap_or(""),
@@ -1553,6 +1715,11 @@ fn lower_elem_entry(
 }
 
 /// Checks `SOURCE` / `VALUE` / `SUM` mutual exclusion on a single report entry (`syn_reportwriter/0006`).
+///
+/// # Arguments
+///
+/// * `entry` - Elementary [`ReportGroupEntry`] being validated.
+/// * `sink` - Diagnostic sink receiving conflict errors.
 fn validate_source_value_sum_exclusivity(entry: &ReportGroupEntry, sink: &mut DiagnosticSink) {
     if !entry.sources.is_empty() && !entry.sums.is_empty() {
         let sp = entry.sums.first().map_or(entry.span, |s| s.span);
@@ -1581,19 +1748,19 @@ fn validate_source_value_sum_exclusivity(entry: &ReportGroupEntry, sink: &mut Di
 }
 
 /// Validates and lowers `SUM` clauses on an elementary report item (`syn_reportwriter/0004`).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Resolves numeric addends, rolling counters, UPON filters, and RESET ON controls."
-)]
+///
+/// # Arguments
+///
+/// * `entry` - Elementary [`ReportGroupEntry`] declaring `SUM` clauses.
+/// * `item_id_opt` - Optional synthesized [`DataItemId`] backing the counter.
+/// * `item_ty_opt` - Optional [`HirType`] of the counter item.
+/// * `env` - Shared `RD` control and `SUM` counter state.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 fn lower_sum_clauses_for_elem(
     entry: &ReportGroupEntry,
     item_id_opt: Option<DataItemId>,
     item_ty_opt: Option<&HirType>,
-    owner_ctrl_idx: u16,
-    controls: &[HirReportControlSpec],
-    ctrl_lookup: &BTreeMap<DataItemId, u16>,
-    sum_counters: &mut Vec<HirReportSumSpec>,
-    sum_name_to_idx: &mut BTreeMap<SymbolId, u32>,
+    env: &mut ReportGroupLowerEnv<'_>,
     ctx: &mut UnitLowerCtx<'_>,
 ) -> u32 {
     let counter_is_numeric = item_ty_opt.is_some_and(|t| {
@@ -1622,16 +1789,17 @@ fn lower_sum_clauses_for_elem(
     let mut addend_exprs = Vec::new();
     let mut rolling_counters = Vec::new();
     let mut upon_details = Vec::new();
-    let mut reset_control_idx = owner_ctrl_idx;
+    let mut reset_control_idx = env.owner_ctrl_idx;
 
     for sc in &entry.sums {
         for op_expr in &sc.operands {
             if let Expr::Data(dref) = op_expr
                 && dref.qualifiers_and_subscripts_empty()
-                && let Some(&sub_cidx) = sum_name_to_idx.get(&dref.name.base)
-                && sum_counters
+                && let Some(&sub_cidx) = env.sum_name_to_idx.get(&dref.name.base)
+                && env
+                    .sum_counters
                     .get(sub_cidx as usize)
-                    .is_some_and(|sub| sub.owner_control_idx > owner_ctrl_idx)
+                    .is_some_and(|sub| sub.owner_control_idx > env.owner_ctrl_idx)
             {
                 rolling_counters.push(sub_cidx);
                 continue;
@@ -1661,33 +1829,32 @@ fn lower_sum_clauses_for_elem(
             }
         }
         for &(det_sym, _) in &sc.upon_details {
-            let up = String::from(ctx.interner.resolve_canonical(det_sym).unwrap_or(""));
-            if !up.is_empty() {
-                upon_details.push(up);
-            }
+            upon_details.push(String::from(
+                ctx.interner.resolve_canonical(det_sym).unwrap_or(""),
+            ));
         }
         if let Some(rst) = &sc.reset_on
-            && let Some(r_idx) = resolve_control_index(rst, controls, ctrl_lookup, ctx)
+            && let Some(r_idx) = resolve_control_index(rst, env.controls, env.ctrl_lookup, ctx)
         {
             reset_control_idx = r_idx;
         }
     }
 
-    let c_idx = u32::try_from(sum_counters.len()).unwrap_or(0);
+    let c_idx = u32::try_from(env.sum_counters.len()).unwrap_or(0);
     let name = match entry.name {
         DataEntryName::Named(sym) => {
-            sum_name_to_idx.insert(sym, c_idx);
+            env.sum_name_to_idx.insert(sym, c_idx);
             Some(String::from(
                 ctx.interner.resolve_canonical(sym).unwrap_or(""),
             ))
         }
         DataEntryName::Filler => None,
     };
-    sum_counters.push(HirReportSumSpec {
+    env.sum_counters.push(HirReportSumSpec {
         counter_idx: c_idx,
         name,
         backing_item: item_id_opt,
-        owner_control_idx: owner_ctrl_idx,
+        owner_control_idx: env.owner_ctrl_idx,
         reset_control_idx,
         addend_exprs,
         rolling_counters,
@@ -1703,12 +1870,18 @@ trait BareDataRefExt {
 }
 
 impl BareDataRefExt for coblang_syntax::ast::DataRef {
+    /// Returns `true` when `qualifiers`, `subscripts`, and `refmod` are all empty.
     fn qualifiers_and_subscripts_empty(&self) -> bool {
         self.name.qualifiers.is_empty() && self.subscripts.is_empty() && self.refmod.is_none()
     }
 }
 
 /// Lowers a `SOURCE IS expr` expression into [`HirReportSourceKind`].
+///
+/// # Arguments
+///
+/// * `expr` - `SOURCE` operand expression AST node.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 fn lower_report_source_kind(expr: &Expr, ctx: &mut UnitLowerCtx<'_>) -> HirReportSourceKind {
     if let Expr::Data(dref) = expr {
         let base_up = ctx.interner.resolve_canonical(dref.name.base).unwrap_or("");
@@ -1727,6 +1900,13 @@ fn lower_report_source_kind(expr: &Expr, ctx: &mut UnitLowerCtx<'_>) -> HirRepor
 }
 
 /// Validates and lowers `COLUMN` coordinates (`LEFT`/`CENTER`/`RIGHT`, `PLUS` on first column).
+///
+/// # Arguments
+///
+/// * `entry` - Report group entry declaring `COLUMN` clauses.
+/// * `first_on_line` - Tracks whether `entry` is the first printable item on its line.
+/// * `is_printable` - Whether `entry` is a leaf printable item rather than a subgroup.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 fn lower_entry_columns(
     entry: &ReportGroupEntry,
     first_on_line: &mut bool,
@@ -1822,6 +2002,13 @@ fn lower_entry_columns(
 }
 
 /// Lowers `[NOT] PRESENT WHEN / AFTER [NEW]` or `ABSENT WHEN / AFTER [NEW]`.
+///
+/// # Arguments
+///
+/// * `gate` - Optional AST visibility gate (`PRESENT`/`ABSENT`).
+/// * `controls` - Ordered [`HirReportControlSpec`] table for the owning `RD`.
+/// * `ctrl_lookup` - Map from control [`DataItemId`] to zero-based index in `controls`.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 fn lower_present_gate(
     gate: Option<&ReportPresentGateAst>,
     controls: &[HirReportControlSpec],
@@ -1889,6 +2076,13 @@ fn lower_present_gate(
 }
 
 /// Lowers `OCCURS ... [STEP s] [VARYING idx]` on a report group/elementary item.
+///
+/// # Arguments
+///
+/// * `rd_idx` - Zero-based index of the owning `RD`.
+/// * `entry_idx` - Zero-based index of `entry` in `rd.groups`.
+/// * `entry` - Report group entry carrying an optional `OCCURS` clause.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 fn lower_report_occurs(
     rd_idx: usize,
     entry_idx: usize,
@@ -1908,12 +2102,11 @@ fn lower_report_occurs(
         OccursUpperBound::Unbounded => occ.base.min.max(1),
     };
     let depending_on = occ.base.depending_on.as_ref().and_then(|path| {
-        let dref = path_to_dataref(path, occ.base.span)?;
-        let pl = resolve_place(&dref, ctx)?;
-        Some(HirExpr::Place(pl))
+        let dref = path_to_dataref(path, occ.base.span);
+        resolve_place(&dref, ctx).map(HirExpr::Place)
     });
     let varying_place = occ.varying.and_then(|(v_sym, from_v, by_v, v_sp)| {
-        let dref = path_to_dataref(&[v_sym], v_sp)?;
+        let dref = path_to_dataref(&[v_sym], v_sp);
         let pl = resolve_place(&dref, ctx)?;
         Some((pl, from_v, by_v))
     });
@@ -1934,37 +2127,52 @@ fn lower_report_occurs(
 }
 
 /// Resolves `TYPE IS ...` + optional control name into [`HirReportGroupRole`].
+///
+/// # Arguments
+///
+/// * `gt` - Parsed [`ReportGroupType`] on the group header.
+/// * `entry` - Root [`ReportGroupEntry`] of the group.
+/// * `controls` - Ordered [`HirReportControlSpec`] table for the owning `RD`.
+/// * `ctrl_lookup` - Map from control [`DataItemId`] to zero-based index in `controls`.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 fn resolve_group_role(
     gt: ReportGroupType,
     entry: &ReportGroupEntry,
     controls: &[HirReportControlSpec],
     ctrl_lookup: &BTreeMap<DataItemId, u16>,
     ctx: &mut UnitLowerCtx<'_>,
-) -> Option<HirReportGroupRole> {
+) -> HirReportGroupRole {
     match gt {
-        ReportGroupType::ReportHeading => Some(HirReportGroupRole::ReportHeading),
-        ReportGroupType::PageHeading => Some(HirReportGroupRole::PageHeading),
-        ReportGroupType::Detail => Some(HirReportGroupRole::Detail),
-        ReportGroupType::PageFooting => Some(HirReportGroupRole::PageFooting),
-        ReportGroupType::ReportFooting => Some(HirReportGroupRole::ReportFooting),
+        ReportGroupType::ReportHeading => HirReportGroupRole::ReportHeading,
+        ReportGroupType::PageHeading => HirReportGroupRole::PageHeading,
+        ReportGroupType::Detail => HirReportGroupRole::Detail,
+        ReportGroupType::PageFooting => HirReportGroupRole::PageFooting,
+        ReportGroupType::ReportFooting => HirReportGroupRole::ReportFooting,
         ReportGroupType::ControlHeading => {
             let ci = match &entry.type_control {
                 Some(ctrl) => resolve_control_index(ctrl, controls, ctrl_lookup, ctx).unwrap_or(0),
                 None => 0,
             };
-            Some(HirReportGroupRole::ControlHeading(ci))
+            HirReportGroupRole::ControlHeading(ci)
         }
         ReportGroupType::ControlFooting => {
             let ci = match &entry.type_control {
                 Some(ctrl) => resolve_control_index(ctrl, controls, ctrl_lookup, ctx).unwrap_or(0),
                 None => 0,
             };
-            Some(HirReportGroupRole::ControlFooting(ci))
+            HirReportGroupRole::ControlFooting(ci)
         }
     }
 }
 
 /// Resolves a `ReportControlAst` (`FINAL` or field path) to its 0-based index in `controls`.
+///
+/// # Arguments
+///
+/// * `ctrl` - Control specifier (`FINAL` or field path).
+/// * `controls` - Ordered [`HirReportControlSpec`] table for the owning `RD`.
+/// * `ctrl_lookup` - Map from control [`DataItemId`] to zero-based index in `controls`.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 fn resolve_control_index(
     ctrl: &ReportControlAst,
     controls: &[HirReportControlSpec],
@@ -2012,6 +2220,15 @@ fn resolve_control_index(
 }
 
 /// Builds the output [`HirReportFormatterKind`] for an elementary report entry.
+///
+/// # Arguments
+///
+/// * `entry` - Elementary [`ReportGroupEntry`] being formatted.
+/// * `item_ty` - Optional synthesized [`HirType`] of `entry`.
+/// * `sources` - Lowered [`HirReportSourceKind`] vector for `entry`.
+/// * `pic_ctx` - Active `DECIMAL-POINT` / currency `PICTURE` context.
+/// * `dialect` - Active dialect configuration.
+/// * `interner` - Symbol interner resolving raw `PICTURE` strings.
 fn build_elem_formatter(
     entry: &ReportGroupEntry,
     item_ty: Option<&HirType>,
@@ -2025,7 +2242,9 @@ fn build_elem_formatter(
         InternalCharsetMode::Ebcdic => 0x40,
     };
     if let Some((pic_sym, pic_sp)) = entry.picture {
-        let mut eff_ty = if !entry.sums.is_empty() {
+        let mut eff_ty = if let Some(ty) = item_ty.filter(|_| entry.sums.is_empty()) {
+            ty.clone()
+        } else {
             let raw = interner.resolve_original(pic_sym).unwrap_or("9");
             let disp = UsageKind::Display;
             let mut sink_tmp = DiagnosticSink::new(WarningPolicy::default(), 0);
@@ -2042,15 +2261,22 @@ fn build_elem_formatter(
                 dialect,
                 &mut sink_tmp,
             )
-        } else if let Some(ty) = item_ty {
-            ty.clone()
-        } else {
-            return HirReportFormatterKind::RawBytes;
         };
         if entry.blank_when_zero == BlankWhenZeroMode::BlankWhenZero
             && let HirType::ZonedDecimal { blank_zero, .. } = &mut eff_ty
         {
             *blank_zero = coblang_hir::BlankZeroSpec::BlankWhenZero;
+        }
+        if !entry.values.is_empty() && entry.sums.is_empty() && entry.sources.is_empty() {
+            let justified = match entry.justified {
+                JustificationMode::JustifiedRight => JustifiedSpec::Right,
+                JustificationMode::StandardLeft => JustifiedSpec::Left,
+            };
+            return HirReportFormatterKind::FixedAlpha {
+                width: eff_ty.static_byte_size().max(1),
+                justified,
+                space_byte,
+            };
         }
         return match &eff_ty {
             HirType::Alphanumeric {
@@ -2081,6 +2307,14 @@ fn build_elem_formatter(
 }
 
 /// Lowers `INITIATE report-1 ...` into [`HirStmt::M18`], validating `RD` existence (`syn_reportwriter/0001`, `0005`).
+///
+/// # Arguments
+///
+/// * `reports` - Target report [`SymbolId`] slice.
+/// * `span` - Statement source span.
+/// * `catalog` - Program [`UnitReportCatalog`].
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 pub(crate) fn lower_initiate_stmt(
     reports: &[SymbolId],
     span: SourceSpan,
@@ -2123,6 +2357,14 @@ pub(crate) fn lower_initiate_stmt(
 }
 
 /// Lowers `GENERATE target` into [`HirStmt::M18`], validating `DETAIL` or summary `RD` (`syn_reportwriter/0005`, `0009`).
+///
+/// # Arguments
+///
+/// * `target` - Target detail group or `RD` [`SymbolId`].
+/// * `span` - Statement source span.
+/// * `catalog` - Program [`UnitReportCatalog`].
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 pub(crate) fn lower_generate_stmt(
     target: SymbolId,
     span: SourceSpan,
@@ -2179,6 +2421,14 @@ pub(crate) fn lower_generate_stmt(
 }
 
 /// Lowers `TERMINATE report-1 ...` into [`HirStmt::M18`], validating `RD` existence (`syn_reportwriter/0001`, `0005`).
+///
+/// # Arguments
+///
+/// * `reports` - Target report [`SymbolId`] slice.
+/// * `span` - Statement source span.
+/// * `catalog` - Program [`UnitReportCatalog`].
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 pub(crate) fn lower_terminate_stmt(
     reports: &[SymbolId],
     span: SourceSpan,
@@ -2221,6 +2471,12 @@ pub(crate) fn lower_terminate_stmt(
 }
 
 /// Lowers `SUPPRESS [PRINTING]`, enforcing placement inside `DECLARATIVES` (`syn_reportwriter/0010`).
+///
+/// # Arguments
+///
+/// * `span` - Statement source span.
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Mutable [`UnitLowerCtx`].
 pub(crate) fn lower_suppress_stmt(
     span: SourceSpan,
     out: &mut Vec<HirStmt>,
@@ -2243,15 +2499,22 @@ pub(crate) fn lower_suppress_stmt(
 // Internal Helpers
 // ============================================================================
 
-/// Extracts numeric hierarchy level (`1`..=`49`) from a `ReportGroupEntry`.
+/// Extracts numeric hierarchy level (`1`..=`88`) from a `ReportGroupEntry`.
+///
+/// # Arguments
+///
+/// * `entry` - Report group entry to inspect.
 const fn entry_level_u8(entry: &ReportGroupEntry) -> u8 {
-    match entry.level {
-        LevelNumber::Hierarchy(n) => n,
-        _ => 1,
-    }
+    entry.level.as_u8()
 }
 
 /// Finds the exclusive end index of `entries[idx]`'s subordinate subtree (`level > parent_lvl`).
+///
+/// # Arguments
+///
+/// * `entries` - Flat slice of [`ReportGroupEntry`] nodes.
+/// * `idx` - Parent entry index.
+/// * `parent_lvl` - Numeric hierarchy level of `entries[idx]`.
 fn find_subtree_end(entries: &[ReportGroupEntry], idx: usize, parent_lvl: u8) -> usize {
     let mut cur = idx + 1;
     while let Some(nxt) = entries.get(cur) {
@@ -2264,6 +2527,10 @@ fn find_subtree_end(entries: &[ReportGroupEntry], idx: usize, parent_lvl: u8) ->
 }
 
 /// Returns `true` if `entry` has printable content (`COLUMN`, `PIC`, `VALUE`, `SOURCE`, or `SUM`).
+///
+/// # Arguments
+///
+/// * `entry` - Report group entry to inspect.
 fn is_printable_leaf(entry: &ReportGroupEntry) -> bool {
     !entry.columns.is_empty()
         || entry.picture.is_some()
@@ -2273,9 +2540,15 @@ fn is_printable_leaf(entry: &ReportGroupEntry) -> bool {
 }
 
 /// Converts a symbol path `[base, qual...]` into a plain [`coblang_syntax::ast::DataRef`].
-fn path_to_dataref(path: &[SymbolId], span: SourceSpan) -> Option<coblang_syntax::ast::DataRef> {
-    let (&base, rest) = path.split_first()?;
-    Some(coblang_syntax::ast::DataRef {
+///
+/// # Arguments
+///
+/// * `path` - Non-empty symbol path `[base, qualifiers...]`.
+/// * `span` - Source span attached to the synthesized reference.
+fn path_to_dataref(path: &[SymbolId], span: SourceSpan) -> coblang_syntax::ast::DataRef {
+    let base = path.first().copied().unwrap_or(SymbolId::new(0));
+    let rest = path.get(1..).unwrap_or(&[]);
+    coblang_syntax::ast::DataRef {
         modifier: coblang_syntax::ast::DataRefModifier::Plain,
         name: coblang_syntax::ast::QualifiedName {
             base,
@@ -2285,27 +2558,32 @@ fn path_to_dataref(path: &[SymbolId], span: SourceSpan) -> Option<coblang_syntax
         subscripts: Vec::new(),
         refmod: None,
         span,
-    })
+    }
 }
 
 /// Encodes UTF-8 string text into active internal character-set bytes (ASCII vs EBCDIC).
+///
+/// # Arguments
+///
+/// * `s` - Source UTF-8 text slice.
+/// * `dialect` - Active dialect configuration providing EBCDIC tables when enabled.
 fn encode_text_bytes(s: &str, dialect: &DialectConfig) -> Vec<u8> {
     match dialect.internal_charset {
         InternalCharsetMode::Ascii => s.as_bytes().to_vec(),
-        InternalCharsetMode::Ebcdic => s
-            .bytes()
-            .map(|b| {
-                *dialect
-                    .ebcdic_tables
-                    .ascii_to_ebcdic
-                    .get(usize::from(b))
-                    .unwrap_or(&0x40)
-            })
-            .collect(),
+        InternalCharsetMode::Ebcdic => dialect
+            .ebcdic_tables
+            .transcode_ascii_to_ebcdic(s.as_bytes()),
     }
 }
 
 /// Encodes a `ValueAtom` into report literal bytes.
+///
+/// # Arguments
+///
+/// * `atom` - Parsed `VALUE` literal atom.
+/// * `target_width` - Byte width used when expanding figurative constants.
+/// * `dialect` - Active dialect configuration.
+/// * `interner` - Symbol interner resolving numeric/identifier atoms.
 fn encode_value_atom_bytes(
     atom: &ValueAtom,
     target_width: u32,
@@ -2316,30 +2594,21 @@ fn encode_value_atom_bytes(
     match atom {
         ValueAtom::String { bytes, .. } => match dialect.internal_charset {
             InternalCharsetMode::Ascii => bytes.clone(),
-            InternalCharsetMode::Ebcdic => bytes
-                .iter()
-                .map(|&b| {
-                    *dialect
-                        .ebcdic_tables
-                        .ascii_to_ebcdic
-                        .get(usize::from(b))
-                        .unwrap_or(&0x40)
-                })
-                .collect(),
+            InternalCharsetMode::Ebcdic => dialect.ebcdic_tables.transcode_ascii_to_ebcdic(bytes),
         },
-        ValueAtom::Integer(sym) | ValueAtom::Float(sym) => {
+        ValueAtom::Integer(sym) | ValueAtom::Float(sym) | ValueAtom::Identifier(sym) => {
             let s = interner.resolve_original(*sym).unwrap_or("0");
             encode_text_bytes(s, dialect)
         }
         ValueAtom::Decimal { digits, scale, .. } => {
             let raw = interner.resolve_original(*digits).unwrap_or("0");
             let sc = usize::try_from(scale.get().max(0)).unwrap_or(0);
-            let formatted = if sc > 0 && raw.len() > sc {
+            let formatted = if raw.len() > sc {
                 let split = raw.len() - sc;
                 format!(
                     "{}.{}",
-                    &raw.get(..split).unwrap_or("0"),
-                    &raw.get(split..).unwrap_or("0")
+                    raw.get(..split).unwrap_or("0"),
+                    raw.get(split..).unwrap_or("0")
                 )
             } else {
                 String::from(raw)
@@ -2349,16 +2618,7 @@ fn encode_value_atom_bytes(
         ValueAtom::Figurative(FigurativeValue::All(pat)) => {
             let enc = match dialect.internal_charset {
                 InternalCharsetMode::Ascii => pat.clone(),
-                InternalCharsetMode::Ebcdic => pat
-                    .iter()
-                    .map(|&b| {
-                        *dialect
-                            .ebcdic_tables
-                            .ascii_to_ebcdic
-                            .get(usize::from(b))
-                            .unwrap_or(&0x40)
-                    })
-                    .collect(),
+                InternalCharsetMode::Ebcdic => dialect.ebcdic_tables.transcode_ascii_to_ebcdic(pat),
             };
             if enc.is_empty() {
                 vec![b' '; w]
@@ -2374,15 +2634,13 @@ fn encode_value_atom_bytes(
                 (FigurativeValue::Zero, InternalCharsetMode::Ebcdic) => 0xF0,
                 (FigurativeValue::Quote, InternalCharsetMode::Ascii) => b'"',
                 (FigurativeValue::Quote, InternalCharsetMode::Ebcdic) => 0x7F,
-                (FigurativeValue::LowValue, _) => 0x00,
                 (FigurativeValue::HighValue, _) => 0xFF,
-                (FigurativeValue::Null | FigurativeValue::All(_), _) => 0x00,
+                (
+                    FigurativeValue::LowValue | FigurativeValue::Null | FigurativeValue::All(_),
+                    _,
+                ) => 0x00,
             };
             vec![fill; w]
-        }
-        ValueAtom::Identifier(sym) => {
-            let s = interner.resolve_original(*sym).unwrap_or("");
-            encode_text_bytes(s, dialect)
         }
     }
 }

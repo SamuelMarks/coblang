@@ -694,5 +694,17 @@ fn environment_periodless_boundaries_and_edge_cases_coverage() -> Result<()> {
     for case_src in edge_cases {
         let _ = parse_snippet(case_src, &dialect)?;
     }
+    for recovery_src in [
+        "IDENTIFICATION DIVISION.\u{000a}PORGRAM-ID. HELLO.\u{000a}PROCEDURE DIVISION.\u{000a}GOBACK.\u{000a}",
+        "IDENTIFICATION DIVISION.\u{000a}PORGRAM-ID. HELLO.",
+        "IDENTIFICATION DIVISION.\u{000a}OPTIONS.\u{000a}",
+        "IDENTIFICATION DIVISION.\u{000a}ENVIRONMENT DIVISION.\u{000a}",
+        "IDENTIFICATION DIVISION.\u{000a}DATA DIVISION.\u{000a}",
+        "IDENTIFICATION DIVISION.\u{000a}IDENTIFICATION DIVISION.\u{000a}PROGRAM-ID. N1.\u{000a}END PROGRAM N1.\u{000a}",
+        "IDENTIFICATION DIVISION.\u{000a}ID DIVISION.\u{000a}PROGRAM-ID. N2.\u{000a}END PROGRAM N2.\u{000a}",
+        "IDENTIFICATION DIVISION.\u{000a}END PROGRAM P1.\u{000a}",
+    ] {
+        let _ = parse_snippet(recovery_src, &dialect)?;
+    }
     Ok(())
 }

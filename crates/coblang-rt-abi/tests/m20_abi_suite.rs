@@ -1,6 +1,7 @@
 //! Comprehensive C-ABI integration & branch-coverage tests for `coblang_rt::xml_json_oo_abi` (`M20`).
 
 use std::ptr;
+use std::sync::{Mutex, MutexGuard};
 
 use coblang_common::{DigitCount, ScaleFactor};
 use coblang_decimal::{OverpunchDialect, PackedSignPolicy};
@@ -19,12 +20,32 @@ use coblang_rt::xml_json_oo_abi::{
 };
 use coblang_rt_core::desc_codec::{RuntimeFieldSpec, encode_field_spec};
 
+/// Serializes tests that mutate process-global M20 runtime state.
+static M20_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Acquires [`M20_TEST_LOCK`], recovering cleanly if poisoned.
+fn lock_m20_test() -> MutexGuard<'static, ()> {
+    M20_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Appends little-endian `u32` to `out`.
+///
+/// # Arguments
+///
+/// * `out` - Destination byte buffer.
+/// * `v` - Unsigned 32-bit value to encode in little-endian order.
 fn push_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
 /// Appends `u16`-prefixed string to `out`.
+///
+/// # Arguments
+///
+/// * `out` - Destination byte buffer.
+/// * `s` - UTF-8 string slice to prefix with a little-endian `u16` length.
 fn push_str16(out: &mut Vec<u8>, s: &str) {
     let b = s.as_bytes();
     let len = u16::try_from(b.len()).unwrap_or(0);
@@ -32,7 +53,11 @@ fn push_str16(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(b);
 }
 
-/// Builds an alphanumeric `RuntimeFieldSpec` of `len` bytes.
+/// Builds an alphanumeric [`RuntimeFieldSpec`] of `len` bytes.
+///
+/// # Arguments
+///
+/// * `len` - Byte width of the `PIC X(len)` field.
 fn alpha_spec(len: u32) -> Vec<u8> {
     encode_field_spec(&RuntimeFieldSpec {
         desc: MoveFieldDesc {
@@ -49,7 +74,7 @@ fn alpha_spec(len: u32) -> Vec<u8> {
     })
 }
 
-/// Builds a 4-byte native signed `BinaryInt` `RuntimeFieldSpec`.
+/// Builds a 4-byte native signed `BinaryInt` [`RuntimeFieldSpec`].
 fn i32_spec() -> Vec<u8> {
     encode_field_spec(&RuntimeFieldSpec {
         desc: MoveFieldDesc {
@@ -110,13 +135,14 @@ fn sample_group_schema() -> Vec<u8> {
     out
 }
 
-/// Verifies all M20 special register pointers/lengths, XML/JSON generate, JSON parse, XML stream parse, and numval C-ABI entrypoints.
+/// Verifies M20 special register pointers/lengths, `XML GENERATE`, and `JSON GENERATE`/`PARSE` C-ABI roundtrip.
 #[test]
 #[expect(
     unsafe_code,
     reason = "Integration test exercising exported C-ABI functions."
 )]
-fn m20_registers_xml_json_and_numval_abi_roundtrip() {
+fn m20_registers_xml_and_json_roundtrip_abi() {
+    let _guard = lock_m20_test();
     for id in 0..=11 {
         let p = coblang_rt_m20_reg_ptr(id);
         let l = coblang_rt_m20_reg_len(id);
@@ -128,18 +154,15 @@ fn m20_registers_xml_json_and_numval_abi_roundtrip() {
     rec[..3].copy_from_slice(b"Hi ");
     rec[3..7].copy_from_slice(&42_i32.to_ne_bytes());
 
-    // XML GENERATE
-    let mut xml_plan = vec![0_u8];
-    push_u32(&mut xml_plan, 7);
-    push_u32(&mut xml_plan, 0); // name overrides
-    push_u32(&mut xml_plan, 0); // field suppress
-    push_u32(&mut xml_plan, 0); // generic suppress
-    push_u32(&mut xml_plan, 0); // type overrides
-    xml_plan.extend_from_slice(&sample_group_schema());
+    let mut gen_plan = vec![0_u8];
+    for v in [7, 0, 0, 0, 0] {
+        push_u32(&mut gen_plan, v);
+    }
+    gen_plan.extend_from_slice(&sample_group_schema());
 
     let mut cnt_buf = 0_i32.to_ne_bytes();
     let cspec = i32_spec();
-    // SAFETY: Valid stack buffers.
+    // SAFETY: Stack buffers `cnt_buf` and `cspec` match their passed byte lengths.
     unsafe {
         coblang_rt_m20_set_ns(ptr::null(), -1, ptr::null(), -1);
         coblang_rt_m20_set_count_dst(
@@ -150,57 +173,47 @@ fn m20_registers_xml_json_and_numval_abi_roundtrip() {
         );
     }
     let mut xml_out = [b' '; 64];
-    // SAFETY: Valid stack buffers.
+    // SAFETY: `xml_out`, `rec`, and `gen_plan` are valid stack/heap buffers with matching lengths.
     let xml_rc = unsafe {
         coblang_rt_m20_xml_gen(
             xml_out.as_mut_ptr(),
             64,
             rec.as_ptr(),
-            xml_plan.as_ptr(),
-            i64::try_from(xml_plan.len()).unwrap_or(0),
+            gen_plan.as_ptr(),
+            i64::try_from(gen_plan.len()).unwrap_or(0),
         )
     };
     assert_eq!(xml_rc, 0);
     assert!(String::from_utf8_lossy(&xml_out).starts_with("<rec><a>Hi</a><n>42</n></rec>"));
     assert_eq!(i32::from_ne_bytes(cnt_buf), 29);
 
-    // JSON GENERATE + JSON PARSE roundtrip
-    let mut jgen_plan = vec![0_u8];
-    push_u32(&mut jgen_plan, 7);
-    push_u32(&mut jgen_plan, 0);
-    push_u32(&mut jgen_plan, 0);
-    push_u32(&mut jgen_plan, 0);
-    push_u32(&mut jgen_plan, 0);
-    jgen_plan.extend_from_slice(&sample_group_schema());
-
     let mut json_out = [b' '; 64];
-    // SAFETY: Valid stack buffers.
+    // SAFETY: Null pointer with zero length clears the optional `COUNT IN` destination.
     unsafe {
         coblang_rt_m20_set_count_dst(ptr::null_mut(), 0, ptr::null(), 0);
     }
-    // SAFETY: Valid stack buffers.
+    // SAFETY: `json_out`, `rec`, and `gen_plan` are valid stack/heap buffers with matching lengths.
     let jgen_rc = unsafe {
         coblang_rt_m20_json_gen(
             json_out.as_mut_ptr(),
             64,
             rec.as_ptr(),
-            jgen_plan.as_ptr(),
-            i64::try_from(jgen_plan.len()).unwrap_or(0),
+            gen_plan.as_ptr(),
+            i64::try_from(gen_plan.len()).unwrap_or(0),
         )
     };
     assert_eq!(jgen_rc, 0);
     assert!(String::from_utf8_lossy(&json_out).starts_with(r#"{"rec":{"a":"Hi","n":42}}"#));
 
-    let mut jparse_plan = vec![1_u8]; // WITH DETAIL
-    push_u32(&mut jparse_plan, 7);
-    push_u32(&mut jparse_plan, 0);
-    push_u32(&mut jparse_plan, 0);
-    push_u32(&mut jparse_plan, 0);
+    let mut jparse_plan = vec![1_u8];
+    for v in [7, 0, 0, 0] {
+        push_u32(&mut jparse_plan, v);
+    }
     jparse_plan.extend_from_slice(&sample_group_schema());
 
     let mut parsed_rec = [0_u8; 7];
     coblang_rt_m20_push_odo(99, 2);
-    // SAFETY: Valid stack buffers.
+    // SAFETY: `json_out`, `parsed_rec`, and `jparse_plan` are valid buffers with matching lengths.
     let jp_rc = unsafe {
         coblang_rt_m20_json_parse(
             json_out.as_ptr(),
@@ -216,13 +229,21 @@ fn m20_registers_xml_json_and_numval_abi_roundtrip() {
         i32::from_ne_bytes([parsed_rec[3], parsed_rec[4], parsed_rec[5], parsed_rec[6]]),
         42
     );
+}
 
-    // Streaming XML PARSE session + NUMVAL-C
+/// Verifies streaming `XML PARSE` session lifecycle and `NUMVAL-C` decimal push C-ABI entrypoints.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Integration test exercising exported XML stream parse and numval C-ABI functions."
+)]
+fn m20_xml_stream_parse_and_numval_abi() {
+    let _guard = lock_m20_test();
     let fn_name = b"test.cob";
-    // SAFETY: Valid literal slice.
+    // SAFETY: `fn_name` is a valid 8-byte literal slice.
     let sid = unsafe { coblang_rt_m20_xml_parse_begin(fn_name.as_ptr(), 8, 10, 0) };
     let doc = b"<root>hello</root>";
-    // SAFETY: Valid literal slice.
+    // SAFETY: `doc` is a valid 18-byte literal slice.
     unsafe {
         coblang_rt_m20_xml_parse_feed(sid, doc.as_ptr(), 18);
     }
@@ -235,11 +256,9 @@ fn m20_registers_xml_json_and_numval_abi_roundtrip() {
     assert!(events >= 4);
 
     let price = b"$12.50";
-    // SAFETY: Valid literal slice.
-    assert_eq!(
-        unsafe { coblang_rt_m20_dec_push_numval(price.as_ptr(), 6, 1) },
-        0
-    );
+    // SAFETY: `price` is a valid 6-byte literal slice.
+    let numval_rc = unsafe { coblang_rt_m20_dec_push_numval(price.as_ptr(), 6, 1) };
+    assert_eq!(numval_rc, 0);
 }
 
 /// Extern "C" mock OO method incrementing 4-byte instance counter and writing it to returning slot.
@@ -266,11 +285,12 @@ extern "C" fn mock_oo_inc_method() -> i32 {
     reason = "Integration test exercising exported OO C-ABI entrypoints."
 )]
 fn m20_oo_vtable_alloc_and_dispatch() {
+    let _guard = lock_m20_test();
     let cls = b"CounterCls";
     let init = 5_i64.to_ne_bytes();
     let meth = b"addTen";
     let new_m = b"new";
-    // SAFETY: Valid byte slices and `extern "C"` function pointer.
+    // SAFETY: Valid byte slices and `extern "C"` function pointer cast via `.cast::<u8>()`.
     unsafe {
         coblang_rt_m20_oo_reg_class(cls.as_ptr(), 10, ptr::null(), 0, init.as_ptr(), 8);
         coblang_rt_m20_oo_reg_method(
@@ -279,24 +299,21 @@ fn m20_oo_vtable_alloc_and_dispatch() {
             1,
             meth.as_ptr(),
             6,
-            mock_oo_inc_method as *const () as *const u8,
+            (mock_oo_inc_method as *const ()).cast::<u8>(),
         );
     }
 
     let mut obj_handle: i64 = 0;
     coblang_rt_m20_oo_begin_invoke(ptr::addr_of_mut!(obj_handle).cast::<u8>(), 8);
-    // SAFETY: Valid class & method slices.
-    assert_eq!(
-        unsafe { coblang_rt_m20_oo_invoke(0, 0, cls.as_ptr(), 10, new_m.as_ptr(), 3) },
-        0
-    );
+    // SAFETY: `cls` and `new_m` are valid byte slices with matching lengths.
+    let new_rc = unsafe { coblang_rt_m20_oo_invoke(0, 0, cls.as_ptr(), 10, new_m.as_ptr(), 3) };
+    assert_eq!(new_rc, 0);
     assert!(obj_handle > 0);
 
     coblang_rt_m20_oo_begin_invoke(ptr::null_mut(), 0);
     coblang_rt_m20_oo_push_arg(ptr::null_mut(), 0);
-    // SAFETY: Valid method slice.
-    assert_eq!(
-        unsafe { coblang_rt_m20_oo_invoke(1, obj_handle, ptr::null(), 0, meth.as_ptr(), 6) },
-        0
-    );
+    // SAFETY: `meth` is a valid 6-byte slice and null `cls` uses `obj_handle` dispatch.
+    let call_rc =
+        unsafe { coblang_rt_m20_oo_invoke(1, obj_handle, ptr::null(), 0, meth.as_ptr(), 6) };
+    assert_eq!(call_rc, 0);
 }

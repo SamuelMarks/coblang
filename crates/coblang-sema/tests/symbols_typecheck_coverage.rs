@@ -1211,3 +1211,100 @@ END PROGRAM OUTER-PROG.
     );
     Ok(())
 }
+
+/// Exercises dialect-aware `MOVE` diagnostics, storage overlap analysis, static `IF` folding, and `78`-constant `PIC` repetitions.
+#[test]
+fn move_overlap_static_if_folding_and_refmod_bounds_coverage() -> Result<()> {
+    let overlap_src = r#"IDENTIFICATION DIVISION.
+PROGRAM-ID. OVLP-TEST.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+78 CONST4 VALUE 4.
+78 NEG2   VALUE -2.
+01 GRP1.
+   05 F1 PIC X(5).
+   05 F2 PIC X(10).
+01 GRP2 REDEFINES GRP1.
+   05 F3 PIC X(8).
+01 TBL-G.
+   05 FIELDO PIC X(2) OCCURS 5.
+01 NUMV PIC 9 VALUE 2.
+01 PIC-C PIC X(CONST4+0*2).
+01 FRAC  PIC 9V9 VALUE 1.5.
+01 ALPH  PIC A(4).
+01 NUM9  PIC 9(4).
+01 G-EMPTY-A.
+   05 ONLY-A PIC X.
+01 G-EMPTY-B.
+   05 ONLY-B PIC X.
+01 COND-HOLDER PIC X VALUE "A".
+   88 IS-A VALUE "A".
+LINKAGE SECTION.
+01 DYN-X PIC X ANY LENGTH.
+PROCEDURE DIVISION USING DYN-X.
+    MOVE GRP1 TO GRP2.
+    MOVE GRP1(1:NUMV) TO GRP1(3:5).
+    MOVE GRP1(NUMV:1) TO GRP1(3:5).
+    MOVE FIELDO(CONST4) TO FIELDO(4).
+    MOVE FIELDO(NUMV) TO FIELDO(NUMV).
+    MOVE FIELDO(1) TO FIELDO(2).
+    DISPLAY PIC-C(NUMV:4) PIC-C(4:NUMV) DYN-X(NUMV:2).
+    MOVE CORRESPONDING G-EMPTY-A TO G-EMPTY-B.
+    IF CONST4 < 4 AND NOT (1 = 2 OR 3 > 5)
+        DISPLAY PIC-C(4 - CONST4:1)
+        DISPLAY PIC-C(1:4 - CONST4)
+        DISPLAY PIC-C(NUMV:9)
+        INSPECT PIC-C CONVERTING "ABC" TO PIC-C(1:0 + CONST4)
+    ELSE
+        DISPLAY "LIVE"
+    END-IF.
+    IF 1 = 1
+        CONTINUE
+    ELSE
+        DISPLAY PIC-C(0:1)
+    END-IF.
+    STOP RUN.
+"#;
+    let (_, sink_gnu) = compile_cobol(overlap_src, Dialect::Gnu)?;
+    assert!(
+        !sink_gnu.has_errors(),
+        "diags: {:?}",
+        sink_gnu.diagnostics()
+    );
+
+    let fig_src = r#"IDENTIFICATION DIVISION.
+PROGRAM-ID. FIG-TEST.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 MYFLD PIC 9(4).
+01 MYALP PIC A(2).
+01 FRAC  PIC 9V9.
+01 CH-X  PIC X(4).
+01 G1.
+   05 A PIC X.
+01 G2.
+   05 A PIC X.
+01 H88 PIC X.
+   88 C88 VALUE "Y".
+PROCEDURE DIVISION.
+    MOVE SPACES TO MYFLD.
+    MOVE LOW-VALUES TO MYFLD.
+    MOVE HIGH-VALUES TO MYFLD.
+    MOVE QUOTE TO MYFLD.
+    MOVE ALL "*" TO MYFLD.
+    MOVE ZERO TO MYALP.
+    MOVE NULL TO MYFLD.
+    MOVE FRAC TO CH-X.
+    MOVE CORRESPONDING G1(1:1) TO G2(1:1).
+    DISPLAY C88(1:1).
+    IF C88(1:1)
+        CONTINUE
+    END-IF.
+    STOP RUN.
+"#;
+    let (_, sink_mf) = compile_cobol(fig_src, Dialect::MicroFocus)?;
+    assert!(sink_mf.has_errors());
+    let (_, sink_g2) = compile_cobol(fig_src, Dialect::Gnu)?;
+    assert!(sink_g2.has_errors());
+    Ok(())
+}

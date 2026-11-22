@@ -11,6 +11,7 @@ use coblang_common::Result;
 use coblang_hir::DataCategory;
 use coblang_rt_core::{
     desc_codec::decode_field_spec,
+    exceptions::ExceptionCode,
     field_ops::{RuntimeMoveSourceKind, runtime_execute_move},
 };
 use coblang_screen::{
@@ -109,7 +110,9 @@ impl RtCoord {
         match self {
             Self::Omitted => LineSpec::Omitted,
             Self::Zero => LineSpec::Zero,
-            Self::Absolute(r) => ScreenRow::try_new(r).map_or(LineSpec::Zero, LineSpec::Absolute),
+            Self::Absolute(r) => {
+                LineSpec::Absolute(ScreenRow::try_new(r).unwrap_or(ScreenRow::ONE))
+            }
             Self::Plus(d) => LineSpec::RelativePlus(d),
             Self::Minus(d) => LineSpec::RelativeMinus(d),
         }
@@ -120,7 +123,7 @@ impl RtCoord {
         match self {
             Self::Omitted => ColSpec::Omitted,
             Self::Zero => ColSpec::Zero,
-            Self::Absolute(c) => ScreenCol::try_new(c).map_or(ColSpec::Zero, ColSpec::Absolute),
+            Self::Absolute(c) => ColSpec::Absolute(ScreenCol::try_new(c).unwrap_or(ScreenCol::ONE)),
             Self::Plus(d) => ColSpec::RelativePlus(d),
             Self::Minus(d) => ColSpec::RelativeMinus(d),
         }
@@ -167,8 +170,10 @@ struct StagedScreenItem {
     line: LineSpec,
     /// Horizontal coordinate spec.
     col: ColSpec,
-    /// Whether raw `LINE` or `COLUMN` exceeded active screen dimensions prior to `u8` clamping.
-    raw_coord_overflow: bool,
+    /// Whether raw `LINE` exceeded active screen rows prior to clamping.
+    raw_line_overflow: bool,
+    /// Whether raw `COLUMN` exceeded active screen columns prior to clamping.
+    raw_col_overflow: bool,
     /// Attribute bitmask (`ScreenAttrFlags`).
     attr_bits: u32,
     /// Foreground color (`< 0` = default, `0..=15` = CGA/ANSI color).
@@ -216,6 +221,10 @@ struct ScreenRuntimeState {
     attr_overrides: BTreeMap<u32, (u32, u32)>,
     /// Staged items for the in-progress `DISPLAY` or `ACCEPT` statement.
     staged: Vec<StagedScreenItem>,
+    /// File descriptor polled for live keyboard input (`0` = `STDIN_FILENO` by default).
+    stdin_fd: core::ffi::c_int,
+    /// File descriptor checked for live TTY output (`1` = `STDOUT_FILENO` by default).
+    stdout_fd: core::ffi::c_int,
     /// Buffered lookahead bytes on `STDIN_FILENO`.
     stdin_lookahead: VecDeque<u8>,
     /// Deterministic injected `KeyEvent` queue for headless unit tests.
@@ -236,6 +245,8 @@ impl ScreenRuntimeState {
             cursor: CursorPosition::HOME,
             attr_overrides: BTreeMap::new(),
             staged: Vec::new(),
+            stdin_fd: 0,
+            stdout_fd: 1,
             stdin_lookahead: VecDeque::new(),
             injected_keys: VecDeque::new(),
             captured_ansi: Vec::new(),
@@ -248,14 +259,18 @@ impl ScreenRuntimeState {
 /// Process-wide screen engine state.
 static SCREEN_STATE: OnceLock<Mutex<ScreenRuntimeState>> = OnceLock::new();
 
+/// Returns the lazily initialized process-wide [`SCREEN_STATE`] mutex.
+fn screen_state_mutex() -> &'static Mutex<ScreenRuntimeState> {
+    SCREEN_STATE.get_or_init(|| Mutex::new(ScreenRuntimeState::new()))
+}
+
 /// Executes `f` with shared access to [`SCREEN_STATE`].
 ///
 /// # Arguments
 ///
 /// * `f` - Closure inspecting [`ScreenRuntimeState`].
 fn with_screen_state<R>(f: impl FnOnce(&ScreenRuntimeState) -> R) -> R {
-    let lock = SCREEN_STATE.get_or_init(|| Mutex::new(ScreenRuntimeState::new()));
-    let guard = lock
+    let guard = screen_state_mutex()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     f(&guard)
@@ -267,8 +282,7 @@ fn with_screen_state<R>(f: impl FnOnce(&ScreenRuntimeState) -> R) -> R {
 ///
 /// * `f` - Closure mutating [`ScreenRuntimeState`].
 fn with_screen_state_mut<R>(f: impl FnOnce(&mut ScreenRuntimeState) -> R) -> R {
-    let lock = SCREEN_STATE.get_or_init(|| Mutex::new(ScreenRuntimeState::new()));
-    let mut guard = lock
+    let mut guard = screen_state_mutex()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     f(&mut guard)
@@ -288,18 +302,40 @@ pub fn push_test_screen_keys(keys: impl IntoIterator<Item = KeyEvent>) {
     with_screen_state_mut(|st| st.injected_keys.extend(keys));
 }
 
+/// Queues raw VT100/ASCII stdin lookahead bytes for escape-decoder unit tests.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw bytes fed directly to the live escape/keystroke decoder.
+pub fn push_test_stdin_bytes(bytes: impl IntoIterator<Item = u8>) {
+    with_screen_state_mut(|st| st.stdin_lookahead.extend(bytes));
+}
+
+/// Overrides the `(stdin_fd, stdout_fd)` descriptors checked for live input/TTY detection in unit tests.
+///
+/// # Arguments
+///
+/// * `stdin_fd` - Input file descriptor (`0` restores `STDIN_FILENO`).
+/// * `stdout_fd` - Output TTY probe descriptor (`1` restores `STDOUT_FILENO`).
+pub fn set_test_stdio_fds(stdin_fd: core::ffi::c_int, stdout_fd: core::ffi::c_int) {
+    with_screen_state_mut(|st| {
+        st.stdin_fd = stdin_fd;
+        st.stdout_fd = stdout_fd;
+    });
+}
+
 /// Live ANSI VT100 terminal backend writing directly to stdout (plus test capture buffer).
-struct LiveAnsiBackend<'a> {
+pub struct LiveAnsiBackend<'a> {
     /// Screen dimensions.
-    dims: ScreenDimensions,
+    pub dims: ScreenDimensions,
     /// Current cursor position.
-    cursor: CursorPosition,
+    pub cursor: CursorPosition,
     /// Current cursor visibility.
-    visibility: CursorVisibility,
+    pub visibility: CursorVisibility,
     /// Reference to test capture buffer.
-    capture: &'a mut Vec<u8>,
+    pub capture: &'a mut Vec<u8>,
     /// Whether stdout is connected to a real TTY (suppresses stdout noise when non-TTY in unit tests).
-    write_stdout: bool,
+    pub write_stdout: bool,
 }
 
 impl LiveAnsiBackend<'_> {
@@ -314,6 +350,38 @@ impl LiveAnsiBackend<'_> {
             let mut out = std::io::stdout().lock();
             let _ = out.write_all(bytes);
         }
+    }
+
+    /// Writes `text` at `pos` with `style` infallibly, returning the resulting [`CursorPosition`].
+    ///
+    /// # Arguments
+    ///
+    /// * `pos` - Starting [`CursorPosition`].
+    /// * `text` - Printable text span.
+    /// * `style` - Cell color/attribute [`CellStyle`].
+    fn write_span_pos(
+        &mut self,
+        pos: CursorPosition,
+        text: &str,
+        style: CellStyle,
+    ) -> CursorPosition {
+        let clamped = pos.clamp_to(self.dims);
+        let cols_usize = self.dims.cols.get() as usize;
+        let avail = cols_usize.saturating_sub(clamped.col.zero_based_index());
+        let sgr = format_sgr(style);
+        let mut out = format!("\x1b[{};{}H{sgr}", clamped.row.get(), clamped.col.get());
+        let mut written = 0_usize;
+        for ch in text.chars().take(avail) {
+            out.push(if ch < ' ' { ' ' } else { ch });
+            written = written.saturating_add(1);
+        }
+        out.push_str("\x1b[0m");
+        self.emit_bytes(out.as_bytes());
+        let advance = u16::try_from(written).unwrap_or(self.dims.cols.get());
+        let next_col = clamped.col.advance_clamped(advance, self.dims.cols);
+        let next_pos = CursorPosition::new(clamped.row, next_col);
+        self.cursor = next_pos;
+        next_pos
     }
 }
 
@@ -446,23 +514,7 @@ impl TerminalBackend for LiveAnsiBackend<'_> {
         text: &str,
         style: CellStyle,
     ) -> Result<CursorPosition> {
-        let clamped = pos.clamp_to(self.dims);
-        let cols_usize = self.dims.cols.get() as usize;
-        let avail = cols_usize.saturating_sub(clamped.col.zero_based_index());
-        let sgr = format_sgr(style);
-        let mut out = format!("\x1b[{};{}H{sgr}", clamped.row.get(), clamped.col.get());
-        let mut written = 0_usize;
-        for ch in text.chars().take(avail) {
-            out.push(if ch < ' ' { ' ' } else { ch });
-            written = written.saturating_add(1);
-        }
-        out.push_str("\x1b[0m");
-        self.emit_bytes(out.as_bytes());
-        let advance = u16::try_from(written).unwrap_or(self.dims.cols.get());
-        let next_col = clamped.col.advance_clamped(advance, self.dims.cols);
-        let next_pos = CursorPosition::new(clamped.row, next_col);
-        self.cursor = next_pos;
-        Ok(next_pos)
+        Ok(self.write_span_pos(pos, text, style))
     }
 
     /// Flushes `stdout` when connected to a TTY.
@@ -522,11 +574,12 @@ fn format_sgr(style: CellStyle) -> String {
 /// # Arguments
 ///
 /// * `fd` - File descriptor (`0` stdin, `1` stdout).
+#[must_use]
 #[expect(
     unsafe_code,
     reason = "Audited `isatty` call on standard file descriptor."
 )]
-fn fd_is_tty(fd: i32) -> bool {
+pub fn fd_is_tty(fd: i32) -> bool {
     #[cfg(unix)]
     {
         // SAFETY: `isatty` is safe for any integer file descriptor.
@@ -539,40 +592,37 @@ fn fd_is_tty(fd: i32) -> bool {
     }
 }
 
-/// Polls `STDIN_FILENO` (`0`) for up to `timeout_ms` (`-1` = block indefinitely) and reads 1 byte.
+/// Polls `stdin_fd` (`0` by default) for up to `timeout_ms` (`-1` = block indefinitely) and reads 1 byte.
 ///
 /// # Arguments
 ///
+/// * `stdin_fd` - Input file descriptor to poll.
 /// * `lookahead` - Buffered lookahead bytes from prior CRLF/escape probes.
 /// * `timeout_ms` - Timeout in milliseconds (`-1` = infinite).
-#[expect(
-    unsafe_code,
-    reason = "Audited POSIX `poll` + `read` on `STDIN_FILENO` (`0`)."
-)]
-fn poll_stdin_byte(lookahead: &mut VecDeque<u8>, timeout_ms: i32) -> Option<Result<u8>> {
+#[expect(unsafe_code, reason = "Audited POSIX `poll` + `read` on `stdin_fd`.")]
+fn poll_stdin_byte(
+    stdin_fd: core::ffi::c_int,
+    lookahead: &mut VecDeque<u8>,
+    timeout_ms: i32,
+) -> Option<Result<u8>> {
     if let Some(b) = lookahead.pop_front() {
         return Some(Ok(b));
     }
     #[cfg(unix)]
     {
         let mut pfd = PollFd {
-            fd: 0,
+            fd: stdin_fd,
             events: POLLIN_MASK,
             revents: 0,
         };
         // SAFETY: `pfd` is a valid single-element stack struct.
         let rc = unsafe { poll(&raw mut pfd, 1, timeout_ms) };
-        if rc == 0 {
-            return None; // Timed out!
-        }
-        if rc < 0 {
-            return Some(Err(coblang_common::CoblangError::ScreenBackend {
-                message: String::from("poll(stdin) failed"),
-            }));
+        if rc <= 0 {
+            return None;
         }
         let mut byte = 0_u8;
         // SAFETY: `byte` is a valid 1-byte stack destination.
-        let n = unsafe { read(0, (&raw mut byte).cast(), 1) };
+        let n = unsafe { read(stdin_fd, (&raw mut byte).cast(), 1) };
         if n <= 0 {
             return Some(Err(coblang_common::CoblangError::ScreenBackend {
                 message: String::from("read(stdin) EOF"),
@@ -582,19 +632,21 @@ fn poll_stdin_byte(lookahead: &mut VecDeque<u8>, timeout_ms: i32) -> Option<Resu
     }
     #[cfg(not(unix))]
     {
-        let _ = timeout_ms;
+        let _ = (stdin_fd, timeout_ms);
         None
     }
 }
 
-/// Reads a single [`KeyEvent`] from `injected_keys` or `STDIN_FILENO` honoring `timeout_ms`.
+/// Reads a single [`KeyEvent`] from `injected` or `stdin_fd` honoring `timeout_ms`.
 ///
 /// # Arguments
 ///
+/// * `stdin_fd` - Input file descriptor.
 /// * `injected` - Queue of synthetic test [`KeyEvent`]s.
 /// * `lookahead` - Buffered raw stdin lookahead bytes.
 /// * `timeout_ms` - Optional timeout in milliseconds.
 fn read_live_key_event(
+    stdin_fd: core::ffi::c_int,
     injected: &mut VecDeque<KeyEvent>,
     lookahead: &mut VecDeque<u8>,
     timeout_ms: Option<u32>,
@@ -603,7 +655,7 @@ fn read_live_key_event(
         return k;
     }
     let poll_ms = timeout_ms.map_or(-1, |ms| i32::try_from(ms).unwrap_or(i32::MAX));
-    let first = match poll_stdin_byte(lookahead, poll_ms) {
+    let first = match poll_stdin_byte(stdin_fd, lookahead, poll_ms) {
         None => return KeyEvent::Timeout,
         Some(Err(_)) => return KeyEvent::Eof,
         Some(Ok(b)) => b,
@@ -611,7 +663,7 @@ fn read_live_key_event(
     match first {
         0x0D => {
             // Non-blocking 0ms check for optional LF (CRLF) so single CR on a PTY never blocks.
-            if let Some(Ok(next)) = poll_stdin_byte(lookahead, 0)
+            if let Some(Ok(next)) = poll_stdin_byte(stdin_fd, lookahead, 0)
                 && next != 0x0A
             {
                 lookahead.push_back(next);
@@ -622,7 +674,7 @@ fn read_live_key_event(
         0x09 => KeyEvent::Tab,
         0x08 | 0x7F => KeyEvent::Backspace,
         0x04 => KeyEvent::Eof,
-        0x1B => decode_live_escape(lookahead),
+        0x1B => decode_live_escape(stdin_fd, lookahead),
         b if b < 0x20 => KeyEvent::Char(' '),
         b => KeyEvent::Char(char::from(b)),
     }
@@ -632,15 +684,16 @@ fn read_live_key_event(
 ///
 /// # Arguments
 ///
+/// * `stdin_fd` - Input file descriptor.
 /// * `lookahead` - Buffered raw stdin lookahead bytes.
-fn decode_live_escape(lookahead: &mut VecDeque<u8>) -> KeyEvent {
-    let Some(Ok(second)) = poll_stdin_byte(lookahead, 25) else {
+fn decode_live_escape(stdin_fd: core::ffi::c_int, lookahead: &mut VecDeque<u8>) -> KeyEvent {
+    let Some(Ok(second)) = poll_stdin_byte(stdin_fd, lookahead, 25) else {
         return KeyEvent::Escape;
     };
     match second {
-        b'[' => decode_live_csi(lookahead),
+        b'[' => decode_live_csi(stdin_fd, lookahead),
         b'O' => {
-            let Some(Ok(third)) = poll_stdin_byte(lookahead, 25) else {
+            let Some(Ok(third)) = poll_stdin_byte(stdin_fd, lookahead, 25) else {
                 return KeyEvent::Escape;
             };
             match third {
@@ -661,13 +714,14 @@ fn decode_live_escape(lookahead: &mut VecDeque<u8>) -> KeyEvent {
     }
 }
 
-/// Decodes `ESC [ ...` CSI escape sequences from `STDIN_FILENO`.
+/// Decodes `ESC [ ...` CSI escape sequences from `stdin_fd`.
 ///
 /// # Arguments
 ///
+/// * `stdin_fd` - Input file descriptor.
 /// * `lookahead` - Buffered raw stdin lookahead bytes.
-fn decode_live_csi(lookahead: &mut VecDeque<u8>) -> KeyEvent {
-    let Some(Ok(head)) = poll_stdin_byte(lookahead, 25) else {
+fn decode_live_csi(stdin_fd: core::ffi::c_int, lookahead: &mut VecDeque<u8>) -> KeyEvent {
+    let Some(Ok(head)) = poll_stdin_byte(stdin_fd, lookahead, 25) else {
         return KeyEvent::Escape;
     };
     match head {
@@ -679,7 +733,7 @@ fn decode_live_csi(lookahead: &mut VecDeque<u8>) -> KeyEvent {
         b'F' => KeyEvent::End,
         b'Z' => KeyEvent::BackTab,
         b'[' => {
-            let Some(Ok(f)) = poll_stdin_byte(lookahead, 25) else {
+            let Some(Ok(f)) = poll_stdin_byte(stdin_fd, lookahead, 25) else {
                 return KeyEvent::Escape;
             };
             if (b'A'..=b'E').contains(&f) {
@@ -692,7 +746,7 @@ fn decode_live_csi(lookahead: &mut VecDeque<u8>) -> KeyEvent {
             let mut p1 = u16::from(d - b'0');
             let mut p2: Option<u16> = None;
             let final_b = loop {
-                let Some(Ok(b)) = poll_stdin_byte(lookahead, 25) else {
+                let Some(Ok(b)) = poll_stdin_byte(stdin_fd, lookahead, 25) else {
                     return KeyEvent::Escape;
                 };
                 if b.is_ascii_digit() {
@@ -995,14 +1049,15 @@ fn push_staged_item(params: StagedItemParams, binding: RtItemBinding) {
         .map(|v| (v, u8::try_from(params.at_digits).unwrap_or(4)));
     let prompt = u8::try_from(params.prompt_byte).ok();
     with_screen_state_mut(|st| {
-        let raw_ov = (params.line_kind == 1 && params.line_val > i64::from(st.dims.rows.get()))
-            || (params.col_kind == 1 && params.col_val > i64::from(st.dims.cols.get()));
+        let raw_line_ov = params.line_kind == 1 && params.line_val > i64::from(st.dims.rows.get());
+        let raw_col_ov = params.col_kind == 1 && params.col_val > i64::from(st.dims.cols.get());
         st.staged.push(StagedScreenItem {
             screen_id: sid,
             at_compact,
             line: RtCoord::decode(params.line_kind, params.line_val).to_line_spec(),
             col: RtCoord::decode(params.col_kind, params.col_val).to_col_spec(),
-            raw_coord_overflow: raw_ov,
+            raw_line_overflow: raw_line_ov,
+            raw_col_overflow: raw_col_ov,
             attr_bits: params.attr_bits,
             fg_color: params.fg_color,
             bg_color: params.bg_color,
@@ -1012,6 +1067,58 @@ fn push_staged_item(params: StagedItemParams, binding: RtItemBinding) {
             binding,
         });
     });
+}
+
+/// Evaluates whether `item` triggers coordinate overflow and/or `EC-SCREEN-*` conditions.
+///
+/// # Arguments
+///
+/// * `item` - Staged screen item to inspect.
+/// * `dims` - Active terminal dimensions.
+/// * `raised` - Output accumulator of `EC-SCREEN-*` exception codes.
+fn collect_item_coord_exceptions(
+    item: &StagedScreenItem,
+    dims: ScreenDimensions,
+    raised: &mut Vec<ExceptionCode>,
+) -> bool {
+    let mut line_overflow = item.raw_line_overflow;
+    let mut col_overflow = item.raw_col_overflow;
+    if let LineSpec::Absolute(r) = item.line
+        && r > dims.rows
+    {
+        line_overflow = true;
+    }
+    if let ColSpec::Absolute(c) = item.col
+        && c > dims.cols
+    {
+        col_overflow = true;
+    }
+    let mut at_zero_line = false;
+    let mut at_zero_col = false;
+    if let Some((at_v, at_d)) = item.at_compact {
+        let (raw_r, raw_c) = if at_d >= 6 {
+            (at_v / 1000, at_v % 1000)
+        } else {
+            (at_v / 100, at_v % 100)
+        };
+        if raw_r == 0 {
+            at_zero_line = true;
+        } else if raw_r > u32::from(dims.rows.get()) {
+            line_overflow = true;
+        }
+        if raw_c == 0 {
+            at_zero_col = true;
+        } else if raw_c > u32::from(dims.cols.get()) {
+            col_overflow = true;
+        }
+    }
+    if line_overflow || at_zero_line || item.line == LineSpec::Zero {
+        raised.push(ExceptionCode::EcScreenLineNumber);
+    }
+    if col_overflow || at_zero_col || item.col == ColSpec::Zero {
+        raised.push(ExceptionCode::EcScreenStartingColumn);
+    }
+    line_overflow || col_overflow
 }
 
 /// Renders a single [`StagedScreenItem`] onto `backend` during `DISPLAY`, returning `true` on coordinate overflow.
@@ -1024,6 +1131,7 @@ fn push_staged_item(params: StagedItemParams, binding: RtItemBinding) {
 /// * `cur` - Mutable cursor position.
 /// * `at_origin` - Mutable flag tracking initial home position.
 /// * `backend` - Output VT100 backend.
+/// * `raised` - Output accumulator of `EC-SCREEN-*` exception codes.
 fn render_one_display_item(
     item: &StagedScreenItem,
     overrides: &BTreeMap<u32, (u32, u32)>,
@@ -1031,28 +1139,9 @@ fn render_one_display_item(
     cur: &mut CursorPosition,
     at_origin: &mut bool,
     backend: &mut LiveAnsiBackend<'_>,
+    raised: &mut Vec<ExceptionCode>,
 ) -> bool {
-    let mut overflow = item.raw_coord_overflow;
-    if let LineSpec::Absolute(r) = item.line
-        && r > dims.rows
-    {
-        overflow = true;
-    }
-    if let ColSpec::Absolute(c) = item.col
-        && c > dims.cols
-    {
-        overflow = true;
-    }
-    if let Some((at_v, at_d)) = item.at_compact {
-        let (raw_r, raw_c) = if at_d >= 6 {
-            (at_v / 1000, at_v % 1000)
-        } else {
-            (at_v / 100, at_v % 100)
-        };
-        if raw_r > u32::from(dims.rows.get()) || raw_c > u32::from(dims.cols.get()) {
-            overflow = true;
-        }
-    }
+    let overflow = collect_item_coord_exceptions(item, dims, raised);
     let (pos, style, flags) =
         resolve_item_geometry_and_style(item, overrides, dims, cur, at_origin);
     if item.scroll_lines != 0 {
@@ -1085,9 +1174,7 @@ fn render_one_display_item(
                 *cur = pos;
             } else {
                 let text = render_display_text(bytes, *repeat_all, item.width as usize, flags);
-                if let Ok(end_p) = backend.write_span(pos, &text, style) {
-                    *cur = end_p;
-                }
+                *cur = backend.write_span_pos(pos, &text, style);
             }
         }
         RtItemBinding::Editable { init_bytes, .. } => {
@@ -1096,9 +1183,7 @@ fn render_one_display_item(
             } else {
                 render_display_text(init_bytes, false, item.width as usize, flags)
             };
-            if let Ok(end_p) = backend.write_span(pos, &text, style) {
-                *cur = end_p;
-            }
+            *cur = backend.write_span_pos(pos, &text, style);
         }
     }
     overflow
@@ -1130,8 +1215,9 @@ pub unsafe extern "C" fn coblang_rt_screen_execute_display(
     crt_status_len: usize,
     cob_crt_ptr: *mut u8,
 ) -> i32 {
-    let write_tty = fd_is_tty(1) || fd_is_tty(0);
-    with_screen_state_mut(|st| {
+    let mut raised = Vec::new();
+    let rc = with_screen_state_mut(|st| {
+        let write_tty = fd_is_tty(st.stdout_fd) || fd_is_tty(st.stdin_fd);
         let items = std::mem::take(&mut st.staged);
         let overrides = st.attr_overrides.clone();
         let dims = st.dims;
@@ -1154,6 +1240,7 @@ pub unsafe extern "C" fn coblang_rt_screen_execute_display(
                 &mut cur,
                 &mut at_origin,
                 &mut backend,
+                &mut raised,
             ) {
                 coord_overflow = true;
             }
@@ -1175,7 +1262,11 @@ pub unsafe extern "C" fn coblang_rt_screen_execute_display(
             }
         }
         i32::from(coord_overflow)
-    })
+    });
+    for ec in raised {
+        crate::m13_abi::note_runtime_exception(ec, "DISPLAY", "", true);
+    }
+    rc
 }
 
 /// Renders static prompts and builds [`LiveFieldEditor`] entries for [`coblang_rt_screen_execute_accept`].
@@ -1211,9 +1302,7 @@ fn stage_accept_editors(
             } => {
                 if !*low_values_noop {
                     let text = render_display_text(bytes, *repeat_all, item.width as usize, flags);
-                    if let Ok(end_p) = backend.write_span(pos, &text, style) {
-                        *cur = end_p;
-                    }
+                    *cur = backend.write_span_pos(pos, &text, style);
                 }
             }
             RtItemBinding::Editable {
@@ -1288,10 +1377,10 @@ pub unsafe extern "C" fn coblang_rt_screen_execute_accept(
     crt_status_len: usize,
     cob_crt_ptr: *mut u8,
 ) -> i32 {
-    let write_tty = fd_is_tty(1) || fd_is_tty(0);
     let eff_timeout = u32::try_from(timeout_ms).ok().filter(|&ms| ms > 0);
 
     with_screen_state_mut(|st| {
+        let write_tty = fd_is_tty(st.stdout_fd) || fd_is_tty(st.stdin_fd);
         let items = std::mem::take(&mut st.staged);
         let overrides = st.attr_overrides.clone();
         let dims = st.dims;
@@ -1310,8 +1399,12 @@ pub unsafe extern "C" fn coblang_rt_screen_execute_accept(
 
         // `ACCEPT OMITTED` or screen with 0 editable fields: wait for a single keystroke!
         if editors.is_empty() {
-            let key =
-                read_live_key_event(&mut st.injected_keys, &mut st.stdin_lookahead, eff_timeout);
+            let key = read_live_key_event(
+                st.stdin_fd,
+                &mut st.injected_keys,
+                &mut st.stdin_lookahead,
+                eff_timeout,
+            );
             let status = map_key_to_gnucobol_crt_status(key);
             // SAFETY: Validated register pointers.
             unsafe {
@@ -1335,45 +1428,14 @@ pub unsafe extern "C" fn coblang_rt_screen_execute_accept(
             cursor_reg_ptr,
             cursor_reg_len,
         );
-        let mut insert_on = false;
-
-        let final_status = loop {
-            let cur_ed_pos = editor_cursor_pos(&editors, field_idx, char_offset, dims);
-            {
-                let mut backend = LiveAnsiBackend {
-                    dims,
-                    cursor: cur_ed_pos,
-                    visibility: CursorVisibility::Normal,
-                    capture: &mut st.captured_ansi,
-                    write_stdout: write_tty,
-                };
-                let _ = backend.set_cursor(cur_ed_pos);
-                let _ = backend.flush();
-            }
-
-            let key =
-                read_live_key_event(&mut st.injected_keys, &mut st.stdin_lookahead, eff_timeout);
-            let mut backend = LiveAnsiBackend {
-                dims,
-                cursor: cur_ed_pos,
-                visibility: CursorVisibility::Normal,
-                capture: &mut st.captured_ansi,
-                write_stdout: write_tty,
-            };
-            if let Some(done_status) = step_live_editor_key(
-                key,
-                &mut editors,
-                &mut field_idx,
-                &mut char_offset,
-                &mut insert_on,
-                &mut backend,
-            ) {
-                let _ = backend.set_cursor_visibility(CursorVisibility::Normal);
-                let _ = backend.flush();
-                break done_status;
-            }
-            let _ = backend.flush();
-        };
+        let final_status = run_live_accept_loop(
+            st,
+            &mut editors,
+            &mut field_idx,
+            &mut char_offset,
+            eff_timeout,
+            write_tty,
+        );
 
         let final_pos = editor_cursor_pos(&editors, field_idx, char_offset, dims);
         st.cursor = final_pos;
@@ -1397,6 +1459,69 @@ pub unsafe extern "C" fn coblang_rt_screen_execute_accept(
         }
         i32::from(final_status.get() != 0)
     })
+}
+
+/// Runs the interactive key-polling loop across `editors` until a terminating key completes.
+///
+/// # Arguments
+///
+/// * `st` - Mutable [`ScreenRuntimeState`].
+/// * `editors` - Mutable field editors.
+/// * `field_idx` - Mutable focused editor index.
+/// * `char_offset` - Mutable character offset within `editors[*field_idx]`.
+/// * `eff_timeout` - Optional per-key timeout in milliseconds.
+/// * `write_tty` - Whether live ANSI sequences are echoed to `stdout`.
+fn run_live_accept_loop(
+    st: &mut ScreenRuntimeState,
+    editors: &mut [LiveFieldEditor],
+    field_idx: &mut usize,
+    char_offset: &mut usize,
+    eff_timeout: Option<u32>,
+    write_tty: bool,
+) -> CrtStatusCode {
+    let dims = st.dims;
+    let mut insert_on = false;
+    loop {
+        let cur_ed_pos = editor_cursor_pos(editors, *field_idx, *char_offset, dims);
+        {
+            let mut backend = LiveAnsiBackend {
+                dims,
+                cursor: cur_ed_pos,
+                visibility: CursorVisibility::Normal,
+                capture: &mut st.captured_ansi,
+                write_stdout: write_tty,
+            };
+            let _ = backend.set_cursor(cur_ed_pos);
+            let _ = backend.flush();
+        }
+
+        let key = read_live_key_event(
+            st.stdin_fd,
+            &mut st.injected_keys,
+            &mut st.stdin_lookahead,
+            eff_timeout,
+        );
+        let mut backend = LiveAnsiBackend {
+            dims,
+            cursor: cur_ed_pos,
+            visibility: CursorVisibility::Normal,
+            capture: &mut st.captured_ansi,
+            write_stdout: write_tty,
+        };
+        if let Some(done_status) = step_live_editor_key(
+            key,
+            editors,
+            field_idx,
+            char_offset,
+            &mut insert_on,
+            &mut backend,
+        ) {
+            let _ = backend.set_cursor_visibility(CursorVisibility::Normal);
+            let _ = backend.flush();
+            return done_status;
+        }
+        let _ = backend.flush();
+    }
 }
 
 /// Mutable in-flight editable field during `coblang_rt_screen_execute_accept`.
@@ -1545,23 +1670,51 @@ fn draw_live_editor(ed: &LiveFieldEditor, backend: &mut LiveAnsiBackend<'_>) {
     let _ = backend.write_span(ed.pos, &rendered, ed.style);
 }
 
+/// Strongly-typed horizontal cursor navigation command.
+#[derive(Debug, Clone, Copy)]
+enum HorizNav {
+    /// Jump to first non-space or start of field.
+    Home,
+    /// Jump to end of text or last cell of field.
+    End,
+    /// Move 1 cell left (or wrap to previous field).
+    Left,
+    /// Move 1 cell right (or wrap to next field).
+    Right,
+    /// Word-left jump.
+    AltLeft,
+    /// Word-right jump.
+    AltRight,
+}
+
+/// Strongly-typed deletion command inside an editable field.
+#[derive(Debug, Clone, Copy)]
+enum DeleteNav {
+    /// Delete cell before cursor and shift left.
+    Backspace,
+    /// Delete cell at cursor and shift left.
+    Delete,
+    /// Blank from cursor to end of field.
+    AltDelete,
+}
+
 /// Handles horizontal cursor navigation (`Home`, `End`, `Left`, `Right`, `AltLeft`, `AltRight`) inside [`step_live_editor_key`].
 ///
 /// # Arguments
 ///
-/// * `key` - Navigation [`KeyEvent`].
+/// * `nav` - Navigation [`HorizNav`] command.
 /// * `editors` - Active field editors.
 /// * `field_idx` - Mutable focused editor index.
 /// * `char_offset` - Mutable character offset within `editors[*field_idx]`.
 fn step_editor_horizontal_nav(
-    key: KeyEvent,
+    nav: HorizNav,
     editors: &[LiveFieldEditor],
     field_idx: &mut usize,
     char_offset: &mut usize,
 ) {
-    match key {
-        KeyEvent::Home => {
-            if let Some(ed) = editors.get(*field_idx) {
+    match nav {
+        HorizNav::Home => {
+            for ed in editors.iter().skip(*field_idx).take(1) {
                 let first_non_space = ed.chars.iter().position(|&c| c != ' ').unwrap_or(0);
                 *char_offset = if *char_offset == 0 && first_non_space > 0 {
                     first_non_space
@@ -1570,8 +1723,8 @@ fn step_editor_horizontal_nav(
                 };
             }
         }
-        KeyEvent::End => {
-            if let Some(ed) = editors.get(*field_idx) {
+        HorizNav::End => {
+            for ed in editors.iter().skip(*field_idx).take(1) {
                 let max_cell = ed.chars.len().saturating_sub(1);
                 let after_last = ed
                     .chars
@@ -1585,20 +1738,21 @@ fn step_editor_horizontal_nav(
                 };
             }
         }
-        KeyEvent::Left => {
+        HorizNav::Left => {
             if *char_offset > 0 {
                 *char_offset -= 1;
             } else if *field_idx > 0 {
                 *field_idx -= 1;
-                *char_offset = editors
-                    .get(*field_idx)
-                    .map_or(0, |e| e.chars.len().saturating_sub(1));
+                for e in editors.iter().skip(*field_idx).take(1) {
+                    *char_offset = e.chars.len().saturating_sub(1);
+                }
             }
         }
-        KeyEvent::Right => {
-            let max_c = editors
-                .get(*field_idx)
-                .map_or(0, |e| e.chars.len().saturating_sub(1));
+        HorizNav::Right => {
+            let mut max_c = 0;
+            for e in editors.iter().skip(*field_idx).take(1) {
+                max_c = e.chars.len().saturating_sub(1);
+            }
             if *char_offset < max_c {
                 *char_offset += 1;
             } else if *field_idx + 1 < editors.len() {
@@ -1606,8 +1760,8 @@ fn step_editor_horizontal_nav(
                 *char_offset = 0;
             }
         }
-        KeyEvent::AltLeft => {
-            if let Some(ed) = editors.get(*field_idx) {
+        HorizNav::AltLeft => {
+            for ed in editors.iter().skip(*field_idx).take(1) {
                 let mut p = (*char_offset).min(ed.chars.len());
                 while p > 0 && ed.chars.get(p - 1) == Some(&' ') {
                     p -= 1;
@@ -1618,8 +1772,8 @@ fn step_editor_horizontal_nav(
                 *char_offset = p;
             }
         }
-        KeyEvent::AltRight => {
-            if let Some(ed) = editors.get(*field_idx) {
+        HorizNav::AltRight => {
+            for ed in editors.iter().skip(*field_idx).take(1) {
                 let max_c = ed.chars.len().saturating_sub(1);
                 let mut p = *char_offset;
                 while p < max_c && ed.chars.get(p) != Some(&' ') {
@@ -1631,7 +1785,6 @@ fn step_editor_horizontal_nav(
                 *char_offset = p.min(max_c);
             }
         }
-        _ => {}
     }
 }
 
@@ -1653,30 +1806,33 @@ fn step_editor_char_input(
     insert_on: bool,
     backend: &mut LiveAnsiBackend<'_>,
 ) -> Option<CrtStatusCode> {
-    let (is_auto, max_c) = {
-        let ed = editors.get_mut(*field_idx)?;
+    let mut is_auto = false;
+    let mut max_c = 0;
+    let mut valid_after = true;
+    for ed in editors.iter_mut().skip(*field_idx).take(1) {
         if ed.is_numeric_target() && !matches!(ch, '0'..='9' | ' ' | '+' | '-' | '.') {
             let _ = backend.ring_bell();
             return None;
         }
         let len = ed.chars.len();
         if insert_on {
-            if ed.chars.last() == Some(&' ') && *char_offset < len {
+            if ed.chars.last() == Some(&' ') {
                 let _ = ed.chars.pop();
                 ed.chars.insert(*char_offset, ch);
             } else {
                 let _ = backend.ring_bell();
                 return None;
             }
-        } else if let Some(slot) = ed.chars.get_mut(*char_offset) {
-            *slot = ch;
+        } else {
+            for slot in ed.chars.iter_mut().skip(*char_offset).take(1) {
+                *slot = ch;
+            }
         }
         draw_live_editor(ed, backend);
-        (
-            ed.flags.contains(ScreenAttrFlags::AUTO),
-            len.saturating_sub(1),
-        )
-    };
+        is_auto = ed.flags.contains(ScreenAttrFlags::AUTO);
+        max_c = len.saturating_sub(1);
+        valid_after = ed.satisfies_constraints();
+    }
     if *char_offset < max_c {
         *char_offset += 1;
         return None;
@@ -1684,10 +1840,7 @@ fn step_editor_char_input(
     if !is_auto {
         return None;
     }
-    if editors
-        .get(*field_idx)
-        .is_some_and(|e| !e.satisfies_constraints())
-    {
+    if !valid_after {
         let _ = backend.ring_bell();
         return None;
     }
@@ -1709,49 +1862,44 @@ fn step_editor_char_input(
 ///
 /// # Arguments
 ///
-/// * `key` - Deletion [`KeyEvent`].
+/// * `nav` - Deletion [`DeleteNav`] command.
 /// * `editors` - Mutable field editors.
 /// * `field_idx` - Focused editor index.
 /// * `char_offset` - Mutable character offset within `editors[field_idx]`.
 /// * `backend` - Output VT100 backend.
 fn step_editor_delete_key(
-    key: KeyEvent,
+    nav: DeleteNav,
     editors: &mut [LiveFieldEditor],
     field_idx: usize,
     char_offset: &mut usize,
     backend: &mut LiveAnsiBackend<'_>,
 ) {
-    match key {
-        KeyEvent::Backspace => {
+    match nav {
+        DeleteNav::Backspace => {
             if *char_offset > 0 {
                 *char_offset -= 1;
-                if let Some(ed) = editors.get_mut(field_idx) {
-                    if *char_offset < ed.chars.len() {
-                        let _ = ed.chars.remove(*char_offset);
-                        ed.chars.push(' ');
-                    }
+                for ed in editors.iter_mut().skip(field_idx).take(1) {
+                    let _ = ed.chars.remove(*char_offset);
+                    ed.chars.push(' ');
                     draw_live_editor(ed, backend);
                 }
             }
         }
-        KeyEvent::Delete => {
-            if let Some(ed) = editors.get_mut(field_idx) {
-                if *char_offset < ed.chars.len() {
-                    let _ = ed.chars.remove(*char_offset);
-                    ed.chars.push(' ');
-                }
+        DeleteNav::Delete => {
+            for ed in editors.iter_mut().skip(field_idx).take(1) {
+                let _ = ed.chars.remove(*char_offset);
+                ed.chars.push(' ');
                 draw_live_editor(ed, backend);
             }
         }
-        KeyEvent::AltDelete => {
-            if let Some(ed) = editors.get_mut(field_idx) {
+        DeleteNav::AltDelete => {
+            for ed in editors.iter_mut().skip(field_idx).take(1) {
                 for slot in ed.chars.iter_mut().skip(*char_offset) {
                     *slot = ' ';
                 }
                 draw_live_editor(ed, backend);
             }
         }
-        _ => {}
     }
 }
 
@@ -1784,52 +1932,73 @@ fn step_live_editor_key(
             let _ = backend.set_cursor_visibility(vis);
             None
         }
-        KeyEvent::Home
-        | KeyEvent::End
-        | KeyEvent::Left
-        | KeyEvent::Right
-        | KeyEvent::AltLeft
-        | KeyEvent::AltRight => {
-            step_editor_horizontal_nav(key, editors, field_idx, char_offset);
+        KeyEvent::Home => {
+            step_editor_horizontal_nav(HorizNav::Home, editors, field_idx, char_offset);
             None
         }
-        KeyEvent::Backspace | KeyEvent::Delete | KeyEvent::AltDelete => {
-            step_editor_delete_key(key, editors, *field_idx, char_offset, backend);
+        KeyEvent::End => {
+            step_editor_horizontal_nav(HorizNav::End, editors, field_idx, char_offset);
+            None
+        }
+        KeyEvent::Left => {
+            step_editor_horizontal_nav(HorizNav::Left, editors, field_idx, char_offset);
+            None
+        }
+        KeyEvent::Right => {
+            step_editor_horizontal_nav(HorizNav::Right, editors, field_idx, char_offset);
+            None
+        }
+        KeyEvent::AltLeft => {
+            step_editor_horizontal_nav(HorizNav::AltLeft, editors, field_idx, char_offset);
+            None
+        }
+        KeyEvent::AltRight => {
+            step_editor_horizontal_nav(HorizNav::AltRight, editors, field_idx, char_offset);
+            None
+        }
+        KeyEvent::Backspace => {
+            step_editor_delete_key(
+                DeleteNav::Backspace,
+                editors,
+                *field_idx,
+                char_offset,
+                backend,
+            );
+            None
+        }
+        KeyEvent::Delete => {
+            step_editor_delete_key(DeleteNav::Delete, editors, *field_idx, char_offset, backend);
+            None
+        }
+        KeyEvent::AltDelete => {
+            step_editor_delete_key(
+                DeleteNav::AltDelete,
+                editors,
+                *field_idx,
+                char_offset,
+                backend,
+            );
             None
         }
         KeyEvent::Char(ch) => {
             step_editor_char_input(ch, editors, field_idx, char_offset, *insert_on, backend)
         }
-        KeyEvent::Tab | KeyEvent::Down => {
-            if *field_idx + 1 < editors.len() {
-                *field_idx += 1;
-                *char_offset = 0;
-                None
-            } else {
-                finish_accept_if_valid(
-                    map_key_to_gnucobol_crt_status(key),
-                    editors,
-                    field_idx,
-                    char_offset,
-                    backend,
-                )
-            }
-        }
-        KeyEvent::BackTab | KeyEvent::Up => {
-            if *field_idx > 0 {
-                *field_idx -= 1;
-                *char_offset = 0;
-                None
-            } else {
-                finish_accept_if_valid(
-                    map_key_to_gnucobol_crt_status(key),
-                    editors,
-                    field_idx,
-                    char_offset,
-                    backend,
-                )
-            }
-        }
+        KeyEvent::Tab | KeyEvent::Down => advance_field_or_finish(
+            true,
+            map_key_to_gnucobol_crt_status(key),
+            editors,
+            field_idx,
+            char_offset,
+            backend,
+        ),
+        KeyEvent::BackTab | KeyEvent::Up => advance_field_or_finish(
+            false,
+            map_key_to_gnucobol_crt_status(key),
+            editors,
+            field_idx,
+            char_offset,
+            backend,
+        ),
         KeyEvent::Enter => finish_accept_if_valid(
             CrtStatusCode::NORMAL_COMPLETION,
             editors,
@@ -1850,6 +2019,37 @@ fn step_live_editor_key(
             }
             Some(CrtStatusCode::NORMAL_COMPLETION)
         }
+    }
+}
+
+/// Moves focus to the next/previous editor when available, or validates and completes `ACCEPT`.
+///
+/// # Arguments
+///
+/// * `forward` - `true` for `Tab`/`Down`, `false` for `BackTab`/`Up`.
+/// * `status` - Completion [`CrtStatusCode`] when advancing past boundary.
+/// * `editors` - All active field editors.
+/// * `field_idx` - Mutable focused editor index.
+/// * `char_offset` - Mutable character offset.
+/// * `backend` - Output VT100 backend.
+fn advance_field_or_finish(
+    forward: bool,
+    status: CrtStatusCode,
+    editors: &[LiveFieldEditor],
+    field_idx: &mut usize,
+    char_offset: &mut usize,
+    backend: &mut LiveAnsiBackend<'_>,
+) -> Option<CrtStatusCode> {
+    if forward && *field_idx + 1 < editors.len() {
+        *field_idx += 1;
+        *char_offset = 0;
+        None
+    } else if !forward && *field_idx > 0 {
+        *field_idx -= 1;
+        *char_offset = 0;
+        None
+    } else {
+        finish_accept_if_valid(status, editors, field_idx, char_offset, backend)
     }
 }
 
@@ -1912,18 +2112,14 @@ fn resolve_initial_focus(
     cursor_reg_ptr: *const u8,
     cursor_reg_len: usize,
 ) -> (usize, usize) {
-    if initial_field_cursor > 0
-        && let Some(ed) = editors.first()
-    {
+    if initial_field_cursor > 0 {
         let req_1based = usize::try_from(initial_field_cursor).unwrap_or(1).max(1);
-        let last_non_space_1based = ed
-            .chars
-            .iter()
-            .rposition(|&c| c != ' ')
+        let last_non_space_1based = editors
+            .first()
+            .and_then(|ed| ed.chars.iter().rposition(|&c| c != ' '))
             .map_or(0, |p| p + 1);
-        let eff_1based = req_1based
-            .min(last_non_space_1based.max(1))
-            .min(ed.chars.len().max(1));
+        let max_len = editors.first().map_or(1, |ed| ed.chars.len().max(1));
+        let eff_1based = req_1based.min(last_non_space_1based.max(1)).min(max_len);
         return (0, eff_1based.saturating_sub(1));
     }
 
@@ -1964,12 +2160,31 @@ fn editor_cursor_pos(
     char_offset: usize,
     dims: ScreenDimensions,
 ) -> CursorPosition {
-    let Some(ed) = editors.get(field_idx) else {
-        return CursorPosition::HOME;
-    };
-    let delta = u16::try_from(char_offset).unwrap_or(0);
-    let col = ed.pos.col.advance_clamped(delta, dims.cols);
-    CursorPosition::new(ed.pos.row, col)
+    let mut pos = CursorPosition::HOME;
+    for ed in editors.iter().skip(field_idx).take(1) {
+        let delta = u16::try_from(char_offset).unwrap_or(0);
+        let col = ed.pos.col.advance_clamped(delta, dims.cols);
+        pos = CursorPosition::new(ed.pos.row, col);
+    }
+    pos
+}
+
+/// Maps a signed COBOL color attribute (`< 0` = default, `>= 0` = base 8-color low bits) to [`ScreenColor`].
+///
+/// # Arguments
+///
+/// * `code` - Signed color code (`< 0` when omitted).
+fn decode_opt_color(code: i32) -> Option<ScreenColor> {
+    u8::try_from(code).ok().map(|c| match c & 7 {
+        0 => ScreenColor::Black,
+        1 => ScreenColor::Blue,
+        2 => ScreenColor::Green,
+        3 => ScreenColor::Cyan,
+        4 => ScreenColor::Red,
+        5 => ScreenColor::Magenta,
+        6 => ScreenColor::Brown,
+        _ => ScreenColor::White,
+    })
 }
 
 /// Resolves `(CursorPosition, CellStyle, ScreenAttrFlags)` for one [`StagedScreenItem`].
@@ -2055,14 +2270,8 @@ fn resolve_item_geometry_and_style(
         bits |= ScreenAttrFlags::HIGHLIGHT.bits();
     }
     let flags = ScreenAttrFlags::from_bits_retain(bits);
-    let fg = u8::try_from(item.fg_color)
-        .ok()
-        .and_then(|c| ScreenColor::from_extended_code(c % 16).ok())
-        .map(|(col_enum, _)| col_enum);
-    let bg = u8::try_from(item.bg_color)
-        .ok()
-        .and_then(|c| ScreenColor::from_extended_code(c % 16).ok())
-        .map(|(col_enum, _)| col_enum);
+    let fg = decode_opt_color(item.fg_color);
+    let bg = decode_opt_color(item.bg_color);
     let style = CellStyle {
         fg,
         bg,
@@ -2085,10 +2294,7 @@ fn render_display_text(
     width: usize,
     flags: ScreenAttrFlags,
 ) -> String {
-    let w = width.max(bytes.len());
-    if w == 0 {
-        return String::new();
-    }
+    let w = width.max(bytes.len()).max(1);
     let raw: Vec<u8> = if repeat_all && !bytes.is_empty() {
         bytes.iter().copied().cycle().take(w).collect()
     } else {
@@ -2125,7 +2331,7 @@ fn emit_scroll(backend: &mut LiveAnsiBackend<'_>, lines: i32) {
     if lines > 0 {
         let seq = format!("\x1b[{lines}S");
         backend.emit_bytes(seq.as_bytes());
-    } else if lines < 0 {
+    } else {
         let n = lines.unsigned_abs();
         let seq = format!("\x1b[{n}T");
         backend.emit_bytes(seq.as_bytes());
@@ -2200,12 +2406,10 @@ unsafe fn write_special_registers(
 pub extern "C" fn CBL_GC_SET_SCR_SIZE(lines: i32, cols: i32) -> i32 {
     let r = u16::try_from(lines).unwrap_or(24).clamp(1, 999);
     let c = u16::try_from(cols).unwrap_or(80).clamp(1, 999);
-    if let (Ok(sr), Ok(sc)) = (ScreenRow::try_new(r), ScreenCol::try_new(c)) {
-        with_screen_state_mut(|st| st.dims = ScreenDimensions::new(sr, sc));
-        0
-    } else {
-        -1
-    }
+    let sr = ScreenRow::try_new(r).unwrap_or(ScreenRow::ONE);
+    let sc = ScreenCol::try_new(c).unwrap_or(ScreenCol::ONE);
+    with_screen_state_mut(|st| st.dims = ScreenDimensions::new(sr, sc));
+    0
 }
 
 /// Writes 0-based `(row_u8, col_u8)` cursor coordinates into `buf_ptr` (`CALL "CBL_GET_CSR_POS" USING buf`).
@@ -2229,8 +2433,10 @@ pub unsafe extern "C" fn CBL_GET_CSR_POS(buf_ptr: *mut u8) -> i32 {
     let pos = with_screen_state(|st| st.cursor);
     // SAFETY: Caller passes at least 2-byte `CURSOR-LOCN-BUFFER`.
     let out = unsafe { core::slice::from_raw_parts_mut(buf_ptr, 2) };
-    if let [r_slot, c_slot] = out {
+    for r_slot in out.iter_mut().take(1) {
         *r_slot = u8::try_from(pos.row.zero_based_index()).unwrap_or(0);
+    }
+    for c_slot in out.iter_mut().skip(1).take(1) {
         *c_slot = u8::try_from(pos.col.zero_based_index()).unwrap_or(0);
     }
     0
@@ -2245,7 +2451,6 @@ pub unsafe extern "C" fn CBL_GET_CSR_POS(buf_ptr: *mut u8) -> i32 {
 fn write_gc_window_list(windows: &[ManagedGcWindow], list_buf: &mut [u8]) {
     list_buf.fill(0);
     for (depth_0, win) in windows.iter().rev().take(20).enumerate() {
-        let base = depth_0 * 18;
         let depth_i16 = i16::try_from(depth_0 + 1).unwrap_or(1);
         let fields = [
             depth_i16,
@@ -2259,9 +2464,14 @@ fn write_gc_window_list(windows: &[ManagedGcWindow], list_buf: &mut [u8]) {
             win.flags,
         ];
         for (fi, val) in fields.into_iter().enumerate() {
-            let off = base + fi * 2;
-            if let Some(dst) = list_buf.get_mut(off..off + 2) {
-                dst.copy_from_slice(&val.to_ne_bytes());
+            for dst in list_buf
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .skip(depth_0 * 9 + fi)
+                .take(1)
+            {
+                *dst = val.to_ne_bytes();
             }
         }
     }
@@ -2276,9 +2486,10 @@ fn write_gc_window_list(windows: &[ManagedGcWindow], list_buf: &mut [u8]) {
 /// * `parm_buf` - Mutable 16-byte `WP-WINDOW-PARMS` slice.
 fn apply_gc_window_parm_op(st: &mut ScreenRuntimeState, mode: &str, parm_buf: &mut [u8]) -> i32 {
     let read_i16 = |buf: &[u8], idx: usize| -> i16 {
-        let off = idx * 2;
-        buf.get(off..off + 2)
-            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+        buf.as_chunks::<2>()
+            .0
+            .get(idx)
+            .copied()
             .map_or(0, i16::from_ne_bytes)
     };
     let win_num = read_i16(parm_buf, 0);
@@ -2304,14 +2515,14 @@ fn apply_gc_window_parm_op(st: &mut ScreenRuntimeState, mode: &str, parm_buf: &m
                 bg_color: bg,
                 flags: fl,
             });
-            if let Some(num_slot) = parm_buf.get_mut(0..2) {
-                num_slot.copy_from_slice(&assigned.to_ne_bytes());
+            for num_slot in parm_buf.as_chunks_mut::<2>().0.iter_mut().take(1) {
+                *num_slot = assigned.to_ne_bytes();
             }
-            let r = u16::try_from(s_line.max(1)).unwrap_or(1);
-            let c = u16::try_from(s_col.max(1)).unwrap_or(1);
-            if let (Ok(sr), Ok(sc)) = (ScreenRow::try_new(r), ScreenCol::try_new(c)) {
-                st.cursor = CursorPosition::new(sr, sc);
-            }
+            let r = u16::try_from(s_line.max(1)).unwrap_or(1).clamp(1, 999);
+            let c = u16::try_from(s_col.max(1)).unwrap_or(1).clamp(1, 999);
+            let sr = ScreenRow::try_new(r).unwrap_or(ScreenRow::ONE);
+            let sc = ScreenCol::try_new(c).unwrap_or(ScreenCol::ONE);
+            st.cursor = CursorPosition::new(sr, sc);
             0
         }
         "02" => st

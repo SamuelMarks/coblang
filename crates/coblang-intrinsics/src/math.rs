@@ -556,9 +556,10 @@ fn fp_sub(a: &FixedDecimal, b: &FixedDecimal) -> FixedDecimal {
 /// * `scale` - Target fractional digit count.
 #[must_use]
 fn fp_mul(a: &FixedDecimal, b: &FixedDecimal, scale: i16) -> FixedDecimal {
-    if let Ok((prod, st)) = a.checked_mul(b)
-        && !st.is_error()
-    {
+    let (prod, st) = a
+        .checked_mul(b)
+        .unwrap_or((FixedDecimal::ZERO, SizeErrorStatus::Overflowed));
+    if !st.is_error() {
         return prod
             .rescale(scale, RoundingMode::NearestAwayFromZero)
             .map_or(prod, |(r, _)| r);
@@ -569,11 +570,12 @@ fn fp_mul(a: &FixedDecimal, b: &FixedDecimal, scale: i16) -> FixedDecimal {
     let b28 = b
         .rescale(28, RoundingMode::NearestAwayFromZero)
         .map_or(*b, |(r, _)| r);
-    let (prod, _) = a28
+    let (prod28, _) = a28
         .checked_mul(&b28)
         .unwrap_or((FixedDecimal::ZERO, SizeErrorStatus::Exact));
-    prod.rescale(scale, RoundingMode::NearestAwayFromZero)
-        .map_or(prod, |(r, _)| r)
+    prod28
+        .rescale(scale, RoundingMode::NearestAwayFromZero)
+        .map_or(prod28, |(r, _)| r)
 }
 
 /// Divides `a / b` rounded to `scale` fractional digits.
@@ -585,21 +587,18 @@ fn fp_mul(a: &FixedDecimal, b: &FixedDecimal, scale: i16) -> FixedDecimal {
 /// * `scale` - Target fractional digit count.
 #[must_use]
 fn fp_div(a: &FixedDecimal, b: &FixedDecimal, scale: i16) -> FixedDecimal {
-    if let Ok((q, st)) = a.checked_div(b, scale, RoundingMode::NearestAwayFromZero)
-        && !st.is_error()
-    {
+    let (q, st) = a
+        .checked_div(b, scale, RoundingMode::NearestAwayFromZero)
+        .unwrap_or((FixedDecimal::ZERO, SizeErrorStatus::Overflowed));
+    if !st.is_error() {
         return q;
     }
     let b24 = b
         .rescale(24, RoundingMode::NearestAwayFromZero)
         .map_or(*b, |(r, _)| r);
-    let out_s = if a.to_f64().abs() < 1.0e14 {
-        scale
-    } else {
-        scale.min(TRANSCENDENTAL_SCALE)
-    };
+    let out_s = scale.min(TRANSCENDENTAL_SCALE);
     a.checked_div(&b24, out_s, RoundingMode::NearestAwayFromZero)
-        .map_or(FixedDecimal::ZERO, |(q, _)| q)
+        .map_or(FixedDecimal::ZERO, |(q2, _)| q2)
 }
 
 /// Returns `pi / 2` to 38 fractional digits.

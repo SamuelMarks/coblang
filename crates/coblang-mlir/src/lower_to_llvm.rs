@@ -186,15 +186,34 @@ pub fn lower_cobol_to_llvm_mlir<'ctx>(
     opt_level: OptimizationLevel,
     main_mode: MainEntryMode,
 ) -> Result<LoweredLlvmMlirModule<'ctx>> {
+    let opt_storage = if opt_level == OptimizationLevel::O0 {
+        None
+    } else {
+        let cloned_mod = Module::new(ctx.unknown_location());
+        let mut top_remap = crate::passes::SsaRemap::new();
+        let mut cur_op = verified.as_module().body().first_operation();
+        while let Some(op) = cur_op {
+            crate::passes::clone_op_into_block(op, cloned_mod.body(), &mut top_remap, &[]);
+            cur_op = op.next_in_block();
+        }
+        let re_verified = crate::verifier::verify_cobol_module(cloned_mod)?;
+        Some(crate::passes::run_cobol_opt_passes(
+            ctx,
+            re_verified,
+            opt_level,
+        )?)
+    };
+    let active_verified = opt_storage.as_ref().unwrap_or(verified);
+
     let mut defined_globals = std::collections::BTreeSet::new();
-    let mut scan = verified.as_module().body().first_operation();
+    let mut scan = active_verified.as_module().body().first_operation();
     while let Some(op) = scan {
         if op.name().as_string_ref().as_str().unwrap_or("") == CobolOpKind::Storage.op_name() {
             defined_globals.insert(read_str_attr(op, "sym_name"));
         }
         scan = op.next_in_block();
     }
-    let perform_plans = collect_program_perform_plans(verified.as_module());
+    let perform_plans = collect_program_perform_plans(active_verified.as_module());
 
     let mut rw = LlvmRewriteState {
         ctx,
@@ -208,7 +227,7 @@ pub fn lower_cobol_to_llvm_mlir<'ctx>(
     emit_all_perform_dispatchers(&rw.perform_plans, &rw);
 
     let mut primary_prog_sym: Option<String> = None;
-    let mut cursor = verified.as_module().body().first_operation();
+    let mut cursor = active_verified.as_module().body().first_operation();
     while let Some(op) = cursor {
         let name_id = op.name();
         let name = name_id.as_string_ref().as_str().unwrap_or("");
@@ -1773,7 +1792,18 @@ fn rewrite_cobol_dialect_op<'a, 'ctx>(
         CobolOpKind::FieldView => lower_field_view(op, cursor, rw, loc),
         CobolOpKind::Subscript => lower_subscript_op(op, cursor, rw, loc),
         CobolOpKind::RefMod => lower_refmod_op(op, cursor, rw, loc),
-        CobolOpKind::PerformRange => lower_perform_range_cfg(op, cursor, rw, loc),
+        CobolOpKind::PerformRange => {
+            if let Some(callee_sym) = crate::passes::promote_perform::promoted_callee_attr(op) {
+                crate::passes::promote_perform::emit_promoted_perform_func_call(
+                    &callee_sym,
+                    cursor,
+                    rw,
+                    loc,
+                );
+            } else {
+                lower_perform_range_cfg(op, cursor, rw, loc);
+            }
+        }
         CobolOpKind::Alter => lower_alter_cfg(op, cursor, rw, loc),
         CobolOpKind::Loop => lower_loop_cfg(op, cursor, rw, loc),
         CobolOpKind::Sentence => lower_sentence_cfg(op, cursor, rw, loc),
@@ -2759,7 +2789,7 @@ fn lower_refmod_op<'a, 'ctx>(
 ///
 /// # Arguments
 ///
-/// * `raw` - Raw Melior MLIR [`Context`].
+/// * `raw` - Raw Melior MLIR [`melior::Context`].
 /// * `block` - Target LLVM block.
 /// * `slice_args` - `(view_ptr, base_len, one_based, req_len_opt)` operands.
 /// * `ptr_ty` - Opaque `!llvm.ptr` type.
@@ -2840,7 +2870,7 @@ fn clamp_byte_refmod_slice_llvm<'ctx, 'a>(
 ///
 /// # Arguments
 ///
-/// * `raw` - Raw Melior MLIR [`Context`].
+/// * `raw` - Raw Melior MLIR [`melior::Context`].
 /// * `block` - Target LLVM block.
 /// * `slice_args` - `(view_ptr, base_len, one_based, opt_char_cnt)` operands.
 /// * `ptr_ty` - Opaque `!llvm.ptr` type.

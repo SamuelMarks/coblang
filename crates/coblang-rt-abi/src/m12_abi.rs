@@ -1618,7 +1618,11 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
             )
         }
         IntrinsicId::LocaleCompare => {
-            let loc_opt = (frame.args.len() >= 3).then(|| String::from_utf8_lossy(bytes_at(2)));
+            let loc_opt = if frame.args.len() >= 3 {
+                Some(String::from_utf8_lossy(bytes_at(2)).into_owned())
+            } else {
+                resolve_active_locale("COBLANG_LOCALE_LC_COLLATE")
+            };
             bytes_ok_or(
                 str_locale_compare(bytes_at(0), bytes_at(1), loc_opt.as_deref())
                     .map(|c| vec![c.as_byte()]),
@@ -1681,16 +1685,28 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
         }
         IntrinsicId::LocaleDate => {
             let ymd = String::from_utf8_lossy(bytes_at(0));
-            let loc_opt = (frame.args.len() >= 2).then(|| String::from_utf8_lossy(bytes_at(1)));
+            let loc_opt = if frame.args.len() >= 2 {
+                Some(String::from_utf8_lossy(bytes_at(1)).into_owned())
+            } else {
+                resolve_active_locale("COBLANG_LOCALE_LC_TIME")
+            };
             str_ok_or(dt_locale_date(&ymd, loc_opt.as_deref()), b" ")
         }
         IntrinsicId::LocaleTime => {
             let hms = String::from_utf8_lossy(bytes_at(0));
-            let loc_opt = (frame.args.len() >= 2).then(|| String::from_utf8_lossy(bytes_at(1)));
+            let loc_opt = if frame.args.len() >= 2 {
+                Some(String::from_utf8_lossy(bytes_at(1)).into_owned())
+            } else {
+                resolve_active_locale("COBLANG_LOCALE_LC_TIME")
+            };
             str_ok_or(dt_locale_time(&hms, loc_opt.as_deref()), b" ")
         }
         IntrinsicId::LocaleTimeFromSeconds => {
-            let loc_opt = (frame.args.len() >= 2).then(|| String::from_utf8_lossy(bytes_at(1)));
+            let loc_opt = if frame.args.len() >= 2 {
+                Some(String::from_utf8_lossy(bytes_at(1)).into_owned())
+            } else {
+                resolve_active_locale("COBLANG_LOCALE_LC_TIME")
+            };
             str_ok_or(
                 dt_locale_time_from_seconds(&dec_at(0), loc_opt.as_deref()),
                 b" ",
@@ -1721,6 +1737,19 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
         }
         _ => Ok(vec![b' ']),
     }
+}
+
+/// Resolves the active COBOL locale for `category_key` set via `SET LOCALE`, falling back to `COBLANG_LOCALE_ALL`.
+///
+/// # Arguments
+///
+/// * `category_key` - Category-specific internal environment key (`COBLANG_LOCALE_LC_*`).
+#[must_use]
+fn resolve_active_locale(category_key: &str) -> Option<String> {
+    with_global_runtime(|rt| {
+        rt.lookup_env(category_key)
+            .or_else(|| rt.lookup_env("COBLANG_LOCALE_ALL"))
+    })
 }
 
 /// Builds `UnicodeSlice` for argument `idx` of `frame`.

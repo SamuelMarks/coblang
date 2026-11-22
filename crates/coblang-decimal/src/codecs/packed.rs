@@ -216,12 +216,7 @@ pub fn is_valid_packed_bcd(bytes: &[u8], layout: PackedLayout, policy: PackedSig
     }
     let digits = layout.digits.get();
     match layout.kind {
-        PackedKind::Comp6Unsigned => {
-            if (digits & 1) == 1 && (bytes.first().copied().unwrap_or(0) >> 4) != 0 {
-                return false;
-            }
-            bytes.iter().all(|&b| (b >> 4) <= 9 && (b & 0x0F) <= 9)
-        }
+        PackedKind::Comp6Unsigned => bytes.iter().all(|&b| (b >> 4) <= 9 && (b & 0x0F) <= 9),
         PackedKind::Comp3Unsigned | PackedKind::Comp3Signed => {
             if (digits & 1) == 0 && (bytes.first().copied().unwrap_or(0) >> 4) != 0 {
                 return false;

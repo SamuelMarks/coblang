@@ -912,7 +912,7 @@ const fn select_relative_open_request(
     match mode {
         OpenMode::Input => (StorageOpenRequest::ReadOnly, FileStatusKind::Success00),
         OpenMode::Output => (
-            StorageOpenRequest::CreateTruncateWrite,
+            StorageOpenRequest::CreateTruncateReadWrite,
             FileStatusKind::Success00,
         ),
         OpenMode::Io | OpenMode::Extend => match exists {

@@ -2,12 +2,13 @@
 //! `INSPECT`, `TRANSFORM`, `ACCEPT`, and `DISPLAY ... UPON ENVIRONMENT-*`).
 
 use coblang_common::{Dialect, SourceSpan};
-use coblang_diag::{Diagnostic, DiagnosticCode};
+use coblang_diag::{Diagnostic, DiagnosticCode, SymbolInterner};
 use coblang_hir::{
-    HirAcceptSourceKind, HirAcceptSpec, HirAcceptTarget, HirConstValue, HirExpr, HirInspectAction,
-    HirInspectConvertSpec, HirInspectQualifier, HirInspectReplaceClause, HirInspectSpec,
-    HirInspectTallyClause, HirInspectWindow, HirPlace, HirStmt, HirStringDelim, HirStringSpec,
-    HirType, HirUnstringMode, HirUnstringSpec, HirUnstringTargetSpec, Signedness, TruncationPolicy,
+    HirAcceptSourceKind, HirAcceptSpec, HirAcceptTarget, HirBinOp, HirConstValue, HirDecimalSign,
+    HirExpr, HirInspectAction, HirInspectConvertSpec, HirInspectQualifier, HirInspectReplaceClause,
+    HirInspectSpec, HirInspectTallyClause, HirInspectWindow, HirPlace, HirStmt, HirStringDelim,
+    HirStringSpec, HirType, HirUnstringMode, HirUnstringSpec, HirUnstringTargetSpec, Signedness,
+    TruncationPolicy,
 };
 use coblang_syntax::ast::{
     AcceptSource, BoundSide, DataRef, DataRefModifier, DuplicateMatchMode, EventHandlers, Expr,
@@ -379,6 +380,7 @@ pub(crate) fn lower_inspect_stmt(
             InspectOperation::Converting { from, to, bounds } => {
                 let from_hir = lower_inspect_operand(from, ctx);
                 let to_hir = lower_inspect_operand(to, ctx);
+                validate_converting_lengths(&from_hir, &to_hir, to.span(), ctx);
                 let window = lower_inspect_bounds(bounds, ctx);
                 converts.push((from_hir, to_hir, window));
             }
@@ -409,6 +411,111 @@ pub(crate) fn lower_inspect_stmt(
             })),
             span,
         })));
+    }
+}
+
+/// Evaluates a lowered [`HirExpr`] as a signed 128-bit integer when composed strictly of integer constants and `+`/`-`/`*`.
+///
+/// # Arguments
+///
+/// * `expr` - Candidate [`HirExpr`].
+/// * `interner` - Symbol interner.
+#[must_use]
+fn eval_signed_hir_int(expr: &HirExpr, interner: &SymbolInterner) -> Option<i128> {
+    match expr {
+        HirExpr::Const {
+            value: HirConstValue::Decimal { text, scale, sign },
+            ..
+        } if scale.get() == 0 => {
+            let mag = interner
+                .resolve_original(*text)
+                .ok()?
+                .trim_start_matches(['+', '-'])
+                .parse::<i128>()
+                .ok()?;
+            Some(if *sign == HirDecimalSign::Negative {
+                -mag
+            } else {
+                mag
+            })
+        }
+        HirExpr::Binary { op, lhs, rhs, .. } => {
+            let l = eval_signed_hir_int(lhs, interner)?;
+            let r = eval_signed_hir_int(rhs, interner)?;
+            match op {
+                HirBinOp::Add => l.checked_add(r),
+                HirBinOp::Sub => l.checked_sub(r),
+                HirBinOp::Mul => l.checked_mul(r),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Evaluates a lowered [`HirExpr`] as a `u32` byte length when composed strictly of integer constants and `+`/`-`/`*`.
+///
+/// # Arguments
+///
+/// * `expr` - Candidate [`HirExpr`].
+/// * `interner` - Symbol interner.
+#[must_use]
+fn eval_const_hir_int(expr: &HirExpr, interner: &SymbolInterner) -> Option<u32> {
+    eval_signed_hir_int(expr, interner).and_then(|v| u32::try_from(v).ok())
+}
+
+/// Validates that `INSPECT ... CONVERTING from TO to` operands have equal character lengths when statically determinable.
+///
+/// # Arguments
+///
+/// * `from_hir` - Lowered `CONVERTING` source expression.
+/// * `to_hir` - Lowered `TO` replacement expression.
+/// * `span` - Statement span.
+/// * `ctx` - Unit lowering context.
+fn validate_converting_lengths(
+    from_hir: &HirExpr,
+    to_hir: &HirExpr,
+    span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    if let (Some(flen), Some(tlen)) = (
+        static_inspect_operand_len(from_hir, ctx.interner),
+        static_inspect_operand_len(to_hir, ctx.interner),
+    ) && flen != tlen
+    {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(span),
+            format!(
+                "`INSPECT ... CONVERTING` operands incompatible (`{flen}` vs `{tlen}` characters)"
+            ),
+        ));
+    }
+}
+
+/// Computes the static character/byte length of a non-figurative `INSPECT` operand when statically known.
+///
+/// # Arguments
+///
+/// * `expr` - Lowered [`HirExpr`].
+/// * `interner` - Symbol interner.
+#[must_use]
+fn static_inspect_operand_len(expr: &HirExpr, interner: &SymbolInterner) -> Option<u32> {
+    match expr {
+        HirExpr::Const {
+            value: HirConstValue::Bytes(raw),
+            ..
+        } => Some(u32::try_from(raw.len()).unwrap_or(u32::MAX)),
+        HirExpr::Place(pl) => {
+            if let Some(rm) = &pl.refmod {
+                if let Some(len_e) = &rm.length {
+                    return eval_const_hir_int(len_e, interner);
+                }
+                let _ = eval_const_hir_int(&rm.offset, interner)?;
+            }
+            Some(pl.effective_ty.static_byte_size())
+        }
+        _ => None,
     }
 }
 
@@ -593,7 +700,7 @@ fn validate_int_counter_or_pointer(
             ..
         } if scale.get() == 0 => Some(match trunc {
             TruncationPolicy::TruncateToPic => pow10_minus_one(digits.get()),
-            TruncationPolicy::FullBinaryRange => {
+            TruncationPolicy::FullBinaryRange | TruncationPolicy::BinaryNoTrunc => {
                 let bits = u32::from(*byte_width) * 8 - u32::from(*sign == Signedness::Signed);
                 if bits >= 127 {
                     u128::MAX

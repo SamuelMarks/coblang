@@ -805,8 +805,11 @@ fn resolve_dg_stdout_matcher(
 ) -> Result<OutputMatcher> {
     if let Some(rel_out) = output_file {
         let out_bytes = std::fs::read(cobol_dg_root.join(rel_out))?;
-        let text = String::from_utf8_lossy(&out_bytes).to_string();
-        return Ok(OutputMatcher::Exact(text));
+        let raw = String::from_utf8_lossy(&out_bytes);
+        let trimmed = raw
+            .strip_suffix('\n')
+            .map_or(&*raw, |s| s.strip_suffix('\r').unwrap_or(s));
+        return Ok(OutputMatcher::Exact(String::from(trimmed)));
     }
     if !output_regexes.is_empty() {
         return Ok(OutputMatcher::Regex(output_regexes.join("")));
@@ -1007,13 +1010,19 @@ fn build_libgcobol_manifest(
         &TextEncoding::Ascii,
     );
 
+    let (sources, expected_exit_code) = match (sub, stem.as_str()) {
+        ("posix/t", "exit") => (vec![fname, String::from("posix/udf/posix-exit.cbl")], 1),
+        ("posix/t", "errno") => (vec![fname, String::from("posix/udf/posix-mkdir.cbl")], 17),
+        _ => (vec![fname], 0),
+    };
+
     Ok(TestManifest {
         id: format!("gcobol/libgcobol/{sub}/{stem}"),
         suite: SuiteId::Gcobol,
         provenance: Provenance {
             upstream_repo: String::from(GCC_UPSTREAM_REPO),
             upstream_commit: String::from(GCC_PINNED_COMMIT),
-            source_file: format!("libgcobol/{sub}/{fname}"),
+            source_file: format!("libgcobol/{sub}/{stem}.cbl"),
             source_line: 1,
             original_test_name: stem,
             spdx_license: String::from("GPL-3.0-or-later WITH GCC-exception-3.1"),
@@ -1026,7 +1035,7 @@ fn build_libgcobol_manifest(
                 dialect,
                 optimization: OptimizationLevel::O0,
                 encoding: TextEncoding::Ascii,
-                sources: vec![fname],
+                sources,
                 include_dirs: vec![
                     String::from("."),
                     String::from("compat/gnu/cpy"),
@@ -1051,7 +1060,7 @@ fn build_libgcobol_manifest(
                 args: Vec::new(),
                 stdin: Vec::new(),
                 env: Vec::new(),
-                expected_exit_code: 0,
+                expected_exit_code,
                 stdout: OutputMatcher::Ignore,
                 stderr: OutputMatcher::Ignore,
                 expected_files: Vec::new(),

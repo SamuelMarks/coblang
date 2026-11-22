@@ -8,12 +8,14 @@ description = "Audited LLVM 20 TargetMachine codegen (`.ll`, `.s`, `.o`) and sys
 
 [dependencies]
 coblang-common.workspace = true
+coblang-diag.workspace = true
+coblang-dynload.workspace = true
+coblang-hir.workspace = true
 coblang-mlir.workspace = true
 llvm-sys.workspace = true
 mlir-sys.workspace = true
 
 [dev-dependencies]
-coblang-diag.workspace = true
 coblang-pp.workspace = true
 coblang-rt-abi.workspace = true
 coblang-sema.workspace = true

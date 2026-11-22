@@ -446,7 +446,9 @@ fn map_desc_to_sort_key_type(desc: &MoveFieldDesc, byte_len: usize) -> SortKeyTy
             },
             trunc: match trunc {
                 TruncationPolicy::TruncateToPic => BinaryTruncMode::TruncateToPic,
-                TruncationPolicy::FullBinaryRange => BinaryTruncMode::FullBinaryRange,
+                TruncationPolicy::FullBinaryRange | TruncationPolicy::BinaryNoTrunc => {
+                    BinaryTruncMode::FullBinaryRange
+                }
             },
         }),
         HirType::Index if (1..=16).contains(&byte_len) => SortKeyType::Binary(BinaryLayout {

@@ -1358,7 +1358,7 @@ fn lower_length_target_arg(
     if let Expr::Data(dref) = expr
         && dref.modifier == DataRefModifier::Plain
         && lookup_constant_silent(dref, ctx).is_none()
-        && let Some(pl) = resolve_place(dref, ctx)
+        && let Some(pl) = crate::lower_hir::resolve_place_allow_table(dref, ctx)
     {
         let is_char_len = matches!(intr_kind, ResolvedIntrinsicKind::Core(IntrinsicId::Length));
         if dref.refmod.is_none()

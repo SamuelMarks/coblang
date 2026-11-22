@@ -109,6 +109,7 @@ pub fn resolve_unit_file_connectors(
         &mut connectors,
         items_mut,
     );
+    connectors.sort_by_key(|fc| fc.id.as_u32());
     connectors
 }
 
@@ -178,7 +179,7 @@ fn resolve_single_connector(
         HirPrintAdvancingMode::RawBinary
     };
     let padding_byte = resolve_padding_byte(sel.padding_char, fenv.interner);
-    let collating_alphabet = resolve_collation_index(sel.collating_sequence, fenv);
+    let collating_alphabet = resolve_collation_index(sel.collating_sequence, kind, fenv);
 
     HirFileConnector {
         id: fc_id,
@@ -883,17 +884,24 @@ fn resolve_path_item(
     }
 }
 
-/// Resolves an optional `COLLATING SEQUENCE` symbol to its index in `alphabets` (or `prog_collating_seq`).
+/// Resolves an optional `COLLATING SEQUENCE` symbol to its index in `alphabets` (falling back to `prog_collating_seq` only for `SD` connectors).
 ///
 /// # Arguments
 ///
 /// * `col_sym` - Optional explicit alphabet symbol.
+/// * `kind` - Connector kind (`RegularFd` vs `SortMergeSd`).
 /// * `fenv` - Shared file resolution context.
-fn resolve_collation_index(col_sym: Option<SymbolId>, fenv: &FileResolveEnv<'_>) -> Option<usize> {
+fn resolve_collation_index(
+    col_sym: Option<SymbolId>,
+    kind: HirConnectorKind,
+    fenv: &FileResolveEnv<'_>,
+) -> Option<usize> {
     if let Some(sym) = col_sym {
         fenv.alphabets.iter().position(|a| a.name == sym)
-    } else {
+    } else if kind == HirConnectorKind::Sd {
         fenv.prog_collating_seq
+    } else {
+        None
     }
 }
 
@@ -1579,9 +1587,13 @@ pub(crate) fn lower_write_stmt(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
-    let Some((fc_id, rec_place, rec_dref_opt)) =
-        resolve_write_target(parts.record, parts.target_mode, parts.span, ctx)
-    else {
+    let Some((fc_id, rec_place, rec_dref_opt)) = resolve_write_target(
+        parts.record,
+        parts.target_mode,
+        Some("WRITE"),
+        parts.span,
+        ctx,
+    ) else {
         if let Some(fexpr) = parts.from {
             let _ = lower_expr_with_cat(fexpr, ctx);
         }
@@ -1688,7 +1700,7 @@ pub(crate) fn lower_rewrite_stmt(
     ctx: &mut UnitLowerCtx<'_>,
 ) {
     let Some((fc_id, rec_place, rec_dref_opt)) =
-        resolve_write_target(record, target_mode, span, ctx)
+        resolve_write_target(record, target_mode, Some("REWRITE"), span, ctx)
     else {
         if let Some(fexpr) = from {
             let _ = lower_expr_with_cat(fexpr, ctx);
@@ -2056,7 +2068,7 @@ pub(crate) fn lower_release_stmt(
     ctx: &mut UnitLowerCtx<'_>,
 ) {
     let Some((sd_id, rec_place, rec_dref_opt)) =
-        resolve_write_target(record, WriteTargetMode::RecordName, span, ctx)
+        resolve_write_target(record, WriteTargetMode::RecordName, None, span, ctx)
     else {
         if let Some(fexpr) = from {
             let _ = lower_expr_with_cat(fexpr, ctx);
@@ -2143,17 +2155,29 @@ fn resolve_file_sym(
 ///
 /// * `target` - AST record or file reference.
 /// * `mode` - `RecordName` vs `FileName`.
+/// * `forbid_report_verb` - Verb label (`Some("WRITE")` or `Some("REWRITE")`) that forbids `REPORT` files, or `None` for `RELEASE`.
 /// * `span` - Diagnostic span.
 /// * `ctx` - Unit lowering context.
 fn resolve_write_target<'a>(
     target: &'a DataRef,
     mode: WriteTargetMode,
+    forbid_report_verb: Option<&str>,
     span: SourceSpan,
     ctx: &mut UnitLowerCtx<'_>,
 ) -> Option<(FileConnectorId, HirPlace, Option<&'a DataRef>)> {
     if mode == WriteTargetMode::FileName {
         let fc_id = resolve_file_sym(target.name.base, span, ctx)?;
         let fc = ctx.files.get(fc_id.as_u32() as usize)?;
+        if let Some(verb) = forbid_report_verb
+            && ctx.report_catalog.report_file_syms.contains(&fc.name)
+        {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(span),
+                format!("{verb} not allowed on REPORT files"),
+            ));
+            return None;
+        }
         let &first_rec_id = fc.records.first()?;
         let first_rec_item = ctx.layout.items.get(first_rec_id.as_u32() as usize)?;
         let mut pl = simple_place_for_item(first_rec_item, span);
@@ -2184,6 +2208,19 @@ fn resolve_write_target<'a>(
             return None;
         }
     };
+    if let Some(verb) = forbid_report_verb
+        && ctx
+            .files
+            .get(fc_id.as_u32() as usize)
+            .is_some_and(|fc| ctx.report_catalog.report_file_syms.contains(&fc.name))
+    {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0007InvalidLayout,
+            Some(span),
+            format!("{verb} not allowed on REPORT files"),
+        ));
+        return None;
+    }
     if root_item.level != LevelNumber::Hierarchy(1) {
         ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,

@@ -28,6 +28,8 @@ pub enum StorageOpenRequest {
     ReadOnly,
     /// Create or truncate file for writing at offset 0.
     CreateTruncateWrite,
+    /// Create or truncate file for reading and writing at offset 0 (`RELATIVE` `OPEN OUTPUT`).
+    CreateTruncateReadWrite,
     /// Open existing file for reading and writing without truncation at offset 0.
     ReadWriteExisting,
     /// Open or create file for reading and writing without truncation at offset 0.
@@ -197,6 +199,9 @@ impl StorageBackend for OsFileSystem {
             }
             StorageOpenRequest::CreateTruncateWrite => {
                 opts.write(true).create(true).truncate(true);
+            }
+            StorageOpenRequest::CreateTruncateReadWrite => {
+                opts.read(true).write(true).create(true).truncate(true);
             }
             StorageOpenRequest::ReadWriteExisting => {
                 opts.read(true).write(true);
@@ -485,7 +490,8 @@ impl StorageBackend for InMemoryFileSystem {
                 })?;
                 (buf, 0, InMemoryWriteMode::ReadOnly)
             }
-            StorageOpenRequest::CreateTruncateWrite => {
+            StorageOpenRequest::CreateTruncateWrite
+            | StorageOpenRequest::CreateTruncateReadWrite => {
                 let buf = st
                     .files
                     .entry(PathBuf::from(path))

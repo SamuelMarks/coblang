@@ -145,8 +145,11 @@ fn handle_replace_directive(
     sink: &mut DiagnosticSink,
 ) -> Result<usize> {
     let mut end_idx = replace_idx + 1;
+    let mut in_pseudo = false;
     while let Some(t) = tokens.get(end_idx) {
-        if t.kind == PpTokenKind::Period {
+        if t.kind == PpTokenKind::PseudoDelimiter {
+            in_pseudo = !in_pseudo;
+        } else if t.kind == PpTokenKind::Period && !in_pseudo {
             break;
         }
         end_idx += 1;

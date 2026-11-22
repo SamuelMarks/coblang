@@ -1,9 +1,9 @@
 //! Clean-room COBOL `PICTURE` parser, validator, and `PicEditOp` bytecode compiler.
 
-use coblang_common::{DigitCount, ScaleFactor, SourceSpan};
+use coblang_common::{Dialect, DigitCount, ScaleFactor, SourceSpan};
 use coblang_diag::{
     BinaryByteOrder, BinarySizePolicy, Diagnostic, DiagnosticCode, DiagnosticSink, DialectConfig,
-    TruncationMode,
+    TruncationMode, WarningGroup,
 };
 use coblang_hir::{
     BinaryEndianness, BlankZeroSpec, Comp6Mode, FloatBinaryWidth, FloatDecimalWidth, HirType,
@@ -235,7 +235,7 @@ fn combine_picture_and_usage(
         ));
     }
 
-    match parsed.kind {
+    let ty = match parsed.kind {
         PictureFlavor::Alphabetic => HirType::Alphabetic {
             byte_len: parsed.display_len.max(1),
             justified,
@@ -294,6 +294,39 @@ fn combine_picture_and_usage(
                 sink,
             )
         }
+    };
+    if dialect.base_dialect == Dialect::Gnu {
+        emit_gnu_unfinished_usage_warnings(&ty, span, sink);
+    }
+    ty
+}
+
+/// Emits `GnuCOBOL` `-Wunfinished` compatibility diagnostics for `NATIONAL` and `BIT` usages under `-std=gnu`.
+///
+/// # Arguments
+///
+/// * `ty` - Resolved [`HirType`].
+/// * `span` - Item `PICTURE` span.
+/// * `sink` - Diagnostic sink.
+fn emit_gnu_unfinished_usage_warnings(ty: &HirType, span: SourceSpan, sink: &mut DiagnosticSink) {
+    match ty {
+        HirType::National { .. } | HirType::NationalEdited { .. } => {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::Unfinished,
+                Some(span),
+                String::from("handling of `USAGE NATIONAL` is marked unfinished under `-std=gnu`"),
+            ));
+        }
+        HirType::Bit { .. } => {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::Unfinished,
+                Some(span),
+                String::from("`USAGE BIT` is marked unfinished under `-std=gnu`"),
+            ));
+        }
+        _ => {}
     }
 }
 
@@ -311,7 +344,7 @@ fn resolve_alphanumeric_with_usage(
     justified: JustifiedSpec,
 ) -> HirType {
     match usage {
-        Some(UsageKind::CompX | UsageKind::CompN) => {
+        Some(UsageKind::CompX | UsageKind::CompN | UsageKind::Comp5) => {
             let bw = u8::try_from(display_len.clamp(1, 16)).unwrap_or(8);
             let dc = DigitCount::try_new((bw.saturating_mul(2)).min(38)).unwrap_or(DigitCount::ONE);
             let endian = if matches!(usage, Some(UsageKind::CompX)) {
@@ -393,13 +426,14 @@ fn resolve_numeric_storage(
             } else {
                 dialect_binary_endian(dialect)
             };
-            let trunc = if is_comp5 || is_raw || dialect.binary_truncate == TruncationMode::NoTrunc
-            {
+            let trunc = if is_comp5 || is_raw {
                 TruncationPolicy::FullBinaryRange
+            } else if dialect.binary_truncate == TruncationMode::NoTrunc {
+                TruncationPolicy::BinaryNoTrunc
             } else {
                 TruncationPolicy::TruncateToPic
             };
-            let byte_width = compute_binary_byte_width(digits.get(), dialect.binary_size);
+            let byte_width = compute_binary_byte_width(digits.get(), signed, dialect.binary_size);
             HirType::BinaryInt {
                 byte_width,
                 digits,
@@ -418,6 +452,25 @@ fn resolve_numeric_storage(
             span,
             sink,
         ),
+    }
+}
+
+/// Maps a syntactic [`SignClause`] to its HIR [`NumericSignSpec`].
+///
+/// # Arguments
+///
+/// * `sc` - Parsed `SIGN IS` clause.
+#[must_use]
+pub(crate) const fn map_sign_clause(sc: SignClause) -> NumericSignSpec {
+    match (sc.placement, sc.separation) {
+        (SignPlacement::Trailing, SignSeparation::Embedded) => NumericSignSpec::EmbeddedTrailing,
+        (SignPlacement::Leading, SignSeparation::Embedded) => NumericSignSpec::EmbeddedLeading,
+        (SignPlacement::Trailing, SignSeparation::SeparateCharacter) => {
+            NumericSignSpec::SeparateTrailing
+        }
+        (SignPlacement::Leading, SignSeparation::SeparateCharacter) => {
+            NumericSignSpec::SeparateLeading
+        }
     }
 }
 
@@ -452,18 +505,7 @@ fn resolve_zoned_sign(
         }
         (Signedness::Unsigned, None) => NumericSignSpec::Unsigned,
         (Signedness::Signed, None) => NumericSignSpec::EmbeddedTrailing,
-        (Signedness::Signed, Some(sc)) => match (sc.placement, sc.separation) {
-            (SignPlacement::Trailing, SignSeparation::Embedded) => {
-                NumericSignSpec::EmbeddedTrailing
-            }
-            (SignPlacement::Leading, SignSeparation::Embedded) => NumericSignSpec::EmbeddedLeading,
-            (SignPlacement::Trailing, SignSeparation::SeparateCharacter) => {
-                NumericSignSpec::SeparateTrailing
-            }
-            (SignPlacement::Leading, SignSeparation::SeparateCharacter) => {
-                NumericSignSpec::SeparateLeading
-            }
-        },
+        (Signedness::Signed, Some(sc)) => map_sign_clause(sc),
     };
     if blank_zero == BlankZeroSpec::BlankWhenZero && signed == Signedness::Signed {
         sink.emit(Diagnostic::error(
@@ -498,7 +540,7 @@ pub fn parse_picture_string(
     sink: &mut DiagnosticSink,
 ) -> ParsedPicture {
     let expanded = expand_picture_repetitions(raw, span, sink);
-    let max_pic_chars = if dialect.base_dialect == coblang_common::Dialect::Cobol85 {
+    let max_pic_chars = if dialect.base_dialect == Dialect::Cobol85 {
         50_usize
     } else {
         255_usize
@@ -1137,14 +1179,15 @@ const fn dialect_binary_endian(dialect: &DialectConfig) -> BinaryEndianness {
     }
 }
 
-/// Computes `BINARY`/`COMP` byte width from decimal `digits` and [`BinarySizePolicy`].
+/// Computes `BINARY`/`COMP` byte width from decimal `digits`, `sign`, and [`BinarySizePolicy`].
 ///
 /// # Arguments
 ///
 /// * `digits` - Decimal digit count (`1..=38`).
+/// * `sign` - Declared [`Signedness`].
 /// * `policy` - Dialect `binary-size` policy.
 #[must_use]
-const fn compute_binary_byte_width(digits: u8, policy: BinarySizePolicy) -> u8 {
+const fn compute_binary_byte_width(digits: u8, sign: Signedness, policy: BinarySizePolicy) -> u8 {
     match policy {
         BinarySizePolicy::TwoFourEight => match digits {
             1..=4 => 2,
@@ -1159,15 +1202,15 @@ const fn compute_binary_byte_width(digits: u8, policy: BinarySizePolicy) -> u8 {
             10..=18 => 8,
             _ => 16,
         },
-        BinarySizePolicy::OneToEight => match digits {
-            1..=2 => 1,
-            3..=4 => 2,
-            5..=7 => 3,
-            8..=9 => 4,
-            10..=12 => 5,
-            13..=14 => 6,
-            15..=16 => 7,
-            17..=18 => 8,
+        BinarySizePolicy::OneToEight => match (sign, digits) {
+            (_, 1..=2) => 1,
+            (_, 3..=4) => 2,
+            (_, 5..=6) | (Signedness::Unsigned, 7) => 3,
+            (Signedness::Signed, 7) | (_, 8..=9) => 4,
+            (_, 10..=11) | (Signedness::Unsigned, 12) => 5,
+            (Signedness::Signed, 12) | (_, 13..=14) => 6,
+            (_, 15..=16) => 7,
+            (_, 17..=18) => 8,
             _ => 16,
         },
     }

@@ -129,8 +129,10 @@ pub enum BinaryEndianness {
 pub enum TruncationPolicy {
     /// Truncate to `PICTURE` `9(...)` digit count.
     TruncateToPic,
-    /// Full native binary capacity (`COMP-5` / `-fnotrunc`).
+    /// Full native binary capacity with hardware display width (`COMP-5` / `COMP-X`).
     FullBinaryRange,
+    /// Full native binary capacity preserving `PICTURE` display width (`BINARY`/`COMP` under `-fno-binary-truncate`).
+    BinaryNoTrunc,
 }
 
 /// IEEE 754 binary floating-point width.
@@ -1398,6 +1400,8 @@ pub enum HirStmt {
     M19(Box<HirM19Stmt>),
     /// Milestone M20 `XML`, `JSON`, and Object-Oriented `INVOKE` operations.
     M20(Box<HirM20Stmt>),
+    /// Alternate callable subprogram entry point (`ENTRY "name" [USING ...]`).
+    AltEntry(Box<HirAltEntrySpec>),
     /// Generic preserved high-level operation (Report, Screen, XML/JSON, Set, etc.) for M12–M20 lowering.
     HighLevelOp {
         /// Interned verb tag (`"INITIATE"`, `"GENERATE"`, `"XML"`, etc.).
@@ -1405,6 +1409,17 @@ pub enum HirStmt {
         /// Source span.
         span: SourceSpan,
     },
+}
+
+/// Payload of [`HirStmt::AltEntry`] (`ENTRY "name" [USING ...]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HirAltEntrySpec {
+    /// Entry point literal symbol.
+    pub entry_name: SymbolId,
+    /// Resolved `USING` formal parameters bound at this alternate entry point.
+    pub using_params: Vec<HirUsingParam>,
+    /// Source span.
+    pub span: SourceSpan,
 }
 
 /// Runtime checking disposition in [`HirSetTurnStmt`].
@@ -2406,8 +2421,10 @@ pub enum HirInitFiller {
 pub enum HirInitValueMode {
     /// Default category zero/space fill.
     DefaultCategory,
-    /// Restore Data Division `VALUE` clauses (`TO VALUE`).
+    /// Restore Data Division `VALUE` clauses across all categories (`ALL TO VALUE`).
     RestoreValue,
+    /// Restore Data Division `VALUE` clauses only for a single category (`<cat> TO VALUE`).
+    RestoreCategory(DataCategory),
 }
 
 /// All eight ISO/IEC 1989:2023 rounding modes in [`HirStmt::AssignArith`] and [`HirStmt::DivideRemainder`].
@@ -2440,6 +2457,8 @@ pub enum HirSignConvention {
     EbcdicOverpunch,
     /// IBM mainframe EBCDIC-mapped overpunch + permissive `0x0A..=0x0F` signed `COMP-3` check.
     IbmMainframe,
+    /// Micro Focus ASCII overpunch + strict odd-digit `COMP-6` leading-zero `IS NUMERIC` check.
+    MicroFocus,
     /// Native `-finternal-ebcdic` storage (`0x40` space, `0xF0..=0xF9` unsigned, `0xC0..=0xC9` `+`, `0xD0..=0xD9` `-`).
     EbcdicNative,
 }
@@ -2459,8 +2478,10 @@ pub enum HirInternalCharset {
 pub enum HirDisplayStyle {
     /// ISO / `gcobol` `PICTURE`-digit width (`PIC 999 COMP-5` -> 3 digits).
     IsoPicWidth,
-    /// `GnuCOBOL` `pretty-display` hardware width on `COMP-5` / `-fnotrunc` (`1->3, 2->5, 4->10, 8->20`).
+    /// `GnuCOBOL` `pretty-display: yes` (`PIC` width on `BINARY`, hardware width on `COMP-5`).
     GnuPrettyWidth,
+    /// `GnuCOBOL` `pretty-display: no` / `-fnotrunc` (hardware width on all binary fields, raw zoned bytes).
+    GnuHardwareWidth,
 }
 
 /// Per-program `SPECIAL-NAMES` and dialect formatting configuration.
@@ -2617,6 +2638,8 @@ pub struct HirParagraph {
     pub name: SymbolId,
     /// `Paragraph` vs `SectionHeader`.
     pub kind: HirProcKind,
+    /// COBOL-85 section segment priority (`0..=99`; `0` when unsectioned or omitted).
+    pub segment_priority: u8,
     /// Inclusive final `ProcedureId` of the enclosing `SECTION` (or `id` when unsectioned).
     pub section_end: ProcedureId,
     /// Lowered statements.
@@ -2772,6 +2795,8 @@ pub struct HirProgram {
     pub formatting: HirProgramFormatting,
     /// Out-of-line `PERFORM` return discipline (`IsoStack` vs `OsVsContinuation`).
     pub perform_style: HirPerformStyle,
+    /// COBOL-85 `SEGMENT-LIMIT` (`1..=50`; defaults to `50`).
+    pub segment_limit: u8,
     /// Variably-located ODO offset mode (`FixedOffsets` vs `SlideOffsets`).
     pub odo_slide: HirOdoSlideMode,
     /// Program recursion mode (`NonRecursive` vs `Recursive`).
@@ -2790,6 +2815,8 @@ pub struct HirProgram {
     pub files: Vec<HirFileConnector>,
     /// Resolved Data Division items (indexed by local order).
     pub data_items: Vec<HirDataItem>,
+    /// Multi-occurrence table-format `VALUES` lists indexed by [`DataItemId`].
+    pub table_init_values: std::collections::BTreeMap<DataItemId, Vec<HirConstValue>>,
     /// Resolved level-`88` condition definitions.
     pub conditions_88: Vec<HirCondition88>,
     /// Resolved `RD` report handles.

@@ -1663,5 +1663,6 @@ fn stmt_primary_span(stmt: &HirStmt) -> SourceSpan {
         HirStmt::M18(s) => s.span(),
         HirStmt::M19(s) => s.span(),
         HirStmt::M20(s) => s.span(),
+        HirStmt::AltEntry(s) => s.span,
     }
 }

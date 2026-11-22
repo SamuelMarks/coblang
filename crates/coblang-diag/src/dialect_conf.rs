@@ -44,10 +44,12 @@ pub enum TruncationMode {
 /// Numeric `DISPLAY` formatting convention (`pretty-display`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DisplayFormatMode {
-    /// Strict ISO raw zoned/numeric formatting (`no`).
+    /// Strict ISO `PICTURE`-digit formatting (`Cobol85`..`Cobol2023`).
     IsoStandard,
-    /// `GnuCOBOL` human-friendly sign/decimal formatting (`yes`).
+    /// `GnuCOBOL` human-friendly sign/decimal formatting (`pretty-display: yes`).
     GnuPretty,
+    /// `GnuCOBOL` raw zoned & full hardware-digit binary formatting (`pretty-display: no` / `-fnotrunc`).
+    GnuHardware,
 }
 
 /// Zoned decimal embedded overpunch sign table (`-fsign=ascii` vs `-fsign=ebcdic`).
@@ -104,6 +106,15 @@ pub struct InitialBoundsChecks {
     pub odo: BoundCheckToggle,
     /// Reference-modification offset/length checking (`EC-BOUND-REF-MOD`).
     pub refmod: BoundCheckToggle,
+}
+
+/// Compile-time constant expression folding policy (`-fconstant-folding` / `-fno-constant-folding`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConstantFoldingMode {
+    /// Fold constant arithmetic and relational expressions at compile time (`yes`).
+    Enabled,
+    /// Disable compile-time arithmetic constant folding (`no`).
+    Disabled,
 }
 
 impl Default for InitialBoundsChecks {
@@ -395,6 +406,8 @@ pub struct DialectConfig {
     pub larger_redefines: FeatureDisposition,
     /// Relaxed syntax check mode.
     pub relaxed_syntax: RelaxedSyntaxMode,
+    /// Compile-time constant expression folding mode (`constant-folding`).
+    pub constant_folding: ConstantFoldingMode,
     /// Sticky linkage mode.
     pub sticky_linkage: StickyLinkageMode,
     /// Out-of-line `PERFORM` continuation style.
@@ -477,6 +490,7 @@ impl DialectConfig {
             indirect_redefines: RedefinesChainPolicy::DirectOnly,
             larger_redefines: FeatureDisposition::Error,
             relaxed_syntax: RelaxedSyntaxMode::Strict,
+            constant_folding: ConstantFoldingMode::Enabled,
             sticky_linkage: StickyLinkageMode::Disabled,
             perform_style: PerformReturnStyle::IsoStack,
             assign_clause: AssignClauseDefault::Dynamic,
@@ -731,7 +745,7 @@ impl DialectConfig {
             },
             "pretty-display" => match lower_val {
                 "yes" | "true" => self.pretty_display = DisplayFormatMode::GnuPretty,
-                "no" | "false" => self.pretty_display = DisplayFormatMode::IsoStandard,
+                "no" | "false" => self.pretty_display = DisplayFormatMode::GnuHardware,
                 _ => return Err(conf_err(source_path, line, key, raw_val)),
             },
             "sign-ebcdic" | "display-sign" => match lower_val {
@@ -780,6 +794,11 @@ impl DialectConfig {
                     .ok_or_else(|| conf_err(source_path, line, key, raw_val))?;
                 self.larger_redefines = disp;
             }
+            "constant-folding" => match lower_val {
+                "yes" | "true" => self.constant_folding = ConstantFoldingMode::Enabled,
+                "no" | "false" => self.constant_folding = ConstantFoldingMode::Disabled,
+                _ => return Err(conf_err(source_path, line, key, raw_val)),
+            },
             "relax-syntax-checks" => match lower_val {
                 "yes" | "true" => {
                     self.relaxed_syntax = RelaxedSyntaxMode::Relaxed;

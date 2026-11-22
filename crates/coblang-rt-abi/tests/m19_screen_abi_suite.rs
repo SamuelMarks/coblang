@@ -1,0 +1,1422 @@
+//! Comprehensive C-ABI integration and branch-coverage tests for `coblang_rt::screen_abi` (`M19`).
+
+use std::ffi::c_int;
+use std::ptr;
+use std::sync::{Mutex, MutexGuard};
+
+use coblang_common::{DigitCount, Result, ScaleFactor};
+use coblang_decimal::{OverpunchDialect, PackedSignPolicy};
+use coblang_hir::{BlankZeroSpec, HirDisplayStyle, HirType, JustifiedSpec, NumericSignSpec};
+use coblang_pic::MoveFieldDesc;
+use coblang_rt::screen_abi::{
+    CBL_GC_SET_SCR_SIZE, CBL_GC_WINDOW, CBL_GET_CSR_POS, LiveAnsiBackend,
+    coblang_rt_screen_begin_stmt, coblang_rt_screen_execute_accept,
+    coblang_rt_screen_execute_display, coblang_rt_screen_set_attr,
+    coblang_rt_screen_stage_display_item, coblang_rt_screen_stage_edit_item, fd_is_tty,
+    push_test_screen_keys, push_test_stdin_bytes, reset_screen_runtime_state, set_test_stdio_fds,
+};
+use coblang_rt_core::desc_codec::{RuntimeFieldSpec, encode_field_spec};
+use coblang_screen::{
+    CellStyle, CursorPosition, CursorVisibility, KeyEvent, ScreenAttrFlags, ScreenColor,
+    ScreenDimensions, ScreenRow, TerminalBackend,
+};
+
+#[expect(
+    unsafe_code,
+    reason = "POSIX `pipe`/`write`/`close`/`posix_openpt` declarations for pipe & PTY fd tests."
+)]
+unsafe extern "C" {
+    /// Creates an anonymous POSIX pipe `[read_fd, write_fd]`.
+    fn pipe(fds: *mut c_int) -> c_int;
+    /// Writes `count` bytes from `buf` to `fd`.
+    fn write(fd: c_int, buf: *const core::ffi::c_void, count: usize) -> isize;
+    /// Closes file descriptor `fd`.
+    fn close(fd: c_int) -> c_int;
+    /// Opens a pseudo-terminal master device (`O_RDWR | O_NOCTTY`).
+    fn posix_openpt(flags: c_int) -> c_int;
+}
+
+/// Serializes tests that mutate process-global `SCREEN_STATE`.
+static M19_LOCK: Mutex<()> = Mutex::new(());
+
+/// Acquires [`M19_LOCK`], recovering cleanly if poisoned.
+fn lock_m19() -> MutexGuard<'static, ()> {
+    M19_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Builds an alphanumeric `PIC X(n)` [`RuntimeFieldSpec`].
+///
+/// # Arguments
+///
+/// * `len` - Byte length `n`.
+fn alpha_spec(len: u32) -> Vec<u8> {
+    encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc {
+            ty: HirType::Alphanumeric {
+                byte_len: len,
+                justified: JustifiedSpec::Left,
+            },
+            overpunch: OverpunchDialect::AsciiGnu,
+            decimal_char: b'.',
+            currency_symbol: '$',
+            display_style: HirDisplayStyle::GnuPrettyWidth,
+        },
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    })
+}
+
+/// Builds a signed zoned decimal `PIC S9(3)V9` [`RuntimeFieldSpec`].
+fn signed_num_spec() -> Result<Vec<u8>> {
+    Ok(encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc {
+            ty: HirType::ZonedDecimal {
+                digits: DigitCount::try_new(4)?,
+                scale: ScaleFactor::try_new(1)?,
+                sign: NumericSignSpec::EmbeddedTrailing,
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            overpunch: OverpunchDialect::AsciiGnu,
+            decimal_char: b'.',
+            currency_symbol: '$',
+            display_style: HirDisplayStyle::GnuPrettyWidth,
+        },
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    }))
+}
+
+/// Feeds `seq` into `stdin_lookahead` and executes a single 0-editor `ACCEPT`.
+///
+/// # Arguments
+///
+/// * `seq` - Raw byte sequence to decode.
+#[expect(unsafe_code, reason = "Invokes `coblang_rt_screen_execute_accept`.")]
+fn run_omitted_with_bytes(seq: &[u8]) -> i32 {
+    push_test_stdin_bytes(seq.iter().copied());
+    coblang_rt_screen_begin_stmt();
+    // SAFETY: Null optional pointers.
+    unsafe {
+        coblang_rt_screen_execute_accept(
+            0,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+        )
+    }
+}
+
+/// Exercises all [`TerminalBackend`] methods on [`LiveAnsiBackend`] and [`fd_is_tty`].
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Opens and closes POSIX PTY descriptor for `fd_is_tty`."
+)]
+fn m19_live_ansi_backend_and_fd_is_tty() -> Result<()> {
+    let mut cap = Vec::new();
+    let mut b = LiveAnsiBackend {
+        dims: ScreenDimensions::STANDARD_24X80,
+        cursor: CursorPosition::HOME,
+        visibility: CursorVisibility::Normal,
+        capture: &mut cap,
+        write_stdout: false,
+    };
+    assert_eq!(b.dimensions(), ScreenDimensions::STANDARD_24X80);
+    assert_eq!(b.cursor(), CursorPosition::HOME);
+    assert_eq!(b.cursor_visibility(), CursorVisibility::Normal);
+    b.set_cursor(CursorPosition::HOME)?;
+    b.set_cursor_visibility(CursorVisibility::Hidden)?;
+    b.set_cursor_visibility(CursorVisibility::Normal)?;
+    b.set_cursor_visibility(CursorVisibility::High)?;
+    let full_style = CellStyle {
+        fg: Some(ScreenColor::Red),
+        bg: Some(ScreenColor::Blue),
+        attrs: ScreenAttrFlags::VISUAL_STYLE_MASK,
+    };
+    let low_style = CellStyle {
+        fg: None,
+        bg: None,
+        attrs: ScreenAttrFlags::LOWLIGHT,
+    };
+    b.clear_screen(full_style)?;
+    b.clear_line(ScreenRow::ONE, low_style)?;
+    b.erase_to_end_of_line(CursorPosition::HOME, low_style)?;
+    b.erase_to_end_of_screen(CursorPosition::HOME, full_style)?;
+    b.ring_bell()?;
+    let _ = b.write_span(CursorPosition::HOME, "A\x01B", full_style)?;
+    b.flush()?;
+    assert_eq!(b.read_key()?, KeyEvent::Eof);
+
+    b.write_stdout = true;
+    b.ring_bell()?;
+    b.flush()?;
+
+    assert!(!fd_is_tty(-1));
+    // SAFETY: `posix_openpt(O_RDWR | O_NOCTTY = 0x20002)` opens a PTY fd on Darwin/Unix.
+    unsafe {
+        let pty_fd = posix_openpt(0x0002 | 0x20000);
+        if pty_fd >= 0 {
+            let _ = fd_is_tty(pty_fd);
+            let _ = close(pty_fd);
+        }
+    }
+    Ok(())
+}
+
+/// Exercises `DISPLAY` staging, `SET ATTRIBUTE`, coordinates, `AT` 4/6-digit, `EC-SCREEN-*` overflows,
+/// scroll up/down, `BLANK`/`ERASE`/`BELL`, `LOW-VALUES`, `BLANK WHEN ZERO`, and `SECURE`.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Invokes M19 C-ABI display staging and execution entrypoints."
+)]
+fn m19_display_geometry_styles_and_exceptions() {
+    let _g = lock_m19();
+    reset_screen_runtime_state();
+    let mut crt4 = [0_u8; 4];
+
+    coblang_rt_screen_begin_stmt();
+    coblang_rt_screen_set_attr(
+        5,
+        ScreenAttrFlags::BLINK.bits(),
+        ScreenAttrFlags::BELL.bits(),
+    );
+    coblang_rt_screen_set_attr(
+        5,
+        ScreenAttrFlags::BELL.bits(),
+        ScreenAttrFlags::BLINK.bits(),
+    );
+
+    let all_directives = ScreenAttrFlags::GROUP_ENTRY_DIRECTIVES.bits();
+    let bwz = ScreenAttrFlags::BLANK_WHEN_ZERO.bits();
+    // SAFETY: Valid static/stack pointers.
+    unsafe {
+        coblang_rt_screen_stage_display_item(
+            5,
+            -1,
+            0,
+            1,
+            0,
+            1,
+            0,
+            all_directives,
+            9,
+            2,
+            2,
+            0,
+            0,
+            ptr::null(),
+            0,
+        );
+        coblang_rt_screen_stage_display_item(
+            -1,
+            -1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            -1,
+            -1,
+            -1,
+            5,
+            1,
+            b"*-".as_ptr(),
+            2,
+        );
+        coblang_rt_screen_stage_display_item(
+            -1,
+            -1,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            -1,
+            -1,
+            0,
+            0,
+            0,
+            [0_u8; 2].as_ptr(),
+            2,
+        );
+        coblang_rt_screen_stage_display_item(
+            -1,
+            -1,
+            0,
+            2,
+            1,
+            2,
+            2,
+            bwz,
+            1,
+            0,
+            0,
+            2,
+            0,
+            b"00".as_ptr(),
+            2,
+        );
+        let _ = coblang_rt_screen_execute_display(
+            ptr::null_mut(),
+            0,
+            crt4.as_mut_ptr(),
+            4,
+            ptr::null_mut(),
+        );
+    }
+}
+
+/// Exercises `stage_edit_item` during `DISPLAY`, compact `AT` 4/6-digit coordinates, and out-of-bounds exception status.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Invokes M19 C-ABI display staging and execution entrypoints."
+)]
+fn m19_display_edit_items_compact_at_and_exceptions() {
+    let _g = lock_m19();
+    reset_screen_runtime_state();
+    let spec4 = alpha_spec(4);
+    let mut dst4 = *b"ABCD";
+    let mut crt4 = [0_u8; 4];
+
+    coblang_rt_screen_begin_stmt();
+    // SAFETY: Valid static/stack pointers.
+    unsafe {
+        coblang_rt_screen_stage_display_item(
+            -1,
+            -1,
+            0,
+            0,
+            0,
+            2,
+            2,
+            ScreenAttrFlags::BLANK_WHEN_ZERO.bits(),
+            -1,
+            -1,
+            0,
+            3,
+            0,
+            b"1\x012".as_ptr(),
+            3,
+        );
+        coblang_rt_screen_stage_edit_item(
+            -1,
+            -1,
+            0,
+            3,
+            1,
+            3,
+            1,
+            0,
+            0,
+            -1,
+            -1,
+            -1,
+            4,
+            1,
+            dst4.as_ptr(),
+            4,
+            dst4.as_mut_ptr(),
+            4,
+            spec4.as_ptr(),
+            spec4.len(),
+        );
+        coblang_rt_screen_stage_edit_item(
+            -1,
+            -1,
+            0,
+            1,
+            3,
+            1,
+            4,
+            ScreenAttrFlags::SECURE.bits(),
+            1,
+            -1,
+            -1,
+            -1,
+            4,
+            0,
+            ptr::null(),
+            0,
+            dst4.as_mut_ptr(),
+            4,
+            ptr::null(),
+            0,
+        );
+        let _ = coblang_rt_screen_execute_display(
+            ptr::null_mut(),
+            0,
+            crt4.as_mut_ptr(),
+            4,
+            ptr::null_mut(),
+        );
+    }
+}
+
+/// Exercises compact `AT` 4/6-digit coordinates and out-of-bounds `EC-SCREEN-*` status on `DISPLAY`.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Invokes M19 C-ABI compact `AT` and exception display entrypoints."
+)]
+fn m19_display_compact_at_and_exceptions() {
+    let _g = lock_m19();
+    reset_screen_runtime_state();
+    let mut crt3 = [0_u8; 3];
+    let mut crt4 = [0_u8; 4];
+    let mut cob_crt = [0_u8; 4];
+
+    coblang_rt_screen_begin_stmt();
+    // SAFETY: Valid static/stack pointers.
+    unsafe {
+        for &(at_v, at_d) in &[
+            (205_i64, 4_u32),
+            (0, 4),
+            (9999, 4),
+            (10_000, 4),
+            (3_006, 6),
+            (0, 6),
+            (99_099, 6),
+            (1_000_000, 6),
+        ] {
+            coblang_rt_screen_stage_display_item(
+                -1,
+                at_v,
+                at_d,
+                0,
+                0,
+                0,
+                0,
+                0,
+                -1,
+                -1,
+                0,
+                1,
+                0,
+                b"X".as_ptr(),
+                1,
+            );
+        }
+        coblang_rt_screen_stage_display_item(
+            -1,
+            -1,
+            0,
+            1,
+            99,
+            1,
+            999,
+            0,
+            -1,
+            -1,
+            0,
+            0,
+            2,
+            b"A".as_ptr(),
+            1,
+        );
+        assert_eq!(
+            coblang_rt_screen_execute_display(
+                ptr::null_mut(),
+                0,
+                crt3.as_mut_ptr(),
+                3,
+                cob_crt.as_mut_ptr(),
+            ),
+            1
+        );
+        coblang_rt_screen_begin_stmt();
+        coblang_rt_screen_stage_display_item(
+            99,
+            -1,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            -1,
+            -1,
+            0,
+            2,
+            0,
+            b"OK".as_ptr(),
+            2,
+        );
+        assert_eq!(
+            coblang_rt_screen_execute_display(
+                ptr::null_mut(),
+                0,
+                crt4.as_mut_ptr(),
+                4,
+                ptr::null_mut(),
+            ),
+            0
+        );
+    }
+}
+
+/// Exercises `poll_stdin_byte`, `read_live_key_event`, `decode_live_escape`, and `decode_live_csi`
+/// over POSIX pipes and raw lookahead byte sequences.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Creates POSIX pipes and invokes M19 `ACCEPT` C-ABI entrypoint."
+)]
+fn m19_live_stdin_pipe_and_vt100_escape_decoder() {
+    let _g = lock_m19();
+    reset_screen_runtime_state();
+    let mut fds = [0_i32; 2];
+    // SAFETY: `fds` is a 2-element `c_int` array.
+    unsafe {
+        assert_eq!(pipe(fds.as_mut_ptr()), 0);
+    }
+    let [rfd, wfd] = fds;
+    set_test_stdio_fds(rfd, -1);
+
+    let run_omitted = |timeout_ms: i64| -> i32 {
+        coblang_rt_screen_begin_stmt();
+        // SAFETY: Null optional register pointers.
+        unsafe {
+            coblang_rt_screen_execute_accept(
+                timeout_ms,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+            )
+        }
+    };
+
+    assert_eq!(run_omitted(1), 1);
+    for seq in [&b"\x1b"[..], b"\x1bO", b"\x1b[", b"\x1b[[", b"\x1b[1"] {
+        push_test_stdin_bytes(seq.iter().copied());
+        assert_eq!(run_omitted(0), 1);
+    }
+    // SAFETY: Valid pipe write fd.
+    unsafe {
+        let _ = write(wfd, b"\x0d".as_ptr().cast(), 1);
+    }
+    assert_eq!(run_omitted(50), 0);
+    // SAFETY: Valid pipe write/read fds.
+    unsafe {
+        let _ = close(wfd);
+    }
+    assert_eq!(run_omitted(50), 1);
+    // SAFETY: Valid pipe read fd.
+    unsafe {
+        let _ = close(rfd);
+    }
+    set_test_stdio_fds(-1, -1);
+
+    let spec = alpha_spec(4);
+    let mut dst = *b"    ";
+    coblang_rt_screen_begin_stmt();
+    // SAFETY: Stack pointers.
+    unsafe {
+        coblang_rt_screen_stage_edit_item(
+            -1,
+            -1,
+            0,
+            1,
+            1,
+            1,
+            1,
+            0,
+            0,
+            -1,
+            -1,
+            -1,
+            4,
+            0,
+            ptr::null(),
+            0,
+            dst.as_mut_ptr(),
+            4,
+            spec.as_ptr(),
+            spec.len(),
+        );
+    }
+    push_test_stdin_bytes(b"\x01A\x08\x7f\x0d\x0a".iter().copied());
+    // SAFETY: Null optional pointers.
+    unsafe {
+        assert_eq!(
+            coblang_rt_screen_execute_accept(
+                0,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+            ),
+            0
+        );
+    }
+
+    let _ = run_omitted_with_bytes(b"\x0dA");
+    let _ = run_omitted_with_bytes(b"");
+}
+
+/// Exercises VT100 `SS3`, `Alt+key`, and `CSI` escape sequence decoding in `screen_abi`.
+#[test]
+fn m19_vt100_escape_and_csi_sequences() {
+    let _g = lock_m19();
+    reset_screen_runtime_state();
+    set_test_stdio_fds(-1, -1);
+
+    for seq in [
+        &b"A"[..],
+        b"\x01",
+        b"\x08",
+        b"\x7f",
+        b"\x0a",
+        b"\x09",
+        b"\x04",
+        b"\x1bOP",
+        b"\x1bOH",
+        b"\x1bOF",
+        b"\x1bOA",
+        b"\x1bOB",
+        b"\x1bOC",
+        b"\x1bOD",
+        b"\x1bOx",
+        b"\x1bb",
+        b"\x1bf",
+        b"\x1bd",
+        b"\x1b?",
+        b"\x1b[A",
+        b"\x1b[B",
+        b"\x1b[C",
+        b"\x1b[D",
+        b"\x1b[H",
+        b"\x1b[F",
+        b"\x1b[Z",
+        b"\x1b[[A",
+        b"\x1b[[Z",
+        b"\x1b[12;3C",
+        b"\x1b[1;5C",
+        b"\x1b[1;12~",
+        b"\x1b[1;3D",
+        b"\x1b[1;5D",
+        b"\x1b[1~",
+        b"\x1b[2~",
+        b"\x1b[3;3~",
+        b"\x1b[3~",
+        b"\x1b[4~",
+        b"\x1b[5~",
+        b"\x1b[6~",
+        b"\x1b[10~",
+        b"\x1b[11~",
+        b"\x1b[16~",
+        b"\x1b[17~",
+        b"\x1b[22~",
+        b"\x1b[23~",
+        b"\x1b[25~",
+        b"\x1b[99~",
+        b"\x1b[1X",
+        b"\x1b[?",
+    ] {
+        let _ = run_omitted_with_bytes(seq);
+    }
+}
+
+/// Stages background display items for `m19_multi_field_editor_constraints_and_commits`.
+#[expect(unsafe_code, reason = "Stages M19 C-ABI background display items.")]
+fn stage_multi_field_bg() {
+    // SAFETY: Valid static slices.
+    unsafe {
+        coblang_rt_screen_stage_display_item(
+            -1,
+            -1,
+            0,
+            1,
+            1,
+            1,
+            1,
+            ScreenAttrFlags::BELL.bits(),
+            -1,
+            -1,
+            0,
+            0,
+            0,
+            ptr::null(),
+            0,
+        );
+        coblang_rt_screen_stage_display_item(
+            -1,
+            -1,
+            0,
+            1,
+            1,
+            1,
+            2,
+            0,
+            -1,
+            -1,
+            0,
+            2,
+            0,
+            b"PR".as_ptr(),
+            2,
+        );
+        coblang_rt_screen_stage_display_item(
+            -1,
+            -1,
+            0,
+            1,
+            1,
+            1,
+            5,
+            0,
+            -1,
+            -1,
+            0,
+            2,
+            2,
+            [0_u8; 2].as_ptr(),
+            2,
+        );
+    }
+}
+
+/// Stages background display items and two constrained editable fields for multi-field `ACCEPT`.
+///
+/// # Arguments
+///
+/// * `f1` - First editable field buffer.
+/// * `a4` - Serialized spec for `f1`.
+/// * `f2` - Second editable field buffer.
+/// * `n4` - Serialized spec for `f2`.
+#[expect(unsafe_code, reason = "Stages M19 C-ABI edit items.")]
+fn stage_multi_field_form(f1: &mut [u8; 4], a4: &[u8], f2: &mut [u8; 4], n4: &[u8]) {
+    stage_multi_field_bg();
+    let f1_flags = ScreenAttrFlags::FULL.bits()
+        | ScreenAttrFlags::ZERO_FILL.bits()
+        | ScreenAttrFlags::PROMPT.bits();
+    let f2_flags = ScreenAttrFlags::REQUIRED.bits()
+        | ScreenAttrFlags::AUTO.bits()
+        | ScreenAttrFlags::SECURE.bits();
+    // SAFETY: Valid stack buffers.
+    unsafe {
+        coblang_rt_screen_stage_edit_item(
+            -1,
+            -1,
+            0,
+            1,
+            1,
+            1,
+            10,
+            f1_flags,
+            0,
+            -1,
+            -1,
+            -1,
+            4,
+            1,
+            f1.as_ptr(),
+            4,
+            f1.as_mut_ptr(),
+            4,
+            a4.as_ptr(),
+            a4.len(),
+        );
+        coblang_rt_screen_stage_edit_item(
+            -1,
+            -1,
+            0,
+            1,
+            2,
+            1,
+            1,
+            f2_flags,
+            0,
+            -1,
+            -1,
+            i32::from(b'.'),
+            4,
+            0,
+            ptr::null(),
+            0,
+            f2.as_mut_ptr(),
+            4,
+            n4.as_ptr(),
+            n4.len(),
+        );
+    }
+}
+
+/// Exercises multi-field interactive editing (`Insert`, `Home`/`End`, `AltLeft`/`AltRight`, `Backspace`/`Delete`/`AltDelete`,
+/// `Tab`/`BackTab`, `REQUIRED`, `FULL`, `AUTO`, `ZERO-FILL`, `PROMPT`, `SECURE`, numeric commits, and `CURSOR` registers).
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Tests M19 C-ABI multi-field `ACCEPT` entrypoints."
+)]
+fn m19_multi_field_editor_constraints_and_commits() -> Result<()> {
+    let _g = lock_m19();
+    reset_screen_runtime_state();
+    let a4 = alpha_spec(4);
+    let n4 = signed_num_spec()?;
+    let mut f1 = *b" A\x01 ";
+    let mut f2 = *b"0000";
+    let mut cur6 = *b"002002";
+    let mut crt4 = [0_u8; 4];
+    let mut cob_crt = [0_u8; 4];
+    let mut out_fc = 0_i64;
+
+    coblang_rt_screen_begin_stmt();
+    stage_multi_field_form(&mut f1, &a4, &mut f2, &n4);
+
+    push_test_screen_keys([
+        KeyEvent::BackTab,
+        KeyEvent::Home,
+        KeyEvent::Home,
+        KeyEvent::End,
+        KeyEvent::End,
+        KeyEvent::AltLeft,
+        KeyEvent::AltRight,
+        KeyEvent::Enter,
+        KeyEvent::AltDelete,
+        KeyEvent::Insert,
+        KeyEvent::Char('W'),
+        KeyEvent::Char('X'),
+        KeyEvent::Char('Y'),
+        KeyEvent::Char('Z'),
+        KeyEvent::Home,
+        KeyEvent::Char('!'),
+        KeyEvent::Insert,
+        KeyEvent::End,
+        KeyEvent::Right,
+        KeyEvent::Left,
+        KeyEvent::Tab,
+        KeyEvent::Char('A'),
+        KeyEvent::Char('0'),
+        KeyEvent::Char('0'),
+        KeyEvent::Char('0'),
+        KeyEvent::Char('0'),
+        KeyEvent::Home,
+        KeyEvent::Char('-'),
+        KeyEvent::Char('1'),
+        KeyEvent::Char('.'),
+        KeyEvent::Char('2'),
+    ]);
+    // SAFETY: Stack pointers.
+    unsafe {
+        assert_eq!(
+            coblang_rt_screen_execute_accept(
+                0,
+                0,
+                &raw mut out_fc,
+                cur6.as_mut_ptr(),
+                6,
+                crt4.as_mut_ptr(),
+                4,
+                cob_crt.as_mut_ptr(),
+            ),
+            0
+        );
+    }
+    assert_eq!(&f1, b"WXYZ");
+    assert!(out_fc >= 1);
+    Ok(())
+}
+
+/// Stages three editable fields for `m19_focus_termination_and_cbl_window_subroutines`.
+///
+/// # Arguments
+///
+/// * `d1` - First field buffer.
+/// * `a2` - Spec for `d1`.
+/// * `d2` - Second field buffer.
+/// * `n4` - Spec for `d2`.
+#[expect(unsafe_code, reason = "Stages M19 C-ABI edit items.")]
+fn stage_three_focus_fields(d1: &mut [u8; 2], a2: &[u8], d2: &mut [u8; 4], n4: &[u8]) {
+    let auto_req = ScreenAttrFlags::AUTO.bits() | ScreenAttrFlags::REQUIRED.bits();
+    // SAFETY: Stack pointers.
+    unsafe {
+        coblang_rt_screen_stage_edit_item(
+            -1,
+            -1,
+            0,
+            1,
+            1,
+            1,
+            1,
+            auto_req,
+            0,
+            -1,
+            -1,
+            -1,
+            2,
+            1,
+            d1.as_ptr(),
+            2,
+            d1.as_mut_ptr(),
+            2,
+            a2.as_ptr(),
+            a2.len(),
+        );
+        coblang_rt_screen_stage_edit_item(
+            -1,
+            -1,
+            0,
+            1,
+            2,
+            1,
+            1,
+            0,
+            0,
+            -1,
+            -1,
+            -1,
+            4,
+            0,
+            ptr::null(),
+            0,
+            d2.as_mut_ptr(),
+            4,
+            n4.as_ptr(),
+            n4.len(),
+        );
+        coblang_rt_screen_stage_edit_item(
+            -1,
+            -1,
+            0,
+            1,
+            3,
+            1,
+            1,
+            ScreenAttrFlags::ZERO_FILL.bits(),
+            0,
+            -1,
+            -1,
+            -1,
+            2,
+            0,
+            ptr::null(),
+            0,
+            ptr::null_mut(),
+            0,
+            ptr::null(),
+            0,
+        );
+    }
+}
+
+/// Exercises `ACCEPT` focus/termination paths (`initial_field_cursor`, `AUTO` advance, blank `REQUIRED`, duplicate `.`, `Function`/`Eof`).
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Tests M19 C-ABI focus/termination and `CBL_*` subroutines."
+)]
+fn m19_focus_termination_and_cbl_window_subroutines() -> Result<()> {
+    let _g = lock_m19();
+    reset_screen_runtime_state();
+    let a2 = alpha_spec(2);
+    let n4 = signed_num_spec()?;
+    let mut d1 = *b"AB";
+    let mut d2 = *b"0000";
+    let mut cur4 = *b"0101";
+
+    coblang_rt_screen_begin_stmt();
+    stage_three_focus_fields(&mut d1, &a2, &mut d2, &n4);
+    push_test_screen_keys([
+        KeyEvent::Backspace,
+        KeyEvent::Delete,
+        KeyEvent::Up,
+        KeyEvent::Char('X'),
+        KeyEvent::Char('Y'),
+        KeyEvent::Char('.'),
+        KeyEvent::Char('.'),
+        KeyEvent::Char('-'),
+        KeyEvent::Function(1),
+    ]);
+    // SAFETY: Stack pointers.
+    unsafe {
+        assert_eq!(
+            coblang_rt_screen_execute_accept(
+                0,
+                2,
+                ptr::null_mut(),
+                cur4.as_mut_ptr(),
+                4,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+            ),
+            1
+        );
+    }
+    Ok(())
+}
+
+/// Exercises 4-digit `CURSOR` decoding and `CBL_GC_SET_SCR_SIZE` / `CBL_GET_CSR_POS` / `CBL_GC_WINDOW`.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Tests M19 C-ABI `CURSOR` and `CBL_*` subroutines."
+)]
+fn m19_cbl_window_and_cursor_subroutines() {
+    let _g = lock_m19();
+    reset_screen_runtime_state();
+    let a2 = alpha_spec(2);
+    let mut d1 = *b"AB";
+    let mut cur4: [u8; 4];
+
+    for (c_bytes, key) in [
+        (*b"0101", KeyEvent::Tab),
+        (*b"2020", KeyEvent::Eof),
+        (*b"XXXX", KeyEvent::Up),
+    ] {
+        cur4 = c_bytes;
+        coblang_rt_screen_begin_stmt();
+        // SAFETY: Stack pointers.
+        unsafe {
+            coblang_rt_screen_stage_edit_item(
+                -1,
+                -1,
+                0,
+                1,
+                1,
+                1,
+                1,
+                ScreenAttrFlags::ZERO_FILL.bits(),
+                0,
+                -1,
+                -1,
+                -1,
+                2,
+                0,
+                ptr::null(),
+                0,
+                d1.as_mut_ptr(),
+                2,
+                a2.as_ptr(),
+                a2.len(),
+            );
+            push_test_screen_keys([key]);
+            let _ = coblang_rt_screen_execute_accept(
+                0,
+                0,
+                ptr::null_mut(),
+                cur4.as_mut_ptr(),
+                4,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+            );
+        }
+    }
+
+    assert_eq!(CBL_GC_SET_SCR_SIZE(-5, 80), 0);
+    assert_eq!(CBL_GC_SET_SCR_SIZE(25, 80), 0);
+    let mut csr = [0_u8; 2];
+    // SAFETY: Null & valid 2-byte/16-byte/360-byte buffers.
+    unsafe {
+        assert_eq!(CBL_GET_CSR_POS(ptr::null_mut()), -1);
+        assert_eq!(CBL_GET_CSR_POS(csr.as_mut_ptr()), 0);
+        assert_eq!(CBL_GC_WINDOW(ptr::null(), csr.as_mut_ptr()), -1);
+        assert_eq!(CBL_GC_WINDOW(b"01".as_ptr(), ptr::null_mut()), -1);
+
+        let mut parms = [0_u8; 16];
+        for (slot, v) in parms
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip([0_i16, 2, 3, 10, 20, 7, 0, 0])
+        {
+            *slot = v.to_ne_bytes();
+        }
+        assert_eq!(CBL_GC_WINDOW(b"01".as_ptr(), parms.as_mut_ptr()), 0);
+        assert_eq!(CBL_GC_WINDOW(b"01".as_ptr(), parms.as_mut_ptr()), 0);
+        let mut list = [0_u8; 360];
+        assert_eq!(CBL_GC_WINDOW(b"08".as_ptr(), list.as_mut_ptr()), 0);
+        for m in [b"03", b"04", b"05", b"06", b"07", b"02", b"99", b"\xff\xff"] {
+            let _ = CBL_GC_WINDOW(m.as_ptr(), parms.as_mut_ptr());
+        }
+        for m in [b"02", b"03", b"04", b"05", b"06", b"07"] {
+            assert_eq!(CBL_GC_WINDOW(m.as_ptr(), parms.as_mut_ptr()), 1);
+        }
+    }
+}
+
+/// Covers all 8 COBOL color codes and `(stdout_fd, stdin_fd)` TTY branches.
+#[test]
+#[expect(unsafe_code, reason = "Tests M19 C-ABI color/TTY branches.")]
+fn m19_color_codes_and_tty_fd_branches() {
+    let _g = lock_m19();
+    reset_screen_runtime_state();
+
+    // SAFETY: Valid pointers and PTY descriptor.
+    unsafe {
+        let pty_fd = posix_openpt(0x0002 | 0x20000);
+        for &(in_fd, out_fd) in &[(-1, -1), (pty_fd, -1), (-1, pty_fd)] {
+            set_test_stdio_fds(in_fd, out_fd);
+            coblang_rt_screen_begin_stmt();
+            for col_c in 0..8_i32 {
+                coblang_rt_screen_stage_display_item(
+                    -1,
+                    -1,
+                    0,
+                    1,
+                    1,
+                    1,
+                    1,
+                    0,
+                    col_c,
+                    7 - col_c,
+                    0,
+                    2,
+                    1,
+                    b"X".as_ptr(),
+                    0,
+                );
+            }
+            let _ = coblang_rt_screen_execute_display(
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+            );
+            push_test_screen_keys([KeyEvent::Enter]);
+            coblang_rt_screen_begin_stmt();
+            let _ = coblang_rt_screen_execute_accept(
+                0,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+            );
+        }
+        if pty_fd >= 0 {
+            let _ = close(pty_fd);
+        }
+        set_test_stdio_fds(0, 1);
+    }
+}
+
+/// Covers zero-length slice pointers, `dst_len == 0` / empty `dst_spec` commits, trailing `-` numeric commit, and word jumps.
+#[test]
+#[expect(unsafe_code, reason = "Tests M19 C-ABI pointer and word-jump edges.")]
+fn m19_zero_len_pointer_and_word_jump_edges() -> Result<()> {
+    let _g = lock_m19();
+    reset_screen_runtime_state();
+    set_test_stdio_fds(-1, -1);
+    let n4 = signed_num_spec()?;
+    let a6 = alpha_spec(6);
+    let mut dst_n = *b"0000";
+    let mut dst_a = *b"AB  CD";
+
+    // SAFETY: Stack pointers.
+    unsafe {
+        coblang_rt_screen_begin_stmt();
+        coblang_rt_screen_stage_edit_item(
+            -1,
+            -1,
+            0,
+            1,
+            1,
+            1,
+            1,
+            0,
+            0,
+            -1,
+            -1,
+            -1,
+            6,
+            1,
+            dst_a.as_ptr(),
+            6,
+            dst_a.as_mut_ptr(),
+            0,
+            a6.as_ptr(),
+            a6.len(),
+        );
+        coblang_rt_screen_stage_edit_item(
+            -1,
+            -1,
+            0,
+            1,
+            2,
+            1,
+            1,
+            0,
+            0,
+            -1,
+            -1,
+            -1,
+            2,
+            0,
+            b"X".as_ptr(),
+            0,
+            dst_a.as_mut_ptr(),
+            2,
+            b"X".as_ptr(),
+            0,
+        );
+        coblang_rt_screen_stage_edit_item(
+            -1,
+            -1,
+            0,
+            1,
+            3,
+            1,
+            1,
+            0,
+            0,
+            -1,
+            -1,
+            -1,
+            4,
+            0,
+            ptr::null(),
+            0,
+            dst_n.as_mut_ptr(),
+            4,
+            n4.as_ptr(),
+            n4.len(),
+        );
+        push_test_screen_keys([
+            KeyEvent::AltRight,
+            KeyEvent::Left,
+            KeyEvent::AltLeft,
+            KeyEvent::Down,
+            KeyEvent::Down,
+            KeyEvent::Char('1'),
+            KeyEvent::Char('2'),
+            KeyEvent::Char('-'),
+            KeyEvent::PageUp,
+        ]);
+        let _ = coblang_rt_screen_execute_accept(
+            0,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+        );
+    }
+    set_test_stdio_fds(0, 1);
+    Ok(())
+}
+
+/// Covers `FULL` blank & numeric commits, `Home`/`Left`/`Right`/`Backspace`/`AltLeft`/`AltRight` boundaries, and blank `initial_field_cursor`.
+#[test]
+#[expect(unsafe_code, reason = "Tests M19 C-ABI `FULL` and boundary keys.")]
+fn m19_full_field_and_nav_boundary_edges() -> Result<()> {
+    let _g = lock_m19();
+    reset_screen_runtime_state();
+    set_test_stdio_fds(-1, -1);
+    let a4 = alpha_spec(4);
+    let n4 = signed_num_spec()?;
+    let mut dst_a = *b"    ";
+    let mut dst_n = *b"0000";
+    let mut bad2 = *b"00";
+
+    coblang_rt_screen_begin_stmt();
+    // SAFETY: Stack pointers.
+    unsafe {
+        coblang_rt_screen_stage_edit_item(
+            -1,
+            -1,
+            0,
+            1,
+            1,
+            1,
+            5,
+            ScreenAttrFlags::FULL.bits(),
+            0,
+            -1,
+            -1,
+            -1,
+            4,
+            0,
+            ptr::null(),
+            0,
+            dst_a.as_mut_ptr(),
+            4,
+            a4.as_ptr(),
+            a4.len(),
+        );
+        coblang_rt_screen_stage_edit_item(
+            -1,
+            -1,
+            0,
+            1,
+            2,
+            1,
+            1,
+            ScreenAttrFlags::FULL.bits(),
+            0,
+            -1,
+            -1,
+            -1,
+            4,
+            0,
+            ptr::null(),
+            0,
+            dst_n.as_mut_ptr(),
+            4,
+            n4.as_ptr(),
+            n4.len(),
+        );
+        push_test_screen_keys([
+            KeyEvent::Home,
+            KeyEvent::Left,
+            KeyEvent::Backspace,
+            KeyEvent::Right,
+            KeyEvent::AltLeft,
+            KeyEvent::Char('A'),
+            KeyEvent::Home,
+            KeyEvent::AltRight,
+            KeyEvent::Home,
+            KeyEvent::Char('A'),
+            KeyEvent::Char('B'),
+            KeyEvent::Char('C'),
+            KeyEvent::Char('D'),
+            KeyEvent::Home,
+            KeyEvent::AltRight,
+            KeyEvent::Home,
+            KeyEvent::AltDelete,
+            KeyEvent::Tab,
+            KeyEvent::Char('3'),
+            KeyEvent::Char('4'),
+            KeyEvent::End,
+            KeyEvent::Right,
+            KeyEvent::Enter,
+        ]);
+        assert_eq!(
+            coblang_rt_screen_execute_accept(
+                0,
+                1,
+                ptr::null_mut(),
+                bad2.as_mut_ptr(),
+                2,
+                bad2.as_mut_ptr(),
+                2,
+                ptr::null_mut(),
+            ),
+            0
+        );
+    }
+    set_test_stdio_fds(0, 1);
+    Ok(())
+}
+
+/// Covers same-row out-of-bounds `CURSOR` (`"0102"` & `"0109"`), `cursor_reg_len == 2`, and `Escape`.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Tests M19 C-ABI `CURSOR` register bounds and `Escape`."
+)]
+fn m19_same_row_cursor_bounds_and_escape() {
+    let _g = lock_m19();
+    reset_screen_runtime_state();
+    set_test_stdio_fds(-1, -1);
+    let a4 = alpha_spec(4);
+    let mut dst_a = *b"    ";
+    let mut bad2 = *b"00";
+    let mut cur4: [u8; 4];
+
+    coblang_rt_screen_begin_stmt();
+    // SAFETY: Stack pointers.
+    unsafe {
+        coblang_rt_screen_stage_edit_item(
+            -1,
+            -1,
+            0,
+            1,
+            1,
+            1,
+            5,
+            0,
+            0,
+            -1,
+            -1,
+            -1,
+            4,
+            0,
+            ptr::null(),
+            0,
+            dst_a.as_mut_ptr(),
+            4,
+            a4.as_ptr(),
+            a4.len(),
+        );
+        push_test_screen_keys([KeyEvent::Escape]);
+        assert_eq!(
+            coblang_rt_screen_execute_accept(
+                0,
+                0,
+                ptr::null_mut(),
+                bad2.as_mut_ptr(),
+                2,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+            ),
+            1
+        );
+    }
+    for c_str in [*b"0102", *b"0109"] {
+        cur4 = c_str;
+        coblang_rt_screen_begin_stmt();
+        // SAFETY: Stack pointers.
+        unsafe {
+            coblang_rt_screen_stage_edit_item(
+                -1,
+                -1,
+                0,
+                1,
+                1,
+                1,
+                5,
+                0,
+                0,
+                -1,
+                -1,
+                -1,
+                4,
+                0,
+                ptr::null(),
+                0,
+                dst_a.as_mut_ptr(),
+                4,
+                a4.as_ptr(),
+                a4.len(),
+            );
+            push_test_screen_keys([KeyEvent::Escape]);
+            assert_eq!(
+                coblang_rt_screen_execute_accept(
+                    0,
+                    0,
+                    ptr::null_mut(),
+                    cur4.as_mut_ptr(),
+                    4,
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                ),
+                1
+            );
+        }
+    }
+    set_test_stdio_fds(0, 1);
+}

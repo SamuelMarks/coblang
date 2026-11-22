@@ -1,10 +1,16 @@
-//! Audited LLVM 20 `TargetMachine` artifact emission (`.ll`, `.s`, `.o`) and native executable/module linking.
+//! Audited LLVM 20 `TargetMachine` artifact emission (`.ll`, `.s`, `.o`), `-g` DWARF debug info, and native executable/module linking.
 
+/// Audited `LLVMDIBuilder` DWARF v4 debug info emitter (`DICompileUnit`, `DISubprogram`, `DILocalVariable`, `DIGlobalVariableExpression`).
+pub mod debug_info;
 /// Pure-safe system linker invocation builder for `-x` executables and `-m` shared modules.
 pub mod linker;
 /// Audited `mlir-sys` / `llvm-sys` 201 translation and `TargetMachine` emission bridge.
 pub mod llvm_bridge;
 
+pub use debug_info::{
+    DwarfCompileUnitSpec, DwarfDataTypeKind, DwarfGlobalVarSpec, DwarfLocalVarSpec,
+    DwarfSubprogramSpec, build_dwarf_compile_unit_spec, emit_dwarf_debug_info,
+};
 pub use linker::{
     LinkArtifactKind, LinkerInvocationSpec, invoke_system_linker, locate_runtime_lib_dir,
     resolve_output_path,

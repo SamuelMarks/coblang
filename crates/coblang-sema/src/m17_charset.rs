@@ -41,6 +41,10 @@ pub fn build_m17_program_formatting(
         InternalCharsetMode::Ascii => {
             let sign = if dialect.base_dialect == Dialect::Ibm {
                 HirSignConvention::IbmMainframe
+            } else if dialect.base_dialect == Dialect::MicroFocus
+                && dialect.display_sign == DisplaySignMode::Ascii
+            {
+                HirSignConvention::MicroFocus
             } else {
                 match dialect.display_sign {
                     DisplaySignMode::Ascii => HirSignConvention::AsciiGnu,
@@ -53,6 +57,7 @@ pub fn build_m17_program_formatting(
     let display_style = match dialect.pretty_display {
         DisplayFormatMode::IsoStandard => HirDisplayStyle::IsoPicWidth,
         DisplayFormatMode::GnuPretty => HirDisplayStyle::GnuPrettyWidth,
+        DisplayFormatMode::GnuHardware => HirDisplayStyle::GnuHardwareWidth,
     };
     HirProgramFormatting {
         decimal_char,

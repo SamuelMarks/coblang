@@ -308,8 +308,8 @@ fn execute_compiler_driver_preprocess_and_listing_coverage() -> Result<()> {
         "000100 IDENTIFICATION DIVISION.\u{000a}",
     )?;
     std::fs::write(
-        tmp.join("bit_unimpl.cob"),
-        "       IDENTIFICATION DIVISION.\u{000a}       PROGRAM-ID. B1.\u{000a}       DATA DIVISION.\u{000a}       WORKING-STORAGE SECTION.\u{000a}       01 BT PIC 1 USAGE BIT.\u{000a}       PROCEDURE DIVISION.\u{000a}           STOP RUN.\u{000a}",
+        tmp.join("mlir_err.cob"),
+        "       IDENTIFICATION DIVISION.\u{000a}       PROGRAM-ID. B1.\u{000a}       PROCEDURE DIVISION.\u{000a}           IF \"A\" IS NUMERIC CONTINUE.\u{000a}           STOP RUN.\u{000a}",
     )?;
 
     assert_eq!(run_cdrv(&["--version"], &[], &tmp).0, 0);
@@ -321,8 +321,8 @@ fn execute_compiler_driver_preprocess_and_listing_coverage() -> Result<()> {
         EXIT_INPUT_ERROR
     );
     assert_eq!(
-        run_cdrv(&["-x", "bit_unimpl.cob"], &[], &tmp).0,
-        EXIT_UNIMPLEMENTED
+        run_cdrv(&["-x", "mlir_err.cob"], &[], &tmp).0,
+        EXIT_INPUT_ERROR
     );
     std::fs::remove_dir_all(&tmp)?;
     Ok(())
@@ -506,7 +506,7 @@ fn execute_compiler_driver_conf_and_read_error_edges() -> Result<()> {
     std::fs::write(tmp.join("_driver_stub.cob"), "")?;
     assert_eq!(
         run_cdrv(&["-fsyntax-only", "_driver_stub.cob"], &[], &tmp).0,
-        EXIT_UNIMPLEMENTED
+        EXIT_INPUT_ERROR
     );
 
     std::fs::remove_dir_all(&tmp)?;
@@ -563,13 +563,26 @@ fn execute_compiler_driver_mlir_and_native_codegen_modes() -> Result<()> {
 
     assert_eq!(
         run_cdrv(
-            &["-x", "-save-temps", "hello.cob", "-o", "hello.bin"],
+            &[
+                "-x",
+                "-fconstant-folding",
+                "-fno-constant-folding",
+                "-save-temps",
+                "hello.cob",
+                "-o",
+                "hello.bin",
+            ],
             &[],
-            &tmp
+            &tmp,
         )
         .0,
         0
     );
+    assert_eq!(
+        run_cdrv(&["-x", "hello.cob", "-o", "progalt.c"], &[], &tmp).0,
+        0
+    );
+    assert!(tmp.join("progalt").is_file());
     let out = Command::new(tmp.join("hello.bin"))
         .current_dir(&tmp)
         .output()?;
@@ -604,22 +617,35 @@ fn execute_compiler_driver_mlir_and_native_codegen_modes() -> Result<()> {
     );
     assert!(tmp.join("from_pre.bin").is_file());
 
+    verify_driver_error_and_screen_cli_flags(&tmp);
+    verify_c_companion_and_dialect_cli_flags(&tmp, &rt_env)?;
+
+    std::fs::remove_dir_all(&tmp)?;
+    Ok(())
+}
+
+/// Verifies error/EBCDIC/unimplemented exit codes and screen/register CLI flags on `hello.cob`.
+///
+/// # Arguments
+///
+/// * `tmp` - Scratch directory containing `hello.cob` and `bad_cg.cob`.
+fn verify_driver_error_and_screen_cli_flags(tmp: &std::path::Path) {
     assert_eq!(
-        run_cdrv(&["-x", "bad_cg.cob"], &[], &tmp).0,
+        run_cdrv(&["-x", "bad_cg.cob"], &[], tmp).0,
         EXIT_INPUT_ERROR
     );
     assert_eq!(
         run_cdrv(
             &["-x", "-finternal-ebcdic", "hello.cob", "-o", "ebcdic.bin"],
             &[],
-            &tmp
+            tmp,
         )
         .0,
         0
     );
     assert_eq!(
-        run_cdrv(&["-x", "-fmemory-check", "hello.cob"], &[], &tmp).0,
-        EXIT_UNIMPLEMENTED
+        run_cdrv(&["-x", "-fmemory-check", "hello.cob"], &[], tmp).0,
+        EXIT_INPUT_ERROR
     );
     assert_eq!(
         run_cdrv(
@@ -635,15 +661,11 @@ fn execute_compiler_driver_mlir_and_native_codegen_modes() -> Result<()> {
                 "hello.cob",
             ],
             &[],
-            &tmp,
+            tmp,
         )
         .0,
         0
     );
-    verify_c_companion_and_dialect_cli_flags(&tmp, &rt_env)?;
-
-    std::fs::remove_dir_all(&tmp)?;
-    Ok(())
 }
 
 /// Verifies truncation/sign/pretty-display CLI flags and companion `.c` source compilation.
@@ -948,16 +970,17 @@ fn cobcrun_driver_dynamic_execution_and_error_coverage() -> Result<()> {
     Ok(())
 }
 
-/// Verifies `-fmemory-check` and `-fmemory-check=<scope>` return deterministic `EXIT_UNIMPLEMENTED`.
+/// Verifies `-fmemory-check` returns `CobolExitCode::ERROR` (`1`) with zero `EXIT_UNIMPLEMENTED` (`78`) fallback,
+/// and exercises `-g` / `-g0` DWARF debug info emission plus `execute_compiler_driver_typed`.
 #[test]
-fn driver_memory_check_flags_return_unimplemented() -> Result<()> {
+fn driver_memory_check_and_dwarf_debug_info_flags() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-memchk-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
     let cob = tmp.join("p.cob");
     std::fs::write(
         &cob,
-        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. P.\n       PROCEDURE DIVISION.\n           STOP RUN.\n",
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. P.\n       DATA DIVISION.\n       WORKING-STORAGE SECTION.\n       01 WS-X PIC 9(4) VALUE 42.\n       PROCEDURE DIVISION.\n           DISPLAY WS-X.\n           STOP RUN.\n",
     )?;
     for flag in ["-fmemory-check", "-fmemory-check=using"] {
         let mut out = Vec::new();
@@ -970,8 +993,209 @@ fn driver_memory_check_flags_return_unimplemented() -> Result<()> {
             &mut out,
             &mut err,
         );
-        assert_eq!(rc, EXIT_UNIMPLEMENTED);
+        assert_eq!(rc, EXIT_INPUT_ERROR);
     }
+
+    // Verify `DriverInvocation::debug_info_enabled` for `-g` and `-g0`.
+    let inv_g: coblang_scaffold_driver::DriverInvocation =
+        parse_driver_args(DriverFlavor::Coblang, &svec(&["-g", "p.cob"]))?;
+    assert!(inv_g.debug_info_enabled());
+    let inv_g0: coblang_scaffold_driver::DriverInvocation =
+        parse_driver_args(DriverFlavor::Coblang, &svec(&["-g", "-g0", "p.cob"]))?;
+    assert!(!inv_g0.debug_info_enabled());
+
+    // Emit `-g -emit-llvm` and verify DWARF `DICompileUnit`, `DISubprogram`, `DILocalVariable`,
+    // and `DIGlobalVariableExpression` records in LLVM IR!
+    let mut ll_out = Vec::new();
+    let mut ll_err = Vec::new();
+    let code = coblang_scaffold_driver::execute_compiler_driver_typed(
+        DriverFlavor::Coblang,
+        &svec(&["-g", "-O2", "-emit-llvm", "-o", "-", "p.cob"]),
+        &[],
+        &tmp,
+        &mut ll_out,
+        &mut ll_err,
+    )?;
+    assert_eq!(code, coblang_scaffold_driver::CobolExitCode::SUCCESS);
+    let ll_txt = String::from_utf8_lossy(&ll_out);
+    assert!(ll_txt.contains("!DICompileUnit("));
+    assert!(ll_txt.contains("!DISubprogram("));
+    assert!(ll_txt.contains("!DILocalVariable("));
+    assert!(ll_txt.contains("!DIGlobalVariableExpression("));
+
+    // Verify `--emit-mlir -O2` and `--version` `[MLIR/LLVM 20]` banner via typed API.
+    let mut mlir_out = Vec::new();
+    let mlir_code = coblang_scaffold_driver::execute_compiler_driver_typed(
+        DriverFlavor::Coblang,
+        &svec(&["--emit-mlir", "-O2", "-o", "-", "p.cob"]),
+        &[],
+        &tmp,
+        &mut mlir_out,
+        &mut ll_err,
+    )?;
+    assert_eq!(mlir_code, coblang_scaffold_driver::CobolExitCode::SUCCESS);
+    let mut ver_out = Vec::new();
+    let ver_code = coblang_scaffold_driver::execute_compiler_driver_typed(
+        DriverFlavor::Coblang,
+        &svec(&["--version"]),
+        &[],
+        &tmp,
+        &mut ver_out,
+        &mut ll_err,
+    )?;
+    assert_eq!(ver_code, coblang_scaffold_driver::CobolExitCode::SUCCESS);
+    assert!(String::from_utf8_lossy(&ver_out).contains("[MLIR/LLVM 20]"));
+
+    std::fs::remove_dir_all(&tmp)?;
+    Ok(())
+}
+
+/// Exercises `-febcdic-table=*`, `-DCHARSET=*`, `-fpretty-display`, `-fdefaultbyte=*`,
+/// `-fdpc-in-data=*`, `-freserved=*`, `-fxml-parse-xmlss`, `-fintrinsics=*`, `-fexec-charset=*`,
+/// and all four driver binary entrypoints (`coblang`, `cobc-shim`, `gcobol-shim`, `cobcrun-shim`).
+#[test]
+fn driver_ebcdic_tables_and_extra_dialect_switches_coverage() -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("coblang-ebcdic-drv-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    std::fs::write(
+        tmp.join("p.cob"),
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. P.\n       PROCEDURE DIVISION.\n           STOP RUN.\n",
+    )?;
+
+    let hex_256: String = (0_u16..256_u16)
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    std::fs::write(tmp.join("direct.ttbl"), &hex_256)?;
+    std::fs::write(tmp.join("implicit.ttbl"), &hex_256)?;
+    std::fs::write(tmp.join("short.ttbl"), "00 01 02")?;
+    std::fs::write(tmp.join("nonutf8.ttbl"), [0xFF_u8, 0xFE_u8])?;
+
+    for (flavor, args, expected) in [
+        (
+            DriverFlavor::Cobc,
+            &["-fsyntax-only", "-febcdic-table=default", "p.cob"][..],
+            0_u8,
+        ),
+        (
+            DriverFlavor::Coblang,
+            &[
+                "-fsyntax-only",
+                "-std=gnu",
+                "-febcdic-table=direct.ttbl",
+                "p.cob",
+            ][..],
+            0_u8,
+        ),
+        (
+            DriverFlavor::Coblang,
+            &["-fsyntax-only", "-febcdic-table=implicit", "p.cob"][..],
+            0_u8,
+        ),
+        (
+            DriverFlavor::Coblang,
+            &["-fsyntax-only", "-febcdic-table=missing_tbl", "p.cob"][..],
+            EXIT_INPUT_ERROR,
+        ),
+        (
+            DriverFlavor::Coblang,
+            &["-fsyntax-only", "-febcdic-table=nonutf8.ttbl", "p.cob"][..],
+            EXIT_INPUT_ERROR,
+        ),
+        (
+            DriverFlavor::Coblang,
+            &["-fsyntax-only", "-febcdic-table=short.ttbl", "p.cob"][..],
+            EXIT_INPUT_ERROR,
+        ),
+        (
+            DriverFlavor::Coblang,
+            &[
+                "-fsyntax-only",
+                "-DCHARSET=ASCII",
+                "-fpretty-display",
+                "-fno-pretty-display",
+                "-fdefaultbyte=0",
+                "-fdpc-in-data=xml",
+                "-fnot-reserved=READ,WRITE",
+                "-freserved=MYKW1,MYKW2",
+                "-fxml-parse-xmlss",
+                "-fno-xml-parse-xmlss",
+                "-fintrinsics=ALL",
+                "-fnot-intrinsic=SIN",
+                "-fdump",
+                "-fno-dump=ALL",
+                "-fexec-charset=utf-8",
+                "p.cob",
+            ][..],
+            0_u8,
+        ),
+        (
+            DriverFlavor::Coblang,
+            &["-fsyntax-only", "-fexec-charset=ebcdic", "p.cob"][..],
+            0_u8,
+        ),
+        (
+            DriverFlavor::Coblang,
+            &["-fsyntax-only", "-fexec-charset=cp1140", "p.cob"][..],
+            0_u8,
+        ),
+    ] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let rc = execute_compiler_driver(flavor, &svec(args), &[], &tmp, &mut out, &mut err);
+        assert_eq!(
+            rc,
+            expected,
+            "args={args:?} err={}",
+            String::from_utf8_lossy(&err)
+        );
+    }
+
+    std::fs::remove_dir_all(&tmp)?;
+    Ok(())
+}
+
+/// Exercises negative `-fdefaultbyte=*`, `-fdpc-in-data=*`, `-freserved=*`, `-fexec-charset=*`
+/// diagnostics and invokes all four driver binary shims (`coblang`, `cobc-shim`, `gcobol-shim`, `cobcrun-shim`).
+#[test]
+fn driver_extra_flag_error_paths_and_shim_binaries() -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("coblang-errsw-drv-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    std::fs::write(
+        tmp.join("p.cob"),
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. P.\n       PROCEDURE DIVISION.\n           STOP RUN.\n",
+    )?;
+
+    for flag in [
+        "-fexec-charset=shift-jis",
+        "-fdefaultbyte=9999",
+        "-fdpc-in-data=bogus",
+    ] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let rc = execute_compiler_driver(
+            DriverFlavor::Coblang,
+            &svec(&["-fsyntax-only", flag, "p.cob"]),
+            &[],
+            &tmp,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(rc, EXIT_INPUT_ERROR);
+    }
+
+    for bin in [
+        env!("CARGO_BIN_EXE_coblang"),
+        env!("CARGO_BIN_EXE_cobc-shim"),
+        env!("CARGO_BIN_EXE_gcobol-shim"),
+        env!("CARGO_BIN_EXE_cobcrun-shim"),
+    ] {
+        let status = Command::new(bin).arg("--version").output()?;
+        assert!(status.status.success());
+    }
+
     std::fs::remove_dir_all(&tmp)?;
     Ok(())
 }

@@ -129,6 +129,17 @@ pub struct DeviceMnemonicDecl {
     pub span: SourceSpan,
 }
 
+/// `LOCALE mnemonic-name IS literal` declaration in `SPECIAL-NAMES`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocaleDecl {
+    /// Declared locale mnemonic name.
+    pub mnemonic: SymbolId,
+    /// Underlying locale identifier symbol (e.g. `"de_DE"`).
+    pub locale_name: SymbolId,
+    /// Source span.
+    pub span: SourceSpan,
+}
+
 /// Console display mode in `SPECIAL-NAMES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConsoleMode {
@@ -155,6 +166,8 @@ pub struct SpecialNamesParagraph {
     pub switches: Vec<SwitchDecl>,
     /// Declared device mnemonics.
     pub devices: Vec<DeviceMnemonicDecl>,
+    /// Declared `LOCALE` mnemonics.
+    pub locales: Vec<LocaleDecl>,
     /// Optional `CRT STATUS IS data-name` target.
     pub crt_status: Option<SymbolId>,
     /// Optional `CURSOR IS data-name` target.
@@ -174,6 +187,7 @@ impl Default for SpecialNamesParagraph {
             classes: Vec::new(),
             switches: Vec::new(),
             devices: Vec::new(),
+            locales: Vec::new(),
             crt_status: None,
             cursor: None,
             console_mode: ConsoleMode::StandardStream,
@@ -227,6 +241,8 @@ pub struct ConfigurationSection {
     pub debugging_mode: DebuggingMode,
     /// Optional `OBJECT-COMPUTER` name.
     pub object_computer: Option<SymbolId>,
+    /// Optional COBOL-85 `SEGMENT-LIMIT IS priority-number` (`1..=49`).
+    pub segment_limit: Option<u8>,
     /// Optional `PROGRAM COLLATING SEQUENCE IS alphabet-name`.
     pub program_collating_sequence: Option<SymbolId>,
     /// Parsed `SPECIAL-NAMES.` declarations.
@@ -242,6 +258,7 @@ impl Default for ConfigurationSection {
             source_computer: None,
             debugging_mode: DebuggingMode::Disabled,
             object_computer: None,
+            segment_limit: None,
             program_collating_sequence: None,
             special_names: SpecialNamesParagraph::default(),
             repository: RepositoryParagraph::default(),

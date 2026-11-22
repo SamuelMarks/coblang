@@ -216,7 +216,7 @@ impl FileIoThreadState {
 
 thread_local! {
     /// Thread-local COBOL File I/O connector registry.
-    static FILEIO_STATE: RefCell<FileIoThreadState> = RefCell::new(FileIoThreadState::new());
+    static FILEIO_STATE: RefCell<Option<FileIoThreadState>> = const { RefCell::new(None) };
 }
 
 /// Executes `f` with shared access to [`FILEIO_STATE`].
@@ -225,7 +225,7 @@ thread_local! {
 ///
 /// * `f` - Closure inspecting [`FileIoThreadState`].
 fn with_fileio_state<R>(f: impl FnOnce(&FileIoThreadState) -> R) -> R {
-    FILEIO_STATE.with_borrow(f)
+    FILEIO_STATE.with_borrow_mut(|opt| f(opt.get_or_insert_with(FileIoThreadState::new)))
 }
 
 /// Executes `f` with exclusive access to [`FILEIO_STATE`].
@@ -234,7 +234,7 @@ fn with_fileio_state<R>(f: impl FnOnce(&FileIoThreadState) -> R) -> R {
 ///
 /// * `f` - Closure mutating [`FileIoThreadState`].
 fn with_fileio_state_mut<R>(f: impl FnOnce(&mut FileIoThreadState) -> R) -> R {
-    FILEIO_STATE.with_borrow_mut(f)
+    FILEIO_STATE.with_borrow_mut(|opt| f(opt.get_or_insert_with(FileIoThreadState::new)))
 }
 
 /// Flushes, closes, and clears all open file connectors on `STOP RUN` or `cob_tidy`.
@@ -249,6 +249,43 @@ pub fn close_all_open_connectors() {
         st.active_declaratives.clear();
         st.clear_staging();
     });
+}
+
+/// Releases all active record locks across all open file connectors in [`FILEIO_STATE`].
+fn release_all_active_connector_locks() {
+    with_fileio_state_mut(|st| {
+        let locks = st.locks.clone();
+        for conn in st.connectors.values_mut() {
+            if let Some(p) = &conn.active_path {
+                locks.release_all_record_locks(p, conn.lock_id);
+            }
+            if let ConnectorEngine::Relative(rel) = &mut conn.engine {
+                let _ = rel.unlock_records();
+            }
+        }
+    });
+}
+
+/// Executes COBOL `COMMIT`, releasing all held record locks across open file connectors.
+#[expect(
+    unsafe_code,
+    reason = "Exported clean-room `COMMIT` (`CBL_OC_COMMIT`) C-ABI runtime entrypoint."
+)]
+#[unsafe(no_mangle)]
+pub extern "C" fn CBL_OC_COMMIT() -> i32 {
+    release_all_active_connector_locks();
+    0
+}
+
+/// Executes COBOL `ROLLBACK`, releasing all held record locks across open file connectors.
+#[expect(
+    unsafe_code,
+    reason = "Exported clean-room `ROLLBACK` (`CBL_OC_ROLLBACK`) C-ABI runtime entrypoint."
+)]
+#[unsafe(no_mangle)]
+pub extern "C" fn CBL_OC_ROLLBACK() -> i32 {
+    release_all_active_connector_locks();
+    0
 }
 
 /// Writes a single rendered `REPORT SECTION` line to open file connector `file_name`.

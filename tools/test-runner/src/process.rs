@@ -345,10 +345,12 @@ impl Vt100Screen {
                 b'\r' => self.col = 0,
                 b'\n' => self.row = (self.row + 1).min(49),
                 0x20..=0x7e => {
-                    if let Some(cell) = self
+                    for cell in self
                         .grid
-                        .get_mut(self.row)
-                        .and_then(|r| r.get_mut(self.col))
+                        .iter_mut()
+                        .skip(self.row)
+                        .take(1)
+                        .flat_map(|r| r.iter_mut().skip(self.col).take(1))
                     {
                         *cell = b;
                     }
@@ -371,7 +373,7 @@ impl Vt100Screen {
                 mut idx,
             } => match b {
                 b'0'..=b'9' => {
-                    if let Some(slot) = params.get_mut(idx) {
+                    for slot in params.iter_mut().skip(idx).take(1) {
                         *slot = slot.saturating_mul(10).saturating_add(u16::from(b - b'0'));
                     }
                     self.state = VtParseState::Csi { params, idx };
@@ -406,8 +408,7 @@ impl Vt100Screen {
         let row_text = self
             .grid
             .get(self.row)
-            .map(|r| String::from_utf8_lossy(r).into_owned())
-            .unwrap_or_default();
+            .map_or_else(String::new, |r| String::from_utf8_lossy(r).into_owned());
         let mut full_text = String::with_capacity(50 * 81);
         for r in &self.grid {
             full_text.push_str(&String::from_utf8_lossy(r));
@@ -468,12 +469,7 @@ pub fn drain_nonblocking_pty(master: &mut File, vt: &mut Vt100Screen) -> bool {
 /// Returns [`CoblangError::RunnerExecution`] if PTY allocation or child spawning fails.
 fn run_pty_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result<ProcessOutput> {
     let (mut master, slave_in) = open_raw_pty_pair(25, 80, test_id)?;
-    let slave_out = slave_in
-        .try_clone()
-        .map_err(|err| CoblangError::RunnerExecution {
-            test_id: String::from(test_id),
-            message: format!("failed to dup slave PTY: {err}"),
-        })?;
+    let slave_out = slave_in.try_clone()?;
 
     let mut cmd = Command::new(spec.program);
     cmd.args(spec.args)

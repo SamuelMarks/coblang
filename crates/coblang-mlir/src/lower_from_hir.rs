@@ -50,9 +50,10 @@ use crate::opt_fastpath::{
     try_classify_fast_move,
 };
 use crate::storage_init::{
-    ProgramStoragePlan, RootBackingKind, RootInitStrategy, build_program_storage_plan_with_owners,
-    build_serialized_init_plan, build_serialized_table_sort_plan, format_hir_decimal_ascii,
-    make_runtime_field_spec, validate_supported_type,
+    ProgramStoragePlan, RootBackingKind, RootInitStrategy, SubscriptedInitPlan,
+    build_program_storage_plan_with_owners, build_serialized_init_plan,
+    build_serialized_table_sort_plan, enumerate_subscripted_init_plans, format_hir_decimal_ascii,
+    make_runtime_field_spec,
 };
 use crate::verifier::{VerifiedCobolMlirModule, verify_cobol_module};
 
@@ -93,6 +94,8 @@ pub(crate) struct ModuleLowerState<'a, 'ctx> {
     pub(crate) in_module_programs: BTreeMap<String, String>,
     /// Pre-assigned unique `(canon_sym, raw_c_alias)` per `ProgramUnitId`.
     pub(crate) program_symbols: BTreeMap<ProgramUnitId, (String, String)>,
+    /// Pre-assigned `(canon_sym, raw_c_alias)` for alternate `ENTRY` points `(unit_id, pid)`.
+    pub(crate) alt_entry_symbols: BTreeMap<(ProgramUnitId, u32), (String, String)>,
     /// Deduplicated `StaticConst` byte blobs (`payload -> (sym_name, actual_byte_len)`).
     const_pool: BTreeMap<Vec<u8>, (String, u32)>,
     /// Monotonic counter for read-only literal/descriptor globals.
@@ -294,6 +297,7 @@ pub fn lower_hir_to_cobol_mlir<'ctx>(
     let mut sym_tables = ProgramSymbolTables {
         in_module_programs: BTreeMap::new(),
         program_symbols: BTreeMap::new(),
+        alt_entry_symbols: BTreeMap::new(),
         used_syms: BTreeSet::new(),
     };
     let mut emitted_rc_roots = Vec::new();
@@ -347,6 +351,7 @@ pub fn lower_hir_to_cobol_mlir<'ctx>(
         module: Module::new(ctx.unknown_location()),
         in_module_programs: sym_tables.in_module_programs,
         program_symbols: sym_tables.program_symbols,
+        alt_entry_symbols: sym_tables.alt_entry_symbols,
         const_pool: BTreeMap::new(),
         const_counter: 0,
         oo_regs,
@@ -375,10 +380,10 @@ pub fn lower_hir_to_cobol_mlir<'ctx>(
 /// # Errors
 ///
 /// Returns [`CoblangError`] if emitting any module-level `cobol.storage` op fails.
-fn emit_module_shared_globals<'ctx>(
+fn emit_module_shared_globals(
     has_oo: bool,
     emitted_rc_roots: Vec<(String, SourceSpan)>,
-    state: &mut ModuleLowerState<'_, 'ctx>,
+    state: &mut ModuleLowerState<'_, '_>,
 ) -> Result<()> {
     if has_oo {
         let tmp = std::mem::take(&mut state.oo_regs);
@@ -417,8 +422,33 @@ struct ProgramSymbolTables {
     in_module_programs: BTreeMap<String, String>,
     /// Per-`ProgramUnitId` `(canon_sym, raw_c_alias)` assignment.
     program_symbols: BTreeMap<ProgramUnitId, (String, String)>,
+    /// Per-`(ProgramUnitId, pid)` `(canon_sym, raw_c_alias)` assignment for `ENTRY` statements.
+    alt_entry_symbols: BTreeMap<(ProgramUnitId, u32), (String, String)>,
     /// Set of already-allocated linker symbols in this module.
     used_syms: BTreeSet<String>,
+}
+
+/// Extracts a leading [`coblang_hir::HirAltEntrySpec`] from `para` if `para` begins with `ENTRY`.
+///
+/// # Arguments
+///
+/// * `para` - Paragraph to inspect.
+#[must_use]
+fn find_para_alt_entry(para: &coblang_hir::HirParagraph) -> Option<&coblang_hir::HirAltEntrySpec> {
+    for st in &para.statements {
+        match st {
+            HirStmt::AltEntry(spec) => return Some(spec.as_ref()),
+            HirStmt::Sentence { body, .. } => {
+                for inner in body {
+                    if let HirStmt::AltEntry(spec) = inner {
+                        return Some(spec.as_ref());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Recursively collects `prog` and its nested subprograms with unique symbols and shared root `rc_slot_sym`.
@@ -459,6 +489,33 @@ fn collect_program_tree<'a>(
         .entry(orig.trim().to_ascii_uppercase())
         .or_insert_with(|| canon.clone());
     tables.program_symbols.insert(prog.id, (canon, raw_alias));
+
+    for para in &prog.procedures {
+        if let Some(alt) = find_para_alt_entry(para) {
+            let alt_orig = interner.resolve_original(alt.entry_name).unwrap_or("ENTRY");
+            let alt_base = mangle_program_symbol(alt_orig, SymbolMangleStyle::CobolCanonical);
+            let alt_canon = if tables.used_syms.insert(alt_base.clone()) {
+                alt_base
+            } else {
+                let unique = format!("{alt_base}_e{}_{}", prog.id.as_u32(), para.id.as_u32());
+                let _ = tables.used_syms.insert(unique.clone());
+                unique
+            };
+            let alt_cand = compute_raw_c_alias(alt_orig);
+            let alt_raw = if !alt_cand.is_empty() && tables.used_syms.insert(alt_cand.clone()) {
+                alt_cand
+            } else {
+                String::new()
+            };
+            tables
+                .in_module_programs
+                .entry(alt_orig.trim().to_ascii_uppercase())
+                .or_insert_with(|| alt_canon.clone());
+            tables
+                .alt_entry_symbols
+                .insert((prog.id, para.id.as_u32()), (alt_canon, alt_raw));
+        }
+    }
     out.push((prog, String::from(rc_sym)));
     for child in &prog.nested {
         collect_program_tree(child, rc_sym, interner, tables, out);
@@ -822,6 +879,14 @@ fn emit_program_entry_and_paragraphs(
     }
 
     for para in &prog.procedures {
+        emit_alt_entry_if_present(
+            para,
+            normal_proc_limit,
+            rc_slot_sym,
+            bss_startup,
+            body_env,
+            state,
+        )?;
         let helper_sym = format!("__cobol_proc_{canon_sym}_{}", para.id.as_u32());
         emit_program_or_para_body(
             &ProgramBodySpec {
@@ -836,6 +901,54 @@ fn emit_program_entry_and_paragraphs(
                 span: para.span,
             },
             body_env,
+            state,
+        )?;
+    }
+    Ok(())
+}
+
+/// Emits a callable `CobolProgramOp` when `para` begins with a [`coblang_hir::HirAltEntrySpec`].
+///
+/// # Arguments
+///
+/// * `para` - Paragraph being lowered.
+/// * `normal_proc_limit` - Count of non-declarative paragraphs in `body_env.prog`.
+/// * `rc_slot_sym` - Owning `RETURN-CODE` storage symbol.
+/// * `bss_startup` - Optional `.bss` deferred initialization roots.
+/// * `body_env` - Shared program body environment.
+/// * `state` - Module lowering state.
+fn emit_alt_entry_if_present(
+    para: &coblang_hir::HirParagraph,
+    normal_proc_limit: u32,
+    rc_slot_sym: &str,
+    bss_startup: Option<(&str, &[DeferredBssRoot])>,
+    body_env: &ProgramBodySharedEnv<'_>,
+    state: &mut ModuleLowerState<'_, '_>,
+) -> Result<()> {
+    let prog = body_env.prog;
+    if let Some(alt) = find_para_alt_entry(para) {
+        let (alt_canon, alt_raw) = state
+            .alt_entry_symbols
+            .get(&(prog.id, para.id.as_u32()))
+            .cloned()
+            .unwrap_or_default();
+        let mut alt_prog = prog.clone();
+        alt_prog.using_params.clone_from(&alt.using_params);
+        let alt_env = ProgramBodySharedEnv {
+            prog: &alt_prog,
+            ..*body_env
+        };
+        let end_bound = normal_proc_limit.saturating_sub(1);
+        emit_program_or_para_body(
+            &ProgramBodySpec {
+                syms: (&alt_canon, &alt_raw, rc_slot_sym),
+                stmts: &[],
+                trailing_range: Some((para.id.as_u32(), end_bound)),
+                body_ctx: BodyExecContext::ProgramEntry,
+                bss_startup,
+                span: alt.span,
+            },
+            &alt_env,
             state,
         )?;
     }
@@ -1035,7 +1148,34 @@ fn emit_perform_and_alter_globals(
         .build(state.ctx, prog_loc)?;
         let _ = state.module.body().append_operation(a_op);
     }
+    if has_independent_segment_alter(prog, alterable_procs) {
+        let seg_sym = format!("__cobol_active_seg_{canon_sym}");
+        let neg_one = (-1_i32).to_ne_bytes();
+        let seg_op = CobolStorageOp {
+            sym_name: &seg_sym,
+            storage_kind: StorageKind::Working,
+            byte_size: 4,
+            alignment: 4,
+            init_bytes: &neg_one,
+        }
+        .build(state.ctx, prog_loc)?;
+        let _ = state.module.body().append_operation(seg_op);
+    }
     Ok(())
+}
+
+/// Returns `true` when `prog` has at least one `ALTER`able procedure in an independent segment (`>= 50`).
+///
+/// # Arguments
+///
+/// * `prog` - Enclosing [`HirProgram`].
+/// * `alterable_procs` - Discovered `ALTER`able paragraph map.
+fn has_independent_segment_alter(prog: &HirProgram, alterable_procs: &BTreeMap<u32, i32>) -> bool {
+    alterable_procs.keys().any(|&pid| {
+        prog.procedures
+            .get(pid as usize)
+            .is_some_and(|p| p.segment_priority >= 50)
+    })
 }
 
 /// Emits one `CobolProgramOp` (either the main program entry or a paragraph helper).
@@ -1102,11 +1242,12 @@ fn emit_program_or_para_body(
             lower_stmt(stmt, &entry_block, &prog_ctx, state)?;
         }
         if let Some((sp, ep)) = spec.trailing_range {
+            let target_prog_opt = (sym_name != env.canon_sym).then_some(env.canon_sym);
             let pr_op = CobolPerformRangeOp {
                 start_proc: sp,
                 end_proc: ep,
             }
-            .build(state.ctx, loc)?;
+            .build_with_target_prog(target_prog_opt, state.ctx, loc)?;
             let _ = entry_block.append_operation(pr_op);
         }
         if spec.body_ctx == BodyExecContext::ProgramEntry && !prog_ctx.is_udf_unit {
@@ -1549,7 +1690,6 @@ fn lower_place_view_with_policy<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<LoweredPlaceView<'ctx, 'b>> {
     let loc = state.loc(place.span)?;
-    let _ = validate_supported_type(&place.effective_ty, state.source_map, place.span)?;
 
     if Some(place.item) == prog_ctx.return_code_item_id {
         return lower_return_code_place_view(block, prog_ctx, state, loc);
@@ -1650,7 +1790,7 @@ fn lower_return_code_place_view<'ctx, 'b, 'e: 'b>(
         scale: ScaleFactor::ZERO,
         sign: Signedness::Signed,
         endian: BinaryEndianness::Native,
-        trunc: TruncationPolicy::FullBinaryRange,
+        trunc: TruncationPolicy::TruncateToPic,
     };
     let ptr = emit_storage_ptr(&prog_ctx.rc_slot_sym, 0, 4, block, prog_ctx, state, loc)?;
     let len_i64 = emit_i64(4, block, prog_ctx, state, loc);
@@ -2111,7 +2251,8 @@ fn direct_primary_children(group_id: DataItemId, all_items: &[HirDataItem]) -> V
         if matches!(
             cand.level,
             LevelNumber::Condition88 | LevelNumber::Constant78 | LevelNumber::Renames66
-        ) {
+        ) || (cand.level == LevelNumber::Independent77 && cand.ty == HirType::Index)
+        {
             continue;
         }
         if cand.parent == Some(group_id) {
@@ -2249,14 +2390,20 @@ fn compute_child_active_span<'ctx, 'b, 'e: 'b>(
 ) -> Result<Value<'ctx, 'b>> {
     let loc = state.loc(span)?;
     let elem_len = compute_dynamic_elem_len(child, check_mask, span, block, prog_ctx, state)?;
+    let _ = check_mask;
     if let Some(own_dim) = child
         .dimensions
         .last()
         .filter(|_| child.dimensions.len() > parent_dim_depth)
     {
-        let cnt_val = if let Some(raw_odo) =
-            eval_odo_dim_checked(own_dim, check_mask, span, block, prog_ctx, state)?
-        {
+        let cnt_val = if let Some(raw_odo) = eval_odo_dim_checked(
+            own_dim,
+            ExceptionCheckMask::NONE,
+            span,
+            block,
+            prog_ctx,
+            state,
+        )? {
             clamp_count_i64(raw_odo, own_dim.max, block, prog_ctx, state, loc)
         } else {
             emit_i64(i64::from(own_dim.max), block, prog_ctx, state, loc)
@@ -2747,6 +2894,33 @@ fn lower_perform_range<'ctx, 'b, 'e: 'b>(
     }
     .build(state.ctx, loc)?;
     let _ = block.append_operation(op);
+    if has_independent_segment_alter(prog_ctx.prog, prog_ctx.alterable_procs) {
+        let origin_seg = match prog_ctx.body_ctx {
+            BodyExecContext::Paragraph { pid, .. } => prog_ctx
+                .prog
+                .procedures
+                .get(pid as usize)
+                .map_or(0, |p| p.segment_priority),
+            BodyExecContext::ProgramEntry | BodyExecContext::EntryHelper => 0,
+        };
+        let target_seg = prog_ctx
+            .prog
+            .procedures
+            .get(start_proc as usize)
+            .map_or(0, |p| p.segment_priority);
+        if origin_seg < 50 || target_seg < prog_ctx.prog.segment_limit {
+            let seg_sym = format!("__cobol_active_seg_{}", prog_ctx.canon_sym);
+            let seg_ptr = emit_storage_ptr(&seg_sym, 0, 4, block, prog_ctx, state, loc)?;
+            let seg_val = emit_i32(i32::from(origin_seg), block, prog_ctx, state, loc);
+            let _ = block.append_operation(llvm::store(
+                state.ctx.raw(),
+                seg_val,
+                seg_ptr,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -3116,6 +3290,83 @@ fn try_lower_fast_move<'ctx, 'b, 'e: 'b>(
     }
 }
 
+/// Returns `true` if `candidate` is a strict subordinate descendant of `ancestor` in `all_items`.
+///
+/// # Arguments
+///
+/// * `candidate` - Candidate subordinate [`DataItemId`].
+/// * `ancestor` - Enclosing group [`DataItemId`].
+/// * `all_items` - Program data item table.
+fn is_descendant_item(
+    candidate: DataItemId,
+    ancestor: DataItemId,
+    all_items: &[HirDataItem],
+) -> bool {
+    let mut cur = all_items
+        .get(candidate.as_u32() as usize)
+        .and_then(|it| it.parent);
+    while let Some(pid) = cur {
+        if pid == ancestor {
+            return true;
+        }
+        cur = all_items
+            .get(pid.as_u32() as usize)
+            .and_then(|it| it.parent);
+    }
+    false
+}
+
+/// Collects subordinate `DEPENDING ON` object [`DataItemId`]s inside `dst` in ascending declaration order.
+///
+/// # Arguments
+///
+/// * `dst` - Receiving [`HirPlace`].
+/// * `all_items` - Program data item table.
+fn find_internal_odo_items(dst: &HirPlace, all_items: &[HirDataItem]) -> Vec<DataItemId> {
+    if !dst.subscripts.is_empty()
+        || dst.refmod.is_some()
+        || !matches!(
+            dst.effective_ty,
+            HirType::Group {
+                odo_presence: DynamicOdoPresence::HasDynamicOdo,
+                ..
+            }
+        )
+    {
+        return Vec::new();
+    }
+    let Some(dst_item) = all_items.get(dst.item.as_u32() as usize) else {
+        return Vec::new();
+    };
+    let dst_start = dst_item.byte_offset.as_u32();
+    let mut odo_ids = BTreeSet::new();
+    let start_idx = (dst.item.as_u32() as usize).saturating_add(1);
+    for cand in all_items.get(start_idx..).unwrap_or(&[]) {
+        if matches!(cand.level, LevelNumber::Hierarchy(1)) && cand.parent.is_none() {
+            break;
+        }
+        if !is_descendant_item(cand.id, dst.item, all_items) {
+            continue;
+        }
+        for dim in &cand.dimensions {
+            if let Some(odo_id) = dim.depending_on
+                && is_descendant_item(odo_id, dst.item, all_items)
+                && let Some(odo_item) = all_items.get(odo_id.as_u32() as usize)
+            {
+                let end_rel = odo_item
+                    .byte_offset
+                    .as_u32()
+                    .saturating_add(odo_item.total_byte_size)
+                    .saturating_sub(dst_start);
+                if end_rel > 0 && end_rel < dst_item.total_byte_size {
+                    let _ = odo_ids.insert(odo_id);
+                }
+            }
+        }
+    }
+    odo_ids.into_iter().collect()
+}
+
 /// Lowers `HirStmt::Move` via `opt_fastpath::try_classify_fast_move` or `RtDispatchTarget::MoveDesc`.
 ///
 /// # Arguments
@@ -3138,6 +3389,19 @@ fn lower_move<'ctx, 'b, 'e: 'b>(
         return emit_fast_int_arith(&int_plan, (&[], &[]), span, block, prog_ctx, state);
     }
     let loc = state.loc(span)?;
+    if matches!(
+        src,
+        HirExpr::Place(_)
+            | HirExpr::Const {
+                value: HirConstValue::Bytes(_),
+                ..
+            }
+    ) {
+        let odo_items = find_internal_odo_items(dst, &prog_ctx.prog.data_items);
+        if !odo_items.is_empty() {
+            return emit_two_phase_odo_move(src, dst, &odo_items, loc, block, prog_ctx, state);
+        }
+    }
     let dst_view = lower_place_view(dst, block, prog_ctx, state)?;
     if try_lower_fast_move(src, dst, &dst_view, block, prog_ctx, state, loc)?
         == FastMoveOutcome::Emitted
@@ -3186,6 +3450,198 @@ fn lower_move<'ctx, 'b, 'e: 'b>(
             dst_view.len_i64,
             dst_spec_ptr,
             dst_spec_len,
+        ],
+        block,
+        prog_ctx,
+        state,
+        loc,
+    )?;
+    Ok(())
+}
+
+/// Pre-lowered runtime `MoveDesc` operand bundle shared across two-phase ODO `MOVE` steps.
+struct PreparedOdoMoveArgs<'ctx, 'b> {
+    /// Encoded source kind value.
+    kind_v: Value<'ctx, 'b>,
+    /// Source payload pointer.
+    payload_ptr: Value<'ctx, 'b>,
+    /// Source payload byte length.
+    payload_len: Value<'ctx, 'b>,
+    /// Source `RuntimeFieldSpec` pointer.
+    spec_ptr: Value<'ctx, 'b>,
+    /// Source `RuntimeFieldSpec` byte length.
+    spec_len: Value<'ctx, 'b>,
+    /// Destination static base pointer.
+    base_ptr: Value<'ctx, 'b>,
+    /// Destination `RuntimeFieldSpec` pointer.
+    dst_spec_ptr: Value<'ctx, 'b>,
+    /// Destination `RuntimeFieldSpec` byte length.
+    dst_spec_len: Value<'ctx, 'b>,
+}
+
+/// Emits incremental prefix `MoveDesc` calls for sliding-offset ODO items inside a destination group.
+///
+/// # Arguments
+///
+/// * `args` - Pre-lowered [`PreparedOdoMoveArgs`].
+/// * `odo_items` - Subordinate `DEPENDING ON` object [`DataItemId`]s in declaration order.
+/// * `dst_span` - Destination group span.
+/// * `loc` - MLIR location.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+fn emit_sliding_odo_prefix_moves<'ctx, 'b, 'e: 'b>(
+    args: &PreparedOdoMoveArgs<'ctx, 'b>,
+    odo_items: &[DataItemId],
+    dst_span: SourceSpan,
+    loc: Location<'ctx>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+) -> Result<()> {
+    let base_addr = crate::lower_m11::emit_ptr_to_i64(args.base_ptr, block, prog_ctx, state, loc);
+    for &odo_id in odo_items {
+        let Some(odo_item) = prog_ctx.prog.data_items.get(odo_id.as_u32() as usize) else {
+            continue;
+        };
+        let odo_place = HirPlace {
+            item: odo_item.id,
+            static_offset: odo_item.byte_offset,
+            subscripts: Vec::new(),
+            refmod: None,
+            effective_ty: odo_item.ty.clone(),
+            check_mask: ExceptionCheckMask::NONE,
+            span: dst_span,
+        };
+        let odo_view = lower_place_view(&odo_place, block, prog_ctx, state)?;
+        let odo_addr = crate::lower_m11::emit_ptr_to_i64(odo_view.ptr, block, prog_ctx, state, loc);
+        let rel_off = append_val(
+            block,
+            arith::subi(odo_addr, base_addr, loc),
+            prog_ctx.fallback_val,
+        );
+        let odo_sz = emit_i64(
+            i64::from(odo_item.total_byte_size.max(1)),
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+        let pref_len_v = append_val(
+            block,
+            arith::addi(rel_off, odo_sz, loc),
+            prog_ctx.fallback_val,
+        );
+        let _ = emit_rt_call(
+            RtDispatchTarget::MoveDesc,
+            &[
+                args.kind_v,
+                args.payload_ptr,
+                args.payload_len,
+                args.spec_ptr,
+                args.spec_len,
+                args.base_ptr,
+                pref_len_v,
+                args.dst_spec_ptr,
+                args.dst_spec_len,
+            ],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )?;
+    }
+    Ok(())
+}
+
+/// Emits a two-phase group `MOVE` when `dst` contains subordinate `DEPENDING ON` objects so newly moved ODO counts govern the final dynamic length.
+///
+/// # Arguments
+///
+/// * `src` - Source expression.
+/// * `dst` - Destination group place.
+/// * `odo_items` - Subordinate `DEPENDING ON` object [`DataItemId`]s in declaration order.
+/// * `loc` - MLIR location.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+fn emit_two_phase_odo_move<'ctx, 'b, 'e: 'b>(
+    src: &HirExpr,
+    dst: &HirPlace,
+    odo_items: &[DataItemId],
+    loc: Location<'ctx>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+) -> Result<()> {
+    let mut static_dst = dst.clone();
+    static_dst.effective_ty = HirType::Group {
+        static_byte_len: 1,
+        odo_presence: DynamicOdoPresence::StaticSize,
+    };
+    let pre_dst = lower_place_view(&static_dst, block, prog_ctx, state)?;
+    let dst_full_spec = make_runtime_field_spec(dst.effective_ty.clone(), prog_ctx.prog.formatting);
+    let (kind_v, payload_ptr, payload_len, spec_ptr, spec_len) =
+        lower_move_source_args(src, block, prog_ctx, state, loc)?;
+    let (dst_spec_ptr, dst_spec_len) =
+        emit_spec_slice(&dst_full_spec, block, prog_ctx, state, loc)?;
+    let args = PreparedOdoMoveArgs {
+        kind_v,
+        payload_ptr,
+        payload_len,
+        spec_ptr,
+        spec_len,
+        base_ptr: pre_dst.ptr,
+        dst_spec_ptr,
+        dst_spec_len,
+    };
+
+    if prog_ctx.prog.odo_slide == HirOdoSlideMode::SlideOffsets {
+        emit_sliding_odo_prefix_moves(&args, odo_items, dst.span, loc, block, prog_ctx, state)?;
+    } else if let Some(&last_odo) = odo_items.last()
+        && let Some(odo_item) = prog_ctx.prog.data_items.get(last_odo.as_u32() as usize)
+        && let Some(dst_item) = prog_ctx.prog.data_items.get(dst.item.as_u32() as usize)
+    {
+        let pref_bytes = odo_item
+            .byte_offset
+            .as_u32()
+            .saturating_add(odo_item.total_byte_size)
+            .saturating_sub(dst_item.byte_offset.as_u32())
+            .max(1);
+        let pref_len_v = emit_i64(i64::from(pref_bytes), block, prog_ctx, state, loc);
+        let _ = emit_rt_call(
+            RtDispatchTarget::MoveDesc,
+            &[
+                args.kind_v,
+                args.payload_ptr,
+                args.payload_len,
+                args.spec_ptr,
+                args.spec_len,
+                args.base_ptr,
+                pref_len_v,
+                args.dst_spec_ptr,
+                args.dst_spec_len,
+            ],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )?;
+    }
+
+    let dst_view = lower_place_view(dst, block, prog_ctx, state)?;
+    let _ = emit_rt_call(
+        RtDispatchTarget::MoveDesc,
+        &[
+            args.kind_v,
+            args.payload_ptr,
+            args.payload_len,
+            args.spec_ptr,
+            args.spec_len,
+            dst_view.ptr,
+            dst_view.len_i64,
+            args.dst_spec_ptr,
+            args.dst_spec_len,
         ],
         block,
         prog_ctx,
@@ -3466,18 +3922,8 @@ fn lower_assign_arith<'ctx, 'b, 'e: 'b>(
             state,
             loc,
         );
-        let preserve_nz = is_inplace_unrounded_add_sub(dst_pl, *rnd, expr);
-        let nz_v = emit_i32(
-            if preserve_nz {
-                NegZeroPolicy::PreserveExistingNegZero.to_abi_code()
-            } else {
-                NegZeroPolicy::NormalizePositiveZero.to_abi_code()
-            },
-            block,
-            prog_ctx,
-            state,
-            loc,
-        );
+        let nz_pol = classify_inplace_add_sub_policy(dst_pl, *rnd, has_se, expr);
+        let nz_v = emit_i32(nz_pol.to_abi_code(), block, prog_ctx, state, loc);
         let st = emit_rt_call(
             RtDispatchTarget::DecStore,
             &[dv.ptr, dv.len_i64, ds_ptr, ds_len, rnd_v, flag_ov, nz_v],
@@ -3891,24 +4337,80 @@ fn emit_i128_const<'ctx, 'b, 'e: 'b>(
     )
 }
 
-/// Returns `true` when `expr` is an unrounded in-place `ADD rhs TO dst` or `SUBTRACT rhs FROM dst`.
+/// Classifies the [`NegZeroPolicy`] for an unrounded in-place `ADD rhs TO dst` or `SUBTRACT rhs FROM dst`.
 ///
 /// # Arguments
 ///
 /// * `dst` - Target receiving place.
 /// * `rnd` - Target rounding mode.
+/// * `has_se` - Whether `ON SIZE ERROR` / `NOT ON SIZE ERROR` is attached.
 /// * `expr` - Assigned binary expression.
-fn is_inplace_unrounded_add_sub(dst: &HirPlace, rnd: HirRounding, expr: &HirExpr) -> bool {
-    if rnd != HirRounding::Truncate || !matches!(dst.effective_ty, HirType::ZonedDecimal { .. }) {
-        return false;
+fn classify_inplace_add_sub_policy(
+    dst: &HirPlace,
+    rnd: HirRounding,
+    has_se: bool,
+    expr: &HirExpr,
+) -> NegZeroPolicy {
+    if rnd != HirRounding::Truncate {
+        return NegZeroPolicy::NormalizePositiveZero;
     }
-    if let HirExpr::Binary { op, lhs, .. } = expr
-        && matches!(op, HirBinOp::Add | HirBinOp::Sub)
-        && let HirExpr::Place(lp) = lhs.as_ref()
-    {
-        return (lp.item, &lp.subscripts, &lp.refmod) == (dst.item, &dst.subscripts, &dst.refmod);
+    let HirExpr::Binary { op, lhs, rhs, .. } = expr else {
+        return NegZeroPolicy::NormalizePositiveZero;
+    };
+    if !matches!(op, HirBinOp::Add | HirBinOp::Sub) {
+        return NegZeroPolicy::NormalizePositiveZero;
     }
-    false
+    let same_place = |e: &HirExpr| {
+        matches!(
+            e,
+            HirExpr::Place(p)
+                if (p.item, &p.subscripts, &p.refmod) == (dst.item, &dst.subscripts, &dst.refmod)
+        )
+    };
+    let other_op = if same_place(lhs) {
+        rhs.as_ref()
+    } else if *op == HirBinOp::Add && same_place(rhs) {
+        lhs.as_ref()
+    } else {
+        return NegZeroPolicy::NormalizePositiveZero;
+    };
+    match &dst.effective_ty {
+        HirType::ZonedDecimal { .. } => NegZeroPolicy::PreserveExistingNegZero,
+        HirType::PackedDecimal {
+            digits,
+            scale,
+            unsigned_comp6: coblang_hir::Comp6Mode::StandardComp3,
+            ..
+        } if !has_se
+            && scale.get() == 0
+            && (digits.get() & 1) == 0
+            && is_small_int_addend(other_op) =>
+        {
+            NegZeroPolicy::PackedIntByteCapacity
+        }
+        _ => NegZeroPolicy::NormalizePositiveZero,
+    }
+}
+
+/// Returns `true` when `rhs` is an unscaled 32-bit integer operand (`scale == 0`, `digits <= 9`) eligible for `cob_add_packed_int`.
+///
+/// # Arguments
+///
+/// * `rhs` - Right-hand side [`HirExpr`].
+fn is_small_int_addend(rhs: &HirExpr) -> bool {
+    match rhs {
+        HirExpr::Place(rp) => match &rp.effective_ty {
+            HirType::ZonedDecimal { digits, scale, .. }
+            | HirType::PackedDecimal { digits, scale, .. }
+            | HirType::BinaryInt { digits, scale, .. } => scale.get() == 0 && digits.get() <= 9,
+            _ => false,
+        },
+        HirExpr::Const {
+            value: HirConstValue::Decimal { scale, .. },
+            ..
+        } => scale.get() == 0,
+        _ => false,
+    }
 }
 
 /// Maps [`HirRounding`] to `coblang_decimal::RoundingMode`.
@@ -4439,9 +4941,44 @@ fn lower_initialize<'ctx, 'b, 'e: 'b>(
     let loc = state.loc(span)?;
     for target in targets {
         let tv = lower_place_view(target, block, prog_ctx, state)?;
-        let plan_bytes =
-            build_serialized_init_plan(target, filler, value_mode, prog_ctx.prog, state.interner)?;
-        let (plan_ptr, plan_len) = emit_const_slice(&plan_bytes, block, prog_ctx, state, loc)?;
+        let init_len = if value_mode != HirInitValueMode::DefaultCategory && target.refmod.is_none()
+        {
+            let cap = if target.subscripts.is_empty() {
+                prog_ctx
+                    .prog
+                    .data_items
+                    .get(target.item.as_u32() as usize)
+                    .map_or_else(
+                        || target.effective_ty.static_byte_size(),
+                        |it| it.total_byte_size,
+                    )
+            } else {
+                target.effective_ty.static_byte_size()
+            };
+            emit_i64(i64::from(cap.max(1)), block, prog_ctx, state, loc)
+        } else {
+            tv.len_i64
+        };
+        let (plan_ptr, plan_len) = if let Some(variants) = enumerate_subscripted_init_plans(
+            target,
+            filler,
+            value_mode,
+            prog_ctx.prog,
+            state.interner,
+        )? {
+            select_subscripted_init_plan_slice(
+                target, tv.ptr, &variants, block, prog_ctx, state, loc,
+            )?
+        } else {
+            let plan_bytes = build_serialized_init_plan(
+                target,
+                filler,
+                value_mode,
+                prog_ctx.prog,
+                state.interner,
+            )?;
+            emit_const_slice(&plan_bytes, block, prog_ctx, state, loc)?
+        };
 
         let _ = emit_rt_call(
             RtDispatchTarget::InitBegin,
@@ -4466,7 +5003,7 @@ fn lower_initialize<'ctx, 'b, 'e: 'b>(
         }
         let _ = emit_rt_call(
             RtDispatchTarget::InitExec,
-            &[tv.ptr, tv.len_i64, plan_ptr, plan_len],
+            &[tv.ptr, init_len, plan_ptr, plan_len],
             block,
             prog_ctx,
             state,
@@ -4474,6 +5011,65 @@ fn lower_initialize<'ctx, 'b, 'e: 'b>(
         )?;
     }
     Ok(())
+}
+
+/// Selects the `(plan_ptr, plan_len)` slice matching `sub_ptr`'s byte offset from the unsubscripted table base.
+///
+/// # Arguments
+///
+/// * `target` - Subscripted target [`HirPlace`].
+/// * `sub_ptr` - Lowered element pointer for `target`.
+/// * `variants` - Non-empty [`SubscriptedInitPlan`] entries.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn select_subscripted_init_plan_slice<'ctx, 'b, 'e: 'b>(
+    target: &HirPlace,
+    sub_ptr: Value<'ctx, 'b>,
+    variants: &[SubscriptedInitPlan],
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<(Value<'ctx, 'b>, Value<'ctx, 'b>)> {
+    let mut unsub = target.clone();
+    unsub.subscripts.clear();
+    unsub.refmod = None;
+    unsub.check_mask = ExceptionCheckMask::NONE;
+    let unsub_view = lower_place_view(&unsub, block, prog_ctx, state)?;
+    let sub_addr = crate::lower_m11::emit_ptr_to_i64(sub_ptr, block, prog_ctx, state, loc);
+    let base_addr = crate::lower_m11::emit_ptr_to_i64(unsub_view.ptr, block, prog_ctx, state, loc);
+    let rel_bytes = append_val(
+        block,
+        arith::subi(sub_addr, base_addr, loc),
+        prog_ctx.fallback_val,
+    );
+    let first_bytes = variants
+        .first()
+        .map_or(&[][..], |v| v.plan_bytes.as_slice());
+    let (mut cur_ptr, mut cur_len) = emit_const_slice(first_bytes, block, prog_ctx, state, loc)?;
+    for variant in variants.iter().skip(1) {
+        let (cand_ptr, cand_len) =
+            emit_const_slice(&variant.plan_bytes, block, prog_ctx, state, loc)?;
+        let expected = emit_i64(i64::from(variant.rel_offset), block, prog_ctx, state, loc);
+        let cond = append_val(
+            block,
+            arith::cmpi(state.ctx.raw(), CmpiPredicate::Eq, rel_bytes, expected, loc),
+            prog_ctx.fallback_val,
+        );
+        cur_ptr = append_val(
+            block,
+            arith::select(cond, cand_ptr, cur_ptr, loc),
+            prog_ctx.fallback_val,
+        );
+        cur_len = append_val(
+            block,
+            arith::select(cond, cand_len, cur_len, loc),
+            prog_ctx.fallback_val,
+        );
+    }
+    Ok((cur_ptr, cur_len))
 }
 
 /// Lowers `HirStmt::Display` via staged `DispBegin` / `DispPush*` / `DispFlush` ops.
@@ -4826,7 +5422,24 @@ fn emit_display_scalar_expr<'ctx, 'b, 'e: 'b>(
         loc,
         llvm::LoadStoreOptions::new(),
     ));
-    let spec = make_runtime_field_spec(
+    let ty = if matches!(other, HirExpr::LengthOf(_)) {
+        if matches!(
+            prog_ctx.prog.formatting.sign_convention,
+            coblang_hir::HirSignConvention::IbmMainframe
+                | coblang_hir::HirSignConvention::EbcdicNative
+        ) {
+            HirType::BinaryInt {
+                byte_width: 8,
+                digits: DigitCount::try_new(10).unwrap_or(DigitCount::ONE),
+                scale: ScaleFactor::ZERO,
+                sign: Signedness::Unsigned,
+                endian: BinaryEndianness::Native,
+                trunc: TruncationPolicy::TruncateToPic,
+            }
+        } else {
+            HirType::Index
+        }
+    } else {
         HirType::BinaryInt {
             byte_width: 8,
             digits: DigitCount::try_new(18).unwrap_or(DigitCount::ONE),
@@ -4834,9 +5447,9 @@ fn emit_display_scalar_expr<'ctx, 'b, 'e: 'b>(
             sign: Signedness::Signed,
             endian: BinaryEndianness::Native,
             trunc: TruncationPolicy::TruncateToPic,
-        },
-        prog_ctx.prog.formatting,
-    );
+        }
+    };
+    let spec = make_runtime_field_spec(ty, prog_ctx.prog.formatting);
     let (sp_p, sp_l) = emit_spec_slice(&spec, block, prog_ctx, state, loc)?;
     let eight = emit_i64(8, block, prog_ctx, state, loc);
     let _ = emit_rt_call(
@@ -5313,7 +5926,9 @@ enum CmpClass {
 fn classify_cmp_operand(expr: &HirExpr) -> CmpClass {
     match expr {
         HirExpr::Place(pl) => match pl.effective_ty.category() {
-            DataCategory::Numeric | DataCategory::Index => CmpClass::Numeric,
+            DataCategory::Numeric | DataCategory::Index | DataCategory::BooleanBit => {
+                CmpClass::Numeric
+            }
             _ => CmpClass::NonNumeric,
         },
         HirExpr::Const { value, .. } => match value {
@@ -5683,6 +6298,162 @@ fn emit_body_startup_prologues<'ctx, 'b, 'e: 'b>(
             state,
             loc,
         )?;
+    }
+    if has_independent_segment_alter(env.prog, env.alterable_procs) {
+        emit_segment_alter_prologue(spec.body_ctx, entry_block, prog_ctx, state, loc)?;
+    }
+    Ok(())
+}
+
+/// Conditionally resets `ALTER`able `GO TO` slots in segment `seg` when `entered_fresh` is true.
+///
+/// # Arguments
+///
+/// * `seg` - Independent segment priority (`>= 50`).
+/// * `entered_fresh` - Boolean `i1` value indicating segment transition.
+/// * `i32_ty` - 32-bit integer MLIR type.
+/// * `block` - Body entry block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Body source location.
+fn emit_independent_segment_reset<'ctx, 'b, 'e: 'b>(
+    seg: u8,
+    entered_fresh: Value<'ctx, 'b>,
+    i32_ty: Type<'ctx>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    for (&alt_pid, &init_tgt) in prog_ctx.alterable_procs {
+        let in_same_seg = prog_ctx
+            .prog
+            .procedures
+            .get(alt_pid as usize)
+            .is_some_and(|p| p.segment_priority == seg);
+        if !in_same_seg {
+            continue;
+        }
+        let asym = format!("__cobol_alter_{}_{alt_pid}", prog_ctx.canon_sym);
+        let a_ptr = emit_storage_ptr(&asym, 0, 4, block, prog_ctx, state, loc)?;
+        let cur_tgt = append_val(
+            block,
+            llvm::load(
+                state.ctx.raw(),
+                a_ptr,
+                i32_ty,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ),
+            prog_ctx.fallback_val,
+        );
+        let init_v = emit_i32(init_tgt, block, prog_ctx, state, loc);
+        let next_tgt = append_val(
+            block,
+            arith::select(entered_fresh, init_v, cur_tgt, loc),
+            prog_ctx.fallback_val,
+        );
+        let _ = block.append_operation(llvm::store(
+            state.ctx.raw(),
+            next_tgt,
+            a_ptr,
+            loc,
+            llvm::LoadStoreOptions::new(),
+        ));
+    }
+    Ok(())
+}
+
+/// Updates `@__cobol_active_seg_<sym>` and resets `ALTER`able `GO TO` slots when freshly entering an independent segment (`>= 50`).
+///
+/// # Arguments
+///
+/// * `body_ctx` - Active [`BodyExecContext`].
+/// * `block` - Body entry block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Body source location.
+fn emit_segment_alter_prologue<'ctx, 'b, 'e: 'b>(
+    body_ctx: BodyExecContext,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    let i32_ty: Type<'ctx> = IntegerType::new(state.ctx.raw(), 32).into();
+    let seg_sym = format!("__cobol_active_seg_{}", prog_ctx.canon_sym);
+    let seg_ptr = emit_storage_ptr(&seg_sym, 0, 4, block, prog_ctx, state, loc)?;
+    match body_ctx {
+        BodyExecContext::ProgramEntry => {
+            let neg_one = emit_i32(-1, block, prog_ctx, state, loc);
+            let _ = block.append_operation(llvm::store(
+                state.ctx.raw(),
+                neg_one,
+                seg_ptr,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ));
+        }
+        BodyExecContext::EntryHelper => {
+            let zero = emit_i32(0, block, prog_ctx, state, loc);
+            let _ = block.append_operation(llvm::store(
+                state.ctx.raw(),
+                zero,
+                seg_ptr,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ));
+        }
+        BodyExecContext::Paragraph { pid, .. } => {
+            let seg = prog_ctx
+                .prog
+                .procedures
+                .get(pid as usize)
+                .map_or(0, |p| p.segment_priority);
+            let seg_i32 = emit_i32(i32::from(seg), block, prog_ctx, state, loc);
+            if seg >= 50 {
+                let prev_seg = append_val(
+                    block,
+                    llvm::load(
+                        state.ctx.raw(),
+                        seg_ptr,
+                        i32_ty,
+                        loc,
+                        llvm::LoadStoreOptions::new(),
+                    ),
+                    prog_ctx.fallback_val,
+                );
+                let _ = block.append_operation(llvm::store(
+                    state.ctx.raw(),
+                    seg_i32,
+                    seg_ptr,
+                    loc,
+                    llvm::LoadStoreOptions::new(),
+                ));
+                let entered_fresh = append_val(
+                    block,
+                    arith::cmpi(state.ctx.raw(), CmpiPredicate::Ne, prev_seg, seg_i32, loc),
+                    prog_ctx.fallback_val,
+                );
+                emit_independent_segment_reset(
+                    seg,
+                    entered_fresh,
+                    i32_ty,
+                    block,
+                    prog_ctx,
+                    state,
+                    loc,
+                )?;
+            } else {
+                let _ = block.append_operation(llvm::store(
+                    state.ctx.raw(),
+                    seg_i32,
+                    seg_ptr,
+                    loc,
+                    llvm::LoadStoreOptions::new(),
+                ));
+            }
+        }
     }
     Ok(())
 }

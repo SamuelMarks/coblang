@@ -8,7 +8,7 @@ use coblang_common::{
 };
 use coblang_diag::{
     Diagnostic, DiagnosticCode, DiagnosticSink, DialectConfig, OdoSlidePolicy, PerformReturnStyle,
-    SymbolInterner,
+    SymbolInterner, WarningGroup,
 };
 use coblang_hir::{
     DataCategory, ExceptionCheckMask, HirAdvancing, HirAlphabetTable, HirBinOp, HirCondition,
@@ -38,8 +38,9 @@ use crate::m8_flow::{
 use crate::picture::PictureContext;
 use crate::symbols::{ProcedureEntry, ResolvedSymbol, SymbolCandidate, SymbolTable};
 use crate::typecheck::{
-    EditedTargetPolicy, validate_arith_category, validate_move_compatibility,
-    validate_subscripts_and_refmod,
+    EditedTargetPolicy, ElementaryRefModPolicy, ItemLengthBounds, RefModCheckOptions,
+    SubscriptArityPolicy, check_move_storage_overlap, eval_static_condition,
+    validate_arith_category, validate_dialect_move_semantics, validate_place_subscripts_and_refmod,
 };
 
 /// Canonical names pre-interned once per compilation group for HIR synthesis.
@@ -446,22 +447,34 @@ fn create_unit_scope_and_preload(
     (scope, preloaded)
 }
 
-/// Lowers a single unit's divisions into a [`HirProgram`].
+/// Tuple bundling solved `SPECIAL-NAMES`, `PictureContext`, data layout, and file connectors.
+type SolvedUnitDataAndFiles = (
+    crate::special_names_hir::LoweredSpecialNames,
+    PictureContext,
+    SolvedDataLayout,
+    Vec<HirFileConnector>,
+);
+
+/// Solves `SPECIAL-NAMES`, `DATA DIVISION` layout, and `FILE-CONTROL` connectors for a unit.
 ///
 /// # Arguments
 ///
 /// * `parts` - [`UnitAstSlice`] containing divisions.
-/// * `parent_hir` - Optional enclosing parent [`HirProgram`] for nested `IS GLOBAL` inheritance.
+/// * `unit_id` - Program unit identifier.
+/// * `scope` - Unit lexical [`ScopeId`].
+/// * `preloaded` - Inherited `IS GLOBAL` [`SolvedDataLayout`].
 /// * `env` - Group lowering environment.
-pub(crate) fn lower_unit_parts(
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning or layout resolution fails.
+fn solve_unit_data_and_files(
     parts: &UnitAstSlice<'_>,
-    parent_hir: Option<&HirProgram>,
+    unit_id: ProgramUnitId,
+    scope: ScopeId,
+    preloaded: SolvedDataLayout,
     env: &mut GroupLowerEnv<'_>,
-) -> Result<HirProgram> {
-    let unit_id = ProgramUnitId::new(env.next_unit_id);
-    env.next_unit_id = env.next_unit_id.saturating_add(1);
-    let (scope, preloaded) = create_unit_scope_and_preload(parent_hir, &mut env.symtab);
-
+) -> Result<SolvedUnitDataAndFiles> {
     let sn_tables = crate::special_names_hir::build_special_names_tables_with_dialect(
         parts.env,
         env.dialect,
@@ -486,7 +499,7 @@ pub(crate) fn lower_unit_parts(
         env.sink,
     )?;
     let mut items_for_same = layout.items.clone();
-    let mut files = {
+    let files = {
         let fenv = crate::m14_fileio::FileResolveEnv {
             unit_id,
             scope,
@@ -506,17 +519,41 @@ pub(crate) fn lower_unit_parts(
         )
     };
     layout.items = items_for_same;
+    Ok((sn_tables, pic_ctx, layout, files))
+}
+
+/// Lowers a single unit's divisions into a [`HirProgram`].
+///
+/// # Arguments
+///
+/// * `parts` - [`UnitAstSlice`] containing divisions.
+/// * `parent_hir` - Optional enclosing parent [`HirProgram`] for nested `IS GLOBAL` inheritance.
+/// * `env` - Group lowering environment.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if layout solving, repository binding, or body lowering fails.
+pub(crate) fn lower_unit_parts(
+    parts: &UnitAstSlice<'_>,
+    parent_hir: Option<&HirProgram>,
+    env: &mut GroupLowerEnv<'_>,
+) -> Result<HirProgram> {
+    let normalized_proc_opt =
+        crate::m09a_verbs::split_alt_entries_into_paragraphs(parts.proc_div, env.interner);
+    let effective_proc = normalized_proc_opt.as_ref().unwrap_or(parts.proc_div);
+    let effective_parts = UnitAstSlice {
+        proc_div: effective_proc,
+        ..*parts
+    };
+    let parts = &effective_parts;
+
+    let unit_id = ProgramUnitId::new(env.next_unit_id);
+    env.next_unit_id = env.next_unit_id.saturating_add(1);
+    let (scope, preloaded) = create_unit_scope_and_preload(parent_hir, &mut env.symtab);
+    let (sn_tables, pic_ctx, mut layout, mut files) =
+        solve_unit_data_and_files(parts, unit_id, scope, preloaded, env)?;
     let section_ends = register_procedures(parts.proc_div, scope, &mut env.symtab);
-    let normal_proc_cnt = u32::try_from(
-        parts.proc_div.paragraphs.len()
-            + parts
-                .proc_div
-                .sections
-                .iter()
-                .map(|s| 1 + s.paragraphs.len())
-                .sum::<usize>(),
-    )
-    .unwrap_or(0);
+    let normal_proc_cnt = count_normal_procedures(parts.proc_div);
     let fallthrough_limit_pid =
         (!parts.proc_div.declaratives.is_empty()).then_some(ProcedureId::new(normal_proc_cnt));
     let inherited_decls: &[coblang_hir::HirDeclarativeRule] =
@@ -600,11 +637,29 @@ pub(crate) fn lower_unit_parts(
     ))
 }
 
+/// Counts non-declarative paragraphs and section headers in `proc_div`.
+///
+/// # Arguments
+///
+/// * `proc_div` - Unit [`ProcedureDivision`].
+#[must_use]
+fn count_normal_procedures(proc_div: &ProcedureDivision) -> u32 {
+    u32::try_from(
+        proc_div.paragraphs.len()
+            + proc_div
+                .sections
+                .iter()
+                .map(|s| 1 + s.paragraphs.len())
+                .sum::<usize>(),
+    )
+    .unwrap_or(0)
+}
+
 /// Tuple bundling unit body output artifacts (`report_plans`, `screen_plans`, `screen_special_regs`, `entry_statements`, `procedures`).
 type LoweredUnitBodyArtifacts = (
     Vec<coblang_hir::HirReportPlan>,
     Vec<coblang_hir::HirScreenPlan>,
-    Option<coblang_hir::HirScreenSpecialRegs>,
+    coblang_hir::HirScreenSpecialRegs,
     Vec<HirStmt>,
     Vec<HirParagraph>,
 );
@@ -632,12 +687,12 @@ fn lower_unit_body_with_ctx(
         &mut SolvedDataLayout,
         &mut [HirFileConnector],
         &[coblang_hir::HirDeclarativeRule],
-        &BTreeMap<SymbolId, ProcedureId>,
+        &[ProcedureId],
     ),
     tables_and_repos: (
-        &crate::special_names_hir::SpecialNamesTables,
+        &crate::special_names_hir::LoweredSpecialNames,
         &crate::intrinsics::UnitRepositoryScope,
-        &crate::m20_xml_json_oo::UnitOoRepository,
+        &crate::m20_xml_json_oo::OoRepoBindings,
     ),
     catalogs: (
         crate::m18_report::UnitReportCatalog,
@@ -665,6 +720,7 @@ fn lower_unit_body_with_ctx(
             unit_orig_name,
             is_function_unit,
             layout,
+            linkage_entries: &parts.data.linkage,
             files,
             declaratives,
             symtab: &env.symtab,
@@ -740,7 +796,7 @@ type FinalizeProgramCollections = (
     Vec<(ReportId, SymbolId)>,
     Vec<coblang_hir::HirReportPlan>,
     Vec<coblang_hir::HirScreenPlan>,
-    Option<coblang_hir::HirScreenSpecialRegs>,
+    coblang_hir::HirScreenSpecialRegs,
     Vec<HirStmt>,
     Vec<HirParagraph>,
     Vec<coblang_hir::HirDeclarativeRule>,
@@ -760,7 +816,7 @@ type FinalizeProgramCollections = (
 fn finalize_hir_program(
     parts: &UnitAstSlice<'_>,
     meta: (ProgramUnitId, ScopeId, PictureContext, Option<ProcedureId>),
-    sn_tables: crate::special_names_hir::SpecialNamesTables,
+    sn_tables: crate::special_names_hir::LoweredSpecialNames,
     layout: SolvedDataLayout,
     files: Vec<HirFileConnector>,
     collections: FinalizeProgramCollections,
@@ -802,12 +858,19 @@ fn finalize_hir_program(
         env.interner,
         env.sink,
     );
+    let segment_limit = parts
+        .env
+        .configuration
+        .segment_limit
+        .unwrap_or(50)
+        .clamp(1, 50);
     HirProgram {
         id: unit_id,
         scope,
         name: parts.name,
         formatting,
         perform_style,
+        segment_limit,
         odo_slide,
         recursivity,
         initial_state,
@@ -817,6 +880,7 @@ fn finalize_hir_program(
         switches: sn_tables.switches,
         files,
         data_items: layout.items,
+        table_init_values: layout.table_init_values,
         conditions_88: layout.conditions_88,
         reports,
         report_plans,
@@ -833,26 +897,24 @@ fn finalize_hir_program(
     }
 }
 
-/// Resolves `PROCEDURE DIVISION USING / CHAINING / RETURNING` header symbols into [`coblang_hir::HirUsingParam`]s.
+/// Resolves a slice of AST [`coblang_syntax::ast::UsingParam`]s against `linkage` and `symtab`.
 ///
 /// # Arguments
 ///
-/// * `header` - Parsed [`coblang_syntax::ast::ProcedureHeader`].
+/// * `using_params` - AST `USING` formal parameter declarations.
 /// * `linkage` - Parsed `LINKAGE SECTION` entries.
-/// * `prog_span` - Enclosing program span.
 /// * `scope` - Program lexical scope.
 /// * `symtab` - Symbol table.
 /// * `interner` - Symbol interner.
 /// * `sink` - Diagnostic sink.
-fn resolve_proc_header_params(
-    header: &coblang_syntax::ast::ProcedureHeader,
+pub(crate) fn resolve_using_param_slice(
+    using_params: &[coblang_syntax::ast::UsingParam],
     linkage: &[coblang_syntax::ast::DataEntry],
-    prog_span: SourceSpan,
     scope: ScopeId,
     symtab: &SymbolTable,
     interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
-) -> (Vec<coblang_hir::HirUsingParam>, Option<DataItemId>) {
+) -> Vec<coblang_hir::HirUsingParam> {
     use coblang_hir::{
         HirParamLengthMode, HirParamOptionality, HirParamSource, HirPassingMode, HirUsingParam,
     };
@@ -867,9 +929,8 @@ fn resolve_proc_header_params(
         })
         .collect();
 
-    let mut using_out =
-        Vec::with_capacity(header.using_params.len() + header.chaining_params.len());
-    for up in &header.using_params {
+    let mut using_out = Vec::with_capacity(using_params.len());
+    for up in using_params {
         if let Some(ResolvedSymbol::DataItem(item)) =
             symtab.resolve_symbol(scope, up.name, &[], up.span, interner, sink)
         {
@@ -897,6 +958,35 @@ fn resolve_proc_header_params(
             });
         }
     }
+    using_out
+}
+
+/// Resolves `PROCEDURE DIVISION USING / CHAINING / RETURNING` header symbols into [`coblang_hir::HirUsingParam`]s.
+///
+/// # Arguments
+///
+/// * `header` - Parsed [`coblang_syntax::ast::ProcedureHeader`].
+/// * `linkage` - Parsed `LINKAGE SECTION` entries.
+/// * `prog_span` - Enclosing program span.
+/// * `scope` - Program lexical scope.
+/// * `symtab` - Symbol table.
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+fn resolve_proc_header_params(
+    header: &coblang_syntax::ast::ProcedureHeader,
+    linkage: &[coblang_syntax::ast::DataEntry],
+    prog_span: SourceSpan,
+    scope: ScopeId,
+    symtab: &SymbolTable,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) -> (Vec<coblang_hir::HirUsingParam>, Option<DataItemId>) {
+    use coblang_hir::{
+        HirParamLengthMode, HirParamOptionality, HirParamSource, HirPassingMode, HirUsingParam,
+    };
+
+    let mut using_out =
+        resolve_using_param_slice(&header.using_params, linkage, scope, symtab, interner, sink);
     for &ch_sym in &header.chaining_params {
         if let Some(ResolvedSymbol::DataItem(item)) =
             symtab.resolve_symbol(scope, ch_sym, &[], prog_span, interner, sink)
@@ -971,6 +1061,7 @@ fn lower_procedure_division(
             id: pid,
             name: para.name,
             kind: HirProcKind::Paragraph,
+            segment_priority: 0,
             section_end: pid,
             statements,
             span: para.span,
@@ -978,6 +1069,7 @@ fn lower_procedure_division(
     }
 
     for sec in &proc_div.sections {
+        let sec_prio = sec.segment_priority.unwrap_or(0).min(99);
         let sec_pid = ProcedureId::new(proc_idx);
         let para_count = u32::try_from(sec.paragraphs.len()).unwrap_or(0);
         let sec_last_pid = ProcedureId::new(proc_idx + para_count);
@@ -995,6 +1087,7 @@ fn lower_procedure_division(
             id: sec_pid,
             name: sec.name,
             kind: HirProcKind::SectionHeader,
+            segment_priority: sec_prio,
             section_end: sec_last_pid,
             statements: sec_stmts,
             span: sec.span,
@@ -1011,6 +1104,7 @@ fn lower_procedure_division(
                 id: pid,
                 name: para.name,
                 kind: HirProcKind::Paragraph,
+                segment_priority: sec_prio,
                 section_end: sec_last_pid,
                 statements,
                 span: para.span,
@@ -1056,6 +1150,7 @@ fn lower_declarative_sections(
             id: decl_pid,
             name: decl.name,
             kind: HirProcKind::SectionHeader,
+            segment_priority: 0,
             section_end: decl_last_pid,
             statements: decl_stmts,
             span: decl.span,
@@ -1072,6 +1167,7 @@ fn lower_declarative_sections(
                 id: pid,
                 name: para.name,
                 kind: HirProcKind::Paragraph,
+                segment_priority: 0,
                 section_end: decl_last_pid,
                 statements,
                 span: para.span,
@@ -1154,6 +1250,20 @@ fn register_special_names(
                 },
             );
         }
+    }
+    for loc_decl in &sn.locales {
+        let loc_str = interner
+            .resolve_original(loc_decl.locale_name)
+            .unwrap_or("C");
+        symtab.insert_symbol(
+            scope,
+            loc_decl.mnemonic,
+            SymbolCandidate {
+                target: ResolvedSymbol::Constant(HirConstValue::Bytes(loc_str.as_bytes().to_vec())),
+                qualifiers: Vec::new(),
+                visibility: GlobalVisibility::Local,
+            },
+        );
     }
 }
 
@@ -1275,6 +1385,8 @@ pub(crate) struct UnitLowerCtx<'a> {
     pub(crate) is_function_unit: bool,
     /// Solved Data Division layout (mutable to allow compiler-synthesized temporaries).
     pub(crate) layout: &'a mut SolvedDataLayout,
+    /// Parsed `LINKAGE SECTION` AST entries (for `ANY LENGTH` resolution on `ENTRY ... USING`).
+    pub(crate) linkage_entries: &'a [coblang_syntax::ast::DataEntry],
     /// Resolved unit file connectors (mutable for `WRITE ... ADVANCING` print-mode promotion).
     pub(crate) files: &'a mut [HirFileConnector],
     /// Active local and inherited `GLOBAL` file `DECLARATIVES` rules.
@@ -1817,9 +1929,24 @@ fn lower_checked_high_partition_a(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut
         } => {
             lower_evaluate_stmt(subjects, branches, when_other, *span, out, ctx);
         }
-        Stmt::Exhibit { operands, span, .. } => {
-            check_expr_list(operands, ctx);
-            push_high_op("EXHIBIT", *span, out, ctx);
+        Stmt::Exhibit {
+            named,
+            changed,
+            operands,
+            upon,
+            span,
+        } => {
+            crate::m09a_verbs::lower_exhibit_stmt(
+                &crate::m09a_verbs::ExhibitStmtSpec {
+                    named: *named,
+                    changed: *changed,
+                    operands,
+                    upon: *upon,
+                    span: *span,
+                },
+                out,
+                ctx,
+            );
         }
         Stmt::Free { targets, span } => {
             crate::m11_pointers::lower_free_stmt(targets, *span, out, ctx);
@@ -1962,8 +2089,7 @@ fn lower_checked_high_partition_c(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut
             );
         }
         Stmt::Validate { targets, span } => {
-            check_place_list(targets, ctx);
-            push_high_op("VALIDATE", *span, out, ctx);
+            crate::m09a_verbs::lower_validate_stmt(targets, *span, out, ctx);
         }
         Stmt::Write {
             record,
@@ -2004,21 +2130,27 @@ fn lower_pure_high_partition(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut Unit
             dispositions,
             span,
         } => crate::m14_fileio::lower_close_stmt(files, dispositions, *span, out, ctx),
-        Stmt::Commit { span } => push_high_op("COMMIT", *span, out, ctx),
+        Stmt::Commit { span } => crate::m09a_verbs::lower_tx_control_stmt(
+            crate::m09a_verbs::TxControlKind::Commit,
+            *span,
+            out,
+            ctx,
+        ),
         Stmt::Continue {
             after_seconds: Some(sec_expr),
             span,
-        } => {
-            let _ = lower_expr_with_cat(sec_expr, ctx);
-            push_high_op("CONTINUE", *span, out, ctx);
-        }
+        } => crate::m09a_verbs::lower_continue_after_stmt(sec_expr, *span, out, ctx),
         Stmt::Delete {
             files,
             kind,
             handlers,
             span,
         } => crate::m14_fileio::lower_delete_stmt(files, *kind, handlers, *span, out, ctx),
-        Stmt::Entry { span, .. } => push_high_op("ENTRY", *span, out, ctx),
+        Stmt::Entry {
+            entry_name,
+            using_params,
+            span,
+        } => crate::m09a_verbs::lower_entry_stmt(*entry_name, using_params, *span, out, ctx),
         Stmt::Exit { kind, span } => lower_exit_stmt(kind, *span, out, ctx),
         Stmt::Generate { target, span } => {
             let r_cat = ctx.report_catalog;
@@ -2193,12 +2325,17 @@ fn lower_pure_high_partition_b(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut Un
                 ctx,
             );
         }
-        Stmt::Rollback { span } => push_high_op("ROLLBACK", *span, out, ctx),
+        Stmt::Rollback { span } => crate::m09a_verbs::lower_tx_control_stmt(
+            crate::m09a_verbs::TxControlKind::Rollback,
+            *span,
+            out,
+            ctx,
+        ),
         _ => lower_pure_high_partition_c(stmt, out, ctx),
     }
 }
 
-/// Lowers `SORT` through `XML-PARSE` high-level verbs.
+/// Lowers `SORT` through `UNLOCK` high-level verbs.
 ///
 /// # Arguments
 ///
@@ -2281,6 +2418,19 @@ fn lower_pure_high_partition_c(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut Un
         Stmt::Unlock { file, span } => {
             crate::m14_fileio::lower_unlock_stmt(*file, *span, out, ctx);
         }
+        _ => lower_pure_high_partition_d(stmt, out, ctx),
+    }
+}
+
+/// Lowers `XML-GENERATE` and `XML-PARSE` high-level verbs.
+///
+/// # Arguments
+///
+/// * `stmt` - AST statement.
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Unit lowering context.
+fn lower_pure_high_partition_d(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut UnitLowerCtx<'_>) {
+    match stmt {
         Stmt::XmlGenerate {
             destination,
             source,
@@ -2384,7 +2534,27 @@ pub(crate) fn lower_move_stmt(
     for dst_ref in targets {
         if let Some(dst_place) = resolve_place(dst_ref, ctx) {
             let dst_cat = dst_place.effective_ty.category();
-            validate_move_compatibility(mode, source, src_cat, dst_cat, span, ctx.sink);
+            validate_dialect_move_semantics(
+                source,
+                &src_hir,
+                src_cat,
+                dst_cat,
+                ctx.dialect,
+                span,
+                ctx.sink,
+            );
+            check_move_storage_overlap(
+                source,
+                &src_hir,
+                dst_ref,
+                &dst_place,
+                ctx.layout,
+                Some((ctx.scope, ctx.symtab)),
+                ctx.interner,
+                ctx.dialect.constant_folding,
+                span,
+                ctx.sink,
+            );
             out.push(HirStmt::Move {
                 src: src_hir.clone(),
                 dst: dst_place,
@@ -2480,11 +2650,27 @@ fn lower_if_stmt(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
+    let static_cond = eval_static_condition(
+        condition,
+        Some((ctx.scope, ctx.symtab)),
+        ctx.interner,
+        ctx.dialect.constant_folding,
+    );
     let cond = lower_condition(condition, ctx);
     let mut tb = Vec::new();
     let mut eb = Vec::new();
+    let then_diag_idx = ctx.sink.diagnostics().len();
     lower_stmt_slice(then_body, &mut tb, ctx);
+    if static_cond == Some(false) {
+        ctx.sink
+            .downgrade_errors_since(then_diag_idx, WarningGroup::Obsolete);
+    }
+    let else_diag_idx = ctx.sink.diagnostics().len();
     lower_stmt_slice(else_body, &mut eb, ctx);
+    if static_cond == Some(true) {
+        ctx.sink
+            .downgrade_errors_since(else_diag_idx, WarningGroup::Obsolete);
+    }
     out.push(HirStmt::If {
         cond,
         then_body: tb,
@@ -2645,15 +2831,7 @@ fn lower_stop_stmt(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
-    let code = match kind {
-        StopKind::Run(Some(e)) | StopKind::Literal(e) => Some(lower_expr_with_cat(e, ctx).0),
-        StopKind::Run(None) => None,
-    };
-    out.push(HirStmt::Return {
-        mode: HirReturnMode::StopRun,
-        code,
-        span,
-    });
+    crate::m09a_verbs::lower_stop_stmt_m09a(kind, span, out, ctx);
 }
 
 /// Validates and lowers `SET` statements.
@@ -3069,30 +3247,6 @@ fn emit_inplace_arith_targets(
     }
 }
 
-/// Validates a slice of expressions (`CANCEL`, `EXHIBIT`).
-///
-/// # Arguments
-///
-/// * `exprs` - Expression list.
-/// * `ctx` - Unit lowering context.
-fn check_expr_list(exprs: &[Expr], ctx: &mut UnitLowerCtx<'_>) {
-    for e in exprs {
-        let _ = lower_expr_with_cat(e, ctx);
-    }
-}
-
-/// Validates a slice of data places (`FREE`, `VALIDATE`).
-///
-/// # Arguments
-///
-/// * `places` - Data reference list.
-/// * `ctx` - Unit lowering context.
-fn check_place_list(places: &[DataRef], ctx: &mut UnitLowerCtx<'_>) {
-    for p in places {
-        let _ = resolve_place(p, ctx);
-    }
-}
-
 /// Lowers an `INITIALIZE` statement (including `WITH FILLER`, `TO VALUE`, and `REPLACING`) into [`HirStmt::Initialize`].
 ///
 /// # Arguments
@@ -3115,7 +3269,12 @@ fn lower_initialize_stmt(
 ) {
     let resolved_targets: Vec<HirPlace> = targets
         .iter()
-        .filter_map(|t| resolve_place(t, ctx))
+        .filter_map(|t| match value_mode {
+            InitializeValueMode::CategoryDefault => resolve_place(t, ctx),
+            InitializeValueMode::DefinedValue | InitializeValueMode::CategoryDefinedValue(_) => {
+                resolve_place_allow_table(t, ctx)
+            }
+        })
         .collect();
     let mut lowered_reps = Vec::with_capacity(replacing.len());
     for (cat_sym, rep_expr) in replacing {
@@ -3125,16 +3284,24 @@ fn lower_initialize_stmt(
             lowered_reps.push((cat, e_hir));
         }
     }
+    let hir_val_mode = match value_mode {
+        InitializeValueMode::CategoryDefault => HirInitValueMode::DefaultCategory,
+        InitializeValueMode::DefinedValue => HirInitValueMode::RestoreValue,
+        InitializeValueMode::CategoryDefinedValue(cat_sym) => {
+            let cat_name = ctx.interner.resolve_canonical(cat_sym).unwrap_or("");
+            parse_init_category_name(cat_name).map_or(
+                HirInitValueMode::RestoreValue,
+                HirInitValueMode::RestoreCategory,
+            )
+        }
+    };
     out.push(HirStmt::Initialize {
         targets: resolved_targets,
         filler: match filler {
             InitializeFillerMode::ExcludeFiller => HirInitFiller::ExcludeFiller,
             InitializeFillerMode::IncludeFiller => HirInitFiller::IncludeFiller,
         },
-        value_mode: match value_mode {
-            InitializeValueMode::CategoryDefault => HirInitValueMode::DefaultCategory,
-            InitializeValueMode::DefinedValue => HirInitValueMode::RestoreValue,
-        },
+        value_mode: hir_val_mode,
         replacements: lowered_reps,
         span,
     });
@@ -3214,7 +3381,8 @@ fn lower_move_corresponding(
         return;
     };
     let src_id = src_grp.id;
-    if src_grp.ty.category() != DataCategory::Group {
+    let src_not_group = src_grp.ty.category() != DataCategory::Group || src_ref.refmod.is_some();
+    if src_not_group {
         ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,
             Some(src_ref.span),
@@ -3227,7 +3395,7 @@ fn lower_move_corresponding(
             continue;
         };
         let dst_id = dst_grp.id;
-        if dst_grp.ty.category() != DataCategory::Group {
+        if dst_grp.ty.category() != DataCategory::Group || dst_ref.refmod.is_some() {
             ctx.sink.emit(Diagnostic::error(
                 DiagnosticCode::E0008TypeMismatch,
                 Some(dst_ref.span),
@@ -3235,7 +3403,19 @@ fn lower_move_corresponding(
             ));
             continue;
         }
+        if src_not_group {
+            continue;
+        }
+        let before_len = out.len();
         emit_matching_children_moves(src_id, dst_id, span, out, ctx.layout);
+        if out.len() == before_len {
+            ctx.sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::Obsolete,
+                Some(span),
+                String::from("no CORRESPONDING items found"),
+            ));
+        }
     }
 }
 
@@ -3640,6 +3820,39 @@ fn lower_binary_expr(
 /// * `dref` - AST data reference.
 /// * `ctx` - Unit lowering context.
 pub(crate) fn resolve_place(dref: &DataRef, ctx: &mut UnitLowerCtx<'_>) -> Option<HirPlace> {
+    let policy = if dref.modifier == DataRefModifier::Plain {
+        SubscriptArityPolicy::RequireAllSubscripts
+    } else {
+        SubscriptArityPolicy::AllowUnsubscriptedTable
+    };
+    resolve_place_with_policy(dref, policy, ctx)
+}
+
+/// Resolves a [`DataRef`] into a [`HirPlace`] while permitting zero subscripts on `OCCURS` table items.
+///
+/// # Arguments
+///
+/// * `dref` - AST data reference.
+/// * `ctx` - Unit lowering context.
+pub(crate) fn resolve_place_allow_table(
+    dref: &DataRef,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> Option<HirPlace> {
+    resolve_place_with_policy(dref, SubscriptArityPolicy::AllowUnsubscriptedTable, ctx)
+}
+
+/// Resolves a [`DataRef`] into a [`HirPlace`] under an explicit [`SubscriptArityPolicy`].
+///
+/// # Arguments
+///
+/// * `dref` - AST data reference.
+/// * `arity_policy` - Policy governing unsubscripted table items.
+/// * `ctx` - Unit lowering context.
+fn resolve_place_with_policy(
+    dref: &DataRef,
+    arity_policy: SubscriptArityPolicy,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> Option<HirPlace> {
     let res = ctx.symtab.resolve_symbol(
         ctx.scope,
         dref.name.base,
@@ -3649,6 +3862,13 @@ pub(crate) fn resolve_place(dref: &DataRef, ctx: &mut UnitLowerCtx<'_>) -> Optio
         ctx.sink,
     )?;
     let ResolvedSymbol::DataItem(item_id) = res else {
+        if let Some(rm) = &dref.refmod {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
+                Some(rm.span),
+                String::from("condition-name or file cannot be reference modified"),
+            ));
+        }
         ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,
             Some(dref.span),
@@ -3661,27 +3881,55 @@ pub(crate) fn resolve_place(dref: &DataRef, ctx: &mut UnitLowerCtx<'_>) -> Optio
         .get(item_id.as_u32() as usize)
         .cloned()
         .map(|item| {
-            let effective_ty = validate_subscripts_and_refmod(dref, &item, ctx.interner, ctx.sink);
-            let subscripts = dref
+            let sub_relax = match ctx.dialect.screen_conflict_policy {
+                coblang_diag::ScreenConflictPolicy::StrictError => {
+                    coblang_diag::RelaxedSyntaxMode::Strict
+                }
+                coblang_diag::ScreenConflictPolicy::RelaxedWarning => {
+                    coblang_diag::RelaxedSyntaxMode::Relaxed
+                }
+            };
+            let length_bounds = if ctx.layout.dynamic_length_items.contains(&item.id) {
+                ItemLengthBounds::DynamicAnyLength
+            } else {
+                ItemLengthBounds::Static
+            };
+            let rm_opts = RefModCheckOptions {
+                elem_policy: ElementaryRefModPolicy::AllowComputational,
+                length_bounds,
+                folding: ctx.dialect.constant_folding,
+                const_env: Some((ctx.scope, ctx.symtab)),
+            };
+            let effective_ty = validate_place_subscripts_and_refmod(
+                dref,
+                &item,
+                arity_policy,
+                sub_relax,
+                &rm_opts,
+                ctx.interner,
+                ctx.sink,
+            );
+            let mut subscripts: Vec<(HirExpr, u32)> = dref
                 .subscripts
                 .iter()
                 .enumerate()
                 .map(|(i, sub)| {
                     let stride = item.dimensions.get(i).map_or(1, |d| d.element_byte_stride);
-                    let expr = match sub {
-                        SubscriptItem::Expr(e) => lower_expr_with_cat(e, ctx).0,
-                        SubscriptItem::AllWildcard(sp) => HirExpr::Const {
-                            value: HirConstValue::Decimal {
-                                text: ctx.builtins.get("1"),
-                                scale: ScaleFactor::ZERO,
-                                sign: HirDecimalSign::UnsignedOrEmbedded,
-                            },
-                            span: *sp,
-                        },
-                    };
-                    (expr, stride)
+                    (lower_single_subscript_item(sub, ctx), stride)
                 })
                 .collect();
+
+            if arity_policy == SubscriptArityPolicy::RequireAllSubscripts
+                && sub_relax == coblang_diag::RelaxedSyntaxMode::Relaxed
+                && subscripts.len() < item.dimensions.len()
+            {
+                pad_relaxed_missing_subscripts(
+                    &mut subscripts,
+                    &item.dimensions,
+                    ctx.builtins.get("1"),
+                    dref.span,
+                );
+            }
 
             let refmod = dref.refmod.as_ref().map(|rm| HirRefMod {
                 offset: Box::new(lower_expr_with_cat(&rm.offset, ctx).0),
@@ -3706,6 +3954,65 @@ pub(crate) fn resolve_place(dref: &DataRef, ctx: &mut UnitLowerCtx<'_>) -> Optio
                 span: dref.span,
             }
         })
+}
+
+/// Lowers a single [`SubscriptItem`] (`Expr` or `ALL`) and validates integer/index category.
+///
+/// # Arguments
+///
+/// * `sub` - Parsed [`SubscriptItem`].
+/// * `ctx` - Unit lowering context.
+fn lower_single_subscript_item(sub: &SubscriptItem, ctx: &mut UnitLowerCtx<'_>) -> HirExpr {
+    match sub {
+        SubscriptItem::Expr(e) => {
+            let (sub_expr, sub_cat) = lower_expr_with_cat(e, ctx);
+            if !matches!(sub_cat, DataCategory::Numeric | DataCategory::Index) {
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0008TypeMismatch,
+                    Some(e.span()),
+                    format!("subscript must be a numeric integer or index, found `{sub_cat:?}`"),
+                ));
+            }
+            sub_expr
+        }
+        SubscriptItem::AllWildcard(sp) => HirExpr::Const {
+            value: HirConstValue::Decimal {
+                text: ctx.builtins.get("1"),
+                scale: ScaleFactor::ZERO,
+                sign: HirDecimalSign::UnsignedOrEmbedded,
+            },
+            span: *sp,
+        },
+    }
+}
+
+/// Pads omitted trailing subscripts with index `1` when relaxed subscript arity is active.
+///
+/// # Arguments
+///
+/// * `subscripts` - Mutable lowered `(expr, stride)` subscript list.
+/// * `dims` - Declared [`coblang_hir::HirOccursDim`] table dimensions.
+/// * `one_sym` - Interned `"1"` constant symbol.
+/// * `span` - Reference [`SourceSpan`].
+fn pad_relaxed_missing_subscripts(
+    subscripts: &mut Vec<(HirExpr, u32)>,
+    dims: &[coblang_hir::HirOccursDim],
+    one_sym: SymbolId,
+    span: SourceSpan,
+) {
+    for dim in dims.iter().skip(subscripts.len()) {
+        subscripts.push((
+            HirExpr::Const {
+                value: HirConstValue::Decimal {
+                    text: one_sym,
+                    scale: ScaleFactor::ZERO,
+                    sign: HirDecimalSign::UnsignedOrEmbedded,
+                },
+                span,
+            },
+            dim.element_byte_stride,
+        ));
+    }
 }
 
 /// Lowers and desugars an AST [`Condition`] (including `88` condition-names and abbreviated relations!).
@@ -3868,6 +4175,13 @@ pub(crate) fn expand_condition_ref(dref: &DataRef, ctx: &mut UnitLowerCtx<'_>) -
     };
     match res {
         ResolvedSymbol::Condition88(idx) => {
+            if let Some(rm) = &dref.refmod {
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0008TypeMismatch,
+                    Some(rm.span),
+                    String::from("condition-name cannot be reference modified"),
+                ));
+            }
             let (parent_id, ranges) = ctx
                 .layout
                 .conditions_88

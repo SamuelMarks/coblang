@@ -150,14 +150,11 @@ fn compile_alphabet_with_dialect(
     dialect: &coblang_diag::DialectConfig,
     interner: &SymbolInterner,
 ) -> HirAlphabetTable {
-    let ranks = if let Some(builtin) =
-        crate::m17_charset::compile_builtin_alphabet_ranks(&decl.kind, dialect)
-    {
-        builtin
-    } else if let AlphabetKind::Custom(specs) = &decl.kind {
-        compile_custom_alphabet_specs(specs, interner)
-    } else {
-        ASCII_TO_CP037.to_vec()
+    let ranks = match &decl.kind {
+        AlphabetKind::Custom(specs) => compile_custom_alphabet_specs(specs, interner),
+        other => {
+            crate::m17_charset::compile_builtin_alphabet_ranks(other, dialect).unwrap_or_default()
+        }
     };
     HirAlphabetTable {
         name: decl.name,

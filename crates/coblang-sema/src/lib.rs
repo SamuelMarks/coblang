@@ -6,6 +6,8 @@ pub mod intrinsics;
 pub mod layout;
 /// AST-to-HIR desugaring pass (`CORRESPONDING`, `88` conditions, abbreviated relations).
 pub mod lower_hir;
+/// Milestone `09A` HIR desugaring (`STOP literal`, `CONTINUE AFTER`, `COMMIT`/`ROLLBACK`, `SET LOCALE`, `EXHIBIT`).
+mod m09a_verbs;
 /// Milestone M10 string, inspect, transform, and extended `ACCEPT` / `DISPLAY UPON ENVIRONMENT-*` lowering.
 mod m10_strings;
 /// Milestone M11 pointers, `SET` pointer/address/entry operations, `ALLOCATE`, and `FREE` lowering.

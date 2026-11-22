@@ -1,6 +1,7 @@
 //! Semantic validation and HIR lowering for Milestone M20 (`XML GENERATE`/`PARSE`, `JSON GENERATE`/`PARSE`, and Object-Oriented COBOL `CLASS-ID`/`INTERFACE-ID`/`INVOKE`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::ControlFlow;
 
 use coblang_common::{DataItemId, Dialect, LevelNumber, Result, SourceSpan, SymbolId};
 use coblang_diag::{
@@ -1112,6 +1113,7 @@ fn wrap_entries_under_group(
             length_mode: coblang_syntax::ast::LengthVariability::Fixed,
             type_role: coblang_syntax::ast::TypeRole::DataInstance,
             special_names_role: None,
+            validation: None,
         },
         clause_counts: DataClauseCounts::default(),
         span,
@@ -1506,11 +1508,11 @@ type ResolvedOoReceiver = (HirOoReceiver, Option<String>, Option<HirOoCompartmen
 fn try_resolve_plain_oo_word(
     dref: &DataRef,
     ctx: &mut UnitLowerCtx<'_>,
-) -> Option<Option<ResolvedOoReceiver>> {
+) -> ControlFlow<Option<ResolvedOoReceiver>> {
     let word = sym_canon(dref.name.base, ctx.interner);
     if word == "SELF" {
         if let Some(menv) = ctx.oo_method {
-            return Some(Some((
+            return ControlFlow::Break(Some((
                 HirOoReceiver::SelfRef,
                 Some(menv.external_class_name.clone()),
                 Some(menv.compartment),
@@ -1527,7 +1529,7 @@ fn try_resolve_plain_oo_word(
             .values()
             .next()
             .map(|c| c.external_name.clone());
-        return Some(Some((HirOoReceiver::SelfRef, cls, None)));
+        return ControlFlow::Break(Some((HirOoReceiver::SelfRef, cls, None)));
     }
     if word == "SUPER" {
         let Some(menv) = ctx.oo_method else {
@@ -1536,7 +1538,7 @@ fn try_resolve_plain_oo_word(
                 Some(dref.span),
                 String::from("use of SUPER outside of METHOD definition"),
             ));
-            return Some(None);
+            return ControlFlow::Break(None);
         };
         if menv.parent_count > 1 {
             ctx.sink.emit(Diagnostic::warning(
@@ -1550,7 +1552,7 @@ fn try_resolve_plain_oo_word(
         }
         let p_ext = menv.parent_externals.first().cloned().unwrap_or_default();
         let target_cls = (!p_ext.is_empty()).then(|| p_ext.clone());
-        return Some(Some((
+        return ControlFlow::Break(Some((
             HirOoReceiver::SuperRef {
                 parent_external: p_ext,
             },
@@ -1571,24 +1573,26 @@ fn try_resolve_plain_oo_word(
                         Some(dref.span),
                         format!("CLASS or INTERFACE expected (got FUNCTION '{fn_orig}')"),
                     ));
-                    Some(None)
+                    ControlFlow::Break(None)
                 }
-                OoRepoTarget::Class(ext) | OoRepoTarget::Interface(ext) => Some(Some((
-                    HirOoReceiver::FactoryClass(ext.clone()),
-                    Some(ext.clone()),
-                    Some(HirOoCompartment::Factory),
-                ))),
+                OoRepoTarget::Class(ext) | OoRepoTarget::Interface(ext) => {
+                    ControlFlow::Break(Some((
+                        HirOoReceiver::FactoryClass(ext.clone()),
+                        Some(ext.clone()),
+                        Some(HirOoCompartment::Factory),
+                    )))
+                }
             };
         }
         if let Some(info) = ctx.oo_catalog.classes_by_ext.get(&word) {
-            return Some(Some((
+            return ControlFlow::Break(Some((
                 HirOoReceiver::FactoryClass(info.external_name.clone()),
                 Some(info.external_name.clone()),
                 Some(HirOoCompartment::Factory),
             )));
         }
     }
-    None
+    ControlFlow::Continue(())
 }
 
 /// Resolves an OO receiver expression into `(HirOoReceiver, optional_ext_class, optional_compartment)`.
@@ -1603,7 +1607,7 @@ fn resolve_oo_receiver(receiver: &Expr, ctx: &mut UnitLowerCtx<'_>) -> Option<Re
         && dref.subscripts.is_empty()
         && dref.refmod.is_none()
         && dref.modifier == DataRefModifier::Plain
-        && let Some(outcome) = try_resolve_plain_oo_word(dref, ctx)
+        && let ControlFlow::Break(outcome) = try_resolve_plain_oo_word(dref, ctx)
     {
         return outcome;
     }
@@ -2033,9 +2037,9 @@ fn resolve_markup_place(
     {
         let mut qref = dref.clone();
         qref.name.qualifiers.push(root_sym);
-        return resolve_place(&qref, ctx);
+        return crate::lower_hir::resolve_place_allow_table(&qref, ctx);
     }
-    resolve_place(dref, ctx)
+    crate::lower_hir::resolve_place_allow_table(dref, ctx)
 }
 
 /// Resolves `NAME OF` clauses into `(DataItemId, HirMarkupNameOverride)`.

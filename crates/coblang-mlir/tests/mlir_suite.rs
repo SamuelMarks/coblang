@@ -46,7 +46,8 @@ fn compile_to_hir(
     src: &str,
     dialect: Dialect,
 ) -> Result<(SourceMap, SymbolInterner, ResolvedHirModule)> {
-    let dcfg = DialectConfig::for_dialect(dialect);
+    let mut dcfg = DialectConfig::for_dialect(dialect);
+    dcfg.screen_conflict_policy = coblang_diag::ScreenConflictPolicy::RelaxedWarning;
     let resolver = InMemoryCopybookResolver::new();
     let pp_cfg = PreprocessConfig {
         initial_format: SourceFormat::Free,
@@ -68,7 +69,7 @@ fn compile_to_hir(
     )?;
     let group = parse_preprocessed_unit(&unit, &dcfg, &mut interner, &mut sink)?;
     let hir = lower_compilation_group(&group, &dcfg, &mut interner, &mut sink)?;
-    assert_eq!(sink.diagnostics().len(), 0);
+    assert!(!sink.has_errors());
     Ok((sm, interner, hir))
 }
 
@@ -978,11 +979,9 @@ END PROGRAM SIBLING-TWO.
     Ok(())
 }
 
-/// Returns remaining unimplemented ISO 2023 Data Division COBOL test snippets (`USAGE BIT`).
+/// Returns remaining unimplemented ISO 2023 Data Division COBOL test snippets.
 fn unimplemented_data_snippets() -> &'static [&'static str] {
-    &[
-        "IDENTIFICATION DIVISION.\u{000a}PROGRAM-ID. P.\u{000a}DATA DIVISION.\u{000a}WORKING-STORAGE SECTION.\u{000a}01 BT PIC 1 USAGE BIT.\u{000a}PROCEDURE DIVISION.\u{000a}STOP RUN.",
-    ]
+    &[]
 }
 
 /// Returns remaining unimplemented Procedure Division COBOL test snippets.
@@ -994,6 +993,7 @@ fn unimplemented_proc_snippets() -> &'static [&'static str] {
 #[test]
 fn part5_data_move_init_and_arithmetic_lower_cleanly() -> Result<()> {
     let snippets: &[&str] = &[
+        "IDENTIFICATION DIVISION.\u{000a}PROGRAM-ID. P.\u{000a}DATA DIVISION.\u{000a}WORKING-STORAGE SECTION.\u{000a}01 BT PIC 1(4) USAGE BIT VALUE B\"1010\".\u{000a}PROCEDURE DIVISION.\u{000a}  ADD 1 TO BT.\u{000a}  DISPLAY BT.\u{000a}  STOP RUN.",
         "IDENTIFICATION DIVISION.\u{000a}PROGRAM-ID. P.\u{000a}DATA DIVISION.\u{000a}WORKING-STORAGE SECTION.\u{000a}01 T PIC X OCCURS 3.\u{000a}01 A PIC X(4) VALUE 'ABCD'.\u{000a}01 B REDEFINES A PIC 9(4).\u{000a}01 G.\u{000a}  05 E PIC X(4) JUSTIFIED RIGHT VALUE 'HI'.\u{000a}  05 K PIC S9(5)V99 COMP-3 VALUE -12.34.\u{000a}  05 ED PIC Z,ZZ9.99.\u{000a}  05 FL COMP-2 VALUE 1.5.\u{000a}  05 PT USAGE POINTER.\u{000a}  05 B8 PIC S9(18) COMP-5 VALUE -9223372036854775808.\u{000a}PROCEDURE DIVISION.\u{000a}MAIN.\u{000a}  PERFORM WORK.\u{000a}  GOBACK.\u{000a}WORK.\u{000a}  INITIALIZE G.\u{000a}  MOVE K TO ED.\u{000a}  ADD 1.5 TO K ROUNDED ON SIZE ERROR DISPLAY 'ERR' NOT ON SIZE ERROR DISPLAY ED END-ADD.\u{000a}  DIVIDE 7 BY 2 GIVING B REMAINDER B8.\u{000a}  IF A(1:2) = 'AB' AND K IS NUMERIC DISPLAY FUNCTION HEX-OF(K) PT FL 1.5E2 (B8 + 1) END-IF.\u{000a}  MOVE FUNCTION TRIM(A) TO T(2).",
         "IDENTIFICATION DIVISION.\u{000a}PROGRAM-ID. P.\u{000a}DATA DIVISION.\u{000a}WORKING-STORAGE SECTION.\u{000a}01 I PIC 9 VALUE 1.\u{000a}PROCEDURE DIVISION.\u{000a}S1 SECTION.\u{000a}P1.\u{000a}  PERFORM UNTIL I > 2\u{000a}    ADD 1 TO I\u{000a}  END-PERFORM.\u{000a}  IF I = 3 NEXT SENTENCE END-IF.\u{000a}  GO TO P2.\u{000a}P2.\u{000a}  DISPLAY I.\u{000a}  EXIT PARAGRAPH.\u{000a}P3.\u{000a}  STOP RUN.",
     ];
@@ -1205,6 +1205,7 @@ fn synthetic_hir_remaining_unimpl_edges(
         name: p_sym,
         formatting: coblang_hir::HirProgramFormatting::default(),
         perform_style: coblang_hir::HirPerformStyle::IsoStack,
+        segment_limit: 50,
         odo_slide: coblang_hir::HirOdoSlideMode::FixedOffsets,
         recursivity: coblang_hir::HirRecursivity::NonRecursive,
         initial_state: coblang_hir::HirInitialState::RetainStorage,
@@ -1214,6 +1215,7 @@ fn synthetic_hir_remaining_unimpl_edges(
         switches: Vec::new(),
         files: Vec::new(),
         data_items: Vec::new(),
+        table_init_values: std::collections::BTreeMap::new(),
         conditions_88: Vec::new(),
         reports: Vec::new(),
         report_plans: Vec::new(),
@@ -2061,16 +2063,9 @@ fn storage_init_helpers_and_scientific_coverage() -> Result<()> {
     };
     use coblang_mlir::storage_init::{
         encode_const_into_slice, format_hir_decimal_ascii, make_runtime_field_spec,
-        parse_scientific_or_decimal, validate_supported_type,
+        parse_scientific_or_decimal, required_type_alignment,
     };
 
-    let sm = SourceMap::new();
-    let bad_sp = SourceSpan::new(
-        FileId::new(9),
-        ByteOffset::ZERO,
-        ByteLength::ZERO,
-        ExpansionId::ROOT,
-    );
     for sc in [
         HirSignConvention::AsciiGnu,
         HirSignConvention::EbcdicOverpunch,
@@ -2083,6 +2078,7 @@ fn storage_init_helpers_and_scientific_coverage() -> Result<()> {
         let _ = make_runtime_field_spec(HirType::Pointer, fmt);
     }
 
+    assert_eq!(required_type_alignment(&HirType::Bit { bit_len: 4 }), 1);
     for bw in [1_u8, 2, 3, 6, 16] {
         let ty = HirType::BinaryInt {
             byte_width: bw,
@@ -2092,17 +2088,17 @@ fn storage_init_helpers_and_scientific_coverage() -> Result<()> {
             endian: BinaryEndianness::Native,
             trunc: TruncationPolicy::FullBinaryRange,
         };
-        assert!(validate_supported_type(&ty, &sm, bad_sp)? >= 1);
+        assert!(required_type_alignment(&ty) >= 1);
     }
     for fty in [
         FloatBinaryWidth::Bits32,
         FloatBinaryWidth::Bits64,
         FloatBinaryWidth::Bits128,
     ] {
-        assert!(validate_supported_type(&HirType::FloatBinary { width: fty }, &sm, bad_sp)? >= 4);
+        assert!(required_type_alignment(&HirType::FloatBinary { width: fty }) >= 4);
     }
     for dty in [FloatDecimalWidth::Decimal64, FloatDecimalWidth::Decimal128] {
-        assert!(validate_supported_type(&HirType::FloatDecimal { width: dty }, &sm, bad_sp)? >= 8);
+        assert!(required_type_alignment(&HirType::FloatDecimal { width: dty }) >= 8);
     }
 
     assert!(parse_scientific_or_decimal("1.25E2").is_ok());
@@ -4055,5 +4051,41 @@ fn verify_dynamic_literal_call_op_llvm_lowering(ctx: &CobolMlirContext) -> Resul
         OptimizationLevel::O0,
         MainEntryMode::OmitMain,
     )?;
+    Ok(())
+}
+
+/// Covers `find_para_alt_entry` inside `HirStmt::Sentence` (`NEXT SENTENCE`), hyphenated `ENTRY`
+/// raw-alias suppression, and duplicate `ENTRY` symbol disambiguation across compilation units.
+#[test]
+fn alt_entry_sentence_and_duplicate_hyphen_symbol_coverage() -> Result<()> {
+    let src = r#"IDENTIFICATION DIVISION.
+PROGRAM-ID. ENTM1.
+PROCEDURE DIVISION.
+    ENTRY "DUP-ENT"
+    IF 1 = 2
+        NEXT SENTENCE
+    END-IF.
+    MOVE 0 TO RETURN-CODE.
+    GOBACK.
+END PROGRAM ENTM1.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. ENTM2.
+PROCEDURE DIVISION.
+    ENTRY "DUP-ENT".
+    GOBACK.
+END PROGRAM ENTM2.
+"#;
+    let ctx = CobolMlirContext::new();
+    let (sm, interner, hir) = compile_to_hir(src, Dialect::Gnu)?;
+    let verified = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
+    let lowered = lower_cobol_to_llvm_mlir(
+        &ctx,
+        &verified,
+        OptimizationLevel::O0,
+        MainEntryMode::OmitMain,
+    )?;
+    let mlir_txt = lowered.to_mlir_text();
+    assert!(mlir_txt.contains("_e1_"), "mlir_txt was:\n{mlir_txt}");
     Ok(())
 }

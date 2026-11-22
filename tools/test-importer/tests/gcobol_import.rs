@@ -264,6 +264,8 @@ fn import_full_gcobol_cache_and_synthetic_modes() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang-gcob-imp-{}", std::process::id()));
     std::fs::create_dir_all(&tmp)?;
     std::fs::write(tmp.join("aux.cob"), "IDENTIFICATION DIVISION.\u{000a}")?;
+    std::fs::write(tmp.join("crlf.out"), "OK\r\n")?;
+    std::fs::write(tmp.join("raw.out"), "OK")?;
     for (name, body) in [
         (
             "pre.cob",
@@ -276,6 +278,14 @@ fn import_full_gcobol_cache_and_synthetic_modes() -> Result<()> {
         (
             "run_plain.cob",
             "*> { dg-do run }\u{000a}IDENTIFICATION DIVISION.\u{000a}",
+        ),
+        (
+            "run_crlf.cob",
+            "*> { dg-do run }\u{000a}*> { dg-output-file \"crlf.out\" }\u{000a}",
+        ),
+        (
+            "run_raw.cob",
+            "*> { dg-do run }\u{000a}*> { dg-output-file \"raw.out\" }\u{000a}",
         ),
         (
             "run_err.cob",

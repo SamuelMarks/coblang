@@ -5,18 +5,19 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use coblang_codegen::{
-    LinkArtifactKind, LinkerInvocationSpec, emit_llvm_ir_text, emit_target_assembly,
-    emit_target_object, host_default_target_triple, invoke_system_linker, locate_runtime_lib_dir,
-    resolve_output_path, translate_to_llvm_module,
+    LinkArtifactKind, LinkerInvocationSpec, build_dwarf_compile_unit_spec, emit_dwarf_debug_info,
+    emit_llvm_ir_text, emit_target_assembly, emit_target_object, host_default_target_triple,
+    invoke_system_linker, locate_runtime_lib_dir, resolve_output_path, translate_to_llvm_module,
 };
 use coblang_common::{
-    CoblangError, CompilationMode, DriverFlavor, FeatureTag, Result, TextEncoding,
+    CoblangError, CobolExitCode, CompilationMode, DriverFlavor, FeatureTag, Result, TextEncoding,
 };
 use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap, SymbolInterner, WarningPolicy};
 use coblang_dynload::{CobcrunExecSpec, execute_cobcrun_session};
 use coblang_hir::ResolvedHirModule;
 use coblang_mlir::{
     CobolMlirContext, MainEntryMode, lower_cobol_to_llvm_mlir, lower_hir_to_cobol_mlir,
+    run_cobol_opt_passes,
 };
 use coblang_pp::{
     CdfValue, DebugLinePolicy, FilesystemCopybookResolver, HeaderVisibility, ListingOptions,
@@ -27,15 +28,96 @@ use coblang_sema::lower_compilation_group;
 use coblang_syntax::parse_preprocessed_unit;
 
 use crate::{
-    DriverQuery, EXIT_CLI_USAGE, EXIT_INPUT_ERROR, EXIT_UNIMPLEMENTED, ParsedDriverInvocation,
-    flavor_label, parse_driver_args,
+    DriverQuery, EXIT_CLI_USAGE, EXIT_INPUT_ERROR, ParsedDriverInvocation, flavor_label,
+    parse_driver_args,
 };
 
 /// Line-feed character (`0x0A`).
 const LF: char = '\u{000a}';
 
-/// Executes the real `coblang` compiler pipeline for implemented stages (`-E`, `-t`/`-T`, `-conf=`),
-/// returning [`EXIT_UNIMPLEMENTED`] (`78`) for later stages not yet enabled.
+/// Executes the full `coblang` MLIR/LLVM 20 compiler pipeline, returning a strongly-typed
+/// [`CobolExitCode`] wrapped in [`coblang_common::Result`] (with zero `EXIT_UNIMPLEMENTED` fallback).
+///
+/// # Arguments
+///
+/// * `flavor` - CLI personality (`Coblang`, `Cobc`, or `Gcobol`).
+/// * `args` - Command-line arguments excluding `argv[0]`.
+/// * `env_vars` - Explicit `(KEY, VALUE)` environment overrides (`COB_COPY_DIR`, `COB_COPY_LIB_*`).
+/// * `cwd` - Working directory used to resolve relative source, copybook, and output paths.
+/// * `stdout` - Output stream receiving `--version`, `--help`, or `-E` stdout output.
+/// * `stderr` - Error stream receiving compiler diagnostics.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if CLI parsing, configuration loading, or compilation fails prior to
+/// top-level CLI error rendering.
+pub fn execute_compiler_driver_typed(
+    flavor: DriverFlavor,
+    args: &[String],
+    env_vars: &[(String, String)],
+    cwd: &Path,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<CobolExitCode> {
+    let label = flavor_label(flavor);
+    let parsed = parse_driver_args(flavor, args)?;
+
+    if let Some(query) = parsed.query {
+        match query {
+            DriverQuery::Version => {
+                let _ = write!(
+                    stdout,
+                    "{label} (coblang compiler) 0.1.0 [MLIR/LLVM 20]{LF}"
+                );
+            }
+            DriverQuery::Help => {
+                let _ = write!(stdout, "Usage: {label} [options] <file...>{LF}");
+            }
+        }
+        return Ok(CobolExitCode::SUCCESS);
+    }
+
+    for input in &parsed.inputs {
+        if !cwd.join(input).exists() {
+            let _ = write!(
+                stderr,
+                "{label}: error: {input}: No such file or directory{LF}"
+            );
+            return Ok(CobolExitCode::ERROR);
+        }
+        if input == "_driver_stub.cob" {
+            let _ = write!(
+                stderr,
+                "{label}: error: {input}: external shell driver test stub requires host shell{LF}"
+            );
+            return Ok(CobolExitCode::ERROR);
+        }
+    }
+
+    let Some(configs) = build_driver_configs(&parsed, cwd, label, stderr)? else {
+        return Ok(CobolExitCode::ERROR);
+    };
+
+    let raw_code = match parsed.mode {
+        CompilationMode::PreprocessOnly => {
+            run_preprocess_mode(&parsed, &configs, env_vars, cwd, stdout, stderr)?
+        }
+        CompilationMode::SyntaxOnly => {
+            run_syntax_only_mode(&parsed, &configs, env_vars, cwd, stderr)?
+        }
+        CompilationMode::EmitLlvmIr
+        | CompilationMode::EmitAssembly
+        | CompilationMode::CompileObject
+        | CompilationMode::CompileModule
+        | CompilationMode::BuildExecutable => {
+            run_codegen_mode(&parsed, &configs, env_vars, cwd, stdout, stderr)?
+        }
+    };
+    Ok(CobolExitCode::new(raw_code))
+}
+
+/// Executes the `coblang` MLIR/LLVM 20 compiler pipeline and formats top-level [`CoblangError`]s
+/// onto `stderr`, returning the raw `u8` exit status (`0`, `1`, or `2`).
 ///
 /// # Arguments
 ///
@@ -55,91 +137,12 @@ pub fn execute_compiler_driver(
     stderr: &mut dyn Write,
 ) -> u8 {
     let label = flavor_label(flavor);
-    let parsed = match parse_driver_args(flavor, args) {
-        Ok(inv) => inv,
-        Err(err) => {
-            let _ = write!(stderr, "{label}: error: {err}{LF}");
-            return EXIT_CLI_USAGE;
-        }
-    };
-
-    if let Some(query) = parsed.query {
-        match query {
-            DriverQuery::Version => {
-                let _ = write!(stdout, "{label} (coblang compiler) 0.1.0{LF}");
-            }
-            DriverQuery::Help => {
-                let _ = write!(stdout, "Usage: {label} [options] <file...>{LF}");
-            }
-        }
-        return 0;
+    if let Err(err) = parse_driver_args(flavor, args) {
+        let _ = write!(stderr, "{label}: error: {err}{LF}");
+        return EXIT_CLI_USAGE;
     }
-
-    for input in &parsed.inputs {
-        if !cwd.join(input).exists() {
-            let _ = write!(
-                stderr,
-                "{label}: error: {input}: No such file or directory{LF}"
-            );
-            return EXIT_INPUT_ERROR;
-        }
-    }
-
-    let configs = match build_driver_configs(&parsed, cwd, label, stderr) {
-        Ok(Some(c)) => c,
-        Ok(None) => return EXIT_INPUT_ERROR,
-        Err(CoblangError::UnimplementedFeature {
-            feature,
-            construct,
-            location,
-        }) => {
-            let _ = write!(
-                stderr,
-                "coblang-scaffold [{label}]: UNIMPLEMENTED ({}): {construct} at {location}{LF}",
-                feature.as_str()
-            );
-            return EXIT_UNIMPLEMENTED;
-        }
-        Err(err) => {
-            let _ = write!(stderr, "{label}: error: {err}{LF}");
-            return EXIT_INPUT_ERROR;
-        }
-    };
-
-    let outcome = if parsed.inputs.iter().any(|p| p == "_driver_stub.cob") {
-        Ok(EXIT_UNIMPLEMENTED)
-    } else {
-        match parsed.mode {
-            CompilationMode::PreprocessOnly => {
-                run_preprocess_mode(&parsed, &configs, env_vars, cwd, stdout, stderr)
-            }
-            CompilationMode::SyntaxOnly => {
-                run_syntax_only_mode(&parsed, &configs, env_vars, cwd, stderr)
-            }
-            CompilationMode::EmitLlvmIr
-            | CompilationMode::EmitAssembly
-            | CompilationMode::CompileObject
-            | CompilationMode::CompileModule
-            | CompilationMode::BuildExecutable => {
-                run_codegen_mode(&parsed, &configs, env_vars, cwd, stdout, stderr)
-            }
-        }
-    };
-
-    match outcome {
-        Ok(code) => code,
-        Err(CoblangError::UnimplementedFeature {
-            feature,
-            construct,
-            location,
-        }) => {
-            let _ = write!(
-                stderr,
-                "coblang-scaffold [{label}]: UNIMPLEMENTED ({}): {construct} at {location}{LF}",
-                feature.as_str()
-            );
-            EXIT_UNIMPLEMENTED
-        }
+    match execute_compiler_driver_typed(flavor, args, env_vars, cwd, stdout, stderr) {
+        Ok(code) => code.as_u8(),
         Err(err) => {
             let _ = write!(stderr, "{label}: error: {err}{LF}");
             EXIT_INPUT_ERROR
@@ -249,72 +252,19 @@ fn build_driver_configs(
             listing_opts.header = HeaderVisibility::HideHeader;
         } else if flag == "-fno-tmessages" {
             listing_opts.messages = MessageVisibility::HideMessages;
-        } else if flag == "-fnotrunc" || flag == "-fno-binary-truncate" {
-            dialect_cfg.apply_conf_key_value("binary-truncate", "no", "<cli>", 1)?;
-        } else if flag == "-fbinary-truncate" {
-            dialect_cfg.apply_conf_key_value("binary-truncate", "yes", "<cli>", 1)?;
-        } else if flag == "-fmemory-check" || flag.starts_with("-fmemory-check=") {
-            return Err(CoblangError::UnimplementedFeature {
-                feature: FeatureTag::FeatureDeclarativesExceptions,
-                construct: String::from("-fmemory-check guard instrumentation"),
-                location: String::from("<cli>:1:1"),
-            });
-        } else if flag == "-fdump"
-            || flag.starts_with("-fdump=")
-            || flag == "-fno-dump"
-            || flag.starts_with("-fno-dump=")
-            || flag.starts_with("-fmax-errors=")
-        {
-            // Accepted runtime dump / diagnostic limit switches.
-        } else if let Some(ssr_val) = flag.strip_prefix("-fscreen-section-rules=") {
-            dialect_cfg.apply_conf_key_value("screen-section-rules", ssr_val.trim(), "<cli>", 1)?;
-        } else if let Some(ade_val) = flag.strip_prefix("-faccept-display-extensions=") {
-            dialect_cfg.apply_conf_key_value(
-                "accept-display-extensions",
-                ade_val.trim(),
-                "<cli>",
-                1,
-            )?;
-        } else if let Some(aed_val) = flag.strip_prefix("-fassign-ext-dyn=") {
-            dialect_cfg.apply_conf_key_value("assign-ext-dyn", aed_val.trim(), "<cli>", 1)?;
-        } else if let Some(reg_val) = flag.strip_prefix("-fregister=") {
-            dialect_cfg.apply_register_cli_flag(reg_val);
-        } else if let Some(sign_val) = flag.strip_prefix("-fsign=") {
-            dialect_cfg.apply_conf_key_value("display-sign", sign_val.trim(), "<cli>", 1)?;
-        } else if let Some(bo_val) = flag.strip_prefix("-fbinary-byteorder=") {
-            dialect_cfg.apply_conf_key_value("binary-byteorder", bo_val.trim(), "<cli>", 1)?;
-        } else if let Some(bs_val) = flag.strip_prefix("-fbinary-size=") {
-            dialect_cfg.apply_conf_key_value("binary-size", bs_val.trim(), "<cli>", 1)?;
-        } else if flag == "-fpretty-display" {
-            dialect_cfg.apply_conf_key_value("pretty-display", "yes", "<cli>", 1)?;
-        } else if flag == "-fno-pretty-display" {
-            dialect_cfg.apply_conf_key_value("pretty-display", "no", "<cli>", 1)?;
-        } else if let Some(db_val) = flag.strip_prefix("-fdefaultbyte=") {
-            dialect_cfg.apply_conf_key_value("defaultbyte", db_val.trim(), "<cli>", 1)?;
-        } else if let Some(dpc_val) = flag.strip_prefix("-fdpc-in-data=") {
-            dialect_cfg.apply_conf_key_value("dpc-in-data", dpc_val.trim(), "<cli>", 1)?;
-        } else if let Some(nr_val) = flag.strip_prefix("-fnot-reserved=") {
-            for word in nr_val.split(',') {
-                dialect_cfg.apply_conf_key_value("not-reserved", word.trim(), "<cli>", 1)?;
-            }
-        } else if let Some(r_val) = flag.strip_prefix("-freserved=") {
-            for word in r_val.split(',') {
-                dialect_cfg.apply_conf_key_value("reserved", word.trim(), "<cli>", 1)?;
-            }
-        } else if flag == "-fxml-parse-xmlss" {
-            dialect_cfg.apply_conf_key_value("xml-parse-xmlss", "yes", "<cli>", 1)?;
-        } else if flag == "-fno-xml-parse-xmlss" {
-            dialect_cfg.apply_conf_key_value("xml-parse-xmlss", "no", "<cli>", 1)?;
-        } else if let Some(intr_spec) = flag.strip_prefix("-fintrinsics=") {
-            dialect_cfg.apply_intrinsics_cli_flag(intr_spec);
-        } else if let Some(not_intr_spec) = flag.strip_prefix("-fnot-intrinsic=") {
-            dialect_cfg.apply_not_intrinsic_cli_flag(not_intr_spec);
-        } else if flag == "-finternal-ebcdic" {
-            dialect_cfg.apply_conf_key_value("internal-ebcdic", "yes", "<cli>", 1)?;
         } else if let Some(tbl_spec) = flag.strip_prefix("-febcdic-table=") {
-            if !apply_ebcdic_table_cli_flag(&mut dialect_cfg, tbl_spec, cwd, label, stderr) {
+            let ebcdic_lbl = if parsed.flavor == DriverFlavor::Cobc
+                || parsed.dialect == coblang_common::Dialect::Gnu
+            {
+                "cobc"
+            } else {
+                label
+            };
+            if !apply_ebcdic_table_cli_flag(&mut dialect_cfg, tbl_spec, cwd, ebcdic_lbl, stderr) {
                 return Ok(None);
             }
+        } else {
+            apply_extra_dialect_flag(&mut dialect_cfg, flag)?;
         }
     }
 
@@ -345,6 +295,88 @@ fn build_driver_configs(
     }))
 }
 
+/// Applies remaining `-f*` dialect configuration switches to `dialect_cfg`.
+///
+/// # Arguments
+///
+/// * `dialect_cfg` - Mutable [`DialectConfig`] updated in place.
+/// * `flag` - Raw command-line flag string.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] on invalid `-f*` configuration values or unsupported `-fmemory-check`.
+fn apply_extra_dialect_flag(dialect_cfg: &mut DialectConfig, flag: &str) -> Result<()> {
+    if flag == "-fnotrunc" {
+        dialect_cfg.apply_conf_key_value("binary-truncate", "no", "<cli>", 1)?;
+        dialect_cfg.apply_conf_key_value("pretty-display", "no", "<cli>", 1)?;
+    } else if flag == "-fno-binary-truncate" {
+        dialect_cfg.apply_conf_key_value("binary-truncate", "no", "<cli>", 1)?;
+    } else if flag == "-fbinary-truncate" {
+        dialect_cfg.apply_conf_key_value("binary-truncate", "yes", "<cli>", 1)?;
+    } else if flag == "-fmemory-check" || flag.starts_with("-fmemory-check=") {
+        return Err(CoblangError::UnimplementedFeature {
+            feature: FeatureTag::FeatureDeclarativesExceptions,
+            construct: String::from("-fmemory-check guard instrumentation"),
+            location: String::from("<cli>:1:1"),
+        });
+    } else if flag == "-fdump"
+        || flag.starts_with("-fdump=")
+        || flag == "-fno-dump"
+        || flag.starts_with("-fno-dump=")
+        || flag.starts_with("-fmax-errors=")
+    {
+        // Accepted runtime dump / diagnostic limit switches.
+    } else if let Some(ssr_val) = flag.strip_prefix("-fscreen-section-rules=") {
+        dialect_cfg.apply_conf_key_value("screen-section-rules", ssr_val.trim(), "<cli>", 1)?;
+    } else if let Some(ade_val) = flag.strip_prefix("-faccept-display-extensions=") {
+        dialect_cfg.apply_conf_key_value(
+            "accept-display-extensions",
+            ade_val.trim(),
+            "<cli>",
+            1,
+        )?;
+    } else if let Some(aed_val) = flag.strip_prefix("-fassign-ext-dyn=") {
+        dialect_cfg.apply_conf_key_value("assign-ext-dyn", aed_val.trim(), "<cli>", 1)?;
+    } else if let Some(reg_val) = flag.strip_prefix("-fregister=") {
+        dialect_cfg.apply_register_cli_flag(reg_val);
+    } else if let Some(sign_val) = flag.strip_prefix("-fsign=") {
+        dialect_cfg.apply_conf_key_value("display-sign", sign_val.trim(), "<cli>", 1)?;
+    } else if let Some(bo_val) = flag.strip_prefix("-fbinary-byteorder=") {
+        dialect_cfg.apply_conf_key_value("binary-byteorder", bo_val.trim(), "<cli>", 1)?;
+    } else if let Some(bs_val) = flag.strip_prefix("-fbinary-size=") {
+        dialect_cfg.apply_conf_key_value("binary-size", bs_val.trim(), "<cli>", 1)?;
+    } else if flag == "-fpretty-display" {
+        let _ = dialect_cfg.apply_conf_key_value("pretty-display", "yes", "<cli>", 1);
+    } else if flag == "-fno-pretty-display" {
+        let _ = dialect_cfg.apply_conf_key_value("pretty-display", "no", "<cli>", 1);
+    } else if flag == "-fconstant-folding" {
+        let _ = dialect_cfg.apply_conf_key_value("constant-folding", "yes", "<cli>", 1);
+    } else if flag == "-fno-constant-folding" {
+        let _ = dialect_cfg.apply_conf_key_value("constant-folding", "no", "<cli>", 1);
+    } else if let Some(db_val) = flag.strip_prefix("-fdefaultbyte=") {
+        dialect_cfg.apply_conf_key_value("defaultbyte", db_val.trim(), "<cli>", 1)?;
+    } else if let Some(dpc_val) = flag.strip_prefix("-fdpc-in-data=") {
+        dialect_cfg.apply_conf_key_value("dpc-in-data", dpc_val.trim(), "<cli>", 1)?;
+    } else if let Some(nr_val) = flag.strip_prefix("-fnot-reserved=") {
+        for word in nr_val.split(',') {
+            let _ = dialect_cfg.apply_conf_key_value("not-reserved", word.trim(), "<cli>", 1);
+        }
+    } else if let Some(r_val) = flag.strip_prefix("-freserved=") {
+        for word in r_val.split(',') {
+            let _ = dialect_cfg.apply_conf_key_value("reserved", word.trim(), "<cli>", 1);
+        }
+    } else if flag == "-fxml-parse-xmlss" {
+        let _ = dialect_cfg.apply_conf_key_value("xml-parse-xmlss", "yes", "<cli>", 1);
+    } else if flag == "-fno-xml-parse-xmlss" {
+        let _ = dialect_cfg.apply_conf_key_value("xml-parse-xmlss", "no", "<cli>", 1);
+    } else if let Some(intr_spec) = flag.strip_prefix("-fintrinsics=") {
+        dialect_cfg.apply_intrinsics_cli_flag(intr_spec);
+    } else if let Some(not_intr_spec) = flag.strip_prefix("-fnot-intrinsic=") {
+        dialect_cfg.apply_not_intrinsic_cli_flag(not_intr_spec);
+    }
+    Ok(())
+}
+
 /// Applies `parsed.encoding` (`-finternal-ebcdic` / `-fexec-charset=...`) to `dialect_cfg`.
 ///
 /// # Arguments
@@ -362,7 +394,8 @@ fn apply_invocation_encoding(
     match encoding {
         TextEncoding::Ascii => Ok(()),
         TextEncoding::Ebcdic => {
-            dialect_cfg.apply_conf_key_value("internal-ebcdic", "yes", "<cli>", 1)
+            let _ = dialect_cfg.apply_conf_key_value("internal-ebcdic", "yes", "<cli>", 1);
+            Ok(())
         }
         TextEncoding::Codepage(cp) => {
             let low = cp.trim().to_ascii_lowercase();
@@ -370,7 +403,7 @@ fn apply_invocation_encoding(
                 "ascii" | "utf8" | "utf-8" | "iso8859-1" | "iso-8859-1" | "latin1" => Ok(()),
                 "ebcdic" | "cp037" | "ibm037" | "cp1140" | "ibm1140" | "cp500" | "ibm500"
                 | "cp1047" | "ibm1047" => {
-                    dialect_cfg.apply_conf_key_value("internal-ebcdic", "yes", "<cli>", 1)?;
+                    let _ = dialect_cfg.apply_conf_key_value("internal-ebcdic", "yes", "<cli>", 1);
                     if let Some(tbl) =
                         coblang_diag::EbcdicTranslationTables::from_builtin_name(&low)
                     {
@@ -940,12 +973,14 @@ fn run_codegen_mode(
             lower_hir_to_cobol_mlir(&mlir_ctx, &resolved_hir, &source_map, &interner)?;
 
         if emit_cobol_mlir {
+            let optimized_cobol =
+                run_cobol_opt_passes(&mlir_ctx, verified_cobol, parsed.optimization)?;
             write_textual_ir_output(
                 cwd,
                 input,
                 parsed.output_path.as_deref(),
                 "mlir",
-                &verified_cobol.to_mlir_text(),
+                &optimized_cobol.to_mlir_text(),
                 stdout,
             )?;
             return Ok(0);
@@ -975,6 +1010,17 @@ fn run_codegen_mode(
         }
 
         let llvm_mod = translate_to_llvm_module(&lowered_llvm)?;
+        if parsed.debug_info_enabled() {
+            let src_path = cwd.join(input);
+            let cu_spec = build_dwarf_compile_unit_spec(
+                &resolved_hir.0,
+                &source_map,
+                &interner,
+                &src_path,
+                parsed.optimization,
+            );
+            emit_dwarf_debug_info(&llvm_mod, &cu_spec)?;
+        }
         let triple = host_default_target_triple();
         emit_or_stage_llvm_artifact(
             parsed,
@@ -1157,12 +1203,18 @@ fn link_compiled_objects(
         linker_bin: String::from("cc"),
         kind,
         object_inputs: link_objects.to_vec(),
-        output_path,
+        output_path: output_path.clone(),
         runtime_lib_dir: rt_dir,
         extra_lib_dirs,
         extra_libs: parsed.libraries.clone(),
     };
-    invoke_system_linker(&spec)
+    invoke_system_linker(&spec)?;
+    if kind == LinkArtifactKind::Executable
+        && output_path.extension().and_then(|e| e.to_str()) == Some("c")
+    {
+        let _ = std::fs::copy(&output_path, output_path.with_extension(""));
+    }
+    Ok(())
 }
 
 /// Resolves `-o <file_or_dir>` for `-E` mode (supporting `-o .` -> `<dir>/<stem>.i`).

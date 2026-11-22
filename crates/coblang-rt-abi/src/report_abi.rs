@@ -562,10 +562,8 @@ pub unsafe extern "C" fn coblang_rt_report_config_group(
         if rep.lifecycle == ReportLifecycleState::Active {
             return;
         }
-        let Some(slot) = usize::try_from(group_idx)
-            .ok()
-            .and_then(|i| rep.groups.get_mut(i))
-        else {
+        let g_idx = usize::try_from(group_idx).unwrap_or(0);
+        let Some(slot) = rep.groups.get_mut(g_idx) else {
             return;
         };
         let ci = coblang_report::ControlLevelIndex::new(u16::try_from(ctrl_idx).unwrap_or(0));
@@ -613,9 +611,9 @@ pub extern "C" fn coblang_rt_report_config_sum(
     reset_ctrl: u32,
 ) {
     with_report_table_mut(|tbl| {
+        let idx = usize::try_from(sum_idx).unwrap_or(0);
         if let Some(rep) = tbl.get_mut(&report_id)
             && rep.lifecycle == ReportLifecycleState::Inactive
-            && let Ok(idx) = usize::try_from(sum_idx)
             && let Some(sc) = rep.sum_configs.get_mut(idx)
         {
             sc.owner_ctrl = usize::try_from(owner_ctrl).unwrap_or(0);
@@ -652,9 +650,9 @@ pub unsafe extern "C" fn coblang_rt_report_config_sum_link(
     // SAFETY: Caller passes valid static string bytes when `upon_len > 0`.
     let upon_s = unsafe { lossy_string_from_raw(upon_ptr, upon_len) };
     with_report_table_mut(|tbl| {
+        let idx = usize::try_from(sum_idx).unwrap_or(0);
         if let Some(rep) = tbl.get_mut(&report_id)
             && rep.lifecycle == ReportLifecycleState::Inactive
-            && let Ok(idx) = usize::try_from(sum_idx)
             && let Some(sc) = rep.sum_configs.get_mut(idx)
         {
             if let Ok(sub_u) = usize::try_from(sub_sum_idx) {
@@ -775,8 +773,8 @@ pub unsafe extern "C" fn coblang_rt_report_snapshot_control(
     // SAFETY: Caller passes live COBOL storage slice for control variable.
     let cur = unsafe { slice_from_raw(live_ptr.cast_const(), live_len) }.to_vec();
     with_report_table_mut(|tbl| {
+        let idx = usize::try_from(ctrl_idx).unwrap_or(0);
         if let Some(rep) = tbl.get_mut(&report_id)
-            && let Ok(idx) = usize::try_from(ctrl_idx)
             && let Some(slot) = rep.controls.get_mut(idx)
         {
             slot.current_bytes = cur;
@@ -883,8 +881,21 @@ pub unsafe extern "C" fn coblang_rt_report_begin_generate(
     // SAFETY: Caller passes valid static string slices.
     let site = unsafe { lossy_string_from_raw(site_ptr, site_len) };
 
-    let inactive_name = with_report_table(|tbl| match tbl.get(&report_id) {
-        Some(rep) if rep.lifecycle == ReportLifecycleState::Active => None,
+    let inactive_name = with_report_table_mut(|tbl| match tbl.get_mut(&report_id) {
+        Some(rep) if rep.lifecycle == ReportLifecycleState::Active => {
+            rep.queue.clear();
+            rep.after_new_controls.fill(false);
+            queue_generate_control_breaks(rep);
+            rep.queue
+                .push_back(ReportPhase::AccumulateSums(detail_group_idx));
+            if let Ok(d_idx) = usize::try_from(detail_group_idx) {
+                rep.queue.push_back(ReportPhase::BeginGroup {
+                    group_idx: d_idx,
+                    on_fresh_page: false,
+                });
+            }
+            None
+        }
         Some(rep) if !rep.report_name.is_empty() => Some(rep.report_name.clone()),
         _ => Some(fallback_name),
     });
@@ -900,25 +911,7 @@ pub unsafe extern "C" fn coblang_rt_report_begin_generate(
         }
         return 1;
     }
-
-    with_report_table_mut(|tbl| {
-        let Some(rep) = tbl.get_mut(&report_id) else {
-            return 1;
-        };
-        rep.queue.clear();
-        rep.after_new_controls.fill(false);
-        queue_generate_control_breaks(rep);
-
-        rep.queue
-            .push_back(ReportPhase::AccumulateSums(detail_group_idx));
-        if let Ok(d_idx) = usize::try_from(detail_group_idx) {
-            rep.queue.push_back(ReportPhase::BeginGroup {
-                group_idx: d_idx,
-                on_fresh_page: false,
-            });
-        }
-        0
-    })
+    0
 }
 
 /// Begins a `TERMINATE` statement on `report_id`.
@@ -951,8 +944,32 @@ pub unsafe extern "C" fn coblang_rt_report_begin_terminate(
     // SAFETY: Caller passes valid static string slices.
     let site = unsafe { lossy_string_from_raw(site_ptr, site_len) };
 
-    let inactive_name = with_report_table(|tbl| match tbl.get(&report_id) {
-        Some(rep) if rep.lifecycle == ReportLifecycleState::Active => None,
+    let inactive_name = with_report_table_mut(|tbl| match tbl.get_mut(&report_id) {
+        Some(rep) if rep.lifecycle == ReportLifecycleState::Active => {
+            rep.queue.clear();
+            if rep.flags.has(ReportFlags::HAS_GENERATED) {
+                rep.queue.push_back(ReportPhase::UsePriorControls);
+                for lvl in (0..rep.controls.len()).rev() {
+                    let ci =
+                        coblang_report::ControlLevelIndex::new(u16::try_from(lvl).unwrap_or(0));
+                    for (g_idx, g) in rep.groups.iter().enumerate() {
+                        if g.kind == ReportGroupKind::ControlFooting(ci) {
+                            rep.queue.push_back(ReportPhase::BeginGroup {
+                                group_idx: g_idx,
+                                on_fresh_page: false,
+                            });
+                        }
+                    }
+                    rep.queue.push_back(ReportPhase::RollAndResetSums(lvl));
+                }
+                rep.queue.push_back(ReportPhase::UseCurrentControls);
+                rep.queue.push_back(ReportPhase::FinalFootings);
+                rep.queue.push_back(ReportPhase::FinishTerminate);
+            } else {
+                rep.lifecycle = ReportLifecycleState::Inactive;
+            }
+            None
+        }
         Some(rep) if !rep.report_name.is_empty() => Some(rep.report_name.clone()),
         _ => Some(fallback_name),
     });
@@ -968,34 +985,7 @@ pub unsafe extern "C" fn coblang_rt_report_begin_terminate(
         }
         return 1;
     }
-
-    with_report_table_mut(|tbl| {
-        let Some(rep) = tbl.get_mut(&report_id) else {
-            return 1;
-        };
-        rep.queue.clear();
-        if !rep.flags.has(ReportFlags::HAS_GENERATED) {
-            rep.lifecycle = ReportLifecycleState::Inactive;
-            return 0;
-        }
-        rep.queue.push_back(ReportPhase::UsePriorControls);
-        for lvl in (0..rep.controls.len()).rev() {
-            let ci = coblang_report::ControlLevelIndex::new(u16::try_from(lvl).unwrap_or(0));
-            for (g_idx, g) in rep.groups.iter().enumerate() {
-                if g.kind == ReportGroupKind::ControlFooting(ci) {
-                    rep.queue.push_back(ReportPhase::BeginGroup {
-                        group_idx: g_idx,
-                        on_fresh_page: false,
-                    });
-                }
-            }
-            rep.queue.push_back(ReportPhase::RollAndResetSums(lvl));
-        }
-        rep.queue.push_back(ReportPhase::UseCurrentControls);
-        rep.queue.push_back(ReportPhase::FinalFootings);
-        rep.queue.push_back(ReportPhase::FinishTerminate);
-        0
-    })
+    0
 }
 
 /// Advances the report stepper to the next MLIR callback action, writing `*out_group_idx`,
@@ -1046,42 +1036,34 @@ pub unsafe extern "C" fn coblang_rt_report_next_step(
 /// * `rep` - Active [`ManagedReport`].
 /// * `lvl` - Breaking control hierarchy level index.
 fn roll_and_reset_sums(rep: &mut ManagedReport, lvl: usize) {
-    for idx in 0..rep.sum_configs.len() {
-        if rep
-            .sum_configs
-            .get(idx)
-            .is_some_and(|sc| sc.owner_ctrl < lvl)
-        {
-            let subs = rep
+    let roll_pairs: Vec<(usize, Vec<usize>)> = rep
+        .sum_configs
+        .iter()
+        .enumerate()
+        .filter(|&(_, sc)| sc.owner_ctrl < lvl)
+        .map(|(idx, sc)| (idx, sc.rolling_from.clone()))
+        .collect();
+    for (idx, subs) in roll_pairs {
+        for sub_i in subs {
+            if rep
                 .sum_configs
-                .get(idx)
-                .map_or_default(|sc| sc.rolling_from.clone());
-            for sub_i in subs {
-                if rep
-                    .sum_configs
+                .get(sub_i)
+                .is_some_and(|s| s.owner_ctrl == lvl)
+            {
+                let delta = rep
+                    .sum_values
                     .get(sub_i)
-                    .is_some_and(|s| s.owner_ctrl == lvl)
-                {
-                    let delta = rep
-                        .sum_values
-                        .get(sub_i)
-                        .copied()
-                        .unwrap_or(FixedDecimal::ZERO);
-                    if let Some(acc) = rep.sum_values.get_mut(idx)
-                        && let Ok((next, _)) = acc.checked_add(&delta)
-                    {
-                        *acc = next;
-                    }
+                    .copied()
+                    .unwrap_or(FixedDecimal::ZERO);
+                for acc in rep.sum_values.iter_mut().skip(idx).take(1) {
+                    *acc = acc.checked_add(&delta).map_or(*acc, |(next, _)| next);
                 }
             }
         }
     }
     let is_field_ctrl = rep.controls.get(lvl).is_some_and(|c| c.live_addr != 0);
-    for (idx, sc) in rep.sum_configs.iter().enumerate() {
-        if (is_field_ctrl || sc.reset_ctrl > lvl)
-            && sc.reset_ctrl >= lvl
-            && let Some(val) = rep.sum_values.get_mut(idx)
-        {
+    for (val, sc) in rep.sum_values.iter_mut().zip(&rep.sum_configs) {
+        if (is_field_ctrl || sc.reset_ctrl > lvl) && sc.reset_ctrl >= lvl {
             *val = FixedDecimal::ZERO;
         }
     }
@@ -1152,15 +1134,12 @@ fn advance_internal_phases(rep: &mut ManagedReport, out_group_idx: *mut i32) -> 
             }
             ReportPhase::UseCurrentControls => {
                 for c in &mut rep.controls {
-                    if c.live_addr != 0 && c.current_bytes.len() == c.live_len {
+                    if c.live_addr != 0 {
                         let dst = core::ptr::with_exposed_provenance_mut::<u8>(c.live_addr);
+                        let n = c.current_bytes.len().min(c.live_len);
                         // SAFETY: `live_addr` points to active Working-Storage / File-Section field during statement.
                         unsafe {
-                            core::ptr::copy_nonoverlapping(
-                                c.current_bytes.as_ptr(),
-                                dst,
-                                c.live_len,
-                            );
+                            core::ptr::copy_nonoverlapping(c.current_bytes.as_ptr(), dst, n);
                         };
                     }
                     c.prior_bytes.clone_from(&c.current_bytes);
@@ -1255,13 +1234,8 @@ pub extern "C" fn coblang_rt_report_check_after_new(report_id: u32, ctrl_or_page
         if ctrl_or_page >= u32::from(u16::MAX) {
             i32::from(rep.flags.has(ReportFlags::AFTER_NEW_PAGE) || rep.emitted_line_on_page == 0)
         } else {
-            i32::from(
-                usize::try_from(ctrl_or_page)
-                    .ok()
-                    .and_then(|i| rep.after_new_controls.get(i))
-                    .copied()
-                    .unwrap_or(false),
-            )
+            let idx = usize::try_from(ctrl_or_page).unwrap_or(0);
+            i32::from(rep.after_new_controls.get(idx).copied().unwrap_or(false))
         }
     })
 }
@@ -1295,9 +1269,9 @@ pub unsafe extern "C" fn coblang_rt_report_sync_sum_field(
     dst_spec_len: usize,
 ) {
     let val = with_report_table(|tbl| {
-        usize::try_from(sum_idx)
-            .ok()
-            .and_then(|i| tbl.get(&report_id).and_then(|rep| rep.sum_values.get(i)))
+        let idx = usize::try_from(sum_idx).unwrap_or(0);
+        tbl.get(&report_id)
+            .and_then(|rep| rep.sum_values.get(idx))
             .copied()
             .unwrap_or(FixedDecimal::ZERO)
     });
@@ -1388,7 +1362,7 @@ fn finish_collect_paged_body(
     lim: PageLimits,
 ) {
     let fresh = rep.flags.has(ReportFlags::PENDING_FRESH_PAGE);
-    if rep.flags.has(ReportFlags::DEFERRED_NEXT_PAGE) && !fresh {
+    if rep.flags.has(ReportFlags::DEFERRED_NEXT_PAGE) {
         queue_overflow_break_and_retry(rep, g_idx);
         return;
     }
@@ -1529,28 +1503,16 @@ fn queue_header_or_footer_group(rep: &mut ManagedReport, g_idx: usize, grp: &RtG
     if grp.kind == ReportGroupKind::PageHeading {
         rep.flags.set_to(ReportFlags::PH_PRESENTED_ON_PAGE, true);
     }
-    if let Some(targets) =
-        resolve_targets_for_specs(&rep.collected_specs, start_lc, None, heading_floor, true)
-    {
-        queue_hook_and_render(rep, g_idx, grp.has_hook, targets);
-    }
     if grp.kind == ReportGroupKind::ReportHeading
         && matches!(grp.next_group, RtNextGroup::NextPage)
         && rep.page_limits.is_some()
     {
-        let popped_hook = if grp.has_hook {
-            rep.queue.pop_front()
-        } else {
-            None
-        };
-        let popped_render = rep.queue.pop_front();
         rep.queue.push_front(ReportPhase::StartFreshPage);
-        if let Some(r) = popped_render {
-            rep.queue.push_front(r);
-        }
-        if let Some(h) = popped_hook {
-            rep.queue.push_front(h);
-        }
+    }
+    if let Some(targets) =
+        resolve_targets_for_specs(&rep.collected_specs, start_lc, None, heading_floor, true)
+    {
+        queue_hook_and_render(rep, g_idx, grp.has_hook, targets);
     }
 }
 
@@ -1566,13 +1528,11 @@ fn queue_overflow_break_and_retry(rep: &mut ManagedReport, g_idx: usize) {
         on_fresh_page: true,
     });
     let heading_groups = rep.find_all_groups(ReportGroupKind::PageHeading);
-    if !heading_groups.is_empty() {
-        for &ph_idx in heading_groups.iter().rev() {
-            rep.queue.push_front(ReportPhase::BeginGroup {
-                group_idx: ph_idx,
-                on_fresh_page: true,
-            });
-        }
+    for &ph_idx in heading_groups.iter().rev() {
+        rep.queue.push_front(ReportPhase::BeginGroup {
+            group_idx: ph_idx,
+            on_fresh_page: true,
+        });
     }
     rep.queue.push_front(ReportPhase::StartFreshPage);
     if rep.emitted_line_on_page > 0 {
@@ -1959,16 +1919,8 @@ fn classify_cf_next_group_suppression(rep: &ManagedReport) -> (bool, bool) {
     }
     for phase in &rep.queue {
         match phase {
-            ReportPhase::BeginGroup { group_idx, .. } => {
-                if rep
-                    .groups
-                    .get(*group_idx)
-                    .is_some_and(|g| matches!(g.kind, ReportGroupKind::ControlFooting(_)))
-                {
-                    return (false, true);
-                }
-            }
-            ReportPhase::UseCurrentControls => return (false, false),
+            ReportPhase::BeginGroup { .. } => return (false, true),
+            ReportPhase::UseCurrentControls => break,
             _ => {}
         }
     }
@@ -2053,7 +2005,7 @@ pub extern "C" fn coblang_rt_report_finish_render_group(report_id: u32) {
         rep.flush_lines_to_fd(&lines);
 
         if grp.kind == ReportGroupKind::Detail {
-            if let Some(flag) = rep.group_indicate_ready.get_mut(g_idx) {
+            for flag in rep.group_indicate_ready.iter_mut().skip(g_idx).take(1) {
                 *flag = false;
             }
             if had_lines {
@@ -2121,9 +2073,7 @@ pub unsafe extern "C" fn coblang_rt_report_add_sum_ascii(
         let Some(rep) = tbl.get_mut(&report_id) else {
             return;
         };
-        let Ok(s_idx) = usize::try_from(sum_idx) else {
-            return;
-        };
+        let s_idx = usize::try_from(sum_idx).unwrap_or(0);
         let allowed = if let Some(sc) = rep.sum_configs.get(s_idx) {
             if sc.upon_details.is_empty() {
                 true
@@ -2139,11 +2089,10 @@ pub unsafe extern "C" fn coblang_rt_report_add_sum_ascii(
         } else {
             false
         };
-        if allowed
-            && let Some(acc) = rep.sum_values.get_mut(s_idx)
-            && let Ok((next, _)) = acc.checked_add(&addend)
-        {
-            *acc = next;
+        if allowed {
+            for acc in rep.sum_values.iter_mut().skip(s_idx).take(1) {
+                *acc = acc.checked_add(&addend).map_or(*acc, |(next, _)| next);
+            }
         }
     });
 }

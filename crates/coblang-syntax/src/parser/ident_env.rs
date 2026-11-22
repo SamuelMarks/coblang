@@ -8,9 +8,9 @@ use crate::ast::{
     CommonVisibility, ConfigurationSection, ConsoleMode, CurrencySignSpec, DebuggingMode,
     DecimalPointKind, DeviceMnemonicDecl, DuplicatePolicy, EntryConvention, EnvironmentDivision,
     FileControlEntry, FileOrganization, FunctionIdClause, InitialState, InputOutputSection,
-    InterfaceIdClause, IntrinsicImportPolicy, IoControlParagraph, LockModeSpec, MethodIdClause,
-    MethodPropertyRole, OptionsParagraph, ProgramAttributes, ProgramIdClause, PrototypeKind,
-    RecordKeySpec, Recursivity, RepositoryParagraph, SameAreaClause, SameAreaKind,
+    InterfaceIdClause, IntrinsicImportPolicy, IoControlParagraph, LocaleDecl, LockModeSpec,
+    MethodIdClause, MethodPropertyRole, OptionsParagraph, ProgramAttributes, ProgramIdClause,
+    PrototypeKind, RecordKeySpec, Recursivity, RepositoryParagraph, SameAreaClause, SameAreaKind,
     SelectOptionality, SharingModeSpec, SpecialNamesParagraph, SwitchDecl, SymbolicCharDecl,
 };
 use crate::parser::Parser;
@@ -457,6 +457,9 @@ impl Parser<'_> {
                         let _ = self.consume_word("SEQUENCE");
                         let _ = self.consume_word("IS");
                         cfg.program_collating_sequence = self.eat_word().map(|t| t.0);
+                    } else if self.consume_word("SEGMENT-LIMIT") {
+                        let _ = self.consume_word("IS");
+                        cfg.segment_limit = self.eat_u32_lit().and_then(|v| u8::try_from(v).ok());
                     } else if self.consume_period() {
                         if !matches!(
                             self.current_word(),
@@ -533,6 +536,17 @@ impl Parser<'_> {
                 let _ = self.consume_word("IS");
                 if self.consume_word("CRT") {
                     sn.console_mode = ConsoleMode::ConsoleIsCrt;
+                }
+            } else if self.consume_word("LOCALE") {
+                if let Some((mnemonic, _, _)) = self.eat_word() {
+                    let _ = self.consume_word("IS");
+                    if let Some((locale_name, _)) = self.eat_any_word_or_string_sym() {
+                        sn.locales.push(LocaleDecl {
+                            mnemonic,
+                            locale_name,
+                            span: clause_start,
+                        });
+                    }
                 }
             } else if let Some((sys_sym, _, _)) = self.eat_word() {
                 self.parse_switch_or_device_clause(sn, sys_sym, clause_start);

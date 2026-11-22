@@ -134,6 +134,9 @@ pub fn normalize_text(
     let mut out: Vec<NormalizedLine> = Vec::new();
     let mut byte_cursor: u32 = 0;
     let mut active_debug = debug_policy;
+    let mut active_right_margin = dialect_cfg.text_column as usize;
+    let mut format_stack: Vec<(SourceFormat, usize)> = Vec::new();
+    let mut in_block_comment = false;
 
     for (idx, raw_segment) in content.split_terminator('\u{000a}').enumerate() {
         let seg_len = u32::try_from(raw_segment.len()).unwrap_or(u32::MAX);
@@ -147,8 +150,54 @@ pub fn normalize_text(
             expansion_id,
         );
 
-        if let Some(switched) = detect_inline_format_directive(&expanded) {
+        let trimmed_lead = expanded.trim_start();
+        if in_block_comment {
+            if trimmed_lead.starts_with("*>>") {
+                in_block_comment = false;
+            }
+            out.push(NormalizedLine {
+                line_no,
+                sequence: String::new(),
+                indicator: LineIndicator::FloatingComment,
+                zone: MarginZone::FreeFlow,
+                code: String::new(),
+                span: line_span,
+            });
+            byte_cursor = byte_cursor.saturating_add(seg_len).saturating_add(1);
+            continue;
+        }
+        if trimmed_lead.starts_with("*<<") {
+            if !trimmed_lead.contains("*>>") {
+                in_block_comment = true;
+            }
+            out.push(NormalizedLine {
+                line_no,
+                sequence: String::new(),
+                indicator: LineIndicator::FloatingComment,
+                zone: MarginZone::FreeFlow,
+                code: String::new(),
+                span: line_span,
+            });
+            byte_cursor = byte_cursor.saturating_add(seg_len).saturating_add(1);
+            continue;
+        }
+
+        if let Some(push_or_pop) = detect_push_pop_source_format(trimmed_lead) {
+            if push_or_pop {
+                format_stack.push((active_format, active_right_margin));
+            } else if let Some((prev_fmt, prev_col)) = format_stack.pop() {
+                active_format = prev_fmt;
+                active_right_margin = prev_col;
+            }
+            byte_cursor = byte_cursor.saturating_add(seg_len).saturating_add(1);
+            continue;
+        }
+
+        if let Some((switched, right_col)) =
+            detect_inline_format_directive(&expanded, dialect_cfg.text_column as usize)
+        {
             active_format = switched;
+            active_right_margin = right_col;
             byte_cursor = byte_cursor.saturating_add(seg_len).saturating_add(1);
             continue;
         }
@@ -158,7 +207,7 @@ pub fn normalize_text(
                 &expanded,
                 line_no,
                 line_span,
-                dialect_cfg.text_column as usize,
+                active_right_margin,
                 active_debug,
                 &mut out,
                 sink,
@@ -167,10 +216,10 @@ pub fn normalize_text(
             process_free_line(&expanded, line_no, line_span, active_debug, &mut out);
         }
 
-        if let Some(last) = out.last()
-            && !last.code.is_empty()
-        {
-            update_active_debug_policy(&last.code, debug_policy, &mut active_debug);
+        for last in out.iter().rev().take(1) {
+            if !last.code.is_empty() {
+                update_active_debug_policy(&last.code, debug_policy, &mut active_debug);
+            }
         }
 
         byte_cursor = byte_cursor.saturating_add(seg_len).saturating_add(1);
@@ -242,13 +291,37 @@ fn detect_initial_format(content: &str) -> SourceFormat {
     SourceFormat::Fixed
 }
 
-/// Checks for `>>SOURCE [FORMAT] [IS] {FREE|FIXED}` or `$SET SOURCEFORMAT"FREE"|"FIXED"`.
+/// Detects `>>PUSH SOURCE FORMAT` (`Some(true)`) or `>>POP SOURCE FORMAT` (`Some(false)`).
+///
+/// # Arguments
+///
+/// * `trimmed_lead` - Leading-whitespace-trimmed line text.
+#[must_use]
+fn detect_push_pop_source_format(trimmed_lead: &str) -> Option<bool> {
+    let rest = trimmed_lead.strip_prefix(">>")?;
+    let canonical = rest
+        .split_whitespace()
+        .map(str::to_ascii_uppercase)
+        .collect::<Vec<_>>()
+        .join(" ");
+    match canonical.as_str() {
+        "PUSH SOURCE FORMAT" => Some(true),
+        "POP SOURCE FORMAT" => Some(false),
+        _ => None,
+    }
+}
+
+/// Checks for `>>SOURCE [FORMAT] [IS] {FREE|FIXED|VARIABLE}` or `$SET SOURCEFORMAT"FREE"|"FIXED"|"VARIABLE"`.
 ///
 /// # Arguments
 ///
 /// * `expanded_line` - Tab-expanded line without trailing CR/LF.
+/// * `fixed_col` - Default fixed-format right margin column (`72`).
 #[must_use]
-fn detect_inline_format_directive(expanded_line: &str) -> Option<SourceFormat> {
+fn detect_inline_format_directive(
+    expanded_line: &str,
+    fixed_col: usize,
+) -> Option<(SourceFormat, usize)> {
     let trimmed = expanded_line.trim_start();
     let candidate = if expanded_line.len() > 6 && expanded_line.as_bytes().get(6) == Some(&b'$') {
         expanded_line.get(7..).unwrap_or("").trim()
@@ -259,18 +332,24 @@ fn detect_inline_format_directive(expanded_line: &str) -> Option<SourceFormat> {
     if let Some(rest) = upper.strip_prefix(">>SOURCE") {
         let words: Vec<&str> = rest.split_whitespace().collect();
         if words.contains(&"FREE") {
-            return Some(SourceFormat::Free);
+            return Some((SourceFormat::Free, usize::MAX));
         }
         if words.contains(&"FIXED") {
-            return Some(SourceFormat::Fixed);
+            return Some((SourceFormat::Fixed, fixed_col));
+        }
+        if words.contains(&"VARIABLE") {
+            return Some((SourceFormat::Fixed, usize::MAX));
         }
     }
     if upper.starts_with("SET ") && upper.contains("SOURCEFORMAT") {
         if upper.contains("FREE") {
-            return Some(SourceFormat::Free);
+            return Some((SourceFormat::Free, usize::MAX));
         }
         if upper.contains("FIXED") {
-            return Some(SourceFormat::Fixed);
+            return Some((SourceFormat::Fixed, fixed_col));
+        }
+        if upper.contains("VARIABLE") {
+            return Some((SourceFormat::Fixed, usize::MAX));
         }
     }
     None
@@ -305,6 +384,83 @@ fn expand_tabs(line: &str, tab_width: u8) -> String {
     out
 }
 
+/// Handles leading `*>` floating comments or `>>` directives starting before column 8 on a fixed-form line.
+///
+/// # Arguments
+///
+/// * `expanded` - Tab-expanded fixed-form line.
+/// * `line_no` - 1-based physical line number.
+/// * `span` - [`SourceSpan`] of the line.
+/// * `debug_policy` - Active debugging-line inclusion policy for `>>D` lines.
+/// * `out` - Output [`NormalizedLine`] buffer.
+fn try_process_fixed_prefix_line(
+    expanded: &str,
+    line_no: u32,
+    span: SourceSpan,
+    debug_policy: DebugLinePolicy,
+    out: &mut Vec<NormalizedLine>,
+) -> bool {
+    let trimmed = expanded.trim_start();
+    if trimmed.starts_with("*>") {
+        out.push(NormalizedLine {
+            line_no,
+            sequence: String::new(),
+            indicator: LineIndicator::FloatingComment,
+            zone: MarginZone::IndicatorArea,
+            code: String::new(),
+            span,
+        });
+        return true;
+    }
+    if trimmed.starts_with(">>") {
+        let is_debug_d = trimmed
+            .get(2..3)
+            .is_some_and(|c| c.eq_ignore_ascii_case("D"))
+            && trimmed
+                .get(3..4)
+                .is_none_or(|c| c.starts_with(char::is_whitespace));
+        let (indicator, code_body) = if is_debug_d {
+            let body = match debug_policy {
+                DebugLinePolicy::StripDebugLines => String::new(),
+                DebugLinePolicy::CompileDebugLines => {
+                    strip_floating_comment(trimmed.get(3..).unwrap_or(""))
+                }
+            };
+            (LineIndicator::DebugD, body)
+        } else {
+            (LineIndicator::NormalSpace, strip_floating_comment(trimmed))
+        };
+        out.push(NormalizedLine {
+            line_no,
+            sequence: String::new(),
+            indicator,
+            zone: MarginZone::AreaA,
+            code: code_body,
+            span,
+        });
+        return true;
+    }
+    false
+}
+
+/// Emits `W0005SourceLayout` if columns 1–6 contain non-numeric sequence characters.
+///
+/// # Arguments
+///
+/// * `seq` - Columns 1–6 text.
+/// * `span` - [`SourceSpan`] of the line.
+/// * `sink` - [`DiagnosticSink`] receiving layout warnings.
+fn check_fixed_sequence_area(seq: &str, span: SourceSpan, sink: &mut DiagnosticSink) {
+    if !seq.trim().is_empty() && !seq.chars().all(|c| c.is_ascii_digit() || c == ' ') {
+        sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0005SourceLayout,
+            WarningGroup::Sequence,
+            Some(span),
+            format!("non-numeric sequence number `{}`", seq.trim()),
+        ));
+    }
+}
+
 /// Slices a single fixed-format line and resolves `'-'` continuations onto the previous active line.
 ///
 /// # Arguments
@@ -325,16 +481,12 @@ fn process_fixed_line(
     out: &mut Vec<NormalizedLine>,
     sink: &mut DiagnosticSink,
 ) {
+    if try_process_fixed_prefix_line(expanded, line_no, span, debug_policy, out) {
+        return;
+    }
     let chars: Vec<char> = expanded.chars().collect();
     let seq: String = chars.iter().take(6).collect();
-    if !seq.trim().is_empty() && !seq.chars().all(|c| c.is_ascii_digit() || c == ' ') {
-        sink.emit(Diagnostic::warning(
-            DiagnosticCode::W0005SourceLayout,
-            WarningGroup::Sequence,
-            Some(span),
-            format!("non-numeric sequence number `{}`", seq.trim()),
-        ));
-    }
+    check_fixed_sequence_area(&seq, span, sink);
 
     let Some(&ind_ch) = chars.get(6) else {
         out.push(NormalizedLine {

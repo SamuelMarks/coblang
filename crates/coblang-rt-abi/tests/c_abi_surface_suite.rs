@@ -2462,3 +2462,297 @@ fn c_abi_push_pop_call_frame_and_raw_copy_branches() {
         assert_eq!(&dst, b"ABCD");
     }
 }
+
+/// Verifies `"POSIX_CLOCK_GETTIME"` and `"EXTFH"` built-in dispatch arms and pointer/size guards.
+#[test]
+fn c_abi_posix_clock_gettime_and_extfh_dispatch_coverage() {
+    let _g = serial_guard();
+    #[expect(
+        unsafe_code,
+        reason = "Testing `POSIX_CLOCK_GETTIME` and `EXTFH` arms of `try_dispatch_builtin_with_meta`."
+    )]
+    // SAFETY: Stack buffers `ts`, `op_open`, `op_read`, and `fcd` match the supplied byte sizes.
+    unsafe {
+        let mut ts = [0_u64; 2];
+        assert_eq!(
+            coblang_rt::cob_builtins_abi::try_dispatch_builtin_with_meta(
+                "POSIX_CLOCK_GETTIME",
+                &[0, ts.as_mut_ptr() as usize],
+                &[8, 16],
+                &[0, 0],
+            ),
+            Some(0)
+        );
+        assert!(ts[0] > 0);
+        assert_eq!(
+            coblang_rt::cob_builtins_abi::try_dispatch_builtin_with_meta(
+                "POSIX_CLOCK_GETTIME",
+                &[0, 0],
+                &[8, 16],
+                &[0, 0],
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            coblang_rt::cob_builtins_abi::try_dispatch_builtin_with_meta(
+                "POSIX_CLOCK_GETTIME",
+                &[0, ts.as_mut_ptr() as usize],
+                &[8, 8],
+                &[0, 0],
+            ),
+            Some(0)
+        );
+
+        let op_open = [0xFA_u8, 0x00];
+        let op_read = [0xFA_u8, 0xF5];
+        let mut fcd = [0_u8; 4];
+        assert_eq!(
+            coblang_rt::cob_builtins_abi::try_dispatch_builtin_with_meta(
+                "EXTFH",
+                &[op_open.as_ptr() as usize, fcd.as_mut_ptr() as usize],
+                &[2, 4],
+                &[0, 0],
+            ),
+            Some(0)
+        );
+        assert_eq!(&fcd[..2], b"00");
+        assert_eq!(
+            coblang_rt::cob_builtins_abi::try_dispatch_builtin_with_meta(
+                "EXTFH",
+                &[op_read.as_ptr() as usize, fcd.as_mut_ptr() as usize],
+                &[2],
+                &[0],
+            ),
+            Some(0)
+        );
+        assert_eq!(&fcd[..2], b"10");
+        for (args, sizes) in [
+            ([0_usize, fcd.as_mut_ptr() as usize], [2_usize, 4]),
+            ([op_open.as_ptr() as usize, 0], [2, 4]),
+            (
+                [op_open.as_ptr() as usize, fcd.as_mut_ptr() as usize],
+                [1, 4],
+            ),
+            (
+                [op_open.as_ptr() as usize, fcd.as_mut_ptr() as usize],
+                [2, 1],
+            ),
+        ] {
+            assert_eq!(
+                coblang_rt::cob_builtins_abi::try_dispatch_builtin_with_meta(
+                    "EXTFH",
+                    &args,
+                    &sizes,
+                    &[0, 0],
+                ),
+                Some(0)
+            );
+        }
+        cob_tidy();
+    }
+}
+
+/// Verifies `COBLANG_FAST_SLEEP` in `C$SLEEP` plus `CBL_GC_WINDOW`, `CBL_GC_SET_SCR_SIZE`,
+/// `CBL_GET_CSR_POS`, `POSIX-ERRNO`, `POSIX_ERRNO`, and `STRERROR` dispatch arms.
+#[test]
+fn cbl_screen_errno_and_fast_sleep_builtins_coverage() {
+    let _g = serial_guard();
+    #[expect(
+        unsafe_code,
+        reason = "Testing `C$SLEEP`, `COBLANG_FAST_SLEEP`, and `try_dispatch_builtin_with_meta` FFI arms."
+    )]
+    // SAFETY: Stack buffers and environment mutations are serialized under `serial_guard`.
+    unsafe {
+        std::env::set_var("COBLANG_FAST_SLEEP", "1");
+        assert_eq!(C_SLEEP(c"1".as_ptr().cast::<u8>()), 0);
+        std::env::remove_var("COBLANG_FAST_SLEEP");
+
+        let mut csr_buf = [0_u8; 8];
+        for (name, args, sizes, modes) in [
+            (
+                "CBL_GC_WINDOW",
+                vec![0, 0, 0, 0],
+                vec![4, 4, 4, 4],
+                vec![0; 4],
+            ),
+            ("CBL_GC_SET_SCR_SIZE", vec![24, 80], vec![4, 4], vec![1, 1]),
+            (
+                "CBL_GET_CSR_POS",
+                vec![csr_buf.as_mut_ptr() as usize],
+                vec![8],
+                vec![0],
+            ),
+            ("POSIX_ERRNO", vec![], vec![], vec![]),
+            ("STRERROR", vec![], vec![], vec![]),
+        ] {
+            assert!(
+                coblang_rt::cob_builtins_abi::try_dispatch_builtin_with_meta(
+                    name, &args, &sizes, &modes
+                )
+                .is_some()
+            );
+        }
+
+        let mut err_i32 = [0_u8; 4];
+        let mut err_msg = [0_u8; 32];
+        for (args, sizes) in [
+            (
+                vec![err_i32.as_mut_ptr() as usize, err_msg.as_mut_ptr() as usize],
+                vec![4, 32],
+            ),
+            (vec![0, 0], vec![4, 32]),
+            (
+                vec![err_i32.as_mut_ptr() as usize, err_msg.as_mut_ptr() as usize],
+                vec![2, 0],
+            ),
+            (vec![err_i32.as_mut_ptr() as usize], vec![4]),
+            (
+                vec![err_i32.as_mut_ptr() as usize, err_msg.as_mut_ptr() as usize],
+                vec![4, 70_000],
+            ),
+        ] {
+            assert!(
+                coblang_rt::cob_builtins_abi::try_dispatch_builtin_with_meta(
+                    "POSIX-ERRNO",
+                    &args,
+                    &sizes,
+                    &[0, 0],
+                )
+                .is_some()
+            );
+        }
+        let _ = std::thread::spawn(coblang_rt::fileio_abi::close_all_open_connectors).join();
+        cob_tidy();
+    }
+}
+
+/// Verifies `m12_abi` edge branches: `NUMVAL` empty-args salvage, `BYTE-LENGTH`/`LENGTH` on staged
+/// `Decimal` argument, and `ABS` display formatting when `digits <= 0` or `scale < 0`.
+#[test]
+fn m12_numval_salvage_len_decimal_and_abs_display_coverage() {
+    use coblang_intrinsics::IntrinsicId;
+    use coblang_rt::field_abi::{coblang_rt_dec_cmp, coblang_rt_dec_push_ascii};
+    use coblang_rt::m12_abi::{
+        coblang_rt_m12_begin, coblang_rt_m12_eval_to_dec, coblang_rt_m12_format_display_dec,
+        coblang_rt_m12_pop_dec_arg,
+    };
+
+    let _g = serial_guard();
+    #[expect(
+        unsafe_code,
+        reason = "Testing `coblang_rt_dec_push_ascii` and `coblang_rt_m12_format_display_dec` C-ABI entrypoints."
+    )]
+    // SAFETY: Valid ASCII slices and stack output pointers are passed to FFI entrypoints.
+    unsafe {
+        // 1. `NUMVAL` with zero staged arguments triggers `None => &[]` salvage fallback.
+        coblang_rt_m12_begin(i32::from(IntrinsicId::Numval.to_abi_code()), 0);
+        coblang_rt_m12_eval_to_dec();
+        coblang_rt_dec_push_ascii(b"0".as_ptr(), 1);
+        assert_eq!(coblang_rt_dec_cmp(0), 1);
+
+        // 2. `BYTE-LENGTH` and `LENGTH` with staged `Decimal` argument.
+        for id in [IntrinsicId::ByteLength, IntrinsicId::Length] {
+            coblang_rt_dec_push_ascii(b"4".as_ptr(), 1);
+            coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
+            coblang_rt_m12_pop_dec_arg();
+            coblang_rt_m12_eval_to_dec();
+            coblang_rt_dec_push_ascii(b"4".as_ptr(), 1);
+            assert_eq!(coblang_rt_dec_cmp(0), 1);
+        }
+
+        // 3. `ABS` display formatting with `digits < 0`, `digits == 0`, and `scale < 0`.
+        let mut out_ptr: *const u8 = core::ptr::null();
+        let mut out_len: i64 = 0;
+        for (digits, scale) in [(-1, 0), (0, 0), (3, -1)] {
+            coblang_rt_dec_push_ascii(b"42".as_ptr(), 2);
+            assert_eq!(
+                coblang_rt_m12_format_display_dec(
+                    1,
+                    i32::from(IntrinsicId::Abs.to_abi_code()),
+                    digits,
+                    scale,
+                    1,
+                    0,
+                    &raw mut out_ptr,
+                    &raw mut out_len,
+                ),
+                0
+            );
+            assert!(out_len > 0);
+        }
+        cob_tidy();
+    }
+}
+
+/// Verifies `CBL_ALLOC_MEM` and `CBL_FREE_MEM` (null, oversize, `BY VALUE`, `BY REFERENCE`, and double-free).
+#[test]
+fn cbl_alloc_and_free_mem_coverage() {
+    use coblang_rt::{CBL_ALLOC_MEM, CBL_FREE_MEM};
+
+    let _g = serial_guard();
+    #[expect(
+        unsafe_code,
+        reason = "Testing `CBL_ALLOC_MEM` and `CBL_FREE_MEM` C-ABI symbols across valid and invalid pointers."
+    )]
+    // SAFETY: Stack pointer slots and tracked heap blocks are passed under `serial_guard`.
+    unsafe {
+        assert_eq!(CBL_ALLOC_MEM(core::ptr::null_mut(), 16, 0), -1);
+        let mut slot: *mut u8 = core::ptr::null_mut();
+        assert_eq!(CBL_ALLOC_MEM(&raw mut slot, usize::MAX, 0), 1);
+
+        assert_eq!(
+            coblang_rt::cob_builtins_abi::try_dispatch_builtin_with_meta(
+                "CBL_ALLOC_MEM",
+                &[(&raw mut slot) as usize, 16, 0],
+                &[8, 8, 8],
+                &[0, 1, 1],
+            ),
+            Some(0)
+        );
+        assert!(!slot.is_null());
+        assert_eq!(CBL_FREE_MEM(core::ptr::null_mut()), -1);
+        assert_eq!(CBL_FREE_MEM(slot), 0);
+
+        let mut slot2: *mut u8 = core::ptr::null_mut();
+        assert_eq!(CBL_ALLOC_MEM(&raw mut slot2, 16, 0), 0);
+        assert_eq!(
+            coblang_rt::cob_builtins_abi::try_dispatch_builtin_with_meta(
+                "CBL_FREE_MEM",
+                &[(&raw mut slot2) as usize],
+                &[8],
+                &[0],
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            coblang_rt::cob_builtins_abi::try_dispatch_builtin_with_meta(
+                "CBL_FREE_MEM",
+                &[(&raw mut slot2) as usize],
+                &[8],
+                &[0],
+            ),
+            Some(-1)
+        );
+        slot2 = core::ptr::null_mut();
+        assert_eq!(
+            coblang_rt::cob_builtins_abi::try_dispatch_builtin_with_meta(
+                "CBL_FREE_MEM",
+                &[(&raw mut slot2) as usize],
+                &[8],
+                &[0],
+            ),
+            Some(-1)
+        );
+        let mut small_byte = 1_u8;
+        assert_eq!(
+            coblang_rt::cob_builtins_abi::try_dispatch_builtin_with_meta(
+                "CBL_FREE_MEM",
+                &[(&raw mut small_byte) as usize],
+                &[1],
+                &[0],
+            ),
+            Some(-1)
+        );
+        cob_tidy();
+    }
+}

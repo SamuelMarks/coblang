@@ -63,6 +63,25 @@ pub struct OwnedLlvmModule {
     llvm_mod: LLVMModuleRef,
 }
 
+impl OwnedLlvmModule {
+    /// Constructs an [`OwnedLlvmModule`] from dedicated context and module handles.
+    ///
+    /// # Arguments
+    ///
+    /// * `llvm_ctx` - Owning `LLVMContextRef`.
+    /// * `llvm_mod` - Module allocated inside `llvm_ctx`.
+    #[must_use]
+    pub(crate) const fn from_raw_parts(llvm_ctx: LLVMContextRef, llvm_mod: LLVMModuleRef) -> Self {
+        Self { llvm_ctx, llvm_mod }
+    }
+
+    /// Returns the crate-internal `(LLVMContextRef, LLVMModuleRef)` handles for DWARF debug emission.
+    #[must_use]
+    pub(crate) const fn raw_parts(&self) -> (LLVMContextRef, LLVMModuleRef) {
+        (self.llvm_ctx, self.llvm_mod)
+    }
+}
+
 impl Drop for OwnedLlvmModule {
     /// Disposes `llvm_mod` followed by `llvm_ctx`.
     fn drop(&mut self) {

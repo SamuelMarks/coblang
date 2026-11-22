@@ -175,7 +175,6 @@ impl SymbolTable {
             trunc: TruncationPolicy::TruncateToPic,
         };
         let int_regs = [
-            "RETURN-CODE",
             "TALLY",
             "SORT-RETURN",
             "NUMBER-OF-CALL-PARAMETERS",
@@ -187,7 +186,13 @@ impl SymbolTable {
         for reg in int_regs {
             self.register_special_item(scope, reg, s9_9.clone(), 4, synth_span, items, interner)?;
         }
-        for reg in ["XML-CODE", "XML-INFORMATION", "JSON-CODE", "JSON-STATUS"] {
+        for reg in [
+            "RETURN-CODE",
+            "XML-CODE",
+            "XML-INFORMATION",
+            "JSON-CODE",
+            "JSON-STATUS",
+        ] {
             self.register_special_item(
                 scope,
                 reg,
@@ -199,6 +204,48 @@ impl SymbolTable {
             )?;
         }
 
+        self.register_crt_status_special_register(scope, synth_span, items, interner)?;
+
+        let str_regs = [
+            ("WHEN-COMPILED", 16_u32),
+            ("XML-EVENT", 30_u32),
+            ("XML-TEXT", 256_u32),
+            ("XML-NTEXT", 256_u32),
+            ("XML-NAMESPACE", 256_u32),
+            ("XML-NNAMESPACE", 256_u32),
+            ("XML-NAMESPACE-PREFIX", 256_u32),
+            ("XML-NNAMESPACE-PREFIX", 256_u32),
+        ];
+        for (reg, len) in str_regs {
+            let ty = HirType::Alphanumeric {
+                byte_len: len,
+                justified: JustifiedSpec::Left,
+            };
+            self.register_special_item(scope, reg, ty, len, synth_span, items, interner)?;
+        }
+        self.register_debug_item_group(scope, synth_span, items, interner)?;
+        Ok(())
+    }
+
+    /// Registers `COB-CRT-STATUS` (`PIC 9(4) VALUE ZERO`) into `scope` and `items`.
+    ///
+    /// # Arguments
+    ///
+    /// * `scope` - Target program scope.
+    /// * `synth_span` - Synthetic source span.
+    /// * `items` - Output [`HirDataItem`] list.
+    /// * `interner` - Symbol interner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
+    fn register_crt_status_special_register(
+        &mut self,
+        scope: ScopeId,
+        synth_span: SourceSpan,
+        items: &mut Vec<HirDataItem>,
+        interner: &mut SymbolInterner,
+    ) -> Result<()> {
         let crt_ty = HirType::ZonedDecimal {
             digits: DigitCount::try_new(4).unwrap_or(DigitCount::ONE),
             scale: ScaleFactor::ZERO,
@@ -232,25 +279,6 @@ impl SymbolTable {
                 visibility: GlobalVisibility::Local,
             },
         );
-
-        let str_regs = [
-            ("WHEN-COMPILED", 16_u32),
-            ("XML-EVENT", 30_u32),
-            ("XML-TEXT", 256_u32),
-            ("XML-NTEXT", 256_u32),
-            ("XML-NAMESPACE", 256_u32),
-            ("XML-NNAMESPACE", 256_u32),
-            ("XML-NAMESPACE-PREFIX", 256_u32),
-            ("XML-NNAMESPACE-PREFIX", 256_u32),
-        ];
-        for (reg, len) in str_regs {
-            let ty = HirType::Alphanumeric {
-                byte_len: len,
-                justified: JustifiedSpec::Left,
-            };
-            self.register_special_item(scope, reg, ty, len, synth_span, items, interner)?;
-        }
-        self.register_debug_item_group(scope, synth_span, items, interner)?;
         Ok(())
     }
 
@@ -324,7 +352,12 @@ impl SymbolTable {
         if self.resolve_symbol_silent(scope, dbg_sym, &[]).is_some() {
             return Ok(());
         }
+        let fields = build_debug_item_subfields();
         let root_id = DataItemId::new(u32::try_from(items.len()).unwrap_or(0));
+        let child_count = u32::try_from(fields.len()).unwrap_or(0);
+        let child_ids: Vec<DataItemId> = (1..=child_count)
+            .map(|k| DataItemId::new(root_id.as_u32().saturating_add(k)))
+            .collect();
         let total_len = 132_u32;
         items.push(HirDataItem {
             id: root_id,
@@ -332,7 +365,7 @@ impl SymbolTable {
             name: Some(dbg_sym),
             level: LevelNumber::Hierarchy(1),
             parent: None,
-            children: Vec::new(),
+            children: child_ids,
             section: HirStorageSection::WorkingStorage,
             ty: HirType::Group {
                 static_byte_len: total_len,
@@ -355,9 +388,6 @@ impl SymbolTable {
             },
         );
 
-        let fields = build_debug_item_subfields();
-
-        let mut child_ids = Vec::with_capacity(fields.len());
         for (opt_name, off, len, f_ty, init) in fields {
             let cid = DataItemId::new(u32::try_from(items.len()).unwrap_or(0));
             let opt_sym = match opt_name {
@@ -391,10 +421,6 @@ impl SymbolTable {
                     },
                 );
             }
-            child_ids.push(cid);
-        }
-        if let Some(root_item) = items.get_mut(root_id.as_u32() as usize) {
-            root_item.children = child_ids;
         }
         Ok(())
     }

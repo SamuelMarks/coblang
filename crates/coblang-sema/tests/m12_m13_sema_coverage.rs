@@ -18,12 +18,12 @@ use coblang_syntax::parse_preprocessed_unit;
 /// returning `(DiagnosticSink, Option<ResolvedHirModule>)`.
 fn lower_with_config(
     src: &str,
-    cfg: DialectConfig,
+    cfg: &DialectConfig,
 ) -> Result<(DiagnosticSink, Option<ResolvedHirModule>)> {
     let mem = InMemoryCopybookResolver::new();
     let pp_cfg = PreprocessConfig {
         initial_format: SourceFormat::Free,
-        dialect_config: &cfg,
+        dialect_config: cfg,
         debug_policy: DebugLinePolicy::StripDebugLines,
         initial_defines: &[],
         copybook_resolver: &mem,
@@ -41,14 +41,14 @@ fn lower_with_config(
         &mut sink,
     )?;
     let mut interner = SymbolInterner::new();
-    let parsed = parse_preprocessed_unit(&unit, &cfg, &mut interner, &mut sink)?;
-    let res = lower_compilation_group(&parsed, &cfg, &mut interner, &mut sink);
+    let parsed = parse_preprocessed_unit(&unit, cfg, &mut interner, &mut sink)?;
+    let res = lower_compilation_group(&parsed, cfg, &mut interner, &mut sink);
     Ok((sink, res.ok()))
 }
 
 /// Asserts that `src` compiles cleanly to `ResolvedHirModule` with zero semantic errors.
 fn assert_clean_hir(src: &str, dialect: Dialect) -> Result<ResolvedHirModule> {
-    let (sink, hir_opt) = lower_with_config(src, DialectConfig::for_dialect(dialect))?;
+    let (sink, hir_opt) = lower_with_config(src, &DialectConfig::for_dialect(dialect))?;
     assert_eq!(
         sink.error_count(),
         0,
@@ -62,12 +62,8 @@ fn assert_clean_hir(src: &str, dialect: Dialect) -> Result<ResolvedHirModule> {
     })
 }
 
-/// Covers M12 `FUNCTION-ID` group/currency/alias/recursive signatures, `REPOSITORY` imports,
-/// algebraic probes, `ODO` length probes, `ALL` slices, `MAX`/`MIN` categories, `CHAR`/`ORD` alphabets,
-/// `FORMATTED-*` validation modes, and reference modification.
-#[test]
-fn m12_positive_udf_repository_slices_probes_and_datetime_formats() -> Result<()> {
-    let src = r#"
+/// Positive M12 COBOL fixture covering `FUNCTION-ID`, `REPOSITORY`, `ALL` slices, probes, and `FORMATTED-*`.
+const M12_POS_SRC: &str = r#"
 IDENTIFICATION DIVISION.
 FUNCTION-ID. GRP-UDF AS "ext-grp-udf".
 ENVIRONMENT DIVISION.
@@ -196,9 +192,15 @@ PROCEDURE DIVISION.
     STOP RUN.
 END PROGRAM M12-POS-MAIN.
 "#;
+
+/// Covers M12 `FUNCTION-ID` group/currency/alias/recursive signatures, `REPOSITORY` imports,
+/// algebraic probes, `ODO` length probes, `ALL` slices, `MAX`/`MIN` categories, `CHAR`/`ORD` alphabets,
+/// `FORMATTED-*` validation modes, and reference modification.
+#[test]
+fn m12_positive_udf_repository_slices_probes_and_datetime_formats() -> Result<()> {
     let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
     cfg.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
-    let (sink, hir_opt) = lower_with_config(src, cfg)?;
+    let (sink, hir_opt) = lower_with_config(M12_POS_SRC, &cfg)?;
     assert_eq!(
         sink.error_count(),
         0,
@@ -209,65 +211,8 @@ END PROGRAM M12-POS-MAIN.
     Ok(())
 }
 
-/// Covers M12 negative diagnostics across `FUNCTION-ID` headers, `REPOSITORY` collisions,
-/// disabled/unimported intrinsics, invalid arity/categories, `ALL` errors, `DECIMAL-POINT IS COMMA`
-/// format checks, and invalid reference modifications.
-#[test]
-fn m12_negative_udf_repository_and_intrinsic_diagnostics() -> Result<()> {
-    let udf_errs = r#"
-IDENTIFICATION DIVISION.
-FUNCTION-ID. F-NO-RET.
-DATA DIVISION.
-LINKAGE SECTION.
-01 LK-X PIC 9.
-PROCEDURE DIVISION.
-    GOBACK.
-END FUNCTION F-NO-RET.
-
-IDENTIFICATION DIVISION.
-FUNCTION-ID. F-OMIT-RET.
-DATA DIVISION.
-LINKAGE SECTION.
-01 LK-X PIC 9.
-PROCEDURE DIVISION RETURNING OMITTED.
-    GOBACK.
-END FUNCTION F-OMIT-RET.
-
-IDENTIFICATION DIVISION.
-FUNCTION-ID. F-WS-RET.
-DATA DIVISION.
-WORKING-STORAGE SECTION.
-01 WS-RET PIC 9.
-LINKAGE SECTION.
-01 LK-DUP PIC 9.
-PROCEDURE DIVISION USING WS-RET RETURNING WS-RET.
-    GOBACK.
-END FUNCTION F-WS-RET.
-
-IDENTIFICATION DIVISION.
-FUNCTION-ID. F-BAD-LK.
-DATA DIVISION.
-LINKAGE SECTION.
-01 LK-BASE PIC X(4).
-01 LK-BAD REDEFINES LK-BASE OCCURS 2 TIMES PIC X ANY LENGTH.
-PROCEDURE DIVISION RETURNING LK-BAD.
-    GOBACK.
-END FUNCTION F-BAD-LK.
-
-IDENTIFICATION DIVISION.
-FUNCTION-ID. F-LVL-RET.
-DATA DIVISION.
-LINKAGE SECTION.
-01 LK-G.
-   05 LK-SUB PIC 9.
-PROCEDURE DIVISION RETURNING LK-SUB.
-    GOBACK.
-END FUNCTION F-LVL-RET.
-"#;
-    let (sink1, _) = lower_with_config(udf_errs, DialectConfig::for_dialect(Dialect::Gnu))?;
-    assert!(sink1.error_count() >= 6);
-
-    let repo_and_call_errs = r#"
+/// Negative M12 `REPOSITORY` and intrinsic call error fixture.
+const M12_REPO_CALL_ERRS_SRC: &str = r#"
 IDENTIFICATION DIVISION.
 FUNCTION-ID. GOOD-UDF.
 DATA DIVISION.
@@ -340,46 +285,86 @@ PROCEDURE DIVISION.
     STOP RUN.
 END PROGRAM M12-NEG-MAIN.
 "#;
+
+/// Covers M12 negative diagnostics across `FUNCTION-ID` headers, `REPOSITORY` collisions,
+/// disabled/unimported intrinsics, invalid arity/categories, `ALL` errors, `DECIMAL-POINT IS COMMA`
+/// format checks, and invalid reference modifications.
+#[test]
+fn m12_negative_udf_repository_and_intrinsic_diagnostics() -> Result<()> {
+    let udf_errs = r"
+IDENTIFICATION DIVISION.
+FUNCTION-ID. F-NO-RET.
+DATA DIVISION.
+LINKAGE SECTION.
+01 LK-X PIC 9.
+PROCEDURE DIVISION.
+    GOBACK.
+END FUNCTION F-NO-RET.
+
+IDENTIFICATION DIVISION.
+FUNCTION-ID. F-OMIT-RET.
+DATA DIVISION.
+LINKAGE SECTION.
+01 LK-X PIC 9.
+PROCEDURE DIVISION RETURNING OMITTED.
+    GOBACK.
+END FUNCTION F-OMIT-RET.
+
+IDENTIFICATION DIVISION.
+FUNCTION-ID. F-WS-RET.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-RET PIC 9.
+LINKAGE SECTION.
+01 LK-DUP PIC 9.
+PROCEDURE DIVISION USING WS-RET RETURNING WS-RET.
+    GOBACK.
+END FUNCTION F-WS-RET.
+
+IDENTIFICATION DIVISION.
+FUNCTION-ID. F-BAD-LK.
+DATA DIVISION.
+LINKAGE SECTION.
+01 LK-BASE PIC X(4).
+01 LK-BAD REDEFINES LK-BASE OCCURS 2 TIMES PIC X ANY LENGTH.
+PROCEDURE DIVISION RETURNING LK-BAD.
+    GOBACK.
+END FUNCTION F-BAD-LK.
+
+IDENTIFICATION DIVISION.
+FUNCTION-ID. F-LVL-RET.
+DATA DIVISION.
+LINKAGE SECTION.
+01 LK-G.
+   05 LK-SUB PIC 9.
+PROCEDURE DIVISION RETURNING LK-SUB.
+    GOBACK.
+END FUNCTION F-LVL-RET.
+";
+    let (sink1, _) = lower_with_config(udf_errs, &DialectConfig::for_dialect(Dialect::Gnu))?;
+    assert!(sink1.error_count() >= 6);
+
     let mut strict_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     strict_cfg.relaxed_syntax = RelaxedSyntaxMode::Strict;
-    let (sink2, _) = lower_with_config(repo_and_call_errs, strict_cfg)?;
+    let (sink2, _) = lower_with_config(M12_REPO_CALL_ERRS_SRC, &strict_cfg)?;
     assert!(sink2.error_count() >= 25);
 
-    // Disabled intrinsic via DialectConfig (`UUID4` disabled).
-    let disabled_src = r#"
+    let disabled_src = r"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. M12-DIS.
 PROCEDURE DIVISION.
     DISPLAY FUNCTION UUID4().
     STOP RUN.
-"#;
+";
     let mut dis_cfg = DialectConfig::for_dialect(Dialect::Cobol85);
     dis_cfg.disabled_intrinsics.insert(String::from("UUID4"));
-    let (sink3, _) = lower_with_config(disabled_src, dis_cfg)?;
+    let (sink3, _) = lower_with_config(disabled_src, &dis_cfg)?;
     assert!(sink3.error_count() >= 1);
     Ok(())
 }
 
-/// Covers M13 `>>TURN`, `RAISE`/`RESUME`, `GLOBAL` `DECLARATIVES`, and full NIST `DB` instrumentation
-/// across file I/O (`OPEN`, `CLOSE`, `READ`, `WRITE`, `REWRITE`, `DELETE`, `START`), `SORT`/`MERGE`,
-/// `STRING`/`UNSTRING`/`INSPECT`, `DIVIDE`, `PERFORM UNTIL`, `ALTER`, `GO TO DEPENDING`, and `>76`-byte widening.
-#[test]
-fn m13_positive_declaratives_and_full_nist_db_instrumentation() -> Result<()> {
-    // First test `WITH DEBUGGING MODE` with zero hooks (early return path).
-    let no_hooks_src = r#"
-IDENTIFICATION DIVISION.
-PROGRAM-ID. DB-NO-HOOKS.
-ENVIRONMENT DIVISION.
-CONFIGURATION SECTION.
-SOURCE-COMPUTER. TEST-CPU WITH DEBUGGING MODE.
-PROCEDURE DIVISION.
-    DISPLAY "OK".
-    STOP RUN.
-"#;
-    let _ = assert_clean_hir(no_hooks_src, Dialect::Gnu)?;
-
-    // Full NIST `DB` + `GLOBAL` `EC-*` declaratives + nested unit + wide `DEBUG-CONTENTS` + all verb hooks.
-    let full_db_src = r#"
+/// Full NIST `DB` + `GLOBAL` `EC-*` declaratives fixture.
+const M13_FULL_DB_SRC: &str = r#"
 >>TURN EC-ALL CHECKING OFF
 IDENTIFICATION DIVISION.
 PROGRAM-ID. DB-FULL.
@@ -509,7 +494,24 @@ PROCEDURE DIVISION.
 END PROGRAM NESTED-CHILD.
 END PROGRAM DB-FULL.
 "#;
-    let _ = assert_clean_hir(full_db_src, Dialect::Gnu)?;
+
+/// Covers M13 `>>TURN`, `RAISE`/`RESUME`, `GLOBAL` `DECLARATIVES`, and full NIST `DB` instrumentation
+/// across file I/O (`OPEN`, `CLOSE`, `READ`, `WRITE`, `REWRITE`, `DELETE`, `START`), `SORT`/`MERGE`,
+/// `STRING`/`UNSTRING`/`INSPECT`, `DIVIDE`, `PERFORM UNTIL`, `ALTER`, `GO TO DEPENDING`, and `>76`-byte widening.
+#[test]
+fn m13_positive_declaratives_and_full_nist_db_instrumentation() -> Result<()> {
+    let no_hooks_src = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. DB-NO-HOOKS.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+SOURCE-COMPUTER. TEST-CPU WITH DEBUGGING MODE.
+PROCEDURE DIVISION.
+    DISPLAY "OK".
+    STOP RUN.
+"#;
+    let _ = assert_clean_hir(no_hooks_src, Dialect::Gnu)?;
+    let _ = assert_clean_hir(M13_FULL_DB_SRC, Dialect::Gnu)?;
     Ok(())
 }
 
@@ -564,29 +566,20 @@ NORM-P.
     STOP RUN.
 END PROGRAM M13-NEG.
 "#;
-    // Run in Strict mode (RESUME outside DECLARATIVES = error) and COBOL-85 Relaxed mode (obsolete warning + RESUME warning).
     let mut strict_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     strict_cfg.relaxed_syntax = RelaxedSyntaxMode::Strict;
-    let (s_strict, _) = lower_with_config(neg_src, strict_cfg)?;
+    let (s_strict, _) = lower_with_config(neg_src, &strict_cfg)?;
     assert!(s_strict.error_count() >= 12);
 
     let mut cob85_relaxed = DialectConfig::for_dialect(Dialect::Cobol85);
     cob85_relaxed.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
-    let (s_rel, _) = lower_with_config(neg_src, cob85_relaxed)?;
+    let (s_rel, _) = lower_with_config(neg_src, &cob85_relaxed)?;
     assert!(s_rel.error_count() >= 10);
     Ok(())
 }
 
-/// Covers remaining `intrinsics.rs` and `m13_exceptions.rs` branches including `ExplicitKeyword` UDF calls,
-/// duplicate `REPOSITORY` entries, `ALL INTRINSIC` bare non-zero-arg lookups, `FORMATTED-*` offset combinations,
-/// `MERGE`/`REPORT`/`SCREEN`/`XML` debug instrumentation spans, and synthetic AST fallbacks.
-#[test]
-fn m12_m13_remaining_edge_and_synthetic_ast_coverage() -> Result<()> {
-    // 1. Positive edge cases: `PROGRAM` without `AS`, duplicate `FUNCTION` in `REPOSITORY`,
-    //    `ExplicitKeyword` UDF call without `REPOSITORY`, static group `LENGTH`, `MAX(1 + 2, 3)`,
-    //    `NATIONAL-OF("ABCD")(2)` omitted refmod length, `RETURN ... INTO` + `CONTENT-OF(monitored-ptr)`,
-    //    `MERGE`, `REPORT`, `SCREEN`, `XML GENERATE` under `WITH DEBUGGING MODE` + `USE FOR DEBUGGING ON ALL PROCEDURES`.
-    let pos_edges = r#"
+/// Positive edge fixture for `MERGE`, `REPORT`, `SCREEN`, `XML GENERATE` under `WITH DEBUGGING MODE`.
+const M12_M13_POS_EDGES_SRC: &str = r#"
 IDENTIFICATION DIVISION.
 FUNCTION-ID. DIRECT-UDF.
 DATA DIVISION.
@@ -681,12 +674,14 @@ PROCEDURE DIVISION.
     STOP RUN.
 END PROGRAM EXPLICIT-CALLER.
 "#;
-    let _ = assert_clean_hir(pos_edges, Dialect::Gnu)?;
 
-    // 2. Negative edge cases: `FUNCTION-ID` with no `PROCEDURE DIVISION` (`span.is_none()`),
-    //    `RETURNING` undefined symbol, `ALL INTRINSIC` bare 1-arg intrinsic as data ref,
-    //    invalid `FORMATTED-TIME(..., SYSTEM-OFFSET)`, `FORMATTED-DATETIME(..., SYSTEM-OFFSET)`,
-    //    `SECONDS-FROM-FORMATTED-TIME`, `TEST-FORMATTED-DATETIME`, `FORMATTED-DATE(123, 1)`.
+/// Covers remaining `intrinsics.rs` and `m13_exceptions.rs` branches including `ExplicitKeyword` UDF calls,
+/// duplicate `REPOSITORY` entries, `ALL INTRINSIC` bare non-zero-arg lookups, `FORMATTED-*` offset combinations,
+/// `MERGE`/`REPORT`/`SCREEN`/`XML` debug instrumentation spans, and synthetic AST fallbacks.
+#[test]
+fn m12_m13_remaining_edge_and_synthetic_ast_coverage() -> Result<()> {
+    let _ = assert_clean_hir(M12_M13_POS_EDGES_SRC, Dialect::Gnu)?;
+
     let neg_edges = r#"
 IDENTIFICATION DIVISION.
 FUNCTION-ID. F-UNDEF-RET.
@@ -713,12 +708,13 @@ PROCEDURE DIVISION.
     STOP RUN.
 END PROGRAM EDGE-NEG.
 "#;
-    let (s_neg, _) = lower_with_config(neg_edges, DialectConfig::for_dialect(Dialect::Gnu))?;
+    let (s_neg, _) = lower_with_config(neg_edges, &DialectConfig::for_dialect(Dialect::Gnu))?;
     assert!(s_neg.error_count() >= 6);
+    exercise_synthetic_ast_edges()
+}
 
-    // 3. Synthetic AST edge cases (`RETURNING OMITTED`, `OCCURS UNBOUNDED` in group UDF,
-    //    uninterned `SymbolId` with `AllWildcard`, `AllWildcard` as 1st arg of `FORMATTED-DATE`,
-    //    and empty `TurnDirectiveRecord`).
+/// Mutates a parsed AST to exercise defensive `OCCURS UNBOUNDED`, `RETURNING OMITTED`, and `AllWildcard` fallbacks.
+fn exercise_synthetic_ast_edges() -> Result<()> {
     let base_src = r#"
 IDENTIFICATION DIVISION.
 FUNCTION-ID. SYN-F.
@@ -761,9 +757,10 @@ END PROGRAM SYN-P.
 
     let sp = grp.span;
     let omitted_sym = interner.intern("OMITTED")?;
-    // Clone function unit to test both `OCCURS UNBOUNDED` and `RETURNING OMITTED` and `procedure.span = None`.
-    if let coblang_syntax::ast::CompilationUnit::Function(f_unb) = &mut grp.units[0] {
-        if let Some(occ) = &mut f_unb.data.linkage[1].occurs {
+    if let Some(coblang_syntax::ast::CompilationUnit::Function(f_unb)) = grp.units.get_mut(0) {
+        if let Some(lk_sub) = f_unb.data.linkage.get_mut(1)
+            && let Some(occ) = &mut lk_sub.occurs
+        {
             occ.max = coblang_syntax::ast::OccursUpperBound::Unbounded;
         }
         let mut f_omit = f_unb.clone();
@@ -778,13 +775,12 @@ END PROGRAM SYN-P.
         grp.units
             .push(coblang_syntax::ast::CompilationUnit::Function(f_nospan));
     }
-    // Inject empty `TurnDirectiveRecord` + `AllWildcard` on `FORMATTED-DATE` and uninterned `SymbolId(99999)`.
     grp.turn_directives.push(coblang_pp::TurnDirectiveRecord {
         exception_names: Vec::new(),
         state: coblang_pp::TurnCheckingState::Enabled,
         span: sp,
     });
-    if let coblang_syntax::ast::CompilationUnit::Program(prog) = &mut grp.units[1]
+    if let Some(coblang_syntax::ast::CompilationUnit::Program(prog)) = grp.units.get_mut(1)
         && let Some(sent) = prog.procedure.initial_sentences.first_mut()
         && let Some(coblang_syntax::ast::Stmt::Display { operands, .. }) =
             sent.statements.first_mut()

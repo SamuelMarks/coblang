@@ -1172,6 +1172,102 @@ fn decimal_eval_stack_preserve_neg_zero_coverage() -> Result<()> {
     Ok(())
 }
 
+/// Verifies `NegZeroPolicy::PackedIntByteCapacity` and `GnuHardwareWidth`/`BinaryNoTrunc` descriptor round-trips.
+#[test]
+fn packed_int_byte_capacity_and_hw_width_codec_coverage() -> Result<()> {
+    use coblang_common::{DigitCount, ScaleFactor};
+    use coblang_decimal::{HighOrderPolicy, PackedSignPolicy, RoundingMode, SizeErrorStatus};
+    use coblang_hir::HirType;
+    use coblang_pic::MoveFieldDesc;
+    use coblang_rt_core::desc_codec::{RuntimeFieldSpec, decode_field_spec, encode_field_spec};
+    use coblang_rt_core::field_ops::{DecimalEvalStack, NegZeroPolicy};
+
+    assert_eq!(
+        NegZeroPolicy::from_abi_code(2),
+        NegZeroPolicy::PackedIntByteCapacity
+    );
+    assert_eq!(NegZeroPolicy::PackedIntByteCapacity.to_abi_code(), 2);
+    let mut hw_bin_spec = RuntimeFieldSpec {
+        desc: MoveFieldDesc::standard_gnu(HirType::BinaryInt {
+            byte_width: 2,
+            digits: DigitCount::try_new(4)?,
+            scale: ScaleFactor::ZERO,
+            sign: coblang_hir::Signedness::Signed,
+            endian: coblang_hir::BinaryEndianness::Native,
+            trunc: coblang_hir::TruncationPolicy::BinaryNoTrunc,
+        }),
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    };
+    hw_bin_spec.desc.display_style = coblang_hir::HirDisplayStyle::GnuHardwareWidth;
+    let encoded_hw = encode_field_spec(&hw_bin_spec);
+    let decoded_hw = decode_field_spec(&encoded_hw)?;
+    assert_eq!(
+        decoded_hw.desc.display_style,
+        coblang_hir::HirDisplayStyle::GnuHardwareWidth
+    );
+    assert!(matches!(
+        decoded_hw.desc.ty,
+        HirType::BinaryInt {
+            trunc: coblang_hir::TruncationPolicy::BinaryNoTrunc,
+            ..
+        }
+    ));
+
+    let pd_s4 = encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc::standard_gnu(HirType::PackedDecimal {
+            digits: DigitCount::try_new(4)?,
+            scale: ScaleFactor::ZERO,
+            sign: coblang_hir::Signedness::Signed,
+            unsigned_comp6: coblang_hir::Comp6Mode::StandardComp3,
+        }),
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+    let mut stack = DecimalEvalStack::new();
+    stack.begin();
+    stack.push_ascii(b"160892")?;
+    let mut pd_pos = [0x01_u8, 0x31, 0x0C];
+    assert_eq!(
+        stack.store_top(
+            &mut pd_pos,
+            &pd_s4,
+            RoundingMode::Truncation,
+            HighOrderPolicy::ModuloTruncate,
+            NegZeroPolicy::PackedIntByteCapacity,
+        )?,
+        SizeErrorStatus::Exact
+    );
+    assert_eq!(pd_pos, [0x60, 0x89, 0x2C]);
+
+    let mut pd_neg_opp = [0x00_u8, 0x05, 0x0D];
+    assert_eq!(
+        stack.store_top(
+            &mut pd_neg_opp,
+            &pd_s4,
+            RoundingMode::Truncation,
+            HighOrderPolicy::ModuloTruncate,
+            NegZeroPolicy::PackedIntByteCapacity,
+        )?,
+        SizeErrorStatus::Exact
+    );
+    assert_eq!(pd_neg_opp.first().copied().unwrap_or(1) >> 4, 0);
+
+    stack.begin();
+    stack.push_ascii(b"-160892")?;
+    let mut pd_neg_same = [0x01_u8, 0x31, 0x0D];
+    assert_eq!(
+        stack.store_top(
+            &mut pd_neg_same,
+            &pd_s4,
+            RoundingMode::Truncation,
+            HighOrderPolicy::ModuloTruncate,
+            NegZeroPolicy::PackedIntByteCapacity,
+        )?,
+        SizeErrorStatus::Exact
+    );
+    assert_eq!(pd_neg_same, [0x60, 0x89, 0x2D]);
+    Ok(())
+}
+
 /// Verifies `DecimalEvalStack::divide_remainder` across all quotient capacities and overflow/zero-divide paths.
 #[test]
 fn decimal_eval_stack_divide_remainder_coverage() -> Result<()> {
@@ -3001,4 +3097,81 @@ fn evaluate_based_pointer_linkage_prefix_coverage() {
         String::from_utf8_lossy(&err_child)
             .contains("LINKAGE item 'X' (accessed by 'Y') not passed by caller")
     );
+}
+
+/// Verifies `DisplayStagingBuffer::push_field` IEEE binary floating-point `%G` formatting across widths, styles, and error paths.
+#[test]
+fn ieee_float_display_formatting_and_error_coverage() -> Result<()> {
+    use coblang_decimal::{FloatBinary128, PackedSignPolicy};
+    use coblang_hir::{FloatBinaryWidth, HirDisplayStyle, HirType};
+    use coblang_pic::MoveFieldDesc;
+    use coblang_rt_core::LineAdvancing;
+    use coblang_rt_core::desc_codec::{RuntimeFieldSpec, encode_field_spec};
+    use coblang_rt_core::field_ops::DisplayStagingBuffer;
+
+    let make_spec = |width: FloatBinaryWidth, style: HirDisplayStyle| {
+        let mut desc = MoveFieldDesc::standard_gnu(HirType::FloatBinary { width });
+        desc.display_style = style;
+        encode_field_spec(&RuntimeFieldSpec {
+            desc,
+            packed_sign_rule: PackedSignPolicy::Gnu,
+        })
+    };
+    let render_one = |bytes: &[u8], spec: &[u8]| -> Result<String> {
+        let mut st = DisplayStagingBuffer::new();
+        st.push_field(bytes, spec)?;
+        let mut out = Vec::new();
+        st.flush_to(LineAdvancing::NoAdvancing, &mut out)?;
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    };
+
+    let s32_iso = make_spec(FloatBinaryWidth::Bits32, HirDisplayStyle::IsoPicWidth);
+    let s64_iso = make_spec(FloatBinaryWidth::Bits64, HirDisplayStyle::IsoPicWidth);
+    let s128_iso = make_spec(FloatBinaryWidth::Bits128, HirDisplayStyle::IsoPicWidth);
+    let s32_gnu = make_spec(FloatBinaryWidth::Bits32, HirDisplayStyle::GnuPrettyWidth);
+    let s64_gnu = make_spec(FloatBinaryWidth::Bits64, HirDisplayStyle::GnuPrettyWidth);
+    let s128_gnu = make_spec(FloatBinaryWidth::Bits128, HirDisplayStyle::GnuPrettyWidth);
+
+    assert_eq!(render_one(&0.0_f32.to_ne_bytes(), &s32_iso)?, "0");
+    assert_eq!(render_one(&(-12.5_f32).to_ne_bytes(), &s32_iso)?, "-12.5");
+    assert_eq!(
+        render_one(&120_000.0_f64.to_ne_bytes(), &s64_iso)?,
+        "120000"
+    );
+    assert_eq!(
+        render_one(&1_000_000.0_f64.to_ne_bytes(), &s64_iso)?,
+        "1E+06"
+    );
+    assert_eq!(
+        render_one(&12_345_678.0_f64.to_ne_bytes(), &s64_iso)?,
+        "1.2345678E+07"
+    );
+    assert_eq!(
+        render_one(&0.000_125_f64.to_ne_bytes(), &s64_gnu)?,
+        "0.000125"
+    );
+    assert_eq!(render_one(&1.0e-6_f64.to_ne_bytes(), &s64_gnu)?, "1E-06");
+    assert_eq!(
+        render_one(
+            &FloatBinary128::from_f64(12_345_678.0)?.to_ne_bytes(),
+            &s128_iso
+        )?,
+        "1.2345678E+07"
+    );
+    assert_eq!(
+        render_one(&9_216_587.0_f32.to_ne_bytes(), &s32_gnu)?,
+        "9216587"
+    );
+    assert_eq!(render_one(&1.5_f64.to_ne_bytes(), &s64_gnu)?, "1.5");
+    assert_eq!(
+        render_one(&FloatBinary128::from_f64(2.5)?.to_ne_bytes(), &s128_gnu)?,
+        "2.5"
+    );
+
+    assert!(render_one(&[0_u8; 3], &s32_iso).is_err());
+    assert!(render_one(&[0_u8; 7], &s64_iso).is_err());
+    assert!(render_one(&[0_u8; 15], &s128_iso).is_err());
+    assert!(render_one(&f32::NAN.to_ne_bytes(), &s32_iso).is_err());
+    assert!(render_one(&[0xFF_u8; 16], &s128_iso).is_err());
+    Ok(())
 }

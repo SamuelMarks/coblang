@@ -1642,5 +1642,33 @@ fn iso8601_and_numval_branch_coverage() -> Result<()> {
     assert_eq!(str_test_numval_f(b"1.0E+", DecimalPointKind::Period), 6);
     let over78_float = [b"9".repeat(79).as_slice(), b"E+1"].concat();
     assert!(str_numval_f(&over78_float, DecimalPointKind::Period).is_err());
+
+    assert!(
+        math_sqrt(&FixedDecimal::parse_str("0.25")?)?
+            .cmp_numeric(&FixedDecimal::parse_str("0.5")?)
+            .is_eq()
+    );
+    for (raw, expected) in [
+        (&b"   "[..], FixedDecimal::ZERO),
+        (b"12.34.56", FixedDecimal::parse_str("12.3456")?),
+        (b"+12+99", FixedDecimal::from_i64(1299)),
+        (b"-34-1", FixedDecimal::from_i64(-341)),
+        (b"CR12", FixedDecimal::from_i64(12)),
+        (b"56CR", FixedDecimal::from_i64(-56)),
+        (b"78DB", FixedDecimal::from_i64(-78)),
+        (b"90C", FixedDecimal::from_i64(90)),
+        (b"91CX", FixedDecimal::from_i64(91)),
+    ] {
+        assert!(
+            coblang_intrinsics::strings::str_numval_salvage(raw, DecimalPointKind::Period)
+                .cmp_numeric(&expected)
+                .is_eq()
+        );
+    }
+    let salvage_long = b"1".repeat(42);
+    assert!(
+        !coblang_intrinsics::strings::str_numval_salvage(&salvage_long, DecimalPointKind::Period)
+            .is_zero()
+    );
     Ok(())
 }

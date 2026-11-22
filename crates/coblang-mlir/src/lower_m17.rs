@@ -153,7 +153,7 @@ pub fn const_to_display_bytes_m17(
                     Codepage::Iso8859_1,
                     UnmappedCharPolicy::Substitute('?'),
                 )
-                .unwrap_or_else(|_| b.clone())
+                .unwrap_or_default()
             } else {
                 b.clone()
             }
@@ -183,7 +183,7 @@ pub fn const_to_display_bytes_m17(
                         Codepage::Iso8859_1,
                         UnmappedCharPolicy::Substitute('?'),
                     )
-                    .unwrap_or_else(|_| p.clone())
+                    .unwrap_or_default()
                 } else {
                     p.clone()
                 }
@@ -239,7 +239,7 @@ pub fn const_to_decimal_ascii_m17(
                     Codepage::Iso8859_1,
                     UnmappedCharPolicy::Substitute('?'),
                 )
-                .unwrap_or_else(|_| b.clone());
+                .unwrap_or_default();
                 Ok(String::from_utf8_lossy(&asc).trim().to_owned())
             } else {
                 Ok(String::from_utf8_lossy(b).trim().to_owned())

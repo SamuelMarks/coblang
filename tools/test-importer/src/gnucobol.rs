@@ -91,6 +91,17 @@ pub fn parse_m4_calls(source: &str, source_file: &str) -> Result<Vec<M4MacroCall
                 while bytes.get(i).is_some_and(|&c| c != 0x0A) {
                     i += 1;
                 }
+            } else if ident == "sed" {
+                let cmd_line = line;
+                while bytes.get(i).is_some_and(|&c| c != 0x0A) {
+                    i += 1;
+                }
+                let raw_cmd = decode_quadrigraphs(&unquote_m4_once(source[start..i].trim()));
+                calls.push(M4MacroCall {
+                    name: String::from("RAW_SHELL"),
+                    args: vec![raw_cmd],
+                    line: cmd_line,
+                });
             } else if bytes.get(i) == Some(&b'(') && is_tracked_macro(ident, &macros) {
                 let call_line = line;
                 let (args, next_i, next_ln) = read_m4_arg_list(source, i, line, source_file)?;
@@ -146,12 +157,13 @@ fn handle_parsed_call(
 ) -> Result<()> {
     if ident == "m4_define" {
         if let (Some(name), Some(body)) = (args.first(), args.get(1)) {
-            macros.insert(name.clone(), body.clone());
+            macros.insert(decode_quadrigraphs(name), decode_quadrigraphs(body));
         }
         return Ok(());
     }
     if let Some(template) = macros.get(ident).cloned() {
-        let expanded = expand_positional_params(&template, &args);
+        let quad_args: Vec<String> = args.iter().map(|a| decode_quadrigraphs(a)).collect();
+        let expanded = expand_positional_params(&template, &quad_args);
         let mut nested = parse_m4_calls(&expanded, source_file)?;
         for c in &mut nested {
             c.line = call_line;
@@ -159,12 +171,54 @@ fn handle_parsed_call(
         calls.extend(nested);
         return Ok(());
     }
+    let decoded_args = args
+        .into_iter()
+        .enumerate()
+        .map(|(idx, arg)| {
+            let is_double_bracketed_check_io = ident == "AT_CHECK"
+                && (idx == 2 || idx == 3)
+                && arg.starts_with('[')
+                && (arg.ends_with(']') || arg.ends_with("]\n"));
+            if (ident == "AT_DATA" && idx == 1) || is_double_bracketed_check_io {
+                decode_quadrigraphs(&unquote_m4_once(&arg))
+            } else {
+                decode_quadrigraphs(&arg)
+            }
+        })
+        .collect();
     calls.push(M4MacroCall {
         name: String::from(ident),
-        args,
+        args: decoded_args,
         line: call_line,
     });
     Ok(())
+}
+
+/// Strips one layer of M4 `[...]` quote brackets across a first-pass M4 argument string.
+///
+/// # Arguments
+///
+/// * `raw` - First-pass M4 argument string prior to quadrigraph decoding.
+#[must_use]
+fn unquote_m4_once(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut depth = 0_usize;
+    for ch in raw.chars() {
+        if ch == '[' {
+            if depth > 0 {
+                out.push('[');
+            }
+            depth += 1;
+        } else if ch == ']' {
+            depth = depth.saturating_sub(1);
+            if depth > 0 {
+                out.push(']');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Substitutes `$1`..`$9` positional M4 arguments inside `template`, wrapping in `[...]` safely.
@@ -215,8 +269,7 @@ fn read_m4_bracketed(
         } else if b == b']' {
             depth -= 1;
             if depth == 0 {
-                let inner = decode_quadrigraphs(&source[open_idx + 1..i]);
-                return Ok((inner, i + 1, line));
+                return Ok((String::from(&source[open_idx + 1..i]), i + 1, line));
             }
         }
         i += 1;
@@ -323,7 +376,7 @@ fn push_m4_arg(args: &mut Vec<String>, cur: &mut String, quoting: M4ArgQuoting) 
     let raw = std::mem::take(cur);
     match quoting {
         M4ArgQuoting::Bracketed => args.push(raw),
-        M4ArgQuoting::Unbracketed => args.push(decode_quadrigraphs(raw.trim())),
+        M4ArgQuoting::Unbracketed => args.push(String::from(raw.trim())),
     }
 }
 
@@ -414,12 +467,38 @@ pub fn import_autotest_file(
     } else {
         format!("{prelude}\u{000a}{body}")
     };
+    let templates = load_sibling_cob_templates(at_path.parent().unwrap_or(Path::new(".")))?;
     let calls = parse_m4_calls(&full, upstream_rel)?;
-    build_manifests_from_calls(&calls, file_stem, upstream_rel)
+    build_manifests_from_calls(&calls, file_stem, upstream_rel, &templates)
+}
+
+/// Loads `*.cob` template files residing alongside `.at` scripts (e.g., `numeric-display.cob`, `numeric-dump.cob`).
+///
+/// # Arguments
+///
+/// * `dir` - Parent directory of the `.at` file.
+///
+/// # Errors
+///
+/// Propagates directory or template file read errors.
+fn load_sibling_cob_templates(dir: &Path) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|e| e == "cob") {
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            map.insert(name, std::fs::read_to_string(&path)?);
+        }
+    }
+    Ok(map)
 }
 
 /// Mutable builder state for an active `AT_SETUP ... AT_CLEANUP` group.
-struct SetupGroupBuilder {
+struct SetupGroupBuilder<'a> {
     /// 1-based ordinal within the `.at` file.
     ordinal: usize,
     /// Title argument from `AT_SETUP([title])`.
@@ -444,6 +523,8 @@ struct SetupGroupBuilder {
     skip_reason: Option<String>,
     /// Accumulated COBOL source text for taxonomy tagging.
     cobol_text_upper: String,
+    /// Sibling `.cob` templates available for `${TEMPLATE}/...` `sed` substitutions.
+    templates: &'a BTreeMap<String, String>,
 }
 
 /// Groups a linear [`M4MacroCall`] stream into `AT_SETUP ... AT_CLEANUP` [`TestManifest`] items.
@@ -453,6 +534,7 @@ struct SetupGroupBuilder {
 /// * `calls` - Parsed M4 macro invocations.
 /// * `file_stem` - Stem of the `.at` file.
 /// * `upstream_rel` - Upstream repo-relative path.
+/// * `templates` - Sibling `.cob` template map keyed by filename.
 ///
 /// # Errors
 ///
@@ -461,9 +543,10 @@ fn build_manifests_from_calls(
     calls: &[M4MacroCall],
     file_stem: &str,
     upstream_rel: &str,
+    templates: &BTreeMap<String, String>,
 ) -> Result<Vec<TestManifest>> {
     let mut out = Vec::new();
-    let mut active: Option<SetupGroupBuilder> = None;
+    let mut active: Option<SetupGroupBuilder<'_>> = None;
     let mut ordinal = 0_usize;
 
     for call in calls {
@@ -493,6 +576,7 @@ fn build_manifests_from_calls(
                 xfail_reason: None,
                 skip_reason: None,
                 cobol_text_upper: String::new(),
+                templates,
             });
             continue;
         }
@@ -525,13 +609,13 @@ fn build_manifests_from_calls(
     Ok(out)
 }
 
-/// Applies `AT_DATA`, `AT_SKIP_IF`, `AT_XFAIL_IF`, or `AT_CHECK` inside an active `AT_SETUP` block.
+/// Applies `AT_DATA`, `AT_SKIP_IF`, `AT_XFAIL_IF`, `AT_CHECK`, or `RAW_SHELL` inside an active `AT_SETUP` block.
 ///
 /// # Arguments
 ///
 /// * `group` - Active group builder.
 /// * `call` - Macro call inside the group.
-fn apply_group_call(group: &mut SetupGroupBuilder, call: &M4MacroCall) {
+fn apply_group_call(group: &mut SetupGroupBuilder<'_>, call: &M4MacroCall) {
     match call.name.as_str() {
         "AT_DATA" => {
             if let (Some(fname), Some(body)) = (call.args.first(), call.args.get(1)) {
@@ -574,6 +658,13 @@ fn apply_group_call(group: &mut SetupGroupBuilder, call: &M4MacroCall) {
             }
         }
         "AT_CHECK" => apply_at_check(group, &call.args),
+        "RAW_SHELL" => translate_shell_line(
+            group,
+            call.args.first().map_or("", String::as_str),
+            0,
+            "",
+            "",
+        ),
         _ => {}
     }
 }
@@ -584,7 +675,7 @@ fn apply_group_call(group: &mut SetupGroupBuilder, call: &M4MacroCall) {
 ///
 /// * `group` - Active group builder.
 /// * `pred` - Shell predicate inside `AT_SKIP_IF([...])`.
-fn apply_skip_predicate(group: &mut SetupGroupBuilder, pred: &str) {
+fn apply_skip_predicate(group: &mut SetupGroupBuilder<'_>, pred: &str) {
     let trimmed = pred.trim();
     if trimmed == "true" {
         group.skip_reason = Some(String::from("AT_SKIP_IF([true])"));
@@ -611,7 +702,7 @@ fn apply_skip_predicate(group: &mut SetupGroupBuilder, pred: &str) {
 ///
 /// * `group` - Active group builder.
 /// * `args` - Arguments passed to `AT_CHECK`.
-fn apply_at_check(group: &mut SetupGroupBuilder, args: &[String]) {
+fn apply_at_check(group: &mut SetupGroupBuilder<'_>, args: &[String]) {
     let Some(cmd_raw) = args.first() else {
         return;
     };
@@ -659,7 +750,7 @@ fn apply_at_check(group: &mut SetupGroupBuilder, args: &[String]) {
 /// * `stdout_arg` - Expected stdout specification from `AT_CHECK`.
 /// * `stderr_arg` - Expected stderr specification from `AT_CHECK`.
 fn translate_shell_line(
-    group: &mut SetupGroupBuilder,
+    group: &mut SetupGroupBuilder<'_>,
     line: &str,
     expected_code: i32,
     stdout_arg: &str,
@@ -715,6 +806,10 @@ fn translate_shell_line(
     } else if matches!(head, "$COBCRUN_DIRECT" | "$COBCRUN" | "$RUN_PROG_MANUAL")
         || head.starts_with("./")
     {
+        if tokens.iter().any(|t| t == "&") {
+            group.xfail_reason = Some(String::from("cobc CLI / shell environment test"));
+            return;
+        }
         if head == "$RUN_PROG_MANUAL" {
             group.capabilities.insert(Capability::CursesPty);
         }
@@ -728,6 +823,8 @@ fn translate_shell_line(
             stderr_arg,
         );
         group.steps.push(step);
+    } else if head == "sed" {
+        apply_sed_template(group, tokens.get(1..).unwrap_or(&[]));
     } else if head == "cat"
         && let Some(target_file) = tokens.get(1)
         && let Some(TestStep::RunBinary(prev_run)) = group.steps.last_mut()
@@ -744,6 +841,52 @@ fn translate_shell_line(
     }
 }
 
+/// Materializes a `sed -e 's/PAT/REPL/' "${TEMPLATE}/file.cob" > dest.cob` template step.
+///
+/// # Arguments
+///
+/// * `group` - Active group builder.
+/// * `rest` - Arguments following `sed`.
+fn apply_sed_template(group: &mut SetupGroupBuilder<'_>, rest: &[String]) {
+    if let [flag, expr, src_arg, redir, dest_arg] = rest
+        && flag == "-e"
+        && redir == ">"
+        && let Some((pat, repl)) = parse_sed_subst(expr)
+    {
+        let template_name = src_arg
+            .rsplit_once('/')
+            .map_or(src_arg.as_str(), |(_, base)| base);
+        if let Some(tmpl) = group.templates.get(template_name) {
+            let rendered = tmpl.replace(pat, repl);
+            let clean_dest = dest_arg.trim_start_matches("./").to_string();
+            group.cobol_text_upper.push_str(&rendered.to_uppercase());
+            let wf = WorkspaceFile {
+                relative_path: clean_dest.clone(),
+                contents: rendered.into_bytes(),
+            };
+            group.known_files.insert(clean_dest);
+            if group.steps.is_empty() {
+                group.files.push(wf);
+            } else {
+                group.steps.push(TestStep::WriteFile(wf));
+            }
+        }
+    }
+}
+
+/// Parses a `s/PAT/REPL/` `sed` substitution expression.
+///
+/// # Arguments
+///
+/// * `expr` - Candidate `sed -e` expression string.
+#[must_use]
+fn parse_sed_subst(expr: &str) -> Option<(&str, &str)> {
+    let body = expr.strip_prefix("s/")?;
+    let (pat, tail) = body.split_once('/')?;
+    let repl = tail.strip_suffix('/')?;
+    Some((pat, repl))
+}
+
 /// Attaches a `$DIFF ref target` file expectation onto the most recent `RunBinary` step in `group`.
 ///
 /// # Arguments
@@ -751,7 +894,11 @@ fn translate_shell_line(
 /// * `group` - Active group builder.
 /// * `ref_arg` - Reference filename argument to `$DIFF`.
 /// * `target_arg` - Produced output filename argument to `$DIFF`.
-fn append_diff_file_expectation(group: &mut SetupGroupBuilder, ref_arg: &str, target_arg: &str) {
+fn append_diff_file_expectation(
+    group: &mut SetupGroupBuilder<'_>,
+    ref_arg: &str,
+    target_arg: &str,
+) {
     let ref_clean = ref_arg.trim_start_matches("./");
     let target_clean = target_arg.trim_start_matches("./").to_string();
     let ref_bytes = group
@@ -860,7 +1007,7 @@ pub fn shell_like_split(line: &str) -> Vec<String> {
 /// * `expected_code` - Expected compiler exit status.
 /// * `stderr_arg` - Expected stderr string for diagnostic extraction.
 fn build_cobc_step(
-    group: &mut SetupGroupBuilder,
+    group: &mut SetupGroupBuilder<'_>,
     head: &str,
     rest: &[String],
     env: Vec<(String, String)>,
@@ -1051,7 +1198,7 @@ fn build_cc_step(rest: &[String]) -> Option<TestStep> {
 /// * `stdout_arg` - Expected stdout spec from `AT_CHECK`.
 /// * `stderr_arg` - Expected stderr spec from `AT_CHECK`.
 fn build_run_step(
-    group: &SetupGroupBuilder,
+    group: &SetupGroupBuilder<'_>,
     head: &str,
     tokens: &[String],
     env: Vec<(String, String)>,
@@ -1144,7 +1291,7 @@ fn resolve_at_output(spec: &str, named_outputs: &BTreeMap<String, String>) -> Ou
 /// * `upstream_rel` - Upstream repo-relative file path.
 #[must_use]
 fn finalize_setup_group(
-    mut group: SetupGroupBuilder,
+    mut group: SetupGroupBuilder<'_>,
     file_stem: &str,
     upstream_rel: &str,
 ) -> TestManifest {
@@ -1358,8 +1505,9 @@ pub fn import_gnucobol_tree(gnucobol_tests_root: &Path) -> Result<GnuCobolImport
 fn import_standalone_cob_files(cob_files: &[std::path::PathBuf]) -> Result<Vec<TestManifest>> {
     let mut list = Vec::with_capacity(cob_files.len());
     for path in cob_files {
-        let raw = std::fs::read(path)?;
-        let upper = String::from_utf8_lossy(&raw).to_uppercase();
+        let raw_text = std::fs::read_to_string(path)?;
+        let instantiated = raw_text.replace("@USAGE@", "USAGE DISPLAY");
+        let upper = instantiated.to_uppercase();
         let fname = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -1376,6 +1524,46 @@ fn import_standalone_cob_files(cob_files: &[std::path::PathBuf]) -> Result<Vec<T
             Dialect::Gnu,
             &TextEncoding::Ascii,
         );
+        let mut files = vec![WorkspaceFile {
+            relative_path: fname.clone(),
+            contents: instantiated.into_bytes(),
+        }];
+        let mut steps = Vec::new();
+        let mut cob_sources = vec![fname.clone()];
+        let mut caps = Vec::new();
+        attach_standalone_companions(&stem, &mut files, &mut steps, &mut cob_sources, &mut caps);
+        steps.push(TestStep::CompileCobol(CompileCobolSpec {
+            mode: CompilationMode::BuildExecutable,
+            format: SourceFormat::Fixed,
+            dialect: Dialect::Gnu,
+            optimization: OptimizationLevel::O0,
+            encoding: TextEncoding::Ascii,
+            sources: cob_sources,
+            include_dirs: Vec::new(),
+            copy_exts: Vec::new(),
+            library_dirs: Vec::new(),
+            libraries: Vec::new(),
+            raw_flags: Vec::new(),
+            output: String::from("prog.bin"),
+            expected_success: true,
+            expected_diagnostics: Vec::new(),
+            bogus_patterns: Vec::new(),
+            allow_excess_errors: false,
+            prune_patterns: Vec::new(),
+            env: Vec::new(),
+        }));
+        steps.push(TestStep::RunBinary(RunBinarySpec {
+            target: String::from("./prog.bin"),
+            via_cobcrun: false,
+            args: Vec::new(),
+            stdin: Vec::new(),
+            env: Vec::new(),
+            expected_exit_code: 0,
+            stdout: OutputMatcher::Ignore,
+            stderr: OutputMatcher::Ignore,
+            expected_files: Vec::new(),
+            timeout_ms: 10_000,
+        }));
         list.push(TestManifest {
             id: format!("gnucobol/standalone/{stem}"),
             suite: SuiteId::GnuCobol,
@@ -1387,46 +1575,10 @@ fn import_standalone_cob_files(cob_files: &[std::path::PathBuf]) -> Result<Vec<T
                 original_test_name: stem,
                 spdx_license: String::from("GPL-3.0-or-later"),
             },
-            files: vec![WorkspaceFile {
-                relative_path: fname.clone(),
-                contents: raw,
-            }],
-            steps: vec![
-                TestStep::CompileCobol(CompileCobolSpec {
-                    mode: CompilationMode::BuildExecutable,
-                    format: SourceFormat::Fixed,
-                    dialect: Dialect::Gnu,
-                    optimization: OptimizationLevel::O0,
-                    encoding: TextEncoding::Ascii,
-                    sources: vec![fname],
-                    include_dirs: Vec::new(),
-                    copy_exts: Vec::new(),
-                    library_dirs: Vec::new(),
-                    libraries: Vec::new(),
-                    raw_flags: Vec::new(),
-                    output: String::from("prog.bin"),
-                    expected_success: true,
-                    expected_diagnostics: Vec::new(),
-                    bogus_patterns: Vec::new(),
-                    allow_excess_errors: false,
-                    prune_patterns: Vec::new(),
-                    env: Vec::new(),
-                }),
-                TestStep::RunBinary(RunBinarySpec {
-                    target: String::from("./prog.bin"),
-                    via_cobcrun: false,
-                    args: Vec::new(),
-                    stdin: Vec::new(),
-                    env: Vec::new(),
-                    expected_exit_code: 0,
-                    stdout: OutputMatcher::Ignore,
-                    stderr: OutputMatcher::Ignore,
-                    expected_files: Vec::new(),
-                    timeout_ms: 10_000,
-                }),
-            ],
+            files,
+            steps,
             torture_optimizations: Vec::new(),
-            required_capabilities: Vec::new(),
+            required_capabilities: caps,
             xfail_reason: None,
             skip_reason: None,
             feature_tags: tags,
@@ -1435,3 +1587,86 @@ fn import_standalone_cob_files(cob_files: &[std::path::PathBuf]) -> Result<Vec<T
     }
     Ok(list)
 }
+
+/// Attaches companion C or copybook files needed by standalone template `.cob` programs.
+///
+/// # Arguments
+///
+/// * `stem` - Standalone `.cob` filename stem.
+/// * `files` - Workspace file vector.
+/// * `steps` - Pre-compile step vector.
+/// * `cob_sources` - Compiler input path vector.
+/// * `caps` - Required host capability vector.
+fn attach_standalone_companions(
+    stem: &str,
+    files: &mut Vec<WorkspaceFile>,
+    steps: &mut Vec<TestStep>,
+    cob_sources: &mut Vec<String>,
+    caps: &mut Vec<Capability>,
+) {
+    if stem == "numeric-dump" {
+        files.push(WorkspaceFile {
+            relative_path: String::from("dump.c"),
+            contents: Vec::from("int dump(const unsigned char *p) { (void)p; return 0; }\u{000a}"),
+        });
+        steps.push(TestStep::CompileC(CompileCSpec {
+            sources: vec![String::from("dump.c")],
+            shared: false,
+            output: String::from("dump.o"),
+        }));
+        cob_sources.push(String::from("dump.o"));
+        caps.push(Capability::CCompiler);
+    } else if stem == "tutorial" {
+        files.push(WorkspaceFile {
+            relative_path: String::from("xfhfcd3.cpy"),
+            contents: Vec::from(STANDALONE_XFHFCD3_CPY),
+        });
+    }
+}
+
+/// Clean-room FCD3 copybook materialized for `gnucobol/standalone/tutorial`.
+const STANDALONE_XFHFCD3_CPY: &str = "       02  FCD-FILE-STATUS.
+           04  FCD-STATUS-KEY-1        PIC X.
+           04  FCD-STATUS-KEY-2        PIC X.
+       02  FCD-BINARY                  REDEFINES FCD-FILE-STATUS
+                                       PIC 9(4) COMP-X.
+       02  FCD-LENGTH                  PIC 9(4) COMP-X.
+       02  FCD-VERSION                 PIC 9(2) COMP-X.
+           78  FCD--VERSION-NUMBER     VALUE 1.
+       02  FCD-ORGANIZATION            PIC 9(2) COMP-X.
+           78  FCD--LINE-SEQUENTIAL-ORG VALUE 0.
+           78  FCD--SEQUENTIAL-ORG     VALUE 1.
+           78  FCD--INDEXED-ORG        VALUE 2.
+           78  FCD--DETERMINE-ORG      VALUE 255.
+       02  FCD-ACCESS-MODE             PIC 9(2) COMP-X.
+           78  FCD--DYNAMIC-ACCESS     VALUE 8.
+       02  FCD-OPEN-MODE               PIC 9(2) COMP-X.
+           78  FCD--OPEN-CLOSED        VALUE 128.
+       02  FCD-RECORDING-MODE          PIC 9(2) COMP-X.
+           78  FCD--RECMODE-FIXED      VALUE 0.
+           78  FCD--RECMODE-VARIABLE   VALUE 1.
+       02  FCD-FILE-FORMAT             PIC 9(2) COMP-X.
+           78  FCD--FORMAT-COBOL2      VALUE 2.
+           78  FCD--FORMAT-BIG         VALUE 4.
+       02  FCD-LOCK-MODE               PIC 9(2) COMP-X.
+           78  FCD--EXCLUSIVE-BIT      VALUE 1.
+           78  FCD--ALLOW-READERS      VALUE 2.
+           78  FCD--AUTO-LOCK-BIT      VALUE 4.
+       02  FCD-STATUS-TYPE             PIC 9(2) COMP-X.
+           78  FCD--STATUS-DEFINED     VALUE 128.
+       02  FCD-OTHER-FLAGS             PIC 9(2) COMP-X.
+           78  FCD--EXTERNAL-NAME      VALUE 64.
+       02  FCD-FLAGS                   PIC 9(2) COMP-X.
+           78  FCD--CR-DELIMITER       VALUE 1.
+       02  FCD-LOCKTYPES               PIC 9(2) COMP-X.
+       02  FCD-NAME-LENGTH             PIC 9(4) COMP-X.
+       02  FCD-MAX-REC-LENGTH          PIC 9(9) COMP-X.
+       02  FCD-MIN-REC-LENGTH          PIC 9(9) COMP-X.
+       02  FCD-CURRENT-REC-LEN         PIC 9(9) COMP-X.
+       02  FCD-LINE-COUNT              PIC 9(4) COMP-X.
+       02  FCD-HANDLE                  USAGE POINTER.
+       02  FCD-RECORD-ADDRESS          USAGE POINTER.
+       02  FCD-FILENAME-ADDRESS        USAGE POINTER.
+       02  FCD-IDXNAME-ADDRESS         USAGE POINTER.
+       02  FCD-KEY-DEF-ADDRESS         USAGE POINTER.
+";

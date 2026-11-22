@@ -50,6 +50,8 @@ pub struct ExtractedNistArchive {
     pub programs: BTreeMap<String, (u32, String)>,
     /// Companion `.SUB` files belonging to a parent main program (`"IC101A" -> Vec<(sub_filename, text)>`).
     pub attached_subs: BTreeMap<String, Vec<(String, String)>>,
+    /// Reverse mapping from `.SUB` filename (`"SQ203A.SUB"`) to its parent main stem (`"SQ202A"`).
+    pub sub_parents: BTreeMap<String, String>,
     /// Module-shared `SUBRTN` dynamic libraries (`NistModule -> Vec<(filename, text)>`).
     pub module_libs: BTreeMap<NistModule, Vec<(String, String)>>,
     /// Input `.DAT` payloads keyed by program stem (`"SQ101M" -> bytes`).
@@ -286,6 +288,7 @@ pub fn extract_newcob_from_str(text: &str, cfg: &Exec85Config) -> Result<Extract
         copybooks: Vec::new(),
         programs: BTreeMap::new(),
         attached_subs: BTreeMap::new(),
+        sub_parents: BTreeMap::new(),
         module_libs: BTreeMap::new(),
         data_files: BTreeMap::new(),
     };
@@ -389,6 +392,7 @@ fn store_nist_section(
             let fname = format!("{sub_name}.SUB");
             arch.programs
                 .insert(fname.clone(), (hdr_line, processed.clone()));
+            arch.sub_parents.insert(fname.clone(), String::from(prog));
             arch.attached_subs
                 .entry(String::from(prog))
                 .or_default()
@@ -514,10 +518,17 @@ fn build_single_nist_manifest(
     });
 
     let mut steps = Vec::new();
+    let comp_only = row.total == 0;
+    if !comp_only
+        && Path::new(&row.filename)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("SUB"))
+    {
+        append_nist_sub_predecessor_steps(module, &row.filename, archive, &mut files, &mut steps);
+    }
     append_nist_companion_modules(module, stem, archive, &mut files, &mut steps);
 
     let extra_flags = nist_program_extra_flags(stem);
-    let comp_only = row.total == 0;
     let mode = if comp_only {
         CompilationMode::SyntaxOnly
     } else {
@@ -686,6 +697,102 @@ pub fn nist_program_extra_flags(stem: &str) -> Vec<String> {
         "DB201A" => vec![String::from("-fno-ec=data-incompatible")],
         _ => Vec::new(),
     }
+}
+
+/// Appends parent `.CBL` and preceding sibling `.SUB` setup steps for standalone `.SUB` programs.
+///
+/// # Arguments
+///
+/// * `module` - Owning [`NistModule`].
+/// * `sub_filename` - Target `.SUB` filename (e.g. `"SQ203A.SUB"`).
+/// * `archive` - Extracted `newcob.val` archive.
+/// * `files` - Workspace file list being assembled.
+/// * `steps` - Test step list being assembled.
+fn append_nist_sub_predecessor_steps(
+    module: NistModule,
+    sub_filename: &str,
+    archive: &ExtractedNistArchive,
+    files: &mut Vec<WorkspaceFile>,
+    steps: &mut Vec<TestStep>,
+) {
+    let Some(parent_stem) = archive.sub_parents.get(sub_filename) else {
+        return;
+    };
+    let parent_cbl = format!("{parent_stem}.CBL");
+    if let Some((_, parent_src)) = archive.programs.get(&parent_cbl) {
+        files.push(WorkspaceFile {
+            relative_path: parent_cbl.clone(),
+            contents: parent_src.as_bytes().to_vec(),
+        });
+        let p_flags = nist_program_extra_flags(parent_stem);
+        steps.push(build_nist_compile_step(
+            CompilationMode::BuildExecutable,
+            &parent_cbl,
+            parent_stem,
+            module,
+            &p_flags,
+        ));
+        steps.push(build_nist_setup_run_step(module, parent_stem, archive));
+    }
+    if let Some(sibs) = archive.attached_subs.get(parent_stem) {
+        for (sib_fname, sib_src) in sibs {
+            if sib_fname == sub_filename {
+                break;
+            }
+            let sib_stem = sib_fname.split('.').next().unwrap_or(sib_fname.as_str());
+            files.push(WorkspaceFile {
+                relative_path: sib_fname.clone(),
+                contents: sib_src.as_bytes().to_vec(),
+            });
+            let s_flags = nist_program_extra_flags(sib_stem);
+            steps.push(build_nist_compile_step(
+                CompilationMode::BuildExecutable,
+                sib_fname,
+                sib_stem,
+                module,
+                &s_flags,
+            ));
+            steps.push(build_nist_setup_run_step(module, sib_stem, archive));
+        }
+    }
+}
+
+/// Builds a prerequisite setup [`TestStep::RunBinary`] for a `.SUB` test's predecessor program.
+///
+/// # Arguments
+///
+/// * `module` - Owning [`NistModule`].
+/// * `stem` - Predecessor binary stem.
+/// * `archive` - Extracted `newcob.val` archive.
+#[must_use]
+fn build_nist_setup_run_step(
+    module: NistModule,
+    stem: &str,
+    archive: &ExtractedNistArchive,
+) -> TestStep {
+    let mut env = vec![
+        (String::from("COB_SWITCH_1"), String::from("ON")),
+        (String::from("COB_SWITCH_2"), String::from("OFF")),
+        (String::from("COB_SET_DEBUG"), String::from("N")),
+        (String::from("COB_LIBRARY_PATH"), String::from(".")),
+        (String::from("REPORT"), format!("{stem}.pre.log")),
+    ];
+    if module == NistModule::Rw {
+        env.push((String::from("DD_XXXXX049"), format!("{stem}.pre.rep")));
+    }
+    let stdin = archive.data_files.get(stem).cloned().unwrap_or_default();
+    TestStep::RunBinary(RunBinarySpec {
+        target: format!("./{stem}"),
+        via_cobcrun: false,
+        args: Vec::new(),
+        stdin,
+        env,
+        expected_exit_code: 0,
+        stdout: OutputMatcher::Ignore,
+        stderr: OutputMatcher::Ignore,
+        expected_files: Vec::new(),
+        timeout_ms: 30_000,
+    })
 }
 
 /// Builds the [`TestStep::RunBinary`] for an executable NIST CCVS-85 validation program.

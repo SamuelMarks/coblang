@@ -8,7 +8,7 @@ use std::sync::Mutex;
 /// Serializes MLIR context creation across integration tests.
 static MLIR_LOCK: Mutex<()> = Mutex::new(());
 
-use coblang_common::{Dialect, OptimizationLevel, Result, SourceFormat};
+use coblang_common::{CoblangError, Dialect, OptimizationLevel, Result, SourceFormat};
 use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap, SymbolInterner, WarningPolicy};
 use coblang_hir::{
     HirDebugCompileMode, HirDebugContents, HirDebugTraceStmt, HirDeclRef, HirStmt,
@@ -24,14 +24,25 @@ use coblang_sema::lower_compilation_group;
 use coblang_syntax::parse_preprocessed_unit;
 
 /// Lowers `hir` to verified COBOL MLIR (`lower_m12` / `lower_m13` target).
+///
+/// # Arguments
+///
+/// * `hir` - Resolved HIR module under test.
+/// * `sm` - Source map for span lookups.
+/// * `interner` - Shared symbol interner.
 fn lower_full(hir: &ResolvedHirModule, sm: &SourceMap, interner: &SymbolInterner) -> Result<()> {
     let ctx = CobolMlirContext::new();
     let cob_mod = lower_hir_to_cobol_mlir(&ctx, hir, sm, interner)?;
-    assert!(!cob_mod.as_module().as_operation().to_string().is_empty());
+    assert_ne!(cob_mod.as_module().as_operation().to_string(), "");
     Ok(())
 }
 
 /// Compiles free-format COBOL source through preprocessing, parsing, and semantic lowering into `ResolvedHirModule`.
+///
+/// # Arguments
+///
+/// * `src` - Inline COBOL source text.
+/// * `dialect` - Target COBOL dialect.
 fn compile_free_to_hir(
     src: &str,
     dialect: Dialect,
@@ -67,11 +78,9 @@ fn compile_free_to_hir(
     Ok((sm, interner, hir))
 }
 
-/// Exercises every M12 MLIR lowering path (`MOVE` & `DISPLAY` & `COMPUTE` for UDFs, National UDFs,
-/// refmods with/without length, `OBJECT-COMPUTER` collating sequence, `ALL` slices, `ODO` length probes,
-/// `AlgebraicProbe`, `AddressOf`, `Pointer`, all 5 `ExtIntrinsic`s, and OO `M20` inline invokes).
+/// Exercises OO `M20` inline method invokes inside `M12` intrinsic arguments (`ABS`, `CONCATENATE`).
 #[test]
-fn m12_intrinsics_all_slices_udf_probes_and_oo_lower_to_llvm_mlir() -> Result<()> {
+fn m12_oo_inline_invokes_in_intrinsics_lower_to_llvm_mlir() -> Result<()> {
     let _g = MLIR_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -120,17 +129,59 @@ END OBJECT.
 END CLASS NUM-CLS.
 "#;
     let (sm_oo, int_oo, hir_oo) = compile_free_to_hir(oo_src, Dialect::Cobol2023)?;
-    {
-        let ctx = CobolMlirContext::new();
-        let mut cob_oo = lower_hir_to_cobol_mlir(&ctx, &hir_oo, &sm_oo, &int_oo)?;
-        let _ = lower_cobol_to_llvm_mlir(
-            &ctx,
-            &mut cob_oo,
-            OptimizationLevel::O0,
-            MainEntryMode::EmitMain,
-        )?;
-    }
+    let ctx = CobolMlirContext::new();
+    let cob_oo = lower_hir_to_cobol_mlir(&ctx, &hir_oo, &sm_oo, &int_oo)?;
+    let _ = lower_cobol_to_llvm_mlir(
+        &ctx,
+        &cob_oo,
+        OptimizationLevel::O0,
+        MainEntryMode::EmitMain,
+    )?;
+    Ok(())
+}
 
+/// Mutates numeric `M12Call` display operands on `hir` to exercise `ZonedDecimal` and `Index` formatting arms.
+///
+/// # Arguments
+///
+/// * `hir` - Mutable [`ResolvedHirModule`] whose first program's `DISPLAY` operands are patched.
+fn patch_m12_display_return_types(hir: &mut ResolvedHirModule) {
+    if let Some(prog) = hir.0.programs.first_mut() {
+        let zoned_opt = prog
+            .data_items
+            .iter()
+            .find(|d| matches!(d.ty, coblang_hir::HirType::ZonedDecimal { .. }))
+            .map(|d| d.ty.clone());
+        let mut set_zoned = false;
+        let mut set_index = false;
+        for st in &mut prog.entry_statements {
+            if let HirStmt::Display { operands, .. } = st {
+                for op in operands {
+                    if let coblang_hir::HirExpr::M12Call(c) = op
+                        && c.return_ty.category() == coblang_hir::DataCategory::Numeric
+                    {
+                        if !set_zoned && let Some(zt) = zoned_opt.clone() {
+                            c.return_ty = zt;
+                            set_zoned = true;
+                        } else if !set_index {
+                            c.return_ty = coblang_hir::HirType::Index;
+                            set_index = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exercises every M12 MLIR lowering path (`MOVE` & `DISPLAY` & `COMPUTE` for UDFs, National UDFs,
+/// refmods with/without length, `OBJECT-COMPUTER` collating sequence, `ALL` slices, `ODO` length probes,
+/// `AlgebraicProbe`, `AddressOf`, `Pointer`, and all 5 `ExtIntrinsic`s).
+#[test]
+fn m12_intrinsics_all_slices_udf_and_probes_lower_to_mlir() -> Result<()> {
+    let _g = MLIR_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let src = r#"
 IDENTIFICATION DIVISION.
 FUNCTION-ID. FACT-UDF.
@@ -214,35 +265,101 @@ END PROGRAM M12-MAIN.
 "#;
     let (sm, interner, mut hir) = compile_free_to_hir(src, Dialect::Gnu)?;
     lower_full(&hir, &sm, &interner)?;
-    // Exercise non-ZonedDecimal `emit_format_top_decimal` arm (`_ => (0, 0, 1)`).
-    if let Some(prog) = hir.0.programs.first_mut() {
-        let zoned_opt = prog
-            .data_items
-            .iter()
-            .find(|d| matches!(d.ty, coblang_hir::HirType::ZonedDecimal { .. }))
-            .map(|d| d.ty.clone());
-        let mut set_zoned = false;
-        let mut set_index = false;
-        for st in &mut prog.entry_statements {
-            if let HirStmt::Display { operands, .. } = st {
-                for op in operands {
-                    if let coblang_hir::HirExpr::M12Call(c) = op
-                        && c.return_ty.category() == coblang_hir::DataCategory::Numeric
-                    {
-                        if !set_zoned && let Some(zt) = zoned_opt.clone() {
-                            c.return_ty = zt;
-                            set_zoned = true;
-                        } else if !set_index {
-                            c.return_ty = coblang_hir::HirType::Index;
-                            set_index = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    patch_m12_display_return_types(&mut hir);
     lower_full(&hir, &sm, &interner)?;
     Ok(())
+}
+
+/// Injects synthetic `DebugTrace` and `Resume` statements into `hir` and exercises `m13_units` edge guards.
+///
+/// # Arguments
+///
+/// * `hir` - Mutable [`ResolvedHirModule`] containing `REC-WITH-PFM` and `M13-MAIN`.
+/// * `sm` - Source map for span resolution.
+/// * `interner` - Shared symbol interner.
+fn verify_m13_synthetic_debug_guards(
+    hir: &mut ResolvedHirModule,
+    sm: &SourceMap,
+    interner: &SymbolInterner,
+) -> Result<()> {
+    let sp = hir
+        .0
+        .programs
+        .first()
+        .ok_or_else(|| CoblangError::InvalidCli {
+            message: String::from("missing program 0"),
+        })?
+        .span;
+    let main_unit_id = hir
+        .0
+        .programs
+        .get(1)
+        .ok_or_else(|| CoblangError::InvalidCli {
+            message: String::from("missing program 1"),
+        })?
+        .id;
+    let dummy_sec = HirDeclRef {
+        owner_unit: main_unit_id,
+        proc_start: coblang_common::ProcedureId::new(0),
+        proc_end: coblang_common::ProcedureId::new(0),
+    };
+    if let Some(p0) = hir.0.programs.first_mut() {
+        p0.entry_statements
+            .push(HirStmt::DebugTrace(Box::new(HirDebugTraceStmt {
+                line_text: String::new(),
+                name_text: String::from("NO-DBG"),
+                subscripts: Vec::new(),
+                contents: HirDebugContents::Spaces,
+                section: dummy_sec,
+                span: sp,
+            })));
+        p0.entry_statements
+            .push(HirStmt::Resume(coblang_hir::HirResumeStmt {
+                target: coblang_hir::HirResumeTarget::NextStatement,
+                span: sp,
+            }));
+    }
+    if let Some(p1) = hir.0.programs.get_mut(1) {
+        p1.entry_statements
+            .push(HirStmt::DebugTrace(Box::new(HirDebugTraceStmt {
+                line_text: String::new(),
+                name_text: String::from("EMPTY-LINE"),
+                subscripts: Vec::new(),
+                contents: HirDebugContents::Spaces,
+                section: dummy_sec,
+                span: sp,
+            })));
+        p1.entry_statements
+            .push(HirStmt::DebugTrace(Box::new(HirDebugTraceStmt {
+                line_text: String::from("42"),
+                name_text: String::from("EXPLICIT-LINE"),
+                subscripts: Vec::new(),
+                contents: HirDebugContents::Spaces,
+                section: dummy_sec,
+                span: sp,
+            })));
+    }
+
+    lower_full(hir, sm, interner)?;
+
+    let saved_units = std::mem::take(&mut hir.0.m13_units);
+    lower_full(hir, sm, interner)?;
+
+    hir.0.m13_units = saved_units;
+    for u in &mut hir.0.m13_units {
+        if u.unit_id == main_unit_id {
+            u.debugging_mode = HirDebugCompileMode::WithDebuggingMode;
+            u.debug_item = Some(coblang_common::DataItemId::new(99_999));
+        }
+    }
+    lower_full(hir, sm, interner)?;
+
+    for u in &mut hir.0.m13_units {
+        if u.unit_id == main_unit_id {
+            u.debug_item = None;
+        }
+    }
+    lower_full(hir, sm, interner)
 }
 
 /// Exercises every M13 MLIR lowering path (`RECURSIVE` program with `PERFORM` stack save/restore,
@@ -326,72 +443,5 @@ END PROGRAM CHILD-PROG.
 END PROGRAM M13-MAIN.
 "#;
     let (sm, interner, mut hir) = compile_free_to_hir(src, Dialect::Gnu)?;
-
-    // Inject synthetic `DebugTrace` variants into `REC-WITH-PFM` (no `m13_unit` debug mode) and `M13-MAIN`
-    // (empty `line_text` + `HirDebugContents::Spaces`) to exercise every guard in `lower_debug_trace_stmt`.
-    let sp = hir.0.programs[0].span;
-    let dummy_sec = HirDeclRef {
-        owner_unit: hir.0.programs[1].id,
-        proc_start: coblang_common::ProcedureId::new(0),
-        proc_end: coblang_common::ProcedureId::new(0),
-    };
-    hir.0.programs[0]
-        .entry_statements
-        .push(HirStmt::DebugTrace(Box::new(HirDebugTraceStmt {
-            line_text: String::new(),
-            name_text: String::from("NO-DBG"),
-            subscripts: Vec::new(),
-            contents: HirDebugContents::Spaces,
-            section: dummy_sec,
-            span: sp,
-        })));
-    hir.0.programs[0]
-        .entry_statements
-        .push(HirStmt::Resume(coblang_hir::HirResumeStmt {
-            target: coblang_hir::HirResumeTarget::NextStatement,
-            span: sp,
-        }));
-    hir.0.programs[1]
-        .entry_statements
-        .push(HirStmt::DebugTrace(Box::new(HirDebugTraceStmt {
-            line_text: String::new(),
-            name_text: String::from("EMPTY-LINE"),
-            subscripts: Vec::new(),
-            contents: HirDebugContents::Spaces,
-            section: dummy_sec,
-            span: sp,
-        })));
-    hir.0.programs[1]
-        .entry_statements
-        .push(HirStmt::DebugTrace(Box::new(HirDebugTraceStmt {
-            line_text: String::from("42"),
-            name_text: String::from("EXPLICIT-LINE"),
-            subscripts: Vec::new(),
-            contents: HirDebugContents::Spaces,
-            section: dummy_sec,
-            span: sp,
-        })));
-
-    lower_full(&hir, &sm, &interner)?;
-
-    // Exercise `m13_unit == None`, `debug_item == None`, and out-of-bounds `debug_item` guards on `lower_debug_trace_stmt`.
-    let saved_units = std::mem::take(&mut hir.0.m13_units);
-    lower_full(&hir, &sm, &interner)?;
-
-    hir.0.m13_units = saved_units;
-    for u in &mut hir.0.m13_units {
-        if u.unit_id == hir.0.programs[1].id {
-            u.debugging_mode = HirDebugCompileMode::WithDebuggingMode;
-            u.debug_item = Some(coblang_common::DataItemId::new(99_999));
-        }
-    }
-    lower_full(&hir, &sm, &interner)?;
-
-    for u in &mut hir.0.m13_units {
-        if u.unit_id == hir.0.programs[1].id {
-            u.debug_item = None;
-        }
-    }
-    lower_full(&hir, &sm, &interner)?;
-    Ok(())
+    verify_m13_synthetic_debug_guards(&mut hir, &sm, &interner)
 }

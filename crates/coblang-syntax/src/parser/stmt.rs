@@ -7,12 +7,13 @@ use crate::ast::data_div::{GlobalVisibility, KeyOrder};
 use crate::ast::proc_div::{
     AllocateInitClause, AllocateTargetUnit, BoundSide, CloseDispositionSpec, CorrespondingMode,
     DeclarativeSection, DeleteKind, DivideOrientation, DuplicateMatchMode, EvaluateObject,
-    EvaluateSubject, EvaluateWhenBranch, EventHandlers, ExitKind, Expr, InitializeFillerMode,
-    InitializeValueMode, InspectBound, InspectOperation, InspectQualifier, JsonBoolClause,
-    JsonDetailPresence, MarkupNameClause, MarkupNameTarget, MarkupSuppressClause,
-    MarkupSuppressCond, MarkupSuppressGenericKind, MarkupSuppressNodeKind, MarkupSuppressSubject,
-    NegationMode, OpenMode, OpenOptionSpec, Paragraph, ParamOptionality, PassingMode,
-    PerformControl, PerformTestPosition, PerformVaryingClause, ProcedureDivision, ProcedureHeader,
+    EvaluateSubject, EvaluateWhenBranch, EventHandlers, ExhibitChangedMode, ExhibitNamedMode,
+    ExitKind, Expr, InitializeFillerMode, InitializeValueMode, InspectBound, InspectOperation,
+    InspectQualifier, JsonBoolClause, JsonDetailPresence, LocaleDefaultKind, LocaleSourceAst,
+    MarkupNameClause, MarkupNameTarget, MarkupSuppressClause, MarkupSuppressCond,
+    MarkupSuppressGenericKind, MarkupSuppressNodeKind, MarkupSuppressSubject, NegationMode,
+    OpenMode, OpenOptionSpec, Paragraph, ParamOptionality, PassingMode, PerformControl,
+    PerformTestPosition, PerformVaryingClause, ProcedureDivision, ProcedureHeader,
     ProcedureSection, QualifiedName, ReadDirection, ReadLockSpec, RoundedTarget, RoundingSpec,
     SearchMode, Sentence, SetAction, SizeErrorHandlers, StartPositionSpec, StepDirection, Stmt,
     StopKind, StringSourceGroup, TruthValue, UnstringDelimiter, UnstringTarget, UseClause,
@@ -990,21 +991,38 @@ impl Parser<'_> {
         false
     }
 
-    /// Parses `EXHIBIT [NAMED] [CHANGED] expr ...`.
+    /// Parses `EXHIBIT [NAMED] [CHANGED] expr ... [UPON device]`.
     ///
     /// # Arguments
     ///
     /// * `start` - Opening span of the `EXHIBIT` verb.
     fn parse_exhibit_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
-        let _ = self.consume_word("NAMED");
-        let _ = self.consume_word("CHANGED");
+        let mut named = ExhibitNamedMode::ValuesOnly;
+        let mut changed = ExhibitChangedMode::Always;
+        loop {
+            if self.consume_word("NAMED") {
+                named = ExhibitNamedMode::Named;
+            } else if self.consume_word("CHANGED") {
+                changed = ExhibitChangedMode::ChangedOnly;
+            } else {
+                break;
+            }
+        }
         let mut operands = Vec::new();
-        while !self.at_clause_boundary(&[]) {
+        while !self.at_clause_boundary(&["UPON"]) {
             operands.push(self.parse_expr()?);
         }
+        let upon = if self.consume_word("UPON") {
+            self.eat_word().map(|t| t.0)
+        } else {
+            None
+        };
         Ok(Stmt::Exhibit {
+            named,
+            changed,
             operands,
+            upon,
             span: start.merge(self.current_span()),
         })
     }
@@ -1174,11 +1192,13 @@ impl Parser<'_> {
             "WITH",
             "FILLER",
             "ALL",
+            "THEN",
             "REPLACING",
             "DEFAULT",
             "TO",
             "VALUE",
-        ]) {
+        ]) && !self.starts_init_category_to_value()
+        {
             targets.push(self.parse_data_ref()?);
         }
 
@@ -1187,15 +1207,26 @@ impl Parser<'_> {
         let mut replacing = Vec::new();
 
         while !self.at_clause_boundary(&[]) {
-            let _ = self.consume_word("WITH");
+            let _ = self.consume_any_word(&["WITH", "THEN"]);
             if self.consume_word("FILLER") {
                 filler = InitializeFillerMode::IncludeFiller;
-            } else if self.consume_any_word(&["ALL", "VALUE", "TO"]) {
+            } else if self.consume_word("DEFAULT") {
+                // Explicit `[THEN] DEFAULT` clause.
+            } else if self.starts_init_category_to_value()
+                && let Some((cat_sym, _, _)) = self.eat_word()
+            {
+                let _ = self.consume_word("DATA");
                 let _ = self.consume_word("TO");
                 let _ = self.consume_word("VALUE");
-                value_mode = InitializeValueMode::DefinedValue;
+                value_mode = InitializeValueMode::CategoryDefinedValue(cat_sym);
+            } else if self.consume_any_word(&["ALL", "VALUE", "TO"]) {
+                if !self.consume_word("DEFAULT") {
+                    let _ = self.consume_word("TO");
+                    let _ = self.consume_word("VALUE");
+                    value_mode = InitializeValueMode::DefinedValue;
+                }
             } else if self.consume_word("REPLACING") {
-                while !self.at_clause_boundary(&["WITH", "DEFAULT"])
+                while !self.at_clause_boundary(&["WITH", "THEN", "DEFAULT"])
                     && let Some((cat_sym, _, _)) = self.eat_word()
                 {
                     let _ = self.consume_word("DATA");
@@ -1203,8 +1234,6 @@ impl Parser<'_> {
                     let rep = self.parse_expr()?;
                     replacing.push((cat_sym, rep));
                 }
-            } else if self.consume_word("DEFAULT") {
-                // Explicit category default.
             } else {
                 break;
             }
@@ -1217,6 +1246,34 @@ impl Parser<'_> {
             replacing,
             span: start.merge(self.current_span()),
         })
+    }
+
+    /// Returns `true` when the upcoming tokens form `<init-category> [DATA] TO [VALUE]`.
+    #[must_use]
+    fn starts_init_category_to_value(&self) -> bool {
+        let Some(first) = self.peek_word_str_at(0) else {
+            return false;
+        };
+        let is_cat = matches!(
+            first,
+            "ALPHABETIC"
+                | "ALPHANUMERIC"
+                | "ALPHANUMERIC-EDITED"
+                | "NUMERIC"
+                | "NUMERIC-EDITED"
+                | "NATIONAL"
+                | "NATIONAL-EDITED"
+                | "UTF-8"
+                | "BOOLEAN"
+                | "BIT"
+                | "DATA-POINTER"
+                | "PROGRAM-POINTER"
+                | "FUNCTION-POINTER"
+                | "OBJECT-REFERENCE"
+        );
+        is_cat
+            && (self.peek_word_at(1, "TO")
+                || (self.peek_word_at(1, "DATA") && self.peek_word_at(2, "TO")))
     }
 
     /// Parses `INITIATE report ...`.
@@ -1245,7 +1302,11 @@ impl Parser<'_> {
     /// * `start` - Opening span of the `INSPECT` verb.
     fn parse_inspect_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
+        let mut backward = self.consume_word("BACKWARD");
         let target = self.parse_data_ref()?;
+        if self.consume_word("BACKWARD") {
+            backward = true;
+        }
         let mut operations = Vec::new();
 
         while !self.at_end_or_period() {
@@ -1253,7 +1314,8 @@ impl Parser<'_> {
                 while !self.at_clause_boundary(&["REPLACING", "CONVERTING"]) {
                     let counter = self.parse_data_ref()?;
                     let _ = self.consume_word("FOR");
-                    while let Some(qual) = self.try_eat_inspect_qualifier() {
+                    while let Some(raw_qual) = self.try_eat_inspect_qualifier() {
+                        let qual = orient_inspect_qualifier(raw_qual, backward);
                         let pattern = if qual == InspectQualifier::Characters {
                             None
                         } else {
@@ -1269,7 +1331,8 @@ impl Parser<'_> {
                     }
                 }
             } else if self.consume_word("REPLACING") {
-                while let Some(qual) = self.try_eat_inspect_qualifier() {
+                while let Some(raw_qual) = self.try_eat_inspect_qualifier() {
+                    let qual = orient_inspect_qualifier(raw_qual, backward);
                     let pattern = if qual == InspectQualifier::Characters {
                         None
                     } else {
@@ -2049,11 +2112,15 @@ impl Parser<'_> {
                 actions.push(SetAction::Environment { name, value });
                 continue;
             }
+            if self.consume_word("LOCALE") {
+                actions.push(self.parse_set_locale_action()?);
+                continue;
+            }
             let mut targets = Vec::new();
             while !self.at_end_or_period()
                 && !matches!(
                     self.current_word(),
-                    Some("TO" | "UP" | "DOWN" | "ATTRIBUTE" | "ATTRIBUTES")
+                    Some("TO" | "UP" | "DOWN" | "FROM" | "ATTRIBUTE" | "ATTRIBUTES")
                 )
             {
                 targets.push(self.parse_data_ref()?);
@@ -2062,6 +2129,14 @@ impl Parser<'_> {
                 && let Some(act) = self.try_parse_set_screen_attribute(first)
             {
                 actions.push(act);
+            } else if self.consume_word("FROM") {
+                let _ = self.consume_word("LOCALE");
+                let category = if self.at_clause_boundary(&[]) {
+                    None
+                } else {
+                    self.eat_word().map(|t| t.0)
+                };
+                actions.push(SetAction::FromLocale { targets, category });
             } else if self.consume_word("UP") {
                 let _ = self.consume_word("BY");
                 let amount = self.parse_expr()?;
@@ -2079,43 +2154,7 @@ impl Parser<'_> {
                     amount,
                 });
             } else if self.consume_word("TO") {
-                if self.consume_word("TRUE") {
-                    actions.push(SetAction::ConditionState {
-                        targets,
-                        state: TruthValue::True,
-                    });
-                } else if self.consume_word("FALSE") {
-                    actions.push(SetAction::ConditionState {
-                        targets,
-                        state: TruthValue::False,
-                    });
-                } else if self.consume_word("ON") {
-                    if let Some(first) = targets.first() {
-                        actions.push(SetAction::SwitchState {
-                            switch_name: first.name.base,
-                            state: TruthValue::True,
-                        });
-                    }
-                } else if self.consume_word("OFF") {
-                    if let Some(first) = targets.first() {
-                        actions.push(SetAction::SwitchState {
-                            switch_name: first.name.base,
-                            state: TruthValue::False,
-                        });
-                    }
-                } else if self.consume_word("ENTRY") {
-                    let entry = self.parse_expr()?;
-                    actions.push(SetAction::ToEntry { targets, entry });
-                } else if self.peek_address_of_program_or_entry() {
-                    let _ = self.consume_word("ADDRESS");
-                    let _ = self.consume_word("OF");
-                    self.advance();
-                    let entry = self.parse_expr()?;
-                    actions.push(SetAction::ToEntry { targets, entry });
-                } else {
-                    let value = self.parse_expr()?;
-                    actions.push(SetAction::ToValue { targets, value });
-                }
+                self.parse_set_to_clause(targets, &mut actions)?;
             } else {
                 break;
             }
@@ -2125,6 +2164,77 @@ impl Parser<'_> {
             actions,
             span: start.merge(self.current_span()),
         })
+    }
+
+    /// Parses the right-hand side of `SET <targets> TO ...` and appends the resulting [`SetAction`].
+    ///
+    /// # Arguments
+    ///
+    /// * `targets` - Left-hand target data references.
+    /// * `actions` - Output [`SetAction`] accumulator.
+    fn parse_set_to_clause(
+        &mut self,
+        targets: Vec<DataRef>,
+        actions: &mut Vec<SetAction>,
+    ) -> Result<()> {
+        if self.consume_word("TRUE") {
+            actions.push(SetAction::ConditionState {
+                targets,
+                state: TruthValue::True,
+            });
+        } else if self.consume_word("FALSE") {
+            actions.push(SetAction::ConditionState {
+                targets,
+                state: TruthValue::False,
+            });
+        } else if self.consume_word("ON") {
+            if let Some(first) = targets.first() {
+                actions.push(SetAction::SwitchState {
+                    switch_name: first.name.base,
+                    state: TruthValue::True,
+                });
+            }
+        } else if self.consume_word("OFF") {
+            if let Some(first) = targets.first() {
+                actions.push(SetAction::SwitchState {
+                    switch_name: first.name.base,
+                    state: TruthValue::False,
+                });
+            }
+        } else if self.consume_word("ENTRY") {
+            let entry = self.parse_expr()?;
+            actions.push(SetAction::ToEntry { targets, entry });
+        } else if self.peek_address_of_program_or_entry() {
+            let _ = self.consume_word("ADDRESS");
+            let _ = self.consume_word("OF");
+            self.advance();
+            let entry = self.parse_expr()?;
+            actions.push(SetAction::ToEntry { targets, entry });
+        } else {
+            let value = self.parse_expr()?;
+            actions.push(SetAction::ToValue { targets, value });
+        }
+        Ok(())
+    }
+
+    /// Parses `[category] TO {DEFAULT | USER-DEFAULT | SYSTEM-DEFAULT | expr}` after `SET LOCALE`.
+    fn parse_set_locale_action(&mut self) -> Result<SetAction> {
+        let category = if self.at_word("TO") || self.at_end_or_period() {
+            None
+        } else {
+            self.eat_word().map(|t| t.0)
+        };
+        let _ = self.consume_word("TO");
+        let source = if self.consume_word("DEFAULT") {
+            LocaleSourceAst::DefaultSpec(LocaleDefaultKind::Default)
+        } else if self.consume_word("USER-DEFAULT") {
+            LocaleSourceAst::DefaultSpec(LocaleDefaultKind::UserDefault)
+        } else if self.consume_word("SYSTEM-DEFAULT") {
+            LocaleSourceAst::DefaultSpec(LocaleDefaultKind::SystemDefault)
+        } else {
+            LocaleSourceAst::Expr(self.parse_expr()?)
+        };
+        Ok(SetAction::SetLocale { category, source })
     }
 
     /// Returns `true` when positioned at `ADDRESS [OF] {PROGRAM | ENTRY}`.
@@ -2313,7 +2423,7 @@ impl Parser<'_> {
         })
     }
 
-    /// Parses `STOP {RUN [RETURNING/WITH STATUS expr] | literal}`.
+    /// Parses `STOP {RUN [[WITH] {NORMAL | ERROR} [STATUS] [expr] | RETURNING expr] | literal}`.
     ///
     /// # Arguments
     ///
@@ -2323,7 +2433,9 @@ impl Parser<'_> {
         let kind = if self.consume_word("RUN") {
             let status = if self.consume_any_word(&["RETURNING", "GIVING"]) {
                 Some(self.parse_expr()?)
-            } else if self.consume_word("WITH") {
+            } else if self.consume_word("WITH")
+                || matches!(self.current_word(), Some("ERROR" | "NORMAL"))
+            {
                 let is_err = self.consume_word("ERROR");
                 if !is_err {
                     let _ = self.consume_word("NORMAL");
@@ -3556,4 +3668,22 @@ pub(crate) fn is_block_terminator_word(w: &str) -> bool {
             | "END-WRITE"
             | "END-XML"
     )
+}
+
+/// Flips `LEADING` <-> `TRAILING` when an `INSPECT` statement specifies `BACKWARD`.
+///
+/// # Arguments
+///
+/// * `qual` - Parsed [`InspectQualifier`].
+/// * `backward` - Whether `BACKWARD` was specified on the `INSPECT` statement.
+#[must_use]
+const fn orient_inspect_qualifier(qual: InspectQualifier, backward: bool) -> InspectQualifier {
+    if !backward {
+        return qual;
+    }
+    match qual {
+        InspectQualifier::Leading => InspectQualifier::Trailing,
+        InspectQualifier::Trailing => InspectQualifier::Leading,
+        other => other,
+    }
 }

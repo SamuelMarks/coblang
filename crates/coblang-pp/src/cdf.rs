@@ -61,8 +61,10 @@ pub struct DpcInDataRecord {
 pub struct CdfEnv {
     /// Active compilation variable table keyed by uppercase identifier.
     vars: BTreeMap<String, CdfValue>,
+    /// Active raw replacement text for `>>DEFINE name AS <value>` variables.
+    raw_tokens: BTreeMap<String, String>,
     /// Saved variable snapshots pushed by `>>PUSH`.
-    saved_stack: Vec<BTreeMap<String, CdfValue>>,
+    saved_stack: Vec<(BTreeMap<String, CdfValue>, BTreeMap<String, String>)>,
     /// Ordered log of `>>TURN` directives encountered in active compilation branches.
     pub turn_records: Vec<TurnDirectiveRecord>,
     /// Ordered log of `$SET DPC-IN-DATA` directives encountered in active compilation branches.
@@ -102,6 +104,18 @@ impl CdfEnv {
         self.vars
             .get(&name.to_ascii_uppercase())
             .filter(|v| **v != CdfValue::Unset)
+    }
+
+    /// Queries the active raw replacement text of `name` from `>>DEFINE name AS <value>`.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Variable identifier to inspect.
+    #[must_use]
+    pub fn lookup_raw_token(&self, name: &str) -> Option<&str> {
+        self.raw_tokens
+            .get(&name.to_ascii_uppercase())
+            .map(String::as_str)
     }
 
     /// Sets or updates `name` in the active compilation variable table.
@@ -180,7 +194,7 @@ pub fn process_cdf_lines(
 
         if line.indicator == crate::format::LineIndicator::VendorDirectiveDollar {
             if active == BranchActivity::Active {
-                handle_vendor_dollar_directive(trimmed, line.span, env);
+                handle_vendor_dollar_directive(trimmed, line.span, env, sink);
             }
             continue;
         }
@@ -199,7 +213,19 @@ pub fn process_cdf_lines(
             continue;
         }
         if active == BranchActivity::Active {
-            out.push(line.clone());
+            if matches!(
+                line.indicator,
+                crate::format::LineIndicator::CommentAsterisk
+                    | crate::format::LineIndicator::CommentSlashPageEject
+                    | crate::format::LineIndicator::FloatingComment
+            ) || env.raw_tokens.is_empty()
+            {
+                out.push(line.clone());
+            } else {
+                let mut expanded = line.clone();
+                expanded.code = substitute_cdf_vars(&line.code, &env.raw_tokens);
+                out.push(expanded);
+            }
         }
     }
 
@@ -251,19 +277,45 @@ fn is_cbl_control_directive(trimmed: &str) -> bool {
 /// * `trimmed` - Trimmed directive text following `$`.
 /// * `span` - Directive [`SourceSpan`].
 /// * `env` - Mutable [`CdfEnv`] receiving synthesized [`TurnDirectiveRecord`]s.
-fn handle_vendor_dollar_directive(trimmed: &str, span: SourceSpan, env: &mut CdfEnv) {
+/// * `sink` - [`DiagnosticSink`] receiving malformed directive option errors.
+fn handle_vendor_dollar_directive(
+    trimmed: &str,
+    span: SourceSpan,
+    env: &mut CdfEnv,
+    sink: &mut DiagnosticSink,
+) {
     let upper = trimmed.to_ascii_uppercase();
     let Some(rest) = upper.strip_prefix("SET") else {
         return;
     };
     let tokens: Vec<&str> = rest
-        .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == '=' || c == '(' || c == ')')
+        .split([' ', '\t', '\r', '\n', ',', '=', '(', ')'])
         .filter(|t| !t.is_empty())
         .collect();
     let mut idx = 0;
     while let Some(&tok) = tokens.get(idx) {
         match tok {
-            "BOUND" | "SSRANGE" => env.turn_records.push(TurnDirectiveRecord {
+            "SSRANGE" => {
+                if let Some(&arg_tok) = tokens.get(idx + 1)
+                    && !is_known_dollar_set_keyword(arg_tok)
+                {
+                    let unquoted = arg_tok.trim_matches(|c| c == '"' || c == '\'');
+                    if !matches!(unquoted, "1" | "2" | "3") {
+                        sink.emit(Diagnostic::error(
+                            DiagnosticCode::E0001Preprocessor,
+                            Some(span),
+                            format!("invalid SSRANGE directive option `{unquoted}`"),
+                        ));
+                    }
+                    idx += 1;
+                }
+                env.turn_records.push(TurnDirectiveRecord {
+                    exception_names: vec![String::from("EC-BOUND-FATAL")],
+                    state: TurnCheckingState::EnabledWithLocation,
+                    span,
+                });
+            }
+            "BOUND" => env.turn_records.push(TurnDirectiveRecord {
                 exception_names: vec![String::from("EC-BOUND-FATAL")],
                 state: TurnCheckingState::EnabledWithLocation,
                 span,
@@ -293,6 +345,29 @@ fn handle_vendor_dollar_directive(trimmed: &str, span: SourceSpan, env: &mut Cdf
         }
         idx += 1;
     }
+}
+
+/// Checks whether `tok` is a standalone `$SET` keyword rather than an argument to `SSRANGE`.
+///
+/// # Arguments
+///
+/// * `tok` - Uppercased `$SET` token.
+#[must_use]
+fn is_known_dollar_set_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "BOUND"
+            | "NOBOUND"
+            | "NO-BOUND"
+            | "SSRANGE"
+            | "NOSSRANGE"
+            | "NO-SSRANGE"
+            | "DPC-IN-DATA"
+            | "NO-DPC-IN-DATA"
+            | "NODPC-IN-DATA"
+            | "ODOSLIDE"
+            | "SOURCEFORMAT"
+    )
 }
 
 /// Dispatches a `>>...` CDF directive line.
@@ -344,10 +419,13 @@ fn handle_chevron_directive(
         _ if active == BranchActivity::Inactive => {}
         "DEFINE" => handle_define(rest, span, env, sink),
         "TURN" => handle_turn(rest, span, env, sink),
-        "PUSH" => env.saved_stack.push(env.vars.clone()),
+        "PUSH" => env
+            .saved_stack
+            .push((env.vars.clone(), env.raw_tokens.clone())),
         "POP" => {
-            if let Some(prev) = env.saved_stack.pop() {
-                env.vars = prev;
+            if let Some((prev_vars, prev_raw)) = env.saved_stack.pop() {
+                env.vars = prev_vars;
+                env.raw_tokens = prev_raw;
             } else {
                 sink.emit(Diagnostic::error(
                     DiagnosticCode::E0001Preprocessor,
@@ -599,11 +677,22 @@ fn handle_define(rest: &str, span: SourceSpan, env: &mut CdfEnv, sink: &mut Diag
         }
     }
 
+    let upper_name = name.to_ascii_uppercase();
     let val = match words.get(pos).copied() {
-        None | Some("OVERRIDE") => CdfValue::DefinedUnit,
-        Some(w) if w.eq_ignore_ascii_case("PARAMETER") => CdfValue::Unset,
-        Some(w) if w.eq_ignore_ascii_case("OFF") => CdfValue::Unset,
+        None | Some("OVERRIDE") => {
+            let _ = env.raw_tokens.remove(&upper_name);
+            CdfValue::DefinedUnit
+        }
+        Some(w) if w.eq_ignore_ascii_case("PARAMETER") => {
+            let _ = env.raw_tokens.remove(&upper_name);
+            CdfValue::Unset
+        }
+        Some(w) if w.eq_ignore_ascii_case("OFF") => {
+            let _ = env.raw_tokens.remove(&upper_name);
+            CdfValue::Unset
+        }
         Some(w) => {
+            env.raw_tokens.insert(upper_name, String::from(w));
             if let Ok(int_val) = w.parse::<i128>() {
                 CdfValue::Integer(int_val)
             } else {
@@ -612,6 +701,77 @@ fn handle_define(rest: &str, span: SourceSpan, env: &mut CdfEnv, sink: &mut Diag
         }
     };
     env.set(name, val);
+}
+
+/// Expands `>>DEFINE` compilation variables across whole identifier tokens outside string literals and `*>` comments.
+///
+/// # Arguments
+///
+/// * `code` - Active source line code slice.
+/// * `raw_tokens` - Uppercase variable name -> raw replacement text map.
+#[must_use]
+fn substitute_cdf_vars(code: &str, raw_tokens: &BTreeMap<String, String>) -> String {
+    let bytes = code.as_bytes();
+    let mut out = String::with_capacity(code.len());
+    let mut i = 0_usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'*' && bytes.get(i + 1) == Some(&b'>') {
+            out.push_str(code.get(i..).unwrap_or(""));
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            let start = i;
+            i += 1;
+            while let Some(&cb) = bytes.get(i) {
+                i += 1;
+                if cb == quote {
+                    if bytes.get(i) == Some(&quote) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            out.push_str(code.get(start..i).unwrap_or(""));
+            continue;
+        }
+        if is_cdf_ident_char(b) && !b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while let Some(&cb) = bytes.get(i) {
+                if is_cdf_ident_char(cb) {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let word = code.get(start..i).unwrap_or("");
+            if let Some(rep) = raw_tokens.get(&word.to_ascii_uppercase()) {
+                out.push_str(rep);
+            } else {
+                out.push_str(word);
+            }
+            continue;
+        }
+        if let Some(ch) = code.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Returns `true` if `b` may appear inside a COBOL / CDF identifier (`A-Z`, `a-z`, `0-9`, `-`, `_`).
+///
+/// # Arguments
+///
+/// * `b` - Candidate ASCII byte.
+#[must_use]
+const fn is_cdf_ident_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
 }
 
 /// Parses `>>TURN ec-name ... CHECKING {ON [[WITH] LOCATION] | OFF}`.
@@ -624,7 +784,7 @@ fn handle_define(rest: &str, span: SourceSpan, env: &mut CdfEnv, sink: &mut Diag
 /// * `sink` - Diagnostic sink.
 fn handle_turn(rest: &str, span: SourceSpan, env: &mut CdfEnv, sink: &mut DiagnosticSink) {
     let words: Vec<&str> = rest
-        .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';')
+        .split([' ', '\t', '\r', '\n', ',', ';'])
         .filter(|s| !s.is_empty())
         .collect();
     let Some(chk_pos) = words

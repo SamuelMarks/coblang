@@ -213,10 +213,13 @@ fn warning_policy_cli_state_machine_coverage() -> Result<()> {
 #[test]
 fn warning_and_builtin_conf_aliases_coverage() {
     for (alias, grp) in [
-        ("unfinished", WarningGroup::DialectExtension),
+        ("unfinished", WarningGroup::Unfinished),
+        ("pending", WarningGroup::Unfinished),
+        ("unsupported", WarningGroup::DialectExtension),
         ("typing", WarningGroup::StrictTyping),
         ("segment", WarningGroup::Archaic),
-        ("possible-overlap", WarningGroup::Redefinition),
+        ("overlap", WarningGroup::Overlap),
+        ("possible-overlap", WarningGroup::PossibleOverlap),
         ("linkage", WarningGroup::ImplicitDefine),
         ("goto-section", WarningGroup::Unreachable),
     ] {
@@ -633,5 +636,120 @@ fn m9_bounds_odoslide_and_colseq_conf_coverage() -> Result<()> {
                 .is_err()
         );
     }
+
+    for (val, xml_ok, json_ok) in [
+        ("none", false, false),
+        ("xml", true, false),
+        ("json", false, true),
+        ("all", true, true),
+    ] {
+        cfg.apply_conf_key_value("dpc-in-data", val, "<test>", 1)?;
+        assert_eq!(cfg.dpc_in_data.applies_to_xml(), xml_ok);
+        assert_eq!(cfg.dpc_in_data.applies_to_json(), json_ok);
+    }
+    assert!(
+        cfg.apply_conf_key_value("dpc-in-data", "bad", "<test>", 1)
+            .is_err()
+    );
+
+    for sr in ["gc", "std", "acu", "mf", "rm", "xopen"] {
+        cfg.apply_conf_key_value("screen-section-rules", sr, "<test>", 1)?;
+    }
+    assert!(
+        cfg.apply_conf_key_value("screen-section-rules", "bad", "<test>", 1)
+            .is_err()
+    );
+
+    cfg.apply_conf_key_value("constant-folding", "no", "<test>", 1)?;
+    assert_eq!(
+        cfg.constant_folding,
+        coblang_diag::ConstantFoldingMode::Disabled
+    );
+    cfg.apply_conf_key_value("constant-folding", "yes", "<test>", 1)?;
+    assert_eq!(
+        cfg.constant_folding,
+        coblang_diag::ConstantFoldingMode::Enabled
+    );
+    assert!(
+        cfg.apply_conf_key_value("constant-folding", "maybe", "<test>", 1)
+            .is_err()
+    );
+
+    cfg.apply_conf_key_value("xml-parse-xmlss", "no", "<test>", 1)?;
+    cfg.apply_conf_key_value("xml-parse-xmlss", "yes", "<test>", 1)?;
+    assert!(
+        cfg.apply_conf_key_value("xml-parse-xmlss", "maybe", "<test>", 1)
+            .is_err()
+    );
+    Ok(())
+}
+
+/// Exercises intrinsic/register CLI flags and `DiagnosticSink::downgrade_errors_since` policies.
+#[test]
+fn intrinsic_cli_flags_and_sink_downgrade_coverage() -> Result<()> {
+    let mut acu_cfg = DialectConfig::for_dialect(Dialect::Acu);
+    assert!(acu_cfg.is_intrinsic_enabled("ABS"));
+    assert!(!acu_cfg.is_intrinsic_enabled("SUBSTITUTE"));
+    assert!(!acu_cfg.is_bare_intrinsic_imported("ABS"));
+    acu_cfg.apply_conf_key_value("intrinsics", "SUBSTITUTE", "<test>", 1)?;
+    acu_cfg.apply_conf_key_value("intrinsics", "TRIM,", "<test>", 1)?;
+    assert!(acu_cfg.is_intrinsic_enabled("SUBSTITUTE"));
+    assert!(acu_cfg.is_bare_intrinsic_imported("SUBSTITUTE"));
+    assert!(!acu_cfg.is_bare_intrinsic_imported("RANDOM"));
+    acu_cfg.apply_conf_key_value("not-intrinsic", "SUBSTITUTE,", "<test>", 1)?;
+    assert!(!acu_cfg.is_intrinsic_enabled("SUBSTITUTE"));
+    assert!(!acu_cfg.is_bare_intrinsic_imported("SUBSTITUTE"));
+    acu_cfg.apply_conf_key_value("intrinsic-function", "SUBSTITUTE", "<test>", 1)?;
+    acu_cfg.apply_conf_key_value("intrinsic-function", "", "<test>", 1)?;
+    acu_cfg.apply_conf_key_value("intrinsics", "ALL", "<test>", 1)?;
+    assert!(acu_cfg.is_bare_intrinsic_imported("ABS"));
+    acu_cfg.apply_conf_key_value("register", "LIN,COL,", "<test>", 1)?;
+    assert!(acu_cfg.custom_registers.contains("LIN"));
+
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 10);
+    sink.emit(Diagnostic::warning(
+        DiagnosticCode::W0002Obsolete,
+        WarningGroup::Obsolete,
+        None,
+        String::from("before"),
+    ));
+    let mark = sink.diagnostics().len();
+    sink.emit(Diagnostic::error(
+        DiagnosticCode::E0008TypeMismatch,
+        None,
+        String::from("dead-branch-err"),
+    ));
+    sink.emit(Diagnostic::warning(
+        DiagnosticCode::W0002Obsolete,
+        WarningGroup::Obsolete,
+        None,
+        String::from("after-warn"),
+    ));
+    sink.downgrade_errors_since(mark, WarningGroup::Obsolete);
+    assert!(!sink.has_errors());
+    assert_eq!(sink.diagnostics().len(), 3);
+
+    let mut werr_pol = WarningPolicy::new();
+    werr_pol.apply_cli_flag("-Werror")?;
+    let mut esink = DiagnosticSink::new(werr_pol, 10);
+    esink.emit(Diagnostic::error(
+        DiagnosticCode::E0008TypeMismatch,
+        None,
+        String::from("stays-err"),
+    ));
+    esink.downgrade_errors_since(0, WarningGroup::Obsolete);
+    assert!(esink.has_errors());
+
+    let mut quiet_pol = WarningPolicy::new();
+    quiet_pol.apply_cli_flag("-w")?;
+    let mut qsink = DiagnosticSink::new(quiet_pol, 10);
+    qsink.emit(Diagnostic::error(
+        DiagnosticCode::E0008TypeMismatch,
+        None,
+        String::from("suppressed-err"),
+    ));
+    qsink.downgrade_errors_since(0, WarningGroup::Obsolete);
+    assert!(!qsink.has_errors());
+    assert_eq!(qsink.diagnostics().len(), 0);
     Ok(())
 }

@@ -6,16 +6,17 @@ use std::io::Write;
 
 use coblang_common::{CoblangError, DigitCount, Result, ScaleFactor};
 use coblang_decimal::{
-    Codepage, FixedDecimal, HighOrderPolicy, OverpunchDialect, RoundingMode, SignednessPolicy,
-    SizeErrorStatus, UnmappedCharPolicy, transcode_bytes,
+    Codepage, FixedDecimal, FloatBinary128, HighOrderPolicy, OverpunchDialect, RoundingMode,
+    SignednessPolicy, SizeErrorStatus, UnmappedCharPolicy, transcode_bytes,
 };
 use coblang_hir::{
-    DataCategory, HirFigurative, HirSortDirection, HirType, NumericSignSpec, Signedness,
+    DataCategory, FloatBinaryWidth, HirDisplayStyle, HirFigurative, HirSortDirection, HirType,
+    NumericSignSpec, Signedness,
 };
 use coblang_pic::{
     InitTargetField, InitializeSpec, MoveFieldDesc, MoveSource, check_field_is_numeric,
-    decode_numeric_field, execute_initialize, execute_move, format_field_for_display,
-    is_zoned_negative_zero, store_decimal_to_field,
+    decode_numeric_field, encode_zoned_negative_zero, execute_initialize, execute_move,
+    format_field_for_display, is_zoned_negative_zero, store_decimal_to_field,
 };
 
 use crate::LineAdvancing;
@@ -249,36 +250,39 @@ impl ClassTestKind {
     }
 }
 
-/// Controls whether storing an unrounded `0` into a signed `ZonedDecimal` preserves existing `-0` (`'p'`).
+/// Controls in-place `ADD`/`SUBTRACT` sign-preservation and `COMP-3` byte-capacity semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NegZeroPolicy {
     /// Normalize zero results to `+0` (`'0'` / `'{'` / `'+'`).
     NormalizePositiveZero,
     /// Preserve `-0` (`'p'`) when target already held `-0` and unrounded result is `0`.
     PreserveExistingNegZero,
+    /// Use full `2 * byte_len - 1` BCD nibble capacity on even-digit `COMP-3` (`cob_add_packed_int`).
+    PackedIntByteCapacity,
 }
 
 impl NegZeroPolicy {
-    /// Decodes a C-ABI negative-zero policy (`0` -> `NormalizePositiveZero`, non-zero -> `PreserveExistingNegZero`).
+    /// Decodes a C-ABI policy integer (`0` -> `NormalizePositiveZero`, `2` -> `PackedIntByteCapacity`, else `PreserveExistingNegZero`).
     ///
     /// # Arguments
     ///
     /// * `code` - Raw ABI policy integer.
     #[must_use]
     pub const fn from_abi_code(code: i32) -> Self {
-        if code == 0 {
-            Self::NormalizePositiveZero
-        } else {
-            Self::PreserveExistingNegZero
+        match code {
+            0 => Self::NormalizePositiveZero,
+            2 => Self::PackedIntByteCapacity,
+            _ => Self::PreserveExistingNegZero,
         }
     }
 
-    /// Encodes this negative-zero policy into its C-ABI integer code.
+    /// Encodes this policy into its C-ABI integer code.
     #[must_use]
     pub const fn to_abi_code(self) -> i32 {
         match self {
             Self::NormalizePositiveZero => 0,
             Self::PreserveExistingNegZero => 1,
+            Self::PackedIntByteCapacity => 2,
         }
     }
 }
@@ -880,51 +884,43 @@ pub fn runtime_check_class(bytes: &[u8], spec_bytes: &[u8], kind: ClassTestKind)
             spec.packed_sign_rule,
         ));
     }
-    if matches!(
+    let (owned_buf, sp) = if matches!(
         spec.desc.ty,
         HirType::National { .. } | HirType::NationalEdited { .. }
     ) {
-        let utf8 = transcode_bytes(
-            bytes,
-            Codepage::Utf16Le,
-            Codepage::Utf8,
-            UnmappedCharPolicy::Substitute('?'),
-        )?;
-        return Ok(match kind {
-            ClassTestKind::Numeric => false,
-            ClassTestKind::Alphabetic => utf8.iter().all(|&b| b == b' ' || b.is_ascii_alphabetic()),
-            ClassTestKind::AlphabeticLower => {
-                utf8.iter().all(|&b| b == b' ' || b.is_ascii_lowercase())
-            }
-            ClassTestKind::AlphabeticUpper => {
-                utf8.iter().all(|&b| b == b' ' || b.is_ascii_uppercase())
-            }
-        });
-    }
-    if spec.desc.overpunch == OverpunchDialect::EbcdicIbm {
-        let asc = transcode_bytes(
-            bytes,
-            Codepage::Cp1140,
-            Codepage::Iso8859_1,
-            UnmappedCharPolicy::Substitute('?'),
-        )?;
-        return Ok(match kind {
-            ClassTestKind::Numeric => false,
-            ClassTestKind::Alphabetic => asc.iter().all(|&b| b == b' ' || b.is_ascii_alphabetic()),
-            ClassTestKind::AlphabeticLower => {
-                asc.iter().all(|&b| b == b' ' || b.is_ascii_lowercase())
-            }
-            ClassTestKind::AlphabeticUpper => {
-                asc.iter().all(|&b| b == b' ' || b.is_ascii_uppercase())
-            }
-        });
-    }
-    let sp = spec.desc.overpunch.space_byte();
+        (
+            Some(transcode_bytes(
+                bytes,
+                Codepage::Utf16Le,
+                Codepage::Utf8,
+                UnmappedCharPolicy::Substitute('?'),
+            )?),
+            b' ',
+        )
+    } else if spec.desc.overpunch == OverpunchDialect::EbcdicIbm {
+        (
+            Some(transcode_bytes(
+                bytes,
+                Codepage::Cp1140,
+                Codepage::Iso8859_1,
+                UnmappedCharPolicy::Substitute('?'),
+            )?),
+            b' ',
+        )
+    } else {
+        (None, spec.desc.overpunch.space_byte())
+    };
+    let inspect_bytes = owned_buf.as_deref().unwrap_or(bytes);
     Ok(match kind {
-        ClassTestKind::Numeric => false,
-        ClassTestKind::Alphabetic => bytes.iter().all(|&b| b == sp || b.is_ascii_alphabetic()),
-        ClassTestKind::AlphabeticLower => bytes.iter().all(|&b| b == sp || b.is_ascii_lowercase()),
-        ClassTestKind::AlphabeticUpper => bytes.iter().all(|&b| b == sp || b.is_ascii_uppercase()),
+        ClassTestKind::Alphabetic => inspect_bytes
+            .iter()
+            .all(|&b| b == sp || b.is_ascii_alphabetic()),
+        ClassTestKind::AlphabeticLower => inspect_bytes
+            .iter()
+            .all(|&b| b == sp || b.is_ascii_lowercase()),
+        ClassTestKind::AlphabeticUpper | ClassTestKind::Numeric => inspect_bytes
+            .iter()
+            .all(|&b| b == sp || b.is_ascii_uppercase()),
     })
 }
 
@@ -1118,7 +1114,38 @@ impl DecimalEvalStack {
         {
             return Ok(SizeErrorStatus::Exact);
         }
-        store_decimal_to_field(val, dst_bytes, &spec.desc, mode, high_order)
+        let mut eff_desc = spec.desc.clone();
+        if neg_zero == NegZeroPolicy::PackedIntByteCapacity
+            && high_order == HighOrderPolicy::ModuloTruncate
+            && let Ok(before) = decode_numeric_field(dst_bytes, &spec.desc)
+        {
+            let dst_neg = dst_bytes.last().is_some_and(|&b| (b & 0x0F) == 0x0D);
+            let ord = val.cmp_numeric(&before);
+            let same_sign_add = if dst_neg {
+                ord == Ordering::Less
+            } else {
+                ord != Ordering::Less
+            };
+            if same_sign_add
+                && let HirType::PackedDecimal { digits, .. } = &mut eff_desc.ty
+                && let Ok(wide_d) = DigitCount::try_new(digits.get() | 1)
+            {
+                *digits = wide_d;
+            }
+        }
+        let st = store_decimal_to_field(val, dst_bytes, &eff_desc, mode, high_order)?;
+        if !st.is_error()
+            && high_order == HighOrderPolicy::ModuloTruncate
+            && let HirType::ZonedDecimal { scale, sign, .. } = &spec.desc.ty
+            && *sign != NumericSignSpec::Unsigned
+            && decode_numeric_field(dst_bytes, &spec.desc).is_ok_and(|d| d.is_zero())
+            && val
+                .rescale(scale.get(), mode)
+                .is_ok_and(|(rescaled, _)| rescaled.is_negative())
+        {
+            encode_zoned_negative_zero(dst_bytes, &spec.desc);
+        }
+        Ok(st)
     }
 
     /// Pops `(dividend, divisor)` and computes ISO COBOL `DIVIDE ... GIVING q [ROUNDED] REMAINDER r`.
@@ -1302,7 +1329,8 @@ fn extract_quotient_capacity(
         } => {
             let eff_digits = match trunc {
                 coblang_hir::TruncationPolicy::TruncateToPic => *digits,
-                coblang_hir::TruncationPolicy::FullBinaryRange => {
+                coblang_hir::TruncationPolicy::FullBinaryRange
+                | coblang_hir::TruncationPolicy::BinaryNoTrunc => {
                     let hw = match *byte_width {
                         1 => 3,
                         2 => 5,
@@ -1375,6 +1403,16 @@ impl DisplayStagingBuffer {
     /// Returns [`CoblangError`] if descriptor or numeric decoding fails.
     pub fn push_field(&mut self, bytes: &[u8], spec_bytes: &[u8]) -> Result<()> {
         let spec = decode_field_spec(spec_bytes)?;
+        if let HirType::FloatBinary { width } = spec.desc.ty {
+            let formatted = format_ieee_float_display(
+                bytes,
+                width,
+                spec.desc.display_style,
+                spec.desc.decimal_char,
+            )?;
+            self.buf.extend_from_slice(&formatted);
+            return Ok(());
+        }
         let formatted = format_field_for_display(bytes, &spec.desc)?;
         self.buf.extend_from_slice(&formatted);
         Ok(())
@@ -1617,6 +1655,11 @@ fn apply_init_entry_streaming(
     let is_filler = entry.filler == FillerMembership::FillerField;
     let is_redefined = entry.redefines == RedefinesMembership::RedefinesAlias;
     if is_redefined || (is_filler && spec.filler_policy == coblang_pic::FillerPolicy::SkipFiller) {
+        return Ok(());
+    }
+    let cat = entry.desc.category();
+    let has_rep = spec.replacements.iter().any(|(c, _)| *c == cat);
+    if !has_rep && !spec.to_value_mask.is_empty() && !spec.to_value_mask.contains(cat) {
         return Ok(());
     }
 
@@ -1988,4 +2031,123 @@ fn compare_equal_len_bytes(
         }
     }
     Ordering::Equal
+}
+
+/// Formats a stored IEEE 754 binary floating-point field (`COMP-1`, `COMP-2`, `FLOAT-EXTENDED`)
+/// using ISO 2023 / `GnuCOBOL` `%G` scientific or fixed-point notation.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw native-endian field storage (`4`, `8`, or `16` bytes).
+/// * `width` - IEEE binary floating-point width.
+/// * `style` - Active dialect [`HirDisplayStyle`].
+/// * `dec_ch` - Decimal-point separator byte (`b'.'` or `b','`).
+///
+/// # Errors
+///
+/// Returns [`CoblangError::DecimalDomain`] if `bytes` has invalid length or encodes `NaN`/`Inf`.
+fn format_ieee_float_display(
+    bytes: &[u8],
+    width: FloatBinaryWidth,
+    style: HirDisplayStyle,
+    dec_ch: u8,
+) -> Result<Vec<u8>> {
+    let val = match width {
+        FloatBinaryWidth::Bits32 => {
+            let arr: [u8; 4] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
+                operation: "format_ieee_float_display(COMP-1)",
+                message: format!("expected 4 bytes, found {}", bytes.len()),
+            })?;
+            f64::from(f32::from_ne_bytes(arr))
+        }
+        FloatBinaryWidth::Bits64 => {
+            let arr: [u8; 8] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
+                operation: "format_ieee_float_display(COMP-2)",
+                message: format!("expected 8 bytes, found {}", bytes.len()),
+            })?;
+            f64::from_ne_bytes(arr)
+        }
+        FloatBinaryWidth::Bits128 => {
+            let arr: [u8; 16] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
+                operation: "format_ieee_float_display(FLOAT-EXTENDED)",
+                message: format!("expected 16 bytes, found {}", bytes.len()),
+            })?;
+            FloatBinary128::from_ne_bytes(arr).to_f64()?
+        }
+    };
+    if !val.is_finite() {
+        return Err(CoblangError::DecimalDomain {
+            operation: "format_ieee_float_display",
+            message: format!("non-finite IEEE float `{val}`"),
+        });
+    }
+    if val == 0.0 {
+        return Ok(vec![b'0']);
+    }
+    let (prec, sci_upper_exp): (usize, i32) = match (style, width) {
+        (HirDisplayStyle::IsoPicWidth, FloatBinaryWidth::Bits32) => (10, 6),
+        (HirDisplayStyle::IsoPicWidth, FloatBinaryWidth::Bits64 | FloatBinaryWidth::Bits128) => {
+            (18, 6)
+        }
+        (
+            HirDisplayStyle::GnuPrettyWidth | HirDisplayStyle::GnuHardwareWidth,
+            FloatBinaryWidth::Bits32,
+        ) => (8, 8),
+        (
+            HirDisplayStyle::GnuPrettyWidth | HirDisplayStyle::GnuHardwareWidth,
+            FloatBinaryWidth::Bits64 | FloatBinaryWidth::Bits128,
+        ) => (16, 16),
+    };
+    Ok(render_g_float(val, prec, sci_upper_exp, dec_ch))
+}
+
+/// Renders non-zero finite `val` with `prec` significant digits and `%G` scientific cutoff `sci_upper_exp`.
+///
+/// # Arguments
+///
+/// * `val` - Non-zero finite `f64`.
+/// * `prec` - Significant decimal digit count (`>= 1`).
+/// * `sci_upper_exp` - Positive exponent threshold switching to scientific `E+XX` notation.
+/// * `dec_ch` - Decimal-point separator byte (`b'.'` or `b','`).
+fn render_g_float(val: f64, prec: usize, sci_upper_exp: i32, dec_ch: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32);
+    if val.is_sign_negative() {
+        out.push(b'-');
+    }
+    let sci = format!("{:.frac$E}", val.abs(), frac = prec.saturating_sub(1));
+    let (mant_str, exp_str) = sci.split_once('E').unwrap_or((&sci, "0"));
+    let exp = exp_str.parse::<i32>().unwrap_or(0);
+    let mut digits: Vec<u8> = mant_str.bytes().filter(u8::is_ascii_digit).collect();
+    while digits.len() > 1 && digits.last() == Some(&b'0') {
+        digits.pop();
+    }
+    if exp < -4 || exp >= sci_upper_exp {
+        out.push(digits.first().copied().unwrap_or(b'0'));
+        let frac = digits.get(1..).unwrap_or(&[]);
+        if !frac.is_empty() {
+            out.push(dec_ch);
+            out.extend_from_slice(frac);
+        }
+        let exp_abs = exp.unsigned_abs();
+        let sign_ch = if exp < 0 { '-' } else { '+' };
+        out.extend_from_slice(format!("E{sign_ch}{exp_abs:02}").as_bytes());
+    } else if exp < 0 {
+        out.push(b'0');
+        out.push(dec_ch);
+        let leading_zeros = usize::try_from(-exp - 1).unwrap_or(0);
+        out.resize(out.len() + leading_zeros, b'0');
+        out.extend_from_slice(&digits);
+    } else {
+        let int_len = usize::try_from(exp + 1).unwrap_or(1);
+        if digits.len() <= int_len {
+            out.extend_from_slice(&digits);
+            out.resize(out.len() + (int_len - digits.len()), b'0');
+        } else {
+            let (int_part, frac_part) = digits.split_at(int_len);
+            out.extend_from_slice(int_part);
+            out.push(dec_ch);
+            out.extend_from_slice(frac_part);
+        }
+    }
+    out
 }

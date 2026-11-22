@@ -359,7 +359,66 @@ pub struct RenamesRange {
     pub span: SourceSpan,
 }
 
-/// Dynamic/special storage flags (`BASED`, `ANY LENGTH`, `DYNAMIC LENGTH`, `IS TYPEDEF`, `CONSTANT`).
+/// Role of a level-`88` entry during ISO Data Division `VALIDATE` content checking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Validate88Role {
+    /// `88 ... VALID VALUE ...` — item value must match at least one `VALID` condition.
+    Valid,
+    /// `88 ... INVALID VALUE ...` — item value must not match this `INVALID` condition.
+    Invalid,
+}
+
+/// `DEFAULT IS {NONE | literal}` specification on a Data Division entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidateDefaultSpec {
+    /// `DEFAULT IS NONE`.
+    NoneSpec,
+    /// `DEFAULT IS <atom>`.
+    Atom(ValueAtom),
+}
+
+/// Validation stage selector in `VALIDATE-STATUS ... WHEN ERROR ON <stage>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ValidateStageFilter {
+    /// Matches any validation failure (`ALL` or omitted stage).
+    All,
+    /// Matches format failures (`ON FORMAT`).
+    Format,
+    /// Matches content/`88` failures (`ON CONTENT`).
+    Content,
+    /// Matches relation/`INVALID WHEN` failures (`ON RELATION`).
+    Relation,
+}
+
+/// `VALIDATE-STATUS` rule declared on a Data Division entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidateStatusClause {
+    /// Qualified path of the status destination data item.
+    pub target: Vec<SymbolId>,
+    /// Optional explicit error literal atom (`None` writes stage code `1`/`2`/`3` on error and `0` on valid).
+    pub error_value: Option<ValueAtom>,
+    /// Validation stage filter.
+    pub stage: ValidateStageFilter,
+}
+
+/// ISO/IEC 1989:2023 Data Division `VALIDATE` clauses (`DESTINATION`, `DEFAULT`, `PRESENT WHEN`, `INVALID`, `VALIDATE-STATUS`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DataValidationSpec {
+    /// `DESTINATION IS dest-1 ...` target paths updated when the item validates cleanly.
+    pub destinations: Vec<Vec<SymbolId>>,
+    /// Optional `DEFAULT IS {NONE | atom}` clause.
+    pub default_value: Option<ValidateDefaultSpec>,
+    /// Optional `PRESENT WHEN <condition>` presence guard.
+    pub present_when: Option<Box<super::proc_div::Condition>>,
+    /// Optional `INVALID [WHEN] <condition>` relation predicate.
+    pub invalid_when: Option<Box<super::proc_div::Condition>>,
+    /// Optional level-`88` `VALID` / `INVALID` role.
+    pub cond88_role: Option<Validate88Role>,
+    /// `VALIDATE-STATUS` clauses attached to this entry.
+    pub status_clauses: Vec<ValidateStatusClause>,
+}
+
+/// Dynamic/special storage flags (`BASED`, `ANY LENGTH`, `DYNAMIC LENGTH`, `IS TYPEDEF`, `CONSTANT`, `VALIDATE`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StorageLinkageFlags {
     /// `IS EXTERNAL` attribute.
@@ -374,6 +433,8 @@ pub struct StorageLinkageFlags {
     pub type_role: TypeRole,
     /// Optional `IS SPECIAL-NAMES {CRT STATUS | CURSOR}` binding.
     pub special_names_role: Option<super::report_screen::SpecialNamesDataRole>,
+    /// Optional ISO Data Division `VALIDATE` clauses.
+    pub validation: Option<Box<DataValidationSpec>>,
 }
 
 impl Default for StorageLinkageFlags {
@@ -386,6 +447,7 @@ impl Default for StorageLinkageFlags {
             length_mode: LengthVariability::Fixed,
             type_role: TypeRole::DataInstance,
             special_names_role: None,
+            validation: None,
         }
     }
 }

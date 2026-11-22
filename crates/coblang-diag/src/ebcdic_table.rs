@@ -137,14 +137,18 @@ impl EbcdicTranslationTables {
         for (idx, raw_line) in text.lines().enumerate() {
             let line_no = idx + 1;
             let uncommented = raw_line.split('#').next().unwrap_or(raw_line);
-            for tok in uncommented.split_whitespace() {
-                total_tokens += 1;
-                if tok.len() == 2
-                    && let Ok(val) = u8::from_str_radix(tok, 16)
-                {
-                    bytes.push(val);
-                } else {
-                    bad_tokens.push((line_no, String::from(tok)));
+            for word in uncommented.split_whitespace() {
+                let chars: Vec<char> = word.chars().collect();
+                for pair in chars.chunks(2) {
+                    let tok: String = pair.iter().collect();
+                    total_tokens += 1;
+                    if tok.len() == 2
+                        && let Ok(val) = u8::from_str_radix(&tok, 16)
+                    {
+                        bytes.push(val);
+                    } else {
+                        bad_tokens.push((line_no, tok));
+                    }
                 }
             }
         }
@@ -245,7 +249,7 @@ impl EbcdicTranslationTables {
 /// * `idx` - Byte slot index (`0..=255`).
 /// * `val` - Mapped byte value.
 fn set_slot(tbl: &mut [u8; 256], idx: u8, val: u8) {
-    if let Some(slot) = tbl.get_mut(usize::from(idx)) {
+    for slot in tbl.iter_mut().skip(usize::from(idx)).take(1) {
         *slot = val;
     }
 }
@@ -271,18 +275,13 @@ fn slice_to_256(src: &[u8]) -> [u8; 256] {
 /// * `tbl` - Forward 256-byte mapping.
 #[must_use]
 fn invert_byte_table(tbl: &[u8; 256]) -> [u8; 256] {
-    let mut inv = [0_u8; 256];
-    let mut seen = [false; 256];
-    for (src_idx, &dst_byte) in tbl.iter().enumerate() {
-        let slot = usize::from(dst_byte);
-        if let (Some(seen_flag), Some(inv_slot)) = (seen.get_mut(slot), inv.get_mut(slot))
-            && !*seen_flag
-        {
-            *seen_flag = true;
-            *inv_slot = u8::try_from(src_idx).unwrap_or(0);
-        }
-    }
-    inv
+    std::array::from_fn(|target| {
+        let target_u8 = u8::try_from(target).unwrap_or(0);
+        tbl.iter()
+            .position(|&b| b == target_u8)
+            .and_then(|idx| u8::try_from(idx).ok())
+            .unwrap_or(0)
+    })
 }
 
 /// Default `GnuCOBOL` EBCDIC-to-ASCII 256-byte bijective table (`0x40 -> ' '`, `0x6A -> '|'`, `0x5A -> '!'`).

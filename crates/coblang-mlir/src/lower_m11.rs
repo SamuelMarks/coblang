@@ -1778,7 +1778,10 @@ pub(crate) fn lower_m11_call_stmt<'ctx, 'b, 'e: 'b>(
     let (caller_cstr, _) = emit_const_slice(&caller_nul, block, prog_ctx, state, loc)?;
 
     let (argc_v, meta_ptr) = pack_call_arguments(&spec.args, block, prog_ctx, state, loc)?;
-    let preserve_rc = i32::from(matches!(spec.returning, HirCallReturning::Omitted));
+    let preserve_rc = i32::from(!matches!(
+        spec.returning,
+        HirCallReturning::ImplicitReturnCode
+    ));
     let has_on_exc = i32::from(!spec.on_exception.is_empty());
 
     // Static in-module COBOL subprogram fast path (preserves nested `__nested__` resolution).
@@ -1867,11 +1870,11 @@ fn lower_static_in_module_call<'ctx, 'b, 'e: 'b>(
 ) -> Result<()> {
     let (canon_sym, target_orig) = target_pair;
     let (caller_cstr, argc_v, meta_ptr, preserve_rc) = frame_ops;
-    let saved_mod_rc = if matches!(spec.returning, HirCallReturning::Omitted) {
+    let saved_mod_rc = if matches!(spec.returning, HirCallReturning::ImplicitReturnCode) {
+        None
+    } else {
         let get_op = CobolGetReturnCodeOp.build(state.ctx, loc)?;
         Some(append_val(block, get_op, prog_ctx.fallback_val))
-    } else {
-        None
     };
     let mut target_nul = Vec::with_capacity(target_orig.len() + 1);
     target_nul.extend_from_slice(target_orig.as_bytes());
@@ -1907,9 +1910,8 @@ fn lower_static_in_module_call<'ctx, 'b, 'e: 'b>(
     if let Some(prev_rc) = saved_mod_rc {
         let restore_op = CobolSetReturnCodeOp { code: prev_rc }.build(state.ctx, loc)?;
         let _ = block.append_operation(restore_op);
-    } else {
-        store_call_returning(&spec.returning, callee_rc, block, prog_ctx, state, loc)?;
     }
+    store_call_returning(&spec.returning, callee_rc, block, prog_ctx, state, loc)?;
     for st in &spec.not_on_exception {
         lower_stmt(st, block, prog_ctx, state)?;
     }
@@ -2429,11 +2431,15 @@ fn store_call_returning<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<()> {
-    if matches!(returning, HirCallReturning::Omitted) {
-        return Ok(());
+    match returning {
+        HirCallReturning::Omitted => return Ok(()),
+        HirCallReturning::ImplicitReturnCode => {
+            let set_op = CobolSetReturnCodeOp { code: callee_rc }.build(state.ctx, loc)?;
+            let _ = block.append_operation(set_op);
+            return Ok(());
+        }
+        HirCallReturning::Place(_) => {}
     }
-    let set_op = CobolSetReturnCodeOp { code: callee_rc }.build(state.ctx, loc)?;
-    let _ = block.append_operation(set_op);
     let HirCallReturning::Place(dst) = returning else {
         return Ok(());
     };

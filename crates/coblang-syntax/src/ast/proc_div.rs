@@ -706,6 +706,58 @@ pub enum SetAction {
         /// Ordered attribute toggle specifications.
         toggles: Vec<super::report_screen::SetScreenAttrToggleAst>,
     },
+    /// `SET LOCALE [category] TO {DEFAULT | USER-DEFAULT | SYSTEM-DEFAULT | expr}`.
+    SetLocale {
+        /// Optional locale category (`LC_ALL`, `LC_TIME`, `LC_COLLATE`, etc.; `None` = `LC_ALL`).
+        category: Option<SymbolId>,
+        /// Target locale specification.
+        source: LocaleSourceAst,
+    },
+    /// `SET target ... FROM LOCALE [category]`.
+    FromLocale {
+        /// Destination data items receiving the active locale name.
+        targets: Vec<DataRef>,
+        /// Optional locale category (`None` = `LC_ALL`).
+        category: Option<SymbolId>,
+    },
+}
+
+/// Standard default locale selector in `SET LOCALE ... TO {DEFAULT | USER-DEFAULT | SYSTEM-DEFAULT}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LocaleDefaultKind {
+    /// `DEFAULT` (`"C"` / initial default locale).
+    Default,
+    /// `USER-DEFAULT` (process user locale or `"POSIX"`).
+    UserDefault,
+    /// `SYSTEM-DEFAULT` (`"C"` system locale).
+    SystemDefault,
+}
+
+/// Right-hand source in `SET LOCALE ... TO <source>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocaleSourceAst {
+    /// Built-in default selector (`DEFAULT`, `USER-DEFAULT`, `SYSTEM-DEFAULT`).
+    DefaultSpec(LocaleDefaultKind),
+    /// Explicit string literal, `SPECIAL-NAMES` `LOCALE` mnemonic, or identifier expression.
+    Expr(Expr),
+}
+
+/// Naming mode for `EXHIBIT` (`EXHIBIT NAMED` vs `EXHIBIT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExhibitNamedMode {
+    /// Values only (`EXHIBIT a b`).
+    ValuesOnly,
+    /// `NAME = value` format (`EXHIBIT NAMED a b`).
+    Named,
+}
+
+/// Change-tracking mode for `EXHIBIT` (`EXHIBIT CHANGED` vs unconditional `EXHIBIT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExhibitChangedMode {
+    /// Emit on every execution.
+    Always,
+    /// Emit only operands whose value changed since the previous execution of this `EXHIBIT` site.
+    ChangedOnly,
 }
 
 /// Index step direction in `SET idx UP BY / DOWN BY`.
@@ -867,8 +919,10 @@ pub enum InitializeFillerMode {
 pub enum InitializeValueMode {
     /// Category default (`0` / `SPACES`).
     CategoryDefault,
-    /// `ALL TO VALUE` / `<cat> TO VALUE` restores Data Division `VALUE` clauses.
+    /// `ALL TO VALUE` / `TO VALUE` restores Data Division `VALUE` clauses across all categories.
     DefinedValue,
+    /// `<category> [DATA] TO VALUE` restores Data Division `VALUE` clauses only for one category.
+    CategoryDefinedValue(SymbolId),
 }
 
 /// Exhaustive COBOL statement AST covering all 47 ISO/IEC 1989:2023 + dialect verbs.
@@ -1043,10 +1097,16 @@ pub enum Stmt {
         /// Source span.
         span: SourceSpan,
     },
-    /// `EXHIBIT [NAMED] [CHANGED] expr ...`
+    /// `EXHIBIT [NAMED] [CHANGED] expr ... [UPON device]`
     Exhibit {
+        /// `ValuesOnly` vs `Named` (`NAME = value`).
+        named: ExhibitNamedMode,
+        /// `Always` vs `ChangedOnly`.
+        changed: ExhibitChangedMode,
         /// Exhibited expressions.
         operands: Vec<Expr>,
+        /// Optional `UPON` device/mnemonic symbol.
+        upon: Option<SymbolId>,
         /// Source span.
         span: SourceSpan,
     },

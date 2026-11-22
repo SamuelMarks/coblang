@@ -35,16 +35,23 @@ spanning two lines]
 m4_define([MY_CHECK], [AT_CHECK([$1], [$2], [$3])])
 m4_define([INCOMPLETE_DEF])
 OTHER_IGNORED(1, 2)
-AT_SETUP([] )
+AT_SETUP([[[nested]]], stray] )
+AT_DATA([n.cob], [[[nested]]], stray])
+sed -e 's/@USAGE@/DISPLAY/' tmpl.cob > early.cob
 MY_CHECK([$COMPILE_ONLY (unbracketed)], 0, [ok])
 AT_CLEANUP";
     let calls = parse_m4_calls(sample, "sample.at")?;
-    assert_eq!(calls.len(), 3);
-    assert_eq!(calls.get(1).map(|c| c.name.as_str()), Some("AT_CHECK"));
+    assert_eq!(calls.len(), 5);
+    assert_eq!(calls.get(2).map(|c| c.name.as_str()), Some("RAW_SHELL"));
+    assert_eq!(calls.get(3).map(|c| c.name.as_str()), Some("AT_CHECK"));
 
     assert_eq!(
         parse_m4_calls("# comment at eof without newline", "ok.at")?,
         Vec::new()
+    );
+    assert_eq!(
+        parse_m4_calls("sed -e 's/a/b/' in.cob > out.cob", "ok.at")?.len(),
+        1
     );
     for bad_m4 in [
         "AT_SETUP([unclosed bracket",
@@ -101,6 +108,7 @@ fn synthetic_autotest_edge_cases() -> Result<()> {
     }
 
     let rich_path = tmp.join("rich.at");
+    std::fs::write(tmp.join("tmpl.cob"), "       01 X PIC 9 @USAGE@.\u{000a}")?;
     std::fs::write(&rich_path, sample_rich_autotest_script())?;
     let imported = import_autotest_file(&rich_path, "rich", "rich.at", "")?;
     assert_eq!(imported.len(), 2);
@@ -129,6 +137,8 @@ fn synthetic_autotest_edge_cases() -> Result<()> {
 fn sample_rich_autotest_script() -> &'static str {
     r#"
 AT_SETUP([---])
+RAW_SHELL()
+sed -e 's/@USAGE@/DISPLAY/' tmpl.cob > pre_sed.cob
 AT_DATA()
 AT_SKIP_IF()
 AT_XFAIL_IF()
@@ -156,6 +166,14 @@ AT_CHECK([# comment only])
 AT_CHECK([export ONLY_ENV=1])
 AT_CHECK([export ONLY_ENV=2])
 AT_CHECK([ONLY_ENV=3 ./prog], [0], [], [])
+AT_CHECK([sed short])
+AT_CHECK([sed -n s/a/b/ tmpl.cob > bad1.cob])
+AT_CHECK([sed -e s/a/b/ tmpl.cob to bad2.cob])
+AT_CHECK([sed -e x/a/b/ tmpl.cob > bad3.cob])
+AT_CHECK([sed -e s/noslash tmpl.cob > bad4.cob])
+AT_CHECK([sed -e s/a/notrail tmpl.cob > bad5.cob])
+AT_CHECK([sed -e 's/@USAGE@/DISPLAY/' missing.cob > bad6.cob])
+AT_CHECK([sed -e 's/@USAGE@/DISPLAY/' "${TEMPLATE}/tmpl.cob" > ./post_sed.cob])
 AT_CHECK([=empty_key])
 AT_CHECK([BAD-KEY=1])
 AT_CHECK([$CC -Wall -shared -o helper.so helper.c helper.o], [0], [], [])

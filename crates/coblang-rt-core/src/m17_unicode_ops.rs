@@ -261,11 +261,10 @@ fn tally_unicode_chars(
         .collect();
 
     // Pre-pass for TRAILING clauses
-    for (ci, clause) in tallies.iter().enumerate() {
+    for (clause, &(ws, we)) in tallies.iter().zip(&wins) {
         if clause.kind == InspectMatchKind::Trailing {
-            let (ws, we) = wins.get(ci).copied().unwrap_or((0, 0));
             let pat = materialize_operand_chars(&clause.pattern, 1, mode);
-            if !pat.is_empty() && we > ws {
+            if !pat.is_empty() {
                 let mut cur_end = we;
                 while cur_end >= ws + pat.len()
                     && chars.get(cur_end - pat.len()..cur_end) == Some(pat.as_slice())
@@ -282,8 +281,12 @@ fn tally_unicode_chars(
     let mut pos = 0;
     while pos < chars.len() {
         let mut step = 1;
-        for (ci, clause) in tallies.iter().enumerate() {
-            let (ws, we) = wins.get(ci).copied().unwrap_or((0, 0));
+        for (((clause, &(ws, we)), ff), lo) in tallies
+            .iter()
+            .zip(&wins)
+            .zip(&mut fired_first)
+            .zip(&mut leading_open)
+        {
             if pos < ws || pos >= we {
                 continue;
             }
@@ -297,13 +300,8 @@ fn tally_unicode_chars(
                     break;
                 }
                 InspectMatchKind::All | InspectMatchKind::First | InspectMatchKind::Leading => {
-                    if clause.kind == InspectMatchKind::First
-                        && fired_first.get(ci).copied().unwrap_or(false)
-                    {
-                        continue;
-                    }
-                    if clause.kind == InspectMatchKind::Leading
-                        && !leading_open.get(ci).copied().unwrap_or(false)
+                    if (clause.kind == InspectMatchKind::First && *ff)
+                        || (clause.kind == InspectMatchKind::Leading && !*lo)
                     {
                         continue;
                     }
@@ -315,16 +313,12 @@ fn tally_unicode_chars(
                         if let Some(d) = deltas.get_mut(clause.counter_slot) {
                             *d += 1;
                         }
-                        if clause.kind == InspectMatchKind::First
-                            && let Some(ff) = fired_first.get_mut(ci)
-                        {
+                        if clause.kind == InspectMatchKind::First {
                             *ff = true;
                         }
                         step = pat.len();
                         break;
-                    } else if clause.kind == InspectMatchKind::Leading
-                        && let Some(lo) = leading_open.get_mut(ci)
-                    {
+                    } else if clause.kind == InspectMatchKind::Leading {
                         *lo = false;
                     }
                 }
@@ -352,21 +346,22 @@ fn replace_unicode_chars(chars: &mut [char], mode: CharUnitMode, replaces: &[Sta
         .map(|c| c.kind == InspectMatchKind::Leading)
         .collect();
 
-    for (ci, clause) in replaces.iter().enumerate() {
+    for (clause, &(ws, we)) in replaces.iter().zip(&wins) {
         if clause.kind == InspectMatchKind::Trailing {
-            let (ws, we) = wins.get(ci).copied().unwrap_or((0, 0));
             let pat = materialize_operand_chars(&clause.pattern, 1, mode);
             let rep = materialize_operand_chars(&clause.by, pat.len().max(1), mode);
-            if !pat.is_empty() && rep.len() >= pat.len() && we > ws {
+            if !pat.is_empty() && rep.len() >= pat.len() {
                 let mut cur_end = we;
                 while cur_end >= ws + pat.len()
                     && chars.get(cur_end - pat.len()..cur_end) == Some(pat.as_slice())
                 {
-                    if let (Some(dst_s), Some(rep_s)) = (
-                        chars.get_mut(cur_end - pat.len()..cur_end),
-                        rep.get(..pat.len()),
-                    ) {
-                        dst_s.copy_from_slice(rep_s);
+                    for (dst, &src) in chars
+                        .iter_mut()
+                        .skip(cur_end - pat.len())
+                        .take(pat.len())
+                        .zip(&rep)
+                    {
+                        *dst = src;
                     }
                     cur_end -= pat.len();
                 }
@@ -377,8 +372,12 @@ fn replace_unicode_chars(chars: &mut [char], mode: CharUnitMode, replaces: &[Sta
     let mut pos = 0;
     while pos < chars.len() {
         let mut step = 1;
-        for (ci, clause) in replaces.iter().enumerate() {
-            let (ws, we) = wins.get(ci).copied().unwrap_or((0, 0));
+        for (((clause, &(ws, we)), ff), lo) in replaces
+            .iter()
+            .zip(&wins)
+            .zip(&mut fired_first)
+            .zip(&mut leading_open)
+        {
             if pos < ws || pos >= we {
                 continue;
             }
@@ -386,20 +385,15 @@ fn replace_unicode_chars(chars: &mut [char], mode: CharUnitMode, replaces: &[Sta
                 InspectMatchKind::Trailing => {}
                 InspectMatchKind::Characters => {
                     let rep = materialize_operand_chars(&clause.by, 1, mode);
-                    if let (Some(slot), Some(&ch)) = (chars.get_mut(pos), rep.first()) {
+                    for (slot, &ch) in chars.iter_mut().skip(pos).take(1).zip(&rep) {
                         *slot = ch;
                     }
                     step = 1;
                     break;
                 }
                 InspectMatchKind::All | InspectMatchKind::First | InspectMatchKind::Leading => {
-                    if clause.kind == InspectMatchKind::First
-                        && fired_first.get(ci).copied().unwrap_or(false)
-                    {
-                        continue;
-                    }
-                    if clause.kind == InspectMatchKind::Leading
-                        && !leading_open.get(ci).copied().unwrap_or(false)
+                    if (clause.kind == InspectMatchKind::First && *ff)
+                        || (clause.kind == InspectMatchKind::Leading && !*lo)
                     {
                         continue;
                     }
@@ -410,21 +404,15 @@ fn replace_unicode_chars(chars: &mut [char], mode: CharUnitMode, replaces: &[Sta
                         && pos + pat.len() <= we
                         && chars.get(pos..pos + pat.len()) == Some(pat.as_slice())
                     {
-                        if let (Some(dst_s), Some(rep_s)) =
-                            (chars.get_mut(pos..pos + pat.len()), rep.get(..pat.len()))
-                        {
-                            dst_s.copy_from_slice(rep_s);
+                        for (dst, &src) in chars.iter_mut().skip(pos).take(pat.len()).zip(&rep) {
+                            *dst = src;
                         }
-                        if clause.kind == InspectMatchKind::First
-                            && let Some(ff) = fired_first.get_mut(ci)
-                        {
+                        if clause.kind == InspectMatchKind::First {
                             *ff = true;
                         }
                         step = pat.len();
                         break;
-                    } else if clause.kind == InspectMatchKind::Leading
-                        && let Some(lo) = leading_open.get_mut(ci)
-                    {
+                    } else if clause.kind == InspectMatchKind::Leading {
                         *lo = false;
                     }
                 }
@@ -454,13 +442,11 @@ pub fn execute_unicode_inspect_converting(
     let (ws, we) = resolve_char_window(&chars, bounds.0, bounds.1, mode);
     let from_c = materialize_operand_chars(from, 1, mode);
     let to_c = materialize_operand_chars(to, from_c.len().max(1), mode);
-    if let Some(win) = chars.get_mut(ws..we) {
-        for ch in win {
-            if let Some(idx) = from_c.iter().position(|&fc| fc == *ch)
-                && let Some(&mapped) = to_c.get(idx)
-            {
-                *ch = mapped;
-            }
+    for ch in chars.iter_mut().skip(ws).take(we.saturating_sub(ws)) {
+        if let Some(idx) = from_c.iter().position(|&fc| fc == *ch)
+            && let Some(&mapped) = to_c.get(idx)
+        {
+            *ch = mapped;
         }
     }
     write_back_unicode_chars(target, &chars, mode);
@@ -539,7 +525,7 @@ pub fn execute_unicode_string(
                 break 'outer;
             }
             let idx = usize::try_from(*ptr_one_based - 1).unwrap_or(0);
-            if let Some(slot) = dst_chars.get_mut(idx) {
+            for slot in dst_chars.iter_mut().skip(idx).take(1) {
                 *slot = ch;
             }
             *ptr_one_based += 1;

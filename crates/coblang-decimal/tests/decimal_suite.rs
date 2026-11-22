@@ -933,7 +933,7 @@ fn packed_bcd_invalid_and_sign_policy_edges(sc0: ScaleFactor) -> Result<()> {
         scale: sc0,
         kind: PackedKind::Comp6Unsigned,
     };
-    assert!(!is_valid_packed_bcd(
+    assert!(is_valid_packed_bcd(
         &[0x12, 0x34],
         c6_odd,
         PackedSignPolicy::Gnu

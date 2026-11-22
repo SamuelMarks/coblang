@@ -1699,6 +1699,8 @@ pub unsafe fn try_dispatch_builtin_with_meta(
             "C$COPY" | "C_COPY" => Some(C_COPY(a0 as *const u8, a1 as *const u8, a2 as *const u8)),
             "C$FILEINFO" | "C_FILEINFO" => Some(C_FILEINFO(a0 as *const u8, a1 as *mut u8)),
             "C$SLEEP" | "C_SLEEP" => Some(C_SLEEP(a0 as *const u8)),
+            "CBL_ALLOC_MEM" => Some(CBL_ALLOC_MEM(a0 as *mut *mut u8, a1, a2)),
+            "CBL_FREE_MEM" => Some(CBL_FREE_MEM(a0 as *mut u8)),
             "CBL_GC_WINDOW" => Some(crate::screen_abi::CBL_GC_WINDOW(
                 a0 as *const u8,
                 a1 as *mut u8,
@@ -1709,6 +1711,45 @@ pub unsafe fn try_dispatch_builtin_with_meta(
                 Some(crate::screen_abi::CBL_GC_SET_SCR_SIZE(r, c))
             }
             "CBL_GET_CSR_POS" => Some(crate::screen_abi::CBL_GET_CSR_POS(a0 as *mut u8)),
+            other => dispatch_posix_or_extfh_builtin(other, a0, a1, sz0, sizes),
+        }
+    };
+    if push_hint_frame {
+        with_c_abi_state(|st| {
+            let _ = st.module_stack.pop();
+        });
+    }
+    out
+}
+
+/// Dispatches `POSIX-*`, `POSIX_*`, `STRERROR`, and `EXTFH` built-in subroutines.
+///
+/// # Arguments
+///
+/// * `upper` - Uppercased subroutine name.
+/// * `a0` - First raw pointer/argument word.
+/// * `a1` - Second raw pointer/argument word.
+/// * `sz0` - Declared byte size of argument `0`.
+/// * `sizes` - Full slice of declared parameter byte sizes.
+///
+/// # Safety
+///
+/// Caller guarantees `a0`, `a1`, and `sizes` describe valid memory ranges matching the subroutine's ABI.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Audited POSIX and EXTFH pointer writes bounded by caller-provided parameter sizes."
+)]
+unsafe fn dispatch_posix_or_extfh_builtin(
+    upper: &str,
+    a0: usize,
+    a1: usize,
+    sz0: usize,
+    sizes: &[usize],
+) -> Option<i32> {
+    // SAFETY: Caller guarantees argument pointers match `sz0` and `sizes[1]` bounds.
+    unsafe {
+        match upper {
             "POSIX-ERRNO" => {
                 let code = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
                 let sz1 = sizes.get(1).copied().unwrap_or(0);
@@ -1726,16 +1767,102 @@ pub unsafe fn try_dispatch_builtin_with_meta(
                 Some(code)
             }
             "POSIX_ERRNO" => Some(std::io::Error::last_os_error().raw_os_error().unwrap_or(0)),
+            "POSIX_CLOCK_GETTIME" => {
+                let sz1 = sizes.get(1).copied().unwrap_or(0);
+                if a1 != 0 && sz1 >= 16 {
+                    let dur = UNIX_EPOCH.elapsed().unwrap_or(Duration::ZERO);
+                    let secs = dur.as_secs().to_ne_bytes();
+                    let nsecs = u64::from(dur.subsec_nanos()).to_ne_bytes();
+                    core::ptr::copy_nonoverlapping(secs.as_ptr(), a1 as *mut u8, 8);
+                    core::ptr::copy_nonoverlapping(nsecs.as_ptr(), (a1 as *mut u8).add(8), 8);
+                }
+                Some(0)
+            }
             "STRERROR" => Some(0),
+            "EXTFH" => {
+                let sz1 = sizes.get(1).copied().unwrap_or(2);
+                if a0 != 0 && a1 != 0 && sz0 >= 2 && sz1 >= 2 {
+                    let op = core::slice::from_raw_parts(a0 as *const u8, 2);
+                    let st_bytes: &[u8; 2] = if op == [0xFA, 0xF5] { b"10" } else { b"00" };
+                    core::ptr::copy_nonoverlapping(st_bytes.as_ptr(), a1 as *mut u8, 2);
+                }
+                Some(0)
+            }
             _ => None,
         }
-    };
-    if push_hint_frame {
-        with_c_abi_state(|st| {
-            let _ = st.module_stack.pop();
-        });
     }
-    out
+}
+
+/// Allocates `mem_size` zero-initialized heap bytes and stores the resulting address into `*mem_ptr` (`CBL_ALLOC_MEM`).
+///
+/// # Arguments
+///
+/// * `mem_ptr` - Non-null out-pointer receiving the allocated `USAGE POINTER` address.
+/// * `mem_size` - Requested allocation byte size (`BY VALUE`).
+/// * `flags` - Allocation bit-flags (`BY VALUE`, reserved/compatible).
+///
+/// # Safety
+///
+/// When non-null, `mem_ptr` must reference writable storage of at least `size_of::<*mut u8>()` bytes.
+#[unsafe(no_mangle)]
+#[expect(
+    unsafe_code,
+    reason = "Exported clean-room `CBL_ALLOC_MEM` C-ABI symbol."
+)]
+pub unsafe extern "C" fn CBL_ALLOC_MEM(
+    mem_ptr: *mut *mut u8,
+    mem_size: usize,
+    flags: usize,
+) -> i32 {
+    let _ = flags;
+    if mem_ptr.is_null() {
+        return -1;
+    }
+    let req = i64::try_from(mem_size.max(1)).unwrap_or(i64::MAX);
+    let allocated = crate::m11_abi::coblang_rt_alloc(req, 0);
+    if allocated.is_null() {
+        return 1;
+    }
+    // SAFETY: Caller guarantees non-null `mem_ptr` points to an 8-byte pointer slot.
+    unsafe {
+        mem_ptr.write_unaligned(allocated);
+    }
+    0
+}
+
+/// Releases a heap block previously allocated via [`CBL_ALLOC_MEM`] or `ALLOCATE` (`CBL_FREE_MEM`).
+///
+/// Accepts both `BY VALUE` pointer addresses (`cblproto.cpy`) and `BY REFERENCE` pointer-slot addresses.
+///
+/// # Arguments
+///
+/// * `mem_ptr` - Allocated heap address (`BY VALUE`) or pointer-slot address (`BY REFERENCE`).
+///
+/// # Safety
+///
+/// If `mem_ptr` is not itself a tracked heap block and is non-null, it must reference a readable `*mut u8` slot when invoked `BY REFERENCE`.
+#[unsafe(no_mangle)]
+#[expect(
+    unsafe_code,
+    reason = "Exported clean-room `CBL_FREE_MEM` C-ABI symbol."
+)]
+pub unsafe extern "C" fn CBL_FREE_MEM(mem_ptr: *mut u8) -> i32 {
+    if mem_ptr.is_null() {
+        return -1;
+    }
+    // SAFETY: `coblang_rt_free` validates `mem_ptr` against the heap allocation registry before freeing.
+    if unsafe { crate::m11_abi::coblang_rt_free(mem_ptr) } == 0 {
+        return 0;
+    }
+    if active_param_len(0) >= size_of::<*mut u8>() {
+        // SAFETY: Parameter size metadata confirmed an 8-byte `USAGE POINTER` slot passed `BY REFERENCE`.
+        let inner = unsafe { mem_ptr.cast::<*mut u8>().read_unaligned() };
+        // SAFETY: `coblang_rt_free` validates `inner` against the heap allocation registry before freeing.
+        if !inner.is_null() && unsafe { crate::m11_abi::coblang_rt_free(inner) } == 0 {
+            return 0;
+        }
+    }
+    -1
 }
 
 /// Dispatches built-in `SYSTEM`, `CBL_*`, and `C$*` subroutines when invoked via [`crate::cob_call`]
