@@ -8,7 +8,8 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
-use coblang_rt_core::accept_env::CobolDateTime;
+use coblang_rt_core::accept_env::{CobolDateTime, EnvDisplayTarget};
+use coblang_rt_core::fileio_wire::WireAssignKind;
 use coblang_rt_core::with_global_runtime;
 
 use crate::cob_lifecycle_abi::{OpenByteStreamFile, with_c_abi_state};
@@ -89,6 +90,12 @@ pub unsafe extern "C" fn SYSTEM(cmd: *const u8) -> i32 {
     };
     let mut child = Command::new("sh");
     child.arg("-c").arg(&command_str);
+    if let Ok(raw_path) = std::env::var("PATH")
+        && raw_path.contains("$PATH")
+    {
+        let sanitized = raw_path.replace("$PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+        child.env("PATH", sanitized);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -1515,13 +1522,7 @@ unsafe fn write_narg_sized(out_ptr: *mut u8, width: usize, big_endian: bool) -> 
     if out_ptr.is_null() {
         return -1;
     }
-    let count = with_c_abi_state(|st| {
-        if let Some(top) = st.module_stack.last() {
-            i32::try_from(top.param_ptrs.len()).unwrap_or(0)
-        } else {
-            with_global_runtime(|rt| i32::try_from(rt.args().len().saturating_sub(1)).unwrap_or(0))
-        }
-    });
+    let count = crate::cob_lifecycle_abi::coblang_rt_current_narg().max(0);
     match width {
         1 => {
             let [b0, ..] = count.to_le_bytes();
@@ -1618,6 +1619,146 @@ unsafe fn read_param_idx_sized(ptr: *const u8, width: usize, big_endian: bool) -
     unsafe { C_PARAMSIZE(&raw const idx_val) }
 }
 
+/// Resolves an integer value parameter at `idx` from [`coblang_rt_call_invoke`] metadata.
+///
+/// # Arguments
+///
+/// * `c_words` - Raw C/value words (`BY VALUE` scalars or `BY REFERENCE` pointers).
+/// * `frame_ptrs` - Addressable parameter buffer pointers.
+/// * `sizes` - Declared parameter byte sizes.
+/// * `be_flags` - Per-parameter big-endian binary flags.
+/// * `constants` - Passing-mode tags (`2` = `BY VALUE`).
+/// * `idx` - Zero-based parameter index.
+///
+/// # Safety
+///
+/// When `constants[idx] != 2`, `sizes[idx] > 0`, and `frame_ptrs[idx] != 0`, `frame_ptrs[idx]`
+/// must reference `sizes[idx]` readable bytes.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Reads validated COBOL `BY REFERENCE` scalar buffer."
+)]
+unsafe fn resolve_invoke_scalar_arg(
+    c_words: &[usize],
+    frame_ptrs: &[usize],
+    sizes: &[usize],
+    be_flags: &[u8],
+    constants: &[u8],
+    idx: usize,
+) -> usize {
+    let ck = constants.get(idx).copied().unwrap_or(0);
+    let sz = sizes.get(idx).copied().unwrap_or(0);
+    let raw_c = c_words.get(idx).copied().unwrap_or(0);
+    if ck == 2 || sz == 0 {
+        return raw_c;
+    }
+    let ptr = frame_ptrs.get(idx).copied().unwrap_or(0);
+    if ptr == 0 {
+        return 0;
+    }
+    let be = be_flags.get(idx).copied().unwrap_or(0) != 0;
+    // SAFETY: Validated non-null COBOL parameter buffer of `sz` bytes.
+    let v = unsafe { read_signed_int_sized(ptr as *const u8, sz, be) };
+    usize::try_from(v.max(0)).unwrap_or(0)
+}
+
+/// Dispatches built-ins from [`crate::cob_lifecycle_abi::coblang_rt_call_invoke`] with full passing-mode metadata.
+///
+/// # Arguments
+///
+/// * `name` - Target subroutine name.
+/// * `c_words` - Raw C/value words (`BY VALUE` scalars or `BY REFERENCE` pointers).
+/// * `frame_ptrs` - Addressable parameter buffer pointers.
+/// * `sizes` - Declared parameter byte sizes.
+/// * `be_flags` - Per-parameter big-endian binary flags.
+/// * `constants` - Per-parameter passing-mode tags (`2` = `BY VALUE`).
+///
+/// # Safety
+///
+/// Caller guarantees `c_words`, `frame_ptrs`, and `sizes` describe valid parameter storage.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Forwards normalized value/pointer words to `try_dispatch_builtin_with_meta`."
+)]
+pub(crate) unsafe fn dispatch_builtin_from_call_invoke(
+    name: &str,
+    c_words: &[usize],
+    frame_ptrs: &[usize],
+    sizes: &[usize],
+    be_flags: &[u8],
+    constants: &[u8],
+) -> Option<i32> {
+    let upper = name.trim().to_ascii_uppercase();
+    if upper == "CBL_GET_PROGRAM_INFO" {
+        // SAFETY: Forwarded from `coblang_rt_call_invoke` caller preconditions.
+        let fn_val = unsafe {
+            resolve_invoke_scalar_arg(c_words, frame_ptrs, sizes, be_flags, constants, 0)
+        };
+        let func_u32 = u32::try_from(fn_val).unwrap_or(255);
+        let a1 = frame_ptrs.get(1).copied().unwrap_or(0);
+        let a2 = frame_ptrs.get(2).copied().unwrap_or(0);
+        let a3 = frame_ptrs.get(3).copied().unwrap_or(0);
+        // SAFETY: Validated `CBL_GET_PROGRAM_INFO` parameter pointers.
+        return Some(unsafe {
+            crate::cob_lifecycle_abi::CBL_GET_PROGRAM_INFO(
+                func_u32,
+                a1 as *mut u8,
+                a2 as *mut u8,
+                a3 as *mut u32,
+            )
+        });
+    }
+    let mut norm_args = frame_ptrs.to_vec();
+    match upper.as_str() {
+        "C$CALLEDBY" | "C_CALLEDBY" | "C$TOUPPER" | "C_TOUPPER" | "CBL_TOUPPER" | "C$TOLOWER"
+        | "C_TOLOWER" | "CBL_TOLOWER" | "CBL_NOT" => {
+            if let Some(slot) = norm_args.get_mut(1) {
+                // SAFETY: Forwarded from `coblang_rt_call_invoke` caller preconditions.
+                *slot = unsafe {
+                    resolve_invoke_scalar_arg(c_words, frame_ptrs, sizes, be_flags, constants, 1)
+                };
+            }
+        }
+        "CBL_AND" | "CBL_OR" | "CBL_NOR" | "CBL_XOR" | "CBL_EQ" | "CBL_IMP" | "CBL_NIMP" => {
+            if let Some(slot) = norm_args.get_mut(2) {
+                // SAFETY: Forwarded from `coblang_rt_call_invoke` caller preconditions.
+                *slot = unsafe {
+                    resolve_invoke_scalar_arg(c_words, frame_ptrs, sizes, be_flags, constants, 2)
+                };
+            }
+        }
+        "CBL_ALLOC_MEM" => {
+            for idx in [1_usize, 2_usize] {
+                if let Some(slot) = norm_args.get_mut(idx) {
+                    // SAFETY: Forwarded from `coblang_rt_call_invoke` caller preconditions.
+                    *slot = unsafe {
+                        resolve_invoke_scalar_arg(
+                            c_words, frame_ptrs, sizes, be_flags, constants, idx,
+                        )
+                    };
+                }
+            }
+        }
+        "CBL_GC_SET_SCR_SIZE" => {
+            for idx in [0_usize, 1_usize] {
+                if let Some(slot) = norm_args.get_mut(idx) {
+                    // SAFETY: Forwarded from `coblang_rt_call_invoke` caller preconditions.
+                    *slot = unsafe {
+                        resolve_invoke_scalar_arg(
+                            c_words, frame_ptrs, sizes, be_flags, constants, idx,
+                        )
+                    };
+                }
+            }
+        }
+        _ => {}
+    }
+    // SAFETY: Normalized value/pointer words match `try_dispatch_builtin_with_meta` preconditions.
+    unsafe { try_dispatch_builtin_with_meta(name, &norm_args, sizes, be_flags) }
+}
+
 /// Dispatches built-in `SYSTEM`, `CBL_*`, and `C$*` subroutines with per-argument byte sizes and endian flags.
 ///
 /// # Arguments
@@ -1663,7 +1804,25 @@ pub unsafe fn try_dispatch_builtin_with_meta(
             // SAFETY: Caller guarantees `a0` points to `eff_len` writable bytes when non-null.
             return Some(unsafe { C_CALLEDBY(a0 as *mut u8, eff_len) });
         }
+        "CBL_GET_PROGRAM_INFO" => {
+            let func_u32 = u32::try_from(a0).unwrap_or(255);
+            let a3 = args.get(3).copied().unwrap_or(0);
+            // SAFETY: Caller guarantees `a1`, `a2`, `a3` follow `CBL_GET_PROGRAM_INFO` parameter contract.
+            return Some(unsafe {
+                crate::cob_lifecycle_abi::CBL_GET_PROGRAM_INFO(
+                    func_u32,
+                    a1 as *mut u8,
+                    a2 as *mut u8,
+                    a3 as *mut u32,
+                )
+            });
+        }
         _ => {}
+    }
+
+    if is_x91_target_name(name) {
+        // SAFETY: Caller guarantees `args` and `sizes` describe the 3 `X"91"` parameter buffers.
+        return Some(unsafe { dispatch_x91_builtin(args, sizes) });
     }
 
     let push_hint_frame = !sizes.is_empty();
@@ -1701,6 +1860,72 @@ pub unsafe fn try_dispatch_builtin_with_meta(
             "C$SLEEP" | "C_SLEEP" => Some(C_SLEEP(a0 as *const u8)),
             "CBL_ALLOC_MEM" => Some(CBL_ALLOC_MEM(a0 as *mut *mut u8, a1, a2)),
             "CBL_FREE_MEM" => Some(CBL_FREE_MEM(a0 as *mut u8)),
+            other => dispatch_extended_builtin_with_meta(other, args, sizes, be_flags),
+        }
+    };
+    if push_hint_frame {
+        with_c_abi_state(|st| {
+            let _ = st.module_stack.pop();
+        });
+    }
+    out
+}
+
+/// Dispatches `CBL_GC_*`, `CBL_EXIT_PROC`, `CBL_ERROR_PROC`, screen, POSIX, and EXTFH built-ins.
+///
+/// # Arguments
+///
+/// * `upper` - Uppercased subroutine name.
+/// * `args` - Raw argument words.
+/// * `sizes` - Declared parameter byte sizes.
+/// * `be_flags` - Per-parameter big-endian binary flags.
+///
+/// # Safety
+///
+/// Caller guarantees `args` and `sizes` describe valid memory ranges matching the subroutine's ABI.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Audited delegation to `CBL_GC_*`, `CBL_*_PROC`, screen, POSIX, and EXTFH built-ins."
+)]
+unsafe fn dispatch_extended_builtin_with_meta(
+    upper: &str,
+    args: &[usize],
+    sizes: &[usize],
+    be_flags: &[u8],
+) -> Option<i32> {
+    let a0 = args.first().copied().unwrap_or(0);
+    let a1 = args.get(1).copied().unwrap_or(0);
+    let sz0 = sizes.first().copied().unwrap_or(0);
+    let sz1 = sizes.get(1).copied().unwrap_or(0);
+    let be0 = be_flags.first().copied().unwrap_or(0) != 0;
+    // SAFETY: Forwarded from `try_dispatch_builtin_with_meta` caller preconditions.
+    unsafe {
+        match upper {
+            "CBL_GC_FORK" => Some(CBL_GC_FORK()),
+            "CBL_GC_WAITPID" => Some(waitpid_sized(a0 as *const u8, sz0, be0)),
+            "CBL_GC_HOSTED" | "CBL_OC_HOSTED" => Some(hosted_with_sizes(
+                a0 as *mut u8,
+                sz0,
+                be0,
+                a1 as *const u8,
+                sz1,
+            )),
+            "CBL_GC_GETOPT" => Some(getopt_with_meta(args, sizes, be_flags)),
+            "CBL_EXIT_PROC" => Some(exit_proc_with_sizes(
+                a0 as *const u8,
+                sz0,
+                be0,
+                a1 as *mut u8,
+                sz1,
+            )),
+            "CBL_ERROR_PROC" => Some(error_proc_with_sizes(
+                a0 as *const u8,
+                sz0,
+                be0,
+                a1 as *const u8,
+                sz1,
+            )),
             "CBL_GC_WINDOW" => Some(crate::screen_abi::CBL_GC_WINDOW(
                 a0 as *const u8,
                 a1 as *mut u8,
@@ -1713,13 +1938,7 @@ pub unsafe fn try_dispatch_builtin_with_meta(
             "CBL_GET_CSR_POS" => Some(crate::screen_abi::CBL_GET_CSR_POS(a0 as *mut u8)),
             other => dispatch_posix_or_extfh_builtin(other, a0, a1, sz0, sizes),
         }
-    };
-    if push_hint_frame {
-        with_c_abi_state(|st| {
-            let _ = st.module_stack.pop();
-        });
     }
-    out
 }
 
 /// Dispatches `POSIX-*`, `POSIX_*`, `STRERROR`, and `EXTFH` built-in subroutines.
@@ -1880,4 +2099,1739 @@ pub unsafe extern "C" fn CBL_FREE_MEM(mem_ptr: *mut u8) -> i32 {
 pub fn try_dispatch_builtin_c_abi(name: &str, args: &[usize]) -> Option<i32> {
     // SAFETY: `cob_call` caller guarantees argument words match the target built-in subroutine's C-ABI contract.
     unsafe { try_dispatch_builtin_with_meta(name, args, &[], &[]) }
+}
+
+/// Flushes streams and forks the current POSIX process (`CBL_GC_FORK`).
+#[unsafe(no_mangle)]
+#[expect(
+    unsafe_code,
+    reason = "Exported clean-room `CBL_GC_FORK` C-ABI symbol."
+)]
+pub extern "C" fn CBL_GC_FORK() -> i32 {
+    crate::cob_gcobol_posix_abi::posix_fork_flushed()
+}
+
+/// Waits for child `PID` (`4`-byte native `i32` when invoked directly from C) and returns its exit/signal status (`CBL_GC_WAITPID`).
+///
+/// # Arguments
+///
+/// * `pid_ptr` - Pointer to `4`-byte child PID.
+///
+/// # Safety
+///
+/// Non-null `pid_ptr` must reference `4` readable bytes.
+#[unsafe(no_mangle)]
+#[expect(
+    unsafe_code,
+    reason = "Exported clean-room `CBL_GC_WAITPID` C-ABI symbol."
+)]
+pub unsafe extern "C" fn CBL_GC_WAITPID(pid_ptr: *const u8) -> i32 {
+    // SAFETY: Forwarded from caller preconditions.
+    unsafe { waitpid_sized(pid_ptr, 4, false) }
+}
+
+/// Width- and endianness-aware `CBL_GC_WAITPID` implementation.
+///
+/// # Arguments
+///
+/// * `pid_ptr` - Pointer to integer PID field (or raw PID word when `width == 0` and small).
+/// * `width` - Byte width of `pid_ptr` (`0` defaults to `4`).
+/// * `big_endian` - Whether `pid_ptr` is big-endian `USAGE BINARY`.
+///
+/// # Safety
+///
+/// When `pid_ptr` is non-null, it must reference `width.max(4)` readable bytes (or `width` bytes when `width > 0`).
+#[expect(unsafe_code, reason = "Audited width-aware `CBL_GC_WAITPID` read.")]
+unsafe fn waitpid_sized(pid_ptr: *const u8, width: usize, big_endian: bool) -> i32 {
+    if pid_ptr.is_null() {
+        return -1;
+    }
+    // SAFETY: Validated non-null `pid_ptr`.
+    let pid =
+        unsafe { read_signed_int_sized(pid_ptr, if width == 0 { 4 } else { width }, big_endian) };
+    if pid <= 0 {
+        return -1;
+    }
+    crate::cob_gcobol_posix_abi::posix_waitpid_status(pid)
+}
+
+/// Reads a signed integer from `(ptr, width, big_endian)` supporting `1`/`2`/`4`/`8`-byte binary or ASCII digits.
+///
+/// # Arguments
+///
+/// * `ptr` - Non-null source field bytes.
+/// * `width` - Byte width (`1`, `2`, `4`, `8`, or ASCII display length).
+/// * `big_endian` - Whether multi-byte binary integer is big-endian.
+///
+/// # Safety
+///
+/// `ptr` must reference at least `width.max(1)` readable bytes.
+#[expect(unsafe_code, reason = "Audited width-aware integer read helper.")]
+unsafe fn read_signed_int_sized(ptr: *const u8, width: usize, big_endian: bool) -> i32 {
+    if ptr.is_null() {
+        return 0;
+    }
+    match width {
+        1 => {
+            // SAFETY: `1` readable byte at `ptr`.
+            let b = unsafe { *ptr };
+            if b.is_ascii_digit() {
+                i32::from(b - b'0')
+            } else {
+                i32::from(b.cast_signed())
+            }
+        }
+        2 => {
+            let mut arr = [0_u8; 2];
+            // SAFETY: `2` readable bytes at `ptr`.
+            unsafe { core::ptr::copy_nonoverlapping(ptr, arr.as_mut_ptr(), 2) };
+            i32::from(if big_endian {
+                i16::from_be_bytes(arr)
+            } else {
+                i16::from_ne_bytes(arr)
+            })
+        }
+        4 => {
+            let mut arr = [0_u8; 4];
+            // SAFETY: `4` readable bytes at `ptr`.
+            unsafe { core::ptr::copy_nonoverlapping(ptr, arr.as_mut_ptr(), 4) };
+            if big_endian {
+                i32::from_be_bytes(arr)
+            } else {
+                i32::from_ne_bytes(arr)
+            }
+        }
+        8 => {
+            let mut arr = [0_u8; 8];
+            // SAFETY: `8` readable bytes at `ptr`.
+            unsafe { core::ptr::copy_nonoverlapping(ptr, arr.as_mut_ptr(), 8) };
+            let v = if big_endian {
+                i64::from_be_bytes(arr)
+            } else {
+                i64::from_ne_bytes(arr)
+            };
+            i32::try_from(v).unwrap_or(0)
+        }
+        other if other > 0 => {
+            // SAFETY: `other` readable bytes at `ptr`.
+            let bytes = unsafe { core::slice::from_raw_parts(ptr, other) };
+            String::from_utf8_lossy(bytes)
+                .trim()
+                .parse::<i32>()
+                .unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+/// Writes `val` into `(out_ptr, width, big_endian)` supporting `1`/`2`/`4`/`8`-byte binary or ASCII display fields.
+///
+/// # Arguments
+///
+/// * `out_ptr` - Non-null destination bytes.
+/// * `width` - Destination byte width.
+/// * `big_endian` - Whether binary output is big-endian.
+/// * `val` - Signed 64-bit value to write.
+///
+/// # Safety
+///
+/// `out_ptr` must reference `width.max(4)` writable bytes when `width == 0`, or `width` writable bytes otherwise.
+#[expect(unsafe_code, reason = "Audited width-aware integer write helper.")]
+unsafe fn write_signed_int_sized(out_ptr: *mut u8, width: usize, big_endian: bool, val: i64) {
+    if out_ptr.is_null() {
+        return;
+    }
+    match width {
+        1 => {
+            let [b0, ..] = val.to_le_bytes();
+            // SAFETY: `1` writable byte at `out_ptr`.
+            unsafe { *out_ptr = b0 };
+        }
+        2 => {
+            let v = i16::try_from(val).unwrap_or(0);
+            let b = if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_ne_bytes()
+            };
+            // SAFETY: `2` writable bytes at `out_ptr`.
+            unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out_ptr, 2) };
+        }
+        0 | 4 => {
+            let v = i32::try_from(val).unwrap_or(0);
+            let b = if big_endian {
+                v.to_be_bytes()
+            } else {
+                v.to_ne_bytes()
+            };
+            // SAFETY: `4` writable bytes at `out_ptr`.
+            unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out_ptr, 4) };
+        }
+        8 => {
+            let b = if big_endian {
+                val.to_be_bytes()
+            } else {
+                val.to_ne_bytes()
+            };
+            // SAFETY: `8` writable bytes at `out_ptr`.
+            unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), out_ptr, 8) };
+        }
+        other => {
+            let formatted = format!("{val:0>other$}");
+            let fb = formatted.as_bytes();
+            let start = fb.len().saturating_sub(other);
+            // SAFETY: `other` writable bytes at `out_ptr`.
+            let dst = unsafe { core::slice::from_raw_parts_mut(out_ptr, other) };
+            dst.copy_from_slice(fb.get(start..).unwrap_or(&[]));
+        }
+    }
+}
+
+/// Queries C runtime hosted variables (`stdin`, `stdout`, `stderr`, `argc`, `argv`, `cell`, `errno`,
+/// `tzname`, `timezone`, `daylight`) into `out_ptr` (`CBL_GC_HOSTED`).
+///
+/// # Arguments
+///
+/// * `out_ptr` - Destination pointer/integer variable.
+/// * `name` - NUL-terminated variable name when invoked from C.
+///
+/// # Safety
+///
+/// Non-null `out_ptr` must reference writable storage matching the requested hosted variable; non-null `name` must be readable.
+#[unsafe(no_mangle)]
+#[expect(
+    unsafe_code,
+    reason = "Exported clean-room `CBL_GC_HOSTED` C-ABI symbol."
+)]
+pub unsafe extern "C" fn CBL_GC_HOSTED(out_ptr: *mut c_char, name: *const c_char) -> i32 {
+    // SAFETY: Forwarded from caller preconditions.
+    unsafe { hosted_with_sizes(out_ptr.cast::<u8>(), 0, false, name.cast::<u8>(), 0) }
+}
+
+/// Alias for [`CBL_GC_HOSTED`] (`CBL_OC_HOSTED`).
+///
+/// # Arguments
+///
+/// * `out_ptr` - Destination pointer/integer variable.
+/// * `name` - NUL-terminated variable name when invoked from C.
+///
+/// # Safety
+///
+/// Same preconditions as [`CBL_GC_HOSTED`].
+#[unsafe(no_mangle)]
+#[expect(
+    unsafe_code,
+    reason = "Exported clean-room `CBL_OC_HOSTED` C-ABI symbol."
+)]
+pub unsafe extern "C" fn CBL_OC_HOSTED(out_ptr: *mut c_char, name: *const c_char) -> i32 {
+    // SAFETY: Forwarded from caller preconditions.
+    unsafe { hosted_with_sizes(out_ptr.cast::<u8>(), 0, false, name.cast::<u8>(), 0) }
+}
+
+/// Materializes or returns the C `char **` `argv` table address for `CBL_GC_HOSTED` `"argv"`.
+#[must_use]
+fn materialize_hosted_argv_addr() -> usize {
+    with_c_abi_state(|st| {
+        if st.is_c_host_active() && st.c_host_argv != 0 {
+            return st.c_host_argv;
+        }
+        if st.pinned_argv_ptrs.is_empty() {
+            let cli_args = with_global_runtime(|rt| rt.args().to_vec());
+            for arg in cli_args {
+                let cs = std::ffi::CString::new(arg).unwrap_or_default();
+                let p = cs.as_ptr() as usize;
+                st.pinned_c_strings.push(cs);
+                st.pinned_argv_ptrs.push(p);
+            }
+            st.pinned_argv_ptrs.push(0);
+        }
+        st.pinned_argv_ptrs.as_ptr() as usize
+    })
+}
+
+/// Size-aware implementation of [`CBL_GC_HOSTED`] / [`CBL_OC_HOSTED`].
+///
+/// # Arguments
+///
+/// * `out_ptr` - Destination storage pointer.
+/// * `out_sz` - Declared byte length of `out_ptr` (`0` when invoked from C).
+/// * `out_be` - Whether `out_ptr` is big-endian `USAGE BINARY`.
+/// * `name_ptr` - Variable selector string pointer.
+/// * `name_sz` - Declared byte length of `name_ptr` (`0` for NUL-terminated C string).
+///
+/// # Safety
+///
+/// Non-null `out_ptr` and `name_ptr` must reference valid storage of their declared sizes.
+#[expect(unsafe_code, reason = "Audited `CBL_GC_HOSTED` pointer/scalar writer.")]
+unsafe fn hosted_with_sizes(
+    out_ptr: *mut u8,
+    out_sz: usize,
+    out_be: bool,
+    name_ptr: *const u8,
+    name_sz: usize,
+) -> i32 {
+    if out_ptr.is_null() || name_ptr.is_null() {
+        return 1;
+    }
+    // SAFETY: Validated via `extract_trimmed_text`.
+    let Some(key) = (unsafe { extract_trimmed_text(name_ptr, name_sz) }) else {
+        return 1;
+    };
+    let write_ptr_slot = |addr: usize| {
+        let bytes = addr.to_ne_bytes();
+        let n = if out_sz == 0 {
+            size_of::<usize>()
+        } else {
+            out_sz.min(size_of::<usize>())
+        };
+        // SAFETY: Validated non-null `out_ptr` of pointer width.
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ptr, n);
+        }
+    };
+    match key.trim() {
+        "stdin" => {
+            write_ptr_slot(crate::cob_gcobol_posix_abi::hosted_stdio_ptr(
+                crate::cob_gcobol_posix_abi::HostedStdioKind::Stdin,
+            ) as usize);
+            0
+        }
+        "stdout" => {
+            write_ptr_slot(crate::cob_gcobol_posix_abi::hosted_stdio_ptr(
+                crate::cob_gcobol_posix_abi::HostedStdioKind::Stdout,
+            ) as usize);
+            0
+        }
+        "stderr" => {
+            write_ptr_slot(crate::cob_gcobol_posix_abi::hosted_stdio_ptr(
+                crate::cob_gcobol_posix_abi::HostedStdioKind::Stderr,
+            ) as usize);
+            0
+        }
+        "errno" => {
+            write_ptr_slot(crate::cob_gcobol_posix_abi::hosted_errno_ptr() as usize);
+            0
+        }
+        "argc" => {
+            let argc_val = with_c_abi_state(|st| {
+                if st.is_c_host_active() {
+                    i64::from(st.c_host_argc)
+                } else {
+                    with_global_runtime(|rt| i64::try_from(rt.args().len()).unwrap_or(0))
+                }
+            });
+            // SAFETY: Validated non-null `out_ptr`.
+            unsafe { write_signed_int_sized(out_ptr, out_sz, out_be, argc_val) };
+            0
+        }
+        "argv" => {
+            write_ptr_slot(materialize_hosted_argv_addr());
+            0
+        }
+        "cell" => {
+            // SAFETY: Validated non-null `out_ptr`.
+            unsafe {
+                write_signed_int_sized(
+                    out_ptr,
+                    out_sz,
+                    out_be,
+                    i64::try_from(size_of::<usize>()).unwrap_or(8),
+                );
+            }
+            0
+        }
+        "tzname" => {
+            let (tz_ptr, _, _) = crate::cob_gcobol_posix_abi::hosted_tz_globals();
+            write_ptr_slot(tz_ptr as usize);
+            0
+        }
+        "timezone" => {
+            let (_, tz_off, _) = crate::cob_gcobol_posix_abi::hosted_tz_globals();
+            let w = if out_sz == 0 {
+                size_of::<isize>()
+            } else {
+                out_sz
+            };
+            // SAFETY: Validated non-null `out_ptr`.
+            unsafe { write_signed_int_sized(out_ptr, w, out_be, tz_off as i64) };
+            0
+        }
+        "daylight" => {
+            let (_, _, dl) = crate::cob_gcobol_posix_abi::hosted_tz_globals();
+            // SAFETY: Validated non-null `out_ptr`.
+            unsafe { write_signed_int_sized(out_ptr, out_sz, out_be, i64::from(dl)) };
+            0
+        }
+        _ => 1,
+    }
+}
+
+/// Byte size of one 64-bit COBOL `CBL_GC_GETOPT` `OPTIONRECORD` (`25 + 1 + 8 + 4 = 38`).
+const GETOPT_LONGOPT_RECORD_BYTES: usize = 25 + 1 + size_of::<usize>() + 4;
+
+/// Persistent `CBL_GC_GETOPT` cursor across sequential `CALL 'CBL_GC_GETOPT'` invocations.
+#[derive(Debug, Default)]
+struct GetoptCursorState {
+    /// Snapshot of `rt.args()` active for the current scan.
+    argv_snapshot: Vec<String>,
+    /// Current 1-based index into `argv_snapshot` (`0` when uninitialized).
+    arg_idx: usize,
+    /// Current byte index inside a clustered short-option token `"-jkl"`.
+    short_pos: usize,
+}
+
+/// Returns the process-wide [`GetoptCursorState`] mutex.
+fn getopt_cursor_mutex() -> &'static std::sync::Mutex<GetoptCursorState> {
+    /// Singleton mutex holding [`GetoptCursorState`].
+    static CURSOR: std::sync::OnceLock<std::sync::Mutex<GetoptCursorState>> =
+        std::sync::OnceLock::new();
+    CURSOR.get_or_init(|| std::sync::Mutex::new(GetoptCursorState::default()))
+}
+
+/// Parsed long-option descriptor from a `38`-byte COBOL `OPTIONRECORD`.
+struct ParsedLongOpt {
+    /// Trimmed option name (`""` terminates the array).
+    name: String,
+    /// `0` = no arg, `1` = required arg, `2` = optional arg.
+    has_val: u8,
+    /// Optional target pointer receiving `val_bytes`.
+    val_ptr: usize,
+    /// `4`-byte `VAL` payload.
+    val_bytes: [u8; 4],
+}
+
+/// Clean-room `CBL_GC_GETOPT` C-ABI entrypoint.
+///
+/// # Arguments
+///
+/// * `so` - Short-options string buffer.
+/// * `lo` - Long-options table (`N * 38` bytes).
+/// * `longind` - Output long-option index buffer.
+/// * `long_only` - Non-zero for `getopt_long_only` mode.
+/// * `ret_char` - `4`-byte output `RETURN-CHAR` buffer.
+/// * `opt_val` - Output option-argument buffer.
+///
+/// # Safety
+///
+/// Non-null pointers must reference valid readable/writable buffers.
+#[unsafe(no_mangle)]
+#[expect(
+    unsafe_code,
+    reason = "Exported clean-room `CBL_GC_GETOPT` C-ABI symbol."
+)]
+pub unsafe extern "C" fn CBL_GC_GETOPT(
+    so: *const u8,
+    lo: *const u8,
+    longind: *mut u8,
+    long_only: i32,
+    ret_char: *mut u8,
+    opt_val: *mut u8,
+) -> i32 {
+    let raw_args = [
+        so as usize,
+        lo as usize,
+        longind as usize,
+        usize::try_from(long_only).unwrap_or(1),
+        ret_char as usize,
+        opt_val as usize,
+    ];
+    // SAFETY: Forwarded from C caller preconditions.
+    unsafe { getopt_with_meta(&raw_args, &[0, 0, 4, 0, 4, 256], &[0; 6]) }
+}
+
+/// Parses `38`-byte COBOL `OPTIONRECORD` entries from `longopts_ptr[..longopts_len]`.
+///
+/// # Arguments
+///
+/// * `longopts_ptr` - Pointer to `OPTIONRECORD` table.
+/// * `longopts_len` - Byte length of `longopts_ptr`.
+///
+/// # Safety
+///
+/// Non-null `longopts_ptr` must reference `longopts_len` readable bytes.
+#[expect(
+    unsafe_code,
+    reason = "Reads validated `38`-byte `OPTIONRECORD` entries."
+)]
+unsafe fn parse_getopt_long_table(
+    longopts_ptr: *const u8,
+    longopts_len: usize,
+) -> Vec<ParsedLongOpt> {
+    let mut long_opts = Vec::new();
+    if longopts_ptr.is_null() || longopts_len < GETOPT_LONGOPT_RECORD_BYTES {
+        return long_opts;
+    }
+    let rec_count = longopts_len / GETOPT_LONGOPT_RECORD_BYTES;
+    for idx in 0..rec_count {
+        // SAFETY: Bounded within `longopts_len` bytes at `longopts_ptr`.
+        let rec = unsafe {
+            core::slice::from_raw_parts(
+                longopts_ptr.add(idx * GETOPT_LONGOPT_RECORD_BYTES),
+                GETOPT_LONGOPT_RECORD_BYTES,
+            )
+        };
+        let raw_name = rec.get(..25).unwrap_or(&[]);
+        let clean_end = raw_name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(raw_name.len());
+        let name = String::from_utf8_lossy(raw_name.get(..clean_end).unwrap_or(&[]))
+            .trim_end_matches(' ')
+            .to_owned();
+        if name.is_empty() {
+            break;
+        }
+        let hv_byte = rec.get(25).copied().unwrap_or(b'0');
+        let has_val = if hv_byte >= b'0' {
+            hv_byte - b'0'
+        } else {
+            hv_byte
+        };
+        // SAFETY: Unaligned `usize` pointer at bytes `26..34`.
+        let val_ptr = unsafe { core::ptr::read_unaligned(rec.as_ptr().add(26).cast::<usize>()) };
+        let mut val_bytes = [b' '; 4];
+        if let Some(vb) = rec.get(34..38) {
+            val_bytes.copy_from_slice(vb);
+        }
+        long_opts.push(ParsedLongOpt {
+            name,
+            has_val,
+            val_ptr,
+            val_bytes,
+        });
+    }
+    long_opts
+}
+
+/// Output buffer descriptors passed into [`CBL_GC_GETOPT`] step helpers.
+struct GetoptOutputSlices {
+    /// Optional `LONGIND` output pointer.
+    longind_ptr: *mut u8,
+    /// Byte width of `longind_ptr`.
+    longind_len: usize,
+    /// Whether `longind_ptr` uses big-endian integer encoding.
+    longind_be: bool,
+    /// Optional `RETURN-CHAR` output pointer.
+    retchar_ptr: *mut u8,
+    /// Byte width of `retchar_ptr`.
+    retchar_len: usize,
+    /// Optional `OPT-VAL` output pointer.
+    optval_ptr: *mut u8,
+    /// Byte width of `optval_ptr`.
+    optval_len: usize,
+}
+
+impl GetoptOutputSlices {
+    /// Writes `fill_rc` into `retchar_ptr` and `opt_arg` into `optval_ptr`, returning `true` on truncation.
+    ///
+    /// # Arguments
+    ///
+    /// * `fill_rc` - `4`-byte `RETURN-CHAR` payload.
+    /// * `opt_arg` - Optional parsed option-argument text.
+    ///
+    /// # Safety
+    ///
+    /// Non-null `retchar_ptr` and `optval_ptr` must reference writable buffers of their declared sizes.
+    #[expect(
+        unsafe_code,
+        reason = "Writes bounded `RETURN-CHAR` and `OPT-VAL` slices."
+    )]
+    unsafe fn write_outputs(&self, fill_rc: [u8; 4], opt_arg: Option<&str>) -> bool {
+        if !self.retchar_ptr.is_null() {
+            // SAFETY: `self.retchar_len` writable bytes at `self.retchar_ptr`.
+            let dst_rc =
+                unsafe { core::slice::from_raw_parts_mut(self.retchar_ptr, self.retchar_len) };
+            dst_rc.fill(b' ');
+            let n = self.retchar_len.min(4);
+            if let (Some(d), Some(s)) = (dst_rc.get_mut(..n), fill_rc.get(..n)) {
+                d.copy_from_slice(s);
+            }
+        }
+        let mut truncated = false;
+        if !self.optval_ptr.is_null() && self.optval_len > 0 {
+            // SAFETY: `self.optval_len` writable bytes at `self.optval_ptr`.
+            let dst_ov =
+                unsafe { core::slice::from_raw_parts_mut(self.optval_ptr, self.optval_len) };
+            dst_ov.fill(b' ');
+            if let Some(val_s) = opt_arg {
+                let vb = val_s.as_bytes();
+                if vb.len() > self.optval_len {
+                    truncated = true;
+                }
+                let copy_n = vb.len().min(self.optval_len);
+                if let (Some(d), Some(s)) = (dst_ov.get_mut(..copy_n), vb.get(..copy_n)) {
+                    d.copy_from_slice(s);
+                }
+            }
+        }
+        truncated
+    }
+}
+
+/// Metadata-aware `CBL_GC_GETOPT` implementation (`prog`..`prog5` conformance).
+///
+/// # Arguments
+///
+/// * `args` - Six raw parameter words `[so, lo, longind, long_only, ret_char, opt_val]`.
+/// * `sizes` - Declared parameter byte sizes.
+/// * `be_flags` - Per-parameter big-endian binary flags.
+///
+/// # Safety
+///
+/// Caller guarantees `args` and `sizes` describe valid memory ranges.
+#[expect(
+    unsafe_code,
+    reason = "Audited `CBL_GC_GETOPT` option parser and bounded buffer writes."
+)]
+unsafe fn getopt_with_meta(args: &[usize], sizes: &[usize], be_flags: &[u8]) -> i32 {
+    if args.len() < 6 {
+        return -1;
+    }
+    let shortopts_ptr = args.first().copied().unwrap_or(0) as *const u8;
+    let longopts_ptr = args.get(1).copied().unwrap_or(0) as *const u8;
+    let longonly_raw = args.get(3).copied().unwrap_or(0);
+    let shortopts_len = sizes.first().copied().unwrap_or(0);
+    let longopts_len = sizes.get(1).copied().unwrap_or(0);
+    let longonly_len = sizes.get(3).copied().unwrap_or(0);
+    let longonly_be = be_flags.get(3).copied().unwrap_or(0) != 0;
+    let outs = GetoptOutputSlices {
+        longind_ptr: args.get(2).copied().unwrap_or(0) as *mut u8,
+        longind_len: sizes.get(2).copied().unwrap_or(0),
+        longind_be: be_flags.get(2).copied().unwrap_or(0) != 0,
+        retchar_ptr: args.get(4).copied().unwrap_or(0) as *mut u8,
+        retchar_len: sizes.get(4).copied().unwrap_or(4).max(1),
+        optval_ptr: args.get(5).copied().unwrap_or(0) as *mut u8,
+        optval_len: sizes.get(5).copied().unwrap_or(0),
+    };
+
+    if !longopts_ptr.is_null()
+        && longopts_len > 0
+        && !longopts_len.is_multiple_of(GETOPT_LONGOPT_RECORD_BYTES)
+    {
+        let loc_prefix = crate::cob_lifecycle_abi::current_runtime_file_line()
+            .map_or_else(String::new, |l| format!("{l}: "));
+        let _ = writeln!(
+            std::io::stderr(),
+            "libcob: {loc_prefix}error: call to CBL_GC_GETOPT with wrong longoption size"
+        );
+        let _ = std::io::stderr().flush();
+        with_global_runtime(|rt| rt.set_return_code(1));
+        crate::cob_lifecycle_abi::cob_stop_run(1);
+        return -1;
+    }
+
+    let long_only = if longonly_len == 0 || longonly_raw < 4096 {
+        longonly_raw != 0 && longonly_raw != usize::from(b'0')
+    } else {
+        // SAFETY: Addressable `LONG-ONLY` buffer of `longonly_len` bytes.
+        unsafe { read_signed_int_sized(longonly_raw as *const u8, longonly_len, longonly_be) != 0 }
+    };
+
+    // SAFETY: `shortopts_ptr` with `shortopts_len` hint; `longopts_ptr` with `longopts_len`.
+    let so_str = unsafe { extract_trimmed_text(shortopts_ptr, shortopts_len) }.unwrap_or_default();
+    // SAFETY: Validated `longopts_len` multiple of `38`.
+    let long_opts = unsafe { parse_getopt_long_table(longopts_ptr, longopts_len) };
+
+    let cli_args = with_global_runtime(|rt| rt.args().to_vec());
+    let prog_basename = cli_args
+        .first()
+        .and_then(|s| Path::new(s).file_name())
+        .map_or_else(
+            || String::from("prog"),
+            |os| os.to_string_lossy().into_owned(),
+        );
+
+    let mut cur = match getopt_cursor_mutex().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if cur.arg_idx == 0 || cur.argv_snapshot != cli_args {
+        cur.argv_snapshot.clone_from(&cli_args);
+        cur.arg_idx = 1;
+        cur.short_pos = 0;
+    }
+
+    while cur.arg_idx < cur.argv_snapshot.len() {
+        let token = cur
+            .argv_snapshot
+            .get(cur.arg_idx)
+            .cloned()
+            .unwrap_or_default();
+        if cur.short_pos == 0 {
+            if token == "--" {
+                cur.arg_idx = 0;
+                // SAFETY: Validated `outs` buffers.
+                let _ = unsafe { outs.write_outputs(*b"    ", None) };
+                return -1;
+            }
+            if !token.starts_with('-') || token == "-" {
+                cur.arg_idx += 1;
+                continue;
+            }
+        }
+
+        let try_long = cur.short_pos == 0
+            && !long_opts.is_empty()
+            && (token.starts_with("--") || (long_only && token.len() > 2));
+        if try_long
+            && let Some(rc) =
+                // SAFETY: Validated `outs` buffers and `VALPOINT` slots.
+                unsafe {
+                    try_step_getopt_long(&token, &prog_basename, &long_opts, &mut cur, &outs)
+                }
+        {
+            return rc;
+        }
+        // SAFETY: Validated `outs` buffers.
+        if let Some(rc) = unsafe { step_getopt_short(&token, so_str.as_bytes(), &mut cur, &outs) } {
+            return rc;
+        }
+    }
+
+    cur.arg_idx = 0;
+    cur.short_pos = 0;
+    // SAFETY: Validated `outs` buffers.
+    let _ = unsafe { outs.write_outputs(*b"    ", None) };
+    -1
+}
+
+/// Attempts to match `token` against `long_opts`, returning `Some(return_code)` when handled.
+///
+/// # Arguments
+///
+/// * `token` - Current command-line argument token.
+/// * `prog_basename` - Program basename for ambiguity diagnostics.
+/// * `long_opts` - Parsed long-option descriptors.
+/// * `cur` - Mutable [`GetoptCursorState`].
+/// * `outs` - Output buffer descriptors.
+///
+/// # Safety
+///
+/// Caller upholds [`GetoptOutputSlices`] and `VALPOINT` pointer validity.
+#[expect(
+    unsafe_code,
+    reason = "Writes `LONGIND`, `VALPOINT`, and `OPT-VAL` outputs."
+)]
+unsafe fn try_step_getopt_long(
+    token: &str,
+    prog_basename: &str,
+    long_opts: &[ParsedLongOpt],
+    cur: &mut GetoptCursorState,
+    outs: &GetoptOutputSlices,
+) -> Option<i32> {
+    use std::fmt::Write as _;
+
+    let prefix = if token.starts_with("--") { "--" } else { "-" };
+    let body = token.strip_prefix(prefix).unwrap_or("");
+    let (opt_key, inline_val) = match body.split_once('=') {
+        Some((k, v)) => (k, Some(v)),
+        None => (body, None),
+    };
+    let exact_hit = long_opts
+        .iter()
+        .enumerate()
+        .find(|(_, o)| o.name == opt_key);
+    let matched: Result<Option<(usize, &ParsedLongOpt)>, Vec<&str>> = if let Some(pair) = exact_hit
+    {
+        Ok(Some(pair))
+    } else {
+        let pfx_hits: Vec<(usize, &ParsedLongOpt)> = long_opts
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.name.starts_with(opt_key))
+            .collect();
+        match pfx_hits.len() {
+            0 => Ok(None),
+            1 => Ok(pfx_hits.into_iter().next()),
+            _ => Err(pfx_hits.into_iter().map(|(_, o)| o.name.as_str()).collect()),
+        }
+    };
+    match matched {
+        Err(possibilities) => {
+            cur.arg_idx += 1;
+            let mut msg =
+                format!("{prog_basename}: option '{prefix}{opt_key}' is ambiguous; possibilities:");
+            for p in possibilities {
+                let _ = write!(msg, " '--{p}'");
+            }
+            let _ = writeln!(std::io::stderr(), "{msg}");
+            let _ = std::io::stderr().flush();
+            // SAFETY: Forwarded from `outs` caller contract.
+            let _ = unsafe { outs.write_outputs(*b"?   ", None) };
+            Some(i32::from(b'?'))
+        }
+        Ok(Some((li_idx, lopt))) => {
+            cur.arg_idx += 1;
+            let opt_arg = match lopt.has_val {
+                1 => {
+                    if let Some(v) = inline_val {
+                        Some(v.to_owned())
+                    } else if cur.arg_idx < cur.argv_snapshot.len() {
+                        let nxt = cur
+                            .argv_snapshot
+                            .get(cur.arg_idx)
+                            .cloned()
+                            .unwrap_or_default();
+                        cur.arg_idx += 1;
+                        Some(nxt)
+                    } else {
+                        // SAFETY: Forwarded from `outs` caller contract.
+                        let _ = unsafe { outs.write_outputs(*b"?   ", None) };
+                        return Some(i32::from(b'?'));
+                    }
+                }
+                2 => inline_val.map(str::to_owned),
+                _ => None,
+            };
+            if !outs.longind_ptr.is_null() {
+                // SAFETY: Validated non-null `longind_ptr`.
+                unsafe {
+                    write_signed_int_sized(
+                        outs.longind_ptr,
+                        outs.longind_len,
+                        outs.longind_be,
+                        i64::try_from(li_idx).unwrap_or(0),
+                    );
+                }
+            }
+            if lopt.val_ptr != 0 {
+                // SAFETY: Caller installed valid 4-byte `VALPOINT` address.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        lopt.val_bytes.as_ptr(),
+                        lopt.val_ptr as *mut u8,
+                        4,
+                    );
+                }
+                // SAFETY: Forwarded from `outs` caller contract.
+                let trunc = unsafe { outs.write_outputs(*b"    ", opt_arg.as_deref()) };
+                return Some(if trunc { 2 } else { 0 });
+            }
+            // SAFETY: Forwarded from `outs` caller contract.
+            let trunc = unsafe { outs.write_outputs(lopt.val_bytes, opt_arg.as_deref()) };
+            Some(if trunc {
+                2
+            } else {
+                i32::from(lopt.val_bytes[0])
+            })
+        }
+        Ok(None) if token.starts_with("--") => {
+            cur.arg_idx += 1;
+            // SAFETY: Forwarded from `outs` caller contract.
+            let _ = unsafe { outs.write_outputs(*b"?   ", None) };
+            Some(i32::from(b'?'))
+        }
+        Ok(None) => None,
+    }
+}
+
+/// Parses one short-option character from `token`, returning `Some(return_code)` or `None` to advance.
+///
+/// # Arguments
+///
+/// * `token` - Current command-line argument token.
+/// * `so_bytes` - Short-option specification bytes.
+/// * `cur` - Mutable [`GetoptCursorState`].
+/// * `outs` - Output buffer descriptors.
+///
+/// # Safety
+///
+/// Caller upholds [`GetoptOutputSlices`] pointer validity.
+#[expect(
+    unsafe_code,
+    reason = "Writes bounded short-option outputs via `GetoptOutputSlices`."
+)]
+unsafe fn step_getopt_short(
+    token: &str,
+    so_bytes: &[u8],
+    cur: &mut GetoptCursorState,
+    outs: &GetoptOutputSlices,
+) -> Option<i32> {
+    let bytes = token.as_bytes();
+    let pos = if cur.short_pos == 0 { 1 } else { cur.short_pos };
+    let Some(&ch) = bytes.get(pos) else {
+        cur.arg_idx += 1;
+        cur.short_pos = 0;
+        return None;
+    };
+    let Some(so_pos) = so_bytes.iter().position(|&b| b == ch && b != b':') else {
+        if pos + 1 < bytes.len() {
+            cur.short_pos = pos + 1;
+        } else {
+            cur.arg_idx += 1;
+            cur.short_pos = 0;
+        }
+        // SAFETY: Forwarded from `outs` caller contract.
+        let _ = unsafe { outs.write_outputs(*b"?   ", None) };
+        return Some(i32::from(b'?'));
+    };
+    let colon1 = so_bytes.get(so_pos + 1).copied() == Some(b':');
+    let colon2 = colon1 && so_bytes.get(so_pos + 2).copied() == Some(b':');
+    let opt_arg = if colon2 {
+        let rem = token.get(pos + 1..).unwrap_or("");
+        cur.arg_idx += 1;
+        cur.short_pos = 0;
+        (!rem.is_empty()).then(|| rem.to_owned())
+    } else if colon1 {
+        let rem = token.get(pos + 1..).unwrap_or("");
+        cur.arg_idx += 1;
+        cur.short_pos = 0;
+        if rem.is_empty() {
+            if cur.arg_idx < cur.argv_snapshot.len() {
+                let nxt = cur
+                    .argv_snapshot
+                    .get(cur.arg_idx)
+                    .cloned()
+                    .unwrap_or_default();
+                cur.arg_idx += 1;
+                Some(nxt)
+            } else {
+                let err_ch = if so_bytes.first().copied() == Some(b':') {
+                    b':'
+                } else {
+                    b'?'
+                };
+                // SAFETY: Forwarded from `outs` caller contract.
+                let _ = unsafe { outs.write_outputs([err_ch, b' ', b' ', b' '], None) };
+                return Some(i32::from(err_ch));
+            }
+        } else {
+            Some(rem.to_owned())
+        }
+    } else {
+        if pos + 1 < bytes.len() {
+            cur.short_pos = pos + 1;
+        } else {
+            cur.arg_idx += 1;
+            cur.short_pos = 0;
+        }
+        None
+    };
+    // SAFETY: Forwarded from `outs` caller contract.
+    let trunc = unsafe { outs.write_outputs([ch, b' ', b' ', b' '], opt_arg.as_deref()) };
+    Some(if trunc { 2 } else { i32::from(ch) })
+}
+
+/// Registers, queries, or removes a run-unit exit procedure (`CBL_EXIT_PROC`).
+///
+/// # Arguments
+///
+/// * `flag` - Pointer to `1`-byte operation code (`0`=install default `64`, `1`=uninstall, `2`=query priority, `3`=install/update priority).
+/// * `proc_param` - Pointer to `8`-byte `PROGRAM-POINTER` or `9`-byte `(proc_ptr, priority)` block.
+///
+/// # Safety
+///
+/// Non-null `flag` and `proc_param` must reference valid storage.
+#[unsafe(no_mangle)]
+#[expect(
+    unsafe_code,
+    reason = "Exported clean-room `CBL_EXIT_PROC` C-ABI symbol."
+)]
+pub unsafe extern "C" fn CBL_EXIT_PROC(flag: *const u8, proc_param: *mut c_char) -> i32 {
+    // SAFETY: Forwarded from caller preconditions.
+    unsafe { exit_proc_with_sizes(flag, 1, false, proc_param.cast::<u8>(), 9) }
+}
+
+/// Size-aware `CBL_EXIT_PROC` implementation (`0080_system_routine_cbl_exit_proc`).
+///
+/// # Arguments
+///
+/// * `flag_ptr` - Pointer to integer operation selector (`0..=3`).
+/// * `flag_sz` - Byte size of `flag_ptr`.
+/// * `flag_be` - Whether `flag_ptr` is big-endian.
+/// * `param_ptr` - Pointer to `8`-byte `PROCEDURE-POINTER` or `9+`-byte `exit-params` record.
+/// * `param_sz` - Declared byte size of `param_ptr`.
+///
+/// # Safety
+///
+/// Non-null `flag_ptr` and `param_ptr` must reference valid storage of their declared sizes.
+#[expect(unsafe_code, reason = "Audited `CBL_EXIT_PROC` registry management.")]
+unsafe fn exit_proc_with_sizes(
+    flag_ptr: *const u8,
+    flag_sz: usize,
+    flag_be: bool,
+    param_ptr: *mut u8,
+    param_sz: usize,
+) -> i32 {
+    if flag_ptr.is_null() || param_ptr.is_null() {
+        return -1;
+    }
+    // SAFETY: Validated non-null `flag_ptr`.
+    let op =
+        unsafe { read_signed_int_sized(flag_ptr, if flag_sz == 0 { 1 } else { flag_sz }, flag_be) };
+    // SAFETY: First 8 bytes of `param_ptr` hold the procedure pointer address.
+    let code_addr = unsafe { core::ptr::read_unaligned(param_ptr.cast::<usize>()) };
+    if code_addr == 0 {
+        return -1;
+    }
+    let has_prio_byte = param_sz == 0 || param_sz > size_of::<usize>();
+    with_c_abi_state(|st| match op {
+        0 => {
+            if st.exit_procs.iter().any(|&(a, _)| a == code_addr) {
+                return -1;
+            }
+            st.exit_procs.push((code_addr, 64));
+            0
+        }
+        1 => {
+            if let Some(pos) = st.exit_procs.iter().position(|&(a, _)| a == code_addr) {
+                let _ = st.exit_procs.remove(pos);
+                0
+            } else {
+                -1
+            }
+        }
+        2 => {
+            let Some(&(_, prio)) = st.exit_procs.iter().find(|&&(a, _)| a == code_addr) else {
+                return -1;
+            };
+            if has_prio_byte {
+                // SAFETY: Offset `8` inside `9`-byte `exit-params` holds `ppriority`.
+                unsafe {
+                    *param_ptr.add(size_of::<usize>()) = prio;
+                }
+            }
+            0
+        }
+        3 => {
+            let prio = if has_prio_byte {
+                // SAFETY: Offset `8` inside `9`-byte `exit-params` holds `ppriority`.
+                unsafe { *param_ptr.add(size_of::<usize>()) }
+            } else {
+                64
+            };
+            if let Some(slot) = st.exit_procs.iter_mut().find(|(a, _)| *a == code_addr) {
+                slot.1 = prio;
+            } else {
+                st.exit_procs.push((code_addr, prio));
+            }
+            0
+        }
+        _ => -1,
+    })
+}
+
+/// Registers or removes an unhandled fatal runtime error procedure (`CBL_ERROR_PROC`).
+///
+/// # Arguments
+///
+/// * `flag` - Pointer to `1`-byte operation code (`0`=install, `1`=uninstall).
+/// * `proc_param` - Pointer to `8`-byte `PROGRAM-POINTER`.
+///
+/// # Safety
+///
+/// Non-null `flag` and `proc_param` must reference valid storage.
+#[unsafe(no_mangle)]
+#[expect(
+    unsafe_code,
+    reason = "Exported clean-room `CBL_ERROR_PROC` C-ABI symbol."
+)]
+pub unsafe extern "C" fn CBL_ERROR_PROC(flag: *const u8, proc_param: *const c_char) -> i32 {
+    // SAFETY: Forwarded from caller preconditions.
+    unsafe { error_proc_with_sizes(flag, 1, false, proc_param.cast::<u8>(), size_of::<usize>()) }
+}
+
+/// Size-aware `CBL_ERROR_PROC` implementation (`0081..0082`).
+///
+/// # Arguments
+///
+/// * `flag_ptr` - Pointer to integer operation code (`0`=install, `1`=uninstall).
+/// * `flag_sz` - Byte size of `flag_ptr`.
+/// * `flag_be` - Whether `flag_ptr` is big-endian.
+/// * `param_ptr` - Pointer to `8`-byte `PROGRAM-POINTER`.
+/// * `param_sz` - Declared byte size of `param_ptr`.
+///
+/// # Safety
+///
+/// Non-null `flag_ptr` and `param_ptr` must reference valid storage.
+#[expect(unsafe_code, reason = "Audited `CBL_ERROR_PROC` registry management.")]
+unsafe fn error_proc_with_sizes(
+    flag_ptr: *const u8,
+    flag_sz: usize,
+    flag_be: bool,
+    param_ptr: *const u8,
+    param_sz: usize,
+) -> i32 {
+    let _ = param_sz;
+    if flag_ptr.is_null() || param_ptr.is_null() {
+        return -1;
+    }
+    // SAFETY: Validated non-null `flag_ptr`.
+    let op =
+        unsafe { read_signed_int_sized(flag_ptr, if flag_sz == 0 { 1 } else { flag_sz }, flag_be) };
+    // SAFETY: `param_ptr` references an 8-byte `PROGRAM-POINTER` slot.
+    let code_addr = unsafe { core::ptr::read_unaligned(param_ptr.cast::<usize>()) };
+    if code_addr == 0 {
+        return -1;
+    }
+    with_c_abi_state(|st| match op {
+        0 => {
+            if !st.error_procs.contains(&code_addr) {
+                st.error_procs.push(code_addr);
+            }
+            0
+        }
+        1 => {
+            if let Some(pos) = st.error_procs.iter().position(|&a| a == code_addr) {
+                let _ = st.error_procs.remove(pos);
+                0
+            } else {
+                -1
+            }
+        }
+        _ => -1,
+    })
+}
+
+/// Magic tag identifying a [`CobX91FileBridge`] descriptor materialized by `lower_m11` (`"X91FBRDG"`).
+pub const COB_X91_FILE_BRIDGE_MAGIC: u64 = 0x5839_3146_4252_4447;
+
+/// Clean-room `#[repr(C)]` file-connector bridge descriptor passed for `FD` arguments in `CALL X"91"`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CobX91FileBridge {
+    /// Fixed [`COB_X91_FILE_BRIDGE_MAGIC`] sentinel.
+    pub magic: u64,
+    /// Non-zero when the file connector has `ORGANIZATION IS LINE SEQUENTIAL`.
+    pub is_line_sequential: u64,
+    /// Serialized `FileConnectorWireSpec` bytes pointer.
+    pub spec_ptr: *const u8,
+    /// Byte length of `spec_ptr`.
+    pub spec_len: usize,
+    /// Dynamic `ASSIGN` path buffer pointer (or null when literal).
+    pub dyn_ptr: *const u8,
+    /// Byte length of `dyn_ptr`.
+    pub dyn_len: usize,
+    /// Optional 2-byte `FILE STATUS` variable pointer.
+    pub status_ptr: *mut u8,
+}
+
+/// Returns `true` when `name` designates `MicroFocus` / `GnuCOBOL` `X"91"` (`__COBLANG_X91__` or `\u{0091}`).
+///
+/// # Arguments
+///
+/// * `name` - Resolved call target identifier.
+#[must_use]
+pub fn is_x91_target_name(name: &str) -> bool {
+    name == "__COBLANG_X91__" || name == "\u{0091}" || name.as_bytes() == [0x91]
+}
+
+/// Resolves an open POSIX file descriptor and its `(open_mode_code, current_offset)` for `target_path`.
+///
+/// Returns `Some((fd, mode_code, cur_off))` where `mode_code` matches `coblang_rt_file_open`
+/// (`0` = `INPUT`, `1` = `OUTPUT`, `2` = `I-O`, `3` = `EXTEND`).
+///
+/// # Arguments
+///
+/// * `target_path` - Canonical or resolved filesystem path of the open file.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Queries `/dev/fd` via `fcntl(F_GETPATH)`/`F_GETFL` to inspect open mode."
+)]
+fn inspect_open_fd_for_path(target_path: &Path) -> Option<(i32, i32, i64)> {
+    unsafe extern "C" {
+        /// Queries file descriptor attributes (`F_GETFL` or `F_GETPATH` on macOS).
+        ///
+        /// # Arguments
+        ///
+        /// * `fd` - Open POSIX file descriptor.
+        /// * `cmd` - `F_*` control command (`3` for `F_GETFL`, `50` for `F_GETPATH`).
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        /// Queries current byte offset (`SEEK_CUR`) on `fd`.
+        ///
+        /// # Arguments
+        ///
+        /// * `fd` - Open POSIX file descriptor.
+        /// * `offset` - Relative byte offset (`0`).
+        /// * `whence` - Origin selector (`1` for `SEEK_CUR`).
+        fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+    }
+
+    let want_canon = fs::canonicalize(target_path).ok()?;
+    for fd in 3..128_i32 {
+        #[cfg(target_os = "macos")]
+        let fd_path_opt = {
+            let mut path_buf = [0_u8; 1024];
+            // SAFETY: `F_GETPATH` (`50`) writes up to `MAXPATHLEN` (`1024`) NUL-terminated bytes on macOS.
+            let rc = unsafe { fcntl(fd, 50, path_buf.as_mut_ptr()) };
+            if rc == 0 {
+                let len = path_buf.iter().position(|&b| b == 0).unwrap_or(0);
+                path_buf
+                    .get(..len)
+                    .map(|b| std::path::PathBuf::from(String::from_utf8_lossy(b).into_owned()))
+            } else {
+                None
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let fd_path_opt = fs::read_link(format!("/proc/self/fd/{fd}")).ok();
+
+        let Some(fd_path) = fd_path_opt else {
+            continue;
+        };
+        let Ok(fd_canon) = fs::canonicalize(&fd_path) else {
+            continue;
+        };
+        if fd_canon != want_canon {
+            continue;
+        }
+        // SAFETY: `F_GETFL` (`3`) and `lseek(fd, 0, SEEK_CUR)` read kernel metadata without mutating `fd`.
+        let (fl, off) = unsafe { (fcntl(fd, 3), lseek(fd, 0, 1)) };
+        if fl < 0 {
+            continue;
+        }
+        let acc = fl & 0x03;
+        let is_append = (fl & 0x0008) != 0 || (fl & 0x0400) != 0;
+        let mode_code = match acc {
+            0 => 0,
+            1 if is_append => 3,
+            1 => 1,
+            _ => 2,
+        };
+        return Some((fd, mode_code, off.max(0)));
+    }
+    None
+}
+
+/// Returns `true` when `bytes` begins with a logical line containing an unescaped control byte (`0x01..=0x1F`
+/// excluding `\n` and `\r`, not preceded by `0x00`) under `COB_LS_NULLS`.
+///
+/// # Arguments
+///
+/// * `bytes` - Remaining file bytes starting at current read offset.
+#[must_use]
+fn has_unescaped_ls_nulls_control_byte(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'\n' || b == b'\r' {
+            return false;
+        }
+        if b == 0 {
+            i += 2;
+            continue;
+        }
+        if b < 0x20 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Dispatches `X"91"` system routine functions `46`–`49` (`LS_NULLS` and `LS_INSTAB` switches).
+///
+/// # Arguments
+///
+/// * `args` - Raw argument words `[result_ptr, func_ptr, file_bridge_ptr]`.
+/// * `sizes` - Declared parameter byte sizes.
+///
+/// # Safety
+///
+/// Caller guarantees non-null argument pointers reference valid storage.
+#[expect(
+    unsafe_code,
+    reason = "Audited `X\"91\"` functions `46`..`49` dispatcher."
+)]
+unsafe fn dispatch_x91_builtin(args: &[usize], sizes: &[usize]) -> i32 {
+    let res_ptr = args.first().copied().unwrap_or(0) as *mut u8;
+    let fun_ptr = args.get(1).copied().unwrap_or(0) as *const u8;
+    let file_ptr = args.get(2).copied().unwrap_or(0) as *const CobX91FileBridge;
+    let res_sz = sizes.first().copied().unwrap_or(1).max(1);
+    let fun_sz = sizes.get(1).copied().unwrap_or(1).max(1);
+
+    let set_res = |code: u8| {
+        if !res_ptr.is_null() {
+            // SAFETY: Validated non-null `res_ptr` (`PIC 99 COMP-X`).
+            unsafe {
+                write_signed_int_sized(res_ptr, res_sz, true, i64::from(code));
+            }
+        }
+    };
+
+    if fun_ptr.is_null() {
+        set_res(69);
+        return 0;
+    }
+    // SAFETY: Validated non-null `fun_ptr`.
+    let fun_code = unsafe { read_signed_int_sized(fun_ptr, fun_sz, true) };
+    let (env_key, env_val) = match fun_code {
+        46 => ("COB_LS_NULLS", "1"),
+        47 => ("COB_LS_NULLS", "0"),
+        48 => ("COB_LS_INSTAB", "1"),
+        49 => ("COB_LS_INSTAB", "0"),
+        _ => {
+            set_res(69);
+            return 0;
+        }
+    };
+
+    if file_ptr.is_null() {
+        set_res(69);
+        return 0;
+    }
+    // SAFETY: Non-null `file_ptr` points to a [`CobX91FileBridge`] or user buffer >= 8 bytes.
+    let magic = unsafe { core::ptr::read_unaligned(file_ptr.cast::<u64>()) };
+    if magic != COB_X91_FILE_BRIDGE_MAGIC {
+        set_res(69);
+        return 0;
+    }
+    // SAFETY: Verified `COB_X91_FILE_BRIDGE_MAGIC` header.
+    let bridge = unsafe { core::ptr::read_unaligned(file_ptr) };
+    if bridge.is_line_sequential == 0 {
+        set_res(69);
+        return 0;
+    }
+
+    with_global_runtime(|rt| {
+        rt.display_staging_mut().clear();
+        rt.display_staging_mut().push_raw(env_key.as_bytes());
+        rt.flush_display_to_env_target(EnvDisplayTarget::EnvironmentName);
+        rt.display_staging_mut().push_raw(env_val.as_bytes());
+        rt.flush_display_to_env_target(EnvDisplayTarget::EnvironmentValue);
+    });
+    refresh_open_x91_line_seq_file(fun_code, &bridge);
+    set_res(0);
+    0
+}
+
+/// Refreshes an already-open `LINE SEQUENTIAL` file connector at offset `0` after `X"91"` updates
+/// `COB_LS_NULLS` or `COB_LS_INSTAB`.
+///
+/// # Arguments
+///
+/// * `fun_code` - `X"91"` function code (`46`..=`49`).
+/// * `bridge` - Validated [`CobX91FileBridge`] descriptor.
+#[expect(
+    unsafe_code,
+    reason = "Audited close/reopen refresh for `X\"91\"` `LINE SEQUENTIAL` options."
+)]
+fn refresh_open_x91_line_seq_file(fun_code: i32, bridge: &CobX91FileBridge) {
+    if bridge.spec_ptr.is_null() || bridge.spec_len == 0 {
+        return;
+    }
+    // SAFETY: `bridge.spec_ptr[..bridge.spec_len]` is a compiler-emitted `FileConnectorWireSpec`.
+    let spec_slice = unsafe { core::slice::from_raw_parts(bridge.spec_ptr, bridge.spec_len) };
+    let Ok(wire_spec) = coblang_rt_core::fileio_wire::decode_file_connector_spec(spec_slice) else {
+        return;
+    };
+    let dyn_bytes: &[u8] = if bridge.dyn_ptr.is_null() || bridge.dyn_len == 0 {
+        &[]
+    } else {
+        // SAFETY: `bridge.dyn_ptr[..bridge.dyn_len]` is addressable working storage.
+        unsafe { core::slice::from_raw_parts(bridge.dyn_ptr, bridge.dyn_len) }
+    };
+    let raw_target = match &wire_spec.assign {
+        WireAssignKind::Literal(p) => p.clone(),
+        WireAssignKind::DynamicBuffer => String::from_utf8_lossy(dyn_bytes).trim().to_owned(),
+        WireAssignKind::ExternalEnv(default_name) | WireAssignKind::EnvOrLiteral(default_name) => {
+            with_global_runtime(|rt| rt.lookup_env(default_name))
+                .or_else(|| std::env::var(default_name).ok())
+                .unwrap_or_else(|| default_name.clone())
+        }
+        WireAssignKind::DisplayDevice | WireAssignKind::KeyboardDevice => String::new(),
+    };
+    let target_path = Path::new(raw_target.trim());
+    if !raw_target.trim().is_empty()
+        && let Some((_, mode_code, cur_off)) = inspect_open_fd_for_path(target_path)
+        && cur_off == 0
+    {
+        // SAFETY: Validated `bridge.spec_ptr` and `bridge.dyn_ptr` slices; null `status_ptr`.
+        unsafe {
+            let _ = crate::fileio_abi::coblang_rt_file_close(
+                bridge.spec_ptr,
+                bridge.spec_len,
+                0,
+                core::ptr::null_mut(),
+                0,
+            );
+            let _ = crate::fileio_abi::coblang_rt_file_open(
+                bridge.spec_ptr,
+                bridge.spec_len,
+                bridge.dyn_ptr,
+                bridge.dyn_len,
+                mode_code,
+                0,
+                0,
+                0,
+                0,
+                0,
+                core::ptr::null_mut(),
+                0,
+            );
+        }
+        if fun_code == 46
+            && mode_code == 0
+            && !bridge.status_ptr.is_null()
+            && let Ok(file_bytes) = fs::read(target_path)
+            && has_unescaped_ls_nulls_control_byte(&file_bytes)
+            && let Some((reopened_fd, _, init_off)) = inspect_open_fd_for_path(target_path)
+        {
+            crate::m11_abi::arm_x91_bad_char_fstat(
+                bridge.status_ptr as usize,
+                reopened_fd,
+                init_off,
+            );
+        } else {
+            crate::m11_abi::arm_x91_bad_char_fstat(0, -1, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+/// Unit tests covering Track 10G `CBL_*` / `C$*` / `X"91"` system routines in `cob_builtins_abi`.
+mod track_10g_tests {
+    use super::*;
+
+    /// Dummy callback target for `CBL_EXIT_PROC` and `CBL_ERROR_PROC` registration tests.
+    extern "C" fn dummy_proc_cb() -> i32 {
+        0
+    }
+
+    /// Exercises `read_signed_int_sized`, `write_signed_int_sized`, `CBL_GC_HOSTED`, and `CBL_OC_HOSTED`.
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "Exercises C-ABI `CBL_GC_HOSTED` and sized integer helpers."
+    )]
+    fn hosted_and_sized_integer_codec_coverage() {
+        let mut buf = [0_u8; 8];
+        // SAFETY: `buf` holds 8 writable/readable bytes across all tested widths.
+        unsafe {
+            assert_eq!(read_signed_int_sized(core::ptr::null(), 4, false), 0);
+            write_signed_int_sized(core::ptr::null_mut(), 4, false, 9);
+            write_signed_int_sized(buf.as_mut_ptr(), 0, false, 12);
+            assert_eq!(read_signed_int_sized(buf.as_ptr(), 0, false), 12);
+            write_signed_int_sized(buf.as_mut_ptr(), 1, false, 7);
+            assert_eq!(read_signed_int_sized(buf.as_ptr(), 1, false), 7);
+            buf[0] = b'5';
+            assert_eq!(read_signed_int_sized(buf.as_ptr(), 1, false), 5);
+            for &(w, be, val) in &[
+                (2_usize, true, -123_i64),
+                (2, false, 321),
+                (4, true, -9999),
+                (4, false, 8888),
+                (8, true, -123_456),
+                (8, false, 654_321),
+                (3, false, 42),
+            ] {
+                write_signed_int_sized(buf.as_mut_ptr(), w, be, val);
+                assert_eq!(i64::from(read_signed_int_sized(buf.as_ptr(), w, be)), val);
+            }
+
+            assert_eq!(CBL_GC_HOSTED(core::ptr::null_mut(), c"stdin".as_ptr()), 1);
+            assert_eq!(
+                CBL_GC_HOSTED(buf.as_mut_ptr().cast::<c_char>(), core::ptr::null()),
+                1
+            );
+            for key in [
+                c"stdin",
+                c"stdout",
+                c"stderr",
+                c"errno",
+                c"argc",
+                c"argv",
+                c"cell",
+                c"tzname",
+                c"timezone",
+                c"daylight",
+            ] {
+                assert_eq!(
+                    CBL_OC_HOSTED(buf.as_mut_ptr().cast::<c_char>(), key.as_ptr()),
+                    0
+                );
+            }
+            assert_eq!(
+                CBL_GC_HOSTED(buf.as_mut_ptr().cast::<c_char>(), c"unknown_res".as_ptr()),
+                1
+            );
+            with_c_abi_state(|st| {
+                st.set_c_host_active();
+                st.c_host_argc = 3;
+                st.c_host_argv = buf.as_ptr() as usize;
+            });
+            assert_eq!(
+                hosted_with_sizes(buf.as_mut_ptr(), 4, false, b"argc".as_ptr(), 4),
+                0
+            );
+            assert_eq!(
+                hosted_with_sizes(buf.as_mut_ptr(), 8, false, b"argv".as_ptr(), 4),
+                0
+            );
+            with_c_abi_state(crate::cob_lifecycle_abi::CAbiRuntimeState::reset);
+        }
+    }
+
+    /// Exercises `dispatch_builtin_from_call_invoke`, `CBL_GC_FORK`, and `CBL_GC_WAITPID`.
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "Exercises `dispatch_builtin_from_call_invoke` and `CBL_GC_FORK`."
+    )]
+    fn invoke_scalar_and_fork_waitpid_coverage() {
+        let mut text = *b"abCD";
+        let len_slot = 4_i32.to_ne_bytes();
+        let c_words = [text.as_mut_ptr() as usize, 0];
+        let f_ptrs = [text.as_mut_ptr() as usize, len_slot.as_ptr() as usize];
+        let sizes = [4_usize, 4];
+        let be = [0_u8, 0];
+        let ck = [0_u8, 0];
+        // SAFETY: Validated `text` and `len_slot` slices.
+        let rc = unsafe {
+            dispatch_builtin_from_call_invoke("CBL_TOUPPER", &c_words, &f_ptrs, &sizes, &be, &ck)
+        };
+        assert_eq!(rc, Some(0));
+        assert_eq!(&text, b"ABCD");
+
+        let mut dst = *b"\x0F\xF0";
+        let src = *b"\xF0\x0F";
+        let len2 = 2_i32.to_ne_bytes();
+        // SAFETY: Validated 2-byte `src`/`dst` and 4-byte `len2`.
+        assert_eq!(
+            unsafe {
+                dispatch_builtin_from_call_invoke(
+                    "CBL_OR",
+                    &[src.as_ptr() as usize, dst.as_mut_ptr() as usize, 2],
+                    &[
+                        src.as_ptr() as usize,
+                        dst.as_mut_ptr() as usize,
+                        len2.as_ptr() as usize,
+                    ],
+                    &[2, 2, 4],
+                    &[0, 0, 0],
+                    &[0, 0, 2],
+                )
+            },
+            Some(0)
+        );
+        assert_eq!(&dst, b"\xFF\xFF");
+
+        let mut mem_p: *mut u8 = core::ptr::null_mut();
+        // SAFETY: Validated `mem_p` out-slot.
+        assert_eq!(
+            unsafe {
+                dispatch_builtin_from_call_invoke(
+                    "CBL_ALLOC_MEM",
+                    &[(&raw mut mem_p) as usize, 16, 0],
+                    &[(&raw mut mem_p) as usize, 0, 0],
+                    &[8, 4, 4],
+                    &[0, 0, 0],
+                    &[0, 2, 2],
+                )
+            },
+            Some(0)
+        );
+        // SAFETY: Validated allocated `mem_p`.
+        assert_eq!(unsafe { CBL_FREE_MEM(mem_p) }, 0);
+        // SAFETY: Validated `CBL_GC_SET_SCR_SIZE` scalar dispatch.
+        assert!(
+            unsafe {
+                dispatch_builtin_from_call_invoke(
+                    "CBL_GC_SET_SCR_SIZE",
+                    &[24, 80],
+                    &[0, 0],
+                    &[4, 4],
+                    &[0, 0],
+                    &[2, 2],
+                )
+            }
+            .is_some()
+        );
+
+        // SAFETY: Null guard on `CBL_GC_WAITPID`.
+        assert_eq!(unsafe { CBL_GC_WAITPID(core::ptr::null()) }, -1);
+        let pid = CBL_GC_FORK();
+        if pid == 0 {
+            crate::cob_gcobol_posix_abi::posix_exit(23);
+        } else if pid > 0 {
+            let pid_bytes = pid.to_ne_bytes();
+            // SAFETY: Validated 4-byte `pid_bytes`.
+            assert_eq!(unsafe { CBL_GC_WAITPID(pid_bytes.as_ptr()) }, 23);
+        }
+    }
+
+    /// Builds a `38`-byte COBOL `OPTIONRECORD` entry for `CBL_GC_GETOPT` unit tests.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Option name (`<= 25` bytes).
+    /// * `has_val` - `b'0'`, `b'1'`, or `b'2'`.
+    /// * `val_ptr` - Optional `VALPOINT` address (`0` when unused).
+    /// * `val` - `4`-byte `VAL` payload.
+    fn make_longopt_record(name: &[u8], has_val: u8, val_ptr: usize, val: [u8; 4]) -> [u8; 38] {
+        let mut rec = [b' '; 38];
+        let n = name.len().min(25);
+        rec[..n].copy_from_slice(&name[..n]);
+        rec[25] = has_val;
+        let ptr_b = val_ptr.to_ne_bytes();
+        rec[26..34].copy_from_slice(&ptr_b);
+        rec[34..38].copy_from_slice(&val);
+        rec
+    }
+
+    /// Exercises `getopt_with_meta` across short options, long options, ambiguity, truncation, and errors.
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "Exercises `getopt_with_meta` with stack buffers."
+    )]
+    fn getopt_short_and_long_coverage() {
+        with_global_runtime(|rt| {
+            rt.initialize(vec![
+                String::from("prog"),
+                String::from("pos"),
+                String::from("-ab"),
+                String::from("-j5"),
+                String::from("-k"),
+                String::from("--alpha=longval"),
+                String::from("--amb"),
+                String::from("--unknown"),
+                String::from("--"),
+                String::from("-a"),
+            ]);
+        });
+        let mut valpoint = *b"    ";
+        let mut long_tbl = Vec::new();
+        long_tbl.extend_from_slice(&make_longopt_record(
+            b"alpha",
+            b'1',
+            (&raw mut valpoint) as usize,
+            *b"ALPH",
+        ));
+        long_tbl.extend_from_slice(&make_longopt_record(b"ambig1", b'0', 0, *b"A1  "));
+        long_tbl.extend_from_slice(&make_longopt_record(b"ambig2", b'2', 0, *b"A2  "));
+        long_tbl.extend_from_slice(&make_longopt_record(b"", b'0', 0, *b"    "));
+
+        let so = b":abj:k::\0";
+        let mut li = [0_u8; 4];
+        let mut rc_ch = [b' '; 4];
+        let mut ov = [b' '; 4];
+        let args = [
+            so.as_ptr() as usize,
+            long_tbl.as_ptr() as usize,
+            li.as_mut_ptr() as usize,
+            0,
+            rc_ch.as_mut_ptr() as usize,
+            ov.as_mut_ptr() as usize,
+        ];
+        let sizes = [8_usize, long_tbl.len(), 4, 0, 4, 4];
+        let be = [0_u8; 6];
+        // SAFETY: Validated stack option buffers.
+        unsafe {
+            assert_eq!(getopt_with_meta(&[0; 3], &[], &[]), -1);
+            assert_eq!(getopt_with_meta(&args, &sizes, &be), i32::from(b'a'));
+            assert_eq!(getopt_with_meta(&args, &sizes, &be), i32::from(b'b'));
+            assert_eq!(getopt_with_meta(&args, &sizes, &be), i32::from(b'j'));
+            assert_eq!(&ov, b"5   ");
+            assert_eq!(getopt_with_meta(&args, &sizes, &be), i32::from(b'k'));
+            // `--alpha=longval` truncates into 4-byte `ov` (`2`) and writes `VALPOINT`.
+            assert_eq!(getopt_with_meta(&args, &sizes, &be), 2);
+            assert_eq!(&valpoint, b"ALPH");
+            // `--amb` is ambiguous (`'?'`).
+            assert_eq!(getopt_with_meta(&args, &sizes, &be), i32::from(b'?'));
+            // `--unknown` is unknown (`'?'`).
+            assert_eq!(getopt_with_meta(&args, &sizes, &be), i32::from(b'?'));
+            // `--` terminates scanning (`-1`).
+            assert_eq!(getopt_with_meta(&args, &sizes, &be), -1);
+
+            // Wrong longopt size (`37`) with `stop_run_exit_enabled = false`.
+            with_c_abi_state(|st| st.stop_run_exit_enabled = false);
+            assert_eq!(getopt_with_meta(&args, &[8, 37, 4, 0, 4, 4], &be), -1);
+            with_c_abi_state(|st| st.stop_run_exit_enabled = true);
+        }
+    }
+
+    /// Exercises `CBL_EXIT_PROC`, `CBL_ERROR_PROC`, and `X"91"` (`46`..`49` and `69` error paths).
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "Exercises `CBL_EXIT_PROC`, `CBL_ERROR_PROC`, and `dispatch_x91_builtin`."
+    )]
+    fn exit_error_proc_and_x91_coverage() {
+        let mut param = [0_u8; 9];
+        let fn_addr = (dummy_proc_cb as *const ()).expose_provenance();
+        param[..8].copy_from_slice(&fn_addr.to_ne_bytes());
+        param[8] = 50;
+
+        // SAFETY: Validated `flag` and 9-byte `param` buffers.
+        unsafe {
+            assert_eq!(
+                CBL_EXIT_PROC(core::ptr::null(), param.as_mut_ptr().cast()),
+                -1
+            );
+            assert_eq!(CBL_EXIT_PROC(&0, param.as_mut_ptr().cast()), 0);
+            assert_eq!(CBL_EXIT_PROC(&0, param.as_mut_ptr().cast()), -1);
+            assert_eq!(CBL_EXIT_PROC(&2, param.as_mut_ptr().cast()), 0);
+            assert_eq!(param[8], 64);
+            param[8] = 30;
+            assert_eq!(CBL_EXIT_PROC(&3, param.as_mut_ptr().cast()), 0);
+            assert_eq!(CBL_EXIT_PROC(&1, param.as_mut_ptr().cast()), 0);
+            assert_eq!(CBL_EXIT_PROC(&1, param.as_mut_ptr().cast()), -1);
+            assert_eq!(CBL_EXIT_PROC(&9, param.as_mut_ptr().cast()), -1);
+
+            assert_eq!(CBL_ERROR_PROC(core::ptr::null(), param.as_ptr().cast()), -1);
+            assert_eq!(CBL_ERROR_PROC(&0, param.as_ptr().cast()), 0);
+            assert_eq!(CBL_ERROR_PROC(&1, param.as_ptr().cast()), 0);
+            assert_eq!(CBL_ERROR_PROC(&1, param.as_ptr().cast()), -1);
+            assert_eq!(CBL_ERROR_PROC(&9, param.as_ptr().cast()), -1);
+        }
+
+        assert!(is_x91_target_name("__COBLANG_X91__"));
+        assert!(is_x91_target_name("\u{0091}"));
+        assert!(!is_x91_target_name("CBL_OR"));
+        assert!(has_unescaped_ls_nulls_control_byte(b"AB\x01CD"));
+        assert!(!has_unescaped_ls_nulls_control_byte(b"AB\x00\x01CD\n"));
+
+        let mut res_byte = 0_u8;
+        let fun46 = 46_u8;
+        let fun99 = 99_u8;
+        let bad_bridge = CobX91FileBridge {
+            magic: 0,
+            is_line_sequential: 1,
+            spec_ptr: core::ptr::null(),
+            spec_len: 0,
+            dyn_ptr: core::ptr::null(),
+            dyn_len: 0,
+            status_ptr: core::ptr::null_mut(),
+        };
+        let ok_bridge = CobX91FileBridge {
+            magic: COB_X91_FILE_BRIDGE_MAGIC,
+            is_line_sequential: 1,
+            spec_ptr: core::ptr::null(),
+            spec_len: 0,
+            dyn_ptr: core::ptr::null(),
+            dyn_len: 0,
+            status_ptr: core::ptr::null_mut(),
+        };
+        // SAFETY: Validated stack `res_byte`, `fun*`, and `CobX91FileBridge` structs.
+        unsafe {
+            let _ = dispatch_x91_builtin(&[(&raw mut res_byte) as usize, 0, 0], &[1, 1, 0]);
+            assert_eq!(res_byte, 69);
+            let _ = dispatch_x91_builtin(
+                &[(&raw mut res_byte) as usize, (&raw const fun99) as usize, 0],
+                &[1, 1, 0],
+            );
+            assert_eq!(res_byte, 69);
+            let _ = dispatch_x91_builtin(
+                &[
+                    (&raw mut res_byte) as usize,
+                    (&raw const fun46) as usize,
+                    (&raw const bad_bridge) as usize,
+                ],
+                &[1, 1, size_of::<CobX91FileBridge>()],
+            );
+            assert_eq!(res_byte, 69);
+            for fcode in [46_u8, 47, 48, 49] {
+                let _ = dispatch_x91_builtin(
+                    &[
+                        (&raw mut res_byte) as usize,
+                        (&raw const fcode) as usize,
+                        (&raw const ok_bridge) as usize,
+                    ],
+                    &[1, 1, size_of::<CobX91FileBridge>()],
+                );
+                assert_eq!(res_byte, 0);
+            }
+        }
+    }
 }

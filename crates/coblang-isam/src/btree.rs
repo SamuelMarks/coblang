@@ -1041,6 +1041,28 @@ fn btree_remove(
         return Ok(Some(removed_bytes));
     }
 
+    rebalance_leaf_underflow(pager, key_id, path, (parent_id, child_idx), (leaf_id, leaf))?;
+    Ok(Some(removed_bytes))
+}
+
+/// Merges or borrows entries from an adjacent leaf sibling when `leaf` drops below [`LEAF_UNDERFLOW_BYTES`].
+///
+/// # Arguments
+///
+/// * `pager` - Active transactional [`Pager`].
+/// * `key_id` - Target B+Tree selector.
+/// * `path` - Ancestor `(page_id, child_idx)` stack above `parent_slot`.
+/// * `parent_slot` - `(parent_id, child_idx)` pointing to `leaf_pair`.
+/// * `leaf_pair` - `(leaf_id, leaf)` of the underfull leaf node.
+fn rebalance_leaf_underflow(
+    pager: &mut Pager,
+    key_id: KeyIndexId,
+    path: Vec<(PageId, usize)>,
+    parent_slot: (PageId, usize),
+    leaf_pair: (PageId, BTreeLeafNode),
+) -> Result<()> {
+    let (parent_id, child_idx) = parent_slot;
+    let (leaf_id, leaf) = leaf_pair;
     let mut parent = read_internal_node(pager, parent_id)?;
     let (sep_idx, left_id, mut left_leaf, right_id, mut right_leaf) = if child_idx > 0 {
         let sib_id = parent
@@ -1069,34 +1091,49 @@ fn btree_remove(
         parent.separators.remove(sep_idx);
         parent.children.remove(sep_idx + 1);
         rebalance_internal_upward(pager, key_id, path, parent_id, parent)?;
-    } else {
-        if child_idx > 0 {
-            let borrowed = left_leaf.entries.pop().unwrap_or(LeafEntry {
-                key: Vec::new(),
-                seq: 0,
-                value: LeafValue::Inline(Vec::new()),
-            });
+    } else if child_idx > 0
+        && left_leaf.entries.len() >= 2
+        && left_leaf.entries.last().is_some_and(|e| {
+            right_leaf.payload_bytes() + e.encoded_byte_len() <= LEAF_PAYLOAD_CAPACITY
+        })
+    {
+        if let Some(borrowed) = left_leaf.entries.pop() {
             right_leaf.entries.insert(0, borrowed);
-        } else {
-            let borrowed = right_leaf.entries.remove(0);
-            left_leaf.entries.push(borrowed);
         }
-        let first_right = right_leaf.entries.first().cloned().unwrap_or(LeafEntry {
-            key: Vec::new(),
-            seq: 0,
-            value: LeafValue::Inline(Vec::new()),
-        });
-        let new_sep = SeparatorKey {
-            key: first_right.key,
-            seq: first_right.seq,
-        };
-        let _ = parent.separators.get_mut(sep_idx).map(|s| *s = new_sep);
+        if let Some(first_right) = right_leaf.entries.first() {
+            let new_sep = SeparatorKey {
+                key: first_right.key.clone(),
+                seq: first_right.seq,
+            };
+            let _ = parent.separators.get_mut(sep_idx).map(|s| *s = new_sep);
+        }
         pager.stage_raw_page(left_id, left_leaf.encode_page(left_id));
         pager.stage_raw_page(right_id, right_leaf.encode_page(right_id));
         pager.stage_raw_page(parent_id, parent.encode_page(parent_id));
+    } else if child_idx == 0
+        && right_leaf.entries.len() >= 2
+        && right_leaf.entries.first().is_some_and(|e| {
+            left_leaf.payload_bytes() + e.encoded_byte_len() <= LEAF_PAYLOAD_CAPACITY
+        })
+    {
+        let borrowed = right_leaf.entries.remove(0);
+        left_leaf.entries.push(borrowed);
+        if let Some(first_right) = right_leaf.entries.first() {
+            let new_sep = SeparatorKey {
+                key: first_right.key.clone(),
+                seq: first_right.seq,
+            };
+            let _ = parent.separators.get_mut(sep_idx).map(|s| *s = new_sep);
+        }
+        pager.stage_raw_page(left_id, left_leaf.encode_page(left_id));
+        pager.stage_raw_page(right_id, right_leaf.encode_page(right_id));
+        pager.stage_raw_page(parent_id, parent.encode_page(parent_id));
+    } else {
+        pager.stage_raw_page(left_id, left_leaf.encode_page(left_id));
+        pager.stage_raw_page(right_id, right_leaf.encode_page(right_id));
     }
 
-    Ok(Some(removed_bytes))
+    Ok(())
 }
 
 /// Iteratively rebalances internal ancestors after a child merge removes a separator from `node`.
@@ -1429,12 +1466,14 @@ struct AltRewritePlan {
     policy: DuplicateKeyPolicy,
     /// Previous collation-encoded alternate key.
     old_sort_key: Vec<u8>,
-    /// Previous FIFO sequence number in `alt_id`.
+    /// Previous FIFO sequence number in `alt_id` (`u64::MAX` when previously suppressed).
     old_seq: u64,
     /// Replacement collation-encoded alternate key.
     new_sort_key: Vec<u8>,
-    /// `true` when `new_sort_key != old_sort_key`.
-    changed: bool,
+    /// Whether the old alternate B+Tree entry must be removed.
+    remove_old: bool,
+    /// Whether the new alternate B+Tree entry must be inserted.
+    insert_new: bool,
 }
 
 /// Direction of a sequential `READ` operation.
@@ -1446,16 +1485,34 @@ enum SeqReadDir {
     Previous,
 }
 
+/// Dialect policy governing when File Status `"02"` (`SuccessDuplicateKey02`) is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DuplicateStatusPolicy {
+    /// ISO COBOL-85/2023: report `"02"` on `WRITE`, `REWRITE`, sequential `READ`, and random `READ` when duplicates exist.
+    #[default]
+    Iso85,
+    /// `GnuCOBOL` BDB/VBISAM: report `"00"` on random `READ` and on `REWRITE` when duplicate alternate keys are unchanged.
+    GnuBdb,
+}
+
 /// Stateful pure-Rust COBOL `ORGANIZATION IS INDEXED` (`ISAM`) file connector (`Milestone M15`).
 pub struct IsamFile {
     /// Storage factory creating/reopening `PageIo` handles.
     factory: Box<dyn PageIoFactory>,
-    /// Declared `FD` / `SELECT` schema metadata.
+    /// Original declared `FD` / `SELECT` schema metadata.
+    declared_schema: IsamSchema,
+    /// Effective active [`IsamSchema`] (may include undeclared physical alternate keys when `!strict_keycheck`).
     schema: IsamSchema,
+    /// Optional mapping from declared alternate ordinal (`0..N`) to physical [`KeyIndexId`] under `!strict_keycheck`.
+    key_id_remap: Option<Vec<KeyIndexId>>,
     /// Configured `ACCESS MODE` (`Sequential`, `Random`, or `Dynamic`).
     access_mode: IsamAccessMode,
     /// `SELECT` vs `SELECT OPTIONAL` behavior.
     optionality: FileOptionality,
+    /// Whether `OPEN` requires all physical alternate keys to be declared (`COB_KEYCHECK`).
+    strict_keycheck: bool,
+    /// Dialect duplicate-key `"02"` reporting policy (`Iso85` vs `GnuBdb`).
+    duplicate_status_policy: DuplicateStatusPolicy,
     /// Set to `true` after `CLOSE WITH LOCK`, causing subsequent `OPEN` to return `"38"`.
     closed_with_lock: bool,
     /// Active open session (`None` when closed).
@@ -1524,17 +1581,40 @@ impl IsamFile {
         access_mode: IsamAccessMode,
         optionality: FileOptionality,
     ) -> Self {
+        let declared_schema = schema.clone();
         Self {
             factory,
+            declared_schema,
             schema,
+            key_id_remap: None,
             access_mode,
             optionality,
+            strict_keycheck: true,
+            duplicate_status_policy: DuplicateStatusPolicy::Iso85,
             closed_with_lock: false,
             session: None,
         }
     }
 
-    /// Returns the declared [`IsamSchema`] of this file connector.
+    /// Configures whether `OPEN` enforces exact alternate-key declaration parity (`COB_KEYCHECK`).
+    ///
+    /// # Arguments
+    ///
+    /// * `strict` - `true` to require exact alternate-key match on `OPEN`, `false` to allow subsets.
+    pub const fn set_strict_keycheck(&mut self, strict: bool) {
+        self.strict_keycheck = strict;
+    }
+
+    /// Configures the [`DuplicateStatusPolicy`] (`Iso85` vs `GnuBdb`) for random `READ` and `REWRITE`.
+    ///
+    /// # Arguments
+    ///
+    /// * `policy` - Duplicate-key `"02"` reporting policy.
+    pub const fn set_duplicate_status_policy(&mut self, policy: DuplicateStatusPolicy) {
+        self.duplicate_status_policy = policy;
+    }
+
+    /// Returns the effective [`IsamSchema`] of this file connector.
     #[must_use]
     pub const fn schema(&self) -> &IsamSchema {
         &self.schema
@@ -1561,6 +1641,58 @@ impl IsamFile {
         }
     }
 
+    /// Translates a caller-supplied declared [`KeyIndexId`] into the active physical [`KeyIndexId`].
+    ///
+    /// # Arguments
+    ///
+    /// * `declared` - Declared primary (`0`) or alternate (`1..=16`) key selector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `declared` exceeds the declared key count.
+    fn remap_declared_key_id(&self, declared: KeyIndexId) -> Result<KeyIndexId> {
+        if declared == KeyIndexId::PRIMARY {
+            return Ok(KeyIndexId::PRIMARY);
+        }
+        let Some(remap) = &self.key_id_remap else {
+            return Ok(declared);
+        };
+        let ord = usize::from(declared.as_u16().saturating_sub(1));
+        remap
+            .get(ord)
+            .copied()
+            .ok_or_else(|| CoblangError::InvalidDomainValue {
+                domain_type: "KeyIndexId",
+                value: declared.as_u16().to_string(),
+                reason: format!("alternate key index exceeds declared count {}", remap.len()),
+            })
+    }
+
+    /// Validates `opened` against `self.declared_schema` under `self.strict_keycheck`, updating
+    /// `self.schema` and `self.key_id_remap`.
+    ///
+    /// # Arguments
+    ///
+    /// * `physical` - Persisted [`IsamSchema`] decoded from `PageId::HEADER`.
+    fn apply_opened_schema_validation(&mut self, physical: &IsamSchema) -> bool {
+        if self.strict_keycheck {
+            if !self.declared_schema.is_compatible_with(physical) {
+                return false;
+            }
+            self.schema = self.declared_schema.clone();
+            self.key_id_remap = None;
+            true
+        } else if self.declared_schema.collating().id() == physical.collating().id()
+            && let Some((merged, remap)) = self.declared_schema.merged_effective_schema(physical)
+        {
+            self.schema = merged;
+            self.key_id_remap = Some(remap);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Executes COBOL `OPEN <mode>` on this indexed file connector.
     ///
     /// # Arguments
@@ -1583,6 +1715,8 @@ impl IsamFile {
 
         match mode {
             IsamOpenMode::Output => {
+                self.schema = self.declared_schema.clone();
+                self.key_id_remap = None;
                 let io = self.factory.create_truncated()?;
                 let pager = Pager::create_new(io, self.schema.clone())?;
                 self.session = Some(SessionState::Active(Box::new(ActiveSession {
@@ -1596,77 +1730,150 @@ impl IsamFile {
                 })));
                 Ok(FileStatusKind::Success00)
             }
-            IsamOpenMode::Input => {
-                if !self.factory.exists() {
-                    if self.optionality == FileOptionality::Optional {
-                        self.session =
-                            Some(SessionState::OptionalMissingInput { exhausted: false });
-                        return Ok(FileStatusKind::SuccessOptionalFile05);
-                    }
-                    return Ok(FileStatusKind::FileNotFound35);
-                }
-                let io = self.factory.open_existing(DiskAccessPerm::ReadOnly)?;
-                let pager = Pager::open_existing(io)?;
-                if !self.schema.is_compatible_with(&pager.header().schema) {
-                    return Ok(FileStatusKind::AttributeConflict39);
-                }
-                self.session = Some(SessionState::Active(Box::new(ActiveSession {
-                    mode,
-                    pager,
-                    epochs: [0; MAX_ALTERNATE_KEYS + 1],
-                    key_of_ref: KeyIndexId::PRIMARY,
-                    fpi: FpiPosition::BeforeFirst,
-                    last_read_primary_key: None,
-                    last_seq_written_primary_key: None,
-                })));
-                Ok(FileStatusKind::Success00)
-            }
-            IsamOpenMode::Io | IsamOpenMode::Extend => {
-                let (mut pager, status) = if self.factory.exists() {
-                    let io = self.factory.open_existing(DiskAccessPerm::ReadWrite)?;
-                    let opened = Pager::open_existing(io)?;
-                    if !self.schema.is_compatible_with(&opened.header().schema) {
-                        return Ok(FileStatusKind::AttributeConflict39);
-                    }
-                    (opened, FileStatusKind::Success00)
-                } else if self.optionality == FileOptionality::Optional {
-                    let io = self.factory.create_truncated()?;
-                    let created = Pager::create_new(io, self.schema.clone())?;
-                    (created, FileStatusKind::SuccessOptionalFile05)
-                } else {
-                    return Ok(FileStatusKind::FileNotFound35);
-                };
-
-                let last_seq_written_primary_key = if mode == IsamOpenMode::Extend {
-                    let max_bound = vec![0xFF_u8; MAX_KEY_BYTES];
-                    seek_upper_bound(
-                        &mut pager,
-                        KeyIndexId::PRIMARY,
-                        &max_bound,
-                        u64::MAX,
-                        BoundInclusion::Inclusive,
-                    )?
-                    .map(|loc| loc.entry.key)
-                } else {
-                    None
-                };
-
-                self.session = Some(SessionState::Active(Box::new(ActiveSession {
-                    mode,
-                    pager,
-                    epochs: [0; MAX_ALTERNATE_KEYS + 1],
-                    key_of_ref: KeyIndexId::PRIMARY,
-                    fpi: if mode == IsamOpenMode::Io {
-                        FpiPosition::BeforeFirst
-                    } else {
-                        FpiPosition::ExhaustedOrInvalid
-                    },
-                    last_read_primary_key: None,
-                    last_seq_written_primary_key,
-                })));
-                Ok(status)
-            }
+            IsamOpenMode::Input => self.open_input_session(),
+            IsamOpenMode::Io | IsamOpenMode::Extend => self.open_read_write_session(mode),
         }
+    }
+
+    /// Opens an `INPUT` session against an existing or optional-missing `COBLISAM` backing store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] on storage I/O or page-checksum corruption.
+    fn open_input_session(&mut self) -> Result<FileStatusKind> {
+        if !self.factory.exists() {
+            if self.optionality == FileOptionality::Optional {
+                self.schema = self.declared_schema.clone();
+                self.key_id_remap = None;
+                self.session = Some(SessionState::OptionalMissingInput { exhausted: false });
+                return Ok(FileStatusKind::SuccessOptionalFile05);
+            }
+            return Ok(FileStatusKind::FileNotFound35);
+        }
+        let io = self.factory.open_existing(DiskAccessPerm::ReadOnly)?;
+        let pager = Pager::open_existing(io)?;
+        if !self.apply_opened_schema_validation(&pager.header().schema) {
+            return Ok(FileStatusKind::AttributeConflict39);
+        }
+        self.session = Some(SessionState::Active(Box::new(ActiveSession {
+            mode: IsamOpenMode::Input,
+            pager,
+            epochs: [0; MAX_ALTERNATE_KEYS + 1],
+            key_of_ref: KeyIndexId::PRIMARY,
+            fpi: FpiPosition::BeforeFirst,
+            last_read_primary_key: None,
+            last_seq_written_primary_key: None,
+        })));
+        Ok(FileStatusKind::Success00)
+    }
+
+    /// Opens an `I-O` or `EXTEND` session against an existing or optional-created `COBLISAM` backing store.
+    ///
+    /// # Arguments
+    ///
+    /// * `mode` - `IsamOpenMode::Io` or `IsamOpenMode::Extend`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] on storage I/O or page-checksum corruption.
+    fn open_read_write_session(&mut self, mode: IsamOpenMode) -> Result<FileStatusKind> {
+        let (mut pager, status) = if self.factory.exists() {
+            let io = self.factory.open_existing(DiskAccessPerm::ReadWrite)?;
+            let opened = Pager::open_existing(io)?;
+            if !self.apply_opened_schema_validation(&opened.header().schema) {
+                return Ok(FileStatusKind::AttributeConflict39);
+            }
+            (opened, FileStatusKind::Success00)
+        } else if self.optionality == FileOptionality::Optional {
+            self.schema = self.declared_schema.clone();
+            self.key_id_remap = None;
+            let io = self.factory.create_truncated()?;
+            let created = Pager::create_new(io, self.schema.clone())?;
+            (created, FileStatusKind::SuccessOptionalFile05)
+        } else {
+            return Ok(FileStatusKind::FileNotFound35);
+        };
+
+        let last_seq_written_primary_key = if mode == IsamOpenMode::Extend {
+            let max_bound = vec![0xFF_u8; MAX_KEY_BYTES];
+            seek_upper_bound(
+                &mut pager,
+                KeyIndexId::PRIMARY,
+                &max_bound,
+                u64::MAX,
+                BoundInclusion::Inclusive,
+            )?
+            .map(|loc| loc.entry.key)
+        } else {
+            None
+        };
+
+        self.session = Some(SessionState::Active(Box::new(ActiveSession {
+            mode,
+            pager,
+            epochs: [0; MAX_ALTERNATE_KEYS + 1],
+            key_of_ref: KeyIndexId::PRIMARY,
+            fpi: if mode == IsamOpenMode::Io {
+                FpiPosition::BeforeFirst
+            } else {
+                FpiPosition::ExhaustedOrInvalid
+            },
+            last_read_primary_key: None,
+            last_seq_written_primary_key,
+        })));
+        Ok(status)
+    }
+
+    /// Reopens an existing `COBLISAM` backing store after transactional `ROLLBACK`, preserving `mode`
+    /// (`Output`, `Io`, `Extend`, or `Input`) without truncating committed pages.
+    ///
+    /// # Arguments
+    ///
+    /// * `mode` - Active [`IsamOpenMode`] to restore on the reopened session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] on storage I/O or page-checksum corruption.
+    pub fn reopen_after_rollback(&mut self, mode: IsamOpenMode) -> Result<FileStatusKind> {
+        let _ = self.session.take();
+        if mode == IsamOpenMode::Input {
+            return self.open_input_session();
+        }
+        let io = self.factory.open_existing(DiskAccessPerm::ReadWrite)?;
+        let mut pager = Pager::open_existing(io)?;
+        if !self.apply_opened_schema_validation(&pager.header().schema) {
+            return Ok(FileStatusKind::AttributeConflict39);
+        }
+        let last_seq_written_primary_key =
+            if matches!(mode, IsamOpenMode::Output | IsamOpenMode::Extend)
+                && self.access_mode == IsamAccessMode::Sequential
+            {
+                let max_bound = vec![0xFF_u8; MAX_KEY_BYTES];
+                seek_upper_bound(
+                    &mut pager,
+                    KeyIndexId::PRIMARY,
+                    &max_bound,
+                    u64::MAX,
+                    BoundInclusion::Inclusive,
+                )?
+                .map(|loc| loc.entry.key)
+            } else {
+                None
+            };
+        self.session = Some(SessionState::Active(Box::new(ActiveSession {
+            mode,
+            pager,
+            epochs: [0; MAX_ALTERNATE_KEYS + 1],
+            key_of_ref: KeyIndexId::PRIMARY,
+            fpi: if mode == IsamOpenMode::Io {
+                FpiPosition::BeforeFirst
+            } else {
+                FpiPosition::ExhaustedOrInvalid
+            },
+            last_read_primary_key: None,
+            last_seq_written_primary_key,
+        })));
+        Ok(FileStatusKind::Success00)
     }
 
     /// Executes COBOL `CLOSE` (`Normal` or `WithLock`) on this connector.
@@ -1702,6 +1909,7 @@ impl IsamFile {
         relation: StartRelation,
         partial_raw_key: &[u8],
     ) -> Result<FileStatusKind> {
+        let key_id = self.remap_declared_key_id(key_id)?;
         let key_spec = self.schema.key_spec(key_id)?;
         let full_len = key_spec.total_byte_len();
         if partial_raw_key.is_empty() || partial_raw_key.len() > full_len {
@@ -1711,7 +1919,7 @@ impl IsamFile {
                 reason: format!("START key prefix length must be in 1..={full_len}"),
             });
         }
-        let encoded_prefix = self.schema.collating().encode_key(partial_raw_key);
+        let encoded_prefix = self.schema.encode_key_for_spec(key_spec, partial_raw_key);
 
         if self.access_mode == IsamAccessMode::Random {
             return Ok(FileStatusKind::ReadWrongOpenMode47);
@@ -1728,6 +1936,13 @@ impl IsamFile {
             return Ok(FileStatusKind::ReadWrongOpenMode47);
         }
         sess.last_read_primary_key = None;
+        if relation == StartRelation::Equal
+            && partial_raw_key.len() == full_len
+            && key_spec.is_suppressed(partial_raw_key)
+        {
+            sess.fpi = FpiPosition::ExhaustedOrInvalid;
+            return Ok(FileStatusKind::RecordNotFound23);
+        }
 
         let mut padded_max = encoded_prefix.clone();
         padded_max.resize(full_len, 0xFF);
@@ -1908,6 +2123,7 @@ impl IsamFile {
         key_id: KeyIndexId,
         raw_key: &[u8],
     ) -> Result<(FileStatusKind, Option<Vec<u8>>)> {
+        let key_id = self.remap_declared_key_id(key_id)?;
         let key_spec = self.schema.key_spec(key_id)?;
         if raw_key.len() != key_spec.total_byte_len() {
             return Err(CoblangError::InvalidDomainValue {
@@ -1919,7 +2135,7 @@ impl IsamFile {
                 ),
             });
         }
-        let sort_key = self.schema.collating().encode_key(raw_key);
+        let sort_key = self.schema.encode_key_for_spec(key_spec, raw_key);
 
         if self.access_mode == IsamAccessMode::Sequential {
             return Ok((FileStatusKind::ReadWrongOpenMode47, None));
@@ -1937,6 +2153,10 @@ impl IsamFile {
         }
         sess.last_read_primary_key = None;
         sess.key_of_ref = key_id;
+        if key_spec.is_suppressed(raw_key) {
+            sess.fpi = FpiPosition::ExhaustedOrInvalid;
+            return Ok((FileStatusKind::RecordNotFound23, None));
+        }
 
         let found = seek_lower_bound(
             &mut sess.pager,
@@ -1954,7 +2174,9 @@ impl IsamFile {
 
         let (primary_sort_key, record_bytes) =
             resolve_located_record(&mut sess.pager, &self.schema, key_id, &loc.entry)?;
-        let has_more_dups = if key_spec.duplicates() == DuplicateKeyPolicy::AllowedFifo {
+        let has_more_dups = if self.duplicate_status_policy == DuplicateStatusPolicy::Iso85
+            && key_spec.duplicates() == DuplicateKeyPolicy::AllowedFifo
+        {
             step_leaf_next(&mut sess.pager, loc.leaf_id, loc.slot)?
                 .is_some_and(|n| n.entry.key == loc.entry.key)
         } else {
@@ -2020,7 +2242,9 @@ impl IsamFile {
             .schema
             .primary_key()
             .extract_within_validated_record(record);
-        let primary_sort_key = self.schema.collating().encode_key(&primary_raw);
+        let primary_sort_key = self
+            .schema
+            .encode_key_for_spec(self.schema.primary_key(), &primary_raw);
 
         if self.access_mode == IsamAccessMode::Sequential
             && let Some(prev) = &sess.last_seq_written_primary_key
@@ -2048,7 +2272,11 @@ impl IsamFile {
         for (ord, alt_spec) in self.schema.alternate_keys().iter().enumerate() {
             let alt_id = KeyIndexId::from_validated_ordinal(u16::try_from(ord).unwrap_or(0));
             let raw_alt = alt_spec.extract_within_validated_record(record);
-            let sort_alt = self.schema.collating().encode_key(&raw_alt);
+            if alt_spec.is_suppressed(&raw_alt) {
+                encoded_alt_keys.push((alt_id, alt_spec.duplicates(), None));
+                continue;
+            }
+            let sort_alt = self.schema.encode_key_for_spec(alt_spec, &raw_alt);
             if seek_lower_bound(
                 &mut sess.pager,
                 alt_id,
@@ -2063,7 +2291,7 @@ impl IsamFile {
                     DuplicateKeyPolicy::AllowedFifo => had_allowed_duplicate = true,
                 }
             }
-            encoded_alt_keys.push((alt_id, alt_spec.duplicates(), sort_alt));
+            encoded_alt_keys.push((alt_id, alt_spec.duplicates(), Some(sort_alt)));
         }
 
         commit_write_trees(sess, &primary_sort_key, &encoded_alt_keys, record)?;
@@ -2106,7 +2334,9 @@ impl IsamFile {
             .schema
             .primary_key()
             .extract_within_validated_record(record);
-        let primary_sort_key = self.schema.collating().encode_key(&primary_raw);
+        let primary_sort_key = self
+            .schema
+            .encode_key_for_spec(self.schema.primary_key(), &primary_raw);
 
         if self.access_mode == IsamAccessMode::Sequential
             && prior_read_pk.as_ref() != Some(&primary_sort_key)
@@ -2137,6 +2367,7 @@ impl IsamFile {
             &old_record,
             &old_alt_seqs,
             record,
+            self.duplicate_status_policy,
         )? {
             Ok(pair) => pair,
             Err(dup_status) => return Ok(dup_status),
@@ -2187,7 +2418,9 @@ impl IsamFile {
                 reason: format!("DELETE requires exact primary key length {pk_len}"),
             });
         }
-        let target_pk = self.schema.collating().encode_key(raw_primary_key);
+        let target_pk = self
+            .schema
+            .encode_key_for_spec(self.schema.primary_key(), raw_primary_key);
 
         let Some(SessionState::Active(sess)) = self.session.as_mut() else {
             return Ok(FileStatusKind::RewriteDeleteWrongOpenMode49);
@@ -2313,7 +2546,7 @@ fn locate_sequential_target(
 fn commit_write_trees(
     sess: &mut ActiveSession,
     primary_sort_key: &[u8],
-    encoded_alt_keys: &[(KeyIndexId, DuplicateKeyPolicy, Vec<u8>)],
+    encoded_alt_keys: &[(KeyIndexId, DuplicateKeyPolicy, Option<Vec<u8>>)],
     record: &[u8],
 ) -> Result<()> {
     let saved_epochs = sess.epochs;
@@ -2322,7 +2555,11 @@ fn commit_write_trees(
         let path_label = String::from(sess.pager.path_label());
         let fifo_seq = sess.pager.header_mut().alloc_dup_seq(&path_label)?;
         let mut alt_seqs = Vec::with_capacity(encoded_alt_keys.len());
-        for &(alt_id, policy, ref sort_alt) in encoded_alt_keys {
+        for &(alt_id, policy, ref sort_alt_opt) in encoded_alt_keys {
+            let Some(sort_alt) = sort_alt_opt else {
+                alt_seqs.push(u64::MAX);
+                continue;
+            };
             let seq = match policy {
                 DuplicateKeyPolicy::Unique => 0,
                 DuplicateKeyPolicy::AllowedFifo => fifo_seq,
@@ -2396,12 +2633,14 @@ fn count_key_up_to_two(pager: &mut Pager, alt_id: KeyIndexId, sort_key: &[u8]) -
 /// * `old_record` - Existing record bytes.
 /// * `old_alt_seqs` - Existing per-alternate-key FIFO sequence numbers.
 /// * `new_record` - Replacement record bytes.
+/// * `dup_policy` - Dialect duplicate-key `"02"` reporting policy.
 fn prepare_rewrite_plans(
     pager: &mut Pager,
     schema: &IsamSchema,
     old_record: &[u8],
     old_alt_seqs: &[u64],
     new_record: &[u8],
+    dup_policy: DuplicateStatusPolicy,
 ) -> Result<core::result::Result<(Vec<AltRewritePlan>, bool), FileStatusKind>> {
     let mut plans = Vec::with_capacity(schema.alternate_keys().len());
     let mut had_allowed_duplicate = false;
@@ -2409,23 +2648,41 @@ fn prepare_rewrite_plans(
     for (ord, alt_spec) in schema.alternate_keys().iter().enumerate() {
         let alt_id = KeyIndexId::from_validated_ordinal(u16::try_from(ord).unwrap_or(0));
         let old_raw = alt_spec.extract_within_validated_record(old_record);
-        let old_sort_key = schema.collating().encode_key(&old_raw);
         let old_seq = old_alt_seqs.get(ord).copied().unwrap_or(0);
+        let old_suppressed = old_seq == u64::MAX || alt_spec.is_suppressed(&old_raw);
+        let old_sort_key = schema.encode_key_for_spec(alt_spec, &old_raw);
 
         let new_raw = alt_spec.extract_within_validated_record(new_record);
-        let new_sort_key = schema.collating().encode_key(&new_raw);
-        let changed = new_sort_key != old_sort_key;
-        let existing_count = count_key_up_to_two(pager, alt_id, &new_sort_key)?;
+        let new_suppressed = alt_spec.is_suppressed(&new_raw);
+        let new_sort_key = schema.encode_key_for_spec(alt_spec, &new_raw);
 
-        if changed {
-            if existing_count >= 1 {
-                match alt_spec.duplicates() {
-                    DuplicateKeyPolicy::Unique => return Ok(Err(FileStatusKind::DuplicateKey22)),
-                    DuplicateKeyPolicy::AllowedFifo => had_allowed_duplicate = true,
-                }
+        let (remove_old, insert_new) = match (old_suppressed, new_suppressed) {
+            (true, true) => (false, false),
+            (false, true) => (true, false),
+            (true, false) => (false, true),
+            (false, false) => {
+                let changed = new_sort_key != old_sort_key;
+                (changed, changed)
             }
-        } else if alt_spec.duplicates() == DuplicateKeyPolicy::AllowedFifo && existing_count >= 2 {
-            had_allowed_duplicate = true;
+        };
+
+        if !new_suppressed {
+            let existing_count = count_key_up_to_two(pager, alt_id, &new_sort_key)?;
+            if insert_new {
+                if existing_count >= 1 {
+                    match alt_spec.duplicates() {
+                        DuplicateKeyPolicy::Unique => {
+                            return Ok(Err(FileStatusKind::DuplicateKey22));
+                        }
+                        DuplicateKeyPolicy::AllowedFifo => had_allowed_duplicate = true,
+                    }
+                }
+            } else if dup_policy == DuplicateStatusPolicy::Iso85
+                && alt_spec.duplicates() == DuplicateKeyPolicy::AllowedFifo
+                && existing_count >= 2
+            {
+                had_allowed_duplicate = true;
+            }
         }
 
         plans.push(AltRewritePlan {
@@ -2434,7 +2691,8 @@ fn prepare_rewrite_plans(
             old_sort_key,
             old_seq,
             new_sort_key,
-            changed,
+            remove_old,
+            insert_new,
         });
     }
     Ok(Ok((plans, had_allowed_duplicate)))
@@ -2461,33 +2719,40 @@ fn commit_rewrite_trees(
     let tx_res = (|| -> Result<()> {
         let mut new_alt_seqs = Vec::with_capacity(plans.len());
         for plan in plans {
-            if !plan.changed {
+            if !plan.remove_old && !plan.insert_new {
                 new_alt_seqs.push(plan.old_seq);
                 continue;
             }
             let ep_idx = usize::from(plan.alt_id.as_u16());
             let mut alt_ep = sess.epochs.get(ep_idx).copied().unwrap_or(0);
-            btree_remove(
-                &mut sess.pager,
-                plan.alt_id,
-                &plan.old_sort_key,
-                plan.old_seq,
-                &mut alt_ep,
-            )?;
-            let new_seq = match plan.policy {
-                DuplicateKeyPolicy::Unique => 0,
-                DuplicateKeyPolicy::AllowedFifo => {
-                    sess.pager.header_mut().alloc_dup_seq(path_label)?
-                }
+            if plan.remove_old {
+                btree_remove(
+                    &mut sess.pager,
+                    plan.alt_id,
+                    &plan.old_sort_key,
+                    plan.old_seq,
+                    &mut alt_ep,
+                )?;
+            }
+            let new_seq = if plan.insert_new {
+                let s = match plan.policy {
+                    DuplicateKeyPolicy::Unique => 0,
+                    DuplicateKeyPolicy::AllowedFifo => {
+                        sess.pager.header_mut().alloc_dup_seq(path_label)?
+                    }
+                };
+                btree_upsert(
+                    &mut sess.pager,
+                    plan.alt_id,
+                    plan.new_sort_key.clone(),
+                    s,
+                    primary_sort_key.to_vec(),
+                    &mut alt_ep,
+                )?;
+                s
+            } else {
+                u64::MAX
             };
-            btree_upsert(
-                &mut sess.pager,
-                plan.alt_id,
-                plan.new_sort_key.clone(),
-                new_seq,
-                primary_sort_key.to_vec(),
-                &mut alt_ep,
-            )?;
             let _ = sess.epochs.get_mut(ep_idx).map(|slot| *slot = alt_ep);
             new_alt_seqs.push(new_seq);
         }
@@ -2519,21 +2784,21 @@ fn commit_rewrite_trees(
 }
 
 /// Resolves a located B+Tree entry (from Primary or Alternate index) into `(primary_sort_key, record_bytes)`.
+/// Resolves a located [`LeafEntry`] to `(primary_sort_key, record_bytes)`.
 ///
 /// # Arguments
 ///
 /// * `pager` - Active [`Pager`].
-/// * `schema` - File [`IsamSchema`].
 /// * `key_id` - Index from which `entry` was read.
 /// * `entry` - Located [`LeafEntry`].
 fn resolve_located_record(
     pager: &mut Pager,
-    schema: &IsamSchema,
+    _schema: &IsamSchema,
     key_id: KeyIndexId,
     entry: &LeafEntry,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let path_label = String::from(pager.path_label());
-    let alt_count = schema.alternate_keys().len();
+    let alt_count = pager.header().schema.alternate_keys().len();
     if key_id.is_primary() {
         let raw_val = resolve_leaf_value(pager, &entry.value)?;
         let (_, record) = decode_primary_value(&raw_val, alt_count, &path_label)?;
@@ -2600,10 +2865,13 @@ fn delete_by_encoded_primary_key(
         let (alt_seqs, old_record) = decode_primary_value(&removed_raw, alt_count, &path_label)?;
 
         for (ord, alt_spec) in schema.alternate_keys().iter().enumerate() {
-            let alt_id = KeyIndexId::from_validated_ordinal(u16::try_from(ord).unwrap_or(0));
-            let raw_alt = alt_spec.extract_within_validated_record(&old_record);
-            let sort_alt = schema.collating().encode_key(&raw_alt);
             let seq = alt_seqs.get(ord).copied().unwrap_or(0);
+            let raw_alt = alt_spec.extract_within_validated_record(&old_record);
+            if seq == u64::MAX || alt_spec.is_suppressed(&raw_alt) {
+                continue;
+            }
+            let alt_id = KeyIndexId::from_validated_ordinal(u16::try_from(ord).unwrap_or(0));
+            let sort_alt = schema.encode_key_for_spec(alt_spec, &raw_alt);
             let ep_idx = usize::from(alt_id.as_u16());
             let mut alt_ep = sess.epochs.get(ep_idx).copied().unwrap_or(0);
             btree_remove(&mut sess.pager, alt_id, &sort_alt, seq, &mut alt_ep)?;

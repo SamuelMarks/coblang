@@ -556,26 +556,11 @@ fn fp_sub(a: &FixedDecimal, b: &FixedDecimal) -> FixedDecimal {
 /// * `scale` - Target fractional digit count.
 #[must_use]
 fn fp_mul(a: &FixedDecimal, b: &FixedDecimal, scale: i16) -> FixedDecimal {
-    let (prod, st) = a
+    let (prod, _) = a
         .checked_mul(b)
-        .unwrap_or((FixedDecimal::ZERO, SizeErrorStatus::Overflowed));
-    if !st.is_error() {
-        return prod
-            .rescale(scale, RoundingMode::NearestAwayFromZero)
-            .map_or(prod, |(r, _)| r);
-    }
-    let a28 = a
-        .rescale(28, RoundingMode::NearestAwayFromZero)
-        .map_or(*a, |(r, _)| r);
-    let b28 = b
-        .rescale(28, RoundingMode::NearestAwayFromZero)
-        .map_or(*b, |(r, _)| r);
-    let (prod28, _) = a28
-        .checked_mul(&b28)
         .unwrap_or((FixedDecimal::ZERO, SizeErrorStatus::Exact));
-    prod28
-        .rescale(scale, RoundingMode::NearestAwayFromZero)
-        .map_or(prod28, |(r, _)| r)
+    prod.rescale(scale, RoundingMode::NearestAwayFromZero)
+        .map_or(prod, |(r, _)| r)
 }
 
 /// Divides `a / b` rounded to `scale` fractional digits.
@@ -898,4 +883,161 @@ fn eval_asin_work(arg: &FixedDecimal) -> FixedDecimal {
     let denom = eval_sqrt_work(&one_minus_x2, 38);
     let ratio = fp_div(&x_w, &denom, 38);
     eval_atan_work(&ratio)
+}
+
+/// Formats `val` via exact IEEE 754 `binary128` (113-bit significand) nearest-even rounding to 37 significant digits.
+///
+/// Matches `gcobol` `_Float128` `DISPLAY` formatting for `FUNCTION NUMVAL` (e.g. `123.4` ->
+/// `"123.4000000000000000000000000000000049"`, exact integers/dyadic fractions stripped of trailing zeros).
+///
+/// # Arguments
+///
+/// * `val` - Exact [`FixedDecimal`] value.
+#[must_use]
+pub fn math_format_decimal_f128(val: &FixedDecimal) -> String {
+    if let Ok((int_only, SizeErrorStatus::Exact)) = val.rescale(0, RoundingMode::Prohibited) {
+        return int_only.to_string();
+    }
+    let scale_u8 = u8::try_from(val.scale()).unwrap_or(38).min(38);
+    let norm = val
+        .rescale(i16::from(scale_u8), RoundingMode::NearestEven)
+        .map_or(*val, |(v, _)| v);
+    let n = norm.mantissa().magnitude();
+    let d = Uint256::pow10(scale_u8).unwrap_or(Uint256::from_u64(1));
+    let mut exp2 = uint256_bit_len(n) - uint256_bit_len(d);
+    let cmp_at_exp = if exp2 >= 0 {
+        n.cmp(&shl_uint256(d, u32::try_from(exp2).unwrap_or(0)))
+    } else {
+        shl_uint256(n, u32::try_from(-exp2).unwrap_or(0)).cmp(&d)
+    };
+    if cmp_at_exp.is_lt() {
+        exp2 -= 1;
+    }
+
+    let shift = 112 - exp2;
+    let (num, den) = if shift >= 0 {
+        (shl_uint256(n, u32::try_from(shift).unwrap_or(0)), d)
+    } else {
+        (n, shl_uint256(d, u32::try_from(-shift).unwrap_or(0)))
+    };
+    let sig = div_round_ties_to_even(num, den);
+
+    let (int_part, _) = n
+        .checked_div_rem(d)
+        .unwrap_or((Uint256::ZERO, Uint256::ZERO));
+    let int_digits = if int_part.is_zero() {
+        0_usize
+    } else {
+        int_part.to_decimal_digits().len()
+    };
+    let frac_digits = 37_usize.saturating_sub(int_digits).clamp(1, 36);
+    let pow10_f =
+        Uint256::pow10(u8::try_from(frac_digits).unwrap_or(34)).unwrap_or(Uint256::from_u64(1));
+    let prod = sig.checked_mul(pow10_f).unwrap_or(sig);
+    let dec_scaled = if shift <= 0 {
+        shl_uint256(prod, u32::try_from(-shift).unwrap_or(0))
+    } else {
+        let two_k = shl_uint256(Uint256::from_u64(1), u32::try_from(shift).unwrap_or(0));
+        div_round_ties_to_even(prod, two_k)
+    };
+
+    let raw_digits = dec_scaled.to_decimal_digits();
+    let mut out = String::with_capacity(42);
+    if val.is_negative() {
+        out.push('-');
+    }
+    if raw_digits.len() <= frac_digits {
+        out.push_str("0.");
+        for _ in 0..(frac_digits - raw_digits.len()) {
+            out.push('0');
+        }
+        for &b in &raw_digits {
+            out.push(char::from(b));
+        }
+    } else {
+        let split = raw_digits.len() - frac_digits;
+        for &b in raw_digits.get(..split).unwrap_or(&[]) {
+            out.push(char::from(b));
+        }
+        out.push('.');
+        for &b in raw_digits.get(split..).unwrap_or(&[]) {
+            out.push(char::from(b));
+        }
+    }
+    while out.ends_with('0') {
+        let _ = out.pop();
+    }
+    if out.ends_with('.') {
+        let _ = out.pop();
+    }
+    out
+}
+
+/// Computes `round_ties_to_even(num / den)` for `den > 0`.
+///
+/// # Arguments
+///
+/// * `num` - Unsigned 256-bit dividend.
+/// * `den` - Non-zero unsigned 256-bit divisor.
+#[must_use]
+fn div_round_ties_to_even(num: Uint256, den: Uint256) -> Uint256 {
+    let (q, rem) = num
+        .checked_div_rem(den)
+        .unwrap_or((Uint256::ZERO, Uint256::ZERO));
+    let ord = rem.cmp_double_to(den);
+    if ord.is_gt() || (ord.is_eq() && q.is_odd()) {
+        q.checked_add(Uint256::from_u64(1)).unwrap_or(q)
+    } else {
+        q
+    }
+}
+
+/// Returns the bit length (`0..=256`) of `v`.
+///
+/// # Arguments
+///
+/// * `v` - Unsigned 256-bit integer.
+#[must_use]
+const fn uint256_bit_len(v: Uint256) -> i32 {
+    let [l0, l1, l2, l3] = v.limbs();
+    if l3 != 0 {
+        256 - l3.leading_zeros().cast_signed()
+    } else if l2 != 0 {
+        192 - l2.leading_zeros().cast_signed()
+    } else if l1 != 0 {
+        128 - l1.leading_zeros().cast_signed()
+    } else {
+        64 - l0.leading_zeros().cast_signed()
+    }
+}
+
+/// Left-shifts `v` by `bits` (`0..256`), truncating bits shifted past 256.
+///
+/// # Arguments
+///
+/// * `v` - Unsigned 256-bit integer.
+/// * `bits` - Bit shift count (`< 256`).
+#[must_use]
+fn shl_uint256(v: Uint256, bits: u32) -> Uint256 {
+    if bits == 0 {
+        return v;
+    }
+    let src = v.limbs();
+    let ws = (bits / 64) as usize;
+    let bit_shift = bits % 64;
+    let mut dst = [0_u64; 4];
+    for (i, slot) in dst.iter_mut().enumerate() {
+        if let Some(src_idx) = i.checked_sub(ws) {
+            let lo = src.get(src_idx).copied().unwrap_or(0) << bit_shift;
+            let hi = if bit_shift > 0
+                && let Some(prev_idx) = src_idx.checked_sub(1)
+            {
+                src.get(prev_idx).copied().unwrap_or(0) >> (64 - bit_shift)
+            } else {
+                0
+            };
+            *slot = lo | hi;
+        }
+    }
+    Uint256::from_limbs(dst)
 }

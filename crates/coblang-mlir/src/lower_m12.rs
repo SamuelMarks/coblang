@@ -50,13 +50,15 @@ pub(crate) fn emit_m12_module_enter<'ctx, 'b, 'e: 'b>(
         .interner
         .resolve_original(prog_ctx.prog.name)
         .unwrap_or("MAIN");
+    let mut mod_spec = String::from(mod_orig);
+    collect_nested_program_names(&prog_ctx.prog.nested, state.interner, &mut mod_spec);
     let resolved = state.source_map.resolve_span(prog_ctx.prog.span)?;
     let src_base = std::path::Path::new(&resolved.file_path)
         .file_name()
         .map_or(resolved.file_path.as_str(), |f| {
             f.to_str().unwrap_or("source.cob")
         });
-    let (mp, ml) = emit_const_slice(mod_orig.as_bytes(), block, prog_ctx, state, loc)?;
+    let (mp, ml) = emit_const_slice(mod_spec.as_bytes(), block, prog_ctx, state, loc)?;
     let (sp, sl) = emit_const_slice(src_base.as_bytes(), block, prog_ctx, state, loc)?;
     let _ = emit_rt_call(
         RtDispatchTarget::M12EnterModule,
@@ -67,6 +69,27 @@ pub(crate) fn emit_m12_module_enter<'ctx, 'b, 'e: 'b>(
         loc,
     )?;
     Ok(())
+}
+
+/// Appends `\t<nested_program_id>` entries for all transitive nested programs under `nested`.
+///
+/// # Arguments
+///
+/// * `nested` - Nested [`coblang_hir::HirProgram`] slice.
+/// * `interner` - Shared [`coblang_diag::SymbolInterner`].
+/// * `out` - Destination tab-delimited registration string.
+fn collect_nested_program_names(
+    nested: &[coblang_hir::HirProgram],
+    interner: &coblang_diag::SymbolInterner,
+    out: &mut String,
+) {
+    for child in nested {
+        if let Ok(orig) = interner.resolve_original(child.name) {
+            out.push('\t');
+            out.push_str(orig);
+        }
+        collect_nested_program_names(&child.nested, interner, out);
+    }
 }
 
 /// Lowers `HirM12FunctionCall` as a 5-value `MOVE` / comparison source tuple
@@ -151,7 +174,8 @@ pub(crate) fn lower_m12_call_move_source<'ctx, 'b, 'e: 'b>(
         return Ok((kv, p, l, empty_ptr, zero_i64));
     }
 
-    let (ptr, len_i64) = eval_intrinsic_bytes_with_refmod(call, block, prog_ctx, state, loc)?;
+    let (ptr, len_i64) =
+        eval_intrinsic_bytes_with_refmod(call, false, block, prog_ctx, state, loc)?;
     let kind = if matches!(call.return_ty, HirType::National { .. }) {
         RuntimeMoveSourceKind::NationalLiteral
     } else {
@@ -238,6 +262,13 @@ pub(crate) fn pre_eval_m12_for_display<'ctx, 'b, 'e: 'b>(
     loc: Location<'ctx>,
 ) -> Result<M12DisplayPreEval<'ctx, 'b>> {
     if let HirM12Callee::UserDefined { external_name } = call.callee {
+        if call.refmod.is_none() && matches!(call.return_ty, HirType::BinaryInt { .. }) {
+            let _ = emit_rt_call(RtDispatchTarget::DecBegin, &[], block, prog_ctx, state, loc)?;
+            emit_m12_call_decimal(call, block, prog_ctx, state, loc)?;
+            let (p, l) =
+                emit_format_top_decimal(1, 0, &call.return_ty, block, prog_ctx, state, loc)?;
+            return Ok((p, l, None));
+        }
         let (raw_ptr, raw_len) =
             eval_udf_call_raw(external_name, call, block, prog_ctx, state, loc)?;
         if let Some(rm) = &call.refmod {
@@ -269,20 +300,38 @@ pub(crate) fn pre_eval_m12_for_display<'ctx, 'b, 'e: 'b>(
         call.return_ty.category(),
         DataCategory::Numeric | DataCategory::Index
     ) {
+        let is_iso2023 = call.args.iter().any(|a| {
+            matches!(
+                a,
+                HirM12Arg::Keyword(s)
+                    if matches!(state.interner.resolve_canonical(*s), Ok("__ISO2023__"))
+            )
+        });
+        let disp_mode = if is_iso2023 { 3 } else { 1 };
         let _ = emit_rt_call(RtDispatchTarget::DecBegin, &[], block, prog_ctx, state, loc)?;
         emit_m12_call_decimal(call, block, prog_ctx, state, loc)?;
         let abi_code = intrinsic_abi_code(&call.callee);
-        let (p, l) =
-            emit_format_top_decimal(1, abi_code, &call.return_ty, block, prog_ctx, state, loc)?;
+        let (p, l) = emit_format_top_decimal(
+            disp_mode,
+            abi_code,
+            &call.return_ty,
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )?;
         return Ok((p, l, None));
     }
 
-    let (ptr, len_i64) = eval_intrinsic_bytes_with_refmod(call, block, prog_ctx, state, loc)?;
     if matches!(call.return_ty, HirType::National { .. }) {
+        let (ptr, len_i64) =
+            eval_intrinsic_bytes_with_refmod(call, true, block, prog_ctx, state, loc)?;
         let spec = make_runtime_field_spec(call.return_ty.clone(), prog_ctx.prog.formatting);
         let spec_pair = emit_spec_slice(&spec, block, prog_ctx, state, loc)?;
         return Ok((ptr, len_i64, Some(spec_pair)));
     }
+    let (ptr, len_i64) =
+        eval_intrinsic_bytes_with_refmod(call, false, block, prog_ctx, state, loc)?;
     Ok((ptr, len_i64, None))
 }
 
@@ -291,18 +340,31 @@ pub(crate) fn pre_eval_m12_for_display<'ctx, 'b, 'e: 'b>(
 /// # Arguments
 ///
 /// * `call` - Lowered [`HirM12FunctionCall`].
+/// * `display_nat_le` - Whether to request UTF-16LE output byte order via `__DISPLAY_NAT_LE__`.
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
 fn eval_intrinsic_bytes_with_refmod<'ctx, 'b, 'e: 'b>(
     call: &HirM12FunctionCall,
+    display_nat_le: bool,
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<(Value<'ctx, 'b>, Value<'ctx, 'b>)> {
     stage_intrinsic_frame(call, block, prog_ctx, state, loc)?;
+    if display_nat_le {
+        let (kp, kl) = emit_const_slice(b"__DISPLAY_NAT_LE__", block, prog_ctx, state, loc)?;
+        let _ = emit_rt_call(
+            RtDispatchTarget::M12PushKeywordArg,
+            &[kp, kl],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )?;
+    }
     let (out_ptr_slot, out_len_slot) = alloc_ptr_len_slots(prog_ctx, state, loc);
     let _ = emit_rt_call(
         RtDispatchTarget::M12EvalBytes,
@@ -597,16 +659,20 @@ fn stage_single_m12_arg<'ctx, 'b, 'e: 'b>(
             odo_place,
             elem_stride,
         } => {
-            let odo_v =
-                eval_expr_as_i64(&HirExpr::Place(odo_place.clone()), block, prog_ctx, state)?;
-            let stride_v = emit_i64(i64::from(*elem_stride), block, prog_ctx, state, loc);
             let base_v = emit_i64(i64::from(*base_bytes), block, prog_ctx, state, loc);
-            let prod = append_val(
-                block,
-                arith::muli(odo_v, stride_v, loc),
-                prog_ctx.fallback_val,
-            );
-            let tot = append_val(block, arith::addi(base_v, prod, loc), prog_ctx.fallback_val);
+            let tot = if *elem_stride == 0 {
+                base_v
+            } else {
+                let odo_v =
+                    eval_expr_as_i64(&HirExpr::Place(odo_place.clone()), block, prog_ctx, state)?;
+                let stride_v = emit_i64(i64::from(*elem_stride), block, prog_ctx, state, loc);
+                let prod = append_val(
+                    block,
+                    arith::muli(odo_v, stride_v, loc),
+                    prog_ctx.fallback_val,
+                );
+                append_val(block, arith::addi(base_v, prod, loc), prog_ctx.fallback_val)
+            };
             push_i64_onto_decimal_stack(tot, block, prog_ctx, state, loc)?;
             let _ = emit_rt_call(
                 RtDispatchTarget::M12PopDecArg,
@@ -701,6 +767,33 @@ fn stage_expr_m12_arg<'ctx, 'b, 'e: 'b>(
         let _ = emit_rt_call(
             RtDispatchTarget::M12PopDecArg,
             &[],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )?;
+    } else if let HirExpr::Const {
+        value: coblang_hir::HirConstValue::Figurative(fig),
+        ..
+    } = expr
+    {
+        let (sp_b, zr_b, qt_b) = match prog_ctx.prog.formatting.internal_charset {
+            coblang_hir::HirInternalCharset::Ebcdic => (0x40_u8, 0xF0_u8, 0x7F_u8),
+            coblang_hir::HirInternalCharset::Ascii => (b' ', b'0', b'"'),
+        };
+        let fig_bytes: &[u8] = match fig {
+            coblang_hir::HirFigurative::Space => core::slice::from_ref(&sp_b),
+            coblang_hir::HirFigurative::Zero => core::slice::from_ref(&zr_b),
+            coblang_hir::HirFigurative::Quote => core::slice::from_ref(&qt_b),
+            coblang_hir::HirFigurative::HighValue => &[0xFF],
+            coblang_hir::HirFigurative::LowValue | coblang_hir::HirFigurative::Null => &[0x00],
+            coblang_hir::HirFigurative::All(pat) => pat.as_slice(),
+        };
+        let (ptr, len_i64) = emit_const_slice(fig_bytes, block, prog_ctx, state, loc)?;
+        let z0 = emit_i32(0, block, prog_ctx, state, loc);
+        let _ = emit_rt_call(
+            RtDispatchTarget::M12PushBytesArg,
+            &[ptr, len_i64, z0],
             block,
             prog_ctx,
             state,
@@ -989,9 +1082,14 @@ fn eval_udf_call_raw<'ctx, 'b, 'e: 'b>(
     );
     // Zero/space-initialize `ret_buf` before invocation.
     let init_byte: u8 = if matches!(
-        call.return_ty.category(),
-        DataCategory::Numeric | DataCategory::Index
+        call.return_ty,
+        HirType::BinaryInt { .. }
+            | HirType::FloatBinary { .. }
+            | HirType::FloatDecimal { .. }
+            | HirType::Index
     ) {
+        0
+    } else if call.return_ty.category() == DataCategory::Numeric {
         b'0'
     } else {
         b' '
@@ -1526,7 +1624,7 @@ fn is_numeric_m12_expr(expr: &HirExpr) -> bool {
     )
 }
 
-/// Maps `HirType` to the `cat_code` expected by `coblang_rt_m12_push_bytes_arg`.
+/// Maps storage-backed `HirType` to the `cat_code` expected by `coblang_rt_m12_push_bytes_arg`.
 ///
 /// # Arguments
 ///
@@ -1534,7 +1632,7 @@ fn is_numeric_m12_expr(expr: &HirExpr) -> bool {
 #[must_use]
 const fn bytes_cat_code(ty: &HirType) -> i32 {
     match ty {
-        HirType::National { .. } | HirType::NationalEdited { .. } => 1,
+        HirType::National { .. } | HirType::NationalEdited { .. } => 4,
         HirType::Utf8 { .. } => 2,
         _ => 0,
     }
@@ -1549,7 +1647,11 @@ const fn bytes_cat_code(ty: &HirType) -> i32 {
 fn expr_bytes_cat_code(expr: &HirExpr) -> i32 {
     match expr {
         HirExpr::Place(pl) => bytes_cat_code(&pl.effective_ty),
-        HirExpr::M12Call(c) => bytes_cat_code(&c.return_ty),
+        HirExpr::M12Call(c) => match c.return_ty {
+            HirType::National { .. } | HirType::NationalEdited { .. } => 1,
+            HirType::Utf8 { .. } => 2,
+            _ => 0,
+        },
         HirExpr::Const {
             value: coblang_hir::HirConstValue::NationalBytes(_),
             ..

@@ -1290,6 +1290,7 @@ fn lower_program_func<'ctx>(
     let loc = prog_op.location();
     let sym_name = read_str_attr(prog_op, "sym_name");
     let raw_c_alias = read_str_attr(prog_op, "raw_c_alias");
+    let c_abi_params = read_str_attr(prog_op, "c_abi_params");
     let rc_slot_sym = read_str_attr(prog_op, "rc_slot_sym");
     let is_recursive = read_str_attr(prog_op, "recursivity") == "recursive";
 
@@ -1374,7 +1375,13 @@ fn lower_program_func<'ctx>(
     let _ = rw.out_module.body().append_operation(fn_op);
 
     if !raw_c_alias.is_empty() {
-        emit_c_alias_wrapper(rw, &sym_name, &raw_c_alias, fn_ty, i32_ty, loc);
+        emit_c_alias_wrapper(
+            rw,
+            (&sym_name, &raw_c_alias, &c_abi_params),
+            fn_ty,
+            i32_ty,
+            loc,
+        );
     }
     if let Some(encoded) = sym_name.strip_prefix("__coblang_prog_") {
         emit_cancel_reset_hook(rw, &sym_name, encoded, loc);
@@ -1553,17 +1560,17 @@ fn setup_program_exit_block<'a, 'ctx>(
     }
 }
 
-/// Emits a forwarding C-alias `func.func` calling `@<sym_name>() -> i32`.
+/// Emits a zero-parameter C-ABI alias function forwarding directly to `sym_name`.
 ///
 /// # Arguments
 ///
 /// * `rw` - Rewrite state.
-/// * `sym_name` - Canonical mangled target symbol.
-/// * `raw_c_alias` - Unprefixed C alias name.
+/// * `sym_name` - Internal canonical MLIR symbol name.
+/// * `raw_c_alias` - Unprefixed C-ABI symbol name.
 /// * `fn_ty` - `() -> i32` function type.
 /// * `i32_ty` - `i32` MLIR type.
 /// * `loc` - Source location.
-fn emit_c_alias_wrapper<'ctx>(
+fn emit_zero_arg_c_alias<'ctx>(
     rw: &LlvmRewriteState<'ctx>,
     sym_name: &str,
     raw_c_alias: &str,
@@ -1595,6 +1602,288 @@ fn emit_c_alias_wrapper<'ctx>(
         loc,
     );
     let _ = rw.out_module.body().append_operation(alias_fn);
+}
+
+/// Marshals all incoming C-ABI arguments of `alias_blk` into the `(ptr_word, meta_word)` array `arr_ptr`.
+///
+/// # Arguments
+///
+/// * `alias_blk` - Alias function entry block.
+/// * `raw` - MLIR context reference.
+/// * `tys` - `(i32_ty, i64_ty, ptr_ty)` MLIR types.
+/// * `specs` - Parameter ABI kind strings.
+/// * `arr_ptr` - Allocated `2 * argc` `i64` slot array.
+/// * `fb32` - Fallback `i32` SSA value.
+/// * `loc` - Source location.
+fn populate_c_alias_param_slots<'ctx, 'b>(
+    alias_blk: BlockRef<'ctx, 'b>,
+    raw: &melior::Context,
+    tys: (Type<'ctx>, Type<'ctx>, Type<'ctx>),
+    specs: &[&str],
+    arr_ptr: Value<'ctx, 'b>,
+    fb32: Value<'ctx, 'b>,
+    loc: Location<'ctx>,
+) {
+    let (_, i64_ty, ptr_ty) = tys;
+    for (idx, &spec) in specs.iter().enumerate() {
+        let Some(arg_val): Option<Value<'_, '_>> = alias_blk.argument(idx).ok().map(Into::into)
+        else {
+            continue;
+        };
+        let (pw, mw) = marshal_c_alias_param(alias_blk, raw, tys, spec, arg_val, fb32, loc);
+        let base_slot = i64::try_from(idx * 2).unwrap_or(0);
+        let idx0 = append_res0(
+            alias_blk,
+            arith::constant(raw, IntegerAttribute::new(i64_ty, base_slot).into(), loc),
+            fb32,
+        );
+        let idx1 = append_res0(
+            alias_blk,
+            arith::constant(
+                raw,
+                IntegerAttribute::new(i64_ty, base_slot + 1).into(),
+                loc,
+            ),
+            fb32,
+        );
+        let p0 = append_res0(
+            alias_blk,
+            llvm::get_element_ptr_dynamic(raw, arr_ptr, &[idx0], i64_ty, ptr_ty, loc),
+            fb32,
+        );
+        let p1 = append_res0(
+            alias_blk,
+            llvm::get_element_ptr_dynamic(raw, arr_ptr, &[idx1], i64_ty, ptr_ty, loc),
+            fb32,
+        );
+        let _ = alias_blk.append_operation(llvm::store(raw, pw, p0, loc, LoadStoreOptions::new()));
+        let _ = alias_blk.append_operation(llvm::store(raw, mw, p1, loc, LoadStoreOptions::new()));
+    }
+}
+
+/// Maps comma-separated C-ABI parameter kind tags into MLIR [`Type`]s.
+///
+/// # Arguments
+///
+/// * `raw` - MLIR context reference.
+/// * `specs` - Parameter ABI kind strings.
+/// * `i32_ty` - `i32` MLIR type.
+/// * `i64_ty` - `i64` MLIR type.
+/// * `ptr_ty` - `!llvm.ptr` MLIR type.
+fn resolve_c_alias_param_types<'ctx>(
+    raw: &'ctx melior::Context,
+    specs: &[&str],
+    i32_ty: Type<'ctx>,
+    i64_ty: Type<'ctx>,
+    ptr_ty: Type<'ctx>,
+) -> Vec<Type<'ctx>> {
+    let f32_ty: Type<'ctx> = Type::float32(raw);
+    let f64_ty: Type<'ctx> = Type::float64(raw);
+    specs
+        .iter()
+        .map(|s| match *s {
+            "val_i32" | "val_u32" => i32_ty,
+            "val_i64" => i64_ty,
+            "val_f32" => f32_ty,
+            "val_f64" => f64_ty,
+            _ => ptr_ty,
+        })
+        .collect()
+}
+
+/// Emits a C-ABI wrapper function forwarding native C calls into a COBOL program/entry symbol.
+///
+/// # Arguments
+///
+/// * `rw` - Rewrite state.
+/// * `names` - `(sym_name, raw_c_alias, c_abi_params)` tuple.
+/// * `fn_ty` - `() -> i32` function type for zero-argument aliases.
+/// * `i32_ty` - `i32` MLIR type.
+/// * `loc` - Source location.
+fn emit_c_alias_wrapper<'ctx>(
+    rw: &LlvmRewriteState<'ctx>,
+    names: (&str, &str, &str),
+    fn_ty: FunctionType<'ctx>,
+    i32_ty: Type<'ctx>,
+    loc: Location<'ctx>,
+) {
+    let (sym_name, raw_c_alias, c_abi_params) = names;
+    if c_abi_params.is_empty() {
+        emit_zero_arg_c_alias(rw, sym_name, raw_c_alias, fn_ty, i32_ty, loc);
+        return;
+    }
+
+    let raw = rw.ctx.raw();
+    let specs: Vec<&str> = c_abi_params.split(',').collect();
+    let ptr_ty = llvm_ptr_type(rw.ctx);
+    let i64_ty: Type<'_> = IntegerType::new(raw, 64).into();
+    let param_tys = resolve_c_alias_param_types(raw, &specs, i32_ty, i64_ty, ptr_ty);
+    let block_args: Vec<(Type<'_>, Location<'_>)> = param_tys.iter().map(|&t| (t, loc)).collect();
+    let alias_region = Region::new();
+    let alias_blk = alias_region.append_block(Block::new(&block_args));
+
+    let z32_op = alias_blk.append_operation(arith::constant(
+        raw,
+        IntegerAttribute::new(i32_ty, 0).into(),
+        loc,
+    ));
+    let Some(fb32): Option<Value<'_, '_>> = z32_op.result(0).ok().map(Into::into) else {
+        return;
+    };
+    let argc = i64::try_from(specs.len()).unwrap_or(0);
+    let argc_v = append_res0(
+        alias_blk,
+        arith::constant(raw, IntegerAttribute::new(i64_ty, argc).into(), loc),
+        fb32,
+    );
+    let slots_v = append_res0(
+        alias_blk,
+        arith::constant(raw, IntegerAttribute::new(i64_ty, argc * 2).into(), loc),
+        fb32,
+    );
+    let arr_ptr = append_res0(
+        alias_blk,
+        llvm::alloca(
+            raw,
+            slots_v,
+            ptr_ty,
+            loc,
+            AllocaOptions::new().elem_type(Some(TypeAttribute::new(i64_ty))),
+        ),
+        fb32,
+    );
+    populate_c_alias_param_slots(
+        alias_blk,
+        raw,
+        (i32_ty, i64_ty, ptr_ty),
+        &specs,
+        arr_ptr,
+        fb32,
+        loc,
+    );
+
+    let null_p = append_res0(alias_blk, llvm::zero(ptr_ty, loc), fb32);
+    let saved_rc = append_res0(
+        alias_blk,
+        func::call(
+            raw,
+            FlatSymbolRefAttribute::new(raw, "coblang_rt_push_call_frame"),
+            &[null_p, null_p, argc_v, arr_ptr],
+            &[i32_ty],
+            loc,
+        ),
+        fb32,
+    );
+    let _ = alias_blk.append_operation(func::call(
+        raw,
+        FlatSymbolRefAttribute::new(raw, sym_name),
+        &[],
+        &[i32_ty],
+        loc,
+    ));
+    let rc_out = append_res0(
+        alias_blk,
+        func::call(
+            raw,
+            FlatSymbolRefAttribute::new(raw, "coblang_rt_pop_call_frame"),
+            &[saved_rc, fb32],
+            &[i32_ty],
+            loc,
+        ),
+        fb32,
+    );
+    let _ = alias_blk.append_operation(func::r#return(&[rc_out], loc));
+    let c_fn_ty = FunctionType::new(raw, &param_tys, &[i32_ty]);
+    let alias_fn = func::func(
+        raw,
+        StringAttribute::new(raw, raw_c_alias),
+        TypeAttribute::new(c_fn_ty.into()),
+        alias_region,
+        &[],
+        loc,
+    );
+    let _ = rw.out_module.body().append_operation(alias_fn);
+}
+
+/// Converts one C ABI argument into `(ptr_word_i64, meta_word_i64)` for `coblang_rt_push_call_frame`.
+///
+/// # Arguments
+///
+/// * `blk` - Wrapper entry block.
+/// * `raw` - Raw MLIR context.
+/// * `tys` - `(i32, i64, !llvm.ptr)` MLIR types.
+/// * `spec` - Parameter descriptor (`val_i32`, `val_u32`, `val_i64`, `val_f32`, `val_f64`, `ref_cstr`, `ref_<N>`).
+/// * `arg_val` - Incoming C ABI block argument.
+/// * `fb` - Fallback SSA value.
+/// * `loc` - Source location.
+fn marshal_c_alias_param<'ctx, 'b>(
+    blk: BlockRef<'ctx, 'b>,
+    raw: &'ctx melior::Context,
+    tys: (Type<'ctx>, Type<'ctx>, Type<'ctx>),
+    spec: &str,
+    arg_val: Value<'ctx, 'b>,
+    fb: Value<'ctx, 'b>,
+    loc: Location<'ctx>,
+) -> (Value<'ctx, 'b>, Value<'ctx, 'b>) {
+    let (i32_ty, i64_ty, _ptr_ty) = tys;
+    let z64 = append_res0(
+        blk,
+        arith::constant(raw, IntegerAttribute::new(i64_ty, 0).into(), loc),
+        fb,
+    );
+    match spec {
+        "val_i32" => (
+            append_res0(blk, arith::extsi(arg_val, i64_ty, loc), fb),
+            z64,
+        ),
+        "val_u32" => (
+            append_res0(blk, arith::extui(arg_val, i64_ty, loc), fb),
+            z64,
+        ),
+        "val_i64" => (arg_val, z64),
+        "val_f32" => {
+            let b32 = append_res0(blk, arith::bitcast(arg_val, i32_ty, loc), fb);
+            (append_res0(blk, arith::extui(b32, i64_ty, loc), fb), z64)
+        }
+        "val_f64" => (
+            append_res0(blk, arith::bitcast(arg_val, i64_ty, loc), fb),
+            z64,
+        ),
+        "ref_cstr" => {
+            let p2i = build_op(
+                OperationBuilder::new("llvm.ptrtoint", loc)
+                    .add_operands(&[arg_val])
+                    .add_results(&[i64_ty]),
+                loc,
+            );
+            let pw = append_res0(blk, p2i, fb);
+            let mw = append_res0(
+                blk,
+                arith::constant(raw, IntegerAttribute::new(i64_ty, 2_i64 << 56).into(), loc),
+                fb,
+            );
+            (pw, mw)
+        }
+        other => {
+            let sz = other
+                .strip_prefix("ref_")
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            let p2i = build_op(
+                OperationBuilder::new("llvm.ptrtoint", loc)
+                    .add_operands(&[arg_val])
+                    .add_results(&[i64_ty]),
+                loc,
+            );
+            let pw = append_res0(blk, p2i, fb);
+            let mw = append_res0(
+                blk,
+                arith::constant(raw, IntegerAttribute::new(i64_ty, sz).into(), loc),
+                fb,
+            );
+            (pw, mw)
+        }
+    }
 }
 
 /// Lookups a remapped SSA [`Value`] in `cursor.ssa_values`.
@@ -2774,15 +3063,86 @@ fn lower_refmod_op<'a, 'ctx>(
         let len_raw = op_in(op, 3, cursor, z64);
         coerce_to_i64(len_raw, i64_ty, cursor.current_block, z64, loc)
     });
-    let (sliced_ptr, final_len) = clamp_byte_refmod_slice_llvm(
-        raw,
-        cursor.current_block,
-        (view_ptr, base_len, one_based, req_len_opt),
-        ptr_ty,
-        z64,
-        loc,
-    );
+    let is_checked = read_str_attr(op, "bounds_mode") == "checked";
+    let (sliced_ptr, final_len) = if is_checked {
+        clamp_byte_refmod_slice_llvm(
+            raw,
+            cursor.current_block,
+            (view_ptr, base_len, one_based, req_len_opt),
+            ptr_ty,
+            z64,
+            loc,
+        )
+    } else {
+        unchecked_byte_refmod_slice_llvm(
+            raw,
+            cursor.current_block,
+            (view_ptr, base_len, one_based, req_len_opt),
+            ptr_ty,
+            z64,
+            loc,
+        )
+    };
     record_ssa_results(op, &[sliced_ptr, final_len], cursor);
+}
+
+/// Computes unchecked 1-based byte-offset reference modification `(ptr + max(0, off - 1), req_len.unwrap_or(max(0, base_len - off)))`.
+///
+/// # Arguments
+///
+/// * `raw` - Raw Melior MLIR [`melior::Context`].
+/// * `block` - Target LLVM block.
+/// * `slice_args` - `(view_ptr, base_len, one_based, req_len_opt)` operands.
+/// * `ptr_ty` - Opaque `!llvm.ptr` type.
+/// * `z64` - Fallback zero `i64` SSA value.
+/// * `loc` - Source location.
+fn unchecked_byte_refmod_slice_llvm<'ctx, 'a>(
+    raw: &'ctx melior::Context,
+    block: BlockRef<'ctx, 'a>,
+    slice_args: (
+        Value<'ctx, 'a>,
+        Value<'ctx, 'a>,
+        Value<'ctx, 'a>,
+        Option<Value<'ctx, 'a>>,
+    ),
+    ptr_ty: Type<'ctx>,
+    z64: Value<'ctx, 'a>,
+    loc: Location<'ctx>,
+) -> (Value<'ctx, 'a>, Value<'ctx, 'a>) {
+    let (view_ptr, base_len, one_based, req_len_opt) = slice_args;
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
+    let one_64 = append_res0(
+        block,
+        arith::constant(raw, IntegerAttribute::new(i64_ty, 1).into(), loc),
+        z64,
+    );
+    let raw_off = append_res0(block, arith::subi(one_based, one_64, loc), z64);
+    let is_neg = append_res0(
+        block,
+        arith::cmpi(raw, CmpiPredicate::Slt, raw_off, z64, loc),
+        z64,
+    );
+    let non_neg_off = append_res0(block, arith::select(is_neg, z64, raw_off, loc), z64);
+    let gep = llvm::get_element_ptr_dynamic(raw, view_ptr, &[non_neg_off], i8_ty, ptr_ty, loc);
+    let sliced_ptr = append_res0(block, gep, view_ptr);
+    let final_len = if let Some(req_len) = req_len_opt {
+        let len_neg = append_res0(
+            block,
+            arith::cmpi(raw, CmpiPredicate::Slt, req_len, z64, loc),
+            z64,
+        );
+        append_res0(block, arith::select(len_neg, z64, req_len, loc), z64)
+    } else {
+        let rem = append_res0(block, arith::subi(base_len, non_neg_off, loc), z64);
+        let rem_neg = append_res0(
+            block,
+            arith::cmpi(raw, CmpiPredicate::Slt, rem, z64, loc),
+            z64,
+        );
+        append_res0(block, arith::select(rem_neg, z64, rem, loc), z64)
+    };
+    (sliced_ptr, final_len)
 }
 
 /// Clamps 1-based byte-offset reference modification `(view_ptr, base_len, one_based, req_len_opt)`.

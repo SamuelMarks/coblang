@@ -1,5 +1,6 @@
 //! COBOL reference-format scanner, `COPY`/`REPLACE` text manipulation, CDF directives, and source listings.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;
@@ -22,16 +23,21 @@ pub mod replace;
 
 pub use cdf::{CdfEnv, CdfValue, DpcInDataRecord, TurnCheckingState, TurnDirectiveRecord};
 pub use copy::{CopybookResolver, FilesystemCopybookResolver, InMemoryCopybookResolver};
-pub use format::{DebugLinePolicy, LineIndicator, MarginZone, NormalizedLine, normalize_file};
+pub use format::{
+    DebugLinePolicy, LineIndicator, ListingControl, MarginZone, NormalizedLine, normalize_file,
+};
 pub use listing::{
-    HeaderVisibility, ListingOptions, ListingSymbols, ListingWidth, MessageVisibility,
-    emit_preprocessed_source, render_compiler_listing,
+    HeaderVisibility, ListingOptions, ListingSymbols, ListingWidth, MIN_LISTING_LINES_PER_PAGE,
+    MessageVisibility, emit_preprocessed_source, render_compiler_listing, validate_listing_options,
 };
 pub use pseudo_text::{
     PpToken, PpTokenKind, ReplacementPatternKind, ReplacementRule, SpacingHint,
     apply_replacement_rules, parse_replacing_clauses, tokenize_normalized_lines,
 };
-pub use replace::{apply_replace_statements, apply_replace_statements_with_limit};
+pub use replace::{
+    apply_replace_statements, apply_replace_statements_with_limit,
+    apply_replace_statements_with_mode,
+};
 
 /// Deterministic resource ceilings protecting the preprocessor against recursive or exponential bombs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +160,7 @@ pub fn preprocess_source_file_with_limits(
 ) -> Result<PreprocessedUnit> {
     let root_file_id = source_map.add_file(String::from(path), String::from(source_text))?;
     let mut cdf_env = CdfEnv::with_defines(cfg.initial_defines);
+    cdf_env.configure_dialect(cfg.dialect_config);
     let root_lines = format::normalize_text(
         root_file_id,
         source_text,
@@ -164,23 +171,49 @@ pub fn preprocess_source_file_with_limits(
         sink,
     );
     let cdf_filtered = cdf::process_cdf_lines(&root_lines, &mut cdf_env, sink);
-    let initial_tokens = tokenize_normalized_lines(&cdf_filtered, sink);
-    let root_candidate = caller_dir.join(path);
+    let mut initial_tokens = Vec::new();
+    for book in &cfg.dialect_config.pre_copybooks {
+        if let Ok((book_path, book_text)) = cfg
+            .copybook_resolver
+            .resolve_copybook(book, None, caller_dir)
+        {
+            let book_fid =
+                source_map.add_file(book_path.to_string_lossy().to_string(), book_text.clone())?;
+            let book_lines = format::normalize_text(
+                book_fid,
+                &book_text,
+                cfg.initial_format,
+                cfg.dialect_config,
+                cfg.debug_policy,
+                ExpansionId::ROOT,
+                sink,
+            );
+            let book_cdf = cdf::process_cdf_lines(&book_lines, &mut cdf_env, sink);
+            initial_tokens.extend(tokenize_normalized_lines(&book_cdf, sink));
+        }
+    }
+    initial_tokens.extend(tokenize_normalized_lines(&cdf_filtered, sink));
+    let invocation_cwd = derive_invocation_cwd(path, caller_dir);
+    let root_candidate = match Path::new(path).file_name() {
+        Some(fname) => caller_dir.join(fname),
+        None => caller_dir.join(path),
+    };
     let root_key = std::fs::canonicalize(&root_candidate)
         .map_or_else(|_| String::from(path), |p| p.to_string_lossy().to_string());
     let mut active_copy_stack = vec![root_key];
-    let copy_expanded = copy::expand_copy_tokens_with_limits(
+    let copy_expanded = copy::expand_copy_tokens_with_cwd(
         &initial_tokens,
-        caller_dir,
+        (caller_dir, &invocation_cwd),
         (cfg, limits),
         &mut cdf_env,
         source_map,
         sink,
         &mut active_copy_stack,
     )?;
-    let final_tokens = apply_replace_statements_with_limit(
+    let final_tokens = apply_replace_statements_with_mode(
         &copy_expanded,
         limits.max_expanded_tokens,
+        cfg.dialect_config.partial_replace_literal_src,
         source_map,
         sink,
     )?;
@@ -194,4 +227,28 @@ pub fn preprocess_source_file_with_limits(
         tokens: final_tokens,
         cdf_env,
     })
+}
+
+/// Derives the root invocation working directory by stripping relative directory components of `path`
+/// from `caller_dir` (e.g. `path = "SUB/prog.cob"`, `caller_dir = "/sbx/SUB"` -> `"/sbx"`).
+///
+/// # Arguments
+///
+/// * `path` - Display/relative path passed to `preprocess_source_file`.
+/// * `caller_dir` - Parent directory of the primary source file.
+#[must_use]
+fn derive_invocation_cwd(path: &str, caller_dir: &Path) -> std::path::PathBuf {
+    let rel = Path::new(path);
+    if rel.is_absolute() {
+        return caller_dir.to_path_buf();
+    }
+    let mut cur = caller_dir.to_path_buf();
+    if let Some(parent) = rel.parent() {
+        for comp in parent.components() {
+            if matches!(comp, std::path::Component::Normal(_)) {
+                let _ = cur.pop();
+            }
+        }
+    }
+    cur
 }

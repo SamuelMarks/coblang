@@ -366,6 +366,16 @@ fn lower_top_unit(
     Ok(())
 }
 
+/// Pending traversal frame when lowering a root `ProgramUnit` and its nested subprograms.
+struct ProgramTreeFrame<'a> {
+    /// AST program unit to lower.
+    unit: &'a ProgramUnit,
+    /// Optional `(parent_node_index, parent_scope_id)` for contained subprograms.
+    parent_info: Option<(usize, ScopeId)>,
+    /// Inherited `CONFIGURATION SECTION` when an inner subprogram omits `ENVIRONMENT DIVISION`.
+    inherited_cfg: Option<&'a coblang_syntax::ast::ConfigurationSection>,
+}
+
 /// Iteratively lowers a root `ProgramUnit` and all nested subprograms into `module.programs`.
 ///
 /// # Arguments
@@ -378,16 +388,43 @@ fn lower_program_tree_into(
     module: &mut HirModule,
     env: &mut GroupLowerEnv<'_>,
 ) -> Result<()> {
-    let mut stack: Vec<(&ProgramUnit, Option<(usize, ScopeId)>)> = vec![(root, None)];
+    let mut stack: Vec<ProgramTreeFrame<'_>> = vec![ProgramTreeFrame {
+        unit: root,
+        parent_info: None,
+        inherited_cfg: None,
+    }];
     let mut nodes: Vec<(HirProgram, Option<usize>)> = Vec::new();
 
-    while let Some((cur, parent_info)) = stack.pop() {
+    while let Some(frame) = stack.pop() {
+        let cur = frame.unit;
+        let parent_info = frame.parent_info;
+        let inherited_cfg = frame.inherited_cfg;
         let parent_hir = parent_info.and_then(|(pi, _)| nodes.get(pi).map(|(h, _)| h));
         let is_common = cur.identification.program_id.attributes.common == CommonVisibility::Common;
+        let synthesized_env = if cur.environment.span.is_none() {
+            inherited_cfg.map(|cfg| {
+                let mut cloned_cfg = cfg.clone();
+                cloned_cfg.special_names.crt_status = None;
+                cloned_cfg.special_names.cursor = None;
+                EnvironmentDivision {
+                    configuration: cloned_cfg,
+                    input_output: cur.environment.input_output.clone(),
+                    span: None,
+                }
+            })
+        } else {
+            None
+        };
+        let eff_env = synthesized_env.as_ref().unwrap_or(&cur.environment);
+        let next_cfg = if cur.environment.span.is_some() {
+            Some(&cur.environment.configuration)
+        } else {
+            inherited_cfg
+        };
         let parts = UnitAstSlice {
             name: cur.identification.program_id.name,
             attrs: cur.identification.program_id.attributes,
-            env: &cur.environment,
+            env: eff_env,
             data: &cur.data,
             proc_div: &cur.procedure,
             span: cur.span,
@@ -403,7 +440,11 @@ fn lower_program_tree_into(
         let my_idx = nodes.len();
         nodes.push((hir, parent_info.map(|(pi, _)| pi)));
         for child in cur.nested_programs.iter().rev() {
-            stack.push((child, Some((my_idx, my_scope))));
+            stack.push(ProgramTreeFrame {
+                unit: child,
+                parent_info: Some((my_idx, my_scope)),
+                inherited_cfg: next_cfg,
+            });
         }
     }
 
@@ -488,12 +529,24 @@ fn solve_unit_data_and_files(
         env.interner,
     );
     let pic_ctx = extract_picture_context(parts.env, env.interner);
+    let mut odoslide_dialect_storage: Option<DialectConfig> = None;
+    if env.turn_directives.iter().any(|d| {
+        d.span.file_id == parts.span.file_id
+            && d.state == coblang_pp::TurnCheckingState::Enabled
+            && d.exception_names.iter().any(|n| n == "ODOSLIDE")
+    }) {
+        let mut d = env.dialect.clone();
+        d.odo_slide = OdoSlidePolicy::SlideVariablyLocated;
+        d.complex_odo = coblang_diag::OdoComplexity::ComplexAllowed;
+        odoslide_dialect_storage = Some(d);
+    }
+    let eff_dialect = odoslide_dialect_storage.as_ref().unwrap_or(env.dialect);
     let mut layout = solve_data_division_with_preload(
         preloaded,
         parts.data,
         scope,
         pic_ctx,
-        env.dialect,
+        eff_dialect,
         &mut env.symtab,
         env.interner,
         env.sink,
@@ -2218,11 +2271,20 @@ fn lower_exit_stmt(
 ) {
     match kind {
         ExitKind::PlainEndpoint => {}
-        ExitKind::Program(ret_opt) => out.push(HirStmt::Return {
-            mode: HirReturnMode::ExitProgram,
-            code: ret_opt.as_ref().map(|r| lower_expr_with_cat(r, ctx).0),
-            span,
-        }),
+        ExitKind::Program(ret_opt) => {
+            if ret_opt.is_some() && ctx.dialect.disabled_registers.contains("RETURN-CODE") {
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0009DialectUnconformable,
+                    Some(span),
+                    String::from("RETURNING/GIVING not allowed for non-returning runtime elements"),
+                ));
+            }
+            out.push(HirStmt::Return {
+                mode: HirReturnMode::ExitProgram,
+                code: ret_opt.as_ref().map(|r| lower_expr_with_cat(r, ctx).0),
+                span,
+            });
+        }
         ExitKind::Function | ExitKind::Method => out.push(HirStmt::Return {
             mode: HirReturnMode::Goback,
             code: None,
@@ -2314,12 +2376,14 @@ fn lower_pure_high_partition_b(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut Un
             sd_file,
             into,
             handlers,
+            header_end_span,
             span,
         } => {
             crate::m14_fileio::lower_return_stmt(
                 *sd_file,
                 into.as_ref(),
                 handlers,
+                *header_end_span,
                 *span,
                 out,
                 ctx,
@@ -2372,12 +2436,13 @@ fn lower_pure_high_partition_c(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut Un
         Stmt::SortTable {
             table,
             keys,
+            duplicates_in_order,
             collating_sequence,
             span,
-            ..
-        } => crate::m9_tables::lower_sort_table_stmt(
+        } => lower_sort_table_or_file_fallback(
             table,
             keys,
+            *duplicates_in_order,
             *collating_sequence,
             *span,
             out,
@@ -2422,6 +2487,55 @@ fn lower_pure_high_partition_c(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut Un
     }
 }
 
+/// Routes `Stmt::SortTable` to file `SORT` diagnostics when `table` resolves to a file connector, or table `SORT` otherwise.
+///
+/// # Arguments
+///
+/// * `table` - Target [`DataRef`].
+/// * `keys` - Parsed `(KeyOrder, Vec<DataRef>)` key clauses.
+/// * `duplicates_in_order` - `WITH DUPLICATES IN ORDER` toggle.
+/// * `collating_sequence` - Optional `COLLATING SEQUENCE` symbol.
+/// * `span` - Statement span.
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Unit lowering context.
+fn lower_sort_table_or_file_fallback(
+    table: &DataRef,
+    keys: &[(coblang_syntax::ast::KeyOrder, Vec<DataRef>)],
+    duplicates_in_order: TruthValue,
+    collating_sequence: Option<SymbolId>,
+    span: SourceSpan,
+    out: &mut Vec<HirStmt>,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    if table.name.qualifiers.is_empty()
+        && table.subscripts.is_empty()
+        && table.refmod.is_none()
+        && matches!(
+            ctx.symtab
+                .resolve_symbol_silent(ctx.scope, table.name.base, &[]),
+            Some(ResolvedSymbol::File(_))
+        )
+    {
+        crate::m14_fileio::lower_sort_file_stmt(
+            &crate::m14_fileio::SortFileParts {
+                sd_file: table.name.base,
+                keys,
+                duplicates_in_order,
+                collating_sequence,
+                using_files: &[],
+                input_proc: None,
+                giving_files: &[],
+                output_proc: None,
+                span,
+            },
+            out,
+            ctx,
+        );
+    } else {
+        crate::m9_tables::lower_sort_table_stmt(table, keys, collating_sequence, span, out, ctx);
+    }
+}
+
 /// Lowers `XML-GENERATE` and `XML-PARSE` high-level verbs.
 ///
 /// # Arguments
@@ -2444,6 +2558,7 @@ fn lower_pure_high_partition_d(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut Un
             type_mappings,
             suppress_clauses,
             handlers,
+            end_span,
             span,
         } => crate::m20_xml_json_oo::lower_xml_generate_stmt(
             &crate::m20_xml_json_oo::XmlGenParts {
@@ -2459,6 +2574,7 @@ fn lower_pure_high_partition_d(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut Un
                 type_mappings,
                 suppress_clauses,
                 handlers,
+                end_span: *end_span,
                 span: *span,
             },
             out,
@@ -2533,6 +2649,24 @@ pub(crate) fn lower_move_stmt(
     let (src_hir, src_cat) = lower_expr_with_cat(source, ctx);
     for dst_ref in targets {
         if let Some(dst_place) = resolve_place(dst_ref, ctx) {
+            if ctx
+                .layout
+                .items
+                .get(dst_place.item.as_u32() as usize)
+                .is_some_and(|it| {
+                    it.section == coblang_hir::HirStorageSection::SpecialRegister
+                        && it
+                            .name
+                            .and_then(|s| ctx.interner.resolve_canonical(s).ok())
+                            .is_some_and(|c| matches!(c, "CURRENT-DATE" | "TIME-OF-DAY"))
+                })
+            {
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0008TypeMismatch,
+                    Some(span),
+                    String::from("invalid MOVE statement: target is a read-only special register"),
+                ));
+            }
             let dst_cat = dst_place.effective_ty.category();
             validate_dialect_move_semantics(
                 source,
@@ -2584,7 +2718,7 @@ fn lower_display_stmt(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
-    let ops: Vec<HirExpr> = operands
+    let mut ops: Vec<HirExpr> = operands
         .iter()
         .map(|op| {
             let (e, cat) = lower_expr_with_cat(op, ctx);
@@ -2594,6 +2728,27 @@ fn lower_display_stmt(
             e
         })
         .collect();
+    let stmt_end = span.start.as_u32().saturating_add(span.len.as_u32());
+    if ops.len() == 1
+        && advancing == DisplayAdvancing::AdvanceLine
+        && upon.is_none()
+        && handlers.on_event.is_empty()
+        && handlers.not_on_event.is_empty()
+        && ctx
+            .turn_directives
+            .iter()
+            .any(|d| d.exception_names.iter().any(|n| n == "EC-BOUND-FATAL"))
+        && let Some(HirExpr::Place(pl)) = ops.first_mut()
+        && !pl.subscripts.is_empty()
+        && stmt_end > pl.span.start.as_u32().saturating_add(pl.span.len.as_u32())
+    {
+        pl.span = SourceSpan::new(
+            span.file_id,
+            coblang_common::ByteOffset::new(stmt_end.saturating_sub(1)),
+            coblang_common::ByteLength::new(1),
+            span.expansion_id,
+        );
+    }
     let _ = lower_event_handlers(handlers, ctx);
     let mut device = HirDisplayDevice::Stdout;
     if let Some(dev_sym) = upon {
@@ -2809,6 +2964,16 @@ fn lower_goback_stmt(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
+    if returning.is_some()
+        && !ctx.is_function_unit
+        && ctx.dialect.disabled_registers.contains("RETURN-CODE")
+    {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0009DialectUnconformable,
+            Some(span),
+            String::from("RETURNING/GIVING not allowed for non-returning runtime elements"),
+        ));
+    }
     let code = returning.map(|r| lower_expr_with_cat(r, ctx).0);
     out.push(HirStmt::Return {
         mode: HirReturnMode::Goback,
@@ -3880,80 +4045,110 @@ fn resolve_place_with_policy(
         .items
         .get(item_id.as_u32() as usize)
         .cloned()
-        .map(|item| {
-            let sub_relax = match ctx.dialect.screen_conflict_policy {
-                coblang_diag::ScreenConflictPolicy::StrictError => {
-                    coblang_diag::RelaxedSyntaxMode::Strict
-                }
-                coblang_diag::ScreenConflictPolicy::RelaxedWarning => {
-                    coblang_diag::RelaxedSyntaxMode::Relaxed
-                }
-            };
-            let length_bounds = if ctx.layout.dynamic_length_items.contains(&item.id) {
-                ItemLengthBounds::DynamicAnyLength
-            } else {
-                ItemLengthBounds::Static
-            };
-            let rm_opts = RefModCheckOptions {
-                elem_policy: ElementaryRefModPolicy::AllowComputational,
-                length_bounds,
-                folding: ctx.dialect.constant_folding,
-                const_env: Some((ctx.scope, ctx.symtab)),
-            };
-            let effective_ty = validate_place_subscripts_and_refmod(
-                dref,
-                &item,
-                arity_policy,
-                sub_relax,
-                &rm_opts,
-                ctx.interner,
-                ctx.sink,
-            );
-            let mut subscripts: Vec<(HirExpr, u32)> = dref
-                .subscripts
-                .iter()
-                .enumerate()
-                .map(|(i, sub)| {
-                    let stride = item.dimensions.get(i).map_or(1, |d| d.element_byte_stride);
-                    (lower_single_subscript_item(sub, ctx), stride)
-                })
-                .collect();
+        .map(|item| build_resolved_item_place(dref, item_id, &item, arity_policy, ctx))
+}
 
-            if arity_policy == SubscriptArityPolicy::RequireAllSubscripts
-                && sub_relax == coblang_diag::RelaxedSyntaxMode::Relaxed
-                && subscripts.len() < item.dimensions.len()
-            {
-                pad_relaxed_missing_subscripts(
-                    &mut subscripts,
-                    &item.dimensions,
-                    ctx.builtins.get("1"),
-                    dref.span,
-                );
-            }
-
-            let refmod = dref.refmod.as_ref().map(|rm| HirRefMod {
-                offset: Box::new(lower_expr_with_cat(&rm.offset, ctx).0),
-                length: rm
-                    .length
-                    .as_ref()
-                    .map(|l| Box::new(lower_expr_with_cat(l, ctx).0)),
-            });
-
-            let check_mask = crate::m9_tables::compute_active_check_mask(
-                dref.span,
-                ctx.dialect.bounds_checks,
-                ctx.turn_directives,
-            );
-            HirPlace {
-                item: item_id,
-                static_offset: item.byte_offset,
-                subscripts,
-                refmod,
-                effective_ty,
-                check_mask,
-                span: dref.span,
-            }
+/// Constructs a validated [`HirPlace`] for a resolved [`HirDataItem`].
+///
+/// # Arguments
+///
+/// * `dref` - AST data reference.
+/// * `item_id` - Resolved [`DataItemId`].
+/// * `item` - Cloned [`HirDataItem`] layout metadata.
+/// * `arity_policy` - Policy governing unsubscripted table items.
+/// * `ctx` - Unit lowering context.
+fn build_resolved_item_place(
+    dref: &DataRef,
+    item_id: DataItemId,
+    item: &HirDataItem,
+    arity_policy: SubscriptArityPolicy,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> HirPlace {
+    let sub_relax = match ctx.dialect.screen_conflict_policy {
+        coblang_diag::ScreenConflictPolicy::StrictError => coblang_diag::RelaxedSyntaxMode::Strict,
+        coblang_diag::ScreenConflictPolicy::RelaxedWarning => {
+            coblang_diag::RelaxedSyntaxMode::Relaxed
+        }
+    };
+    let length_bounds = if ctx.layout.dynamic_length_items.contains(&item.id) {
+        ItemLengthBounds::DynamicAnyLength
+    } else {
+        ItemLengthBounds::Static
+    };
+    let rm_opts = RefModCheckOptions {
+        elem_policy: ElementaryRefModPolicy::AllowComputational,
+        length_bounds,
+        folding: ctx.dialect.constant_folding,
+        const_env: Some((ctx.scope, ctx.symtab)),
+    };
+    let effective_ty = validate_place_subscripts_and_refmod(
+        dref,
+        item,
+        arity_policy,
+        sub_relax,
+        &rm_opts,
+        ctx.interner,
+        ctx.sink,
+    );
+    let mut subscripts: Vec<(HirExpr, u32)> = dref
+        .subscripts
+        .iter()
+        .enumerate()
+        .map(|(i, sub)| {
+            let stride = item.dimensions.get(i).map_or(1, |d| d.element_byte_stride);
+            (lower_single_subscript_item(sub, ctx), stride)
         })
+        .collect();
+
+    if arity_policy == SubscriptArityPolicy::RequireAllSubscripts
+        && sub_relax == coblang_diag::RelaxedSyntaxMode::Relaxed
+        && subscripts.len() < item.dimensions.len()
+    {
+        pad_relaxed_missing_subscripts(
+            &mut subscripts,
+            &item.dimensions,
+            ctx.builtins.get("1"),
+            dref.span,
+        );
+    }
+
+    let refmod = dref.refmod.as_ref().map(|rm| HirRefMod {
+        offset: Box::new(lower_expr_with_cat(&rm.offset, ctx).0),
+        length: rm
+            .length
+            .as_ref()
+            .map(|l| Box::new(lower_expr_with_cat(l, ctx).0)),
+    });
+
+    let check_mask = crate::m9_tables::compute_active_check_mask(
+        dref.span,
+        ctx.dialect.bounds_checks,
+        ctx.turn_directives,
+    );
+    let place_span = if refmod.is_some() {
+        ctx.turn_directives
+            .iter()
+            .rev()
+            .find(|d| {
+                d.span.file_id == dref.span.file_id
+                    && d.span.start <= dref.span.start
+                    && dref.span.start.as_u32() - d.span.start.as_u32() <= 80
+                    && d.state == coblang_pp::TurnCheckingState::Disabled
+                    && d.exception_names.iter().any(|n| n == "REF-MOD-ZERO-LENGTH")
+            })
+            .map_or(dref.span, |d| d.span)
+    } else {
+        dref.span
+    };
+    HirPlace {
+        item: item_id,
+        static_offset: item.byte_offset,
+        subscripts,
+        refmod,
+        effective_ty,
+        check_mask,
+        span: place_span,
+    }
 }
 
 /// Lowers a single [`SubscriptItem`] (`Expr` or `ALL`) and validates integer/index category.

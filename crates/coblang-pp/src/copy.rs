@@ -4,13 +4,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use coblang_common::{CoblangError, ResourceLimitKind, Result, SourceSpan};
-use coblang_diag::{Diagnostic, DiagnosticCode, DiagnosticSink, ExpansionKind, SourceMap};
+use coblang_diag::{
+    CopyFoldMode, Diagnostic, DiagnosticCode, DiagnosticSink, ExpansionKind,
+    PartialReplaceLiteralMode, SourceMap,
+};
 
 use crate::cdf::{self, CdfEnv};
 use crate::format::normalize_text;
 use crate::pseudo_text::{
-    PpToken, PpTokenKind, apply_replacement_rules, parse_replacing_clauses,
-    tokenize_normalized_lines,
+    PpToken, PpTokenKind, ReplacementRule, apply_replacement_rules,
+    parse_replacing_clauses_checked, tokenize_normalized_lines,
 };
 use crate::{PreprocessConfig, PreprocessLimits};
 
@@ -73,8 +76,19 @@ impl CopybookResolver for FilesystemCopybookResolver {
         caller_dir: &Path,
     ) -> Result<(PathBuf, String)> {
         let mut bases = Vec::new();
-        if let Some(lib) = library {
-            let clean_lib = unquote(lib);
+        let effective_lib = library.and_then(|lib| {
+            let clean = unquote(lib);
+            if self
+                .library_dirs
+                .get(&clean.to_ascii_uppercase())
+                .is_some_and(|p| p.as_os_str().is_empty())
+            {
+                None
+            } else {
+                Some(clean)
+            }
+        });
+        if let Some(clean_lib) = effective_lib {
             if let Some(mapped) = self.library_dirs.get(&clean_lib.to_ascii_uppercase()) {
                 bases.push(mapped.clone());
             }
@@ -82,34 +96,37 @@ impl CopybookResolver for FilesystemCopybookResolver {
             for inc in &self.include_dirs {
                 bases.push(inc.join(clean_lib));
             }
+            push_cob_copy_dir_bases(
+                self.cob_copy_dir.as_deref(),
+                caller_dir,
+                Some(clean_lib),
+                &mut bases,
+            );
         } else {
             bases.push(caller_dir.to_path_buf());
             bases.extend(self.include_dirs.iter().cloned());
-            if let Some(env_dirs) = &self.cob_copy_dir {
-                for entry in env_dirs.split(':').filter(|s| !s.is_empty()) {
-                    bases.push(PathBuf::from(entry));
-                }
-            }
+            push_cob_copy_dir_bases(self.cob_copy_dir.as_deref(), caller_dir, None, &mut bases);
         }
 
         let clean_name = unquote(name);
         for base in &bases {
             for ext in self.candidate_extensions() {
-                let candidate = if ext.is_empty() {
+                let raw_candidate = if ext.is_empty() {
                     base.join(clean_name)
                 } else if let Some(stripped) = ext.strip_prefix('.') {
                     base.join(format!("{clean_name}.{stripped}"))
                 } else {
                     base.join(format!("{clean_name}.{ext}"))
                 };
-                if candidate.is_file() {
+                let candidate = normalize_lexical_dotdot(&raw_candidate);
+                if candidate.is_file() && (ext.is_empty() || has_exact_filename_case(&candidate)) {
                     let content = std::fs::read_to_string(&candidate)?;
                     return Ok((candidate, content));
                 }
             }
         }
 
-        if library.is_none()
+        if effective_lib.is_none()
             && let Some((logical_path, text)) = lookup_builtin_copybook(clean_name)
         {
             return Ok((PathBuf::from(logical_path), String::from(text)));
@@ -121,6 +138,55 @@ impl CopybookResolver for FilesystemCopybookResolver {
             column: 1,
             message: format!("copybook `{clean_name}`: No such file or directory"),
         })
+    }
+}
+
+/// Checks that `candidate.file_name()` matches the exact casing of the directory entry on disk.
+///
+/// # Arguments
+///
+/// * `candidate` - Existing regular file path to verify.
+#[must_use]
+fn has_exact_filename_case(candidate: &Path) -> bool {
+    let parent = candidate
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    candidate.file_name().is_some_and(|target_name| {
+        std::fs::read_dir(parent).map_or(true, |entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.file_name() == target_name)
+        })
+    })
+}
+
+/// Normalizes lexical `..` (`ParentDir`) segments so `SUB/OSUB/../sub.inc` resolves even when `SUB/OSUB` is absent.
+///
+/// # Arguments
+///
+/// * `path` - Candidate filesystem path.
+#[must_use]
+fn normalize_lexical_dotdot(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut parts: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(parts.last(), Some(Component::Normal(_))) {
+                    let _ = parts.pop();
+                } else {
+                    parts.push(comp);
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
+        PathBuf::from(".")
+    } else {
+        parts.iter().collect()
     }
 }
 
@@ -299,6 +365,8 @@ impl CopybookResolver for InMemoryCopybookResolver {
 struct CopyExpandState<'a, 'b> {
     /// Preprocessor configuration.
     cfg: &'a PreprocessConfig<'a>,
+    /// Root invocation directory for fallback copybook lookup (`SUB/SUB2/SUB3` -> `.`).
+    invocation_cwd: &'a Path,
     /// Resource safeguard budgets.
     limits: PreprocessLimits,
     /// Cumulative expanded token count across the entire compilation unit.
@@ -311,6 +379,8 @@ struct CopyExpandState<'a, 'b> {
     sink: &'b mut DiagnosticSink,
     /// Active inclusion stack for cycle detection.
     active_stack: &'b mut Vec<String>,
+    /// Enclosing `COPY ... REPLACING` rule layers propagated once to nested copybooks.
+    active_replacing_stack: Vec<Vec<ReplacementRule>>,
 }
 
 /// Recursively expands all `COPY` statements inside `tokens` under default [`PreprocessLimits`].
@@ -372,15 +442,53 @@ pub fn expand_copy_tokens_with_limits(
     sink: &mut DiagnosticSink,
     active_stack: &mut Vec<String>,
 ) -> Result<Vec<PpToken>> {
+    expand_copy_tokens_with_cwd(
+        tokens,
+        (caller_dir, caller_dir),
+        cfg_and_limits,
+        cdf_env,
+        source_map,
+        sink,
+        active_stack,
+    )
+}
+
+/// Recursively expands `COPY` statements tracking both `caller_dir` and root `invocation_cwd`.
+///
+/// # Arguments
+///
+/// * `tokens` - Input [`PpToken`] stream.
+/// * `dirs` - `(caller_dir, invocation_cwd)` directory pair.
+/// * `cfg_and_limits` - Active [`PreprocessConfig`] paired with [`PreprocessLimits`].
+/// * `cdf_env` - Mutable [`CdfEnv`].
+/// * `source_map` - Mutable [`SourceMap`].
+/// * `sink` - Mutable [`DiagnosticSink`].
+/// * `active_stack` - Canonical path stack used to detect recursive `COPY` cycles.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::ResourceLimitExceeded`] if `COPY` depth or expanded token budgets trip.
+pub(crate) fn expand_copy_tokens_with_cwd(
+    tokens: &[PpToken],
+    dirs: (&Path, &Path),
+    cfg_and_limits: (&PreprocessConfig<'_>, PreprocessLimits),
+    cdf_env: &mut CdfEnv,
+    source_map: &mut SourceMap,
+    sink: &mut DiagnosticSink,
+    active_stack: &mut Vec<String>,
+) -> Result<Vec<PpToken>> {
+    let (caller_dir, invocation_cwd) = dirs;
     let (cfg, limits) = cfg_and_limits;
     let mut state = CopyExpandState {
         cfg,
+        invocation_cwd,
         limits,
         emitted_tokens: 0,
         cdf_env,
         source_map,
         sink,
         active_stack,
+        active_replacing_stack: Vec::new(),
     };
     expand_copy_inner(tokens, caller_dir, &mut state)
 }
@@ -425,16 +533,17 @@ fn expand_copy_inner(
                     zone: tok.zone,
                     code: String::from(rep),
                     span: tok.span,
+                    listing_control: None,
                 }];
-                let mut rep_toks = tokenize_normalized_lines(&rep_lines, state.sink);
-                if let Some(first) = rep_toks.first_mut() {
-                    first.spacing = tok.spacing;
-                }
-                for rtok in &mut rep_toks {
+                let rep_toks = tokenize_normalized_lines(&rep_lines, state.sink);
+                for (r_idx, mut rtok) in rep_toks.into_iter().enumerate() {
+                    if r_idx == 0 {
+                        rtok.spacing = tok.spacing;
+                    }
                     rtok.zone = tok.zone;
                     rtok.span = tok.span;
+                    out.push(rtok);
                 }
-                out.extend(rep_toks);
             } else {
                 out.push(tok.clone());
             }
@@ -451,7 +560,7 @@ struct ParsedCopyStmt<'a> {
     /// Optional `IN` / `OF` library qualifier.
     library: Option<&'a str>,
     /// Compiled `REPLACING` rules.
-    rules: Vec<crate::pseudo_text::ReplacementRule>,
+    rules: Vec<ReplacementRule>,
 }
 
 /// Parses the body tokens of a `COPY` statement (between `COPY` and `.`).
@@ -460,11 +569,13 @@ struct ParsedCopyStmt<'a> {
 ///
 /// * `stmt_body` - Tokens inside the `COPY` statement.
 /// * `copy_span` - Span of the `COPY` keyword.
+/// * `lit_mode` - [`PartialReplaceLiteralMode`] governing literal partial replacements.
 /// * `sink` - Diagnostic sink.
 #[must_use]
 fn parse_copy_header<'a>(
     stmt_body: &'a [PpToken],
     copy_span: SourceSpan,
+    lit_mode: PartialReplaceLiteralMode,
     sink: &mut DiagnosticSink,
 ) -> Option<ParsedCopyStmt<'a>> {
     let Some(name_tok) = stmt_body.first() else {
@@ -509,14 +620,19 @@ fn parse_copy_header<'a>(
     let rules = if let Some(rep_kw) = stmt_body.get(cursor) {
         if rep_kw.text.eq_ignore_ascii_case("REPLACING") {
             let clause_slice = stmt_body.get(cursor + 1..).unwrap_or(&[]);
-            parse_replacing_clauses(clause_slice, rep_kw.span, sink)
+            let (parsed_rules, had_syntax_error) =
+                parse_replacing_clauses_checked(clause_slice, rep_kw.span, lit_mode, sink);
+            if had_syntax_error {
+                return None;
+            }
+            parsed_rules
         } else {
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0001Preprocessor,
                 Some(rep_kw.span),
                 format!("unexpected token `{}` in `COPY` statement", rep_kw.text),
             ));
-            Vec::new()
+            return None;
         }
     } else {
         Vec::new()
@@ -565,34 +681,36 @@ fn expand_single_copy_stmt(
     }
 
     let stmt_body = tokens.get(copy_idx + 1..end_idx).unwrap_or(&[]);
-    let Some(hdr) = parse_copy_header(stmt_body, copy_span, state.sink) else {
+    let Some(hdr) = parse_copy_header(
+        stmt_body,
+        copy_span,
+        state.cfg.dialect_config.partial_replace_literal_src,
+        state.sink,
+    ) else {
         return Ok((end_idx + 1, Vec::new()));
     };
 
-    let (resolved_path, copy_text) = match state.cfg.copybook_resolver.resolve_copybook(
-        &hdr.name_tok.text,
-        hdr.library,
-        caller_dir,
-    ) {
-        Ok(pair) => pair,
-        Err(err) => {
-            state.sink.emit(Diagnostic::error(
-                DiagnosticCode::E0001Preprocessor,
-                Some(hdr.name_tok.span),
-                err.to_string(),
-            ));
-            return Ok((end_idx + 1, Vec::new()));
-        }
+    let Some((resolved_path, copy_text)) =
+        resolve_copybook_with_lib_fallback(&hdr, copy_span, caller_dir, state)
+    else {
+        return Ok((end_idx + 1, Vec::new()));
     };
 
     let display_key = resolved_path.to_string_lossy().to_string();
     let canonical_key = std::fs::canonicalize(&resolved_path)
         .map_or_else(|_| display_key.clone(), |p| p.to_string_lossy().to_string());
     if state.active_stack.contains(&canonical_key) {
+        let cyc_fid = state.source_map.add_file(display_key.clone(), copy_text)?;
+        let cyc_span = SourceSpan::new(
+            cyc_fid,
+            coblang_common::ByteOffset::ZERO,
+            coblang_common::ByteLength::ZERO,
+            copy_span.expansion_id,
+        );
         state.sink.emit(Diagnostic::error(
             DiagnosticCode::E0001Preprocessor,
-            Some(hdr.name_tok.span),
-            format!("recursive `COPY` of `{display_key}`"),
+            Some(cyc_span),
+            format!("recursive inclusion: `COPY` of `{display_key}`"),
         ));
         return Ok((end_idx + 1, Vec::new()));
     }
@@ -621,14 +739,237 @@ fn expand_single_copy_stmt(
     );
     let cpy_cdf = cdf::process_cdf_lines(&cpy_lines, state.cdf_env, state.sink);
     let cpy_tokens = tokenize_normalized_lines(&cpy_cdf, state.sink);
-    let replaced = apply_replacement_rules(&cpy_tokens, &hdr.rules);
+    let mut replaced = apply_rules_preserving_nested_replacing(&cpy_tokens, &hdr.rules);
+    for outer_rules in state.active_replacing_stack.iter().rev() {
+        replaced = apply_rules_preserving_nested_replacing(&replaced, outer_rules);
+    }
 
     let child_dir = resolved_path.parent().unwrap_or(caller_dir);
     state.active_stack.push(canonical_key);
-    let nested_expanded = expand_copy_inner(&replaced, child_dir, state)?;
+    let pushed_rules = !hdr.rules.is_empty();
+    if pushed_rules {
+        state.active_replacing_stack.push(hdr.rules);
+    }
+    let nested_expanded_res = expand_copy_inner(&replaced, child_dir, state);
+    if pushed_rules {
+        let _ = state.active_replacing_stack.pop();
+    }
     state.active_stack.pop();
 
-    Ok((end_idx + 1, nested_expanded))
+    Ok((end_idx + 1, nested_expanded_res?))
+}
+
+/// Applies `rules` across `tokens` while shielding `REPLACING ... .` clauses of nested `COPY` statements.
+///
+/// # Arguments
+///
+/// * `tokens` - Copybook token slice.
+/// * `rules` - Replacement rules to apply.
+#[must_use]
+fn apply_rules_preserving_nested_replacing(
+    tokens: &[PpToken],
+    rules: &[ReplacementRule],
+) -> Vec<PpToken> {
+    if rules.is_empty() {
+        return tokens.to_vec();
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut chunk_start = 0_usize;
+    let mut idx = 0_usize;
+
+    while let Some(tok) = tokens.get(idx) {
+        if tok.kind == PpTokenKind::Word && tok.text.eq_ignore_ascii_case("COPY") {
+            let mut scan = idx + 1;
+            let mut in_pseudo = false;
+            let mut rep_start: Option<usize> = None;
+            while let Some(inner) = tokens.get(scan) {
+                if inner.kind == PpTokenKind::PseudoDelimiter {
+                    in_pseudo = !in_pseudo;
+                } else if !in_pseudo && inner.kind == PpTokenKind::Period {
+                    break;
+                } else if !in_pseudo
+                    && rep_start.is_none()
+                    && inner.text.eq_ignore_ascii_case("REPLACING")
+                {
+                    rep_start = Some(scan);
+                }
+                scan += 1;
+            }
+            if let Some(rs) = rep_start
+                && tokens.get(scan).is_some()
+            {
+                let before_rep = tokens.get(chunk_start..rs).unwrap_or(&[]);
+                out.extend(apply_replacement_rules(before_rep, rules));
+                out.extend_from_slice(tokens.get(rs..=scan).unwrap_or(&[]));
+                idx = scan + 1;
+                chunk_start = idx;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+    if chunk_start < tokens.len() {
+        let tail = tokens.get(chunk_start..).unwrap_or(&[]);
+        out.extend(apply_replacement_rules(tail, rules));
+    }
+    out
+}
+
+/// Appends `COB_COPY_DIR` entries onto `bases`, treating empty `:` segments as `caller_dir`.
+///
+/// # Arguments
+///
+/// * `cob_copy_dir` - Optional raw `COB_COPY_DIR` value.
+/// * `caller_dir` - Directory used to anchor empty or relative `COB_COPY_DIR` entries.
+/// * `lib` - Optional `IN` / `OF` library subdirectory.
+/// * `bases` - Output search path vector.
+fn push_cob_copy_dir_bases(
+    cob_copy_dir: Option<&str>,
+    caller_dir: &Path,
+    lib: Option<&str>,
+    bases: &mut Vec<PathBuf>,
+) {
+    let Some(env_dirs) = cob_copy_dir else {
+        return;
+    };
+    if env_dirs.is_empty() {
+        return;
+    }
+    for entry in env_dirs.split(':') {
+        let root = if entry.is_empty() {
+            caller_dir.to_path_buf()
+        } else {
+            let p = Path::new(entry);
+            if p.is_relative() {
+                caller_dir.join(p)
+            } else {
+                p.to_path_buf()
+            }
+        };
+        match lib {
+            Some(clean_lib) => bases.push(root.join(clean_lib)),
+            None => bases.push(root),
+        }
+    }
+}
+
+/// Resolves a copybook via [`CopybookResolver`], falling back to unqualified lookup with a warning
+/// when an explicit `IN`/`OF` library cannot be found under `GnuCOBOL` dialect rules.
+///
+/// # Arguments
+///
+/// * `hdr` - Parsed `COPY` statement header.
+/// * `copy_span` - Span of the `COPY` keyword.
+/// * `caller_dir` - Caller directory for relative lookup.
+/// * `state` - Mutable expansion state.
+fn resolve_copybook_with_lib_fallback(
+    hdr: &ParsedCopyStmt<'_>,
+    copy_span: SourceSpan,
+    caller_dir: &Path,
+    state: &mut CopyExpandState<'_, '_>,
+) -> Option<(PathBuf, String)> {
+    let fold = state.cfg.dialect_config.fold_copy;
+    let raw_name = &hdr.name_tok.text;
+    match try_resolve_across_dirs_and_fold(raw_name, hdr.library, fold, caller_dir, state) {
+        Ok(pair) => Some(pair),
+        Err(err) => {
+            if let Some(lib_raw) = hdr.library
+                && matches!(
+                    state.cfg.dialect_config.base_dialect,
+                    coblang_common::Dialect::Gnu | coblang_common::Dialect::Default
+                )
+                && let Ok(pair) =
+                    try_resolve_across_dirs_and_fold(raw_name, None, fold, caller_dir, state)
+            {
+                state.sink.emit(Diagnostic::warning(
+                    DiagnosticCode::W0006GeneralWarning,
+                    coblang_diag::WarningGroup::Obsolete,
+                    Some(copy_span),
+                    format!(
+                        "copybook not found in library '{}', library-name ignored",
+                        unquote(lib_raw)
+                    ),
+                ));
+                return Some(pair);
+            }
+            state.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0001Preprocessor,
+                Some(hdr.name_tok.span),
+                err.to_string(),
+            ));
+            None
+        }
+    }
+}
+
+/// Probes `copybook_resolver` across primary/folded names and `(caller_dir, invocation_cwd)`.
+///
+/// # Arguments
+///
+/// * `raw_name` - Raw copybook token text.
+/// * `library` - Optional library qualifier.
+/// * `fold` - Active [`CopyFoldMode`].
+/// * `caller_dir` - Directory of the file containing `COPY`.
+/// * `state` - Active [`CopyExpandState`].
+fn try_resolve_across_dirs_and_fold(
+    raw_name: &str,
+    library: Option<&str>,
+    fold: CopyFoldMode,
+    caller_dir: &Path,
+    state: &CopyExpandState<'_, '_>,
+) -> Result<(PathBuf, String)> {
+    let clean = unquote(raw_name);
+    let primary = match fold {
+        CopyFoldMode::Lower => clean.to_ascii_lowercase(),
+        CopyFoldMode::Upper => clean.to_ascii_uppercase(),
+        CopyFoldMode::Preserve => String::from(clean),
+    };
+    match resolve_in_caller_or_cwd(&primary, library, caller_dir, state) {
+        Ok(found) => Ok(found),
+        Err(first_err) => {
+            if primary != clean
+                && let Ok(found) = resolve_in_caller_or_cwd(clean, library, caller_dir, state)
+            {
+                return Ok(found);
+            }
+            Err(first_err)
+        }
+    }
+}
+
+/// Resolves `candidate_name` in `caller_dir`, falling back to `state.invocation_cwd` if distinct.
+///
+/// # Arguments
+///
+/// * `candidate_name` - Unquoted copybook name candidate.
+/// * `library` - Optional library qualifier.
+/// * `caller_dir` - Immediate caller directory.
+/// * `state` - Active [`CopyExpandState`].
+fn resolve_in_caller_or_cwd(
+    candidate_name: &str,
+    library: Option<&str>,
+    caller_dir: &Path,
+    state: &CopyExpandState<'_, '_>,
+) -> Result<(PathBuf, String)> {
+    match state
+        .cfg
+        .copybook_resolver
+        .resolve_copybook(candidate_name, library, caller_dir)
+    {
+        Ok(found) => Ok(found),
+        Err(err) => {
+            if state.invocation_cwd != caller_dir
+                && let Ok(found) = state.cfg.copybook_resolver.resolve_copybook(
+                    candidate_name,
+                    library,
+                    state.invocation_cwd,
+                )
+            {
+                return Ok(found);
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Strips optional surrounding single or double quotes from a copybook or library token.

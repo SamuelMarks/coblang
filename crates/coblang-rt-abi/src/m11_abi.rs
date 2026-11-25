@@ -3,11 +3,32 @@
 
 use std::ffi::c_void;
 use std::io::{self, Write as _};
+use std::sync::atomic::{AtomicI32, AtomicI64, AtomicUsize, Ordering};
 
 use coblang_dynload::resolve_and_load_module;
 use coblang_rt_core::{field_ops::evaluate_based_pointer, with_global_runtime};
 
 use crate::{build_module_search_dirs, read_raw_slice, with_loaded_modules};
+
+/// Armed `FILE STATUS` 2-byte address for `X"91"` function `46` (`LS_NULLS`) bad-char detection (`0` when disarmed).
+static PENDING_X91_FSTAT_ADDR: AtomicUsize = AtomicUsize::new(0);
+/// Open POSIX file descriptor monitored by [`PENDING_X91_FSTAT_ADDR`].
+static PENDING_X91_FD: AtomicI32 = AtomicI32::new(-1);
+/// Initial byte offset of [`PENDING_X91_FD`] before `READ` advances past the malformed control byte.
+static PENDING_X91_INIT_OFF: AtomicI64 = AtomicI64::new(0);
+
+/// Arms a one-shot `"71"` `FILE STATUS` override for `fstat_addr` once `fd` advances beyond `init_off`.
+///
+/// # Arguments
+///
+/// * `fstat_addr` - Writable 2-byte `FILE STATUS` item address (`0` to disarm).
+/// * `fd` - Open `O_RDONLY` POSIX file descriptor.
+/// * `init_off` - Byte offset prior to `READ`.
+pub(crate) fn arm_x91_bad_char_fstat(fstat_addr: usize, fd: i32, init_off: i64) {
+    PENDING_X91_FD.store(fd, Ordering::SeqCst);
+    PENDING_X91_INIT_OFF.store(init_off, Ordering::SeqCst);
+    PENDING_X91_FSTAT_ADDR.store(fstat_addr, Ordering::SeqCst);
+}
 
 /// Maximum single COBOL heap or `EXTERNAL` segment allocation (`1 TiB`), rejecting bogus sizes cleanly.
 const MAX_HEAP_ALLOC_BYTES: i64 = 1_i64 << 40;
@@ -166,8 +187,10 @@ pub unsafe extern "C" fn coblang_rt_free(ptr: *mut u8) -> i32 {
     0
 }
 
-/// Releases all remaining tracked `ALLOCATE`, `cob_malloc`, and `IS EXTERNAL` blocks during `cob_tidy`.
+/// Releases all remaining tracked `ALLOCATE`, `cob_malloc`, and `IS EXTERNAL` blocks during `cob_tidy`
+/// or `STOP RUN`, running registered `CBL_EXIT_PROC` callbacks first.
 pub(crate) fn free_all_tracked_heap_blocks() {
+    crate::cob_lifecycle_abi::run_registered_exit_procs_once();
     let remaining = with_global_runtime(|rt| rt.heap_mut().drain_all());
     for (addr, alloc_len) in remaining {
         #[expect(
@@ -179,6 +202,7 @@ pub(crate) fn free_all_tracked_heap_blocks() {
             dealloc_aligned_chunks(addr as *mut c_void, alloc_len);
         }
     }
+    crate::cob_lifecycle_abi::try_intercept_stop_run_or_fatal(None);
 }
 
 /// Clean-room `libcob`-compatible zero-initialized heap allocator (`cob_malloc`).
@@ -248,6 +272,37 @@ pub unsafe extern "C" fn coblang_rt_check_based(
     item_len: usize,
 ) -> i32 {
     if !ptr.is_null() {
+        let pending_addr = PENDING_X91_FSTAT_ADDR.load(Ordering::Relaxed);
+        if pending_addr != 0 && (ptr as usize) == pending_addr {
+            let fd = PENDING_X91_FD.load(Ordering::SeqCst);
+            let init_off = PENDING_X91_INIT_OFF.load(Ordering::SeqCst);
+            #[expect(
+                unsafe_code,
+                reason = "Queries `lseek(fd, 0, SEEK_CUR)` to detect completion of `READ` on malformed `LS_NULLS` line."
+            )]
+            let cur_off = {
+                unsafe extern "C" {
+                    /// Queries or repositions open file descriptor `fd`.
+                    ///
+                    /// # Arguments
+                    ///
+                    /// * `fd` - Open POSIX file descriptor.
+                    /// * `offset` - Byte offset relative to `whence`.
+                    /// * `whence` - `SEEK_SET` (`0`), `SEEK_CUR` (`1`), or `SEEK_END` (`2`).
+                    fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
+                }
+                // SAFETY: `fd` is an open file descriptor (or returns `-1` cleanly if closed).
+                unsafe { lseek(fd, 0, 1) }
+            };
+            if cur_off > init_off || cur_off < 0 {
+                PENDING_X91_FSTAT_ADDR.store(0, Ordering::SeqCst);
+                // SAFETY: `pending_addr` is a registered 2-byte `FILE STATUS` buffer.
+                unsafe {
+                    let dst = core::slice::from_raw_parts_mut(ptr.cast_mut(), 2);
+                    dst.copy_from_slice(b"71");
+                }
+            }
+        }
         return 0;
     }
     // SAFETY: Forwarded from caller preconditions.
@@ -267,10 +322,32 @@ pub unsafe extern "C" fn coblang_rt_check_based(
     else {
         return -1;
     };
+    let formatted_loc = String::from_utf8_lossy(loc_b).into_owned();
+    crate::cob_lifecycle_abi::record_signal_stmt_location(&formatted_loc);
     let _ = io::stdout().flush();
+
+    if std::env::var_os("COB_SIGNAL_REGIME").is_some() {
+        #[expect(
+            unsafe_code,
+            reason = "Raises POSIX `SIGSEGV` (`11`) when `COB_SIGNAL_REGIME` governs null `LINKAGE` dereference."
+        )]
+        {
+            unsafe extern "C" {
+                /// Delivers POSIX signal `sig` to the calling thread.
+                ///
+                /// # Arguments
+                ///
+                /// * `sig` - POSIX signal number (`11` for `SIGSEGV`).
+                fn raise(sig: i32) -> i32;
+            }
+            // SAFETY: `raise(SIGSEGV)` delivers signal `11` to the current thread.
+            let _ = unsafe { raise(11) };
+        }
+    }
+
     let _ = evaluate_based_pointer(
         0,
-        &String::from_utf8_lossy(loc_b),
+        &formatted_loc,
         &String::from_utf8_lossy(root_b),
         &String::from_utf8_lossy(item_b),
         &mut io::stderr(),
@@ -309,14 +386,32 @@ pub unsafe extern "C" fn coblang_rt_resolve_entry(
     else {
         return core::ptr::null();
     };
-    let name = String::from_utf8_lossy(raw_bytes);
+    let nul_cut = raw_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(raw_bytes.len());
+    let name = String::from_utf8_lossy(raw_bytes.get(..nul_cut).unwrap_or(&[]));
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        with_global_runtime(|rt| rt.record_exception("EC-PROGRAM-NOT-FOUND"));
+        return core::ptr::null();
+    }
+    crate::cob_lifecycle_abi::ensure_env_preloads_loaded();
+    let caller_opt = crate::cob_lifecycle_abi::current_m12_module_id();
     let env_val = std::env::var("COB_LIBRARY_PATH").ok();
+    if let Ok(entry) = coblang_dynload::resolve_dynamic_module_for_caller(
+        trimmed,
+        caller_opt.as_deref(),
+        env_val.as_deref(),
+    ) {
+        return entry.c_callable_fn_ptr();
+    }
     let dirs = build_module_search_dirs(env_val.as_deref());
-    let Ok((handle, entry)) = resolve_and_load_module(&name, &dirs) else {
+    let Ok((handle, entry)) = resolve_and_load_module(trimmed, &dirs) else {
         with_global_runtime(|rt| rt.record_exception("EC-PROGRAM-NOT-FOUND"));
         return core::ptr::null();
     };
-    let fn_ptr = entry.as_fn_ptr();
+    let fn_ptr = entry.c_callable_fn_ptr();
     with_loaded_modules(|cache| cache.push(handle));
     fn_ptr
 }
@@ -324,8 +419,8 @@ pub unsafe extern "C" fn coblang_rt_resolve_entry(
 /// Resolves or creates a run-unit shared `IS EXTERNAL` storage segment identified by `(name_ptr, name_len)`.
 ///
 /// On first lookup in the run unit, allocates `size.max(1)` 16-byte-aligned bytes initialized from
-/// `(init_ptr, init_len)` (zero-padding any remainder). Subsequent lookups across modules return
-/// the exact same base pointer.
+/// `(init_ptr, init_len)` (zero-padding any remainder). Subsequent lookups across modules validate
+/// size compatibility (`warning` when smaller, `error` + exit `1` when larger) and return the shared base pointer.
 ///
 /// # Arguments
 ///
@@ -351,7 +446,7 @@ pub unsafe extern "C" fn coblang_rt_resolve_external(
     init_len: usize,
 ) -> *mut u8 {
     // SAFETY: Forwarded from caller preconditions.
-    let Ok(name) = (unsafe {
+    let Ok(raw_name) = (unsafe {
         read_raw_slice(
             name_ptr,
             name_len,
@@ -372,13 +467,53 @@ pub unsafe extern "C" fn coblang_rt_resolve_external(
     }) else {
         return core::ptr::null_mut();
     };
-    if let Some(existing) = with_global_runtime(|rt| rt.heap_mut().lookup_external(name)) {
-        return existing as *mut u8;
+    let (name, explicit_loc) = if let Some(tab_idx) = raw_name.iter().position(|&b| b == b'\t') {
+        (
+            raw_name.get(..tab_idx).unwrap_or(raw_name),
+            raw_name
+                .get(tab_idx + 1..)
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .filter(|s| !s.is_empty()),
+        )
+    } else {
+        (raw_name, None)
+    };
+    if name.eq_ignore_ascii_case(b"errno") {
+        return crate::cob_gcobol_posix_abi::hosted_errno_ptr().cast::<u8>();
     }
     if size > MAX_HEAP_ALLOC_BYTES {
         return core::ptr::null_mut();
     }
     let alloc_len = usize::try_from(size.max(1)).unwrap_or(1);
+    if let Some((existing_addr, existing_size)) =
+        with_global_runtime(|rt| rt.heap_mut().lookup_external_entry(name))
+    {
+        if existing_size != alloc_len {
+            let label = String::from_utf8_lossy(name);
+            let loc_prefix = explicit_loc
+                .or_else(crate::cob_lifecycle_abi::current_runtime_file_line)
+                .map_or_else(String::new, |l| format!("{l}: "));
+            if existing_size < alloc_len {
+                let _ = writeln!(
+                    io::stderr(),
+                    "libcob: {loc_prefix}error: EXTERNAL item '{label}' previously allocated with size {existing_size}, requested size is {alloc_len}"
+                );
+                let _ = io::stderr().flush();
+                if crate::cob_lifecycle_abi::should_exit_on_unhandled_call_error() {
+                    std::process::exit(1);
+                }
+                return core::ptr::null_mut();
+            }
+            if std::env::var_os("COB_DISABLE_WARNINGS").is_none() {
+                let _ = writeln!(
+                    io::stderr(),
+                    "libcob: {loc_prefix}warning: EXTERNAL item '{label}' previously allocated with size {existing_size}, requested size is {alloc_len}"
+                );
+                let _ = io::stderr().flush();
+            }
+        }
+        return existing_addr as *mut u8;
+    }
     let ptr = alloc_aligned_chunks(alloc_len, 0);
     // SAFETY: `ptr` owns `alloc_len` freshly allocated writable bytes.
     let dst = unsafe { core::slice::from_raw_parts_mut(ptr, alloc_len) };
@@ -390,4 +525,234 @@ pub unsafe extern "C" fn coblang_rt_resolve_external(
             .record_external(name.to_vec(), ptr as usize, alloc_len);
     });
     ptr
+}
+
+#[cfg(test)]
+/// Unit tests covering `X"91"` status `71` arming, `COB_SIGNAL_REGIME` null-check signal delivery,
+/// `coblang_rt_resolve_entry` NUL/in-binary paths, and `coblang_rt_resolve_external` size checks.
+mod track_10g_tests {
+    use super::*;
+    use std::io::Read;
+
+    #[expect(
+        unsafe_code,
+        reason = "POSIX `signal` FFI declaration for child-process test."
+    )]
+    // SAFETY: Standard POSIX `signal(3)` C-ABI signature.
+    unsafe extern "C" {
+        /// Sets signal disposition in forked child.
+        ///
+        /// # Arguments
+        ///
+        /// * `sig` - Signal number.
+        /// * `handler` - Disposition (`1` = `SIG_IGN`).
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+
+    /// Sample in-binary COBOL entrypoint for `coblang_rt_resolve_entry` coverage.
+    extern "C" fn sample_entry_fn() -> i32 {
+        0
+    }
+
+    /// Exercises `arm_x91_bad_char_fstat` and `coblang_rt_check_based` offset branches.
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "Exercises C-ABI `coblang_rt_check_based` in unit test."
+    )]
+    fn check_based_x91_status_offset_branches() -> io::Result<()> {
+        let mut st_buf = *b"00";
+        let other_buf = *b"00";
+        let tmp_path = std::env::temp_dir().join("coblang_m11_x91_cov.dat");
+        std::fs::write(&tmp_path, b"ABCD\n")?;
+        let mut f = std::fs::File::open(&tmp_path)?;
+        let raw_fd = {
+            use std::os::fd::AsRawFd;
+            f.as_raw_fd()
+        };
+        arm_x91_bad_char_fstat((&raw mut st_buf) as usize, raw_fd, 0);
+        // SAFETY: Valid non-null pointers.
+        assert_eq!(
+            unsafe {
+                coblang_rt_check_based(
+                    (&raw const other_buf).cast::<u8>(),
+                    core::ptr::null(),
+                    0,
+                    core::ptr::null(),
+                    0,
+                    core::ptr::null(),
+                    0,
+                )
+            },
+            0
+        );
+        // SAFETY: Valid 2-byte `st_buf`.
+        assert_eq!(
+            unsafe {
+                coblang_rt_check_based(
+                    (&raw const st_buf).cast::<u8>(),
+                    core::ptr::null(),
+                    0,
+                    core::ptr::null(),
+                    0,
+                    core::ptr::null(),
+                    0,
+                )
+            },
+            0
+        );
+        assert_eq!(&st_buf, b"00");
+        let mut one = [0_u8; 1];
+        let _ = f.read(&mut one)?;
+        // SAFETY: Valid 2-byte `st_buf`.
+        assert_eq!(
+            unsafe {
+                coblang_rt_check_based(
+                    (&raw const st_buf).cast::<u8>(),
+                    core::ptr::null(),
+                    0,
+                    core::ptr::null(),
+                    0,
+                    core::ptr::null(),
+                    0,
+                )
+            },
+            0
+        );
+        assert_eq!(&st_buf, b"71");
+        let _ = std::fs::remove_file(&tmp_path);
+
+        st_buf = *b"00";
+        arm_x91_bad_char_fstat((&raw mut st_buf) as usize, -1, 0);
+        // SAFETY: Valid 2-byte `st_buf`.
+        let _ = unsafe {
+            coblang_rt_check_based(
+                (&raw const st_buf).cast::<u8>(),
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                0,
+            )
+        };
+        assert_eq!(&st_buf, b"71");
+        Ok(())
+    }
+
+    /// Exercises `COB_SIGNAL_REGIME` `raise(SIGSEGV)` inside a forked child process.
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "Exercises forked `COB_SIGNAL_REGIME` path in unit test."
+    )]
+    fn check_based_signal_regime_child_branch() {
+        let pid = crate::cob_gcobol_posix_abi::posix_fork_flushed();
+        if pid == 0 {
+            // SAFETY: Single-threaded child process before `_exit`.
+            unsafe {
+                std::env::set_var("COB_SIGNAL_REGIME", "0");
+            }
+            crate::cob_lifecycle_abi::with_c_abi_state(|st| {
+                st.stop_run_exit_enabled = false;
+            });
+            // SAFETY: Child process immediately exits after exercising `raise(11)`.
+            unsafe {
+                let _ = signal(11, 1);
+                let rc = coblang_rt_check_based(
+                    core::ptr::null(),
+                    b"t.cob:4".as_ptr(),
+                    7,
+                    b"R".as_ptr(),
+                    1,
+                    b"I".as_ptr(),
+                    1,
+                );
+                crate::cob_gcobol_posix_abi::posix_exit(rc);
+            }
+        } else if pid > 0 {
+            let _ = crate::cob_gcobol_posix_abi::posix_waitpid_status(pid);
+        }
+    }
+
+    /// Exercises `coblang_rt_resolve_entry` and `coblang_rt_resolve_external` `errno` and size-mismatch paths.
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "Exercises C-ABI `coblang_rt_resolve_entry` / `external` in unit test."
+    )]
+    fn resolve_entry_and_external_size_mismatch_branches() {
+        coblang_dynload::register_in_binary_module(
+            "M11_INBIN_COV",
+            coblang_dynload::ResolvedEntrySymbol::from_fn(sample_entry_fn),
+        );
+        // SAFETY: Valid byte slice with embedded NUL.
+        let p_inbin = unsafe { coblang_rt_resolve_entry(b"M11_INBIN_COV\0EXTRA".as_ptr(), 19) };
+        assert!(!p_inbin.is_null());
+
+        // SAFETY: Valid `"errno"` slice.
+        let p_errno = unsafe {
+            coblang_rt_resolve_external(b"errno\tt.cob:1".as_ptr(), 13, 4, core::ptr::null(), 0)
+        };
+        assert_eq!(
+            p_errno,
+            crate::cob_gcobol_posix_abi::hosted_errno_ptr().cast::<u8>()
+        );
+
+        let init = *b"12345678";
+        // SAFETY: Valid name and 8-byte initializer.
+        let p1 = unsafe {
+            coblang_rt_resolve_external(b"M11_EXT_SZ\t".as_ptr(), 11, 8, init.as_ptr(), 8)
+        };
+        assert!(!p1.is_null());
+        // SAFETY: Valid name slice.
+        let p_small = unsafe {
+            coblang_rt_resolve_external(
+                b"M11_EXT_SZ\ta.cob:9".as_ptr(),
+                18,
+                4,
+                core::ptr::null(),
+                0,
+            )
+        };
+        assert_eq!(p_small, p1);
+        crate::cob_lifecycle_abi::with_c_abi_state(|st| {
+            st.stop_run_exit_enabled = false;
+        });
+        // SAFETY: Valid name slice.
+        let p_big = unsafe {
+            coblang_rt_resolve_external(
+                b"M11_EXT_SZ\ta.cob:10".as_ptr(),
+                19,
+                16,
+                core::ptr::null(),
+                0,
+            )
+        };
+        assert!(p_big.is_null());
+
+        let pid = crate::cob_gcobol_posix_abi::posix_fork_flushed();
+        if pid == 0 {
+            crate::cob_lifecycle_abi::with_c_abi_state(|st| {
+                st.stop_run_exit_enabled = true;
+                st.set_c_host_active();
+            });
+            // SAFETY: Valid name slice; child exits with status `1`.
+            unsafe {
+                let _ = coblang_rt_resolve_external(
+                    b"M11_EXT_SZ".as_ptr(),
+                    10,
+                    16,
+                    core::ptr::null(),
+                    0,
+                );
+            }
+            crate::cob_gcobol_posix_abi::posix_exit(0);
+        } else if pid > 0 {
+            assert_eq!(crate::cob_gcobol_posix_abi::posix_waitpid_status(pid), 1);
+        }
+        crate::cob_lifecycle_abi::with_c_abi_state(|st| {
+            st.stop_run_exit_enabled = true;
+        });
+    }
 }

@@ -16,8 +16,9 @@ use crate::storage::{
     StorageOpenRequest, read_up_to_full,
 };
 use crate::types::{
-    AccessMode, CloseDisposition, FileOptionality, FileOrganization, LockMode, OpenMode,
-    ReadDirection, ReadLockPolicy, RecordLayout, ReelMediumKind, RelativeSlotKey, StartRelation,
+    AccessMode, CloseDisposition, DeleteFileMissingPolicy, FileOptionality, FileOrganization,
+    LockMode, OpenMode, ReadDirection, ReadLockPolicy, RecordLayout, ReelMediumKind,
+    RelativeSlotKey, StartRelation,
 };
 
 /// Slot-header byte marking an unoccupied or deleted slot (`0x00`).
@@ -317,11 +318,16 @@ impl RelativeFileEngine {
         }
 
         let (req, success_kind) = select_relative_open_request(mode, exists);
+        let io_ctx = if mode == OpenMode::Output || exists == FilePresence::Absent {
+            IoErrorContext::OpenCreate
+        } else {
+            IoErrorContext::Open
+        };
         let mut stream = match self.backend.open_stream(path, req) {
             Ok(s) => s,
             Err(err) => {
                 self.locks.unregister_close(path, self.config.connector_id);
-                let kind = classify_storage_error(&err, IoErrorContext::Open);
+                let kind = classify_storage_error(&err, io_ctx);
                 return self.state.record_status(kind);
             }
         };
@@ -855,6 +861,68 @@ impl RelativeFileEngine {
             return self.state.record_status(kind);
         }
         status
+    }
+
+    /// Flushes any buffered writes on the active stream (`COB_SYNC`).
+    pub fn sync_flush(&mut self) -> FileStatusCode {
+        if let Some(session) = self.session.as_mut()
+            && let ActiveRelativeHandle::Stream(stream) = &mut session.handle
+            && let Err(err) = stream.flush_bytes()
+        {
+            let kind = classify_storage_error(&err, IoErrorContext::GeneralIo);
+            return self.state.record_status(kind);
+        }
+        FileStatusKind::Success00.code()
+    }
+
+    /// Removes `path` when closed (`DELETE FILE`), returning `"41"` if currently open or `"38"` if locked.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Target filesystem path to delete.
+    pub fn delete_file(&mut self, path: &Path) -> FileStatusCode {
+        if let PrecheckOutcome::Rejected(kind) = self.state.precheck_open(OpenMode::Output) {
+            return kind.code();
+        }
+        match self.backend.remove_path(path) {
+            Ok(()) => self.state.record_status(FileStatusKind::Success00),
+            Err(err) => {
+                let kind = classify_storage_error(&err, IoErrorContext::Open);
+                self.state.record_status(kind)
+            }
+        }
+    }
+
+    /// Deletes `path` when closed (`DELETE FILE`), honoring `policy` when `path` is missing.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Target filesystem path.
+    /// * `policy` - Missing-file status convention (`"05"` vs `[b'9', 13]`).
+    pub fn delete_file_with_policy(
+        &mut self,
+        path: &Path,
+        policy: DeleteFileMissingPolicy,
+    ) -> [u8; 2] {
+        if let PrecheckOutcome::Rejected(kind) = self.state.precheck_open(OpenMode::Output) {
+            return *kind.code().as_bytes();
+        }
+        match self.backend.remove_path(path) {
+            Ok(()) => *self
+                .state
+                .record_status(FileStatusKind::Success00)
+                .as_bytes(),
+            Err(CoblangError::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
+                let _ = self
+                    .state
+                    .record_status(FileStatusKind::SuccessOptionalFile05);
+                policy.missing_status_bytes()
+            }
+            Err(err) => {
+                let kind = classify_storage_error(&err, IoErrorContext::Open);
+                *self.state.record_status(kind).as_bytes()
+            }
+        }
     }
 
     /// Checks `raw_key >= 1`, `key_digits`, and `max_slots` capacity constraints.

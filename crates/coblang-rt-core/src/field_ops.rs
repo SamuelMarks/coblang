@@ -6,12 +6,13 @@ use std::io::Write;
 
 use coblang_common::{CoblangError, DigitCount, Result, ScaleFactor};
 use coblang_decimal::{
-    Codepage, FixedDecimal, FloatBinary128, HighOrderPolicy, OverpunchDialect, RoundingMode,
-    SignednessPolicy, SizeErrorStatus, UnmappedCharPolicy, transcode_bytes,
+    ArithmeticDialectMode, Codepage, Decimal64Bid, Decimal128Bid, FixedDecimal, FloatBinary128,
+    HighOrderPolicy, OverpunchDialect, RoundingMode, SignednessPolicy, SizeErrorStatus,
+    UnmappedCharPolicy, transcode_bytes,
 };
 use coblang_hir::{
-    DataCategory, FloatBinaryWidth, HirDisplayStyle, HirFigurative, HirSortDirection, HirType,
-    NumericSignSpec, Signedness,
+    DataCategory, FloatBinaryWidth, FloatDecimalWidth, HirDisplayStyle, HirFigurative,
+    HirSortDirection, HirType, NumericSignSpec, Signedness,
 };
 use coblang_pic::{
     InitTargetField, InitializeSpec, MoveFieldDesc, MoveSource, check_field_is_numeric,
@@ -24,6 +25,7 @@ use crate::desc_codec::{
     DecodedTableSortPlan, FillerMembership, RedefinesMembership, RuntimeTableSortKey,
     decode_field_spec, decode_init_plan, decode_table_sort_plan,
 };
+use crate::exceptions::SizeOverflowCause;
 
 /// Source operand kind passed across the runtime `MOVE` / `INITIALIZE` / `COMPARE` boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -348,7 +350,8 @@ pub fn runtime_execute_move(
     dst_bytes: &mut [u8],
     dst_spec_bytes: &[u8],
 ) -> Result<()> {
-    let dst_spec = decode_field_spec(dst_spec_bytes)?;
+    let (dst_spec, low_byte, high_byte) =
+        crate::desc_codec::decode_field_spec_with_collation(dst_spec_bytes)?;
     match src_kind {
         RuntimeMoveSourceKind::Field => {
             let s_spec = decode_field_spec(src_spec_bytes)?;
@@ -371,31 +374,37 @@ pub fn runtime_execute_move(
             dst_bytes,
             &dst_spec.desc,
         ),
-        RuntimeMoveSourceKind::FigSpace => execute_move(
-            MoveSource::Figurative(HirFigurative::Space),
-            dst_bytes,
-            &dst_spec.desc,
-        ),
-        RuntimeMoveSourceKind::FigHigh => execute_move(
-            MoveSource::Figurative(HirFigurative::HighValue),
-            dst_bytes,
-            &dst_spec.desc,
-        ),
-        RuntimeMoveSourceKind::FigLow => execute_move(
-            MoveSource::Figurative(HirFigurative::LowValue),
-            dst_bytes,
-            &dst_spec.desc,
-        ),
-        RuntimeMoveSourceKind::FigQuote => execute_move(
-            MoveSource::Figurative(HirFigurative::Quote),
-            dst_bytes,
-            &dst_spec.desc,
-        ),
-        RuntimeMoveSourceKind::FigNull => execute_move(
-            MoveSource::Figurative(HirFigurative::Null),
-            dst_bytes,
-            &dst_spec.desc,
-        ),
+        RuntimeMoveSourceKind::FigSpace => {
+            let fill = dst_spec.desc.overpunch.space_byte();
+            move_figurative_to_zoned_or_exec(HirFigurative::Space, fill, dst_bytes, &dst_spec.desc)
+        }
+        RuntimeMoveSourceKind::FigHigh => {
+            let fig = if high_byte == 0xFF {
+                HirFigurative::HighValue
+            } else {
+                HirFigurative::All(vec![high_byte])
+            };
+            move_figurative_to_zoned_or_exec(fig, high_byte, dst_bytes, &dst_spec.desc)
+        }
+        RuntimeMoveSourceKind::FigLow => {
+            let fig = if low_byte == 0x00 {
+                HirFigurative::LowValue
+            } else {
+                HirFigurative::All(vec![low_byte])
+            };
+            move_figurative_to_zoned_or_exec(fig, low_byte, dst_bytes, &dst_spec.desc)
+        }
+        RuntimeMoveSourceKind::FigQuote => {
+            let q = if dst_spec.desc.overpunch == OverpunchDialect::EbcdicIbm {
+                0x7F
+            } else {
+                b'"'
+            };
+            move_figurative_to_zoned_or_exec(HirFigurative::Quote, q, dst_bytes, &dst_spec.desc)
+        }
+        RuntimeMoveSourceKind::FigNull => {
+            move_figurative_to_zoned_or_exec(HirFigurative::Null, 0x00, dst_bytes, &dst_spec.desc)
+        }
         RuntimeMoveSourceKind::FigAll => execute_move(
             MoveSource::Figurative(HirFigurative::All(src_bytes.to_vec())),
             dst_bytes,
@@ -407,6 +416,16 @@ pub fn runtime_execute_move(
                     operation: "runtime_execute_move(DecimalAscii)",
                     message: String::from("non-UTF8 decimal ASCII literal"),
                 })?;
+            if matches!(
+                dst_spec.desc.ty,
+                HirType::FloatBinary { .. } | HirType::FloatDecimal { .. }
+            ) {
+                return coblang_pic::move_engine::encode_ascii_into_float_field(
+                    text,
+                    dst_bytes,
+                    &dst_spec.desc.ty,
+                );
+            }
             let dec = FixedDecimal::parse_str(text)?;
             execute_move(MoveSource::Decimal(dec), dst_bytes, &dst_spec.desc)
         }
@@ -424,6 +443,35 @@ pub fn runtime_execute_move(
             &dst_spec.desc,
         ),
     }
+}
+
+/// Moves a non-`ZERO` single-character figurative constant to `dst_bytes`, filling raw bytes on
+/// `ZonedDecimal` (or substituting `ZERO` under `MicroFocus`).
+///
+/// # Arguments
+///
+/// * `fig` - Source [`HirFigurative`].
+/// * `raw_fill` - Raw single-byte fill value for `ZonedDecimal`.
+/// * `dst_bytes` - Mutable destination storage slice.
+/// * `dst_desc` - Destination [`MoveFieldDesc`].
+fn move_figurative_to_zoned_or_exec(
+    fig: HirFigurative,
+    raw_fill: u8,
+    dst_bytes: &mut [u8],
+    dst_desc: &MoveFieldDesc,
+) -> Result<()> {
+    if matches!(dst_desc.ty, HirType::ZonedDecimal { .. }) {
+        if dst_desc.overpunch == OverpunchDialect::MicroFocus {
+            return execute_move(
+                MoveSource::Figurative(HirFigurative::Zero),
+                dst_bytes,
+                dst_desc,
+            );
+        }
+        dst_bytes.fill(raw_fill);
+        return Ok(());
+    }
+    execute_move(MoveSource::Figurative(fig), dst_bytes, dst_desc)
 }
 
 /// Converts big-endian UTF-16BE byte pairs (`N"..."` / `NX"..."`) into little-endian UTF-16LE bytes.
@@ -482,12 +530,22 @@ pub fn runtime_compare_alphanumeric_ex(
     let r_conv = coerce_integer_operand_for_alpha_cmp(rhs);
     let lb_eff = l_conv.as_deref().unwrap_or(lhs.bytes);
     let rb_eff = r_conv.as_deref().unwrap_or(rhs.bytes);
-    let len = lb_eff.len().max(rb_eff.len()).max(1);
+    let style = if is_iso_pic_width_field_operand(lhs) || is_iso_pic_width_field_operand(rhs) {
+        HirDisplayStyle::IsoPicWidth
+    } else {
+        HirDisplayStyle::GnuPrettyWidth
+    };
+    let (low_byte, high_byte) = collation_ranks.map_or((0x00, 0xFF), |r| {
+        collation_extreme_bytes_for_style(r, style)
+    });
+    let len = effective_alpha_cmp_len(lhs.kind, lb_eff.len(), rhs.kind, rb_eff.len());
     let mut idx = 0;
     let mut ord = Ordering::Equal;
     while idx < len {
-        let lb = alpha_virtual_byte(lhs.kind, lb_eff, idx, space_byte);
-        let rb = alpha_virtual_byte(rhs.kind, rb_eff, idx, space_byte);
+        let lb =
+            alpha_virtual_byte_collated(lhs.kind, lb_eff, idx, space_byte, low_byte, high_byte);
+        let rb =
+            alpha_virtual_byte_collated(rhs.kind, rb_eff, idx, space_byte, low_byte, high_byte);
         let (lw, rw) = if let Some(ranks) = collation_ranks {
             (
                 ranks.get(usize::from(lb)).copied().unwrap_or(lb),
@@ -503,6 +561,146 @@ pub fn runtime_compare_alphanumeric_ex(
         idx += 1;
     }
     rel.matches_ordering(ord)
+}
+
+/// Returns `true` when `op` carries a serialized `RuntimeFieldSpec` with `HirDisplayStyle::IsoPicWidth`.
+///
+/// # Arguments
+///
+/// * `op` - Comparison operand.
+fn is_iso_pic_width_field_operand(op: &AlphaCmpOperand<'_>) -> bool {
+    !op.spec_bytes.is_empty()
+        && decode_field_spec(op.spec_bytes)
+            .is_ok_and(|s| s.desc.display_style == HirDisplayStyle::IsoPicWidth)
+}
+
+/// Returns `(low_value_byte, high_value_byte)` with the minimum and maximum ordinal weights in `ranks`.
+///
+/// # Arguments
+///
+/// * `ranks` - 256-byte ordinal weight table.
+#[must_use]
+pub fn collation_extreme_bytes(ranks: &[u8; 256]) -> (u8, u8) {
+    collation_extreme_bytes_for_style(ranks, HirDisplayStyle::GnuPrettyWidth)
+}
+
+/// Returns `(low_value_byte, high_value_byte)` for `ranks`, honoring ISO 2023 explicit-alphabet
+/// `HIGH-VALUE` bounds when `style == HirDisplayStyle::IsoPicWidth`.
+///
+/// # Arguments
+///
+/// * `ranks` - 256-byte ordinal weight table.
+/// * `style` - Active [`HirDisplayStyle`].
+#[must_use]
+pub fn collation_extreme_bytes_for_style(ranks: &[u8; 256], style: HirDisplayStyle) -> (u8, u8) {
+    let cap_w = if style == HirDisplayStyle::IsoPicWidth {
+        iso_explicit_alphabet_max_rank(ranks)
+    } else {
+        u8::MAX
+    };
+    let mut min_b = 0_u8;
+    let mut min_w = u8::MAX;
+    let mut max_b = u8::MAX;
+    let mut max_w = 0_u8;
+    for (idx, &w) in ranks.iter().enumerate() {
+        let b = u8::try_from(idx).unwrap_or(0);
+        if w < min_w {
+            min_w = w;
+            min_b = b;
+        }
+        if w <= cap_w && w >= max_w {
+            max_w = w;
+            max_b = b;
+        }
+    }
+    (min_b, max_b)
+}
+
+/// Detects the highest explicitly specified rank in a custom `ALPHABET` table when unmentioned
+/// native characters (`0x00..=0xFF`) were appended sequentially starting at `ranks[0] > 0`.
+///
+/// # Arguments
+///
+/// * `ranks` - 256-byte ordinal weight table.
+#[must_use]
+fn iso_explicit_alphabet_max_rank(ranks: &[u8; 256]) -> u8 {
+    let r0 = ranks[0];
+    if r0 == 0 {
+        return u8::MAX;
+    }
+    let mut expected = r0;
+    let mut last_idx = 0_usize;
+    for (idx, &w) in ranks.iter().enumerate() {
+        if w >= r0 {
+            if w != expected {
+                return u8::MAX;
+            }
+            expected = expected.saturating_add(1);
+            last_idx = idx;
+        }
+    }
+    if last_idx == 255 { r0 - 1 } else { u8::MAX }
+}
+
+/// Computes the ISO COBOL comparison length for `(lhs, rhs)`, sizing `ALL literal` to its peer operand.
+///
+/// # Arguments
+///
+/// * `lk` - Left [`RuntimeMoveSourceKind`].
+/// * `l_len` - Left materialized byte length.
+/// * `rk` - Right [`RuntimeMoveSourceKind`].
+/// * `r_len` - Right materialized byte length.
+#[must_use]
+const fn effective_alpha_cmp_len(
+    lk: RuntimeMoveSourceKind,
+    l_len: usize,
+    rk: RuntimeMoveSourceKind,
+    r_len: usize,
+) -> usize {
+    let l_is_fig = matches!(
+        lk,
+        RuntimeMoveSourceKind::FigAll
+            | RuntimeMoveSourceKind::FigZero
+            | RuntimeMoveSourceKind::FigSpace
+            | RuntimeMoveSourceKind::FigHigh
+            | RuntimeMoveSourceKind::FigLow
+            | RuntimeMoveSourceKind::FigQuote
+            | RuntimeMoveSourceKind::FigNull
+    );
+    let r_is_fig = matches!(
+        rk,
+        RuntimeMoveSourceKind::FigAll
+            | RuntimeMoveSourceKind::FigZero
+            | RuntimeMoveSourceKind::FigSpace
+            | RuntimeMoveSourceKind::FigHigh
+            | RuntimeMoveSourceKind::FigLow
+            | RuntimeMoveSourceKind::FigQuote
+            | RuntimeMoveSourceKind::FigNull
+    );
+    match (l_is_fig, r_is_fig) {
+        (true, false) => {
+            if r_len > 0 {
+                r_len
+            } else {
+                1
+            }
+        }
+        (false, true) => {
+            if l_len > 0 {
+                l_len
+            } else {
+                1
+            }
+        }
+        (true, true) => {
+            let sum = l_len.saturating_add(r_len);
+            if sum > 0 { sum } else { 1 }
+        }
+        (false, false) => {
+            let m = if l_len > r_len { l_len } else { r_len };
+            if m > 0 { m } else { 1 }
+        }
+    }
 }
 
 /// Returns `true` when `op` is a `NATIONAL` or `UTF-8` field or literal.
@@ -664,27 +862,29 @@ fn coerce_integer_operand_for_alpha_cmp(op: &AlphaCmpOperand<'_>) -> Option<Vec<
         }
         RuntimeMoveSourceKind::Field if !op.spec_bytes.is_empty() => {
             let spec = decode_field_spec(op.spec_bytes).ok()?;
-            let digits = match &spec.desc.ty {
+            let (digits, scale_i16) = match &spec.desc.ty {
                 HirType::ZonedDecimal { sign, .. } => {
                     return strip_zoned_sign_for_alpha_cmp(op.bytes, *sign);
                 }
-                HirType::PackedDecimal { digits, .. } | HirType::BinaryInt { digits, .. } => {
-                    digits.get()
-                }
-                HirType::Index => 10,
+                HirType::PackedDecimal { digits, scale, .. }
+                | HirType::BinaryInt { digits, scale, .. } => (digits.get(), scale.get()),
+                HirType::Index => (10, 0),
                 _ => return None,
             };
             let val = decode_numeric_field(op.bytes, &spec.desc).ok()?;
-            let (unscaled, _) = val.abs().rescale(0, RoundingMode::Truncation).ok()?;
-            let mag_str = unscaled.to_string();
+            let (scaled, _) = val
+                .abs()
+                .rescale(scale_i16, RoundingMode::Truncation)
+                .ok()?;
+            let mag_digits = scaled.mantissa().magnitude().to_decimal_digits();
             let width = usize::from(digits.max(1));
             let mut out = Vec::with_capacity(width);
-            if mag_str.len() >= width {
-                let start = mag_str.len() - width;
-                out.extend_from_slice(mag_str.as_bytes().get(start..).unwrap_or(b"0"));
+            if mag_digits.len() >= width {
+                let start = mag_digits.len() - width;
+                out.extend_from_slice(mag_digits.get(start..).unwrap_or(b"0"));
             } else {
-                out.extend(core::iter::repeat_n(b'0', width - mag_str.len()));
-                out.extend_from_slice(mag_str.as_bytes());
+                out.extend(core::iter::repeat_n(b'0', width - mag_digits.len()));
+                out.extend_from_slice(&mag_digits);
             }
             Some(out)
         }
@@ -778,8 +978,17 @@ pub fn runtime_compare_alphanumeric(
 /// * `bytes` - Backing bytes.
 /// * `idx` - Byte index.
 /// * `space_byte` - Active space byte (`0x20` ASCII, `0x40` EBCDIC).
+/// * `low_byte` - Active `LOW-VALUE` byte under the collating sequence.
+/// * `high_byte` - Active `HIGH-VALUE` byte under the collating sequence.
 #[must_use]
-fn alpha_virtual_byte(kind: RuntimeMoveSourceKind, bytes: &[u8], idx: usize, space_byte: u8) -> u8 {
+fn alpha_virtual_byte_collated(
+    kind: RuntimeMoveSourceKind,
+    bytes: &[u8],
+    idx: usize,
+    space_byte: u8,
+    low_byte: u8,
+    high_byte: u8,
+) -> u8 {
     match kind {
         RuntimeMoveSourceKind::FigZero => {
             if space_byte == 0x40 {
@@ -789,8 +998,9 @@ fn alpha_virtual_byte(kind: RuntimeMoveSourceKind, bytes: &[u8], idx: usize, spa
             }
         }
         RuntimeMoveSourceKind::FigSpace => space_byte,
-        RuntimeMoveSourceKind::FigHigh => 0xFF,
-        RuntimeMoveSourceKind::FigLow | RuntimeMoveSourceKind::FigNull => 0x00,
+        RuntimeMoveSourceKind::FigHigh => high_byte,
+        RuntimeMoveSourceKind::FigLow => low_byte,
+        RuntimeMoveSourceKind::FigNull => 0x00,
         RuntimeMoveSourceKind::FigQuote => {
             if space_byte == 0x40 {
                 0x7F
@@ -952,13 +1162,212 @@ pub struct DivRemOutcome {
     pub status: SizeErrorStatus,
 }
 
-/// Exact 38/76-digit RPN evaluation stack for `ADD`, `SUBTRACT`, `MULTIPLY`, `DIVIDE`, `COMPUTE`, and numeric `IF`.
+/// Typed intermediate operand on [`DecimalEvalStack`].
+#[derive(Debug, Clone)]
+enum EvalStackItem {
+    /// Exact fixed-point decimal operand.
+    Decimal {
+        /// Parsed or decoded fixed-point value.
+        val: FixedDecimal,
+        /// `true` when decoded from an unsigned `USAGE DISPLAY` field whose bytes are all `< b'0'` (such as spaces).
+        unsigned_disp_lt_zero: bool,
+    },
+    /// Scientific literal or expression keeping full `f64`, `binary128`, and `BID128` representations.
+    SciExpr {
+        /// 64-bit IEEE binary approximation.
+        f64_val: f64,
+        /// 128-bit IEEE binary approximation.
+        f128_val: FloatBinary128,
+        /// 128-bit IEEE decimal floating-point value.
+        d128_val: Decimal128Bid,
+    },
+    /// IEEE 754 binary floating-point field or intermediate (`COMP-1`, `COMP-2`, `FLOAT-EXTENDED`).
+    FloatBin {
+        /// Binary float width.
+        width: FloatBinaryWidth,
+        /// 64-bit value when `Bits32` or `Bits64`.
+        f64_val: f64,
+        /// 128-bit value when `Bits128`.
+        f128_val: FloatBinary128,
+        /// `true` when `GnuCOBOL` `1e-7` relative float equality tolerance applies.
+        gnu_tolerance: bool,
+    },
+    /// IEEE 754-2008 decimal floating-point field or intermediate (`FLOAT-DECIMAL-16`, `FLOAT-DECIMAL-34`).
+    FloatDec {
+        /// 34-digit decimal floating-point value.
+        d128_val: Decimal128Bid,
+    },
+}
+
+impl EvalStackItem {
+    /// Converts `self` into `f64`.
+    #[must_use]
+    fn to_f64(&self) -> f64 {
+        match self {
+            Self::Decimal { val, .. } => val.to_f64(),
+            Self::SciExpr { f64_val, .. } | Self::FloatBin { f64_val, .. } => *f64_val,
+            Self::FloatDec { d128_val } => d128_val
+                .format_general(2, b'.')
+                .ok()
+                .and_then(|b| {
+                    core::str::from_utf8(&b)
+                        .ok()
+                        .and_then(|s| s.parse::<f64>().ok())
+                })
+                .unwrap_or(0.0),
+        }
+    }
+
+    /// Converts `self` into `f32`.
+    #[must_use]
+    fn to_f32(&self) -> f32 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Explicit narrowing to IEEE 754 binary32."
+        )]
+        match self {
+            Self::Decimal { val, .. } => val
+                .to_string()
+                .parse::<f32>()
+                .unwrap_or(val.to_f64() as f32),
+            Self::SciExpr { f64_val, .. } | Self::FloatBin { f64_val, .. } => *f64_val as f32,
+            Self::FloatDec { .. } => self.to_f64() as f32,
+        }
+    }
+
+    /// Converts `self` into 113-bit [`FloatBinary128`].
+    #[must_use]
+    fn to_f128(&self) -> FloatBinary128 {
+        match self {
+            Self::Decimal { val, .. } => {
+                FloatBinary128::from_fixed_decimal(val).unwrap_or(FloatBinary128::ZERO)
+            }
+            Self::SciExpr { f128_val, .. }
+            | Self::FloatBin {
+                width: FloatBinaryWidth::Bits128,
+                f128_val,
+                ..
+            } => *f128_val,
+            Self::FloatBin { f64_val, .. } => {
+                FloatBinary128::from_f64(*f64_val).unwrap_or(FloatBinary128::ZERO)
+            }
+            Self::FloatDec { d128_val } => d128_val
+                .format_general(2, b'.')
+                .ok()
+                .and_then(|b| {
+                    core::str::from_utf8(&b)
+                        .ok()
+                        .and_then(|s| FloatBinary128::parse_str(s).ok())
+                })
+                .unwrap_or(FloatBinary128::ZERO),
+        }
+    }
+
+    /// Converts `self` into 34-digit [`Decimal128Bid`].
+    #[must_use]
+    fn to_d128(&self) -> Decimal128Bid {
+        match self {
+            Self::Decimal { val, .. } => {
+                Decimal128Bid::from_fixed_decimal(val, RoundingMode::NearestEven)
+                    .unwrap_or(Decimal128Bid::from_ne_bytes([0; 16]))
+            }
+            Self::SciExpr { d128_val, .. } | Self::FloatDec { d128_val } => *d128_val,
+            Self::FloatBin {
+                width: FloatBinaryWidth::Bits128,
+                f128_val,
+                ..
+            } => f128_val
+                .format_general(37, 2, b'.')
+                .ok()
+                .and_then(|b| {
+                    core::str::from_utf8(&b)
+                        .ok()
+                        .and_then(|s| Decimal128Bid::parse_str(s, RoundingMode::NearestEven).ok())
+                })
+                .map_or(Decimal128Bid::from_ne_bytes([0; 16]), |(d, _)| d),
+            Self::FloatBin { f64_val, .. } => {
+                Decimal128Bid::parse_str(&format!("{f64_val:.17e}"), RoundingMode::NearestEven)
+                    .map_or(Decimal128Bid::from_ne_bytes([0; 16]), |(d, _)| d)
+            }
+        }
+    }
+
+    /// Converts `self` into a [`FixedDecimal`] for fixed-point arithmetic or `pop_decimal`.
+    fn to_fixed_decimal(&self) -> Result<FixedDecimal> {
+        match self {
+            Self::Decimal { val, .. } => Ok(*val),
+            Self::SciExpr { d128_val, .. } | Self::FloatDec { d128_val } => {
+                d128_val.to_fixed_decimal()
+            }
+            Self::FloatBin {
+                width: FloatBinaryWidth::Bits128,
+                f128_val,
+                ..
+            } => f128_val
+                .to_fixed_decimal(34, RoundingMode::NearestEven)
+                .map(|(d, _)| d),
+            Self::FloatBin { f64_val, .. } => {
+                FixedDecimal::from_f64(*f64_val, 18, RoundingMode::NearestEven).map(|(d, _)| d)
+            }
+        }
+    }
+
+    /// Negates `self` (`UnaryMinus`).
+    #[must_use]
+    fn negated(&self) -> Self {
+        match self {
+            Self::Decimal { val, .. } => Self::Decimal {
+                val: val.negated(),
+                unsigned_disp_lt_zero: false,
+            },
+            Self::SciExpr {
+                f64_val,
+                f128_val,
+                d128_val,
+            } => {
+                let neg_d = Decimal128Bid::from_ne_bytes(
+                    (u128::from_ne_bytes(d128_val.to_ne_bytes()) ^ (1_u128 << 127)).to_ne_bytes(),
+                );
+                Self::SciExpr {
+                    f64_val: -*f64_val,
+                    f128_val: f128_val.negated(),
+                    d128_val: neg_d,
+                }
+            }
+            Self::FloatBin {
+                width,
+                f64_val,
+                f128_val,
+                gnu_tolerance,
+            } => Self::FloatBin {
+                width: *width,
+                f64_val: -*f64_val,
+                f128_val: f128_val.negated(),
+                gnu_tolerance: *gnu_tolerance,
+            },
+            Self::FloatDec { d128_val } => Self::FloatDec {
+                d128_val: Decimal128Bid::from_ne_bytes(
+                    (u128::from_ne_bytes(d128_val.to_ne_bytes()) ^ (1_u128 << 127)).to_ne_bytes(),
+                ),
+            },
+        }
+    }
+}
+
+/// Exact 38/76-digit and IEEE-754 floating-point RPN evaluation stack for `ADD`, `SUBTRACT`,
+/// `MULTIPLY`, `DIVIDE`, `COMPUTE`, and numeric `IF`.
 #[derive(Debug, Default)]
 pub struct DecimalEvalStack {
-    /// Stack of exact intermediate [`FixedDecimal`] operands.
-    values: Vec<FixedDecimal>,
+    /// Stack of typed intermediate [`EvalStackItem`] operands.
+    values: Vec<EvalStackItem>,
     /// Sticky size-error status latched across expression evaluation (`DivisionByZero`, `Overflowed`, `InvalidExponent`).
     sticky_status: Option<SizeErrorStatus>,
+    /// Active intermediate precision mode (`Default` vs `Osvs`).
+    arith_mode: ArithmeticDialectMode,
+    /// Largest operand scale seen in the current expression (used under `Osvs`).
+    max_operand_scale: i16,
+    /// Target `(scale, is_rounded)` hint for `Osvs` division intermediate precision.
+    osvs_target: (i16, bool),
 }
 
 impl DecimalEvalStack {
@@ -968,6 +1377,9 @@ impl DecimalEvalStack {
         Self {
             values: Vec::new(),
             sticky_status: None,
+            arith_mode: ArithmeticDialectMode::Default,
+            max_operand_scale: 0,
+            osvs_target: (0, false),
         }
     }
 
@@ -975,9 +1387,29 @@ impl DecimalEvalStack {
     pub fn begin(&mut self) {
         self.values.clear();
         self.sticky_status = None;
+        self.arith_mode = ArithmeticDialectMode::Default;
+        self.max_operand_scale = 0;
+        self.osvs_target = (0, false);
     }
 
-    /// Decodes a stored COBOL field and pushes its [`FixedDecimal`] value onto the stack.
+    /// Configures `Default` vs `Osvs` intermediate arithmetic discipline for the active expression.
+    ///
+    /// # Arguments
+    ///
+    /// * `mode` - [`ArithmeticDialectMode`] (`Default` or `Osvs`).
+    /// * `target_scale` - Destination `PICTURE` scale (`0` when relational).
+    /// * `is_rounded` - `true` when any destination specifies `ROUNDED`.
+    pub fn set_arithmetic_mode(
+        &mut self,
+        mode: ArithmeticDialectMode,
+        target_scale: i16,
+        is_rounded: bool,
+    ) {
+        self.arith_mode = mode;
+        self.osvs_target = (target_scale, is_rounded);
+    }
+
+    /// Decodes a stored COBOL field and pushes its value onto the stack.
     ///
     /// # Arguments
     ///
@@ -989,27 +1421,185 @@ impl DecimalEvalStack {
     /// Returns [`CoblangError`] if descriptor decoding or numeric field decoding fails.
     pub fn push_field(&mut self, bytes: &[u8], spec_bytes: &[u8]) -> Result<()> {
         let spec = decode_field_spec(spec_bytes)?;
-        let val = decode_numeric_field(bytes, &spec.desc)?;
-        self.values.push(val);
-        Ok(())
+        let gnu_tol = spec.desc.display_style != HirDisplayStyle::IsoPicWidth;
+        match spec.desc.ty {
+            HirType::FloatBinary { width } => self.push_float_binary_field(bytes, width, gnu_tol),
+            HirType::FloatDecimal { width } => {
+                let d128_val = match width {
+                    FloatDecimalWidth::Decimal64 => {
+                        let arr: [u8; 8] =
+                            bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
+                                operation: "DecimalEvalStack::push_field(FLOAT-DECIMAL-16)",
+                                message: String::from("invalid FLOAT-DECIMAL-16 byte length"),
+                            })?;
+                        Decimal128Bid::from_decimal64(Decimal64Bid::from_ne_bytes(arr))?
+                    }
+                    FloatDecimalWidth::Decimal128 => {
+                        let arr: [u8; 16] =
+                            bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
+                                operation: "DecimalEvalStack::push_field(FLOAT-DECIMAL-34)",
+                                message: String::from("invalid FLOAT-DECIMAL-34 byte length"),
+                            })?;
+                        Decimal128Bid::from_ne_bytes(arr)
+                    }
+                };
+                self.values.push(EvalStackItem::FloatDec { d128_val });
+                Ok(())
+            }
+            HirType::ZonedDecimal { scale, sign, .. } => {
+                self.push_zoned_decimal_field(bytes, &spec.desc, scale, sign, gnu_tol)
+            }
+            _ => {
+                let val = decode_numeric_field(bytes, &spec.desc)?;
+                self.max_operand_scale = self.max_operand_scale.max(val.scale());
+                self.values.push(EvalStackItem::Decimal {
+                    val,
+                    unsigned_disp_lt_zero: false,
+                });
+                Ok(())
+            }
+        }
     }
 
-    /// Parses an exact ASCII decimal literal and pushes its [`FixedDecimal`] value onto the stack.
+    /// Decodes a `COMP-1`, `COMP-2`, or `FLOAT-EXTENDED` binary float field onto the stack.
     ///
     /// # Arguments
     ///
-    /// * `ascii` - UTF-8 decimal string (`[+|-]digits[.digits]`).
+    /// * `bytes` - Stored binary float bytes (`4`, `8`, or `16` bytes).
+    /// * `width` - [`FloatBinaryWidth`] variant.
+    /// * `gnu_tol` - `true` when `GnuCOBOL` relative epsilon comparison tolerance applies.
+    fn push_float_binary_field(
+        &mut self,
+        bytes: &[u8],
+        width: FloatBinaryWidth,
+        gnu_tol: bool,
+    ) -> Result<()> {
+        let (f64_val, f128_val) = match width {
+            FloatBinaryWidth::Bits32 => {
+                let arr: [u8; 4] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
+                    operation: "DecimalEvalStack::push_field(COMP-1)",
+                    message: String::from("invalid COMP-1 byte length"),
+                })?;
+                let v = f64::from(f32::from_ne_bytes(arr));
+                (
+                    v,
+                    FloatBinary128::from_f64(v).unwrap_or(FloatBinary128::ZERO),
+                )
+            }
+            FloatBinaryWidth::Bits64 => {
+                let arr: [u8; 8] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
+                    operation: "DecimalEvalStack::push_field(COMP-2)",
+                    message: String::from("invalid COMP-2 byte length"),
+                })?;
+                let v = f64::from_ne_bytes(arr);
+                (
+                    v,
+                    FloatBinary128::from_f64(v).unwrap_or(FloatBinary128::ZERO),
+                )
+            }
+            FloatBinaryWidth::Bits128 => {
+                let arr: [u8; 16] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
+                    operation: "DecimalEvalStack::push_field(FLOAT-EXTENDED)",
+                    message: String::from("invalid FLOAT-EXTENDED byte length"),
+                })?;
+                let b128 = FloatBinary128::from_ne_bytes(arr);
+                (b128.to_f64().unwrap_or(0.0), b128)
+            }
+        };
+        self.values.push(EvalStackItem::FloatBin {
+            width,
+            f64_val,
+            f128_val,
+            gnu_tolerance: gnu_tol,
+        });
+        Ok(())
+    }
+
+    /// Decodes a `ZonedDecimal` field (with `GnuCOBOL` space/low-byte coercion fallback) onto the stack.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Stored zoned decimal bytes.
+    /// * `desc` - Source [`MoveFieldDesc`].
+    /// * `scale` - Declared `PICTURE` [`ScaleFactor`].
+    /// * `sign` - Declared [`NumericSignSpec`].
+    /// * `gnu_tol` - `true` when `GnuCOBOL` `< '0'` relational ordering applies.
+    fn push_zoned_decimal_field(
+        &mut self,
+        bytes: &[u8],
+        desc: &MoveFieldDesc,
+        scale: ScaleFactor,
+        sign: NumericSignSpec,
+        gnu_tol: bool,
+    ) -> Result<()> {
+        self.max_operand_scale = self.max_operand_scale.max(scale.get());
+        let lt_zero = gnu_tol
+            && sign == NumericSignSpec::Unsigned
+            && !bytes.is_empty()
+            && bytes.iter().all(|&b| b < b'0');
+        if let Ok(val) = decode_numeric_field(bytes, desc) {
+            self.values.push(EvalStackItem::Decimal {
+                val,
+                unsigned_disp_lt_zero: lt_zero,
+            });
+            return Ok(());
+        }
+        let mut zero_desc = desc.clone();
+        zero_desc.ty = HirType::ZonedDecimal {
+            digits: DigitCount::try_new(u8::try_from(bytes.len().clamp(1, 38)).unwrap_or(1))?,
+            scale,
+            sign,
+            blank_zero: coblang_hir::BlankZeroSpec::RetainZero,
+        };
+        let mut tmp = vec![b'0'; bytes.len().max(1)];
+        let _ = execute_move(MoveSource::Field { bytes, desc }, &mut tmp, &zero_desc);
+        let val = decode_numeric_field(&tmp, &zero_desc).unwrap_or(FixedDecimal::ZERO);
+        self.values.push(EvalStackItem::Decimal {
+            val,
+            unsigned_disp_lt_zero: lt_zero,
+        });
+        Ok(())
+    }
+
+    /// Parses an exact ASCII decimal or scientific literal and pushes it onto the stack.
+    ///
+    /// # Arguments
+    ///
+    /// * `ascii` - UTF-8 decimal or scientific string (`[+|-]digits[.digits][E[+|-]exp]`).
     ///
     /// # Errors
     ///
-    /// Returns [`CoblangError::DecimalDomain`] if `ascii` is not valid UTF-8 or decimal syntax.
+    /// Returns [`CoblangError::DecimalDomain`] if `ascii` is not valid UTF-8 or numeric syntax.
     pub fn push_ascii(&mut self, ascii: &[u8]) -> Result<()> {
-        let s = core::str::from_utf8(ascii).map_err(|_| CoblangError::DecimalDomain {
+        let raw = core::str::from_utf8(ascii).map_err(|_| CoblangError::DecimalDomain {
             operation: "DecimalEvalStack::push_ascii",
             message: String::from("non-UTF8 decimal constant"),
         })?;
-        let val = FixedDecimal::parse_str(s)?;
-        self.values.push(val);
+        let norm = raw.trim().replace(',', ".");
+        if !norm.contains(['E', 'e'])
+            && let Ok(val) = FixedDecimal::parse_str(&norm)
+        {
+            self.max_operand_scale = self.max_operand_scale.max(val.scale());
+            self.values.push(EvalStackItem::Decimal {
+                val,
+                unsigned_disp_lt_zero: false,
+            });
+            return Ok(());
+        }
+        let f64_val = norm
+            .parse::<f64>()
+            .map_err(|_| CoblangError::DecimalDomain {
+                operation: "DecimalEvalStack::push_ascii",
+                message: format!("invalid numeric constant `{raw}`"),
+            })?;
+        let f128_val = FloatBinary128::parse_str(&norm)
+            .unwrap_or_else(|_| FloatBinary128::from_f64(f64_val).unwrap_or(FloatBinary128::ZERO));
+        let (d128_val, _) = Decimal128Bid::parse_str(&norm, RoundingMode::NearestEven)?;
+        self.values.push(EvalStackItem::SciExpr {
+            f64_val,
+            f128_val,
+            d128_val,
+        });
         Ok(())
     }
 
@@ -1019,19 +1609,23 @@ impl DecimalEvalStack {
     ///
     /// * `val` - Exact [`FixedDecimal`] operand or intrinsic result.
     pub fn push_decimal(&mut self, val: FixedDecimal) {
-        self.values.push(val);
+        self.max_operand_scale = self.max_operand_scale.max(val.scale());
+        self.values.push(EvalStackItem::Decimal {
+            val,
+            unsigned_disp_lt_zero: false,
+        });
     }
 
     /// Pops and returns the top [`FixedDecimal`] from the evaluation stack.
     ///
     /// # Errors
     ///
-    /// Returns [`CoblangError::DecimalDomain`] if the evaluation stack is empty.
+    /// Returns [`CoblangError::DecimalDomain`] if the evaluation stack is empty or non-convertible.
     pub fn pop_decimal(&mut self) -> Result<FixedDecimal> {
-        self.pop_one("m12_arg")
+        self.pop_item("m12_arg")?.to_fixed_decimal()
     }
 
-    /// Negates the top [`FixedDecimal`] on the stack (`UnaryMinus`).
+    /// Negates the top operand on the stack (`UnaryMinus`).
     pub fn negate_top(&mut self) {
         if let Some(top) = self.values.last_mut() {
             *top = top.negated();
@@ -1048,17 +1642,24 @@ impl DecimalEvalStack {
     ///
     /// Returns [`CoblangError::DecimalDomain`] on stack underflow or scale bound error.
     pub fn apply_binop(&mut self, op: DecimalArithOp) -> Result<()> {
-        let rhs = self.pop_one("rhs")?;
-        let lhs = self.pop_one("lhs")?;
+        let rhs_item = self.pop_item("rhs")?;
+        let lhs_item = self.pop_item("lhs")?;
+        if self.try_apply_float_binop(&lhs_item, &rhs_item, op) {
+            return Ok(());
+        }
+
+        let lhs = lhs_item.to_fixed_decimal()?;
+        let rhs = rhs_item.to_fixed_decimal()?;
+        let div_scale = self.arith_mode.division_intermediate_scale(
+            self.max_operand_scale,
+            self.osvs_target.0,
+            self.osvs_target.1,
+        );
         let (res, st) = match op {
             DecimalArithOp::Add => lhs.checked_add(&rhs),
             DecimalArithOp::Sub => lhs.checked_sub(&rhs),
             DecimalArithOp::Mul => lhs.checked_mul(&rhs),
-            DecimalArithOp::Div => lhs.checked_div(
-                &rhs,
-                FixedDecimal::DEFAULT_DIV_SCALE,
-                RoundingMode::Truncation,
-            ),
+            DecimalArithOp::Div => lhs.checked_div(&rhs, div_scale, RoundingMode::Truncation),
             DecimalArithOp::Pow => lhs.checked_pow(
                 &rhs,
                 FixedDecimal::DEFAULT_DIV_SCALE,
@@ -1069,21 +1670,126 @@ impl DecimalEvalStack {
         if st.is_error() && self.sticky_status.is_none() {
             self.sticky_status = Some(st);
         }
-        self.values.push(res);
+        self.max_operand_scale = self.max_operand_scale.max(res.scale());
+        self.values.push(EvalStackItem::Decimal {
+            val: res,
+            unsigned_disp_lt_zero: false,
+        });
         Ok(())
     }
 
-    /// Peeks the top [`FixedDecimal`] and stores it into `dst_bytes` with `mode`, `high_order`, and `neg_zero`.
+    /// Evaluates `op` in IEEE-754 binary/decimal floating-point when either operand is floating-point,
+    /// pushing the result and returning `true` when handled.
     ///
-    /// Leaves the value on the stack so multi-target `GIVING A ROUNDED, B` can store repeatedly.
+    /// # Arguments
+    ///
+    /// * `lhs_item` - Left-hand [`EvalStackItem`].
+    /// * `rhs_item` - Right-hand [`EvalStackItem`].
+    /// * `op` - Binary arithmetic operator.
+    fn try_apply_float_binop(
+        &mut self,
+        lhs_item: &EvalStackItem,
+        rhs_item: &EvalStackItem,
+        op: DecimalArithOp,
+    ) -> bool {
+        let gnu_tol = matches!(
+            lhs_item,
+            EvalStackItem::FloatBin {
+                gnu_tolerance: true,
+                ..
+            }
+        ) || matches!(
+            rhs_item,
+            EvalStackItem::FloatBin {
+                gnu_tolerance: true,
+                ..
+            }
+        );
+        if matches!(
+            (lhs_item, rhs_item),
+            (
+                EvalStackItem::FloatBin {
+                    width: FloatBinaryWidth::Bits128,
+                    ..
+                },
+                _
+            ) | (
+                _,
+                EvalStackItem::FloatBin {
+                    width: FloatBinaryWidth::Bits128,
+                    ..
+                }
+            )
+        ) {
+            let (res128, st) = apply_f128_binop(lhs_item.to_f128(), rhs_item.to_f128(), op);
+            if st.is_error() && self.sticky_status.is_none() {
+                self.sticky_status = Some(st);
+            }
+            self.values.push(EvalStackItem::FloatBin {
+                width: FloatBinaryWidth::Bits128,
+                f64_val: res128.to_f64().unwrap_or(f64::INFINITY),
+                f128_val: res128,
+                gnu_tolerance: gnu_tol,
+            });
+            return true;
+        }
+        if matches!(
+            (lhs_item, rhs_item),
+            (EvalStackItem::FloatDec { .. }, _) | (_, EvalStackItem::FloatDec { .. })
+        ) {
+            let (res_d, st) = apply_d128_binop(lhs_item.to_d128(), rhs_item.to_d128(), op);
+            if st.is_error() && self.sticky_status.is_none() {
+                self.sticky_status = Some(st);
+            }
+            self.values
+                .push(EvalStackItem::FloatDec { d128_val: res_d });
+            return true;
+        }
+        if matches!(
+            (lhs_item, rhs_item),
+            (EvalStackItem::FloatBin { .. }, _) | (_, EvalStackItem::FloatBin { .. })
+        ) {
+            let (res_f64, st) = apply_f64_binop(lhs_item.to_f64(), rhs_item.to_f64(), op);
+            if st.is_error() && self.sticky_status.is_none() {
+                self.sticky_status = Some(st);
+            }
+            self.values.push(EvalStackItem::FloatBin {
+                width: FloatBinaryWidth::Bits64,
+                f64_val: res_f64,
+                f128_val: FloatBinary128::from_f64(res_f64).unwrap_or(FloatBinary128::ZERO),
+                gnu_tolerance: gnu_tol,
+            });
+            return true;
+        }
+        if matches!(
+            (lhs_item, rhs_item),
+            (EvalStackItem::SciExpr { .. }, _) | (_, EvalStackItem::SciExpr { .. })
+        ) {
+            let (f64_val, st_f) = apply_f64_binop(lhs_item.to_f64(), rhs_item.to_f64(), op);
+            let (f128_val, _) = apply_f128_binop(lhs_item.to_f128(), rhs_item.to_f128(), op);
+            let (d128_val, _) = apply_d128_binop(lhs_item.to_d128(), rhs_item.to_d128(), op);
+            if st_f.is_error() && self.sticky_status.is_none() {
+                self.sticky_status = Some(st_f);
+            }
+            self.values.push(EvalStackItem::SciExpr {
+                f64_val,
+                f128_val,
+                d128_val,
+            });
+            return true;
+        }
+        false
+    }
+
+    /// Peeks the top operand and stores it into `dst_bytes` with `mode`, `high_order`, and `neg_zero`.
     ///
     /// # Arguments
     ///
     /// * `dst_bytes` - Destination field bytes.
     /// * `dst_spec_bytes` - Serialized destination [`crate::desc_codec::RuntimeFieldSpec`].
     /// * `mode` - Rounding mode.
-    /// * `high_order` - `FlagOverflow` (when `ON SIZE ERROR` present) vs `ModuloTruncate`.
-    /// * `neg_zero` - Negative-zero preservation policy for unrounded in-place `ZonedDecimal` `ADD`/`SUBTRACT`.
+    /// * `high_order` - `FlagOverflow` vs `ModuloTruncate`.
+    /// * `neg_zero` - Negative-zero preservation policy.
     ///
     /// # Errors
     ///
@@ -1096,10 +1802,35 @@ impl DecimalEvalStack {
         high_order: HighOrderPolicy,
         neg_zero: NegZeroPolicy,
     ) -> Result<SizeErrorStatus> {
+        self.store_top_with_cause(dst_bytes, dst_spec_bytes, mode, high_order, neg_zero)
+            .map(|(st, _)| st)
+    }
+
+    /// Peeks the top operand, stores it into `dst_bytes`, and returns `(status, overflow_cause)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `dst_bytes` - Destination field bytes.
+    /// * `dst_spec_bytes` - Serialized destination [`crate::desc_codec::RuntimeFieldSpec`].
+    /// * `mode` - Rounding mode.
+    /// * `high_order` - `FlagOverflow` vs `ModuloTruncate`.
+    /// * `neg_zero` - Negative-zero preservation policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] on empty stack or descriptor error.
+    pub fn store_top_with_cause(
+        &self,
+        dst_bytes: &mut [u8],
+        dst_spec_bytes: &[u8],
+        mode: RoundingMode,
+        high_order: HighOrderPolicy,
+        neg_zero: NegZeroPolicy,
+    ) -> Result<(SizeErrorStatus, SizeOverflowCause)> {
         if let Some(err_st) = self.sticky_status {
-            return Ok(err_st);
+            return Ok((err_st, SizeOverflowCause::HighOrderOverflow));
         }
-        let val = self
+        let item = self
             .values
             .last()
             .ok_or_else(|| CoblangError::DecimalDomain {
@@ -1107,12 +1838,34 @@ impl DecimalEvalStack {
                 message: String::from("empty decimal evaluation stack"),
             })?;
         let spec = decode_field_spec(dst_spec_bytes)?;
+        match spec.desc.ty {
+            HirType::FloatBinary { width } => {
+                let st = store_item_to_binary_float(item, width, dst_bytes, high_order);
+                return Ok((st, SizeOverflowCause::HighOrderOverflow));
+            }
+            HirType::FloatDecimal { width } => {
+                let (st, cause) =
+                    store_item_to_decimal_float(item, width, mode, dst_bytes, high_order)?;
+                return Ok((st, cause));
+            }
+            _ => {}
+        }
+        let val = item_to_fixed_for_target(item, &spec.desc.ty, mode);
+        let Ok((val, pre_st, pre_cause)) = val else {
+            return Ok((
+                SizeErrorStatus::Overflowed,
+                SizeOverflowCause::HighOrderOverflow,
+            ));
+        };
+        if pre_st.is_error() {
+            return Ok((pre_st, pre_cause));
+        }
         if neg_zero == NegZeroPolicy::PreserveExistingNegZero
             && mode == RoundingMode::Truncation
             && val.is_zero()
             && is_zoned_negative_zero(dst_bytes, &spec.desc)
         {
-            return Ok(SizeErrorStatus::Exact);
+            return Ok((SizeErrorStatus::Exact, SizeOverflowCause::HighOrderOverflow));
         }
         let mut eff_desc = spec.desc.clone();
         if neg_zero == NegZeroPolicy::PackedIntByteCapacity
@@ -1133,7 +1886,21 @@ impl DecimalEvalStack {
                 *digits = wide_d;
             }
         }
-        let st = store_decimal_to_field(val, dst_bytes, &eff_desc, mode, high_order)?;
+        let cause = if mode == RoundingMode::Prohibited
+            && store_decimal_to_field(
+                &val,
+                &mut dst_bytes.to_vec(),
+                &eff_desc,
+                RoundingMode::Truncation,
+                HighOrderPolicy::FlagOverflow,
+            )
+            .is_ok_and(|trunc_st| !trunc_st.is_error())
+        {
+            SizeOverflowCause::ProhibitedTruncation
+        } else {
+            SizeOverflowCause::HighOrderOverflow
+        };
+        let st = store_decimal_to_field(&val, dst_bytes, &eff_desc, mode, high_order)?;
         if !st.is_error()
             && high_order == HighOrderPolicy::ModuloTruncate
             && let HirType::ZonedDecimal { scale, sign, .. } = &spec.desc.ty
@@ -1145,7 +1912,7 @@ impl DecimalEvalStack {
         {
             encode_zoned_negative_zero(dst_bytes, &spec.desc);
         }
-        Ok(st)
+        Ok((st, cause))
     }
 
     /// Pops `(dividend, divisor)` and computes ISO COBOL `DIVIDE ... GIVING q [ROUNDED] REMAINDER r`.
@@ -1167,8 +1934,8 @@ impl DecimalEvalStack {
         r_init: (&[u8], &[u8]),
         high_order: HighOrderPolicy,
     ) -> Result<DivRemOutcome> {
-        let divisor = self.pop_one("divisor")?;
-        let dividend = self.pop_one("dividend")?;
+        let divisor = self.pop_item("divisor")?.to_fixed_decimal()?;
+        let dividend = self.pop_item("dividend")?.to_fixed_decimal()?;
         if let Some(err_st) = self.sticky_status {
             return Ok(DivRemOutcome {
                 quotient_bytes: None,
@@ -1246,7 +2013,7 @@ impl DecimalEvalStack {
         })
     }
 
-    /// Pops `(lhs, rhs)` and evaluates `lhs <rel> rhs` algebraically.
+    /// Pops `(lhs, rhs)` and evaluates `lhs <rel> rhs` algebraically or under IEEE/GnuCOBOL float rules.
     ///
     /// # Arguments
     ///
@@ -1256,23 +2023,475 @@ impl DecimalEvalStack {
     ///
     /// Returns [`CoblangError::DecimalDomain`] on stack underflow.
     pub fn compare_top_two(&mut self, rel: RelCmpOp) -> Result<bool> {
-        let rhs = self.pop_one("rhs")?;
-        let lhs = self.pop_one("lhs")?;
-        Ok(rel.matches_ordering(lhs.cmp_numeric(&rhs)))
+        let rhs = self.pop_item("rhs")?;
+        let lhs = self.pop_item("lhs")?;
+        let ord = compare_eval_items(&lhs, &rhs)?;
+        Ok(rel.matches_ordering(ord))
     }
 
-    /// Pops one value or returns [`CoblangError::DecimalDomain`].
+    /// Pops one [`EvalStackItem`] or returns [`CoblangError::DecimalDomain`].
     ///
     /// # Arguments
     ///
     /// * `label` - Operand label for diagnostics.
-    fn pop_one(&mut self, label: &'static str) -> Result<FixedDecimal> {
+    fn pop_item(&mut self, label: &'static str) -> Result<EvalStackItem> {
         self.values
             .pop()
             .ok_or_else(|| CoblangError::DecimalDomain {
                 operation: label,
                 message: String::from("decimal evaluation stack underflow"),
             })
+    }
+}
+
+/// Applies `op` in IEEE 754 `f64`.
+///
+/// # Arguments
+///
+/// * `la` - Left `f64`.
+/// * `rb` - Right `f64`.
+/// * `op` - Arithmetic operator.
+#[must_use]
+fn apply_f64_binop(la: f64, rb: f64, op: DecimalArithOp) -> (f64, SizeErrorStatus) {
+    match op {
+        DecimalArithOp::Add => {
+            let v = la + rb;
+            (
+                v,
+                if v.is_finite() {
+                    SizeErrorStatus::Exact
+                } else {
+                    SizeErrorStatus::Overflowed
+                },
+            )
+        }
+        DecimalArithOp::Sub => {
+            let v = la - rb;
+            (
+                v,
+                if v.is_finite() {
+                    SizeErrorStatus::Exact
+                } else {
+                    SizeErrorStatus::Overflowed
+                },
+            )
+        }
+        DecimalArithOp::Mul => {
+            let v = la * rb;
+            (
+                v,
+                if v.is_finite() {
+                    SizeErrorStatus::Exact
+                } else {
+                    SizeErrorStatus::Overflowed
+                },
+            )
+        }
+        DecimalArithOp::Div => {
+            if rb == 0.0 {
+                return (0.0, SizeErrorStatus::DivisionByZero);
+            }
+            let v = la / rb;
+            (
+                v,
+                if v.is_finite() {
+                    SizeErrorStatus::Exact
+                } else {
+                    SizeErrorStatus::Overflowed
+                },
+            )
+        }
+        DecimalArithOp::Pow => {
+            if la == 0.0 && rb == 0.0 {
+                return (0.0, SizeErrorStatus::InvalidExponent);
+            }
+            if la == 0.0 && rb < 0.0 {
+                return (0.0, SizeErrorStatus::DivisionByZero);
+            }
+            let v = la.powf(rb);
+            (
+                v,
+                if v.is_finite() {
+                    SizeErrorStatus::Exact
+                } else if la < 0.0 {
+                    SizeErrorStatus::InvalidExponent
+                } else {
+                    SizeErrorStatus::Overflowed
+                },
+            )
+        }
+    }
+}
+
+/// Applies `op` in 113-bit [`FloatBinary128`].
+///
+/// # Arguments
+///
+/// * `la` - Left `FloatBinary128`.
+/// * `rb` - Right `FloatBinary128`.
+/// * `op` - Arithmetic operator.
+#[must_use]
+fn apply_f128_binop(
+    la: FloatBinary128,
+    rb: FloatBinary128,
+    op: DecimalArithOp,
+) -> (FloatBinary128, SizeErrorStatus) {
+    match op {
+        DecimalArithOp::Add => la.checked_add(rb),
+        DecimalArithOp::Sub => la.checked_sub(rb),
+        DecimalArithOp::Mul => la.checked_mul(rb),
+        DecimalArithOp::Div => la.checked_div(rb),
+        DecimalArithOp::Pow => {
+            let (v, st) =
+                apply_f64_binop(la.to_f64().unwrap_or(0.0), rb.to_f64().unwrap_or(0.0), op);
+            (
+                FloatBinary128::from_f64(v).unwrap_or(FloatBinary128::ZERO),
+                st,
+            )
+        }
+    }
+}
+
+/// Applies `op` in 34-digit [`Decimal128Bid`].
+///
+/// # Arguments
+///
+/// * `la` - Left `Decimal128Bid`.
+/// * `rb` - Right `Decimal128Bid`.
+/// * `op` - Arithmetic operator.
+#[must_use]
+fn apply_d128_binop(
+    la: Decimal128Bid,
+    rb: Decimal128Bid,
+    op: DecimalArithOp,
+) -> (Decimal128Bid, SizeErrorStatus) {
+    let mode = RoundingMode::Truncation;
+    match op {
+        DecimalArithOp::Add => la.checked_add(rb, mode),
+        DecimalArithOp::Sub => la.checked_sub(rb, mode),
+        DecimalArithOp::Mul => la.checked_mul(rb, mode),
+        DecimalArithOp::Div => la.checked_div(rb, mode),
+        DecimalArithOp::Pow => {
+            let (Ok(ld), Ok(rd)) = (la.to_fixed_decimal(), rb.to_fixed_decimal()) else {
+                return (
+                    Decimal128Bid::from_ne_bytes([0; 16]),
+                    SizeErrorStatus::Overflowed,
+                );
+            };
+            let Ok((p, st)) = ld.checked_pow(&rd, 34, mode) else {
+                return (
+                    Decimal128Bid::from_ne_bytes([0; 16]),
+                    SizeErrorStatus::Overflowed,
+                );
+            };
+            (
+                Decimal128Bid::from_fixed_decimal(&p, mode)
+                    .unwrap_or(Decimal128Bid::from_ne_bytes([0; 16])),
+                st,
+            )
+        }
+    }
+}
+
+/// Stores `item` into an IEEE 754 binary float (`COMP-1`, `COMP-2`, `FLOAT-EXTENDED`), honoring `ON SIZE ERROR` on overflow.
+///
+/// # Arguments
+///
+/// * `item` - Evaluated top-of-stack operand.
+/// * `width` - Target binary float width.
+/// * `dst_bytes` - Mutable destination storage slice.
+/// * `high_order` - `FlagOverflow` leaves `dst_bytes` unmodified on non-finite overflow.
+#[must_use]
+fn store_item_to_binary_float(
+    item: &EvalStackItem,
+    width: FloatBinaryWidth,
+    dst_bytes: &mut [u8],
+    high_order: HighOrderPolicy,
+) -> SizeErrorStatus {
+    match width {
+        FloatBinaryWidth::Bits32 => {
+            let v = item.to_f32();
+            if !v.is_finite() {
+                if high_order == HighOrderPolicy::ModuloTruncate
+                    && dst_bytes.len() >= 4
+                    && let Some(s) = dst_bytes.get_mut(..4)
+                {
+                    s.copy_from_slice(&v.to_ne_bytes());
+                }
+                return SizeErrorStatus::Overflowed;
+            }
+            if let Some(s) = dst_bytes.get_mut(..4) {
+                s.copy_from_slice(&v.to_ne_bytes());
+            }
+            SizeErrorStatus::Exact
+        }
+        FloatBinaryWidth::Bits64 => {
+            let v = item.to_f64();
+            if !v.is_finite() {
+                if high_order == HighOrderPolicy::ModuloTruncate
+                    && dst_bytes.len() >= 8
+                    && let Some(s) = dst_bytes.get_mut(..8)
+                {
+                    s.copy_from_slice(&v.to_ne_bytes());
+                }
+                return SizeErrorStatus::Overflowed;
+            }
+            if let Some(s) = dst_bytes.get_mut(..8) {
+                s.copy_from_slice(&v.to_ne_bytes());
+            }
+            SizeErrorStatus::Exact
+        }
+        FloatBinaryWidth::Bits128 => {
+            let b128 = item.to_f128();
+            if !b128.is_finite() {
+                return SizeErrorStatus::Overflowed;
+            }
+            if let Some(s) = dst_bytes.get_mut(..16) {
+                s.copy_from_slice(&b128.to_ne_bytes());
+            }
+            SizeErrorStatus::Exact
+        }
+    }
+}
+
+/// Stores `item` into `FLOAT-DECIMAL-16` or `FLOAT-DECIMAL-34` using `mode`.
+///
+/// # Arguments
+///
+/// * `item` - Evaluated top-of-stack operand.
+/// * `width` - Target decimal float width.
+/// * `mode` - Active [`RoundingMode`].
+/// * `dst_bytes` - Mutable destination storage slice.
+/// * `high_order` - `FlagOverflow` vs `ModuloTruncate`.
+fn store_item_to_decimal_float(
+    item: &EvalStackItem,
+    width: FloatDecimalWidth,
+    mode: RoundingMode,
+    dst_bytes: &mut [u8],
+    high_order: HighOrderPolicy,
+) -> Result<(SizeErrorStatus, SizeOverflowCause)> {
+    let d128 = item.to_d128();
+    match width {
+        FloatDecimalWidth::Decimal64 => {
+            let (d64, st) = d128.to_decimal64(mode)?;
+            let cause = if mode == RoundingMode::Prohibited && st.is_error() {
+                SizeOverflowCause::ProhibitedTruncation
+            } else {
+                SizeOverflowCause::HighOrderOverflow
+            };
+            if st.is_error() && high_order == HighOrderPolicy::FlagOverflow {
+                return Ok((st, cause));
+            }
+            if let Some(s) = dst_bytes.get_mut(..8) {
+                s.copy_from_slice(&d64.to_ne_bytes());
+            }
+            Ok((st, cause))
+        }
+        FloatDecimalWidth::Decimal128 => {
+            if let Some(s) = dst_bytes.get_mut(..16) {
+                s.copy_from_slice(&d128.to_ne_bytes());
+            }
+            Ok((SizeErrorStatus::Exact, SizeOverflowCause::HighOrderOverflow))
+        }
+    }
+}
+
+/// Quantizes `item` into a [`FixedDecimal`] suitable for storing into fixed-point `target_ty` under `mode`.
+///
+/// # Arguments
+///
+/// * `item` - Evaluated top-of-stack operand.
+/// * `target_ty` - Destination [`HirType`].
+/// * `mode` - Active [`RoundingMode`].
+fn item_to_fixed_for_target(
+    item: &EvalStackItem,
+    target_ty: &HirType,
+    mode: RoundingMode,
+) -> Result<(FixedDecimal, SizeErrorStatus, SizeOverflowCause)> {
+    let target_scale = match target_ty {
+        HirType::ZonedDecimal { scale, .. }
+        | HirType::PackedDecimal { scale, .. }
+        | HirType::BinaryInt { scale, .. }
+        | HirType::NumericEdited { scale, .. } => scale.get(),
+        _ => 0,
+    };
+    match item {
+        EvalStackItem::Decimal { val, .. } => Ok((
+            *val,
+            SizeErrorStatus::Exact,
+            SizeOverflowCause::HighOrderOverflow,
+        )),
+        EvalStackItem::FloatBin {
+            width: FloatBinaryWidth::Bits128,
+            f128_val,
+            ..
+        } => {
+            let (d, st) = f128_val.to_fixed_decimal(target_scale, mode)?;
+            let cause = if mode == RoundingMode::Prohibited
+                && st.is_error()
+                && f128_val
+                    .to_fixed_decimal(target_scale, RoundingMode::Truncation)
+                    .is_ok_and(|(_, ts)| !ts.is_error())
+            {
+                SizeOverflowCause::ProhibitedTruncation
+            } else {
+                SizeOverflowCause::HighOrderOverflow
+            };
+            Ok((d, st, cause))
+        }
+        EvalStackItem::FloatBin { f64_val, .. } | EvalStackItem::SciExpr { f64_val, .. } => {
+            let (d, st) = FixedDecimal::from_f64(*f64_val, target_scale, mode)?;
+            let cause = if mode == RoundingMode::Prohibited
+                && st.is_error()
+                && FixedDecimal::from_f64(*f64_val, target_scale, RoundingMode::Truncation)
+                    .is_ok_and(|(_, ts)| !ts.is_error())
+            {
+                SizeOverflowCause::ProhibitedTruncation
+            } else {
+                SizeOverflowCause::HighOrderOverflow
+            };
+            Ok((d, st, cause))
+        }
+        EvalStackItem::FloatDec { d128_val } => d128_val.to_fixed_decimal().map(|d| {
+            (
+                d,
+                SizeErrorStatus::Exact,
+                SizeOverflowCause::HighOrderOverflow,
+            )
+        }),
+    }
+}
+
+/// Compares two [`EvalStackItem`] operands according to ISO 2023 / `GnuCOBOL` numeric & float rules.
+///
+/// # Arguments
+///
+/// * `lhs` - Left operand.
+/// * `rhs` - Right operand.
+fn compare_eval_items(lhs: &EvalStackItem, rhs: &EvalStackItem) -> Result<Ordering> {
+    if let (
+        EvalStackItem::Decimal {
+            val: lv,
+            unsigned_disp_lt_zero: l_lt0,
+        },
+        EvalStackItem::Decimal {
+            val: rv,
+            unsigned_disp_lt_zero: r_lt0,
+        },
+    ) = (lhs, rhs)
+    {
+        if *l_lt0 != *r_lt0 && lv.is_zero() && rv.is_zero() {
+            return Ok(if *l_lt0 {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            });
+        }
+        return Ok(lv.cmp_numeric(rv));
+    }
+    if matches!(
+        (lhs, rhs),
+        (EvalStackItem::FloatBin { .. }, _) | (_, EvalStackItem::FloatBin { .. })
+    ) {
+        return Ok(compare_binary_float_items(lhs, rhs));
+    }
+    if matches!(
+        (lhs, rhs),
+        (
+            EvalStackItem::FloatDec { .. } | EvalStackItem::SciExpr { .. },
+            _
+        ) | (
+            _,
+            EvalStackItem::FloatDec { .. } | EvalStackItem::SciExpr { .. }
+        )
+    ) {
+        return Ok(lhs.to_d128().cmp_numeric(rhs.to_d128()));
+    }
+    Ok(lhs
+        .to_fixed_decimal()?
+        .cmp_numeric(&rhs.to_fixed_decimal()?))
+}
+
+/// Compares `lhs` and `rhs` when at least one operand is `EvalStackItem::FloatBin`.
+///
+/// # Arguments
+///
+/// * `lhs` - Left operand.
+/// * `rhs` - Right operand.
+#[must_use]
+fn compare_binary_float_items(lhs: &EvalStackItem, rhs: &EvalStackItem) -> Ordering {
+    let gnu_tol = matches!(
+        lhs,
+        EvalStackItem::FloatBin {
+            gnu_tolerance: true,
+            ..
+        }
+    ) || matches!(
+        rhs,
+        EvalStackItem::FloatBin {
+            gnu_tolerance: true,
+            ..
+        }
+    );
+    if gnu_tol {
+        let lf = lhs.to_f64();
+        let rf = rhs.to_f64();
+        if lf == 0.0 && rf == 0.0 {
+            return Ordering::Equal;
+        }
+        if lf != 0.0 && rf != 0.0 && (lf - rf).abs() <= 1e-7_f64 * lf.abs().max(rf.abs()) {
+            return Ordering::Equal;
+        }
+        return lf.total_cmp(&rf);
+    }
+    if matches!(
+        (lhs, rhs),
+        (
+            EvalStackItem::FloatBin {
+                width: FloatBinaryWidth::Bits32,
+                ..
+            },
+            EvalStackItem::Decimal { .. } | EvalStackItem::SciExpr { .. }
+        ) | (
+            EvalStackItem::Decimal { .. } | EvalStackItem::SciExpr { .. },
+            EvalStackItem::FloatBin {
+                width: FloatBinaryWidth::Bits32,
+                ..
+            }
+        )
+    ) {
+        let lf = lhs.to_f32();
+        let rf = rhs.to_f32();
+        return if lf == 0.0 && rf == 0.0 {
+            Ordering::Equal
+        } else {
+            lf.total_cmp(&rf)
+        };
+    }
+    if matches!(
+        (lhs, rhs),
+        (
+            EvalStackItem::FloatBin {
+                width: FloatBinaryWidth::Bits128,
+                ..
+            },
+            _
+        ) | (
+            _,
+            EvalStackItem::FloatBin {
+                width: FloatBinaryWidth::Bits128,
+                ..
+            }
+        )
+    ) {
+        return lhs.to_f128().cmp_numeric(rhs.to_f128());
+    }
+    let lf = lhs.to_f64();
+    let rf = rhs.to_f64();
+    if lf == 0.0 && rf == 0.0 {
+        Ordering::Equal
+    } else {
+        lf.total_cmp(&rf)
     }
 }
 
@@ -1403,13 +2622,10 @@ impl DisplayStagingBuffer {
     /// Returns [`CoblangError`] if descriptor or numeric decoding fails.
     pub fn push_field(&mut self, bytes: &[u8], spec_bytes: &[u8]) -> Result<()> {
         let spec = decode_field_spec(spec_bytes)?;
-        if let HirType::FloatBinary { width } = spec.desc.ty {
-            let formatted = format_ieee_float_display(
-                bytes,
-                width,
-                spec.desc.display_style,
-                spec.desc.decimal_char,
-            )?;
+        if let HirType::FloatBinary { width } = spec.desc.ty
+            && spec.packed_sign_rule == coblang_decimal::PackedSignPolicy::Ibm
+        {
+            let formatted = format_ibm_ieee_float_display(bytes, width, spec.desc.decimal_char)?;
             self.buf.extend_from_slice(&formatted);
             return Ok(());
         }
@@ -1761,8 +2977,10 @@ pub enum BoundCheckDisposition {
 pub enum RefModLengthArg {
     /// `(offset :)` — length defaults to remaining units through the end of the item.
     Omitted,
-    /// `(offset : length)` — explicit 1-based length operand.
+    /// `(offset : length)` — explicit 1-based length operand (`length >= 1`).
     Explicit(i64),
+    /// `(offset : length)` with `ref-mod-zero-length` enabled (`length >= 0`).
+    ExplicitZeroAllowed(i64),
 }
 
 /// Formats and classifies a detected runtime `EC-BOUND-*` violation.
@@ -1810,9 +3028,19 @@ pub fn evaluate_odo_bound(
     if odo_val >= min_val && odo_val <= max_val {
         BoundCheckDisposition::Pass
     } else {
-        let line = format!(
-            "{loc_str}: error: OCCURS DEPENDING ON value {odo_val} out of bounds {min_val}..={max_val} (EC-BOUND-ODO)\n"
-        );
+        let mut parts = loc_str.splitn(3, '\t');
+        let file_line = parts.next().unwrap_or(loc_str);
+        let odo_name = parts.next().unwrap_or("?");
+        let table_name = parts.next().unwrap_or(odo_name);
+        let line = if odo_val < min_val {
+            format!(
+                "libcob: {file_line}: error: OCCURS DEPENDING ON '{odo_name}' out of bounds: {odo_val}\nnote: minimum subscript for '{table_name}': {min_val}\n"
+            )
+        } else {
+            format!(
+                "libcob: {file_line}: error: OCCURS DEPENDING ON '{odo_name}' out of bounds: {odo_val}\nnote: maximum subscript for '{table_name}': {max_val}\n"
+            )
+        };
         report_bound_violation("EC-BOUND-ODO", &line, mode, err_out)
     }
 }
@@ -1836,10 +3064,23 @@ pub fn evaluate_subscript_bound(
     if idx_val >= 1 && idx_val <= max_val {
         BoundCheckDisposition::Pass
     } else {
-        let (file_line, item_name) = loc_str.split_once('\t').unwrap_or((loc_str, "?"));
-        let line = format!(
-            "libcob: {file_line}: error: subscript of '{item_name}' out of bounds: {idx_val}\nnote: maximum subscript for '{item_name}': {max_val}\n"
-        );
+        let mut parts = loc_str.splitn(3, '\t');
+        let file_line = parts.next().unwrap_or(loc_str);
+        let item_name = parts.next().unwrap_or("?");
+        let is_odo = parts.next().is_some_and(|tag| tag == "odo");
+        let line = if idx_val < 1 {
+            format!(
+                "libcob: {file_line}: error: subscript of '{item_name}' out of bounds: {idx_val}\n"
+            )
+        } else if is_odo {
+            format!(
+                "libcob: {file_line}: error: subscript of '{item_name}' out of bounds: {idx_val}\nnote: current maximum subscript for '{item_name}': {max_val}\n"
+            )
+        } else {
+            format!(
+                "libcob: {file_line}: error: subscript of '{item_name}' out of bounds: {idx_val}\nnote: maximum subscript for '{item_name}': {max_val}\n"
+            )
+        };
         report_bound_violation("EC-BOUND-SUBSCRIPT", &line, mode, err_out)
     }
 }
@@ -1868,13 +3109,43 @@ pub fn evaluate_refmod_bound(
         RefModLengthArg::Explicit(len) => {
             len < 1 || i128::from(offset) - 1 + i128::from(len) > i128::from(base_len)
         }
+        RefModLengthArg::ExplicitZeroAllowed(len) => {
+            len < 0 || (len > 0 && i128::from(offset) - 1 + i128::from(len) > i128::from(base_len))
+        }
     };
     if !offset_bad && !len_bad {
         BoundCheckDisposition::Pass
     } else {
-        let line = format!(
-            "{loc_str}: error: reference modification out of bounds for length {base_len} (EC-BOUND-REF-MOD)\n"
-        );
+        let (file_line, item_name) = loc_str.split_once('\t').unwrap_or((loc_str, "?"));
+        let line = if offset < 1 {
+            format!("libcob: {file_line}: error: offset of '{item_name}' out of bounds: {offset}\n")
+        } else if offset > base_len {
+            format!(
+                "libcob: {file_line}: error: offset of '{item_name}' out of bounds: {offset}, maximum: {base_len}\n"
+            )
+        } else if let RefModLengthArg::Explicit(len) = len_arg
+            && len < 1
+        {
+            format!("libcob: {file_line}: error: length of '{item_name}' out of bounds: {len}\n")
+        } else if let RefModLengthArg::ExplicitZeroAllowed(len) = len_arg
+            && len < 0
+        {
+            format!("libcob: {file_line}: error: length of '{item_name}' out of bounds: {len}\n")
+        } else {
+            let req_len = match len_arg {
+                RefModLengthArg::Explicit(len) | RefModLengthArg::ExplicitZeroAllowed(len) => len,
+                RefModLengthArg::Omitted => 0,
+            };
+            if req_len > base_len || offset <= 1 {
+                format!(
+                    "libcob: {file_line}: error: length of '{item_name}' out of bounds: {req_len}, maximum: {base_len}\n"
+                )
+            } else {
+                format!(
+                    "libcob: {file_line}: error: length of '{item_name}' out of bounds: {req_len}, starting at: {offset}, maximum: {base_len}\n"
+                )
+            }
+        };
         report_bound_violation("EC-BOUND-REF-MOD", &line, mode, err_out)
     }
 }
@@ -2033,121 +3304,88 @@ fn compare_equal_len_bytes(
     Ordering::Equal
 }
 
-/// Formats a stored IEEE 754 binary floating-point field (`COMP-1`, `COMP-2`, `FLOAT-EXTENDED`)
-/// using ISO 2023 / `GnuCOBOL` `%G` scientific or fixed-point notation.
+/// Formats a `COMP-1` (`-.9(8)E-99`) or `COMP-2` (`-.9(17)E-99`) IEEE float per IBM Enterprise COBOL.
 ///
 /// # Arguments
 ///
 /// * `bytes` - Raw native-endian field storage (`4`, `8`, or `16` bytes).
 /// * `width` - IEEE binary floating-point width.
-/// * `style` - Active dialect [`HirDisplayStyle`].
 /// * `dec_ch` - Decimal-point separator byte (`b'.'` or `b','`).
 ///
 /// # Errors
 ///
 /// Returns [`CoblangError::DecimalDomain`] if `bytes` has invalid length or encodes `NaN`/`Inf`.
-fn format_ieee_float_display(
+fn format_ibm_ieee_float_display(
     bytes: &[u8],
     width: FloatBinaryWidth,
-    style: HirDisplayStyle,
     dec_ch: u8,
 ) -> Result<Vec<u8>> {
     let val = match width {
         FloatBinaryWidth::Bits32 => {
             let arr: [u8; 4] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_ieee_float_display(COMP-1)",
-                message: format!("expected 4 bytes, found {}", bytes.len()),
+                operation: "format_ibm_ieee_float_display(COMP-1)",
+                message: format!("expected 4 bytes, got {}", bytes.len()),
             })?;
             f64::from(f32::from_ne_bytes(arr))
         }
         FloatBinaryWidth::Bits64 => {
             let arr: [u8; 8] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_ieee_float_display(COMP-2)",
-                message: format!("expected 8 bytes, found {}", bytes.len()),
+                operation: "format_ibm_ieee_float_display(COMP-2)",
+                message: format!("expected 8 bytes, got {}", bytes.len()),
             })?;
             f64::from_ne_bytes(arr)
         }
         FloatBinaryWidth::Bits128 => {
             let arr: [u8; 16] = bytes.try_into().map_err(|_| CoblangError::DecimalDomain {
-                operation: "format_ieee_float_display(FLOAT-EXTENDED)",
-                message: format!("expected 16 bytes, found {}", bytes.len()),
+                operation: "format_ibm_ieee_float_display(FLOAT-EXTENDED)",
+                message: format!("expected 16 bytes, got {}", bytes.len()),
             })?;
             FloatBinary128::from_ne_bytes(arr).to_f64()?
         }
     };
     if !val.is_finite() {
         return Err(CoblangError::DecimalDomain {
-            operation: "format_ieee_float_display",
+            operation: "format_ibm_ieee_float_display",
             message: format!("non-finite IEEE float `{val}`"),
         });
     }
-    if val == 0.0 {
-        return Ok(vec![b'0']);
-    }
-    let (prec, sci_upper_exp): (usize, i32) = match (style, width) {
-        (HirDisplayStyle::IsoPicWidth, FloatBinaryWidth::Bits32) => (10, 6),
-        (HirDisplayStyle::IsoPicWidth, FloatBinaryWidth::Bits64 | FloatBinaryWidth::Bits128) => {
-            (18, 6)
-        }
-        (
-            HirDisplayStyle::GnuPrettyWidth | HirDisplayStyle::GnuHardwareWidth,
-            FloatBinaryWidth::Bits32,
-        ) => (8, 8),
-        (
-            HirDisplayStyle::GnuPrettyWidth | HirDisplayStyle::GnuHardwareWidth,
-            FloatBinaryWidth::Bits64 | FloatBinaryWidth::Bits128,
-        ) => (16, 16),
+    let mant_len: usize = match width {
+        FloatBinaryWidth::Bits32 => 8,
+        FloatBinaryWidth::Bits64 | FloatBinaryWidth::Bits128 => 17,
     };
-    Ok(render_g_float(val, prec, sci_upper_exp, dec_ch))
-}
-
-/// Renders non-zero finite `val` with `prec` significant digits and `%G` scientific cutoff `sci_upper_exp`.
-///
-/// # Arguments
-///
-/// * `val` - Non-zero finite `f64`.
-/// * `prec` - Significant decimal digit count (`>= 1`).
-/// * `sci_upper_exp` - Positive exponent threshold switching to scientific `E+XX` notation.
-/// * `dec_ch` - Decimal-point separator byte (`b'.'` or `b','`).
-fn render_g_float(val: f64, prec: usize, sci_upper_exp: i32, dec_ch: u8) -> Vec<u8> {
-    let mut out = Vec::with_capacity(32);
-    if val.is_sign_negative() {
-        out.push(b'-');
-    }
-    let sci = format!("{:.frac$E}", val.abs(), frac = prec.saturating_sub(1));
-    let (mant_str, exp_str) = sci.split_once('E').unwrap_or((&sci, "0"));
-    let exp = exp_str.parse::<i32>().unwrap_or(0);
-    let mut digits: Vec<u8> = mant_str.bytes().filter(u8::is_ascii_digit).collect();
-    while digits.len() > 1 && digits.last() == Some(&b'0') {
-        digits.pop();
-    }
-    if exp < -4 || exp >= sci_upper_exp {
-        out.push(digits.first().copied().unwrap_or(b'0'));
-        let frac = digits.get(1..).unwrap_or(&[]);
-        if !frac.is_empty() {
-            out.push(dec_ch);
-            out.extend_from_slice(frac);
-        }
-        let exp_abs = exp.unsigned_abs();
-        let sign_ch = if exp < 0 { '-' } else { '+' };
-        out.extend_from_slice(format!("E{sign_ch}{exp_abs:02}").as_bytes());
-    } else if exp < 0 {
-        out.push(b'0');
-        out.push(dec_ch);
-        let leading_zeros = usize::try_from(-exp - 1).unwrap_or(0);
-        out.resize(out.len() + leading_zeros, b'0');
-        out.extend_from_slice(&digits);
+    let sign_b = if val.is_sign_negative() && val != 0.0 {
+        b'-'
     } else {
-        let int_len = usize::try_from(exp + 1).unwrap_or(1);
-        if digits.len() <= int_len {
-            out.extend_from_slice(&digits);
-            out.resize(out.len() + (int_len - digits.len()), b'0');
-        } else {
-            let (int_part, frac_part) = digits.split_at(int_len);
-            out.extend_from_slice(int_part);
-            out.push(dec_ch);
-            out.extend_from_slice(frac_part);
+        b' '
+    };
+    let mut out = Vec::with_capacity(mant_len + 6);
+    out.push(sign_b);
+    out.push(dec_ch);
+    if val == 0.0 {
+        out.resize(out.len() + mant_len, b'0');
+        out.extend_from_slice(b"E 00");
+        return Ok(out);
+    }
+    let sci_prec = match width {
+        FloatBinaryWidth::Bits32 => 6_usize,
+        FloatBinaryWidth::Bits64 | FloatBinaryWidth::Bits128 => 15_usize,
+    };
+    let sci = format!("{:.*e}", sci_prec, val.abs());
+    let (mant_raw, exp_raw) = sci.split_once('e').unwrap_or((&sci, "0"));
+    for b in mant_raw.bytes() {
+        if b.is_ascii_digit() {
+            out.push(b);
         }
     }
-    out
+    while out.len() < mant_len + 2 {
+        out.push(b'0');
+    }
+    out.truncate(mant_len + 2);
+    let ibm_exp = exp_raw.parse::<i32>().unwrap_or(0) + 1;
+    out.push(b'E');
+    out.push(if ibm_exp < 0 { b'-' } else { b' ' });
+    let abs_exp = ibm_exp.unsigned_abs();
+    let exp_str = format!("{abs_exp:02}");
+    out.extend_from_slice(exp_str.as_bytes());
+    Ok(out)
 }

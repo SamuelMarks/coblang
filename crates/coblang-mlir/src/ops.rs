@@ -817,16 +817,40 @@ impl<'c> CobolProgramOp<'c> {
     ///
     /// Returns [`CoblangError::MlirVerification`] if operation construction fails.
     pub fn build(self, ctx: &'c CobolMlirContext, location: Location<'c>) -> Result<Operation<'c>> {
+        self.build_with_c_abi_params("", ctx, location)
+    }
+
+    /// Builds the `cobol.program` [`Operation`] with an optional comma-separated `c_abi_params` descriptor.
+    ///
+    /// # Arguments
+    ///
+    /// * `c_abi_params` - Comma-separated C-ABI parameter descriptors for `raw_c_alias` (`""` when none).
+    /// * `ctx` - Owning [`CobolMlirContext`].
+    /// * `location` - Source location of the `PROGRAM-ID` or `ENTRY`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::MlirVerification`] if operation construction fails.
+    pub fn build_with_c_abi_params(
+        self,
+        c_abi_params: &str,
+        ctx: &'c CobolMlirContext,
+        location: Location<'c>,
+    ) -> Result<Operation<'c>> {
         let kind = CobolOpKind::Program;
+        let mut attrs = vec![
+            str_attr(ctx, "sym_name", &self.sym_name),
+            str_attr(ctx, "raw_c_alias", &self.raw_c_alias),
+            str_attr(ctx, "rc_slot_sym", &self.rc_slot_sym),
+            str_attr(ctx, "initial_state", self.initial_state.as_str()),
+            str_attr(ctx, "recursivity", self.recursivity.as_str()),
+            str_attr(ctx, "entry_convention", self.entry_convention.as_str()),
+        ];
+        if !c_abi_params.is_empty() {
+            attrs.push(str_attr(ctx, "c_abi_params", c_abi_params));
+        }
         let builder = OperationBuilder::new(kind.op_name(), location)
-            .add_attributes(&[
-                str_attr(ctx, "sym_name", &self.sym_name),
-                str_attr(ctx, "raw_c_alias", &self.raw_c_alias),
-                str_attr(ctx, "rc_slot_sym", &self.rc_slot_sym),
-                str_attr(ctx, "initial_state", self.initial_state.as_str()),
-                str_attr(ctx, "recursivity", self.recursivity.as_str()),
-                str_attr(ctx, "entry_convention", self.entry_convention.as_str()),
-            ])
+            .add_attributes(&attrs)
             .add_regions([self.body]);
         finish_op_build(builder, kind.op_name())
     }

@@ -120,7 +120,7 @@ fn numeric_editing_asterisk_and_retain_zero() -> Result<()> {
         RoundingMode::Truncation,
         HighOrderPolicy::ModuloTruncate,
     )?;
-    assert_eq!(all_ast0, b"****.*  ");
+    assert_eq!(all_ast0, b"****.***");
     let (ret_z, _) = format_numeric_edited(
         &FixedDecimal::ZERO,
         &[
@@ -1634,8 +1634,9 @@ fn m10_inspect_tallying_coverage() {
     };
     let win_all = InspectWindowSpec::default();
     let win_ab = win(Some(Bytes(b"A")), Some(Bytes(b"Z")));
+    let t1 = *b"0000";
     execute_inspect_tallying(
-        b"0000",
+        &t1,
         None,
         &[
             tc(0, First, Bytes(b"0"), win_all),
@@ -1659,7 +1660,8 @@ fn m10_inspect_tallying_coverage() {
         tc(2, First, Bytes(b""), win(Some(Bytes(b"NOPE")), None)),
         tc(2, Characters, Bytes(b""), win(None, Some(Bytes(b"NOPE")))),
     ];
-    execute_inspect_tallying(b"A000BC000Z", None, &clauses, &mut deltas);
+    let t2 = *b"A000BC000Z";
+    execute_inspect_tallying(&t2, None, &clauses, &mut deltas);
     assert_eq!((deltas[0], deltas[1], deltas[2]), (1, 1, 6));
 }
 

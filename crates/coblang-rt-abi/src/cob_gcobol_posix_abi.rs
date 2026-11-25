@@ -565,3 +565,225 @@ pub unsafe extern "C" fn posix_stat(
     }
     0
 }
+
+#[expect(
+    unsafe_code,
+    reason = "Audited POSIX C-runtime `errno`, `stdio`, `tzset`, `fork`, and `waitpid` declarations."
+)]
+unsafe extern "C" {
+    /// Returns the macOS thread-local `errno` pointer.
+    #[cfg(target_os = "macos")]
+    fn __error() -> *mut c_int;
+    /// Returns the Linux/BSD thread-local `errno` pointer.
+    #[cfg(not(target_os = "macos"))]
+    fn __errno_location() -> *mut c_int;
+
+    /// macOS libc standard input `FILE *` pointer.
+    #[cfg(target_os = "macos")]
+    static mut __stdinp: *mut c_void;
+    /// macOS libc standard output `FILE *` pointer.
+    #[cfg(target_os = "macos")]
+    static mut __stdoutp: *mut c_void;
+    /// macOS libc standard error `FILE *` pointer.
+    #[cfg(target_os = "macos")]
+    static mut __stderrp: *mut c_void;
+
+    /// POSIX libc standard input `FILE *` pointer.
+    #[cfg(not(target_os = "macos"))]
+    static mut stdin: *mut c_void;
+    /// POSIX libc standard output `FILE *` pointer.
+    #[cfg(not(target_os = "macos"))]
+    static mut stdout: *mut c_void;
+    /// POSIX libc standard error `FILE *` pointer.
+    #[cfg(not(target_os = "macos"))]
+    static mut stderr: *mut c_void;
+
+    /// POSIX `tzname` standard/DST timezone abbreviation pointers.
+    static mut tzname: [*mut c_char; 2];
+    /// POSIX `timezone` seconds west of UTC.
+    static mut timezone: isize;
+    /// POSIX `daylight` non-zero DST indicator.
+    static mut daylight: c_int;
+
+    /// Initializes `tzname`, `timezone`, and `daylight` from `TZ`.
+    fn tzset();
+    /// Flushes `stream` (or all open output streams when null).
+    ///
+    /// # Arguments
+    ///
+    /// * `stream` - Target `FILE *` pointer, or null for all streams.
+    fn fflush(stream: *mut c_void) -> c_int;
+    /// Creates a child process by duplicating the calling process.
+    fn fork() -> c_int;
+    /// Waits for state change in child process `pid`.
+    ///
+    /// # Arguments
+    ///
+    /// * `pid` - Target child PID (`-1` for any child).
+    /// * `stat_loc` - Output wait-status word pointer.
+    /// * `options` - `WNOHANG` / `WUNTRACED` flags (`0` for blocking wait).
+    fn waitpid(pid: c_int, stat_loc: *mut c_int, options: c_int) -> c_int;
+}
+
+/// Returns the current thread's C runtime `errno` pointer (`int *`).
+#[must_use]
+pub(crate) fn hosted_errno_ptr() -> *mut i32 {
+    #[expect(
+        unsafe_code,
+        reason = "Queries thread-local `errno` slot from system `libc`."
+    )]
+    // SAFETY: `__error` / `__errno_location` always returns the calling thread's valid `int *` `errno` slot.
+    unsafe {
+        #[cfg(target_os = "macos")]
+        {
+            __error()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            __errno_location()
+        }
+    }
+}
+
+/// Selector for standard C `<stdio.h>` `FILE *` streams (`CBL_GC_HOSTED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostedStdioKind {
+    /// Standard input (`stdin`).
+    Stdin,
+    /// Standard output (`stdout`).
+    Stdout,
+    /// Standard error (`stderr`).
+    Stderr,
+}
+
+/// Returns the active C `<stdio.h>` `FILE *` pointer for `kind`.
+///
+/// # Arguments
+///
+/// * `kind` - Which standard stream to query.
+#[must_use]
+pub(crate) fn hosted_stdio_ptr(kind: HostedStdioKind) -> *mut c_void {
+    #[expect(
+        unsafe_code,
+        reason = "Reads standard C runtime `FILE *` stream globals."
+    )]
+    // SAFETY: Standard `libc` stream pointers are initialized prior to `main`.
+    unsafe {
+        #[cfg(target_os = "macos")]
+        {
+            match kind {
+                HostedStdioKind::Stdin => __stdinp,
+                HostedStdioKind::Stdout => __stdoutp,
+                HostedStdioKind::Stderr => __stderrp,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            match kind {
+                HostedStdioKind::Stdin => stdin,
+                HostedStdioKind::Stdout => stdout,
+                HostedStdioKind::Stderr => stderr,
+            }
+        }
+    }
+}
+
+/// Initializes C timezone globals via `tzset()` and returns `(tzname_ptr, timezone_secs, daylight_flag)`.
+#[must_use]
+pub(crate) fn hosted_tz_globals() -> (*mut *mut c_char, isize, i32) {
+    #[expect(
+        unsafe_code,
+        reason = "Calls POSIX `tzset()` and inspects `tzname`, `timezone`, and `daylight`."
+    )]
+    // SAFETY: POSIX `tzset` populates process-global `tzname`, `timezone`, and `daylight`.
+    unsafe {
+        tzset();
+        ((&raw mut tzname).cast::<*mut c_char>(), timezone, daylight)
+    }
+}
+
+/// Flushes Rust and C standard streams and invokes POSIX `fork()`.
+#[must_use]
+pub(crate) fn posix_fork_flushed() -> i32 {
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    #[expect(
+        unsafe_code,
+        reason = "Flushes C stdio buffers via `fflush(NULL)` before `fork()`."
+    )]
+    // SAFETY: `fflush(NULL)` flushes all open C output streams; `fork()` duplicates the process.
+    unsafe {
+        let _ = fflush(core::ptr::null_mut());
+        fork()
+    }
+}
+
+/// Waits for child `pid` via POSIX `waitpid(pid, &status, 0)` and decodes its exit code (`-1` on failure).
+///
+/// # Arguments
+///
+/// * `pid` - Positive child PID to wait for (`<= 0` rejected with `-1`).
+#[must_use]
+pub(crate) fn posix_waitpid_status(pid: i32) -> i32 {
+    if pid <= 0 {
+        return -1;
+    }
+    let mut raw_status: c_int = 0;
+    #[expect(
+        unsafe_code,
+        reason = "Calls POSIX `waitpid` with stack-local `raw_status`."
+    )]
+    // SAFETY: `&raw mut raw_status` is a valid aligned stack `c_int`.
+    let waited = unsafe { waitpid(pid, &raw mut raw_status, 0) };
+    if waited < 0 {
+        return -1;
+    }
+    decode_wait_status(raw_status)
+}
+
+/// Decodes a POSIX `waitpid` status word into exit status (`WEXITSTATUS`) or negative signal code.
+///
+/// # Arguments
+///
+/// * `raw_status` - Raw status integer populated by `waitpid`.
+#[must_use]
+pub(crate) const fn decode_wait_status(raw_status: i32) -> i32 {
+    let sig = raw_status & 0x7F;
+    if sig == 0 {
+        (raw_status >> 8) & 0xFF
+    } else {
+        -sig
+    }
+}
+
+#[cfg(test)]
+/// Unit tests covering hosted C globals, `fork`, `waitpid`, and wait-status decoding.
+mod track_10g_tests {
+    use super::*;
+
+    /// Exercises `hosted_errno_ptr`, `hosted_stdio_ptr`, `hosted_tz_globals`, `posix_fork_flushed`,
+    /// `posix_waitpid_status`, and `decode_wait_status` across all branches.
+    #[test]
+    fn hosted_globals_and_fork_waitpid_branches() {
+        let ep = hosted_errno_ptr();
+        assert!(!ep.is_null());
+        assert!(!hosted_stdio_ptr(HostedStdioKind::Stdin).is_null());
+        assert!(!hosted_stdio_ptr(HostedStdioKind::Stdout).is_null());
+        assert!(!hosted_stdio_ptr(HostedStdioKind::Stderr).is_null());
+        let (tzp, _tz_secs, _dl) = hosted_tz_globals();
+        assert!(!tzp.is_null());
+
+        assert_eq!(decode_wait_status(42 << 8), 42);
+        assert_eq!(decode_wait_status(9), -9);
+        assert_eq!(posix_waitpid_status(0), -1);
+        assert_eq!(posix_waitpid_status(-5), -1);
+        assert_eq!(posix_waitpid_status(i32::MAX), -1);
+
+        let pid = posix_fork_flushed();
+        if pid == 0 {
+            posix_exit(17);
+        } else if pid > 0 {
+            assert_eq!(posix_waitpid_status(pid), 17);
+        }
+    }
+}

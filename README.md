@@ -12,7 +12,7 @@
 - **[`FORMAL_SEMANTICS.md`](FORMAL_SEMANTICS.md)** — Mathematical models for Data Division `REDEFINES`/`ODO` byte layout, `SignedInt256` 38/76-digit decimal rounding, and `PERFORM ... THRU` / `ALTER` CFG semantics.
 - **[`PAPER_OUTLINE.md`](PAPER_OUTLINE.md)** — Academic paper thesis, contributions (C1–C5), research questions (RQ1–RQ5), and comparison with `GnuCOBOL`, GCC `gcobol`, and IBM Enterprise COBOL.
 - **[`EVALUATION_METHODOLOGY.md`](EVALUATION_METHODOLOGY.md)** — Reproducible experimental design, MLIR fast-path ablation benchmarks, TCB safety audit, and ACM Artifact Evaluation guide.
-- **[`TODO_PLAN.md`](TODO_PLAN.md) & [`00_TODO_PLAN.md`](00_TODO_PLAN.md)** — Modular **26-file sequential/parallel DAG plan** (`00` through `09B`, including 10 conflict-free parallel Stage `06` tracks `06A`–`06J`) refactored from [`PLAN.md`](PLAN.md).
+- **[`TODO_PLAN.md`](TODO_PLAN.md) & [`00_TODO_PLAN.md`](00_TODO_PLAN.md)** — Modular **35-file sequential/parallel DAG plan** (`00` through `11`, including 10 parallel Stage `06` tracks `06A`–`06J` and 8 parallel Stage `10` conformance tracks `10A`–`10H`) refactored from [`PLAN.md`](PLAN.md).
 
 ## Active Workspace Crates
 

@@ -1,4 +1,4 @@
-//! Pure-Rust ISO COBOL `INSPECT` (`TALLYING`, `REPLACING`, `CONVERTING`) and `TRANSFORM` engine (`Milestone M10`).
+//! Pure-Rust ISO COBOL `INSPECT` (`TALLYING`, `REPLACING`, `CONVERTING`, `BACKWARD`) and `TRANSFORM` engine (`Milestone M10`).
 
 use coblang_decimal::OverpunchDialect;
 use coblang_hir::{HirType, NumericSignSpec};
@@ -8,6 +8,41 @@ use crate::string_verbs::{
     OverpunchSignTag, find_subslice, reapply_overpunch_digit, strip_overpunch_digit,
 };
 
+/// Scan direction of an ISO/IEC 1989:2023 `INSPECT` statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum InspectDirection {
+    /// Standard left-to-right scan (`INSPECT identifier-1 ...`).
+    #[default]
+    Forward,
+    /// ISO 2023 right-to-left scan (`INSPECT [BACKWARD] identifier-1 [BACKWARD] ...`).
+    Backward,
+}
+
+impl InspectDirection {
+    /// Decodes a C-ABI integer code (`0` -> `Forward`, non-zero -> `Backward`).
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - Raw ABI direction code.
+    #[must_use]
+    pub const fn from_abi_code(code: i32) -> Self {
+        if code == 0 {
+            Self::Forward
+        } else {
+            Self::Backward
+        }
+    }
+
+    /// Encodes `self` into its C-ABI integer code (`0` for `Forward`, `1` for `Backward`).
+    #[must_use]
+    pub const fn to_abi_code(self) -> i32 {
+        match self {
+            Self::Forward => 0,
+            Self::Backward => 1,
+        }
+    }
+}
+
 /// Match mode for an `INSPECT` `TALLYING` or `REPLACING` clause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InspectMatchKind {
@@ -15,11 +50,11 @@ pub enum InspectMatchKind {
     Characters,
     /// `ALL pattern`.
     All,
-    /// `LEADING pattern` (contiguous occurrences starting at `win_start`).
+    /// `LEADING pattern` (contiguous occurrences at the scan-start edge of the clause window).
     Leading,
     /// `FIRST pattern` (at most once within the clause window).
     First,
-    /// `TRAILING pattern` (contiguous occurrences ending at `win_end`).
+    /// `TRAILING pattern` (contiguous occurrences at the scan-end edge of the clause window).
     Trailing,
 }
 
@@ -30,6 +65,8 @@ pub enum InspectOperand<'a> {
     Bytes(&'a [u8]),
     /// Single-byte figurative constant (`SPACE`, `ZERO`, `LOW-VALUE`, `HIGH-VALUE`, `QUOTE`, `NULL`).
     FigurativeByte(u8),
+    /// Multi-byte or single-byte `ALL literal` figurative constant tiled to the required length.
+    FigurativeAll(&'a [u8]),
 }
 
 impl InspectOperand<'_> {
@@ -41,9 +78,17 @@ impl InspectOperand<'_> {
     /// * `target_len` - Desired byte width (`1` for standalone pattern matching, or `pat.len()` for `BY`/`TO`).
     #[must_use]
     pub fn materialize_for_len(self, target_len: usize) -> Vec<u8> {
+        let req = target_len.max(1);
         match self {
             Self::Bytes(slice) => slice.to_vec(),
-            Self::FigurativeByte(b) => vec![b; target_len.max(1)],
+            Self::FigurativeByte(b) => vec![b; req],
+            Self::FigurativeAll(pat) => {
+                if pat.is_empty() {
+                    vec![b' '; req]
+                } else {
+                    pat.iter().copied().cycle().take(req).collect()
+                }
+            }
         }
     }
 }
@@ -94,7 +139,7 @@ pub struct InspectConvertSpec<'a> {
     pub window: InspectWindowSpec<'a>,
 }
 
-/// Precomputed active window and `LEADING`/`TRAILING` boundaries for one `INSPECT` clause.
+/// Precomputed active window and `LEADING`/`TRAILING` state for one `INSPECT` clause.
 #[derive(Debug, Clone)]
 struct PreparedClause {
     /// Inclusive window start byte index.
@@ -105,10 +150,10 @@ struct PreparedClause {
     kind: InspectMatchKind,
     /// Materialized pattern bytes (empty for `Characters`).
     pat: Vec<u8>,
-    /// Exclusive end of contiguous `LEADING` occurrences starting at `win_start`.
-    lead_end: usize,
-    /// Inclusive start of contiguous `TRAILING` occurrences ending at `win_end`.
-    trail_start: usize,
+    /// Next expected left-edge byte index for an active `LEADING` run (`None` once terminated).
+    lead_next: Option<usize>,
+    /// Boundary of precomputed contiguous `TRAILING` occurrences (`trail_start` for `Forward`, `trail_end` for `Backward`).
+    trail_bound: usize,
     /// Whether a `FIRST` clause has already fired.
     first_used: bool,
 }
@@ -176,37 +221,90 @@ fn restore_target_zoned_sign(buf: &mut [u8], restore: ZonedSignRestore) {
     }
 }
 
+/// Finds the rightmost occurrence of `needle` inside `haystack`, returning its starting byte index.
+///
+/// # Arguments
+///
+/// * `haystack` - Inspected byte slice.
+/// * `needle` - Non-empty delimiter pattern.
+#[must_use]
+fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    let last_start = haystack.len() - needle.len();
+    (0..=last_start)
+        .rev()
+        .find(|&idx| haystack.get(idx..idx + needle.len()) == Some(needle))
+}
+
 /// Computes `(win_start, win_end)` for `window` over `buf` per ISO/IEC 1989:2023 `BEFORE`/`AFTER` rules.
+///
+/// Both `BEFORE` and `AFTER` delimiters are located in the full inspected item `buf` using the
+/// leftmost match under [`InspectDirection::Forward`] and the rightmost match under
+/// [`InspectDirection::Backward`].
 ///
 /// # Arguments
 ///
 /// * `buf` - Normalized inspected byte slice.
 /// * `window` - Clause [`InspectWindowSpec`].
+/// * `direction` - [`InspectDirection`] (`Forward` vs `Backward`).
 #[must_use]
-fn resolve_window(buf: &[u8], window: InspectWindowSpec<'_>) -> (usize, usize) {
-    let mut win_start = 0;
-    if let Some(after_op) = window.after {
-        let after_pat = after_op.materialize_for_len(1);
-        if after_pat.is_empty() {
-            return (0, 0);
+pub fn resolve_inspect_window(
+    buf: &[u8],
+    window: InspectWindowSpec<'_>,
+    direction: InspectDirection,
+) -> (usize, usize) {
+    match direction {
+        InspectDirection::Forward => {
+            let mut win_start = 0;
+            if let Some(after_op) = window.after {
+                let after_pat = after_op.materialize_for_len(1);
+                let Some(idx) = find_subslice(buf, &after_pat) else {
+                    return (0, 0);
+                };
+                win_start = idx + after_pat.len();
+            }
+            let mut win_end = buf.len();
+            if let Some(before_op) = window.before {
+                let before_pat = before_op.materialize_for_len(1);
+                if !before_pat.is_empty()
+                    && let Some(idx) = find_subslice(buf, &before_pat)
+                {
+                    win_end = idx;
+                }
+            }
+            if win_start >= win_end {
+                (0, 0)
+            } else {
+                (win_start, win_end)
+            }
         }
-        let Some(idx) = find_subslice(buf, &after_pat) else {
-            return (0, 0);
-        };
-        win_start = idx + after_pat.len();
-    }
-
-    let mut win_end = buf.len();
-    if let Some(before_op) = window.before {
-        let before_pat = before_op.materialize_for_len(1);
-        if !before_pat.is_empty() {
-            let tail = buf.get(win_start..).unwrap_or(&[]);
-            if let Some(rel_idx) = find_subslice(tail, &before_pat) {
-                win_end = win_start + rel_idx;
+        InspectDirection::Backward => {
+            let mut win_end = buf.len();
+            if let Some(after_op) = window.after {
+                let after_pat = after_op.materialize_for_len(1);
+                let Some(idx) = rfind_subslice(buf, &after_pat) else {
+                    return (0, 0);
+                };
+                win_end = idx;
+            }
+            let mut win_start = 0;
+            if let Some(before_op) = window.before {
+                let before_pat = before_op.materialize_for_len(1);
+                if !before_pat.is_empty()
+                    && let Some(idx) = rfind_subslice(buf, &before_pat)
+                {
+                    win_start = idx + before_pat.len();
+                }
+            }
+            if win_start >= win_end {
+                (0, 0)
+            } else {
+                (win_start, win_end)
             }
         }
     }
-    (win_start, win_end)
 }
 
 /// Precomputes window and `LEADING`/`TRAILING` span boundaries for a single clause.
@@ -217,43 +315,56 @@ fn resolve_window(buf: &[u8], window: InspectWindowSpec<'_>) -> (usize, usize) {
 /// * `kind` - Clause [`InspectMatchKind`].
 /// * `pattern` - Pattern [`InspectOperand`].
 /// * `window` - Clause [`InspectWindowSpec`].
+/// * `direction` - [`InspectDirection`].
 #[must_use]
 fn prepare_clause(
     buf: &[u8],
     kind: InspectMatchKind,
     pattern: InspectOperand<'_>,
     window: InspectWindowSpec<'_>,
+    direction: InspectDirection,
 ) -> PreparedClause {
-    let (win_start, win_end) = resolve_window(buf, window);
+    let (win_start, win_end) = resolve_inspect_window(buf, window, direction);
     let pat = if kind == InspectMatchKind::Characters {
         Vec::new()
     } else {
         pattern.materialize_for_len(1)
     };
 
-    let mut lead_end = win_start;
-    let mut trail_start = win_end;
-    if !pat.is_empty() && win_start < win_end {
+    let win_len = win_end.saturating_sub(win_start);
+    let lead_next = if kind == InspectMatchKind::Leading && !pat.is_empty() && win_len >= pat.len()
+    {
+        match direction {
+            InspectDirection::Forward => Some(win_start),
+            InspectDirection::Backward => Some(win_end - pat.len()),
+        }
+    } else {
+        None
+    };
+
+    let mut trail_bound = match direction {
+        InspectDirection::Forward => win_end,
+        InspectDirection::Backward => win_start,
+    };
+    if kind == InspectMatchKind::Trailing && !pat.is_empty() && win_start < win_end {
         let win_slice = buf.get(win_start..win_end).unwrap_or(&[]);
-        if kind == InspectMatchKind::Leading {
-            let mut off = 0;
-            while win_slice
-                .get(off..off + pat.len())
-                .is_some_and(|w| w == pat)
-            {
-                off += pat.len();
+        match direction {
+            InspectDirection::Forward => {
+                let mut end_off = win_slice.len();
+                while end_off >= pat.len()
+                    && win_slice.get(end_off - pat.len()..end_off) == Some(pat.as_slice())
+                {
+                    end_off -= pat.len();
+                }
+                trail_bound = win_start + end_off;
             }
-            lead_end = win_start + off;
-        } else if kind == InspectMatchKind::Trailing {
-            let mut end_off = win_slice.len();
-            while end_off >= pat.len()
-                && win_slice
-                    .get(end_off - pat.len()..end_off)
-                    .is_some_and(|w| w == pat)
-            {
-                end_off -= pat.len();
+            InspectDirection::Backward => {
+                let mut off = 0;
+                while win_slice.get(off..off + pat.len()) == Some(pat.as_slice()) {
+                    off += pat.len();
+                }
+                trail_bound = win_start + off;
             }
-            trail_start = win_start + end_off;
         }
     }
 
@@ -262,79 +373,249 @@ fn prepare_clause(
         win_end,
         kind,
         pat,
-        lead_end,
-        trail_start,
+        lead_next,
+        trail_bound,
         first_used: false,
     }
 }
 
-/// Tests whether `prep` matches `buf` at `pos`, returning `Some(consumed_byte_len)` on match.
+/// Tests whether `buf[pos..pos + pat.len()] == pat`.
 ///
 /// # Arguments
 ///
-/// * `prep` - Mutable [`PreparedClause`] state.
-/// * `buf` - Normalized inspected byte slice.
-/// * `pos` - Current 0-based scan cursor.
+/// * `buf` - Inspected buffer.
+/// * `pos` - Candidate start index.
+/// * `pat` - Non-empty pattern slice.
 #[must_use]
-fn try_match_prepared(prep: &mut PreparedClause, buf: &[u8], pos: usize) -> Option<usize> {
+fn slice_matches(buf: &[u8], pos: usize, pat: &[u8]) -> bool {
+    buf.get(pos..pos + pat.len()) == Some(pat)
+}
+
+/// Attempts to match `prep` at left-edge `pos` during a [`InspectDirection::Forward`] scan,
+/// returning matched byte count on success.
+///
+/// # Arguments
+///
+/// * `prep` - Mutable [`PreparedClause`].
+/// * `buf` - Normalized inspected byte slice.
+/// * `pos` - Current 0-based cursor index.
+fn try_match_forward(prep: &mut PreparedClause, buf: &[u8], pos: usize) -> Option<usize> {
     if pos < prep.win_start || pos >= prep.win_end {
         return None;
     }
     match prep.kind {
         InspectMatchKind::Characters => Some(1),
         InspectMatchKind::All => {
-            let plen = prep.pat.len();
-            if plen == 0 || pos + plen > prep.win_end {
-                return None;
+            if !prep.pat.is_empty()
+                && pos + prep.pat.len() <= prep.win_end
+                && slice_matches(buf, pos, &prep.pat)
+            {
+                Some(prep.pat.len())
+            } else {
+                None
             }
-            buf.get(pos..pos + plen)
-                .filter(|w| *w == prep.pat.as_slice())
-                .map(|_| plen)
+        }
+        InspectMatchKind::Leading => {
+            if prep.lead_next.is_some_and(|np| pos > np) {
+                prep.lead_next = None;
+            }
+            if prep.lead_next == Some(pos) {
+                if slice_matches(buf, pos, &prep.pat) {
+                    let next = pos + prep.pat.len();
+                    prep.lead_next = (next + prep.pat.len() <= prep.win_end).then_some(next);
+                    Some(prep.pat.len())
+                } else {
+                    prep.lead_next = None;
+                    None
+                }
+            } else {
+                None
+            }
         }
         InspectMatchKind::First => {
-            let plen = prep.pat.len();
-            if prep.first_used || plen == 0 || pos + plen > prep.win_end {
-                return None;
-            }
-            if buf.get(pos..pos + plen) == Some(prep.pat.as_slice()) {
+            if !prep.first_used
+                && !prep.pat.is_empty()
+                && pos + prep.pat.len() <= prep.win_end
+                && slice_matches(buf, pos, &prep.pat)
+            {
                 prep.first_used = true;
+                Some(prep.pat.len())
+            } else {
+                None
+            }
+        }
+        InspectMatchKind::Trailing => {
+            let plen = prep.pat.len();
+            if plen > 0
+                && pos >= prep.trail_bound
+                && pos + plen <= prep.win_end
+                && (prep.win_end - pos).is_multiple_of(plen)
+            {
+                Some(plen)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Attempts to match `prep` at left-edge `pos` during a [`InspectDirection::Backward`] scan,
+/// returning matched byte count on success (`pos + len <= consumed_from`).
+///
+/// # Arguments
+///
+/// * `prep` - Mutable [`PreparedClause`].
+/// * `buf` - Normalized inspected byte slice.
+/// * `pos` - Current right-to-left 0-based cursor index.
+/// * `consumed_from` - Lowest byte index already matched to the right of `pos`.
+fn try_match_backward(
+    prep: &mut PreparedClause,
+    buf: &[u8],
+    pos: usize,
+    consumed_from: usize,
+) -> Option<usize> {
+    let eff_end = prep.win_end.min(consumed_from);
+    if pos < prep.win_start || pos >= eff_end {
+        return None;
+    }
+    match prep.kind {
+        InspectMatchKind::Characters => Some(1),
+        InspectMatchKind::All => {
+            let plen = prep.pat.len();
+            if plen > 0 && pos + plen <= eff_end && slice_matches(buf, pos, &prep.pat) {
                 Some(plen)
             } else {
                 None
             }
         }
         InspectMatchKind::Leading => {
-            let plen = prep.pat.len();
-            if plen == 0
-                || pos + plen > prep.lead_end
-                || !(pos - prep.win_start).is_multiple_of(plen)
-            {
-                return None;
+            if prep.lead_next.is_some_and(|np| pos < np) {
+                prep.lead_next = None;
             }
-            Some(plen)
+            if prep.lead_next == Some(pos) {
+                let plen = prep.pat.len();
+                if pos + plen <= eff_end && slice_matches(buf, pos, &prep.pat) {
+                    prep.lead_next = if pos >= prep.win_start + plen {
+                        Some(pos - plen)
+                    } else {
+                        None
+                    };
+                    Some(plen)
+                } else {
+                    prep.lead_next = None;
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        InspectMatchKind::First => {
+            let plen = prep.pat.len();
+            if !prep.first_used
+                && plen > 0
+                && pos + plen <= eff_end
+                && slice_matches(buf, pos, &prep.pat)
+            {
+                prep.first_used = true;
+                Some(plen)
+            } else {
+                None
+            }
         }
         InspectMatchKind::Trailing => {
             let plen = prep.pat.len();
-            if plen == 0
-                || pos < prep.trail_start
-                || pos + plen > prep.win_end
-                || !(prep.win_end - pos).is_multiple_of(plen)
+            if plen > 0
+                && pos + plen <= prep.trail_bound.min(eff_end)
+                && (pos - prep.win_start).is_multiple_of(plen)
             {
-                return None;
+                Some(plen)
+            } else {
+                None
             }
-            Some(plen)
         }
     }
 }
 
-/// Executes an `INSPECT ... TALLYING ...` pass on `target`, accumulating match counts into `deltas`.
-///
-/// Does not mutate `target` externally (any embedded zoned sign is normalized on a scratch copy).
+/// Executes an `INSPECT [BACKWARD] ... TALLYING ...` pass over `target` with explicit [`InspectDirection`].
 ///
 /// # Arguments
 ///
-/// * `target` - Inspected field bytes.
-/// * `target_desc` - Optional [`MoveFieldDesc`] for embedded zoned sign stripping.
+/// * `target` - Inspected target field bytes.
+/// * `target_desc` - Optional [`MoveFieldDesc`] for embedded zoned sign normalization.
+/// * `clauses` - Ordered [`InspectTallyClause`] rules.
+/// * `deltas` - Mutable counter increments indexed by `clause.counter_slot`.
+/// * `direction` - [`InspectDirection`] (`Forward` vs `Backward`).
+pub fn execute_inspect_tallying_with_direction(
+    target: &[u8],
+    target_desc: Option<&MoveFieldDesc>,
+    clauses: &[InspectTallyClause<'_>],
+    deltas: &mut [i64],
+    direction: InspectDirection,
+) {
+    let norm: std::borrow::Cow<'_, [u8]> = if matches!(
+        target_desc.map(|d| &d.ty),
+        Some(HirType::ZonedDecimal {
+            sign: NumericSignSpec::EmbeddedLeading | NumericSignSpec::EmbeddedTrailing,
+            ..
+        })
+    ) {
+        let mut owned = target.to_vec();
+        let _ = detach_target_zoned_sign(&mut owned, target_desc);
+        std::borrow::Cow::Owned(owned)
+    } else {
+        std::borrow::Cow::Borrowed(target)
+    };
+    let buf: &[u8] = &norm;
+    let mut prepared: Vec<(usize, PreparedClause)> = clauses
+        .iter()
+        .map(|c| {
+            (
+                c.counter_slot,
+                prepare_clause(buf, c.kind, c.pattern, c.window, direction),
+            )
+        })
+        .collect();
+
+    match direction {
+        InspectDirection::Forward => {
+            let mut pos = 0;
+            while pos < buf.len() {
+                let mut step = 1;
+                for (slot, prep) in &mut prepared {
+                    if let Some(len) = try_match_forward(prep, buf, pos) {
+                        let _ = deltas.get_mut(*slot).map(|acc| *acc += 1);
+                        step = len;
+                        break;
+                    }
+                }
+                pos += step;
+            }
+        }
+        InspectDirection::Backward => {
+            let mut consumed_from = buf.len();
+            for pos in (0..buf.len()).rev() {
+                for (slot, prep) in &mut prepared {
+                    if let Some(len) = try_match_backward(prep, buf, pos, consumed_from) {
+                        let _ = deltas.get_mut(*slot).map(|acc| *acc += 1);
+                        consumed_from = pos;
+                        let _ = len;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Executes a forward `INSPECT ... TALLYING ...` pass over `target`, accumulating match counts into `deltas`.
+///
+/// Note: COBOL `INSPECT TALLYING` **adds** to the existing value of each counter; callers
+/// initialize `deltas` to `0` and add each resulting `deltas[i]` onto counter `i`.
+///
+/// # Arguments
+///
+/// * `target` - Inspected target field bytes.
+/// * `target_desc` - Optional [`MoveFieldDesc`] for embedded zoned sign normalization.
 /// * `clauses` - Ordered [`InspectTallyClause`] rules.
 /// * `deltas` - Mutable counter increments indexed by `clause.counter_slot`.
 pub fn execute_inspect_tallying(
@@ -343,33 +624,83 @@ pub fn execute_inspect_tallying(
     clauses: &[InspectTallyClause<'_>],
     deltas: &mut [i64],
 ) {
-    let mut work = target.to_vec();
-    let _ = detach_target_zoned_sign(&mut work, target_desc);
-    let mut preps: Vec<(usize, PreparedClause)> = clauses
+    execute_inspect_tallying_with_direction(
+        target,
+        target_desc,
+        clauses,
+        deltas,
+        InspectDirection::Forward,
+    );
+}
+
+/// Executes an `INSPECT [BACKWARD] ... REPLACING ...` pass in-place on `target` with explicit [`InspectDirection`].
+///
+/// # Arguments
+///
+/// * `target` - Mutable inspected field bytes.
+/// * `target_desc` - Optional [`MoveFieldDesc`] for embedded zoned sign detach/restore.
+/// * `clauses` - Ordered [`InspectReplaceClause`] rules.
+/// * `direction` - [`InspectDirection`] (`Forward` vs `Backward`).
+pub fn execute_inspect_replacing_with_direction(
+    target: &mut [u8],
+    target_desc: Option<&MoveFieldDesc>,
+    clauses: &[InspectReplaceClause<'_>],
+    direction: InspectDirection,
+) {
+    let sign_restore = detach_target_zoned_sign(target, target_desc);
+    let snapshot = target.to_vec();
+    let mut prepared: Vec<(PreparedClause, Vec<u8>)> = clauses
         .iter()
         .map(|c| {
-            (
-                c.counter_slot,
-                prepare_clause(&work, c.kind, c.pattern, c.window),
-            )
+            let prep = prepare_clause(&snapshot, c.kind, c.pattern, c.window, direction);
+            let rep_len = if c.kind == InspectMatchKind::Characters {
+                1
+            } else {
+                prep.pat.len().max(1)
+            };
+            let rep_bytes = c.by.materialize_for_len(rep_len);
+            (prep, rep_bytes)
         })
         .collect();
 
-    let mut pos = 0;
-    while pos < work.len() {
-        let mut step = 1;
-        for (slot_idx, prep) in &mut preps {
-            if let Some(len) = try_match_prepared(prep, &work, pos) {
-                let _ = deltas.get_mut(*slot_idx).map(|d| *d += 1);
-                step = len;
-                break;
+    match direction {
+        InspectDirection::Forward => {
+            let mut pos = 0;
+            while pos < snapshot.len() {
+                let mut step = 1;
+                for (prep, rep) in &mut prepared {
+                    if let Some(len) = try_match_forward(prep, &snapshot, pos) {
+                        let _ = target
+                            .get_mut(pos..pos + len)
+                            .zip(rep.get(..len))
+                            .map(|(dst_seg, src_seg)| dst_seg.copy_from_slice(src_seg));
+                        step = len;
+                        break;
+                    }
+                }
+                pos += step;
             }
         }
-        pos += step;
+        InspectDirection::Backward => {
+            let mut consumed_from = snapshot.len();
+            for pos in (0..snapshot.len()).rev() {
+                for (prep, rep) in &mut prepared {
+                    if let Some(len) = try_match_backward(prep, &snapshot, pos, consumed_from) {
+                        let _ = target
+                            .get_mut(pos..pos + len)
+                            .zip(rep.get(..len))
+                            .map(|(dst_seg, src_seg)| dst_seg.copy_from_slice(src_seg));
+                        consumed_from = pos;
+                        break;
+                    }
+                }
+            }
+        }
     }
+    restore_target_zoned_sign(target, sign_restore);
 }
 
-/// Executes an `INSPECT ... REPLACING ...` pass in-place on `target`.
+/// Executes a forward `INSPECT ... REPLACING ...` pass in-place on `target`.
 ///
 /// # Arguments
 ///
@@ -381,58 +712,30 @@ pub fn execute_inspect_replacing(
     target_desc: Option<&MoveFieldDesc>,
     clauses: &[InspectReplaceClause<'_>],
 ) {
-    let sign_restore = detach_target_zoned_sign(target, target_desc);
-    let snapshot = target.to_vec();
-    let mut preps: Vec<(PreparedClause, Vec<u8>)> = clauses
-        .iter()
-        .map(|c| {
-            let prep = prepare_clause(&snapshot, c.kind, c.pattern, c.window);
-            let rep_len = if c.kind == InspectMatchKind::Characters {
-                1
-            } else {
-                prep.pat.len().max(1)
-            };
-            let mut rep = c.by.materialize_for_len(rep_len);
-            rep.resize(rep_len, b' ');
-            (prep, rep)
-        })
-        .collect();
-
-    let mut pos = 0;
-    while pos < snapshot.len() {
-        let mut step = 1;
-        for (prep, rep) in &mut preps {
-            if let Some(len) = try_match_prepared(prep, &snapshot, pos) {
-                let _ = target
-                    .get_mut(pos..pos + len)
-                    .zip(rep.get(..len))
-                    .map(|(dst_seg, src_seg)| dst_seg.copy_from_slice(src_seg));
-                step = len;
-                break;
-            }
-        }
-        pos += step;
-    }
-    restore_target_zoned_sign(target, sign_restore);
+    execute_inspect_replacing_with_direction(
+        target,
+        target_desc,
+        clauses,
+        InspectDirection::Forward,
+    );
 }
 
-/// Executes an `INSPECT ... CONVERTING ...` or `TRANSFORM` pass in-place on `target`.
-///
-/// Each character inside the active window is translated at most once using the first matching
-/// byte in `spec.from` (ISO/IEC 1989:2023 `INSPECT` Format 4 single-translation rule).
+/// Executes an `INSPECT [BACKWARD] ... CONVERTING ...` pass in-place on `target` with explicit [`InspectDirection`].
 ///
 /// # Arguments
 ///
 /// * `target` - Mutable inspected field bytes.
 /// * `target_desc` - Optional [`MoveFieldDesc`] for embedded zoned sign detach/restore.
 /// * `spec` - [`InspectConvertSpec`] conversion specification.
-pub fn execute_inspect_converting(
+/// * `direction` - [`InspectDirection`] (`Forward` vs `Backward`).
+pub fn execute_inspect_converting_with_direction(
     target: &mut [u8],
     target_desc: Option<&MoveFieldDesc>,
     spec: InspectConvertSpec<'_>,
+    direction: InspectDirection,
 ) {
     let sign_restore = detach_target_zoned_sign(target, target_desc);
-    let (win_start, win_end) = resolve_window(target, spec.window);
+    let (win_start, win_end) = resolve_inspect_window(target, spec.window, direction);
     let from_bytes = spec.from.materialize_for_len(1);
     let to_bytes = spec.to.materialize_for_len(from_bytes.len());
 
@@ -453,7 +756,47 @@ pub fn execute_inspect_converting(
     restore_target_zoned_sign(target, sign_restore);
 }
 
-/// Executes a combined ISO COBOL Format 3 `INSPECT ... TALLYING ... REPLACING ...` statement.
+/// Executes a forward `INSPECT ... CONVERTING ...` or `TRANSFORM` pass in-place on `target`.
+///
+/// Each character inside the active window is translated at most once using the first matching
+/// byte in `spec.from` (ISO/IEC 1989:2023 `INSPECT` Format 4 single-translation rule).
+///
+/// # Arguments
+///
+/// * `target` - Mutable inspected field bytes.
+/// * `target_desc` - Optional [`MoveFieldDesc`] for embedded zoned sign detach/restore.
+/// * `spec` - [`InspectConvertSpec`] conversion specification.
+pub fn execute_inspect_converting(
+    target: &mut [u8],
+    target_desc: Option<&MoveFieldDesc>,
+    spec: InspectConvertSpec<'_>,
+) {
+    execute_inspect_converting_with_direction(target, target_desc, spec, InspectDirection::Forward);
+}
+
+/// Executes a combined ISO COBOL Format 3 `INSPECT [BACKWARD] ... TALLYING ... REPLACING ...` statement.
+///
+/// # Arguments
+///
+/// * `target` - Mutable inspected field bytes.
+/// * `target_desc` - Optional [`MoveFieldDesc`] for embedded zoned sign detach/restore.
+/// * `tally_clauses` - Ordered [`InspectTallyClause`] rules.
+/// * `deltas` - Mutable counter increments indexed by `clause.counter_slot`.
+/// * `replace_clauses` - Ordered [`InspectReplaceClause`] rules.
+/// * `direction` - [`InspectDirection`] (`Forward` vs `Backward`).
+pub fn execute_inspect_tallying_and_replacing_with_direction(
+    target: &mut [u8],
+    target_desc: Option<&MoveFieldDesc>,
+    tally_clauses: &[InspectTallyClause<'_>],
+    deltas: &mut [i64],
+    replace_clauses: &[InspectReplaceClause<'_>],
+    direction: InspectDirection,
+) {
+    execute_inspect_tallying_with_direction(target, target_desc, tally_clauses, deltas, direction);
+    execute_inspect_replacing_with_direction(target, target_desc, replace_clauses, direction);
+}
+
+/// Executes a combined forward ISO COBOL Format 3 `INSPECT ... TALLYING ... REPLACING ...` statement.
 ///
 /// Per ISO/IEC 1989:2023 `INSPECT` General Rules, `TALLYING` executes completely against the
 /// initial contents of `target` before `REPLACING` mutates `target` in-place.
@@ -472,8 +815,14 @@ pub fn execute_inspect_tallying_and_replacing(
     deltas: &mut [i64],
     replace_clauses: &[InspectReplaceClause<'_>],
 ) {
-    execute_inspect_tallying(target, target_desc, tally_clauses, deltas);
-    execute_inspect_replacing(target, target_desc, replace_clauses);
+    execute_inspect_tallying_and_replacing_with_direction(
+        target,
+        target_desc,
+        tally_clauses,
+        deltas,
+        replace_clauses,
+        InspectDirection::Forward,
+    );
 }
 
 /// Executes a legacy COBOL `TRANSFORM target CHARACTERS FROM from TO to` statement in-place.

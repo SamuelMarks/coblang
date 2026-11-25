@@ -539,6 +539,21 @@ pub fn meta_module_id(info: &ModuleReflectionInfo) -> String {
     info.module_id.clone()
 }
 
+/// Selector keyword for ISO/IEC 1989:2023 `FUNCTION MODULE-NAME`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModuleNameSelector {
+    /// Outermost compilation-unit `PROGRAM-ID` containing the active program (`CURRENT`).
+    Current,
+    /// Exact innermost `PROGRAM-ID` of the active program (`NESTED`).
+    Nested,
+    /// Activating caller `PROGRAM-ID`, or `" "` at the root of the call stack (`ACTIVATING`).
+    Activating,
+    /// Outermost root `PROGRAM-ID` at the bottom of the call stack (`TOP-LEVEL`).
+    TopLevel,
+    /// Semicolon-delimited active call stack from newest to oldest (`"<cur>;...;<top>; "`).
+    Stack,
+}
+
 /// Evaluates `GnuCOBOL` `FUNCTION MODULE-NAME(info)` (alias of `MODULE-ID`).
 ///
 /// # Arguments
@@ -547,6 +562,49 @@ pub fn meta_module_id(info: &ModuleReflectionInfo) -> String {
 #[must_use]
 pub fn meta_module_name(info: &ModuleReflectionInfo) -> String {
     meta_module_id(info)
+}
+
+/// Evaluates ISO/IEC 1989:2023 `FUNCTION MODULE-NAME([selector])` against the active call stack.
+///
+/// # Arguments
+///
+/// * `selector` - Requested [`ModuleNameSelector`].
+/// * `active_stack` - Ordered slice of `(nested_id, root_unit_id)` pairs from oldest (`0`) to newest.
+#[must_use]
+pub fn meta_module_name_selected(
+    selector: ModuleNameSelector,
+    active_stack: &[(&str, &str)],
+) -> String {
+    let Some(&(cur_nested, cur_root)) = active_stack.last() else {
+        return String::from(" ");
+    };
+    match selector {
+        ModuleNameSelector::Current => String::from(cur_root),
+        ModuleNameSelector::Nested => String::from(cur_nested),
+        ModuleNameSelector::Activating => {
+            let caller_nested = active_stack
+                .get(active_stack.len().saturating_sub(2))
+                .map_or("", |&(c, _)| c);
+            if active_stack.len() >= 2 && !caller_nested.is_empty() {
+                String::from(caller_nested)
+            } else {
+                String::from(" ")
+            }
+        }
+        ModuleNameSelector::TopLevel => {
+            let &(top_nested, _) = active_stack.first().unwrap_or(&(cur_nested, cur_root));
+            String::from(top_nested)
+        }
+        ModuleNameSelector::Stack => {
+            let mut out = String::new();
+            for &(nested, _) in active_stack.iter().rev() {
+                out.push_str(nested);
+                out.push(';');
+            }
+            out.push(' ');
+            out
+        }
+    }
 }
 
 /// Evaluates `FUNCTION MODULE-PATH(info)`.
@@ -658,6 +716,32 @@ pub fn meta_exception_statement(
 #[must_use]
 pub fn meta_exception_status(state: &ExceptionReflectionState) -> [u8; EXCEPTION_REGISTER_WIDTH] {
     format_31_byte_register(state.status_name.as_deref())
+}
+
+/// Evaluates ISO/IEC 1989:2023 `FUNCTION EXCEPTION-STATEMENT(state)` as a trimmed string (`" "` when none).
+///
+/// # Arguments
+///
+/// * `state` - Active [`ExceptionReflectionState`].
+#[must_use]
+pub fn meta_exception_statement_trimmed(state: &ExceptionReflectionState) -> String {
+    match state.statement_verb.as_deref().map(str::trim) {
+        Some(v) if !v.is_empty() => v.to_ascii_uppercase(),
+        _ => String::from(" "),
+    }
+}
+
+/// Evaluates ISO/IEC 1989:2023 `FUNCTION EXCEPTION-STATUS(state)` as a trimmed string (`" "` when none).
+///
+/// # Arguments
+///
+/// * `state` - Active [`ExceptionReflectionState`].
+#[must_use]
+pub fn meta_exception_status_trimmed(state: &ExceptionReflectionState) -> String {
+    match state.status_name.as_deref().map(str::trim) {
+        Some(s) if !s.is_empty() => s.to_ascii_uppercase(),
+        _ => String::from(" "),
+    }
 }
 
 /// Evaluates `FUNCTION UUID4(generator)` (36-byte RFC 9562 v4 lowercase string `"8-4-4-4-12"`).

@@ -3,23 +3,24 @@
 //! and post-I/O `DECLARATIVES` dispatch.
 
 use coblang_common::{DataItemId, FileConnectorId, Result, SourceSpan};
+use coblang_decimal::EbcdicCodepage;
 use coblang_hir::{
-    ExceptionCheckMask, HirAdvancingSide, HirAssignSpec, HirCloseDisposition, HirConnectorSharing,
-    HirDeclRef, HirExpr, HirFileCloseStmt, HirFileConnector, HirFileDeclSet,
+    DataCategory, ExceptionCheckMask, HirAdvancingSide, HirAssignSpec, HirCloseDisposition,
+    HirConnectorSharing, HirDeclRef, HirExpr, HirFileCloseStmt, HirFileConnector, HirFileDeclSet,
     HirFileDeletePhysicalStmt, HirFileDeleteStmt, HirFileOpenStmt, HirFileReadStmt,
     HirFileRewriteStmt, HirFileStartStmt, HirFileUnlockStmt, HirFileWriteStmt,
     HirInlineClausePresence, HirLinageParam, HirOpenMode, HirOpenOption, HirPlace,
-    HirReadLockPolicy, HirReadMode, HirSeqReadDir, HirStartMode, HirStartRelation, HirStmt,
-    HirType, HirWriteAdvancing, HirWriteHandlerKind,
+    HirReadLockPolicy, HirReadMode, HirSeqReadDir, HirSignConvention, HirStartMode,
+    HirStartRelation, HirStmt, HirType, HirWriteAdvancing, HirWriteHandlerKind,
 };
 use coblang_rt_core::fileio_wire::{
     DECL_MASK_EXTEND, DECL_MASK_FILE, DECL_MASK_INPUT, DECL_MASK_IO, DECL_MASK_OUTPUT,
-    FileConnectorWireSpec, POST_IO_CONTINUE, POST_IO_FATAL_ABORT, POST_IO_FIRE_AT_END,
-    POST_IO_FIRE_AT_EOP, POST_IO_FIRE_INVALID_KEY, POST_IO_FIRE_NOT_AT_END,
-    POST_IO_FIRE_NOT_AT_EOP, POST_IO_FIRE_NOT_INVALID_KEY, POST_IO_INVOKE_DECL_EXTEND,
-    POST_IO_INVOKE_DECL_FILE, POST_IO_INVOKE_DECL_INPUT, POST_IO_INVOKE_DECL_IO,
-    POST_IO_INVOKE_DECL_OUTPUT, WireAltKey, WireAssignKind, WireConnectorIdentity,
-    encode_file_connector_spec,
+    DynamicAssignStorageKind, FileConnectorWireExt, FileConnectorWireSpec, FileDialectProfile,
+    POST_IO_CONTINUE, POST_IO_FATAL_ABORT, POST_IO_FIRE_AT_END, POST_IO_FIRE_AT_EOP,
+    POST_IO_FIRE_INVALID_KEY, POST_IO_FIRE_NOT_AT_END, POST_IO_FIRE_NOT_AT_EOP,
+    POST_IO_FIRE_NOT_INVALID_KEY, POST_IO_INVOKE_DECL_EXTEND, POST_IO_INVOKE_DECL_FILE,
+    POST_IO_INVOKE_DECL_INPUT, POST_IO_INVOKE_DECL_IO, POST_IO_INVOKE_DECL_OUTPUT, WireAltKey,
+    WireAssignKind, WireConnectorIdentity, encode_file_connector_spec_with_ext,
 };
 use melior::dialect::arith::CmpiPredicate;
 use melior::dialect::{arith, llvm, scf};
@@ -28,7 +29,8 @@ use melior::ir::{Block, Location, Region, RegionLike, Value};
 
 use crate::lower_from_hir::{
     ModuleLowerState, ProgramLowerCtx, append_val, emit_const_slice, emit_i32, emit_i64,
-    emit_rt_call, emit_size_error_branch, eval_expr_as_i64, lower_place_view, lower_stmt,
+    emit_rt_call, emit_size_error_branch, eval_expr_as_i64, lower_place_view,
+    lower_place_view_allow_null, lower_stmt,
 };
 use crate::lower_m10::store_i64_to_place;
 use crate::ops::{CobolPerformRangeOp, RtDispatchTarget, llvm_ptr_type};
@@ -129,7 +131,7 @@ pub(crate) fn emit_single_file_open<'ctx, 'b, 'e: 'b>(
     let Some(fc) = prog_ctx.prog.files.get(fc_id.as_u32() as usize) else {
         return Ok(emit_i32(POST_IO_CONTINUE, block, prog_ctx, state, loc));
     };
-    let h = emit_connector_handles(fc, span, block, prog_ctx, state, loc)?;
+    let h = emit_connector_handles_for_verb("OPEN", fc, span, block, prog_ctx, state, loc)?;
     let (dyn_ptr, dyn_len) = emit_dynamic_assign_slice(fc, span, block, prog_ctx, state, loc)?;
     let (lin_body, lin_foot, lin_top, lin_bot) =
         eval_linage_operands(fc, span, block, prog_ctx, state, loc)?;
@@ -241,7 +243,7 @@ pub(crate) fn emit_single_file_close<'ctx, 'b, 'e: 'b>(
     let Some(fc) = prog_ctx.prog.files.get(fc_id.as_u32() as usize) else {
         return Ok(emit_i32(POST_IO_CONTINUE, block, prog_ctx, state, loc));
     };
-    let h = emit_connector_handles(fc, span, block, prog_ctx, state, loc)?;
+    let h = emit_connector_handles_for_verb("CLOSE", fc, span, block, prog_ctx, state, loc)?;
     let disp_v = emit_i32(encode_close_disp(disp), block, prog_ctx, state, loc);
     let dmask_v = emit_i32(encode_decl_mask(decls), block, prog_ctx, state, loc);
     let rc = emit_rt_call(
@@ -287,7 +289,7 @@ pub(crate) fn lower_file_read<'ctx, 'b, 'e: 'b>(
     let Some(fc) = prog_ctx.prog.files.get(stmt.file.as_u32() as usize) else {
         return Ok(());
     };
-    let h = emit_connector_handles(fc, stmt.span, block, prog_ctx, state, loc)?;
+    let h = emit_connector_handles_for_verb("READ", fc, stmt.span, block, prog_ctx, state, loc)?;
     let null_ptr = emit_null_ptr(block, prog_ctx, state, loc);
     let z64 = emit_i64(0, block, prog_ctx, state, loc);
 
@@ -399,7 +401,7 @@ pub(crate) fn lower_file_write<'ctx, 'b, 'e: 'b>(
     let Some(fc) = prog_ctx.prog.files.get(stmt.file.as_u32() as usize) else {
         return Ok(());
     };
-    let h = emit_connector_handles(fc, stmt.span, block, prog_ctx, state, loc)?;
+    let h = emit_connector_handles_for_verb("WRITE", fc, stmt.span, block, prog_ctx, state, loc)?;
     if fc.linage.is_some() {
         let (lb, lf, lt, lbot) = eval_linage_operands(fc, stmt.span, block, prog_ctx, state, loc)?;
         let _ = emit_rt_call(
@@ -509,7 +511,7 @@ pub(crate) fn lower_file_rewrite<'ctx, 'b, 'e: 'b>(
     let Some(fc) = prog_ctx.prog.files.get(stmt.file.as_u32() as usize) else {
         return Ok(());
     };
-    let h = emit_connector_handles(fc, stmt.span, block, prog_ctx, state, loc)?;
+    let h = emit_connector_handles_for_verb("REWRITE", fc, stmt.span, block, prog_ctx, state, loc)?;
     let rec_pv = lower_place_view(&stmt.record_place, block, prog_ctx, state)?;
     let write_len = eval_active_write_len(fc, rec_pv.len_i64, stmt.span, block, prog_ctx, state)?;
     let rel_key_in = eval_rel_key_i64(fc, stmt.span, block, prog_ctx, state, loc)?;
@@ -574,7 +576,7 @@ pub(crate) fn lower_file_delete<'ctx, 'b, 'e: 'b>(
     let Some(fc) = prog_ctx.prog.files.get(stmt.file.as_u32() as usize) else {
         return Ok(());
     };
-    let h = emit_connector_handles(fc, stmt.span, block, prog_ctx, state, loc)?;
+    let h = emit_connector_handles_for_verb("DELETE", fc, stmt.span, block, prog_ctx, state, loc)?;
     let rel_key_in = eval_rel_key_i64(fc, stmt.span, block, prog_ctx, state, loc)?;
     let inl_v = emit_i32(
         encode_inline_flags(stmt.inline_presence, !stmt.not_on_invalid_key.is_empty()),
@@ -645,7 +647,15 @@ pub(crate) fn lower_file_delete_physical<'ctx, 'b, 'e: 'b>(
         let Some(fc) = prog_ctx.prog.files.get(entry.file.as_u32() as usize) else {
             continue;
         };
-        let h = emit_connector_handles(fc, stmt.span, block, prog_ctx, state, loc)?;
+        let h = emit_connector_handles_for_verb(
+            "DELETE FILE",
+            fc,
+            stmt.span,
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )?;
         let (dyn_ptr, dyn_len) =
             emit_dynamic_assign_slice(fc, stmt.span, block, prog_ctx, state, loc)?;
         let dmask_v = emit_i32(encode_decl_mask(&entry.decls), block, prog_ctx, state, loc);
@@ -730,7 +740,7 @@ pub(crate) fn lower_file_start<'ctx, 'b, 'e: 'b>(
     let Some(fc) = prog_ctx.prog.files.get(stmt.file.as_u32() as usize) else {
         return Ok(());
     };
-    let h = emit_connector_handles(fc, stmt.span, block, prog_ctx, state, loc)?;
+    let h = emit_connector_handles_for_verb("START", fc, stmt.span, block, prog_ctx, state, loc)?;
     let null_ptr = emit_null_ptr(block, prog_ctx, state, loc);
     let z64 = emit_i64(0, block, prog_ctx, state, loc);
 
@@ -831,7 +841,7 @@ pub(crate) fn lower_file_unlock<'ctx, 'b, 'e: 'b>(
     let Some(fc) = prog_ctx.prog.files.get(stmt.file.as_u32() as usize) else {
         return Ok(());
     };
-    let h = emit_connector_handles(fc, stmt.span, block, prog_ctx, state, loc)?;
+    let h = emit_connector_handles_for_verb("UNLOCK", fc, stmt.span, block, prog_ctx, state, loc)?;
     let dmask_v = emit_i32(encode_decl_mask(&stmt.decls), block, prog_ctx, state, loc);
     let rc = emit_rt_call(
         RtDispatchTarget::FileUnlock,
@@ -853,7 +863,7 @@ pub(crate) fn lower_file_unlock<'ctx, 'b, 'e: 'b>(
     )
 }
 
-/// Emits `(spec_ptr, spec_len, rec_ptr, rec_max_len, status_ptr)` for `fc`.
+/// Emits `(spec_ptr, spec_len, rec_ptr, rec_max_len, status_ptr)` for `fc` with default `"I-O"` verb label.
 ///
 /// # Arguments
 ///
@@ -875,8 +885,48 @@ pub(crate) fn emit_connector_handles<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<ConnectorSsaHandles<'ctx, 'b>> {
-    let wire = build_connector_wire_spec(fc, prog_ctx, state);
-    let wire_bytes = encode_file_connector_spec(&wire);
+    emit_connector_handles_for_verb("I-O", fc, span, block, prog_ctx, state, loc)
+}
+
+/// Emits `(spec_ptr, spec_len, rec_ptr, rec_max_len, status_ptr)` for `fc`, arming `verb` location when `-debug` / `>>TURN` is active.
+///
+/// # Arguments
+///
+/// * `verb` - COBOL file verb label (`"OPEN"`, `"READ"`, `"WRITE"`, etc.).
+/// * `fc` - Resolved [`HirFileConnector`].
+/// * `span` - Source span.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - MLIR location.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] on MLIR build failure.
+fn emit_connector_handles_for_verb<'ctx, 'b, 'e: 'b>(
+    verb: &str,
+    fc: &HirFileConnector,
+    span: SourceSpan,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<ConnectorSsaHandles<'ctx, 'b>> {
+    if prog_has_runtime_location_tracking(prog_ctx.prog, state) {
+        crate::lower_m13::emit_arm_stmt_location(verb, span, block, prog_ctx, state, loc)?;
+    } else {
+        let (ep, el) = emit_const_slice(b"", block, prog_ctx, state, loc)?;
+        let _ = emit_rt_call(
+            RtDispatchTarget::M13SetStmtLoc,
+            &[ep, el, ep, el],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )?;
+    }
+    let (wire, ext) = build_connector_wire_spec(fc, prog_ctx, state);
+    let wire_bytes = encode_file_connector_spec_with_ext(&wire, &ext);
     let (spec_ptr, spec_len) = emit_const_slice(&wire_bytes, block, prog_ctx, state, loc)?;
 
     let null_ptr = emit_null_ptr(block, prog_ctx, state, loc);
@@ -1212,6 +1262,21 @@ pub(crate) fn emit_post_io_dispatch<'ctx, 'b, 'e: 'b>(
     let fatal_else_blk = fatal_else.append_block(Block::new(&[]));
     let _ = fatal_else_blk.append_operation(scf::r#yield(&[], loc));
     let _ = block.append_operation(scf::r#if(is_fatal, &[], fatal_then, fatal_else, loc));
+    if let Some(&m13_unit) = state.m13_units.get(&prog_ctx.prog.id)
+        && !m13_unit.ec_declaratives.is_empty()
+    {
+        crate::lower_m13::lower_check_exception_stmt(
+            &coblang_hir::HirCheckExceptionStmt {
+                location_sym: coblang_common::SymbolId::new(u32::MAX),
+                statement_sym: coblang_common::SymbolId::new(u32::MAX),
+                span: prog_ctx.prog.span,
+            },
+            Some(m13_unit),
+            block,
+            prog_ctx,
+            state,
+        )?;
+    }
     Ok(())
 }
 
@@ -1331,7 +1396,7 @@ fn runtime_unit_key(
     hash ^ owner_unit.as_u32()
 }
 
-/// Converts a [`HirFileConnector`] into its serializable [`FileConnectorWireSpec`].
+/// Converts a [`HirFileConnector`] into its serializable [`FileConnectorWireSpec`] and [`FileConnectorWireExt`].
 ///
 /// # Arguments
 ///
@@ -1342,7 +1407,7 @@ fn build_connector_wire_spec(
     fc: &HirFileConnector,
     prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
     state: &ModuleLowerState<'_, '_>,
-) -> FileConnectorWireSpec {
+) -> (FileConnectorWireSpec, FileConnectorWireExt) {
     let identity = match &fc.sharing {
         HirConnectorSharing::UnitOwned {
             owner_unit,
@@ -1359,22 +1424,21 @@ fn build_connector_wire_spec(
         .interner
         .resolve_original(fc.name)
         .map_or_else(|_| String::from("FILE"), String::from);
-    let assign = match &fc.assign {
-        HirAssignSpec::Literal(s) => WireAssignKind::Literal(s.clone()),
-        HirAssignSpec::ExternalEnv(s) => WireAssignKind::ExternalEnv(s.clone()),
-        HirAssignSpec::DynamicItem(_) => WireAssignKind::DynamicBuffer,
-        HirAssignSpec::EnvOrLiteral(s) => WireAssignKind::EnvOrLiteral(s.clone()),
-        HirAssignSpec::DisplayDevice => WireAssignKind::DisplayDevice,
-        HirAssignSpec::KeyboardDevice => WireAssignKind::KeyboardDevice,
-    };
+    let (assign, dyn_storage, dyn_var_name) = lower_wire_assign_spec(fc, prog_ctx, state);
     let relative_key_digits = fc
         .relative_key_item
         .and_then(|id| prog_ctx.prog.data_items.get(id.as_u32() as usize))
         .map_or(0, |it| extract_decimal_digits(&it.ty));
-    let collating_ranks = fc
-        .collating_alphabet
-        .and_then(|idx| prog_ctx.prog.alphabets.get(idx))
-        .map(|alpha| {
+    let collating_ranks = match fc.collating_alphabet {
+        Some(idx) if idx == usize::MAX - 1 => {
+            let mut arr = [0_u8; 256];
+            for (i, slot) in arr.iter_mut().enumerate() {
+                let b = u8::try_from(i).unwrap_or(0);
+                *slot = EbcdicCodepage::Cp1140.ascii_to_ebcdic_byte(b);
+            }
+            Some(arr)
+        }
+        Some(idx) => prog_ctx.prog.alphabets.get(idx).map(|alpha| {
             let mut arr = [0_u8; 256];
             for (i, slot) in arr.iter_mut().enumerate() {
                 *slot = alpha
@@ -1384,35 +1448,174 @@ fn build_connector_wire_spec(
                     .unwrap_or_else(|| u8::try_from(i).unwrap_or(0));
             }
             arr
-        });
+        }),
+        None => None,
+    };
+    let dialect = if prog_ctx.prog.formatting.sign_convention == HirSignConvention::MicroFocus {
+        FileDialectProfile::MicroFocus
+    } else {
+        FileDialectProfile::GnuStandard
+    };
+    let primary_apply_collation = key_items_use_collation(&fc.primary_key_items, prog_ctx);
+    let alt_apply_collation = fc
+        .alternate_keys
+        .iter()
+        .map(|ak| key_items_use_collation(&ak.key_items, prog_ctx))
+        .collect();
 
-    FileConnectorWireSpec {
-        identity,
-        file_name,
-        organization: fc.organization,
-        access_mode: fc.access_mode,
-        optionality: fc.optionality,
-        assign,
-        record_format: fc.record_format,
-        min_record_bytes: fc.min_record_bytes.max(1),
-        max_record_bytes: fc.max_record_bytes.max(fc.min_record_bytes).max(1),
-        relative_key_digits,
-        lock_mode: fc.lock_mode,
-        sharing_mode: fc.sharing_mode,
-        padding_byte: fc.padding_byte,
-        print_mode: fc.print_mode,
-        collating_ranks,
-        primary_key_segments: fc.primary_key_segments.clone(),
-        alternate_keys: fc
-            .alternate_keys
-            .iter()
-            .map(|ak| WireAltKey {
-                segments: ak.segments.clone(),
-                duplicates: ak.duplicates,
-                suppression: ak.suppression.clone(),
-            })
-            .collect(),
+    (
+        FileConnectorWireSpec {
+            identity,
+            file_name,
+            organization: fc.organization,
+            access_mode: fc.access_mode,
+            optionality: fc.optionality,
+            assign,
+            record_format: fc.record_format,
+            min_record_bytes: fc.min_record_bytes.max(1),
+            max_record_bytes: fc.max_record_bytes.max(fc.min_record_bytes).max(1),
+            relative_key_digits,
+            lock_mode: fc.lock_mode,
+            sharing_mode: fc.sharing_mode,
+            padding_byte: fc.padding_byte,
+            print_mode: fc.print_mode,
+            collating_ranks,
+            primary_key_segments: fc.primary_key_segments.clone(),
+            alternate_keys: fc
+                .alternate_keys
+                .iter()
+                .map(|ak| WireAltKey {
+                    segments: ak.segments.clone(),
+                    duplicates: ak.duplicates,
+                    suppression: ak.suppression.clone(),
+                })
+                .collect(),
+        },
+        FileConnectorWireExt {
+            dialect,
+            dyn_storage,
+            dyn_var_name,
+            primary_apply_collation,
+            alt_apply_collation,
+        },
+    )
+}
+
+/// Maps `fc.assign` into `(WireAssignKind, DynamicAssignStorageKind, Option<String>)`.
+///
+/// # Arguments
+///
+/// * `fc` - Resolved HIR file connector.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+fn lower_wire_assign_spec(
+    fc: &HirFileConnector,
+    prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
+    state: &ModuleLowerState<'_, '_>,
+) -> (WireAssignKind, DynamicAssignStorageKind, Option<String>) {
+    match &fc.assign {
+        HirAssignSpec::Literal(s) => {
+            if let Some(var_name) = s.strip_prefix("\x00UNSET_IMPLICIT:") {
+                (
+                    WireAssignKind::DynamicBuffer,
+                    DynamicAssignStorageKind::UnsetImplicit,
+                    Some(String::from(var_name)),
+                )
+            } else {
+                (
+                    WireAssignKind::Literal(s.clone()),
+                    DynamicAssignStorageKind::None,
+                    None,
+                )
+            }
+        }
+        HirAssignSpec::ExternalEnv(s) => (
+            WireAssignKind::ExternalEnv(s.clone()),
+            DynamicAssignStorageKind::None,
+            None,
+        ),
+        HirAssignSpec::DynamicItem(did) => {
+            let (st_kind, vname) = classify_dynamic_assign_item(*did, prog_ctx, state);
+            (WireAssignKind::DynamicBuffer, st_kind, vname)
+        }
+        HirAssignSpec::EnvOrLiteral(s) => (
+            WireAssignKind::EnvOrLiteral(s.clone()),
+            DynamicAssignStorageKind::None,
+            None,
+        ),
+        HirAssignSpec::DisplayDevice => (
+            WireAssignKind::DisplayDevice,
+            DynamicAssignStorageKind::None,
+            None,
+        ),
+        HirAssignSpec::KeyboardDevice => (
+            WireAssignKind::KeyboardDevice,
+            DynamicAssignStorageKind::None,
+            None,
+        ),
     }
+}
+
+/// Determines the root storage class and original variable name of a dynamic `ASSIGN` [`DataItemId`].
+///
+/// # Arguments
+///
+/// * `did` - Target [`DataItemId`].
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+fn classify_dynamic_assign_item(
+    did: DataItemId,
+    prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
+    state: &ModuleLowerState<'_, '_>,
+) -> (DynamicAssignStorageKind, Option<String>) {
+    let Some(item) = prog_ctx.prog.data_items.get(did.as_u32() as usize) else {
+        return (DynamicAssignStorageKind::WorkingOrLocal, None);
+    };
+    let vname = item
+        .name
+        .and_then(|s| state.interner.resolve_original(s).ok())
+        .map(String::from);
+    let mut cur = item;
+    for _ in 0..64 {
+        let Some(pid) = cur.parent else {
+            break;
+        };
+        let Some(pitem) = prog_ctx.prog.data_items.get(pid.as_u32() as usize) else {
+            break;
+        };
+        cur = pitem;
+    }
+    let kind = match cur.section {
+        coblang_hir::HirStorageSection::BasedStorage => DynamicAssignStorageKind::Based,
+        coblang_hir::HirStorageSection::Linkage => DynamicAssignStorageKind::Linkage,
+        _ => DynamicAssignStorageKind::WorkingOrLocal,
+    };
+    (kind, vname)
+}
+
+/// Returns `true` when `key_items` uses character/group collation (`false` only for single elementary numeric keys).
+///
+/// # Arguments
+///
+/// * `key_items` - Resolved key [`DataItemId`]s.
+/// * `prog_ctx` - Program lowering context.
+fn key_items_use_collation(
+    key_items: &[DataItemId],
+    prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
+) -> bool {
+    if key_items.len() != 1 {
+        return true;
+    }
+    let Some(kid) = key_items.first() else {
+        return true;
+    };
+    let Some(kit) = prog_ctx.prog.data_items.get(kid.as_u32() as usize) else {
+        return true;
+    };
+    matches!(
+        kit.ty.category(),
+        DataCategory::Alphanumeric | DataCategory::Alphabetic | DataCategory::Group
+    )
 }
 
 /// Extracts the declared decimal digit capacity (`1..=38`) of a `RELATIVE KEY` [`HirType`] (`0` if unbounded `COMP-5`).
@@ -1434,7 +1637,8 @@ const fn extract_decimal_digits(ty: &HirType) -> u8 {
     }
 }
 
-/// Emits `(dyn_ptr, dyn_len)` for `HirAssignSpec::DynamicItem` (or `(null, 0)` otherwise).
+/// Emits `(dyn_ptr, dyn_len)` for `HirAssignSpec::DynamicItem` (or `(null, 0)` otherwise),
+/// propagating `NULL` pointers on unallocated `BASED`/`LINKAGE` roots without trapping before `OPEN`.
 ///
 /// # Arguments
 ///
@@ -1455,7 +1659,7 @@ pub(crate) fn emit_dynamic_assign_slice<'ctx, 'b, 'e: 'b>(
     if let HirAssignSpec::DynamicItem(did) = fc.assign
         && let Some(pl) = simple_item_place(did, prog_ctx, span)
     {
-        let pv = lower_place_view(&pl, block, prog_ctx, state)?;
+        let pv = lower_place_view_allow_null(&pl, block, prog_ctx, state)?;
         Ok((pv.ptr, pv.len_i64))
     } else {
         Ok((
@@ -1660,7 +1864,7 @@ const fn encode_open_mode(mode: HirOpenMode) -> i32 {
     }
 }
 
-/// Maps [`HirOpenOption`] to `0..=6`.
+/// Maps [`HirOpenOption`] to `0..=7`.
 ///
 /// # Arguments
 ///
@@ -1674,6 +1878,7 @@ const fn encode_open_option(opt: HirOpenOption) -> i32 {
         HirOpenOption::SharingAllOther => 4,
         HirOpenOption::SharingNoOther => 5,
         HirOpenOption::SharingReadOnly => 6,
+        HirOpenOption::SortUsing => 7,
     }
 }
 
@@ -1705,4 +1910,36 @@ const fn encode_read_lock(pol: HirReadLockPolicy) -> i32 {
         HirReadLockPolicy::WithNoLock => 3,
         HirReadLockPolicy::IgnoreLock => 4,
     }
+}
+
+/// Returns `true` when `-debug`, `-fec=...`, `>>TURN`, or `EC-*` declaratives are active on `prog`.
+///
+/// # Arguments
+///
+/// * `prog` - Enclosing [`coblang_hir::HirProgram`].
+/// * `state` - Module lowering state.
+fn prog_has_runtime_location_tracking(
+    prog: &coblang_hir::HirProgram,
+    state: &ModuleLowerState<'_, '_>,
+) -> bool {
+    if state.m13_units.get(&prog.id).is_some_and(|spec| {
+        !spec.ec_declaratives.is_empty()
+            || !spec.file_debug_hooks.is_empty()
+            || spec.debug_item.is_some()
+            || spec.debugging_mode == coblang_hir::HirDebugCompileMode::WithDebuggingMode
+    }) {
+        return true;
+    }
+    if prog
+        .entry_statements
+        .iter()
+        .any(|s| matches!(s, HirStmt::SetTurn(_)))
+    {
+        return true;
+    }
+    prog.procedures.iter().any(|p| {
+        p.statements
+            .iter()
+            .any(|s| matches!(s, HirStmt::SetTurn(_)))
+    })
 }

@@ -789,6 +789,10 @@ impl ExceptionCheckMask {
     pub const SIZE_ERROR: Self = Self(1 << 3);
     /// Fatal `libcob` bounds-violation abort (`-debug`, `-fec=bound*`, `$SET BOUND`/`SSRANGE`).
     pub const BOUND_FATAL: Self = Self(1 << 4);
+    /// Validate subscripts against static `OCCURS` maximum instead of dynamic `ODO` (`-fsubscript-check=max`).
+    pub const SUBSCRIPT_MAX_STATIC: Self = Self(1 << 5);
+    /// Permit zero-length reference modifications (`X(off:0)`) under `EC-BOUND-REF-MOD`.
+    pub const REF_MOD_ZERO_OK: Self = Self(1 << 6);
 
     /// Creates a mask from raw bit flags.
     ///
@@ -1588,6 +1592,8 @@ pub enum HirOpenOption {
     SharingNoOther,
     /// `OPEN ... SHARING WITH READ ONLY`.
     SharingReadOnly,
+    /// Implicit `OPEN INPUT` performed by `SORT` / `MERGE` `USING` (absorbs missing file without fatal abort).
+    SortUsing,
 }
 
 /// Single file entry inside [`HirFileOpenStmt`].

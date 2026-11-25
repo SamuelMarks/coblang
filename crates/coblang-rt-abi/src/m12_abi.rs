@@ -10,27 +10,29 @@ use coblang_common::{DigitCount, Result, ScaleFactor};
 use coblang_decimal::charset::{Codepage, UnmappedCharPolicy};
 use coblang_decimal::{FixedDecimal, RoundingMode, SignednessPolicy};
 use coblang_intrinsics::datetime::{
-    ClockSnapshot, dt_combined_datetime, dt_current_date, dt_date_of_integer, dt_date_to_yyyymmdd,
-    dt_day_of_integer, dt_day_to_yyyyddd, dt_formatted_current_date, dt_formatted_date,
-    dt_formatted_datetime, dt_formatted_time, dt_integer_of_date, dt_integer_of_day,
-    dt_integer_of_formatted_date, dt_locale_date, dt_locale_time, dt_locale_time_from_seconds,
-    dt_seconds_from_formatted_time, dt_seconds_past_midnight, dt_test_date_yyyymmdd,
-    dt_test_day_yyyyddd, dt_test_formatted_datetime, dt_when_compiled, dt_year_to_yyyy,
+    ClockSnapshot, dt_combined_datetime_gcobol, dt_current_date, dt_date_of_integer,
+    dt_date_to_yyyymmdd, dt_day_of_integer, dt_day_to_yyyyddd, dt_formatted_current_date,
+    dt_formatted_date, dt_formatted_datetime, dt_formatted_datetime_iso2023, dt_formatted_time,
+    dt_formatted_time_iso2023, dt_integer_of_date, dt_integer_of_day, dt_integer_of_formatted_date,
+    dt_locale_date, dt_locale_time, dt_locale_time_from_seconds, dt_seconds_from_formatted_time,
+    dt_seconds_past_midnight, dt_test_date_yyyymmdd, dt_test_day_yyyyddd,
+    dt_test_formatted_datetime, dt_when_compiled, dt_year_to_yyyy,
 };
 use coblang_intrinsics::math::{
     math_abs, math_acos, math_asin, math_atan, math_cos, math_e, math_exp, math_exp10,
-    math_factorial, math_fraction_part, math_highest_algebraic, math_integer, math_integer_part,
-    math_log, math_log10, math_lowest_algebraic, math_mod, math_pi, math_rem, math_sign, math_sin,
-    math_smallest_algebraic, math_sqrt, math_tan,
+    math_factorial, math_format_decimal_f128, math_fraction_part, math_highest_algebraic,
+    math_integer, math_integer_part, math_log, math_log10, math_lowest_algebraic, math_mod,
+    math_pi, math_rem, math_sign, math_sin, math_smallest_algebraic, math_sqrt, math_tan,
 };
 use coblang_intrinsics::meta_unicode::{
-    ExceptionReflectionState, ModuleReflectionInfo, NationalByteOrder, UnicodeSlice,
-    Uuid4Generator, meta_char_national, meta_content_of, meta_currency_symbol, meta_display_of,
-    meta_exception_file, meta_exception_file_n, meta_exception_location, meta_exception_location_n,
-    meta_exception_statement, meta_exception_status, meta_module_caller_id, meta_module_date,
-    meta_module_formatted_date, meta_module_id, meta_module_path, meta_module_source,
-    meta_module_time, meta_national_of, meta_ulength, meta_upos, meta_usubstr, meta_usupplementary,
-    meta_uuid4, meta_uvalid, meta_uwidth,
+    ExceptionReflectionState, ModuleNameSelector, ModuleReflectionInfo, NationalByteOrder,
+    UnicodeSlice, Uuid4Generator, meta_char_national, meta_content_of, meta_currency_symbol,
+    meta_display_of, meta_exception_file, meta_exception_file_n, meta_exception_location,
+    meta_exception_location_n, meta_exception_statement, meta_exception_statement_trimmed,
+    meta_exception_status, meta_exception_status_trimmed, meta_module_caller_id, meta_module_date,
+    meta_module_formatted_date, meta_module_id, meta_module_name_selected, meta_module_path,
+    meta_module_source, meta_module_time, meta_national_of, meta_ulength, meta_upos, meta_usubstr,
+    meta_usupplementary, meta_uuid4, meta_uvalid, meta_uwidth,
 };
 use coblang_intrinsics::stats::{
     AlphaSeriesArg, NumericSeriesArg, RandomGenerator, RandomSeed, expand_numeric_series,
@@ -41,13 +43,14 @@ use coblang_intrinsics::stats::{
 };
 use coblang_intrinsics::strings::{
     CaseSensitivity, CollatingTable, ConvertFormat, ConvertSpec, CurrencyCasePolicy,
-    FindStringMode, FindStringSpec, MeasuredItem, NumericBase, TrimDirection, str_baseconvert,
-    str_bit_of, str_bit_to_char, str_boolean_of_integer, str_byte_length, str_char,
-    str_concatenate, str_convert, str_find_string, str_hex_of, str_hex_to_char,
-    str_integer_of_boolean, str_length, str_locale_compare, str_lower_case, str_numval,
-    str_numval_c, str_numval_f, str_ord, str_reverse, str_standard_compare, str_stored_char_length,
-    str_substitute, str_substitute_case, str_test_numval, str_test_numval_c, str_test_numval_f,
-    str_trim, str_upper_case,
+    FindStringMode, FindStringSpec, MeasuredItem, NumericBase, SubstituteOccurrence,
+    SubstituteRule, TrimDirection, str_baseconvert, str_bit_of, str_bit_to_char,
+    str_boolean_of_integer, str_byte_length, str_char, str_concatenate, str_convert,
+    str_find_string, str_hex_of, str_hex_to_char, str_integer_of_boolean, str_length,
+    str_locale_compare, str_lower_case, str_numval, str_numval_c, str_numval_f, str_ord,
+    str_reverse, str_standard_compare, str_stored_char_length, str_substitute_case,
+    str_substitute_with_rules, str_test_numval, str_test_numval_c, str_test_numval_f, str_trim,
+    str_trim_seq, str_upper_case,
 };
 use coblang_intrinsics::{AlgebraicTargetSpec, IntrinsicId, ec_argument_function};
 use coblang_pic::DecimalPointKind;
@@ -157,13 +160,21 @@ struct M12EvalFrame {
     args: Vec<StagedM12Arg>,
     /// Open `ALL` table-slice collector, if currently inside `series_begin..series_end`.
     open_series: Option<ActiveSeriesCollector>,
+    /// Whether ISO/IEC 1989:2023 / `gcobol` dialect mode is active for this call.
+    iso2023_mode: bool,
+    /// Whether `SPECIAL-NAMES. LOCALE` classified `NATIONAL` as IBM-1140 EBCDIC.
+    nat_ebcdic_mode: bool,
+    /// Whether `DISPLAY` requested UTF-16LE output byte order for a `NATIONAL` intrinsic result.
+    display_nat_le: bool,
 }
 
-/// Active `(module_id, source_file)` entry on the run-unit call stack for `MODULE-*` intrinsics.
+/// Active `(module_id, root_module_id, source_file)` entry on the run-unit call stack for `MODULE-*` intrinsics.
 #[derive(Debug, Clone)]
 struct ActiveModuleEntry {
-    /// Original `PROGRAM-ID` / `FUNCTION-ID` spelling.
+    /// Original `PROGRAM-ID` / `FUNCTION-ID` spelling of this nested/root unit.
     module_id: String,
+    /// Outermost compilation-unit `PROGRAM-ID` enclosing `module_id` (`CURRENT` vs `NESTED`).
+    root_module_id: String,
     /// Basename of compilation source file.
     source_file: String,
 }
@@ -180,8 +191,10 @@ struct M12ProcessState {
     arena_ring: Vec<Box<[u8]>>,
     /// Next overwrite cursor in `arena_ring` (`0..ARENA_RING_SLOTS`).
     arena_cursor: usize,
-    /// Active call stack of `(module_id, source_file)` frames.
+    /// Active call stack of `(module_id, root_module_id, source_file)` frames.
     module_stack: Vec<ActiveModuleEntry>,
+    /// Mapping from nested `PROGRAM-ID` to outermost enclosing compilation-unit `PROGRAM-ID`.
+    nested_root_map: BTreeMap<String, String>,
     /// Static/in-process UDF symbol table mapping uppercase external name to `CobUdfEntryFn`.
     udf_registry: BTreeMap<String, CobUdfEntryFn>,
     /// Fixed run-unit compile timestamp snapshot backing `WHEN-COMPILED` and `MODULE-DATE`/`TIME`.
@@ -198,6 +211,7 @@ impl Default for M12ProcessState {
             arena_ring: Vec::with_capacity(ARENA_RING_SLOTS),
             arena_cursor: 0,
             module_stack: Vec::new(),
+            nested_root_map: BTreeMap::new(),
             udf_registry: BTreeMap::new(),
             compile_clock: ClockSnapshot::now_system_utc(),
         }
@@ -298,11 +312,28 @@ pub unsafe extern "C" fn coblang_rt_m12_enter_module(
     src_len: usize,
 ) -> i32 {
     // SAFETY: Forwarded from caller preconditions.
-    let mod_s = unsafe { decode_c_utf8_or(mod_ptr, mod_len, "") };
+    let mod_spec = unsafe { decode_c_utf8_or(mod_ptr, mod_len, "") };
     // SAFETY: Forwarded from caller preconditions.
     let src_s = unsafe { decode_c_utf8_or(src_ptr, src_len, "") };
-    lock_m12().module_stack.push(ActiveModuleEntry {
-        module_id: mod_s,
+    let mut parts = mod_spec.split('\t');
+    let own_name = parts.next().unwrap_or("").to_owned();
+    let mut st = lock_m12();
+    let root_name = st
+        .nested_root_map
+        .get(&own_name)
+        .cloned()
+        .unwrap_or_else(|| own_name.clone());
+    for child in parts {
+        if !child.is_empty() {
+            let _ = st
+                .nested_root_map
+                .entry(child.to_owned())
+                .or_insert_with(|| root_name.clone());
+        }
+    }
+    st.module_stack.push(ActiveModuleEntry {
+        module_id: own_name,
+        root_module_id: root_name,
         source_file: src_s,
     });
     0
@@ -317,6 +348,16 @@ pub unsafe extern "C" fn coblang_rt_m12_enter_module(
 pub extern "C" fn coblang_rt_m12_leave_module() -> i32 {
     let _ = lock_m12().module_stack.pop();
     0
+}
+
+/// Returns the active `(source_file, module_id)` from the top of `M12ProcessState::module_stack`.
+#[must_use]
+pub(crate) fn current_module_source_and_id() -> (String, String) {
+    let st = lock_m12();
+    st.module_stack.last().map_or_else(
+        || (String::new(), String::new()),
+        |m| (m.source_file.clone(), m.module_id.clone()),
+    )
 }
 
 /// Registers a compiled `FUNCTION-ID` User-Defined Function in the process-wide UDF registry.
@@ -435,6 +476,9 @@ pub extern "C" fn coblang_rt_m12_begin(abi_code: i32, dec_is_comma: i32) -> i32 
         location: String::new(),
         args: Vec::new(),
         open_series: None,
+        iso2023_mode: false,
+        nat_ebcdic_mode: false,
+        display_nat_le: false,
     });
     0
 }
@@ -543,6 +587,16 @@ pub unsafe extern "C" fn coblang_rt_m12_push_bytes_arg(
             .and_then(|b| <[u8; 8]>::try_from(b).ok())
             .map_or(0_usize, usize::from_ne_bytes);
         StagedM12Arg::RawPointer(addr)
+    } else if cat_code == 4 {
+        let mut swapped = Vec::with_capacity(raw.len());
+        for pair in raw.as_chunks::<2>().0 {
+            swapped.push(pair[1]);
+            swapped.push(pair[0]);
+        }
+        if let Some(&rem) = raw.as_chunks::<2>().1.first() {
+            swapped.push(rem);
+        }
+        StagedM12Arg::Bytes(swapped, BytesArgTag::NationalUtf16)
     } else {
         StagedM12Arg::Bytes(raw.to_vec(), tag)
     };
@@ -583,7 +637,13 @@ pub unsafe extern "C" fn coblang_rt_m12_push_keyword_arg(ptr: *const u8, len: us
     };
     let kw = String::from_utf8_lossy(raw).to_ascii_uppercase();
     if let Some(frame) = lock_m12().frames.last_mut() {
-        frame.args.push(StagedM12Arg::Keyword(kw));
+        match kw.as_str() {
+            "__ISO2023__" => frame.iso2023_mode = true,
+            "__NAT_EBCDIC__" => frame.nat_ebcdic_mode = true,
+            "__DISPLAY_NAT_LE__" => frame.display_nat_le = true,
+            "__M12_FULL__" => {}
+            _ => frame.args.push(StagedM12Arg::Keyword(kw)),
+        }
     }
     0
 }
@@ -724,13 +784,19 @@ pub unsafe extern "C" fn coblang_rt_m12_eval_bytes(
         return -1;
     };
     let loc = frame.location.clone();
-    let (bytes, status) = match evaluate_bytes_frame(&frame) {
+    let disp_le = frame.display_nat_le;
+    let (mut bytes, status) = match evaluate_bytes_frame(&frame) {
         Ok(b) => (b, 0),
         Err((ec, fallback)) => {
             note_runtime_exception(ec, "FUNCTION", &loc, true);
             (fallback, 1)
         }
     };
+    if disp_le {
+        for pair in bytes.as_chunks_mut::<2>().0 {
+            pair.swap(0, 1);
+        }
+    }
     let (p, l) = {
         let mut st = lock_m12();
         pin_arena_bytes(&mut st, bytes)
@@ -893,6 +959,8 @@ fn evaluate_numeric_frame(
                 _ => &[],
             };
             coblang_intrinsics::strings::str_numval_salvage(raw, frame.dec_point)
+        } else if id == IntrinsicId::Sqrt && frame.iso2023_mode {
+            FixedDecimal::from_i64(-1)
         } else {
             FixedDecimal::ZERO
         };
@@ -912,7 +980,7 @@ fn decimal_to_i64(dec: &FixedDecimal) -> Result<i64> {
         .map_err(|_| ec_argument_function("INTEGER", tr.to_string(), "value out of i64 range"))
 }
 
-/// Extracts `StagedM12Arg::Decimal` at `idx`, defaulting to `FixedDecimal::ZERO`.
+/// Extracts `StagedM12Arg::Decimal` at `idx`, parsing ASCII digits if staged as `Bytes` or defaulting to `FixedDecimal::ZERO`.
 ///
 /// # Arguments
 ///
@@ -922,6 +990,9 @@ fn decimal_to_i64(dec: &FixedDecimal) -> Result<i64> {
 fn dec_arg_at(frame: &M12EvalFrame, idx: usize) -> FixedDecimal {
     match frame.args.get(idx) {
         Some(StagedM12Arg::Decimal(d)) => *d,
+        Some(StagedM12Arg::Bytes(b, _)) => {
+            str_numval(b, frame.dec_point).unwrap_or(FixedDecimal::ZERO)
+        }
         _ => FixedDecimal::ZERO,
     }
 }
@@ -1129,7 +1200,7 @@ fn eval_core_numeric_intrinsic(id: IntrinsicId, frame: &M12EvalFrame) -> Result<
             };
             Ok(FixedDecimal::from_i64(v))
         }
-        IntrinsicId::CombinedDatetime => dt_combined_datetime(i64_at(0)?, &dec_at(1)),
+        IntrinsicId::CombinedDatetime => dt_combined_datetime_gcobol(i64_at(0)?, &dec_at(1)),
         IntrinsicId::IntegerOfFormattedDate => {
             let fmt = String::from_utf8_lossy(bytes_at(0));
             let val = String::from_utf8_lossy(bytes_at(1));
@@ -1534,32 +1605,70 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
                     frame.args.get(pad_idx),
                 ))
             } else {
-                let pad_byte = match frame.args.get(pad_idx) {
-                    Some(StagedM12Arg::Bytes(b, _)) if !b.is_empty() => {
-                        if b.len() != 1 {
-                            return Err((ExceptionCode::EcArgumentFunction, Vec::new()));
+                let mut trim_chars = Vec::new();
+                for extra in frame.args.get(pad_idx..).unwrap_or(&[]) {
+                    match extra {
+                        StagedM12Arg::Bytes(b, _) if !b.is_empty() => {
+                            if b.len() != 1 {
+                                return Err((ExceptionCode::EcArgumentFunction, Vec::new()));
+                            }
+                            if let Some(&ch) = b.first() {
+                                trim_chars.push(ch);
+                            }
                         }
-                        b.first().copied()
+                        StagedM12Arg::Decimal(d) => {
+                            let s = d.to_string();
+                            if s.len() == 1
+                                && let Some(&ch) = s.as_bytes().first()
+                            {
+                                trim_chars.push(ch);
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => None,
-                };
-                Ok(str_trim(bytes_at(0), dir, pad_byte))
+                }
+                Ok(str_trim_seq(bytes_at(0), dir, &trim_chars))
             }
         }
         IntrinsicId::Substitute | IntrinsicId::SubstituteCase => {
             let subj = bytes_at(0);
-            let mut pairs = Vec::new();
-            let mut idx = 1_usize;
-            while idx + 1 < frame.args.len() {
-                pairs.push((bytes_at(idx), bytes_at(idx + 1)));
-                idx += 2;
-            }
-            let res = if id == IntrinsicId::Substitute {
-                str_substitute(subj, &pairs)
+            if id == IntrinsicId::SubstituteCase {
+                let mut pairs = Vec::new();
+                let mut idx = 1_usize;
+                while idx + 1 < frame.args.len() {
+                    pairs.push((bytes_at(idx), bytes_at(idx + 1)));
+                    idx += 2;
+                }
+                bytes_ok_or(str_substitute_case(subj, &pairs), subj)
             } else {
-                str_substitute_case(subj, &pairs)
-            };
-            bytes_ok_or(res, subj)
+                let mut rules = Vec::new();
+                let mut idx = 1_usize;
+                while idx < frame.args.len() {
+                    let mut case_mode = CaseSensitivity::Sensitive;
+                    let mut occ = SubstituteOccurrence::All;
+                    while let Some(StagedM12Arg::Keyword(kw)) = frame.args.get(idx) {
+                        match kw.as_str() {
+                            "ANYCASE" => case_mode = CaseSensitivity::Insensitive,
+                            "FIRST" => occ = SubstituteOccurrence::First,
+                            "LAST" => occ = SubstituteOccurrence::Last,
+                            _ => {}
+                        }
+                        idx += 1;
+                    }
+                    if idx + 1 < frame.args.len() {
+                        rules.push(SubstituteRule {
+                            search: bytes_at(idx),
+                            replacement: bytes_at(idx + 1),
+                            case_mode,
+                            occurrence: occ,
+                        });
+                        idx += 2;
+                    } else {
+                        break;
+                    }
+                }
+                bytes_ok_or(str_substitute_with_rules(subj, &rules), subj)
+            }
         }
         IntrinsicId::BaseConvert => {
             let r_src = u8::try_from(i64_at(1)?).unwrap_or(0);
@@ -1575,36 +1684,21 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
         }
         IntrinsicId::BitOf => Ok(str_bit_of(bytes_at(0))),
         IntrinsicId::BitToChar => bytes_ok_or(str_bit_to_char(bytes_at(0)), &[]),
-        IntrinsicId::HexOf => Ok(str_hex_of(bytes_at(0))),
-        IntrinsicId::HexToChar => bytes_ok_or(str_hex_to_char(bytes_at(0)), &[]),
-        IntrinsicId::Convert => {
-            let res =
-                if let (Some(StagedM12Arg::Keyword(src_k)), Some(StagedM12Arg::Keyword(dst_k))) =
-                    (frame.args.get(1), frame.args.get(2))
-                {
-                    let map_fmt = |s: &str| match s {
-                        "HEX" | "HEXADECIMAL" => ConvertFormat::HexUpper,
-                        "BIT" => ConvertFormat::BitString,
-                        _ => ConvertFormat::Alphanumeric,
-                    };
-                    str_convert(
-                        bytes_at(0),
-                        ConvertSpec::Format {
-                            source: map_fmt(src_k),
-                            target: map_fmt(dst_k),
-                        },
-                    )
-                } else {
-                    str_convert(
-                        bytes_at(0),
-                        ConvertSpec::Alphabet {
-                            from_chars: bytes_at(1),
-                            to_chars: bytes_at(2),
-                        },
-                    )
-                };
-            bytes_ok_or(res, &[])
+        IntrinsicId::HexOf => {
+            if frame.nat_ebcdic_mode
+                && matches!(
+                    frame.args.first(),
+                    Some(StagedM12Arg::Bytes(_, BytesArgTag::NationalUtf16))
+                )
+            {
+                let ebcdic = utf16be_to_ibm1140(bytes_at(0));
+                Ok(str_hex_of(&ebcdic))
+            } else {
+                Ok(str_hex_of(bytes_at(0)))
+            }
         }
+        IntrinsicId::HexToChar => bytes_ok_or(str_hex_to_char(bytes_at(0)), &[]),
+        IntrinsicId::Convert => eval_convert_intrinsic(frame),
         IntrinsicId::StandardCompare => {
             let lvl = if frame.args.len() >= 4 {
                 u8::try_from(i64_at(3)?).ok()
@@ -1639,7 +1733,7 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
             bytes_ok_or(res.map(<[u8]>::to_vec), b" ")
         }
         IntrinsicId::CurrentDate => {
-            let env_ov = with_global_runtime(|rt| rt.lookup_env("COB_CURRENT_DATE"));
+            let env_ov = lookup_current_date_override();
             bytes_ok_or(
                 dt_current_date(ClockSnapshot::now_system_utc(), env_ov.as_deref())
                     .map(|a| a.to_vec()),
@@ -1652,7 +1746,7 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
         }
         IntrinsicId::FormattedCurrentDate => {
             let fmt = String::from_utf8_lossy(bytes_at(0));
-            let env_ov = with_global_runtime(|rt| rt.lookup_env("COB_CURRENT_DATE"));
+            let env_ov = lookup_current_date_override();
             str_ok_or(
                 dt_formatted_current_date(&fmt, ClockSnapshot::now_system_utc(), env_ov.as_deref()),
                 b" ",
@@ -1670,7 +1764,12 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
             if off_m.is_none() && (ft.ends_with("+hhmm") || ft.ends_with("+hh:mm")) {
                 off_m = sys_m.take().or(Some(0));
             }
-            str_ok_or(dt_formatted_time(&fmt, &secs, off_m, sys_m), b" ")
+            let res = if frame.iso2023_mode {
+                dt_formatted_time_iso2023(&fmt, &secs, off_m, sys_m)
+            } else {
+                dt_formatted_time(&fmt, &secs, off_m, sys_m)
+            };
+            str_ok_or(res, b" ")
         }
         IntrinsicId::FormattedDatetime => {
             let fmt = String::from_utf8_lossy(bytes_at(0));
@@ -1681,7 +1780,12 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
             if off_m.is_none() && (ft.ends_with("+hhmm") || ft.ends_with("+hh:mm")) {
                 off_m = sys_m.take().or(Some(0));
             }
-            str_ok_or(dt_formatted_datetime(&fmt, lil, &secs, off_m, sys_m), b" ")
+            let res = if frame.iso2023_mode {
+                dt_formatted_datetime_iso2023(&fmt, lil, &secs, off_m, sys_m)
+            } else {
+                dt_formatted_datetime(&fmt, lil, &secs, off_m, sys_m)
+            };
+            str_ok_or(res, b" ")
         }
         IntrinsicId::LocaleDate => {
             let ymd = String::from_utf8_lossy(bytes_at(0));
@@ -1724,13 +1828,13 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
         | IntrinsicId::ModuleId
         | IntrinsicId::ModulePath
         | IntrinsicId::ModuleSource
-        | IntrinsicId::ModuleTime => Ok(eval_module_reflection(id)),
+        | IntrinsicId::ModuleTime => Ok(eval_module_reflection(id, frame)),
         IntrinsicId::ExceptionFile
         | IntrinsicId::ExceptionFileN
         | IntrinsicId::ExceptionLocation
         | IntrinsicId::ExceptionLocationN
         | IntrinsicId::ExceptionStatement
-        | IntrinsicId::ExceptionStatus => Ok(eval_exception_reflection(id)),
+        | IntrinsicId::ExceptionStatus => Ok(eval_exception_reflection(id, frame)),
         IntrinsicId::Uuid4 => {
             let mut st = lock_m12();
             Ok(meta_uuid4(&mut st.uuid_gen).to_vec())
@@ -1953,9 +2057,155 @@ fn collect_alpha_series(args: &[StagedM12Arg]) -> Vec<AlphaSeriesArg<'_>> {
     out
 }
 
-/// Computes the effective [`ClockSnapshot`] honoring `COB_CURRENT_DATE` when set.
+/// Looks up `COB_CURRENT_DATE` or `GCOBOL_CURRENT_DATE` in the active runtime environment.
+#[must_use]
+fn lookup_current_date_override() -> Option<String> {
+    with_global_runtime(|rt| {
+        rt.lookup_env("COB_CURRENT_DATE")
+            .or_else(|| rt.lookup_env("GCOBOL_CURRENT_DATE"))
+    })
+}
+
+/// Transcodes UTF-16BE code units to single-byte IBM-1140 EBCDIC (`Codepage::Cp1140`).
+///
+/// # Arguments
+///
+/// * `utf16be` - Raw UTF-16BE byte slice.
+#[must_use]
+fn utf16be_to_ibm1140(utf16be: &[u8]) -> Vec<u8> {
+    meta_display_of(
+        utf16be,
+        NationalByteOrder::BigEndian,
+        Codepage::Cp1140,
+        UnmappedCharPolicy::Substitute('?'),
+    )
+    .unwrap_or_default()
+}
+
+/// Evaluates ISO/IEC 1989:2023 / `gcobol` `FUNCTION CONVERT` across 3-arg and 4-arg (`ANY`) forms.
+///
+/// # Arguments
+///
+/// * `frame` - Active [`M12EvalFrame`].
+fn eval_convert_intrinsic(
+    frame: &M12EvalFrame,
+) -> core::result::Result<Vec<u8>, (ExceptionCode, Vec<u8>)> {
+    let raw_in = bytes_arg_at(frame, 0);
+    let in_is_nat = matches!(
+        frame.args.first(),
+        Some(StagedM12Arg::Bytes(_, BytesArgTag::NationalUtf16))
+    );
+    let kw_pair = match (frame.args.get(1), frame.args.get(2), frame.args.get(3)) {
+        (
+            Some(StagedM12Arg::Keyword(k1)),
+            Some(StagedM12Arg::Keyword(k2)),
+            Some(StagedM12Arg::Keyword(k3)),
+        ) if k1 == "ANY" => Some((k2.as_str(), k3.as_str())),
+        (Some(StagedM12Arg::Keyword(k1)), Some(StagedM12Arg::Keyword(k2)), None) => {
+            Some((k1.as_str(), k2.as_str()))
+        }
+        _ => None,
+    };
+
+    if let Some((src_k, dst_k)) = kw_pair {
+        let ascii_text = if in_is_nat {
+            let mut s = Vec::with_capacity(raw_in.len() / 2);
+            for &[hi, lo] in raw_in.as_chunks::<2>().0 {
+                s.push(u8::try_from(u16::from_be_bytes([hi, lo])).unwrap_or(b'?'));
+            }
+            s
+        } else {
+            raw_in.to_vec()
+        };
+
+        if matches!(src_k, "HEX" | "HEXADECIMAL") && matches!(dst_k, "BYTE" | "BIT") {
+            let decoded = str_hex_to_char(&ascii_text)
+                .map_err(|_| (ExceptionCode::EcArgumentFunction, Vec::new()))?;
+            return Ok(str_bit_of(&decoded));
+        }
+
+        if matches!(dst_k, "HEX" | "HEXADECIMAL") {
+            if matches!(src_k, "NAT" | "NATIONAL") {
+                let nat_bytes = if frame.nat_ebcdic_mode {
+                    let u16be = if in_is_nat {
+                        raw_in.to_vec()
+                    } else {
+                        meta_national_of(
+                            &ascii_text,
+                            Codepage::Iso8859_1,
+                            NationalByteOrder::BigEndian,
+                            UnmappedCharPolicy::Substitute('?'),
+                        )
+                        .unwrap_or_default()
+                    };
+                    utf16be_to_ibm1140(&u16be)
+                } else if in_is_nat {
+                    raw_in.to_vec()
+                } else {
+                    meta_national_of(
+                        &ascii_text,
+                        Codepage::Iso8859_1,
+                        NationalByteOrder::BigEndian,
+                        UnmappedCharPolicy::Substitute('?'),
+                    )
+                    .unwrap_or_default()
+                };
+                return Ok(str_hex_of(&nat_bytes));
+            }
+            if matches!(src_k, "ANUM" | "ALPHANUMERIC") {
+                return Ok(str_hex_of(&ascii_text));
+            }
+        }
+
+        if matches!(dst_k, "NAT" | "NATIONAL") {
+            return bytes_ok_or(
+                meta_national_of(
+                    &ascii_text,
+                    Codepage::Iso8859_1,
+                    NationalByteOrder::BigEndian,
+                    UnmappedCharPolicy::Substitute('?'),
+                ),
+                &[0, b' '],
+            );
+        }
+
+        if matches!(src_k, "NAT" | "NATIONAL") && matches!(dst_k, "ANUM" | "ALPHANUMERIC") {
+            return Ok(ascii_text);
+        }
+
+        let map_fmt = |s: &str| match s {
+            "HEX" | "HEXADECIMAL" => ConvertFormat::HexUpper,
+            "BIT" | "BYTE" => ConvertFormat::BitString,
+            "BASE64" => ConvertFormat::Base64,
+            _ => ConvertFormat::Alphanumeric,
+        };
+        return bytes_ok_or(
+            str_convert(
+                &ascii_text,
+                ConvertSpec::Format {
+                    source: map_fmt(src_k),
+                    target: map_fmt(dst_k),
+                },
+            ),
+            &[],
+        );
+    }
+
+    bytes_ok_or(
+        str_convert(
+            raw_in,
+            ConvertSpec::Alphabet {
+                from_chars: bytes_arg_at(frame, 1),
+                to_chars: bytes_arg_at(frame, 2),
+            },
+        ),
+        &[],
+    )
+}
+
+/// Computes the effective [`ClockSnapshot`] honoring `COB_CURRENT_DATE` / `GCOBOL_CURRENT_DATE` when set.
 fn effective_runtime_clock() -> Result<ClockSnapshot> {
-    let env_ov = with_global_runtime(|rt| rt.lookup_env("COB_CURRENT_DATE"));
+    let env_ov = lookup_current_date_override();
     let raw_21 = dt_current_date(ClockSnapshot::now_system_utc(), env_ov.as_deref())?;
     let s = core::str::from_utf8(&raw_21).unwrap_or("2026010100000000+0000");
     let parse_u = |lo: usize, hi: usize| -> u32 {
@@ -1980,8 +2230,28 @@ fn effective_runtime_clock() -> Result<ClockSnapshot> {
 /// # Arguments
 ///
 /// * `id` - `MODULE-*` [`IntrinsicId`].
+/// * `frame` - Active [`M12EvalFrame`].
 #[must_use]
-fn eval_module_reflection(id: IntrinsicId) -> Vec<u8> {
+fn eval_module_reflection(id: IntrinsicId, frame: &M12EvalFrame) -> Vec<u8> {
+    if id == IntrinsicId::ModuleId
+        && let Some(StagedM12Arg::Keyword(kw)) = frame.args.first()
+    {
+        let selector = match kw.as_str() {
+            "NESTED" => ModuleNameSelector::Nested,
+            "ACTIVATING" => ModuleNameSelector::Activating,
+            "TOP-LEVEL" => ModuleNameSelector::TopLevel,
+            "STACK" => ModuleNameSelector::Stack,
+            _ => ModuleNameSelector::Current,
+        };
+        let st = lock_m12();
+        let pairs: Vec<(&str, &str)> = st
+            .module_stack
+            .iter()
+            .map(|e| (e.module_id.as_str(), e.root_module_id.as_str()))
+            .collect();
+        return meta_module_name_selected(selector, &pairs).into_bytes();
+    }
+
     let (cur_id, caller_id, src_file, clk) = {
         let st = lock_m12();
         let len = st.module_stack.len();
@@ -2033,8 +2303,9 @@ fn eval_module_reflection(id: IntrinsicId) -> Vec<u8> {
 /// # Arguments
 ///
 /// * `id` - `EXCEPTION-*` [`IntrinsicId`].
+/// * `frame` - Active [`M12EvalFrame`].
 #[must_use]
-fn eval_exception_reflection(id: IntrinsicId) -> Vec<u8> {
+fn eval_exception_reflection(id: IntrinsicId, frame: &M12EvalFrame) -> Vec<u8> {
     let refl = with_global_runtime(|rt| {
         let ex = rt.exceptions();
         match ex.last_record() {
@@ -2055,8 +2326,20 @@ fn eval_exception_reflection(id: IntrinsicId) -> Vec<u8> {
         IntrinsicId::ExceptionLocationN => {
             meta_exception_location_n(&refl, NationalByteOrder::BigEndian)
         }
-        IntrinsicId::ExceptionStatement => meta_exception_statement(&refl).to_vec(),
-        _ => meta_exception_status(&refl).to_vec(),
+        IntrinsicId::ExceptionStatement => {
+            if frame.iso2023_mode {
+                meta_exception_statement_trimmed(&refl).into_bytes()
+            } else {
+                meta_exception_statement(&refl).to_vec()
+            }
+        }
+        _ => {
+            if frame.iso2023_mode {
+                meta_exception_status_trimmed(&refl).into_bytes()
+            } else {
+                meta_exception_status(&refl).to_vec()
+            }
+        }
     }
 }
 
@@ -2134,6 +2417,19 @@ pub unsafe extern "C" fn coblang_rt_m12_format_display_dec(
     });
     let formatted = if mode == 0 {
         val.to_string().into_bytes()
+    } else if (mode & 2) != 0 {
+        let id_opt = u16::try_from(abi_code)
+            .ok()
+            .and_then(|c| IntrinsicId::from_abi_code(c).ok());
+        let mut s = if id_opt == Some(IntrinsicId::Numval) {
+            math_format_decimal_f128(&val)
+        } else {
+            strip_trailing_frac_zeros(&val.to_string())
+        };
+        if dec_is_comma != 0 {
+            s = s.replace('.', ",");
+        }
+        s.into_bytes()
     } else {
         let mut s = format_intrinsic_for_display(&val, abi_code, digits, scale, signed_flag != 0);
         if dec_is_comma != 0 {

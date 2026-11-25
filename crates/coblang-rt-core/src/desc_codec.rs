@@ -157,8 +157,24 @@ impl<'a> ByteReader<'a> {
 /// * `spec` - Field specification to encode.
 #[must_use]
 pub fn encode_field_spec(spec: &RuntimeFieldSpec) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16);
-    write_field_spec_into(&mut out, spec);
+    encode_field_spec_with_collation(spec, 0x00, 0xFF)
+}
+
+/// Serializes a [`RuntimeFieldSpec`] together with non-native `(low_value_byte, high_value_byte)` collation extremes.
+///
+/// # Arguments
+///
+/// * `spec` - Field specification to encode.
+/// * `low_value_byte` - Program `LOW-VALUE` byte (`0x00` for native).
+/// * `high_value_byte` - Program `HIGH-VALUE` byte (`0xFF` for native).
+#[must_use]
+pub fn encode_field_spec_with_collation(
+    spec: &RuntimeFieldSpec,
+    low_value_byte: u8,
+    high_value_byte: u8,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(18);
+    write_field_spec_with_collation_into(&mut out, spec, low_value_byte, high_value_byte);
     out
 }
 
@@ -166,14 +182,27 @@ pub fn encode_field_spec(spec: &RuntimeFieldSpec) -> Vec<u8> {
 ///
 /// # Arguments
 ///
-/// * `bytes` - Compact descriptor bytes produced by [`encode_field_spec`].
+/// * `bytes` - Compact descriptor bytes produced by [`encode_field_spec`] or [`encode_field_spec_with_collation`].
 ///
 /// # Errors
 ///
 /// Returns [`CoblangError::PictureCodec`] or [`CoblangError::InvalidDomainValue`] if `bytes` is truncated or malformed.
 pub fn decode_field_spec(bytes: &[u8]) -> Result<RuntimeFieldSpec> {
+    decode_field_spec_with_collation(bytes).map(|(spec, _, _)| spec)
+}
+
+/// Decodes a [`RuntimeFieldSpec`] and `(low_value_byte, high_value_byte)` from `bytes`.
+///
+/// # Arguments
+///
+/// * `bytes` - Compact descriptor bytes produced by [`encode_field_spec`] or [`encode_field_spec_with_collation`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::PictureCodec`] or [`CoblangError::InvalidDomainValue`] if `bytes` is truncated or malformed.
+pub fn decode_field_spec_with_collation(bytes: &[u8]) -> Result<(RuntimeFieldSpec, u8, u8)> {
     let mut rdr = ByteReader::new(bytes);
-    read_field_spec_from(&mut rdr)
+    read_field_spec_with_collation_from(&mut rdr)
 }
 
 /// Serializes a [`DecodedInitPlan`] into a compact binary byte vector.
@@ -183,15 +212,21 @@ pub fn decode_field_spec(bytes: &[u8]) -> Result<RuntimeFieldSpec> {
 /// * `plan` - Flattened `INITIALIZE` plan to encode.
 #[must_use]
 pub fn encode_init_plan(plan: &DecodedInitPlan) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 + plan.entries.len() * 24);
+    let mut out = Vec::with_capacity(18 + plan.entries.len() * 24);
+    let (mode_bits, extra_fb) = match plan.default_mode {
+        DefaultInitMode::StandardCobol => (0_u8, None),
+        DefaultInitMode::IncludePointersAndBit => (2_u8, None),
+        DefaultInitMode::DefaultByteForNonData(fb) => (4_u8, Some(fb)),
+        DefaultInitMode::DefaultByteUnvalued(fb) => (8_u8, Some(fb)),
+    };
     let flags = (match plan.filler_policy {
         FillerPolicy::SkipFiller => 0_u8,
         FillerPolicy::IncludeFiller => 1_u8,
-    }) | (match plan.default_mode {
-        DefaultInitMode::StandardCobol => 0_u8,
-        DefaultInitMode::IncludePointersAndBit => 2_u8,
-    });
+    }) | mode_bits;
     out.push(flags);
+    if let Some(fb) = extra_fb {
+        out.push(fb);
+    }
     out.extend_from_slice(&plan.to_value_mask.bits().to_le_bytes());
     let count_u32 = u32::try_from(plan.entries.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&count_u32.to_le_bytes());
@@ -250,7 +285,11 @@ pub fn decode_init_plan(bytes: &[u8]) -> Result<DecodedInitPlan> {
     } else {
         FillerPolicy::SkipFiller
     };
-    let default_mode = if (flags & 2) != 0 {
+    let default_mode = if (flags & 8) != 0 {
+        DefaultInitMode::DefaultByteUnvalued(rdr.read_u8()?)
+    } else if (flags & 4) != 0 {
+        DefaultInitMode::DefaultByteForNonData(rdr.read_u8()?)
+    } else if (flags & 2) != 0 {
         DefaultInitMode::IncludePointersAndBit
     } else {
         DefaultInitMode::StandardCobol
@@ -311,6 +350,23 @@ pub fn decode_init_plan(bytes: &[u8]) -> Result<DecodedInitPlan> {
 /// * `out` - Output byte buffer.
 /// * `spec` - Field specification.
 fn write_field_spec_into(out: &mut Vec<u8>, spec: &RuntimeFieldSpec) {
+    write_field_spec_with_collation_into(out, spec, 0x00, 0xFF);
+}
+
+/// Appends a serialized [`RuntimeFieldSpec`] and optional non-native collation extremes into `out`.
+///
+/// # Arguments
+///
+/// * `out` - Output byte buffer.
+/// * `spec` - Field specification.
+/// * `low_value_byte` - Program `LOW-VALUE` byte.
+/// * `high_value_byte` - Program `HIGH-VALUE` byte.
+fn write_field_spec_with_collation_into(
+    out: &mut Vec<u8>,
+    spec: &RuntimeFieldSpec,
+    low_value_byte: u8,
+    high_value_byte: u8,
+) {
     let ov_bits = match spec.desc.overpunch {
         OverpunchDialect::AsciiGnu => 0_u8,
         OverpunchDialect::Cobol85Standard => 1_u8,
@@ -326,7 +382,13 @@ fn write_field_spec_into(out: &mut Vec<u8>, spec: &RuntimeFieldSpec) {
         PackedSignPolicy::Gnu => 0_u8,
         PackedSignPolicy::Ibm => 8_u8,
     };
-    out.push(ov_bits | ds_bit | ps_bit);
+    let has_coll = (low_value_byte, high_value_byte) != (0x00, 0xFF);
+    let coll_bit = if has_coll { 32_u8 } else { 0_u8 };
+    out.push(ov_bits | ds_bit | ps_bit | coll_bit);
+    if has_coll {
+        out.push(low_value_byte);
+        out.push(high_value_byte);
+    }
     out.push(spec.desc.decimal_char);
     out.extend_from_slice(&(spec.desc.currency_symbol as u32).to_le_bytes());
     write_hir_type(out, &spec.desc.ty);
@@ -338,6 +400,17 @@ fn write_field_spec_into(out: &mut Vec<u8>, spec: &RuntimeFieldSpec) {
 ///
 /// * `rdr` - Active [`ByteReader`].
 fn read_field_spec_from(rdr: &mut ByteReader<'_>) -> Result<RuntimeFieldSpec> {
+    read_field_spec_with_collation_from(rdr).map(|(spec, _, _)| spec)
+}
+
+/// Reads a [`RuntimeFieldSpec`] and `(low_value_byte, high_value_byte)` from `rdr`.
+///
+/// # Arguments
+///
+/// * `rdr` - Active [`ByteReader`].
+fn read_field_spec_with_collation_from(
+    rdr: &mut ByteReader<'_>,
+) -> Result<(RuntimeFieldSpec, u8, u8)> {
     let hdr = rdr.read_u8()?;
     let overpunch = match hdr & 0x03 {
         0 => OverpunchDialect::AsciiGnu,
@@ -357,19 +430,28 @@ fn read_field_spec_from(rdr: &mut ByteReader<'_>) -> Result<RuntimeFieldSpec> {
     } else {
         PackedSignPolicy::Gnu
     };
+    let (lo, hi) = if (hdr & 32) != 0 {
+        (rdr.read_u8()?, rdr.read_u8()?)
+    } else {
+        (0x00, 0xFF)
+    };
     let decimal_char = rdr.read_u8()?;
     let currency_symbol = rdr.read_char()?;
     let ty = read_hir_type(rdr)?;
-    Ok(RuntimeFieldSpec {
-        desc: MoveFieldDesc {
-            ty,
-            overpunch,
-            decimal_char,
-            currency_symbol,
-            display_style,
+    Ok((
+        RuntimeFieldSpec {
+            desc: MoveFieldDesc {
+                ty,
+                overpunch,
+                decimal_char,
+                currency_symbol,
+                display_style,
+            },
+            packed_sign_rule,
         },
-        packed_sign_rule,
-    })
+        lo,
+        hi,
+    ))
 }
 
 /// Encodes `JustifiedSpec` as `0` (`Left`) or `1` (`Right`).
@@ -1053,4 +1135,48 @@ pub fn decode_table_sort_plan(bytes: &[u8]) -> Result<DecodedTableSortPlan> {
         collating_ranks,
         keys,
     })
+}
+
+#[cfg(test)]
+mod m10e_tests {
+    use coblang_decimal::PackedSignPolicy;
+    use coblang_hir::{HirType, JustifiedSpec};
+    use coblang_pic::{DefaultInitMode, FillerPolicy, InitCategoryMask, MoveFieldDesc};
+
+    use super::{
+        DecodedInitPlan, RuntimeFieldSpec, decode_field_spec_with_collation, decode_init_plan,
+        encode_field_spec_with_collation, encode_init_plan,
+    };
+
+    /// Verifies `DefaultByteUnvalued`, `DefaultByteForNonData`, and non-native collation extremes round-trip.
+    #[test]
+    fn default_byte_init_modes_and_collation_extremes_round_trip() -> coblang_common::Result<()> {
+        for mode in [
+            DefaultInitMode::DefaultByteUnvalued(b'@'),
+            DefaultInitMode::DefaultByteForNonData(0x33),
+        ] {
+            let plan = DecodedInitPlan {
+                filler_policy: FillerPolicy::IncludeFiller,
+                to_value_mask: InitCategoryMask::ALL,
+                default_mode: mode,
+                entries: Vec::new(),
+            };
+            let bytes = encode_init_plan(&plan);
+            let decoded = decode_init_plan(&bytes)?;
+            assert_eq!(decoded.default_mode, mode);
+        }
+
+        let spec = RuntimeFieldSpec {
+            desc: MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+                byte_len: 4,
+                justified: JustifiedSpec::Left,
+            }),
+            packed_sign_rule: PackedSignPolicy::Gnu,
+        };
+        let encoded = encode_field_spec_with_collation(&spec, b'A', b'9');
+        let (dec_spec, low_b, high_b) = decode_field_spec_with_collation(&encoded)?;
+        assert_eq!(dec_spec, spec);
+        assert_eq!((low_b, high_b), (b'A', b'9'));
+        Ok(())
+    }
 }

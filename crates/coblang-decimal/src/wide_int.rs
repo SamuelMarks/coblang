@@ -696,6 +696,18 @@ impl SignedInt256 {
         }
     }
 
+    /// Converts `self` to `i128`, saturating to `i128::MIN` or `i128::MAX` on overflow.
+    #[must_use]
+    pub const fn to_i128_saturating(self) -> i128 {
+        if let Some(v) = self.to_i128() {
+            v
+        } else if self.sign.is_negative() {
+            i128::MIN
+        } else {
+            i128::MAX
+        }
+    }
+
     /// Converts `self` to `u128` if `self >= 0` and fits in `u128`.
     #[must_use]
     pub const fn to_u128(self) -> Option<u128> {

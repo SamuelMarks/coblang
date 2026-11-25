@@ -4,6 +4,8 @@
 
 /// `ASSIGN TO` path and environment resolver (`DD_<NAME>`, `dd_<name>`, `<NAME>`, `COB_FILE_PATH`).
 pub mod assign;
+/// Clean-room `EXTFH` `FCD2`/`FCD3` codecs, KDB key-definition parser, and `xfhfcd` copybooks.
+pub mod extfh;
 /// `LINAGE` logical page dimensions, `LINAGE-COUNTER`, and `AT END-OF-PAGE` pagination state.
 pub mod linage;
 /// `ORGANIZATION IS LINE SEQUENTIAL` text-line file engine (`LF`/`CRLF`, `COB_LS_FIXED`, `COB_LS_NULLS`).
@@ -18,13 +20,21 @@ pub mod status;
 pub mod storage;
 /// Strongly-typed file organizations, access/open/close modes, record layouts, and 1-based slot keys.
 pub mod types;
+/// Pure-Rust virtual-memory heap file engine (`CBL_OPEN_VFILE`, `CBL_WRITE_VFILE`, `CBL_READ_VFILE`, `CBL_CLOSE_VFILE`).
+pub mod vfile;
 
 pub use assign::{
     AssignPrefixPolicy, AssignResolutionConfig, AssignResolutionOrigin, AssignSource, EnvLookup,
-    LineSequentialEnvOptions, LiteralEnvPolicy, MapEnv, ProcessEnv, ResolvedAssign,
-    ResolvedAssignTarget, StandardDevice, resolve_assign_target,
+    IoFileFormatOverride, LineSequentialEnvOptions, LiteralEnvPolicy, MapEnv, PipeDirection,
+    ProcessEnv, ResolvedAssign, ResolvedAssignTarget, StandardDevice, env_flag_disabled,
+    env_flag_enabled, parse_io_file_override, parse_io_file_override_str, resolve_assign_target,
+    resolve_cob_file_path_with_probe, split_concatenated_paths,
 };
 pub use coblang_common::{FileConnectorId, FileStatusCode, FileStatusKind};
+pub use extfh::{
+    DecodedFcd, ExtfhOp, FCD_OPEN_CLOSED, FCD_OTHER_OPTIONAL, FCD2_BYTE_LEN, FCD3_BYTE_LEN,
+    FcdVersion, KdbComponent, KdbKeyEntry, XFHFCD_CPY, XFHFCD3_CPY, parse_kdb_block,
+};
 pub use linage::{LinagePaginationState, LinageParams, LinageWriteResult};
 pub use line_sequential::{LineReadOutcome, LineSequentialConfig, LineSequentialFileEngine};
 pub use relative::{
@@ -39,7 +49,8 @@ pub use status::{
     InlineClausePresence, IoErrorContext, IoExceptionClass, MutationPrecheckOutcome,
     PostIoDispatch, PrecheckOutcome, PriorReadRecord, SequentialCursorState, StatusCategory,
     StatusClausePresence, StatusDescriptor, VerbHandlerConfig, classify_io_error,
-    classify_storage_error, resolve_post_io_action, status_descriptor, write_status_bytes,
+    classify_storage_error, make_status_code, resolve_post_io_action, status_descriptor,
+    write_status_bytes,
 };
 pub use storage::{
     FileLockRegistry, FilePresence, InMemoryFileSystem, InMemoryStream, LockOutcome, OsFileSystem,
@@ -47,8 +58,13 @@ pub use storage::{
 };
 pub use types::{
     ASCII_CR, ASCII_FF, ASCII_LF, ASCII_NUL, AccessMode, AdvancingPhase, AdvancingSpec,
-    CloseDisposition, FileOptionality, FileOrganization, LineTerminator, LockMode,
+    CloseDisposition, ControlCharValidationPolicy, DeleteFileMissingPolicy, FileOptionality,
+    FileOrganization, LineSequentialIoPolicy, LineSplitPolicy, LineTerminator, LockMode,
     NullEscapePolicy, OpenMode, PageOverflowOutcome, ReadDirection, ReadLockPolicy, RecordByteLen,
-    RecordLayout, ReelMediumKind, RelativeSlotKey, StartRelation, TrailingSpacePolicy,
-    VaryingHeaderFormat,
+    RecordLayout, ReelMediumKind, RelativeSlotKey, SequentialAdvancingMode, StartRelation,
+    TabHandlingPolicy, TrailingSpacePolicy, VaryingHeaderFormat,
+};
+pub use vfile::{
+    MAX_VFILE_BYTES, MAX_VFILE_HEAPS, VFILE_HEAP_OUT_OF_BOUNDS, VFILE_MAX_HEAPS_EXCEEDED, VFILE_OK,
+    VFILE_OUT_OF_DATA_RANGE, VfileOpenResult, VirtualFileRegistry,
 };

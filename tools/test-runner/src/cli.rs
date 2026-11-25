@@ -507,6 +507,57 @@ fn load_single_bundle(path: &Path) -> Result<Vec<TestManifest>> {
     decode_manifest_bundle(&content)
 }
 
+/// Executes an embedded `__cobc-shim` or `__cobcrun-shim` invocation when `args[0]` matches.
+///
+/// # Arguments
+///
+/// * `args` - Command-line arguments excluding `argv[0]`.
+/// * `cwd` - Working directory for relative source/module paths.
+/// * `env_vars` - Ambient `(KEY, VALUE)` environment pairs.
+/// * `stdin` - Standard input stream.
+/// * `stdout` - Standard output stream.
+/// * `stderr` - Standard error stream.
+///
+/// # Returns
+///
+/// `Some(exit_code)` when `args` starts with `"__cobc-shim"` or `"__cobcrun-shim"`, or `None`.
+pub fn try_run_embedded_shim(
+    args: &[String],
+    cwd: &Path,
+    env_vars: &[(String, String)],
+    stdin: &mut dyn std::io::Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Option<u8> {
+    let first = args.first()?.as_str();
+    let rest = args.get(1..).unwrap_or(&[]);
+    match first {
+        "__cobc-shim" => {
+            let code = coblang_scaffold_driver::execute_compiler_driver_with_stdin(
+                DriverFlavor::Cobc,
+                rest,
+                env_vars,
+                cwd,
+                stdin,
+                stdout,
+                stderr,
+            );
+            let _ = stdout.flush();
+            let _ = stderr.flush();
+            Some(code)
+        }
+        "__cobcrun-shim" => {
+            let code = coblang_scaffold_driver::execute_cobcrun_driver(
+                rest, env_vars, cwd, stdout, stderr,
+            );
+            let _ = stdout.flush();
+            let _ = stderr.flush();
+            Some(code)
+        }
+        _ => None,
+    }
+}
+
 /// Executes a [`RunnerCommand`] writing output to `stdout`/`stderr` and returning an exit code.
 ///
 /// # Arguments

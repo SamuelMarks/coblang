@@ -1,8 +1,11 @@
 //! Milestone M9 table operations: scoped `EC-BOUND-*` masks, `SEARCH` / `SEARCH ALL` desugaring,
 //! and in-memory `SORT table` semantic lowering.
 
-use coblang_common::{DataItemId, ScaleFactor, SourceSpan, SymbolId};
-use coblang_diag::{BoundCheckToggle, Diagnostic, DiagnosticCode, InitialBoundsChecks};
+use coblang_common::{ByteLength, DataItemId, ScaleFactor, SourceSpan, SymbolId};
+use coblang_diag::{
+    BoundCheckToggle, Diagnostic, DiagnosticCode, InitialBoundsChecks, RefModZeroLengthPolicy,
+    SubscriptCheckScope,
+};
 use coblang_hir::{
     ExceptionCheckMask, HirBinOp, HirCondition, HirConstValue, HirDataItem, HirDecimalSign,
     HirExpr, HirFlowExitKind, HirLoopKind, HirLoopTest, HirOccursDim, HirPlace, HirRelOp,
@@ -15,8 +18,7 @@ use coblang_syntax::ast::{
 };
 
 use crate::lower_hir::{
-    UnitLowerCtx, lower_condition, lower_expr_with_cat, lower_stmt_slice, resolve_place,
-    simple_place_for_item,
+    UnitLowerCtx, lower_condition, lower_expr_with_cat, resolve_place, simple_place_for_item,
 };
 use crate::m8_flow::{alloc_i64_counter_place, const_int_expr};
 use crate::special_names_hir::ebcdic_collation_ranks;
@@ -41,6 +43,9 @@ pub(crate) fn compute_active_check_mask(
             .union(ExceptionCheckMask::BOUND_SUBSCRIPT)
             .union(ExceptionCheckMask::BOUND_FATAL);
     }
+    if base.subscript_scope == SubscriptCheckScope::MaxStatic {
+        mask = mask.union(ExceptionCheckMask::SUBSCRIPT_MAX_STATIC);
+    }
     if base.odo == BoundCheckToggle::EnabledFatal {
         mask = mask
             .union(ExceptionCheckMask::BOUND_ODO)
@@ -50,6 +55,9 @@ pub(crate) fn compute_active_check_mask(
         mask = mask
             .union(ExceptionCheckMask::BOUND_REF_MOD)
             .union(ExceptionCheckMask::BOUND_FATAL);
+    }
+    if base.ref_mod_zero_length == RefModZeroLengthPolicy::Allowed {
+        mask = mask.union(ExceptionCheckMask::REF_MOD_ZERO_OK);
     }
 
     for rec in directives {
@@ -99,6 +107,7 @@ fn classify_turn_exception_bits(raw_ec: &str) -> ExceptionCheckMask {
         "EC-BOUND-SUBSCRIPT" => ExceptionCheckMask::BOUND_SUBSCRIPT,
         "EC-BOUND-ODO" => ExceptionCheckMask::BOUND_ODO,
         "EC-BOUND-REF-MOD" => ExceptionCheckMask::BOUND_REF_MOD,
+        "REF-MOD-ZERO-LENGTH" => ExceptionCheckMask::REF_MOD_ZERO_OK,
         _ => ExceptionCheckMask::NONE,
     }
 }
@@ -156,6 +165,20 @@ pub(crate) fn lower_search_stmt(
         alloc_i64_counter_place(parts.span, ctx)
     };
 
+    let trace_s = crate::m13_exceptions::unit_may_trace_stmts(ctx);
+    if trace_s {
+        let head_verb = match parts.mode {
+            SearchMode::Serial => "SEARCH",
+            SearchMode::BinaryAll => "SEARCH ALL",
+        };
+        out.push(crate::m13_exceptions::make_trace_stmt_hook(
+            head_verb, parts.span,
+        ));
+        out.push(crate::m13_exceptions::make_trace_auto_guard(
+            false, parts.span,
+        ));
+    }
+
     let count_expr = build_table_count_expr(&own_dim, parts.span, ctx);
     let matched_pl = alloc_i64_counter_place(parts.span, ctx);
     out.push(HirStmt::Move {
@@ -187,9 +210,44 @@ pub(crate) fn lower_search_stmt(
         ),
     }
 
-    if !parts.at_end.is_empty() {
+    if !parts.at_end.is_empty() || trace_s {
         let mut end_stmts = Vec::new();
-        lower_stmt_slice(parts.at_end, &mut end_stmts, ctx);
+        if trace_s {
+            let at_end_span = if let Some(first_end) = parts.at_end.first() {
+                SourceSpan::new(
+                    parts.span.file_id,
+                    parts.span.start,
+                    ByteLength::new(
+                        first_end
+                            .span()
+                            .start
+                            .as_u32()
+                            .saturating_sub(parts.span.start.as_u32()),
+                    ),
+                    parts.span.expansion_id,
+                )
+            } else {
+                SourceSpan::new(
+                    parts.span.file_id,
+                    parts.span.end_saturating(),
+                    ByteLength::ZERO,
+                    parts.span.expansion_id,
+                )
+            };
+            end_stmts.push(crate::m13_exceptions::make_trace_stmt_hook(
+                "AT END",
+                at_end_span,
+            ));
+            end_stmts.push(crate::m13_exceptions::make_trace_auto_guard(
+                true, parts.span,
+            ));
+        }
+        crate::m13_exceptions::lower_stmt_slice_with_trace_cont(parts.at_end, &mut end_stmts, ctx);
+        if trace_s {
+            end_stmts.push(crate::m13_exceptions::make_trace_auto_guard(
+                false, parts.span,
+            ));
+        }
         out.push(HirStmt::If {
             cond: HirCondition::Compare {
                 op: HirRelOp::Eq,
@@ -200,6 +258,11 @@ pub(crate) fn lower_search_stmt(
             else_body: Vec::new(),
             span: parts.span,
         });
+    }
+    if trace_s {
+        out.push(crate::m13_exceptions::make_trace_auto_guard(
+            true, parts.span,
+        ));
     }
 }
 
@@ -223,8 +286,16 @@ fn emit_serial_search_loop(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
+    let trace_s = crate::m13_exceptions::unit_may_trace_stmts(ctx);
     let one = const_int_expr("1", parts.span, ctx);
-    let mut step_stmts = vec![make_incr_stmt(primary_idx, &one, parts.span)];
+    let mut step_stmts = Vec::new();
+    if trace_s && let Some(v_ref) = parts.varying {
+        step_stmts.push(crate::m13_exceptions::make_trace_stmt_hook(
+            "SEARCH VARYING",
+            v_ref.span,
+        ));
+    }
+    step_stmts.push(make_incr_stmt(primary_idx, &one, parts.span));
     if let Some(vp) = varying_pl
         && vp.item != primary_idx.item
     {
@@ -239,17 +310,38 @@ fn emit_serial_search_loop(
             dst: matched_pl.clone(),
             span: parts.span,
         }];
-        lower_stmt_slice(body_ast, &mut hit_body, ctx);
+        if trace_s {
+            hit_body.push(crate::m13_exceptions::make_trace_auto_guard(
+                true, parts.span,
+            ));
+        }
+        crate::m13_exceptions::lower_stmt_slice_with_trace_cont(body_ast, &mut hit_body, ctx);
+        if trace_s {
+            hit_body.push(crate::m13_exceptions::make_trace_auto_guard(
+                false, parts.span,
+            ));
+        }
         hit_body.push(HirStmt::FlowExit {
             kind: HirFlowExitKind::ExitPerformBreak,
             span: parts.span,
         });
-        cascade = vec![HirStmt::If {
+        let arm_if = HirStmt::If {
             cond: cond_hir,
             then_body: hit_body,
             else_body: cascade,
             span: parts.span,
-        }];
+        };
+        cascade = if trace_s {
+            vec![
+                crate::m13_exceptions::make_trace_stmt_hook(
+                    "WHEN",
+                    crate::m13_exceptions::condition_span(cond_ast),
+                ),
+                arm_if,
+            ]
+        } else {
+            vec![arm_if]
+        };
     }
 
     let search_loop = HirStmt::Loop {
@@ -334,13 +426,24 @@ fn emit_binary_search_all(
         span: parts.span,
     });
 
+    let trace_s = crate::m13_exceptions::unit_may_trace_stmts(ctx);
     let full_cond = lower_condition(when_cond_ast, ctx);
     let mut hit_body = vec![HirStmt::Move {
         src: one.clone(),
         dst: matched_pl.clone(),
         span: parts.span,
     }];
-    lower_stmt_slice(when_body_ast, &mut hit_body, ctx);
+    if trace_s {
+        hit_body.push(crate::m13_exceptions::make_trace_auto_guard(
+            true, parts.span,
+        ));
+    }
+    crate::m13_exceptions::lower_stmt_slice_with_trace_cont(when_body_ast, &mut hit_body, ctx);
+    if trace_s {
+        hit_body.push(crate::m13_exceptions::make_trace_auto_guard(
+            false, parts.span,
+        ));
+    }
     hit_body.push(HirStmt::FlowExit {
         kind: HirFlowExitKind::ExitPerformBreak,
         span: parts.span,
@@ -381,6 +484,14 @@ fn emit_binary_search_all(
         else_body: adjust_bounds,
         span: parts.span,
     };
+    let mut probe_body = vec![calc_mid];
+    if trace_s {
+        probe_body.push(crate::m13_exceptions::make_trace_stmt_hook(
+            "WHEN",
+            crate::m13_exceptions::condition_span(when_cond_ast),
+        ));
+    }
+    probe_body.push(check_if);
 
     out.push(HirStmt::Loop {
         kind: HirLoopKind::UserPerform,
@@ -390,7 +501,7 @@ fn emit_binary_search_all(
             lhs: HirExpr::Place(low_pl),
             rhs: HirExpr::Place(high_pl),
         },
-        body: vec![calc_mid, check_if],
+        body: probe_body,
         cycle_step: Vec::new(),
         span: parts.span,
     });
@@ -674,6 +785,16 @@ pub(crate) fn lower_sort_table_stmt(
     else {
         return;
     };
+    if keys.is_empty()
+        && own_dim.keys.is_empty()
+        && ctx.dialect.base_dialect != coblang_common::Dialect::Cobol2023
+    {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(span),
+            String::from("table `SORT` requires `KEY` phrase when table has no `OCCURS KEY`"),
+        ));
+    }
     let stride = own_dim.element_byte_stride.max(1);
     let active_mask =
         compute_active_check_mask(span, ctx.dialect.bounds_checks, ctx.turn_directives);

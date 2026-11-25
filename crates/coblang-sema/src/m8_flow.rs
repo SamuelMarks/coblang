@@ -18,7 +18,7 @@ use coblang_syntax::ast::{
 
 use crate::lower_hir::{
     UnitLowerCtx, apply_polarity, expand_condition_ref, is_condition_symbol_silent,
-    lower_condition, lower_expr_with_cat, lower_stmt_slice, resolve_place,
+    lower_condition, lower_expr_with_cat, resolve_place,
 };
 use crate::symbols::ResolvedSymbol;
 use crate::typecheck::{EditedTargetPolicy, validate_arith_category, validate_set_action};
@@ -111,13 +111,21 @@ pub(crate) fn lower_sentence_list(
     for sent in sentences {
         if stmts_contain_next_sentence(&sent.statements) {
             let mut body = Vec::new();
-            lower_stmt_slice(&sent.statements, &mut body, ctx);
+            crate::m13_exceptions::lower_stmt_slice_with_trace_cont(
+                &sent.statements,
+                &mut body,
+                ctx,
+            );
             out.push(HirStmt::Sentence {
                 body,
                 span: sent.span,
             });
         } else {
-            lower_stmt_slice(&sent.statements, &mut out, ctx);
+            crate::m13_exceptions::lower_stmt_slice_with_trace_cont(
+                &sent.statements,
+                &mut out,
+                ctx,
+            );
         }
     }
     out
@@ -227,6 +235,22 @@ pub(crate) fn emit_perform_control_loop(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
+    let trace_s = crate::m13_exceptions::unit_may_trace_stmts(ctx);
+    let wrap_loop_body = |body: Vec<HirStmt>| -> Vec<HirStmt> {
+        if !trace_s {
+            return body;
+        }
+        let is_out_of_line =
+            body.len() == 1 && matches!(body.first(), Some(HirStmt::PerformRange { .. }));
+        if is_out_of_line {
+            return body;
+        }
+        let mut wrapped = vec![crate::m13_exceptions::make_trace_auto_guard(true, span)];
+        wrapped.extend(body);
+        wrapped.push(crate::m13_exceptions::make_trace_auto_guard(false, span));
+        wrapped
+    };
+
     match control {
         PerformControl::Once => {
             out.extend(core_body);
@@ -239,6 +263,10 @@ pub(crate) fn emit_perform_control_loop(
                 count_ast.span(),
                 ctx.sink,
             );
+            if trace_s {
+                out.push(crate::m13_exceptions::make_trace_stmt_hook("PERFORM", span));
+                out.push(crate::m13_exceptions::make_trace_auto_guard(false, span));
+            }
             let cnt_place = alloc_i64_counter_place(span, ctx);
             out.push(HirStmt::AssignArith {
                 targets: vec![(cnt_place.clone(), HirRounding::Truncate)],
@@ -269,28 +297,79 @@ pub(crate) fn emit_perform_control_loop(
                     lhs: HirExpr::Place(cnt_place),
                     rhs: zero,
                 },
-                body: core_body,
+                body: wrap_loop_body(core_body),
                 cycle_step: vec![dec_step],
                 span,
             });
+            if trace_s {
+                out.push(crate::m13_exceptions::make_trace_auto_guard(true, span));
+            }
         }
         PerformControl::Until {
             test_pos,
             condition,
         } => {
             let test_before = map_test_pos(*test_pos);
+            let cond_span = crate::m13_exceptions::condition_span(condition);
             let until = lower_condition(condition, ctx);
+            if is_const_false_hir_cond(&until, ctx.interner) {
+                ctx.sink.emit(Diagnostic::warning(
+                    DiagnosticCode::W0006GeneralWarning,
+                    coblang_diag::WarningGroup::DialectExtension,
+                    Some(cond_span),
+                    String::from("PERFORM FOREVER since UNTIL is always FALSE"),
+                ));
+            }
+            if trace_s {
+                out.push(crate::m13_exceptions::make_trace_stmt_hook("PERFORM", span));
+                if test_before == HirLoopTest::Before {
+                    out.push(crate::m13_exceptions::make_trace_stmt_hook(
+                        "UNTIL", cond_span,
+                    ));
+                }
+                out.push(crate::m13_exceptions::make_trace_auto_guard(false, span));
+            }
+            let mut body_stmts = wrap_loop_body(core_body);
+            let mut cycle_step = Vec::new();
+            if trace_s {
+                if test_before == HirLoopTest::Before {
+                    cycle_step.push(crate::m13_exceptions::make_trace_stmt_hook(
+                        "UNTIL", cond_span,
+                    ));
+                } else {
+                    body_stmts.push(crate::m13_exceptions::make_trace_stmt_hook(
+                        "UNTIL", cond_span,
+                    ));
+                }
+            }
             out.push(HirStmt::Loop {
                 kind: HirLoopKind::UserPerform,
                 test_before,
                 until,
-                body: core_body,
-                cycle_step: Vec::new(),
+                body: body_stmts,
+                cycle_step,
                 span,
             });
+            if trace_s {
+                out.push(crate::m13_exceptions::make_trace_auto_guard(true, span));
+            }
         }
         PerformControl::Varying { test_pos, clauses } => {
-            emit_perform_varying(*test_pos, clauses, core_body, span, out, ctx);
+            if trace_s {
+                out.push(crate::m13_exceptions::make_trace_stmt_hook("PERFORM", span));
+                out.push(crate::m13_exceptions::make_trace_auto_guard(false, span));
+            }
+            emit_perform_varying(
+                *test_pos,
+                clauses,
+                wrap_loop_body(core_body),
+                span,
+                out,
+                ctx,
+            );
+            if trace_s {
+                out.push(crate::m13_exceptions::make_trace_auto_guard(true, span));
+            }
         }
     }
 }
@@ -521,6 +600,25 @@ enum LoweredEvalSubject {
     Value(HirExpr),
 }
 
+/// Extracts the primary [`SourceSpan`] of the last stacked `WHEN` alternative in `branch`.
+///
+/// # Arguments
+///
+/// * `branch` - AST `WHEN` branch.
+/// * `fallback` - Enclosing `EVALUATE` span used for `WHEN ANY`.
+#[must_use]
+fn evaluate_branch_when_span(branch: &EvaluateWhenBranch, fallback: SourceSpan) -> SourceSpan {
+    branch
+        .alternatives
+        .last()
+        .and_then(|tup| tup.first())
+        .map_or(fallback, |obj| match obj {
+            EvaluateObject::Any => fallback,
+            EvaluateObject::Range { low, .. } => low.span(),
+            EvaluateObject::Condition(c) => crate::m13_exceptions::condition_span(c),
+        })
+}
+
 /// Desugars multi-subject `EVALUATE ... ALSO ... WHEN ... THRU ... WHEN OTHER` into nested [`HirStmt::If`].
 ///
 /// # Arguments
@@ -539,13 +637,27 @@ pub(crate) fn lower_evaluate_stmt(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
+    let trace_s = crate::m13_exceptions::unit_may_trace_stmts(ctx);
+    if trace_s {
+        out.push(crate::m13_exceptions::make_trace_stmt_hook(
+            "EVALUATE", span,
+        ));
+        out.push(crate::m13_exceptions::make_trace_auto_guard(false, span));
+    }
+
     let mut lowered_subjects = Vec::with_capacity(subjects.len());
     for subj in subjects {
         lowered_subjects.push(prepare_evaluate_subject(subj, span, out, ctx));
     }
 
     let mut fallback = Vec::new();
-    lower_stmt_slice(when_other, &mut fallback, ctx);
+    if trace_s && !when_other.is_empty() {
+        fallback.push(crate::m13_exceptions::make_trace_auto_guard(true, span));
+    }
+    crate::m13_exceptions::lower_stmt_slice_with_trace_cont(when_other, &mut fallback, ctx);
+    if trace_s && !when_other.is_empty() {
+        fallback.push(crate::m13_exceptions::make_trace_auto_guard(false, span));
+    }
 
     for branch in branches.iter().rev() {
         let mut branch_cond: Option<HirCondition> = None;
@@ -557,17 +669,35 @@ pub(crate) fn lower_evaluate_stmt(
             });
         }
         let mut then_body = Vec::new();
-        lower_stmt_slice(&branch.body, &mut then_body, ctx);
+        if trace_s {
+            then_body.push(crate::m13_exceptions::make_trace_auto_guard(true, span));
+        }
+        crate::m13_exceptions::lower_stmt_slice_with_trace_cont(&branch.body, &mut then_body, ctx);
+        if trace_s {
+            then_body.push(crate::m13_exceptions::make_trace_auto_guard(false, span));
+        }
         let cond = branch_cond.unwrap_or(HirCondition::BoolConst(HirTruthValue::False));
-        fallback = vec![HirStmt::If {
+        let if_stmt = HirStmt::If {
             cond,
             then_body,
             else_body: fallback,
             span,
-        }];
+        };
+        fallback = if trace_s {
+            let w_span = evaluate_branch_when_span(branch, span);
+            vec![
+                crate::m13_exceptions::make_trace_stmt_hook("WHEN", w_span),
+                if_stmt,
+            ]
+        } else {
+            vec![if_stmt]
+        };
     }
 
     out.extend(fallback);
+    if trace_s {
+        out.push(crate::m13_exceptions::make_trace_auto_guard(true, span));
+    }
 }
 
 /// Evaluates and snapshots a single `EVALUATE` selection subject.
@@ -928,26 +1058,83 @@ fn lower_set_to_value_action(
         crate::m11_pointers::lower_set_pointer_to_value(targets, val_hir, span, out, ctx);
         return;
     }
+    emit_scalar_set_targets(targets, &val_hir, val_cat, span, out, ctx);
+}
+
+/// Validates and lowers scalar/index `SET <target>... TO <val>` assignments.
+///
+/// # Arguments
+///
+/// * `targets` - Target AST data references.
+/// * `val_hir` - Lowered RHS expression.
+/// * `val_cat` - Data category of `val_hir`.
+/// * `span` - Statement span.
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Unit lowering context.
+fn emit_scalar_set_targets(
+    targets: &[DataRef],
+    val_hir: &HirExpr,
+    val_cat: DataCategory,
+    span: SourceSpan,
+    out: &mut Vec<HirStmt>,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
     let bad_fig_rhs = matches!(
-        &val_hir,
+        val_hir,
         HirExpr::Const {
             value: HirConstValue::Figurative(fig),
             ..
         } if *fig != HirFigurative::Zero
     );
+    let non_int_const_rhs = matches!(
+        val_hir,
+        HirExpr::Const {
+            value: HirConstValue::Bytes(_)
+                | HirConstValue::NationalBytes(_)
+                | HirConstValue::Utf8Bytes(_),
+            ..
+        }
+    ) || matches!(
+        val_hir,
+        HirExpr::Const {
+            value: HirConstValue::Decimal { scale, .. },
+            ..
+        } if scale.get() != 0
+    );
     for target in targets {
         if let Some(dst_pl) = resolve_place(target, ctx) {
             let dst_cat = dst_pl.effective_ty.category();
+            let bad_idx_rhs = dst_cat == DataCategory::Index
+                && (non_int_const_rhs
+                    || !matches!(
+                        val_cat,
+                        DataCategory::Index | DataCategory::Numeric | DataCategory::Alphanumeric
+                    ));
             let valid_dst = matches!(
                 dst_cat,
                 DataCategory::Index | DataCategory::Numeric | DataCategory::BooleanBit
             ) || (dst_cat == DataCategory::Alphanumeric
                 && val_cat == DataCategory::Index);
-            if bad_fig_rhs || !valid_dst {
+            if bad_fig_rhs || !valid_dst || bad_idx_rhs {
                 ctx.sink.emit(Diagnostic::error(
                     DiagnosticCode::E0008TypeMismatch,
                     Some(span),
                     String::from("invalid `SET` statement operand/target category"),
+                ));
+            } else if dst_cat == DataCategory::Index
+                && let Some(&max_occ) = ctx.layout.indexed_by_max.get(&dst_pl.item)
+                && let Some(const_int) = extract_set_index_const_int(val_hir, ctx.interner)
+                && (const_int < 1 || const_int > i128::from(max_occ))
+            {
+                let idx_lbl = ctx
+                    .interner
+                    .resolve_original(target.name.base)
+                    .unwrap_or("index");
+                ctx.sink.emit(Diagnostic::warning(
+                    DiagnosticCode::W0004Truncate,
+                    coblang_diag::WarningGroup::Obsolete,
+                    Some(span),
+                    format!("SET {idx_lbl} TO {const_int} is out of bounds"),
                 ));
             }
             out.push(HirStmt::AssignArith {
@@ -958,6 +1145,35 @@ fn lower_set_to_value_action(
                 span,
             });
         }
+    }
+}
+
+/// Extracts a compile-time integer constant from `expr` for static `SET <index> TO <const>` range checks.
+///
+/// # Arguments
+///
+/// * `expr` - Lowered [`HirExpr`] right-hand side.
+/// * `interner` - [`coblang_diag::SymbolInterner`] resolving digit strings.
+#[must_use]
+fn extract_set_index_const_int(
+    expr: &HirExpr,
+    interner: &coblang_diag::SymbolInterner,
+) -> Option<i128> {
+    let HirExpr::Const { value, .. } = expr else {
+        return None;
+    };
+    match value {
+        HirConstValue::Figurative(HirFigurative::Zero) => Some(0),
+        HirConstValue::Decimal { text, scale, sign } if scale.get() == 0 => {
+            let raw = interner.resolve_original(*text).ok()?;
+            let parsed = raw.parse::<i128>().ok()?;
+            Some(if *sign == HirDecimalSign::Negative && parsed > 0 {
+                -parsed
+            } else {
+                parsed
+            })
+        }
+        _ => None,
     }
 }
 
@@ -1244,6 +1460,132 @@ pub(crate) fn build_parent_place_with_subscripts(
     }
 }
 
+/// Evaluates whether `cond` is a compile-time constant `FALSE` expression (for `-Wadditional` `PERFORM FOREVER`).
+///
+/// # Arguments
+///
+/// * `cond` - Lowered [`HirCondition`].
+/// * `interner` - Shared [`coblang_diag::SymbolInterner`].
+#[must_use]
+fn is_const_false_hir_cond(cond: &HirCondition, interner: &coblang_diag::SymbolInterner) -> bool {
+    match cond {
+        HirCondition::BoolConst(HirTruthValue::False) => true,
+        HirCondition::BoolConst(HirTruthValue::True) => false,
+        HirCondition::Not(inner) => is_const_true_hir_cond(inner, interner),
+        HirCondition::And(lhs, rhs) => {
+            is_const_false_hir_cond(lhs, interner) || is_const_false_hir_cond(rhs, interner)
+        }
+        HirCondition::Or(lhs, rhs) => {
+            is_const_false_hir_cond(lhs, interner) && is_const_false_hir_cond(rhs, interner)
+        }
+        HirCondition::Compare { op, lhs, rhs } => {
+            eval_const_dec_cmp(*op, lhs, rhs, interner) == Some(false)
+        }
+        _ => false,
+    }
+}
+
+/// Evaluates whether `cond` is a compile-time constant `TRUE` expression.
+///
+/// # Arguments
+///
+/// * `cond` - Lowered [`HirCondition`].
+/// * `interner` - Shared [`coblang_diag::SymbolInterner`].
+#[must_use]
+fn is_const_true_hir_cond(cond: &HirCondition, interner: &coblang_diag::SymbolInterner) -> bool {
+    match cond {
+        HirCondition::BoolConst(HirTruthValue::True) => true,
+        HirCondition::BoolConst(HirTruthValue::False) => false,
+        HirCondition::Not(inner) => is_const_false_hir_cond(inner, interner),
+        HirCondition::And(lhs, rhs) => {
+            is_const_true_hir_cond(lhs, interner) && is_const_true_hir_cond(rhs, interner)
+        }
+        HirCondition::Or(lhs, rhs) => {
+            is_const_true_hir_cond(lhs, interner) || is_const_true_hir_cond(rhs, interner)
+        }
+        HirCondition::Compare { op, lhs, rhs } => {
+            eval_const_dec_cmp(*op, lhs, rhs, interner) == Some(true)
+        }
+        _ => false,
+    }
+}
+
+/// Evaluates a relational comparison between two decimal literal constants if both are compile-time constants.
+///
+/// # Arguments
+///
+/// * `op` - Relational operator.
+/// * `lhs` - Left [`HirExpr`].
+/// * `rhs` - Right [`HirExpr`].
+/// * `interner` - Shared [`coblang_diag::SymbolInterner`].
+#[must_use]
+fn eval_const_dec_cmp(
+    op: HirRelOp,
+    lhs: &HirExpr,
+    rhs: &HirExpr,
+    interner: &coblang_diag::SymbolInterner,
+) -> Option<bool> {
+    let lv = parse_const_dec_expr(lhs, interner)?;
+    let rv = parse_const_dec_expr(rhs, interner)?;
+    Some(match op {
+        HirRelOp::Eq => lv == rv,
+        HirRelOp::Ne => lv != rv,
+        HirRelOp::Lt => lv < rv,
+        HirRelOp::Le => lv <= rv,
+        HirRelOp::Gt => lv > rv,
+        HirRelOp::Ge => lv >= rv,
+    })
+}
+
+/// Parses a compile-time integer/decimal [`HirExpr::Const`] into a scaled `(i128, u8)` value normalized to scale 18.
+///
+/// # Arguments
+///
+/// * `expr` - Candidate [`HirExpr`].
+/// * `interner` - Shared [`coblang_diag::SymbolInterner`].
+#[must_use]
+fn parse_const_dec_expr(expr: &HirExpr, interner: &coblang_diag::SymbolInterner) -> Option<i128> {
+    let HirExpr::Const {
+        value: HirConstValue::Decimal { text, scale, sign },
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    let raw = interner.resolve_original(*text).ok()?.trim();
+    let is_neg = *sign == HirDecimalSign::Negative || raw.starts_with('-');
+    let digits_only: String = raw
+        .trim_start_matches(['+', '-'])
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
+    let mag: i128 = digits_only.parse().ok()?;
+    let sc = u32::try_from(scale.get().max(0)).ok()?;
+    if sc > 18 {
+        return None;
+    }
+    let factor = 10_i128.checked_pow(18 - sc)?;
+    let scaled = mag.checked_mul(factor)?;
+    Some(if is_neg { -scaled } else { scaled })
+}
+
+/// Extracts the enclosing `SECTION` [`coblang_common::SymbolId`] from `ctx.active_proc_label` when present.
+///
+/// # Arguments
+///
+/// * `ctx` - Unit lowering context.
+#[must_use]
+fn current_section_symbol(ctx: &mut UnitLowerCtx<'_>) -> Option<coblang_common::SymbolId> {
+    if ctx.active_proc_label.is_empty() {
+        return None;
+    }
+    let sec_name = ctx
+        .active_proc_label
+        .rsplit_once(" OF ")
+        .map_or(ctx.active_proc_label.as_str(), |(_, sec)| sec);
+    ctx.interner.intern(sec_name).ok()
+}
+
 /// Resolves an out-of-line `PERFORM` `(start_proc, end_proc)` pair, expanding `SECTION` targets to `section_end`.
 ///
 /// # Arguments
@@ -1257,10 +1599,13 @@ pub(crate) fn resolve_perform_proc_bounds(
     thru: Option<&QualifiedName>,
     ctx: &mut UnitLowerCtx<'_>,
 ) -> Option<(ProcedureId, ProcedureId)> {
-    let start_p = ctx.symtab.resolve_procedure(
+    let cur_sec = current_section_symbol(ctx);
+    let start_p = ctx.symtab.resolve_procedure_in_section(
         ctx.scope,
         start.base,
         start.qualifiers.first().copied(),
+        cur_sec,
+        false,
         start.span,
         ctx.interner,
         ctx.sink,
@@ -1275,10 +1620,12 @@ pub(crate) fn resolve_perform_proc_bounds(
         ctx,
     );
     let raw_end = if let Some(t) = thru {
-        let ep = ctx.symtab.resolve_procedure(
+        let ep = ctx.symtab.resolve_procedure_in_section(
             ctx.scope,
             t.base,
             t.qualifiers.first().copied(),
+            cur_sec,
+            false,
             t.span,
             ctx.interner,
             ctx.sink,
@@ -1318,20 +1665,25 @@ pub(crate) fn lower_alter_stmt(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
+    let cur_sec = current_section_symbol(ctx);
     let mut resolved = Vec::with_capacity(pairs.len());
     for (p1, p2) in pairs {
-        let r1 = ctx.symtab.resolve_procedure(
+        let r1 = ctx.symtab.resolve_procedure_in_section(
             ctx.scope,
             p1.base,
             p1.qualifiers.first().copied(),
+            cur_sec,
+            false,
             p1.span,
             ctx.interner,
             ctx.sink,
         );
-        let r2 = ctx.symtab.resolve_procedure(
+        let r2 = ctx.symtab.resolve_procedure_in_section(
             ctx.scope,
             p2.base,
             p2.qualifiers.first().copied(),
+            cur_sec,
+            false,
             p2.span,
             ctx.interner,
             ctx.sink,

@@ -4,13 +4,14 @@ use core::cmp::Ordering;
 
 use coblang_common::{DigitCount, Result, ScaleFactor};
 use coblang_decimal::{
-    BinaryByteOrder, BinaryLayout, BinarySignMode, BinaryTruncMode, BlankZeroMode, Decimal64Bid,
-    Decimal128Bid, DecimalSign, FixedDecimal, FloatBinary128, HighOrderPolicy, OverpunchDialect,
-    PackedKind, PackedLayout, PackedSignPolicy, RoundingMode, SignPlacement, SignedInt256,
-    SignednessPolicy, SizeErrorStatus, Uint256, ZonedLayout, decode_binary, decode_comp1_ne,
-    decode_comp2_ne, decode_packed, decode_zoned, encode_binary, encode_comp1_ne, encode_comp2_ne,
-    encode_packed, encode_zoned, is_valid_packed_bcd, is_valid_zoned_numeric, pack_dpd_declet,
-    round_quotient_with_remainder, unpack_dpd_declet,
+    ArithmeticDialectMode, BinaryByteOrder, BinaryLayout, BinarySignMode, BinaryTruncMode,
+    BlankZeroMode, Decimal64Bid, Decimal128Bid, DecimalSign, FixedDecimal, FloatBinary128,
+    HighOrderPolicy, OverpunchDialect, PackedKind, PackedLayout, PackedSignPolicy, RoundingMode,
+    SignPlacement, SignedInt256, SignednessPolicy, SizeErrorStatus, Uint256, ZonedLayout,
+    decode_binary, decode_comp1_ne, decode_comp2_ne, decode_packed, decode_zoned, encode_binary,
+    encode_comp1_ne, encode_comp2_ne, encode_packed, encode_zoned, format_f32_general,
+    format_f64_general, format_f64_ibm_hfp, is_valid_packed_bcd, is_valid_zoned_numeric,
+    pack_dpd_declet, round_quotient_with_remainder, unpack_dpd_declet,
 };
 
 /// Verifies `DecimalSign` helpers, `Uint256` limb arithmetic, borrow/carry chains, division, and decimal formatting.
@@ -594,14 +595,26 @@ fn fixed_decimal_div_pow_f64_and_cmp(
         1,
     )?;
     let (half_max, _) = Uint256::MAX.checked_div_rem(Uint256::from_u64(2))?;
-    let half_s1 =
-        FixedDecimal::try_new(SignedInt256::from_parts(half_max, DecimalSign::Positive), 1)?;
+    let half_s2 =
+        FixedDecimal::try_new(SignedInt256::from_parts(half_max, DecimalSign::Positive), 2)?;
     assert_eq!(
         huge_s1
-            .checked_div_rem_cobol(&half_s1, spec38, RoundingMode::AwayFromZero)?
+            .checked_div_rem_cobol(&half_s2, spec38, RoundingMode::AwayFromZero)?
             .2,
         SizeErrorStatus::Overflowed
     );
+    let (rq, rrem, rst) = FixedDecimal::parse_str("3.14159")?.checked_div_rem_cobol(
+        &FixedDecimal::parse_str("10.0")?,
+        (
+            DigitCount::try_new(4)?,
+            ScaleFactor::try_new(3)?,
+            SignednessPolicy::Unsigned,
+        ),
+        RoundingMode::NearestAwayFromZero,
+    )?;
+    assert_eq!(rst, SizeErrorStatus::Exact);
+    assert_eq!(rq, FixedDecimal::parse_str("0.314")?);
+    assert_eq!(rrem, FixedDecimal::parse_str("0.00159")?);
 
     fixed_decimal_pow_f64_and_cmp(max_d)
 }
@@ -1535,5 +1548,549 @@ fn m17_ebcdic_bijective_collation_ordinals_and_figuratives_coverage() -> Result<
         compare_national_utf16be(&[0x00, 0x41], &[0x00, 0x42])?,
         Ordering::Less
     );
+    Ok(())
+}
+
+/// Verifies `ArithmeticDialectMode::division_intermediate_scale`, `SignedInt256::to_i128_saturating`,
+/// and `FixedDecimal` 256-bit rescaling multiplication and `DIVIDE ... REMAINDER` edge cases.
+#[test]
+fn m10e_osvs_dialect_saturating_i128_and_fixed_decimal_edges() -> Result<()> {
+    assert_eq!(
+        ArithmeticDialectMode::Default.division_intermediate_scale(2, 4, false),
+        38
+    );
+    assert_eq!(
+        ArithmeticDialectMode::Osvs.division_intermediate_scale(6, 2, false),
+        6
+    );
+    assert_eq!(
+        ArithmeticDialectMode::Osvs.division_intermediate_scale(1, 3, true),
+        4
+    );
+    assert_eq!(
+        ArithmeticDialectMode::Osvs.division_intermediate_scale(-5, -2, false),
+        0
+    );
+    assert_eq!(
+        ArithmeticDialectMode::Osvs.division_intermediate_scale(45, 10, true),
+        38
+    );
+
+    assert_eq!(SignedInt256::from_i128(-42).to_i128_saturating(), -42);
+    let big_pos = SignedInt256::from_parts(Uint256::MAX, DecimalSign::Positive);
+    let big_neg = SignedInt256::from_parts(Uint256::MAX, DecimalSign::Negative);
+    assert_eq!(big_pos.to_i128_saturating(), i128::MAX);
+    assert_eq!(big_neg.to_i128_saturating(), i128::MIN);
+
+    let hi_lhs = FixedDecimal::try_new(
+        SignedInt256::from_parts(Uint256::pow10(50)?, DecimalSign::Positive),
+        15,
+    )?;
+    let hi_rhs = FixedDecimal::try_new(
+        SignedInt256::from_parts(Uint256::pow10(30)?, DecimalSign::Positive),
+        5,
+    )?;
+    let (p1, st1) = hi_lhs.checked_mul(&hi_rhs)?;
+    assert_eq!(st1, SizeErrorStatus::Exact);
+    assert!(!p1.is_zero());
+    let (p2, st2) = hi_rhs.checked_mul(&hi_lhs)?;
+    assert_eq!(st2, SizeErrorStatus::Exact);
+    assert_eq!(p1, p2);
+
+    let neg_scale = FixedDecimal::try_new(
+        SignedInt256::from_parts(Uint256::pow10(45)?, DecimalSign::Positive),
+        -1,
+    )?;
+    let pos_scale = FixedDecimal::try_new(
+        SignedInt256::from_parts(Uint256::pow10(35)?, DecimalSign::Positive),
+        5,
+    )?;
+    let (_, st3) = neg_scale.checked_mul(&pos_scale)?;
+    assert_eq!(st3, SizeErrorStatus::Exact);
+    let (_, st4) = pos_scale.checked_mul(&neg_scale)?;
+    assert_eq!(st4, SizeErrorStatus::Exact);
+
+    let (q_tr, r_tr, st_tr) = FixedDecimal::parse_str("7.9")?.checked_div_rem_cobol(
+        &FixedDecimal::from_i64(2),
+        (
+            DigitCount::try_new(2)?,
+            ScaleFactor::ZERO,
+            SignednessPolicy::Signed,
+        ),
+        RoundingMode::Truncation,
+    )?;
+    assert_eq!(st_tr, SizeErrorStatus::Exact);
+    assert_eq!(q_tr, FixedDecimal::from_i64(3));
+    assert_eq!(r_tr, FixedDecimal::parse_str("1.9")?);
+
+    let max_n75 = FixedDecimal::try_new(big_pos, -75)?;
+    let (half_u256, _) = Uint256::MAX.checked_div_rem(Uint256::from_u64(2))?;
+    let div_half = FixedDecimal::try_new(
+        SignedInt256::from_parts(half_u256, DecimalSign::Positive),
+        0,
+    )?;
+    let (_, _, st_prod_ovf) = max_n75.checked_div_rem_cobol(
+        &div_half,
+        (
+            DigitCount::try_new(38)?,
+            ScaleFactor::try_new(-38)?,
+            SignednessPolicy::Signed,
+        ),
+        RoundingMode::Truncation,
+    )?;
+    assert_eq!(st_prod_ovf, SizeErrorStatus::Overflowed);
+    Ok(())
+}
+
+/// Verifies `FloatBinary128` parsing, rounding, subnormals, arithmetic, comparisons, and `%G` formatting.
+#[test]
+fn m10e_float_binary128_arithmetic_and_formatting_coverage() -> Result<()> {
+    assert!(FloatBinary128::parse_str("").is_err());
+    assert!(FloatBinary128::parse_str("1.2E+abc").is_err());
+    assert!(FloatBinary128::parse_str("1.2.3").is_err());
+    assert!(FloatBinary128::parse_str("+.").is_err());
+    assert!(FloatBinary128::parse_str("1E5000").is_err());
+    assert!(FloatBinary128::parse_str("9.9E4933").is_err());
+
+    let z_pos = FloatBinary128::parse_str("+0.00")?;
+    let z_neg = FloatBinary128::parse_str("-0,00")?;
+    let z_tiny = FloatBinary128::parse_str("-1E-5100")?;
+    assert!(z_pos.is_finite());
+    assert_eq!(z_pos.format_general(37, 2, b'.')?, b"0");
+    assert_eq!(z_neg.format_general(37, 2, b'.')?, b"-0");
+    assert_eq!(z_tiny.format_general(37, 2, b'.')?, b"-0");
+
+    let inf_b = FloatBinary128::from_ne_bytes((0x7FFF_u128 << 112).to_ne_bytes());
+    assert!(!inf_b.is_finite());
+    assert!(inf_b.format_general(37, 2, b'.').is_err());
+    assert!(inf_b.to_fixed_decimal(0, RoundingMode::Truncation).is_err());
+
+    let sub_deep = FloatBinary128::parse_str("1E-4965")?;
+    assert_eq!(sub_deep.to_f64()?, 0.0);
+    let sub_mid = FloatBinary128::parse_str("1.23456789012345E-4940")?;
+    assert!(sub_mid.is_finite());
+    let sub_edge_bits = (1_u128 << 112) - 1;
+    let sub_edge = FloatBinary128::from_ne_bytes(sub_edge_bits.to_ne_bytes());
+    let min_sub = FloatBinary128::from_ne_bytes(1_u128.to_ne_bytes());
+    let (promoted, st_prom) = sub_edge.checked_add(min_sub);
+    assert_eq!(st_prom, SizeErrorStatus::Exact);
+    assert!(promoted.is_finite());
+    let (_, st_uflow) = min_sub.checked_div(FloatBinary128::parse_str("1E40")?);
+    assert_eq!(st_uflow, SizeErrorStatus::Exact);
+
+    let max_b128 =
+        FloatBinary128::from_ne_bytes(((0x7FFE_u128 << 112) | ((1_u128 << 112) - 1)).to_ne_bytes());
+    assert_eq!(
+        max_b128.checked_add(max_b128).1,
+        SizeErrorStatus::Overflowed
+    );
+    let near_carry = FloatBinary128::parse_str("9999999999999999999999999999999999999")?;
+    assert_eq!(near_carry.format_general(5, 2, b'.')?, b"1E+37");
+    let large_exp = FloatBinary128::parse_str("1E50")?;
+    assert_eq!(large_exp.format_general(10, 1, b',')?, b"1E+50");
+
+    assert_eq!(
+        z_pos.to_fixed_decimal(2, RoundingMode::Truncation)?.0,
+        FixedDecimal::try_new(SignedInt256::ZERO, 2)?
+    );
+    let neg_v = FloatBinary128::from_fixed_decimal(&FixedDecimal::parse_str("-12.75")?)?;
+    assert_eq!(
+        neg_v.to_fixed_decimal(2, RoundingMode::NearestEven)?.0,
+        FixedDecimal::parse_str("-12.75")?
+    );
+    let pos_v = FloatBinary128::parse_str("250")?;
+    assert_eq!(
+        pos_v.to_fixed_decimal(2, RoundingMode::NearestEven)?.0,
+        FixedDecimal::parse_str("250.00")?
+    );
+    let huge_b = FloatBinary128::parse_str("1E400")?;
+    assert_eq!(
+        huge_b.to_fixed_decimal(0, RoundingMode::Truncation)?.1,
+        SizeErrorStatus::Overflowed
+    );
+    let e90 = FloatBinary128::parse_str("1E90")?;
+    assert_eq!(
+        e90.to_fixed_decimal(0, RoundingMode::Truncation)?.1,
+        SizeErrorStatus::Overflowed
+    );
+    let e60 = FloatBinary128::parse_str("1.234567890123456789012345678901234567E75")?;
+    assert_eq!(
+        e60.to_fixed_decimal(10, RoundingMode::Truncation)?.1,
+        SizeErrorStatus::Overflowed
+    );
+    let tiny_b = FloatBinary128::parse_str("1E-100")?;
+    assert_eq!(
+        tiny_b.to_fixed_decimal(0, RoundingMode::Prohibited)?.1,
+        SizeErrorStatus::Overflowed
+    );
+
+    m10e_float_binary128_ops_and_cmp(inf_b, z_pos, z_neg)?;
+    Ok(())
+}
+
+/// Exercises `FloatBinary128` binary operators (`+`, `-`, `*`, `/`) and `cmp_numeric` branches.
+fn m10e_float_binary128_ops_and_cmp(
+    inf_b: FloatBinary128,
+    z_pos: FloatBinary128,
+    z_neg: FloatBinary128,
+) -> Result<()> {
+    let a = FloatBinary128::parse_str("10.5")?;
+    let b = FloatBinary128::parse_str("2.5")?;
+    let tiny = FloatBinary128::parse_str("1E-50")?;
+
+    assert_eq!(inf_b.checked_add(a).1, SizeErrorStatus::Overflowed);
+    assert_eq!(z_pos.checked_add(a).0, a);
+    assert_eq!(a.checked_add(z_pos).0, a);
+    assert_eq!(b.checked_add(a).0, a.checked_add(b).0);
+    assert_eq!(a.checked_add(tiny).0, a);
+    assert_eq!(a.checked_sub(a).0, FloatBinary128::ZERO);
+    let (diff_sticky, _) = a.checked_sub(tiny);
+    assert!(diff_sticky.is_finite());
+
+    assert_eq!(inf_b.checked_mul(a).1, SizeErrorStatus::Overflowed);
+    assert_eq!(z_neg.checked_mul(a).1, SizeErrorStatus::Exact);
+    assert_eq!(a.checked_mul(z_pos).1, SizeErrorStatus::Exact);
+    let all_ones =
+        FloatBinary128::from_ne_bytes(((0x3FFF_u128 << 112) | ((1_u128 << 112) - 1)).to_ne_bytes());
+    let _ = all_ones.checked_mul(all_ones);
+
+    assert_eq!(inf_b.checked_div(a).1, SizeErrorStatus::Overflowed);
+    assert_eq!(a.checked_div(z_pos).1, SizeErrorStatus::DivisionByZero);
+    assert_eq!(z_neg.checked_div(a).1, SizeErrorStatus::Exact);
+    assert_eq!(z_pos.checked_div(a).1, SizeErrorStatus::Exact);
+    let _ = FloatBinary128::parse_str("1")?.checked_div(FloatBinary128::parse_str("3")?);
+
+    let neg_a = a.negated();
+    let neg_b = b.negated();
+    assert_eq!(inf_b.cmp_numeric(a), Ordering::Equal);
+    assert_eq!(z_pos.cmp_numeric(z_neg), Ordering::Equal);
+    assert_eq!(z_pos.cmp_numeric(a), Ordering::Less);
+    assert_eq!(z_pos.cmp_numeric(neg_a), Ordering::Greater);
+    assert_eq!(a.cmp_numeric(z_pos), Ordering::Greater);
+    assert_eq!(neg_a.cmp_numeric(z_pos), Ordering::Less);
+    assert_eq!(neg_a.cmp_numeric(a), Ordering::Less);
+    assert_eq!(a.cmp_numeric(neg_a), Ordering::Greater);
+    assert_eq!(a.cmp_numeric(b), Ordering::Greater);
+    assert_eq!(neg_a.cmp_numeric(neg_b), Ordering::Less);
+    Ok(())
+}
+
+/// Verifies `Decimal64Bid`, `Decimal128Bid`, and `format_f32_general`/`format_f64_general`/`format_f64_ibm_hfp`.
+#[test]
+fn m10e_decimal_bid_and_general_hfp_formatters_coverage() -> Result<()> {
+    let nan64 = Decimal64Bid::from_ne_bytes((0x1F_u64 << 59).to_ne_bytes());
+    let nan128 = Decimal128Bid::from_ne_bytes((0x1F_u128 << 123).to_ne_bytes());
+    assert!(nan64.unpack_parts().is_err());
+    assert!(nan128.unpack_parts().is_err());
+    assert!(nan64.format_general(1, b'.').is_err());
+    assert!(nan128.format_general(1, b'.').is_err());
+    assert!(Decimal128Bid::from_decimal64(nan64).is_err());
+    assert!(nan128.to_decimal64(RoundingMode::NearestEven).is_err());
+
+    let noncanon64 = Decimal64Bid::from_ne_bytes(
+        ((0b11_u64 << 61) | (398_u64 << 51) | ((1_u64 << 51) - 1)).to_ne_bytes(),
+    );
+    assert_eq!(noncanon64.unpack_parts()?.2, 0);
+    let noncanon128 = Decimal128Bid::from_ne_bytes(
+        ((0b11_u128 << 125) | (6176_u128 << 111) | ((1_u128 << 111) - 1)).to_ne_bytes(),
+    );
+    assert_eq!(noncanon128.unpack_parts()?.2, 0);
+
+    let (z128, _) = Decimal128Bid::parse_str("-0.0", RoundingMode::NearestEven)?;
+    assert_eq!(z128.format_general(1, b'.')?, b"0");
+    let (z64, _) = Decimal64Bid::parse_str("0", RoundingMode::NearestEven)?;
+    assert_eq!(z64.format_general(1, b'.')?, b"0");
+
+    let (long128, st_l) = Decimal128Bid::parse_str(
+        "-1000000000000000000000000000000000001",
+        RoundingMode::Prohibited,
+    )?;
+    assert_eq!(st_l, SizeErrorStatus::Overflowed);
+    let _ = long128.format_general(2, b',')?;
+    let (_, st_d64_p) = Decimal64Bid::parse_str("12345678901234567", RoundingMode::Prohibited)?;
+    assert_eq!(st_d64_p, SizeErrorStatus::Overflowed);
+
+    let _ = Decimal128Bid::pack_parts(false, 0, Uint256::MAX, RoundingMode::AwayFromZero);
+    let _ = Decimal128Bid::pack_parts(true, 0, Uint256::pow10(35)?, RoundingMode::Truncation);
+    let all9_35 = Uint256::pow10(35)?
+        .checked_sub(Uint256::ONE)
+        .unwrap_or(Uint256::ONE);
+    let _ = Decimal128Bid::pack_parts(false, 0, all9_35, RoundingMode::AwayFromZero);
+    assert_eq!(
+        Decimal128Bid::pack_parts(true, -7000, Uint256::ONE, RoundingMode::NearestEven).1,
+        SizeErrorStatus::Exact
+    );
+    assert_eq!(
+        Decimal128Bid::pack_parts(false, 7000, Uint256::ONE, RoundingMode::NearestEven).1,
+        SizeErrorStatus::Overflowed
+    );
+
+    let _ = Decimal64Bid::pack_parts(false, 0, Uint256::MAX, RoundingMode::AwayFromZero);
+    let _ = Decimal64Bid::pack_parts(true, 0, Uint256::pow10(18)?, RoundingMode::Truncation);
+    let all9_17 = Uint256::pow10(17)?
+        .checked_sub(Uint256::ONE)
+        .unwrap_or(Uint256::ONE);
+    let _ = Decimal64Bid::pack_parts(false, 0, all9_17, RoundingMode::AwayFromZero);
+    let big54 = Decimal64Bid::pack_parts(
+        true,
+        0,
+        Uint256::from_u64(9_500_000_000_000_001),
+        RoundingMode::NearestEven,
+    )
+    .0;
+    let w128 = Decimal128Bid::from_decimal64(big54)?;
+    assert_eq!(w128.to_decimal64(RoundingMode::NearestEven)?.0, big54);
+    assert_eq!(
+        Decimal64Bid::pack_parts(true, -500, Uint256::ONE, RoundingMode::NearestEven).1,
+        SizeErrorStatus::Exact
+    );
+    assert_eq!(
+        Decimal64Bid::pack_parts(false, 500, Uint256::ONE, RoundingMode::NearestEven).1,
+        SizeErrorStatus::Overflowed
+    );
+
+    m10e_decimal128_arith_and_formatters(nan128, z128)?;
+    Ok(())
+}
+
+/// Exercises `Decimal128Bid` arithmetic, comparisons, quantum formatting, and IEEE/IBM float formatters.
+fn m10e_decimal128_arith_and_formatters(nan128: Decimal128Bid, z128: Decimal128Bid) -> Result<()> {
+    let mode = RoundingMode::NearestEven;
+    let (a, _) = Decimal128Bid::parse_str("125.50", mode)?;
+    let (b, _) = Decimal128Bid::parse_str("-25.5", mode)?;
+    let (huge, _) = Decimal128Bid::parse_str("1E100", mode)?;
+    let (tiny, _) = Decimal128Bid::parse_str("1E-100", mode)?;
+    let (mid, _) = Decimal128Bid::parse_str("1E40", mode)?;
+    let (one, _) = Decimal128Bid::parse_str("3", mode)?;
+
+    assert_eq!(nan128.checked_add(a, mode).1, SizeErrorStatus::Overflowed);
+    assert_eq!(z128.checked_add(a, mode).0, a);
+    assert_eq!(a.checked_add(z128, mode).0, a);
+    let _ = b.checked_add(a, mode);
+    let _ = a.checked_add(b, mode);
+    let _ = a.checked_sub(a, mode);
+    let _ = huge.checked_add(tiny, mode);
+    let _ = mid.checked_add(one, mode);
+
+    assert_eq!(nan128.checked_mul(a, mode).1, SizeErrorStatus::Overflowed);
+    let _ = a.checked_mul(b, mode);
+    assert_eq!(nan128.checked_div(a, mode).1, SizeErrorStatus::Overflowed);
+    assert_eq!(a.checked_div(z128, mode).1, SizeErrorStatus::DivisionByZero);
+    assert_eq!(z128.checked_div(a, mode).1, SizeErrorStatus::Exact);
+    let _ = one.checked_div(a, mode);
+
+    assert_eq!(nan128.cmp_numeric(a), Ordering::Equal);
+    assert_eq!(a.cmp_numeric(nan128), Ordering::Equal);
+    assert_eq!(a.cmp_numeric(a), Ordering::Equal);
+    assert_eq!(b.cmp_numeric(a), Ordering::Less);
+    assert_eq!(a.cmp_numeric(b), Ordering::Greater);
+
+    for lit in ["1200", "12E2", "12.34", "0.00012", "-1E-9", "5E-6", "1E25"] {
+        let (d, _) = Decimal128Bid::parse_str(lit, mode)?;
+        let _ = d.format_general(1, b'.')?;
+        let _ = d.format_general(2, b',')?;
+    }
+
+    assert_eq!(format_f32_general(f32::INFINITY, 8, 1, b'.'), b"inf");
+    assert_eq!(format_f32_general(0.0, 8, 1, b'.'), b"0");
+    assert_eq!(format_f32_general(-0.0, 10, 2, b','), b"-0");
+    assert_eq!(format_f32_general(1.5, 8, 1, b'.'), b"1.5");
+    assert_eq!(format_f32_general(1.5, 10, 2, b','), b"1,5");
+
+    assert_eq!(format_f64_general(f64::INFINITY, 16, 1, b'.'), b"inf");
+    assert_eq!(format_f64_general(1200.0, 16, 1, b'.'), b"1200");
+    assert_eq!(format_f64_general(0.0005, 16, 1, b'.'), b"0.0005");
+    assert_eq!(format_f64_general(-5e-6, 16, 2, b','), b"-5E-06");
+    assert_eq!(format_f64_general(1.25e20, 16, 1, b'.'), b"1.25E+20");
+
+    assert_eq!(format_f64_ibm_hfp(0.0, 8, b'.'), b" .00000000E 00");
+    assert_eq!(
+        format_f64_ibm_hfp(f64::INFINITY, 8, b','),
+        b" ,00000000E 00"
+    );
+    assert_eq!(format_f64_ibm_hfp(1.5, 8, b'.'), b" .15000000E 01");
+    assert_eq!(format_f64_ibm_hfp(-0.015, 8, b','), b"-,15000000E-01");
+    Ok(())
+}
+
+/// Covers binary128 subnormal/carry rounding and `FixedDecimal` remainder-product overflow.
+#[test]
+fn m10e_float_binary128_subnormal_and_carry_coverage() -> Result<()> {
+    let mode = RoundingMode::NearestEven;
+    let max_n76 = FixedDecimal::try_new(
+        SignedInt256::from_parts(Uint256::MAX, DecimalSign::Positive),
+        -76,
+    )?;
+    let (half_u256, _) = Uint256::MAX.checked_div_rem(Uint256::from_u64(2))?;
+    let div_n40 = FixedDecimal::try_new(
+        SignedInt256::from_parts(half_u256, DecimalSign::Positive),
+        -40,
+    )?;
+    let (_, _, st_rem_prod) = max_n76.checked_div_rem_cobol(
+        &div_n40,
+        (
+            DigitCount::try_new(38)?,
+            ScaleFactor::try_new(-38)?,
+            SignednessPolicy::Signed,
+        ),
+        RoundingMode::Truncation,
+    )?;
+    assert_eq!(st_rem_prod, SizeErrorStatus::Exact);
+
+    let exp0_bits = 0x3FFF_u128 << 112;
+    let all_ones_113 =
+        FloatBinary128::from_ne_bytes((exp0_bits | ((1_u128 << 112) - 1)).to_ne_bytes());
+    let half_ulp = FloatBinary128::from_ne_bytes(((0x3FFF_u128 - 113) << 112).to_ne_bytes());
+    let (carried, st_c) = all_ones_113.checked_add(half_ulp);
+    assert_eq!(
+        (carried, st_c),
+        (FloatBinary128::from_f64(2.0)?, SizeErrorStatus::Exact)
+    );
+    let even_113 = FloatBinary128::from_ne_bytes(exp0_bits.to_ne_bytes());
+    assert_eq!(even_113.checked_add(half_ulp).0, even_113);
+
+    let num_es = FloatBinary128::from_ne_bytes((exp0_bits | 0x3).to_ne_bytes());
+    let den_es = FloatBinary128::from_ne_bytes((exp0_bits | 0x2).to_ne_bytes());
+    let _ = num_es.checked_div(den_es);
+
+    let one_plus_eighth = FloatBinary128::from_f64(1.125)?;
+    let minus_one = FloatBinary128::from_f64(-1.0)?;
+    assert_eq!(
+        one_plus_eighth.checked_add(minus_one).0,
+        FloatBinary128::from_f64(0.125)?
+    );
+    assert_eq!(
+        FloatBinary128::from_f64(1.0)?
+            .checked_add(FloatBinary128::from_f64(1.5)?)
+            .0,
+        FloatBinary128::from_f64(2.5)?
+    );
+
+    let min_norm_all1 =
+        FloatBinary128::from_ne_bytes(((1_u128 << 112) | ((1_u128 << 112) - 1)).to_ne_bytes());
+    let min_norm_even =
+        FloatBinary128::from_ne_bytes(((1_u128 << 112) | ((1_u128 << 112) - 3)).to_ne_bytes());
+    let two = FloatBinary128::from_f64(2.0)?;
+    let (promoted, _) = min_norm_all1.checked_div(two);
+    assert_eq!(u128::from_ne_bytes(promoted.to_ne_bytes()) >> 112, 1);
+    let (sub_even, _) = min_norm_even.checked_div(two);
+    assert_eq!(u128::from_ne_bytes(sub_even.to_ne_bytes()) >> 112, 0);
+    let pow2_64 = FloatBinary128::from_ne_bytes(((0x3FFF_u128 + 64) << 112).to_ne_bytes());
+    let _ = min_norm_all1.checked_div(pow2_64);
+    let diff4_small =
+        FloatBinary128::from_ne_bytes((((0x3FFF_u128 - 4) << 112) | 0x1).to_ne_bytes());
+    let _ = even_113.checked_add(diff4_small);
+
+    let sub_51 = FloatBinary128::from_ne_bytes((1_u128 << 50).to_ne_bytes());
+    let sub_64 = FloatBinary128::from_ne_bytes((1_u128 << 63).to_ne_bytes());
+    let sub_65 = FloatBinary128::from_ne_bytes((1_u128 << 64).to_ne_bytes());
+    let big_norm = FloatBinary128::from_ne_bytes(((0x7530_u128 << 112) | 0x1).to_ne_bytes());
+    let _ = sub_51.checked_mul(big_norm);
+    let _ = sub_64.checked_mul(big_norm);
+    let _ = sub_65.checked_mul(big_norm);
+
+    assert_eq!(
+        FloatBinary128::parse_str("1E36")?
+            .to_fixed_decimal(2, mode)?
+            .1,
+        SizeErrorStatus::Exact
+    );
+    assert_eq!(
+        FloatBinary128::parse_str("1E80")?
+            .to_fixed_decimal(2, mode)?
+            .1,
+        SizeErrorStatus::Overflowed
+    );
+    assert_eq!(
+        FloatBinary128::parse_str("1E300")?
+            .to_fixed_decimal(2, mode)?
+            .1,
+        SizeErrorStatus::Overflowed
+    );
+    let _ = FloatBinary128::parse_str("900000000000000000000000000000000000000000000000")?;
+    let _ = FloatBinary128::parse_str(&((1_u128 << 127).to_string() + "0"))?;
+    assert!(FloatBinary128::parse_str("1.2.3").is_err());
+
+    assert_eq!(two.format_general(10, 1, b'.')?, b"2");
+    assert_eq!(
+        FloatBinary128::from_f64(1.25)?.format_general(2, 1, b'.')?,
+        b"1.2"
+    );
+    assert_eq!(
+        FloatBinary128::from_f64(9.99)?.format_general(2, 1, b'.')?,
+        b"10"
+    );
+    assert_eq!(
+        FloatBinary128::parse_str("5E-10")?.format_general(1, 1, b'.')?,
+        b"5E-10"
+    );
+    assert_eq!(
+        FloatBinary128::parse_str("1.5E-10")?.format_general(2, 1, b'.')?,
+        b"1.5E-10"
+    );
+    Ok(())
+}
+
+/// Covers BID64/BID128 wide `FixedDecimal` conversion, `parse_str` edges, signed division, and non-canonical cohorts.
+#[test]
+fn m10e_decimal_bid_cohort_and_parse_edges_coverage() -> Result<()> {
+    let mode = RoundingMode::NearestEven;
+    let big_fd = FixedDecimal::try_new(
+        SignedInt256::from_parts(Uint256::MAX, DecimalSign::Positive),
+        40,
+    )?;
+    let _ = Decimal64Bid::from_fixed_decimal(&big_fd, mode)?;
+    let _ = Decimal128Bid::from_fixed_decimal(&big_fd, mode)?;
+    let max_n76 = FixedDecimal::try_new(
+        SignedInt256::from_parts(Uint256::MAX, DecimalSign::Positive),
+        -76,
+    )?;
+    assert!(Decimal64Bid::from_fixed_decimal(&max_n76, mode).is_err());
+    assert!(Decimal128Bid::from_fixed_decimal(&max_n76, mode).is_err());
+    assert!(Decimal64Bid::parse_str("bad", mode).is_err());
+    assert_eq!(
+        Decimal64Bid::parse_str("1E9999", mode)?.1,
+        SizeErrorStatus::Overflowed
+    );
+    assert_eq!(
+        Decimal64Bid::parse_str("1E500", mode)?.1,
+        SizeErrorStatus::Overflowed
+    );
+    let (d64_v, st64) = Decimal64Bid::parse_str("12.5", mode)?;
+    assert_eq!(
+        (d64_v.format_general(1, b'.')?, st64),
+        (b"12.5".to_vec(), SizeErrorStatus::Exact)
+    );
+    let _ = Decimal128Bid::parse_str("1000000000000000000000000000000000000", mode)?;
+    let _ = Decimal128Bid::parse_str("1111111111111111111111111111111111111", mode)?;
+    let (small_bid, _) = Decimal128Bid::parse_str("1.23", mode)?;
+    let (large_bid, _) = Decimal128Bid::parse_str("100", mode)?;
+    let _ = small_bid.checked_add(large_bid, mode);
+    let (p38_a, _) = Decimal128Bid::parse_str("1000000000000000000000000000000000", mode)?;
+    let (p38_b, _) = Decimal128Bid::parse_str("0.000012", mode)?;
+    let _ = p38_a.checked_add(p38_b, mode);
+    let p38_exact_b = Decimal128Bid::from_fixed_decimal(
+        &FixedDecimal::try_new(SignedInt256::from_i128(1000), 6)?,
+        mode,
+    )?;
+    let _ = p38_a.checked_add(p38_exact_b, mode);
+    let (neg_six, _) = Decimal128Bid::parse_str("-6", mode)?;
+    let (pos_two, _) = Decimal128Bid::parse_str("2", mode)?;
+    assert_eq!(
+        neg_six
+            .checked_div(pos_two, mode)
+            .0
+            .format_general(1, b'.')?,
+        b"-3"
+    );
+
+    let cohort_1200 = Decimal128Bid::from_ne_bytes(((0x1820_u128 << 113) | 0x04B0).to_ne_bytes());
+    assert_eq!(cohort_1200.format_general(1, b'.')?, b"1200");
+    let exp0_12 = Decimal128Bid::from_ne_bytes(((0x1820_u128 << 113) | 0x000C).to_ne_bytes());
+    assert_eq!(exp0_12.format_general(1, b'.')?, b"12");
+    let exp_pos_sci = Decimal64Bid::parse_str("12E20", mode)?.0;
+    assert_eq!(exp_pos_sci.format_general(1, b'.')?, b"12E20");
+    let exp_neg_sci = Decimal64Bid::parse_str("12E-10", mode)?.0;
+    assert_eq!(exp_neg_sci.format_general(1, b'.')?, b"12E-10");
     Ok(())
 }

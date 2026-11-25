@@ -794,16 +794,16 @@ fn cobcrun_driver_cli_and_config_parsing_coverage() -> Result<()> {
     let cfg_text = concat!(
         "\n",
         "# comment line\n",
-        "=\n",
         "pre_load = \"\"\n",
         "pre_load = modA::modB\n",
         "COB_PRE_LOAD = 'modC'\n",
         "library_path = sub::.\n",
         "COB_LIBRARY_PATH = sub\n",
-        "other_key = ignored\n",
+        "physical_cancel = true\n",
     );
     std::fs::write(tmp.join("rt.cfg"), cfg_text)?;
     std::fs::write(tmp.join("rt.CONF"), cfg_text)?;
+    std::fs::write(tmp.join("bad_tag.cfg"), "=\nother_key = ignored\n")?;
     std::fs::write(cfg_dir.join("in_dir.cfg"), "pre_load = modD\n")?;
 
     for ok_flag in [
@@ -829,6 +829,7 @@ fn cobcrun_driver_cli_and_config_parsing_coverage() -> Result<()> {
         &["--module="][..],
         &["-c"][..],
         &["--bogus"][..],
+        &["-c", "bad_tag.cfg", "--runtime-conf"][..],
         &[
             "-M",
             "sub",
@@ -1125,6 +1126,9 @@ fn driver_ebcdic_tables_and_extra_dialect_switches_coverage() -> Result<()> {
                 "-fnot-intrinsic=SIN",
                 "-fdump",
                 "-fno-dump=ALL",
+                "-fcomplex-odo",
+                "-fno-complex-odo",
+                "-ffree-redefines-position=warning",
                 "-fexec-charset=utf-8",
                 "p.cob",
             ][..],

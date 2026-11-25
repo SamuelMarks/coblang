@@ -776,6 +776,12 @@ fn translate_shell_line(
         }
     }
 
+    if head == "unset" {
+        for var_name in tokens.iter().skip(1) {
+            group.exported_env.retain(|(k, _)| k != var_name);
+        }
+        return;
+    }
     if matches!(
         head,
         "$COMPILE"
@@ -788,13 +794,15 @@ fn translate_shell_line(
         if head.starts_with("$COMPILE_LISTING") {
             group.xfail_reason = Some(String::from("cobc print-listing format check"));
         }
+        let (eff_code, pipe_stderr) = resolve_pipe_grep_stderr(line, expected_code);
+        let eff_stderr = pipe_stderr.as_deref().unwrap_or(stderr_arg);
         if let Some(step) = build_cobc_step(
             group,
             head,
             tokens.get(1..).unwrap_or(&[]),
             env_vars,
-            expected_code,
-            stderr_arg,
+            eff_code,
+            eff_stderr,
         ) {
             group.steps.push(step);
         }
@@ -839,6 +847,30 @@ fn translate_shell_line(
     {
         append_diff_file_expectation(group, ref_arg, target_arg);
     }
+}
+
+/// Extracts piped `| $GREP "pattern"` stderr diagnostic expectations from a compiler shell command.
+///
+/// # Arguments
+///
+/// * `line` - Raw shell command line.
+/// * `expected_code` - Declared exit status from `AT_CHECK`.
+#[must_use]
+fn resolve_pipe_grep_stderr(line: &str, expected_code: i32) -> (i32, Option<String>) {
+    if expected_code == 0
+        && let Some((_, rhs)) = line.split_once('|')
+    {
+        let rhs_toks = shell_like_split(rhs.trim());
+        if rhs_toks
+            .first()
+            .is_some_and(|cmd| matches!(cmd.as_str(), "$GREP" | "grep"))
+            && let Some(pat) = rhs_toks.iter().skip(1).find(|t| !t.starts_with('-'))
+        {
+            let eff_code = i32::from(pat.contains(": error:"));
+            return (eff_code, Some(pat.clone()));
+        }
+    }
+    (expected_code, None)
 }
 
 /// Materializes a `sed -e 's/PAT/REPL/' "${TEMPLATE}/file.cob" > dest.cob` template step.
@@ -1024,6 +1056,9 @@ fn build_cobc_step(
     let mut include_dirs = Vec::new();
     let mut copy_exts = Vec::new();
     let mut raw_flags = Vec::new();
+    if matches!(head, "$COMPILE" | "$COMPILE_MODULE") {
+        raw_flags.push(String::from("-debug"));
+    }
     let mut sources = Vec::new();
     let mut output = String::new();
 
@@ -1051,25 +1086,24 @@ fn build_cobc_step(
                     i += 1;
                 }
             }
-            "-ext" => {
+            "-ext" | "-copyext" => {
                 if let Some(v) = rest.get(i + 1) {
-                    copy_exts.push(v.clone());
+                    copy_exts.push(String::from(v));
                     i += 1;
                 }
             }
-            "-std" => {
+            "-std" | "--tlines" | "-tlines" | "-t" | "-T" | "--copy" | "-copy" => {
                 if let Some(v) = rest.get(i + 1) {
-                    if let Ok(d) = Dialect::from_cli_name(v) {
-                        dialect = d;
-                    }
+                    apply_two_arg_cobc_flag(tok, v, &mut dialect, &mut raw_flags);
                     i += 1;
                 }
             }
-            "<" => break,
+            "<" | "2>&1" => break,
             _ => classify_cobc_extra_token(
                 tok,
                 &mut dialect,
                 &mut include_dirs,
+                &mut copy_exts,
                 &mut raw_flags,
                 &mut sources,
             ),
@@ -1115,6 +1149,40 @@ fn build_cobc_step(
     }))
 }
 
+/// Applies two-token `cobc` flags (`-std <val>`, `--tlines <n>`, `-t <path>`, `--copy <book>`).
+///
+/// # Arguments
+///
+/// * `flag` - Leading flag token.
+/// * `val` - Value token following `flag`.
+/// * `dialect` - Mutable dialect configuration.
+/// * `raw_flags` - Mutable raw compiler flag list.
+fn apply_two_arg_cobc_flag(
+    flag: &str,
+    val: &str,
+    dialect: &mut Dialect,
+    raw_flags: &mut Vec<String>,
+) {
+    match flag {
+        "-std" => {
+            if let Ok(d) = Dialect::from_cli_name(val) {
+                *dialect = d;
+            }
+            if val.to_ascii_lowercase().ends_with("-strict") {
+                raw_flags.push(String::from("-fno-relax-syntax-checks"));
+            }
+            if val.eq_ignore_ascii_case("bs2000-strict") {
+                raw_flags.push(String::from("-fcomment-paragraphs=unconformable"));
+            }
+        }
+        "--tlines" | "-tlines" => raw_flags.push(format!("--tlines={val}")),
+        "-t" => raw_flags.push(format!("-t={val}")),
+        "-T" => raw_flags.push(format!("-T={val}")),
+        "--copy" | "-copy" => raw_flags.push(format!("--copy={val}")),
+        _ => {}
+    }
+}
+
 /// Classifies attached `-std=...`, `-I...`, `-W*`/`-f*` flags, or positional source filenames.
 ///
 /// # Arguments
@@ -1122,12 +1190,14 @@ fn build_cobc_step(
 /// * `tok` - Single token from a `cobc` command line.
 /// * `dialect` - Mutable dialect field.
 /// * `include_dirs` - Mutable `-I` list.
+/// * `copy_exts` - Mutable `-ext` list.
 /// * `raw_flags` - Mutable raw compiler flag list.
 /// * `sources` - Mutable source filename list.
 fn classify_cobc_extra_token(
     tok: &str,
     dialect: &mut Dialect,
     include_dirs: &mut Vec<String>,
+    copy_exts: &mut Vec<String>,
     raw_flags: &mut Vec<String>,
     sources: &mut Vec<String>,
 ) {
@@ -1135,16 +1205,30 @@ fn classify_cobc_extra_token(
         if let Ok(d) = Dialect::from_cli_name(val) {
             *dialect = d;
         }
+        if val.to_ascii_lowercase().ends_with("-strict") {
+            raw_flags.push(String::from("-fno-relax-syntax-checks"));
+        }
+        if val.eq_ignore_ascii_case("bs2000-strict") {
+            raw_flags.push(String::from("-fcomment-paragraphs=unconformable"));
+        }
+    } else if let Some(ext) = tok
+        .strip_prefix("-ext=")
+        .or_else(|| tok.strip_prefix("-copyext="))
+    {
+        copy_exts.push(String::from(ext));
     } else if let Some(dir) = tok.strip_prefix("-I") {
         include_dirs.push(String::from(dir));
     } else if tok.starts_with('-') {
-        if tok.starts_with("-W")
+        let supported = tok.starts_with("-W")
             || tok.starts_with("-f")
             || tok.starts_with("-D")
-            || matches!(tok, "-g" | "-v" | "-q" | "-w")
+            || matches!(tok, "-g" | "-v" | "-q" | "-w" | "-d" | "-debug")
             || tok.starts_with("-conf=")
+            || tok.starts_with("-cb_conf=")
             || tok.starts_with("--tlines=")
-        {
+            || tok.starts_with("-tlines=")
+            || tok.starts_with("--copy=");
+        if supported && (!matches!(tok, "-debug") || !raw_flags.iter().any(|f| f == "-debug")) {
             raw_flags.push(String::from(tok));
         }
     } else {

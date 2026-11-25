@@ -1,9 +1,14 @@
-/* Clean-room Apache-2.0 / MIT C-ABI header for libcoblang_rt. */
+/* Clean-room C-ABI companion header for libcoblang_rt.
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
 #ifndef COBLANG_RT_LIBCOB_H
 #define COBLANG_RT_LIBCOB_H
 
+#include <setjmp.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -12,11 +17,48 @@ extern "C" {
 #if defined(_WIN32)
 #define COB_EXT_EXPORT __declspec(dllexport)
 #define COB_EXT_IMPORT __declspec(dllimport)
+#define CB_FMT_LLD "%I64d"
+#define CB_FMT_LLU "%I64u"
 #else
 #define COB_EXT_EXPORT
 #define COB_EXT_IMPORT extern
+#define CB_FMT_LLD "%lld"
+#define CB_FMT_LLU "%llu"
 #endif
 
+#define COB_UNUSED(x) ((void)(x))
+
+#if defined(__GNUC__) || defined(__clang__)
+#define __COB_INLINE_API static inline __attribute__((unused))
+#else
+#define __COB_INLINE_API static inline
+#endif
+
+/* Clean-room libcob compatibility version constants (4.0.0). */
+#define __LIBCOB_VERSION            4
+#define __LIBCOB_VERSION_MINOR      0
+#define __LIBCOB_VERSION_PATCHLEVEL 0
+#define COB_VERSION                 __LIBCOB_VERSION
+#define COB_VERSION_MINOR           __LIBCOB_VERSION_MINOR
+#define COB_VERSION_PATCHLEVEL      __LIBCOB_VERSION_PATCHLEVEL
+
+/* Fixed-width public integer and byte-pointer typedefs. */
+typedef int8_t   cob_s8_t;
+typedef uint8_t  cob_u8_t;
+typedef int16_t  cob_s16_t;
+typedef uint16_t cob_u16_t;
+typedef int32_t  cob_s32_t;
+typedef uint32_t cob_u32_t;
+typedef int64_t  cob_s64_t;
+typedef uint64_t cob_u64_t;
+typedef uint8_t *cob_u8_ptr;
+
+#if INTPTR_MAX == INT64_MAX
+#define COB_64_BIT_POINTER 1
+#endif
+
+/* Field type tags (`cob_field_attr.field_type`). */
+#define COB_TYPE_UNKNOWN             0x00U
 #define COB_TYPE_GROUP               0x01U
 #define COB_TYPE_BOOL                0x02U
 #define COB_TYPE_NUMERIC_DISPLAY     0x10U
@@ -24,6 +66,7 @@ extern "C" {
 #define COB_TYPE_NUMERIC_PACKED      0x12U
 #define COB_TYPE_NUMERIC_FLOAT       0x13U
 #define COB_TYPE_NUMERIC_DOUBLE      0x14U
+#define COB_TYPE_NUMERIC_COMP5       0x18U
 #define COB_TYPE_ALPHANUMERIC        0x21U
 #define COB_TYPE_ALPHANUMERIC_ALL    0x22U
 #define COB_TYPE_ALPHANUMERIC_EDITED 0x23U
@@ -31,6 +74,7 @@ extern "C" {
 #define COB_TYPE_NATIONAL            0x40U
 #define COB_TYPE_NATIONAL_EDITED     0x41U
 
+/* Field attribute flags (`cob_field_attr.flags`). */
 #define COB_FLAG_HAVE_SIGN           0x01U
 #define COB_FLAG_SIGN_SEPARATE       0x02U
 #define COB_FLAG_SIGN_LEADING        0x04U
@@ -40,9 +84,18 @@ extern "C" {
 #define COB_FLAG_REAL_BINARY         0x40U
 #define COB_FLAG_IS_POINTER          0x80U
 
+/* Decimal / integer store options. */
 #define COB_STORE_ROUND              0x01
 #define COB_STORE_KEEP_ON_OVERFLOW   0x02
 #define COB_STORE_TRUNC_ON_OVERFLOW  0x04
+
+/* Runtime option selectors for `cob_set_runtime_option`. */
+#define COB_SET_RUNTIME_TRACE_FILE             0
+#define COB_SET_RUNTIME_DISPLAY_PRINTER_FILE   1
+#define COB_SET_RUNTIME_RESCAN_ENV             2
+#define COB_SET_RUNTIME_STDIN_FILE             3
+#define COB_SET_RUNTIME_STDOUT_FILE            4
+#define COB_SET_RUNTIME_STDERR_FILE            5
 
 typedef struct __cob_field_attr {
     uint8_t field_type;
@@ -57,6 +110,20 @@ typedef struct __cob_field {
     uint8_t *data;
     const cob_field_attr *attr;
 } cob_field;
+
+#define COB_FIELD_TYPE(f)   ((int)((f)->attr ? (f)->attr->field_type : COB_TYPE_ALPHANUMERIC))
+#define COB_FIELD_DIGITS(f) ((int)((f)->attr ? (f)->attr->digits : 0))
+#define COB_FIELD_SCALE(f)  ((int)((f)->attr ? (f)->attr->scale : 0))
+#define COB_FIELD_FLAGS(f)  ((int)((f)->attr ? (f)->attr->flags : 0))
+#define COB_FIELD_DATA(f)   ((f)->data)
+#define COB_FIELD_SIZE(f)   ((f)->size)
+#define COB_SET_FLD(v, p, s, a) do { (v).size = (size_t)(s); (v).data = (cob_u8_ptr)(p); (v).attr = (a); } while (0)
+
+typedef union __cob_call_union {
+    int (*funcint)();
+    void *(*funcvoid)();
+    void *funcnull;
+} cob_call_union;
 
 typedef struct __cob_module {
     struct __cob_module *next;
@@ -90,48 +157,89 @@ typedef struct __cob_file {
     cob_field *variable_record;
     size_t record_min;
     size_t record_max;
-    int32_t fd;
     uint8_t organization;
     uint8_t access_mode;
     uint8_t lock_mode;
     uint8_t open_mode;
     uint8_t flag_optional;
+    uint32_t connector_id;
 } cob_file;
 
+/* Global call parameter count & active module pointer accessor. */
+COB_EXT_IMPORT int cob_call_params;
+cob_module *cob_current_module_ptr(void);
+#define COB_MODULE_PTR (cob_current_module_ptr())
+
+/* Version query and compatibility verification. */
+const char *libcob_version(void);
+int cob_check_version(const char *prog, const char *packver, int patchlev);
+
+/* Lifecycle, signal regime, and stdio redirection. */
 void cob_init(int argc, const char *const *argv);
 void cob_init_nomain(int argc, const char *const *argv);
-void cob_tidy(void);
+void cob_init_c_abi(int argc, char *const *argv);
+int cob_tidy(void);
+int cob_tidy_c_abi(void);
 void cob_stop_run(int status);
+void cob_sig_handler(int signum);
+void cob_set_runtime_option(int opt, void *value);
+char *cob_getenv(const void *name);
+int cob_unsetenv(const void *name);
+int cob_last_exit_code(void);
+const char *cob_last_runtime_error(void);
+void cob_runtime_hint_msg(const char *msg);
+
+__COB_INLINE_API void
+cob_runtime_hint(const char *fmt, ...)
+{
+    char buf[1024];
+    va_list ap;
+    if (!fmt) {
+        return;
+    }
+    va_start(ap, fmt);
+    (void)vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    cob_runtime_hint_msg(buf);
+}
+
+/* Module frame and location hooks. */
 void cob_module_enter(cob_module **module, void **cob_glob_ptr, int num_params);
 void cob_module_leave(cob_module *module);
-void cob_set_location(const char *sfile, uint32_t sline, const char *csect, const char *cpara, const char *cstmt);
+void cob_set_location(
+    const char *sfile,
+    uint32_t sline,
+    const char *csect,
+    const char *cpara,
+    const char *cstmt
+);
 
+/* Field move, comparison, and integer conversion. */
 void cob_move(const cob_field *src, cob_field *dst);
 int cob_cmp(const cob_field *f1, const cob_field *f2);
 int cob_numeric_cmp(const cob_field *f1, const cob_field *f2);
-int cob_cmp_int(const cob_field *f, int32_t val);
-int cob_cmp_uint(const cob_field *f, uint32_t val);
-int32_t cob_get_int(const cob_field *f);
-void cob_set_int(cob_field *f, int32_t val);
-int cob_real_get_sign(cob_field *f);
-void cob_real_put_sign(cob_field *f, int sign);
+int cob_cmp_int(const cob_field *f1, int n);
+int cob_cmp_uint(const cob_field *f1, unsigned int n);
+int cob_get_int(const cob_field *f);
+void cob_set_int(cob_field *f, int n);
+int cob_add_int(cob_field *f, int n, int opt);
 
+/* 256-bit exact decimal arithmetic. */
 void cob_decimal_init(cob_decimal *d);
 void cob_decimal_clear(cob_decimal *d);
+void cob_decimal_set_llint(cob_decimal *d, int64_t n);
+void cob_decimal_set_ullint(cob_decimal *d, uint64_t n);
 void cob_decimal_set_field(cob_decimal *d, const cob_field *f);
 int cob_decimal_get_field(const cob_decimal *d, cob_field *f, int opt);
-void cob_decimal_set_llint(cob_decimal *d, int64_t val);
-void cob_decimal_set_ullint(cob_decimal *d, uint64_t val);
 void cob_decimal_add(cob_decimal *d1, const cob_decimal *d2);
 void cob_decimal_sub(cob_decimal *d1, const cob_decimal *d2);
 void cob_decimal_mul(cob_decimal *d1, const cob_decimal *d2);
 void cob_decimal_div(cob_decimal *d1, const cob_decimal *d2);
-void cob_decimal_pow(cob_decimal *d1, const cob_decimal *d2);
+int cob_decimal_pow(cob_decimal *d1, const cob_decimal *d2);
 int cob_decimal_cmp(const cob_decimal *d1, const cob_decimal *d2);
-int cob_add_int(cob_field *f, int32_t val, int opt);
-int cob_sub_int(cob_field *f, int32_t val, int opt);
 
-void cob_display(int to_stderr, int newline, int field_count, const cob_field *const *fields);
+/* Display, accept, and environment. */
+void cob_display(int to_stderr, int newline, int varcnt, const cob_field *const *fields);
 void cob_accept(cob_field *f);
 void cob_accept_date(cob_field *f);
 void cob_accept_date_yyyymmdd(cob_field *f);
@@ -145,15 +253,129 @@ void cob_accept_command_line(cob_field *f);
 void cob_accept_environment(cob_field *f);
 void cob_set_environment(const cob_field *name, const cob_field *value);
 
+/* Dynamic resolution, call, cancel, and protected exception-checked invocation. */
 void *cob_resolve(const char *name);
 int cob_call_error(void);
 void cob_cancel(const char *name);
 int cob_call(const char *name, int argc, void *const *argv);
+int cob_call_c_host(const char *name, int argc, void *const *argv);
 int cob_func(const char *name, int argc, void *const *argv);
+int cob_call_entry_vec(const void *func, int argc, const uintptr_t *argv);
+void cob_enter_exception_check(void *jmp_env, void (*jmp_fn)(void *, int));
+int cob_call_checked_inner(const char *name, int argc, void *const *argv);
+int cob_finish_exception_check(int call_rc);
+int cob_leave_exception_check(int jmp_code);
+
+__COB_INLINE_API void
+__cob_siglongjmp_bridge(void *env_ptr, int code)
+{
+    siglongjmp(*(sigjmp_buf *)env_ptr, code);
+}
+
+__COB_INLINE_API int
+cob_call_with_exception_check(const char *name, const int argc, void **argv)
+{
+    sigjmp_buf env;
+    int jmp_code = sigsetjmp(env, 1);
+    if (jmp_code != 0) {
+        return cob_leave_exception_check(jmp_code);
+    }
+    cob_enter_exception_check((void *)&env, __cob_siglongjmp_bridge);
+    return cob_finish_exception_check(
+        cob_call_checked_inner(name, argc, (void *const *)argv)
+    );
+}
+
+__COB_INLINE_API int
+cob_call_cobol(const char *name, const int argc, ...)
+{
+    void *args_buf[64];
+    int n = argc < 0 ? 0 : (argc > 64 ? 64 : argc);
+    va_list ap;
+    int i;
+    va_start(ap, argc);
+    for (i = 0; i < n; ++i) {
+        args_buf[i] = va_arg(ap, void *);
+    }
+    va_end(ap);
+    return cob_call_c_host(name, n, (void *const *)args_buf);
+}
+
+__COB_INLINE_API int
+cob_call_entry(const void *func, const int argc, ...)
+{
+    uintptr_t args_buf[64];
+    int n = argc < 0 ? 0 : (argc > 64 ? 64 : argc);
+    va_list ap;
+    int i;
+    va_start(ap, argc);
+    for (i = 0; i < n; ++i) {
+        args_buf[i] = va_arg(ap, uintptr_t);
+    }
+    va_end(ap);
+    return cob_call_entry_vec(func, n, args_buf);
+}
+
+#define cob_init(argc, argv) cob_init_c_abi((argc), (char *const *)(argv))
+#define cob_init_nomain(argc, argv) cob_init_c_abi((argc), (char *const *)(argv))
+#define cob_tidy() cob_tidy_c_abi()
+#define cob_call(name, argc, argv) cob_call_c_host((name), (argc), (void *const *)(argv))
+
+/* Heap allocation and C-API parameter / field reflection. */
 void *cob_malloc(size_t size);
 void cob_free(void *ptr);
 void *cob_alloc_base(size_t size, void **baseptr);
+
+int cob_get_num_params(void);
+int cob_get_name_line(char *prog_out, int *line_out);
+
+int cob_get_param_type(int num);
+int cob_get_param_digits(int num);
+int cob_get_param_scale(int num);
+int cob_get_param_size(int num);
+int cob_get_param_sign(int num);
+int cob_get_param_constant(int num);
+int cob_get_param_right(int num);
+cob_s64_t cob_get_s64_param(int num);
+int cob_put_s64_param(int num, cob_s64_t val);
+char *cob_get_picx_param(int num, void *charbuf, size_t len);
+void cob_put_picx_param(int num, const char *str);
+void *cob_get_grp_param(int num, void *buf, size_t len);
+void cob_put_grp_param(int num, const void *buf, size_t len);
+cob_field *cob_get_param_field(int num, const char *caller_name);
+
+int cob_get_field_type(const cob_field *f);
+int cob_get_field_digits(const cob_field *f);
+int cob_get_field_scale(const cob_field *f);
+int cob_get_field_size(const cob_field *f);
+int cob_get_field_sign(const cob_field *f);
+int cob_get_field_constant(const cob_field *f);
+const char *cob_get_field_str(const cob_field *f, char *buffer, size_t size);
+const char *cob_get_field_str_buffered(const cob_field *f);
+int cob_put_field_str(const cob_field *f, const char *str);
+
+int cob_get_field_value(const char *mod_name, const char *expr, size_t buflen, char *buf);
+int cob_put_field_value(const char *mod_name, const char *expr, size_t buflen, const char *buf);
+int cob_watch_field_value(const char *mod_name, const char *expr);
+int cob_watch_check(char *mod_out, char *fld_out);
+
+/* Exported built-in system routines callable from C. */
 int CBL_NOR(const uint8_t *src, uint8_t *dst, size_t length);
+int CBL_GC_FORK(void);
+int CBL_GC_WAITPID(const uint8_t *pid_ptr);
+int CBL_GC_HOSTED(void *out_ptr, const char *name);
+int CBL_OC_HOSTED(void *out_ptr, const char *name);
+int CBL_GC_GETOPT(
+    const uint8_t *so,
+    const uint8_t *lo,
+    uint8_t *longind,
+    int32_t long_only,
+    uint8_t *ret_char,
+    uint8_t *opt_val
+);
+int CBL_EXIT_PROC(const uint8_t *flag, void *proc_param);
+int CBL_ERROR_PROC(const uint8_t *flag, void *proc_param);
+int CBL_GET_PROGRAM_INFO(uint32_t func, void *param_block, char *name_buf, uint32_t *name_len);
 int C_GETPID(void);
 int C_PRINTABLE(uint8_t *buf, const uint8_t *repl_ptr);
 

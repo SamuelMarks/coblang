@@ -386,7 +386,7 @@ extern "C" fn raw_c_6(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5:
 /// Verifies `CobolThunk`/`CobolCancel` mangling and `ResolvedEntrySymbol::call_with_args` across all arities.
 #[test]
 fn resolved_entry_thunk_and_companion_arity_dispatch() -> Result<()> {
-    use coblang_dynload::ResolvedEntrySymbol;
+    use coblang_dynload::{ResolvedEntrySymbol, ResolvedTargetKind};
 
     assert_eq!(
         mangle_program_symbol("sub-1", SymbolMangleStyle::CobolThunk),
@@ -398,10 +398,24 @@ fn resolved_entry_thunk_and_companion_arity_dispatch() -> Result<()> {
     );
 
     let plain_sym = ResolvedEntrySymbol::from_fn(inbin_zero_fn);
+    assert_eq!(plain_sym.target_kind(), ResolvedTargetKind::CompanionC);
     assert!(!plain_sym.has_thunk());
     assert!(!plain_sym.has_cancel_hook());
     assert_eq!(plain_sym.call(), 41);
+    assert_eq!(plain_sym.c_callable_fn_ptr(), plain_sym.as_fn_ptr());
     assert!(!plain_sym.reset_state());
+
+    let alias_addr = (raw_c_0 as *const ()).expose_provenance();
+    let cob_inbin = ResolvedEntrySymbol::from_cobol_in_binary(
+        inbin_zero_fn,
+        Some(alias_addr),
+        Some(inbin_cancel_hook),
+    );
+    assert_eq!(cob_inbin.target_kind(), ResolvedTargetKind::CobolProgram);
+    assert_eq!(
+        cob_inbin.c_callable_fn_ptr().expose_provenance(),
+        alias_addr
+    );
 
     let thunk_sym =
         ResolvedEntrySymbol::from_thunk(inbin_zero_fn, inbin_sum_thunk, Some(inbin_cancel_hook));
@@ -414,13 +428,19 @@ fn resolved_entry_thunk_and_companion_arity_dispatch() -> Result<()> {
 
     #[expect(
         unsafe_code,
-        reason = "Testing `from_raw_code_ptr` and `call_with_args` across all arity arms."
+        reason = "Testing `from_raw_code_ptr`, `call_cobol_or_c`, and `call_with_args` across all arity arms."
     )]
     // SAFETY: All function pointers are valid matching C-ABI functions in this test binary.
     unsafe {
         assert!(ResolvedEntrySymbol::from_raw_code_ptr(core::ptr::null()).is_none());
         let from_ptr = ResolvedEntrySymbol::from_raw_code_ptr(plain_sym.as_fn_ptr());
         assert_eq!(from_ptr.map(ResolvedEntrySymbol::call), Some(41));
+        assert_eq!(
+            cob_inbin.call_cobol_or_c(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10])?,
+            41
+        );
+        assert_eq!(thunk_sym.call_cobol_or_c(&[1, 2, 3])?, 6);
+        assert_eq!(plain_sym.call_cobol_or_c(&[])?, 41);
         assert_eq!(thunk_sym.call_with_args(&[1, 2, 3, 4, 5, 6, 7, 8])?, 36);
 
         let fns: [(*const u8, &[usize], i64); 7] = [
@@ -547,4 +567,246 @@ fn registry_resolution_and_cancel_state_reset() -> Result<()> {
     with_module_registry(DynamicModuleRegistry::clear_all);
     let _ = fs::remove_dir_all(&dir);
     Ok(())
+}
+
+/// Verifies contained-program `COMMON` visibility matrix and reverse code-pointer indexing.
+#[test]
+fn containment_visibility_and_reverse_code_ptr_lookup() -> Result<()> {
+    use coblang_dynload::{
+        CancelOutcome, ContainedVisibility, DynamicModuleRegistry, ResolvedEntrySymbol,
+    };
+
+    let mut reg = DynamicModuleRegistry::new();
+    reg.register_containment_rule("  ", None, ContainedVisibility::Private);
+    reg.register_entry_owner("  ", "ROOT");
+    reg.register_entry_owner("ENT", "  ");
+    reg.register_containment_rule("ROOT", None, ContainedVisibility::Private);
+    reg.register_containment_rule("PRIV_CHILD", Some("ROOT"), ContainedVisibility::Private);
+    reg.register_containment_rule("COMM_CHILD", Some("ROOT"), ContainedVisibility::Common);
+    reg.register_containment_rule(
+        "GRAND_CHILD",
+        Some("PRIV_CHILD"),
+        ContainedVisibility::Private,
+    );
+    reg.register_entry_owner("CHILD_ENT", "COMM_CHILD");
+    reg.register_entry_owner("ROOT_ENT", "ROOT");
+    reg.register_containment_rule("CYC1", Some("CYC2"), ContainedVisibility::Common);
+    reg.register_containment_rule("CYC2", Some("CYC1"), ContainedVisibility::Common);
+    reg.register_containment_rule(
+        "TARGET_UNDER_X",
+        Some("X_PARENT"),
+        ContainedVisibility::Common,
+    );
+    assert!(!reg.is_callable_from("TARGET_UNDER_X", Some("CYC1")));
+
+    assert!(reg.is_callable_from("UNREGISTERED", None));
+    assert!(reg.is_callable_from("ROOT", None));
+    assert!(!reg.is_callable_from("PRIV_CHILD", None));
+    assert!(!reg.is_callable_from("PRIV_CHILD", Some("   ")));
+    assert!(reg.is_callable_from("PRIV_CHILD", Some("ROOT")));
+    assert!(reg.is_callable_from("PRIV_CHILD", Some("ROOT_ENT")));
+    assert!(!reg.is_callable_from("PRIV_CHILD", Some("COMM_CHILD")));
+    assert!(reg.is_callable_from("COMM_CHILD", Some("ROOT")));
+    assert!(reg.is_callable_from("COMM_CHILD", Some("PRIV_CHILD")));
+    assert!(reg.is_callable_from("COMM_CHILD", Some("GRAND_CHILD")));
+    assert!(!reg.is_callable_from("COMM_CHILD", Some("COMM_CHILD")));
+    assert!(!reg.is_callable_from("COMM_CHILD", Some("OUTSIDER")));
+    assert!(!reg.is_callable_from("CHILD_ENT", Some("ROOT")));
+    assert!(reg.is_callable_from("CHILD_ENT", Some("COMM_CHILD")));
+
+    let alias_addr = (raw_c_0 as *const ()).expose_provenance();
+    let cob_sym = ResolvedEntrySymbol::from_cobol_in_binary(
+        inbin_zero_fn,
+        Some(alias_addr),
+        Some(inbin_cancel_hook),
+    )
+    .with_program_flags(true, false);
+    assert!(cob_sym.is_nonrec_initial());
+    assert!(!cob_sym.has_chaining());
+    let chain_sym = cob_sym.with_program_flags(false, true);
+    assert!(!chain_sym.is_nonrec_initial());
+    assert!(chain_sym.has_chaining());
+
+    reg.register_in_binary("PRIV_CHILD", cob_sym);
+    assert!(
+        reg.resolve_module_for_caller("PRIV_CHILD", Some("OUTSIDER"), None)
+            .is_err()
+    );
+    assert_eq!(
+        reg.resolve_module_for_caller("PRIV_CHILD", Some("ROOT"), None)?
+            .call(),
+        41
+    );
+    assert!(reg.lookup_by_code_ptr(alias_addr).is_some());
+    assert_eq!(reg.cancel_module("CHILD_ENT"), CancelOutcome::NotActive);
+
+    let no_alias_sym = ResolvedEntrySymbol::from_cobol_in_binary(inbin_zero_fn, None, None);
+    assert!(no_alias_sym.c_alias_addr().is_none());
+    reg.register_in_binary("NO_ALIAS_CHILD", no_alias_sym);
+    reg.clear_loaded_dsos();
+    Ok(())
+}
+
+/// Verifies multi-unit DSO primary-program fallback scanning across missing/corrupt/matching DSOs.
+fn verify_sibling_primary_dso_scan(
+    reg: &mut coblang_dynload::DynamicModuleRegistry,
+    dir: &Path,
+    dir_str: &str,
+) -> Result<()> {
+    compile_c_shared(
+        dir,
+        "only_other",
+        "int some_other(void) { return 1; }",
+        &dir.join("only_other.dylib"),
+    )?;
+    compile_c_shared(
+        dir,
+        "only_other2",
+        "int some_other(void) { return 1; }",
+        &dir.join("only_other.so"),
+    )?;
+    fs::write(dir.join("bad_corrupt.so"), b"not a valid mach-o or elf")?;
+    let missing_dir = dir.join("missing_sub").to_string_lossy().into_owned();
+    let scan_path = format!("{missing_dir}:{dir_str}");
+    assert_eq!(
+        reg.resolve_module("SIBPRIMARY", Some(&scan_path))?.call(),
+        109
+    );
+    assert!(reg.resolve_module("GHOSTONLY", Some(&scan_path)).is_err());
+    reg.clear_loaded_dsos();
+    Ok(())
+}
+
+/// Verifies `COB_PRE_LOAD` priority (`Local` + `Global`), alternate `ENTRY` scanning on loaded DSOs,
+/// and entry-point error classification.
+#[test]
+fn preload_list_alternate_entries_and_error_classification() -> Result<()> {
+    use coblang_dynload::{
+        CancelOutcome, DynamicModuleRegistry, SymbolVisibilityScope, is_entry_point_missing_error,
+    };
+
+    let dir = make_scratch_dir()?;
+    compile_c_shared(
+        &dir,
+        "pre_a",
+        concat!(
+            "static int pa = 10;\n",
+            "int __coblang_prog_ENT1(void) { return 11; }\n",
+            "int __coblang_prog_ENT2(void) { return pa; }\n",
+            "void __coblang_cancel_ENT2(void) { pa = 20; }\n",
+            "char __cobol_nonrec_init___coblang_prog_ENT1 = 1;\n",
+            "char __cobol_chaining___coblang_prog_ENT2 = 1;\n"
+        ),
+        &dir.join("pre_a.so"),
+    )?;
+    compile_c_shared(
+        &dir,
+        "pre_b",
+        concat!(
+            "int __coblang_prog_ENT2(void) { return 55; }\n",
+            "int __coblang_prog_ENT3(void) { return 77; }\n"
+        ),
+        &dir.join("pre_b.so"),
+    )?;
+    compile_c_shared(
+        &dir,
+        "multi_ent",
+        concat!(
+            "int __coblang_prog_MAINMOD(void) { return 101; }\n",
+            "int mainmod(void) { return 102; }\n",
+            "int __coblang_prog_SUBENT(void) { return 103; }\n",
+            "char __cobol_cancel_pending___coblang_prog_SIBPRIMARY = 0;\n",
+            "int __coblang_prog_SIBPRIMARY(void) { return 109; }\n",
+            "char __cobol_cancel_pending___coblang_prog_GHOSTONLY = 0;\n"
+        ),
+        &dir.join("mainmod.so"),
+    )?;
+
+    let mut reg = DynamicModuleRegistry::new();
+    let dir_str = dir.to_string_lossy().into_owned();
+    verify_sibling_primary_dso_scan(&mut reg, &dir, &dir_str)?;
+    let empty_vec: Vec<String> = Vec::new();
+    assert_eq!(
+        reg.apply_preload_list(None, Some(&dir_str), SymbolVisibilityScope::Local),
+        empty_vec
+    );
+    let failed = reg.apply_preload_list(
+        Some("pre_a$PATHSEPpre_b${PATHSEP}pre_a:missing_pre_mod"),
+        Some(&dir_str),
+        SymbolVisibilityScope::Local,
+    );
+    assert_eq!(failed, vec![String::from("missing_pre_mod")]);
+    let ent1 = reg.resolve_module("ent1", Some(&dir_str))?;
+    assert!(ent1.is_nonrec_initial());
+    assert_eq!(ent1.call(), 11);
+    let ent2 = reg.resolve_module("ent2", Some(&dir_str))?;
+    assert!(ent2.has_chaining());
+    assert_eq!(ent2.call(), 10);
+    assert_eq!(reg.resolve_module("ent3", Some(&dir_str))?.call(), 77);
+    assert_eq!(reg.cancel_module("ent2"), CancelOutcome::ResetInBinary);
+    assert_eq!(reg.resolve_module("ent2", Some(&dir_str))?.call(), 20);
+
+    let main_sym = reg.resolve_module("mainmod", Some(&dir_str))?;
+    assert!(main_sym.c_alias_addr().is_some());
+    assert_eq!(main_sym.call(), 101);
+    assert_eq!(reg.resolve_module("MAINMOD", Some(&dir_str))?.call(), 101);
+    assert_eq!(reg.resolve_module("SUBENT", Some(&dir_str))?.call(), 103);
+    let _ = reg.apply_preload_list(
+        Some("mainmod"),
+        Some(&dir_str),
+        SymbolVisibilityScope::Local,
+    );
+    reg.clear_loaded_dsos();
+
+    if let Err(err_ep) = reg.resolve_module("only_other", Some(&dir_str)) {
+        assert!(is_entry_point_missing_error(&err_ep));
+    } else {
+        return Err(CoblangError::DynamicModuleLoad {
+            module_name: String::from("only_other"),
+            searched_paths: String::new(),
+            message: String::from("expected missing entry point"),
+        });
+    }
+    if let Err(err_mod) = reg.resolve_module("no_such_dso_anywhere", Some(&dir_str)) {
+        assert!(!is_entry_point_missing_error(&err_mod));
+    }
+    assert!(!is_entry_point_missing_error(
+        &CoblangError::AbiNullOrInvalidPointer {
+            symbol: "test",
+            param_name: "p",
+        }
+    ));
+
+    verify_global_registry_wrappers(&dir_str);
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Exercises global registry wrapper functions (`register_containment_rule_global`, `apply_env_preloads`).
+fn verify_global_registry_wrappers(dir_str: &str) {
+    use coblang_dynload::{
+        ContainedVisibility, DynamicModuleRegistry, ResolvedEntrySymbol, SymbolVisibilityScope,
+        apply_env_preloads, canonical_owner_for_target, clear_dynamic_module_registry,
+        lookup_registered_code_ptr, register_containment_rule_global, register_entry_owner_global,
+        register_in_binary_module, resolve_dynamic_module_for_caller, with_module_registry,
+    };
+
+    let empty_vec: Vec<String> = Vec::new();
+    let alias_addr = (raw_c_0 as *const ()).expose_provenance();
+    let cob_sym = ResolvedEntrySymbol::from_cobol_in_binary(
+        inbin_zero_fn,
+        Some(alias_addr),
+        Some(inbin_cancel_hook),
+    );
+    with_module_registry(DynamicModuleRegistry::clear_all);
+    register_containment_rule_global("G_CHILD", Some("G_ROOT"), ContainedVisibility::Common);
+    register_entry_owner_global("G_ENT", "G_CHILD");
+    assert_eq!(canonical_owner_for_target("g_ent"), "G_CHILD");
+    register_in_binary_module("G_CHILD", cob_sym);
+    assert!(lookup_registered_code_ptr(alias_addr).is_some());
+    let g_failed = apply_env_preloads(Some("pre_a"), Some(dir_str), SymbolVisibilityScope::Local);
+    assert_eq!(g_failed, empty_vec);
+    assert!(resolve_dynamic_module_for_caller("G_CHILD", Some("G_ROOT"), None).is_ok());
+    clear_dynamic_module_registry();
+    with_module_registry(DynamicModuleRegistry::clear_all);
 }

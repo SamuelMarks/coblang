@@ -227,17 +227,18 @@ pub fn classify_move(src: SourceCategory, dst: DestCategory) -> Result<MoveConve
         DestCategory::NationalEdited => Ok(MoveConversionKind::TranscodeToNationalEdited),
         DestCategory::Utf8 => Ok(MoveConversionKind::TranscodeToUtf8),
         DestCategory::Alphabetic => match src {
+            SourceCategory::Group => Ok(MoveConversionKind::GroupRawPad),
             SourceCategory::Alphabetic
             | SourceCategory::Alphanumeric
             | SourceCategory::AlphanumericEdited
-            | SourceCategory::Utf8
-            | SourceCategory::Group => Ok(MoveConversionKind::AlphaPadJustify),
+            | SourceCategory::Utf8 => Ok(MoveConversionKind::AlphaPadJustify),
             SourceCategory::National | SourceCategory::NationalEdited => {
                 Ok(MoveConversionKind::TranscodeFromNationalToSbcs)
             }
             _ => Err(illegal_move_err(src, dst)),
         },
         DestCategory::Alphanumeric => match src {
+            SourceCategory::Group => Ok(MoveConversionKind::GroupRawPad),
             SourceCategory::National | SourceCategory::NationalEdited => {
                 Ok(MoveConversionKind::TranscodeFromNationalToSbcs)
             }
@@ -247,17 +248,18 @@ pub fn classify_move(src: SourceCategory, dst: DestCategory) -> Result<MoveConve
             _ => Ok(MoveConversionKind::AlphaPadJustify),
         },
         DestCategory::AlphanumericEdited => match src {
+            SourceCategory::Group => Ok(MoveConversionKind::GroupRawPad),
             SourceCategory::Numeric | SourceCategory::NumericEdited => {
                 Ok(MoveConversionKind::NumericToAlphaDigits)
             }
             _ => Ok(MoveConversionKind::AlphaEditFormat),
         },
         DestCategory::Numeric | DestCategory::NumericEdited => match src {
+            SourceCategory::Group => Ok(MoveConversionKind::GroupRawPad),
             SourceCategory::Numeric => Ok(MoveConversionKind::NumericScaleAndStore),
-            SourceCategory::Alphanumeric
-            | SourceCategory::NumericEdited
-            | SourceCategory::Utf8
-            | SourceCategory::Group => Ok(MoveConversionKind::DeEditToNumeric),
+            SourceCategory::Alphanumeric | SourceCategory::NumericEdited | SourceCategory::Utf8 => {
+                Ok(MoveConversionKind::DeEditToNumeric)
+            }
             _ => Err(illegal_move_err(src, dst)),
         },
     }

@@ -2,13 +2,15 @@
 //! `INSPECT`, `TRANSFORM`, `ACCEPT`, and `DISPLAY ... UPON ENVIRONMENT-*`).
 
 use coblang_common::{Dialect, SourceSpan};
-use coblang_diag::{Diagnostic, DiagnosticCode, SymbolInterner};
+use coblang_diag::{
+    Diagnostic, DiagnosticCode, DialectConfig, InternalCharsetMode, SymbolInterner,
+};
 use coblang_hir::{
-    HirAcceptSourceKind, HirAcceptSpec, HirAcceptTarget, HirBinOp, HirConstValue, HirDecimalSign,
-    HirExpr, HirInspectAction, HirInspectConvertSpec, HirInspectQualifier, HirInspectReplaceClause,
-    HirInspectSpec, HirInspectTallyClause, HirInspectWindow, HirPlace, HirStmt, HirStringDelim,
-    HirStringSpec, HirType, HirUnstringMode, HirUnstringSpec, HirUnstringTargetSpec, Signedness,
-    TruncationPolicy,
+    HirAcceptSourceKind, HirAcceptSpec, HirAcceptTarget, HirAlphabetTable, HirBinOp, HirConstValue,
+    HirDecimalSign, HirExpr, HirInspectAction, HirInspectConvertSpec, HirInspectQualifier,
+    HirInspectReplaceClause, HirInspectSpec, HirInspectTallyClause, HirInspectWindow, HirPlace,
+    HirStmt, HirStringDelim, HirStringSpec, HirType, HirUnstringMode, HirUnstringSpec,
+    HirUnstringTargetSpec, Signedness, TruncationPolicy,
 };
 use coblang_syntax::ast::{
     AcceptSource, BoundSide, DataRef, DataRefModifier, DuplicateMatchMode, EventHandlers, Expr,
@@ -570,20 +572,56 @@ fn lower_inspect_operand(expr: &Expr, ctx: &mut UnitLowerCtx<'_>) -> HirExpr {
         && dref.refmod.is_none()
         && let Some(alpha) = ctx.alphabets.iter().find(|a| a.name == dref.name.base)
     {
-        let mut chars = vec![0_u8; 256];
-        for (byte_val, &rank) in alpha.ranks.iter().enumerate() {
-            let _ = chars
-                .get_mut(usize::from(rank))
-                .map(|slot| *slot = u8::try_from(byte_val).unwrap_or(0));
-        }
         return HirExpr::Const {
-            value: HirConstValue::Bytes(chars),
+            value: HirConstValue::Bytes(alphabet_converting_bytes(alpha, ctx.dialect)),
             span: dref.span,
         };
     }
     let hir = lower_expr_with_cat(expr, ctx).0;
     check_display_usage_expr(&hir, "INSPECT", ctx);
     hir
+}
+
+/// Materializes the 256-byte translation string for a `SPECIAL-NAMES. ALPHABET` operand in
+/// `INSPECT ... CONVERTING` or `TRANSFORM`.
+///
+/// Built-in cross-charset alphabets (`ALPHABET ... IS EBCDIC` under ASCII storage, or
+/// `ALPHABET ... IS STANDARD-1`/`STANDARD-2` under EBCDIC storage) store the direct codepage
+/// translation table in `alpha.ranks` (`table[native_byte] = foreign_byte`) so `CONVERTING BETA TO ALPHA`
+/// and `CONVERTING ALPHA TO BETA` translate cleanly between codepages. Custom collation alphabets invert
+/// `rank -> first_native_byte` in ordinal order.
+///
+/// # Arguments
+///
+/// * `alpha` - Resolved [`HirAlphabetTable`].
+/// * `dialect` - Active [`DialectConfig`].
+#[must_use]
+pub(crate) fn alphabet_converting_bytes(
+    alpha: &HirAlphabetTable,
+    dialect: &DialectConfig,
+) -> Vec<u8> {
+    let cross_table: &[u8; 256] = match dialect.internal_charset {
+        InternalCharsetMode::Ascii => &dialect.ebcdic_tables.ascii_to_ebcdic,
+        InternalCharsetMode::Ebcdic => &dialect.ebcdic_tables.ebcdic_to_ascii,
+    };
+    if alpha.ranks.as_slice() == cross_table.as_slice() {
+        return alpha.ranks.clone();
+    }
+    let mut chars = vec![0_u8; 256];
+    let mut seen = [false; 256];
+    for (byte_val, &rank) in alpha.ranks.iter().enumerate() {
+        let idx = usize::from(rank);
+        let _ = seen
+            .get_mut(idx)
+            .zip(chars.get_mut(idx))
+            .map(|(flag, slot)| {
+                if !*flag {
+                    *flag = true;
+                    *slot = u8::try_from(byte_val).unwrap_or(0);
+                }
+            });
+    }
+    chars
 }
 
 /// Lowers `BEFORE`/`AFTER` bounds on an `INSPECT` clause into [`HirInspectWindow`].

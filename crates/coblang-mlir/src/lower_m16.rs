@@ -459,7 +459,7 @@ fn emit_using_pump<'ctx, 'b, 'e: 'b>(
     let open_rc = emit_single_file_open(
         tf.file,
         HirOpenMode::Input,
-        HirOpenOption::Standard,
+        HirOpenOption::SortUsing,
         &tf.decls,
         span,
         block,

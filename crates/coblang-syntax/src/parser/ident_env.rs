@@ -23,7 +23,7 @@ impl Parser<'_> {
         if self.consume_word_pair("IDENTIFICATION", "DIVISION")
             || self.consume_word_pair("ID", "DIVISION")
         {
-            let _ = self.consume_period();
+            self.consume_header_period();
             self.skip_comment_paragraph_headers();
             true
         } else {
@@ -59,12 +59,39 @@ impl Parser<'_> {
     pub(crate) fn parse_program_id_clause(&mut self) -> Result<ProgramIdClause> {
         let start = self.current_span();
         self.advance();
-        let _ = self.consume_period();
+        let first_dot_span = self.current_span();
+        let had_first_dot = self.consume_period();
+        let strict_iso_id = !self.is_explicitly_relaxed()
+            && matches!(
+                self.dialect.base_dialect,
+                coblang_common::Dialect::Cobol2002 | coblang_common::Dialect::Cobol2014
+            );
 
+        let mut had_name = false;
         let (name, name_span) = if let Some(pair) = self.eat_any_word_or_string_sym() {
+            had_name = true;
             pair
         } else {
-            self.emit_syntax_error(start, "expected program name after `PROGRAM-ID`");
+            if had_first_dot && self.at_eof() {
+                self.emit_syntax_error(first_dot_span, "syntax error, unexpected .");
+            } else if !had_first_dot && self.at_eof() {
+                if strict_iso_id {
+                    self.emit_syntax_error(
+                        self.current_span(),
+                        "syntax error, unexpected end of file, expecting .",
+                    );
+                } else {
+                    self.sink.emit(coblang_diag::Diagnostic::warning(
+                        coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                        coblang_diag::WarningGroup::MissingPeriod,
+                        Some(start),
+                        String::from("PROGRAM-ID. header missing - assumed"),
+                    ));
+                    self.emit_syntax_error(start, "PROGRAM-ID header missing");
+                }
+            } else {
+                self.emit_syntax_error(start, "expected program name after `PROGRAM-ID`");
+            }
             (self.interner.intern("__MISSING_PROGRAM_ID")?, start)
         };
 
@@ -87,7 +114,24 @@ impl Parser<'_> {
                 self.advance();
             }
         }
-        let _ = self.consume_period();
+        let had_end_dot = self.consume_period();
+        if had_name && !had_end_dot && self.at_eof() {
+            if strict_iso_id {
+                self.emit_syntax_error(
+                    self.current_span(),
+                    "syntax error, unexpected end of file, expecting .",
+                );
+            } else if self.dialect.base_dialect == coblang_common::Dialect::Gnu
+                || self.is_explicitly_relaxed()
+            {
+                self.sink.emit(coblang_diag::Diagnostic::warning(
+                    coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                    coblang_diag::WarningGroup::MissingPeriod,
+                    Some(start),
+                    String::from("PROGRAM-ID. header missing - assumed"),
+                ));
+            }
+        }
         self.skip_comment_paragraph_headers();
 
         Ok(ProgramIdClause {
@@ -312,7 +356,7 @@ impl Parser<'_> {
         }
         let start = self.current_span();
         self.advance();
-        let _ = self.consume_period();
+        let mut saw_period = self.consume_period();
 
         let mut opts = OptionsParagraph {
             span: Some(start),
@@ -321,8 +365,10 @@ impl Parser<'_> {
 
         while !self.at_eof() && !self.starts_major_division() {
             if self.consume_period() {
+                saw_period = true;
                 continue;
             }
+            saw_period = false;
             if self.consume_word("ARITHMETIC") {
                 let _ = self.consume_word("IS");
                 opts.arithmetic = if self.consume_word("STANDARD-BINARY") {
@@ -341,6 +387,7 @@ impl Parser<'_> {
                 let _ = self.consume_word("IS");
                 opts.default_rounded = self.eat_word().map(|t| t.0);
             } else if self.consume_word("ENTRY-CONVENTION") {
+                self.options_entry_conv = crate::parser::OptionsEntryConvState::Specified;
                 let _ = self.consume_word("IS");
                 opts.entry_convention = if self.consume_word("COBOL") {
                     Some(EntryConvention::Cobol)
@@ -354,7 +401,12 @@ impl Parser<'_> {
                 self.advance();
             }
         }
-        let _ = self.consume_period();
+        if !saw_period {
+            self.emit_syntax_error(
+                self.current_span(),
+                "expected `.` at end of `OPTIONS` paragraph",
+            );
+        }
         self.skip_comment_paragraph_headers();
         opts
     }
@@ -362,11 +414,14 @@ impl Parser<'_> {
     /// Parses optional `ENVIRONMENT DIVISION.` (`CONFIGURATION` and `INPUT-OUTPUT` sections).
     pub(crate) fn parse_optional_environment_division(&mut self) -> Result<EnvironmentDivision> {
         self.skip_comment_paragraph_headers();
-        if !self.consume_word_pair("ENVIRONMENT", "DIVISION") {
+        let start = self.current_span();
+        if self.consume_word_pair("ENVIRONMENT", "DIVISION") {
+            self.consume_header_period();
+        } else if self.starts_env_division_body_without_header() {
+            self.emit_missing_header(start, "ENVIRONMENT DIVISION");
+        } else {
             return Ok(EnvironmentDivision::default());
         }
-        let start = self.current_span();
-        let _ = self.consume_period();
 
         let mut env = EnvironmentDivision {
             span: Some(start),
@@ -375,16 +430,20 @@ impl Parser<'_> {
 
         while !self.at_eof() && !self.starts_after_env_division() {
             if self.consume_word_pair("CONFIGURATION", "SECTION") {
-                let _ = self.consume_period();
+                self.consume_header_period();
                 self.parse_configuration_section(&mut env.configuration);
-            } else if self.at_input_output_section_start() {
-                let _ = self.consume_word_pair("INPUT-OUTPUT", "SECTION");
-                let _ = self.consume_period();
+            } else if self.at_input_output_section_start() || self.at_word("SELECT") {
+                if self.consume_word_pair("INPUT-OUTPUT", "SECTION") {
+                    self.consume_header_period();
+                } else {
+                    self.emit_missing_header(self.current_span(), "INPUT-OUTPUT SECTION");
+                }
                 self.parse_input_output_section(&mut env.input_output)?;
             } else if matches!(
                 self.current_word(),
                 Some("SOURCE-COMPUTER" | "OBJECT-COMPUTER" | "SPECIAL-NAMES" | "REPOSITORY")
             ) {
+                self.emit_missing_header(self.current_span(), "CONFIGURATION SECTION");
                 self.parse_configuration_section(&mut env.configuration);
             } else {
                 self.emit_syntax_error(
@@ -400,6 +459,27 @@ impl Parser<'_> {
         Ok(env)
     }
 
+    /// Returns `true` when positioned at an `ENVIRONMENT DIVISION` section or paragraph without its division header.
+    #[must_use]
+    fn starts_env_division_body_without_header(&self) -> bool {
+        (matches!(self.current_word(), Some("CONFIGURATION" | "INPUT-OUTPUT"))
+            && self.peek_word_at(1, "SECTION"))
+            || matches!(
+                self.current_word(),
+                Some(
+                    "SOURCE-COMPUTER"
+                        | "OBJECT-COMPUTER"
+                        | "SPECIAL-NAMES"
+                        | "REPOSITORY"
+                        | "FILE-CONTROL"
+                        | "I-O-CONTROL"
+                )
+            )
+            || (self.at_word("SELECT")
+                && (self.peek_word_at(2, "ASSIGN")
+                    || (self.peek_word_at(1, "OPTIONAL") && self.peek_word_at(3, "ASSIGN"))))
+    }
+
     /// Returns `true` when at `INPUT-OUTPUT SECTION`, `FILE-CONTROL`, or `I-O-CONTROL`.
     #[must_use]
     fn at_input_output_section_start(&self) -> bool {
@@ -413,18 +493,24 @@ impl Parser<'_> {
     ///
     /// * `cfg` - Mutable [`ConfigurationSection`] AST node.
     fn parse_configuration_section(&mut self, cfg: &mut ConfigurationSection) {
+        let mut prev_para: Option<(u8, &'static str)> = None;
         while !self.at_eof()
             && !self.starts_after_env_division()
             && !self.at_input_output_section_start()
+            && !self.at_word("SELECT")
         {
+            let para_span = self.current_span();
             if self.consume_word("SOURCE-COMPUTER") {
+                self.check_conf_section_order(1, "SOURCE-COMPUTER", para_span, &mut prev_para);
                 let _ = self.consume_period();
                 while !self.at_env_para_stop(&[
+                    "SOURCE-COMPUTER",
                     "OBJECT-COMPUTER",
                     "SPECIAL-NAMES",
                     "REPOSITORY",
                     "INPUT-OUTPUT",
                     "FILE-CONTROL",
+                    "SELECT",
                 ]) {
                     if self.consume_word("DEBUGGING") {
                         let _ = self.consume_word("MODE");
@@ -444,12 +530,16 @@ impl Parser<'_> {
                     }
                 }
             } else if self.consume_word("OBJECT-COMPUTER") {
+                self.check_conf_section_order(2, "OBJECT-COMPUTER", para_span, &mut prev_para);
                 let _ = self.consume_period();
                 while !self.at_env_para_stop(&[
+                    "SOURCE-COMPUTER",
+                    "OBJECT-COMPUTER",
                     "SPECIAL-NAMES",
                     "REPOSITORY",
                     "INPUT-OUTPUT",
                     "FILE-CONTROL",
+                    "SELECT",
                 ]) {
                     if self.consume_word("COLLATING")
                         || self.consume_word_pair("PROGRAM", "COLLATING")
@@ -476,9 +566,11 @@ impl Parser<'_> {
                     }
                 }
             } else if self.consume_word("SPECIAL-NAMES") {
+                self.check_conf_section_order(3, "SPECIAL-NAMES", para_span, &mut prev_para);
                 let _ = self.consume_period();
                 self.parse_special_names(&mut cfg.special_names);
             } else if self.consume_word("REPOSITORY") {
+                self.check_conf_section_order(4, "REPOSITORY", para_span, &mut prev_para);
                 let _ = self.consume_period();
                 self.parse_repository(&mut cfg.repository);
             } else {
@@ -487,14 +579,80 @@ impl Parser<'_> {
         }
     }
 
+    /// Validates canonical `CONFIGURATION SECTION` paragraph ordering against `incorrect-conf-sec-order`.
+    ///
+    /// # Arguments
+    ///
+    /// * `rank` - Canonical 1-based paragraph order (`SOURCE-COMPUTER`..`REPOSITORY`).
+    /// * `name` - Canonical paragraph header name.
+    /// * `span` - Paragraph header source span.
+    /// * `prev_para` - Mutable slot tracking the immediately preceding paragraph `(rank, name)`.
+    fn check_conf_section_order(
+        &mut self,
+        rank: u8,
+        name: &'static str,
+        span: SourceSpan,
+        prev_para: &mut Option<(u8, &'static str)>,
+    ) {
+        if let Some((prev_rank, prev_name)) = *prev_para
+            && rank < prev_rank
+        {
+            let default_disp = match self.dialect.base_dialect {
+                coblang_common::Dialect::Gnu
+                | coblang_common::Dialect::Default
+                | coblang_common::Dialect::MicroFocus => coblang_diag::FeatureDisposition::Ok,
+                coblang_common::Dialect::Cobol85
+                | coblang_common::Dialect::Cobol2002
+                | coblang_common::Dialect::Cobol2014
+                | coblang_common::Dialect::Cobol2023 => {
+                    coblang_diag::FeatureDisposition::Unconformable
+                }
+                _ => coblang_diag::FeatureDisposition::Warning,
+            };
+            let disp = self
+                .dialect
+                .feature_rules
+                .get("incorrect-conf-sec-order")
+                .copied()
+                .unwrap_or(default_disp);
+            let msg = format!("{name} incorrectly after {prev_name} used");
+            match disp {
+                coblang_diag::FeatureDisposition::Warning
+                | coblang_diag::FeatureDisposition::Archaic
+                | coblang_diag::FeatureDisposition::Obsolete => {
+                    self.sink.emit(coblang_diag::Diagnostic::warning(
+                        coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                        coblang_diag::WarningGroup::Others,
+                        Some(span),
+                        msg,
+                    ));
+                }
+                coblang_diag::FeatureDisposition::Error
+                | coblang_diag::FeatureDisposition::Unconformable => {
+                    self.emit_syntax_error(span, &msg);
+                }
+                coblang_diag::FeatureDisposition::Ok | coblang_diag::FeatureDisposition::Ignore => {
+                }
+            }
+        }
+        *prev_para = Some((rank, name));
+    }
+
     /// Parses clauses inside `SPECIAL-NAMES.`.
     ///
     /// # Arguments
     ///
     /// * `sn` - Mutable [`SpecialNamesParagraph`] AST node.
     fn parse_special_names(&mut self, sn: &mut SpecialNamesParagraph) {
-        while !self.at_env_para_stop(&["REPOSITORY", "INPUT-OUTPUT", "FILE-CONTROL", "I-O-CONTROL"])
-        {
+        while !self.at_env_para_stop(&[
+            "SOURCE-COMPUTER",
+            "OBJECT-COMPUTER",
+            "REPOSITORY",
+            "INPUT-OUTPUT",
+            "FILE-CONTROL",
+            "I-O-CONTROL",
+            "SELECT",
+        ]) {
             if self.consume_period() {
                 continue;
             }
@@ -548,6 +706,12 @@ impl Parser<'_> {
                         });
                     }
                 }
+            } else if self.consume_word("CALL-CONVENTION") {
+                let _ = self.eat_u32_lit();
+                let _ = self.consume_word("IS");
+                if let Some((mn, _, _)) = self.eat_word() {
+                    self.call_conventions.insert(mn);
+                }
             } else if let Some((sys_sym, _, _)) = self.eat_word() {
                 self.parse_switch_or_device_clause(sn, sys_sym, clause_start);
             } else {
@@ -587,10 +751,13 @@ impl Parser<'_> {
                 "CRT",
                 "CURSOR",
                 "CONSOLE",
+                "SOURCE-COMPUTER",
+                "OBJECT-COMPUTER",
                 "REPOSITORY",
                 "INPUT-OUTPUT",
                 "FILE-CONTROL",
                 "I-O-CONTROL",
+                "SELECT",
             ]) {
                 if self.peek_word_str_at(1) == Some("IS") {
                     break;
@@ -666,10 +833,13 @@ impl Parser<'_> {
             "SYMBOLIC",
             "CURRENCY",
             "DECIMAL-POINT",
+            "SOURCE-COMPUTER",
+            "OBJECT-COMPUTER",
             "REPOSITORY",
             "INPUT-OUTPUT",
             "FILE-CONTROL",
             "I-O-CONTROL",
+            "SELECT",
         ]) {
             if self.consume_word("IN") {
                 alphabet = self.eat_word().map(|t| t.0);
@@ -735,6 +905,12 @@ impl Parser<'_> {
         let is_switch =
             has_status || sys_name.starts_with("SWITCH") || sys_name.starts_with("UPSI");
         if is_switch {
+            if let Some(c) = on_condition {
+                self.condition_names.insert(c);
+            }
+            if let Some(c) = off_condition {
+                self.condition_names.insert(c);
+            }
             sn.switches.push(SwitchDecl {
                 system_name: sys_sym,
                 mnemonic,
@@ -757,7 +933,15 @@ impl Parser<'_> {
     ///
     /// * `repo` - Mutable [`RepositoryParagraph`].
     fn parse_repository(&mut self, repo: &mut RepositoryParagraph) {
-        while !self.at_env_clause_end(&["INPUT-OUTPUT", "FILE-CONTROL", "I-O-CONTROL"]) {
+        while !self.at_env_clause_end(&[
+            "SOURCE-COMPUTER",
+            "OBJECT-COMPUTER",
+            "SPECIAL-NAMES",
+            "INPUT-OUTPUT",
+            "FILE-CONTROL",
+            "I-O-CONTROL",
+            "SELECT",
+        ]) {
             if self.consume_word("FUNCTION") {
                 if self.consume_word("ALL") {
                     let _ = self.consume_word("INTRINSIC");
@@ -870,8 +1054,11 @@ impl Parser<'_> {
                     io.file_control.push(entry);
                 }
             } else if self.at_word("SELECT") {
-                let entry = self.parse_select_entry()?;
-                io.file_control.push(entry);
+                self.emit_missing_header(self.current_span(), "FILE-CONTROL");
+                while self.at_word("SELECT") {
+                    let entry = self.parse_select_entry()?;
+                    io.file_control.push(entry);
+                }
             } else if self.consume_word("I-O-CONTROL") {
                 let _ = self.consume_period();
                 self.parse_io_control(&mut io.io_control);
@@ -1252,6 +1439,17 @@ impl Parser<'_> {
                     files,
                     span: sp,
                 });
+            } else if self.consume_word("APPLY") {
+                if self.consume_word("COMMIT") {
+                    let _ = self.consume_word("ON");
+                    while !self.at_env_clause_end(&["SAME", "MULTIPLE", "APPLY", "RERUN"]) {
+                        if let Some((sym, sp, _)) = self.eat_word() {
+                            ioc.apply_commit_targets.push((sym, sp));
+                        } else {
+                            break;
+                        }
+                    }
+                }
             } else {
                 self.advance();
             }
@@ -1339,7 +1537,8 @@ impl Parser<'_> {
     pub(crate) fn peek_word_str_at(&self, offset: usize) -> Option<&str> {
         let tok = self.peek_non_sep_at(offset)?;
         if let TokenKind::Word { sym, .. } = tok.kind {
-            Some(self.sym_str(sym))
+            let resolved = self.kw_str(sym);
+            (!resolved.is_empty()).then_some(resolved)
         } else {
             None
         }

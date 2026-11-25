@@ -2,13 +2,15 @@
 //! HIR-to-`cobol` MLIR lowering helpers.
 
 use coblang_common::{DigitCount, FeatureTag, Result, ScaleFactor, SourceSpan};
+use coblang_diag::SourceMap;
 use coblang_hir::{
     BinaryEndianness, HirAcceptSourceKind, HirAcceptSpec, HirAcceptTarget, HirConstValue,
-    HirEnvTargetKind, HirExpr, HirInspectAction, HirInspectQualifier, HirInspectReplaceClause,
-    HirInspectSpec, HirInspectTallyClause, HirInspectWindow, HirPlace, HirStringDelim,
-    HirStringSpec, HirType, HirUnstringMode, HirUnstringSpec, HirUnstringTargetSpec, Signedness,
-    TruncationPolicy,
+    HirEnvTargetKind, HirExpr, HirFigurative, HirInspectAction, HirInspectQualifier,
+    HirInspectReplaceClause, HirInspectSpec, HirInspectTallyClause, HirInspectWindow, HirPlace,
+    HirStringDelim, HirStringSpec, HirType, HirUnstringMode, HirUnstringSpec,
+    HirUnstringTargetSpec, Signedness, TruncationPolicy,
 };
+use coblang_pic::InspectDirection;
 use coblang_rt_core::{
     accept_env::{EnvDisplayTarget, RuntimeAcceptSource},
     field_ops::DecimalArithOp,
@@ -436,6 +438,7 @@ pub(crate) fn lower_inspect_stmt<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
     let loc = state.loc(spec.span)?;
+    let is_backward = is_inspect_backward_in_source(spec, state.source_map);
     let t_pv = lower_place_view(&spec.target, block, prog_ctx, state)?;
     let (t_sp_ptr, t_sp_len) = emit_spec_slice(&t_pv.spec, block, prog_ctx, state, loc)?;
 
@@ -447,6 +450,7 @@ pub(crate) fn lower_inspect_stmt<'ctx, 'b, 'e: 'b>(
         } => lower_inspect_tally_replace(
             (t_pv.ptr, t_pv.len_i64, t_sp_ptr, t_sp_len),
             (counters, tallies, replaces),
+            is_backward,
             block,
             prog_ctx,
             state,
@@ -454,6 +458,9 @@ pub(crate) fn lower_inspect_stmt<'ctx, 'b, 'e: 'b>(
         ),
         HirInspectAction::Converting(conv) => {
             emit_inspect_window(&conv.window, block, prog_ctx, state, loc)?;
+            if is_backward {
+                emit_inspect_direction(InspectDirection::Backward, block, prog_ctx, state, loc)?;
+            }
             emit_inspect_reg(0, &conv.from, block, prog_ctx, state, loc)?;
             emit_inspect_reg(1, &conv.to, block, prog_ctx, state, loc)?;
             let _ = emit_rt_call(
@@ -475,6 +482,7 @@ pub(crate) fn lower_inspect_stmt<'ctx, 'b, 'e: 'b>(
 ///
 /// * `target_view` - `(target_ptr, target_len, spec_ptr, spec_len)` SSA tuple.
 /// * `clauses` - `(counters, tallies, replaces)` slices.
+/// * `is_backward` - `true` when the `INSPECT` statement specified `BACKWARD`.
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
@@ -491,6 +499,7 @@ fn lower_inspect_tally_replace<'ctx, 'b, 'e: 'b>(
         &[HirInspectTallyClause],
         &[HirInspectReplaceClause],
     ),
+    is_backward: bool,
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
@@ -513,6 +522,9 @@ fn lower_inspect_tally_replace<'ctx, 'b, 'e: 'b>(
         state,
         loc,
     )?;
+    if is_backward {
+        emit_inspect_direction(InspectDirection::Backward, block, prog_ctx, state, loc)?;
+    }
     for tc in tallies {
         emit_inspect_window(&tc.window, block, prog_ctx, state, loc)?;
         if let Some(pat_expr) = &tc.pattern {
@@ -526,7 +538,7 @@ fn lower_inspect_tally_replace<'ctx, 'b, 'e: 'b>(
             loc,
         );
         let kind_v = emit_i32(
-            encode_inspect_match_kind(map_inspect_qual(tc.qualifier)),
+            encode_inspect_match_kind(map_inspect_qual_with_dir(tc.qualifier, is_backward)),
             block,
             prog_ctx,
             state,
@@ -548,7 +560,7 @@ fn lower_inspect_tally_replace<'ctx, 'b, 'e: 'b>(
         }
         emit_inspect_reg(1, &rc.by, block, prog_ctx, state, loc)?;
         let kind_v = emit_i32(
-            encode_inspect_match_kind(map_inspect_qual(rc.qualifier)),
+            encode_inspect_match_kind(map_inspect_qual_with_dir(rc.qualifier, is_backward)),
             block,
             prog_ctx,
             state,
@@ -622,9 +634,9 @@ fn emit_string_delim<'ctx, 'b, 'e: 'b>(
                 value: HirConstValue::Figurative(fig),
                 ..
             } = pat_expr
-                && let Some(b) = crate::lower_m17::figurative_single_byte_m17(
+                && let Some(b) = crate::lower_m17::figurative_single_byte_for_program_m17(
                     fig,
-                    prog_ctx.prog.formatting,
+                    prog_ctx.prog,
                     false,
                 )
             {
@@ -764,18 +776,33 @@ fn lower_inspect_operand_args<'ctx, 'b, 'e: 'b>(
         value: HirConstValue::Figurative(fig),
         ..
     } = expr
-        && let Some(b) =
-            crate::lower_m17::figurative_single_byte_m17(fig, prog_ctx.prog.formatting, false)
     {
-        let (empty_p, zero_l) = emit_const_slice(&[], block, prog_ctx, state, loc)?;
-        let (bp, bl) = emit_const_slice(&[b], block, prog_ctx, state, loc)?;
-        return Ok((
-            emit_i32(1, block, prog_ctx, state, loc),
-            bp,
-            bl,
-            empty_p,
-            zero_l,
-        ));
+        if let Some(b) =
+            crate::lower_m17::figurative_single_byte_for_program_m17(fig, prog_ctx.prog, false)
+        {
+            let (empty_p, zero_l) = emit_const_slice(&[], block, prog_ctx, state, loc)?;
+            let (bp, bl) = emit_const_slice(&[b], block, prog_ctx, state, loc)?;
+            return Ok((
+                emit_i32(1, block, prog_ctx, state, loc),
+                bp,
+                bl,
+                empty_p,
+                zero_l,
+            ));
+        }
+        if let HirFigurative::All(pat) = fig
+            && !pat.is_empty()
+        {
+            let (empty_p, zero_l) = emit_const_slice(&[], block, prog_ctx, state, loc)?;
+            let (bp, bl) = emit_const_slice(pat, block, prog_ctx, state, loc)?;
+            return Ok((
+                emit_i32(2, block, prog_ctx, state, loc),
+                bp,
+                bl,
+                empty_p,
+                zero_l,
+            ));
+        }
     }
     let (p, l, sp, sl) = lower_char_operand_slices(expr, block, prog_ctx, state, loc)?;
     Ok((emit_i32(0, block, prog_ctx, state, loc), p, l, sp, sl))
@@ -1028,17 +1055,138 @@ const fn map_accept_source(src: HirAcceptSourceKind) -> RuntimeAcceptSource {
     }
 }
 
-/// Maps [`HirInspectQualifier`] to [`InspectMatchKind`].
+/// Emits an `InspSetWin(is_before = 2, op_kind = dir)` call configuring active [`InspectDirection`].
+///
+/// # Arguments
+///
+/// * `dir` - [`InspectDirection`] to stage for the upcoming `InspExec` or `InspConvert`.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_inspect_direction<'ctx, 'b, 'e: 'b>(
+    dir: InspectDirection,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    let (empty_p, zero_l) = emit_const_slice(&[], block, prog_ctx, state, loc)?;
+    let edge_v = emit_i32(2, block, prog_ctx, state, loc);
+    let kind_v = emit_i32(dir.to_abi_code(), block, prog_ctx, state, loc);
+    let _ = emit_rt_call(
+        RtDispatchTarget::InspSetWin,
+        &[edge_v, kind_v, empty_p, zero_l, empty_p, zero_l],
+        block,
+        prog_ctx,
+        state,
+        loc,
+    )?;
+    Ok(())
+}
+
+/// Detects whether an `INSPECT` statement specified `BACKWARD` (`INSPECT BACKWARD target` or
+/// `INSPECT target BACKWARD`) from `source_map`.
+///
+/// # Arguments
+///
+/// * `spec` - Resolved [`HirInspectSpec`].
+/// * `source_map` - Compilation [`SourceMap`].
+#[must_use]
+pub fn is_inspect_backward_in_source(spec: &HirInspectSpec, source_map: &SourceMap) -> bool {
+    let Ok(file) = source_map.get_file(spec.span.file_id) else {
+        return false;
+    };
+    let content = file.content();
+    let stmt_start = spec.span.start.as_u32() as usize;
+    let stmt_end = (spec
+        .span
+        .start
+        .as_u32()
+        .saturating_add(spec.span.len.as_u32()) as usize)
+        .min(content.len());
+    if spec.target.span.file_id == spec.span.file_id {
+        let tgt_start = (spec.target.span.start.as_u32() as usize).min(stmt_end);
+        let tgt_end = (spec
+            .target
+            .span
+            .start
+            .as_u32()
+            .saturating_add(spec.target.span.len.as_u32()) as usize)
+            .min(stmt_end);
+        if let Some(prefix) = content.get(stmt_start..tgt_start)
+            && cobol_header_words(prefix)
+                .into_iter()
+                .skip(1)
+                .any(|w| w.eq_ignore_ascii_case("BACKWARD"))
+        {
+            return true;
+        }
+        if let Some(suffix) = content.get(tgt_end..stmt_end)
+            && cobol_header_words(suffix)
+                .last()
+                .is_some_and(|w| w.eq_ignore_ascii_case("BACKWARD"))
+        {
+            return true;
+        }
+        return false;
+    }
+    content.get(stmt_start..stmt_end).is_some_and(|s| {
+        cobol_header_words(s)
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case("BACKWARD"))
+    })
+}
+
+/// Extracts uppercase-comparable COBOL identifier words up to the first `TALLYING`, `REPLACING`,
+/// `CONVERTING`, or string quote, skipping `*>` inline comments and punctuation.
+///
+/// # Arguments
+///
+/// * `slice` - Source text slice inside an `INSPECT` header.
+fn cobol_header_words(slice: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    for line in slice.lines() {
+        let trimmed_comment = line.split("*>").next().unwrap_or(line);
+        for token in
+            trimmed_comment.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        {
+            if token.is_empty() {
+                continue;
+            }
+            if token.eq_ignore_ascii_case("TALLYING")
+                || token.eq_ignore_ascii_case("REPLACING")
+                || token.eq_ignore_ascii_case("CONVERTING")
+            {
+                return words;
+            }
+            words.push(token);
+        }
+    }
+    words
+}
+
+/// Maps [`HirInspectQualifier`] to [`InspectMatchKind`], restoring the true source `LEADING`/`TRAILING`
+/// qualifier when `is_backward` is `true` (undoing `coblang-syntax`'s `orient_inspect_qualifier` swap so
+/// `coblang-pic` applies backward `LEADING`/`TRAILING` within the resolved `BEFORE`/`AFTER` window).
 ///
 /// # Arguments
 ///
 /// * `qual` - HIR inspect qualifier.
-const fn map_inspect_qual(qual: HirInspectQualifier) -> InspectMatchKind {
-    match qual {
-        HirInspectQualifier::Characters => InspectMatchKind::Characters,
-        HirInspectQualifier::All => InspectMatchKind::All,
-        HirInspectQualifier::Leading => InspectMatchKind::Leading,
-        HirInspectQualifier::First => InspectMatchKind::First,
-        HirInspectQualifier::Trailing => InspectMatchKind::Trailing,
+/// * `is_backward` - `true` when `INSPECT ... BACKWARD` is active.
+const fn map_inspect_qual_with_dir(
+    qual: HirInspectQualifier,
+    is_backward: bool,
+) -> InspectMatchKind {
+    match (qual, is_backward) {
+        (HirInspectQualifier::Characters, _) => InspectMatchKind::Characters,
+        (HirInspectQualifier::All, _) => InspectMatchKind::All,
+        (HirInspectQualifier::First, _) => InspectMatchKind::First,
+        (HirInspectQualifier::Leading, false) | (HirInspectQualifier::Trailing, true) => {
+            InspectMatchKind::Leading
+        }
+        (HirInspectQualifier::Trailing, false) | (HirInspectQualifier::Leading, true) => {
+            InspectMatchKind::Trailing
+        }
     }
 }

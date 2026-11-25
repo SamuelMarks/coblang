@@ -2,13 +2,14 @@
 //! trailing-space stripping, `COB_LS_FIXED` fixed-space preservation, and `COB_LS_NULLS`
 //! NUL-prefix control-byte escaping (`Milestone M14`).
 
+use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 
 use coblang_common::{CoblangError, FileConnectorId, FileStatusCode, FileStatusKind};
 
 use crate::status::{
-    CloseTransitionOutcome, ConnectorStateMachine, IoErrorContext, PrecheckOutcome,
-    PriorReadRecord, classify_storage_error,
+    CloseTransitionOutcome, ConnectorStateMachine, IoErrorContext, MutationPrecheckOutcome,
+    PrecheckOutcome, PriorReadRecord, classify_storage_error,
 };
 use crate::storage::{
     FileLockRegistry, FilePresence, LockOutcome, OsFileSystem, RandomAccessStream, StorageBackend,
@@ -16,9 +17,14 @@ use crate::storage::{
 };
 use crate::types::{
     ASCII_CR, ASCII_FF, ASCII_LF, ASCII_NUL, AccessMode, AdvancingPhase, AdvancingSpec,
-    CloseDisposition, FileOptionality, FileOrganization, LineTerminator, LockMode,
-    NullEscapePolicy, OpenMode, RecordLayout, ReelMediumKind, TrailingSpacePolicy,
+    CarriageControlTracker, CloseDisposition, ControlCharValidationPolicy, DeleteFileMissingPolicy,
+    FileOptionality, FileOrganization, LineSequentialIoPolicy, LineSplitPolicy, LineTerminator,
+    LockMode, NullEscapePolicy, OpenMode, RecordLayout, ReelMediumKind, TabHandlingPolicy,
+    TrailingSpacePolicy,
 };
+
+/// ASCII horizontal tab byte (`0x09`).
+const ASCII_TAB: u8 = 0x09;
 
 /// Configuration of a [`LineSequentialFileEngine`].
 #[derive(Debug, Clone)]
@@ -37,6 +43,16 @@ pub struct LineSequentialConfig {
     pub trailing_spaces: TrailingSpacePolicy,
     /// Control-byte NUL escaping (`RawBytes` vs `NullPrefixControlBytes` for `COB_LS_NULLS`).
     pub null_escapes: NullEscapePolicy,
+    /// `OPEN I-O` and `REWRITE` policy (`ForbidIo37` vs `AllowInPlaceRewrite`).
+    pub io_policy: LineSequentialIoPolicy,
+    /// Long-line splitting vs truncation policy (`COB_LS_SPLIT`).
+    pub split_policy: LineSplitPolicy,
+    /// 8-column tab compression/expansion policy (`COB_LS_INSTAB`).
+    pub tab_policy: TabHandlingPolicy,
+    /// Control-character validation policy (`COB_LS_VALIDATE`).
+    pub control_validation: ControlCharValidationPolicy,
+    /// Stateful `Micro Focus` `LINE ADVANCING` carriage-control framing flag.
+    pub mf_line_advancing: bool,
     /// Physical medium kind (`NonReelDisk` vs `ReelTape`).
     pub medium: ReelMediumKind,
     /// File-sharing lock mode (`Automatic`, `Manual`, `Exclusive`).
@@ -65,6 +81,11 @@ impl LineSequentialConfig {
             write_terminator: LineTerminator::Lf,
             trailing_spaces: TrailingSpacePolicy::StripTrailingSpaces,
             null_escapes: NullEscapePolicy::RawBytes,
+            io_policy: LineSequentialIoPolicy::ForbidIo37,
+            split_policy: LineSplitPolicy::TruncateWithStatus04,
+            tab_policy: TabHandlingPolicy::PreserveLiteralBytes,
+            control_validation: ControlCharValidationPolicy::AllowAllBytes,
+            mf_line_advancing: false,
             medium: ReelMediumKind::NonReelDisk,
             lock_mode: LockMode::Automatic,
         }
@@ -76,6 +97,8 @@ impl LineSequentialConfig {
 pub struct LineReadOutcome {
     /// Resulting two-character `FILE STATUS` (`"00"`, `"04"`, `"10"`, `"30"`, `"46"`, `"47"`).
     pub status: FileStatusCode,
+    /// Whether `COB_LS_SPLIT` split an oversized line with dialect status `"06"`.
+    pub split_warning_06: bool,
     /// Space-padded (for `Fixed`) or active (for `Varying`) record bytes.
     pub record: Option<Vec<u8>>,
     /// Decoded logical character length clamped to `max_bytes` (`DEPENDING ON` target value).
@@ -91,8 +114,12 @@ enum ActiveLineHandle {
         stream: Box<dyn RandomAccessStream>,
         /// Single-byte pushback slot used when peeking `LF` after `CR` (`CRLF` framing).
         peeked_byte: Option<u8>,
-        /// Monotonically incremented 0-based logical line counter.
-        lines_read: u64,
+        /// Current physical stream byte offset (`read_bytes` + `write_bytes` total).
+        raw_offset: u64,
+        /// Remaining unconsumed tail bytes from a prior `COB_LS_SPLIT` `READ`.
+        pending_split_tail: Option<Vec<u8>>,
+        /// Stateful `CR`/`LF`/`FF` carriage-control tracker for `LINE ADVANCING`.
+        cc_tracker: CarriageControlTracker,
     },
     /// Opened `INPUT` on a non-existent `SELECT OPTIONAL` file (`"05"` -> `"10"` on first `READ`).
     OptionalAbsentInput,
@@ -160,20 +187,28 @@ impl LineSequentialFileEngine {
         }
     }
 
+    /// Returns a mutable reference to this engine's [`LineSequentialConfig`] for pre-`OPEN` environment refreshes.
+    pub const fn config_mut(&mut self) -> &mut LineSequentialConfig {
+        &mut self.config
+    }
+
     /// Returns the most recently recorded [`FileStatusCode`] on this connector.
     #[must_use]
     pub const fn last_status(&self) -> FileStatusCode {
         self.state.last_status_code()
     }
 
-    /// Executes `OPEN {INPUT | OUTPUT | EXTEND}` (`OPEN I-O` returns `"37"` on `LINE SEQUENTIAL`).
+    /// Executes `OPEN {INPUT | OUTPUT | I-O | EXTEND}` honoring `config.io_policy`.
     ///
     /// # Arguments
     ///
     /// * `path` - Resolved filesystem path.
     /// * `mode` - Requested [`OpenMode`].
     pub fn open(&mut self, path: &Path, mode: OpenMode) -> FileStatusCode {
-        if let PrecheckOutcome::Rejected(kind) = self.state.precheck_open(mode) {
+        if let PrecheckOutcome::Rejected(kind) = self
+            .state
+            .precheck_open_with_ls_io(mode, self.config.io_policy)
+        {
             return kind.code();
         }
         if let LockOutcome::Denied(kind) =
@@ -205,6 +240,11 @@ impl LineSequentialFileEngine {
         }
 
         let (req, success_kind) = select_line_open_request(mode, exists);
+        let io_ctx = if mode == OpenMode::Output || exists == FilePresence::Absent {
+            IoErrorContext::OpenCreate
+        } else {
+            IoErrorContext::Open
+        };
         match self.backend.open_stream(path, req) {
             Ok(stream) => {
                 self.session = Some(LineSession {
@@ -212,20 +252,52 @@ impl LineSequentialFileEngine {
                     handle: ActiveLineHandle::Stream {
                         stream,
                         peeked_byte: None,
-                        lines_read: 0,
+                        raw_offset: 0,
+                        pending_split_tail: None,
+                        cc_tracker: CarriageControlTracker::new(),
                     },
                 });
                 self.state.commit_open(mode, success_kind)
             }
             Err(err) => {
                 self.locks.unregister_close(path, self.config.connector_id);
-                let kind = classify_storage_error(&err, IoErrorContext::Open);
+                let kind = classify_storage_error(&err, io_ctx);
                 self.state.record_status(kind)
             }
         }
     }
 
-    /// Reads the next `LF`- or `CRLF`-delimited logical record, unescaping `COB_LS_NULLS` if enabled.
+    /// Updates dynamic runtime `LINE SEQUENTIAL` options (`COB_LS_FIXED`, `COB_LS_NULLS`, `COB_LS_SPLIT`, `COB_LS_INSTAB`).
+    ///
+    /// # Arguments
+    ///
+    /// * `trailing_spaces` - Trailing space policy.
+    /// * `null_escapes` - Control-byte NUL escape policy.
+    /// * `split_policy` - Long-line splitting policy.
+    /// * `tab_policy` - 8-column tab handling policy.
+    pub fn set_runtime_policies(
+        &mut self,
+        trailing_spaces: TrailingSpacePolicy,
+        null_escapes: NullEscapePolicy,
+        split_policy: LineSplitPolicy,
+        tab_policy: TabHandlingPolicy,
+    ) {
+        self.config.trailing_spaces = trailing_spaces;
+        self.config.null_escapes = null_escapes;
+        self.config.split_policy = split_policy;
+        self.config.tab_policy = tab_policy;
+    }
+
+    /// Updates the dynamic `COB_LS_VALIDATE` control-character validation policy.
+    ///
+    /// # Arguments
+    ///
+    /// * `validation` - Control-character validation policy.
+    pub fn set_control_validation(&mut self, validation: ControlCharValidationPolicy) {
+        self.config.control_validation = validation;
+    }
+
+    /// Reads the next `LF`- or `CRLF`-delimited logical record, honoring `COB_LS_NULLS`, `COB_LS_SPLIT`, `COB_LS_INSTAB`, and `COB_LS_VALIDATE`.
     pub fn read_next(&mut self) -> LineReadOutcome {
         let precheck = self.state.precheck_sequential_read();
         let Some(session) = self.session.as_mut() else {
@@ -235,54 +307,83 @@ impl LineSequentialFileEngine {
             return empty_line_read(kind.code());
         }
 
-        let (stream, peeked_byte, lines_read) = match &mut session.handle {
+        let (stream, peeked_byte, raw_offset, pending_split_tail) = match &mut session.handle {
             ActiveLineHandle::OptionalAbsentInput => {
                 return empty_line_read(self.state.latch_at_end(FileStatusKind::AtEnd10));
             }
             ActiveLineHandle::Stream {
                 stream,
                 peeked_byte,
-                lines_read,
-            } => (stream, peeked_byte, lines_read),
+                raw_offset,
+                pending_split_tail,
+                ..
+            } => (stream, peeked_byte, raw_offset, pending_split_tail),
         };
 
-        let decoded_line =
-            match read_logical_line(stream.as_mut(), peeked_byte, self.config.null_escapes) {
-                Ok(None) => {
-                    return empty_line_read(self.state.latch_at_end(FileStatusKind::AtEnd10));
-                }
-                Ok(Some(bytes)) => bytes,
-                Err(LineDecodeError::TruncatedNullEscape) => {
-                    return empty_line_read(
-                        self.state.record_status(FileStatusKind::PermanentError30),
-                    );
-                }
-                Err(LineDecodeError::Storage(err)) => {
-                    let kind = classify_storage_error(&err, IoErrorContext::GeneralIo);
-                    return empty_line_read(self.state.record_status(kind));
-                }
-            };
+        let effective_validation = if self.config.null_escapes == NullEscapePolicy::RawBytes {
+            self.config.control_validation
+        } else {
+            ControlCharValidationPolicy::AllowAllBytes
+        };
 
-        let line_idx = *lines_read;
-        *lines_read = lines_read.saturating_add(1);
+        if let Some(tail) = pending_split_tail.take() {
+            return format_decoded_line(
+                self.config.record_layout,
+                (self.config.split_policy, effective_validation),
+                &mut self.state,
+                (u64::MAX, 0),
+                tail,
+                pending_split_tail,
+            );
+        }
+
+        let raw_start = logical_offset(*raw_offset, *peeked_byte);
+        let (decoded_raw, raw_payload_bytes) = match read_logical_line(
+            stream.as_mut(),
+            peeked_byte,
+            raw_offset,
+            self.config.null_escapes,
+        ) {
+            Ok(None) => {
+                return empty_line_read(self.state.latch_at_end(FileStatusKind::AtEnd10));
+            }
+            Ok(Some(pair)) => pair,
+            Err(LineDecodeError::TruncatedNullEscape) => {
+                return empty_line_read(self.state.record_status(FileStatusKind::PermanentError30));
+            }
+            Err(LineDecodeError::Storage(err)) => {
+                let kind = classify_storage_error(&err, IoErrorContext::GeneralIo);
+                return empty_line_read(self.state.record_status(kind));
+            }
+        };
+
+        let decoded_line = expand_tabs_8col(&decoded_raw, self.config.tab_policy);
         format_decoded_line(
             self.config.record_layout,
+            (self.config.split_policy, effective_validation),
             &mut self.state,
-            line_idx,
+            (raw_start, raw_payload_bytes),
             decoded_line,
+            pending_split_tail,
         )
     }
 
-    /// Writes a logical record formatted with trailing-space policy, `COB_LS_NULLS`, and `advancing`.
+    /// Writes a logical record formatted with trailing-space policy, `COB_LS_INSTAB`, `COB_LS_NULLS`, `COB_LS_VALIDATE`, and `advancing`.
     ///
     /// # Arguments
     ///
-    /// * `record` - Record payload slice (validated against `RecordLayout` bounds else `"44"`).
+    /// * `record` - Record payload slice.
     /// * `advancing` - Line/page carriage control (`DefaultSingleLine` emits `write_terminator`).
     pub fn write_record(&mut self, record: &[u8], advancing: AdvancingSpec) -> FileStatusCode {
         let precheck = self.state.precheck_write();
         let Some(LineSession {
-            handle: ActiveLineHandle::Stream { stream, .. },
+            handle:
+                ActiveLineHandle::Stream {
+                    stream,
+                    raw_offset,
+                    cc_tracker,
+                    ..
+                },
             ..
         }) = self.session.as_mut()
         else {
@@ -291,21 +392,44 @@ impl LineSequentialFileEngine {
         if let PrecheckOutcome::Rejected(kind) = precheck {
             return kind.code();
         }
-        if !self.config.record_layout.accepts_write_len(record.len()) {
+        let max_len = self.config.record_layout.max_bytes();
+        if self.config.io_policy == LineSequentialIoPolicy::ForbidIo37
+            && !self.config.record_layout.accepts_write_len(record.len())
+        {
             return self
                 .state
                 .record_status(FileStatusKind::RewriteLengthMismatch44);
         }
-
-        let trimmed = match self.config.trailing_spaces {
-            TrailingSpacePolicy::PreserveFixedSpaces => record,
-            TrailingSpacePolicy::StripTrailingSpaces => strip_trailing_ascii_spaces(record),
+        let clamped = record.get(..record.len().min(max_len)).unwrap_or(record);
+        if self.config.null_escapes == NullEscapePolicy::RawBytes
+            && self.config.control_validation
+                == ControlCharValidationPolicy::ValidateControlBytes09And71
+        {
+            let checked = match self.config.trailing_spaces {
+                TrailingSpacePolicy::StripTrailingSpaces => strip_trailing_ascii_spaces(clamped),
+                TrailingSpacePolicy::PreserveFixedSpaces => clamped,
+            };
+            if contains_disallowed_control_byte(checked) {
+                return self.state.record_ascii_status(*b"71");
+            }
+        }
+        let encoded = encode_line_payload(
+            clamped,
+            self.config.trailing_spaces,
+            self.config.tab_policy,
+            self.config.null_escapes,
+        );
+        let framed = if self.config.mf_line_advancing {
+            cc_tracker.frame_record(&encoded, advancing)
+        } else {
+            frame_line_write(&encoded, advancing, self.config.write_terminator)
         };
-        let escaped = encode_null_escapes(trimmed, self.config.null_escapes);
-        let framed = frame_line_write(&escaped, advancing, self.config.write_terminator);
 
         match stream.write_bytes(&framed) {
-            Ok(()) => self.state.record_status(FileStatusKind::Success00),
+            Ok(()) => {
+                *raw_offset = raw_offset.saturating_add(framed.len() as u64);
+                self.state.record_status(FileStatusKind::Success00)
+            }
             Err(err) => {
                 let kind = classify_storage_error(&err, IoErrorContext::SequentialWrite);
                 self.state.record_status(kind)
@@ -313,7 +437,70 @@ impl LineSequentialFileEngine {
         }
     }
 
-    /// Rejects `REWRITE` on `LINE SEQUENTIAL` with `"49"` (since `LINE SEQUENTIAL` cannot open `I-O`).
+    /// Executes in-place `REWRITE` on an `OPEN I-O` `LINE SEQUENTIAL` file (when `AllowInPlaceRewrite` is active).
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - Replacement record payload slice.
+    pub fn rewrite_record(&mut self, record: &[u8]) -> FileStatusCode {
+        if self.config.io_policy == LineSequentialIoPolicy::ForbidIo37 {
+            return self.rewrite_unsupported();
+        }
+        let precheck = self.state.precheck_rewrite_or_delete();
+        let Some(LineSession {
+            handle:
+                ActiveLineHandle::Stream {
+                    stream,
+                    peeked_byte,
+                    raw_offset,
+                    ..
+                },
+            ..
+        }) = self.session.as_mut()
+        else {
+            return self.state.last_status_code();
+        };
+        let prior = match precheck {
+            MutationPrecheckOutcome::Rejected(kind) => return kind.code(),
+            MutationPrecheckOutcome::Allowed(Some(p)) => p,
+            MutationPrecheckOutcome::Allowed(None) => {
+                return self.state.record_status(FileStatusKind::NoPriorRead43);
+            }
+        };
+        if prior.position_key == u64::MAX {
+            return self
+                .state
+                .record_status(FileStatusKind::RewriteLengthMismatch44);
+        }
+        let max_len = self.config.record_layout.max_bytes();
+        let clamped = record.get(..record.len().min(max_len)).unwrap_or(record);
+        let mut encoded = encode_line_payload(
+            clamped,
+            self.config.trailing_spaces,
+            self.config.tab_policy,
+            self.config.null_escapes,
+        );
+        if encoded.len() > prior.framed_len {
+            return self
+                .state
+                .record_status(FileStatusKind::RewriteLengthMismatch44);
+        }
+        encoded.resize(prior.framed_len, b' ');
+        let saved_pos = logical_offset(*raw_offset, *peeked_byte);
+        *peeked_byte = None;
+        *raw_offset = saved_pos;
+        if let Err(err) = stream
+            .seek_pos(SeekFrom::Start(prior.position_key))
+            .and_then(|_| stream.write_bytes(&encoded))
+            .and_then(|()| stream.seek_pos(SeekFrom::Start(saved_pos)))
+        {
+            let kind = classify_storage_error(&err, IoErrorContext::GeneralIo);
+            return self.state.record_status(kind);
+        }
+        self.state.commit_mutation(FileStatusKind::Success00)
+    }
+
+    /// Rejects `REWRITE` on `LINE SEQUENTIAL` with `"49"` when `ForbidIo37` is active.
     pub fn rewrite_unsupported(&mut self) -> FileStatusCode {
         self.state
             .record_status(FileStatusKind::RewriteDeleteWrongOpenMode49)
@@ -358,6 +545,78 @@ impl LineSequentialFileEngine {
         }
         status
     }
+
+    /// Flushes buffered writes to the underlying storage handle (`COB_SYNC`).
+    pub fn sync_flush(&mut self) -> FileStatusCode {
+        if let Some(LineSession {
+            handle: ActiveLineHandle::Stream { stream, .. },
+            ..
+        }) = self.session.as_mut()
+            && let Err(err) = stream.flush_bytes()
+        {
+            let kind = classify_storage_error(&err, IoErrorContext::GeneralIo);
+            return self.state.record_status(kind);
+        }
+        FileStatusKind::Success00.code()
+    }
+
+    /// Deletes `path` when closed (`DELETE FILE`), honoring `policy` when `path` is missing.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Target filesystem path.
+    /// * `policy` - Missing-file status convention (`"05"` vs `[b'9', 13]`).
+    pub fn delete_file_with_policy(
+        &mut self,
+        path: &Path,
+        policy: DeleteFileMissingPolicy,
+    ) -> [u8; 2] {
+        if let PrecheckOutcome::Rejected(kind) = self.state.precheck_open(OpenMode::Output) {
+            return *kind.code().as_bytes();
+        }
+        match self.backend.remove_path(path) {
+            Ok(()) => *self
+                .state
+                .record_status(FileStatusKind::Success00)
+                .as_bytes(),
+            Err(CoblangError::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
+                let _ = self
+                    .state
+                    .record_status(FileStatusKind::SuccessOptionalFile05);
+                policy.missing_status_bytes()
+            }
+            Err(err) => {
+                let kind = classify_storage_error(&err, IoErrorContext::Open);
+                *self.state.record_status(kind).as_bytes()
+            }
+        }
+    }
+}
+
+/// Checks whether `slice` contains any ASCII control byte `< 0x20` other than `0x09` (`TAB`).
+///
+/// # Arguments
+///
+/// * `slice` - Candidate payload slice.
+#[must_use]
+fn contains_disallowed_control_byte(slice: &[u8]) -> bool {
+    slice.iter().any(|&b| b < b' ' && b != ASCII_TAB)
+}
+
+/// Scrubs disallowed control bytes (`< 0x20` excluding `0x09` `TAB`) in `slice` to `b' '`, returning `true` if any were replaced.
+///
+/// # Arguments
+///
+/// * `slice` - Mutable payload slice to inspect and scrub.
+fn scrub_disallowed_control_bytes(slice: &mut [u8]) -> bool {
+    let mut found = false;
+    for byte in slice.iter_mut() {
+        if *byte < b' ' && *byte != ASCII_TAB {
+            *byte = b' ';
+            found = true;
+        }
+    }
+    found
 }
 
 /// Constructs an empty [`LineReadOutcome`] with `status`.
@@ -369,8 +628,24 @@ impl LineSequentialFileEngine {
 const fn empty_line_read(status: FileStatusCode) -> LineReadOutcome {
     LineReadOutcome {
         status,
+        split_warning_06: false,
         record: None,
         actual_len: None,
+    }
+}
+
+/// Returns the current logical stream position accounting for `peeked_byte`.
+///
+/// # Arguments
+///
+/// * `raw_offset` - Tracked physical stream offset.
+/// * `peeked_byte` - Single-byte pushback slot.
+#[must_use]
+const fn logical_offset(raw_offset: u64, peeked_byte: Option<u8>) -> u64 {
+    if peeked_byte.is_some() {
+        raw_offset.saturating_sub(1)
+    } else {
+        raw_offset
     }
 }
 
@@ -378,17 +653,26 @@ const fn empty_line_read(status: FileStatusCode) -> LineReadOutcome {
 ///
 /// # Arguments
 ///
-/// * `mode` - Validated [`OpenMode`] (`Input`, `Output`, or `Extend`).
+/// * `mode` - Validated [`OpenMode`] (`Input`, `Output`, `Io`, or `Extend`).
 /// * `exists` - Pre-checked [`FilePresence`].
 #[must_use]
 const fn select_line_open_request(
     mode: OpenMode,
     exists: FilePresence,
 ) -> (StorageOpenRequest, FileStatusKind) {
-    if matches!(mode, OpenMode::Input) {
-        (StorageOpenRequest::ReadOnly, FileStatusKind::Success00)
-    } else if matches!(mode, OpenMode::Extend) {
-        match exists {
+    match mode {
+        OpenMode::Input => (StorageOpenRequest::ReadOnly, FileStatusKind::Success00),
+        OpenMode::Io => match exists {
+            FilePresence::Present => (
+                StorageOpenRequest::ReadWriteExisting,
+                FileStatusKind::Success00,
+            ),
+            FilePresence::Absent => (
+                StorageOpenRequest::ReadWriteCreate,
+                FileStatusKind::SuccessOptionalFile05,
+            ),
+        },
+        OpenMode::Extend => match exists {
             FilePresence::Present => (
                 StorageOpenRequest::AppendExisting,
                 FileStatusKind::Success00,
@@ -397,56 +681,93 @@ const fn select_line_open_request(
                 StorageOpenRequest::AppendCreate,
                 FileStatusKind::SuccessOptionalFile05,
             ),
-        }
-    } else {
-        (
+        },
+        OpenMode::Output => (
             StorageOpenRequest::CreateTruncateWrite,
             FileStatusKind::Success00,
-        )
+        ),
     }
 }
 
-/// Materializes a decoded `LINE SEQUENTIAL` record according to `layout` (`"00"` vs `"04"`).
+/// Materializes a decoded `LINE SEQUENTIAL` record according to `layout`, `split_policy`, and `COB_LS_VALIDATE`.
 ///
 /// # Arguments
 ///
 /// * `layout` - Connector [`RecordLayout`].
+/// * `policies` - `(split_policy, control_validation)` pair.
 /// * `state` - Connector state machine.
-/// * `line_idx` - Zero-based logical line index.
+/// * `raw_span` - `(raw_start_offset, raw_payload_byte_len)` of the physical line.
 /// * `decoded_line` - Decoded unescaped line bytes.
+/// * `pending_split_tail` - Output slot receiving overflow bytes when `COB_LS_SPLIT` splits a line.
 fn format_decoded_line(
     layout: RecordLayout,
+    policies: (LineSplitPolicy, ControlCharValidationPolicy),
     state: &mut ConnectorStateMachine,
-    line_idx: u64,
+    raw_span: (u64, usize),
     mut decoded_line: Vec<u8>,
+    pending_split_tail: &mut Option<Vec<u8>>,
 ) -> LineReadOutcome {
+    let (split_policy, control_validation) = policies;
+    let (raw_start, raw_payload_len) = raw_span;
+    let max_cap = layout.max_bytes();
+    let raw_len = decoded_line.len();
+    let (status_kind, split_warning_06) = if raw_len > max_cap {
+        match split_policy {
+            LineSplitPolicy::TruncateWithStatus04 => {
+                decoded_line.truncate(max_cap);
+                (FileStatusKind::SuccessRecordLengthMismatch04, false)
+            }
+            LineSplitPolicy::SplitWithStatus06 => {
+                let tail = decoded_line.split_off(max_cap);
+                *pending_split_tail = Some(tail);
+                (FileStatusKind::Success00, true)
+            }
+            LineSplitPolicy::SplitWithStatus00 => {
+                let tail = decoded_line.split_off(max_cap);
+                *pending_split_tail = Some(tail);
+                (FileStatusKind::Success00, false)
+            }
+        }
+    } else {
+        (FileStatusKind::Success00, false)
+    };
+    let copy_len = raw_len.min(max_cap);
+    let bad_ctrl_09 = control_validation
+        == ControlCharValidationPolicy::ValidateControlBytes09And71
+        && scrub_disallowed_control_bytes(&mut decoded_line);
+    let pos_key = if pending_split_tail.is_some() {
+        u64::MAX
+    } else {
+        raw_start
+    };
     match layout {
         RecordLayout::Fixed {
             record_len,
             padding_byte,
         } => {
             let fixed_len = record_len.get();
-            let raw_len = decoded_line.len();
-            let status_kind = if raw_len > fixed_len {
-                FileStatusKind::SuccessRecordLengthMismatch04
-            } else {
-                FileStatusKind::Success00
-            };
             let mut rec = vec![padding_byte; fixed_len];
-            let copy_len = raw_len.min(fixed_len);
             for (dst, &src) in rec.iter_mut().zip(decoded_line.iter().take(copy_len)) {
                 *dst = src;
             }
-            let status = state.commit_read_success(
+            let base_status = state.commit_read_success(
                 PriorReadRecord {
-                    position_key: line_idx,
+                    position_key: pos_key,
                     payload_len: fixed_len,
-                    framed_len: fixed_len,
+                    framed_len: raw_payload_len,
                 },
                 status_kind,
             );
+            let status = if bad_ctrl_09 {
+                state.record_ascii_status(*b"09")
+            } else if split_warning_06 {
+                state.record_ascii_status(*b"06")
+            } else {
+                base_status
+            };
             LineReadOutcome {
                 status,
+                split_warning_06,
                 record: Some(rec),
                 actual_len: Some(copy_len),
             }
@@ -454,30 +775,29 @@ fn format_decoded_line(
         RecordLayout::Varying {
             min_len, max_len, ..
         } => {
-            let raw_len = decoded_line.len();
-            let status_kind = if raw_len > max_len.get() {
-                FileStatusKind::SuccessRecordLengthMismatch04
-            } else {
-                FileStatusKind::Success00
-            };
-            if decoded_line.len() > max_len.get() {
-                decoded_line.truncate(max_len.get());
-            } else if decoded_line.len() < min_len.get() {
-                decoded_line.resize(min_len.get(), b' ');
+            if decoded_line.len() < min_len.get().min(max_len.get()) {
+                decoded_line.resize(min_len.get().min(max_len.get()), b' ');
             }
-            let actual = decoded_line.len();
-            let status = state.commit_read_success(
+            let base_status = state.commit_read_success(
                 PriorReadRecord {
-                    position_key: line_idx,
-                    payload_len: actual,
-                    framed_len: actual,
+                    position_key: pos_key,
+                    payload_len: copy_len,
+                    framed_len: raw_payload_len,
                 },
                 status_kind,
             );
+            let status = if bad_ctrl_09 {
+                state.record_ascii_status(*b"09")
+            } else if split_warning_06 {
+                state.record_ascii_status(*b"06")
+            } else {
+                base_status
+            };
             LineReadOutcome {
                 status,
+                split_warning_06,
                 record: Some(decoded_line),
-                actual_len: Some(actual),
+                actual_len: Some(copy_len),
             }
         }
     }
@@ -492,44 +812,55 @@ enum LineDecodeError {
     TruncatedNullEscape,
 }
 
-/// Reads a single byte from `stream`, honoring `peeked_byte` if buffered.
+/// Reads a single byte from `stream`, honoring `peeked_byte` if buffered and updating `raw_offset`.
 ///
 /// # Arguments
 ///
 /// * `stream` - Source stream.
 /// * `peeked_byte` - Single-byte lookahead slot.
+/// * `raw_offset` - Tracked physical byte offset.
 fn read_next_byte(
     stream: &mut dyn RandomAccessStream,
     peeked_byte: &mut Option<u8>,
+    raw_offset: &mut u64,
 ) -> coblang_common::Result<Option<u8>> {
     if let Some(b) = peeked_byte.take() {
         return Ok(Some(b));
     }
     let mut one = [0_u8; 1];
     let n = stream.read_bytes(&mut one)?;
-    if n == 0 { Ok(None) } else { Ok(Some(one[0])) }
+    if n == 0 {
+        Ok(None)
+    } else {
+        *raw_offset = raw_offset.saturating_add(1);
+        Ok(Some(one[0]))
+    }
 }
 
-/// Decodes one `LF`- or `CRLF`-delimited line (or `None` at clean EOF).
+/// Decodes one `LF`- or `CRLF`-delimited line plus its raw payload byte length before the delimiter.
 ///
 /// # Arguments
 ///
 /// * `stream` - Source stream.
 /// * `peeked_byte` - Single-byte lookahead slot.
+/// * `raw_offset` - Tracked physical byte offset.
 /// * `null_policy` - Active `COB_LS_NULLS` unescaping policy.
 fn read_logical_line(
     stream: &mut dyn RandomAccessStream,
     peeked_byte: &mut Option<u8>,
+    raw_offset: &mut u64,
     null_policy: NullEscapePolicy,
-) -> Result<Option<Vec<u8>>, LineDecodeError> {
+) -> Result<Option<(Vec<u8>, usize)>, LineDecodeError> {
     let mut out = Vec::new();
+    let mut raw_payload_bytes = 0_usize;
     let mut saw_any_byte = false;
 
     loop {
-        let next = read_next_byte(stream, peeked_byte).map_err(LineDecodeError::Storage)?;
+        let next =
+            read_next_byte(stream, peeked_byte, raw_offset).map_err(LineDecodeError::Storage)?;
         let Some(b) = next else {
             return if saw_any_byte {
-                Ok(Some(out))
+                Ok(Some((out, raw_payload_bytes)))
             } else {
                 Ok(None)
             };
@@ -537,30 +868,120 @@ fn read_logical_line(
         saw_any_byte = true;
 
         if null_policy == NullEscapePolicy::NullPrefixControlBytes && b == ASCII_NUL {
-            let escaped = read_next_byte(stream, peeked_byte).map_err(LineDecodeError::Storage)?;
+            let escaped = read_next_byte(stream, peeked_byte, raw_offset)
+                .map_err(LineDecodeError::Storage)?;
             let Some(ctrl) = escaped else {
                 return Err(LineDecodeError::TruncatedNullEscape);
             };
+            raw_payload_bytes += 2;
             out.push(ctrl);
             continue;
         }
 
         if b == ASCII_LF {
-            return Ok(Some(out));
+            return Ok(Some((out, raw_payload_bytes)));
         }
 
         if b == ASCII_CR {
-            let after_cr = read_next_byte(stream, peeked_byte).map_err(LineDecodeError::Storage)?;
+            let after_cr = read_next_byte(stream, peeked_byte, raw_offset)
+                .map_err(LineDecodeError::Storage)?;
             if let Some(following) = after_cr
                 && following != ASCII_LF
             {
                 *peeked_byte = Some(following);
             }
-            return Ok(Some(out));
+            return Ok(Some((out, raw_payload_bytes)));
         }
 
+        raw_payload_bytes += 1;
         out.push(b);
     }
+}
+
+/// Expands `0x09` tabs to spaces aligned to 8-column boundaries when `InsertAndExpandTabs` is active.
+///
+/// # Arguments
+///
+/// * `line` - Raw decoded line bytes.
+/// * `policy` - Active [`TabHandlingPolicy`].
+#[must_use]
+fn expand_tabs_8col(line: &[u8], policy: TabHandlingPolicy) -> Vec<u8> {
+    if policy == TabHandlingPolicy::PreserveLiteralBytes || !line.contains(&ASCII_TAB) {
+        return line.to_vec();
+    }
+    let mut out = Vec::with_capacity(line.len() + 8);
+    for &b in line {
+        if b == ASCII_TAB {
+            let spaces = 8 - (out.len() % 8);
+            out.extend(core::iter::repeat_n(b' ', spaces));
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// Encodes a logical `LINE SEQUENTIAL` payload with trailing-space stripping, `COB_LS_INSTAB`, and `COB_LS_NULLS`.
+///
+/// # Arguments
+///
+/// * `record` - Clamped record bytes.
+/// * `trailing_spaces` - Trailing-space policy.
+/// * `tab_policy` - 8-column tab compression policy.
+/// * `null_escapes` - Control-byte NUL escape policy.
+#[must_use]
+fn encode_line_payload(
+    record: &[u8],
+    trailing_spaces: TrailingSpacePolicy,
+    tab_policy: TabHandlingPolicy,
+    null_escapes: NullEscapePolicy,
+) -> Vec<u8> {
+    let trimmed = match trailing_spaces {
+        TrailingSpacePolicy::PreserveFixedSpaces => record,
+        TrailingSpacePolicy::StripTrailingSpaces => strip_trailing_ascii_spaces(record),
+    };
+    let tabbed = compress_spaces_to_tabs_8col(trimmed, tab_policy);
+    encode_null_escapes(&tabbed, null_escapes)
+}
+
+/// Compresses runs of `>= 2` spaces reaching 8-column stops into `0x09` tabs (`COB_LS_INSTAB`).
+///
+/// # Arguments
+///
+/// * `record` - Space-processed record slice.
+/// * `policy` - Active [`TabHandlingPolicy`].
+#[must_use]
+fn compress_spaces_to_tabs_8col(record: &[u8], policy: TabHandlingPolicy) -> Vec<u8> {
+    if policy == TabHandlingPolicy::PreserveLiteralBytes {
+        return record.to_vec();
+    }
+    let mut out = Vec::with_capacity(record.len());
+    let mut pending_spaces = 0_usize;
+    for (idx, &raw_b) in record.iter().enumerate() {
+        let b = if raw_b == ASCII_TAB { b' ' } else { raw_b };
+        let col_after = idx + 1;
+        if b == b' ' {
+            pending_spaces += 1;
+            if col_after % 8 == 0 {
+                if pending_spaces >= 2 {
+                    out.push(ASCII_TAB);
+                } else {
+                    out.push(b' ');
+                }
+                pending_spaces = 0;
+            }
+        } else {
+            if pending_spaces > 0 {
+                out.extend(core::iter::repeat_n(b' ', pending_spaces));
+                pending_spaces = 0;
+            }
+            out.push(b);
+        }
+    }
+    if pending_spaces > 0 {
+        out.extend(core::iter::repeat_n(b' ', pending_spaces));
+    }
+    out
 }
 
 /// Strips trailing `0x20` space bytes from `record`.

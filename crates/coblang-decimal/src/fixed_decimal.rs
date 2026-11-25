@@ -390,10 +390,31 @@ impl FixedDecimal {
     ///
     /// Returns [`CoblangError::DecimalDomain`] if combined scale underflows `-76` without representable shift.
     pub fn checked_mul(&self, rhs: &Self) -> Result<(Self, SizeErrorStatus)> {
-        let Some(prod) = self.mantissa.checked_mul(rhs.mantissa) else {
-            return Ok((*self, SizeErrorStatus::Overflowed));
+        let mut lhs_cur = *self;
+        let mut rhs_cur = *rhs;
+        let prod = if let Some(p) = lhs_cur.mantissa.checked_mul(rhs_cur.mantissa) {
+            p
+        } else {
+            let ten = Uint256::from_u64(10);
+            loop {
+                if lhs_cur.scale <= 0 && rhs_cur.scale <= 0 {
+                    return Ok((*self, SizeErrorStatus::Overflowed));
+                }
+                if lhs_cur.scale >= rhs_cur.scale {
+                    let (q, _) = lhs_cur.mantissa.magnitude().checked_div_rem(ten)?;
+                    lhs_cur.mantissa = SignedInt256::from_parts(q, lhs_cur.mantissa.sign());
+                    lhs_cur.scale -= 1;
+                } else {
+                    let (q, _) = rhs_cur.mantissa.magnitude().checked_div_rem(ten)?;
+                    rhs_cur.mantissa = SignedInt256::from_parts(q, rhs_cur.mantissa.sign());
+                    rhs_cur.scale -= 1;
+                }
+                if let Some(p) = lhs_cur.mantissa.checked_mul(rhs_cur.mantissa) {
+                    break p;
+                }
+            }
         };
-        let raw_scale = i32::from(self.scale) + i32::from(rhs.scale);
+        let raw_scale = i32::from(lhs_cur.scale) + i32::from(rhs_cur.scale);
         if raw_scale > i32::from(Self::MAX_INTERMEDIATE_SCALE) {
             let excess = u8::try_from(raw_scale - i32::from(Self::MAX_INTERMEDIATE_SCALE))
                 .unwrap_or(Uint256::MAX_DECIMAL_DIGITS);
@@ -555,10 +576,21 @@ impl FixedDecimal {
         if fit_status.is_error() {
             return Ok((fitted_q, Self::ZERO, fit_status));
         }
-        let (prod, prod_status) = fitted_q.checked_mul(divisor)?;
-        if prod_status.is_error() {
-            return Ok((fitted_q, Self::ZERO, prod_status));
-        }
+        let rem_quot = if mode == RoundingMode::Truncation {
+            fitted_q
+        } else {
+            let (trunc_raw_q, _) =
+                self.checked_div(divisor, q_scale.get(), RoundingMode::Truncation)?;
+            let (trunc_fitted_q, _) = trunc_raw_q.fit_to_picture(
+                q_digits,
+                q_scale,
+                q_signed,
+                RoundingMode::Truncation,
+                HighOrderPolicy::ModuloTruncate,
+            )?;
+            trunc_fitted_q
+        };
+        let (prod, _) = rem_quot.checked_mul(divisor)?;
         let (rem, rem_status) = self.checked_sub(&prod)?;
         Ok((fitted_q, rem, rem_status))
     }
@@ -596,9 +628,9 @@ impl FixedDecimal {
             ));
         }
 
-        // Check whether exponent is an exact integer in -64..=64.
+        // Check whether exponent is an exact integer in -255..=255.
         if let Some(int_exp) = exponent.to_exact_i32()
-            && (-64..=64).contains(&int_exp)
+            && (-255..=255).contains(&int_exp)
         {
             if int_exp == 0 {
                 return Self::from_i64(1).rescale(target_scale, mode);

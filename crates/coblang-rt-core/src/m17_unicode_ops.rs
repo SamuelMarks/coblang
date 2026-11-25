@@ -3,11 +3,13 @@
 
 #![deny(clippy::indexing_slicing)]
 
-use coblang_common::Result;
+use core::cmp::Ordering;
+
+use coblang_common::{CoblangError, Result};
 use coblang_hir::HirType;
 use coblang_pic::{
-    InspectMatchKind, Justification, MoveFieldDesc, MoveSource, StringFlowOutcome,
-    UnstringMatchMode, execute_move, pad_or_truncate_utf8_bytes_lossless,
+    InspectDirection, InspectMatchKind, Justification, MoveFieldDesc, MoveSource,
+    StringFlowOutcome, UnstringMatchMode, execute_move, pad_or_truncate_utf8_bytes_lossless,
 };
 
 use crate::m10_staging::{
@@ -123,10 +125,19 @@ fn materialize_operand_chars(
     target_len: usize,
     mode: CharUnitMode,
 ) -> Vec<char> {
+    let req = target_len.max(1);
     match op {
         StagedInspectOperand::FigurativeByte(b) => {
             let ch = char::from(*b);
-            vec![ch; target_len.max(1)]
+            vec![ch; req]
+        }
+        StagedInspectOperand::FigurativeAll(pat) => {
+            let unit = decode_operand_auto_chars(pat, mode);
+            if unit.is_empty() {
+                vec![' '; req]
+            } else {
+                unit.into_iter().cycle().take(req).collect()
+            }
         }
         StagedInspectOperand::Bytes(raw) => decode_operand_auto_chars(raw, mode),
     }
@@ -156,7 +167,7 @@ pub fn decode_operand_auto_chars(raw: &[u8], mode: CharUnitMode) -> Vec<char> {
     String::from_utf8_lossy(raw).chars().collect()
 }
 
-/// Computes `[start..end)` character window bounds inside `subject` for `after` / `before`.
+/// Computes `[start..end)` character window bounds inside `subject` for `after` / `before` under `direction`.
 ///
 /// # Arguments
 ///
@@ -164,36 +175,57 @@ pub fn decode_operand_auto_chars(raw: &[u8], mode: CharUnitMode) -> Vec<char> {
 /// * `after` - Optional `AFTER INITIAL` operand.
 /// * `before` - Optional `BEFORE INITIAL` operand.
 /// * `mode` - Active [`CharUnitMode`].
+/// * `direction` - [`InspectDirection`] (`Forward` vs `Backward`).
 #[must_use]
 fn resolve_char_window(
     subject: &[char],
     after: Option<&StagedInspectOperand>,
     before: Option<&StagedInspectOperand>,
     mode: CharUnitMode,
+    direction: InspectDirection,
 ) -> (usize, usize) {
-    let mut start = 0;
-    if let Some(af) = after {
-        let pat = materialize_operand_chars(af, 1, mode);
-        if pat.is_empty() {
-            return (subject.len(), subject.len());
+    match direction {
+        InspectDirection::Forward => {
+            let mut start = 0;
+            if let Some(af) = after {
+                let pat = materialize_operand_chars(af, 1, mode);
+                let Some(pos) = find_char_subslice(subject, &pat) else {
+                    return (0, 0);
+                };
+                start = pos + pat.len();
+            }
+            let mut end = subject.len();
+            if let Some(bf) = before {
+                let pat = materialize_operand_chars(bf, 1, mode);
+                if !pat.is_empty()
+                    && let Some(pos) = find_char_subslice(subject, &pat)
+                {
+                    end = pos;
+                }
+            }
+            if start >= end { (0, 0) } else { (start, end) }
         }
-        if let Some(pos) = find_char_subslice(subject, &pat) {
-            start = pos + pat.len();
-        } else {
-            return (subject.len(), subject.len());
+        InspectDirection::Backward => {
+            let mut end = subject.len();
+            if let Some(af) = after {
+                let pat = materialize_operand_chars(af, 1, mode);
+                let Some(pos) = rfind_char_subslice(subject, &pat) else {
+                    return (0, 0);
+                };
+                end = pos;
+            }
+            let mut start = 0;
+            if let Some(bf) = before {
+                let pat = materialize_operand_chars(bf, 1, mode);
+                if !pat.is_empty()
+                    && let Some(pos) = rfind_char_subslice(subject, &pat)
+                {
+                    start = pos + pat.len();
+                }
+            }
+            if start >= end { (0, 0) } else { (start, end) }
         }
     }
-    let tail = subject.get(start..).unwrap_or(&[]);
-    let mut end = subject.len();
-    if let Some(bf) = before {
-        let pat = materialize_operand_chars(bf, 1, mode);
-        if !pat.is_empty()
-            && let Some(rel) = find_char_subslice(tail, &pat)
-        {
-            end = start + rel;
-        }
-    }
-    (start, end)
 }
 
 /// Finds the first 0-based index where `needle` occurs inside `haystack`.
@@ -210,7 +242,24 @@ fn find_char_subslice(haystack: &[char], needle: &[char]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Executes staged `INSPECT` `TALLYING` and `REPLACING` clauses over `NATIONAL` or `UTF-8` `target`.
+/// Finds the last 0-based index where `needle` occurs inside `haystack`.
+///
+/// # Arguments
+///
+/// * `haystack` - Searched character slice.
+/// * `needle` - Non-empty pattern slice.
+#[must_use]
+fn rfind_char_subslice(haystack: &[char], needle: &[char]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let last_start = haystack.len() - needle.len();
+    (0..=last_start)
+        .rev()
+        .find(|&idx| haystack.get(idx..idx + needle.len()) == Some(needle))
+}
+
+/// Executes staged forward `INSPECT` `TALLYING` and `REPLACING` clauses over `NATIONAL` or `UTF-8` `target`.
 ///
 /// # Arguments
 ///
@@ -226,17 +275,224 @@ pub fn execute_unicode_inspect_tally_replace(
     replaces: &[StagedReplaceClause],
     deltas: &mut [i64],
 ) {
+    execute_unicode_inspect_tally_replace_with_direction(
+        target,
+        mode,
+        tallies,
+        replaces,
+        deltas,
+        InspectDirection::Forward,
+    );
+}
+
+/// Executes staged `INSPECT [BACKWARD]` `TALLYING` and `REPLACING` clauses over `NATIONAL` or `UTF-8` `target`.
+///
+/// # Arguments
+///
+/// * `target` - Mutable target field bytes.
+/// * `mode` - `NationalUtf16Le` or `Utf8Scalars`.
+/// * `tallies` - Staged [`StagedTallyClause`] slice.
+/// * `replaces` - Staged [`StagedReplaceClause`] slice.
+/// * `deltas` - Mutable counter delta accumulator slice.
+/// * `direction` - [`InspectDirection`] (`Forward` vs `Backward`).
+pub fn execute_unicode_inspect_tally_replace_with_direction(
+    target: &mut [u8],
+    mode: CharUnitMode,
+    tallies: &[StagedTallyClause],
+    replaces: &[StagedReplaceClause],
+    deltas: &mut [i64],
+    direction: InspectDirection,
+) {
     let mut chars = bytes_to_unit_chars(target, mode);
     if !tallies.is_empty() {
-        tally_unicode_chars(&chars, mode, tallies, deltas);
+        tally_unicode_chars(&chars, mode, tallies, deltas, direction);
     }
     if !replaces.is_empty() {
-        replace_unicode_chars(&mut chars, mode, replaces);
+        replace_unicode_chars(&mut chars, mode, replaces, direction);
         write_back_unicode_chars(target, &chars, mode);
     }
 }
 
-/// Executes `TALLYING` clauses over `chars` following ISO left-to-right scan semantics.
+/// Prepared per-clause Unicode window and `LEADING`/`TRAILING` state.
+#[derive(Debug, Clone)]
+struct PreparedUnicodeClause {
+    /// Inclusive window start character index.
+    ws: usize,
+    /// Exclusive window end character index.
+    we: usize,
+    /// Clause match mode.
+    kind: InspectMatchKind,
+    /// Decoded pattern characters.
+    pat: Vec<char>,
+    /// Next expected left-edge index for `LEADING`.
+    lead_next: Option<usize>,
+    /// Precomputed `TRAILING` boundary.
+    trail_bound: usize,
+    /// Whether `FIRST` has fired.
+    first_used: bool,
+}
+
+/// Precomputes [`PreparedUnicodeClause`] for one Unicode `INSPECT` clause.
+///
+/// # Arguments
+///
+/// * `chars` - Subject character slice.
+/// * `kind` - Clause [`InspectMatchKind`].
+/// * `pattern` - Pattern operand.
+/// * `bounds` - `(after, before)` window bounds.
+/// * `mode` - Active [`CharUnitMode`].
+/// * `direction` - [`InspectDirection`].
+#[must_use]
+fn prepare_unicode_clause(
+    chars: &[char],
+    kind: InspectMatchKind,
+    pattern: &StagedInspectOperand,
+    bounds: (Option<&StagedInspectOperand>, Option<&StagedInspectOperand>),
+    mode: CharUnitMode,
+    direction: InspectDirection,
+) -> PreparedUnicodeClause {
+    let (ws, we) = resolve_char_window(chars, bounds.0, bounds.1, mode, direction);
+    let pat = if kind == InspectMatchKind::Characters {
+        Vec::new()
+    } else {
+        materialize_operand_chars(pattern, 1, mode)
+    };
+    let wlen = we.saturating_sub(ws);
+    let lead_next = if kind == InspectMatchKind::Leading && !pat.is_empty() && wlen >= pat.len() {
+        match direction {
+            InspectDirection::Forward => Some(ws),
+            InspectDirection::Backward => Some(we - pat.len()),
+        }
+    } else {
+        None
+    };
+    let mut trail_bound = match direction {
+        InspectDirection::Forward => we,
+        InspectDirection::Backward => ws,
+    };
+    if kind == InspectMatchKind::Trailing && !pat.is_empty() && ws < we {
+        let win_slice = chars.get(ws..we).unwrap_or(&[]);
+        match direction {
+            InspectDirection::Forward => {
+                let mut end_off = win_slice.len();
+                while end_off >= pat.len()
+                    && win_slice.get(end_off - pat.len()..end_off) == Some(pat.as_slice())
+                {
+                    end_off -= pat.len();
+                }
+                trail_bound = ws + end_off;
+            }
+            InspectDirection::Backward => {
+                let mut off = 0;
+                while win_slice.get(off..off + pat.len()) == Some(pat.as_slice()) {
+                    off += pat.len();
+                }
+                trail_bound = ws + off;
+            }
+        }
+    }
+    PreparedUnicodeClause {
+        ws,
+        we,
+        kind,
+        pat,
+        lead_next,
+        trail_bound,
+        first_used: false,
+    }
+}
+
+/// Attempts to match `prep` at left-edge `pos` over `chars` under `direction`.
+///
+/// # Arguments
+///
+/// * `prep` - Mutable [`PreparedUnicodeClause`].
+/// * `chars` - Subject character slice.
+/// * `pos` - Candidate character index.
+/// * `consumed_from` - Right-to-left consumption ceiling (used when `Backward`).
+/// * `direction` - [`InspectDirection`].
+fn try_match_unicode_clause(
+    prep: &mut PreparedUnicodeClause,
+    chars: &[char],
+    pos: usize,
+    consumed_from: usize,
+    direction: InspectDirection,
+) -> Option<usize> {
+    let eff_end = match direction {
+        InspectDirection::Forward => prep.we,
+        InspectDirection::Backward => prep.we.min(consumed_from),
+    };
+    if pos < prep.ws || pos >= eff_end {
+        return None;
+    }
+    let plen = prep.pat.len();
+    match prep.kind {
+        InspectMatchKind::Characters => Some(1),
+        InspectMatchKind::All => {
+            (plen > 0 && pos + plen <= eff_end && chars.get(pos..pos + plen) == Some(&prep.pat))
+                .then_some(plen)
+        }
+        InspectMatchKind::First => {
+            if !prep.first_used
+                && plen > 0
+                && pos + plen <= eff_end
+                && chars.get(pos..pos + plen) == Some(&prep.pat)
+            {
+                prep.first_used = true;
+                Some(plen)
+            } else {
+                None
+            }
+        }
+        InspectMatchKind::Leading => {
+            match direction {
+                InspectDirection::Forward => {
+                    if prep.lead_next.is_some_and(|np| pos > np) {
+                        prep.lead_next = None;
+                    }
+                    if prep.lead_next == Some(pos) {
+                        if chars.get(pos..pos + plen) == Some(&prep.pat) {
+                            let nxt = pos + plen;
+                            prep.lead_next = (nxt + plen <= prep.we).then_some(nxt);
+                            return Some(plen);
+                        }
+                        prep.lead_next = None;
+                    }
+                }
+                InspectDirection::Backward => {
+                    if prep.lead_next.is_some_and(|np| pos < np) {
+                        prep.lead_next = None;
+                    }
+                    if prep.lead_next == Some(pos) {
+                        if pos + plen <= eff_end && chars.get(pos..pos + plen) == Some(&prep.pat) {
+                            prep.lead_next = if pos >= prep.ws + plen {
+                                Some(pos - plen)
+                            } else {
+                                None
+                            };
+                            return Some(plen);
+                        }
+                        prep.lead_next = None;
+                    }
+                }
+            }
+            None
+        }
+        InspectMatchKind::Trailing => match direction {
+            InspectDirection::Forward => (plen > 0
+                && pos >= prep.trail_bound
+                && pos + plen <= eff_end
+                && (prep.we - pos).is_multiple_of(plen))
+            .then_some(plen),
+            InspectDirection::Backward => (plen > 0
+                && pos + plen <= prep.trail_bound.min(eff_end)
+                && (pos - prep.ws).is_multiple_of(plen))
+            .then_some(plen),
+        },
+    }
+}
+
+/// Executes `TALLYING` clauses over `chars` under `direction`.
 ///
 /// # Arguments
 ///
@@ -244,185 +500,150 @@ pub fn execute_unicode_inspect_tally_replace(
 /// * `mode` - Active [`CharUnitMode`].
 /// * `tallies` - Staged tally clauses.
 /// * `deltas` - Output counter increments.
+/// * `direction` - [`InspectDirection`].
 fn tally_unicode_chars(
     chars: &[char],
     mode: CharUnitMode,
     tallies: &[StagedTallyClause],
     deltas: &mut [i64],
+    direction: InspectDirection,
 ) {
-    let wins: Vec<(usize, usize)> = tallies
+    let mut preps: Vec<(usize, PreparedUnicodeClause)> = tallies
         .iter()
-        .map(|c| resolve_char_window(chars, c.after.as_ref(), c.before.as_ref(), mode))
+        .map(|c| {
+            (
+                c.counter_slot,
+                prepare_unicode_clause(
+                    chars,
+                    c.kind,
+                    &c.pattern,
+                    (c.after.as_ref(), c.before.as_ref()),
+                    mode,
+                    direction,
+                ),
+            )
+        })
         .collect();
-    let mut fired_first = vec![false; tallies.len()];
-    let mut leading_open: Vec<bool> = tallies
-        .iter()
-        .map(|c| c.kind == InspectMatchKind::Leading)
-        .collect();
-
-    // Pre-pass for TRAILING clauses
-    for (clause, &(ws, we)) in tallies.iter().zip(&wins) {
-        if clause.kind == InspectMatchKind::Trailing {
-            let pat = materialize_operand_chars(&clause.pattern, 1, mode);
-            if !pat.is_empty() {
-                let mut cur_end = we;
-                while cur_end >= ws + pat.len()
-                    && chars.get(cur_end - pat.len()..cur_end) == Some(pat.as_slice())
-                {
-                    if let Some(d) = deltas.get_mut(clause.counter_slot) {
-                        *d += 1;
+    match direction {
+        InspectDirection::Forward => {
+            for (slot, prep) in &preps {
+                if prep.kind == InspectMatchKind::Trailing && !prep.pat.is_empty() {
+                    let count =
+                        i64::try_from((prep.we - prep.trail_bound) / prep.pat.len()).unwrap_or(0);
+                    if let Some(d) = deltas.get_mut(*slot) {
+                        *d += count;
                     }
-                    cur_end -= pat.len();
                 }
             }
-        }
-    }
-
-    let mut pos = 0;
-    while pos < chars.len() {
-        let mut step = 1;
-        for (((clause, &(ws, we)), ff), lo) in tallies
-            .iter()
-            .zip(&wins)
-            .zip(&mut fired_first)
-            .zip(&mut leading_open)
-        {
-            if pos < ws || pos >= we {
-                continue;
-            }
-            match clause.kind {
-                InspectMatchKind::Trailing => {}
-                InspectMatchKind::Characters => {
-                    if let Some(d) = deltas.get_mut(clause.counter_slot) {
-                        *d += 1;
-                    }
-                    step = 1;
-                    break;
-                }
-                InspectMatchKind::All | InspectMatchKind::First | InspectMatchKind::Leading => {
-                    if (clause.kind == InspectMatchKind::First && *ff)
-                        || (clause.kind == InspectMatchKind::Leading && !*lo)
+            let mut pos = 0;
+            while pos < chars.len() {
+                let mut step = 1;
+                for (slot, prep) in &mut preps {
+                    if prep.kind != InspectMatchKind::Trailing
+                        && let Some(len) =
+                            try_match_unicode_clause(prep, chars, pos, chars.len(), direction)
                     {
-                        continue;
-                    }
-                    let pat = materialize_operand_chars(&clause.pattern, 1, mode);
-                    if !pat.is_empty()
-                        && pos + pat.len() <= we
-                        && chars.get(pos..pos + pat.len()) == Some(pat.as_slice())
-                    {
-                        if let Some(d) = deltas.get_mut(clause.counter_slot) {
+                        if let Some(d) = deltas.get_mut(*slot) {
                             *d += 1;
                         }
-                        if clause.kind == InspectMatchKind::First {
-                            *ff = true;
-                        }
-                        step = pat.len();
+                        step = len;
                         break;
-                    } else if clause.kind == InspectMatchKind::Leading {
-                        *lo = false;
+                    }
+                }
+                pos += step;
+            }
+        }
+        InspectDirection::Backward => {
+            let mut consumed = chars.len();
+            for pos in (0..chars.len()).rev() {
+                for (slot, prep) in &mut preps {
+                    if try_match_unicode_clause(prep, chars, pos, consumed, direction).is_some() {
+                        if let Some(d) = deltas.get_mut(*slot) {
+                            *d += 1;
+                        }
+                        consumed = pos;
+                        break;
                     }
                 }
             }
         }
-        pos += step;
     }
 }
 
-/// Executes `REPLACING` clauses in-place over `chars`.
+/// Executes `REPLACING` clauses in-place over `chars` under `direction`.
 ///
 /// # Arguments
 ///
-/// * `chars` - Mutable subject character vector.
+/// * `chars` - Mutable subject character slice.
 /// * `mode` - Active [`CharUnitMode`].
 /// * `replaces` - Staged replace clauses.
-fn replace_unicode_chars(chars: &mut [char], mode: CharUnitMode, replaces: &[StagedReplaceClause]) {
-    let wins: Vec<(usize, usize)> = replaces
+/// * `direction` - [`InspectDirection`].
+fn replace_unicode_chars(
+    chars: &mut [char],
+    mode: CharUnitMode,
+    replaces: &[StagedReplaceClause],
+    direction: InspectDirection,
+) {
+    let snapshot = chars.to_vec();
+    let mut preps: Vec<(PreparedUnicodeClause, Vec<char>)> = replaces
         .iter()
-        .map(|c| resolve_char_window(chars, c.after.as_ref(), c.before.as_ref(), mode))
+        .map(|c| {
+            let p = prepare_unicode_clause(
+                &snapshot,
+                c.kind,
+                &c.pattern,
+                (c.after.as_ref(), c.before.as_ref()),
+                mode,
+                direction,
+            );
+            let rlen = if c.kind == InspectMatchKind::Characters {
+                1
+            } else {
+                p.pat.len().max(1)
+            };
+            let rep = materialize_operand_chars(&c.by, rlen, mode);
+            (p, rep)
+        })
         .collect();
-    let mut fired_first = vec![false; replaces.len()];
-    let mut leading_open: Vec<bool> = replaces
-        .iter()
-        .map(|c| c.kind == InspectMatchKind::Leading)
-        .collect();
-
-    for (clause, &(ws, we)) in replaces.iter().zip(&wins) {
-        if clause.kind == InspectMatchKind::Trailing {
-            let pat = materialize_operand_chars(&clause.pattern, 1, mode);
-            let rep = materialize_operand_chars(&clause.by, pat.len().max(1), mode);
-            if !pat.is_empty() && rep.len() >= pat.len() {
-                let mut cur_end = we;
-                while cur_end >= ws + pat.len()
-                    && chars.get(cur_end - pat.len()..cur_end) == Some(pat.as_slice())
-                {
-                    for (dst, &src) in chars
-                        .iter_mut()
-                        .skip(cur_end - pat.len())
-                        .take(pat.len())
-                        .zip(&rep)
+    match direction {
+        InspectDirection::Forward => {
+            let mut pos = 0;
+            while pos < snapshot.len() {
+                let mut step = 1;
+                for (prep, rep) in &mut preps {
+                    if let Some(len) =
+                        try_match_unicode_clause(prep, &snapshot, pos, snapshot.len(), direction)
                     {
-                        *dst = src;
-                    }
-                    cur_end -= pat.len();
-                }
-            }
-        }
-    }
-
-    let mut pos = 0;
-    while pos < chars.len() {
-        let mut step = 1;
-        for (((clause, &(ws, we)), ff), lo) in replaces
-            .iter()
-            .zip(&wins)
-            .zip(&mut fired_first)
-            .zip(&mut leading_open)
-        {
-            if pos < ws || pos >= we {
-                continue;
-            }
-            match clause.kind {
-                InspectMatchKind::Trailing => {}
-                InspectMatchKind::Characters => {
-                    let rep = materialize_operand_chars(&clause.by, 1, mode);
-                    for (slot, &ch) in chars.iter_mut().skip(pos).take(1).zip(&rep) {
-                        *slot = ch;
-                    }
-                    step = 1;
-                    break;
-                }
-                InspectMatchKind::All | InspectMatchKind::First | InspectMatchKind::Leading => {
-                    if (clause.kind == InspectMatchKind::First && *ff)
-                        || (clause.kind == InspectMatchKind::Leading && !*lo)
-                    {
-                        continue;
-                    }
-                    let pat = materialize_operand_chars(&clause.pattern, 1, mode);
-                    let rep = materialize_operand_chars(&clause.by, pat.len().max(1), mode);
-                    if !pat.is_empty()
-                        && rep.len() >= pat.len()
-                        && pos + pat.len() <= we
-                        && chars.get(pos..pos + pat.len()) == Some(pat.as_slice())
-                    {
-                        for (dst, &src) in chars.iter_mut().skip(pos).take(pat.len()).zip(&rep) {
+                        for (dst, &src) in chars.iter_mut().skip(pos).take(len).zip(rep.iter()) {
                             *dst = src;
                         }
-                        if clause.kind == InspectMatchKind::First {
-                            *ff = true;
-                        }
-                        step = pat.len();
+                        step = len;
                         break;
-                    } else if clause.kind == InspectMatchKind::Leading {
-                        *lo = false;
+                    }
+                }
+                pos += step;
+            }
+        }
+        InspectDirection::Backward => {
+            let mut consumed = snapshot.len();
+            for pos in (0..snapshot.len()).rev() {
+                for (prep, rep) in &mut preps {
+                    if let Some(len) =
+                        try_match_unicode_clause(prep, &snapshot, pos, consumed, direction)
+                    {
+                        for (dst, &src) in chars.iter_mut().skip(pos).take(len).zip(rep.iter()) {
+                            *dst = src;
+                        }
+                        consumed = pos;
+                        break;
                     }
                 }
             }
         }
-        pos += step;
     }
 }
 
-/// Executes `INSPECT ... CONVERTING` over `NATIONAL` or `UTF-8` `target`.
+/// Executes forward `INSPECT ... CONVERTING` over `NATIONAL` or `UTF-8` `target`.
 ///
 /// # Arguments
 ///
@@ -438,8 +659,36 @@ pub fn execute_unicode_inspect_converting(
     to: &StagedInspectOperand,
     bounds: (Option<&StagedInspectOperand>, Option<&StagedInspectOperand>),
 ) {
+    execute_unicode_inspect_converting_with_direction(
+        target,
+        mode,
+        from,
+        to,
+        bounds,
+        InspectDirection::Forward,
+    );
+}
+
+/// Executes `INSPECT [BACKWARD] ... CONVERTING` over `NATIONAL` or `UTF-8` `target`.
+///
+/// # Arguments
+///
+/// * `target` - Mutable target field bytes.
+/// * `mode` - `NationalUtf16Le` or `Utf8Scalars`.
+/// * `from` - `FROM` character map operand.
+/// * `to` - `TO` character map operand.
+/// * `bounds` - Optional `(after, before)` window bounds.
+/// * `direction` - [`InspectDirection`] (`Forward` vs `Backward`).
+pub fn execute_unicode_inspect_converting_with_direction(
+    target: &mut [u8],
+    mode: CharUnitMode,
+    from: &StagedInspectOperand,
+    to: &StagedInspectOperand,
+    bounds: (Option<&StagedInspectOperand>, Option<&StagedInspectOperand>),
+    direction: InspectDirection,
+) {
     let mut chars = bytes_to_unit_chars(target, mode);
-    let (ws, we) = resolve_char_window(&chars, bounds.0, bounds.1, mode);
+    let (ws, we) = resolve_char_window(&chars, bounds.0, bounds.1, mode, direction);
     let from_c = materialize_operand_chars(from, 1, mode);
     let to_c = materialize_operand_chars(to, from_c.len().max(1), mode);
     for ch in chars.iter_mut().skip(ws).take(we.saturating_sub(ws)) {
@@ -619,5 +868,373 @@ pub fn step_unicode_unstring(
             *ptr_one_based += i64::try_from(rel + consume).unwrap_or(0);
             Ok(count)
         }
+    }
+}
+
+/// Evaluates `FUNCTION CHAR(ordinal_one_based)` under an optional 256-byte `PROGRAM COLLATING SEQUENCE`
+/// rank table (`ranks[byte] = 0-based ordinal`), properly preserving `ALSO` tied ordinals.
+///
+/// # Arguments
+///
+/// * `ordinal_one_based` - 1-based ordinal position (`1..=256`).
+/// * `collating_ranks` - Optional 256-byte `PROGRAM COLLATING SEQUENCE` rank table.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidDomainValue`] if `ordinal_one_based` is out of range or has no matching character.
+pub fn eval_collated_char(
+    ordinal_one_based: i64,
+    collating_ranks: Option<&[u8; 256]>,
+) -> Result<u8> {
+    if !(1..=256).contains(&ordinal_one_based) {
+        return Err(CoblangError::InvalidDomainValue {
+            domain_type: "CHAR ordinal",
+            value: ordinal_one_based.to_string(),
+            reason: String::from("ordinal must be in 1..=256"),
+        });
+    }
+    let ord_zero = u8::try_from(ordinal_one_based - 1).unwrap_or(0);
+    let Some(ranks) = collating_ranks else {
+        return Ok(ord_zero);
+    };
+    ranks
+        .iter()
+        .position(|&r| r == ord_zero)
+        .and_then(|idx| u8::try_from(idx).ok())
+        .ok_or_else(|| CoblangError::InvalidDomainValue {
+            domain_type: "CHAR ordinal",
+            value: ordinal_one_based.to_string(),
+            reason: String::from("ordinal not present in custom collating sequence"),
+        })
+}
+
+/// Evaluates `FUNCTION ORD(bytes)` (`1..=256`) under an optional 256-byte `PROGRAM COLLATING SEQUENCE`
+/// rank table (`ranks[byte] = 0-based ordinal`), preserving shared `ALSO` ordinals.
+///
+/// # Arguments
+///
+/// * `bytes` - Single-character argument byte slice.
+/// * `collating_ranks` - Optional 256-byte `PROGRAM COLLATING SEQUENCE` rank table.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidDomainValue`] if `bytes` is empty.
+pub fn eval_collated_ord(bytes: &[u8], collating_ranks: Option<&[u8; 256]>) -> Result<u16> {
+    let Some(&first) = bytes.first() else {
+        return Err(CoblangError::InvalidDomainValue {
+            domain_type: "ORD argument",
+            value: String::new(),
+            reason: String::from("ORD requires a non-empty character argument"),
+        });
+    };
+    let ord_zero = match collating_ranks {
+        Some(ranks) => ranks.get(usize::from(first)).copied().unwrap_or(first),
+        None => first,
+    };
+    Ok(u16::from(ord_zero) + 1)
+}
+
+/// Compares two single-byte alphanumeric slices under `collating_ranks`, padding shorter slices with `space_byte`.
+///
+/// # Arguments
+///
+/// * `lhs` - Left byte slice.
+/// * `rhs` - Right byte slice.
+/// * `collating_ranks` - Optional 256-byte `PROGRAM COLLATING SEQUENCE` rank table.
+/// * `space_byte` - Space pad byte (`0x20` for ASCII, `0x40` for EBCDIC).
+#[must_use]
+pub fn compare_alphanumeric_with_ranks(
+    lhs: &[u8],
+    rhs: &[u8],
+    collating_ranks: Option<&[u8; 256]>,
+    space_byte: u8,
+) -> Ordering {
+    let len = lhs.len().max(rhs.len());
+    for idx in 0..len {
+        let lb = lhs.get(idx).copied().unwrap_or(space_byte);
+        let rb = rhs.get(idx).copied().unwrap_or(space_byte);
+        let (lw, rw) = match collating_ranks {
+            Some(ranks) => (
+                ranks.get(usize::from(lb)).copied().unwrap_or(lb),
+                ranks.get(usize::from(rb)).copied().unwrap_or(rb),
+            ),
+            None => (lb, rb),
+        };
+        if lw != rw {
+            return lw.cmp(&rw);
+        }
+    }
+    Ordering::Equal
+}
+
+/// Evaluates `FUNCTION ORD-MIN` (1-based argument index) over alphanumeric slices under `collating_ranks`.
+///
+/// Ties break toward the earliest argument index per ISO/IEC 1989:2023.
+///
+/// # Arguments
+///
+/// * `items` - Non-empty slice of alphanumeric argument byte slices.
+/// * `collating_ranks` - Optional 256-byte `PROGRAM COLLATING SEQUENCE` rank table.
+/// * `space_byte` - Space pad byte (`0x20` for ASCII, `0x40` for EBCDIC).
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidDomainValue`] if `items` is empty.
+pub fn eval_collated_ord_min(
+    items: &[&[u8]],
+    collating_ranks: Option<&[u8; 256]>,
+    space_byte: u8,
+) -> Result<usize> {
+    let Some((&first, rest)) = items.split_first() else {
+        return Err(CoblangError::InvalidDomainValue {
+            domain_type: "ORD-MIN arguments",
+            value: String::from("0"),
+            reason: String::from("ORD-MIN requires at least one argument"),
+        });
+    };
+    let mut best_idx = 0_usize;
+    let mut best_val = first;
+    for (offset, &cand) in rest.iter().enumerate() {
+        if compare_alphanumeric_with_ranks(cand, best_val, collating_ranks, space_byte)
+            == Ordering::Less
+        {
+            best_idx = offset + 1;
+            best_val = cand;
+        }
+    }
+    Ok(best_idx + 1)
+}
+
+/// Evaluates `FUNCTION ORD-MAX` (1-based argument index) over alphanumeric slices under `collating_ranks`.
+///
+/// Ties break toward the earliest argument index per ISO/IEC 1989:2023.
+///
+/// # Arguments
+///
+/// * `items` - Non-empty slice of alphanumeric argument byte slices.
+/// * `collating_ranks` - Optional 256-byte `PROGRAM COLLATING SEQUENCE` rank table.
+/// * `space_byte` - Space pad byte (`0x20` for ASCII, `0x40` for EBCDIC).
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidDomainValue`] if `items` is empty.
+pub fn eval_collated_ord_max(
+    items: &[&[u8]],
+    collating_ranks: Option<&[u8; 256]>,
+    space_byte: u8,
+) -> Result<usize> {
+    let Some((&first, rest)) = items.split_first() else {
+        return Err(CoblangError::InvalidDomainValue {
+            domain_type: "ORD-MAX arguments",
+            value: String::from("0"),
+            reason: String::from("ORD-MAX requires at least one argument"),
+        });
+    };
+    let mut best_idx = 0_usize;
+    let mut best_val = first;
+    for (offset, &cand) in rest.iter().enumerate() {
+        if compare_alphanumeric_with_ranks(cand, best_val, collating_ranks, space_byte)
+            == Ordering::Greater
+        {
+            best_idx = offset + 1;
+            best_val = cand;
+        }
+    }
+    Ok(best_idx + 1)
+}
+
+#[cfg(test)]
+mod m10e_tests {
+    use core::cmp::Ordering;
+
+    use coblang_hir::HirType;
+    use coblang_pic::{InspectDirection, InspectMatchKind, MoveFieldDesc, UnstringMatchMode};
+
+    use super::{
+        CharUnitMode, compare_alphanumeric_with_ranks, eval_collated_char, eval_collated_ord,
+        eval_collated_ord_max, eval_collated_ord_min,
+        execute_unicode_inspect_converting_with_direction,
+        execute_unicode_inspect_tally_replace_with_direction, step_unicode_unstring,
+    };
+    use crate::m10_staging::{StagedInspectOperand, StagedReplaceClause, StagedTallyClause};
+
+    /// Verifies `eval_collated_char`, `eval_collated_ord`, `eval_collated_ord_min`, and `eval_collated_ord_max`.
+    #[test]
+    fn collated_char_ord_min_and_max_all_branches() -> coblang_common::Result<()> {
+        assert!(eval_collated_char(0, None).is_err());
+        assert!(eval_collated_char(257, None).is_err());
+        assert_eq!(eval_collated_char(66, None)?, b'A');
+
+        let mut ranks = [0_u8; 256];
+        for (i, slot) in ranks.iter_mut().enumerate() {
+            *slot = u8::try_from(i.min(254)).unwrap_or(254);
+        }
+        ranks[usize::from(b'Z')] = 0;
+        ranks[usize::from(b'A')] = 1;
+        ranks[0] = 2;
+        assert_eq!(eval_collated_char(1, Some(&ranks))?, b'Z');
+        assert!(eval_collated_char(256, Some(&ranks)).is_err());
+
+        assert!(eval_collated_ord(b"", None).is_err());
+        assert_eq!(eval_collated_ord(b"A", None)?, 66);
+        assert_eq!(eval_collated_ord(b"Z", Some(&ranks))?, 1);
+
+        assert_eq!(
+            compare_alphanumeric_with_ranks(b"A", b"A ", None, b' '),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_alphanumeric_with_ranks(b"Z", b"A", Some(&ranks), b' '),
+            Ordering::Less
+        );
+
+        assert!(eval_collated_ord_min(&[], None, b' ').is_err());
+        assert!(eval_collated_ord_max(&[], None, b' ').is_err());
+        let items: [&[u8]; 3] = [b"A", b"Z", b"A "];
+        assert_eq!(eval_collated_ord_min(&items, Some(&ranks), b' ')?, 2);
+        assert_eq!(eval_collated_ord_max(&items, None, b' ')?, 2);
+        assert_eq!(eval_collated_ord_max(&[b"Z", b"A"], None, b' ')?, 1);
+        Ok(())
+    }
+
+    /// Verifies `UTF-8` `CharUnitMode`, `FigurativeAll`, `INSPECT BACKWARD`, and `UTF-8` `UNSTRING`.
+    #[test]
+    fn unicode_inspect_backward_figurative_all_and_utf8_unstring() -> coblang_common::Result<()> {
+        let u8_desc = MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 8 });
+        assert_eq!(
+            CharUnitMode::from_desc(Some(&u8_desc)),
+            CharUnitMode::Utf8Scalars
+        );
+
+        let mut buf = *b"ABABXABYAB";
+        let mut deltas = [0_i64; 4];
+        execute_unicode_inspect_tally_replace_with_direction(
+            &mut buf,
+            CharUnitMode::Utf8Scalars,
+            &[
+                StagedTallyClause {
+                    counter_slot: 0,
+                    kind: InspectMatchKind::Leading,
+                    pattern: StagedInspectOperand::Bytes(b"AB".to_vec()),
+                    after: None,
+                    before: None,
+                },
+                StagedTallyClause {
+                    counter_slot: 1,
+                    kind: InspectMatchKind::Trailing,
+                    pattern: StagedInspectOperand::Bytes(b"AB".to_vec()),
+                    after: None,
+                    before: None,
+                },
+                StagedTallyClause {
+                    counter_slot: 2,
+                    kind: InspectMatchKind::All,
+                    pattern: StagedInspectOperand::FigurativeAll(Vec::new()),
+                    after: Some(StagedInspectOperand::Bytes(b"NOPE".to_vec())),
+                    before: None,
+                },
+                StagedTallyClause {
+                    counter_slot: 3,
+                    kind: InspectMatchKind::Characters,
+                    pattern: StagedInspectOperand::FigurativeAll(b"Q".to_vec()),
+                    after: Some(StagedInspectOperand::Bytes(b"X".to_vec())),
+                    before: Some(StagedInspectOperand::Bytes(b"Y".to_vec())),
+                },
+            ],
+            &[StagedReplaceClause {
+                kind: InspectMatchKind::Leading,
+                pattern: StagedInspectOperand::Bytes(b"AB".to_vec()),
+                by: StagedInspectOperand::FigurativeAll(b"!".to_vec()),
+                after: Some(StagedInspectOperand::Bytes(b"Y".to_vec())),
+                before: Some(StagedInspectOperand::Bytes(b"X".to_vec())),
+            }],
+            &mut deltas,
+            InspectDirection::Backward,
+        );
+        assert_eq!(deltas, [1, 2, 0, 0]);
+        assert_eq!(&buf, b"ABABX!!YAB");
+
+        let mut fwd = *b"ABCAB";
+        let mut df = [0_i64; 2];
+        execute_unicode_inspect_tally_replace_with_direction(
+            &mut fwd,
+            CharUnitMode::Utf8Scalars,
+            &[
+                StagedTallyClause {
+                    counter_slot: 0,
+                    kind: InspectMatchKind::All,
+                    pattern: StagedInspectOperand::Bytes(b"A".to_vec()),
+                    after: None,
+                    before: None,
+                },
+                StagedTallyClause {
+                    counter_slot: 1,
+                    kind: InspectMatchKind::Leading,
+                    pattern: StagedInspectOperand::Bytes(b"AB".to_vec()),
+                    after: None,
+                    before: None,
+                },
+                StagedTallyClause {
+                    counter_slot: 1,
+                    kind: InspectMatchKind::Leading,
+                    pattern: StagedInspectOperand::Bytes(b"LONGPAT".to_vec()),
+                    after: Some(StagedInspectOperand::Bytes(b"B".to_vec())),
+                    before: Some(StagedInspectOperand::Bytes(b"A".to_vec())),
+                },
+                StagedTallyClause {
+                    counter_slot: 1,
+                    kind: InspectMatchKind::Trailing,
+                    pattern: StagedInspectOperand::Bytes(b"B".to_vec()),
+                    after: Some(StagedInspectOperand::Bytes(b"B".to_vec())),
+                    before: Some(StagedInspectOperand::Bytes(b"A".to_vec())),
+                },
+            ],
+            &[],
+            &mut df,
+            InspectDirection::Forward,
+        );
+        execute_unicode_inspect_converting_with_direction(
+            &mut fwd,
+            CharUnitMode::Utf8Scalars,
+            &StagedInspectOperand::Bytes(b"AB".to_vec()),
+            &StagedInspectOperand::Bytes(b"ab".to_vec()),
+            (None, None),
+            InspectDirection::Forward,
+        );
+        assert_eq!(&fwd, b"abCab");
+
+        let mut into1 = [0_u8; 2];
+        let mut into2 = [0_u8; 2];
+        let mut d_out1 = [0_u8; 1];
+        let mut d_out2 = [0_u8; 1];
+        let u2_desc = MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 2 });
+        let u1_desc = MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 1 });
+        let mut ptr1 = 1_i64;
+        let c1 = step_unicode_unstring(
+            &['A', 'B', 'C', 'D'],
+            &[],
+            &mut ptr1,
+            (&mut into1, &u2_desc),
+            Some((&mut d_out1, &u1_desc)),
+        )?;
+        assert_eq!((c1, ptr1), (2, 3));
+        let mut ptr2 = 1_i64;
+        let delims = [(UnstringMatchMode::Single, vec![','])];
+        let _ = step_unicode_unstring(
+            &['A', 'B', ',', 'C', 'D'],
+            &delims,
+            &mut ptr2,
+            (&mut into1, &u2_desc),
+            Some((&mut d_out1, &u1_desc)),
+        )?;
+        let _ = step_unicode_unstring(
+            &['A', 'B', ',', 'C', 'D'],
+            &delims,
+            &mut ptr2,
+            (&mut into2, &u2_desc),
+            Some((&mut d_out2, &u1_desc)),
+        )?;
+        assert_eq!((&into1, &into2), (b"AB", b"CD"));
+        Ok(())
     }
 }

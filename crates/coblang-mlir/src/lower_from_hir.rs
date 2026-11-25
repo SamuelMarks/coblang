@@ -660,10 +660,19 @@ fn emit_program_storage_globals(
         if root.backing == RootBackingKind::InheritedGlobalBuffer {
             continue;
         }
-        if matches!(
-            root.backing,
-            RootBackingKind::IndirectBasePointer | RootBackingKind::ExternalPointer
-        ) {
+        if root.backing == RootBackingKind::IndirectBasePointer {
+            let op = CobolStorageOp {
+                sym_name: &root.sym_name,
+                storage_kind: StorageKind::Working,
+                byte_size: 48,
+                alignment: 8,
+                init_bytes: &[0; 48],
+            }
+            .build(state.ctx, prog_loc)?;
+            let _ = state.module.body().append_operation(op);
+            continue;
+        }
+        if root.backing == RootBackingKind::ExternalPointer {
             let op = CobolStorageOp {
                 sym_name: &root.sym_name,
                 storage_kind: StorageKind::Working,
@@ -1272,6 +1281,11 @@ fn emit_program_or_para_body(
         HirRecursivity::NonRecursive => RecursivityMode::NonRecursive,
         HirRecursivity::Recursive => RecursivityMode::Recursive,
     };
+    let c_abi_sig = if spec.body_ctx == BodyExecContext::ProgramEntry && !raw_c_alias.is_empty() {
+        encode_program_c_abi_params(env.prog, env.storage)
+    } else {
+        String::new()
+    };
     let prog_op = CobolProgramOp {
         sym_name: String::from(sym_name),
         raw_c_alias: String::from(raw_c_alias),
@@ -1281,9 +1295,61 @@ fn emit_program_or_para_body(
         entry_convention: EntryConventionMode::Cobol,
         body: region,
     }
-    .build(state.ctx, loc)?;
+    .build_with_c_abi_params(&c_abi_sig, state.ctx, loc)?;
     let _ = state.module.body().append_operation(prog_op);
     Ok(())
+}
+
+/// Encodes the C-ABI parameter signature of `prog.using_params` for `raw_c_alias` wrapper generation.
+///
+/// # Arguments
+///
+/// * `prog` - Enclosing [`HirProgram`] (or alternate `ENTRY` clone).
+/// * `storage` - Solved [`ProgramStoragePlan`].
+fn encode_program_c_abi_params(prog: &HirProgram, storage: &ProgramStoragePlan) -> String {
+    let mut parts = Vec::new();
+    for up in &prog.using_params {
+        if up.source != coblang_hir::HirParamSource::Using {
+            continue;
+        }
+        let item_loc = storage
+            .items
+            .get(up.item.as_u32() as usize)
+            .and_then(Option::as_ref);
+        let is_any_len = up.length_mode == coblang_hir::HirParamLengthMode::AnyLength;
+        if up.mode == coblang_hir::HirPassingMode::ByValue && !is_any_len {
+            let tag = match item_loc.map(|l| &l.field_spec.desc.ty) {
+                Some(HirType::FloatBinary {
+                    width: coblang_hir::FloatBinaryWidth::Bits32,
+                }) => "val_f32",
+                Some(HirType::FloatBinary { .. } | HirType::FloatDecimal { .. }) => "val_f64",
+                Some(HirType::BinaryInt {
+                    byte_width, sign, ..
+                }) if *byte_width <= 4 => {
+                    if *sign == Signedness::Unsigned {
+                        "val_u32"
+                    } else {
+                        "val_i32"
+                    }
+                }
+                Some(HirType::ZonedDecimal { digits, sign, .. }) if digits.get() <= 9 => {
+                    if *sign == coblang_hir::NumericSignSpec::Unsigned {
+                        "val_u32"
+                    } else {
+                        "val_i32"
+                    }
+                }
+                _ => "val_i64",
+            };
+            parts.push(String::from(tag));
+        } else if is_any_len {
+            parts.push(String::from("ref_cstr"));
+        } else {
+            let sz = item_loc.map_or(0, |l| l.elem_byte_len);
+            parts.push(format!("ref_{sz}"));
+        }
+    }
+    parts.join(",")
 }
 
 /// Emits once-per-run-unit startup `InitExec` calls for `.bss` roots exceeding 64 KiB.
@@ -1784,9 +1850,16 @@ fn lower_return_code_place_view<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<LoweredPlaceView<'ctx, 'b>> {
+    let rc_digits = if prog_ctx.prog.formatting.sign_convention
+        == coblang_hir::HirSignConvention::IbmMainframe
+    {
+        DigitCount::try_new(4)?
+    } else {
+        DigitCount::try_new(9)?
+    };
     let rc_ty = HirType::BinaryInt {
         byte_width: 4,
-        digits: DigitCount::try_new(9)?,
+        digits: rc_digits,
         scale: ScaleFactor::ZERO,
         sign: Signedness::Signed,
         endian: BinaryEndianness::Native,
@@ -1836,24 +1909,40 @@ pub(crate) fn lower_place_refmod<'ctx, 'b, 'e: 'b>(
     } else {
         None
     };
-    let base_ty = prog_ctx
-        .prog
-        .data_items
-        .get(place.item.as_u32() as usize)
-        .map_or(&place.effective_ty, |it| &it.ty);
-    if place.check_mask.contains(ExceptionCheckMask::BOUND_REF_MOD) {
-        let site_label = format_span_file_line(place.span, state.source_map)?;
+    let hir_item = prog_ctx.prog.data_items.get(place.item.as_u32() as usize);
+    let base_ty = hir_item.map_or(&place.effective_ty, |it| &it.ty);
+    let check_rm = place.check_mask.contains(ExceptionCheckMask::BOUND_REF_MOD);
+    let dyn_ec_rm = prog_ctx.has_ec_tracking;
+    if check_rm || dyn_ec_rm {
+        let base_label = format_span_file_line(place.span, state.source_map)?;
+        let item_orig = hir_item
+            .and_then(|it| it.name)
+            .and_then(|sym| state.interner.resolve_original(sym).ok())
+            .unwrap_or("?");
+        let site_label = format!("{base_label}\t{item_orig}");
         let (loc_ptr, loc_len) =
             emit_const_slice(site_label.as_bytes(), block, prog_ctx, state, loc)?;
         let is_fatal = emit_i32(
-            i32::from(place.check_mask.contains(ExceptionCheckMask::BOUND_FATAL)),
+            resolve_bound_fatal_code(
+                place.check_mask,
+                ExceptionCheckMask::BOUND_REF_MOD,
+                prog_ctx,
+            ),
             block,
             prog_ctx,
             state,
             loc,
         );
         let (has_len_val, len_arg_val) = if let Some(lv) = opt_len_val {
-            (emit_i32(1, block, prog_ctx, state, loc), lv)
+            let has_code = if place
+                .check_mask
+                .contains(ExceptionCheckMask::REF_MOD_ZERO_OK)
+            {
+                2
+            } else {
+                1
+            };
+            (emit_i32(has_code, block, prog_ctx, state, loc), lv)
         } else {
             (
                 emit_i32(0, block, prog_ctx, state, loc),
@@ -1868,6 +1957,9 @@ pub(crate) fn lower_place_refmod<'ctx, 'b, 'e: 'b>(
             state,
             loc,
         );
+        if dyn_ec_rm {
+            crate::lower_m13::emit_arm_stmt_location("", place.span, block, prog_ctx, state, loc)?;
+        }
         let _ = emit_rt_call(
             RtDispatchTarget::CheckRefMod,
             &[
@@ -1885,7 +1977,7 @@ pub(crate) fn lower_place_refmod<'ctx, 'b, 'e: 'b>(
             loc,
         )?;
     }
-    let bounds_mode = if place.check_mask.contains(ExceptionCheckMask::BOUND_REF_MOD) {
+    let bounds_mode = if check_rm || (dyn_ec_rm && prog_ctx.has_ec_declaratives) {
         BoundsCheckMode::Checked
     } else {
         BoundsCheckMode::Unchecked
@@ -1945,42 +2037,86 @@ fn eval_scalar_item_as_i64<'ctx, 'b, 'e: 'b>(
     eval_expr_as_i64(&HirExpr::Place(odo_place), block, prog_ctx, state)
 }
 
+/// Computes the C-ABI `is_fatal` code (`1` fatal, `0` non-fatal, `-1` dynamic declarative, `-2` dynamic fatal)
+/// for a bounds check site.
+///
+/// # Arguments
+///
+/// * `check_mask` - Static site [`ExceptionCheckMask`].
+/// * `check_bit` - Category bit (`BOUND_SUBSCRIPT`, `BOUND_ODO`, or `BOUND_REF_MOD`).
+/// * `prog_ctx` - Program lowering context.
+#[must_use]
+fn resolve_bound_fatal_code(
+    check_mask: ExceptionCheckMask,
+    check_bit: ExceptionCheckMask,
+    prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
+) -> i32 {
+    if check_mask.contains(check_bit) {
+        if check_mask.contains(ExceptionCheckMask::BOUND_FATAL) {
+            1
+        } else if prog_ctx.has_ec_declaratives {
+            -1
+        } else if prog_ctx.has_ec_tracking {
+            -2
+        } else {
+            0
+        }
+    } else if prog_ctx.has_ec_tracking {
+        if prog_ctx.has_ec_declaratives { -1 } else { -2 }
+    } else {
+        0
+    }
+}
+
 /// Evaluates `dim.depending_on` if present, emitting `coblang_rt_check_odo` when `BOUND_ODO` is active.
 ///
 /// # Arguments
 ///
-/// * `dim` - [`HirOccursDim`] descriptor.
+/// * `dim_and_table` - `(dim, table_name)` pair for the ODO dimension.
 /// * `check_mask` - Active [`ExceptionCheckMask`].
 /// * `span` - Access site span.
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 fn eval_odo_dim_checked<'ctx, 'b, 'e: 'b>(
-    dim: &HirOccursDim,
+    dim_and_table: (&HirOccursDim, &str),
     check_mask: ExceptionCheckMask,
     span: SourceSpan,
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<Option<Value<'ctx, 'b>>> {
+    let (dim, table_name) = dim_and_table;
     let Some(odo_id) = dim.depending_on else {
         return Ok(None);
     };
     let loc = state.loc(span)?;
     let odo_val = eval_scalar_item_as_i64(odo_id, span, block, prog_ctx, state)?;
-    if check_mask.contains(ExceptionCheckMask::BOUND_ODO) {
-        let site_text = format_span_file_line(span, state.source_map)?;
+    let check_odo = check_mask.contains(ExceptionCheckMask::BOUND_ODO);
+    if check_odo || prog_ctx.has_ec_tracking {
+        let base_label = format_span_file_line(span, state.source_map)?;
+        let odo_orig = prog_ctx
+            .prog
+            .data_items
+            .get(odo_id.as_u32() as usize)
+            .and_then(|it| it.name)
+            .and_then(|sym| state.interner.resolve_original(sym).ok())
+            .unwrap_or("?");
+        let site_text = format!("{base_label}\t{odo_orig}\t{table_name}");
         let (loc_ptr, loc_len) =
             emit_const_slice(site_text.as_bytes(), block, prog_ctx, state, loc)?;
         let min_v = emit_i64(i64::from(dim.min), block, prog_ctx, state, loc);
         let max_v = emit_i64(i64::from(dim.max), block, prog_ctx, state, loc);
         let is_fatal = emit_i32(
-            i32::from(check_mask.contains(ExceptionCheckMask::BOUND_FATAL)),
+            resolve_bound_fatal_code(check_mask, ExceptionCheckMask::BOUND_ODO, prog_ctx),
             block,
             prog_ctx,
             state,
             loc,
         );
+        if prog_ctx.has_ec_tracking {
+            crate::lower_m13::emit_arm_stmt_location("", span, block, prog_ctx, state, loc)?;
+        }
         let _ = emit_rt_call(
             RtDispatchTarget::CheckOdo,
             &[odo_val, min_v, max_v, is_fatal, loc_ptr, loc_len],
@@ -2062,30 +2198,25 @@ fn lower_place_subscripts<'ctx, 'b, 'e: 'b>(
     let check_sub = place
         .check_mask
         .contains(ExceptionCheckMask::BOUND_SUBSCRIPT);
+    let max_static_only = place
+        .check_mask
+        .contains(ExceptionCheckMask::SUBSCRIPT_MAX_STATIC);
     let dyn_ec_sub = prog_ctx.has_ec_tracking;
-    let loc_slice_opt = if check_sub || dyn_ec_sub {
-        let base_label = format_span_file_line(place.span, state.source_map)?;
-        let item_orig = hir_item
-            .and_then(|it| it.name)
-            .and_then(|sym| state.interner.resolve_original(sym).ok())
-            .unwrap_or("?");
-        let site_label = format!("{base_label}\t{item_orig}");
-        Some(emit_const_slice(
-            site_label.as_bytes(),
-            block,
-            prog_ctx,
-            state,
-            loc,
-        )?)
+    let item_orig = hir_item
+        .and_then(|it| it.name)
+        .and_then(|sym| state.interner.resolve_original(sym).ok())
+        .unwrap_or("?");
+    let base_label_opt = if check_sub || dyn_ec_sub {
+        Some(format_span_file_line(place.span, state.source_map)?)
     } else {
         None
     };
     let is_fatal = emit_i32(
-        if dyn_ec_sub {
-            if prog_ctx.has_ec_declaratives { -1 } else { -2 }
-        } else {
-            i32::from(place.check_mask.contains(ExceptionCheckMask::BOUND_FATAL))
-        },
+        resolve_bound_fatal_code(
+            place.check_mask,
+            ExceptionCheckMask::BOUND_SUBSCRIPT,
+            prog_ctx,
+        ),
         block,
         prog_ctx,
         state,
@@ -2095,14 +2226,28 @@ fn lower_place_subscripts<'ctx, 'b, 'e: 'b>(
     for (dim_idx, (sub_expr, stride)) in place.subscripts.iter().enumerate() {
         let mut idx_val = eval_expr_as_i64(sub_expr, block, prog_ctx, state)?;
         if let Some(dim) = hir_item.and_then(|it| it.dimensions.get(dim_idx)) {
-            let odo_opt =
-                eval_odo_dim_checked(dim, place.check_mask, place.span, block, prog_ctx, state)?;
+            let odo_opt = eval_odo_dim_checked(
+                (dim, item_orig),
+                place.check_mask,
+                place.span,
+                block,
+                prog_ctx,
+                state,
+            )?;
             if odo_opt.is_some() {
                 last_odo_val = odo_opt;
             }
-            if let Some((loc_ptr, loc_len)) = loc_slice_opt {
+            if let Some(base_label) = &base_label_opt {
+                let sub_odo_opt = if max_static_only { None } else { odo_opt };
+                let site_label = if sub_odo_opt.is_some() {
+                    format!("{base_label}\t{item_orig}\todo")
+                } else {
+                    format!("{base_label}\t{item_orig}")
+                };
+                let (loc_ptr, loc_len) =
+                    emit_const_slice(site_label.as_bytes(), block, prog_ctx, state, loc)?;
                 idx_val = emit_checked_subscript_dim(
-                    (idx_val, dim.max, odo_opt),
+                    (idx_val, dim.max, sub_odo_opt),
                     (is_fatal, loc_ptr, loc_len, place.span),
                     block,
                     prog_ctx,
@@ -2396,8 +2541,12 @@ fn compute_child_active_span<'ctx, 'b, 'e: 'b>(
         .last()
         .filter(|_| child.dimensions.len() > parent_dim_depth)
     {
+        let child_orig = child
+            .name
+            .and_then(|sym| state.interner.resolve_original(sym).ok())
+            .unwrap_or("?");
         let cnt_val = if let Some(raw_odo) = eval_odo_dim_checked(
-            own_dim,
+            (own_dim, child_orig),
             ExceptionCheckMask::NONE,
             span,
             block,
@@ -2803,8 +2952,12 @@ fn lower_sort_table_stmt<'ctx, 'b, 'e: 'b>(
         .data_items
         .get(spec.table.item.as_u32() as usize);
     if let Some(own_dim) = hir_item.and_then(|it| it.dimensions.last()) {
+        let tbl_orig = hir_item
+            .and_then(|it| it.name)
+            .and_then(|sym| state.interner.resolve_original(sym).ok())
+            .unwrap_or("?");
         let _ = eval_odo_dim_checked(
-            own_dim,
+            (own_dim, tbl_orig),
             spec.table.check_mask,
             spec.span,
             block,
@@ -3776,13 +3929,116 @@ pub(crate) fn lower_move_source_args<'ctx, 'b, 'e: 'b>(
             crate::lower_m12::lower_m12_call_move_source(c, block, prog_ctx, state, loc)
         }
         HirExpr::M20(m) => crate::lower_m20::lower_m20_move_source(m, block, prog_ctx, state, loc),
-        other => Err(unimpl(
-            FeatureTag::FeatureMoveInit,
-            format!("MOVE source `{other:?}`"),
-            state.source_map,
-            expr_span(other),
-        )),
+        HirExpr::AddressOf(pl) => {
+            let addr_ptr = crate::lower_m11::eval_address_of_place(pl, block, prog_ctx, state)?;
+            let raw = state.ctx.raw();
+            let ptr_ty = llvm_ptr_type(state.ctx);
+            let one64 = emit_i64(1, block, prog_ctx, state, loc);
+            let eight64 = emit_i64(8, block, prog_ctx, state, loc);
+            let slot = append_val(
+                prog_ctx.entry_block,
+                llvm::alloca(
+                    raw,
+                    one64,
+                    ptr_ty,
+                    loc,
+                    llvm::AllocaOptions::new().elem_type(Some(TypeAttribute::new(ptr_ty))),
+                ),
+                prog_ctx.fallback_val,
+            );
+            let _ = block.append_operation(llvm::store(
+                raw,
+                addr_ptr,
+                slot,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ));
+            let ptr_spec = make_runtime_field_spec(HirType::Pointer, prog_ctx.prog.formatting);
+            let (sp_ptr, sp_len) = emit_spec_slice(&ptr_spec, block, prog_ctx, state, loc)?;
+            let k = emit_i32(
+                RuntimeMoveSourceKind::Field.to_abi_code(),
+                block,
+                prog_ctx,
+                state,
+                loc,
+            );
+            Ok((k, slot, eight64, sp_ptr, sp_len))
+        }
+        HirExpr::LengthOf(_) | HirExpr::Neg(_) | HirExpr::Binary { .. } => {
+            lower_decimal_expr_move_source(src, block, prog_ctx, state, loc)
+        }
     }
+}
+
+/// Evaluates an inline numeric expression (`LENGTH OF`, unary `-`, or binary arithmetic) into a temporary `i64` `MOVE` source slot.
+///
+/// # Arguments
+///
+/// * `src` - Numeric expression node.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn lower_decimal_expr_move_source<'ctx, 'b, 'e: 'b>(
+    src: &HirExpr,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<(
+    Value<'ctx, 'b>,
+    Value<'ctx, 'b>,
+    Value<'ctx, 'b>,
+    Value<'ctx, 'b>,
+    Value<'ctx, 'b>,
+)> {
+    let raw = state.ctx.raw();
+    let ptr_ty = llvm_ptr_type(state.ctx);
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let one64 = emit_i64(1, block, prog_ctx, state, loc);
+    let eight64 = emit_i64(8, block, prog_ctx, state, loc);
+    let slot = append_val(
+        prog_ctx.entry_block,
+        llvm::alloca(
+            raw,
+            one64,
+            ptr_ty,
+            loc,
+            llvm::AllocaOptions::new().elem_type(Some(TypeAttribute::new(i64_ty))),
+        ),
+        prog_ctx.fallback_val,
+    );
+    let _ = emit_rt_call(RtDispatchTarget::DecBegin, &[], block, prog_ctx, state, loc)?;
+    emit_decimal_expr(src, block, prog_ctx, state)?;
+    let tmp_spec = make_runtime_field_spec(
+        HirType::BinaryInt {
+            byte_width: 8,
+            digits: DigitCount::try_new(18).unwrap_or(DigitCount::ONE),
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Signed,
+            endian: BinaryEndianness::Native,
+            trunc: TruncationPolicy::FullBinaryRange,
+        },
+        prog_ctx.prog.formatting,
+    );
+    let (sp_ptr, sp_len) = emit_spec_slice(&tmp_spec, block, prog_ctx, state, loc)?;
+    let z0 = emit_i32(0, block, prog_ctx, state, loc);
+    let _ = emit_rt_call(
+        RtDispatchTarget::DecStore,
+        &[slot, eight64, sp_ptr, sp_len, z0, z0, z0],
+        block,
+        prog_ctx,
+        state,
+        loc,
+    )?;
+    let k = emit_i32(
+        RuntimeMoveSourceKind::Field.to_abi_code(),
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
+    Ok((k, slot, eight64, sp_ptr, sp_len))
 }
 
 /// Lowers supported string intrinsics (`TRIM`) when used as `MOVE` / `COMPARE` operands.
@@ -4651,13 +4907,59 @@ pub(crate) fn emit_decimal_expr<'ctx, 'b, 'e: 'b>(
         }
         HirExpr::M20(m) => crate::lower_m20::emit_m20_decimal_expr(m, block, prog_ctx, state, loc),
         HirExpr::LengthOf(pl) => emit_length_of_decimal(pl, block, prog_ctx, state, loc),
-        HirExpr::AddressOf(pl) => Err(unimpl(
-            FeatureTag::TypePointer,
-            "ADDRESS OF expression",
-            state.source_map,
-            pl.span,
-        )),
+        HirExpr::AddressOf(pl) => emit_address_of_decimal(pl, block, prog_ctx, state, loc),
     }
+}
+
+/// Pushes `ADDRESS OF place` as an unsigned 64-bit integer onto the decimal evaluator stack.
+///
+/// # Arguments
+///
+/// * `pl` - Target [`HirPlace`].
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_address_of_decimal<'ctx, 'b, 'e: 'b>(
+    pl: &HirPlace,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    let addr_ptr = crate::lower_m11::eval_address_of_place(pl, block, prog_ctx, state)?;
+    let addr_i64 = crate::lower_m11::emit_ptr_to_i64(addr_ptr, block, prog_ctx, state, loc);
+    let scratch_ptr =
+        emit_storage_ptr(&prog_ctx.idx_scratch_sym, 0, 8, block, prog_ctx, state, loc)?;
+    let _ = block.append_operation(llvm::store(
+        state.ctx.raw(),
+        addr_i64,
+        scratch_ptr,
+        loc,
+        llvm::LoadStoreOptions::new(),
+    ));
+    let spec = make_runtime_field_spec(
+        HirType::BinaryInt {
+            byte_width: 8,
+            digits: DigitCount::try_new(18).unwrap_or(DigitCount::ONE),
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Unsigned,
+            endian: BinaryEndianness::Native,
+            trunc: TruncationPolicy::FullBinaryRange,
+        },
+        prog_ctx.prog.formatting,
+    );
+    let (sp_ptr, sp_len) = emit_spec_slice(&spec, block, prog_ctx, state, loc)?;
+    let eight = emit_i64(8, block, prog_ctx, state, loc);
+    let _ = emit_rt_call(
+        RtDispatchTarget::DecPushField,
+        &[scratch_ptr, eight, sp_ptr, sp_len],
+        block,
+        prog_ctx,
+        state,
+        loc,
+    )?;
+    Ok(())
 }
 
 /// Evaluates `expr` as a signed `i64` SSA value (for subscripts, `RefMod` offsets/lengths, and exit codes).
@@ -5623,22 +5925,10 @@ pub(crate) fn lower_condition<'ctx, 'b, 'e: 'b>(
             ))
         }
         HirCondition::And(a, b) => {
-            let av = lower_condition(a, span, block, prog_ctx, state)?;
-            let bv = lower_condition(b, span, block, prog_ctx, state)?;
-            Ok(append_val(
-                block,
-                arith::andi(av, bv, loc),
-                prog_ctx.fallback_val,
-            ))
+            lower_short_circuit_logic(ShortCircuitKind::And, a, b, span, block, prog_ctx, state)
         }
         HirCondition::Or(a, b) => {
-            let av = lower_condition(a, span, block, prog_ctx, state)?;
-            let bv = lower_condition(b, span, block, prog_ctx, state)?;
-            Ok(append_val(
-                block,
-                arith::ori(av, bv, loc),
-                prog_ctx.fallback_val,
-            ))
+            lower_short_circuit_logic(ShortCircuitKind::Or, a, b, span, block, prog_ctx, state)
         }
         HirCondition::ClassCheck { expr, class_name } => {
             lower_class_check(expr, *class_name, span, block, prog_ctx, state, loc)
@@ -5679,6 +5969,164 @@ pub(crate) fn lower_condition<'ctx, 'b, 'e: 'b>(
             crate::lower_m11::lower_m11_omitted_condition(*item, span, block, prog_ctx, state)
         }
     }
+}
+
+/// Logical short-circuit connective (`AND` vs `OR`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShortCircuitKind {
+    /// `lhs AND rhs`: evaluates `rhs` only when `lhs` is true.
+    And,
+    /// `lhs OR rhs`: evaluates `rhs` only when `lhs` is false.
+    Or,
+}
+
+/// Allocates a 1-byte `i8` stack slot in `prog_ctx.entry_block` for short-circuit boolean merging.
+///
+/// # Arguments
+///
+/// * `raw` - Raw MLIR [`melior::Context`].
+/// * `i8_ty` - MLIR `i8` integer type.
+/// * `i64_ty` - MLIR `i64` integer type.
+/// * `ptr_ty` - Opaque `!llvm.ptr` type.
+/// * `loc` - Source location.
+/// * `prog_ctx` - Program lowering context.
+fn alloc_entry_u8_slot<'ctx, 'e>(
+    raw: &'ctx melior::Context,
+    i8_ty: Type<'ctx>,
+    i64_ty: Type<'ctx>,
+    ptr_ty: Type<'ctx>,
+    loc: Location<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+) -> Value<'ctx, 'e> {
+    let one_op = arith::constant(raw, IntegerAttribute::new(i64_ty, 1).into(), loc);
+    let c_ref = prog_ctx
+        .entry_block
+        .insert_operation_after(prog_ctx.seed_anchor, one_op);
+    let one_val: Value<'ctx, 'e> = c_ref.result(0).map_or(prog_ctx.fallback_val, Into::into);
+    let slot_op = llvm::alloca(
+        raw,
+        one_val,
+        ptr_ty,
+        loc,
+        llvm::AllocaOptions::new().elem_type(Some(TypeAttribute::new(i8_ty))),
+    );
+    prog_ctx
+        .entry_block
+        .insert_operation_after(c_ref, slot_op)
+        .result(0)
+        .map_or(prog_ctx.fallback_val, Into::into)
+}
+
+/// Lowers `AND` / `OR` with short-circuit control flow (`scf.if`) so guarded subscripts and
+/// reference modifications on `rhs` are not evaluated when `lhs` determines the result.
+///
+/// # Arguments
+///
+/// * `kind` - [`ShortCircuitKind`] (`And` or `Or`).
+/// * `lhs` - Left-hand [`HirCondition`].
+/// * `rhs` - Right-hand [`HirCondition`].
+/// * `span` - Enclosing condition span.
+/// * `block` - Current insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+fn lower_short_circuit_logic<'ctx, 'b, 'e: 'b>(
+    kind: ShortCircuitKind,
+    lhs: &HirCondition,
+    rhs: &HirCondition,
+    span: SourceSpan,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+) -> Result<Value<'ctx, 'b>> {
+    let loc = state.loc(span)?;
+    let raw = state.ctx.raw();
+    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let ptr_ty = llvm_ptr_type(state.ctx);
+
+    let av = lower_condition(lhs, span, block, prog_ctx, state)?;
+    let slot_ptr = alloc_entry_u8_slot(raw, i8_ty, i64_ty, ptr_ty, loc, prog_ctx);
+
+    let then_reg = Region::new();
+    let then_blk = then_reg.append_block(Block::new(&[]));
+    let else_reg = Region::new();
+    let else_blk = else_reg.append_block(Block::new(&[]));
+
+    match kind {
+        ShortCircuitKind::And => {
+            let bv = lower_condition(rhs, span, &then_blk, prog_ctx, state)?;
+            let b_u8 = append_val(
+                &then_blk,
+                arith::extui(bv, i8_ty, loc),
+                prog_ctx.fallback_val,
+            );
+            let _ = then_blk.append_operation(llvm::store(
+                raw,
+                b_u8,
+                slot_ptr,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ));
+            let z_u8 = append_val(
+                &else_blk,
+                arith::constant(raw, IntegerAttribute::new(i8_ty, 0).into(), loc),
+                prog_ctx.fallback_val,
+            );
+            let _ = else_blk.append_operation(llvm::store(
+                raw,
+                z_u8,
+                slot_ptr,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ));
+        }
+        ShortCircuitKind::Or => {
+            let one_u8 = append_val(
+                &then_blk,
+                arith::constant(raw, IntegerAttribute::new(i8_ty, 1).into(), loc),
+                prog_ctx.fallback_val,
+            );
+            let _ = then_blk.append_operation(llvm::store(
+                raw,
+                one_u8,
+                slot_ptr,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ));
+            let bv = lower_condition(rhs, span, &else_blk, prog_ctx, state)?;
+            let b_u8 = append_val(
+                &else_blk,
+                arith::extui(bv, i8_ty, loc),
+                prog_ctx.fallback_val,
+            );
+            let _ = else_blk.append_operation(llvm::store(
+                raw,
+                b_u8,
+                slot_ptr,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ));
+        }
+    }
+    let _ = then_blk.append_operation(scf::r#yield(&[], loc));
+    let _ = else_blk.append_operation(scf::r#yield(&[], loc));
+    let _ = block.append_operation(scf::r#if(av, &[], then_reg, else_reg, loc));
+
+    let loaded_u8 = append_val(
+        block,
+        llvm::load(raw, slot_ptr, i8_ty, loc, llvm::LoadStoreOptions::new()),
+        prog_ctx.fallback_val,
+    );
+    let zero_u8 = append_val(
+        block,
+        arith::constant(raw, IntegerAttribute::new(i8_ty, 0).into(), loc),
+        prog_ctx.fallback_val,
+    );
+    Ok(append_val(
+        block,
+        arith::cmpi(raw, CmpiPredicate::Ne, loaded_u8, zero_u8, loc),
+        prog_ctx.fallback_val,
+    ))
 }
 
 /// Lowers `IS NUMERIC` / `IS ALPHABETIC*` / custom `SPECIAL-NAMES. CLASS` into `i1`.
@@ -6254,6 +6702,27 @@ fn emit_body_startup_prologues<'ctx, 'b, 'e: 'b>(
     loc: Location<'ctx>,
 ) -> Result<()> {
     if spec.body_ctx == BodyExecContext::ProgramEntry {
+        if env.prog.initial_state == HirInitialState::ResetInitial
+            || env.prog.recursivity == HirRecursivity::Recursive
+        {
+            let rc_ptr = emit_storage_ptr(
+                &prog_ctx.rc_slot_sym,
+                0,
+                4,
+                entry_block,
+                prog_ctx,
+                state,
+                loc,
+            )?;
+            let z32 = emit_i32(0, entry_block, prog_ctx, state, loc);
+            let _ = entry_block.append_operation(llvm::store(
+                state.ctx.raw(),
+                z32,
+                rc_ptr,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ));
+        }
         crate::lower_m12::emit_m12_module_enter(entry_block, prog_ctx, state, loc)?;
         crate::lower_m13::emit_m13_recursive_prologue(
             env.canon_sym,

@@ -14,7 +14,7 @@ use coblang_hir::{
     HirM20Stmt, HirMarkupNameOverride, HirModule, HirOoClassSpec, HirOoCompartment,
     HirOoInlineInvokeExpr, HirOoInvokeStmt, HirOoMethodSpec, HirOoReceiver, HirProgram, HirStmt,
     HirStorageSection, HirType, HirXmlAttrMode, HirXmlDeclMode, HirXmlGenerateStmt, HirXmlNodeType,
-    HirXmlParseStmt, HirXmlStreamMode,
+    HirXmlParseStmt, HirXmlStreamMode, JustifiedSpec,
 };
 use coblang_syntax::ast::{
     BlankWhenZeroMode, CallArg, ClassIdClause, ClassModifierKind, ClassUnit, CommonVisibility,
@@ -590,8 +590,8 @@ fn extract_method_sig(
             false,
             DataCategory::Alphanumeric,
             HirType::Alphanumeric {
-                byte_len: 1,
-                justified: coblang_hir::JustifiedSpec::Left,
+                byte_len: 32,
+                justified: JustifiedSpec::Left,
             },
         ),
     };
@@ -1761,6 +1761,8 @@ pub(crate) struct XmlGenParts<'a> {
     pub suppress_clauses: &'a [MarkupSuppressClause],
     /// Exception handlers.
     pub handlers: &'a EventHandlers,
+    /// Lookahead terminator span immediately following `XML GENERATE`.
+    pub end_span: SourceSpan,
     /// Statement span.
     pub span: SourceSpan,
 }
@@ -1778,7 +1780,11 @@ pub(crate) fn lower_xml_generate_stmt(
     ctx: &mut UnitLowerCtx<'_>,
 ) {
     let dst_opt = resolve_place(parts.destination, ctx);
-    let src_opt = resolve_place(parts.source, ctx);
+    let src_opt = if sym_canon(parts.source.name.base, ctx.interner) == "__INVALID_MARKUP_SRC" {
+        None
+    } else {
+        crate::lower_hir::resolve_place_allow_table(parts.source, ctx)
+    };
     let src_root = src_opt.as_ref().map(|p| p.item);
     let cnt_opt = parts.count_in.and_then(|c| resolve_place(c, ctx));
     if let Some(enc) = parts.encoding {
@@ -1793,6 +1799,15 @@ pub(crate) fn lower_xml_generate_stmt(
     let (field_suppress, generic_suppress) =
         lower_suppress_clauses(parts.suppress_clauses, src_root, ctx);
     let (on_exception, not_on_exception) = lower_event_handlers(parts.handlers, ctx);
+
+    validate_xml_generate_semantics(
+        parts,
+        dst_opt.as_ref(),
+        src_opt.as_ref(),
+        cnt_opt.as_ref(),
+        &type_overrides,
+        ctx,
+    );
 
     let (Some(destination), Some(source)) = (dst_opt, src_opt) else {
         return;
@@ -2023,6 +2038,9 @@ fn resolve_markup_place(
     root_item: Option<DataItemId>,
     ctx: &mut UnitLowerCtx<'_>,
 ) -> Option<coblang_hir::HirPlace> {
+    if sym_canon(dref.name.base, ctx.interner) == "__INVALID_MARKUP_SRC" {
+        return None;
+    }
     if dref.name.qualifiers.is_empty()
         && let Some(rid) = root_item
         && let Some(root_sym) = ctx
@@ -2309,4 +2327,636 @@ fn sym_orig(sym: SymbolId, interner: &SymbolInterner) -> String {
 /// * `interner` - Symbol interner.
 fn sym_canon(sym: SymbolId, interner: &SymbolInterner) -> String {
     interner.resolve_canonical(sym).unwrap_or("").to_owned()
+}
+
+/// Validates ISO/GnuCOBOL semantic constraints on `XML GENERATE`.
+///
+/// # Arguments
+///
+/// * `parts` - Borrowed [`XmlGenParts`].
+/// * `dst_opt` - Resolved receiving buffer place, if any.
+/// * `src_opt` - Resolved input record place, if any.
+/// * `cnt_opt` - Resolved `COUNT IN` place, if any.
+/// * `type_overrides` - Resolved `(DataItemId, HirXmlNodeType)` list.
+/// * `ctx` - Unit lowering context.
+fn validate_xml_generate_semantics(
+    parts: &XmlGenParts<'_>,
+    dst_opt: Option<&coblang_hir::HirPlace>,
+    src_opt: Option<&coblang_hir::HirPlace>,
+    cnt_opt: Option<&coblang_hir::HirPlace>,
+    type_overrides: &[(DataItemId, HirXmlNodeType)],
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    dst_opt
+        .and_then(|p| ctx.layout.items.get(p.item.as_u32() as usize))
+        .into_iter()
+        .for_each(|dst_item| {
+            if !matches!(
+                dst_item.ty,
+                HirType::Alphanumeric { .. }
+                    | HirType::National { .. }
+                    | HirType::Utf8 { .. }
+                    | HirType::Group { .. }
+            ) {
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0008TypeMismatch,
+                    Some(parts.destination.span),
+                    String::from("`XML GENERATE` receiving item must be alphanumeric or national"),
+                ));
+            }
+            if matches!(
+                dst_item.ty,
+                HirType::Alphanumeric {
+                    justified: JustifiedSpec::Right,
+                    ..
+                } | HirType::National {
+                    justified: JustifiedSpec::Right,
+                    ..
+                }
+            ) {
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0008TypeMismatch,
+                    Some(parts.destination.span),
+                    String::from("`XML GENERATE` receiving item may not be `JUSTIFIED RIGHT`"),
+                ));
+            }
+            if !parts.destination.subscripts.is_empty() {
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0008TypeMismatch,
+                    Some(parts.destination.span),
+                    String::from("`XML GENERATE` receiving item may not be subscripted"),
+                ));
+            }
+            if parts.destination.refmod.is_some() {
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0008TypeMismatch,
+                    Some(parts.destination.span),
+                    String::from("`XML GENERATE` receiving item may not be reference modified"),
+                ));
+            }
+        });
+
+    if let Some(cnt_ref) = parts.count_in {
+        cnt_opt
+            .and_then(|p| ctx.layout.items.get(p.item.as_u32() as usize))
+            .into_iter()
+            .for_each(|cnt_item| match cnt_item.ty {
+                HirType::ZonedDecimal { scale, .. }
+                | HirType::PackedDecimal { scale, .. }
+                | HirType::BinaryInt { scale, .. } => {
+                    if scale.get() < 0 {
+                        ctx.sink.emit(Diagnostic::error(
+                            DiagnosticCode::E0008TypeMismatch,
+                            Some(cnt_ref.span),
+                            String::from("`COUNT IN` item may not have `P` scaling in `PICTURE`"),
+                        ));
+                    } else if scale.get() > 0 {
+                        ctx.sink.emit(Diagnostic::error(
+                            DiagnosticCode::E0008TypeMismatch,
+                            Some(cnt_ref.span),
+                            String::from("`COUNT IN` item must be an integer"),
+                        ));
+                    }
+                }
+                _ => {
+                    ctx.sink.emit(Diagnostic::error(
+                        DiagnosticCode::E0008TypeMismatch,
+                        Some(cnt_ref.span),
+                        String::from("`COUNT IN` item must be an integer"),
+                    ));
+                }
+            });
+    }
+
+    validate_xml_namespace_clauses(parts, ctx);
+    let src_root = src_opt.map(|p| p.item);
+    if let Some(src_pl) = src_opt {
+        validate_xml_source_record(parts, src_pl.item, type_overrides, ctx);
+    }
+    validate_xml_subclauses(parts, src_root, ctx);
+}
+
+/// Returns `true` when `item` is ignored by `XML GENERATE` (unnamed `FILLER`, `REDEFINES`, `66`, `Pointer`, `Bit`, `ObjectRef`).
+///
+/// # Arguments
+///
+/// * `item` - Candidate [`HirDataItem`].
+fn is_xml_ignored_item(item: &HirDataItem) -> bool {
+    item.name.is_none()
+        || item.redefines.is_some()
+        || item.level == LevelNumber::Renames66
+        || matches!(
+            item.ty,
+            HirType::Pointer
+                | HirType::ProgramPointer
+                | HirType::Bit { .. }
+                | HirType::ObjectRef { .. }
+        )
+}
+
+/// Validates the `FROM` record tree, `WITH ATTRIBUTES`, and `OCCURS` warnings on `XML GENERATE`.
+///
+/// # Arguments
+///
+/// * `parts` - Borrowed [`XmlGenParts`].
+/// * `src_id` - Resolved `FROM` [`DataItemId`].
+/// * `type_overrides` - Resolved `TYPE OF` pairs.
+/// * `ctx` - Unit lowering context.
+fn validate_xml_source_record(
+    parts: &XmlGenParts<'_>,
+    src_id: DataItemId,
+    type_overrides: &[(DataItemId, HirXmlNodeType)],
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    if parts.source.refmod.is_some() {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(parts.source.span),
+            String::from("`XML GENERATE` input record may not be reference modified"),
+        ));
+    }
+    let Some(src_item) = ctx.layout.items.get(src_id.as_u32() as usize) else {
+        return;
+    };
+    if src_item.level == LevelNumber::Renames66 {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(parts.source.span),
+            String::from("`XML GENERATE` input record may not have `RENAMES` clause"),
+        ));
+        return;
+    }
+
+    let base_dims = src_item.dimensions.len();
+    let mut has_occurs = base_dims > 0;
+    let mut non_ignored_count = 0_usize;
+    let mut seen_names = BTreeSet::new();
+    let mut has_dup_name = false;
+    collect_xml_tree_stats(
+        src_id,
+        base_dims,
+        &ctx.layout.items,
+        &mut non_ignored_count,
+        &mut has_occurs,
+        &mut seen_names,
+        &mut has_dup_name,
+    );
+
+    if matches!(src_item.ty, HirType::Group { .. }) && non_ignored_count == 0 {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(parts.source.span),
+            String::from("all children of `XML GENERATE` input record are ignored"),
+        ));
+    } else if has_dup_name {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(parts.source.span),
+            String::from("`XML GENERATE` input record has subrecords with non-unique names"),
+        ));
+    }
+
+    if has_occurs {
+        ctx.sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            WarningGroup::Unfinished,
+            Some(parts.end_span),
+            String::from("`OCCURS` items in `XML GENERATE`"),
+        ));
+    }
+
+    if parts.attributes == XmlAttrPresence::WithAttributes
+        && matches!(src_item.ty, HirType::Group { .. })
+    {
+        let any_attr_child = src_item.children.iter().any(|&cid| {
+            ctx.layout
+                .items
+                .get(cid.as_u32() as usize)
+                .is_some_and(|ch| {
+                    !is_xml_ignored_item(ch)
+                        && !matches!(ch.ty, HirType::Group { .. })
+                        && ch.dimensions.len() == base_dims
+                        && !type_overrides
+                            .iter()
+                            .any(|&(tid, nt)| tid == cid && nt != HirXmlNodeType::Attribute)
+                })
+        });
+        if !any_attr_child {
+            ctx.sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::Unfinished,
+                Some(parts.end_span),
+                String::from("`WITH ATTRIBUTES` specified, but no attributes can be generated"),
+            ));
+        }
+    }
+}
+
+/// Recursively inspects `parent_id`'s children for non-ignored count, `OCCURS`, and duplicate names.
+///
+/// # Arguments
+///
+/// * `parent_id` - Enclosing group [`DataItemId`].
+/// * `parent_dims` - Outer `OCCURS` dimension depth at `parent_id`.
+/// * `items` - Program [`HirDataItem`] slice.
+/// * `non_ignored` - Counter of non-ignored descendants.
+/// * `has_occurs` - Set to `true` when any non-ignored descendant adds an `OCCURS` dimension.
+/// * `seen_names` - Visited canonical field symbols.
+/// * `has_dup_name` - Set to `true` when a duplicate symbol is encountered.
+fn collect_xml_tree_stats(
+    parent_id: DataItemId,
+    parent_dims: usize,
+    items: &[HirDataItem],
+    non_ignored: &mut usize,
+    has_occurs: &mut bool,
+    seen_names: &mut BTreeSet<SymbolId>,
+    has_dup_name: &mut bool,
+) {
+    let Some(parent) = items.get(parent_id.as_u32() as usize) else {
+        return;
+    };
+    for &cid in &parent.children {
+        let Some(ch) = items.get(cid.as_u32() as usize) else {
+            continue;
+        };
+        if is_xml_ignored_item(ch) {
+            continue;
+        }
+        *non_ignored += 1;
+        if ch.dimensions.len() > parent_dims {
+            *has_occurs = true;
+        }
+        if let Some(sym) = ch.name
+            && !seen_names.insert(sym)
+        {
+            *has_dup_name = true;
+        }
+        collect_xml_tree_stats(
+            cid,
+            ch.dimensions.len(),
+            items,
+            non_ignored,
+            has_occurs,
+            seen_names,
+            has_dup_name,
+        );
+    }
+}
+
+/// Validates `NAMESPACE` and `NAMESPACE-PREFIX` expressions on `XML GENERATE`.
+///
+/// # Arguments
+///
+/// * `parts` - Borrowed [`XmlGenParts`].
+/// * `ctx` - Unit lowering context.
+fn validate_xml_namespace_clauses(parts: &XmlGenParts<'_>, ctx: &mut UnitLowerCtx<'_>) {
+    for (expr_opt, is_prefix) in [(parts.namespace, false), (parts.namespace_prefix, true)] {
+        let Some(expr) = expr_opt else {
+            continue;
+        };
+        let label = if is_prefix {
+            "NAMESPACE-PREFIX"
+        } else {
+            "NAMESPACE"
+        };
+        match expr {
+            Expr::Literal { atom, span } => match atom {
+                coblang_syntax::ast::ValueAtom::Figurative(_) => {
+                    ctx.sink.emit(Diagnostic::error(
+                        DiagnosticCode::E0008TypeMismatch,
+                        Some(parts.end_span),
+                        format!("`{label}` may not be a figurative constant"),
+                    ));
+                }
+                coblang_syntax::ast::ValueAtom::String { bytes, .. } => {
+                    let valid = if is_prefix {
+                        is_valid_xml_name_bytes(bytes, false)
+                    } else {
+                        is_valid_uri_bytes(bytes)
+                    };
+                    if !valid {
+                        ctx.sink.emit(Diagnostic::error(
+                            DiagnosticCode::E0008TypeMismatch,
+                            Some(*span),
+                            format!("`{label}` literal is not valid"),
+                        ));
+                    }
+                }
+                _ => {
+                    ctx.sink.emit(Diagnostic::error(
+                        DiagnosticCode::E0008TypeMismatch,
+                        Some(*span),
+                        format!("`{label}` must be alphanumeric or national"),
+                    ));
+                }
+            },
+            Expr::Data(dref) => {
+                if let Some(ResolvedSymbol::DataItem(did)) = ctx.symtab.resolve_symbol_silent(
+                    ctx.scope,
+                    dref.name.base,
+                    &dref.name.qualifiers,
+                ) && let Some(it) = ctx.layout.items.get(did.as_u32() as usize)
+                    && !matches!(
+                        it.ty,
+                        HirType::Alphanumeric { .. }
+                            | HirType::National { .. }
+                            | HirType::Utf8 { .. }
+                            | HirType::Group { .. }
+                    )
+                {
+                    ctx.sink.emit(Diagnostic::error(
+                        DiagnosticCode::E0008TypeMismatch,
+                        Some(dref.span),
+                        format!("`{label}` must be alphanumeric or national"),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Validates `NAME OF`, `TYPE OF`, and `SUPPRESS` clauses on `XML GENERATE`.
+///
+/// # Arguments
+///
+/// * `parts` - Borrowed [`XmlGenParts`].
+/// * `src_root` - Optional `FROM` record [`DataItemId`].
+/// * `ctx` - Unit lowering context.
+fn validate_xml_subclauses(
+    parts: &XmlGenParts<'_>,
+    src_root: Option<DataItemId>,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    for c in parts.name_mappings {
+        check_no_refmod_or_sub(&c.target, "NAME OF", ctx.sink);
+        if let MarkupNameTarget::Literal(sym) = c.override_name
+            && !is_valid_xml_name_bytes(sym_orig(sym, ctx.interner).as_bytes(), true)
+        {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
+                Some(c.span),
+                String::from("`NAME OF` literal must be a valid XML name"),
+            ));
+        }
+        if let Some(root) = src_root
+            && let Some(did) = lookup_markup_item_silent(&c.target, root, ctx)
+            && let Some(item) = ctx.layout.items.get(did.as_u32() as usize)
+        {
+            if did != root && !is_strict_descendant(did, root, &ctx.layout.items) {
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0008TypeMismatch,
+                    Some(c.target.span),
+                    String::from("`NAME OF` item must be the input record or a child of it"),
+                ));
+            } else if did != root && is_xml_ignored_item(item) {
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0008TypeMismatch,
+                    Some(c.target.span),
+                    String::from("`NAME OF` item may not be an ignored item"),
+                ));
+            }
+        }
+    }
+
+    for c in parts.type_mappings {
+        check_no_refmod_or_sub(&c.target, "TYPE OF", ctx.sink);
+        if let Some(root) = src_root
+            && let Some(did) = lookup_markup_item_silent(&c.target, root, ctx)
+            && let Some(item) = ctx.layout.items.get(did.as_u32() as usize)
+        {
+            if matches!(item.ty, HirType::Group { .. }) {
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0008TypeMismatch,
+                    Some(c.target.span),
+                    String::from("`TYPE OF` item must be elementary"),
+                ));
+            }
+            if !is_strict_descendant(did, root, &ctx.layout.items) {
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0008TypeMismatch,
+                    Some(c.target.span),
+                    String::from("`TYPE OF` item must be a child of the input record"),
+                ));
+            } else if is_xml_ignored_item(item) {
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0008TypeMismatch,
+                    Some(c.target.span),
+                    String::from("`TYPE OF` item may not be an ignored item"),
+                ));
+            }
+        }
+    }
+
+    for c in parts.suppress_clauses {
+        let MarkupSuppressSubject::Field(dref) = &c.subject else {
+            continue;
+        };
+        if sym_canon(dref.name.base, ctx.interner) == "__INVALID_MARKUP_SRC" {
+            continue;
+        }
+        check_no_refmod_or_sub(dref, "SUPPRESS", ctx.sink);
+        let Some(root) = src_root else {
+            continue;
+        };
+        let Some(did) = lookup_markup_item_silent(dref, root, ctx) else {
+            continue;
+        };
+        let Some(item) = ctx.layout.items.get(did.as_u32() as usize) else {
+            continue;
+        };
+        if !c.conditions.is_empty() && matches!(item.ty, HirType::Group { .. }) {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
+                Some(dref.span),
+                String::from("`SUPPRESS ... WHEN` item must be elementary"),
+            ));
+        }
+        if !is_strict_descendant(did, root, &ctx.layout.items) {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
+                Some(dref.span),
+                String::from("`SUPPRESS` item must be a child of the input record"),
+            ));
+        } else if is_xml_ignored_item(item) {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
+                Some(dref.span),
+                String::from("`SUPPRESS` item may not be an ignored item"),
+            ));
+        }
+        validate_suppress_when_type(&item.ty, &c.conditions, dref.span, ctx.sink);
+    }
+}
+
+/// Validates `SUPPRESS ... WHEN` condition compatibility with `ty`.
+///
+/// # Arguments
+///
+/// * `ty` - Target item [`HirType`].
+/// * `conds` - `WHEN` figurative conditions.
+/// * `span` - Diagnostic span.
+/// * `sink` - Diagnostic sink.
+fn validate_suppress_when_type(
+    ty: &HirType,
+    conds: &[MarkupSuppressCond],
+    span: SourceSpan,
+    sink: &mut DiagnosticSink,
+) {
+    let is_display_or_nat = matches!(
+        ty,
+        HirType::Alphabetic { .. }
+            | HirType::Alphanumeric { .. }
+            | HirType::AlphanumericEdited { .. }
+            | HirType::ZonedDecimal { .. }
+            | HirType::NumericEdited { .. }
+            | HirType::National { .. }
+            | HirType::NationalEdited { .. }
+            | HirType::Utf8 { .. }
+            | HirType::Group { .. }
+    );
+    if conds.contains(&MarkupSuppressCond::Space) && !is_display_or_nat {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(span),
+            String::from("`SUPPRESS WHEN SPACES` item must be `USAGE DISPLAY` or `NATIONAL`"),
+        ));
+    }
+    if conds.contains(&MarkupSuppressCond::LowValue)
+        || conds.contains(&MarkupSuppressCond::HighValue)
+    {
+        if !is_display_or_nat {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
+                Some(span),
+                String::from(
+                    "`SUPPRESS WHEN LOW/HIGH-VALUE` item must be `USAGE DISPLAY` or `NATIONAL`",
+                ),
+            ));
+        }
+        let non_integer_scale = match ty {
+            HirType::ZonedDecimal { scale, .. }
+            | HirType::PackedDecimal { scale, .. }
+            | HirType::BinaryInt { scale, .. } => scale.get() != 0,
+            HirType::FloatBinary { .. } | HirType::FloatDecimal { .. } => true,
+            _ => false,
+        };
+        if non_integer_scale {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
+                Some(span),
+                String::from("`SUPPRESS WHEN LOW/HIGH-VALUE` numeric item must be an integer"),
+            ));
+        }
+    }
+}
+
+/// Emits errors when `dref` carries subscripts or reference modification.
+///
+/// # Arguments
+///
+/// * `dref` - Subclause [`DataRef`].
+/// * `clause` - Clause label (`NAME OF`, `TYPE OF`, `SUPPRESS`).
+/// * `sink` - Diagnostic sink.
+fn check_no_refmod_or_sub(dref: &DataRef, clause: &str, sink: &mut DiagnosticSink) {
+    if !dref.subscripts.is_empty() {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(dref.span),
+            format!("`{clause}` item may not be subscripted"),
+        ));
+    }
+    if dref.refmod.is_some() {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(dref.span),
+            format!("`{clause}` item may not be reference modified"),
+        ));
+    }
+}
+
+/// Silently resolves `dref` (qualifying under `root` when unqualified) to a [`DataItemId`].
+///
+/// # Arguments
+///
+/// * `dref` - Subclause [`DataRef`].
+/// * `root` - Enclosing input record [`DataItemId`].
+/// * `ctx` - Unit lowering context.
+fn lookup_markup_item_silent(
+    dref: &DataRef,
+    root: DataItemId,
+    ctx: &UnitLowerCtx<'_>,
+) -> Option<DataItemId> {
+    if dref.name.qualifiers.is_empty()
+        && let Some(root_sym) = ctx
+            .layout
+            .items
+            .get(root.as_u32() as usize)
+            .and_then(|i| i.name)
+        && let Some(ResolvedSymbol::DataItem(did)) =
+            ctx.symtab
+                .resolve_symbol_silent(ctx.scope, dref.name.base, &[root_sym])
+    {
+        return Some(did);
+    }
+    match ctx
+        .symtab
+        .resolve_symbol_silent(ctx.scope, dref.name.base, &dref.name.qualifiers)
+    {
+        Some(ResolvedSymbol::DataItem(did)) => Some(did),
+        _ => None,
+    }
+}
+
+/// Returns `true` when `child` is a strict descendant of `ancestor` in `items`.
+///
+/// # Arguments
+///
+/// * `child` - Candidate descendant [`DataItemId`].
+/// * `ancestor` - Candidate ancestor [`DataItemId`].
+/// * `items` - Program [`HirDataItem`] slice.
+fn is_strict_descendant(child: DataItemId, ancestor: DataItemId, items: &[HirDataItem]) -> bool {
+    let mut cur = items.get(child.as_u32() as usize).and_then(|i| i.parent);
+    while let Some(pid) = cur {
+        if pid == ancestor {
+            return true;
+        }
+        cur = items.get(pid.as_u32() as usize).and_then(|i| i.parent);
+    }
+    false
+}
+
+/// Returns `true` when `bytes` forms a valid URI literal for `NAMESPACE`.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw literal bytes.
+fn is_valid_uri_bytes(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes
+            .iter()
+            .all(|&b| b > 0x20 && !matches!(b, b'<' | b'>' | b'"'))
+}
+
+/// Returns `true` when `bytes` forms a valid XML Name (`allow_colon = true`) or `NCName` (`false`).
+///
+/// # Arguments
+///
+/// * `bytes` - Raw literal bytes.
+/// * `allow_colon` - Whether `':'` is permitted.
+fn is_valid_xml_name_bytes(bytes: &[u8], allow_colon: bool) -> bool {
+    let Some((&first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    let start_ok = first.is_ascii_alphabetic()
+        || first == b'_'
+        || (allow_colon && first == b':')
+        || first >= 0x80;
+    start_ok
+        && rest.iter().all(|&b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'-' | b'.')
+                || (allow_colon && b == b':')
+                || b >= 0x80
+        })
 }

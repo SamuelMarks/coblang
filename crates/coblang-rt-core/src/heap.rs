@@ -44,6 +44,16 @@ impl HeapTracker {
         self.external_segments.get(name).map(|&(addr, _)| addr)
     }
 
+    /// Looks up an existing `IS EXTERNAL` segment `(addr, size)` pair by `name`.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Canonical or explicit `AS` segment name bytes.
+    #[must_use]
+    pub fn lookup_external_entry(&self, name: &[u8]) -> Option<(usize, usize)> {
+        self.external_segments.get(name).copied()
+    }
+
     /// Registers a newly allocated `IS EXTERNAL` shared storage segment `(addr, size)` under `name`.
     ///
     /// # Arguments
@@ -79,5 +89,24 @@ impl HeapTracker {
     #[must_use]
     pub fn active_count(&self) -> usize {
         self.blocks.len()
+    }
+}
+
+#[cfg(test)]
+/// Unit tests for [`HeapTracker`] external storage tracking.
+mod tests {
+    use super::HeapTracker;
+
+    /// Verifies `lookup_external_entry` returns `(addr, size)` when registered and `None` otherwise.
+    #[test]
+    fn external_entry_lookup_preserves_size() {
+        let mut tracker = HeapTracker::new();
+        assert_eq!(tracker.lookup_external_entry(b"WRK-VAR"), None);
+        tracker.record_external(b"WRK-VAR".to_vec(), 0x1000, 10);
+        assert_eq!(
+            tracker.lookup_external_entry(b"WRK-VAR"),
+            Some((0x1000, 10))
+        );
+        assert_eq!(tracker.lookup_external(b"WRK-VAR"), Some(0x1000));
     }
 }

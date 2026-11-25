@@ -5,8 +5,8 @@
 
 use coblang_common::{Dialect, ScopeId, SourceSpan, SymbolId};
 use coblang_diag::{
-    Diagnostic, DiagnosticCode, DiagnosticSink, DialectConfig, DisplayFormatMode, DisplaySignMode,
-    InternalCharsetMode,
+    DefaultColSeqMode, Diagnostic, DiagnosticCode, DiagnosticSink, DialectConfig,
+    DisplayFormatMode, DisplaySignMode, InternalCharsetMode,
 };
 use coblang_hir::{
     DataCategory, HirAlphabetTable, HirConstValue, HirDecimalSign, HirDisplayStyle, HirFigurative,
@@ -155,22 +155,24 @@ pub fn atom_to_hir_const_m17(
         }
         ValueAtom::Float(sym) => Some(HirConstValue::Float(*sym)),
         ValueAtom::Figurative(fig) => {
-            let hf = match fig {
-                FigurativeValue::Zero => HirFigurative::Zero,
-                FigurativeValue::Space => HirFigurative::Space,
-                FigurativeValue::HighValue => HirFigurative::HighValue,
-                FigurativeValue::LowValue => HirFigurative::LowValue,
-                FigurativeValue::Quote => HirFigurative::Quote,
-                FigurativeValue::Null => HirFigurative::Null,
-                FigurativeValue::All(pat) => {
-                    if dialect.internal_charset == InternalCharsetMode::Ebcdic {
-                        HirFigurative::All(dialect.ebcdic_tables.transcode_ascii_to_ebcdic(pat))
-                    } else {
-                        HirFigurative::All(pat.clone())
-                    }
-                }
+            let default_extremes = if dialect.default_colseq == DefaultColSeqMode::Ebcdic
+                && dialect.internal_charset == InternalCharsetMode::Ascii
+                && symtab.scope(scope).is_none_or(|sc| sc.alphabets.is_empty())
+            {
+                let style = match dialect.pretty_display {
+                    DisplayFormatMode::IsoStandard => HirDisplayStyle::IsoPicWidth,
+                    DisplayFormatMode::GnuPretty => HirDisplayStyle::GnuPrettyWidth,
+                    DisplayFormatMode::GnuHardware => HirDisplayStyle::GnuHardwareWidth,
+                };
+                collation_extremes_from_ranks(&dialect.ebcdic_tables.ascii_to_ebcdic, style)
+            } else {
+                (0x00, 0xFF)
             };
-            Some(HirConstValue::Figurative(hf))
+            Some(resolve_figurative_with_collating_extremes(
+                fig,
+                default_extremes,
+                dialect,
+            ))
         }
         ValueAtom::Identifier(sym) => symtab
             .scope(scope)
@@ -307,4 +309,149 @@ pub const fn refmod_max_positions(ty: &HirType, byte_length: u32) -> u32 {
         HirType::National { char_len, .. } | HirType::NationalEdited { char_len, .. } => *char_len,
         _ => byte_length,
     }
+}
+
+/// Resolves `(low_value_byte, high_value_byte)` for a program's active `PROGRAM COLLATING SEQUENCE`
+/// (`(0x00, 0xFF)` when native collation is active).
+///
+/// # Arguments
+///
+/// * `collating_seq` - Optional index into `alphabets` for `PROGRAM COLLATING SEQUENCE`.
+/// * `alphabets` - Compiled `SPECIAL-NAMES. ALPHABET` tables.
+/// * `fmt` - Program formatting settings (`display_style` selects `IsoPicWidth` vs `GnuHardwareWidth` custom tail handling).
+#[must_use]
+pub fn resolve_program_collating_extremes(
+    collating_seq: Option<usize>,
+    alphabets: &[HirAlphabetTable],
+    fmt: HirProgramFormatting,
+) -> (u8, u8) {
+    let Some(alpha) = collating_seq.and_then(|idx| alphabets.get(idx)) else {
+        return (0x00, 0xFF);
+    };
+    collation_extremes_from_ranks(&alpha.ranks, fmt.display_style)
+}
+
+/// Computes `(low_value_byte, high_value_byte)` from a 256-byte ordinal `ranks` table.
+///
+/// Under [`HirDisplayStyle::IsoPicWidth`] (`gcobol`), when a custom `ALPHABET` leaves a contiguous
+/// native-ordered tail unmentioned after `ALSO`-collapsed explicit characters, `HIGH-VALUE` resolves to
+/// the highest explicitly specified character; under [`HirDisplayStyle::GnuHardwareWidth`] (`GnuCOBOL`),
+/// `HIGH-VALUE` resolves to the global maximum rank across all 256 character positions.
+///
+/// # Arguments
+///
+/// * `ranks` - 256-byte ordinal weight table (`ranks[byte] = weight`).
+/// * `display_style` - Active [`HirDisplayStyle`].
+#[must_use]
+pub fn collation_extremes_from_ranks(ranks: &[u8], display_style: HirDisplayStyle) -> (u8, u8) {
+    if ranks.len() < 256 {
+        return (0x00, 0xFF);
+    }
+    let cap_w = if display_style == HirDisplayStyle::IsoPicWidth {
+        detect_iso_explicit_max_weight(ranks).unwrap_or(u8::MAX)
+    } else {
+        u8::MAX
+    };
+    let mut min_w = u8::MAX;
+    let mut min_b = 0_u8;
+    let mut max_w = 0_u8;
+    let mut max_b = 0xFF_u8;
+    for (idx, &w) in ranks.iter().take(256).enumerate() {
+        let b = u8::try_from(idx).unwrap_or(0);
+        if w < min_w {
+            min_w = w;
+            min_b = b;
+        }
+        if w <= cap_w && w >= max_w {
+            max_w = w;
+            max_b = b;
+        }
+    }
+    (min_b, max_b)
+}
+
+/// Detects the highest explicitly listed weight in a partial `ALPHABET` rank table when `ALSO` ties
+/// leave an unused top gap (`max_rank < 255`) and a trailing monotonic native tail (`>= 16` slots).
+///
+/// # Arguments
+///
+/// * `ranks` - 256-byte ordinal weight table.
+fn detect_iso_explicit_max_weight(ranks: &[u8]) -> Option<u8> {
+    let global_max = ranks.iter().take(256).copied().max()?;
+    if global_max == u8::MAX {
+        return None;
+    }
+    let mut inv = [None; 256];
+    for (idx, &w) in ranks.iter().take(256).enumerate() {
+        let slot = inv.get_mut(usize::from(w))?;
+        if slot.is_some() {
+            continue;
+        }
+        *slot = u8::try_from(idx).ok();
+    }
+    let mut tail_start = global_max;
+    while tail_start > 0 {
+        let cur_b = inv.get(usize::from(tail_start)).copied().flatten()?;
+        let prev_b = inv.get(usize::from(tail_start - 1)).copied().flatten()?;
+        let prev_count = ranks
+            .iter()
+            .take(256)
+            .filter(|&&r| r == tail_start - 1)
+            .count();
+        if prev_b < cur_b && prev_count == 1 {
+            tail_start -= 1;
+        } else {
+            break;
+        }
+    }
+    if tail_start > 0 && (global_max - tail_start) >= 16 {
+        Some(tail_start - 1)
+    } else {
+        None
+    }
+}
+
+/// Lowers an AST [`FigurativeValue`] into [`HirConstValue`], substituting non-native `(low_byte, high_byte)`
+/// collation extremes via `HirFigurative::All([byte])` when they differ from `(0x00, 0xFF)`.
+///
+/// # Arguments
+///
+/// * `fig` - Parsed [`FigurativeValue`].
+/// * `extremes` - `(low_value_byte, high_value_byte)` for the active collating sequence.
+/// * `dialect` - Active [`DialectConfig`].
+#[must_use]
+pub fn resolve_figurative_with_collating_extremes(
+    fig: &FigurativeValue,
+    extremes: (u8, u8),
+    dialect: &DialectConfig,
+) -> HirConstValue {
+    let (low_b, high_b) = extremes;
+    let hf = match fig {
+        FigurativeValue::Zero => HirFigurative::Zero,
+        FigurativeValue::Space => HirFigurative::Space,
+        FigurativeValue::LowValue => {
+            if low_b == 0x00 {
+                HirFigurative::LowValue
+            } else {
+                HirFigurative::All(vec![low_b])
+            }
+        }
+        FigurativeValue::HighValue => {
+            if high_b == 0xFF {
+                HirFigurative::HighValue
+            } else {
+                HirFigurative::All(vec![high_b])
+            }
+        }
+        FigurativeValue::Quote => HirFigurative::Quote,
+        FigurativeValue::Null => HirFigurative::Null,
+        FigurativeValue::All(pat) => {
+            if dialect.internal_charset == InternalCharsetMode::Ebcdic {
+                HirFigurative::All(dialect.ebcdic_tables.transcode_ascii_to_ebcdic(pat))
+            } else {
+                HirFigurative::All(pat.clone())
+            }
+        }
+    };
+    HirConstValue::Figurative(hf)
 }

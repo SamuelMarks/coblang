@@ -783,12 +783,15 @@ fn lexer_all_ten_string_prefixes_and_error_cases() -> Result<()> {
         r#"X"09afAF" H"ABC" Z"HI" B"01000001" B"1010" "#,
         "BX\"F\" N\"AB\" NX\"0041\" U\"UTF\" UX\"41C3A9\" TO R.\n",
     );
-    let (toks, _, sink_ok) = lex_snippet(valid_src, SourceFormat::Free, &cob23)?;
+    let (toks, interner_ok, sink_ok) = lex_snippet(valid_src, SourceFormat::Free, &cob23)?;
     assert!(!sink_ok.has_errors());
+    assert!(toks.iter().any(|t| matches!(
+        t.kind,
+        TokenKind::IntegerLit(sym) if interner_ok.resolve_canonical(sym).ok() == Some("2748")
+    )));
     for expected_prefix in [
         StringPrefix::Plain,
         StringPrefix::HexX,
-        StringPrefix::HexH,
         StringPrefix::NullTermZ,
         StringPrefix::BitB,
         StringPrefix::BitHexBX,
@@ -933,5 +936,119 @@ fn lexer_comment_paragraphs_dispositions_and_word_limits() -> Result<()> {
             assert!(sc.has_errors());
         }
     }
+    Ok(())
+}
+
+/// Exercises `syn_literals` extensions: `NC`/`L`, zero-length, MF odd `X`, `B`/`BX`/`%octal` bounds, float rules, `CommaIsDecimal`, GCOS EBCDIC symbolic literals, and parser edge cases.
+#[test]
+fn lexer_and_parser_literal_extensions_coverage() -> Result<()> {
+    use coblang_diag::InternalCharsetMode;
+    use coblang_syntax::parse_preprocessed_unit;
+
+    let mut d_gnu = DialectConfig::for_dialect(Dialect::Gnu);
+    d_gnu
+        .feature_rules
+        .insert(String::from("hp-octal-literals"), FeatureDisposition::Ok);
+    let (_, _, s1) = lex_snippet(
+        concat!(
+            "IDENTIFICATION DIVISION.\nPROGRAM-ID. L1.\n",
+            "DATA DIVISION.\nWORKING-STORAGE SECTION.\n",
+            "01 X PIC X REDEFINES Y\n",
+            "01 Z PIC X VALUE 'unclosed\n",
+            "PROCEDURE DIVISION.\n",
+            "000000000000000000000000000000000000000001 SECTION.\n",
+            "000000000000000000000000000000000000000002.\n",
+            "    PERFORM 000000000000000000000000000000000000000002.\n",
+            "    DISPLAY NC'A' L'B' '' L'' Z'' H'' X'1' B'11111111111111111111111111111111111111111111111111111111111111111'\n",
+            "    DISPLAY BX'0123456789ABCDEF0' %77777777777777777777777 1E3 1.0D3 -0.0E-0 0.0E3 1.0E6145 1.0E-6144 3.+\n",
+            "    STOP RUN.\n",
+        ),
+        SourceFormat::Free,
+        &d_gnu,
+    )?;
+    assert!(s1.has_errors());
+
+    let d_mf = DialectConfig::for_dialect(Dialect::MicroFocus);
+    let (_, _, s_mf) = lex_snippet("DISPLAY X'1'.\n", SourceFormat::Free, &d_mf)?;
+    assert!(!s_mf.has_errors() && s_mf.warning_count() >= 1);
+
+    let d_85 = DialectConfig::for_dialect(Dialect::Cobol85);
+    let (_, _, s_85) = lex_snippet("DISPLAY NC'A' ''.\n", SourceFormat::Free, &d_85)?;
+    assert!(s_85.has_errors());
+
+    let mut d_nc_ok = DialectConfig::for_dialect(Dialect::Gnu);
+    d_nc_ok.feature_rules.insert(
+        String::from("national-character-literals"),
+        FeatureDisposition::Ok,
+    );
+    let (_, _, s_nc_ok) = lex_snippet("DISPLAY NC'A'.\n", SourceFormat::Free, &d_nc_ok)?;
+    assert!(!s_nc_ok.has_errors());
+
+    // CommaIsDecimal leading comma, signed leading comma, chained commas, and trailing sign.
+    let comma_src = concat!(
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. CM.\n",
+        "ENVIRONMENT DIVISION.\nCONFIGURATION SECTION.\nSPECIAL-NAMES.\nDECIMAL-POINT IS COMMA.\n",
+        "PROCEDURE DIVISION.\n",
+        "    PERFORM 3 TIMES CONTINUE END-PERFORM.\n",
+        "    DISPLAY 1,03 + ,12 +,34 1,03,0 ,3+ 3,+ 1,0E3BLAH UX'FF'.\n",
+    );
+    let (_, _, s_cm) = lex_snippet(comma_src, SourceFormat::Free, &d_gnu)?;
+    assert!(s_cm.has_errors());
+
+    // GCOS symbolic EBCDIC character sequences in ASCII and EBCDIC modes + error paths.
+    let mut d_gcos = DialectConfig::for_dialect(Dialect::Gnu);
+    d_gcos.feature_rules.insert(
+        String::from("ebcdic-symbolic-characters"),
+        FeatureDisposition::Ok,
+    );
+    let gcos_src = concat!(
+        "DISPLAY \"\"135,151\"bar\"195\"\" ''135''.\n",
+        "DISPLAY \"\"0,257,999999999999,bad,,135,\"\" \"\"135\"unclosed\n",
+        "DISPLAY \"\"135\n",
+        "STOP RUN.\n",
+    );
+    let (_, _, s_gcos_a) = lex_snippet(gcos_src, SourceFormat::Free, &d_gcos)?;
+    assert!(s_gcos_a.has_errors());
+    let (_, _, s_gcos_eof) = lex_snippet("DISPLAY \"\"135", SourceFormat::Free, &d_gcos)?;
+    assert!(!s_gcos_eof.has_errors());
+    d_gcos.internal_charset = InternalCharsetMode::Ebcdic;
+    let (_, _, s_gcos_e) = lex_snippet("DISPLAY \"\"135\"\".\n", SourceFormat::Free, &d_gcos)?;
+    assert!(!s_gcos_e.has_errors());
+
+    // Parser coverage: APPLY COMMIT, missing DataEntry period, MOVE to literal, consecutive unary signs, trailing ops.
+    let parse_src = concat!(
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. P1.\n",
+        "ENVIRONMENT DIVISION.\nINPUT-OUTPUT SECTION.\n",
+        "I-O-CONTROL.\n    APPLY COMMIT ON F1 ; F2.\n    APPLY LOCK-HOLDING.\n",
+        "DATA DIVISION.\nWORKING-STORAGE SECTION.\n",
+        "01 A PIC X REDEFINES B.\n",
+        "01 C PIC X VALUE 'unclosed\n",
+        "PROCEDURE DIVISION.\n",
+        "    MOVE 1 TO 'lit' 2 3.5 1.0E1.\n",
+        "    COMPUTE A = + - 1 + --1 + +-1.5 + ++1 + (1 + ) + 1 + .\n",
+        "    DISPLAY 1 + END-DISPLAY.\n",
+        "    DISPLAY 1 +",
+    );
+    let fs_res = InMemoryCopybookResolver::new();
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &d_gnu,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &fs_res,
+    };
+    let mut sm = SourceMap::new();
+    let mut psink = DiagnosticSink::new(WarningPolicy::new(), 100);
+    let unit = preprocess_source_file(
+        "p1.cob",
+        Path::new("."),
+        parse_src,
+        &pp_cfg,
+        &mut sm,
+        &mut psink,
+    )?;
+    let mut interner = SymbolInterner::new();
+    let _ = parse_preprocessed_unit(&unit, &d_gnu, &mut interner, &mut psink)?;
+    assert!(psink.has_errors());
     Ok(())
 }

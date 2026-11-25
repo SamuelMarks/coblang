@@ -588,6 +588,18 @@ impl KeySegmentSpec {
     }
 }
 
+/// Sparse alternate index key-omission rule (`SUPPRESS WHEN ALL <byte>` / `SUPPRESS WHEN <string>`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum KeySuppression {
+    /// Index every record unconditionally.
+    #[default]
+    None,
+    /// Omit records whose extracted key consists solely of `byte` (`SUPPRESS WHEN ALL <lit>`).
+    WhenAllByte(u8),
+    /// Omit records whose extracted key begins with `bytes` (`SUPPRESS WHEN <string>`).
+    WhenExactPadded(Vec<u8>),
+}
+
 /// Complete single-segment or composite/split (`RECORD KEY IS seg1 seg2`) key descriptor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeySpec {
@@ -599,6 +611,12 @@ pub struct KeySpec {
     total_len: usize,
     /// Cached maximum `end_offset` across all segments.
     max_end: u32,
+    /// Whether file/program `COLLATING SEQUENCE` applies to this key (`false` for elementary numeric keys).
+    apply_collation: bool,
+    /// Optional per-key `COLLATING SEQUENCE OF key-name IS alphabet` override.
+    collating_override: Option<CollatingSequence>,
+    /// Optional sparse alternate index suppression rule.
+    suppression: KeySuppression,
 }
 
 impl KeySpec {
@@ -642,7 +660,88 @@ impl KeySpec {
             duplicates,
             total_len,
             max_end,
+            apply_collation: true,
+            collating_override: None,
+            suppression: KeySuppression::None,
         })
+    }
+
+    /// Sets whether the schema's [`CollatingSequence`] applies when encoding this key.
+    ///
+    /// # Arguments
+    ///
+    /// * `apply_collation` - `true` for alphanumeric/alphabetic/group keys, `false` for elementary numeric keys.
+    #[must_use]
+    pub const fn with_collation(mut self, apply_collation: bool) -> Self {
+        self.apply_collation = apply_collation;
+        self
+    }
+
+    /// Attaches a per-key [`CollatingSequence`] override (`COLLATING SEQUENCE OF key IS alphabet`).
+    ///
+    /// # Arguments
+    ///
+    /// * `collating` - Key-specific collating sequence.
+    #[must_use]
+    pub fn with_collating_override(mut self, collating: CollatingSequence) -> Self {
+        self.collating_override = Some(collating);
+        self
+    }
+
+    /// Returns the optional per-key [`CollatingSequence`] override.
+    #[must_use]
+    pub const fn collating_override(&self) -> Option<&CollatingSequence> {
+        self.collating_override.as_ref()
+    }
+
+    /// Sets the sparse alternate index [`KeySuppression`] rule on this [`KeySpec`].
+    ///
+    /// # Arguments
+    ///
+    /// * `suppression` - Sparse omission rule.
+    #[must_use]
+    pub fn with_suppression(mut self, suppression: KeySuppression) -> Self {
+        self.suppression = suppression;
+        self
+    }
+
+    /// Returns whether `raw_key` is omitted from this alternate index under `self.suppression`.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw_key` - Full extracted raw key bytes.
+    #[must_use]
+    pub fn is_suppressed(&self, raw_key: &[u8]) -> bool {
+        match &self.suppression {
+            KeySuppression::None => false,
+            KeySuppression::WhenAllByte(b) => {
+                !raw_key.is_empty() && raw_key.iter().all(|x| *x == *b)
+            }
+            KeySuppression::WhenExactPadded(pat) => {
+                if pat.is_empty() || raw_key.is_empty() {
+                    false
+                } else {
+                    let cmp_len = pat.len().min(raw_key.len());
+                    raw_key.get(..cmp_len) == pat.get(..cmp_len)
+                }
+            }
+        }
+    }
+
+    /// Returns whether the schema's [`CollatingSequence`] applies to this key.
+    #[must_use]
+    pub const fn applies_collation(&self) -> bool {
+        self.apply_collation
+    }
+
+    /// Compares persisted key segments and duplicate policy independent of `apply_collation`.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - Persisted [`KeySpec`] decoded from a `COBLISAM` header.
+    #[must_use]
+    pub fn same_persisted_layout(&self, other: &Self) -> bool {
+        self.segments == other.segments && self.duplicates == other.duplicates
     }
 
     /// Convenience constructor for a contiguous single-segment key.
@@ -1079,6 +1178,23 @@ impl IsamSchema {
         }
     }
 
+    /// Encodes `raw_key` according to `key_spec.applies_collation()`, `key_spec.collating_override()`, and `self.collating`.
+    ///
+    /// # Arguments
+    ///
+    /// * `key_spec` - Target [`KeySpec`].
+    /// * `raw_key` - Raw full key or prefix bytes.
+    #[must_use]
+    pub fn encode_key_for_spec(&self, key_spec: &KeySpec, raw_key: &[u8]) -> Vec<u8> {
+        if !key_spec.applies_collation() {
+            raw_key.to_vec()
+        } else if let Some(override_col) = key_spec.collating_override() {
+            override_col.encode_key(raw_key)
+        } else {
+            self.collating.encode_key(raw_key)
+        }
+    }
+
     /// Checks ISO COBOL `OPEN` attribute compatibility (`"39"` check) against `other`.
     ///
     /// # Arguments
@@ -1087,9 +1203,82 @@ impl IsamSchema {
     #[must_use]
     pub fn is_compatible_with(&self, other: &Self) -> bool {
         self.record_bounds == other.record_bounds
-            && self.primary_key == other.primary_key
-            && self.alternate_keys == other.alternate_keys
+            && self.primary_key.same_persisted_layout(&other.primary_key)
+            && self.alternate_keys.len() == other.alternate_keys.len()
+            && self
+                .alternate_keys
+                .iter()
+                .zip(other.alternate_keys.iter())
+                .all(|(a, b)| a.same_persisted_layout(b))
             && self.collating.id() == other.collating.id()
+    }
+
+    /// Checks relaxed `keycheck=off` compatibility against `physical`, returning the merged
+    /// effective [`IsamSchema`] (inheriting declared collation/suppression attributes onto
+    /// matched physical keys) and the declared-to-physical alternate [`KeyIndexId`] mapping.
+    ///
+    /// # Arguments
+    ///
+    /// * `physical` - Persisted [`IsamSchema`] decoded from `PageId::HEADER`.
+    #[must_use]
+    pub fn merged_effective_schema(&self, physical: &Self) -> Option<(Self, Vec<KeyIndexId>)> {
+        if self.record_bounds != physical.record_bounds
+            || !self
+                .primary_key
+                .same_persisted_layout(&physical.primary_key)
+        {
+            return None;
+        }
+        let mut merged = physical.clone();
+        merged.collating = self.collating.clone();
+        merged.primary_key.apply_collation = self.primary_key.apply_collation;
+        merged
+            .primary_key
+            .collating_override
+            .clone_from(&self.primary_key.collating_override);
+        merged
+            .primary_key
+            .suppression
+            .clone_from(&self.primary_key.suppression);
+
+        let mut remap = Vec::with_capacity(self.alternate_keys.len());
+        let mut used = [false; MAX_ALTERNATE_KEYS];
+        for decl_alt in &self.alternate_keys {
+            let mut matched_ord = None;
+            for (phys_ord, phys_alt) in physical.alternate_keys.iter().enumerate() {
+                if !used.get(phys_ord).copied().unwrap_or(true)
+                    && decl_alt.same_persisted_layout(phys_alt)
+                {
+                    matched_ord = Some(phys_ord);
+                    break;
+                }
+            }
+            let phys_ord = matched_ord?;
+            if let Some(slot) = used.get_mut(phys_ord) {
+                *slot = true;
+            }
+            if let Some(target_alt) = merged.alternate_keys.get_mut(phys_ord) {
+                target_alt.apply_collation = decl_alt.apply_collation;
+                target_alt
+                    .collating_override
+                    .clone_from(&decl_alt.collating_override);
+                target_alt.suppression.clone_from(&decl_alt.suppression);
+            }
+            let ord_u16 = u16::try_from(phys_ord).ok()?;
+            remap.push(KeyIndexId::from_validated_ordinal(ord_u16));
+        }
+        Some((merged, remap))
+    }
+
+    /// Checks read-only `OPEN INPUT` attribute compatibility against `other`, allowing a subset
+    /// of `other`'s alternate keys when `keycheck=off` is active.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - Persisted [`IsamSchema`] decoded from `PageId::HEADER`.
+    #[must_use]
+    pub fn is_compatible_for_input(&self, other: &Self) -> bool {
+        self.collating.id() == other.collating.id() && self.merged_effective_schema(other).is_some()
     }
 }
 

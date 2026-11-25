@@ -1,11 +1,13 @@
 //! Phase-2 `REPLACE`, `REPLACE ALSO`, and `REPLACE [LAST] OFF` statement processor.
 
-use coblang_common::{CoblangError, ResourceLimitKind, Result};
-use coblang_diag::{Diagnostic, DiagnosticCode, DiagnosticSink, ExpansionKind, SourceMap};
+use coblang_common::{CoblangError, FileId, ResourceLimitKind, Result};
+use coblang_diag::{
+    Diagnostic, DiagnosticCode, DiagnosticSink, ExpansionKind, PartialReplaceLiteralMode, SourceMap,
+};
 
 use crate::PreprocessLimits;
 use crate::pseudo_text::{
-    PpToken, PpTokenKind, ReplacementRule, apply_replacement_rules, parse_replacing_clauses,
+    PpToken, PpTokenKind, ReplacementRule, apply_replacement_rules, parse_replacing_clauses_checked,
 };
 
 /// Executes Phase-2 `REPLACE` text-manipulation statements across `tokens` after `COPY` expansion.
@@ -50,21 +52,69 @@ pub fn apply_replace_statements_with_limit(
     source_map: &mut SourceMap,
     sink: &mut DiagnosticSink,
 ) -> Result<Vec<PpToken>> {
+    apply_replace_statements_with_mode(
+        tokens,
+        max_expanded_tokens,
+        PartialReplaceLiteralMode::SkipSameLength,
+        source_map,
+        sink,
+    )
+}
+
+/// Executes Phase-2 `REPLACE` statements with explicit `max_expanded_tokens` and `lit_mode`.
+///
+/// # Arguments
+///
+/// * `tokens` - `COPY`-expanded [`PpToken`] stream.
+/// * `max_expanded_tokens` - Maximum permitted substituted [`PpToken`] count.
+/// * `lit_mode` - [`PartialReplaceLiteralMode`] governing literal partial replacements.
+/// * `source_map` - Mutable [`SourceMap`] recording [`ExpansionKind::ReplaceStatement`] frames.
+/// * `sink` - Mutable [`DiagnosticSink`] receiving malformed `REPLACE` diagnostics.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::ResourceLimitExceeded`] if substituted output exceeds `max_expanded_tokens`.
+pub fn apply_replace_statements_with_mode(
+    tokens: &[PpToken],
+    max_expanded_tokens: usize,
+    lit_mode: PartialReplaceLiteralMode,
+    source_map: &mut SourceMap,
+    sink: &mut DiagnosticSink,
+) -> Result<Vec<PpToken>> {
     let mut rule_stack: Vec<(Vec<ReplacementRule>, coblang_common::ExpansionId)> = Vec::new();
     let mut out = Vec::with_capacity(tokens.len());
     let mut pending_segment = Vec::new();
     let mut idx = 0_usize;
 
     while let Some(tok) = tokens.get(idx) {
-        if tok.kind == PpTokenKind::Word && tok.text.eq_ignore_ascii_case("REPLACE") {
+        if tok.kind == PpTokenKind::Word
+            && tok.text.eq_ignore_ascii_case("REPLACE")
+            && !is_unit_name_replace(tokens, idx)
+        {
             flush_segment(
                 &mut pending_segment,
                 &rule_stack,
                 max_expanded_tokens,
                 &mut out,
             )?;
-            idx =
-                handle_replace_directive(tokens, idx, tok.span, &mut rule_stack, source_map, sink)?;
+            let err_before = sink.error_count();
+            idx = handle_replace_directive(
+                tokens,
+                idx,
+                tok.span,
+                lit_mode,
+                &mut rule_stack,
+                source_map,
+                sink,
+            )?;
+            if sink.error_count() > err_before && tok.span.file_id != FileId::new(0) {
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0001Preprocessor,
+                    Some(tok.span),
+                    String::from("`PROGRAM-ID` header missing"),
+                ));
+                return Ok(Vec::new());
+            }
         } else {
             pending_segment.push(tok.clone());
             idx += 1;
@@ -129,6 +179,7 @@ fn flush_segment(
 /// * `tokens` - Full token stream.
 /// * `replace_idx` - Index of the `REPLACE` keyword token.
 /// * `replace_span` - Span of the `REPLACE` keyword token.
+/// * `lit_mode` - [`PartialReplaceLiteralMode`] governing literal partial replacements.
 /// * `rule_stack` - Active `REPLACE` rule stack.
 /// * `source_map` - Mutable [`SourceMap`].
 /// * `sink` - Diagnostic sink.
@@ -140,6 +191,7 @@ fn handle_replace_directive(
     tokens: &[PpToken],
     replace_idx: usize,
     replace_span: coblang_common::SourceSpan,
+    lit_mode: PartialReplaceLiteralMode,
     rule_stack: &mut Vec<(Vec<ReplacementRule>, coblang_common::ExpansionId)>,
     source_map: &mut SourceMap,
     sink: &mut DiagnosticSink,
@@ -164,10 +216,11 @@ fn handle_replace_directive(
     }
 
     let body = tokens.get(replace_idx + 1..end_idx).unwrap_or(&[]);
-    if body.len() == 1
-        && body
-            .first()
-            .is_some_and(|t| t.text.eq_ignore_ascii_case("OFF"))
+    if body.is_empty()
+        || (body.len() == 1
+            && body
+                .first()
+                .is_some_and(|t| t.text.eq_ignore_ascii_case("OFF")))
     {
         rule_stack.clear();
         return Ok(end_idx + 1);
@@ -184,26 +237,52 @@ fn handle_replace_directive(
         return Ok(end_idx + 1);
     }
 
-    let (is_also, clause_tokens) = if body
-        .first()
-        .is_some_and(|t| t.text.eq_ignore_ascii_case("ALSO"))
-    {
-        (true, body.get(1..).unwrap_or(&[]))
-    } else {
-        (false, body)
+    let (is_also, err_span, clause_tokens) = match body.first() {
+        Some(first) if first.text.eq_ignore_ascii_case("ALSO") => {
+            (true, first.span, body.get(1..).unwrap_or(&[]))
+        }
+        _ => (false, replace_span, body),
     };
 
-    let rules = parse_replacing_clauses(clause_tokens, replace_span, sink);
-    let exp_id = source_map.record_expansion(
-        replace_span.expansion_id,
-        replace_span,
-        ExpansionKind::ReplaceStatement,
-    )?;
-    if !is_also {
-        rule_stack.clear();
-    }
-    if !rules.is_empty() {
+    let (rules, had_syntax_error) =
+        parse_replacing_clauses_checked(clause_tokens, err_span, lit_mode, sink);
+    if !had_syntax_error {
+        let exp_id = source_map.record_expansion(
+            replace_span.expansion_id,
+            replace_span,
+            ExpansionKind::ReplaceStatement,
+        )?;
+        if !is_also {
+            rule_stack.clear();
+        }
         rule_stack.push((rules, exp_id));
     }
     Ok(end_idx + 1)
+}
+
+/// Returns `true` when `tokens[idx]` (`"REPLACE"`) names a compilation unit (`PROGRAM-ID. replace.`).
+///
+/// # Arguments
+///
+/// * `tokens` - Full token slice.
+/// * `idx` - Index of the candidate `"REPLACE"` token.
+#[must_use]
+fn is_unit_name_replace(tokens: &[PpToken], idx: usize) -> bool {
+    tokens
+        .get(..idx)
+        .unwrap_or(&[])
+        .iter()
+        .rev()
+        .find(|t| t.kind != PpTokenKind::Period)
+        .is_some_and(|prev| {
+            matches!(
+                prev.text.to_ascii_uppercase().as_str(),
+                "PROGRAM-ID"
+                    | "FUNCTION-ID"
+                    | "CLASS-ID"
+                    | "INTERFACE-ID"
+                    | "METHOD-ID"
+                    | "PROGRAM"
+            )
+        })
 }

@@ -268,6 +268,15 @@ fn push_alt_keys(out: &mut Vec<u8>, alt_keys: &[WireAltKey]) {
 /// Returns [`CoblangError::InvalidDomainValue`] if `bytes` is truncated or has an invalid magic/tag.
 pub fn decode_file_connector_spec(bytes: &[u8]) -> Result<FileConnectorWireSpec> {
     let mut cur = WireCursor { bytes, pos: 0 };
+    decode_base_spec(&mut cur)
+}
+
+/// Decodes the base [`FileConnectorWireSpec`] fields from `cur`, advancing `cur.pos` past the base payload.
+///
+/// # Arguments
+///
+/// * `cur` - Active wire cursor positioned at byte `0`.
+fn decode_base_spec(cur: &mut WireCursor<'_>) -> Result<FileConnectorWireSpec> {
     let magic = cur.take(4)?;
     if magic != FILE_WIRE_MAGIC {
         return Err(wire_err("invalid CBFC magic header"));
@@ -351,7 +360,7 @@ pub fn decode_file_connector_spec(bytes: &[u8]) -> Result<FileConnectorWireSpec>
     };
 
     let primary_key_segments = cur.segments()?;
-    let alternate_keys = decode_alt_keys(&mut cur)?;
+    let alternate_keys = decode_alt_keys(cur)?;
 
     Ok(FileConnectorWireSpec {
         identity,
@@ -513,4 +522,148 @@ impl<'a> WireCursor<'a> {
         }
         Ok(out)
     }
+}
+
+/// 4-byte magic marker identifying an optional [`FileConnectorWireExt`] trailer (`b"CBFX"`).
+const FILE_WIRE_EXT_MAGIC: &[u8; 4] = b"CBFX";
+
+/// Dialect-specific file I/O runtime profile (`GnuCOBOL` vs `Micro Focus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FileDialectProfile {
+    /// Standard `GnuCOBOL` / ISO profile (`"06"` on line split, `"05"` on `DELETE FILE` missing).
+    #[default]
+    GnuStandard,
+    /// `Micro Focus` (`-std=mf`) profile (`"00"` on line split, `[b'9', 13]` on `DELETE FILE` missing).
+    MicroFocus,
+}
+
+/// Storage class of a dynamic `ASSIGN` variable for `OPEN` runtime diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DynamicAssignStorageKind {
+    /// Static `ASSIGN` (not backed by a dynamic variable).
+    #[default]
+    None,
+    /// `WORKING-STORAGE` or `LOCAL-STORAGE` data item.
+    WorkingOrLocal,
+    /// `BASED` data item (pointer may be `NULL` at `OPEN`).
+    Based,
+    /// `LINKAGE SECTION` data item (pointer may be `NULL` when omitted by caller).
+    Linkage,
+    /// Implicitly defined `ASSIGN DYNAMIC` variable never initialized.
+    UnsetImplicit,
+}
+
+/// Extended dialect, dynamic-`ASSIGN`, and per-key collation metadata appended to [`FileConnectorWireSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FileConnectorWireExt {
+    /// Active file dialect profile.
+    pub dialect: FileDialectProfile,
+    /// Storage class of any dynamic `ASSIGN` variable.
+    pub dyn_storage: DynamicAssignStorageKind,
+    /// Original COBOL variable name of a dynamic `ASSIGN` item (for diagnostics).
+    pub dyn_var_name: Option<String>,
+    /// Whether `collating_ranks` applies to the primary `RECORD KEY` (`true` by default).
+    pub primary_apply_collation: bool,
+    /// Per-alternate-key flag indicating whether `collating_ranks` applies (`true` when empty/omitted).
+    pub alt_apply_collation: Vec<bool>,
+}
+
+/// Encodes `spec` together with its [`FileConnectorWireExt`] trailer.
+///
+/// # Arguments
+///
+/// * `spec` - Base [`FileConnectorWireSpec`].
+/// * `ext` - Extended dialect/key/dynamic-assign metadata.
+#[must_use]
+pub fn encode_file_connector_spec_with_ext(
+    spec: &FileConnectorWireSpec,
+    ext: &FileConnectorWireExt,
+) -> Vec<u8> {
+    let mut out = encode_file_connector_spec(spec);
+    out.extend_from_slice(FILE_WIRE_EXT_MAGIC);
+    out.push(match ext.dialect {
+        FileDialectProfile::GnuStandard => 0,
+        FileDialectProfile::MicroFocus => 1,
+    });
+    out.push(match ext.dyn_storage {
+        DynamicAssignStorageKind::None => 0,
+        DynamicAssignStorageKind::WorkingOrLocal => 1,
+        DynamicAssignStorageKind::Based => 2,
+        DynamicAssignStorageKind::Linkage => 3,
+        DynamicAssignStorageKind::UnsetImplicit => 4,
+    });
+    match &ext.dyn_var_name {
+        None => out.push(0),
+        Some(name) => {
+            out.push(1);
+            push_str(&mut out, name);
+        }
+    }
+    out.push(u8::from(ext.primary_apply_collation));
+    let alt_n = u16::try_from(ext.alt_apply_collation.len()).unwrap_or(0);
+    out.extend_from_slice(&alt_n.to_le_bytes());
+    for &flag in ext.alt_apply_collation.iter().take(usize::from(alt_n)) {
+        out.push(u8::from(flag));
+    }
+    out
+}
+
+/// Decodes a [`FileConnectorWireSpec`] and optional [`FileConnectorWireExt`] trailer from `bytes`.
+///
+/// # Arguments
+///
+/// * `bytes` - Serialized wire payload from [`encode_file_connector_spec`] or [`encode_file_connector_spec_with_ext`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidDomainValue`] if `bytes` has an invalid header or malformed trailer.
+pub fn decode_file_connector_spec_with_ext(
+    bytes: &[u8],
+) -> Result<(FileConnectorWireSpec, FileConnectorWireExt)> {
+    let mut cur = WireCursor { bytes, pos: 0 };
+    let spec = decode_base_spec(&mut cur)?;
+    if bytes.get(cur.pos..cur.pos + 4) != Some(FILE_WIRE_EXT_MAGIC) {
+        return Ok((
+            spec,
+            FileConnectorWireExt {
+                primary_apply_collation: true,
+                ..FileConnectorWireExt::default()
+            },
+        ));
+    }
+    cur.pos += 4;
+    let dialect = match cur.u8()? {
+        0 => FileDialectProfile::GnuStandard,
+        1 => FileDialectProfile::MicroFocus,
+        _ => return Err(wire_err("invalid dialect tag")),
+    };
+    let dyn_storage = match cur.u8()? {
+        0 => DynamicAssignStorageKind::None,
+        1 => DynamicAssignStorageKind::WorkingOrLocal,
+        2 => DynamicAssignStorageKind::Based,
+        3 => DynamicAssignStorageKind::Linkage,
+        4 => DynamicAssignStorageKind::UnsetImplicit,
+        _ => return Err(wire_err("invalid dyn_storage tag")),
+    };
+    let dyn_var_name = match cur.u8()? {
+        0 => None,
+        1 => Some(cur.str()?),
+        _ => return Err(wire_err("invalid dyn_var_name tag")),
+    };
+    let primary_apply_collation = cur.u8()? != 0;
+    let alt_n = usize::from(cur.u16()?);
+    let mut alt_apply_collation = Vec::with_capacity(alt_n);
+    for _ in 0..alt_n {
+        alt_apply_collation.push(cur.u8()? != 0);
+    }
+    Ok((
+        spec,
+        FileConnectorWireExt {
+            dialect,
+            dyn_storage,
+            dyn_var_name,
+            primary_apply_collation,
+            alt_apply_collation,
+        },
+    ))
 }

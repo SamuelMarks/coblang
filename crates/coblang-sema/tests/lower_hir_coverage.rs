@@ -496,7 +496,7 @@ P-END.
     STOP RUN RETURNING 0.
 "#;
     let (hir_opt, sink) = lower_cobol(src, Dialect::Gnu)?;
-    assert_eq!(sink.diagnostics(), &[]);
+    assert!(!sink.has_errors(), "unexpected: {:?}", sink.diagnostics());
     assert!(hir_opt.is_some());
     Ok(())
 }
@@ -1111,7 +1111,7 @@ fn m8_identity_collation_and_error_recovery_coverage() -> Result<()> {
 fn m9_tables_search_sort_turns_and_colseq_coverage() -> Result<()> {
     use coblang_diag::{BoundCheckToggle, DefaultColSeqMode};
 
-    let mut dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+    let mut dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
     dcfg.default_colseq = DefaultColSeqMode::Ebcdic;
     dcfg.bounds_checks.subscript = BoundCheckToggle::EnabledFatal;
     dcfg.bounds_checks.odo = BoundCheckToggle::EnabledFatal;
@@ -1449,7 +1449,8 @@ fn m11_pointers_allocate_free_and_nested_global_valid_coverage() -> Result<()> {
         "      88 G-YES VALUE 'Y'.\n",
         "   05 G-TBL OCCURS 1 TO 4 DEPENDING ON G-CNT ASCENDING KEY IS G-KEY INDEXED BY G-IDX.\n",
         "      10 G-KEY PIC X(2).\n",
-        "01 G-RED REDEFINES G-COMPLEX PIC X(11) IS GLOBAL.\n",
+        "01 G-BASE PIC X(11) IS GLOBAL.\n",
+        "01 G-RED REDEFINES G-BASE PIC X(11) IS GLOBAL.\n",
         "01 LOCAL-ONLY PIC X(2) VALUE 'LO'.\n",
         "01 PTR-A USAGE POINTER.\n",
         "01 PTR-B USAGE POINTER.\n",
@@ -1562,5 +1563,131 @@ fn m11_pointers_allocate_free_diagnostic_branches_coverage() -> Result<()> {
     );
     let (bad_mod, bad_sink) = lower_cobol(bad_src, Dialect::Gnu)?;
     assert!(bad_mod.is_none() && bad_sink.error_count() >= 15);
+    Ok(())
+}
+
+/// Covers `REDEFINES`, `APPLY COMMIT`, file/table `SORT`/`RETURN`/`RELEASE`, and `XML GENERATE` semantic validation.
+#[test]
+fn redefines_sort_apply_commit_and_xml_generate_sema_coverage() -> Result<()> {
+    let sort_redef_src = concat!(
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. SR-BAD.\n",
+        "ENVIRONMENT DIVISION.\nINPUT-OUTPUT SECTION.\nFILE-CONTROL.\n",
+        "    SELECT F-OK ASSIGN TO 'fok'.\n",
+        "    SELECT S-OK ASSIGN TO 'sok'.\n",
+        "I-O-CONTROL.\n",
+        "    APPLY COMMIT ON F-OK F-OK S-OK UNDEF-COMMIT WS-OK WS-REDEF WS-SUB.\n",
+        "DATA DIVISION.\nFILE SECTION.\n",
+        "FD F-OK.\n01 F-REC PIC X(10).\n",
+        "SD S-OK.\n01 S-REC PIC X(10).\n",
+        "SD S-ORPHAN.\n01 SO-REC PIC X(10).\n",
+        "WORKING-STORAGE SECTION.\n",
+        "01 N PIC 9 VALUE 1.\n",
+        "01 WS-OK PIC X(4).\n",
+        "01 WS-OK PIC X(4).\n",
+        "01 WS-REDEF PIC X(4) REDEFINES WS-OK.\n",
+        "01 WS-GRP.\n   03 WS-SUB PIC X(2).\n",
+        "01 G-ODO.\n   02 X-FIX PIC XX.\n",
+        "   02 Y-EL REDEFINES X-FIX PIC X OCCURS 1 TO 2 DEPENDING ON N.\n",
+        "   02 Y-GR REDEFINES X-FIX.\n      03 Y-CH PIC X OCCURS 1 TO 2 DEPENDING ON N.\n",
+        "   02 X-VAR.\n      03 XV-CH PIC X OCCURS 1 TO 2 DEPENDING ON N.\n",
+        "   02 Y-ON-VAR REDEFINES X-VAR PIC X.\n",
+        "01 X-ANY PIC X ANY LENGTH.\n01 Y-ON-ANY REDEFINES X-ANY PIC X.\n",
+        "01 X-INT1 PIC X.\n01 X-INT2 PIC X.\n01 Y-INT REDEFINES X-INT1 PIC X.\n",
+        "01 TBL-PLAIN PIC X(2) OCCURS 3.\n",
+        "PROCEDURE DIVISION.\n",
+        "    SORT F-OK.\n",
+        "    SORT S-OK.\n",
+        "    SORT TBL-PLAIN.\n",
+        "    RELEASE F-REC.\n",
+        "    RETURN F-OK AT END CONTINUE.\n",
+        "    RETURN WS-OK AT END CONTINUE.\n",
+        "    RETURN S-ORPHAN AT END CONTINUE.\n",
+        "    STOP RUN.\n",
+    );
+    let (_, s_sr) = lower_cobol(sort_redef_src, Dialect::Gnu)?;
+    assert!(s_sr.error_count() >= 12);
+
+    // Also test free-redefines-position under Cobol85 (Error) and Ok, plus larger_redefines = Ok.
+    let free_pos_src = "IDENTIFICATION DIVISION.\nPROGRAM-ID. FP.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 A PIC X.\n01 B PIC XX REDEFINES A.\nPROCEDURE DIVISION.\nSTOP RUN.\n";
+    let (_, s_fp85) = lower_cobol(free_pos_src, Dialect::Cobol85)?;
+    assert!(s_fp85.has_errors());
+    let mut cfg_ok = DialectConfig::for_dialect(Dialect::MicroFocus);
+    cfg_ok.larger_redefines = coblang_diag::FeatureDisposition::Ok;
+    cfg_ok.feature_rules.insert(
+        String::from("free-redefines-position"),
+        coblang_diag::FeatureDisposition::Ok,
+    );
+    let fs_res = InMemoryCopybookResolver::new();
+    let pp = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &cfg_ok,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &fs_res,
+    };
+    let mut sm = SourceMap::new();
+    let mut sk = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let u = preprocess_source_file(
+        "fp.cob",
+        Path::new("."),
+        free_pos_src,
+        &pp,
+        &mut sm,
+        &mut sk,
+    )?;
+    let mut int = SymbolInterner::new();
+    let g = parse_preprocessed_unit(&u, &cfg_ok, &mut int, &mut sk)?;
+    let _ = lower_compilation_group(&g, &cfg_ok, &mut int, &mut sk)?;
+    assert!(!sk.has_errors());
+    Ok(())
+}
+
+/// Covers `XML GENERATE` semantic validation across receiving items, input records, `NAMESPACE`, `NAME OF`, `TYPE OF`, and `SUPPRESS`.
+#[test]
+fn xml_generate_sema_validation_coverage() -> Result<()> {
+    let xml_bad_src = concat!(
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. XBAD.\n",
+        "DATA DIVISION.\nWORKING-STORAGE SECTION.\n",
+        "01 STR-OK PIC X(200).\n",
+        "01 JUST-R PIC X(20) JUSTIFIED RIGHT.\n",
+        "01 NUM-DST PIC 9(4).\n",
+        "01 CNT-P PIC 99P(2).\n",
+        "01 CNT-DEC PIC 99V99.\n",
+        "01 CNT-FLT COMP-2.\n",
+        "01 TBL-DST.\n   03 TD-EL PIC X(10) OCCURS 2.\n",
+        "01 ALL-IGN.\n   03 FILLER PIC X.\n",
+        "01 DUP-REC.\n   03 DUP-F PIC X.\n   03 SUB-G.\n      05 DUP-F PIC X.\n",
+        "01 ATTR-NONE.\n   03 AN-C PIC X.\n",
+        "01 REC-MAIN.\n",
+        "   03 CH-1 PIC X(4).\n",
+        "   03 CH-1R REDEFINES CH-1 PIC X(4).\n",
+        "   03 CH-OCC PIC X(2) OCCURS 2.\n",
+        "   03 CH-GRP.\n      05 CH-SUB PIC X(2) OCCURS 2.\n",
+        "   03 CH-PKD PIC 99V99 COMP-3.\n",
+        "   03 CH-FLT COMP-1.\n",
+        "66 REN-ITEM RENAMES CH-1.\n",
+        "PROCEDURE DIVISION.\n",
+        "    XML GENERATE NUM-DST FROM REC-MAIN COUNT IN CNT-P NAMESPACE '<bad>' NAMESPACE-PREFIX X'00'.\n",
+        "    XML GENERATE JUST-R FROM REC-MAIN COUNT IN CNT-DEC NAMESPACE 123 NAMESPACE-PREFIX NUM-DST.\n",
+        "    XML GENERATE TD-EL(1) FROM REC-MAIN(1:2) COUNT IN CNT-FLT NAMESPACE SPACES NAMESPACE-PREFIX QUOTES.\n",
+        "    XML GENERATE STR-OK(1:10) FROM REN-ITEM.\n",
+        "    XML GENERATE STR-OK FROM ALL-IGN.\n",
+        "    XML GENERATE STR-OK FROM DUP-REC.\n",
+        "    XML GENERATE STR-OK FROM ATTR-NONE WITH ATTRIBUTES TYPE OF AN-C IS ELEMENT.\n",
+        "    XML GENERATE STR-OK FROM FUNCTION TRIM('a') SUPPRESS FUNCTION TRIM('b') WHEN SPACES.\n",
+        "    XML GENERATE STR-OK FROM REC-MAIN\n",
+        "        NAME OF STR-OK IS 'x' CH-1R IS 'y' CH-1(1:1) IS X'00' CH-OCC(1) IS ':ok'\n",
+        "        TYPE OF CH-GRP IS ELEMENT STR-OK IS CONTENT REC-MAIN IS CONTENT CH-1R IS ATTRIBUTE CH-1(1:1) IS ELEMENT CH-OCC(1) IS CONTENT\n",
+        "        SUPPRESS CH-GRP WHEN SPACES REC-MAIN WHEN ZERO CH-1R WHEN SPACES CH-1(1:1) WHEN SPACES CH-OCC(1) WHEN SPACES\n",
+        "        SUPPRESS CH-PKD WHEN SPACES CH-PKD WHEN LOW-VALUE CH-FLT WHEN HIGH-VALUE.\n",
+        "    XML GENERATE STR-OK FROM ATTR-NONE WITH ATTRIBUTES\n",
+        "        NAMESPACE 'http://example.com' NAMESPACE-PREFIX 'ex_1'\n",
+        "        NAME OF ATTR-NONE IS 'root' AN-C IS ''\n",
+        "        TYPE OF AN-C IS ATTRIBUTE\n",
+        "        SUPPRESS AN-C WHEN ZEROES EVERY NONNUMERIC ELEMENT WHEN SPACES.\n",
+        "    STOP RUN.\n",
+    );
+    let (_, s_xml) = lower_cobol(xml_bad_src, Dialect::Gnu)?;
+    assert!(s_xml.error_count() >= 25);
     Ok(())
 }

@@ -38,6 +38,15 @@ enum GroupWalkMode {
     RenderItems,
 }
 
+/// Originating statement driving [`emit_report_stepper_loop`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepperCaller {
+    /// Driven by `GENERATE`.
+    Generate,
+    /// Driven by `TERMINATE`.
+    Terminate,
+}
+
 /// Enclosing `OCCURS` byte-offset and horizontal `STEP` accumulators threaded down a report subtree.
 #[derive(Clone, Copy)]
 struct SubtreeOccursEnv<'ctx, 'b> {
@@ -51,6 +60,10 @@ struct SubtreeOccursEnv<'ctx, 'b> {
     in_occurs_after_first: Value<'ctx, 'b>,
     /// Root `DataItemId` of the enclosing synthesized `01` report group (`u32::MAX` if none).
     report_root_id: u32,
+    /// Statement (`GENERATE` vs `TERMINATE`) driving the current stepper loop.
+    caller: StepperCaller,
+    /// Role of the enclosing `01` report group.
+    group_role: HirReportGroupRole,
 }
 
 /// Dispatches [`HirM18Stmt`] statements into `cobol` MLIR operations.
@@ -264,7 +277,7 @@ fn lower_terminate_stmt<'ctx, 'b, 'e: 'b>(
         let then_reg = Region::new();
         let else_reg = Region::new();
         let tb = then_reg.append_block(Block::new(&[]));
-        emit_report_stepper_loop(plan, span, &tb, prog_ctx, state)?;
+        emit_report_stepper_loop(plan, StepperCaller::Terminate, span, &tb, prog_ctx, state)?;
         let _ = tb.append_operation(scf::r#yield(&[], loc));
         let eb = else_reg.append_block(Block::new(&[]));
         let _ = eb.append_operation(scf::r#yield(&[], loc));
@@ -323,7 +336,7 @@ fn emit_generate_common<'ctx, 'b, 'e: 'b>(
     let then_reg = Region::new();
     let else_reg = Region::new();
     let tb = then_reg.append_block(Block::new(&[]));
-    emit_report_stepper_loop(plan, span, &tb, prog_ctx, state)?;
+    emit_report_stepper_loop(plan, StepperCaller::Generate, span, &tb, prog_ctx, state)?;
     let _ = tb.append_operation(scf::r#yield(&[], loc));
     let eb = else_reg.append_block(Block::new(&[]));
     let _ = eb.append_operation(scf::r#yield(&[], loc));
@@ -678,12 +691,14 @@ fn emit_sync_dynamic_env_and_controls<'ctx, 'b, 'e: 'b>(
 /// # Arguments
 ///
 /// * `plan` - Target [`HirReportPlan`].
+/// * `caller` - Statement (`GENERATE` vs `TERMINATE`) driving the stepper.
 /// * `span` - Statement source span.
 /// * `block` - Target MLIR insertion block.
 /// * `prog_ctx` - Active program lowering context.
 /// * `state` - Module lowering state.
 fn emit_report_stepper_loop<'ctx, 'b, 'e: 'b>(
     plan: &HirReportPlan,
+    caller: StepperCaller,
     span: SourceSpan,
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
@@ -760,6 +775,7 @@ fn emit_report_stepper_loop<'ctx, 'b, 'e: 'b>(
     let grp_b = load_i32_slot(&body_block, state.ctx.raw(), grp_slot, i32_ty, loc);
     emit_stepper_body_branches(
         plan,
+        caller,
         (act_b, grp_b),
         span,
         &body_block,
@@ -792,14 +808,20 @@ fn emit_report_stepper_loop<'ctx, 'b, 'e: 'b>(
 /// # Arguments
 ///
 /// * `plan` - Target [`HirReportPlan`].
+/// * `caller` - Statement (`GENERATE` vs `TERMINATE`) driving the stepper.
 /// * `step_vals` - Pair of `(action_code_v, group_idx_v)` SSA values.
 /// * `span` - Statement source span.
 /// * `body_block` - Stepper loop body block.
 /// * `prog_ctx` - Active program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - MLIR source location.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Stepper body dispatcher forwarding MLIR context."
+)]
 fn emit_stepper_body_branches<'ctx, 'b, 'e: 'b>(
     plan: &HirReportPlan,
+    caller: StepperCaller,
     step_vals: (Value<'ctx, 'b>, Value<'ctx, 'b>),
     span: SourceSpan,
     body_block: &'b Block<'ctx>,
@@ -817,7 +839,7 @@ fn emit_stepper_body_branches<'ctx, 'b, 'e: 'b>(
         loc,
         |ab, pctx, st| {
             emit_sync_named_sum_backing_items(plan, span, ab, pctx, st)?;
-            emit_check_gate_and_collect_dispatch(plan, grp_b, span, ab, pctx, st)
+            emit_check_gate_and_collect_dispatch(plan, caller, grp_b, span, ab, pctx, st)
         },
     );
     r1?;
@@ -843,7 +865,7 @@ fn emit_stepper_body_branches<'ctx, 'b, 'e: 'b>(
         loc,
         |ab, pctx, st| {
             emit_sync_named_sum_backing_items(plan, span, ab, pctx, st)?;
-            emit_render_group_dispatch(plan, grp_b, span, ab, pctx, st)
+            emit_render_group_dispatch(plan, caller, grp_b, span, ab, pctx, st)
         },
     );
     r4?;
@@ -924,6 +946,7 @@ fn emit_sync_named_sum_backing_items<'ctx, 'b, 'e: 'b>(
 /// # Arguments
 ///
 /// * `plan` - Target [`HirReportPlan`].
+/// * `caller` - Statement (`GENERATE` vs `TERMINATE`) driving the stepper.
 /// * `grp_idx_v` - Active group index SSA `i32`.
 /// * `span` - Statement source span.
 /// * `block` - Target MLIR insertion block.
@@ -931,6 +954,7 @@ fn emit_sync_named_sum_backing_items<'ctx, 'b, 'e: 'b>(
 /// * `state` - Module lowering state.
 fn emit_check_gate_and_collect_dispatch<'ctx, 'b, 'e: 'b>(
     plan: &HirReportPlan,
+    caller: StepperCaller,
     grp_idx_v: Value<'ctx, 'b>,
     span: SourceSpan,
     block: &'b Block<'ctx>,
@@ -995,6 +1019,8 @@ fn emit_check_gate_and_collect_dispatch<'ctx, 'b, 'e: 'b>(
                     report_root_id: grp
                         .backing_root_item
                         .map_or(u32::MAX, |(id, _)| id.as_u32()),
+                    caller,
+                    group_role: grp.role,
                 };
                 emit_walk_group(
                     plan,
@@ -1119,6 +1145,7 @@ fn emit_run_hook_dispatch<'ctx, 'b, 'e: 'b>(
 /// # Arguments
 ///
 /// * `plan` - Target [`HirReportPlan`].
+/// * `caller` - Statement (`GENERATE` vs `TERMINATE`) driving the stepper.
 /// * `grp_idx_v` - Active group index SSA `i32`.
 /// * `span` - Statement source span.
 /// * `block` - Target MLIR insertion block.
@@ -1126,6 +1153,7 @@ fn emit_run_hook_dispatch<'ctx, 'b, 'e: 'b>(
 /// * `state` - Module lowering state.
 fn emit_render_group_dispatch<'ctx, 'b, 'e: 'b>(
     plan: &HirReportPlan,
+    caller: StepperCaller,
     grp_idx_v: Value<'ctx, 'b>,
     span: SourceSpan,
     block: &'b Block<'ctx>,
@@ -1163,6 +1191,8 @@ fn emit_render_group_dispatch<'ctx, 'b, 'e: 'b>(
                     report_root_id: grp
                         .backing_root_item
                         .map_or(u32::MAX, |(id, _)| id.as_u32()),
+                    caller,
+                    group_role: grp.role,
                 };
                 emit_walk_group(
                     plan,
@@ -1435,37 +1465,47 @@ fn emit_walk_node<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
     match node {
-        HirReportNodePlan::SubGroup(sg) => emit_with_present_gate(
-            plan,
-            &sg.present_when,
-            span,
-            block,
-            prog_ctx,
-            state,
-            |gb, pctx, st| {
-                emit_with_optional_occurs(
-                    sg.occurs.as_ref(),
-                    env,
-                    span,
-                    gb,
-                    pctx,
-                    st,
-                    |ob, sub_env, pctx2, st2| {
-                        emit_walk_subgroup_body(
-                            plan,
-                            sg,
-                            mode,
-                            sub_env,
-                            has_open_line_slot,
-                            span,
-                            ob,
-                            pctx2,
-                            st2,
-                        )
-                    },
-                )
-            },
-        ),
+        HirReportNodePlan::SubGroup(sg) => {
+            let eff_gate = if env.caller == StepperCaller::Terminate
+                && matches!(env.group_role, HirReportGroupRole::ControlFooting(_))
+                && sg.line.is_some()
+            {
+                &HirReportPresentKind::Always
+            } else {
+                &sg.present_when
+            };
+            emit_with_present_gate(
+                plan,
+                eff_gate,
+                span,
+                block,
+                prog_ctx,
+                state,
+                |gb, pctx, st| {
+                    emit_with_optional_occurs(
+                        sg.occurs.as_ref(),
+                        env,
+                        span,
+                        gb,
+                        pctx,
+                        st,
+                        |ob, sub_env, pctx2, st2| {
+                            emit_walk_subgroup_body(
+                                plan,
+                                sg,
+                                mode,
+                                sub_env,
+                                has_open_line_slot,
+                                span,
+                                ob,
+                                pctx2,
+                                st2,
+                            )
+                        },
+                    )
+                },
+            )
+        }
         HirReportNodePlan::Elementary(el) => emit_with_present_gate(
             plan,
             &el.present_when,
@@ -2419,6 +2459,8 @@ fn compute_occurs_sub_env<'ctx, 'b, 'e: 'b>(
         active_step_cols: occ.step_cols.unwrap_or(env.active_step_cols),
         in_occurs_after_first: after_first,
         report_root_id: env.report_root_id,
+        caller: env.caller,
+        group_role: env.group_role,
     })
 }
 

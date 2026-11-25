@@ -584,14 +584,25 @@ fn validate_non_empty_ops(ops: &[PicEditOp]) -> Result<()> {
     Ok(())
 }
 
+/// Zero-suppression progression state inside [`VmNumericState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VmSuppressPhase {
+    /// Before any `Z`, `*`, or floating symbol has been encountered.
+    BeforeAnySuppress,
+    /// Actively suppressing leading zeros within a `Z`, `*`, or floating span.
+    Suppressing,
+    /// Significance has begun (`1..=9`, `9` slot, or decimal point seen).
+    Started,
+}
+
 /// Mutable cursor state during [`execute_numeric_vm`].
 struct VmNumericState<'a> {
     /// Emitted output byte buffer.
     out: Vec<u8>,
     /// Index into `digit_chars`.
     digit_idx: usize,
-    /// `true` once a non-zero digit or decimal point has established significance.
-    started: bool,
+    /// Current zero-suppression state.
+    phase: VmSuppressPhase,
     /// Replacement byte for suppressed leading positions (`b' '` or `b'*'`).
     suppress_fill: u8,
     /// `true` once the first `FloatingSign*` or `FloatingCurrency` anchor has been encountered.
@@ -662,7 +673,7 @@ fn execute_numeric_vm(
                     blanked.push(decimal_point.decimal_byte());
                 }
                 PicEditOp::FixedCreditCr | PicEditOp::FixedDebitDb => {
-                    blanked.extend_from_slice(b"  ");
+                    blanked.extend_from_slice(if has_asterisk { b"**" } else { b"  " });
                 }
                 PicEditOp::FixedCurrency(_) => {
                     blanked.extend(core::iter::repeat_n(suppress_fill, currency_bytes.len()));
@@ -693,7 +704,7 @@ fn execute_numeric_vm(
     let mut st = VmNumericState {
         out: Vec::with_capacity(total_byte_len),
         digit_idx: 0,
-        started: false,
+        phase: VmSuppressPhase::BeforeAnySuppress,
         suppress_fill,
         seen_floating: false,
         pending_float: None,
@@ -721,57 +732,82 @@ fn execute_numeric_vm(
 /// * `st` - Mutable [`VmNumericState`].
 fn step_vm_op(op: PicEditOp, digit_chars: &[u8], st: &mut VmNumericState<'_>) {
     match op {
+        PicEditOp::ImpliedDecimal => {
+            flush_pending_float(st);
+            st.phase = VmSuppressPhase::Started;
+        }
         PicEditOp::DigitSlot => {
             let d = next_vm_digit(digit_chars, &mut st.digit_idx);
             flush_pending_float(st);
-            st.started = true;
+            st.phase = VmSuppressPhase::Started;
             st.out.push(d);
         }
         PicEditOp::ZeroSuppressSpace | PicEditOp::ZeroSuppressAsterisk => {
+            if st.phase == VmSuppressPhase::BeforeAnySuppress {
+                st.phase = VmSuppressPhase::Suppressing;
+            }
             let d = next_vm_digit(digit_chars, &mut st.digit_idx);
-            if st.started || d != b'0' {
+            if st.phase == VmSuppressPhase::Started || d != b'0' {
                 flush_pending_float(st);
-                st.started = true;
+                st.phase = VmSuppressPhase::Started;
                 st.out.push(d);
             } else {
                 st.out.push(st.suppress_fill);
             }
         }
         PicEditOp::FloatingSignPlus => {
+            if st.phase == VmSuppressPhase::BeforeAnySuppress {
+                st.phase = VmSuppressPhase::Suppressing;
+            }
             let sym: &[u8] = if st.is_neg { b"-" } else { b"+" };
             step_floating(sym, digit_chars, st);
         }
         PicEditOp::FloatingSignMinus => {
+            if st.phase == VmSuppressPhase::BeforeAnySuppress {
+                st.phase = VmSuppressPhase::Suppressing;
+            }
             let sym: &[u8] = if st.is_neg { b"-" } else { b" " };
             step_floating(sym, digit_chars, st);
         }
         PicEditOp::FloatingCurrency(_) => {
+            if st.phase == VmSuppressPhase::BeforeAnySuppress {
+                st.phase = VmSuppressPhase::Suppressing;
+            }
             let sym = st.currency_bytes;
             step_floating(sym, digit_chars, st);
         }
         PicEditOp::InsertDecimalPoint => {
             flush_pending_float(st);
-            st.started = true;
+            st.phase = VmSuppressPhase::Started;
             st.out.push(st.decimal_byte);
         }
         PicEditOp::InsertGroupSep => {
-            st.out.push(if st.started {
-                st.group_sep_byte
-            } else {
+            st.out.push(if st.phase == VmSuppressPhase::Suppressing {
                 st.suppress_fill
+            } else {
+                st.group_sep_byte
             });
         }
         PicEditOp::InsertBlank => {
-            st.out
-                .push(if st.started { b' ' } else { st.suppress_fill });
+            st.out.push(if st.phase == VmSuppressPhase::Suppressing {
+                st.suppress_fill
+            } else {
+                b' '
+            });
         }
         PicEditOp::InsertZero => {
-            st.out
-                .push(if st.started { b'0' } else { st.suppress_fill });
+            st.out.push(if st.phase == VmSuppressPhase::Suppressing {
+                st.suppress_fill
+            } else {
+                b'0'
+            });
         }
         PicEditOp::InsertSlash => {
-            st.out
-                .push(if st.started { b'/' } else { st.suppress_fill });
+            st.out.push(if st.phase == VmSuppressPhase::Suppressing {
+                st.suppress_fill
+            } else {
+                b'/'
+            });
         }
         PicEditOp::FixedSignPlus => st.out.push(if st.is_neg { b'-' } else { b'+' }),
         PicEditOp::FixedSignMinus => st.out.push(if st.is_neg { b'-' } else { b' ' }),
@@ -800,9 +836,9 @@ fn step_floating<'a>(sym: &'a [u8], digit_chars: &[u8], st: &mut VmNumericState<
         return;
     }
     let d = next_vm_digit(digit_chars, &mut st.digit_idx);
-    if st.started || d != b'0' {
+    if st.phase == VmSuppressPhase::Started || d != b'0' {
         flush_pending_float(st);
-        st.started = true;
+        st.phase = VmSuppressPhase::Started;
         st.out.push(d);
     } else {
         st.out.push(st.suppress_fill);

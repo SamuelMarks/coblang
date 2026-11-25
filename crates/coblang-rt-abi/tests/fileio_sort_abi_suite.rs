@@ -1964,3 +1964,51 @@ fn fileio_thread_local_teardown_runs_cleanly() {
     });
     assert!(handle.join().is_ok());
 }
+
+/// Exercises `opt_code == 7` (`SortUsing`) on `coblang_rt_file_open` for a missing input file.
+#[test]
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn sort_using_missing_file_open_coverage() {
+    let _guard = lock_abi_test();
+    let missing_spec = base_spec(
+        777,
+        1,
+        HirFileOrganization::Sequential,
+        "/nonexistent/coblang_sort_using_missing.dat",
+    );
+    let ms_bytes = encode_file_connector_spec(&missing_spec);
+    // SAFETY: `ms_bytes` is a valid serialized `FileConnectorWireSpec` buffer.
+    unsafe {
+        let rc_no_decl = coblang_rt_file_open(
+            ms_bytes.as_ptr(),
+            ms_bytes.len(),
+            ptr::null(),
+            0,
+            0,
+            7,
+            0,
+            0,
+            0,
+            0,
+            ptr::null_mut(),
+            0,
+        );
+        assert_ne!(rc_no_decl, POST_IO_FATAL_ABORT);
+        let rc_decl = coblang_rt_file_open(
+            ms_bytes.as_ptr(),
+            ms_bytes.len(),
+            ptr::null(),
+            0,
+            0,
+            7,
+            1,
+            0,
+            0,
+            0,
+            ptr::null_mut(),
+            0,
+        );
+        assert_ne!(rc_decl, POST_IO_FATAL_ABORT);
+    }
+    close_all_open_connectors();
+}

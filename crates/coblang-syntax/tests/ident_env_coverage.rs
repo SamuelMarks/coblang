@@ -397,6 +397,7 @@ STOP RUN.
 
     let mut relaxed_gnu = DialectConfig::for_dialect(Dialect::Gnu);
     relaxed_gnu.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
+    relaxed_gnu.explicit_relax_syntax = coblang_diag::ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
     let (g_rel, _, s_rel) = parse_snippet(
         "PROCEDURE DIVISION.
 STOP RUN.

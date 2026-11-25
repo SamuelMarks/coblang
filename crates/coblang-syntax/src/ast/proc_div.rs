@@ -434,6 +434,24 @@ pub enum Condition {
     },
 }
 
+impl Condition {
+    /// Returns the [`SourceSpan`] of any [`Condition`] variant.
+    #[must_use]
+    pub const fn span(&self) -> SourceSpan {
+        match self {
+            Self::ConditionRef(d) => d.span,
+            Self::Relation { span, .. }
+            | Self::ClassCheck { span, .. }
+            | Self::SignCheck { span, .. }
+            | Self::OmittedCheck { span, .. }
+            | Self::BooleanConst { span, .. }
+            | Self::Not { span, .. }
+            | Self::And { span, .. }
+            | Self::Or { span, .. } => *span,
+        }
+    }
+}
+
 /// Strongly-typed boolean constant (`TRUE` vs `FALSE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TruthValue {
@@ -1363,6 +1381,8 @@ pub enum Stmt {
         into: Option<DataRef>,
         /// `AT END` / `NOT AT END` handlers.
         handlers: EventHandlers,
+        /// Lookahead span immediately following `RETURN sd-file [RECORD] [INTO dst]`.
+        header_end_span: SourceSpan,
         /// Source span.
         span: SourceSpan,
     },
@@ -1589,6 +1609,8 @@ pub enum Stmt {
         suppress_clauses: Vec<MarkupSuppressClause>,
         /// Exception handlers.
         handlers: EventHandlers,
+        /// Lookahead terminator span immediately following the `XML GENERATE` body.
+        end_span: SourceSpan,
         /// Source span.
         span: SourceSpan,
     },

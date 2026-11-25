@@ -223,13 +223,17 @@ pub fn execute_initialize_plan(
     execute_initialize(target_buf, fields, &spec)
 }
 
-/// Pointer/index/object-ref handling mode during `INITIALIZE`.
+/// Pointer/index/object-ref and `-fdefaultbyte` handling mode during `INITIALIZE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultInitMode {
     /// Standard `INITIALIZE`: leave `POINTER`, `INDEX`, and `OBJECT REFERENCE` untouched unless explicitly replaced.
     StandardCobol,
     /// `INITIALIZE ... DEFAULT`: also zero `POINTER`, `INDEX`, `OBJECT REFERENCE`, and `BIT` items.
     IncludePointersAndBit,
+    /// ISO 2023 / `-fdefaultbyte` `INITIALIZE`: fill non-data (`POINTER`, `INDEX`, `OBJECT REFERENCE`, `BIT`) items with `u8`.
+    DefaultByteForNonData(u8),
+    /// Startup Working-Storage `-fdefaultbyte`: fill unvalued non-pointer items with `u8` and zero pointers/indexes.
+    DefaultByteUnvalued(u8),
 }
 
 /// Complete specification of an `INITIALIZE` statement execution.
@@ -324,6 +328,18 @@ pub fn execute_initialize(
         }
 
         // 3. Default category initialization (`ZERO` for numeric/numeric-edited, `SPACE` for text).
+        if let DefaultInitMode::DefaultByteUnvalued(fb) = spec.default_mode {
+            match cat {
+                DataCategory::Pointer | DataCategory::Index | DataCategory::ObjectReference => {
+                    dst_slice.fill(0);
+                }
+                _ => {
+                    dst_slice.fill(fb);
+                }
+            }
+            continue;
+        }
+
         match cat {
             DataCategory::Numeric | DataCategory::NumericEdited => {
                 execute_move(
@@ -351,6 +367,8 @@ pub fn execute_initialize(
             | DataCategory::ObjectReference => {
                 if spec.default_mode == DefaultInitMode::IncludePointersAndBit {
                     dst_slice.fill(0);
+                } else if let DefaultInitMode::DefaultByteForNonData(fb) = spec.default_mode {
+                    dst_slice.fill(fb);
                 }
             }
         }

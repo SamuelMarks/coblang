@@ -121,16 +121,17 @@ fn compute_display_byte_len(edit_ops: &[PicEditOp]) -> usize {
 #[must_use]
 fn format_all_suppressed_zero(edit_ops: &[PicEditOp], cfg: NumericEditConfig) -> Vec<u8> {
     let is_asterisk = edit_ops.contains(&PicEditOp::ZeroSuppressAsterisk);
+    let fill = if is_asterisk { b'*' } else { b' ' };
     let mut out = Vec::with_capacity(compute_display_byte_len(edit_ops));
     for &op in edit_ops {
         match op {
             PicEditOp::ImpliedDecimal | PicEditOp::ScalingPosition => {}
             PicEditOp::FixedCreditCr | PicEditOp::FixedDebitDb => {
-                out.push(b' ');
-                out.push(b' ');
+                out.push(fill);
+                out.push(fill);
             }
             PicEditOp::InsertDecimalPoint if is_asterisk => out.push(cfg.decimal_char),
-            _ => out.push(if is_asterisk { b'*' } else { b' ' }),
+            _ => out.push(fill),
         }
     }
     out
@@ -164,6 +165,8 @@ fn extract_aligned_digits(fitted: &FixedDecimal, digit_count: usize) -> Vec<u8> 
 struct EditRenderState {
     /// Whether a significant digit (`1..9`) or `DigitSlot` or `.` has started unsuppressed output.
     started: bool,
+    /// Whether at least one `ZeroSuppress*` or `Floating*` op has begun an active suppression span.
+    seen_suppress_or_float: bool,
     /// Fill character used during suppression (`b' '` or `b'*'`).
     suppress_fill: u8,
     /// Optional floating symbol (`'$'`, `'+'`, `'-'`, `' '`) waiting to be emitted right before the first significant position.
@@ -199,6 +202,7 @@ fn render_edited_ops(
     let pending_float_char = detect_float_char(edit_ops, is_neg);
     let mut st = EditRenderState {
         started: false,
+        seen_suppress_or_float: false,
         suppress_fill: fill,
         pending_float_char,
         last_float_out_idx: None,
@@ -246,9 +250,28 @@ fn detect_float_char(edit_ops: &[PicEditOp], is_neg: bool) -> Option<u8> {
 fn flush_float_on_start(st: &mut EditRenderState, out: &mut [u8]) {
     if !st.started {
         st.started = true;
-        if let (Some(fl_ch), Some(pos)) = (st.pending_float_char.take(), st.last_float_out_idx) {
+        if let Some(fl_ch) = st.pending_float_char.take() {
+            let pos = st.last_float_out_idx.unwrap_or(0);
             out.get_mut(pos..=pos).unwrap_or(&mut []).fill(fl_ch);
         }
+    }
+}
+
+/// Emits `literal_byte` unless zero-suppression or floating insertion has started and significance has not yet begun.
+///
+/// # Arguments
+///
+/// * `literal_byte` - Unsuppressed insertion byte (`','`, `' '`, `'0'`, or `'/'`).
+/// * `st` - Mutable [`EditRenderState`].
+/// * `out` - Output display buffer.
+fn emit_simple_insertion(literal_byte: u8, st: &mut EditRenderState, out: &mut Vec<u8>) {
+    if st.started || !st.seen_suppress_or_float {
+        out.push(literal_byte);
+    } else {
+        if st.seen_float_anchor {
+            st.last_float_out_idx = Some(out.len());
+        }
+        out.push(st.suppress_fill);
     }
 }
 
@@ -272,7 +295,7 @@ fn render_single_op(
 ) {
     match op {
         PicEditOp::ImpliedDecimal => {
-            st.started = true;
+            flush_float_on_start(st, out);
         }
         PicEditOp::DigitSlot => {
             let d = next_digit(digit_chars, &mut st.digit_idx);
@@ -280,6 +303,7 @@ fn render_single_op(
             out.push(d);
         }
         PicEditOp::ZeroSuppressSpace | PicEditOp::ZeroSuppressAsterisk => {
+            st.seen_suppress_or_float = true;
             let d = next_digit(digit_chars, &mut st.digit_idx);
             if st.started || d != b'0' {
                 flush_float_on_start(st, out);
@@ -291,6 +315,7 @@ fn render_single_op(
         PicEditOp::FloatingSignPlus
         | PicEditOp::FloatingSignMinus
         | PicEditOp::FloatingCurrency(_) => {
+            st.seen_suppress_or_float = true;
             if st.seen_float_anchor {
                 let d = next_digit(digit_chars, &mut st.digit_idx);
                 if st.started || d != b'0' {
@@ -310,27 +335,10 @@ fn render_single_op(
             flush_float_on_start(st, out);
             out.push(cfg.decimal_char);
         }
-        PicEditOp::InsertGroupSep => {
-            if st.started {
-                out.push(cfg.group_sep_char);
-            } else {
-                if st.seen_float_anchor {
-                    st.last_float_out_idx = Some(out.len());
-                }
-                out.push(st.suppress_fill);
-            }
-        }
-        PicEditOp::InsertBlank => {
-            out.push(if st.started { b' ' } else { st.suppress_fill });
-        }
-        PicEditOp::InsertZero => {
-            if st.started {
-                out.push(b'0');
-            } else {
-                out.push(st.suppress_fill);
-            }
-        }
-        PicEditOp::InsertSlash => out.push(b'/'),
+        PicEditOp::InsertGroupSep => emit_simple_insertion(cfg.group_sep_char, st, out),
+        PicEditOp::InsertBlank => emit_simple_insertion(b' ', st, out),
+        PicEditOp::InsertZero => emit_simple_insertion(b'0', st, out),
+        PicEditOp::InsertSlash => emit_simple_insertion(b'/', st, out),
         PicEditOp::FixedSignPlus => out.push(if is_neg { b'-' } else { b'+' }),
         PicEditOp::FixedSignMinus => out.push(if is_neg { b'-' } else { b' ' }),
         PicEditOp::FixedCreditCr => {

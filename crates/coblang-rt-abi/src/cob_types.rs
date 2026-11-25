@@ -25,6 +25,8 @@ pub const COB_TYPE_NUMERIC_PACKED: u8 = 0x12;
 pub const COB_TYPE_NUMERIC_FLOAT: u8 = 0x13;
 /// `CobFieldAttr::field_type` tag for `COMP-2` double-precision IEEE-754 float items.
 pub const COB_TYPE_NUMERIC_DOUBLE: u8 = 0x14;
+/// `CobFieldAttr::field_type` tag for native full-range `COMP-5` binary items.
+pub const COB_TYPE_NUMERIC_COMP5: u8 = 0x18;
 /// `CobFieldAttr::field_type` tag for numeric-edited items.
 pub const COB_TYPE_NUMERIC_EDITED: u8 = 0x24;
 /// `CobFieldAttr::field_type` tag for alphanumeric items (`PIC X`).
@@ -79,6 +81,20 @@ pub struct CobFieldAttr {
     pub flags: u8,
     /// Pointer to optional editing bytecode or null.
     pub pic_ptr: *const u8,
+}
+
+impl CobFieldAttr {
+    /// Returns a default unsigned `COB_TYPE_ALPHANUMERIC` [`CobFieldAttr`] descriptor.
+    #[must_use]
+    pub const fn default_alphanumeric() -> Self {
+        Self {
+            field_type: COB_TYPE_ALPHANUMERIC,
+            digits: 0,
+            scale: 0,
+            flags: 0,
+            pic_ptr: core::ptr::null(),
+        }
+    }
 }
 
 /// Clean-room C-ABI field view descriptor (`#[repr(C)]`).
@@ -278,6 +294,7 @@ pub const fn is_numeric_cob_type(field_type: u8) -> bool {
         field_type,
         COB_TYPE_NUMERIC_DISPLAY
             | COB_TYPE_NUMERIC_BINARY
+            | COB_TYPE_NUMERIC_COMP5
             | COB_TYPE_NUMERIC_PACKED
             | COB_TYPE_NUMERIC_FLOAT
             | COB_TYPE_NUMERIC_DOUBLE
@@ -336,13 +353,15 @@ pub fn cob_attr_to_move_desc(size: usize, attr: CobFieldAttr) -> MoveFieldDesc {
             sign,
             blank_zero,
         },
-        COB_TYPE_NUMERIC_BINARY => {
+        COB_TYPE_NUMERIC_BINARY | COB_TYPE_NUMERIC_COMP5 => {
             let endian = if (attr.flags & COB_FLAG_BINARY_SWAP) != 0 {
                 BinaryEndianness::BigEndian
             } else {
                 BinaryEndianness::Native
             };
-            let trunc = if (attr.flags & COB_FLAG_REAL_BINARY) != 0 {
+            let trunc = if attr.field_type == COB_TYPE_NUMERIC_COMP5
+                || (attr.flags & COB_FLAG_REAL_BINARY) != 0
+            {
                 TruncationPolicy::FullBinaryRange
             } else {
                 TruncationPolicy::TruncateToPic
@@ -469,4 +488,61 @@ pub unsafe fn validate_cob_field_write<'a>(
         unsafe { core::slice::from_raw_parts_mut(field.data, field.size) }
     };
     Ok((bytes, cob_attr_to_move_desc(field.size, attr), attr))
+}
+
+#[cfg(test)]
+/// Unit tests covering [`CobFieldAttr::default_alphanumeric`] and `COMP-5` / `COB_FLAG_REAL_BINARY` conversion branches.
+mod track_10g_tests {
+    use super::*;
+
+    /// Exercises `default_alphanumeric`, `is_numeric_cob_type`, and `COB_FLAG_REAL_BINARY` / `COB_TYPE_NUMERIC_COMP5` paths.
+    #[test]
+    fn cob_field_attr_defaults_and_real_binary_branches() {
+        let def = CobFieldAttr::default_alphanumeric();
+        assert_eq!(def.field_type, COB_TYPE_ALPHANUMERIC);
+        assert!(!is_numeric_cob_type(def.field_type));
+        assert!(is_numeric_cob_type(COB_TYPE_NUMERIC_COMP5));
+        assert!(is_numeric_cob_type(COB_TYPE_NUMERIC_FLOAT));
+        assert!(is_numeric_cob_type(COB_TYPE_NUMERIC_DOUBLE));
+
+        let real_bin_attr = CobFieldAttr {
+            field_type: COB_TYPE_NUMERIC_BINARY,
+            digits: 5,
+            scale: 0,
+            flags: COB_FLAG_REAL_BINARY | COB_FLAG_HAVE_SIGN,
+            pic_ptr: core::ptr::null(),
+        };
+        let desc_real = cob_attr_to_move_desc(4, real_bin_attr);
+        assert_eq!(
+            desc_real.ty,
+            HirType::BinaryInt {
+                byte_width: 4,
+                digits: DigitCount::try_new(5).unwrap_or(DigitCount::ONE),
+                scale: ScaleFactor::ZERO,
+                sign: Signedness::Signed,
+                endian: BinaryEndianness::Native,
+                trunc: TruncationPolicy::FullBinaryRange,
+            }
+        );
+
+        let comp5_attr = CobFieldAttr {
+            field_type: COB_TYPE_NUMERIC_COMP5,
+            digits: 4,
+            scale: 0,
+            flags: 0,
+            pic_ptr: core::ptr::null(),
+        };
+        let desc_c5 = cob_attr_to_move_desc(2, comp5_attr);
+        assert_eq!(
+            desc_c5.ty,
+            HirType::BinaryInt {
+                byte_width: 2,
+                digits: DigitCount::try_new(4).unwrap_or(DigitCount::ONE),
+                scale: ScaleFactor::ZERO,
+                sign: Signedness::Unsigned,
+                endian: BinaryEndianness::Native,
+                trunc: TruncationPolicy::FullBinaryRange,
+            }
+        );
+    }
 }

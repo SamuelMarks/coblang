@@ -1,0 +1,1026 @@
+//! Sandboxed GNU Autotest (`.at`) CLI shell-driver transpiler and executor for `cobc` / `cobcrun` tests.
+
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+
+use std::fmt::Write as _;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use coblang_common::{Result, SuiteId, TestManifest};
+
+use crate::engine::{CompilerBackend, RawStepDisposition, RunnerConfig};
+use crate::process::{CommandSpec, run_command_with_timeout};
+
+/// Line-feed character (`0x0A`).
+const LF: char = '\u{000a}';
+/// Carriage-return character (`0x0D`).
+const CR: char = '\u{000d}';
+/// Horizontal tab character (`0x09`).
+const TAB: char = '\u{0009}';
+/// Single-quote character (`0x27`).
+const SQ: char = '\u{0027}';
+/// Double-quote character (`0x22`).
+const DQ: char = '\u{0022}';
+/// Backslash character (`0x5C`).
+const BS: char = '\u{005c}';
+
+/// Outcome of executing a sandboxed `.at` shell-driver test group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellDriverOutcome {
+    /// No matching `.at` test group was applicable or available; fall back to `manifest.steps`.
+    NotApplicable,
+    /// Autotest returned status `77` (`AT_SKIP_IF` or platform skip).
+    Skipped(String),
+    /// Executed with a terminal [`RawStepDisposition`].
+    Completed(RawStepDisposition),
+}
+
+/// Default wall-clock timeout in milliseconds for an entire `.at` CLI shell-driver group (`60 s`).
+const SHELL_DRIVER_TIMEOUT_MS: u64 = 60_000;
+
+/// Checks whether `manifest` targets the CLI shell-driver harness (`_driver_stub.cob`,
+/// `used_binaries` CLI driver tests, or multi-step static-link `run_misc` tests).
+///
+/// # Arguments
+///
+/// * `manifest` - Declarative [`TestManifest`] under evaluation.
+#[must_use]
+pub fn is_shell_driver_candidate(manifest: &TestManifest) -> bool {
+    if manifest.suite != SuiteId::GnuCobol {
+        return false;
+    }
+    if manifest
+        .files
+        .iter()
+        .any(|f| f.relative_path == "_driver_stub.cob")
+    {
+        return true;
+    }
+    if manifest.provenance.source_file == "tests/testsuite.src/used_binaries.at" {
+        return !matches!(
+            manifest.id.as_str(),
+            "gnucobol/used_binaries/0002_compiler_warnings"
+                | "gnucobol/used_binaries/0033_signal_handling_sigpipe_in_cobol"
+        );
+    }
+    matches!(
+        manifest.id.as_str(),
+        "gnucobol/run_misc/0032_dynamic_call_with_static_linking"
+            | "gnucobol/run_misc/0033_static_call_with_static_linking"
+            | "gnucobol/run_misc/0035_static_call_with_on_exception"
+            | "gnucobol/run_misc/0101_resolve_execution_in_parallel_threads"
+            | "gnucobol/run_misc/0155_call_with_directory"
+    )
+}
+
+/// Attempts to locate the `.upstream-cache/gnucobol/<source_file>` path for `manifest`.
+///
+/// # Arguments
+///
+/// * `manifest` - Test manifest carrying upstream provenance.
+/// * `cache_root_override` - Optional explicit `.upstream-cache/gnucobol` directory for testing.
+#[must_use]
+pub fn resolve_upstream_at_path(
+    manifest: &TestManifest,
+    cache_root_override: Option<&Path>,
+) -> Option<PathBuf> {
+    let rel = manifest.provenance.source_file.as_str();
+    if rel.is_empty()
+        || !Path::new(rel)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("at"))
+    {
+        return None;
+    }
+    let root = cache_root_override.map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.upstream-cache/gnucobol"),
+        Path::to_path_buf,
+    );
+    let full = root.join(rel);
+    full.is_file().then_some(full)
+}
+
+/// Executes `manifest` via its upstream `.at` shell-driver group inside `sandbox` when applicable.
+///
+/// # Arguments
+///
+/// * `manifest` - Test manifest to execute.
+/// * `config` - Active [`RunnerConfig`].
+/// * `sandbox` - Isolated temporary directory for this test.
+/// * `cache_root_override` - Optional override for `.upstream-cache/gnucobol`.
+///
+/// # Errors
+///
+/// Propagates filesystem or process-spawning errors.
+pub fn try_execute_shell_driver(
+    manifest: &TestManifest,
+    config: &RunnerConfig,
+    sandbox: &Path,
+    cache_root_override: Option<&Path>,
+) -> Result<ShellDriverOutcome> {
+    let detected_rt = detect_workspace_runtime_lib_dir();
+    try_execute_shell_driver_with_rt(
+        manifest,
+        config,
+        sandbox,
+        cache_root_override,
+        detected_rt.as_deref(),
+    )
+}
+
+/// Executes `manifest` via its `.at` shell-driver group with an explicit optional runtime library directory.
+///
+/// # Arguments
+///
+/// * `manifest` - Test manifest to execute.
+/// * `config` - Active [`RunnerConfig`].
+/// * `sandbox` - Isolated temporary directory for this test.
+/// * `cache_root_override` - Optional override for `.upstream-cache/gnucobol`.
+/// * `rt_lib_dir` - Optional directory containing `libcoblang_rt.{dylib,so}`.
+///
+/// # Errors
+///
+/// Propagates filesystem or process-spawning errors.
+pub fn try_execute_shell_driver_with_rt(
+    manifest: &TestManifest,
+    config: &RunnerConfig,
+    sandbox: &Path,
+    cache_root_override: Option<&Path>,
+    rt_lib_dir: Option<&Path>,
+) -> Result<ShellDriverOutcome> {
+    if matches!(config.backend, CompilerBackend::InProcessScaffold)
+        || !is_shell_driver_candidate(manifest)
+    {
+        return Ok(ShellDriverOutcome::NotApplicable);
+    }
+    let Some(at_path) = resolve_upstream_at_path(manifest, cache_root_override) else {
+        return Ok(ShellDriverOutcome::NotApplicable);
+    };
+    let at_text = std::fs::read_to_string(&at_path)?;
+    let Some(group_body) = extract_at_setup_body(
+        &at_text,
+        &manifest.provenance.original_test_name,
+        manifest.provenance.source_line,
+    ) else {
+        return Ok(ShellDriverOutcome::NotApplicable);
+    };
+
+    prepare_sandbox_shims_and_configs(sandbox, &config.backend, rt_lib_dir)?;
+
+    let mut state = AtTranspilerState {
+        sandbox,
+        next_id: 0,
+    };
+    let mut script = build_shell_preamble(&config.c_compiler);
+    transpile_at_fragment(&group_body, &mut state, &mut script)?;
+    let _ = write!(script, "{LF}exit 0{LF}");
+
+    let script_path = sandbox.join("_coblang_at_driver.sh");
+    std::fs::write(&script_path, script.as_bytes())?;
+
+    let env_vars = build_sandbox_env(sandbox, rt_lib_dir);
+    let sh_args = vec![String::from("_coblang_at_driver.sh")];
+    let out = run_command_with_timeout(
+        &CommandSpec {
+            program: Path::new("/bin/sh"),
+            args: &sh_args,
+            cwd: sandbox,
+            env: &env_vars,
+            stdin_bytes: &[],
+            timeout_ms: SHELL_DRIVER_TIMEOUT_MS,
+            use_pty: false,
+        },
+        &manifest.id,
+    )?;
+
+    Ok(classify_shell_driver_output(&out))
+}
+
+/// Maps the `/bin/sh` subprocess [`crate::process::ProcessOutput`] into [`ShellDriverOutcome`].
+///
+/// # Arguments
+///
+/// * `out` - Captured shell driver process output.
+#[must_use]
+pub fn classify_shell_driver_output(out: &crate::process::ProcessOutput) -> ShellDriverOutcome {
+    if out.timed_out {
+        return ShellDriverOutcome::Completed(RawStepDisposition::HardCrashOrTimeout(
+            String::from("CLI shell-driver timed out"),
+        ));
+    }
+    if let Some(sig) = out.signal {
+        return ShellDriverOutcome::Completed(RawStepDisposition::HardCrashOrTimeout(format!(
+            "CLI shell-driver terminated by signal {sig}"
+        )));
+    }
+    match out.exit_code {
+        Some(0) => ShellDriverOutcome::Completed(RawStepDisposition::Passed),
+        Some(77) => {
+            let note = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let reason = if note.is_empty() {
+                String::from("Autotest group skipped (exit 77)")
+            } else {
+                note
+            };
+            ShellDriverOutcome::Skipped(reason)
+        }
+        code => {
+            let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let msg = if err_txt.is_empty() {
+                format!("CLI shell-driver failed with exit {code:?}")
+            } else {
+                err_txt
+            };
+            ShellDriverOutcome::Completed(RawStepDisposition::AssertionFailed(msg))
+        }
+    }
+}
+
+/// Writes `_coblang_bin/{cobc,cobcrun}` wrapper scripts and `_coblang_cfg/{runtime.cfg,runtime_empty.cfg}`.
+///
+/// # Arguments
+///
+/// * `sandbox` - Sandbox directory.
+/// * `backend` - Active [`CompilerBackend`].
+/// * `rt_lib_dir` - Optional directory containing `libcoblang_rt.{dylib,so}`.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError::Io`] on filesystem write failure.
+fn prepare_sandbox_shims_and_configs(
+    sandbox: &Path,
+    backend: &CompilerBackend,
+    rt_lib_dir: Option<&Path>,
+) -> Result<()> {
+    let bin_dir = sandbox.join("_coblang_bin");
+    std::fs::create_dir_all(&bin_dir)?;
+    let cfg_dir = sandbox.join("_coblang_cfg");
+    std::fs::create_dir_all(&cfg_dir)?;
+    let empty_cfg = format!("# empty runtime cfg{LF}");
+    for preset in [
+        "runtime_empty.cfg",
+        "runtime.cfg",
+        "default.conf",
+        "cobol85.conf",
+        "cobol2002.conf",
+        "cobol2014.conf",
+        "ibm.conf",
+        "mf.conf",
+        "bs2000.conf",
+        "acu.conf",
+        "xopen.conf",
+        "rm.conf",
+        "mvs.conf",
+        "ibm-strict.conf",
+        "mf-strict.conf",
+        "acu-strict.conf",
+        "bs2000-strict.conf",
+        "rm-strict.conf",
+        "mvs-strict.conf",
+        "strict.conf",
+        "lax.conf-inc",
+    ] {
+        std::fs::write(cfg_dir.join(preset), empty_cfg.as_bytes())?;
+    }
+
+    let (cobc_exec, cobcrun_exec) = resolve_shim_exec_lines(backend);
+    write_executable_script(
+        &bin_dir.join("cobc"),
+        &format!("#!/bin/sh{LF}exec {cobc_exec} {DQ}$@{DQ}{LF}"),
+    )?;
+    write_executable_script(
+        &bin_dir.join("cobcrun"),
+        &format!("#!/bin/sh{LF}exec {cobcrun_exec} {DQ}$@{DQ}{LF}"),
+    )?;
+    if let Some(rt_dir) = rt_lib_dir {
+        for (src_name, dst_name) in [
+            ("libcoblang_rt.so", "libcob.so"),
+            ("libcoblang_rt.dylib", "libcob.dylib"),
+        ] {
+            let src = rt_dir.join(src_name);
+            let dst = sandbox.join(dst_name);
+            if src.is_file() && !dst.exists() {
+                let _ = std::os::unix::fs::symlink(src, dst);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes `content` to `path` and marks it executable (`0o755`).
+///
+/// # Arguments
+///
+/// * `path` - Script path to create.
+/// * `content` - Shell script contents.
+///
+/// # Errors
+///
+/// Propagates filesystem write or permission errors.
+fn write_executable_script(path: &Path, content: &str) -> Result<()> {
+    std::fs::write(path, content.as_bytes())?;
+    let mut perms = std::fs::metadata(path)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms)?;
+    Ok(())
+}
+
+/// Builds shell `exec` command prefixes for `cobc` and `cobcrun` matching `backend`.
+///
+/// # Arguments
+///
+/// * `backend` - Active [`CompilerBackend`].
+#[must_use]
+pub fn resolve_shim_exec_lines(backend: &CompilerBackend) -> (String, String) {
+    match backend {
+        CompilerBackend::External {
+            compiler_bin,
+            cobcrun_bin,
+            ..
+        } => {
+            let c_bin = shell_single_quote(&compiler_bin.to_string_lossy());
+            let r_bin = cobcrun_bin.as_ref().map_or_else(
+                || String::from("cobcrun"),
+                |p| shell_single_quote(&p.to_string_lossy()),
+            );
+            (c_bin, r_bin)
+        }
+        CompilerBackend::CoblangCompiled { compiler_bin, .. } => {
+            if let Some(dir) = compiler_bin.parent() {
+                let cobc_s = dir.join("cobc-shim");
+                let cobcrun_s = dir.join("cobcrun-shim");
+                if cobc_s.is_file() && cobcrun_s.is_file() {
+                    return (
+                        shell_single_quote(&cobc_s.to_string_lossy()),
+                        shell_single_quote(&cobcrun_s.to_string_lossy()),
+                    );
+                }
+            }
+            embedded_current_exe_shims()
+        }
+        CompilerBackend::InProcessCompiler | CompilerBackend::InProcessScaffold => {
+            embedded_current_exe_shims()
+        }
+    }
+}
+
+/// Resolves sibling `cobc-shim`/`cobcrun-shim` or `coblang-test` binaries from `std::env::current_exe()`.
+#[must_use]
+fn embedded_current_exe_shims() -> (String, String) {
+    let exe = std::env::current_exe().ok();
+    resolve_embedded_shims_from(exe.as_deref())
+}
+
+/// Resolves sibling `cobc-shim`/`cobcrun-shim` or `coblang-test` binaries relative to `exe`,
+/// falling back to `exe __cobc*-shim` or `"cobc-shim"` / `"cobcrun-shim"`.
+///
+/// # Arguments
+///
+/// * `exe` - Optional path of the running test/runner executable.
+#[must_use]
+pub fn resolve_embedded_shims_from(exe: Option<&Path>) -> (String, String) {
+    let Some(exe) = exe else {
+        return (String::from("cobc-shim"), String::from("cobcrun-shim"));
+    };
+    for anc in exe.ancestors().skip(1).take(7) {
+        for d in [anc.to_path_buf(), anc.join("debug")] {
+            let cobc_s = d.join("cobc-shim");
+            let cobcrun_s = d.join("cobcrun-shim");
+            if cobc_s.is_file() && cobcrun_s.is_file() {
+                return (
+                    shell_single_quote(&cobc_s.to_string_lossy()),
+                    shell_single_quote(&cobcrun_s.to_string_lossy()),
+                );
+            }
+            let runner_bin = d.join("coblang-test");
+            if runner_bin.is_file() {
+                let quoted = shell_single_quote(&runner_bin.to_string_lossy());
+                return (
+                    format!("{quoted} __cobc-shim"),
+                    format!("{quoted} __cobcrun-shim"),
+                );
+            }
+        }
+    }
+    let quoted_exe = shell_single_quote(&exe.to_string_lossy());
+    (
+        format!("{quoted_exe} __cobc-shim"),
+        format!("{quoted_exe} __cobcrun-shim"),
+    )
+}
+
+/// Builds the environment variable vector passed to `/bin/sh` inside `sandbox`.
+///
+/// # Arguments
+///
+/// * `sandbox` - Sandbox root directory.
+/// * `rt_lib_dir` - Optional directory containing `libcoblang_rt.{dylib,so}`.
+#[must_use]
+fn build_sandbox_env(sandbox: &Path, rt_lib_dir: Option<&Path>) -> Vec<(String, String)> {
+    let bin_dir = sandbox.join("_coblang_bin");
+    let cfg_dir = sandbox.join("_coblang_cfg");
+    let ambient_path = std::env::var("PATH").unwrap_or(String::from("/usr/bin:/bin"));
+    let mut env_vars = vec![
+        (
+            String::from("PATH"),
+            format!("{}:{ambient_path}", bin_dir.display()),
+        ),
+        (
+            String::from("COB_CONFIG_DIR"),
+            cfg_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            String::from("COB_RUNTIME_CONFIG"),
+            cfg_dir
+                .join("runtime_empty.cfg")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        (String::from("LC_ALL"), String::from("C")),
+    ];
+    if let Some(rt_dir) = rt_lib_dir {
+        let rt_s = rt_dir.to_string_lossy().into_owned();
+        env_vars.push((String::from("COBLANG_RT_LIB_DIR"), rt_s.clone()));
+        env_vars.push((String::from("DYLD_LIBRARY_PATH"), rt_s.clone()));
+        env_vars.push((String::from("LD_LIBRARY_PATH"), rt_s));
+    }
+    env_vars
+}
+
+/// Locates the directory containing `libcoblang_rt.{dylib,so}` from ambient environment and executable ancestors.
+#[must_use]
+fn detect_workspace_runtime_lib_dir() -> Option<PathBuf> {
+    let env_ov = std::env::var("COBLANG_RT_LIB_DIR").ok();
+    let exe = std::env::current_exe().ok();
+    detect_runtime_lib_dir_from(
+        env_ov.as_deref(),
+        exe.as_deref(),
+        Path::new(env!("CARGO_MANIFEST_DIR")),
+    )
+}
+
+/// Pure helper locating `libcoblang_rt.{dylib,so}` across `env_override`, `exe` ancestors, and `manifest_dir`.
+///
+/// # Arguments
+///
+/// * `env_override` - Optional `COBLANG_RT_LIB_DIR` value.
+/// * `exe` - Optional current executable path.
+/// * `manifest_dir` - Crate manifest directory.
+#[must_use]
+pub fn detect_runtime_lib_dir_from(
+    env_override: Option<&str>,
+    exe: Option<&Path>,
+    manifest_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(ov) = env_override {
+        let p = PathBuf::from(ov);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Some(exe_path) = exe {
+        for anc in exe_path.ancestors().skip(1).take(7) {
+            candidates.push(anc.to_path_buf());
+            candidates.push(anc.join("debug"));
+        }
+    }
+    let root = manifest_dir.join("../..");
+    candidates.push(root.join("target/debug"));
+    candidates.push(root.join("target/release"));
+    candidates.push(root.join("target/llvm-cov-target/debug"));
+    candidates
+        .into_iter()
+        .find(|d| d.join("libcoblang_rt.dylib").is_file() || d.join("libcoblang_rt.so").is_file())
+}
+
+/// Emits the Autotest-compatible POSIX shell preamble defining `$COBC`, `$COBCRUN`, `$COMPILE*`, etc.
+///
+/// # Arguments
+///
+/// * `c_compiler` - Host C compiler path.
+#[must_use]
+fn build_shell_preamble(c_compiler: &Path) -> String {
+    let cc_quoted = shell_single_quote(&c_compiler.to_string_lossy());
+    let mut pre = String::with_capacity(1024);
+    let _ = writeln!(pre, "#!/bin/sh");
+    let _ = writeln!(pre, "COBC={SQ}cobc{SQ}");
+    let _ = writeln!(pre, "COBCRUN={SQ}cobcrun{SQ}");
+    let _ = writeln!(pre, "COBCRUN_DIRECT={SQ}{SQ}");
+    let _ = writeln!(pre, "COMPILE={SQ}cobc -x -Wall -debug{SQ}");
+    let _ = writeln!(pre, "COMPILE_ONLY={SQ}cobc -fsyntax-only -Wall -debug{SQ}");
+    let _ = writeln!(pre, "COMPILE_MODULE={SQ}cobc -m -Wall -debug{SQ}");
+    let _ = writeln!(pre, "CC={cc_quoted}");
+    let _ = writeln!(pre, "CMPILE={DQ}{cc_quoted} -o caller{DQ}");
+    let _ = writeln!(pre, "COB_OBJECT_EXT={SQ}o{SQ}");
+    let _ = writeln!(pre, "COB_MODULE_EXT={SQ}so{SQ}");
+    let _ = writeln!(pre, "COB_EXE_EXT={SQ}{SQ}");
+    let _ = writeln!(pre, "PATHSEP={SQ}:{SQ}");
+    let _ = writeln!(pre, "COB_ON_WINDOWS={SQ}no{SQ}");
+    let _ = writeln!(pre, "COB_HAS_64_BIT_POINTER={SQ}yes{SQ}");
+    let _ = writeln!(
+        pre,
+        "_coblang_grep() {{ case {DQ}$1{DQ} in *{BS}{BS}) case {DQ}$1{DQ} in *{BS}{BS}{BS}{BS}) grep {DQ}$@{DQ} ;; *) _p={DQ}${{1}}{BS}{BS}{DQ}; shift; grep {DQ}$_p{DQ} {DQ}$@{DQ} ;; esac ;; *) grep {DQ}$@{DQ} ;; esac; }}"
+    );
+    let _ = writeln!(pre, "GREP={SQ}_coblang_grep{SQ}");
+    let _ = writeln!(pre, "SED={SQ}sed{SQ}");
+    let _ = writeln!(
+        pre,
+        "_return_path() {{ printf {SQ}%s{BS}n{SQ} {DQ}$1{DQ}; }}"
+    );
+    pre
+}
+
+/// Wraps `s` in POSIX single quotes (`'...'`), escaping embedded single quotes.
+///
+/// # Arguments
+///
+/// * `s` - Raw string to quote.
+#[must_use]
+pub fn shell_single_quote(s: &str) -> String {
+    let esc = format!("{SQ}{BS}{SQ}{SQ}");
+    format!("{SQ}{}{SQ}", s.replace(SQ, &esc))
+}
+
+/// Extracts the raw body between `AT_SETUP([title])` and its matching `AT_CLEANUP`.
+///
+/// # Arguments
+///
+/// * `at_text` - Full `.at` file text.
+/// * `expected_title` - Unquoted `AT_SETUP` title from `manifest.provenance.original_test_name`.
+/// * `approx_line` - 1-based line hint from `manifest.provenance.source_line`.
+#[must_use]
+pub fn extract_at_setup_body(
+    at_text: &str,
+    expected_title: &str,
+    approx_line: u32,
+) -> Option<String> {
+    let mut matches: Vec<(u32, String)> = Vec::new();
+    let bytes = at_text.as_bytes();
+    let mut pos = 0_usize;
+    let mut line_no = 1_u32;
+
+    while let Some(rel_idx) = at_text.get(pos..)?.find("AT_SETUP(") {
+        for &b in bytes.get(pos..pos + rel_idx).unwrap_or(&[]) {
+            if b == 0x0A_u8 {
+                line_no = line_no.saturating_add(1);
+            }
+        }
+        let macro_start = pos + rel_idx;
+        let open_paren = macro_start + "AT_SETUP".len();
+        let (args, after_setup) = parse_m4_call_args(at_text, open_paren)?;
+        for &b in bytes.get(macro_start..after_setup).unwrap_or(&[]) {
+            if b == 0x0A_u8 {
+                line_no = line_no.saturating_add(1);
+            }
+        }
+        let title = args
+            .first()
+            .map_or_else(String::new, |a| unquote_m4_value(a));
+        let cleanup_rel = at_text.get(after_setup..)?.find("AT_CLEANUP")?;
+        let body_end = after_setup + cleanup_rel;
+        if title.trim() == expected_title.trim() {
+            let body = at_text.get(after_setup..body_end)?.to_owned();
+            matches.push((line_no, body));
+        }
+        let next_pos = body_end + "AT_CLEANUP".len();
+        for &b in bytes.get(after_setup..next_pos).unwrap_or(&[]) {
+            if b == 0x0A_u8 {
+                line_no = line_no.saturating_add(1);
+            }
+        }
+        pos = next_pos;
+    }
+
+    matches
+        .into_iter()
+        .min_by_key(|(ln, _)| ln.abs_diff(approx_line))
+        .map(|(_, body)| body)
+}
+
+/// Mutable state for generating numbered sidecar expectation/data files inside `sandbox`.
+struct AtTranspilerState<'a> {
+    /// Target sandbox directory.
+    sandbox: &'a Path,
+    /// Monotonic counter for `_at_*` sidecar files.
+    next_id: usize,
+}
+
+/// Transpiles an Autotest fragment (`AT_DATA`, `AT_CHECK`, `AT_SKIP_IF`, raw shell) into POSIX `sh`.
+///
+/// # Arguments
+///
+/// * `fragment` - Raw `.at` fragment inside `AT_SETUP ... AT_CLEANUP` (or `run-if-fail`/`run-if-pass`).
+/// * `state` - Sidecar file counter and sandbox directory.
+/// * `out` - Output POSIX shell script buffer.
+///
+/// # Errors
+///
+/// Propagates sidecar file write errors.
+fn transpile_at_fragment(
+    fragment: &str,
+    state: &mut AtTranspilerState<'_>,
+    out: &mut String,
+) -> Result<()> {
+    let mut pos = 0_usize;
+    while pos < fragment.len() {
+        let rest = fragment.get(pos..).unwrap_or("");
+        let next_comment = rest.find('#');
+        let next_at = rest.find("AT_");
+
+        if let Some(c_rel) = next_comment
+            && next_at.is_none_or(|a_rel| c_rel < a_rel)
+        {
+            let comment_start = pos + c_rel;
+            let comment_end = fragment
+                .get(comment_start..)
+                .and_then(|s| s.find(LF))
+                .map_or(fragment.len(), |nl| comment_start + nl + 1);
+            let prefix = fragment.get(pos..comment_start).unwrap_or("");
+            out.push_str(&replace_quadrigraphs(&strip_top_m4_brackets(prefix)));
+            out.push_str(fragment.get(comment_start..comment_end).unwrap_or(""));
+            pos = comment_end;
+            continue;
+        }
+
+        let Some(rel) = next_at else {
+            let tail = fragment.get(pos..).unwrap_or("");
+            out.push_str(&replace_quadrigraphs(&strip_top_m4_brackets(tail)));
+            break;
+        };
+        let macro_pos = pos + rel;
+        let boundary_ok = macro_pos
+            .checked_sub(1)
+            .and_then(|prev| fragment.as_bytes().get(prev))
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+        if !boundary_ok {
+            out.push_str(fragment.get(pos..macro_pos + 3).unwrap_or(""));
+            pos = macro_pos + 3;
+            continue;
+        }
+        let prefix = fragment.get(pos..macro_pos).unwrap_or("");
+        out.push_str(&replace_quadrigraphs(&strip_top_m4_brackets(prefix)));
+        let name_end = scan_ident_end(fragment, macro_pos);
+        let macro_name = fragment.get(macro_pos..name_end).unwrap_or("");
+        if fragment.as_bytes().get(name_end) != Some(&b'(') {
+            out.push_str(macro_name);
+            pos = name_end;
+            continue;
+        }
+        let Some((args, after_call)) = parse_m4_call_args(fragment, name_end) else {
+            out.push_str(macro_name);
+            pos = name_end;
+            continue;
+        };
+        emit_at_macro(macro_name, &args, state, out)?;
+        pos = after_call;
+    }
+    Ok(())
+}
+
+/// Dispatches a parsed `AT_*` macro call into `out`.
+///
+/// # Arguments
+///
+/// * `name` - Macro name (e.g., `"AT_DATA"`, `"AT_CHECK"`, `"AT_SKIP_IF"`).
+/// * `args` - Raw comma-separated M4 argument slices.
+/// * `state` - Sidecar generator state.
+/// * `out` - Output POSIX shell buffer.
+///
+/// # Errors
+///
+/// Propagates sidecar file write errors.
+fn emit_at_macro(
+    name: &str,
+    args: &[String],
+    state: &mut AtTranspilerState<'_>,
+    out: &mut String,
+) -> Result<()> {
+    match name {
+        "AT_SKIP_IF" => {
+            let cond = unquote_m4_value(args.first().map_or("", String::as_str));
+            if !cond.trim().is_empty() {
+                let _ = writeln!(out, "{LF}if ( {cond} ) >/dev/null 2>&1; then exit 77; fi");
+            }
+        }
+        "AT_DATA" => {
+            if let Some(c_raw) = args.get(1) {
+                let f_raw = args.first().map_or("", String::as_str);
+                state.next_id += 1;
+                let id = state.next_id;
+                let target_rel = unquote_m4_value(f_raw);
+                let body = unquote_m4_value(c_raw);
+                let sidecar_name = format!("_at_data_{id}");
+                std::fs::write(state.sandbox.join(&sidecar_name), body.as_bytes())?;
+                let quoted_rel = shell_single_quote(target_rel.trim());
+                let _ = writeln!(
+                    out,
+                    "{LF}mkdir -p {DQ}$(dirname {quoted_rel}){DQ} && cp {sidecar_name} {quoted_rel}"
+                );
+            }
+        }
+        "AT_CHECK" => emit_at_check_macro(args, state, out)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Emits POSIX shell verification commands for one `AT_CHECK(...)` invocation.
+///
+/// # Arguments
+///
+/// * `args` - Raw M4 arguments `([cmd], [status], [stdout], [stderr], [run-if-fail], [run-if-pass])`.
+/// * `state` - Sidecar generator state.
+/// * `out` - Output POSIX shell buffer.
+///
+/// # Errors
+///
+/// Propagates sidecar file write errors.
+fn emit_at_check_macro(
+    args: &[String],
+    state: &mut AtTranspilerState<'_>,
+    out: &mut String,
+) -> Result<()> {
+    let cmd_raw = args.first().map_or("", String::as_str);
+    state.next_id += 1;
+    let id = state.next_id;
+    let cmd = unquote_m4_value(cmd_raw);
+    let status_spec = args
+        .get(1)
+        .map_or_else(|| String::from("0"), |s| unquote_m4_value(s));
+    let status_trimmed = status_spec.trim();
+    let exp_status = if status_trimmed.is_empty() {
+        "0"
+    } else {
+        status_trimmed
+    };
+
+    let stdout_spec = args
+        .get(2)
+        .map_or_else(String::new, |s| unquote_m4_value(s));
+    let stderr_spec = args
+        .get(3)
+        .map_or_else(String::new, |s| unquote_m4_value(s));
+
+    let _ = writeln!(out, "{LF}( {cmd}{LF}) >_at_out_{id} 2>_at_err_{id}");
+    let _ = writeln!(out, "_at_rc=$?");
+    let _ = writeln!(out, "if [ {DQ}$_at_rc{DQ} -eq 77 ]; then exit 77; fi");
+    let _ = writeln!(out, "_at_ok=1");
+    let mut fail_diag = format!("step {id} failed");
+    if exp_status != "ignore" {
+        let _ = writeln!(
+            out,
+            "if [ {DQ}$_at_rc{DQ} -ne {exp_status} ]; then _at_ok=0; fi"
+        );
+        let _ = write!(fail_diag, " (expected exit {exp_status})");
+    }
+
+    append_stream_check(out, state.sandbox, id, "out", &stdout_spec)?;
+    append_stream_check(out, state.sandbox, id, "err", &stderr_spec)?;
+
+    let run_if_fail = args
+        .get(4)
+        .map_or_default(|s| strip_outer_m4_quotes(s.trim()));
+    let run_if_pass = args
+        .get(5)
+        .map_or_default(|s| strip_outer_m4_quotes(s.trim()));
+
+    let _ = writeln!(out, "if [ {DQ}$_at_ok{DQ} -eq 0 ]; then");
+    if run_if_fail.trim().is_empty() {
+        let quoted_diag = shell_single_quote(&fail_diag);
+        let _ = writeln!(
+            out,
+            "  printf {SQ}%s (got exit %s){BS}n{SQ} {quoted_diag} {DQ}$_at_rc{DQ} >&2"
+        );
+        let _ = writeln!(out, "  cat _at_err_{id} >&2");
+        let _ = writeln!(out, "  exit 1");
+    } else {
+        let _ = writeln!(out, "  :");
+        transpile_at_fragment(&run_if_fail, state, out)?;
+        out.push(LF);
+    }
+    if !run_if_pass.trim().is_empty() {
+        let _ = writeln!(out, "else");
+        let _ = writeln!(out, "  :");
+        transpile_at_fragment(&run_if_pass, state, out)?;
+        out.push(LF);
+    }
+    let _ = writeln!(out, "fi");
+    Ok(())
+}
+
+/// Appends stdout/stderr comparison commands for `AT_CHECK` (`ignore`, `stdout`, `stderr`, `expout`, `experr`, or literal).
+///
+/// # Arguments
+///
+/// * `out` - Output shell buffer.
+/// * `sandbox` - Sandbox directory for sidecar expectation files.
+/// * `id` - Step ordinal.
+/// * `tag` - `"out"` or `"err"`.
+/// * `spec` - Unquoted expectation string.
+///
+/// # Errors
+///
+/// Propagates sidecar file write errors.
+fn append_stream_check(
+    out: &mut String,
+    sandbox: &Path,
+    id: usize,
+    tag: &str,
+    spec: &str,
+) -> Result<()> {
+    let trimmed = spec.trim();
+    if trimmed == "ignore" {
+        return Ok(());
+    }
+    if (tag == "out" && trimmed == "stdout") || (tag == "err" && trimmed == "stderr") {
+        let dest = if tag == "out" { "stdout" } else { "stderr" };
+        let _ = writeln!(out, "cp _at_{tag}_{id} {dest}");
+        return Ok(());
+    }
+    if (tag == "out" && trimmed == "expout") || (tag == "err" && trimmed == "experr") {
+        let ref_file = if tag == "out" { "expout" } else { "experr" };
+        let _ = writeln!(
+            out,
+            "if ! cmp -s {ref_file} _at_{tag}_{id}; then _at_ok=0; fi"
+        );
+        return Ok(());
+    }
+    let exp_name = format!("_at_exp_{tag}_{id}");
+    std::fs::write(sandbox.join(&exp_name), spec.as_bytes())?;
+    let _ = writeln!(
+        out,
+        "if ! cmp -s {exp_name} _at_{tag}_{id}; then _at_ok=0; fi"
+    );
+    Ok(())
+}
+
+/// Scans an ASCII identifier `[A-Za-z0-9_]*` starting at `start`.
+///
+/// # Arguments
+///
+/// * `text` - Input string.
+/// * `start` - Starting byte offset.
+#[must_use]
+fn scan_ident_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    while let Some(&b) = bytes.get(i) {
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+/// Parses balanced M4 macro call arguments starting at `(` at `open_paren_idx`.
+///
+/// # Arguments
+///
+/// * `text` - Source `.at` text.
+/// * `open_paren_idx` - Byte offset of `(`.
+#[must_use]
+pub fn parse_m4_call_args(text: &str, open_paren_idx: usize) -> Option<(Vec<String>, usize)> {
+    if text.as_bytes().get(open_paren_idx) != Some(&b'(') {
+        return None;
+    }
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut bracket_depth = 0_usize;
+    let mut paren_depth = 1_usize;
+    let mut idx = open_paren_idx + 1;
+
+    while let Some(ch) = text.get(idx..).and_then(|s| s.chars().next()) {
+        idx += ch.len_utf8();
+        if bracket_depth == 0 {
+            match ch {
+                '#' => {
+                    while let Some(nc) = text.get(idx..).and_then(|s| s.chars().next()) {
+                        idx += nc.len_utf8();
+                        if nc == LF {
+                            break;
+                        }
+                    }
+                }
+                '[' => {
+                    bracket_depth = 1;
+                    cur.push(ch);
+                }
+                '(' => {
+                    paren_depth += 1;
+                    cur.push(ch);
+                }
+                ')' => {
+                    paren_depth -= 1;
+                    if paren_depth == 0 {
+                        args.push(cur);
+                        return Some((args, idx));
+                    }
+                    cur.push(ch);
+                }
+                ',' if paren_depth == 1 => {
+                    args.push(std::mem::take(&mut cur));
+                }
+                _ => cur.push(ch),
+            }
+        } else {
+            if ch == '[' {
+                bracket_depth += 1;
+            } else if ch == ']' {
+                bracket_depth -= 1;
+            }
+            cur.push(ch);
+        }
+    }
+    None
+}
+
+/// Unquotes an M4 macro value argument (two-level M4 bracket stripping + Autotest quadrigraphs).
+///
+/// # Arguments
+///
+/// * `raw` - Raw M4 argument token.
+#[must_use]
+pub fn unquote_m4_value(raw: &str) -> String {
+    let trimmed = raw.trim_start_matches([' ', TAB, CR, LF]);
+    let trimmed = trimmed.trim_end_matches([' ', TAB, CR, LF]);
+    let pass1 = strip_outer_m4_quotes(trimmed);
+    let pass2 = strip_top_m4_brackets(&pass1);
+    replace_quadrigraphs(&pass2)
+}
+
+/// Strips a single outer `[` ... `]` quote pair when `s` is wrapped as a single balanced `[...]`.
+///
+/// # Arguments
+///
+/// * `s` - Trimmed M4 argument text.
+#[must_use]
+fn strip_outer_m4_quotes(s: &str) -> String {
+    if s.starts_with('[') && s.ends_with(']') {
+        let mut depth = 0_usize;
+        let mut closed_early = false;
+        for (byte_idx, ch) in s.char_indices() {
+            if ch == '[' {
+                depth += 1;
+            } else if ch == ']' {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && byte_idx + 1 < s.len() {
+                    closed_early = true;
+                    break;
+                }
+            }
+        }
+        if !closed_early && depth == 0 {
+            return String::from(s.get(1..s.len() - 1).unwrap_or(""));
+        }
+    }
+    strip_top_m4_brackets(s)
+}
+
+/// Strips one layer of top-level M4 `[` ... `]` brackets across `s` (turning `[[x]]` into `[x]`).
+///
+/// # Arguments
+///
+/// * `s` - Text to unquote by one M4 pass.
+#[must_use]
+fn strip_top_m4_brackets(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut depth = 0_usize;
+    for ch in s.chars() {
+        if ch == '[' {
+            if depth > 0 {
+                out.push('[');
+            }
+            depth += 1;
+        } else if ch == ']' {
+            if depth > 0 {
+                depth -= 1;
+                if depth > 0 {
+                    out.push(']');
+                }
+            } else {
+                out.push(']');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Replaces GNU Autotest M4 quadrigraphs (`@%:@`, `@S|@`, `@<:@`, `@:>@`, `@&t@`).
+///
+/// # Arguments
+///
+/// * `s` - Input string containing optional quadrigraphs.
+#[must_use]
+fn replace_quadrigraphs(s: &str) -> String {
+    s.replace("@%:@", "#")
+        .replace("@S|@", "$")
+        .replace("@<:@", "[")
+        .replace("@:>@", "]")
+        .replace("@&t@", "")
+}

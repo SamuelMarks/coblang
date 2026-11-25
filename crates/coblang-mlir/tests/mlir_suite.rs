@@ -3128,8 +3128,8 @@ fn m9_fixed_odo_bounds_and_sort_table_mlir_coverage() -> Result<()> {
         "    MOVE T1(1) TO FIXED-TBL(2).\n",
         ">>TURN EC-BOUND CHECKING ON\n",
         "    MOVE OUT-BUF(2:3) TO OUT-BUF.\n",
-        "    SORT T1.\n",
-        "    SORT FIXED-TBL.\n",
+        "    SORT T1 ASCENDING.\n",
+        "    SORT FIXED-TBL ASCENDING.\n",
         "    STOP RUN.\n",
     );
     let mut d_fixed = DialectConfig::for_dialect(Dialect::Gnu);

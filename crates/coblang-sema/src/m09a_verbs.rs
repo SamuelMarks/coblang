@@ -319,14 +319,14 @@ fn lower_exhibit_always(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
+    let is_named = spec.named == ExhibitNamedMode::Named
+        || ctx.dialect.base_dialect == coblang_common::Dialect::Ibm;
     let mut ops = Vec::new();
     for (idx, op_ast) in spec.operands.iter().enumerate() {
         if idx > 0 {
             ops.push(bytes_const(b" ", spec.span));
         }
-        if spec.named == ExhibitNamedMode::Named
-            && let Some(label) = extract_exhibit_label(op_ast, ctx)
-        {
+        if is_named && let Some(label) = extract_exhibit_label(op_ast, ctx) {
             ops.push(bytes_const(format!("{label} = ").as_bytes(), spec.span));
         }
         let (op_hir, _) = lower_expr_with_cat(op_ast, ctx);

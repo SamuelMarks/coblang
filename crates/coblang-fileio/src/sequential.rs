@@ -5,7 +5,7 @@
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 
-use coblang_common::{FileConnectorId, FileStatusCode, FileStatusKind};
+use coblang_common::{CoblangError, FileConnectorId, FileStatusCode, FileStatusKind};
 
 use crate::linage::{LinagePaginationState, LinageParams};
 use crate::status::{
@@ -17,9 +17,10 @@ use crate::storage::{
     StorageOpenRequest, read_up_to_full,
 };
 use crate::types::{
-    ASCII_CR, ASCII_FF, ASCII_LF, AccessMode, AdvancingPhase, AdvancingSpec, CloseDisposition,
-    FileOptionality, FileOrganization, LockMode, OpenMode, PageOverflowOutcome, RecordByteLen,
-    RecordLayout, ReelMediumKind, VaryingHeaderFormat,
+    ASCII_CR, ASCII_FF, ASCII_LF, ASCII_NUL, AccessMode, AdvancingPhase, AdvancingSpec,
+    CloseDisposition, DeleteFileMissingPolicy, FileOptionality, FileOrganization, LockMode,
+    OpenMode, PageOverflowOutcome, RecordByteLen, RecordLayout, ReelMediumKind,
+    SequentialAdvancingMode, VaryingHeaderFormat,
 };
 
 /// Policy governing how fixed-length `SEQUENTIAL` files handle non-multiple existing file sizes.
@@ -50,6 +51,8 @@ pub struct SequentialFileConfig {
     pub linage: Option<LinageParams>,
     /// File-sharing lock mode (`Automatic`, `Manual`, `Exclusive`).
     pub lock_mode: LockMode,
+    /// Non-`LINAGE` `BEFORE`/`AFTER ADVANCING` framing mode (`LineFeedPrinter`, `IgnoreAdvancing`, `ZeroFilledAdvancingRecords`, `CarriageControlBytes`).
+    pub advancing_mode: SequentialAdvancingMode,
 }
 
 impl SequentialFileConfig {
@@ -75,6 +78,7 @@ impl SequentialFileConfig {
             medium: ReelMediumKind::NonReelDisk,
             linage: None,
             lock_mode: LockMode::Automatic,
+            advancing_mode: SequentialAdvancingMode::LineFeedPrinter,
         }
     }
 }
@@ -117,6 +121,8 @@ struct SequentialSession {
     path: PathBuf,
     /// Active stream or virtual-absent handle.
     handle: ActiveSequentialHandle,
+    /// Whether the immediately preceding `WRITE` under `CarriageControlBytes` ended with a trailing `CR` (`0x0D`).
+    after_wrote_trailing_cr: bool,
 }
 
 /// Pure-Rust `ORGANIZATION IS SEQUENTIAL` file engine (`Milestone M14`).
@@ -173,6 +179,11 @@ impl SequentialFileEngine {
             session: None,
             linage_state: None,
         }
+    }
+
+    /// Returns a mutable reference to this engine's [`SequentialFileConfig`] for pre-`OPEN` environment refreshes.
+    pub const fn config_mut(&mut self) -> &mut SequentialFileConfig {
+        &mut self.config
     }
 
     /// Returns the most recently recorded [`FileStatusCode`] on this connector.
@@ -237,6 +248,7 @@ impl SequentialFileEngine {
             self.session = Some(SequentialSession {
                 path: PathBuf::from(path),
                 handle: ActiveSequentialHandle::OptionalAbsentInput,
+                after_wrote_trailing_cr: false,
             });
             self.linage_state = None;
             return self
@@ -252,11 +264,16 @@ impl SequentialFileEngine {
         }
 
         let (req, success_kind) = select_sequential_open_request(mode, exists);
+        let io_ctx = if mode == OpenMode::Output || exists == FilePresence::Absent {
+            IoErrorContext::OpenCreate
+        } else {
+            IoErrorContext::Open
+        };
         let mut stream = match self.backend.open_stream(path, req) {
             Ok(s) => s,
             Err(err) => {
                 self.locks.unregister_close(path, self.config.connector_id);
-                let kind = classify_storage_error(&err, IoErrorContext::Open);
+                let kind = classify_storage_error(&err, io_ctx);
                 return self.state.record_status(kind);
             }
         };
@@ -269,6 +286,7 @@ impl SequentialFileEngine {
         self.session = Some(SequentialSession {
             path: PathBuf::from(path),
             handle: ActiveSequentialHandle::Stream(stream),
+            after_wrote_trailing_cr: false,
         });
         self.state.commit_open(mode, success_kind)
     }
@@ -386,6 +404,7 @@ impl SequentialFileEngine {
         let current_lc = self.linage_counter();
         let Some(SequentialSession {
             handle: ActiveSequentialHandle::Stream(stream),
+            after_wrote_trailing_cr,
             ..
         }) = self.session.as_mut()
         else {
@@ -431,7 +450,13 @@ impl SequentialFileEngine {
         }
 
         let encoded_payload = encode_sequential_record(self.config.record_layout, record);
-        let framed = frame_non_linage_advancing(&encoded_payload, advancing);
+        let framed = frame_with_advancing_mode(
+            self.config.record_layout,
+            &encoded_payload,
+            advancing,
+            self.config.advancing_mode,
+            after_wrote_trailing_cr,
+        );
         if let Err(err) = stream.write_bytes(&framed) {
             let kind = classify_storage_error(&err, IoErrorContext::SequentialWrite);
             return SequentialWriteOutcome {
@@ -545,6 +570,18 @@ impl SequentialFileEngine {
         status
     }
 
+    /// Flushes any buffered writes on the active stream (`COB_SYNC`).
+    pub fn sync_flush(&mut self) -> FileStatusCode {
+        if let Some(session) = self.session.as_mut()
+            && let ActiveSequentialHandle::Stream(stream) = &mut session.handle
+            && let Err(err) = stream.flush_bytes()
+        {
+            let kind = classify_storage_error(&err, IoErrorContext::GeneralIo);
+            return self.state.record_status(kind);
+        }
+        FileStatusKind::Success00.code()
+    }
+
     /// Removes `path` when closed (`DELETE FILE`), returning `"41"` if currently open or `"38"` if locked.
     ///
     /// # Arguments
@@ -559,6 +596,38 @@ impl SequentialFileEngine {
             Err(err) => {
                 let kind = classify_storage_error(&err, IoErrorContext::Open);
                 self.state.record_status(kind)
+            }
+        }
+    }
+
+    /// Deletes `path` when closed (`DELETE FILE`), honoring `policy` when `path` is missing.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Target filesystem path.
+    /// * `policy` - Missing-file status convention (`"05"` vs `[b'9', 13]`).
+    pub fn delete_file_with_policy(
+        &mut self,
+        path: &Path,
+        policy: DeleteFileMissingPolicy,
+    ) -> [u8; 2] {
+        if let PrecheckOutcome::Rejected(kind) = self.state.precheck_open(OpenMode::Output) {
+            return *kind.code().as_bytes();
+        }
+        match self.backend.remove_path(path) {
+            Ok(()) => *self
+                .state
+                .record_status(FileStatusKind::Success00)
+                .as_bytes(),
+            Err(CoblangError::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::NotFound => {
+                let _ = self
+                    .state
+                    .record_status(FileStatusKind::SuccessOptionalFile05);
+                policy.missing_status_bytes()
+            }
+            Err(err) => {
+                let kind = classify_storage_error(&err, IoErrorContext::Open);
+                *self.state.record_status(kind).as_bytes()
             }
         }
     }
@@ -764,6 +833,168 @@ fn encode_sequential_record(layout: RecordLayout, payload: &[u8]) -> Vec<u8> {
             let mut out = Vec::with_capacity(4 + payload.len());
             out.extend_from_slice(&len_u32.to_be_bytes());
             out.extend_from_slice(payload);
+            out
+        }
+    }
+}
+
+/// Dispatches non-`LINAGE` `WRITE` framing according to [`SequentialAdvancingMode`].
+///
+/// # Arguments
+///
+/// * `layout` - Active [`RecordLayout`] (used to encode `LOW-VALUES` advancing records).
+/// * `encoded_payload` - Already-framed record bytes.
+/// * `advancing` - Requested [`AdvancingSpec`].
+/// * `mode` - Configured [`SequentialAdvancingMode`].
+/// * `after_wrote_trailing_cr` - Stateful `CR` latch for [`SequentialAdvancingMode::CarriageControlBytes`].
+#[must_use]
+fn frame_with_advancing_mode(
+    layout: RecordLayout,
+    encoded_payload: &[u8],
+    advancing: AdvancingSpec,
+    mode: SequentialAdvancingMode,
+    after_wrote_trailing_cr: &mut bool,
+) -> Vec<u8> {
+    match mode {
+        SequentialAdvancingMode::LineFeedPrinter => {
+            *after_wrote_trailing_cr = false;
+            frame_non_linage_advancing(encoded_payload, advancing)
+        }
+        SequentialAdvancingMode::IgnoreAdvancing => {
+            *after_wrote_trailing_cr = false;
+            encoded_payload.to_vec()
+        }
+        SequentialAdvancingMode::ZeroFilledAdvancingRecords => {
+            *after_wrote_trailing_cr = false;
+            frame_zero_filled_advancing(layout, encoded_payload, advancing)
+        }
+        SequentialAdvancingMode::CarriageControlBytes => {
+            frame_mf_carriage_control(encoded_payload, advancing, after_wrote_trailing_cr)
+        }
+    }
+}
+
+/// Emits `N` all-`LOW-VALUES` (`0x00`) records before or after `encoded_payload` (`GC,type=SA` / `MF,type=SQ`).
+///
+/// # Arguments
+///
+/// * `layout` - Active [`RecordLayout`].
+/// * `encoded_payload` - Encoded record bytes.
+/// * `advancing` - Requested [`AdvancingSpec`].
+#[must_use]
+fn frame_zero_filled_advancing(
+    layout: RecordLayout,
+    encoded_payload: &[u8],
+    advancing: AdvancingSpec,
+) -> Vec<u8> {
+    let (phase, count) = match advancing {
+        AdvancingSpec::NoneRaw => return encoded_payload.to_vec(),
+        AdvancingSpec::DefaultSingleLine => (AdvancingPhase::After, 1),
+        AdvancingSpec::Lines { phase, count } => (phase, count),
+        AdvancingSpec::Page { phase } => (phase, 1),
+    };
+    if count == 0 {
+        return encoded_payload.to_vec();
+    }
+    let zero_len = match layout {
+        RecordLayout::Fixed { record_len, .. } => record_len.get(),
+        RecordLayout::Varying { min_len, .. } => min_len.get(),
+    };
+    let zero_rec = encode_sequential_record(layout, &vec![ASCII_NUL; zero_len]);
+    let mut out = Vec::with_capacity(
+        encoded_payload
+            .len()
+            .saturating_add(zero_rec.len().saturating_mul(count)),
+    );
+    if phase == AdvancingPhase::After {
+        for _ in 0..count {
+            out.extend_from_slice(&zero_rec);
+        }
+        out.extend_from_slice(encoded_payload);
+    } else {
+        out.extend_from_slice(encoded_payload);
+        for _ in 0..count {
+            out.extend_from_slice(&zero_rec);
+        }
+    }
+    out
+}
+
+/// Frames `encoded_payload` with stateful `Micro Focus` `SEQUENTIAL` carriage-control bytes (`CR`/`LF`/`FF`).
+///
+/// # Arguments
+///
+/// * `encoded_payload` - Encoded record bytes.
+/// * `advancing` - Requested [`AdvancingSpec`].
+/// * `after_wrote_trailing_cr` - Stateful latch tracking whether the prior `WRITE` emitted a trailing `CR`.
+#[must_use]
+fn frame_mf_carriage_control(
+    encoded_payload: &[u8],
+    advancing: AdvancingSpec,
+    after_wrote_trailing_cr: &mut bool,
+) -> Vec<u8> {
+    match advancing {
+        AdvancingSpec::NoneRaw => {
+            *after_wrote_trailing_cr = false;
+            encoded_payload.to_vec()
+        }
+        AdvancingSpec::DefaultSingleLine => {
+            let mut out = Vec::with_capacity(encoded_payload.len() + 3);
+            if !*after_wrote_trailing_cr {
+                out.push(ASCII_CR);
+            }
+            out.push(ASCII_LF);
+            out.extend_from_slice(encoded_payload);
+            out.push(ASCII_CR);
+            *after_wrote_trailing_cr = true;
+            out
+        }
+        AdvancingSpec::Lines {
+            phase: AdvancingPhase::Before,
+            count,
+        } => {
+            *after_wrote_trailing_cr = false;
+            let mut out = Vec::with_capacity(encoded_payload.len() + count + 1);
+            out.extend_from_slice(encoded_payload);
+            out.push(ASCII_CR);
+            out.resize(out.len().saturating_add(count), ASCII_LF);
+            out
+        }
+        AdvancingSpec::Lines {
+            phase: AdvancingPhase::After,
+            count,
+        } => {
+            let mut out = Vec::with_capacity(encoded_payload.len() + count + 2);
+            if !*after_wrote_trailing_cr {
+                out.push(ASCII_CR);
+            }
+            out.resize(out.len().saturating_add(count), ASCII_LF);
+            out.extend_from_slice(encoded_payload);
+            out.push(ASCII_CR);
+            *after_wrote_trailing_cr = true;
+            out
+        }
+        AdvancingSpec::Page {
+            phase: AdvancingPhase::Before,
+        } => {
+            *after_wrote_trailing_cr = false;
+            let mut out = Vec::with_capacity(encoded_payload.len() + 2);
+            out.extend_from_slice(encoded_payload);
+            out.push(ASCII_CR);
+            out.push(ASCII_FF);
+            out
+        }
+        AdvancingSpec::Page {
+            phase: AdvancingPhase::After,
+        } => {
+            let mut out = Vec::with_capacity(encoded_payload.len() + 3);
+            if !*after_wrote_trailing_cr {
+                out.push(ASCII_CR);
+            }
+            out.push(ASCII_FF);
+            out.extend_from_slice(encoded_payload);
+            out.push(ASCII_CR);
+            *after_wrote_trailing_cr = true;
             out
         }
     }

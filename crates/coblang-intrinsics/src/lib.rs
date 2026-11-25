@@ -1166,7 +1166,7 @@ impl IntrinsicId {
         Self::Uuid4,
     ];
 
-    /// Resolves a case-insensitive COBOL intrinsic function name (including `CONCAT` and `MODULE-NAME` aliases).
+    /// Resolves a case-insensitive COBOL intrinsic function name (including `CONCAT`, `MODULE-NAME`, `MAXX`, and `MINN` aliases).
     ///
     /// # Arguments
     ///
@@ -1182,6 +1182,12 @@ impl IntrinsicId {
         }
         if upper == "MODULE-NAME" {
             return Ok(Self::ModuleId);
+        }
+        if upper == "MAXX" {
+            return Ok(Self::Max);
+        }
+        if upper == "MINN" {
+            return Ok(Self::Min);
         }
         for entry in &INTRINSIC_METADATA_TABLE {
             if entry.name == upper {

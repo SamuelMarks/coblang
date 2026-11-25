@@ -281,7 +281,7 @@ fn picture_program_all_suppression_and_signs(eur: &CurrencySignSpec) -> Result<(
                 HighOrderPolicy::ModuloTruncate
             )?
             .0,
-        b"**.*  "
+        b"**.***"
     );
     picture_program_floating_and_fixed_signs()
 }

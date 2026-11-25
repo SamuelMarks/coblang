@@ -364,22 +364,170 @@ pub fn str_lower_case(input: &[u8]) -> Vec<u8> {
 /// * `pad_byte` - Optional trim character (defaults to ASCII space `0x20`).
 #[must_use]
 pub fn str_trim(input: &[u8], direction: TrimDirection, pad_byte: Option<u8>) -> Vec<u8> {
-    let pad = pad_byte.unwrap_or(b' ');
+    let single = [pad_byte.unwrap_or(b' ')];
+    str_trim_set(input, direction, &single)
+}
+
+/// Evaluates `FUNCTION TRIM` stripping any byte present in `trim_chars` (defaulting to ASCII space `0x20` when empty).
+///
+/// # Arguments
+///
+/// * `input` - Source byte slice.
+/// * `direction` - [`TrimDirection`] (`Both`, `Leading`, or `Trailing`).
+/// * `trim_chars` - Set of bytes to strip (uses `[b' ']` if empty).
+#[must_use]
+pub fn str_trim_set(input: &[u8], direction: TrimDirection, trim_chars: &[u8]) -> Vec<u8> {
+    let eff: &[u8] = if trim_chars.is_empty() {
+        b" "
+    } else {
+        trim_chars
+    };
     let start = match direction {
         TrimDirection::Both | TrimDirection::Leading => {
-            input.iter().take_while(|&&b| b == pad).count()
+            input.iter().take_while(|b| eff.contains(b)).count()
         }
         TrimDirection::Trailing => 0,
     };
     let after_lead = input.get(start..).unwrap_or(&[]);
     let keep_len = match direction {
         TrimDirection::Both | TrimDirection::Trailing => {
-            let suffix_count = after_lead.iter().rev().take_while(|&&b| b == pad).count();
+            let suffix_count = after_lead
+                .iter()
+                .rev()
+                .take_while(|b| eff.contains(b))
+                .count();
             after_lead.len() - suffix_count
         }
         TrimDirection::Leading => after_lead.len(),
     };
     after_lead.get(..keep_len).unwrap_or(&[]).to_vec()
+}
+
+/// Evaluates `FUNCTION TRIM` sequentially stripping each character in `trim_chars` in left-to-right argument order.
+///
+/// # Arguments
+///
+/// * `input` - Source byte slice.
+/// * `direction` - [`TrimDirection`] (`Both`, `Leading`, or `Trailing`).
+/// * `trim_chars` - Ordered slice of trim bytes (defaults to `[b' ']` when empty).
+#[must_use]
+pub fn str_trim_seq(input: &[u8], direction: TrimDirection, trim_chars: &[u8]) -> Vec<u8> {
+    if trim_chars.is_empty() {
+        return str_trim(input, direction, Some(b' '));
+    }
+    let mut cur = input.to_vec();
+    for &ch in trim_chars {
+        cur = str_trim(&cur, direction, Some(ch));
+    }
+    cur
+}
+
+/// Per-pair occurrence modifier for ISO/IEC 1989:2023 `FUNCTION SUBSTITUTE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SubstituteOccurrence {
+    /// Replace every non-overlapping match (`ALL`, default).
+    All,
+    /// Replace only the first match (`FIRST`).
+    First,
+    /// Replace only the last match (`LAST`).
+    Last,
+}
+
+/// Per-pair substitution rule for ISO/IEC 1989:2023 `FUNCTION SUBSTITUTE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubstituteRule<'a> {
+    /// Non-empty search byte slice.
+    pub search: &'a [u8],
+    /// Replacement byte slice.
+    pub replacement: &'a [u8],
+    /// Case sensitivity (`Sensitive` vs `Insensitive` / `ANYCASE`).
+    pub case_mode: CaseSensitivity,
+    /// Occurrence selector (`All`, `First`, or `Last`).
+    pub occurrence: SubstituteOccurrence,
+}
+
+/// Evaluates ISO/IEC 1989:2023 `FUNCTION SUBSTITUTE` with per-pair `ANYCASE`, `FIRST`, and `LAST` modifiers.
+///
+/// # Arguments
+///
+/// * `subject` - Input byte slice.
+/// * `rules` - Non-empty slice of [`SubstituteRule`] entries.
+///
+/// # Errors
+///
+/// Returns `EC-ARGUMENT-FUNCTION` if `rules` is empty or any `search` pattern is empty.
+pub fn str_substitute_with_rules(subject: &[u8], rules: &[SubstituteRule<'_>]) -> Result<Vec<u8>> {
+    if rules.is_empty() {
+        return Err(ec_argument_function(
+            "SUBSTITUTE",
+            "",
+            "at least one search/replacement pair is required",
+        ));
+    }
+    for rule in rules {
+        if rule.search.is_empty() {
+            return Err(ec_argument_function(
+                "SUBSTITUTE",
+                "",
+                "search pattern in SUBSTITUTE must not be empty",
+            ));
+        }
+    }
+    let last_offsets: Vec<Option<usize>> = rules
+        .iter()
+        .map(|r| {
+            if r.occurrence == SubstituteOccurrence::Last && r.search.len() <= subject.len() {
+                let max_i = subject.len() - r.search.len();
+                (0..=max_i).rev().find(|&idx| {
+                    let win = subject.get(idx..idx + r.search.len()).unwrap_or(&[]);
+                    slice_eq_with_case(win, r.search, r.case_mode)
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut first_used = std::collections::BTreeSet::new();
+    let mut out = Vec::with_capacity(subject.len());
+    let mut pos = 0_usize;
+    while pos < subject.len() {
+        let rem = subject.get(pos..).unwrap_or(&[]);
+        let mut matched: Option<(usize, &[u8])> = None;
+        for (r_idx, rule) in rules.iter().enumerate() {
+            let Some(prefix) = rem.get(..rule.search.len()) else {
+                continue;
+            };
+            if !slice_eq_with_case(prefix, rule.search, rule.case_mode) {
+                continue;
+            }
+            match rule.occurrence {
+                SubstituteOccurrence::All => {
+                    matched = Some((rule.search.len(), rule.replacement));
+                    break;
+                }
+                SubstituteOccurrence::First => {
+                    if first_used.insert(r_idx) {
+                        matched = Some((rule.search.len(), rule.replacement));
+                        break;
+                    }
+                }
+                SubstituteOccurrence::Last => {
+                    if last_offsets.get(r_idx).copied().flatten() == Some(pos) {
+                        matched = Some((rule.search.len(), rule.replacement));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((adv, rep)) = matched {
+            out.extend_from_slice(rep);
+            pos += adv;
+        } else {
+            out.push(subject.get(pos).copied().unwrap_or(0));
+            pos += 1;
+        }
+    }
+    Ok(out)
 }
 
 /// Evaluates `FUNCTION SUBSTITUTE(subject, pairs)` (single-pass simultaneous left-to-right replacement).
@@ -554,7 +702,7 @@ pub fn str_numval_c(
 /// * `dec_point` - Active [`DecimalPointKind`].
 #[must_use]
 pub fn str_test_numval_f(input: &[u8], dec_point: DecimalPointKind) -> usize {
-    match scan_numval_float(input, dec_point) {
+    match scan_numval_float(input, dec_point, ExponentSignPolicy::RequireSign) {
         Ok(_) => 0,
         Err(bad_pos) => bad_pos,
     }
@@ -571,7 +719,7 @@ pub fn str_test_numval_f(input: &[u8], dec_point: DecimalPointKind) -> usize {
 ///
 /// Returns `EC-ARGUMENT-FUNCTION` if `input` is syntactically invalid or overflows `FixedDecimal`.
 pub fn str_numval_f(input: &[u8], dec_point: DecimalPointKind) -> Result<FixedDecimal> {
-    scan_numval_float(input, dec_point).map_err(|pos| {
+    scan_numval_float(input, dec_point, ExponentSignPolicy::OptionalSign).map_err(|pos| {
         ec_argument_function(
             "NUMVAL-F",
             String::from_utf8_lossy(input).into_owned(),
@@ -1317,15 +1465,26 @@ fn scan_numval_currency(
     build_parsed_decimal_with_scale(&digits, scale, negative, input.len())
 }
 
+/// Policy governing whether `+`/`-` is mandatory after `E` in floating-point numeric strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExponentSignPolicy {
+    /// Strict ISO `TEST-NUMVAL-F` syntax requiring `+` or `-` after `E`.
+    RequireSign,
+    /// Relaxed `NUMVAL-F` syntax allowing unsigned exponents (`"123.456E2"`).
+    OptionalSign,
+}
+
 /// Scans an ISO COBOL `NUMVAL-F` string, returning `Ok(FixedDecimal)` or `Err(1_based_error_pos)`.
 ///
 /// # Arguments
 ///
 /// * `input` - Raw input bytes.
 /// * `dec_point` - Active [`DecimalPointKind`].
+/// * `sign_policy` - [`ExponentSignPolicy`] after `'E'`/`'e'`.
 fn scan_numval_float(
     input: &[u8],
     dec_point: DecimalPointKind,
+    sign_policy: ExponentSignPolicy,
 ) -> core::result::Result<FixedDecimal, usize> {
     let dec_b = decimal_sep_byte(dec_point);
     let mut pos = skip_ascii_spaces(input, 0);
@@ -1357,11 +1516,14 @@ fn scan_numval_float(
         let Some(&sb) = input.get(pos) else {
             return Err(pos + 1);
         };
-        if sb != b'+' && sb != b'-' {
+        let exp_neg = if sb == b'+' || sb == b'-' {
+            pos = skip_ascii_spaces(input, pos + 1);
+            sb == b'-'
+        } else if sign_policy == ExponentSignPolicy::OptionalSign && sb.is_ascii_digit() {
+            false
+        } else {
             return Err(pos + 1);
-        }
-        let exp_neg = sb == b'-';
-        pos = skip_ascii_spaces(input, pos + 1);
+        };
         let exp_start = pos;
         while let Some(&db) = input.get(pos) {
             if !db.is_ascii_digit() {

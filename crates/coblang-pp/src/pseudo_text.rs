@@ -1,7 +1,9 @@
 //! Preprocessor text-word tokenizer and `==...==` pseudo-text replacement engine.
 
 use coblang_common::{ByteLength, ByteOffset, SourceSpan};
-use coblang_diag::{Diagnostic, DiagnosticCode, DiagnosticSink};
+use coblang_diag::{
+    Diagnostic, DiagnosticCode, DiagnosticSink, PartialReplaceLiteralMode, WarningGroup,
+};
 
 use crate::format::{MarginZone, NormalizedLine};
 
@@ -64,8 +66,12 @@ pub enum ReplacementPatternKind {
     FullSequence,
     /// Match and replace a prefix of a single COBOL word (`REPLACING LEADING ==TAG-== BY ==WS-==`).
     LeadingWordPrefix,
+    /// Match and replace a strict prefix (skipping full-word matches when literal mode is `skip`).
+    LeadingWordPrefixSkipSame,
     /// Match and replace a suffix of a single COBOL word (`REPLACING TRAILING ==-IN== BY ==-OUT==`).
     TrailingWordSuffix,
+    /// Match and replace a strict suffix (skipping full-word matches when literal mode is `skip`).
+    TrailingWordSuffixSkipSame,
 }
 
 /// Compiled `REPLACING` / `REPLACE` substitution rule.
@@ -202,8 +208,9 @@ fn update_id_comment_mode(
     if *mode == QuoteDiagMode::IdCommentEntry
         && latest.kind == PpTokenKind::Word
         && (latest.zone == MarginZone::AreaA
-            || (latest.zone == MarginZone::FreeFlow && latest.spacing == SpacingHint::Newline))
-        && is_id_comment_exit_header(&latest.text)
+            || (latest.zone == MarginZone::FreeFlow
+                && latest.spacing == SpacingHint::Newline
+                && is_id_comment_exit_header(&latest.text)))
     {
         *mode = QuoteDiagMode::ReportUnclosed;
     }
@@ -307,8 +314,7 @@ fn lex_one_pp_token(
         ':' => Some(PpTokenKind::Colon),
         ',' | ';' => Some(PpTokenKind::SeparatorPunct),
         '.' => {
-            let next_ch = chars.get(idx + 1).map(|p| p.1);
-            if next_ch.is_none_or(|c| c.is_ascii_whitespace()) {
+            if is_period_boundary(chars, idx + 1) {
                 Some(PpTokenKind::Period)
             } else {
                 None
@@ -346,12 +352,7 @@ fn lex_one_pp_token(
         if c == '=' && chars.get(end_idx + 1).map(|p| p.1) == Some('=') {
             break;
         }
-        if c == '.'
-            && chars
-                .get(end_idx + 1)
-                .map(|p| p.1)
-                .is_none_or(|n| n.is_ascii_whitespace())
-        {
+        if c == '.' && is_period_boundary(chars, end_idx + 1) {
             break;
         }
         end_idx += 1;
@@ -367,6 +368,22 @@ fn lex_one_pp_token(
     end_idx
 }
 
+/// Returns `true` if `chars[next_idx..]` terminates a separator period (EOF, whitespace, or `==`).
+///
+/// # Arguments
+///
+/// * `chars` - `(byte_offset, char)` pairs of the current line.
+/// * `next_idx` - Index immediately following `.`.
+#[must_use]
+fn is_period_boundary(chars: &[(usize, char)], next_idx: usize) -> bool {
+    match chars.get(next_idx).map(|p| p.1) {
+        None => true,
+        Some(c) if c.is_ascii_whitespace() => true,
+        Some('=') => chars.get(next_idx + 1).map(|p| p.1) == Some('='),
+        Some(_) => false,
+    }
+}
+
 /// Checks if `chars[idx..]` begins a `X"`, `Z"`, `N"`, `U"`, `B"`, `H"`, `NX"`, `UX"`, or `BX"` literal.
 ///
 /// # Arguments
@@ -380,12 +397,13 @@ fn is_literal_prefix(first_ch: char, chars: &[(usize, char)], idx: usize) -> boo
     let Some(c1) = chars.get(idx + 1).map(|p| p.1) else {
         return false;
     };
-    if matches!(c0, 'X' | 'Z' | 'N' | 'U' | 'B' | 'H') && (c1 == DQ || c1 == SQ) {
+    if matches!(c0, 'X' | 'Z' | 'N' | 'U' | 'B' | 'H' | 'L') && (c1 == DQ || c1 == SQ) {
         return true;
     }
     let c1_up = c1.to_ascii_uppercase();
     let c2 = chars.get(idx + 2).map(|p| p.1);
-    matches!((c0, c1_up), ('N' | 'U' | 'B', 'X')) && matches!(c2, Some(DQ | SQ))
+    (matches!((c0, c1_up), ('N' | 'U' | 'B', 'X')) || (c0, c1_up) == ('N', 'C'))
+        && matches!(c2, Some(DQ | SQ))
 }
 
 /// Lexes a string literal whose opening quote is at `quote_idx`.
@@ -498,9 +516,59 @@ pub fn parse_replacing_clauses(
     err_span: SourceSpan,
     sink: &mut DiagnosticSink,
 ) -> Vec<ReplacementRule> {
+    parse_replacing_clauses_with_mode(
+        tokens,
+        err_span,
+        PartialReplaceLiteralMode::SkipSameLength,
+        sink,
+    )
+}
+
+/// Parses `REPLACING` / `REPLACE` clauses enforcing `lit_mode` for literal `LEADING` / `TRAILING` operands.
+///
+/// # Arguments
+///
+/// * `tokens` - Slice of tokens inside a `REPLACING` or `REPLACE` clause (excluding trailing `.`).
+/// * `err_span` - Fallback [`SourceSpan`] for syntax diagnostics.
+/// * `lit_mode` - [`PartialReplaceLiteralMode`] governing string literals in partial replacement.
+/// * `sink` - [`DiagnosticSink`] receiving malformed clause diagnostics.
+#[must_use]
+pub fn parse_replacing_clauses_with_mode(
+    tokens: &[PpToken],
+    err_span: SourceSpan,
+    lit_mode: PartialReplaceLiteralMode,
+    sink: &mut DiagnosticSink,
+) -> Vec<ReplacementRule> {
+    parse_replacing_clauses_checked(tokens, err_span, lit_mode, sink).0
+}
+
+/// Parses `REPLACING` / `REPLACE` clauses and returns `(rules, had_syntax_error)`.
+///
+/// # Arguments
+///
+/// * `tokens` - Slice of tokens inside a `REPLACING` or `REPLACE` clause (excluding trailing `.`).
+/// * `err_span` - Fallback [`SourceSpan`] for syntax diagnostics.
+/// * `lit_mode` - [`PartialReplaceLiteralMode`] governing string literals in partial replacement.
+/// * `sink` - [`DiagnosticSink`] receiving malformed clause diagnostics.
+#[must_use]
+pub(crate) fn parse_replacing_clauses_checked(
+    tokens: &[PpToken],
+    err_span: SourceSpan,
+    lit_mode: PartialReplaceLiteralMode,
+    sink: &mut DiagnosticSink,
+) -> (Vec<ReplacementRule>, bool) {
     let mut rules = Vec::new();
     let mut pos = 0_usize;
+    if tokens.iter().all(|t| t.kind == PpTokenKind::SeparatorPunct) {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0001Preprocessor,
+            Some(err_span),
+            String::from("expected pattern after `REPLACING`"),
+        ));
+        return (rules, true);
+    }
 
+    let mut had_syntax_error = false;
     while let Some(tok) = tokens.get(pos) {
         if tok.kind == PpTokenKind::SeparatorPunct {
             pos += 1;
@@ -514,6 +582,10 @@ pub fn parse_replacing_clauses(
             kind = ReplacementPatternKind::TrailingWordSuffix;
             pos += 1;
         }
+        pos = skip_separator_punct(tokens, pos);
+        let lhs_is_pseudo = tokens
+            .get(pos)
+            .is_some_and(|t| t.kind == PpTokenKind::PseudoDelimiter);
 
         let Some((lhs_tokens, after_lhs)) = take_replacing_operand(tokens, pos) else {
             sink.emit(Diagnostic::error(
@@ -521,16 +593,18 @@ pub fn parse_replacing_clauses(
                 Some(tokens.get(pos).map_or(err_span, |t| t.span)),
                 String::from("malformed REPLACING pattern operand"),
             ));
+            had_syntax_error = true;
             break;
         };
-        pos = after_lhs;
+        pos = skip_separator_punct(tokens, after_lhs);
 
         let Some(by_tok) = tokens.get(pos) else {
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0001Preprocessor,
-                Some(err_span),
+                Some(lhs_tokens.last().map_or(err_span, |t| t.span)),
                 String::from("expected `BY` in REPLACING clause"),
             ));
+            had_syntax_error = true;
             break;
         };
         if !by_tok.text.eq_ignore_ascii_case("BY") {
@@ -539,9 +613,13 @@ pub fn parse_replacing_clauses(
                 Some(by_tok.span),
                 format!("expected `BY` in REPLACING clause, found `{}`", by_tok.text),
             ));
+            had_syntax_error = true;
             break;
         }
-        pos += 1;
+        pos = skip_separator_punct(tokens, pos + 1);
+        let rhs_is_pseudo = tokens
+            .get(pos)
+            .is_some_and(|t| t.kind == PpTokenKind::PseudoDelimiter);
 
         let Some((rhs_tokens, after_rhs)) = take_replacing_operand(tokens, pos) else {
             sink.emit(Diagnostic::error(
@@ -549,30 +627,228 @@ pub fn parse_replacing_clauses(
                 Some(tokens.get(pos).map_or(err_span, |t| t.span)),
                 String::from("malformed REPLACING target after `BY`"),
             ));
+            had_syntax_error = true;
             break;
         };
         pos = after_rhs;
 
-        let pattern: Vec<String> = lhs_tokens
-            .iter()
-            .filter(|t| t.kind != PpTokenKind::SeparatorPunct)
-            .map(canonical_match_text)
-            .collect();
-        if pattern.is_empty() {
+        if let Some(rule) = finalize_replacing_rule(
+            kind,
+            (lhs_is_pseudo, &lhs_tokens),
+            (rhs_is_pseudo, rhs_tokens),
+            lit_mode,
+            err_span,
+            sink,
+        ) {
+            rules.push(rule);
+        } else {
+            had_syntax_error = true;
+        }
+    }
+    (rules, had_syntax_error)
+}
+
+/// Advances `pos` past any [`PpTokenKind::SeparatorPunct`] tokens in `tokens`.
+///
+/// # Arguments
+///
+/// * `tokens` - Token slice.
+/// * `pos` - Starting index.
+#[must_use]
+fn skip_separator_punct(tokens: &[PpToken], mut pos: usize) -> usize {
+    while tokens
+        .get(pos)
+        .is_some_and(|t| t.kind == PpTokenKind::SeparatorPunct)
+    {
+        pos += 1;
+    }
+    pos
+}
+
+/// Validates and builds one [`ReplacementRule`] from parsed LHS/RHS operands.
+///
+/// # Arguments
+///
+/// * `kind` - Initial [`ReplacementPatternKind`].
+/// * `lhs` - `(lhs_is_pseudo, lhs_tokens)` pair.
+/// * `rhs` - `(rhs_is_pseudo, rhs_tokens)` pair.
+/// * `lit_mode` - Active [`PartialReplaceLiteralMode`].
+/// * `err_span` - Fallback diagnostic span.
+/// * `sink` - Diagnostic sink.
+fn finalize_replacing_rule(
+    mut kind: ReplacementPatternKind,
+    lhs: (bool, &[PpToken]),
+    rhs: (bool, Vec<PpToken>),
+    lit_mode: PartialReplaceLiteralMode,
+    err_span: SourceSpan,
+    sink: &mut DiagnosticSink,
+) -> Option<ReplacementRule> {
+    let (lhs_is_pseudo, lhs_tokens) = lhs;
+    let (rhs_is_pseudo, rhs_tokens) = rhs;
+    if kind != ReplacementPatternKind::FullSequence
+        && !validate_partial_replacing_pair(
+            &mut kind,
+            (lhs_is_pseudo, lhs_tokens),
+            (rhs_is_pseudo, &rhs_tokens),
+            lit_mode,
+            sink,
+        )
+    {
+        return None;
+    }
+
+    let pattern: Vec<String> = lhs_tokens
+        .iter()
+        .filter(|t| t.kind != PpTokenKind::SeparatorPunct)
+        .map(canonical_match_text)
+        .collect();
+    if pattern.is_empty() {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0001Preprocessor,
+            Some(err_span),
+            String::from("empty pseudo-text pattern `====` is not allowed on LHS of REPLACING"),
+        ));
+        return None;
+    }
+    Some(ReplacementRule {
+        kind,
+        pattern,
+        replacement: rhs_tokens,
+    })
+}
+
+/// Validates `LEADING` / `TRAILING` operands and applies `PartialReplaceLiteralMode`.
+///
+/// # Arguments
+///
+/// * `kind` - Mutable [`ReplacementPatternKind`].
+/// * `lhs` - `(lhs_is_pseudo, lhs_tokens)` pair.
+/// * `rhs` - `(rhs_is_pseudo, rhs_tokens)` pair.
+/// * `lit_mode` - Active [`PartialReplaceLiteralMode`].
+/// * `sink` - Diagnostic sink.
+fn validate_partial_replacing_pair(
+    kind: &mut ReplacementPatternKind,
+    lhs: (bool, &[PpToken]),
+    rhs: (bool, &[PpToken]),
+    lit_mode: PartialReplaceLiteralMode,
+    sink: &mut DiagnosticSink,
+) -> bool {
+    let (lhs_is_pseudo, lhs_tokens) = lhs;
+    let (rhs_is_pseudo, rhs_tokens) = rhs;
+    let mut ok = true;
+    let mut used_literal = false;
+
+    if !lhs_is_pseudo {
+        let err_span_lhs = lhs_tokens.first().map(|t| t.span);
+        let lhs_lit = lhs_tokens
+            .first()
+            .filter(|t| t.kind == PpTokenKind::StringLiteral);
+        if let Some(lt) = lhs_lit {
+            used_literal = true;
+            let inner = lt.text.trim_matches(DQ).trim_matches(SQ);
+            if inner.is_empty() || inner.trim() != inner {
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0001Preprocessor,
+                    Some(lt.span),
+                    String::from("invalid partial replacement string literal pattern"),
+                ));
+                ok = false;
+            } else {
+                emit_partial_literal_disposition(lit_mode, lt.span, sink);
+            }
+        } else {
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0001Preprocessor,
-                Some(err_span),
-                String::from("empty pseudo-text pattern `====` is not allowed on LHS of REPLACING"),
+                err_span_lhs,
+                String::from("partial replacement source must be pseudo-text or string literal"),
             ));
-            continue;
+            ok = false;
         }
-        rules.push(ReplacementRule {
-            kind,
-            pattern,
-            replacement: rhs_tokens,
-        });
     }
-    rules
+
+    if !rhs_is_pseudo {
+        let err_span_rhs = rhs_tokens.first().map(|t| t.span);
+        let is_spaces_kw = rhs_tokens.len() == 1
+            && rhs_tokens.first().is_some_and(|rt| {
+                rt.kind == PpTokenKind::Word
+                    && matches!(rt.text.to_ascii_uppercase().as_str(), "SPACE" | "SPACES")
+            });
+        let rhs_lit = rhs_tokens
+            .first()
+            .filter(|rt| rt.kind == PpTokenKind::StringLiteral);
+        if let Some(rt) = rhs_lit {
+            used_literal = true;
+            let inner = rt.text.trim_matches(DQ).trim_matches(SQ);
+            if !inner.trim().is_empty() && inner.trim() != inner {
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0001Preprocessor,
+                    Some(rt.span),
+                    String::from("invalid partial replacement target literal with spaces"),
+                ));
+                ok = false;
+            } else {
+                emit_partial_literal_disposition(lit_mode, rt.span, sink);
+            }
+        } else if !is_spaces_kw {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0001Preprocessor,
+                err_span_rhs,
+                String::from(
+                    "partial replacement target must be pseudo-text, literal, or `SPACES`",
+                ),
+            ));
+            ok = false;
+        }
+    }
+
+    if ok && used_literal && lit_mode == PartialReplaceLiteralMode::SkipSameLength {
+        *kind = match *kind {
+            ReplacementPatternKind::LeadingWordPrefix => {
+                ReplacementPatternKind::LeadingWordPrefixSkipSame
+            }
+            _ => ReplacementPatternKind::TrailingWordSuffixSkipSame,
+        };
+    }
+    ok
+}
+
+/// Emits any configured diagnostic for a string literal in `LEADING` / `TRAILING`.
+///
+/// # Arguments
+///
+/// * `lit_mode` - Active [`PartialReplaceLiteralMode`].
+/// * `span` - Literal token span.
+/// * `sink` - Diagnostic sink.
+fn emit_partial_literal_disposition(
+    lit_mode: PartialReplaceLiteralMode,
+    span: SourceSpan,
+    sink: &mut DiagnosticSink,
+) {
+    match lit_mode {
+        PartialReplaceLiteralMode::SkipSameLength | PartialReplaceLiteralMode::DefaultOk => {}
+        PartialReplaceLiteralMode::Error => {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0001Preprocessor,
+                Some(span),
+                String::from("partial replacing with literal used"),
+            ));
+        }
+        PartialReplaceLiteralMode::Unconformable => {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(span),
+                String::from("partial replacing with literal does not conform to active dialect"),
+            ));
+        }
+        PartialReplaceLiteralMode::Warning => {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::Obsolete,
+                Some(span),
+                String::from("partial replacing with literal used"),
+            ));
+        }
+    }
 }
 
 /// Extracts a `== ... ==` pseudo-text operand or a single/qualified COBOL operand starting at `pos`.
@@ -596,32 +872,45 @@ fn take_replacing_operand(tokens: &[PpToken], pos: usize) -> Option<(Vec<PpToken
         }
         return None;
     }
+    if first.kind == PpTokenKind::Word
+        && matches!(first.text.to_ascii_uppercase().as_str(), "BY" | "REPLACING")
+    {
+        return None;
+    }
 
     // Single literal or potentially `IN`/`OF`-qualified / subscripted identifier before `BY` or next operand.
     let mut out = vec![first.clone()];
     let mut cursor = pos + 1;
-    while let Some(next) = tokens.get(cursor) {
-        if next.text.eq_ignore_ascii_case("IN") || next.text.eq_ignore_ascii_case("OF") {
-            let qual = tokens.get(cursor + 1)?;
-            out.push(next.clone());
-            out.push(qual.clone());
-            cursor += 2;
-        } else if next.kind == PpTokenKind::LParen {
-            let mut depth = 1_usize;
-            out.push(next.clone());
-            cursor += 1;
-            while depth > 0 {
-                let inner = tokens.get(cursor)?;
-                if inner.kind == PpTokenKind::LParen {
-                    depth += 1;
-                } else if inner.kind == PpTokenKind::RParen {
-                    depth -= 1;
+    if first.kind == PpTokenKind::Word {
+        while let Some(next) = tokens.get(cursor) {
+            if next.text.eq_ignore_ascii_case("IN") || next.text.eq_ignore_ascii_case("OF") {
+                let qual = tokens.get(cursor + 1)?;
+                if qual.kind != PpTokenKind::Word
+                    || !qual.text.bytes().any(|b| b.is_ascii_alphabetic())
+                    || matches!(qual.text.to_ascii_uppercase().as_str(), "BY" | "REPLACING")
+                {
+                    return None;
                 }
-                out.push(inner.clone());
+                out.push(next.clone());
+                out.push(qual.clone());
+                cursor += 2;
+            } else if next.kind == PpTokenKind::LParen {
+                let mut depth = 1_usize;
+                out.push(next.clone());
                 cursor += 1;
+                while depth > 0 {
+                    let inner = tokens.get(cursor)?;
+                    if inner.kind == PpTokenKind::LParen {
+                        depth += 1;
+                    } else if inner.kind == PpTokenKind::RParen {
+                        depth -= 1;
+                    }
+                    out.push(inner.clone());
+                    cursor += 1;
+                }
+            } else {
+                break;
             }
-        } else {
-            break;
         }
     }
     Some((out, cursor))
@@ -640,23 +929,75 @@ pub fn apply_replacement_rules(input: &[PpToken], rules: &[ReplacementRule]) -> 
     }
     let mut out = Vec::with_capacity(input.len());
     let mut idx = 0_usize;
+    let mut carry_spacing: Option<SpacingHint> = None;
 
     while let Some(cur_tok) = input.get(idx) {
         let mut matched = false;
         for rule in rules {
             if let Some((consumed, produced)) = try_apply_single_rule(cur_tok, input, idx, rule) {
-                out.extend(produced);
+                if produced.is_empty() {
+                    carry_spacing = Some(
+                        carry_spacing
+                            .map_or(cur_tok.spacing, |c| wider_spacing(c, cur_tok.spacing)),
+                    );
+                } else {
+                    for (p_idx, mut tok) in produced.into_iter().enumerate() {
+                        if p_idx == 0
+                            && let Some(carried) = carry_spacing.take()
+                        {
+                            tok.spacing = wider_spacing(carried, tok.spacing);
+                        }
+                        push_coalescing_tight_word(&mut out, tok);
+                    }
+                }
                 idx += consumed;
                 matched = true;
                 break;
             }
         }
         if !matched {
-            out.push(cur_tok.clone());
+            let mut tok = cur_tok.clone();
+            if let Some(carried) = carry_spacing.take() {
+                tok.spacing = wider_spacing(carried, tok.spacing);
+            }
+            push_coalescing_tight_word(&mut out, tok);
             idx += 1;
         }
     }
     out
+}
+
+/// Selects the wider [`SpacingHint`] (`Newline` > `Space` > `Tight`) when an empty replacement drops tokens.
+///
+/// # Arguments
+///
+/// * `prior` - Carried [`SpacingHint`] from an erased token sequence.
+/// * `current` - [`SpacingHint`] of the surviving token.
+#[must_use]
+fn wider_spacing(prior: SpacingHint, current: SpacingHint) -> SpacingHint {
+    match (prior, current) {
+        (SpacingHint::Newline, _) | (_, SpacingHint::Newline) => SpacingHint::Newline,
+        (SpacingHint::Space, _) | (_, SpacingHint::Space) => SpacingHint::Space,
+        (SpacingHint::Tight, SpacingHint::Tight) => SpacingHint::Tight,
+    }
+}
+
+/// Appends `tok` to `out`, concatenating adjacent `SpacingHint::Tight` `Word` stems (`:TAG:-VAR` -> `NEW-VAR`).
+///
+/// # Arguments
+///
+/// * `out` - Output token buffer.
+/// * `tok` - Next token to append.
+fn push_coalescing_tight_word(out: &mut Vec<PpToken>, tok: PpToken) {
+    if tok.kind == PpTokenKind::Word
+        && tok.spacing == SpacingHint::Tight
+        && let Some(prev) = out.last_mut()
+        && prev.kind == PpTokenKind::Word
+    {
+        prev.text.push_str(&tok.text);
+        return;
+    }
+    out.push(tok);
 }
 
 /// Attempts to match `rule` at `input[start_idx]`, returning `(tokens_consumed, replacement_tokens)`.
@@ -692,7 +1033,7 @@ fn try_apply_single_rule(
                     cursor += 1;
                 }
                 let candidate = input.get(cursor)?;
-                if canonical_match_text(candidate) != *pat_word {
+                if !token_matches_pattern_word(candidate, input, cursor, pat_word) {
                     return None;
                 }
                 cursor += 1;
@@ -708,31 +1049,86 @@ fn try_apply_single_rule(
             }
             Some((cursor - start_idx, repl))
         }
-        ReplacementPatternKind::LeadingWordPrefix => {
+        ReplacementPatternKind::LeadingWordPrefix
+        | ReplacementPatternKind::LeadingWordPrefixSkipSame => {
             if first_tok.kind != PpTokenKind::Word {
                 return None;
             }
             let prefix = strip_affix_quotes(rule.pattern.first()?);
             let upper_word = first_tok.text.to_ascii_uppercase();
             let suffix = upper_word.strip_prefix(&prefix)?;
+            if rule.kind == ReplacementPatternKind::LeadingWordPrefixSkipSame && suffix.is_empty() {
+                return None;
+            }
             let repl_prefix = join_affix_replacement(&rule.replacement);
+            let new_text = format!("{repl_prefix}{suffix}");
+            if new_text.is_empty() {
+                return Some((1, Vec::new()));
+            }
             let mut updated = first_tok.clone();
-            updated.text = format!("{repl_prefix}{suffix}");
+            updated.text = new_text;
             Some((1, vec![updated]))
         }
-        ReplacementPatternKind::TrailingWordSuffix => {
+        ReplacementPatternKind::TrailingWordSuffix
+        | ReplacementPatternKind::TrailingWordSuffixSkipSame => {
             if first_tok.kind != PpTokenKind::Word {
                 return None;
             }
             let suffix = strip_affix_quotes(rule.pattern.first()?);
             let upper_word = first_tok.text.to_ascii_uppercase();
             let stem = upper_word.strip_suffix(&suffix)?;
+            if rule.kind == ReplacementPatternKind::TrailingWordSuffixSkipSame && stem.is_empty() {
+                return None;
+            }
             let repl_suffix = join_affix_replacement(&rule.replacement);
+            let new_text = format!("{stem}{repl_suffix}");
+            if new_text.is_empty() {
+                return Some((1, Vec::new()));
+            }
             let mut updated = first_tok.clone();
-            updated.text = format!("{stem}{repl_suffix}");
+            updated.text = new_text;
             Some((1, vec![updated]))
         }
     }
+}
+
+/// Checks whether `candidate` at `input[cursor]` matches `pat_word` (supporting case-insensitive
+/// partial-word string literal tags when `Tight`-adjacent to a [`PpTokenKind::Word`]).
+///
+/// # Arguments
+///
+/// * `candidate` - Candidate token in `input`.
+/// * `input` - Full input token slice.
+/// * `cursor` - Index of `candidate` in `input`.
+/// * `pat_word` - Canonical pattern word from [`ReplacementRule::pattern`].
+#[must_use]
+fn token_matches_pattern_word(
+    candidate: &PpToken,
+    input: &[PpToken],
+    cursor: usize,
+    pat_word: &str,
+) -> bool {
+    if canonical_match_text(candidate) == pat_word {
+        return true;
+    }
+    if candidate.kind == PpTokenKind::StringLiteral
+        && (pat_word.starts_with(DQ) || pat_word.starts_with(SQ))
+    {
+        let tight_before = candidate.spacing == SpacingHint::Tight
+            && cursor > 0
+            && input
+                .get(cursor - 1)
+                .is_some_and(|p| p.kind == PpTokenKind::Word);
+        let tight_after = input
+            .get(cursor + 1)
+            .is_some_and(|n| n.spacing == SpacingHint::Tight && n.kind == PpTokenKind::Word);
+        if tight_before || tight_after {
+            let cand_inner = candidate.text.trim_matches(DQ).trim_matches(SQ);
+            let pat_inner = pat_word.trim_matches(DQ).trim_matches(SQ);
+            return cand_inner.eq_ignore_ascii_case(pat_inner);
+        }
+    }
+    false
 }
 
 /// Computes canonical text-word comparison key for `tok`.
@@ -768,7 +1164,16 @@ fn strip_affix_quotes(raw: &str) -> String {
 fn join_affix_replacement(tokens: &[PpToken]) -> String {
     let mut buf = String::new();
     for tok in tokens {
-        buf.push_str(tok.text.trim_matches(DQ).trim_matches(SQ));
+        let stripped = tok.text.trim_matches(DQ).trim_matches(SQ);
+        if tok.kind == PpTokenKind::Word
+            && matches!(stripped.to_ascii_uppercase().as_str(), "SPACE" | "SPACES")
+        {
+            continue;
+        }
+        if tok.kind == PpTokenKind::StringLiteral && stripped.chars().all(|c| c == ' ') {
+            continue;
+        }
+        buf.push_str(stripped);
     }
     buf
 }

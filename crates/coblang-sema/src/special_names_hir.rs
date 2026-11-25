@@ -1,11 +1,21 @@
 //! `SPECIAL-NAMES` `ALPHABET` collation rank tables, `CLASS` 256-bit bitmaps, and `SWITCH-0..36` resolution.
 
-use coblang_common::SymbolId;
-use coblang_diag::{DefaultColSeqMode, SymbolInterner};
-use coblang_hir::{HirAlphabetTable, HirCustomClass, HirSwitchSpec};
-use coblang_syntax::ast::{
-    AlphabetDecl, AlphabetKind, ClassDecl, EnvironmentDivision, SpecialNamesAtom, SwitchDecl,
+use std::collections::BTreeSet;
+
+use coblang_common::{
+    ByteLength, ByteOffset, DataItemId, Dialect, ExpansionId, FileId, ScopeId, SourceSpan, SymbolId,
 };
+use coblang_diag::{
+    DefaultColSeqMode, Diagnostic, DiagnosticCode, DiagnosticSink, DialectConfig,
+    InternalCharsetMode, SymbolInterner, WarningGroup,
+};
+use coblang_hir::{HirAlphabetTable, HirCustomClass, HirDataItem, HirSwitchSpec};
+use coblang_syntax::ast::{
+    AlphabetDecl, AlphabetKind, ClassDecl, CurrencySignSpec, EnvironmentDivision, SpecialNamesAtom,
+    SpecialNamesDataRole, SwitchDecl,
+};
+
+use crate::symbols::{ResolvedSymbol, SymbolTable};
 
 /// Returns a fresh 256-byte ASCII-to-CP037 EBCDIC collation rank table.
 #[must_use]
@@ -59,7 +69,7 @@ pub fn build_special_names_tables(
     default_colseq: DefaultColSeqMode,
     interner: &SymbolInterner,
 ) -> LoweredSpecialNames {
-    let mut cfg = coblang_diag::DialectConfig::for_dialect(coblang_common::Dialect::Gnu);
+    let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
     cfg.default_colseq = default_colseq;
     build_special_names_tables_with_dialect(env, &cfg, interner)
 }
@@ -70,12 +80,12 @@ pub fn build_special_names_tables(
 /// # Arguments
 ///
 /// * `env` - AST `ENVIRONMENT DIVISION`.
-/// * `dialect` - Active [`coblang_diag::DialectConfig`].
+/// * `dialect` - Active [`DialectConfig`].
 /// * `interner` - Symbol interner.
 #[must_use]
 pub fn build_special_names_tables_with_dialect(
     env: &EnvironmentDivision,
-    dialect: &coblang_diag::DialectConfig,
+    dialect: &DialectConfig,
     interner: &SymbolInterner,
 ) -> LoweredSpecialNames {
     let sn = &env.configuration.special_names;
@@ -97,7 +107,7 @@ pub fn build_special_names_tables_with_dialect(
 
     if collating_sequence.is_none()
         && dialect.default_colseq == DefaultColSeqMode::Ebcdic
-        && dialect.internal_charset == coblang_diag::InternalCharsetMode::Ascii
+        && dialect.internal_charset == InternalCharsetMode::Ascii
     {
         let idx = alphabets.len();
         alphabets.push(HirAlphabetTable {
@@ -147,7 +157,7 @@ fn is_identity_rank_table(ranks: &[u8]) -> bool {
 #[must_use]
 fn compile_alphabet_with_dialect(
     decl: &AlphabetDecl,
-    dialect: &coblang_diag::DialectConfig,
+    dialect: &DialectConfig,
     interner: &SymbolInterner,
 ) -> HirAlphabetTable {
     let ranks = match &decl.kind {
@@ -473,6 +483,8 @@ pub fn parse_switch_index(sys: &str) -> u8 {
         .or_else(|| sys.strip_prefix("SWITCH"))
         .or_else(|| sys.strip_prefix("UPSI-"))
         .or_else(|| sys.strip_prefix("UPSI"))
+        .or_else(|| sys.strip_prefix("SW-"))
+        .or_else(|| sys.strip_prefix("SW"))
         .unwrap_or(sys)
         .trim();
     if let Ok(num) = tail.parse::<u8>() {
@@ -482,4 +494,1115 @@ pub fn parse_switch_index(sys: &str) -> u8 {
         return (ch - b'A' + 1).min(36);
     }
     0
+}
+
+/// Validates all `SPECIAL-NAMES` clauses (`ALPHABET`, `CLASS`, `CURRENCY SIGN`, `SWITCH`, `CRT STATUS`, `CURSOR`).
+///
+/// # Arguments
+///
+/// * `env` - AST `ENVIRONMENT DIVISION`.
+/// * `scope` - Unit [`ScopeId`].
+/// * `symtab` - Symbol table for resolving `CRT STATUS` / `CURSOR` targets.
+/// * `items` - Solved [`HirDataItem`] slice.
+/// * `sn_role_items` - Items carrying `IS SPECIAL-NAMES` clauses in `DATA DIVISION`.
+/// * `dialect` - Active [`DialectConfig`].
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Cross-validates SPECIAL-NAMES AST against solved Data Division and symbol tables."
+)]
+pub fn validate_special_names_division(
+    env: &EnvironmentDivision,
+    scope: ScopeId,
+    symtab: &SymbolTable,
+    items: &[HirDataItem],
+    sn_role_items: &[(SpecialNamesDataRole, DataItemId)],
+    dialect: &DialectConfig,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    let sn = &env.configuration.special_names;
+    validate_alphabet_decls(&sn.alphabets, interner, sink);
+    validate_class_decls(&sn.classes, interner, sink);
+    for cur in &sn.currency_signs {
+        validate_currency_sign_clause(cur, interner, sink);
+    }
+    validate_switch_decls(&sn.switches, dialect, interner, sink);
+    let fallback_sp = env.span.unwrap_or_else(|| {
+        SourceSpan::new(
+            FileId::new(0),
+            ByteOffset::new(0),
+            ByteLength::new(0),
+            ExpansionId::ROOT,
+        )
+    });
+    if let Some(coll_sym) = env.configuration.program_collating_sequence {
+        validate_alphabet_reference(
+            coll_sym,
+            &sn.alphabets,
+            fallback_sp,
+            (scope, symtab),
+            interner,
+            sink,
+        );
+    }
+    for cls in &sn.classes {
+        if let Some(alpha_sym) = cls.alphabet {
+            validate_alphabet_reference(
+                alpha_sym,
+                &sn.alphabets,
+                cls.span,
+                (scope, symtab),
+                interner,
+                sink,
+            );
+        }
+    }
+    for sym_char in &sn.symbolic_chars {
+        if let Some(alpha_sym) = sym_char.alphabet {
+            validate_alphabet_reference(
+                alpha_sym,
+                &sn.alphabets,
+                sym_char.span,
+                (scope, symtab),
+                interner,
+                sink,
+            );
+        }
+    }
+    validate_crt_and_cursor_clauses(
+        sn,
+        fallback_sp,
+        scope,
+        symtab,
+        items,
+        sn_role_items,
+        interner,
+        sink,
+    );
+}
+
+/// Validates that a referenced alphabet symbol names either a standard collating sequence or a declared `ALPHABET`.
+///
+/// # Arguments
+///
+/// * `alpha_sym` - Referenced alphabet [`SymbolId`].
+/// * `alphabets` - Declared `SPECIAL-NAMES` `ALPHABET` entries.
+/// * `span` - Reference source span.
+/// * `scope_symtab` - `(ScopeId, &SymbolTable)` pair for checking whether `alpha_sym` is defined at all.
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+fn validate_alphabet_reference(
+    alpha_sym: SymbolId,
+    alphabets: &[AlphabetDecl],
+    span: SourceSpan,
+    scope_symtab: (ScopeId, &SymbolTable),
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    let (scope, symtab) = scope_symtab;
+    let canon = interner.resolve_canonical(alpha_sym).unwrap_or("");
+    let is_builtin = matches!(
+        canon,
+        "NATIVE" | "STANDARD-1" | "STANDARD-2" | "EBCDIC" | "ASCII"
+    );
+    let is_declared = alphabets.iter().any(|a| a.name == alpha_sym);
+    if !is_builtin && !is_declared {
+        let orig = interner.resolve_original(alpha_sym).unwrap_or("alphabet");
+        if symtab
+            .resolve_symbol_silent(scope, alpha_sym, &[])
+            .is_none()
+        {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0004UndefinedSymbol,
+                Some(span),
+                format!("'{orig}' is not defined"),
+            ));
+        }
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0007InvalidLayout,
+            Some(span),
+            format!("'{orig}' is not an alphabet-name"),
+        ));
+    }
+}
+
+/// Validates `ALPHABET` reserved names, redefinitions, ordinal bounds (`1..=256`), and duplicate character assignments.
+///
+/// # Arguments
+///
+/// * `alphabets` - AST `ALPHABET` declarations.
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+fn validate_alphabet_decls(
+    alphabets: &[AlphabetDecl],
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    let mut seen_names = BTreeSet::new();
+    for decl in alphabets {
+        let canon = interner.resolve_canonical(decl.name).unwrap_or("");
+        let orig = interner.resolve_original(decl.name).unwrap_or("alphabet");
+        if matches!(
+            canon,
+            "EBCDIC"
+                | "NATIVE"
+                | "STANDARD-1"
+                | "STANDARD-2"
+                | "ASCII"
+                | "UCS-4"
+                | "UTF-8"
+                | "UTF-16"
+        ) {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(decl.span),
+                format!("reserved alphabet-name `{orig}` is not permitted"),
+            ));
+        }
+        if !seen_names.insert(decl.name) {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(decl.span),
+                format!("redefinition of alphabet `{orig}`"),
+            ));
+        }
+        if let AlphabetKind::Custom(specs) = &decl.kind {
+            validate_custom_alphabet_duplicates(specs, orig, decl.span, interner, sink);
+        }
+    }
+}
+
+/// Checks custom `ALPHABET` specs for ordinal bounds (`1..=256`) and duplicate character assignments.
+///
+/// # Arguments
+///
+/// * `specs` - Custom `ALPHABET` token list.
+/// * `alpha_name` - Display name of the alphabet.
+/// * `span` - Declaration span.
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+fn validate_custom_alphabet_duplicates(
+    specs: &[SpecialNamesAtom],
+    alpha_name: &str,
+    span: SourceSpan,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    let mut seen = [false; 256];
+    let mut has_dup = false;
+    let mut idx = 0_usize;
+    while let Some(atom) = specs.get(idx) {
+        check_ordinal_atom_bounds(atom, span, interner, sink);
+        let next_kw = specs.get(idx + 1).and_then(|a| atom_keyword(a, interner));
+        if matches!(next_kw, Some("THRU" | "THROUGH"))
+            && let Some(hi_atom) = specs.get(idx + 2)
+        {
+            check_ordinal_atom_bounds(hi_atom, span, interner, sink);
+            let lo = resolve_spec_single_byte(atom, interner);
+            let hi = resolve_spec_single_byte(hi_atom, interner);
+            let (min_b, max_b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+            for b in min_b..=max_b {
+                if mark_seen_byte(&mut seen, b) {
+                    has_dup = true;
+                }
+            }
+            idx += 3;
+            continue;
+        }
+        for b in resolve_spec_bytes(atom, interner) {
+            if mark_seen_byte(&mut seen, b) {
+                has_dup = true;
+            }
+        }
+        idx += 1;
+        while specs.get(idx).and_then(|a| atom_keyword(a, interner)) == Some("ALSO")
+            && let Some(also_atom) = specs.get(idx + 1)
+        {
+            check_ordinal_atom_bounds(also_atom, span, interner, sink);
+            for tb in resolve_spec_bytes(also_atom, interner) {
+                if mark_seen_byte(&mut seen, tb) {
+                    has_dup = true;
+                }
+            }
+            idx += 2;
+        }
+    }
+    if has_dup {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0007InvalidLayout,
+            Some(span),
+            format!("duplicate character values in alphabet `{alpha_name}`"),
+        ));
+    }
+}
+
+/// Emits an error if `atom` is an out-of-range ordinal (`< 1` or `> 256`).
+///
+/// # Arguments
+///
+/// * `atom` - Candidate [`SpecialNamesAtom`].
+/// * `span` - Diagnostic span.
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+fn check_ordinal_atom_bounds(
+    atom: &SpecialNamesAtom,
+    span: SourceSpan,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    if let SpecialNamesAtom::OrdinalOneBased(sym) = atom {
+        let orig = interner.resolve_original(*sym).unwrap_or("0");
+        let valid = orig.parse::<i64>().is_ok_and(|n| (1..=256).contains(&n));
+        if !valid {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(span),
+                format!("invalid character number `{orig}`; must be between 1 and 256"),
+            ));
+        }
+    }
+}
+
+/// Marks `byte_val` as seen in `seen`, returning `true` if it was already marked.
+///
+/// # Arguments
+///
+/// * `seen` - 256-entry seen table.
+/// * `byte_val` - Byte to mark.
+fn mark_seen_byte(seen: &mut [bool; 256], byte_val: u8) -> bool {
+    let mut dummy = false;
+    let slot = seen.get_mut(usize::from(byte_val)).unwrap_or(&mut dummy);
+    let already = *slot;
+    *slot = true;
+    already
+}
+
+/// Validates `CLASS` declarations for duplicate class names and duplicate character values (`syn_definition/0056`).
+///
+/// # Arguments
+///
+/// * `classes` - AST `CLASS` declarations.
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+fn validate_class_decls(
+    classes: &[ClassDecl],
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    let mut seen_names = BTreeSet::new();
+    for cls in classes {
+        let orig = interner.resolve_original(cls.name).unwrap_or("class");
+        if !seen_names.insert(cls.name) {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(cls.span),
+                format!("redefinition of class `{orig}`"),
+            ));
+        }
+        let mut seen = [false; 256];
+        let mut has_dup = false;
+        for range in &cls.ranges {
+            check_ordinal_atom_bounds(&range.low, cls.span, interner, sink);
+            if let Some(hi_atom) = &range.high {
+                check_ordinal_atom_bounds(hi_atom, cls.span, interner, sink);
+                let lo = resolve_spec_single_byte(&range.low, interner);
+                let hi = resolve_spec_single_byte(hi_atom, interner);
+                let (min_b, max_b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                for b in min_b..=max_b {
+                    if mark_seen_byte(&mut seen, b) {
+                        has_dup = true;
+                    }
+                }
+            } else {
+                for b in resolve_spec_bytes(&range.low, interner) {
+                    if mark_seen_byte(&mut seen, b) {
+                        has_dup = true;
+                    }
+                }
+            }
+        }
+        if has_dup {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::Obsolete,
+                Some(cls.span),
+                format!("duplicate character values in class `{orig}`"),
+            ));
+        }
+    }
+}
+
+/// Returns `true` if `ch` is prohibited as a single-character COBOL `PICTURE` currency symbol.
+///
+/// # Arguments
+///
+/// * `ch` - Candidate currency character.
+#[must_use]
+const fn is_prohibited_currency_pic_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '0'..='9'
+            | 'A'
+            | 'B'
+            | 'C'
+            | 'D'
+            | 'E'
+            | 'N'
+            | 'P'
+            | 'R'
+            | 'S'
+            | 'U'
+            | 'V'
+            | 'X'
+            | 'Z'
+            | 'a'..='z'
+            | '+'
+            | '-'
+            | ','
+            | '.'
+            | '*'
+            | '/'
+            | ';'
+            | '('
+            | ')'
+            | '"'
+            | '\''
+            | '='
+            | ' '
+    )
+}
+
+/// Validates a `CURRENCY SIGN IS ... [WITH PICTURE SYMBOL ...]` clause (`syn_misc/0026`).
+///
+/// # Arguments
+///
+/// * `cur` - AST [`CurrencySignSpec`].
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+fn validate_currency_sign_clause(
+    cur: &CurrencySignSpec,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    let sign_str = interner.resolve_original(cur.sign_literal).unwrap_or("");
+    if let Some(pic_sym) = cur.picture_symbol {
+        sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            WarningGroup::Unfinished,
+            Some(cur.span),
+            String::from("separate currency symbol and currency string is not implemented"),
+        ));
+        if sign_str.trim().is_empty()
+            || sign_str.chars().any(|c| {
+                c.is_ascii_digit()
+                    || matches!(
+                        c,
+                        '+' | '-' | ',' | '.' | '*' | '/' | ';' | '(' | ')' | '"' | '\'' | '='
+                    )
+            })
+        {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(cur.span),
+                format!("invalid `CURRENCY SIGN` `{sign_str}`"),
+            ));
+        }
+        let pic_str = interner.resolve_original(pic_sym).unwrap_or("");
+        validate_single_currency_symbol(pic_str, cur.span, sink);
+    } else {
+        validate_single_currency_symbol(sign_str, cur.span, sink);
+    }
+}
+
+/// Validates a 1-character `PICTURE` currency symbol.
+///
+/// # Arguments
+///
+/// * `sym_str` - Candidate 1-char currency symbol string.
+/// * `span` - Clause span.
+/// * `sink` - Diagnostic sink.
+fn validate_single_currency_symbol(sym_str: &str, span: SourceSpan, sink: &mut DiagnosticSink) {
+    let mut chars = sym_str.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0007InvalidLayout,
+            Some(span),
+            String::from("currency symbol must be one character long"),
+        ));
+        return;
+    };
+    if is_prohibited_currency_pic_char(ch) {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0007InvalidLayout,
+            Some(span),
+            format!("invalid character `{ch}` in currency symbol"),
+        ));
+    }
+}
+
+/// Returns `true` when `sys` was explicitly added as a reserved system name in `dialect`.
+///
+/// # Arguments
+///
+/// * `sys` - Canonical uppercase system name.
+/// * `dialect` - Active [`DialectConfig`].
+#[must_use]
+fn is_explicit_custom_system_name(sys: &str, dialect: &DialectConfig) -> bool {
+    let colon_prefix = format!("{sys}:");
+    dialect
+        .explicit_reserved_words
+        .iter()
+        .any(|w| w == sys || w.starts_with(&colon_prefix))
+}
+
+/// Returns `true` when `sys` is a valid system switch identifier in `dialect`.
+///
+/// # Arguments
+///
+/// * `sys` - Canonical uppercase system switch name.
+/// * `dialect` - Active [`DialectConfig`].
+#[must_use]
+pub fn is_valid_switch_system_name(sys: &str, dialect: &DialectConfig) -> bool {
+    if dialect.explicit_not_reserved_words.contains(sys) {
+        return false;
+    }
+    if is_explicit_custom_system_name(sys, dialect) {
+        return true;
+    }
+    if let Some(num_s) = sys.strip_prefix("SWITCH-") {
+        return num_s.parse::<u8>().is_ok_and(|n| n <= 36);
+    }
+    if let Some(num_s) = sys.strip_prefix("UPSI-") {
+        return num_s.parse::<u8>().is_ok_and(|n| n <= 7);
+    }
+    if dialect.base_dialect == Dialect::Acu {
+        if let Some(tail) = sys
+            .strip_prefix("SWITCH ")
+            .or_else(|| sys.strip_prefix("SWITCH_"))
+        {
+            let trimmed = tail.trim();
+            if trimmed.parse::<u8>().is_ok_and(|n| (1..=26).contains(&n)) {
+                return true;
+            }
+            if let &[b'A'..=b'Z'] = trimmed.as_bytes() {
+                return true;
+            }
+        }
+        if let Some(num_s) = sys.strip_prefix("SW-").or_else(|| sys.strip_prefix("SW")) {
+            return num_s.parse::<u8>().is_ok_and(|n| n <= 15);
+        }
+    }
+    false
+}
+
+/// Validates `SPECIAL-NAMES` switch declarations (`syn_misc/0027`, `run_extensions/0053`).
+///
+/// # Arguments
+///
+/// * `switches` - AST switch declarations.
+/// * `dialect` - Active [`DialectConfig`].
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+fn validate_switch_decls(
+    switches: &[SwitchDecl],
+    dialect: &DialectConfig,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    let mut seen_sys = BTreeSet::new();
+    for sw in switches {
+        let canon = interner.resolve_canonical(sw.system_name).unwrap_or("");
+        let orig = interner
+            .resolve_original(sw.system_name)
+            .unwrap_or("switch");
+        if !is_valid_switch_system_name(canon, dialect) {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(sw.span),
+                format!("invalid system-name `{orig}`"),
+            ));
+        } else if !seen_sys.insert(sw.system_name) {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(sw.span),
+                format!("duplicate definition of `{orig}`"),
+            ));
+        }
+    }
+}
+
+/// Validates `CRT STATUS` and `CURSOR` clauses in `SPECIAL-NAMES` against `DATA DIVISION` items (`syn_misc/0024..0025`).
+///
+/// # Arguments
+///
+/// * `sn` - AST `SPECIAL-NAMES` paragraph.
+/// * `span` - Fallback environment span for clause diagnostics.
+/// * `scope` - Unit [`ScopeId`].
+/// * `symtab` - Symbol table.
+/// * `items` - Solved [`HirDataItem`] slice.
+/// * `sn_role_items` - Data Division `IS SPECIAL-NAMES` role items.
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Validates CRT STATUS and CURSOR clauses against Data Division and symbol scope."
+)]
+fn validate_crt_and_cursor_clauses(
+    sn: &coblang_syntax::ast::SpecialNamesParagraph,
+    span: SourceSpan,
+    scope: ScopeId,
+    symtab: &SymbolTable,
+    items: &[HirDataItem],
+    sn_role_items: &[(SpecialNamesDataRole, DataItemId)],
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    if let Some(crt_sym) = sn.crt_status {
+        if let Some((_, role_id)) = sn_role_items
+            .iter()
+            .find(|(r, _)| *r == SpecialNamesDataRole::CrtStatus)
+        {
+            let dup_sp = items
+                .get(role_id.as_u32() as usize)
+                .map_or(span, |it| it.span);
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(dup_sp),
+                String::from("duplicate `CRT STATUS` clause"),
+            ));
+        }
+        if let Some(ResolvedSymbol::DataItem(id)) =
+            symtab.resolve_symbol(scope, crt_sym, &[], span, interner, sink)
+            && let Some(it) = items.get(id.as_u32() as usize)
+        {
+            crate::layout::validate_crt_status_item_type(&it.ty, it.span, sink);
+        }
+    }
+    if let Some(cur_sym) = sn.cursor {
+        if let Some((_, role_id)) = sn_role_items
+            .iter()
+            .find(|(r, _)| *r == SpecialNamesDataRole::Cursor)
+        {
+            let dup_sp = items
+                .get(role_id.as_u32() as usize)
+                .map_or(span, |it| it.span);
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(dup_sp),
+                String::from("duplicate `CURSOR` clause"),
+            ));
+        }
+        let _ = symtab.resolve_symbol(scope, cur_sym, &[], span, interner, sink);
+    }
+}
+
+/// Validates an `ACCEPT ... FROM <device>` or `DISPLAY ... UPON <device>` mnemonic/system name (`syn_misc/0029..0031`).
+///
+/// # Arguments
+///
+/// * `device_sym` - Device or mnemonic symbol.
+/// * `is_accept` - `true` for `ACCEPT FROM`, `false` for `DISPLAY UPON`.
+/// * `scope` - Active [`ScopeId`].
+/// * `symtab` - Symbol table containing `SPECIAL-NAMES` `device_mnemonics`.
+/// * `dialect` - Active [`DialectConfig`].
+/// * `interner` - Symbol interner.
+/// * `span` - Statement/device span.
+/// * `sink` - Diagnostic sink.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Validates mnemonic device resolution and input/output direction across dialect rules."
+)]
+pub fn validate_accept_display_device(
+    device_sym: SymbolId,
+    is_accept: bool,
+    scope: ScopeId,
+    symtab: &SymbolTable,
+    dialect: &DialectConfig,
+    interner: &SymbolInterner,
+    span: SourceSpan,
+    sink: &mut DiagnosticSink,
+) {
+    let orig = interner.resolve_original(device_sym).unwrap_or("device");
+    let mapped_sys = symtab
+        .scope(scope)
+        .and_then(|sc| sc.device_mnemonic_targets.get(&device_sym).copied());
+    let is_registered_mnem = mapped_sys.is_some()
+        || symtab
+            .scope(scope)
+            .is_some_and(|sc| sc.device_mnemonics.contains(&device_sym));
+    let resolved_sys = mapped_sys.unwrap_or(device_sym);
+    let canon = interner.resolve_canonical(resolved_sys).unwrap_or("");
+    if !is_registered_mnem && dialect.explicit_not_reserved_words.contains(canon) {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0004UndefinedSymbol,
+            Some(span),
+            format!("`{orig}` is an unknown device; it may exist in another dialect"),
+        ));
+        return;
+    }
+    let is_in_only = matches!(canon, "SYSIN" | "SYSIPT" | "STDIN");
+    let is_out_only = matches!(
+        canon,
+        "SYSOUT"
+            | "SYSLIST"
+            | "SYSLST"
+            | "SYSPUNCH"
+            | "SYSPCH"
+            | "STDOUT"
+            | "STDERR"
+            | "SYSERR"
+            | "PRINTER"
+    );
+    let is_both = matches!(
+        canon,
+        "CONSOLE"
+            | "COMMAND-LINE"
+            | "ARGUMENT-NUMBER"
+            | "ARGUMENT-VALUE"
+            | "ENVIRONMENT-NAME"
+            | "ENVIRONMENT-VALUE"
+    );
+    if is_accept && is_out_only {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(span),
+            format!("`{orig}` is not an input device"),
+        ));
+    } else if !is_accept && is_in_only {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(span),
+            format!("`{orig}` is not an output device"),
+        ));
+    } else if !is_in_only
+        && !is_out_only
+        && !is_both
+        && !is_registered_mnem
+        && !is_explicit_custom_system_name(canon, dialect)
+    {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0004UndefinedSymbol,
+            Some(span),
+            format!("`{orig}` is not defined in `SPECIAL-NAMES`"),
+        ));
+    }
+}
+
+/// Unit tests for `SPECIAL-NAMES` HIR table builders and semantic validators.
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::layout::solve_data_division;
+    use crate::picture::PictureContext;
+    use coblang_common::SourceFormat;
+    use coblang_diag::{SourceMap, WarningPolicy};
+    use coblang_pp::{
+        DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, preprocess_source_file,
+    };
+    use coblang_syntax::ast::{ClassRange, CompilationUnit};
+    use coblang_syntax::parse_preprocessed_unit;
+
+    /// Creates a synthetic [`SourceSpan`].
+    fn sp() -> SourceSpan {
+        SourceSpan::new(
+            FileId::new(0),
+            ByteOffset::new(1),
+            ByteLength::new(1),
+            ExpansionId::ROOT,
+        )
+    }
+
+    /// Interns `text` losslessly for unit tests.
+    ///
+    /// # Arguments
+    ///
+    /// * `interner` - Mutable [`SymbolInterner`].
+    /// * `text` - Identifier text.
+    fn sym(interner: &mut SymbolInterner, text: &str) -> SymbolId {
+        interner.intern(text).unwrap_or(SymbolId::new(0))
+    }
+
+    /// Parses free-form COBOL `src` and returns `(EnvironmentDivision, DataDivision, SymbolInterner)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `src` - Free-form COBOL source text.
+    fn parse_env_and_data(
+        src: &str,
+    ) -> (
+        EnvironmentDivision,
+        coblang_syntax::ast::DataDivision,
+        SymbolInterner,
+    ) {
+        let mut sm = SourceMap::new();
+        let mut interner = SymbolInterner::new();
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 100);
+        let resolver = InMemoryCopybookResolver::new();
+        let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+        let pp_cfg = PreprocessConfig {
+            initial_format: SourceFormat::Free,
+            dialect_config: &dcfg,
+            debug_policy: DebugLinePolicy::StripDebugLines,
+            initial_defines: &[],
+            copybook_resolver: &resolver,
+        };
+        let mut env_out = EnvironmentDivision::default();
+        let mut data_out = coblang_syntax::ast::DataDivision::default();
+        let grp =
+            preprocess_source_file("sn.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)
+                .ok()
+                .and_then(|pp| parse_preprocessed_unit(&pp, &dcfg, &mut interner, &mut sink).ok());
+        for unit in grp.map_or_else(Vec::new, |g| g.units) {
+            if let CompilationUnit::Program(prog) = unit {
+                env_out = prog.environment;
+                data_out = prog.data;
+            }
+        }
+        (env_out, data_out, interner)
+    }
+
+    /// Tests `parse_switch_index` and `is_valid_switch_system_name` across ISO, IBM, and ACU dialects.
+    #[test]
+    fn switch_index_and_system_name_validation() {
+        assert_eq!(ebcdic_collation_ranks().len(), 256);
+        assert_eq!(parse_switch_index("SWITCH-5"), 5);
+        assert_eq!(parse_switch_index("SWITCH 9"), 9);
+        assert_eq!(parse_switch_index("UPSI-3"), 3);
+        assert_eq!(parse_switch_index("UPSI 2"), 2);
+        assert_eq!(parse_switch_index("SW-4"), 4);
+        assert_eq!(parse_switch_index("SW7"), 7);
+        assert_eq!(parse_switch_index("SWITCH B"), 2);
+        assert_eq!(parse_switch_index("UNKNOWN"), 0);
+
+        let gnu = DialectConfig::for_dialect(Dialect::Gnu);
+        assert!(is_valid_switch_system_name("SWITCH-0", &gnu));
+        assert!(is_valid_switch_system_name("UPSI-7", &gnu));
+        assert!(!is_valid_switch_system_name("SW5", &gnu));
+
+        let mut acu = DialectConfig::for_dialect(Dialect::Acu);
+        assert!(is_valid_switch_system_name("SWITCH 12", &acu));
+        assert!(is_valid_switch_system_name("SWITCH_Z", &acu));
+        assert!(!is_valid_switch_system_name("SWITCH_99", &acu));
+        assert!(!is_valid_switch_system_name("SWITCH_?", &acu));
+        assert!(is_valid_switch_system_name("SW-5", &acu));
+        assert!(is_valid_switch_system_name("SW15", &acu));
+        assert!(!is_valid_switch_system_name("OTHER-SW", &acu));
+        let _ = acu.explicit_reserved_words.insert(String::from("USW-31:1"));
+        assert!(is_valid_switch_system_name("USW-31", &acu));
+        let _ = acu
+            .explicit_not_reserved_words
+            .insert(String::from("SWITCH-1"));
+        assert!(!is_valid_switch_system_name("SWITCH-1", &acu));
+    }
+
+    /// Exercises `build_special_names_tables` and `build_special_names_tables_with_dialect`.
+    #[test]
+    fn build_tables_alphabets_classes_and_switches() {
+        let src = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. T1.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+OBJECT-COMPUTER. M1 PROGRAM COLLATING SEQUENCE IS A-EBC.
+SPECIAL-NAMES.
+    ALPHABET A-STD1 IS STANDARD-1
+    ALPHABET A-STD2 IS STANDARD-2
+    ALPHABET A-NAT IS NATIVE
+    ALPHABET A-EBC IS EBCDIC
+    ALPHABET A-CUST IS "A" THRU "C" "Z" THRU "X" 1 ALSO 66 SPACE ZERO QUOTE LOW-VALUE HIGH-VALUE
+    SYMBOLIC CHARACTERS SYM-A IS 66 IN A-EBC
+    SWITCH-2 IS SW-M ON IS SW-ON OFF IS SW-OFF
+    CLASS CLS-1 IS "A" THRU "C" "D" THRU "B" "MN" IN A-CUST
+    CLASS CLS-2 IS "A" THRU "C" "D" THRU "B".
+PROCEDURE DIVISION.
+    STOP RUN.
+END PROGRAM T1.
+IDENTIFICATION DIVISION.
+CLASS-ID. T1-CLS.
+END CLASS T1-CLS.
+"#;
+        let (env, _, mut interner) = parse_env_and_data(src);
+        let out_std = build_special_names_tables(&env, DefaultColSeqMode::AsciiNative, &interner);
+        assert_eq!(out_std.alphabets.len(), 5);
+        assert_eq!(out_std.custom_classes.len(), 2);
+        assert_eq!(out_std.switches.len(), 1);
+
+        let mut ibm = DialectConfig::for_dialect(Dialect::Ibm);
+        ibm.default_colseq = DefaultColSeqMode::Ebcdic;
+        let gnu = DialectConfig::for_dialect(Dialect::Gnu);
+        let empty_env = EnvironmentDivision::default();
+        assert!(
+            build_special_names_tables_with_dialect(&empty_env, &ibm, &interner)
+                .collating_sequence
+                .is_some()
+        );
+        let mut ibm_ebc = ibm.clone();
+        ibm_ebc.internal_charset = InternalCharsetMode::Ebcdic;
+        assert!(
+            build_special_names_tables_with_dialect(&empty_env, &ibm_ebc, &interner)
+                .collating_sequence
+                .is_none()
+        );
+        assert!(
+            build_special_names_tables_with_dialect(&empty_env, &gnu, &interner)
+                .collating_sequence
+                .is_none()
+        );
+        assert!(
+            build_special_names_tables_with_dialect(&env, &ibm, &interner)
+                .collating_sequence
+                .is_some()
+        );
+
+        let s_thru = sym(&mut interner, "THRU");
+        let s_also = sym(&mut interner, "ALSO");
+        let s_word = sym(&mut interner, "CUSTOMWORD");
+        let _ = compile_custom_alphabet_specs(
+            &[
+                SpecialNamesAtom::Word(s_word),
+                SpecialNamesAtom::Word(s_thru),
+            ],
+            &interner,
+        );
+        let _ = compile_custom_alphabet_specs(
+            &[
+                SpecialNamesAtom::Word(s_word),
+                SpecialNamesAtom::Word(s_also),
+            ],
+            &interner,
+        );
+        let cls_empty = ClassDecl {
+            name: s_word,
+            ranges: vec![ClassRange {
+                low: SpecialNamesAtom::StringBytes(vec![0]),
+                high: Some(SpecialNamesAtom::StringBytes(vec![255])),
+            }],
+            alphabet: Some(sym(&mut interner, "NO-ALPHA")),
+            span: sp(),
+        };
+        let _ = compile_custom_class(&cls_empty, &[], &interner);
+    }
+
+    /// Exercises `validate_special_names_division` across alphabets, classes, currency signs, switches, CRT STATUS, and CURSOR.
+    #[test]
+    fn validate_special_names_diagnostics_suite() {
+        let src = r##"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. T2.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+OBJECT-COMPUTER. M1 PROGRAM COLLATING SEQUENCE IS UNDEF-ALPHA.
+SPECIAL-NAMES.
+    CURRENCY SIGN IS "   "
+    CURRENCY SIGN IS "9"
+    CURRENCY SIGN IS "#"
+    CURRENCY SIGN IS "   " WITH PICTURE SYMBOL "$"
+    CURRENCY SIGN IS "9" WITH PICTURE SYMBOL "$"
+    CURRENCY SIGN IS "US+" WITH PICTURE SYMBOL "AB"
+    CURRENCY SIGN IS "EUR" WITH PICTURE SYMBOL "$"
+    ALPHABET EBCDIC IS EBCDIC
+    ALPHABET EBCDIC IS ASCII
+    ALPHABET CLEAN-ALPHA IS "A" "B" 65
+    ALPHABET MY-ALPHA IS "A" THRU "C" "D" THROUGH "B" 300 ALSO "A" "A" ALSO "Z" "Q" ALSO "A"
+    SYMBOLIC CHARACTERS SC1 IS 1 IN NOT-AN-ALPHA
+    SYMBOLIC CHARACTERS SC2 IS 2
+    SWITCH-1 IS S1
+    SWITCH-1 IS S2
+    SWITCH-3 IS S3
+    BAD-SW IS S4
+    CRT STATUS IS WS-CRT
+    CURSOR IS WS-CUR
+    CLASS OK-CLS IS "A" THRU "C"
+    CLASS MY-CLS IS "A" THRU "C" "D" THRU "B" "X" "X" IN MY-ALPHA
+    CLASS MY-CLS IS "Z".
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-CRT PIC XX.
+01 WS-CUR PIC 9(4).
+01 NOT-AN-ALPHA PIC X.
+PROCEDURE DIVISION.
+    STOP RUN.
+"##;
+        let (mut env, data, mut interner) = parse_env_and_data(src);
+        env.span = None;
+        env.configuration.special_names.switches.push(SwitchDecl {
+            system_name: sym(&mut interner, "BAD-SW"),
+            mnemonic: None,
+            on_condition: None,
+            off_condition: None,
+            span: sp(),
+        });
+        let mut symtab = SymbolTable::default();
+        let scope = symtab.create_scope(None);
+        let gnu = DialectConfig::for_dialect(Dialect::Gnu);
+        let mut pol = WarningPolicy::new();
+        let _ = pol.apply_cli_flag("-Wall");
+        let mut sink = DiagnosticSink::new(pol, 300);
+        let items = solve_data_division(
+            &data,
+            scope,
+            PictureContext::default(),
+            &gnu,
+            &mut symtab,
+            &mut interner,
+            &mut sink,
+        )
+        .map_or_default(|l| l.items);
+        let roles = vec![
+            (SpecialNamesDataRole::CrtStatus, DataItemId::new(0)),
+            (SpecialNamesDataRole::Cursor, DataItemId::new(1)),
+        ];
+        validate_special_names_division(
+            &env, scope, &symtab, &items, &roles, &gnu, &interner, &mut sink,
+        );
+        let roles_oob = vec![
+            (SpecialNamesDataRole::CrtStatus, DataItemId::new(99)),
+            (SpecialNamesDataRole::Cursor, DataItemId::new(99)),
+        ];
+        validate_special_names_division(
+            &env,
+            scope,
+            &symtab,
+            &[],
+            &roles_oob,
+            &gnu,
+            &interner,
+            &mut sink,
+        );
+        let empty_st = SymbolTable::default();
+        validate_special_names_division(
+            &env,
+            scope,
+            &empty_st,
+            &[],
+            &roles_oob,
+            &gnu,
+            &interner,
+            &mut sink,
+        );
+        env.configuration.program_collating_sequence = Some(sym(&mut interner, "EBCDIC"));
+        validate_special_names_division(
+            &env,
+            scope,
+            &symtab,
+            &items,
+            &[],
+            &gnu,
+            &interner,
+            &mut sink,
+        );
+        env.configuration.special_names.crt_status = None;
+        env.configuration.special_names.cursor = None;
+        env.configuration.program_collating_sequence = None;
+        validate_special_names_division(
+            &env,
+            scope,
+            &symtab,
+            &items,
+            &[],
+            &gnu,
+            &interner,
+            &mut sink,
+        );
+        let def_env = EnvironmentDivision::default();
+        validate_special_names_division(
+            &def_env,
+            scope,
+            &symtab,
+            &[],
+            &[],
+            &gnu,
+            &interner,
+            &mut sink,
+        );
+        assert!(sink.has_errors());
+    }
+
+    /// Exercises trailing `THRU` and `ALSO` atoms in `validate_custom_alphabet_duplicates`.
+    #[test]
+    fn custom_alphabet_trailing_keywords() {
+        let mut interner = SymbolInterner::new();
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+        let s_thru = sym(&mut interner, "THRU");
+        let s_also = sym(&mut interner, "ALSO");
+        validate_custom_alphabet_duplicates(
+            &[
+                SpecialNamesAtom::StringBytes(vec![b'Z']),
+                SpecialNamesAtom::Word(s_thru),
+            ],
+            "T",
+            sp(),
+            &interner,
+            &mut sink,
+        );
+        validate_custom_alphabet_duplicates(
+            &[
+                SpecialNamesAtom::StringBytes(vec![b'Z']),
+                SpecialNamesAtom::Word(s_also),
+            ],
+            "T",
+            sp(),
+            &interner,
+            &mut sink,
+        );
+        assert!(!sink.has_errors());
+    }
+
+    /// Exercises `validate_accept_display_device` across input-only, output-only, bidirectional, mnemonic, and disabled devices.
+    #[test]
+    fn accept_display_device_checks() {
+        let mut interner = SymbolInterner::new();
+        let mut symtab = SymbolTable::default();
+        let scope = symtab.create_scope(None);
+        let sysin = sym(&mut interner, "SYSIN");
+        let sysout = sym(&mut interner, "SYSOUT");
+        let console = sym(&mut interner, "CONSOLE");
+        let mnem_out = sym(&mut interner, "MY-OUT");
+        let mnem_plain = sym(&mut interner, "MY-PLAIN");
+        let custom_dev = sym(&mut interner, "CUSTOM-DEV");
+        let undef_dev = sym(&mut interner, "NO-SUCH-DEV");
+        let disabled_dev = sym(&mut interner, "PRINTER");
+        symtab.register_device_mnemonic(scope, mnem_out, sysout);
+        for candidate in [scope, ScopeId::new(99)] {
+            if let Some(sc) = symtab.scope_mut(candidate) {
+                let _ = sc.device_mnemonics.insert(mnem_plain);
+            }
+        }
+        let mut dialect = DialectConfig::for_dialect(Dialect::Gnu);
+        let _ = dialect
+            .explicit_reserved_words
+            .insert(String::from("CUSTOM-DEV"));
+        let _ = dialect
+            .explicit_not_reserved_words
+            .insert(String::from("PRINTER"));
+
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 100);
+        for (dev, is_acc) in [
+            (disabled_dev, false),
+            (mnem_out, true),
+            (mnem_out, false),
+            (sysin, false),
+            (sysin, true),
+            (console, true),
+            (mnem_plain, false),
+            (custom_dev, false),
+            (undef_dev, false),
+        ] {
+            validate_accept_display_device(
+                dev,
+                is_acc,
+                scope,
+                &symtab,
+                &dialect,
+                &interner,
+                sp(),
+                &mut sink,
+            );
+        }
+        assert!(sink.has_errors());
+    }
 }

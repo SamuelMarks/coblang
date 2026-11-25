@@ -450,20 +450,26 @@ pub unsafe extern "C" fn coblang_rt_dec_store(
         return -1;
     };
     let mode = rounding_from_abi_code(rounding);
-    let ec_size_overflow_enabled = with_global_runtime(|rt| {
-        rt.exceptions()
-            .is_enabled(coblang_rt_core::exceptions::ExceptionCode::EcSizeOverflow)
+    let ec_size_enabled = with_global_runtime(|rt| {
+        let ex = rt.exceptions();
+        ex.is_enabled(coblang_rt_core::exceptions::ExceptionCode::EcSizeOverflow)
+            || (mode == coblang_decimal::RoundingMode::Prohibited
+                && ex.is_enabled(coblang_rt_core::exceptions::ExceptionCode::EcSizeTruncation))
     });
-    let ho = if flag_overflow != 0 || ec_size_overflow_enabled {
+    let ho = if flag_overflow != 0 || ec_size_enabled {
         HighOrderPolicy::FlagOverflow
     } else {
         HighOrderPolicy::ModuloTruncate
     };
     let nz = NegZeroPolicy::from_abi_code(neg_zero);
-    let res = with_global_runtime(|rt| rt.decimal_stack_mut().store_top(dst, spec, mode, ho, nz));
+    let res = with_global_runtime(|rt| {
+        rt.decimal_stack_mut()
+            .store_top_with_cause(dst, spec, mode, ho, nz)
+    });
     match res {
-        Ok(st) => {
-            if let Some(ec) = map_size_error_to_exception_code(st) {
+        Ok((st, cause)) => {
+            if let Some(ec) = coblang_rt_core::exceptions::ExceptionCode::from_size_error(st, cause)
+            {
                 crate::m13_abi::note_runtime_exception(ec, "", "", flag_overflow == 0);
             }
             i32::from(st.is_error())
@@ -1056,6 +1062,29 @@ pub unsafe extern "C" fn coblang_rt_check_odo(
     loc_ptr: *const u8,
     loc_len: usize,
 ) -> i32 {
+    let mut eff_fatal = is_fatal;
+    if is_fatal < 0 {
+        let dyn_en = with_global_runtime(|rt| {
+            rt.exceptions()
+                .is_enabled(coblang_rt_core::exceptions::ExceptionCode::EcBoundOdo)
+        });
+        if !dyn_en {
+            return 0;
+        }
+        if is_fatal == -1 {
+            if odo_val < min_val || odo_val > max_val {
+                crate::m13_abi::note_runtime_exception(
+                    coblang_rt_core::exceptions::ExceptionCode::EcBoundOdo,
+                    "",
+                    "",
+                    true,
+                );
+                return 2;
+            }
+            return 0;
+        }
+        eff_fatal = 1;
+    }
     // SAFETY: Forwarded from caller preconditions.
     let Ok(loc_bytes) =
         (unsafe { read_raw_slice(loc_ptr, loc_len, "coblang_rt_check_odo", "loc_ptr") })
@@ -1063,7 +1092,7 @@ pub unsafe extern "C" fn coblang_rt_check_odo(
         return -1;
     };
     let site_text = String::from_utf8_lossy(loc_bytes);
-    let mode = prepare_bound_mode(is_fatal);
+    let mode = prepare_bound_mode(eff_fatal);
     let disp = evaluate_odo_bound(
         odo_val,
         min_val,
@@ -1168,6 +1197,37 @@ pub unsafe extern "C" fn coblang_rt_check_refmod(
     loc_ptr: *const u8,
     loc_len: usize,
 ) -> i32 {
+    let mut eff_fatal = is_fatal;
+    if is_fatal < 0 {
+        let dyn_en = with_global_runtime(|rt| {
+            rt.exceptions()
+                .is_enabled(coblang_rt_core::exceptions::ExceptionCode::EcBoundRefMod)
+        });
+        if !dyn_en {
+            return 0;
+        }
+        if is_fatal == -1 {
+            let min_len = i64::from(has_len == 1);
+            let bad = offset < 1
+                || offset > base_len
+                || (has_len != 0
+                    && (length < min_len
+                        || (length > 0
+                            && i128::from(offset) - 1 + i128::from(length)
+                                > i128::from(base_len))));
+            if bad {
+                crate::m13_abi::note_runtime_exception(
+                    coblang_rt_core::exceptions::ExceptionCode::EcBoundRefMod,
+                    "",
+                    "",
+                    true,
+                );
+                return 2;
+            }
+            return 0;
+        }
+        eff_fatal = 1;
+    }
     // SAFETY: Forwarded from caller preconditions.
     let Ok(loc_bytes) =
         (unsafe { read_raw_slice(loc_ptr, loc_len, "coblang_rt_check_refmod", "loc_ptr") })
@@ -1175,12 +1235,12 @@ pub unsafe extern "C" fn coblang_rt_check_refmod(
         return -1;
     };
     let site_text = String::from_utf8_lossy(loc_bytes);
-    let len_arg = if has_len == 0 {
-        RefModLengthArg::Omitted
-    } else {
-        RefModLengthArg::Explicit(length)
+    let len_arg = match has_len {
+        0 => RefModLengthArg::Omitted,
+        2 => RefModLengthArg::ExplicitZeroAllowed(length),
+        _ => RefModLengthArg::Explicit(length),
     };
-    let mode = prepare_bound_mode(is_fatal);
+    let mode = prepare_bound_mode(eff_fatal);
     let disp = evaluate_refmod_bound(
         base_len,
         offset,

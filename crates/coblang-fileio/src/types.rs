@@ -406,6 +406,175 @@ pub enum NullEscapePolicy {
     NullPrefixControlBytes,
 }
 
+/// Policy governing whether `OPEN I-O` and in-place `REWRITE` are permitted on `LINE SEQUENTIAL`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LineSequentialIoPolicy {
+    /// Strictly reject `OPEN I-O` with `"37"` and `REWRITE` with `"49"` (ISO COBOL-85..2023).
+    ForbidIo37,
+    /// Allow `OPEN I-O` and in-place `REWRITE` when payload fits prior line length (`GnuCOBOL` / `Micro Focus`).
+    AllowInPlaceRewrite,
+}
+
+/// Long-line handling policy on `LINE SEQUENTIAL` `READ` (`COB_LS_SPLIT` / `-fls-split`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LineSplitPolicy {
+    /// Truncate physical lines exceeding `max_bytes` and return status `"04"` (`COB_LS_SPLIT=0`).
+    TruncateWithStatus04,
+    /// Split physical lines exceeding `max_bytes` across consecutive `READ`s and return `"06"` (`GnuCOBOL`).
+    SplitWithStatus06,
+    /// Split physical lines exceeding `max_bytes` across consecutive `READ`s and return `"00"` (`Micro Focus`).
+    SplitWithStatus00,
+}
+
+/// 8-column ASCII tab (`0x09`) compression and expansion policy (`COB_LS_INSTAB` / `INSERTTAB`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TabHandlingPolicy {
+    /// Preserve space (`0x20`) and tab (`0x09`) bytes verbatim on `READ` and `WRITE`.
+    PreserveLiteralBytes,
+    /// Compress runs of spaces reaching 8-column stops into `0x09` on `WRITE` and expand `0x09` on `READ`.
+    InsertAndExpandTabs,
+}
+
+/// Control-character (`< 0x20`, excluding `0x09`) validation policy for `LINE SEQUENTIAL` (`COB_LS_VALIDATE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ControlCharValidationPolicy {
+    /// Permit arbitrary payload bytes without reporting `"09"` or `"71"`.
+    AllowAllBytes,
+    /// Reject unescaped control bytes (`< 0x20` other than `0x09`) with `"09"` on `READ` and `"71"` on `WRITE`.
+    ValidateControlBytes09And71,
+}
+
+/// Physical framing strategy for `WRITE ... BEFORE/AFTER ADVANCING` on non-`LINAGE` sequential files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SequentialAdvancingMode {
+    /// Standard printer `LF`/`FF` framing (`ASSIGN TO PRINTER` / default unit-test printer mode).
+    #[default]
+    LineFeedPrinter,
+    /// Standard `GnuCOBOL` `SEQUENTIAL` (`format=GC,type=SQ`): ignore `BEFORE`/`AFTER` on plain sequential files.
+    IgnoreAdvancing,
+    /// Fixed-slot advancing records (`format=GC,type=SA` or `format=MF,type=SQ`): emit `N` `LOW-VALUES` records.
+    ZeroFilledAdvancingRecords,
+    /// `Micro Focus` carriage-control stream (`format=MF` / `LINE ADVANCING`): stateful `CR`/`LF`/`FF` framing.
+    CarriageControlBytes,
+}
+
+/// Status-code convention when `DELETE FILE` targets a non-existent path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeleteFileMissingPolicy {
+    /// `GnuCOBOL` / ISO 2002+ convention: return `"05"` (`SuccessOptionalFile05`).
+    Status05,
+    /// `Micro Focus` extended status convention: return `[b'9', 13]` (`'9'/013`).
+    MfExtended9_013,
+}
+
+impl DeleteFileMissingPolicy {
+    /// Returns the raw two-byte status representation for a missing file on `DELETE FILE`.
+    #[must_use]
+    pub const fn missing_status_bytes(self) -> [u8; 2] {
+        match self {
+            Self::Status05 => *b"05",
+            Self::MfExtended9_013 => [b'9', 13],
+        }
+    }
+}
+
+/// Stateful `CR`/`LF`/`FF` carriage-control framer shared by `LINE ADVANCING` and `SEQUENTIAL` (`format=MF`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct CarriageControlTracker {
+    /// Whether the immediately preceding write emitted a trailing `CR` (`0x0D`).
+    pub cr_emitted: bool,
+    /// Whether the stream is currently positioned at column 0 after a `LF` (`0x0A`) or `FF` (`0x0C`).
+    pub at_line_start: bool,
+}
+
+impl CarriageControlTracker {
+    /// Resets carriage-control state at `OPEN`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            cr_emitted: false,
+            at_line_start: false,
+        }
+    }
+
+    /// Frames `payload` according to `advancing` and updates internal `CR`/column-0 state.
+    ///
+    /// # Arguments
+    ///
+    /// * `payload` - Encoded record payload bytes.
+    /// * `advancing` - Requested [`AdvancingSpec`].
+    #[must_use]
+    pub fn frame_record(&mut self, payload: &[u8], advancing: AdvancingSpec) -> Vec<u8> {
+        match advancing {
+            AdvancingSpec::NoneRaw => {
+                self.cr_emitted = false;
+                self.at_line_start = false;
+                payload.to_vec()
+            }
+            AdvancingSpec::DefaultSingleLine => {
+                let mut out = Vec::with_capacity(payload.len() + 1);
+                out.extend_from_slice(payload);
+                out.push(ASCII_LF);
+                self.cr_emitted = false;
+                self.at_line_start = true;
+                out
+            }
+            AdvancingSpec::Lines {
+                phase: AdvancingPhase::After,
+                count,
+            } => {
+                let mut out = Vec::with_capacity(payload.len() + count + 2);
+                if !self.cr_emitted && !self.at_line_start {
+                    out.push(ASCII_CR);
+                }
+                out.resize(out.len().saturating_add(count), ASCII_LF);
+                out.extend_from_slice(payload);
+                out.push(ASCII_CR);
+                self.cr_emitted = true;
+                self.at_line_start = false;
+                out
+            }
+            AdvancingSpec::Page {
+                phase: AdvancingPhase::After,
+            } => {
+                let mut out = Vec::with_capacity(payload.len() + 3);
+                if !self.cr_emitted && !self.at_line_start {
+                    out.push(ASCII_CR);
+                }
+                out.push(ASCII_FF);
+                out.extend_from_slice(payload);
+                out.push(ASCII_CR);
+                self.cr_emitted = true;
+                self.at_line_start = false;
+                out
+            }
+            AdvancingSpec::Lines {
+                phase: AdvancingPhase::Before,
+                count,
+            } => {
+                let mut out = Vec::with_capacity(payload.len() + count + 1);
+                out.extend_from_slice(payload);
+                out.push(ASCII_CR);
+                out.resize(out.len().saturating_add(count), ASCII_LF);
+                self.cr_emitted = false;
+                self.at_line_start = count > 0;
+                out
+            }
+            AdvancingSpec::Page {
+                phase: AdvancingPhase::Before,
+            } => {
+                let mut out = Vec::with_capacity(payload.len() + 2);
+                out.extend_from_slice(payload);
+                out.push(ASCII_CR);
+                out.push(ASCII_FF);
+                self.cr_emitted = false;
+                self.at_line_start = true;
+                out
+            }
+        }
+    }
+}
+
 /// Validated 1-based COBOL `RELATIVE KEY` slot number (`>= 1`).
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

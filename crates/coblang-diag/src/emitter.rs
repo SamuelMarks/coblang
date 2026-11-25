@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 
 use coblang_common::{DiagnosticSeverity, Result, SourceSpan};
 
+use crate::dialect_conf::RelaxedSyntaxMode;
 use crate::source_map::SourceMap;
 use crate::warning::{WarningGroup, WarningPolicy};
 
@@ -256,10 +257,50 @@ impl DiagnosticSink {
         self.warning_count
     }
 
+    /// Returns a reference to the active [`WarningPolicy`].
+    #[must_use]
+    pub const fn warning_policy(&self) -> &WarningPolicy {
+        &self.warning_policy
+    }
+
     /// Returns a slice of all recorded [`Diagnostic`]s.
     #[must_use]
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.items
+    }
+
+    /// Emits a syntax diagnostic as a hard [`DiagnosticCode::E0003Syntax`] error under
+    /// [`RelaxedSyntaxMode::Strict`], or as a [`WarningGroup::Others`] warning under
+    /// [`RelaxedSyntaxMode::Relaxed`].
+    ///
+    /// # Arguments
+    ///
+    /// * `mode` - Active strict vs relaxed syntax mode.
+    /// * `span` - Optional primary [`SourceSpan`].
+    /// * `message` - Diagnostic message text.
+    pub fn emit_syntax_with_relaxation(
+        &mut self,
+        mode: RelaxedSyntaxMode,
+        span: Option<SourceSpan>,
+        message: String,
+    ) {
+        match mode {
+            RelaxedSyntaxMode::Strict => {
+                self.emit(Diagnostic::error(
+                    DiagnosticCode::E0003Syntax,
+                    span,
+                    message,
+                ));
+            }
+            RelaxedSyntaxMode::Relaxed => {
+                self.emit(Diagnostic::warning(
+                    DiagnosticCode::W0006GeneralWarning,
+                    WarningGroup::Others,
+                    span,
+                    message,
+                ));
+            }
+        }
     }
 
     /// Downgrades any `Error` diagnostics recorded at or after `start_idx` into warnings governed by `group`.
@@ -369,4 +410,54 @@ fn render_single_line(
         let _ = write!(out, "coblang: {}: {message}{LF}", severity.as_str());
     }
     Ok(())
+}
+
+#[cfg(test)]
+/// Unit tests for [`DiagnosticSink`] relaxation and error-downgrade helpers.
+mod tests {
+    use super::*;
+
+    /// Exercises [`DiagnosticSink::emit_syntax_with_relaxation`] and [`DiagnosticSink::downgrade_errors_since`].
+    #[test]
+    fn relaxation_and_downgrade_branches() {
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 16);
+        assert_eq!(
+            sink.warning_policy().classify(WarningGroup::Others),
+            Some(DiagnosticSeverity::Warning)
+        );
+        sink.emit_syntax_with_relaxation(RelaxedSyntaxMode::Strict, None, String::from("strict"));
+        sink.emit_syntax_with_relaxation(RelaxedSyntaxMode::Relaxed, None, String::from("relaxed"));
+        assert_eq!(sink.error_count(), 1);
+        assert_eq!(sink.warning_count(), 1);
+
+        // Downgrade to active warning group, keeping non-error items intact.
+        sink.downgrade_errors_since(0, WarningGroup::Others);
+        assert_eq!(sink.error_count(), 0);
+        assert_eq!(sink.warning_count(), 2);
+
+        // Downgrade when group is promoted to error via -Werror=others.
+        let mut werr_pol = WarningPolicy::new();
+        assert!(werr_pol.apply_cli_flag("-Werror=others").is_ok());
+        let mut werr_sink = DiagnosticSink::new(werr_pol, 16);
+        werr_sink.emit(Diagnostic::error(
+            DiagnosticCode::E0003Syntax,
+            None,
+            String::from("err"),
+        ));
+        werr_sink.downgrade_errors_since(0, WarningGroup::Others);
+        assert_eq!(werr_sink.error_count(), 1);
+
+        // Downgrade when group is suppressed via -w drops the error completely.
+        let mut sup_pol = WarningPolicy::new();
+        assert!(sup_pol.apply_cli_flag("-w").is_ok());
+        let mut sup_sink = DiagnosticSink::new(sup_pol, 16);
+        sup_sink.emit(Diagnostic::error(
+            DiagnosticCode::E0003Syntax,
+            None,
+            String::from("dropped"),
+        ));
+        sup_sink.downgrade_errors_since(0, WarningGroup::Others);
+        assert_eq!(sup_sink.error_count(), 0);
+        assert_eq!(sup_sink.diagnostics().len(), 0);
+    }
 }

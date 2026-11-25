@@ -10,14 +10,19 @@ pub mod ident_env;
 pub mod report_screen;
 /// `PROCEDURE DIVISION`, `DECLARATIVES`, section/paragraph, and 47-verb statement parser.
 pub mod stmt;
+/// Auxiliary `PROCEDURE DIVISION` statement diagnostics (`EXAMINE`, conventions, `NEXT SENTENCE`, and control-flow checks).
+pub mod stmt_diag;
+/// `>>COBOL-WORDS` and Micro Focus `$SET` reserved-word alias/override table builder.
+pub mod word_directives;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use coblang_common::{CoblangError, Dialect, ResourceLimitKind, Result, SourceSpan, SymbolId};
 use coblang_diag::{
-    Diagnostic, DiagnosticCode, DiagnosticSink, DialectConfig, RelaxedSyntaxMode, SymbolInterner,
+    Diagnostic, DiagnosticCode, DiagnosticSink, DialectConfig, ExplicitSyntaxRelaxation,
+    RelaxedSyntaxMode, SymbolInterner, WarningGroup,
 };
-use coblang_pp::MarginZone;
+use coblang_pp::{MarginZone, NormalizedLine};
 
 use crate::ast::{
     ClassCompartment, ClassUnit, CompilationGroup, CompilationUnit, DataDivision,
@@ -68,6 +73,31 @@ pub(crate) enum BareAllIntrinsics {
     Enabled,
 }
 
+/// Sub-category of an ACUCOBOL `USAGE HANDLE [OF ...]` data item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum HandleSubkind {
+    /// Untyped generic `USAGE HANDLE`.
+    Generic,
+    /// `USAGE HANDLE OF THREAD`.
+    Thread,
+    /// `USAGE HANDLE OF WINDOW` / `SUBWINDOW` / `FONT`.
+    Window,
+    /// `USAGE HANDLE OF MENU`.
+    Menu,
+    /// `USAGE HANDLE OF <graphical-control>`.
+    Control,
+}
+
+/// Tracks whether an `OPTIONS. ENTRY-CONVENTION ...` clause was declared in the active unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum OptionsEntryConvState {
+    /// No `ENTRY-CONVENTION` declared in `OPTIONS.`.
+    #[default]
+    NoneSpecified,
+    /// `ENTRY-CONVENTION` was declared in `OPTIONS.`.
+    Specified,
+}
+
 /// Stateful token-stream cursor for resilient COBOL parsing.
 pub struct Parser<'a> {
     /// Lexed token slice ending with `TokenKind::Eof`.
@@ -94,6 +124,8 @@ pub struct Parser<'a> {
     pub(crate) paren_depth: u32,
     /// Non-zero when parsing direct argument expressions inside a `FUNCTION` / bare UDF call.
     pub(crate) in_fn_arg_list: u32,
+    /// Non-zero when parsing direct subscript items inside `data-name(...)`.
+    pub(crate) in_subscript_parens: u32,
     /// `SPECIAL-NAMES. CLASS` symbols declared in the active compilation unit.
     pub(crate) declared_classes: BTreeSet<SymbolId>,
     /// Symbols declared in `REPOSITORY. FUNCTION ...` for bare (no-`FUNCTION`) invocation.
@@ -102,8 +134,26 @@ pub struct Parser<'a> {
     pub(crate) bare_all_intrinsics: BareAllIntrinsics,
     /// Data item names declared in the active unit's `DATA DIVISION`.
     pub(crate) declared_data_names: BTreeSet<SymbolId>,
+    /// Level-88 condition-name and `SPECIAL-NAMES` switch-status symbols in the active unit.
+    pub(crate) condition_names: BTreeSet<SymbolId>,
+    /// Non-boolean `01`..`49`/`66`/`77`/`78`/`CONSTANT` symbols in the active unit.
+    pub(crate) non_cond_data_names: BTreeSet<SymbolId>,
+    /// `SPECIAL-NAMES. CALL-CONVENTION` mnemonic names declared in the active unit.
+    pub(crate) call_conventions: BTreeSet<SymbolId>,
+    /// Whether `OPTIONS. ENTRY-CONVENTION` was declared in the active unit.
+    pub(crate) options_entry_conv: OptionsEntryConvState,
     /// Integer `78`-level / `01 ... CONSTANT` values declared in the active unit (`OCCURS MAX-SUB`).
     pub(crate) level_78_ints: BTreeMap<SymbolId, u32>,
+    /// Declared elementary data item byte lengths for `CONSTANT AS BYTE-LENGTH OF` and `UNSTRING` temporaries.
+    pub(crate) data_item_sizes: BTreeMap<SymbolId, u32>,
+    /// Synthesized `WORKING-STORAGE` entries emitted for expression-source `UNSTRING` statements.
+    pub(crate) synth_ws_entries: Vec<crate::ast::data_div::DataEntry>,
+    /// Sorted `(byte_offset, 1-based line_no)` entries of the root source file.
+    pub(crate) root_line_map: &'a [(u32, u32)],
+    /// ACUCOBOL `USAGE HANDLE` item subkinds declared in the active unit.
+    pub(crate) handle_items: BTreeMap<SymbolId, HandleSubkind>,
+    /// Active `>>COBOL-WORDS`, `$SET`, and `-freserved=` word override table.
+    pub(crate) word_directives: word_directives::WordDirectiveTable,
 }
 
 /// Parses a `TokenKind::Eof`-terminated [`Token`] slice into a [`CompilationGroup`] under default [`ParserLimits`].
@@ -159,6 +209,77 @@ pub fn parse_tokens_with_limits(
     interner: &mut SymbolInterner,
     sink: &mut DiagnosticSink,
 ) -> Result<CompilationGroup> {
+    parse_tokens_with_line_map(tokens, eof_span, &[], dialect, limits, interner, sink)
+}
+
+/// Parses a `TokenKind::Eof`-terminated [`Token`] slice with a root `(byte_offset, line_no)` map.
+///
+/// # Arguments
+///
+/// * `tokens` - Lexed token stream ending in `TokenKind::Eof`.
+/// * `eof_span` - Span covering EOF when `tokens` has no body tokens.
+/// * `root_line_map` - Sorted `(byte_offset, line_no)` entries of the root file.
+/// * `dialect` - Active [`DialectConfig`].
+/// * `limits` - Explicit [`ParserLimits`] step and recursion ceilings.
+/// * `interner` - Mutable [`SymbolInterner`].
+/// * `sink` - Mutable [`DiagnosticSink`] receiving syntax diagnostics.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::ResourceLimitExceeded`] if `limits` are exceeded, or propagates
+/// symbol interning capacity errors.
+pub(crate) fn parse_tokens_with_line_map(
+    tokens: &[Token],
+    eof_span: SourceSpan,
+    root_line_map: &[(u32, u32)],
+    dialect: &DialectConfig,
+    limits: ParserLimits,
+    interner: &mut SymbolInterner,
+    sink: &mut DiagnosticSink,
+) -> Result<CompilationGroup> {
+    parse_tokens_with_directives(
+        tokens,
+        eof_span,
+        root_line_map,
+        &[],
+        dialect,
+        limits,
+        interner,
+        sink,
+    )
+}
+
+/// Parses a `TokenKind::Eof`-terminated [`Token`] slice with root line map and normalized source lines.
+///
+/// # Arguments
+///
+/// * `tokens` - Lexed token stream ending in `TokenKind::Eof`.
+/// * `eof_span` - Span covering EOF when `tokens` has no body tokens.
+/// * `root_line_map` - Sorted `(byte_offset, line_no)` entries of the root file.
+/// * `root_lines` - Normalized root source lines for `>>COBOL-WORDS` and `$SET` scanning.
+/// * `dialect` - Active [`DialectConfig`].
+/// * `limits` - Explicit [`ParserLimits`] step and recursion ceilings.
+/// * `interner` - Mutable [`SymbolInterner`].
+/// * `sink` - Mutable [`DiagnosticSink`] receiving syntax diagnostics.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::ResourceLimitExceeded`] if `limits` are exceeded, or propagates
+/// symbol interning capacity errors.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn parse_tokens_with_directives(
+    tokens: &[Token],
+    eof_span: SourceSpan,
+    root_line_map: &[(u32, u32)],
+    root_lines: &[NormalizedLine],
+    dialect: &DialectConfig,
+    limits: ParserLimits,
+    interner: &mut SymbolInterner,
+    sink: &mut DiagnosticSink,
+) -> Result<CompilationGroup> {
+    let word_directives = word_directives::WordDirectiveTable::from_dialect_and_lines(
+        dialect, root_lines, interner, sink,
+    )?;
     let mut parser = Parser {
         tokens,
         pos: 0,
@@ -172,16 +293,42 @@ pub fn parse_tokens_with_limits(
         max_depth: limits.max_depth,
         paren_depth: 0,
         in_fn_arg_list: 0,
+        in_subscript_parens: 0,
         declared_classes: BTreeSet::new(),
         bare_functions: BTreeSet::new(),
         bare_all_intrinsics: BareAllIntrinsics::Disabled,
         declared_data_names: BTreeSet::new(),
+        condition_names: BTreeSet::new(),
+        non_cond_data_names: BTreeSet::new(),
+        call_conventions: BTreeSet::new(),
+        options_entry_conv: OptionsEntryConvState::NoneSpecified,
         level_78_ints: BTreeMap::new(),
+        data_item_sizes: BTreeMap::new(),
+        synth_ws_entries: Vec::new(),
+        root_line_map,
+        handle_items: BTreeMap::new(),
+        word_directives,
     };
     parser.parse_compilation_group()
 }
 
 impl Parser<'_> {
+    /// Resolves the 1-based physical line number of `span` in the root file, defaulting to `1`.
+    ///
+    /// # Arguments
+    ///
+    /// * `span` - Source span to resolve.
+    #[must_use]
+    pub(crate) fn line_no_for_span(&self, span: SourceSpan) -> u32 {
+        let target = span.start.as_u32();
+        let idx = self
+            .root_line_map
+            .partition_point(|&(off, _)| off <= target);
+        idx.checked_sub(1)
+            .and_then(|i| self.root_line_map.get(i))
+            .map_or(1, |&(_, ln)| ln)
+    }
+
     /// Increments the parser step counter and enforces `self.max_steps`.
     pub(crate) fn tick(&mut self) -> Result<()> {
         self.steps = self.steps.saturating_add(1);
@@ -229,8 +376,10 @@ impl Parser<'_> {
     /// Parses all top-level compilation units (`PROGRAM`, `FUNCTION`, `CLASS`, `INTERFACE`) in the file.
     pub(crate) fn parse_compilation_group(&mut self) -> Result<CompilationGroup> {
         let start_span = self.current_span();
+        let had_non_eof = !self.at_eof();
         let mut units = Vec::new();
         self.skip_noise();
+        self.skip_top_level_directive_cards();
 
         while !self.at_eof() {
             self.tick()?;
@@ -238,8 +387,47 @@ impl Parser<'_> {
             let unit = self.parse_single_top_unit()?;
             units.push(unit);
             self.skip_noise();
+            self.skip_top_level_directive_cards();
             if self.pos == before {
                 self.advance();
+            }
+        }
+
+        if units.is_empty() {
+            let pre_emitted_prog_id = !had_non_eof
+                && self
+                    .sink
+                    .diagnostics()
+                    .iter()
+                    .any(|d| d.message == "PROGRAM-ID header missing");
+            if self.is_explicitly_relaxed() {
+                if pre_emitted_prog_id {
+                    self.sink.downgrade_errors_since(0, WarningGroup::Others);
+                } else {
+                    self.emit_missing_header(start_span, "PROGRAM-ID");
+                }
+                let anon = self.interner.intern("__ANONYMOUS_PROGRAM")?;
+                units.push(CompilationUnit::Program(ProgramUnit {
+                    identification: IdentificationDivision {
+                        program_id: ProgramIdClause {
+                            name: anon,
+                            external_alias: None,
+                            attributes: ProgramAttributes::default(),
+                            span: start_span,
+                        },
+                        options: OptionsParagraph::default(),
+                        span: start_span,
+                    },
+                    environment: EnvironmentDivision::default(),
+                    data: DataDivision::default(),
+                    procedure: ProcedureDivision::default(),
+                    nested_programs: Vec::new(),
+                    span: start_span,
+                }));
+            } else if !pre_emitted_prog_id
+                && (had_non_eof || self.dialect.base_dialect == Dialect::Gnu)
+            {
+                self.emit_missing_header(start_span, "PROGRAM-ID");
             }
         }
 
@@ -258,7 +446,14 @@ impl Parser<'_> {
         self.bare_functions.clear();
         self.bare_all_intrinsics = BareAllIntrinsics::Disabled;
         self.declared_data_names.clear();
+        self.condition_names.clear();
+        self.non_cond_data_names.clear();
+        self.call_conventions.clear();
+        self.options_entry_conv = OptionsEntryConvState::NoneSpecified;
         self.level_78_ints.clear();
+        self.data_item_sizes.clear();
+        self.synth_ws_entries.clear();
+        self.handle_items.clear();
         let start_span = self.current_span();
         let had_ident_header = self.consume_ident_division_header();
 
@@ -290,7 +485,31 @@ impl Parser<'_> {
         start_span: SourceSpan,
         had_ident_header: bool,
     ) -> Result<ProgramUnit> {
-        if !had_ident_header
+        if had_ident_header
+            && (self.at_word("IDENTIFICATION") || self.at_word("ID"))
+            && self.peek_word_at(1, "DIVISION")
+        {
+            self.emit_syntax_error(
+                self.current_span(),
+                "syntax error, unexpected IDENTIFICATION, expecting CLASS-ID or FUNCTION-ID or INTERFACE-ID or PROGRAM-ID",
+            );
+            while (self.at_word("IDENTIFICATION") || self.at_word("ID"))
+                && self.peek_word_at(1, "DIVISION")
+            {
+                let _ = self.consume_ident_division_header();
+            }
+        } else if !had_ident_header
+            && !self.is_explicitly_relaxed()
+            && matches!(
+                self.dialect.base_dialect,
+                Dialect::Cobol2002 | Dialect::Cobol2014
+            )
+        {
+            self.emit_syntax_error(
+                self.current_span(),
+                "IDENTIFICATION DIVISION header missing",
+            );
+        } else if !had_ident_header
             && self.dialect.relaxed_syntax == RelaxedSyntaxMode::Strict
             && matches!(
                 self.dialect.base_dialect,
@@ -307,34 +526,7 @@ impl Parser<'_> {
         let program_id = if self.at_word("PROGRAM-ID") {
             self.parse_program_id_clause()?
         } else {
-            if self.dialect.relaxed_syntax == RelaxedSyntaxMode::Strict {
-                self.emit_syntax_error(self.current_span(), "missing `PROGRAM-ID.` paragraph");
-                if had_ident_header {
-                    while !self.at_eof()
-                        && !matches!(
-                            self.current_word(),
-                            Some(
-                                "OPTIONS"
-                                    | "ENVIRONMENT"
-                                    | "DATA"
-                                    | "PROCEDURE"
-                                    | "IDENTIFICATION"
-                                    | "ID"
-                                    | "END"
-                            )
-                        )
-                    {
-                        self.advance();
-                    }
-                }
-            }
-            let anon = self.interner.intern("__ANONYMOUS_PROGRAM")?;
-            ProgramIdClause {
-                name: anon,
-                external_alias: None,
-                attributes: ProgramAttributes::default(),
-                span: start_span,
-            }
+            self.recover_missing_program_id(start_span, had_ident_header)?
         };
 
         let options = self.parse_optional_options_paragraph();
@@ -346,32 +538,19 @@ impl Parser<'_> {
         };
 
         let environment = self.parse_optional_environment_division()?;
-        let data = self.parse_optional_data_division()?;
+        let mut data = self.parse_optional_data_division()?;
         let procedure = self.parse_optional_procedure_division()?;
-
-        let mut nested_programs = Vec::new();
-        while !self.at_eof() && self.starts_nested_program() {
-            self.enter_depth()?;
-            self.declared_classes.clear();
-            self.bare_functions.clear();
-            self.bare_all_intrinsics = BareAllIntrinsics::Disabled;
-            self.declared_data_names.clear();
-            let nested_start = self.current_span();
-            let nested_hdr = self.consume_ident_division_header();
-            if self.at_word("FUNCTION-ID") {
-                self.emit_syntax_error(
-                    self.current_span(),
-                    "functions may not be defined within a program/function",
-                );
-                let nested_fn = self.parse_function_unit(nested_start);
-                self.exit_depth();
-                let _ = nested_fn?;
-                continue;
+        if !self.synth_ws_entries.is_empty() {
+            if data.span.is_none() {
+                data.span = Some(start_span);
             }
-            let nested_res = self.parse_program_unit(nested_start, nested_hdr);
-            self.exit_depth();
-            nested_programs.push(nested_res?);
+            data.working_storage.append(&mut self.synth_ws_entries);
         }
+
+        if procedure.span.is_none() && !self.at_eof() && self.starts_nested_program() {
+            self.emit_missing_header(self.current_span(), "PROCEDURE DIVISION");
+        }
+        let nested_programs = self.parse_nested_program_units()?;
 
         let mut end_span = procedure
             .span
@@ -390,6 +569,109 @@ impl Parser<'_> {
             procedure,
             nested_programs,
             span: start_span.merge(end_span),
+        })
+    }
+
+    /// Parses zero or more nested `PROGRAM-ID` subprograms while isolating outer unit symbol sets.
+    fn parse_nested_program_units(&mut self) -> Result<Vec<ProgramUnit>> {
+        let mut nested_programs = Vec::new();
+        while !self.at_eof() && self.starts_nested_program() {
+            self.enter_depth()?;
+            let saved_classes = self.declared_classes.clone();
+            let saved_bare_fns = self.bare_functions.clone();
+            let saved_bare_all = self.bare_all_intrinsics;
+            let saved_data_names = std::mem::take(&mut self.declared_data_names);
+            let saved_cond_names = std::mem::take(&mut self.condition_names);
+            let saved_non_cond = std::mem::take(&mut self.non_cond_data_names);
+            let saved_call_convs = self.call_conventions.clone();
+            let saved_entry_conv = std::mem::replace(
+                &mut self.options_entry_conv,
+                OptionsEntryConvState::NoneSpecified,
+            );
+            let saved_78_ints = self.level_78_ints.clone();
+            let saved_sizes = self.data_item_sizes.clone();
+            let saved_synth = std::mem::take(&mut self.synth_ws_entries);
+            let nested_start = self.current_span();
+            let nested_hdr = self.consume_ident_division_header();
+            let nested_res = if self.at_word("FUNCTION-ID") {
+                self.emit_syntax_error(
+                    self.current_span(),
+                    "functions may not be defined within a program/function",
+                );
+                let res = self.parse_function_unit(nested_start);
+                res.map(|_| None)
+            } else {
+                self.parse_program_unit(nested_start, nested_hdr).map(Some)
+            };
+            self.declared_classes = saved_classes;
+            self.bare_functions = saved_bare_fns;
+            self.bare_all_intrinsics = saved_bare_all;
+            self.declared_data_names = saved_data_names;
+            self.condition_names = saved_cond_names;
+            self.non_cond_data_names = saved_non_cond;
+            self.call_conventions = saved_call_convs;
+            self.options_entry_conv = saved_entry_conv;
+            self.level_78_ints = saved_78_ints;
+            self.data_item_sizes = saved_sizes;
+            self.synth_ws_entries = saved_synth;
+            self.exit_depth();
+            if let Some(unit) = nested_res? {
+                nested_programs.push(unit);
+            }
+        }
+        Ok(nested_programs)
+    }
+
+    /// Synthesizes an anonymous [`ProgramIdClause`] and emits strict-mode diagnostics when `PROGRAM-ID.` is omitted.
+    ///
+    /// # Arguments
+    ///
+    /// * `start_span` - Opening span of the unit.
+    /// * `had_ident_header` - Whether an explicit `IDENTIFICATION DIVISION.` header preceded this position.
+    fn recover_missing_program_id(
+        &mut self,
+        start_span: SourceSpan,
+        had_ident_header: bool,
+    ) -> Result<ProgramIdClause> {
+        if !had_ident_header && self.current_word() == Some("BEGIN") {
+            let b_sp = self.current_span();
+            self.emit_syntax_error(b_sp, "`PROGRAM-ID.` header missing");
+            self.emit_syntax_error(b_sp, "`PROCEDURE DIVISION.` header missing");
+            self.emit_syntax_error(b_sp, "syntax error, unexpected `BEGIN`");
+            while !self.at_eof() && self.peek().kind != TokenKind::Period {
+                self.advance();
+            }
+            let _ = self.consume_period();
+            if self.at_word("PROCEDURE") && self.peek_word_at(1, "DIVISION") {
+                self.emit_syntax_error(self.current_span(), "syntax error, unexpected `PROCEDURE`");
+            }
+        } else {
+            self.emit_missing_header(self.current_span(), "PROGRAM-ID");
+            if had_ident_header {
+                while !self.at_eof()
+                    && !matches!(
+                        self.current_word(),
+                        Some(
+                            "OPTIONS"
+                                | "ENVIRONMENT"
+                                | "DATA"
+                                | "PROCEDURE"
+                                | "IDENTIFICATION"
+                                | "ID"
+                                | "END"
+                        )
+                    )
+                {
+                    self.advance();
+                }
+            }
+        }
+        let anon = self.interner.intern("__ANONYMOUS_PROGRAM")?;
+        Ok(ProgramIdClause {
+            name: anon,
+            external_alias: None,
+            attributes: ProgramAttributes::default(),
+            span: start_span,
         })
     }
 
@@ -419,7 +701,7 @@ impl Parser<'_> {
                 &format!("FUNCTION '{fname}' has no PROCEDURE DIVISION"),
             );
         }
-        while !self.at_eof() && (self.starts_nested_program() || self.at_word("FUNCTION-ID")) {
+        while !self.at_eof() && self.starts_nested_program() {
             self.enter_depth()?;
             let nested_start = self.current_span();
             let nested_hdr = self.consume_ident_division_header();
@@ -615,10 +897,11 @@ impl Parser<'_> {
         })
     }
 
-    /// Checks whether the current cursor starts a nested `IDENTIFICATION DIVISION` / `PROGRAM-ID`.
+    /// Checks whether the current cursor starts a nested `IDENTIFICATION DIVISION`, `PROGRAM-ID`, or `FUNCTION-ID`.
     #[must_use]
     pub(crate) fn starts_nested_program(&self) -> bool {
         self.at_word("PROGRAM-ID")
+            || self.at_word("FUNCTION-ID")
             || ((self.at_word("IDENTIFICATION") || self.at_word("ID"))
                 && self.peek_word_at(1, "DIVISION"))
     }
@@ -791,7 +1074,7 @@ impl Parser<'_> {
             .is_some_and(|tok| matches!(tok.kind, TokenKind::Comma | TokenKind::Semicolon))
     }
 
-    /// Skips separator commas, semicolons, and stray empty periods.
+    /// Skips separator commas, semicolons, stray empty periods, and listing control directives.
     pub(crate) fn skip_noise(&mut self) {
         while let Some(tok) = self.tokens.get(self.pos) {
             if matches!(
@@ -799,9 +1082,92 @@ impl Parser<'_> {
                 TokenKind::Comma | TokenKind::Semicolon | TokenKind::Period
             ) {
                 self.pos += 1;
-            } else {
+            } else if !self.try_skip_listing_directive() {
                 break;
             }
+        }
+    }
+
+    /// Consumes a single `EJECT`, `SKIP1`, `SKIP2`, `SKIP3`, or `TITLE [<string>]` listing directive if not shadowed by a declared data item.
+    pub(crate) fn try_skip_listing_directive(&mut self) -> bool {
+        let TokenKind::Word { sym, .. } = self.peek().kind else {
+            return false;
+        };
+        if self.declared_data_names.contains(&sym) {
+            return false;
+        }
+        match self.sym_str(sym) {
+            "EJECT" | "SKIP1" | "SKIP2" | "SKIP3" => {
+                self.pos += 1;
+                true
+            }
+            "TITLE" => {
+                self.pos += 1;
+                if self
+                    .tokens
+                    .get(self.pos)
+                    .is_some_and(|t| matches!(t.kind, TokenKind::StringLit { .. }))
+                {
+                    self.pos += 1;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Consumes leading `PROCESS`, `CBL`, and `@OPTIONS` compiler cards before `IDENTIFICATION DIVISION`.
+    pub(crate) fn skip_top_level_directive_cards(&mut self) {
+        while let TokenKind::Word { sym, .. } = self.peek().kind {
+            let kw = self.kw_str(sym);
+            if !matches!(kw, "PROCESS" | "CBL" | "@OPTIONS") {
+                break;
+            }
+            let card_span = self.peek().span;
+            let card_line = if self.root_line_map.is_empty() {
+                None
+            } else {
+                Some(self.line_no_for_span(card_span))
+            };
+            let orig_kw = String::from(self.interner.resolve_original(sym).unwrap_or(kw));
+            self.advance();
+            let mut arg_count = 0_usize;
+            while !self.at_eof() {
+                let next_span = self.current_span();
+                if let Some(ln) = card_line {
+                    if self.line_no_for_span(next_span) != ln {
+                        break;
+                    }
+                } else if matches!(
+                    self.current_word(),
+                    Some(
+                        "IDENTIFICATION"
+                            | "ID"
+                            | "PROGRAM-ID"
+                            | "FUNCTION-ID"
+                            | "CLASS-ID"
+                            | "INTERFACE-ID"
+                            | "ENVIRONMENT"
+                            | "DATA"
+                            | "PROCEDURE"
+                    )
+                ) || self.peek().kind == TokenKind::Period
+                {
+                    let _ = self.consume_period();
+                    break;
+                }
+                self.pos += 1;
+                arg_count += 1;
+            }
+            if arg_count > 0 && self.dialect.base_dialect != Dialect::Ibm {
+                self.sink.emit(Diagnostic::warning(
+                    DiagnosticCode::W0006GeneralWarning,
+                    WarningGroup::IbmCdf,
+                    Some(card_span),
+                    format!("ignoring unknown directive: '{orig_kw}'"),
+                ));
+            }
+            self.skip_noise();
         }
     }
 
@@ -813,6 +1179,71 @@ impl Parser<'_> {
     #[must_use]
     pub(crate) fn sym_str(&self, sym: SymbolId) -> &str {
         self.interner.resolve_canonical(sym).unwrap_or("")
+    }
+
+    /// Resolves `sym` through active `>>COBOL-WORDS` / `$SET` / `-freserved=` aliases and `REMOVE` rules.
+    ///
+    /// # Arguments
+    ///
+    /// * `sym` - Interned symbol ID.
+    #[must_use]
+    pub(crate) fn kw_str(&self, sym: SymbolId) -> &str {
+        if let Some(&target) = self.word_directives.word_aliases.get(&sym) {
+            return self.sym_str(target);
+        }
+        if self.word_directives.unreserved_syms.contains(&sym) {
+            return "";
+        }
+        self.sym_str(sym)
+    }
+
+    /// Returns `true` when `-frelax-syntax-checks` (or vendor-relaxed default) is active.
+    #[must_use]
+    pub(crate) const fn is_explicitly_relaxed(&self) -> bool {
+        matches!(
+            self.dialect.explicit_relax_syntax,
+            ExplicitSyntaxRelaxation::ExplicitlyRelaxed
+        )
+    }
+
+    /// Emits `<header> header missing` (or `<header> header missing - assumed` under `-frelax-syntax-checks`).
+    ///
+    /// # Arguments
+    ///
+    /// * `span` - Source span where the omitted header was expected.
+    /// * `header` - Canonical header name (e.g. `"PROGRAM-ID"`).
+    pub(crate) fn emit_missing_header(&mut self, span: SourceSpan, header: &str) {
+        if self.is_explicitly_relaxed() {
+            self.sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::Others,
+                Some(span),
+                format!("{header} header missing - assumed"),
+            ));
+        } else {
+            self.emit_syntax_error(span, &format!("{header} header missing"));
+        }
+    }
+
+    /// Emits `optional period used` under [`WarningGroup::MissingPeriod`].
+    ///
+    /// # Arguments
+    ///
+    /// * `span` - Source span of the token immediately following the omitted period.
+    pub(crate) fn emit_optional_period_warning(&mut self, span: SourceSpan) {
+        self.sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            WarningGroup::MissingPeriod,
+            Some(span),
+            String::from("optional period used"),
+        ));
+    }
+
+    /// Consumes `.` after a division header or emits [`Self::emit_optional_period_warning`] at the next token.
+    pub(crate) fn consume_header_period(&mut self) {
+        if !self.consume_period() {
+            self.emit_optional_period_warning(self.current_span());
+        }
     }
 
     /// Checks whether the current token is a `TokenKind::Word` matching `kw` (uppercase).
@@ -837,7 +1268,7 @@ impl Parser<'_> {
             return false;
         };
         match tok.kind {
-            TokenKind::Word { sym, .. } => self.sym_str(sym) == kw,
+            TokenKind::Word { sym, .. } => self.kw_str(sym) == kw,
             _ => false,
         }
     }

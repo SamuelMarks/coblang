@@ -273,6 +273,9 @@ fn slice_before_delimiter<'a>(bytes: &'a [u8], delim: StringDelimiter<'_>) -> &'
 /// * `needle` - Non-empty pattern slice.
 #[must_use]
 pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
     haystack.windows(needle.len()).position(|win| win == needle)
 }
 

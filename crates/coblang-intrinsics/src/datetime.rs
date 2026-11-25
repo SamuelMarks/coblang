@@ -251,6 +251,55 @@ pub fn dt_seconds_past_midnight(clock: ClockSnapshot) -> Result<FixedDecimal> {
     .unwrap_or(FixedDecimal::ZERO))
 }
 
+/// Evaluates `FUNCTION SECONDS-PAST-MIDNIGHT` honoring an optional `COB_CURRENT_DATE` / `GCOBOL_CURRENT_DATE` override.
+///
+/// # Arguments
+///
+/// * `clock` - Base [`ClockSnapshot`].
+/// * `cob_current_date` - Optional current-date environment override string.
+///
+/// # Errors
+///
+/// Returns `EC-ARGUMENT-FUNCTION` if `cob_current_date` or the resulting clock snapshot is invalid.
+pub fn dt_seconds_past_midnight_env(
+    clock: ClockSnapshot,
+    cob_current_date: Option<&str>,
+) -> Result<FixedDecimal> {
+    let effective = apply_cob_current_date(clock, cob_current_date)?;
+    dt_seconds_past_midnight(effective)
+}
+
+/// Evaluates `FUNCTION COMBINED-DATETIME` with `gcobol` `(YYYYMMDD, hhmmss)` calendar extension support.
+///
+/// # Arguments
+///
+/// * `lilian` - Lilian date integer in `1..=3,067,671` (or 8-digit `YYYYMMDD` in `gcobol` mode).
+/// * `seconds` - Seconds past midnight (`0 <= seconds < 86,400`, or 6-digit `hhmmss` in `gcobol` mode).
+///
+/// # Errors
+///
+/// Returns `EC-ARGUMENT-FUNCTION` if neither standard `(lilian, seconds)` nor `(YYYYMMDD, hhmmss)` is valid.
+pub fn dt_combined_datetime_gcobol(lilian: i64, seconds: &FixedDecimal) -> Result<FixedDecimal> {
+    if (MIN_LILIAN_DAY..=MAX_LILIAN_DAY).contains(&lilian) {
+        return dt_combined_datetime(lilian, seconds);
+    }
+    if dt_test_date_yyyymmdd(lilian) == 0 && seconds.scale() == 0 {
+        let hms = i64::try_from(seconds.mantissa().to_i128_saturating()).unwrap_or(-1);
+        let hh = hms / 10_000;
+        let mm = (hms / 100) % 100;
+        let ss = hms % 100;
+        if hms >= 0 && hh <= 23 && mm <= 59 && ss <= 59 {
+            let frac = FixedDecimal::try_new(seconds.mantissa(), 6).unwrap_or(FixedDecimal::ZERO);
+            let base = FixedDecimal::from_i64(lilian);
+            let (combined, _) = base
+                .checked_add(&frac)
+                .unwrap_or((FixedDecimal::ZERO, SizeErrorStatus::Exact));
+            return Ok(combined);
+        }
+    }
+    dt_combined_datetime(lilian, seconds)
+}
+
 /// Evaluates `FUNCTION INTEGER-OF-DATE(yyyymmdd)` (`16010101 -> 1` .. `99991231 -> 3,067,671`).
 ///
 /// # Arguments
@@ -567,6 +616,54 @@ pub fn dt_formatted_time(
     Ok(render_iso_time(tp, &adj_secs, eff_off))
 }
 
+/// Evaluates `FUNCTION FORMATTED-TIME` under `gcobol`/`cobol2023` whole-second `time_t` UTC `Z` shift rules.
+///
+/// # Arguments
+///
+/// * `format_str` - ISO 2023 time format pattern.
+/// * `seconds` - Seconds past midnight (`0 <= seconds < 86,400`).
+/// * `offset_minutes` - Optional explicit UTC offset in minutes (`-1439..=+1439`).
+/// * `system_offset_minutes` - Optional UTC conversion offset when `format_str` ends with `Z`.
+///
+/// # Errors
+///
+/// Returns `EC-ARGUMENT-FUNCTION` if `format_str` is not a time-only format, `seconds` is invalid,
+/// or required offset arguments are missing/out of range.
+pub fn dt_formatted_time_iso2023(
+    format_str: &str,
+    seconds: &FixedDecimal,
+    offset_minutes: Option<i32>,
+    system_offset_minutes: Option<i32>,
+) -> Result<String> {
+    let spec = parse_iso_format("FORMATTED-TIME", format_str)?;
+    let IsoFormatSpec::Time(tp) = spec else {
+        return Err(ec_argument_function(
+            "FORMATTED-TIME",
+            format_str,
+            "format must be an ISO time pattern without date components",
+        ));
+    };
+    validate_seconds_range("FORMATTED-TIME", seconds)?;
+    let eff_input = if tp.tz == IsoTzPattern::UtcZ
+        && system_offset_minutes.or(offset_minutes).unwrap_or(0) != 0
+    {
+        seconds
+            .rescale(0, RoundingMode::Truncation)
+            .map_or(*seconds, |(s, _)| s)
+    } else {
+        *seconds
+    };
+    let (_, adj_secs, eff_off) = adjust_for_timezone(
+        "FORMATTED-TIME",
+        tp.tz,
+        2,
+        &eff_input,
+        offset_minutes,
+        system_offset_minutes,
+    )?;
+    Ok(render_iso_time(tp, &adj_secs, eff_off))
+}
+
 /// Evaluates `FUNCTION FORMATTED-DATETIME(format_str, lilian, seconds [, offset_minutes [, system_offset_minutes]])`.
 ///
 /// # Arguments
@@ -602,6 +699,59 @@ pub fn dt_formatted_datetime(
         tp.tz,
         lilian,
         seconds,
+        offset_minutes,
+        system_offset_minutes,
+    )?;
+    let mut out = render_iso_date(dp, adj_lilian);
+    out.push('T');
+    out.push_str(&render_iso_time(tp, &adj_secs, eff_off));
+    Ok(out)
+}
+
+/// Evaluates `FUNCTION FORMATTED-DATETIME` under `gcobol`/`cobol2023` whole-second `time_t` UTC `Z` shift rules.
+///
+/// # Arguments
+///
+/// * `format_str` - ISO 2023 combined `<date>T<time>` format pattern.
+/// * `lilian` - Lilian date integer in `1..=3,067,671`.
+/// * `seconds` - Seconds past midnight (`0 <= seconds < 86,400`).
+/// * `offset_minutes` - Optional UTC offset in minutes (`-1439..=+1439`).
+/// * `system_offset_minutes` - Optional system offset when converting to `Z`.
+///
+/// # Errors
+///
+/// Returns `EC-ARGUMENT-FUNCTION` on invalid format, date/time bounds, or rolled UTC date overflow.
+pub fn dt_formatted_datetime_iso2023(
+    format_str: &str,
+    lilian: i64,
+    seconds: &FixedDecimal,
+    offset_minutes: Option<i32>,
+    system_offset_minutes: Option<i32>,
+) -> Result<String> {
+    let spec = parse_iso_format("FORMATTED-DATETIME", format_str)?;
+    let IsoFormatSpec::DateTime(dp, tp) = spec else {
+        return Err(ec_argument_function(
+            "FORMATTED-DATETIME",
+            format_str,
+            "format must be a combined ISO <date>T<time> pattern",
+        ));
+    };
+    let _ = validate_lilian("FORMATTED-DATETIME", lilian)?;
+    validate_seconds_range("FORMATTED-DATETIME", seconds)?;
+    let eff_input = if tp.tz == IsoTzPattern::UtcZ
+        && system_offset_minutes.or(offset_minutes).unwrap_or(0) != 0
+    {
+        seconds
+            .rescale(0, RoundingMode::Truncation)
+            .map_or(*seconds, |(s, _)| s)
+    } else {
+        *seconds
+    };
+    let (adj_lilian, adj_secs, eff_off) = adjust_for_timezone(
+        "FORMATTED-DATETIME",
+        tp.tz,
+        lilian,
+        &eff_input,
         offset_minutes,
         system_offset_minutes,
     )?;
@@ -1208,7 +1358,7 @@ fn apply_cob_current_date(
     let Some(raw) = override_str else {
         return Ok(base);
     };
-    let trimmed = raw.trim();
+    let trimmed = raw.split('\0').next().unwrap_or("").trim();
     let mut digits = Vec::with_capacity(20);
     let mut tz_sign: Option<u8> = None;
     let mut tz_digits = Vec::with_capacity(4);

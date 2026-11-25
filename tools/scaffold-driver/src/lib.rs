@@ -1,6 +1,7 @@
 //! MLIR/LLVM 20 compiler CLI driver and compatibility shims (`coblang`, `cobc`, `cobcrun`, `gcobol`).
 
 #![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
 
 use std::io::Write;
 use std::path::Path;
@@ -11,11 +12,17 @@ use coblang_common::{
 };
 pub use coblang_common::{CobolExitCode, DriverFlavor};
 
+/// CLI informational queries, Makefile dependency generation, C header validation, and caret formatting.
+pub mod cli_features;
 /// Real MLIR/LLVM 20 compiler pipeline runner (`-E`, `-fsyntax-only`, `-S`, `-c`, `-m`, `-x`, `-g`, `-O0`..`-Os`).
 pub mod pipeline;
+/// `cobcrun` runtime `.cfg` and `cobc` `.conf` configuration validation and `--runtime-conf` reporter.
+pub mod runtime_conf;
+
 pub use coblang_dynload::open_raw_pty_pair;
 pub use pipeline::{
     execute_cobcrun_driver, execute_compiler_driver, execute_compiler_driver_typed,
+    execute_compiler_driver_with_stdin,
 };
 
 /// Canonical strongly-typed compiler CLI invocation alias (`DriverInvocation`).
@@ -33,59 +40,162 @@ pub const EXIT_INPUT_ERROR: u8 = 1;
 /// Line-feed character (`0x0A`) used when formatting diagnostics.
 const LF: char = '\u{000a}';
 
-/// Informational CLI query short-circuiting compilation (`--version` or `--help`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Informational CLI query short-circuiting compilation (`--version`, `--help`, `--info`, `--list-*`, `--gentable=`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriverQuery {
-    /// Print scaffold version banner and exit `0`.
+    /// Print compiler version banner and exit `0` (`--version`, `-V`).
     Version,
-    /// Print CLI usage summary and exit `0`.
+    /// Print bare numeric compiler version (`--dumpversion`).
+    DumpVersion,
+    /// Print CLI usage summary and exit `0` (`--help`, `-h`).
     Help,
+    /// Print detailed build and capability configuration (`--info`, `-i`).
+    Info,
+    /// Print active dialect reserved words (`--list-reserved`).
+    ListReserved,
+    /// Print special registers (`--list-registers`).
+    ListRegisters,
+    /// Print intrinsic functions (`--list-intrinsics`).
+    ListIntrinsics,
+    /// Print `SPECIAL-NAMES` device/switch mnemonics (`--list-mnemonics`).
+    ListMnemonics,
+    /// Print built-in `C$*` / `CBL_*` system routines (`--list-system`).
+    ListSystem,
+    /// Print `EC-*` standard exception names (`--list-exceptions`).
+    ListExceptions,
+    /// Generate a `.ttbl` EBCDIC/ASCII translation table (`--gentable=<spec>` / `--generate-ebcdic-table=<spec>`).
+    GenerateEbcdicTable(String),
+}
+
+/// Primary mode for Makefile dependency rule generation (`-M` vs `-MD`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DependencyEmissionMode {
+    /// Preprocess-only dependency output (`-M`, `-MM`): suppresses object/binary generation.
+    PreprocessOnlyM,
+    /// Side-effect dependency output (`-MD`, `-MMD`): compiles normally while writing `.d` rules.
+    SideEffectMd,
+}
+
+/// Target rule entry specified via `-MT` (verbatim) or `-MQ` (Make-quoted).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DependencyTarget {
+    /// Verbatim target string (`-MT <target>`).
+    Literal(String),
+    /// Make-escaped target string (`-MQ <target>`, quoting `$`, `#`, and spaces).
+    Quoted(String),
+}
+
+/// Strongly-typed Makefile dependency output configuration (`-M`, `-MD`, `-MF`, `-MT`, `-MQ`, `-MP`, `-MG`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyOutputSpec {
+    /// Whether dependency generation replaces compilation (`-M`) or accompanies it (`-MD`).
+    pub mode: DependencyEmissionMode,
+    /// Explicit output file path from `-MF <file>`.
+    pub output_file: Option<String>,
+    /// Custom Make target names from `-MT` / `-MQ` (empty uses default `<stem>.o`).
+    pub targets: Vec<DependencyTarget>,
+    /// Emit empty phony rules `<dep>:` for every included copybook (`-MP`).
+    pub emit_phony_targets: bool,
+    /// Treat missing copybooks as generated files rather than fatal errors (`-MG`).
+    pub assume_missing_generated: bool,
+}
+
+/// Symbol binding strategy for COBOL `CALL` targets (`-static`, `-fstatic-call`, `-K <entry>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LinkBindingMode {
+    /// Standard dynamic `CALL` dispatch unless `CALL STATIC` is written in source.
+    #[default]
+    DefaultDynamic,
+    /// Statically bind specific entry symbols passed via `-K <entry>`.
+    SelectiveStatic,
+    /// Statically bind all literal `CALL` targets (`-static` / `-fstatic-call`).
+    ForceStaticAll,
+}
+
+/// Post-compilation job execution request (`-j` / `-jd` / `--job=<args>`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct JobRunSpec {
+    /// Optional whitespace-delimited CLI argument string forwarded to the compiled program.
+    pub raw_args: Option<String>,
+}
+
+/// Tracks whether the active compilation stage came from the flavor default or an explicit CLI switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StageSelectionOrigin {
+    /// Default stage selected from [`DriverFlavor`] (`-m` for `cobc`, `-x` for `coblang`/`gcobol`).
+    #[default]
+    FlavorDefault,
+    /// Explicit CLI flag (`-E`, `-fsyntax-only`, `-S`, `-C`, `-c`, `-m`, `-b`, `-x`, `-emit-llvm`).
+    ExplicitFlag,
 }
 
 /// Strongly-typed representation of a parsed compiler CLI invocation (`coblang`, `cobc`, `gcobol`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedDriverInvocation {
-    /// Driver personality used to interpret defaults.
+    /// Driver CLI personality (`coblang`, `cobc`, or `gcobol`).
     pub flavor: DriverFlavor,
-    /// Optional `--version` or `--help` short-circuit query.
+    /// Optional informational query (`--version`, `--help`, `--info`, `--list-*`, `--gentable=`).
     pub query: Option<DriverQuery>,
     /// Requested compilation stage.
     pub mode: CompilationMode,
+    /// Whether `mode` came from a flavor default or an explicit CLI stage flag.
+    pub stage_origin: StageSelectionOrigin,
+    /// Whether `-x` was requested (preserved even when `-c` or `-C` follows `-x`).
+    pub executable_requested: bool,
+    /// Whether `-C` intermediate C translation output was requested.
+    pub emit_c_intermediate: bool,
     /// Source reference format override.
     pub format: SourceFormat,
-    /// Standard or vendor dialect profile.
+    /// Target COBOL dialect.
     pub dialect: Dialect,
-    /// Optimization level.
+    /// Optimization pipeline level.
     pub optimization: OptimizationLevel,
-    /// Runtime character encoding setting.
+    /// Runtime display character set.
     pub encoding: TextEncoding,
-    /// Positional source/object input files.
+    /// Positional input source/object files.
     pub inputs: Vec<String>,
-    /// Copybook include directories (`-I`).
+    /// Copybook search directories (`-I`).
     pub include_dirs: Vec<String>,
-    /// Extra copybook file extensions (`-copyext` / `-ext`).
+    /// Extra copybook extensions (`-copyext`, `-ext`).
     pub copy_exts: Vec<String>,
     /// Linker search directories (`-L`).
     pub library_dirs: Vec<String>,
-    /// Linker libraries (`-l`).
+    /// Linker library names (`-l`).
     pub libraries: Vec<String>,
-    /// Preserved warning and feature flags (`-W*`, `-f*`, `-debug`, etc.).
+    /// Raw passthrough warning/feature/define flags (`-W*`, `-f*`, `-D*`).
     pub extra_flags: Vec<String>,
-    /// Whether runtime exception checking was explicitly requested (`-debug` / `-fcobol-exceptions`).
+    /// Whether `-debug` / `-d` / `-fec=...` / `-fcobol-exceptions` enabled runtime exception checks.
     pub exceptions_enabled: bool,
-    /// Output artifact path (`-o`).
+    /// Optional explicit output file path (`-o`).
     pub output_path: Option<String>,
+    /// Optional Makefile dependency generation specification (`-M`, `-MD`, `-MF`, `-MT`, `-MQ`, `-MP`, `-MG`).
+    pub dependency_spec: Option<DependencyOutputSpec>,
+    /// Static vs dynamic `CALL` symbol binding mode (`-static`, `-fstatic-call`, `-K`).
+    pub link_binding: LinkBindingMode,
+    /// Entry symbols explicitly marked static via `-K <entry>`.
+    pub static_entries: Vec<String>,
+    /// Extra C compiler flags passed via `-A <cflags>`.
+    pub c_compiler_flags: Vec<String>,
+    /// Extra system linker flags passed via `-Q <ldflags>`.
+    pub linker_flags: Vec<String>,
+    /// C header files passed via `--include <hdr>` for static `CALL` prototype checking.
+    pub c_include_headers: Vec<String>,
+    /// Optional `-j` / `--job` post-compile execution request.
+    pub job_run: Option<JobRunSpec>,
 }
 
 impl ParsedDriverInvocation {
-    /// Returns `true` when DWARF debug info emission (`-g` and not overridden by `-g0`) is enabled.
+    /// Returns `true` when DWARF source-level debug info (`-g`) is enabled and not overridden by `-g0`.
     #[must_use]
     pub fn debug_info_enabled(&self) -> bool {
         let mut enabled = false;
         for flag in &self.extra_flags {
             if flag == "-g0" {
                 enabled = false;
-            } else if flag.starts_with("-g") {
+            } else if matches!(
+                flag.as_str(),
+                "-g" | "-g1" | "-g2" | "-g3" | "-ggdb" | "-debug" | "-d"
+            ) {
                 enabled = true;
             }
         }
@@ -93,50 +203,51 @@ impl ParsedDriverInvocation {
     }
 }
 
-/// Strongly-typed representation of a parsed `cobcrun` dynamic module invocation.
+/// Strongly-typed representation of a parsed `cobcrun` dynamic runner invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedCobcrunInvocation {
-    /// Optional `--version` or `--help` short-circuit query.
+    /// Optional informational query (`--version` or `--help`).
     pub query: Option<DriverQuery>,
-    /// Module search directories supplied via `-M` or `COB_LIBRARY_PATH`.
+    /// Module search directories collected from `-M` and `COB_LIBRARY_PATH`.
     pub module_dirs: Vec<String>,
-    /// Name of the COBOL program module to load and execute.
+    /// Entry program/module name to load and execute.
     pub module_name: String,
-    /// Positional runtime arguments forwarded to the COBOL module.
+    /// Trailing CLI arguments forwarded to the COBOL program.
     pub program_args: Vec<String>,
 }
 
-/// Returns the deterministic exit code emitted when compilation is not yet implemented.
-///
-/// # Returns
-///
-/// [`EXIT_UNIMPLEMENTED`] (`78`).
+/// Returns [`EXIT_UNIMPLEMENTED`] (`78`), the canonical scaffold status code.
 #[must_use]
 pub const fn scaffold_unimplemented_exit_code() -> u8 {
     EXIT_UNIMPLEMENTED
 }
 
-/// Parses compiler driver arguments according to the given [`DriverFlavor`].
+/// Parses compiler CLI arguments according to the given [`DriverFlavor`].
 ///
 /// # Arguments
 ///
-/// * `flavor` - CLI personality (`Coblang`, `Cobc`, or `Gcobol`).
+/// * `flavor` - Driver personality (`Coblang`, `Cobc`, or `Gcobol`).
 /// * `args` - Command-line arguments excluding `argv[0]`.
 ///
 /// # Errors
 ///
-/// Returns [`CoblangError::InvalidCli`] when required flag values or input files are missing,
-/// or when an invalid dialect or optimization flag is passed.
+/// Returns [`CoblangError::InvalidCli`] when an unknown flag, missing flag value, invalid
+/// dialect/optimization level, or empty input list (outside `--version`/`--help`/`--info`/`--list-*`/`--gentable=`) is encountered.
 pub fn parse_driver_args(flavor: DriverFlavor, args: &[String]) -> Result<ParsedDriverInvocation> {
-    let default_mode = if flavor == DriverFlavor::Cobc {
-        CompilationMode::CompileModule
-    } else {
-        CompilationMode::BuildExecutable
+    let default_mode = match flavor {
+        DriverFlavor::Cobc => CompilationMode::CompileModule,
+        DriverFlavor::Coblang | DriverFlavor::Gcobol | DriverFlavor::Cobcrun => {
+            CompilationMode::BuildExecutable
+        }
     };
+
     let mut inv = ParsedDriverInvocation {
         flavor,
         query: None,
         mode: default_mode,
+        stage_origin: StageSelectionOrigin::FlavorDefault,
+        executable_requested: default_mode == CompilationMode::BuildExecutable,
+        emit_c_intermediate: false,
         format: SourceFormat::Auto,
         dialect: Dialect::Default,
         optimization: OptimizationLevel::O0,
@@ -149,21 +260,27 @@ pub fn parse_driver_args(flavor: DriverFlavor, args: &[String]) -> Result<Parsed
         extra_flags: Vec::new(),
         exceptions_enabled: false,
         output_path: None,
+        dependency_spec: None,
+        link_binding: LinkBindingMode::DefaultDynamic,
+        static_entries: Vec::new(),
+        c_compiler_flags: Vec::new(),
+        linker_flags: Vec::new(),
+        c_include_headers: Vec::new(),
+        job_run: None,
     };
 
     let mut idx = 0;
     while let Some(arg) = args.get(idx).map(String::as_str) {
-        if matches!(arg, "--version" | "-V") {
-            inv.query = Some(DriverQuery::Version);
-            return Ok(inv);
-        }
-        if matches!(arg, "--help" | "-h") {
-            inv.query = Some(DriverQuery::Help);
+        if let Some((q, new_idx)) = try_parse_query_flag(arg, args, idx)? {
+            inv.query = Some(q);
+            let _ = new_idx;
             return Ok(inv);
         }
         idx = apply_driver_token(&mut inv, arg, args, idx)?;
         idx += 1;
     }
+
+    infer_stage_from_output_extension(&mut inv);
 
     if inv.inputs.is_empty() {
         return Err(CoblangError::InvalidCli {
@@ -172,6 +289,122 @@ pub fn parse_driver_args(flavor: DriverFlavor, args: &[String]) -> Result<Parsed
     }
 
     Ok(inv)
+}
+
+/// Infers compilation stage (`-E`, `-C`, `-S`, `-c`) from `-o <file.{i,c,s,o}>` when `cobc` did not receive
+/// an explicit intermediate stage switch (`used_binaries/0004` & `0005`).
+///
+/// # Arguments
+///
+/// * `inv` - Mutable [`ParsedDriverInvocation`] updated in place.
+fn infer_stage_from_output_extension(inv: &mut ParsedDriverInvocation) {
+    let stage_locked = inv.emit_c_intermediate
+        || matches!(
+            inv.mode,
+            CompilationMode::PreprocessOnly
+                | CompilationMode::SyntaxOnly
+                | CompilationMode::EmitAssembly
+                | CompilationMode::EmitLlvmIr
+                | CompilationMode::CompileObject
+        )
+        || (inv.stage_origin == StageSelectionOrigin::ExplicitFlag
+            && inv.mode == CompilationMode::CompileModule);
+    if stage_locked {
+        return;
+    }
+    let Some(raw_out) = inv.output_path.as_deref() else {
+        return;
+    };
+    let clean = raw_out
+        .trim()
+        .trim_end_matches(')')
+        .trim_end_matches('"')
+        .trim_end_matches('\'');
+    if clean.ends_with(".$COB_OBJECT_EXT") {
+        inv.mode = CompilationMode::CompileObject;
+        return;
+    }
+    let Some(ext) = Path::new(clean).extension().and_then(|e| e.to_str()) else {
+        return;
+    };
+    if ext.eq_ignore_ascii_case("i") {
+        inv.mode = CompilationMode::PreprocessOnly;
+    } else if ext.eq_ignore_ascii_case("c") && inv.flavor == DriverFlavor::Cobc {
+        inv.emit_c_intermediate = true;
+    } else if ext.eq_ignore_ascii_case("s") || ext.eq_ignore_ascii_case("asm") {
+        inv.mode = CompilationMode::EmitAssembly;
+    } else if ext.eq_ignore_ascii_case("o") || ext.eq_ignore_ascii_case("obj") {
+        inv.mode = CompilationMode::CompileObject;
+    }
+}
+
+/// Recognizes informational query flags (`--version`, `--help`, `--info`, `--list-*`, `--gentable=`).
+///
+/// # Arguments
+///
+/// * `arg` - Current CLI argument token.
+/// * `args` - Full CLI argument slice.
+/// * `idx` - Current index in `args`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidCli`] when `--gentable` lacks its `<from>,<to>` argument.
+fn try_parse_query_flag(
+    arg: &str,
+    args: &[String],
+    idx: usize,
+) -> Result<Option<(DriverQuery, usize)>> {
+    let simple = match arg {
+        "--version" | "-V" => Some(DriverQuery::Version),
+        "--dumpversion" | "-dumpversion" => Some(DriverQuery::DumpVersion),
+        "--help" | "-h" => Some(DriverQuery::Help),
+        "--info" | "-i" => Some(DriverQuery::Info),
+        "--list-reserved" => Some(DriverQuery::ListReserved),
+        "--list-registers" => Some(DriverQuery::ListRegisters),
+        "--list-intrinsics" => Some(DriverQuery::ListIntrinsics),
+        "--list-mnemonics" => Some(DriverQuery::ListMnemonics),
+        "--list-system" => Some(DriverQuery::ListSystem),
+        "--list-exceptions" => Some(DriverQuery::ListExceptions),
+        _ => None,
+    };
+    if let Some(q) = simple {
+        return Ok(Some((q, idx)));
+    }
+    if matches!(arg, "--gentable" | "--generate-ebcdic-table" | "-gentable") {
+        let spec = next_value(args, idx + 1, arg)?;
+        return Ok(Some((DriverQuery::GenerateEbcdicTable(spec), idx + 1)));
+    }
+    if let Some(spec) = arg
+        .strip_prefix("--gentable=")
+        .or_else(|| arg.strip_prefix("--generate-ebcdic-table="))
+        .or_else(|| arg.strip_prefix("-gentable="))
+    {
+        return Ok(Some((
+            DriverQuery::GenerateEbcdicTable(String::from(spec)),
+            idx,
+        )));
+    }
+    Ok(None)
+}
+
+/// Ensures `inv.dependency_spec` is initialized and returns a mutable reference to it.
+///
+/// # Arguments
+///
+/// * `inv` - Mutable driver invocation.
+/// * `default_mode` - Emission mode assigned when creating a fresh [`DependencyOutputSpec`].
+fn ensure_dep_spec(
+    inv: &mut ParsedDriverInvocation,
+    default_mode: DependencyEmissionMode,
+) -> &mut DependencyOutputSpec {
+    inv.dependency_spec
+        .get_or_insert_with(|| DependencyOutputSpec {
+            mode: default_mode,
+            output_file: None,
+            targets: Vec::new(),
+            emit_phony_targets: false,
+            assume_missing_generated: false,
+        })
 }
 
 /// Applies a single non-query CLI token (consuming an extra token when two-part) at `idx`.
@@ -193,13 +426,40 @@ fn apply_driver_token(
     mut idx: usize,
 ) -> Result<usize> {
     match arg {
-        "-E" => inv.mode = CompilationMode::PreprocessOnly,
-        "-fsyntax-only" => inv.mode = CompilationMode::SyntaxOnly,
-        "-S" => inv.mode = CompilationMode::EmitAssembly,
-        "-emit-llvm" => inv.mode = CompilationMode::EmitLlvmIr,
-        "-c" => inv.mode = CompilationMode::CompileObject,
-        "-m" | "-shared" | "-b" => inv.mode = CompilationMode::CompileModule,
-        "-x" => inv.mode = CompilationMode::BuildExecutable,
+        "-" => inv.inputs.push(String::from("-")),
+        "-E" => {
+            inv.mode = CompilationMode::PreprocessOnly;
+            inv.stage_origin = StageSelectionOrigin::ExplicitFlag;
+        }
+        "-fsyntax-only" => {
+            inv.mode = CompilationMode::SyntaxOnly;
+            inv.stage_origin = StageSelectionOrigin::ExplicitFlag;
+        }
+        "-S" => {
+            inv.mode = CompilationMode::EmitAssembly;
+            inv.stage_origin = StageSelectionOrigin::ExplicitFlag;
+        }
+        "-emit-llvm" => {
+            inv.mode = CompilationMode::EmitLlvmIr;
+            inv.stage_origin = StageSelectionOrigin::ExplicitFlag;
+        }
+        "-C" => {
+            inv.emit_c_intermediate = true;
+            inv.stage_origin = StageSelectionOrigin::ExplicitFlag;
+        }
+        "-c" => {
+            inv.mode = CompilationMode::CompileObject;
+            inv.stage_origin = StageSelectionOrigin::ExplicitFlag;
+        }
+        "-m" | "-shared" | "-b" => {
+            inv.mode = CompilationMode::CompileModule;
+            inv.stage_origin = StageSelectionOrigin::ExplicitFlag;
+        }
+        "-x" => {
+            inv.mode = CompilationMode::BuildExecutable;
+            inv.executable_requested = true;
+            inv.stage_origin = StageSelectionOrigin::ExplicitFlag;
+        }
         "-free" | "-ffree-form" | "-F" => inv.format = SourceFormat::Free,
         "-fixed" | "-ffixed-form" => inv.format = SourceFormat::Fixed,
         "-finternal-ebcdic" => inv.encoding = TextEncoding::Ebcdic,
@@ -207,6 +467,45 @@ fn apply_driver_token(
             inv.exceptions_enabled = true;
             inv.extra_flags.push(String::from(arg));
         }
+        "-static" | "-fstatic-call" => {
+            inv.link_binding = LinkBindingMode::ForceStaticAll;
+            inv.extra_flags.push(String::from(arg));
+        }
+        "-fno-static-call" => {
+            inv.link_binding = if inv.static_entries.is_empty() {
+                LinkBindingMode::DefaultDynamic
+            } else {
+                LinkBindingMode::SelectiveStatic
+            };
+            inv.extra_flags.push(String::from(arg));
+        }
+        "-j" | "--job" => {
+            inv.job_run = Some(JobRunSpec { raw_args: None });
+        }
+        _ => idx = apply_two_token_or_attached(inv, arg, args, idx)?,
+    }
+    Ok(idx)
+}
+
+/// Applies two-token flags (`-o`, `-I`, `-L`, `-l`, `-K`, `-A`, `-Q`, `-M*`, `--include`, `--copy`) or attached options.
+///
+/// # Arguments
+///
+/// * `inv` - Mutable invocation accumulator.
+/// * `arg` - Current CLI token at `idx`.
+/// * `args` - Full CLI argument slice.
+/// * `idx` - Current index in `args`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidCli`] if a required value is missing or invalid.
+fn apply_two_token_or_attached(
+    inv: &mut ParsedDriverInvocation,
+    arg: &str,
+    args: &[String],
+    mut idx: usize,
+) -> Result<usize> {
+    match arg {
         "-o" => {
             idx += 1;
             inv.output_path = Some(next_value(args, idx, "-o")?);
@@ -223,21 +522,111 @@ fn apply_driver_token(
             idx += 1;
             inv.libraries.push(next_value(args, idx, "-l")?);
         }
+        "-K" => {
+            idx += 1;
+            let entry = next_value(args, idx, "-K")?;
+            inv.static_entries.push(entry);
+            if inv.link_binding == LinkBindingMode::DefaultDynamic {
+                inv.link_binding = LinkBindingMode::SelectiveStatic;
+            }
+        }
+        "-A" => {
+            idx += 1;
+            inv.c_compiler_flags.push(next_value(args, idx, "-A")?);
+        }
+        "-Q" => {
+            idx += 1;
+            inv.linker_flags.push(next_value(args, idx, "-Q")?);
+        }
+        "--include" | "-include" => {
+            idx += 1;
+            inv.c_include_headers.push(next_value(args, idx, arg)?);
+        }
         "-copyext" | "-ext" => {
             idx += 1;
             inv.copy_exts.push(next_value(args, idx, arg)?);
+        }
+        "--copy" | "-copy" => {
+            idx += 1;
+            let book = next_value(args, idx, arg)?;
+            inv.extra_flags.push(format!("--copy={book}"));
         }
         "-dialect" | "-std" => {
             idx += 1;
             let val = next_value(args, idx, arg)?;
             inv.dialect = Dialect::from_cli_name(&val)?;
         }
+        "-conf" | "--conf" => {
+            idx += 1;
+            let val = next_value(args, idx, arg)?;
+            inv.extra_flags.push(format!("-conf={val}"));
+        }
         "-t" | "-T" => {
             idx += 1;
             let listing = next_value(args, idx, arg)?;
             inv.extra_flags.push(format!("{arg}={listing}"));
         }
+        "-M" | "-MM" | "-MD" | "-MMD" | "-MP" | "-MG" | "-MF" | "-MT" | "-MQ" => {
+            idx = apply_dependency_flag(inv, arg, args, idx)?;
+        }
         _ => parse_attached_or_positional(inv, arg)?,
+    }
+    Ok(idx)
+}
+
+/// Applies Makefile dependency generation flags (`-M`, `-MD`, `-MP`, `-MG`, `-MF`, `-MT`, `-MQ`).
+///
+/// # Arguments
+///
+/// * `inv` - Mutable invocation accumulator.
+/// * `arg` - Dependency flag token.
+/// * `args` - Full CLI argument slice.
+/// * `idx` - Current index in `args`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidCli`] if `-MF`, `-MT`, or `-MQ` lacks its operand.
+fn apply_dependency_flag(
+    inv: &mut ParsedDriverInvocation,
+    arg: &str,
+    args: &[String],
+    mut idx: usize,
+) -> Result<usize> {
+    match arg {
+        "-M" | "-MM" => {
+            let spec = ensure_dep_spec(inv, DependencyEmissionMode::PreprocessOnlyM);
+            spec.mode = DependencyEmissionMode::PreprocessOnlyM;
+        }
+        "-MD" | "-MMD" => {
+            let spec = ensure_dep_spec(inv, DependencyEmissionMode::SideEffectMd);
+            spec.mode = DependencyEmissionMode::SideEffectMd;
+        }
+        "-MP" => {
+            let spec = ensure_dep_spec(inv, DependencyEmissionMode::PreprocessOnlyM);
+            spec.emit_phony_targets = true;
+        }
+        "-MG" => {
+            let spec = ensure_dep_spec(inv, DependencyEmissionMode::PreprocessOnlyM);
+            spec.assume_missing_generated = true;
+        }
+        "-MF" => {
+            idx += 1;
+            let file = next_value(args, idx, "-MF")?;
+            let spec = ensure_dep_spec(inv, DependencyEmissionMode::PreprocessOnlyM);
+            spec.output_file = Some(file);
+        }
+        "-MT" => {
+            idx += 1;
+            let tgt = next_value(args, idx, "-MT")?;
+            let spec = ensure_dep_spec(inv, DependencyEmissionMode::PreprocessOnlyM);
+            spec.targets.push(DependencyTarget::Literal(tgt));
+        }
+        _ => {
+            idx += 1;
+            let tgt = next_value(args, idx, "-MQ")?;
+            let spec = ensure_dep_spec(inv, DependencyEmissionMode::PreprocessOnlyM);
+            spec.targets.push(DependencyTarget::Quoted(tgt));
+        }
     }
     Ok(idx)
 }
@@ -253,12 +642,32 @@ fn apply_driver_token(
 ///
 /// Returns [`CoblangError::InvalidCli`] for unrecognized `-` flags or invalid attached values.
 fn parse_attached_or_positional(inv: &mut ParsedDriverInvocation, arg: &str) -> Result<()> {
-    if let Some(val) = arg.strip_prefix("-std=") {
+    if let Some(val) = arg
+        .strip_prefix("-std=")
+        .or_else(|| arg.strip_prefix("-dialect="))
+    {
         inv.dialect = Dialect::from_cli_name(val)?;
-    } else if let Some(val) = arg.strip_prefix("-dialect=") {
-        inv.dialect = Dialect::from_cli_name(val)?;
-    } else if let Some(val) = arg.strip_prefix("-copyext=") {
+    } else if let Some(val) = arg
+        .strip_prefix("-copyext=")
+        .or_else(|| arg.strip_prefix("-ext="))
+    {
         inv.copy_exts.push(String::from(val));
+    } else if let Some(hdr) = arg
+        .strip_prefix("--include=")
+        .or_else(|| arg.strip_prefix("-include="))
+    {
+        inv.c_include_headers.push(String::from(hdr));
+    } else if let Some(book) = arg.strip_prefix("-copy=") {
+        inv.extra_flags.push(format!("--copy={book}"));
+    } else if let Some(j_args) = arg
+        .strip_prefix("--job=")
+        .or_else(|| arg.strip_prefix("-j="))
+    {
+        inv.job_run = Some(JobRunSpec {
+            raw_args: (!j_args.is_empty()).then(|| String::from(j_args)),
+        });
+    } else if let Some(j_tail) = arg.strip_prefix("-j") {
+        apply_short_job_or_bundled(inv, j_tail);
     } else if let Some(cp) = arg.strip_prefix("-fexec-charset=") {
         if cp.is_empty() {
             return Err(CoblangError::InvalidCli {
@@ -266,46 +675,168 @@ fn parse_attached_or_positional(inv: &mut ParsedDriverInvocation, arg: &str) -> 
             });
         }
         inv.encoding = TextEncoding::Codepage(String::from(cp));
-    } else if let Some(dir) = arg.strip_prefix("-I") {
-        inv.include_dirs.push(String::from(dir));
-    } else if let Some(dir) = arg.strip_prefix("-L") {
-        inv.library_dirs.push(String::from(dir));
-    } else if let Some(lib) = arg.strip_prefix("-l") {
-        inv.libraries.push(String::from(lib));
-    } else if let Some(out) = arg.strip_prefix("-o") {
-        inv.output_path = Some(String::from(out));
+    } else if parse_attached_short_option(inv, arg) {
+        return Ok(());
     } else if arg.starts_with("-O") {
+        let norm_opt = if arg == "-O" { "-O2" } else { arg };
         inv.optimization =
-            OptimizationLevel::parse_flag(arg, 0).map_err(|_| CoblangError::InvalidCli {
-                message: format!("unsupported optimization flag `{arg}`"),
+            OptimizationLevel::parse_flag(norm_opt, 0).map_err(|_| CoblangError::InvalidCli {
+                message: format!("unrecognized option '{arg}'"),
             })?;
     } else if matches!(arg, "--emit-mlir" | "--emit-mlir-llvm") {
         inv.mode = CompilationMode::EmitLlvmIr;
+        inv.stage_origin = StageSelectionOrigin::ExplicitFlag;
         inv.extra_flags.push(String::from(arg));
-    } else if arg.starts_with("-W")
-        || arg.starts_with("-f")
-        || arg.starts_with("-D")
-        || arg.starts_with("-g")
-        || matches!(
-            arg,
-            "-w" | "-v" | "-q" | "-save-temps" | "-static" | "-rdynamic" | "-main"
-        )
-        || arg.starts_with("-conf=")
-        || arg.starts_with("-cb_conf=")
-        || arg.starts_with("--tlines=")
-    {
+    } else if is_passthrough_driver_flag(arg) {
         if arg.starts_with("-fec=") {
             inv.exceptions_enabled = true;
         }
         inv.extra_flags.push(String::from(arg));
     } else if arg.starts_with('-') {
         return Err(CoblangError::InvalidCli {
-            message: format!("unrecognized option `{arg}`"),
+            message: format!("unrecognized option '{arg}'"),
         });
     } else {
         inv.inputs.push(String::from(arg));
     }
     Ok(())
+}
+
+/// Unpacks bundled short switches following `-j` (`-jdg` -> `-j -d -g`) or records an attached job argument.
+///
+/// # Arguments
+///
+/// * `inv` - Mutable invocation accumulator.
+/// * `tail` - Non-empty characters following `-j` when no `=` delimiter was present.
+fn apply_short_job_or_bundled(inv: &mut ParsedDriverInvocation, tail: &str) {
+    let all_short_flags = tail
+        .chars()
+        .all(|c| matches!(c, 'd' | 'g' | 'x' | 'm' | 'b' | 'c' | 'v' | 'q' | 'w' | 'F'));
+    if all_short_flags {
+        inv.job_run = Some(JobRunSpec { raw_args: None });
+        for ch in tail.chars() {
+            match ch {
+                'd' => {
+                    inv.exceptions_enabled = true;
+                    inv.extra_flags.push(String::from("-debug"));
+                }
+                'g' => inv.extra_flags.push(String::from("-g")),
+                'x' => {
+                    inv.mode = CompilationMode::BuildExecutable;
+                    inv.executable_requested = true;
+                    inv.stage_origin = StageSelectionOrigin::ExplicitFlag;
+                }
+                'm' | 'b' => {
+                    inv.mode = CompilationMode::CompileModule;
+                    inv.stage_origin = StageSelectionOrigin::ExplicitFlag;
+                }
+                'c' => {
+                    inv.mode = CompilationMode::CompileObject;
+                    inv.stage_origin = StageSelectionOrigin::ExplicitFlag;
+                }
+                'F' => inv.format = SourceFormat::Free,
+                'q' => inv.extra_flags.push(String::from("-q")),
+                'w' => inv.extra_flags.push(String::from("-w")),
+                _ => {}
+            }
+        }
+    } else {
+        inv.job_run = Some(JobRunSpec {
+            raw_args: Some(String::from(tail)),
+        });
+    }
+}
+
+/// Handles attached single-letter options (`-I<dir>`, `-L<dir>`, `-l<lib>`, `-o<out>`, `-K<sym>`, `-A<c>`, `-Q<l>`, `-MF<f>`, `-MT<t>`, `-MQ<t>`).
+///
+/// # Arguments
+///
+/// * `inv` - Mutable invocation accumulator.
+/// * `arg` - Candidate CLI token.
+fn parse_attached_short_option(inv: &mut ParsedDriverInvocation, arg: &str) -> bool {
+    if let Some(file) = arg.strip_prefix("-MF") {
+        let spec = ensure_dep_spec(inv, DependencyEmissionMode::PreprocessOnlyM);
+        spec.output_file = Some(String::from(file));
+        return true;
+    }
+    if let Some(tgt) = arg.strip_prefix("-MT") {
+        let spec = ensure_dep_spec(inv, DependencyEmissionMode::PreprocessOnlyM);
+        spec.targets
+            .push(DependencyTarget::Literal(String::from(tgt)));
+        return true;
+    }
+    if let Some(tgt) = arg.strip_prefix("-MQ") {
+        let spec = ensure_dep_spec(inv, DependencyEmissionMode::PreprocessOnlyM);
+        spec.targets
+            .push(DependencyTarget::Quoted(String::from(tgt)));
+        return true;
+    }
+    if let Some(dir) = arg.strip_prefix("-I") {
+        inv.include_dirs.push(String::from(dir));
+        return true;
+    }
+    if let Some(dir) = arg.strip_prefix("-L") {
+        inv.library_dirs.push(String::from(dir));
+        return true;
+    }
+    if let Some(lib) = arg.strip_prefix("-l") {
+        inv.libraries.push(String::from(lib));
+        return true;
+    }
+    if let Some(out) = arg.strip_prefix("-o") {
+        inv.output_path = Some(String::from(out));
+        return true;
+    }
+    if let Some(sym) = arg.strip_prefix("-K") {
+        inv.static_entries.push(String::from(sym));
+        if inv.link_binding == LinkBindingMode::DefaultDynamic {
+            inv.link_binding = LinkBindingMode::SelectiveStatic;
+        }
+        return true;
+    }
+    if let Some(cf) = arg.strip_prefix("-A") {
+        inv.c_compiler_flags.push(String::from(cf));
+        return true;
+    }
+    if let Some(lf) = arg.strip_prefix("-Q") {
+        inv.linker_flags.push(String::from(lf));
+        return true;
+    }
+    false
+}
+
+/// Checks whether `arg` is a passthrough compiler flag validated during `build_driver_configs`.
+///
+/// # Arguments
+///
+/// * `arg` - Candidate CLI flag.
+#[must_use]
+fn is_passthrough_driver_flag(arg: &str) -> bool {
+    arg.starts_with("-W")
+        || arg.starts_with("-f")
+        || arg.starts_with("-D")
+        || arg.starts_with("-g")
+        || matches!(
+            arg,
+            "-w" | "-v"
+                | "-vv"
+                | "-vvv"
+                | "-q"
+                | "-save-temps"
+                | "-rdynamic"
+                | "-main"
+                | "--save-temps"
+        )
+        || arg.starts_with("--save-temps=")
+        || arg.starts_with("-save-temps=")
+        || arg.starts_with("-conf=")
+        || arg.starts_with("--conf=")
+        || arg.starts_with("-cb_conf=")
+        || arg.starts_with("--tlines=")
+        || arg.starts_with("-tlines=")
+        || arg.starts_with("--copy=")
+        || arg.starts_with("-t=")
+        || arg.starts_with("-T=")
 }
 
 /// Extracts the mandatory value token following a two-token CLI option.
@@ -343,21 +874,29 @@ pub fn parse_cobcrun_args(
     cob_library_path: Option<&str>,
 ) -> Result<ParsedCobcrunInvocation> {
     let mut module_dirs = Vec::new();
-    if let Some(env_paths) = cob_library_path {
-        for entry in env_paths.split(':').filter(|s| !s.is_empty()) {
-            module_dirs.push(String::from(entry));
+    if let Some(env_dirs) = cob_library_path {
+        for part in env_dirs.split(':').filter(|s| !s.is_empty()) {
+            module_dirs.push(String::from(part));
         }
     }
 
     let mut idx = 0;
+    let mut module_name: Option<String> = None;
+    let mut program_args = Vec::new();
+
     while let Some(arg) = args.get(idx).map(String::as_str) {
+        if module_name.is_some() {
+            program_args.push(String::from(arg));
+            idx += 1;
+            continue;
+        }
         match arg {
             "--version" | "-V" => {
                 return Ok(ParsedCobcrunInvocation {
                     query: Some(DriverQuery::Version),
                     module_dirs,
                     module_name: String::new(),
-                    program_args: Vec::new(),
+                    program_args,
                 });
             }
             "--help" | "-h" => {
@@ -365,54 +904,55 @@ pub fn parse_cobcrun_args(
                     query: Some(DriverQuery::Help),
                     module_dirs,
                     module_name: String::new(),
-                    program_args: Vec::new(),
+                    program_args,
                 });
             }
-            "-M" => {
+            "-M" | "--module" => {
                 idx += 1;
-                module_dirs.push(next_value(args, idx, "-M")?);
+                module_dirs.push(next_value(args, idx, arg)?);
+            }
+            _ if arg.starts_with("-M") => {
+                module_dirs.push(String::from(arg.trim_start_matches("-M")));
+            }
+            _ if arg.starts_with('-') => {
+                return Err(CoblangError::InvalidCli {
+                    message: format!("unrecognized cobcrun option `{arg}`"),
+                });
             }
             _ => {
-                if let Some(dir) = arg.strip_prefix("-M") {
-                    module_dirs.push(String::from(dir));
-                } else if arg.starts_with('-') {
-                    return Err(CoblangError::InvalidCli {
-                        message: format!("unrecognized cobcrun option `{arg}`"),
-                    });
-                } else {
-                    let module_name = String::from(arg);
-                    let program_args = args.get(idx + 1..).unwrap_or(&[]).to_vec();
-                    return Ok(ParsedCobcrunInvocation {
-                        query: None,
-                        module_dirs,
-                        module_name,
-                        program_args,
-                    });
-                }
+                module_name = Some(String::from(arg));
             }
         }
         idx += 1;
     }
 
-    Err(CoblangError::InvalidCli {
-        message: String::from("no program module specified for cobcrun"),
+    let Some(module_name) = module_name else {
+        return Err(CoblangError::InvalidCli {
+            message: String::from("cobcrun requires a <PROGRAM> module name"),
+        });
+    };
+
+    Ok(ParsedCobcrunInvocation {
+        query: None,
+        module_dirs,
+        module_name,
+        program_args,
     })
 }
 
-/// Executes a compiler driver invocation (`coblang`, `cobc`, or `gcobol`) in zero-compiler mode.
+/// Executes a compiler invocation (`coblang`, `cobc`, or `gcobol`) in zero-compiler scaffold mode.
 ///
 /// # Arguments
 ///
-/// * `flavor` - CLI personality (`Coblang`, `Cobc`, or `Gcobol`).
+/// * `flavor` - Driver personality (`Coblang`, `Cobc`, or `Gcobol`).
 /// * `args` - Command-line arguments excluding `argv[0]`.
-/// * `cwd` - Working directory used to check whether input source files exist.
+/// * `cwd` - Working directory used to resolve relative input file paths.
 /// * `stdout` - Output stream receiving `--version` or `--help` banners.
 /// * `stderr` - Error stream receiving CLI diagnostics or structured `UNIMPLEMENTED` messages.
 ///
 /// # Returns
 ///
-/// Process status code (`0` for queries, [`EXIT_CLI_USAGE`] for invalid flags,
-/// [`EXIT_INPUT_ERROR`] for missing files, or [`EXIT_UNIMPLEMENTED`] when valid).
+/// Process status code (`0`, [`EXIT_INPUT_ERROR`], [`EXIT_CLI_USAGE`], or [`EXIT_UNIMPLEMENTED`]).
 pub fn execute_driver<W1: Write, W2: Write>(
     flavor: DriverFlavor,
     args: &[String],
@@ -429,20 +969,17 @@ pub fn execute_driver<W1: Write, W2: Write>(
         }
     };
 
-    if let Some(query) = parsed.query {
-        match query {
-            DriverQuery::Version => {
-                let _ = write!(
-                    stdout,
-                    "{label} (coblang scaffold driver) 0.1.0 [zero-compiler mode]{LF}"
-                );
-            }
-            DriverQuery::Help => {
-                let _ = write!(
-                    stdout,
-                    "Usage: {label} [-E|-fsyntax-only|-S|-emit-llvm|-c|-m|-x] [-std=<dialect>] [-free|-fixed] [-O0..-Os] [-I <dir>] [-o <out>] <inputs...>{LF}"
-                );
-            }
+    if let Some(query) = &parsed.query {
+        if matches!(query, DriverQuery::Help) {
+            let _ = write!(
+                stdout,
+                "Usage: {label} [-E|-fsyntax-only|-S|-emit-llvm|-c|-m|-x] [-std=<dialect>] [-free|-fixed] [-O0..-Os] [-I <dir>] [-o <out>] <inputs...>{LF}"
+            );
+        } else {
+            let _ = write!(
+                stdout,
+                "{label} (coblang scaffold driver) 0.1.0 [zero-compiler mode]{LF}"
+            );
         }
         return 0;
     }
@@ -494,17 +1031,14 @@ pub fn execute_cobcrun<W1: Write, W2: Write>(
         }
     };
 
-    if let Some(query) = parsed.query {
-        match query {
-            DriverQuery::Version => {
-                let _ = write!(
-                    stdout,
-                    "cobcrun (coblang scaffold runtime) 0.1.0 [zero-compiler mode]{LF}"
-                );
-            }
-            DriverQuery::Help => {
-                let _ = write!(stdout, "Usage: cobcrun [-M <dir>] <PROGRAM> [args...]{LF}");
-            }
+    if let Some(query) = &parsed.query {
+        if matches!(query, DriverQuery::Help) {
+            let _ = write!(stdout, "Usage: cobcrun [-M <dir>] <PROGRAM> [args...]{LF}");
+        } else {
+            let _ = write!(
+                stdout,
+                "cobcrun (coblang scaffold runtime) 0.1.0 [zero-compiler mode]{LF}"
+            );
         }
         return 0;
     }
@@ -546,19 +1080,23 @@ pub const fn flavor_label(flavor: DriverFlavor) -> &'static str {
 pub fn main_entry(flavor: DriverFlavor) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let env_vars: Vec<(String, String)> = std::env::vars().collect();
+    let mut stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let mut stderr = std::io::stderr();
     let code = if flavor == DriverFlavor::Cobcrun {
         execute_cobcrun_driver(&args, &env_vars, Path::new("."), &mut stdout, &mut stderr)
     } else {
-        execute_compiler_driver(
+        execute_compiler_driver_with_stdin(
             flavor,
             &args,
             &env_vars,
             Path::new("."),
+            &mut stdin,
             &mut stdout,
             &mut stderr,
         )
     };
+    let _ = stdout.flush();
+    let _ = stderr.flush();
     ExitCode::from(code)
 }

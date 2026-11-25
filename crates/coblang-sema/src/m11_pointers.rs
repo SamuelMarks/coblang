@@ -3,8 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use coblang_common::{DataItemId, LevelNumber, ScopeId, SourceSpan, SymbolId};
-use coblang_diag::{Diagnostic, DiagnosticCode};
+use coblang_common::{DataItemId, Dialect, LevelNumber, ScopeId, SourceSpan, SymbolId};
+use coblang_diag::{Diagnostic, DiagnosticCode, WarningGroup};
 use coblang_hir::{
     DataCategory, HirAllocateInit, HirAllocateSize, HirAllocateSpec, HirCallArg, HirCallReturning,
     HirCallSpec, HirCondition88, HirConstValue, HirDataItem, HirExpr, HirFigurative, HirFreeTarget,
@@ -705,6 +705,143 @@ fn remap_inherited_files(
     fc_map
 }
 
+/// Returns `(min_args, max_args)` for built-in system routines validated at compile time (`0057`).
+///
+/// # Arguments
+///
+/// * `upper_name` - Uppercased trimmed routine identifier.
+#[must_use]
+fn builtin_call_arity_bounds(upper_name: &str) -> Option<(usize, usize)> {
+    match upper_name {
+        "C$GETPID" | "C_GETPID" | "CBL_GC_FORK" => Some((0, 0)),
+        "C$NARG" | "C_NARG" | "C$PARAMSIZE" | "C_PARAMSIZE" | "SYSTEM" | "C$MAKEDIR"
+        | "C_MAKEDIR" | "C$SLEEP" | "C_SLEEP" | "CBL_FREE_MEM" | "CBL_GC_WAITPID" => Some((1, 1)),
+        "C$JUSTIFY" | "C_JUSTIFY" | "C$PRINTABLE" | "C_PRINTABLE" | "C$CALLEDBY" | "C_CALLEDBY" => {
+            Some((1, 2))
+        }
+        "C$TOUPPER"
+        | "C_TOUPPER"
+        | "CBL_TOUPPER"
+        | "C$TOLOWER"
+        | "C_TOLOWER"
+        | "CBL_TOLOWER"
+        | "CBL_NOT"
+        | "C$DELETE"
+        | "C_DELETE"
+        | "C$FILEINFO"
+        | "C_FILEINFO"
+        | "CBL_GC_HOSTED"
+        | "CBL_OC_HOSTED"
+        | "CBL_EXIT_PROC"
+        | "CBL_ERROR_PROC"
+        | "CBL_GC_WINDOW"
+        | "CBL_GC_SET_SCR_SIZE" => Some((2, 2)),
+        "CBL_AND" | "CBL_OR" | "CBL_NOR" | "CBL_XOR" | "CBL_EQ" | "CBL_IMP" | "CBL_NIMP"
+        | "C$COPY" | "C_COPY" | "CBL_ALLOC_MEM" => Some((3, 3)),
+        "CBL_GC_GETOPT" => Some((6, 6)),
+        _ => None,
+    }
+}
+
+/// Validates literal `CALL` target leading/trailing spaces (`0166`) and builtin arity (`0057`).
+///
+/// # Arguments
+///
+/// * `callee_hir` - Lowered callee expression.
+/// * `arg_count` - Number of supplied `CALL USING` arguments.
+/// * `call_span` - `CALL` statement span.
+/// * `ctx` - Unit lowering context.
+fn validate_literal_call_target_and_arity(
+    callee_hir: &HirExpr,
+    arg_count: usize,
+    call_span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    let HirExpr::Const {
+        value: HirConstValue::Bytes(raw_b),
+        span: lit_span,
+    } = callee_hir
+    else {
+        return;
+    };
+    let raw_lit = String::from_utf8_lossy(raw_b);
+    let trimmed = raw_lit.trim();
+    if !trimmed.is_empty() && ctx.dialect.base_dialect == Dialect::Gnu {
+        if raw_lit.starts_with(' ') {
+            ctx.sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::Others,
+                Some(*lit_span),
+                format!("'{raw_lit}' literal includes leading spaces which are omitted"),
+            ));
+        }
+        if raw_lit.ends_with(' ') {
+            ctx.sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::Others,
+                Some(*lit_span),
+                format!("'{raw_lit}' literal includes trailing spaces which are omitted"),
+            ));
+        }
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if let Some((min_n, max_n)) = builtin_call_arity_bounds(&upper) {
+        if arg_count < min_n {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
+                Some(call_span),
+                format!(
+                    "wrong number of CALL parameters for '{trimmed}', {arg_count} given, {min_n} expected"
+                ),
+            ));
+        } else if arg_count > max_n {
+            ctx.sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::CallParams,
+                Some(call_span),
+                format!(
+                    "wrong number of CALL parameters for '{trimmed}', {arg_count} given, {max_n} expected"
+                ),
+            ));
+        }
+    }
+}
+
+/// Prefix sentinel encoding an `FD` [`coblang_common::FileConnectorId`] `CALL` argument (`X"91"`).
+const FD_CALL_ARG_SENTINEL_PREFIX: &[u8] = b"__COBLANG_FD_ARG__\0";
+
+/// Encodes an `FD` file-connector [`Expr::DataRef`] `CALL` operand as a sentinel [`HirCallArg`]
+/// when `expr` resolves to [`ResolvedSymbol::File`].
+///
+/// # Arguments
+///
+/// * `expr` - Candidate `CALL` argument AST expression.
+/// * `ctx` - Unit lowering context.
+fn try_lower_file_connector_call_arg(expr: &Expr, ctx: &UnitLowerCtx<'_>) -> Option<HirCallArg> {
+    let Expr::Data(dref) = expr else {
+        return None;
+    };
+    if dref.modifier != DataRefModifier::Plain
+        || !dref.subscripts.is_empty()
+        || dref.refmod.is_some()
+    {
+        return None;
+    }
+    let ResolvedSymbol::File(fid) =
+        ctx.symtab
+            .resolve_symbol_silent(ctx.scope, dref.name.base, &dref.name.qualifiers)?
+    else {
+        return None;
+    };
+    let mut payload = Vec::with_capacity(FD_CALL_ARG_SENTINEL_PREFIX.len() + 4);
+    payload.extend_from_slice(FD_CALL_ARG_SENTINEL_PREFIX);
+    payload.extend_from_slice(&fid.as_u32().to_le_bytes());
+    Some(HirCallArg::ByContent(HirExpr::Const {
+        value: HirConstValue::Bytes(payload),
+        span: dref.span,
+    }))
+}
+
 /// Lowers `Stmt::Call` into a strongly-typed [`HirStmt::Call`] (`HirCallSpec`) preserving
 /// `BY REFERENCE` / `BY CONTENT` / `BY VALUE` / `OMITTED`, `RETURNING`, and `ON EXCEPTION` handlers.
 ///
@@ -724,14 +861,47 @@ pub(crate) fn lower_m11_call_stmt(
 ) {
     let (callee, args, returning) = call_sig;
     let (c_hir, _) = lower_expr_with_cat(callee, ctx);
+    validate_literal_call_target_and_arity(&c_hir, args.len(), span, ctx);
+    let is_gnu = ctx.dialect.base_dialect == Dialect::Gnu;
     let lowered_args = args
         .iter()
         .map(|arg| match arg {
             CallArg::Omitted(_) => HirCallArg::Omitted,
             CallArg::Value { mode, expr, .. } => {
+                if let Some(fd_arg) = try_lower_file_connector_call_arg(expr, ctx) {
+                    return fd_arg;
+                }
                 let (e_hir, _) = lower_expr_with_cat(expr, ctx);
                 match mode {
-                    PassingMode::ByValue => HirCallArg::ByValue(e_hir),
+                    PassingMode::ByValue => {
+                        if is_gnu
+                            && let HirExpr::Place(ref pl) = e_hir
+                            && !matches!(
+                                pl.effective_ty.category(),
+                                DataCategory::Numeric | DataCategory::Index
+                            )
+                            && !matches!(
+                                pl.effective_ty,
+                                HirType::Pointer | HirType::ProgramPointer
+                            )
+                        {
+                            let item_name = ctx
+                                .layout
+                                .items
+                                .get(pl.item.as_u32() as usize)
+                                .and_then(|it| it.name)
+                                .and_then(|sym| ctx.interner.resolve_original(sym).ok())
+                                .unwrap_or("ITEM");
+                            ctx.sink.emit(Diagnostic::warning(
+                                DiagnosticCode::W0006GeneralWarning,
+                                WarningGroup::CallParams,
+                                Some(span),
+                                format!("BY CONTENT assumed for alphanumeric item '{item_name}'"),
+                            ));
+                            return HirCallArg::ByContent(e_hir);
+                        }
+                        HirCallArg::ByValue(e_hir)
+                    }
                     PassingMode::ByContent => HirCallArg::ByContent(e_hir),
                     PassingMode::ByReference => match e_hir {
                         HirExpr::Place(pl) => HirCallArg::ByReference(pl),

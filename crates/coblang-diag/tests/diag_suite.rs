@@ -751,5 +751,19 @@ fn intrinsic_cli_flags_and_sink_downgrade_coverage() -> Result<()> {
     qsink.downgrade_errors_since(0, WarningGroup::Obsolete);
     assert!(!qsink.has_errors());
     assert_eq!(qsink.diagnostics().len(), 0);
+
+    let mut lcfg = DialectConfig::for_dialect(Dialect::Gnu);
+    lcfg.apply_conf_key_value("literal-length", "512", "<test>", 1)?;
+    assert_eq!(lcfg.max_literal_length, 512);
+    assert!(
+        lcfg.apply_conf_key_value("literal-length", "0", "<test>", 1)
+            .is_err()
+    );
+    assert!(
+        lcfg.apply_conf_key_value("literal-length", "abc", "<test>", 1)
+            .is_err()
+    );
+    lcfg.apply_conf_key_value("relax-syntax-checks", "yes", "<test>", 1)?;
+    lcfg.apply_conf_key_value("relax-syntax-checks", "no", "<test>", 1)?;
     Ok(())
 }

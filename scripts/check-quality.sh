@@ -137,7 +137,8 @@ for metric in ("functions", "lines", "branches"):
 PY
 
 echo "==> [7/7] Running full ported test suite (gcobol + gnucobol + nist85 + canary) with ratchet..."
-cargo build --quiet -p coblang-rt-abi -p coblang-scaffold-driver --bin cobcrun-shim
-cargo run --quiet -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet -j 8
+cargo build --quiet -p coblang-rt-abi --lib
+cargo build --quiet -p coblang-scaffold-driver --bin cobcrun-shim
+cargo run --quiet -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet -j 16
 
 echo "All 7 quality gates passed (100% docs, strict lints, clean-room, 100% fn/line/branch coverage, full-suite ratchet)."

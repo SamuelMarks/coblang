@@ -317,6 +317,7 @@ PROCEDURE DIVISION.
 ";
     let mut cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
     cfg.indirect_redefines = RedefinesChainPolicy::IndirectAllowed;
+    cfg.larger_redefines = coblang_diag::FeatureDisposition::Warning;
     let (_, sink2023) = compile_with_cfg(chain_ok, &cfg)?;
     assert!(
         !sink2023.has_errors(),
@@ -617,7 +618,9 @@ fn synthetic_ast_edge_cases_duplicates_and_linkage() -> Result<()> {
         usage_count: 2,
         occurs_count: 2,
         value_count: 2,
+        value_form: coblang_syntax::ast::ValueKeywordForm::SingularValue,
         redefines_count: 2,
+        redefines_not_first: false,
     };
 
     // Unbounded group in LINKAGE to exercise `own_dim.max == u32::MAX` in `close_stack_to_level`.
@@ -629,6 +632,7 @@ fn synthetic_ast_edge_cases_duplicates_and_linkage() -> Result<()> {
         depending_on: Some(Vec::new()),
         keys: Vec::new(),
         indexed_by: vec![bogus, bogus],
+        meta: coblang_syntax::ast::OccursSyntaxMeta::default(),
         span: span(),
     });
     let mut lk_leaf = blank_entry(LevelNumber::Hierarchy(10), DataEntryName::Named(sym_beta));
@@ -684,6 +688,7 @@ fn synthetic_ast_edge_cases_renames_constants_and_conditions() -> Result<()> {
         depending_on: None,
         keys: Vec::new(),
         indexed_by: Vec::new(),
+        meta: coblang_syntax::ast::OccursSyntaxMeta::default(),
         span: span(),
     });
     let c78_no_val = blank_entry(LevelNumber::Constant78, DataEntryName::Named(s_k));
@@ -919,6 +924,7 @@ WORKING-STORAGE SECTION.
 66 REN-VAL RENAMES SUB-FIVE VALUE "AB".
 78 K-OCC OCCURS 2 VALUE 1.
 78 K-RED REDEFINES WS-SEC-TARGET VALUE 1.
+01 BAD-KEY-TBL OCCURS 2 ASCENDING KEY IS K-MISSING PIC X(2).
 LINKAGE SECTION.
 01 LK-REDEF REDEFINES WS-SEC-TARGET PIC X(4).
 PROCEDURE DIVISION.
@@ -951,7 +957,7 @@ WORKING-STORAGE SECTION.
 01 KEY-GRP.
    05 KEY-TBL OCCURS 1 TO 4 TIMES DEPENDING ON ODO-CNT
       ASCENDING KEY IS K-A
-      DESCENDING KEY IS K-B K-MISSING
+      DESCENDING KEY IS K-B
       INDEXED BY K-IDX.
       10 K-SUB.
          15 K-A PIC X(2).

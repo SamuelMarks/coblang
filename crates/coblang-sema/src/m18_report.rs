@@ -348,6 +348,7 @@ fn synthesize_rd_data_entries(
                 depending_on: None,
                 keys: Vec::new(),
                 indexed_by: Vec::new(),
+                meta: coblang_syntax::ast::OccursSyntaxMeta::default(),
                 span: g.span,
             })
         } else {
@@ -1462,6 +1463,86 @@ fn validate_and_lower_entry_lines(
     resolved
 }
 
+/// Aligns `OCCURS ... VARYING` variable bindings across nested report `OCCURS` levels.
+///
+/// # Arguments
+///
+/// * `outer_occ` - Mutable outer `OCCURS` specification on the subgroup.
+/// * `children` - Mutable child nodes of the subgroup.
+fn align_nested_occurs_varying(
+    outer_occ: &mut Option<HirReportOccursSpec>,
+    children: &mut [HirReportNodePlan],
+) {
+    let Some(outer) = outer_occ.as_mut() else {
+        return;
+    };
+    if outer.varying_place.is_none() {
+        return;
+    }
+    for child in children {
+        let child_occ = match child {
+            HirReportNodePlan::SubGroup(sg) => sg.occurs.as_mut(),
+            HirReportNodePlan::Elementary(el) => el.occurs.as_mut(),
+        };
+        if let Some(inner) = child_occ
+            && inner.varying_place.is_some()
+        {
+            std::mem::swap(&mut outer.varying_place, &mut inner.varying_place);
+            break;
+        }
+    }
+}
+
+/// Reverses multi-dimensional subscript lists inside a `REPORT SECTION` `PRESENT WHEN` [`HirCondition`].
+///
+/// # Arguments
+///
+/// * `cond` - Mutable lowered [`HirCondition`].
+fn reverse_present_when_subscripts_in_cond(cond: &mut HirCondition) {
+    match cond {
+        HirCondition::Not(inner) => reverse_present_when_subscripts_in_cond(inner),
+        HirCondition::And(lhs, rhs) | HirCondition::Or(lhs, rhs) => {
+            reverse_present_when_subscripts_in_cond(lhs);
+            reverse_present_when_subscripts_in_cond(rhs);
+        }
+        HirCondition::Compare { lhs, rhs, .. } => {
+            reverse_present_when_subscripts_in_expr(lhs);
+            reverse_present_when_subscripts_in_expr(rhs);
+        }
+        HirCondition::ClassCheck { expr, .. } => reverse_present_when_subscripts_in_expr(expr),
+        HirCondition::BoolConst(_) | HirCondition::Omitted { .. } | HirCondition::Switch { .. } => {
+        }
+    }
+}
+
+/// Reverses multi-dimensional subscript expressions inside a `REPORT SECTION` `PRESENT WHEN` [`HirExpr`].
+///
+/// # Arguments
+///
+/// * `expr` - Mutable lowered [`HirExpr`].
+fn reverse_present_when_subscripts_in_expr(expr: &mut HirExpr) {
+    match expr {
+        HirExpr::Place(pl) => {
+            for (sub_e, _) in &mut pl.subscripts {
+                reverse_present_when_subscripts_in_expr(sub_e);
+            }
+            if pl.subscripts.len() > 1 {
+                let rev_exprs: Vec<HirExpr> =
+                    pl.subscripts.iter().rev().map(|(e, _)| e.clone()).collect();
+                for ((slot, _), new_e) in pl.subscripts.iter_mut().zip(rev_exprs) {
+                    *slot = new_e;
+                }
+            }
+        }
+        HirExpr::Neg(inner) => reverse_present_when_subscripts_in_expr(inner),
+        HirExpr::Binary { lhs, rhs, .. } => {
+            reverse_present_when_subscripts_in_expr(lhs);
+            reverse_present_when_subscripts_in_expr(rhs);
+        }
+        _ => {}
+    }
+}
+
 /// Recursively lowers subordinate nodes `entries[start..end]` inside a report group.
 ///
 /// # Arguments
@@ -1507,8 +1588,8 @@ fn lower_group_children(
                 env.ctrl_lookup,
                 ctx,
             );
-            let occurs = lower_report_occurs(env.rd_idx, i, entry, ctx);
-            let sub_children = lower_group_children(
+            let mut occurs = lower_report_occurs(env.rd_idx, i, entry, ctx);
+            let mut sub_children = lower_group_children(
                 entries,
                 i + 1,
                 sub_end,
@@ -1517,6 +1598,7 @@ fn lower_group_children(
                 env,
                 ctx,
             );
+            align_nested_occurs_varying(&mut occurs, &mut sub_children);
             let name = match entry.name {
                 DataEntryName::Named(s) => Some(String::from(
                     ctx.interner.resolve_canonical(s).unwrap_or(""),
@@ -2024,7 +2106,10 @@ fn lower_present_gate(
             condition,
             ..
         } => {
-            let hc: HirCondition = lower_condition(condition, ctx);
+            let mut hc: HirCondition = lower_condition(condition, ctx);
+            if matches!(ctx.dialect.base_dialect, Dialect::Gnu | Dialect::Default) {
+                reverse_present_when_subscripts_in_cond(&mut hc);
+            }
             let base = HirReportPresentKind::Condition(Box::new(hc));
             match polarity {
                 ReportPresentPolarity::Present => base,

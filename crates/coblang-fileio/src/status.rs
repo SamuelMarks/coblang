@@ -5,7 +5,10 @@ use std::io::ErrorKind;
 
 use coblang_common::{CoblangError, FileStatusCode, FileStatusKind, Result};
 
-use crate::types::{AccessMode, CloseDisposition, FileOrganization, OpenMode, ReelMediumKind};
+use crate::types::{
+    AccessMode, CloseDisposition, FileOrganization, LineSequentialIoPolicy, OpenMode,
+    ReelMediumKind,
+};
 
 /// High-level ISO COBOL status class corresponding to the two-character `FILE STATUS` code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -311,8 +314,10 @@ pub const fn write_status_bytes(status: FileStatusCode, target: &mut [u8; 2]) {
 /// Context verb category used when mapping an OS [`std::io::Error`] to a [`FileStatusKind`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IoErrorContext {
-    /// Error occurred during `OPEN`.
+    /// Error occurred during `OPEN INPUT` or existing-file `OPEN`.
     Open,
+    /// Error occurred during file-creating `OPEN OUTPUT` / `OPEN EXTEND` (`NotFound` -> `"30"`).
+    OpenCreate,
     /// Error occurred during sequential `WRITE` (`StorageFull` -> `"34"`).
     SequentialWrite,
     /// Error occurred during keyed `RELATIVE` / `INDEXED` `WRITE` (`StorageFull` -> `"24"`).
@@ -346,12 +351,16 @@ pub fn classify_io_error(err: &std::io::Error, context: IoErrorContext) -> FileS
     match err.kind() {
         ErrorKind::NotFound => match context {
             IoErrorContext::Open => FileStatusKind::FileNotFound35,
-            IoErrorContext::SequentialWrite
+            IoErrorContext::OpenCreate
+            | IoErrorContext::SequentialWrite
             | IoErrorContext::KeyedWrite
             | IoErrorContext::GeneralIo => FileStatusKind::PermanentError30,
         },
+        ErrorKind::NotADirectory | ErrorKind::IsADirectory => FileStatusKind::PermanentError30,
         ErrorKind::PermissionDenied => match context {
-            IoErrorContext::Open => FileStatusKind::OpenPermissionDenied37,
+            IoErrorContext::Open | IoErrorContext::OpenCreate => {
+                FileStatusKind::OpenPermissionDenied37
+            }
             IoErrorContext::SequentialWrite
             | IoErrorContext::KeyedWrite
             | IoErrorContext::GeneralIo => FileStatusKind::PermanentError30,
@@ -359,7 +368,9 @@ pub fn classify_io_error(err: &std::io::Error, context: IoErrorContext) -> FileS
         ErrorKind::StorageFull | ErrorKind::WriteZero | ErrorKind::FileTooLarge => match context {
             IoErrorContext::SequentialWrite => FileStatusKind::SequentialBoundary34,
             IoErrorContext::KeyedWrite => FileStatusKind::BoundaryViolation24,
-            IoErrorContext::Open | IoErrorContext::GeneralIo => FileStatusKind::PermanentError30,
+            IoErrorContext::Open | IoErrorContext::OpenCreate | IoErrorContext::GeneralIo => {
+                FileStatusKind::PermanentError30
+            }
         },
         ErrorKind::WouldBlock => FileStatusKind::RecordLocked51,
         ErrorKind::UnexpectedEof | ErrorKind::InvalidData | ErrorKind::BrokenPipe => {
@@ -647,6 +658,21 @@ impl ConnectorStateMachine {
     /// * `requested` - Requested [`OpenMode`].
     #[must_use]
     pub fn precheck_open(&mut self, requested: OpenMode) -> PrecheckOutcome {
+        self.precheck_open_with_ls_io(requested, LineSequentialIoPolicy::ForbidIo37)
+    }
+
+    /// Validates pre-`OPEN` lifecycle and mode-combination legality with an explicit [`LineSequentialIoPolicy`].
+    ///
+    /// # Arguments
+    ///
+    /// * `requested` - Requested [`OpenMode`].
+    /// * `ls_io_policy` - Policy governing `OPEN I-O` on `LINE SEQUENTIAL` connectors.
+    #[must_use]
+    pub fn precheck_open_with_ls_io(
+        &mut self,
+        requested: OpenMode,
+        ls_io_policy: LineSequentialIoPolicy,
+    ) -> PrecheckOutcome {
         match self.lifecycle {
             ConnectorLifecycle::ClosedWithLock => {
                 self.last_status = FileStatusKind::ClosedWithLock38;
@@ -662,7 +688,9 @@ impl ConnectorStateMachine {
         let mode_supported = match self.organization {
             FileOrganization::Sequential => self.access_mode == AccessMode::Sequential,
             FileOrganization::LineSequential => {
-                self.access_mode == AccessMode::Sequential && requested != OpenMode::Io
+                self.access_mode == AccessMode::Sequential
+                    && (requested != OpenMode::Io
+                        || ls_io_policy == LineSequentialIoPolicy::AllowInPlaceRewrite)
             }
             FileOrganization::Relative | FileOrganization::Indexed => match requested {
                 OpenMode::Extend => self.access_mode == AccessMode::Sequential,
@@ -891,4 +919,29 @@ impl ConnectorStateMachine {
         self.prior_read = None;
         self.record_status(status)
     }
+
+    /// Records an implementation-extended two-character ASCII [`FileStatusCode`] (such as `"06"`,
+    /// `"09"`, `"31"`, or `"71"`).
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Two printable ASCII status bytes.
+    pub fn record_ascii_status(&mut self, bytes: [u8; 2]) -> FileStatusCode {
+        let code = make_status_code(bytes);
+        self.last_status = code
+            .kind()
+            .unwrap_or(FileStatusKind::ImplementationDefined91);
+        code
+    }
+}
+
+/// Constructs a [`FileStatusCode`] from two printable ASCII status bytes, falling back to `"91"`.
+///
+/// # Arguments
+///
+/// * `bytes` - Two ASCII status characters (e.g. `*b"31"`, `*b"06"`, `*b"09"`, `*b"71"`).
+#[must_use]
+pub fn make_status_code(bytes: [u8; 2]) -> FileStatusCode {
+    FileStatusCode::try_from_ascii(bytes)
+        .unwrap_or_else(|_| FileStatusKind::ImplementationDefined91.code())
 }

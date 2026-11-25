@@ -25,7 +25,8 @@ pub use codecs::{
     },
     float::{
         Decimal64Bid, Decimal128Bid, FloatBinary128, decode_comp1_ne, decode_comp2_ne,
-        encode_comp1_ne, encode_comp2_ne, pack_dpd_declet, unpack_dpd_declet,
+        encode_comp1_ne, encode_comp2_ne, format_f32_general, format_f64_general,
+        format_f64_ibm_hfp, pack_dpd_declet, unpack_dpd_declet,
     },
     packed::{
         PackedKind, PackedLayout, PackedSignPolicy, decode_packed, encode_packed,
@@ -37,5 +38,7 @@ pub use codecs::{
     },
 };
 pub use fixed_decimal::{FixedDecimal, HighOrderPolicy, SignednessPolicy};
-pub use rounding::{RoundingMode, SizeErrorStatus, round_quotient_with_remainder};
+pub use rounding::{
+    ArithmeticDialectMode, RoundingMode, SizeErrorStatus, round_quotient_with_remainder,
+};
 pub use wide_int::{DecimalSign, SignedInt256, Uint256};

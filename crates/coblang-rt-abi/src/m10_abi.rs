@@ -83,6 +83,15 @@ pub unsafe extern "C" fn coblang_rt_accept(
     else {
         return -1;
     };
+    if source == RuntimeAcceptSource::ConsoleLine {
+        return execute_console_field_accept(
+            buf,
+            spec_bytes,
+            &mut stdin_lock,
+            &mut stderr,
+            &mut host_env,
+        );
+    }
     with_global_runtime(|rt| {
         rt.execute_accept(
             source,
@@ -90,6 +99,91 @@ pub unsafe extern "C" fn coblang_rt_accept(
             &mut stdin_lock,
             &mut stderr,
             &mut host_env,
+        )
+    })
+    .map_or(-1, AcceptFlowOutcome::to_abi_code)
+}
+
+/// Executes `ACCEPT dst` from `ConsoleLine`, supporting ISO COBOL-85 80-column record continuation
+/// into receiving items wider than 80 bytes and left-aligned character transfer into unsigned zoned fields.
+///
+/// # Arguments
+///
+/// * `buf` - Mutable destination field storage slice.
+/// * `spec_bytes` - Serialized [`coblang_rt_core::desc_codec::RuntimeFieldSpec`] bytes.
+/// * `stdin_in` - Buffered standard input stream.
+/// * `stderr_out` - Standard error stream.
+/// * `host_env` - Host environment lookup closure.
+fn execute_console_field_accept(
+    buf: &mut [u8],
+    spec_bytes: &[u8],
+    stdin_in: &mut dyn io::BufRead,
+    stderr_out: &mut dyn io::Write,
+    host_env: &mut dyn FnMut(&str) -> Option<String>,
+) -> i32 {
+    let Ok(spec) = coblang_rt_core::desc_codec::decode_field_spec(spec_bytes) else {
+        return -1;
+    };
+    let mut raw_line = String::new();
+    let Ok(first_n) = stdin_in.read_line(&mut raw_line) else {
+        return -1;
+    };
+    if first_n == 0 {
+        let mut empty_in = io::Cursor::new(Vec::<u8>::new());
+        return with_global_runtime(|rt| {
+            rt.execute_accept(
+                RuntimeAcceptSource::ConsoleLine,
+                AcceptTargetDest::Field { buf, spec_bytes },
+                &mut empty_in,
+                stderr_out,
+                host_env,
+            )
+        })
+        .map_or(-1, AcceptFlowOutcome::to_abi_code);
+    }
+    let first_clean = raw_line.trim_end_matches(['\r', '\n']);
+    let mut last_clean_len = first_clean.len();
+    let mut collected = Vec::from(first_clean.as_bytes());
+    while buf.len() > 80 && collected.len() < buf.len() && last_clean_len == 80 {
+        let mut next_line = String::new();
+        let Ok(n) = stdin_in.read_line(&mut next_line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let next_clean = next_line.trim_end_matches(['\r', '\n']);
+        last_clean_len = next_clean.len();
+        collected.extend_from_slice(next_clean.as_bytes());
+    }
+    if matches!(
+        spec.desc.ty,
+        coblang_hir::HirType::ZonedDecimal {
+            sign: coblang_hir::NumericSignSpec::Unsigned,
+            ..
+        }
+    ) && let Some(prefix) = collected.get(..buf.len())
+        && !prefix.is_empty()
+        && prefix.iter().all(u8::is_ascii_digit)
+    {
+        if spec.desc.overpunch == coblang_decimal::OverpunchDialect::EbcdicIbm {
+            for (dst_b, &src_b) in buf.iter_mut().zip(prefix) {
+                *dst_b = 0xF0 + (src_b - b'0');
+            }
+        } else {
+            buf.copy_from_slice(prefix);
+        }
+        return AcceptFlowOutcome::Succeeded.to_abi_code();
+    }
+    collected.push(b'\n');
+    let mut replay = io::Cursor::new(collected);
+    with_global_runtime(|rt| {
+        rt.execute_accept(
+            RuntimeAcceptSource::ConsoleLine,
+            AcceptTargetDest::Field { buf, spec_bytes },
+            &mut replay,
+            stderr_out,
+            host_env,
         )
     })
     .map_or(-1, AcceptFlowOutcome::to_abi_code)
@@ -464,12 +558,13 @@ pub extern "C" fn coblang_rt_insp_clear_win() {
     with_global_runtime(|rt| rt.m10_staging_mut().inspect_clear_window());
 }
 
-/// Stages an `AFTER INITIAL` (`is_before == 0`) or `BEFORE INITIAL` (`is_before != 0`) window bound.
+/// Stages an `AFTER INITIAL` (`is_before == 0`), `BEFORE INITIAL` (`is_before == 1`), or
+/// `INSPECT` scan direction (`is_before == 2`, `op_kind` -> [`coblang_pic::InspectDirection`]).
 ///
 /// # Arguments
 ///
-/// * `is_before` - `0` for `AFTER`, non-zero for `BEFORE`.
-/// * `op_kind` - `1` for `FigurativeByte`, `0` for `Bytes`.
+/// * `is_before` - `0` for `AFTER`, `1` for `BEFORE`, `2` to set [`coblang_pic::InspectDirection`].
+/// * `op_kind` - `1` for `FigurativeByte`, `2` for `FigurativeAll`, `0` for `Bytes` (or direction code when `is_before == 2`).
 /// * `ptr` - Operand bytes pointer.
 /// * `len` - Operand byte length.
 /// * `spec_ptr` - Optional serialized field spec pointer.
@@ -491,6 +586,11 @@ pub unsafe extern "C" fn coblang_rt_insp_set_win(
     spec_ptr: *const u8,
     spec_len: usize,
 ) -> i32 {
+    if is_before == 2 {
+        let dir = coblang_pic::InspectDirection::from_abi_code(op_kind);
+        with_global_runtime(|rt| rt.m10_staging_mut().inspect_set_direction(dir));
+        return 0;
+    }
     // SAFETY: Validated via `read_raw_slice`.
     let Ok(raw) = (unsafe { read_raw_slice(ptr, len, "coblang_rt_insp_set_win", "ptr") }) else {
         return -1;
@@ -792,4 +892,100 @@ pub unsafe extern "C" fn coblang_rt_utf8_refmod_len(
         return 0;
     };
     coblang_rt_core::field_ops::utf8_refmod_byte_length(bytes, byte_off, char_count)
+}
+
+#[cfg(test)]
+mod m10e_tests {
+    use core::ptr;
+
+    use coblang_decimal::PackedSignPolicy;
+    use coblang_hir::HirType;
+    use coblang_pic::MoveFieldDesc;
+    use coblang_rt_core::desc_codec::{RuntimeFieldSpec, encode_field_spec};
+
+    use super::{
+        coblang_rt_insp_begin, coblang_rt_insp_clear_win, coblang_rt_insp_convert,
+        coblang_rt_insp_exec, coblang_rt_insp_get_delta, coblang_rt_insp_push_replace,
+        coblang_rt_insp_push_tally, coblang_rt_insp_set_op, coblang_rt_insp_set_win,
+        coblang_rt_str_begin, coblang_rt_str_set_dst_spec, coblang_rt_utf8_refmod_len,
+        coblang_rt_utf8_refmod_off,
+    };
+
+    /// Verifies `INSPECT BACKWARD` C-ABI staging (`is_before == 2`), `str_set_dst_spec`, and UTF-8 refmod helpers.
+    #[test]
+    #[expect(
+        unsafe_code,
+        reason = "Unit test invoking audited M10 C-ABI functions."
+    )]
+    fn inspect_backward_abi_and_utf8_refmod_entrypoints() {
+        coblang_rt_insp_begin(1);
+        coblang_rt_insp_clear_win();
+        let pat = b"AB";
+        let by = b"XY";
+        let mut target = *b"ABXAB";
+        // SAFETY: Valid slices and null zero-length specs.
+        unsafe {
+            assert_eq!(
+                coblang_rt_insp_set_win(2, 1, ptr::null(), 0, ptr::null(), 0),
+                0
+            );
+            assert_eq!(
+                coblang_rt_insp_set_op(0, 0, pat.as_ptr(), pat.len(), ptr::null(), 0),
+                0
+            );
+            assert_eq!(
+                coblang_rt_insp_set_op(1, 0, by.as_ptr(), by.len(), ptr::null(), 0),
+                0
+            );
+            coblang_rt_insp_push_tally(0, 2);
+            coblang_rt_insp_push_replace(2);
+            assert_eq!(
+                coblang_rt_insp_exec(target.as_mut_ptr(), target.len(), ptr::null(), 0),
+                0
+            );
+            assert_eq!(coblang_rt_insp_get_delta(0), 1);
+            assert_eq!(&target, b"ABXXY");
+
+            assert_eq!(
+                coblang_rt_insp_set_win(2, 1, ptr::null(), 0, ptr::null(), 0),
+                0
+            );
+            assert_eq!(
+                coblang_rt_insp_set_op(0, 0, b"XY".as_ptr(), 2, ptr::null(), 0),
+                0
+            );
+            assert_eq!(
+                coblang_rt_insp_set_op(1, 0, b"xy".as_ptr(), 2, ptr::null(), 0),
+                0
+            );
+            assert_eq!(
+                coblang_rt_insp_convert(target.as_mut_ptr(), target.len(), ptr::null(), 0),
+                0
+            );
+            assert_eq!(&target, b"ABXxy");
+
+            coblang_rt_str_begin();
+            let u8_spec = encode_field_spec(&RuntimeFieldSpec {
+                desc: MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 4 }),
+                packed_sign_rule: PackedSignPolicy::Gnu,
+            });
+            assert_eq!(
+                coblang_rt_str_set_dst_spec(u8_spec.as_ptr(), u8_spec.len()),
+                0
+            );
+            assert_eq!(coblang_rt_str_set_dst_spec(ptr::null(), 1), -1);
+
+            let utf8_s = "aé中".as_bytes();
+            assert_eq!(
+                coblang_rt_utf8_refmod_off(utf8_s.as_ptr(), utf8_s.len(), 2),
+                1
+            );
+            assert_eq!(coblang_rt_utf8_refmod_off(ptr::null(), 1, 1), 0);
+            assert_eq!(
+                coblang_rt_utf8_refmod_len(utf8_s.as_ptr(), utf8_s.len(), 1, 2),
+                5
+            );
+            assert_eq!(coblang_rt_utf8_refmod_len(ptr::null(), 1, 0, 1), 0);
+        }
+    }
 }

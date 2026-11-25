@@ -1,23 +1,32 @@
-//! ISO COBOL Compiler Directing Facility (`>>DEFINE`, `>>IF`, `>>EVALUATE`, `>>TURN`, `*CBL`).
+//! ISO COBOL Compiler Directing Facility (`>>DEFINE`, `>>IF`, `>>EVALUATE`, `>>TURN`, `CONTROL DIVISION`, `$SET`, `$XFD`).
 
 use std::collections::BTreeMap;
 
-use coblang_common::SourceSpan;
-use coblang_diag::{Diagnostic, DiagnosticCode, DiagnosticSink, DpcInDataMode};
+use coblang_common::{Dialect, SourceSpan};
+use coblang_diag::{
+    Diagnostic, DiagnosticCode, DiagnosticSink, DialectConfig, DpcInDataMode, FeatureDisposition,
+    WarningGroup,
+};
 
-use crate::format::NormalizedLine;
+use crate::format::{LineIndicator, NormalizedLine};
 
 /// Double-quote character (`0x22`).
 const DQ: char = '"';
 /// Single-quote character (`0x27`).
 const SQ: char = '\u{0027}';
+/// Maximum total byte length of a `$XFD` directive body (`72`).
+const MAX_XFD_BODY_BYTES: usize = 72;
+/// Maximum byte length of a `$XFD NAME=<ident>` field name (`63`).
+const MAX_XFD_NAME_BYTES: usize = 63;
+/// Maximum byte length of a `$XFD DATE "<fmt>"` format mask (`31`).
+const MAX_XFD_DATE_FMT_BYTES: usize = 31;
 
-/// Compile-time value bound to a `>>DEFINE` compilation variable.
+/// Compile-time value bound to a `>>DEFINE` or `$SET CONSTANT` compilation variable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CdfValue {
-    /// Explicitly undefined (`>>DEFINE name AS OFF`).
+    /// Explicitly undefined (`>>DEFINE name AS OFF` or unbound `PARAMETER`).
     Unset,
-    /// Defined without an explicit value (`-DFOO` or `>>DEFINE FOO AS PARAMETER`).
+    /// Defined without an explicit value (`-DFOO` or `>>DEFINE FOO`).
     DefinedUnit,
     /// Signed integer constant (`>>DEFINE VER AS 2023`).
     Integer(i128),
@@ -57,20 +66,46 @@ pub struct DpcInDataRecord {
 }
 
 /// Mutable state for ISO CDF variables, `>>PUSH`/`>>POP` stacks, and `>>TURN` records.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CdfEnv {
     /// Active compilation variable table keyed by uppercase identifier.
     vars: BTreeMap<String, CdfValue>,
-    /// Active raw replacement text for `>>DEFINE name AS <value>` variables.
+    /// Active raw replacement text for `>>DEFINE` / `$SET CONSTANT` variables.
     raw_tokens: BTreeMap<String, String>,
+    /// External `-D` / environment parameter table queried by `>>DEFINE ... AS PARAMETER`.
+    external_params: BTreeMap<String, CdfValue>,
     /// Saved variable snapshots pushed by `>>PUSH`.
     saved_stack: Vec<(BTreeMap<String, CdfValue>, BTreeMap<String, String>)>,
+    /// Active dialect disposition for `>>DEFINE CONSTANT` (`define-constant-directive`).
+    define_constant_disp: FeatureDisposition,
+    /// Active dialect disposition for `CONTROL DIVISION` (`control-division`).
+    control_division_disp: FeatureDisposition,
+    /// Human-readable standard label for dialect conformance diagnostics.
+    dialect_label: String,
     /// Ordered log of `>>TURN` directives encountered in active compilation branches.
     pub turn_records: Vec<TurnDirectiveRecord>,
     /// Ordered log of `$SET DPC-IN-DATA` directives encountered in active compilation branches.
     pub dpc_in_data_records: Vec<DpcInDataRecord>,
-    /// Compile-time messages emitted by `>>DISPLAY`.
+    /// Compile-time messages emitted by `>>DISPLAY` and `$DISPLAY`.
     pub display_messages: Vec<String>,
+}
+
+impl Default for CdfEnv {
+    /// Returns an empty [`CdfEnv`] with permissive standalone defaults.
+    fn default() -> Self {
+        Self {
+            vars: BTreeMap::new(),
+            raw_tokens: BTreeMap::new(),
+            external_params: BTreeMap::new(),
+            saved_stack: Vec::new(),
+            define_constant_disp: FeatureDisposition::Ok,
+            control_division_disp: FeatureDisposition::Ok,
+            dialect_label: String::from("GnuCOBOL"),
+            turn_records: Vec::new(),
+            dpc_in_data_records: Vec::new(),
+            display_messages: Vec::new(),
+        }
+    }
 }
 
 impl CdfEnv {
@@ -87,11 +122,58 @@ impl CdfEnv {
     /// * `initial` - Slice of `(name, CdfValue)` pairs.
     #[must_use]
     pub fn with_defines(initial: &[(String, CdfValue)]) -> Self {
+        Self::with_defines_and_env(initial, &[])
+    }
+
+    /// Initializes a [`CdfEnv`] with CLI `-D` definitions and ambient `(KEY, VALUE)` environment pairs.
+    ///
+    /// # Arguments
+    ///
+    /// * `initial` - Slice of CLI `-D` `(name, CdfValue)` pairs.
+    /// * `env_vars` - Ambient compilation environment variables available to `AS PARAMETER`.
+    #[must_use]
+    pub fn with_defines_and_env(
+        initial: &[(String, CdfValue)],
+        env_vars: &[(String, String)],
+    ) -> Self {
         let mut env = Self::new();
+        for (k, v) in env_vars {
+            if !k.is_empty() {
+                env.external_params
+                    .insert(k.to_ascii_uppercase(), parse_external_param_str(v));
+            }
+        }
         for (k, v) in initial {
-            env.vars.insert(k.to_ascii_uppercase(), v.clone());
+            if k.is_empty() {
+                continue;
+            }
+            let up = k.to_ascii_uppercase();
+            if let Some(raw) = cdf_value_to_raw_token(v) {
+                env.raw_tokens.insert(up.clone(), raw);
+            }
+            env.vars.insert(up.clone(), v.clone());
+            env.external_params.insert(up, v.clone());
         }
         env
+    }
+
+    /// Applies [`DialectConfig`] feature dispositions (`define-constant-directive`, `control-division`).
+    ///
+    /// # Arguments
+    ///
+    /// * `dialect_cfg` - Active [`DialectConfig`].
+    pub fn configure_dialect(&mut self, dialect_cfg: &DialectConfig) {
+        self.define_constant_disp = dialect_cfg
+            .feature_rules
+            .get("define-constant-directive")
+            .copied()
+            .unwrap_or(FeatureDisposition::Ok);
+        self.control_division_disp = dialect_cfg
+            .feature_rules
+            .get("control-division")
+            .copied()
+            .unwrap_or(FeatureDisposition::Unconformable);
+        self.dialect_label = String::from(format_dialect_standard_name(dialect_cfg.base_dialect));
     }
 
     /// Queries the current [`CdfValue`] of `name` (case-insensitive).
@@ -106,7 +188,7 @@ impl CdfEnv {
             .filter(|v| **v != CdfValue::Unset)
     }
 
-    /// Queries the active raw replacement text of `name` from `>>DEFINE name AS <value>`.
+    /// Queries the active raw replacement text of `name` from `>>DEFINE` / `$SET CONSTANT`.
     ///
     /// # Arguments
     ///
@@ -125,14 +207,69 @@ impl CdfEnv {
     /// * `name` - Variable identifier.
     /// * `val` - New [`CdfValue`].
     pub fn set(&mut self, name: &str, val: CdfValue) {
-        self.vars.insert(name.to_ascii_uppercase(), val);
+        let up = name.to_ascii_uppercase();
+        if let Some(raw) = cdf_value_to_raw_token(&val) {
+            self.raw_tokens.insert(up.clone(), raw);
+        } else {
+            let _ = self.raw_tokens.remove(&up);
+        }
+        self.vars.insert(up, val);
+    }
+}
+
+/// Formats a [`Dialect`] into `cobc`-compatible standard prose (`"GnuCOBOL"`, `"COBOL 2002"`, etc.).
+///
+/// # Arguments
+///
+/// * `dialect` - Active [`Dialect`].
+#[must_use]
+const fn format_dialect_standard_name(dialect: Dialect) -> &'static str {
+    match dialect {
+        Dialect::Cobol85 => "COBOL 85",
+        Dialect::Cobol2002 => "COBOL 2002",
+        Dialect::Cobol2014 => "COBOL 2014",
+        Dialect::Cobol2023 => "COBOL 2023",
+        Dialect::Gnu | Dialect::Default => "GnuCOBOL",
+        Dialect::Ibm => "IBM COBOL",
+        Dialect::MicroFocus => "Micro Focus COBOL",
+        Dialect::Bs2000 => "BS2000 COBOL",
+        Dialect::Acu => "ACUCOBOL-GT",
+        Dialect::XOpen => "X/Open COBOL",
+    }
+}
+
+/// Converts a raw environment string value into a [`CdfValue`].
+///
+/// # Arguments
+///
+/// * `raw` - Raw environment variable string.
+#[must_use]
+fn parse_external_param_str(raw: &str) -> CdfValue {
+    if let Ok(n) = raw.trim().parse::<i128>() {
+        CdfValue::Integer(n)
+    } else {
+        CdfValue::Text(String::from(raw))
+    }
+}
+
+/// Formats a [`CdfValue`] as its raw COBOL token text for source-level constant substitution.
+///
+/// # Arguments
+///
+/// * `val` - Bound [`CdfValue`].
+#[must_use]
+fn cdf_value_to_raw_token(val: &CdfValue) -> Option<String> {
+    match val {
+        CdfValue::Unset | CdfValue::DefinedUnit => None,
+        CdfValue::Integer(n) => Some(n.to_string()),
+        CdfValue::Text(s) => Some(format!(r#""{}""#, s.replace(DQ, r#""""#))),
     }
 }
 
 /// Conditional frame on the `>>IF` / `>>EVALUATE` nesting stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CondFrame {
-    /// `>>IF` block (`parent_active`, `branch_taken`, `currently_active`).
+    /// `>>IF` block (`parent_active`, `matched_any`, `current_active`).
     If {
         /// Whether enclosing outer blocks are active.
         parent_active: BranchActivity,
@@ -141,7 +278,7 @@ enum CondFrame {
         /// Whether lines in the current arm should be emitted.
         current_active: BranchActivity,
     },
-    /// `>>EVALUATE` block (`parent_active`, `subject_int_or_true`, `matched_any`, `current_active`).
+    /// `>>EVALUATE` block (`parent_active`, `subject`, `matched_any`, `current_active`).
     Evaluate {
         /// Whether enclosing outer blocks are active.
         parent_active: BranchActivity,
@@ -172,7 +309,7 @@ enum BranchMatchState {
     Matched,
 }
 
-/// Evaluates CDF directives (`>>...`, `*CONTROL`, `*CBL`) and filters inactive conditional lines.
+/// Evaluates CDF directives (`>>...`, `$SET`, `$DISPLAY`, `$XFD`, `*CONTROL`, `CONTROL DIVISION`) and filters lines.
 ///
 /// # Arguments
 ///
@@ -192,7 +329,7 @@ pub fn process_cdf_lines(
         let trimmed = line.code.trim();
         let active = current_branch_active(&stack);
 
-        if line.indicator == crate::format::LineIndicator::VendorDirectiveDollar {
+        if line.indicator == LineIndicator::VendorDirectiveDollar {
             if active == BranchActivity::Active {
                 handle_vendor_dollar_directive(trimmed, line.span, env, sink);
             }
@@ -215,9 +352,9 @@ pub fn process_cdf_lines(
         if active == BranchActivity::Active {
             if matches!(
                 line.indicator,
-                crate::format::LineIndicator::CommentAsterisk
-                    | crate::format::LineIndicator::CommentSlashPageEject
-                    | crate::format::LineIndicator::FloatingComment
+                LineIndicator::CommentAsterisk
+                    | LineIndicator::CommentSlashPageEject
+                    | LineIndicator::FloatingComment
             ) || env.raw_tokens.is_empty()
             {
                 out.push(line.clone());
@@ -238,7 +375,151 @@ pub fn process_cdf_lines(
             String::from("unterminated `>>IF` or `>>EVALUATE` conditional compilation block"),
         ));
     }
+
+    process_control_division(&out, env, sink)
+}
+
+/// Active state while scanning an optional GCOS `CONTROL DIVISION` header before `IDENTIFICATION DIVISION`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlDivState {
+    /// Before seeing any division header.
+    Initial,
+    /// Inside `CONTROL DIVISION.` before any section header.
+    InControlHeader,
+    /// Inside `SUBSTITUTION SECTION.` (retaining `REPLACE` statements).
+    InSubstitutionSection,
+    /// Inside `DEFAULT SECTION.` (diagnosing unimplemented `ACCEPT`/`DISPLAY` clauses).
+    InDefaultSection,
+    /// Past `IDENTIFICATION DIVISION` / normal program body.
+    Done,
+}
+
+/// Processes GCOS `CONTROL DIVISION` (`SUBSTITUTION SECTION` & `DEFAULT SECTION`) when present.
+///
+/// # Arguments
+///
+/// * `lines` - Active normalized lines after CDF filtering.
+/// * `env` - Active [`CdfEnv`] carrying `control_division_disp` and `dialect_label`.
+/// * `sink` - [`DiagnosticSink`] receiving conformance and `DEFAULT SECTION` diagnostics.
+#[must_use]
+fn process_control_division(
+    lines: &[NormalizedLine],
+    env: &CdfEnv,
+    sink: &mut DiagnosticSink,
+) -> Vec<NormalizedLine> {
+    let mut state = ControlDivState::Initial;
+    let mut out = Vec::with_capacity(lines.len());
+
+    for line in lines {
+        if line.code.trim().is_empty() {
+            out.push(line.clone());
+            continue;
+        }
+        let words = leading_two_upper_words(&line.code);
+        let pair = (words.0.as_str(), words.1.as_str());
+        match state {
+            ControlDivState::Initial => {
+                if pair == ("CONTROL", "DIVISION") {
+                    emit_control_division_disposition(env, line.span, sink);
+                    state = ControlDivState::InControlHeader;
+                } else {
+                    state = ControlDivState::Done;
+                    out.push(line.clone());
+                }
+            }
+            ControlDivState::InControlHeader
+            | ControlDivState::InSubstitutionSection
+            | ControlDivState::InDefaultSection => {
+                if pair.1 == "DIVISION"
+                    && matches!(
+                        pair.0,
+                        "IDENTIFICATION" | "ID" | "ENVIRONMENT" | "DATA" | "PROCEDURE"
+                    )
+                {
+                    state = ControlDivState::Done;
+                    out.push(line.clone());
+                } else if pair == ("SUBSTITUTION", "SECTION") {
+                    state = ControlDivState::InSubstitutionSection;
+                } else if pair == ("DEFAULT", "SECTION") {
+                    state = ControlDivState::InDefaultSection;
+                } else if state == ControlDivState::InSubstitutionSection
+                    || (state == ControlDivState::InControlHeader && pair.0 == "REPLACE")
+                {
+                    out.push(line.clone());
+                } else if state == ControlDivState::InDefaultSection
+                    && matches!(pair.0, "ACCEPT" | "DISPLAY")
+                {
+                    sink.emit(Diagnostic::warning(
+                        DiagnosticCode::W0006GeneralWarning,
+                        WarningGroup::Unfinished,
+                        Some(line.span),
+                        format!("{} statement in DEFAULT SECTION is not implemented", pair.0),
+                    ));
+                }
+            }
+            ControlDivState::Done => out.push(line.clone()),
+        }
+    }
     out
+}
+
+/// Extracts the first two uppercase words (stripping trailing periods) from `code`.
+///
+/// # Arguments
+///
+/// * `code` - Normalized line code slice.
+#[must_use]
+fn leading_two_upper_words(code: &str) -> (String, String) {
+    let mut iter = code
+        .split(|c: char| c.is_ascii_whitespace() || c == '.')
+        .filter(|s| !s.is_empty());
+    let first = iter.next().unwrap_or("").to_ascii_uppercase();
+    let second = iter.next().unwrap_or("").to_ascii_uppercase();
+    (first, second)
+}
+
+/// Emits dialect conformance diagnostics for `CONTROL DIVISION` according to `env.control_division_disp`.
+///
+/// # Arguments
+///
+/// * `env` - Active [`CdfEnv`].
+/// * `span` - `CONTROL DIVISION` header [`SourceSpan`].
+/// * `sink` - [`DiagnosticSink`].
+fn emit_control_division_disposition(env: &CdfEnv, span: SourceSpan, sink: &mut DiagnosticSink) {
+    match env.control_division_disp {
+        FeatureDisposition::Ok | FeatureDisposition::Ignore => {}
+        FeatureDisposition::Unconformable | FeatureDisposition::Error => {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(span),
+                format!("CONTROL DIVISION does not conform to {}", env.dialect_label),
+            ));
+        }
+        FeatureDisposition::Archaic => {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0001Archaic,
+                WarningGroup::Obsolete,
+                Some(span),
+                format!("CONTROL DIVISION is archaic in {}", env.dialect_label),
+            ));
+        }
+        FeatureDisposition::Obsolete => {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0002Obsolete,
+                WarningGroup::Obsolete,
+                Some(span),
+                format!("CONTROL DIVISION is obsolete in {}", env.dialect_label),
+            ));
+        }
+        FeatureDisposition::Warning => {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::Obsolete,
+                Some(span),
+                String::from("CONTROL DIVISION used"),
+            ));
+        }
+    }
 }
 
 /// Returns whether the innermost conditional compilation branch is active.
@@ -270,36 +551,120 @@ fn is_cbl_control_directive(trimmed: &str) -> bool {
         || upper == "*CBL"
 }
 
-/// Processes Micro Focus / IBM `$SET ...` directives (`BOUND`, `NOBOUND`, `NO-BOUND`, `SSRANGE`, `NOSSRANGE`).
+/// Processes `$SET`, `$DISPLAY`, and `$XFD` vendor directives.
 ///
 /// # Arguments
 ///
 /// * `trimmed` - Trimmed directive text following `$`.
 /// * `span` - Directive [`SourceSpan`].
-/// * `env` - Mutable [`CdfEnv`] receiving synthesized [`TurnDirectiveRecord`]s.
-/// * `sink` - [`DiagnosticSink`] receiving malformed directive option errors.
+/// * `env` - Mutable [`CdfEnv`].
+/// * `sink` - [`DiagnosticSink`].
 fn handle_vendor_dollar_directive(
     trimmed: &str,
     span: SourceSpan,
     env: &mut CdfEnv,
     sink: &mut DiagnosticSink,
 ) {
-    let upper = trimmed.to_ascii_uppercase();
-    let Some(rest) = upper.strip_prefix("SET") else {
+    let kw_len = trimmed
+        .find(|c: char| !c.is_ascii_alphabetic() && c != '-')
+        .unwrap_or(trimmed.len());
+    let kw = trimmed.get(..kw_len).unwrap_or("").to_ascii_uppercase();
+    let rest = trimmed.get(kw_len..).unwrap_or("").trim();
+
+    match kw.as_str() {
+        "DISPLAY" => {
+            env.display_messages
+                .push(String::from(rest.trim_matches(DQ).trim_matches(SQ)));
+        }
+        "XFD" => validate_xfd_directive(trimmed, rest, span, sink),
+        "SET" => handle_dollar_set_options(rest, span, env, sink),
+        _ => {}
+    }
+}
+
+/// Validates `$XFD` directive total length (`<= 72`) and `DATE "..."` format length (`<= 31`).
+///
+/// # Arguments
+///
+/// * `full_trimmed` - Full text following `$` (`"XFD ..."`).
+/// * `rest` - Arguments following `XFD`.
+/// * `span` - Directive [`SourceSpan`].
+/// * `sink` - [`DiagnosticSink`].
+fn validate_xfd_directive(
+    full_trimmed: &str,
+    rest: &str,
+    span: SourceSpan,
+    sink: &mut DiagnosticSink,
+) {
+    let tokens = tokenize_cdf_words(rest);
+    if tokens
+        .first()
+        .is_some_and(|w| w.eq_ignore_ascii_case("DATE"))
+        && let Some(fmt_tok) = tokens.get(1)
+    {
+        let unquoted = fmt_tok.trim_matches(DQ).trim_matches(SQ);
+        if unquoted.len() > MAX_XFD_DATE_FMT_BYTES {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0001Preprocessor,
+                Some(span),
+                String::from("DATE format too long"),
+            ));
+            return;
+        }
+    }
+    let name_overlong = rest
+        .split_whitespace()
+        .find_map(|w| {
+            let (k, v) = w.split_once('=')?;
+            k.eq_ignore_ascii_case("NAME").then_some(v.len())
+        })
+        .is_some_and(|len| len > MAX_XFD_NAME_BYTES);
+
+    if name_overlong || full_trimmed.len() > MAX_XFD_BODY_BYTES {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0001Preprocessor,
+            Some(span),
+            String::from("XFD directive too long"),
+        ));
+    }
+}
+
+/// Processes `$SET ...` options (`CONSTANT`, `SSRANGE`, `BOUND`, `DPC-IN-DATA`, `ODOSLIDE`).
+///
+/// # Arguments
+///
+/// * `rest` - Arguments following `$SET`.
+/// * `span` - Directive [`SourceSpan`].
+/// * `env` - Mutable [`CdfEnv`].
+/// * `sink` - [`DiagnosticSink`].
+fn handle_dollar_set_options(
+    rest: &str,
+    span: SourceSpan,
+    env: &mut CdfEnv,
+    sink: &mut DiagnosticSink,
+) {
+    let words = tokenize_cdf_words(rest);
+    if words
+        .first()
+        .is_some_and(|w| w.eq_ignore_ascii_case("CONSTANT"))
+    {
+        handle_set_constant(words.get(1..).unwrap_or(&[]), span, env, sink);
         return;
-    };
-    let tokens: Vec<&str> = rest
-        .split([' ', '\t', '\r', '\n', ',', '=', '(', ')'])
+    }
+
+    let tokens: Vec<String> = rest
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ',' | '=' | '(' | ')'))
         .filter(|t| !t.is_empty())
+        .map(str::to_ascii_uppercase)
         .collect();
     let mut idx = 0;
-    while let Some(&tok) = tokens.get(idx) {
+    while let Some(tok) = tokens.get(idx).map(String::as_str) {
         match tok {
             "SSRANGE" => {
-                if let Some(&arg_tok) = tokens.get(idx + 1)
+                if let Some(arg_tok) = tokens.get(idx + 1).map(String::as_str)
                     && !is_known_dollar_set_keyword(arg_tok)
                 {
-                    let unquoted = arg_tok.trim_matches(|c| c == '"' || c == '\'');
+                    let unquoted = arg_tok.trim_matches(|c| c == DQ || c == SQ);
                     if !matches!(unquoted, "1" | "2" | "3") {
                         sink.emit(Diagnostic::error(
                             DiagnosticCode::E0001Preprocessor,
@@ -328,7 +693,7 @@ fn handle_vendor_dollar_directive(
                 });
             }
             "DPC-IN-DATA" => {
-                if let Some(&val_tok) = tokens.get(idx + 1)
+                if let Some(val_tok) = tokens.get(idx + 1)
                     && let Some(mode) = DpcInDataMode::parse_token(val_tok)
                 {
                     env.dpc_in_data_records.push(DpcInDataRecord { mode, span });
@@ -341,10 +706,58 @@ fn handle_vendor_dollar_directive(
                     span,
                 });
             }
+            "ODOSLIDE" => env.turn_records.push(TurnDirectiveRecord {
+                exception_names: vec![String::from("ODOSLIDE")],
+                state: TurnCheckingState::Enabled,
+                span,
+            }),
+            "NOODOSLIDE" | "NO-ODOSLIDE" => env.turn_records.push(TurnDirectiveRecord {
+                exception_names: vec![String::from("ODOSLIDE")],
+                state: TurnCheckingState::Disabled,
+                span,
+            }),
             _ => {}
         }
         idx += 1;
     }
+}
+
+/// Binds `$SET CONSTANT name [AS] literal` or `>>SET CONSTANT name [AS] literal` if not already set.
+///
+/// # Arguments
+///
+/// * `tail` - Quote-preserving tokens following `CONSTANT`.
+/// * `span` - Directive [`SourceSpan`].
+/// * `env` - Mutable [`CdfEnv`].
+/// * `sink` - [`DiagnosticSink`].
+fn handle_set_constant(
+    tail: &[String],
+    span: SourceSpan,
+    env: &mut CdfEnv,
+    sink: &mut DiagnosticSink,
+) {
+    let Some(name) = tail.first() else {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0001Preprocessor,
+            Some(span),
+            String::from("missing constant name in `SET CONSTANT` directive"),
+        ));
+        return;
+    };
+    let mut pos = 1_usize;
+    if tail
+        .get(pos)
+        .is_some_and(|w| w.eq_ignore_ascii_case("AS") || w == "=")
+    {
+        pos += 1;
+    }
+    let Some(val_tok) = tail.get(pos) else {
+        return;
+    };
+    if env.get(name).is_some() {
+        return;
+    }
+    bind_literal_token_to_env(name, val_tok, env);
 }
 
 /// Checks whether `tok` is a standalone `$SET` keyword rather than an argument to `SSRANGE`.
@@ -368,6 +781,51 @@ fn is_known_dollar_set_keyword(tok: &str) -> bool {
             | "ODOSLIDE"
             | "SOURCEFORMAT"
     )
+}
+
+/// Splits a CDF directive tail into tokens while keeping quoted literals (`"..."` / `'...'`) intact.
+///
+/// # Arguments
+///
+/// * `input` - Raw directive argument text.
+#[must_use]
+fn tokenize_cdf_words(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let chars: Vec<(usize, char)> = input.char_indices().collect();
+    let mut i = 0_usize;
+    while let Some(&(start_b, ch)) = chars.get(i) {
+        if ch.is_whitespace() || ch == '(' || ch == ')' {
+            i += 1;
+            continue;
+        }
+        if ch == DQ || ch == SQ {
+            let quote = ch;
+            i += 1;
+            while let Some(&(_, c)) = chars.get(i) {
+                i += 1;
+                if c == quote {
+                    if chars.get(i).is_some_and(|p| p.1 == quote) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let end_b = chars.get(i).map_or(input.len(), |p| p.0);
+            tokens.push(String::from(input.get(start_b..end_b).unwrap_or("")));
+            continue;
+        }
+        i += 1;
+        while let Some(&(_, c)) = chars.get(i) {
+            if c.is_whitespace() || c == '(' || c == ')' || c == DQ || c == SQ {
+                break;
+            }
+            i += 1;
+        }
+        let end_b = chars.get(i).map_or(input.len(), |p| p.0);
+        tokens.push(String::from(input.get(start_b..end_b).unwrap_or("")));
+    }
+    tokens
 }
 
 /// Dispatches a `>>...` CDF directive line.
@@ -417,7 +875,29 @@ fn handle_chevron_directive(
             }
         }
         _ if active == BranchActivity::Inactive => {}
+        _ => handle_active_chevron_directive(&kw, rest, span, env, sink),
+    }
+}
+
+/// Executes non-branching `>>...` directives inside an active conditional branch.
+///
+/// # Arguments
+///
+/// * `kw` - Uppercase directive verb (`DEFINE`, `SET`, `TURN`, `IMP`, `DISPLAY`, etc.).
+/// * `rest` - Directive tail text with trailing `.` stripped.
+/// * `span` - Directive [`SourceSpan`].
+/// * `env` - Mutable [`CdfEnv`].
+/// * `sink` - [`DiagnosticSink`].
+fn handle_active_chevron_directive(
+    kw: &str,
+    rest: &str,
+    span: SourceSpan,
+    env: &mut CdfEnv,
+    sink: &mut DiagnosticSink,
+) {
+    match kw {
         "DEFINE" => handle_define(rest, span, env, sink),
+        "SET" => handle_dollar_set_options(rest, span, env, sink),
         "TURN" => handle_turn(rest, span, env, sink),
         "PUSH" => env
             .saved_stack
@@ -437,7 +917,20 @@ fn handle_chevron_directive(
         "DISPLAY" => env
             .display_messages
             .push(String::from(rest.trim_matches(DQ).trim_matches(SQ))),
-        "SET" | "CALL-CONVENTION" | "IMP" | "PAGE" | "LISTING" => {}
+        "REF-MOD-ZERO-LENGTH" => {
+            let state = if rest.trim().eq_ignore_ascii_case("OFF") {
+                TurnCheckingState::Disabled
+            } else {
+                TurnCheckingState::Enabled
+            };
+            env.turn_records.push(TurnDirectiveRecord {
+                exception_names: vec![String::from("REF-MOD-ZERO-LENGTH")],
+                state,
+                span,
+            });
+        }
+        "IMP" => handle_imp_directive(rest, span, sink),
+        "CALL-CONVENTION" | "PAGE" | "LISTING" => {}
         other => {
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0001Preprocessor,
@@ -445,6 +938,28 @@ fn handle_chevron_directive(
                 format!("unknown compiler directive `>>{other}`"),
             ));
         }
+    }
+}
+
+/// Validates `>>IMP ...` directives (including `>>IMP INCLUDE "file.h"` / `<file.h>`).
+///
+/// # Arguments
+///
+/// * `rest` - Arguments following `>>IMP`.
+/// * `span` - Directive [`SourceSpan`].
+/// * `sink` - [`DiagnosticSink`].
+fn handle_imp_directive(rest: &str, span: SourceSpan, sink: &mut DiagnosticSink) {
+    let words = tokenize_cdf_words(rest);
+    if words
+        .first()
+        .is_some_and(|w| w.eq_ignore_ascii_case("INCLUDE"))
+        && words.get(1).is_none()
+    {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0001Preprocessor,
+            Some(span),
+            String::from("invalid IMP INCLUDE directive"),
+        ));
     }
 }
 
@@ -634,24 +1149,82 @@ fn handle_when(
     }
 }
 
+/// Checks `env.define_constant_disp` for `>>DEFINE CONSTANT`, returning `false` when unconformable.
+///
+/// # Arguments
+///
+/// * `env` - Active [`CdfEnv`].
+/// * `span` - Directive [`SourceSpan`].
+/// * `sink` - [`DiagnosticSink`].
+fn check_define_constant_allowed(
+    env: &CdfEnv,
+    span: SourceSpan,
+    sink: &mut DiagnosticSink,
+) -> bool {
+    match env.define_constant_disp {
+        FeatureDisposition::Ok | FeatureDisposition::Ignore => true,
+        FeatureDisposition::Unconformable | FeatureDisposition::Error => {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(span),
+                format!(
+                    ">> DEFINE CONSTANT var does not conform to {}",
+                    env.dialect_label
+                ),
+            ));
+            false
+        }
+        FeatureDisposition::Archaic => {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0001Archaic,
+                WarningGroup::Obsolete,
+                Some(span),
+                format!(">> DEFINE CONSTANT var is archaic in {}", env.dialect_label),
+            ));
+            true
+        }
+        FeatureDisposition::Obsolete => {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0002Obsolete,
+                WarningGroup::Obsolete,
+                Some(span),
+                format!(
+                    ">> DEFINE CONSTANT var is obsolete in {}",
+                    env.dialect_label
+                ),
+            ));
+            true
+        }
+        FeatureDisposition::Warning => {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::Obsolete,
+                Some(span),
+                String::from(">> DEFINE CONSTANT var used"),
+            ));
+            true
+        }
+    }
+}
+
 /// Parses `>>DEFINE [CONSTANT] name [AS] {literal | PARAMETER | OFF} [OVERRIDE]`.
 ///
 /// # Arguments
 ///
-/// * `rest` - Tokens following `>>DEFINE`.
+/// * `rest` - Arguments following `>>DEFINE`.
 /// * `span` - Directive [`SourceSpan`].
 /// * `env` - Mutable [`CdfEnv`].
 /// * `sink` - Diagnostic sink.
 fn handle_define(rest: &str, span: SourceSpan, env: &mut CdfEnv, sink: &mut DiagnosticSink) {
-    let words: Vec<&str> = rest.split_whitespace().collect();
+    let words = tokenize_cdf_words(rest);
     let mut pos = 0_usize;
-    if words
+    let has_constant = words
         .get(pos)
-        .is_some_and(|w| w.eq_ignore_ascii_case("CONSTANT"))
-    {
+        .is_some_and(|w| w.eq_ignore_ascii_case("CONSTANT"));
+    if has_constant {
         pos += 1;
     }
-    let Some(&name) = words.get(pos) else {
+    let Some(name) = words.get(pos) else {
         sink.emit(Diagnostic::error(
             DiagnosticCode::E0001Preprocessor,
             Some(span),
@@ -660,50 +1233,105 @@ fn handle_define(rest: &str, span: SourceSpan, env: &mut CdfEnv, sink: &mut Diag
         return;
     };
     pos += 1;
-    if words.get(pos).is_some_and(|w| w.eq_ignore_ascii_case("AS")) {
+    let has_as = words.get(pos).is_some_and(|w| w.eq_ignore_ascii_case("AS"));
+    if has_as {
         pos += 1;
     }
-
-    let is_override = words
-        .last()
-        .is_some_and(|w| w.eq_ignore_ascii_case("OVERRIDE"));
-    if env.get(name).is_some() && !is_override {
-        // Note: `PARAMETER` preserves existing CLI `-D` value silently per ISO CDF rules.
-        if words
-            .get(pos)
-            .is_some_and(|w| w.eq_ignore_ascii_case("PARAMETER"))
-        {
-            return;
-        }
+    if has_constant && !has_as && !check_define_constant_allowed(env, span, sink) {
+        return;
     }
 
-    let upper_name = name.to_ascii_uppercase();
-    let val = match words.get(pos).copied() {
-        None | Some("OVERRIDE") => {
-            let _ = env.raw_tokens.remove(&upper_name);
-            CdfValue::DefinedUnit
-        }
-        Some(w) if w.eq_ignore_ascii_case("PARAMETER") => {
-            let _ = env.raw_tokens.remove(&upper_name);
-            CdfValue::Unset
-        }
-        Some(w) if w.eq_ignore_ascii_case("OFF") => {
-            let _ = env.raw_tokens.remove(&upper_name);
-            CdfValue::Unset
-        }
-        Some(w) => {
-            env.raw_tokens.insert(upper_name, String::from(w));
-            if let Ok(int_val) = w.parse::<i128>() {
-                CdfValue::Integer(int_val)
-            } else {
-                CdfValue::Text(String::from(w.trim_matches(DQ).trim_matches(SQ)))
-            }
-        }
+    let override_mode = if words
+        .last()
+        .is_some_and(|w| w.eq_ignore_ascii_case("OVERRIDE"))
+    {
+        DefineOverrideMode::OverrideExisting
+    } else {
+        DefineOverrideMode::PreserveExisting
     };
-    env.set(name, val);
+    let val_tok = words.get(pos).map(String::as_str);
+
+    if val_tok.is_some_and(|w| w.eq_ignore_ascii_case("PARAMETER")) {
+        apply_define_parameter(name, override_mode, env);
+        return;
+    }
+
+    if env.get(name).is_some() && override_mode == DefineOverrideMode::PreserveExisting {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0001Preprocessor,
+            Some(span),
+            format!("duplicate DEFINE directive '{name}'"),
+        ));
+        return;
+    }
+
+    match val_tok {
+        None => env.set(name, CdfValue::DefinedUnit),
+        Some(w) if w.eq_ignore_ascii_case("OVERRIDE") => env.set(name, CdfValue::DefinedUnit),
+        Some(w) if w.eq_ignore_ascii_case("OFF") => env.set(name, CdfValue::Unset),
+        Some(w) => bind_literal_token_to_env(name, w, env),
+    }
 }
 
-/// Expands `>>DEFINE` compilation variables across whole identifier tokens outside string literals and `*>` comments.
+/// Whether `OVERRIDE` was specified on a `>>DEFINE` directive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefineOverrideMode {
+    /// Keep existing binding when already defined (`>>DEFINE X ...`).
+    PreserveExisting,
+    /// Replace existing binding (`>>DEFINE X ... OVERRIDE`).
+    OverrideExisting,
+}
+
+/// Resolves `>>DEFINE <name> [AS] PARAMETER [OVERRIDE]` from CLI `-D` or process environment.
+///
+/// # Arguments
+///
+/// * `name` - Target compilation variable identifier.
+/// * `override_mode` - Whether `OVERRIDE` was specified.
+/// * `env` - Mutable [`CdfEnv`].
+fn apply_define_parameter(name: &str, override_mode: DefineOverrideMode, env: &mut CdfEnv) {
+    let up = name.to_ascii_uppercase();
+    if env.get(name).is_some()
+        && override_mode == DefineOverrideMode::PreserveExisting
+        && !env.external_params.contains_key(&up)
+    {
+        return;
+    }
+    let resolved = env.external_params.get(&up).cloned().or_else(|| {
+        std::env::var(&up)
+            .ok()
+            .or_else(|| std::env::var(name).ok())
+            .map(|v| parse_external_param_str(&v))
+    });
+    match resolved {
+        Some(val) => env.set(name, val),
+        None => env.set(name, CdfValue::Unset),
+    }
+}
+
+/// Binds a literal token (`"text"`, `'text'`, or integer) to `name` in `env`.
+///
+/// # Arguments
+///
+/// * `name` - Variable identifier.
+/// * `raw_tok` - Quote-preserved literal token.
+/// * `env` - Mutable [`CdfEnv`].
+fn bind_literal_token_to_env(name: &str, raw_tok: &str, env: &mut CdfEnv) {
+    let up = name.to_ascii_uppercase();
+    env.raw_tokens.insert(up.clone(), String::from(raw_tok));
+    let val = if let Ok(int_val) = raw_tok.parse::<i128>() {
+        CdfValue::Integer(int_val)
+    } else if let Some(inner) = raw_tok.strip_prefix(DQ).and_then(|s| s.strip_suffix(DQ)) {
+        CdfValue::Text(inner.replace(r#""""#, r#"""#))
+    } else if let Some(inner) = raw_tok.strip_prefix(SQ).and_then(|s| s.strip_suffix(SQ)) {
+        CdfValue::Text(inner.replace("''", "'"))
+    } else {
+        CdfValue::Text(String::from(raw_tok))
+    };
+    env.vars.insert(up, val);
+}
+
+/// Expands `>>DEFINE` / `$SET CONSTANT` variables across whole identifier tokens outside literals/comments.
 ///
 /// # Arguments
 ///
@@ -719,7 +1347,7 @@ fn substitute_cdf_vars(code: &str, raw_tokens: &BTreeMap<String, String>) -> Str
             out.push_str(code.get(i..).unwrap_or(""));
             break;
         }
-        if b == b'"' || b == b'\'' {
+        if b == 0x22 || b == 0x27 {
             let quote = b;
             let start = i;
             i += 1;
@@ -754,12 +1382,9 @@ fn substitute_cdf_vars(code: &str, raw_tokens: &BTreeMap<String, String>) -> Str
             }
             continue;
         }
-        if let Some(ch) = code.get(i..).and_then(|s| s.chars().next()) {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+        let ch = code.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8().max(1);
     }
     out
 }
@@ -784,7 +1409,7 @@ const fn is_cdf_ident_char(b: u8) -> bool {
 /// * `sink` - Diagnostic sink.
 fn handle_turn(rest: &str, span: SourceSpan, env: &mut CdfEnv, sink: &mut DiagnosticSink) {
     let words: Vec<&str> = rest
-        .split([' ', '\t', '\r', '\n', ',', ';'])
+        .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';')
         .filter(|s| !s.is_empty())
         .collect();
     let Some(chk_pos) = words
@@ -819,7 +1444,7 @@ fn handle_turn(rest: &str, span: SourceSpan, env: &mut CdfEnv, sink: &mut Diagno
     });
 }
 
-/// Evaluates a CDF boolean condition (`OR`, `AND`, `NOT`, `DEFINED(...)`, `IS [NOT] DEFINED`, comparisons).
+/// Evaluates a CDF boolean condition (`OR`, `AND`, `NOT`, `DEFINED(...)`, `[IS] [NOT] DEFINED`, comparisons).
 ///
 /// # Arguments
 ///
@@ -870,14 +1495,17 @@ fn eval_cdf_bool_expr(
     {
         return env.get(var.trim()).is_none();
     }
-    if let Some(var) = upper.strip_suffix(" IS DEFINED") {
+    if let Some(var) = upper
+        .strip_suffix(" IS DEFINED")
+        .or_else(|| upper.strip_suffix(" DEFINED"))
+    {
         return env.get(var.trim()).is_some();
     }
     if let Some(var) = upper.strip_prefix("DEFINED ") {
         return env.get(var.trim()).is_some();
     }
 
-    eval_cdf_comparison(trimmed, env)
+    eval_cdf_comparison(trimmed, span, env, sink)
 }
 
 /// Splits `s` on case-insensitive `kw_upper` outside quotes.
@@ -888,37 +1516,155 @@ fn eval_cdf_bool_expr(
 /// * `kw_upper` - Uppercase keyword with surrounding spaces (`" OR "` / `" AND "`).
 #[must_use]
 fn split_top_kw<'a>(s: &'a str, kw_upper: &str) -> Option<(&'a str, &'a str)> {
-    let upper = s.to_ascii_uppercase();
-    let pos = upper.find(kw_upper)?;
-    let (lhs, rest) = s.split_at(pos);
-    let (_, rhs) = rest.split_at(kw_upper.len());
-    Some((lhs, rhs))
+    let mut in_quote: Option<char> = None;
+    let kw_len = kw_upper.len();
+    for (idx, ch) in s.char_indices() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+        } else if ch == DQ || ch == SQ {
+            in_quote = Some(ch);
+        } else if s
+            .get(idx..idx + kw_len)
+            .is_some_and(|sub| sub.eq_ignore_ascii_case(kw_upper))
+        {
+            let lhs = s.get(..idx)?;
+            let rhs = s.get(idx + kw_len..)?;
+            return Some((lhs, rhs));
+        }
+    }
+    None
 }
 
-/// Evaluates relational comparisons (`<>`, `!=`, `<=`, `>=`, `=`, `<`, `>`) or truthy atoms.
+/// Splits `expr` on the first relational symbol (`<>`, `!=`, `<=`, `>=`, `=`, `<`, `>`) outside quotes.
+///
+/// # Arguments
+///
+/// * `expr` - Candidate comparison expression.
+#[must_use]
+fn split_relational_expr(expr: &str) -> Option<(&str, RelKind, &str)> {
+    let mut in_quote: Option<char> = None;
+    let bytes = expr.as_bytes();
+    for (idx, ch) in expr.char_indices() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if ch == DQ || ch == SQ {
+            in_quote = Some(ch);
+            continue;
+        }
+        let next = bytes.get(idx + 1).copied();
+        let matched = match (ch, next) {
+            ('<', Some(b'>')) | ('!', Some(b'=')) => Some((2, RelKind::Ne)),
+            ('<', Some(b'=')) => Some((2, RelKind::Le)),
+            ('>', Some(b'=')) => Some((2, RelKind::Ge)),
+            ('=', _) => Some((1, RelKind::Eq)),
+            ('<', _) => Some((1, RelKind::Lt)),
+            ('>', _) => Some((1, RelKind::Gt)),
+            _ => None,
+        };
+        if let Some((op_len, kind)) = matched {
+            return Some((expr.get(..idx)?, kind, expr.get(idx + op_len..)?));
+        }
+    }
+    None
+}
+
+/// Evaluates relational comparisons (`<>`, `!=`, `<=`, `>=`, `=`, `<`, `>`, word operators) or truthy atoms.
 ///
 /// # Arguments
 ///
 /// * `expr` - Atomic comparison string.
+/// * `span` - Directive [`SourceSpan`].
 /// * `env` - Active [`CdfEnv`].
+/// * `sink` - [`DiagnosticSink`].
 #[must_use]
-fn eval_cdf_comparison(expr: &str, env: &CdfEnv) -> bool {
-    for (op_str, pred) in [
-        ("<>", RelKind::Ne),
-        ("!=", RelKind::Ne),
-        ("<=", RelKind::Le),
-        (">=", RelKind::Ge),
-        ("=", RelKind::Eq),
-        ("<", RelKind::Lt),
-        (">", RelKind::Gt),
+fn eval_cdf_comparison(
+    expr: &str,
+    span: SourceSpan,
+    env: &CdfEnv,
+    sink: &mut DiagnosticSink,
+) -> bool {
+    if let Some((l_raw, pred, r_raw)) =
+        split_relational_expr(expr).or_else(|| split_word_relational_expr(expr))
+    {
+        let lv = resolve_atom_text_or_int(l_raw.trim(), env);
+        let rv = resolve_atom_text_or_int(r_raw.trim(), env);
+        return compare_atoms(&lv, &rv, pred);
+    }
+
+    let t = expr.trim();
+    if t.eq_ignore_ascii_case("TRUE") {
+        return true;
+    }
+    if t.eq_ignore_ascii_case("FALSE") {
+        return false;
+    }
+    if t.parse::<i128>().is_ok()
+        || t.contains(" + ")
+        || t.contains(" - ")
+        || t.contains(" * ")
+        || t.contains(" / ")
+    {
+        return eval_cdf_int_atom(t, env) != 0;
+    }
+    if let Some(val) = env.vars.get(&t.to_ascii_uppercase()) {
+        return match val {
+            CdfValue::Integer(n) => *n != 0,
+            CdfValue::DefinedUnit | CdfValue::Text(_) => true,
+            CdfValue::Unset => false,
+        };
+    }
+
+    sink.emit(Diagnostic::error(
+        DiagnosticCode::E0001Preprocessor,
+        Some(span),
+        String::from("invalid IF directive"),
+    ));
+    false
+}
+
+/// Splits COBOL word relational operators (`IS NOT EQUAL TO`, `IS GREATER THAN`, etc.) in CDF `>>IF`.
+///
+/// # Arguments
+///
+/// * `expr` - Candidate CDF comparison string.
+#[must_use]
+fn split_word_relational_expr(expr: &str) -> Option<(&str, RelKind, &str)> {
+    for (pat, kind) in [
+        (" IS NOT GREATER THAN OR EQUAL TO ", RelKind::Lt),
+        (" NOT GREATER THAN OR EQUAL TO ", RelKind::Lt),
+        (" IS NOT LESS THAN OR EQUAL TO ", RelKind::Gt),
+        (" NOT LESS THAN OR EQUAL TO ", RelKind::Gt),
+        (" IS GREATER THAN OR EQUAL TO ", RelKind::Ge),
+        (" GREATER THAN OR EQUAL TO ", RelKind::Ge),
+        (" IS LESS THAN OR EQUAL TO ", RelKind::Le),
+        (" LESS THAN OR EQUAL TO ", RelKind::Le),
+        (" IS NOT GREATER THAN ", RelKind::Le),
+        (" NOT GREATER THAN ", RelKind::Le),
+        (" IS NOT LESS THAN ", RelKind::Ge),
+        (" NOT LESS THAN ", RelKind::Ge),
+        (" IS NOT EQUAL TO ", RelKind::Ne),
+        (" NOT EQUAL TO ", RelKind::Ne),
+        (" IS NOT EQUAL ", RelKind::Ne),
+        (" NOT EQUAL ", RelKind::Ne),
+        (" IS GREATER THAN ", RelKind::Gt),
+        (" GREATER THAN ", RelKind::Gt),
+        (" IS LESS THAN ", RelKind::Lt),
+        (" LESS THAN ", RelKind::Lt),
+        (" IS EQUAL TO ", RelKind::Eq),
+        (" EQUAL TO ", RelKind::Eq),
+        (" IS EQUAL ", RelKind::Eq),
     ] {
-        if let Some((l_raw, r_raw)) = expr.split_once(op_str) {
-            let lv = resolve_atom_text_or_int(l_raw.trim(), env);
-            let rv = resolve_atom_text_or_int(r_raw.trim(), env);
-            return compare_atoms(&lv, &rv, pred);
+        if let Some((lhs, rhs)) = split_top_kw(expr, pat) {
+            return Some((lhs, kind, rhs));
         }
     }
-    eval_cdf_int_atom(expr, env) != 0
+    None
 }
 
 /// Relational operator tag for CDF comparisons.
@@ -996,12 +1742,11 @@ enum ResolvedAtom {
 /// * `env` - Active [`CdfEnv`].
 #[must_use]
 fn resolve_atom_text_or_int(raw: &str, env: &CdfEnv) -> ResolvedAtom {
-    let unquoted = raw
-        .strip_prefix(DQ)
-        .and_then(|s| s.strip_suffix(DQ))
-        .or_else(|| raw.strip_prefix(SQ).and_then(|s| s.strip_suffix(SQ)));
-    if let Some(lit) = unquoted {
-        return ResolvedAtom::Str(String::from(lit));
+    if let Some(lit) = raw.strip_prefix(DQ).and_then(|s| s.strip_suffix(DQ)) {
+        return ResolvedAtom::Str(lit.replace(r#""""#, r#"""#));
+    }
+    if let Some(lit) = raw.strip_prefix(SQ).and_then(|s| s.strip_suffix(SQ)) {
+        return ResolvedAtom::Str(lit.replace("''", "'"));
     }
     if let Some(CdfValue::Text(s)) = env.get(raw) {
         return ResolvedAtom::Str(s.clone());

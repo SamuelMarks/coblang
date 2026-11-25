@@ -41,6 +41,18 @@ pub enum WarningGroup {
     Unreachable,
     /// Declared but unreferenced data items or paragraphs (`-Wunused`).
     Unused,
+    /// Optional/missing separator periods (`-Wmissing-period`).
+    MissingPeriod,
+    /// Empty imperative statement bodies such as `WHEN` without statement (`-Wmissing-statement`).
+    MissingStatement,
+    /// General `GnuCOBOL` warnings and relaxed-syntax downgraded errors (`-Wothers` / `-Wignored-error`).
+    Others,
+    /// Unrecognized IBM `PROCESS` / `CBL` / `@OPTIONS` compiler cards (`-Wibm-cdf`).
+    IbmCdf,
+    /// Cross-section `GO TO` and `GO TO SECTION` transfers (`-Wgoto-different-section` / `-Wgoto-section`).
+    GotoDifferentSection,
+    /// Suspicious or inverted `PERFORM ... THRU` ranges (`-Wsuspicious-perform-thru`).
+    SuspiciousPerformThru,
 }
 
 impl WarningGroup {
@@ -63,10 +75,17 @@ impl WarningGroup {
         Self::Unfinished,
         Self::Unreachable,
         Self::Unused,
+        Self::MissingPeriod,
+        Self::MissingStatement,
+        Self::Others,
+        Self::IbmCdf,
+        Self::GotoDifferentSection,
+        Self::SuspiciousPerformThru,
     ];
 
     /// Subset of groups enabled by `-Wall`.
     pub const WALL_GROUPS: &'static [Self] = &[
+        Self::Archaic,
         Self::Obsolete,
         Self::Redefinition,
         Self::Overlap,
@@ -74,10 +93,15 @@ impl WarningGroup {
         Self::Truncate,
         Self::ImplicitDefine,
         Self::Parentheses,
-        Self::Terminator,
         Self::ColumnOverflow,
         Self::CallParams,
         Self::Unfinished,
+        Self::MissingPeriod,
+        Self::MissingStatement,
+        Self::Others,
+        Self::IbmCdf,
+        Self::GotoDifferentSection,
+        Self::SuspiciousPerformThru,
     ];
 
     /// Canonical CLI flag stem (following `-W` or `-Wno-`).
@@ -101,6 +125,12 @@ impl WarningGroup {
             Self::Unfinished => "unfinished",
             Self::Unreachable => "unreachable",
             Self::Unused => "unused",
+            Self::MissingPeriod => "missing-period",
+            Self::MissingStatement => "missing-statement",
+            Self::Others => "others",
+            Self::IbmCdf => "ibm-cdf",
+            Self::GotoDifferentSection => "goto-different-section",
+            Self::SuspiciousPerformThru => "suspicious-perform-thru",
         }
     }
 
@@ -124,16 +154,23 @@ impl WarningGroup {
             "implicit-define" | "linkage" => Some(Self::ImplicitDefine),
             "parentheses" => Some(Self::Parentheses),
             "terminator" => Some(Self::Terminator),
-            "sequence" => Some(Self::Sequence),
+            "sequence" | "missing-newline" => Some(Self::Sequence),
             "column-overflow" => Some(Self::ColumnOverflow),
             "call-params" => Some(Self::CallParams),
-            "dialect" | "additional" | "others" | "any-length" | "ibm-cdf" | "recording-mode"
-            | "unsupported" | "ignored-error" => Some(Self::DialectExtension),
+            "missing-period" => Some(Self::MissingPeriod),
+            "missing-statement" => Some(Self::MissingStatement),
+            "others" | "ignored-error" => Some(Self::Others),
+            "ibm-cdf" => Some(Self::IbmCdf),
+            "goto-different-section" => Some(Self::GotoDifferentSection),
+            "suspicious-perform-thru" => Some(Self::SuspiciousPerformThru),
+            "dialect"
+            | "additional"
+            | "any-length"
+            | "recording-mode"
+            | "unsupported"
+            | "larger-01-redefines" => Some(Self::DialectExtension),
             "unfinished" | "pending" => Some(Self::Unfinished),
-            "unreachable"
-            | "goto-section"
-            | "goto-different-section"
-            | "suspicious-perform-thru" => Some(Self::Unreachable),
+            "unreachable" | "goto-section" => Some(Self::Unreachable),
             "unused" => Some(Self::Unused),
             _ => None,
         }
@@ -188,15 +225,21 @@ impl WarningPolicy {
                 WarningGroup::Obsolete
                 | WarningGroup::Redefinition
                 | WarningGroup::Overlap
+                | WarningGroup::Parentheses
                 | WarningGroup::ColumnOverflow
                 | WarningGroup::CallParams
-                | WarningGroup::Unfinished => GroupLevel::Warn,
+                | WarningGroup::Unfinished
+                | WarningGroup::MissingPeriod
+                | WarningGroup::MissingStatement
+                | WarningGroup::Others
+                | WarningGroup::IbmCdf
+                | WarningGroup::GotoDifferentSection
+                | WarningGroup::SuspiciousPerformThru => GroupLevel::Warn,
                 WarningGroup::Archaic
                 | WarningGroup::PossibleOverlap
                 | WarningGroup::Truncate
                 | WarningGroup::StrictTyping
                 | WarningGroup::ImplicitDefine
-                | WarningGroup::Parentheses
                 | WarningGroup::Terminator
                 | WarningGroup::Sequence
                 | WarningGroup::DialectExtension
@@ -269,28 +312,50 @@ impl WarningPolicy {
     ///
     /// Returns [`CoblangError::InvalidCli`] if `flag` is not a recognized warning option.
     fn apply_named_group_flag(&mut self, flag: &str) -> Result<()> {
+        if let Some(limit) = flag.strip_prefix("-Wfatal-errors=") {
+            if !limit.is_empty() && limit.bytes().all(|b| b.is_ascii_digit()) {
+                return Ok(());
+            }
+            return Err(CoblangError::InvalidCli {
+                message: format!("invalid `-Wfatal-errors=` argument `{flag}`"),
+            });
+        }
         if let Some(name) = flag.strip_prefix("-Werror=") {
             let grp = parse_group_or_err(name, flag)?;
             self.inhibit_all = GroupStateToggle::Inactive;
             self.levels.insert(grp, GroupLevel::PromoteToError);
+            if name == "goto-section" {
+                self.levels.insert(
+                    WarningGroup::GotoDifferentSection,
+                    GroupLevel::PromoteToError,
+                );
+            }
             return Ok(());
         }
         if let Some(name) = flag.strip_prefix("-Wno-error=") {
             let grp = parse_group_or_err(name, flag)?;
-            if self.levels.get(&grp) == Some(&GroupLevel::PromoteToError) {
-                self.levels.insert(grp, GroupLevel::Warn);
+            self.unpromote_group(grp);
+            if name == "goto-section" {
+                self.unpromote_group(WarningGroup::GotoDifferentSection);
             }
             return Ok(());
         }
         if let Some(name) = flag.strip_prefix("-Wno-") {
             let grp = parse_group_or_err(name, flag)?;
             self.levels.insert(grp, GroupLevel::Suppressed);
+            if name == "goto-section" {
+                self.levels
+                    .insert(WarningGroup::GotoDifferentSection, GroupLevel::Suppressed);
+            }
             return Ok(());
         }
         if let Some(name) = flag.strip_prefix("-W") {
             let grp = parse_group_or_err(name, flag)?;
             self.inhibit_all = GroupStateToggle::Inactive;
             self.enable_group(grp);
+            if name == "goto-section" {
+                self.enable_group(WarningGroup::GotoDifferentSection);
+            }
             return Ok(());
         }
         Err(CoblangError::InvalidCli {
@@ -305,6 +370,17 @@ impl WarningPolicy {
     /// * `group` - Warning group to enable.
     fn enable_group(&mut self, group: WarningGroup) {
         if self.levels.get(&group) != Some(&GroupLevel::PromoteToError) {
+            self.levels.insert(group, GroupLevel::Warn);
+        }
+    }
+
+    /// Demotes `group` from `PromoteToError` back to `Warn` if currently promoted.
+    ///
+    /// # Arguments
+    ///
+    /// * `group` - Warning group to demote.
+    fn unpromote_group(&mut self, group: WarningGroup) {
+        if self.levels.get(&group) == Some(&GroupLevel::PromoteToError) {
             self.levels.insert(group, GroupLevel::Warn);
         }
     }
@@ -354,4 +430,89 @@ fn parse_group_or_err(name: &str, full_flag: &str) -> Result<WarningGroup> {
     WarningGroup::from_flag_name(name).ok_or_else(|| CoblangError::InvalidCli {
         message: format!("unknown warning option `{full_flag}`"),
     })
+}
+
+#[cfg(test)]
+/// Unit tests for [`WarningPolicy`] CLI flag state transitions and `goto-section` coupled aliases.
+mod tests {
+    use super::*;
+
+    /// Exercises `Default`, `-Wfatal-errors=*`, `goto-section` alias coupling, and `unpromote_group` branches.
+    #[test]
+    fn extended_warning_groups_and_goto_section_branches() {
+        for &g in WarningGroup::ALL {
+            assert_eq!(WarningGroup::from_flag_name(g.flag_name()), Some(g));
+        }
+        assert_eq!(WarningGroup::from_flag_name("unknown-grp"), None);
+
+        let mut pol = WarningPolicy::default();
+        for ok_flag in [
+            "-w",
+            "-Wno-all",
+            "-Wall",
+            "-Wextra",
+            "-W",
+            "-Werror",
+            "-Wfatal-errors",
+            "-Wno-fatal-errors",
+            "-Wfatal-errors=5",
+            "-Werror=others",
+            "-Wno-error",
+            "-Werror=others",
+            "-Wno-error=others",
+            "-Wno-others",
+            "-Wothers",
+        ] {
+            assert!(pol.apply_cli_flag(ok_flag).is_ok());
+        }
+        for bad_flag in [
+            "-Wfatal-errors=",
+            "-Wfatal-errors=abc",
+            "-Werror=bad",
+            "-Wno-error=bad",
+            "-Wno-bad",
+            "-Wbad",
+            "-X",
+        ] {
+            assert!(pol.apply_cli_flag(bad_flag).is_err());
+        }
+
+        assert!(pol.apply_cli_flag("-Werror=goto-section").is_ok());
+        assert_eq!(
+            pol.classify(WarningGroup::Unreachable),
+            Some(DiagnosticSeverity::Error)
+        );
+        assert_eq!(
+            pol.classify(WarningGroup::GotoDifferentSection),
+            Some(DiagnosticSeverity::Error)
+        );
+        // Enabling an already-promoted group preserves PromoteToError.
+        assert!(pol.apply_cli_flag("-Wgoto-section").is_ok());
+        assert_eq!(
+            pol.classify(WarningGroup::GotoDifferentSection),
+            Some(DiagnosticSeverity::Error)
+        );
+
+        assert!(pol.apply_cli_flag("-Wno-error=goto-section").is_ok());
+        assert_eq!(
+            pol.classify(WarningGroup::GotoDifferentSection),
+            Some(DiagnosticSeverity::Warning)
+        );
+        // Demoting a non-promoted group is a no-op.
+        assert!(pol.apply_cli_flag("-Wno-error=goto-section").is_ok());
+
+        assert!(pol.apply_cli_flag("-Wno-goto-section").is_ok());
+        assert_eq!(pol.classify(WarningGroup::Unreachable), None);
+        assert_eq!(pol.classify(WarningGroup::GotoDifferentSection), None);
+
+        assert!(pol.apply_cli_flag("-Wgoto-section").is_ok());
+        assert_eq!(
+            pol.classify(WarningGroup::Unreachable),
+            Some(DiagnosticSeverity::Warning)
+        );
+        assert_eq!(
+            pol.classify(WarningGroup::GotoDifferentSection),
+            Some(DiagnosticSeverity::Warning)
+        );
+    }
 }

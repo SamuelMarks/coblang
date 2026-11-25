@@ -34,14 +34,18 @@ pub use initialize::{
     execute_initialize_plan,
 };
 pub use inspect::{
-    InspectConvertSpec, InspectMatchKind, InspectOperand, InspectReplaceClause, InspectTallyClause,
-    InspectWindowSpec, execute_inspect_converting, execute_inspect_replacing,
-    execute_inspect_tallying, execute_inspect_tallying_and_replacing, execute_transform,
+    InspectConvertSpec, InspectDirection, InspectMatchKind, InspectOperand, InspectReplaceClause,
+    InspectTallyClause, InspectWindowSpec, execute_inspect_converting,
+    execute_inspect_converting_with_direction, execute_inspect_replacing,
+    execute_inspect_replacing_with_direction, execute_inspect_tallying,
+    execute_inspect_tallying_and_replacing, execute_inspect_tallying_and_replacing_with_direction,
+    execute_inspect_tallying_with_direction, execute_transform, resolve_inspect_window,
 };
 pub use move_engine::{
-    MoveFieldDesc, MoveSource, check_field_is_numeric, decode_numeric_field,
-    encode_zoned_negative_zero, execute_move, execute_move_overlapping, format_field_for_display,
-    is_zoned_negative_zero, store_decimal_to_field,
+    MoveFieldDesc, MoveSource, OverlapMoveMode, check_field_is_numeric, decode_numeric_field,
+    encode_ascii_into_float_field, encode_zoned_negative_zero, execute_move,
+    execute_move_overlapping, execute_move_overlapping_mode, execute_move_with_currency,
+    format_field_for_display, is_zoned_negative_zero, store_decimal_to_field,
 };
 pub use move_matrix::{
     ALL_DEST_CATEGORIES, ALL_SOURCE_CATEGORIES, DestCategory, Justification, MoveConversionKind,

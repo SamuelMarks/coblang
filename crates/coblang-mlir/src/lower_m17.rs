@@ -24,7 +24,7 @@ use crate::lower_from_hir::{
     ModuleLowerState, ProgramLowerCtx, append_val, emit_const_slice, emit_i32, emit_i64, unimpl,
 };
 use crate::ops::{CharByteWidth, llvm_ptr_type};
-use crate::storage_init::{format_hir_decimal_ascii, parse_scientific_or_decimal};
+use crate::storage_init::format_hir_decimal_ascii;
 
 /// Returns the [`CharByteWidth`] governing `CobolRefModOp` character slicing on `ty`.
 ///
@@ -84,6 +84,34 @@ pub const fn figurative_single_byte_m17(
     }
 }
 
+/// Resolves a 1-byte [`HirFigurative`] value under `prog`, honoring non-native `PROGRAM COLLATING SEQUENCE` extremes.
+///
+/// # Arguments
+///
+/// * `fig` - Figurative constant.
+/// * `prog` - Enclosing [`coblang_hir::HirProgram`].
+/// * `unicode_mode` - `true` when the enclosing `STRING`/`INSPECT` subject is `NATIONAL` or `UTF-8`.
+#[must_use]
+pub fn figurative_single_byte_for_program_m17(
+    fig: &HirFigurative,
+    prog: &coblang_hir::HirProgram,
+    unicode_mode: bool,
+) -> Option<u8> {
+    if !unicode_mode {
+        if *fig == HirFigurative::LowValue {
+            return Some(
+                crate::storage_init::program_collation_extremes(prog).map_or(0x00, |(lb, _)| lb),
+            );
+        }
+        if *fig == HirFigurative::HighValue {
+            return Some(
+                crate::storage_init::program_collation_extremes(prog).map_or(0xFF, |(_, hb)| hb),
+            );
+        }
+    }
+    figurative_single_byte_m17(fig, prog.formatting, unicode_mode)
+}
+
 /// Returns `true` when `ty` requires `DispPushField` formatting/transcoding rather than raw byte push on `DISPLAY`.
 ///
 /// # Arguments
@@ -92,7 +120,9 @@ pub const fn figurative_single_byte_m17(
 /// * `fmt` - Program formatting conventions.
 #[must_use]
 pub const fn requires_formatted_display_push(ty: &HirType, fmt: HirProgramFormatting) -> bool {
-    if matches!(fmt.internal_charset, HirInternalCharset::Ebcdic) {
+    if matches!(fmt.internal_charset, HirInternalCharset::Ebcdic)
+        || matches!(fmt.display_style, coblang_hir::HirDisplayStyle::IsoPicWidth)
+    {
         return true;
     }
     !matches!(
@@ -191,14 +221,129 @@ pub fn const_to_display_bytes_m17(
         },
         HirConstValue::Decimal { text, scale, sign } => {
             let raw = interner.resolve_original(*text).unwrap_or("0");
-            format_hir_decimal_ascii(raw, *scale, *sign).into_bytes()
+            format_decimal_literal_for_display(raw, *scale, *sign, fmt)
         }
-        HirConstValue::Float(sym) => interner
-            .resolve_original(*sym)
-            .unwrap_or("0")
-            .as_bytes()
-            .to_vec(),
+        HirConstValue::Float(sym) => {
+            let raw = interner.resolve_original(*sym).unwrap_or("0");
+            format_float_literal_for_display(raw, fmt)
+        }
     }
+}
+
+/// Formats a [`HirConstValue::Decimal`] literal for `DISPLAY`, honoring `DECIMAL-POINT IS COMMA` and dialect `+` sign rules.
+///
+/// # Arguments
+///
+/// * `raw` - Original source literal token text.
+/// * `scale` - Parsed fractional scale.
+/// * `sign` - Parsed [`coblang_hir::HirDecimalSign`].
+/// * `fmt` - Program formatting conventions.
+#[must_use]
+fn format_decimal_literal_for_display(
+    raw: &str,
+    scale: coblang_common::ScaleFactor,
+    sign: coblang_hir::HirDecimalSign,
+    fmt: HirProgramFormatting,
+) -> Vec<u8> {
+    let mut base = format_hir_decimal_ascii(raw, scale, sign);
+    if fmt.decimal_char != b'.' {
+        base = base.replace('.', &(fmt.decimal_char as char).to_string());
+    }
+    if fmt.display_style != coblang_hir::HirDisplayStyle::IsoPicWidth
+        && raw.trim_start().starts_with('+')
+        && !base.starts_with(['+', '-'])
+    {
+        let mut with_plus = String::with_capacity(base.len() + 1);
+        with_plus.push('+');
+        with_plus.push_str(&base);
+        return with_plus.into_bytes();
+    }
+    base.into_bytes()
+}
+
+/// Expands a scientific COBOL floating-point literal (`1.23E0`, `12.3E-2`, `+1,23E0`) for `DISPLAY`.
+///
+/// # Arguments
+///
+/// * `raw` - Original floating-point literal token text.
+/// * `fmt` - Program formatting conventions.
+#[must_use]
+fn format_float_literal_for_display(raw: &str, fmt: HirProgramFormatting) -> Vec<u8> {
+    let trimmed = raw.trim();
+    let has_plus = trimmed.starts_with('+');
+    let has_minus = trimmed.starts_with('-');
+    let body = trimmed.trim_start_matches(['+', '-']);
+    let Some(e_idx) = body.find(['E', 'e']) else {
+        return trimmed.as_bytes().to_vec();
+    };
+    let mant_s = body.get(..e_idx).unwrap_or("");
+    let exp_s = body.get(e_idx + 1..).unwrap_or("0");
+    let Ok(exp_val) = exp_s.parse::<i32>() else {
+        return trimmed.as_bytes().to_vec();
+    };
+    if !(-40..=40).contains(&exp_val) {
+        return trimmed.as_bytes().to_vec();
+    }
+    let mut digits = Vec::with_capacity(mant_s.len());
+    let mut frac_count = 0_i32;
+    let mut seen_sep = false;
+    for b in mant_s.bytes() {
+        if b.is_ascii_digit() {
+            digits.push(b);
+            if seen_sep {
+                frac_count += 1;
+            }
+        } else if b == b'.' || b == b',' {
+            seen_sep = true;
+        }
+    }
+    let eff_frac = frac_count - exp_val;
+    let mut out = Vec::with_capacity(digits.len() + 8);
+    if has_minus {
+        out.push(b'-');
+    } else if has_plus && fmt.display_style != coblang_hir::HirDisplayStyle::IsoPicWidth {
+        out.push(b'+');
+    }
+    let stripped: &[u8] = {
+        let first_nz = digits
+            .iter()
+            .position(|&b| b != b'0')
+            .unwrap_or(digits.len());
+        digits.get(first_nz..).unwrap_or(&[])
+    };
+    if stripped.is_empty() {
+        out.push(b'0');
+        return out;
+    }
+    if eff_frac <= 0 {
+        out.extend_from_slice(stripped);
+        out.extend(core::iter::repeat_n(
+            b'0',
+            (-eff_frac).cast_unsigned() as usize,
+        ));
+    } else {
+        let frac_u = eff_frac.cast_unsigned() as usize;
+        if stripped.len() <= frac_u {
+            if fmt.display_style == coblang_hir::HirDisplayStyle::IsoPicWidth {
+                out.push(b'0');
+            }
+            out.push(fmt.decimal_char);
+            out.extend(core::iter::repeat_n(b'0', frac_u - stripped.len()));
+            out.extend_from_slice(stripped);
+        } else {
+            let split = stripped.len() - frac_u;
+            out.extend_from_slice(stripped.get(..split).unwrap_or(&[]));
+            out.push(fmt.decimal_char);
+            out.extend_from_slice(stripped.get(split..).unwrap_or(&[]));
+        }
+    }
+    while out.contains(&fmt.decimal_char) && out.last() == Some(&b'0') {
+        let _ = out.pop();
+    }
+    if out.last() == Some(&fmt.decimal_char) {
+        let _ = out.pop();
+    }
+    out
 }
 
 /// Converts a compile-time [`HirConstValue`] into an ASCII decimal string for `DecPushAscii`.
@@ -229,7 +374,14 @@ pub fn const_to_decimal_ascii_m17(
         }
         HirConstValue::Float(sym) => {
             let raw = interner.resolve_original(*sym).unwrap_or("0");
-            Ok(parse_scientific_or_decimal(raw)?.to_string())
+            let norm = raw.trim().replace(',', ".");
+            let _ =
+                norm.parse::<f64>()
+                    .map_err(|_| coblang_common::CoblangError::DecimalDomain {
+                        operation: "const_to_decimal_ascii_m17",
+                        message: format!("invalid floating-point literal `{raw}`"),
+                    })?;
+            Ok(norm)
         }
         HirConstValue::Bytes(b) => {
             if fmt.internal_charset == HirInternalCharset::Ebcdic {

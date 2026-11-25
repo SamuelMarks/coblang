@@ -97,13 +97,9 @@ impl Default for RdHeaderAccum {
 impl Parser<'_> {
     /// Parses `[IS] SPECIAL-NAMES {CRT STATUS | CURSOR}` on a Data Division entry.
     pub(crate) fn try_parse_special_names_data_role(&mut self) -> Option<SpecialNamesDataRole> {
-        if !(self.at_word("SPECIAL-NAMES")
-            || self.at_word("IS") && self.peek_word_at(1, "SPECIAL-NAMES"))
-        {
+        if !self.consume_word("SPECIAL-NAMES") {
             return None;
         }
-        let _ = self.consume_word("IS");
-        let _ = self.consume_word("SPECIAL-NAMES");
         if self.consume_word("CRT") {
             let _ = self.consume_word("STATUS");
             Some(SpecialNamesDataRole::CrtStatus)
@@ -124,22 +120,18 @@ impl Parser<'_> {
     ///
     /// * `out` - Output `RD` descriptor accumulator.
     pub(crate) fn parse_report_section_m18(&mut self, out: &mut Vec<RdEntry>) -> Result<()> {
-        while !self.at_eof()
-            && !self.starts_after_data_division()
-            && !self.starts_other_data_section()
-        {
+        loop {
             self.tick()?;
             self.skip_separators();
-            if self.at_period() {
-                self.advance();
-                continue;
+            if self.at_eof()
+                || self.starts_after_data_division()
+                || self.starts_other_data_section()
+            {
+                break;
             }
             if self.at_word("RD") {
                 out.push(self.parse_rd_entry_m18()?);
-            } else if !self.at_eof()
-                && !self.starts_after_data_division()
-                && !self.starts_other_data_section()
-            {
+            } else {
                 self.emit_syntax_error(self.current_span(), "expected `RD` in REPORT SECTION");
                 self.consume_to_period();
             }
@@ -164,7 +156,7 @@ impl Parser<'_> {
             let _ = self.consume_word("IS");
             let _ = self.consume_word("ARE");
             let clause_sp = self.current_span();
-            self.parse_one_rd_header_clause(clause_sp, &mut hdr);
+            self.parse_one_rd_header_clause(clause_sp, &mut hdr)?;
         }
         let end_hdr = self.current_span();
         for (bit, label) in [
@@ -229,16 +221,20 @@ impl Parser<'_> {
     ///
     /// * `clause_sp` - Starting span of the clause.
     /// * `hdr` - Mutable `RD` header clause accumulator.
-    fn parse_one_rd_header_clause(&mut self, clause_sp: SourceSpan, hdr: &mut RdHeaderAccum) {
+    fn parse_one_rd_header_clause(
+        &mut self,
+        clause_sp: SourceSpan,
+        hdr: &mut RdHeaderAccum,
+    ) -> Result<()> {
         if self.consume_word("GLOBAL") {
             hdr.global = GlobalVisibility::Global;
         } else if self.consume_word("CODE") {
             let _ = self.consume_word("IS");
-            hdr.code_clause = self.parse_rd_code_clause(clause_sp);
+            hdr.code_clause = self.parse_rd_code_clause(clause_sp)?;
         } else if self.consume_any_word(&["CONTROL", "CONTROLS"]) {
             let _ = self.consume_word("IS");
             let _ = self.consume_word("ARE");
-            self.parse_rd_controls(&mut hdr.control_items, &mut hdr.controls);
+            self.parse_rd_controls(&mut hdr.control_items, &mut hdr.controls)?;
         } else if self.at_word("PAGE")
             || (self.at_word("LINE")
                 && matches!(self.peek_word_str_at(1), Some("LIMIT" | "LIMITS")))
@@ -305,6 +301,7 @@ impl Parser<'_> {
         } else {
             self.advance();
         }
+        Ok(())
     }
 
     /// Parses `PAGE LIMIT`, `LINE LIMIT`, or `COL LIMIT` clauses on an `RD` entry.
@@ -369,7 +366,8 @@ impl Parser<'_> {
                     *col_limit = Some(RdColLimitAst::DataName(path, clause_sp.merge(p_sp)));
                 }
             }
-        } else if self.consume_any_word(&["COL", "COLS", "COLUMN", "COLUMNS"]) {
+        } else {
+            let _ = self.consume_any_word(&["COL", "COLS", "COLUMN", "COLUMNS"]);
             let _ = self.consume_any_word(&["LIMIT", "LIMITS"]);
             let _ = self.consume_word("IS");
             if col_limit.is_some() {
@@ -415,24 +413,19 @@ impl Parser<'_> {
     /// Parses subordinate `01`..`49` `ReportGroupEntry` nodes following an `RD` header.
     fn parse_rd_subordinate_groups(&mut self) -> Result<Vec<ReportGroupEntry>> {
         let mut groups = Vec::new();
-        while !self.at_eof()
-            && !self.starts_after_data_division()
-            && !self.starts_other_data_section()
-            && !self.at_word("RD")
-        {
+        loop {
             self.tick()?;
             self.skip_separators();
-            if self.at_period() {
-                self.advance();
-                continue;
+            if self.at_eof()
+                || self.starts_after_data_division()
+                || self.starts_other_data_section()
+                || self.at_word("RD")
+            {
+                break;
             }
             if let Some((lvl, lvl_span)) = self.eat_level_number() {
                 groups.push(self.parse_report_group_entry_m18(lvl, lvl_span)?);
-            } else if !self.at_eof()
-                && !self.starts_after_data_division()
-                && !self.starts_other_data_section()
-                && !self.at_word("RD")
-            {
+            } else {
                 self.emit_syntax_error(
                     self.current_span(),
                     "expected level-number in REPORT SECTION",
@@ -448,21 +441,24 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `clause_sp` - Starting span of `CODE`.
-    fn parse_rd_code_clause(&mut self, clause_sp: SourceSpan) -> Option<RdCodeClauseAst> {
+    fn parse_rd_code_clause(&mut self, clause_sp: SourceSpan) -> Result<Option<RdCodeClauseAst>> {
         self.skip_separators();
-        let tok = self.tokens.get(self.pos)?.clone();
+        let tok = self.peek().clone();
         if let TokenKind::StringLit { bytes, .. } = tok.kind {
             self.advance();
             let text = String::from_utf8_lossy(&bytes);
-            let sym = self.interner.intern(&text).ok()?;
-            Some(RdCodeClauseAst::Literal(sym, clause_sp.merge(tok.span)))
+            let sym = self.interner.intern(&text)?;
+            Ok(Some(RdCodeClauseAst::Literal(
+                sym,
+                clause_sp.merge(tok.span),
+            )))
         } else {
             let sp = self.current_span();
             let path = self.parse_simple_qualified_syms();
             if path.is_empty() {
-                None
+                Ok(None)
             } else {
-                Some(RdCodeClauseAst::DataName(path, clause_sp.merge(sp)))
+                Ok(Some(RdCodeClauseAst::DataName(path, clause_sp.merge(sp))))
             }
         }
     }
@@ -511,13 +507,13 @@ impl Parser<'_> {
         &mut self,
         items: &mut Vec<ReportControlAst>,
         legacy: &mut Vec<Vec<SymbolId>>,
-    ) {
+    ) -> Result<()> {
         while !self.at_end_or_period() && !is_rd_clause_starter(self.current_word()) {
+            self.skip_separators();
             let item_sp = self.current_span();
             if self.consume_word("FINAL") {
-                if let Ok(sym) = self.interner.intern("FINAL") {
-                    legacy.push(vec![sym]);
-                }
+                let sym = self.interner.intern("FINAL")?;
+                legacy.push(vec![sym]);
                 items.push(ReportControlAst::Final(item_sp));
             } else {
                 let path = self.parse_simple_qualified_syms();
@@ -528,6 +524,7 @@ impl Parser<'_> {
                 items.push(ReportControlAst::Field(path, item_sp));
             }
         }
+        Ok(())
     }
 
     /// Parses a single `01`..`49` `ReportGroupEntry` inside `REPORT SECTION`.
@@ -1154,9 +1151,7 @@ impl Parser<'_> {
     /// Parses `VARYING idx [FROM start] [BY step]` on a report `OCCURS` item.
     fn parse_report_varying_clause(&mut self) -> Option<(SymbolId, i64, i64, SourceSpan)> {
         let sp = self.current_span();
-        if !self.consume_word("VARYING") {
-            return None;
-        }
+        self.advance();
         let (sym, _, _) = self.eat_word()?;
         self.declared_data_names.insert(sym);
         let from_val = if self.consume_word("FROM") {
@@ -1196,9 +1191,7 @@ impl Parser<'_> {
 
     /// Consumes `PIC`/`PICTURE` `[IS] <picture-string>`.
     fn eat_picture_clause_m18_m19(&mut self) -> Option<(SymbolId, SourceSpan)> {
-        if !self.consume_any_word(&["PIC", "PICTURE"]) {
-            return None;
-        }
+        self.advance();
         let _ = self.consume_word("IS");
         if let TokenKind::PictureString(sym) = self.peek().kind {
             let sp = self.current_span();
@@ -1220,27 +1213,21 @@ impl Parser<'_> {
     ///
     /// * `out` - Output screen entry vector.
     pub(crate) fn parse_screen_section_m19(&mut self, out: &mut Vec<ScreenEntry>) -> Result<()> {
-        while !self.at_eof()
-            && !self.starts_after_data_division()
-            && !self.starts_other_data_section()
-        {
+        loop {
             self.tick()?;
             self.skip_separators();
-            if self.at_period() {
-                self.advance();
-                continue;
+            if self.at_eof()
+                || self.starts_after_data_division()
+                || self.starts_other_data_section()
+            {
+                break;
             }
             let Some((level, start)) = self.try_eat_screen_level_number() else {
-                if !self.at_eof()
-                    && !self.starts_after_data_division()
-                    && !self.starts_other_data_section()
-                {
-                    self.emit_syntax_error(
-                        self.current_span(),
-                        "expected level-number in SCREEN SECTION",
-                    );
-                    self.consume_to_period();
-                }
+                self.emit_syntax_error(
+                    self.current_span(),
+                    "expected level-number in SCREEN SECTION",
+                );
+                self.consume_to_period();
                 continue;
             };
             let name = if self.consume_word("FILLER") {
@@ -1286,7 +1273,7 @@ impl Parser<'_> {
     /// Consumes a level number in `SCREEN SECTION` (allowing `88` without a parser error so sema reports it).
     fn try_eat_screen_level_number(&mut self) -> Option<(LevelNumber, SourceSpan)> {
         self.skip_separators();
-        let tok = self.tokens.get(self.pos)?;
+        let tok = self.peek().clone();
         let raw_num = match tok.kind {
             TokenKind::IntegerLit(sym) | TokenKind::Word { sym, .. } => {
                 let s = self.sym_str(sym);
@@ -1307,9 +1294,12 @@ impl Parser<'_> {
     fn try_parse_screen_section_clause(&mut self) -> Result<Option<ScreenClauseAst>> {
         self.skip_separators();
         let cl_sp = self.current_span();
-        if let TokenKind::StringLit { .. } = self.peek().kind
-            && let Some(atom) = self.parse_value_atom()?
-        {
+        if let TokenKind::StringLit { prefix, ref bytes } = self.peek().kind {
+            let atom = ValueAtom::String {
+                prefix,
+                bytes: bytes.clone(),
+            };
+            self.advance();
             return Ok(Some(ScreenClauseAst::Value {
                 atom,
                 implicit_keyword: true,
@@ -1355,14 +1345,8 @@ impl Parser<'_> {
                 target,
             }));
         }
-        if self.consume_word("USAGE") {
+        if self.consume_word("USAGE") || is_bare_usage_keyword(self.current_word()) {
             let _ = self.consume_word("IS");
-            if let Some(usage) = self.parse_usage_kind() {
-                return Ok(Some(ScreenClauseAst::Usage { usage, span: cl_sp }));
-            }
-            return Ok(None);
-        }
-        if is_bare_usage_keyword(self.current_word()) {
             if let Some(usage) = self.parse_usage_kind() {
                 return Ok(Some(ScreenClauseAst::Usage { usage, span: cl_sp }));
             }
@@ -1604,7 +1588,7 @@ impl Parser<'_> {
                 span: cl_sp,
             }));
         }
-        if self.consume_word_pair("NO", "UPDATE") {
+        if self.consume_word_pair("NO", "UPDATE") || self.consume_word_pair("NO", "DEFAULT") {
             return Ok(Some(ScreenClauseAst::Update {
                 enabled: false,
                 span: cl_sp,
@@ -1615,6 +1599,20 @@ impl Parser<'_> {
                 enabled: true,
                 span: cl_sp,
             }));
+        }
+        if self.consume_word("PROTECTED") {
+            if self.consume_word("SIZE") {
+                let _ = self.consume_word("IS");
+                let expr = self.parse_screen_bounded_expr()?;
+                return Ok(Some(ScreenClauseAst::Size {
+                    span: cl_sp.merge(expr.span()),
+                    expr,
+                }));
+            }
+            return Ok(Some(ScreenClauseAst::Auto(cl_sp)));
+        }
+        if self.consume_any_word(&["LOWER", "UPPER"]) {
+            return Ok(Some(ScreenClauseAst::Conversion(cl_sp)));
         }
         if self.consume_word("SIZE") {
             let _ = self.consume_word("IS");
@@ -1807,13 +1805,9 @@ impl Parser<'_> {
     /// Parses a color value (`BLACK`..`WHITE` named constant or numeric expression).
     fn parse_screen_color_expr(&mut self) -> Result<Expr> {
         self.skip_separators();
-        if let Some(w) = self.current_word()
-            && !self.declared_data_names.contains(
-                &self
-                    .peek_word_sym()
-                    .unwrap_or_else(|| SymbolId::new(u32::MAX)),
-            )
-            && let Some(code_str) = named_screen_color_digit(w)
+        if let TokenKind::Word { sym, .. } = self.peek().kind
+            && !self.declared_data_names.contains(&sym)
+            && let Some(code_str) = named_screen_color_digit(self.kw_str(sym))
         {
             let sp = self.current_span();
             self.advance();
@@ -1851,30 +1845,10 @@ impl Parser<'_> {
         let start = self.current_span();
         self.enter_paren();
         self.in_fn_arg_list = self.in_fn_arg_list.saturating_add(1);
-        let line = if self
-            .tokens
-            .get(self.pos)
-            .is_some_and(|t| t.kind == TokenKind::Comma)
-        {
-            self.pos += 1;
+        let line = if self.preceded_by_separator() {
             None
         } else {
-            let e = match self.parse_expr() {
-                Ok(v) => v,
-                Err(err) => {
-                    self.in_fn_arg_list = self.in_fn_arg_list.saturating_sub(1);
-                    self.paren_depth = self.paren_depth.saturating_sub(1);
-                    return Err(err);
-                }
-            };
-            if self
-                .tokens
-                .get(self.pos)
-                .is_some_and(|t| t.kind == TokenKind::Comma)
-            {
-                self.pos += 1;
-            }
-            Some(e)
+            Some(self.parse_expr()?)
         };
         let col = if self.tokens.get(self.pos).is_some_and(|t| {
             !matches!(
@@ -1882,14 +1856,7 @@ impl Parser<'_> {
                 TokenKind::RParen | TokenKind::Period | TokenKind::Eof
             )
         }) {
-            match self.parse_expr() {
-                Ok(v) => Some(v),
-                Err(err) => {
-                    self.in_fn_arg_list = self.in_fn_arg_list.saturating_sub(1);
-                    self.paren_depth = self.paren_depth.saturating_sub(1);
-                    return Err(err);
-                }
-            }
+            Some(self.parse_expr()?)
         } else {
             None
         };
@@ -1942,9 +1909,7 @@ impl Parser<'_> {
         };
         let mut leading_clauses: Vec<ScreenClauseAst> = Vec::new();
 
-        while !self.at_clause_boundary(&["END-DISPLAY"])
-            && !self.at_event_offset(0, &["EXCEPTION"])
-            && !self.at_not_event_offset(&["EXCEPTION"])
+        while !self.at_clause_boundary(&["END-DISPLAY"]) && !self.at_event_offset(0, &["EXCEPTION"])
         {
             self.tick()?;
             if self.try_parse_display_upon_or_advancing(&mut acc) {
@@ -1994,9 +1959,13 @@ impl Parser<'_> {
 
         let handlers = self.parse_generic_event_handlers(&["EXCEPTION"], "END-DISPLAY")?;
         let end_span = self.current_span();
-        let _ = self.consume_word("END-DISPLAY");
-        if acc.advancing == DisplayAdvancing::NoAdvancing && acc.no_advancing_span.is_none() {
-            acc.no_advancing_span = Some(end_span);
+        if !self.consume_word("END-DISPLAY") {
+            self.sink.emit(coblang_diag::Diagnostic::warning(
+                coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                coblang_diag::WarningGroup::Terminator,
+                Some(start),
+                String::from("DISPLAY statement not terminated by END-DISPLAY"),
+            ));
         }
         let stmt_span = start.merge(end_span);
         let screen_ext = if acc.has_any_screen_syntax
@@ -2042,7 +2011,6 @@ impl Parser<'_> {
                     && !self.at_word("WITH")
                     && !self.at_word("NO")
                     && !self.at_event_offset(0, &["EXCEPTION"])
-                    && !self.at_not_event_offset(&["EXCEPTION"])
                     && let Some(last) = acc.items.last_mut()
                     && last.upon.is_none()
                 {
@@ -2100,9 +2068,7 @@ impl Parser<'_> {
         leading_clauses: &mut Vec<ScreenClauseAst>,
         has_any_screen_syntax: &mut bool,
     ) -> Result<()> {
-        while !self.at_clause_boundary(&["END-DISPLAY"])
-            && !self.at_event_offset(0, &["EXCEPTION"])
-            && !self.at_not_event_offset(&["EXCEPTION"])
+        while !self.at_clause_boundary(&["END-DISPLAY"]) && !self.at_event_offset(0, &["EXCEPTION"])
         {
             if self.at_word("UPON")
                 || (self.at_word("NO") && self.peek_word_at(1, "ADVANCING"))
@@ -2216,20 +2182,17 @@ impl Parser<'_> {
         is_non_screen_from: &mut bool,
     ) -> Result<()> {
         if self.consume_word_pair("ESCAPE", "KEY") {
-            if let Ok(sym) = self.interner.intern("ESCAPE-KEY") {
-                *source = AcceptSource::ProcessInfo(sym);
-                *is_non_screen_from = true;
-            }
+            let sym = self.interner.intern("ESCAPE-KEY")?;
+            *source = AcceptSource::ProcessInfo(sym);
+            *is_non_screen_from = true;
         } else if self.consume_word_pair("EXCEPTION", "STATUS") {
-            if let Ok(sym) = self.interner.intern("EXCEPTION-STATUS") {
-                *source = AcceptSource::ProcessInfo(sym);
-                *is_non_screen_from = true;
-            }
+            let sym = self.interner.intern("EXCEPTION-STATUS")?;
+            *source = AcceptSource::ProcessInfo(sym);
+            *is_non_screen_from = true;
         } else if self.consume_word_pair("USER", "NAME") {
-            if let Ok(sym) = self.interner.intern("USER-NAME") {
-                *source = AcceptSource::ProcessInfo(sym);
-                *is_non_screen_from = true;
-            }
+            let sym = self.interner.intern("USER-NAME")?;
+            *source = AcceptSource::ProcessInfo(sym);
+            *is_non_screen_from = true;
         } else if let Some((src_sym, _, _)) = self.eat_word() {
             let s = self.sym_str(src_sym).to_owned();
             if matches!(
@@ -2361,8 +2324,7 @@ impl Parser<'_> {
     /// Consumes an unsigned or `+`-prefixed integer magnitude.
     fn eat_signed_or_u32_abs(&mut self) -> Option<u32> {
         self.skip_separators();
-        let tok = self.tokens.get(self.pos)?;
-        if let TokenKind::IntegerLit(sym) = tok.kind {
+        if let TokenKind::IntegerLit(sym) = self.peek().kind {
             let s = self.sym_str(sym).trim_start_matches('+');
             let v = s.parse::<u32>().ok()?;
             self.advance();
@@ -2384,21 +2346,10 @@ impl Parser<'_> {
             }
             1_i64
         };
-        let tok = self.tokens.get(self.pos)?;
-        if let TokenKind::IntegerLit(sym) = tok.kind {
+        if let TokenKind::IntegerLit(sym) = self.peek().kind {
             let v = self.sym_str(sym).parse::<i64>().ok()?;
             self.advance();
             Some(sign.saturating_mul(v))
-        } else {
-            None
-        }
-    }
-
-    /// Peeks the current `Word` symbol without advancing.
-    #[must_use]
-    fn peek_word_sym(&self) -> Option<SymbolId> {
-        if let TokenKind::Word { sym, .. } = self.peek().kind {
-            Some(sym)
         } else {
             None
         }
@@ -2639,6 +2590,9 @@ fn is_screen_clause_starter(w: Option<&str>, tok: &crate::token::Token) -> bool 
                 | "UPDATE"
                 | "NO"
                 | "DEFAULT"
+                | "LOWER"
+                | "UPPER"
+                | "PROTECTED"
                 | "ZERO-FILL"
                 | "INITIAL"
                 | "SIZE"

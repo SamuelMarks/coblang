@@ -220,7 +220,7 @@ pub fn build_program_storage_plan_with_owners(
     source_map: &SourceMap,
     interner: &SymbolInterner,
 ) -> Result<ProgramStoragePlan> {
-    let _ = source_map;
+    let is_udf = is_udf_unit_in_source(prog, source_map);
     let mut plan = ProgramStoragePlan {
         roots: Vec::new(),
         items: vec![None; prog.data_items.len()],
@@ -292,7 +292,7 @@ pub fn build_program_storage_plan_with_owners(
 
         let r_idx = upsert_storage_root(
             item,
-            (root_id, root_sec, &root_sym),
+            (root_id, root_sec, &root_sym, is_udf),
             (align, req_root_len, item_off),
             prog,
             interner,
@@ -369,7 +369,7 @@ fn resolve_root_backing(
 /// # Arguments
 ///
 /// * `item` - Current [`HirDataItem`].
-/// * `root_meta` - `(root_id, root_sec, root_sym)` tuple.
+/// * `root_meta` - `(root_id, root_sec, root_sym, is_udf)` tuple.
 /// * `sizing` - `(align, req_root_len, item_off)` tuple.
 /// * `prog` - Source [`HirProgram`].
 /// * `interner` - Symbol interner.
@@ -377,14 +377,14 @@ fn resolve_root_backing(
 /// * `root_idx_by_id` - Map from `DataItemId` to index in `plan.roots`.
 fn upsert_storage_root(
     item: &HirDataItem,
-    root_meta: (DataItemId, HirStorageSection, &str),
+    root_meta: (DataItemId, HirStorageSection, &str, bool),
     sizing: (u32, u32, u32),
     prog: &HirProgram,
     interner: &SymbolInterner,
     plan: &mut ProgramStoragePlan,
     root_idx_by_id: &mut BTreeMap<DataItemId, usize>,
 ) -> Result<usize> {
-    let (root_id, root_sec, root_sym) = root_meta;
+    let (root_id, root_sec, root_sym, is_udf) = root_meta;
     let (align, req_root_len, item_off) = sizing;
     if let Some(&r_idx) = root_idx_by_id.get(&root_id) {
         for existing in plan.roots.iter_mut().skip(r_idx).take(1) {
@@ -407,8 +407,22 @@ fn upsert_storage_root(
         let is_rec_local = root_sec == HirStorageSection::LocalStorage
             && prog.recursivity == coblang_hir::HirRecursivity::Recursive
             && prog.nested.is_empty();
+        let is_prog_returning_linkage = !is_udf
+            && root_sec == HirStorageSection::Linkage
+            && prog.returning_item.is_some_and(|ret_id| {
+                prog.data_items
+                    .get(ret_id.as_u32() as usize)
+                    .is_some_and(|ri| resolve_primary_root_id(ri, &prog.data_items) == root_id)
+            })
+            && !prog.using_params.iter().any(|up| {
+                prog.data_items
+                    .get(up.item.as_u32() as usize)
+                    .is_some_and(|ui| resolve_primary_root_id(ui, &prog.data_items) == root_id)
+            });
         let (backing, external_name) = if is_rec_local {
             (RootBackingKind::IndirectBasePointer, None)
+        } else if is_prog_returning_linkage {
+            (RootBackingKind::DirectBuffer, None)
         } else {
             resolve_root_backing(root_sec, &prog.files, interner)?
         };
@@ -427,6 +441,35 @@ fn upsert_storage_root(
             init: RootInitStrategy::StaticImage(Vec::new()),
         });
         Ok(r_idx)
+    }
+}
+
+/// Returns `true` when `prog.span` in `source_map` begins a `FUNCTION-ID` unit rather than a `PROGRAM-ID` unit.
+///
+/// # Arguments
+///
+/// * `prog` - Source [`HirProgram`].
+/// * `source_map` - Compilation [`SourceMap`].
+fn is_udf_unit_in_source(prog: &HirProgram, source_map: &SourceMap) -> bool {
+    let Ok(file) = source_map.get_file(prog.span.file_id) else {
+        return false;
+    };
+    let start = prog.span.start.as_u32() as usize;
+    let end = (prog
+        .span
+        .start
+        .as_u32()
+        .saturating_add(prog.span.len.as_u32()) as usize)
+        .min(file.content().len());
+    let Some(slice) = file.content().get(start..end) else {
+        return false;
+    };
+    let head = slice.get(..slice.len().min(512)).unwrap_or(slice);
+    let upper = head.to_ascii_uppercase();
+    match (upper.find("FUNCTION-ID"), upper.find("PROGRAM-ID")) {
+        (Some(f_pos), Some(p_pos)) => f_pos < p_pos,
+        (Some(_), None) => true,
+        _ => false,
     }
 }
 
@@ -518,7 +561,8 @@ fn allocate_blank_root_images(
             RootBackingKind::DirectBuffer | RootBackingKind::IndirectBasePointer
         ) && root.byte_size > MAX_INLINE_INIT_IMAGE_BYTES
         {
-            let plan_bytes = build_root_startup_init_plan(root.root_id, prog, interner)?;
+            let plan_bytes =
+                build_root_startup_init_plan(root.root_id, root.backing, prog, interner)?;
             root.init = RootInitStrategy::DeferredBss {
                 byte_size: root.byte_size,
                 plan_bytes,
@@ -626,7 +670,7 @@ fn populate_initial_root_images(
                 &item.dimensions,
                 |slice| {
                     if let Some(v) = multi.get(flat_idx) {
-                        encode_const_into_slice(v, slice, &loc.field_spec.desc, interner)?;
+                        encode_const_for_program(v, slice, &loc.field_spec.desc, prog, interner)?;
                     }
                     flat_idx = flat_idx.saturating_add(1);
                     Ok(())
@@ -642,7 +686,7 @@ fn populate_initial_root_images(
             loc.base_byte_offset as usize,
             loc.elem_byte_len as usize,
             &item.dimensions,
-            |slice| encode_const_into_slice(val, slice, &loc.field_spec.desc, interner),
+            |slice| encode_const_for_program(val, slice, &loc.field_spec.desc, prog, interner),
         )?;
     }
     Ok(())
@@ -653,10 +697,12 @@ fn populate_initial_root_images(
 /// # Arguments
 ///
 /// * `root_id` - Primary root `DataItemId`.
+/// * `backing` - Root storage backing kind.
 /// * `prog` - Enclosing [`HirProgram`].
 /// * `interner` - Symbol interner.
 fn build_root_startup_init_plan(
     root_id: DataItemId,
+    backing: RootBackingKind,
     prog: &HirProgram,
     interner: &SymbolInterner,
 ) -> Result<Vec<u8>> {
@@ -665,10 +711,14 @@ fn build_root_startup_init_plan(
     for base_item in prog.data_items.get(idx..=idx).unwrap_or(&[]) {
         collect_item_or_group_init_entries(base_item, &[], prog, interner, &mut entries)?;
     }
+    let default_mode = match (backing, prog.formatting.default_byte) {
+        (RootBackingKind::DirectBuffer, Some(fb)) => DefaultInitMode::DefaultByteUnvalued(fb),
+        _ => DefaultInitMode::IncludePointersAndBit,
+    };
     Ok(encode_init_plan(&DecodedInitPlan {
         filler_policy: FillerPolicy::IncludeFiller,
         to_value_mask: InitCategoryMask::ALL,
-        default_mode: DefaultInitMode::IncludePointersAndBit,
+        default_mode,
         entries,
     }))
 }
@@ -794,6 +844,13 @@ pub fn encode_const_into_slice(
 ) -> Result<()> {
     match val {
         HirConstValue::Bytes(bytes) => {
+            if matches!(
+                desc.ty,
+                HirType::AlphanumericEdited { .. } | HirType::NumericEdited { .. }
+            ) {
+                copy_raw_space_padded(bytes, slice, desc.overpunch.space_byte());
+                return Ok(());
+            }
             execute_move(MoveSource::AlphanumericLiteral(bytes), slice, desc)
         }
         HirConstValue::NationalBytes(be_bytes) => {
@@ -816,11 +873,27 @@ pub fn encode_const_into_slice(
                 return Ok(());
             }
             let ascii = format_hir_decimal_ascii(raw_txt, *scale, *sign);
+            if matches!(
+                desc.ty,
+                HirType::FloatBinary { .. } | HirType::FloatDecimal { .. }
+            ) {
+                return coblang_pic::move_engine::encode_ascii_into_float_field(
+                    &ascii, slice, &desc.ty,
+                );
+            }
             let parsed_dec = FixedDecimal::parse_str(&ascii)?;
             execute_move(MoveSource::Decimal(parsed_dec), slice, desc)
         }
         HirConstValue::Float(sym) => {
             let f_txt = interner.resolve_original(*sym).unwrap_or("0").trim();
+            if matches!(
+                desc.ty,
+                HirType::FloatBinary { .. } | HirType::FloatDecimal { .. }
+            ) {
+                return coblang_pic::move_engine::encode_ascii_into_float_field(
+                    f_txt, slice, &desc.ty,
+                );
+            }
             let parsed_dec = parse_scientific_or_decimal(f_txt)?;
             execute_move(MoveSource::Decimal(parsed_dec), slice, desc)
         }
@@ -837,15 +910,16 @@ pub fn encode_const_into_slice(
 ///
 /// Returns [`coblang_common::CoblangError::DecimalDomain`] if `text` is invalid.
 pub fn parse_scientific_or_decimal(text: &str) -> Result<FixedDecimal> {
-    if let Some(e_pos) = text.find(['e', 'E']) {
-        let (mant_str, exp_part) = text.split_at(e_pos);
+    let norm = text.trim().replace(',', ".");
+    if let Some(e_pos) = norm.find(['e', 'E']) {
+        let (mant_str, exp_part) = norm.split_at(e_pos);
         let exp_str = exp_part.get(1..).unwrap_or("0");
         let exp_val: i16 = exp_str.parse().unwrap_or(0);
         let base = FixedDecimal::parse_str(mant_str)?;
-        let new_sc = base.scale().saturating_sub(exp_val).clamp(-38, 38);
+        let new_sc = base.scale().saturating_sub(exp_val).clamp(-76, 76);
         FixedDecimal::try_new(base.mantissa(), new_sc)
     } else {
-        FixedDecimal::parse_str(text)
+        FixedDecimal::parse_str(&norm)
     }
 }
 
@@ -1052,7 +1126,10 @@ fn build_serialized_init_plan_for_outer(
         return Ok(encode_init_plan(&DecodedInitPlan {
             filler_policy: FillerPolicy::IncludeFiller,
             to_value_mask,
-            default_mode: DefaultInitMode::StandardCobol,
+            default_mode: prog.formatting.default_byte.map_or(
+                DefaultInitMode::StandardCobol,
+                DefaultInitMode::DefaultByteForNonData,
+            ),
             entries: vec![entry],
         }));
     }
@@ -1066,7 +1143,10 @@ fn build_serialized_init_plan_for_outer(
     Ok(encode_init_plan(&DecodedInitPlan {
         filler_policy,
         to_value_mask,
-        default_mode: DefaultInitMode::StandardCobol,
+        default_mode: prog.formatting.default_byte.map_or(
+            DefaultInitMode::StandardCobol,
+            DefaultInitMode::DefaultByteForNonData,
+        ),
         entries,
     }))
 }
@@ -1272,7 +1352,7 @@ fn append_elementary_init_entries(
             let flat_idx = row_major_flat_index(&cand.dimensions, outer_coords, &inner_coords);
             let vb = if let Some(v) = multi.get(flat_idx) {
                 let mut buf = vec![0_u8; elem_len as usize];
-                encode_const_into_slice(v, &mut buf, &desc, interner)?;
+                encode_const_for_program(v, &mut buf, &desc, prog, interner)?;
                 Some(buf)
             } else {
                 None
@@ -1289,8 +1369,7 @@ fn append_elementary_init_entries(
         }
         return Ok(());
     }
-    let vb =
-        encode_effective_init_value(cand, &prog.data_items, elem_len as usize, &desc, interner)?;
+    let vb = encode_effective_init_value(cand, prog, elem_len as usize, &desc, interner)?;
     let dims = inner_dims
         .iter()
         .map(|d| (d.max.max(1), d.element_byte_stride))
@@ -1337,20 +1416,21 @@ fn is_descendant_of(
 /// # Arguments
 ///
 /// * `item` - Elementary item.
-/// * `all_items` - Program data items slice (to check inherited group `VALUE`).
+/// * `prog` - Enclosing [`HirProgram`] (for inherited group `VALUE`, dialect formatting, and collation).
 /// * `elem_len` - Elementary byte length.
 /// * `desc` - Field descriptor.
 /// * `interner` - Symbol interner for literal text resolution.
 fn encode_effective_init_value(
     item: &HirDataItem,
-    all_items: &[HirDataItem],
+    prog: &HirProgram,
     elem_len: usize,
     desc: &MoveFieldDesc,
     interner: &SymbolInterner,
 ) -> Result<Option<Vec<u8>>> {
+    let all_items = &prog.data_items;
     if let Some(v) = &item.initial_value {
         let mut buf = vec![0_u8; elem_len];
-        encode_const_into_slice(v, &mut buf, desc, interner)?;
+        encode_const_for_program(v, &mut buf, desc, prog, interner)?;
         return Ok(Some(buf));
     }
     let mut cur_p = item.parent;
@@ -1365,7 +1445,7 @@ fn encode_effective_init_value(
                 ..desc.clone()
             };
             let mut p_buf = vec![desc.overpunch.space_byte(); p_len];
-            encode_const_into_slice(gv, &mut p_buf, &p_desc, interner)?;
+            encode_const_for_program(gv, &mut p_buf, &p_desc, prog, interner)?;
             let rel = (item
                 .byte_offset
                 .as_u32()
@@ -1377,6 +1457,132 @@ fn encode_effective_init_value(
         cur_p = p_item.parent;
     }
     Ok(None)
+}
+
+/// Copies `bytes` left-aligned into `slice`, padding remaining trailing positions with `space_byte`.
+///
+/// # Arguments
+///
+/// * `bytes` - Source literal byte slice.
+/// * `slice` - Destination storage slice.
+/// * `space_byte` - Active space pad byte (`0x20` ASCII, `0x40` EBCDIC).
+fn copy_raw_space_padded(bytes: &[u8], slice: &mut [u8], space_byte: u8) {
+    slice.fill(space_byte);
+    let n = bytes.len().min(slice.len());
+    for (dst_b, &src_b) in slice.iter_mut().zip(bytes.iter().take(n)) {
+        *dst_b = src_b;
+    }
+}
+
+/// Resolves `(low_value_byte, high_value_byte)` from `prog.collating_sequence` when present.
+///
+/// # Arguments
+///
+/// * `prog` - Enclosing [`HirProgram`].
+#[must_use]
+pub fn program_collation_extremes(prog: &HirProgram) -> Option<(u8, u8)> {
+    let alpha = prog
+        .collating_sequence
+        .and_then(|idx| prog.alphabets.get(idx))?;
+    let mut tbl = [0_u8; 256];
+    for (i, slot) in tbl.iter_mut().enumerate() {
+        *slot = alpha
+            .ranks
+            .get(i)
+            .copied()
+            .unwrap_or_else(|| u8::try_from(i).unwrap_or(0));
+    }
+    Some(
+        coblang_rt_core::field_ops::collation_extreme_bytes_for_style(
+            &tbl,
+            prog.formatting.display_style,
+        ),
+    )
+}
+
+/// Encodes `val` into `slice` using `prog`-level ISO `VALUE` justification and collation rules.
+///
+/// # Arguments
+///
+/// * `val` - Constant `VALUE` payload.
+/// * `slice` - Mutable target element bytes.
+/// * `desc` - Field descriptor.
+/// * `prog` - Enclosing [`HirProgram`].
+/// * `interner` - Symbol interner.
+fn encode_const_for_program(
+    val: &HirConstValue,
+    slice: &mut [u8],
+    desc: &MoveFieldDesc,
+    prog: &HirProgram,
+    interner: &SymbolInterner,
+) -> Result<()> {
+    if let HirConstValue::Bytes(bytes) = val
+        && prog.formatting.sign_convention != HirSignConvention::IbmMainframe
+        && matches!(
+            desc.ty,
+            HirType::Alphabetic {
+                justified: coblang_hir::JustifiedSpec::Right,
+                ..
+            } | HirType::Alphanumeric {
+                justified: coblang_hir::JustifiedSpec::Right,
+                ..
+            }
+        )
+    {
+        copy_raw_space_padded(bytes, slice, desc.overpunch.space_byte());
+        return Ok(());
+    }
+    if let HirConstValue::Figurative(
+        fig @ (coblang_hir::HirFigurative::Space
+        | coblang_hir::HirFigurative::LowValue
+        | coblang_hir::HirFigurative::HighValue
+        | coblang_hir::HirFigurative::Quote),
+    ) = val
+        && matches!(desc.ty, HirType::ZonedDecimal { .. })
+    {
+        if desc.overpunch == OverpunchDialect::MicroFocus {
+            return execute_move(
+                MoveSource::Figurative(coblang_hir::HirFigurative::Zero),
+                slice,
+                desc,
+            );
+        }
+        let fill_b = match fig {
+            coblang_hir::HirFigurative::Space => desc.overpunch.space_byte(),
+            coblang_hir::HirFigurative::LowValue => {
+                program_collation_extremes(prog).map_or(0x00, |(lb, _)| lb)
+            }
+            coblang_hir::HirFigurative::HighValue => {
+                program_collation_extremes(prog).map_or(0xFF, |(_, hb)| hb)
+            }
+            _ => {
+                if desc.overpunch == OverpunchDialect::EbcdicIbm {
+                    0x7F
+                } else {
+                    b'"'
+                }
+            }
+        };
+        slice.fill(fill_b);
+        return Ok(());
+    }
+    if let HirConstValue::Figurative(
+        fig @ (coblang_hir::HirFigurative::LowValue | coblang_hir::HirFigurative::HighValue),
+    ) = val
+        && let Some((low_b, high_b)) = program_collation_extremes(prog)
+        && !matches!(
+            desc.ty,
+            HirType::National { .. } | HirType::NationalEdited { .. } | HirType::Utf8 { .. }
+        )
+    {
+        slice.fill(if *fig == coblang_hir::HirFigurative::LowValue {
+            low_b
+        } else {
+            high_b
+        });
+        return Ok(());
+    }
+    encode_const_into_slice(val, slice, desc, interner)
 }
 
 /// Serializes a [`DecodedTableSortPlan`] byte vector for an in-memory `HirStmt::SortTable` operation.

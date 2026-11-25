@@ -758,7 +758,8 @@ impl SortSession {
 
     /// Flushes `self.active_merge_records` (if open) to a numbered spill file.
     fn finish_active_merge_run(&mut self) -> Result<()> {
-        if let Some(records) = self.active_merge_records.take() {
+        if let Some(mut records) = self.active_merge_records.take() {
+            records.sort_by(|lhs, rhs| self.comparator.compare_records(lhs, rhs));
             self.ensure_session_dir()?;
             let path = self.allocate_spill_path();
             write_run_file(&path, &records)?;

@@ -2,10 +2,11 @@
 
 use coblang_common::Result;
 use coblang_pic::{
-    InspectConvertSpec, InspectOperand, InspectReplaceClause, InspectTallyClause,
+    InspectConvertSpec, InspectDirection, InspectOperand, InspectReplaceClause, InspectTallyClause,
     InspectWindowSpec, MoveFieldDesc, StringDelimiter, StringSourcePiece, UnstringDelimSpec,
-    UnstringIntoSlot, execute_inspect_converting, execute_inspect_replacing,
-    execute_inspect_tallying, execute_string, execute_unstring, normalize_display_operand_bytes,
+    UnstringIntoSlot, execute_inspect_converting_with_direction,
+    execute_inspect_replacing_with_direction, execute_inspect_tallying_with_direction,
+    execute_string, execute_unstring, normalize_display_operand_bytes,
 };
 pub use coblang_pic::{InspectMatchKind, StringFlowOutcome, UnstringMatchMode};
 
@@ -43,13 +44,15 @@ impl StagedStringDelim {
     }
 }
 
-/// Owned operand for staged `INSPECT` clauses (`Bytes` vs `FigurativeByte`).
+/// Owned operand for staged `INSPECT` clauses (`Bytes`, `FigurativeByte`, or `FigurativeAll`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StagedInspectOperand {
     /// Explicit character bytes (`0`).
     Bytes(Vec<u8>),
     /// Single-byte figurative constant (`1`).
     FigurativeByte(u8),
+    /// Multi-byte `ALL literal` figurative constant (`2`).
+    FigurativeAll(Vec<u8>),
 }
 
 impl Default for StagedInspectOperand {
@@ -66,6 +69,7 @@ impl StagedInspectOperand {
         match self {
             Self::Bytes(v) => InspectOperand::Bytes(v),
             Self::FigurativeByte(b) => InspectOperand::FigurativeByte(*b),
+            Self::FigurativeAll(pat) => InspectOperand::FigurativeAll(pat),
         }
     }
 
@@ -73,7 +77,7 @@ impl StagedInspectOperand {
     ///
     /// # Arguments
     ///
-    /// * `kind` - `1` for `FigurativeByte`, else `Bytes`.
+    /// * `kind` - `1` for `FigurativeByte`, `2` for `FigurativeAll`, else `Bytes`.
     /// * `raw` - Raw operand byte slice.
     /// * `spec_opt` - Optional serialized [`crate::desc_codec::RuntimeFieldSpec`] for zoned sign stripping.
     ///
@@ -81,10 +85,11 @@ impl StagedInspectOperand {
     ///
     /// Returns an error if `spec_opt` is non-empty and malformed.
     pub fn from_raw(kind: i32, raw: &[u8], spec_opt: Option<&[u8]>) -> Result<Self> {
-        if kind == 1 {
-            return Ok(Self::FigurativeByte(raw.first().copied().unwrap_or(b' ')));
+        match kind {
+            1 => Ok(Self::FigurativeByte(raw.first().copied().unwrap_or(b' '))),
+            2 => Ok(Self::FigurativeAll(raw.to_vec())),
+            _ => Ok(Self::Bytes(normalize_with_spec(raw, spec_opt)?)),
         }
-        Ok(Self::Bytes(normalize_with_spec(raw, spec_opt)?))
     }
 }
 
@@ -245,6 +250,8 @@ pub struct M10StringInspectStaging {
     inspect_replaces: Vec<StagedReplaceClause>,
     /// Computed counter deltas from the most recent `inspect_exec`.
     inspect_deltas: Vec<i64>,
+    /// Active scan direction (`Forward` vs `Backward`) for the current `INSPECT` statement.
+    insp_direction: InspectDirection,
 }
 
 impl M10StringInspectStaging {
@@ -271,6 +278,7 @@ impl M10StringInspectStaging {
             inspect_tallies: Vec::new(),
             inspect_replaces: Vec::new(),
             inspect_deltas: Vec::new(),
+            insp_direction: InspectDirection::Forward,
         }
     }
 
@@ -290,6 +298,7 @@ impl M10StringInspectStaging {
         self.unstring_tally_delta = 0;
         self.insp_after_reg = None;
         self.insp_before_reg = None;
+        self.insp_direction = InspectDirection::Forward;
         self.inspect_tallies.clear();
         self.inspect_replaces.clear();
         self.inspect_deltas.clear();
@@ -587,10 +596,20 @@ impl M10StringInspectStaging {
     pub fn inspect_begin(&mut self, counter_count: usize) {
         self.insp_after_reg = None;
         self.insp_before_reg = None;
+        self.insp_direction = InspectDirection::Forward;
         self.inspect_tallies.clear();
         self.inspect_replaces.clear();
         self.inspect_deltas.clear();
         self.inspect_deltas.resize(counter_count, 0);
+    }
+
+    /// Sets the [`InspectDirection`] (`Forward` vs `Backward`) for the active `INSPECT` statement.
+    ///
+    /// # Arguments
+    ///
+    /// * `direction` - Desired [`InspectDirection`].
+    pub fn inspect_set_direction(&mut self, direction: InspectDirection) {
+        self.insp_direction = direction;
     }
 
     /// Clears staged `AFTER` / `BEFORE` window bounds prior to configuring the next sub-clause.
@@ -673,17 +692,20 @@ impl M10StringInspectStaging {
     ) -> Result<()> {
         let desc_opt = decode_optional_move_desc(target_spec)?;
         let mode = crate::m17_unicode_ops::CharUnitMode::from_desc(desc_opt.as_ref());
+        let dir = self.insp_direction;
         if mode != crate::m17_unicode_ops::CharUnitMode::SingleByte {
-            crate::m17_unicode_ops::execute_unicode_inspect_tally_replace(
+            crate::m17_unicode_ops::execute_unicode_inspect_tally_replace_with_direction(
                 target,
                 mode,
                 &self.inspect_tallies,
                 &self.inspect_replaces,
                 &mut self.inspect_deltas,
+                dir,
             );
             self.inspect_tallies.clear();
             self.inspect_replaces.clear();
             self.inspect_clear_window();
+            self.insp_direction = InspectDirection::Forward;
             return Ok(());
         }
         if !self.inspect_tallies.is_empty() {
@@ -700,7 +722,13 @@ impl M10StringInspectStaging {
                     },
                 })
                 .collect();
-            execute_inspect_tallying(target, desc_opt.as_ref(), &t_refs, &mut self.inspect_deltas);
+            execute_inspect_tallying_with_direction(
+                target,
+                desc_opt.as_ref(),
+                &t_refs,
+                &mut self.inspect_deltas,
+                dir,
+            );
         }
         if !self.inspect_replaces.is_empty() {
             let r_refs: Vec<InspectReplaceClause<'_>> = self
@@ -716,10 +744,11 @@ impl M10StringInspectStaging {
                     },
                 })
                 .collect();
-            execute_inspect_replacing(target, desc_opt.as_ref(), &r_refs);
+            execute_inspect_replacing_with_direction(target, desc_opt.as_ref(), &r_refs, dir);
         }
         self.inspect_tallies.clear();
         self.inspect_replaces.clear();
+        self.insp_direction = InspectDirection::Forward;
         Ok(())
     }
 
@@ -748,20 +777,23 @@ impl M10StringInspectStaging {
         target: &mut [u8],
         target_spec: Option<&[u8]>,
     ) -> Result<()> {
+        let dir = self.insp_direction;
         let desc_opt = decode_optional_move_desc(target_spec)?;
         let mode = crate::m17_unicode_ops::CharUnitMode::from_desc(desc_opt.as_ref());
         if mode != crate::m17_unicode_ops::CharUnitMode::SingleByte {
-            crate::m17_unicode_ops::execute_unicode_inspect_converting(
+            crate::m17_unicode_ops::execute_unicode_inspect_converting_with_direction(
                 target,
                 mode,
                 &self.insp_pat_reg,
                 &self.insp_by_reg,
                 (self.insp_after_reg.as_ref(), self.insp_before_reg.as_ref()),
+                dir,
             );
             self.inspect_clear_window();
+            self.insp_direction = InspectDirection::Forward;
             return Ok(());
         }
-        execute_inspect_converting(
+        execute_inspect_converting_with_direction(
             target,
             desc_opt.as_ref(),
             InspectConvertSpec {
@@ -778,8 +810,61 @@ impl M10StringInspectStaging {
                         .map(StagedInspectOperand::as_ref),
                 },
             },
+            dir,
         );
         self.inspect_clear_window();
+        self.insp_direction = InspectDirection::Forward;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod m10e_tests {
+    use coblang_decimal::PackedSignPolicy;
+    use coblang_hir::HirType;
+    use coblang_pic::{InspectDirection, InspectOperand, MoveFieldDesc};
+
+    use super::{InspectRegSlot, InspectWindowEdge, M10StringInspectStaging, StagedInspectOperand};
+    use crate::desc_codec::{RuntimeFieldSpec, encode_field_spec};
+
+    /// Verifies `FigurativeAll` decoding, `inspect_set_direction`, and `UTF-8` `INSPECT CONVERTING BACKWARD`.
+    #[test]
+    fn inspect_backward_converting_unicode_and_figurative_all() -> coblang_common::Result<()> {
+        let op = StagedInspectOperand::from_raw(2, b"XY", None)?;
+        assert_eq!(op.as_ref(), InspectOperand::FigurativeAll(b"XY"));
+
+        let mut st = M10StringInspectStaging::default();
+        st.inspect_set_direction(InspectDirection::Backward);
+        st.inspect_set_window(
+            InspectWindowEdge::After,
+            StagedInspectOperand::Bytes(b"Y".to_vec()),
+        );
+        st.inspect_set_window(
+            InspectWindowEdge::Before,
+            StagedInspectOperand::Bytes(b"X".to_vec()),
+        );
+        st.inspect_set_operand(
+            InspectRegSlot::PatternOrFrom,
+            StagedInspectOperand::Bytes(b"ab".to_vec()),
+        );
+        st.inspect_set_operand(
+            InspectRegSlot::ByOrTo,
+            StagedInspectOperand::Bytes(b"AB".to_vec()),
+        );
+        let u8_spec = encode_field_spec(&RuntimeFieldSpec {
+            desc: MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 8 }),
+            packed_sign_rule: PackedSignPolicy::Gnu,
+        });
+        let mut target = *b"abXabYab";
+        st.inspect_exec_converting_from_regs(&mut target, Some(&u8_spec))?;
+        assert_eq!(&target, b"abXABYab");
+
+        // Also exercise error propagation on malformed specs in `string_set_dst_spec`, `unstring_begin`, and `unstring_step_into`.
+        let mut dst = [0_u8; 4];
+        assert!(st.string_set_dst_spec(Some(&[0xFF])).is_err());
+        assert!(st.unstring_begin(b"ab", Some(&[0xFF]), 1).is_err());
+        st.unstring_begin(b"ab", None, 1)?;
+        assert!(st.unstring_step_into(&mut dst, &[0xFF], None).is_err());
         Ok(())
     }
 }

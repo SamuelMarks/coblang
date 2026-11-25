@@ -1270,3 +1270,67 @@ fn area_a_area_b_newline_and_auto_author_format_coverage() -> Result<()> {
     )?;
     Ok(())
 }
+
+/// Exercises fixed >528 continuation overrun, free-format literal length overflow, and `NC`/`L` prefixes.
+#[test]
+fn continuation_overflow_and_nc_l_prefixes_coverage() -> Result<()> {
+    let cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    let fs_res = InMemoryCopybookResolver::new();
+    let mut sm = SourceMap::new();
+
+    let mut many_fixed = String::from("       \n       DISPLAY '\n\n");
+    for _ in 0..529 {
+        many_fixed.push_str("      -    'x\n");
+    }
+    many_fixed.push_str("      -    '.\n");
+    let mut fixed_sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let fixed_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Fixed,
+        dialect_config: &cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &fs_res,
+    };
+    let _ = preprocess_source_file(
+        "many_cont.cob",
+        Path::new("."),
+        &many_fixed,
+        &fixed_cfg,
+        &mut sm,
+        &mut fixed_sink,
+    )?;
+    assert!(fixed_sink.has_errors());
+
+    // Free-format continuation crossing max_literal_length both mid-chain and at final line, plus NC/L prefixes.
+    let mut small_lit_cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    small_lit_cfg.max_literal_length = 6;
+    let free_small = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &small_lit_cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &fs_res,
+    };
+    let mut free_sink1 = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let _ = preprocess_source_file(
+        "free_mid.cob",
+        Path::new("."),
+        "DISPLAY 'abcd'-\n'efgh'-\n'ij'.\nDISPLAY 'abcdefgh'-\n'ij'.\nDISPLAY NC'ab' L'cd'.\n",
+        &free_small,
+        &mut sm,
+        &mut free_sink1,
+    )?;
+    assert!(free_sink1.has_errors());
+
+    let mut free_sink2 = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let _ = preprocess_source_file(
+        "free_end.cob",
+        Path::new("."),
+        "DISPLAY 'abcd'-\n'efgh'.\n",
+        &free_small,
+        &mut sm,
+        &mut free_sink2,
+    )?;
+    assert!(free_sink2.has_errors());
+    Ok(())
+}

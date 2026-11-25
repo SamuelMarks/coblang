@@ -230,6 +230,19 @@ pub enum OccursUpperBound {
     Unbounded,
 }
 
+/// Additional clause-level spans and syntax flags captured while parsing an `OCCURS` clause.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OccursSyntaxMeta {
+    /// `true` when an explicit `TO` upper bound (`OCCURS min TO max`) was written.
+    pub has_to_clause: bool,
+    /// Span of the `DEPENDING [ON] <target>` target token, if present.
+    pub depending_on_span: Option<SourceSpan>,
+    /// Per-`OccursKeySpec` key-path start spans (parallel to `OccursClause::keys`).
+    pub key_spans: Vec<Vec<SourceSpan>>,
+    /// First `ASCENDING`/`DESCENDING` span appearing after `INDEXED BY`, if any.
+    pub indexed_before_key_span: Option<SourceSpan>,
+}
+
 /// `OCCURS [min TO] {max | UNBOUNDED} [TIMES] [DEPENDING ON odo] [KEY ...] [INDEXED BY ...]` clause.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OccursClause {
@@ -243,6 +256,8 @@ pub struct OccursClause {
     pub keys: Vec<OccursKeySpec>,
     /// Implicitly defined `INDEXED BY` index-names.
     pub indexed_by: Vec<SymbolId>,
+    /// Extra syntax-validation spans and flags.
+    pub meta: OccursSyntaxMeta,
     /// Source span of the `OCCURS` clause.
     pub span: SourceSpan,
 }
@@ -487,6 +502,16 @@ pub enum TypeRole {
     SameAs(Vec<SymbolId>),
 }
 
+/// Singular `VALUE` vs plural `VALUES` keyword form on a Data Division entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ValueKeywordForm {
+    /// `VALUE [IS]` singular keyword form.
+    #[default]
+    SingularValue,
+    /// `VALUES [ARE]` plural keyword form.
+    PluralValues,
+}
+
 /// Clause multiplicity counters captured during arbitrary-order Data Division parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DataClauseCounts {
@@ -498,8 +523,12 @@ pub struct DataClauseCounts {
     pub occurs_count: u8,
     /// Number of `VALUE` clauses on this entry.
     pub value_count: u8,
+    /// Singular `VALUE` vs plural `VALUES` keyword form.
+    pub value_form: ValueKeywordForm,
     /// Number of `REDEFINES` clauses on this entry.
     pub redefines_count: u8,
+    /// Whether `REDEFINES` appeared after another data description clause rather than immediately following entry-name.
+    pub redefines_not_first: bool,
 }
 
 /// Single Data Division entry (`01`..`49`, `66`, `77`, `78`, `88`).

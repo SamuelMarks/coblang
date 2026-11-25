@@ -212,6 +212,22 @@ pub unsafe extern "C" fn cob_init(arg_count: i32, arg_values: *const *const c_ch
             }
         }
     }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            /// Installs a POSIX signal disposition for `sig`, returning the previous handler word.
+            ///
+            /// # Arguments
+            ///
+            /// * `sig` - POSIX signal number.
+            /// * `handler` - Handler address or `SIG_DFL` (`0`) / `SIG_IGN` (`1`).
+            fn signal(sig: core::ffi::c_int, handler: usize) -> usize;
+        }
+        // SAFETY: Restoring `SIGPIPE` (`13`) to `SIG_DFL` (`0`) is standard POSIX signal setup.
+        unsafe {
+            let _ = signal(13, 0);
+        }
+    }
     with_c_abi_state(CAbiRuntimeState::reset);
     with_global_runtime(|rt| rt.initialize(parsed_args));
 }

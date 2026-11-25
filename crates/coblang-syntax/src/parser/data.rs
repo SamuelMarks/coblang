@@ -6,10 +6,10 @@ use coblang_diag::{Diagnostic, DiagnosticCode};
 use crate::ast::{
     BlankWhenZeroMode, DataClauseCounts, DataDivision, DataEntry, DataEntryName, ExternalLinkage,
     FdOrSd, FdSdEntry, FigurativeValue, GlobalVisibility, JustificationMode, KeyOrder,
-    LengthVariability, LinageSpec, OccursClause, OccursKeySpec, OccursUpperBound, RdEntry,
-    RecordSizeClause, RenamesRange, ResidencyKind, ScreenEntry, SignClause, SignPlacement,
+    LengthVariability, LinageSpec, OccursClause, OccursKeySpec, OccursSyntaxMeta, OccursUpperBound,
+    RdEntry, RecordSizeClause, RenamesRange, ResidencyKind, ScreenEntry, SignClause, SignPlacement,
     SignSeparation, StorageLinkageFlags, SyncAlignment, TypeRole, UsageKind, ValueAtom,
-    ValueClause, ValueRange,
+    ValueClause, ValueKeywordForm, ValueRange,
 };
 use crate::parser::Parser;
 use crate::token::TokenKind;
@@ -17,43 +17,59 @@ use crate::token::TokenKind;
 impl Parser<'_> {
     /// Parses optional `DATA DIVISION.` across all six COBOL data sections.
     pub(crate) fn parse_optional_data_division(&mut self) -> Result<DataDivision> {
-        if !self.at_word_pair("DATA", "DIVISION") {
+        let start = self.current_span();
+        if self.at_word_pair("DATA", "DIVISION") {
+            self.advance();
+            self.advance();
+            self.consume_header_period();
+        } else if self.starts_data_division_body_without_header() {
+            self.emit_missing_header(start, "DATA DIVISION");
+        } else {
             return Ok(DataDivision::default());
         }
-        let start = self.current_span();
-        self.advance();
-        self.advance();
-        let _ = self.consume_period();
 
         let mut data = DataDivision {
             span: Some(start),
             ..DataDivision::default()
         };
 
-        while !self.at_eof() && !self.starts_after_data_division() {
+        while !self.at_eof()
+            && !self.starts_after_data_division()
+            && !crate::parser::stmt::is_verb_starter(self.current_word())
+        {
             if self.consume_word_pair("FILE", "SECTION") {
-                let _ = self.consume_period();
-                self.parse_file_section(&mut data.file_section)?;
+                if self.consume_data_section_period() {
+                    self.parse_file_section(&mut data.file_section)?;
+                }
             } else if self.consume_word_pair("WORKING-STORAGE", "SECTION") {
-                let _ = self.consume_period();
-                self.parse_storage_entries(&mut data.working_storage)?;
+                if self.consume_data_section_period() {
+                    self.parse_storage_entries(&mut data.working_storage)?;
+                }
             } else if self.consume_word_pair("LOCAL-STORAGE", "SECTION") {
-                let _ = self.consume_period();
-                self.parse_storage_entries(&mut data.local_storage)?;
+                if self.consume_data_section_period() {
+                    self.parse_storage_entries(&mut data.local_storage)?;
+                }
             } else if self.consume_word_pair("LINKAGE", "SECTION") {
-                let _ = self.consume_period();
-                self.parse_storage_entries(&mut data.linkage)?;
+                if self.consume_data_section_period() {
+                    self.parse_storage_entries(&mut data.linkage)?;
+                }
             } else if self.consume_word_pair("REPORT", "SECTION") {
-                let _ = self.consume_period();
-                self.parse_report_section(&mut data.report_section)?;
+                if self.consume_data_section_period() {
+                    self.parse_report_section(&mut data.report_section)?;
+                }
             } else if self.consume_word_pair("SCREEN", "SECTION") {
-                let _ = self.consume_period();
-                self.parse_screen_section(&mut data.screen_section)?;
+                if self.consume_data_section_period() {
+                    self.parse_screen_section(&mut data.screen_section)?;
+                }
             } else if self.consume_word_pair("COMMUNICATION", "SECTION") {
-                let _ = self.consume_period();
-                self.parse_communication_section(&mut data.working_storage)?;
+                if self.consume_data_section_period() {
+                    self.parse_communication_section(&mut data.working_storage)?;
+                }
+            } else if matches!(self.current_word(), Some("FD" | "SD")) {
+                self.emit_missing_header(self.current_span(), "FILE SECTION");
+                self.parse_file_section(&mut data.file_section)?;
             } else if self.peek_level_number().is_some() {
-                // Relaxed COBOL allows unnamed top-level data items directly inside DATA DIVISION.
+                self.emit_missing_header(self.current_span(), "WORKING-STORAGE SECTION");
                 self.parse_storage_entries(&mut data.working_storage)?;
             } else {
                 self.emit_syntax_error(self.current_span(), "unexpected token in DATA DIVISION");
@@ -65,6 +81,45 @@ impl Parser<'_> {
         Ok(data)
     }
 
+    /// Returns `true` when positioned at a `DATA DIVISION` section, `FD`/`SD`, or level-number without `DATA DIVISION.`.
+    #[must_use]
+    fn starts_data_division_body_without_header(&self) -> bool {
+        (matches!(
+            self.current_word(),
+            Some(
+                "FILE"
+                    | "WORKING-STORAGE"
+                    | "LOCAL-STORAGE"
+                    | "LINKAGE"
+                    | "REPORT"
+                    | "SCREEN"
+                    | "COMMUNICATION"
+            )
+        ) && self.peek_word_at(1, "SECTION"))
+            || matches!(self.current_word(), Some("FD" | "SD"))
+            || self.peek_level_number().is_some()
+    }
+
+    /// Consumes `.` after a `DATA DIVISION` section header, handling `cobol85` optional periods vs strict errors.
+    fn consume_data_section_period(&mut self) -> bool {
+        if self.consume_period() {
+            return true;
+        }
+        if self.dialect.format_variant != coblang_diag::dialect_conf::SourceFormatVariant::Cobol85
+            && !self.is_explicitly_relaxed()
+            && matches!(self.peek().kind, TokenKind::IntegerLit(_))
+        {
+            self.emit_syntax_error(self.current_span(), "syntax error, unexpected Literal");
+            while !self.at_end_or_period() && !self.starts_after_data_division() {
+                self.advance();
+            }
+            let _ = self.consume_period();
+            return false;
+        }
+        self.emit_optional_period_warning(self.current_span());
+        true
+    }
+
     /// Parses `FD` and `SD` entries inside `FILE SECTION.`.
     ///
     /// # Arguments
@@ -74,6 +129,7 @@ impl Parser<'_> {
         while !self.at_eof()
             && !self.starts_after_data_division()
             && !self.starts_other_data_section()
+            && !crate::parser::stmt::is_verb_starter(self.current_word())
         {
             let kind = if self.consume_word("FD") {
                 FdOrSd::Fd
@@ -332,6 +388,7 @@ impl Parser<'_> {
             && !self.starts_after_data_division()
             && !self.starts_other_data_section()
             && !matches!(self.current_word(), Some("FD" | "SD" | "RD"))
+            && !crate::parser::stmt::is_verb_starter(self.current_word())
         {
             let Some((level, start_span)) = self.eat_level_number() else {
                 self.emit_syntax_error(
@@ -394,6 +451,34 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// Diagnoses a `DataEntry` name that collides with an active reserved word.
+    ///
+    /// # Arguments
+    ///
+    /// * `sym` - Interned data item name symbol.
+    /// * `span` - Source span of the identifier token.
+    fn check_reserved_data_entry_name(&mut self, sym: SymbolId, span: SourceSpan) {
+        if self.is_explicitly_relaxed() || self.word_directives.unreserved_syms.contains(&sym) {
+            return;
+        }
+        let up = self.sym_str(sym).to_ascii_uppercase();
+        if self
+            .word_directives
+            .unsupported_reserved_syms
+            .contains(&sym)
+            || (up == "FILE" && self.dialect.reserved_words.contains("FILE"))
+        {
+            let orig = self.interner.resolve_original(sym).unwrap_or("word");
+            self.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0003Syntax,
+                Some(span),
+                format!("'{orig}' is a reserved word, but isn't supported"),
+            ));
+        } else if self.dialect.explicit_reserved_words.contains(&up) {
+            self.emit_syntax_error(span, &format!("syntax error, unexpected {up}"));
+        }
+    }
+
     /// Parses a single `DataEntry` whose level number `level` has just been consumed.
     ///
     /// # Arguments
@@ -411,10 +496,18 @@ impl Parser<'_> {
                 self.peek_word_str_at(1),
                 Some("VALUE" | "VALUES" | "IS" | "ARE")
             );
-        let name = if self.consume_word("FILLER") || is_unnamed_88_val {
+        let cur_unreserved = match self.peek().kind {
+            TokenKind::Word { sym, .. } => self.word_directives.unreserved_syms.contains(&sym),
+            _ => false,
+        };
+        let name = if (!cur_unreserved && self.consume_word("FILLER")) || is_unnamed_88_val {
             DataEntryName::Filler
-        } else if !self.at_period() && !is_data_clause_starter(self.current_word()) {
+        } else if !self.at_period()
+            && (cur_unreserved || !is_data_clause_starter(self.current_word()))
+        {
+            let name_sp = self.current_span();
             if let Some((sym, _, _)) = self.eat_word() {
+                self.check_reserved_data_entry_name(sym, name_sp);
                 let _ = self.declared_data_names.insert(sym);
                 DataEntryName::Named(sym)
             } else {
@@ -449,26 +542,68 @@ impl Parser<'_> {
             span: start_span,
         };
 
+        let mut prev_line = self.line_no_for_span(start_span);
         while !self.at_end_or_period() && !self.starts_after_data_division() {
             self.tick()?;
+            if self.try_skip_listing_directive() {
+                continue;
+            }
+            if self.dialect.format_variant
+                == coblang_diag::dialect_conf::SourceFormatVariant::Cobol85
+                && self.line_no_for_span(self.current_span()) > prev_line
+                && (self.peek_level_number().is_some() || self.starts_other_data_section())
+            {
+                break;
+            }
+            prev_line = self.line_no_for_span(self.current_span());
             self.parse_data_entry_clause(&mut entry)?;
         }
 
         let end_span = self.current_span();
         if !self.consume_period() {
-            self.emit_syntax_error(end_span, "expected `.` at end of data description entry");
+            if self.dialect.format_variant
+                == coblang_diag::dialect_conf::SourceFormatVariant::Cobol85
+                || self.dialect.relaxed_syntax == coblang_diag::RelaxedSyntaxMode::Relaxed
+            {
+                self.emit_optional_period_warning(end_span);
+            } else {
+                self.emit_syntax_error(end_span, "expected `.` at end of data description entry");
+            }
         }
         entry.span = start_span.merge(end_span);
-        if entry.level == LevelNumber::Constant78
-            && let DataEntryName::Named(sym) = entry.name
+        self.register_parsed_data_entry_metadata(&entry);
+        Ok(entry)
+    }
+
+    /// Records constant values, elementary byte sizes, and condition-name sets for `entry`.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Completed [`DataEntry`] AST node.
+    fn register_parsed_data_entry_metadata(&mut self, entry: &DataEntry) {
+        let DataEntryName::Named(sym) = entry.name else {
+            return;
+        };
+        if entry.level == LevelNumber::Condition88 {
+            self.condition_names.insert(sym);
+        } else if entry.usage != Some(UsageKind::Bit)
+            && !entry
+                .picture
+                .is_some_and(|(ps, _)| is_boolean_bit_pic(self.sym_str(ps)))
+        {
+            self.non_cond_data_names.insert(sym);
+        }
+        if (entry.level == LevelNumber::Constant78
+            || entry.flags.residency == ResidencyKind::CompileTimeConstant)
             && let Some(vc) = &entry.value
             && let Some(vr) = vc.values.first()
             && let ValueAtom::Integer(vsym) = vr.low
             && let Ok(v) = self.sym_str(vsym).parse::<u32>()
         {
             self.level_78_ints.insert(sym, v);
+        } else if let Some(sz) = self.estimate_elementary_byte_size(entry) {
+            self.data_item_sizes.insert(sym, sz);
         }
-        Ok(entry)
     }
 
     /// Parses one clause inside a `DataEntry` body.
@@ -482,6 +617,15 @@ impl Parser<'_> {
             return Ok(());
         }
         if self.consume_word("REDEFINES") {
+            let prior_clauses = entry
+                .clause_counts
+                .pic_count
+                .saturating_add(entry.clause_counts.usage_count)
+                .saturating_add(entry.clause_counts.occurs_count)
+                .saturating_add(entry.clause_counts.value_count);
+            if prior_clauses > 0 {
+                entry.clause_counts.redefines_not_first = true;
+            }
             entry.clause_counts.redefines_count =
                 entry.clause_counts.redefines_count.saturating_add(1);
             entry.redefines = self.eat_word().map(|t| t.0);
@@ -509,18 +653,22 @@ impl Parser<'_> {
         } else if self.consume_word("USAGE") {
             let _ = self.consume_word("IS");
             entry.clause_counts.usage_count = entry.clause_counts.usage_count.saturating_add(1);
-            entry.usage = self.parse_usage_kind();
-        } else if is_bare_usage_keyword(self.current_word()) {
+            entry.usage = self.parse_usage_kind_for_entry(entry.name);
+        } else if is_bare_usage_keyword(self.current_word())
+            || (self.is_acu_handle_word_enabled() && self.at_word("HANDLE"))
+        {
             entry.clause_counts.usage_count = entry.clause_counts.usage_count.saturating_add(1);
-            entry.usage = self.parse_usage_kind();
+            entry.usage = self.parse_usage_kind_for_entry(entry.name);
         } else if self.consume_word("SIGN") {
             let _ = self.consume_word("IS");
             entry.sign = Some(self.parse_sign_clause());
         } else if matches!(self.current_word(), Some("LEADING" | "TRAILING")) {
             entry.sign = Some(self.parse_sign_clause());
-        } else if self.consume_word("OCCURS") {
+        } else if self.at_word("OCCURS") {
+            let occ_kw_span = self.current_span();
+            self.advance();
             entry.clause_counts.occurs_count = entry.clause_counts.occurs_count.saturating_add(1);
-            entry.occurs = Some(self.parse_occurs_clause());
+            entry.occurs = Some(self.parse_occurs_clause_with_span(occ_kw_span));
         } else if self.consume_any_word(&["SYNCHRONIZED", "SYNC"]) {
             entry.sync = if self.consume_word("LEFT") {
                 SyncAlignment::SyncLeft
@@ -538,12 +686,51 @@ impl Parser<'_> {
             let _ = self.consume_word("ZEROS");
             let _ = self.consume_word("ZEROES");
             entry.blank_when_zero = BlankWhenZeroMode::BlankWhenZero;
-        } else if self.consume_any_word(&["VALUE", "VALUES"]) {
-            entry.clause_counts.value_count = entry.clause_counts.value_count.saturating_add(1);
-            entry.value = Some(self.parse_value_clause()?);
+        } else if matches!(self.current_word(), Some("VALUE" | "VALUES")) {
+            self.parse_data_value_entry_clause(entry)?;
         } else {
             self.parse_data_storage_flag_clause(entry)?;
         }
+        Ok(())
+    }
+
+    /// Parses a `VALUE [IS]` or `VALUES [ARE]` clause inside a [`DataEntry`], validating singular/plural agreement.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Mutable [`DataEntry`] being populated.
+    fn parse_data_value_entry_clause(&mut self, entry: &mut DataEntry) -> Result<()> {
+        let kw_span = self.current_span();
+        let is_plural = self.consume_word("VALUES");
+        if !is_plural {
+            let _ = self.consume_word("VALUE");
+        }
+        entry.clause_counts.value_count = entry.clause_counts.value_count.saturating_add(1);
+        let mut form = if is_plural {
+            ValueKeywordForm::PluralValues
+        } else {
+            ValueKeywordForm::SingularValue
+        };
+        if !is_plural && self.at_word("ARE") {
+            let bad_sp = self.current_span();
+            self.advance();
+            self.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0003Syntax,
+                Some(bad_sp),
+                String::from("syntax error, unexpected `ARE` after `VALUE`"),
+            ));
+        } else if is_plural && self.at_word("IS") {
+            let bad_sp = self.current_span();
+            self.advance();
+            form = ValueKeywordForm::SingularValue;
+            self.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0003Syntax,
+                Some(bad_sp),
+                String::from("syntax error, unexpected `IS` after `VALUES`"),
+            ));
+        }
+        entry.clause_counts.value_form = form;
+        entry.value = Some(self.parse_value_clause_with_span(kw_span)?);
         Ok(())
     }
 
@@ -567,7 +754,8 @@ impl Parser<'_> {
                 ))
                 && !self.at_end_or_period()
             {
-                entry.value = Some(self.parse_value_clause()?);
+                let sp = self.current_span();
+                entry.value = Some(self.parse_value_clause_with_span(sp)?);
             }
         } else if self.consume_word("EXTERNAL") {
             let alias = if self.consume_word("AS") {
@@ -580,6 +768,13 @@ impl Parser<'_> {
             entry.flags.global = GlobalVisibility::Global;
         } else if self.consume_word("BASED") {
             entry.flags.residency = ResidencyKind::Based;
+        } else if !self
+            .dialect
+            .explicit_not_reserved_words
+            .contains("VOLATILE")
+            && self.consume_word("VOLATILE")
+        {
+            // ISO 2023 / IBM `VOLATILE` data description clause.
         } else if self.consume_word_pair("ANY", "LENGTH")
             || self.consume_word_pair("ANY", "NUMERIC")
         {
@@ -623,10 +818,86 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// Returns `true` when ACUCOBOL `HANDLE` usage syntax is active in the current dialect.
+    #[must_use]
+    pub(crate) fn is_acu_handle_word_enabled(&self) -> bool {
+        if self.dialect.explicit_not_reserved_words.contains("HANDLE") {
+            return false;
+        }
+        matches!(
+            self.dialect.base_dialect,
+            coblang_common::Dialect::Acu
+                | coblang_common::Dialect::Gnu
+                | coblang_common::Dialect::Default
+        ) || self.dialect.reserved_words.contains("HANDLE")
+    }
+
+    /// Parses a `USAGE` representation for `entry_name`, including ACUCOBOL `HANDLE [OF type]`.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry_name` - Declared [`DataEntryName`] of the data item.
+    pub(crate) fn parse_usage_kind_for_entry(
+        &mut self,
+        entry_name: DataEntryName,
+    ) -> Option<UsageKind> {
+        if self.is_acu_handle_word_enabled() && self.consume_word("HANDLE") {
+            let had_of = self.consume_any_word(&["OF", "IN"]);
+            let subkind = if !self.at_end_or_period()
+                && (had_of || !is_handle_stop_clause_word(self.current_word()))
+                && let Some((sub_sym, sub_span, _)) = self.eat_word()
+            {
+                let sub_upper = self.sym_str(sub_sym).to_owned();
+                match sub_upper.as_str() {
+                    "THREAD" => crate::parser::HandleSubkind::Thread,
+                    "WINDOW" | "SUBWINDOW" | "FONT" | "LAYOUT-MANAGER" => {
+                        crate::parser::HandleSubkind::Window
+                    }
+                    "MENU" => {
+                        self.sink.emit(Diagnostic::warning(
+                            DiagnosticCode::W0006GeneralWarning,
+                            coblang_diag::WarningGroup::Unfinished,
+                            Some(sub_span),
+                            String::from("HANDLE OF MENU is not implemented"),
+                        ));
+                        crate::parser::HandleSubkind::Menu
+                    }
+                    "LABEL" | "ENTRY-FIELD" | "PUSH-BUTTON" | "CHECK-BOX" | "RADIO-BUTTON"
+                    | "COMBO-BOX" | "LIST-BOX" | "SCROLL-BAR" | "FRAME" | "BAR" | "TAB-CONTROL"
+                    | "BITMAP" | "TREE-VIEW" | "WEB-BROWSER" | "ACTIVE-X" | "STATUS-BAR"
+                    | "GRID" => {
+                        self.sink.emit(Diagnostic::warning(
+                            DiagnosticCode::W0006GeneralWarning,
+                            coblang_diag::WarningGroup::Unfinished,
+                            Some(sub_span),
+                            String::from("HANDLE OF control-type is not implemented"),
+                        ));
+                        crate::parser::HandleSubkind::Control
+                    }
+                    _ => {
+                        self.sink.emit(Diagnostic::error(
+                            DiagnosticCode::E0003Syntax,
+                            Some(sub_span),
+                            format!("unknown HANDLE type: {}", sub_upper.to_ascii_lowercase()),
+                        ));
+                        crate::parser::HandleSubkind::Generic
+                    }
+                }
+            } else {
+                crate::parser::HandleSubkind::Generic
+            };
+            if let DataEntryName::Named(sym) = entry_name {
+                self.handle_items.insert(sym, subkind);
+            }
+            return Some(UsageKind::Pointer);
+        }
+        self.parse_usage_kind()
+    }
+
     /// Parses one of the 28 COBOL [`UsageKind`] storage representations.
     pub(crate) fn parse_usage_kind(&mut self) -> Option<UsageKind> {
-        let (sym, _, _) = self.eat_word()?;
-        let u = match self.sym_str(sym) {
+        let (sym, sp, _) = self.eat_word()?;
+        let u = match self.kw_str(sym) {
             "DISPLAY" => UsageKind::Display,
             "DISPLAY-1" => UsageKind::Display1,
             "NATIONAL" => UsageKind::National,
@@ -659,6 +930,21 @@ impl Parser<'_> {
                 }
             }
             "BINARY-LONG" | "BINARY-INT" => {
+                if self.dialect.explicit_relax_syntax
+                    == coblang_diag::ExplicitSyntaxRelaxation::DefaultStandard
+                    && self.dialect.relaxed_syntax == coblang_diag::RelaxedSyntaxMode::Strict
+                    && matches!(
+                        self.dialect.base_dialect,
+                        coblang_common::Dialect::Ibm
+                            | coblang_common::Dialect::Cobol85
+                            | coblang_common::Dialect::Bs2000
+                    )
+                    && !self.dialect.explicit_reserved_words.contains("BINARY-LONG")
+                    && !self.dialect.reserved_words.contains("BINARY-LONG")
+                {
+                    self.emit_syntax_error(sp, "syntax error, unexpected Identifier");
+                    return None;
+                }
                 if self.consume_word("UNSIGNED") {
                     UsageKind::BinaryLongUnsigned
                 } else {
@@ -735,6 +1021,16 @@ impl Parser<'_> {
     /// Parses `OCCURS [min TO] {max | UNBOUNDED} [TIMES] [DEPENDING ON ...] [KEY ...] [INDEXED BY ...]`.
     pub(crate) fn parse_occurs_clause(&mut self) -> OccursClause {
         let span = self.current_span();
+        self.parse_occurs_clause_with_span(span)
+    }
+
+    /// Parses `OCCURS ...` anchored at `span` (the `OCCURS` keyword span).
+    ///
+    /// # Arguments
+    ///
+    /// * `span` - Source span of the `OCCURS` keyword.
+    fn parse_occurs_clause_with_span(&mut self, span: SourceSpan) -> OccursClause {
+        let mut meta = OccursSyntaxMeta::default();
         let first = if self.consume_word("DYNAMIC") {
             None
         } else {
@@ -748,6 +1044,7 @@ impl Parser<'_> {
             }
             Some(lo) => {
                 if self.consume_word("TO") {
+                    meta.has_to_clause = true;
                     if self.consume_word("UNBOUNDED") {
                         (lo, OccursUpperBound::Unbounded)
                     } else {
@@ -768,8 +1065,13 @@ impl Parser<'_> {
         while !self.at_end_or_period() {
             if self.consume_word("DEPENDING") {
                 let _ = self.consume_word("ON");
+                meta.depending_on_span = Some(self.current_span());
                 depending_on = Some(self.parse_simple_qualified_syms());
             } else if matches!(self.current_word(), Some("ASCENDING" | "DESCENDING")) {
+                let key_kw_sp = self.current_span();
+                if !indexed_by.is_empty() && meta.indexed_before_key_span.is_none() {
+                    meta.indexed_before_key_span = Some(key_kw_sp);
+                }
                 let order = if self.consume_word("ASCENDING") {
                     KeyOrder::Ascending
                 } else {
@@ -779,6 +1081,7 @@ impl Parser<'_> {
                 let _ = self.consume_word("KEY");
                 let _ = self.consume_word("IS");
                 let mut key_paths = Vec::new();
+                let mut path_spans = Vec::new();
                 while !self.at_end_or_period()
                     && !is_data_clause_starter(self.current_word())
                     && !matches!(
@@ -786,31 +1089,21 @@ impl Parser<'_> {
                         Some("ASCENDING" | "DESCENDING" | "INDEXED" | "DEPENDING")
                     )
                 {
+                    let p_sp = self.current_span();
                     let p = self.parse_simple_qualified_syms();
                     if p.is_empty() {
                         break;
                     }
                     key_paths.push(p);
+                    path_spans.push(p_sp);
                 }
+                meta.key_spans.push(path_spans);
                 keys.push(OccursKeySpec {
                     order,
                     keys: key_paths,
                 });
             } else if self.consume_word("INDEXED") {
-                let _ = self.consume_word("BY");
-                while !self.at_end_or_period()
-                    && !is_data_clause_starter(self.current_word())
-                    && !matches!(
-                        self.current_word(),
-                        Some("ASCENDING" | "DESCENDING" | "DEPENDING")
-                    )
-                {
-                    if let Some((idx_sym, _, _)) = self.eat_word() {
-                        indexed_by.push(idx_sym);
-                    } else {
-                        break;
-                    }
-                }
+                self.parse_occurs_indexed_by_list(&mut indexed_by);
             } else {
                 break;
             }
@@ -822,13 +1115,52 @@ impl Parser<'_> {
             depending_on,
             keys,
             indexed_by,
+            meta,
             span,
         }
     }
 
+    /// Parses `[BY] index-name-1 ...` inside an `OCCURS` clause, rejecting qualified index names.
+    ///
+    /// # Arguments
+    ///
+    /// * `indexed_by` - Mutable list of declared index [`SymbolId`]s.
+    fn parse_occurs_indexed_by_list(&mut self, indexed_by: &mut Vec<SymbolId>) {
+        let _ = self.consume_word("BY");
+        while !self.at_end_or_period()
+            && !is_data_clause_starter(self.current_word())
+            && !matches!(
+                self.current_word(),
+                Some("ASCENDING" | "DESCENDING" | "DEPENDING")
+            )
+        {
+            if let Some((idx_sym, idx_sp, _)) = self.eat_word() {
+                let mut bad_qual = false;
+                while self.consume_any_word(&["OF", "IN"]) {
+                    bad_qual = true;
+                    let _ = self.eat_word();
+                }
+                if bad_qual {
+                    self.sink.emit(Diagnostic::error(
+                        DiagnosticCode::E0003Syntax,
+                        Some(idx_sp),
+                        String::from("`INDEXED BY` index-name cannot be qualified"),
+                    ));
+                } else {
+                    indexed_by.push(idx_sym);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
     /// Parses `[IS | ARE] val [THRU high] ... [WHEN SET TO FALSE IS atom]`.
-    fn parse_value_clause(&mut self) -> Result<ValueClause> {
-        let span = self.current_span();
+    ///
+    /// # Arguments
+    ///
+    /// * `span` - Source span of the `VALUE` / `VALUES` keyword.
+    fn parse_value_clause_with_span(&mut self, span: SourceSpan) -> Result<ValueClause> {
         let _ = self.consume_word("IS");
         let _ = self.consume_word("ARE");
         let _ = self.consume_word("FROM");
@@ -836,8 +1168,11 @@ impl Parser<'_> {
         let mut values = Vec::new();
         let mut false_value = None;
 
-        while !self.at_end_or_period() && !is_non_value_clause_starter(self.current_word()) {
-            if self.consume_word("WHEN") {
+        while !self.at_end_or_period()
+            && !self.starts_after_data_division()
+            && !is_non_value_clause_starter(self.current_word())
+        {
+            if self.consume_word("WHEN") || (!values.is_empty() && self.at_word("SET")) {
                 let _ = self.consume_word("SET");
                 let _ = self.consume_word("TO");
                 let _ = self.consume_word("FALSE");
@@ -906,8 +1241,8 @@ impl Parser<'_> {
             TokenKind::StringLit { mut bytes, prefix } => {
                 self.advance();
                 while matches!(self.peek().kind, TokenKind::Minus | TokenKind::Ampersand) {
-                    if let Some(next_tok) = self.peek_non_sep_at(1)
-                        && let TokenKind::StringLit { bytes: more, .. } = &next_tok.kind
+                    if let Some(TokenKind::StringLit { bytes: more, .. }) =
+                        self.peek_non_sep_at(1).map(|t| &t.kind)
                     {
                         let extra = more.clone();
                         self.advance();
@@ -971,7 +1306,15 @@ impl Parser<'_> {
                 }
             }
             TokenKind::Word { sym, .. } => {
-                if let Some(fig) = match_figurative_word(self.sym_str(sym)) {
+                let w = self.kw_str(sym);
+                if matches!(w, "LENGTH" | "BYTE-LENGTH" | "SIZE") && self.peek_word_at(1, "OF") {
+                    self.advance();
+                    self.advance();
+                    let target = self.parse_qualified_name()?;
+                    let sz = self.data_item_sizes.get(&target.base).copied().unwrap_or(1);
+                    let sz_sym = self.interner.intern(&sz.to_string())?;
+                    Ok(Some(ValueAtom::Integer(sz_sym)))
+                } else if let Some(fig) = match_figurative_word(w) {
                     self.advance();
                     Ok(Some(ValueAtom::Figurative(fig)))
                 } else {
@@ -980,6 +1323,54 @@ impl Parser<'_> {
                 }
             }
             _ => Ok(None),
+        }
+    }
+
+    /// Estimates the storage byte size of an elementary [`DataEntry`] from its `PICTURE` and `USAGE`.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Parsed [`DataEntry`].
+    #[must_use]
+    fn estimate_elementary_byte_size(&self, entry: &DataEntry) -> Option<u32> {
+        if let Some((pic_sym, _)) = entry.picture {
+            let chars = pic_display_char_count(self.sym_str(pic_sym)).max(1);
+            let mult = match entry.usage {
+                Some(UsageKind::National) => 2,
+                Some(UsageKind::PackedDecimal) => return Some(chars.div_ceil(2)),
+                Some(
+                    UsageKind::Binary | UsageKind::Comp5 | UsageKind::CompX | UsageKind::CompN,
+                ) if self.sym_str(pic_sym).contains('9') => {
+                    return Some(match chars {
+                        0..=2 => 1,
+                        3..=4 => 2,
+                        5..=9 => 4,
+                        _ => 8,
+                    });
+                }
+                _ => 1,
+            };
+            return Some(chars.saturating_mul(mult));
+        }
+        match entry.usage.as_ref()? {
+            UsageKind::BinaryCharSigned | UsageKind::BinaryCharUnsigned => Some(1),
+            UsageKind::BinaryShortSigned | UsageKind::BinaryShortUnsigned => Some(2),
+            UsageKind::BinaryLongSigned
+            | UsageKind::BinaryLongUnsigned
+            | UsageKind::FloatShort
+            | UsageKind::FloatDecimal16
+            | UsageKind::Index => Some(4),
+            UsageKind::BinaryDoubleSigned
+            | UsageKind::BinaryDoubleUnsigned
+            | UsageKind::BinaryCLongSigned
+            | UsageKind::BinaryCLongUnsigned
+            | UsageKind::FloatLong
+            | UsageKind::FloatDecimal34
+            | UsageKind::Pointer
+            | UsageKind::ProgramPointer
+            | UsageKind::FunctionPointer
+            | UsageKind::ObjectReference(_) => Some(8),
+            _ => None,
         }
     }
 
@@ -1049,8 +1440,62 @@ impl Parser<'_> {
 
     /// Consumes an `OCCURS` integer bound (literal or `78`-level constant symbol).
     fn eat_occurs_bound(&mut self) -> Option<u32> {
-        if let Some(n) = self.eat_u32_lit() {
-            return Some(n);
+        self.skip_separators();
+        if matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
+            let sp = self.current_span();
+            self.advance();
+            if matches!(
+                self.peek().kind,
+                TokenKind::IntegerLit(_) | TokenKind::DecimalLit { .. }
+            ) {
+                self.advance();
+            }
+            self.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0003Syntax,
+                Some(sp),
+                String::from("unsigned integer value expected in `OCCURS` bound"),
+            ));
+            return Some(1);
+        }
+        if let TokenKind::DecimalLit { sign, .. } = self.peek().kind {
+            let sp = self.current_span();
+            self.advance();
+            let msg = if sign == crate::token::LiteralSign::Unsigned {
+                "integer value expected in `OCCURS` bound"
+            } else {
+                "unsigned integer value expected in `OCCURS` bound"
+            };
+            self.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0003Syntax,
+                Some(sp),
+                String::from(msg),
+            ));
+            return Some(1);
+        }
+        if let TokenKind::IntegerLit(sym) = self.peek().kind {
+            let sp = self.current_span();
+            let raw = self.sym_str(sym).to_owned();
+            self.advance();
+            let trimmed_sign = raw.strip_prefix('+').or_else(|| raw.strip_prefix('-'));
+            if trimmed_sign.is_some() {
+                self.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0003Syntax,
+                    Some(sp),
+                    String::from("unsigned integer value expected in `OCCURS` bound"),
+                ));
+                return Some(1);
+            }
+            if let Ok(val) = raw.parse::<u128>()
+                && val <= i64::MAX as u128
+            {
+                return Some(u32::try_from(val).unwrap_or(u32::MAX - 1));
+            }
+            self.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(sp),
+                format!("numeric literal '{raw}' exceeds limit '9223372036854775807'"),
+            ));
+            return Some(1);
         }
         if let TokenKind::Word { sym, .. } = self.peek().kind
             && let Some(&val) = self.level_78_ints.get(&sym)
@@ -1128,6 +1573,79 @@ fn is_fd_clause_keyword(w: Option<&str>) -> bool {
                 | "REPORT"
                 | "REPORTS"
                 | "CODE-SET"
+        )
+    )
+}
+
+/// Counts expanded character positions in a raw `PICTURE` string (e.g. `X(479)` -> `479`, `XX` -> `2`).
+///
+/// # Arguments
+///
+/// * `pic` - Raw `PICTURE` string.
+#[must_use]
+fn pic_display_char_count(pic: &str) -> u32 {
+    let bytes = pic.as_bytes();
+    let mut i = 0;
+    let mut total = 0_u32;
+    let mut prevcounted = false;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'(' {
+            let start = i + 1;
+            let mut end = start;
+            while bytes.get(end).is_some_and(u8::is_ascii_digit) {
+                end += 1;
+            }
+            if let Some(rep) = pic
+                .get(start..end)
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|_| prevcounted)
+            {
+                total = total.saturating_sub(1).saturating_add(rep);
+            }
+            i = if bytes.get(end) == Some(&b')') {
+                end + 1
+            } else {
+                end
+            };
+            prevcounted = false;
+            continue;
+        }
+        prevcounted = !matches!(b, b'V' | b'v' | b'P' | b'p' | b'S' | b's');
+        if prevcounted {
+            total = total.saturating_add(1);
+        }
+        i += 1;
+    }
+    total
+}
+
+/// Checks if `w` starts a subsequent `DATA DIVISION` entry clause after `USAGE HANDLE`.
+///
+/// # Arguments
+///
+/// * `w` - Optional uppercase word.
+#[must_use]
+fn is_handle_stop_clause_word(w: Option<&str>) -> bool {
+    matches!(
+        w,
+        Some(
+            "VALUE"
+                | "VALUES"
+                | "OCCURS"
+                | "PIC"
+                | "PICTURE"
+                | "REDEFINES"
+                | "SYNCHRONIZED"
+                | "SYNC"
+                | "JUSTIFIED"
+                | "JUST"
+                | "BLANK"
+                | "SIGN"
+                | "EXTERNAL"
+                | "GLOBAL"
+                | "TYPEDEF"
+                | "BASED"
+                | "VOLATILE"
         )
     )
 }
@@ -1233,6 +1751,7 @@ fn is_non_value_clause_starter(w: Option<&str>) -> bool {
                     | "EXTERNAL"
                     | "GLOBAL"
                     | "BASED"
+                    | "VOLATILE"
                     | "ANY"
                     | "DYNAMIC"
                     | "TYPEDEF"
@@ -1254,14 +1773,11 @@ impl Parser<'_> {
     ///
     /// * `entry` - Mutable [`DataEntry`] being populated.
     fn try_parse_data_validation_clause(&mut self, entry: &mut DataEntry) -> Result<bool> {
-        use crate::ast::data_div::{DataValidationSpec, Validate88Role, ValidateDefaultSpec};
+        use crate::ast::data_div::{Validate88Role, ValidateDefaultSpec};
 
         if self.consume_word("DESTINATION") {
             let _ = self.consume_word("IS");
-            let v = entry
-                .flags
-                .validation
-                .get_or_insert_with(|| Box::new(DataValidationSpec::default()));
+            let v = ensure_validation_spec(entry);
             while !self.at_end_or_period()
                 && !is_data_clause_starter(self.current_word())
                 && !matches!(
@@ -1286,57 +1802,32 @@ impl Parser<'_> {
             } else {
                 ValidateDefaultSpec::NoneSpec
             };
-            entry
-                .flags
-                .validation
-                .get_or_insert_with(|| Box::new(DataValidationSpec::default()))
-                .default_value = Some(spec);
+            ensure_validation_spec(entry).default_value = Some(spec);
             return Ok(true);
         }
         if self.consume_word("PRESENT") {
             let _ = self.consume_word("WHEN");
             let cond = self.parse_condition()?;
-            entry
-                .flags
-                .validation
-                .get_or_insert_with(|| Box::new(DataValidationSpec::default()))
-                .present_when = Some(Box::new(cond));
+            ensure_validation_spec(entry).present_when = Some(Box::new(cond));
             return Ok(true);
         }
         if self.consume_word("VALID") {
-            entry
-                .flags
-                .validation
-                .get_or_insert_with(|| Box::new(DataValidationSpec::default()))
-                .cond88_role = Some(Validate88Role::Valid);
+            ensure_validation_spec(entry).cond88_role = Some(Validate88Role::Valid);
             return Ok(true);
         }
         if self.consume_word("INVALID") {
             if entry.level == LevelNumber::Condition88 && !self.at_word("WHEN") {
-                entry
-                    .flags
-                    .validation
-                    .get_or_insert_with(|| Box::new(DataValidationSpec::default()))
-                    .cond88_role = Some(Validate88Role::Invalid);
+                ensure_validation_spec(entry).cond88_role = Some(Validate88Role::Invalid);
             } else {
                 let _ = self.consume_word("WHEN");
                 let cond = self.parse_condition()?;
-                entry
-                    .flags
-                    .validation
-                    .get_or_insert_with(|| Box::new(DataValidationSpec::default()))
-                    .invalid_when = Some(Box::new(cond));
+                ensure_validation_spec(entry).invalid_when = Some(Box::new(cond));
             }
             return Ok(true);
         }
         if self.consume_word("VALIDATE-STATUS") {
             let clause = self.parse_validate_status_clause()?;
-            entry
-                .flags
-                .validation
-                .get_or_insert_with(|| Box::new(DataValidationSpec::default()))
-                .status_clauses
-                .push(clause);
+            ensure_validation_spec(entry).status_clauses.push(clause);
             return Ok(true);
         }
         Ok(false)
@@ -1386,4 +1877,29 @@ impl Parser<'_> {
             })
         }
     }
+}
+
+/// Lazily initializes and returns a mutable reference to `entry.flags.validation`.
+///
+/// # Arguments
+///
+/// * `entry` - Mutable [`DataEntry`] receiving validation metadata.
+fn ensure_validation_spec(entry: &mut DataEntry) -> &mut crate::ast::data_div::DataValidationSpec {
+    entry
+        .flags
+        .validation
+        .get_or_insert_with(|| Box::new(crate::ast::data_div::DataValidationSpec::default()))
+}
+
+/// Returns `true` when `pic` is an ISO COBOL `PIC 1` boolean bit picture string.
+///
+/// # Arguments
+///
+/// * `pic` - Canonical uppercase `PICTURE` string.
+#[must_use]
+fn is_boolean_bit_pic(pic: &str) -> bool {
+    pic.contains('1')
+        && pic
+            .bytes()
+            .all(|b| matches!(b, b'1' | b'(' | b')' | b'0'..=b'9'))
 }

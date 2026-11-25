@@ -460,6 +460,8 @@ pub struct SameAreaClause {
 pub struct IoControlParagraph {
     /// `SAME ... AREA` clauses.
     pub same_areas: Vec<SameAreaClause>,
+    /// `APPLY COMMIT [ON] target...` target symbols and spans.
+    pub apply_commit_targets: Vec<(SymbolId, SourceSpan)>,
 }
 
 /// `INPUT-OUTPUT SECTION.` AST node.

@@ -16,11 +16,13 @@ pub mod source_map;
 pub mod warning;
 
 pub use dialect_conf::{
-    AssignClauseDefault, BinaryByteOrder, BinarySizePolicy, BoundCheckToggle,
-    CliIntrinsicImportMode, ConstantFoldingMode, DefaultColSeqMode, DialectConfig,
-    DisplayFormatMode, DisplaySignMode, DpcInDataMode, FeatureDisposition, InitialBoundsChecks,
-    OdoComplexity, OdoSlidePolicy, PerformReturnStyle, RedefinesChainPolicy, RelaxedSyntaxMode,
-    ScreenConflictPolicy, ScreenSectionRules, StickyLinkageMode, TruncationMode, XmlParseMode,
+    AreaCheckMode, AssignClauseDefault, BinaryByteOrder, BinarySizePolicy, BoundCheckToggle,
+    CliIntrinsicImportMode, ConstantFoldingMode, CopyFoldMode, DefaultColSeqMode, DialectConfig,
+    DisplayFormatMode, DisplaySignMode, DpcInDataMode, ExplicitSyntaxRelaxation,
+    FeatureDisposition, InitialBoundsChecks, OdoComplexity, OdoSlidePolicy,
+    PartialReplaceLiteralMode, PerformReturnStyle, RedefinesChainPolicy, RefModZeroLengthPolicy,
+    RelaxedSyntaxMode, ScreenConflictPolicy, ScreenSectionRules, StickyLinkageMode,
+    SubscriptCheckScope, TruncationMode, XmlParseMode,
 };
 pub use ebcdic_table::{DEFAULT_EBCDIC_TO_ASCII, EbcdicTranslationTables, InternalCharsetMode};
 pub use emitter::{Diagnostic, DiagnosticCode, DiagnosticNote, DiagnosticSink};

@@ -5,22 +5,26 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use coblang_common::{DigitCount, FileConnectorId, FileStatusCode, FileStatusKind, Result};
 use coblang_fileio::{
-    AccessMode, AdvancingPhase, AdvancingSpec, AssignResolutionConfig, AssignSource,
-    CloseDisposition, DeclarativePresence, EnvLookup, FileLockRegistry, FileOptionality,
-    InlineClausePresence, LinageParams, LineSequentialConfig, LineSequentialEnvOptions,
-    LineSequentialFileEngine, LockMode, OpenMode, PageOverflowOutcome, PostIoDispatch,
-    ReadDirection, ReadLockPolicy, RecordByteLen, RecordLayout, RelativeFileConfig,
-    RelativeFileEngine, RelativeSlotKey, ResolvedAssignTarget, SequentialFileConfig,
-    SequentialFileEngine, StandardDevice, StartRelation, StatusClausePresence, VaryingHeaderFormat,
-    VerbHandlerConfig, resolve_assign_target, resolve_post_io_action, write_status_bytes,
+    AccessMode, AdvancingPhase, AdvancingSpec, AssignResolutionConfig, AssignResolutionOrigin,
+    AssignSource, CloseDisposition, DeclarativePresence, DeleteFileMissingPolicy, EnvLookup,
+    FileLockRegistry, FileOptionality, InlineClausePresence, IoFileFormatOverride, LinageParams,
+    LineSequentialConfig, LineSequentialEnvOptions, LineSequentialFileEngine,
+    LineSequentialIoPolicy, LineSplitPolicy, LiteralEnvPolicy, LockMode, OpenMode,
+    PageOverflowOutcome, PipeDirection, PostIoDispatch, ReadDirection, ReadLockPolicy,
+    RecordByteLen, RecordLayout, RelativeFileConfig, RelativeFileEngine, RelativeSlotKey,
+    ResolvedAssignTarget, SequentialFileConfig, SequentialFileEngine, StandardDevice,
+    StartRelation, StatusClausePresence, VaryingHeaderFormat, VerbHandlerConfig, env_flag_disabled,
+    env_flag_enabled, make_status_code, parse_io_file_override, resolve_assign_target,
+    resolve_cob_file_path_with_probe, resolve_post_io_action, split_concatenated_paths,
+    write_status_bytes,
 };
 use coblang_hir::{
     HirAltKeySuppression, HirDuplicateKeyPolicy, HirFileAccessMode, HirFileLockMode,
@@ -30,17 +34,19 @@ use coblang_hir::{
 use coblang_isam::{
     CloseDisposition as IsamCloseDisposition, CollatingId, CollatingSequence, DuplicateKeyPolicy,
     FileOptionality as IsamFileOptionality, IsamAccessMode, IsamFile, IsamOpenMode, IsamSchema,
-    KeyIndexId, KeySegmentSpec, KeySpec, RecordBounds, StartRelation as IsamStartRelation,
+    KeyIndexId, KeySegmentSpec, KeySpec, KeySuppression, RecordBounds,
+    StartRelation as IsamStartRelation,
 };
 use coblang_rt_core::{
     fileio_wire::{
         DECL_MASK_EXTEND, DECL_MASK_FILE, DECL_MASK_INPUT, DECL_MASK_IO, DECL_MASK_OUTPUT,
-        FileConnectorWireSpec, POST_IO_CONTINUE, POST_IO_FATAL_ABORT, POST_IO_FIRE_AT_END,
-        POST_IO_FIRE_AT_EOP, POST_IO_FIRE_INVALID_KEY, POST_IO_FIRE_NOT_AT_END,
-        POST_IO_FIRE_NOT_AT_EOP, POST_IO_FIRE_NOT_INVALID_KEY, POST_IO_INVOKE_DECL_EXTEND,
-        POST_IO_INVOKE_DECL_FILE, POST_IO_INVOKE_DECL_INPUT, POST_IO_INVOKE_DECL_IO,
-        POST_IO_INVOKE_DECL_OUTPUT, WireAltKey, WireAssignKind, WireConnectorIdentity,
-        decode_file_connector_spec,
+        DynamicAssignStorageKind, FileConnectorWireExt, FileConnectorWireSpec, FileDialectProfile,
+        POST_IO_CONTINUE, POST_IO_FATAL_ABORT, POST_IO_FIRE_AT_END, POST_IO_FIRE_AT_EOP,
+        POST_IO_FIRE_INVALID_KEY, POST_IO_FIRE_NOT_AT_END, POST_IO_FIRE_NOT_AT_EOP,
+        POST_IO_FIRE_NOT_INVALID_KEY, POST_IO_INVOKE_DECL_EXTEND, POST_IO_INVOKE_DECL_FILE,
+        POST_IO_INVOKE_DECL_INPUT, POST_IO_INVOKE_DECL_IO, POST_IO_INVOKE_DECL_OUTPUT,
+        WireAssignKind, WireConnectorIdentity, decode_file_connector_spec,
+        decode_file_connector_spec_with_ext,
     },
     with_global_runtime,
 };
@@ -91,7 +97,7 @@ impl EnvLookup for RuntimeEnvLookup {
     }
 }
 
-/// Pending pipe action associated with a `LINE SEQUENTIAL` shell-pipe connector (`< cmd` or `> cmd`).
+/// Pending pipe or standard-stream attachment associated with a sequential connector.
 #[derive(Debug)]
 enum PipeAttachment {
     /// Input pipe materialized into `temp_path` (removed on `CLOSE`).
@@ -99,12 +105,34 @@ enum PipeAttachment {
         /// Temporary file holding captured command stdout.
         temp_path: PathBuf,
     },
-    /// Output pipe buffered in `temp_path` and streamed to `sh -c command` on `CLOSE`.
+    /// Live output pipe streaming newly written bytes from `temp_path` into `child`'s stdin.
     OutputCommand {
         /// Temporary file holding written lines.
         temp_path: PathBuf,
-        /// Shell command string (without leading `>`).
-        command: String,
+        /// Live spawned subprocess (`sh -c command`).
+        child: Child,
+        /// Byte offset in `temp_path` already forwarded to `child.stdin`.
+        forwarded_bytes: usize,
+    },
+    /// Live bidirectional pipe (`| cmd` with `OPEN I-O`) streaming writes to `child.stdin` and reading lines from `reader`.
+    BidirectionalCommand {
+        /// Temporary file holding written lines.
+        temp_path: PathBuf,
+        /// Live spawned subprocess (`sh -c command`).
+        child: Child,
+        /// Buffered reader over `child`'s stdout.
+        reader: BufReader<ChildStdout>,
+        /// Byte offset in `temp_path` already forwarded to `child.stdin`.
+        forwarded_bytes: usize,
+    },
+    /// Standard stream (`DISPLAY`/`STDOUT`, `SYSERR`/`STDERR`, or `KEYBOARD`/`STDIN`).
+    StandardStream {
+        /// Temporary staging file formatted by `Sequential` / `LineSequential` engine.
+        temp_path: PathBuf,
+        /// Target standard stream (`DisplayStdout`, `SyserrStderr`, or `KeyboardStdin`).
+        device: StandardDevice,
+        /// Byte offset in `temp_path` already written to the standard stream.
+        forwarded_bytes: usize,
     },
 }
 
@@ -120,16 +148,14 @@ enum ConnectorEngine {
     Indexed(Box<IsamRuntimeAdapter>),
 }
 
-/// Wrapper around [`IsamFile`] adding dynamic path re-binding, `SUPPRESS WHEN`, and open-mode tracking.
+/// Wrapper around [`IsamFile`] adding dynamic path re-binding and open-mode tracking.
 struct IsamRuntimeAdapter {
-    /// Parsed `IsamSchema` with `AllowedFifo` enabled on suppressed alternate keys.
+    /// Parsed `IsamSchema` including per-key collation and sparse `SUPPRESS WHEN` rules.
     schema: IsamSchema,
     /// Declared [`IsamAccessMode`].
     access_mode: IsamAccessMode,
     /// Declared [`IsamFileOptionality`].
     optionality: IsamFileOptionality,
-    /// Declared alternate key metadata (original uniqueness + `SUPPRESS WHEN` rule).
-    alt_specs: Vec<WireAltKey>,
     /// Active [`IsamFile`] instance (bound to `bound_path`).
     file: IsamFile,
     /// Path bound to `self.file`.
@@ -138,10 +164,8 @@ struct IsamRuntimeAdapter {
     open_mode: Option<OpenMode>,
     /// Whether `CLOSE ... WITH LOCK` has permanently locked this connector (`"38"`).
     closed_with_lock: bool,
-    /// Active Key of Reference (`0` = primary, `1..` = alternate) for `SUPPRESS WHEN` filtering on `READ NEXT`.
+    /// Active Key of Reference (`0` = primary, `1..` = alternate).
     active_kor: u16,
-    /// Map `(alt_key_1based, collated_alt_bytes) -> primary_key_bytes` enforcing `Unique` on non-suppressed `SUPPRESS WHEN` keys across `OUTPUT`/`I-O`/`EXTEND`.
-    unsuppressed_unique_alt_map: BTreeMap<(u16, Vec<u8>), Vec<u8>>,
     /// Last recorded [`FileStatusCode`].
     last_status: FileStatusCode,
 }
@@ -152,20 +176,42 @@ struct ManagedConnector {
     lock_id: FileConnectorId,
     /// Decoded wire schema.
     spec: FileConnectorWireSpec,
+    /// Extended dialect/key/dynamic-assign metadata.
+    ext: FileConnectorWireExt,
     /// Concrete storage engine.
     engine: ConnectorEngine,
     /// Currently active [`OpenMode`] (`None` when closed).
     active_mode: Option<OpenMode>,
     /// Last resolved filesystem path (for `UNLOCK` / lock cleanup).
     active_path: Option<PathBuf>,
+    /// Unquoted resolved `ASSIGN` filename for `implicit CLOSE` warnings.
+    last_assign_label: String,
+    /// Quoted `ASSIGN` display expression (`'path'` or `'var' => mapped`) for fatal error lines.
+    last_assign_display: String,
+    /// Optional pre-fatal `libcob` warning/error prefix line.
+    pending_diag_note: Option<String>,
     /// Held advisory OS lock file handle (released on `CLOSE`).
     os_lock_file: Option<File>,
-    /// Optional shell-pipe attachment (`< cmd` / `> cmd`).
+    /// Optional shell-pipe or standard-stream attachment.
     pipe: Option<PipeAttachment>,
     /// Whether `CLOSE ... WITH LOCK` has permanently locked this connector (`"38"`).
     closed_with_lock: bool,
     /// Most recent 2-byte [`FileStatusCode`] produced on this connector.
     last_code: FileStatusCode,
+}
+
+/// Detailed fatal file error payload captured for [`coblang_rt_file_fatal_abort`].
+struct FatalFileError {
+    /// Logical COBOL file connector name.
+    file_name: String,
+    /// 2-byte [`FileStatusCode`].
+    code: FileStatusCode,
+    /// Resolved or attempted `ASSIGN` target label (`""`, `"unset"`, or path).
+    assign_label: String,
+    /// Active COBOL verb (`"OPEN"`, `"READ"`, etc.) when runtime location tracking is enabled.
+    verb_name: String,
+    /// Optional extra diagnostic line emitted prior to the fatal file error line.
+    extra_line: Option<String>,
 }
 
 /// Per-thread File I/O runtime table, staging registers, and declarative re-entrancy set.
@@ -184,8 +230,8 @@ struct FileIoThreadState {
     last_rel_key: i64,
     /// Staged 1-based `LINAGE-COUNTER` from the last `OPEN`/`WRITE` (`-1` when none).
     last_linage_counter: i64,
-    /// Last fatal `(file_name, status)` for [`coblang_rt_file_fatal_abort`].
-    last_fatal: Option<(String, FileStatusCode)>,
+    /// Last fatal file error context for [`coblang_rt_file_fatal_abort`].
+    last_fatal: Option<FatalFileError>,
     /// Test-only flag suppressing `std::process::exit(1)` inside [`coblang_rt_file_fatal_abort`].
     suppress_exit_for_tests: bool,
 }
@@ -365,13 +411,25 @@ pub(crate) fn implicit_close_open_files_with_warning(site_label: &str) -> bool {
                     WireAssignKind::Literal(s)
                     | WireAssignKind::ExternalEnv(s)
                     | WireAssignKind::EnvOrLiteral(s) => s.as_str(),
-                    WireAssignKind::DynamicBuffer
-                    | WireAssignKind::DisplayDevice
-                    | WireAssignKind::KeyboardDevice => conn.spec.file_name.as_str(),
+                    WireAssignKind::DynamicBuffer => {
+                        if !conn.last_assign_label.is_empty() {
+                            conn.last_assign_label.as_str()
+                        } else {
+                            conn.spec.file_name.as_str()
+                        }
+                    }
+                    WireAssignKind::DisplayDevice | WireAssignKind::KeyboardDevice => {
+                        conn.spec.file_name.as_str()
+                    }
+                };
+                let prefix = if site_label.is_empty() {
+                    String::new()
+                } else {
+                    format!("{site_label}: ")
                 };
                 let _ = writeln!(
                     io::stderr(),
-                    "libcob: {site_label}: warning: implicit CLOSE of {} ('{assign_lbl}')",
+                    "libcob: {prefix}warning: implicit CLOSE of {} ('{assign_lbl}')",
                     conn.spec.file_name
                 );
                 let _ = close_managed_connector(conn, CloseDisposition::Normal, &st.locks);
@@ -485,24 +543,95 @@ pub unsafe extern "C" fn coblang_rt_file_fatal_abort(spec_ptr: *const u8, spec_l
     .and_then(|b| decode_file_connector_spec(b).ok())
     .map_or_else(|| String::from("FILE"), |s| s.file_name);
 
-    let (fname, code, suppress) = with_fileio_state_mut(|st| {
-        let (f, c) = st
-            .last_fatal
-            .take()
-            .unwrap_or((fallback_name, FileStatusKind::PermanentError30.code()));
-        (f, c, st.suppress_exit_for_tests)
+    let (fatal, suppress) = with_fileio_state_mut(|st| {
+        let f = st.last_fatal.take().unwrap_or(FatalFileError {
+            file_name: fallback_name,
+            code: FileStatusKind::PermanentError30.code(),
+            assign_label: String::from("''"),
+            verb_name: String::new(),
+            extra_line: None,
+        });
+        (f, st.suppress_exit_for_tests)
     });
+    let _ = io::stdout().flush();
+    if let Some(extra) = &fatal.extra_line {
+        let _ = writeln!(io::stderr(), "{extra}");
+    }
+    let site_opt = current_armed_io_site();
+    let loc_prefix = site_opt
+        .as_deref()
+        .map_or_else(String::new, |s| format!("{s}: "));
+    let verb_suffix = if site_opt.is_some() && !fatal.verb_name.is_empty() {
+        format!(" on {}", fatal.verb_name)
+    } else {
+        String::new()
+    };
+    let desc = fatal_file_status_description(fatal.code);
     let _ = writeln!(
         io::stderr(),
-        "libcob: permanent file error (status = {}{}) for file '{fname}'",
-        char::from(code.as_bytes().first().copied().unwrap_or(b'3')),
-        char::from(code.as_bytes().get(1).copied().unwrap_or(b'0')),
+        "libcob: {loc_prefix}error: {desc} (status = {}{}) for file {} ({}){verb_suffix}",
+        char::from(fatal.code.as_bytes().first().copied().unwrap_or(b'3')),
+        char::from(fatal.code.as_bytes().get(1).copied().unwrap_or(b'0')),
+        fatal.file_name,
+        fatal.assign_label,
     );
+    let _ = implicit_close_open_files_with_warning(site_opt.as_deref().unwrap_or(""));
+    let _ = io::stderr().flush();
     crate::coblang_rt_prepare_stop_run(1);
     if !suppress {
         std::process::exit(1);
     }
     1
+}
+
+/// Formats the active `"<file>:<line>"` from `rt.exceptions().exception_location()` when armed.
+fn current_armed_io_site() -> Option<String> {
+    let (m12_src, _) = crate::m12_abi::current_module_source_and_id();
+    let src_trim = m12_src.trim();
+    let last_loc = with_global_runtime(|rt| rt.exceptions().exception_location().to_owned());
+    if !last_loc.is_empty()
+        && let Some(line_part) = last_loc.rsplit(';').next()
+        && let Ok(line_no) = line_part.trim().parse::<u32>()
+        && line_no > 0
+        && !src_trim.is_empty()
+    {
+        return Some(format!("{src_trim}:{line_no}"));
+    }
+    None
+}
+
+/// Maps a 2-byte [`FileStatusCode`] to its standard `GnuCOBOL` runtime error description.
+///
+/// # Arguments
+///
+/// * `code` - 2-byte [`FileStatusCode`].
+fn fatal_file_status_description(code: FileStatusCode) -> &'static str {
+    match code.as_bytes() {
+        b"10" => "end of file",
+        b"14" => "relative key out of bounds",
+        b"21" => "key out of sequence",
+        b"22" => "attempt to write duplicate key",
+        b"23" => "record key does not exist",
+        b"24" => "key boundary violation",
+        b"30" => "permanent file error",
+        b"31" => "inconsistent file name",
+        b"34" => "boundary violation",
+        b"35" => "file does not exist",
+        b"37" => "permission denied",
+        b"38" => "file is closed with lock",
+        b"39" => "unknown file error",
+        b"41" => "file already open",
+        b"42" => "file not open",
+        b"43" => "read must be executed first",
+        b"44" => "record overflow",
+        b"46" => "failed to read",
+        b"47" => "read/start not allowed",
+        b"48" => "write not allowed",
+        b"49" => "delete/rewrite not allowed",
+        b"61" => "file sharing conflict",
+        b"91" => "runtime subsystem unavailable",
+        _ => "unknown file error",
+    }
 }
 
 /// Updates dynamic `LINAGE` parameters on a sequential connector prior to `WRITE` (`SQ208M`).
@@ -602,16 +731,14 @@ pub unsafe extern "C" fn coblang_rt_file_open(
     else {
         return POST_IO_FATAL_ABORT;
     };
-    // SAFETY: Validated slice bounds.
-    let dyn_bytes = (unsafe {
-        read_raw_slice(
-            dyn_path_ptr,
-            dyn_path_len,
-            "coblang_rt_file_open",
-            "dyn_path_ptr",
-        )
-    })
-    .unwrap_or(&[]);
+    let dyn_opt = if dyn_path_ptr.is_null() {
+        None
+    } else if dyn_path_len == 0 {
+        Some(&[][..])
+    } else {
+        // SAFETY: Validated non-null `dyn_path_ptr` with `dyn_path_len > 0`.
+        Some(unsafe { core::slice::from_raw_parts(dyn_path_ptr, dyn_path_len) })
+    };
 
     let mode = decode_open_mode(mode_code);
     with_fileio_state_mut(|st| {
@@ -627,7 +754,7 @@ pub unsafe extern "C" fn coblang_rt_file_open(
             };
             let code = execute_open_on_connector(
                 conn,
-                dyn_bytes,
+                dyn_opt,
                 mode,
                 opt_code,
                 (lin_body, lin_footing, lin_top, lin_bottom),
@@ -642,9 +769,14 @@ pub unsafe extern "C" fn coblang_rt_file_open(
         }
         // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
         unsafe { store_status_if_present(status_ptr, status_code) };
+        if opt_code == 7 && !is_status_success(status_code) {
+            crate::m13_abi::note_io_exception(*status_code.as_bytes(), &fname);
+            return select_matching_declarative_rc(decl_mask, Some(mode))
+                .unwrap_or(POST_IO_FIRE_AT_END);
+        }
         finalize_post_io(
             st,
-            &fname,
+            &key,
             status_code,
             Some(mode),
             0,
@@ -692,20 +824,20 @@ pub unsafe extern "C" fn coblang_rt_file_close(
             return POST_IO_FATAL_ABORT;
         };
         let locks = st.locks.clone();
-        let (fname, prior_mode, status_code) = {
+        let (prior_mode, status_code) = {
             let Some(conn) = st.connectors.get_mut(&key) else {
                 return POST_IO_FATAL_ABORT;
             };
             let pm = conn.active_mode;
             let code = close_managed_connector(conn, disp, &locks);
             conn.last_code = code;
-            (conn.spec.file_name.clone(), pm, code)
+            (pm, code)
         };
         // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
         unsafe { store_status_if_present(status_ptr, status_code) };
         finalize_post_io(
             st,
-            &fname,
+            &key,
             status_code,
             prior_mode,
             0,
@@ -784,7 +916,7 @@ pub unsafe extern "C" fn coblang_rt_file_read(
         };
         let mut staged_len = -1_i64;
         let mut staged_rel = -1_i64;
-        let (fname, cur_mode, status_code) = {
+        let (cur_mode, status_code) = {
             let Some(conn) = st.connectors.get_mut(&key) else {
                 return POST_IO_FATAL_ABORT;
             };
@@ -800,7 +932,7 @@ pub unsafe extern "C" fn coblang_rt_file_read(
                 &mut staged_rel,
             );
             conn.last_code = code;
-            (conn.spec.file_name.clone(), conn.active_mode, code)
+            (conn.active_mode, code)
         };
         st.last_rec_len = staged_len;
         st.last_rel_key = staged_rel;
@@ -809,7 +941,7 @@ pub unsafe extern "C" fn coblang_rt_file_read(
         let verb_flavor = if read_kind == 2 { 2 } else { 1 };
         finalize_post_io(
             st,
-            &fname,
+            &key,
             status_code,
             cur_mode,
             verb_flavor,
@@ -876,7 +1008,7 @@ pub unsafe extern "C" fn coblang_rt_file_write(
         let mut staged_rel = -1_i64;
         let mut staged_lc = -1_i64;
         let mut reached_eop = false;
-        let (fname, cur_mode, status_code) = {
+        let (cur_mode, status_code) = {
             let Some(conn) = st.connectors.get_mut(&key) else {
                 return POST_IO_FATAL_ABORT;
             };
@@ -891,7 +1023,7 @@ pub unsafe extern "C" fn coblang_rt_file_write(
                 &mut reached_eop,
             );
             conn.last_code = code;
-            (conn.spec.file_name.clone(), conn.active_mode, code)
+            (conn.active_mode, code)
         };
         st.last_rel_key = staged_rel;
         st.last_linage_counter = staged_lc;
@@ -904,7 +1036,7 @@ pub unsafe extern "C" fn coblang_rt_file_write(
         };
         finalize_post_io(
             st,
-            &fname,
+            &key,
             status_code,
             cur_mode,
             verb_flavor,
@@ -962,19 +1094,19 @@ pub unsafe extern "C" fn coblang_rt_file_rewrite(
         let Ok(key) = ensure_connector_registered(st, spec_bytes) else {
             return POST_IO_FATAL_ABORT;
         };
-        let (fname, cur_mode, status_code) = {
+        let (cur_mode, status_code) = {
             let Some(conn) = st.connectors.get_mut(&key) else {
                 return POST_IO_FATAL_ABORT;
             };
             let code = execute_rewrite_on_connector(conn, rec_slice, rel_key_in);
             conn.last_code = code;
-            (conn.spec.file_name.clone(), conn.active_mode, code)
+            (conn.active_mode, code)
         };
         // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
         unsafe { store_status_if_present(status_ptr, status_code) };
         finalize_post_io(
             st,
-            &fname,
+            &key,
             status_code,
             cur_mode,
             2,
@@ -1030,19 +1162,19 @@ pub unsafe extern "C" fn coblang_rt_file_delete(
         let Ok(key) = ensure_connector_registered(st, spec_bytes) else {
             return POST_IO_FATAL_ABORT;
         };
-        let (fname, cur_mode, status_code) = {
+        let (cur_mode, status_code) = {
             let Some(conn) = st.connectors.get_mut(&key) else {
                 return POST_IO_FATAL_ABORT;
             };
             let code = execute_delete_on_connector(conn, rec_slice, rel_key_in);
             conn.last_code = code;
-            (conn.spec.file_name.clone(), conn.active_mode, code)
+            (conn.active_mode, code)
         };
         // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
         unsafe { store_status_if_present(status_ptr, status_code) };
         finalize_post_io(
             st,
-            &fname,
+            &key,
             status_code,
             cur_mode,
             2,
@@ -1094,16 +1226,14 @@ pub unsafe extern "C" fn coblang_rt_file_delete_physical(
     }) else {
         return POST_IO_FATAL_ABORT;
     };
-    // SAFETY: Validated slice bounds.
-    let dyn_bytes = (unsafe {
-        read_raw_slice(
-            dyn_path_ptr,
-            dyn_path_len,
-            "coblang_rt_file_delete_physical",
-            "dyn_path_ptr",
-        )
-    })
-    .unwrap_or(&[]);
+    let dyn_opt = if dyn_path_ptr.is_null() {
+        None
+    } else if dyn_path_len == 0 {
+        Some(&[][..])
+    } else {
+        // SAFETY: Validated non-null `dyn_path_ptr` with `dyn_path_len > 0`.
+        Some(unsafe { core::slice::from_raw_parts(dyn_path_ptr, dyn_path_len) })
+    };
 
     with_fileio_state_mut(|st| {
         st.clear_staging();
@@ -1111,16 +1241,19 @@ pub unsafe extern "C" fn coblang_rt_file_delete_physical(
             return POST_IO_FATAL_ABORT;
         };
         let locks = st.locks.clone();
-        let (fname, cur_mode, status_code) = {
+        let (cur_mode, raw_status_bytes, status_code) = {
             let Some(conn) = st.connectors.get_mut(&key) else {
                 return POST_IO_FATAL_ABORT;
             };
-            let code = execute_delete_physical(conn, dyn_bytes, &locks);
+            let (raw_bytes, code) = execute_delete_physical(conn, dyn_opt, &locks);
             conn.last_code = code;
-            (conn.spec.file_name.clone(), conn.active_mode, code)
+            (conn.active_mode, raw_bytes, code)
         };
-        // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
-        unsafe { store_status_if_present(status_ptr, status_code) };
+        if !status_ptr.is_null() {
+            // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
+            let slot: &mut [u8; 2] = unsafe { &mut *status_ptr.cast::<[u8; 2]>() };
+            *slot = raw_status_bytes;
+        }
         let verb_flavor = if (inline_flags & INLINE_FLAG_HAS_ON) != 0 {
             4
         } else {
@@ -1128,7 +1261,7 @@ pub unsafe extern "C" fn coblang_rt_file_delete_physical(
         };
         finalize_post_io(
             st,
-            &fname,
+            &key,
             status_code,
             cur_mode,
             verb_flavor,
@@ -1198,7 +1331,7 @@ pub unsafe extern "C" fn coblang_rt_file_start(
         let Ok(key) = ensure_connector_registered(st, spec_bytes) else {
             return POST_IO_FATAL_ABORT;
         };
-        let (fname, cur_mode, status_code) = {
+        let (cur_mode, status_code) = {
             let Some(conn) = st.connectors.get_mut(&key) else {
                 return POST_IO_FATAL_ABORT;
             };
@@ -1212,13 +1345,13 @@ pub unsafe extern "C" fn coblang_rt_file_start(
                 rel_key_in,
             );
             conn.last_code = code;
-            (conn.spec.file_name.clone(), conn.active_mode, code)
+            (conn.active_mode, code)
         };
         // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
         unsafe { store_status_if_present(status_ptr, status_code) };
         finalize_post_io(
             st,
-            &fname,
+            &key,
             status_code,
             cur_mode,
             2,
@@ -1263,7 +1396,7 @@ pub unsafe extern "C" fn coblang_rt_file_unlock(
             return POST_IO_FATAL_ABORT;
         };
         let locks = st.locks.clone();
-        let (fname, cur_mode, status_code) = {
+        let (cur_mode, status_code) = {
             let Some(conn) = st.connectors.get_mut(&key) else {
                 return POST_IO_FATAL_ABORT;
             };
@@ -1279,13 +1412,13 @@ pub unsafe extern "C" fn coblang_rt_file_unlock(
                 }
             };
             conn.last_code = code;
-            (conn.spec.file_name.clone(), conn.active_mode, code)
+            (conn.active_mode, code)
         };
         // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
         unsafe { store_status_if_present(status_ptr, status_code) };
         finalize_post_io(
             st,
-            &fname,
+            &key,
             status_code,
             cur_mode,
             0,
@@ -1304,7 +1437,7 @@ pub unsafe extern "C" fn coblang_rt_file_unlock(
 /// * `st` - Mutable thread file state.
 /// * `spec_bytes` - Serialized [`FileConnectorWireSpec`].
 fn ensure_connector_registered(st: &mut FileIoThreadState, spec_bytes: &[u8]) -> Result<String> {
-    let spec = decode_file_connector_spec(spec_bytes)?;
+    let (spec, ext) = decode_file_connector_spec_with_ext(spec_bytes)?;
     let key = match &spec.identity {
         WireConnectorIdentity::UnitOwned {
             owner_unit,
@@ -1315,15 +1448,19 @@ fn ensure_connector_registered(st: &mut FileIoThreadState, spec_bytes: &[u8]) ->
     if !st.connectors.contains_key(&key) {
         let lock_id = FileConnectorId::new(st.next_id);
         st.next_id = st.next_id.saturating_add(1);
-        let engine = build_connector_engine(&spec, lock_id, st.locks.clone())?;
+        let engine = build_connector_engine(&spec, &ext, lock_id, st.locks.clone())?;
         st.connectors.insert(
             key.clone(),
             ManagedConnector {
                 lock_id,
                 spec,
+                ext,
                 engine,
                 active_mode: None,
                 active_path: None,
+                last_assign_label: String::new(),
+                last_assign_display: String::from("''"),
+                pending_diag_note: None,
                 os_lock_file: None,
                 pipe: None,
                 closed_with_lock: false,
@@ -1334,15 +1471,17 @@ fn ensure_connector_registered(st: &mut FileIoThreadState, spec_bytes: &[u8]) ->
     Ok(key)
 }
 
-/// Instantiates the concrete [`ConnectorEngine`] for `spec`.
+/// Instantiates the concrete [`ConnectorEngine`] for `spec` and `ext`.
 ///
 /// # Arguments
 ///
 /// * `spec` - Decoded connector wire spec.
+/// * `ext` - Extended dialect, dynamic-`ASSIGN`, and collation metadata.
 /// * `lock_id` - Assigned [`FileConnectorId`].
 /// * `locks` - Shared [`FileLockRegistry`].
 fn build_connector_engine(
     spec: &FileConnectorWireSpec,
+    ext: &FileConnectorWireExt,
     lock_id: FileConnectorId,
     locks: FileLockRegistry,
 ) -> Result<ConnectorEngine> {
@@ -1365,6 +1504,7 @@ fn build_connector_engine(
         HirFileOptionality::Optional => FileOptionality::Optional,
     };
     let lmode = map_lock_mode(spec.lock_mode, spec.sharing_mode);
+    let io_ovr: IoFileFormatOverride = parse_io_file_override(&spec.file_name, &RuntimeEnvLookup);
 
     match spec.organization {
         HirFileOrganization::Sequential => {
@@ -1379,21 +1519,9 @@ fn build_connector_engine(
                 ),
             ))
         }
-        HirFileOrganization::LineSequential => {
-            let env_opts = LineSequentialEnvOptions::from_env(&RuntimeEnvLookup);
-            let mut cfg = LineSequentialConfig::new(&spec.file_name, lock_id, rec_layout);
-            cfg.optionality = opt;
-            cfg.trailing_spaces = env_opts.trailing_spaces;
-            cfg.null_escapes = env_opts.null_escapes;
-            cfg.lock_mode = lmode;
-            Ok(ConnectorEngine::LineSequential(
-                LineSequentialFileEngine::with_backend(
-                    cfg,
-                    Box::new(coblang_fileio::OsFileSystem),
-                    locks,
-                ),
-            ))
-        }
+        HirFileOrganization::LineSequential => Ok(ConnectorEngine::LineSequential(
+            build_line_seq_engine(spec, ext, &io_ovr, lock_id, rec_layout, opt, lmode, locks),
+        )),
         HirFileOrganization::Relative => {
             let acc = match spec.access_mode {
                 HirFileAccessMode::Sequential => AccessMode::Sequential,
@@ -1412,8 +1540,59 @@ fn build_connector_engine(
                 locks,
             )))
         }
-        HirFileOrganization::Indexed => build_indexed_adapter(spec),
+        HirFileOrganization::Indexed => build_indexed_adapter(spec, ext),
     }
+}
+
+/// Constructs a configured [`LineSequentialFileEngine`] honoring environment options and dialect profile.
+///
+/// # Arguments
+///
+/// * `spec` - Decoded connector wire spec.
+/// * `ext` - Extended dialect metadata.
+/// * `io_ovr` - Parsed `IO_<name>` format override.
+/// * `lock_id` - Assigned [`FileConnectorId`].
+/// * `rec_layout` - Record layout.
+/// * `opt` - File optionality.
+/// * `lmode` - File lock mode.
+/// * `locks` - Shared [`FileLockRegistry`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bundles full LineSequential configuration inputs cleanly."
+)]
+fn build_line_seq_engine(
+    spec: &FileConnectorWireSpec,
+    ext: &FileConnectorWireExt,
+    io_ovr: &IoFileFormatOverride,
+    lock_id: FileConnectorId,
+    rec_layout: RecordLayout,
+    opt: FileOptionality,
+    lmode: LockMode,
+    locks: FileLockRegistry,
+) -> LineSequentialFileEngine {
+    let env_opts = LineSequentialEnvOptions::from_env(&RuntimeEnvLookup);
+    let is_mf = io_ovr
+        .is_mf_format
+        .unwrap_or(ext.dialect == FileDialectProfile::MicroFocus);
+    let mut cfg = LineSequentialConfig::new(&spec.file_name, lock_id, rec_layout);
+    cfg.optionality = opt;
+    cfg.trailing_spaces = env_opts.trailing_spaces;
+    cfg.null_escapes = env_opts.null_escapes;
+    cfg.io_policy = LineSequentialIoPolicy::AllowInPlaceRewrite;
+    cfg.split_policy = if RuntimeEnvLookup.get_var("COB_LS_SPLIT").is_some()
+        || RuntimeEnvLookup.get_var("COB_LS_TRUNCATE").is_some()
+    {
+        env_opts.split_policy
+    } else if is_mf {
+        LineSplitPolicy::SplitWithStatus00
+    } else {
+        env_opts.split_policy
+    };
+    cfg.tab_policy = env_opts.tab_policy;
+    cfg.control_validation = env_opts.control_validation;
+    cfg.mf_line_advancing = is_mf && spec.print_mode == HirPrintAdvancingMode::LineAdvancing;
+    cfg.lock_mode = lmode;
+    LineSequentialFileEngine::with_backend(cfg, Box::new(coblang_fileio::OsFileSystem), locks)
 }
 
 /// Builds a boxed [`IsamRuntimeAdapter`] for an `ORGANIZATION IS INDEXED` connector.
@@ -1421,7 +1600,11 @@ fn build_connector_engine(
 /// # Arguments
 ///
 /// * `spec` - Decoded connector wire spec.
-fn build_indexed_adapter(spec: &FileConnectorWireSpec) -> Result<ConnectorEngine> {
+/// * `ext` - Extended per-key collation metadata.
+fn build_indexed_adapter(
+    spec: &FileConnectorWireSpec,
+    ext: &FileConnectorWireExt,
+) -> Result<ConnectorEngine> {
     let bounds = match spec.record_format {
         HirRecordFormat::Fixed => RecordBounds::fixed(spec.max_record_bytes.max(1))?,
         HirRecordFormat::Varying => RecordBounds::varying(
@@ -1430,17 +1613,20 @@ fn build_indexed_adapter(spec: &FileConnectorWireSpec) -> Result<ConnectorEngine
         )?,
     };
     let pk_segs = convert_isam_segments(&spec.primary_key_segments)?;
-    let pk_spec = KeySpec::try_new(pk_segs, DuplicateKeyPolicy::Unique)?;
+    let pk_spec = KeySpec::try_new(pk_segs, DuplicateKeyPolicy::Unique)?
+        .with_collation(ext.primary_apply_collation);
     let mut alt_specs = Vec::with_capacity(spec.alternate_keys.len());
-    for ak in &spec.alternate_keys {
+    for (idx, ak) in spec.alternate_keys.iter().enumerate() {
         let segs = convert_isam_segments(&ak.segments)?;
-        let dup_pol =
-            if ak.suppression.is_some() || ak.duplicates == HirDuplicateKeyPolicy::WithDuplicates {
-                DuplicateKeyPolicy::AllowedFifo
-            } else {
-                DuplicateKeyPolicy::Unique
-            };
-        alt_specs.push(KeySpec::try_new(segs, dup_pol)?);
+        let dup_pol = if ak.duplicates == HirDuplicateKeyPolicy::WithDuplicates {
+            DuplicateKeyPolicy::AllowedFifo
+        } else {
+            DuplicateKeyPolicy::Unique
+        };
+        let apply_col = ext.alt_apply_collation.get(idx).copied().unwrap_or(true);
+        let kspec = KeySpec::try_new(segs, dup_pol)?.with_collation(apply_col);
+        let kspec = attach_key_suppression(kspec, &ak.suppression);
+        alt_specs.push(kspec);
     }
     let collating = match spec.collating_ranks {
         Some(ranks) => CollatingSequence::custom(CollatingId::new(2), ranks),
@@ -1462,15 +1648,36 @@ fn build_indexed_adapter(spec: &FileConnectorWireSpec) -> Result<ConnectorEngine
         schema,
         access_mode: isam_acc,
         optionality: isam_opt,
-        alt_specs: spec.alternate_keys.clone(),
         file,
         bound_path: placeholder_path,
         open_mode: None,
         closed_with_lock: false,
         active_kor: 0,
-        unsuppressed_unique_alt_map: BTreeMap::new(),
         last_status: FileStatusKind::Success00.code(),
     })))
+}
+
+/// Attaches a sparse [`KeySuppression`] rule to `kspec` when `suppression` is present.
+///
+/// # Arguments
+///
+/// * `kspec` - Base [`KeySpec`].
+/// * `suppression` - Optional HIR `SUPPRESS WHEN` specification.
+fn attach_key_suppression(kspec: KeySpec, suppression: &Option<HirAltKeySuppression>) -> KeySpec {
+    let full_len = kspec.total_byte_len();
+    match suppression {
+        None => kspec,
+        Some(HirAltKeySuppression::WhenAllByte(b)) => {
+            kspec.with_suppression(KeySuppression::WhenAllByte(*b))
+        }
+        Some(HirAltKeySuppression::WhenExactBytes(bs)) => {
+            let mut padded = vec![b' '; full_len];
+            for (d, &s) in padded.iter_mut().zip(bs.iter().take(full_len)) {
+                *d = s;
+            }
+            kspec.with_suppression(KeySuppression::WhenExactPadded(padded))
+        }
+    }
 }
 
 /// Converts HIR key segments into validated [`KeySegmentSpec`]s.
@@ -1512,7 +1719,7 @@ const fn map_lock_mode(lock: HirFileLockMode, sharing: Option<HirFileSharingMode
 /// # Arguments
 ///
 /// * `conn` - Target managed connector.
-/// * `dyn_bytes` - Dynamic `ASSIGN` variable slice.
+/// * `dyn_opt` - Dynamic `ASSIGN` variable slice (`None` when pointer is `NULL`).
 /// * `mode` - Requested [`OpenMode`].
 /// * `opt_code` - `HirOpenOption` integer code.
 /// * `lin_vals` - `(body, footing, top, bottom)` `LINAGE` values.
@@ -1520,7 +1727,7 @@ const fn map_lock_mode(lock: HirFileLockMode, sharing: Option<HirFileSharingMode
 /// * `out_lc` - Output `LINAGE-COUNTER` value when `LINAGE` is active.
 fn execute_open_on_connector(
     conn: &mut ManagedConnector,
-    dyn_bytes: &[u8],
+    dyn_opt: Option<&[u8]>,
     mode: OpenMode,
     opt_code: i32,
     lin_vals: (i64, i64, i64, i64),
@@ -1533,13 +1740,16 @@ fn execute_open_on_connector(
     if conn.closed_with_lock {
         return FileStatusKind::ClosedWithLock38.code();
     }
-    let (mut resolved_path, pipe_opt) = match resolve_connector_open_path(conn, dyn_bytes, mode) {
+    let (mut resolved_path, pipe_opt) = match resolve_connector_open_path(conn, dyn_opt, mode) {
         Ok(pair) => pair,
         Err(code) => return code,
     };
 
-    if matches!(conn.engine, ConnectorEngine::LineSequential(_))
-        && let Ok(fresh) = build_connector_engine(&conn.spec, conn.lock_id, locks.clone())
+    if matches!(
+        conn.spec.organization,
+        HirFileOrganization::LineSequential | HirFileOrganization::Sequential
+    ) && let Ok(fresh) =
+        build_connector_engine(&conn.spec, &conn.ext, conn.lock_id, locks.clone())
     {
         conn.engine = fresh;
     }
@@ -1567,7 +1777,6 @@ fn execute_open_on_connector(
         return FileStatusKind::OpenPermissionDenied37.code();
     }
 
-    // Probe/acquire cross-process OS advisory lock on existing file prior to truncation (`OUTPUT`).
     let existed_before = pipe_opt.is_none() && resolved_path.exists();
     let pre_lock = if existed_before {
         match acquire_os_flock(&resolved_path, wants_exclusive) {
@@ -1578,7 +1787,7 @@ fn execute_open_on_connector(
         None
     };
 
-    let mut code = match &mut conn.engine {
+    let code = match &mut conn.engine {
         ConnectorEngine::Sequential(seq) => seq.open(&resolved_path, mode),
         ConnectorEngine::LineSequential(ls) => ls.open(&resolved_path, mode),
         ConnectorEngine::Relative(rel) => rel.open(&resolved_path, mode),
@@ -1592,6 +1801,50 @@ fn execute_open_on_connector(
         ),
     };
 
+    finalize_open_attempt(
+        conn,
+        code,
+        mode,
+        opt_code,
+        existed_before,
+        wants_exclusive,
+        resolved_path,
+        pipe_opt,
+        pre_lock,
+        out_lc,
+    )
+}
+
+/// Finalizes connector state and OS advisory locks following an engine `open` attempt.
+///
+/// # Arguments
+///
+/// * `conn` - Target connector.
+/// * `code` - Raw engine status code.
+/// * `mode` - Requested [`OpenMode`].
+/// * `opt_code` - `HirOpenOption` integer code.
+/// * `existed_before` - Whether `resolved_path` existed prior to `open`.
+/// * `wants_exclusive` - Whether exclusive lock was requested.
+/// * `resolved_path` - Resolved physical path.
+/// * `pipe_opt` - Optional pipe/stream attachment.
+/// * `pre_lock` - Pre-acquired OS advisory lock file.
+/// * `out_lc` - Output `LINAGE-COUNTER`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Commits post-open state transitions atomically."
+)]
+fn finalize_open_attempt(
+    conn: &mut ManagedConnector,
+    mut code: FileStatusCode,
+    mode: OpenMode,
+    opt_code: i32,
+    existed_before: bool,
+    wants_exclusive: bool,
+    resolved_path: PathBuf,
+    pipe_opt: Option<PipeAttachment>,
+    pre_lock: Option<File>,
+    out_lc: &mut Option<i64>,
+) -> FileStatusCode {
     if is_status_success(code) {
         if !existed_before
             && pipe_opt.is_none()
@@ -1628,91 +1881,409 @@ fn execute_open_on_connector(
         }
     } else if let Some(lf) = pre_lock {
         release_os_flock(lf);
+    } else if let Some(pipe) = pipe_opt {
+        finish_pipe_attachment(pipe);
     }
     code
 }
 
-/// Resolves a connector's `ASSIGN TO` path (and optional `< cmd` / `> cmd` shell pipe) at `OPEN`.
+/// Resolves a connector's `ASSIGN TO` path (and optional pipe / standard stream / concatenation) at `OPEN`.
+///
+/// # Arguments
+///
+/// * `conn` - Target connector (updates `last_assign_label` and `last_assign_display`).
+/// * `dyn_opt` - Dynamic `ASSIGN` variable bytes (`None` when pointer is `NULL`).
+/// * `mode` - Requested [`OpenMode`].
+fn resolve_connector_open_path(
+    conn: &mut ManagedConnector,
+    dyn_opt: Option<&[u8]>,
+    mode: OpenMode,
+) -> core::result::Result<(PathBuf, Option<PipeAttachment>), FileStatusCode> {
+    let assign_src = build_assign_source_and_labels(conn, dyn_opt)?;
+    let mut cfg = AssignResolutionConfig::default();
+    if env_flag_disabled(&RuntimeEnvLookup, "COB_FILE_MAPPING") {
+        cfg.literal_env_policy = LiteralEnvPolicy::LiteralOnly;
+    }
+
+    let resolved = resolve_assign_target(&conn.spec.file_name, &assign_src, cfg, &RuntimeEnvLookup)
+        .map_err(|_| make_status_code(*b"31"))?;
+
+    if let AssignSource::ExternalName(ext_name) = &assign_src {
+        let mapped_s = match &resolved.target {
+            ResolvedAssignTarget::FilesystemPath(p) => p.to_string_lossy().into_owned(),
+            ResolvedAssignTarget::StandardDevice(_) | ResolvedAssignTarget::Pipe { .. } => {
+                ext_name.clone()
+            }
+        };
+        let from_env = matches!(
+            resolved.origin,
+            AssignResolutionOrigin::DdUpperEnv
+                | AssignResolutionOrigin::DdLowerEnv
+                | AssignResolutionOrigin::DirectEnv
+        );
+        if from_env && mapped_s != *ext_name {
+            conn.last_assign_display = format!("'{ext_name}' => {mapped_s}");
+        } else {
+            conn.last_assign_display = format!("'{ext_name}'");
+        }
+        conn.last_assign_label = mapped_s;
+    }
+
+    match resolved.target {
+        ResolvedAssignTarget::FilesystemPath(p) => {
+            let p_str = p.to_string_lossy().into_owned();
+            if !matches!(assign_src, AssignSource::ExternalName(_)) {
+                conn.last_assign_label.clone_from(&p_str);
+                conn.last_assign_display = format!("'{p_str}'");
+            }
+            if mode == OpenMode::Input
+                && matches!(
+                    conn.spec.organization,
+                    HirFileOrganization::Sequential | HirFileOrganization::LineSequential
+                )
+                && let Some(parts) = split_concatenated_paths(&p_str, &RuntimeEnvLookup)
+            {
+                return build_concatenated_input_temp(conn, &parts);
+            }
+            let prefer_existing = matches!(mode, OpenMode::Input | OpenMode::Io);
+            let final_path =
+                resolve_cob_file_path_with_probe(&p, &RuntimeEnvLookup, prefer_existing, |cand| {
+                    cand.exists()
+                });
+            Ok((final_path, None))
+        }
+        ResolvedAssignTarget::StandardDevice(dev) => open_standard_stream_target(conn, dev, mode),
+        ResolvedAssignTarget::Pipe { direction, command } => {
+            open_pipe_command_target(conn, direction, &command, mode)
+        }
+    }
+}
+
+/// Validates dynamic/static `ASSIGN` inputs and populates initial `last_assign_label` / `last_assign_display`.
 ///
 /// # Arguments
 ///
 /// * `conn` - Target connector.
-/// * `dyn_bytes` - Dynamic `ASSIGN` variable bytes.
-/// * `mode` - Requested [`OpenMode`].
-fn resolve_connector_open_path(
+/// * `dyn_opt` - Dynamic `ASSIGN` variable bytes (`None` if pointer is `NULL`).
+fn build_assign_source_and_labels(
+    conn: &mut ManagedConnector,
+    dyn_opt: Option<&[u8]>,
+) -> core::result::Result<AssignSource, FileStatusCode> {
+    match &conn.spec.assign {
+        WireAssignKind::Literal(s) => {
+            conn.last_assign_label.clone_from(s);
+            conn.last_assign_display = format!("'{s}'");
+            Ok(AssignSource::Literal(s.clone()))
+        }
+        WireAssignKind::ExternalEnv(s) | WireAssignKind::EnvOrLiteral(s) => {
+            conn.last_assign_label.clone_from(s);
+            conn.last_assign_display = format!("'{s}'");
+            Ok(AssignSource::ExternalName(s.clone()))
+        }
+        WireAssignKind::DisplayDevice => {
+            conn.last_assign_label = String::from("DISPLAY");
+            conn.last_assign_display = String::from("'DISPLAY'");
+            Ok(AssignSource::Device(StandardDevice::DisplayStdout))
+        }
+        WireAssignKind::KeyboardDevice => {
+            conn.last_assign_label = String::from("KEYBOARD");
+            conn.last_assign_display = String::from("'KEYBOARD'");
+            Ok(AssignSource::Device(StandardDevice::KeyboardStdin))
+        }
+        WireAssignKind::DynamicBuffer => {
+            if conn.ext.dyn_storage == DynamicAssignStorageKind::UnsetImplicit {
+                let var = conn
+                    .ext
+                    .dyn_var_name
+                    .clone()
+                    .unwrap_or_else(|| conn.spec.file_name.clone());
+                let sanitized: String = var
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                for cand in [
+                    format!("DD_{sanitized}"),
+                    format!("dd_{sanitized}"),
+                    sanitized,
+                    var.clone(),
+                ] {
+                    if let Some(val) = RuntimeEnvLookup.get_var(&cand) {
+                        let trimmed = val.trim_matches(|c: char| c == ' ' || c == '\0');
+                        if !trimmed.is_empty() {
+                            conn.last_assign_label = String::from(trimmed);
+                            conn.last_assign_display = if trimmed == var {
+                                format!("'{var}'")
+                            } else {
+                                format!("'{var}' => {trimmed}")
+                            };
+                            return Ok(AssignSource::Literal(String::from(trimmed)));
+                        }
+                    }
+                }
+                conn.last_assign_label.clone_from(&var);
+                conn.last_assign_display = format!("'{var}'");
+                return Ok(AssignSource::Literal(var));
+            }
+            let Some(dyn_bytes) = dyn_opt else {
+                conn.last_assign_label = String::from("field with NULL address");
+                conn.last_assign_display = String::from("'field with NULL address'");
+                return Err(make_status_code(*b"31"));
+            };
+            let nul_cut = dyn_bytes
+                .iter()
+                .position(|&b| b == 0)
+                .and_then(|i| dyn_bytes.get(..i))
+                .unwrap_or(dyn_bytes);
+            if nul_cut.is_empty() {
+                conn.last_assign_label.clear();
+                conn.last_assign_display = String::from("''");
+                return Err(make_status_code(*b"31"));
+            }
+            if nul_cut.iter().all(|&b| b == b' ') {
+                conn.last_assign_label = String::from(" ");
+                conn.last_assign_display = String::from("' '");
+                return Err(make_status_code(*b"31"));
+            }
+            Ok(AssignSource::DynamicVariable(dyn_bytes.to_vec()))
+        }
+    }
+}
+
+/// Concatenates `parts` into a temporary staging file for `COB_SEQ_CONCAT_NAME` `OPEN INPUT`.
+///
+/// # Arguments
+///
+/// * `conn` - Target connector.
+/// * `parts` - Component file path strings.
+fn build_concatenated_input_temp(
     conn: &ManagedConnector,
-    dyn_bytes: &[u8],
+    parts: &[String],
+) -> core::result::Result<(PathBuf, Option<PipeAttachment>), FileStatusCode> {
+    let mut combined = Vec::new();
+    for part in parts {
+        let resolved =
+            resolve_cob_file_path_with_probe(Path::new(part), &RuntimeEnvLookup, true, |c| {
+                c.exists()
+            });
+        match fs::read(&resolved) {
+            Ok(bytes) => combined.extend_from_slice(&bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if conn.spec.optionality == HirFileOptionality::Required {
+                    return Err(FileStatusKind::FileNotFound35.code());
+                }
+            }
+            Err(_) => return Err(FileStatusKind::PermanentError30.code()),
+        }
+    }
+    let tmp = make_temp_pipe_path("concat");
+    fs::write(&tmp, &combined).map_err(|_| FileStatusKind::PermanentError30.code())?;
+    Ok((
+        tmp.clone(),
+        Some(PipeAttachment::InputTemp { temp_path: tmp }),
+    ))
+}
+
+/// Prepares a [`PipeAttachment::StandardStream`] for `STDOUT`, `STDERR`, or `STDIN`.
+///
+/// # Arguments
+///
+/// * `conn` - Target connector.
+/// * `dev` - Resolved [`StandardDevice`].
+/// * `mode` - Requested [`OpenMode`].
+fn open_standard_stream_target(
+    conn: &ManagedConnector,
+    dev: StandardDevice,
     mode: OpenMode,
 ) -> core::result::Result<(PathBuf, Option<PipeAttachment>), FileStatusCode> {
-    let assign_src = match &conn.spec.assign {
-        WireAssignKind::Literal(s) => AssignSource::Literal(s.clone()),
-        WireAssignKind::ExternalEnv(s) | WireAssignKind::EnvOrLiteral(s) => {
-            AssignSource::ExternalName(s.clone())
-        }
-        WireAssignKind::DynamicBuffer => AssignSource::DynamicVariable(dyn_bytes.to_vec()),
-        WireAssignKind::DisplayDevice => AssignSource::Device(StandardDevice::DisplayStdout),
-        WireAssignKind::KeyboardDevice => AssignSource::Device(StandardDevice::KeyboardStdin),
-    };
-    let resolved = resolve_assign_target(
-        &conn.spec.file_name,
-        &assign_src,
-        AssignResolutionConfig::default(),
-        &RuntimeEnvLookup,
-    )
-    .map_err(|_| FileStatusKind::PermanentError30.code())?;
-
-    let raw_path = match resolved.target {
-        ResolvedAssignTarget::FilesystemPath(p) => p,
-        ResolvedAssignTarget::StandardDevice(
-            StandardDevice::DisplayStdout | StandardDevice::SyserrStderr,
-        ) => PathBuf::from("/dev/stdout"),
-        ResolvedAssignTarget::StandardDevice(StandardDevice::KeyboardStdin) => {
-            PathBuf::from("/dev/stdin")
-        }
-    };
-
-    if conn.spec.organization == HirFileOrganization::LineSequential
-        && let Some(txt) = raw_path.to_str()
-    {
-        let trimmed = txt.trim_start();
-        if let Some(cmd_raw) = trimmed.strip_prefix('<') {
-            if mode != OpenMode::Input {
-                return Err(FileStatusKind::OpenPermissionDenied37.code());
-            }
-            let cmd = cmd_raw.trim();
-            let out = Command::new("sh")
-                .args(["-c", cmd])
-                .output()
-                .map_err(|_| FileStatusKind::PermanentError30.code())?;
-            let tmp = make_temp_pipe_path("in");
-            fs::write(&tmp, &out.stdout).map_err(|_| FileStatusKind::PermanentError30.code())?;
-            return Ok((
-                tmp.clone(),
-                Some(PipeAttachment::InputTemp { temp_path: tmp }),
-            ));
-        } else if let Some(cmd_raw) = trimmed.strip_prefix('>') {
+    if !matches!(
+        conn.spec.organization,
+        HirFileOrganization::LineSequential | HirFileOrganization::Sequential
+    ) {
+        return Err(FileStatusKind::OpenPermissionDenied37.code());
+    }
+    match dev {
+        StandardDevice::DisplayStdout | StandardDevice::SyserrStderr => {
             if !matches!(mode, OpenMode::Output | OpenMode::Extend) {
                 return Err(FileStatusKind::OpenPermissionDenied37.code());
             }
-            let cmd = cmd_raw.trim_start_matches('>').trim();
+            let tmp = make_temp_pipe_path("std");
+            fs::write(&tmp, b"").map_err(|_| FileStatusKind::PermanentError30.code())?;
+            Ok((
+                tmp.clone(),
+                Some(PipeAttachment::StandardStream {
+                    temp_path: tmp,
+                    device: dev,
+                    forwarded_bytes: 0,
+                }),
+            ))
+        }
+        StandardDevice::KeyboardStdin => {
+            if mode != OpenMode::Input {
+                return Err(FileStatusKind::OpenPermissionDenied37.code());
+            }
+            let tmp = make_temp_pipe_path("stdin");
+            fs::write(&tmp, b"").map_err(|_| FileStatusKind::PermanentError30.code())?;
+            Ok((
+                tmp.clone(),
+                Some(PipeAttachment::StandardStream {
+                    temp_path: tmp,
+                    device: dev,
+                    forwarded_bytes: 0,
+                }),
+            ))
+        }
+    }
+}
+
+/// Spawns or stages a `< cmd`, `> cmd`, or `| cmd` shell pipe for `OPEN`.
+///
+/// # Arguments
+///
+/// * `conn` - Target connector.
+/// * `direction` - Parsed [`PipeDirection`].
+/// * `command` - Shell command string.
+/// * `mode` - Requested [`OpenMode`].
+fn open_pipe_command_target(
+    conn: &ManagedConnector,
+    direction: PipeDirection,
+    command: &str,
+    mode: OpenMode,
+) -> core::result::Result<(PathBuf, Option<PipeAttachment>), FileStatusCode> {
+    if !matches!(
+        conn.spec.organization,
+        HirFileOrganization::LineSequential | HirFileOrganization::Sequential
+    ) {
+        return Err(FileStatusKind::OpenPermissionDenied37.code());
+    }
+    match direction {
+        PipeDirection::ReadFromCommand => {
+            if mode != OpenMode::Input {
+                return Err(FileStatusKind::OpenPermissionDenied37.code());
+            }
+            let out = Command::new("sh")
+                .args(["-c", command])
+                .stderr(Stdio::null())
+                .output()
+                .map_err(|_| FileStatusKind::OpenPermissionDenied37.code())?;
+            let tmp = make_temp_pipe_path("in");
+            fs::write(&tmp, &out.stdout).map_err(|_| FileStatusKind::PermanentError30.code())?;
+            Ok((
+                tmp.clone(),
+                Some(PipeAttachment::InputTemp { temp_path: tmp }),
+            ))
+        }
+        PipeDirection::WriteToCommand => {
+            if !matches!(mode, OpenMode::Output | OpenMode::Extend) {
+                return Err(FileStatusKind::OpenPermissionDenied37.code());
+            }
+            let cmd = command.trim_start_matches('>').trim();
+            if is_missing_local_command(cmd) {
+                return Err(FileStatusKind::OpenPermissionDenied37.code());
+            }
+            let child = Command::new("sh")
+                .args(["-c", cmd])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| FileStatusKind::OpenPermissionDenied37.code())?;
             let tmp = make_temp_pipe_path("out");
-            return Ok((
+            fs::write(&tmp, b"").map_err(|_| FileStatusKind::PermanentError30.code())?;
+            Ok((
                 tmp.clone(),
                 Some(PipeAttachment::OutputCommand {
                     temp_path: tmp,
-                    command: String::from(cmd),
+                    child,
+                    forwarded_bytes: 0,
                 }),
-            ));
+            ))
+        }
+        PipeDirection::BidirectionalCommand => {
+            if mode == OpenMode::Input {
+                let out = Command::new("sh")
+                    .args(["-c", command])
+                    .stderr(Stdio::null())
+                    .output()
+                    .map_err(|_| FileStatusKind::OpenPermissionDenied37.code())?;
+                let tmp = make_temp_pipe_path("in");
+                fs::write(&tmp, &out.stdout)
+                    .map_err(|_| FileStatusKind::PermanentError30.code())?;
+                return Ok((
+                    tmp.clone(),
+                    Some(PipeAttachment::InputTemp { temp_path: tmp }),
+                ));
+            }
+            if mode == OpenMode::Io {
+                let mut child = Command::new("sh")
+                    .args(["-c", command])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|_| FileStatusKind::OpenPermissionDenied37.code())?;
+                let Some(cout) = child.stdout.take() else {
+                    return Err(FileStatusKind::PermanentError30.code());
+                };
+                let tmp = make_temp_pipe_path("bidi");
+                fs::write(&tmp, b"").map_err(|_| FileStatusKind::PermanentError30.code())?;
+                return Ok((
+                    tmp.clone(),
+                    Some(PipeAttachment::BidirectionalCommand {
+                        temp_path: tmp,
+                        child,
+                        reader: BufReader::new(cout),
+                        forwarded_bytes: 0,
+                    }),
+                ));
+            }
+            if !matches!(mode, OpenMode::Output | OpenMode::Extend) {
+                return Err(FileStatusKind::OpenPermissionDenied37.code());
+            }
+            if is_missing_local_command(command) {
+                return Err(FileStatusKind::OpenPermissionDenied37.code());
+            }
+            let child = Command::new("sh")
+                .args(["-c", command])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| FileStatusKind::OpenPermissionDenied37.code())?;
+            let tmp = make_temp_pipe_path("out");
+            fs::write(&tmp, b"").map_err(|_| FileStatusKind::PermanentError30.code())?;
+            Ok((
+                tmp.clone(),
+                Some(PipeAttachment::OutputCommand {
+                    temp_path: tmp,
+                    child,
+                    forwarded_bytes: 0,
+                }),
+            ))
         }
     }
-    Ok((raw_path, None))
+}
+
+/// Checks whether the leading program token in `cmd` specifies an explicit path that does not exist.
+///
+/// # Arguments
+///
+/// * `cmd` - Trimmed command string.
+fn is_missing_local_command(cmd: &str) -> bool {
+    let Some(first) = cmd.split_whitespace().next() else {
+        return true;
+    };
+    first.contains('/') && !Path::new(first).exists()
 }
 
 /// Generates a unique temporary file path for shell-pipe staging.
 ///
 /// # Arguments
 ///
-/// * `tag` - Direction tag (`"in"` or `"out"`).
+/// * `tag` - Direction tag (`"in"`, `"out"`, `"bidi"`, `"std"`, or `"concat"`).
 fn make_temp_pipe_path(tag: &str) -> PathBuf {
     let n = NEXT_PIPE_NONCE.fetch_add(1, AtomicOrdering::Relaxed);
     std::env::temp_dir().join(format!("coblang-pipe-{tag}-{}-{n}.tmp", std::process::id()))
@@ -1782,7 +2353,7 @@ fn open_isam_adapter(
     lock_id: FileConnectorId,
     exclusive: bool,
 ) -> FileStatusCode {
-    if !isam.file.is_open() && !isam.closed_with_lock && isam.bound_path != *path {
+    if !isam.file.is_open() && !isam.closed_with_lock {
         isam.bound_path.clone_from(path);
         isam.file = IsamFile::new_disk(
             &isam.bound_path,
@@ -1791,6 +2362,8 @@ fn open_isam_adapter(
             isam.optionality,
         );
     }
+    isam.file
+        .set_strict_keycheck(!env_flag_disabled(&RuntimeEnvLookup, "COB_KEYCHECK"));
     let reg_mode = if exclusive {
         LockMode::Exclusive
     } else {
@@ -1800,14 +2373,6 @@ fn open_isam_adapter(
     {
         return kind.code();
     }
-    let needs_unique_sup_cache = matches!(mode, OpenMode::Output | OpenMode::Io | OpenMode::Extend)
-        && isam
-            .alt_specs
-            .iter()
-            .any(|a| a.suppression.is_some() && a.duplicates == HirDuplicateKeyPolicy::Unique);
-    if needs_unique_sup_cache {
-        seed_unsuppressed_unique_map(isam, path, mode);
-    }
 
     let isam_mode = match mode {
         OpenMode::Input => IsamOpenMode::Input,
@@ -1815,21 +2380,37 @@ fn open_isam_adapter(
         OpenMode::Io => IsamOpenMode::Io,
         OpenMode::Extend => IsamOpenMode::Extend,
     };
-    if let Ok(kind) = isam.file.open(isam_mode) {
-        let code = kind.code();
-        if is_status_success(code) {
-            isam.open_mode = Some(mode);
-            isam.active_kor = 0;
-        } else {
-            locks.unregister_close(path, lock_id);
+    match isam.file.open(isam_mode) {
+        Ok(kind) => {
+            let code = kind.code();
+            if is_status_success(code) {
+                isam.open_mode = Some(mode);
+                isam.active_kor = 0;
+            } else {
+                locks.unregister_close(path, lock_id);
+            }
+            isam.last_status = code;
+            code
         }
-        isam.last_status = code;
-        code
-    } else {
-        locks.unregister_close(path, lock_id);
-        let code = FileStatusKind::PermanentError30.code();
-        isam.last_status = code;
-        code
+        Err(err) => {
+            locks.unregister_close(path, lock_id);
+            let kind = match err {
+                coblang_common::CoblangError::Io(ref io_err)
+                    if io_err.kind() == io::ErrorKind::NotFound =>
+                {
+                    FileStatusKind::FileNotFound35
+                }
+                coblang_common::CoblangError::Io(ref io_err)
+                    if io_err.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    FileStatusKind::OpenPermissionDenied37
+                }
+                _ => FileStatusKind::PermanentError30,
+            };
+            let code = kind.code();
+            isam.last_status = code;
+            code
+        }
     }
 }
 
@@ -1905,28 +2486,86 @@ fn close_engine_only(engine: &mut ConnectorEngine, disp: CloseDisposition) -> Fi
     }
 }
 
-/// Flushes an output shell pipe (`> cmd`) and removes temporary pipe staging files.
+/// Streams any newly written bytes in `pipe`'s staging file to the live subprocess or standard stream.
+///
+/// # Arguments
+///
+/// * `pipe` - Active [`PipeAttachment`].
+fn sync_pipe_attachment(pipe: &mut PipeAttachment) {
+    match pipe {
+        PipeAttachment::InputTemp { .. } => {}
+        PipeAttachment::OutputCommand {
+            temp_path,
+            child,
+            forwarded_bytes,
+        }
+        | PipeAttachment::BidirectionalCommand {
+            temp_path,
+            child,
+            forwarded_bytes,
+            ..
+        } => {
+            if let Ok(bytes) = fs::read(&*temp_path)
+                && let Some(delta) = bytes.get(*forwarded_bytes..)
+                && !delta.is_empty()
+            {
+                if let Some(sin) = child.stdin.as_mut() {
+                    let _ = sin.write_all(delta);
+                    let _ = sin.flush();
+                }
+                *forwarded_bytes = bytes.len();
+            }
+        }
+        PipeAttachment::StandardStream {
+            temp_path,
+            device,
+            forwarded_bytes,
+        } => {
+            if let Ok(bytes) = fs::read(&*temp_path)
+                && let Some(delta) = bytes.get(*forwarded_bytes..)
+                && !delta.is_empty()
+            {
+                match device {
+                    StandardDevice::DisplayStdout => {
+                        let _ = io::stdout().write_all(delta);
+                        let _ = io::stdout().flush();
+                    }
+                    StandardDevice::SyserrStderr => {
+                        let _ = io::stderr().write_all(delta);
+                        let _ = io::stderr().flush();
+                    }
+                    StandardDevice::KeyboardStdin => {}
+                }
+                *forwarded_bytes = bytes.len();
+            }
+        }
+    }
+}
+
+/// Flushes an output shell pipe (`> cmd`) or standard stream and removes temporary staging files.
 ///
 /// # Arguments
 ///
 /// * `pipe` - Completed [`PipeAttachment`].
-fn finish_pipe_attachment(pipe: PipeAttachment) {
+fn finish_pipe_attachment(mut pipe: PipeAttachment) {
+    sync_pipe_attachment(&mut pipe);
     match pipe {
-        PipeAttachment::InputTemp { temp_path } => {
+        PipeAttachment::InputTemp { temp_path }
+        | PipeAttachment::StandardStream { temp_path, .. } => {
             let _ = fs::remove_file(temp_path);
         }
-        PipeAttachment::OutputCommand { temp_path, command } => {
-            if let Ok(bytes) = fs::read(&temp_path)
-                && let Ok(mut child) = Command::new("sh")
-                    .args(["-c", &command])
-                    .stdin(Stdio::piped())
-                    .spawn()
-            {
-                if let Some(mut sin) = child.stdin.take() {
-                    let _ = sin.write_all(&bytes);
-                }
-                let _ = child.wait();
-            }
+        PipeAttachment::OutputCommand {
+            temp_path,
+            mut child,
+            ..
+        }
+        | PipeAttachment::BidirectionalCommand {
+            temp_path,
+            mut child,
+            ..
+        } => {
+            drop(child.stdin.take());
+            let _ = child.wait();
             let _ = fs::remove_file(temp_path);
         }
     }
@@ -1961,6 +2600,9 @@ fn execute_read_on_connector(
     out_rel: &mut i64,
 ) -> FileStatusCode {
     let pad = conn.spec.padding_byte;
+    if let Some(pipe_code) = try_read_special_pipe(conn, rec_buf, pad, read_kind, out_len) {
+        return pipe_code;
+    }
     match &mut conn.engine {
         ConnectorEngine::Sequential(seq) => {
             if read_kind != 0 {
@@ -2019,7 +2661,74 @@ fn execute_read_on_connector(
     }
 }
 
-/// Executes sequential or keyed `READ` on an [`IsamRuntimeAdapter`], enforcing `SUPPRESS WHEN` rules.
+/// Reads one line directly from `BidirectionalCommand` or `KeyboardStdin` when attached.
+///
+/// # Arguments
+///
+/// * `conn` - Target connector.
+/// * `rec_buf` - Destination `FD` record buffer.
+/// * `pad` - Trailing pad byte.
+/// * `read_kind` - `0 = Next`.
+/// * `out_len` - Output actual record length.
+fn try_read_special_pipe(
+    conn: &mut ManagedConnector,
+    rec_buf: &mut [u8],
+    pad: u8,
+    read_kind: i32,
+    out_len: &mut i64,
+) -> Option<FileStatusCode> {
+    match &mut conn.pipe {
+        Some(PipeAttachment::BidirectionalCommand { child, reader, .. }) => {
+            if read_kind != 0 {
+                return Some(FileStatusKind::ReadWrongOpenMode47.code());
+            }
+            drop(child.stdin.take());
+            let mut raw = Vec::new();
+            let Ok(n) = reader.read_until(b'\n', &mut raw) else {
+                return Some(FileStatusKind::PermanentError30.code());
+            };
+            if n == 0 {
+                return Some(FileStatusKind::AtEnd10.code());
+            }
+            let payload = strip_line_ending(&raw);
+            copy_record_into_fd(rec_buf, payload, pad);
+            *out_len = i64::try_from(payload.len().min(rec_buf.len())).unwrap_or(0);
+            Some(FileStatusKind::Success00.code())
+        }
+        Some(PipeAttachment::StandardStream {
+            device: StandardDevice::KeyboardStdin,
+            ..
+        }) => {
+            if read_kind != 0 {
+                return Some(FileStatusKind::ReadWrongOpenMode47.code());
+            }
+            let mut raw = Vec::new();
+            let Ok(n) = io::stdin().lock().read_until(b'\n', &mut raw) else {
+                return Some(FileStatusKind::PermanentError30.code());
+            };
+            if n == 0 {
+                return Some(FileStatusKind::AtEnd10.code());
+            }
+            let payload = strip_line_ending(&raw);
+            copy_record_into_fd(rec_buf, payload, pad);
+            *out_len = i64::try_from(payload.len().min(rec_buf.len())).unwrap_or(0);
+            Some(FileStatusKind::Success00.code())
+        }
+        _ => None,
+    }
+}
+
+/// Strips a trailing `\r\n` or `\n` from `raw`.
+///
+/// # Arguments
+///
+/// * `raw` - Raw line bytes.
+fn strip_line_ending(raw: &[u8]) -> &[u8] {
+    let s = raw.strip_suffix(b"\n").unwrap_or(raw);
+    s.strip_suffix(b"\r").unwrap_or(s)
+}
+
+/// Executes sequential or keyed `READ` on an [`IsamRuntimeAdapter`].
 ///
 /// # Arguments
 ///
@@ -2046,45 +2755,33 @@ fn execute_isam_read(
         };
         let full_len = kspec.total_byte_len();
         let raw_key = build_full_isam_key(kspec, rec_buf, explicit_key, full_len);
-        if is_alt_key_suppressed(&isam.alt_specs, key_idx, &raw_key) {
-            return FileStatusKind::RecordNotFound23.code();
-        }
         match isam.file.read_by_key(key_handle, &raw_key) {
             Ok((kind, rec_opt)) => {
-                isam.active_kor = key_idx;
+                if kind.code().is_success() {
+                    isam.active_kor = key_idx;
+                }
                 if let Some(bytes) = &rec_opt {
                     copy_record_into_fd(rec_buf, bytes, pad);
                     *out_len = i64::try_from(bytes.len()).unwrap_or(0);
                 }
-                normalize_suppressed_dup_status(isam, kind, rec_opt.as_deref()).code()
+                kind.code()
             }
             Err(_) => FileStatusKind::PermanentError30.code(),
         }
     } else {
-        loop {
-            let step = if read_kind == 1 {
-                isam.file.read_previous()
-            } else {
-                isam.file.read_next()
-            };
-            match step {
-                Ok((kind, Some(bytes))) => {
-                    if isam.active_kor > 0
-                        && let Ok(kid) = KeyIndexId::alternate(isam.active_kor - 1)
-                        && let Ok(kspec) = isam.schema.key_spec(kid)
-                    {
-                        let extracted = extract_segments_from_record(kspec, &bytes);
-                        if is_alt_key_suppressed(&isam.alt_specs, isam.active_kor, &extracted) {
-                            continue;
-                        }
-                    }
-                    copy_record_into_fd(rec_buf, &bytes, pad);
-                    *out_len = i64::try_from(bytes.len()).unwrap_or(0);
-                    return normalize_suppressed_dup_status(isam, kind, Some(&bytes)).code();
-                }
-                Ok((kind, None)) => return kind.code(),
-                Err(_) => return FileStatusKind::PermanentError30.code(),
+        let step = if read_kind == 1 {
+            isam.file.read_previous()
+        } else {
+            isam.file.read_next()
+        };
+        match step {
+            Ok((kind, Some(bytes))) => {
+                copy_record_into_fd(rec_buf, &bytes, pad);
+                *out_len = i64::try_from(bytes.len()).unwrap_or(0);
+                kind.code()
             }
+            Ok((kind, None)) => kind.code(),
+            Err(_) => FileStatusKind::PermanentError30.code(),
         }
     }
 }
@@ -2115,8 +2812,22 @@ fn execute_write_on_connector(
     out_lc: &mut i64,
     out_eop: &mut bool,
 ) -> FileStatusCode {
+    if let Some(PipeAttachment::BidirectionalCommand { child, .. }) = &mut conn.pipe {
+        let trimmed_end = rec_slice
+            .iter()
+            .rposition(|&b| b != b' ')
+            .map_or(0, |i| i + 1);
+        if let Some(sin) = child.stdin.as_mut() {
+            if let Some(line_bytes) = rec_slice.get(..trimmed_end) {
+                let _ = sin.write_all(line_bytes);
+            }
+            let _ = sin.write_all(b"\n");
+            let _ = sin.flush();
+        }
+        return FileStatusKind::Success00.code();
+    }
     let adv_spec = decode_advancing_spec(adv_kind, adv_count, conn.spec.print_mode);
-    match &mut conn.engine {
+    let status = match &mut conn.engine {
         ConnectorEngine::Sequential(seq) => {
             let res = seq.write_record(rec_slice, adv_spec);
             *out_eop = res.page_overflow == PageOverflowOutcome::EndOfPageReached;
@@ -2146,29 +2857,53 @@ fn execute_write_on_connector(
             }
         }
         ConnectorEngine::Indexed(isam) => execute_isam_write(isam, rec_slice),
+    };
+    if is_status_success(status) {
+        if let Some(pipe) = &mut conn.pipe {
+            sync_pipe_attachment(pipe);
+        }
+        maybe_sync_connector(&mut conn.engine);
+    }
+    status
+}
+
+/// Flushes buffered data to OS storage when `COB_SYNC` is enabled.
+///
+/// # Arguments
+///
+/// * `engine` - Active [`ConnectorEngine`].
+fn maybe_sync_connector(engine: &mut ConnectorEngine) {
+    let sync_raw = RuntimeEnvLookup.get_var("COB_SYNC");
+    let sync_on = env_flag_enabled(&RuntimeEnvLookup, "COB_SYNC")
+        || sync_raw
+            .as_deref()
+            .is_some_and(|v| matches!(v.trim(), "P" | "p" | "S" | "s"));
+    if !sync_on {
+        return;
+    }
+    match engine {
+        ConnectorEngine::Sequential(seq) => {
+            let _ = seq.sync_flush();
+        }
+        ConnectorEngine::LineSequential(ls) => {
+            let _ = ls.sync_flush();
+        }
+        ConnectorEngine::Relative(rel) => {
+            let _ = rel.sync_flush();
+        }
+        ConnectorEngine::Indexed(_) => {}
     }
 }
 
-/// Executes `WRITE` on an [`IsamRuntimeAdapter`], enforcing `Unique` on non-suppressed `SUPPRESS WHEN` keys.
+/// Executes `WRITE` on an [`IsamRuntimeAdapter`].
 ///
 /// # Arguments
 ///
 /// * `isam` - Mutable ISAM adapter.
 /// * `rec_slice` - Record payload.
 fn execute_isam_write(isam: &mut IsamRuntimeAdapter, rec_slice: &[u8]) -> FileStatusCode {
-    if isam.open_mode.is_some()
-        && let Some(dup_code) = check_unsuppressed_unique_violation(isam, rec_slice, None)
-    {
-        return dup_code;
-    }
     match isam.file.write(rec_slice) {
-        Ok(kind) => {
-            let norm = normalize_suppressed_dup_status(isam, kind, Some(rec_slice)).code();
-            if is_status_success(norm) {
-                record_unsuppressed_unique_keys(isam, rec_slice);
-            }
-            norm
-        }
+        Ok(kind) => kind.code(),
         Err(_) => FileStatusKind::PermanentError30.code(),
     }
 }
@@ -2185,36 +2920,23 @@ fn execute_rewrite_on_connector(
     rec_slice: &[u8],
     rel_key_in: i64,
 ) -> FileStatusCode {
-    match &mut conn.engine {
+    let status = match &mut conn.engine {
         ConnectorEngine::Sequential(seq) => seq.rewrite_record(rec_slice),
-        ConnectorEngine::LineSequential(ls) => ls.rewrite_unsupported(),
+        ConnectorEngine::LineSequential(ls) => ls.rewrite_record(rec_slice),
         ConnectorEngine::Relative(rel) => {
             let rk = (conn.spec.access_mode != HirFileAccessMode::Sequential)
                 .then(|| u64::try_from(rel_key_in).unwrap_or(0));
             rel.rewrite_record(rk, rec_slice)
         }
-        ConnectorEngine::Indexed(isam) => {
-            let self_pk = extract_segments_from_record(isam.schema.primary_key(), rec_slice);
-            if isam.open_mode == Some(OpenMode::Io)
-                && let Some(dup_code) =
-                    check_unsuppressed_unique_violation(isam, rec_slice, Some(&self_pk))
-            {
-                return dup_code;
-            }
-            match isam.file.rewrite(rec_slice) {
-                Ok(kind) => {
-                    let norm = normalize_suppressed_dup_status(isam, kind, Some(rec_slice)).code();
-                    if is_status_success(norm) {
-                        isam.unsuppressed_unique_alt_map
-                            .retain(|_, pk| pk != &self_pk);
-                        record_unsuppressed_unique_keys(isam, rec_slice);
-                    }
-                    norm
-                }
-                Err(_) => FileStatusKind::PermanentError30.code(),
-            }
-        }
+        ConnectorEngine::Indexed(isam) => match isam.file.rewrite(rec_slice) {
+            Ok(kind) => kind.code(),
+            Err(_) => FileStatusKind::PermanentError30.code(),
+        },
+    };
+    if is_status_success(status) {
+        maybe_sync_connector(&mut conn.engine);
     }
+    status
 }
 
 /// Executes `DELETE` against `conn`.
@@ -2229,7 +2951,7 @@ fn execute_delete_on_connector(
     rec_slice: &[u8],
     rel_key_in: i64,
 ) -> FileStatusCode {
-    match &mut conn.engine {
+    let status = match &mut conn.engine {
         ConnectorEngine::Sequential(_) | ConnectorEngine::LineSequential(_) => {
             FileStatusKind::RewriteDeleteWrongOpenMode49.code()
         }
@@ -2247,62 +2969,85 @@ fn execute_delete_on_connector(
                 isam.file.delete_by_primary_key(&pk_bytes)
             };
             match res {
-                Ok(kind) => {
-                    let code = kind.code();
-                    if is_status_success(code) {
-                        isam.unsuppressed_unique_alt_map
-                            .retain(|_, pk| pk != &pk_bytes);
-                    }
-                    code
-                }
+                Ok(kind) => kind.code(),
                 Err(_) => FileStatusKind::PermanentError30.code(),
             }
         }
+    };
+    if is_status_success(status) {
+        maybe_sync_connector(&mut conn.engine);
     }
+    status
 }
 
-/// Executes physical `DELETE FILE` on `conn`.
+/// Executes physical `DELETE FILE` on `conn`, returning both raw 2-byte status (`'05'` or `[b'9', 13]`) and logical [`FileStatusCode`].
 ///
 /// # Arguments
 ///
 /// * `conn` - Target connector.
-/// * `dyn_bytes` - Optional dynamic `ASSIGN` bytes.
+/// * `dyn_opt` - Optional dynamic `ASSIGN` bytes.
 /// * `locks` - Intra-process [`FileLockRegistry`].
 fn execute_delete_physical(
     conn: &mut ManagedConnector,
-    dyn_bytes: &[u8],
+    dyn_opt: Option<&[u8]>,
     locks: &FileLockRegistry,
-) -> FileStatusCode {
+) -> ([u8; 2], FileStatusCode) {
     if conn.active_mode.is_some() {
-        return FileStatusKind::AlreadyOpen41.code();
+        let code = FileStatusKind::AlreadyOpen41.code();
+        return (*code.as_bytes(), code);
     }
     if conn.closed_with_lock {
-        return FileStatusKind::ClosedWithLock38.code();
+        let code = FileStatusKind::ClosedWithLock38.code();
+        return (*code.as_bytes(), code);
     }
-    let Ok((path, _)) = resolve_connector_open_path(conn, dyn_bytes, OpenMode::Output) else {
-        return FileStatusKind::PermanentError30.code();
+    let (path, pipe_opt) = match resolve_connector_open_path(conn, dyn_opt, OpenMode::Output) {
+        Ok(pair) => pair,
+        Err(code) => return (*code.as_bytes(), code),
     };
+    if let Some(pipe) = pipe_opt {
+        finish_pipe_attachment(pipe);
+        let code = FileStatusKind::OpenPermissionDenied37.code();
+        return (*code.as_bytes(), code);
+    }
     if let coblang_fileio::LockOutcome::Denied(kind) =
         locks.register_open(&path, conn.lock_id, LockMode::Exclusive)
     {
-        return kind.code();
+        let code = kind.code();
+        return (*code.as_bytes(), code);
     }
     locks.unregister_close(&path, conn.lock_id);
 
+    let missing_policy = if conn.ext.dialect == FileDialectProfile::MicroFocus {
+        DeleteFileMissingPolicy::MfExtended9_013
+    } else {
+        DeleteFileMissingPolicy::Status05
+    };
     if !path.exists() {
-        return if conn.spec.optionality == HirFileOptionality::Optional {
-            FileStatusKind::SuccessOptionalFile05.code()
-        } else {
-            FileStatusKind::FileNotFound35.code()
+        return match missing_policy {
+            DeleteFileMissingPolicy::Status05 => {
+                let code = FileStatusKind::SuccessOptionalFile05.code();
+                (*code.as_bytes(), code)
+            }
+            DeleteFileMissingPolicy::MfExtended9_013 => (
+                missing_policy.missing_status_bytes(),
+                FileStatusKind::FileNotFound35.code(),
+            ),
         };
     }
     let Ok(lf) = acquire_os_flock(&path, true) else {
-        return FileStatusKind::FileSharingConflict61.code();
+        let code = FileStatusKind::FileSharingConflict61.code();
+        return (*code.as_bytes(), code);
     };
     release_os_flock(lf);
     match fs::remove_file(&path) {
-        Ok(()) => FileStatusKind::Success00.code(),
-        Err(_) => FileStatusKind::OpenPermissionDenied37.code(),
+        Ok(()) => {
+            let code = FileStatusKind::Success00.code();
+            (*code.as_bytes(), code)
+        }
+        Err(_) => {
+            let code = FileStatusKind::OpenPermissionDenied37.code();
+            (*code.as_bytes(), code)
+        }
     }
 }
 
@@ -2373,7 +3118,14 @@ fn execute_isam_start(
     req_key_len: usize,
 ) -> FileStatusCode {
     if start_kind == 5 || start_kind == 6 {
-        let extreme_byte = find_collation_extreme_byte(isam.schema.collating(), start_kind == 6);
+        let use_col = isam.schema.primary_key().applies_collation();
+        let extreme_byte = if use_col {
+            find_collation_extreme_byte(isam.schema.collating(), start_kind == 6)
+        } else if start_kind == 6 {
+            u8::MAX
+        } else {
+            0
+        };
         let rel = if start_kind == 5 {
             IsamStartRelation::GreaterOrEqual
         } else {
@@ -2405,14 +3157,7 @@ fn execute_isam_start(
     };
     let full_raw = build_full_isam_key(kspec, rec_slice, explicit_key, full_len);
     let prefix = full_raw.get(..eff_len).unwrap_or(&full_raw);
-
     let rel = decode_isam_start_relation(start_kind);
-    if rel == IsamStartRelation::Equal
-        && eff_len == full_len
-        && is_alt_key_suppressed(&isam.alt_specs, key_idx, prefix)
-    {
-        return FileStatusKind::RecordNotFound23.code();
-    }
 
     match isam.file.start(kid, rel, prefix) {
         Ok(st_kind) => {
@@ -2492,169 +3237,6 @@ fn extract_segments_from_record(kspec: &KeySpec, record: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Checks whether `raw_key` matches a `SUPPRESS WHEN` rule on alternate key `key_idx` (`1..`).
-///
-/// # Arguments
-///
-/// * `alt_specs` - Alternate key specs.
-/// * `key_idx` - 1-based alternate key index (`0` = primary -> never suppressed).
-/// * `raw_key` - Extracted raw key bytes.
-fn is_alt_key_suppressed(alt_specs: &[WireAltKey], key_idx: u16, raw_key: &[u8]) -> bool {
-    if key_idx == 0 {
-        return false;
-    }
-    let Some(ak) = alt_specs.get(usize::from(key_idx - 1)) else {
-        return false;
-    };
-    match &ak.suppression {
-        None => false,
-        Some(HirAltKeySuppression::WhenAllByte(b)) => raw_key.iter().all(|x| *x == *b),
-        Some(HirAltKeySuppression::WhenExactBytes(bs)) => raw_key == bs.as_slice(),
-    }
-}
-
-/// Seeds `isam.unsuppressed_unique_alt_map` on `OPEN OUTPUT` / `OPEN I-O` / `OPEN EXTEND`.
-///
-/// # Arguments
-///
-/// * `isam` - Mutable ISAM adapter.
-/// * `path` - Target file path.
-/// * `mode` - Requested [`OpenMode`].
-fn seed_unsuppressed_unique_map(isam: &mut IsamRuntimeAdapter, path: &Path, mode: OpenMode) {
-    isam.unsuppressed_unique_alt_map.clear();
-    if mode == OpenMode::Output || !path.exists() {
-        return;
-    }
-    let mut probe = IsamFile::new_disk(
-        path,
-        isam.schema.clone(),
-        IsamAccessMode::Sequential,
-        IsamFileOptionality::Optional,
-    );
-    if let Ok(kind) = probe.open(IsamOpenMode::Input)
-        && is_status_success(kind.code())
-    {
-        while let Ok((rk, Some(rec))) = probe.read_next() {
-            if !is_status_success(rk.code()) {
-                break;
-            }
-            record_unsuppressed_unique_keys(isam, &rec);
-        }
-        let _ = probe.close(IsamCloseDisposition::Normal);
-    }
-}
-
-/// Inserts all non-suppressed `Unique` alternate keys of `rec` into `isam.unsuppressed_unique_alt_map`.
-///
-/// # Arguments
-///
-/// * `isam` - Mutable ISAM adapter.
-/// * `rec` - Committed record bytes.
-fn record_unsuppressed_unique_keys(isam: &mut IsamRuntimeAdapter, rec: &[u8]) {
-    let pk = extract_segments_from_record(isam.schema.primary_key(), rec);
-    let coll = isam.schema.collating();
-    for (i, ak) in isam.alt_specs.iter().enumerate() {
-        if ak.suppression.is_none() || ak.duplicates != HirDuplicateKeyPolicy::Unique {
-            continue;
-        }
-        let Ok(kid) = KeyIndexId::alternate(u16::try_from(i).unwrap_or(0)) else {
-            continue;
-        };
-        let Ok(kspec) = isam.schema.key_spec(kid) else {
-            continue;
-        };
-        let raw_alt = extract_segments_from_record(kspec, rec);
-        let key_idx = u16::try_from(i.saturating_add(1)).unwrap_or(1);
-        if is_alt_key_suppressed(&isam.alt_specs, key_idx, &raw_alt) {
-            continue;
-        }
-        let ranked = coll.encode_key(&raw_alt);
-        isam.unsuppressed_unique_alt_map
-            .insert((key_idx, ranked), pk.clone());
-    }
-}
-
-/// Checks before `WRITE`/`REWRITE` whether any `Unique` alternate key that had `AllowedFifo`
-/// enabled for `SUPPRESS WHEN` has an unsuppressed duplicate in `isam.unsuppressed_unique_alt_map`.
-///
-/// # Arguments
-///
-/// * `isam` - ISAM adapter.
-/// * `rec` - Candidate record to write/rewrite.
-/// * `self_pk` - Primary key of the record being rewritten (`None` for `WRITE`).
-fn check_unsuppressed_unique_violation(
-    isam: &IsamRuntimeAdapter,
-    rec: &[u8],
-    self_pk: Option<&[u8]>,
-) -> Option<FileStatusCode> {
-    let coll = isam.schema.collating();
-    for (i, ak) in isam.alt_specs.iter().enumerate() {
-        if ak.suppression.is_none() || ak.duplicates != HirDuplicateKeyPolicy::Unique {
-            continue;
-        }
-        let Ok(kid) = KeyIndexId::alternate(u16::try_from(i).unwrap_or(0)) else {
-            continue;
-        };
-        let Ok(kspec) = isam.schema.key_spec(kid) else {
-            continue;
-        };
-        let raw_alt = extract_segments_from_record(kspec, rec);
-        let key_idx = u16::try_from(i.saturating_add(1)).unwrap_or(1);
-        if is_alt_key_suppressed(&isam.alt_specs, key_idx, &raw_alt) {
-            continue;
-        }
-        let ranked = coll.encode_key(&raw_alt);
-        if let Some(existing_pk) = isam.unsuppressed_unique_alt_map.get(&(key_idx, ranked)) {
-            if Some(existing_pk.as_slice()) == self_pk {
-                continue;
-            }
-            return Some(FileStatusKind::DuplicateKey22.code());
-        }
-    }
-    None
-}
-
-/// Downgrades `"02"` (`SuccessDuplicateKey02`) to `"00"` when all `SUPPRESS WHEN` keys on `rec` are suppressed.
-///
-/// # Arguments
-///
-/// * `isam` - ISAM adapter.
-/// * `kind` - Raw [`FileStatusKind`] returned by `IsamFile`.
-/// * `rec_opt` - Optional record payload.
-fn normalize_suppressed_dup_status(
-    isam: &IsamRuntimeAdapter,
-    kind: FileStatusKind,
-    rec_opt: Option<&[u8]>,
-) -> FileStatusKind {
-    if kind != FileStatusKind::SuccessDuplicateKey02 {
-        return kind;
-    }
-    let Some(rec) = rec_opt else {
-        return kind;
-    };
-    let has_any_suppression = isam.alt_specs.iter().any(|a| a.suppression.is_some());
-    if !has_any_suppression {
-        return kind;
-    }
-    for (i, ak) in isam.alt_specs.iter().enumerate() {
-        if ak.duplicates != HirDuplicateKeyPolicy::WithDuplicates {
-            continue;
-        }
-        let Ok(key_handle) = KeyIndexId::alternate(u16::try_from(i).unwrap_or(0)) else {
-            continue;
-        };
-        let Ok(kspec) = isam.schema.key_spec(key_handle) else {
-            continue;
-        };
-        let raw_alt = extract_segments_from_record(kspec, rec);
-        let key_idx = u16::try_from(i.saturating_add(1)).unwrap_or(1);
-        if !is_alt_key_suppressed(&isam.alt_specs, key_idx, &raw_alt) {
-            return FileStatusKind::SuccessDuplicateKey02;
-        }
-    }
-    FileStatusKind::Success00
-}
-
 /// Copies `src` into `dst`, padding any remaining trailing bytes of `dst` with `pad_byte`.
 ///
 /// # Arguments
@@ -2694,12 +3276,43 @@ unsafe fn store_status_if_present(status_ptr: *mut u8, code: FileStatusCode) {
     }
 }
 
+/// Captures a [`FatalFileError`] from `conn_key` into `st.last_fatal`.
+///
+/// # Arguments
+///
+/// * `st` - Thread file state.
+/// * `conn_key` - Connector registry key.
+/// * `code` - Fatal [`FileStatusCode`].
+fn record_fatal_error(st: &mut FileIoThreadState, conn_key: &str, code: FileStatusCode) {
+    let verb_name = with_global_runtime(|rt| {
+        let raw = rt.exceptions().exception_statement_31();
+        String::from(String::from_utf8_lossy(&raw).trim())
+    });
+    let (file_name, assign_label, extra_line) = if let Some(conn) = st.connectors.get_mut(conn_key)
+    {
+        (
+            conn.spec.file_name.clone(),
+            conn.last_assign_display.clone(),
+            conn.pending_diag_note.take(),
+        )
+    } else {
+        (String::from(conn_key), String::from("''"), None)
+    };
+    st.last_fatal = Some(FatalFileError {
+        file_name,
+        code,
+        assign_label,
+        verb_name,
+        extra_line,
+    });
+}
+
 /// Computes the final `POST_IO_*` return code for MLIR structured control-flow dispatch.
 ///
 /// # Arguments
 ///
 /// * `st` - Thread file state (records `last_fatal` on `POST_IO_FATAL_ABORT`).
-/// * `file_name` - Diagnostic connector name.
+/// * `conn_key` - Connector registry key.
 /// * `code` - Completed [`FileStatusCode`].
 /// * `effective_mode` - Active or attempted [`OpenMode`].
 /// * `verb_flavor` - `0=plain`, `1=AT END`, `2=INVALID KEY`, `3=WRITE EOP`, `4=DELETE FILE ON EXCEPTION`.
@@ -2713,7 +3326,7 @@ unsafe fn store_status_if_present(status_ptr: *mut u8, code: FileStatusCode) {
 )]
 fn finalize_post_io(
     st: &mut FileIoThreadState,
-    file_name: &str,
+    conn_key: &str,
     code: FileStatusCode,
     effective_mode: Option<OpenMode>,
     verb_flavor: i32,
@@ -2724,12 +3337,16 @@ fn finalize_post_io(
 ) -> i32 {
     let has_on = (inline_flags & INLINE_FLAG_HAS_ON) != 0;
     let has_not_on = (inline_flags & INLINE_FLAG_HAS_NOT_ON) != 0;
-    if *code.as_bytes() != *b"00" {
-        crate::m13_abi::note_io_exception(*code.as_bytes(), file_name);
+    let file_name = st
+        .connectors
+        .get(conn_key)
+        .map_or_else(|| String::from(conn_key), |c| c.spec.file_name.clone());
+    if *code.as_bytes() != *b"00" && !has_status_item {
+        crate::m13_abi::note_io_exception(*code.as_bytes(), &file_name);
     }
 
     if verb_flavor == 4 {
-        return if is_status_success(code) {
+        return if code == FileStatusKind::Success00.code() {
             if has_not_on {
                 POST_IO_FIRE_NOT_INVALID_KEY
             } else {
@@ -2737,12 +3354,14 @@ fn finalize_post_io(
             }
         } else if has_on {
             POST_IO_FIRE_INVALID_KEY
+        } else if is_status_success(code) {
+            POST_IO_CONTINUE
         } else if let Some(decl_rc) = select_matching_declarative_rc(decl_mask, effective_mode) {
             decl_rc
         } else if has_status_item {
             POST_IO_CONTINUE
         } else {
-            st.last_fatal = Some((String::from(file_name), code));
+            record_fatal_error(st, conn_key, code);
             POST_IO_FATAL_ABORT
         };
     }
@@ -2772,7 +3391,7 @@ fn finalize_post_io(
         },
     };
 
-    match resolve_post_io_action(file_name, kind, handlers) {
+    match resolve_post_io_action(&file_name, kind, handlers) {
         Ok(PostIoDispatch::NormalCompletion) => match verb_flavor {
             1 if has_not_on => POST_IO_FIRE_NOT_AT_END,
             2 if has_not_on => POST_IO_FIRE_NOT_INVALID_KEY,
@@ -2785,7 +3404,7 @@ fn finalize_post_io(
         Ok(PostIoDispatch::InvokeDeclarative) => matched_decl.unwrap_or(POST_IO_CONTINUE),
         Ok(PostIoDispatch::AbsorbViaFileStatus) => POST_IO_CONTINUE,
         Err(_) => {
-            st.last_fatal = Some((String::from(file_name), code));
+            record_fatal_error(st, conn_key, code);
             POST_IO_FATAL_ABORT
         }
     }

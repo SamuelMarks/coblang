@@ -25,6 +25,52 @@ pub enum RoundingMode {
     AwayFromZero,
 }
 
+/// Dialect intermediate precision discipline for multi-operator `COMPUTE` and division (`-farithmetic-osvs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ArithmeticDialectMode {
+    /// Standard ISO / `GnuCOBOL` full 38-fractional-digit intermediate division precision.
+    #[default]
+    Default,
+    /// IBM `OS/VS` `dmax` intermediate precision (`max(max_operand_scale, target_scale + is_rounded)`).
+    Osvs,
+}
+
+impl ArithmeticDialectMode {
+    /// Computes the intermediate fractional scale (`0..=38`) used for division inside an expression.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_operand_scale` - Largest scale among operands participating in the expression.
+    /// * `target_scale` - Scale of the widest receiving target item.
+    /// * `is_rounded` - `true` when any receiving target specifies `ROUNDED`.
+    #[must_use]
+    pub const fn division_intermediate_scale(
+        self,
+        max_operand_scale: i16,
+        target_scale: i16,
+        is_rounded: bool,
+    ) -> i16 {
+        match self {
+            Self::Default => 38,
+            Self::Osvs => {
+                let tgt = target_scale.saturating_add(if is_rounded { 1 } else { 0 });
+                let dmax = if max_operand_scale > tgt {
+                    max_operand_scale
+                } else {
+                    tgt
+                };
+                if dmax < 0 {
+                    0
+                } else if dmax > 38 {
+                    38
+                } else {
+                    dmax
+                }
+            }
+        }
+    }
+}
+
 /// Arithmetic or target-fit status used to drive `ON SIZE ERROR` / `NOT ON SIZE ERROR` and `EC-SIZE-*`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SizeErrorStatus {

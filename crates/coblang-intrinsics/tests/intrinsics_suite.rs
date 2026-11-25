@@ -1672,3 +1672,299 @@ fn iso8601_and_numval_branch_coverage() -> Result<()> {
     );
     Ok(())
 }
+
+/// Verifies ISO 2023 / `gcobol` datetime extensions (`MAXX`/`MINN`, `SECONDS-PAST-MIDNIGHT`, `COMBINED-DATETIME`, `FORMATTED-TIME`).
+#[test]
+fn iso2023_gcobol_datetime_extensions() -> Result<()> {
+    use coblang_intrinsics::datetime::{
+        dt_combined_datetime_gcobol, dt_formatted_datetime_iso2023, dt_formatted_time_iso2023,
+        dt_seconds_past_midnight_env,
+    };
+
+    assert_eq!(IntrinsicId::from_cobol_name("maxx")?, IntrinsicId::Max);
+    assert_eq!(IntrinsicId::from_cobol_name("minn")?, IntrinsicId::Min);
+
+    let clk = ClockSnapshot::from_unix_utc(0, 0);
+    let spm = dt_seconds_past_midnight_env(clk, Some("1945/06/01 12:34:56\0   "))?;
+    assert!(spm.cmp_numeric(&FixedDecimal::from_i64(45_296)).is_eq());
+    assert!(dt_seconds_past_midnight_env(clk, Some("bad")).is_err());
+
+    let l_std = dt_combined_datetime_gcobol(1, &FixedDecimal::from_i64(12))?;
+    assert!(
+        l_std
+            .cmp_numeric(&FixedDecimal::parse_str("1.00012")?)
+            .is_eq()
+    );
+    let l_gcob = dt_combined_datetime_gcobol(19_450_601, &FixedDecimal::from_i64(123_456))?;
+    assert!(
+        l_gcob
+            .cmp_numeric(&FixedDecimal::parse_str("19450601.123456")?)
+            .is_eq()
+    );
+    assert!(dt_combined_datetime_gcobol(19_450_601, &FixedDecimal::from_i64(-1)).is_err());
+    assert!(dt_combined_datetime_gcobol(19_450_601, &FixedDecimal::from_i64(240_000)).is_err());
+    assert!(dt_combined_datetime_gcobol(19_450_601, &FixedDecimal::from_i64(126_000)).is_err());
+    assert!(dt_combined_datetime_gcobol(19_450_601, &FixedDecimal::from_i64(120_060)).is_err());
+    assert!(dt_combined_datetime_gcobol(19_450_601, &FixedDecimal::parse_str("1.5")?).is_err());
+    assert!(dt_combined_datetime_gcobol(19_000_229, &FixedDecimal::ZERO).is_err());
+
+    let secs_frac = FixedDecimal::parse_str("45296.987654321")?;
+    assert_eq!(
+        dt_formatted_time_iso2023("hhmmss.ssssZ", &secs_frac, Some(-300), None)?,
+        "173456.0000Z"
+    );
+    assert_eq!(
+        dt_formatted_time_iso2023("hhmmss.ssssZ", &secs_frac, Some(0), None)?,
+        "123456.9876Z"
+    );
+    assert_eq!(
+        dt_formatted_time_iso2023("hhmmss.ssss", &secs_frac, None, None)?,
+        "123456.9876"
+    );
+    assert!(dt_formatted_time_iso2023("YYYYMMDD", &secs_frac, None, None).is_err());
+    assert!(dt_formatted_time_iso2023("invalid", &secs_frac, None, None).is_err());
+    assert!(
+        dt_formatted_time_iso2023("hhmmss", &FixedDecimal::from_i64(99_999), None, None).is_err()
+    );
+    assert!(dt_formatted_time_iso2023("hhmmss+hhmm", &secs_frac, None, None).is_err());
+
+    assert_eq!(
+        dt_formatted_datetime_iso2023("YYYYMMDDThhmmss.ssssZ", 1, &secs_frac, Some(-300), None)?,
+        "16010101T173456.0000Z"
+    );
+    assert_eq!(
+        dt_formatted_datetime_iso2023("YYYYMMDDThhmmss.ssssZ", 1, &secs_frac, Some(0), None)?,
+        "16010101T123456.9876Z"
+    );
+    assert_eq!(
+        dt_formatted_datetime_iso2023("YYYYMMDDThhmmss.ssss", 1, &secs_frac, None, None)?,
+        "16010101T123456.9876"
+    );
+    assert!(dt_formatted_datetime_iso2023("YYYYMMDD", 1, &secs_frac, None, None).is_err());
+    assert!(dt_formatted_datetime_iso2023("bad-fmt", 1, &secs_frac, None, None).is_err());
+    assert!(dt_formatted_datetime_iso2023("YYYYMMDDThhmmss", 0, &secs_frac, None, None).is_err());
+    assert!(
+        dt_formatted_datetime_iso2023(
+            "YYYYMMDDThhmmss",
+            1,
+            &FixedDecimal::from_i64(99_999),
+            None,
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        dt_formatted_datetime_iso2023("YYYYMMDDThhmmss+hhmm", 1, &secs_frac, None, None).is_err()
+    );
+    Ok(())
+}
+
+/// Verifies ISO 2023 `MODULE-NAME` selector modes and `EXCEPTION-STATEMENT` / `EXCEPTION-STATUS` trimming.
+#[test]
+fn iso2023_gcobol_meta_reflection_extensions() {
+    use coblang_intrinsics::meta_unicode::{
+        ModuleNameSelector, meta_exception_statement_trimmed, meta_exception_status_trimmed,
+        meta_module_name_selected,
+    };
+
+    assert_eq!(
+        meta_module_name_selected(ModuleNameSelector::Current, &[]),
+        " "
+    );
+    let stack1 = [("level-1", "level-1")];
+    assert_eq!(
+        meta_module_name_selected(ModuleNameSelector::Activating, &stack1),
+        " "
+    );
+    let stack_empty_caller = [("", "level-1"), ("level-2", "level-2")];
+    assert_eq!(
+        meta_module_name_selected(ModuleNameSelector::Activating, &stack_empty_caller),
+        " "
+    );
+    let stack3 = [
+        ("level-1", "level-1"),
+        ("level-3", "level-3"),
+        ("level-3a", "level-3"),
+    ];
+    assert_eq!(
+        meta_module_name_selected(ModuleNameSelector::Current, &stack3),
+        "level-3"
+    );
+    assert_eq!(
+        meta_module_name_selected(ModuleNameSelector::Nested, &stack3),
+        "level-3a"
+    );
+    assert_eq!(
+        meta_module_name_selected(ModuleNameSelector::Activating, &stack3),
+        "level-3"
+    );
+    assert_eq!(
+        meta_module_name_selected(ModuleNameSelector::TopLevel, &stack3),
+        "level-1"
+    );
+    assert_eq!(
+        meta_module_name_selected(ModuleNameSelector::Stack, &stack3),
+        "level-3a;level-3;level-1; "
+    );
+
+    let cleared = ExceptionReflectionState::default();
+    assert_eq!(meta_exception_statement_trimmed(&cleared), " ");
+    assert_eq!(meta_exception_status_trimmed(&cleared), " ");
+    let blank_refl = ExceptionReflectionState {
+        statement_verb: Some(String::from("   ")),
+        status_name: Some(String::from("   ")),
+        ..cleared
+    };
+    assert_eq!(meta_exception_statement_trimmed(&blank_refl), " ");
+    assert_eq!(meta_exception_status_trimmed(&blank_refl), " ");
+    let set_refl = ExceptionReflectionState {
+        statement_verb: Some(String::from(" open ")),
+        status_name: Some(String::from(" ec-i-o-permanent-error ")),
+        ..ExceptionReflectionState::default()
+    };
+    assert_eq!(meta_exception_statement_trimmed(&set_refl), "OPEN");
+    assert_eq!(
+        meta_exception_status_trimmed(&set_refl),
+        "EC-I-O-PERMANENT-ERROR"
+    );
+}
+
+/// Verifies ISO 2023 / `gcobol` `SUBSTITUTE` occurrence modifiers and `TRIM` set/sequential stripping.
+#[test]
+fn iso2023_gcobol_substitute_and_trim_extensions() -> Result<()> {
+    use coblang_intrinsics::strings::{
+        SubstituteOccurrence, SubstituteRule, str_substitute_with_rules, str_trim_seq, str_trim_set,
+    };
+
+    assert_eq!(str_trim_set(b"  hi  ", TrimDirection::Both, b""), b"hi");
+    assert_eq!(
+        str_trim_set(b"a0\"cxyzca0 ", TrimDirection::Both, b" \"0ca"),
+        b"xyz"
+    );
+    assert_eq!(
+        str_trim_set(b"a0xyz0a", TrimDirection::Leading, b"0a"),
+        b"xyz0a"
+    );
+    assert_eq!(
+        str_trim_set(b"a0xyz0a", TrimDirection::Trailing, b"0a"),
+        b"a0xyz"
+    );
+    assert_eq!(str_trim_seq(b"  hi  ", TrimDirection::Both, b""), b"hi");
+    assert_eq!(
+        str_trim_seq(
+            b"  \"\"\"000Bobaaabbbccc    ",
+            TrimDirection::Both,
+            b" \"0cba",
+        ),
+        b"Bob"
+    );
+
+    assert!(str_substitute_with_rules(b"abc", &[]).is_err());
+    assert!(
+        str_substitute_with_rules(
+            b"abc",
+            &[SubstituteRule {
+                search: b"",
+                replacement: b"x",
+                case_mode: CaseSensitivity::Sensitive,
+                occurrence: SubstituteOccurrence::All,
+            }]
+        )
+        .is_err()
+    );
+    let rules = [
+        SubstituteRule {
+            search: b"abc",
+            replacement: b"Z",
+            case_mode: CaseSensitivity::Insensitive,
+            occurrence: SubstituteOccurrence::First,
+        },
+        SubstituteRule {
+            search: b"xy",
+            replacement: b"Q",
+            case_mode: CaseSensitivity::Sensitive,
+            occurrence: SubstituteOccurrence::Last,
+        },
+        SubstituteRule {
+            search: b"toolongpattern",
+            replacement: b"!",
+            case_mode: CaseSensitivity::Sensitive,
+            occurrence: SubstituteOccurrence::Last,
+        },
+        SubstituteRule {
+            search: b"-",
+            replacement: b"_",
+            case_mode: CaseSensitivity::Sensitive,
+            occurrence: SubstituteOccurrence::All,
+        },
+    ];
+    assert_eq!(
+        str_substitute_with_rules(b"Abc-abc-xy-xy", &rules)?,
+        b"Z_abc_xy_Q"
+    );
+    Ok(())
+}
+
+/// Verifies `f128` nearest-even formatting and `NUMVAL-F` edge cases.
+#[test]
+fn iso2023_gcobol_f128_formatting_coverage() -> Result<()> {
+    use coblang_intrinsics::math::math_format_decimal_f128;
+
+    assert!(
+        str_numval_f(b"123.456E2", DecimalPointKind::Period)?
+            .cmp_numeric(&FixedDecimal::parse_str("12345.6")?)
+            .is_eq()
+    );
+    assert!(str_numval_f(b"1.0EX", DecimalPointKind::Period).is_err());
+
+    assert_eq!(math_format_decimal_f128(&FixedDecimal::ZERO), "0");
+    assert_eq!(
+        math_format_decimal_f128(&FixedDecimal::from_i64(123)),
+        "123"
+    );
+    assert_eq!(
+        math_format_decimal_f128(&FixedDecimal::parse_str("123.4")?),
+        "123.4000000000000000000000000000000049"
+    );
+    assert_eq!(
+        math_format_decimal_f128(&FixedDecimal::parse_str("-123.5")?),
+        "-123.5"
+    );
+    assert_eq!(
+        math_format_decimal_f128(&FixedDecimal::parse_str("0.5")?),
+        "0.5"
+    );
+    assert!(
+        math_format_decimal_f128(&FixedDecimal::parse_str("0.0001234")?).starts_with("0.0001234")
+    );
+    assert!(math_format_decimal_f128(&FixedDecimal::parse_str("0.3")?).starts_with("0.299999"));
+    assert!(math_format_decimal_f128(&FixedDecimal::parse_str("1.6")?).starts_with("1.600000"));
+    assert!(math_format_decimal_f128(&FixedDecimal::parse_str("1.1")?).starts_with("1.100000"));
+    assert!(
+        math_format_decimal_f128(&FixedDecimal::parse_str("281474976710656.1")?)
+            .starts_with("281474976710656.1")
+    );
+    let tie_even = FixedDecimal::parse_str("5192296858534827628530496329220096.5")?;
+    let tie_odd = FixedDecimal::parse_str("5192296858534827628530496329220097.5")?;
+    assert_eq!(
+        math_format_decimal_f128(&tie_even),
+        "5192296858534827628530496329220096"
+    );
+    assert_eq!(
+        math_format_decimal_f128(&tie_odd),
+        "5192296858534827628530496329220098"
+    );
+    let huge_f = FixedDecimal::parse_str("60000000000000000000000000000000000.5")?;
+    assert_ne!(math_format_decimal_f128(&huge_f), "");
+    let l2_val = FixedDecimal::try_new(
+        SignedInt256::from_parts(Uint256::from_limbs([1, 0, 5, 0]), DecimalSign::Positive),
+        1,
+    )?;
+    assert_ne!(math_format_decimal_f128(&l2_val), "");
+    let l3_val = FixedDecimal::try_new(
+        SignedInt256::from_parts(Uint256::from_limbs([1, 0, 0, 1]), DecimalSign::Positive),
+        1,
+    )?;
+    assert_ne!(math_format_decimal_f128(&l3_val), "");
+    Ok(())
+}

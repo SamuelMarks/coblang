@@ -92,7 +92,7 @@ pub struct TestExecutionRecord {
 
 /// Internal outcome of running all pipeline steps prior to `XFAIL` classification.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum RawStepDisposition {
+pub enum RawStepDisposition {
     /// All compile and runtime steps satisfied their assertions.
     Passed,
     /// Driver returned deterministic `EXIT_UNIMPLEMENTED` (`78`).
@@ -212,12 +212,21 @@ pub fn execute_single_test(
     }
     std::fs::create_dir_all(&sandbox)?;
 
-    let disposition = run_torture_iterations(manifest, config, &sandbox)?;
-    let (outcome, detail) = classify_disposition(
-        disposition,
-        manifest.xfail_reason.as_deref(),
-        &config.backend,
-    );
+    let (outcome, detail) =
+        match crate::shell_driver::try_execute_shell_driver(manifest, config, &sandbox, None)? {
+            crate::shell_driver::ShellDriverOutcome::Skipped(reason) => (TestOutcome::Skip, reason),
+            crate::shell_driver::ShellDriverOutcome::Completed(disp) => {
+                classify_disposition(disp, manifest.xfail_reason.as_deref(), &config.backend)
+            }
+            crate::shell_driver::ShellDriverOutcome::NotApplicable => {
+                let disposition = run_torture_iterations(manifest, config, &sandbox)?;
+                classify_disposition(
+                    disposition,
+                    manifest.xfail_reason.as_deref(),
+                    &config.backend,
+                )
+            }
+        };
 
     if !(outcome == TestOutcome::Fail
         && config.sandbox_retention == SandboxRetention::PreserveOnFailure)

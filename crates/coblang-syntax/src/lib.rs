@@ -68,11 +68,53 @@ pub fn parse_preprocessed_unit_with_limits(
         ByteLength::ZERO,
         ExpansionId::ROOT,
     );
+    check_continuation_line_overrun(&unit.root_lines, sink);
     let tokens = lex_tokens(&unit.tokens, eof_span, dialect, interner, sink)?;
-    let mut group = parse_tokens_with_limits(&tokens, eof_span, dialect, limits, interner, sink)?;
+    let root_line_map: Vec<(u32, u32)> = unit
+        .root_lines
+        .iter()
+        .map(|ln| (ln.span.start.as_u32(), ln.line_no))
+        .collect();
+    let mut group = parser::parse_tokens_with_directives(
+        &tokens,
+        eof_span,
+        &root_line_map,
+        &unit.root_lines,
+        dialect,
+        limits,
+        interner,
+        sink,
+    )?;
     group.turn_directives.clone_from(&unit.cdf_env.turn_records);
     group
         .dpc_in_data_directives
         .clone_from(&unit.cdf_env.dpc_in_data_records);
     Ok(group)
+}
+
+/// Checks `root_lines` for more than `528` consecutive `-` continuation lines (`COB_MEDIUM_MAX` overrun).
+///
+/// # Arguments
+///
+/// * `root_lines` - Normalized source lines from `coblang-pp`.
+/// * `sink` - Mutable [`DiagnosticSink`] receiving any continuation buffer overrun error.
+fn check_continuation_line_overrun(
+    root_lines: &[coblang_pp::NormalizedLine],
+    sink: &mut DiagnosticSink,
+) {
+    let mut streak = 0_usize;
+    for ln in root_lines {
+        if ln.indicator == coblang_pp::LineIndicator::ContinuationHyphen {
+            streak += 1;
+            if streak == 529 {
+                sink.emit(coblang_diag::Diagnostic::error(
+                    coblang_diag::DiagnosticCode::E0002Lexical,
+                    Some(ln.span),
+                    String::from("buffer overrun - too many continuation lines"),
+                ));
+            }
+        } else {
+            streak = 0;
+        }
+    }
 }

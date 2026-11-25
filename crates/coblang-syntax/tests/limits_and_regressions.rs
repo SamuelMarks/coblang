@@ -585,3 +585,72 @@ fn exhaustive_step_and_depth_sweep_oo_and_functions() -> Result<()> {
     );
     sweep_program_steps_and_depths(src)
 }
+
+/// Exercises `SymbolInterner::with_limit` and step/depth sweeps across 10C dialect literals, communication, validate, report/screen, and markup clauses.
+#[test]
+fn symbol_interner_and_step_depth_sweep_m10c_extensions() -> Result<()> {
+    let interner_samples = [
+        "@OPTIONS\nPROGRAM-ID. A.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 V PIC 9 VALUE B#101.\n01 H PIC 9 VALUE H'FF'.\n",
+        concat!(
+            "PROGRAM-ID. B.\n",
+            "DATA DIVISION.\n",
+            "COMMUNICATION SECTION.\n",
+            "CD CM1 FOR INPUT.\n",
+            "REPORT SECTION.\n",
+            "RD R1 CONTROL IS FINAL.\n",
+            "SCREEN SECTION.\n",
+            "01 S1 FOREGROUND-COLOR RED FROM STOP TO STOP.\n",
+            "PROCEDURE DIVISION.\n",
+            "    EXAMINE X TALLYING ALL 'A'.\n",
+            "    STOP ERROR.\n",
+            "    ACCEPT X FROM ESCAPE KEY.\n",
+            "    ACCEPT X FROM EXCEPTION STATUS.\n",
+            "    ACCEPT X FROM USER NAME.\n",
+            "    XML GENERATE X FROM FUNCTION TRIM(Y).\n",
+        ),
+    ];
+    run_interner_capacity_sweep(&interner_samples)?;
+
+    let ext_src = concat!(
+        "PROGRAM-ID. SWEEP-EXT.\n",
+        "ENVIRONMENT DIVISION.\n",
+        "CONFIGURATION SECTION.\n",
+        "SPECIAL-NAMES. LOCALE L1 IS 'C'.\n",
+        "DATA DIVISION.\n",
+        "WORKING-STORAGE SECTION.\n",
+        "01 X PIC X(8) DEFAULT IS 'A' PRESENT WHEN X = 'A' INVALID WHEN X = 'B' VALIDATE-STATUS IS 'E' WHEN ERROR ON FORMAT TO X.\n",
+        "01 ARR OCCURS 3 PIC 9.\n",
+        "COMMUNICATION SECTION.\n",
+        "CD CM1 FOR INPUT.\n",
+        "REPORT SECTION.\n",
+        "RD R1 CODE 'A1' CONTROL IS FINAL, X PAGE LIMIT 60 LINES 80 COLUMNS.\n",
+        "01 G1 TYPE DETAIL NEXT GROUP PLUS 1 LINE PLUS 1 PRESENT AFTER NEW PAGE.\n",
+        "   05 GF1 COLUMN PLUS 2 STEP 1 VARYING IX FROM 1 BY 1 OCCURS 2 PIC X SOURCE X.\n",
+        "SCREEN SECTION.\n",
+        "01 SC1.\n",
+        "   05 LINE + 1 COL + 1 FOREGROUND-COLOR RED BACKGROUND-COLOR X PROMPT '_' TIMEOUT 2 CURSOR 1 PIC X USING X.\n",
+        "PROCEDURE DIVISION.\n",
+        "DECLARATIVES.\n",
+        "D1 SECTION.\n",
+        "    USE FOR DEBUGGING ON ALL REFERENCES OF X.\n",
+        "END DECLARATIVES.\n",
+        "S1 SECTION.\n",
+        "P1.\n",
+        "    ENABLE INPUT TERMINAL CM1 WITH KEY X.\n",
+        "    RECEIVE CM1 MESSAGE INTO X NO DATA MOVE 'N' TO X WITH DATA MOVE 'Y' TO X END-RECEIVE.\n",
+        "    SEND CM1 FROM X WITH ESI BEFORE ADVANCING 1 LINES END-SEND.\n",
+        "    PURGE CM1.\n",
+        "    SET LOCALE L1 TO 'C'.\n",
+        "    SET X ATTRIBUTE BELL ON.\n",
+        "    EXAMINE X TALLYING ALL 'A' REPLACING BY 'B'.\n",
+        "    DISPLAY (1, 2) X.\n",
+        "    ACCEPT (1, 2) X TIMEOUT 2.\n",
+        "    EVALUATE X WHEN NEGATIVE CONTINUE END-EVALUATE.\n",
+        "    XML GENERATE X FROM X WITH ENCODING 1208 NAMESPACE X NAMESPACE-PREFIX X NAME OF X IS 'x' TYPE OF X IS ATTRIBUTE SUPPRESS EVERY ELEMENT WHEN SPACE END-XML.\n",
+        "    XML PARSE X WITH ENCODING 1208 VALIDATING WITH FILE X PROCESSING PROCEDURE P1 END-XML.\n",
+        "    JSON GENERATE X FROM X NAME OF X IS 'x' SUPPRESS X CONVERTING X TO JSON BOOLEAN USING 'T' AND 'F' END-JSON.\n",
+        "    JSON PARSE X INTO X WITH DETAIL NAME OF X IS 'x' SUPPRESS X CONVERTING X FROM JSON BOOLEAN END-JSON.\n",
+        "    STOP ERROR.\n",
+    );
+    sweep_program_steps_and_depths(ext_src)
+}
