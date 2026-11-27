@@ -334,7 +334,7 @@ fn promotable_callee_for_op(
     Some(format!("{PROC_HELPER_PREFIX}{owning_prog}_{pid}"))
 }
 
-/// Extracts `(prog_sym, pid)` from `<prefix><prog_sym>_<pid>` (rejecting `_entry` suffix).
+/// Extracts `(prog_sym, pid)` from `<prefix><prog_sym>_<pid>` (rejecting `_entry` and `m11_` stubs).
 ///
 /// # Arguments
 ///
@@ -342,6 +342,9 @@ fn promotable_callee_for_op(
 /// * `prefix` - Expected prefix (`"__cobol_proc_"` or `"__cobol_alter_"`).
 fn parse_prog_and_pid(sym: &str, prefix: &str) -> Option<(String, u32)> {
     let rest = sym.strip_prefix(prefix)?;
+    if rest.starts_with("m11_") {
+        return None;
+    }
     let (prog, pid_str) = rest.rsplit_once('_')?;
     if prog.is_empty() {
         return None;
@@ -357,6 +360,7 @@ fn parse_prog_and_pid(sym: &str, prefix: &str) -> Option<(String, u32)> {
 /// * `sym` - `cobol.program` `sym_name` attribute.
 fn owning_program_symbol(sym: &str) -> String {
     sym.strip_prefix(PROC_HELPER_PREFIX)
+        .filter(|rest| !rest.starts_with("m11_"))
         .and_then(|rest| rest.rsplit_once('_'))
         .map(|(prog, _)| prog)
         .filter(|prog| !prog.is_empty())

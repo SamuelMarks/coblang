@@ -98,6 +98,15 @@ pub(crate) enum OptionsEntryConvState {
     Specified,
 }
 
+/// Indicates whether an explicit `IDENTIFICATION DIVISION.` header preceded a compilation unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdentHeaderPresence {
+    /// `IDENTIFICATION DIVISION.` / `ID DIVISION.` header was present.
+    Present,
+    /// No explicit division header preceded the unit.
+    Absent,
+}
+
 /// Stateful token-stream cursor for resilient COBOL parsing.
 pub struct Parser<'a> {
     /// Lexed token slice ending with `TokenKind::Eof`.
@@ -126,6 +135,10 @@ pub struct Parser<'a> {
     pub(crate) in_fn_arg_list: u32,
     /// Non-zero when parsing direct subscript items inside `data-name(...)`.
     pub(crate) in_subscript_parens: u32,
+    /// Nesting depth inside inline `PERFORM ... END-PERFORM` statement blocks.
+    pub(crate) inline_perform_depth: u32,
+    /// `TYPEDEF` symbols declared in the active unit's `DATA DIVISION`.
+    pub(crate) declared_typedef_names: BTreeSet<SymbolId>,
     /// `SPECIAL-NAMES. CLASS` symbols declared in the active compilation unit.
     pub(crate) declared_classes: BTreeSet<SymbolId>,
     /// Symbols declared in `REPOSITORY. FUNCTION ...` for bare (no-`FUNCTION`) invocation.
@@ -294,6 +307,8 @@ pub(crate) fn parse_tokens_with_directives(
         paren_depth: 0,
         in_fn_arg_list: 0,
         in_subscript_parens: 0,
+        inline_perform_depth: 0,
+        declared_typedef_names: BTreeSet::new(),
         declared_classes: BTreeSet::new(),
         bare_functions: BTreeSet::new(),
         bare_all_intrinsics: BareAllIntrinsics::Disabled,
@@ -402,7 +417,8 @@ impl Parser<'_> {
                     .any(|d| d.message == "PROGRAM-ID header missing");
             if self.is_explicitly_relaxed() {
                 if pre_emitted_prog_id {
-                    self.sink.downgrade_errors_since(0, WarningGroup::Others);
+                    self.sink
+                        .downgrade_empty_unit_errors(WarningGroup::Others, start_span);
                 } else {
                     self.emit_missing_header(start_span, "PROGRAM-ID");
                 }
@@ -442,7 +458,9 @@ impl Parser<'_> {
 
     /// Dispatches a top-level unit (`PROGRAM`, `FUNCTION`, `CLASS`, or `INTERFACE`).
     fn parse_single_top_unit(&mut self) -> Result<CompilationUnit> {
+        self.declared_typedef_names.clear();
         self.declared_classes.clear();
+        self.declared_typedef_names.clear();
         self.bare_functions.clear();
         self.bare_all_intrinsics = BareAllIntrinsics::Disabled;
         self.declared_data_names.clear();
@@ -479,13 +497,13 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start_span` - Opening span of the unit.
-    /// * `had_ident_header` - Whether an explicit `IDENTIFICATION DIVISION.` header was consumed.
+    /// * `ident_header` - Whether an explicit `IDENTIFICATION DIVISION.` header was consumed.
     pub(crate) fn parse_program_unit(
         &mut self,
         start_span: SourceSpan,
-        had_ident_header: bool,
+        ident_header: IdentHeaderPresence,
     ) -> Result<ProgramUnit> {
-        if had_ident_header
+        if ident_header == IdentHeaderPresence::Present
             && (self.at_word("IDENTIFICATION") || self.at_word("ID"))
             && self.peek_word_at(1, "DIVISION")
         {
@@ -498,7 +516,7 @@ impl Parser<'_> {
             {
                 let _ = self.consume_ident_division_header();
             }
-        } else if !had_ident_header
+        } else if ident_header == IdentHeaderPresence::Absent
             && !self.is_explicitly_relaxed()
             && matches!(
                 self.dialect.base_dialect,
@@ -509,7 +527,7 @@ impl Parser<'_> {
                 self.current_span(),
                 "IDENTIFICATION DIVISION header missing",
             );
-        } else if !had_ident_header
+        } else if ident_header == IdentHeaderPresence::Absent
             && self.dialect.relaxed_syntax == RelaxedSyntaxMode::Strict
             && matches!(
                 self.dialect.base_dialect,
@@ -526,7 +544,7 @@ impl Parser<'_> {
         let program_id = if self.at_word("PROGRAM-ID") {
             self.parse_program_id_clause()?
         } else {
-            self.recover_missing_program_id(start_span, had_ident_header)?
+            self.recover_missing_program_id(start_span, ident_header)?
         };
 
         let options = self.parse_optional_options_paragraph();
@@ -627,13 +645,13 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start_span` - Opening span of the unit.
-    /// * `had_ident_header` - Whether an explicit `IDENTIFICATION DIVISION.` header preceded this position.
+    /// * `ident_header` - Whether an explicit `IDENTIFICATION DIVISION.` header preceded this position.
     fn recover_missing_program_id(
         &mut self,
         start_span: SourceSpan,
-        had_ident_header: bool,
+        ident_header: IdentHeaderPresence,
     ) -> Result<ProgramIdClause> {
-        if !had_ident_header && self.current_word() == Some("BEGIN") {
+        if ident_header == IdentHeaderPresence::Absent && self.current_word() == Some("BEGIN") {
             let b_sp = self.current_span();
             self.emit_syntax_error(b_sp, "`PROGRAM-ID.` header missing");
             self.emit_syntax_error(b_sp, "`PROCEDURE DIVISION.` header missing");
@@ -647,7 +665,7 @@ impl Parser<'_> {
             }
         } else {
             self.emit_missing_header(self.current_span(), "PROGRAM-ID");
-            if had_ident_header {
+            if ident_header == IdentHeaderPresence::Present {
                 while !self.at_eof()
                     && !matches!(
                         self.current_word(),

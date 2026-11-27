@@ -1,17 +1,19 @@
 //! Audited `mlir-sys` / `llvm-sys` 201 translation and `TargetMachine` artifact emission.
 
 use std::ffi::{CStr, CString, c_char};
-use std::ptr;
 use std::sync::Once;
+use std::{ptr, slice};
 
 use coblang_common::{CoblangError, OptimizationLevel, Result};
 use coblang_mlir::LoweredLlvmMlirModule;
+use llvm_sys::LLVMLinkage;
 use llvm_sys::core::{
     LLVMContextCreate, LLVMContextDispose, LLVMDisposeMemoryBuffer, LLVMDisposeMessage,
-    LLVMDisposeModule, LLVMGetBufferSize, LLVMGetBufferStart, LLVMPrintModuleToString,
-    LLVMSetDataLayout, LLVMSetTarget,
+    LLVMDisposeModule, LLVMGetBufferSize, LLVMGetBufferStart, LLVMGetFirstFunction,
+    LLVMGetFirstGlobal, LLVMGetNextFunction, LLVMGetNextGlobal, LLVMGetValueName2,
+    LLVMIsDeclaration, LLVMPrintModuleToString, LLVMSetDataLayout, LLVMSetLinkage, LLVMSetTarget,
 };
-use llvm_sys::prelude::{LLVMContextRef, LLVMMemoryBufferRef, LLVMModuleRef};
+use llvm_sys::prelude::{LLVMContextRef, LLVMMemoryBufferRef, LLVMModuleRef, LLVMValueRef};
 use llvm_sys::target::{
     LLVM_InitializeAllAsmParsers, LLVM_InitializeAllAsmPrinters, LLVM_InitializeAllTargetInfos,
     LLVM_InitializeAllTargetMCs, LLVM_InitializeAllTargets, LLVMCopyStringRepOfTargetData,
@@ -223,7 +225,87 @@ pub fn translate_raw_mlir_op(raw_op: mlir_sys::MlirOperation) -> Result<OwnedLlv
                 message: String::from("`mlirTranslateModuleToLLVMIR` rejected module"),
             });
         }
+        internalize_module_private_symbols(llvm_mod);
         Ok(OwnedLlvmModule { llvm_ctx, llvm_mod })
+    }
+}
+
+/// Returns `true` when `sym_bytes` names a translation-unit-private helper function or scratch global
+/// that must receive `LLVMInternalLinkage` so multi-object links never collide.
+///
+/// # Arguments
+///
+/// * `sym_bytes` - Raw ASCII/UTF-8 LLVM IR symbol name bytes.
+#[must_use]
+pub fn is_module_private_helper_symbol(sym_bytes: &[u8]) -> bool {
+    sym_bytes.starts_with(b"__cobol_")
+        || sym_bytes == b"__coblang_idx_scratch"
+        || sym_bytes == b"__coblang_m20_oo_guard"
+        || sym_bytes.starts_with(b"__coblang_rc_")
+        || sym_bytes.starts_with(b"__coblang_const_")
+        || sym_bytes.starts_with(b"__coblang_call_name_")
+        || sym_bytes.starts_with(b"__coblang_m20_scratch_")
+}
+
+/// Marks defined module-private helper functions and globals in `llvm_mod` with `LLVMInternalLinkage`.
+///
+/// # Arguments
+///
+/// * `llvm_mod` - Live `LLVMModuleRef` produced by MLIR translation.
+///
+/// # Safety
+///
+/// `llvm_mod` must be a valid, non-null `LLVMModuleRef` owned by the caller.
+#[expect(
+    unsafe_code,
+    reason = "Audited `LLVMGetFirstGlobal`/`LLVMGetFirstFunction` + `LLVMSetLinkage` walk."
+)]
+unsafe fn internalize_module_private_symbols(llvm_mod: LLVMModuleRef) {
+    // SAFETY: `llvm_mod` is valid; `LLVMGetNextGlobal` advances until null.
+    unsafe {
+        let mut g = LLVMGetFirstGlobal(llvm_mod);
+        while !g.is_null() {
+            maybe_internalize_value(g);
+            g = LLVMGetNextGlobal(g);
+        }
+        let mut f = LLVMGetFirstFunction(llvm_mod);
+        while !f.is_null() {
+            maybe_internalize_value(f);
+            f = LLVMGetNextFunction(f);
+        }
+    }
+}
+
+/// Marks `val` as `LLVMInternalLinkage` if it is a definition (not an external declaration) and
+/// [`is_module_private_helper_symbol`] returns `true`.
+///
+/// # Arguments
+///
+/// * `val` - Live `LLVMValueRef` representing a global variable or function in an `LLVMModule`.
+///
+/// # Safety
+///
+/// `val` must be a valid, non-null global or function `LLVMValueRef`.
+#[expect(
+    unsafe_code,
+    reason = "Audited `LLVMIsDeclaration`, `LLVMGetValueName2`, and `LLVMSetLinkage` FFI calls."
+)]
+pub unsafe fn maybe_internalize_value(val: LLVMValueRef) {
+    // SAFETY: `val` is a valid global/function value; `LLVMGetValueName2` returns a valid pointer and byte length.
+    unsafe {
+        if LLVMIsDeclaration(val) != 0 {
+            return;
+        }
+        let mut name_len: usize = 0;
+        let name_ptr = LLVMGetValueName2(val, &raw mut name_len);
+        let bytes = if name_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(name_ptr.cast::<u8>(), name_len)
+        };
+        if is_module_private_helper_symbol(bytes) {
+            LLVMSetLinkage(val, LLVMLinkage::LLVMInternalLinkage);
+        }
     }
 }
 

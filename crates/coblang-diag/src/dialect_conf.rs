@@ -514,6 +514,8 @@ pub struct DialectConfig {
     pub odo_slide: OdoSlidePolicy,
     /// Default non-numeric collating sequence (`-fdefault-colseq=`).
     pub default_colseq: DefaultColSeqMode,
+    /// Default indexed-file key collating sequence (`-fdefault-file-colseq=`).
+    pub default_file_colseq: DefaultColSeqMode,
     /// Runtime internal `USAGE DISPLAY` character set (`Ascii` vs `-finternal-ebcdic`).
     pub internal_charset: crate::ebcdic_table::InternalCharsetMode,
     /// Active paired 256-byte EBCDIC<->ASCII translation tables (`-febcdic-table=`).
@@ -622,6 +624,7 @@ impl DialectConfig {
             complex_odo: OdoComplexity::SimpleIsoOnly,
             odo_slide: OdoSlidePolicy::FixedMaxOffsets,
             default_colseq: DefaultColSeqMode::AsciiNative,
+            default_file_colseq: DefaultColSeqMode::AsciiNative,
             internal_charset: crate::ebcdic_table::InternalCharsetMode::Ascii,
             ebcdic_tables: crate::ebcdic_table::EbcdicTranslationTables::default(),
             bounds_checks: InitialBoundsChecks::default(),
@@ -1048,9 +1051,14 @@ impl DialectConfig {
                 "no" | "false" => self.odo_slide = OdoSlidePolicy::FixedMaxOffsets,
                 _ => return Err(conf_err(source_path, line, key, raw_val)),
             },
-            "default-colseq" | "default-file-colseq" => match lower_val {
+            "default-colseq" => match lower_val {
                 "ebcdic" => self.default_colseq = DefaultColSeqMode::Ebcdic,
                 "ascii" | "native" => self.default_colseq = DefaultColSeqMode::AsciiNative,
+                _ => return Err(conf_err(source_path, line, key, raw_val)),
+            },
+            "default-file-colseq" => match lower_val {
+                "ebcdic" => self.default_file_colseq = DefaultColSeqMode::Ebcdic,
+                "ascii" | "native" => self.default_file_colseq = DefaultColSeqMode::AsciiNative,
                 _ => return Err(conf_err(source_path, line, key, raw_val)),
             },
             "internal-ebcdic" => match lower_val {
@@ -1304,6 +1312,71 @@ impl DialectConfig {
             "register" => {
                 self.apply_register_cli_flag(raw_val);
             }
+            "file-format" => match lower_val {
+                "mf" => {
+                    let _ = self.feature_rules.remove("__file-format-gc");
+                    let _ = self
+                        .feature_rules
+                        .insert(String::from("__file-format-mf"), FeatureDisposition::Ok);
+                }
+                "gc" => {
+                    let _ = self.feature_rules.remove("__file-format-mf");
+                    let _ = self
+                        .feature_rules
+                        .insert(String::from("__file-format-gc"), FeatureDisposition::Ok);
+                }
+                "default" | "gnu" | "cobol" => {
+                    let _ = self.feature_rules.remove("__file-format-mf");
+                    let _ = self.feature_rules.remove("__file-format-gc");
+                }
+                _ => return Err(conf_err(source_path, line, key, raw_val)),
+            },
+            _ => {
+                return self.apply_system_or_feature_rule_key(
+                    key,
+                    lower_val,
+                    raw_val,
+                    source_path,
+                    line,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies system/exception/charset keys and generic [`FeatureDisposition`] `.conf` rules.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - Configuration key name.
+    /// * `lower_val` - Lowercased unquoted value.
+    /// * `raw_val` - Original value text for diagnostics.
+    /// * `source_path` - Origin path for diagnostics.
+    /// * `line` - 1-based line number.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::ConfigLoad`] if the key is unknown or `raw_val` is invalid.
+    fn apply_system_or_feature_rule_key(
+        &mut self,
+        key: &str,
+        lower_val: &str,
+        raw_val: &str,
+        source_path: &str,
+        line: usize,
+    ) -> Result<()> {
+        match key {
+            "system-name" => {
+                for item in raw_val.split(',') {
+                    let unescaped = item.replace("\\ ", " ");
+                    let trimmed = unescaped.trim();
+                    if !trimmed.is_empty() {
+                        let _ = self
+                            .explicit_reserved_words
+                            .insert(trimmed.to_ascii_uppercase());
+                    }
+                }
+            }
             "cobol-exceptions" => {
                 if matches!(lower_val, "no" | "false" | "off") {
                     self.bounds_checks
@@ -1318,6 +1391,17 @@ impl DialectConfig {
                     return Err(conf_err(source_path, line, key, raw_val));
                 }
             }
+            "recursive-check" => match lower_val {
+                "yes" | "true" | "on" | "1" => {
+                    let _ = self.feature_rules.remove("__no-recursive-check");
+                }
+                "no" | "false" | "off" | "0" => {
+                    let _ = self
+                        .feature_rules
+                        .insert(String::from("__no-recursive-check"), FeatureDisposition::Ok);
+                }
+                _ => return Err(conf_err(source_path, line, key, raw_val)),
+            },
             _ => {
                 if !is_known_conf_feature_key(key) {
                     return Err(CoblangError::ConfigLoad {
@@ -1757,6 +1841,7 @@ fn apply_dialect_overrides(cfg: &mut DialectConfig, dialect: Dialect) {
             cfg.pretty_display = DisplayFormatMode::IsoStandard;
             cfg.larger_redefines = FeatureDisposition::Error;
             cfg.screen_section_rules = ScreenSectionRules::Std;
+            let _ = cfg.disabled_registers.insert(String::from("WHEN-COMPILED"));
         }
         Dialect::Cobol2023 => {
             cfg.max_word_length = 63;
@@ -1765,6 +1850,7 @@ fn apply_dialect_overrides(cfg: &mut DialectConfig, dialect: Dialect) {
             cfg.pretty_display = DisplayFormatMode::IsoStandard;
             cfg.larger_redefines = FeatureDisposition::Error;
             cfg.screen_section_rules = ScreenSectionRules::Std;
+            let _ = cfg.disabled_registers.insert(String::from("WHEN-COMPILED"));
         }
         Dialect::Gnu | Dialect::Default => {
             cfg.complex_odo = if dialect == Dialect::Gnu {
@@ -2437,4 +2523,398 @@ fn parse_runtime_size(
         return Err(conf_err(path, line, raw_key, raw_val));
     }
     Ok(base.saturating_mul(mult))
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit and branch-coverage tests for `.conf` and `.cfg` configuration loaders.
+
+    use super::*;
+
+    /// Exercises `.conf` completeness, `include`/`includeif`, `SourceFormatVariant`, `tab-width`, and `defaultbyte`.
+    #[test]
+    fn dialect_conf_completeness_formats_and_defaultbyte() {
+        assert_eq!(
+            DialectConfig::builtin_from_conf_filename("config/rm.conf"),
+            Some(Dialect::MicroFocus)
+        );
+        assert_eq!(
+            DialectConfig::builtin_from_conf_filename("unknown.conf"),
+            None
+        );
+
+        let mut noop_inc = |_: &str| Ok(String::new());
+        let mut incomplete = DialectConfig::for_dialect(Dialect::Gnu);
+        assert!(
+            incomplete
+                .load_conf_text(r#"name: "Empty Conf""#, "empty.conf", &mut noop_inc)
+                .is_err()
+        );
+        assert!(
+            incomplete
+                .load_conf_text("include", "bare.conf", &mut noop_inc)
+                .is_err()
+        );
+        assert!(
+            incomplete
+                .load_conf_text("includeif", "bare2.conf", &mut noop_inc)
+                .is_err()
+        );
+        assert!(
+            incomplete
+                .load_conf_text(r#"include """#, "empty_inc.conf", &mut noop_inc)
+                .is_err()
+        );
+        assert!(
+            incomplete
+                .load_conf_text("malformed_entry", "bad.conf", &mut noop_inc)
+                .is_err()
+        );
+        assert!(
+            incomplete
+                .load_conf_text(r#"include "self.conf""#, "self.conf", &mut |p| {
+                    Ok(format!(r#"include "{p}""#))
+                })
+                .is_err()
+        );
+
+        let tab = char::from(9);
+        assert!(
+            incomplete
+                .load_conf_text(
+                    r#"include "missing_req.conf""#,
+                    "req_fail.conf",
+                    &mut |inc| Err(CoblangError::ConfigLoad {
+                        path: String::from(inc),
+                        line: 1,
+                        message: String::from("missing"),
+                    }),
+                )
+                .is_err()
+        );
+        let doc = format!(
+            "\ninclude{tab}\"default.conf\"\ninclude \"custom_empty.conf\"\nincludeif{tab}\"missing_opt.conf\"\ninclude if-exists \"missing_opt2.conf\"\ninclude \"nonempty.conf\"\nname: 'O#wn' # comment\n"
+        );
+        let mut via_builtin = DialectConfig::for_dialect(Dialect::Cobol85);
+        assert!(
+            via_builtin
+                .load_conf_text(&doc, "own.conf", &mut |inc| match inc {
+                    "default.conf" | "custom_empty.conf" => noop_inc(inc),
+                    "nonempty.conf" => Ok(String::from("tab-width: 8")),
+                    other => Err(CoblangError::ConfigLoad {
+                        path: String::from(other),
+                        line: 1,
+                        message: String::from("missing"),
+                    }),
+                })
+                .is_ok()
+        );
+        assert_eq!(via_builtin.base_dialect, Dialect::Default);
+        assert_eq!(via_builtin.profile_name, "O#wn");
+
+        let mut mf_cfg = DialectConfig::for_dialect(Dialect::MicroFocus);
+        assert!(
+            mf_cfg
+                .apply_conf_key_value("format", "free", "<cli>", 1)
+                .is_ok()
+        );
+        assert_eq!(mf_cfg.format_variant, SourceFormatVariant::XOpen);
+
+        for (fmt, expected_var) in [
+            ("fixed", SourceFormatVariant::Fixed),
+            ("cobol85", SourceFormatVariant::Cobol85),
+            ("variable", SourceFormatVariant::Variable),
+            ("xcard", SourceFormatVariant::XCard),
+            ("crt", SourceFormatVariant::Crt),
+            ("free", SourceFormatVariant::IsoFree),
+            ("xopen", SourceFormatVariant::XOpen),
+            ("mf", SourceFormatVariant::XOpen),
+            ("cobolx", SourceFormatVariant::CobolX),
+            ("terminal", SourceFormatVariant::Terminal),
+            ("auto", SourceFormatVariant::Auto),
+        ] {
+            assert!(
+                via_builtin
+                    .apply_conf_key_value("format", fmt, "<cli>", 1)
+                    .is_ok()
+            );
+            assert_eq!(via_builtin.format_variant, expected_var);
+        }
+    }
+
+    /// Exercises `relax-syntax-checks`, `tab-width` multi-stops, and character-literal `defaultbyte`.
+    #[test]
+    fn dialect_conf_relax_tabs_and_defaultbyte() {
+        let mut gnu_cfg = DialectConfig::for_dialect(Dialect::Gnu);
+        assert!(gnu_cfg.is_intrinsic_enabled("ABS"));
+        assert!(
+            gnu_cfg
+                .apply_conf_key_value("relax-syntax-checks", "no", "<cli>", 1)
+                .is_ok()
+        );
+        assert_eq!(gnu_cfg.area_check, AreaCheckMode::Warn);
+        assert!(
+            gnu_cfg
+                .apply_conf_key_value("relax-syntax-checks", "no", "<cli>", 1)
+                .is_ok()
+        );
+        assert_eq!(gnu_cfg.area_check, AreaCheckMode::Error);
+        assert!(
+            gnu_cfg
+                .apply_conf_key_value("relax-syntax-checks", "yes", "<cli>", 1)
+                .is_ok()
+        );
+        assert_eq!(gnu_cfg.area_check, AreaCheckMode::Warn);
+        assert!(
+            gnu_cfg
+                .apply_conf_key_value("areacheck", "no", "<cli>", 1)
+                .is_ok()
+        );
+        assert!(
+            gnu_cfg
+                .apply_conf_key_value("relax-syntax-checks", "yes", "<cli>", 1)
+                .is_ok()
+        );
+        assert_eq!(gnu_cfg.area_check, AreaCheckMode::Disabled);
+
+        assert!(
+            gnu_cfg
+                .apply_conf_key_value("tab-width", "6,1,4", "<cli>", 1)
+                .is_ok()
+        );
+        assert_eq!(gnu_cfg.tab_width, 6);
+        assert_eq!(gnu_cfg.tab_stops, vec![6, 1, 4]);
+        assert!(
+            gnu_cfg
+                .apply_conf_key_value("tab-width", "6,1,a", "<cli>", 1)
+                .is_err()
+        );
+        assert!(
+            gnu_cfg
+                .apply_conf_key_value("tab-width", "0", "<cli>", 1)
+                .is_err()
+        );
+        assert!(
+            gnu_cfg
+                .apply_conf_key_value("tab-width", "65", "<cli>", 1)
+                .is_err()
+        );
+
+        for (raw, expected) in [
+            ("A", Some(b'A')),
+            (r#""5""#, Some(b'5')),
+            ("'Z'", Some(b'Z')),
+            ("5", Some(5)),
+            ("0x41", Some(0x41)),
+            ("init", None),
+            ("none", None),
+            ("space", Some(b' ')),
+            ("zero", Some(0)),
+            ("high-value", Some(0xFF)),
+            ("quote", Some(b'"')),
+        ] {
+            assert!(
+                gnu_cfg
+                    .apply_conf_key_value("defaultbyte", raw, "<cli>", 1)
+                    .is_ok()
+            );
+            assert_eq!(gnu_cfg.default_byte, expected);
+        }
+        for bad_db in [r#""""#, "0xZZ", "too_long"] {
+            assert!(
+                gnu_cfg
+                    .apply_conf_key_value("defaultbyte", bad_db, "<cli>", 1)
+                    .is_err()
+            );
+        }
+        assert!(
+            gnu_cfg
+                .apply_conf_key_value("comment-paragraphsok", "yes", "<cli>", 1)
+                .is_err()
+        );
+        assert!(
+            gnu_cfg
+                .apply_conf_key_value("author-paragraph", "invalid_disp", "<cli>", 1)
+                .is_err()
+        );
+        let mut ibm_cfg = DialectConfig::for_dialect(Dialect::Ibm);
+        assert!(
+            ibm_cfg
+                .apply_conf_key_value("relax-syntax-checks", "no", "<cli>", 1)
+                .is_ok()
+        );
+        assert_eq!(ibm_cfg.area_check, AreaCheckMode::Error);
+    }
+
+    /// Exercises extended `.conf` policy keys (`text-column`, `cobol-exceptions`, ACU intrinsics, registers, etc.).
+    #[test]
+    fn dialect_conf_extended_keys_and_acu_intrinsics() {
+        let mut cfg = DialectConfig::for_dialect(Dialect::Acu);
+        assert!(cfg.is_intrinsic_enabled("ABS"));
+        assert!(!cfg.is_intrinsic_enabled("SUBSTITUTE"));
+        cfg.apply_not_intrinsic_cli_flag("ABS, ");
+        assert!(!cfg.is_intrinsic_enabled("ABS"));
+        cfg.apply_not_reserved_words_spec("ALTER, ");
+
+        for (k, v) in [
+            ("areacheck", "yes"),
+            ("areacheck", "error"),
+            ("text-column", "80"),
+            ("not-register", "LIN, ,COL=ALIAS"),
+            ("register", "LIN, ,COL=ALIAS"),
+            ("not-reserved", "ALTER, "),
+            ("subscript-check", "full"),
+            ("subscript-check", "max"),
+            ("subscript-check", "yes"),
+            ("subscript-check", "no"),
+            ("ref-mod-zero-length", "yes"),
+            ("ref-mod-zero-length", "no"),
+            ("fold-copy", "lower"),
+            ("fold-copy", "upper"),
+            ("fold-copy", "none"),
+            ("partial-replace-when-literal-src", "skip"),
+            ("partial-replace-when-literal-src", "ok"),
+            ("partial-replace-when-literal-src", "error"),
+            ("partial-replace-when-literal-src", "unconformable"),
+            ("partial-replace-when-literal-src", "warning"),
+            ("reserved-words", "default"),
+            ("standard-define", "8"),
+            ("cobol-exceptions", "no"),
+            ("cobol-exceptions", "EC-SIZE"),
+            ("exec-charset", "utf-8"),
+            ("exec-national-charset", "cp1140"),
+            ("intrinsic-function", r#""""#),
+            ("intrinsic-function", r#""ABS""#),
+        ] {
+            assert!(cfg.apply_conf_key_value(k, v, "<cli>", 1).is_ok());
+        }
+
+        for (k, bad_v) in [
+            ("format", "bogus"),
+            ("areacheck", "bogus"),
+            ("text-column", "8"),
+            ("text-column", "abc"),
+            ("subscript-check", "bogus"),
+            ("ref-mod-zero-length", "bogus"),
+            ("fold-copy", "bogus"),
+            ("partial-replace-when-literal-src", "bogus"),
+            ("reserved-words", "bogus"),
+            ("standard-define", "abc"),
+            ("standard-define", "99"),
+            ("exec-charset", "bogus_charset"),
+        ] {
+            assert!(cfg.apply_conf_key_value(k, bad_v, "<cli>", 1).is_err());
+        }
+    }
+
+    /// Exercises valid runtime `.cfg` parsing, `include`/`includeif`, `setenv`/`unsetenv`, and `${VAR:-default}` expansion.
+    #[test]
+    fn runtime_cfg_valid_loading_and_env_expansion() {
+        let env_fn = |name: &str| {
+            if name == "ENV_TRACE" {
+                Some(String::from("/var/log"))
+            } else {
+                None
+            }
+        };
+        let mut clean_rt = RuntimeConfig::default();
+        let valid_doc = r#"
+# runtime config
+setenv SUBDIR=nested
+setenv EMPTYVAR=
+setenv REMOVED=gone
+unsetenv REMOVED
+include "${SUBDIR:-fallback}/child.cfg"
+includeif "${MISSING_OPT:opt_missing.cfg}"
+includeif "${EMPTYVAR:-opt2.cfg}"
+COB_PHYSICAL_CANCEL = no
+COB_PHYSICAL_CANCEL = yes
+load_case: 1
+load_case 2
+load_case 0
+varseq_format = 3
+pre_load mod_a:mod_b
+library_path /tmp/a:/tmp/b
+core_on_error false
+sort_chunk 256K
+sort_memory 16M
+dump_width 2G
+dump_width 120
+trace_file ${ENV_TRACE}/run.log
+trace_format ${REMOVED:-fmt_default}
+dump_file ${UNSET_PLAIN}${"${UNCLOSED
+"#;
+        let load_res =
+            clean_rt.load_cfg_text(valid_doc, "root.cfg", &env_fn, &mut |inc| match inc {
+                "nested/child.cfg" => Ok(String::from("bell on")),
+                other => Err(CoblangError::ConfigLoad {
+                    path: String::from(other),
+                    line: 1,
+                    message: String::from("not found"),
+                }),
+            });
+        assert!(load_res.is_ok());
+        assert_eq!(clean_rt.physical_cancel, PhysicalCancelMode::PhysicalUnload);
+        assert_eq!(clean_rt.load_case, RuntimeLoadCase::Preserve);
+        assert_eq!(clean_rt.varseq_format, 3);
+        assert_eq!(clean_rt.pre_load, vec!["mod_a", "mod_b"]);
+        assert_eq!(clean_rt.library_path, vec!["/tmp/a", "/tmp/b"]);
+        assert_eq!(
+            clean_rt.string_params.get("trace_file").map(String::as_str),
+            Some("/var/log/run.log")
+        );
+        assert_eq!(
+            clean_rt
+                .string_params
+                .get("trace_format")
+                .map(String::as_str),
+            Some("fmt_default")
+        );
+    }
+
+    /// Exercises all error branches in `RuntimeConfig::load_cfg_text` and `apply_cfg_key_value`.
+    #[test]
+    fn runtime_cfg_error_branches() {
+        let tab = char::from(9);
+        let tab_self = format!(r#"include{tab}"self.cfg""#);
+        let tab_if_self = format!(r#"includeif{tab}"self.cfg""#);
+        for bad_doc in [
+            "include",
+            r#"include """#,
+            r#"include "missing_req.cfg""#,
+            tab_self.as_str(),
+            tab_if_self.as_str(),
+            "unknown_tag 1",
+            "setenv",
+            "setenv ==bar",
+            "unsetenv",
+            "physical_cancel maybe",
+            "load_case 9",
+            "varseq_format 9",
+            "varseq_format abc",
+            "pre_load",
+            "library_path",
+            "core_on_error invalid",
+            "sort_chunk 0",
+            "sort_chunk xyz",
+            "trace_file",
+        ] {
+            let mut err_rt = RuntimeConfig::default();
+            assert!(
+                err_rt
+                    .load_cfg_text(bad_doc, "self.cfg", &|_| None, &mut |inc| {
+                        if inc == "self.cfg" {
+                            Ok(String::new())
+                        } else {
+                            Err(CoblangError::ConfigLoad {
+                                path: String::from(inc),
+                                line: 1,
+                                message: String::from("missing"),
+                            })
+                        }
+                    })
+                    .is_err()
+            );
+        }
+    }
 }

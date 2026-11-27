@@ -457,10 +457,10 @@ impl Parser<'_> {
         if self.at_missing_unary_operand() {
             return self.recover_missing_unary_operand(op, start);
         }
-        if self.peek_starts_with_sign() {
+        if op != UnaryOp::BitNot && self.peek_starts_with_sign() {
             self.emit_syntax_error(start, "consecutive unary signs require parentheses");
         }
-        let operand = self.parse_expr_bp(8)?;
+        let operand = self.parse_expr_bp(14)?;
         let span = start.merge(operand.span());
         Ok(Expr::Unary {
             op,
@@ -520,6 +520,9 @@ impl Parser<'_> {
         if w == "FUNCTION" {
             return self.parse_explicit_function_call(start);
         }
+        if w == "B-NOT" && !self.declared_data_names.contains(&sym) {
+            return self.parse_unary_sign_expr(UnaryOp::BitNot, start);
+        }
         if w == "ALL" {
             let atom = self.parse_all_figurative_atom();
             return Ok(Expr::Literal {
@@ -534,6 +537,12 @@ impl Parser<'_> {
                 span: start,
             });
         }
+        if !self.declared_data_names.contains(&sym)
+            && matches!(w, "LENGTH" | "BYTE-LENGTH" | "SIZE")
+            && self.starts_length_of_expr(w)
+        {
+            return self.parse_length_of_expr(w == "BYTE-LENGTH", start);
+        }
         if self.is_active_bare_function(sym)
             && !self.peek_word_at(1, "IN")
             && !self.peek_word_at(1, "OF")
@@ -541,6 +550,67 @@ impl Parser<'_> {
             return self.parse_bare_function_call(sym, start);
         }
         Ok(Expr::Data(self.parse_data_ref()?))
+    }
+
+    /// Returns `true` when the current `LENGTH` / `BYTE-LENGTH` / `SIZE` word introduces a length-of expression.
+    ///
+    /// # Arguments
+    ///
+    /// * `kw` - Uppercase keyword (`"LENGTH"`, `"BYTE-LENGTH"`, or `"SIZE"`).
+    #[must_use]
+    fn starts_length_of_expr(&self, kw: &str) -> bool {
+        if self.peek_word_at(1, "OF") {
+            return true;
+        }
+        if kw == "SIZE" {
+            return false;
+        }
+        match self.peek_non_sep_at(1).map(|t| &t.kind) {
+            Some(TokenKind::StringLit { .. }) => true,
+            Some(TokenKind::Word {
+                sym: next_sym,
+                role,
+                ..
+            }) => {
+                self.declared_data_names.contains(next_sym)
+                    || *role == crate::token::WordRole::ContextSoftWord
+            }
+            _ => false,
+        }
+    }
+
+    /// Parses `LENGTH [OF] {literal | data-ref}` / `BYTE-LENGTH [OF] ...` / `SIZE OF ...`.
+    ///
+    /// # Arguments
+    ///
+    /// * `is_byte_len` - `true` for `BYTE-LENGTH`, `false` for `LENGTH` / `SIZE`.
+    /// * `start` - Opening span of the `LENGTH` / `BYTE-LENGTH` / `SIZE` keyword.
+    fn parse_length_of_expr(&mut self, is_byte_len: bool, start: SourceSpan) -> Result<Expr> {
+        self.advance();
+        let _ = self.consume_word("OF");
+        if let TokenKind::StringLit { bytes, prefix } = &self.peek().kind {
+            let lit_span = self.current_span();
+            let byte_count = bytes.len();
+            let unit_len = if !is_byte_len
+                && matches!(
+                    prefix,
+                    StringPrefix::NationalN | StringPrefix::NationalHexNX
+                ) {
+                byte_count / 2
+            } else {
+                byte_count
+            };
+            self.advance();
+            let sz_sym = self.interner.intern(&unit_len.to_string())?;
+            return Ok(Expr::Literal {
+                atom: ValueAtom::Integer(sz_sym),
+                span: start.merge(lit_span),
+            });
+        }
+        let mut dref = self.parse_data_ref()?;
+        dref.modifier = DataRefModifier::LengthOf;
+        dref.span = start.merge(dref.span);
+        Ok(Expr::Data(dref))
     }
 
     /// Returns `true` when `sym` is an imported bare UDF/intrinsic not shadowed by a `DATA DIVISION` entry.
@@ -718,11 +788,19 @@ impl Parser<'_> {
     fn peek_infix_op(&self) -> Option<(BinaryOp, u8, u8)> {
         match self.peek().kind {
             TokenKind::Ampersand => Some((BinaryOp::Concat, 2, 3)),
-            TokenKind::Plus => Some((BinaryOp::Add, 4, 5)),
-            TokenKind::Minus => Some((BinaryOp::Sub, 4, 5)),
-            TokenKind::Star => Some((BinaryOp::Mul, 6, 7)),
-            TokenKind::Slash => Some((BinaryOp::Div, 6, 7)),
-            TokenKind::StarStar => Some((BinaryOp::Pow, 10, 9)),
+            TokenKind::Word { sym, .. } if !self.declared_data_names.contains(&sym) => {
+                match self.kw_str(sym) {
+                    "B-OR" => Some((BinaryOp::BitOr, 4, 5)),
+                    "B-XOR" => Some((BinaryOp::BitXor, 6, 7)),
+                    "B-AND" => Some((BinaryOp::BitAnd, 8, 9)),
+                    _ => None,
+                }
+            }
+            TokenKind::Plus => Some((BinaryOp::Add, 10, 11)),
+            TokenKind::Minus => Some((BinaryOp::Sub, 10, 11)),
+            TokenKind::Star => Some((BinaryOp::Mul, 12, 13)),
+            TokenKind::Slash => Some((BinaryOp::Div, 12, 13)),
+            TokenKind::StarStar => Some((BinaryOp::Pow, 16, 15)),
             _ => None,
         }
     }
@@ -824,9 +902,31 @@ impl Parser<'_> {
             self.enter_depth()?;
             let start = self.current_span();
             self.advance();
+            self.skip_separators();
+            let next_is_paren_cond =
+                self.peek().kind == TokenKind::LParen && self.paren_contains_condition_syntax();
             let inner_res = self.parse_not_condition_with_origin();
             self.exit_depth();
             let (inner, orig) = inner_res?;
+            if !next_is_paren_cond
+                && let Condition::Relation {
+                    subject,
+                    op,
+                    mut rhs,
+                    span,
+                } = inner
+            {
+                flip_leftmost_abbrev_leaf(&mut rhs);
+                return Ok((
+                    Condition::Relation {
+                        subject,
+                        op,
+                        rhs,
+                        span: start.merge(span),
+                    },
+                    orig,
+                ));
+            }
             let span = start.merge(condition_span(&inner));
             Ok((
                 Condition::Not {
@@ -1085,9 +1185,9 @@ impl Parser<'_> {
     ) -> Result<(Condition, CondOrigin)> {
         if let Expr::Data(dref) = subject {
             let sym = dref.name.base;
-            let origin = if dref.subscripts.is_empty()
-                && dref.refmod.is_none()
-                && (!self.non_cond_data_names.contains(&sym) || self.condition_names.contains(&sym))
+            let origin = if dref.refmod.is_none()
+                && (self.condition_names.contains(&sym)
+                    || (dref.subscripts.is_empty() && !self.non_cond_data_names.contains(&sym)))
             {
                 CondOrigin::Boolean
             } else {
@@ -1252,12 +1352,13 @@ impl Parser<'_> {
     fn parse_abbrev_atom(&mut self) -> Result<AbbrevRhs> {
         let start = self.current_span();
         let _ = self.consume_word("IS");
-        let negated = if self.consume_word("NOT") {
-            NegationMode::Negated
-        } else {
-            NegationMode::Positive
+        let raw_not = self.consume_word("NOT");
+        let raw_op = self.try_eat_rel_op_without_not();
+        let (negated, op) = match (raw_not, raw_op) {
+            (true, Some(explicit_op)) => (NegationMode::Positive, Some(negate_rel_op(explicit_op))),
+            (true, None) => (NegationMode::Negated, None),
+            (false, other) => (NegationMode::Positive, other),
         };
-        let op = self.try_eat_rel_op_without_not();
         let object = self.parse_expr()?;
         let span = start.merge(object.span());
         Ok(AbbrevRhs::Leaf {
@@ -1642,6 +1743,24 @@ impl Parser<'_> {
 /// * `parser` - Active parser.
 fn lhs_dummy_sym(parser: &mut Parser<'_>) -> Result<coblang_common::SymbolId> {
     parser.interner.intern("__MISSING_METHOD")
+}
+
+/// Flips the [`NegationMode`] of the leftmost [`AbbrevRhs::Leaf`] in `rhs` so a leading
+/// logical `NOT` before an unparenthesized relation binds tighter than abbreviated `AND`/`OR`.
+///
+/// # Arguments
+///
+/// * `rhs` - Abbreviated relation right-hand tree to negate on its initial leaf.
+fn flip_leftmost_abbrev_leaf(rhs: &mut AbbrevRhs) {
+    match rhs {
+        AbbrevRhs::Leaf { negated, .. } => {
+            *negated = match *negated {
+                NegationMode::Positive => NegationMode::Negated,
+                NegationMode::Negated => NegationMode::Positive,
+            };
+        }
+        AbbrevRhs::Binary { lhs, .. } => flip_leftmost_abbrev_leaf(lhs),
+    }
 }
 
 /// Negates a [`RelOp`] under `NOT <rel_op>`.

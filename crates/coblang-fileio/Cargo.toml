@@ -9,5 +9,11 @@ description = "Pure-Rust COBOL SEQUENTIAL, LINE SEQUENTIAL, and RELATIVE file I/
 [dependencies]
 coblang-common.workspace = true
 
+[dev-dependencies]
+coblang-hir.workspace = true
+coblang-isam.workspace = true
+coblang-rt-abi.workspace = true
+coblang-rt-core.workspace = true
+
 [lints]
 workspace = true

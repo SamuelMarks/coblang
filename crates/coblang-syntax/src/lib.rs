@@ -1,5 +1,8 @@
 //! Context-sensitive COBOL lexer, four-division typed AST, and resilient recursive-descent/Pratt parser.
 
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+
 /// Four-division, UDF, and OO COBOL typed Abstract Syntax Tree definitions.
 pub mod ast;
 /// Context-sensitive COBOL lexical analyzer over preprocessed token streams.

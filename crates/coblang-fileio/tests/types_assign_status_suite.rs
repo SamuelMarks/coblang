@@ -10,22 +10,29 @@ use coblang_fileio::{
     AssignResolutionConfig, AssignResolutionOrigin, AssignSource, CloseDisposition,
     CloseTransitionOutcome, ConnectorLifecycle, ConnectorStateMachine, DeclarativePresence,
     EnvLookup, FileOrganization, InlineClausePresence, IoErrorContext, IoExceptionClass,
-    LineSequentialEnvOptions, LineTerminator, LiteralEnvPolicy, MapEnv, MutationPrecheckOutcome,
-    NullEscapePolicy, OpenMode, PostIoDispatch, PrecheckOutcome, PriorReadRecord, ProcessEnv,
-    RecordByteLen, RecordLayout, ReelMediumKind, RelativeSlotKey, ResolvedAssignTarget,
-    SequentialCursorState, StandardDevice, StartRelation, StatusCategory, StatusClausePresence,
-    TrailingSpacePolicy, VaryingHeaderFormat, VerbHandlerConfig, classify_io_error,
-    classify_storage_error, resolve_assign_target, resolve_post_io_action, status_descriptor,
-    write_status_bytes,
+    LineSequentialEnvOptions, LineTerminator, LiteralEnvPolicy, LockSharingMode, MapEnv,
+    MutationPrecheckOutcome, NullEscapePolicy, OpenMode, PostIoDispatch, PrecheckOutcome,
+    PriorReadRecord, ProcessEnv, RecordByteLen, RecordLayout, ReelMediumKind, RelativeSlotKey,
+    ResolvedAssignTarget, SequentialCursorState, StandardDevice, StartRelation, StatusCategory,
+    StatusClausePresence, TrailingSpacePolicy, VaryingHeaderFormat, VerbHandlerConfig,
+    classify_io_error, classify_storage_error, resolve_assign_target, resolve_post_io_action,
+    status_descriptor, write_status_bytes,
 };
 
-/// Verifies [`StartRelation`], [`RecordByteLen`], [`RecordLayout`], [`LineTerminator`], and [`RelativeSlotKey`].
+/// Verifies [`StartRelation`], [`LockSharingMode`], [`RecordByteLen`], [`RecordLayout`], [`LineTerminator`], and [`RelativeSlotKey`].
 #[test]
 fn domain_types_validation_and_relations() -> Result<()> {
     assert_eq!(ASCII_NUL, 0x00);
     assert_eq!(ASCII_LF, 0x0A);
     assert_eq!(ASCII_FF, 0x0C);
     assert_eq!(ASCII_CR, 0x0D);
+
+    assert!(!LockSharingMode::AllOther.is_exclusive());
+    assert!(LockSharingMode::AllOther.allows_write_open());
+    assert!(LockSharingMode::NoOther.is_exclusive());
+    assert!(LockSharingMode::NoOther.allows_write_open());
+    assert!(!LockSharingMode::ReadOnly.is_exclusive());
+    assert!(!LockSharingMode::ReadOnly.allows_write_open());
 
     assert!(StartRelation::Equal.matches_u64(5, 5));
     assert!(!StartRelation::Equal.matches_u64(5, 6));

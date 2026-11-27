@@ -16,9 +16,9 @@ use coblang_hir::{
 };
 use coblang_rt_core::exceptions::ExceptionCode;
 use coblang_syntax::ast::{
-    DataRef, DataRefModifier, ExhibitChangedMode, ExhibitNamedMode, Expr, LocaleDefaultKind,
-    LocaleSourceAst, Paragraph, ProcedureDivision, ProcedureSection, QualifiedName, Sentence, Stmt,
-    StopKind, UsingParam, ValidateDefaultSpec, ValidateStageFilter, ValidateStatusClause,
+    DataRef, ExhibitChangedMode, ExhibitNamedMode, Expr, LocaleDefaultKind, LocaleSourceAst,
+    Paragraph, ProcedureDivision, ProcedureSection, Sentence, Stmt, StopKind, UsingParam,
+    ValidateDefaultSpec, ValidateStageFilter, ValidateStatusClause,
 };
 
 use crate::layout::DataValidationRule;
@@ -330,7 +330,8 @@ fn lower_exhibit_always(
             ops.push(bytes_const(format!("{label} = ").as_bytes(), spec.span));
         }
         let (op_hir, _) = lower_expr_with_cat(op_ast, ctx);
-        ops.push(op_hir);
+        let disp_expr = coerce_exhibit_display_expr(&op_hir, spec.span, out, ctx);
+        ops.push(disp_expr);
     }
     out.push(HirStmt::Display {
         operands: ops,
@@ -338,6 +339,49 @@ fn lower_exhibit_always(
         advancing: HirAdvancing::AdvanceLine,
         span: spec.span,
     });
+}
+
+/// Coerces 9-digit signed `BinaryInt` operands (`PIC S9(9)` special registers such as `SORT-RETURN`
+/// and `RETURN-CODE`) into `LeadingSeparate` `NumericDisplay` so `EXHIBIT` prints `+000000000`.
+///
+/// # Arguments
+///
+/// * `op_hir` - Lowered [`HirExpr`] operand.
+/// * `span` - Enclosing `EXHIBIT` statement span.
+/// * `pre_stmts` - Output accumulator for preparatory `MOVE` statements.
+/// * `ctx` - Shared unit lowering context.
+fn coerce_exhibit_display_expr(
+    op_hir: &HirExpr,
+    span: SourceSpan,
+    pre_stmts: &mut Vec<HirStmt>,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> HirExpr {
+    if let HirExpr::Place(pl) = op_hir
+        && let HirType::BinaryInt {
+            digits,
+            scale,
+            sign: coblang_hir::Signedness::Signed,
+            byte_width: 4,
+            ..
+        } = pl.effective_ty
+        && digits.get() == 9
+        && scale == ScaleFactor::ZERO
+    {
+        let disp_ty = HirType::ZonedDecimal {
+            digits,
+            scale: ScaleFactor::ZERO,
+            sign: NumericSignSpec::SeparateLeading,
+            blank_zero: BlankZeroSpec::RetainZero,
+        };
+        let tmp_pl = alloc_temp_place(disp_ty, span, ctx);
+        pre_stmts.push(HirStmt::Move {
+            src: op_hir.clone(),
+            dst: tmp_pl.clone(),
+            span,
+        });
+        return HirExpr::Place(tmp_pl);
+    }
+    op_hir.clone()
 }
 
 /// Lowers stateful `EXHIBIT CHANGED [NAMED] expr ...` using per-site shadow Working-Storage state.
@@ -390,7 +434,8 @@ fn lower_exhibit_changed(
         if let Some(lbl) = label_opt {
             disp_ops.push(bytes_const(format!("{lbl} = ").as_bytes(), spec.span));
         }
-        disp_ops.push(op_hir.clone());
+        let disp_expr = coerce_exhibit_display_expr(&op_hir, spec.span, &mut print_seq, ctx);
+        disp_ops.push(disp_expr);
         print_seq.push(HirStmt::Display {
             operands: disp_ops,
             device,
@@ -743,11 +788,12 @@ pub(crate) fn lower_validate_stmt(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
+    let one_sym = ctx.interner.intern("1").unwrap_or(ctx.unit_name);
     for target in targets {
         let Some(root_pl) = resolve_place(target, ctx) else {
             continue;
         };
-        let subtree = collect_validate_subtree(root_pl, span, &ctx.layout.items);
+        let subtree = collect_validate_subtree(root_pl, one_sym, span, &ctx.layout.items);
         for item_pl in subtree {
             let rule = ctx
                 .layout
@@ -765,23 +811,38 @@ pub(crate) fn lower_validate_stmt(
 /// # Arguments
 ///
 /// * `root_pl` - Root target [`HirPlace`].
+/// * `one_sym` - Interned `"1"` symbol for default `1`-based table subscripts.
 /// * `span` - Enclosing statement span.
 /// * `items` - Program data items.
 #[must_use]
 fn collect_validate_subtree(
     root_pl: HirPlace,
+    one_sym: SymbolId,
     span: SourceSpan,
     items: &[coblang_hir::HirDataItem],
 ) -> Vec<HirPlace> {
     let mut out = vec![root_pl];
     let mut idx = 0_usize;
+    let one_sub = HirExpr::Const {
+        value: HirConstValue::Decimal {
+            text: one_sym,
+            scale: ScaleFactor::ZERO,
+            sign: HirDecimalSign::UnsignedOrEmbedded,
+        },
+        span,
+    };
     while let Some(cur_id) = out.get(idx).map(|p| p.item) {
         for it in items {
             if it.parent == Some(cur_id) && it.redefines.is_none() {
+                let subs = it
+                    .dimensions
+                    .iter()
+                    .map(|d| (one_sub.clone(), d.element_byte_stride))
+                    .collect();
                 out.push(HirPlace {
                     item: it.id,
                     static_offset: it.byte_offset,
-                    subscripts: Vec::new(),
+                    subscripts: subs,
                     refmod: None,
                     effective_ty: it.ty.clone(),
                     check_mask: ExceptionCheckMask::NONE,
@@ -807,19 +868,37 @@ fn resolve_path_place(
     ctx: &mut UnitLowerCtx<'_>,
 ) -> Option<HirPlace> {
     let base = path.first().copied().unwrap_or(ctx.unit_name);
-    let quals = path.get(1..).unwrap_or(&[]).to_vec();
-    let dref = DataRef {
-        modifier: DataRefModifier::Plain,
-        name: QualifiedName {
-            base,
-            qualifiers: quals,
-            span,
+    let quals = path.get(1..).unwrap_or(&[]);
+    let crate::symbols::ResolvedSymbol::DataItem(item_id) =
+        ctx.symtab
+            .resolve_symbol(ctx.scope, base, quals, span, ctx.interner, ctx.sink)?
+    else {
+        return None;
+    };
+    let one_sym = ctx.interner.intern("1").unwrap_or(ctx.unit_name);
+    let it = ctx.layout.items.get(item_id.as_u32() as usize)?;
+    let one_sub = HirExpr::Const {
+        value: HirConstValue::Decimal {
+            text: one_sym,
+            scale: ScaleFactor::ZERO,
+            sign: HirDecimalSign::UnsignedOrEmbedded,
         },
-        subscripts: Vec::new(),
-        refmod: None,
         span,
     };
-    resolve_place(&dref, ctx)
+    let subs = it
+        .dimensions
+        .iter()
+        .map(|d| (one_sub.clone(), d.element_byte_stride))
+        .collect();
+    Some(HirPlace {
+        item: it.id,
+        static_offset: it.byte_offset,
+        subscripts: subs,
+        refmod: None,
+        effective_ty: it.ty.clone(),
+        check_mask: ExceptionCheckMask::NONE,
+        span,
+    })
 }
 
 /// Emits the 5-stage ISO validation sequence for a single `item_pl` and its [`DataValidationRule`].

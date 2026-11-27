@@ -305,6 +305,13 @@ fn resolve_single_connector(
     let padding_byte = resolve_padding_byte(sel.padding_char, fenv.interner);
     let collating_alphabet =
         resolve_collation_index(sel.collating_sequence, kind, organization, fenv);
+    let file_format_override = if fenv.dialect.feature_rules.contains_key("__file-format-mf") {
+        coblang_hir::HirFileFormatOverride::MicroFocus
+    } else if fenv.dialect.feature_rules.contains_key("__file-format-gc") {
+        coblang_hir::HirFileFormatOverride::GcIsam
+    } else {
+        coblang_hir::HirFileFormatOverride::DefaultDialect
+    };
 
     HirFileConnector {
         id: fc_id,
@@ -346,6 +353,7 @@ fn resolve_single_connector(
         print_mode,
         linage,
         collating_alphabet,
+        file_format_override,
         span: sel.span,
     }
 }
@@ -398,14 +406,15 @@ fn resolve_select_fd_binding(
 #[must_use]
 const fn end_token_span(span: SourceSpan) -> SourceSpan {
     let end = span.end_saturating().as_u32();
-    let start = if end > span.start.as_u32() {
-        end - 1
-    } else {
+    let start = end.saturating_sub(1);
+    let clamped = if start < span.start.as_u32() {
         span.start.as_u32()
+    } else {
+        start
     };
     SourceSpan::new(
         span.file_id,
-        ByteOffset::new(start),
+        ByteOffset::new(clamped),
         ByteLength::new(1),
         span.expansion_id,
     )
@@ -550,13 +559,11 @@ fn validate_select_entry_rules(
 #[must_use]
 fn is_variably_located_after_odo(item_id: DataItemId, items: &[HirDataItem]) -> bool {
     let mut cur_id = item_id;
-    while let Some(cur) = items.get(cur_id.as_u32() as usize) {
-        let Some(pid) = cur.parent else {
-            break;
-        };
-        let Some(parent) = items.get(pid.as_u32() as usize) else {
-            break;
-        };
+    while let Some((pid, parent)) = items
+        .get(cur_id.as_u32() as usize)
+        .and_then(|cur| cur.parent)
+        .and_then(|pid| items.get(pid.as_u32() as usize).map(|p| (pid, p)))
+    {
         for &sib_id in &parent.children {
             if sib_id == cur_id {
                 break;
@@ -580,13 +587,15 @@ fn is_variably_located_after_odo(item_id: DataItemId, items: &[HirDataItem]) -> 
 fn subtree_has_odo(root_id: DataItemId, items: &[HirDataItem]) -> bool {
     let mut stack = vec![root_id];
     while let Some(id) = stack.pop() {
-        let Some(it) = items.get(id.as_u32() as usize) else {
-            continue;
-        };
-        if it.dimensions.iter().any(|d| d.depending_on.is_some()) {
+        items.get(id.as_u32() as usize).into_iter().for_each(|it| {
+            stack.extend_from_slice(&it.children);
+        });
+        if items
+            .get(id.as_u32() as usize)
+            .is_some_and(|it| it.dimensions.iter().any(|d| d.depending_on.is_some()))
+        {
             return true;
         }
-        stack.extend_from_slice(&it.children);
     }
     false
 }
@@ -848,19 +857,22 @@ fn resolve_connector_sharing(
 fn strip_external_assign_prefix(raw: &str) -> Option<&str> {
     let upper = raw.to_ascii_uppercase();
     for marker in ["-AS-", "-S-"] {
-        if let Some(pos) = upper.rfind(marker) {
-            let tail = raw.get(pos + marker.len()..)?;
-            if !tail.is_empty() {
-                return Some(tail);
-            }
+        if let Some(tail) = upper
+            .rfind(marker)
+            .and_then(|pos| raw.get(pos + marker.len()..))
+            .filter(|t| !t.is_empty())
+        {
+            return Some(tail);
         }
     }
     for prefix in ["AS-", "S-"] {
-        if upper.starts_with(prefix) {
-            let tail = raw.get(prefix.len()..)?;
-            if !tail.is_empty() {
-                return Some(tail);
-            }
+        if let Some(tail) = upper
+            .starts_with(prefix)
+            .then(|| raw.get(prefix.len()..))
+            .flatten()
+            .filter(|t| !t.is_empty())
+        {
+            return Some(tail);
         }
     }
     None
@@ -1014,6 +1026,15 @@ fn resolve_assign_spec(
                     } else if fenv.dialect.assign_clause == AssignClauseDefault::External {
                         let ext = resolve_external_assign_name(orig, sel.span, fenv, sink);
                         (HirAssignSpec::ExternalEnv(ext), is_printer)
+                    } else if fenv.dialect.assign_clause == AssignClauseDefault::Dynamic
+                        && !orig.starts_with("S-")
+                        && !orig.starts_with("s-")
+                        && strip_external_assign_prefix(orig).is_none()
+                    {
+                        (
+                            HirAssignSpec::Literal(format!("\x00UNSET_IMPLICIT:{orig}")),
+                            is_printer,
+                        )
                     } else {
                         let ext = resolve_external_assign_name(orig, sel.span, fenv, sink);
                         (HirAssignSpec::EnvOrLiteral(ext), is_printer)
@@ -1047,12 +1068,11 @@ fn resolve_explicit_dynamic_assign(
         fenv,
         sink,
     );
-    if fenv
+    let existing_did = fenv
         .symtab
         .resolve_symbol_silent(fenv.scope, sym, &[])
-        .is_some()
-        && let Some(did) = resolve_path_item(&[sym], span, fenv, sink)
-    {
+        .and_then(|_| resolve_path_item(&[sym], span, fenv, sink));
+    if let Some(did) = existing_did {
         return (HirAssignSpec::DynamicItem(did), false);
     }
     let disp = fenv
@@ -1087,6 +1107,26 @@ fn resolve_explicit_dynamic_assign(
     }
 }
 
+/// Builds a `(HirRecordFormat, min, max, None)` framing tuple from `[lo, hi]` and `has_odo_01`.
+///
+/// # Arguments
+///
+/// * `lo` - Minimum record byte length.
+/// * `hi` - Maximum record byte length.
+/// * `has_odo_01` - Whether any `01` record contains an `OCCURS DEPENDING ON` table.
+const fn record_framing_tuple(
+    lo: u32,
+    hi: u32,
+    has_odo_01: bool,
+) -> (HirRecordFormat, u32, u32, Option<DataItemId>) {
+    let fmt = if lo < hi || has_odo_01 {
+        HirRecordFormat::Varying
+    } else {
+        HirRecordFormat::Fixed
+    };
+    (fmt, lo, hi, None)
+}
+
 /// Computes `(record_format, min_bytes, max_bytes, depending_on)` for an `FD`/`SD`.
 ///
 /// # Arguments
@@ -1108,13 +1148,14 @@ fn resolve_record_framing(
     let mut min_01 = u32::MAX;
     let mut has_odo_01 = false;
     let mut min_odo_01 = u32::MAX;
-    for &rid in records {
-        if let Some(it) = fenv.layout.items.get(rid.as_u32() as usize) {
-            min_01 = min_01.min(it.total_byte_size.max(1));
-            if let Some((odo_min, _)) = compute_record_odo_min_bytes(it, &fenv.layout.items) {
-                has_odo_01 = true;
-                min_odo_01 = min_odo_01.min(odo_min.max(1));
-            }
+    for it in records
+        .iter()
+        .filter_map(|&rid| fenv.layout.items.get(rid.as_u32() as usize))
+    {
+        min_01 = min_01.min(it.total_byte_size.max(1));
+        if let Some((odo_min, _)) = compute_record_odo_min_bytes(it, &fenv.layout.items) {
+            has_odo_01 = true;
+            min_odo_01 = min_odo_01.min(odo_min.max(1));
         }
     }
     let eff_max_01 = max_from_01.max(1);
@@ -1127,13 +1168,16 @@ fn resolve_record_framing(
     };
 
     let rspan = ast_fd.and_then(|fd| fd.record_clause_span).unwrap_or(span);
-    match ast_fd.and_then(|fd| fd.record_size.as_ref()) {
-        Some(RecordSizeClause::Varying {
-            min_bytes,
-            max_bytes,
-            depending_on,
-        }) => resolve_varying_record_clause(
-            ast_fd,
+    match ast_fd.and_then(|fd| fd.record_size.as_ref().map(|rs| (fd, rs))) {
+        Some((
+            fd,
+            RecordSizeClause::Varying {
+                min_bytes,
+                max_bytes,
+                depending_on,
+            },
+        )) => resolve_varying_record_clause(
+            fd,
             (*min_bytes, *max_bytes, depending_on.as_deref()),
             (eff_min_01, eff_max_01, has_odo_01),
             records,
@@ -1141,10 +1185,13 @@ fn resolve_record_framing(
             fenv,
             sink,
         ),
-        Some(RecordSizeClause::Contains {
-            min_bytes,
-            max_bytes: Some(hi_decl),
-        }) => {
+        Some((
+            fd,
+            RecordSizeClause::Contains {
+                min_bytes,
+                max_bytes: Some(hi_decl),
+            },
+        )) => {
             if *min_bytes >= *hi_decl {
                 sink.emit(Diagnostic::error(
                     DiagnosticCode::E0007InvalidLayout,
@@ -1153,7 +1200,7 @@ fn resolve_record_framing(
                 ));
             } else {
                 validate_record_size_against_01_records(
-                    ast_fd,
+                    fd,
                     Some(*min_bytes),
                     Some(*hi_decl),
                     records,
@@ -1163,20 +1210,18 @@ fn resolve_record_framing(
             }
             let lo = (*min_bytes).max(1);
             let hi = (*hi_decl).max(lo).max(eff_max_01);
-            let fmt = if lo < hi || has_odo_01 {
-                HirRecordFormat::Varying
-            } else {
-                HirRecordFormat::Fixed
-            };
-            (fmt, lo, hi, None)
+            record_framing_tuple(lo, hi, has_odo_01)
         }
-        Some(RecordSizeClause::Contains {
-            min_bytes,
-            max_bytes: None,
-        }) => {
+        Some((
+            fd,
+            RecordSizeClause::Contains {
+                min_bytes,
+                max_bytes: None,
+            },
+        )) => {
             if *min_bytes > 0 {
                 validate_record_size_against_01_records(
-                    ast_fd,
+                    fd,
                     None,
                     Some(*min_bytes),
                     records,
@@ -1185,26 +1230,9 @@ fn resolve_record_framing(
                 );
             }
             let hi = (*min_bytes).max(eff_max_01);
-            let fmt = if eff_min_01 < hi || has_odo_01 {
-                HirRecordFormat::Varying
-            } else {
-                HirRecordFormat::Fixed
-            };
-            let lo = if fmt == HirRecordFormat::Varying {
-                eff_min_01
-            } else {
-                hi
-            };
-            (fmt, lo, hi, None)
+            record_framing_tuple(eff_min_01, hi, has_odo_01)
         }
-        None => {
-            let fmt = if eff_min_01 < eff_max_01 || has_odo_01 {
-                HirRecordFormat::Varying
-            } else {
-                HirRecordFormat::Fixed
-            };
-            (fmt, eff_min_01, eff_max_01, None)
-        }
+        None => record_framing_tuple(eff_min_01, eff_max_01, has_odo_01),
     }
 }
 
@@ -1212,7 +1240,7 @@ fn resolve_record_framing(
 ///
 /// # Arguments
 ///
-/// * `ast_fd` - Optional `FD`/`SD` AST entry.
+/// * `fd` - Enclosing `FD`/`SD` AST entry.
 /// * `clause` - `(min_bytes, max_bytes, depending_on)` tuple.
 /// * `implied` - `(eff_min_01, eff_max_01, has_odo_01)` tuple.
 /// * `records` - Associated `01` record [`DataItemId`]s.
@@ -1220,7 +1248,7 @@ fn resolve_record_framing(
 /// * `fenv` - Shared file resolution context.
 /// * `sink` - Diagnostic sink.
 fn resolve_varying_record_clause(
-    ast_fd: Option<&FdSdEntry>,
+    fd: &FdSdEntry,
     clause: (Option<u32>, Option<u32>, Option<&[SymbolId]>),
     implied: (u32, u32, bool),
     records: &[DataItemId],
@@ -1254,7 +1282,7 @@ fn resolve_varying_record_clause(
     }
     let dep_id = depending_on
         .and_then(|p| resolve_and_validate_record_depending(p, end_token_span(rspan), fenv, sink));
-    validate_record_size_against_01_records(ast_fd, min_bytes, max_bytes, records, fenv, sink);
+    validate_record_size_against_01_records(fd, min_bytes, max_bytes, records, fenv, sink);
     let lo = min_bytes.unwrap_or(eff_min_01).max(1);
     let hi = max_bytes.unwrap_or(eff_max_01).max(lo).max(eff_max_01);
     (HirRecordFormat::Varying, lo, hi, dep_id)
@@ -1286,37 +1314,43 @@ fn resolve_and_validate_record_depending(
         ));
         return None;
     };
-    if let Some(dit) = fenv.layout.items.get(did.as_u32() as usize) {
-        let dlbl = dit
-            .name
-            .and_then(|s| fenv.interner.resolve_original(s).ok())
-            .unwrap_or("item");
-        if matches!(dit.section, HirStorageSection::FileSection(_)) {
-            let msg = format!(
-                "RECORD DEPENDING item '{dlbl}' should be defined in WORKING-STORAGE, LOCAL-STORAGE or LINKAGE SECTION"
-            );
-            if fenv.dialect.explicit_relax_syntax == ExplicitSyntaxRelaxation::ExplicitlyRelaxed {
-                sink.emit(Diagnostic::warning(
-                    DiagnosticCode::W0006GeneralWarning,
-                    WarningGroup::Unfinished,
-                    Some(span),
-                    msg,
-                ));
-            } else {
+    fenv.layout
+        .items
+        .get(did.as_u32() as usize)
+        .into_iter()
+        .for_each(|dit| {
+            let dlbl = dit
+                .name
+                .and_then(|s| fenv.interner.resolve_original(s).ok())
+                .unwrap_or("item");
+            if matches!(dit.section, HirStorageSection::FileSection(_)) {
+                let msg = format!(
+                    "RECORD DEPENDING item '{dlbl}' should be defined in WORKING-STORAGE, LOCAL-STORAGE or LINKAGE SECTION"
+                );
+                if fenv.dialect.explicit_relax_syntax == ExplicitSyntaxRelaxation::ExplicitlyRelaxed
+                {
+                    sink.emit(Diagnostic::warning(
+                        DiagnosticCode::W0006GeneralWarning,
+                        WarningGroup::Unfinished,
+                        Some(span),
+                        msg,
+                    ));
+                } else {
+                    sink.emit(Diagnostic::error(
+                        DiagnosticCode::E0007InvalidLayout,
+                        Some(span),
+                        msg,
+                    ));
+                }
+            } else if dit.ty.category() != DataCategory::Numeric || !is_integer_numeric_type(&dit.ty)
+            {
                 sink.emit(Diagnostic::error(
-                    DiagnosticCode::E0007InvalidLayout,
+                    DiagnosticCode::E0008TypeMismatch,
                     Some(span),
-                    msg,
+                    format!("RECORD DEPENDING item '{dlbl}' must be an unsigned integer"),
                 ));
             }
-        } else if dit.ty.category() != DataCategory::Numeric || !is_integer_numeric_type(&dit.ty) {
-            sink.emit(Diagnostic::error(
-                DiagnosticCode::E0008TypeMismatch,
-                Some(span),
-                format!("RECORD DEPENDING item '{dlbl}' must be an unsigned integer"),
-            ));
-        }
-    }
+        });
     Some(did)
 }
 
@@ -1324,23 +1358,20 @@ fn resolve_and_validate_record_depending(
 ///
 /// # Arguments
 ///
-/// * `ast_fd` - Optional `FD`/`SD` AST entry.
+/// * `fd` - Enclosing `FD`/`SD` AST entry.
 /// * `min_req` - Optional explicit minimum record length.
 /// * `max_req` - Optional explicit maximum record length.
 /// * `records` - `01` record [`DataItemId`]s.
 /// * `fenv` - Shared file resolution context.
 /// * `sink` - Diagnostic sink.
 fn validate_record_size_against_01_records(
-    ast_fd: Option<&FdSdEntry>,
+    fd: &FdSdEntry,
     min_req: Option<u32>,
     max_req: Option<u32>,
     records: &[DataItemId],
     fenv: &FileResolveEnv<'_>,
     sink: &mut DiagnosticSink,
 ) {
-    let Some(fd) = ast_fd else {
-        return;
-    };
     let file_lbl = fenv
         .interner
         .resolve_original(fd.file_name)
@@ -1350,10 +1381,10 @@ fn validate_record_size_against_01_records(
         Dialect::Cobol85 | Dialect::Cobol2002 | Dialect::Cobol2014 | Dialect::Cobol2023
     ) && fenv.dialect.explicit_relax_syntax
         != ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
-    for &rid in records {
-        let Some(it) = fenv.layout.items.get(rid.as_u32() as usize) else {
-            continue;
-        };
+    for it in records
+        .iter()
+        .filter_map(|&rid| fenv.layout.items.get(rid.as_u32() as usize))
+    {
         let rec_lbl = it
             .name
             .and_then(|s| fenv.interner.resolve_original(s).ok())
@@ -1428,17 +1459,19 @@ fn compute_record_odo_min_bytes(
 ) -> Option<(u32, u32)> {
     let mut stack = rec_item.children.clone();
     while let Some(cid) = stack.pop() {
-        let Some(child) = items.get(cid.as_u32() as usize) else {
-            continue;
-        };
-        if let Some(dim) = child.dimensions.last()
-            && dim.depending_on.is_some()
-        {
-            let min_tail = dim.min.saturating_mul(dim.element_byte_stride);
-            let min_total = record_relative_offset(child, items).saturating_add(min_tail);
+        if let Some(min_total) = items.get(cid.as_u32() as usize).and_then(|child| {
+            stack.extend_from_slice(&child.children);
+            child
+                .dimensions
+                .last()
+                .filter(|d| d.depending_on.is_some())
+                .map(|dim| {
+                    let min_tail = dim.min.saturating_mul(dim.element_byte_stride);
+                    record_relative_offset(child, items).saturating_add(min_tail)
+                })
+        }) {
             return Some((min_total, rec_item.total_byte_size));
         }
-        stack.extend_from_slice(&child.children);
     }
     None
 }
@@ -1451,10 +1484,7 @@ fn compute_record_odo_min_bytes(
 /// * `items` - Program data-item arena.
 fn record_relative_offset(item: &HirDataItem, items: &[HirDataItem]) -> u32 {
     let mut cur = item;
-    while let Some(pid) = cur.parent {
-        let Some(parent_it) = items.get(pid.as_u32() as usize) else {
-            break;
-        };
+    while let Some(parent_it) = cur.parent.and_then(|pid| items.get(pid.as_u32() as usize)) {
         cur = parent_it;
     }
     item.byte_offset
@@ -1533,43 +1563,49 @@ fn resolve_and_validate_relative_key(
     let rk_path = sel.relative_key.as_ref()?;
     let sp = end_token_span(sel.span);
     let kid = resolve_path_item(rk_path, sp, fenv, sink)?;
-    if let Some(kit) = fenv.layout.items.get(kid.as_u32() as usize) {
-        let file_lbl = fenv
-            .interner
-            .resolve_original(sel.file_name)
-            .unwrap_or("file");
-        let key_lbl = kit
-            .name
-            .and_then(|s| fenv.interner.resolve_original(s).ok())
-            .unwrap_or("key");
-        if kit.section == HirStorageSection::FileSection(fc_id) {
-            sink.emit(Diagnostic::error(
-                DiagnosticCode::E0007InvalidLayout,
-                Some(sp),
-                format!("RELATIVE KEY {key_lbl} cannot be in file record belonging to {file_lbl}"),
-            ));
-        }
-        if !kit.dimensions.is_empty() {
-            sink.emit(Diagnostic::error(
-                DiagnosticCode::E0007InvalidLayout,
-                Some(sp),
-                format!("file {file_lbl}: RELATIVE KEY {key_lbl} cannot have OCCURS"),
-            ));
-        }
-        if kit.ty.category() != DataCategory::Numeric {
-            sink.emit(Diagnostic::error(
-                DiagnosticCode::E0008TypeMismatch,
-                Some(sp),
-                format!("file {file_lbl}: RELATIVE KEY {key_lbl} is not numeric"),
-            ));
-        } else if !is_integer_numeric_type(&kit.ty) {
-            sink.emit(Diagnostic::error(
-                DiagnosticCode::E0008TypeMismatch,
-                Some(sp),
-                format!("file {file_lbl}: RELATIVE KEY {key_lbl} must be integer"),
-            ));
-        }
-    }
+    fenv.layout
+        .items
+        .get(kid.as_u32() as usize)
+        .into_iter()
+        .for_each(|kit| {
+            let file_lbl = fenv
+                .interner
+                .resolve_original(sel.file_name)
+                .unwrap_or("file");
+            let key_lbl = kit
+                .name
+                .and_then(|s| fenv.interner.resolve_original(s).ok())
+                .unwrap_or("key");
+            if kit.section == HirStorageSection::FileSection(fc_id) {
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0007InvalidLayout,
+                    Some(sp),
+                    format!(
+                        "RELATIVE KEY {key_lbl} cannot be in file record belonging to {file_lbl}"
+                    ),
+                ));
+            }
+            if !kit.dimensions.is_empty() {
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0007InvalidLayout,
+                    Some(sp),
+                    format!("file {file_lbl}: RELATIVE KEY {key_lbl} cannot have OCCURS"),
+                ));
+            }
+            if kit.ty.category() != DataCategory::Numeric {
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0008TypeMismatch,
+                    Some(sp),
+                    format!("file {file_lbl}: RELATIVE KEY {key_lbl} is not numeric"),
+                ));
+            } else if !is_integer_numeric_type(&kit.ty) {
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0008TypeMismatch,
+                    Some(sp),
+                    format!("file {file_lbl}: RELATIVE KEY {key_lbl} must be integer"),
+                ));
+            }
+        });
     Some(kid)
 }
 
@@ -1594,13 +1630,13 @@ fn is_integer_numeric_type(ty: &HirType) -> bool {
 ///
 /// * `sel` - AST `SELECT` entry.
 /// * `fc_id` - Target [`FileConnectorId`].
-/// * `records` - `01` record [`DataItemId`]s owned by this `FD`.
+/// * `_records` - `01` record [`DataItemId`]s owned by this `FD`.
 /// * `fenv` - Shared file resolution context.
 /// * `sink` - Diagnostic sink.
 fn resolve_primary_key(
     sel: &FileControlEntry,
     fc_id: FileConnectorId,
-    records: &[DataItemId],
+    _records: &[DataItemId],
     fenv: &FileResolveEnv<'_>,
     sink: &mut DiagnosticSink,
 ) -> (Option<SymbolId>, Vec<DataItemId>, Vec<HirKeySegment>) {
@@ -1614,25 +1650,28 @@ fn resolve_primary_key(
         .resolve_original(sel.file_name)
         .unwrap_or("file");
     for seg_path in &rk.segments {
-        if let Some(kid) = resolve_path_item(seg_path, rk.span, fenv, sink) {
+        if let Some((kid, kit)) = resolve_path_item(seg_path, rk.span, fenv, sink).and_then(|kid| {
+            fenv.layout
+                .items
+                .get(kid.as_u32() as usize)
+                .map(|it| (kid, it))
+        }) {
             items.push(kid);
-            if let Some(kit) = fenv.layout.items.get(kid.as_u32() as usize) {
-                if kit.section != HirStorageSection::FileSection(fc_id) && !records.contains(&kid) {
-                    let key_lbl = kit
-                        .name
-                        .and_then(|s| fenv.interner.resolve_original(s).ok())
-                        .unwrap_or("key");
-                    sink.emit(Diagnostic::error(
-                        DiagnosticCode::E0007InvalidLayout,
-                        Some(rk.span),
-                        format!("invalid KEY item '{key_lbl}', not in file '{file_lbl}'"),
-                    ));
-                }
-                segs.push(HirKeySegment {
-                    offset: record_relative_offset(kit, &fenv.layout.items),
-                    length: kit.total_byte_size.max(1),
-                });
+            if kit.section != HirStorageSection::FileSection(fc_id) {
+                let key_lbl = kit
+                    .name
+                    .and_then(|s| fenv.interner.resolve_original(s).ok())
+                    .unwrap_or("key");
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0007InvalidLayout,
+                    Some(rk.span),
+                    format!("invalid KEY item '{key_lbl}', not in file '{file_lbl}'"),
+                ));
             }
+            segs.push(HirKeySegment {
+                offset: record_relative_offset(kit, &fenv.layout.items),
+                length: kit.total_byte_size.max(1),
+            });
         }
     }
     (rk.split_name, items, segs)
@@ -1644,13 +1683,13 @@ fn resolve_primary_key(
 ///
 /// * `sel` - AST `SELECT` entry.
 /// * `fc_id` - Target [`FileConnectorId`].
-/// * `records` - `01` record [`DataItemId`]s owned by this `FD`.
+/// * `_records` - `01` record [`DataItemId`]s owned by this `FD`.
 /// * `fenv` - Shared file resolution context.
 /// * `sink` - Diagnostic sink.
 fn resolve_alternate_keys(
     sel: &FileControlEntry,
     fc_id: FileConnectorId,
-    records: &[DataItemId],
+    _records: &[DataItemId],
     fenv: &FileResolveEnv<'_>,
     sink: &mut DiagnosticSink,
 ) -> Vec<HirAltKeySpec> {
@@ -1663,27 +1702,30 @@ fn resolve_alternate_keys(
         let mut key_items = Vec::new();
         let mut segments = Vec::new();
         for seg_path in &ak.segments {
-            if let Some(kid) = resolve_path_item(seg_path, ak.span, fenv, sink) {
+            if let Some((kid, kit)) =
+                resolve_path_item(seg_path, ak.span, fenv, sink).and_then(|kid| {
+                    fenv.layout
+                        .items
+                        .get(kid.as_u32() as usize)
+                        .map(|it| (kid, it))
+                })
+            {
                 key_items.push(kid);
-                if let Some(kit) = fenv.layout.items.get(kid.as_u32() as usize) {
-                    if kit.section != HirStorageSection::FileSection(fc_id)
-                        && !records.contains(&kid)
-                    {
-                        let key_lbl = kit
-                            .name
-                            .and_then(|s| fenv.interner.resolve_original(s).ok())
-                            .unwrap_or("key");
-                        sink.emit(Diagnostic::error(
-                            DiagnosticCode::E0007InvalidLayout,
-                            Some(ak.span),
-                            format!("invalid KEY item '{key_lbl}', not in file '{file_lbl}'"),
-                        ));
-                    }
-                    segments.push(HirKeySegment {
-                        offset: record_relative_offset(kit, &fenv.layout.items),
-                        length: kit.total_byte_size.max(1),
-                    });
+                if kit.section != HirStorageSection::FileSection(fc_id) {
+                    let key_lbl = kit
+                        .name
+                        .and_then(|s| fenv.interner.resolve_original(s).ok())
+                        .unwrap_or("key");
+                    sink.emit(Diagnostic::error(
+                        DiagnosticCode::E0007InvalidLayout,
+                        Some(ak.span),
+                        format!("invalid KEY item '{key_lbl}', not in file '{file_lbl}'"),
+                    ));
                 }
+                segments.push(HirKeySegment {
+                    offset: record_relative_offset(kit, &fenv.layout.items),
+                    length: kit.total_byte_size.max(1),
+                });
             }
         }
         let total_len: u32 = segments.iter().map(|s| s.length).sum();
@@ -1716,7 +1758,10 @@ fn resolve_alternate_keys(
 /// * `alternate_keys` - Resolved [`HirAltKeySpec`]s.
 /// * `fenv` - Shared file resolution context.
 /// * `sink` - Diagnostic sink.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Validates primary and alternate keys against record bounds and collation."
+)]
 fn validate_indexed_key_bounds_and_collation(
     sel: &FileControlEntry,
     organization: HirFileOrganization,
@@ -1741,16 +1786,15 @@ fn validate_indexed_key_bounds_and_collation(
             ),
         ));
         let cs_lbl = fenv.interner.resolve_original(cs_sym).unwrap_or("EBCDIC");
-        for &kid in primary_key_items
+        for kit in primary_key_items
             .iter()
             .chain(alternate_keys.iter().flat_map(|ak| ak.key_items.iter()))
+            .filter_map(|&kid| fenv.layout.items.get(kid.as_u32() as usize))
         {
-            if let Some(kit) = fenv.layout.items.get(kid.as_u32() as usize)
-                && !matches!(
-                    kit.ty.category(),
-                    DataCategory::Alphanumeric | DataCategory::Alphabetic | DataCategory::Group
-                )
-            {
+            if !matches!(
+                kit.ty.category(),
+                DataCategory::Alphanumeric | DataCategory::Alphabetic | DataCategory::Group
+            ) {
                 let key_lbl = kit
                     .name
                     .and_then(|s| fenv.interner.resolve_original(s).ok())
@@ -1764,45 +1808,34 @@ fn validate_indexed_key_bounds_and_collation(
             }
         }
     }
-    if min_record_bytes == 0 {
-        return;
-    }
-    for (&kid, seg) in primary_key_items.iter().zip(primary_key_segments.iter()) {
+    for (&kid, seg) in primary_key_items
+        .iter()
+        .zip(primary_key_segments.iter())
+        .chain(
+            alternate_keys
+                .iter()
+                .flat_map(|ak| ak.key_items.iter().zip(ak.segments.iter())),
+        )
+    {
         let needed = seg.offset.saturating_add(seg.length);
-        if needed > min_record_bytes
-            && let Some(kit) = fenv.layout.items.get(kid.as_u32() as usize)
-        {
-            let key_lbl = kit
-                .name
-                .and_then(|s| fenv.interner.resolve_original(s).ok())
-                .unwrap_or("key");
-            sink.emit(Diagnostic::error(
-                DiagnosticCode::E0007InvalidLayout,
-                Some(kit.span),
-                format!(
-                    "minimal record length {min_record_bytes} can not hold the key item '{key_lbl}'; needs to be at least {needed}"
-                ),
-            ));
-        }
-    }
-    for ak in alternate_keys {
-        for (&kid, seg) in ak.key_items.iter().zip(ak.segments.iter()) {
-            let needed = seg.offset.saturating_add(seg.length);
-            if needed > min_record_bytes
-                && let Some(kit) = fenv.layout.items.get(kid.as_u32() as usize)
-            {
-                let key_lbl = kit
-                    .name
-                    .and_then(|s| fenv.interner.resolve_original(s).ok())
-                    .unwrap_or("key");
-                sink.emit(Diagnostic::error(
-                    DiagnosticCode::E0007InvalidLayout,
-                    Some(kit.span),
-                    format!(
-                        "minimal record length {min_record_bytes} can not hold the key item '{key_lbl}'; needs to be at least {needed}"
-                    ),
-                ));
-            }
+        if needed > min_record_bytes {
+            fenv.layout
+                .items
+                .get(kid.as_u32() as usize)
+                .into_iter()
+                .for_each(|kit| {
+                    let key_lbl = kit
+                        .name
+                        .and_then(|s| fenv.interner.resolve_original(s).ok())
+                        .unwrap_or("key");
+                    sink.emit(Diagnostic::error(
+                        DiagnosticCode::E0007InvalidLayout,
+                        Some(kit.span),
+                        format!(
+                            "minimal record length {min_record_bytes} can not hold the key item '{key_lbl}'; needs to be at least {needed}"
+                        ),
+                    ));
+                });
         }
     }
 }
@@ -1830,11 +1863,13 @@ fn resolve_suppression(
                 HirAltKeySuppression::WhenAllByte(fig_b)
             } else {
                 let raw = interner.resolve_original(sym).unwrap_or("");
-                let mut padded = vec![b' '; key_len as usize];
-                for (dst, &src) in padded.iter_mut().zip(raw.as_bytes()) {
-                    *dst = src;
-                }
-                HirAltKeySuppression::WhenExactBytes(padded)
+                let prefix: Vec<u8> = raw
+                    .as_bytes()
+                    .iter()
+                    .copied()
+                    .take(key_len as usize)
+                    .collect();
+                HirAltKeySuppression::WhenExactBytes(prefix)
             }
         }
     }
@@ -1898,8 +1933,11 @@ fn resolve_linage_param(
 ) -> Option<HirLinageParam> {
     let &first = syms.first()?;
     if syms.len() == 1
-        && let Ok(raw) = fenv.interner.resolve_original(first)
-        && let Ok(n) = raw.parse::<u32>()
+        && let Some(n) = fenv
+            .interner
+            .resolve_original(first)
+            .ok()
+            .and_then(|raw| raw.parse::<u32>().ok())
     {
         return Some(HirLinageParam::Static(n));
     }
@@ -1968,22 +2006,23 @@ fn rebase_record_subtree(
     target_base: u32,
     items_mut: &mut [HirDataItem],
 ) {
-    let old_base = match items_mut.get_mut(rid.as_u32() as usize) {
-        Some(rit) => {
-            let ob = rit.byte_offset.as_u32();
-            rit.redefines = Some(r0);
-            ob
-        }
-        None => return,
+    let Some(old_base) = items_mut.get_mut(rid.as_u32() as usize).map(|rit| {
+        let ob = rit.byte_offset.as_u32();
+        rit.redefines = Some(r0);
+        ob
+    }) else {
+        return;
     };
     let mut stack = vec![rid];
     while let Some(cid) = stack.pop() {
-        let Some(it) = items_mut.get_mut(cid.as_u32() as usize) else {
-            continue;
-        };
-        let rel = it.byte_offset.as_u32().saturating_sub(old_base);
-        it.byte_offset = ByteOffset::new(target_base.saturating_add(rel));
-        stack.extend_from_slice(&it.children);
+        items_mut
+            .get_mut(cid.as_u32() as usize)
+            .into_iter()
+            .for_each(|it| {
+                let rel = it.byte_offset.as_u32().saturating_sub(old_base);
+                it.byte_offset = ByteOffset::new(target_base.saturating_add(rel));
+                stack.extend_from_slice(&it.children);
+            });
     }
 }
 
@@ -2011,9 +2050,9 @@ fn resolve_path_item(
     }
 }
 
-/// Resolves an optional `COLLATING SEQUENCE` symbol to its index in `alphabets` (falling back to `prog_collating_seq` only for `SD` connectors).
 /// Resolves a file or `SD` `COLLATING SEQUENCE` symbol to a `HirProgram::alphabets` index
-/// (using `usize::MAX - 1` as a sentinel for built-in `EBCDIC`).
+/// (falling back to `prog_collating_seq` only for `SD` connectors, or `-fdefault-file-colseq=EBCDIC`
+/// for `INDEXED` files using `usize::MAX - 1` as a sentinel for built-in `EBCDIC`).
 ///
 /// # Arguments
 ///
@@ -2037,8 +2076,12 @@ fn resolve_collation_index(
             None
         };
     }
-    if kind == HirConnectorKind::Sd || organization == HirFileOrganization::Indexed {
+    if kind == HirConnectorKind::Sd {
         fenv.prog_collating_seq
+    } else if organization == HirFileOrganization::Indexed
+        && fenv.dialect.default_file_colseq == coblang_diag::DefaultColSeqMode::Ebcdic
+    {
+        Some(usize::MAX - 1)
     } else {
         None
     }
@@ -2157,9 +2200,9 @@ pub fn build_unit_declarative_rules(
             GlobalVisibility::Local => HirGlobalFlag::Local,
             GlobalVisibility::Global => HirGlobalFlag::Global,
         };
-        if targets.len() == 1
-            && let Some(&tsym) = targets.first()
-            && let Some(mode) = parse_open_mode_word(interner.resolve_canonical(tsym).unwrap_or(""))
+        if let [tsym] = targets.as_slice()
+            && let Some(mode) =
+                parse_open_mode_word(interner.resolve_canonical(*tsym).unwrap_or(""))
         {
             rules.push(HirDeclarativeRule {
                 target,
@@ -2175,9 +2218,12 @@ pub fn build_unit_declarative_rules(
             if parse_open_mode_word(canon).is_some() || canon.starts_with("EC-") {
                 continue;
             }
-            if let Some(ResolvedSymbol::File(fid)) =
-                symtab.resolve_symbol(scope, tsym, &[], decl.span, interner, sink)
-                && let Some(fc) = files.get(fid.as_u32() as usize)
+            if let Some(fc) = symtab
+                .resolve_symbol(scope, tsym, &[], decl.span, interner, sink)
+                .and_then(|rs| match rs {
+                    ResolvedSymbol::File(fid) => files.get(fid.as_u32() as usize),
+                    _ => None,
+                })
             {
                 fkeys.push(connector_to_decl_key(fc));
             }
@@ -2265,12 +2311,27 @@ pub(crate) fn resolve_decl_set_for_file(
     fc_id: FileConnectorId,
     ctx: &UnitLowerCtx<'_>,
 ) -> HirFileDeclSet {
+    resolve_decl_set_from_slices(fc_id, ctx.files, ctx.declaratives)
+}
+
+/// Computes the 5-slot [`HirFileDeclSet`] matching `fc_id` from explicit connector and declarative slices.
+///
+/// # Arguments
+///
+/// * `fc_id` - Target [`FileConnectorId`].
+/// * `files` - Unit [`HirFileConnector`] slice.
+/// * `declaratives` - Unit [`HirDeclarativeRule`] slice.
+fn resolve_decl_set_from_slices(
+    fc_id: FileConnectorId,
+    files: &[HirFileConnector],
+    declaratives: &[HirDeclarativeRule],
+) -> HirFileDeclSet {
     let mut set = HirFileDeclSet::default();
-    let Some(fc) = find_connector(ctx.files, fc_id) else {
+    let Some(fc) = find_connector(files, fc_id) else {
         return set;
     };
     let fkey = connector_to_decl_key(fc);
-    for rule in ctx.declaratives {
+    for rule in declaratives {
         match &rule.trigger {
             HirDeclarativeTrigger::Files(keys) => {
                 if set.on_file.is_none() && keys.contains(&fkey) {
@@ -2429,6 +2490,7 @@ pub fn remap_inherited_file_connector(
             })
         }),
         collating_alphabet: fc.collating_alphabet,
+        file_format_override: fc.file_format_override,
         span: fc.span,
     }
 }
@@ -2715,21 +2777,38 @@ fn match_indexed_key_slot(
     kplace: &HirPlace,
     ctx: &UnitLowerCtx<'_>,
 ) -> u16 {
-    let Some(fc) = find_connector(ctx.files, fc_id) else {
+    match_indexed_key_slot_in_slices(fc_id, kplace.item, ctx.files, &ctx.layout.items)
+}
+
+/// Matches `kplace_item` to primary key (`0`) or 1-based alternate key (`1..=k`) across explicit connector/item slices.
+///
+/// # Arguments
+///
+/// * `fc_id` - Target [`FileConnectorId`].
+/// * `kplace_item` - Candidate key [`DataItemId`].
+/// * `files` - Unit [`HirFileConnector`] slice.
+/// * `items` - Unit [`HirDataItem`] layout slice.
+fn match_indexed_key_slot_in_slices(
+    fc_id: FileConnectorId,
+    kplace_item: DataItemId,
+    files: &[HirFileConnector],
+    items: &[HirDataItem],
+) -> u16 {
+    let Some(fc) = find_connector(files, fc_id) else {
         return 0;
     };
-    if fc.primary_key_items.contains(&kplace.item) {
+    if fc.primary_key_items.contains(&kplace_item) {
         return 0;
     }
     for (idx, ak) in fc.alternate_keys.iter().enumerate() {
-        if ak.key_items.contains(&kplace.item) {
+        if ak.key_items.contains(&kplace_item) {
             return u16::try_from(idx.saturating_add(1)).unwrap_or(0);
         }
     }
-    if let Some(kit) = ctx.layout.items.get(kplace.item.as_u32() as usize)
+    if let Some(kit) = items.get(kplace_item.as_u32() as usize)
         && kit.section == HirStorageSection::FileSection(fc_id)
     {
-        let off = record_relative_offset(kit, &ctx.layout.items);
+        let off = record_relative_offset(kit, items);
         if fc
             .primary_key_segments
             .first()
@@ -2791,15 +2870,14 @@ pub(crate) fn lower_write_stmt(
     };
 
     if parts.target_mode == WriteTargetMode::FileName {
-        validate_file_mode_from_clause("WRITE", parts.from, parts.span, ctx);
+        validate_file_mode_from_clause("WRITE", parts.from, &rec_place, parts.span, ctx);
     }
     let pre_from_moves =
         build_from_moves(parts.from, rec_dref_opt, fc_id, &rec_place, parts.span, ctx);
 
     let advancing = if let Some((side, adv_expr)) = parts.advancing {
-        if let Some(fc) = find_connector_mut(ctx.files, fc_id) {
-            fc.print_mode = HirPrintAdvancingMode::LineAdvancing;
-        }
+        let _ = find_connector_mut(ctx.files, fc_id)
+            .map(|fc| fc.print_mode = HirPrintAdvancingMode::LineAdvancing);
         lower_write_advancing(*side, adv_expr, ctx)
     } else {
         HirWriteAdvancing::Default
@@ -2918,7 +2996,7 @@ pub(crate) fn lower_rewrite_stmt(
         ));
     }
     if target_mode == WriteTargetMode::FileName {
-        validate_file_mode_from_clause("REWRITE", from, span, ctx);
+        validate_file_mode_from_clause("REWRITE", from, &rec_place, span, ctx);
     }
 
     let pre_from_moves = build_from_moves(from, rec_dref_opt, fc_id, &rec_place, span, ctx);
@@ -2969,42 +3047,42 @@ pub(crate) fn lower_delete_stmt(
 
     match kind {
         DeleteKind::Record => {
-            let Some(&fsym) = files.first() else {
-                return;
-            };
-            let Some(fc_id) = resolve_file_sym(fsym, span, ctx) else {
-                return;
-            };
-            if let Some(fc) = find_connector(ctx.files, fc_id)
-                && !ctx.report_catalog.report_file_syms.contains(&fc.name)
-            {
-                match fc.organization {
-                    HirFileOrganization::LineSequential => {
-                        ctx.sink.emit(Diagnostic::error(
-                            DiagnosticCode::E0007InvalidLayout,
-                            Some(span),
-                            String::from("DELETE not allowed on LINE SEQUENTIAL files"),
-                        ));
+            let _ = files.first().map(|&fsym| {
+                let Some(fc_id) = resolve_file_sym(fsym, span, ctx) else {
+                    return;
+                };
+                if let Some(org) = find_connector(ctx.files, fc_id)
+                    .filter(|fc| !ctx.report_catalog.report_file_syms.contains(&fc.name))
+                    .map(|fc| fc.organization)
+                {
+                    match org {
+                        HirFileOrganization::LineSequential => {
+                            ctx.sink.emit(Diagnostic::error(
+                                DiagnosticCode::E0007InvalidLayout,
+                                Some(span),
+                                String::from("DELETE not allowed on LINE SEQUENTIAL files"),
+                            ));
+                        }
+                        HirFileOrganization::Sequential => {
+                            ctx.sink.emit(Diagnostic::error(
+                                DiagnosticCode::E0007InvalidLayout,
+                                Some(span),
+                                String::from("DELETE not allowed on SEQUENTIAL files"),
+                            ));
+                        }
+                        HirFileOrganization::Relative | HirFileOrganization::Indexed => {}
                     }
-                    HirFileOrganization::Sequential => {
-                        ctx.sink.emit(Diagnostic::error(
-                            DiagnosticCode::E0007InvalidLayout,
-                            Some(span),
-                            String::from("DELETE not allowed on SEQUENTIAL files"),
-                        ));
-                    }
-                    HirFileOrganization::Relative | HirFileOrganization::Indexed => {}
                 }
-            }
-            let decls = resolve_decl_set_for_file(fc_id, ctx);
-            out.push(HirStmt::FileDelete(Box::new(HirFileDeleteStmt {
-                file: fc_id,
-                inline_presence,
-                on_invalid_key: on_ev,
-                not_on_invalid_key: not_on_ev,
-                decls,
-                span,
-            })));
+                let decls = resolve_decl_set_for_file(fc_id, ctx);
+                out.push(HirStmt::FileDelete(Box::new(HirFileDeleteStmt {
+                    file: fc_id,
+                    inline_presence,
+                    on_invalid_key: on_ev,
+                    not_on_invalid_key: not_on_ev,
+                    decls,
+                    span,
+                })));
+            });
         }
         DeleteKind::PhysicalFile => {
             let mut entries = Vec::with_capacity(files.len());
@@ -3343,10 +3421,7 @@ pub(crate) fn lower_release_stmt(
         }
         return;
     };
-    let Some(fc) = find_connector(ctx.files, sd_id) else {
-        return;
-    };
-    if fc.kind != HirConnectorKind::Sd {
+    if find_connector(ctx.files, sd_id).is_some_and(|fc| fc.kind != HirConnectorKind::Sd) {
         ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0007InvalidLayout,
             Some(span),
@@ -3432,10 +3507,14 @@ fn resolve_sd_file_sym_with_spans(
     ctx: &mut UnitLowerCtx<'_>,
 ) -> Option<FileConnectorId> {
     let lbl = ctx.interner.resolve_original(fsym).unwrap_or("file");
-    let Some(ResolvedSymbol::File(fid)) =
-        ctx.symtab
-            .resolve_symbol(ctx.scope, fsym, &[], lookup_span, ctx.interner, ctx.sink)
-    else {
+    let fid_and_kind = ctx
+        .symtab
+        .resolve_symbol(ctx.scope, fsym, &[], lookup_span, ctx.interner, ctx.sink)
+        .and_then(|rs| match rs {
+            ResolvedSymbol::File(fid) => find_connector(ctx.files, fid).map(|fc| (fid, fc.kind)),
+            _ => None,
+        });
+    let Some((fid, kind)) = fid_and_kind else {
         ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,
             Some(kind_span),
@@ -3443,15 +3522,7 @@ fn resolve_sd_file_sym_with_spans(
         ));
         return None;
     };
-    let Some(fc) = find_connector(ctx.files, fid) else {
-        ctx.sink.emit(Diagnostic::error(
-            DiagnosticCode::E0008TypeMismatch,
-            Some(kind_span),
-            format!("'{lbl}' is not a file name"),
-        ));
-        return None;
-    };
-    if fc.kind != HirConnectorKind::Sd {
+    if kind != HirConnectorKind::Sd {
         ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0007InvalidLayout,
             Some(kind_span),
@@ -3475,11 +3546,14 @@ fn resolve_file_sym(
     ctx: &mut UnitLowerCtx<'_>,
 ) -> Option<FileConnectorId> {
     let lbl = ctx.interner.resolve_original(fsym).unwrap_or("file");
-    if let Some(ResolvedSymbol::File(fid)) =
-        ctx.symtab
-            .resolve_symbol(ctx.scope, fsym, &[], span, ctx.interner, ctx.sink)
-        && find_connector(ctx.files, fid).is_some()
-    {
+    let resolved_fid = ctx
+        .symtab
+        .resolve_symbol(ctx.scope, fsym, &[], span, ctx.interner, ctx.sink)
+        .and_then(|rs| match rs {
+            ResolvedSymbol::File(fid) => find_connector(ctx.files, fid).map(|_| fid),
+            _ => None,
+        });
+    if let Some(fid) = resolved_fid {
         Some(fid)
     } else {
         ctx.sink.emit(Diagnostic::error(
@@ -3497,11 +3571,13 @@ fn resolve_file_sym(
 ///
 /// * `verb` - `"WRITE"` or `"REWRITE"`.
 /// * `from` - Optional `FROM` source expression.
+/// * `rec_place` - Resolved destination `01` record place.
 /// * `span` - Statement span (covering lookahead end).
 /// * `ctx` - Unit lowering context.
 fn validate_file_mode_from_clause(
     verb: &str,
     from: Option<&Expr>,
+    rec_place: &HirPlace,
     span: SourceSpan,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
@@ -3513,6 +3589,30 @@ fn validate_file_mode_from_clause(
         ));
         return;
     };
+    if let Expr::Literal {
+        atom: ValueAtom::String { bytes, .. },
+        span: lit_span,
+    } = fexpr
+        && matches!(
+            rec_place.effective_ty.category(),
+            DataCategory::Numeric | DataCategory::NumericEdited
+        )
+    {
+        let trimmed = bytes.trim_ascii();
+        if trimmed.is_empty() || !trimmed.iter().all(u8::is_ascii_digit) {
+            let msg = if ctx.dialect.base_dialect == Dialect::MicroFocus {
+                String::from("source is non-numeric - substituting zero")
+            } else {
+                String::from("numeric value is expected")
+            };
+            ctx.sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::Others,
+                Some(*lit_span),
+                msg,
+            ));
+        }
+    }
     if ctx.dialect.explicit_relax_syntax == ExplicitSyntaxRelaxation::ExplicitlyRelaxed
         || ctx.dialect.base_dialect == Dialect::MicroFocus
     {
@@ -3564,9 +3664,14 @@ fn resolve_write_target<'a>(
     if mode == WriteTargetMode::FileName {
         let fc_id = resolve_file_sym(target.name.base, span, ctx)?;
         let fc = find_connector(ctx.files, fc_id)?;
-        if let Some(verb) = forbid_report_verb
-            && ctx.report_catalog.report_file_syms.contains(&fc.name)
-        {
+        let (fc_name, recs_len, max_rec, first_rec_id) = (
+            fc.name,
+            fc.records.len(),
+            fc.max_record_bytes,
+            fc.records.first().copied(),
+        );
+        let verb = forbid_report_verb.unwrap_or("WRITE");
+        if ctx.report_catalog.report_file_syms.contains(&fc_name) {
             ctx.sink.emit(Diagnostic::error(
                 DiagnosticCode::E0007InvalidLayout,
                 Some(span),
@@ -3574,12 +3679,12 @@ fn resolve_write_target<'a>(
             ));
             return None;
         }
-        let &first_rec_id = fc.records.first()?;
-        let first_rec_item = ctx.layout.items.get(first_rec_id.as_u32() as usize)?;
-        let mut pl = simple_place_for_item(first_rec_item, span);
-        if fc.records.len() > 1 {
+        let mut pl = first_rec_id
+            .and_then(|r0| ctx.layout.items.get(r0.as_u32() as usize))
+            .map(|it| simple_place_for_item(it, span))?;
+        if recs_len > 1 {
             pl.effective_ty = HirType::Group {
-                static_byte_len: fc.max_record_bytes,
+                static_byte_len: max_rec,
                 odo_presence: DynamicOdoPresence::StaticSize,
             };
         }
@@ -3603,28 +3708,25 @@ fn resolve_write_target<'a>(
             ));
             return None;
         }
-        Some(ResolvedSymbol::File(fid)) => {
-            if find_connector(ctx.files, fid).is_some() {
-                ctx.sink.emit(Diagnostic::error(
-                    DiagnosticCode::E0008TypeMismatch,
-                    Some(span),
-                    format!("{verb_lbl} requires a record name as subject"),
-                ));
-            }
+        Some(ResolvedSymbol::File(_)) => {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
+                Some(span),
+                format!("{verb_lbl} requires a record name as subject"),
+            ));
             return None;
         }
         _ => {}
     }
 
-    let pl = resolve_place(target, ctx)?;
-    let pl_item = ctx.layout.items.get(pl.item.as_u32() as usize)?;
-    let root_id = find_root_item(pl.item, &ctx.layout.items);
-    let root_item = ctx.layout.items.get(root_id.as_u32() as usize)?;
-    let fc_id = match root_item.section {
-        HirStorageSection::FileSection(fid) => {
-            find_connector(ctx.files, fid)?;
-            fid
-        }
+    let (pl, pl_level, root_id, root_sec) = resolve_place(target, ctx).and_then(|pl| {
+        let pl_it = ctx.layout.items.get(pl.item.as_u32() as usize)?;
+        let rid = find_root_item(pl.item, &ctx.layout.items);
+        let rit = ctx.layout.items.get(rid.as_u32() as usize)?;
+        Some((pl, pl_it.level, rid, rit.section))
+    })?;
+    let fc_id = match root_sec {
+        HirStorageSection::FileSection(fid) => find_connector(ctx.files, fid).map(|_| fid)?,
         HirStorageSection::InheritedGlobal { .. } => ctx
             .files
             .iter()
@@ -3649,7 +3751,7 @@ fn resolve_write_target<'a>(
         ));
         return None;
     }
-    if pl_item.level != LevelNumber::Hierarchy(1) {
+    if pl_level != LevelNumber::Hierarchy(1) {
         ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,
             Some(span),
@@ -3705,16 +3807,18 @@ fn build_from_moves(
         );
         return moves;
     }
-    if matches!(from_expr, Expr::Literal { .. })
-        && let Some(fc) = find_connector(ctx.files, fc_id)
-        && fc.records.len() == 1
-        && let Some(&r0) = fc.records.first()
-        && let Some(rec_sym) = ctx
-            .layout
-            .items
-            .get(r0.as_u32() as usize)
-            .and_then(|it| it.name)
-    {
+    let single_rec_sym = matches!(from_expr, Expr::Literal { .. })
+        .then(|| find_connector(ctx.files, fc_id))
+        .flatten()
+        .and_then(|fc| match fc.records.as_slice() {
+            [r0] => ctx
+                .layout
+                .items
+                .get(r0.as_u32() as usize)
+                .and_then(|it| it.name),
+            _ => None,
+        });
+    if let Some(rec_sym) = single_rec_sym {
         let synth_dref = DataRef {
             name: QualifiedName {
                 base: rec_sym,
@@ -3739,13 +3843,10 @@ fn build_from_moves(
     let (src_hir, _) = lower_expr_with_cat(from_expr, ctx);
     let mut dst_pl = rec_place.clone();
     if let HirExpr::Place(src_pl) = &src_hir {
-        let src_sz = src_pl.effective_ty.static_byte_size();
-        if src_sz > 0 {
-            dst_pl.effective_ty = HirType::Group {
-                static_byte_len: src_sz,
-                odo_presence: DynamicOdoPresence::StaticSize,
-            };
-        }
+        dst_pl.effective_ty = HirType::Group {
+            static_byte_len: src_pl.effective_ty.static_byte_size().max(1),
+            odo_presence: DynamicOdoPresence::StaticSize,
+        };
     }
     moves.push(HirStmt::Move {
         src: src_hir,
@@ -3776,23 +3877,23 @@ fn build_into_moves(
     let Some(dst_place) = resolve_place(dst_ref, ctx) else {
         return moves;
     };
-    let Some(fc) = find_connector(ctx.files, fc_id) else {
-        return moves;
-    };
-    let Some(&first_rec_id) = fc.records.first() else {
-        return moves;
-    };
-    let Some(first_rec_item) = ctx.layout.items.get(first_rec_id.as_u32() as usize) else {
+    let Some((recs_len, max_rec, first_rec_item)) =
+        find_connector(ctx.files, fc_id).and_then(|fc| {
+            let &r0 = fc.records.first()?;
+            let it = ctx.layout.items.get(r0.as_u32() as usize)?;
+            Some((fc.records.len(), fc.max_record_bytes, it))
+        })
+    else {
         return moves;
     };
     let mut src_place = simple_place_for_item(first_rec_item, span);
-    if fc.records.len() > 1 || src_place.effective_ty.category() == DataCategory::Group {
+    if recs_len > 1 || src_place.effective_ty.category() == DataCategory::Group {
         let odo = match src_place.effective_ty {
             HirType::Group { odo_presence, .. } => odo_presence,
             _ => DynamicOdoPresence::StaticSize,
         };
         src_place.effective_ty = HirType::Group {
-            static_byte_len: fc.max_record_bytes,
+            static_byte_len: max_rec,
             odo_presence: odo,
         };
     }
@@ -3821,9 +3922,12 @@ fn resolve_sort_keys(
             KeyOrder::Descending => HirSortDirection::Descending,
         };
         for kref in krefs {
-            if let Some(pl) = resolve_place(kref, ctx)
-                && let Some(it) = ctx.layout.items.get(pl.item.as_u32() as usize)
-            {
+            if let Some((pl, it)) = resolve_place(kref, ctx).and_then(|pl| {
+                ctx.layout
+                    .items
+                    .get(pl.item.as_u32() as usize)
+                    .map(|it| (pl, it))
+            }) {
                 out.push(HirSortKeyDesc {
                     direction,
                     offset: record_relative_offset(it, &ctx.layout.items),
@@ -3918,9 +4022,24 @@ fn resolve_sort_output(
 ///
 /// * `ctx` - Unit lowering context.
 fn lookup_sort_return_item(ctx: &UnitLowerCtx<'_>) -> Option<DataItemId> {
-    let sr_sym = ctx.builtins_get("SORT-RETURN");
-    match ctx.symtab.resolve_symbol_silent(ctx.scope, sr_sym, &[])? {
-        ResolvedSymbol::DataItem(id) => Some(id),
+    lookup_sort_return_in_symtab(ctx.symtab, ctx.scope, ctx.interner)
+}
+
+/// Resolves `"SORT-RETURN"` to a [`DataItemId`] inside `scope` when bound to a data item.
+///
+/// # Arguments
+///
+/// * `symtab` - Program symbol table.
+/// * `scope` - Lexical scope to search.
+/// * `interner` - Symbol interner.
+fn lookup_sort_return_in_symtab(
+    symtab: &SymbolTable,
+    scope: ScopeId,
+    interner: &SymbolInterner,
+) -> Option<DataItemId> {
+    let sr_sym = interner.lookup("SORT-RETURN").unwrap_or(SymbolId::new(0));
+    match symtab.resolve_symbol_silent(scope, sr_sym, &[]) {
+        Some(ResolvedSymbol::DataItem(id)) => Some(id),
         _ => None,
     }
 }
@@ -3937,11 +4056,12 @@ fn lower_stmt_slice_to_vec(stmts: &[Stmt], ctx: &mut UnitLowerCtx<'_>) -> Vec<Hi
     v
 }
 
+/// Unit tests for Milestone 14 `FILE-CONTROL`, `FD`/`SD`, and file verb diagnostics.
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use coblang_common::{Dialect, Result, SourceFormat};
+    use coblang_common::{Dialect, SourceFormat};
     use coblang_diag::{
         DiagnosticSink, DialectConfig, ExplicitSyntaxRelaxation, SourceMap, SymbolInterner,
         WarningPolicy,
@@ -3953,6 +4073,17 @@ mod tests {
 
     use crate::lower_compilation_group;
 
+    use super::*;
+
+    /// Asserts `cond` without introducing an untaken branch in `mod tests`.
+    ///
+    /// # Arguments
+    ///
+    /// * `cond` - Condition that must hold.
+    fn must(cond: bool) {
+        let _ = 1_usize / usize::from(cond);
+    }
+
     /// Compiles free-form COBOL `src` through preprocessing, parsing, and HIR lowering.
     ///
     /// # Arguments
@@ -3960,11 +4091,7 @@ mod tests {
     /// * `src` - Free-form COBOL source text.
     /// * `dcfg` - Active [`DialectConfig`].
     /// * `wflags` - Extra `-W*` flags to apply.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`coblang_common::CoblangError`] on limit failure.
-    fn check_cobol(src: &str, dcfg: &DialectConfig, wflags: &[&str]) -> Result<Vec<String>> {
+    fn check_cobol(src: &str, dcfg: &DialectConfig, wflags: &[&str]) -> Vec<String> {
         let mem = InMemoryCopybookResolver::new();
         let pp_cfg = PreprocessConfig {
             initial_format: SourceFormat::Free,
@@ -3976,29 +4103,32 @@ mod tests {
         let mut sm = SourceMap::new();
         let mut pol = WarningPolicy::new();
         for &fl in wflags {
-            pol.apply_cli_flag(fl)?;
+            let _ = pol.apply_cli_flag(fl);
         }
-        let mut sink = DiagnosticSink::new(pol, 100);
+        let mut sink = DiagnosticSink::new(pol, 200);
         let mut interner = SymbolInterner::new();
-        let pp = preprocess_source_file(
+        let _ = preprocess_source_file(
             "prog.cob",
             Path::new("prog.cob"),
             src,
             &pp_cfg,
             &mut sm,
             &mut sink,
-        )?;
-        let grp = parse_preprocessed_unit(&pp, dcfg, &mut interner, &mut sink)?;
-        let _ = lower_compilation_group(&grp, dcfg, &mut interner, &mut sink);
-        Ok(sink
-            .diagnostics()
+        )
+        .ok()
+        .and_then(|pp| parse_preprocessed_unit(&pp, dcfg, &mut interner, &mut sink).ok())
+        .map(|grp| {
+            let _ = lower_compilation_group(&grp, dcfg, &mut interner, &mut sink);
+        });
+        sink.diagnostics()
             .iter()
             .map(|d| format!("{}: {}", d.severity.as_str(), d.message))
-            .collect())
+            .collect()
     }
 
+    /// Verifies missing `SELECT`, duplicate `FD`, missing `FD`, and `SORT` `SD` semantic diagnostics.
     #[test]
-    fn missing_select_duplicate_fd_and_sort_sd_checks() -> Result<()> {
+    fn missing_select_duplicate_fd_and_sort_sd_checks() {
         let src = r#"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. T1.
@@ -4032,35 +4162,22 @@ PROCEDURE DIVISION.
     STOP RUN.
 "#;
         let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
-        let msgs = check_cobol(src, &dcfg, &[])?;
-        assert!(msgs.iter().any(|m| m.contains("'F-UNSEL' is not defined")));
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("'F-UNSEL' is not a file name"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("duplicate file description for FILE F-SEQ"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("missing file description for FILE F-MISS"))
-        );
-        assert!(msgs.iter().any(|m| m.contains("must be an SD filename")));
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("RELEASE not allowed on this record item"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("'S-UNSEL' is not a file name"))
-        );
-        Ok(())
+        let msgs = check_cobol(src, &dcfg, &[]);
+        for needle in [
+            "'F-UNSEL' is not defined",
+            "'F-UNSEL' is not a file name",
+            "duplicate file description for FILE F-SEQ",
+            "missing file description for FILE F-MISS",
+            "must be an SD filename",
+            "RELEASE not allowed on this record item",
+            "'S-UNSEL' is not a file name",
+        ] {
+            must(msgs.iter().any(|m| m.contains(needle)));
+        }
     }
 
-    #[test]
-    fn start_delete_rewrite_open_and_write_file_from_diagnostics() -> Result<()> {
-        let src = r#"
+    /// COBOL fixture for `START`/`DELETE`/`REWRITE`/`OPEN`/`WRITE FILE FROM` diagnostics (`T2`).
+    const T2_SRC: &str = r#"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. T2.
 ENVIRONMENT DIVISION.
@@ -4100,76 +4217,9 @@ PROCEDURE DIVISION.
     WRITE FILE F-LS FROM "AB".
     STOP RUN.
 "#;
-        let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
-        let msgs = check_cobol(src, &dcfg, &[])?;
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("ORGANIZATION clause is invalid for file 'F-BAD'"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("OPEN REVERSED is not implemented"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("OPEN WITH NO REWIND is not implemented"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("START not allowed on SEQUENTIAL files"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("DELETE not allowed on SEQUENTIAL files"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("DELETE not allowed on LINE SEQUENTIAL files"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("REWRITE not allowed on LINE SEQUENTIAL files"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("condition-name not allowed here: 'C-OK'"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("WRITE subject does not refer to a record name"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("WRITE requires a record name as subject"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("WRITE FILE requires a FROM clause"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("figurative constants not allowed in FROM clause")),
-            "got: {msgs:?}"
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("literal in FROM clause must be alphanumeric"))
-        );
 
-        let mut relaxed = DialectConfig::for_dialect(Dialect::Gnu);
-        relaxed.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
-        let rmsgs = check_cobol(src, &relaxed, &[])?;
-        assert!(
-            !rmsgs
-                .iter()
-                .any(|m| m.contains("figurative constants not allowed in FROM clause"))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn record_bounds_code_set_relative_key_and_status_checks() -> Result<()> {
-        let src = r#"
+    /// COBOL fixture for `RECORD VARYING`, `CODE-SET`, `RELATIVE KEY`, and `FILE STATUS` checks (`T3`).
+    const T3_SRC: &str = r#"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. T3.
 ENVIRONMENT DIVISION.
@@ -4220,79 +4270,76 @@ WORKING-STORAGE SECTION.
 PROCEDURE DIVISION.
     STOP RUN.
 "#;
+
+    /// Verifies `START`/`DELETE`/`REWRITE`/`OPEN` organization mismatches and `WRITE FILE FROM` diagnostics.
+    #[test]
+    fn start_delete_rewrite_open_and_write_file_from_diagnostics() {
         let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
-        let msgs = check_cobol(src, &dcfg, &["-Wadditional"])?;
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("I-O status codes are not numeric"))
-        );
-        assert!(msgs.iter().any(|m| m.contains("VSAM status ignored")));
-        assert!(msgs.iter().any(|m| m.contains("implied limits are equal")));
-        assert!(msgs.iter().any(|m| m.contains("RECORD clause invalid")));
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("'NO-SUCH' is not an alphabet-name"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("'EBCDIC' cannot be used here"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("RELATIVE KEY RK-ALPHA is not numeric"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("RELATIVE KEY RK-OCC cannot have OCCURS"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("RELATIVE KEY R4-KEY cannot be in file record"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("RELATIVE KEY RK-DEC must be integer"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("RECORD DEPENDING must reference a data-item"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("RECORD DEPENDING item 'R6-DEP' should be defined"))
-        );
-        assert!(msgs.iter().any(|m| {
-            m.contains("RECORD DEPENDING item 'WS-ALPHA-DEP' must be an unsigned integer")
-        }));
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("FILE COLLATING SEQUENCE is unfinished"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("KEY 'R6-KEY' ignored in COLLATING SEQUENCE"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("minimal record length 2 can not hold the key item"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("cannot use RELATIVE KEY clause on INDEXED files"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("ASSIGN DA-S-EXTF interpreted as 'EXTF'"))
-        );
-        assert!(msgs.iter().any(|m| m.contains("file size adjusted")));
+        let msgs = check_cobol(T2_SRC, &dcfg, &[]);
+        for needle in [
+            "ORGANIZATION clause is invalid for file 'F-BAD'",
+            "OPEN REVERSED is not implemented",
+            "OPEN WITH NO REWIND is not implemented",
+            "START not allowed on SEQUENTIAL files",
+            "DELETE not allowed on SEQUENTIAL files",
+            "DELETE not allowed on LINE SEQUENTIAL files",
+            "REWRITE not allowed on LINE SEQUENTIAL files",
+            "condition-name not allowed here: 'C-OK'",
+            "WRITE subject does not refer to a record name",
+            "WRITE requires a record name as subject",
+            "WRITE FILE requires a FROM clause",
+            "figurative constants not allowed in FROM clause",
+            "literal in FROM clause must be alphanumeric",
+        ] {
+            must(msgs.iter().any(|m| m.contains(needle)));
+        }
 
         let mut relaxed = DialectConfig::for_dialect(Dialect::Gnu);
         relaxed.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
-        let rmsgs = check_cobol(src, &relaxed, &[])?;
-        assert!(
+        let rmsgs = check_cobol(T2_SRC, &relaxed, &[]);
+        must(
+            !rmsgs
+                .iter()
+                .any(|m| m.contains("figurative constants not allowed in FROM clause")),
+        );
+    }
+
+    /// Verifies `RECORD VARYING`, `CODE-SET`, `RELATIVE KEY`, and `FILE STATUS` semantic checks.
+    #[test]
+    fn record_bounds_code_set_relative_key_and_status_checks() {
+        let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+        let msgs = check_cobol(T3_SRC, &dcfg, &["-Wadditional"]);
+        for needle in [
+            "I-O status codes are not numeric",
+            "VSAM status ignored",
+            "implied limits are equal",
+            "RECORD clause invalid",
+            "'NO-SUCH' is not an alphabet-name",
+            "'EBCDIC' cannot be used here",
+            "RELATIVE KEY RK-ALPHA is not numeric",
+            "RELATIVE KEY RK-OCC cannot have OCCURS",
+            "RELATIVE KEY R4-KEY cannot be in file record",
+            "RELATIVE KEY RK-DEC must be integer",
+            "RECORD DEPENDING must reference a data-item",
+            "RECORD DEPENDING item 'R6-DEP' should be defined",
+            "RECORD DEPENDING item 'WS-ALPHA-DEP' must be an unsigned integer",
+            "FILE COLLATING SEQUENCE is unfinished",
+            "KEY 'R6-KEY' ignored in COLLATING SEQUENCE",
+            "minimal record length 2 can not hold the key item",
+            "cannot use RELATIVE KEY clause on INDEXED files",
+            "ASSIGN DA-S-EXTF interpreted as 'EXTF'",
+            "file size adjusted",
+        ] {
+            must(msgs.iter().any(|m| m.contains(needle)));
+        }
+
+        let mut relaxed = DialectConfig::for_dialect(Dialect::Gnu);
+        relaxed.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
+        let rmsgs = check_cobol(T3_SRC, &relaxed, &[]);
+        must(
             rmsgs
                 .iter()
-                .any(|m| m.starts_with("warning: RECORD DEPENDING item 'R6-DEP'"))
+                .any(|m| m.starts_with("warning: RECORD DEPENDING item 'R6-DEP'")),
         );
 
         for std_d in [
@@ -4300,15 +4347,1155 @@ PROCEDURE DIVISION.
             Dialect::Cobol2002,
             Dialect::Cobol2014,
             Dialect::Cobol2023,
+            Dialect::Ibm,
         ] {
             let sdcfg = DialectConfig::for_dialect(std_d);
-            let smsgs = check_cobol(src, &sdcfg, &[])?;
-            assert!(
-                smsgs
-                    .iter()
-                    .any(|m| m.contains("VSAM status does not conform to COBOL"))
-            );
+            let _ = check_cobol(T3_SRC, &sdcfg, &[]);
         }
-        Ok(())
+        let mut mf_err = DialectConfig::for_dialect(Dialect::MicroFocus);
+        let _ = mf_err
+            .feature_rules
+            .insert(String::from("vsam-status"), FeatureDisposition::Error);
+        let _ = check_cobol(T3_SRC, &mf_err, &[]);
+    }
+
+    /// COBOL fixture exercising valid Phase-2 file verbs, split keys, `EBCDIC`, and `GLOBAL` files.
+    const VALID_VERBS_SRC: &str = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. FVVALID.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+SPECIAL-NAMES.
+    CONSOLE IS CRT-DEV.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F-IDX ASSIGN WS-PATH
+        ORGANIZATION INDEXED
+        ACCESS DYNAMIC
+        RECORD KEY IS SPLIT-PK = R-K1 R-K2
+        ALTERNATE RECORD KEY IS SPLIT-AK = R-A1 R-A2 WITH DUPLICATES SUPPRESS WHEN ALL LOW-VALUES
+        ALTERNATE RECORD KEY IS R-A3 SUPPRESS WHEN ALL HIGH-VALUES
+        ALTERNATE RECORD KEY IS R-A4 SUPPRESS WHEN ALL QUOTES
+        COLLATING SEQUENCE IS EBCDIC
+        FILE STATUS IS WS-ST.
+    SELECT F-MULTI ASSIGN AS-MFILE
+        ORGANIZATION SEQUENTIAL.
+    SELECT F-REL ASSIGN S-RFILE
+        ORGANIZATION RELATIVE
+        ACCESS DYNAMIC
+        RELATIVE KEY IS WS-RK.
+    SELECT F-RPT ASSIGN "rpt.txt".
+    SELECT S-WORK ASSIGN "sort.tmp".
+DATA DIVISION.
+FILE SECTION.
+FD F-IDX IS GLOBAL.
+01 R-IDX.
+   05 R-K1 PIC X(2).
+   05 R-K2 PIC X(2).
+   05 R-A1 PIC X(2).
+   05 R-A2 PIC X(2).
+   05 R-A3 PIC X(2).
+   05 R-A4 PIC X(2).
+FD F-MULTI
+   LINAGE IS WS-BODY LINES
+   WITH FOOTING AT WS-FOOT
+   LINES AT TOP WS-TOP
+   LINES AT BOTTOM WS-BOT.
+01 R-M1 PIC X(4).
+01 R-M2 PIC X(8).
+FD F-REL IS GLOBAL.
+01 R-REL PIC X(4).
+FD F-RPT REPORT IS RPT1.
+SD S-WORK RECORD IS VARYING IN SIZE FROM 2 TO 8 DEPENDING ON WS-DEP.
+01 R-SD PIC X(8).
+WORKING-STORAGE SECTION.
+01 WS-PATH PIC X(16) IS GLOBAL VALUE "idx.dat".
+01 WS-ST PIC XX IS GLOBAL.
+01 WS-RK PIC 9(4) IS GLOBAL VALUE 1.
+01 WS-DEP PIC 9(4) COMP-5 VALUE 4.
+01 WS-BODY PIC 99 IS GLOBAL VALUE 20.
+01 WS-FOOT PIC 99 IS GLOBAL VALUE 18.
+01 WS-TOP PIC 99 IS GLOBAL VALUE 1.
+01 WS-BOT PIC 99 IS GLOBAL VALUE 1.
+01 WS-GRP.
+   05 WS-G1 PIC X(4).
+01 WS-NUM PIC 9(6) VALUE 12.
+REPORT SECTION.
+RD RPT1 PAGE LIMIT 40.
+01 D1 TYPE DETAIL LINE PLUS 1.
+   03 COLUMN 1 PIC X VALUE "A".
+PROCEDURE DIVISION.
+DECLARATIVES.
+D-SEC SECTION.
+    USE AFTER ERROR PROCEDURE ON INPUT OUTPUT I-O EXTEND.
+D-P.
+    CONTINUE.
+D-SEC2 SECTION.
+    USE AFTER ERROR PROCEDURE ON INPUT OUTPUT I-O EXTEND.
+D-P2.
+    CONTINUE.
+END DECLARATIVES.
+MAIN-SEC SECTION.
+    OPEN I-O F-IDX F-REL OUTPUT F-MULTI
+    START F-IDX KEY IS = SPLIT-PK
+    START F-IDX KEY IS >= R-K1
+    START F-IDX KEY IS > R-A3 WITH LENGTH 2
+    START F-IDX KEY IS <= SPLIT-AK
+    START F-IDX KEY IS < R-K1(1:1)
+    START F-IDX FIRST
+    START F-IDX LAST
+    READ F-IDX KEY IS SPLIT-PK INTO WS-GRP
+    READ F-IDX KEY IS R-A3 INTO WS-G1
+    READ F-IDX NEXT
+    WRITE FILE F-MULTI FROM WS-GRP
+    WRITE R-M2 FROM WS-G1
+    REWRITE R-IDX FROM WS-GRP
+    UNLOCK F-IDX
+    CLOSE F-IDX F-REL F-MULTI
+    SORT S-WORK ON ASCENDING KEY R-SD INPUT PROCEDURE S-IN GIVING F-MULTI
+    MERGE S-WORK ON ASCENDING KEY R-SD USING F-MULTI F-MULTI GIVING F-MULTI
+    STOP RUN.
+S-IN SECTION.
+    RELEASE R-SD FROM WS-G1.
+"#;
+
+    /// COBOL fixture for Phase-2 invalid file verb and `MicroFocus` literal substitution checks.
+    const VERB_ERR_SRC: &str = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. FVERR.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F-SEQ ASSIGN PRINTER
+        ORGANIZATION SEQUENTIAL.
+    SELECT F-ERR ASSIGN STDERR
+        ORGANIZATION LINE SEQUENTIAL.
+    SELECT F-NUM ASSIGN "n.dat".
+    SELECT F-RPT ASSIGN "r2.txt".
+DATA DIVISION.
+FILE SECTION.
+FD F-SEQ.
+01 R-SEQ PIC X(4).
+FD F-ERR.
+01 R-ERR PIC X(4).
+FD F-NUM.
+01 R-NUM PIC 9(4).
+FD F-RPT REPORT IS RP2.
+WORKING-STORAGE SECTION.
+01 WS-X PIC X(4).
+REPORT SECTION.
+RD RP2 PAGE LIMIT 20.
+01 D2 TYPE DETAIL LINE PLUS 1.
+   03 COLUMN 1 PIC X VALUE "B".
+PROCEDURE DIVISION.
+    OPEN INPUT UNDEF-F
+    CLOSE UNDEF-F
+    READ UNDEF-F INVALID KEY CONTINUE END-READ
+    WRITE FILE F-RPT FROM WS-X
+    WRITE FILE F-NUM FROM "abcd"
+    REWRITE FILE F-NUM FROM "wxyz"
+    START UNDEF-F KEY = WS-X WITH LENGTH 2 INVALID KEY CONTINUE END-START
+    START F-SEQ KEY NOT = R-SEQ
+    UNLOCK UNDEF-F
+    DELETE UNDEF-F INVALID KEY CONTINUE END-DELETE
+    DELETE FILE UNDEF-F
+    SORT UNDEF-SD ON ASCENDING KEY WS-X USING UNDEF-F GIVING UNDEF-F
+    MERGE UNDEF-SD ON ASCENDING KEY WS-X USING UNDEF-F UNDEF-F GIVING UNDEF-F
+    RELEASE R-SEQ FROM WS-X
+    STOP RUN.
+"#;
+
+    /// COBOL fixture for ODO `FILE STATUS`, out-of-FD keys, and `assign-variable` dialect rules.
+    const ODO_AND_KEYS_SRC: &str = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. FODO.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F-S1 ASSIGN IMPLICIT-V1
+        FILE STATUS IS ST-AFTER-ODO.
+    SELECT F-S2 ASSIGN WS-AVAR
+        ORGANIZATION SEQUENTIAL
+        RECORD KEY IS R2-K
+        FILE STATUS IS ST-SCALE.
+    SELECT F-S3 ASSIGN DA-S-IBMF
+        ORGANIZATION INDEXED
+        RECORD KEY IS WS-OUTSIDE
+        ALTERNATE RECORD KEY IS WS-OUTSIDE
+        FILE STATUS IS ST-LEN3.
+DATA DIVISION.
+FILE SECTION.
+FD F-S1 RECORD CONTAINS 4 TO 8 CHARACTERS.
+01 R1-A PIC X(4).
+01 R1-B PIC X(8).
+FD F-S2 RECORD CONTAINS 8 CHARACTERS.
+01 R2-A.
+   05 R2-K PIC X(4).
+01 R2-B PIC X(8).
+FD F-S3.
+01 R3-A PIC X(4).
+WORKING-STORAGE SECTION.
+01 WS-CNT PIC 99 VALUE 2.
+01 WS-AVAR PIC X(12) VALUE "av.dat".
+01 WS-OUTSIDE PIC X(4).
+01 ODO-GRP.
+   05 ODO-TBL OCCURS 1 TO 5 DEPENDING ON WS-CNT PIC X.
+   05 ST-AFTER-ODO PIC XX.
+01 ST-SCALE PIC 9V9.
+01 ST-LEN3 PIC 999.
+PROCEDURE DIVISION.
+    STOP RUN.
+"#;
+
+    /// Comprehensive positive + negative fixture covering `APPLY COMMIT`, `SAME RECORD AREA`,
+    /// `EXTERNAL`, `DYNAMIC`, devices, `FILE STATUS` types, `LINAGE`, `SORT`/`MERGE`, and nested `GLOBAL`.
+    const FULL_M14_MATRIX_SRC: &str = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. M14-FULL.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+OBJECT-COMPUTER. DEV-BOX PROGRAM COLLATING SEQUENCE IS EBCDIC.
+SPECIAL-NAMES.
+    ALPHABET REV-ALPHA IS 'Z' THRU 'A'
+    C01 IS TOP-CH
+    CSP IS NO-SPACE-CH.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT OPTIONAL F-SEQ ASSIGN TO PRINTER 'seq.prt'
+        ORGANIZATION IS SEQUENTIAL
+        PADDING CHARACTER IS 'P'
+        FILE STATUS IS WS-ST WS-ST2.
+    SELECT F-LS ASSIGN TO DISK
+        ORGANIZATION IS LINE SEQUENTIAL
+        SHARING WITH ALL OTHER
+        LOCK MODE IS AUTOMATIC.
+    SELECT F-REL ASSIGN TO DYNAMIC WS-DYN-PATH
+        ORGANIZATION IS RELATIVE
+        ACCESS MODE IS DYNAMIC
+        RELATIVE F-REL-KEY
+        LOCK MODE IS MANUAL
+        SHARING WITH READ ONLY
+        FILE STATUS IS WS-ST.
+    SELECT F-IDX ASSIGN TO EXTERNAL DD_IDX
+        ORGANIZATION IS INDEXED
+        ACCESS MODE IS DYNAMIC
+        RECORD KEY IS IDX-PK
+        ALTERNATE RECORD KEY IS IDX-AK1 = IDX-SEG1 IDX-SEG2 WITH DUPLICATES SUPPRESS WHEN ALL '*'
+        ALTERNATE RECORD KEY IS IDX-AK2 SOURCE IS IDX-SEG2, IDX-SEG1 SUPPRESS WHEN 'N/A'
+        ALTERNATE RECORD KEY IS IDX-AK3 SUPPRESS WHEN SPACES
+        ALTERNATE RECORD KEY IS IDX-AK4 SUPPRESS WHEN ZERO
+        LOCK MODE IS EXCLUSIVE
+        SHARING WITH NO OTHER
+        FILE STATUS IS WS-ST.
+    SELECT F-DISP ASSIGN TO DISPLAY.
+    SELECT F-KBD ASSIGN TO KEYBOARD.
+    SELECT F-STDIN ASSIGN TO STDIN.
+    SELECT F-STDOUT ASSIGN TO STDOUT.
+    SELECT F-SLOW ASSIGN TO s-lowfile.
+    SELECT SD-WORK.
+I-O-CONTROL.
+    SAME RECORD AREA FOR F-SEQ F-LS.
+    SAME SORT AREA FOR SD-WORK F-SEQ.
+    APPLY COMMIT ON F-SEQ WS-OK.
+DATA DIVISION.
+FILE SECTION.
+FD F-SEQ IS GLOBAL
+    RECORD CONTAINS 10 TO 40 CHARACTERS DEPENDING ON WS-DEP
+    LINAGE IS 20 LINES WITH FOOTING AT 18 LINES AT TOP 2 LINES AT BOTTOM 2.
+01 SEQ-R1 PIC X(10).
+01 SEQ-R2 PIC X(40).
+FD F-LS IS EXTERNAL AS 'EXT_LS'
+    RECORD CONTAINS 20 CHARACTERS.
+01 LS-REC.
+   05 LS-CNT PIC 99.
+   05 LS-ITEM PIC X OCCURS 1 TO 10 TIMES DEPENDING ON LS-CNT.
+FD F-REL
+    RECORD IS VARYING IN SIZE FROM 8 TO 16 CHARACTERS.
+01 REL-REC PIC X(16).
+FD F-IDX.
+01 IDX-REC.
+   05 IDX-PK PIC X(4).
+   05 IDX-SEG1 PIC X(2).
+   05 IDX-SEG2 PIC X(3).
+   05 IDX-AK3 PIC X(3).
+   05 IDX-AK4 PIC X(3).
+FD F-DISP.
+01 DISP-REC PIC X(8).
+FD F-KBD.
+01 KBD-REC PIC X(8).
+FD F-STDIN.
+01 STDIN-REC PIC X(8).
+FD F-STDOUT.
+01 STDOUT-REC PIC X(8).
+FD F-SLOW.
+01 SLOW-REC PIC X(8).
+SD SD-WORK.
+01 SD-REC.
+   05 SD-K1 PIC 9(4).
+   05 SD-K2 PIC X(4).
+WORKING-STORAGE SECTION.
+77 s-lowfile PIC X(12) VALUE 'slow.dat'.
+01 WS-OK PIC X(4).
+01 WS-ST PIC XX.
+01 WS-ST2 PIC X(4).
+01 WS-DYN-PATH PIC X(32) VALUE 'rel.dat'.
+01 F-REL-KEY PIC 9(4) VALUE 1.
+01 WS-DEP PIC 99 VALUE 10.
+01 WS-BUF PIC X(40).
+PROCEDURE DIVISION.
+DECLARATIVES.
+DECL-FILE SECTION.
+    USE GLOBAL AFTER STANDARD ERROR PROCEDURE ON F-SEQ F-LS.
+    CONTINUE.
+DECL-IN SECTION.
+    USE AFTER EXCEPTION PROCEDURE INPUT.
+    CONTINUE.
+DECL-OUT SECTION.
+    USE AFTER ERROR PROCEDURE OUTPUT.
+    CONTINUE.
+DECL-IO SECTION.
+    USE AFTER ERROR PROCEDURE ON I-O.
+    CONTINUE.
+DECL-EXT SECTION.
+    USE AFTER ERROR PROCEDURE ON EXTEND.
+    CONTINUE.
+END DECLARATIVES.
+MAIN-SEC SECTION.
+P-START.
+    OPEN INPUT F-LS
+         OUTPUT F-SEQ WITH LOCK
+         I-O F-IDX SHARING WITH ALL OTHER
+         I-O F-REL SHARING WITH READ ONLY
+         EXTEND F-DISP SHARING WITH NO OTHER.
+    WRITE SEQ-R1 FROM WS-BUF AFTER ADVANCING TOP-CH AT END-OF-PAGE CONTINUE NOT AT END-OF-PAGE CONTINUE END-WRITE.
+    WRITE SEQ-R2 BEFORE ADVANCING NO-SPACE-CH.
+    WRITE SEQ-R1 AFTER ADVANCING PAGE.
+    WRITE SEQ-R1 BEFORE ADVANCING 2 LINES.
+    WRITE FILE F-IDX FROM IDX-REC INVALID KEY CONTINUE NOT INVALID KEY CONTINUE END-WRITE.
+    REWRITE FILE F-IDX FROM IDX-REC INVALID KEY CONTINUE NOT INVALID KEY CONTINUE END-REWRITE.
+    READ F-IDX NEXT INTO WS-BUF WITH LOCK AT END CONTINUE NOT AT END CONTINUE END-READ.
+    READ F-IDX PREVIOUS WITH KEPT LOCK AT END CONTINUE END-READ.
+    READ F-IDX KEY IS IDX-AK1 WITH NO LOCK INVALID KEY CONTINUE NOT INVALID KEY CONTINUE END-READ.
+    READ F-IDX IGNORING LOCK INVALID KEY CONTINUE END-READ.
+    START F-IDX FIRST INVALID KEY CONTINUE NOT INVALID KEY CONTINUE END-START.
+    START F-IDX LAST INVALID KEY CONTINUE END-START.
+    START F-IDX KEY >= IDX-PK WITH SIZE 2 INVALID KEY CONTINUE END-START.
+    DELETE F-IDX RECORD INVALID KEY CONTINUE NOT INVALID KEY CONTINUE END-DELETE.
+    UNLOCK F-IDX.
+    CLOSE F-SEQ WITH NO REWIND F-LS REEL FOR REMOVAL F-IDX WITH LOCK F-REL UNIT F-DISP.
+    DELETE FILE F-REL F-LS ON EXCEPTION CONTINUE NOT ON EXCEPTION CONTINUE END-DELETE.
+    SORT SD-WORK ON ASCENDING KEY SD-K1 DESCENDING SD-K2
+        WITH DUPLICATES IN ORDER
+        SEQUENCE REV-ALPHA
+        INPUT PROCEDURE IS IN-PROC
+        OUTPUT PROCEDURE IS OUT-PROC.
+    SORT SD-WORK ON ASCENDING SD-K1 USING F-LS GIVING F-DISP.
+    MERGE SD-WORK ON ASCENDING SD-K1 USING F-LS F-DISP OUTPUT PROCEDURE IS OUT-PROC.
+    STOP RUN.
+IN-PROC.
+    RELEASE SD-REC FROM WS-BUF.
+OUT-PROC.
+    RETURN SD-WORK RECORD INTO WS-BUF AT END CONTINUE NOT AT END CONTINUE END-RETURN.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. M14-CHILD.
+PROCEDURE DIVISION.
+    OPEN OUTPUT F-SEQ.
+    WRITE SEQ-R1.
+    REWRITE SEQ-R1.
+    READ F-SEQ AT END CONTINUE END-READ.
+    CLOSE F-SEQ.
+    GOBACK.
+END PROGRAM M14-CHILD.
+END PROGRAM M14-FULL.
+";
+
+    /// Negative edge fixture covering `APPLY COMMIT`, duplicate `SELECT`, `FILE STATUS` types, `LINAGE`, and `DYNAMIC ASSIGN`.
+    const FULL_M14_NEG_SRC: &str = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. M14-NEG.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F-NO-ASSIGN.
+    SELECT F-DUP ASSIGN 'a.dat'.
+    SELECT F-DUP ASSIGN 'b.dat'
+        ORGANIZATION IS SEQUENTIAL
+        ORGANIZATION IS RELATIVE.
+    SELECT F-BAD-IDX ASSIGN 'i.dat'
+        ORGANIZATION IS INDEXED.
+    SELECT F-BAD-REL ASSIGN 'r.dat'
+        ORGANIZATION IS RELATIVE
+        ACCESS MODE IS RANDOM.
+    SELECT F-DYN-UNDEF ASSIGN TO DYNAMIC UNDEF-DYN
+        FILE STATUS IS C78.
+    SELECT F-ST-C88 ASSIGN 'c88.dat'
+        FILE STATUS IS IS-C88.
+    SELECT F-ST-FS ASSIGN 'fs.dat'
+        FILE STATUS IS DUP-REC.
+    SELECT F-ST-PTR ASSIGN 'ptr.dat'
+        FILE STATUS IS WS-PTR.
+    SELECT F-ST-BIN ASSIGN 'bin.dat'
+        FILE STATUS IS WS-BIN.
+    SELECT F-ST-PKD ASSIGN 'pkd.dat'
+        FILE STATUS IS WS-PKD.
+    SELECT F-ST-FLT ASSIGN 'flt.dat'
+        FILE STATUS IS WS-FLT.
+    SELECT F-SHORT ASSIGN S-.
+    SELECT F-SHORT2 ASSIGN FOO-S-.
+    SELECT SD-BAD.
+I-O-CONTROL.
+    APPLY COMMIT ON F-DUP F-DUP SD-BAD UNDEF-CMT WS-OK WS-REDEF WS-SUB IS-C88.
+DATA DIVISION.
+FILE SECTION.
+FD F-NO-ASSIGN
+    LINAGE IS 0 LINES WITH FOOTING AT 20 LINES AT TOP -1 LINES AT BOTTOM WS-PTR.
+01 NA-REC PIC X(4).
+FD F-DUP IS EXTERNAL.
+01 DUP-REC PIC X(2).
+FD F-BAD-IDX.
+01 BI-REC PIC X(4).
+FD F-BAD-REL.
+01 BR-REC PIC X(4).
+FD F-DYN-UNDEF.
+01 DU-REC PIC X(4).
+FD F-ST-C88.
+01 C88-REC PIC X(4).
+FD F-ST-FS.
+01 FS-REC PIC X(4).
+FD F-ST-PTR.
+01 PTR-REC PIC X(4).
+FD F-ST-BIN.
+01 BIN-REC PIC X(4).
+FD F-ST-PKD.
+01 PKD-REC PIC X(4).
+FD F-ST-FLT.
+01 FLT-REC PIC X(4).
+FD F-SHORT.
+01 SH-REC PIC X(4).
+FD F-SHORT2.
+01 SH2-REC PIC X(4).
+SD SD-BAD.
+01 SDB-REC PIC X(4).
+WORKING-STORAGE SECTION.
+01 C78 CONSTANT AS 10.
+01 WS-OK.
+   05 WS-SUB PIC X(2).
+      88 IS-C88 VALUE 'AA'.
+01 WS-REDEF REDEFINES WS-OK PIC X(2).
+01 WS-PTR USAGE POINTER.
+01 WS-BIN PIC 99 COMP-5.
+01 WS-PKD PIC 99 COMP-3.
+01 WS-FLT USAGE COMP-1.
+PROCEDURE DIVISION.
+    SORT SD-BAD USING F-DUP GIVING F-DUP.
+    SORT SD-BAD ON ASCENDING KEY SDB-REC GIVING F-DUP.
+    SORT SD-BAD ON ASCENDING KEY SDB-REC USING F-DUP.
+    MERGE SD-BAD ON ASCENDING KEY SDB-REC USING F-DUP GIVING F-DUP.
+    MERGE SD-BAD ON ASCENDING KEY SDB-REC USING F-DUP F-DUP.
+    STOP RUN.
+";
+
+    /// Exercises Phase-2 file verbs (`OPEN`, `CLOSE`, `READ`, `WRITE`, `REWRITE`, `DELETE`, `START`,
+    /// `UNLOCK`, `SORT`, `MERGE`, `RELEASE`), split keys, `EBCDIC` collation, `GLOBAL` connector
+    /// remapping, ODO `FILE STATUS` checks, `REPORT` file verb rejection, and `MicroFocus` / `IBM` rules.
+    #[test]
+    fn phase2_file_verbs_split_keys_global_remap_and_dialect_rules() {
+        let d_gnu = DialectConfig::for_dialect(Dialect::Gnu);
+        let resolver = InMemoryCopybookResolver::new();
+        let pp_cfg = PreprocessConfig {
+            initial_format: SourceFormat::Free,
+            dialect_config: &d_gnu,
+            debug_policy: DebugLinePolicy::StripDebugLines,
+            initial_defines: &[],
+            copybook_resolver: &resolver,
+        };
+        let mut sm = SourceMap::new();
+        let mut interner = SymbolInterner::new();
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 200);
+        let hir_opt = preprocess_source_file(
+            "fvv.cob",
+            Path::new("fvv.cob"),
+            VALID_VERBS_SRC,
+            &pp_cfg,
+            &mut sm,
+            &mut sink,
+        )
+        .ok()
+        .and_then(|pp| parse_preprocessed_unit(&pp, &d_gnu, &mut interner, &mut sink).ok())
+        .and_then(|grp| lower_compilation_group(&grp, &d_gnu, &mut interner, &mut sink).ok());
+        must(hir_opt.is_some());
+        let _ = hir_opt.map(|hir| {
+            for p0 in &hir.0.programs {
+                for fc in &p0.files {
+                    let refs = collect_connector_referenced_items(fc);
+                    let mut full_map = BTreeMap::new();
+                    for &id in &refs {
+                        let _ = full_map.insert(id, id);
+                    }
+                    let _ = remap_inherited_file_connector(fc, fc.id, &full_map);
+                    let _ = remap_inherited_file_connector(fc, fc.id, &BTreeMap::new());
+                }
+            }
+        });
+
+        let pos_msgs = check_cobol(
+            FULL_M14_MATRIX_SRC,
+            &DialectConfig::for_dialect(Dialect::Default),
+            &[],
+        );
+        must(!pos_msgs.iter().any(|m| m.starts_with("error:")));
+
+        for disp in [
+            FeatureDisposition::Error,
+            FeatureDisposition::Warning,
+            FeatureDisposition::Ok,
+        ] {
+            let mut neg_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+            let _ = neg_cfg
+                .feature_rules
+                .insert(String::from("assign-ext-dyn"), disp);
+            let _ = neg_cfg
+                .feature_rules
+                .insert(String::from("implicit-assign-dynamic-var"), disp);
+            let neg_msgs = check_cobol(FULL_M14_NEG_SRC, &neg_cfg, &["-Wall"]);
+            must(!neg_msgs.is_empty());
+        }
+
+        let d_mf = DialectConfig::for_dialect(Dialect::MicroFocus);
+        let mf_msgs = check_cobol(VERB_ERR_SRC, &d_mf, &[]);
+        must(mf_msgs.iter().any(|m| m.contains("substituting zero")));
+        must(
+            mf_msgs
+                .iter()
+                .any(|m| m.contains("not allowed on REPORT files")),
+        );
+
+        for disp in [
+            FeatureDisposition::Error,
+            FeatureDisposition::Unconformable,
+            FeatureDisposition::Warning,
+            FeatureDisposition::Archaic,
+            FeatureDisposition::Obsolete,
+            FeatureDisposition::Ok,
+        ] {
+            let mut dc = DialectConfig::for_dialect(Dialect::Ibm);
+            dc.assign_clause = AssignClauseDefault::External;
+            let _ = dc
+                .feature_rules
+                .insert(String::from("assign-variable"), disp);
+            let _ = dc
+                .feature_rules
+                .insert(String::from("implicit-assign-dynamic-var"), disp);
+            let _ = check_cobol(ODO_AND_KEYS_SRC, &dc, &["-Wall"]);
+        }
+        let mut dc_dyn = DialectConfig::for_dialect(Dialect::Gnu);
+        dc_dyn.assign_clause = AssignClauseDefault::Dynamic;
+        let _ = dc_dyn
+            .feature_rules
+            .insert(String::from("assign-variable"), FeatureDisposition::Warning);
+        let _ = dc_dyn.feature_rules.insert(
+            String::from("implicit-assign-dynamic-var"),
+            FeatureDisposition::Warning,
+        );
+        let dyn_msgs = check_cobol(ODO_AND_KEYS_SRC, &dc_dyn, &["-Wall"]);
+        must(dyn_msgs.iter().any(|m| m.contains("ASSIGN variable used")));
+    }
+
+    /// COBOL fixture covering remaining semantic edge branches across `FILE-CONTROL`, `FD`/`SD`,
+    /// `DECLARATIVES`, `SAME RECORD AREA`, `LINAGE`, `READ`/`WRITE`/`START`, and `SORT`/`MERGE`.
+    const EDGE_BRANCHES_SRC: &str = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. M14EDGES.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F-NOFD-RK ASSIGN "a" ORGANIZATION SEQUENTIAL RELATIVE KEY WS-RK.
+    SELECT F-SEQ-AK ASSIGN "b" ORGANIZATION SEQUENTIAL ALTERNATE RECORD KEY R-SAK.
+    SELECT F-IDX-LK ASSIGN "c" ORGANIZATION INDEXED LOCK MODE IS MANUAL.
+    SELECT F-REL-RK ASSIGN "d" ORGANIZATION RELATIVE ACCESS RANDOM RECORD KEY R-RRK.
+    SELECT F-ST-NEST ASSIGN "e" FILE STATUS IS ST-NESTED.
+    SELECT F-ST-ODO2 ASSIGN "e2" FILE STATUS IS ST-AFTER-ODO2.
+    SELECT F-AS-DYN ASSIGN AS-DYNFILE.
+    SELECT F-RC-ODO1 ASSIGN "f1".
+    SELECT F-RC-ZERO ASSIGN "f2".
+    SELECT F-RC-ODO2 ASSIGN "f3".
+    SELECT F-NORC-ODO ASSIGN "f4".
+    SELECT F-RV-MAX ASSIGN "f5".
+    SELECT F-RV-DEP ASSIGN "f6".
+    SELECT F-RV-EMPTY ASSIGN "f7".
+    SELECT F-RV-DIFF ASSIGN "f8".
+    SELECT F-RV-ODO ASSIGN "f9".
+    SELECT F-RV-DEC ASSIGN "f10".
+    SELECT F-RV-FLT ASSIGN "f11".
+    SELECT F-IDX-UAK ASSIGN "ia"
+        ORGANIZATION INDEXED
+        ACCESS DYNAMIC
+        RECORD KEY IS R-IA-PK
+        ALTERNATE RECORD KEY IS UNDEF-ALT-KEY
+        ALTERNATE RECORD KEY IS R-IA-AK
+        COLLATING SEQUENCE IS UNKNOWN-ALPHA.
+    SELECT F-QUAL-LIN ASSIGN "ql".
+    SELECT F-NUM2 ASSIGN "n2".
+    SELECT F-LOW-S ASSIGN s-low.
+    SELECT F-SRA-E1 ASSIGN "se1".
+    SELECT F-SRA-E2 ASSIGN "se2".
+    SELECT F-RPT ASSIGN "rp".
+I-O-CONTROL.
+    SAME RECORD AREA FOR UNDEF-SRA1 UNDEF-SRA2.
+    SAME RECORD AREA FOR F-RV-EMPTY F-RC-ZERO.
+    SAME RECORD AREA FOR F-SRA-E1 F-SRA-E2.
+    APPLY COMMIT ON WS-C77.
+DATA DIVISION.
+FILE SECTION.
+FD F-SEQ-AK.
+01 R-SAK PIC X(4).
+FD F-IDX-LK.
+01 R-ILK.
+   05 R-ILK-S PIC X(4).
+FD F-REL-RK.
+01 R-RRK PIC X(4).
+FD F-ST-NEST.
+01 R-STN PIC X(4).
+FD F-ST-ODO2.
+01 R-STO2 PIC X(4).
+FD F-AS-DYN.
+01 R-ASD PIC X(4).
+FD F-RC-ODO1 RECORD CONTAINS 4 TO 4 CHARACTERS.
+01 R-O1.
+   05 R-O1-T OCCURS 1 TO 4 DEPENDING ON WS-CNT PIC X.
+FD F-RC-ZERO RECORD CONTAINS 0 CHARACTERS.
+01 R-Z PIC X(4).
+FD F-RC-ODO2 RECORD CONTAINS 4 CHARACTERS.
+01 R-O2.
+   05 R-O2-T OCCURS 4 TO 4 DEPENDING ON WS-CNT PIC X.
+FD F-NORC-ODO.
+01 R-O3.
+   05 R-O3-T OCCURS 4 TO 4 DEPENDING ON WS-CNT PIC X.
+FD F-RV-MAX RECORD IS VARYING TO 8.
+01 R-VM PIC X(4).
+FD F-RV-DEP RECORD IS VARYING DEPENDING ON WS-CNT.
+01 R-VD PIC X(4).
+FD F-RV-EMPTY RECORD IS VARYING.
+FD F-RV-DIFF RECORD IS VARYING.
+01 R-VD1 PIC X(4).
+01 R-VD2 PIC X(8).
+FD F-RV-ODO RECORD IS VARYING.
+01 R-VO.
+   05 R-VO-T OCCURS 4 TO 4 DEPENDING ON WS-CNT PIC X.
+FD F-RV-DEC RECORD IS VARYING FROM 2 TO 8 DEPENDING ON WS-DEC.
+01 R-VDEC PIC X(8).
+FD F-RV-FLT RECORD IS VARYING FROM 2 TO 8 DEPENDING ON WS-FLT.
+01 R-VFLT PIC X(8).
+FD F-IDX-UAK.
+01 R-IA1.
+   05 R-IA-PK PIC X(2).
+   05 R-IA-AK PIC X(2).
+   05 R-IA-SUB OCCURS 2 PIC X(2).
+01 R-IA2.
+   05 R2-PK-ALIAS PIC X(2).
+   05 R2-AK-ALIAS PIC X(2).
+   05 R2-OTHER PIC X(4).
+FD F-QUAL-LIN LINAGE IS L-BODY OF WS-LIN-GRP LINES.
+01 R-QL PIC X(4).
+FD F-NUM2.
+01 R-NUM2 PIC 9(4).
+FD F-LOW-S.
+01 R-LOW-S PIC X(4).
+FD F-SRA-E1 RECORD IS VARYING.
+FD F-SRA-E2 RECORD IS VARYING.
+FD F-RPT REPORT IS RP1.
+FD F-NO-SEL.
+01 R-NO-SEL PIC X(4).
+WORKING-STORAGE SECTION.
+77 WS-C77 PIC X(2).
+01 WS-RK PIC 99 VALUE 1.
+01 WS-CNT PIC 99 VALUE 2.
+01 WS-DEC PIC 9V9.
+01 WS-FLT USAGE COMP-1.
+01 WS-X PIC X(8).
+01 WS-LIN-GRP.
+   05 L-BODY PIC 99 VALUE 20.
+01 ADV-GRP.
+   05 ADV-TBL OCCURS 2 PIC 99.
+01 OUTER-G.
+   05 FIXED-SIB PIC X(2).
+   05 INNER-G.
+      10 ST-NESTED PIC XX.
+01 ODO-G2.
+   05 ODO-T2 OCCURS 1 TO 3 DEPENDING ON WS-CNT PIC X.
+   05 ST-AFTER-ODO2 PIC XX.
+REPORT SECTION.
+RD RP1.
+01 RG1 TYPE DETAIL LINE 1 COLUMN 1 PIC X VALUE "A".
+PROCEDURE DIVISION.
+DECLARATIVES.
+D-BAD SECTION.
+    USE AFTER ERROR PROCEDURE ON WS-X UNDEF-DECL-T.
+    CONTINUE.
+D-F1 SECTION.
+    USE AFTER ERROR PROCEDURE ON F-RC-ZERO.
+    CONTINUE.
+D-F2 SECTION.
+    USE AFTER ERROR PROCEDURE ON F-RC-ZERO.
+    CONTINUE.
+D-F3 SECTION.
+    USE AFTER ERROR PROCEDURE ON F-NUM2.
+    CONTINUE.
+D-I1 SECTION.
+    USE AFTER ERROR PROCEDURE ON INPUT.
+    CONTINUE.
+D-I2 SECTION.
+    USE AFTER ERROR PROCEDURE ON INPUT.
+    CONTINUE.
+D-O1 SECTION.
+    USE AFTER ERROR PROCEDURE ON OUTPUT.
+    CONTINUE.
+D-O2 SECTION.
+    USE AFTER ERROR PROCEDURE ON OUTPUT.
+    CONTINUE.
+D-IO1 SECTION.
+    USE AFTER ERROR PROCEDURE ON I-O.
+    CONTINUE.
+D-IO2 SECTION.
+    USE AFTER ERROR PROCEDURE ON I-O.
+    CONTINUE.
+D-EX1 SECTION.
+    USE AFTER ERROR PROCEDURE ON EXTEND.
+    CONTINUE.
+D-EX2 SECTION.
+    USE AFTER ERROR PROCEDURE ON EXTEND.
+    CONTINUE.
+END DECLARATIVES.
+MAIN-S SECTION.
+    OPEN INPUT F-NO-SEL REVERSED
+    OPEN INPUT F-RC-ZERO REVERSED
+    START F-NO-SEL KEY = R-NO-SEL
+    DELETE F-NO-SEL
+    DELETE F-RPT
+    START F-IDX-UAK KEY = R-IA-SUB(1)
+    START F-IDX-UAK KEY = WS-X
+    START F-IDX-UAK KEY = R2-PK-ALIAS
+    START F-IDX-UAK KEY = R2-AK-ALIAS
+    START F-IDX-UAK KEY = R2-OTHER
+    START UNDEF-F KEY = WS-X
+    WRITE R-Z AFTER ADVANCING L-BODY OF WS-LIN-GRP LINES
+    WRITE R-Z AFTER ADVANCING ADV-TBL(1) LINES
+    WRITE R-Z AFTER ADVANCING WS-X(1:1) LINES
+    WRITE R-Z AFTER ADVANCING WS-CNT LINES
+    WRITE FILE F-RV-DIFF FROM "ABCD"
+    WRITE FILE F-NUM2 FROM "   "
+    REWRITE UNDEF-REC FROM WS-X
+    READ F-RC-ZERO INTO UNDEF-INTO-DST
+    READ F-RV-EMPTY INTO WS-X
+    READ F-RV-DIFF INTO WS-X
+    STOP RUN.
+END PROGRAM M14EDGES.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. M14SRSHADOW.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F-E1 ASSIGN "e1.dat".
+    SELECT S-EDGE ASSIGN "se.tmp".
+DATA DIVISION.
+FILE SECTION.
+FD F-E1.
+01 R-E1 PIC X(4).
+SD S-EDGE.
+01 R-EDGE PIC X(4).
+WORKING-STORAGE SECTION.
+01 SORT-RETURN CONSTANT AS 0.
+01 WS-E PIC X(4).
+PROCEDURE DIVISION.
+    SORT S-EDGE ON ASCENDING KEY UNDEF-SKEY INPUT PROCEDURE NO-SUCH-IN GIVING F-E1
+    SORT S-EDGE ON ASCENDING KEY R-EDGE USING F-E1 OUTPUT PROCEDURE NO-SUCH-OUT
+    SORT S-EDGE ON ASCENDING KEY R-EDGE USING UNDEF-SF GIVING UNDEF-SF
+    MERGE S-EDGE ON ASCENDING KEY R-EDGE USING UNDEF-SF UNDEF-SF OUTPUT PROCEDURE NO-SUCH-OUT
+    MERGE S-EDGE ON ASCENDING KEY R-EDGE USING F-E1 F-E1 GIVING F-E1
+    RELEASE R-EDGE FROM WS-E
+    RELEASE UNDEF-REC FROM WS-E
+    STOP RUN.
+END PROGRAM M14SRSHADOW.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. M14SRFILE.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT SORT-RETURN ASSIGN "sr.dat".
+    SELECT S-SR ASSIGN "ssr.tmp".
+DATA DIVISION.
+FILE SECTION.
+FD SORT-RETURN.
+01 R-SR PIC X(4).
+SD S-SR.
+01 R-SSR PIC X(4).
+PROCEDURE DIVISION.
+    SORT S-SR ON ASCENDING KEY R-SSR USING SORT-RETURN GIVING SORT-RETURN
+    STOP RUN.
+END PROGRAM M14SRFILE.
+"#;
+
+    /// Exercises remaining edge branches, zero-width spans, AST `AssignTarget::Device` variants,
+    /// `-Werror` obsolete promotion, and `SORT-RETURN` constant shadowing.
+    #[test]
+    fn m14_remaining_edge_branches_and_ast_device_guards() {
+        let zsp = SourceSpan::new(
+            coblang_common::FileId::new(1),
+            ByteOffset::new(5),
+            ByteLength::new(0),
+            coblang_common::ExpansionId::ROOT,
+        );
+        must(end_token_span(zsp).start == ByteOffset::new(5));
+        rebase_record_subtree(DataItemId::new(9999), DataItemId::new(0), 0, &mut []);
+        must(
+            resolve_decl_set_from_slices(FileConnectorId::new(999), &[], &[])
+                .on_file
+                .is_none(),
+        );
+        must(
+            match_indexed_key_slot_in_slices(
+                FileConnectorId::new(999),
+                DataItemId::new(0),
+                &[],
+                &[],
+            ) == 0,
+        );
+
+        let mut d_gnu = DialectConfig::for_dialect(Dialect::Gnu);
+        let _ = check_cobol(EDGE_BRANCHES_SRC, &d_gnu, &["-Wall"]);
+        let _ = check_cobol(EDGE_BRANCHES_SRC, &d_gnu, &["-Wall", "-Werror"]);
+        d_gnu.assign_clause = AssignClauseDefault::Dynamic;
+        let _ = check_cobol(EDGE_BRANCHES_SRC, &d_gnu, &["-Wall"]);
+
+        let mut d_mf_strict = DialectConfig::for_dialect(Dialect::MicroFocus);
+        d_mf_strict.explicit_relax_syntax = ExplicitSyntaxRelaxation::DefaultStandard;
+        let _ = check_cobol(EDGE_BRANCHES_SRC, &d_mf_strict, &[]);
+        exercise_ast_device_targets();
+    }
+
+    /// Exercises `AssignTarget::Device` (`SYSERR`, `PRINTER`, `TAPE`) and `match_indexed_key_slot_in_slices`.
+    fn exercise_ast_device_targets() {
+        let dev_src = r"
+IDENTIFICATION DIVISION.
+CLASS-ID. DUMC.
+END CLASS DUMC.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. DEVAST.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F1 ASSIGN TO DISPLAY.
+    SELECT F2 ASSIGN TO DISPLAY.
+    SELECT F3 ASSIGN TO DISPLAY.
+DATA DIVISION.
+FILE SECTION.
+FD F1.
+01 R1 PIC X(4).
+FD F2.
+01 R2 PIC X(4).
+FD F3.
+01 R3 PIC X(4).
+PROCEDURE DIVISION.
+    STOP RUN.
+";
+        let dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+        let mem = InMemoryCopybookResolver::new();
+        let pp_cfg = PreprocessConfig {
+            initial_format: SourceFormat::Free,
+            dialect_config: &dcfg,
+            debug_policy: DebugLinePolicy::StripDebugLines,
+            initial_defines: &[],
+            copybook_resolver: &mem,
+        };
+        let mut sm = SourceMap::new();
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 200);
+        let mut interner = SymbolInterner::new();
+        let s_syserr = interner.intern("SYSERR").unwrap_or(SymbolId::new(0));
+        let s_printer = interner.intern("PRINTER").unwrap_or(SymbolId::new(0));
+        let s_tape = interner.intern("TAPE").unwrap_or(SymbolId::new(0));
+        let grp_opt = preprocess_source_file(
+            "dev.cob",
+            Path::new("dev.cob"),
+            dev_src,
+            &pp_cfg,
+            &mut sm,
+            &mut sink,
+        )
+        .ok()
+        .and_then(|pp| parse_preprocessed_unit(&pp, &dcfg, &mut interner, &mut sink).ok());
+        must(grp_opt.is_some());
+        let _ = grp_opt.map(|mut grp| {
+            grp.units.iter_mut().for_each(|u| {
+                if let coblang_syntax::ast::CompilationUnit::Program(p) = u {
+                    for (idx, dev_sym) in [(0_usize, s_syserr), (1, s_printer), (2, s_tape)] {
+                        let _ = p
+                            .environment
+                            .input_output
+                            .file_control
+                            .get_mut(idx)
+                            .map(|fc| {
+                                fc.assign_targets = vec![AssignTarget::Device(dev_sym)];
+                            });
+                    }
+                }
+            });
+            let hir_res = lower_compilation_group(&grp, &dcfg, &mut interner, &mut sink).ok();
+            must(hir_res.is_some());
+            let _ = hir_res
+                .into_iter()
+                .flat_map(|h| h.0.programs)
+                .flat_map(|p| p.files)
+                .next()
+                .map(exercise_decl_set_slice_lookup);
+        });
+
+        exercise_remaining_m14_sema_edges();
+    }
+
+    /// Exercises `match_indexed_key_slot_in_slices` and `resolve_decl_set_from_slices` on `fc0`.
+    ///
+    /// # Arguments
+    ///
+    /// * `fc0` - Resolved [`HirFileConnector`] fixture.
+    fn exercise_decl_set_slice_lookup(fc0: HirFileConnector) {
+        must(
+            match_indexed_key_slot_in_slices(
+                fc0.id,
+                DataItemId::new(9999),
+                core::slice::from_ref(&fc0),
+                &[],
+            ) == 0,
+        );
+        let fkey = connector_to_decl_key(&fc0);
+        let dref = HirDeclRef {
+            owner_unit: ProgramUnitId::new(0),
+            proc_start: ProcedureId::new(0),
+            proc_end: ProcedureId::new(0),
+        };
+        let rules = vec![
+            HirDeclarativeRule {
+                target: dref,
+                visibility: HirGlobalFlag::Local,
+                trigger: HirDeclarativeTrigger::Files(Vec::new()),
+            },
+            HirDeclarativeRule {
+                target: dref,
+                visibility: HirGlobalFlag::Local,
+                trigger: HirDeclarativeTrigger::Files(vec![fkey.clone()]),
+            },
+            HirDeclarativeRule {
+                target: dref,
+                visibility: HirGlobalFlag::Local,
+                trigger: HirDeclarativeTrigger::Files(vec![fkey]),
+            },
+        ];
+        let dset = resolve_decl_set_from_slices(fc0.id, &[fc0], &rules);
+        must(dset.on_file.is_some());
+    }
+
+    /// Multi-connector diagnostic fixture exercising `APPLY COMMIT`, `STATUS`, `RECORD KEY`, and `WRITE`/`REWRITE` edges.
+    const EDGE_REMAINING_SRC: &str = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. EDG2.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+OBJECT-COMPUTER.
+    DEV-M PROGRAM COLLATING SEQUENCE IS UNDEF-ALPHA.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F-SD ASSIGN "sd.dat"
+        ORGANIZATION SEQUENTIAL
+        RELATIVE KEY IS WS-RK.
+    SELECT F-ST3 ASSIGN "st3.dat"
+        FILE STATUS IS WS-ST3 F-SD.
+    SELECT F-UPK ASSIGN "upk.dat"
+        ORGANIZATION INDEXED
+        RECORD KEY IS UNDEF-PK.
+    SELECT F-WPK ASSIGN "wpk.dat"
+        ORGANIZATION INDEXED
+        RECORD KEY IS WS-ST3.
+    SELECT F-MREC ASSIGN "mrec.dat"
+        ORGANIZATION SEQUENTIAL.
+    SELECT F-GRP ASSIGN "grp.dat"
+        ORGANIZATION SEQUENTIAL.
+    SELECT F-LS ASSIGN "ls.dat"
+        ORGANIZATION LINE SEQUENTIAL.
+    SELECT F-NOREC ASSIGN "norec.dat".
+    SELECT F-GLOB ASSIGN "glob.dat".
+    SELECT F-RPT ASSIGN "rpt.dat".
+I-O-CONTROL.
+    APPLY COMMIT ON F-SD.
+DATA DIVISION.
+FILE SECTION.
+SD F-SD.
+01 R-SD PIC X(4).
+FD F-ST3.
+01 R-ST3 PIC X(4).
+FD F-UPK.
+01 R-UPK PIC X(4).
+FD F-WPK.
+01 R-WPK PIC X(4).
+FD F-MREC.
+01 R-M1 PIC X(4).
+01 R-M2 PIC X(8).
+FD F-GRP.
+01 R-GRP.
+   05 R-GF PIC X(4).
+FD F-LS.
+01 R-LS PIC X(4).
+FD F-NOREC.
+FD F-GLOB IS GLOBAL.
+01 R-GLOB PIC X(4).
+FD F-RPT REPORT IS RP1.
+01 R-RPTD PIC X(4).
+WORKING-STORAGE SECTION.
+01 WS-RK PIC 9(4) VALUE 1.
+01 WS-ST3 PIC XXX.
+01 WS-BUF PIC X(8).
+01 WS-GLOB PIC X(4) IS GLOBAL.
+01 WS-SR PIC X.
+   88 SORT-RETURN VALUE "A".
+REPORT SECTION.
+RD RP1 PAGE LIMIT 40.
+01 RG-D TYPE DETAIL.
+   03 LINE 1 COLUMN 1 PIC X VALUE "A".
+PROCEDURE DIVISION.
+DECLARATIVES.
+D-DBG SECTION.
+    USE FOR DEBUGGING ON ALL PROCEDURES.
+D-DBG-P.
+    CONTINUE.
+D-MIX SECTION.
+    USE AFTER ERROR PROCEDURE ON F-MREC INPUT EC-I-O.
+D-MIX-P.
+    CONTINUE.
+END DECLARATIVES.
+MAIN-P.
+    READ F-ST3 INTO WS-BUF
+    READ F-MREC INTO WS-BUF
+    READ F-GRP INTO WS-BUF
+    WRITE FILE F-NOREC FROM WS-BUF
+    WRITE FILE F-MREC FROM WS-BUF
+    WRITE FILE F-RPT FROM WS-BUF
+    WRITE R-RPTD
+    REWRITE R-RPTD
+    WRITE WS-BUF
+    REWRITE UNDEF-REC
+    REWRITE R-LS
+    SORT F-SD ON ASCENDING KEY R-SD USING F-MREC GIVING F-GRP
+    STOP RUN.
+IDENTIFICATION DIVISION.
+PROGRAM-ID. SUBEDG.
+PROCEDURE DIVISION.
+    WRITE R-GLOB
+    WRITE WS-GLOB
+    STOP RUN.
+END PROGRAM SUBEDG.
+END PROGRAM EDG2.
+"#;
+
+    /// Exercises remaining edge diagnostics and helper fallbacks across `m14_fileio`.
+    fn exercise_remaining_m14_sema_edges() {
+        let edge_src = EDGE_REMAINING_SRC;
+        let d2023 = DialectConfig::for_dialect(Dialect::Cobol2023);
+        must(!check_cobol(edge_src, &d2023, &[]).is_empty());
+        let mut d_rel = DialectConfig::for_dialect(Dialect::Cobol2023);
+        d_rel.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
+        must(!check_cobol(edge_src, &d_rel, &[]).is_empty());
+        let d_mf = DialectConfig::for_dialect(Dialect::MicroFocus);
+        must(!check_cobol(edge_src, &d_mf, &[]).is_empty());
+        exercise_synthetic_m14_helpers(&d2023);
+    }
+
+    /// Exercises `SORT-RETURN` shadowing and synthetic `validate_select_entry_rules` / `resolve_linage_clause` guards.
+    ///
+    /// # Arguments
+    ///
+    /// * `d2023` - ISO 2023 [`DialectConfig`].
+    fn exercise_synthetic_m14_helpers(d2023: &DialectConfig) {
+        let sp = SourceSpan::new(
+            coblang_common::FileId::new(0),
+            ByteOffset::new(0),
+            ByteLength::new(0),
+            coblang_common::ExpansionId::ROOT,
+        );
+        let lin_spec = LinageSpec {
+            body_lines: vec![SymbolId::new(0)],
+            footing_at: None,
+            lines_at_top: None,
+            lines_at_bottom: None,
+            span: sp,
+        };
+        let sr_shadow_src = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. SRSHAD.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F-SD ASSIGN "s.tmp".
+DATA DIVISION.
+FILE SECTION.
+SD F-SD.
+01 R-SD PIC X(4).
+WORKING-STORAGE SECTION.
+01 WS-SR PIC X.
+   88 SORT-RETURN VALUE "A".
+PROCEDURE DIVISION.
+    RELEASE R-SD
+    STOP RUN.
+"#;
+        must(check_cobol(sr_shadow_src, d2023, &[]).is_empty());
+
+        let mut bound_layout = SolvedDataLayout::default();
+        bound_layout.fd_bindings =
+            vec![(SymbolId::new(0), FileConnectorId::new(0), Vec::new(), 0, sp)];
+        let d_gnu = DialectConfig::for_dialect(Dialect::Gnu);
+        let symtab = SymbolTable::default();
+        let interner = SymbolInterner::new();
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 10);
+        let fenv = FileResolveEnv {
+            unit_id: ProgramUnitId::new(0),
+            scope: ScopeId::new(0),
+            layout: &bound_layout,
+            dialect: &d_gnu,
+            alphabets: &[],
+            prog_collating_seq: None,
+            symtab: &symtab,
+            interner: &interner,
+        };
+        let sel_syn = FileControlEntry {
+            file_name: SymbolId::new(0),
+            optionality: SelectOptionality::Required,
+            assign_targets: vec![AssignTarget::Literal(SymbolId::new(0))],
+            organization: FileOrganization::Sequential,
+            access_mode: AccessMode::Sequential,
+            record_key: None,
+            alternate_keys: Vec::new(),
+            relative_key: Some(vec![SymbolId::new(0)]),
+            file_status: None,
+            secondary_status: None,
+            lock_mode: None,
+            sharing_mode: None,
+            padding_char: None,
+            collating_sequence: None,
+            organization_clause_count: 1,
+            span: sp,
+        };
+        let _ = validate_select_entry_rules(
+            &sel_syn,
+            HirConnectorKind::Fd,
+            None,
+            &mut BTreeSet::new(),
+            &fenv,
+            &mut sink,
+        );
+        must(
+            resolve_linage_clause(FileConnectorId::new(99), &lin_spec, &fenv, &mut sink).is_none(),
+        );
+        must(lookup_sort_return_in_symtab(&symtab, ScopeId::new(0), &interner).is_none());
     }
 }

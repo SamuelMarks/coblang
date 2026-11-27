@@ -143,6 +143,31 @@ pub enum LockMode {
     Exclusive,
 }
 
+/// File-level concurrent sharing policy (`SHARING WITH {ALL OTHER | NO OTHER | READ ONLY}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LockSharingMode {
+    /// Permits concurrent read and write access by other file connectors (`SHARING WITH ALL OTHER`).
+    AllOther,
+    /// Prohibits any concurrent access by other file connectors (`SHARING WITH NO OTHER` -> `"61"`).
+    NoOther,
+    /// Permits concurrent read-only (`OPEN INPUT`) access only (`SHARING WITH READ ONLY`).
+    ReadOnly,
+}
+
+impl LockSharingMode {
+    /// Returns `true` when this sharing policy requires an exclusive file lock (`NoOther`).
+    #[must_use]
+    pub const fn is_exclusive(self) -> bool {
+        matches!(self, Self::NoOther)
+    }
+
+    /// Returns `true` when this sharing policy permits opening the connector for mutation (`AllOther` or `NoOther`).
+    #[must_use]
+    pub const fn allows_write_open(self) -> bool {
+        !matches!(self, Self::ReadOnly)
+    }
+}
+
 /// Per-statement lock modifier on `READ`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReadLockPolicy {

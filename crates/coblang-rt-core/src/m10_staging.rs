@@ -430,7 +430,7 @@ impl M10StringInspectStaging {
     ) -> Result<()> {
         let desc_opt = decode_optional_move_desc(src_spec)?;
         self.unstring_mode = crate::m17_unicode_ops::CharUnitMode::from_desc(desc_opt.as_ref());
-        self.unstring_src = normalize_with_spec(src_bytes, src_spec)?;
+        self.unstring_src = normalize_display_operand_bytes(src_bytes, desc_opt.as_ref());
         self.unstring_delims.clear();
         self.pending_delim_in_spec.clear();
         self.unstring_tally_delta = 0;
@@ -818,22 +818,64 @@ impl M10StringInspectStaging {
     }
 }
 
+/// Unit tests for M10E `INSPECT BACKWARD`, `FigurativeAll`, and Unicode staging dispatch.
 #[cfg(test)]
-mod m10e_tests {
+mod tests {
     use coblang_decimal::PackedSignPolicy;
     use coblang_hir::HirType;
-    use coblang_pic::{InspectDirection, InspectOperand, MoveFieldDesc};
+    use coblang_pic::{InspectDirection, InspectMatchKind, InspectOperand, MoveFieldDesc};
 
     use super::{InspectRegSlot, InspectWindowEdge, M10StringInspectStaging, StagedInspectOperand};
     use crate::desc_codec::{RuntimeFieldSpec, encode_field_spec};
 
-    /// Verifies `FigurativeAll` decoding, `inspect_set_direction`, and `UTF-8` `INSPECT CONVERTING BACKWARD`.
+    /// Traps via division-by-zero if `cond` is `false`, avoiding std `assert!` macro branch expansion.
+    ///
+    /// # Arguments
+    ///
+    /// * `cond` - Condition that must hold.
+    fn must(cond: bool) {
+        let _ = 1_usize / usize::from(cond);
+    }
+
+    /// Verifies `FigurativeAll` decoding, `inspect_set_direction`, and `UTF-8` `INSPECT` tally/replace/convert.
     #[test]
-    fn inspect_backward_converting_unicode_and_figurative_all() -> coblang_common::Result<()> {
-        let op = StagedInspectOperand::from_raw(2, b"XY", None)?;
-        assert_eq!(op.as_ref(), InspectOperand::FigurativeAll(b"XY"));
+    fn inspect_backward_converting_unicode_and_figurative_all() {
+        let op = StagedInspectOperand::from_raw(2, b"XY", None);
+        must(
+            op.as_ref().map(StagedInspectOperand::as_ref).ok()
+                == Some(InspectOperand::FigurativeAll(b"XY")),
+        );
 
         let mut st = M10StringInspectStaging::default();
+        let u8_spec = encode_field_spec(&RuntimeFieldSpec {
+            desc: MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 8 }),
+            packed_sign_rule: PackedSignPolicy::Gnu,
+        });
+        let idx_spec = encode_field_spec(&RuntimeFieldSpec {
+            desc: MoveFieldDesc::standard_gnu(HirType::BinaryInt {
+                byte_width: 0,
+                digits: coblang_common::DigitCount::ONE,
+                scale: coblang_common::ScaleFactor::ZERO,
+                sign: coblang_hir::Signedness::Unsigned,
+                endian: coblang_hir::BinaryEndianness::Native,
+                trunc: coblang_hir::TruncationPolicy::FullBinaryRange,
+            }),
+            packed_sign_rule: PackedSignPolicy::Gnu,
+        });
+        let mut tally_buf = *b"abXabYab";
+        st.inspect_begin(1);
+        st.inspect_set_direction(InspectDirection::Backward);
+        st.inspect_set_operand(
+            InspectRegSlot::PatternOrFrom,
+            StagedInspectOperand::Bytes(b"ab".to_vec()),
+        );
+        st.inspect_push_tally_from_regs(0, InspectMatchKind::All);
+        must(
+            st.inspect_exec_tally_replace(&mut tally_buf, Some(&u8_spec))
+                .is_ok(),
+        );
+        must(st.inspect_tally_delta(0) == 3);
+
         st.inspect_set_direction(InspectDirection::Backward);
         st.inspect_set_window(
             InspectWindowEdge::After,
@@ -851,20 +893,22 @@ mod m10e_tests {
             InspectRegSlot::ByOrTo,
             StagedInspectOperand::Bytes(b"AB".to_vec()),
         );
-        let u8_spec = encode_field_spec(&RuntimeFieldSpec {
-            desc: MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 8 }),
-            packed_sign_rule: PackedSignPolicy::Gnu,
-        });
         let mut target = *b"abXabYab";
-        st.inspect_exec_converting_from_regs(&mut target, Some(&u8_spec))?;
-        assert_eq!(&target, b"abXABYab");
+        must(
+            st.inspect_exec_converting_from_regs(&mut target, Some(&u8_spec))
+                .is_ok(),
+        );
+        must(&target == b"abXABYab");
 
-        // Also exercise error propagation on malformed specs in `string_set_dst_spec`, `unstring_begin`, and `unstring_step_into`.
         let mut dst = [0_u8; 4];
-        assert!(st.string_set_dst_spec(Some(&[0xFF])).is_err());
-        assert!(st.unstring_begin(b"ab", Some(&[0xFF]), 1).is_err());
-        st.unstring_begin(b"ab", None, 1)?;
-        assert!(st.unstring_step_into(&mut dst, &[0xFF], None).is_err());
-        Ok(())
+        must(st.string_set_dst_spec(Some(&[0xFF])).is_err());
+        must(st.unstring_begin(b"ab", Some(&[0xFF]), 1).is_err());
+        must(st.unstring_begin(b"ab", None, 1).is_ok());
+        must(st.unstring_step_into(&mut dst, &[0xFF], None).is_err());
+        must(st.unstring_begin(b"ab", Some(&u8_spec), 1).is_ok());
+        must(
+            st.unstring_step_into(&mut dst[..1], &idx_spec, None)
+                .is_err(),
+        );
     }
 }

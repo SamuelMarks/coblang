@@ -1916,7 +1916,6 @@ fn m10e_decimal128_arith_and_formatters(nan128: Decimal128Bid, z128: Decimal128B
 /// Covers binary128 subnormal/carry rounding and `FixedDecimal` remainder-product overflow.
 #[test]
 fn m10e_float_binary128_subnormal_and_carry_coverage() -> Result<()> {
-    let mode = RoundingMode::NearestEven;
     let max_n76 = FixedDecimal::try_new(
         SignedInt256::from_parts(Uint256::MAX, DecimalSign::Positive),
         -76,
@@ -1988,7 +1987,14 @@ fn m10e_float_binary128_subnormal_and_carry_coverage() -> Result<()> {
     let _ = sub_51.checked_mul(big_norm);
     let _ = sub_64.checked_mul(big_norm);
     let _ = sub_65.checked_mul(big_norm);
+    Ok(())
+}
 
+/// Covers binary128 string parsing, overflow conversion, and `format_general` rounding edges.
+#[test]
+fn m10e_float_binary128_parse_and_format_coverage() -> Result<()> {
+    let mode = RoundingMode::NearestEven;
+    let two = FloatBinary128::from_f64(2.0)?;
     assert_eq!(
         FloatBinary128::parse_str("1E36")?
             .to_fixed_decimal(2, mode)?

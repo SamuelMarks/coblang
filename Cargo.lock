@@ -125,6 +125,7 @@ dependencies = [
  "coblang-mlir",
  "coblang-pp",
  "coblang-rt-abi",
+ "coblang-rt-core",
  "coblang-sema",
  "coblang-syntax",
  "llvm-sys",
@@ -160,6 +161,10 @@ name = "coblang-dynload"
 version = "0.1.0"
 dependencies = [
  "coblang-common",
+ "coblang-decimal",
+ "coblang-hir",
+ "coblang-rt-abi",
+ "coblang-rt-core",
 ]
 
 [[package]]
@@ -167,6 +172,10 @@ name = "coblang-fileio"
 version = "0.1.0"
 dependencies = [
  "coblang-common",
+ "coblang-hir",
+ "coblang-isam",
+ "coblang-rt-abi",
+ "coblang-rt-core",
 ]
 
 [[package]]
@@ -217,6 +226,8 @@ dependencies = [
  "coblang-common",
  "coblang-decimal",
  "coblang-hir",
+ "coblang-rt-abi",
+ "coblang-rt-core",
 ]
 
 [[package]]
@@ -346,6 +357,11 @@ name = "coblang-xml-json"
 version = "0.1.0"
 dependencies = [
  "coblang-common",
+ "coblang-decimal",
+ "coblang-hir",
+ "coblang-pic",
+ "coblang-rt-abi",
+ "coblang-rt-core",
 ]
 
 [[package]]

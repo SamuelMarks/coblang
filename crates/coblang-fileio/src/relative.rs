@@ -1041,9 +1041,8 @@ fn read_slot(
     stride: usize,
     slot_num: u64,
 ) -> Result<DecodedSlot, SlotOpError> {
-    let offset = (slot_num - 1)
-        .checked_mul(stride as u64)
-        .ok_or(SlotOpError::Status(FileStatusKind::PermanentError30))?;
+    let off_opt = (slot_num - 1).checked_mul(stride as u64);
+    let offset = off_opt.ok_or(SlotOpError::Status(FileStatusKind::PermanentError30))?;
     stream.seek_pos(SeekFrom::Start(offset))?;
     let mut raw = vec![0_u8; stride];
     let _ = read_up_to_full(stream, &mut raw)?;
@@ -1431,9 +1430,8 @@ fn write_occupied_slot(
 ) -> Result<(), SlotOpError> {
     let total = total_slot_count(stream, stride)?;
     if slot_num > total + 1 {
-        let end_off = total
-            .checked_mul(stride as u64)
-            .ok_or(SlotOpError::Status(FileStatusKind::BoundaryViolation24))?;
+        let end_opt = total.checked_mul(stride as u64);
+        let end_off = end_opt.ok_or(SlotOpError::Status(FileStatusKind::BoundaryViolation24))?;
         stream.seek_pos(SeekFrom::Start(end_off))?;
         let empty_slot = vec![SLOT_EMPTY; stride];
         let gap_count = slot_num - total - 1;
@@ -1442,9 +1440,8 @@ fn write_occupied_slot(
         }
     }
 
-    let offset = (slot_num - 1)
-        .checked_mul(stride as u64)
-        .ok_or(SlotOpError::Status(FileStatusKind::BoundaryViolation24))?;
+    let off_opt = (slot_num - 1).checked_mul(stride as u64);
+    let offset = off_opt.ok_or(SlotOpError::Status(FileStatusKind::BoundaryViolation24))?;
     stream.seek_pos(SeekFrom::Start(offset))?;
 
     let copy_len = record.len().min(max_bytes);
@@ -1471,9 +1468,8 @@ fn clear_slot(
     stride: usize,
     slot_num: u64,
 ) -> Result<(), SlotOpError> {
-    let offset = (slot_num - 1)
-        .checked_mul(stride as u64)
-        .ok_or(SlotOpError::Status(FileStatusKind::PermanentError30))?;
+    let off_opt = (slot_num - 1).checked_mul(stride as u64);
+    let offset = off_opt.ok_or(SlotOpError::Status(FileStatusKind::PermanentError30))?;
     stream.seek_pos(SeekFrom::Start(offset))?;
     let empty_buf = vec![SLOT_EMPTY; stride];
     stream.write_bytes(&empty_buf)?;

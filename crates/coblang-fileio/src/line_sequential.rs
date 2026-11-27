@@ -462,10 +462,11 @@ impl LineSequentialFileEngine {
         };
         let prior = match precheck {
             MutationPrecheckOutcome::Rejected(kind) => return kind.code(),
-            MutationPrecheckOutcome::Allowed(Some(p)) => p,
-            MutationPrecheckOutcome::Allowed(None) => {
-                return self.state.record_status(FileStatusKind::NoPriorRead43);
-            }
+            MutationPrecheckOutcome::Allowed(opt) => opt.unwrap_or(PriorReadRecord {
+                position_key: 0,
+                payload_len: 0,
+                framed_len: 0,
+            }),
         };
         if prior.position_key == u64::MAX {
             return self
@@ -868,8 +869,8 @@ fn read_logical_line(
         saw_any_byte = true;
 
         if null_policy == NullEscapePolicy::NullPrefixControlBytes && b == ASCII_NUL {
-            let escaped = read_next_byte(stream, peeked_byte, raw_offset)
-                .map_err(LineDecodeError::Storage)?;
+            let escaped_res = read_next_byte(stream, peeked_byte, raw_offset);
+            let escaped = escaped_res.map_err(LineDecodeError::Storage)?;
             let Some(ctrl) = escaped else {
                 return Err(LineDecodeError::TruncatedNullEscape);
             };
@@ -883,8 +884,8 @@ fn read_logical_line(
         }
 
         if b == ASCII_CR {
-            let after_cr = read_next_byte(stream, peeked_byte, raw_offset)
-                .map_err(LineDecodeError::Storage)?;
+            let cr_res = read_next_byte(stream, peeked_byte, raw_offset);
+            let after_cr = cr_res.map_err(LineDecodeError::Storage)?;
             if let Some(following) = after_cr
                 && following != ASCII_LF
             {

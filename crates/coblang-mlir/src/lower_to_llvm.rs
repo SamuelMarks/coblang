@@ -235,7 +235,10 @@ pub fn lower_cobol_to_llvm_mlir<'ctx>(
             lower_storage_global(op, &rw)?;
         } else if name == CobolOpKind::Program.op_name() {
             let sym = lower_program_func(op, &mut rw);
-            if primary_prog_sym.is_none() && !sym.starts_with("__cobol_proc_") {
+            if primary_prog_sym.is_none()
+                && !sym.starts_with("__cobol_proc_")
+                && !sym.starts_with("__UDF_")
+            {
                 primary_prog_sym = Some(sym);
             }
         }

@@ -163,7 +163,8 @@ impl Lexer<'_> {
             }
             if next.kind == PpTokenKind::SeparatorPunct {
                 let keep_sep = self.pp_tokens.get(self.cursor + 1).is_some_and(|after| {
-                    after.spacing == SpacingHint::Tight && after.kind != PpTokenKind::Period
+                    after.spacing == SpacingHint::Tight
+                        && (after.kind != PpTokenKind::Period || next.text == ",")
                 });
                 if !keep_sep {
                     break;
@@ -1132,8 +1133,13 @@ impl Lexer<'_> {
     /// * `raw` - Raw literal token text including prefix and quotes.
     /// * `span` - Source span of the literal.
     fn decode_string_literal(&mut self, raw: &str, span: SourceSpan) -> Result<Token> {
-        let (prefix, prefix_len, is_nc, is_l) = parse_string_prefix_ext(raw);
-        let dialect_rejected = self.check_string_prefix_dialect(prefix, is_nc, span);
+        let ParsedStringPrefix {
+            prefix,
+            prefix_len,
+            nc_form,
+            l_flag,
+        } = parse_string_prefix_ext(raw);
+        let dialect_rejected = self.check_string_prefix_dialect(prefix, nc_form, span);
 
         let rest = raw.get(prefix_len..).unwrap_or("");
         let quote_ch = rest.chars().next().unwrap_or(DQ);
@@ -1153,7 +1159,9 @@ impl Lexer<'_> {
         let body = rest.get(quote_ch.len_utf8()..inner_end).unwrap_or("");
 
         if closed && body.is_empty() {
-            if is_l || matches!(prefix, StringPrefix::HexH | StringPrefix::NullTermZ) {
+            if l_flag == LiteralPrefixLFlag::LongPrefixed
+                || matches!(prefix, StringPrefix::HexH | StringPrefix::NullTermZ)
+            {
                 if !dialect_rejected {
                     self.sink.emit(Diagnostic::error(
                         DiagnosticCode::E0002Lexical,
@@ -1244,8 +1252,10 @@ impl Lexer<'_> {
                 }
                 utf16
             }
-            StringPrefix::HexX => self.decode_hex_pairs(body, span, false, None),
-            StringPrefix::BitHexBX => self.decode_hex_pairs(body, span, true, Some(16)),
+            StringPrefix::HexX => self.decode_hex_pairs(body, span, OddNibblePolicy::Forbid, None),
+            StringPrefix::BitHexBX => {
+                self.decode_hex_pairs(body, span, OddNibblePolicy::PadLeadingZero, Some(16))
+            }
             StringPrefix::NationalHexNX => self.decode_national_hex(body, span),
             StringPrefix::Utf8HexUX => self.decode_utf8_hex(body, span),
             StringPrefix::BitB => {
@@ -1353,15 +1363,15 @@ impl Lexer<'_> {
     /// # Arguments
     ///
     /// * `prefix` - Parsed [`StringPrefix`].
-    /// * `is_nc` - Whether the literal used the `NC"..."` two-character national prefix.
+    /// * `nc_form` - Whether the literal used the `NC"..."` two-character national prefix.
     /// * `span` - Source span of the literal.
     fn check_string_prefix_dialect(
         &mut self,
         prefix: StringPrefix,
-        is_nc: bool,
+        nc_form: NationalPrefixForm,
         span: SourceSpan,
     ) -> bool {
-        if is_nc {
+        if nc_form == NationalPrefixForm::TwoCharNc {
             let default_nc = if self.dialect.base_dialect == Dialect::Cobol85 {
                 FeatureDisposition::Unconformable
             } else {
@@ -1466,13 +1476,13 @@ impl Lexer<'_> {
     ///
     /// * `body` - Inner literal characters between quotes.
     /// * `span` - Source span for error diagnostics.
-    /// * `allow_odd_nibbles` - Whether odd hex digit counts are left-padded with `0`.
+    /// * `odd_policy` - Policy governing odd hex nibble counts.
     /// * `max_nibbles` - Optional maximum hex digit count (`Some(16)` for `H`/`BX`).
     fn decode_hex_pairs(
         &mut self,
         body: &str,
         span: SourceSpan,
-        allow_odd_nibbles: bool,
+        odd_policy: OddNibblePolicy,
         max_nibbles: Option<usize>,
     ) -> Vec<u8> {
         let Some(nibbles) = collect_hex_nibbles(body) else {
@@ -1492,7 +1502,7 @@ impl Lexer<'_> {
                 format!("hexadecimal literal `{body}` exceeds maximum {lim} hex digits"),
             ));
         }
-        if nibbles.len() % 2 != 0 && !allow_odd_nibbles {
+        if nibbles.len() % 2 != 0 && odd_policy == OddNibblePolicy::Forbid {
             if self.dialect.base_dialect == Dialect::MicroFocus {
                 self.sink.emit(Diagnostic::warning(
                     DiagnosticCode::W0004Truncate,
@@ -1547,7 +1557,7 @@ impl Lexer<'_> {
     /// * `body` - Inner hex characters.
     /// * `span` - Source span for error diagnostics.
     fn decode_utf8_hex(&mut self, body: &str, span: SourceSpan) -> Vec<u8> {
-        let bytes = self.decode_hex_pairs(body, span, false, None);
+        let bytes = self.decode_hex_pairs(body, span, OddNibblePolicy::Forbid, None);
         if core::str::from_utf8(&bytes).is_err() {
             self.sink.emit(Diagnostic::error(
                 DiagnosticCode::E0002Lexical,
@@ -2004,29 +2014,135 @@ fn count_char(s: &str, needle: char) -> usize {
     s.chars().filter(|&c| c == needle).count()
 }
 
-/// Parses `(StringPrefix, prefix_len, is_nc, is_l)` from a raw string literal token.
+/// Distinguishes standard `N"..."` from two-character `NC"..."` national prefixes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NationalPrefixForm {
+    /// Standard prefix (or non-`NC` literal).
+    Standard,
+    /// Two-character `NC"..."` national-character literal prefix.
+    TwoCharNc,
+}
+
+/// Tracks whether a string literal carried the `L"..."` long-literal prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LiteralPrefixLFlag {
+    /// Not `L`-prefixed.
+    Unprefixed,
+    /// `L"..."` long-literal prefix present.
+    LongPrefixed,
+}
+
+/// Policy governing odd hexadecimal nibble counts in hex-encoded literals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OddNibblePolicy {
+    /// Odd hex digit counts emit a lexical diagnostic (`X"..."`).
+    Forbid,
+    /// Odd hex digit counts are left-padded with a leading `0` nibble (`BX"..."`).
+    PadLeadingZero,
+}
+
+/// Structured prefix metadata decoded from the leading characters of a string literal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedStringPrefix {
+    /// Canonical [`StringPrefix`] kind.
+    prefix: StringPrefix,
+    /// Byte length of the leading prefix before the opening quote.
+    prefix_len: usize,
+    /// Whether the literal used `NC"..."`.
+    nc_form: NationalPrefixForm,
+    /// Whether the literal used `L"..."`.
+    l_flag: LiteralPrefixLFlag,
+}
+
+/// Parses [`ParsedStringPrefix`] from a raw string literal token.
 ///
 /// # Arguments
 ///
 /// * `raw` - Raw string literal token text.
 #[must_use]
-fn parse_string_prefix_ext(raw: &str) -> (StringPrefix, usize, bool, bool) {
+fn parse_string_prefix_ext(raw: &str) -> ParsedStringPrefix {
     let mut chars = raw.chars();
     let c0 = chars.next().unwrap_or(DQ).to_ascii_uppercase();
     let c1 = chars.next().unwrap_or(DQ).to_ascii_uppercase();
+    let mk = |prefix, prefix_len, nc_form, l_flag| ParsedStringPrefix {
+        prefix,
+        prefix_len,
+        nc_form,
+        l_flag,
+    };
     match (c0, c1) {
-        ('N', 'X') => (StringPrefix::NationalHexNX, 2, false, false),
-        ('N', 'C') => (StringPrefix::NationalN, 2, true, false),
-        ('U', 'X') => (StringPrefix::Utf8HexUX, 2, false, false),
-        ('B', 'X') => (StringPrefix::BitHexBX, 2, false, false),
-        ('X', _) => (StringPrefix::HexX, 1, false, false),
-        ('H', _) => (StringPrefix::HexH, 1, false, false),
-        ('Z', _) => (StringPrefix::NullTermZ, 1, false, false),
-        ('B', _) => (StringPrefix::BitB, 1, false, false),
-        ('N', _) => (StringPrefix::NationalN, 1, false, false),
-        ('U', _) => (StringPrefix::Utf8U, 1, false, false),
-        ('L', _) => (StringPrefix::Plain, 1, false, true),
-        _ => (StringPrefix::Plain, 0, false, false),
+        ('N', 'X') => mk(
+            StringPrefix::NationalHexNX,
+            2,
+            NationalPrefixForm::Standard,
+            LiteralPrefixLFlag::Unprefixed,
+        ),
+        ('N', 'C') => mk(
+            StringPrefix::NationalN,
+            2,
+            NationalPrefixForm::TwoCharNc,
+            LiteralPrefixLFlag::Unprefixed,
+        ),
+        ('U', 'X') => mk(
+            StringPrefix::Utf8HexUX,
+            2,
+            NationalPrefixForm::Standard,
+            LiteralPrefixLFlag::Unprefixed,
+        ),
+        ('B', 'X') => mk(
+            StringPrefix::BitHexBX,
+            2,
+            NationalPrefixForm::Standard,
+            LiteralPrefixLFlag::Unprefixed,
+        ),
+        ('X', _) => mk(
+            StringPrefix::HexX,
+            1,
+            NationalPrefixForm::Standard,
+            LiteralPrefixLFlag::Unprefixed,
+        ),
+        ('H', _) => mk(
+            StringPrefix::HexH,
+            1,
+            NationalPrefixForm::Standard,
+            LiteralPrefixLFlag::Unprefixed,
+        ),
+        ('Z', _) => mk(
+            StringPrefix::NullTermZ,
+            1,
+            NationalPrefixForm::Standard,
+            LiteralPrefixLFlag::Unprefixed,
+        ),
+        ('B', _) => mk(
+            StringPrefix::BitB,
+            1,
+            NationalPrefixForm::Standard,
+            LiteralPrefixLFlag::Unprefixed,
+        ),
+        ('N', _) => mk(
+            StringPrefix::NationalN,
+            1,
+            NationalPrefixForm::Standard,
+            LiteralPrefixLFlag::Unprefixed,
+        ),
+        ('U', _) => mk(
+            StringPrefix::Utf8U,
+            1,
+            NationalPrefixForm::Standard,
+            LiteralPrefixLFlag::Unprefixed,
+        ),
+        ('L', _) => mk(
+            StringPrefix::Plain,
+            1,
+            NationalPrefixForm::Standard,
+            LiteralPrefixLFlag::LongPrefixed,
+        ),
+        _ => mk(
+            StringPrefix::Plain,
+            0,
+            NationalPrefixForm::Standard,
+            LiteralPrefixLFlag::Unprefixed,
+        ),
     }
 }
 

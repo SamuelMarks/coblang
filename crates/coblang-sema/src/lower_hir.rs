@@ -229,6 +229,7 @@ pub fn lower_compilation_group(
     sink: &mut DiagnosticSink,
 ) -> Result<ResolvedHirModule> {
     let builtins = BuiltinSymbols::new(interner)?;
+    validate_group_prototypes(group, dialect, interner, sink);
     let oo_catalog = crate::m20_xml_json_oo::OoGroupCatalog::build(group, interner, sink);
     let udf_sigs = crate::intrinsics::collect_group_udf_signatures(group, dialect, interner, sink)?;
     let mut prog_keys = BTreeSet::new();
@@ -288,6 +289,225 @@ pub fn lower_compilation_group(
     }
 
     Ok(ResolvedHirModule(module))
+}
+
+/// Validates top-level prototype ordering and prototype-vs-definition signature matching (`syn_misc/0080`).
+///
+/// # Arguments
+///
+/// * `group` - Parsed [`CompilationGroup`].
+/// * `dialect` - Active [`DialectConfig`].
+/// * `interner` - Shared [`SymbolInterner`].
+/// * `sink` - Compiler [`DiagnosticSink`].
+fn validate_group_prototypes(
+    group: &CompilationGroup,
+    dialect: &DialectConfig,
+    interner: &mut SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    let mut saw_concrete = false;
+    let mut prototypes: BTreeMap<String, (ActiveUnitRole, String)> = BTreeMap::new();
+    for unit in &group.units {
+        match unit {
+            CompilationUnit::Program(pr) => {
+                let pid = &pr.identification.program_id;
+                let (ext_key, ext_orig) =
+                    resolve_unit_ext_key(pid.name, pid.external_alias, interner);
+                let sig = build_unit_proto_sig_fingerprint(
+                    &pr.environment,
+                    &pr.data,
+                    &pr.procedure,
+                    dialect,
+                    interner,
+                );
+                if pid.attributes.prototype == coblang_syntax::ast::PrototypeKind::Prototype {
+                    if saw_concrete {
+                        sink.emit(Diagnostic::error(
+                            DiagnosticCode::E0003Syntax,
+                            Some(pid.span),
+                            String::from(
+                                "prototypes must come before any program/function definitions",
+                            ),
+                        ));
+                    }
+                    let _ = prototypes.insert(ext_key, (ActiveUnitRole::ProgramOrMethod, sig));
+                } else {
+                    saw_concrete = true;
+                    if let Some((proto_role, proto_sig)) = prototypes.get(&ext_key)
+                        && (*proto_role != ActiveUnitRole::ProgramOrMethod || *proto_sig != sig)
+                    {
+                        let warn_sp = first_proc_stmt_span(&pr.procedure).or(pr.procedure.span);
+                        sink.emit(Diagnostic::warning(
+                            DiagnosticCode::W0006GeneralWarning,
+                            WarningGroup::CallParams,
+                            warn_sp,
+                            format!("prototype and definition of '{ext_orig}' do not match"),
+                        ));
+                    }
+                }
+            }
+            CompilationUnit::Function(fu) => {
+                let fid = &fu.function_id;
+                let (ext_key, ext_orig) =
+                    resolve_unit_ext_key(fid.name, fid.external_alias, interner);
+                let sig = build_unit_proto_sig_fingerprint(
+                    &fu.environment,
+                    &fu.data,
+                    &fu.procedure,
+                    dialect,
+                    interner,
+                );
+                if fid.prototype == coblang_syntax::ast::PrototypeKind::Prototype {
+                    if saw_concrete {
+                        sink.emit(Diagnostic::error(
+                            DiagnosticCode::E0003Syntax,
+                            Some(fid.span),
+                            String::from(
+                                "prototypes must come before any program/function definitions",
+                            ),
+                        ));
+                    }
+                    let _ = prototypes.insert(ext_key, (ActiveUnitRole::FunctionUnit, sig));
+                } else {
+                    saw_concrete = true;
+                    if let Some((proto_role, proto_sig)) = prototypes.get(&ext_key)
+                        && (*proto_role != ActiveUnitRole::FunctionUnit || *proto_sig != sig)
+                    {
+                        let warn_sp = first_proc_stmt_span(&fu.procedure).or(fu.procedure.span);
+                        sink.emit(Diagnostic::warning(
+                            DiagnosticCode::W0006GeneralWarning,
+                            WarningGroup::CallParams,
+                            warn_sp,
+                            format!("prototype and definition of '{ext_orig}' do not match"),
+                        ));
+                    }
+                }
+            }
+            CompilationUnit::Class(_) | CompilationUnit::Interface(_) => {}
+        }
+    }
+}
+
+/// Resolves `(uppercase_ext_key, original_ext_name)` for a `PROGRAM-ID` or `FUNCTION-ID` header.
+///
+/// # Arguments
+///
+/// * `name` - Internal unit name symbol.
+/// * `alias` - Optional `AS "literal"` symbol.
+/// * `interner` - Symbol interner.
+#[must_use]
+fn resolve_unit_ext_key(
+    name: SymbolId,
+    alias: Option<SymbolId>,
+    interner: &SymbolInterner,
+) -> (String, String) {
+    if let Some(al) = alias {
+        let orig = interner.resolve_original(al).unwrap_or("").to_owned();
+        (orig.to_ascii_uppercase(), orig)
+    } else {
+        let orig = interner.resolve_original(name).unwrap_or("").to_owned();
+        let canon = interner.resolve_canonical(name).unwrap_or("").to_owned();
+        (canon, orig)
+    }
+}
+
+/// Computes a deterministic signature fingerprint of `USING` and `RETURNING` linkage items for prototype matching.
+///
+/// # Arguments
+///
+/// * `env` - Unit `ENVIRONMENT DIVISION`.
+/// * `data` - Unit `DATA DIVISION`.
+/// * `proc_div` - Unit `PROCEDURE DIVISION`.
+/// * `dialect` - Active [`DialectConfig`].
+/// * `interner` - Mutable [`SymbolInterner`].
+fn build_unit_proto_sig_fingerprint(
+    env: &EnvironmentDivision,
+    data: &DataDivision,
+    proc_div: &ProcedureDivision,
+    dialect: &DialectConfig,
+    interner: &mut SymbolInterner,
+) -> String {
+    use core::fmt::Write as _;
+    let mut tmp_symtab = SymbolTable::default();
+    let sc = tmp_symtab.create_scope(None);
+    let mut dummy_sink = DiagnosticSink::new(coblang_diag::WarningPolicy::default(), 64);
+    let pic_ctx = extract_picture_context(env, interner);
+    let Ok(layout) = solve_data_division_with_preload(
+        SolvedDataLayout::default(),
+        data,
+        sc,
+        pic_ctx,
+        dialect,
+        &mut tmp_symtab,
+        interner,
+        &mut dummy_sink,
+    ) else {
+        return String::new();
+    };
+    let fmt_sym = |sym: SymbolId| -> String {
+        let Some(ResolvedSymbol::DataItem(did)) = tmp_symtab.resolve_symbol_silent(sc, sym, &[])
+        else {
+            return String::from("?");
+        };
+        let Some(it) = layout.items.get(did.as_u32() as usize) else {
+            return String::from("?");
+        };
+        let mut s = format!("{:?}:{}", it.ty, it.total_byte_size);
+        for &cid in &it.children {
+            if let Some(ch) = layout.items.get(cid.as_u32() as usize) {
+                let _ = write!(s, ";{:?}:{}", ch.ty, ch.total_byte_size);
+            }
+        }
+        s
+    };
+    let params: Vec<String> = proc_div
+        .header
+        .using_params
+        .iter()
+        .map(|p| format!("{:?}:{:?}:{}", p.mode, p.optionality, fmt_sym(p.name)))
+        .collect();
+    let ret_s = proc_div
+        .header
+        .returning
+        .map_or_else(|| String::from("NONE"), fmt_sym);
+    format!("U=[{}]|R={ret_s}", params.join(","))
+}
+
+/// Returns the [`SourceSpan`] of the first statement in `proc_div`, if any.
+///
+/// # Arguments
+///
+/// * `proc_div` - Parsed [`ProcedureDivision`].
+#[must_use]
+fn first_proc_stmt_span(proc_div: &ProcedureDivision) -> Option<SourceSpan> {
+    if let Some(st) = proc_div
+        .initial_sentences
+        .iter()
+        .flat_map(|s| &s.statements)
+        .next()
+    {
+        return Some(st.span());
+    }
+    if let Some(st) = proc_div
+        .paragraphs
+        .iter()
+        .flat_map(|p| &p.sentences)
+        .flat_map(|s| &s.statements)
+        .next()
+    {
+        return Some(st.span());
+    }
+    proc_div
+        .sections
+        .iter()
+        .flat_map(|sec| {
+            sec.initial_sentences
+                .iter()
+                .chain(sec.paragraphs.iter().flat_map(|p| &p.sentences))
+        })
+        .flat_map(|s| &s.statements)
+        .next()
+        .map(Stmt::span)
 }
 
 /// Lowers one top-level [`CompilationUnit`] into `module`.
@@ -524,6 +744,7 @@ fn solve_unit_data_and_files(
     register_special_names(
         parts.env,
         &sn_tables.alphabets,
+        &sn_tables.switches,
         scope,
         &mut env.symtab,
         env.interner,
@@ -894,9 +1115,15 @@ fn finalize_hir_program(
         OdoSlidePolicy::FixedMaxOffsets => HirOdoSlideMode::FixedOffsets,
         OdoSlidePolicy::SlideVariablyLocated => HirOdoSlideMode::SlideOffsets,
     };
-    let recursivity = match parts.attrs.recursive {
-        Recursivity::NonRecursive => HirRecursivity::NonRecursive,
-        Recursivity::Recursive => HirRecursivity::Recursive,
+    let recursivity = if parts.attrs.recursive == Recursivity::Recursive
+        || env
+            .dialect
+            .feature_rules
+            .contains_key("__no-recursive-check")
+    {
+        HirRecursivity::Recursive
+    } else {
+        HirRecursivity::NonRecursive
     };
     let initial_state = match parts.attrs.initial {
         InitialState::Resident => HirInitialState::RetainStorage,
@@ -934,6 +1161,7 @@ fn finalize_hir_program(
         files,
         data_items: layout.items,
         table_init_values: layout.table_init_values,
+        pic_l_depending: layout.pic_l_depending,
         conditions_88: layout.conditions_88,
         reports,
         report_plans,
@@ -1235,12 +1463,14 @@ fn lower_declarative_sections(
 ///
 /// * `env` - AST environment division.
 /// * `alphabets` - Compiled `SPECIAL-NAMES` alphabet tables.
+/// * `switches` - Compiled `SPECIAL-NAMES` switch specifications.
 /// * `scope` - Owning scope.
 /// * `symtab` - Symbol table.
 /// * `interner` - Symbol interner.
 fn register_special_names(
     env: &EnvironmentDivision,
     alphabets: &[HirAlphabetTable],
+    switches: &[HirSwitchSpec],
     scope: ScopeId,
     symtab: &mut SymbolTable,
     interner: &SymbolInterner,
@@ -1257,9 +1487,12 @@ fn register_special_names(
             sc.device_mnemonics.insert(dev.mnemonic);
         }
     });
-    for sw in &sn.switches {
+    for (idx, sw) in sn.switches.iter().enumerate() {
         let sys = interner.resolve_canonical(sw.system_name).unwrap_or("");
-        let switch_index = crate::special_names_hir::parse_switch_index(sys);
+        let switch_index = switches.get(idx).map_or_else(
+            || crate::special_names_hir::parse_switch_index(sys),
+            |s| s.index,
+        );
         for (opt_sym, expected) in [
             (sw.on_condition, HirTruthValue::True),
             (sw.off_condition, HirTruthValue::False),
@@ -2901,12 +3134,15 @@ fn lower_goto_stmt(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
+    let cur_sec = crate::m8_flow::current_section_symbol(ctx);
     let mut pids = Vec::with_capacity(targets.len());
     for t in targets {
-        if let Some(pid) = ctx.symtab.resolve_procedure(
+        if let Some(pid) = ctx.symtab.resolve_procedure_in_section(
             ctx.scope,
             t.base,
             t.qualifiers.first().copied(),
+            cur_sec,
+            true,
             t.span,
             ctx.interner,
             ctx.sink,
@@ -3059,6 +3295,7 @@ fn lower_add_stmt(parts: &AddParts<'_>, out: &mut Vec<HirStmt>, ctx: &mut UnitLo
             parts.operands,
             parts.to_targets,
             HirBinOp::Add,
+            parts.size_error,
             parts.span,
             out,
             ctx,
@@ -3123,6 +3360,7 @@ fn lower_subtract_stmt(
             parts.subtrahends,
             parts.from_targets,
             HirBinOp::Sub,
+            parts.size_error,
             parts.span,
             out,
             ctx,
@@ -3496,28 +3734,6 @@ fn parse_init_category_name(name: &str) -> Option<DataCategory> {
     }
 }
 
-/// Resolves a `DataRef` directly to its `HirDataItem` in `ctx.layout.items` when valid.
-///
-/// # Arguments
-///
-/// * `dref` - AST data reference.
-/// * `ctx` - Unit lowering context.
-fn lookup_layout_item(dref: &DataRef, ctx: &mut UnitLowerCtx<'_>) -> Option<HirDataItem> {
-    ctx.symtab
-        .resolve_symbol(
-            ctx.scope,
-            dref.name.base,
-            &dref.name.qualifiers,
-            dref.span,
-            ctx.interner,
-            ctx.sink,
-        )
-        .and_then(|res| match res {
-            ResolvedSymbol::DataItem(id) => ctx.layout.items.get(id.as_u32() as usize).cloned(),
-            _ => None,
-        })
-}
-
 /// Desugars `MOVE CORRESPONDING src TO dst ...` into elementary `HirStmt::Move` pairs!
 ///
 /// # Arguments
@@ -3542,7 +3758,15 @@ fn lower_move_corresponding(
         ));
         return;
     };
-    let Some(src_grp) = lookup_layout_item(src_ref, ctx) else {
+    let Some(src_base_pl) = resolve_place(src_ref, ctx) else {
+        return;
+    };
+    let Some(src_grp) = ctx
+        .layout
+        .items
+        .get(src_base_pl.item.as_u32() as usize)
+        .cloned()
+    else {
         return;
     };
     let src_id = src_grp.id;
@@ -3556,7 +3780,15 @@ fn lower_move_corresponding(
     }
 
     for dst_ref in targets {
-        let Some(dst_grp) = lookup_layout_item(dst_ref, ctx) else {
+        let Some(dst_base_pl) = resolve_place(dst_ref, ctx) else {
+            continue;
+        };
+        let Some(dst_grp) = ctx
+            .layout
+            .items
+            .get(dst_base_pl.item.as_u32() as usize)
+            .cloned()
+        else {
             continue;
         };
         let dst_id = dst_grp.id;
@@ -3572,7 +3804,13 @@ fn lower_move_corresponding(
             continue;
         }
         let before_len = out.len();
-        emit_matching_children_moves(src_id, dst_id, span, out, ctx.layout);
+        emit_matching_children_moves(
+            (src_id, &src_base_pl.subscripts, src_base_pl.check_mask),
+            (dst_id, &dst_base_pl.subscripts, dst_base_pl.check_mask),
+            span,
+            out,
+            ctx.layout,
+        );
         if out.len() == before_len {
             ctx.sink.emit(Diagnostic::warning(
                 DiagnosticCode::W0006GeneralWarning,
@@ -3584,22 +3822,63 @@ fn lower_move_corresponding(
     }
 }
 
-/// Recursively emits `HirStmt::Move` for matching named subordinate children of `src_grp_id` and `dst_grp_id`.
+/// Returns `true` if `cat` is eligible to participate in `MOVE CORRESPONDING` when at least one side is elementary.
 ///
 /// # Arguments
 ///
-/// * `src_grp_id` - Source group `DataItemId`.
-/// * `dst_grp_id` - Destination group `DataItemId`.
+/// * `cat` - Candidate [`DataCategory`].
+#[must_use]
+const fn is_move_corr_eligible_category(cat: DataCategory) -> bool {
+    !matches!(
+        cat,
+        DataCategory::Index | DataCategory::Pointer | DataCategory::ObjectReference
+    )
+}
+
+/// Builds a [`HirPlace`] for a `CORRESPONDING` descendant inheriting enclosing group subscripts and check flags.
+///
+/// # Arguments
+///
+/// * `item` - Matched descendant [`HirDataItem`].
+/// * `base_subs` - Enclosing group `(expr, stride)` subscripts.
+/// * `base_mask` - Enclosing group [`ExceptionCheckMask`].
+/// * `span` - Originating statement span.
+#[must_use]
+fn corr_descendant_place(
+    item: &HirDataItem,
+    base_subs: &[(HirExpr, u32)],
+    base_mask: ExceptionCheckMask,
+    span: SourceSpan,
+) -> HirPlace {
+    HirPlace {
+        item: item.id,
+        static_offset: item.byte_offset,
+        subscripts: base_subs.to_vec(),
+        refmod: None,
+        effective_ty: item.ty.clone(),
+        check_mask: base_mask.union(ExceptionCheckMask::STATIC_PIC_L_LEN),
+        span,
+    }
+}
+
+/// Recursively emits `HirStmt::Move` for matching named subordinate children of `src_grp` and `dst_grp`.
+///
+/// # Arguments
+///
+/// * `src_grp` - `(src_grp_id, src_base_subs, src_mask)` tuple.
+/// * `dst_grp` - `(dst_grp_id, dst_base_subs, dst_mask)` tuple.
 /// * `span` - Statement span.
 /// * `out` - Output [`HirStmt`] accumulator.
 /// * `layout` - Solved Data Division layout.
 fn emit_matching_children_moves(
-    src_grp_id: DataItemId,
-    dst_grp_id: DataItemId,
+    src_grp: (DataItemId, &[(HirExpr, u32)], ExceptionCheckMask),
+    dst_grp: (DataItemId, &[(HirExpr, u32)], ExceptionCheckMask),
     span: SourceSpan,
     out: &mut Vec<HirStmt>,
     layout: &SolvedDataLayout,
 ) {
+    let (src_grp_id, src_subs, src_mask) = src_grp;
+    let (dst_grp_id, dst_subs, dst_mask) = dst_grp;
     layout
         .items
         .get(src_grp_id.as_u32() as usize)
@@ -3614,7 +3893,7 @@ fn emit_matching_children_moves(
                 let Some(s_name) = sc.name else {
                     continue;
                 };
-                if sc.redefines.is_some() || !sc.dimensions.is_empty() {
+                if sc.redefines.is_some() || sc.dimensions.len() > src_subs.len() {
                     continue;
                 }
                 for dc in dg
@@ -3624,20 +3903,28 @@ fn emit_matching_children_moves(
                 {
                     if dc.name != Some(s_name)
                         || dc.redefines.is_some()
-                        || !dc.dimensions.is_empty()
+                        || dc.dimensions.len() > dst_subs.len()
                     {
                         continue;
                     }
-                    if sc.ty.category() == DataCategory::Group
-                        && dc.ty.category() == DataCategory::Group
+                    let s_cat = sc.ty.category();
+                    let d_cat = dc.ty.category();
+                    if s_cat == DataCategory::Group && d_cat == DataCategory::Group {
+                        emit_matching_children_moves(
+                            (sc.id, src_subs, src_mask),
+                            (dc.id, dst_subs, dst_mask),
+                            span,
+                            out,
+                            layout,
+                        );
+                    } else if is_move_corr_eligible_category(s_cat)
+                        && is_move_corr_eligible_category(d_cat)
                     {
-                        emit_matching_children_moves(sc.id, dc.id, span, out, layout);
-                    } else if sc.ty.category() != DataCategory::Group
-                        && dc.ty.category() != DataCategory::Group
-                    {
+                        let src_pl = corr_descendant_place(sc, src_subs, src_mask, span);
+                        let dst_pl = corr_descendant_place(dc, dst_subs, dst_mask, span);
                         out.push(HirStmt::Move {
-                            src: HirExpr::Place(simple_place_for_item(sc, span)),
-                            dst: simple_place_for_item(dc, span),
+                            src: HirExpr::Place(src_pl),
+                            dst: dst_pl,
                             span,
                         });
                     }
@@ -3646,13 +3933,85 @@ fn emit_matching_children_moves(
         });
 }
 
-/// Desugars `ADD/SUBTRACT CORRESPONDING` into elementary `HirStmt::AssignArith` operations!
+/// Recursively collects matching numeric leaf `(src_place, dst_place, rounding)` triples for `ADD`/`SUBTRACT CORRESPONDING`.
+///
+/// # Arguments
+///
+/// * `src_grp` - `(src_grp_id, src_base_subs, src_mask)` tuple.
+/// * `dst_grp` - `(dst_grp_id, dst_base_subs, dst_mask, rounding)` tuple.
+/// * `span` - Statement span.
+/// * `pairs` - Output accumulator of `(src_place, dst_place, rounding)`.
+/// * `layout` - Solved Data Division layout.
+fn collect_matching_arith_corr_pairs(
+    src_grp: (DataItemId, &[(HirExpr, u32)], ExceptionCheckMask),
+    dst_grp: (
+        DataItemId,
+        &[(HirExpr, u32)],
+        ExceptionCheckMask,
+        HirRounding,
+    ),
+    span: SourceSpan,
+    pairs: &mut Vec<(HirPlace, HirPlace, HirRounding)>,
+    layout: &SolvedDataLayout,
+) {
+    let (src_grp_id, src_subs, src_mask) = src_grp;
+    let (dst_grp_id, dst_subs, dst_mask, rnd) = dst_grp;
+    let Some((sg, dg)) = layout
+        .items
+        .get(src_grp_id.as_u32() as usize)
+        .zip(layout.items.get(dst_grp_id.as_u32() as usize))
+    else {
+        return;
+    };
+    for sc in sg
+        .children
+        .iter()
+        .filter_map(|&id| layout.items.get(id.as_u32() as usize))
+    {
+        let Some(s_name) = sc.name else {
+            continue;
+        };
+        if sc.redefines.is_some() || sc.dimensions.len() > src_subs.len() {
+            continue;
+        }
+        for dc in dg
+            .children
+            .iter()
+            .filter_map(|&id| layout.items.get(id.as_u32() as usize))
+        {
+            if dc.name != Some(s_name)
+                || dc.redefines.is_some()
+                || dc.dimensions.len() > dst_subs.len()
+            {
+                continue;
+            }
+            let s_cat = sc.ty.category();
+            let d_cat = dc.ty.category();
+            if s_cat == DataCategory::Group && d_cat == DataCategory::Group {
+                collect_matching_arith_corr_pairs(
+                    (sc.id, src_subs, src_mask),
+                    (dc.id, dst_subs, dst_mask, rnd),
+                    span,
+                    pairs,
+                    layout,
+                );
+            } else if s_cat == DataCategory::Numeric && d_cat == DataCategory::Numeric {
+                let sp_pl = corr_descendant_place(sc, src_subs, src_mask, span);
+                let dp_pl = corr_descendant_place(dc, dst_subs, dst_mask, span);
+                pairs.push((sp_pl, dp_pl, rnd));
+            }
+        }
+    }
+}
+
+/// Desugars `ADD/SUBTRACT CORRESPONDING` into elementary `HirStmt::AssignArith` operations with ANSI-85 `ON SIZE ERROR` latching!
 ///
 /// # Arguments
 ///
 /// * `sources` - Source group operand list.
 /// * `targets` - Destination rounded group targets.
 /// * `op` - `Add` or `Sub`.
+/// * `size_error` - `ON SIZE ERROR` / `NOT ON SIZE ERROR` handlers.
 /// * `span` - Statement span.
 /// * `out` - Output [`HirStmt`] accumulator.
 /// * `ctx` - Unit lowering context.
@@ -3660,54 +4019,99 @@ fn lower_arith_corresponding(
     sources: &[Expr],
     targets: &[RoundedTarget],
     op: HirBinOp,
+    size_error: &SizeErrorHandlers,
     span: SourceSpan,
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
-    let Some(Expr::Data(src_ref)) = sources.first() else {
-        return;
-    };
-    let Some(sg) = lookup_layout_item(src_ref, ctx) else {
-        return;
-    };
-    let src_children = sg.children.clone();
+    let mut pairs = Vec::new();
+    let mut resolved_srcs = Vec::new();
+    for src_expr in sources {
+        if let Expr::Data(src_ref) = src_expr
+            && let Some(src_pl) = resolve_place(src_ref, ctx)
+        {
+            resolved_srcs.push(src_pl);
+        }
+    }
     for rt in targets {
-        let Some(dg) = lookup_layout_item(&rt.target, ctx) else {
+        let Some(dst_pl) = resolve_place(&rt.target, ctx) else {
             continue;
         };
-        let dst_children = dg.children.clone();
-        for sc in src_children
-            .iter()
-            .filter_map(|&id| ctx.layout.items.get(id.as_u32() as usize))
-        {
-            if sc.ty.category() != DataCategory::Numeric {
-                continue;
-            }
-            for dc in dst_children
-                .iter()
-                .filter_map(|&id| ctx.layout.items.get(id.as_u32() as usize))
-            {
-                if dc.name.is_some()
-                    && dc.name == sc.name
-                    && dc.ty.category() == DataCategory::Numeric
-                {
-                    let sp_pl = simple_place_for_item(sc, span);
-                    let dp_pl = simple_place_for_item(dc, span);
-                    out.push(HirStmt::AssignArith {
-                        targets: vec![(dp_pl.clone(), map_rounding(rt.rounding, ctx.interner))],
-                        expr: HirExpr::Binary {
-                            op,
-                            lhs: Box::new(HirExpr::Place(dp_pl)),
-                            rhs: Box::new(HirExpr::Place(sp_pl)),
-                            span,
-                        },
-                        on_size_error: Vec::new(),
-                        not_on_size_error: Vec::new(),
-                        span,
-                    });
-                }
-            }
+        let rnd = map_rounding(rt.rounding, ctx.interner);
+        for src_pl in &resolved_srcs {
+            collect_matching_arith_corr_pairs(
+                (src_pl.item, &src_pl.subscripts, src_pl.check_mask),
+                (dst_pl.item, &dst_pl.subscripts, dst_pl.check_mask, rnd),
+                span,
+                &mut pairs,
+                ctx.layout,
+            );
         }
+    }
+    if pairs.is_empty() {
+        ctx.sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            WarningGroup::Obsolete,
+            Some(span),
+            String::from("no CORRESPONDING items found"),
+        ));
+        return;
+    }
+    let has_se = !size_error.on_size_error.is_empty() || !size_error.not_on_size_error.is_empty();
+    if pairs.len() > 1 && has_se {
+        let latch_pl = crate::m8_flow::alloc_i64_counter_place(span, ctx);
+        let zero_expr = crate::m8_flow::const_int_expr("0", span, ctx);
+        let one_expr = crate::m8_flow::const_int_expr("1", span, ctx);
+        out.push(HirStmt::Move {
+            src: zero_expr.clone(),
+            dst: latch_pl.clone(),
+            span,
+        });
+        for (sp_pl, dp_pl, rnd) in pairs {
+            out.push(HirStmt::AssignArith {
+                targets: vec![(dp_pl.clone(), rnd)],
+                expr: HirExpr::Binary {
+                    op,
+                    lhs: Box::new(HirExpr::Place(dp_pl)),
+                    rhs: Box::new(HirExpr::Place(sp_pl)),
+                    span,
+                },
+                on_size_error: vec![HirStmt::Move {
+                    src: one_expr.clone(),
+                    dst: latch_pl.clone(),
+                    span,
+                }],
+                not_on_size_error: Vec::new(),
+                span,
+            });
+        }
+        let (on_se, not_se) = lower_size_error(size_error, ctx);
+        out.push(HirStmt::If {
+            cond: HirCondition::Compare {
+                op: HirRelOp::Ne,
+                lhs: HirExpr::Place(latch_pl),
+                rhs: zero_expr,
+            },
+            then_body: on_se,
+            else_body: not_se,
+            span,
+        });
+        return;
+    }
+    for (sp_pl, dp_pl, rnd) in pairs {
+        let (on_se, not_se) = lower_size_error(size_error, ctx);
+        out.push(HirStmt::AssignArith {
+            targets: vec![(dp_pl.clone(), rnd)],
+            expr: HirExpr::Binary {
+                op,
+                lhs: Box::new(HirExpr::Place(dp_pl)),
+                rhs: Box::new(HirExpr::Place(sp_pl)),
+                span,
+            },
+            on_size_error: on_se,
+            not_on_size_error: not_se,
+            span,
+        });
     }
 }
 
@@ -3743,7 +4147,7 @@ pub(crate) fn lower_expr_with_cat(
     match expr {
         Expr::Literal { atom, span } => lower_literal_expr(atom, *span, ctx),
         Expr::Data(dref) => lower_data_expr(dref, ctx),
-        Expr::Unary { op, operand, .. } => {
+        Expr::Unary { op, operand, span } => {
             let (inner, cat) = lower_expr_with_cat(operand, ctx);
             validate_arith_category(
                 cat,
@@ -3754,6 +4158,29 @@ pub(crate) fn lower_expr_with_cat(
             match op {
                 UnaryOp::Plus => (inner, DataCategory::Numeric),
                 UnaryOp::Minus => (HirExpr::Neg(Box::new(inner)), DataCategory::Numeric),
+                UnaryOp::BitNot => {
+                    let mask_sym = ctx
+                        .interner
+                        .intern("4294967295")
+                        .unwrap_or(ctx.builtins.zero);
+                    let mask = HirExpr::Const {
+                        value: HirConstValue::Decimal {
+                            text: mask_sym,
+                            scale: ScaleFactor::ZERO,
+                            sign: HirDecimalSign::UnsignedOrEmbedded,
+                        },
+                        span: *span,
+                    };
+                    (
+                        HirExpr::Binary {
+                            op: HirBinOp::BitXor,
+                            lhs: Box::new(inner),
+                            rhs: Box::new(mask),
+                            span: *span,
+                        },
+                        DataCategory::Numeric,
+                    )
+                }
             }
         }
         Expr::Binary {
@@ -3846,6 +4273,29 @@ fn lower_data_expr(dref: &DataRef, ctx: &mut UnitLowerCtx<'_>) -> (HirExpr, Data
     }
     if dref.name.qualifiers.is_empty()
         && dref.subscripts.is_empty()
+        && dref.refmod.is_none()
+        && dref.modifier == DataRefModifier::LengthOf
+        && !has_data_symbol_silent(dref.name.base, ctx)
+        && let Some(&td_sz) = ctx.layout.typedef_sizes.get(&dref.name.base)
+    {
+        let sz_sym = ctx
+            .interner
+            .intern(&td_sz.to_string())
+            .unwrap_or_else(|_| ctx.builtins.get("1"));
+        return (
+            HirExpr::Const {
+                value: HirConstValue::Decimal {
+                    text: sz_sym,
+                    scale: ScaleFactor::ZERO,
+                    sign: HirDecimalSign::UnsignedOrEmbedded,
+                },
+                span: dref.span,
+            },
+            DataCategory::Numeric,
+        );
+    }
+    if dref.name.qualifiers.is_empty()
+        && dref.subscripts.is_empty()
         && dref.modifier == DataRefModifier::Plain
         && !has_data_symbol_silent(dref.name.base, ctx)
         && crate::intrinsics::is_bare_repository_function(dref.name.base, ctx)
@@ -3862,7 +4312,13 @@ fn lower_data_expr(dref: &DataRef, ctx: &mut UnitLowerCtx<'_>) -> (HirExpr, Data
     if let Some(pl) = resolve_place(dref, ctx) {
         match dref.modifier {
             DataRefModifier::AddressOf => (HirExpr::AddressOf(pl), DataCategory::Pointer),
-            DataRefModifier::LengthOf => (HirExpr::LengthOf(pl), DataCategory::Numeric),
+            DataRefModifier::LengthOf => {
+                let mut static_pl = pl;
+                static_pl.check_mask = static_pl
+                    .check_mask
+                    .union(ExceptionCheckMask::STATIC_PIC_L_LEN);
+                (HirExpr::LengthOf(static_pl), DataCategory::Numeric)
+            }
             DataRefModifier::Plain => {
                 let mut cat = pl.effective_ty.category();
                 if cat == DataCategory::NumericEdited
@@ -3917,6 +4373,9 @@ fn lower_binary_expr(
         BinaryOp::Div => HirBinOp::Div,
         BinaryOp::Pow => HirBinOp::Pow,
         BinaryOp::Concat => HirBinOp::Concat,
+        BinaryOp::BitAnd => HirBinOp::BitAnd,
+        BinaryOp::BitOr => HirBinOp::BitOr,
+        BinaryOp::BitXor => HirBinOp::BitXor,
     };
     if hir_op == HirBinOp::Concat {
         if let (

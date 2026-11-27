@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use coblang_codegen::linker::has_runtime_lib;
 use coblang_codegen::llvm_bridge::{
-    check_emit_buffer_result, consume_llvm_error_message, map_codegen_opt_level,
-    translate_raw_mlir_op,
+    check_emit_buffer_result, consume_llvm_error_message, is_module_private_helper_symbol,
+    map_codegen_opt_level, maybe_internalize_value, translate_raw_mlir_op,
 };
 use coblang_codegen::{
     LinkArtifactKind, LinkerInvocationSpec, emit_llvm_ir_text, emit_target_assembly,
@@ -27,6 +27,8 @@ use coblang_sema::lower_compilation_group;
 use coblang_syntax::parse_preprocessed_unit;
 use llvm_sys::core::{LLVMCreateMemoryBufferWithMemoryRangeCopy, LLVMCreateMessage};
 use llvm_sys::target_machine::LLVMCodeGenOptLevel;
+
+use coblang_rt_core as _;
 
 /// Force Cargo to link `coblang-rt-abi` (`libcoblang_rt`) when building this test suite.
 use coblang_rt as _;
@@ -104,6 +106,18 @@ fn llvm_bridge_ir_asm_object_and_error_guards() -> Result<()> {
         map_codegen_opt_level(OptimizationLevel::O3),
         LLVMCodeGenOptLevel::LLVMCodeGenLevelAggressive
     );
+
+    assert!(is_module_private_helper_symbol(b"__cobol_proc_m11_mk_0_0"));
+    assert!(is_module_private_helper_symbol(b"__coblang_idx_scratch"));
+    assert!(is_module_private_helper_symbol(b"__coblang_m20_oo_guard"));
+    assert!(is_module_private_helper_symbol(b"__coblang_rc_0"));
+    assert!(is_module_private_helper_symbol(b"__coblang_const_0"));
+    assert!(is_module_private_helper_symbol(b"__coblang_call_name_0"));
+    assert!(is_module_private_helper_symbol(b"__coblang_m20_scratch_0"));
+    assert!(!is_module_private_helper_symbol(b"main"));
+    assert!(!is_module_private_helper_symbol(b"__coblang_prog_MAIN"));
+    assert!(!is_module_private_helper_symbol(b"__coblang_cancel_MAIN"));
+    assert!(!is_module_private_helper_symbol(b"__coblang_primary_MAIN"));
 
     let src = "IDENTIFICATION DIVISION.
 PROGRAM-ID. CG1.
@@ -204,6 +218,15 @@ fn test_low_level_buffer_and_message_helpers() -> Result<()> {
             LLVMCreateMemoryBufferWithMemoryRangeCopy(c"".as_ptr(), 0, c"empty".as_ptr());
         let empty_vec = check_emit_buffer_result(0, core::ptr::null_mut(), empty_buf, "t")?;
         assert_eq!(empty_vec.len(), 0);
+
+        let ctx = llvm_sys::core::LLVMContextCreate();
+        let m = llvm_sys::core::LLVMModuleCreateWithNameInContext(c"anon_test".as_ptr(), ctx);
+        let i8_ty = llvm_sys::core::LLVMInt8TypeInContext(ctx);
+        let anon_g = llvm_sys::core::LLVMAddGlobal(m, i8_ty, c"".as_ptr());
+        llvm_sys::core::LLVMSetInitializer(anon_g, llvm_sys::core::LLVMConstInt(i8_ty, 0, 0));
+        maybe_internalize_value(anon_g);
+        llvm_sys::core::LLVMDisposeModule(m);
+        llvm_sys::core::LLVMContextDispose(ctx);
     }
     Ok(())
 }

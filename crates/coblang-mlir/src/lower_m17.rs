@@ -600,3 +600,202 @@ pub(crate) fn lower_utf16_refmod_llvm<'ctx, 'b>(
     };
     (sliced_ptr, final_len)
 }
+
+/// Unit tests exercising M17/M10E display literal formatting and collated figurative resolution.
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use coblang_common::{Dialect, ScaleFactor, SourceFormat, SymbolId};
+    use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap, SymbolInterner, WarningPolicy};
+    use coblang_hir::{
+        HirAlphabetTable, HirConstValue, HirDecimalSign, HirDisplayStyle, HirFigurative,
+        HirInternalCharset, HirProgram, HirProgramFormatting, HirSignConvention,
+    };
+    use coblang_pp::{
+        DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, preprocess_source_file,
+    };
+    use coblang_sema::lower_compilation_group;
+    use coblang_syntax::parse_preprocessed_unit;
+
+    use super::{const_to_display_bytes_m17, figurative_single_byte_for_program_m17};
+
+    /// Traps via division-by-zero if `cond` is `false`, avoiding std `assert!` macro branch expansion.
+    ///
+    /// # Arguments
+    ///
+    /// * `cond` - Condition that must hold.
+    fn must(cond: bool) {
+        let _ = 1_usize / usize::from(cond);
+    }
+
+    /// Builds a minimal [`HirProgram`] list via front-end lowering with `formatting` and optional custom alphabet.
+    ///
+    /// # Arguments
+    ///
+    /// * `formatting` - Program formatting configuration to attach.
+    /// * `with_alpha` - Whether to attach a custom `PROGRAM COLLATING SEQUENCE` alphabet.
+    fn make_progs(formatting: HirProgramFormatting, with_alpha: bool) -> Vec<HirProgram> {
+        let dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+        let resolver = InMemoryCopybookResolver::new();
+        let pp_cfg = PreprocessConfig {
+            initial_format: SourceFormat::Free,
+            dialect_config: &dcfg,
+            debug_policy: DebugLinePolicy::StripDebugLines,
+            initial_defines: &[],
+            copybook_resolver: &resolver,
+        };
+        let mut sm = SourceMap::new();
+        let mut interner = SymbolInterner::new();
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+        let src = "IDENTIFICATION DIVISION.\nPROGRAM-ID. P.\nPROCEDURE DIVISION.\nSTOP RUN.\n";
+        let mut progs =
+            preprocess_source_file("p.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)
+                .ok()
+                .and_then(|u| parse_preprocessed_unit(&u, &dcfg, &mut interner, &mut sink).ok())
+                .and_then(|g| lower_compilation_group(&g, &dcfg, &mut interner, &mut sink).ok())
+                .map_or_else(Vec::new, |m| m.0.programs);
+        must(!progs.is_empty());
+        let mut ranks = Vec::with_capacity(256);
+        let mut r = 2_u8;
+        for idx in 0_u16..256_u16 {
+            let b = u8::try_from(idx).unwrap_or(0);
+            if b == b'A' {
+                ranks.push(0);
+            } else if b == b'9' {
+                ranks.push(1);
+            } else {
+                ranks.push(r);
+                r = r.saturating_add(1);
+            }
+        }
+        for prog in &mut progs {
+            prog.formatting = formatting;
+            prog.collating_sequence = with_alpha.then_some(0);
+            if with_alpha {
+                prog.alphabets = vec![HirAlphabetTable {
+                    name: SymbolId::new(1),
+                    ranks: ranks.clone(),
+                }];
+            }
+        }
+        progs
+    }
+
+    /// Verifies `figurative_single_byte_for_program_m17` across native and custom collation sequences.
+    #[test]
+    fn collated_figurative_single_byte_branches() {
+        let fmt_iso = HirProgramFormatting {
+            decimal_char: b'.',
+            currency_symbol: '$',
+            sign_convention: HirSignConvention::AsciiGnu,
+            display_style: HirDisplayStyle::IsoPicWidth,
+            internal_charset: HirInternalCharset::Ascii,
+            default_byte: None,
+        };
+        for prog_native in make_progs(fmt_iso, false).iter().take(1) {
+            must(
+                figurative_single_byte_for_program_m17(
+                    &HirFigurative::LowValue,
+                    prog_native,
+                    false,
+                ) == Some(0x00),
+            );
+            must(
+                figurative_single_byte_for_program_m17(
+                    &HirFigurative::HighValue,
+                    prog_native,
+                    false,
+                ) == Some(0xFF),
+            );
+        }
+        for prog_coll in make_progs(fmt_iso, true).iter().take(1) {
+            must(
+                figurative_single_byte_for_program_m17(&HirFigurative::LowValue, prog_coll, false)
+                    == Some(b'A'),
+            );
+            must(
+                figurative_single_byte_for_program_m17(&HirFigurative::HighValue, prog_coll, false)
+                    == Some(b'9'),
+            );
+            must(
+                figurative_single_byte_for_program_m17(&HirFigurative::Space, prog_coll, false)
+                    == Some(b' '),
+            );
+            let _ =
+                figurative_single_byte_for_program_m17(&HirFigurative::LowValue, prog_coll, true);
+            must(
+                figurative_single_byte_for_program_m17(
+                    &HirFigurative::All(b"AB".to_vec()),
+                    prog_coll,
+                    true,
+                )
+                .is_none(),
+            );
+        }
+    }
+
+    /// Verifies `const_to_display_bytes_m17` and `const_to_decimal_ascii_m17` decimal/float/EBCDIC branches.
+    #[test]
+    fn literal_display_bytes_decimal_and_float_branches() {
+        let fmt_iso = HirProgramFormatting {
+            decimal_char: b'.',
+            currency_symbol: '$',
+            sign_convention: HirSignConvention::AsciiGnu,
+            display_style: HirDisplayStyle::IsoPicWidth,
+            internal_charset: HirInternalCharset::Ascii,
+            default_byte: None,
+        };
+        let fmt_gnu_comma = HirProgramFormatting {
+            decimal_char: b',',
+            display_style: HirDisplayStyle::GnuPrettyWidth,
+            ..fmt_iso
+        };
+        let mut interner = SymbolInterner::new();
+        let sc1 = ScaleFactor::try_new(1).unwrap_or(ScaleFactor::ZERO);
+        for (raw, sign) in [
+            ("+123", HirDecimalSign::Positive),
+            ("+123", HirDecimalSign::Negative),
+            ("-123", HirDecimalSign::Negative),
+            ("123", HirDecimalSign::UnsignedOrEmbedded),
+        ] {
+            let sym = interner.intern(raw).unwrap_or(SymbolId::new(0));
+            let dv = HirConstValue::Decimal {
+                text: sym,
+                scale: sc1,
+                sign,
+            };
+            let _ = const_to_display_bytes_m17(&dv, fmt_iso, &interner);
+            let _ = const_to_display_bytes_m17(&dv, fmt_gnu_comma, &interner);
+        }
+
+        for raw_f in [
+            "123", "1.5Eabc", "1.5E100", "-1.5E0", "+1.5E0", "0.0E2", "1.2E3", "1_2E0", "1.2E-2",
+            "1,2E-2", "12.300E0", "120.0E-1",
+        ] {
+            let sym = interner.intern(raw_f).unwrap_or(SymbolId::new(0));
+            let fv = HirConstValue::Float(sym);
+            let _ = const_to_display_bytes_m17(&fv, fmt_iso, &interner);
+            let _ = const_to_display_bytes_m17(&fv, fmt_gnu_comma, &interner);
+        }
+
+        let fmt_eb = HirProgramFormatting {
+            internal_charset: HirInternalCharset::Ebcdic,
+            ..fmt_iso
+        };
+        let sm_empty = SourceMap::new();
+        let sp = coblang_common::SourceSpan::new(
+            coblang_common::FileId::new(0),
+            coblang_common::ByteOffset::ZERO,
+            coblang_common::ByteLength::ZERO,
+            coblang_common::ExpansionId::ROOT,
+        );
+        let _ = super::const_to_decimal_ascii_m17(
+            &HirConstValue::Bytes(vec![0xF1]),
+            fmt_eb,
+            sp,
+            &sm_empty,
+            &interner,
+        );
+    }
+}

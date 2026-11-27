@@ -317,7 +317,7 @@ impl Parser<'_> {
         }
     }
 
-    /// Parses OS/VS `EXAMINE target {TALLYING ... | REPLACING ...}` and lowers it to [`Stmt::Inspect`].
+    /// Parses OS/VS `EXAMINE target {TALLYING ... | REPLACING ...}` and lowers it to `Inspect` (with `TALLY` reset).
     ///
     /// # Arguments
     ///
@@ -326,10 +326,22 @@ impl Parser<'_> {
         self.advance();
         let target = self.parse_data_ref()?;
         let mut operations = Vec::new();
+        let mut reset_tally: Option<DataRef> = None;
 
         if self.consume_word("TALLYING") {
-            let qual = self.parse_examine_qualifier();
+            let (qual, until_first) = self.parse_examine_mode();
             let pat = self.parse_examine_single_char_operand()?;
+            let (pat_opt, bounds) = if until_first {
+                (
+                    None,
+                    vec![crate::ast::proc_div::InspectBound {
+                        side: crate::ast::proc_div::BoundSide::Before,
+                        pattern: pat,
+                    }],
+                )
+            } else {
+                (Some(pat), Vec::new())
+            };
             let tally_sym = self.interner.intern("TALLY")?;
             let tally_ref = DataRef {
                 modifier: DataRefModifier::Plain,
@@ -342,54 +354,85 @@ impl Parser<'_> {
                 refmod: None,
                 span: start,
             };
+            reset_tally = Some(tally_ref.clone());
             operations.push(InspectOperation::Tallying {
                 counter: tally_ref,
                 qualifier: qual,
-                pattern: Some(pat),
-                bounds: Vec::new(),
+                pattern: pat_opt.clone(),
+                bounds: bounds.clone(),
             });
             if self.consume_word("REPLACING") {
                 let _ = self.consume_word("BY");
                 let by = self.parse_examine_single_char_operand()?;
                 operations.push(InspectOperation::Replacing {
                     qualifier: qual,
-                    pattern: None,
+                    pattern: pat_opt,
                     by,
-                    bounds: Vec::new(),
+                    bounds,
                 });
             }
         } else if self.consume_word("REPLACING") {
-            let qual = self.parse_examine_qualifier();
+            let (qual, until_first) = self.parse_examine_mode();
             let pat = self.parse_examine_single_char_operand()?;
             let _ = self.consume_word("BY");
             let by = self.parse_examine_single_char_operand()?;
+            let (pat_opt, bounds) = if until_first {
+                (
+                    None,
+                    vec![crate::ast::proc_div::InspectBound {
+                        side: crate::ast::proc_div::BoundSide::Before,
+                        pattern: pat,
+                    }],
+                )
+            } else {
+                (Some(pat), Vec::new())
+            };
             operations.push(InspectOperation::Replacing {
                 qualifier: qual,
-                pattern: Some(pat),
+                pattern: pat_opt,
                 by,
-                bounds: Vec::new(),
+                bounds,
             });
         }
 
-        Ok(Stmt::Inspect {
+        let span = start.merge(self.current_span());
+        let inspect_stmt = Stmt::Inspect {
             target,
             operations,
-            span: start.merge(self.current_span()),
-        })
+            span,
+        };
+        if let Some(tally_ref) = reset_tally {
+            let move_zero = Stmt::Move {
+                mode: crate::ast::proc_div::CorrespondingMode::Standard,
+                source: Expr::Literal {
+                    atom: ValueAtom::Figurative(crate::ast::data_div::FigurativeValue::Zero),
+                    span: start,
+                },
+                targets: vec![tally_ref],
+                span: start,
+            };
+            Ok(Stmt::PerformInline {
+                control: crate::ast::proc_div::PerformControl::Once,
+                body: vec![move_zero, inspect_stmt],
+                span,
+            })
+        } else {
+            Ok(inspect_stmt)
+        }
     }
 
-    /// Consumes `ALL`, `LEADING`, `FIRST`, or `UNTIL FIRST` in `EXAMINE`.
-    fn parse_examine_qualifier(&mut self) -> InspectQualifier {
+    /// Consumes `ALL`, `LEADING`, `FIRST`, or `UNTIL FIRST` in `EXAMINE`, returning `(qualifier, is_until_first)`.
+    fn parse_examine_mode(&mut self) -> (InspectQualifier, bool) {
         if self.consume_word("UNTIL") {
             let _ = self.consume_word("FIRST");
-            InspectQualifier::Leading
+            (InspectQualifier::Characters, true)
         } else if self.consume_word("LEADING") {
-            InspectQualifier::Leading
+            (InspectQualifier::Leading, false)
         } else if self.consume_word("FIRST") {
-            InspectQualifier::First
+            (InspectQualifier::First, false)
         } else {
             let _ = self.consume_word("ALL");
-            InspectQualifier::All
+            (InspectQualifier::All, false)
         }
     }
 
@@ -424,6 +467,21 @@ impl Parser<'_> {
                 self.emit_syntax_error(sp, "single-character literal or data item expected");
             }
             return self.parse_expr();
+        }
+        if let TokenKind::IntegerLit(int_sym) = self.peek().kind {
+            let raw = self.sym_str(int_sym).as_bytes().to_vec();
+            if raw.len() != 1 {
+                self.emit_syntax_error(sp, "single-character literal or data item expected");
+            }
+            self.advance();
+            let ch = raw.first().copied().unwrap_or(b'0');
+            return Ok(Expr::Literal {
+                atom: ValueAtom::String {
+                    bytes: vec![ch],
+                    prefix: StringPrefix::Plain,
+                },
+                span: sp,
+            });
         }
         if let Some(cw) = self.current_word()
             && crate::parser::data::match_figurative_word(cw).is_some()

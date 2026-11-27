@@ -1856,3 +1856,129 @@ fn regression_0041_0052_0149_fixed_seq_xfd_and_program_id_replace() -> Result<()
     );
     Ok(())
 }
+
+/// Covers `preprocess_source_file_with_env`, `>>IF ... [IS] [NOT] SET`, `P64`, VCS conflict markers,
+/// `$SET`/`>>SET SOURCEFORMAT` validation, `>>COBOL-WORDS`, and `.` before `,`/`;`.
+#[test]
+fn cdf_set_p64_conflict_markers_and_sourceformat_validation_coverage() -> Result<()> {
+    let _ = CdfEnv::with_defines(&[]);
+    let mem = InMemoryCopybookResolver::new();
+    let gnu_cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Fixed,
+        dialect_config: &gnu_cfg,
+        debug_policy: DebugLinePolicy::CompileDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &mem,
+    };
+
+    let src = concat!(
+        "<<<<<<< HEAD\n",
+        "=======\n",
+        ">>>>>>> branch\n",
+        "       <<<<<<<<\n",
+        " >>>>>>> some note\n",
+        "000100 >>D DISPLAY \"SEQDBG\".\n",
+        "  >>IF TRUE\n",
+        "  >>END-IF\n",
+        "000200 >>DEFINE ENV_P AS PARAMETER OVERRIDE\n",
+        "       >>IF P64 SET AND ENV_P IS SET AND UNDEF_V NOT SET AND UNDEF_V IS NOT SET\n",
+        "       >>COBOL-WORDS EQUATE \"A\" WITH \"B\"\n",
+        "       ID,;DIVISION;,.,;\n",
+        "       PROGRAM-ID,;.;,p1;,.;,\n",
+        "       >>END-IF\n",
+        "       $SET SOURCEFORMAT(COBOL85).\n",
+        "       $SET SOURCEFORMAT'FREE'\n",
+        "$SET SOURCEFORMAT\"FIXED\"\n",
+        "       $SET SSRANGE SOURCEFORMAT \"VARIABLE\"\n",
+        ">>SET SOURCEFORMAT AS FIXED\n",
+        "       >>SET SOURCEFORMAT\n",
+        "       >>SETUP\n",
+        "       >>BOGUS_GNU\n",
+        "       >>>>>>> free_chev\n",
+        "       $SET SOURCEFORMAT()\n",
+        "       $SET SOURCEFORMAT(FREE\n",
+        "       $SET SOURCEFORMAT\"hi!\"\n",
+        "       $SET SOURCEFORMAT'mis-matched\"\n",
+        "       $SET SOURCEFORMAT\"\n",
+        "       $SET SOURCEFORMAT '\n",
+        "       $SET SOURCEFORMAT=FREE\n",
+    );
+    let mut sm = SourceMap::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 100);
+    let env_pairs = vec![(String::from("ENV_P"), String::from("WHITE"))];
+    let unit = coblang_pp::preprocess_source_file_with_env(
+        "conf_sf.cob",
+        Path::new("."),
+        src,
+        &pp_cfg,
+        &env_pairs,
+        PreprocessLimits::default(),
+        &mut sm,
+        &mut sink,
+    )?;
+    assert!(
+        unit.tokens
+            .iter()
+            .any(|t| t.kind == coblang_pp::PpTokenKind::Period && t.text == ".")
+    );
+    for expected in [
+        "version control conflict marker in file",
+        "ignoring invalid directive: '>> some'",
+        "ignoring invalid directive: '>>BOGUS_GNU'",
+        "invalid SOURCEFORMAT directive option 'hi!'",
+        "invalid SOURCEFORMAT directive option ''",
+        "unexpected period",
+    ] {
+        assert!(sink.diagnostics().iter().any(|d| d.message == expected));
+    }
+    Ok(())
+}
+
+/// Covers `-frelax-syntax-checks` period warnings on `>>SET SOURCEFORMAT` and `>`-prefixed directives in ISO mode.
+#[test]
+fn relaxed_sourceformat_period_and_iso_chevron_warning_coverage() -> Result<()> {
+    let mem = InMemoryCopybookResolver::new();
+    let mut gnu_cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    gnu_cfg.explicit_relax_syntax = coblang_diag::ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
+    let rel_pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &gnu_cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &mem,
+    };
+    let mut sm_rel = SourceMap::new();
+    let mut sink_rel = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let _ = preprocess_source_file(
+        "rel_sf.cob",
+        Path::new("."),
+        ">>SET SOURCEFORMAT \"FIXED\".\n       000100 >>D DISPLAY \"STRIPPED\".\n       >>>>>>> raw\n",
+        &rel_pp_cfg,
+        &mut sm_rel,
+        &mut sink_rel,
+    )?;
+    assert!(!sink_rel.has_errors());
+    assert!(sink_rel.warning_count() >= 2);
+
+    let c23_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    let c23_pp = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &c23_cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &mem,
+    };
+    let mut sm_c23 = SourceMap::new();
+    let mut sink_c23 = DiagnosticSink::new(WarningPolicy::new(), 20);
+    let _ = preprocess_source_file(
+        "c23_chev.cob",
+        Path::new("."),
+        "   >>>>>>> chev_c23\n",
+        &c23_pp,
+        &mut sm_c23,
+        &mut sink_c23,
+    )?;
+    assert_eq!(sink_c23.warning_count(), 1);
+    Ok(())
+}

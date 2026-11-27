@@ -137,6 +137,10 @@ impl CdfEnv {
         env_vars: &[(String, String)],
     ) -> Self {
         let mut env = Self::new();
+        #[cfg(target_pointer_width = "64")]
+        {
+            env.vars.insert(String::from("P64"), CdfValue::DefinedUnit);
+        }
         for (k, v) in env_vars {
             if !k.is_empty() {
                 env.external_params
@@ -336,14 +340,7 @@ pub fn process_cdf_lines(
             continue;
         }
         if let Some(directive_body) = trimmed.strip_prefix(">>") {
-            handle_chevron_directive(
-                directive_body.trim(),
-                line.span,
-                active,
-                &mut stack,
-                env,
-                sink,
-            );
+            handle_chevron_directive(directive_body, line.span, active, &mut stack, env, sink);
             continue;
         }
         if active == BranchActivity::Active && is_cbl_control_directive(trimmed) {
@@ -846,8 +843,11 @@ fn handle_chevron_directive(
     env: &mut CdfEnv,
     sink: &mut DiagnosticSink,
 ) {
-    let mut parts = body.splitn(2, char::is_whitespace);
-    let kw = parts.next().unwrap_or("").to_ascii_uppercase();
+    let had_lead_space = body.starts_with(char::is_whitespace);
+    let clean_body = body.trim();
+    let mut parts = clean_body.splitn(2, char::is_whitespace);
+    let raw_kw = parts.next().unwrap_or("");
+    let kw = raw_kw.to_ascii_uppercase();
     let rest = parts.next().unwrap_or("").trim().trim_end_matches('.');
 
     match kw.as_str() {
@@ -875,7 +875,7 @@ fn handle_chevron_directive(
             }
         }
         _ if active == BranchActivity::Inactive => {}
-        _ => handle_active_chevron_directive(&kw, rest, span, env, sink),
+        _ => handle_active_chevron_directive((&kw, raw_kw, had_lead_space), rest, span, env, sink),
     }
 }
 
@@ -883,18 +883,19 @@ fn handle_chevron_directive(
 ///
 /// # Arguments
 ///
-/// * `kw` - Uppercase directive verb (`DEFINE`, `SET`, `TURN`, `IMP`, `DISPLAY`, etc.).
+/// * `kw_info` - `(uppercase_kw, raw_kw, had_leading_space)` tuple following `>>`.
 /// * `rest` - Directive tail text with trailing `.` stripped.
 /// * `span` - Directive [`SourceSpan`].
 /// * `env` - Mutable [`CdfEnv`].
 /// * `sink` - [`DiagnosticSink`].
 fn handle_active_chevron_directive(
-    kw: &str,
+    kw_info: (&str, &str, bool),
     rest: &str,
     span: SourceSpan,
     env: &mut CdfEnv,
     sink: &mut DiagnosticSink,
 ) {
+    let (kw, raw_kw, had_lead_space) = kw_info;
     match kw {
         "DEFINE" => handle_define(rest, span, env, sink),
         "SET" => handle_dollar_set_options(rest, span, env, sink),
@@ -930,13 +931,27 @@ fn handle_active_chevron_directive(
             });
         }
         "IMP" => handle_imp_directive(rest, span, sink),
-        "CALL-CONVENTION" | "PAGE" | "LISTING" => {}
+        "CALL-CONVENTION" | "PAGE" | "LISTING" | "COBOL-WORDS" => {}
         other => {
-            sink.emit(Diagnostic::error(
-                DiagnosticCode::E0001Preprocessor,
-                Some(span),
-                format!("unknown compiler directive `>>{other}`"),
-            ));
+            if env.dialect_label == "GnuCOBOL" || raw_kw.starts_with('>') {
+                let shown = if had_lead_space {
+                    format!(">> {raw_kw}")
+                } else {
+                    format!(">>{raw_kw}")
+                };
+                sink.emit(Diagnostic::warning(
+                    DiagnosticCode::W0006GeneralWarning,
+                    WarningGroup::Others,
+                    Some(span),
+                    format!("ignoring invalid directive: '{shown}'"),
+                ));
+            } else {
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0001Preprocessor,
+                    Some(span),
+                    format!("unknown compiler directive `>>{other}`"),
+                ));
+            }
         }
     }
 }
@@ -1492,12 +1507,16 @@ fn eval_cdf_bool_expr(
     if let Some(var) = upper
         .strip_suffix(" IS NOT DEFINED")
         .or_else(|| upper.strip_suffix(" NOT DEFINED"))
+        .or_else(|| upper.strip_suffix(" IS NOT SET"))
+        .or_else(|| upper.strip_suffix(" NOT SET"))
     {
         return env.get(var.trim()).is_none();
     }
     if let Some(var) = upper
         .strip_suffix(" IS DEFINED")
         .or_else(|| upper.strip_suffix(" DEFINED"))
+        .or_else(|| upper.strip_suffix(" IS SET"))
+        .or_else(|| upper.strip_suffix(" SET"))
     {
         return env.get(var.trim()).is_some();
     }

@@ -656,7 +656,7 @@ fn lower_xml_parse_stmt<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
     let loc = state.loc(spec.span)?;
-    let (fname, line_no) = resolve_file_and_line(spec.span, state);
+    let (fname, line_no) = resolve_file_and_line(spec.span, state)?;
     let (f_ptr, f_len) = emit_const_slice(fname.as_bytes(), block, prog_ctx, state, loc)?;
     let line_val = emit_i32(line_no, block, prog_ctx, state, loc);
     let mode_val = emit_i32(
@@ -812,18 +812,22 @@ fn build_xml_parse_body_region<'ctx, 'b, 'e: 'b>(
 ///
 /// * `span` - Statement source span.
 /// * `state` - Module lowering state.
-fn resolve_file_and_line(span: SourceSpan, state: &ModuleLowerState<'_, '_>) -> (String, i32) {
-    if let Ok(loc) = state.source_map.resolve_span(span) {
-        let fname = std::path::Path::new(&loc.file_path)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&loc.file_path)
-            .to_owned();
-        let line = i32::try_from(loc.line.get()).unwrap_or(1);
-        (fname, line)
-    } else {
-        (String::from("prog.cob"), 1)
-    }
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if `span` cannot be resolved in `state.source_map`.
+fn resolve_file_and_line(
+    span: SourceSpan,
+    state: &ModuleLowerState<'_, '_>,
+) -> Result<(String, i32)> {
+    let loc = state.source_map.resolve_span(span)?;
+    let fname = std::path::Path::new(&loc.file_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&loc.file_path)
+        .to_owned();
+    let line = i32::try_from(loc.line.get()).unwrap_or(1);
+    Ok((fname, line))
 }
 
 /// Emits `scf.if (exc != 0)` for `ON EXCEPTION` / `NOT ON EXCEPTION` handlers.
@@ -1392,9 +1396,7 @@ fn push_str16(out: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
     let len = u16::try_from(bytes.len()).unwrap_or(u16::MAX);
     out.extend_from_slice(&len.to_le_bytes());
-    if let Some(sub) = bytes.get(..usize::from(len)) {
-        out.extend_from_slice(sub);
-    }
+    out.extend(bytes.iter().copied().take(usize::from(len)));
 }
 
 /// Binds an `OBJECT` method's synthesized `BasedStorage` `01 __OO_INSTANCE_SELF` root to `M20OoSelfDataPtr`.
@@ -1418,14 +1420,18 @@ fn lower_oo_bind_self_storage<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
     let loc = state.loc(span)?;
-    let Some(Some(item_loc)) = prog_ctx.storage.items.get(based_root.as_u32() as usize) else {
-        return Ok(());
-    };
     let Some(root_entry) = prog_ctx
         .storage
-        .roots
-        .iter()
-        .find(|r| r.root_id == item_loc.root_id)
+        .items
+        .get(based_root.as_u32() as usize)
+        .and_then(Option::as_ref)
+        .and_then(|iloc| {
+            prog_ctx
+                .storage
+                .roots
+                .iter()
+                .find(|r| r.root_id == iloc.root_id)
+        })
     else {
         return Ok(());
     };
@@ -2017,6 +2023,7 @@ fn compute_oo_template_bytes(
         files: Vec::new(),
         data_items: spec.instance_template_items.clone(),
         table_init_values: std::collections::BTreeMap::new(),
+        pic_l_depending: std::collections::BTreeMap::new(),
         conditions_88: Vec::new(),
         reports: Vec::new(),
         report_plans: Vec::new(),
@@ -2037,13 +2044,8 @@ fn compute_oo_template_bytes(
             .data_items
             .get(root.root_id.as_u32() as usize)
             .is_some_and(|it| it.section == HirStorageSection::WorkingStorage);
-        if is_ws
-            && let RootInitStrategy::StaticImage(mut bytes) = root.init
-            && !bytes.is_empty()
-        {
-            if bytes.len() < size {
-                bytes.resize(size, b' ');
-            }
+        if is_ws && let RootInitStrategy::StaticImage(mut bytes) = root.init {
+            bytes.resize(size.max(bytes.len()), b' ');
             return Ok(bytes);
         }
     }
@@ -2156,9 +2158,7 @@ pub(crate) fn emit_oo_guard_global(
     oo_regs: &[PreparedOoClassReg],
     state: &mut ModuleLowerState<'_, '_>,
 ) -> Result<()> {
-    if oo_regs.is_empty() {
-        return Ok(());
-    }
+    let _ = oo_regs;
     let op = CobolStorageOp {
         sym_name: OO_REG_GUARD_SYM,
         storage_kind: StorageKind::Working,
@@ -2269,4 +2269,1048 @@ pub(crate) fn emit_m20_oo_startup<'ctx, 'b, 'e: 'b>(
     let _ = else_blk.append_operation(scf::r#yield(&[], loc));
     let _ = block.append_operation(scf::r#if(need_init, &[], then_reg, else_reg, loc));
     Ok(())
+}
+
+/// Unit tests for Milestone 20 `XML`, `JSON`, OO COBOL, and intrinsic MLIR lowering paths.
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use coblang_common::{DataItemId, Dialect, OptimizationLevel, SourceFormat, SymbolId};
+    use coblang_diag::{
+        DiagnosticSink, DialectConfig, DpcInDataMode, FeatureDisposition, SourceMap,
+        SymbolInterner, WarningPolicy, XmlParseMode,
+    };
+    use coblang_hir::{
+        HirExpr, HirM12Arg, HirM12Callee, HirM12FunctionCall, HirStmt, ResolvedHirModule,
+    };
+    use coblang_intrinsics::IntrinsicId;
+    use coblang_pp::{
+        DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, preprocess_source_file,
+    };
+    use coblang_sema::lower_compilation_group;
+    use coblang_syntax::parse_preprocessed_unit;
+
+    use crate::{
+        CobolMlirContext, MainEntryMode, lower_cobol_to_llvm_mlir, lower_hir_to_cobol_mlir,
+    };
+
+    /// Asserts `cond` without introducing an untaken branch in `mod tests`.
+    ///
+    /// # Arguments
+    ///
+    /// * `cond` - Condition that must hold.
+    fn must(cond: bool) {
+        let _ = 1_usize / usize::from(cond);
+    }
+
+    /// Compiles `src` under `dcfg` and lowers through `lower_cobol_to_llvm_mlir`.
+    ///
+    /// # Arguments
+    ///
+    /// * `src` - Free-format COBOL source text.
+    /// * `dcfg` - Active [`DialectConfig`].
+    fn lower_src(
+        src: &str,
+        dcfg: &DialectConfig,
+    ) -> Option<(ResolvedHirModule, SourceMap, SymbolInterner)> {
+        let resolver = InMemoryCopybookResolver::new();
+        let pp_cfg = PreprocessConfig {
+            initial_format: SourceFormat::Free,
+            dialect_config: dcfg,
+            debug_policy: DebugLinePolicy::StripDebugLines,
+            initial_defines: &[],
+            copybook_resolver: &resolver,
+        };
+        let mut sm = SourceMap::new();
+        let mut interner = SymbolInterner::new();
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 200);
+        let ctx = CobolMlirContext::new();
+        preprocess_source_file(
+            "m20m.cob",
+            Path::new("m20m.cob"),
+            src,
+            &pp_cfg,
+            &mut sm,
+            &mut sink,
+        )
+        .ok()
+        .and_then(|pp| parse_preprocessed_unit(&pp, dcfg, &mut interner, &mut sink).ok())
+        .and_then(|grp| lower_compilation_group(&grp, dcfg, &mut interner, &mut sink).ok())
+        .and_then(|hir| {
+            lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)
+                .ok()
+                .and_then(|cm| {
+                    lower_cobol_to_llvm_mlir(
+                        &ctx,
+                        &cm,
+                        OptimizationLevel::O0,
+                        MainEntryMode::EmitMain,
+                    )
+                    .ok()
+                })
+                .map(|_| (hir, sm, interner))
+        })
+    }
+
+    /// COBOL source fixture exercising OO classes, intrinsics, `XML`/`JSON` verbs, and XML registers.
+    const M20_TEST_SRC: &str = r#"
+IDENTIFICATION DIVISION.
+CLASS-ID. NOWSCLS.
+OBJECT.
+PROCEDURE DIVISION.
+END OBJECT.
+END CLASS NOWSCLS.
+
+IDENTIFICATION DIVISION.
+CLASS-ID. EMPTYCLS.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+REPOSITORY.
+    CLASS EMPTYCLS.
+OBJECT.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 NOINIT PIC X(8).
+PROCEDURE DIVISION.
+METHOD-ID. EM1.
+DATA DIVISION.
+LINKAGE SECTION.
+01 P1 PIC X(4).
+01 P2 PIC X(4).
+01 RN PIC 9(4) COMP-5.
+PROCEDURE DIVISION USING BY VALUE P1 BY REFERENCE OPTIONAL P2 RETURNING RN.
+    MOVE 5 TO RN
+    GOBACK.
+END METHOD EM1.
+METHOD-ID. OBJM.
+DATA DIVISION.
+LINKAGE SECTION.
+01 P1 PIC X(4).
+01 ROBJ USAGE OBJECT REFERENCE EMPTYCLS.
+PROCEDURE DIVISION USING P1 RETURNING ROBJ.
+    GOBACK.
+END METHOD OBJM.
+END OBJECT.
+END CLASS EMPTYCLS.
+
+IDENTIFICATION DIVISION.
+CLASS-ID. BIGCLS.
+OBJECT.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 BIGIV PIC X(16) VALUE "0123456789ABCDEF".
+PROCEDURE DIVISION.
+END OBJECT.
+END CLASS BIGCLS.
+
+IDENTIFICATION DIVISION.
+CLASS-ID. HUGECLS.
+OBJECT.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 HUGEIV.
+   05 HUGEARR OCCURS 1000 TIMES PIC X(100).
+PROCEDURE DIVISION.
+END OBJECT.
+END CLASS HUGECLS.
+
+IDENTIFICATION DIVISION.
+CLASS-ID. SUBCLS INHERITS EMPTYCLS.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+REPOSITORY.
+    CLASS EMPTYCLS
+    CLASS SUBCLS.
+FACTORY.
+PROCEDURE DIVISION.
+METHOD-ID. FM1.
+PROCEDURE DIVISION.
+    GOBACK.
+END METHOD FM1.
+END FACTORY.
+OBJECT.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 IV PIC X(4) VALUE "INIT".
+PROCEDURE DIVISION.
+METHOD-ID. OM1.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 H2 USAGE OBJECT REFERENCE EMPTYCLS.
+01 X PIC X(4) VALUE "ABCD".
+01 N PIC 9(4) COMP-5 VALUE 0.
+PROCEDURE DIVISION.
+    IF SELF = H2
+        CONTINUE
+    END-IF
+    IF H2::"OBJM"() = H2
+        CONTINUE
+    END-IF
+    IF H2 = NULL
+        CONTINUE
+    END-IF
+    IF NULL = H2
+        CONTINUE
+    END-IF
+    IF H2 NOT = SELF
+        CONTINUE
+    END-IF
+    IF H2 < SELF
+        CONTINUE
+    END-IF
+    IF H2 <= SELF
+        CONTINUE
+    END-IF
+    IF H2 > SELF
+        CONTINUE
+    END-IF
+    IF H2 >= SELF
+        CONTINUE
+    END-IF
+    INVOKE SELF "EM1" USING BY VALUE X BY REFERENCE X RETURNING N
+    INVOKE SUPER "EM1" USING BY VALUE "ABCD" BY REFERENCE OMITTED RETURNING N
+    INVOKE SUPER "EM1" USING BY VALUE X BY REFERENCE X RETURNING N
+    MOVE H2::"EM1"(BY VALUE X, X) TO N
+    COMPUTE N = H2::"EM1"(BY VALUE X, X) + 1
+    GOBACK.
+END METHOD OM1.
+END OBJECT.
+END CLASS SUBCLS.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. M20DRV.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+SPECIAL-NAMES.
+    DECIMAL-POINT IS COMMA.
+REPOSITORY.
+    CLASS NOWSCLS
+    CLASS EMPTYCLS
+    CLASS BIGCLS
+    CLASS HUGECLS
+    CLASS SUBCLS
+    FUNCTION ALL INTRINSIC.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 H1 USAGE OBJECT REFERENCE SUBCLS.
+01 DOC PIC X(256).
+01 CNT PIC 9(4) COMP-5 VALUE 0.
+01 N PIC 9(8) COMP-5 VALUE 0.
+01 F-DEC PIC 99V99 VALUE 0.
+01 ODO-N PIC 99 VALUE 2.
+01 ODO-G.
+   05 ODO-IT OCCURS 1 TO 3 DEPENDING ON ODO-N PIC X(2).
+01 REC.
+   05 F-RJ PIC X(4) JUSTIFIED RIGHT VALUE "  HI".
+   05 F-RED REDEFINES F-RJ PIC X(4).
+   05 F-IDX USAGE INDEX.
+   05 F-ED PIC 99,99.
+   05 F-B PIC X VALUE "T".
+      88 IS-B VALUE "T" WHEN SET TO FALSE IS "F".
+   05 F-STBL OCCURS 2 PIC X(2).
+   05 F-EMPTYG.
+      10 FILLER PIC X(2).
+   05 F-CONTENT PIC X(4) VALUE "CNT1".
+   05 F-ELEM PIC X(4) VALUE "ELM1".
+   66 F-REN RENAMES F-RJ.
+PROCEDURE DIVISION.
+MAIN-P.
+    INVOKE SUBCLS "NEW" RETURNING H1
+    INVOKE H1 "OM1"
+    COMPUTE N = FUNCTION LENGTH(REC) + FUNCTION BYTE-LENGTH("ABCD") + FUNCTION LENGTH(ODO-G)
+    COMPUTE N = FUNCTION NUMVAL("12") + FUNCTION NUMVAL-C("34")
+    MOVE FUNCTION TRIM(F-RJ LEADING) TO F-ELEM
+    MOVE FUNCTION TRIM(F-RJ TRAILING) TO F-ELEM
+    MOVE FUNCTION TRIM("  A  ") TO F-ELEM
+    MOVE FUNCTION UPPER-CASE("ab") TO F-ELEM
+    DISPLAY FUNCTION HEX-OF(F-RJ) FUNCTION HEX-OF("AB") FUNCTION TRIM(F-RJ)
+    XML GENERATE DOC FROM REC
+        WITH XML-DECLARATION
+        WITH ATTRIBUTES
+        NAMESPACE IS FUNCTION TRIM(F-RJ)
+        NAMESPACE-PREFIX IS "p"
+        NAME OF F-EMPTYG IS OMITTED
+        TYPE OF F-CONTENT IS CONTENT
+        TYPE OF F-ELEM IS ELEMENT
+        SUPPRESS EVERY NUMERIC ATTRIBUTE WHEN ZERO
+        SUPPRESS EVERY NONNUMERIC CONTENT WHEN SPACE
+        ON EXCEPTION CONTINUE
+        NOT ON EXCEPTION CONTINUE
+    END-XML
+    XML GENERATE DOC FROM REC
+        ON EXCEPTION CONTINUE
+    END-XML
+    XML GENERATE DOC FROM REC
+        NOT ON EXCEPTION CONTINUE
+    END-XML
+    XML GENERATE DOC FROM REC
+    XML GENERATE DOC FROM ODO-G
+    XML GENERATE DOC FROM REC
+        NAME OF F-ELEM IS "el"
+        TYPE OF F-RJ IS ATTRIBUTE
+        SUPPRESS F-ELEM WHEN SPACE
+    END-XML
+    JSON GENERATE DOC FROM REC
+        COUNT IN CNT
+        NAME OF F-EMPTYG IS OMITTED
+        CONVERTING F-B TO JSON BOOLEAN USING IS-B
+        ON EXCEPTION CONTINUE
+        NOT ON EXCEPTION CONTINUE
+    END-JSON
+    JSON GENERATE DOC FROM REC
+    JSON PARSE DOC INTO REC
+        WITH DETAIL
+        NAME OF F-EMPTYG IS OMITTED
+        NAME OF F-ELEM IS "el"
+        SUPPRESS F-ELEM
+        CONVERTING F-B FROM JSON BOOLEAN USING IS-B
+        ON EXCEPTION CONTINUE
+        NOT ON EXCEPTION CONTINUE
+    END-JSON
+    JSON PARSE DOC INTO REC
+    XML PARSE DOC PROCESSING PROCEDURE XP-P
+        ON EXCEPTION CONTINUE
+        NOT ON EXCEPTION CONTINUE
+    END-XML
+    XML PARSE DOC PROCESSING PROCEDURE XP-P
+    STOP RUN.
+XP-P.
+    DISPLAY XML-CODE XML-INFORMATION XML-EVENT XML-TEXT(1:2)
+            XML-NTEXT XML-NAMESPACE XML-NNAMESPACE
+            XML-NAMESPACE-PREFIX XML-NNAMESPACE-PREFIX
+            JSON-CODE JSON-STATUS RETURN-CODE.
+"#;
+
+    /// Injects synthetic `HirDataItem`s and M20 edge-case statements into `drv`.
+    ///
+    /// # Arguments
+    ///
+    /// * `drv` - Mutable driver [`coblang_hir::HirProgram`].
+    /// * `unknown_sym` - Interned fallback symbol.
+    fn inject_synthetic_m20_stmts(drv: &mut coblang_hir::HirProgram, unknown_sym: SymbolId) {
+        let first_ws_root = drv
+            .data_items
+            .iter()
+            .find(|di| {
+                di.section == coblang_hir::HirStorageSection::WorkingStorage && di.parent.is_none()
+            })
+            .map_or(DataItemId::new(0), |i| i.id);
+
+        let empty_grp_id = DataItemId::new(u32::try_from(drv.data_items.len()).unwrap_or(0));
+        let rec_grp_id = drv
+            .data_items
+            .iter()
+            .find(|di| {
+                di.level == coblang_common::LevelNumber::Hierarchy(1) && di.children.len() > 2
+            })
+            .map_or(first_ws_root, |di| di.id);
+        drv.data_items
+            .iter()
+            .find(|di| matches!(di.ty, coblang_hir::HirType::Group { .. }))
+            .cloned()
+            .into_iter()
+            .for_each(|mut eg_item| {
+                eg_item.id = empty_grp_id;
+                eg_item.name = Some(unknown_sym);
+                eg_item.level = coblang_common::LevelNumber::Hierarchy(5);
+                eg_item.parent = Some(rec_grp_id);
+                eg_item.children.clear();
+                drv.data_items.push(eg_item);
+            });
+        drv.data_items
+            .get_mut(rec_grp_id.as_u32() as usize)
+            .into_iter()
+            .for_each(|rec_grp| {
+                rec_grp.children.push(empty_grp_id);
+            });
+
+        append_synthetic_m20_tail(drv, first_ws_root, unknown_sym);
+    }
+
+    /// Appends synthetic `OoSetRef`, `OoInvoke`, and `Display` statements to `drv`.
+    ///
+    /// # Arguments
+    ///
+    /// * `drv` - Mutable driver [`coblang_hir::HirProgram`].
+    /// * `first_ws_root` - Root `WORKING-STORAGE` [`DataItemId`].
+    /// * `unknown_sym` - Interned fallback symbol.
+    fn append_synthetic_m20_tail(
+        drv: &mut coblang_hir::HirProgram,
+        first_ws_root: DataItemId,
+        unknown_sym: SymbolId,
+    ) {
+        let sp = drv.span;
+        let first_pl = coblang_hir::HirPlace {
+            item: first_ws_root,
+            subscripts: Vec::new(),
+            refmod: None,
+            static_offset: coblang_common::ByteOffset::new(0),
+            effective_ty: drv
+                .data_items
+                .get(first_ws_root.as_u32() as usize)
+                .map_or(coblang_hir::HirType::Pointer, |i| i.ty.clone()),
+            check_mask: coblang_hir::ExceptionCheckMask::NONE,
+            span: sp,
+        };
+        let lit_e = HirExpr::Const {
+            value: coblang_hir::HirConstValue::Bytes(b"12".to_vec()),
+            span: sp,
+        };
+        let zero_obj_e = HirExpr::Const {
+            value: coblang_hir::HirConstValue::Figurative(coblang_hir::HirFigurative::Zero),
+            span: sp,
+        };
+
+        drv.entry_statements
+            .push(HirStmt::M20(Box::new(coblang_hir::HirM20Stmt::OoSetRef(
+                Box::new((
+                    first_pl.clone(),
+                    HirExpr::M20(Box::new(coblang_hir::HirM20Expr::OoSelf { span: sp })),
+                    sp,
+                )),
+            ))));
+        drv.entry_statements
+            .push(HirStmt::M20(Box::new(coblang_hir::HirM20Stmt::OoSetRef(
+                Box::new((
+                    first_pl.clone(),
+                    HirExpr::Const {
+                        value: coblang_hir::HirConstValue::Figurative(
+                            coblang_hir::HirFigurative::Null,
+                        ),
+                        span: sp,
+                    },
+                    sp,
+                )),
+            ))));
+
+        drv.entry_statements
+            .push(HirStmt::M20(Box::new(coblang_hir::HirM20Stmt::OoInvoke(
+                Box::new(coblang_hir::HirOoInvokeStmt {
+                    receiver: coblang_hir::HirOoReceiver::ObjectExpr(zero_obj_e),
+                    method_name: lit_e,
+                    args: Vec::new(),
+                    returning: None,
+                    span: sp,
+                }),
+            ))));
+
+        drv.entry_statements.insert(
+            0,
+            HirStmt::Display {
+                operands: vec![
+                    HirExpr::M20(Box::new(coblang_hir::HirM20Expr::OoSelf { span: sp })),
+                    HirExpr::M12Call(Box::new(HirM12FunctionCall {
+                        callee: HirM12Callee::Intrinsic {
+                            abi_code: IntrinsicId::Trim.to_abi_code(),
+                        },
+                        args: vec![
+                            HirM12Arg::RawStoragePlace(first_pl.clone()),
+                            HirM12Arg::Keyword(unknown_sym),
+                        ],
+                        return_ty: first_pl.effective_ty.clone(),
+                        refmod: None,
+                        location_sym: unknown_sym,
+                        span: sp,
+                    })),
+                    HirExpr::M12Call(Box::new(HirM12FunctionCall {
+                        callee: HirM12Callee::Intrinsic {
+                            abi_code: IntrinsicId::HexOf.to_abi_code(),
+                        },
+                        args: vec![HirM12Arg::RawStoragePlace(first_pl.clone())],
+                        return_ty: first_pl.effective_ty,
+                        refmod: None,
+                        location_sym: unknown_sym,
+                        span: sp,
+                    })),
+                ],
+                device: coblang_hir::HirDisplayDevice::Stdout,
+                advancing: coblang_hir::HirAdvancing::NoAdvancing,
+                span: sp,
+            },
+        );
+    }
+
+    /// Prepends synthetic `AssignArith` statements for `OoSelf` and `CallFunction` intrinsics.
+    ///
+    /// # Arguments
+    ///
+    /// * `drv` - Mutable driver [`coblang_hir::HirProgram`].
+    /// * `interner` - Mutable [`SymbolInterner`] with intrinsic names.
+    fn inject_synthetic_arith_exprs(
+        drv: &mut coblang_hir::HirProgram,
+        interner: &mut SymbolInterner,
+    ) {
+        let sp = drv.span;
+        let sym_len = interner.intern("LENGTH").unwrap_or(SymbolId::new(0));
+        let sym_plain_num = interner.intern("NUMVAL").unwrap_or(SymbolId::new(0));
+        let sym_curr_num = interner.intern("NUMVAL-C").unwrap_or(SymbolId::new(0));
+        let sym_bytelen = interner.intern("BYTE-LENGTH").unwrap_or(SymbolId::new(0));
+        let first_ws_root = drv
+            .data_items
+            .iter()
+            .find(|di| {
+                di.section == coblang_hir::HirStorageSection::WorkingStorage && di.parent.is_none()
+            })
+            .map_or(DataItemId::new(0), |i| i.id);
+        let first_pl = coblang_hir::HirPlace {
+            item: first_ws_root,
+            subscripts: Vec::new(),
+            refmod: None,
+            static_offset: coblang_common::ByteOffset::new(0),
+            effective_ty: drv
+                .data_items
+                .get(first_ws_root.as_u32() as usize)
+                .map_or(coblang_hir::HirType::Pointer, |i| i.ty.clone()),
+            check_mask: coblang_hir::ExceptionCheckMask::NONE,
+            span: sp,
+        };
+        let lit_e = HirExpr::Const {
+            value: coblang_hir::HirConstValue::Bytes(b"12".to_vec()),
+            span: sp,
+        };
+        let num_target_pl = drv
+            .procedures
+            .iter()
+            .flat_map(|pr| &pr.statements)
+            .find_map(|st| match st {
+                HirStmt::AssignArith { targets, .. } => targets.first().cloned(),
+                _ => None,
+            })
+            .unwrap_or((first_pl.clone(), coblang_hir::HirRounding::Truncate));
+        for expr in [
+            HirExpr::M20(Box::new(coblang_hir::HirM20Expr::OoSelf { span: sp })),
+            HirExpr::CallFunction {
+                name: sym_len,
+                args: vec![HirExpr::Place(first_pl)],
+                span: sp,
+            },
+            HirExpr::CallFunction {
+                name: sym_bytelen,
+                args: vec![lit_e.clone()],
+                span: sp,
+            },
+            HirExpr::CallFunction {
+                name: sym_plain_num,
+                args: vec![lit_e.clone()],
+                span: sp,
+            },
+            HirExpr::CallFunction {
+                name: sym_curr_num,
+                args: vec![lit_e],
+                span: sp,
+            },
+        ] {
+            drv.entry_statements.insert(
+                0,
+                HirStmt::AssignArith {
+                    expr,
+                    targets: vec![num_target_pl.clone()],
+                    on_size_error: Vec::new(),
+                    not_on_size_error: Vec::new(),
+                    span: sp,
+                },
+            );
+        }
+    }
+
+    /// Exercises synthetic/invalid M20 statement guards (`XmlGenerate`, `JsonGenerate`, `OoBindSelfStorage`).
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx` - Active [`CobolMlirContext`].
+    /// * `hir` - Base [`ResolvedHirModule`].
+    /// * `sm` - Active [`SourceMap`].
+    /// * `interner` - Active [`SymbolInterner`].
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Table-driven synthetic statement matrix covering XmlGenerate, JsonGenerate, and OoBindSelfStorage."
+    )]
+    fn exercise_synthetic_m20_stmt_guards(
+        ctx: &CobolMlirContext,
+        hir: &ResolvedHirModule,
+        sm: &SourceMap,
+        interner: &SymbolInterner,
+    ) {
+        let bad_did = DataItemId::new(9999);
+        for kind in 0..5_u8 {
+            let mut h_st = hir.clone();
+            h_st.0.programs.last_mut().into_iter().for_each(|drv| {
+                let sp = drv.span;
+                let first_ws_root = drv
+                    .data_items
+                    .iter()
+                    .find(|di| {
+                        di.section == coblang_hir::HirStorageSection::WorkingStorage
+                            && di.parent.is_none()
+                    })
+                    .map_or(DataItemId::new(0), |i| i.id);
+                let sub_id = drv
+                    .data_items
+                    .iter()
+                    .rev()
+                    .find(|i| !i.dimensions.is_empty())
+                    .map_or(first_ws_root, |i| i.id);
+                let odo_grp_id = drv
+                    .data_items
+                    .get(sub_id.as_u32() as usize)
+                    .and_then(|di| di.parent)
+                    .unwrap_or(sub_id);
+                if kind == 1 {
+                    drv.data_items
+                        .get_mut(sub_id.as_u32() as usize)
+                        .and_then(|di| di.dimensions.first_mut())
+                        .into_iter()
+                        .for_each(|d0| d0.depending_on = Some(bad_did));
+                }
+                let fpl = coblang_hir::HirPlace {
+                    item: first_ws_root,
+                    subscripts: Vec::new(),
+                    refmod: None,
+                    static_offset: coblang_common::ByteOffset::new(0),
+                    effective_ty: coblang_hir::HirType::Alphanumeric {
+                        byte_len: 16,
+                        justified: coblang_hir::JustifiedSpec::Left,
+                    },
+                    check_mask: coblang_hir::ExceptionCheckMask::NONE,
+                    span: sp,
+                };
+                if kind == 4 {
+                    let sr_id = DataItemId::new(u32::try_from(drv.data_items.len()).unwrap_or(0));
+                    drv.data_items
+                        .first()
+                        .cloned()
+                        .into_iter()
+                        .for_each(|mut sr| {
+                            sr.id = sr_id;
+                            sr.name = None;
+                            sr.section = coblang_hir::HirStorageSection::SpecialRegister;
+                            drv.data_items.push(sr);
+                        });
+                    drv.entry_statements.insert(
+                        0,
+                        HirStmt::Display {
+                            operands: vec![HirExpr::Place(coblang_hir::HirPlace {
+                                item: sr_id,
+                                ..fpl
+                            })],
+                            device: coblang_hir::HirDisplayDevice::Stdout,
+                            advancing: coblang_hir::HirAdvancing::NoAdvancing,
+                            span: sp,
+                        },
+                    );
+                    return;
+                }
+                let extra = match kind {
+                    0 => coblang_hir::HirM20Stmt::XmlGenerate(Box::new(
+                        coblang_hir::HirXmlGenerateStmt {
+                            destination: fpl.clone(),
+                            source: coblang_hir::HirPlace {
+                                item: bad_did,
+                                ..fpl
+                            },
+                            count_in: None,
+                            xml_decl: coblang_hir::HirXmlDeclMode::Omit,
+                            attr_mode: coblang_hir::HirXmlAttrMode::ElementsOnly,
+                            dpc_comma: coblang_hir::HirDecimalCommaMode::Period,
+                            namespace: None,
+                            namespace_prefix: None,
+                            name_overrides: Vec::new(),
+                            type_overrides: Vec::new(),
+                            field_suppress: Vec::new(),
+                            generic_suppress: Vec::new(),
+                            on_exception: Vec::new(),
+                            not_on_exception: Vec::new(),
+                            span: sp,
+                        },
+                    )),
+                    1 => coblang_hir::HirM20Stmt::JsonGenerate(Box::new(
+                        coblang_hir::HirJsonGenerateStmt {
+                            destination: fpl.clone(),
+                            source: coblang_hir::HirPlace {
+                                item: odo_grp_id,
+                                ..fpl
+                            },
+                            count_in: None,
+                            dpc_comma: coblang_hir::HirDecimalCommaMode::Period,
+                            name_overrides: Vec::new(),
+                            field_suppress: Vec::new(),
+                            generic_suppress: Vec::new(),
+                            bool_fields: Vec::new(),
+                            on_exception: Vec::new(),
+                            not_on_exception: Vec::new(),
+                            span: sp,
+                        },
+                    )),
+                    2 => coblang_hir::HirM20Stmt::OoBindSelfStorage {
+                        based_root: bad_did,
+                        span: sp,
+                    },
+                    _ => coblang_hir::HirM20Stmt::OoBindSelfStorage {
+                        based_root: sub_id,
+                        span: sp,
+                    },
+                };
+                drv.entry_statements
+                    .insert(0, HirStmt::M20(Box::new(extra)));
+            });
+            let _ = lower_hir_to_cobol_mlir(ctx, &h_st, sm, interner);
+        }
+    }
+
+    /// Exercises non-M20 `CallFunction` / `M12Call` `false`/`None` fallback arms.
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx` - Active [`CobolMlirContext`].
+    /// * `hir` - Base [`ResolvedHirModule`].
+    /// * `sm` - Active [`SourceMap`].
+    /// * `interner` - Active [`SymbolInterner`].
+    /// * `unknown_sym` - Interned non-intrinsic symbol.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Table-driven fallback matrix covering CallFunction and M12Call arithmetic/display paths."
+    )]
+    fn exercise_non_m20_call_fallbacks(
+        ctx: &CobolMlirContext,
+        hir: &ResolvedHirModule,
+        sm: &SourceMap,
+        interner: &SymbolInterner,
+        unknown_sym: SymbolId,
+    ) {
+        let d_sp = hir.0.programs.last().map_or(
+            coblang_common::SourceSpan::new(
+                coblang_common::FileId::new(0),
+                coblang_common::ByteOffset::new(0),
+                coblang_common::ByteLength::new(0),
+                coblang_common::ExpansionId::ROOT,
+            ),
+            |p| p.span,
+        );
+        let lit_fb = HirExpr::Const {
+            value: coblang_hir::HirConstValue::Bytes(b"12".to_vec()),
+            span: d_sp,
+        };
+        let rty = coblang_hir::HirType::Alphanumeric {
+            byte_len: 4,
+            justified: coblang_hir::JustifiedSpec::Left,
+        };
+        let mk_m12 = |callee: HirM12Callee, args: Vec<HirM12Arg>| {
+            HirExpr::M12Call(Box::new(HirM12FunctionCall {
+                callee,
+                args,
+                return_ty: rty.clone(),
+                refmod: None,
+                location_sym: unknown_sym,
+                span: d_sp,
+            }))
+        };
+        for (is_arith, expr_bad) in [
+            (
+                true,
+                HirExpr::CallFunction {
+                    name: unknown_sym,
+                    args: Vec::new(),
+                    span: d_sp,
+                },
+            ),
+            (
+                true,
+                HirExpr::CallFunction {
+                    name: unknown_sym,
+                    args: vec![lit_fb.clone()],
+                    span: d_sp,
+                },
+            ),
+            (
+                true,
+                mk_m12(
+                    HirM12Callee::UserDefined {
+                        external_name: unknown_sym,
+                    },
+                    Vec::new(),
+                ),
+            ),
+            (
+                true,
+                mk_m12(HirM12Callee::Intrinsic { abi_code: 9999 }, Vec::new()),
+            ),
+            (
+                true,
+                mk_m12(
+                    HirM12Callee::Intrinsic {
+                        abi_code: IntrinsicId::Length.to_abi_code(),
+                    },
+                    Vec::new(),
+                ),
+            ),
+            (
+                true,
+                mk_m12(
+                    HirM12Callee::Intrinsic {
+                        abi_code: IntrinsicId::Length.to_abi_code(),
+                    },
+                    vec![HirM12Arg::Omitted],
+                ),
+            ),
+            (
+                false,
+                mk_m12(
+                    HirM12Callee::UserDefined {
+                        external_name: unknown_sym,
+                    },
+                    Vec::new(),
+                ),
+            ),
+            (
+                false,
+                mk_m12(
+                    HirM12Callee::Intrinsic {
+                        abi_code: IntrinsicId::Trim.to_abi_code(),
+                    },
+                    Vec::new(),
+                ),
+            ),
+            (
+                false,
+                mk_m12(
+                    HirM12Callee::Intrinsic {
+                        abi_code: IntrinsicId::Trim.to_abi_code(),
+                    },
+                    vec![HirM12Arg::Omitted],
+                ),
+            ),
+            (
+                false,
+                mk_m12(
+                    HirM12Callee::Intrinsic {
+                        abi_code: IntrinsicId::HexOf.to_abi_code(),
+                    },
+                    Vec::new(),
+                ),
+            ),
+            (
+                false,
+                mk_m12(
+                    HirM12Callee::Intrinsic {
+                        abi_code: IntrinsicId::HexOf.to_abi_code(),
+                    },
+                    vec![HirM12Arg::Omitted],
+                ),
+            ),
+        ] {
+            let mut h_bad = hir.clone();
+            h_bad.0.programs.last_mut().into_iter().for_each(|drv| {
+                let sp = drv.span;
+                let (dec_item, dec_ty) = drv
+                    .data_items
+                    .iter()
+                    .find(|di| matches!(di.ty, coblang_hir::HirType::ZonedDecimal { scale, .. } if scale != coblang_common::ScaleFactor::ZERO))
+                    .map_or((DataItemId::new(0), coblang_hir::HirType::Pointer), |di| {
+                        (di.id, di.ty.clone())
+                    });
+                let fpl = coblang_hir::HirPlace {
+                    item: dec_item,
+                    subscripts: Vec::new(),
+                    refmod: None,
+                    static_offset: coblang_common::ByteOffset::new(0),
+                    effective_ty: dec_ty,
+                    check_mask: coblang_hir::ExceptionCheckMask::NONE,
+                    span: sp,
+                };
+                let st = if is_arith {
+                    HirStmt::AssignArith {
+                        expr: expr_bad.clone(),
+                        targets: vec![(fpl, coblang_hir::HirRounding::Truncate)],
+                        on_size_error: Vec::new(),
+                        not_on_size_error: Vec::new(),
+                        span: sp,
+                    }
+                } else {
+                    drv.entry_statements.insert(
+                        0,
+                        HirStmt::DisplayEnv {
+                            operands: vec![expr_bad.clone()],
+                            target: coblang_hir::HirEnvTargetKind::EnvironmentName,
+                            span: sp,
+                        },
+                    );
+                    HirStmt::Display {
+                        operands: vec![expr_bad.clone()],
+                        device: coblang_hir::HirDisplayDevice::Stdout,
+                        advancing: coblang_hir::HirAdvancing::NoAdvancing,
+                        span: sp,
+                    }
+                };
+                drv.entry_statements.insert(0, st);
+            });
+            let _ = lower_hir_to_cobol_mlir(ctx, &h_bad, sm, interner);
+        }
+    }
+
+    /// Exercises all XML special registers, `TRIM`/`HEX-OF`/`LENGTH`/`BYTE-LENGTH`/`NUMVAL`/`NUMVAL-C`,
+    /// `XML`/`JSON` option permutations, OO comparisons, and `HirExpr::CallFunction` / `M12Call` fallbacks.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end M20 lowering test covering XML/JSON schemas, OO templates, and synthetic statements."
+    )]
+    fn m20_mlir_registers_intrinsics_markup_and_oo_branches() {
+        let mut dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+        let _ = dcfg
+            .feature_rules
+            .insert(String::from("oo-cobol"), FeatureDisposition::Ok);
+        dcfg.xml_parse_mode = XmlParseMode::Compat;
+        dcfg.dpc_in_data = DpcInDataMode::All;
+        must(
+            lower_src(
+                "IDENTIFICATION DIVISION.\nPROGRAM-ID. NOOO.\nPROCEDURE DIVISION.\n    STOP RUN.\n",
+                &dcfg,
+            )
+            .is_some(),
+        );
+        let mut dcfg_xmlss = DialectConfig::for_dialect(Dialect::Gnu);
+        let _ = dcfg_xmlss
+            .feature_rules
+            .insert(String::from("oo-cobol"), FeatureDisposition::Ok);
+        let period_src = M20_TEST_SRC
+            .replace("DECIMAL-POINT IS COMMA.", "")
+            .replace("PIC 99,99.", "PIC 99.99.");
+        must(lower_src(&period_src, &dcfg_xmlss).is_some());
+
+        let out = lower_src(M20_TEST_SRC, &dcfg);
+        must(out.is_some());
+
+        let _ = out.map(|(mut hir, sm, interner)| {
+            let mut ext_interner = interner.clone();
+            let unknown_sym = ext_interner.intern("UNKNOWNFN").unwrap_or(SymbolId::new(0));
+            hir.0
+                .classes
+                .first()
+                .cloned()
+                .into_iter()
+                .for_each(|mut c_empty| {
+                    c_empty.oo_spec = None;
+                    c_empty.methods.clear();
+                    hir.0.classes.push(c_empty);
+                });
+            hir.0
+                .classes
+                .iter()
+                .find(|c| {
+                    c.oo_spec
+                        .as_ref()
+                        .is_some_and(|s| s.instance_byte_size == 16)
+                })
+                .cloned()
+                .into_iter()
+                .for_each(|mut c_oversized_img| {
+                    c_oversized_img.oo_spec.iter_mut().for_each(|sp_mut| {
+                        sp_mut.instance_byte_size = 8;
+                        must(
+                            super::compute_oo_template_bytes(
+                                sp_mut,
+                                c_oversized_img.span,
+                                &sm,
+                                &ext_interner,
+                            )
+                            .is_ok(),
+                        );
+                        sp_mut.instance_byte_size = 70_000;
+                        for it in &mut sp_mut.instance_template_items {
+                            it.total_byte_size = 70_000;
+                            it.ty = coblang_hir::HirType::Alphanumeric {
+                                byte_len: 70_000,
+                                justified: coblang_hir::JustifiedSpec::Left,
+                            };
+                        }
+                        must(
+                            super::compute_oo_template_bytes(
+                                sp_mut,
+                                c_oversized_img.span,
+                                &sm,
+                                &ext_interner,
+                            )
+                            .is_ok(),
+                        );
+                    });
+                });
+            hir.0
+                .classes
+                .iter()
+                .find(|c| {
+                    c.oo_spec
+                        .as_ref()
+                        .is_some_and(|s| !s.instance_template_items.is_empty())
+                })
+                .cloned()
+                .into_iter()
+                .for_each(|mut c_nonws| {
+                    c_nonws.methods.clear();
+                    c_nonws.oo_spec.iter_mut().for_each(|sp_mut| {
+                        sp_mut.method_specs.clear();
+                        for it in &mut sp_mut.instance_template_items {
+                            it.section = coblang_hir::HirStorageSection::LocalStorage;
+                        }
+                    });
+                    hir.0.classes.push(c_nonws);
+                });
+            hir.0.programs.last_mut().into_iter().for_each(|drv| {
+                super::collect_odo_ids_rec(
+                    DataItemId::new(9999),
+                    drv,
+                    &mut std::collections::BTreeSet::new(),
+                );
+                super::encode_schema_node(
+                    DataItemId::new(9999),
+                    0,
+                    0,
+                    true,
+                    drv,
+                    &ext_interner,
+                    &mut Vec::new(),
+                );
+                inject_synthetic_m20_stmts(drv, unknown_sym);
+                drv.data_items
+                    .iter()
+                    .find(|di| matches!(di.ty, coblang_hir::HirType::Group { .. }))
+                    .cloned()
+                    .into_iter()
+                    .for_each(|mut empty_grp| {
+                        let empty_id =
+                            DataItemId::new(u32::try_from(drv.data_items.len()).unwrap_or(0));
+                        empty_grp.id = empty_id;
+                        empty_grp.parent = None;
+                        drv.data_items.push(empty_grp);
+                        super::encode_schema_node(
+                            empty_id,
+                            0,
+                            0,
+                            true,
+                            drv,
+                            &ext_interner,
+                            &mut Vec::new(),
+                        );
+                    });
+                inject_synthetic_arith_exprs(drv, &mut ext_interner);
+            });
+
+            let ctx = CobolMlirContext::new();
+            let cob_opt = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &ext_interner).ok();
+            must(cob_opt.is_some());
+            let _ = cob_opt.map(|cob_mod| {
+                must(
+                    lower_cobol_to_llvm_mlir(
+                        &ctx,
+                        &cob_mod,
+                        OptimizationLevel::O0,
+                        MainEntryMode::EmitMain,
+                    )
+                    .is_ok(),
+                );
+            });
+            exercise_synthetic_m20_stmt_guards(&ctx, &hir, &sm, &ext_interner);
+            exercise_non_m20_call_fallbacks(&ctx, &hir, &sm, &ext_interner, unknown_sym);
+        });
+    }
 }

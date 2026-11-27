@@ -9,6 +9,12 @@ description = "Audited POSIX dlopen/dlsym dynamic COBOL module loader for CALL a
 [dependencies]
 coblang-common.workspace = true
 
+[dev-dependencies]
+coblang-decimal.workspace = true
+coblang-hir.workspace = true
+coblang-rt-abi.workspace = true
+coblang-rt-core.workspace = true
+
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "forbid"

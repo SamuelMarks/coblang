@@ -694,6 +694,20 @@ fn apply_single_extra_driver_flag(
         accum
             .dialect_cfg
             .apply_conf_key_value("default-colseq", cs_val.trim(), "<cli>", 1)?;
+    } else if let Some(fcs_val) = flag.strip_prefix("-fdefault-file-colseq=") {
+        accum.dialect_cfg.apply_conf_key_value(
+            "default-file-colseq",
+            fcs_val.trim(),
+            "<cli>",
+            1,
+        )?;
+    } else if let Some(fcs_val) = flag.strip_prefix("-fdefault-file-colseq=") {
+        accum.dialect_cfg.apply_conf_key_value(
+            "default-file-colseq",
+            fcs_val.trim(),
+            "<cli>",
+            1,
+        )?;
     } else if flag == "-frelax-syntax-checks" {
         accum
             .dialect_cfg
@@ -842,26 +856,30 @@ fn probe_pre_copybooks(
 ///
 /// Returns [`CoblangError`] on invalid `-f*` configuration values or unsupported `-fmemory-check`.
 fn apply_extra_dialect_flag(dialect_cfg: &mut DialectConfig, flag: &str, cwd: &Path) -> Result<()> {
-    if flag == "-fnotrunc" {
+    if flag == "-fnotrunc" || flag == "-fno-trunc" {
         dialect_cfg.apply_conf_key_value("binary-truncate", "no", "<cli>", 1)?;
         dialect_cfg.apply_conf_key_value("pretty-display", "no", "<cli>", 1)?;
     } else if flag == "-fno-binary-truncate" {
         dialect_cfg.apply_conf_key_value("binary-truncate", "no", "<cli>", 1)?;
     } else if flag == "-fbinary-truncate" {
         dialect_cfg.apply_conf_key_value("binary-truncate", "yes", "<cli>", 1)?;
-    } else if flag == "-fmemory-check" || flag.starts_with("-fmemory-check=") {
-        return Err(CoblangError::UnimplementedFeature {
-            feature: FeatureTag::FeatureDeclarativesExceptions,
-            construct: String::from("-fmemory-check guard instrumentation"),
-            location: String::from("<cli>:1:1"),
-        });
-    } else if flag == "-fdump"
-        || flag.starts_with("-fdump=")
-        || flag == "-fno-dump"
-        || flag.starts_with("-fno-dump=")
-        || flag.starts_with("-fmax-errors=")
+    } else if flag == "-fmemory-check"
+        || (flag.starts_with("-fmemory-check=") && flag != "-fmemory-check=none")
     {
-        // Accepted runtime dump / diagnostic limit switches.
+        dialect_cfg.feature_rules.insert(
+            String::from("memory-check"),
+            coblang_diag::FeatureDisposition::Ok,
+        );
+    } else if flag == "-fno-memory-check" || flag == "-fmemory-check=none" {
+        let _ = dialect_cfg.feature_rules.remove("memory-check");
+    } else if flag == "-fdump" || (flag.starts_with("-fdump=") && flag != "-fdump=none") {
+        dialect_cfg
+            .feature_rules
+            .insert(String::from("fdump"), coblang_diag::FeatureDisposition::Ok);
+    } else if flag == "-fno-dump" || flag == "-fdump=none" || flag.starts_with("-fno-dump=") {
+        let _ = dialect_cfg.feature_rules.remove("fdump");
+    } else if flag.starts_with("-fmax-errors=") {
+        // Accepted diagnostic limit switch.
     } else if let Some(tw_val) = flag.strip_prefix("-ftab-width=") {
         dialect_cfg.apply_conf_key_value("tab-width", tw_val.trim(), "<cli>", 1)?;
     } else if let Some(fmt_val) = flag
@@ -975,7 +993,19 @@ fn apply_generic_f_flag(dialect_cfg: &mut DialectConfig, rest: &str, cwd: &Path)
         raw_key
     };
     if is_known_driver_bool_f_switch(candidate_key) {
-        let _ = dialect_cfg.apply_conf_key_value(candidate_key, bool_val, "<cli>", 1);
+        if dialect_cfg
+            .apply_conf_key_value(candidate_key, bool_val, "<cli>", 1)
+            .is_err()
+        {
+            if bool_val == "yes" {
+                dialect_cfg.feature_rules.insert(
+                    String::from(candidate_key),
+                    coblang_diag::FeatureDisposition::Ok,
+                );
+            } else {
+                let _ = dialect_cfg.feature_rules.remove(candidate_key);
+            }
+        }
         return Ok(());
     }
     if !is_known_compiler_conf_key(candidate_key) {
@@ -1059,10 +1089,22 @@ fn is_known_driver_bool_f_switch(name: &str) -> bool {
             | "dynamic-call"
             | "gen-c-line-directives"
             | "gen-c-labels"
+            | "gen-c-decl-static-call"
             | "tsymbols"
             | "ttimestamp"
             | "theader"
+            | "theaders"
             | "tmessages"
+            | "tsource"
+            | "tcmd"
+            | "fast-compare"
+            | "section-exit-check"
+            | "implicit-goback-check"
+            | "mf-files"
+            | "sql"
+            | "remove-unreachable"
+            | "ibmcomp"
+            | "lto"
             | "diagnostics-plain-output"
             | "diagnostics-show-caret"
             | "diagnostics-show-line-numbers"
@@ -2858,11 +2900,23 @@ fn build_fs_resolver(
     env_vars: &[(String, String)],
     cwd: &Path,
 ) -> FilesystemCopybookResolver {
-    let include_dirs = parsed
+    let mut include_dirs: Vec<PathBuf> = parsed
         .include_dirs
         .iter()
         .map(|d| cwd.join(d.trim_end_matches(['/', '\\'])))
         .collect();
+    for builtin_rel in [
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/coblang-fileio/copy"
+        ),
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/coblang-rt-abi/include"
+        ),
+    ] {
+        include_dirs.push(PathBuf::from(builtin_rel));
+    }
     let mut cob_copy_dir = None;
     let mut library_dirs = BTreeMap::new();
     for (k, v) in env_vars {

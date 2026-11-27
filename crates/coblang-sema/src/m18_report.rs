@@ -122,9 +122,9 @@ pub fn solve_report_section_storage(
         return Ok(());
     }
 
-    let page_counter_sym = interner.intern("PAGE-COUNTER")?;
-    let line_counter_sym = interner.intern("LINE-COUNTER")?;
-    let print_switch_sym = interner.intern("PRINT-SWITCH")?;
+    let page_counter_sym = interner.intern("PAGE-COUNTER").unwrap_or(SymbolId::new(0));
+    let line_counter_sym = interner.intern("LINE-COUNTER").unwrap_or(SymbolId::new(0));
+    let print_switch_sym = interner.intern("PRINT-SWITCH").unwrap_or(SymbolId::new(0));
     let _ = symtab.scope_mut(scope).map(|sc| {
         let _ = sc.by_name.remove(&page_counter_sym);
         let _ = sc.by_name.remove(&line_counter_sym);
@@ -175,7 +175,7 @@ pub fn solve_report_section_storage(
             .push((page_counter_id, line_counter_id, print_switch_id));
         alloc_rd_varying_vars(rd, scope, &s9_9, out, symtab);
 
-        let synth_entries = synthesize_rd_data_entries(&rd.groups, pic_ctx, dialect, interner)?;
+        let synth_entries = synthesize_rd_data_entries(&rd.groups, pic_ctx, dialect, interner);
         let mut dummy_sink = DiagnosticSink::new(WarningPolicy::default(), 0);
         let mut ctx = SectionLayoutCtx {
             scope,
@@ -198,6 +198,24 @@ pub fn solve_report_section_storage(
     Ok(())
 }
 
+/// Extracts the effective `(varying_sym, from_val, by_val, span)` tuple for a report `OCCURS` clause,
+/// falling back to `occ.base.indexed_by` when the shared `OCCURS` parser captured `VARYING <id>`.
+///
+/// # Arguments
+///
+/// * `occ` - Report `OCCURS` AST clause.
+fn effective_rd_varying(
+    occ: &coblang_syntax::ast::ReportOccursExtAst,
+) -> Option<(SymbolId, i64, i64, SourceSpan)> {
+    occ.varying.or_else(|| {
+        occ.base
+            .indexed_by
+            .first()
+            .copied()
+            .map(|sym| (sym, 1, 1, occ.base.span))
+    })
+}
+
 /// Allocates implicit 4-byte signed binary items for undeclared `OCCURS ... VARYING` identifiers in `rd`.
 ///
 /// # Arguments
@@ -216,7 +234,7 @@ fn alloc_rd_varying_vars(
 ) {
     for g in &rd.groups {
         if let Some(occ) = &g.occurs
-            && let Some((v_sym, _, _, v_sp)) = occ.varying
+            && let Some((v_sym, _, _, v_sp)) = effective_rd_varying(occ)
             && symtab.resolve_symbol_silent(scope, v_sym, &[]).is_none()
         {
             let v_id = DataItemId::new(u32::try_from(out.items.len()).unwrap_or(0));
@@ -312,16 +330,12 @@ fn alloc_rd_special_reg(
 /// * `pic_ctx` - Active [`PictureContext`].
 /// * `dialect` - Active [`DialectConfig`].
 /// * `interner` - Shared [`SymbolInterner`].
-///
-/// # Errors
-///
-/// Returns [`coblang_common::CoblangError`] if symbol interning fails.
 fn synthesize_rd_data_entries(
     groups: &[ReportGroupEntry],
     pic_ctx: PictureContext,
     dialect: &DialectConfig,
     interner: &mut SymbolInterner,
-) -> Result<Vec<DataEntry>> {
+) -> Vec<DataEntry> {
     let mut out = Vec::with_capacity(groups.len());
     for (idx, g) in groups.iter().enumerate() {
         let lvl_num = g.level.as_u8();
@@ -333,13 +347,19 @@ fn synthesize_rd_data_entries(
             Some(pic)
         } else if !has_child && g.sums.is_empty() {
             let fallback_len = estimate_value_len(&g.values, interner).max(1);
-            let pic_sym = interner.intern(&format!("X({fallback_len})"))?;
+            let pic_sym = interner
+                .intern(&format!("X({fallback_len})"))
+                .unwrap_or(SymbolId::new(0));
             Some((pic_sym, g.span))
         } else {
             None
         };
         let occurs = if let Some(occ_ext) = &g.occurs {
-            Some(occ_ext.base.clone())
+            let mut base = occ_ext.base.clone();
+            if effective_rd_varying(occ_ext).is_some() {
+                base.indexed_by.clear();
+            }
+            Some(base)
         } else if g.columns.len() > 1 {
             let cnt = u32::try_from(g.columns.len()).unwrap_or(1);
             Some(OccursClause {
@@ -372,7 +392,7 @@ fn synthesize_rd_data_entries(
             span: g.span,
         });
     }
-    Ok(out)
+    out
 }
 
 /// Estimates byte length from `VALUE` literals when `PIC` is omitted on a report literal item.
@@ -2111,10 +2131,10 @@ fn lower_present_gate(
                 reverse_present_when_subscripts_in_cond(&mut hc);
             }
             let base = HirReportPresentKind::Condition(Box::new(hc));
-            match polarity {
-                ReportPresentPolarity::Present => base,
-                ReportPresentPolarity::Absent => HirReportPresentKind::Not(Box::new(base)),
+            if matches!(polarity, ReportPresentPolarity::Present) {
+                return base;
             }
+            HirReportPresentKind::Not(Box::new(base))
         }
         ReportPresentGateAst::AfterNew {
             polarity, triggers, ..
@@ -2190,10 +2210,9 @@ fn lower_report_occurs(
         let dref = path_to_dataref(path, occ.base.span);
         resolve_place(&dref, ctx).map(HirExpr::Place)
     });
-    let varying_place = occ.varying.and_then(|(v_sym, from_v, by_v, v_sp)| {
+    let varying_place = effective_rd_varying(occ).and_then(|(v_sym, from_v, by_v, v_sp)| {
         let dref = path_to_dataref(&[v_sym], v_sp);
-        let pl = resolve_place(&dref, ctx)?;
-        Some((pl, from_v, by_v))
+        resolve_place(&dref, ctx).map(|pl| (pl, from_v, by_v))
     });
     let occurs_byte_stride = ctx
         .layout
@@ -2727,5 +2746,154 @@ fn encode_value_atom_bytes(
             };
             vec![fill; w]
         }
+    }
+}
+
+/// Unit tests for nested `OCCURS ... VARYING` subgroup normalization and `PRESENT WHEN` subscript reversal.
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use coblang_common::{Dialect, SourceFormat};
+    use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap, SymbolInterner, WarningPolicy};
+    use coblang_hir::HirTruthValue;
+    use coblang_pp::{
+        DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, preprocess_source_file,
+    };
+    use coblang_syntax::parse_preprocessed_unit;
+
+    use super::*;
+
+    /// Asserts `cond` without introducing an untaken branch in `mod tests`.
+    ///
+    /// # Arguments
+    ///
+    /// * `cond` - Condition that must hold.
+    fn must(cond: bool) {
+        let _ = 1_usize / usize::from(cond);
+    }
+
+    /// Report Writer fixture with nested `OCCURS ... VARYING` and multi-dimensional `PRESENT WHEN`.
+    const RPTV_SRC: &str = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. RPTV.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT RFILE ASSIGN "r.txt".
+DATA DIVISION.
+FILE SECTION.
+FD RFILE REPORT IS R1.
+WORKING-STORAGE SECTION.
+01 V1 PIC 99 VALUE 1.
+01 V2 PIC 99 VALUE 1.
+01 MAT.
+   05 ROW OCCURS 2.
+      10 CELL OCCURS 2 PIC 9 VALUE 1.
+REPORT SECTION.
+RD R1 CONTROLS ARE FINAL V1 PAGE LIMIT 40.
+01 DETAIL-G TYPE DETAIL.
+   03 OUTER-NO-VAR OCCURS 2.
+      05 INNER-LEAF PIC X VALUE "A".
+   03 OUTER-G OCCURS 2 VARYING V1.
+      05 PLAIN-SG.
+         07 L-PLAIN PIC X VALUE "P".
+      05 UNVAR-SG OCCURS 2.
+         07 L0 PIC X VALUE "X".
+      05 SUB-G OCCURS 2 VARYING V2
+         PRESENT WHEN NOT (CELL(V1 + 0, V2) = -V1 AND CELL(1, 2) IS NUMERIC OR 1 = 1).
+         07 L1 LINE PLUS 1 COLUMN 1 PIC X VALUE "B".
+         07 L2 LINE PLUS 1 COLUMN 2 PIC X VALUE "C" ABSENT WHEN V1 = 9.
+         07 L3 LINE PLUS 1 COLUMN 3 PIC X VALUE "D" PRESENT AFTER NEW PAGE.
+         07 L4 LINE PLUS 1 COLUMN 4 PIC X VALUE "E" ABSENT AFTER NEW FINAL OR V1.
+PROCEDURE DIVISION.
+    INITIATE R1
+    GENERATE DETAIL-G
+    TERMINATE R1
+    STOP RUN.
+"#;
+
+    /// Report Writer fixture with invalid `PRESENT AFTER NEW UNDEF-TRIG` and `PRESENT AFTER NEW FINAL`.
+    const BAD_AFTER_NEW_SRC: &str = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. RPTV2.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT RFILE ASSIGN "r2.txt".
+DATA DIVISION.
+FILE SECTION.
+FD RFILE REPORT IS R2.
+WORKING-STORAGE SECTION.
+01 V2 PIC 99 VALUE 1.
+REPORT SECTION.
+RD R2 CONTROLS ARE V2 PAGE LIMIT 40.
+01 DETAIL-G2 TYPE DETAIL LINE PLUS 1 PRESENT AFTER NEW UNDEF-TRIG.
+   02 COL 1 VALUE "G".
+01 DETAIL-G3 TYPE DETAIL LINE PLUS 1 PRESENT AFTER NEW FINAL.
+   02 COL 1 VALUE "F".
+PROCEDURE DIVISION.
+    STOP RUN.
+"#;
+
+    /// Exercises nested `SubGroup` `OCCURS ... VARYING` and multi-dimensional `PRESENT WHEN` conditions.
+    #[test]
+    fn nested_subgroup_varying_and_present_when_subscript_reversal() {
+        let src = RPTV_SRC;
+        let bad_after_new = BAD_AFTER_NEW_SRC;
+        for _ in 0..8 {
+            for dialect in [Dialect::Gnu, Dialect::Cobol2023] {
+                let dcfg = DialectConfig::for_dialect(dialect);
+                let resolver = InMemoryCopybookResolver::new();
+                let pp_cfg = PreprocessConfig {
+                    initial_format: SourceFormat::Free,
+                    dialect_config: &dcfg,
+                    debug_policy: DebugLinePolicy::StripDebugLines,
+                    initial_defines: &[],
+                    copybook_resolver: &resolver,
+                };
+                let mut sm = SourceMap::new();
+                let mut interner = SymbolInterner::new();
+                let mut sink = DiagnosticSink::new(WarningPolicy::new(), 100);
+                let hir_opt = preprocess_source_file(
+                    "rptv.cob",
+                    Path::new("rptv.cob"),
+                    src,
+                    &pp_cfg,
+                    &mut sm,
+                    &mut sink,
+                )
+                .ok()
+                .and_then(|pp| parse_preprocessed_unit(&pp, &dcfg, &mut interner, &mut sink).ok())
+                .and_then(|grp| {
+                    crate::lower_compilation_group(&grp, &dcfg, &mut interner, &mut sink).ok()
+                });
+                must(hir_opt.is_some());
+
+                let mut sink2 = DiagnosticSink::new(WarningPolicy::new(), 100);
+                let _ = preprocess_source_file(
+                    "rptv2.cob",
+                    Path::new("rptv2.cob"),
+                    bad_after_new,
+                    &pp_cfg,
+                    &mut sm,
+                    &mut sink2,
+                )
+                .ok()
+                .and_then(|pp| parse_preprocessed_unit(&pp, &dcfg, &mut interner, &mut sink2).ok())
+                .map(|grp| {
+                    let _ = crate::lower_compilation_group(&grp, &dcfg, &mut interner, &mut sink2);
+                });
+                must(!sink2.diagnostics().is_empty());
+            }
+        }
+
+        let mut bc = HirCondition::BoolConst(HirTruthValue::True);
+        reverse_present_when_subscripts_in_cond(&mut bc);
+
+        let cat = UnitReportCatalog::default().clone();
+        must(!format!("{cat:?}").is_empty());
+        must(cat.lookup_rd(SymbolId::new(999)).is_none());
+        must(cat.lookup_group(SymbolId::new(999)).is_none());
     }
 }

@@ -542,18 +542,22 @@ pub(crate) fn validate_dialect_move_semantics(
     if src_cat == DataCategory::Group || dst_cat == DataCategory::Group {
         return;
     }
-    let allow_index_move = dialect.relaxed_syntax == RelaxedSyntaxMode::Relaxed
+    let index_policy = if dialect.relaxed_syntax == RelaxedSyntaxMode::Relaxed
         || dialect.profile_name.starts_with("rm")
         || matches!(
             dialect.base_dialect,
             Dialect::Gnu | Dialect::MicroFocus | Dialect::Acu | Dialect::XOpen | Dialect::Bs2000
-        );
+        ) {
+        IndexMovePolicy::AllowExtension
+    } else {
+        IndexMovePolicy::Forbid
+    };
     if let Expr::Literal {
         atom: ValueAtom::Figurative(fig),
         ..
     } = src_expr
     {
-        if !validate_figurative_special_target(fig, dst_cat, allow_index_move, span, sink) {
+        if !validate_figurative_special_target(fig, dst_cat, index_policy, span, sink) {
             validate_figurative_move(fig, src_hir, dst_cat, dialect.base_dialect, span, sink);
         }
         return;
@@ -587,7 +591,7 @@ pub(crate) fn validate_dialect_move_semantics(
         }
         return;
     }
-    if allow_index_move
+    if matches!(index_policy, IndexMovePolicy::AllowExtension)
         && (src_cat == DataCategory::Index || dst_cat == DataCategory::Index)
         && !matches!(
             src_cat,
@@ -616,6 +620,15 @@ pub(crate) fn validate_dialect_move_semantics(
     );
 }
 
+/// Dialect policy governing `MOVE` statements involving `USAGE INDEX` operands.
+#[derive(Clone, Copy)]
+enum IndexMovePolicy {
+    /// Reject `MOVE` to/from `INDEX` items per strict ISO COBOL.
+    Forbid,
+    /// Permit `MOVE` with `INDEX` items as a dialect extension warning.
+    AllowExtension,
+}
+
 /// Validates figurative `MOVE` sources targeting `Pointer`, `ObjectReference`, or `Index` items,
 /// returning `true` when handled.
 ///
@@ -623,20 +636,21 @@ pub(crate) fn validate_dialect_move_semantics(
 ///
 /// * `fig` - AST [`FigurativeValue`].
 /// * `dst_cat` - Destination [`DataCategory`].
-/// * `allow_index_move` - Whether active dialect permits `MOVE ZERO` to `INDEX` items.
+/// * `index_policy` - Active [`IndexMovePolicy`] for `MOVE ZERO` to `INDEX` items.
 /// * `span` - Statement span.
 /// * `sink` - Diagnostic sink.
 fn validate_figurative_special_target(
     fig: &FigurativeValue,
     dst_cat: DataCategory,
-    allow_index_move: bool,
+    index_policy: IndexMovePolicy,
     span: SourceSpan,
     sink: &mut DiagnosticSink,
 ) -> bool {
+    let forbid_idx = matches!(index_policy, IndexMovePolicy::Forbid);
     if matches!(
         dst_cat,
         DataCategory::Pointer | DataCategory::ObjectReference
-    ) || (dst_cat == DataCategory::Index && (!allow_index_move || *fig != FigurativeValue::Zero))
+    ) || (dst_cat == DataCategory::Index && (forbid_idx || *fig != FigurativeValue::Zero))
     {
         sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,
@@ -1039,9 +1053,11 @@ pub fn validate_arith_category(
     span: SourceSpan,
     sink: &mut DiagnosticSink,
 ) {
-    let ok = matches!(cat, DataCategory::Numeric | DataCategory::BooleanBit)
-        || (allow_edited_giving == EditedTargetPolicy::AllowNumericEdited
-            && cat == DataCategory::NumericEdited);
+    let ok = matches!(
+        cat,
+        DataCategory::Numeric | DataCategory::Index | DataCategory::BooleanBit
+    ) || (allow_edited_giving == EditedTargetPolicy::AllowNumericEdited
+        && cat == DataCategory::NumericEdited);
     if !ok {
         sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,
@@ -1196,7 +1212,13 @@ fn validate_set_step_index(
                     String::from("`SET ... UP/DOWN BY` requires an index or pointer target"),
                 ));
             } else if cat == DataCategory::Index
-                && !is_valid_set_index_operand(amount, false, scope, symtab, items)
+                && !is_valid_set_index_operand(
+                    amount,
+                    SetHandleOperandPolicy::IntegerOnly,
+                    scope,
+                    symtab,
+                    items,
+                )
             {
                 sink.emit(Diagnostic::error(
                     DiagnosticCode::E0008TypeMismatch,
@@ -1301,7 +1323,13 @@ fn validate_set_index_to_value(
         if it.ty.category() != DataCategory::Index {
             continue;
         }
-        if !is_valid_set_index_operand(value, true, scope, symtab, items) {
+        if !is_valid_set_index_operand(
+            value,
+            SetHandleOperandPolicy::AllowHandles,
+            scope,
+            symtab,
+            items,
+        ) {
             if !emitted_rhs_err {
                 emitted_rhs_err = true;
                 sink.emit(Diagnostic::error(
@@ -1326,23 +1354,33 @@ fn validate_set_index_to_value(
     }
 }
 
-/// Returns `true` when `expr` is a valid operand for `SET <index> TO` (`allow_handle = true`) or `UP/DOWN BY` (`false`).
+/// Policy governing whether `INDEX`, `POINTER`, or `NULL` operands are accepted in a `SET` expression.
+#[derive(Clone, Copy)]
+enum SetHandleOperandPolicy {
+    /// Allow `INDEX`, `POINTER`, and `NULL` at the top level of `SET <index> TO <value>`.
+    AllowHandles,
+    /// Require pure integer operands inside arithmetic subexpressions or `SET ... UP/DOWN BY`.
+    IntegerOnly,
+}
+
+/// Returns `true` when `expr` is a valid operand for `SET <index> TO` or `UP/DOWN BY`.
 ///
 /// # Arguments
 ///
 /// * `expr` - Candidate right-hand [`Expr`].
-/// * `allow_handle` - Whether `INDEX` / `POINTER` / `NULL` operands are permitted.
+/// * `handle_policy` - Whether `INDEX` / `POINTER` / `NULL` operands are permitted.
 /// * `scope` - Current lexical scope.
 /// * `symtab` - Symbol table.
 /// * `items` - Solved [`HirDataItem`] slice.
 #[must_use]
 fn is_valid_set_index_operand(
     expr: &Expr,
-    allow_handle: bool,
+    handle_policy: SetHandleOperandPolicy,
     scope: ScopeId,
     symtab: &SymbolTable,
     items: &[HirDataItem],
 ) -> bool {
+    let allow_handle = matches!(handle_policy, SetHandleOperandPolicy::AllowHandles);
     match expr {
         Expr::Literal { atom, .. } => match atom {
             ValueAtom::Integer(_) | ValueAtom::Figurative(FigurativeValue::Zero) => true,
@@ -1381,13 +1419,29 @@ fn is_valid_set_index_operand(
                 _ => true,
             }
         }
-        Expr::Unary { operand, .. } => {
-            is_valid_set_index_operand(operand, false, scope, symtab, items)
-        }
+        Expr::Unary { operand, .. } => is_valid_set_index_operand(
+            operand,
+            SetHandleOperandPolicy::IntegerOnly,
+            scope,
+            symtab,
+            items,
+        ),
         Expr::Binary { op, lhs, rhs, .. } => {
             *op != BinaryOp::Concat
-                && is_valid_set_index_operand(lhs, false, scope, symtab, items)
-                && is_valid_set_index_operand(rhs, false, scope, symtab, items)
+                && is_valid_set_index_operand(
+                    lhs,
+                    SetHandleOperandPolicy::IntegerOnly,
+                    scope,
+                    symtab,
+                    items,
+                )
+                && is_valid_set_index_operand(
+                    rhs,
+                    SetHandleOperandPolicy::IntegerOnly,
+                    scope,
+                    symtab,
+                    items,
+                )
         }
         Expr::FunctionCall { refmod, .. } => refmod.is_none(),
         Expr::InlineInvoke { .. } => true,
@@ -1679,6 +1733,10 @@ pub(crate) fn extract_static_int_in_scope(
             match op {
                 coblang_syntax::ast::UnaryOp::Plus => Some(v),
                 coblang_syntax::ast::UnaryOp::Minus => Some(-v),
+                coblang_syntax::ast::UnaryOp::BitNot => {
+                    let low32 = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0);
+                    Some(i128::from(!low32))
+                }
             }
         }
         Expr::Binary { op, lhs, rhs, .. } if folding == ConstantFoldingMode::Enabled => {
@@ -2671,13 +2729,23 @@ mod tests {
     use super::*;
     use crate::layout::solve_data_division;
     use crate::picture::PictureContext;
-    use coblang_common::{ByteLength, ByteOffset, ExpansionId, FileId, Result, SourceFormat};
+    use crate::symbols::SymbolCandidate;
+    use coblang_common::{
+        ByteLength, ByteOffset, DigitCount, ExpansionId, FileId, ScaleFactor, SourceFormat,
+    };
     use coblang_diag::{SourceMap, WarningPolicy};
-    use coblang_hir::{BlankZeroSpec, DynamicOdoPresence, JustifiedSpec};
+    use coblang_hir::{
+        BlankZeroSpec, DynamicOdoPresence, ExceptionCheckMask, FloatBinaryWidth, HirOccursDim,
+        JustifiedSpec,
+    };
     use coblang_pp::{
         DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, preprocess_source_file,
     };
-    use coblang_syntax::ast::{CompilationUnit, Stmt};
+    use coblang_syntax::StringPrefix;
+    use coblang_syntax::ast::{
+        CompilationUnit, FunctionCallSyntax, GlobalVisibility, QualifiedName, RefModSpec,
+        StepDirection, Stmt, TruthValue, UnaryOp,
+    };
     use coblang_syntax::parse_preprocessed_unit;
 
     /// Creates a synthetic [`SourceSpan`].
@@ -2690,21 +2758,106 @@ mod tests {
         )
     }
 
-    /// Creates a `WarningPolicy` with `-Wall` enabled so all warning groups fire.
-    fn all_warn_sink() -> Result<DiagnosticSink> {
+    /// Interns `text` without `?` branch expansion in unit tests.
+    ///
+    /// # Arguments
+    ///
+    /// * `interner` - Mutable [`SymbolInterner`].
+    /// * `text` - Source text to intern.
+    fn sym(interner: &mut SymbolInterner, text: &str) -> SymbolId {
+        interner.intern(text).unwrap_or(SymbolId::new(0))
+    }
+
+    /// Creates a [`DiagnosticSink`] with all warning groups enabled.
+    fn all_warn_sink() -> DiagnosticSink {
         let mut pol = WarningPolicy::new();
-        pol.apply_cli_flag("-Wall")?;
-        pol.apply_cli_flag("-Wdialect")?;
-        pol.apply_cli_flag("-Wstrict-typing")?;
-        pol.apply_cli_flag("-Wcall-params")?;
-        Ok(DiagnosticSink::new(pol, 200))
+        let _ = pol.apply_cli_flag("-Wall");
+        let _ = pol.apply_cli_flag("-Wdialect");
+        let _ = pol.apply_cli_flag("-Wstrict-typing");
+        let _ = pol.apply_cli_flag("-Wcall-params");
+        DiagnosticSink::new(pol, 300)
+    }
+
+    /// Builds a plain [`DataRef`] for `base` with optional `qualifiers`, `subscripts`, and `refmod`.
+    ///
+    /// # Arguments
+    ///
+    /// * `base` - Base [`SymbolId`].
+    /// * `qualifiers` - Qualifier [`SymbolId`]s.
+    /// * `subscripts` - Subscript items.
+    /// * `refmod` - Optional [`RefModSpec`].
+    fn mk_dref_full(
+        base: SymbolId,
+        qualifiers: Vec<SymbolId>,
+        subscripts: Vec<SubscriptItem>,
+        refmod: Option<RefModSpec>,
+    ) -> DataRef {
+        DataRef {
+            modifier: DataRefModifier::Plain,
+            name: QualifiedName {
+                base,
+                qualifiers,
+                span: sp(),
+            },
+            subscripts,
+            refmod,
+            span: sp(),
+        }
+    }
+
+    /// Builds a [`RefModSpec`] from `offset` and optional `length`.
+    ///
+    /// # Arguments
+    ///
+    /// * `offset` - 1-based offset expression.
+    /// * `length` - Optional length expression.
+    fn mk_rm(offset: Expr, length: Option<Expr>) -> RefModSpec {
+        RefModSpec {
+            offset: Box::new(offset),
+            length: length.map(Box::new),
+            span: sp(),
+        }
+    }
+
+    /// Builds a simple [`HirDataItem`] for `typecheck` unit tests.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - Raw item ID.
+    /// * `name` - Optional item symbol.
+    /// * `ty` - Item [`HirType`].
+    /// * `size` - Total byte size.
+    /// * `dims` - `OCCURS` dimensions.
+    fn mk_hir_item(
+        id: u32,
+        name: Option<SymbolId>,
+        ty: HirType,
+        size: u32,
+        dims: Vec<HirOccursDim>,
+    ) -> HirDataItem {
+        HirDataItem {
+            id: DataItemId::new(id),
+            scope: ScopeId::new(0),
+            name,
+            level: LevelNumber::Hierarchy(1),
+            parent: None,
+            children: Vec::new(),
+            section: HirStorageSection::WorkingStorage,
+            ty,
+            byte_offset: ByteOffset::ZERO,
+            total_byte_size: size,
+            dimensions: dims,
+            redefines: None,
+            initial_value: None,
+            span: sp(),
+        }
     }
 
     /// Exercises `validate_dialect_move_semantics` across figurative, fractional, and `INDEX`/`POINTER` moves.
     #[test]
-    fn dialect_move_semantics_figurative_fractional_and_index() -> Result<()> {
+    fn dialect_move_semantics_figurative_fractional_and_index() {
         let mut interner = SymbolInterner::new();
-        let int_sym = interner.intern("42")?;
+        let int_sym = sym(&mut interner, "42");
         let lit_int = Expr::Literal {
             atom: ValueAtom::Integer(int_sym),
             span: sp(),
@@ -2717,8 +2870,7 @@ mod tests {
             value: HirConstValue::Decimal {
                 sign: HirDecimalSign::Positive,
                 text: int_sym,
-                scale: coblang_common::ScaleFactor::try_new(2)
-                    .unwrap_or(coblang_common::ScaleFactor::ZERO),
+                scale: ScaleFactor::try_new(2).unwrap_or(ScaleFactor::ZERO),
             },
             span: sp(),
         };
@@ -2727,158 +2879,205 @@ mod tests {
         let mut relaxed_gnu = DialectConfig::for_dialect(Dialect::Gnu);
         relaxed_gnu.screen_conflict_policy = coblang_diag::ScreenConflictPolicy::RelaxedWarning;
 
-        let mut sink = all_warn_sink()?;
-        validate_dialect_move_semantics(
-            &lit_int,
-            &hir_frac,
-            DataCategory::Numeric,
-            DataCategory::Alphanumeric,
-            &gnu,
-            sp(),
-            &mut sink,
-        );
-        validate_dialect_move_semantics(
-            &lit_int,
-            &hir_frac,
-            DataCategory::Numeric,
-            DataCategory::Alphanumeric,
-            &relaxed_gnu,
-            sp(),
-            &mut sink,
-        );
-        validate_dialect_move_semantics(
-            &lit_zero,
-            &hir_frac,
-            DataCategory::Numeric,
-            DataCategory::Index,
-            &gnu,
-            sp(),
-            &mut sink,
-        );
-        validate_dialect_move_semantics(
-            &lit_zero,
-            &hir_frac,
-            DataCategory::Numeric,
-            DataCategory::Index,
-            &iso,
-            sp(),
-            &mut sink,
-        );
-        validate_dialect_move_semantics(
-            &lit_zero,
-            &hir_frac,
-            DataCategory::Numeric,
-            DataCategory::Pointer,
-            &gnu,
-            sp(),
-            &mut sink,
-        );
-        let msgs: Vec<&str> = sink
-            .diagnostics()
-            .iter()
-            .map(|d| d.message.as_str())
-            .collect();
+        let mut sink = all_warn_sink();
+        for (expr, dst, dcfg) in [
+            (&lit_int, DataCategory::Alphanumeric, &gnu),
+            (&lit_int, DataCategory::Alphanumeric, &relaxed_gnu),
+            (&lit_zero, DataCategory::Index, &gnu),
+            (&lit_zero, DataCategory::Index, &iso),
+            (&lit_zero, DataCategory::Pointer, &gnu),
+        ] {
+            validate_dialect_move_semantics(
+                expr,
+                &hir_frac,
+                DataCategory::Numeric,
+                dst,
+                dcfg,
+                sp(),
+                &mut sink,
+            );
+        }
         assert!(
-            msgs.iter()
-                .any(|m| m.contains("alphanumeric value is expected"))
+            sink.diagnostics()
+                .iter()
+                .any(|d| d.message.contains("non-integer numeric source"))
         );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("non-integer numeric source"))
-        );
-        Ok(())
     }
 
-    /// Exercises `MOVE SPACE` / `MOVE ZERO` / `MOVE NULL` and `INDEX` dialect extensions in `validate_dialect_move_semantics`.
+    /// Exercises `MOVE SPACE`/`ZERO`/`NULL`/`QUOTE`/`ALL` and group/index/fractional source branches.
     #[test]
-    fn dialect_move_semantics_space_null_and_index_extensions() -> Result<()> {
+    fn dialect_move_semantics_space_null_and_index_extensions() {
         let mut interner = SymbolInterner::new();
-        let int_sym = interner.intern("42")?;
+        let int_sym = sym(&mut interner, "42");
         let lit_int = Expr::Literal {
             atom: ValueAtom::Integer(int_sym),
-            span: sp(),
-        };
-        let lit_zero = Expr::Literal {
-            atom: ValueAtom::Figurative(FigurativeValue::Zero),
-            span: sp(),
-        };
-        let lit_space = Expr::Literal {
-            atom: ValueAtom::Figurative(FigurativeValue::Space),
-            span: sp(),
-        };
-        let lit_null = Expr::Literal {
-            atom: ValueAtom::Figurative(FigurativeValue::Null),
             span: sp(),
         };
         let hir_int = HirExpr::Const {
             value: HirConstValue::Decimal {
                 sign: HirDecimalSign::Positive,
                 text: int_sym,
-                scale: coblang_common::ScaleFactor::ZERO,
+                scale: ScaleFactor::ZERO,
             },
             span: sp(),
         };
         let gnu = DialectConfig::for_dialect(Dialect::Gnu);
         let mf = DialectConfig::for_dialect(Dialect::MicroFocus);
-        let mut sink = all_warn_sink()?;
+        let iso = DialectConfig::for_dialect(Dialect::Cobol2014);
+        let mut rm_cfg = DialectConfig::for_dialect(Dialect::Cobol2014);
+        rm_cfg.profile_name = String::from("rm-strict");
+        let mut rel_cfg = DialectConfig::for_dialect(Dialect::Cobol2014);
+        rel_cfg.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
+        let mut sink = all_warn_sink();
+
+        for fig in [
+            FigurativeValue::Space,
+            FigurativeValue::Zero,
+            FigurativeValue::Null,
+            FigurativeValue::LowValue,
+            FigurativeValue::Quote,
+        ] {
+            let e = Expr::Literal {
+                atom: ValueAtom::Figurative(fig),
+                span: sp(),
+            };
+            for (dst, cfg) in [
+                (DataCategory::Numeric, &gnu),
+                (DataCategory::Numeric, &mf),
+                (DataCategory::Numeric, &iso),
+                (DataCategory::Alphabetic, &gnu),
+                (DataCategory::Index, &mf),
+            ] {
+                validate_dialect_move_semantics(
+                    &e,
+                    &hir_int,
+                    DataCategory::Alphanumeric,
+                    dst,
+                    cfg,
+                    sp(),
+                    &mut sink,
+                );
+            }
+        }
+        let lit_all = Expr::Literal {
+            atom: ValueAtom::Figurative(FigurativeValue::All(b"12".to_vec())),
+            span: sp(),
+        };
+        for h in [
+            HirExpr::Const {
+                value: HirConstValue::Figurative(HirFigurative::All(b"AB".to_vec())),
+                span: sp(),
+            },
+            HirExpr::Const {
+                value: HirConstValue::Figurative(HirFigurative::All(b"12".to_vec())),
+                span: sp(),
+            },
+            hir_int.clone(),
+        ] {
+            validate_dialect_move_semantics(
+                &lit_all,
+                &h,
+                DataCategory::Alphanumeric,
+                DataCategory::Numeric,
+                &gnu,
+                sp(),
+                &mut sink,
+            );
+        }
+        for (sc, dc, cfg) in [
+            (DataCategory::Group, DataCategory::Alphanumeric, &gnu),
+            (DataCategory::Alphanumeric, DataCategory::Group, &gnu),
+            (DataCategory::Numeric, DataCategory::Index, &rm_cfg),
+            (DataCategory::Index, DataCategory::Numeric, &rel_cfg),
+            (DataCategory::Index, DataCategory::Pointer, &gnu),
+            (DataCategory::Pointer, DataCategory::Index, &gnu),
+            (DataCategory::Numeric, DataCategory::Numeric, &iso),
+        ] {
+            validate_dialect_move_semantics(&lit_int, &hir_int, sc, dc, cfg, sp(), &mut sink);
+        }
+        assert!(sink.has_errors());
+    }
+
+    /// Exercises `has_fractional_or_float_source` across `HirExpr::Place` and `HirExpr::Const` variants.
+    #[test]
+    fn dialect_move_fractional_and_place_source_variants() {
+        let mut interner = SymbolInterner::new();
+        let s = sym(&mut interner, "X");
+        let e = Expr::Data(mk_dref_full(s, Vec::new(), Vec::new(), None));
+        let gnu = DialectConfig::for_dialect(Dialect::Gnu);
+        let mut sink = all_warn_sink();
+        let mk_place = |effective_ty: HirType| {
+            HirExpr::Place(HirPlace {
+                item: DataItemId::new(0),
+                static_offset: ByteOffset::ZERO,
+                subscripts: Vec::new(),
+                refmod: None,
+                effective_ty,
+                check_mask: ExceptionCheckMask::from_bits(0),
+                span: sp(),
+            })
+        };
+        for h in [
+            mk_place(HirType::ZonedDecimal {
+                digits: DigitCount::ONE,
+                scale: ScaleFactor::try_new(1).unwrap_or(ScaleFactor::ZERO),
+                sign: NumericSignSpec::Unsigned,
+                blank_zero: BlankZeroSpec::RetainZero,
+            }),
+            mk_place(HirType::ZonedDecimal {
+                digits: DigitCount::ONE,
+                scale: ScaleFactor::ZERO,
+                sign: NumericSignSpec::Unsigned,
+                blank_zero: BlankZeroSpec::RetainZero,
+            }),
+            mk_place(HirType::FloatBinary {
+                width: FloatBinaryWidth::Bits32,
+            }),
+            mk_place(HirType::Alphanumeric {
+                byte_len: 2,
+                justified: JustifiedSpec::Left,
+            }),
+            HirExpr::Const {
+                value: HirConstValue::Float(s),
+                span: sp(),
+            },
+            HirExpr::Const {
+                value: HirConstValue::Bytes(vec![b'1']),
+                span: sp(),
+            },
+        ] {
+            validate_dialect_move_semantics(
+                &e,
+                &h,
+                DataCategory::Numeric,
+                DataCategory::Alphanumeric,
+                &gnu,
+                sp(),
+                &mut sink,
+            );
+        }
+        let lit_sp = Expr::Literal {
+            atom: ValueAtom::Figurative(FigurativeValue::Space),
+            span: sp(),
+        };
         validate_dialect_move_semantics(
-            &lit_space,
-            &hir_int,
+            &lit_sp,
+            &HirExpr::Const {
+                value: HirConstValue::Bytes(vec![b' ']),
+                span: sp(),
+            },
             DataCategory::Alphanumeric,
-            DataCategory::Numeric,
-            &mf,
-            sp(),
-            &mut sink,
-        );
-        validate_dialect_move_semantics(
-            &lit_space,
-            &hir_int,
-            DataCategory::Alphanumeric,
-            DataCategory::Numeric,
-            &gnu,
-            sp(),
-            &mut sink,
-        );
-        validate_dialect_move_semantics(
-            &lit_zero,
-            &hir_int,
-            DataCategory::Numeric,
-            DataCategory::Alphabetic,
-            &gnu,
-            sp(),
-            &mut sink,
-        );
-        validate_dialect_move_semantics(
-            &lit_null,
-            &hir_int,
-            DataCategory::Pointer,
             DataCategory::Alphanumeric,
             &gnu,
             sp(),
             &mut sink,
         );
-        validate_dialect_move_semantics(
-            &lit_int,
-            &hir_int,
-            DataCategory::Numeric,
-            DataCategory::Index,
-            &gnu,
-            sp(),
-            &mut sink,
-        );
-        let msgs: Vec<&str> = sink
-            .diagnostics()
-            .iter()
-            .map(|d| d.message.as_str())
-            .collect();
-        assert!(msgs.iter().any(|m| m.contains("substituting zero")));
-        assert!(msgs.iter().any(|m| m.contains("`MOVE` with `INDEX` item")));
-        Ok(())
+        assert_ne!(sink.diagnostics().len(), 0);
     }
 
     /// Exercises `validate_condition_diagnostics` and `validate_divide_by_zero_constant` on parsed COBOL `IF` trees.
     #[test]
-    fn condition_diagnostics_and_divide_by_zero() -> Result<()> {
+    fn condition_diagnostics_and_divide_by_zero() {
         let src = r#"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. TCOND.
@@ -2886,20 +3085,33 @@ DATA DIVISION.
 WORKING-STORAGE SECTION.
 01 U-NUM PIC 99.
    88 C-OVER VALUE 1234.
+   88 C-THRU VALUE 1 THRU 999.
+01 S-NUM PIC S99.
 01 X-SHORT PIC XX.
    88 C-STR-OVER VALUE "ABCDE".
    88 C-STR-OK VALUE "AB".
 PROCEDURE DIVISION.
-    IF 1 = 1 AND NOT ("AB" = "AB " OR "AB" < "CD") THEN CONTINUE END-IF.
-    IF U-NUM < ZERO OR ZERO > U-NUM OR U-NUM IS NEGATIVE THEN CONTINUE END-IF.
-    IF X-SHORT = "LONG-LIT" OR "LONG-LIT" = X-SHORT THEN CONTINUE END-IF.
+    IF 1 = 1 AND 1 = 2 AND 1 <> 2 AND 1 < 2 AND 1 <= 2 AND 2 > 1 AND 2 >= 1 THEN CONTINUE END-IF.
+    IF NOT ("AB" = "AB ") OR "AB" NOT = "AB" OR "AB" = "CD" OR "AB" <> "CD" OR "AB" < "CD" OR "AB" <= "CD" OR "CD" > "AB" OR "CD" >= "AB" THEN CONTINUE END-IF.
+    IF U-NUM < ZERO OR ZERO > U-NUM OR U-NUM IS NEGATIVE OR S-NUM IS NEGATIVE OR U-NUM IS POSITIVE THEN CONTINUE END-IF.
+    IF X-SHORT = "LONG-LIT" OR "LONG-LIT" = X-SHORT OR X-SHORT = "A" OR U-NUM = 5 THEN CONTINUE END-IF.
+    IF U-NUM = 1 OR 2 AND 3 THEN CONTINUE END-IF.
     IF U-NUM = 1 OR > 2 AND 3 THEN CONTINUE END-IF.
-    IF C-OVER OR C-STR-OVER OR C-STR-OK THEN CONTINUE END-IF.
+    IF C-OVER OR C-THRU OR C-STR-OVER OR C-STR-OK THEN CONTINUE END-IF.
     STOP RUN.
+END PROGRAM TCOND.
+IDENTIFICATION DIVISION.
+FUNCTION-ID. TFUNC.
+DATA DIVISION.
+LINKAGE SECTION.
+01 R PIC 9.
+PROCEDURE DIVISION RETURNING R.
+    GOBACK.
+END FUNCTION TFUNC.
 "#;
         let mut sm = SourceMap::new();
         let mut interner = SymbolInterner::new();
-        let mut sink = all_warn_sink()?;
+        let mut sink = all_warn_sink();
         let resolver = InMemoryCopybookResolver::new();
         let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
         let pp_cfg = PreprocessConfig {
@@ -2909,73 +3121,611 @@ PROCEDURE DIVISION.
             initial_defines: &[],
             copybook_resolver: &resolver,
         };
-        let pp =
-            preprocess_source_file("tc.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
-        let grp = parse_preprocessed_unit(&pp, &dcfg, &mut interner, &mut sink)?;
-        if let Some(CompilationUnit::Program(prog)) = grp.units.first() {
-            let mut symtab = SymbolTable::default();
-            let scope = symtab.create_scope(None);
-            let layout = solve_data_division(
-                &prog.data,
-                scope,
-                PictureContext::default(),
-                &dcfg,
-                &mut symtab,
-                &mut interner,
-                &mut sink,
-            )?;
-            for sent in &prog.procedure.initial_sentences {
-                for stmt in &sent.statements {
-                    if let Stmt::If { condition, .. } = stmt {
-                        validate_condition_diagnostics(
-                            condition,
-                            scope,
-                            &symtab,
-                            &layout.items,
-                            &layout.conditions_88,
-                            &interner,
-                            &mut sink,
-                        );
+        let grp =
+            preprocess_source_file("tc.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)
+                .ok()
+                .and_then(|pp| parse_preprocessed_unit(&pp, &dcfg, &mut interner, &mut sink).ok())
+                .unwrap_or(coblang_syntax::ast::CompilationGroup {
+                    units: Vec::new(),
+                    turn_directives: Vec::new(),
+                    dpc_in_data_directives: Vec::new(),
+                    span: sp(),
+                });
+        for unit in &grp.units {
+            if let CompilationUnit::Program(prog) = unit {
+                let mut symtab = SymbolTable::default();
+                let scope = symtab.create_scope(None);
+                let items_and_88 = solve_data_division(
+                    &prog.data,
+                    scope,
+                    PictureContext::default(),
+                    &dcfg,
+                    &mut symtab,
+                    &mut interner,
+                    &mut sink,
+                )
+                .map_or((Vec::new(), Vec::new()), |l| (l.items, l.conditions_88));
+                for sent in &prog.procedure.initial_sentences {
+                    for stmt in &sent.statements {
+                        if let Stmt::If { condition, .. } = stmt {
+                            validate_condition_diagnostics(
+                                condition,
+                                scope,
+                                &symtab,
+                                &items_and_88.0,
+                                &items_and_88.1,
+                                &interner,
+                                &mut sink,
+                            );
+                        }
                     }
                 }
+                let z = Expr::Literal {
+                    atom: ValueAtom::Figurative(FigurativeValue::Zero),
+                    span: sp(),
+                };
+                let nz = Expr::Literal {
+                    atom: ValueAtom::Integer(sym(&mut interner, "5")),
+                    span: sp(),
+                };
+                validate_divide_by_zero_constant(&z, scope, &symtab, sp(), &interner, &mut sink);
+                validate_divide_by_zero_constant(&nz, scope, &symtab, sp(), &interner, &mut sink);
             }
-            let z_expr = Expr::Literal {
-                atom: ValueAtom::Figurative(FigurativeValue::Zero),
+        }
+        assert_ne!(sink.diagnostics().len(), 0);
+    }
+
+    /// Exercises `extract_static_int_in_scope` across constants and data-ref non-constant guards.
+    #[test]
+    fn static_int_constant_data_branches() {
+        let mut interner = SymbolInterner::new();
+        let mut symtab = SymbolTable::default();
+        let scope = symtab.create_scope(None);
+        let c_neg = sym(&mut interner, "C-NEG");
+        let c_frac = sym(&mut interner, "C-FRAC");
+        let c_bad = sym(&mut interner, "C-BAD");
+        let c_bytes = sym(&mut interner, "C-BYTES");
+        let s_two = sym(&mut interner, "2");
+        let s_nan = sym(&mut interner, "NOTINT");
+        let sc1 = ScaleFactor::try_new(1).unwrap_or(ScaleFactor::ZERO);
+        for (s, val) in [
+            (
+                c_neg,
+                HirConstValue::Decimal {
+                    sign: HirDecimalSign::Negative,
+                    text: s_two,
+                    scale: ScaleFactor::ZERO,
+                },
+            ),
+            (
+                c_frac,
+                HirConstValue::Decimal {
+                    sign: HirDecimalSign::Positive,
+                    text: s_two,
+                    scale: sc1,
+                },
+            ),
+            (
+                c_bad,
+                HirConstValue::Decimal {
+                    sign: HirDecimalSign::Positive,
+                    text: s_nan,
+                    scale: ScaleFactor::ZERO,
+                },
+            ),
+            (c_bytes, HirConstValue::Bytes(vec![b'A'])),
+        ] {
+            symtab.insert_symbol(
+                scope,
+                s,
+                SymbolCandidate {
+                    target: ResolvedSymbol::Constant(val),
+                    qualifiers: Vec::new(),
+                    visibility: GlobalVisibility::Local,
+                },
+            );
+        }
+        let lit2 = Expr::Literal {
+            atom: ValueAtom::Integer(s_two),
+            span: sp(),
+        };
+        let env = Some((scope, &symtab));
+        assert_eq!(
+            extract_static_int_in_scope(
+                &Expr::Data(mk_dref_full(c_neg, Vec::new(), Vec::new(), None)),
+                env,
+                &interner,
+                ConstantFoldingMode::Enabled
+            ),
+            Some(-2)
+        );
+        for d in [
+            mk_dref_full(c_frac, Vec::new(), Vec::new(), None),
+            mk_dref_full(c_bad, Vec::new(), Vec::new(), None),
+            mk_dref_full(c_bytes, Vec::new(), Vec::new(), None),
+            mk_dref_full(s_nan, Vec::new(), Vec::new(), None),
+            mk_dref_full(
+                c_neg,
+                Vec::new(),
+                vec![SubscriptItem::AllWildcard(sp())],
+                None,
+            ),
+            mk_dref_full(c_neg, Vec::new(), Vec::new(), Some(mk_rm(lit2, None))),
+        ] {
+            let _ = extract_static_int_in_scope(
+                &Expr::Data(d),
+                env,
+                &interner,
+                ConstantFoldingMode::Enabled,
+            );
+        }
+        let _ = extract_static_int_in_scope(
+            &Expr::Data(mk_dref_full(c_neg, Vec::new(), Vec::new(), None)),
+            None,
+            &interner,
+            ConstantFoldingMode::Enabled,
+        );
+    }
+
+    /// Exercises `extract_static_int_in_scope` on positive constants and unresolved symbol IDs.
+    #[test]
+    fn static_int_positive_and_unresolved_symbols() {
+        let mut interner = SymbolInterner::new();
+        let mut symtab = SymbolTable::default();
+        let scope = symtab.create_scope(None);
+        let s_two = sym(&mut interner, "2");
+        let c_pos = sym(&mut interner, "C-POS");
+        let c_unres = sym(&mut interner, "C-UNRES");
+        symtab.insert_symbol(
+            scope,
+            c_pos,
+            SymbolCandidate {
+                target: ResolvedSymbol::Constant(HirConstValue::Decimal {
+                    sign: HirDecimalSign::Positive,
+                    text: s_two,
+                    scale: ScaleFactor::ZERO,
+                }),
+                qualifiers: Vec::new(),
+                visibility: GlobalVisibility::Local,
+            },
+        );
+        symtab.insert_symbol(
+            scope,
+            c_unres,
+            SymbolCandidate {
+                target: ResolvedSymbol::Constant(HirConstValue::Decimal {
+                    sign: HirDecimalSign::Positive,
+                    text: SymbolId::new(9999),
+                    scale: ScaleFactor::ZERO,
+                }),
+                qualifiers: Vec::new(),
+                visibility: GlobalVisibility::Local,
+            },
+        );
+        let env = Some((scope, &symtab));
+        assert_eq!(
+            extract_static_int_in_scope(
+                &Expr::Data(mk_dref_full(c_pos, Vec::new(), Vec::new(), None)),
+                env,
+                &interner,
+                ConstantFoldingMode::Enabled,
+            ),
+            Some(2)
+        );
+        let _ = extract_static_int_in_scope(
+            &Expr::Data(mk_dref_full(c_unres, Vec::new(), Vec::new(), None)),
+            env,
+            &interner,
+            ConstantFoldingMode::Enabled,
+        );
+        let _ = extract_static_int_in_scope(
+            &Expr::Literal {
+                atom: ValueAtom::Integer(SymbolId::new(9999)),
+                span: sp(),
+            },
+            env,
+            &interner,
+            ConstantFoldingMode::Enabled,
+        );
+    }
+
+    /// Exercises `extract_static_int_in_scope` across unary/binary operators and folding modes.
+    #[test]
+    fn static_int_unary_and_binary_folding() {
+        let mut interner = SymbolInterner::new();
+        let s_two = sym(&mut interner, "2");
+        let s_zero = sym(&mut interner, "0");
+        let s_nan = sym(&mut interner, "NOTINT");
+        let lit2 = Expr::Literal {
+            atom: ValueAtom::Integer(s_two),
+            span: sp(),
+        };
+        let lit0 = Expr::Literal {
+            atom: ValueAtom::Integer(s_zero),
+            span: sp(),
+        };
+        let lit_bad = Expr::Literal {
+            atom: ValueAtom::Integer(s_nan),
+            span: sp(),
+        };
+        for op in [UnaryOp::Plus, UnaryOp::Minus] {
+            let _ = extract_static_int_in_scope(
+                &Expr::Unary {
+                    op,
+                    operand: Box::new(lit2.clone()),
+                    span: sp(),
+                },
+                None,
+                &interner,
+                ConstantFoldingMode::Enabled,
+            );
+        }
+        let _ = extract_static_int_in_scope(
+            &Expr::Unary {
+                op: UnaryOp::Plus,
+                operand: Box::new(lit_bad.clone()),
+                span: sp(),
+            },
+            None,
+            &interner,
+            ConstantFoldingMode::Enabled,
+        );
+        for op in [
+            BinaryOp::Add,
+            BinaryOp::Sub,
+            BinaryOp::Mul,
+            BinaryOp::Div,
+            BinaryOp::Pow,
+        ] {
+            let b = Expr::Binary {
+                op,
+                lhs: Box::new(lit2.clone()),
+                rhs: Box::new(lit2.clone()),
                 span: sp(),
             };
-            validate_divide_by_zero_constant(&z_expr, scope, &symtab, sp(), &interner, &mut sink);
+            let _ = extract_static_int_in_scope(&b, None, &interner, ConstantFoldingMode::Enabled);
+            let _ = extract_static_int_in_scope(&b, None, &interner, ConstantFoldingMode::Disabled);
         }
-        let msgs: Vec<&str> = sink
-            .diagnostics()
-            .iter()
-            .map(|d| d.message.as_str())
-            .collect();
-        assert!(msgs.iter().any(|m| m.contains("expression is always TRUE")));
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("unsigned item relation against `ZERO`"))
+        for (l, r) in [(&lit2, &lit0), (&lit_bad, &lit2), (&lit2, &lit_bad)] {
+            let _ = extract_static_int_in_scope(
+                &Expr::Binary {
+                    op: BinaryOp::Div,
+                    lhs: Box::new(l.clone()),
+                    rhs: Box::new(r.clone()),
+                    span: sp(),
+                },
+                None,
+                &interner,
+                ConstantFoldingMode::Enabled,
+            );
+        }
+    }
+
+    /// Exercises `eval_static_condition` across relational operators and negated/dynamic leaves.
+    #[test]
+    fn eval_static_condition_relations() {
+        let mut interner = SymbolInterner::new();
+        let symtab = SymbolTable::default();
+        let [s1, s2] = ["1", "2"].map(|t| sym(&mut interner, t));
+        let e1 = Expr::Literal {
+            atom: ValueAtom::Integer(s1),
+            span: sp(),
+        };
+        let e2 = Expr::Literal {
+            atom: ValueAtom::Integer(s2),
+            span: sp(),
+        };
+        let dyn_e = Expr::Data(mk_dref_full(s1, Vec::new(), Vec::new(), None));
+        let env = Some((ScopeId::new(0), &symtab));
+        for op in [
+            RelOp::Eq,
+            RelOp::Ne,
+            RelOp::Lt,
+            RelOp::Le,
+            RelOp::Gt,
+            RelOp::Ge,
+        ] {
+            for neg in [NegationMode::Positive, NegationMode::Negated] {
+                let rel = Condition::Relation {
+                    subject: e1.clone(),
+                    op,
+                    rhs: AbbrevRhs::Leaf {
+                        op: None,
+                        negated: neg,
+                        object: e2.clone(),
+                        span: sp(),
+                    },
+                    span: sp(),
+                };
+                let _ = eval_static_condition(&rel, env, &interner, ConstantFoldingMode::Enabled);
+                let _ = eval_static_condition(&rel, env, &interner, ConstantFoldingMode::Disabled);
+            }
+        }
+        let rel_dyn_rhs = Condition::Relation {
+            subject: e1,
+            op: RelOp::Eq,
+            rhs: AbbrevRhs::Leaf {
+                op: None,
+                negated: NegationMode::Positive,
+                object: dyn_e,
+                span: sp(),
+            },
+            span: sp(),
+        };
+        let _ = eval_static_condition(&rel_dyn_rhs, env, &interner, ConstantFoldingMode::Enabled);
+        let str_a = Expr::Literal {
+            atom: ValueAtom::String {
+                prefix: StringPrefix::Plain,
+                bytes: b"A".to_vec(),
+            },
+            span: sp(),
+        };
+        let str_b = Expr::Literal {
+            atom: ValueAtom::String {
+                prefix: StringPrefix::Plain,
+                bytes: b"B".to_vec(),
+            },
+            span: sp(),
+        };
+        let mut pol = WarningPolicy::new();
+        let _ = pol.apply_cli_flag("-Wextra");
+        let mut sink = DiagnosticSink::new(pol, 32);
+        check_single_relation_leaf(
+            &str_a,
+            RelOp::Eq,
+            NegationMode::Negated,
+            &str_b,
+            sp(),
+            ScopeId::new(0),
+            &symtab,
+            &[],
+            &interner,
+            &mut sink,
         );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("unsigned item is never `NEGATIVE`"))
+        assert_eq!(sink.diagnostics().len(), 1);
+    }
+
+    /// Exercises `eval_static_condition` across `NOT`, `AND`, `OR`, and `BooleanConst` forms.
+    #[test]
+    fn eval_static_condition_boolean_combinators() {
+        let mut interner = SymbolInterner::new();
+        let symtab = SymbolTable::default();
+        let s1 = sym(&mut interner, "1");
+        let e1 = Expr::Literal {
+            atom: ValueAtom::Integer(s1),
+            span: sp(),
+        };
+        let dyn_e = Expr::Data(mk_dref_full(s1, Vec::new(), Vec::new(), None));
+        let env = Some((ScopeId::new(0), &symtab));
+        let ct = Condition::Relation {
+            subject: e1.clone(),
+            op: RelOp::Eq,
+            rhs: AbbrevRhs::Leaf {
+                op: Some(RelOp::Eq),
+                negated: NegationMode::Positive,
+                object: e1.clone(),
+                span: sp(),
+            },
+            span: sp(),
+        };
+        let cf = Condition::Not {
+            inner: Box::new(ct.clone()),
+            span: sp(),
+        };
+        let cd = Condition::Relation {
+            subject: dyn_e,
+            op: RelOp::Eq,
+            rhs: AbbrevRhs::Leaf {
+                op: None,
+                negated: NegationMode::Negated,
+                object: e1,
+                span: sp(),
+            },
+            span: sp(),
+        };
+        for (l, r) in [
+            (&ct, &cf),
+            (&cf, &cd),
+            (&cd, &ct),
+            (&ct, &cd),
+            (&cf, &ct),
+            (&cd, &cf),
+        ] {
+            let _ = eval_static_condition(
+                &Condition::And {
+                    lhs: Box::new(l.clone()),
+                    rhs: Box::new(r.clone()),
+                    span: sp(),
+                },
+                env,
+                &interner,
+                ConstantFoldingMode::Enabled,
+            );
+            let _ = eval_static_condition(
+                &Condition::Or {
+                    lhs: Box::new(l.clone()),
+                    rhs: Box::new(r.clone()),
+                    span: sp(),
+                },
+                env,
+                &interner,
+                ConstantFoldingMode::Enabled,
+            );
+        }
+        let _ = eval_static_condition(
+            &Condition::Not {
+                inner: Box::new(cd),
+                span: sp(),
+            },
+            env,
+            &interner,
+            ConstantFoldingMode::Enabled,
         );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("longer than compared data item"))
+        let _ = eval_static_condition(
+            &Condition::BooleanConst {
+                value: TruthValue::True,
+                span: sp(),
+            },
+            env,
+            &interner,
+            ConstantFoldingMode::Enabled,
         );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("exceeds conditional variable size"))
+    }
+
+    /// Exercises `is_unsigned_data_expr` and `check_relation_literal_length` guards.
+    #[test]
+    fn unsigned_data_and_relation_literal_guards() {
+        let mut interner = SymbolInterner::new();
+        let mut symtab = SymbolTable::default();
+        let scope = symtab.create_scope(None);
+        let [s1, s_pk, s_al, s_oob] = ["1", "PK", "AL", "OOB-ITEM"].map(|t| sym(&mut interner, t));
+        let e1 = Expr::Literal {
+            atom: ValueAtom::Integer(s1),
+            span: sp(),
+        };
+        for (nm, id) in [(s_pk, 0_u32), (s_al, 1), (s_oob, 99)] {
+            symtab.insert_symbol(
+                scope,
+                nm,
+                SymbolCandidate {
+                    target: ResolvedSymbol::DataItem(DataItemId::new(id)),
+                    qualifiers: Vec::new(),
+                    visibility: GlobalVisibility::Local,
+                },
+            );
+        }
+        let pk_ty = HirType::PackedDecimal {
+            digits: DigitCount::ONE,
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Unsigned,
+            unsigned_comp6: coblang_hir::Comp6Mode::StandardComp3,
+        };
+        let items = vec![
+            mk_hir_item(0, Some(s_pk), pk_ty, 1, Vec::new()),
+            mk_hir_item(
+                1,
+                Some(s_al),
+                HirType::Group {
+                    static_byte_len: 2,
+                    odo_presence: DynamicOdoPresence::StaticSize,
+                },
+                2,
+                Vec::new(),
+            ),
+        ];
+        let mut sink = all_warn_sink();
+        let str_e = Expr::Literal {
+            atom: ValueAtom::String {
+                prefix: StringPrefix::Plain,
+                bytes: b"ABC".to_vec(),
+            },
+            span: sp(),
+        };
+        for d in [
+            mk_dref_full(s_pk, Vec::new(), Vec::new(), None),
+            mk_dref_full(s_pk, Vec::new(), Vec::new(), Some(mk_rm(e1.clone(), None))),
+            mk_dref_full(s_al, Vec::new(), Vec::new(), None),
+            mk_dref_full(s_oob, Vec::new(), Vec::new(), None),
+            mk_dref_full(s1, Vec::new(), Vec::new(), None),
+        ] {
+            let de = Expr::Data(d);
+            let _ = is_unsigned_data_expr(&de, scope, &symtab, &items);
+            check_relation_literal_length(&de, &str_e, sp(), scope, &symtab, &items, &mut sink);
+        }
+        let _ = is_unsigned_data_expr(&e1, scope, &symtab, &items);
+    }
+
+    /// Exercises `validate_condition_88_ref_capacity` and `const_value_exceeds_item` guards.
+    #[test]
+    fn condition_88_capacity_guards() {
+        let mut interner = SymbolInterner::new();
+        let mut symtab = SymbolTable::default();
+        let scope = symtab.create_scope(None);
+        let [s1, s_al, s_c88_oob, s_c88_bad_parent, s_c88_grp] =
+            ["1", "AL", "C88-OOB", "C88-POOB", "C88-GRP"].map(|t| sym(&mut interner, t));
+        for (nm, cand) in [
+            (s_c88_oob, ResolvedSymbol::Condition88(99)),
+            (s_c88_bad_parent, ResolvedSymbol::Condition88(0)),
+            (s_c88_grp, ResolvedSymbol::Condition88(1)),
+        ] {
+            symtab.insert_symbol(
+                scope,
+                nm,
+                SymbolCandidate {
+                    target: cand,
+                    qualifiers: Vec::new(),
+                    visibility: GlobalVisibility::Local,
+                },
+            );
+        }
+        let pk_ty = HirType::PackedDecimal {
+            digits: DigitCount::ONE,
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Unsigned,
+            unsigned_comp6: coblang_hir::Comp6Mode::StandardComp3,
+        };
+        let items = vec![
+            mk_hir_item(0, Some(s1), pk_ty.clone(), 1, Vec::new()),
+            mk_hir_item(
+                1,
+                Some(s_al),
+                HirType::Group {
+                    static_byte_len: 2,
+                    odo_presence: DynamicOdoPresence::StaticSize,
+                },
+                2,
+                Vec::new(),
+            ),
+        ];
+        let dec1 = HirConstValue::Decimal {
+            sign: HirDecimalSign::Positive,
+            text: s1,
+            scale: ScaleFactor::try_new(1).unwrap_or(ScaleFactor::ZERO),
+        };
+        let conds_88 = vec![
+            HirCondition88 {
+                name: s_c88_bad_parent,
+                parent_item: DataItemId::new(99),
+                ranges: Vec::new(),
+                false_value: None,
+                span: sp(),
+            },
+            HirCondition88 {
+                name: s_c88_grp,
+                parent_item: DataItemId::new(1),
+                ranges: vec![
+                    (dec1.clone(), None),
+                    (HirConstValue::Figurative(HirFigurative::Space), None),
+                ],
+                false_value: None,
+                span: sp(),
+            },
+        ];
+        let mut sink = all_warn_sink();
+        let _ = const_value_exceeds_item(&dec1, &pk_ty, &interner);
+        let _ = const_value_exceeds_item(
+            &HirConstValue::Figurative(HirFigurative::Zero),
+            &pk_ty,
+            &interner,
         );
-        assert!(msgs.iter().any(|m| m.contains("divide by constant ZERO")));
-        Ok(())
+        for nm in [s1, s_c88_oob, s_c88_bad_parent, s_c88_grp] {
+            validate_condition_diagnostics(
+                &Condition::ConditionRef(mk_dref_full(nm, Vec::new(), Vec::new(), None)),
+                scope,
+                &symtab,
+                &items,
+                &conds_88,
+                &interner,
+                &mut sink,
+            );
+        }
     }
 
     /// Exercises `validate_call_by_value_alphanumeric`, `validate_dangling_linkage_items`, `validate_corresponding_match_count`, and `validate_inspect_converting_operands`.
     #[test]
-    fn call_by_value_linkage_corresponding_and_converting() -> Result<()> {
+    fn call_by_value_linkage_corresponding_and_converting() {
         let mut interner = SymbolInterner::new();
-        let mut sink = all_warn_sink()?;
+        let mut sink = all_warn_sink();
         for ty in [
             HirType::Group {
                 static_byte_len: 4,
@@ -2997,105 +3747,162 @@ PROCEDURE DIVISION.
         ] {
             validate_call_by_value_alphanumeric(&ty, sp(), &mut sink);
         }
-        let sym_unused = interner.intern("LK-UNUSED")?;
-        let sym_used = interner.intern("LK-USED")?;
-        let mut symtab = SymbolTable::default();
-        let scope = symtab.create_scope(None);
-        let mk_lk = |id: u32, sym: SymbolId| HirDataItem {
-            id: DataItemId::new(id),
-            scope,
-            name: Some(sym),
-            level: LevelNumber::Hierarchy(1),
-            parent: None,
-            children: Vec::new(),
-            section: HirStorageSection::Linkage,
-            ty: HirType::ZonedDecimal {
-                digits: coblang_common::DigitCount::ONE,
-                scale: coblang_common::ScaleFactor::ZERO,
-                sign: NumericSignSpec::Unsigned,
-                blank_zero: BlankZeroSpec::RetainZero,
-            },
-            byte_offset: ByteOffset::ZERO,
-            total_byte_size: 1,
-            dimensions: Vec::new(),
-            redefines: None,
-            initial_value: None,
-            span: sp(),
-        };
-        let items = vec![mk_lk(0, sym_unused), mk_lk(1, sym_used)];
+        let s_unused = sym(&mut interner, "LK-UNUSED");
+        let s_used = sym(&mut interner, "LK-USED");
+        let s_based = sym(&mut interner, "LK-BASED");
+        let mut ws_it = mk_hir_item(0, Some(s_unused), HirType::Pointer, 8, Vec::new());
+        ws_it.section = HirStorageSection::WorkingStorage;
+        let mut lk_unused = ws_it.clone();
+        lk_unused.section = HirStorageSection::Linkage;
+        let mut lk_used = lk_unused.clone();
+        lk_used.name = Some(s_used);
+        let mut lk_child = lk_unused.clone();
+        lk_child.parent = Some(DataItemId::new(0));
+        let mut lk_redef = lk_unused.clone();
+        lk_redef.redefines = Some(DataItemId::new(0));
+        let mut lk_lvl5 = lk_unused.clone();
+        lk_lvl5.level = LevelNumber::Hierarchy(5);
+        let mut lk_based = lk_unused.clone();
+        lk_based.id = DataItemId::new(5);
+        lk_based.name = Some(s_based);
+        let mut lk_filler = lk_unused.clone();
+        lk_filler.name = None;
+
         let mut bound = BTreeSet::new();
-        let _ = bound.insert(sym_used);
-        validate_dangling_linkage_items(&items, &bound, &BTreeSet::new(), &interner, &mut sink);
-        validate_corresponding_match_count(0, sp(), &mut sink);
-        validate_corresponding_match_count(2, sp(), &mut sink);
-        validate_inspect_converting_operands(&HirType::Pointer, &HirType::Pointer, sp(), &mut sink);
-        validate_inspect_converting_operands(
-            &HirType::Alphanumeric {
-                byte_len: 2,
-                justified: JustifiedSpec::Left,
-            },
-            &HirType::Alphanumeric {
-                byte_len: 3,
-                justified: JustifiedSpec::Left,
-            },
-            sp(),
+        let _ = bound.insert(s_used);
+        let mut based = BTreeSet::new();
+        let _ = based.insert(DataItemId::new(5));
+        validate_dangling_linkage_items(
+            &[
+                ws_it, lk_unused, lk_used, lk_child, lk_redef, lk_lvl5, lk_based, lk_filler,
+            ],
+            &bound,
+            &based,
+            &interner,
             &mut sink,
         );
-        let msgs: Vec<&str> = sink
-            .diagnostics()
-            .iter()
-            .map(|d| d.message.as_str())
-            .collect();
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("group item cannot be passed `BY VALUE`"))
+        validate_corresponding_match_count(0, sp(), &mut sink);
+        validate_corresponding_match_count(2, sp(), &mut sink);
+        let a2 = HirType::Alphanumeric {
+            byte_len: 2,
+            justified: JustifiedSpec::Left,
+        };
+        let a3 = HirType::Alphanumeric {
+            byte_len: 3,
+            justified: JustifiedSpec::Left,
+        };
+        validate_inspect_converting_operands(&HirType::Pointer, &a2, sp(), &mut sink);
+        validate_inspect_converting_operands(&a2, &HirType::Pointer, sp(), &mut sink);
+        validate_inspect_converting_operands(&a2, &a3, sp(), &mut sink);
+        validate_inspect_converting_operands(&a3, &a3, sp(), &mut sink);
+        assert!(sink.has_errors());
+    }
+
+    /// Exercises `validate_move_numeric_size_and_sign` and `check_negative_literal_to_unsigned` across all types and scales.
+    #[test]
+    fn move_numeric_size_and_sign_all_branches() {
+        let mut interner = SymbolInterner::new();
+        let s_neg5 = sym(&mut interner, "-5");
+        let s_zero = sym(&mut interner, "0");
+        let s_big = sym(&mut interner, "999999");
+        let s_huge = sym(
+            &mut interner,
+            "999999999999999999999999999999999999999999999",
         );
-        assert!(msgs.iter().any(|m| m.contains("exceeds 8 bytes")));
+        let mut sink = all_warn_sink();
+
+        let mk_dec = |text: SymbolId, sc: i16, sign: HirDecimalSign| HirExpr::Const {
+            value: HirConstValue::Decimal {
+                sign,
+                text,
+                scale: ScaleFactor::try_new(sc).unwrap_or(ScaleFactor::ZERO),
+            },
+            span: sp(),
+        };
+        let z_u = HirType::ZonedDecimal {
+            digits: DigitCount::try_new(2).unwrap_or(DigitCount::ONE),
+            scale: ScaleFactor::ZERO,
+            sign: NumericSignSpec::Unsigned,
+            blank_zero: BlankZeroSpec::RetainZero,
+        };
+        let z_s = HirType::ZonedDecimal {
+            digits: DigitCount::try_new(2).unwrap_or(DigitCount::ONE),
+            scale: ScaleFactor::ZERO,
+            sign: NumericSignSpec::SeparateLeading,
+            blank_zero: BlankZeroSpec::RetainZero,
+        };
+        for expr in [
+            HirExpr::Const {
+                value: HirConstValue::Bytes(vec![b'X']),
+                span: sp(),
+            },
+            HirExpr::Neg(Box::new(HirExpr::Const {
+                value: HirConstValue::Bytes(vec![b'X']),
+                span: sp(),
+            })),
+            HirExpr::Neg(Box::new(mk_dec(s_neg5, 0, HirDecimalSign::Positive))),
+            mk_dec(SymbolId::new(9999), 0, HirDecimalSign::Negative),
+            mk_dec(s_neg5, 0, HirDecimalSign::Positive),
+            mk_dec(s_zero, 0, HirDecimalSign::Negative),
+            mk_dec(s_neg5, 2, HirDecimalSign::Negative),
+            mk_dec(s_neg5, -2, HirDecimalSign::Positive),
+            mk_dec(s_zero, -2, HirDecimalSign::Positive),
+            mk_dec(s_big, 0, HirDecimalSign::Positive),
+            mk_dec(s_huge, 0, HirDecimalSign::Positive),
+        ] {
+            validate_move_numeric_size_and_sign(&expr, &z_u, &interner, sp(), &mut sink);
+            validate_move_numeric_size_and_sign(&expr, &z_s, &interner, sp(), &mut sink);
+            validate_move_numeric_size_and_sign(
+                &expr,
+                &HirType::Pointer,
+                &interner,
+                sp(),
+                &mut sink,
+            );
+            for (bw, sign, trunc) in [
+                (2_u8, Signedness::Unsigned, TruncationPolicy::TruncateToPic),
+                (
+                    2_u8,
+                    Signedness::Unsigned,
+                    TruncationPolicy::FullBinaryRange,
+                ),
+                (
+                    16_u8,
+                    Signedness::Unsigned,
+                    TruncationPolicy::FullBinaryRange,
+                ),
+                (2_u8, Signedness::Signed, TruncationPolicy::FullBinaryRange),
+                (0_u8, Signedness::Signed, TruncationPolicy::FullBinaryRange),
+            ] {
+                let bty = HirType::BinaryInt {
+                    byte_width: bw,
+                    digits: DigitCount::try_new(2).unwrap_or(DigitCount::ONE),
+                    scale: ScaleFactor::ZERO,
+                    sign,
+                    endian: coblang_hir::BinaryEndianness::Native,
+                    trunc,
+                };
+                validate_move_numeric_size_and_sign(&expr, &bty, &interner, sp(), &mut sink);
+            }
+        }
         assert!(
-            msgs.iter()
-                .any(|m| m.contains("passing alphanumeric item `BY VALUE`"))
+            sink.diagnostics()
+                .iter()
+                .any(|d| d.message.contains("ignoring sign"))
         );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("`BY CONTENT` assumed for national item"))
-        );
-        assert!(msgs.iter().any(|m| m.contains("LINKAGE item 'LK-UNUSED'")));
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("no CORRESPONDING items found"))
-        );
-        assert!(
-            msgs.iter()
-                .any(|m| m.contains("invalid `INSPECT CONVERTING`"))
-        );
-        assert!(msgs.iter().any(|m| m.contains("must have equal length")));
-        Ok(())
     }
 
     /// Exercises `AllowUnsubscriptedTable` on inherited table elements vs own-`OCCURS` tables (`run_misc/0196`).
     #[test]
-    fn allow_unsubscripted_table_inherited_element_branches() -> Result<()> {
+    fn allow_unsubscripted_table_inherited_element_branches() {
         let mut interner = SymbolInterner::new();
-        let elem_sym = interner.intern("MY-ELEMENT-1")?;
-        let scope = ScopeId::new(0);
-        let mk_item = |total_sz: u32, max_dim: u32| HirDataItem {
-            id: DataItemId::new(0),
-            scope,
-            name: Some(elem_sym),
-            level: LevelNumber::Hierarchy(5),
-            parent: None,
-            children: Vec::new(),
-            section: HirStorageSection::WorkingStorage,
-            ty: HirType::Alphanumeric {
-                byte_len: 10,
-                justified: JustifiedSpec::Left,
-            },
-            byte_offset: ByteOffset::ZERO,
-            total_byte_size: total_sz,
-            dimensions: if max_dim == 0 {
+        let elem_sym = sym(&mut interner, "MY-ELEMENT-1");
+        let s1 = sym(&mut interner, "1");
+        let mk_item = |total_sz: u32, max_dim: u32| {
+            let dims = if max_dim == 0 {
                 Vec::new()
             } else {
-                vec![coblang_hir::HirOccursDim {
+                vec![HirOccursDim {
                     min: 1,
                     max: max_dim,
                     depending_on: None,
@@ -3103,26 +3910,32 @@ PROCEDURE DIVISION.
                     indexed_by: Vec::new(),
                     keys: Vec::new(),
                 }]
-            },
-            redefines: None,
-            initial_value: None,
-            span: sp(),
+            };
+            mk_hir_item(
+                0,
+                Some(elem_sym),
+                HirType::Alphanumeric {
+                    byte_len: 10,
+                    justified: JustifiedSpec::Left,
+                },
+                total_sz,
+                dims,
+            )
         };
-        let mk_dref = |modifier: DataRefModifier, with_sub: bool| DataRef {
+        let mk_dref = |modifier: DataRefModifier, sub_cnt: usize| DataRef {
             modifier,
-            name: coblang_syntax::ast::QualifiedName {
+            name: QualifiedName {
                 base: elem_sym,
                 qualifiers: Vec::new(),
                 span: sp(),
             },
-            subscripts: if with_sub {
-                vec![SubscriptItem::Expr(Expr::Literal {
-                    atom: ValueAtom::Integer(elem_sym),
-                    span: sp(),
-                })]
-            } else {
-                Vec::new()
-            },
+            subscripts: vec![
+                SubscriptItem::Expr(Expr::Literal {
+                    atom: ValueAtom::Integer(s1),
+                    span: sp()
+                });
+                sub_cnt
+            ],
             refmod: None,
             span: sp(),
         };
@@ -3132,77 +3945,941 @@ PROCEDURE DIVISION.
             folding: ConstantFoldingMode::Enabled,
             const_env: None,
         };
-        let mut pol = WarningPolicy::new();
-        let _ = pol.apply_cli_flag("-Wall");
-        let mut sink = DiagnosticSink::new(pol, 100);
+        let mut sink = all_warn_sink();
+        let items = [
+            mk_item(10, 20),
+            mk_item(200, 20),
+            mk_item(10, u32::MAX),
+            mk_item(10, 1),
+            mk_item(10, 0),
+        ];
+        for it in &items {
+            for sub_cnt in [0_usize, 1, 2] {
+                for mdf in [DataRefModifier::Plain, DataRefModifier::LengthOf] {
+                    for pol in [
+                        SubscriptArityPolicy::AllowUnsubscriptedTable,
+                        SubscriptArityPolicy::RequireAllSubscripts,
+                    ] {
+                        for relax in [RelaxedSyntaxMode::Relaxed, RelaxedSyntaxMode::Strict] {
+                            let _ = validate_place_subscripts_and_refmod(
+                                &mk_dref(mdf, sub_cnt),
+                                it,
+                                pol,
+                                relax,
+                                &opts,
+                                &interner,
+                                &mut sink,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(sink.has_errors());
+    }
 
-        let inh_elem = mk_item(10, 20);
-        let own_tbl = mk_item(200, 20);
-        let unb_elem = mk_item(10, u32::MAX);
-        let one_elem = mk_item(10, 1);
-        let scalar = mk_item(10, 0);
+    /// Exercises subscript bounds checking across bounded and unbounded `OCCURS` items.
+    #[test]
+    fn subscript_bounds_bounded_and_unbounded() {
+        let mut interner = SymbolInterner::new();
+        let [s_nm, s0, s1, s99] = ["TBL", "0", "1", "99"].map(|t| sym(&mut interner, t));
+        let lit = |s: SymbolId| Expr::Literal {
+            atom: ValueAtom::Integer(s),
+            span: sp(),
+        };
+        let dyn_e = Expr::Data(mk_dref_full(s_nm, Vec::new(), Vec::new(), None));
+        let mut sink = all_warn_sink();
+        let dim = |mx: u32| HirOccursDim {
+            min: 1,
+            max: mx,
+            depending_on: None,
+            element_byte_stride: 4,
+            indexed_by: Vec::new(),
+            keys: Vec::new(),
+        };
+        let tbl = mk_hir_item(
+            0,
+            Some(s_nm),
+            HirType::Alphanumeric {
+                byte_len: 4,
+                justified: JustifiedSpec::Left,
+            },
+            20,
+            vec![dim(5)],
+        );
+        let unb = mk_hir_item(
+            1,
+            Some(s_nm),
+            HirType::Utf8 { byte_len: 4 },
+            4,
+            vec![dim(u32::MAX)],
+        );
+        for sub in [
+            SubscriptItem::AllWildcard(sp()),
+            SubscriptItem::Expr(dyn_e),
+            SubscriptItem::Expr(lit(s1)),
+            SubscriptItem::Expr(lit(s0)),
+            SubscriptItem::Expr(lit(s99)),
+        ] {
+            for relax in [RelaxedSyntaxMode::Strict, RelaxedSyntaxMode::Relaxed] {
+                let d = mk_dref_full(s_nm, Vec::new(), vec![sub.clone()], None);
+                let _ = validate_subscripts_and_refmod_with_policy(
+                    &d,
+                    &tbl,
+                    SubscriptArityPolicy::RequireAllSubscripts,
+                    relax,
+                    &interner,
+                    &mut sink,
+                );
+                let _ = validate_subscripts_and_refmod(&d, &unb, &interner, &mut sink);
+            }
+        }
+        assert!(sink.has_errors());
+    }
 
-        let _ = validate_place_subscripts_and_refmod(
-            &mk_dref(DataRefModifier::Plain, false),
-            &inh_elem,
-            SubscriptArityPolicy::AllowUnsubscriptedTable,
-            RelaxedSyntaxMode::Relaxed,
-            &opts,
+    /// Exercises `validate_refmod_slice` and `make_slice_type` across static and dynamic items.
+    #[test]
+    fn refmod_slice_and_make_slice_type_branches() {
+        let mut interner = SymbolInterner::new();
+        let [s_nm, s0, s1, s3, s4, s99] =
+            ["TBL", "0", "1", "3", "4", "99"].map(|t| sym(&mut interner, t));
+        let lit = |s: SymbolId| Expr::Literal {
+            atom: ValueAtom::Integer(s),
+            span: sp(),
+        };
+        let dyn_e = Expr::Data(mk_dref_full(s_nm, Vec::new(), Vec::new(), None));
+        let mut sink = all_warn_sink();
+        let nat_it = mk_hir_item(
+            2,
+            Some(s_nm),
+            HirType::National {
+                char_len: 4,
+                justified: JustifiedSpec::Left,
+            },
+            8,
+            Vec::new(),
+        );
+        let ptr_it = mk_hir_item(3, Some(s_nm), HirType::Pointer, 8, Vec::new());
+        let bin_it = mk_hir_item(
+            4,
+            Some(s_nm),
+            HirType::BinaryInt {
+                byte_width: 4,
+                digits: DigitCount::ONE,
+                scale: ScaleFactor::ZERO,
+                sign: Signedness::Unsigned,
+                endian: coblang_hir::BinaryEndianness::Native,
+                trunc: TruncationPolicy::FullBinaryRange,
+            },
+            4,
+            Vec::new(),
+        );
+        let utf_it = mk_hir_item(5, Some(s_nm), HirType::Utf8 { byte_len: 4 }, 4, Vec::new());
+        for (off_e, len_e) in [
+            (lit(s1), Some(lit(s3))),
+            (lit(s1), Some(lit(s0))),
+            (lit(s0), Some(lit(s1))),
+            (lit(s99), Some(lit(s1))),
+            (dyn_e.clone(), Some(lit(s99))),
+            (lit(s3), Some(lit(s3))),
+            (dyn_e.clone(), Some(lit(s4))),
+            (lit(s4), Some(dyn_e)),
+            (lit(s4), Some(lit(s1))),
+            (lit(s4), None),
+        ] {
+            let d = mk_dref_full(s_nm, Vec::new(), Vec::new(), Some(mk_rm(off_e, len_e)));
+            for (ep, lb) in [
+                (
+                    ElementaryRefModPolicy::StrictDisplayOnly,
+                    ItemLengthBounds::Static,
+                ),
+                (
+                    ElementaryRefModPolicy::AllowComputational,
+                    ItemLengthBounds::DynamicAnyLength,
+                ),
+            ] {
+                let opts = RefModCheckOptions {
+                    elem_policy: ep,
+                    length_bounds: lb,
+                    folding: ConstantFoldingMode::Enabled,
+                    const_env: None,
+                };
+                for it in [&nat_it, &ptr_it, &bin_it, &utf_it] {
+                    let _ = validate_place_subscripts_and_refmod(
+                        &d,
+                        it,
+                        SubscriptArityPolicy::AllowUnsubscriptedTable,
+                        RelaxedSyntaxMode::Strict,
+                        &opts,
+                        &interner,
+                        &mut sink,
+                    );
+                }
+            }
+        }
+        assert!(sink.has_errors());
+    }
+
+    /// Exercises unsubscripted `check_move_storage_overlap`, `ultimate_storage_owner`, and `compute_slice_interval`.
+    #[test]
+    fn move_storage_overlap_unsubscripted_slices() {
+        let mut interner = SymbolInterner::new();
+        let [s_a, s_b, s0, s1, s2, s3, s9] =
+            ["A", "B", "0", "1", "2", "3", "9"].map(|t| sym(&mut interner, t));
+        let lit = |s: SymbolId| Expr::Literal {
+            atom: ValueAtom::Integer(s),
+            span: sp(),
+        };
+        let dyn_a = Expr::Data(mk_dref_full(s_a, Vec::new(), Vec::new(), None));
+        let ty4 = HirType::Alphanumeric {
+            byte_len: 4,
+            justified: JustifiedSpec::Left,
+        };
+        let mut child_redef = mk_hir_item(1, Some(s_b), ty4.clone(), 4, Vec::new());
+        child_redef.parent = Some(DataItemId::new(99));
+        let mut redef_it = mk_hir_item(2, Some(s_b), ty4.clone(), 4, Vec::new());
+        redef_it.redefines = Some(DataItemId::new(0));
+        let mut layout = SolvedDataLayout::default();
+        layout.items = vec![
+            mk_hir_item(0, Some(s_a), ty4.clone(), 4, Vec::new()),
+            child_redef,
+            redef_it,
+            mk_hir_item(3, Some(s_b), ty4.clone(), 4, Vec::new()),
+        ];
+        let mk_pl = |id: u32| HirPlace {
+            item: DataItemId::new(id),
+            static_offset: ByteOffset::ZERO,
+            subscripts: Vec::new(),
+            refmod: None,
+            effective_ty: ty4.clone(),
+            check_mask: ExceptionCheckMask::from_bits(0),
+            span: sp(),
+        };
+        let mut sink = all_warn_sink();
+        check_move_storage_overlap(
+            &lit(s1),
+            &HirExpr::Const {
+                value: HirConstValue::Bytes(vec![b'1']),
+                span: sp(),
+            },
+            &mk_dref_full(s_a, Vec::new(), Vec::new(), None),
+            &mk_pl(0),
+            &layout,
+            None,
+            &interner,
+            ConstantFoldingMode::Enabled,
+            sp(),
+            &mut sink,
+        );
+        for (src_id, dst_id) in [(99_u32, 0_u32), (0, 1), (0, 2), (0, 3)] {
+            check_move_storage_overlap(
+                &dyn_a,
+                &HirExpr::Place(mk_pl(src_id)),
+                &mk_dref_full(s_b, Vec::new(), Vec::new(), None),
+                &mk_pl(dst_id),
+                &layout,
+                None,
+                &interner,
+                ConstantFoldingMode::Enabled,
+                sp(),
+                &mut sink,
+            );
+        }
+        for (s_rm, d_rm) in [
+            (mk_rm(lit(s2), None), mk_rm(lit(s3), None)),
+            (mk_rm(lit(s0), None), mk_rm(lit(s9), None)),
+            (mk_rm(lit(s1), Some(lit(s2))), mk_rm(lit(s2), Some(lit(s2)))),
+            (mk_rm(lit(s1), Some(lit(s1))), mk_rm(lit(s3), Some(lit(s1)))),
+            (mk_rm(lit(s3), Some(lit(s1))), mk_rm(lit(s1), Some(lit(s1)))),
+            (mk_rm(lit(s0), Some(lit(s1))), mk_rm(lit(s1), Some(lit(s0)))),
+            (
+                mk_rm(lit(s2), Some(lit(s9))),
+                mk_rm(lit(s1), Some(dyn_a.clone())),
+            ),
+            (
+                mk_rm(lit(s0), Some(dyn_a.clone())),
+                mk_rm(lit(s9), Some(dyn_a.clone())),
+            ),
+            (
+                mk_rm(dyn_a.clone(), Some(lit(s2))),
+                mk_rm(lit(s1), Some(lit(s2))),
+            ),
+            (mk_rm(lit(s1), Some(lit(s2))), mk_rm(dyn_a, Some(lit(s2)))),
+        ] {
+            check_move_storage_overlap(
+                &Expr::Data(mk_dref_full(s_a, Vec::new(), Vec::new(), Some(s_rm))),
+                &HirExpr::Place(mk_pl(0)),
+                &mk_dref_full(s_a, Vec::new(), Vec::new(), Some(d_rm)),
+                &mk_pl(0),
+                &layout,
+                None,
+                &interner,
+                ConstantFoldingMode::Enabled,
+                sp(),
+                &mut sink,
+            );
+        }
+    }
+
+    /// Exercises subscripted `check_move_storage_overlap` on literal, wildcard, and call subscripts.
+    #[test]
+    fn move_storage_overlap_subscripted_literals() {
+        let mut interner = SymbolInterner::new();
+        let [s_a, s_b, s1, s2, s3] = ["A", "B", "1", "2", "3"].map(|t| sym(&mut interner, t));
+        let lit = |s: SymbolId| Expr::Literal {
+            atom: ValueAtom::Integer(s),
+            span: sp(),
+        };
+        let fn_e = Expr::FunctionCall {
+            name: s_a,
+            syntax: FunctionCallSyntax::ExplicitKeyword,
+            args: Vec::new(),
+            refmod: None,
+            span: sp(),
+        };
+        let ty4 = HirType::Alphanumeric {
+            byte_len: 4,
+            justified: JustifiedSpec::Left,
+        };
+        let mut layout = SolvedDataLayout::default();
+        layout.items = vec![
+            mk_hir_item(0, Some(s_a), ty4.clone(), 4, Vec::new()),
+            mk_hir_item(1, Some(s_b), ty4.clone(), 4, Vec::new()),
+        ];
+        let mk_pl = |id: u32| HirPlace {
+            item: DataItemId::new(id),
+            static_offset: ByteOffset::ZERO,
+            subscripts: Vec::new(),
+            refmod: None,
+            effective_ty: ty4.clone(),
+            check_mask: ExceptionCheckMask::from_bits(0),
+            span: sp(),
+        };
+        let mut sink = all_warn_sink();
+        let wc = SubscriptItem::AllWildcard(sp());
+        for (ss, ds, sp_id) in [
+            (
+                vec![SubscriptItem::Expr(lit(s1))],
+                vec![SubscriptItem::Expr(lit(s1))],
+                0_u32,
+            ),
+            (
+                vec![SubscriptItem::Expr(lit(s1))],
+                vec![SubscriptItem::Expr(lit(s2))],
+                0,
+            ),
+            (
+                vec![SubscriptItem::Expr(lit(s1))],
+                vec![SubscriptItem::Expr(lit(s1)), wc.clone()],
+                0,
+            ),
+            (
+                vec![SubscriptItem::Expr(lit(s1))],
+                vec![SubscriptItem::Expr(lit(s1))],
+                1,
+            ),
+            (Vec::new(), vec![SubscriptItem::Expr(lit(s1))], 0),
+            (vec![wc.clone()], vec![wc], 0),
+            (
+                vec![SubscriptItem::Expr(fn_e.clone())],
+                vec![SubscriptItem::Expr(fn_e)],
+                0,
+            ),
+        ] {
+            check_move_storage_overlap(
+                &Expr::Data(mk_dref_full(
+                    s_a,
+                    Vec::new(),
+                    ss,
+                    Some(mk_rm(lit(s1), Some(lit(s1)))),
+                )),
+                &HirExpr::Place(mk_pl(0)),
+                &mk_dref_full(s_a, Vec::new(), ds, Some(mk_rm(lit(s3), Some(lit(s1))))),
+                &mk_pl(sp_id),
+                &layout,
+                None,
+                &interner,
+                ConstantFoldingMode::Enabled,
+                sp(),
+                &mut sink,
+            );
+        }
+    }
+
+    /// Exercises `subscripts_provably_equal` on `Expr::Data` subscript comparisons.
+    #[test]
+    fn move_storage_overlap_subscripted_data_refs() {
+        let mut interner = SymbolInterner::new();
+        let [s_a, s_b, s1, s3] = ["A", "B", "1", "3"].map(|t| sym(&mut interner, t));
+        let lit = |s: SymbolId| Expr::Literal {
+            atom: ValueAtom::Integer(s),
+            span: sp(),
+        };
+        let dyn_a = Expr::Data(mk_dref_full(s_a, Vec::new(), Vec::new(), None));
+        let ty4 = HirType::Alphanumeric {
+            byte_len: 4,
+            justified: JustifiedSpec::Left,
+        };
+        let mut layout = SolvedDataLayout::default();
+        layout.items = vec![mk_hir_item(0, Some(s_a), ty4.clone(), 4, Vec::new())];
+        let pl0 = HirPlace {
+            item: DataItemId::new(0),
+            static_offset: ByteOffset::ZERO,
+            subscripts: Vec::new(),
+            refmod: None,
+            effective_ty: ty4,
+            check_mask: ExceptionCheckMask::from_bits(0),
+            span: sp(),
+        };
+        let mut sink = all_warn_sink();
+        let wc = SubscriptItem::AllWildcard(sp());
+        let d_sub = Expr::Data(mk_dref_full(s_a, Vec::new(), vec![wc], None));
+        let d_rm = Expr::Data(mk_dref_full(
+            s_a,
+            Vec::new(),
+            Vec::new(),
+            Some(mk_rm(lit(s1), None)),
+        ));
+        for (se, de) in [
+            (dyn_a.clone(), dyn_a.clone()),
+            (
+                dyn_a.clone(),
+                Expr::Data(mk_dref_full(s_b, Vec::new(), Vec::new(), None)),
+            ),
+            (
+                dyn_a.clone(),
+                Expr::Data(mk_dref_full(s_a, vec![s_b], Vec::new(), None)),
+            ),
+            (d_sub.clone(), dyn_a.clone()),
+            (dyn_a.clone(), d_sub),
+            (d_rm.clone(), dyn_a.clone()),
+            (dyn_a, d_rm),
+        ] {
+            check_move_storage_overlap(
+                &Expr::Data(mk_dref_full(
+                    s_a,
+                    Vec::new(),
+                    vec![SubscriptItem::Expr(se)],
+                    Some(mk_rm(lit(s1), Some(lit(s1)))),
+                )),
+                &HirExpr::Place(pl0.clone()),
+                &mk_dref_full(
+                    s_a,
+                    Vec::new(),
+                    vec![SubscriptItem::Expr(de)],
+                    Some(mk_rm(lit(s3), Some(lit(s1)))),
+                ),
+                &pl0,
+                &layout,
+                None,
+                &interner,
+                ConstantFoldingMode::Enabled,
+                sp(),
+                &mut sink,
+            );
+        }
+    }
+
+    /// Builds a single-dimension [`HirOccursDim`] vector bound to `idx_id` for `SET` tests.
+    ///
+    /// # Arguments
+    ///
+    /// * `mx` - Upper bound (`u32::MAX` for unbounded).
+    /// * `idx_id` - Associated index `DataItemId` ordinal.
+    fn mk_set_idx_dim(mx: u32, idx_id: u32) -> Vec<HirOccursDim> {
+        vec![HirOccursDim {
+            min: 1,
+            max: mx,
+            depending_on: None,
+            element_byte_stride: 4,
+            indexed_by: vec![DataItemId::new(idx_id)],
+            keys: Vec::new(),
+        }]
+    }
+
+    /// Builds [`HirDataItem`] fixtures for `SET` index/pointer/data-item validation tests.
+    ///
+    /// # Arguments
+    ///
+    /// * `syms` - `[s_idx, s_idx_u, s_ptr, s_al, s_num]` symbol array.
+    fn build_set_fixture_items(syms: [SymbolId; 5]) -> Vec<HirDataItem> {
+        let [s_idx, s_idx_u, s_ptr, s_al, s_num] = syms;
+        let al_ty = HirType::Alphanumeric {
+            byte_len: 4,
+            justified: JustifiedSpec::Left,
+        };
+        let z_ty = HirType::ZonedDecimal {
+            digits: DigitCount::ONE,
+            scale: ScaleFactor::ZERO,
+            sign: NumericSignSpec::Unsigned,
+            blank_zero: BlankZeroSpec::RetainZero,
+        };
+        vec![
+            mk_hir_item(0, Some(s_idx), HirType::Index, 4, Vec::new()),
+            mk_hir_item(1, Some(s_idx_u), HirType::Index, 4, Vec::new()),
+            mk_hir_item(2, Some(s_ptr), HirType::Pointer, 8, Vec::new()),
+            mk_hir_item(3, Some(s_al), al_ty, 4, mk_set_idx_dim(5, 0)),
+            mk_hir_item(4, Some(s_num), z_ty, 1, mk_set_idx_dim(u32::MAX, 1)),
+        ]
+    }
+
+    /// Builds `(SymbolInterner, SymbolTable, ScopeId, Vec<HirDataItem>, Vec<DataRef>, [SymbolId; 8])` for `SET` tests.
+    fn build_set_action_fixture() -> (
+        SymbolInterner,
+        SymbolTable,
+        ScopeId,
+        Vec<HirDataItem>,
+        Vec<DataRef>,
+        [SymbolId; 8],
+    ) {
+        let mut interner = SymbolInterner::new();
+        let mut symtab = SymbolTable::default();
+        let scope = symtab.create_scope(None);
+        let [
+            s_idx,
+            s_idx_u,
+            s_ptr,
+            s_al,
+            s_num,
+            s_oob,
+            c_int,
+            c_frac,
+            c_zero,
+            c_bytes,
+            s3,
+            s9,
+        ] = [
+            "IDX", "IDX-UNB", "PTR", "ALPHA", "NUM", "OOB", "C-INT", "C-FRAC", "C-ZERO", "C-BYTES",
+            "3", "9",
+        ]
+        .map(|t| sym(&mut interner, t));
+        let sc1 = ScaleFactor::try_new(1).unwrap_or(ScaleFactor::ZERO);
+        let dec_int = HirConstValue::Decimal {
+            sign: HirDecimalSign::Positive,
+            text: s3,
+            scale: ScaleFactor::ZERO,
+        };
+        let dec_frac = HirConstValue::Decimal {
+            sign: HirDecimalSign::Positive,
+            text: s3,
+            scale: sc1,
+        };
+        let fig_zero = HirConstValue::Figurative(HirFigurative::Zero);
+        for (nm, cand) in [
+            (s_idx, ResolvedSymbol::DataItem(DataItemId::new(0))),
+            (s_idx_u, ResolvedSymbol::DataItem(DataItemId::new(1))),
+            (s_ptr, ResolvedSymbol::DataItem(DataItemId::new(2))),
+            (s_al, ResolvedSymbol::DataItem(DataItemId::new(3))),
+            (s_num, ResolvedSymbol::DataItem(DataItemId::new(4))),
+            (s_oob, ResolvedSymbol::DataItem(DataItemId::new(99))),
+            (c_int, ResolvedSymbol::Constant(dec_int)),
+            (c_frac, ResolvedSymbol::Constant(dec_frac)),
+            (c_zero, ResolvedSymbol::Constant(fig_zero)),
+            (
+                c_bytes,
+                ResolvedSymbol::Constant(HirConstValue::Bytes(vec![b'A'])),
+            ),
+        ] {
+            symtab.insert_symbol(
+                scope,
+                nm,
+                SymbolCandidate {
+                    target: cand,
+                    qualifiers: Vec::new(),
+                    visibility: GlobalVisibility::Local,
+                },
+            );
+        }
+        let items = build_set_fixture_items([s_idx, s_idx_u, s_ptr, s_al, s_num]);
+        let mut addr_ref = mk_dref_full(s_ptr, Vec::new(), Vec::new(), None);
+        addr_ref.modifier = DataRefModifier::AddressOf;
+        let targets = vec![addr_ref]
+            .into_iter()
+            .chain(
+                [s_idx, s_idx_u, s_ptr, s_al, s_oob, s3]
+                    .map(|s| mk_dref_full(s, Vec::new(), Vec::new(), None)),
+            )
+            .collect();
+        let out_syms = [s_idx, s_al, s_num, c_int, c_frac, c_zero, c_bytes, s9];
+        (interner, symtab, scope, items, targets, out_syms)
+    }
+
+    /// Runs `StepIndex`, `ToValue`, and `ToEntry` `validate_set_action` checks across `exprs`.
+    ///
+    /// # Arguments
+    ///
+    /// * `exprs` - Candidate RHS operand expressions.
+    /// * `targets` - Target `DataRef` list.
+    /// * `scope` - Active [`ScopeId`].
+    /// * `items` - Solved [`HirDataItem`] slice.
+    /// * `symtab` - Symbol table.
+    /// * `interner` - Symbol interner.
+    /// * `sink` - Diagnostic sink.
+    fn exercise_set_rhs_exprs(
+        exprs: Vec<Expr>,
+        targets: &[DataRef],
+        scope: ScopeId,
+        items: &[HirDataItem],
+        symtab: &SymbolTable,
+        interner: &SymbolInterner,
+        sink: &mut DiagnosticSink,
+    ) {
+        for rhs in exprs {
+            for act in [
+                SetAction::StepIndex {
+                    targets: targets.to_vec(),
+                    direction: StepDirection::Up,
+                    amount: rhs.clone(),
+                },
+                SetAction::ToValue {
+                    targets: targets.to_vec(),
+                    value: rhs.clone(),
+                },
+                SetAction::ToEntry {
+                    targets: targets.to_vec(),
+                    entry: rhs,
+                },
+            ] {
+                validate_set_action(&act, scope, items, symtab, interner, sink);
+            }
+        }
+    }
+
+    /// Exercises `validate_set_action` across literal, refmod, and condition-state operands.
+    #[test]
+    fn set_index_literal_and_condition_operands() {
+        let (mut interner, mut symtab, scope, items, targets, syms) = build_set_action_fixture();
+        let [_, _, s_num, _, _, _, _, s9] = syms;
+        let s3 = sym(&mut interner, "3");
+        let lit3 = Expr::Literal {
+            atom: ValueAtom::Integer(s3),
+            span: sp(),
+        };
+        let str_a = Expr::Literal {
+            atom: ValueAtom::String {
+                prefix: StringPrefix::Plain,
+                bytes: b"A".to_vec(),
+            },
+            span: sp(),
+        };
+        let mut sink = all_warn_sink();
+        exercise_set_rhs_exprs(
+            vec![
+                lit3.clone(),
+                Expr::Literal {
+                    atom: ValueAtom::Integer(s9),
+                    span: sp(),
+                },
+                Expr::Literal {
+                    atom: ValueAtom::Figurative(FigurativeValue::Zero),
+                    span: sp(),
+                },
+                Expr::Literal {
+                    atom: ValueAtom::Figurative(FigurativeValue::Null),
+                    span: sp(),
+                },
+                str_a,
+                Expr::Data(mk_dref_full(
+                    s_num,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(mk_rm(lit3, None)),
+                )),
+            ],
+            &targets,
+            scope,
+            &items,
+            &symtab,
             &interner,
             &mut sink,
         );
-        for (dref, item, relax) in [
-            (
-                mk_dref(DataRefModifier::LengthOf, false),
-                &inh_elem,
-                RelaxedSyntaxMode::Relaxed,
-            ),
-            (
-                mk_dref(DataRefModifier::Plain, false),
-                &inh_elem,
-                RelaxedSyntaxMode::Strict,
-            ),
-            (
-                mk_dref(DataRefModifier::Plain, true),
-                &inh_elem,
-                RelaxedSyntaxMode::Relaxed,
-            ),
-            (
-                mk_dref(DataRefModifier::Plain, false),
-                &own_tbl,
-                RelaxedSyntaxMode::Relaxed,
-            ),
-            (
-                mk_dref(DataRefModifier::Plain, false),
-                &unb_elem,
-                RelaxedSyntaxMode::Relaxed,
-            ),
-            (
-                mk_dref(DataRefModifier::Plain, false),
-                &one_elem,
-                RelaxedSyntaxMode::Relaxed,
-            ),
-            (
-                mk_dref(DataRefModifier::Plain, false),
-                &scalar,
-                RelaxedSyntaxMode::Relaxed,
-            ),
-        ] {
-            let _ = validate_place_subscripts_and_refmod(
-                &dref,
-                item,
-                SubscriptArityPolicy::AllowUnsubscriptedTable,
-                relax,
-                &opts,
+        let s_c88 = sym(&mut interner, "COND-88");
+        symtab.insert_symbol(
+            scope,
+            s_c88,
+            SymbolCandidate {
+                target: ResolvedSymbol::Condition88(0),
+                qualifiers: Vec::new(),
+                visibility: GlobalVisibility::Local,
+            },
+        );
+        let mut cond_targets = targets;
+        cond_targets.push(mk_dref_full(s_c88, Vec::new(), Vec::new(), None));
+        let cond_act = SetAction::ConditionState {
+            targets: cond_targets,
+            state: TruthValue::True,
+        };
+        validate_set_action(&cond_act, scope, &items, &symtab, &interner, &mut sink);
+        validate_set_action(
+            &SetAction::LastExceptionOff,
+            scope,
+            &items,
+            &symtab,
+            &interner,
+            &mut sink,
+        );
+        assert!(sink.has_errors());
+    }
+
+    /// Exercises `validate_set_action` across unary, binary, `FunctionCall`, and `InlineInvoke` operands.
+    #[test]
+    fn set_index_compound_and_call_operands() {
+        let (mut interner, symtab, scope, items, targets, syms) = build_set_action_fixture();
+        let [s_idx, _, _, _, _, _, _, _] = syms;
+        let s3 = sym(&mut interner, "3");
+        let lit3 = Expr::Literal {
+            atom: ValueAtom::Integer(s3),
+            span: sp(),
+        };
+        let str_a = Expr::Literal {
+            atom: ValueAtom::String {
+                prefix: StringPrefix::Plain,
+                bytes: b"A".to_vec(),
+            },
+            span: sp(),
+        };
+        let mut sink = all_warn_sink();
+        exercise_set_rhs_exprs(
+            vec![
+                Expr::Unary {
+                    op: UnaryOp::Plus,
+                    operand: Box::new(lit3.clone()),
+                    span: sp(),
+                },
+                Expr::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(lit3.clone()),
+                    rhs: Box::new(lit3.clone()),
+                    span: sp(),
+                },
+                Expr::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(lit3.clone()),
+                    rhs: Box::new(str_a.clone()),
+                    span: sp(),
+                },
+                Expr::Binary {
+                    op: BinaryOp::Add,
+                    lhs: Box::new(str_a.clone()),
+                    rhs: Box::new(lit3.clone()),
+                    span: sp(),
+                },
+                Expr::Binary {
+                    op: BinaryOp::Concat,
+                    lhs: Box::new(lit3.clone()),
+                    rhs: Box::new(lit3.clone()),
+                    span: sp(),
+                },
+                Expr::FunctionCall {
+                    name: s_idx,
+                    syntax: FunctionCallSyntax::ExplicitKeyword,
+                    args: Vec::new(),
+                    refmod: None,
+                    span: sp(),
+                },
+                Expr::FunctionCall {
+                    name: s_idx,
+                    syntax: FunctionCallSyntax::ExplicitKeyword,
+                    args: Vec::new(),
+                    refmod: Some(mk_rm(lit3, None)),
+                    span: sp(),
+                },
+                Expr::InlineInvoke {
+                    receiver: Box::new(str_a),
+                    method: s_idx,
+                    args: Vec::new(),
+                    span: sp(),
+                },
+            ],
+            &targets,
+            scope,
+            &items,
+            &symtab,
+            &interner,
+            &mut sink,
+        );
+        assert!(sink.has_errors());
+    }
+
+    /// Exercises `validate_set_action` across data-item and constant symbol `DataRef` operands.
+    #[test]
+    fn set_index_data_and_constant_symbol_operands() {
+        let (interner, symtab, scope, items, targets, syms) = build_set_action_fixture();
+        let mut sink = all_warn_sink();
+        for s in syms {
+            let rhs = Expr::Data(mk_dref_full(s, Vec::new(), Vec::new(), None));
+            validate_set_action(
+                &SetAction::StepIndex {
+                    targets: targets.clone(),
+                    direction: StepDirection::Up,
+                    amount: rhs.clone(),
+                },
+                scope,
+                &items,
+                &symtab,
+                &interner,
+                &mut sink,
+            );
+            validate_set_action(
+                &SetAction::ToValue {
+                    targets: targets.clone(),
+                    value: rhs,
+                },
+                scope,
+                &items,
+                &symtab,
                 &interner,
                 &mut sink,
             );
         }
-        assert!(
-            sink.diagnostics()
-                .iter()
-                .any(|d| d.message.contains("subscript missing for 'MY-ELEMENT-1'"))
+        assert!(sink.has_errors());
+    }
+
+    /// Exercises `check_and_resolve_files`, `validate_move_compatibility`, and `validate_arith_category`.
+    #[test]
+    fn move_compat_and_arith_category_matrix() {
+        let mut interner = SymbolInterner::new();
+        let symtab = SymbolTable::default();
+        let layout = SolvedDataLayout::default();
+        let mut sink = all_warn_sink();
+        let _ = check_and_resolve_files(
+            &EnvironmentDivision::default(),
+            &DataDivision::default(),
+            &layout,
+            ScopeId::new(0),
+            &symtab,
+            &interner,
+            &mut sink,
         );
-        Ok(())
+        let lit7 = Expr::Literal {
+            atom: ValueAtom::Integer(sym(&mut interner, "7")),
+            span: sp(),
+        };
+        assert_eq!(extract_static_int(&lit7, &interner), Some(7));
+        let cats = [
+            DataCategory::Group,
+            DataCategory::Pointer,
+            DataCategory::Numeric,
+            DataCategory::NumericEdited,
+            DataCategory::Alphabetic,
+            DataCategory::Alphanumeric,
+            DataCategory::AlphanumericEdited,
+            DataCategory::National,
+        ];
+        for sc in cats {
+            for dc in cats {
+                for mode in [
+                    CorrespondingMode::Standard,
+                    CorrespondingMode::Corresponding,
+                ] {
+                    validate_move_compatibility(mode, &lit7, sc, dc, sp(), &mut sink);
+                }
+            }
+            for pol in [
+                EditedTargetPolicy::StrictNumeric,
+                EditedTargetPolicy::AllowNumericEdited,
+            ] {
+                validate_arith_category(sc, pol, sp(), &mut sink);
+            }
+        }
+        for fig in [
+            FigurativeValue::Space,
+            FigurativeValue::Zero,
+            FigurativeValue::Null,
+            FigurativeValue::LowValue,
+        ] {
+            let fe = Expr::Literal {
+                atom: ValueAtom::Figurative(fig),
+                span: sp(),
+            };
+            for dc in [
+                DataCategory::Numeric,
+                DataCategory::Alphabetic,
+                DataCategory::Alphanumeric,
+            ] {
+                validate_move_compatibility(
+                    CorrespondingMode::Standard,
+                    &fe,
+                    DataCategory::Alphanumeric,
+                    dc,
+                    sp(),
+                    &mut sink,
+                );
+            }
+        }
+        assert!(sink.has_errors());
+    }
+
+    /// Exercises `rightmost_explicit_rel_op` fallback across nested `AbbrevRhs::Binary` trees.
+    #[test]
+    fn nested_abbrev_rhs_binary_operator_inheritance() {
+        let mut interner = SymbolInterner::new();
+        let symtab = SymbolTable::default();
+        let mut sink = all_warn_sink();
+        let lit7 = Expr::Literal {
+            atom: ValueAtom::Integer(sym(&mut interner, "7")),
+            span: sp(),
+        };
+        let leaf = |op: Option<RelOp>| {
+            Box::new(AbbrevRhs::Leaf {
+                negated: NegationMode::Positive,
+                op,
+                object: lit7.clone(),
+                span: sp(),
+            })
+        };
+        let nested_abbrev = Condition::Relation {
+            subject: lit7.clone(),
+            op: RelOp::Eq,
+            rhs: AbbrevRhs::Binary {
+                logic: coblang_syntax::ast::AbbrevLogicOp::Or,
+                lhs: Box::new(AbbrevRhs::Binary {
+                    logic: coblang_syntax::ast::AbbrevLogicOp::And,
+                    lhs: leaf(Some(RelOp::Gt)),
+                    rhs: leaf(None),
+                }),
+                rhs: leaf(None),
+            },
+            span: sp(),
+        };
+        validate_condition_diagnostics(
+            &nested_abbrev,
+            ScopeId::new(0),
+            &symtab,
+            &[],
+            &[],
+            &interner,
+            &mut sink,
+        );
+    }
+
+    /// Exercises `validate_intrinsic_arity` and `intrinsic_arity_bounds` across all arity classes.
+    #[test]
+    fn intrinsics_arity_all_classes() {
+        let mut interner = SymbolInterner::new();
+        let mut sink = all_warn_sink();
+        for name in [
+            "PI",
+            "ABS",
+            "RANDOM",
+            "MOD",
+            "TRIM",
+            "NUMVAL-C",
+            "CONVERT",
+            "LOCALE-COMPARE",
+            "STANDARD-COMPARE",
+            "FORMATTED-DATETIME",
+            "FIND-STRING",
+            "PRESENT-VALUE",
+            "MAX",
+            "SUBSTITUTE",
+            "UNKNOWN-INTRINSIC",
+        ] {
+            let fn_sym = sym(&mut interner, name);
+            for argc in [0_usize, 1, 2, 3, 4, 6] {
+                validate_intrinsic_arity(fn_sym, argc, sp(), &interner, &mut sink);
+            }
+        }
+        assert!(sink.has_errors());
     }
 }

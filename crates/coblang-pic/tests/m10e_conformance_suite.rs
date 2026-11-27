@@ -493,7 +493,7 @@ fn m10e_overlap_currency_and_edited_de_edit_moves() -> Result<()> {
         ],
         blank_zero: BlankZeroSpec::RetainZero,
     };
-    let mut ne_desc = MoveFieldDesc::standard_gnu(ne_ty);
+    let ne_desc = MoveFieldDesc::standard_gnu(ne_ty);
     let mut dst_ne = [0_u8; 7];
     execute_move_with_currency(
         MoveSource::AlphanumericLiteral(b"EUR12"),
@@ -534,6 +534,38 @@ fn m10e_overlap_currency_and_edited_de_edit_moves() -> Result<()> {
         &eur,
     )?;
     assert_eq!(&dst_ne, b"EUR0034");
+    Ok(())
+}
+
+/// Exercises EBCDIC currency moves, figurative currency moves, and `Group` -> `Zoned`/`Utf8` moves.
+#[test]
+fn m10e_ebcdic_currency_and_group_moves() -> Result<()> {
+    let eur = CurrencySignSpec::try_new('$', "EUR")?;
+    let a6 = MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+        byte_len: 6,
+        justified: JustifiedSpec::Left,
+    });
+    let z4_desc = MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
+        digits: DigitCount::try_new(4)?,
+        scale: ScaleFactor::ZERO,
+        sign: NumericSignSpec::Unsigned,
+        blank_zero: BlankZeroSpec::RetainZero,
+    });
+    let mut z4 = [0_u8; 4];
+    let mut ne_desc = MoveFieldDesc::standard_gnu(HirType::NumericEdited {
+        byte_len: 7,
+        digits: DigitCount::try_new(4)?,
+        scale: ScaleFactor::ZERO,
+        sign_capability: Signedness::Unsigned,
+        edit_ops: vec![
+            PicEditOp::FixedCurrency('$'),
+            PicEditOp::DigitSlot,
+            PicEditOp::DigitSlot,
+            PicEditOp::DigitSlot,
+            PicEditOp::DigitSlot,
+        ],
+        blank_zero: BlankZeroSpec::RetainZero,
+    });
 
     ne_desc.overpunch = OverpunchDialect::EbcdicIbm;
     let usd = CurrencySignSpec::try_new('$', "$")?;
@@ -727,7 +759,36 @@ fn m10e_float_to_float_and_ascii_float_encoding() -> Result<()> {
         &mut tmp4,
         &f_short,
     )?;
+    Ok(())
+}
 
+/// Exercises BID decimal float-to-float and cross binary/BID float conversions.
+#[test]
+fn m10e_bid_and_cross_float_moves() -> Result<()> {
+    let f_short = MoveFieldDesc::standard_gnu(HirType::FloatBinary {
+        width: FloatBinaryWidth::Bits32,
+    });
+    let f_long = MoveFieldDesc::standard_gnu(HirType::FloatBinary {
+        width: FloatBinaryWidth::Bits64,
+    });
+    let f_ext = MoveFieldDesc::standard_gnu(HirType::FloatBinary {
+        width: FloatBinaryWidth::Bits128,
+    });
+    let d16 = MoveFieldDesc::standard_gnu(HirType::FloatDecimal {
+        width: FloatDecimalWidth::Decimal64,
+    });
+    let d34 = MoveFieldDesc::standard_gnu(HirType::FloatDecimal {
+        width: FloatDecimalWidth::Decimal128,
+    });
+    let b4 = 1.5_f32.to_ne_bytes();
+    let b8 = 2.5_f64.to_ne_bytes();
+    let b16 = FloatBinary128::from_f64(3.5)?.to_ne_bytes();
+    let mut d8 = [0_u8; 8];
+    let mut d16b = [0_u8; 16];
+    encode_ascii_into_float_field("4,5", &mut d8, &d16.ty)?;
+    encode_ascii_into_float_field("5,5", &mut d16b, &d34.ty)?;
+    let mut tmp4 = [0_u8; 4];
+    let mut tmp8 = [0_u8; 8];
     let mut bid34_out = [0_u8; 16];
     let mut bid16_out = [0_u8; 8];
     execute_move(
@@ -787,117 +848,55 @@ fn m10e_float_to_float_and_ascii_float_encoding() -> Result<()> {
         &mut tmp8,
         &f_long,
     )?;
+    Ok(())
+}
 
-    assert!(
-        execute_move(
-            MoveSource::Field {
-                bytes: &[0; 2],
-                desc: &f_short
-            },
-            &mut tmp8,
-            &f_long
-        )
-        .is_err()
-    );
-    assert!(
-        execute_move(
-            MoveSource::Field {
-                bytes: &[0; 2],
-                desc: &f_long
-            },
-            &mut tmp4,
-            &f_short
-        )
-        .is_err()
-    );
-    assert!(
-        execute_move(
-            MoveSource::Field {
-                bytes: &[0; 2],
-                desc: &f_ext
-            },
-            &mut tmp4,
-            &f_short
-        )
-        .is_err()
-    );
-    assert!(
-        execute_move(
-            MoveSource::Field {
-                bytes: &[0; 2],
-                desc: &d16
-            },
-            &mut bid34_out,
-            &d34
-        )
-        .is_err()
-    );
-    assert!(
-        execute_move(
-            MoveSource::Field {
-                bytes: &[0; 2],
-                desc: &d34
-            },
-            &mut bid16_out,
-            &d16
-        )
-        .is_err()
-    );
-    assert!(
-        execute_move(
-            MoveSource::Field {
-                bytes: &[0; 2],
-                desc: &f_short
-            },
-            &mut bid16_out,
-            &d16
-        )
-        .is_err()
-    );
-    assert!(
-        execute_move(
-            MoveSource::Field {
-                bytes: &[0; 2],
-                desc: &f_long
-            },
-            &mut bid16_out,
-            &d16
-        )
-        .is_err()
-    );
-    assert!(
-        execute_move(
-            MoveSource::Field {
-                bytes: &[0; 2],
-                desc: &f_ext
-            },
-            &mut bid16_out,
-            &d16
-        )
-        .is_err()
-    );
-    assert!(
-        execute_move(
-            MoveSource::Field {
-                bytes: &[0; 2],
-                desc: &d16
-            },
-            &mut tmp4,
-            &f_short
-        )
-        .is_err()
-    );
-    assert!(
-        execute_move(
-            MoveSource::Field {
-                bytes: &[0; 2],
-                desc: &d34
-            },
-            &mut tmp8,
-            &f_long
-        )
-        .is_err()
-    );
+/// Exercises short-buffer error guards and ISO float-to-binary moves across IEEE-754 and BID float descriptors.
+#[test]
+fn m10e_float_to_float_errors_and_iso_binary_moves() -> Result<()> {
+    let f_short = MoveFieldDesc::standard_gnu(HirType::FloatBinary {
+        width: FloatBinaryWidth::Bits32,
+    });
+    let f_long = MoveFieldDesc::standard_gnu(HirType::FloatBinary {
+        width: FloatBinaryWidth::Bits64,
+    });
+    let f_ext = MoveFieldDesc::standard_gnu(HirType::FloatBinary {
+        width: FloatBinaryWidth::Bits128,
+    });
+    let d16 = MoveFieldDesc::standard_gnu(HirType::FloatDecimal {
+        width: FloatDecimalWidth::Decimal64,
+    });
+    let d34 = MoveFieldDesc::standard_gnu(HirType::FloatDecimal {
+        width: FloatDecimalWidth::Decimal128,
+    });
+    let b4 = 1.5_f32.to_ne_bytes();
+    let b8 = 2.5_f64.to_ne_bytes();
+    let b16 = FloatBinary128::from_f64(3.5)?.to_ne_bytes();
+    for (src_desc, dst_len, dst_desc) in [
+        (&f_short, 8_usize, &f_long),
+        (&f_long, 4, &f_short),
+        (&f_ext, 4, &f_short),
+        (&d16, 16, &d34),
+        (&d34, 8, &d16),
+        (&f_short, 8, &d16),
+        (&f_long, 8, &d16),
+        (&f_ext, 8, &d16),
+        (&d16, 4, &f_short),
+        (&d34, 8, &f_long),
+    ] {
+        let mut dst_buf = vec![0_u8; dst_len];
+        assert!(
+            execute_move(
+                MoveSource::Field {
+                    bytes: &[0; 2],
+                    desc: src_desc,
+                },
+                &mut dst_buf,
+                dst_desc,
+            )
+            .is_err()
+        );
+    }
 
     let mut iso_short = f_short.clone();
     iso_short.display_style = HirDisplayStyle::IsoPicWidth;
@@ -1028,7 +1027,12 @@ fn m10e_display_formatters_iso_gnu_and_ibm() -> Result<()> {
     });
     assert!(format_field_for_display(&f32::NAN.to_ne_bytes(), &short_desc).is_err());
     assert!(format_field_for_display(&f64::INFINITY.to_ne_bytes(), &long_desc).is_err());
+    Ok(())
+}
 
+/// Exercises `format_float_for_ibm_display` across `COMP-1`, `COMP-2`, and `FLOAT-EXTENDED`.
+#[test]
+fn m10e_ibm_float_display_formatters() -> Result<()> {
     assert_eq!(
         format_float_for_ibm_display(&1.5_f32.to_ne_bytes(), FloatBinaryWidth::Bits32, b'.')?,
         b" .15000000E 01"
@@ -1229,7 +1233,12 @@ fn m10e_ebcdic_zoned_iso_truncation_and_comp6_class() -> Result<()> {
         RoundingMode::Truncation,
         HighOrderPolicy::ModuloTruncate,
     )?;
+    Ok(())
+}
 
+/// Exercises `Comp3` `+0` canonical sign and `Gnu`/`MicroFocus` `Comp6` numeric class checks.
+#[test]
+fn m10e_comp3_zero_and_comp6_numeric_class() -> Result<()> {
     let pk_s = MoveFieldDesc::standard_gnu(HirType::PackedDecimal {
         digits: DigitCount::try_new(3)?,
         scale: ScaleFactor::ZERO,

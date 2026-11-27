@@ -80,6 +80,30 @@ pub(crate) fn emit_item_base_ptr<'ctx, 'b, 'e: 'b>(
         .get(item_loc.root_idx)
         .map_or(RootBackingKind::DirectBuffer, |r| r.backing);
 
+    if prog_ctx
+        .prog
+        .files
+        .iter()
+        .any(|fc| fc.status_item == Some(place.item))
+    {
+        let sel5 = emit_i64(-5, block, prog_ctx, state, loc);
+        let z64 = emit_i64(0, block, prog_ctx, state, loc);
+        let i2p = OperationBuilder::new("llvm.inttoptr", loc)
+            .add_operands(&[z64])
+            .add_results(&[llvm_ptr_type(state.ctx)])
+            .build()
+            .unwrap_or(llvm::unreachable(loc));
+        let null_p = append_val(block, i2p, prog_ctx.fallback_val);
+        let _ = emit_rt_call(
+            RtDispatchTarget::GetCallParam,
+            &[sel5, null_p],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )?;
+    }
+
     if matches!(
         root_backing,
         RootBackingKind::DirectBuffer | RootBackingKind::InheritedGlobalBuffer
@@ -151,6 +175,71 @@ pub(crate) fn emit_item_base_ptr<'ctx, 'b, 'e: 'b>(
     Ok((eff_ptr, Some(raw_base)))
 }
 
+/// Collects all `DataItemId`s declared `ANY LENGTH` (or `ANY NUMERIC`) in `prog.using_params`
+/// or any `ENTRY ... USING` statement inside `prog.procedures`.
+///
+/// # Arguments
+///
+/// * `prog` - Inspected [`HirProgram`].
+#[must_use]
+fn collect_prog_any_length_item_ids(prog: &HirProgram) -> std::collections::BTreeSet<u32> {
+    let mut out = std::collections::BTreeSet::new();
+    for up in &prog.using_params {
+        if up.source == HirParamSource::Using
+            && up.length_mode == coblang_hir::HirParamLengthMode::AnyLength
+        {
+            let _ = out.insert(up.item.as_u32());
+        }
+    }
+    let mut record_stmt = |s: &coblang_hir::HirStmt| {
+        if let coblang_hir::HirStmt::AltEntry(spec) = s {
+            for up in &spec.using_params {
+                if up.length_mode == coblang_hir::HirParamLengthMode::AnyLength {
+                    let _ = out.insert(up.item.as_u32());
+                }
+            }
+        }
+    };
+    for para in &prog.procedures {
+        for st in &para.statements {
+            if let coblang_hir::HirStmt::Sentence { body, .. } = st {
+                body.iter().for_each(&mut record_stmt);
+            } else {
+                record_stmt(st);
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` when `module.body()` already contains at least one `cobol.program` operation.
+///
+/// # Arguments
+///
+/// * `module` - Active MLIR [`melior::ir::Module`].
+#[must_use]
+fn module_has_any_cobol_program(module: &melior::ir::Module<'_>) -> bool {
+    let mut cur = module.body().first_operation();
+    while let Some(op) = cur {
+        if op.name().as_string_ref().as_str() == Ok("cobol.program") {
+            return true;
+        }
+        cur = op.next_in_block();
+    }
+    false
+}
+
+/// Formats the module-level 8-byte global symbol storing the active byte length of an `ANY LENGTH` item.
+///
+/// # Arguments
+///
+/// * `prog_id` - Owning `ProgramUnitId` raw index.
+/// * `item_id` - `DataItemId` raw index.
+#[must_use]
+fn any_len_global_sym(prog_id: u32, item_id: u32) -> String {
+    format!("__cobol_anylen_{prog_id}_{item_id}")
+}
+
 /// Records SSA pointer handles of unsubscripted `ANY LENGTH` parameters, elementary `POINTER`
 /// items, and `NUMBER-OF-CALL-PARAMETERS` in [`MODULE_M11_RULES`] for post-lowering IR fixup.
 ///
@@ -171,19 +260,14 @@ fn record_special_place_ssa_ptr(
     }
     let raw_key = ptr.to_raw().ptr as usize;
     let state_key = (&raw const state.program_symbols) as usize;
+    let prog_u32 = prog_ctx.prog.id.as_u32();
+    let item_u32 = place.item.as_u32();
 
-    let mut any_slot: Option<usize> = None;
-    let mut use_idx = 0_usize;
-    for up in &prog_ctx.prog.using_params {
-        if up.source == HirParamSource::Using {
-            if up.item == place.item && up.length_mode == coblang_hir::HirParamLengthMode::AnyLength
-            {
-                any_slot = Some(use_idx);
-                break;
-            }
-            use_idx += 1;
-        }
-    }
+    let is_any_item = MODULE_M11_RULES.with(|cell| {
+        cell.borrow()
+            .get(&state_key)
+            .is_some_and(|r| r.any_len_items.contains(&(prog_u32, item_u32)))
+    }) || collect_prog_any_length_item_ids(prog_ctx.prog).contains(&item_u32);
     let is_ptr_ty = matches!(
         place.effective_ty,
         HirType::Pointer | HirType::ProgramPointer
@@ -191,7 +275,7 @@ fn record_special_place_ssa_ptr(
     let is_narg = prog_ctx
         .prog
         .data_items
-        .get(place.item.as_u32() as usize)
+        .get(item_u32 as usize)
         .is_some_and(|di| {
             di.section == HirStorageSection::SpecialRegister
                 && di
@@ -200,21 +284,17 @@ fn record_special_place_ssa_ptr(
                     == Some("NUMBER-OF-CALL-PARAMETERS")
         });
 
-    if any_slot.is_none() && !is_ptr_ty && !is_narg {
+    if !is_any_item && !is_ptr_ty && !is_narg {
         return;
     }
     let mod_ptr_id = state.module.as_operation().to_raw().ptr as usize;
     MODULE_M11_RULES.with(|cell| {
         let mut map = cell.borrow_mut();
         let entry = map.entry(state_key).or_default();
-        if entry.module_raw_ptr != mod_ptr_id {
-            *entry = ModuleM11UnitRules {
-                module_raw_ptr: mod_ptr_id,
-                ..ModuleM11UnitRules::default()
-            };
-        }
-        if let Some(slot) = any_slot {
-            let _ = entry.any_len_ssa_ptrs.insert(raw_key, slot);
+        entry.module_raw_ptr = mod_ptr_id;
+        if is_any_item {
+            let _ = entry.any_len_items.insert((prog_u32, item_u32));
+            let _ = entry.any_len_ssa_ptrs.insert(raw_key, item_u32);
         }
         if is_ptr_ty {
             let _ = entry.pointer_ssa_ptrs.insert(raw_key);
@@ -1176,6 +1256,10 @@ pub(crate) fn emit_cancel_pending_global(
 struct ModuleM11UnitRules {
     /// Raw MLIR `Module` operation pointer identifying the active compilation unit.
     module_raw_ptr: usize,
+    /// Whether `ProgramUnitId(0)` primary entry has already been processed in this module.
+    seen_root_zero: bool,
+    /// Active `ProgramUnitId` whose SSA fixup maps are currently populated.
+    active_unit_id: Option<u32>,
     /// Map of `child_canon_sym -> (parent_canon_sym, is_common)` for all nested programs in tree.
     contained: std::collections::BTreeMap<String, (String, bool)>,
     /// Exact-case `(parent_canon_opt, external_or_orig_name) -> canon_sym` for `AS "..."` / nested resolution.
@@ -1184,12 +1268,16 @@ struct ModuleM11UnitRules {
     guarded_targets: std::collections::BTreeSet<String>,
     /// Emitted marker symbol names to avoid duplicate `CobolProgramOp` wrappers.
     emitted_markers: std::collections::BTreeSet<String>,
-    /// Recorded SSA pointer key -> `0`-based `USING` parameter index for `ANY LENGTH` items.
-    any_len_ssa_ptrs: std::collections::BTreeMap<usize, usize>,
+    /// Registered `(prog_id, item_id)` pairs declared `ANY LENGTH` / `ANY NUMERIC`.
+    any_len_items: std::collections::BTreeSet<(u32, u32)>,
+    /// Recorded SSA pointer key -> `DataItemId` raw index for `ANY LENGTH` items.
+    any_len_ssa_ptrs: std::collections::BTreeMap<usize, u32>,
     /// Recorded SSA pointer keys of unsubscripted `POINTER` / `PROGRAM-POINTER` items.
     pointer_ssa_ptrs: std::collections::BTreeSet<usize>,
     /// Recorded SSA pointer keys of `NUMBER-OF-CALL-PARAMETERS` special-register views.
     narg_ssa_ptrs: std::collections::BTreeSet<usize>,
+    /// Raw MLIR `Operation` pointers already rewritten by `visit_and_rewrite_block_ops`.
+    patched_ops: std::collections::BTreeSet<usize>,
 }
 
 std::thread_local! {
@@ -1215,10 +1303,11 @@ fn collect_containment_subtree(
     rules: &mut ModuleM11UnitRules,
     alias_wrappers: &mut Vec<(String, String)>,
 ) {
-    let Some((my_canon, _)) = state.program_symbols.get(&prog.id) else {
-        return;
-    };
-    let my_canon = my_canon.clone();
+    let my_canon = state
+        .program_symbols
+        .get(&prog.id)
+        .map_or("", |(c, _)| c.as_str())
+        .to_owned();
     let is_comm = parent_canon.is_some() && is_common_nested_prog(prog, state);
     if let Some(p_sym) = parent_canon {
         rules
@@ -1342,23 +1431,39 @@ fn register_program_m11_markers_and_tree(
         .using_params
         .iter()
         .any(|p| p.source == HirParamSource::Chaining);
+    let is_first_prog_in_module = !module_has_any_cobol_program(&state.module);
+    let prog_u32 = prog_ctx.prog.id.as_u32();
+    let any_ids = collect_prog_any_length_item_ids(prog_ctx.prog);
 
     let mod_ptr_id = state.module.as_operation().to_raw().ptr as usize;
     let mut new_markers: Vec<String> = Vec::new();
+    let mut new_anylen_globals: Vec<String> = Vec::new();
     let mut alias_wrappers: Vec<(String, String)> = Vec::new();
     let mut is_top_level = false;
     MODULE_M11_RULES.with(|cell| {
         let mut map = cell.borrow_mut();
         let entry = map.entry(key).or_default();
-        if entry.module_raw_ptr != mod_ptr_id {
+        if entry.module_raw_ptr != mod_ptr_id || is_first_prog_in_module {
             *entry = ModuleM11UnitRules {
                 module_raw_ptr: mod_ptr_id,
                 ..ModuleM11UnitRules::default()
             };
         }
-        entry.any_len_ssa_ptrs.clear();
-        entry.pointer_ssa_ptrs.clear();
-        entry.narg_ssa_ptrs.clear();
+        entry.seen_root_zero = true;
+        if entry.active_unit_id != Some(prog_u32) {
+            entry.active_unit_id = Some(prog_u32);
+            entry.any_len_ssa_ptrs.clear();
+            entry.pointer_ssa_ptrs.clear();
+            entry.narg_ssa_ptrs.clear();
+            entry.patched_ops.clear();
+        }
+        for &aid in &any_ids {
+            let _ = entry.any_len_items.insert((prog_u32, aid));
+            let gsym = any_len_global_sym(prog_u32, aid);
+            if entry.emitted_markers.insert(gsym.clone()) {
+                new_anylen_globals.push(gsym);
+            }
+        }
         is_top_level = !entry.contained.contains_key(&prog_ctx.canon_sym);
         let parent_c = entry
             .contained
@@ -1374,32 +1479,70 @@ fn register_program_m11_markers_and_tree(
         if is_nonrec_init || has_chaining {
             let _ = entry.guarded_targets.insert(prog_ctx.canon_sym.clone());
         }
-        if is_top_level && !prog_ctx.is_udf_unit {
-            let pm = format!("__coblang_primary_{}", prog_ctx.canon_sym);
-            if entry.emitted_markers.insert(pm.clone()) {
-                new_markers.push(pm);
-            }
-        }
-        if is_nonrec_init {
-            let m = format!("__cobol_nonrec_init_{}", prog_ctx.canon_sym);
-            if entry.emitted_markers.insert(m.clone()) {
-                new_markers.push(m);
-            }
-        }
-        if has_chaining {
-            let m = format!("__cobol_chaining_{}", prog_ctx.canon_sym);
-            if entry.emitted_markers.insert(m.clone()) {
-                new_markers.push(m);
+        for (cond, prefix) in [
+            (is_top_level && !prog_ctx.is_udf_unit, "__coblang_primary_"),
+            (is_nonrec_init, "__coblang_nonrec_init_"),
+            (has_chaining, "__coblang_chaining_"),
+        ] {
+            if cond {
+                let m = format!("{prefix}{}", prog_ctx.canon_sym);
+                if entry.emitted_markers.insert(m.clone()) {
+                    new_markers.push(m);
+                }
             }
         }
     });
 
+    emit_registered_anylen_and_marker_stubs(
+        &new_anylen_globals,
+        &new_markers,
+        &alias_wrappers,
+        prog_ctx,
+        state,
+        loc,
+    )
+}
+
+/// Emits newly discovered `ANY LENGTH` size globals, marker stubs, and `AS` alias wrappers.
+///
+/// # Arguments
+///
+/// * `new_anylen_globals` - Newly discovered `__cobol_anylen_*` symbol names.
+/// * `new_markers` - Newly discovered exported marker stub names.
+/// * `alias_wrappers` - Newly discovered `(target_canon, alias_sym)` pairs.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_registered_anylen_and_marker_stubs(
+    new_anylen_globals: &[String],
+    new_markers: &[String],
+    alias_wrappers: &[(String, String)],
+    prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
+    state: &mut ModuleLowerState<'_, '_>,
+    loc: Location<'_>,
+) -> Result<()> {
+    for gsym in new_anylen_globals {
+        let op = CobolStorageOp {
+            sym_name: gsym,
+            storage_kind: StorageKind::Working,
+            byte_size: 8,
+            alignment: 8,
+            init_bytes: &[0; 8],
+        }
+        .build(state.ctx, loc)?;
+        let _ = state.module.body().append_operation(op);
+    }
+    let stem: String = prog_ctx
+        .canon_sym
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
     for (idx, sym) in new_markers.iter().enumerate() {
-        let tag = format!("mk_{}_{idx}", prog_ctx.prog.id.as_u32());
+        let tag = format!("mk_{stem}_{}_{idx}", prog_ctx.prog.id.as_u32());
         emit_exported_marker_or_alias_stub(&tag, sym, None, "__coblang_rc_0", state, loc)?;
     }
     for (idx, (target_c, alias_sym)) in alias_wrappers.iter().enumerate() {
-        let tag = format!("as_{}_{idx}", prog_ctx.prog.id.as_u32());
+        let tag = format!("as_{stem}_{}_{idx}", prog_ctx.prog.id.as_u32());
         emit_exported_marker_or_alias_stub(
             &tag,
             alias_sym,
@@ -1409,8 +1552,29 @@ fn register_program_m11_markers_and_tree(
             loc,
         )?;
     }
-    let _ = is_top_level;
     Ok(())
+}
+
+/// Finds the byte index of the first unquoted `.` in `text`, or `text.len()` if absent.
+///
+/// # Arguments
+///
+/// * `text` - Source slice starting at `PROGRAM-ID`.
+#[must_use]
+fn find_unquoted_period(text: &str) -> usize {
+    let mut active_quote: Option<u8> = None;
+    for (idx, b) in text.bytes().enumerate() {
+        if let Some(q) = active_quote {
+            if b == q {
+                active_quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            active_quote = Some(b);
+        } else if b == b'.' {
+            return idx;
+        }
+    }
+    text.len()
 }
 
 /// Extracts an explicit `PROGRAM-ID. ident AS "literal"` external name from `prog.span` when present.
@@ -1427,10 +1591,15 @@ fn extract_program_id_as_literal(
     let file = state.source_map.get_file(prog.span.file_id).ok()?;
     let start = usize::try_from(prog.span.start.as_u32()).unwrap_or(0);
     let src = file.content();
-    let window_end = start.saturating_add(240).min(src.len());
-    let head = src.get(start..window_end)?;
-    let period_end = head.find('.').unwrap_or(head.len());
-    let clause = head.get(..period_end)?;
+    let window_end = start.saturating_add(512).min(src.len());
+    let raw_head = src.get(start..window_end)?;
+    let raw_upper = raw_head.to_ascii_uppercase();
+    let pid_off = raw_upper.find("PROGRAM-ID").unwrap_or(0);
+    let after_kw = raw_head.get(pid_off + "PROGRAM-ID".len()..)?;
+    let trimmed_kw = after_kw.trim_start();
+    let after_pid_dot = trimmed_kw.strip_prefix('.').unwrap_or(trimmed_kw);
+    let period_end = find_unquoted_period(after_pid_dot);
+    let clause = after_pid_dot.get(..period_end)?;
     let upper = clause.to_ascii_uppercase();
     let mut search_from = 0_usize;
     while let Some(rel) = upper.get(search_from..)?.find("AS") {
@@ -1632,6 +1801,25 @@ fn emit_storage_reinit_and_cancel_check<'ctx, 'b, 'e: 'b>(
     if cancel_ws_roots.is_empty() {
         return Ok(());
     }
+    emit_cancel_pending_ws_restore(&cancel_ws_roots, block, prog_ctx, state, loc)
+}
+
+/// Checks `@__cobol_cancel_pending_<canon_sym>` at program entry and restores `cancel_ws_roots` when set.
+///
+/// # Arguments
+///
+/// * `cancel_ws_roots` - Direct `WORKING-STORAGE` roots to reinitialize after `CANCEL`.
+/// * `block` - Entry block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_cancel_pending_ws_restore<'ctx, 'b, 'e: 'b>(
+    cancel_ws_roots: &[&RootStorageRecord],
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
     let raw = state.ctx.raw();
     let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
     let flag_sym = format!("__cobol_cancel_pending_{}", prog_ctx.canon_sym);
@@ -1788,28 +1976,35 @@ fn emit_formal_params_prologue<'ctx, 'b, 'e: 'b>(
             loc,
             llvm::LoadStoreOptions::new(),
         ));
-        if let Some(root_rec) = prog_ctx.storage.roots.get(ret_loc.root_idx) {
-            let init_img = root_rec.init.static_image_slice();
-            if init_img.is_empty() {
-                let fill_byte: u8 = if matches!(
-                    ret_loc.field_spec.desc.ty.category(),
-                    DataCategory::Alphanumeric
-                        | DataCategory::Alphabetic
-                        | DataCategory::AlphanumericEdited
-                        | DataCategory::NumericEdited
-                ) {
-                    b' '
-                } else {
-                    0
-                };
-                let fill_len = usize::try_from(root_rec.byte_size.max(1)).unwrap_or(1);
-                let fill_vec = vec![fill_byte; fill_len];
-                let (fp, fl) = emit_const_slice(&fill_vec, block, prog_ctx, state, loc)?;
-                emit_raw_memcpy(ret_ptr, fp, fl, block, prog_ctx, state, loc)?;
+        let init_img = prog_ctx
+            .storage
+            .roots
+            .get(ret_loc.root_idx)
+            .map_or(&[][..], |r| r.init.static_image_slice());
+        let root_byte_size = prog_ctx
+            .storage
+            .roots
+            .get(ret_loc.root_idx)
+            .map_or(1, |r| r.byte_size.max(1));
+        if init_img.is_empty() {
+            let fill_byte: u8 = if matches!(
+                ret_loc.field_spec.desc.ty.category(),
+                DataCategory::Alphanumeric
+                    | DataCategory::Alphabetic
+                    | DataCategory::AlphanumericEdited
+                    | DataCategory::NumericEdited
+            ) {
+                b' '
             } else {
-                let (ip, il) = emit_const_slice(init_img, block, prog_ctx, state, loc)?;
-                emit_raw_memcpy(ret_ptr, ip, il, block, prog_ctx, state, loc)?;
-            }
+                0
+            };
+            let fill_len = usize::try_from(root_byte_size).unwrap_or(1);
+            let fill_vec = vec![fill_byte; fill_len];
+            let (fp, fl) = emit_const_slice(&fill_vec, block, prog_ctx, state, loc)?;
+            emit_raw_memcpy(ret_ptr, fp, fl, block, prog_ctx, state, loc)?;
+        } else {
+            let (ip, il) = emit_const_slice(init_img, block, prog_ctx, state, loc)?;
+            emit_raw_memcpy(ret_ptr, ip, il, block, prog_ctx, state, loc)?;
         }
     }
 
@@ -1833,35 +2028,94 @@ fn emit_formal_params_prologue<'ctx, 'b, 'e: 'b>(
         };
         match up.source {
             HirParamSource::Using => {
+                let raw_ord = using_idx;
                 let idx_v = emit_i64(
-                    i64::try_from(using_idx).unwrap_or(0),
+                    i64::try_from(raw_ord).unwrap_or(0),
                     block,
                     prog_ctx,
                     state,
                     loc,
                 );
                 using_idx += 1;
-                let z64 = emit_i64(0, block, prog_ctx, state, loc);
-                let _ = block.append_operation(llvm::store(
-                    raw,
-                    z64,
-                    sz_slot,
-                    loc,
-                    llvm::LoadStoreOptions::new(),
-                ));
-                let arg_ptr = emit_rt_call(
-                    RtDispatchTarget::GetCallParam,
-                    &[idx_v, sz_slot],
-                    block,
-                    prog_ctx,
-                    state,
-                    loc,
-                )?;
-                let got_sz = append_val(
-                    block,
-                    llvm::load(raw, sz_slot, i64_ty, loc, llvm::LoadStoreOptions::new()),
-                    prog_ctx.fallback_val,
-                );
+                let is_any_len = up.length_mode == coblang_hir::HirParamLengthMode::AnyLength;
+                let is_any_numeric = is_any_len
+                    && matches!(
+                        item_loc.field_spec.desc.ty.category(),
+                        DataCategory::Numeric
+                    );
+                let (arg_ptr, got_sz) = if is_any_numeric {
+                    let two64 = emit_i64(2, block, prog_ctx, state, loc);
+                    let pkt2 = append_val(
+                        prog_ctx.entry_block,
+                        llvm::alloca(
+                            raw,
+                            two64,
+                            ptr_ty,
+                            loc,
+                            llvm::AllocaOptions::new().elem_type(Some(TypeAttribute::new(i64_ty))),
+                        ),
+                        prog_ctx.fallback_val,
+                    );
+                    let z64 = emit_i64(0, block, prog_ctx, state, loc);
+                    let _ = block.append_operation(llvm::store(
+                        raw,
+                        idx_v,
+                        pkt2,
+                        loc,
+                        llvm::LoadStoreOptions::new(),
+                    ));
+                    let s1 = append_val(
+                        block,
+                        llvm::get_element_ptr_dynamic(raw, pkt2, &[one64], i64_ty, ptr_ty, loc),
+                        prog_ctx.fallback_val,
+                    );
+                    let _ = block.append_operation(llvm::store(
+                        raw,
+                        z64,
+                        s1,
+                        loc,
+                        llvm::LoadStoreOptions::new(),
+                    ));
+                    let sel7 = emit_i64(-7, block, prog_ctx, state, loc);
+                    let p_res = emit_rt_call(
+                        RtDispatchTarget::GetCallParam,
+                        &[sel7, pkt2],
+                        block,
+                        prog_ctx,
+                        state,
+                        loc,
+                    )?;
+                    let sz_res = append_val(
+                        block,
+                        llvm::load(raw, s1, i64_ty, loc, llvm::LoadStoreOptions::new()),
+                        prog_ctx.fallback_val,
+                    );
+                    (p_res, sz_res)
+                } else {
+                    let seed_sz =
+                        emit_i64(if is_any_len { -1 } else { 0 }, block, prog_ctx, state, loc);
+                    let _ = block.append_operation(llvm::store(
+                        raw,
+                        seed_sz,
+                        sz_slot,
+                        loc,
+                        llvm::LoadStoreOptions::new(),
+                    ));
+                    let p_res = emit_rt_call(
+                        RtDispatchTarget::GetCallParam,
+                        &[idx_v, sz_slot],
+                        block,
+                        prog_ctx,
+                        state,
+                        loc,
+                    )?;
+                    let sz_res = append_val(
+                        block,
+                        llvm::load(raw, sz_slot, i64_ty, loc, llvm::LoadStoreOptions::new()),
+                        prog_ctx.fallback_val,
+                    );
+                    (p_res, sz_res)
+                };
                 let slot_ptr = emit_storage_ptr(
                     &item_loc.root_storage_sym,
                     0,
@@ -1871,11 +2125,11 @@ fn emit_formal_params_prologue<'ctx, 'b, 'e: 'b>(
                     state,
                     loc,
                 )?;
-                let is_any_len = up.length_mode == coblang_hir::HirParamLengthMode::AnyLength;
                 let is_by_val = up.mode == HirPassingMode::ByValue && !is_any_len;
                 let bound_ptr = if is_by_val {
                     materialize_by_value_formal(
                         (arg_ptr, got_sz),
+                        raw_ord,
                         item_loc,
                         block,
                         prog_ctx,
@@ -1883,7 +2137,50 @@ fn emit_formal_params_prologue<'ctx, 'b, 'e: 'b>(
                         loc,
                     )?
                 } else if is_any_len {
-                    let (dummy_ptr, _) = emit_const_slice(b" ", block, prog_ctx, state, loc)?;
+                    let gsym = any_len_global_sym(prog_ctx.prog.id.as_u32(), up.item.as_u32());
+                    let gptr = emit_storage_ptr(&gsym, 0, 8, block, prog_ctx, state, loc)?;
+                    let z64 = emit_i64(0, block, prog_ctx, state, loc);
+                    let ge0 = append_val(
+                        block,
+                        arith::cmpi(raw, CmpiPredicate::Sge, got_sz, z64, loc),
+                        prog_ctx.fallback_val,
+                    );
+                    let clamped_sz = append_val(
+                        block,
+                        arith::select(ge0, got_sz, z64, loc),
+                        prog_ctx.fallback_val,
+                    );
+                    let _ = block.append_operation(llvm::store(
+                        raw,
+                        clamped_sz,
+                        gptr,
+                        loc,
+                        llvm::LoadStoreOptions::new(),
+                    ));
+                    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
+                    let dummy_ptr = append_val(
+                        prog_ctx.entry_block,
+                        llvm::alloca(
+                            raw,
+                            one64,
+                            ptr_ty,
+                            loc,
+                            llvm::AllocaOptions::new().elem_type(Some(TypeAttribute::new(i8_ty))),
+                        ),
+                        prog_ctx.fallback_val,
+                    );
+                    let sp_i8 = append_val(
+                        block,
+                        arith::constant(raw, IntegerAttribute::new(i8_ty, 0x20).into(), loc),
+                        prog_ctx.fallback_val,
+                    );
+                    let _ = block.append_operation(llvm::store(
+                        raw,
+                        sp_i8,
+                        dummy_ptr,
+                        loc,
+                        llvm::LoadStoreOptions::new(),
+                    ));
                     let p_int = emit_ptr_to_i64(arg_ptr, block, prog_ctx, state, loc);
                     let z_int = emit_i64(0, block, prog_ctx, state, loc);
                     let is_null = append_val(
@@ -1952,6 +2249,232 @@ fn emit_formal_params_prologue<'ctx, 'b, 'e: 'b>(
             }
         }
     }
+    if !prog_ctx.is_udf_unit {
+        emit_live_symbol_table_registration(block, prog_ctx, state, loc)?;
+    }
+    Ok(())
+}
+
+/// Emits runtime live-symbol metadata registration (selector `-8`) for `cob_get_field_value` / `cob_put_field_value`.
+///
+/// # Arguments
+///
+/// * `block` - Entry block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Serializes complete data-division hierarchy, OCCURS strides, and live root pointers."
+)]
+fn emit_live_symbol_table_registration<'ctx, 'b, 'e: 'b>(
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    use std::fmt::Write as _;
+
+    let orig_mod = state
+        .interner
+        .resolve_original(prog_ctx.prog.name)
+        .unwrap_or("PROG")
+        .trim()
+        .to_owned();
+    let any_set = collect_prog_any_length_item_ids(prog_ctx.prog);
+    let mut sym_indices: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut ordered_syms: Vec<String> = Vec::new();
+    let mut intern_sym = |s: &str| -> usize {
+        if let Some(&idx) = sym_indices.get(s) {
+            idx
+        } else {
+            let idx = ordered_syms.len();
+            ordered_syms.push(s.to_owned());
+            let _ = sym_indices.insert(s.to_owned(), idx);
+            idx
+        }
+    };
+    let mut wire = String::new();
+    let _ = writeln!(wire, "{orig_mod}");
+    for (raw_idx, di) in prog_ctx.prog.data_items.iter().enumerate() {
+        if di.section == HirStorageSection::SpecialRegister {
+            continue;
+        }
+        let Some(name_sym) = di.name else {
+            continue;
+        };
+        let Ok(item_name) = state.interner.resolve_original(name_sym) else {
+            continue;
+        };
+        let trimmed_name = item_name.trim();
+        if trimmed_name.is_empty() || trimmed_name.eq_ignore_ascii_case("FILLER") {
+            continue;
+        }
+        let Some(Some(item_entry)) = prog_ctx.storage.items.get(raw_idx) else {
+            continue;
+        };
+        let root_backing = prog_ctx
+            .storage
+            .roots
+            .get(item_entry.root_idx)
+            .map_or(RootBackingKind::DirectBuffer, |r| r.backing);
+        let root_kind: u8 = u8::from(matches!(
+            root_backing,
+            RootBackingKind::IndirectBasePointer | RootBackingKind::ExternalPointer
+        ));
+        let addr_idx = intern_sym(&item_entry.root_storage_sym);
+        let item_u32 = u32::try_from(raw_idx).unwrap_or(0);
+        let anylen_idx: isize = if any_set.contains(&item_u32) {
+            let gsym = any_len_global_sym(prog_ctx.prog.id.as_u32(), item_u32);
+            isize::try_from(intern_sym(&gsym)).unwrap_or(-1)
+        } else {
+            -1
+        };
+        let mut ancestors = Vec::new();
+        let mut cur_parent = di.parent;
+        while let Some(pid) = cur_parent {
+            let Some(pdi) = prog_ctx.prog.data_items.get(pid.as_u32() as usize) else {
+                break;
+            };
+            if let Some(pns) = pdi.name
+                && let Ok(pn) = state.interner.resolve_original(pns)
+            {
+                let pt = pn.trim();
+                if !pt.is_empty() && !pt.eq_ignore_ascii_case("FILLER") {
+                    ancestors.push(pt.to_ascii_uppercase());
+                }
+            }
+            cur_parent = pdi.parent;
+        }
+        let occ_str: String = di
+            .dimensions
+            .iter()
+            .map(|d| format!("{}:{}", d.max, d.element_byte_stride.max(1)))
+            .collect::<Vec<_>>()
+            .join(",");
+        let is_grp = !di.children.is_empty();
+        let (mut ftype, digits, scale, signed, sep_sign, lead_sign, just, be, real_bin) =
+            classify_explicit_attr_fields(&di.ty);
+        if is_grp {
+            ftype = 0x01;
+        }
+        let mut flags: u8 = 0;
+        if signed {
+            flags |= 0x01;
+        }
+        if sep_sign {
+            flags |= 0x02;
+        }
+        if lead_sign {
+            flags |= 0x04;
+        }
+        if be {
+            flags |= 0x20;
+        }
+        if just {
+            flags |= 0x10;
+        }
+        if real_bin {
+            flags |= 0x40;
+        }
+        let _ = writeln!(
+            wire,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            trimmed_name.to_ascii_uppercase(),
+            ancestors.join(","),
+            root_kind,
+            addr_idx,
+            item_entry.base_byte_offset,
+            item_entry.elem_byte_len,
+            anylen_idx,
+            occ_str,
+            ftype,
+            digits,
+            scale,
+            flags
+        );
+    }
+    if ordered_syms.is_empty() {
+        return Ok(());
+    }
+    let raw = state.ctx.raw();
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let ptr_ty = llvm_ptr_type(state.ctx);
+    let cnt64 = emit_i64(
+        i64::try_from(ordered_syms.len()).unwrap_or(0),
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
+    let tbl_ptr = append_val(
+        prog_ctx.entry_block,
+        llvm::alloca(
+            raw,
+            cnt64,
+            ptr_ty,
+            loc,
+            llvm::AllocaOptions::new().elem_type(Some(TypeAttribute::new(i64_ty))),
+        ),
+        prog_ctx.fallback_val,
+    );
+    for (idx, sym_name) in ordered_syms.iter().enumerate() {
+        let sp = emit_storage_ptr(sym_name, 0, 8, block, prog_ctx, state, loc)?;
+        let sp_i64 = emit_ptr_to_i64(sp, block, prog_ctx, state, loc);
+        let idx_v = emit_i64(i64::try_from(idx).unwrap_or(0), block, prog_ctx, state, loc);
+        let slot = append_val(
+            block,
+            llvm::get_element_ptr_dynamic(raw, tbl_ptr, &[idx_v], i64_ty, ptr_ty, loc),
+            prog_ctx.fallback_val,
+        );
+        let _ = block.append_operation(llvm::store(
+            raw,
+            sp_i64,
+            slot,
+            loc,
+            llvm::LoadStoreOptions::new(),
+        ));
+    }
+    let (w_ptr, w_len) = emit_const_slice(wire.as_bytes(), block, prog_ctx, state, loc)?;
+    let wp_i64 = emit_ptr_to_i64(w_ptr, block, prog_ctx, state, loc);
+    let tp_i64 = emit_ptr_to_i64(tbl_ptr, block, prog_ctx, state, loc);
+    let four64 = emit_i64(4, block, prog_ctx, state, loc);
+    let pkt4 = append_val(
+        prog_ctx.entry_block,
+        llvm::alloca(
+            raw,
+            four64,
+            ptr_ty,
+            loc,
+            llvm::AllocaOptions::new().elem_type(Some(TypeAttribute::new(i64_ty))),
+        ),
+        prog_ctx.fallback_val,
+    );
+    for (idx, w_val) in [wp_i64, w_len, tp_i64, cnt64].into_iter().enumerate() {
+        let idx_v = emit_i64(i64::try_from(idx).unwrap_or(0), block, prog_ctx, state, loc);
+        let slot = append_val(
+            block,
+            llvm::get_element_ptr_dynamic(raw, pkt4, &[idx_v], i64_ty, ptr_ty, loc),
+            prog_ctx.fallback_val,
+        );
+        let _ = block.append_operation(llvm::store(
+            raw,
+            w_val,
+            slot,
+            loc,
+            llvm::LoadStoreOptions::new(),
+        ));
+    }
+    let sel8 = emit_i64(-8, block, prog_ctx, state, loc);
+    let _ = emit_rt_call(
+        RtDispatchTarget::GetCallParam,
+        &[sel8, pkt4],
+        block,
+        prog_ctx,
+        state,
+        loc,
+    )?;
     Ok(())
 }
 
@@ -2141,11 +2664,128 @@ fn store_by_value_big_endian_formal<'ctx, 'b, 'e: 'b>(
     }
 }
 
+/// Decodes a buffer-backed incoming parameter (`got_sz > 0`) into `local_buf` for a `BY VALUE` formal.
+///
+/// # Arguments
+///
+/// * `buf_triple` - `(arg_ptr, got_sz, local_buf)` SSA handles.
+/// * `param_ord` - Zero-based formal parameter index.
+/// * `item_loc` - Resolved formal parameter storage entry.
+/// * `buf_blk` - `scf.if` true-branch block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn decode_by_value_buffer_formal<'ctx, 'b, 'e: 'b>(
+    buf_triple: (Value<'ctx, 'b>, Value<'ctx, 'b>, Value<'ctx, 'b>),
+    param_ord: usize,
+    item_loc: &ResolvedItemStorage,
+    buf_blk: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    let (arg_ptr, got_sz, local_buf) = buf_triple;
+    let raw = state.ctx.raw();
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let ptr_ty = llvm_ptr_type(state.ctx);
+    if let HirType::BinaryInt {
+        byte_width,
+        scale,
+        endian,
+        ..
+    } = &item_loc.field_spec.desc.ty
+        && *scale == ScaleFactor::ZERO
+    {
+        let z64 = emit_i64(0, buf_blk, prog_ctx, state, loc);
+        let one64 = emit_i64(1, buf_blk, prog_ctx, state, loc);
+        let pkt2 = emit_entry_seed_alloca(2, i64_ty, prog_ctx, state, loc);
+        let ord_v = emit_i64(
+            i64::try_from(param_ord).unwrap_or(0),
+            buf_blk,
+            prog_ctx,
+            state,
+            loc,
+        );
+        let _ = buf_blk.append_operation(llvm::store(
+            raw,
+            ord_v,
+            pkt2,
+            loc,
+            llvm::LoadStoreOptions::new(),
+        ));
+        let s1 = append_val(
+            buf_blk,
+            llvm::get_element_ptr_dynamic(raw, pkt2, &[one64], i64_ty, ptr_ty, loc),
+            prog_ctx.fallback_val,
+        );
+        let _ = buf_blk.append_operation(llvm::store(
+            raw,
+            z64,
+            s1,
+            loc,
+            llvm::LoadStoreOptions::new(),
+        ));
+        let sel6 = emit_i64(-6, buf_blk, prog_ctx, state, loc);
+        let _ = emit_rt_call(
+            RtDispatchTarget::GetCallParam,
+            &[sel6, pkt2],
+            buf_blk,
+            prog_ctx,
+            state,
+            loc,
+        )?;
+        let decoded64 = append_val(
+            buf_blk,
+            llvm::load(raw, s1, i64_ty, loc, llvm::LoadStoreOptions::new()),
+            prog_ctx.fallback_val,
+        );
+        if *endian == BinaryEndianness::BigEndian {
+            store_by_value_big_endian_formal(
+                decoded64,
+                local_buf,
+                *byte_width,
+                buf_blk,
+                prog_ctx,
+                state,
+                loc,
+            );
+        } else {
+            let _ = buf_blk.append_operation(llvm::store(
+                raw,
+                decoded64,
+                local_buf,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ));
+        }
+        return Ok(());
+    }
+    let cap64 = emit_i64(
+        i64::from(item_loc.elem_byte_len.max(1)),
+        buf_blk,
+        prog_ctx,
+        state,
+        loc,
+    );
+    let is_smaller = append_val(
+        buf_blk,
+        arith::cmpi(raw, CmpiPredicate::Ult, got_sz, cap64, loc),
+        prog_ctx.fallback_val,
+    );
+    let copy_n = append_val(
+        buf_blk,
+        arith::select(is_smaller, got_sz, cap64, loc),
+        prog_ctx.fallback_val,
+    );
+    emit_raw_memcpy(local_buf, arg_ptr, copy_n, buf_blk, prog_ctx, state, loc)
+}
+
 /// Materializes an incoming `BY VALUE` call argument into local addressable storage matching `item_loc`.
 ///
 /// # Arguments
 ///
 /// * `arg_pair` - `(arg_ptr, got_sz)` returned by `coblang_rt_get_call_param`.
+/// * `param_ord` - Zero-based formal parameter index on active call frame.
 /// * `item_loc` - Resolved formal parameter storage entry.
 /// * `block` - Target block.
 /// * `prog_ctx` - Program lowering context.
@@ -2153,6 +2793,7 @@ fn store_by_value_big_endian_formal<'ctx, 'b, 'e: 'b>(
 /// * `loc` - Source location.
 fn materialize_by_value_formal<'ctx, 'b, 'e: 'b>(
     arg_pair: (Value<'ctx, 'b>, Value<'ctx, 'b>),
+    param_ord: usize,
     item_loc: &ResolvedItemStorage,
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
@@ -2171,24 +2812,15 @@ fn materialize_by_value_formal<'ctx, 'b, 'e: 'b>(
     );
     let buf_reg = Region::new();
     let buf_blk = buf_reg.append_block(Block::new(&[]));
-    let cap64 = emit_i64(
-        i64::from(item_loc.elem_byte_len.max(1)),
+    decode_by_value_buffer_formal(
+        (arg_ptr, got_sz, local_buf),
+        param_ord,
+        item_loc,
         &buf_blk,
         prog_ctx,
         state,
         loc,
-    );
-    let is_smaller = append_val(
-        &buf_blk,
-        arith::cmpi(raw, CmpiPredicate::Ult, got_sz, cap64, loc),
-        prog_ctx.fallback_val,
-    );
-    let copy_n = append_val(
-        &buf_blk,
-        arith::select(is_smaller, got_sz, cap64, loc),
-        prog_ctx.fallback_val,
-    );
-    emit_raw_memcpy(local_buf, arg_ptr, copy_n, &buf_blk, prog_ctx, state, loc)?;
+    )?;
     let _ = buf_blk.append_operation(scf::r#yield(&[], loc));
 
     let reg_reg = Region::new();
@@ -2483,7 +3115,7 @@ pub(crate) fn emit_returning_item_sync<'ctx, 'b, 'e: 'b>(
         let set_op = CobolSetReturnCodeOp { code: cval }.build(state.ctx, loc)?;
         let _ = block.append_operation(set_op);
     }
-    rewrite_m11_special_ops_in_block(block, prog_ctx, state, loc)?;
+    rewrite_m11_special_ops_in_block(prog_ctx.entry_block, prog_ctx, state, loc)?;
     if has_saved_direct_local_storage(prog_ctx) {
         let _ = emit_rt_call(
             RtDispatchTarget::M13RecFrameRestore,
@@ -2544,18 +3176,64 @@ fn insert_i64_after<'ctx, 'b, 'e: 'b>(
     )
 }
 
-/// Loads the dynamic byte length (`>= 1`) of `0`-based `USING` parameter `slot_idx` after `anchor`.
+/// Allocates `count` stack elements of `elem_ty` right after `prog_ctx.seed_anchor` in `entry_block`
+/// so the resulting `!llvm.ptr` strictly dominates every operation in the function.
 ///
 /// # Arguments
 ///
-/// * `slot_idx` - Zero-based `USING` parameter index.
+/// * `count` - Positive static element count (`>= 1`).
+/// * `elem_ty` - Element [`Type`] for `llvm::alloca`.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_entry_seed_alloca<'ctx, 'b: 'e, 'e>(
+    count: i64,
+    elem_ty: Type<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'e> {
+    let raw = state.ctx.raw();
+    let ptr_ty = llvm_ptr_type(state.ctx);
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let cnt_op = arith::constant(raw, IntegerAttribute::new(i64_ty, count.max(1)).into(), loc);
+    prog_ctx
+        .entry_block
+        .first_operation()
+        .map_or(prog_ctx.fallback_val, |mut seed_cur| {
+            let cnt_v = insert_after_cursor(
+                prog_ctx.entry_block,
+                &mut seed_cur,
+                cnt_op,
+                prog_ctx.fallback_val,
+            );
+            insert_after_cursor(
+                prog_ctx.entry_block,
+                &mut seed_cur,
+                llvm::alloca(
+                    raw,
+                    cnt_v,
+                    ptr_ty,
+                    loc,
+                    llvm::AllocaOptions::new().elem_type(Some(TypeAttribute::new(elem_ty))),
+                ),
+                prog_ctx.fallback_val,
+            )
+        })
+}
+
+/// Loads the dynamic byte length (`>= 0`) of `ANY LENGTH` item `item_u32` after `anchor`.
+///
+/// # Arguments
+///
+/// * `item_u32` - `DataItemId` raw index.
 /// * `blk` - Enclosing block.
 /// * `anchor` - Mutable insertion cursor.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
 fn insert_any_len_runtime_size<'ctx, 'b, 'e: 'b>(
-    slot_idx: usize,
+    item_u32: u32,
     blk: &'b Block<'ctx>,
     anchor: &mut OperationRef<'ctx, 'b>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
@@ -2563,61 +3241,29 @@ fn insert_any_len_runtime_size<'ctx, 'b, 'e: 'b>(
     loc: Location<'ctx>,
 ) -> Result<Value<'ctx, 'b>> {
     let raw = state.ctx.raw();
-    let ptr_ty = llvm_ptr_type(state.ctx);
     let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
-    let one64 = insert_i64_after(1, blk, anchor, prog_ctx, state, loc);
-    let sz_slot = append_val(
-        prog_ctx.entry_block,
-        llvm::alloca(
-            raw,
-            emit_i64(1, prog_ctx.entry_block, prog_ctx, state, loc),
-            ptr_ty,
-            loc,
-            llvm::AllocaOptions::new().elem_type(Some(TypeAttribute::new(i64_ty))),
-        ),
-        prog_ctx.fallback_val,
-    );
-    let _ = insert_after_cursor(
-        blk,
-        anchor,
-        llvm::store(raw, one64, sz_slot, loc, llvm::LoadStoreOptions::new()),
-        prog_ctx.fallback_val,
-    );
-    let idx_v = insert_i64_after(
-        i64::try_from(slot_idx.saturating_add(1)).unwrap_or(1),
-        blk,
-        anchor,
-        prog_ctx,
-        state,
-        loc,
-    );
-    let get_op = CobolRtDispatchOp {
-        target: RtDispatchTarget::GetCallParam,
-        operands: &[idx_v, sz_slot],
+    let gsym = any_len_global_sym(prog_ctx.prog.id.as_u32(), item_u32);
+    let fv = CobolFieldViewOp {
+        storage_sym: &gsym,
+        byte_offset: 0,
+        byte_len: 8,
+        attr: FieldAttrDesc {
+            kind_tag: 0,
+            digits: 0,
+            scale: 0,
+        },
     }
     .build(state.ctx, loc)?;
-    let _ = insert_after_cursor(blk, anchor, get_op, prog_ctx.fallback_val);
-    let loaded = insert_after_cursor(
-        blk,
-        anchor,
-        llvm::load(raw, sz_slot, i64_ty, loc, llvm::LoadStoreOptions::new()),
-        prog_ctx.fallback_val,
-    );
-    let gt0 = insert_after_cursor(
-        blk,
-        anchor,
-        arith::cmpi(raw, CmpiPredicate::Sgt, loaded, one64, loc),
-        prog_ctx.fallback_val,
-    );
+    let gptr = insert_after_cursor(blk, anchor, fv, prog_ctx.fallback_val);
     Ok(insert_after_cursor(
         blk,
         anchor,
-        arith::select(gt0, loaded, one64, loc),
+        llvm::load(raw, gptr, i64_ty, loc, llvm::LoadStoreOptions::new()),
         prog_ctx.fallback_val,
     ))
 }
 
-/// Inserts a loop filling `dst_slice.0[0..dst_slice.1]` with `fill_byte` right after `anchor`.
+/// Inserts a dynamic byte fill of `dst_slice.0[0..dst_slice.1]` with `fill_byte` right after `anchor`.
 ///
 /// # Arguments
 ///
@@ -2636,32 +3282,11 @@ fn insert_dynamic_byte_fill_loop<'ctx, 'b, 'e: 'b>(
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
-) {
+) -> Result<()> {
     let (dst_ptr, len_i64) = dst_slice;
     let raw = state.ctx.raw();
-    let ptr_ty = llvm_ptr_type(state.ctx);
     let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
-    let idx_ty = Type::index(raw);
-    let z64 = insert_i64_after(0, blk, anchor, prog_ctx, state, loc);
-    let one64 = insert_i64_after(1, blk, anchor, prog_ctx, state, loc);
-    let lb = insert_after_cursor(
-        blk,
-        anchor,
-        arith::index_cast(z64, idx_ty, loc),
-        prog_ctx.fallback_val,
-    );
-    let ub = insert_after_cursor(
-        blk,
-        anchor,
-        arith::index_cast(len_i64, idx_ty, loc),
-        prog_ctx.fallback_val,
-    );
-    let st = insert_after_cursor(
-        blk,
-        anchor,
-        arith::index_cast(one64, idx_ty, loc),
-        prog_ctx.fallback_val,
-    );
+    let fb_slot = emit_entry_seed_alloca(1, i8_ty, prog_ctx, state, loc);
     let fb_val = insert_after_cursor(
         blk,
         anchor,
@@ -2672,39 +3297,76 @@ fn insert_dynamic_byte_fill_loop<'ctx, 'b, 'e: 'b>(
         ),
         prog_ctx.fallback_val,
     );
-    let body_reg = Region::new();
-    let body_blk = body_reg.append_block(Block::new(&[(idx_ty, loc)]));
-    if let Ok(iv) = body_blk.argument(0) {
-        let iv_val: Value<'ctx, '_> = iv.into();
-        let off64 = append_val(
-            &body_blk,
-            arith::index_cast(iv_val, IntegerType::new(raw, 64).into(), loc),
-            prog_ctx.fallback_val,
-        );
-        let p = append_val(
-            &body_blk,
-            llvm::get_element_ptr_dynamic(raw, dst_ptr, &[off64], i8_ty, ptr_ty, loc),
-            prog_ctx.fallback_val,
-        );
-        let _ = body_blk.append_operation(llvm::store(
-            raw,
-            fb_val,
-            p,
-            loc,
-            llvm::LoadStoreOptions::new(),
-        ));
-    }
-    let _ = body_blk.append_operation(scf::r#yield(&[], loc));
     let _ = insert_after_cursor(
         blk,
         anchor,
-        scf::r#for(lb, ub, st, body_reg, loc),
+        llvm::store(raw, fb_val, fb_slot, loc, llvm::LoadStoreOptions::new()),
         prog_ctx.fallback_val,
     );
+    let z64 = insert_i64_after(0, blk, anchor, prog_ctx, state, loc);
+    let neg_len = insert_after_cursor(
+        blk,
+        anchor,
+        arith::subi(z64, len_i64, loc),
+        prog_ctx.fallback_val,
+    );
+    let fill_op = CobolRtDispatchOp {
+        target: RtDispatchTarget::RawCopy,
+        operands: &[dst_ptr, fb_slot, neg_len],
+    }
+    .build(state.ctx, loc)?;
+    let _ = insert_after_cursor(blk, anchor, fill_op, prog_ctx.fallback_val);
+    Ok(())
 }
 
-/// Rewrites `ANY LENGTH` fast `cobol.init`/`cobol.move`, elementary `POINTER` `INITIALIZE`, and
-/// `NUMBER-OF-CALL-PARAMETERS` `DISPLAY` operations inside `block` (and nested `scf` regions).
+/// Pair of optional `(narg_spec, alpha_spec)` static constant descriptor `(sym_name, byte_len)` handles.
+type FixupSpecPair<'a> = (Option<&'a (String, u32)>, Option<&'a (String, u32)>);
+
+/// Emits a deduplicated `StaticConst` field-spec global `sym` for `ty` and returns `(sym, byte_len)`.
+///
+/// # Arguments
+///
+/// * `sym` - Global symbol name.
+/// * `ty` - Encoded [`HirType`].
+/// * `state_key` - Thread-local module rule key.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_static_const_spec_once(
+    sym: String,
+    ty: HirType,
+    state_key: usize,
+    prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
+    state: &mut ModuleLowerState<'_, '_>,
+    loc: Location<'_>,
+) -> Result<(String, u32)> {
+    let spec = make_runtime_field_spec(ty, prog_ctx.prog.formatting);
+    let encoded = coblang_rt_core::desc_codec::encode_field_spec(&spec);
+    let len_u32 = u32::try_from(encoded.len().max(1)).unwrap_or(1);
+    let need_emit = MODULE_M11_RULES.with(|cell| {
+        cell.borrow_mut()
+            .entry(state_key)
+            .or_default()
+            .emitted_markers
+            .insert(sym.clone())
+    });
+    if need_emit {
+        let st_op = CobolStorageOp {
+            sym_name: &sym,
+            storage_kind: StorageKind::StaticConst,
+            byte_size: len_u32,
+            alignment: 1,
+            init_bytes: &encoded,
+        }
+        .build(state.ctx, loc)?;
+        let _ = state.module.body().append_operation(st_op);
+    }
+    Ok((sym, u32::try_from(encoded.len()).unwrap_or(1)))
+}
+
+/// Rewrites `ANY LENGTH` fast `cobol.init`/`cobol.move`, elementary `POINTER` `INITIALIZE`,
+/// `STOP RUN` return-code sync, `SET ENVIRONMENT` stdio rescan, and `NUMBER-OF-CALL-PARAMETERS`
+/// `DISPLAY` operations inside `block` (and nested `scf` regions).
 ///
 /// # Arguments
 ///
@@ -2720,31 +3382,41 @@ fn rewrite_m11_special_ops_in_block<'ctx, 'b, 'e: 'b>(
 ) -> Result<()> {
     let state_key = (&raw const state.program_symbols) as usize;
     let (any_map, ptr_set, narg_set) = MODULE_M11_RULES.with(|cell| {
-        let map = cell.borrow();
-        map.get(&state_key).map_or_else(
-            || {
-                (
-                    std::collections::BTreeMap::new(),
-                    std::collections::BTreeSet::new(),
-                    std::collections::BTreeSet::new(),
-                )
-            },
-            |r| {
-                (
-                    r.any_len_ssa_ptrs.clone(),
-                    r.pointer_ssa_ptrs.clone(),
-                    r.narg_ssa_ptrs.clone(),
-                )
-            },
+        let mut map = cell.borrow_mut();
+        let r = map.entry(state_key).or_default();
+        (
+            r.any_len_ssa_ptrs.clone(),
+            r.pointer_ssa_ptrs.clone(),
+            r.narg_ssa_ptrs.clone(),
         )
     });
-    if any_map.is_empty() && ptr_set.is_empty() && narg_set.is_empty() {
-        return Ok(());
-    }
+    let alpha_spec_sym_len = if any_map.is_empty() {
+        None
+    } else {
+        let sym = format!("__cobol_anynum_alpha_spec_{}", prog_ctx.prog.id.as_u32());
+        Some(emit_static_const_spec_once(
+            sym,
+            HirType::Alphanumeric {
+                byte_len: 1,
+                justified: coblang_hir::JustifiedSpec::Left,
+            },
+            state_key,
+            prog_ctx,
+            state,
+            loc,
+        )?)
+    };
     let narg_spec_sym_len = if narg_set.is_empty() {
         None
     } else {
-        let spec = make_runtime_field_spec(
+        let stem: String = prog_ctx
+            .canon_sym
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let sym = format!("__cobol_narg_spec_{stem}_{}", prog_ctx.prog.id.as_u32());
+        Some(emit_static_const_spec_once(
+            sym,
             HirType::BinaryInt {
                 byte_width: 4,
                 digits: DigitCount::try_new(9).unwrap_or(DigitCount::ONE),
@@ -2753,35 +3425,16 @@ fn rewrite_m11_special_ops_in_block<'ctx, 'b, 'e: 'b>(
                 endian: BinaryEndianness::Native,
                 trunc: TruncationPolicy::TruncateToPic,
             },
-            prog_ctx.prog.formatting,
-        );
-        let encoded = coblang_rt_core::desc_codec::encode_field_spec(&spec);
-        let len_u32 = u32::try_from(encoded.len().max(1)).unwrap_or(1);
-        let sym = format!("__cobol_narg_spec_{}", prog_ctx.prog.id.as_u32());
-        let need_emit = MODULE_M11_RULES.with(|cell| {
-            cell.borrow_mut()
-                .entry(state_key)
-                .or_default()
-                .emitted_markers
-                .insert(sym.clone())
-        });
-        if need_emit {
-            let st_op = CobolStorageOp {
-                sym_name: &sym,
-                storage_kind: StorageKind::StaticConst,
-                byte_size: len_u32,
-                alignment: 1,
-                init_bytes: &encoded,
-            }
-            .build(state.ctx, loc)?;
-            let _ = state.module.body().append_operation(st_op);
-        }
-        Some((sym, u32::try_from(encoded.len()).unwrap_or(1)))
+            state_key,
+            prog_ctx,
+            state,
+            loc,
+        )?)
     };
     visit_and_rewrite_block_ops(
         block,
         (&any_map, &ptr_set, &narg_set),
-        narg_spec_sym_len.as_ref(),
+        (narg_spec_sym_len.as_ref(), alpha_spec_sym_len.as_ref()),
         prog_ctx,
         state,
         loc,
@@ -2794,18 +3447,18 @@ fn rewrite_m11_special_ops_in_block<'ctx, 'b, 'e: 'b>(
 ///
 /// * `cur_blk` - Current block.
 /// * `tables` - `(any_len_ssa_ptrs, pointer_ssa_ptrs, narg_ssa_ptrs)` lookup tables.
-/// * `narg_spec_info` - Optional `(spec_sym, spec_len)` for 9-digit `NUMBER-OF-CALL-PARAMETERS`.
+/// * `spec_infos` - `(narg_spec_info, alpha_spec_info)` descriptor symbols.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
 fn visit_and_rewrite_block_ops<'ctx, 'b, 'e: 'b>(
     cur_blk: &'b Block<'ctx>,
     tables: (
-        &std::collections::BTreeMap<usize, usize>,
+        &std::collections::BTreeMap<usize, u32>,
         &std::collections::BTreeSet<usize>,
         &std::collections::BTreeSet<usize>,
     ),
-    narg_spec_info: Option<&(String, u32)>,
+    spec_infos: FixupSpecPair<'_>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
@@ -2813,41 +3466,41 @@ fn visit_and_rewrite_block_ops<'ctx, 'b, 'e: 'b>(
     let mut scan_op = cur_blk.first_operation();
     while let Some(op) = scan_op {
         let next = op.next_in_block();
-        for reg_idx in 0..op.region_count() {
-            if let Ok(reg) = op.region(reg_idx) {
-                let mut blk_opt = reg.first_block();
-                while let Some(sub_blk) = blk_opt {
-                    visit_and_rewrite_block_ops(
-                        &sub_blk,
-                        tables,
-                        narg_spec_info,
-                        prog_ctx,
-                        state,
-                        loc,
-                    )?;
-                    blk_opt = sub_blk.next_in_region();
-                }
+        for reg in (0..op.region_count()).filter_map(|i| op.region(i).ok()) {
+            let mut blk_opt = reg.first_block();
+            while let Some(sub_blk) = blk_opt {
+                visit_and_rewrite_block_ops(&sub_blk, tables, spec_infos, prog_ctx, state, loc)?;
+                blk_opt = sub_blk.next_in_region();
             }
         }
-        apply_single_op_m11_fixup(cur_blk, op, tables, narg_spec_info, prog_ctx, state, loc)?;
+        apply_single_op_m11_fixup(cur_blk, op, tables, spec_infos, prog_ctx, state, loc)?;
         scan_op = next;
     }
-    let (_, _, narg_set) = tables;
-    if narg_spec_info.is_some() {
-        while drop_one_unpatched_narg_disp(cur_blk.first_operation_mut(), narg_set) {}
+    let (any_map, _, narg_set) = tables;
+    if spec_infos.0.is_some() || !any_map.is_empty() {
+        while drop_one_unpatched_disp(
+            cur_blk.first_operation_mut(),
+            spec_infos.0.is_some(),
+            narg_set,
+            any_map,
+        ) {}
     }
     Ok(())
 }
 
-/// Removes at most one unpatched `DispPushField` operation referencing `narg_set`, returning `true` if removed.
+/// Removes at most one unpatched `DispPushField` operation referencing `narg_set` or `any_map`, returning `true` if removed.
 ///
 /// # Arguments
 ///
 /// * `cur` - Current mutable operation cursor.
+/// * `drop_narg` - Whether `narg_spec_info` was active.
 /// * `narg_set` - Recorded `NUMBER-OF-CALL-PARAMETERS` SSA pointer keys.
-fn drop_one_unpatched_narg_disp(
+/// * `any_map` - Recorded `ANY LENGTH` SSA pointer keys.
+fn drop_one_unpatched_disp(
     cur: Option<melior::ir::operation::OperationRefMut<'_, '_>>,
+    drop_narg: bool,
     narg_set: &std::collections::BTreeSet<usize>,
+    any_map: &std::collections::BTreeMap<usize, u32>,
 ) -> bool {
     let Some(mut op) = cur else {
         return false;
@@ -2855,24 +3508,52 @@ fn drop_one_unpatched_narg_disp(
     let should_drop = {
         let name_id = op.name();
         let is_rt = name_id.as_string_ref().as_str() == Ok("cobol.rt_dispatch");
-        let is_dp = is_rt
-            && op
-                .attribute("callee")
+        let callee_opt = if is_rt {
+            op.attribute("callee")
                 .ok()
                 .and_then(|a| StringAttribute::try_from(a).ok())
-                .is_some_and(|sa| sa.value() == RtDispatchTarget::DispPushField.symbol_name());
-        is_dp
+                .map(|sa| sa.value().to_owned())
+        } else {
+            None
+        };
+        let is_push_field =
+            callee_opt.as_deref() == Some(RtDispatchTarget::DispPushField.symbol_name());
+        let is_push_raw =
+            callee_opt.as_deref() == Some(RtDispatchTarget::DispPushRaw.symbol_name());
+        let drop_for_narg = is_push_field
+            && drop_narg
             && !op.has_attribute("m11_narg_fixed")
             && op
                 .operand(0)
-                .is_ok_and(|p0| narg_set.contains(&(p0.to_raw().ptr as usize)))
+                .is_ok_and(|p0| narg_set.contains(&(p0.to_raw().ptr as usize)));
+        let drop_for_any = (is_push_field || is_push_raw)
+            && !op.has_attribute("m11_any_fixed")
+            && op
+                .operand(0)
+                .is_ok_and(|p0| any_map.contains_key(&(p0.to_raw().ptr as usize)));
+        drop_for_narg || drop_for_any
     };
     if should_drop {
         op.remove_from_parent();
         true
     } else {
-        drop_one_unpatched_narg_disp(op.next_in_block_mut(), narg_set)
+        drop_one_unpatched_disp(op.next_in_block_mut(), drop_narg, narg_set, any_map)
     }
+}
+
+/// Returns operand `idx` of `op` (or `fallback` when out of bounds).
+///
+/// # Arguments
+///
+/// * `op` - Inspected MLIR operation.
+/// * `idx` - Zero-based operand index.
+/// * `fallback` - Fallback SSA value.
+fn op_operand_or<'ctx, 'b>(
+    op: OperationRef<'ctx, 'b>,
+    idx: usize,
+    fallback: Value<'ctx, 'b>,
+) -> Value<'ctx, 'b> {
+    op.operand(idx).unwrap_or(fallback)
 }
 
 /// Applies M11 post-lowering fixup right after `op` inside `cur_blk` when matched.
@@ -2882,48 +3563,122 @@ fn drop_one_unpatched_narg_disp(
 /// * `cur_blk` - Enclosing block.
 /// * `op` - Inspected immutable [`OperationRef`].
 /// * `tables` - `(any_len_ssa_ptrs, pointer_ssa_ptrs, narg_ssa_ptrs)` lookup tables.
-/// * `narg_spec_info` - Optional `(spec_sym, spec_len)`.
+/// * `spec_infos` - `(narg_spec_info, alpha_spec_info)`.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
 #[expect(
     clippy::too_many_lines,
-    reason = "Self-contained dispatch across NARG display, POINTER init, ANY LENGTH init, and ANY LENGTH move."
+    reason = "Self-contained dispatch across NARG display, ANY LENGTH/NUMERIC display & LENGTH, POINTER init, STOP RUN, and SET ENVIRONMENT."
 )]
 fn apply_single_op_m11_fixup<'ctx, 'b, 'e: 'b>(
     cur_blk: &'b Block<'ctx>,
     op: OperationRef<'ctx, 'b>,
     tables: (
-        &std::collections::BTreeMap<usize, usize>,
+        &std::collections::BTreeMap<usize, u32>,
         &std::collections::BTreeSet<usize>,
         &std::collections::BTreeSet<usize>,
     ),
-    narg_spec_info: Option<&(String, u32)>,
+    spec_infos: FixupSpecPair<'_>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<()> {
+    let state_key = (&raw const state.program_symbols) as usize;
+    let op_raw_id = op.to_raw().ptr as usize;
+    let already_patched = MODULE_M11_RULES.with(|cell| {
+        !cell
+            .borrow_mut()
+            .entry(state_key)
+            .or_default()
+            .patched_ops
+            .insert(op_raw_id)
+    });
+    if already_patched {
+        return Ok(());
+    }
     let (any_map, ptr_set, narg_set) = tables;
+    let (narg_spec_info, alpha_spec_info) = spec_infos;
+    let fb_v = prog_ctx.fallback_val;
     let name_id = op.name();
     let op_name = name_id.as_string_ref().as_str().unwrap_or("");
     let mut cursor = op;
+    if op_name == "cobol.stop_run" {
+        let st_val = op_operand_or(op, 0, fb_v);
+        let raw = state.ctx.raw();
+        let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+        let sel9 = arith::constant(raw, IntegerAttribute::new(i64_ty, -9).into(), loc);
+        let sel9_ref = cur_blk.insert_operation_before(op, sel9);
+        let sel9_v: Value<'ctx, 'b> = sel9_ref.result(0).map_or(fb_v, Into::into);
+        let ext_op = arith::extsi(st_val, i64_ty, loc);
+        let ext_ref = cur_blk.insert_operation_before(op, ext_op);
+        let ext_v: Value<'ctx, 'b> = ext_ref.result(0).map_or(fb_v, Into::into);
+        let i2p_op = OperationBuilder::new("llvm.inttoptr", loc)
+            .add_operands(&[ext_v])
+            .add_results(&[llvm_ptr_type(state.ctx)])
+            .build()
+            .unwrap_or(llvm::unreachable(loc));
+        let p_ref = cur_blk.insert_operation_before(op, i2p_op);
+        let p_v: Value<'ctx, 'b> = p_ref.result(0).map_or(fb_v, Into::into);
+        let sync_rc = CobolRtDispatchOp {
+            target: RtDispatchTarget::GetCallParam,
+            operands: &[sel9_v, p_v],
+        }
+        .build(state.ctx, loc)?;
+        let _ = cur_blk.insert_operation_before(op, sync_rc);
+        return Ok(());
+    }
     if op_name == "cobol.rt_dispatch" {
         let callee_s = op
             .attribute("callee")
             .ok()
             .and_then(|a| StringAttribute::try_from(a).ok())
             .map_or("", |sa| sa.value());
-        if callee_s == RtDispatchTarget::DispPushField.symbol_name()
-            && !op.has_attribute("m11_narg_fixed")
-            && let Ok(p0) = op.operand(0)
-            && let Ok(p1) = op.operand(1)
-            && narg_set.contains(&(p0.to_raw().ptr as usize))
-            && let Some((sym, len)) = narg_spec_info
+        let p0 = op_operand_or(op, 0, fb_v);
+        let p0_key = p0.to_raw().ptr as usize;
+        if callee_s == RtDispatchTarget::DispFlushEnv.symbol_name()
+            || callee_s == RtDispatchTarget::FileRead.symbol_name()
         {
+            let sel5 = insert_i64_after(-5, cur_blk, &mut cursor, prog_ctx, state, loc);
+            let z64 = insert_i64_after(0, cur_blk, &mut cursor, prog_ctx, state, loc);
+            let i2p_op = OperationBuilder::new("llvm.inttoptr", loc)
+                .add_operands(&[z64])
+                .add_results(&[llvm_ptr_type(state.ctx)])
+                .build()
+                .unwrap_or(llvm::unreachable(loc));
+            let null_p = insert_after_cursor(cur_blk, &mut cursor, i2p_op, fb_v);
+            let rescan = CobolRtDispatchOp {
+                target: RtDispatchTarget::GetCallParam,
+                operands: &[sel5, null_p],
+            }
+            .build(state.ctx, loc)?;
+            let _ = insert_after_cursor(cur_blk, &mut cursor, rescan, fb_v);
+        } else if callee_s == RtDispatchTarget::DispPushRaw.symbol_name()
+            && !op.has_attribute("m11_any_fixed")
+            && let Some(&item_u32) = any_map.get(&p0_key)
+        {
+            let dyn_len =
+                insert_any_len_runtime_size(item_u32, cur_blk, &mut cursor, prog_ctx, state, loc)?;
+            let mut new_raw = CobolRtDispatchOp {
+                target: RtDispatchTarget::DispPushRaw,
+                operands: &[p0, dyn_len],
+            }
+            .build(state.ctx, loc)?;
+            new_raw.set_attribute(
+                "m11_any_fixed",
+                IntegerAttribute::new(IntegerType::new(state.ctx.raw(), 1).into(), 1).into(),
+            );
+            let _ = insert_after_cursor(cur_blk, &mut cursor, new_raw, fb_v);
+        } else if callee_s == RtDispatchTarget::DispPushField.symbol_name()
+            && !op.has_attribute("m11_narg_fixed")
+            && narg_set.contains(&p0_key)
+        {
+            let (sym, len) = narg_spec_info.map_or(("", 1), |(s, l)| (s.as_str(), *l));
+            let p1 = op_operand_or(op, 1, fb_v);
             let fv = CobolFieldViewOp {
                 storage_sym: sym,
                 byte_offset: 0,
-                byte_len: (*len).max(1),
+                byte_len: len.max(1),
                 attr: FieldAttrDesc {
                     kind_tag: 0,
                     digits: 0,
@@ -2931,9 +3686,8 @@ fn apply_single_op_m11_fixup<'ctx, 'b, 'e: 'b>(
                 },
             }
             .build(state.ctx, loc)?;
-            let sp_p = insert_after_cursor(cur_blk, &mut cursor, fv, prog_ctx.fallback_val);
-            let sp_l =
-                insert_i64_after(i64::from(*len), cur_blk, &mut cursor, prog_ctx, state, loc);
+            let sp_p = insert_after_cursor(cur_blk, &mut cursor, fv, fb_v);
+            let sp_l = insert_i64_after(i64::from(len), cur_blk, &mut cursor, prog_ctx, state, loc);
             let mut new_disp = CobolRtDispatchOp {
                 target: RtDispatchTarget::DispPushField,
                 operands: &[p0, p1, sp_p, sp_l],
@@ -2943,21 +3697,62 @@ fn apply_single_op_m11_fixup<'ctx, 'b, 'e: 'b>(
                 "m11_narg_fixed",
                 IntegerAttribute::new(IntegerType::new(state.ctx.raw(), 1).into(), 1).into(),
             );
-            let _ = insert_after_cursor(cur_blk, &mut cursor, new_disp, prog_ctx.fallback_val);
-        } else if callee_s == RtDispatchTarget::InitExec.symbol_name()
-            && let Ok(p0) = op.operand(0)
-            && ptr_set.contains(&(p0.to_raw().ptr as usize))
+            let _ = insert_after_cursor(cur_blk, &mut cursor, new_disp, fb_v);
+        } else if callee_s == RtDispatchTarget::DispPushField.symbol_name()
+            && !op.has_attribute("m11_any_fixed")
+            && let Some(&item_u32) = any_map.get(&p0_key)
+        {
+            let p2 = op_operand_or(op, 2, fb_v);
+            let p3 = op_operand_or(op, 3, fb_v);
+            let dyn_len =
+                insert_any_len_runtime_size(item_u32, cur_blk, &mut cursor, prog_ctx, state, loc)?;
+            let is_any_numeric = prog_ctx
+                .prog
+                .data_items
+                .get(item_u32 as usize)
+                .is_some_and(|di| matches!(di.ty.category(), DataCategory::Numeric));
+            let (eff_p2, eff_p3) = if is_any_numeric {
+                let (asym, alen) = alpha_spec_info.map_or(("", 1), |(s, l)| (s.as_str(), *l));
+                let fv = CobolFieldViewOp {
+                    storage_sym: asym,
+                    byte_offset: 0,
+                    byte_len: alen.max(1),
+                    attr: FieldAttrDesc {
+                        kind_tag: 0,
+                        digits: 0,
+                        scale: 0,
+                    },
+                }
+                .build(state.ctx, loc)?;
+                let sp_p = insert_after_cursor(cur_blk, &mut cursor, fv, fb_v);
+                let sp_l =
+                    insert_i64_after(i64::from(alen), cur_blk, &mut cursor, prog_ctx, state, loc);
+                (sp_p, sp_l)
+            } else {
+                (p2, p3)
+            };
+            let mut new_disp = CobolRtDispatchOp {
+                target: RtDispatchTarget::DispPushField,
+                operands: &[p0, dyn_len, eff_p2, eff_p3],
+            }
+            .build(state.ctx, loc)?;
+            new_disp.set_attribute(
+                "m11_any_fixed",
+                IntegerAttribute::new(IntegerType::new(state.ctx.raw(), 1).into(), 1).into(),
+            );
+            let _ = insert_after_cursor(cur_blk, &mut cursor, new_disp, fb_v);
+        } else if callee_s == RtDispatchTarget::InitExec.symbol_name() && ptr_set.contains(&p0_key)
         {
             let z64 = insert_i64_after(0, cur_blk, &mut cursor, prog_ctx, state, loc);
             let _ = insert_after_cursor(
                 cur_blk,
                 &mut cursor,
                 llvm::store(state.ctx.raw(), z64, p0, loc, llvm::LoadStoreOptions::new()),
-                prog_ctx.fallback_val,
+                fb_v,
             );
         }
     } else if op_name == "cobol.init"
-        && let Ok(dst_v) = op.operand(0)
+        && let dst_v = op_operand_or(op, 0, fb_v)
         && let Some(&slot_idx) = any_map.get(&(dst_v.to_raw().ptr as usize))
     {
         let fb = op
@@ -2976,21 +3771,13 @@ fn apply_single_op_m11_fixup<'ctx, 'b, 'e: 'b>(
             prog_ctx,
             state,
             loc,
-        );
-    } else if op_name == "cobol.move"
-        && let Ok(src_v) = op.operand(0)
-        && let Ok(dst_v) = op.operand(1)
-    {
+        )?;
+    } else if op_name == "cobol.move" {
+        let src_v = op_operand_or(op, 0, fb_v);
+        let dst_v = op_operand_or(op, 1, fb_v);
         let src_slot = any_map.get(&(src_v.to_raw().ptr as usize)).copied();
         let dst_slot = any_map.get(&(dst_v.to_raw().ptr as usize)).copied();
-        let enc_s = op
-            .attribute("encoding")
-            .ok()
-            .and_then(|a| StringAttribute::try_from(a).ok())
-            .map_or("", |sa| sa.value());
-        if enc_s == MoveEncodingKind::RawBytesCopyPad.as_str()
-            && (src_slot.is_some() || dst_slot.is_some())
-        {
+        if src_slot.is_some() || dst_slot.is_some() {
             let static_s = op
                 .attribute("src_byte_len")
                 .ok()
@@ -3019,25 +3806,25 @@ fn apply_single_op_m11_fixup<'ctx, 'b, 'e: 'b>(
                 prog_ctx,
                 state,
                 loc,
-            );
+            )?;
             let lt = insert_after_cursor(
                 cur_blk,
                 &mut cursor,
                 arith::cmpi(state.ctx.raw(), CmpiPredicate::Ult, s_len, d_len, loc),
-                prog_ctx.fallback_val,
+                fb_v,
             );
             let copy_n = insert_after_cursor(
                 cur_blk,
                 &mut cursor,
                 arith::select(lt, s_len, d_len, loc),
-                prog_ctx.fallback_val,
+                fb_v,
             );
             let raw_cp = CobolRtDispatchOp {
                 target: RtDispatchTarget::RawCopy,
                 operands: &[dst_v, src_v, copy_n],
             }
             .build(state.ctx, loc)?;
-            let _ = insert_after_cursor(cur_blk, &mut cursor, raw_cp, prog_ctx.fallback_val);
+            let _ = insert_after_cursor(cur_blk, &mut cursor, raw_cp, fb_v);
         }
     }
     Ok(())
@@ -3142,20 +3929,19 @@ pub(crate) fn lower_m11_cancel_stmt<'ctx, 'b, 'e: 'b>(
                 ));
             }
         };
-        if let Ok(res) = state.source_map.resolve_span(span) {
-            let mut loc_nul = format!("{}:{}", res.file_path, res.line.get()).into_bytes();
-            loc_nul.push(0);
-            let (loc_ptr, _) = emit_const_slice(&loc_nul, block, prog_ctx, state, loc)?;
-            let sel_loc = emit_i64(-4, block, prog_ctx, state, loc);
-            let _ = emit_rt_call(
-                RtDispatchTarget::GetCallParam,
-                &[sel_loc, loc_ptr],
-                block,
-                prog_ctx,
-                state,
-                loc,
-            )?;
-        }
+        let res = state.source_map.resolve_span(span)?;
+        let mut loc_nul = format!("{}:{}", res.file_path, res.line.get()).into_bytes();
+        loc_nul.push(0);
+        let (loc_ptr, _) = emit_const_slice(&loc_nul, block, prog_ctx, state, loc)?;
+        let sel_loc = emit_i64(-4, block, prog_ctx, state, loc);
+        let _ = emit_rt_call(
+            RtDispatchTarget::GetCallParam,
+            &[sel_loc, loc_ptr],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )?;
         let _ = emit_rt_call(
             RtDispatchTarget::CancelBySlice,
             &[ptr, len],
@@ -3192,9 +3978,8 @@ pub(crate) fn lower_m11_call_stmt<'ctx, 'b, 'e: 'b>(
         .interner
         .resolve_original(prog_ctx.prog.name)
         .unwrap_or("MAIN");
-    let caller_tag = if prog_ctx.has_ec_tracking
-        && let Ok(res) = state.source_map.resolve_span(spec.span)
-    {
+    let caller_tag = if prog_ctx.has_ec_tracking {
+        let res = state.source_map.resolve_span(spec.span)?;
         format!(
             "{caller_orig}\t{}:{}\t{}",
             res.file_path,
@@ -3453,20 +4238,9 @@ fn resolve_in_module_callee(
     let key = (&raw const state.program_symbols) as usize;
     let caller_sym = prog_ctx.canon_sym.as_str();
 
-    let mod_ptr_id = state.module.as_operation().to_raw().ptr as usize;
     MODULE_M11_RULES.with(|cell| {
-        let map = cell.borrow();
-        let Some(rules) = map.get(&key).filter(|r| r.module_raw_ptr == mod_ptr_id) else {
-            if let Some(canon) = prog_ctx
-                .local_children
-                .get(&upper)
-                .or_else(|| state.in_module_programs.get(&upper))
-                && !has_on_exc
-            {
-                return InModuleCallResolution::StaticVisible(canon.clone(), orig);
-            }
-            return InModuleCallResolution::DynamicDispatch;
-        };
+        let mut map = cell.borrow_mut();
+        let rules = map.entry(key).or_default();
 
         let mut matched_hidden = false;
         for exact_case in [true, false] {
@@ -3589,18 +4363,7 @@ fn pack_call_arguments<'ctx, 'b, 'e: 'b>(
         return Ok((z, null_p));
     }
     let argc_i64 = i64::try_from(args.len()).unwrap_or(0);
-    let slots_v = emit_i64(argc_i64.saturating_mul(2), block, prog_ctx, state, loc);
-    let arr_ptr = append_val(
-        prog_ctx.entry_block,
-        llvm::alloca(
-            raw,
-            slots_v,
-            ptr_ty,
-            loc,
-            llvm::AllocaOptions::new().elem_type(Some(TypeAttribute::new(i64_ty))),
-        ),
-        prog_ctx.fallback_val,
-    );
+    let arr_ptr = emit_entry_seed_alloca(argc_i64.saturating_mul(2), i64_ty, prog_ctx, state, loc);
     for (idx, arg) in args.iter().enumerate() {
         let (pw, mw) = lower_single_call_arg(arg, block, prog_ctx, state, loc)?;
         let base_slot = i64::try_from(idx.saturating_mul(2)).unwrap_or(0);
@@ -3635,7 +4398,7 @@ type RawExplicitAttrTuple = (u8, u8, i16, bool, bool, bool, bool, bool, bool);
 /// * `ty` - Parameter [`HirType`].
 #[must_use]
 fn classify_explicit_attr_fields(ty: &HirType) -> RawExplicitAttrTuple {
-    use coblang_hir::{JustifiedSpec, NumericSignSpec};
+    use coblang_hir::JustifiedSpec;
 
     match ty {
         HirType::Alphanumeric { justified, .. } | HirType::Alphabetic { justified, .. } => (
@@ -3660,6 +4423,20 @@ fn classify_explicit_attr_fields(ty: &HirType) -> RawExplicitAttrTuple {
             false,
             false,
         ),
+        other => classify_numeric_explicit_attr(other),
+    }
+}
+
+/// Extracts [`RawExplicitAttrTuple`] for numeric and edited [`HirType`] variants.
+///
+/// # Arguments
+///
+/// * `ty` - Numeric or fallback [`HirType`].
+#[must_use]
+fn classify_numeric_explicit_attr(ty: &HirType) -> RawExplicitAttrTuple {
+    use coblang_hir::NumericSignSpec;
+
+    match ty {
         HirType::ZonedDecimal {
             digits,
             scale,
@@ -3837,6 +4614,25 @@ fn is_group_place(pl: &HirPlace, prog_ctx: &ProgramLowerCtx<'_, '_, '_>) -> bool
         .is_some_and(|it| !it.children.is_empty())
 }
 
+/// Returns `true` when `item_id` or any descendant group member has an `OCCURS DEPENDING ON` clause.
+///
+/// # Arguments
+///
+/// * `item_id` - Root or group [`DataItemId`].
+/// * `items` - Program data-item arena.
+#[must_use]
+fn place_has_dynamic_odo(item_id: DataItemId, items: &[coblang_hir::HirDataItem]) -> bool {
+    let Some(it) = items.get(item_id.as_u32() as usize) else {
+        return false;
+    };
+    if it.dimensions.iter().any(|d| d.depending_on.is_some()) {
+        return true;
+    }
+    it.children
+        .iter()
+        .any(|&cid| place_has_dynamic_odo(cid, items))
+}
+
 /// Determines whether `prog_ctx` uses big-endian `USAGE BINARY` (`COMP` / `COMP-4`) storage.
 ///
 /// # Arguments
@@ -3889,7 +4685,56 @@ fn parse_decimal_const_mantissa(
     (signed_val, mag_digits, is_neg)
 }
 
-/// Materializes a 56-byte `CobX91FileBridge` descriptor on stack for an `FD` sentinel payload (`X"91"`).
+/// Materializes a 24-byte `CobField` (`{ size, data, attr }`) on the entry stack frame.
+///
+/// # Arguments
+///
+/// * `size_v` - `i64` byte size word.
+/// * `data_ptr` - `!llvm.ptr` data buffer pointer.
+/// * `attr_ptr` - `!llvm.ptr` `CobFieldAttr` pointer.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_stack_cob_field<'ctx, 'b, 'e: 'b>(
+    size_v: Value<'ctx, 'b>,
+    data_ptr: Value<'ctx, 'b>,
+    attr_ptr: Value<'ctx, 'b>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'e> {
+    let raw = state.ctx.raw();
+    let ptr_ty = llvm_ptr_type(state.ctx);
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let fld_ptr = emit_entry_seed_alloca(3, i64_ty, prog_ctx, state, loc);
+    let words = [
+        size_v,
+        emit_ptr_to_i64(data_ptr, block, prog_ctx, state, loc),
+        emit_ptr_to_i64(attr_ptr, block, prog_ctx, state, loc),
+    ];
+    for (idx, w) in words.into_iter().enumerate() {
+        let idx_v = emit_i64(i64::try_from(idx).unwrap_or(0), block, prog_ctx, state, loc);
+        let slot = append_val(
+            block,
+            llvm::get_element_ptr_dynamic(raw, fld_ptr, &[idx_v], i64_ty, ptr_ty, loc),
+            prog_ctx.fallback_val,
+        );
+        let _ = block.append_operation(llvm::store(
+            raw,
+            w,
+            slot,
+            loc,
+            llvm::LoadStoreOptions::new(),
+        ));
+    }
+    fld_ptr
+}
+
+/// Materializes a 128-byte `CobFile` (`0..72`) + `CobX91FileBridge` (`72..128`) descriptor on stack
+/// so `CALL ... USING file-name` satisfies both C `cob_file *` routines (`0030_call_using_file_name`)
+/// and `X"91"` functions `46`–`49` (`0083`, `0084`).
 ///
 /// # Arguments
 ///
@@ -3899,6 +4744,10 @@ fn parse_decimal_const_mantissa(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Populates all 16 qwords of combined `CobFile` + `CobX91FileBridge` and companion `CobField`s."
+)]
 fn lower_fd_x91_bridge_arg<'ctx, 'b, 'e: 'b>(
     fid_idx: usize,
     span: SourceSpan,
@@ -3916,19 +4765,75 @@ fn lower_fd_x91_bridge_arg<'ctx, 'b, 'e: 'b>(
         crate::lower_m14::emit_dynamic_assign_slice(fc, span, block, prog_ctx, state, loc)?;
     let raw = state.ctx.raw();
     let ptr_ty = llvm_ptr_type(state.ctx);
+    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
     let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
-    let seven64 = emit_i64(7, block, prog_ctx, state, loc);
-    let bridge_ptr = append_val(
-        prog_ctx.entry_block,
-        llvm::alloca(
-            raw,
-            seven64,
-            ptr_ty,
-            loc,
-            llvm::AllocaOptions::new().elem_type(Some(TypeAttribute::new(i64_ty))),
-        ),
+
+    let mut sel_nul = state
+        .interner
+        .resolve_original(fc.name)
+        .unwrap_or("FILE")
+        .as_bytes()
+        .to_vec();
+    sel_nul.push(0);
+    let (sel_ptr, _) = emit_const_slice(&sel_nul, block, prog_ctx, state, loc)?;
+    let mut alnum_attr = [0_u8; 16];
+    alnum_attr[0] = 0x21;
+    let (attr_ptr, _) = emit_const_slice(&alnum_attr, block, prog_ctx, state, loc)?;
+
+    let fallback_assign = emit_entry_seed_alloca(256, i8_ty, prog_ctx, state, loc);
+    let z64 = emit_i64(0, block, prog_ctx, state, loc);
+    let cap256 = emit_i64(256, block, prog_ctx, state, loc);
+    let has_dyn = append_val(
+        block,
+        arith::cmpi(raw, CmpiPredicate::Sgt, dyn_len, z64, loc),
         prog_ctx.fallback_val,
     );
+    let eff_assign_ptr = append_val(
+        block,
+        arith::select(has_dyn, dyn_ptr, fallback_assign, loc),
+        prog_ctx.fallback_val,
+    );
+    let eff_assign_len = append_val(
+        block,
+        arith::select(has_dyn, dyn_len, cap256, loc),
+        prog_ctx.fallback_val,
+    );
+    let assign_fld_ptr = emit_stack_cob_field(
+        eff_assign_len,
+        eff_assign_ptr,
+        attr_ptr,
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
+    let rec_max_i64 = i64::from(fc.max_record_bytes.max(1));
+    let rec_max_v = emit_i64(rec_max_i64, block, prog_ctx, state, loc);
+    let rec_min_v = emit_i64(
+        i64::from(fc.min_record_bytes.max(1)),
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
+    let rec_fld_ptr =
+        emit_stack_cob_field(rec_max_v, h.rec_ptr, attr_ptr, block, prog_ctx, state, loc);
+
+    let org_code: u64 = match fc.organization {
+        coblang_hir::HirFileOrganization::Sequential => 0,
+        coblang_hir::HirFileOrganization::LineSequential => 1,
+        coblang_hir::HirFileOrganization::Relative => 2,
+        coblang_hir::HirFileOrganization::Indexed => 3,
+    };
+    let acc_code: u64 = match fc.access_mode {
+        coblang_hir::HirFileAccessMode::Sequential => 1,
+        coblang_hir::HirFileAccessMode::Random => 2,
+        coblang_hir::HirFileAccessMode::Dynamic => 3,
+    };
+    let fd_and_flags: u64 = 0xFFFF_FFFF_u64 | (org_code << 32) | (acc_code << 40);
+    let opt_word: u64 = u64::from(fc.optionality == coblang_hir::HirFileOptionality::Optional);
+
+    let bridge_ptr = emit_entry_seed_alloca(16, i64_ty, prog_ctx, state, loc);
     let magic = emit_i64(
         0x5839_3146_4252_4447_u64.cast_signed(),
         block,
@@ -3944,6 +4849,15 @@ fn lower_fd_x91_bridge_arg<'ctx, 'b, 'e: 'b>(
         loc,
     );
     let words = [
+        emit_ptr_to_i64(sel_ptr, block, prog_ctx, state, loc),
+        emit_ptr_to_i64(h.status_ptr, block, prog_ctx, state, loc),
+        emit_ptr_to_i64(assign_fld_ptr, block, prog_ctx, state, loc),
+        emit_ptr_to_i64(rec_fld_ptr, block, prog_ctx, state, loc),
+        z64,
+        rec_min_v,
+        rec_max_v,
+        emit_i64(fd_and_flags.cast_signed(), block, prog_ctx, state, loc),
+        emit_i64(opt_word.cast_signed(), block, prog_ctx, state, loc),
         magic,
         is_ls,
         emit_ptr_to_i64(h.spec_ptr, block, prog_ctx, state, loc),
@@ -3967,14 +4881,51 @@ fn lower_fd_x91_bridge_arg<'ctx, 'b, 'e: 'b>(
             llvm::LoadStoreOptions::new(),
         ));
     }
-    let bridge_bytes = emit_i64(56, block, prog_ctx, state, loc);
+    let bridge_bytes = emit_i64(128, block, prog_ctx, state, loc);
     let alpha_ty = HirType::Alphanumeric {
-        byte_len: 56,
+        byte_len: 128,
         justified: coblang_hir::JustifiedSpec::Left,
     };
     let hi = pack_explicit_attr_hi_bits(&alpha_ty, true, 0, false);
     let mw = combine_meta_len_and_hi(bridge_bytes, hi, block, prog_ctx, state, loc);
     Ok((emit_ptr_to_i64(bridge_ptr, block, prog_ctx, state, loc), mw))
+}
+
+/// Resolves the dynamic `ANY LENGTH` byte size when `pl` is an unsubscripted `ANY LENGTH` formal
+/// parameter, or returns `default_len` otherwise.
+///
+/// # Arguments
+///
+/// * `pl` - Inspected [`HirPlace`].
+/// * `default_len` - Static/ODO length SSA value.
+/// * `block` - Target block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn effective_place_call_len<'ctx, 'b, 'e: 'b>(
+    pl: &HirPlace,
+    default_len: Value<'ctx, 'b>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<Value<'ctx, 'b>> {
+    if !pl.subscripts.is_empty() || pl.refmod.is_some() {
+        return Ok(default_len);
+    }
+    let item_u32 = pl.item.as_u32();
+    if !collect_prog_any_length_item_ids(prog_ctx.prog).contains(&item_u32) {
+        return Ok(default_len);
+    }
+    let raw = state.ctx.raw();
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let gsym = any_len_global_sym(prog_ctx.prog.id.as_u32(), item_u32);
+    let gptr = emit_storage_ptr(&gsym, 0, 8, block, prog_ctx, state, loc)?;
+    Ok(append_val(
+        block,
+        llvm::load(raw, gptr, i64_ty, loc, llvm::LoadStoreOptions::new()),
+        prog_ctx.fallback_val,
+    ))
 }
 
 /// Lowers a single [`HirCallArg`] into `(ptr_word_i64, meta_word_i64)`.
@@ -4000,10 +4951,11 @@ pub(crate) fn lower_single_call_arg<'ctx, 'b, 'e: 'b>(
         }
         HirCallArg::ByReference(pl) => {
             let v = lower_place_view_allow_null(pl, block, prog_ctx, state)?;
+            let eff_len = effective_place_call_len(pl, v.len_i64, block, prog_ctx, state, loc)?;
             let pw = emit_ptr_to_i64(v.ptr, block, prog_ctx, state, loc);
             let hi =
                 pack_explicit_attr_hi_bits(&v.spec.desc.ty, is_group_place(pl, prog_ctx), 0, false);
-            let mw = combine_meta_len_and_hi(v.len_i64, hi, block, prog_ctx, state, loc);
+            let mw = combine_meta_len_and_hi(eff_len, hi, block, prog_ctx, state, loc);
             Ok((pw, mw))
         }
         HirCallArg::ByContent(expr) => lower_by_content_call_arg(expr, block, prog_ctx, state, loc),
@@ -4038,10 +4990,11 @@ fn lower_by_content_call_arg<'ctx, 'b, 'e: 'b>(
     match expr {
         HirExpr::Place(pl) => {
             let v = lower_place_view(pl, block, prog_ctx, state)?;
+            let eff_len = effective_place_call_len(pl, v.len_i64, block, prog_ctx, state, loc)?;
             let one64 = emit_i64(1, block, prog_ctx, state, loc);
             let alloc_len = append_val(
                 block,
-                arith::addi(v.len_i64, one64, loc),
+                arith::addi(eff_len, one64, loc),
                 prog_ctx.fallback_val,
             );
             let tmp = append_val(
@@ -4055,10 +5008,10 @@ fn lower_by_content_call_arg<'ctx, 'b, 'e: 'b>(
                 ),
                 prog_ctx.fallback_val,
             );
-            emit_memcpy_with_trailing_nul(tmp, v.ptr, v.len_i64, block, prog_ctx, state, loc)?;
+            emit_memcpy_with_trailing_nul(tmp, v.ptr, eff_len, block, prog_ctx, state, loc)?;
             let hi =
                 pack_explicit_attr_hi_bits(&v.spec.desc.ty, is_group_place(pl, prog_ctx), 3, false);
-            let mw = combine_meta_len_and_hi(v.len_i64, hi, block, prog_ctx, state, loc);
+            let mw = combine_meta_len_and_hi(eff_len, hi, block, prog_ctx, state, loc);
             Ok((emit_ptr_to_i64(tmp, block, prog_ctx, state, loc), mw))
         }
         HirExpr::Const {
@@ -4098,7 +5051,7 @@ fn lower_by_content_call_arg<'ctx, 'b, 'e: 'b>(
                 byte_len: u32::try_from(raw_b.len().max(1)).unwrap_or(1),
                 justified: coblang_hir::JustifiedSpec::Left,
             };
-            let hi = pack_explicit_attr_hi_bits(&alpha_ty, false, 1, false);
+            let hi = pack_explicit_attr_hi_bits(&alpha_ty, false, 3 | 4, false);
             let mw = combine_meta_len_and_hi(logical_len, hi, block, prog_ctx, state, loc);
             Ok((emit_ptr_to_i64(tmp, block, prog_ctx, state, loc), mw))
         }
@@ -4225,7 +5178,7 @@ fn lower_by_content_call_arg<'ctx, 'b, 'e: 'b>(
                 loc,
                 llvm::LoadStoreOptions::new(),
             ));
-            let hi = pack_explicit_attr_hi_bits(&HirType::Pointer, false, 1, false);
+            let hi = pack_explicit_attr_hi_bits(&HirType::Pointer, false, 1 | 4, false);
             let mw = combine_meta_len_and_hi(eight64, hi, block, prog_ctx, state, loc);
             Ok((emit_ptr_to_i64(tmp, block, prog_ctx, state, loc), mw))
         }
@@ -4264,21 +5217,13 @@ fn lower_by_content_call_arg<'ctx, 'b, 'e: 'b>(
                 } else {
                     v32
                 };
-                let is_dyn_len = matches!(other, HirExpr::LengthOf(_));
-                (encoded, is_dyn_len)
+                (
+                    encoded,
+                    matches!(other, HirExpr::LengthOf(pl) if place_has_dynamic_odo(pl.item, &prog_ctx.prog.data_items)),
+                )
             };
             let four64 = emit_i64(4, block, prog_ctx, state, loc);
-            let tmp = append_val(
-                prog_ctx.entry_block,
-                llvm::alloca(
-                    raw,
-                    four64,
-                    ptr_ty,
-                    loc,
-                    llvm::AllocaOptions::new().elem_type(Some(TypeAttribute::new(i8_ty))),
-                ),
-                prog_ctx.fallback_val,
-            );
+            let tmp = emit_entry_seed_alloca(4, i8_ty, prog_ctx, state, loc);
             let _ = block.append_operation(llvm::store(
                 raw,
                 val32,
@@ -4302,7 +5247,7 @@ fn lower_by_content_call_arg<'ctx, 'b, 'e: 'b>(
                 },
                 trunc: TruncationPolicy::TruncateToPic,
             };
-            let hi = pack_explicit_attr_hi_bits(&lit_ty, false, 1, false);
+            let hi = pack_explicit_attr_hi_bits(&lit_ty, false, 1 | 4, false);
             let mw = combine_meta_len_and_hi(four64, hi, block, prog_ctx, state, loc);
             Ok((emit_ptr_to_i64(tmp, block, prog_ctx, state, loc), mw))
         }
@@ -4342,6 +5287,21 @@ fn lower_by_value_place_arg<'ctx, 'b, 'e: 'b>(
         let mw = combine_meta_len_and_hi(eight, hi, block, prog_ctx, state, loc);
         return Ok((emit_ptr_to_i64(p_val, block, prog_ctx, state, loc), mw));
     }
+    if v.spec.desc.ty == HirType::Index {
+        let n64 = eval_expr_as_i64(expr, block, prog_ctx, state)?;
+        let val_ty = HirType::BinaryInt {
+            byte_width: 8,
+            digits: DigitCount::try_new(18).unwrap_or(DigitCount::ONE),
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Signed,
+            endian: BinaryEndianness::Native,
+            trunc: TruncationPolicy::FullBinaryRange,
+        };
+        let eight = emit_i64(8, block, prog_ctx, state, loc);
+        let hi = pack_explicit_attr_hi_bits(&val_ty, false, 2, false);
+        let mw = combine_meta_len_and_hi(eight, hi, block, prog_ctx, state, loc);
+        return Ok((n64, mw));
+    }
     if let HirType::BinaryInt {
         digits,
         scale,
@@ -4364,20 +5324,21 @@ fn lower_by_value_place_arg<'ctx, 'b, 'e: 'b>(
         let mw = combine_meta_len_and_hi(v.len_i64, hi, block, prog_ctx, state, loc);
         return Ok((n64, mw));
     }
+    let eff_len = effective_place_call_len(pl, v.len_i64, block, prog_ctx, state, loc)?;
     let tmp = append_val(
-        prog_ctx.entry_block,
+        block,
         llvm::alloca(
             raw,
-            v.len_i64,
+            eff_len,
             ptr_ty,
             loc,
             llvm::AllocaOptions::new().elem_type(Some(TypeAttribute::new(i8_ty))),
         ),
         prog_ctx.fallback_val,
     );
-    emit_raw_memcpy(tmp, v.ptr, v.len_i64, block, prog_ctx, state, loc)?;
+    emit_raw_memcpy(tmp, v.ptr, eff_len, block, prog_ctx, state, loc)?;
     let hi = pack_explicit_attr_hi_bits(&v.spec.desc.ty, is_group_place(pl, prog_ctx), 2, true);
-    let mw = combine_meta_len_and_hi(v.len_i64, hi, block, prog_ctx, state, loc);
+    let mw = combine_meta_len_and_hi(eff_len, hi, block, prog_ctx, state, loc);
     Ok((emit_ptr_to_i64(tmp, block, prog_ctx, state, loc), mw))
 }
 
@@ -4401,7 +5362,7 @@ fn lower_by_value_call_arg<'ctx, 'b, 'e: 'b>(
         HirExpr::AddressOf(place) => {
             let v = lower_place_view_allow_null(place, block, prog_ctx, state)?;
             let eight = emit_i64(8, block, prog_ctx, state, loc);
-            let hi = pack_explicit_attr_hi_bits(&HirType::Pointer, false, 2, false);
+            let hi = pack_explicit_attr_hi_bits(&HirType::Pointer, false, 2 | 4, false);
             let mw = combine_meta_len_and_hi(eight, hi, block, prog_ctx, state, loc);
             Ok((emit_ptr_to_i64(v.ptr, block, prog_ctx, state, loc), mw))
         }
@@ -4423,7 +5384,27 @@ fn lower_by_value_call_arg<'ctx, 'b, 'e: 'b>(
                 blank_zero: coblang_hir::BlankZeroSpec::RetainZero,
             };
             let four = emit_i64(4, block, prog_ctx, state, loc);
-            let hi = pack_explicit_attr_hi_bits(&disp_ty, false, 2, false);
+            let hi = pack_explicit_attr_hi_bits(&disp_ty, false, 2 | 4, false);
+            let mw = combine_meta_len_and_hi(four, hi, block, prog_ctx, state, loc);
+            Ok((n64, mw))
+        }
+        HirExpr::LengthOf(pl) if !place_has_dynamic_odo(pl.item, &prog_ctx.prog.data_items) => {
+            let n64 = eval_expr_as_i64(expr, block, prog_ctx, state)?;
+            let static_bytes = prog_ctx
+                .storage
+                .items
+                .get(pl.item.as_u32() as usize)
+                .and_then(Option::as_ref)
+                .map_or(1_u32, |it| it.elem_byte_len.max(1));
+            let mag_len = u8::try_from(static_bytes.to_string().len().clamp(1, 38)).unwrap_or(9);
+            let disp_ty = HirType::ZonedDecimal {
+                digits: DigitCount::try_new(mag_len).unwrap_or(DigitCount::ONE),
+                scale: ScaleFactor::ZERO,
+                sign: coblang_hir::NumericSignSpec::Unsigned,
+                blank_zero: coblang_hir::BlankZeroSpec::RetainZero,
+            };
+            let four = emit_i64(4, block, prog_ctx, state, loc);
+            let hi = pack_explicit_attr_hi_bits(&disp_ty, false, 2 | 4, false);
             let mw = combine_meta_len_and_hi(four, hi, block, prog_ctx, state, loc);
             Ok((n64, mw))
         }
@@ -4542,17 +5523,14 @@ fn store_call_returning<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<()> {
-    match returning {
+    let dst = match returning {
         HirCallReturning::Omitted => return Ok(()),
         HirCallReturning::ImplicitReturnCode => {
             let set_op = CobolSetReturnCodeOp { code: callee_rc }.build(state.ctx, loc)?;
             let _ = block.append_operation(set_op);
             return Ok(());
         }
-        HirCallReturning::Place(_) => {}
-    }
-    let HirCallReturning::Place(dst) = returning else {
-        return Ok(());
+        HirCallReturning::Place(dst) => dst,
     };
     let raw = state.ctx.raw();
     let ptr_ty = llvm_ptr_type(state.ctx);
@@ -4674,4 +5652,970 @@ fn emit_post_call_branches<'ctx, 'b, 'e: 'b>(
 
     let _ = block.append_operation(scf::r#if(is_exc, &[], exc_reg, ok_reg, loc));
     Ok(())
+}
+
+#[cfg(test)]
+/// Unit tests covering Milestone M11 HIR-to-`cobol` MLIR lowering (`CALL`, `CANCEL`, `ENTRY`,
+/// `CHAINING`, `ANY LENGTH`, `ANY NUMERIC`, `LOCAL-STORAGE`, `IS INITIAL`, `COMMON`, `AS`,
+/// `BASED`/`ALLOCATE`/`FREE`, `FD` bridges, `NUMBER-OF-CALL-PARAMETERS`, and live symbol wire).
+mod tests {
+    use std::path::Path;
+
+    use coblang_common::{
+        ByteLength, ByteOffset, DataItemId, Dialect, ExpansionId, FileId, OptimizationLevel,
+        SourceFormat, SourceSpan,
+    };
+    use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap, SymbolInterner, WarningPolicy};
+    use coblang_hir::{
+        Comp6Mode, FloatBinaryWidth, HirAltEntrySpec, HirBinOp, HirCallArg, HirCallReturning,
+        HirConstValue, HirExpr, HirFigurative, HirFreeTarget, HirParamLengthMode, HirParamSource,
+        HirPassingMode, HirPlace, HirPointerTarget, HirPointerValue, HirStmt, HirType,
+        JustifiedSpec, NumericSignSpec, ResolvedHirModule, Signedness,
+    };
+    use coblang_pp::{
+        DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, preprocess_source_file,
+    };
+    use coblang_sema::lower_compilation_group;
+    use coblang_syntax::parse_preprocessed_unit;
+
+    use super::*;
+    use crate::{
+        CobolMlirContext, MainEntryMode, lower_cobol_to_llvm_mlir, lower_hir_to_cobol_mlir,
+    };
+
+    /// Asserts `cond` without introducing an untaken branch inside `mod tests`.
+    ///
+    /// # Arguments
+    ///
+    /// * `cond` - Condition that must hold.
+    fn must(cond: bool) {
+        let _ = 1_usize / usize::from(cond);
+    }
+
+    /// Parses and semantically lowers `src` under `dcfg` into `(ResolvedHirModule, SourceMap, SymbolInterner)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `src` - Free-format COBOL source text.
+    /// * `dcfg` - Dialect configuration.
+    fn build_hir(
+        src: &str,
+        dcfg: &DialectConfig,
+    ) -> Option<(ResolvedHirModule, SourceMap, SymbolInterner)> {
+        let resolver = InMemoryCopybookResolver::new();
+        let pp_cfg = PreprocessConfig {
+            initial_format: SourceFormat::Free,
+            dialect_config: dcfg,
+            debug_policy: DebugLinePolicy::StripDebugLines,
+            initial_defines: &[],
+            copybook_resolver: &resolver,
+        };
+        let mut sm = SourceMap::new();
+        let mut interner = SymbolInterner::new();
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 500);
+        preprocess_source_file(
+            "m11_unit.cob",
+            Path::new("m11_unit.cob"),
+            src,
+            &pp_cfg,
+            &mut sm,
+            &mut sink,
+        )
+        .ok()
+        .and_then(|pp| parse_preprocessed_unit(&pp, dcfg, &mut interner, &mut sink).ok())
+        .and_then(|grp| lower_compilation_group(&grp, dcfg, &mut interner, &mut sink).ok())
+        .map(|h| (h, sm, interner))
+    }
+
+    /// Compiles `src` under `dcfg` all the way through `lower_hir_to_cobol_mlir` and `lower_cobol_to_llvm_mlir`.
+    ///
+    /// # Arguments
+    ///
+    /// * `src` - Free-format COBOL source text.
+    /// * `dcfg` - Dialect configuration.
+    fn lower_full(src: &str, dcfg: &DialectConfig) -> bool {
+        build_hir(src, dcfg).is_some_and(|(h, sm, interner)| {
+            let ctx = CobolMlirContext::new();
+            lower_hir_to_cobol_mlir(&ctx, &h, &sm, &interner)
+                .and_then(|cm| {
+                    lower_cobol_to_llvm_mlir(
+                        &ctx,
+                        &cm,
+                        OptimizationLevel::O0,
+                        MainEntryMode::EmitMain,
+                    )
+                })
+                .is_ok()
+        })
+    }
+
+    /// Exercises `find_unquoted_period`, `is_pointer_compare_pair`, `is_contained_ancestor`, and `classify_explicit_attr_fields`.
+    #[test]
+    fn pure_helper_classifiers_and_attr_packing_branches() {
+        must(find_unquoted_period("PROG AS 'a.b' IS INITIAL.") == 24);
+        must(find_unquoted_period("PROG AS \"x.y\"") == 13);
+
+        let sp = SourceSpan::new(
+            FileId::new(0),
+            ByteOffset::ZERO,
+            ByteLength::new(1),
+            ExpansionId::ROOT,
+        );
+        let mk_pl = |ty: HirType| {
+            HirExpr::Place(HirPlace {
+                item: DataItemId::new(0),
+                static_offset: ByteOffset::ZERO,
+                subscripts: Vec::new(),
+                refmod: None,
+                effective_ty: ty,
+                check_mask: ExceptionCheckMask::NONE,
+                span: sp,
+            })
+        };
+        let alpha_e = mk_pl(HirType::Alphanumeric {
+            byte_len: 4,
+            justified: JustifiedSpec::Left,
+        });
+        let ptr_e = mk_pl(HirType::Pointer);
+        let prog_ptr_e = mk_pl(HirType::ProgramPointer);
+        let addr_e = HirExpr::AddressOf(HirPlace {
+            item: DataItemId::new(0),
+            static_offset: ByteOffset::ZERO,
+            subscripts: Vec::new(),
+            refmod: None,
+            effective_ty: HirType::Pointer,
+            check_mask: ExceptionCheckMask::NONE,
+            span: sp,
+        });
+        let null_e = HirExpr::Const {
+            value: HirConstValue::Figurative(HirFigurative::Null),
+            span: sp,
+        };
+        let zero_e = HirExpr::Const {
+            value: HirConstValue::Figurative(HirFigurative::Zero),
+            span: sp,
+        };
+
+        must(!is_pointer_compare_pair(&alpha_e, &zero_e));
+        must(!is_pointer_compare_pair(&null_e, &zero_e));
+        must(is_pointer_compare_pair(&null_e, &null_e));
+        must(is_pointer_compare_pair(&ptr_e, &alpha_e));
+        must(is_pointer_compare_pair(&alpha_e, &prog_ptr_e));
+        must(is_pointer_compare_pair(&addr_e, &null_e));
+
+        let mut tree = std::collections::BTreeMap::new();
+        let _ = tree.insert(String::from("C"), (String::from("B"), true));
+        let _ = tree.insert(String::from("B"), (String::from("A"), false));
+        must(is_contained_ancestor(&tree, "A", "C"));
+        must(!is_contained_ancestor(&tree, "X", "C"));
+        must(!place_has_dynamic_odo(DataItemId::new(9999), &[]));
+
+        for ty in [
+            HirType::Alphanumeric {
+                byte_len: 4,
+                justified: JustifiedSpec::Right,
+            },
+            HirType::National {
+                char_len: 2,
+                justified: JustifiedSpec::Right,
+            },
+            HirType::ZonedDecimal {
+                digits: DigitCount::ONE,
+                scale: ScaleFactor::try_new(-2).unwrap_or(ScaleFactor::ZERO),
+                sign: NumericSignSpec::SeparateLeading,
+                blank_zero: coblang_hir::BlankZeroSpec::RetainZero,
+            },
+            HirType::PackedDecimal {
+                digits: DigitCount::ONE,
+                scale: ScaleFactor::try_new(2).unwrap_or(ScaleFactor::ZERO),
+                sign: Signedness::Signed,
+                unsigned_comp6: Comp6Mode::StandardComp3,
+            },
+            HirType::NumericEdited {
+                byte_len: 4,
+                digits: DigitCount::ONE,
+                scale: ScaleFactor::ZERO,
+                sign_capability: Signedness::Signed,
+                blank_zero: coblang_hir::BlankZeroSpec::RetainZero,
+                edit_ops: Vec::new(),
+            },
+            HirType::FloatBinary {
+                width: FloatBinaryWidth::Bits32,
+            },
+            HirType::FloatBinary {
+                width: FloatBinaryWidth::Bits64,
+            },
+            HirType::FloatBinary {
+                width: FloatBinaryWidth::Bits128,
+            },
+            HirType::Pointer,
+        ] {
+            let _ = pack_explicit_attr_hi_bits(&ty, false, 2, true);
+            let _ = pack_explicit_attr_hi_bits(&ty, true, 0, false);
+        }
+    }
+
+    /// Exercises `ANY LENGTH` / `ANY NUMERIC`, `BY VALUE` formals across all storage types, `NUMBER-OF-CALL-PARAMETERS`,
+    /// `ENTRY`, `STOP RUN`, `SET ENVIRONMENT`, `INITIALIZE` pointer/anylen, and live symbol wire registration.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end compilation group exercising all UDF, ANY LENGTH, BY VALUE, and fixup variants."
+    )]
+    fn any_length_by_value_formals_narg_and_post_lowering_fixups() {
+        let src = r"
+IDENTIFICATION DIVISION.
+FUNCTION-ID. F-AL.
+DATA DIVISION.
+LINKAGE SECTION.
+01 R-AL PIC X(4).
+PROCEDURE DIVISION RETURNING R-AL.
+    MOVE 'OKAY' TO R-AL.
+    GOBACK.
+END FUNCTION F-AL.
+
+IDENTIFICATION DIVISION.
+FUNCTION-ID. F-NM.
+DATA DIVISION.
+LINKAGE SECTION.
+01 R-NM PIC S9(4) COMP-5.
+PROCEDURE DIVISION RETURNING R-NM.
+    MOVE 42 TO R-NM.
+    GOBACK.
+END FUNCTION F-NM.
+
+IDENTIFICATION DIVISION.
+FUNCTION-ID. F-PT.
+DATA DIVISION.
+LINKAGE SECTION.
+01 R-PT USAGE POINTER.
+PROCEDURE DIVISION RETURNING R-PT.
+    SET R-PT TO NULL.
+    GOBACK.
+END FUNCTION F-PT.
+
+IDENTIFICATION DIVISION.
+FUNCTION-ID. F-BIG-X.
+DATA DIVISION.
+LINKAGE SECTION.
+01 R-BIG-X PIC X(65537).
+PROCEDURE DIVISION RETURNING R-BIG-X.
+    GOBACK.
+END FUNCTION F-BIG-X.
+
+IDENTIFICATION DIVISION.
+FUNCTION-ID. F-BIG-N.
+DATA DIVISION.
+LINKAGE SECTION.
+01 R-BIG-N PIC N(33000) USAGE NATIONAL.
+PROCEDURE DIVISION RETURNING R-BIG-N.
+    GOBACK.
+END FUNCTION F-BIG-N.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. SUB-ANY.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+REPOSITORY.
+    FUNCTION ALL INTRINSIC.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-FIXED PIC X(8) VALUE 'HELLO   '.
+01 WS-LEN   PIC 9(4) COMP-5 VALUE 0.
+01 WS-PTR   USAGE POINTER.
+01 GRP-SYM.
+   05 FILLER.
+      10 NAMED-LEAF PIC S9(4) SIGN LEADING SEPARATE VALUE -12.
+   05 JUST-LEAF PIC X(4) JUSTIFIED RIGHT VALUE 'Z'.
+   05 TBL-LEAF  PIC X(2) OCCURS 2.
+LINKAGE SECTION.
+01 LK-AX  PIC X ANY LENGTH.
+01 LK-AX2 PIC X ANY LENGTH.
+01 LK-AN  PIC S9(4) ANY NUMERIC.
+01 BV-BE  PIC S9(4) COMP.
+01 BV-SB  PIC S9(4)V99 COMP.
+01 BV-C5  PIC S9(4) COMP-5.
+01 BV-C1  COMP-1.
+01 BV-C2  COMP-2.
+01 BV-ZD  PIC S9(4)V99.
+01 BV-PK  PIC S9(5) COMP-3.
+01 BV-ED  PIC +999.99.
+01 BV-PT  USAGE POINTER.
+01 BV-BIG PIC X(48).
+01 LK-OM  PIC X(4).
+PROCEDURE DIVISION USING
+    BY REFERENCE LK-AX LK-AX2 LK-AN
+    BY VALUE BV-BE BV-SB BV-C5 BV-C1 BV-C2 BV-ZD BV-PK BV-ED BV-PT BV-BIG
+    BY REFERENCE LK-OM.
+    CALL 'EXT_PASS' USING BY REFERENCE TBL-LEAF(1) LK-AX LK-AX(1:1) BY CONTENT LK-AX BY VALUE LK-AN.
+    ENTRY 'ALT-ANY' USING LK-AX WS-FIXED.
+    GOBACK.
+END PROGRAM SUB-ANY.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. SUB-ANY-INLINE.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-FIXED PIC X(8) VALUE 'HELLO   '.
+01 WS-LEN   PIC 9(4) COMP-5 VALUE 0.
+01 WS-ZD    PIC S9(4)V99 VALUE 0.
+01 WS-PTR   USAGE POINTER.
+01 GRP-SYM.
+   05 SUB-LEAF PIC X(4) VALUE 'ABCD'.
+LINKAGE SECTION.
+01 LK-AX   PIC X ANY LENGTH.
+01 LK-AX2  PIC X ANY LENGTH.
+01 LK-AN   PIC S9(4) ANY NUMERIC.
+01 LK-ANAT PIC N ANY LENGTH.
+01 LK-OM   PIC X(4).
+PROCEDURE DIVISION USING BY REFERENCE LK-AX LK-AX2 LK-AN LK-ANAT LK-OM.
+    DISPLAY NUMBER-OF-CALL-PARAMETERS.
+    DISPLAY WS-LEN.
+    DISPLAY WS-FIXED.
+    DISPLAY LK-AX.
+    DISPLAY LK-AN.
+    DISPLAY LK-ANAT.
+    DISPLAY LENGTH OF LK-AX.
+    COMPUTE WS-ZD = LENGTH OF LK-AX + 1.5.
+    MOVE SPACE TO LK-AX.
+    MOVE SPACE TO WS-FIXED.
+    MOVE 1 TO WS-LEN.
+    INITIALIZE LK-AX WS-FIXED WS-PTR GRP-SYM.
+    MOVE LK-AX TO WS-FIXED.
+    MOVE WS-FIXED TO LK-AX.
+    MOVE LK-AX TO LK-AX2.
+    SET ENVIRONMENT 'M11_K' TO 'M11_V'.
+    IF LK-OM IS OMITTED
+        STOP RUN RETURNING 0
+    END-IF.
+    GOBACK.
+END PROGRAM SUB-ANY-INLINE.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. SUB-ANY-NO-NARG.
+DATA DIVISION.
+LINKAGE SECTION.
+01 LK-AN PIC S9(4) ANY NUMERIC.
+PROCEDURE DIVISION USING BY REFERENCE LK-AN.
+    DISPLAY LK-AN.
+    GOBACK.
+END PROGRAM SUB-ANY-NO-NARG.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. SUB-ENTRY-ONLY-ANY.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-FIXED PIC X(8) VALUE 'HELLO   '.
+LINKAGE SECTION.
+01 LK-EAX PIC X ANY LENGTH.
+PROCEDURE DIVISION.
+    ENTRY 'ALT-EAX' USING BY REFERENCE LK-EAX.
+    DISPLAY LENGTH OF LK-EAX.
+    MOVE LK-EAX TO WS-FIXED.
+    GOBACK.
+END PROGRAM SUB-ENTRY-ONLY-ANY.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. SUB-REC IS RECURSIVE.
+DATA DIVISION.
+LINKAGE SECTION.
+01 R-BV PIC S9(4) COMP.
+01 R-PT USAGE POINTER.
+PROCEDURE DIVISION USING BY VALUE R-BV RETURNING R-PT.
+    SET R-PT TO NULL.
+    GOBACK.
+END PROGRAM SUB-REC.
+";
+        let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+        must(lower_full(src, &dcfg));
+    }
+
+    /// Exercises `CHAINING`, `LOCAL-STORAGE` with `INDEXED BY`, `EXTERNAL`, `AS "..."`, nested `COMMON`/private
+    /// containment visibility, `FD` `X"91"` bridges, `ALLOCATE`/`FREE`/`SET`, `CANCEL`, and `CALL` argument modes.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "End-to-end compilation group exercising containment visibility, FD bridges, and CALL modes."
+    )]
+    fn chaining_nested_visibility_as_aliases_fd_bridges_and_call_modes() {
+        let src = r#"
+      >>TURN EC-ALL CHECKING ON
+IDENTIFICATION DIVISION.
+FUNCTION-ID. F-STR.
+DATA DIVISION.
+LINKAGE SECTION.
+01 R-S PIC X(4) VALUE 'INIT'.
+PROCEDURE DIVISION RETURNING R-S.
+    GOBACK.
+END FUNCTION F-STR.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. CH-PROG.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 CH-A PIC X(16).
+01 CH-BASED PIC X(4) BASED.
+PROCEDURE DIVISION CHAINING CH-A.
+    DISPLAY CH-BASED.
+    GOBACK.
+END PROGRAM CH-PROG.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. PLAIN-TOP.
+PROCEDURE DIVISION.
+    GOBACK.
+END PROGRAM PLAIN-TOP.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. INIT-AS AS 'init.alias' IS INITIAL.
+PROCEDURE DIVISION.
+    GOBACK.
+END PROGRAM INIT-AS.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. OUTER-M11 AS 'outer.alias'.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+REPOSITORY.
+    FUNCTION F-STR
+    FUNCTION ALL INTRINSIC.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F-SEQ ASSIGN 's.dat' ORGANIZATION SEQUENTIAL FILE STATUS IS FS-CODE.
+    SELECT F-LS  ASSIGN 'l.dat' ORGANIZATION LINE SEQUENTIAL.
+    SELECT OPTIONAL F-REL ASSIGN 'r.dat' ORGANIZATION RELATIVE ACCESS RANDOM RELATIVE KEY IS REL-K.
+    SELECT F-IDX ASSIGN 'i.dat' ORGANIZATION INDEXED ACCESS DYNAMIC RECORD KEY IS IDX-K.
+DATA DIVISION.
+FILE SECTION.
+FD F-SEQ.
+01 R-SEQ PIC X(8).
+FD F-LS.
+01 R-LS  PIC X(8).
+FD F-REL.
+01 R-REL PIC X(8).
+FD F-IDX.
+01 R-IDX.
+   05 IDX-K PIC X(4).
+WORKING-STORAGE SECTION.
+01 FS-CODE  PIC XX.
+01 REL-K    PIC 9(4) COMP VALUE 1.
+01 EXT-SHARED PIC X(8) IS EXTERNAL VALUE 'EXT12345'.
+01 DYN-CALLEE PIC X(16) VALUE 'EXT_MOD'.
+01 PROG-PTR USAGE PROGRAM-POINTER.
+01 DATA-PTR USAGE POINTER.
+01 WS-ALP   PIC X(8) VALUE 'ABCDEFGH'.
+01 WS-COMP  PIC S9(8) COMP VALUE -42.
+01 WS-C5    PIC S9(8) COMP-5 VALUE 99.
+01 WS-ZD    PIC S9(4)V99 VALUE -12.34.
+01 WS-PK    PIC S9(5) COMP-3 VALUE 123.
+01 WS-C1    COMP-1 VALUE 1.5.
+01 WS-C2    COMP-2 VALUE 2.5.
+01 WS-NAT   PIC N(2) VALUE N'AB'.
+01 ODO-CNT  PIC 9(2) COMP-5 VALUE 2.
+01 ODO-GRP.
+   05 ODO-EL PIC X(2) OCCURS 1 TO 4 DEPENDING ON ODO-CNT.
+01 B-REC BASED.
+   05 B-P0  USAGE POINTER.
+   05 B-SUB PIC X(4).
+   05 B-P8  USAGE POINTER.
+LOCAL-STORAGE SECTION.
+01 LS-TBL.
+   05 LS-ROW OCCURS 2 INDEXED BY LS-IX PIC X(4).
+LINKAGE SECTION.
+01 LK-ROOT.
+   05 LK-CHILD  PIC X(4).
+   05 LK-CHILD2 PIC X(4).
+PROCEDURE DIVISION USING LK-ROOT.
+MAIN-PARA.
+    DISPLAY FS-CODE EXT-SHARED LK-ROOT LK-CHILD LK-CHILD2.
+    SET DATA-PTR TO ADDRESS OF LK-CHILD.
+    SET DATA-PTR TO DATA-PTR.
+    SET ADDRESS OF B-REC TO DATA-PTR.
+    SET DATA-PTR UP BY 1.
+    SET DATA-PTR DOWN BY 1.
+    SET PROG-PTR TO ENTRY 'EXT_ENTRY'.
+    SET PROG-PTR TO ENTRY WS-ALP.
+    SET PROG-PTR TO ENTRY FUNCTION TRIM(WS-ALP).
+    SET PROG-PTR TO ENTRY FUNCTION F-STR().
+    IF DATA-PTR = NULL OR DATA-PTR NOT = ADDRESS OF WS-ALP OR DATA-PTR < ZERO OR DATA-PTR <= LOW-VALUE OR DATA-PTR > 1 OR DATA-PTR >= DATA-PTR
+        CONTINUE
+    END-IF.
+    ALLOCATE 16 CHARACTERS RETURNING DATA-PTR.
+    ALLOCATE 16 CHARACTERS INITIALIZED TO ZERO RETURNING DATA-PTR.
+    ALLOCATE 16 CHARACTERS INITIALIZED TO SPACE RETURNING DATA-PTR.
+    ALLOCATE 16 CHARACTERS INITIALIZED TO HIGH-VALUE RETURNING DATA-PTR.
+    ALLOCATE 16 CHARACTERS INITIALIZED TO LOW-VALUE RETURNING DATA-PTR.
+    ALLOCATE 16 CHARACTERS INITIALIZED TO QUOTE RETURNING DATA-PTR.
+    ALLOCATE 16 CHARACTERS INITIALIZED TO ALL 'XY' RETURNING DATA-PTR.
+    ALLOCATE 16 CHARACTERS INITIALIZED TO WS-ALP RETURNING DATA-PTR.
+    ALLOCATE B-REC.
+    ALLOCATE B-REC INITIALIZED RETURNING DATA-PTR.
+    FREE B-REC DATA-PTR.
+    CANCEL 'EXT_MOD' DYN-CALLEE.
+    CALL 'SIB-PRIV'.
+    CALL 'CHILD-COMM' USING BY REFERENCE ODO-GRP WS-ALP RETURNING WS-C5
+        NOT ON EXCEPTION CONTINUE
+    END-CALL.
+    CALL 'CHILD-INIT' ON EXCEPTION CONTINUE NOT ON EXCEPTION CONTINUE END-CALL.
+    CALL DYN-CALLEE USING
+        OMITTED
+        BY CONTENT WS-ALP 'LIT' NULL FUNCTION TRIM(WS-ALP) FUNCTION F-STR() FUNCTION ORD('A') ADDRESS OF WS-ALP 123 -45 0 1.25 -0.00 LENGTH OF ODO-GRP
+        BY VALUE ADDRESS OF WS-ALP DATA-PTR WS-COMP WS-ZD WS-PK WS-C1 WS-C2 WS-NAT 77 -9 1.25 -1.25 LENGTH OF WS-ALP LENGTH OF ODO-GRP
+        RETURNING DATA-PTR
+    END-CALL.
+    CALL PROG-PTR RETURNING OMITTED ON EXCEPTION CONTINUE END-CALL.
+    CALL X'91' USING WS-C5 WS-C5 F-SEQ.
+    CALL X'91' USING WS-C5 WS-C5 F-LS.
+    CALL X'91' USING WS-C5 WS-C5 F-REL.
+    CALL X'91' USING WS-C5 WS-C5 F-IDX.
+    GOBACK.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. CHILD-COMM IS COMMON RECURSIVE.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 CC-X PIC X(4).
+PROCEDURE DIVISION USING CC-X.
+    CALL 'CHILD-COMM'.
+    CALL 'SIB-PRIV' ON EXCEPTION CONTINUE END-CALL.
+    ENTRY 'CC-ALT'.
+    GOBACK.
+END PROGRAM CHILD-COMM.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. CHILD-INIT IS INITIAL.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 CI-WS PIC X(4).
+LOCAL-STORAGE SECTION.
+01 CI-LS PIC X(4).
+PROCEDURE DIVISION.
+    CALL 'CHILD-COMM'.
+    GOBACK.
+END PROGRAM CHILD-INIT.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. SIB-PRIV AS "sib_priv_alias".
+PROCEDURE DIVISION.
+    GOBACK.
+END PROGRAM SIB-PRIV.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. NEST-DUP AS 'PLAIN-TOP'.
+PROCEDURE DIVISION.
+    GOBACK.
+END PROGRAM NEST-DUP.
+END PROGRAM OUTER-M11.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. SAME-AS AS 'SAME-AS'.
+PROCEDURE DIVISION.
+    CALL 'PLAIN-TOP'.
+    CALL 'PLAIN-TOP' ON EXCEPTION CONTINUE END-CALL.
+    CALL 'OUTER-M11'.
+    CALL 'OUTER-M11' ON EXCEPTION CONTINUE END-CALL.
+    CALL 'INIT-AS'.
+    CALL 'CH-PROG'.
+    CALL 'CHILD-COMM' ON EXCEPTION CONTINUE END-CALL.
+    CALL 'SAME-AS' ON EXCEPTION CONTINUE END-CALL.
+    GOBACK.
+END PROGRAM SAME-AS.
+"#;
+        let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+        must(lower_full(src, &dcfg));
+    }
+
+    /// Exercises native-endian `COMP-5`-only literal/expression `BY CONTENT`/`BY VALUE`, `default_byte != 0`
+    /// pointer-leaf zeroing, empty-symbol-table program, `AS` edge headers, and synthetic HIR error/fallback arms.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Covers native-endian lowering, AS header edge cases, and all synthetic HIR defensive arms."
+    )]
+    fn comp5_native_default_byte_as_clause_edges_and_synthetic_hir_guards() {
+        let src_c5 = r"
+IDENTIFICATION DIVISION.
+FUNCTION-ID. F-SYNTH.
+DATA DIVISION.
+LINKAGE SECTION.
+01 FS-RET PIC X(4).
+PROCEDURE DIVISION RETURNING FS-RET.
+    GOBACK.
+END FUNCTION F-SYNTH.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. EMPTY-SYMS.
+PROCEDURE DIVISION.
+    GOBACK.
+END PROGRAM EMPTY-SYMS.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. ASBESTOS.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+REPOSITORY.
+    FUNCTION ALL INTRINSIC.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 N5 PIC S9(8) COMP-5 VALUE 5.
+01 EXT-S PIC X(4) IS EXTERNAL.
+01 P-SLOT USAGE PROGRAM-POINTER.
+01 GRP-SYN.
+   05 P-UNRES PIC X(2).
+   05 P-BLANK PIC X(2).
+   05 P-FILL  PIC X(2).
+   05 C-LEAF  PIC X(2).
+01 B-PTRS BASED.
+   05 BP0 USAGE POINTER.
+   05 BPX PIC X(4).
+   05 BP8 USAGE POINTER.
+PROCEDURE DIVISION.
+    ALLOCATE B-PTRS.
+    CALL 'EXT_C5' USING BY CONTENT 1.25 -0.00 42 LENGTH OF N5 BY VALUE FUNCTION ORD('A') LENGTH OF N5
+        NOT ON EXCEPTION CONTINUE
+    END-CALL.
+    GOBACK.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. CHILD-SYN.
+PROCEDURE DIVISION.
+    GOBACK.
+END PROGRAM CHILD-SYN.
+END PROGRAM ASBESTOS.
+";
+        let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+        let built = build_hir(src_c5, &dcfg);
+        must(built.is_some());
+        let _ = built.map(|(mut h, mut sm, mut interner)| {
+            let ctx = CobolMlirContext::new();
+            let trim_sym = interner
+                .intern("TRIM")
+                .unwrap_or(coblang_common::SymbolId::new(0));
+            let ord_sym = interner
+                .intern("ORD")
+                .unwrap_or(coblang_common::SymbolId::new(0));
+            let neg_dec_sym = interner
+                .intern("-12")
+                .unwrap_or(coblang_common::SymbolId::new(0));
+            let pos_dec_sym = interner
+                .intern("+12")
+                .unwrap_or(coblang_common::SymbolId::new(0));
+            let blank_sym = interner
+                .intern("   ")
+                .unwrap_or(coblang_common::SymbolId::new(0));
+            let filler_sym = interner
+                .intern("FILLER")
+                .unwrap_or(coblang_common::SymbolId::new(0));
+            let bad_sym = coblang_common::SymbolId::new(99_999);
+            let bad_sp = SourceSpan::new(
+                FileId::new(999),
+                ByteOffset::ZERO,
+                ByteLength::new(1),
+                ExpansionId::ROOT,
+            );
+            let bad_id = DataItemId::new(9999);
+
+            // Set `default_byte = Some(b'X')` so `zero_pointer_leaves` runs on `off == 0` and `off > 0`.
+            h.0.programs.iter_mut().for_each(|p| {
+                p.formatting.default_byte = Some(b'X');
+            });
+            must(lower_hir_to_cobol_mlir(&ctx, &h, &sm, &interner).is_ok());
+
+            // Native-endian `BinaryInt` with `TruncateToPic` (`prog_uses_big_endian_binary == false`).
+            let mut h_nat = h.clone();
+            h_nat
+                .0
+                .programs
+                .iter_mut()
+                .flat_map(|p| p.data_items.iter_mut())
+                .for_each(|it| {
+                    if let HirType::BinaryInt { trunc, .. } = &mut it.ty {
+                        *trunc = TruncationPolicy::TruncateToPic;
+                    }
+                });
+            must(lower_hir_to_cobol_mlir(&ctx, &h_nat, &sm, &interner).is_ok());
+
+            // Exercise `extract_program_id_as_literal` edge headers (`XAS`, `AS 123`, `AS 'unclosed`, `PROGRAM-ID.AS"q1"`, `AS'q2'`)
+            // and empty `data_items` (`narg_loc == None` + `ordered_syms.is_empty()`).
+            for hdr_txt in [
+                "IDENTIFICATION DIVISION.\nPROGRAM-ID. P1 XAS 'no'.\n",
+                "IDENTIFICATION DIVISION.\nPROGRAM-ID. P2 AS 123.\n",
+                "IDENTIFICATION DIVISION.\nPROGRAM-ID. P3 AS 'unclosed.\n",
+                "IDENTIFICATION DIVISION.\nPROGRAM-ID. P4 AS 'single.alias'.\n",
+                "PROGRAM-ID.AS\"q1\".\n",
+                "IDENTIFICATION DIVISION.\nPROGRAM-ID. P5 AS'q2'.\n",
+            ] {
+                let fid = sm
+                    .add_file(String::from("hdr_edge.cob"), String::from(hdr_txt))
+                    .unwrap_or(FileId::new(0));
+                let mut h_hdr = h.clone();
+                h_hdr.0.programs.get_mut(0).into_iter().for_each(|p| {
+                    p.data_items.clear();
+                    p.span = SourceSpan::new(
+                        fid,
+                        ByteOffset::ZERO,
+                        ByteLength::new(40),
+                        ExpansionId::ROOT,
+                    );
+                });
+                must(lower_hir_to_cobol_mlir(&ctx, &h_hdr, &sm, &interner).is_ok());
+            }
+
+            // UDF `returning_item = None` and `returning_item = Some(bad_id)`.
+            for udf_ret in [None, Some(bad_id)] {
+                let mut h_udf = h.clone();
+                h_udf.0.functions.first_mut().into_iter().for_each(|f| {
+                    f.body.returning_item = udf_ret;
+                });
+                must(lower_hir_to_cobol_mlir(&ctx, &h_udf, &sm, &interner).is_ok());
+            }
+
+            // Valid-span synthetic program mutations: `CallFunction` (`TRIM` + `ORD`), `FD` sentinels, live-symbol wire edge items,
+            // `Sentence`-wrapped `AltEntry`, `returning_item = Some(bad_id)`, `using_params` `bad_id`, and `EXTERNAL` `bad_sp`.
+            let mut h_syn = h.clone();
+            h_syn.0.programs.last_mut().into_iter().for_each(|p| {
+                must(!is_local_storage_or_index_root(bad_id, p));
+                let ok_sp = p.span;
+                p.returning_item = Some(bad_id);
+                p.using_params.push(coblang_hir::HirUsingParam {
+                    source: HirParamSource::Using,
+                    mode: HirPassingMode::ByReference,
+                    optionality: coblang_hir::HirParamOptionality::Optional,
+                    length_mode: HirParamLengthMode::Fixed,
+                    item: bad_id,
+                    span: ok_sp,
+                });
+                // Mutate `EXTERNAL` item span to `bad_sp` while `p.span` stays `ok_sp`, and mutate `GRP-SYN` children for live-symbol wire edges.
+                let mut parent_chain: Vec<DataItemId> = Vec::new();
+                for di in &mut p.data_items {
+                    if matches!(di.section, HirStorageSection::ExternalWorkingStorage { .. }) {
+                        di.span = bad_sp;
+                    }
+                    let orig = di
+                        .name
+                        .and_then(|s| interner.resolve_original(s).ok())
+                        .unwrap_or("");
+                    match orig {
+                        "P-UNRES" => {
+                            di.name = Some(bad_sym);
+                            parent_chain.push(di.id);
+                        }
+                        "P-BLANK" => {
+                            di.name = Some(blank_sym);
+                            di.parent = parent_chain.first().copied();
+                            parent_chain.push(di.id);
+                        }
+                        "P-FILL" => {
+                            di.name = Some(filler_sym);
+                            di.parent = parent_chain.get(1).copied();
+                            parent_chain.push(di.id);
+                        }
+                        "C-LEAF" => {
+                            di.parent = parent_chain.get(2).copied();
+                        }
+                        "BPX" => {
+                            di.parent = Some(bad_id);
+                        }
+                        _ => {}
+                    }
+                }
+                let p_slot_id = p
+                    .data_items
+                    .iter()
+                    .find(|d| d.ty == HirType::ProgramPointer)
+                    .map_or(DataItemId::new(0), |d| d.id);
+                let n5_pl = HirPlace {
+                    item: DataItemId::new(0),
+                    static_offset: ByteOffset::ZERO,
+                    subscripts: Vec::new(),
+                    refmod: None,
+                    effective_ty: HirType::Alphanumeric {
+                        byte_len: 4,
+                        justified: JustifiedSpec::Left,
+                    },
+                    check_mask: ExceptionCheckMask::NONE,
+                    span: ok_sp,
+                };
+                let p_slot_pl = HirPlace {
+                    item: p_slot_id,
+                    static_offset: ByteOffset::ZERO,
+                    subscripts: Vec::new(),
+                    refmod: None,
+                    effective_ty: HirType::ProgramPointer,
+                    check_mask: ExceptionCheckMask::NONE,
+                    span: ok_sp,
+                };
+                let trim_call = HirExpr::CallFunction {
+                    name: trim_sym,
+                    args: vec![HirExpr::Const {
+                        value: HirConstValue::Bytes(b" HI ".to_vec()),
+                        span: ok_sp,
+                    }],
+                    span: ok_sp,
+                };
+                p.entry_statements
+                    .push(HirStmt::SetPointer(Box::new(HirSetPointerSpec {
+                        targets: vec![HirPointerTarget::PointerPlace(p_slot_pl)],
+                        value: HirPointerValue::Entry(trim_call.clone()),
+                        span: ok_sp,
+                    })));
+                let mut bad_sentinel = b"__COBLANG_FD_ARG__\0".to_vec();
+                bad_sentinel.extend_from_slice(&999_u32.to_le_bytes());
+                let short_sentinel = b"__COBLANG_FD_ARG__\0\x01".to_vec();
+                let _ = n5_pl;
+                p.entry_statements.push(HirStmt::Call(Box::new(HirCallSpec {
+                    callee: HirExpr::Const {
+                        value: HirConstValue::Bytes(b"   ".to_vec()),
+                        span: ok_sp,
+                    },
+                    args: vec![
+                        HirCallArg::ByContent(HirExpr::Const {
+                            value: HirConstValue::Bytes(bad_sentinel),
+                            span: ok_sp,
+                        }),
+                        HirCallArg::ByContent(HirExpr::Const {
+                            value: HirConstValue::Bytes(short_sentinel),
+                            span: ok_sp,
+                        }),
+                        HirCallArg::ByContent(trim_call),
+                        HirCallArg::ByValue(HirExpr::Const {
+                            value: HirConstValue::Decimal {
+                                text: neg_dec_sym,
+                                scale: ScaleFactor::ZERO,
+                                sign: coblang_hir::HirDecimalSign::Negative,
+                            },
+                            span: ok_sp,
+                        }),
+                        HirCallArg::ByValue(HirExpr::Const {
+                            value: HirConstValue::Decimal {
+                                text: pos_dec_sym,
+                                scale: ScaleFactor::ZERO,
+                                sign: coblang_hir::HirDecimalSign::Positive,
+                            },
+                            span: ok_sp,
+                        }),
+                    ],
+                    returning: HirCallReturning::ImplicitReturnCode,
+                    on_exception: Vec::new(),
+                    not_on_exception: Vec::new(),
+                    span: ok_sp,
+                })));
+                p.procedures.push(coblang_hir::HirParagraph {
+                    id: coblang_common::ProcedureId::new(0),
+                    name: p.name,
+                    kind: coblang_hir::HirProcKind::Paragraph,
+                    segment_priority: 0,
+                    section_end: coblang_common::ProcedureId::new(0),
+                    statements: vec![HirStmt::Sentence {
+                        body: vec![HirStmt::AltEntry(Box::new(HirAltEntrySpec {
+                            entry_name: p.name,
+                            using_params: vec![
+                                coblang_hir::HirUsingParam {
+                                    source: HirParamSource::Using,
+                                    mode: HirPassingMode::ByReference,
+                                    optionality: coblang_hir::HirParamOptionality::Optional,
+                                    length_mode: HirParamLengthMode::AnyLength,
+                                    item: DataItemId::new(0),
+                                    span: ok_sp,
+                                },
+                                coblang_hir::HirUsingParam {
+                                    source: HirParamSource::Using,
+                                    mode: HirPassingMode::ByReference,
+                                    optionality: coblang_hir::HirParamOptionality::Optional,
+                                    length_mode: HirParamLengthMode::Fixed,
+                                    item: bad_id,
+                                    span: ok_sp,
+                                },
+                            ],
+                            span: ok_sp,
+                        }))],
+                        span: ok_sp,
+                    }],
+                    span: ok_sp,
+                });
+            });
+            must(lower_hir_to_cobol_mlir(&ctx, &h_syn, &sm, &interner).is_ok());
+
+            // Nested child with `bad_sp` hits `is_common_nested_prog` missing-file guard before child body fails `state.loc`.
+            let mut h_bad_child = h.clone();
+            h_bad_child.0.programs.last_mut().into_iter().for_each(|p| {
+                p.nested.first_mut().into_iter().for_each(|ch| {
+                    ch.span = bad_sp;
+                });
+            });
+            must(lower_hir_to_cobol_mlir(&ctx, &h_bad_child, &sm, &interner).is_err());
+
+            // Valid-span synthetic error statements exercising `find_storage_root`, `lower_raw_bytes_expr`, `Free`, `Cancel`, `Call`, `Omitted`.
+            let ok_sp = h.0.programs.first().map_or(bad_sp, |p| p.span);
+            let zero_lit = HirExpr::Const {
+                value: HirConstValue::Figurative(HirFigurative::Zero),
+                span: ok_sp,
+            };
+            let bad_bin = HirExpr::Binary {
+                op: HirBinOp::Add,
+                lhs: Box::new(zero_lit.clone()),
+                rhs: Box::new(zero_lit),
+                span: ok_sp,
+            };
+            let ord_call = HirExpr::CallFunction {
+                name: ord_sym,
+                args: vec![HirExpr::Const {
+                    value: HirConstValue::Bytes(b"A".to_vec()),
+                    span: ok_sp,
+                }],
+                span: ok_sp,
+            };
+            for bad_stmt in [
+                HirStmt::Call(Box::new(HirCallSpec {
+                    callee: HirExpr::Const {
+                        value: HirConstValue::Bytes(b"EXT".to_vec()),
+                        span: ok_sp,
+                    },
+                    args: vec![HirCallArg::ByContent(ord_call)],
+                    returning: HirCallReturning::Omitted,
+                    on_exception: Vec::new(),
+                    not_on_exception: Vec::new(),
+                    span: ok_sp,
+                })),
+                HirStmt::SetPointer(Box::new(HirSetPointerSpec {
+                    targets: vec![HirPointerTarget::BaseAddressOf(bad_id)],
+                    value: HirPointerValue::Null,
+                    span: ok_sp,
+                })),
+                HirStmt::SetPointer(Box::new(HirSetPointerSpec {
+                    targets: vec![HirPointerTarget::BaseAddressOf(bad_id)],
+                    value: HirPointerValue::Entry(bad_bin.clone()),
+                    span: ok_sp,
+                })),
+                HirStmt::Free {
+                    targets: vec![HirFreeTarget::BasedItem(bad_id)],
+                    span: ok_sp,
+                },
+                HirStmt::Cancel {
+                    targets: vec![bad_bin.clone()],
+                    span: ok_sp,
+                },
+                HirStmt::Call(Box::new(HirCallSpec {
+                    callee: bad_bin.clone(),
+                    args: Vec::new(),
+                    returning: HirCallReturning::Omitted,
+                    on_exception: Vec::new(),
+                    not_on_exception: Vec::new(),
+                    span: ok_sp,
+                })),
+                HirStmt::If {
+                    cond: coblang_hir::HirCondition::Omitted { item: bad_id },
+                    then_body: Vec::new(),
+                    else_body: Vec::new(),
+                    span: ok_sp,
+                },
+            ] {
+                let mut h_err = h.clone();
+                h_err.0.programs.first_mut().into_iter().for_each(|p| {
+                    p.entry_statements.push(bad_stmt.clone());
+                });
+                must(lower_hir_to_cobol_mlir(&ctx, &h_err, &sm, &interner).is_err());
+            }
+        });
+    }
 }

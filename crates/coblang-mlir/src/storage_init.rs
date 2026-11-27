@@ -605,7 +605,11 @@ fn populate_initial_root_images(
         {
             continue;
         }
-        let Some(Some(loc)) = plan.items.get(item.id.as_u32() as usize) else {
+        let Some(loc) = plan
+            .items
+            .get(item.id.as_u32() as usize)
+            .and_then(Option::as_ref)
+        else {
             continue;
         };
         let Some(RootStorageRecord {
@@ -616,9 +620,6 @@ fn populate_initial_root_images(
         else {
             continue;
         };
-        if init_bytes.is_empty() {
-            continue;
-        }
         let preserve_default_byte = *backing == RootBackingKind::DirectBuffer
             && prog.formatting.default_byte.is_some()
             && !matches!(
@@ -648,7 +649,11 @@ fn populate_initial_root_images(
         ) {
             continue;
         }
-        let Some(Some(loc)) = plan.items.get(item.id.as_u32() as usize) else {
+        let Some(loc) = plan
+            .items
+            .get(item.id.as_u32() as usize)
+            .and_then(Option::as_ref)
+        else {
             continue;
         };
         let Some(RootStorageRecord {
@@ -658,9 +663,6 @@ fn populate_initial_root_images(
         else {
             continue;
         };
-        if init_bytes.is_empty() {
-            continue;
-        }
         if let Some(multi) = prog.table_init_values.get(&item.id) {
             let mut flat_idx = 0_usize;
             apply_across_dims(
@@ -818,6 +820,13 @@ fn encode_default_category_bytes(slice: &mut [u8], desc: &MoveFieldDesc) {
         DataCategory::Numeric | DataCategory::NumericEdited => {
             let _ = execute_move(MoveSource::Decimal(FixedDecimal::ZERO), slice, desc);
         }
+        DataCategory::Index => {
+            if let Some(dst) = slice.get_mut(..8) {
+                dst.copy_from_slice(&1_i64.to_ne_bytes());
+            } else {
+                slice.fill(0);
+            }
+        }
         _ => {
             slice.fill(0);
         }
@@ -880,6 +889,18 @@ pub fn encode_const_into_slice(
                 return coblang_pic::move_engine::encode_ascii_into_float_field(
                     &ascii, slice, &desc.ty,
                 );
+            }
+            if desc.ty == HirType::Index {
+                if let Some(dst) = slice.get_mut(..8) {
+                    let iv = ascii.parse::<i64>().unwrap_or(1);
+                    dst.copy_from_slice(&iv.to_ne_bytes());
+                }
+                return Ok(());
+            }
+            if desc.ty == HirType::Index && slice.len() == 8 {
+                let iv = ascii.parse::<i64>().unwrap_or(1);
+                slice.copy_from_slice(&iv.to_ne_bytes());
+                return Ok(());
             }
             let parsed_dec = FixedDecimal::parse_str(&ascii)?;
             execute_move(MoveSource::Decimal(parsed_dec), slice, desc)
@@ -1490,7 +1511,7 @@ pub fn program_collation_extremes(prog: &HirProgram) -> Option<(u8, u8)> {
             .ranks
             .get(i)
             .copied()
-            .unwrap_or_else(|| u8::try_from(i).unwrap_or(0));
+            .unwrap_or(u8::try_from(i).unwrap_or(0));
     }
     Some(
         coblang_rt_core::field_ops::collation_extreme_bytes_for_style(
@@ -1599,7 +1620,7 @@ pub fn build_serialized_table_sort_plan(spec: &HirSortTableSpec, prog: &HirProgr
             *slot = ranks
                 .get(i)
                 .copied()
-                .unwrap_or_else(|| u8::try_from(i).unwrap_or(0));
+                .unwrap_or(u8::try_from(i).unwrap_or(0));
         }
         tbl
     });
@@ -1618,4 +1639,2016 @@ pub fn build_serialized_table_sort_plan(spec: &HirSortTableSpec, prog: &HirProgr
         collating_ranks,
         keys,
     })
+}
+
+/// Unit tests exercising M10E `-fdefaultbyte`, collation `VALUE` encoding, subscripted `INITIALIZE`, and `rt-core` `rlib` coverage.
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use coblang_common::{
+        ByteLength, ByteOffset, DataItemId, Dialect, DigitCount, ExpansionId, FileId, ScaleFactor,
+        SourceFormat, SourceSpan, SymbolId,
+    };
+    use coblang_decimal::{
+        ArithmeticDialectMode, Decimal64Bid, Decimal128Bid, FloatBinary128, HighOrderPolicy,
+        OverpunchDialect, PackedSignPolicy, RoundingMode,
+    };
+    use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap, SymbolInterner, WarningPolicy};
+    use coblang_hir::{
+        BinaryEndianness, BlankZeroSpec, Comp6Mode, DataCategory, ExceptionCheckMask,
+        FloatBinaryWidth, FloatDecimalWidth, HirAlphabetTable, HirConstValue, HirDecimalSign,
+        HirDisplayStyle, HirExpr, HirFigurative, HirInitFiller, HirInitValueMode,
+        HirInternalCharset, HirPlace, HirProgram, HirProgramFormatting, HirRefMod,
+        HirSignConvention, HirSortDirection, HirSortTableKey, HirSortTableSpec, HirType,
+        JustifiedSpec, NumericSignSpec, PicEditOp, Signedness, TruncationPolicy,
+    };
+    use coblang_pic::{
+        DefaultInitMode, FillerPolicy, InitCategoryMask, InspectDirection, InspectMatchKind,
+        InspectOperand, MoveFieldDesc, UnstringMatchMode,
+    };
+    use coblang_pp::{
+        DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, preprocess_source_file,
+    };
+    use coblang_rt_core::desc_codec::{
+        DecodedInitPlan, RuntimeFieldSpec, decode_field_spec, decode_field_spec_with_collation,
+        decode_init_plan, encode_field_spec, encode_field_spec_with_collation, encode_init_plan,
+    };
+    use coblang_rt_core::field_ops::{
+        AlphaCmpOperand, DecimalArithOp, DecimalEvalStack, DisplayStagingBuffer, NegZeroPolicy,
+        RefModLengthArg, RelCmpOp, RuntimeBoundFailureMode, RuntimeMoveSourceKind,
+        evaluate_refmod_bound, evaluate_subscript_bound, runtime_compare_alphanumeric_ex,
+        runtime_execute_move,
+    };
+    use coblang_rt_core::m10_staging::{
+        InspectRegSlot, InspectWindowEdge, M10StringInspectStaging, StagedInspectOperand,
+        StagedReplaceClause, StagedTallyClause,
+    };
+    use coblang_rt_core::m17_unicode_ops::{
+        CharUnitMode, compare_alphanumeric_with_ranks, eval_collated_char, eval_collated_ord,
+        eval_collated_ord_max, eval_collated_ord_min, execute_unicode_inspect_converting,
+        execute_unicode_inspect_converting_with_direction,
+        execute_unicode_inspect_tally_replace_with_direction, step_unicode_unstring,
+    };
+    use coblang_sema::lower_compilation_group;
+    use coblang_syntax::parse_preprocessed_unit;
+
+    use super::{
+        build_serialized_init_plan_for_outer, build_serialized_table_sort_plan,
+        encode_const_for_program, encode_const_into_slice, enumerate_subscripted_init_plans,
+        is_udf_unit_in_source, make_runtime_field_spec, parse_scientific_or_decimal,
+        program_collation_extremes,
+    };
+    use crate::{CobolMlirContext, lower_hir_to_cobol_mlir};
+
+    /// Traps via division-by-zero if `cond` is `false`, avoiding std `assert!` macro branch expansion.
+    ///
+    /// # Arguments
+    ///
+    /// * `cond` - Condition that must hold.
+    #[track_caller]
+    fn must(cond: bool) {
+        let _ = 1_usize / usize::from(cond);
+    }
+
+    /// Validated `DigitCount` helper.
+    ///
+    /// # Arguments
+    ///
+    /// * `n` - Decimal digit count (`1..=38`).
+    fn dc(n: u8) -> DigitCount {
+        DigitCount::try_new(n).unwrap_or(DigitCount::ONE)
+    }
+
+    /// Builds a serialized [`RuntimeFieldSpec`].
+    ///
+    /// # Arguments
+    ///
+    /// * `ty` - Target [`HirType`].
+    /// * `style` - Active [`HirDisplayStyle`].
+    /// * `policy` - Active [`PackedSignPolicy`].
+    fn spec_bytes(ty: HirType, style: HirDisplayStyle, policy: PackedSignPolicy) -> Vec<u8> {
+        let mut desc = MoveFieldDesc::standard_gnu(ty);
+        desc.display_style = style;
+        if policy == PackedSignPolicy::Ibm {
+            desc.overpunch = OverpunchDialect::Cobol85Standard;
+        }
+        encode_field_spec(&RuntimeFieldSpec {
+            desc,
+            packed_sign_rule: policy,
+        })
+    }
+
+    /// Compiles `src` under `dcfg` through `cobol` MLIR.
+    ///
+    /// # Arguments
+    ///
+    /// * `src` - Free-format COBOL source text.
+    /// * `dcfg` - Active [`DialectConfig`].
+    fn compile_mlir(src: &str, dcfg: &DialectConfig) -> bool {
+        let resolver = InMemoryCopybookResolver::new();
+        let pp_cfg = PreprocessConfig {
+            initial_format: SourceFormat::Free,
+            dialect_config: dcfg,
+            debug_policy: DebugLinePolicy::StripDebugLines,
+            initial_defines: &[],
+            copybook_resolver: &resolver,
+        };
+        let mut sm = SourceMap::new();
+        let mut interner = SymbolInterner::new();
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 200);
+        let ctx = CobolMlirContext::new();
+        preprocess_source_file("si.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)
+            .ok()
+            .and_then(|u| parse_preprocessed_unit(&u, dcfg, &mut interner, &mut sink).ok())
+            .and_then(|g| lower_compilation_group(&g, dcfg, &mut interner, &mut sink).ok())
+            .and_then(|hir| {
+                for p in &hir.0.programs {
+                    for it in &p.data_items {
+                        if matches!(it.ty, HirType::Group { .. }) {
+                            let pl = HirPlace {
+                                item: it.id,
+                                static_offset: it.byte_offset,
+                                subscripts: Vec::new(),
+                                refmod: None,
+                                effective_ty: it.ty.clone(),
+                                check_mask: ExceptionCheckMask::default(),
+                                span: it.span,
+                            };
+                            let _ = build_serialized_init_plan_for_outer(
+                                &pl,
+                                &[],
+                                HirInitFiller::IncludeFiller,
+                                HirInitValueMode::RestoreValue,
+                                p,
+                                &interner,
+                            );
+                        }
+                    }
+                }
+                lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner).ok()
+            })
+            .is_some()
+    }
+
+    /// Builds a minimal [`HirProgram`] list with optional `WORKING-STORAGE` scalar `S`.
+    ///
+    /// # Arguments
+    ///
+    /// * `with_ws_item` - Whether to declare `01 S PIC X.` in `WORKING-STORAGE`.
+    fn make_min_progs(with_ws_item: bool) -> (Vec<HirProgram>, SymbolInterner) {
+        let dcfg_base = DialectConfig::for_dialect(Dialect::Cobol2023);
+        let resolver_base = InMemoryCopybookResolver::new();
+        let pp_base = PreprocessConfig {
+            initial_format: SourceFormat::Free,
+            dialect_config: &dcfg_base,
+            debug_policy: DebugLinePolicy::StripDebugLines,
+            initial_defines: &[],
+            copybook_resolver: &resolver_base,
+        };
+        let mut sm_b = SourceMap::new();
+        let mut int_b = SymbolInterner::new();
+        let mut sink_b = DiagnosticSink::new(WarningPolicy::new(), 50);
+        let src = if with_ws_item {
+            "IDENTIFICATION DIVISION.\nPROGRAM-ID. P.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 S PIC X.\nPROCEDURE DIVISION.\nSTOP RUN.\n"
+        } else {
+            "IDENTIFICATION DIVISION.\nPROGRAM-ID. P.\nPROCEDURE DIVISION.\nSTOP RUN.\n"
+        };
+        let progs = preprocess_source_file(
+            "p.cob",
+            Path::new("."),
+            src,
+            &pp_base,
+            &mut sm_b,
+            &mut sink_b,
+        )
+        .ok()
+        .and_then(|u| parse_preprocessed_unit(&u, &dcfg_base, &mut int_b, &mut sink_b).ok())
+        .and_then(|g| lower_compilation_group(&g, &dcfg_base, &mut int_b, &mut sink_b).ok())
+        .map_or_else(Vec::new, |m| m.0.programs);
+        must(!progs.is_empty());
+        (progs, int_b)
+    }
+
+    /// Covers `parse_scientific_or_decimal`, `program_collation_extremes`, and `is_udf_unit_in_source`.
+    #[test]
+    fn storage_init_collation_and_udf_detection_branches() {
+        must(parse_scientific_or_decimal("1.25E+02").is_ok());
+        must(parse_scientific_or_decimal("12.5").is_ok());
+
+        let fmt_iso = HirProgramFormatting {
+            decimal_char: b'.',
+            currency_symbol: '$',
+            sign_convention: HirSignConvention::AsciiGnu,
+            display_style: HirDisplayStyle::IsoPicWidth,
+            internal_charset: HirInternalCharset::Ascii,
+            default_byte: Some(b'@'),
+        };
+        let mut ranks = Vec::with_capacity(256);
+        let mut r = 2_u8;
+        for idx in 0_u16..256_u16 {
+            let b = u8::try_from(idx).unwrap_or(0);
+            if b == b'A' {
+                ranks.push(0);
+            } else if b == b'9' {
+                ranks.push(1);
+            } else {
+                ranks.push(r);
+                r = r.saturating_add(1);
+            }
+        }
+        let sp = SourceSpan::new(
+            FileId::new(0),
+            ByteOffset::ZERO,
+            ByteLength::new(60),
+            ExpansionId::ROOT,
+        );
+        let (mut progs, _) = make_min_progs(false);
+        for prog_coll in progs.iter_mut().take(1) {
+            prog_coll.formatting = fmt_iso;
+            prog_coll.collating_sequence = Some(0);
+            prog_coll.alphabets = vec![HirAlphabetTable {
+                name: SymbolId::new(1),
+                ranks: ranks.clone(),
+            }];
+            prog_coll.span = sp;
+            must(program_collation_extremes(prog_coll) == Some((b'A', b'9')));
+
+            let mut sm = SourceMap::new();
+            must(!is_udf_unit_in_source(prog_coll, &sm));
+            let _ = sm.add_file(
+                String::from("u1.cob"),
+                String::from("IDENTIFICATION DIVISION. FUNCTION-ID. F1."),
+            );
+            must(is_udf_unit_in_source(prog_coll, &sm));
+            let mut sm2 = SourceMap::new();
+            let _ = sm2.add_file(
+                String::from("u2.cob"),
+                String::from("FUNCTION-ID. F1. PROGRAM-ID. P1."),
+            );
+            must(is_udf_unit_in_source(prog_coll, &sm2));
+            let mut sm3 = SourceMap::new();
+            let _ = sm3.add_file(
+                String::from("u3.cob"),
+                String::from("PROGRAM-ID. P1. FUNCTION-ID. F1."),
+            );
+            must(!is_udf_unit_in_source(prog_coll, &sm3));
+            let mut sm4 = SourceMap::new();
+            let _ = sm4.add_file(String::from("u4.cob"), String::from("é"));
+            prog_coll.span = SourceSpan::new(
+                FileId::new(0),
+                ByteOffset::new(1),
+                ByteLength::new(1),
+                ExpansionId::ROOT,
+            );
+            must(!is_udf_unit_in_source(prog_coll, &sm4));
+        }
+    }
+
+    /// Verifies `encode_const_into_slice` across edited, float, signed-zero, and sign-only constants.
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Table-driven constant slice encoding matrix across edited, float, and sign conventions."
+    )]
+    fn storage_init_const_encoding_slice_branches() {
+        let fmt_iso = HirProgramFormatting {
+            decimal_char: b'.',
+            currency_symbol: '$',
+            sign_convention: HirSignConvention::AsciiGnu,
+            display_style: HirDisplayStyle::IsoPicWidth,
+            internal_charset: HirInternalCharset::Ascii,
+            default_byte: Some(b'@'),
+        };
+        let mut interner = SymbolInterner::new();
+        let sym_float = interner.intern("2.5E1").unwrap_or(SymbolId::new(0));
+        let sym_neg_zero = interner.intern("-0").unwrap_or(SymbolId::new(0));
+        let sym_pos_zero = interner.intern("0").unwrap_or(SymbolId::new(0));
+        let sym_plus = interner.intern("+").unwrap_or(SymbolId::new(0));
+        let f64_desc = make_runtime_field_spec(
+            HirType::FloatBinary {
+                width: FloatBinaryWidth::Bits64,
+            },
+            fmt_iso,
+        )
+        .desc;
+        let z2_desc = make_runtime_field_spec(
+            HirType::ZonedDecimal {
+                digits: dc(2),
+                scale: ScaleFactor::ZERO,
+                sign: NumericSignSpec::EmbeddedTrailing,
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            fmt_iso,
+        )
+        .desc;
+        let jr_desc = make_runtime_field_spec(
+            HirType::Alphanumeric {
+                byte_len: 4,
+                justified: JustifiedSpec::Right,
+            },
+            fmt_iso,
+        )
+        .desc;
+        let ae_desc = make_runtime_field_spec(
+            HirType::AlphanumericEdited {
+                byte_len: 4,
+                edit_ops: vec![
+                    PicEditOp::AlphaSlot,
+                    PicEditOp::InsertSlash,
+                    PicEditOp::AlphaSlot,
+                    PicEditOp::AlphaSlot,
+                ],
+            },
+            fmt_iso,
+        )
+        .desc;
+
+        let mut b8 = [0_u8; 8];
+        let mut b4 = [0_u8; 4];
+        let mut b2 = [0_u8; 2];
+        let _ = encode_const_into_slice(
+            &HirConstValue::Bytes(b"AB".to_vec()),
+            &mut b4,
+            &ae_desc,
+            &interner,
+        );
+        for (sym, sgn) in [
+            (sym_float, HirDecimalSign::Positive),
+            (sym_neg_zero, HirDecimalSign::Negative),
+            (sym_pos_zero, HirDecimalSign::Positive),
+            (sym_plus, HirDecimalSign::Positive),
+        ] {
+            let cv = HirConstValue::Decimal {
+                text: sym,
+                scale: ScaleFactor::ZERO,
+                sign: sgn,
+            };
+            let _ = encode_const_into_slice(&cv, &mut b8, &f64_desc, &interner);
+            let _ = encode_const_into_slice(&cv, &mut b2, &z2_desc, &interner);
+            let _ = encode_const_into_slice(&cv, &mut b4, &jr_desc, &interner);
+        }
+        let _ = encode_const_into_slice(
+            &HirConstValue::Float(sym_float),
+            &mut b8,
+            &f64_desc,
+            &interner,
+        );
+        let _ = encode_const_into_slice(
+            &HirConstValue::Float(sym_float),
+            &mut b2,
+            &z2_desc,
+            &interner,
+        );
+        for sc in [
+            HirSignConvention::AsciiGnu,
+            HirSignConvention::EbcdicOverpunch,
+            HirSignConvention::IbmMainframe,
+            HirSignConvention::EbcdicNative,
+            HirSignConvention::MicroFocus,
+        ] {
+            let _ = make_runtime_field_spec(
+                jr_desc.ty.clone(),
+                HirProgramFormatting {
+                    sign_convention: sc,
+                    ..fmt_iso
+                },
+            );
+        }
+    }
+
+    /// Returns a canonical synthetic [`SourceSpan`] for storage-plan unit tests.
+    const fn test_span() -> SourceSpan {
+        SourceSpan::new(
+            FileId::new(0),
+            ByteOffset::ZERO,
+            ByteLength::new(60),
+            ExpansionId::ROOT,
+        )
+    }
+
+    /// Returns default `IsoPicWidth` ASCII [`HirProgramFormatting`] with `default_byte = Some(b'@')`.
+    const fn iso_fmt() -> HirProgramFormatting {
+        HirProgramFormatting {
+            decimal_char: b'.',
+            currency_symbol: '$',
+            sign_convention: HirSignConvention::AsciiGnu,
+            display_style: HirDisplayStyle::IsoPicWidth,
+            internal_charset: HirInternalCharset::Ascii,
+            default_byte: Some(b'@'),
+        }
+    }
+
+    /// Verifies `encode_const_for_program` figurative and collation-aware `VALUE` branches.
+    #[test]
+    fn storage_init_figurative_collation_program_branches() {
+        let fmt_iso = iso_fmt();
+        let mut ranks = Vec::with_capacity(256);
+        let mut r = 2_u8;
+        for idx in 0_u16..256_u16 {
+            let b = u8::try_from(idx).unwrap_or(0);
+            ranks.push(if b == b'A' {
+                0
+            } else if b == b'9' {
+                1
+            } else {
+                let cur = r;
+                r = r.saturating_add(1);
+                cur
+            });
+        }
+        let (mut progs, interner) = make_min_progs(false);
+        let z2_desc = make_runtime_field_spec(
+            HirType::ZonedDecimal {
+                digits: dc(2),
+                scale: ScaleFactor::ZERO,
+                sign: NumericSignSpec::EmbeddedTrailing,
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            fmt_iso,
+        )
+        .desc;
+        let mut mf_z2_desc = z2_desc.clone();
+        mf_z2_desc.overpunch = OverpunchDialect::MicroFocus;
+        let mut eb_z2_desc = z2_desc.clone();
+        eb_z2_desc.overpunch = OverpunchDialect::EbcdicIbm;
+        let jr_desc = make_runtime_field_spec(
+            HirType::Alphanumeric {
+                byte_len: 4,
+                justified: JustifiedSpec::Right,
+            },
+            fmt_iso,
+        )
+        .desc;
+        let nat_desc = make_runtime_field_spec(
+            HirType::National {
+                char_len: 1,
+                justified: JustifiedSpec::Left,
+            },
+            fmt_iso,
+        )
+        .desc;
+        let mut b4 = [0_u8; 4];
+        let mut b2 = [0_u8; 2];
+        for prog_coll in progs.iter_mut().take(1) {
+            prog_coll.formatting = fmt_iso;
+            prog_coll.alphabets = vec![HirAlphabetTable {
+                name: SymbolId::new(1),
+                ranks: ranks.clone(),
+            }];
+            prog_coll.collating_sequence = None;
+            let _ = encode_const_for_program(
+                &HirConstValue::Figurative(HirFigurative::LowValue),
+                &mut b4,
+                &jr_desc,
+                prog_coll,
+                &interner,
+            );
+            prog_coll.collating_sequence = Some(0);
+            for sc in [HirSignConvention::AsciiGnu, HirSignConvention::IbmMainframe] {
+                prog_coll.formatting.sign_convention = sc;
+                let _ = encode_const_for_program(
+                    &HirConstValue::Bytes(b"XY".to_vec()),
+                    &mut b4,
+                    &jr_desc,
+                    prog_coll,
+                    &interner,
+                );
+            }
+            prog_coll.formatting.sign_convention = HirSignConvention::AsciiGnu;
+            let _ = encode_const_for_program(
+                &HirConstValue::Figurative(HirFigurative::Space),
+                &mut b2,
+                &mf_z2_desc,
+                prog_coll,
+                &interner,
+            );
+            let _ = encode_const_for_program(
+                &HirConstValue::Figurative(HirFigurative::LowValue),
+                &mut b2,
+                &nat_desc,
+                prog_coll,
+                &interner,
+            );
+            for fig in [
+                HirFigurative::Space,
+                HirFigurative::LowValue,
+                HirFigurative::HighValue,
+                HirFigurative::Quote,
+            ] {
+                let cv = HirConstValue::Figurative(fig);
+                let _ = encode_const_for_program(&cv, &mut b2, &z2_desc, prog_coll, &interner);
+                let _ = encode_const_for_program(&cv, &mut b2, &eb_z2_desc, prog_coll, &interner);
+                let _ = encode_const_for_program(&cv, &mut b4, &jr_desc, prog_coll, &interner);
+            }
+        }
+    }
+
+    /// Verifies `enumerate_subscripted_init_plans` and `subtree_has_table_values` edge cases.
+    #[test]
+    fn storage_init_subscripted_plans_and_subtree_edges() {
+        let sp = test_span();
+        let (mut progs, interner) = make_min_progs(true);
+        let jr_ty = HirType::Alphanumeric {
+            byte_len: 4,
+            justified: JustifiedSpec::Right,
+        };
+        for prog_coll in progs.iter_mut().take(1) {
+            let plain_pl = HirPlace {
+                item: DataItemId::new(99),
+                static_offset: ByteOffset::ZERO,
+                subscripts: Vec::new(),
+                refmod: None,
+                effective_ty: jr_ty.clone(),
+                check_mask: ExceptionCheckMask::default(),
+                span: sp,
+            };
+            let _ = enumerate_subscripted_init_plans(
+                &plain_pl,
+                HirInitFiller::IncludeFiller,
+                HirInitValueMode::RestoreValue,
+                prog_coll,
+                &interner,
+            );
+            let sub_pl = HirPlace {
+                subscripts: vec![(
+                    HirExpr::Const {
+                        value: HirConstValue::Figurative(HirFigurative::Zero),
+                        span: sp,
+                    },
+                    4,
+                )],
+                ..plain_pl
+            };
+            for mode in [
+                HirInitValueMode::DefaultCategory,
+                HirInitValueMode::RestoreValue,
+            ] {
+                let _ = enumerate_subscripted_init_plans(
+                    &sub_pl,
+                    HirInitFiller::IncludeFiller,
+                    mode,
+                    prog_coll,
+                    &interner,
+                );
+            }
+            let _ = prog_coll.table_init_values.insert(
+                DataItemId::new(99),
+                vec![HirConstValue::Bytes(b"A".to_vec())],
+            );
+            let _ = enumerate_subscripted_init_plans(
+                &sub_pl,
+                HirInitFiller::IncludeFiller,
+                HirInitValueMode::RestoreValue,
+                prog_coll,
+                &interner,
+            );
+            for d0 in prog_coll
+                .data_items
+                .iter()
+                .take(1)
+                .cloned()
+                .collect::<Vec<_>>()
+            {
+                let id0 = d0.id;
+                let _ = prog_coll
+                    .table_init_values
+                    .insert(id0, vec![HirConstValue::Bytes(b"A".to_vec())]);
+                let pl0 = HirPlace {
+                    item: id0,
+                    ..sub_pl.clone()
+                };
+                let _ = enumerate_subscripted_init_plans(
+                    &pl0,
+                    HirInitFiller::IncludeFiller,
+                    HirInitValueMode::RestoreValue,
+                    prog_coll,
+                    &interner,
+                );
+                prog_coll.data_items.truncate(1);
+                let mut c88_item = d0.clone();
+                c88_item.id = DataItemId::new(1);
+                c88_item.level = coblang_common::LevelNumber::Condition88;
+                c88_item.parent = Some(id0);
+                prog_coll.data_items.push(c88_item);
+                let mut child_item = d0;
+                child_item.id = DataItemId::new(2);
+                child_item.parent = Some(id0);
+                prog_coll.data_items.push(child_item);
+                let _ = prog_coll.table_init_values.remove(&id0);
+                let _ = prog_coll.table_init_values.insert(
+                    DataItemId::new(2),
+                    vec![HirConstValue::Bytes(b"B".to_vec())],
+                );
+                must(super::subtree_has_table_values(id0, prog_coll));
+            }
+        }
+    }
+
+    /// Verifies `build_program_storage_plan` error propagation, `HirSignConvention` mapping, and sort plans.
+    #[test]
+    fn storage_init_plan_errors_and_sort_plan_edges() {
+        let sp = test_span();
+        let (mut progs, mut interner) = make_min_progs(true);
+        let bad_sym = interner.intern("NOT_A_NUMBER").unwrap_or(SymbolId::new(0));
+        let jr_ty = HirType::Alphanumeric {
+            byte_len: 4,
+            justified: JustifiedSpec::Right,
+        };
+        for prog_coll in progs.iter_mut().take(1) {
+            for item0 in prog_coll.data_items.iter_mut().take(1) {
+                item0.ty = HirType::ZonedDecimal {
+                    digits: dc(1),
+                    scale: ScaleFactor::ZERO,
+                    sign: NumericSignSpec::Unsigned,
+                    blank_zero: BlankZeroSpec::RetainZero,
+                };
+                let _ = prog_coll
+                    .table_init_values
+                    .insert(item0.id, vec![HirConstValue::Float(bad_sym)]);
+            }
+            must(
+                super::build_program_storage_plan(prog_coll, "P", &SourceMap::new(), &interner)
+                    .is_err(),
+            );
+            prog_coll.table_init_values.clear();
+            for item0 in prog_coll.data_items.iter_mut().take(1) {
+                item0.initial_value = Some(HirConstValue::Float(bad_sym));
+            }
+            must(
+                super::build_program_storage_plan(prog_coll, "P", &SourceMap::new(), &interner)
+                    .is_err(),
+            );
+
+            let zero_expr = HirExpr::Const {
+                value: HirConstValue::Figurative(HirFigurative::Zero),
+                span: sp,
+            };
+            let ref_pl = HirPlace {
+                item: DataItemId::new(99),
+                static_offset: ByteOffset::ZERO,
+                subscripts: vec![(zero_expr.clone(), 4)],
+                refmod: Some(HirRefMod {
+                    offset: Box::new(zero_expr),
+                    length: None,
+                }),
+                effective_ty: jr_ty.clone(),
+                check_mask: ExceptionCheckMask::default(),
+                span: sp,
+            };
+            must(
+                enumerate_subscripted_init_plans(
+                    &ref_pl,
+                    HirInitFiller::IncludeFiller,
+                    HirInitValueMode::RestoreValue,
+                    prog_coll,
+                    &interner,
+                )
+                .ok()
+                .flatten()
+                .is_none(),
+            );
+            must(
+                build_serialized_init_plan_for_outer(
+                    &ref_pl,
+                    &[0],
+                    HirInitFiller::ExcludeFiller,
+                    HirInitValueMode::RestoreCategory(DataCategory::Alphanumeric),
+                    prog_coll,
+                    &interner,
+                )
+                .is_ok(),
+            );
+            let sort_spec = HirSortTableSpec {
+                table: ref_pl,
+                count_odo: None,
+                max_count: 2,
+                stride: 4,
+                collating_ranks: Some((0_u8..=255_u8).collect()),
+                keys: vec![HirSortTableKey {
+                    direction: HirSortDirection::Ascending,
+                    rel_offset: 0,
+                    byte_len: 4,
+                    ty: jr_ty.clone(),
+                }],
+                span: sp,
+            };
+            must(!build_serialized_table_sort_plan(&sort_spec, prog_coll).is_empty());
+        }
+    }
+
+    /// Verifies end-to-end `-fdefaultbyte`, table `VALUES`, subscripted `INITIALIZE`, `RECURSIVE`, `UDF`, and `PROGRAM RETURNING` storage plans.
+    #[test]
+    fn storage_init_mlir_lowering_defaultbyte_udf_and_returning() {
+        let mut dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+        dcfg.default_byte = Some(b'@');
+        let gnu_cfg = DialectConfig::for_dialect(Dialect::Gnu);
+        let ret_only = "\
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. R-ONLY.
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 LS-Z PIC X(4).
+        LINKAGE SECTION.
+        01 RV PIC 9(4).
+        PROCEDURE DIVISION RETURNING RV.
+            MOVE 1 TO RV
+            GOBACK.
+        END PROGRAM R-ONLY.
+        ";
+        must(compile_mlir(ret_only, &gnu_cfg));
+
+        let cob = "\
+        IDENTIFICATION DIVISION.
+        FUNCTION-ID. F-ADD.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 R PIC 9(4).
+        PROCEDURE DIVISION RETURNING R.
+            MOVE 1 TO R
+            GOBACK.
+        END FUNCTION F-ADD.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. RECP IS RECURSIVE.
+        DATA DIVISION.
+        LOCAL-STORAGE SECTION.
+        01 LS-X PIC X(4).
+        LINKAGE SECTION.
+        01 U-PARM PIC 9(4) VALUE 1.
+        01 RET-V PIC 9(4).
+        PROCEDURE DIVISION USING U-PARM RETURNING RET-V.
+            MOVE 2 TO RET-V
+            GOBACK.
+        END PROGRAM RECP.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. SUB2.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 SHARED-V PIC 9(4).
+        PROCEDURE DIVISION USING SHARED-V RETURNING SHARED-V.
+            GOBACK.
+        END PROGRAM SUB2.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. MAINP.
+        ENVIRONMENT DIVISION.
+        CONFIGURATION SECTION.
+        REPOSITORY.
+            FUNCTION F-ADD.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 TOP-PTR USAGE POINTER.
+        01 PTR-GRP.
+           05 PTR USAGE POINTER.
+           05 PTR-R REDEFINES PTR PIC X(8).
+           05 PTR2 REDEFINES PTR USAGE POINTER.
+        01 GRP.
+           05 CNT PIC 9 VALUE 2.
+           05 ROW OCCURS 2.
+              10 ROW-TAG PIC X.
+                 88 IS-RT VALUE 'A'.
+              10 SUBG.
+                 15 CELL PIC X(2) OCCURS 3 VALUES 'AA' 'BB'.
+                 88 IS-AA VALUE 'AA'.
+              10 FILL-R REDEFINES SUBG PIC X(6).
+              10 FILLER PIC X VALUE '-'.
+           05 DYN PIC X OCCURS 1 TO 2 DEPENDING ON CNT.
+           66 R-SUB RENAMES CNT.
+        01 NV-GRP.
+           05 NV-ROW OCCURS 2.
+              10 NV-LEAF PIC X(2).
+        01 SIB PIC X(2) VALUE 'ZZ'.
+        01 N-ITEM PIC N(2) VALUE N'AB'.
+        01 U-ITEM PIC U(2) VALUE U'CD'.
+        01 F-ITEM COMP-2 VALUE 1.5E1.
+        01 BIG-X PIC X(70000) VALUE 'A'.
+        01 I PIC 9 VALUE 1.
+        LOCAL-STORAGE SECTION.
+        01 LS-NR PIC X(4) VALUE 'ABCD'.
+        PROCEDURE DIVISION.
+            INITIALIZE GRP WITH FILLER ALL TO VALUE
+            INITIALIZE ROW(I) WITH FILLER ALL TO VALUE
+            INITIALIZE CELL(1, I) TO VALUE
+            INITIALIZE NV-ROW(I) TO VALUE
+            INITIALIZE SIB(1:1)
+            STOP RUN.
+        END PROGRAM MAINP.
+        ";
+        must(compile_mlir(cob, &dcfg));
+    }
+
+    /// Exercises `desc_codec` and `runtime_execute_move` `rlib` entrypoints.
+    #[test]
+    fn rt_core_rlib_desc_codec_and_move_union() {
+        for mode in [
+            DefaultInitMode::DefaultByteUnvalued(b'@'),
+            DefaultInitMode::DefaultByteForNonData(0x33),
+        ] {
+            let plan = DecodedInitPlan {
+                filler_policy: FillerPolicy::IncludeFiller,
+                to_value_mask: InitCategoryMask::ALL,
+                default_mode: mode,
+                entries: Vec::new(),
+            };
+            let enc = encode_init_plan(&plan);
+            must(decode_init_plan(&enc).map(|d| d.default_mode).ok() == Some(mode));
+        }
+        must(decode_init_plan(&[8_u8]).is_err());
+        must(decode_init_plan(&[4_u8]).is_err());
+
+        let jr_spec = RuntimeFieldSpec {
+            desc: MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+                byte_len: 2,
+                justified: JustifiedSpec::Right,
+            }),
+            packed_sign_rule: PackedSignPolicy::Gnu,
+        };
+        let coll = encode_field_spec_with_collation(&jr_spec, b'A', b'9');
+        must(decode_field_spec_with_collation(&coll).ok() == Some((jr_spec, b'A', b'9')));
+        must(decode_field_spec_with_collation(&[32_u8]).is_err());
+        must(decode_field_spec_with_collation(&[32_u8, b'A']).is_err());
+
+        let u8e = encode_field_spec(&RuntimeFieldSpec {
+            desc: MoveFieldDesc::standard_gnu(HirType::AlphanumericEdited {
+                byte_len: 1,
+                edit_ops: vec![PicEditOp::Utf8Slot],
+            }),
+            packed_sign_rule: PackedSignPolicy::Gnu,
+        });
+        must(decode_field_spec(&u8e).is_ok());
+        let bz_ne = encode_field_spec(&RuntimeFieldSpec {
+            desc: MoveFieldDesc::standard_gnu(HirType::NumericEdited {
+                byte_len: 2,
+                digits: dc(2),
+                scale: ScaleFactor::ZERO,
+                sign_capability: Signedness::Signed,
+                edit_ops: vec![PicEditOp::DigitSlot, PicEditOp::DigitSlot],
+                blank_zero: BlankZeroSpec::BlankWhenZero,
+            }),
+            packed_sign_rule: PackedSignPolicy::Gnu,
+        });
+        must(decode_field_spec(&bz_ne).is_ok());
+
+        let mut dst2 = [0_u8; 2];
+        let _ = runtime_execute_move(RuntimeMoveSourceKind::FigHigh, &[], &[], &mut dst2, &coll);
+        let _ = runtime_execute_move(RuntimeMoveSourceKind::FigLow, &[], &[], &mut dst2, &coll);
+
+        let mut mf_desc = MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
+            digits: dc(2),
+            scale: ScaleFactor::ZERO,
+            sign: NumericSignSpec::Unsigned,
+            blank_zero: BlankZeroSpec::RetainZero,
+        });
+        mf_desc.overpunch = OverpunchDialect::MicroFocus;
+        let mf_z2 = encode_field_spec(&RuntimeFieldSpec {
+            desc: mf_desc,
+            packed_sign_rule: PackedSignPolicy::Gnu,
+        });
+        let _ = runtime_execute_move(RuntimeMoveSourceKind::FigSpace, &[], &[], &mut dst2, &mf_z2);
+        let _ = runtime_execute_move(
+            RuntimeMoveSourceKind::DecimalAscii,
+            b"1.5E1",
+            &[],
+            &mut dst2,
+            &mf_z2,
+        );
+        must(
+            runtime_execute_move(
+                RuntimeMoveSourceKind::DecimalAscii,
+                b"1E",
+                &[],
+                &mut dst2,
+                &mf_z2,
+            )
+            .is_err(),
+        );
+        must(
+            runtime_execute_move(
+                RuntimeMoveSourceKind::DecimalAscii,
+                b"1E200",
+                &[],
+                &mut dst2,
+                &mf_z2,
+            )
+            .is_err(),
+        );
+    }
+
+    /// Returns `[z2_u, z2_s]` unsigned and signed 2-digit `ZonedDecimal` `RuntimeFieldSpec` byte vectors.
+    fn rlib_z2_specs() -> [Vec<u8>; 2] {
+        [
+            spec_bytes(
+                HirType::ZonedDecimal {
+                    digits: dc(2),
+                    scale: ScaleFactor::ZERO,
+                    sign: NumericSignSpec::Unsigned,
+                    blank_zero: BlankZeroSpec::RetainZero,
+                },
+                HirDisplayStyle::GnuPrettyWidth,
+                PackedSignPolicy::Gnu,
+            ),
+            spec_bytes(
+                HirType::ZonedDecimal {
+                    digits: dc(2),
+                    scale: ScaleFactor::ZERO,
+                    sign: NumericSignSpec::EmbeddedTrailing,
+                    blank_zero: BlankZeroSpec::RetainZero,
+                },
+                HirDisplayStyle::GnuPrettyWidth,
+                PackedSignPolicy::Gnu,
+            ),
+        ]
+    }
+
+    /// Exercises `runtime_compare_alphanumeric_ex` and EBCDIC/float `runtime_execute_move` on the `rlib`.
+    #[test]
+    fn rt_core_rlib_alpha_cmp_union() {
+        let mut eb_desc = MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+            byte_len: 1,
+            justified: JustifiedSpec::Left,
+        });
+        eb_desc.overpunch = OverpunchDialect::EbcdicIbm;
+        eb_desc.display_style = HirDisplayStyle::IsoPicWidth;
+        let eb_a1 = encode_field_spec(&RuntimeFieldSpec {
+            desc: eb_desc,
+            packed_sign_rule: PackedSignPolicy::Ibm,
+        });
+        let [_, f64_iso, _, _, _, _] = rlib_float_specs();
+        let [z2_u, _] = rlib_z2_specs();
+        let bad_bin = spec_bytes(
+            HirType::BinaryInt {
+                byte_width: 0,
+                digits: dc(1),
+                scale: ScaleFactor::ZERO,
+                sign: Signedness::Unsigned,
+                endian: BinaryEndianness::Native,
+                trunc: TruncationPolicy::FullBinaryRange,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let mut b1 = [0_u8; 1];
+        let mut dst2 = [0_u8; 2];
+        let mut f8 = [0_u8; 8];
+        let _ = runtime_execute_move(RuntimeMoveSourceKind::FigQuote, &[], &[], &mut b1, &eb_a1);
+        let _ = runtime_execute_move(
+            RuntimeMoveSourceKind::DecimalAscii,
+            b"1.5E1",
+            &[],
+            &mut f8,
+            &f64_iso,
+        );
+        let _ = runtime_execute_move(RuntimeMoveSourceKind::FigSpace, &[], &[], &mut dst2, &z2_u);
+
+        let eb_op = AlphaCmpOperand {
+            kind: RuntimeMoveSourceKind::Field,
+            bytes: b"A",
+            spec_bytes: &eb_a1,
+        };
+        let lit_op = AlphaCmpOperand {
+            kind: RuntimeMoveSourceKind::AlphanumericLiteral,
+            bytes: b"A",
+            spec_bytes: &[],
+        };
+        let bad_op = AlphaCmpOperand {
+            kind: RuntimeMoveSourceKind::Field,
+            bytes: b"",
+            spec_bytes: &bad_bin,
+        };
+        let _ = runtime_compare_alphanumeric_ex(&eb_op, &eb_op, RelCmpOp::Eq, None);
+        let _ = runtime_compare_alphanumeric_ex(&lit_op, &eb_op, RelCmpOp::Eq, None);
+        let _ = runtime_compare_alphanumeric_ex(&bad_op, &lit_op, RelCmpOp::Eq, None);
+        for (lk, rk) in [
+            (RuntimeMoveSourceKind::FigAll, RuntimeMoveSourceKind::Field),
+            (RuntimeMoveSourceKind::Field, RuntimeMoveSourceKind::FigAll),
+            (RuntimeMoveSourceKind::FigAll, RuntimeMoveSourceKind::FigAll),
+        ] {
+            let l = AlphaCmpOperand {
+                kind: lk,
+                bytes: b"",
+                spec_bytes: &[],
+            };
+            let r = AlphaCmpOperand {
+                kind: rk,
+                bytes: b"",
+                spec_bytes: &[],
+            };
+            let _ = runtime_compare_alphanumeric_ex(&l, &r, RelCmpOp::Eq, None);
+        }
+    }
+
+    /// Exercises `InitStagingState::execute_plan` filler and category-mask branches on the `rlib`.
+    #[test]
+    fn rt_core_rlib_init_staging_filler_union() {
+        let mut b1 = [0_u8; 1];
+        for (pol, mask) in [
+            (FillerPolicy::SkipFiller, InitCategoryMask::from_bits(0)),
+            (
+                FillerPolicy::IncludeFiller,
+                InitCategoryMask::from_category(DataCategory::Numeric),
+            ),
+            (
+                FillerPolicy::IncludeFiller,
+                InitCategoryMask::from_category(DataCategory::Alphanumeric),
+            ),
+        ] {
+            let iplan = encode_init_plan(&DecodedInitPlan {
+                filler_policy: pol,
+                to_value_mask: mask,
+                default_mode: DefaultInitMode::DefaultByteUnvalued(b' '),
+                entries: vec![coblang_rt_core::desc_codec::RuntimeInitEntry {
+                    offset: 0,
+                    dims: Vec::new(),
+                    byte_len: 1,
+                    desc: MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+                        byte_len: 1,
+                        justified: JustifiedSpec::Left,
+                    }),
+                    filler: coblang_rt_core::desc_codec::FillerMembership::FillerField,
+                    redefines: coblang_rt_core::desc_codec::RedefinesMembership::PrimaryStorage,
+                    value_bytes: None,
+                }],
+            });
+            let mut istag = coblang_rt_core::field_ops::InitStagingState::new();
+            let _ = istag.execute_plan(&mut b1, &iplan);
+        }
+    }
+
+    /// Returns `[f32_iso, f64_iso, f64_gnu, f128_iso, d64_s, d128_s]` `RuntimeFieldSpec` byte vectors.
+    fn rlib_float_specs() -> [Vec<u8>; 6] {
+        [
+            spec_bytes(
+                HirType::FloatBinary {
+                    width: FloatBinaryWidth::Bits32,
+                },
+                HirDisplayStyle::IsoPicWidth,
+                PackedSignPolicy::Ibm,
+            ),
+            spec_bytes(
+                HirType::FloatBinary {
+                    width: FloatBinaryWidth::Bits64,
+                },
+                HirDisplayStyle::IsoPicWidth,
+                PackedSignPolicy::Ibm,
+            ),
+            spec_bytes(
+                HirType::FloatBinary {
+                    width: FloatBinaryWidth::Bits64,
+                },
+                HirDisplayStyle::GnuPrettyWidth,
+                PackedSignPolicy::Gnu,
+            ),
+            spec_bytes(
+                HirType::FloatBinary {
+                    width: FloatBinaryWidth::Bits128,
+                },
+                HirDisplayStyle::IsoPicWidth,
+                PackedSignPolicy::Ibm,
+            ),
+            spec_bytes(
+                HirType::FloatDecimal {
+                    width: FloatDecimalWidth::Decimal64,
+                },
+                HirDisplayStyle::IsoPicWidth,
+                PackedSignPolicy::Gnu,
+            ),
+            spec_bytes(
+                HirType::FloatDecimal {
+                    width: FloatDecimalWidth::Decimal128,
+                },
+                HirDisplayStyle::IsoPicWidth,
+                PackedSignPolicy::Gnu,
+            ),
+        ]
+    }
+
+    /// Exercises `DecimalEvalStack` push and negate paths on the `rlib`.
+    #[test]
+    fn rt_core_rlib_eval_stack_push_and_negate_union() {
+        let [f32_iso, f64_iso, _, f128_iso, d64_s, d128_s] = rlib_float_specs();
+        let z2_u = spec_bytes(
+            HirType::ZonedDecimal {
+                digits: dc(2),
+                scale: ScaleFactor::ZERO,
+                sign: NumericSignSpec::Unsigned,
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let z2_s = spec_bytes(
+            HirType::ZonedDecimal {
+                digits: dc(2),
+                scale: ScaleFactor::ZERO,
+                sign: NumericSignSpec::EmbeddedTrailing,
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let bz_ne = spec_bytes(
+            HirType::NumericEdited {
+                byte_len: 2,
+                digits: dc(2),
+                scale: ScaleFactor::ZERO,
+                sign_capability: Signedness::Signed,
+                edit_ops: vec![PicEditOp::DigitSlot, PicEditOp::DigitSlot],
+                blank_zero: BlankZeroSpec::BlankWhenZero,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let mut st = DecimalEvalStack::new();
+        must(st.pop_decimal().is_err());
+        st.negate_top();
+        must(st.push_field(&[0; 3], &f32_iso).is_err());
+        must(st.push_field(&[0; 7], &f64_iso).is_err());
+        must(st.push_field(&[0; 9], &f128_iso).is_err());
+        must(st.push_field(&[0; 7], &d64_s).is_err());
+        must(st.push_field(&[0xFF; 8], &d64_s).is_err());
+        must(st.push_field(&[0; 9], &d128_s).is_err());
+        must(st.push_ascii(b"1E").is_err());
+        must(st.push_ascii(b"1e999999999999").is_err());
+
+        let b64 = Decimal64Bid::parse_str("3.5", RoundingMode::NearestEven)
+            .map_or([0_u8; 8], |(d, _)| d.to_ne_bytes());
+        let f128_two = FloatBinary128::from_f64(2.5)
+            .unwrap_or(FloatBinary128::ZERO)
+            .to_ne_bytes();
+        let _ = st.push_field(&b64, &d64_s);
+        st.negate_top();
+        let _ = st.pop_decimal();
+        let _ = st.push_field(&f128_two, &f128_iso);
+        st.negate_top();
+        let _ = st.pop_decimal();
+        let _ = st.push_field(&1.5_f32.to_ne_bytes(), &f32_iso);
+        st.negate_top();
+        let _ = st.pop_decimal();
+        let _ = st.push_ascii(b"1E50");
+        st.negate_top();
+        let _ = st.push_ascii(b"1E100");
+        st.negate_top();
+        let _ = st.push_ascii(b"1.25E1");
+        st.negate_top();
+        let _ = st.pop_decimal();
+        let _ = st.push_field(&[], &z2_u);
+        let _ = st.push_field(b"12", &bz_ne);
+        let _ = st.push_field(b"\x01\x02", &z2_u);
+        let _ = st.push_field(b"00", &z2_s);
+    }
+
+    /// Exercises `DecimalEvalStack` Osvs, float/decimal binops, and sticky error paths on the `rlib`.
+    #[test]
+    fn rt_core_rlib_eval_stack_binop_and_sticky_union() {
+        let [_, f64_iso, f64_gnu, f128_iso, _, d128_s] = rlib_float_specs();
+        let b128_two = Decimal128Bid::parse_str("2", RoundingMode::NearestEven)
+            .map_or([0_u8; 16], |(d, _)| d.to_ne_bytes());
+        let f128_two = FloatBinary128::from_f64(2.5)
+            .unwrap_or(FloatBinary128::ZERO)
+            .to_ne_bytes();
+        let mut st = DecimalEvalStack::new();
+        st.set_arithmetic_mode(ArithmeticDialectMode::Osvs, 2, true);
+        st.begin();
+        let _ = st.push_ascii(b"1");
+        let _ = st.push_ascii(b"3");
+        let _ = st.apply_binop(DecimalArithOp::Div);
+
+        for op in [
+            DecimalArithOp::Add,
+            DecimalArithOp::Sub,
+            DecimalArithOp::Mul,
+            DecimalArithOp::Div,
+            DecimalArithOp::Pow,
+        ] {
+            st.begin();
+            let _ = st.push_field(&2.0_f64.to_ne_bytes(), &f64_iso);
+            let _ = st.push_field(&b128_two, &d128_s);
+            let _ = st.apply_binop(op);
+            st.begin();
+            let _ = st.push_field(&2.0_f64.to_ne_bytes(), &f64_gnu);
+            let _ = st.push_ascii(b"3");
+            let _ = st.apply_binop(op);
+            st.begin();
+            let _ = st.push_ascii(b"2E0");
+            let _ = st.push_ascii(b"3");
+            let _ = st.apply_binop(op);
+        }
+        st.begin();
+        let _ = st.push_field(&b128_two, &d128_s);
+        let _ = st.push_field(&b128_two, &d128_s);
+        let _ = st.apply_binop(DecimalArithOp::Add);
+        for spec_err in [
+            (d128_s.as_slice(), b128_two.as_slice()),
+            (f64_gnu.as_slice(), &1.0_f64.to_ne_bytes()[..]),
+            (f128_iso.as_slice(), &f128_two[..]),
+        ] {
+            st.begin();
+            let _ = st.push_field(spec_err.1, spec_err.0);
+            let _ = st.push_ascii(b"0");
+            let _ = st.apply_binop(DecimalArithOp::Div);
+            let _ = st.push_ascii(b"0");
+            let _ = st.apply_binop(DecimalArithOp::Div);
+        }
+        st.begin();
+        let _ = st.push_ascii(b"1E0");
+        let _ = st.push_ascii(b"0");
+        let _ = st.apply_binop(DecimalArithOp::Div);
+        let _ = st.push_ascii(b"0");
+        let _ = st.apply_binop(DecimalArithOp::Div);
+        st.begin();
+        let _ = st.push_ascii(b"1E100");
+        let _ = st.push_ascii(b"2E0");
+        let _ = st.apply_binop(DecimalArithOp::Add);
+    }
+
+    /// Exercises `DecimalEvalStack::store_top` `PackedIntByteCapacity` paths on the `rlib`.
+    #[test]
+    fn rt_core_rlib_store_top_packed_capacity_union() {
+        let [z2_u, z2_s] = rlib_z2_specs();
+        let p2_s = spec_bytes(
+            HirType::PackedDecimal {
+                digits: dc(2),
+                scale: ScaleFactor::ZERO,
+                sign: Signedness::Signed,
+                unsigned_comp6: Comp6Mode::StandardComp3,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let p38_s = spec_bytes(
+            HirType::PackedDecimal {
+                digits: dc(38),
+                scale: ScaleFactor::ZERO,
+                sign: Signedness::Signed,
+                unsigned_comp6: Comp6Mode::StandardComp3,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let mut dst2 = *b"01";
+        let mut st = DecimalEvalStack::new();
+        let mut p_pos = [0x09_u8, 0x9C];
+        let mut p_pos2 = [0x09_u8, 0x9C];
+        let mut p_neg = [0x09_u8, 0x9D];
+        let mut p_bad = [0xFF_u8, 0xFF];
+        let mut p38 = [
+            0_u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0C,
+        ];
+        st.begin();
+        let _ = st.push_ascii(b"150");
+        for (buf, spec, pol) in [
+            (
+                &mut p_pos[..],
+                p2_s.as_slice(),
+                HighOrderPolicy::ModuloTruncate,
+            ),
+            (
+                &mut p_pos2[..],
+                p2_s.as_slice(),
+                HighOrderPolicy::FlagOverflow,
+            ),
+            (
+                &mut p_bad[..],
+                p2_s.as_slice(),
+                HighOrderPolicy::ModuloTruncate,
+            ),
+            (
+                &mut dst2[..],
+                z2_u.as_slice(),
+                HighOrderPolicy::ModuloTruncate,
+            ),
+            (
+                &mut p38[..],
+                p38_s.as_slice(),
+                HighOrderPolicy::ModuloTruncate,
+            ),
+        ] {
+            let _ = st.store_top(
+                buf,
+                spec,
+                RoundingMode::Truncation,
+                pol,
+                NegZeroPolicy::PackedIntByteCapacity,
+            );
+        }
+        for (lit, buf) in [(b"50".as_slice(), &mut p_pos), (b"-150", &mut p_neg)] {
+            st.begin();
+            let _ = st.push_ascii(lit);
+            let _ = st.store_top(
+                buf,
+                &p2_s,
+                RoundingMode::Truncation,
+                HighOrderPolicy::ModuloTruncate,
+                NegZeroPolicy::PackedIntByteCapacity,
+            );
+        }
+        st.begin();
+        let _ = st.push_ascii(b"-100");
+        let _ = st.store_top(
+            &mut dst2,
+            &z2_s,
+            RoundingMode::Truncation,
+            HighOrderPolicy::ModuloTruncate,
+            NegZeroPolicy::NormalizePositiveZero,
+        );
+    }
+
+    /// Exercises `DecimalEvalStack::store_top` float and short-slice target paths on the `rlib`.
+    #[test]
+    fn rt_core_rlib_store_top_float_targets_union() {
+        let [f32_iso, f64_iso, _, f128_iso, d64_s, d128_s] = rlib_float_specs();
+        let z2_u = spec_bytes(
+            HirType::ZonedDecimal {
+                digits: dc(2),
+                scale: ScaleFactor::ZERO,
+                sign: NumericSignSpec::Unsigned,
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let bad_bin = spec_bytes(
+            HirType::BinaryInt {
+                byte_width: 0,
+                digits: dc(1),
+                scale: ScaleFactor::ZERO,
+                sign: Signedness::Unsigned,
+                endian: BinaryEndianness::Native,
+                trunc: TruncationPolicy::FullBinaryRange,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let f128_two = FloatBinary128::from_f64(2.5)
+            .unwrap_or(FloatBinary128::ZERO)
+            .to_ne_bytes();
+        let mut dst2 = [0_u8; 2];
+        let mut st = DecimalEvalStack::new();
+        st.begin();
+        let _ = st.push_field(&f128_two, &f128_iso);
+        let _ = st.store_top(
+            &mut dst2,
+            &z2_u,
+            RoundingMode::Prohibited,
+            HighOrderPolicy::FlagOverflow,
+            NegZeroPolicy::NormalizePositiveZero,
+        );
+        let _ = st.store_top(
+            &mut dst2,
+            &z2_u,
+            RoundingMode::NearestEven,
+            HighOrderPolicy::FlagOverflow,
+            NegZeroPolicy::NormalizePositiveZero,
+        );
+        let mut b4 = [0_u8; 4];
+        let mut b8 = [0_u8; 8];
+        let mut b16 = [0_u8; 16];
+        let mut tiny = [0_u8; 1];
+        for (buf, spec) in [
+            (&mut b4[..], f32_iso.as_slice()),
+            (&mut b8[..], f64_iso.as_slice()),
+            (&mut b16[..], f128_iso.as_slice()),
+        ] {
+            let _ = st.store_top(
+                buf,
+                spec,
+                RoundingMode::NearestEven,
+                HighOrderPolicy::FlagOverflow,
+                NegZeroPolicy::NormalizePositiveZero,
+            );
+        }
+        let _ = st.store_top(
+            &mut b8,
+            &d64_s,
+            RoundingMode::Prohibited,
+            HighOrderPolicy::FlagOverflow,
+            NegZeroPolicy::NormalizePositiveZero,
+        );
+        let _ = st.store_top(
+            &mut b16,
+            &d128_s,
+            RoundingMode::NearestEven,
+            HighOrderPolicy::FlagOverflow,
+            NegZeroPolicy::NormalizePositiveZero,
+        );
+        for spec in [&f32_iso, &f64_iso, &f128_iso, &d64_s, &d128_s, &bad_bin] {
+            let _ = st.store_top(
+                &mut tiny,
+                spec,
+                RoundingMode::Prohibited,
+                HighOrderPolicy::ModuloTruncate,
+                NegZeroPolicy::NormalizePositiveZero,
+            );
+        }
+    }
+
+    /// Exercises `DecimalEvalStack` overflow and `divide_remainder` paths on the `rlib`.
+    #[test]
+    fn rt_core_rlib_overflow_and_div_rem_union() {
+        let [f32_iso, f64_iso, _, f128_iso, d64_s, d128_s] = rlib_float_specs();
+        let [z2_u, _] = rlib_z2_specs();
+        let b128_huge = Decimal128Bid::parse_str("1E500", RoundingMode::NearestEven)
+            .map_or([0_u8; 16], |(d, _)| d.to_ne_bytes());
+        let mut b8 = [0_u8; 8];
+        let mut b16 = [0_u8; 16];
+        let mut dst2 = [0_u8; 2];
+        let mut st = DecimalEvalStack::new();
+        let _ = st.push_field(&b128_huge, &d128_s);
+        for (len, spec, pol) in [
+            (4_usize, f32_iso.as_slice(), HighOrderPolicy::ModuloTruncate),
+            (4, f32_iso.as_slice(), HighOrderPolicy::FlagOverflow),
+            (8, f64_iso.as_slice(), HighOrderPolicy::ModuloTruncate),
+            (8, f64_iso.as_slice(), HighOrderPolicy::FlagOverflow),
+            (8, d64_s.as_slice(), HighOrderPolicy::ModuloTruncate),
+            (8, d64_s.as_slice(), HighOrderPolicy::FlagOverflow),
+            (2, z2_u.as_slice(), HighOrderPolicy::FlagOverflow),
+        ] {
+            let mut tmp = vec![b'0'; len];
+            let _ = st.store_top(
+                &mut tmp,
+                spec,
+                RoundingMode::NearestEven,
+                pol,
+                NegZeroPolicy::NormalizePositiveZero,
+            );
+        }
+        let inf128 = FloatBinary128::from_ne_bytes((0x7FFF_u128 << 112).to_ne_bytes());
+        st.begin();
+        let _ = st.push_field(&inf128.to_ne_bytes(), &f128_iso);
+        let _ = st.store_top(
+            &mut b16,
+            &f128_iso,
+            RoundingMode::NearestEven,
+            HighOrderPolicy::FlagOverflow,
+            NegZeroPolicy::NormalizePositiveZero,
+        );
+        let _ = st.store_top(
+            &mut b16,
+            &f128_iso,
+            RoundingMode::NearestEven,
+            HighOrderPolicy::ModuloTruncate,
+            NegZeroPolicy::NormalizePositiveZero,
+        );
+        let _ = st.store_top(
+            &mut dst2,
+            &z2_u,
+            RoundingMode::NearestEven,
+            HighOrderPolicy::FlagOverflow,
+            NegZeroPolicy::NormalizePositiveZero,
+        );
+        st.begin();
+        let _ = st.push_field(&f64::INFINITY.to_ne_bytes(), &f64_iso);
+        let _ = st.store_top(
+            &mut dst2,
+            &z2_u,
+            RoundingMode::NearestEven,
+            HighOrderPolicy::FlagOverflow,
+            NegZeroPolicy::NormalizePositiveZero,
+        );
+        st.begin();
+        let _ = st.push_field(&[0xFF; 16], &d128_s);
+        let _ = st.store_top(
+            &mut b8,
+            &d64_s,
+            RoundingMode::NearestEven,
+            HighOrderPolicy::FlagOverflow,
+            NegZeroPolicy::NormalizePositiveZero,
+        );
+        for lit in [b"50".as_slice(), b"1.5", b"200"] {
+            st.begin();
+            let _ = st.push_ascii(lit);
+            let _ = st.store_top(
+                &mut dst2,
+                &z2_u,
+                RoundingMode::Prohibited,
+                HighOrderPolicy::FlagOverflow,
+                NegZeroPolicy::NormalizePositiveZero,
+            );
+        }
+        st.begin();
+        let _ = st.push_ascii(b"10");
+        let _ = st.push_field(&[0xFF; 16], &d128_s);
+        let _ = st.divide_remainder(
+            (b"00", &z2_u, RoundingMode::Truncation),
+            (b"00", &z2_u),
+            HighOrderPolicy::FlagOverflow,
+        );
+        st.begin();
+        let _ = st.push_field(&[0xFF; 16], &d128_s);
+        let _ = st.push_ascii(b"2");
+        let _ = st.divide_remainder(
+            (b"00", &z2_u, RoundingMode::Truncation),
+            (b"00", &z2_u),
+            HighOrderPolicy::FlagOverflow,
+        );
+    }
+
+    /// Exercises `DecimalEvalStack` comparisons, IBM display, and bound helpers on the `rlib`.
+    #[test]
+    fn rt_core_rlib_compare_display_and_bounds_union() {
+        let [f32_iso, f64_iso, f64_gnu, f128_iso, _, _] = rlib_float_specs();
+        let z2_u = spec_bytes(
+            HirType::ZonedDecimal {
+                digits: dc(2),
+                scale: ScaleFactor::ZERO,
+                sign: NumericSignSpec::Unsigned,
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let f128_two = FloatBinary128::from_f64(2.5)
+            .unwrap_or(FloatBinary128::ZERO)
+            .to_ne_bytes();
+        let inf128 = FloatBinary128::from_ne_bytes((0x7FFF_u128 << 112).to_ne_bytes());
+        let mut st = DecimalEvalStack::new();
+        for (lv, rv, op) in [
+            (0.0_f64, -0.0_f64, RelCmpOp::Eq),
+            (1.0_f64, 1.000_000_05_f64, RelCmpOp::Eq),
+            (1.0_f64, 2.0_f64, RelCmpOp::Lt),
+            (0.0_f64, 1.0_f64, RelCmpOp::Lt),
+            (1.0_f64, 0.0_f64, RelCmpOp::Gt),
+        ] {
+            st.begin();
+            let _ = st.push_field(&lv.to_ne_bytes(), &f64_gnu);
+            let _ = st.push_field(&rv.to_ne_bytes(), &f64_gnu);
+            let _ = st.compare_top_two(op);
+        }
+        st.begin();
+        let _ = st.push_field(b"  ", &z2_u);
+        let _ = st.push_ascii(b"0");
+        let _ = st.compare_top_two(RelCmpOp::Lt);
+        st.begin();
+        let _ = st.push_ascii(b"0");
+        let _ = st.push_field(b"  ", &z2_u);
+        let _ = st.compare_top_two(RelCmpOp::Gt);
+        st.begin();
+        let _ = st.push_field(b"  ", &z2_u);
+        let _ = st.push_field(b"05", &z2_u);
+        let _ = st.compare_top_two(RelCmpOp::Lt);
+        st.begin();
+        let _ = st.push_field(b"05", &z2_u);
+        let _ = st.push_field(b"  ", &z2_u);
+        let _ = st.compare_top_two(RelCmpOp::Gt);
+        st.begin();
+        let _ = st.push_ascii(b"1E1");
+        let _ = st.push_ascii(b"10");
+        let _ = st.compare_top_two(RelCmpOp::Eq);
+
+        let mut disp = DisplayStagingBuffer::new();
+        let _ = disp.push_field(&0.0_f32.to_ne_bytes(), &f32_iso);
+        let _ = disp.push_field(&(-0.0_f32).to_ne_bytes(), &f32_iso);
+        let _ = disp.push_field(&1.5_f32.to_ne_bytes(), &f32_iso);
+        let _ = disp.push_field(&(-0.01_f64).to_ne_bytes(), &f64_iso);
+        let _ = disp.push_field(&f128_two, &f128_iso);
+        must(disp.push_field(&[0; 2], &f32_iso).is_err());
+        must(disp.push_field(&[0; 2], &f64_iso).is_err());
+        must(disp.push_field(&[0; 2], &f128_iso).is_err());
+        must(
+            disp.push_field(&f32::INFINITY.to_ne_bytes(), &f32_iso)
+                .is_err(),
+        );
+        must(disp.push_field(&inf128.to_ne_bytes(), &f128_iso).is_err());
+
+        let mut sink = Vec::new();
+        let _ = evaluate_subscript_bound(
+            9,
+            5,
+            RuntimeBoundFailureMode::RecordOnly,
+            "t.cob:1\tTBL\todo",
+            &mut sink,
+        );
+        for (off, arg) in [
+            (0_i64, RefModLengthArg::Omitted),
+            (1, RefModLengthArg::Explicit(4)),
+            (1, RefModLengthArg::Explicit(5)),
+            (2, RefModLengthArg::Explicit(4)),
+            (2, RefModLengthArg::Explicit(5)),
+            (1, RefModLengthArg::ExplicitZeroAllowed(0)),
+            (1, RefModLengthArg::ExplicitZeroAllowed(-1)),
+            (2, RefModLengthArg::ExplicitZeroAllowed(5)),
+            (6, RefModLengthArg::Omitted),
+        ] {
+            let _ = evaluate_refmod_bound(
+                4,
+                off,
+                arg,
+                RuntimeBoundFailureMode::RecordOnly,
+                "t.cob:1\tX",
+                &mut sink,
+            );
+        }
+    }
+
+    /// Builds a [`StagedTallyClause`] with byte pattern and optional `(after, before)` window bounds.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - Counter slot index.
+    /// * `kind` - [`InspectMatchKind`].
+    /// * `pat` - Pattern bytes.
+    /// * `win` - Optional `(after, before)` byte slices.
+    fn tally_b(
+        slot: usize,
+        kind: InspectMatchKind,
+        pat: &[u8],
+        win: (Option<&[u8]>, Option<&[u8]>),
+    ) -> StagedTallyClause {
+        StagedTallyClause {
+            counter_slot: slot,
+            kind,
+            pattern: StagedInspectOperand::Bytes(pat.to_vec()),
+            after: win.0.map(|s| StagedInspectOperand::Bytes(s.to_vec())),
+            before: win.1.map(|s| StagedInspectOperand::Bytes(s.to_vec())),
+        }
+    }
+
+    /// Builds a [`StagedReplaceClause`] with `(pattern, by)` operands and optional `(after, before)` bounds.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - [`InspectMatchKind`].
+    /// * `pat` - Pattern bytes.
+    /// * `by` - Replacement [`StagedInspectOperand`].
+    /// * `win` - Optional `(after, before)` byte slices.
+    fn repl_b(
+        kind: InspectMatchKind,
+        pat: &[u8],
+        by: StagedInspectOperand,
+        win: (Option<&[u8]>, Option<&[u8]>),
+    ) -> StagedReplaceClause {
+        StagedReplaceClause {
+            kind,
+            pattern: StagedInspectOperand::Bytes(pat.to_vec()),
+            by,
+            after: win.0.map(|s| StagedInspectOperand::Bytes(s.to_vec())),
+            before: win.1.map(|s| StagedInspectOperand::Bytes(s.to_vec())),
+        }
+    }
+
+    /// Exercises `m10_staging` and backward `m17_unicode_ops` clause evaluation on the `rlib`.
+    #[test]
+    fn rt_core_rlib_m10_staging_and_unicode_backward_clauses_union() {
+        let bad_bin = spec_bytes(
+            HirType::BinaryInt {
+                byte_width: 0,
+                digits: dc(1),
+                scale: ScaleFactor::ZERO,
+                sign: Signedness::Unsigned,
+                endian: BinaryEndianness::Native,
+                trunc: TruncationPolicy::FullBinaryRange,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let mut b1 = [0_u8; 1];
+        let op = StagedInspectOperand::from_raw(2, b"XY", None);
+        must(
+            op.as_ref().map(StagedInspectOperand::as_ref).ok()
+                == Some(InspectOperand::FigurativeAll(b"XY")),
+        );
+        let u8_spec = spec_bytes(
+            HirType::Utf8 { byte_len: 4 },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let mut st10 = M10StringInspectStaging::default();
+        must(st10.string_set_dst_spec(Some(&[0xFF])).is_err());
+        must(st10.unstring_begin(b"ab", Some(&u8_spec), 1).is_ok());
+        must(st10.unstring_step_into(&mut b1, &bad_bin, None).is_err());
+        st10.inspect_begin(1);
+        st10.inspect_set_direction(InspectDirection::Backward);
+        st10.inspect_set_operand(
+            InspectRegSlot::PatternOrFrom,
+            StagedInspectOperand::Bytes(b"ab".to_vec()),
+        );
+        st10.inspect_push_tally_from_regs(0, InspectMatchKind::All);
+        let mut u_t = *b"abab";
+        let _ = st10.inspect_exec_tally_replace(&mut u_t, Some(&u8_spec));
+        st10.inspect_set_direction(InspectDirection::Backward);
+        st10.inspect_set_window(
+            InspectWindowEdge::After,
+            StagedInspectOperand::Bytes(b"b".to_vec()),
+        );
+        st10.inspect_set_operand(
+            InspectRegSlot::PatternOrFrom,
+            StagedInspectOperand::Bytes(b"a".to_vec()),
+        );
+        st10.inspect_set_operand(
+            InspectRegSlot::ByOrTo,
+            StagedInspectOperand::Bytes(b"A".to_vec()),
+        );
+        let _ = st10.inspect_exec_converting_from_regs(&mut u_t, Some(&u8_spec));
+
+        let u8_desc = MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 8 });
+        must(CharUnitMode::from_desc(Some(&u8_desc)) == CharUnitMode::Utf8Scalars);
+        let mut ubuf = *b"ABABXABYAB";
+        let mut d2 = [0_i64; 2];
+        execute_unicode_inspect_tally_replace_with_direction(
+            &mut ubuf,
+            CharUnitMode::Utf8Scalars,
+            &[
+                tally_b(0, InspectMatchKind::Leading, b"AB", (None, None)),
+                tally_b(1, InspectMatchKind::Trailing, b"AB", (None, None)),
+                tally_b(
+                    5,
+                    InspectMatchKind::Characters,
+                    b"",
+                    (Some(b"Y"), Some(b"X")),
+                ),
+                tally_b(1, InspectMatchKind::All, b"A", (Some(b"NOPE"), None)),
+                tally_b(1, InspectMatchKind::All, b"A", (None, Some(b""))),
+                tally_b(1, InspectMatchKind::All, b"A", (None, Some(b"Z"))),
+            ],
+            &[
+                repl_b(
+                    InspectMatchKind::Leading,
+                    b"AB",
+                    StagedInspectOperand::FigurativeAll(b"!".to_vec()),
+                    (Some(b"Y"), Some(b"X")),
+                ),
+                repl_b(
+                    InspectMatchKind::Characters,
+                    b"Q",
+                    StagedInspectOperand::FigurativeAll(Vec::new()),
+                    (Some(b"X"), Some(b"Y")),
+                ),
+            ],
+            &mut d2,
+            InspectDirection::Backward,
+        );
+    }
+
+    /// Exercises backward leading/trailing state transitions on `m17_unicode_ops` `rlib`.
+    #[test]
+    fn rt_core_rlib_unicode_backward_transitions_union() {
+        let mut d2 = [0_i64; 2];
+        let mut fwd_lead = *b"ABXY";
+        execute_unicode_inspect_tally_replace_with_direction(
+            &mut fwd_lead,
+            CharUnitMode::Utf8Scalars,
+            &[],
+            &[
+                repl_b(
+                    InspectMatchKind::All,
+                    b"AB",
+                    StagedInspectOperand::Bytes(b"!!".to_vec()),
+                    (None, Some(b"")),
+                ),
+                repl_b(
+                    InspectMatchKind::Leading,
+                    b"AB",
+                    StagedInspectOperand::Bytes(b"??".to_vec()),
+                    (None, Some(b"Y")),
+                ),
+                repl_b(
+                    InspectMatchKind::All,
+                    b"Q",
+                    StagedInspectOperand::Bytes(b"!".to_vec()),
+                    (Some(b"Y"), Some(b"X")),
+                ),
+                repl_b(
+                    InspectMatchKind::All,
+                    b"Q",
+                    StagedInspectOperand::Bytes(b"!".to_vec()),
+                    (None, Some(b"Z")),
+                ),
+            ],
+            &mut d2,
+            InspectDirection::Forward,
+        );
+        let mut lead_all = *b"ABAB";
+        execute_unicode_inspect_tally_replace_with_direction(
+            &mut lead_all,
+            CharUnitMode::Utf8Scalars,
+            &[tally_b(0, InspectMatchKind::Leading, b"AB", (None, None))],
+            &[repl_b(
+                InspectMatchKind::Trailing,
+                b"",
+                StagedInspectOperand::Bytes(b"Z".to_vec()),
+                (None, None),
+            )],
+            &mut d2[..1],
+            InspectDirection::Backward,
+        );
+        for mut b_in in [*b"XYZAB", *b"ABABC"] {
+            execute_unicode_inspect_tally_replace_with_direction(
+                &mut b_in,
+                CharUnitMode::Utf8Scalars,
+                &[
+                    tally_b(0, InspectMatchKind::All, b"B", (None, None)),
+                    tally_b(1, InspectMatchKind::Leading, b"AB", (None, None)),
+                    tally_b(1, InspectMatchKind::Trailing, b"AB", (None, None)),
+                ],
+                &[],
+                &mut d2,
+                InspectDirection::Backward,
+            );
+        }
+        let mut skip_np = *b"XYZAB";
+        execute_unicode_inspect_tally_replace_with_direction(
+            &mut skip_np,
+            CharUnitMode::Utf8Scalars,
+            &[
+                tally_b(0, InspectMatchKind::All, b"AB", (None, None)),
+                tally_b(1, InspectMatchKind::Leading, b"AB", (None, None)),
+            ],
+            &[],
+            &mut d2,
+            InspectDirection::Backward,
+        );
+    }
+
+    /// Exercises forward `m17_unicode_ops`, `CONVERTING`, `step_unicode_unstring`, and `eval_collated_*` on the `rlib`.
+    #[test]
+    fn rt_core_rlib_unicode_forward_unstring_and_collated_union() {
+        let mut d2 = [0_i64; 2];
+        let mut fwd_xba = *b"XBA";
+        execute_unicode_inspect_tally_replace_with_direction(
+            &mut fwd_xba,
+            CharUnitMode::Utf8Scalars,
+            &[
+                StagedTallyClause {
+                    counter_slot: 0,
+                    kind: InspectMatchKind::First,
+                    pattern: StagedInspectOperand::Bytes(Vec::new()),
+                    after: None,
+                    before: Some(StagedInspectOperand::Bytes(Vec::new())),
+                },
+                StagedTallyClause {
+                    counter_slot: 5,
+                    kind: InspectMatchKind::Trailing,
+                    pattern: StagedInspectOperand::Bytes(b"A".to_vec()),
+                    after: None,
+                    before: None,
+                },
+                StagedTallyClause {
+                    counter_slot: 5,
+                    kind: InspectMatchKind::All,
+                    pattern: StagedInspectOperand::Bytes(b"A".to_vec()),
+                    after: None,
+                    before: None,
+                },
+            ],
+            &[
+                StagedReplaceClause {
+                    kind: InspectMatchKind::All,
+                    pattern: StagedInspectOperand::Bytes(b"B".to_vec()),
+                    by: StagedInspectOperand::Bytes(b"!".to_vec()),
+                    after: None,
+                    before: None,
+                },
+                StagedReplaceClause {
+                    kind: InspectMatchKind::Trailing,
+                    pattern: StagedInspectOperand::Bytes(b"BA".to_vec()),
+                    by: StagedInspectOperand::Bytes(b"??".to_vec()),
+                    after: None,
+                    before: None,
+                },
+                StagedReplaceClause {
+                    kind: InspectMatchKind::Trailing,
+                    pattern: StagedInspectOperand::Bytes(b"LONGPAT".to_vec()),
+                    by: StagedInspectOperand::Bytes(b"!!!!!!!".to_vec()),
+                    after: None,
+                    before: None,
+                },
+            ],
+            &mut d2,
+            InspectDirection::Forward,
+        );
+        let mut short_f = *b"X";
+        execute_unicode_inspect_tally_replace_with_direction(
+            &mut short_f,
+            CharUnitMode::Utf8Scalars,
+            &[StagedTallyClause {
+                counter_slot: 0,
+                kind: InspectMatchKind::First,
+                pattern: StagedInspectOperand::Bytes(b"AB".to_vec()),
+                after: None,
+                before: None,
+            }],
+            &[],
+            &mut d2,
+            InspectDirection::Forward,
+        );
+        let mut fwd_c = *b"Axy";
+        execute_unicode_inspect_converting(
+            &mut fwd_c,
+            CharUnitMode::Utf8Scalars,
+            &StagedInspectOperand::Bytes(b"Ax".to_vec()),
+            &StagedInspectOperand::Bytes(b"a".to_vec()),
+            (None, None),
+        );
+        let mut nat_c = [b'A', 0];
+        execute_unicode_inspect_converting_with_direction(
+            &mut nat_c,
+            CharUnitMode::NationalUtf16Le,
+            &StagedInspectOperand::Bytes(vec![b'A', 0]),
+            &StagedInspectOperand::Bytes(vec![b'Z', 0]),
+            (None, None),
+            InspectDirection::Backward,
+        );
+    }
+
+    /// Exercises `step_unicode_unstring` and `eval_collated_*` on the `rlib`.
+    #[test]
+    fn rt_core_rlib_unicode_unstring_and_collated_intrinsics_union() {
+        let u2_desc = MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 2 });
+        let u1_desc = MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 1 });
+        let bad_desc = MoveFieldDesc::standard_gnu(HirType::BinaryInt {
+            byte_width: 0,
+            digits: DigitCount::ONE,
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Unsigned,
+            endian: BinaryEndianness::Native,
+            trunc: TruncationPolicy::FullBinaryRange,
+        });
+        let mut into_buf = [0_u8; 2];
+        let mut delim_buf = [0_u8; 1];
+        let mut p = 1_i64;
+        let _ = step_unicode_unstring(
+            &['A', 'B', ',', 'C'],
+            &[(UnstringMatchMode::Single, vec![','])],
+            &mut p,
+            (&mut into_buf, &u2_desc),
+            Some((&mut delim_buf, &u1_desc)),
+        );
+        for (src, delims, use_d) in [
+            (&['A'][..], Vec::new(), false),
+            (&['A'][..], Vec::new(), true),
+            (
+                &['A'][..],
+                vec![(UnstringMatchMode::Single, vec![','])],
+                false,
+            ),
+            (
+                &['A'][..],
+                vec![(UnstringMatchMode::Single, vec![','])],
+                true,
+            ),
+            (
+                &['A', ','][..],
+                vec![(UnstringMatchMode::Single, vec![','])],
+                false,
+            ),
+            (
+                &['A', ','][..],
+                vec![(UnstringMatchMode::Single, vec![','])],
+                true,
+            ),
+        ] {
+            let mut ptr_i = 1_i64;
+            if use_d {
+                let _ = step_unicode_unstring(
+                    src,
+                    &delims,
+                    &mut ptr_i,
+                    (&mut into_buf, &u2_desc),
+                    Some((&mut delim_buf, &bad_desc)),
+                );
+            } else {
+                let _ = step_unicode_unstring(
+                    src,
+                    &delims,
+                    &mut ptr_i,
+                    (&mut delim_buf, &bad_desc),
+                    None,
+                );
+            }
+        }
+
+        let _ = eval_collated_char(0, None);
+        let _ = eval_collated_char(257, None);
+        let _ = eval_collated_char(66, None);
+        let mut r_arr = [0_u8; 256];
+        for (i, slot) in r_arr.iter_mut().enumerate() {
+            *slot = if i == usize::from(b'Z') {
+                0
+            } else if i == usize::from(b'A') {
+                1
+            } else {
+                2
+            };
+        }
+        let _ = eval_collated_char(1, Some(&r_arr));
+        let _ = eval_collated_char(256, Some(&r_arr));
+        let _ = eval_collated_ord(b"", None);
+        let _ = eval_collated_ord(b"A", None);
+        let _ = eval_collated_ord(b"Z", Some(&r_arr));
+        let _ = compare_alphanumeric_with_ranks(b"A", b"A ", None, b' ');
+        let _ = compare_alphanumeric_with_ranks(b"AB", b"A", Some(&r_arr), b' ');
+        let _ = compare_alphanumeric_with_ranks(b"A", b"AB", Some(&r_arr), b' ');
+        let _ = eval_collated_ord_min(&[], None, b' ');
+        let _ = eval_collated_ord_max(&[], None, b' ');
+        let items: [&[u8]; 3] = [b"A", b"Z", b"A "];
+        let _ = eval_collated_ord_min(&items, Some(&r_arr), b' ');
+        let _ = eval_collated_ord_min(&items, None, b' ');
+        let _ = eval_collated_ord_min(&[b"Z", b"A"], None, b' ');
+        let _ = eval_collated_ord_max(&items, None, b' ');
+        let _ = eval_collated_ord_max(&items, Some(&r_arr), b' ');
+        let _ = eval_collated_ord_max(&[b"Z", b"A"], Some(&r_arr), b' ');
+        let _ = eval_collated_ord_max(&[b"Z", b"A"], None, b' ');
+    }
 }

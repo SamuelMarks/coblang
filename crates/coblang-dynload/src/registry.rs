@@ -370,11 +370,26 @@ impl DynamicModuleRegistry {
             return Ok(entry);
         }
         let dirs = self.build_search_dirs(env_lib_path);
-        let (handle, entry) = resolve_and_load_module(trimmed, &dirs)?;
-        self.index_code_ptrs(&key, entry);
-        self.dso_order.push(key.clone());
-        self.dso_cache.insert(key, (handle, entry));
-        Ok(entry)
+        match resolve_and_load_module(trimmed, &dirs) {
+            Ok((handle, entry)) => {
+                self.index_code_ptrs(&key, entry);
+                self.dso_order.push(key.clone());
+                self.dso_cache.insert(key, (handle, entry));
+                Ok(entry)
+            }
+            Err(load_err) => {
+                if let Some(entry) = self.dso_order.iter().find_map(|loaded_key| {
+                    self.dso_cache
+                        .get(loaded_key)
+                        .and_then(|(h, _)| h.lookup_entry(trimmed))
+                }) {
+                    self.index_code_ptrs(&key, entry);
+                    Ok(entry)
+                } else {
+                    Err(load_err)
+                }
+            }
+        }
     }
 
     /// Resolves `target` strictly from external shared objects (`COB_PRE_LOAD` or filesystem DSOs),

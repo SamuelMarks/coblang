@@ -621,6 +621,7 @@ fn synthetic_ast_edge_cases_duplicates_and_linkage() -> Result<()> {
         value_form: coblang_syntax::ast::ValueKeywordForm::SingularValue,
         redefines_count: 2,
         redefines_not_first: false,
+        ..DataClauseCounts::default()
     };
 
     // Unbounded group in LINKAGE to exercise `own_dim.max == u32::MAX` in `close_stack_to_level`.

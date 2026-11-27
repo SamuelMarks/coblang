@@ -158,8 +158,48 @@ pub fn preprocess_source_file_with_limits(
     source_map: &mut SourceMap,
     sink: &mut DiagnosticSink,
 ) -> Result<PreprocessedUnit> {
+    preprocess_source_file_with_env(
+        path,
+        caller_dir,
+        source_text,
+        cfg,
+        &[],
+        limits,
+        source_map,
+        sink,
+    )
+}
+
+/// Runs all preprocessor phases under explicit [`PreprocessLimits`] and ambient `(KEY, VALUE)` environment pairs.
+///
+/// # Arguments
+///
+/// * `path` - Display path of the root source file.
+/// * `caller_dir` - Directory containing the root source file for relative `COPY` lookup.
+/// * `source_text` - Decoded UTF-8 source text.
+/// * `cfg` - Preprocessor configuration and copybook resolver.
+/// * `env_vars` - Ambient `(KEY, VALUE)` environment variables visible to `>>DEFINE ... AS PARAMETER`.
+/// * `limits` - Explicit [`PreprocessLimits`] budgets.
+/// * `source_map` - Mutable [`SourceMap`] recording files and expansion frames.
+/// * `sink` - Mutable [`DiagnosticSink`] collecting preprocessor errors and warnings.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError::ResourceLimitExceeded`] if `COPY` depth or expanded
+/// token budgets are exceeded, or propagates `SourceMap` capacity errors.
+#[allow(clippy::too_many_arguments)]
+pub fn preprocess_source_file_with_env(
+    path: &str,
+    caller_dir: &Path,
+    source_text: &str,
+    cfg: &PreprocessConfig<'_>,
+    env_vars: &[(String, String)],
+    limits: PreprocessLimits,
+    source_map: &mut SourceMap,
+    sink: &mut DiagnosticSink,
+) -> Result<PreprocessedUnit> {
     let root_file_id = source_map.add_file(String::from(path), String::from(source_text))?;
-    let mut cdf_env = CdfEnv::with_defines(cfg.initial_defines);
+    let mut cdf_env = CdfEnv::with_defines_and_env(cfg.initial_defines, env_vars);
     cdf_env.configure_dialect(cfg.dialect_config);
     let root_lines = format::normalize_text(
         root_file_id,
@@ -170,7 +210,10 @@ pub fn preprocess_source_file_with_limits(
         ExpansionId::ROOT,
         sink,
     );
-    let cdf_filtered = cdf::process_cdf_lines(&root_lines, &mut cdf_env, sink);
+    let mut cdf_filtered = cdf::process_cdf_lines(&root_lines, &mut cdf_env, sink);
+    if cfg.debug_policy == DebugLinePolicy::StripDebugLines {
+        strip_unactivated_debug_lines(&mut cdf_filtered);
+    }
     let mut initial_tokens = Vec::new();
     for book in &cfg.dialect_config.pre_copybooks {
         if let Ok((book_path, book_text)) = cfg
@@ -251,4 +294,39 @@ fn derive_invocation_cwd(path: &str, caller_dir: &Path) -> std::path::PathBuf {
         }
     }
     cur
+}
+
+/// Clears `LineIndicator::DebugD` code text in units whose `WITH DEBUGGING MODE` clause was pruned by CDF (`>>IF`).
+///
+/// # Arguments
+///
+/// * `lines` - Mutable CDF-filtered [`NormalizedLine`] slice.
+fn strip_unactivated_debug_lines(lines: &mut [NormalizedLine]) {
+    let mut unit_debug_on = false;
+    for line in lines {
+        if line.indicator == LineIndicator::DebugD {
+            if !unit_debug_on {
+                line.code.clear();
+            }
+            continue;
+        }
+        let words: Vec<String> = line
+            .code
+            .split(|c: char| c.is_ascii_whitespace() || c == '.')
+            .filter(|w| !w.is_empty())
+            .map(str::to_ascii_uppercase)
+            .collect();
+        if words
+            .iter()
+            .any(|w| matches!(w.as_str(), "PROGRAM-ID" | "FUNCTION-ID" | "CLASS-ID"))
+        {
+            unit_debug_on = false;
+        }
+        if words
+            .windows(2)
+            .any(|pair| matches!(pair, [a, b] if a == "DEBUGGING" && b == "MODE"))
+        {
+            unit_debug_on = true;
+        }
+    }
 }

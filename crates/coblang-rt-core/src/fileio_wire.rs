@@ -527,14 +527,18 @@ impl<'a> WireCursor<'a> {
 /// 4-byte magic marker identifying an optional [`FileConnectorWireExt`] trailer (`b"CBFX"`).
 const FILE_WIRE_EXT_MAGIC: &[u8; 4] = b"CBFX";
 
-/// Dialect-specific file I/O runtime profile (`GnuCOBOL` vs `Micro Focus`).
+/// Dialect-specific file I/O runtime profile (`GnuCOBOL`, `ISO`, or `Micro Focus`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FileDialectProfile {
-    /// Standard `GnuCOBOL` / ISO profile (`"06"` on line split, `"05"` on `DELETE FILE` missing).
+    /// Standard `GnuCOBOL` (`-std=gnu`) profile (`"06"` on line split, `"05"` on `DELETE FILE` missing, BDB `"02"` policy).
     #[default]
     GnuStandard,
     /// `Micro Focus` (`-std=mf`) profile (`"00"` on line split, `[b'9', 13]` on `DELETE FILE` missing).
     MicroFocus,
+    /// Strict ISO COBOL (`-std=cobol85`..`cobol2023`) profile (ISO `"02"` duplicate status on random `READ` and `REWRITE`).
+    IsoStandard,
+    /// Explicit `GnuCOBOL` GC-ISAM (`-ffile-format=gc`) profile.
+    GcIsam,
 }
 
 /// Storage class of a dynamic `ASSIGN` variable for `OPEN` runtime diagnostics.
@@ -566,6 +570,8 @@ pub struct FileConnectorWireExt {
     pub primary_apply_collation: bool,
     /// Per-alternate-key flag indicating whether `collating_ranks` applies (`true` when empty/omitted).
     pub alt_apply_collation: Vec<bool>,
+    /// Whether runtime source location tracking (`-debug` / `>>TURN` / `DECLARATIVES`) is enabled on this unit.
+    pub has_source_location: bool,
 }
 
 /// Encodes `spec` together with its [`FileConnectorWireExt`] trailer.
@@ -584,6 +590,8 @@ pub fn encode_file_connector_spec_with_ext(
     out.push(match ext.dialect {
         FileDialectProfile::GnuStandard => 0,
         FileDialectProfile::MicroFocus => 1,
+        FileDialectProfile::IsoStandard => 2,
+        FileDialectProfile::GcIsam => 3,
     });
     out.push(match ext.dyn_storage {
         DynamicAssignStorageKind::None => 0,
@@ -605,6 +613,7 @@ pub fn encode_file_connector_spec_with_ext(
     for &flag in ext.alt_apply_collation.iter().take(usize::from(alt_n)) {
         out.push(u8::from(flag));
     }
+    out.push(u8::from(ext.has_source_location));
     out
 }
 
@@ -626,7 +635,9 @@ pub fn decode_file_connector_spec_with_ext(
         return Ok((
             spec,
             FileConnectorWireExt {
+                dialect: FileDialectProfile::IsoStandard,
                 primary_apply_collation: true,
+                has_source_location: true,
                 ..FileConnectorWireExt::default()
             },
         ));
@@ -635,6 +646,8 @@ pub fn decode_file_connector_spec_with_ext(
     let dialect = match cur.u8()? {
         0 => FileDialectProfile::GnuStandard,
         1 => FileDialectProfile::MicroFocus,
+        2 => FileDialectProfile::IsoStandard,
+        3 => FileDialectProfile::GcIsam,
         _ => return Err(wire_err("invalid dialect tag")),
     };
     let dyn_storage = match cur.u8()? {
@@ -656,6 +669,11 @@ pub fn decode_file_connector_spec_with_ext(
     for _ in 0..alt_n {
         alt_apply_collation.push(cur.u8()? != 0);
     }
+    let has_source_location = if cur.pos < bytes.len() {
+        cur.u8()? != 0
+    } else {
+        true
+    };
     Ok((
         spec,
         FileConnectorWireExt {
@@ -664,6 +682,130 @@ pub fn decode_file_connector_spec_with_ext(
             dyn_var_name,
             primary_apply_collation,
             alt_apply_collation,
+            has_source_location,
         },
     ))
+}
+
+/// Unit tests for [`FileConnectorWireExt`] trailer encoding and decoding.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a minimal [`FileConnectorWireSpec`] fixture.
+    fn fixture_spec() -> FileConnectorWireSpec {
+        FileConnectorWireSpec {
+            identity: WireConnectorIdentity::UnitOwned {
+                owner_unit: 1,
+                owner_fc: 0,
+            },
+            file_name: String::from("F"),
+            organization: HirFileOrganization::Sequential,
+            access_mode: HirFileAccessMode::Sequential,
+            optionality: HirFileOptionality::Required,
+            assign: WireAssignKind::Literal(String::from("f.dat")),
+            record_format: HirRecordFormat::Fixed,
+            min_record_bytes: 10,
+            max_record_bytes: 10,
+            relative_key_digits: 0,
+            lock_mode: HirFileLockMode::Default,
+            sharing_mode: None,
+            padding_byte: b' ',
+            print_mode: HirPrintAdvancingMode::RawBinary,
+            collating_ranks: None,
+            primary_key_segments: Vec::new(),
+            alternate_keys: Vec::new(),
+        }
+    }
+
+    /// Exercises `encode_file_connector_spec_with_ext` and `decode_file_connector_spec_with_ext`.
+    #[test]
+    fn wire_ext_roundtrip_legacy_fallback_and_invalid_tags() -> Result<()> {
+        let spec = fixture_spec();
+        let base_only = encode_file_connector_spec(&spec);
+        let (dec_s, dec_e) = decode_file_connector_spec_with_ext(&base_only)?;
+        assert_eq!(dec_s, spec);
+        assert_eq!(dec_e.dialect, FileDialectProfile::IsoStandard);
+        assert!(dec_e.primary_apply_collation);
+        assert!(dec_e.has_source_location);
+
+        for (dialect, dyn_storage, var_opt, loc_flag) in [
+            (
+                FileDialectProfile::GnuStandard,
+                DynamicAssignStorageKind::None,
+                None,
+                false,
+            ),
+            (
+                FileDialectProfile::MicroFocus,
+                DynamicAssignStorageKind::WorkingOrLocal,
+                Some(String::from("WS-PATH")),
+                true,
+            ),
+            (
+                FileDialectProfile::IsoStandard,
+                DynamicAssignStorageKind::Based,
+                None,
+                true,
+            ),
+            (
+                FileDialectProfile::GnuStandard,
+                DynamicAssignStorageKind::Linkage,
+                None,
+                false,
+            ),
+            (
+                FileDialectProfile::GnuStandard,
+                DynamicAssignStorageKind::UnsetImplicit,
+                Some(String::from("IMP-P")),
+                true,
+            ),
+            (
+                FileDialectProfile::GcIsam,
+                DynamicAssignStorageKind::None,
+                None,
+                true,
+            ),
+        ] {
+            let ext = FileConnectorWireExt {
+                dialect,
+                dyn_storage,
+                dyn_var_name: var_opt,
+                primary_apply_collation: loc_flag,
+                alt_apply_collation: vec![true, false],
+                has_source_location: loc_flag,
+            };
+            let bytes = encode_file_connector_spec_with_ext(&spec, &ext);
+            let (rs, re) = decode_file_connector_spec_with_ext(&bytes)?;
+            assert_eq!(rs, spec);
+            assert_eq!(re, ext);
+        }
+
+        // Legacy trailer missing trailing `has_source_location` byte -> defaults `true`.
+        let sample_ext = FileConnectorWireExt {
+            dialect: FileDialectProfile::GnuStandard,
+            dyn_storage: DynamicAssignStorageKind::None,
+            dyn_var_name: None,
+            primary_apply_collation: false,
+            alt_apply_collation: Vec::new(),
+            has_source_location: false,
+        };
+        let mut without_loc = encode_file_connector_spec_with_ext(&spec, &sample_ext);
+        let _ = without_loc.pop();
+        let (_, re_noloc) = decode_file_connector_spec_with_ext(&without_loc)?;
+        assert!(re_noloc.has_source_location);
+
+        // Invalid `dialect`, `dyn_storage`, and `dyn_var_name` tags, plus base decode error.
+        assert!(decode_file_connector_spec_with_ext(b"BAD").is_err());
+        let ext_pos = base_only.len() + 4;
+        let full = encode_file_connector_spec_with_ext(&spec, &sample_ext);
+        for (off, bad_val) in [(ext_pos, 99_u8), (ext_pos + 1, 99), (ext_pos + 2, 99)] {
+            let mut corrupted = full.clone();
+            for slot in corrupted.iter_mut().skip(off).take(1) {
+                *slot = bad_val;
+            }
+            assert!(decode_file_connector_spec_with_ext(&corrupted).is_err());
+        }
+        Ok(())
+    }
 }

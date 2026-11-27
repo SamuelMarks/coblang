@@ -352,7 +352,7 @@ pub extern "C" fn coblang_rt_m12_leave_module() -> i32 {
 
 /// Returns the active `(source_file, module_id)` from the top of `M12ProcessState::module_stack`.
 #[must_use]
-pub(crate) fn current_module_source_and_id() -> (String, String) {
+pub fn current_module_source_and_id() -> (String, String) {
     let st = lock_m12();
     st.module_stack.last().map_or_else(
         || (String::new(), String::new()),
@@ -1612,16 +1612,12 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
                             if b.len() != 1 {
                                 return Err((ExceptionCode::EcArgumentFunction, Vec::new()));
                             }
-                            if let Some(&ch) = b.first() {
-                                trim_chars.push(ch);
-                            }
+                            trim_chars.extend_from_slice(b);
                         }
                         StagedM12Arg::Decimal(d) => {
                             let s = d.to_string();
-                            if s.len() == 1
-                                && let Some(&ch) = s.as_bytes().first()
-                            {
-                                trim_chars.push(ch);
+                            if s.len() == 1 {
+                                trim_chars.extend_from_slice(s.as_bytes());
                             }
                         }
                         _ => {}
@@ -2108,87 +2104,7 @@ fn eval_convert_intrinsic(
     };
 
     if let Some((src_k, dst_k)) = kw_pair {
-        let ascii_text = if in_is_nat {
-            let mut s = Vec::with_capacity(raw_in.len() / 2);
-            for &[hi, lo] in raw_in.as_chunks::<2>().0 {
-                s.push(u8::try_from(u16::from_be_bytes([hi, lo])).unwrap_or(b'?'));
-            }
-            s
-        } else {
-            raw_in.to_vec()
-        };
-
-        if matches!(src_k, "HEX" | "HEXADECIMAL") && matches!(dst_k, "BYTE" | "BIT") {
-            let decoded = str_hex_to_char(&ascii_text)
-                .map_err(|_| (ExceptionCode::EcArgumentFunction, Vec::new()))?;
-            return Ok(str_bit_of(&decoded));
-        }
-
-        if matches!(dst_k, "HEX" | "HEXADECIMAL") {
-            if matches!(src_k, "NAT" | "NATIONAL") {
-                let nat_bytes = if frame.nat_ebcdic_mode {
-                    let u16be = if in_is_nat {
-                        raw_in.to_vec()
-                    } else {
-                        meta_national_of(
-                            &ascii_text,
-                            Codepage::Iso8859_1,
-                            NationalByteOrder::BigEndian,
-                            UnmappedCharPolicy::Substitute('?'),
-                        )
-                        .unwrap_or_default()
-                    };
-                    utf16be_to_ibm1140(&u16be)
-                } else if in_is_nat {
-                    raw_in.to_vec()
-                } else {
-                    meta_national_of(
-                        &ascii_text,
-                        Codepage::Iso8859_1,
-                        NationalByteOrder::BigEndian,
-                        UnmappedCharPolicy::Substitute('?'),
-                    )
-                    .unwrap_or_default()
-                };
-                return Ok(str_hex_of(&nat_bytes));
-            }
-            if matches!(src_k, "ANUM" | "ALPHANUMERIC") {
-                return Ok(str_hex_of(&ascii_text));
-            }
-        }
-
-        if matches!(dst_k, "NAT" | "NATIONAL") {
-            return bytes_ok_or(
-                meta_national_of(
-                    &ascii_text,
-                    Codepage::Iso8859_1,
-                    NationalByteOrder::BigEndian,
-                    UnmappedCharPolicy::Substitute('?'),
-                ),
-                &[0, b' '],
-            );
-        }
-
-        if matches!(src_k, "NAT" | "NATIONAL") && matches!(dst_k, "ANUM" | "ALPHANUMERIC") {
-            return Ok(ascii_text);
-        }
-
-        let map_fmt = |s: &str| match s {
-            "HEX" | "HEXADECIMAL" => ConvertFormat::HexUpper,
-            "BIT" | "BYTE" => ConvertFormat::BitString,
-            "BASE64" => ConvertFormat::Base64,
-            _ => ConvertFormat::Alphanumeric,
-        };
-        return bytes_ok_or(
-            str_convert(
-                &ascii_text,
-                ConvertSpec::Format {
-                    source: map_fmt(src_k),
-                    target: map_fmt(dst_k),
-                },
-            ),
-            &[],
-        );
+        return eval_convert_keyword_pair(frame, raw_in, in_is_nat, src_k, dst_k);
     }
 
     bytes_ok_or(
@@ -2197,6 +2113,97 @@ fn eval_convert_intrinsic(
             ConvertSpec::Alphabet {
                 from_chars: bytes_arg_at(frame, 1),
                 to_chars: bytes_arg_at(frame, 2),
+            },
+        ),
+        &[],
+    )
+}
+
+/// Evaluates keyword-mode `FUNCTION CONVERT` (`HEX`, `BIT`/`BYTE`, `NAT`/`NATIONAL`, `ANUM`, `BASE64`).
+///
+/// # Arguments
+///
+/// * `frame` - Active [`M12EvalFrame`].
+/// * `raw_in` - Raw input slice.
+/// * `in_is_nat` - Whether `raw_in` is UTF-16BE `NATIONAL`.
+/// * `src_k` - Canonical source format keyword.
+/// * `dst_k` - Canonical target format keyword.
+fn eval_convert_keyword_pair(
+    frame: &M12EvalFrame,
+    raw_in: &[u8],
+    in_is_nat: bool,
+    src_k: &str,
+    dst_k: &str,
+) -> core::result::Result<Vec<u8>, (ExceptionCode, Vec<u8>)> {
+    let ascii_text = if in_is_nat {
+        let mut s = Vec::with_capacity(raw_in.len() / 2);
+        for &[hi, lo] in raw_in.as_chunks::<2>().0 {
+            s.push(u8::try_from(u16::from_be_bytes([hi, lo])).unwrap_or(b'?'));
+        }
+        s
+    } else {
+        raw_in.to_vec()
+    };
+
+    if matches!(src_k, "HEX" | "HEXADECIMAL") && matches!(dst_k, "BYTE" | "BIT") {
+        let decoded = str_hex_to_char(&ascii_text)
+            .map_err(|_| (ExceptionCode::EcArgumentFunction, Vec::new()))?;
+        return Ok(str_bit_of(&decoded));
+    }
+
+    if matches!(dst_k, "HEX" | "HEXADECIMAL") {
+        if matches!(src_k, "NAT" | "NATIONAL") {
+            let u16be = if in_is_nat {
+                raw_in.to_vec()
+            } else {
+                meta_national_of(
+                    &ascii_text,
+                    Codepage::Iso8859_1,
+                    NationalByteOrder::BigEndian,
+                    UnmappedCharPolicy::Substitute('?'),
+                )
+                .unwrap_or_default()
+            };
+            let nat_bytes = if frame.nat_ebcdic_mode {
+                utf16be_to_ibm1140(&u16be)
+            } else {
+                u16be
+            };
+            return Ok(str_hex_of(&nat_bytes));
+        }
+        if matches!(src_k, "ANUM" | "ALPHANUMERIC") {
+            return Ok(str_hex_of(&ascii_text));
+        }
+    }
+
+    if matches!(dst_k, "NAT" | "NATIONAL") {
+        return bytes_ok_or(
+            meta_national_of(
+                &ascii_text,
+                Codepage::Iso8859_1,
+                NationalByteOrder::BigEndian,
+                UnmappedCharPolicy::Substitute('?'),
+            ),
+            &[0, b' '],
+        );
+    }
+
+    if matches!(src_k, "NAT" | "NATIONAL") && matches!(dst_k, "ANUM" | "ALPHANUMERIC") {
+        return Ok(ascii_text);
+    }
+
+    let map_fmt = |s: &str| match s {
+        "HEX" | "HEXADECIMAL" => ConvertFormat::HexUpper,
+        "BIT" | "BYTE" => ConvertFormat::BitString,
+        "BASE64" => ConvertFormat::Base64,
+        _ => ConvertFormat::Alphanumeric,
+    };
+    bytes_ok_or(
+        str_convert(
+            &ascii_text,
+            ConvertSpec::Format {
+                source: map_fmt(src_k),
+                target: map_fmt(dst_k),
             },
         ),
         &[],

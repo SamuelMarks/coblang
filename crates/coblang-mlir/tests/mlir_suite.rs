@@ -1216,6 +1216,7 @@ fn synthetic_hir_remaining_unimpl_edges(
         files: Vec::new(),
         data_items: Vec::new(),
         table_init_values: std::collections::BTreeMap::new(),
+        pic_l_depending: std::collections::BTreeMap::new(),
         conditions_88: Vec::new(),
         reports: Vec::new(),
         report_plans: Vec::new(),

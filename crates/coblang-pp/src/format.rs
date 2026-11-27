@@ -5,8 +5,8 @@ use coblang_common::{
 };
 use coblang_diag::dialect_conf::SourceFormatVariant;
 use coblang_diag::{
-    AreaCheckMode, Diagnostic, DiagnosticCode, DiagnosticSink, DialectConfig, FeatureDisposition,
-    RelaxedSyntaxMode, SourceFile, WarningGroup,
+    AreaCheckMode, Diagnostic, DiagnosticCode, DiagnosticSink, DialectConfig,
+    ExplicitSyntaxRelaxation, FeatureDisposition, RelaxedSyntaxMode, SourceFile, WarningGroup,
 };
 
 /// Tab byte (`0x09`).
@@ -393,6 +393,9 @@ pub fn normalize_text(
         byte_cursor = byte_cursor.saturating_add(seg_len).saturating_add(1);
 
         let clean_line = enforce_line_byte_limit(raw_clean, line_span, sink);
+        if try_consume_conflict_marker(clean_line, (line_no, line_span), &mut out, sink) {
+            continue;
+        }
         let expanded =
             expand_tabs_with_stops(clean_line, dialect_cfg.tab_width, &dialect_cfg.tab_stops);
 
@@ -402,6 +405,7 @@ pub fn normalize_text(
             (default_right_col, dialect_cfg, comment_opts),
             &mut meta,
             &mut out,
+            sink,
         ) {
             continue;
         }
@@ -482,7 +486,48 @@ fn last_nonblank_code_index(out: &[NormalizedLine]) -> Option<usize> {
     })
 }
 
-/// Consumes block comments, `>>PUSH/POP`, `>>SOURCE`, `$SET SOURCEFORMAT/AREACHECK`, and listing directives.
+/// Detects column-1 VCS conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`) and emits an error.
+///
+/// # Arguments
+///
+/// * `clean_line` - CR/LF-stripped physical source line.
+/// * `loc` - `(line_no, line_span)` pair.
+/// * `out` - Output [`NormalizedLine`] buffer.
+/// * `sink` - [`DiagnosticSink`] receiving conflict-marker errors.
+fn try_consume_conflict_marker(
+    clean_line: &str,
+    loc: (u32, SourceSpan),
+    out: &mut Vec<NormalizedLine>,
+    sink: &mut DiagnosticSink,
+) -> bool {
+    let is_marker = (clean_line.starts_with("<<<<<<<")
+        || clean_line.starts_with("=======")
+        || clean_line.starts_with(">>>>>>>"))
+        && clean_line
+            .as_bytes()
+            .get(7)
+            .is_none_or(u8::is_ascii_whitespace);
+    if !is_marker {
+        return false;
+    }
+    sink.emit(Diagnostic::error(
+        DiagnosticCode::E0001Preprocessor,
+        Some(loc.1),
+        String::from("version control conflict marker in file"),
+    ));
+    out.push(NormalizedLine {
+        line_no: loc.0,
+        sequence: String::new(),
+        indicator: LineIndicator::NormalSpace,
+        zone: MarginZone::FreeFlow,
+        code: String::new(),
+        span: loc.1,
+        listing_control: None,
+    });
+    true
+}
+
+/// Consumes block comments, `>>PUSH/POP`, `>>SOURCE`, `$SET`/`>>SET SOURCEFORMAT`, `AREACHECK`, and listing directives.
 ///
 /// # Arguments
 ///
@@ -491,12 +536,14 @@ fn last_nonblank_code_index(out: &[NormalizedLine]) -> Option<usize> {
 /// * `ctx` - `(default_right_col, dialect_cfg, comment_opts)` tuple.
 /// * `meta` - Mutable [`FormatMetaState`].
 /// * `out` - Output [`NormalizedLine`] buffer.
+/// * `sink` - [`DiagnosticSink`] receiving directive validation diagnostics.
 fn try_consume_format_meta_line(
     expanded: &str,
     loc: (u32, SourceSpan),
     ctx: (usize, &DialectConfig, CommentOptions),
     meta: &mut FormatMetaState,
     out: &mut Vec<NormalizedLine>,
+    sink: &mut DiagnosticSink,
 ) -> bool {
     let (default_right_col, dialect_cfg, comment_opts) = ctx;
     let trimmed_lead = expanded.trim_start();
@@ -518,10 +565,25 @@ fn try_consume_format_meta_line(
         meta.active_area_check = area_override;
         return true;
     }
+    if try_consume_set_sourceformat(
+        expanded,
+        loc.1,
+        (default_right_col, dialect_cfg),
+        meta,
+        sink,
+    ) {
+        return true;
+    }
     if let Some((switched, area_override)) =
         detect_inline_format_directive(expanded, default_right_col, dialect_cfg)
     {
-        meta.active_format = switched;
+        meta.active_format = if meta.active_format == ActiveRefFormat::AutoExtended
+            && switched == ActiveRefFormat::IsoFree
+        {
+            ActiveRefFormat::AutoExtended
+        } else {
+            switched
+        };
         if let Some(ac) = area_override {
             meta.active_area_check = ac;
         }
@@ -814,7 +876,7 @@ fn detect_initial_format(
     for raw in content.lines() {
         let expanded = expand_tabs_with_stops(raw, 8, &[]);
         let trimmed = expanded.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed.starts_with("*>") || matches!(trimmed, "[" | "]") {
             continue;
         }
         let leading_spaces = expanded.chars().take_while(|&c| c == ' ').count();
@@ -827,7 +889,25 @@ fn detect_initial_format(
             };
         }
         if leading_spaces < 6 {
-            return ActiveRefFormat::IsoFree;
+            let char_len = expanded.chars().count();
+            let has_fixed_body = char_len <= 6
+                && content.lines().any(|nxt| {
+                    let ex = expand_tabs_with_stops(nxt, 8, &[]);
+                    let tr = ex.trim();
+                    !tr.is_empty()
+                        && !tr.starts_with("*>")
+                        && !tr.starts_with(">>")
+                        && ex.chars().take_while(|&c| c == ' ').count() >= 6
+                });
+            if has_fixed_body {
+                return ActiveRefFormat::Fixed {
+                    right_margin: default_right,
+                };
+            }
+            return match profile {
+                AutoDetectProfile::GnuStrict => ActiveRefFormat::IsoFree,
+                AutoDetectProfile::GcobolExtended => ActiveRefFormat::AutoExtended,
+            };
         }
         return match profile {
             AutoDetectProfile::GnuStrict => ActiveRefFormat::Fixed {
@@ -925,7 +1005,149 @@ fn detect_areacheck_directive(
     result
 }
 
-/// Checks for `>>SOURCE [FORMAT] [IS] <fmt>` or `$SET SOURCEFORMAT"<fmt>"`.
+/// Extracts normalized `$SET ...` or `>>SET ...` payload when present.
+///
+/// # Arguments
+///
+/// * `expanded_line` - Tab-expanded source line.
+#[must_use]
+fn extract_set_directive_payload(expanded_line: &str) -> Option<&str> {
+    if let Some(dollar_body) = extract_dollar_set_payload(expanded_line) {
+        return Some(dollar_body);
+    }
+    let after_chev = expanded_line.trim_start().strip_prefix(">>")?.trim_start();
+    let rest = after_chev
+        .get(..3)
+        .filter(|p| p.eq_ignore_ascii_case("SET"))
+        .and_then(|_| after_chev.get(3..))?;
+    rest.starts_with(char::is_whitespace).then(|| rest.trim())
+}
+
+/// Consumes and validates standalone `$SET SOURCEFORMAT` / `>>SET SOURCEFORMAT` directives.
+///
+/// # Arguments
+///
+/// * `expanded_line` - Tab-expanded source line.
+/// * `span` - Directive [`SourceSpan`].
+/// * `ctx` - `(fixed_col, dialect_cfg)` tuple.
+/// * `meta` - Mutable [`FormatMetaState`].
+/// * `sink` - [`DiagnosticSink`] receiving `SOURCEFORMAT` validation errors/warnings.
+fn try_consume_set_sourceformat(
+    expanded_line: &str,
+    span: SourceSpan,
+    ctx: (usize, &DialectConfig),
+    meta: &mut FormatMetaState,
+    sink: &mut DiagnosticSink,
+) -> bool {
+    let (fixed_col, dialect_cfg) = ctx;
+    let Some(set_body) = extract_set_directive_payload(expanded_line) else {
+        return false;
+    };
+    let clean = strip_floating_comment(set_body);
+    let trimmed = clean.trim();
+    let Some(after_kw) = trimmed
+        .get(..12)
+        .filter(|p| p.eq_ignore_ascii_case("SOURCEFORMAT"))
+        .and_then(|_| trimmed.get(12..))
+    else {
+        return false;
+    };
+    let rest_raw = after_kw.trim();
+    if rest_raw.is_empty() {
+        return true;
+    }
+    let (arg_raw, had_period) = match rest_raw.strip_suffix('.') {
+        Some(before) => (before.trim(), true),
+        None => (rest_raw, false),
+    };
+    if had_period {
+        if dialect_cfg.explicit_relax_syntax == ExplicitSyntaxRelaxation::ExplicitlyRelaxed {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::Others,
+                Some(span),
+                String::from("unexpected period"),
+            ));
+        } else {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0001Preprocessor,
+                Some(span),
+                String::from("unexpected period"),
+            ));
+        }
+    }
+    apply_parsed_sourceformat_arg(arg_raw, span, (fixed_col, dialect_cfg), meta, sink);
+    true
+}
+
+/// Validates and applies the argument token following `$SET SOURCEFORMAT` or `>>SET SOURCEFORMAT`.
+///
+/// # Arguments
+///
+/// * `arg_raw` - Trimmed argument text (with any trailing `.` already stripped).
+/// * `span` - Directive [`SourceSpan`].
+/// * `ctx` - `(fixed_col, dialect_cfg)` tuple.
+/// * `meta` - Mutable [`FormatMetaState`].
+/// * `sink` - [`DiagnosticSink`] receiving `SOURCEFORMAT` option diagnostics.
+fn apply_parsed_sourceformat_arg(
+    arg_raw: &str,
+    span: SourceSpan,
+    ctx: (usize, &DialectConfig),
+    meta: &mut FormatMetaState,
+    sink: &mut DiagnosticSink,
+) {
+    let (fixed_col, dialect_cfg) = ctx;
+    let body = arg_raw
+        .get(..2)
+        .filter(|p| p.eq_ignore_ascii_case("AS"))
+        .and_then(|_| arg_raw.get(2..))
+        .filter(|r| r.starts_with(char::is_whitespace))
+        .map_or(arg_raw, str::trim);
+
+    let first = body.chars().next().unwrap_or(' ');
+    let last = body.chars().last().unwrap_or(' ');
+    if (first == DQ || first == SQ) && (body.len() < 2 || last != first) {
+        let inner = body
+            .get(1..)
+            .unwrap_or("")
+            .trim_end_matches(DQ)
+            .trim_end_matches(SQ);
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0001Preprocessor,
+            Some(span),
+            String::from("invalid SOURCEFORMAT directive option"),
+        ));
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0002Lexical,
+            Some(span),
+            format!("unterminated SOURCEFORMAT literal `{inner}`"),
+        ));
+        return;
+    }
+
+    let raw_opt = if (first == '(' && last == ')') || first == DQ || first == SQ {
+        body.get(1..body.len() - 1).unwrap_or("").trim()
+    } else {
+        body.trim_start_matches('=').trim()
+    };
+
+    if let Some((switched, area_override)) =
+        map_format_keyword(&raw_opt.to_ascii_uppercase(), fixed_col, dialect_cfg)
+    {
+        meta.active_format = switched;
+        if let Some(ac) = area_override {
+            meta.active_area_check = ac;
+        }
+    } else {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0001Preprocessor,
+            Some(span),
+            format!("invalid SOURCEFORMAT directive option '{raw_opt}'"),
+        ));
+    }
+}
+
+/// Checks for `>>SOURCE [FORMAT] [IS] <fmt>` or multi-option `$SET ... SOURCEFORMAT"<fmt>"`.
 ///
 /// # Arguments
 ///
@@ -1453,27 +1675,32 @@ fn try_process_fixed_prefix_line(
         });
         return true;
     }
+    let after_seq_trimmed = after_seq.trim_start();
     let trimmed = expanded.trim_start();
-    if trimmed.starts_with(">>") {
-        let is_debug_d = trimmed
-            .get(2..3)
-            .is_some_and(|c| c.eq_ignore_ascii_case("D"))
-            && trimmed
+    let chevron_src = if after_seq_trimmed.starts_with(">>") {
+        Some(after_seq_trimmed)
+    } else if trimmed.starts_with(">>") {
+        Some(trimmed)
+    } else {
+        None
+    };
+    if let Some(chev) = chevron_src {
+        let is_debug_d = chev.get(2..3).is_some_and(|c| c.eq_ignore_ascii_case("D"))
+            && chev
                 .get(3..4)
                 .is_none_or(|c| c.starts_with(char::is_whitespace));
         let (indicator, code_body) = if is_debug_d {
             let body = match debug_policy {
                 DebugLinePolicy::StripDebugLines => String::new(),
-                DebugLinePolicy::CompileDebugLines => strip_floating_comment_with_opts(
-                    trimmed.get(3..).unwrap_or(""),
-                    comment_opts.acu,
-                ),
+                DebugLinePolicy::CompileDebugLines => {
+                    strip_floating_comment_with_opts(chev.get(3..).unwrap_or(""), comment_opts.acu)
+                }
             };
             (LineIndicator::DebugD, body)
         } else {
             (
                 LineIndicator::NormalSpace,
-                strip_floating_comment_with_opts(trimmed, comment_opts.acu),
+                strip_floating_comment_with_opts(chev, comment_opts.acu),
             )
         };
         out.push(NormalizedLine {

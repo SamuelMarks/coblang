@@ -192,6 +192,9 @@ impl StorageBackend for OsFileSystem {
         path: &Path,
         request: StorageOpenRequest,
     ) -> Result<Box<dyn RandomAccessStream>> {
+        if path.is_dir() {
+            return Err(CoblangError::Io(io::Error::from(ErrorKind::IsADirectory)));
+        }
         let mut opts = OpenOptions::new();
         match request {
             StorageOpenRequest::ReadOnly => {

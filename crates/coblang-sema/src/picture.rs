@@ -52,6 +52,17 @@ pub struct ElementaryClauses<'a> {
     pub blank_zero: BlankWhenZeroMode,
 }
 
+/// Variable-length `L` indicator status of a [`ParsedPicture`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PicVariableLength {
+    /// Fixed-length `PICTURE` string (no `'L'` indicator).
+    Fixed,
+    /// Valid leading `'L'` variable-length indicator at index `0`.
+    LeadingL,
+    /// Invalid non-leading `'L'` indicator (`idx > 0`).
+    MisplacedL,
+}
+
 /// Intermediate classification of an expanded `PICTURE` string prior to `USAGE` combination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedPicture {
@@ -67,6 +78,8 @@ pub struct ParsedPicture {
     pub signed: Signedness,
     /// Dominant character class.
     pub kind: PictureFlavor,
+    /// ISO 2023 `'L'` variable-length status.
+    pub var_len: PicVariableLength,
 }
 
 /// Syntactic category of a `PICTURE` string.
@@ -272,6 +285,9 @@ fn combine_picture_and_usage(
         BlankWhenZeroMode::BlankWhenZero => BlankZeroSpec::BlankWhenZero,
     };
     validate_elementary_clause_pairs(parsed.kind, justified, clauses, span, sink);
+    if parsed.var_len != PicVariableLength::Fixed {
+        validate_picture_l_rules(&parsed, clauses, span, dialect, sink);
+    }
 
     let ty = match parsed.kind {
         PictureFlavor::Alphabetic => {
@@ -310,44 +326,7 @@ fn combine_picture_and_usage(
             bit_len: parsed.display_len.max(1),
         },
         PictureFlavor::NumericEdited => {
-            if let Some(u) = clauses.usage
-                && !matches!(u, UsageKind::Display | UsageKind::National)
-            {
-                sink.emit(Diagnostic::error(
-                    DiagnosticCode::E0006InvalidPicture,
-                    Some(span),
-                    format!("numeric-edited PICTURE requires `USAGE DISPLAY`, found `{u:?}`"),
-                ));
-            }
-            if blank_zero == BlankZeroSpec::BlankWhenZero
-                && parsed.ops.contains(&PicEditOp::ZeroSuppressAsterisk)
-            {
-                sink.emit(Diagnostic::error(
-                    DiagnosticCode::E0006InvalidPicture,
-                    Some(span),
-                    String::from("cannot have `*` in PICTURE string and `BLANK WHEN ZERO`"),
-                ));
-            }
-            let is_pure_floating_cur = !parsed.ops.is_empty()
-                && parsed
-                    .ops
-                    .iter()
-                    .all(|op| matches!(op, PicEditOp::FloatingCurrency(_)));
-            let digits = if is_pure_floating_cur {
-                let clamped = u8::try_from(parsed.digit_positions.clamp(1, 38)).unwrap_or(1);
-                DigitCount::try_new(clamped).unwrap_or(DigitCount::ONE)
-            } else {
-                clamp_digits(parsed.digit_positions, dialect.max_pic_digits, span, sink)
-            };
-            let scale = ScaleFactor::try_new(parsed.scale).unwrap_or(ScaleFactor::ZERO);
-            HirType::NumericEdited {
-                byte_len: parsed.display_len.max(1),
-                digits,
-                scale,
-                sign_capability: parsed.signed,
-                edit_ops: parsed.ops,
-                blank_zero,
-            }
+            resolve_numeric_edited_type(parsed, clauses, blank_zero, span, dialect, sink)
         }
         PictureFlavor::Numeric => {
             if blank_zero == BlankZeroSpec::BlankWhenZero && parsed.signed == Signedness::Signed {
@@ -373,6 +352,120 @@ fn combine_picture_and_usage(
         emit_gnu_unfinished_usage_warnings(&ty, span, sink);
     }
     ty
+}
+
+/// Validates ISO 2023 `PICTURE L` dialect disposition and `USAGE DISPLAY` character constraints.
+///
+/// # Arguments
+///
+/// * `parsed` - Expanded [`ParsedPicture`].
+/// * `clauses` - Item clauses.
+/// * `span` - Span of the `PICTURE` clause.
+/// * `dialect` - Active [`DialectConfig`].
+/// * `sink` - Diagnostic sink.
+fn validate_picture_l_rules(
+    parsed: &ParsedPicture,
+    clauses: &ElementaryClauses<'_>,
+    span: SourceSpan,
+    dialect: &DialectConfig,
+    sink: &mut DiagnosticSink,
+) {
+    match dialect.feature_rules.get("picture-l").copied() {
+        Some(
+            coblang_diag::FeatureDisposition::Warning
+            | coblang_diag::FeatureDisposition::Archaic
+            | coblang_diag::FeatureDisposition::Obsolete,
+        ) => {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::Others,
+                Some(span),
+                String::from("PICTURE string with 'L' character used"),
+            ));
+        }
+        Some(
+            coblang_diag::FeatureDisposition::Error
+            | coblang_diag::FeatureDisposition::Unconformable,
+        ) => {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(span),
+                String::from(
+                    "PICTURE string with 'L' character does not conform to active dialect",
+                ),
+            ));
+        }
+        _ => {}
+    }
+    let valid_char_kind = matches!(
+        parsed.kind,
+        PictureFlavor::Alphabetic | PictureFlavor::Alphanumeric
+    ) && !parsed.ops.contains(&PicEditOp::DigitSlot);
+    let valid_usage = clauses.usage.is_none_or(|u| *u == UsageKind::Display);
+    if parsed.var_len != PicVariableLength::LeadingL || !valid_char_kind || !valid_usage {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0006InvalidPicture,
+            Some(span),
+            String::from("only USAGE DISPLAY may specify a variable-length PICTURE"),
+        ));
+    }
+}
+
+/// Resolves a [`PictureFlavor::NumericEdited`] picture with `USAGE` and `BLANK WHEN ZERO` checks.
+///
+/// # Arguments
+///
+/// * `parsed` - Parsed `NumericEdited` picture specification.
+/// * `clauses` - Item clauses.
+/// * `blank_zero` - Resolved [`BlankZeroSpec`].
+/// * `span` - `PICTURE` clause span.
+/// * `dialect` - Active [`DialectConfig`].
+/// * `sink` - Diagnostic sink.
+fn resolve_numeric_edited_type(
+    parsed: ParsedPicture,
+    clauses: &ElementaryClauses<'_>,
+    blank_zero: BlankZeroSpec,
+    span: SourceSpan,
+    dialect: &DialectConfig,
+    sink: &mut DiagnosticSink,
+) -> HirType {
+    if let Some(u) = clauses.usage
+        && !matches!(u, UsageKind::Display | UsageKind::National)
+    {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0006InvalidPicture,
+            Some(span),
+            format!("numeric-edited PICTURE requires `USAGE DISPLAY`, found `{u:?}`"),
+        ));
+    }
+    if blank_zero == BlankZeroSpec::BlankWhenZero
+        && parsed.ops.contains(&PicEditOp::ZeroSuppressAsterisk)
+    {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0006InvalidPicture,
+            Some(span),
+            String::from("cannot have `*` in PICTURE string and `BLANK WHEN ZERO`"),
+        ));
+    }
+    let is_pure_floating_cur = parsed
+        .ops
+        .iter()
+        .all(|op| matches!(op, PicEditOp::FloatingCurrency(_)));
+    let digits = if is_pure_floating_cur {
+        let clamped = u8::try_from(parsed.digit_positions.clamp(1, 38)).unwrap_or(1);
+        DigitCount::try_new(clamped).unwrap_or(DigitCount::ONE)
+    } else {
+        clamp_digits(parsed.digit_positions, dialect.max_pic_digits, span, sink)
+    };
+    let scale = ScaleFactor::try_new(parsed.scale).unwrap_or(ScaleFactor::ZERO);
+    HirType::NumericEdited {
+        byte_len: parsed.display_len.max(1),
+        digits,
+        scale,
+        sign_capability: parsed.signed,
+        edit_ops: parsed.ops,
+        blank_zero,
+    }
 }
 
 /// Checks that an alphabetic or alphanumeric-edited `PICTURE` is not paired with computational `USAGE`.
@@ -457,8 +550,12 @@ fn resolve_alphanumeric_with_usage(
                 ));
             }
             let bw = u8::try_from(display_len.clamp(1, 16)).unwrap_or(8);
-            let is_comp_n = matches!(usage, Some(UsageKind::CompN));
-            let dc = DigitCount::try_new(comp_x_alpha_digit_capacity(bw, is_comp_n))
+            let variant = if matches!(usage, Some(UsageKind::CompN)) {
+                CompXUsageVariant::CompN
+            } else {
+                CompXUsageVariant::CompX
+            };
+            let dc = DigitCount::try_new(comp_x_alpha_digit_capacity(bw, variant))
                 .unwrap_or(DigitCount::ONE);
             let endian = if matches!(usage, Some(UsageKind::CompX)) {
                 BinaryEndianness::BigEndian
@@ -809,6 +906,7 @@ fn try_parse_large_vendor_picture(raw: &str) -> Option<ParsedPicture> {
         scale: 0,
         signed: Signedness::Unsigned,
         kind,
+        var_len: PicVariableLength::Fixed,
     })
 }
 
@@ -835,24 +933,32 @@ const NE_REP_Z_CUR: u16 = 1 << 9;
 /// Already emitted fixed-currency ordering diagnostic.
 const NE_REP_FIXED_CUR: u16 = 1 << 10;
 
+/// Zero-suppression fill symbol in a numeric-edited `PICTURE` string.
+#[derive(Clone, Copy)]
+enum SuppressionSymbol {
+    /// Blank-fill zero suppression (`Z`).
+    SpaceZ,
+    /// Check-protect asterisk suppression (`*`).
+    Asterisk,
+}
+
 /// Checks `Z` or `*` suppression ordering rules during numeric-edited validation.
 ///
 /// # Arguments
 ///
-/// * `is_star` - `true` for `*`, `false` for `Z`.
+/// * `symbol` - Suppression fill symbol (`Z` vs `*`).
 /// * `flags` - Mutable `NE_*` bitmask.
 /// * `span` - `PICTURE` clause span.
 /// * `sink` - Diagnostic sink.
 fn check_suppression_op(
-    is_star: bool,
+    symbol: SuppressionSymbol,
     flags: &mut u16,
     span: SourceSpan,
     sink: &mut DiagnosticSink,
 ) {
-    let (this_bit, other_bit) = if is_star {
-        (NE_SEEN_STAR, NE_SEEN_Z)
-    } else {
-        (NE_SEEN_Z, NE_SEEN_STAR)
+    let (this_bit, other_bit) = match symbol {
+        SuppressionSymbol::Asterisk => (NE_SEEN_STAR, NE_SEEN_Z),
+        SuppressionSymbol::SpaceZ => (NE_SEEN_Z, NE_SEEN_STAR),
     };
     *flags |= this_bit;
     if (*flags & other_bit) != 0 && (*flags & NE_REP_Z_STAR) == 0 {
@@ -903,8 +1009,12 @@ fn validate_numeric_edited_ops(
     let mut flags: u16 = 0;
     for op in ops {
         match op {
-            PicEditOp::ZeroSuppressSpace => check_suppression_op(false, &mut flags, span, sink),
-            PicEditOp::ZeroSuppressAsterisk => check_suppression_op(true, &mut flags, span, sink),
+            PicEditOp::ZeroSuppressSpace => {
+                check_suppression_op(SuppressionSymbol::SpaceZ, &mut flags, span, sink);
+            }
+            PicEditOp::ZeroSuppressAsterisk => {
+                check_suppression_op(SuppressionSymbol::Asterisk, &mut flags, span, sink);
+            }
             PicEditOp::DigitSlot => {
                 flags |= NE_SEEN_9;
                 if (flags & NE_SEEN_TRAIL_CUR) != 0 && (flags & NE_REP_FIXED_CUR) == 0 {
@@ -1003,6 +1113,10 @@ const PIC_SIGN: u16 = 1 << 8;
 const PIC_S: u16 = 1 << 9;
 /// Bitflag for decimal point (`V` or `.`/`,`).
 const PIC_DEC: u16 = 1 << 10;
+/// Bitflag for ISO 2023 `'L'` variable-length symbol.
+const PIC_L: u16 = 1 << 11;
+/// Bitflag for `'L'` appearing after index `0`.
+const PIC_L_BAD_POS: u16 = 1 << 12;
 
 /// Mutable accumulator used while scanning expanded `PICTURE` characters.
 #[derive(Debug, Default)]
@@ -1134,6 +1248,24 @@ fn scan_single_pic_char(
                 '0' => PicEditOp::InsertZero,
                 _ => PicEditOp::InsertSlash,
             });
+        }
+        'L' if c != env.cur_ch => {
+            if idx != 0 {
+                st.set(PIC_L_BAD_POS);
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0006InvalidPicture,
+                    Some(env.span),
+                    String::from("L must be at start of PICTURE string"),
+                ));
+                if st.has(PIC_A | PIC_X) {
+                    sink.emit(Diagnostic::error(
+                        DiagnosticCode::E0006InvalidPicture,
+                        Some(env.span),
+                        String::from("L cannot follow A or X"),
+                    ));
+                }
+            }
+            st.set(PIC_L);
         }
         _ => scan_sign_or_currency_char(c, idx, env, st, sink),
     }
@@ -1309,6 +1441,14 @@ fn finalize_parsed_picture(
         Signedness::Unsigned
     };
 
+    let var_len = if st.has(PIC_L_BAD_POS) {
+        PicVariableLength::MisplacedL
+    } else if st.has(PIC_L) {
+        PicVariableLength::LeadingL
+    } else {
+        PicVariableLength::Fixed
+    };
+
     ParsedPicture {
         ops: st.ops,
         display_len: st.display_len,
@@ -1316,6 +1456,7 @@ fn finalize_parsed_picture(
         scale: clamped_scale,
         signed,
         kind,
+        var_len,
     }
 }
 
@@ -1408,89 +1549,8 @@ fn expand_picture_repetitions(raw: &str, span: SourceSpan, sink: &mut Diagnostic
     let mut idx = 0;
     while let Some(&c) = chars.get(idx) {
         if c == '(' {
-            if idx > 0 && chars.get(idx - 1) == Some(&')') {
-                sink.emit(Diagnostic::error(
-                    DiagnosticCode::E0006InvalidPicture,
-                    Some(span),
-                    String::from("parentheses must be preceded by a PICTURE symbol"),
-                ));
-                skip_past_closing_paren(&chars, &mut idx);
-                continue;
-            }
-            let Some(prev) = out.chars().last() else {
-                sink.emit(Diagnostic::error(
-                    DiagnosticCode::E0006InvalidPicture,
-                    Some(span),
-                    String::from("repetition factor `(...)` has no preceding PICTURE symbol"),
-                ));
-                skip_past_closing_paren(&chars, &mut idx);
-                continue;
-            };
-            if let Some([p2, p1]) = chars.get(idx.wrapping_sub(2)..idx)
-                && p1.eq_ignore_ascii_case(p2)
-            {
-                sink.emit(Diagnostic::warning(
-                    DiagnosticCode::W0006GeneralWarning,
-                    WarningGroup::Obsolete,
-                    Some(span),
-                    String::from("uncommon parentheses in PICTURE string"),
-                ));
-            }
-            let mut end = idx + 1;
-            while chars.get(end).is_some_and(|&ch| ch != ')') {
-                end += 1;
-            }
-            if chars.get(end) != Some(&')') {
-                sink.emit(Diagnostic::error(
-                    DiagnosticCode::E0006InvalidPicture,
-                    Some(span),
-                    String::from("unclosed `(` in PICTURE repetition factor"),
-                ));
+            if !expand_paren_repetition(&chars, &mut idx, &mut out, span, sink) {
                 break;
-            }
-            let num_str: String = chars.get(idx + 1..end).into_iter().flatten().collect();
-            let sig = num_str.trim_start_matches('0');
-            if !num_str.is_empty() && num_str.bytes().all(|b| b.is_ascii_digit()) && sig.len() > 10
-            {
-                sink.emit(Diagnostic::error(
-                    DiagnosticCode::E0006InvalidPicture,
-                    Some(span),
-                    String::from(
-                        "only up to 10 significant digits are permitted within parentheses",
-                    ),
-                ));
-            } else {
-                match num_str.parse::<usize>() {
-                    Ok(n) if (1..=MAX_EXPANDED_PICTURE_LEN).contains(&n) => {
-                        let extra = n - 1;
-                        if out.len().saturating_add(extra) > MAX_EXPANDED_PICTURE_LEN {
-                            sink.emit(Diagnostic::error(
-                                DiagnosticCode::E0006InvalidPicture,
-                                Some(span),
-                                format!(
-                                    "expanded PICTURE exceeds maximum length {MAX_EXPANDED_PICTURE_LEN}"
-                                ),
-                            ));
-                            let remaining = MAX_EXPANDED_PICTURE_LEN.saturating_sub(out.len());
-                            out.extend(core::iter::repeat_n(prev, remaining));
-                            break;
-                        }
-                        out.extend(core::iter::repeat_n(prev, extra));
-                    }
-                    _ => {
-                        sink.emit(Diagnostic::error(
-                            DiagnosticCode::E0006InvalidPicture,
-                            Some(span),
-                            format!("invalid PICTURE repetition count `({num_str})`"),
-                        ));
-                    }
-                }
-            }
-            idx = end + 1;
-            if num_str.contains('(') {
-                while chars.get(idx) == Some(&')') {
-                    idx += 1;
-                }
             }
         } else {
             if out.len() >= MAX_EXPANDED_PICTURE_LEN {
@@ -1506,6 +1566,106 @@ fn expand_picture_repetitions(raw: &str, span: SourceSpan, sink: &mut Diagnostic
         }
     }
     out
+}
+
+/// Expands a single `(...)` repetition factor starting at `*idx`, returning `false` when scanning must stop.
+///
+/// # Arguments
+///
+/// * `chars` - Collected `PICTURE` characters.
+/// * `idx` - Mutable cursor pointing at `'('`.
+/// * `out` - Expanded output buffer.
+/// * `span` - Source span for diagnostics.
+/// * `sink` - Diagnostic sink.
+fn expand_paren_repetition(
+    chars: &[char],
+    idx: &mut usize,
+    out: &mut String,
+    span: SourceSpan,
+    sink: &mut DiagnosticSink,
+) -> bool {
+    if *idx > 0 && chars.get(*idx - 1) == Some(&')') {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0006InvalidPicture,
+            Some(span),
+            String::from("parentheses must be preceded by a PICTURE symbol"),
+        ));
+        skip_past_closing_paren(chars, idx);
+        return true;
+    }
+    let Some(prev) = out.chars().last() else {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0006InvalidPicture,
+            Some(span),
+            String::from("repetition factor `(...)` has no preceding PICTURE symbol"),
+        ));
+        skip_past_closing_paren(chars, idx);
+        return true;
+    };
+    if let Some([p2, p1]) = chars.get(idx.wrapping_sub(2)..*idx)
+        && p1.eq_ignore_ascii_case(p2)
+    {
+        sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            WarningGroup::Obsolete,
+            Some(span),
+            String::from("uncommon parentheses in PICTURE string"),
+        ));
+    }
+    let mut end = *idx + 1;
+    while chars.get(end).is_some_and(|&ch| ch != ')') {
+        end += 1;
+    }
+    if chars.get(end) != Some(&')') {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0006InvalidPicture,
+            Some(span),
+            String::from("unclosed `(` in PICTURE repetition factor"),
+        ));
+        return false;
+    }
+    let num_str: String = chars.get(*idx + 1..end).into_iter().flatten().collect();
+    let sig = num_str.trim_start_matches('0');
+    if !num_str.is_empty() && num_str.bytes().all(|b| b.is_ascii_digit()) && sig.len() > 10 {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0006InvalidPicture,
+            Some(span),
+            String::from("only up to 10 significant digits are permitted within parentheses"),
+        ));
+    } else {
+        match num_str.parse::<usize>() {
+            Ok(n) if (1..=MAX_EXPANDED_PICTURE_LEN).contains(&n) => {
+                let extra = n - 1;
+                if out.len().saturating_add(extra) > MAX_EXPANDED_PICTURE_LEN {
+                    sink.emit(Diagnostic::error(
+                        DiagnosticCode::E0006InvalidPicture,
+                        Some(span),
+                        format!(
+                            "expanded PICTURE exceeds maximum length {MAX_EXPANDED_PICTURE_LEN}"
+                        ),
+                    ));
+                    let remaining = MAX_EXPANDED_PICTURE_LEN.saturating_sub(out.len());
+                    out.extend(core::iter::repeat_n(prev, remaining));
+                    return false;
+                }
+                out.extend(core::iter::repeat_n(prev, extra));
+            }
+            _ => {
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0006InvalidPicture,
+                    Some(span),
+                    format!("invalid PICTURE repetition count `({num_str})`"),
+                ));
+            }
+        }
+    }
+    *idx = end + 1;
+    if num_str.contains('(') {
+        while chars.get(*idx) == Some(&')') {
+            *idx += 1;
+        }
+    }
+    true
 }
 
 /// Computes exact unsigned byte width for `PIC 9(d) COMP-X` / `COMP-N` (`ceil(log256(10^d))`).
@@ -1535,14 +1695,23 @@ const fn compute_comp_x_numeric_byte_width(digits: u8) -> u8 {
     }
 }
 
+/// Vendor raw binary usage variant (`COMP-X` vs `COMP-N`).
+#[derive(Clone, Copy)]
+enum CompXUsageVariant {
+    /// Big-endian `COMP-X` (8-byte display width = 19 digits).
+    CompX,
+    /// Native-endian `COMP-N` (8-byte display width = 20 digits).
+    CompN,
+}
+
 /// Computes equivalent decimal display digit width for `PIC X(bw) COMP-X` / `COMP-N`.
 ///
 /// # Arguments
 ///
 /// * `byte_width` - Storage width in bytes (`1..=16`).
-/// * `is_comp_n` - `true` for `COMP-N` (20-digit 8-byte display), `false` for `COMP-X`.
+/// * `variant` - `COMP-X` vs `COMP-N` representation variant.
 #[must_use]
-const fn comp_x_alpha_digit_capacity(byte_width: u8, is_comp_n: bool) -> u8 {
+const fn comp_x_alpha_digit_capacity(byte_width: u8, variant: CompXUsageVariant) -> u8 {
     match byte_width {
         1 => 3,
         2 => 5,
@@ -1551,13 +1720,10 @@ const fn comp_x_alpha_digit_capacity(byte_width: u8, is_comp_n: bool) -> u8 {
         5 => 13,
         6 => 15,
         7 => 17,
-        8 => {
-            if is_comp_n {
-                20
-            } else {
-                19
-            }
-        }
+        8 => match variant {
+            CompXUsageVariant::CompN => 20,
+            CompXUsageVariant::CompX => 19,
+        },
         9 => 22,
         10 => 25,
         11 => 27,
@@ -1883,8 +2049,8 @@ mod tests {
             must((1..=16).contains(&bw));
         }
         for bw in 1_u8..=16 {
-            must(comp_x_alpha_digit_capacity(bw, false) >= 3);
-            must(comp_x_alpha_digit_capacity(bw, true) >= 3);
+            must(comp_x_alpha_digit_capacity(bw, CompXUsageVariant::CompX) >= 3);
+            must(comp_x_alpha_digit_capacity(bw, CompXUsageVariant::CompN) >= 3);
         }
         must(try_parse_large_vendor_picture("").is_none());
         must(try_parse_large_vendor_picture("X").is_none());
@@ -2139,6 +2305,156 @@ mod tests {
                 &gnu,
             );
             must(errs.len() == 1);
+        }
+    }
+
+    /// Exercises `NumericEdited` usage checks, signed `COMP-6`, `NoTrunc` binary, trailing fixed signs, and max-expansion edges.
+    #[test]
+    fn numeric_edited_usage_comp6_sign_and_trunc_branches() {
+        let gnu = DialectConfig::for_dialect(Dialect::Cobol2014);
+        let mut mf = DialectConfig::for_dialect(Dialect::MicroFocus);
+        mf.binary_truncate = TruncationMode::NoTrunc;
+
+        let (_, e_ne_bin) = run_elem(
+            Some("Z9"),
+            Some(&UsageKind::Binary),
+            None,
+            JustificationMode::StandardLeft,
+            BlankWhenZeroMode::Normal,
+            &gnu,
+        );
+        must(e_ne_bin.iter().any(|m| m.contains("USAGE DISPLAY")));
+        let (_, e_ne_nat) = run_elem(
+            Some("Z9"),
+            Some(&UsageKind::National),
+            None,
+            JustificationMode::StandardLeft,
+            BlankWhenZeroMode::Normal,
+            &gnu,
+        );
+        must(e_ne_nat.is_empty());
+        let (_, e_ne_disp) = run_elem(
+            Some("Z9"),
+            Some(&UsageKind::Display),
+            None,
+            JustificationMode::StandardLeft,
+            BlankWhenZeroMode::Normal,
+            &mf,
+        );
+        must(e_ne_disp.is_empty());
+
+        let (_, e_c6) = run_elem(
+            Some("S9(4)"),
+            Some(&UsageKind::Comp6),
+            None,
+            JustificationMode::StandardLeft,
+            BlankWhenZeroMode::Normal,
+            &gnu,
+        );
+        must(e_c6.iter().any(|m| m.contains("COMP-6")));
+
+        let _ = run_elem(
+            Some("9(4)"),
+            Some(&UsageKind::Binary),
+            None,
+            JustificationMode::StandardLeft,
+            BlankWhenZeroMode::Normal,
+            &gnu,
+        );
+        let _ = run_elem(
+            Some("9(4)"),
+            Some(&UsageKind::Binary),
+            None,
+            JustificationMode::StandardLeft,
+            BlankWhenZeroMode::Normal,
+            &mf,
+        );
+
+        let sp = dummy_span();
+        for pic in ["99+", "99-"] {
+            let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+            let _ = parse_picture_string(pic, sp, PictureContext::default(), &gnu, &mut sink);
+            must(!sink.has_errors());
+        }
+        for bad_pic in ["X()", "X(65534)X(5)", "99DX", "9-9", "X9P", "NX", "S9Z"] {
+            let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+            let _ = parse_picture_string(bad_pic, sp, PictureContext::default(), &gnu, &mut sink);
+            must(sink.has_errors());
+        }
+        let mut sink_ins = DiagnosticSink::new(WarningPolicy::new(), 50);
+        let _ = parse_picture_string("9B0/", sp, PictureContext::default(), &gnu, &mut sink_ins);
+        must(!sink_ins.has_errors());
+    }
+
+    /// Exercises pictureless `USAGE`s, `SIGN` clauses, and `BinarySizePolicy` width tables.
+    #[test]
+    fn pictureless_usages_signs_and_binary_size_policies() {
+        let gnu = DialectConfig::for_dialect(Dialect::Gnu);
+        for u in [
+            UsageKind::FloatShort,
+            UsageKind::FloatLong,
+            UsageKind::FloatExtended,
+            UsageKind::FloatDecimal16,
+            UsageKind::FloatDecimal34,
+            UsageKind::Index,
+            UsageKind::Pointer,
+            UsageKind::ProgramPointer,
+            UsageKind::FunctionPointer,
+            UsageKind::ObjectReference(None),
+            UsageKind::BinaryCharSigned,
+            UsageKind::BinaryCharUnsigned,
+            UsageKind::BinaryShortSigned,
+            UsageKind::BinaryShortUnsigned,
+            UsageKind::BinaryLongSigned,
+            UsageKind::BinaryLongUnsigned,
+            UsageKind::BinaryDoubleSigned,
+            UsageKind::BinaryDoubleUnsigned,
+            UsageKind::Display,
+        ] {
+            let _ = run_elem(
+                None,
+                Some(&u),
+                None,
+                JustificationMode::StandardLeft,
+                BlankWhenZeroMode::Normal,
+                &gnu,
+            );
+        }
+        for pl in [SignPlacement::Leading, SignPlacement::Trailing] {
+            for sep in [SignSeparation::Embedded, SignSeparation::SeparateCharacter] {
+                let _ = run_elem(
+                    Some("S99"),
+                    None,
+                    Some(SignClause {
+                        placement: pl,
+                        separation: sep,
+                    }),
+                    JustificationMode::StandardLeft,
+                    BlankWhenZeroMode::Normal,
+                    &gnu,
+                );
+            }
+        }
+        for pol in [
+            BinarySizePolicy::TwoFourEight,
+            BinarySizePolicy::OneTwoFourEight,
+            BinarySizePolicy::OneToEight,
+        ] {
+            let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
+            cfg.binary_size = pol;
+            for pic in [
+                "9(1)", "S9(1)", "9(3)", "9(5)", "9(7)", "S9(7)", "9(8)", "9(10)", "9(12)",
+                "S9(12)", "9(13)", "9(15)", "9(18)", "9(25)",
+            ] {
+                let _ = run_elem(
+                    Some(pic),
+                    Some(&UsageKind::Binary),
+                    None,
+                    JustificationMode::StandardLeft,
+                    BlankWhenZeroMode::Normal,
+                    &cfg,
+                );
+            }
         }
     }
 }

@@ -694,8 +694,8 @@ fn preload_list_alternate_entries_and_error_classification() -> Result<()> {
             "int __coblang_prog_ENT1(void) { return 11; }\n",
             "int __coblang_prog_ENT2(void) { return pa; }\n",
             "void __coblang_cancel_ENT2(void) { pa = 20; }\n",
-            "char __cobol_nonrec_init___coblang_prog_ENT1 = 1;\n",
-            "char __cobol_chaining___coblang_prog_ENT2 = 1;\n"
+            "char __coblang_nonrec_init___coblang_prog_ENT1 = 1;\n",
+            "char __coblang_chaining___coblang_prog_ENT2 = 1;\n"
         ),
         &dir.join("pre_a.so"),
     )?;
@@ -778,7 +778,109 @@ fn preload_list_alternate_entries_and_error_classification() -> Result<()> {
     ));
 
     verify_global_registry_wrappers(&dir_str);
+    verify_external_only_and_secondary_c_branches(&dir, &dir_str)?;
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Exercises `resolve_and_load_module_external_only`, `resolve_module_external_only`,
+/// `resolve_dynamic_module_external_only`, `$PWD`/`${PWD}` preload placeholders, invalid C
+/// identifier characters, cancel-marker alternate entry discovery, and cached secondary C lookup.
+///
+/// # Arguments
+///
+/// * `dir` - Temporary DSO directory.
+/// * `dir_str` - Stringified temporary DSO directory path.
+fn verify_external_only_and_secondary_c_branches(dir: &Path, dir_str: &str) -> Result<()> {
+    use coblang_dynload::{
+        DynamicModuleRegistry, SymbolVisibilityScope, load_module_from_file,
+        resolve_and_load_module_external_only, resolve_dynamic_module_external_only,
+        resolve_in_current_process, with_module_registry,
+    };
+
+    assert!(resolve_in_current_process("bad\0nul").is_none());
+
+    let multi_c_path = dir.join("callee32.so");
+    compile_c_shared(
+        dir,
+        "callee32",
+        concat!(
+            "int callee32(void) { return 32; }\n",
+            "int callee64(void) { return 64; }\n",
+            "char __coblang_primary___coblang_prog_PRIMARYALT = 1;\n",
+            "int __coblang_prog_PRIMARYALT(void) { return 92; }\n",
+            "char __cobol_cancel_pending___coblang_prog_CANCELONLYENT = 0;\n",
+            "int __coblang_prog_CANCELONLYENT(void) { return 91; }\n",
+            "int __coblang_prog_HIDDENALTENT(void) { return 93; }\n",
+        ),
+        &multi_c_path,
+    )?;
+
+    let (h_multi, _) = load_module_from_file(&multi_c_path, "callee32")?;
+    assert!(h_multi.lookup_entry("bad$char").is_none());
+
+    // Alternate COBOL entry scan hitting both `primary_marker` and `cancel_marker`.
+    let (_, prim_ent) = resolve_and_load_module_external_only("PRIMARYALT", &[dir.to_path_buf()])?;
+    assert_eq!(prim_ent.call(), 92);
+    let (_, alt_ent) =
+        resolve_and_load_module_external_only("CANCELONLYENT", &[dir.to_path_buf()])?;
+    assert_eq!(alt_ent.call(), 91);
+    assert!(resolve_and_load_module_external_only("HIDDENALTENT", &[dir.to_path_buf()]).is_err());
+    assert!(resolve_and_load_module_external_only("   ", &[dir.to_path_buf()]).is_err());
+
+    // Uncached secondary C entry (`callee64`) resolved via sibling DSO scan (`0035`).
+    let (_, c64_direct) = resolve_and_load_module_external_only("callee64", &[dir.to_path_buf()])?;
+    assert_eq!(c64_direct.call(), 64);
+
+    // Secondary C entry (`callee64`) resolved from already-cached `callee32` DSO when `env_lib_path` is `None`.
+    let mut reg = DynamicModuleRegistry::new();
+    assert_eq!(
+        reg.resolve_module_for_caller("callee32", None, Some(dir_str))?
+            .call(),
+        32
+    );
+    assert_eq!(
+        reg.resolve_module_for_caller("callee64", None, None)?
+            .call(),
+        64
+    );
+
+    // `resolve_module_external_only`: empty error, preloaded hit, uncached load, cached hit, missing error.
+    assert!(
+        reg.resolve_module_external_only("  ", Some(dir_str))
+            .is_err()
+    );
+    assert!(
+        reg.resolve_module_external_only("no_such_ext_mod", Some(dir_str))
+            .is_err()
+    );
+    assert_eq!(
+        reg.resolve_module_external_only("mainmod", Some(dir_str))?
+            .call(),
+        101
+    );
+    assert_eq!(
+        reg.resolve_module_external_only("MAINMOD", Some(dir_str))?
+            .call(),
+        101
+    );
+    let _ = reg.apply_preload_list(
+        Some("$PWD/nonexistent_pwd_mod:${PWD}/nonexistent_pwd_mod2:pre_a"),
+        Some(dir_str),
+        SymbolVisibilityScope::Local,
+    );
+    assert_eq!(
+        reg.resolve_module_external_only("ent1", Some(dir_str))?
+            .call(),
+        11
+    );
+
+    with_module_registry(DynamicModuleRegistry::clear_all);
+    assert_eq!(
+        resolve_dynamic_module_external_only("mainmod", Some(dir_str))?.call(),
+        101
+    );
+    with_module_registry(DynamicModuleRegistry::clear_all);
     Ok(())
 }
 

@@ -126,7 +126,7 @@ pub fn build_special_names_tables_with_dialect(
     let switches: Vec<HirSwitchSpec> = sn
         .switches
         .iter()
-        .map(|sw| compile_switch_decl(sw, interner))
+        .map(|sw| compile_switch_decl(sw, dialect, interner))
         .collect();
 
     LoweredSpecialNames {
@@ -453,16 +453,21 @@ fn set_bitmap_bit(bitmap: &mut [u8; 32], byte_val: u8) {
     *bitmap.get_mut(idx).unwrap_or(&mut dummy) |= mask;
 }
 
-/// Compiles a `SPECIAL-NAMES. SWITCH-n` / `UPSI-n` declaration into [`HirSwitchSpec`].
+/// Compiles a `SPECIAL-NAMES` switch declaration into a [`HirSwitchSpec`].
 ///
 /// # Arguments
 ///
 /// * `sw` - AST `SwitchDecl`.
+/// * `dialect` - Active [`DialectConfig`].
 /// * `interner` - Symbol interner.
 #[must_use]
-fn compile_switch_decl(sw: &SwitchDecl, interner: &SymbolInterner) -> HirSwitchSpec {
+fn compile_switch_decl(
+    sw: &SwitchDecl,
+    dialect: &DialectConfig,
+    interner: &SymbolInterner,
+) -> HirSwitchSpec {
     let sys = interner.resolve_canonical(sw.system_name).unwrap_or("");
-    let index = parse_switch_index(sys);
+    let index = parse_switch_index_for_dialect(sys, dialect.base_dialect);
     HirSwitchSpec {
         index,
         mnemonic: sw.mnemonic,
@@ -478,6 +483,17 @@ fn compile_switch_decl(sw: &SwitchDecl, interner: &SymbolInterner) -> HirSwitchS
 /// * `sys` - Canonical uppercase system switch identifier.
 #[must_use]
 pub fn parse_switch_index(sys: &str) -> u8 {
+    parse_switch_index_for_dialect(sys, Dialect::Acu)
+}
+
+/// Maps a system switch name to `0..=36` honoring ACU (`A=1..Z=26`) vs `GnuCOBOL` (`A=11..Z=36`) numbering.
+///
+/// # Arguments
+///
+/// * `sys` - Canonical uppercase system switch identifier.
+/// * `base_dialect` - Active base COBOL [`Dialect`].
+#[must_use]
+fn parse_switch_index_for_dialect(sys: &str, base_dialect: Dialect) -> u8 {
     let tail = sys
         .strip_prefix("SWITCH-")
         .or_else(|| sys.strip_prefix("SWITCH"))
@@ -491,7 +507,13 @@ pub fn parse_switch_index(sys: &str) -> u8 {
         return num.min(36);
     }
     if let &[ch @ b'A'..=b'Z'] = tail.as_bytes() {
-        return (ch - b'A' + 1).min(36);
+        let base = if base_dialect == Dialect::Acu { 1 } else { 11 };
+        return (ch - b'A' + base).min(36);
+    }
+    if let Some((_, suffix)) = sys.rsplit_once('-')
+        && let Ok(num) = suffix.trim().parse::<u8>()
+    {
+        return num.min(36);
     }
     0
 }
@@ -1098,12 +1120,21 @@ fn validate_crt_and_cursor_clauses(
     }
 }
 
-/// Validates an `ACCEPT ... FROM <device>` or `DISPLAY ... UPON <device>` mnemonic/system name (`syn_misc/0029..0031`).
+/// Direction of an `ACCEPT FROM` or `DISPLAY UPON` device transfer.
+#[derive(Clone, Copy)]
+pub enum DeviceIoDirection {
+    /// Input transfer (`ACCEPT ... FROM <device>`).
+    AcceptInput,
+    /// Output transfer (`DISPLAY ... UPON <device>`).
+    DisplayOutput,
+}
+
+/// Validates a device/mnemonic target in `ACCEPT ... FROM <device>` or `DISPLAY ... UPON <device>` (`syn_misc/0028`).
 ///
 /// # Arguments
 ///
 /// * `device_sym` - Device or mnemonic symbol.
-/// * `is_accept` - `true` for `ACCEPT FROM`, `false` for `DISPLAY UPON`.
+/// * `direction` - Input (`ACCEPT FROM`) vs output (`DISPLAY UPON`) transfer direction.
 /// * `scope` - Active [`ScopeId`].
 /// * `symtab` - Symbol table containing `SPECIAL-NAMES` `device_mnemonics`.
 /// * `dialect` - Active [`DialectConfig`].
@@ -1116,7 +1147,7 @@ fn validate_crt_and_cursor_clauses(
 )]
 pub fn validate_accept_display_device(
     device_sym: SymbolId,
-    is_accept: bool,
+    direction: DeviceIoDirection,
     scope: ScopeId,
     symtab: &SymbolTable,
     dialect: &DialectConfig,
@@ -1164,6 +1195,7 @@ pub fn validate_accept_display_device(
             | "ENVIRONMENT-NAME"
             | "ENVIRONMENT-VALUE"
     );
+    let is_accept = matches!(direction, DeviceIoDirection::AcceptInput);
     if is_accept && is_out_only {
         sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,
@@ -1387,9 +1419,12 @@ END CLASS T1-CLS.
         let _ = compile_custom_class(&cls_empty, &[], &interner);
     }
 
-    /// Exercises `validate_special_names_division` across alphabets, classes, currency signs, switches, CRT STATUS, and CURSOR.
-    #[test]
-    fn validate_special_names_diagnostics_suite() {
+    /// Parses the shared `SPECIAL-NAMES` fixture and returns `(EnvironmentDivision, DataDivision, SymbolInterner)`.
+    fn parse_special_names_diag_fixture() -> (
+        EnvironmentDivision,
+        coblang_syntax::ast::DataDivision,
+        SymbolInterner,
+    ) {
         let src = r##"
 IDENTIFICATION DIVISION.
 PROGRAM-ID. T2.
@@ -1436,6 +1471,13 @@ PROCEDURE DIVISION.
             off_condition: None,
             span: sp(),
         });
+        (env, data, interner)
+    }
+
+    /// Exercises `validate_special_names_division` across alphabets, classes, currency signs, switches, CRT STATUS, and CURSOR.
+    #[test]
+    fn validate_special_names_currency_alphabets_and_classes() {
+        let (env, data, mut interner) = parse_special_names_diag_fixture();
         let mut symtab = SymbolTable::default();
         let scope = symtab.create_scope(None);
         let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -1459,6 +1501,29 @@ PROCEDURE DIVISION.
         validate_special_names_division(
             &env, scope, &symtab, &items, &roles, &gnu, &interner, &mut sink,
         );
+        assert!(sink.has_errors());
+    }
+
+    /// Exercises out-of-bounds role IDs, empty symbol tables, `EBCDIC` collating sequence, and default `EnvironmentDivision`.
+    #[test]
+    fn validate_special_names_roles_and_empty_tables() {
+        let (mut env, data, mut interner) = parse_special_names_diag_fixture();
+        let mut symtab = SymbolTable::default();
+        let scope = symtab.create_scope(None);
+        let gnu = DialectConfig::for_dialect(Dialect::Gnu);
+        let mut pol = WarningPolicy::new();
+        let _ = pol.apply_cli_flag("-Wall");
+        let mut sink = DiagnosticSink::new(pol, 300);
+        let items = solve_data_division(
+            &data,
+            scope,
+            PictureContext::default(),
+            &gnu,
+            &mut symtab,
+            &mut interner,
+            &mut sink,
+        )
+        .map_or_default(|l| l.items);
         let roles_oob = vec![
             (SpecialNamesDataRole::CrtStatus, DataItemId::new(99)),
             (SpecialNamesDataRole::Cursor, DataItemId::new(99)),
@@ -1581,20 +1646,20 @@ PROCEDURE DIVISION.
             .insert(String::from("PRINTER"));
 
         let mut sink = DiagnosticSink::new(WarningPolicy::new(), 100);
-        for (dev, is_acc) in [
-            (disabled_dev, false),
-            (mnem_out, true),
-            (mnem_out, false),
-            (sysin, false),
-            (sysin, true),
-            (console, true),
-            (mnem_plain, false),
-            (custom_dev, false),
-            (undef_dev, false),
+        for (dev, dir) in [
+            (disabled_dev, DeviceIoDirection::DisplayOutput),
+            (mnem_out, DeviceIoDirection::AcceptInput),
+            (mnem_out, DeviceIoDirection::DisplayOutput),
+            (sysin, DeviceIoDirection::DisplayOutput),
+            (sysin, DeviceIoDirection::AcceptInput),
+            (console, DeviceIoDirection::AcceptInput),
+            (mnem_plain, DeviceIoDirection::DisplayOutput),
+            (custom_dev, DeviceIoDirection::DisplayOutput),
+            (undef_dev, DeviceIoDirection::DisplayOutput),
         ] {
             validate_accept_display_device(
                 dev,
-                is_acc,
+                dir,
                 scope,
                 &symtab,
                 &dialect,

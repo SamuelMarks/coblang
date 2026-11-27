@@ -157,12 +157,12 @@ typedef struct __cob_file {
     cob_field *variable_record;
     size_t record_min;
     size_t record_max;
+    int fd;
     uint8_t organization;
     uint8_t access_mode;
     uint8_t lock_mode;
     uint8_t open_mode;
     uint8_t flag_optional;
-    uint32_t connector_id;
 } cob_file;
 
 /* Global call parameter count & active module pointer accessor. */

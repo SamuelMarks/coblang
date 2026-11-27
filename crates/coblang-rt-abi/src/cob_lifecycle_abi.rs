@@ -27,8 +27,9 @@ use crate::cob_field_decimal_abi::cob_move;
 use crate::cob_types::{
     COB_FLAG_BINARY_SWAP, COB_FLAG_HAVE_SIGN, COB_FLAG_JUSTIFIED, COB_FLAG_REAL_BINARY,
     COB_FLAG_SIGN_LEADING, COB_FLAG_SIGN_SEPARATE, COB_TYPE_ALPHANUMERIC, COB_TYPE_GROUP,
-    COB_TYPE_NUMERIC_BINARY, COB_TYPE_NUMERIC_COMP5, COB_TYPE_NUMERIC_DISPLAY, CobField,
-    CobFieldAttr, CobModule, cob_attr_to_move_desc, is_numeric_cob_type,
+    COB_TYPE_NUMERIC_BINARY, COB_TYPE_NUMERIC_COMP5, COB_TYPE_NUMERIC_DISPLAY,
+    COB_TYPE_NUMERIC_EDITED, CobField, CobFieldAttr, CobModule, cob_attr_to_move_desc,
+    is_numeric_cob_type,
 };
 use crate::m11_abi::cob_malloc;
 use crate::{
@@ -126,12 +127,6 @@ unsafe extern "C" {
     /// * `buf` - Source byte buffer pointer.
     /// * `count` - Number of bytes to write.
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
-    /// Terminates the process immediately with `status` (async-signal-safe).
-    ///
-    /// # Arguments
-    ///
-    /// * `status` - Process exit code.
-    fn _exit(status: c_int) -> !;
 }
 
 /// Non-local C jump bridge callback signature (`void (*)(void *env, int code)`).
@@ -389,12 +384,39 @@ pub struct CAbiRuntimeState {
     pub pinned_argv_ptrs: Vec<usize>,
     /// Registered watchpoints `(module_filter, expr_name, last_rendered_value)` for `cob_watch_*`.
     pub watchpoints: Vec<(String, String, String)>,
+    /// Live module symbol tables keyed by uppercase `PROGRAM-ID` for `cob_get_field_value` / `cob_put_field_value`.
+    pub registered_symbols: BTreeMap<String, Vec<LiveSymbolEntry>>,
+    /// Most recently applied `[COB_STDIN_FILE, COB_STDOUT_FILE, COB_STDERR_FILE]` values.
+    pub applied_stdio_env: [Option<String>; 3],
     /// Typed `(raw_bytes, serialized_field_spec)` payload captured from `PROCEDURE DIVISION RETURNING`.
     pub last_cobol_return: Option<(Vec<u8>, Vec<u8>)>,
     /// Full 64-bit C-ABI return register captured from the most recent `CALL`.
     pub last_raw_ret64: u64,
     /// Heap address of fallback `Box<CobModule>` returned by [`cob_current_module_ptr`] when synthesized.
     pub fallback_module_addr: usize,
+}
+
+/// Live data-item descriptor registered at COBOL program entry for `cob_get_field_value` / `cob_put_field_value`.
+#[derive(Debug, Clone)]
+pub struct LiveSymbolEntry {
+    /// Uppercase unqualified data-item name (`"TSTHOW"`, `"DATA-ADDRESS"`).
+    pub name: String,
+    /// Uppercase ancestor chain from immediate parent outward (`["TSTDEP3", "TSTREC"]`).
+    pub ancestors: Vec<String>,
+    /// Root storage kind (`0` = static address `base_addr`, `1` = `LINKAGE` pointer slot at `base_addr`, `2` = `EXTERNAL` slot at `base_addr`).
+    pub root_kind: u8,
+    /// Address of static storage root or 8-byte pointer slot.
+    pub base_addr: usize,
+    /// Static byte offset from root base to element `(1, 1, ...)`.
+    pub byte_offset: usize,
+    /// Elementary or group byte length (`0` when `anylen_addr != 0`).
+    pub elem_len: usize,
+    /// Optional address of 8-byte `i64` dynamic `ANY LENGTH` slot (`0` when fixed-size).
+    pub anylen_addr: usize,
+    /// Per-dimension `(max_count, stride_bytes)` `OCCURS` bounds from outermost to innermost.
+    pub occurs: Vec<(usize, usize)>,
+    /// Send-safe field attribute tuple `(COB_TYPE_*, digits, scale, COB_FLAG_*)`.
+    pub attr_meta: (u8, u8, i16, u8),
 }
 
 impl Default for CAbiRuntimeState {
@@ -425,6 +447,8 @@ impl Default for CAbiRuntimeState {
             pinned_c_strings: Vec::new(),
             pinned_argv_ptrs: Vec::new(),
             watchpoints: Vec::new(),
+            registered_symbols: BTreeMap::new(),
+            applied_stdio_env: [None, None, None],
             last_cobol_return: None,
             last_raw_ret64: 0,
             fallback_module_addr: Box::into_raw(Box::new(empty_cob_module())) as usize,
@@ -552,15 +576,50 @@ impl CAbiRuntimeState {
         self.last_cobol_return = None;
         self.last_raw_ret64 = 0;
         self.watchpoints.clear();
+        self.applied_stdio_env = [None, None, None];
+        crate::m11_abi::arm_x91_bad_char_fstat(0, -1, 0);
+        LAST_SIGNAL_LOC_LEN.store(0, Ordering::SeqCst);
         cob_call_params.store(0, Ordering::SeqCst);
         SIGNAL_EXIT_ENABLED.store(self.stop_run_exit_enabled, Ordering::SeqCst);
         self.install_signal_regime_handlers(false);
+        self.apply_argv_stderr_redirection_if_present();
         self.apply_env_stdio_redirections();
+    }
+
+    /// Redirects `stderr` (`fd 2`) when imported shell redirection tokens (`2><file>` or `2> <file>`)
+    /// appear at the tail of process `argv`.
+    pub fn apply_argv_stderr_redirection_if_present(&mut self) {
+        let args: Vec<String> = std::env::args().collect();
+        self.apply_argv_stderr_redirection_from_args(&args);
+    }
+
+    /// Redirects `stderr` (`fd 2`) when imported shell redirection tokens (`2><file>` or `2> <file>`)
+    /// appear at the tail of `args`.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - Command-line argument vector to inspect.
+    pub fn apply_argv_stderr_redirection_from_args(&mut self, args: &[String]) {
+        let last_arg = args.last().map_or("", String::as_str);
+        let raw_target = last_arg.strip_prefix("2>").or_else(|| {
+            (args.len() >= 3 && args.get(args.len() - 2).map(String::as_str) == Some("2>"))
+                .then_some(last_arg)
+        });
+        if let Some(err_path) = raw_target.map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(f) = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(err_path)
+        {
+            self.redirect_std_fd(2, f.as_raw_fd());
+        }
     }
 
     /// Restores any `stdin`/`stdout`/`stderr` file descriptors redirected via `cob_set_runtime_option`
     /// or `COB_STD*_FILE`.
     pub fn restore_redirected_stdio(&mut self) {
+        self.applied_stdio_env = [None, None, None];
         let _ = io::stdout().flush();
         let _ = io::stderr().flush();
         #[expect(
@@ -612,21 +671,36 @@ impl CAbiRuntimeState {
         }
     }
 
-    /// Applies `COB_STDIN_FILE`, `COB_STDOUT_FILE`, and `COB_STDERR_FILE` redirections when set.
+    /// Applies `COB_STDIN_FILE`, `COB_STDOUT_FILE`, and `COB_STDERR_FILE` redirections when newly set or changed.
     pub fn apply_env_stdio_redirections(&mut self) {
         let lookup_var = |key: &str| -> Option<String> {
             with_global_runtime(|rt| rt.lookup_env(key)).or_else(|| std::env::var(key).ok())
         };
-        if let Some(in_path) = lookup_var("COB_STDIN_FILE")
-            && !in_path.trim().is_empty()
-            && let Ok(f) = File::open(in_path.trim())
-        {
-            self.redirect_std_fd(0, f.as_raw_fd());
+        if let Some(in_raw) = lookup_var("COB_STDIN_FILE") {
+            let trimmed = in_raw.trim().to_owned();
+            let cur_in = {
+                let [s0, ..] = &self.applied_stdio_env;
+                s0.clone()
+            };
+            if !trimmed.is_empty()
+                && cur_in.as_deref() != Some(trimmed.as_str())
+                && let Ok(f) = File::open(&trimmed)
+            {
+                let [s0, ..] = &mut self.applied_stdio_env;
+                *s0 = Some(trimmed);
+                self.redirect_std_fd(0, f.as_raw_fd());
+            }
         }
-        for (fd_no, env_key) in [(1, "COB_STDOUT_FILE"), (2, "COB_STDERR_FILE")] {
+        for (fd_no, is_err, env_key) in
+            [(1, false, "COB_STDOUT_FILE"), (2, true, "COB_STDERR_FILE")]
+        {
             if let Some(raw_spec) = lookup_var(env_key) {
-                let spec = raw_spec.trim();
-                if spec.is_empty() {
+                let spec = raw_spec.trim().to_owned();
+                let cur_val = {
+                    let [_, s1, s2] = &self.applied_stdio_env;
+                    if is_err { s2.clone() } else { s1.clone() }
+                };
+                if spec.is_empty() || cur_val.as_deref() == Some(spec.as_str()) {
                     continue;
                 }
                 let file_res = if let Some(append_path) = spec.strip_prefix('+') {
@@ -639,9 +713,15 @@ impl CAbiRuntimeState {
                         .create(true)
                         .write(true)
                         .truncate(true)
-                        .open(spec)
+                        .open(&spec)
                 };
                 if let Ok(f) = file_res {
+                    let [_, s1, s2] = &mut self.applied_stdio_env;
+                    if is_err {
+                        *s2 = Some(spec);
+                    } else {
+                        *s1 = Some(spec);
+                    }
                     self.redirect_std_fd(fd_no, f.as_raw_fd());
                 }
             }
@@ -674,7 +754,7 @@ impl CAbiRuntimeState {
     /// * `signum` - POSIX signal number (`SIGSEGV` or `SIGPIPE`).
     /// * `handler_addr` - Address of [`cob_sig_handler`].
     /// * `mode` - `COB_SIGNAL_REGIME` mode (`0` = overwrite, `1` = preserve custom handlers).
-    fn install_one_signal(&mut self, signum: c_int, handler_addr: usize, mode: u8) {
+    pub fn install_one_signal(&mut self, signum: c_int, handler_addr: usize, mode: u8) {
         #[expect(
             unsafe_code,
             reason = "Installs and inspects process signal handler via POSIX `signal`."
@@ -724,10 +804,9 @@ pub fn c_abi_runtime_state() -> &'static Mutex<CAbiRuntimeState> {
 
 /// Acquires [`c_abi_runtime_state`], recovering cleanly if poisoned.
 fn lock_c_abi_state() -> MutexGuard<'static, CAbiRuntimeState> {
-    match c_abi_runtime_state().lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+    c_abi_runtime_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Executes `op` against [`c_abi_runtime_state`], recovering cleanly if poisoned.
@@ -749,6 +828,7 @@ where
 ///
 /// * `loc` - Source location string (e.g. `"callee.cob:8"`).
 pub fn record_signal_stmt_location(loc: &str) {
+    crate::m11_abi::poll_armed_x91_bad_char_fstat();
     let trimmed = loc.trim();
     let bytes = trimmed.as_bytes();
     let copy_len = bytes.len().min(LAST_SIGNAL_LOC_BYTES.len());
@@ -832,7 +912,7 @@ unsafe fn c_str_or_empty(ptr: *const c_char) -> String {
 
 /// Returns `true` when fatal unhandled `CALL` / `CANCEL` / `EXTERNAL` errors should exit the OS process.
 #[must_use]
-pub(crate) fn should_exit_on_unhandled_call_error() -> bool {
+pub fn should_exit_on_unhandled_call_error() -> bool {
     let (exit_enabled, c_host) =
         with_c_abi_state(|st| (st.stop_run_exit_enabled, st.is_c_host_active()));
     if !exit_enabled {
@@ -902,7 +982,7 @@ pub extern "C" fn libcob_version() -> *const c_char {
 #[must_use]
 fn parse_packver_triple(raw: &str) -> Option<(i32, i32, i32)> {
     let mut parts = raw.trim().split('.');
-    let maj = parts.next()?.trim().parse::<i32>().ok()?;
+    let maj = parts.next().unwrap_or("").trim().parse::<i32>().ok()?;
     let min = parts.next()?.trim().parse::<i32>().ok()?;
     let pat = match parts.next() {
         Some(p) => p.trim().parse::<i32>().ok()?,
@@ -935,6 +1015,7 @@ pub unsafe extern "C" fn cob_check_version(
     packver: *const c_char,
     patchlev: i32,
 ) -> i32 {
+    with_c_abi_state(CAbiRuntimeState::apply_argv_stderr_redirection_if_present);
     // SAFETY: Nullable C strings handled by `c_str_or_empty`.
     let prog_s = unsafe { c_str_or_empty(prog) };
     // SAFETY: Nullable C strings handled by `c_str_or_empty`.
@@ -1082,11 +1163,9 @@ pub extern "C" fn cob_sig_handler(signum: i32) {
     let mut buf = [0_u8; 256];
     let mut pos = 0_usize;
     let push_slice = |dst: &mut [u8; 256], cursor: &mut usize, src: &[u8]| {
-        for &b in src {
-            if let Some(slot) = dst.get_mut(*cursor) {
-                *slot = b;
-                *cursor += 1;
-            }
+        for (slot, &b) in dst.iter_mut().skip(*cursor).zip(src.iter()) {
+            *slot = b;
+            *cursor += 1;
         }
     };
     push_slice(&mut buf, &mut pos, &[10_u8]);
@@ -1094,12 +1173,13 @@ pub extern "C" fn cob_sig_handler(signum: i32) {
         .load(Ordering::SeqCst)
         .min(LAST_SIGNAL_LOC_BYTES.len());
     if loc_len > 0 {
-        for slot in LAST_SIGNAL_LOC_BYTES.iter().take(loc_len) {
-            let b = slot.load(Ordering::Relaxed);
-            if let Some(out) = buf.get_mut(pos) {
-                *out = b;
-                pos += 1;
-            }
+        for (out, slot) in buf
+            .iter_mut()
+            .skip(pos)
+            .zip(LAST_SIGNAL_LOC_BYTES.iter().take(loc_len))
+        {
+            *out = slot.load(Ordering::Relaxed);
+            pos += 1;
         }
         push_slice(&mut buf, &mut pos, b": ");
     }
@@ -1132,10 +1212,7 @@ pub extern "C" fn cob_sig_handler(signum: i32) {
         } else {
             128_i32.saturating_add(signum)
         };
-        // SAFETY: `_exit` is async-signal-safe.
-        unsafe {
-            _exit(code);
-        }
+        std::process::exit(code);
     }
 }
 
@@ -1196,7 +1273,10 @@ pub unsafe extern "C" fn cob_getenv(name: *const c_void) -> *mut c_char {
     if trimmed.is_empty() {
         return core::ptr::null_mut();
     }
-    let val = if let Ok(v) = std::env::var(trimmed) {
+    let val = if let Some(v) = std::env::var(trimmed)
+        .ok()
+        .or_else(|| with_global_runtime(|rt| rt.lookup_env(trimmed)))
+    {
         v
     } else if trimmed.eq_ignore_ascii_case("COB_UNIX_LF") {
         String::from("1")
@@ -1289,11 +1369,145 @@ pub unsafe extern "C" fn cob_runtime_hint_msg(msg: *const c_char) {
     let _ = io::stderr().flush();
 }
 
-/// Arms `sigjmp_buf` protection before [`cob_call_checked_inner`] (`cob_call_with_exception_check`).
+/// Returns the singleton stderr-tee mutex used during `cob_call_with_exception_check`.
+fn exception_check_tee_slot() -> &'static Mutex<(c_int, Option<std::thread::JoinHandle<String>>)> {
+    /// Active stderr tee state (`(saved_stderr_fd, join_handle)`).
+    static EXCEPTION_CHECK_TEE: OnceLock<Mutex<(c_int, Option<std::thread::JoinHandle<String>>)>> =
+        OnceLock::new();
+    EXCEPTION_CHECK_TEE.get_or_init(|| Mutex::new((-1, None)))
+}
+
+/// Redirects `target_fd` onto `pipe_fn()`'s write end, returning `(reader, saved_fd)` on success.
 ///
 /// # Arguments
 ///
-/// * `jmp_env` - Pointer to caller stack `sigjmp_buf`.
+/// * `target_fd` - Standard descriptor to tee (`2` for stderr).
+/// * `pipe_fn` - Pipe constructor (`std::io::pipe` in production).
+#[must_use]
+pub fn open_stderr_tee_pipe_with(
+    target_fd: c_int,
+    pipe_fn: fn() -> io::Result<(io::PipeReader, io::PipeWriter)>,
+) -> Option<(io::PipeReader, c_int)> {
+    let _ = io::stderr().flush();
+    #[expect(
+        unsafe_code,
+        reason = "Duplicates `target_fd` and redirects via `dup2`."
+    )]
+    // SAFETY: `fflush(NULL)`, `dup`, `dup2`, and `close` operate on integer file descriptors.
+    unsafe {
+        let _ = fflush(core::ptr::null_mut());
+        let saved = dup(target_fd);
+        if saved < 0 {
+            return None;
+        }
+        let Ok((reader, writer)) = pipe_fn() else {
+            let _ = close(saved);
+            return None;
+        };
+        let _ = dup2(writer.as_raw_fd(), target_fd);
+        Some((reader, saved))
+    }
+}
+
+/// Installs a temporary stderr tee pipe using `pipe_fn` while `cob_call_with_exception_check` is active.
+///
+/// # Arguments
+///
+/// * `pipe_fn` - Pipe constructor (`std::io::pipe` in production).
+pub fn start_exception_check_stderr_tee_with(
+    pipe_fn: fn() -> io::Result<(io::PipeReader, io::PipeWriter)>,
+) {
+    let _ = stop_exception_check_stderr_tee();
+    let Some((mut reader, saved_fd)) = open_stderr_tee_pipe_with(2, pipe_fn) else {
+        return;
+    };
+    let handle = std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut captured = Vec::new();
+        let mut chunk = [0_u8; 512];
+        loop {
+            let n = reader.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            let slice = chunk.get(..n).unwrap_or(&[]);
+            captured.extend_from_slice(slice);
+            #[expect(unsafe_code, reason = "Forwards teed stderr bytes to saved real fd 2.")]
+            // SAFETY: `saved_fd` remains open until after `handle.join()` completes.
+            unsafe {
+                let _ = write(saved_fd, slice.as_ptr().cast::<c_void>(), slice.len());
+            }
+        }
+        let text = String::from_utf8_lossy(&captured);
+        let mut last_diag = String::new();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("libcob: ") {
+                let normalized = if let Some(err_rest) = rest.strip_prefix("error: ") {
+                    err_rest.to_owned()
+                } else {
+                    rest.replacen(": error: ", ": ", 1)
+                };
+                if !normalized.is_empty() {
+                    last_diag = normalized;
+                }
+            }
+        }
+        last_diag
+    });
+    let mut guard = exception_check_tee_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = (saved_fd, Some(handle));
+}
+
+/// Installs a temporary stderr tee pipe while `cob_call_with_exception_check` is active.
+fn start_exception_check_stderr_tee() {
+    start_exception_check_stderr_tee_with(io::pipe);
+}
+
+/// Restores `fd 2` and joins the active stderr tee thread, returning any captured `libcob:` error line.
+fn stop_exception_check_stderr_tee() -> Option<String> {
+    let (saved_fd, handle_opt) = {
+        let mut g = exception_check_tee_slot()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s = g.0;
+        g.0 = -1;
+        (s, g.1.take())
+    };
+    if saved_fd >= 0 {
+        let _ = io::stderr().flush();
+        #[expect(
+            unsafe_code,
+            reason = "Restores original fd 2, closing the tee pipe write end."
+        )]
+        // SAFETY: `saved_fd` was duplicated from fd 2 in `start_exception_check_stderr_tee`.
+        unsafe {
+            let _ = fflush(core::ptr::null_mut());
+            let _ = dup2(saved_fd, 2);
+        }
+    }
+    let joined = handle_opt
+        .and_then(|h| h.join().ok())
+        .filter(|s| !s.is_empty());
+    if saved_fd >= 0 {
+        #[expect(
+            unsafe_code,
+            reason = "Closes saved duplicate fd after tee thread finishes."
+        )]
+        // SAFETY: `saved_fd` is no longer used by the joined tee thread.
+        unsafe {
+            let _ = close(saved_fd);
+        }
+    }
+    joined
+}
+
+/// Arms `cob_call_with_exception_check` non-local jump state before invoking [`cob_call_checked_inner`].
+///
+/// # Arguments
+///
+/// * `jmp_env` - Caller `sigjmp_buf` buffer pointer.
 /// * `jmp_fn` - Bridge callback invoking `siglongjmp`.
 ///
 /// # Safety
@@ -1312,6 +1526,9 @@ pub unsafe extern "C" fn cob_enter_exception_check(
     ACTIVE_JMP_ENV.store(jmp_env as usize, Ordering::SeqCst);
     ACTIVE_JMP_FN.store(jmp_fn.map_or(0, |f| f as usize), Ordering::SeqCst);
     with_global_runtime(|rt| rt.exceptions_mut().clear_last_exception());
+    if !jmp_env.is_null() && jmp_fn.is_some() {
+        start_exception_check_stderr_tee();
+    }
 }
 
 /// Invokes `name` inside an active `cob_call_with_exception_check` guard.
@@ -1354,6 +1571,7 @@ pub unsafe extern "C" fn cob_call_checked_inner(
             st.last_error_cstr = CString::new(short_msg).unwrap_or_default();
         });
         ACTIVE_JMP_ENV.store(0, Ordering::SeqCst);
+        let _ = stop_exception_check_stderr_tee();
         return -1;
     }
     // SAFETY: Forwarded from caller preconditions.
@@ -1377,6 +1595,7 @@ pub unsafe extern "C" fn cob_call_checked_inner(
 pub extern "C" fn cob_finish_exception_check(call_rc: i32) -> i32 {
     ACTIVE_JMP_ENV.store(0, Ordering::SeqCst);
     ACTIVE_JMP_FN.store(0, Ordering::SeqCst);
+    let _ = stop_exception_check_stderr_tee();
     call_rc
 }
 
@@ -1393,11 +1612,17 @@ pub extern "C" fn cob_finish_exception_check(call_rc: i32) -> i32 {
 pub extern "C" fn cob_leave_exception_check(jmp_code: i32) -> i32 {
     ACTIVE_JMP_ENV.store(0, Ordering::SeqCst);
     ACTIVE_JMP_FN.store(0, Ordering::SeqCst);
+    let teed_diag = stop_exception_check_stderr_tee();
     while with_global_runtime(|rt| rt.call_depth()) > 0 {
         coblang_rt_leave_call();
     }
     with_c_abi_state(|st| {
         st.module_stack.clear();
+        if let Some(d) = teed_diag
+            && jmp_code == 2
+        {
+            st.last_error_cstr = CString::new(d).unwrap_or_default();
+        }
         match jmp_code {
             1 => 1,
             2 => -1,
@@ -1541,14 +1766,11 @@ fn invoke_zero_arg_code_ptr(code_addr: usize) {
 /// * `short_msg` - Diagnostic text passed as the NUL-terminated parameter to each error procedure.
 #[must_use]
 pub fn run_registered_error_procs(short_msg: &str) -> bool {
-    let mut msg_buf = [b' '; 1025];
+    let mut msg_buf = [0_u8; 1025];
     let bytes = short_msg.as_bytes();
     let n = bytes.len().min(1023);
-    if let Some(head) = msg_buf.get_mut(..n) {
-        head.copy_from_slice(bytes.get(..n).unwrap_or(&[]));
-    }
-    if let Some(nul) = msg_buf.get_mut(n) {
-        *nul = 0;
+    for (d, &s) in msg_buf.iter_mut().take(n).zip(bytes.iter()) {
+        *d = s;
     }
     let msg_ptr = msg_buf.as_mut_ptr() as usize;
 
@@ -1837,6 +2059,15 @@ pub unsafe extern "C" fn cob_resolve(name: *const c_char) -> *mut c_void {
 ///
 /// * `err_stream` - Error output writer.
 pub fn cob_call_error_to_writer<W: Write>(err_stream: &mut W) -> i32 {
+    cob_call_error_to_dyn_writer(err_stream)
+}
+
+/// Non-generic implementation of [`cob_call_error_to_writer`].
+///
+/// # Arguments
+///
+/// * `err_stream` - Dynamic error output writer.
+fn cob_call_error_to_dyn_writer(err_stream: &mut dyn Write) -> i32 {
     let missing = with_c_abi_state(|st| st.last_unresolved_call.clone());
     let label = if missing.is_empty() {
         "<unknown>"
@@ -2215,10 +2446,7 @@ unsafe fn latch_cobol_returning_packet(payload: *mut usize) -> *mut u8 {
         return core::ptr::null_mut();
     }
     // SAFETY: `-2` passes `[val_ptr, val_len, spec_ptr, spec_len]`.
-    let pkt = unsafe { core::slice::from_raw_parts(payload, 4) };
-    let &[vp, vl, sp, sl] = pkt else {
-        return core::ptr::null_mut();
-    };
+    let &[vp, vl, sp, sl] = unsafe { &*payload.cast::<[usize; 4]>() };
     if vp == 0 || vl == 0 {
         return core::ptr::null_mut();
     }
@@ -2258,13 +2486,97 @@ unsafe fn latch_cobol_returning_packet(payload: *mut usize) -> *mut u8 {
     (rc_i32 as isize) as *mut u8
 }
 
-/// Handles negative control selectors on [`coblang_rt_get_call_param`] (`-2` save `RETURNING`,
-/// `-3` apply `RETURNING`, `-4` record `<file>:<line>`).
+/// Applies selector `-3` (`RETURNING` packet writeback) to caller destination storage.
 ///
 /// # Arguments
 ///
-/// * `neg_code` - Negative selector (`-2`, `-3`, or `-4`).
-/// * `payload` - Selector-specific packet or C-string pointer.
+/// * `payload` - 5-word `[dst_ptr, dst_len, dst_spec_ptr, dst_spec_len, callee_rc]` packet.
+///
+/// # Safety
+///
+/// Non-null `payload` must reference 5 readable `usize` words describing valid destination storage.
+#[expect(
+    unsafe_code,
+    reason = "Audited `-3` `RETURNING` packet writeback into validated caller storage."
+)]
+unsafe fn apply_returning_packet_writeback(payload: *mut usize) -> *mut u8 {
+    use coblang_rt_core::field_ops::RuntimeMoveSourceKind;
+
+    if payload.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: `-3` passes `[dst_ptr, dst_len, dst_spec_ptr, dst_spec_len, callee_rc]`.
+    let &[dp, dl, dsp, dsl, raw_rc_word] = unsafe { &*payload.cast::<[usize; 5]>() };
+    if dp == 0 || dl == 0 {
+        return core::ptr::null_mut();
+    }
+    let (typed_ret, raw64) =
+        with_c_abi_state(|st| (st.last_cobol_return.take(), st.last_raw_ret64));
+    if let Some((src_bytes, src_spec)) = typed_ret {
+        if dsl == 0 || src_spec.is_empty() {
+            // SAFETY: `dp` holds `dl` writable bytes (`USAGE POINTER` / raw group).
+            unsafe {
+                let dst = core::slice::from_raw_parts_mut(dp as *mut u8, dl);
+                dst.fill(0);
+                for (d, &s) in dst.iter_mut().zip(src_bytes.iter()) {
+                    *d = s;
+                }
+            }
+        } else {
+            // SAFETY: Validated `src_bytes`, `src_spec`, `dp[..dl]`, and `dsp[..dsl]`.
+            let _ = unsafe {
+                crate::field_abi::coblang_rt_move_desc(
+                    RuntimeMoveSourceKind::Field.to_abi_code(),
+                    src_bytes.as_ptr(),
+                    src_bytes.len(),
+                    src_spec.as_ptr(),
+                    src_spec.len(),
+                    dp as *mut u8,
+                    dl,
+                    dsp as *const u8,
+                    dsl,
+                )
+            };
+        }
+    } else if dsl == 0 && dl == size_of::<usize>() {
+        let ptr_val = if raw64 != 0 {
+            raw64
+        } else {
+            raw_rc_word as u64
+        };
+        let ne = ptr_val.to_ne_bytes();
+        // SAFETY: `dp` points to an 8-byte `USAGE POINTER` / `PROGRAM-POINTER` slot.
+        unsafe {
+            core::ptr::copy_nonoverlapping(ne.as_ptr(), dp as *mut u8, 8);
+        }
+    } else if dsl > 0 && dsp != 0 {
+        let [b0, b1, b2, b3, ..] = (raw_rc_word as u64).to_le_bytes();
+        let rc_ne = i32::from_le_bytes([b0, b1, b2, b3]).to_ne_bytes();
+        let s32_spec = native_s32_spec_bytes();
+        // SAFETY: Validated 4-byte `rc_ne` source and `dp[..dl]` destination.
+        let _ = unsafe {
+            crate::field_abi::coblang_rt_move_desc(
+                RuntimeMoveSourceKind::Field.to_abi_code(),
+                rc_ne.as_ptr(),
+                4,
+                s32_spec.as_ptr(),
+                s32_spec.len(),
+                dp as *mut u8,
+                dl,
+                dsp as *const u8,
+                dsl,
+            )
+        };
+    }
+    core::ptr::null_mut()
+}
+
+/// Dispatches negative-selector internal operations on `coblang_rt_get_call_param`.
+///
+/// # Arguments
+///
+/// * `neg_code` - Negative operation selector (`-2`..=`-9`).
+/// * `payload` - Operation-specific stack packet or C-string pointer.
 ///
 /// # Safety
 ///
@@ -2274,85 +2586,11 @@ unsafe fn latch_cobol_returning_packet(payload: *mut usize) -> *mut u8 {
     reason = "Audited negative-selector `RETURNING` and location packets."
 )]
 unsafe fn handle_special_call_param_op(neg_code: isize, payload: *mut usize) -> *mut u8 {
-    use coblang_rt_core::field_ops::RuntimeMoveSourceKind;
-
     match neg_code {
         // SAFETY: Forwarded from caller `-2` packet contract.
         -2 => unsafe { latch_cobol_returning_packet(payload) },
-        -3 => {
-            if payload.is_null() {
-                return core::ptr::null_mut();
-            }
-            // SAFETY: `-3` passes `[dst_ptr, dst_len, dst_spec_ptr, dst_spec_len, callee_rc]`.
-            let pkt = unsafe { core::slice::from_raw_parts(payload, 5) };
-            let &[dp, dl, dsp, dsl, raw_rc_word] = pkt else {
-                return core::ptr::null_mut();
-            };
-            if dp == 0 || dl == 0 {
-                return core::ptr::null_mut();
-            }
-            let (typed_ret, raw64) =
-                with_c_abi_state(|st| (st.last_cobol_return.take(), st.last_raw_ret64));
-            if let Some((src_bytes, src_spec)) = typed_ret {
-                if dsl == 0 || src_spec.is_empty() {
-                    let copy_n = dl.min(src_bytes.len());
-                    // SAFETY: `dp` holds `dl` writable bytes (`USAGE POINTER` / raw group).
-                    unsafe {
-                        let dst = core::slice::from_raw_parts_mut(dp as *mut u8, dl);
-                        dst.fill(0);
-                        if let (Some(d), Some(s)) = (dst.get_mut(..copy_n), src_bytes.get(..copy_n))
-                        {
-                            d.copy_from_slice(s);
-                        }
-                    }
-                } else {
-                    // SAFETY: Validated `src_bytes`, `src_spec`, `dp[..dl]`, and `dsp[..dsl]`.
-                    let _ = unsafe {
-                        crate::field_abi::coblang_rt_move_desc(
-                            RuntimeMoveSourceKind::Field.to_abi_code(),
-                            src_bytes.as_ptr(),
-                            src_bytes.len(),
-                            src_spec.as_ptr(),
-                            src_spec.len(),
-                            dp as *mut u8,
-                            dl,
-                            dsp as *const u8,
-                            dsl,
-                        )
-                    };
-                }
-            } else if dsl == 0 && dl == size_of::<usize>() {
-                let ptr_val = if raw64 != 0 {
-                    raw64
-                } else {
-                    raw_rc_word as u64
-                };
-                let ne = ptr_val.to_ne_bytes();
-                // SAFETY: `dp` points to an 8-byte `USAGE POINTER` / `PROGRAM-POINTER` slot.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(ne.as_ptr(), dp as *mut u8, 8);
-                }
-            } else if dsl > 0 && dsp != 0 {
-                let [b0, b1, b2, b3, ..] = (raw_rc_word as u64).to_le_bytes();
-                let rc_ne = i32::from_le_bytes([b0, b1, b2, b3]).to_ne_bytes();
-                let s32_spec = native_s32_spec_bytes();
-                // SAFETY: Validated 4-byte `rc_ne` source and `dp[..dl]` destination.
-                let _ = unsafe {
-                    crate::field_abi::coblang_rt_move_desc(
-                        RuntimeMoveSourceKind::Field.to_abi_code(),
-                        rc_ne.as_ptr(),
-                        4,
-                        s32_spec.as_ptr(),
-                        s32_spec.len(),
-                        dp as *mut u8,
-                        dl,
-                        dsp as *const u8,
-                        dsl,
-                    )
-                };
-            }
-            core::ptr::null_mut()
-        }
+        // SAFETY: Forwarded from caller `-3` packet contract.
+        -3 => unsafe { apply_returning_packet_writeback(payload) },
         -4 => {
             if !payload.is_null() {
                 // SAFETY: `-4` passes a NUL-terminated `"<file>:<line>"` C string.
@@ -2374,8 +2612,205 @@ unsafe fn handle_special_call_param_op(neg_code: isize, payload: *mut usize) -> 
             }
             core::ptr::null_mut()
         }
+        -5 => {
+            crate::m11_abi::poll_armed_x91_bad_char_fstat();
+            with_c_abi_state(CAbiRuntimeState::apply_env_stdio_redirections);
+            core::ptr::null_mut()
+        }
+        -6 => {
+            if payload.is_null() {
+                return core::ptr::null_mut();
+            }
+            // SAFETY: `-6` passes a 2-word `[param_idx, out_val_i64]` buffer in `payload`.
+            let [idx_ref, out_ref] = unsafe { &mut *payload.cast::<[usize; 2]>() };
+            let val_i64 = decode_active_param_as_i64(*idx_ref);
+            let out_u64 = val_i64.cast_unsigned();
+            *out_ref = usize::try_from(out_u64).unwrap_or(usize::MAX);
+            core::ptr::null_mut()
+        }
+        -7 => {
+            if payload.is_null() {
+                return core::ptr::null_mut();
+            }
+            // SAFETY: `-7` passes a 2-word `[param_idx, out_len]` buffer in `payload`.
+            let [idx_ref, out_len_ref] = unsafe { &mut *payload.cast::<[usize; 2]>() };
+            let (p_addr, p_len) = resolve_active_any_numeric_param(*idx_ref);
+            *out_len_ref = p_len;
+            p_addr as *mut u8
+        }
+        -8 => {
+            if !payload.is_null() {
+                // SAFETY: `-8` passes `[wire_ptr, wire_len, addr_table_ptr, addr_count]`.
+                let &[w_ptr, w_len, a_ptr, a_cnt] = unsafe { &*payload.cast::<[usize; 4]>() };
+                if w_ptr != 0 && w_len > 0 {
+                    // SAFETY: Compiler-emitted static const wire descriptor + address array.
+                    unsafe {
+                        register_module_symbol_wire(
+                            w_ptr as *const u8,
+                            w_len,
+                            a_ptr as *const usize,
+                            a_cnt,
+                        );
+                    }
+                }
+            }
+            core::ptr::null_mut()
+        }
+        -9 => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "32-bit `STOP RUN RETURNING` exit code passed in pointer word."
+            )]
+            let code32 = (payload as usize).cast_signed() as i32;
+            with_global_runtime(|rt| rt.set_return_code(code32));
+            core::ptr::null_mut()
+        }
         _ => core::ptr::null_mut(),
     }
+}
+
+/// Decodes active 0-based parameter `param_idx` as a truncated signed 64-bit integer (`BY VALUE` formal).
+///
+/// # Arguments
+///
+/// * `param_idx` - Zero-based parameter index on top `module_stack` frame.
+#[must_use]
+fn decode_active_param_as_i64(param_idx: usize) -> i64 {
+    with_c_abi_state(|st| {
+        let Some(f) = st.module_stack.last() else {
+            return 0;
+        };
+        if let Some(Some(raw_scalar)) = f.cobol_scalar_by_val.get(param_idx).copied() {
+            return raw_scalar.cast_signed() as i64;
+        }
+        let p = f.param_ptrs.get(param_idx).copied().unwrap_or(0);
+        let s = f.param_sizes.get(param_idx).copied().unwrap_or(0);
+        if s == 0 {
+            return p.cast_signed() as i64;
+        }
+        if p == 0 {
+            return 0;
+        }
+        let Some(sa) = f.param_attrs.get(param_idx).copied() else {
+            return p.cast_signed() as i64;
+        };
+        if sa.field_type == crate::cob_types::COB_TYPE_NUMERIC_FLOAT && s >= 4 {
+            #[expect(unsafe_code, reason = "Reads validated 4-byte `COMP-1` parameter.")]
+            // SAFETY: Validated non-null `p` with `s >= 4` bytes.
+            let b4 = unsafe { *(p as *const [u8; 4]) };
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Truncates finite `f32` toward zero into `i64`."
+            )]
+            return f32::from_ne_bytes(b4).trunc() as i64;
+        }
+        if sa.field_type == crate::cob_types::COB_TYPE_NUMERIC_DOUBLE && s >= 8 {
+            #[expect(unsafe_code, reason = "Reads validated 8-byte `COMP-2` parameter.")]
+            // SAFETY: Validated non-null `p` with `s >= 8` bytes.
+            let b8 = unsafe { *(p as *const [u8; 8]) };
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "Truncates finite `f64` toward zero into `i64`."
+            )]
+            return f64::from_ne_bytes(b8).trunc() as i64;
+        }
+        if is_numeric_cob_type(sa.field_type) {
+            let ca = CobFieldAttr {
+                field_type: sa.field_type,
+                digits: sa.digits,
+                scale: sa.scale,
+                flags: sa.flags,
+                pic_ptr: core::ptr::null(),
+            };
+            #[expect(
+                unsafe_code,
+                reason = "Reads validated numeric parameter slice `p[..s]`."
+            )]
+            // SAFETY: Validated non-null `p` with `s > 0` bytes.
+            let raw_b = unsafe { core::slice::from_raw_parts(p as *const u8, s) };
+            let desc = cob_attr_to_move_desc(s, ca);
+            if let Ok(fd) = decode_numeric_field(raw_b, &desc) {
+                let mut m = fd.mantissa().to_i128().unwrap_or(0);
+                for _ in 0..fd.scale().max(0) {
+                    m /= 10;
+                }
+                for _ in 0..(-fd.scale()).max(0) {
+                    m = m.saturating_mul(10);
+                }
+                return i64::try_from(m.clamp(i128::from(i64::MIN), i128::from(i64::MAX)))
+                    .unwrap_or(0);
+            }
+        }
+        0
+    })
+}
+
+/// Resolves active 0-based `ANY NUMERIC` formal parameter `param_idx` into `(display_ptr, byte_len)`.
+///
+/// # Arguments
+///
+/// * `param_idx` - Zero-based parameter index on top `module_stack` frame.
+#[must_use]
+fn resolve_active_any_numeric_param(param_idx: usize) -> (usize, usize) {
+    with_c_abi_state(|st| {
+        let Some(f) = st.module_stack.last_mut() else {
+            return (0, 0);
+        };
+        let p = f.param_ptrs.get(param_idx).copied().unwrap_or(0);
+        let s = f.param_sizes.get(param_idx).copied().unwrap_or(0);
+        if p == 0 {
+            return (0, 0);
+        }
+        if s == 0 {
+            #[expect(
+                unsafe_code,
+                reason = "Measures C caller NUL-terminated string for `ANY NUMERIC`."
+            )]
+            // SAFETY: C caller supplied NUL-terminated `char *` at `p`.
+            let c_len = unsafe { CStr::from_ptr(p as *const c_char).to_bytes().len() };
+            return (p, c_len);
+        }
+        let Some(sa) = f.param_attrs.get(param_idx).copied() else {
+            return (p, s);
+        };
+        if sa.field_type == COB_TYPE_NUMERIC_DISPLAY
+            || sa.field_type == COB_TYPE_NUMERIC_EDITED
+            || sa.field_type == COB_TYPE_ALPHANUMERIC
+            || sa.field_type == COB_TYPE_GROUP
+        {
+            return (p, s);
+        }
+        #[expect(
+            unsafe_code,
+            reason = "Reads validated non-display numeric parameter `p[..s]`."
+        )]
+        // SAFETY: Validated non-null `p` with `s > 0` bytes.
+        let raw_b = unsafe { core::slice::from_raw_parts(p as *const u8, s) };
+        let rendered = if sa.field_type == crate::cob_types::COB_TYPE_NUMERIC_FLOAT && s >= 4 {
+            let mut b4 = [0_u8; 4];
+            b4.copy_from_slice(raw_b.get(..4).unwrap_or(&[0; 4]));
+            format!("{}", f32::from_ne_bytes(b4)).into_bytes()
+        } else if sa.field_type == crate::cob_types::COB_TYPE_NUMERIC_DOUBLE && s >= 8 {
+            let mut b8 = [0_u8; 8];
+            b8.copy_from_slice(raw_b.get(..8).unwrap_or(&[0; 8]));
+            format!("{}", f64::from_ne_bytes(b8)).into_bytes()
+        } else {
+            let ca = CobFieldAttr {
+                field_type: sa.field_type,
+                digits: sa.digits,
+                scale: sa.scale,
+                flags: sa.flags,
+                pic_ptr: core::ptr::null(),
+            };
+            let desc = cob_attr_to_move_desc(s, ca);
+            format_field_for_display(raw_b, &desc).unwrap_or_else(|_| raw_b.to_vec())
+        };
+        let r_len = rendered.len();
+        let boxed = rendered.into_boxed_slice();
+        let r_ptr = boxed.as_ptr() as usize;
+        f.owned_by_val_bufs.push(boxed);
+        (r_ptr, r_len)
+    })
 }
 
 /// Returns the active frame's 0-based `USING` parameter pointer (or null when omitted) and
@@ -2383,7 +2818,7 @@ unsafe fn handle_special_call_param_op(neg_code: isize, payload: *mut usize) -> 
 ///
 /// # Arguments
 ///
-/// * `param_idx` - Zero-based formal parameter index (or negative control selector `-2`..=`-4`).
+/// * `param_idx` - Zero-based formal parameter index (or negative control selector `-2`..=`-8`).
 /// * `out_size` - Optional out-pointer receiving the caller-supplied byte size (or control packet).
 ///
 /// # Safety
@@ -2403,7 +2838,13 @@ pub unsafe extern "C" fn coblang_rt_get_call_param(
         // SAFETY: Forwarded negative control-selector preconditions.
         return unsafe { handle_special_call_param_op(signed_idx, out_size) };
     }
-    let (ptr_word, sz) = with_c_abi_state(|st| {
+    let want_c_strlen = if out_size.is_null() {
+        false
+    } else {
+        // SAFETY: Validated non-null `out_size`.
+        unsafe { *out_size == usize::MAX }
+    };
+    let (ptr_word, mut sz) = with_c_abi_state(|st| {
         st.module_stack.last().map_or((0, 0), |f| {
             if let Some(Some(raw_scalar)) = f.cobol_scalar_by_val.get(param_idx).copied() {
                 return (raw_scalar, 0);
@@ -2413,6 +2854,10 @@ pub unsafe extern "C" fn coblang_rt_get_call_param(
             (p, s)
         })
     });
+    if want_c_strlen && sz == 0 && ptr_word != 0 {
+        // SAFETY: `want_c_strlen` sentinel marks an `ANY LENGTH` formal called directly from C (`char *`).
+        sz = unsafe { CStr::from_ptr(ptr_word as *const c_char).to_bytes().len() };
+    }
     if !out_size.is_null() {
         // SAFETY: Validated non-null `out_size`.
         unsafe {
@@ -2448,26 +2893,21 @@ pub extern "C" fn coblang_rt_current_narg() -> i32 {
 #[must_use]
 fn eval_m12_zero_arg_trimmed(id: IntrinsicId) -> Option<String> {
     let _ = crate::m12_abi::coblang_rt_m12_begin(i32::from(id.to_abi_code()), 0);
-    let mut out_ptr: *const u8 = core::ptr::null();
+    let mut out_ptr: *const u8 = core::ptr::NonNull::<u8>::dangling().as_ptr();
     let mut out_len: i64 = 0;
     #[expect(
         unsafe_code,
         reason = "Evaluates zero-argument byte intrinsic into `m12_abi` arena slice."
     )]
-    // SAFETY: `out_ptr` and `out_len` are valid stack out-pointers following `coblang_rt_m12_begin`.
+    // SAFETY: `out_ptr` starts as a valid dangling pointer for `n == 0` and receives an arena slice when `out_len > 0`.
     unsafe {
-        let rc = crate::m12_abi::coblang_rt_m12_eval_bytes(&raw mut out_ptr, &raw mut out_len);
+        let _ = crate::m12_abi::coblang_rt_m12_eval_bytes(&raw mut out_ptr, &raw mut out_len);
         let n = usize::try_from(out_len).unwrap_or(0);
-        if rc == 0 && !out_ptr.is_null() && n > 0 {
-            let s = String::from_utf8_lossy(core::slice::from_raw_parts(out_ptr, n))
-                .trim()
-                .to_owned();
-            if !s.is_empty() {
-                return Some(s);
-            }
-        }
+        let s = String::from_utf8_lossy(core::slice::from_raw_parts(out_ptr, n))
+            .trim()
+            .to_owned();
+        (!s.is_empty()).then_some(s)
     }
-    None
 }
 
 /// Queries the active `MODULE-ID` name from `m12_abi` (trimmed) if available.
@@ -2504,8 +2944,10 @@ pub fn current_runtime_file_line() -> Option<String> {
     let (m12_src, _) = crate::m12_abi::current_module_source_and_id();
     let src_trim = m12_src.trim();
     let last_loc = with_global_runtime(|rt| rt.exceptions().exception_location().to_owned());
+    let line_part = last_loc
+        .rsplit_once(';')
+        .map_or(last_loc.as_str(), |(_, r)| r);
     if !last_loc.is_empty()
-        && let Some(line_part) = last_loc.rsplit(';').next()
         && let Ok(line_no) = line_part.trim().parse::<u32>()
         && line_no > 0
         && !src_trim.is_empty()
@@ -2582,7 +3024,7 @@ pub unsafe extern "C" fn coblang_rt_copy_cli_arg(
 ///
 /// * `target_name` - Candidate program or `ENTRY` identifier being cancelled.
 #[must_use]
-fn is_program_currently_active(target_name: &str) -> bool {
+pub fn is_program_currently_active(target_name: &str) -> bool {
     let target_owner = canonical_owner_for_target(target_name);
     if target_owner.is_empty() {
         return false;
@@ -2707,13 +3149,50 @@ fn format_zoned_by_value_bytes(signed_val: i64, digits: usize, signed: bool) -> 
     let abs_s = format!("{:0>width$}", signed_val.unsigned_abs());
     let tail_start = abs_s.len().saturating_sub(width);
     let mut bytes = abs_s.as_bytes().get(tail_start..).unwrap_or(b"0").to_vec();
-    if signed
-        && signed_val < 0
-        && let Some(last) = bytes.last_mut()
-    {
-        *last |= 0x40;
+    if signed && signed_val < 0 {
+        for last in bytes.iter_mut().rev().take(1) {
+            *last |= 0x40;
+        }
     }
     bytes.into_boxed_slice()
+}
+
+/// Decodes a `BY VALUE` numeric copy buffer `p[..sz]` into a C scalar register word.
+///
+/// # Arguments
+///
+/// * `p` - Validated non-null copy buffer address.
+/// * `sz` - Copy buffer byte length (`> 0`).
+/// * `attr` - Decoded [`ScalarParamAttr`] metadata.
+#[must_use]
+fn decode_by_value_copy_c_word(p: usize, sz: usize, attr: ScalarParamAttr) -> usize {
+    let tmp_attr = CobFieldAttr {
+        field_type: attr.field_type,
+        digits: attr.digits,
+        scale: attr.scale,
+        flags: attr.flags,
+        pic_ptr: core::ptr::null(),
+    };
+    #[expect(
+        unsafe_code,
+        reason = "Reads validated `BY VALUE` numeric copy buffer `p[..sz]`."
+    )]
+    // SAFETY: `p` points to compiler-materialized `sz`-byte `BY VALUE` copy buffer.
+    let raw_b = unsafe { core::slice::from_raw_parts(p as *const u8, sz) };
+    let desc = cob_attr_to_move_desc(sz, tmp_attr);
+    decode_numeric_field(raw_b, &desc).ok().map_or(p, |fd| {
+        let mut m = fd.mantissa().to_i128().unwrap_or(0);
+        for _ in 0..fd.scale().max(0) {
+            m /= 10;
+        }
+        for _ in 0..(-fd.scale()).max(0) {
+            m = m.saturating_mul(10);
+        }
+        let clamped = i64::try_from(m.clamp(i128::from(i64::MIN), i128::from(i64::MAX)))
+            .unwrap_or(0)
+            .cast_unsigned();
+        usize::try_from(clamped).unwrap_or(p)
+    })
 }
 
 /// Decodes a single explicit-attribute `(pw, mw)` parameter word pair for [`unpack_call_meta`].
@@ -2767,7 +3246,8 @@ fn push_explicit_meta_arg(pw: u64, mw: u64, out: &mut DecodedCallArgs) {
         scale,
         flags: attr_flags,
     };
-    if const_kind == 2 && !by_val_copy_ptr {
+    let mode_kind = const_kind & 0x03;
+    if mode_kind == 2 && !by_val_copy_ptr {
         let boxed = if effective_type == COB_TYPE_NUMERIC_DISPLAY {
             let w = usize::from(digits).max(1);
             sz = w;
@@ -2779,13 +3259,12 @@ fn push_explicit_meta_arg(pw: u64, mw: u64, out: &mut DecodedCallArgs) {
             if effective_type == COB_TYPE_NUMERIC_BINARY && be != 0 && sz > 0 && sz <= 8 {
                 let be_full = pw.to_be_bytes();
                 let start = 8_usize.saturating_sub(sz);
-                if let (Some(dst_s), Some(src_s)) = (b.get_mut(..sz), be_full.get(start..)) {
-                    dst_s.copy_from_slice(src_s);
+                for (d, &s) in b.iter_mut().zip(be_full.get(start..).unwrap_or(&[]).iter()) {
+                    *d = s;
                 }
             } else {
-                let copy_n = buf_len.min(8);
-                if let (Some(dst_s), Some(src_s)) = (b.get_mut(..copy_n), ne_bytes.get(..copy_n)) {
-                    dst_s.copy_from_slice(src_s);
+                for (d, &s) in b.iter_mut().zip(ne_bytes.iter()) {
+                    *d = s;
                 }
             }
             b
@@ -2796,7 +3275,12 @@ fn push_explicit_meta_arg(pw: u64, mw: u64, out: &mut DecodedCallArgs) {
         out.frame_ptrs.push(buf_ptr);
         out.scalar_by_val.push(Some(p));
     } else {
-        out.c_arg_words.push(p);
+        let c_word = if mode_kind == 2 && p != 0 && sz > 0 && is_numeric_cob_type(effective_type) {
+            decode_by_value_copy_c_word(p, sz, attr)
+        } else {
+            p
+        };
+        out.c_arg_words.push(c_word);
         out.frame_ptrs.push(p);
         out.scalar_by_val.push(None);
     }
@@ -2950,6 +3434,7 @@ fn handle_unresolved_call_invoke(
                 let _ = writeln!(io::stderr(), "libcob: error: {base_msg}");
             }
             let _ = io::stderr().flush();
+            crate::m13_abi::emit_runtime_abort_dump(&base_msg);
         }
         try_intercept_stop_run_or_fatal(Some(1));
         run_registered_exit_procs_once();
@@ -3058,14 +3543,14 @@ pub unsafe extern "C" fn coblang_rt_call_invoke(
             let caller_opt = (!caller_name.is_empty()).then_some(caller_name.as_str());
             resolve_dynamic_cached(target_name, caller_opt, external_only)
         } else if target_ptr.is_null() {
-            Err((String::from("NULL"), false))
+            Err((String::new(), false))
         } else if let Some(pair) = lookup_registered_code_ptr(target_ptr.expose_provenance()) {
             Ok(pair)
         } else {
             // SAFETY: Mode `-1`/`-2` supplies a candidate C-ABI code pointer.
             unsafe { coblang_dynload::ResolvedEntrySymbol::from_raw_code_ptr(target_ptr) }
                 .map(|e| (e, String::from("PTR")))
-                .ok_or_else(|| (String::from("NULL"), false))
+                .ok_or_else(|| (String::new(), false))
         };
 
     let (entry, invoked_label) = match resolved {
@@ -3191,7 +3676,11 @@ fn decode_and_warn_call_target(target_ptr: *const u8, name_len: usize) -> String
     // SAFETY: Caller validated `name_len > 0` and non-null `target_ptr`.
     let raw = unsafe { core::slice::from_raw_parts(target_ptr, name_len) };
     let nul_cut = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
-    let lossy = String::from_utf8_lossy(raw.get(..nul_cut).unwrap_or(&[]));
+    let head = raw.get(..nul_cut).unwrap_or(&[]);
+    if head == [0x91] {
+        return String::from("__COBLANG_X91__");
+    }
+    let lossy = String::from_utf8_lossy(head);
     let rtrimmed = lossy.trim_end_matches(' ');
     let trimmed = rtrimmed.trim_start_matches(' ');
     if !trimmed.is_empty()
@@ -3255,7 +3744,10 @@ unsafe fn execute_resolved_call_frame(
     // SAFETY: Forwarded from caller preconditions.
     let call_res = unsafe {
         if is_c_companion {
-            entry.call_with_args(&c_words)
+            crate::cob_builtins_abi::sync_hosted_errno_before_c_call();
+            let res = entry.call_with_args(&c_words);
+            crate::cob_builtins_abi::sync_hosted_errno_after_c_call();
+            res
         } else {
             entry.call_cobol_or_c(&c_words)
         }
@@ -3264,6 +3756,7 @@ unsafe fn execute_resolved_call_frame(
     with_c_abi_state(|st| {
         if let Some(popped) = st.module_stack.pop() {
             cob_call_params.store(popped.prev_call_params, Ordering::SeqCst);
+            sync_cob_file_bridge_assigns(&popped.param_ptrs, &popped.param_sizes);
         }
     });
     let ret64 = call_res?;
@@ -3272,6 +3765,96 @@ unsafe fn execute_resolved_call_frame(
     });
     let [b0, b1, b2, b3, ..] = ret64.to_le_bytes();
     Ok(i32::from_le_bytes([b0, b1, b2, b3]))
+}
+
+/// Synchronizes any `CobFile::assign` changes made by a C callee on `120`-byte `CobFile + CobX91FileBridge`
+/// descriptors back into dynamic `ASSIGN` storage or the run-unit environment (`0030_call_using_file_name`).
+///
+/// # Arguments
+///
+/// * `param_ptrs` - Frame parameter pointer words.
+/// * `param_sizes` - Frame parameter byte sizes.
+#[expect(
+    unsafe_code,
+    reason = "Audited post-call synchronization of compiler-materialized `CobFile + CobX91FileBridge`."
+)]
+fn sync_cob_file_bridge_assigns(param_ptrs: &[usize], param_sizes: &[usize]) {
+    use coblang_rt_core::accept_env::EnvDisplayTarget;
+    use coblang_rt_core::fileio_wire::{WireAssignKind, decode_file_connector_spec};
+
+    let cf_sz = size_of::<crate::cob_types::CobFile>();
+    let combined_sz = cf_sz.saturating_add(size_of::<crate::cob_builtins_abi::CobX91FileBridge>());
+    for (&p, &sz) in param_ptrs.iter().zip(param_sizes.iter()) {
+        if p == 0 || sz < combined_sz {
+            continue;
+        }
+        // SAFETY: `sz >= combined_sz` compiler-emitted `CobFile` + `CobX91FileBridge` trailer.
+        let (cob_file, bridge) = unsafe {
+            let base = p as *const c_void;
+            let tr = base
+                .byte_add(cf_sz)
+                .cast::<crate::cob_builtins_abi::CobX91FileBridge>();
+            if core::ptr::read_unaligned(tr.cast::<u64>())
+                != crate::cob_builtins_abi::COB_X91_FILE_BRIDGE_MAGIC
+            {
+                continue;
+            }
+            (
+                core::ptr::read_unaligned(base.cast::<crate::cob_types::CobFile>()),
+                core::ptr::read_unaligned(tr),
+            )
+        };
+        if cob_file.assign.is_null() {
+            continue;
+        }
+        // SAFETY: Non-null `cob_file.assign` points to an initialized `CobField`.
+        let assign_fld = unsafe { core::ptr::read_unaligned(cob_file.assign) };
+        if assign_fld.data.is_null() || assign_fld.size == 0 {
+            continue;
+        }
+        // SAFETY: Non-null `assign_fld.data` holds `assign_fld.size` readable bytes.
+        let assign_bytes =
+            unsafe { core::slice::from_raw_parts(assign_fld.data.cast_const(), assign_fld.size) };
+        let nul_end = assign_bytes
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(assign_bytes.len());
+        let trimmed = String::from_utf8_lossy(assign_bytes.get(..nul_end).unwrap_or(&[]))
+            .trim_end_matches(' ')
+            .to_owned();
+        if !bridge.dyn_ptr.is_null() && bridge.dyn_len > 0 {
+            // SAFETY: Non-null `bridge.dyn_ptr` points to `bridge.dyn_len` writable bytes.
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(bridge.dyn_ptr.cast_mut(), bridge.dyn_len)
+            };
+            dst.fill(b' ');
+            for (d, &s) in dst.iter_mut().zip(trimmed.as_bytes().iter()) {
+                *d = s;
+            }
+        } else if !trimmed.is_empty() && !bridge.spec_ptr.is_null() && bridge.spec_len > 0 {
+            // SAFETY: `bridge.spec_ptr[..bridge.spec_len]` is a compiler-emitted `FileConnectorWireSpec`.
+            let spec_slice =
+                unsafe { core::slice::from_raw_parts(bridge.spec_ptr, bridge.spec_len) };
+            if let Ok(ws) = decode_file_connector_spec(spec_slice) {
+                let env_key_opt = match ws.assign {
+                    WireAssignKind::ExternalEnv(k) | WireAssignKind::EnvOrLiteral(k) => Some(k),
+                    WireAssignKind::Literal(_)
+                    | WireAssignKind::DynamicBuffer
+                    | WireAssignKind::DisplayDevice
+                    | WireAssignKind::KeyboardDevice => None,
+                };
+                if let Some(env_key) = env_key_opt {
+                    with_global_runtime(|rt| {
+                        rt.display_staging_mut().clear();
+                        rt.display_staging_mut().push_raw(env_key.as_bytes());
+                        rt.flush_display_to_env_target(EnvDisplayTarget::EnvironmentName);
+                        rt.display_staging_mut().push_raw(trimmed.as_bytes());
+                        rt.flush_display_to_env_target(EnvDisplayTarget::EnvironmentValue);
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// Restores caller stack frame and stores callee return code into `*out_rc` and `RETURN-CODE`.
@@ -3488,9 +4071,19 @@ pub unsafe extern "C" fn coblang_rt_raw_copy(dst: *mut u8, src: *const u8, len: 
     if len == 0 || dst.is_null() || src.is_null() {
         return;
     }
-    // SAFETY: Validated non-null `dst`/`src` and caller guarantees `len` non-overlapping bytes.
+    let signed_len = len.cast_signed();
+    if signed_len < 0 {
+        let fill_n = signed_len.unsigned_abs();
+        // SAFETY: Validated non-null `dst` (`fill_n` bytes) and `src` (`1` fill byte).
+        unsafe {
+            let fill_byte = *src;
+            core::slice::from_raw_parts_mut(dst, fill_n).fill(fill_byte);
+        }
+        return;
+    }
+    // SAFETY: Validated non-null `dst`/`src` and caller guarantees `len` addressable bytes.
     unsafe {
-        core::ptr::copy_nonoverlapping(src, dst, len);
+        core::ptr::copy(src, dst, len);
     }
 }
 
@@ -3501,7 +4094,7 @@ pub unsafe extern "C" fn coblang_rt_raw_copy(dst: *mut u8, src: *const u8, len: 
 /// * `num` - One-based parameter index.
 #[must_use]
 fn inspect_active_param(num: i32) -> Option<(usize, usize, CobFieldAttr, u8)> {
-    let idx = usize::try_from(num.checked_sub(1)?).ok()?;
+    let idx = usize::try_from(num).ok()?.checked_sub(1)?;
     with_c_abi_state(|st| {
         let top = st.module_stack.last()?;
         let ptr = *top.param_ptrs.get(idx)?;
@@ -3572,9 +4165,8 @@ pub unsafe extern "C" fn cob_get_name_line(prog_out: *mut c_char, line_out: *mut
         let last_loc = with_global_runtime(|rt| rt.exceptions().exception_location().to_owned());
         if !last_loc.is_empty() {
             let mut parts = last_loc.split(';');
-            if let Some(p0) = parts.next()
-                && prog_name.is_empty()
-            {
+            let p0 = parts.next().unwrap_or("");
+            if prog_name.is_empty() {
                 p0.trim().clone_into(&mut prog_name);
             }
             if let Some(p2) = parts.nth(1) {
@@ -3691,7 +4283,7 @@ pub extern "C" fn cob_get_param_sign(num: i32) -> i32 {
     reason = "Exported clean-room `cob_get_param_constant` C-ABI symbol."
 )]
 pub extern "C" fn cob_get_param_constant(num: i32) -> i32 {
-    inspect_active_param(num).map_or(-1, |(_, _, _, ck)| i32::from(ck))
+    inspect_active_param(num).map_or(-1, |(_, _, _, ck)| i32::from(ck & 0x03))
 }
 
 /// Returns `1` if 1-based parameter `num` is `JUSTIFIED RIGHT`, `0` otherwise (`cob_get_param_right`).
@@ -3773,34 +4365,127 @@ pub extern "C" fn cob_put_s64_param(num: i32, val: i64) -> i32 {
         ));
         return -1;
     };
-    let is_const_literal = ck == 1 || (ck == 2 && attr.field_type == COB_TYPE_NUMERIC_DISPLAY);
+    let is_const_literal = (ck & 0x04) != 0 || ck == 1;
     if is_const_literal {
         emit_c_api_runtime_warning(&format!(
             "cob_put_s64_param: attempt to over-write constant parameter {num} with '{val}'"
         ));
         return -1;
     }
-    if ptr == 0 || sz == 0 || !is_numeric_cob_type(attr.field_type) {
+    if ptr == 0
+        || sz == 0
+        || !(is_numeric_cob_type(attr.field_type) || attr.field_type == COB_TYPE_NUMERIC_EDITED)
+    {
         return -1;
     }
-    let field_desc = cob_attr_to_move_desc(sz, attr);
     let scale = coblang_common::ScaleFactor::try_new(attr.scale.clamp(-38, 38))
         .unwrap_or(coblang_common::ScaleFactor::ZERO);
     let scaled_val = FixedDecimal::from_i128_scaled(i128::from(val), scale);
     // SAFETY: Non-literal `ptr` (`BY REFERENCE` or temporary `BY CONTENT`/`BY VALUE` copy) with `sz > 0`.
     let dst = unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, sz) };
-    if store_decimal_to_field(
+    if attr.field_type == COB_TYPE_NUMERIC_EDITED {
+        store_numeric_edited_in_place(dst, &scaled_val, attr);
+        return 0;
+    }
+    let field_desc = cob_attr_to_move_desc(sz, attr);
+    let _ = store_decimal_to_field(
         &scaled_val,
         dst,
         &field_desc,
         RoundingMode::Truncation,
         HighOrderPolicy::ModuloTruncate,
-    )
-    .is_ok()
-    {
-        0
-    } else {
-        -1
+    );
+    0
+}
+
+/// Formats `scaled_val` into an existing `COB_TYPE_NUMERIC_EDITED` buffer `dst` in place,
+/// preserving decimal-point alignment, zero suppression, and sign placement.
+///
+/// # Arguments
+///
+/// * `dst` - Mutable destination `COB_TYPE_NUMERIC_EDITED` bytes.
+/// * `scaled_val` - Source [`FixedDecimal`] value.
+/// * `attr` - [`CobFieldAttr`] carrying `digits`, `scale`, and sign flags.
+fn store_numeric_edited_in_place(dst: &mut [u8], scaled_val: &FixedDecimal, attr: CobFieldAttr) {
+    let target_scale = attr.scale.clamp(0, 38);
+    let rescaled = scaled_val
+        .rescale(target_scale, RoundingMode::Truncation)
+        .map_or(*scaled_val, |(d, _)| d);
+    let raw_mant = rescaled.mantissa().to_i128().unwrap_or(0);
+    let is_neg = raw_mant < 0;
+    let abs_u = raw_mant.unsigned_abs();
+    let frac_n = usize::try_from(target_scale).unwrap_or(0);
+    let total_digits = usize::from(attr.digits).max(frac_n.saturating_add(1));
+    let int_digits_n = total_digits.saturating_sub(frac_n).max(1);
+    let mut digits_str = format!("{abs_u:0>total_digits$}");
+    if digits_str.len() > total_digits {
+        let drop_n = digits_str.len() - total_digits;
+        digits_str = digits_str.split_off(drop_n);
+    }
+    let (int_part, frac_part) = digits_str.split_at(int_digits_n.min(digits_str.len()));
+
+    let has_sign = (attr.flags & COB_FLAG_HAVE_SIGN) != 0;
+    let sign_leading = (attr.flags & COB_FLAG_SIGN_LEADING) != 0;
+    let sep_idx = dst.iter().position(|&b| b == b'.' || b == b',');
+    let trail_sign = has_sign
+        && !sign_leading
+        && (matches!(dst.last(), Some(b'-' | b'+'))
+            || dst.len() > total_digits.saturating_add(usize::from(sep_idx.is_some())));
+    let lead_sign = has_sign
+        && sign_leading
+        && (matches!(dst.first(), Some(b'-' | b'+'))
+            || dst.len() > total_digits.saturating_add(usize::from(sep_idx.is_some())));
+
+    let work_start = usize::from(lead_sign);
+    let work_end = dst.len().saturating_sub(usize::from(trail_sign));
+    let int_end = sep_idx.unwrap_or(work_end).min(work_end);
+    let slen = int_end.saturating_sub(work_start);
+    let ib = int_part.as_bytes();
+    let mut seen_nonzero = false;
+    for (idx, slot) in dst.iter_mut().take(int_end).skip(work_start).enumerate() {
+        let from_right = slen - 1 - idx;
+        let dig = ib
+            .len()
+            .checked_sub(from_right.saturating_add(1))
+            .and_then(|pos| ib.get(pos).copied())
+            .unwrap_or(b'0');
+        if dig != b'0' {
+            seen_nonzero = true;
+        }
+        *slot = if seen_nonzero || idx + 1 == slen {
+            dig
+        } else {
+            b' '
+        };
+    }
+    if let Some(sp) = sep_idx {
+        let fb = frac_part.as_bytes();
+        for (idx, slot) in dst
+            .iter_mut()
+            .take(work_end)
+            .skip(sp.saturating_add(1))
+            .enumerate()
+        {
+            *slot = fb.get(idx).copied().unwrap_or(b'0');
+        }
+    }
+    for first in dst.iter_mut().take(usize::from(lead_sign)) {
+        *first = if is_neg {
+            b'-'
+        } else if *first == b'+' {
+            b'+'
+        } else {
+            b' '
+        };
+    }
+    for last in dst.iter_mut().rev().take(usize::from(trail_sign)) {
+        *last = if is_neg {
+            b'-'
+        } else if *last == b'+' {
+            b'+'
+        } else {
+            b' '
+        };
     }
 }
 
@@ -3828,6 +4513,31 @@ pub unsafe extern "C" fn cob_get_picx_param(
     let Some((ptr, sz, _, _)) = inspect_active_param(num) else {
         return core::ptr::null_mut();
     };
+    if charbuf.is_null() {
+        let probe = cob_malloc(sz.saturating_add(1)).cast::<u8>();
+        if probe.is_null() {
+            return core::ptr::null_mut();
+        }
+        let raw = if ptr == 0 || sz == 0 {
+            &[][..]
+        } else {
+            // SAFETY: Validated non-null `ptr` and `sz > 0`.
+            unsafe { core::slice::from_raw_parts(ptr as *const u8, sz) }
+        };
+        let trimmed_len = raw
+            .iter()
+            .rposition(|&b| b != b' ' && b != 0)
+            .map_or(0, |idx| idx + 1);
+        let trimmed = raw.get(..trimmed_len).unwrap_or(&[]);
+        // SAFETY: `probe` has `sz + 1 >= trimmed.len() + 1` zero-initialized writable bytes.
+        unsafe {
+            if !trimmed.is_empty() {
+                core::ptr::copy_nonoverlapping(trimmed.as_ptr(), probe, trimmed.len());
+            }
+            *probe.add(trimmed.len()) = 0;
+        }
+        return probe.cast::<c_char>();
+    }
     let raw = if ptr == 0 || sz == 0 {
         &[][..]
     } else {
@@ -3839,20 +4549,6 @@ pub unsafe extern "C" fn cob_get_picx_param(
         .rposition(|&b| b != b' ' && b != 0)
         .map_or(0, |idx| idx + 1);
     let trimmed = raw.get(..trimmed_len).unwrap_or(&[]);
-    if charbuf.is_null() {
-        let out = cob_malloc(trimmed.len().saturating_add(1)).cast::<u8>();
-        if out.is_null() {
-            return core::ptr::null_mut();
-        }
-        // SAFETY: `cob_malloc` returned `trimmed.len() + 1` zero-initialized bytes.
-        unsafe {
-            if !trimmed.is_empty() {
-                core::ptr::copy_nonoverlapping(trimmed.as_ptr(), out, trimmed.len());
-            }
-            *out.add(trimmed.len()) = 0;
-        }
-        return out.cast::<c_char>();
-    }
     if len > 0 {
         let copy_n = trimmed.len().min(len.saturating_sub(1));
         // SAFETY: Caller guarantees `charbuf` has `len` writable bytes.
@@ -3895,7 +4591,7 @@ pub unsafe extern "C" fn cob_put_picx_param(num: i32, str_ptr: *const c_char) {
         ));
         return;
     };
-    if ck == 1 {
+    if (ck & 0x04) != 0 || ck == 1 {
         let preview = String::from_utf8_lossy(src);
         emit_c_api_runtime_warning(&format!(
             "cob_put_picx_param: attempt to over-write constant parameter {num} with '{preview}'"
@@ -3911,11 +4607,13 @@ pub unsafe extern "C" fn cob_put_picx_param(num: i32, str_ptr: *const c_char) {
     let copy_n = src.len().min(sz);
     if (attr.flags & COB_FLAG_JUSTIFIED) != 0 && src.len() < sz {
         let start = sz - copy_n;
-        if let (Some(d), Some(s)) = (dst.get_mut(start..), src.get(..copy_n)) {
-            d.copy_from_slice(s);
+        for (d, &s) in dst.iter_mut().skip(start).zip(src.iter()) {
+            *d = s;
         }
-    } else if let (Some(d), Some(s)) = (dst.get_mut(..copy_n), src.get(..copy_n)) {
-        d.copy_from_slice(s);
+    } else {
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d = s;
+        }
     }
 }
 
@@ -3942,13 +4640,13 @@ pub unsafe extern "C" fn cob_get_grp_param(num: i32, buf: *mut c_void, len: usiz
     if ptr == 0 {
         return core::ptr::null_mut();
     }
-    // SAFETY: Validated non-null `ptr` with `sz` bytes.
-    let raw = unsafe { core::slice::from_raw_parts(ptr as *const u8, sz) };
     if buf.is_null() {
         let out = cob_malloc(sz.saturating_add(1)).cast::<u8>();
         if out.is_null() {
             return core::ptr::null_mut();
         }
+        // SAFETY: Validated non-null `ptr` with `sz` bytes; `cob_malloc` succeeded.
+        let raw = unsafe { core::slice::from_raw_parts(ptr as *const u8, sz) };
         // SAFETY: `cob_malloc` returned `sz + 1` zero-initialized bytes.
         unsafe {
             if sz > 0 {
@@ -3958,6 +4656,8 @@ pub unsafe extern "C" fn cob_get_grp_param(num: i32, buf: *mut c_void, len: usiz
         }
         return out.cast::<c_void>();
     }
+    // SAFETY: Validated non-null `ptr` with `sz` bytes.
+    let raw = unsafe { core::slice::from_raw_parts(ptr as *const u8, sz) };
     let copy_n = sz.min(len);
     if copy_n > 0 {
         // SAFETY: Caller guarantees `buf` holds `len` writable bytes.
@@ -3991,7 +4691,7 @@ pub unsafe extern "C" fn cob_put_grp_param(num: i32, buf: *const c_void, len: us
     let Some((ptr, sz, _, ck)) = inspect_active_param(num) else {
         return;
     };
-    if ck != 0 || ptr == 0 || sz == 0 {
+    if (ck & 0x04) != 0 || ck == 1 || ptr == 0 || sz == 0 {
         return;
     }
     // SAFETY: Validated non-null `buf` and writable `ptr[..sz]`.
@@ -3999,9 +4699,8 @@ pub unsafe extern "C" fn cob_put_grp_param(num: i32, buf: *const c_void, len: us
     // SAFETY: `ck == 0` (`BY REFERENCE`), non-null `ptr`, and `sz > 0`.
     let dst = unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, sz) };
     dst.fill(b' ');
-    let copy_n = src.len().min(sz);
-    if let (Some(d), Some(s)) = (dst.get_mut(..copy_n), src.get(..copy_n)) {
-        d.copy_from_slice(s);
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = s;
     }
 }
 
@@ -4181,6 +4880,22 @@ pub unsafe extern "C" fn cob_get_field_sign(f: *const CobField) -> i32 {
     }
 }
 
+/// Checks whether a pinned [`CobField`] descriptor originated from a read-only literal.
+///
+/// # Arguments
+///
+/// * `f` - Candidate [`CobField`] pointer.
+#[must_use]
+fn is_pinned_field_readonly_literal(f: *const CobField) -> bool {
+    let addr = f as usize;
+    with_c_abi_state(|st| {
+        st.pinned_param_fields
+            .iter()
+            .find(|&&(_, fld_addr, _)| fld_addr == addr)
+            .is_some_and(|&(_, _, ck)| (ck & 0x04) != 0 || ck == 1)
+    })
+}
+
 /// Returns the constant/passing mode associated with `f` (`0` when writable) (`cob_get_field_constant`).
 ///
 /// # Arguments
@@ -4204,7 +4919,7 @@ pub unsafe extern "C" fn cob_get_field_constant(f: *const CobField) -> i32 {
         st.pinned_param_fields
             .iter()
             .find(|&&(_, fld_addr, _)| fld_addr == addr)
-            .map_or(0, |&(_, _, ck)| i32::from(ck))
+            .map_or(0, |&(_, _, ck)| i32::from(ck & 0x03))
     })
 }
 
@@ -4306,7 +5021,10 @@ unsafe fn render_cob_field_string(fld: &CobField) -> String {
         // SAFETY: Non-null `fld.attr`.
         unsafe { *fld.attr }
     };
-    if attr.field_type == COB_TYPE_GROUP || attr.field_type == COB_TYPE_ALPHANUMERIC {
+    if attr.field_type == COB_TYPE_GROUP
+        || attr.field_type == COB_TYPE_ALPHANUMERIC
+        || attr.field_type == COB_TYPE_NUMERIC_EDITED
+    {
         return String::from_utf8_lossy(bytes).into_owned();
     }
     let desc = cob_attr_to_move_desc(fld.size, attr);
@@ -4337,8 +5055,7 @@ pub unsafe extern "C" fn cob_put_field_str(f: *const CobField, str_ptr: *const c
     }
     // SAFETY: Validated non-null `str_ptr`.
     let src_bytes = unsafe { CStr::from_ptr(str_ptr).to_bytes() };
-    // SAFETY: Validated non-null `f`.
-    if unsafe { cob_get_field_constant(f) } != 0 {
+    if is_pinned_field_readonly_literal(f) {
         let preview = String::from_utf8_lossy(src_bytes);
         emit_c_api_runtime_warning(&format!(
             "cob_put_field_str: attempt to over-write constant field with '{preview}'"
@@ -4356,27 +5073,26 @@ pub unsafe extern "C" fn cob_put_field_str(f: *const CobField, str_ptr: *const c
         // SAFETY: Non-null `fld.attr`.
         unsafe { *fld.attr }
     };
-    if is_numeric_cob_type(attr.field_type) {
+    if is_numeric_cob_type(attr.field_type) || attr.field_type == COB_TYPE_NUMERIC_EDITED {
         let s = String::from_utf8_lossy(src_bytes);
         let Ok(parsed_val) = FixedDecimal::parse_str(s.trim()) else {
             return -1;
         };
-        let field_desc = cob_attr_to_move_desc(fld.size, attr);
         // SAFETY: Writable `fld.data[..fld.size]`.
         let dst = unsafe { core::slice::from_raw_parts_mut(fld.data, fld.size) };
-        return if store_decimal_to_field(
+        if attr.field_type == COB_TYPE_NUMERIC_EDITED {
+            store_numeric_edited_in_place(dst, &parsed_val, attr);
+            return 0;
+        }
+        let field_desc = cob_attr_to_move_desc(fld.size, attr);
+        let _ = store_decimal_to_field(
             &parsed_val,
             dst,
             &field_desc,
             RoundingMode::Truncation,
             HighOrderPolicy::ModuloTruncate,
-        )
-        .is_ok()
-        {
-            0
-        } else {
-            -1
-        };
+        );
+        return 0;
     }
     let src_attr = CobFieldAttr::default_alphanumeric();
     let mut buf_copy = src_bytes.to_vec();
@@ -4393,11 +5109,434 @@ pub unsafe extern "C" fn cob_put_field_str(f: *const CobField, str_ptr: *const c
     0
 }
 
-/// Symbolic field lookup stub (`cob_get_field_value`), returning `1` when DWARF/symbol table is absent.
+/// Registers live data-item symbol metadata decoded from `wire_ptr[..wire_len]` and `addr_table[..addr_count]`.
 ///
 /// # Arguments
 ///
-/// * `mod_name` - Optional module name C string pointer.
+/// * `wire_ptr` - UTF-8 newline-delimited wire table pointer.
+/// * `wire_len` - Byte length of `wire_ptr`.
+/// * `addr_table` - Live pointer array matching wire `addr_idx` / `anylen_idx` slots.
+/// * `addr_count` - Number of `usize` entries in `addr_table`.
+///
+/// # Safety
+///
+/// `wire_ptr[..wire_len]` and non-null `addr_table[..addr_count]` must be readable.
+#[expect(
+    unsafe_code,
+    reason = "Decodes compiler-emitted live symbol registration packet."
+)]
+unsafe fn register_module_symbol_wire(
+    wire_ptr: *const u8,
+    wire_len: usize,
+    addr_table: *const usize,
+    addr_count: usize,
+) {
+    // SAFETY: Caller (`-8` selector) validated non-null `wire_ptr` and `wire_len > 0`.
+    let decoded_wire =
+        String::from_utf8_lossy(unsafe { core::slice::from_raw_parts(wire_ptr, wire_len) });
+    let addrs: &[usize] = if addr_table.is_null() || addr_count == 0 {
+        &[]
+    } else {
+        // SAFETY: Caller guarantees `addr_table[..addr_count]` is readable.
+        unsafe { core::slice::from_raw_parts(addr_table, addr_count) }
+    };
+    let mut lines = decoded_wire.lines();
+    let mod_header = lines.next().unwrap_or("");
+    let mod_key = mod_header.trim().to_ascii_uppercase();
+    if mod_key.is_empty() {
+        return;
+    }
+    let mut entries = Vec::new();
+    for line in lines {
+        let cols: Vec<&str> = line.split('\t').collect();
+        let &[
+            c_name,
+            c_anc,
+            c_root,
+            c_addr_idx,
+            c_off,
+            c_elem,
+            c_anylen,
+            c_occ,
+            col_ftype,
+            c_dg,
+            c_sc,
+            col_flags,
+            ..,
+        ] = cols.as_slice()
+        else {
+            continue;
+        };
+        let name = c_name.trim().to_ascii_uppercase();
+        let ancestors: Vec<String> = c_anc
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase)
+            .collect();
+        let root_kind = c_root.parse::<u8>().unwrap_or(0);
+        let addr_idx = c_addr_idx.parse::<usize>().unwrap_or(usize::MAX);
+        let base_addr = addrs.get(addr_idx).copied().unwrap_or(0);
+        let byte_offset = c_off.parse::<usize>().unwrap_or(0);
+        let elem_len = c_elem.parse::<usize>().unwrap_or(0);
+        let anylen_addr = c_anylen
+            .parse::<isize>()
+            .ok()
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|u| addrs.get(u).copied())
+            .unwrap_or(0);
+        let occurs: Vec<(usize, usize)> = c_occ
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .filter_map(|pair| {
+                let (m_s, st_s) = pair.split_once(':')?;
+                Some((m_s.parse().ok()?, st_s.parse().ok()?))
+            })
+            .collect();
+        let field_type = col_ftype.parse::<u8>().unwrap_or(COB_TYPE_ALPHANUMERIC);
+        let digits = c_dg.parse::<u8>().unwrap_or(0);
+        let scale = c_sc.parse::<i16>().unwrap_or(0);
+        let flags = col_flags.parse::<u8>().unwrap_or(0);
+        entries.push(LiveSymbolEntry {
+            name,
+            ancestors,
+            root_kind,
+            base_addr,
+            byte_offset,
+            elem_len,
+            anylen_addr,
+            occurs,
+            attr_meta: (field_type, digits, scale, flags),
+        });
+    }
+    with_c_abi_state(|st| {
+        st.registered_symbols.insert(mod_key, entries);
+    });
+}
+
+/// Resolves the default COBOL module name for `cob_get_field_value` when `mod_name` is null/empty.
+///
+/// # Arguments
+///
+/// * `explicit_mod` - Caller-supplied module filter string (empty when `NULL`).
+#[must_use]
+fn resolve_target_symbol_module_name(explicit_mod: &str) -> String {
+    let trimmed = explicit_mod.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_ascii_uppercase();
+    }
+    with_c_abi_state(|st| {
+        let iter = if st.module_stack.len() >= 2 {
+            st.module_stack
+                .get(..st.module_stack.len() - 1)
+                .unwrap_or(&[])
+        } else {
+            st.module_stack.as_slice()
+        };
+        for f in iter.iter().rev() {
+            let cand = f.module_name.trim().to_ascii_uppercase();
+            if !cand.is_empty() && st.registered_symbols.contains_key(&cand) {
+                return cand;
+            }
+        }
+        current_m12_module_id().map_or_else(String::new, |m| m.trim().to_ascii_uppercase())
+    })
+}
+
+/// Splits `expr` into `(head_qualifier_text, paren_groups)` (`"DATA-ADDRESS (SUB) (5:)"`).
+///
+/// # Arguments
+///
+/// * `expr` - Raw symbolic COBOL expression text.
+#[must_use]
+fn split_symbolic_expr_groups(expr: &str) -> Option<(String, Vec<String>)> {
+    let mut head = String::new();
+    let mut groups = Vec::new();
+    let mut depth = 0_usize;
+    let mut cur_grp = String::new();
+    for ch in expr.trim().chars() {
+        if ch == '(' {
+            if depth > 0 {
+                return None;
+            }
+            depth = 1;
+            cur_grp.clear();
+        } else if ch == ')' {
+            if depth != 1 {
+                return None;
+            }
+            depth = 0;
+            groups.push(cur_grp.trim().to_owned());
+        } else if depth == 1 {
+            cur_grp.push(ch);
+        } else if groups.is_empty() {
+            head.push(ch);
+        } else if !ch.is_ascii_whitespace() {
+            return None;
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    Some((head.trim().to_owned(), groups))
+}
+
+/// Evaluates an unsubscripted numeric symbol or integer literal `token` in `entries` as a 1-based `usize` subscript.
+///
+/// # Arguments
+///
+/// * `token` - Subscript or refmod token (`"4"` or `"SUB"`).
+/// * `entries` - Live symbol entries of the target module.
+#[must_use]
+fn eval_symbol_subscript_token(token: &str, entries: &[LiveSymbolEntry]) -> Option<usize> {
+    let t = token.trim();
+    if let Ok(lit) = t.parse::<usize>() {
+        return (lit >= 1).then_some(lit);
+    }
+    let want = t.to_ascii_uppercase();
+    let ent = entries
+        .iter()
+        .find(|e| e.name == want && e.occurs.is_empty())?;
+    let root_ptr = resolve_live_symbol_root_addr(ent)?;
+    let addr = root_ptr.saturating_add(ent.byte_offset);
+    let sz = ent.elem_len;
+    if sz == 0 {
+        return None;
+    }
+    #[expect(
+        unsafe_code,
+        reason = "Reads validated live scalar subscript variable in COBOL storage."
+    )]
+    // SAFETY: `addr` points to registered COBOL storage of `sz` bytes.
+    let raw = unsafe { core::slice::from_raw_parts(addr as *const u8, sz) };
+    let (ft, dg, sc, fl) = ent.attr_meta;
+    let ent_attr = CobFieldAttr {
+        field_type: ft,
+        digits: dg,
+        scale: sc,
+        flags: fl,
+        pic_ptr: core::ptr::null(),
+    };
+    let move_desc = cob_attr_to_move_desc(sz, ent_attr);
+    let parsed_dec = decode_numeric_field(raw, &move_desc).ok()?;
+    let iv = parsed_dec.mantissa().to_i128().unwrap_or(0);
+    usize::try_from(iv).ok().filter(|&v| v >= 1)
+}
+
+/// Resolves the live base pointer of `ent` (`static` vs `LINKAGE`/`EXTERNAL` pointer slot).
+///
+/// # Arguments
+///
+/// * `ent` - Registered [`LiveSymbolEntry`].
+#[must_use]
+fn resolve_live_symbol_root_addr(ent: &LiveSymbolEntry) -> Option<usize> {
+    if ent.base_addr == 0 {
+        return None;
+    }
+    if ent.root_kind == 0 {
+        Some(ent.base_addr)
+    } else {
+        #[expect(
+            unsafe_code,
+            reason = "Dereferences registered 8-byte `LINKAGE`/`EXTERNAL` pointer slot."
+        )]
+        // SAFETY: `ent.base_addr` points to a compiler-emitted 8-byte pointer global.
+        let p = unsafe { *(ent.base_addr as *const usize) };
+        (p != 0).then_some(p)
+    }
+}
+
+/// Resolves `raw_expr` in `mod_key` to `(live_data_addr, byte_len, effective_attr)`.
+///
+/// # Arguments
+///
+/// * `mod_key` - Uppercase target `PROGRAM-ID`.
+/// * `raw_expr` - Symbolic COBOL expression string.
+#[must_use]
+fn resolve_live_symbol_target(
+    mod_key: &str,
+    raw_expr: &str,
+) -> Option<(usize, usize, CobFieldAttr)> {
+    let (head, groups) = split_symbolic_expr_groups(raw_expr)?;
+    let tokens: Vec<&str> = head.split_whitespace().collect();
+    let first_name = (*tokens.first()?).to_ascii_uppercase();
+    let mut quals = Vec::new();
+    let mut idx = 1_usize;
+    while let Some(&kw) = tokens.get(idx) {
+        if kw.eq_ignore_ascii_case("OF") || kw.eq_ignore_ascii_case("IN") {
+            let q = tokens.get(idx + 1)?;
+            quals.push(q.to_ascii_uppercase());
+            idx += 2;
+        } else {
+            return None;
+        }
+    }
+    with_c_abi_state(|st| {
+        let entries = st.registered_symbols.get(mod_key)?;
+        let ent = entries.iter().find(|e| {
+            if e.name != first_name {
+                return false;
+            }
+            let mut anc_iter = e.ancestors.iter();
+            for q in &quals {
+                if !anc_iter.any(|a| a == q) {
+                    return false;
+                }
+            }
+            true
+        })?;
+        let mut sub_group: Option<&str> = None;
+        let mut refmod_group: Option<&str> = None;
+        for g in &groups {
+            if g.contains(':') {
+                if refmod_group.is_some() {
+                    return None;
+                }
+                refmod_group = Some(g.as_str());
+            } else {
+                if sub_group.is_some() || refmod_group.is_some() {
+                    return None;
+                }
+                sub_group = Some(g.as_str());
+            }
+        }
+        let mut addr = resolve_live_symbol_root_addr(ent)?.saturating_add(ent.byte_offset);
+        if let Some(sg) = sub_group {
+            let sub_tokens: Vec<&str> = sg
+                .split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if sub_tokens.len() != ent.occurs.len() {
+                return None;
+            }
+            for (s_tok, &(max_c, stride)) in sub_tokens.iter().zip(ent.occurs.iter()) {
+                let ord_idx = eval_symbol_subscript_token(s_tok, entries)?;
+                if ord_idx > max_c {
+                    return None;
+                }
+                addr = addr.saturating_add((ord_idx - 1).saturating_mul(stride));
+            }
+        } else if !ent.occurs.is_empty() {
+            return None;
+        }
+        let mut len = if ent.anylen_addr != 0 {
+            #[expect(
+                unsafe_code,
+                reason = "Reads registered 8-byte `ANY LENGTH` size slot."
+            )]
+            // SAFETY: `ent.anylen_addr` points to compiler-emitted 8-byte `i64` length global.
+            unsafe {
+                *(ent.anylen_addr as *const usize)
+            }
+        } else {
+            ent.elem_len
+        };
+        let (ft, dg, sc, fl) = ent.attr_meta;
+        let mut attr = CobFieldAttr {
+            field_type: ft,
+            digits: dg,
+            scale: sc,
+            flags: fl,
+            pic_ptr: core::ptr::null(),
+        };
+        if let Some(rg) = refmod_group {
+            let (off_s, len_s) = rg.split_once(':').unwrap_or(("", ""));
+            let off1 = eval_symbol_subscript_token(off_s, entries)?;
+            let off0 = off1 - 1;
+            addr = addr.saturating_add(off0);
+            len = if len_s.trim().is_empty() {
+                if off0 >= len {
+                    return None;
+                }
+                len - off0
+            } else {
+                eval_symbol_subscript_token(len_s, entries)?
+            };
+            attr = CobFieldAttr::default_alphanumeric();
+        }
+        (len > 0).then_some((addr, len, attr))
+    })
+}
+
+/// Formats `(addr, len, attr)` into the printable representation expected by `cob_get_field_value`.
+///
+/// # Arguments
+///
+/// * `addr` - Resolved live storage byte address.
+/// * `len` - Resolved byte length (`> 0`).
+/// * `attr` - Effective [`CobFieldAttr`].
+#[must_use]
+fn format_live_symbol_value(addr: usize, len: usize, attr: CobFieldAttr) -> String {
+    #[expect(
+        unsafe_code,
+        reason = "Reads resolved live COBOL storage slice `addr[..len]`."
+    )]
+    // SAFETY: Caller resolved `addr[..len]` within registered COBOL storage.
+    let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+    if !is_numeric_cob_type(attr.field_type) {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    let move_desc = cob_attr_to_move_desc(len, attr);
+    let Ok(parsed_dec) = decode_numeric_field(bytes, &move_desc) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    let is_neg = parsed_dec.mantissa().is_negative();
+    let mag_str = parsed_dec.mantissa().magnitude().to_string();
+    let total_digits = usize::from(attr.digits).max(1);
+    let padded = if mag_str.len() < total_digits {
+        format!("{mag_str:0>total_digits$}")
+    } else {
+        mag_str
+            .get(mag_str.len() - total_digits..)
+            .unwrap_or(mag_str.as_str())
+            .to_owned()
+    };
+    let body = if attr.scale > 0 {
+        let sc = usize::try_from(attr.scale).unwrap_or(0).min(padded.len());
+        let split_at = padded.len() - sc;
+        let (int_p, frac_p) = padded.split_at(split_at);
+        format!("{int_p}.{frac_p}")
+    } else {
+        padded
+    };
+    if is_neg { format!("-{body}") } else { body }
+}
+
+/// Copies `text` as a NUL-terminated string into `buf[..buflen]`.
+///
+/// # Arguments
+///
+/// * `buf` - Destination character buffer pointer.
+/// * `buflen` - Byte capacity of `buf`.
+/// * `text` - Source UTF-8 text to write.
+///
+/// # Safety
+///
+/// Non-null `buf` with `buflen > 0` must hold `buflen` writable bytes.
+#[expect(
+    unsafe_code,
+    reason = "Writes bounded NUL-terminated C string into caller buffer."
+)]
+unsafe fn write_c_buf_str(buf: *mut c_char, buflen: usize, text: &str) {
+    if buf.is_null() || buflen == 0 {
+        return;
+    }
+    let src = text.as_bytes();
+    let copy_n = src.len().min(buflen.saturating_sub(1));
+    // SAFETY: Caller guarantees `buf` holds `buflen` writable bytes.
+    unsafe {
+        let dst = buf.cast::<u8>();
+        if copy_n > 0 {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), dst, copy_n);
+        }
+        *dst.add(copy_n) = 0;
+    }
+}
+
+/// Symbolic field lookup (`cob_get_field_value`), formatting live COBOL storage into `buf`.
+///
+/// # Arguments
+///
+/// * `mod_name` - Optional module name C string pointer (`NULL` = active caller module).
 /// * `expr` - Symbolic COBOL field expression C string pointer.
 /// * `buflen` - Byte capacity of `buf`.
 /// * `buf` - Destination C string buffer.
@@ -4416,28 +5555,40 @@ pub unsafe extern "C" fn cob_get_field_value(
     buflen: usize,
     buf: *mut c_char,
 ) -> i32 {
-    let _ = (mod_name, expr);
-    if !buf.is_null() && buflen > 0 {
-        // SAFETY: Validated non-null `buf` and `buflen > 0`.
-        unsafe {
-            *buf = 0;
-        }
+    if expr.is_null() {
+        // SAFETY: Forwarded from caller preconditions.
+        unsafe { write_c_buf_str(buf, buflen, "") };
+        return 1;
     }
+    // SAFETY: Nullable `mod_name` and non-null `expr` handled via `c_str_or_empty`.
+    let mod_s = unsafe { c_str_or_empty(mod_name) };
+    // SAFETY: Validated non-null `expr`.
+    let expr_s = unsafe { c_str_or_empty(expr) };
+    let mod_key = resolve_target_symbol_module_name(&mod_s);
+    if let Some((addr, len, attr)) = resolve_live_symbol_target(&mod_key, &expr_s) {
+        let formatted = format_live_symbol_value(addr, len, attr);
+        // SAFETY: Forwarded from caller preconditions.
+        unsafe { write_c_buf_str(buf, buflen, &formatted) };
+        return 0;
+    }
+    let undef_msg = format!("{} is undefined", expr_s.trim());
+    // SAFETY: Forwarded from caller preconditions.
+    unsafe { write_c_buf_str(buf, buflen, &undef_msg) };
     1
 }
 
-/// Symbolic field store stub (`cob_put_field_value`), returning `1` when symbolic table is absent.
+/// Symbolic field store (`cob_put_field_value`), storing `buf` into live COBOL storage.
 ///
 /// # Arguments
 ///
-/// * `mod_name` - Optional module name C string pointer.
+/// * `mod_name` - Optional module name C string pointer (`NULL` = active caller module).
 /// * `expr` - Symbolic COBOL field expression C string pointer.
-/// * `buflen` - Byte length of `buf`.
-/// * `buf` - Source C string buffer.
+/// * `buflen` - Byte capacity of `buf`.
+/// * `buf` - Source NUL-terminated C string buffer.
 ///
 /// # Safety
 ///
-/// Safe for nullable C string pointers.
+/// Safe for nullable C string pointers; non-null `buf` must be NUL-terminated.
 #[unsafe(no_mangle)]
 #[expect(
     unsafe_code,
@@ -4449,8 +5600,25 @@ pub unsafe extern "C" fn cob_put_field_value(
     buflen: usize,
     buf: *const c_char,
 ) -> i32 {
-    let _ = (mod_name, expr, buflen, buf);
-    1
+    let _ = buflen;
+    if expr.is_null() || buf.is_null() {
+        return 1;
+    }
+    // SAFETY: Nullable `mod_name` and non-null `expr` handled via `c_str_or_empty`.
+    let mod_s = unsafe { c_str_or_empty(mod_name) };
+    // SAFETY: Validated non-null `expr`.
+    let expr_s = unsafe { c_str_or_empty(expr) };
+    let mod_key = resolve_target_symbol_module_name(&mod_s);
+    let Some((addr, len, attr)) = resolve_live_symbol_target(&mod_key, &expr_s) else {
+        return 1;
+    };
+    let fld = CobField {
+        size: len,
+        data: addr as *mut u8,
+        attr: &raw const attr,
+    };
+    // SAFETY: `fld` references resolved writable COBOL storage and `buf` is non-null C string.
+    i32::from(unsafe { cob_put_field_str(&raw const fld, buf) } != 0)
 }
 
 /// Symbolic watchpoint registration (`cob_watch_field_value`).
@@ -4476,10 +5644,18 @@ pub unsafe extern "C" fn cob_watch_field_value(
         return 1;
     }
     // SAFETY: Nullable `mod_name` and non-null `expr` handled via `c_str_or_empty`.
-    let m = unsafe { c_str_or_empty(mod_name) };
+    let raw_m = unsafe { c_str_or_empty(mod_name) };
     // SAFETY: Validated non-null `expr`.
     let e = unsafe { c_str_or_empty(expr) };
-    with_c_abi_state(|st| st.watchpoints.push((m, e, String::new())));
+    let mod_key = resolve_target_symbol_module_name(&raw_m);
+    let display_mod = if raw_m.trim().is_empty() {
+        mod_key.to_ascii_lowercase()
+    } else {
+        raw_m.trim().to_owned()
+    };
+    let init_val = resolve_live_symbol_target(&mod_key, &e)
+        .map_or_else(String::new, |(a, l, at)| format_live_symbol_value(a, l, at));
+    with_c_abi_state(|st| st.watchpoints.push((display_mod, e, init_val)));
     0
 }
 
@@ -4509,6 +5685,27 @@ pub unsafe extern "C" fn cob_watch_check(mod_out: *mut c_char, fld_out: *mut c_c
         // SAFETY: Caller guarantees non-null `fld_out` has at least 1 writable byte.
         unsafe {
             *fld_out = 0;
+        }
+    }
+    let snapshot = with_c_abi_state(|st| st.watchpoints.clone());
+    for (idx, (disp_mod, expr_s, prev_val)) in snapshot.into_iter().enumerate() {
+        let mod_key = disp_mod.to_ascii_uppercase();
+        let Some((addr, len, attr)) = resolve_live_symbol_target(&mod_key, &expr_s) else {
+            continue;
+        };
+        let cur_val = format_live_symbol_value(addr, len, attr);
+        if cur_val != prev_val {
+            with_c_abi_state(|st| {
+                for wp in st.watchpoints.iter_mut().skip(idx).take(1) {
+                    wp.2.clone_from(&cur_val);
+                }
+            });
+            // SAFETY: Caller supplies >= 32-byte `mod_out` and >= 128-byte `fld_out` buffers when non-null.
+            unsafe {
+                write_c_buf_str(mod_out, 32, &disp_mod);
+                write_c_buf_str(fld_out, 128, &expr_s);
+            }
+            return 1;
         }
     }
     0
@@ -4590,15 +5787,12 @@ unsafe fn write_gpi_program_name(
     let cap = unsafe { core::ptr::read_unaligned(name_len_ptr) } as usize;
     let src = name.as_bytes();
     if !name_buf.is_null() && cap > 0 {
-        let copy_n = src.len().min(cap);
         let fill = if (flags & 4) != 0 { 0_u8 } else { b' ' };
         // SAFETY: Validated non-null `name_buf` and `cap > 0`.
         let dst = unsafe { core::slice::from_raw_parts_mut(name_buf, cap) };
-        if let (Some(d_head), Some(s_head)) = (dst.get_mut(..copy_n), src.get(..copy_n)) {
-            d_head.copy_from_slice(s_head);
-        }
-        if let Some(tail) = dst.get_mut(copy_n..) {
-            tail.fill(fill);
+        dst.fill(fill);
+        for (d, &s) in dst.iter_mut().zip(src.iter()) {
+            *d = s;
         }
     }
     // SAFETY: Validated non-null `name_len_ptr`.

@@ -368,7 +368,7 @@ fn lex_one_pp_token(
     end_idx
 }
 
-/// Returns `true` if `chars[next_idx..]` terminates a separator period (EOF, whitespace, or `==`).
+/// Returns `true` if `chars[next_idx..]` terminates a separator period (EOF, whitespace, `,`, `;`, or `==`).
 ///
 /// # Arguments
 ///
@@ -377,7 +377,7 @@ fn lex_one_pp_token(
 #[must_use]
 fn is_period_boundary(chars: &[(usize, char)], next_idx: usize) -> bool {
     match chars.get(next_idx).map(|p| p.1) {
-        None => true,
+        None | Some(',' | ';') => true,
         Some(c) if c.is_ascii_whitespace() => true,
         Some('=') => chars.get(next_idx + 1).map(|p| p.1) == Some('='),
         Some(_) => false,

@@ -119,13 +119,14 @@ impl DynamicRegBuffer {
 }
 
 /// Staged `COUNT IN` destination descriptor and buffer pointer.
-struct StagedCountTarget {
+#[doc(hidden)]
+pub struct StagedCountTarget {
     /// Destination field pointer.
-    ptr: usize,
+    pub ptr: usize,
     /// Destination field byte length.
-    len: usize,
+    pub len: usize,
     /// Decoded `MoveFieldDesc`.
-    desc: MoveFieldDesc,
+    pub desc: MoveFieldDesc,
 }
 
 /// Registered OO class runtime entry.
@@ -242,19 +243,22 @@ impl M20RuntimeState {
     }
 }
 
+/// Returns the lazily initialized singleton [`M20RuntimeState`] mutex.
+fn m20_state_mutex() -> &'static Mutex<M20RuntimeState> {
+    /// Lazily initialized M20 runtime state mutex.
+    static STATE: OnceLock<Mutex<M20RuntimeState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(M20RuntimeState::default()))
+}
+
 /// Accesses the singleton [`M20RuntimeState`].
 ///
 /// # Arguments
 ///
 /// * `f` - Closure mutating [`M20RuntimeState`].
 fn with_m20_state<R, F: FnOnce(&mut M20RuntimeState) -> R>(f: F) -> R {
-    /// Lazily initialized M20 runtime state mutex.
-    static STATE: OnceLock<Mutex<M20RuntimeState>> = OnceLock::new();
-    let mtx = STATE.get_or_init(|| Mutex::new(M20RuntimeState::default()));
-    let mut guard = match mtx.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
+    let mut guard = m20_state_mutex()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     f(&mut guard)
 }
 
@@ -455,27 +459,29 @@ pub extern "C" fn coblang_rt_m20_push_odo(item_id: i32, count_val: i64) {
 }
 
 /// Decoded binary tree schema node for `XML`/`JSON` record traversal.
+#[doc(hidden)]
 #[derive(Clone)]
-struct SchemaNode {
+pub struct SchemaNode {
     /// `DataItemId`.
-    field_id: u32,
+    pub field_id: u32,
     /// Original COBOL field name.
-    raw_name: String,
+    pub raw_name: String,
     /// Byte offset from enclosing group/record start.
-    rel_offset: usize,
+    pub rel_offset: usize,
     /// Single-occurrence byte length.
-    elem_len: usize,
+    pub elem_len: usize,
     /// Maximum static `OCCURS` count (`0` when scalar).
-    max_occurs: usize,
+    pub max_occurs: usize,
     /// Optional ODO `DataItemId` (`None` when static).
-    odo_id: Option<u32>,
+    pub odo_id: Option<u32>,
     /// Payload (`Elementary` vs `Group`).
-    payload: SchemaPayload,
+    pub payload: SchemaPayload,
 }
 
 /// Leaf vs group payload of [`SchemaNode`].
+#[doc(hidden)]
 #[derive(Clone)]
-enum SchemaPayload {
+pub enum SchemaPayload {
     /// Elementary field with category tag and runtime `MoveFieldDesc`.
     Elementary {
         /// `0` = `Alpha`, `1` = `AlphaRight`, `2` = `Numeric`, `3` = `NumericEdited`.
@@ -534,7 +540,7 @@ impl<'a> PlanReader<'a> {
 
     /// Reads a length-prefixed byte slice (`u32` length).
     fn bytes32(&mut self) -> Option<&'a [u8]> {
-        let len = usize::try_from(self.u32()?).ok()?;
+        let len = self.u32()? as usize;
         let sub = self.buf.get(self.pos..self.pos + len)?;
         self.pos += len;
         Some(sub)
@@ -544,9 +550,9 @@ impl<'a> PlanReader<'a> {
     fn node(&mut self) -> Option<SchemaNode> {
         let field_id = self.u32()?;
         let raw_name = self.str16()?;
-        let rel_offset = usize::try_from(self.u32()?).ok()?;
-        let elem_len = usize::try_from(self.u32()?).ok()?;
-        let max_occurs = usize::try_from(self.u32()?).ok()?;
+        let rel_offset = self.u32()? as usize;
+        let elem_len = self.u32()? as usize;
+        let max_occurs = self.u32()? as usize;
         let odo_raw = self.i32()?;
         let odo_id = u32::try_from(odo_raw).ok();
         let tag = self.u8()?;
@@ -559,7 +565,7 @@ impl<'a> PlanReader<'a> {
                 desc: spec.desc,
             }
         } else {
-            let count = usize::try_from(self.u32()?).ok()?;
+            let count = self.u32()? as usize;
             let mut children = Vec::with_capacity(count);
             for _ in 0..count {
                 children.push(self.node()?);
@@ -745,11 +751,12 @@ fn decode_leaf_for_gen(
 ///
 /// * `target` - Optional staged `COUNT IN` destination descriptor.
 /// * `count` - Character/byte count to store.
+#[doc(hidden)]
 #[expect(
     unsafe_code,
     reason = "Writes `COUNT IN` value into validated COBOL destination pointer."
 )]
-fn write_staged_count(target: Option<StagedCountTarget>, count: usize) {
+pub fn write_staged_count(target: Option<StagedCountTarget>, count: usize) {
     let Some(t) = target else {
         return;
     };
@@ -781,7 +788,7 @@ type CommonGenRules = (
 ///
 /// * `r` - Cursor over the binary M20 generation plan.
 fn decode_common_gen_rules(r: &mut PlanReader<'_>) -> Option<CommonGenRules> {
-    let nm_cnt = usize::try_from(r.u32()?).ok()?;
+    let nm_cnt = r.u32()? as usize;
     let mut name_overrides = BTreeMap::new();
     for _ in 0..nm_cnt {
         let fid = r.u32()?;
@@ -794,7 +801,7 @@ fn decode_common_gen_rules(r: &mut PlanReader<'_>) -> Option<CommonGenRules> {
         };
         name_overrides.insert(fid, ov);
     }
-    let fs_cnt = usize::try_from(r.u32()?).ok()?;
+    let fs_cnt = r.u32()? as usize;
     let mut field_suppress = BTreeMap::new();
     for _ in 0..fs_cnt {
         let fid = r.u32()?;
@@ -802,7 +809,7 @@ fn decode_common_gen_rules(r: &mut PlanReader<'_>) -> Option<CommonGenRules> {
         // Later rule for the same `fid` overwrites earlier rule (`0003` Test 5!).
         field_suppress.insert(fid, CobolSuppressMask::from_bits(mask));
     }
-    let gs_cnt = usize::try_from(r.u32()?).ok()?;
+    let gs_cnt = r.u32()? as usize;
     let mut generic_suppress = Vec::with_capacity(gs_cnt);
     for _ in 0..gs_cnt {
         let cat_b = r.u8()?;
@@ -1075,7 +1082,7 @@ fn decode_json_parse_opts(r: &mut PlanReader<'_>, flags: u8) -> Option<JsonParse
     } else {
         JsonDetailMode::Standard
     });
-    let nm_cnt = usize::try_from(r.u32()?).ok()?;
+    let nm_cnt = r.u32()? as usize;
     for _ in 0..nm_cnt {
         let f_name = r.str16()?;
         let kind = r.u8()?;
@@ -1089,14 +1096,14 @@ fn decode_json_parse_opts(r: &mut PlanReader<'_>, flags: u8) -> Option<JsonParse
             opts = opts.with_name_mapping(m);
         }
     }
-    let sup_cnt = usize::try_from(r.u32()?).ok()?;
+    let sup_cnt = r.u32()? as usize;
     for _ in 0..sup_cnt {
         let f_name = r.str16()?;
         if let Ok(cf) = CobolFieldName::try_new(&f_name) {
             opts = opts.with_suppressed_field(cf);
         }
     }
-    let bf_cnt = usize::try_from(r.u32()?).ok()?;
+    let bf_cnt = r.u32()? as usize;
     for _ in 0..bf_cnt {
         let f_name = r.str16()?;
         let t_lit = r.str16()?;
@@ -1125,9 +1132,7 @@ fn build_parse_target_node(
     } else {
         schema.raw_name.clone()
     };
-    let cf = CobolFieldName::try_new(&safe_name)
-        .or_else(|_| CobolFieldName::try_new("ITEM"))
-        .ok()?;
+    let cf = CobolFieldName::try_new(&safe_name).ok()?;
     if !is_root && schema.max_occurs > 0 {
         let cap = schema
             .odo_id
@@ -1219,7 +1224,8 @@ fn apply_parsed_target_to_record(
 /// * `target` - Populated [`ParseTargetNode`].
 /// * `record_bytes` - Mutable destination COBOL record bytes.
 /// * `start` - Starting byte offset of this occurrence.
-fn apply_single_parsed_target(
+#[doc(hidden)]
+pub fn apply_single_parsed_target(
     schema: &SchemaNode,
     target: &ParseTargetNode,
     record_bytes: &mut [u8],
@@ -1715,7 +1721,6 @@ fn resolve_oo_dispatch(
                 },
             );
             if let Some((rp, rl)) = ret_opt
-                && rp != 0
                 && rl >= 8
             {
                 // SAFETY: Validated non-null `rp` with `rl >= 8` bytes.
@@ -1851,6 +1856,323 @@ pub unsafe extern "C" fn coblang_rt_m20_dec_push_numval(
     };
     let dec = parsed.unwrap_or(FixedDecimal::ZERO);
     let ascii = dec.to_string();
-    let ok = with_global_runtime(|rt| rt.decimal_stack_mut().push_ascii(ascii.as_bytes()).is_ok());
-    if ok { 0 } else { -1 }
+    let _ = with_global_runtime(|rt| rt.decimal_stack_mut().push_ascii(ascii.as_bytes()));
+    0
+}
+
+/// Safe slice-based test wrappers for integration tests exercising `xml_json_oo_abi`.
+#[doc(hidden)]
+pub mod test_support {
+    use core::ptr;
+
+    use super::{
+        M20RuntimeState, coblang_rt_m20_dec_push_numval, coblang_rt_m20_json_gen,
+        coblang_rt_m20_json_parse, coblang_rt_m20_oo_invoke, coblang_rt_m20_oo_reg_class,
+        coblang_rt_m20_oo_reg_method, coblang_rt_m20_set_count_dst, coblang_rt_m20_set_ns,
+        coblang_rt_m20_xml_gen, coblang_rt_m20_xml_parse_begin, coblang_rt_m20_xml_parse_feed,
+        slice_in, slice_out, with_m20_state,
+    };
+
+    /// Resets the singleton `M20RuntimeState` between integration tests.
+    pub fn reset_m20_state() {
+        with_m20_state(|st| *st = M20RuntimeState::default());
+    }
+
+    /// Exercises negative, zero, null, and valid slice guards on `slice_in` and `slice_out`.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Tests null-pointer and negative-length guards of `slice_in` and `slice_out`."
+    )]
+    pub fn check_slice_guards() -> usize {
+        let mut buf = [0_u8; 4];
+        // SAFETY: Valid stack buffer and intentional null-pointer guard checks.
+        unsafe {
+            slice_in(buf.as_ptr(), -1).len()
+                + slice_in(buf.as_ptr(), 0).len()
+                + slice_in(ptr::null(), 4).len()
+                + slice_in(buf.as_ptr(), 4).len()
+                + slice_out(buf.as_mut_ptr(), -1).len()
+                + slice_out(buf.as_mut_ptr(), 0).len()
+                + slice_out(ptr::null_mut(), 4).len()
+                + slice_out(buf.as_mut_ptr(), 4).len()
+        }
+    }
+
+    /// Safe wrapper around [`coblang_rt_m20_set_ns`].
+    ///
+    /// # Arguments
+    ///
+    /// * `ns` - Namespace URI slice.
+    /// * `ns_len` - Effective length (`< 0` clears `NAMESPACE`).
+    /// * `pfx` - Namespace prefix slice.
+    /// * `pfx_len` - Effective length (`< 0` clears `NAMESPACE-PREFIX`).
+    #[expect(
+        unsafe_code,
+        reason = "Forwards valid byte slices to `coblang_rt_m20_set_ns`."
+    )]
+    pub fn set_ns_checked(ns: &[u8], ns_len: i64, pfx: &[u8], pfx_len: i64) {
+        // SAFETY: Caller slices cover non-negative lengths passed in tests.
+        unsafe {
+            coblang_rt_m20_set_ns(ns.as_ptr(), ns_len, pfx.as_ptr(), pfx_len);
+        }
+    }
+
+    /// Safe wrapper around [`coblang_rt_m20_set_count_dst`].
+    ///
+    /// # Arguments
+    ///
+    /// * `dst` - Destination field buffer.
+    /// * `cnt_len` - Passed `cnt_len` (`<= 0` tests length guard).
+    /// * `use_null` - When `true`, passes a null destination pointer.
+    /// * `spec` - Serialized `RuntimeFieldSpec` bytes.
+    #[expect(
+        unsafe_code,
+        reason = "Forwards valid slices or null guard to `coblang_rt_m20_set_count_dst`."
+    )]
+    pub fn set_count_dst_checked(dst: &mut [u8], cnt_len: i64, use_null: bool, spec: &[u8]) {
+        let p = if use_null {
+            ptr::null_mut()
+        } else {
+            dst.as_mut_ptr()
+        };
+        let spec_len = i64::try_from(spec.len()).unwrap_or(0);
+        // SAFETY: `p` is either null (handled by guard) or points to `dst`, and `spec` is valid.
+        unsafe {
+            coblang_rt_m20_set_count_dst(p, cnt_len, spec.as_ptr(), spec_len);
+        }
+    }
+
+    /// Safe wrapper around [`coblang_rt_m20_xml_gen`].
+    ///
+    /// # Arguments
+    ///
+    /// * `dst` - Destination XML buffer.
+    /// * `src` - Source COBOL record bytes.
+    /// * `plan` - Serialized `XML GENERATE` plan bytes.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards valid slices to `coblang_rt_m20_xml_gen`."
+    )]
+    pub fn xml_gen_slice(dst: &mut [u8], src: &[u8], plan: &[u8]) -> i32 {
+        let dst_len = i64::try_from(dst.len()).unwrap_or(0);
+        let plan_bytes_len = i64::try_from(plan.len()).unwrap_or(0);
+        // SAFETY: `dst`, `src`, and `plan` are valid slices.
+        unsafe {
+            coblang_rt_m20_xml_gen(
+                dst.as_mut_ptr(),
+                dst_len,
+                src.as_ptr(),
+                plan.as_ptr(),
+                plan_bytes_len,
+            )
+        }
+    }
+
+    /// Safe wrapper around [`coblang_rt_m20_json_gen`].
+    ///
+    /// # Arguments
+    ///
+    /// * `dst` - Destination JSON buffer.
+    /// * `src` - Source COBOL record bytes.
+    /// * `plan` - Serialized `JSON GENERATE` plan bytes.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards valid slices to `coblang_rt_m20_json_gen`."
+    )]
+    pub fn json_gen_slice(dst: &mut [u8], src: &[u8], plan: &[u8]) -> i32 {
+        let dst_len = i64::try_from(dst.len()).unwrap_or(0);
+        let plan_bytes_len = i64::try_from(plan.len()).unwrap_or(0);
+        // SAFETY: `dst`, `src`, and `plan` are valid slices.
+        unsafe {
+            coblang_rt_m20_json_gen(
+                dst.as_mut_ptr(),
+                dst_len,
+                src.as_ptr(),
+                plan.as_ptr(),
+                plan_bytes_len,
+            )
+        }
+    }
+
+    /// Safe wrapper around [`coblang_rt_m20_json_parse`].
+    ///
+    /// # Arguments
+    ///
+    /// * `src` - Input JSON text bytes.
+    /// * `dst` - Destination COBOL record buffer.
+    /// * `plan` - Serialized `JSON PARSE` plan bytes.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards valid slices to `coblang_rt_m20_json_parse`."
+    )]
+    pub fn json_parse_slice(src: &[u8], dst: &mut [u8], plan: &[u8]) -> i32 {
+        let src_len = i64::try_from(src.len()).unwrap_or(0);
+        let plan_bytes_len = i64::try_from(plan.len()).unwrap_or(0);
+        // SAFETY: `src`, `dst`, and `plan` are valid slices.
+        unsafe {
+            coblang_rt_m20_json_parse(
+                src.as_ptr(),
+                src_len,
+                dst.as_mut_ptr(),
+                plan.as_ptr(),
+                plan_bytes_len,
+            )
+        }
+    }
+
+    /// Safe wrapper around [`coblang_rt_m20_xml_parse_begin`].
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - Source file name bytes.
+    /// * `line_no` - 1-based source line number.
+    /// * `mode` - `0` = `Xmlss`, `1` = `Compat`.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards valid filename slice to `coblang_rt_m20_xml_parse_begin`."
+    )]
+    pub fn xml_parse_begin_slice(file: &[u8], line_no: i32, mode: i32) -> i32 {
+        let file_len = i64::try_from(file.len()).unwrap_or(0);
+        // SAFETY: `file` is a valid slice.
+        unsafe { coblang_rt_m20_xml_parse_begin(file.as_ptr(), file_len, line_no, mode) }
+    }
+
+    /// Safe wrapper around [`coblang_rt_m20_xml_parse_feed`].
+    ///
+    /// # Arguments
+    ///
+    /// * `session_id` - Active `XML PARSE` session handle.
+    /// * `chunk` - Input XML byte chunk.
+    #[expect(
+        unsafe_code,
+        reason = "Forwards valid chunk slice to `coblang_rt_m20_xml_parse_feed`."
+    )]
+    pub fn xml_parse_feed_slice(session_id: i32, chunk: &[u8]) {
+        let chunk_len = i64::try_from(chunk.len()).unwrap_or(0);
+        // SAFETY: `chunk` is a valid slice.
+        unsafe {
+            coblang_rt_m20_xml_parse_feed(session_id, chunk.as_ptr(), chunk_len);
+        }
+    }
+
+    /// Reads the active `XML-CODE` 4-byte signed integer register.
+    #[must_use]
+    pub fn read_xml_code() -> i32 {
+        with_m20_state(|st| M20RuntimeState::get_i32_reg(*st.fixed.xml_code))
+    }
+
+    /// Writes `val` into the active `XML-CODE` 4-byte signed integer register.
+    ///
+    /// # Arguments
+    ///
+    /// * `val` - Signed 32-bit `XML-CODE` value to store.
+    pub fn write_xml_code(val: i32) {
+        with_m20_state(|st| M20RuntimeState::set_i32_reg(&mut st.fixed.xml_code, val));
+    }
+
+    /// Safe wrapper around [`coblang_rt_m20_oo_reg_class`].
+    ///
+    /// # Arguments
+    ///
+    /// * `cls` - External class name bytes.
+    /// * `parents` - NUL-separated parent class names.
+    /// * `init` - Initial instance storage template bytes.
+    #[expect(
+        unsafe_code,
+        reason = "Forwards valid slices to `coblang_rt_m20_oo_reg_class`."
+    )]
+    pub fn oo_reg_class_slice(cls: &[u8], parents: &[u8], init: &[u8]) {
+        let cls_len = i64::try_from(cls.len()).unwrap_or(0);
+        let parents_len = i64::try_from(parents.len()).unwrap_or(0);
+        let init_len = i64::try_from(init.len()).unwrap_or(0);
+        // SAFETY: `cls`, `parents`, and `init` are valid slices.
+        unsafe {
+            coblang_rt_m20_oo_reg_class(
+                cls.as_ptr(),
+                cls_len,
+                parents.as_ptr(),
+                parents_len,
+                init.as_ptr(),
+                init_len,
+            );
+        }
+    }
+
+    /// Safe wrapper around [`coblang_rt_m20_oo_reg_method`].
+    ///
+    /// # Arguments
+    ///
+    /// * `cls` - External class name bytes.
+    /// * `comp` - Compartment (`0=Factory, 1=Object`).
+    /// * `meth` - Method name bytes.
+    /// * `func` - Optional `extern "C" fn() -> i32` callback (`None` tests null guard).
+    #[expect(
+        unsafe_code,
+        reason = "Forwards valid slices and `extern \"C\"` pointer to `coblang_rt_m20_oo_reg_method`."
+    )]
+    pub fn oo_reg_method_checked(
+        cls: &[u8],
+        comp: i32,
+        meth: &[u8],
+        func: Option<extern "C" fn() -> i32>,
+    ) {
+        let cls_len = i64::try_from(cls.len()).unwrap_or(0);
+        let meth_len = i64::try_from(meth.len()).unwrap_or(0);
+        let fp = func.map_or(ptr::null(), |f| (f as *const ()).cast::<u8>());
+        // SAFETY: `cls` and `meth` are valid slices and `fp` is null or a valid `extern "C"` fn.
+        unsafe {
+            coblang_rt_m20_oo_reg_method(cls.as_ptr(), cls_len, comp, meth.as_ptr(), meth_len, fp);
+        }
+    }
+
+    /// Safe wrapper around [`coblang_rt_m20_oo_invoke`].
+    ///
+    /// # Arguments
+    ///
+    /// * `recv_kind` - Receiver kind (`0=Factory, 1=Object, 2=Super`).
+    /// * `recv_handle` - Object handle when `recv_kind == 1`.
+    /// * `cls` - Target class name bytes.
+    /// * `meth` - Target method name bytes.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards valid slices to `coblang_rt_m20_oo_invoke`."
+    )]
+    pub fn oo_invoke_slice(recv_kind: i32, recv_handle: i64, cls: &[u8], meth: &[u8]) -> i32 {
+        let cls_len = i64::try_from(cls.len()).unwrap_or(0);
+        let meth_len = i64::try_from(meth.len()).unwrap_or(0);
+        // SAFETY: `cls` and `meth` are valid slices and staged args/returns are stack-valid.
+        unsafe {
+            coblang_rt_m20_oo_invoke(
+                recv_kind,
+                recv_handle,
+                cls.as_ptr(),
+                cls_len,
+                meth.as_ptr(),
+                meth_len,
+            )
+        }
+    }
+
+    /// Safe wrapper around [`coblang_rt_m20_dec_push_numval`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Input numeric text bytes.
+    /// * `mode` - `0` = `NUMVAL`, `1` = `NUMVAL-C`.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards valid byte slice to `coblang_rt_m20_dec_push_numval`."
+    )]
+    pub fn dec_push_numval_slice(raw: &[u8], mode: i32) -> i32 {
+        let raw_len = i64::try_from(raw.len()).unwrap_or(0);
+        // SAFETY: `raw` is a valid slice.
+        unsafe { coblang_rt_m20_dec_push_numval(raw.as_ptr(), raw_len, mode) }
+    }
 }

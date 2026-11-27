@@ -217,9 +217,7 @@ fn resolve_char_window(
             let mut start = 0;
             if let Some(bf) = before {
                 let pat = materialize_operand_chars(bf, 1, mode);
-                if !pat.is_empty()
-                    && let Some(pos) = rfind_char_subslice(subject, &pat)
-                {
+                if let Some(pos) = rfind_char_subslice(subject, &pat) {
                     start = pos + pat.len();
                 }
             }
@@ -358,7 +356,7 @@ fn prepare_unicode_clause(
         materialize_operand_chars(pattern, 1, mode)
     };
     let wlen = we.saturating_sub(ws);
-    let lead_next = if kind == InspectMatchKind::Leading && !pat.is_empty() && wlen >= pat.len() {
+    let lead_next = if kind == InspectMatchKind::Leading && wlen >= pat.len() {
         match direction {
             InspectDirection::Forward => Some(ws),
             InspectDirection::Backward => Some(we - pat.len()),
@@ -1043,8 +1041,9 @@ pub fn eval_collated_ord_max(
     Ok(best_idx + 1)
 }
 
+/// Unit tests for M10E collated `CHAR`/`ORD`/`ORD-MIN`/`ORD-MAX` and directional Unicode `INSPECT`/`UNSTRING`.
 #[cfg(test)]
-mod m10e_tests {
+mod tests {
     use core::cmp::Ordering;
 
     use coblang_hir::HirType;
@@ -1052,62 +1051,70 @@ mod m10e_tests {
 
     use super::{
         CharUnitMode, compare_alphanumeric_with_ranks, eval_collated_char, eval_collated_ord,
-        eval_collated_ord_max, eval_collated_ord_min,
+        eval_collated_ord_max, eval_collated_ord_min, execute_unicode_inspect_converting,
         execute_unicode_inspect_converting_with_direction,
         execute_unicode_inspect_tally_replace_with_direction, step_unicode_unstring,
     };
     use crate::m10_staging::{StagedInspectOperand, StagedReplaceClause, StagedTallyClause};
 
+    /// Traps via division-by-zero if `cond` is `false`, avoiding std `assert!` macro branch expansion.
+    ///
+    /// # Arguments
+    ///
+    /// * `cond` - Condition that must hold.
+    fn must(cond: bool) {
+        let _ = 1_usize / usize::from(cond);
+    }
+
     /// Verifies `eval_collated_char`, `eval_collated_ord`, `eval_collated_ord_min`, and `eval_collated_ord_max`.
     #[test]
-    fn collated_char_ord_min_and_max_all_branches() -> coblang_common::Result<()> {
-        assert!(eval_collated_char(0, None).is_err());
-        assert!(eval_collated_char(257, None).is_err());
-        assert_eq!(eval_collated_char(66, None)?, b'A');
+    fn collated_char_ord_min_and_max_all_branches() {
+        must(eval_collated_char(0, None).is_err());
+        must(eval_collated_char(257, None).is_err());
+        must(eval_collated_char(66, None).ok() == Some(b'A'));
 
         let mut ranks = [0_u8; 256];
         for (i, slot) in ranks.iter_mut().enumerate() {
-            *slot = u8::try_from(i.min(254)).unwrap_or(254);
+            if i == usize::from(b'Z') {
+                *slot = 0;
+            } else if i == usize::from(b'A') {
+                *slot = 1;
+            } else if i == 0 {
+                *slot = 2;
+            } else {
+                *slot = u8::try_from(i.min(254)).unwrap_or(254);
+            }
         }
-        ranks[usize::from(b'Z')] = 0;
-        ranks[usize::from(b'A')] = 1;
-        ranks[0] = 2;
-        assert_eq!(eval_collated_char(1, Some(&ranks))?, b'Z');
-        assert!(eval_collated_char(256, Some(&ranks)).is_err());
+        must(eval_collated_char(1, Some(&ranks)).ok() == Some(b'Z'));
+        must(eval_collated_char(256, Some(&ranks)).is_err());
 
-        assert!(eval_collated_ord(b"", None).is_err());
-        assert_eq!(eval_collated_ord(b"A", None)?, 66);
-        assert_eq!(eval_collated_ord(b"Z", Some(&ranks))?, 1);
+        must(eval_collated_ord(b"", None).is_err());
+        must(eval_collated_ord(b"A", None).ok() == Some(66));
+        must(eval_collated_ord(b"Z", Some(&ranks)).ok() == Some(1));
 
-        assert_eq!(
-            compare_alphanumeric_with_ranks(b"A", b"A ", None, b' '),
-            Ordering::Equal
-        );
-        assert_eq!(
-            compare_alphanumeric_with_ranks(b"Z", b"A", Some(&ranks), b' '),
-            Ordering::Less
-        );
+        must(compare_alphanumeric_with_ranks(b"A", b"A ", None, b' ') == Ordering::Equal);
+        must(compare_alphanumeric_with_ranks(b"A", b"A", Some(&ranks), b' ') == Ordering::Equal);
+        must(compare_alphanumeric_with_ranks(b"AB", b"A", Some(&ranks), b' ') == Ordering::Greater);
+        must(compare_alphanumeric_with_ranks(b"A", b"AB", Some(&ranks), b' ') == Ordering::Less);
+        must(compare_alphanumeric_with_ranks(b"Z", b"A", Some(&ranks), b' ') == Ordering::Less);
 
-        assert!(eval_collated_ord_min(&[], None, b' ').is_err());
-        assert!(eval_collated_ord_max(&[], None, b' ').is_err());
+        must(eval_collated_ord_min(&[], None, b' ').is_err());
+        must(eval_collated_ord_max(&[], None, b' ').is_err());
         let items: [&[u8]; 3] = [b"A", b"Z", b"A "];
-        assert_eq!(eval_collated_ord_min(&items, Some(&ranks), b' ')?, 2);
-        assert_eq!(eval_collated_ord_max(&items, None, b' ')?, 2);
-        assert_eq!(eval_collated_ord_max(&[b"Z", b"A"], None, b' ')?, 1);
-        Ok(())
+        must(eval_collated_ord_min(&items, Some(&ranks), b' ').ok() == Some(2));
+        must(eval_collated_ord_min(&items, None, b' ').ok() == Some(1));
+        must(eval_collated_ord_min(&[b"Z", b"A"], None, b' ').ok() == Some(2));
+        must(eval_collated_ord_max(&items, None, b' ').ok() == Some(2));
+        must(eval_collated_ord_max(&items, Some(&ranks), b' ').ok() == Some(1));
+        must(eval_collated_ord_max(&[b"Z", b"A"], Some(&ranks), b' ').ok() == Some(2));
+        must(eval_collated_ord_max(&[b"Z", b"A"], None, b' ').ok() == Some(1));
     }
 
-    /// Verifies `UTF-8` `CharUnitMode`, `FigurativeAll`, `INSPECT BACKWARD`, and `UTF-8` `UNSTRING`.
+    /// Verifies backward Unicode `INSPECT` `Leading`, `Trailing`, `Characters`, and short-`deltas` branches.
     #[test]
-    fn unicode_inspect_backward_figurative_all_and_utf8_unstring() -> coblang_common::Result<()> {
-        let u8_desc = MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 8 });
-        assert_eq!(
-            CharUnitMode::from_desc(Some(&u8_desc)),
-            CharUnitMode::Utf8Scalars
-        );
-
+    fn unicode_inspect_backward_tally_and_replace_edges() {
         let mut buf = *b"ABABXABYAB";
-        let mut deltas = [0_i64; 4];
+        let mut deltas = [0_i64; 2];
         execute_unicode_inspect_tally_replace_with_direction(
             &mut buf,
             CharUnitMode::Utf8Scalars,
@@ -1127,43 +1134,98 @@ mod m10e_tests {
                     before: None,
                 },
                 StagedTallyClause {
-                    counter_slot: 2,
-                    kind: InspectMatchKind::All,
+                    counter_slot: 1,
+                    kind: InspectMatchKind::Trailing,
                     pattern: StagedInspectOperand::FigurativeAll(Vec::new()),
                     after: Some(StagedInspectOperand::Bytes(b"NOPE".to_vec())),
                     before: None,
                 },
                 StagedTallyClause {
-                    counter_slot: 3,
+                    counter_slot: 5,
                     kind: InspectMatchKind::Characters,
-                    pattern: StagedInspectOperand::FigurativeAll(b"Q".to_vec()),
-                    after: Some(StagedInspectOperand::Bytes(b"X".to_vec())),
-                    before: Some(StagedInspectOperand::Bytes(b"Y".to_vec())),
+                    pattern: StagedInspectOperand::FigurativeAll(Vec::new()),
+                    after: Some(StagedInspectOperand::Bytes(b"Y".to_vec())),
+                    before: Some(StagedInspectOperand::Bytes(b"X".to_vec())),
                 },
             ],
-            &[StagedReplaceClause {
-                kind: InspectMatchKind::Leading,
-                pattern: StagedInspectOperand::Bytes(b"AB".to_vec()),
-                by: StagedInspectOperand::FigurativeAll(b"!".to_vec()),
-                after: Some(StagedInspectOperand::Bytes(b"Y".to_vec())),
-                before: Some(StagedInspectOperand::Bytes(b"X".to_vec())),
-            }],
+            &[
+                StagedReplaceClause {
+                    kind: InspectMatchKind::Leading,
+                    pattern: StagedInspectOperand::Bytes(b"AB".to_vec()),
+                    by: StagedInspectOperand::FigurativeAll(b"!".to_vec()),
+                    after: Some(StagedInspectOperand::Bytes(b"Y".to_vec())),
+                    before: Some(StagedInspectOperand::Bytes(b"X".to_vec())),
+                },
+                StagedReplaceClause {
+                    kind: InspectMatchKind::Characters,
+                    pattern: StagedInspectOperand::Bytes(b"Q".to_vec()),
+                    by: StagedInspectOperand::Bytes(b"?".to_vec()),
+                    after: Some(StagedInspectOperand::Bytes(b"Y".to_vec())),
+                    before: Some(StagedInspectOperand::Bytes(b"B".to_vec())),
+                },
+            ],
             &mut deltas,
             InspectDirection::Backward,
         );
-        assert_eq!(deltas, [1, 2, 0, 0]);
-        assert_eq!(&buf, b"ABABX!!YAB");
+        must(deltas == [1, 2]);
+        must(&buf == b"ABABX!!YAB");
+    }
 
-        let mut fwd = *b"ABCAB";
-        let mut df = [0_i64; 2];
+    /// Verifies backward `Leading` reaching `pos < ws + plen`, consumed truncation, and `pos < np`.
+    #[test]
+    fn unicode_inspect_backward_leading_overlap_edges() {
+        let mut lead_all = *b"ABAB";
+        let mut d_la = [0_i64; 1];
         execute_unicode_inspect_tally_replace_with_direction(
-            &mut fwd,
+            &mut lead_all,
+            CharUnitMode::Utf8Scalars,
+            &[StagedTallyClause {
+                counter_slot: 0,
+                kind: InspectMatchKind::Leading,
+                pattern: StagedInspectOperand::Bytes(b"AB".to_vec()),
+                after: None,
+                before: None,
+            }],
+            &[StagedReplaceClause {
+                kind: InspectMatchKind::Trailing,
+                pattern: StagedInspectOperand::Bytes(Vec::new()),
+                by: StagedInspectOperand::Bytes(b"Z".to_vec()),
+                after: None,
+                before: None,
+            }],
+            &mut d_la,
+            InspectDirection::Backward,
+        );
+        must(d_la == [2]);
+
+        let mut lead_stop = *b"XXAB";
+        let mut deltas_stop = [0_i64; 1];
+        execute_unicode_inspect_tally_replace_with_direction(
+            &mut lead_stop,
+            CharUnitMode::Utf8Scalars,
+            &[StagedTallyClause {
+                counter_slot: 0,
+                kind: InspectMatchKind::Leading,
+                pattern: StagedInspectOperand::Bytes(b"AB".to_vec()),
+                after: None,
+                before: None,
+            }],
+            &[],
+            &mut deltas_stop,
+            InspectDirection::Backward,
+        );
+        must(deltas_stop == [1]);
+
+        let mut skip_np = *b"XYZAB";
+        let mut d_np = [0_i64; 2];
+        execute_unicode_inspect_tally_replace_with_direction(
+            &mut skip_np,
             CharUnitMode::Utf8Scalars,
             &[
                 StagedTallyClause {
                     counter_slot: 0,
                     kind: InspectMatchKind::All,
-                    pattern: StagedInspectOperand::Bytes(b"A".to_vec()),
+                    pattern: StagedInspectOperand::Bytes(b"AB".to_vec()),
                     after: None,
                     before: None,
                 },
@@ -1174,67 +1236,328 @@ mod m10e_tests {
                     after: None,
                     before: None,
                 },
+            ],
+            &[],
+            &mut d_np,
+            InspectDirection::Backward,
+        );
+        must(d_np == [1, 0]);
+
+        let mut trunc_eff = *b"XYZAB";
+        let mut d_tr = [0_i64; 2];
+        execute_unicode_inspect_tally_replace_with_direction(
+            &mut trunc_eff,
+            CharUnitMode::Utf8Scalars,
+            &[
+                StagedTallyClause {
+                    counter_slot: 0,
+                    kind: InspectMatchKind::All,
+                    pattern: StagedInspectOperand::Bytes(b"B".to_vec()),
+                    after: None,
+                    before: None,
+                },
                 StagedTallyClause {
                     counter_slot: 1,
                     kind: InspectMatchKind::Leading,
-                    pattern: StagedInspectOperand::Bytes(b"LONGPAT".to_vec()),
+                    pattern: StagedInspectOperand::Bytes(b"AB".to_vec()),
+                    after: None,
+                    before: None,
+                },
+            ],
+            &[],
+            &mut d_tr,
+            InspectDirection::Backward,
+        );
+        must(d_tr == [1, 0]);
+    }
+
+    /// Verifies forward `Trailing`, `First`, `Leading` `pos > np`, and inverted window bounds.
+    #[test]
+    fn unicode_inspect_forward_trailing_edges() {
+        let u8_desc = MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 8 });
+        must(CharUnitMode::from_desc(Some(&u8_desc)) == CharUnitMode::Utf8Scalars);
+
+        let mut fwd = *b"ABABA";
+        let mut df = [0_i64; 1];
+        execute_unicode_inspect_tally_replace_with_direction(
+            &mut fwd,
+            CharUnitMode::Utf8Scalars,
+            &[
+                StagedTallyClause {
+                    counter_slot: 0,
+                    kind: InspectMatchKind::First,
+                    pattern: StagedInspectOperand::Bytes(Vec::new()),
+                    after: None,
+                    before: None,
+                },
+                StagedTallyClause {
+                    counter_slot: 0,
+                    kind: InspectMatchKind::First,
+                    pattern: StagedInspectOperand::Bytes(b"ZZ".to_vec()),
                     after: Some(StagedInspectOperand::Bytes(b"B".to_vec())),
                     before: Some(StagedInspectOperand::Bytes(b"A".to_vec())),
+                },
+                StagedTallyClause {
+                    counter_slot: 0,
+                    kind: InspectMatchKind::Trailing,
+                    pattern: StagedInspectOperand::FigurativeAll(Vec::new()),
+                    after: None,
+                    before: None,
+                },
+                StagedTallyClause {
+                    counter_slot: 5,
+                    kind: InspectMatchKind::Trailing,
+                    pattern: StagedInspectOperand::Bytes(b"A".to_vec()),
+                    after: None,
+                    before: None,
+                },
+                StagedTallyClause {
+                    counter_slot: 5,
+                    kind: InspectMatchKind::All,
+                    pattern: StagedInspectOperand::Bytes(b"AB".to_vec()),
+                    after: None,
+                    before: None,
+                },
+                StagedTallyClause {
+                    counter_slot: 0,
+                    kind: InspectMatchKind::Leading,
+                    pattern: StagedInspectOperand::Bytes(b"AB".to_vec()),
+                    after: None,
+                    before: None,
+                },
+            ],
+            &[
+                StagedReplaceClause {
+                    kind: InspectMatchKind::Trailing,
+                    pattern: StagedInspectOperand::FigurativeAll(Vec::new()),
+                    by: StagedInspectOperand::Bytes(b"Z".to_vec()),
+                    after: None,
+                    before: None,
+                },
+                StagedReplaceClause {
+                    kind: InspectMatchKind::Trailing,
+                    pattern: StagedInspectOperand::Bytes(b"YZWQR".to_vec()),
+                    by: StagedInspectOperand::Bytes(b"!!!!!".to_vec()),
+                    after: None,
+                    before: Some(StagedInspectOperand::Bytes(b"B".to_vec())),
+                },
+                StagedReplaceClause {
+                    kind: InspectMatchKind::Trailing,
+                    pattern: StagedInspectOperand::Bytes(b"BA".to_vec()),
+                    by: StagedInspectOperand::Bytes(b"xy".to_vec()),
+                    after: None,
+                    before: None,
+                },
+            ],
+            &mut df,
+            InspectDirection::Forward,
+        );
+        must(&fwd == b"Axyxy");
+
+        let mut short_first = *b"X";
+        let mut d_sf = [0_i64; 1];
+        execute_unicode_inspect_tally_replace_with_direction(
+            &mut short_first,
+            CharUnitMode::Utf8Scalars,
+            &[StagedTallyClause {
+                counter_slot: 0,
+                kind: InspectMatchKind::First,
+                pattern: StagedInspectOperand::Bytes(b"AB".to_vec()),
+                after: None,
+                before: None,
+            }],
+            &[],
+            &mut d_sf,
+            InspectDirection::Forward,
+        );
+        must(d_sf == [0]);
+    }
+
+    /// Verifies `CONVERTING` (`UTF-8` & `NationalUtf16Le`), backward/forward `Trailing` overlap, and `UTF-8` `UNSTRING`.
+    #[test]
+    fn unicode_inspect_converting_and_unstring_edges() {
+        let mut fwd_cons = *b"XBA";
+        let mut dc = [0_i64; 1];
+        execute_unicode_inspect_tally_replace_with_direction(
+            &mut fwd_cons,
+            CharUnitMode::Utf8Scalars,
+            &[],
+            &[
+                StagedReplaceClause {
+                    kind: InspectMatchKind::All,
+                    pattern: StagedInspectOperand::Bytes(b"B".to_vec()),
+                    by: StagedInspectOperand::Bytes(b"!".to_vec()),
+                    after: None,
+                    before: None,
+                },
+                StagedReplaceClause {
+                    kind: InspectMatchKind::Trailing,
+                    pattern: StagedInspectOperand::Bytes(b"BA".to_vec()),
+                    by: StagedInspectOperand::Bytes(b"??".to_vec()),
+                    after: None,
+                    before: None,
+                },
+            ],
+            &mut dc,
+            InspectDirection::Forward,
+        );
+        must(&fwd_cons == b"X!A");
+
+        let mut bwd_trail = *b"ABABC";
+        let mut db = [0_i64; 2];
+        execute_unicode_inspect_tally_replace_with_direction(
+            &mut bwd_trail,
+            CharUnitMode::Utf8Scalars,
+            &[
+                StagedTallyClause {
+                    counter_slot: 0,
+                    kind: InspectMatchKind::All,
+                    pattern: StagedInspectOperand::Bytes(b"BC".to_vec()),
+                    after: None,
+                    before: None,
                 },
                 StagedTallyClause {
                     counter_slot: 1,
                     kind: InspectMatchKind::Trailing,
-                    pattern: StagedInspectOperand::Bytes(b"B".to_vec()),
-                    after: Some(StagedInspectOperand::Bytes(b"B".to_vec())),
-                    before: Some(StagedInspectOperand::Bytes(b"A".to_vec())),
+                    pattern: StagedInspectOperand::Bytes(b"AB".to_vec()),
+                    after: None,
+                    before: None,
+                },
+                StagedTallyClause {
+                    counter_slot: 1,
+                    kind: InspectMatchKind::Leading,
+                    pattern: StagedInspectOperand::Bytes(b"LONGPATTERN".to_vec()),
+                    after: None,
+                    before: Some(StagedInspectOperand::Bytes(Vec::new())),
+                },
+                StagedTallyClause {
+                    counter_slot: 1,
+                    kind: InspectMatchKind::All,
+                    pattern: StagedInspectOperand::Bytes(b"A".to_vec()),
+                    after: Some(StagedInspectOperand::Bytes(b"TOOLONGPATTERN".to_vec())),
+                    before: None,
+                },
+                StagedTallyClause {
+                    counter_slot: 1,
+                    kind: InspectMatchKind::All,
+                    pattern: StagedInspectOperand::Bytes(b"A".to_vec()),
+                    after: None,
+                    before: Some(StagedInspectOperand::Bytes(b"Z".to_vec())),
                 },
             ],
             &[],
-            &mut df,
-            InspectDirection::Forward,
+            &mut db,
+            InspectDirection::Backward,
         );
-        execute_unicode_inspect_converting_with_direction(
+        must(db == [1, 2]);
+
+        let mut fwd = *b"Axyxy";
+        execute_unicode_inspect_converting(
             &mut fwd,
             CharUnitMode::Utf8Scalars,
-            &StagedInspectOperand::Bytes(b"AB".to_vec()),
-            &StagedInspectOperand::Bytes(b"ab".to_vec()),
+            &StagedInspectOperand::Bytes(b"Ax".to_vec()),
+            &StagedInspectOperand::Bytes(b"a".to_vec()),
             (None, None),
-            InspectDirection::Forward,
         );
-        assert_eq!(&fwd, b"abCab");
+        must(&fwd == b"axyxy");
 
+        let mut nat = [b'A', 0, b'B', 0];
+        execute_unicode_inspect_converting_with_direction(
+            &mut nat,
+            CharUnitMode::NationalUtf16Le,
+            &StagedInspectOperand::Bytes(vec![b'A', 0]),
+            &StagedInspectOperand::Bytes(vec![b'Z', 0]),
+            (None, None),
+            InspectDirection::Backward,
+        );
+        must(nat == [b'Z', 0, b'B', 0]);
+    }
+
+    /// Verifies `UTF-8` `step_unicode_unstring` success and destination/delimiter move-error propagation.
+    #[test]
+    fn unicode_unstring_step_and_error_edges() {
         let mut into1 = [0_u8; 2];
-        let mut into2 = [0_u8; 2];
         let mut d_out1 = [0_u8; 1];
-        let mut d_out2 = [0_u8; 1];
         let u2_desc = MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 2 });
         let u1_desc = MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 1 });
+        let ptr_desc = MoveFieldDesc::standard_gnu(HirType::BinaryInt {
+            byte_width: 0,
+            digits: coblang_common::DigitCount::ONE,
+            scale: coblang_common::ScaleFactor::ZERO,
+            sign: coblang_hir::Signedness::Unsigned,
+            endian: coblang_hir::BinaryEndianness::Native,
+            trunc: coblang_hir::TruncationPolicy::FullBinaryRange,
+        });
         let mut ptr1 = 1_i64;
         let c1 = step_unicode_unstring(
-            &['A', 'B', 'C', 'D'],
-            &[],
+            &['A', 'B', ',', 'C', 'D'],
+            &[(UnstringMatchMode::Single, vec![','])],
             &mut ptr1,
             (&mut into1, &u2_desc),
             Some((&mut d_out1, &u1_desc)),
-        )?;
-        assert_eq!((c1, ptr1), (2, 3));
-        let mut ptr2 = 1_i64;
-        let delims = [(UnstringMatchMode::Single, vec![','])];
-        let _ = step_unicode_unstring(
-            &['A', 'B', ',', 'C', 'D'],
-            &delims,
-            &mut ptr2,
-            (&mut into1, &u2_desc),
-            Some((&mut d_out1, &u1_desc)),
-        )?;
-        let _ = step_unicode_unstring(
-            &['A', 'B', ',', 'C', 'D'],
-            &delims,
-            &mut ptr2,
-            (&mut into2, &u2_desc),
-            Some((&mut d_out2, &u1_desc)),
-        )?;
-        assert_eq!((&into1, &into2), (b"AB", b"CD"));
-        Ok(())
+        );
+        must(c1.ok() == Some(2));
+        must(&into1 == b"AB");
+        must(&d_out1 == b",");
+
+        let mut short1 = [0_u8; 1];
+        let mut dshort1 = [0_u8; 1];
+        let mut p = 1_i64;
+        must(step_unicode_unstring(&['A'], &[], &mut p, (&mut short1, &ptr_desc), None).is_err());
+        let mut p2 = 1_i64;
+        must(
+            step_unicode_unstring(
+                &['A'],
+                &[],
+                &mut p2,
+                (&mut into1, &u2_desc),
+                Some((&mut dshort1, &ptr_desc)),
+            )
+            .is_err(),
+        );
+        let mut p3 = 1_i64;
+        must(
+            step_unicode_unstring(
+                &['A'],
+                &[(UnstringMatchMode::Single, vec![','])],
+                &mut p3,
+                (&mut short1, &ptr_desc),
+                None,
+            )
+            .is_err(),
+        );
+        let mut p4 = 1_i64;
+        must(
+            step_unicode_unstring(
+                &['A'],
+                &[(UnstringMatchMode::Single, vec![','])],
+                &mut p4,
+                (&mut into1, &u2_desc),
+                Some((&mut dshort1, &ptr_desc)),
+            )
+            .is_err(),
+        );
+        let mut p5 = 1_i64;
+        must(
+            step_unicode_unstring(
+                &['A', ','],
+                &[(UnstringMatchMode::Single, vec![','])],
+                &mut p5,
+                (&mut short1, &ptr_desc),
+                None,
+            )
+            .is_err(),
+        );
+        let mut p6 = 1_i64;
+        must(
+            step_unicode_unstring(
+                &['A', ','],
+                &[(UnstringMatchMode::Single, vec![','])],
+                &mut p6,
+                (&mut into1, &u2_desc),
+                Some((&mut dshort1, &ptr_desc)),
+            )
+            .is_err(),
+        );
     }
 }

@@ -114,7 +114,7 @@ pub unsafe extern "C" fn coblang_rt_accept(
 /// * `stdin_in` - Buffered standard input stream.
 /// * `stderr_out` - Standard error stream.
 /// * `host_env` - Host environment lookup closure.
-fn execute_console_field_accept(
+pub fn execute_console_field_accept(
     buf: &mut [u8],
     spec_bytes: &[u8],
     stdin_in: &mut dyn io::BufRead,
@@ -894,98 +894,109 @@ pub unsafe extern "C" fn coblang_rt_utf8_refmod_len(
     coblang_rt_core::field_ops::utf8_refmod_byte_length(bytes, byte_off, char_count)
 }
 
-#[cfg(test)]
-mod m10e_tests {
-    use core::ptr;
-
-    use coblang_decimal::PackedSignPolicy;
-    use coblang_hir::HirType;
-    use coblang_pic::MoveFieldDesc;
-    use coblang_rt_core::desc_codec::{RuntimeFieldSpec, encode_field_spec};
-
-    use super::{
-        coblang_rt_insp_begin, coblang_rt_insp_clear_win, coblang_rt_insp_convert,
-        coblang_rt_insp_exec, coblang_rt_insp_get_delta, coblang_rt_insp_push_replace,
-        coblang_rt_insp_push_tally, coblang_rt_insp_set_op, coblang_rt_insp_set_win,
-        coblang_rt_str_begin, coblang_rt_str_set_dst_spec, coblang_rt_utf8_refmod_len,
-        coblang_rt_utf8_refmod_off,
-    };
-
-    /// Verifies `INSPECT BACKWARD` C-ABI staging (`is_before == 2`), `str_set_dst_spec`, and UTF-8 refmod helpers.
-    #[test]
-    #[expect(
-        unsafe_code,
-        reason = "Unit test invoking audited M10 C-ABI functions."
-    )]
-    fn inspect_backward_abi_and_utf8_refmod_entrypoints() {
-        coblang_rt_insp_begin(1);
-        coblang_rt_insp_clear_win();
-        let pat = b"AB";
-        let by = b"XY";
-        let mut target = *b"ABXAB";
-        // SAFETY: Valid slices and null zero-length specs.
-        unsafe {
-            assert_eq!(
-                coblang_rt_insp_set_win(2, 1, ptr::null(), 0, ptr::null(), 0),
-                0
-            );
-            assert_eq!(
-                coblang_rt_insp_set_op(0, 0, pat.as_ptr(), pat.len(), ptr::null(), 0),
-                0
-            );
-            assert_eq!(
-                coblang_rt_insp_set_op(1, 0, by.as_ptr(), by.len(), ptr::null(), 0),
-                0
-            );
-            coblang_rt_insp_push_tally(0, 2);
-            coblang_rt_insp_push_replace(2);
-            assert_eq!(
-                coblang_rt_insp_exec(target.as_mut_ptr(), target.len(), ptr::null(), 0),
-                0
-            );
-            assert_eq!(coblang_rt_insp_get_delta(0), 1);
-            assert_eq!(&target, b"ABXXY");
-
-            assert_eq!(
-                coblang_rt_insp_set_win(2, 1, ptr::null(), 0, ptr::null(), 0),
-                0
-            );
-            assert_eq!(
-                coblang_rt_insp_set_op(0, 0, b"XY".as_ptr(), 2, ptr::null(), 0),
-                0
-            );
-            assert_eq!(
-                coblang_rt_insp_set_op(1, 0, b"xy".as_ptr(), 2, ptr::null(), 0),
-                0
-            );
-            assert_eq!(
-                coblang_rt_insp_convert(target.as_mut_ptr(), target.len(), ptr::null(), 0),
-                0
-            );
-            assert_eq!(&target, b"ABXxy");
-
-            coblang_rt_str_begin();
-            let u8_spec = encode_field_spec(&RuntimeFieldSpec {
-                desc: MoveFieldDesc::standard_gnu(HirType::Utf8 { byte_len: 4 }),
-                packed_sign_rule: PackedSignPolicy::Gnu,
-            });
-            assert_eq!(
-                coblang_rt_str_set_dst_spec(u8_spec.as_ptr(), u8_spec.len()),
-                0
-            );
-            assert_eq!(coblang_rt_str_set_dst_spec(ptr::null(), 1), -1);
-
-            let utf8_s = "aé中".as_bytes();
-            assert_eq!(
-                coblang_rt_utf8_refmod_off(utf8_s.as_ptr(), utf8_s.len(), 2),
-                1
-            );
-            assert_eq!(coblang_rt_utf8_refmod_off(ptr::null(), 1, 1), 0);
-            assert_eq!(
-                coblang_rt_utf8_refmod_len(utf8_s.as_ptr(), utf8_s.len(), 1, 2),
-                5
-            );
-            assert_eq!(coblang_rt_utf8_refmod_len(ptr::null(), 1, 0, 1), 0);
-        }
+/// Safe slice wrapper around [`coblang_rt_accept`] for non-omitted destination fields.
+///
+/// # Arguments
+///
+/// * `src_code` - [`RuntimeAcceptSource`] ABI integer code.
+/// * `dst` - Mutable destination field byte slice.
+/// * `spec` - Serialized [`coblang_rt_core::desc_codec::RuntimeFieldSpec`] slice.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Forwards validated `dst` and `spec` slices to `coblang_rt_accept`."
+)]
+pub fn accept_field_slice(src_code: i32, dst: &mut [u8], spec: &[u8]) -> i32 {
+    // SAFETY: `dst` is writable for `dst.len()` bytes and `spec` is readable for `spec.len()` bytes.
+    unsafe {
+        coblang_rt_accept(
+            src_code,
+            0,
+            dst.as_mut_ptr(),
+            dst.len(),
+            spec.as_ptr(),
+            spec.len(),
+        )
     }
+}
+
+/// Safe wrapper setting [`coblang_pic::InspectDirection`] via [`coblang_rt_insp_set_win`] (`is_before == 2`).
+///
+/// # Arguments
+///
+/// * `dir_code` - `0` for `Forward`, non-zero for `Backward`.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Calls `coblang_rt_insp_set_win(2, ...)` which ignores zero-length `(null, 0)` slice pointers."
+)]
+pub fn insp_set_direction_abi(dir_code: i32) -> i32 {
+    // SAFETY: When `is_before == 2`, `coblang_rt_insp_set_win` sets direction and returns immediately without dereferencing pointers.
+    unsafe { coblang_rt_insp_set_win(2, dir_code, core::ptr::null(), 0, core::ptr::null(), 0) }
+}
+
+/// Safe slice/null-probe wrapper around [`coblang_rt_str_set_dst_spec`].
+///
+/// Passing `None` supplies `(null, 1)` to exercise the C-ABI null-pointer guard safely.
+///
+/// # Arguments
+///
+/// * `spec` - Optional serialized destination [`coblang_rt_core::desc_codec::RuntimeFieldSpec`] slice.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Forwards valid slice or `(null, 1)` sentinel to `coblang_rt_str_set_dst_spec`."
+)]
+pub fn str_set_dst_spec_checked(spec: Option<&[u8]>) -> i32 {
+    let (ptr, len) = match spec {
+        Some(s) => (s.as_ptr(), s.len()),
+        None => (core::ptr::null(), 1),
+    };
+    // SAFETY: Either `s` is readable for `s.len()` bytes, or `ptr` is null which `read_raw_slice` rejects before dereferencing.
+    unsafe { coblang_rt_str_set_dst_spec(ptr, len) }
+}
+
+/// Safe slice/null-probe wrapper around [`coblang_rt_utf8_refmod_off`].
+///
+/// Passing `None` supplies `(null, 1)` to exercise the C-ABI null-pointer guard safely.
+///
+/// # Arguments
+///
+/// * `bytes` - Optional UTF-8 field byte slice.
+/// * `one_based_char` - 1-based scalar index.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Forwards valid slice or `(null, 1)` sentinel to `coblang_rt_utf8_refmod_off`."
+)]
+pub fn utf8_refmod_off_checked(bytes: Option<&[u8]>, one_based_char: i64) -> i64 {
+    let (ptr, len) = match bytes {
+        Some(s) => (s.as_ptr(), s.len()),
+        None => (core::ptr::null(), 1),
+    };
+    // SAFETY: Either `s` is readable for `s.len()` bytes, or `ptr` is null which `read_raw_slice` rejects before dereferencing.
+    unsafe { coblang_rt_utf8_refmod_off(ptr, len, one_based_char) }
+}
+
+/// Safe slice/null-probe wrapper around [`coblang_rt_utf8_refmod_len`].
+///
+/// Passing `None` supplies `(null, 1)` to exercise the C-ABI null-pointer guard safely.
+///
+/// # Arguments
+///
+/// * `bytes` - Optional UTF-8 field byte slice.
+/// * `byte_off` - 0-based starting byte offset.
+/// * `char_count` - Requested UTF-8 scalar count.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Forwards valid slice or `(null, 1)` sentinel to `coblang_rt_utf8_refmod_len`."
+)]
+pub fn utf8_refmod_len_checked(bytes: Option<&[u8]>, byte_off: i64, char_count: i64) -> i64 {
+    let (ptr, len) = match bytes {
+        Some(s) => (s.as_ptr(), s.len()),
+        None => (core::ptr::null(), 1),
+    };
+    // SAFETY: Either `s` is readable for `s.len()` bytes, or `ptr` is null which `read_raw_slice` rejects before dereferencing.
+    unsafe { coblang_rt_utf8_refmod_len(ptr, len, byte_off, char_count) }
 }

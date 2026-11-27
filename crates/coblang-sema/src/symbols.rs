@@ -1024,21 +1024,41 @@ pub fn validate_compilation_group_definitions(
     }
 }
 
+/// Entry-point role of a compiled COBOL program unit (`-x` executable main vs callable module).
+#[derive(Clone, Copy)]
+pub enum ProgramEntryRole {
+    /// Outermost executable main entry point (`-x`).
+    ExecutableMain,
+    /// Callable subprogram or dynamically loadable module (`-m`).
+    Subprogram,
+}
+
+/// Form of the `PROCEDURE DIVISION RETURNING` header clause.
+#[derive(Clone, Copy)]
+pub enum ReturningHeaderClause {
+    /// Named returning data item or no `OMITTED` keyword.
+    NamedOrAbsent,
+    /// Explicit `RETURNING OMITTED` / `RETURNING NOTHING`.
+    Omitted,
+}
+
 /// Validates `PROCEDURE DIVISION RETURNING OMITTED` on an executable main program (`syn_definition/0023`).
 ///
 /// # Arguments
 ///
-/// * `is_executable_main` - Whether compilation targets an executable main entry point.
-/// * `returning_omitted` - Whether `RETURNING OMITTED` / `RETURNING NOTHING` was specified.
+/// * `entry_role` - Executable main vs callable subprogram compilation role.
+/// * `returning_clause` - Whether `RETURNING OMITTED` / `RETURNING NOTHING` was specified.
 /// * `proc_span` - `PROCEDURE DIVISION` header span.
 /// * `sink` - Diagnostic sink.
 pub fn validate_main_program_returning_omitted(
-    is_executable_main: bool,
-    returning_omitted: bool,
+    entry_role: ProgramEntryRole,
+    returning_clause: ReturningHeaderClause,
     proc_span: SourceSpan,
     sink: &mut DiagnosticSink,
 ) {
-    if is_executable_main && returning_omitted {
+    if matches!(entry_role, ProgramEntryRole::ExecutableMain)
+        && matches!(returning_clause, ReturningHeaderClause::Omitted)
+    {
         sink.emit(Diagnostic::error(
             DiagnosticCode::E0007InvalidLayout,
             Some(proc_span),
@@ -1107,7 +1127,7 @@ fn validate_program_unit_definitions(
             ret_sym,
             &prog.procedure.header.using_params,
             &prog.data,
-            false,
+            ReturningSectionPolicy::AnyDataSection,
             proc_sp,
             interner,
             sink,
@@ -1240,7 +1260,7 @@ fn validate_function_unit_definitions(
             ret_sym,
             &func.procedure.header.using_params,
             &func.data,
-            true,
+            ReturningSectionPolicy::LinkageOnly,
             proc_sp,
             interner,
             sink,
@@ -1254,6 +1274,15 @@ fn validate_function_unit_definitions(
     }
 }
 
+/// Data-section placement requirement for a `PROCEDURE DIVISION RETURNING` item.
+#[derive(Clone, Copy)]
+enum ReturningSectionPolicy {
+    /// `PROGRAM-ID`: returning item may reside in `LINKAGE`, `WORKING-STORAGE`, or `LOCAL-STORAGE`.
+    AnyDataSection,
+    /// `FUNCTION-ID`: returning item must reside in `LINKAGE SECTION`.
+    LinkageOnly,
+}
+
 /// Validates `PROCEDURE DIVISION RETURNING ret_sym` linkage, level, `OCCURS`, `REDEFINES`, and `USING` rules (`syn_definition/0025`).
 ///
 /// # Arguments
@@ -1261,7 +1290,7 @@ fn validate_function_unit_definitions(
 /// * `ret_sym` - `RETURNING` target symbol.
 /// * `using_params` - Formal `USING` parameters of the `PROCEDURE DIVISION`.
 /// * `data` - Unit `DATA DIVISION`.
-/// * `require_linkage` - Whether `ret_sym` must reside in `LINKAGE SECTION` (`true` for `FUNCTION-ID`).
+/// * `section_policy` - Whether `ret_sym` must reside in `LINKAGE SECTION`.
 /// * `proc_span` - `PROCEDURE DIVISION` header span for diagnostics.
 /// * `interner` - Symbol interner.
 /// * `sink` - Diagnostic sink.
@@ -1269,7 +1298,7 @@ fn validate_returning_target_item(
     ret_sym: SymbolId,
     using_params: &[coblang_syntax::ast::UsingParam],
     data: &coblang_syntax::ast::DataDivision,
-    require_linkage: bool,
+    section_policy: ReturningSectionPolicy,
     proc_span: SourceSpan,
     interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
@@ -1291,7 +1320,7 @@ fn validate_returning_target_item(
         .iter()
         .chain(&data.local_storage)
         .find(|e| e.name == coblang_syntax::ast::DataEntryName::Named(ret_sym));
-    if require_linkage && linkage_hit.is_none() {
+    if matches!(section_policy, ReturningSectionPolicy::LinkageOnly) && linkage_hit.is_none() {
         sink.emit(Diagnostic::error(
             DiagnosticCode::E0007InvalidLayout,
             Some(proc_span),
@@ -1650,9 +1679,24 @@ mod tests {
         );
     }
 
-    /// Exercises `resolve_procedure_in_section` local disambiguation and `-Wgoto-section` warnings.
-    #[test]
-    fn resolve_procedure_in_section_and_goto_warnings() {
+    /// Fixture bundle for sectioned procedure-resolution tests.
+    struct SectionedProcFixture {
+        /// Populated symbol interner.
+        interner: SymbolInterner,
+        /// Populated symbol table.
+        symtab: SymbolTable,
+        /// Root scope ID.
+        scope: ScopeId,
+        /// Section symbols `[S-1, S-2, S-3]`.
+        secs: [SymbolId; 3],
+        /// Paragraph symbols `[L, E-2, U-PARA, NO-SUCH-PARA]`.
+        paras: [SymbolId; 4],
+        /// Expected resolved [`ProcedureId`]s `[proc_local, proc_sec2, proc_ext2, proc_unsec]`.
+        ids: [ProcedureId; 4],
+    }
+
+    /// Constructs a [`SectionedProcFixture`] with multiple sections and duplicate paragraph names.
+    fn build_sectioned_proc_fixture() -> SectionedProcFixture {
         let mut interner = SymbolInterner::new();
         let mut symtab = SymbolTable::default();
         let scope = symtab.create_scope(None);
@@ -1707,13 +1751,29 @@ mod tests {
                 },
             ]);
         }
+        SectionedProcFixture {
+            interner,
+            symtab,
+            scope,
+            secs: [s1, s2, s3],
+            paras: [l_sym, e2, unsec, undef],
+            ids: [proc_local, proc_sec2, proc_ext2, proc_unsec],
+        }
+    }
 
+    /// Exercises `resolve_procedure_in_section` local section disambiguation and cross-section `GO TO` warnings.
+    #[test]
+    fn resolve_procedure_local_disambiguation() {
+        let fx = build_sectioned_proc_fixture();
+        let [s1, s2, s3] = fx.secs;
+        let [l_sym, _, _, _] = fx.paras;
+        let [proc_local, proc_sec2, _, _] = fx.ids;
         let mut pol = WarningPolicy::new();
         let _ = pol.apply_cli_flag("-Wall");
         let _ = pol.apply_cli_flag("-Wunreachable");
         let mut sink = DiagnosticSink::new(pol, 100);
         assert!(
-            symtab
+            fx.symtab
                 .resolve_procedure_in_section(
                     ScopeId::new(99),
                     l_sym,
@@ -1721,143 +1781,247 @@ mod tests {
                     None,
                     false,
                     sp(),
-                    &interner,
+                    &fx.interner,
                     &mut sink
                 )
                 .is_none()
         );
         assert_eq!(
-            symtab.resolve_procedure_in_section(
-                scope,
+            fx.symtab.resolve_procedure_in_section(
+                fx.scope,
                 l_sym,
                 Some(s1),
                 Some(s3),
                 false,
                 sp(),
-                &interner,
+                &fx.interner,
                 &mut sink
             ),
             Some(proc_local)
         );
         assert_eq!(
-            symtab.resolve_procedure_in_section(
-                scope,
+            fx.symtab.resolve_procedure_in_section(
+                fx.scope,
                 l_sym,
                 None,
                 Some(s1),
                 true,
                 sp(),
-                &interner,
+                &fx.interner,
                 &mut sink
             ),
             Some(proc_local)
         );
-        let _ = symtab.resolve_procedure_in_section(
-            scope,
+        let _ = fx.symtab.resolve_procedure_in_section(
+            fx.scope,
             l_sym,
             None,
             None,
             false,
             sp(),
-            &interner,
+            &fx.interner,
             &mut sink,
         );
-        let _ = symtab.resolve_procedure_in_section(
-            scope,
+        let _ = fx.symtab.resolve_procedure_in_section(
+            fx.scope,
             s1,
             None,
             Some(s1),
             true,
             sp(),
-            &interner,
+            &fx.interner,
             &mut sink,
         );
         assert_eq!(
-            symtab.resolve_procedure_in_section(
-                scope,
+            fx.symtab.resolve_procedure_in_section(
+                fx.scope,
                 s2,
                 None,
                 Some(s1),
                 true,
                 sp(),
-                &interner,
+                &fx.interner,
                 &mut sink
             ),
             Some(proc_sec2)
         );
+    }
+
+    /// Exercises `resolve_procedure_in_section` foreign/unsectioned `GO TO`, ambiguity, undefined, and duplicate targets.
+    #[test]
+    fn resolve_procedure_ambiguity_and_duplicates() {
+        let mut fx = build_sectioned_proc_fixture();
+        let [s1, _, s3] = fx.secs;
+        let [l_sym, e2, unsec, undef] = fx.paras;
+        let [_, _, proc_ext2, proc_unsec] = fx.ids;
+        let mut pol = WarningPolicy::new();
+        let _ = pol.apply_cli_flag("-Wall");
+        let mut sink = DiagnosticSink::new(pol, 100);
         assert_eq!(
-            symtab.resolve_procedure_in_section(
-                scope,
+            fx.symtab.resolve_procedure_in_section(
+                fx.scope,
                 e2,
                 None,
                 Some(s1),
                 true,
                 sp(),
-                &interner,
+                &fx.interner,
                 &mut sink
             ),
             Some(proc_ext2)
         );
         assert_eq!(
-            symtab.resolve_procedure_in_section(
-                scope,
+            fx.symtab.resolve_procedure_in_section(
+                fx.scope,
                 unsec,
                 None,
                 Some(s1),
                 true,
                 sp(),
-                &interner,
+                &fx.interner,
                 &mut sink
             ),
             Some(proc_unsec)
         );
-        let _ = symtab.resolve_procedure_in_section(
-            scope,
+        let _ = fx.symtab.resolve_procedure_in_section(
+            fx.scope,
             l_sym,
             None,
             Some(s3),
             false,
             sp(),
-            &interner,
+            &fx.interner,
             &mut sink,
         );
-        let _ = symtab.resolve_procedure_in_section(
-            scope,
+        let _ = fx.symtab.resolve_procedure_in_section(
+            fx.scope,
             undef,
             None,
             Some(s1),
             true,
             sp(),
-            &interner,
+            &fx.interner,
             &mut sink,
         );
-        let _ = symtab.resolve_procedure_in_section(
-            scope,
+        let _ = fx.symtab.resolve_procedure_in_section(
+            fx.scope,
             undef,
             None,
             Some(s1),
             false,
             sp(),
-            &interner,
+            &fx.interner,
             &mut sink,
         );
-        for sc in &mut symtab.scopes {
+        for sc in &mut fx.symtab.scopes {
             sc.procedures.push(ProcedureEntry {
                 id: ProcedureId::new(7),
                 name: l_sym,
                 section: Some(s1),
             });
         }
-        let _ = symtab.resolve_procedure_in_section(
-            scope,
+        let _ = fx.symtab.resolve_procedure_in_section(
+            fx.scope,
             l_sym,
             Some(s1),
             Some(s1),
             false,
             sp(),
-            &interner,
+            &fx.interner,
             &mut sink,
         );
+        assert!(sink.has_errors());
+    }
+
+    /// Exercises all exact/partial/ambiguous/global/qualifier branches of `lookup_symbol_status`.
+    #[test]
+    fn lookup_symbol_status_all_branches() {
+        let mut interner = SymbolInterner::new();
+        let mut symtab = SymbolTable::default();
+        let parent = symtab.create_scope(None);
+        let child = symtab.create_scope(Some(parent));
+        let leaf = sym(&mut interner, "FLD");
+        let q1 = sym(&mut interner, "GRP-A");
+        let q2 = sym(&mut interner, "GRP-B");
+        let g_const = sym(&mut interner, "G-CONST");
+        symtab.insert_group_global_constant(g_const, HirConstValue::Bytes(vec![b'7']));
+
+        symtab.insert_symbol(
+            parent,
+            leaf,
+            SymbolCandidate {
+                target: ResolvedSymbol::DataItem(DataItemId::new(1)),
+                qualifiers: vec![q1],
+                visibility: GlobalVisibility::Local,
+            },
+        );
+        symtab.insert_symbol(
+            parent,
+            leaf,
+            SymbolCandidate {
+                target: ResolvedSymbol::DataItem(DataItemId::new(2)),
+                qualifiers: vec![q2],
+                visibility: GlobalVisibility::Global,
+            },
+        );
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+        assert!(
+            symtab
+                .resolve_symbol(ScopeId::new(99), leaf, &[], sp(), &interner, &mut sink)
+                .is_none()
+        );
+        assert_eq!(
+            symtab.resolve_symbol(child, leaf, &[q2], sp(), &interner, &mut sink),
+            Some(ResolvedSymbol::DataItem(DataItemId::new(2)))
+        );
+        assert_eq!(
+            symtab.resolve_symbol(child, leaf, &[], sp(), &interner, &mut sink),
+            Some(ResolvedSymbol::DataItem(DataItemId::new(2)))
+        );
+        assert!(
+            symtab
+                .resolve_symbol(child, leaf, &[q1], sp(), &interner, &mut sink)
+                .is_none()
+        );
+        assert_eq!(
+            symtab.resolve_symbol(child, g_const, &[], sp(), &interner, &mut sink),
+            Some(ResolvedSymbol::Constant(HirConstValue::Bytes(vec![b'7'])))
+        );
+        assert!(
+            symtab
+                .resolve_symbol(child, g_const, &[q1], sp(), &interner, &mut sink)
+                .is_none()
+        );
+
+        symtab.insert_symbol(
+            child,
+            leaf,
+            SymbolCandidate {
+                target: ResolvedSymbol::DataItem(DataItemId::new(3)),
+                qualifiers: vec![q1],
+                visibility: GlobalVisibility::Local,
+            },
+        );
+        symtab.insert_symbol(
+            child,
+            leaf,
+            SymbolCandidate {
+                target: ResolvedSymbol::DataItem(DataItemId::new(4)),
+                qualifiers: vec![q2],
+                visibility: GlobalVisibility::Local,
+            },
+        );
+        let _ = symtab.resolve_symbol(child, leaf, &[], sp(), &interner, &mut sink);
+        symtab.insert_symbol(
+            child,
+            leaf,
+            SymbolCandidate {
+                target: ResolvedSymbol::DataItem(DataItemId::new(5)),
+                qualifiers: vec![q1],
+                visibility: GlobalVisibility::Local,
+            },
+        );
+        let _ = symtab.resolve_symbol(child, leaf, &[q1], sp(), &interner, &mut sink);
     }
 
     /// Exercises `validate_compilation_group_definitions` on C keywords, `COMMON`, nested collisions, and `PROGRAM-ID` identifiers.
@@ -1921,9 +2085,24 @@ END CLASS C-DUMMY.
         let mut sink = DiagnosticSink::new(pol, 200);
         validate_compilation_group_definitions(&grp, Some("short"), &interner, &mut sink);
         validate_compilation_group_definitions(&grp, Some("ok_stem"), &interner, &mut sink);
-        validate_main_program_returning_omitted(true, true, sp(), &mut sink);
-        validate_main_program_returning_omitted(true, false, sp(), &mut sink);
-        validate_main_program_returning_omitted(false, true, sp(), &mut sink);
+        validate_main_program_returning_omitted(
+            ProgramEntryRole::ExecutableMain,
+            ReturningHeaderClause::Omitted,
+            sp(),
+            &mut sink,
+        );
+        validate_main_program_returning_omitted(
+            ProgramEntryRole::ExecutableMain,
+            ReturningHeaderClause::NamedOrAbsent,
+            sp(),
+            &mut sink,
+        );
+        validate_main_program_returning_omitted(
+            ProgramEntryRole::Subprogram,
+            ReturningHeaderClause::Omitted,
+            sp(),
+            &mut sink,
+        );
         let long_id = "A".repeat(35);
         for bad_id in [
             "",

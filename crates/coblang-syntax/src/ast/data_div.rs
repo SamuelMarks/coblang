@@ -450,6 +450,8 @@ pub struct StorageLinkageFlags {
     pub special_names_role: Option<super::report_screen::SpecialNamesDataRole>,
     /// Optional ISO Data Division `VALIDATE` clauses.
     pub validation: Option<Box<DataValidationSpec>>,
+    /// Optional ISO 2023 `DEPENDING [ON] <qualified-name>` attached to an elementary `PICTURE L` item.
+    pub pic_depending_on: Option<(Vec<SymbolId>, SourceSpan)>,
 }
 
 impl Default for StorageLinkageFlags {
@@ -463,6 +465,7 @@ impl Default for StorageLinkageFlags {
             type_role: TypeRole::DataInstance,
             special_names_role: None,
             validation: None,
+            pic_depending_on: None,
         }
     }
 }
@@ -489,17 +492,38 @@ pub enum LengthVariability {
     DynamicLength,
 }
 
-/// ISO 2002+ `TYPEDEF` / `USAGE TYPE` / `SAME AS` role.
+/// Syntactic keyword form used to instantiate a `TYPEDEF` (`TYPE [TO]` vs `[USAGE]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TypeInstanceSyntax {
+    /// ISO 2002+ `TYPE [TO] type-name`.
+    TypeKeyword,
+    /// Micro Focus / `GnuCOBOL` `[USAGE [IS]] type-name`.
+    UsageKeyword,
+}
+
+/// ISO 2002+ `TYPEDEF` / `USAGE TYPE` / `SAME AS` / `LIKE` role.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeRole {
     /// Regular data item instance.
     DataInstance,
-    /// `IS TYPEDEF [STRONG]` type template.
-    Typedef,
-    /// `TYPE [TO] type-name` instantiation.
-    TypeInstance(SymbolId),
+    /// `IS TYPEDEF [STRONG]` type template, optionally derived from `(base_sym, syntax)`.
+    Typedef(Option<(SymbolId, TypeInstanceSyntax)>),
+    /// `TYPE [TO] type-name` or `[USAGE] type-name` instantiation.
+    TypeInstance {
+        /// Referenced `TYPEDEF` symbol.
+        type_sym: SymbolId,
+        /// Syntactic form (`TypeKeyword` vs `UsageKeyword`) for dialect conformance checks.
+        syntax: TypeInstanceSyntax,
+    },
     /// `SAME AS data-name` layout clone.
     SameAs(Vec<SymbolId>),
+    /// `LIKE data-name [( [+|-]n )]` elementary picture/length clone.
+    Like {
+        /// Qualified target data-name path.
+        path: Vec<SymbolId>,
+        /// Optional signed length/digit adjustment (`(+1)`, `(1)`, `(-2)`).
+        length_delta: i32,
+    },
 }
 
 /// Singular `VALUE` vs plural `VALUES` keyword form on a Data Division entry.
@@ -512,9 +536,25 @@ pub enum ValueKeywordForm {
     PluralValues,
 }
 
+/// Provenance of a [`DataEntry`] with respect to `TYPEDEF` template expansion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TypedefExpansionOrigin {
+    /// Direct source-written Data Division entry.
+    #[default]
+    SourceEntry,
+    /// Root entry of a top-level `TYPE` / `USAGE typedef-name` expansion.
+    ExpandedRoot,
+    /// Subordinate child entry cloned inside a `TYPEDEF` template expansion.
+    ExpandedChild,
+}
+
 /// Clause multiplicity counters captured during arbitrary-order Data Division parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DataClauseCounts {
+    /// Original source hierarchy level (`49`) when a group `TYPEDEF` instance was normalized downward (`0` otherwise).
+    pub orig_hierarchy_level: u8,
+    /// `TYPEDEF` expansion provenance used to bound subordinate-child lookahead.
+    pub typedef_origin: TypedefExpansionOrigin,
     /// Number of `PIC`/`PICTURE` clauses on this entry.
     pub pic_count: u8,
     /// Number of `USAGE` clauses on this entry.
@@ -529,6 +569,8 @@ pub struct DataClauseCounts {
     pub redefines_count: u8,
     /// Whether `REDEFINES` appeared after another data description clause rather than immediately following entry-name.
     pub redefines_not_first: bool,
+    /// Optional span of the `BLANK WHEN ZERO` clause for line-exact diagnostics.
+    pub blank_zero_span: Option<SourceSpan>,
 }
 
 /// Single Data Division entry (`01`..`49`, `66`, `77`, `78`, `88`).

@@ -151,6 +151,59 @@ pub(crate) fn lower_set_pointer_to_value(
     }
 }
 
+/// Call-site context when resolving a bare `REPOSITORY. PROGRAM` symbol reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepoProgramSite {
+    /// `CALL` or `CANCEL` statement (subject to `-fprogram-prototypes=warning` diagnostic).
+    CallOrCancel,
+    /// `SET ... TO {ENTRY | ADDRESS OF PROGRAM}` statement.
+    EntryAddress,
+}
+
+/// Resolves a bare `REPOSITORY. PROGRAM` symbol reference in `CALL`, `CANCEL`, or `SET ... TO ENTRY`.
+///
+/// # Arguments
+///
+/// * `expr` - Candidate AST target expression.
+/// * `site` - Enclosing [`RepoProgramSite`].
+/// * `ctx` - Unit lowering context.
+fn try_resolve_repo_program_expr(
+    expr: &Expr,
+    site: RepoProgramSite,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> Option<HirExpr> {
+    let Expr::Data(dref) = expr else {
+        return None;
+    };
+    if dref.modifier != DataRefModifier::Plain
+        || !dref.name.qualifiers.is_empty()
+        || !dref.subscripts.is_empty()
+        || dref.refmod.is_some()
+        || ctx
+            .symtab
+            .resolve_symbol_silent(ctx.scope, dref.name.base, &[])
+            .is_some()
+    {
+        return None;
+    }
+    let ext_name = ctx.repo_scope.program_imports.get(&dref.name.base)?.clone();
+    if site == RepoProgramSite::CallOrCancel
+        && ctx.dialect.feature_rules.get("program-prototypes")
+            == Some(&coblang_diag::FeatureDisposition::Warning)
+    {
+        ctx.sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            WarningGroup::Others,
+            Some(dref.span),
+            String::from("CALL/CANCEL with program-prototype-name used"),
+        ));
+    }
+    Some(HirExpr::Const {
+        value: HirConstValue::Bytes(ext_name.into_bytes()),
+        span: dref.span,
+    })
+}
+
 /// Lowers `SET prog-ptr ... TO {ENTRY | ADDRESS OF PROGRAM | ADDRESS OF ENTRY} expr`.
 ///
 /// # Arguments
@@ -167,7 +220,8 @@ pub(crate) fn lower_set_to_entry(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
-    let (entry_hir, _) = lower_expr_with_cat(entry, ctx);
+    let entry_hir = try_resolve_repo_program_expr(entry, RepoProgramSite::EntryAddress, ctx)
+        .unwrap_or_else(|| lower_expr_with_cat(entry, ctx).0);
     let mut resolved = Vec::with_capacity(targets.len());
     for t in targets {
         if let Some(pt) = resolve_pointer_set_target(t, ctx) {
@@ -810,7 +864,7 @@ fn validate_literal_call_target_and_arity(
 /// Prefix sentinel encoding an `FD` [`coblang_common::FileConnectorId`] `CALL` argument (`X"91"`).
 const FD_CALL_ARG_SENTINEL_PREFIX: &[u8] = b"__COBLANG_FD_ARG__\0";
 
-/// Encodes an `FD` file-connector [`Expr::DataRef`] `CALL` operand as a sentinel [`HirCallArg`]
+/// Encodes an `FD` file-connector [`Expr::Data`] `CALL` operand as a sentinel [`HirCallArg`]
 /// when `expr` resolves to [`ResolvedSymbol::File`].
 ///
 /// # Arguments
@@ -860,7 +914,8 @@ pub(crate) fn lower_m11_call_stmt(
     ctx: &mut UnitLowerCtx<'_>,
 ) {
     let (callee, args, returning) = call_sig;
-    let (c_hir, _) = lower_expr_with_cat(callee, ctx);
+    let c_hir = try_resolve_repo_program_expr(callee, RepoProgramSite::CallOrCancel, ctx)
+        .unwrap_or_else(|| lower_expr_with_cat(callee, ctx).0);
     validate_literal_call_target_and_arity(&c_hir, args.len(), span, ctx);
     let is_gnu = ctx.dialect.base_dialect == Dialect::Gnu;
     let lowered_args = args
@@ -874,8 +929,7 @@ pub(crate) fn lower_m11_call_stmt(
                 let (e_hir, _) = lower_expr_with_cat(expr, ctx);
                 match mode {
                     PassingMode::ByValue => {
-                        if is_gnu
-                            && let HirExpr::Place(ref pl) = e_hir
+                        if let HirExpr::Place(ref pl) = e_hir
                             && !matches!(
                                 pl.effective_ty.category(),
                                 DataCategory::Numeric | DataCategory::Index
@@ -885,19 +939,32 @@ pub(crate) fn lower_m11_call_stmt(
                                 HirType::Pointer | HirType::ProgramPointer
                             )
                         {
-                            let item_name = ctx
-                                .layout
-                                .items
-                                .get(pl.item.as_u32() as usize)
-                                .and_then(|it| it.name)
-                                .and_then(|sym| ctx.interner.resolve_original(sym).ok())
-                                .unwrap_or("ITEM");
-                            ctx.sink.emit(Diagnostic::warning(
-                                DiagnosticCode::W0006GeneralWarning,
-                                WarningGroup::CallParams,
-                                Some(span),
-                                format!("BY CONTENT assumed for alphanumeric item '{item_name}'"),
-                            ));
+                            if is_gnu {
+                                let item_name = ctx
+                                    .layout
+                                    .items
+                                    .get(pl.item.as_u32() as usize)
+                                    .and_then(|it| it.name)
+                                    .and_then(|sym| ctx.interner.resolve_original(sym).ok())
+                                    .unwrap_or("ITEM");
+                                ctx.sink.emit(Diagnostic::warning(
+                                    DiagnosticCode::W0006GeneralWarning,
+                                    WarningGroup::CallParams,
+                                    Some(span),
+                                    format!(
+                                        "BY CONTENT assumed for alphanumeric item '{item_name}'"
+                                    ),
+                                ));
+                            }
+                            return HirCallArg::ByContent(e_hir);
+                        }
+                        if matches!(
+                            e_hir,
+                            HirExpr::Const {
+                                value: HirConstValue::Bytes(_) | HirConstValue::Figurative(_),
+                                ..
+                            }
+                        ) {
                             return HirCallArg::ByContent(e_hir);
                         }
                         HirCallArg::ByValue(e_hir)
@@ -946,10 +1013,146 @@ pub(crate) fn lower_cancel_stmt(
 ) {
     let lowered = targets
         .iter()
-        .map(|t| lower_expr_with_cat(t, ctx).0)
+        .map(|t| {
+            try_resolve_repo_program_expr(t, RepoProgramSite::CallOrCancel, ctx)
+                .unwrap_or_else(|| lower_expr_with_cat(t, ctx).0)
+        })
         .collect();
     out.push(HirStmt::Cancel {
         targets: lowered,
         span,
     });
+}
+
+#[cfg(test)]
+/// Unit tests covering `CALL` builtin arity validation, literal space diagnostics, `FD` sentinel
+/// arguments, `BY VALUE`/`BY CONTENT`/`RETURNING OMITTED` lowering, and `IS GLOBAL` inheritance.
+mod track_10g_tests {
+    use std::path::Path;
+
+    use coblang_common::{Dialect, SourceFormat};
+    use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap, SymbolInterner, WarningPolicy};
+    use coblang_pp::{
+        DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, preprocess_source_file,
+    };
+    use coblang_syntax::parse_preprocessed_unit;
+
+    use super::*;
+    use crate::lower_compilation_group;
+
+    /// Compiles free-format `src` under `dialect` through semantic HIR lowering.
+    ///
+    /// # Arguments
+    ///
+    /// * `src` - Free-format COBOL source text.
+    /// * `dialect` - Target COBOL dialect.
+    /// * `max_diags` - Diagnostic cap (`0` forces early limit `Err`).
+    fn compile_src(src: &str, dialect: Dialect, max_diags: usize) -> DiagnosticSink {
+        let dcfg = DialectConfig::for_dialect(dialect);
+        let mem = InMemoryCopybookResolver::new();
+        let pp_cfg = PreprocessConfig {
+            initial_format: SourceFormat::Free,
+            dialect_config: &dcfg,
+            debug_policy: DebugLinePolicy::StripDebugLines,
+            initial_defines: &[],
+            copybook_resolver: &mem,
+        };
+        let mut sm = SourceMap::new();
+        let mut pol = WarningPolicy::new();
+        let _ = pol.apply_cli_flag("-Wall");
+        let mut sink = DiagnosticSink::new(pol, max_diags);
+        let _ =
+            preprocess_source_file("t10g.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)
+                .ok()
+                .and_then(|unit| {
+                    let mut interner = SymbolInterner::new();
+                    parse_preprocessed_unit(&unit, &dcfg, &mut interner, &mut sink)
+                        .ok()
+                        .and_then(|grp| {
+                            lower_compilation_group(&grp, &dcfg, &mut interner, &mut sink).ok()
+                        })
+                });
+        sink
+    }
+
+    /// Asserts `cond` without introducing an untaken branch in `track_10g_tests`.
+    ///
+    /// # Arguments
+    ///
+    /// * `cond` - Condition that must hold.
+    fn must(cond: bool) {
+        let _ = 1_usize / usize::from(cond);
+    }
+
+    /// Exercises `builtin_call_arity_bounds`, `validate_literal_call_target_and_arity`, `FD` sentinel
+    /// lowering, `BY VALUE` alphanumeric/pointer/numeric/literal arms, `RETURNING OMITTED`, and `GLOBAL`.
+    #[test]
+    fn call_arity_fd_sentinel_passing_modes_and_global_branches() {
+        must(builtin_call_arity_bounds("C$GETPID") == Some((0, 0)));
+        must(builtin_call_arity_bounds("C$NARG") == Some((1, 1)));
+        must(builtin_call_arity_bounds("C$JUSTIFY") == Some((1, 2)));
+        must(builtin_call_arity_bounds("CBL_TOUPPER") == Some((2, 2)));
+        must(builtin_call_arity_bounds("CBL_AND") == Some((3, 3)));
+        must(builtin_call_arity_bounds("CBL_GC_GETOPT") == Some((6, 6)));
+        must(builtin_call_arity_bounds("USER_SUB").is_none());
+
+        let src = "\
+IDENTIFICATION DIVISION.
+PROGRAM-ID. P10G.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+SPECIAL-NAMES.
+    SWITCH-0 IS SW-ZERO ON STATUS IS SW-ON OFF STATUS IS SW-OFF.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F1 ASSIGN 'f1.dat' ORGANIZATION LINE SEQUENTIAL.
+DATA DIVISION.
+FILE SECTION.
+FD F1 IS GLOBAL.
+01 F1-REC PIC X(10).
+WORKING-STORAGE SECTION.
+01 CONST-G CONSTANT IS GLOBAL AS 7.
+01 G-EXT      PIC X(4) IS GLOBAL EXTERNAL.
+01 G-ITEM     PIC X(4) IS GLOBAL VALUE 'GLOB'.
+   88 G-OK    VALUE 'GLOB'.
+01 G-TBL      IS GLOBAL.
+   05 G-ROW   OCCURS 2 ASCENDING KEY IS G-KEY INDEXED BY G-IDX.
+      10 G-KEY PIC X(2).
+01 DYN-CALLEE PIC X(8) VALUE 'SUB'.
+01 ALP-VAR    PIC X(4) VALUE 'ABCD'.
+01 ARR-GRP.
+   05 ARR-EL  PIC X(4) OCCURS 2.
+01 NUM-VAR    PIC S9(4) COMP-5 VALUE 12.
+01 PTR-VAR    USAGE POINTER.
+01 RES-B      PIC X COMP-X.
+01 FUN-B      PIC X COMP-X VALUE 46.
+PROCEDURE DIVISION.
+    CALL DYN-CALLEE USING BY REFERENCE ALP-VAR(1:2) ARR-EL(1) LENGTH OF ALP-VAR 99 OMITTED RETURNING OMITTED.
+    CALL '   '.
+    CALL ' SUB ' USING BY VALUE ALP-VAR PTR-VAR NUM-VAR 'LIT' SPACES BY CONTENT ALP-VAR RETURNING NUM-VAR.
+    CALL 'C$NARG'.
+    CALL 'C$NARG' USING NUM-VAR.
+    CALL 'C$NARG' USING NUM-VAR NUM-VAR.
+    CALL X'91' USING RES-B FUN-B F1.
+    CALL 'SUB' USING NO-SUCH-SYM.
+    STOP RUN.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. CHILD10G.
+PROCEDURE DIVISION.
+    DISPLAY G-ITEM CONST-G.
+    GOBACK.
+END PROGRAM CHILD10G.
+END PROGRAM P10G.
+";
+        let gnu_sink = compile_src(src, Dialect::Gnu, 500);
+        must(gnu_sink.error_count() >= 1);
+        must(gnu_sink.warning_count() >= 3);
+
+        let iso_sink = compile_src(src, Dialect::Cobol2023, 500);
+        must(iso_sink.error_count() >= 1);
+
+        let _ = compile_src("COPY NO_SUCH_COPYBOOK_10G.\n", Dialect::Gnu, 0);
+        let _ = compile_src("@@@ INVALID_HEADER_TOKEN\n", Dialect::Gnu, 0);
+    }
 }

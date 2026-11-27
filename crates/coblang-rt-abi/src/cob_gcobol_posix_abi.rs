@@ -353,6 +353,28 @@ pub unsafe extern "C" fn __gg__call(
     unsafe { cob_call(name, arg_count, arg_values) }
 }
 
+thread_local! {
+    /// Explicit thread-local POSIX `errno` override set via `FUNCTION POSIX-ERRNO(msg, new-errno)`.
+    static OVERRIDDEN_POSIX_ERRNO: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets or clears the thread-local POSIX `errno` override (`Some(code)` or `None`).
+///
+/// # Arguments
+///
+/// * `val` - Explicit `errno` override, or `None` to fall back to OS `errno`.
+pub(crate) fn set_posix_errno_override(val: Option<i32>) {
+    OVERRIDDEN_POSIX_ERRNO.with(|slot| slot.set(val));
+}
+
+/// Returns the active POSIX `errno` (preferring an explicit `POSIX-ERRNO` override over OS `errno`).
+#[must_use]
+pub(crate) fn current_posix_errno() -> i32 {
+    OVERRIDDEN_POSIX_ERRNO
+        .with(std::cell::Cell::get)
+        .unwrap_or_else(|| io::Error::last_os_error().raw_os_error().unwrap_or(0))
+}
+
 /// Queries the current thread's OS `errno` and writes a space-padded human-readable message
 /// into `msg_buf[..msg_len]` when `msg_buf` is non-null (`posix_errno`).
 ///
@@ -370,7 +392,7 @@ pub unsafe extern "C" fn __gg__call(
     reason = "Exported clean-room `posix_errno` C-ABI symbol."
 )]
 pub unsafe extern "C" fn posix_errno(msg_buf: *mut u8, msg_len: usize) -> i32 {
-    let code = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let code = current_posix_errno();
     if msg_len > 0 && !msg_buf.is_null() {
         let rendered = io::Error::from_raw_os_error(code).to_string();
         let bytes = rendered.as_bytes();
@@ -627,7 +649,7 @@ unsafe extern "C" {
 
 /// Returns the current thread's C runtime `errno` pointer (`int *`).
 #[must_use]
-pub(crate) fn hosted_errno_ptr() -> *mut i32 {
+pub fn hosted_errno_ptr() -> *mut i32 {
     #[expect(
         unsafe_code,
         reason = "Queries thread-local `errno` slot from system `libc`."
@@ -647,7 +669,7 @@ pub(crate) fn hosted_errno_ptr() -> *mut i32 {
 
 /// Selector for standard C `<stdio.h>` `FILE *` streams (`CBL_GC_HOSTED`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HostedStdioKind {
+pub enum HostedStdioKind {
     /// Standard input (`stdin`).
     Stdin,
     /// Standard output (`stdout`).
@@ -662,7 +684,7 @@ pub(crate) enum HostedStdioKind {
 ///
 /// * `kind` - Which standard stream to query.
 #[must_use]
-pub(crate) fn hosted_stdio_ptr(kind: HostedStdioKind) -> *mut c_void {
+pub fn hosted_stdio_ptr(kind: HostedStdioKind) -> *mut c_void {
     #[expect(
         unsafe_code,
         reason = "Reads standard C runtime `FILE *` stream globals."
@@ -690,7 +712,7 @@ pub(crate) fn hosted_stdio_ptr(kind: HostedStdioKind) -> *mut c_void {
 
 /// Initializes C timezone globals via `tzset()` and returns `(tzname_ptr, timezone_secs, daylight_flag)`.
 #[must_use]
-pub(crate) fn hosted_tz_globals() -> (*mut *mut c_char, isize, i32) {
+pub fn hosted_tz_globals() -> (*mut *mut c_char, isize, i32) {
     #[expect(
         unsafe_code,
         reason = "Calls POSIX `tzset()` and inspects `tzname`, `timezone`, and `daylight`."
@@ -704,7 +726,7 @@ pub(crate) fn hosted_tz_globals() -> (*mut *mut c_char, isize, i32) {
 
 /// Flushes Rust and C standard streams and invokes POSIX `fork()`.
 #[must_use]
-pub(crate) fn posix_fork_flushed() -> i32 {
+pub fn posix_fork_flushed() -> i32 {
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
     #[expect(
@@ -724,7 +746,7 @@ pub(crate) fn posix_fork_flushed() -> i32 {
 ///
 /// * `pid` - Positive child PID to wait for (`<= 0` rejected with `-1`).
 #[must_use]
-pub(crate) fn posix_waitpid_status(pid: i32) -> i32 {
+pub fn posix_waitpid_status(pid: i32) -> i32 {
     if pid <= 0 {
         return -1;
     }
@@ -747,43 +769,11 @@ pub(crate) fn posix_waitpid_status(pid: i32) -> i32 {
 ///
 /// * `raw_status` - Raw status integer populated by `waitpid`.
 #[must_use]
-pub(crate) const fn decode_wait_status(raw_status: i32) -> i32 {
+pub const fn decode_wait_status(raw_status: i32) -> i32 {
     let sig = raw_status & 0x7F;
     if sig == 0 {
         (raw_status >> 8) & 0xFF
     } else {
         -sig
-    }
-}
-
-#[cfg(test)]
-/// Unit tests covering hosted C globals, `fork`, `waitpid`, and wait-status decoding.
-mod track_10g_tests {
-    use super::*;
-
-    /// Exercises `hosted_errno_ptr`, `hosted_stdio_ptr`, `hosted_tz_globals`, `posix_fork_flushed`,
-    /// `posix_waitpid_status`, and `decode_wait_status` across all branches.
-    #[test]
-    fn hosted_globals_and_fork_waitpid_branches() {
-        let ep = hosted_errno_ptr();
-        assert!(!ep.is_null());
-        assert!(!hosted_stdio_ptr(HostedStdioKind::Stdin).is_null());
-        assert!(!hosted_stdio_ptr(HostedStdioKind::Stdout).is_null());
-        assert!(!hosted_stdio_ptr(HostedStdioKind::Stderr).is_null());
-        let (tzp, _tz_secs, _dl) = hosted_tz_globals();
-        assert!(!tzp.is_null());
-
-        assert_eq!(decode_wait_status(42 << 8), 42);
-        assert_eq!(decode_wait_status(9), -9);
-        assert_eq!(posix_waitpid_status(0), -1);
-        assert_eq!(posix_waitpid_status(-5), -1);
-        assert_eq!(posix_waitpid_status(i32::MAX), -1);
-
-        let pid = posix_fork_flushed();
-        if pid == 0 {
-            posix_exit(17);
-        } else if pid > 0 {
-            assert_eq!(posix_waitpid_status(pid), 17);
-        }
     }
 }

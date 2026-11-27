@@ -484,7 +484,7 @@ pub unsafe extern "C" fn coblang_rt_dec_store(
 ///
 /// * `st` - Evaluated [`coblang_decimal::SizeErrorStatus`].
 #[must_use]
-fn map_size_error_to_exception_code(
+pub fn map_size_error_to_exception_code(
     st: coblang_decimal::SizeErrorStatus,
 ) -> Option<coblang_rt_core::exceptions::ExceptionCode> {
     use coblang_decimal::SizeErrorStatus;
@@ -997,7 +997,8 @@ pub extern "C" fn coblang_rt_set_switch(idx: u32, state: i32) -> i32 {
 /// # Arguments
 ///
 /// * `disp` - Evaluated [`BoundCheckDisposition`].
-fn finalize_bound_disposition(disp: BoundCheckDisposition) -> i32 {
+#[must_use]
+pub fn finalize_bound_disposition(disp: BoundCheckDisposition) -> i32 {
     match disp {
         BoundCheckDisposition::Pass => 0,
         BoundCheckDisposition::RecordedNonFatal(ec) => {
@@ -1294,5 +1295,155 @@ pub unsafe extern "C" fn coblang_rt_sort_table(
     match runtime_sort_table(buf, active_count, plan_bytes) {
         Ok(()) => 0,
         Err(_) => -1,
+    }
+}
+
+/// Safe slice wrapper around [`coblang_rt_dec_push_ascii`].
+///
+/// # Arguments
+///
+/// * `ascii` - Trim-tolerant ASCII decimal literal slice.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Forwards validated shared slice `(as_ptr, len)` to `coblang_rt_dec_push_ascii`."
+)]
+pub fn dec_push_ascii_slice(ascii: &[u8]) -> i32 {
+    // SAFETY: `ascii` is a valid shared slice of `ascii.len()` readable bytes.
+    unsafe { coblang_rt_dec_push_ascii(ascii.as_ptr(), ascii.len()) }
+}
+
+/// Safe slice wrapper around [`coblang_rt_dec_store`].
+///
+/// # Arguments
+///
+/// * `dst` - Mutable destination field byte slice.
+/// * `dst_spec` - Serialized [`coblang_rt_core::desc_codec::RuntimeFieldSpec`] slice.
+/// * `opts` - Tuple `(rounding, flag_overflow, neg_zero)` ABI mode codes.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Forwards validated slices to `coblang_rt_dec_store`."
+)]
+pub fn dec_store_slice(dst: &mut [u8], dst_spec: &[u8], opts: (i32, i32, i32)) -> i32 {
+    let (rounding, flag_overflow, neg_zero) = opts;
+    // SAFETY: `dst` is writable for `dst.len()` bytes and `dst_spec` is readable for `dst_spec.len()` bytes.
+    unsafe {
+        coblang_rt_dec_store(
+            dst.as_mut_ptr(),
+            dst.len(),
+            dst_spec.as_ptr(),
+            dst_spec.len(),
+            rounding,
+            flag_overflow,
+            neg_zero,
+        )
+    }
+}
+
+/// Safe slice wrapper around [`coblang_rt_dec_div_rem`].
+///
+/// # Arguments
+///
+/// * `quotient` - Tuple `(q_buf, q_spec, q_rounding)` for the quotient target.
+/// * `remainder` - Tuple `(r_buf, r_spec)` for the remainder target.
+/// * `flag_overflow` - `0` for `ModuloTruncate` (unless `EC-SIZE-OVERFLOW` enabled), non-zero for `FlagOverflow`.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Forwards validated distinct mutable/shared slices to `coblang_rt_dec_div_rem`."
+)]
+pub fn dec_div_rem_slice(
+    quotient: (&mut [u8], &[u8], i32),
+    remainder: (&mut [u8], &[u8]),
+    flag_overflow: i32,
+) -> i32 {
+    let (q_buf, q_spec, q_rounding) = quotient;
+    let (r_buf, r_spec) = remainder;
+    // SAFETY: `q_buf`, `r_buf`, `q_spec`, and `r_spec` are valid slices of their respective lengths.
+    unsafe {
+        coblang_rt_dec_div_rem(
+            q_buf.as_mut_ptr(),
+            q_buf.len(),
+            q_spec.as_ptr(),
+            q_spec.len(),
+            q_rounding,
+            r_buf.as_mut_ptr(),
+            r_buf.len(),
+            r_spec.as_ptr(),
+            r_spec.len(),
+            flag_overflow,
+        )
+    }
+}
+
+/// Safe slice wrapper around [`coblang_rt_check_odo`].
+///
+/// # Arguments
+///
+/// * `odo_val` - Evaluated `DEPENDING ON` value.
+/// * `bounds` - Inclusive `(min_val, max_val)` declared bounds.
+/// * `is_fatal` - Bound check mode (`0`, `> 0`, `-1`, or `-2`).
+/// * `loc` - UTF-8 `"file:line\titem_name"` location payload.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Forwards validated `loc` slice to `coblang_rt_check_odo`."
+)]
+pub fn check_odo_slice(odo_val: i64, bounds: (i64, i64), is_fatal: i32, loc: &[u8]) -> i32 {
+    let (min_val, max_val) = bounds;
+    // SAFETY: `loc` is a valid readable slice of `loc.len()` bytes.
+    unsafe { coblang_rt_check_odo(odo_val, min_val, max_val, is_fatal, loc.as_ptr(), loc.len()) }
+}
+
+/// Safe slice wrapper around [`coblang_rt_check_sub`].
+///
+/// # Arguments
+///
+/// * `idx_val` - Evaluated 1-based subscript index.
+/// * `max_val` - Effective upper bound.
+/// * `is_fatal` - Bound check mode (`0`, `> 0`, `-1`, or `-2`).
+/// * `loc` - UTF-8 `"file:line\titem_name"` location payload.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Forwards validated `loc` slice to `coblang_rt_check_sub`."
+)]
+pub fn check_sub_slice(idx_val: i64, max_val: i64, is_fatal: i32, loc: &[u8]) -> i32 {
+    // SAFETY: `loc` is a valid readable slice of `loc.len()` bytes.
+    unsafe { coblang_rt_check_sub(idx_val, max_val, is_fatal, loc.as_ptr(), loc.len()) }
+}
+
+/// Safe slice wrapper around [`coblang_rt_check_refmod`].
+///
+/// # Arguments
+///
+/// * `base_len` - Effective character/byte length of the reference-modified item.
+/// * `refmod` - Tuple `(offset, has_len, length)`.
+/// * `is_fatal` - Bound check mode (`0`, `> 0`, `-1`, or `-2`).
+/// * `loc` - UTF-8 `"file:line\titem_name"` location payload.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Forwards validated `loc` slice to `coblang_rt_check_refmod`."
+)]
+pub fn check_refmod_slice(
+    base_len: i64,
+    refmod: (i64, i32, i64),
+    is_fatal: i32,
+    loc: &[u8],
+) -> i32 {
+    let (offset, has_len, length) = refmod;
+    // SAFETY: `loc` is a valid readable slice of `loc.len()` bytes.
+    unsafe {
+        coblang_rt_check_refmod(
+            base_len,
+            offset,
+            has_len,
+            length,
+            is_fatal,
+            loc.as_ptr(),
+            loc.len(),
+        )
     }
 }

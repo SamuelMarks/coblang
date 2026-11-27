@@ -76,6 +76,13 @@ const RESERVED_C_SYMBOLS: &[&str] = &[
     "puts",
     "system",
     "errno",
+    "posix_errno",
+    "posix_exit",
+    "posix_open",
+    "posix_read",
+    "posix_write",
+    "posix_close",
+    "posix_stat",
     "time",
     "localtime",
 ];
@@ -1760,6 +1767,9 @@ fn lower_place_view_with_policy<'ctx, 'b, 'e: 'b>(
     if Some(place.item) == prog_ctx.return_code_item_id {
         return lower_return_code_place_view(block, prog_ctx, state, loc);
     }
+    if let Some(wc_view) = try_lower_when_compiled_place_view(place, block, prog_ctx, state, loc)? {
+        return Ok(wc_view);
+    }
     if let Some(m20_view) =
         crate::lower_m20::try_lower_m20_special_reg_view(place, block, prog_ctx, state, loc)?
     {
@@ -1834,6 +1844,104 @@ fn lower_place_view_with_policy<'ctx, 'b, 'e: 'b>(
         spec: make_runtime_field_spec(place.effective_ty.clone(), prog_ctx.prog.formatting),
         root_id: Some(item_loc.root_id),
     })
+}
+
+/// Builds a [`LoweredPlaceView`] when `place` references the 16-byte `WHEN-COMPILED` special register.
+///
+/// # Arguments
+///
+/// * `place` - Candidate [`HirPlace`].
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn try_lower_when_compiled_place_view<'ctx, 'b, 'e: 'b>(
+    place: &HirPlace,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<Option<LoweredPlaceView<'ctx, 'b>>> {
+    let is_when_compiled = prog_ctx
+        .prog
+        .data_items
+        .get(place.item.as_u32() as usize)
+        .is_some_and(|it| {
+            it.section == HirStorageSection::SpecialRegister
+                && it
+                    .name
+                    .and_then(|s| state.interner.resolve_canonical(s).ok())
+                    == Some("WHEN-COMPILED")
+        });
+    if !is_when_compiled {
+        return Ok(None);
+    }
+    let ascii = format_when_compiled_ascii();
+    let payload: Vec<u8> = match prog_ctx.prog.formatting.internal_charset {
+        coblang_hir::HirInternalCharset::Ebcdic => coblang_decimal::transcode_bytes(
+            &ascii,
+            coblang_decimal::Codepage::Iso8859_1,
+            coblang_decimal::Codepage::Cp1140,
+            coblang_decimal::UnmappedCharPolicy::Substitute('?'),
+        )?,
+        coblang_hir::HirInternalCharset::Ascii => ascii.to_vec(),
+    };
+    let (mut ptr, mut len_i64) = emit_const_slice(&payload, block, prog_ctx, state, loc)?;
+    if let Some(rm) = &place.refmod {
+        let base_view = RefModBaseView {
+            ptr,
+            byte_len: len_i64,
+        };
+        let (sliced_ptr, sliced_len) =
+            lower_place_refmod(place, rm, &base_view, block, prog_ctx, state, loc)?;
+        ptr = sliced_ptr;
+        len_i64 = sliced_len;
+    }
+    Ok(Some(LoweredPlaceView {
+        ptr,
+        len_i64,
+        spec: make_runtime_field_spec(place.effective_ty.clone(), prog_ctx.prog.formatting),
+        root_id: None,
+    }))
+}
+
+/// Formats the current UTC compile timestamp into the 16-byte `WHEN-COMPILED` layout (`MM/DD/YYhh.mm.ss`).
+#[must_use]
+fn format_when_compiled_ascii() -> [u8; 16] {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (secs / 86_400) + 719_468;
+    let rem = secs % 86_400;
+    let era = days / 146_097;
+    let doe = days - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y_base = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let is_jan_feb = u64::from(mp >= 10);
+    let month = mp + 3 - 12 * is_jan_feb;
+    let year = (y_base + is_jan_feb) % 100;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    let d2 = |v: u64| -> (u8, u8) {
+        (
+            b'0' + u8::try_from((v / 10) % 10).unwrap_or(0),
+            b'0' + u8::try_from(v % 10).unwrap_or(0),
+        )
+    };
+    let (m0, m1) = d2(month);
+    let (d0, d1) = d2(day);
+    let (y0, y1) = d2(year);
+    let (h0, h1) = d2(hour);
+    let (mi0, mi1) = d2(min);
+    let (s0, s1) = d2(sec);
+    [
+        m0, m1, b'/', d0, d1, b'/', y0, y1, h0, h1, b'.', mi0, mi1, b'.', s0, s1,
+    ]
 }
 
 /// Builds a [`LoweredPlaceView`] pointing to the 4-byte `RETURN-CODE` special-register slot.
@@ -3398,6 +3506,19 @@ fn try_lower_fast_move<'ctx, 'b, 'e: 'b>(
             .and_then(|o| o.as_ref().map(|r| r.root_id)),
         _ => None,
     };
+    let dst_has_pic_l = !dst
+        .check_mask
+        .contains(ExceptionCheckMask::STATIC_PIC_L_LEN)
+        && prog_ctx.prog.pic_l_depending.contains_key(&dst.item);
+    let src_has_pic_l = matches!(
+        src,
+        HirExpr::Place(sp)
+            if !sp.check_mask.contains(ExceptionCheckMask::STATIC_PIC_L_LEN)
+                && prog_ctx.prog.pic_l_depending.contains_key(&sp.item)
+    );
+    if dst_has_pic_l || src_has_pic_l {
+        return Ok(FastMoveOutcome::FallbackToRuntime);
+    }
     let Some(dst_rid) = dst_view.root_id else {
         return Ok(FastMoveOutcome::FallbackToRuntime);
     };
@@ -3542,6 +3663,7 @@ fn lower_move<'ctx, 'b, 'e: 'b>(
         return emit_fast_int_arith(&int_plan, (&[], &[]), span, block, prog_ctx, state);
     }
     let loc = state.loc(span)?;
+    let mut effective_dst = dst.clone();
     if matches!(
         src,
         HirExpr::Place(_)
@@ -3552,9 +3674,18 @@ fn lower_move<'ctx, 'b, 'e: 'b>(
     ) {
         let odo_items = find_internal_odo_items(dst, &prog_ctx.prog.data_items);
         if !odo_items.is_empty() {
-            return emit_two_phase_odo_move(src, dst, &odo_items, loc, block, prog_ctx, state);
+            if prog_ctx.prog.odo_slide == HirOdoSlideMode::SlideOffsets {
+                return emit_two_phase_odo_move(src, dst, &odo_items, loc, block, prog_ctx, state);
+            }
+            if let Some(dst_item) = prog_ctx.prog.data_items.get(dst.item.as_u32() as usize) {
+                effective_dst.effective_ty = HirType::Group {
+                    static_byte_len: dst_item.total_byte_size.max(1),
+                    odo_presence: DynamicOdoPresence::StaticSize,
+                };
+            }
         }
     }
+    let dst = &effective_dst;
     let dst_view = lower_place_view(dst, block, prog_ctx, state)?;
     if try_lower_fast_move(src, dst, &dst_view, block, prog_ctx, state, loc)?
         == FastMoveOutcome::Emitted
@@ -4779,6 +4910,72 @@ fn emit_length_of_decimal<'ctx, 'b, 'e: 'b>(
     Ok(())
 }
 
+/// Evaluates a 32-bit unsigned bitwise operator (`B-AND`, `B-OR`, `B-XOR`) and pushes it onto the decimal stack.
+///
+/// # Arguments
+///
+/// * `op` - Bitwise binary operator (`BitAnd`, `BitOr`, or `BitXor`).
+/// * `lhs` - Left-hand operand expression.
+/// * `rhs` - Right-hand operand expression.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_bitwise_decimal<'ctx, 'b, 'e: 'b>(
+    op: HirBinOp,
+    lhs: &HirExpr,
+    rhs: &HirExpr,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    let raw_l = eval_expr_as_i64(lhs, block, prog_ctx, state)?;
+    let raw_r = eval_expr_as_i64(rhs, block, prog_ctx, state)?;
+    let mask32 = emit_i64(0xFFFF_FFFF, block, prog_ctx, state, loc);
+    let lv = append_val(block, arith::andi(raw_l, mask32, loc), raw_l);
+    let rv = append_val(block, arith::andi(raw_r, mask32, loc), raw_r);
+    let bit_op = if op == HirBinOp::BitAnd {
+        arith::andi(lv, rv, loc)
+    } else if op == HirBinOp::BitOr {
+        arith::ori(lv, rv, loc)
+    } else {
+        arith::xori(lv, rv, loc)
+    };
+    let res_i64 = append_val(block, bit_op, lv);
+    let scratch_ptr =
+        emit_storage_ptr(&prog_ctx.idx_scratch_sym, 0, 8, block, prog_ctx, state, loc)?;
+    let _ = block.append_operation(llvm::store(
+        state.ctx.raw(),
+        res_i64,
+        scratch_ptr,
+        loc,
+        llvm::LoadStoreOptions::new(),
+    ));
+    let spec = make_runtime_field_spec(
+        HirType::BinaryInt {
+            byte_width: 8,
+            digits: DigitCount::try_new(18).unwrap_or(DigitCount::ONE),
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Unsigned,
+            endian: BinaryEndianness::Native,
+            trunc: TruncationPolicy::FullBinaryRange,
+        },
+        prog_ctx.prog.formatting,
+    );
+    let (sp_ptr, sp_len) = emit_spec_slice(&spec, block, prog_ctx, state, loc)?;
+    let eight = emit_i64(8, block, prog_ctx, state, loc);
+    let _ = emit_rt_call(
+        RtDispatchTarget::DecPushField,
+        &[scratch_ptr, eight, sp_ptr, sp_len],
+        block,
+        prog_ctx,
+        state,
+        loc,
+    )?;
+    Ok(())
+}
+
 /// Pushes a compile-time [`HirConstValue`] onto the runtime `DecimalEvalStack`.
 ///
 /// # Arguments
@@ -4860,6 +5057,9 @@ pub(crate) fn emit_decimal_expr<'ctx, 'b, 'e: 'b>(
                 HirBinOp::Mul => DecimalArithOp::Mul,
                 HirBinOp::Div => DecimalArithOp::Div,
                 HirBinOp::Pow => DecimalArithOp::Pow,
+                HirBinOp::BitAnd | HirBinOp::BitOr | HirBinOp::BitXor => {
+                    return emit_bitwise_decimal(*op, lhs, rhs, block, prog_ctx, state, loc);
+                }
                 HirBinOp::Concat => {
                     return Err(unimpl(
                         FeatureTag::FeatureStringInspect,
@@ -5048,8 +5248,72 @@ pub(crate) fn eval_expr_as_i64<'ctx, 'b, 'e: 'b>(
         };
         return Ok(append_val(block, ext, prog_ctx.fallback_val));
     }
+    if let HirExpr::Neg(inner) = expr
+        && expr_is_unscaled_integer(inner)
+    {
+        let inner_v = eval_expr_as_i64(inner, block, prog_ctx, state)?;
+        let zero_v = emit_i64(0, block, prog_ctx, state, loc);
+        return Ok(append_val(
+            block,
+            arith::subi(zero_v, inner_v, loc),
+            prog_ctx.fallback_val,
+        ));
+    }
+    if let HirExpr::Binary {
+        op: op @ (HirBinOp::Add | HirBinOp::Sub | HirBinOp::Mul),
+        lhs,
+        rhs,
+        ..
+    } = expr
+        && expr_is_unscaled_integer(lhs)
+        && expr_is_unscaled_integer(rhs)
+    {
+        let lv = eval_expr_as_i64(lhs, block, prog_ctx, state)?;
+        let rv = eval_expr_as_i64(rhs, block, prog_ctx, state)?;
+        let bin = match op {
+            HirBinOp::Add => arith::addi(lv, rv, loc),
+            HirBinOp::Sub => arith::subi(lv, rv, loc),
+            _ => arith::muli(lv, rv, loc),
+        };
+        return Ok(append_val(block, bin, prog_ctx.fallback_val));
+    }
 
     eval_expr_as_i64_slow(expr, block, prog_ctx, state, loc)
+}
+
+/// Returns `true` when `expr` evaluates to an unscaled (`scale == 0`) integer or index value without fractional rounding.
+///
+/// # Arguments
+///
+/// * `expr` - Candidate HIR expression.
+#[must_use]
+fn expr_is_unscaled_integer(expr: &HirExpr) -> bool {
+    match expr {
+        HirExpr::LengthOf(_) => true,
+        HirExpr::Const {
+            value: HirConstValue::Decimal { scale, .. },
+            ..
+        } => scale.get() == 0,
+        HirExpr::Const {
+            value: HirConstValue::Figurative(HirFigurative::Zero),
+            ..
+        } => true,
+        HirExpr::Place(pl) if pl.refmod.is_none() => match &pl.effective_ty {
+            HirType::Index => true,
+            HirType::BinaryInt { scale, .. }
+            | HirType::ZonedDecimal { scale, .. }
+            | HirType::PackedDecimal { scale, .. } => scale.get() == 0,
+            _ => false,
+        },
+        HirExpr::Neg(inner) => expr_is_unscaled_integer(inner),
+        HirExpr::Binary {
+            op: HirBinOp::Add | HirBinOp::Sub | HirBinOp::Mul,
+            lhs,
+            rhs,
+            ..
+        } => expr_is_unscaled_integer(lhs) && expr_is_unscaled_integer(rhs),
+        _ => false,
+    }
 }
 
 /// Evaluates non-fast-path `HirExpr` operands into an `i64` stack slot via `MoveDesc` or `DecimalEvalStack`.
@@ -5181,9 +5445,7 @@ fn lower_divide_remainder<'ctx, 'b, 'e: 'b>(
     emit_decimal_expr(&spec.divisor, block, prog_ctx, state)?;
 
     let qv = lower_place_view(&spec.quotient.0, block, prog_ctx, state)?;
-    let rv = lower_place_view(&spec.remainder, block, prog_ctx, state)?;
     let (qs_ptr, qs_len) = emit_spec_slice(&qv.spec, block, prog_ctx, state, loc)?;
-    let (rs_ptr, rs_len) = emit_spec_slice(&rv.spec, block, prog_ctx, state, loc)?;
     let q_rnd = emit_i32(
         rounding_to_abi_code(map_hir_rounding(spec.quotient.1)),
         block,
@@ -5192,17 +5454,78 @@ fn lower_divide_remainder<'ctx, 'b, 'e: 'b>(
         loc,
     );
     let flag_ov = emit_i32(i32::from(has_se), block, prog_ctx, state, loc);
+    let defer_rem = !spec.remainder.subscripts.is_empty() || spec.remainder.refmod.is_some();
 
-    let st = emit_rt_call(
-        RtDispatchTarget::DecDivRem,
-        &[
-            qv.ptr, qv.len_i64, qs_ptr, qs_len, q_rnd, rv.ptr, rv.len_i64, rs_ptr, rs_len, flag_ov,
-        ],
-        block,
-        prog_ctx,
-        state,
-        loc,
-    )?;
+    let st = if defer_rem {
+        let i8_ty: Type<'ctx> = IntegerType::new(state.ctx.raw(), 8).into();
+        let ptr_ty = llvm_ptr_type(state.ctx);
+        let r_cap_bytes = i64::from(spec.remainder.effective_ty.static_byte_size().max(1));
+        let r_cap_v = emit_i64(r_cap_bytes, block, prog_ctx, state, loc);
+        let tmp_r_ptr = append_val(
+            block,
+            llvm::alloca(
+                state.ctx.raw(),
+                r_cap_v,
+                ptr_ty,
+                loc,
+                llvm::AllocaOptions::new().elem_type(Some(TypeAttribute::new(i8_ty))),
+            ),
+            r_cap_v,
+        );
+        let r_spec = make_runtime_field_spec(
+            spec.remainder.effective_ty.clone(),
+            prog_ctx.prog.formatting,
+        );
+        let (rs_ptr, rs_len) = emit_spec_slice(&r_spec, block, prog_ctx, state, loc)?;
+        let st_v = emit_rt_call(
+            RtDispatchTarget::DecDivRem,
+            &[
+                qv.ptr, qv.len_i64, qs_ptr, qs_len, q_rnd, tmp_r_ptr, r_cap_v, rs_ptr, rs_len,
+                flag_ov,
+            ],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )?;
+        let z0 = emit_i32(0, block, prog_ctx, state, loc);
+        let ok_cond = append_val(
+            block,
+            arith::cmpi(state.ctx.raw(), CmpiPredicate::Eq, st_v, z0, loc),
+            prog_ctx.fallback_val,
+        );
+        let ok_reg = Region::new();
+        let ok_blk = ok_reg.append_block(Block::new(&[]));
+        let rv = lower_place_view(&spec.remainder, &ok_blk, prog_ctx, state)?;
+        let _ = emit_rt_call(
+            RtDispatchTarget::RawCopy,
+            &[rv.ptr, tmp_r_ptr, rv.len_i64],
+            &ok_blk,
+            prog_ctx,
+            state,
+            loc,
+        )?;
+        let _ = ok_blk.append_operation(scf::r#yield(&[], loc));
+        let skip_reg = Region::new();
+        let skip_blk = skip_reg.append_block(Block::new(&[]));
+        let _ = skip_blk.append_operation(scf::r#yield(&[], loc));
+        let _ = block.append_operation(scf::r#if(ok_cond, &[], ok_reg, skip_reg, loc));
+        st_v
+    } else {
+        let rv = lower_place_view(&spec.remainder, block, prog_ctx, state)?;
+        let (rs_ptr, rs_len) = emit_spec_slice(&rv.spec, block, prog_ctx, state, loc)?;
+        emit_rt_call(
+            RtDispatchTarget::DecDivRem,
+            &[
+                qv.ptr, qv.len_i64, qs_ptr, qs_len, q_rnd, rv.ptr, rv.len_i64, rs_ptr, rs_len,
+                flag_ov,
+            ],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )?
+    };
     if has_se {
         let z0 = emit_i32(0, block, prog_ctx, state, loc);
         let cond = append_val(
@@ -6384,7 +6707,7 @@ fn classify_cmp_operand(expr: &HirExpr) -> CmpClass {
             HirConstValue::Figurative(HirFigurative::Zero) => CmpClass::FigZero,
             _ => CmpClass::NonNumeric,
         },
-        HirExpr::Neg(_) | HirExpr::Binary { .. } => CmpClass::Numeric,
+        HirExpr::LengthOf(_) | HirExpr::Neg(_) | HirExpr::Binary { .. } => CmpClass::Numeric,
         HirExpr::M12Call(c) => match c.return_ty.category() {
             DataCategory::Numeric | DataCategory::Index => CmpClass::Numeric,
             _ => CmpClass::NonNumeric,
@@ -6396,7 +6719,7 @@ fn classify_cmp_operand(expr: &HirExpr) -> CmpClass {
             },
             coblang_hir::HirM20Expr::OoSelf { .. } => CmpClass::NonNumeric,
         },
-        _ => CmpClass::NonNumeric,
+        HirExpr::AddressOf(_) | HirExpr::CallFunction { .. } => CmpClass::NonNumeric,
     }
 }
 
@@ -6636,8 +6959,35 @@ fn compute_place_item_lengths<'ctx, 'b, 'e: 'b>(
         })
         .map(|(ord, _)| ord + usize::from(prog_ctx.is_udf_unit));
 
+    let pic_l_dep = (!place
+        .check_mask
+        .contains(ExceptionCheckMask::STATIC_PIC_L_LEN))
+    .then(|| prog_ctx.prog.pic_l_depending.get(&place.item).copied())
+    .flatten();
+
     let base_item_len_val = if let Some(slot_idx) = any_len_slot {
         load_any_length_param_size(slot_idx, block, prog_ctx, state, loc)?
+    } else if let Some((dep_id, filler_ord)) = pic_l_dep {
+        let bound_max = static_elem_len.max(1);
+        let synth_dim = HirOccursDim {
+            min: 1,
+            max: bound_max,
+            element_byte_stride: 1,
+            depending_on: Some(dep_id),
+            keys: Vec::new(),
+            indexed_by: Vec::new(),
+        };
+        let filler_lbl = format!("FILLER {filler_ord}");
+        let raw_odo = eval_odo_dim_checked(
+            (&synth_dim, &filler_lbl),
+            place.check_mask,
+            place.span,
+            block,
+            prog_ctx,
+            state,
+        )?
+        .unwrap_or_else(|| emit_i64(i64::from(bound_max), block, prog_ctx, state, loc));
+        clamp_count_i64(raw_odo, bound_max, block, prog_ctx, state, loc)
     } else if let Some(it) = hir_item.filter(|it| {
         matches!(
             it.ty,
@@ -6659,6 +7009,7 @@ fn compute_place_item_lengths<'ctx, 'b, 'e: 'b>(
     };
 
     let len_i64 = if any_len_slot.is_some()
+        || pic_l_dep.is_some()
         || matches!(
             place.effective_ty,
             HirType::Group {
@@ -7144,8 +7495,7 @@ fn lower_const_move_source_args<'ctx, 'b, 'e: 'b>(
         }
         HirConstValue::Float(sym) => {
             let raw = state.interner.resolve_original(*sym).unwrap_or("0");
-            let dec = crate::storage_init::parse_scientific_or_decimal(raw)?;
-            let ascii = dec.to_string();
+            let ascii = raw.trim().replace(',', ".");
             let (p, l) = emit_const_slice(ascii.as_bytes(), block, prog_ctx, state, loc)?;
             let k = emit_i32(
                 RuntimeMoveSourceKind::DecimalAscii.to_abi_code(),

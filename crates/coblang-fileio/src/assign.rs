@@ -330,7 +330,7 @@ fn apply_kv_io_override(out: &mut IoFileFormatOverride, ku: &str, vu: &str) {
         "TRACE" => {
             out.trace_io = parse_override_bool(vu);
         }
-        "ROLLBACK" | "WITH_ROLLBACK" | "FILE_LOG" => {
+        "ROLLBACK" | "WITH_ROLLBACK" | "WITH-ROLLBACK" | "FILE_LOG" => {
             out.with_rollback = parse_override_bool(vu);
         }
         _ => {}
@@ -376,7 +376,7 @@ fn parse_override_bool(vu: &str) -> Option<bool> {
 /// * `file_stem` - Logical or physical file identifier (e.g. `"FILEO"`).
 /// * `env` - Environment lookup provider.
 #[must_use]
-pub fn parse_io_file_override(file_stem: &str, env: &impl EnvLookup) -> IoFileFormatOverride {
+pub fn parse_io_file_override(file_stem: &str, env: &dyn EnvLookup) -> IoFileFormatOverride {
     let sanitized = sanitize_env_stem(trim_cobol_path_str(file_stem));
     let upper = sanitized.to_ascii_uppercase();
     let lower = sanitized.to_ascii_lowercase();
@@ -398,7 +398,7 @@ pub fn parse_io_file_override(file_stem: &str, env: &impl EnvLookup) -> IoFileFo
 /// * `raw_path` - Resolved or raw sequential filename string.
 /// * `env` - Environment lookup provider.
 #[must_use]
-pub fn split_concatenated_paths(raw_path: &str, env: &impl EnvLookup) -> Option<Vec<String>> {
+pub fn split_concatenated_paths(raw_path: &str, env: &dyn EnvLookup) -> Option<Vec<String>> {
     if !env_flag_enabled(env, "COB_SEQ_CONCAT_NAME") {
         return None;
     }
@@ -480,7 +480,7 @@ fn sanitize_env_stem(name: &str) -> String {
 #[must_use]
 fn lookup_dd_environment(
     stem: &str,
-    env: &impl EnvLookup,
+    env: &dyn EnvLookup,
 ) -> Option<(String, AssignResolutionOrigin)> {
     let sanitized = sanitize_env_stem(stem);
     let upper = sanitized.to_ascii_uppercase();
@@ -520,7 +520,7 @@ fn lookup_dd_environment(
 /// * `raw_path` - Non-empty resolved filename or path string.
 /// * `env` - Environment lookup provider queried for `COB_FILE_PATH`.
 #[must_use]
-fn apply_cob_file_path(raw_path: &str, env: &impl EnvLookup) -> PathBuf {
+fn apply_cob_file_path(raw_path: &str, env: &dyn EnvLookup) -> PathBuf {
     let candidate = Path::new(raw_path);
     if candidate.is_absolute() || starts_with_explicit_anchor(raw_path) {
         return PathBuf::from(candidate);
@@ -549,9 +549,27 @@ fn apply_cob_file_path(raw_path: &str, env: &impl EnvLookup) -> PathBuf {
 #[must_use]
 pub fn resolve_cob_file_path_with_probe(
     raw_path: &Path,
-    env: &impl EnvLookup,
+    env: &dyn EnvLookup,
     prefer_existing: bool,
     exists_fn: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    resolve_cob_file_path_dyn(raw_path, env, prefer_existing, &exists_fn)
+}
+
+/// Non-generic core of [`resolve_cob_file_path_with_probe`].
+///
+/// # Arguments
+///
+/// * `raw_path` - Candidate filesystem path.
+/// * `env` - Environment lookup provider queried for `COB_FILE_PATH`.
+/// * `prefer_existing` - When `true`, probes each directory with `exists_fn` before defaulting to the first.
+/// * `exists_fn` - Dynamic existence predicate invoked on candidate paths.
+#[must_use]
+fn resolve_cob_file_path_dyn(
+    raw_path: &Path,
+    env: &dyn EnvLookup,
+    prefer_existing: bool,
+    exists_fn: &dyn Fn(&Path) -> bool,
 ) -> PathBuf {
     let Some(s) = raw_path.to_str() else {
         return raw_path.to_path_buf();
@@ -651,7 +669,7 @@ fn match_pipe_target(trimmed: &str) -> Option<ResolvedAssignTarget> {
 /// * `raw` - Input path string potentially containing `$VAR` or `${VAR}` references.
 /// * `env` - Environment lookup provider.
 #[must_use]
-pub fn expand_env_vars_in_path(raw: &str, env: &impl EnvLookup) -> String {
+pub fn expand_env_vars_in_path(raw: &str, env: &dyn EnvLookup) -> String {
     if !raw.contains('$') {
         return String::from(raw);
     }
@@ -660,12 +678,9 @@ pub fn expand_env_vars_in_path(raw: &str, env: &impl EnvLookup) -> String {
     let mut i = 0;
     while let Some(&b) = bytes.get(i) {
         if b != b'$' {
-            if let Some(ch) = raw.get(i..).and_then(|s| s.chars().next()) {
-                out.push(ch);
-                i += ch.len_utf8();
-            } else {
-                i += 1;
-            }
+            let ch = raw.get(i..).and_then(|s| s.chars().next()).unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
             continue;
         }
         let at_leading_edge = out.is_empty();
@@ -735,7 +750,7 @@ pub fn map_cobol_filename(
     raw_name: &str,
     prefix_policy: AssignPrefixPolicy,
     allow_mapping: bool,
-    env: &impl EnvLookup,
+    env: &dyn EnvLookup,
 ) -> (PathBuf, Option<AssignResolutionOrigin>) {
     let trimmed = trim_cobol_path_str(raw_name);
     if !allow_mapping {
@@ -756,9 +771,7 @@ pub fn map_cobol_filename(
     if let Some(idx) = sep_pos {
         let first_seg = expanded.get(..idx).unwrap_or("");
         let rest = expanded.get(idx + 1..).unwrap_or("");
-        if !first_seg.is_empty()
-            && let Some((mapped_seg, origin)) = lookup_dd_environment(first_seg, env)
-        {
+        if let Some((mapped_seg, origin)) = lookup_dd_environment(first_seg, env) {
             let joined = if rest.is_empty() {
                 PathBuf::from(mapped_seg)
             } else {
@@ -794,7 +807,7 @@ pub fn resolve_assign_target(
     file_name: &str,
     source: &AssignSource,
     config: AssignResolutionConfig,
-    env: &impl EnvLookup,
+    env: &dyn EnvLookup,
 ) -> Result<ResolvedAssign> {
     let allow_mapping = config.literal_env_policy == LiteralEnvPolicy::CheckEnvWhenBareName;
     match source {
@@ -831,7 +844,7 @@ fn resolve_dynamic_assign(
     file_name: &str,
     bytes: &[u8],
     allow_mapping: bool,
-    env: &impl EnvLookup,
+    env: &dyn EnvLookup,
 ) -> Result<ResolvedAssign> {
     let pre_nul = match bytes.iter().position(|&b| b == ASCII_NUL) {
         Some(idx) => bytes.get(..idx).unwrap_or(&[]),
@@ -906,7 +919,7 @@ fn resolve_external_assign(
     raw_ext: &str,
     config: AssignResolutionConfig,
     allow_mapping: bool,
-    env: &impl EnvLookup,
+    env: &dyn EnvLookup,
 ) -> Result<ResolvedAssign> {
     let trimmed = trim_cobol_path_str(raw_ext);
     if trimmed.is_empty() {
@@ -956,7 +969,7 @@ fn resolve_literal_assign(
     raw_lit: &str,
     config: AssignResolutionConfig,
     allow_mapping: bool,
-    env: &impl EnvLookup,
+    env: &dyn EnvLookup,
 ) -> Result<ResolvedAssign> {
     let trimmed = trim_cobol_path_str(raw_lit);
     if trimmed.is_empty() {
@@ -1017,7 +1030,7 @@ impl LineSequentialEnvOptions {
     ///
     /// * `env` - Environment lookup provider.
     #[must_use]
-    pub fn from_env(env: &impl EnvLookup) -> Self {
+    pub fn from_env(env: &dyn EnvLookup) -> Self {
         let trailing_spaces = if env_flag_enabled(env, "COB_LS_FIXED") {
             TrailingSpacePolicy::PreserveFixedSpaces
         } else {
@@ -1060,7 +1073,7 @@ impl LineSequentialEnvOptions {
 /// * `env` - Environment lookup provider.
 /// * `key` - Environment variable name.
 #[must_use]
-pub fn env_flag_disabled(env: &impl EnvLookup, key: &str) -> bool {
+pub fn env_flag_disabled(env: &dyn EnvLookup, key: &str) -> bool {
     let Some(raw) = env.get_var(key) else {
         return false;
     };
@@ -1077,7 +1090,7 @@ pub fn env_flag_disabled(env: &impl EnvLookup, key: &str) -> bool {
 /// * `env` - Environment lookup provider.
 /// * `key` - Environment variable name.
 #[must_use]
-pub fn env_flag_enabled(env: &impl EnvLookup, key: &str) -> bool {
+pub fn env_flag_enabled(env: &dyn EnvLookup, key: &str) -> bool {
     let Some(raw) = env.get_var(key) else {
         return false;
     };

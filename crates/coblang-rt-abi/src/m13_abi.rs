@@ -6,12 +6,58 @@ use std::io::{self, Write as _};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use coblang_rt_core::exceptions::{
-    DeclarativeGuardState, ExceptionCode, ExceptionLevel, ExceptionRecord, ExceptionSeverity,
-    ProgramDebugMode, ResumeTarget, TurnCheckingMode, parse_cob_set_debug,
+    DeclarativeGuardState, DumpDestination, DumpItemRow, DumpSectionKind, DumpStackFrame,
+    ExceptionCode, ExceptionLevel, ExceptionRecord, ExceptionSeverity, MEMORY_CHECK_CANARY,
+    ProgramDebugMode, RenderedModuleDump, ResumeTarget, TurnCheckingMode, format_cob_stacktrace,
+    format_dump_raw_bytes, format_module_dump_report, parse_cob_set_debug,
+    resolve_dump_destination, verify_memory_canary,
 };
 use coblang_rt_core::with_global_runtime;
 
 use crate::{read_raw_slice, write_raw_slice};
+
+/// Registered live variable binding inside an active `-fdump` module frame.
+#[derive(Clone)]
+struct RegisteredDumpItem {
+    /// Owning data section (`FILE`, `WORKING-STORAGE`, `LOCAL-STORAGE`, `LINKAGE`).
+    section: DumpSectionKind,
+    /// COBOL hierarchy level (`1..=49` or `77`).
+    level: u8,
+    /// Data-item display name.
+    name: String,
+    /// Optional 1-based `OCCURS` subscript.
+    subscript: Option<u32>,
+    /// `true` when this entry represents a group header (`None` value when non-null).
+    is_group: bool,
+    /// Live storage address (`0` when `BASED`/`LINKAGE` base pointer is `NULL`).
+    addr: usize,
+    /// Byte length of the storage region.
+    byte_len: usize,
+}
+
+/// Active call-stack & `-fdump` frame pushed on module entry.
+#[derive(Clone)]
+struct RegisteredDumpModule {
+    /// Call-stack frame metadata (`module_name`, `entry_name`, `entry_file`, `entry_line`, `last_verb`, `locations`).
+    stack_frame: DumpStackFrame,
+    /// Compile timestamp label (`"Jan 25 2002 12:00:00"`).
+    compile_time: String,
+    /// Whether `-fdump` variable dumping is enabled for this module.
+    dump_enabled: bool,
+    /// Registered variable rows in declaration order.
+    items: Vec<RegisteredDumpItem>,
+}
+
+/// Registered 8-byte `-fmemory-check` canary slot.
+#[derive(Clone)]
+struct RegisteredMemoryCanary {
+    /// Enclosing `PROGRAM-ID`.
+    module_name: String,
+    /// Guarded data-item name preceding the canary.
+    item_name: String,
+    ///Exposed memory address of the 8-byte canary buffer.
+    addr: usize,
+}
 
 /// Saved `(address, bytes)` snapshot for recursive `LOCAL-STORAGE`, `LINKAGE`, and `PERFORM` frames.
 struct SavedMemorySlot {
@@ -48,6 +94,10 @@ struct M13ProcessState {
     cobol2023_nonfatal_bounds: bool,
     /// Active recursive invocation stack saving outer `LOCAL-STORAGE`, `LINKAGE`, `PERFORM`, and RPN decimal stack.
     recursive_frames: Vec<RecursiveSaveFrame>,
+    /// Active outer-to-inner `-fdump` / `COB_STACKTRACE` module call frames.
+    dump_modules: Vec<RegisteredDumpModule>,
+    /// Active `-fmemory-check` 8-byte canary slots.
+    memory_canaries: Vec<RegisteredMemoryCanary>,
 }
 
 /// Returns the singleton [`M13ProcessState`] mutex.
@@ -75,6 +125,8 @@ pub fn reset_m13_state() {
     st.debug_goto_line = 0;
     st.cobol2023_nonfatal_bounds = false;
     st.recursive_frames.clear();
+    st.dump_modules.clear();
+    st.memory_canaries.clear();
 }
 
 /// Arms the current statement's ISO location and verb name before evaluating an `ON SIZE ERROR` statement.
@@ -121,7 +173,7 @@ pub unsafe extern "C" fn coblang_rt_m13_set_stmt_loc(
     if let Some(sf) = src_file_opt
         && !sf.is_empty()
     {
-        m13.armed_source_file = sf.to_owned();
+        sf.clone_into(&mut m13.armed_source_file);
     }
     m13.armed_stmt_verb = stmt_s;
     0
@@ -190,6 +242,18 @@ pub fn note_runtime_exception(
 /// * `io_status` - Two-byte ASCII `FILE STATUS` (e.g. `*b"35"`).
 /// * `file_name` - COBOL file connector name (e.g. `"TEST-FILE"`).
 pub fn note_io_exception(io_status: [u8; 2], file_name: &str) {
+    record_io_exception_status(io_status, file_name, true);
+}
+
+/// Records a non-`"00"` COBOL `FILE STATUS` into [`coblang_rt_core::exceptions::ExceptionRuntimeState`],
+/// optionally arming `pending_stmt_ec` when `allow_pending` and `>>TURN` checking are both enabled.
+///
+/// # Arguments
+///
+/// * `io_status` - Two-byte ASCII `FILE STATUS` (e.g. `*b"35"`).
+/// * `file_name` - COBOL file connector name (e.g. `"TEST-FILE"`).
+/// * `allow_pending` - Whether `pending_stmt_ec` may be armed for post-statement exception dispatch.
+pub fn record_io_exception_status(io_status: [u8; 2], file_name: &str, allow_pending: bool) {
     let Some(code) = ExceptionCode::from_io_status_bytes(io_status) else {
         return;
     };
@@ -210,7 +274,7 @@ pub fn note_io_exception(io_status: [u8; 2], file_name: &str) {
         );
         is_en
     });
-    if enabled {
+    if allow_pending && enabled {
         let mut m13 = lock_m13();
         if m13.pending_stmt_ec.is_none() {
             m13.pending_stmt_ec = Some(code);
@@ -583,12 +647,13 @@ pub extern "C" fn coblang_rt_m13_check_fatal_unhandled(
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
         .unwrap_or("1");
+    let reason = format!("unhandled fatal exception code: {}", code.cobol_name());
     let _ = io::stdout().flush();
     let _ = writeln!(
         io::stderr(),
-        "libcob: {eff_file}:{line_tok}: error: unhandled fatal exception code: {}",
-        code.cobol_name()
+        "libcob: {eff_file}:{line_tok}: error: {reason}"
     );
+    emit_runtime_abort_dump(&reason);
     let _ = io::stderr().flush();
     crate::cob_tidy();
     1
@@ -683,6 +748,7 @@ pub unsafe extern "C" fn coblang_rt_m13_debug_prepare(
         };
     }
     let gnu_gate = (sub_cnt & 0x10) != 0;
+    let allow_null_place = (sub_cnt & 0x20) != 0;
     let eff_sub_cnt = sub_cnt & 0x0F;
     let active = with_global_runtime(|rt| {
         if rt.exceptions().declarative_guard() == DeclarativeGuardState::InDeclarative {
@@ -709,10 +775,10 @@ pub unsafe extern "C" fn coblang_rt_m13_debug_prepare(
         return 0;
     }
 
-    // SAFETY: Forwarded from caller preconditions; `cont_vec` copied before taking mutable `dbg_slice`.
-    let cont_vec_init = if cont_len > 0 && cont_ptr.is_null() {
+    let cont_vec_init = if allow_null_place && cont_len > 0 && cont_ptr.is_null() {
         b"<NULL>".to_vec()
     } else {
+        // SAFETY: Forwarded from caller preconditions; `cont_vec` copied before taking mutable `dbg_slice`.
         let Ok(cont_raw) =
             (unsafe { read_raw_slice(cont_ptr, cont_len, "coblang_rt_m13_debug_prepare", "cont") })
         else {
@@ -720,43 +786,9 @@ pub unsafe extern "C" fn coblang_rt_m13_debug_prepare(
         };
         cont_raw.to_vec()
     };
-    let mut cont_vec = cont_vec_init;
-    let mut eff_line = line_num;
-
-    {
-        let mut m13 = lock_m13();
-        if cont_vec.as_slice() == b"START PROGRAM" {
-            if m13.debug_entry_mode != 0 {
-                m13.debug_entry_mode = 0;
-                m13.debug_goto_line = 0;
-                return 0;
-            }
-        } else if cont_vec.as_slice() == b"FALL THROUGH" {
-            let mode = m13.debug_entry_mode;
-            let gl = m13.debug_goto_line;
-            m13.debug_entry_mode = 0;
-            m13.debug_goto_line = 0;
-            match mode {
-                1 => return 0,
-                2 => {
-                    cont_vec.clear();
-                    if gl > 0 {
-                        eff_line = gl;
-                    }
-                }
-                3 => cont_vec = b"SORT INPUT".to_vec(),
-                4 => cont_vec = b"SORT OUTPUT".to_vec(),
-                5 => cont_vec = b"MERGE OUTPUT".to_vec(),
-                _ => {}
-            }
-        } else if cont_vec.as_slice() == b"PERFORM LOOP" {
-            m13.debug_entry_mode = 1;
-            m13.debug_goto_line = 0;
-        } else {
-            m13.debug_entry_mode = 0;
-            m13.debug_goto_line = 0;
-        }
-    }
+    let Some((cont_vec, eff_line)) = apply_debug_entry_transition(cont_vec_init, line_num) else {
+        return 0;
+    };
 
     let line_s = if eff_line > 0 {
         format!("{eff_line:>6}")
@@ -791,6 +823,50 @@ pub unsafe extern "C" fn coblang_rt_m13_debug_prepare(
         di.write_into_buffer(dbg_slice);
     });
     1
+}
+
+/// Applies `START PROGRAM` / `FALL THROUGH` / `PERFORM LOOP` latch transitions for `DEBUG-ITEM`,
+/// returning `None` when the event is suppressed.
+///
+/// # Arguments
+///
+/// * `cont_vec` - Initial `DEBUG-CONTENTS` bytes.
+/// * `line_num` - Default 1-based source line number.
+fn apply_debug_entry_transition(mut cont_vec: Vec<u8>, line_num: i32) -> Option<(Vec<u8>, i32)> {
+    let mut eff_line = line_num;
+    let mut m13 = lock_m13();
+    if cont_vec.as_slice() == b"START PROGRAM" {
+        if m13.debug_entry_mode != 0 {
+            m13.debug_entry_mode = 0;
+            m13.debug_goto_line = 0;
+            return None;
+        }
+    } else if cont_vec.as_slice() == b"FALL THROUGH" {
+        let mode = m13.debug_entry_mode;
+        let gl = m13.debug_goto_line;
+        m13.debug_entry_mode = 0;
+        m13.debug_goto_line = 0;
+        match mode {
+            1 => return None,
+            2 => {
+                cont_vec.clear();
+                if gl > 0 {
+                    eff_line = gl;
+                }
+            }
+            3 => cont_vec = b"SORT INPUT".to_vec(),
+            4 => cont_vec = b"SORT OUTPUT".to_vec(),
+            5 => cont_vec = b"MERGE OUTPUT".to_vec(),
+            _ => {}
+        }
+    } else if cont_vec.as_slice() == b"PERFORM LOOP" {
+        m13.debug_entry_mode = 1;
+        m13.debug_goto_line = 0;
+    } else {
+        m13.debug_entry_mode = 0;
+        m13.debug_goto_line = 0;
+    }
+    Some((cont_vec, eff_line))
 }
 
 /// Dispatches extended `0x1xx` M13 runtime control-flow, exception, trace, and profiling opcodes
@@ -836,20 +912,30 @@ unsafe fn dispatch_m13_rt_control_op(
     else {
         return -1;
     };
+    let name_s = String::from_utf8_lossy(name_b);
+    if op_code == 0x10B {
+        return handle_m13_dump_item_reg(&name_s, s1, s2, s3, cont_ptr, cont_len);
+    }
+    if op_code == 0x10D {
+        // SAFETY: Forwarded from caller preconditions (`cont_ptr` points to an 8-byte writable canary buffer when non-null).
+        return unsafe { handle_m13_mem_canary_init(&name_s, cont_ptr.cast_mut(), cont_len) };
+    }
+    if op_code == 0x10E {
+        // SAFETY: Registered canary addresses refer to live module-scoped 8-byte guard slots.
+        return unsafe { handle_m13_mem_canary_check(&name_s, line_num) };
+    }
     // SAFETY: Forwarded from caller preconditions.
     let Ok(cont_b) =
         (unsafe { read_raw_slice(cont_ptr, cont_len, "dispatch_m13_rt_control_op", "cont") })
     else {
         return -1;
     };
-    let name_s = String::from_utf8_lossy(name_b);
     let cont_s = String::from_utf8_lossy(cont_b);
     match op_code {
         0x100 => {
-            let _ = writeln!(
-                io::stderr(),
-                "libcob: {name_s}:{line_num}: error: code execution leaving {cont_s}"
-            );
+            let reason = format!("code execution leaving {cont_s}");
+            let _ = writeln!(io::stderr(), "libcob: {name_s}:{line_num}: error: {reason}");
+            emit_runtime_abort_dump(&reason);
             let _ = io::stderr().flush();
             -2
         }
@@ -871,24 +957,300 @@ unsafe fn dispatch_m13_rt_control_op(
             handle_m13_prof_control_op(op_code, line_num, &name_s, &cont_s, s1, s2, s3)
         }
         0x106 | 0x107 => handle_m13_trace_control_op(op_code, line_num, &name_s, &cont_s, s1),
+        0x108 => {
+            if let (Ok(b0), Ok(b1)) = (u8::try_from(s1), u8::try_from(s2))
+                && [b0, b1] != *b"00"
+            {
+                let (loc_part, verb_part) = cont_s.split_once('\t').unwrap_or((&cont_s, "OPEN"));
+                {
+                    let mut m13 = lock_m13();
+                    m13.armed_stmt_location.clear();
+                    m13.armed_stmt_location.push_str(loc_part);
+                    m13.armed_stmt_verb.clear();
+                    m13.armed_stmt_verb.push_str(verb_part);
+                }
+                note_io_exception([b0, b1], &name_s);
+            }
+            0
+        }
+        0x109..=0x10C => handle_m13_dump_frame_op(op_code, line_num, &name_s, &cont_s, s1),
         _ => 0,
     }
 }
 
-/// Checks whether runtime profiling is enabled via `COB_PROF_ENABLE` (defaulting to enabled when `-fprof` was compiled in).
+/// Handles `-fdump` / `COB_STACKTRACE` frame lifecycle opcodes (`0x109`, `0x10A`, `0x10C`).
+///
+/// # Arguments
+///
+/// * `op_code` - `0x109` (`ENTER`), `0x10A` (`LOC`), or `0x10C` (`LEAVE`).
+/// * `line_num` - 1-based source line number.
+/// * `name_s` - Tab-separated `module_name` and `source_file`.
+/// * `cont_s` - Tab-separated `entry_or_proc` and `compile_time_or_verb`.
+/// * `s1` - Non-zero when `-fdump` variable dumping is enabled on the module (`0x109`).
+fn handle_m13_dump_frame_op(
+    op_code: i32,
+    line_num: i32,
+    name_s: &str,
+    cont_s: &str,
+    s1: i64,
+) -> i32 {
+    let (mod_name, src_file) = name_s.split_once('\t').unwrap_or((name_s, name_s));
+    let line_u = u32::try_from(line_num.max(1)).unwrap_or(1);
+    let mut m13 = lock_m13();
+    match op_code {
+        0x109 => {
+            let (ent_name, comp_ts) = cont_s
+                .split_once('\t')
+                .unwrap_or((cont_s, "Jan 25 2002 12:00:00"));
+            m13.dump_modules.push(RegisteredDumpModule {
+                stack_frame: DumpStackFrame {
+                    module_name: String::from(mod_name),
+                    entry_name: String::from(if ent_name.is_empty() {
+                        mod_name
+                    } else {
+                        ent_name
+                    }),
+                    entry_file: String::from(src_file),
+                    entry_line: line_u,
+                    last_verb: String::new(),
+                    locations: Vec::new(),
+                },
+                compile_time: String::from(comp_ts),
+                dump_enabled: s1 != 0,
+                items: Vec::new(),
+            });
+        }
+        0x10A => {
+            let (proc_lbl, verb) = cont_s.split_once('\t').unwrap_or(("", cont_s));
+            if let Some(top) = m13.dump_modules.last_mut() {
+                if !verb.is_empty() {
+                    top.stack_frame.last_verb.clear();
+                    top.stack_frame.last_verb.push_str(verb);
+                }
+                let loc_tuple = (String::from(proc_lbl), String::from(src_file), line_u);
+                if let Some(first) = top.stack_frame.locations.first_mut() {
+                    *first = loc_tuple;
+                } else {
+                    top.stack_frame.locations.push(loc_tuple);
+                }
+            }
+        }
+        _ => {
+            let _ = m13.dump_modules.pop();
+        }
+    }
+    0
+}
+
+/// Registers a live `-fdump` variable descriptor (`0x10B`) on the innermost [`RegisteredDumpModule`].
+///
+/// # Arguments
+///
+/// * `item_name` - COBOL data-item display name.
+/// * `s1` - [`DumpSectionKind`] ABI code (`0..=3`).
+/// * `s2` - Packed `(level as i64) | ((is_group as i64) << 8)`.
+/// * `s3` - Optional 1-based `OCCURS` subscript (`0` when unsubscripted).
+/// * `ptr` - Live storage pointer (`null` when unallocated `BASED`/`LINKAGE`).
+/// * `byte_len` - Storage byte length.
+fn handle_m13_dump_item_reg(
+    item_name: &str,
+    s1: i64,
+    s2: i64,
+    s3: i64,
+    ptr: *const u8,
+    byte_len: usize,
+) -> i32 {
+    let section = DumpSectionKind::from_abi_code(s1);
+    let level = u8::try_from(s2 & 0x7F).unwrap_or(1);
+    let is_group = (s2 & 0x100) != 0;
+    let subscript = u32::try_from(s3).ok().filter(|&v| v > 0);
+    let addr = if ptr.is_null() {
+        0
+    } else {
+        ptr.expose_provenance()
+    };
+    let mut m13 = lock_m13();
+    if let Some(top) = m13.dump_modules.last_mut() {
+        top.items.push(RegisteredDumpItem {
+            section,
+            level,
+            name: String::from(item_name),
+            subscript,
+            is_group,
+            addr,
+            byte_len,
+        });
+    }
+    0
+}
+
+/// Initializes an 8-byte `-fmemory-check` canary slot (`0x10D`) and registers it for bounds verification.
+///
+/// # Arguments
+///
+/// * `meta` - Tab-separated `module_name` and `item_name`.
+/// * `ptr` - Writable pointer to the 8-byte canary slot.
+/// * `len` - Byte length of `ptr` (must be `>= 8`).
+///
+/// # Safety
+///
+/// When `!ptr.is_null()` and `len >= 8`, `ptr` must reference at least 8 writable module-storage bytes.
+#[expect(
+    unsafe_code,
+    reason = "Writes 8-byte MEMORY_CHECK_CANARY into compiler-synthesized guard storage."
+)]
+unsafe fn handle_m13_mem_canary_init(meta: &str, ptr: *mut u8, len: usize) -> i32 {
+    if ptr.is_null() || len < MEMORY_CHECK_CANARY.len() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `ptr` points to an 8-byte writable compiler-synthesized guard item.
+    let dst = unsafe { core::slice::from_raw_parts_mut(ptr, MEMORY_CHECK_CANARY.len()) };
+    dst.copy_from_slice(&MEMORY_CHECK_CANARY);
+    let (mod_name, item_name) = meta.split_once('\t').unwrap_or(("prog", meta));
+    let addr = ptr.expose_provenance();
+    let mut m13 = lock_m13();
+    if !m13.memory_canaries.iter().any(|c| c.addr == addr) {
+        m13.memory_canaries.push(RegisteredMemoryCanary {
+            module_name: String::from(mod_name),
+            item_name: String::from(item_name),
+            addr,
+        });
+    }
+    0
+}
+
+/// Verifies all active `-fmemory-check` canary slots (`0x10E`), returning `-2` on corruption.
+///
+/// # Arguments
+///
+/// * `src_file` - Source filename at check site.
+/// * `line_num` - 1-based source line at check site.
+///
+/// # Safety
+///
+/// Every registered canary address in `memory_canaries` must reference a live 8-byte module-storage slot.
+#[expect(
+    unsafe_code,
+    reason = "Reads 8-byte MEMORY_CHECK_CANARY from compiler-synthesized guard storage."
+)]
+unsafe fn handle_m13_mem_canary_check(src_file: &str, line_num: i32) -> i32 {
+    let canaries = lock_m13().memory_canaries.clone();
+    let line_u = u32::try_from(line_num.max(1)).unwrap_or(1);
+    for c in &canaries {
+        let ptr = std::ptr::with_exposed_provenance::<u8>(c.addr);
+        // SAFETY: `c.addr` was registered from a live 8-byte guard slot in `handle_m13_mem_canary_init`.
+        let actual = unsafe { core::slice::from_raw_parts(ptr, MEMORY_CHECK_CANARY.len()) };
+        if let Some(diag) =
+            verify_memory_canary(&c.module_name, &c.item_name, src_file, line_u, actual)
+        {
+            let _ = io::stdout().flush();
+            let _ = io::stderr().write_all(diag.as_bytes());
+            emit_runtime_abort_dump("memory corruption");
+            let _ = io::stderr().flush();
+            return -2;
+        }
+    }
+    0
+}
+
+/// Emits `COB_STACKTRACE` and/or `-fdump` variable dump output on abnormal runtime termination.
+///
+/// # Arguments
+///
+/// * `reason` - Human-readable abort cause (`"unhandled fatal exception code: ..."`).
+pub fn emit_runtime_abort_dump(reason: &str) {
+    let modules = lock_m13().dump_modules.clone();
+    if modules.is_empty() {
+        return;
+    }
+    let (dump_env, stacktrace_on) = with_global_runtime(|rt| {
+        let df = rt.lookup_env("COB_DUMP_FILE");
+        let st = rt.lookup_env("COB_STACKTRACE").is_none_or(|raw| {
+            !matches!(
+                raw.trim().to_ascii_uppercase().as_str(),
+                "0" | "N" | "NO" | "FALSE" | "OFF"
+            )
+        });
+        (df, st)
+    });
+    let frames: Vec<DumpStackFrame> = modules.iter().map(|m| m.stack_frame.clone()).collect();
+    let started_by = frames.first().map_or("", |f| f.module_name.as_str());
+    let stack_text = if stacktrace_on {
+        format_cob_stacktrace(&frames, started_by)
+    } else {
+        String::new()
+    };
+
+    let any_dump = modules.iter().any(|m| m.dump_enabled);
+    let dest = resolve_dump_destination(dump_env.as_deref());
+    if !any_dump || dest == DumpDestination::Disabled {
+        if stacktrace_on && dump_env.is_none() {
+            let _ = writeln!(io::stderr());
+            let _ = io::stderr().write_all(stack_text.as_bytes());
+        }
+        return;
+    }
+
+    let mut rendered_mods = Vec::new();
+    for m in modules.iter().rev().filter(|m| m.dump_enabled) {
+        let mut by_sec: std::collections::BTreeMap<DumpSectionKind, Vec<DumpItemRow>> =
+            std::collections::BTreeMap::new();
+        for item in &m.items {
+            let formatted_value = if item.addr == 0 {
+                Some(String::from("<NULL> address"))
+            } else if item.is_group {
+                None
+            } else {
+                let ptr = std::ptr::with_exposed_provenance::<u8>(item.addr);
+                #[expect(
+                    unsafe_code,
+                    reason = "Reads live storage bytes of registered COBOL data item during -fdump."
+                )]
+                // SAFETY: `item.addr != 0` was registered from a live COBOL variable of `item.byte_len` bytes.
+                let slice = unsafe { core::slice::from_raw_parts(ptr, item.byte_len) };
+                Some(format_dump_raw_bytes(slice))
+            };
+            by_sec.entry(item.section).or_default().push(DumpItemRow {
+                level: item.level,
+                name: item.name.clone(),
+                subscript: item.subscript,
+                formatted_value,
+            });
+        }
+        rendered_mods.push(RenderedModuleDump {
+            program_id: m.stack_frame.entry_name.clone(),
+            source_file: m.stack_frame.entry_file.clone(),
+            compile_time: m.compile_time.clone(),
+            sections: by_sec.into_iter().collect(),
+        });
+    }
+
+    let full_report = format_module_dump_report(reason, &stack_text, &rendered_mods);
+    match dest {
+        DumpDestination::Stderr | DumpDestination::Disabled => {
+            let _ = io::stderr().write_all(full_report.as_bytes());
+        }
+        DumpDestination::File(path) => {
+            if std::fs::write(&path, full_report.as_bytes()).is_ok() {
+                let _ = writeln!(io::stderr(), "\ndump written to {path}");
+            }
+        }
+    }
+}
+
+/// Checks whether runtime profiling is enabled via `COB_PROF_ENABLE` (disabled when unset).
 ///
 /// # Arguments
 ///
 /// * `rt` - Active [`coblang_rt_core::CobolRuntimeContext`].
 #[must_use]
 fn is_prof_env_enabled(rt: &coblang_rt_core::CobolRuntimeContext) -> bool {
-    let Some(raw) = rt.lookup_env("COB_PROF_ENABLE") else {
-        return true;
-    };
-    !matches!(
-        raw.trim().to_ascii_uppercase().as_str(),
-        "0" | "N" | "NO" | "FALSE" | "OFF"
-    )
+    rt.lookup_env("COB_PROF_ENABLE").is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_uppercase().as_str(),
+            "1" | "Y" | "YES" | "TRUE" | "ON"
+        )
+    })
 }
 
 /// Checks whether `COB_PROF_TRACE` live stack tracing is enabled.
@@ -907,6 +1269,10 @@ fn is_prof_trace_enabled(rt: &coblang_rt_core::CobolRuntimeContext) -> bool {
 }
 
 /// Decodes a `0..=4` profiling kind code into [`coblang_rt_core::exceptions::ProfileNodeKind`].
+///
+/// # Arguments
+///
+/// * `code` - Numeric profiling kind code (`0..=4`).
 #[must_use]
 const fn decode_prof_kind(code: i64) -> coblang_rt_core::exceptions::ProfileNodeKind {
     use coblang_rt_core::exceptions::ProfileNodeKind;
@@ -920,6 +1286,16 @@ const fn decode_prof_kind(code: i64) -> coblang_rt_core::exceptions::ProfileNode
 }
 
 /// Executes opcodes `0x102..=0x105` (`PROF_REGISTER`, `PROF_ENTER`, `PROF_LEAVE`, `PROF_FLUSH`).
+///
+/// # Arguments
+///
+/// * `op_code` - Profiling opcode (`0x102..=0x105`).
+/// * `line_num` - 1-based source line number.
+/// * `name_s` - Tab-separated `module_id` and `source_file`.
+/// * `cont_s` - Tab-separated `section_name`, `paragraph_name`, and `entry_name`.
+/// * `s1` - Declaration line number.
+/// * `s2` - Numeric [`coblang_rt_core::exceptions::ProfileNodeKind`] code.
+/// * `s3` - Alternate-fallthrough or auto-flush flag.
 fn handle_m13_prof_control_op(
     op_code: i32,
     line_num: i32,
@@ -932,34 +1308,7 @@ fn handle_m13_prof_control_op(
     use coblang_rt_core::exceptions::{ProfileFrameSpec, ProfileNodeKind};
     let (mod_id, src_file) = name_s.split_once('\t').unwrap_or((name_s, name_s));
     if op_code == 0x105 {
-        let exit_traces = with_global_runtime(|rt| {
-            if !is_prof_env_enabled(rt) {
-                return Vec::new();
-            }
-            let want_live = is_prof_trace_enabled(rt);
-            let p = rt.exceptions_mut().profiler_mut();
-            let mut traces = Vec::new();
-            loop {
-                let cur_tl = if want_live {
-                    p.format_stack_trace_line("EXIT")
-                } else {
-                    None
-                };
-                if !p.pop_top_frame_tick() {
-                    break;
-                }
-                if let Some(tl) = cur_tl {
-                    traces.push(tl);
-                }
-            }
-            traces
-        });
-        for tl in exit_traces {
-            let _ = io::stderr().write_all(tl.as_bytes());
-        }
-        if io::stderr().flush().is_ok() {}
-        flush_prof_csv_report(mod_id, src_file);
-        return 0;
+        return handle_m13_prof_flush_all(mod_id, src_file);
     }
     if op_code == 0x103 && s2 == 9 {
         with_global_runtime(|rt| {
@@ -1039,51 +1388,107 @@ fn handle_m13_prof_control_op(
             }
             0
         }
-        0x104 => {
-            let (trace_lines, should_flush) = with_global_runtime(|rt| {
-                if !is_prof_env_enabled(rt) {
-                    return (Vec::new(), false);
-                }
-                let want_live = is_prof_trace_enabled(rt);
-                let p = rt.exceptions_mut().profiler_mut();
-                let fid = p.register_full_frame(spec);
-                let mut traces = Vec::new();
-                loop {
-                    let top_matches = p.top_frame_id() == Some(fid);
-                    let cur_tl = if want_live {
-                        p.format_stack_trace_line("EXIT")
-                    } else {
-                        None
-                    };
-                    if !p.pop_top_frame_tick() {
-                        break;
-                    }
-                    if let Some(tl) = cur_tl {
-                        traces.push(tl);
-                    }
-                    if top_matches {
-                        break;
-                    }
-                }
-                let empty_after = p.format_stack_trace_line("EXIT").is_none();
-                (traces, s3 == 1 && empty_after && p.can_emit_csv())
-            });
-            for tl in trace_lines {
-                let _ = io::stderr().write_all(tl.as_bytes());
-            }
-            if io::stderr().flush().is_ok() {}
-            if should_flush {
-                flush_prof_csv_report(mod_id, src_file);
-            }
-            0
-        }
-        _ => 0,
+        _ => handle_m13_prof_leave_op(spec, mod_id, src_file, s3 == 1),
     }
 }
 
+/// Unwinds all remaining active `-fprof` frames (`0x105`) and writes the CSV report.
+///
+/// # Arguments
+///
+/// * `mod_id` - Default module stem.
+/// * `src_file` - Source filename for `$f` substitution.
+fn handle_m13_prof_flush_all(mod_id: &str, src_file: &str) -> i32 {
+    let exit_traces = with_global_runtime(|rt| {
+        if !is_prof_env_enabled(rt) {
+            return Vec::new();
+        }
+        let want_live = is_prof_trace_enabled(rt);
+        let p = rt.exceptions_mut().profiler_mut();
+        let mut traces = Vec::new();
+        loop {
+            let cur_tl = if want_live {
+                p.format_stack_trace_line("EXIT")
+            } else {
+                None
+            };
+            if !p.pop_top_frame_tick() {
+                break;
+            }
+            if let Some(tl) = cur_tl {
+                traces.push(tl);
+            }
+        }
+        traces
+    });
+    for tl in exit_traces {
+        let _ = io::stderr().write_all(tl.as_bytes());
+    }
+    let _ = io::stderr().flush();
+    flush_prof_csv_report(mod_id, src_file);
+    0
+}
+
+/// Pops active `-fprof` frames up to `spec` (`0x104`), flushing CSV if the root module exited.
+///
+/// # Arguments
+///
+/// * `spec` - Exiting [`coblang_rt_core::exceptions::ProfileFrameSpec`].
+/// * `mod_id` - Default module stem.
+/// * `src_file` - Source filename.
+/// * `auto_flush` - Whether root exit triggers CSV emission.
+fn handle_m13_prof_leave_op(
+    spec: coblang_rt_core::exceptions::ProfileFrameSpec<'_>,
+    mod_id: &str,
+    src_file: &str,
+    auto_flush: bool,
+) -> i32 {
+    let (trace_lines, should_flush) = with_global_runtime(|rt| {
+        if !is_prof_env_enabled(rt) {
+            return (Vec::new(), false);
+        }
+        let want_live = is_prof_trace_enabled(rt);
+        let p = rt.exceptions_mut().profiler_mut();
+        let fid = p.register_full_frame(spec);
+        let mut traces = Vec::new();
+        loop {
+            let top_matches = p.top_frame_id() == Some(fid);
+            let cur_tl = if want_live {
+                p.format_stack_trace_line("EXIT")
+            } else {
+                None
+            };
+            if !p.pop_top_frame_tick() {
+                break;
+            }
+            if let Some(tl) = cur_tl {
+                traces.push(tl);
+            }
+            if top_matches {
+                break;
+            }
+        }
+        let empty_after = p.format_stack_trace_line("EXIT").is_none();
+        (traces, auto_flush && empty_after && p.can_emit_csv())
+    });
+    for tl in trace_lines {
+        let _ = io::stderr().write_all(tl.as_bytes());
+    }
+    let _ = io::stderr().flush();
+    if should_flush {
+        flush_prof_csv_report(mod_id, src_file);
+    }
+    0
+}
+
 /// Expands `COB_PROF_FILE` (`$$`, `$b`, `$f`) and writes the formatted `-fprof` CSV report.
+///
+/// # Arguments
+///
+/// * `default_stem` - Fallback module stem if `argv[0]` is unavailable.
+/// * `src_file` - Source filename substituted for `$f`.
 fn flush_prof_csv_report(default_stem: &str, src_file: &str) {
-    let arg0_stem = std::env::args()
+    let arg0_opt = std::env::args()
         .next()
         .and_then(|a| {
             std::path::Path::new(&a)
@@ -1091,8 +1496,8 @@ fn flush_prof_csv_report(default_stem: &str, src_file: &str) {
                 .and_then(|s| s.to_str())
                 .map(str::to_owned)
         })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| String::from(default_stem));
+        .filter(|s| !s.is_empty());
+    let arg0_stem = arg0_opt.as_deref().unwrap_or(default_stem);
     let (csv_opt, out_path) = with_global_runtime(|rt| {
         if !is_prof_env_enabled(rt) {
             return (None, String::new());
@@ -1105,7 +1510,7 @@ fn flush_prof_csv_report(default_stem: &str, src_file: &str) {
                 let expanded = c
                     .trim()
                     .replace("$$", "123456")
-                    .replace("$b", &arg0_stem)
+                    .replace("$b", arg0_stem)
                     .replace("$f", src_file);
                 if std::path::Path::new(&expanded)
                     .extension()
@@ -1119,10 +1524,15 @@ fn flush_prof_csv_report(default_stem: &str, src_file: &str) {
             None => format!("{arg0_stem}.csv"),
         };
         let fmt_env = rt.lookup_env("COB_PROF_FORMAT");
-        let p = rt.exceptions().profiler();
-        let csv = p
-            .can_emit_csv()
-            .then(|| p.render_csv_formatted(fmt_env.as_deref(), 123_456));
+        let csv = rt.exceptions().profiler().can_emit_csv().then(|| {
+            rt.exceptions()
+                .profiler()
+                .render_csv_formatted(fmt_env.as_deref(), 123_456)
+        });
+        if csv.is_some() {
+            *rt.exceptions_mut().profiler_mut() =
+                coblang_rt_core::exceptions::RuntimeProfiler::new();
+        }
         (csv, path)
     });
     if let Some(csv_body) = csv_opt
@@ -1134,6 +1544,14 @@ fn flush_prof_csv_report(default_stem: &str, src_file: &str) {
 }
 
 /// Executes opcodes `0x106` (`READY/RESET TRACE`) and `0x107` (`TRACE_EVENT`).
+///
+/// # Arguments
+///
+/// * `op_code` - Trace opcode (`0x106` or `0x107`).
+/// * `line_num` - 1-based source line number.
+/// * `name_s` - Tab-separated `source_file` and `module_id`.
+/// * `cont_s` - Traced section, paragraph, entry, or statement label.
+/// * `s1` - Toggle mode (`0x106`) or [`coblang_rt_core::exceptions::TraceItemKind`] code (`0x107`).
 fn handle_m13_trace_control_op(
     op_code: i32,
     line_num: i32,
@@ -1267,210 +1685,6 @@ pub unsafe extern "C" fn coblang_rt_m13_rec_frame_restore() -> i32 {
     0
 }
 
-/// Enables runtime trace output (`READY TRACE`).
-#[expect(
-    unsafe_code,
-    reason = "Audited clean-room `READY TRACE` C-ABI entrypoint."
-)]
-#[unsafe(no_mangle)]
-pub extern "C" fn coblang_rt_m13_ready_trace() -> i32 {
-    with_global_runtime(|rt| rt.exceptions_mut().trace_mut().ready_trace());
-    0
-}
-
-/// Disables runtime trace output (`RESET TRACE`).
-#[expect(
-    unsafe_code,
-    reason = "Audited clean-room `RESET TRACE` C-ABI entrypoint."
-)]
-#[unsafe(no_mangle)]
-pub extern "C" fn coblang_rt_m13_reset_trace() -> i32 {
-    with_global_runtime(|rt| rt.exceptions_mut().trace_mut().reset_trace());
-    0
-}
-
-/// Emits a `READY TRACE` event to `COB_TRACE_FILE` or `stderr` when tracing is enabled.
-///
-/// # Arguments
-///
-/// * `kind_code` - `0` = `Entry`, `1` = `Section`, `2` = `Paragraph`, `3` = `Statement`.
-/// * `name_ptr` - UTF-8 item/verb name bytes.
-/// * `name_len` - Byte length of `name_ptr`.
-/// * `line_no` - 1-based source line number.
-///
-/// # Safety
-///
-/// Non-zero `(name_ptr, name_len)` must reference readable UTF-8 bytes.
-#[expect(
-    unsafe_code,
-    reason = "Audited clean-room trace event C-ABI entrypoint."
-)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn coblang_rt_m13_trace_event(
-    kind_code: i32,
-    name_ptr: *const u8,
-    name_len: usize,
-    line_no: i32,
-) -> i32 {
-    use coblang_rt_core::exceptions::TraceItemKind;
-    // SAFETY: Forwarded from caller preconditions.
-    let Ok(name_b) =
-        (unsafe { read_raw_slice(name_ptr, name_len, "coblang_rt_m13_trace_event", "name") })
-    else {
-        return -1;
-    };
-    let name_s = String::from_utf8_lossy(name_b);
-    let (src_file, mod_id) = crate::m12_abi::current_module_source_and_id();
-    let kind = match kind_code {
-        0 => TraceItemKind::Entry,
-        1 => TraceItemKind::Section,
-        2 => TraceItemKind::Paragraph,
-        _ => TraceItemKind::Statement,
-    };
-    let line_u = u32::try_from(line_no.max(1)).unwrap_or(1);
-    let (formatted_opt, trace_file_opt) = with_global_runtime(|rt| {
-        if let Some(v) = rt.lookup_env("COB_SET_TRACE")
-            && matches!(
-                v.trim().to_ascii_uppercase().as_str(),
-                "Y" | "YES" | "1" | "TRUE"
-            )
-        {
-            rt.exceptions_mut().trace_mut().ready_trace();
-        }
-        let tf = rt
-            .lookup_env("COB_TRACE_FILE")
-            .or_else(|| rt.lookup_env("COB_TRACE_FILENAME"));
-        let fmt = rt
-            .exceptions_mut()
-            .trace_mut()
-            .format_event(&src_file, &mod_id, kind, &name_s, line_u);
-        (fmt, tf)
-    });
-    if let Some(text) = formatted_opt {
-        if let Some(path) = trace_file_opt.filter(|p| !p.trim().is_empty()) {
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path.trim())
-            {
-                let _ = f.write_all(text.as_bytes());
-            }
-        } else {
-            let _ = io::stderr().write_all(text.as_bytes());
-            let _ = io::stderr().flush();
-        }
-    }
-    0
-}
-
-/// Records entry into a profiled module/entry/section/paragraph (`-fprof`), returning its `frame_id` (`>= 0`).
-///
-/// # Arguments
-///
-/// * `kind_code` - `0` = `Module`, `1` = `Entry`, `2` = `Section`, `3` = `Paragraph`.
-/// * `name_ptr` - UTF-8 item name bytes.
-/// * `name_len` - Byte length of `name_ptr`.
-/// * `decl_line` - 1-based declaration line.
-/// * `site_line` - 1-based call-site line.
-///
-/// # Safety
-///
-/// Non-zero `(name_ptr, name_len)` must reference readable UTF-8 bytes.
-#[expect(
-    unsafe_code,
-    reason = "Audited clean-room `-fprof` frame enter C-ABI entrypoint."
-)]
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn coblang_rt_m13_prof_enter(
-    kind_code: i32,
-    name_ptr: *const u8,
-    name_len: usize,
-    decl_line: i32,
-    site_line: i32,
-) -> i32 {
-    use coblang_rt_core::exceptions::ProfileNodeKind;
-    // SAFETY: Forwarded from caller preconditions.
-    let Ok(name_b) =
-        (unsafe { read_raw_slice(name_ptr, name_len, "coblang_rt_m13_prof_enter", "name") })
-    else {
-        return -1;
-    };
-    let name_s = String::from_utf8_lossy(name_b);
-    let (src_file, mod_id) = crate::m12_abi::current_module_source_and_id();
-    let kind = match kind_code {
-        0 => ProfileNodeKind::Module,
-        1 => ProfileNodeKind::Entry,
-        2 => ProfileNodeKind::Section,
-        _ => ProfileNodeKind::Paragraph,
-    };
-    let decl_u = u32::try_from(decl_line.max(1)).unwrap_or(1);
-    let site_u = u32::try_from(site_line.max(1)).unwrap_or(1);
-    let (fid, ovf_err, trace_line) = with_global_runtime(|rt| {
-        if let Some(md) = rt
-            .lookup_env("COB_PROF_MAX_DEPTH")
-            .and_then(|s| s.trim().parse::<usize>().ok())
-        {
-            rt.exceptions_mut().profiler_mut().set_max_depth(md);
-        }
-        let want_live = rt
-            .lookup_env("COB_PROF_FORMAT")
-            .is_some_and(|s| !s.is_empty());
-        let p = rt.exceptions_mut().profiler_mut();
-        let fid = p.register_frame(&mod_id, &name_s, &src_file, decl_u, kind);
-        let res = p.enter_frame(fid, &src_file, site_u, 0);
-        let tl = if want_live {
-            p.format_stack_trace_line("ENTER")
-        } else {
-            None
-        };
-        (fid, res.err(), tl)
-    });
-    if let Some(warn_msg) = ovf_err {
-        let _ = io::stderr().write_all(warn_msg.as_bytes());
-        let _ = io::stderr().flush();
-    } else if let Some(tl) = trace_line {
-        let _ = io::stderr().write_all(tl.as_bytes());
-        let _ = io::stderr().flush();
-    }
-    i32::try_from(fid.as_u32()).unwrap_or(0)
-}
-
-/// Records exit from `frame_id` (`-fprof`).
-///
-/// # Arguments
-///
-/// * `frame_id` - Frame identifier returned by [`coblang_rt_m13_prof_enter`].
-#[expect(
-    unsafe_code,
-    reason = "Audited clean-room `-fprof` frame leave C-ABI entrypoint."
-)]
-#[unsafe(no_mangle)]
-pub extern "C" fn coblang_rt_m13_prof_leave(frame_id: i32) -> i32 {
-    use coblang_rt_core::exceptions::ProfileFrameId;
-    if frame_id < 0 {
-        return 0;
-    }
-    let fid = ProfileFrameId::new(u32::try_from(frame_id).unwrap_or(0));
-    let trace_line = with_global_runtime(|rt| {
-        let want_live = rt
-            .lookup_env("COB_PROF_FORMAT")
-            .is_some_and(|s| !s.is_empty());
-        let p = rt.exceptions_mut().profiler_mut();
-        let tl = if want_live {
-            p.format_stack_trace_line("LEAVE")
-        } else {
-            None
-        };
-        p.leave_frame(fid, 0);
-        tl
-    });
-    if let Some(tl) = trace_line {
-        let _ = io::stderr().write_all(tl.as_bytes());
-        let _ = io::stderr().flush();
-    }
-    0
-}
-
 /// Writes the accumulated `-fprof` CSV report (`<COB_PROF_FILE>.csv` or `<prog>.csv`) and prints `File ... generated`.
 ///
 /// # Arguments
@@ -1502,33 +1716,5 @@ pub unsafe extern "C" fn coblang_rt_m13_prof_flush(
         return -1;
     };
     let stem = String::from_utf8_lossy(stem_b);
-    let (csv_opt, out_path) = with_global_runtime(|rt| {
-        let custom = rt
-            .lookup_env("COB_PROF_FILE")
-            .filter(|s| !s.trim().is_empty());
-        let path = match custom {
-            Some(c) => {
-                let t = c.trim();
-                if std::path::Path::new(t)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
-                {
-                    String::from(t)
-                } else {
-                    format!("{t}.csv")
-                }
-            }
-            None => format!("{stem}.csv"),
-        };
-        let p = rt.exceptions().profiler();
-        let csv = p.can_emit_csv().then(|| p.render_csv());
-        (csv, path)
-    });
-    if let Some(csv_body) = csv_opt
-        && std::fs::write(&out_path, csv_body).is_ok()
-    {
-        let _ = writeln!(io::stderr(), "File {out_path} generated");
-        let _ = io::stderr().flush();
-    }
-    0
+    handle_m13_prof_flush_all(&stem, &stem)
 }

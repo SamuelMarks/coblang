@@ -18,6 +18,7 @@ mlir-sys.workspace = true
 [dev-dependencies]
 coblang-pp.workspace = true
 coblang-rt-abi.workspace = true
+coblang-rt-core.workspace = true
 coblang-sema.workspace = true
 coblang-syntax.workspace = true
 

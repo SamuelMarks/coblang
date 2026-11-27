@@ -90,27 +90,23 @@ impl VirtualFileRegistry {
         let Some(slot_idx) = valid_slot_index(heap_id) else {
             return VFILE_HEAP_OUT_OF_BOUNDS;
         };
-        let Some(Some(buf)) = self.slots.get_mut(slot_idx) else {
+        let Some(buf) = self.slots.get_mut(slot_idx).and_then(Option::as_mut) else {
             return VFILE_HEAP_OUT_OF_BOUNDS;
         };
         let data_u64 = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        let Some(end_u64) = rel_addr.checked_add(data_u64) else {
+        let Some(end_u64) = rel_addr
+            .checked_add(data_u64)
+            .filter(|&e| e <= MAX_VFILE_BYTES)
+        else {
             return VFILE_HEAP_OUT_OF_BOUNDS;
         };
-        if end_u64 > MAX_VFILE_BYTES {
-            return VFILE_HEAP_OUT_OF_BOUNDS;
-        }
-        let Some(start) = usize::try_from(rel_addr).ok() else {
-            return VFILE_HEAP_OUT_OF_BOUNDS;
-        };
-        let Some(end) = usize::try_from(end_u64).ok() else {
-            return VFILE_HEAP_OUT_OF_BOUNDS;
-        };
+        let start = usize::try_from(rel_addr).unwrap_or(usize::MAX);
+        let end = usize::try_from(end_u64).unwrap_or(usize::MAX);
         if end > buf.len() {
             buf.resize(end, 0);
         }
-        if let Some(dest) = buf.get_mut(start..end) {
-            dest.copy_from_slice(data);
+        for (dst, &src) in buf.iter_mut().skip(start).zip(data.iter()) {
+            *dst = src;
         }
         VFILE_OK
     }
@@ -126,20 +122,15 @@ impl VirtualFileRegistry {
         let Some(slot_idx) = valid_slot_index(heap_id) else {
             return VFILE_HEAP_OUT_OF_BOUNDS;
         };
-        let Some(Some(buf)) = self.slots.get(slot_idx) else {
+        let Some(buf) = self.slots.get(slot_idx).and_then(Option::as_ref) else {
             return VFILE_HEAP_OUT_OF_BOUNDS;
         };
         let len_u64 = u64::try_from(out.len()).unwrap_or(u64::MAX);
-        let Some(end_u64) = rel_addr.checked_add(len_u64) else {
-            return VFILE_OUT_OF_DATA_RANGE;
-        };
-        let Some(start) = usize::try_from(rel_addr).ok() else {
-            return VFILE_OUT_OF_DATA_RANGE;
-        };
-        let Some(end) = usize::try_from(end_u64).ok() else {
-            return VFILE_OUT_OF_DATA_RANGE;
-        };
-        let Some(src) = buf.get(start..end) else {
+        let Some(src) = rel_addr.checked_add(len_u64).and_then(|end_u64| {
+            let s = usize::try_from(rel_addr).unwrap_or(usize::MAX);
+            let e = usize::try_from(end_u64).unwrap_or(usize::MAX);
+            buf.get(s..e)
+        }) else {
             return VFILE_OUT_OF_DATA_RANGE;
         };
         out.copy_from_slice(src);
@@ -155,7 +146,7 @@ impl VirtualFileRegistry {
         let Some(slot_idx) = valid_slot_index(heap_id) else {
             return VFILE_HEAP_OUT_OF_BOUNDS;
         };
-        if let Some(slot) = self.slots.get_mut(slot_idx) {
+        for slot in self.slots.iter_mut().skip(slot_idx).take(1) {
             *slot = None;
         }
         VFILE_OK
@@ -172,6 +163,6 @@ fn valid_slot_index(heap_id: u32) -> Option<usize> {
     if heap_id == 0 || heap_id > u32::try_from(MAX_VFILE_HEAPS).unwrap_or(512) {
         None
     } else {
-        usize::try_from(heap_id - 1).ok()
+        Some(usize::try_from(heap_id - 1).unwrap_or(0))
     }
 }

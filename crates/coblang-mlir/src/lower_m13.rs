@@ -822,17 +822,15 @@ pub(crate) fn lower_debug_trace_stmt<'ctx, 'b, 'e: 'b>(
     let (np, nl) = emit_const_slice(spec.name_text.as_bytes(), block, prog_ctx, state, loc)?;
 
     let raw_sub_cnt = i32::try_from(spec.subscripts.len().min(3)).unwrap_or(0);
-    let sub_cnt = emit_i32(
-        if gnu_gate {
-            raw_sub_cnt | 0x10
-        } else {
-            raw_sub_cnt
-        },
-        block,
-        prog_ctx,
-        state,
-        loc,
-    );
+    let allow_null_place = matches!(spec.contents, HirDebugContents::PlaceValue(_));
+    let mut packed_sub_cnt = raw_sub_cnt;
+    if gnu_gate {
+        packed_sub_cnt |= 0x10;
+    }
+    if allow_null_place {
+        packed_sub_cnt |= 0x20;
+    }
+    let sub_cnt = emit_i32(packed_sub_cnt, block, prog_ctx, state, loc);
     let s1 = if let Some(e) = spec.subscripts.first() {
         eval_expr_as_i64(e, block, prog_ctx, state)?
     } else {
@@ -925,24 +923,16 @@ fn lower_m13_rt_control_hook<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
     let loc = state.loc(spec.span)?;
-    let raw = state.ctx.raw();
-    let i32_ty: Type<'ctx> = IntegerType::new(raw, 32).into();
-    let ptr_ty = llvm_ptr_type(state.ctx);
-    let (file_base, line_num) = state.source_map.resolve_span(spec.span).map_or_else(
-        |_| (String::from("<unknown>"), 0_i32),
-        |sl| {
-            let p = std::path::Path::new(&sl.file_path);
-            let b = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&sl.file_path)
-                .to_owned();
-            (b, i32::try_from(sl.line.get()).unwrap_or(0))
-        },
-    );
+    let sl = state.source_map.resolve_span(spec.span)?;
+    let file_base = std::path::Path::new(&sl.file_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&sl.file_path)
+        .to_owned();
+    let line_num = i32::try_from(sl.line.get()).unwrap_or(0);
 
     if rt_cmd == "IMP_GOBACK" {
-        emit_fatal_leaving_call(
+        return emit_fatal_leaving_call(
             &file_base,
             line_num,
             &spec.name_text,
@@ -950,39 +940,16 @@ fn lower_m13_rt_control_hook<'ctx, 'b, 'e: 'b>(
             prog_ctx,
             state,
             loc,
-        )?;
-        return Ok(());
+        );
     }
-
+    if let Some(verb_str) = rt_cmd.strip_prefix("SYNC_IO:") {
+        return lower_m13_sync_io_hook(verb_str, spec, line_num, block, prog_ctx, state, loc);
+    }
     if let Some(rest) = rt_cmd.strip_prefix("NOTE_EC:") {
-        let (ec_str, verb_str) = rest.split_once(':').unwrap_or((rest, "COMPUTE"));
-        if let Ok(ec_id) = ec_str.parse::<i64>() {
-            let mod_orig = state
-                .interner
-                .resolve_original(prog_ctx.prog.name)
-                .unwrap_or("prog");
-            let loc_payload = if spec.name_text.is_empty() {
-                format!("{mod_orig}; ; {line_num}\t{verb_str}")
-            } else {
-                format!("{mod_orig}; {}; {line_num}\t{verb_str}", spec.name_text)
-            };
-            emit_m13_rt_op_call(
-                0x101,
-                line_num,
-                &file_base,
-                ec_id,
-                0,
-                0,
-                &loc_payload,
-                block,
-                prog_ctx,
-                state,
-                loc,
-            )?;
-        }
-        return Ok(());
+        return lower_m13_note_ec_hook(
+            rest, spec, &file_base, line_num, block, prog_ctx, state, loc,
+        );
     }
-
     if let Some(prof_rest) = rt_cmd.strip_prefix("PROF:") {
         return lower_m13_prof_hook(
             prof_rest,
@@ -995,7 +962,6 @@ fn lower_m13_rt_control_hook<'ctx, 'b, 'e: 'b>(
             loc,
         );
     }
-
     if let Some(trace_rest) = rt_cmd.strip_prefix("TRACE:") {
         return lower_m13_trace_hook(
             trace_rest,
@@ -1009,111 +975,289 @@ fn lower_m13_rt_control_hook<'ctx, 'b, 'e: 'b>(
             loc,
         );
     }
-
+    if rt_cmd.starts_with("DUMP:") || rt_cmd.starts_with("MEM:") {
+        return lower_m13_dump_or_mem_hook(
+            rt_cmd, spec, &file_base, line_num, block, prog_ctx, state, loc,
+        );
+    }
     if let Some(pid_str) = rt_cmd.strip_prefix("SEC_EXIT:")
         && let Ok(sec_end_u32) = pid_str.parse::<u32>()
         && !prog_ctx.prog.procedures.is_empty()
     {
-        let sec_end_i32 = i32::try_from(sec_end_u32).unwrap_or(0);
-        let target_v = emit_i32(sec_end_i32, block, prog_ctx, state, loc);
-        let zero_32 = emit_i32(0, block, prog_ctx, state, loc);
-        let is_armed = match prog_ctx.prog.perform_style {
-            coblang_hir::HirPerformStyle::IsoStack => {
-                let stk_sym = format!("__cobol_pfm_stk_{}", prog_ctx.canon_sym);
-                let base = emit_storage_ptr(
-                    &stk_sym,
-                    0,
-                    PERFORM_STACK_STORAGE_BYTES,
-                    block,
-                    prog_ctx,
-                    state,
-                    loc,
-                )?;
-                let sp = append_val(
-                    block,
-                    llvm::load(raw, base, i32_ty, loc, llvm::LoadStoreOptions::new()),
-                    prog_ctx.fallback_val,
-                );
-                let has_frame = append_val(
-                    block,
-                    arith::cmpi(raw, CmpiPredicate::Sgt, sp, zero_32, loc),
-                    prog_ctx.fallback_val,
-                );
-                let safe_sp =
-                    append_val(block, arith::maxsi(sp, zero_32, loc), prog_ctx.fallback_val);
-                let top_ptr = append_val(
-                    block,
-                    llvm::get_element_ptr_dynamic(raw, base, &[safe_sp], i32_ty, ptr_ty, loc),
-                    prog_ctx.fallback_val,
-                );
-                let top_val = append_val(
-                    block,
-                    llvm::load(raw, top_ptr, i32_ty, loc, llvm::LoadStoreOptions::new()),
-                    prog_ctx.fallback_val,
-                );
-                let eq_target = append_val(
-                    block,
-                    arith::cmpi(raw, CmpiPredicate::Eq, top_val, target_v, loc),
-                    prog_ctx.fallback_val,
-                );
-                append_val(
-                    block,
-                    arith::andi(has_frame, eq_target, loc),
-                    prog_ctx.fallback_val,
-                )
-            }
-            coblang_hir::HirPerformStyle::OsVsContinuation => {
-                let n = u32::try_from(prog_ctx.prog.procedures.len())
-                    .unwrap_or(1)
-                    .max(1);
-                let slots_sym = format!("__cobol_pfm_slots_{}", prog_ctx.canon_sym);
-                let base = emit_storage_ptr(
-                    &slots_sym,
-                    0,
-                    n.saturating_mul(4),
-                    block,
-                    prog_ctx,
-                    state,
-                    loc,
-                )?;
-                let slot_ptr = append_val(
-                    block,
-                    llvm::get_element_ptr_dynamic(raw, base, &[target_v], i32_ty, ptr_ty, loc),
-                    prog_ctx.fallback_val,
-                );
-                let cnt = append_val(
-                    block,
-                    llvm::load(raw, slot_ptr, i32_ty, loc, llvm::LoadStoreOptions::new()),
-                    prog_ctx.fallback_val,
-                );
-                append_val(
-                    block,
-                    arith::cmpi(raw, CmpiPredicate::Sgt, cnt, zero_32, loc),
-                    prog_ctx.fallback_val,
-                )
-            }
-        };
-
-        let ok_reg = Region::new();
-        let ok_blk = ok_reg.append_block(Block::new(&[]));
-        let _ = ok_blk.append_operation(scf::r#yield(&[], loc));
-
-        let err_reg = Region::new();
-        let err_blk = err_reg.append_block(Block::new(&[]));
-        emit_fatal_leaving_call(
+        return lower_m13_sec_exit_hook(
+            sec_end_u32,
             &file_base,
             line_num,
             &spec.name_text,
-            &err_blk,
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+    }
+    Ok(())
+}
+
+/// Lowers `SYNC_IO:<verb>` (`0x108`) post-I/O `FILE STATUS` to `LAST EXCEPTION` synchronization.
+///
+/// # Arguments
+///
+/// * `verb_str` - Canonical COBOL I/O verb name.
+/// * `spec` - Originating [`HirDebugTraceStmt`].
+/// * `line_num` - 1-based source line number.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn lower_m13_sync_io_hook<'ctx, 'b, 'e: 'b>(
+    verb_str: &str,
+    spec: &HirDebugTraceStmt,
+    line_num: i32,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    let HirDebugContents::PlaceValue(ref st_pl) = spec.contents else {
+        return Ok(());
+    };
+    let pv = crate::lower_from_hir::lower_place_view_allow_null(st_pl, block, prog_ctx, state)?;
+    let raw = state.ctx.raw();
+    let ptr_ty = llvm_ptr_type(state.ctx);
+    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let b0_i8 = append_val(
+        block,
+        llvm::load(raw, pv.ptr, i8_ty, loc, llvm::LoadStoreOptions::new()),
+        prog_ctx.fallback_val,
+    );
+    let one_32 = emit_i32(1, block, prog_ctx, state, loc);
+    let p1 = append_val(
+        block,
+        llvm::get_element_ptr_dynamic(raw, pv.ptr, &[one_32], i8_ty, ptr_ty, loc),
+        prog_ctx.fallback_val,
+    );
+    let b1_i8 = append_val(
+        block,
+        llvm::load(raw, p1, i8_ty, loc, llvm::LoadStoreOptions::new()),
+        prog_ctx.fallback_val,
+    );
+    let s1_v = append_val(
+        block,
+        arith::extui(b0_i8, i64_ty, loc),
+        prog_ctx.fallback_val,
+    );
+    let s2_v = append_val(
+        block,
+        arith::extui(b1_i8, i64_ty, loc),
+        prog_ctx.fallback_val,
+    );
+    let (proc_lbl, file_name) = spec
+        .name_text
+        .split_once('\t')
+        .unwrap_or(("", spec.name_text.as_str()));
+    let mod_orig = state
+        .interner
+        .resolve_original(prog_ctx.prog.name)
+        .unwrap_or("prog");
+    let loc_payload = if proc_lbl.is_empty() {
+        format!("{mod_orig}; ; {line_num}\t{verb_str}")
+    } else {
+        format!("{mod_orig}; {proc_lbl}; {line_num}\t{verb_str}")
+    };
+    let null_p = append_val(block, llvm::zero(ptr_ty, loc), prog_ctx.fallback_val);
+    let zero_64 = emit_i64(0, block, prog_ctx, state, loc);
+    let line_v = emit_i32(line_num, block, prog_ctx, state, loc);
+    let op_v = emit_i32(0x108, block, prog_ctx, state, loc);
+    let (np, nl) = emit_const_slice(file_name.as_bytes(), block, prog_ctx, state, loc)?;
+    let (cp, cl) = emit_const_slice(loc_payload.as_bytes(), block, prog_ctx, state, loc)?;
+    let _ = emit_rt_call(
+        RtDispatchTarget::M13DebugPrepare,
+        &[
+            null_p, zero_64, line_v, np, nl, op_v, s1_v, s2_v, zero_64, cp, cl,
+        ],
+        block,
+        prog_ctx,
+        state,
+        loc,
+    )?;
+    Ok(())
+}
+
+/// Lowers `NOTE_EC:<ec_id>:<verb>` (`0x101`) inline arithmetic `EC-SIZE-*` recording.
+///
+/// # Arguments
+///
+/// * `rest` - Suffix following `"NOTE_EC:"`.
+/// * `spec` - Originating [`HirDebugTraceStmt`].
+/// * `file_base` - Source file basename.
+/// * `line_num` - 1-based source line number.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes EC metadata and MLIR lowering context for NOTE_EC hook emission."
+)]
+fn lower_m13_note_ec_hook<'ctx, 'b, 'e: 'b>(
+    rest: &str,
+    spec: &HirDebugTraceStmt,
+    file_base: &str,
+    line_num: i32,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    let (ec_str, verb_str) = rest.split_once(':').unwrap_or((rest, "COMPUTE"));
+    if let Ok(ec_id) = ec_str.parse::<i64>() {
+        let mod_orig = state
+            .interner
+            .resolve_original(prog_ctx.prog.name)
+            .unwrap_or("prog");
+        let loc_payload = if spec.name_text.is_empty() {
+            format!("{mod_orig}; ; {line_num}\t{verb_str}")
+        } else {
+            format!("{mod_orig}; {}; {line_num}\t{verb_str}", spec.name_text)
+        };
+        emit_m13_rt_op_call(
+            0x101,
+            line_num,
+            file_base,
+            ec_id,
+            0,
+            0,
+            &loc_payload,
+            block,
             prog_ctx,
             state,
             loc,
         )?;
-        let _ = err_blk.append_operation(scf::r#yield(&[], loc));
-
-        let _ = block.append_operation(scf::r#if(is_armed, &[], ok_reg, err_reg, loc));
     }
+    Ok(())
+}
 
+/// Lowers `SEC_EXIT:<sec_end_u32>` (`-fsection-exit-check`) guard verification before `EXIT SECTION`.
+///
+/// # Arguments
+///
+/// * `sec_end_u32` - Inclusive end `ProcedureId` of the enclosing section.
+/// * `file_base` - Source file basename.
+/// * `line_num` - 1-based source line number.
+/// * `sec_name` - Section display name.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes section target ID, diagnostic strings, and MLIR lowering context."
+)]
+fn lower_m13_sec_exit_hook<'ctx, 'b, 'e: 'b>(
+    sec_end_u32: u32,
+    file_base: &str,
+    line_num: i32,
+    sec_name: &str,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    let raw = state.ctx.raw();
+    let i32_ty: Type<'ctx> = IntegerType::new(raw, 32).into();
+    let ptr_ty = llvm_ptr_type(state.ctx);
+    let target_pid = i32::try_from(sec_end_u32).unwrap_or(0);
+    let target_v = emit_i32(target_pid, block, prog_ctx, state, loc);
+    let zero_32 = emit_i32(0, block, prog_ctx, state, loc);
+    let is_armed = match prog_ctx.prog.perform_style {
+        coblang_hir::HirPerformStyle::IsoStack => {
+            let stk_sym = format!("__cobol_pfm_stk_{}", prog_ctx.canon_sym);
+            let base = emit_storage_ptr(
+                &stk_sym,
+                0,
+                PERFORM_STACK_STORAGE_BYTES,
+                block,
+                prog_ctx,
+                state,
+                loc,
+            )?;
+            let sp = append_val(
+                block,
+                llvm::load(raw, base, i32_ty, loc, llvm::LoadStoreOptions::new()),
+                prog_ctx.fallback_val,
+            );
+            let has_frame = append_val(
+                block,
+                arith::cmpi(raw, CmpiPredicate::Sgt, sp, zero_32, loc),
+                prog_ctx.fallback_val,
+            );
+            let safe_sp = append_val(block, arith::maxsi(sp, zero_32, loc), prog_ctx.fallback_val);
+            let top_ptr = append_val(
+                block,
+                llvm::get_element_ptr_dynamic(raw, base, &[safe_sp], i32_ty, ptr_ty, loc),
+                prog_ctx.fallback_val,
+            );
+            let top_val = append_val(
+                block,
+                llvm::load(raw, top_ptr, i32_ty, loc, llvm::LoadStoreOptions::new()),
+                prog_ctx.fallback_val,
+            );
+            let eq_target = append_val(
+                block,
+                arith::cmpi(raw, CmpiPredicate::Eq, top_val, target_v, loc),
+                prog_ctx.fallback_val,
+            );
+            append_val(
+                block,
+                arith::andi(has_frame, eq_target, loc),
+                prog_ctx.fallback_val,
+            )
+        }
+        coblang_hir::HirPerformStyle::OsVsContinuation => {
+            let n = u32::try_from(prog_ctx.prog.procedures.len())
+                .unwrap_or(1)
+                .max(1);
+            let slots_sym = format!("__cobol_pfm_slots_{}", prog_ctx.canon_sym);
+            let base = emit_storage_ptr(
+                &slots_sym,
+                0,
+                n.saturating_mul(4),
+                block,
+                prog_ctx,
+                state,
+                loc,
+            )?;
+            let slot_ptr = append_val(
+                block,
+                llvm::get_element_ptr_dynamic(raw, base, &[target_v], i32_ty, ptr_ty, loc),
+                prog_ctx.fallback_val,
+            );
+            let cnt = append_val(
+                block,
+                llvm::load(raw, slot_ptr, i32_ty, loc, llvm::LoadStoreOptions::new()),
+                prog_ctx.fallback_val,
+            );
+            append_val(
+                block,
+                arith::cmpi(raw, CmpiPredicate::Sgt, cnt, zero_32, loc),
+                prog_ctx.fallback_val,
+            )
+        }
+    };
+
+    let ok_reg = Region::new();
+    let ok_blk = ok_reg.append_block(Block::new(&[]));
+    let _ = ok_blk.append_operation(scf::r#yield(&[], loc));
+
+    let err_reg = Region::new();
+    let err_blk = err_reg.append_block(Block::new(&[]));
+    emit_fatal_leaving_call(
+        file_base, line_num, sec_name, &err_blk, prog_ctx, state, loc,
+    )?;
+    let _ = err_blk.append_operation(scf::r#yield(&[], loc));
+
+    let _ = block.append_operation(scf::r#if(is_armed, &[], ok_reg, err_reg, loc));
     Ok(())
 }
 
@@ -1161,13 +1305,27 @@ fn emit_fatal_leaving_call<'ctx, 'b, 'e: 'b>(
         state,
         loc,
     )?;
-    let one_32 = emit_i64(1, block, prog_ctx, state, loc);
+    let one_32 = emit_i32(1, block, prog_ctx, state, loc);
     let stop_op = CobolStopRunOp { status: one_32 }.build(state.ctx, loc)?;
     let _ = block.append_operation(stop_op);
     Ok(())
 }
 
 /// Emits a multiplexed `0x1xx` runtime control call via [`RtDispatchTarget::M13DebugPrepare`].
+///
+/// # Arguments
+///
+/// * `op_code` - Multiplexed `0x1xx` runtime control opcode.
+/// * `line_num` - 1-based source line number.
+/// * `name_str` - Primary UTF-8 module/file metadata slice.
+/// * `s1` - First auxiliary 64-bit integer operand.
+/// * `s2` - Second auxiliary 64-bit integer operand.
+/// * `s3` - Third auxiliary 64-bit integer operand.
+/// * `cont_str` - Secondary UTF-8 payload slice.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
 #[expect(
     clippy::too_many_arguments,
     reason = "Marshals opcode, line, two slices, and three i64 registers to M13DebugPrepare."
@@ -1212,6 +1370,17 @@ fn emit_m13_rt_op_call<'ctx, 'b, 'e: 'b>(
 }
 
 /// Lowers `PROF:REG:<kind>`, `PROF:ENTER:<kind>`, `PROF:LEAVE:<kind>:<auto_flush>`, and `PROF:FLUSH`.
+///
+/// # Arguments
+///
+/// * `prof_rest` - Subcommand suffix following `"PROF:"`.
+/// * `payload` - Tab-separated section/paragraph/entry metadata.
+/// * `file_base` - Source file basename.
+/// * `line_num` - 1-based source line number.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
 #[expect(
     clippy::too_many_arguments,
     reason = "Passes source location and MLIR lowering context for profiling hook emission."
@@ -1320,8 +1489,59 @@ fn lower_m13_prof_hook<'ctx, 'b, 'e: 'b>(
     Ok(())
 }
 
+/// Scans `state.source_map` up to `span.start` for `$SET TRACE` / `$SET NOTRACE` directives,
+/// returning `Some(false)` when `$SET NOTRACE` is active.
+///
+/// # Arguments
+///
+/// * `state` - Module lowering state holding `source_map`.
+/// * `span` - Statement [`coblang_common::SourceSpan`].
+#[must_use]
+fn eval_source_set_trace_override(
+    state: &ModuleLowerState<'_, '_>,
+    span: coblang_common::SourceSpan,
+) -> Option<bool> {
+    let src = state
+        .source_map
+        .get_file(span.file_id)
+        .map_or("", coblang_diag::SourceFile::content);
+    let end = (span.start.as_u32() as usize).min(src.len());
+    let prefix = src.get(..end).unwrap_or(src);
+    let mut state_opt = None;
+    for line in prefix.lines() {
+        let trimmed = line.get(6..).unwrap_or(line).trim_start();
+        let rest_opt = trimmed
+            .strip_prefix("$SET ")
+            .or_else(|| trimmed.strip_prefix("$set "))
+            .or_else(|| trimmed.strip_prefix("$Set "));
+        if let Some(rest) = rest_opt {
+            for tok in rest.split_whitespace() {
+                let up = tok.trim_matches('.').to_ascii_uppercase();
+                if up == "NOTRACE" {
+                    state_opt = Some(false);
+                } else if up == "TRACE" {
+                    state_opt = Some(true);
+                }
+            }
+        }
+    }
+    state_opt
+}
+
 /// Lowers `TRACE:TOGGLE:<mode>` (`0=RESET`, `1=READY`, `2=ENV_INIT`), `TRACE:EV:<kind>`,
 /// and `TRACE:CONT:<emit_stmt>` (`READY TRACE`, `RESET TRACE`, `CONTINUE`).
+///
+/// # Arguments
+///
+/// * `trace_rest` - Subcommand suffix following `"TRACE:"`.
+/// * `item_name` - Traced section, paragraph, entry, or statement label.
+/// * `span` - Statement [`coblang_common::SourceSpan`].
+/// * `file_base` - Source file basename.
+/// * `line_num` - 1-based source line number.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
 #[expect(
     clippy::too_many_arguments,
     reason = "Passes source location, span, and MLIR lowering context for trace hook emission."
@@ -1337,92 +1557,37 @@ fn lower_m13_trace_hook<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<()> {
+    let trace_sub = if let Some(rest) = trace_rest.strip_prefix("SET_") {
+        if eval_source_set_trace_override(state, span) != Some(true) {
+            return Ok(());
+        }
+        rest
+    } else {
+        if !trace_rest.starts_with("CONT:")
+            && eval_source_set_trace_override(state, span) == Some(false)
+        {
+            return Ok(());
+        }
+        trace_rest
+    };
     let mod_orig = state
         .interner
         .resolve_original(prog_ctx.prog.name)
         .unwrap_or("prog");
     let file_and_mod = format!("{file_base}\t{mod_orig}");
-    if let Some(stmt_flag_s) = trace_rest.strip_prefix("CONT:") {
-        let emit_stmt = stmt_flag_s == "1";
-        let (w1, w2) = extract_span_first_two_words(state, span);
-        if w1 == "READY" && w2 == "TRACE" {
-            if emit_stmt {
-                emit_m13_rt_op_call(
-                    0x107,
-                    line_num,
-                    &file_and_mod,
-                    3,
-                    0,
-                    0,
-                    "READY TRACE",
-                    block,
-                    prog_ctx,
-                    state,
-                    loc,
-                )?;
-            }
-            return emit_m13_rt_op_call(
-                0x106,
-                line_num,
-                &file_and_mod,
-                1,
-                0,
-                0,
-                "",
-                block,
-                prog_ctx,
-                state,
-                loc,
-            );
-        }
-        if w1 == "RESET" && w2 == "TRACE" {
-            if emit_stmt {
-                emit_m13_rt_op_call(
-                    0x107,
-                    line_num,
-                    &file_and_mod,
-                    3,
-                    0,
-                    0,
-                    "RESET TRACE",
-                    block,
-                    prog_ctx,
-                    state,
-                    loc,
-                )?;
-            }
-            return emit_m13_rt_op_call(
-                0x106,
-                line_num,
-                &file_and_mod,
-                0,
-                0,
-                0,
-                "",
-                block,
-                prog_ctx,
-                state,
-                loc,
-            );
-        }
-        if w1 == "CONTINUE" && emit_stmt {
-            return emit_m13_rt_op_call(
-                0x107,
-                line_num,
-                &file_and_mod,
-                3,
-                0,
-                0,
-                "CONTINUE",
-                block,
-                prog_ctx,
-                state,
-                loc,
-            );
-        }
-        return Ok(());
+    if let Some(stmt_flag_s) = trace_sub.strip_prefix("CONT:") {
+        return lower_m13_trace_cont_hook(
+            stmt_flag_s == "1",
+            span,
+            &file_and_mod,
+            line_num,
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
     }
-    if let Some(mode_s) = trace_rest.strip_prefix("TOGGLE:")
+    if let Some(mode_s) = trace_sub.strip_prefix("TOGGLE:")
         && let Ok(mode_id) = mode_s.parse::<i64>()
     {
         return emit_m13_rt_op_call(
@@ -1439,7 +1604,7 @@ fn lower_m13_trace_hook<'ctx, 'b, 'e: 'b>(
             loc,
         );
     }
-    if let Some(kind_s) = trace_rest.strip_prefix("EV:")
+    if let Some(kind_s) = trace_sub.strip_prefix("EV:")
         && let Ok(kind_id) = kind_s.parse::<i64>()
     {
         return emit_m13_rt_op_call(
@@ -1459,21 +1624,354 @@ fn lower_m13_trace_hook<'ctx, 'b, 'e: 'b>(
     Ok(())
 }
 
+/// Lowers `TRACE:CONT:<emit_stmt>` (`READY TRACE`, `RESET TRACE`, `CONTINUE`).
+///
+/// # Arguments
+///
+/// * `emit_stmt` - Whether `-ftraceall` statement trace lines are also emitted.
+/// * `span` - Statement [`coblang_common::SourceSpan`].
+/// * `file_and_mod` - Tab-separated `file_base` and `mod_orig`.
+/// * `line_num` - 1-based source line number.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes source location and MLIR lowering context for READY/RESET TRACE emission."
+)]
+fn lower_m13_trace_cont_hook<'ctx, 'b, 'e: 'b>(
+    emit_stmt: bool,
+    span: coblang_common::SourceSpan,
+    file_and_mod: &str,
+    line_num: i32,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    let (w1, w2) = extract_span_first_two_words(state, span);
+    if w1 == "READY" && w2 == "TRACE" {
+        if emit_stmt {
+            emit_m13_rt_op_call(
+                0x107,
+                line_num,
+                file_and_mod,
+                3,
+                0,
+                0,
+                "READY TRACE",
+                block,
+                prog_ctx,
+                state,
+                loc,
+            )?;
+        }
+        return emit_m13_rt_op_call(
+            0x106,
+            line_num,
+            file_and_mod,
+            1,
+            0,
+            0,
+            "",
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+    }
+    if w1 == "RESET" && w2 == "TRACE" {
+        if emit_stmt {
+            emit_m13_rt_op_call(
+                0x107,
+                line_num,
+                file_and_mod,
+                3,
+                0,
+                0,
+                "RESET TRACE",
+                block,
+                prog_ctx,
+                state,
+                loc,
+            )?;
+        }
+        return emit_m13_rt_op_call(
+            0x106,
+            line_num,
+            file_and_mod,
+            0,
+            0,
+            0,
+            "",
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+    }
+    if w1 == "CONTINUE" && emit_stmt {
+        return emit_m13_rt_op_call(
+            0x107,
+            line_num,
+            file_and_mod,
+            3,
+            0,
+            0,
+            "CONTINUE",
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+    }
+    Ok(())
+}
+
 /// Extracts the first two uppercase ASCII words starting at `span` inside `state.source_map`.
+///
+/// # Arguments
+///
+/// * `state` - Module lowering state holding `source_map`.
+/// * `span` - Statement [`coblang_common::SourceSpan`].
 #[must_use]
 fn extract_span_first_two_words(
     state: &ModuleLowerState<'_, '_>,
     span: coblang_common::SourceSpan,
 ) -> (String, String) {
-    let Ok(file) = state.source_map.get_file(span.file_id) else {
-        return (String::new(), String::new());
-    };
+    let content = state
+        .source_map
+        .get_file(span.file_id)
+        .map_or("", coblang_diag::SourceFile::content);
     let start = span.start.as_u32() as usize;
-    let tail = file.content().get(start..).unwrap_or("");
+    let tail = content.get(start..).unwrap_or("");
     let mut words = tail
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
         .filter(|s| !s.is_empty());
     let w1 = words.next().unwrap_or("").to_ascii_uppercase();
     let w2 = words.next().unwrap_or("").to_ascii_uppercase();
     (w1, w2)
+}
+
+/// Lowers `DUMP:{ENTER,LOC,VAR,LEAVE}` (`0x109..=0x10C`) and delegates `MEM:*` (`0x10D..=0x10E`).
+///
+/// # Arguments
+///
+/// * `rt_cmd` - Full `DUMP:*` or `MEM:*` command string.
+/// * `spec` - Originating [`HirDebugTraceStmt`].
+/// * `file_base` - Source file basename.
+/// * `line_num` - 1-based source line number.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes source location and MLIR lowering context for -fdump and -fmemory-check hook emission."
+)]
+fn lower_m13_dump_or_mem_hook<'ctx, 'b, 'e: 'b>(
+    rt_cmd: &str,
+    spec: &HirDebugTraceStmt,
+    file_base: &str,
+    line_num: i32,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    let mod_orig = state
+        .interner
+        .resolve_original(prog_ctx.prog.name)
+        .unwrap_or("prog");
+    if rt_cmd.starts_with("MEM:") {
+        return lower_m13_mem_hook(
+            rt_cmd, spec, mod_orig, file_base, line_num, block, prog_ctx, state, loc,
+        );
+    }
+    let mod_and_file = format!("{mod_orig}\t{file_base}");
+    if let Some(flag_s) = rt_cmd.strip_prefix("DUMP:ENTER:") {
+        let dump_on = i64::from(flag_s == "1");
+        return emit_m13_rt_op_call(
+            0x109,
+            line_num,
+            &mod_and_file,
+            dump_on,
+            0,
+            0,
+            &spec.name_text,
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+    }
+    if rt_cmd == "DUMP:LOC" {
+        return emit_m13_rt_op_call(
+            0x10A,
+            line_num,
+            &mod_and_file,
+            0,
+            0,
+            0,
+            &spec.name_text,
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+    }
+    if rt_cmd == "DUMP:LEAVE" {
+        return emit_m13_rt_op_call(
+            0x10C,
+            line_num,
+            &mod_and_file,
+            0,
+            0,
+            0,
+            "",
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+    }
+    if let Some(meta) = rt_cmd.strip_prefix("DUMP:VAR:")
+        && let HirDebugContents::PlaceValue(pl) = &spec.contents
+    {
+        let mut parts = meta.splitn(3, ':');
+        let s1 = parts
+            .next()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(1);
+        let s2 = parts
+            .next()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(1);
+        let s3 = parts
+            .next()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let v = crate::lower_from_hir::lower_place_view_allow_null(pl, block, prog_ctx, state)?;
+        let null_p = append_val(
+            block,
+            llvm::zero(llvm_ptr_type(state.ctx), loc),
+            prog_ctx.fallback_val,
+        );
+        let zero_64 = emit_i64(0, block, prog_ctx, state, loc);
+        let line_v = emit_i32(line_num, block, prog_ctx, state, loc);
+        let op_v = emit_i32(0x10B, block, prog_ctx, state, loc);
+        let s1_v = emit_i64(s1, block, prog_ctx, state, loc);
+        let s2_v = emit_i64(s2, block, prog_ctx, state, loc);
+        let s3_v = emit_i64(s3, block, prog_ctx, state, loc);
+        let (np, nl) = emit_const_slice(spec.name_text.as_bytes(), block, prog_ctx, state, loc)?;
+        let _ = emit_rt_call(
+            RtDispatchTarget::M13DebugPrepare,
+            &[
+                null_p, zero_64, line_v, np, nl, op_v, s1_v, s2_v, s3_v, v.ptr, v.len_i64,
+            ],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )?;
+    }
+    Ok(())
+}
+
+/// Lowers `MEM:INIT` (`0x10D`) and `MEM:CHECK` (`0x10E`) `-fmemory-check` canary hooks.
+///
+/// # Arguments
+///
+/// * `rt_cmd` - `"MEM:INIT"` or `"MEM:CHECK"`.
+/// * `spec` - Originating [`HirDebugTraceStmt`].
+/// * `mod_orig` - Original-case `PROGRAM-ID`.
+/// * `file_base` - Source file basename.
+/// * `line_num` - 1-based source line number.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes module/file metadata and MLIR lowering context for -fmemory-check hooks."
+)]
+fn lower_m13_mem_hook<'ctx, 'b, 'e: 'b>(
+    rt_cmd: &str,
+    spec: &HirDebugTraceStmt,
+    mod_orig: &str,
+    file_base: &str,
+    line_num: i32,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    if rt_cmd == "MEM:INIT"
+        && let HirDebugContents::PlaceValue(pl) = &spec.contents
+    {
+        let v = crate::lower_from_hir::lower_place_view_allow_null(pl, block, prog_ctx, state)?;
+        let null_p = append_val(
+            block,
+            llvm::zero(llvm_ptr_type(state.ctx), loc),
+            prog_ctx.fallback_val,
+        );
+        let zero_64 = emit_i64(0, block, prog_ctx, state, loc);
+        let line_v = emit_i32(line_num, block, prog_ctx, state, loc);
+        let op_v = emit_i32(0x10D, block, prog_ctx, state, loc);
+        let mod_item = format!("{mod_orig}\t{}", spec.name_text);
+        let (np, nl) = emit_const_slice(mod_item.as_bytes(), block, prog_ctx, state, loc)?;
+        let _ = emit_rt_call(
+            RtDispatchTarget::M13DebugPrepare,
+            &[
+                null_p, zero_64, line_v, np, nl, op_v, zero_64, zero_64, zero_64, v.ptr, v.len_i64,
+            ],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )?;
+        return Ok(());
+    }
+    if rt_cmd == "MEM:CHECK" {
+        let raw = state.ctx.raw();
+        let null_p = append_val(
+            block,
+            llvm::zero(llvm_ptr_type(state.ctx), loc),
+            prog_ctx.fallback_val,
+        );
+        let zero_64 = emit_i64(0, block, prog_ctx, state, loc);
+        let line_v = emit_i32(line_num, block, prog_ctx, state, loc);
+        let op_v = emit_i32(0x10E, block, prog_ctx, state, loc);
+        let (np, nl) = emit_const_slice(file_base.as_bytes(), block, prog_ctx, state, loc)?;
+        let (cp, cl) = emit_const_slice(b"", block, prog_ctx, state, loc)?;
+        let rc = emit_rt_call(
+            RtDispatchTarget::M13DebugPrepare,
+            &[
+                null_p, zero_64, line_v, np, nl, op_v, zero_64, zero_64, zero_64, cp, cl,
+            ],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )?;
+        let neg_two = emit_i32(-2, block, prog_ctx, state, loc);
+        let is_corrupt = append_val(
+            block,
+            arith::cmpi(raw, CmpiPredicate::Eq, rc, neg_two, loc),
+            prog_ctx.fallback_val,
+        );
+        let err_reg = Region::new();
+        let err_blk = err_reg.append_block(Block::new(&[]));
+        let one_32 = emit_i32(1, &err_blk, prog_ctx, state, loc);
+        let stop_op = CobolStopRunOp { status: one_32 }.build(state.ctx, loc)?;
+        let _ = err_blk.append_operation(stop_op);
+        let _ = err_blk.append_operation(scf::r#yield(&[], loc));
+
+        let ok_reg = Region::new();
+        let ok_blk = ok_reg.append_block(Block::new(&[]));
+        let _ = ok_blk.append_operation(scf::r#yield(&[], loc));
+        let _ = block.append_operation(scf::r#if(is_corrupt, &[], err_reg, ok_reg, loc));
+    }
+    Ok(())
 }

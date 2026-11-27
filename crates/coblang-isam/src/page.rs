@@ -705,6 +705,12 @@ impl KeySpec {
         self
     }
 
+    /// Returns the sparse alternate index [`KeySuppression`] rule attached to this [`KeySpec`].
+    #[must_use]
+    pub const fn suppression(&self) -> &KeySuppression {
+        &self.suppression
+    }
+
     /// Returns whether `raw_key` is omitted from this alternate index under `self.suppression`.
     ///
     /// # Arguments
@@ -1222,10 +1228,9 @@ impl IsamSchema {
     /// * `physical` - Persisted [`IsamSchema`] decoded from `PageId::HEADER`.
     #[must_use]
     pub fn merged_effective_schema(&self, physical: &Self) -> Option<(Self, Vec<KeyIndexId>)> {
-        if self.record_bounds != physical.record_bounds
-            || !self
-                .primary_key
-                .same_persisted_layout(&physical.primary_key)
+        if !self
+            .primary_key
+            .same_persisted_layout(&physical.primary_key)
         {
             return None;
         }
@@ -1254,17 +1259,17 @@ impl IsamSchema {
                 }
             }
             let phys_ord = matched_ord?;
-            if let Some(slot) = used.get_mut(phys_ord) {
+            for slot in used.iter_mut().skip(phys_ord).take(1) {
                 *slot = true;
             }
-            if let Some(target_alt) = merged.alternate_keys.get_mut(phys_ord) {
+            for target_alt in merged.alternate_keys.iter_mut().skip(phys_ord).take(1) {
                 target_alt.apply_collation = decl_alt.apply_collation;
                 target_alt
                     .collating_override
                     .clone_from(&decl_alt.collating_override);
                 target_alt.suppression.clone_from(&decl_alt.suppression);
             }
-            let ord_u16 = u16::try_from(phys_ord).ok()?;
+            let ord_u16 = u16::try_from(phys_ord).unwrap_or(0);
             remap.push(KeyIndexId::from_validated_ordinal(ord_u16));
         }
         Some((merged, remap))
@@ -1638,6 +1643,10 @@ impl FileHeaderState {
             out.extend_from_slice(&PageId::encode_optional(root_opt).to_le_bytes());
             encode_key_spec(&mut out, alt_spec);
         }
+        encode_key_extra(&mut out, self.schema.primary_key());
+        for alt_spec in self.schema.alternate_keys() {
+            encode_key_extra(&mut out, alt_spec);
+        }
         build_framed_page(PageKind::FileHeader, PageId::HEADER, &out)
     }
 
@@ -1691,7 +1700,7 @@ impl FileHeaderState {
         }
         let collating = CollatingSequence::custom(collating_id, weights);
 
-        let primary_key = decode_key_spec(&mut rdr, path)?;
+        let mut primary_key = decode_key_spec(&mut rdr, path)?;
         let alt_count = usize::from(rdr.read_u16()?);
         if alt_count > MAX_ALTERNATE_KEYS {
             return Err(CoblangError::IsamStorage {
@@ -1707,6 +1716,10 @@ impl FileHeaderState {
             let spec = decode_key_spec(&mut rdr, path)?;
             alternate_roots.push(root);
             alternate_keys.push(spec);
+        }
+        primary_key = decode_key_extra(&mut rdr, primary_key, path)?;
+        for alt_spec in &mut alternate_keys {
+            *alt_spec = decode_key_extra(&mut rdr, alt_spec.clone(), path)?;
         }
         let schema = IsamSchema::try_new(record_bounds, primary_key, alternate_keys, collating)
             .map_err(|err| CoblangError::IsamStorage {
@@ -1819,6 +1832,76 @@ fn decode_key_spec(rdr: &mut PayloadReader<'_, '_>, path: &str) -> Result<KeySpe
         page_id: 0,
         message: format!("corrupted key spec: {err}"),
     })
+}
+
+/// Appends trailing collation and sparse-suppression metadata for `spec` to `out`.
+///
+/// # Arguments
+///
+/// * `out` - Destination header payload byte buffer.
+/// * `spec` - Key specification whose extended attributes are serialized.
+fn encode_key_extra(out: &mut Vec<u8>, spec: &KeySpec) {
+    out.push(u8::from(spec.applies_collation()));
+    match spec.suppression() {
+        KeySuppression::None => out.push(0),
+        KeySuppression::WhenAllByte(b) => {
+            out.push(1);
+            out.push(*b);
+        }
+        KeySuppression::WhenExactPadded(pat) => {
+            out.push(2);
+            let capped = pat.get(..pat.len().min(64)).unwrap_or(pat);
+            let len16 = u16::try_from(capped.len()).unwrap_or(0);
+            out.extend_from_slice(&len16.to_le_bytes());
+            out.extend_from_slice(capped);
+        }
+    }
+}
+
+/// Decodes trailing collation and sparse-suppression metadata from `rdr` onto `spec`.
+///
+/// # Arguments
+///
+/// * `rdr` - Header payload reader.
+/// * `spec` - Base [`KeySpec`] decoded by [`decode_key_spec`].
+/// * `path` - File path label for corruption diagnostics.
+fn decode_key_extra(rdr: &mut PayloadReader<'_, '_>, spec: KeySpec, path: &str) -> Result<KeySpec> {
+    let apply_tag = rdr.read_u8()?;
+    let apply_col = match apply_tag {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(CoblangError::IsamStorage {
+                path: String::from(path),
+                page_id: 0,
+                message: format!("corrupted key collation flag {other}"),
+            });
+        }
+    };
+    let sup_tag = rdr.read_u8()?;
+    let suppression = match sup_tag {
+        0 => KeySuppression::None,
+        1 => KeySuppression::WhenAllByte(rdr.read_u8()?),
+        2 => {
+            let n = usize::from(rdr.read_u16()?);
+            if n > MAX_KEY_BYTES {
+                return Err(CoblangError::IsamStorage {
+                    path: String::from(path),
+                    page_id: 0,
+                    message: format!("corrupted key suppression pattern length {n}"),
+                });
+            }
+            KeySuppression::WhenExactPadded(rdr.read_slice(n)?.to_vec())
+        }
+        other => {
+            return Err(CoblangError::IsamStorage {
+                path: String::from(path),
+                page_id: 0,
+                message: format!("corrupted key suppression tag {other}"),
+            });
+        }
+    };
+    Ok(spec.with_collation(apply_col).with_suppression(suppression))
 }
 
 /// Encodes a reclaimed [`PageKind::Free`] page pointing to `next_free`.

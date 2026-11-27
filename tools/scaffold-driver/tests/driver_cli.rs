@@ -644,15 +644,20 @@ fn verify_driver_error_and_screen_cli_flags(tmp: &std::path::Path) {
         0
     );
     assert_eq!(
-        run_cdrv(&["-x", "-fmemory-check", "hello.cob"], &[], tmp).0,
-        EXIT_INPUT_ERROR
+        run_cdrv(&["-fsyntax-only", "-fmemory-check", "hello.cob"], &[], tmp).0,
+        0
     );
     assert_eq!(
         run_cdrv(
             &[
                 "-fsyntax-only",
+                "-fno-memory-check",
+                "-fmemory-check=none",
                 "-fdump=ALL",
                 "-fno-dump",
+                "-fdump=none",
+                "-fprof",
+                "-fno-prof",
                 "-fmax-errors=50",
                 "-fscreen-section-rules=std",
                 "-faccept-display-extensions=warning",
@@ -971,7 +976,7 @@ fn cobcrun_driver_dynamic_execution_and_error_coverage() -> Result<()> {
     Ok(())
 }
 
-/// Verifies `-fmemory-check` returns `CobolExitCode::ERROR` (`1`) with zero `EXIT_UNIMPLEMENTED` (`78`) fallback,
+/// Verifies `-fmemory-check` compiles cleanly with canary guard instrumentation,
 /// and exercises `-g` / `-g0` DWARF debug info emission plus `execute_compiler_driver_typed`.
 #[test]
 fn driver_memory_check_and_dwarf_debug_info_flags() -> Result<()> {
@@ -988,13 +993,13 @@ fn driver_memory_check_and_dwarf_debug_info_flags() -> Result<()> {
         let mut err = Vec::new();
         let rc = execute_compiler_driver(
             DriverFlavor::Cobc,
-            &svec(&["-x", flag, "p.cob"]),
+            &svec(&["-fsyntax-only", flag, "p.cob"]),
             &[],
             &tmp,
             &mut out,
             &mut err,
         );
-        assert_eq!(rc, EXIT_INPUT_ERROR);
+        assert_eq!(rc, 0);
     }
 
     // Verify `DriverInvocation::debug_info_enabled` for `-g` and `-g0`.

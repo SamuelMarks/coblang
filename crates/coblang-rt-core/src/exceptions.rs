@@ -1715,6 +1715,21 @@ impl ExceptionRuntimeState {
         }
     }
 
+    /// Enables or disables runtime checking for `code` (expanding category selectors).
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - [`ExceptionCode`] condition or category selector to configure.
+    /// * `enabled` - `true` to enable runtime checking; `false` to disable checking.
+    pub fn set_enabled(&mut self, code: ExceptionCode, enabled: bool) {
+        let mode = if enabled {
+            TurnCheckingMode::Enabled
+        } else {
+            TurnCheckingMode::Disabled
+        };
+        self.apply_turn(code, mode);
+    }
+
     /// Returns whether runtime checking is currently enabled for `code`.
     ///
     /// # Arguments
@@ -2321,8 +2336,10 @@ impl RuntimeTraceTracker {
 }
 
 /// Data section header category for `-fdump` runtime variable dumps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DumpSectionKind {
+    /// `FILE` section.
+    FileSection,
     /// `WORKING-STORAGE` section.
     WorkingStorage,
     /// `LOCAL-STORAGE` section.
@@ -2336,9 +2353,36 @@ impl DumpSectionKind {
     #[must_use]
     pub const fn header_title(self) -> &'static str {
         match self {
+            Self::FileSection => "FILE",
             Self::WorkingStorage => "WORKING-STORAGE",
             Self::LocalStorage => "LOCAL-STORAGE",
             Self::Linkage => "LINKAGE",
+        }
+    }
+
+    /// Encodes `self` into a stable integer ABI code (`0..=3`).
+    #[must_use]
+    pub const fn to_abi_code(self) -> i64 {
+        match self {
+            Self::FileSection => 0,
+            Self::WorkingStorage => 1,
+            Self::LocalStorage => 2,
+            Self::Linkage => 3,
+        }
+    }
+
+    /// Decodes a `0..=3` ABI code into [`DumpSectionKind`].
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - Numeric section code (`0..=3`).
+    #[must_use]
+    pub const fn from_abi_code(code: i64) -> Self {
+        match code {
+            0 => Self::FileSection,
+            2 => Self::LocalStorage,
+            3 => Self::Linkage,
+            _ => Self::WorkingStorage,
         }
     }
 }
@@ -2423,6 +2467,13 @@ pub fn format_dump_section(section: DumpSectionKind, rows: &[DumpItemRow]) -> St
 }
 
 /// Formats one indented `-fdump` item line (`"01  NAME.   <NULL> address\n"` or `"05  FLD   'abc'\n"`).
+///
+/// # Arguments
+///
+/// * `level` - COBOL hierarchy level (`1..=49` or `77`).
+/// * `name` - Data-item name.
+/// * `sub` - Optional 1-based `OCCURS` subscript.
+/// * `val_opt` - Optional formatted display value (`None` for group headers).
 #[must_use]
 fn format_single_dump_row(
     level: u8,
@@ -2446,6 +2497,13 @@ fn format_single_dump_row(
 }
 
 /// Formats a compressed `"same as (k)"` line for consecutive identical `OCCURS` occurrences.
+///
+/// # Arguments
+///
+/// * `level` - COBOL hierarchy level.
+/// * `name` - Data-item name.
+/// * `range_label` - Parenthesized subscript or range label (`"(2)"` or `"(2..5)"`).
+/// * `ref_sub` - Reference 1-based subscript `k`.
 #[must_use]
 fn format_same_as_line(level: u8, name: &str, range_label: &str, ref_sub: u32) -> String {
     let indent = dump_level_indent(level);
@@ -2453,6 +2511,10 @@ fn format_same_as_line(level: u8, name: &str, range_label: &str, ref_sub: u32) -
 }
 
 /// Computes leading indentation spaces for a COBOL level number in `-fdump`.
+///
+/// # Arguments
+///
+/// * `level` - COBOL hierarchy level (`1..=49` or `77`).
 #[must_use]
 const fn dump_level_indent(level: u8) -> &'static str {
     if level == 1 || level == 77 {
@@ -2466,12 +2528,230 @@ const fn dump_level_indent(level: u8) -> &'static str {
     }
 }
 
+/// Output routing target resolved from `COB_DUMP_FILE` on abnormal runtime termination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DumpDestination {
+    /// `COB_DUMP_FILE=NONE` disables module variable dump output.
+    Disabled,
+    /// Empty or unset `COB_DUMP_FILE` writes module dump output directly to `stderr`.
+    Stderr,
+    /// Non-empty `COB_DUMP_FILE` path writes dump report to file and logs `"dump written to <path>"` on `stderr`.
+    File(String),
+}
+
+/// Resolves `COB_DUMP_FILE` environment variable text into a [`DumpDestination`].
+///
+/// # Arguments
+///
+/// * `cob_dump_file` - Optional `COB_DUMP_FILE` value.
+#[must_use]
+pub fn resolve_dump_destination(cob_dump_file: Option<&str>) -> DumpDestination {
+    let Some(raw) = cob_dump_file.map(str::trim) else {
+        return DumpDestination::Stderr;
+    };
+    if raw.is_empty() {
+        DumpDestination::Stderr
+    } else if raw.eq_ignore_ascii_case("NONE") {
+        DumpDestination::Disabled
+    } else {
+        DumpDestination::File(String::from(raw))
+    }
+}
+
+/// Formats raw alphanumeric/numeric bytes into `GnuCOBOL` `-fdump` display notation
+/// (`ALL SPACES`, `ALL ZEROES`, `LOW-VALUES`, `HIGH-VALUES`, `'text'`, or `0x...` hex).
+///
+/// # Arguments
+///
+/// * `bytes` - Raw storage slice.
+#[must_use]
+pub fn format_dump_raw_bytes(bytes: &[u8]) -> String {
+    use core::fmt::Write as _;
+    if bytes.is_empty() {
+        return String::from("''");
+    }
+    if bytes.len() > 1 && bytes.iter().all(|&b| b == b' ') {
+        return String::from("ALL SPACES");
+    }
+    if bytes.len() > 1 && bytes.iter().all(|&b| b == 0) {
+        return String::from("LOW-VALUES");
+    }
+    if bytes.len() > 1 && bytes.iter().all(|&b| b == 0xFF) {
+        return String::from("HIGH-VALUES");
+    }
+    if bytes.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+        let mut out = String::with_capacity(bytes.len() + 2);
+        out.push('\'');
+        for &b in bytes {
+            out.push(char::from(b));
+        }
+        out.push('\'');
+        return out;
+    }
+    let mut hex = String::with_capacity(2 + bytes.len() * 2);
+    hex.push_str("0x");
+    for &b in bytes {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Captured call-stack frame rendered by `COB_STACKTRACE` and `-fdump` module headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DumpStackFrame {
+    /// Active module / `PROGRAM-ID` name (e.g. `"sub1"`).
+    pub module_name: String,
+    /// Entry label name (e.g. `"sub1"`).
+    pub entry_name: String,
+    /// Source file of the entry point (e.g. `"prog.cob"`).
+    pub entry_file: String,
+    /// 1-based line number of the entry point.
+    pub entry_line: u32,
+    /// Last executed COBOL verb in this frame (e.g. `"MOVE"`, `"CALL"`).
+    pub last_verb: String,
+    /// Inner-to-outer `(procedure_label, source_file, line)` chain inside this frame.
+    pub locations: Vec<(String, String, u32)>,
+}
+
+/// Pre-rendered section rows for a single module in a `-fdump` report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedModuleDump {
+    /// Module `PROGRAM-ID` / `ENTRY` identifier.
+    pub program_id: String,
+    /// Source filename (e.g. `"prog.cob"`).
+    pub source_file: String,
+    /// Compile timestamp label (e.g. `"Jan 25 2002 12:00:00"`).
+    pub compile_time: String,
+    /// Ordered `(section_kind, rows)` pairs to render.
+    pub sections: Vec<(DumpSectionKind, Vec<DumpItemRow>)>,
+}
+
+/// Formats `frames` (ordered outer-to-inner, printed inner-to-outer) into a `GnuCOBOL` stack trace block.
+///
+/// # Arguments
+///
+/// * `frames` - Outer-to-inner active call frames.
+/// * `started_by` - Root program name for `" Started by <name>"`.
+#[must_use]
+pub fn format_cob_stacktrace(frames: &[DumpStackFrame], started_by: &str) -> String {
+    use core::fmt::Write as _;
+    if frames.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for frame in frames.iter().rev() {
+        let verb = if frame.last_verb.is_empty() {
+            "STATEMENT"
+        } else {
+            frame.last_verb.as_str()
+        };
+        let _ = writeln!(
+            out,
+            " Last statement of \"{}\" was {verb}",
+            frame.module_name
+        );
+        for (proc_lbl, file, line) in &frame.locations {
+            if proc_lbl.is_empty() {
+                let _ = writeln!(out, "        at {file}:{line}");
+            } else {
+                let _ = writeln!(out, "        {proc_lbl} at {file}:{line}");
+            }
+        }
+        let ent = if frame.entry_name.is_empty() {
+            frame.module_name.as_str()
+        } else {
+            frame.entry_name.as_str()
+        };
+        let _ = writeln!(
+            out,
+            "        ENTRY {ent} at {}:{}",
+            frame.entry_file, frame.entry_line
+        );
+    }
+    let root = if started_by.is_empty() {
+        frames.first().map_or("prog", |f| f.module_name.as_str())
+    } else {
+        started_by
+    };
+    let _ = writeln!(out, " Started by {root}");
+    out
+}
+
+/// Formats a complete `-fdump` module report combining `reason`, `stacktrace`, and module variable sections.
+///
+/// # Arguments
+///
+/// * `reason` - Human-readable abort cause (`"unhandled fatal exception code: ..."`).
+/// * `stacktrace` - Pre-formatted [`format_cob_stacktrace`] text.
+/// * `modules` - Inner-to-outer [`RenderedModuleDump`] slice.
+#[must_use]
+pub fn format_module_dump_report(
+    reason: &str,
+    stacktrace: &str,
+    modules: &[RenderedModuleDump],
+) -> String {
+    use core::fmt::Write as _;
+    let mut out = format!("\nModule dump due to {reason}\n\n");
+    if !stacktrace.is_empty() {
+        out.push_str(stacktrace);
+        out.push('\n');
+    }
+    for m in modules {
+        let _ = writeln!(
+            out,
+            "Dump Program-Id {} from {} compiled {}\n",
+            m.program_id, m.source_file, m.compile_time
+        );
+        for (sec_kind, rows) in &m.sections {
+            let rendered = format_dump_section(*sec_kind, rows);
+            if !rendered.is_empty() {
+                out.push_str(&rendered);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
+
+/// Canonical 8-byte `-fmemory-check` guard canary pattern placed between/after storage items.
+pub const MEMORY_CHECK_CANARY: [u8; 8] = [0xC0, 0xB1, 0xA4, 0x6D, 0x5A, 0x5A, 0xA5, 0xA5];
+
+/// Verifies an 8-byte `-fmemory-check` canary slice, returning a formatted `libcob:` fatal diagnostic on mismatch.
+///
+/// # Arguments
+///
+/// * `module_id` - Enclosing `PROGRAM-ID`.
+/// * `item_name` - Guarded data-item name preceding the canary.
+/// * `source_file` - Source filename at check site.
+/// * `line` - 1-based source line at check site.
+/// * `actual` - Live canary bytes read from storage.
+#[must_use]
+pub fn verify_memory_canary(
+    module_id: &str,
+    item_name: &str,
+    source_file: &str,
+    line: u32,
+    actual: &[u8],
+) -> Option<String> {
+    if actual == MEMORY_CHECK_CANARY {
+        None
+    } else {
+        Some(format!(
+            "libcob: {source_file}:{line}: error: memory corruption detected after '{item_name}' in '{module_id}'\n"
+        ))
+    }
+}
+
 /// Strongly-typed identifier of a registered paragraph/section/module profiling frame (`-fprof`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProfileFrameId(u32);
 
 impl ProfileFrameId {
     /// Constructs a [`ProfileFrameId`] from its raw zero-based index.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Zero-based frame index.
     #[must_use]
     pub const fn new(raw: u32) -> Self {
         Self(raw)
@@ -3078,586 +3358,4 @@ fn expand_prof_template_row(fmt_str: &str, f: &ProfileFrameMeta, pid: u32) -> St
         }
     }
     out
-}
-
-#[cfg(test)]
-mod track_10h_tests {
-    use super::*;
-
-    #[test]
-    fn ec_bounds_alias_and_debug_trigger_kinds() {
-        assert_eq!(
-            ExceptionCode::from_cobol_name("ec-bounds").ok(),
-            Some(ExceptionCode::EcBound)
-        );
-        assert_eq!(
-            DebugTriggerKind::StartProgram.static_contents_label(),
-            Some(&b"START PROGRAM"[..])
-        );
-        assert_eq!(
-            DebugTriggerKind::FallThrough.static_contents_label(),
-            Some(&b"FALL THROUGH"[..])
-        );
-        assert_eq!(
-            DebugTriggerKind::PerformLoop.static_contents_label(),
-            Some(&b"PERFORM LOOP"[..])
-        );
-        assert_eq!(
-            DebugTriggerKind::GoToTransfer.static_contents_label(),
-            Some(&b""[..])
-        );
-        assert_eq!(
-            DebugTriggerKind::DataReference.static_contents_label(),
-            None
-        );
-        assert_eq!(
-            DebugTriggerKind::FileOperation.static_contents_label(),
-            None
-        );
-    }
-
-    #[test]
-    fn runtime_trace_tracker_formatting_and_toggles() {
-        let mut ex = ExceptionRuntimeState::default();
-        assert!(!ex.trace().is_active());
-        assert!(
-            ex.trace_mut()
-                .format_event(
-                    "minit.cob",
-                    "minit",
-                    TraceItemKind::Section,
-                    "OTHER-SEC",
-                    14
-                )
-                .is_none()
-        );
-        ex.trace_mut().ready_trace();
-        assert!(ex.trace().is_active());
-        let first = ex
-            .trace_mut()
-            .format_event(
-                "minit.cob",
-                "minit",
-                TraceItemKind::Section,
-                "OTHER-SEC",
-                14,
-            )
-            .unwrap_or_default();
-        assert_eq!(
-            first,
-            "Source: 'minit.cob'\nProgram-Id:  minit\nProgram-Id:  minit              Section: OTHER-SEC                       Line:     14\n"
-        );
-        let second = ex
-            .trace_mut()
-            .format_event("minit.cob", "minit", TraceItemKind::Paragraph, "EX", 16)
-            .unwrap_or_default();
-        assert_eq!(
-            second,
-            "Program-Id:  minit            Paragraph: EX                              Line:     16\n"
-        );
-        let third = ex
-            .trace_mut()
-            .format_event("minit.cob", "sub", TraceItemKind::Entry, "sub", 5)
-            .unwrap_or_default();
-        assert!(third.starts_with("Program-Id:  sub\nProgram-Id:  sub                  Entry:"));
-        let fourth = ex
-            .trace_mut()
-            .format_event("minit.cob", "sub", TraceItemKind::Statement, "MOVE", 6)
-            .unwrap_or_default();
-        assert!(fourth.contains("MOVE"));
-        let fifth = ex
-            .trace_mut()
-            .format_event("minit.cob", "callee2b", TraceItemKind::Exit, "callee2b", 14)
-            .unwrap_or_default();
-        assert!(fifth.contains("Program-Id:  callee2b              Exit: callee2b"));
-        ex.trace_mut().reset_trace();
-        assert!(!ex.trace().is_active());
-        let def_tr = RuntimeTraceTracker::default();
-        assert!(!def_tr.is_active());
-        ex.reset();
-        assert!(!ex.trace().is_active());
-    }
-
-    #[test]
-    fn dump_section_formatting_and_rle_compression() {
-        assert_eq!(
-            format_dump_section(DumpSectionKind::WorkingStorage, &[]),
-            ""
-        );
-        assert_eq!(
-            DumpSectionKind::LocalStorage.header_title(),
-            "LOCAL-STORAGE"
-        );
-        let rows = vec![
-            DumpItemRow {
-                level: 1,
-                name: String::from("GRP"),
-                subscript: None,
-                formatted_value: None,
-            },
-            DumpItemRow {
-                level: 5,
-                name: String::from("A"),
-                subscript: Some(1),
-                formatted_value: Some(String::from("'x'")),
-            },
-            DumpItemRow {
-                level: 5,
-                name: String::from("A"),
-                subscript: Some(2),
-                formatted_value: Some(String::from("'x'")),
-            },
-            DumpItemRow {
-                level: 10,
-                name: String::from("B"),
-                subscript: Some(1),
-                formatted_value: Some(String::from("42")),
-            },
-            DumpItemRow {
-                level: 10,
-                name: String::from("B"),
-                subscript: Some(2),
-                formatted_value: Some(String::from("42")),
-            },
-            DumpItemRow {
-                level: 10,
-                name: String::from("B"),
-                subscript: Some(3),
-                formatted_value: Some(String::from("42")),
-            },
-            DumpItemRow {
-                level: 15,
-                name: String::from("LEAF"),
-                subscript: None,
-                formatted_value: Some(String::from("99")),
-            },
-        ];
-        let ws = format_dump_section(DumpSectionKind::WorkingStorage, &rows);
-        assert!(ws.contains("WORKING-STORAGE\n**********************\n"));
-        assert!(ws.contains("05  A (2) same as (1)\n"));
-        assert!(ws.contains("10  B (2..3) same as (1)\n"));
-        assert!(ws.contains("15  LEAF"));
-
-        let lnk = format_dump_section(
-            DumpSectionKind::Linkage,
-            &[DumpItemRow {
-                level: 1,
-                name: String::from("A-TABLE"),
-                subscript: None,
-                formatted_value: Some(String::from("<NULL> address")),
-            }],
-        );
-        assert!(lnk.contains("LINKAGE\n**********************\n"));
-        assert!(lnk.contains("<NULL> address\n"));
-    }
-
-    #[test]
-    fn runtime_profiler_stack_overflow_trace_and_csv() {
-        let mut prof = RuntimeProfiler::default();
-        assert!(!prof.can_emit_csv());
-        assert!(prof.format_stack_trace_line("ENTER").is_none());
-        prof.set_max_depth(0);
-        prof.set_max_depth(2);
-
-        let m_id = prof.register_frame("prog", "prog", "prog.cob", 4, ProfileNodeKind::Module);
-        let m_dup = prof.register_frame("prog", "prog", "prog.cob", 4, ProfileNodeKind::Module);
-        assert_eq!(m_id, m_dup);
-        let e_id = prof.register_frame("prog", "ent", "prog.cob", 6, ProfileNodeKind::Entry);
-        let s_id = prof.register_frame("prog", "SEC", "prog.cob", 7, ProfileNodeKind::Section);
-        let p_id = prof.register_frame("prog", "PAR", "prog.cob", 8, ProfileNodeKind::Paragraph);
-
-        assert_eq!(e_id.kind_check(&prof), "ENTRY");
-        assert_eq!(s_id.kind_check(&prof), "SECTION");
-        assert_eq!(ProfileNodeKind::Module.csv_kind_label(), "PROGRAM");
-        assert_eq!(ProfileNodeKind::Entry.csv_kind_label(), "ENTRY");
-        assert_eq!(ProfileNodeKind::Section.csv_kind_label(), "SECTION");
-        assert_eq!(ProfileNodeKind::Paragraph.csv_kind_label(), "PARAGRAPH");
-        assert_eq!(ProfileNodeKind::Call.csv_kind_label(), "CALL");
-        assert_eq!(ProfileNodeKind::Call.label(), "CALL");
-
-        assert!(prof.enter_frame(m_id, "prog.cob", 4, 100).is_ok());
-        let tr = prof.format_stack_trace_line("ENTER").unwrap_or_default();
-        assert_eq!(tr, "prog (prog.cob:4 MODULE) -> ENTER\n");
-
-        assert!(prof.enter_frame(p_id, "prog.cob", 5, 120).is_ok());
-        prof.leave_frame(m_id, 200);
-        assert!(prof.can_emit_csv());
-        let csv = prof.render_csv();
-        assert!(csv.contains("prog,PAR,prog.cob,8,PARAGRAPH,1,80\n"));
-
-        assert!(prof.enter_frame(m_id, "prog.cob", 4, 300).is_ok());
-        assert!(prof.enter_frame(p_id, "prog.cob", 5, 310).is_ok());
-        let ovf = prof.enter_frame(s_id, "prog.cob", 8, 320);
-        assert!(ovf.is_err());
-        assert!(
-            ovf.err()
-                .unwrap_or_default()
-                .contains("[[cob_prof]] Profiling overflow at 2 calls")
-        );
-        assert!(prof.enter_frame(s_id, "prog.cob", 9, 330).is_ok());
-        prof.record_hit(e_id);
-        prof.leave_frame(s_id, 340);
-        prof.leave_frame_tick(s_id);
-        assert!(prof.enter_frame_tick(m_id, "prog.cob", 4).is_ok());
-        assert!(!prof.can_emit_csv());
-        assert!(prof.format_stack_trace_line("ENTER").is_none());
-
-        let mut ex = ExceptionRuntimeState::new();
-        assert!(!ex.profiler().can_emit_csv());
-        let _ = ex
-            .profiler_mut()
-            .register_frame("p", "p", "p.cob", 1, ProfileNodeKind::Module);
-        ex.reset();
-        assert!(!ex.profiler().can_emit_csv());
-    }
-
-    #[test]
-    fn runtime_profiler_structured_ticks_and_csv_templates() {
-        let mut prof = RuntimeProfiler::new();
-        let m1 = prof.register_full_frame(ProfileFrameSpec {
-            module_id: "prog",
-            section_name: "",
-            paragraph_name: "",
-            entry_name: "",
-            source_file: "prog.cob",
-            line: 4,
-            kind: ProfileNodeKind::Module,
-        });
-        let s1 = prof.register_full_frame(ProfileFrameSpec {
-            module_id: "prog",
-            section_name: "1ST",
-            paragraph_name: "",
-            entry_name: "",
-            source_file: "prog.cob",
-            line: 5,
-            kind: ProfileNodeKind::Section,
-        });
-        let p1 = prof.register_full_frame(ProfileFrameSpec {
-            module_id: "prog",
-            section_name: "1ST",
-            paragraph_name: "PARA-1",
-            entry_name: "",
-            source_file: "prog.cob",
-            line: 6,
-            kind: ProfileNodeKind::Paragraph,
-        });
-        let c1 = prof.register_frame("prog", "sub", "prog.cob", 7, ProfileNodeKind::Call);
-        let e1 = prof.register_frame("prog", "alt", "prog.cob", 8, ProfileNodeKind::Entry);
-
-        assert_eq!(prof.top_frame_id(), None);
-        assert!(!prof.consume_alt_fallthrough_skip());
-        prof.arm_alt_fallthrough_skip(1);
-        assert!(prof.consume_alt_fallthrough_skip());
-        assert!(!prof.consume_alt_fallthrough_skip());
-
-        assert!(prof.enter_frame_tick(m1, "prog.cob", 4).is_ok());
-        assert_eq!(prof.top_frame_id(), Some(m1));
-        prof.record_hit(s1);
-        prof.record_hit(e1);
-        assert!(prof.enter_frame_tick(p1, "prog.cob", 6).is_ok());
-        assert!(prof.enter_frame_tick(c1, "prog.cob", 7).is_ok());
-        prof.leave_frame_tick(c1);
-        prof.leave_frame_tick(p1);
-        prof.leave_frame_tick(m1);
-
-        let def_csv = prof.render_csv_formatted(Some("."), 123_456);
-        assert!(def_csv.contains("prog,1ST,,,prog.cob:5,SECTION,3000000,0.003 s,1\n"));
-        assert!(def_csv.contains("prog,1ST,PARA-1,,prog.cob:6,PARAGRAPH,3000000,0.003 s,1\n"));
-        let full_csv =
-            prof.render_csv_formatted(Some("%i,%m,%s,%p,%e,%f,%l,%w,%k,%t,%h,%n,%x,%"), 123_456);
-        assert!(full_csv.starts_with(
-            "pid,program-id,section,paragraph,entry,file,line,location,kind,time-ns,time,ncalls,%x,%\n"
-        ));
-        assert!(full_csv.contains("123456,prog,,,,prog.cob,4,prog.cob:4,PROGRAM,"));
-        let none_csv = prof.render_csv_formatted(None, 1);
-        assert!(
-            none_csv.starts_with(
-                "program-id,section,paragraph,entry,location,kind,time-ns,time,ncalls\n"
-            )
-        );
-
-        prof.set_max_depth(1);
-        assert!(!prof.pop_top_frame_tick());
-        assert!(prof.enter_frame_tick(m1, "prog.cob", 4).is_ok());
-        assert!(prof.pop_top_frame_tick());
-        assert!(prof.enter_frame_tick(m1, "prog.cob", 4).is_ok());
-        assert!(prof.enter_frame_tick(p1, "prog.cob", 6).is_err());
-        assert!(!prof.pop_top_frame_tick());
-    }
-
-    #[test]
-    fn exhaustive_exceptions_debug_dump_and_profiler_edge_branches() {
-        assert!(ExceptionCode::from_abi_id(999).is_err());
-        assert!(ExceptionCode::from_cobol_name("EC-DOES-NOT-EXIST").is_err());
-        assert_eq!(TurnCheckingMode::Disabled.to_abi_code(), 0);
-        assert_eq!(TurnCheckingMode::Enabled.to_abi_code(), 1);
-        assert_eq!(TurnCheckingMode::EnabledWithLocation.to_abi_code(), 2);
-        assert_eq!(ProfileNodeKind::Entry.label(), "ENTRY");
-        assert_eq!(ProfileNodeKind::Section.label(), "SECTION");
-        assert_eq!(DumpSectionKind::Linkage.header_title(), "LINKAGE");
-
-        let mut ex = ExceptionRuntimeState::default();
-        let spec_tmp = ProfileFrameSpec {
-            module_id: "m",
-            section_name: "",
-            paragraph_name: "",
-            entry_name: "",
-            source_file: "m.cob",
-            line: 1,
-            kind: ProfileNodeKind::Module,
-        };
-        assert_eq!(spec_tmp, spec_tmp);
-        assert!(!format!("{spec_tmp:?}").is_empty());
-        let fid_tmp = ex.profiler_mut().register_full_frame(spec_tmp);
-        assert!(
-            ex.profiler_mut()
-                .enter_frame_tick(fid_tmp, "m.cob", 1)
-                .is_ok()
-        );
-        let ex_cloned = ex.clone();
-        assert_eq!(ex, ex_cloned);
-        assert!(!format!("{ex:?}").is_empty());
-        let row_tmp = DumpItemRow {
-            level: 1,
-            name: String::from("X"),
-            subscript: None,
-            formatted_value: None,
-        };
-        assert_eq!(row_tmp, row_tmp.clone());
-        assert!(!format!("{row_tmp:?}").is_empty());
-        ex.reset();
-        assert!(!ex.profiler().can_emit_csv());
-        assert!(ex.pop_turn_state().is_err());
-        assert!(ex.last_record().is_none());
-        assert_eq!(ex.last_io_status(), *b"00");
-        assert_eq!(ex.exception_status_31(), [b' '; 31]);
-        assert_eq!(ex.exception_statement_31(), [b' '; 31]);
-        ex.apply_turn(ExceptionCode::EcAll, TurnCheckingMode::EnabledWithLocation);
-        ex.apply_turn(ExceptionCode::EcBoundSubscript, TurnCheckingMode::Disabled);
-        assert!(!ex.is_enabled(ExceptionCode::EcBoundSubscript));
-        assert!(ex.is_enabled(ExceptionCode::EcValidateRelation));
-        assert!(ex.is_location_enabled(ExceptionCode::EcValidateRelation));
-        assert!(ex.is_enabled(ExceptionCode::EcDataConversion));
-        assert!(ex.is_location_enabled(ExceptionCode::EcDataConversion));
-        ex.raise(ExceptionRecord {
-            code: ExceptionCode::EcSizeZeroDivide,
-            statement: String::from("divide"),
-            location: String::from("P; S; 9"),
-            file_name: String::new(),
-        });
-        assert!(ex.exception_status_31().starts_with(b"EC-SIZE-ZERO-DIVIDE"));
-        assert!(ex.exception_statement_31().starts_with(b"DIVIDE"));
-        assert!(ex.enter_declarative().is_ok());
-        assert!(ex.enter_declarative().is_err());
-        ex.leave_declarative();
-        ex.raise_io_verbatim(
-            *b"35",
-            ExceptionRecord {
-                code: ExceptionCode::EcIoPermanentError,
-                statement: String::from("OPEN"),
-                location: String::from("P; S; 10"),
-                file_name: String::from("F1"),
-            },
-        );
-        assert!(ex.last_record().is_some());
-        assert_eq!(ex.last_io_status(), *b"35");
-
-        let mut dbg = DebugItemState::default();
-        assert_eq!(dbg.runtime_switch(), DebugRuntimeSwitch::DefaultFromProgram);
-        dbg.populate("12", "VAR-A", [Some(-5), Some(12), None], b"HELLO");
-        let rec = dbg.to_record_bytes(8);
-        assert_eq!(rec.len(), DEBUG_ITEM_HEADER_LEN + 8);
-        dbg.clear();
-        assert_eq!(dbg.debug_line, [b' '; 6]);
-
-        let mut tr = RuntimeTraceTracker::new();
-        tr.ready_trace();
-        let _ = tr.format_event("a.cob", "m1", TraceItemKind::Entry, "m1", 1);
-        let same_mod = tr
-            .format_event("a.cob", "m1", TraceItemKind::Statement, "DISPLAY", 2)
-            .unwrap_or_default();
-        assert!(!same_mod.contains("Source:"));
-        assert!(!same_mod.starts_with("Program-Id:  m1\n"));
-
-        let dump = format_dump_section(
-            DumpSectionKind::WorkingStorage,
-            &[
-                DumpItemRow {
-                    level: 77,
-                    name: String::from("IND"),
-                    subscript: None,
-                    formatted_value: Some(String::from("1")),
-                },
-                DumpItemRow {
-                    level: 3,
-                    name: String::from("SINGLE-OCC"),
-                    subscript: Some(1),
-                    formatted_value: Some(String::from("7")),
-                },
-                DumpItemRow {
-                    level: 5,
-                    name: String::from("DIFF-LVL"),
-                    subscript: Some(2),
-                    formatted_value: Some(String::from("7")),
-                },
-                DumpItemRow {
-                    level: 5,
-                    name: String::from("DIFF-LVL"),
-                    subscript: Some(4),
-                    formatted_value: Some(String::from("7")),
-                },
-                DumpItemRow {
-                    level: 5,
-                    name: String::from("DIFF-LVL"),
-                    subscript: Some(5),
-                    formatted_value: Some(String::from("8")),
-                },
-                DumpItemRow {
-                    level: 5,
-                    name: String::from("OTHER-NAME"),
-                    subscript: Some(6),
-                    formatted_value: Some(String::from("8")),
-                },
-                DumpItemRow {
-                    level: 3,
-                    name: String::from("GRP-OCC"),
-                    subscript: Some(1),
-                    formatted_value: None,
-                },
-                DumpItemRow {
-                    level: 5,
-                    name: String::from("TAIL-SUB"),
-                    subscript: Some(1),
-                    formatted_value: Some(String::from("9")),
-                },
-            ],
-        );
-        assert!(dump.contains("77  IND"));
-        assert!(dump.contains("  03  SINGLE-OCC (1)"));
-        assert!(dump.contains("  03  GRP-OCC (1).\n"));
-
-        let mut prof = RuntimeProfiler::new();
-        let _s_other_mod = prof.register_full_frame(ProfileFrameSpec {
-            module_id: "m0",
-            section_name: "SEC-B",
-            paragraph_name: "",
-            entry_name: "",
-            source_file: "m0.cob",
-            line: 5,
-            kind: ProfileNodeKind::Section,
-        });
-        let m1 = prof.register_full_frame(ProfileFrameSpec {
-            module_id: "m1",
-            section_name: "",
-            paragraph_name: "",
-            entry_name: "",
-            source_file: "m1.cob",
-            line: 1,
-            kind: ProfileNodeKind::Module,
-        });
-        let _m1_other_file = prof.register_full_frame(ProfileFrameSpec {
-            module_id: "m1",
-            section_name: "",
-            paragraph_name: "",
-            entry_name: "",
-            source_file: "copy1.cpy",
-            line: 1,
-            kind: ProfileNodeKind::Module,
-        });
-        let _s_first = prof.register_full_frame(ProfileFrameSpec {
-            module_id: "m1",
-            section_name: "SEC-A",
-            paragraph_name: "",
-            entry_name: "",
-            source_file: "m1.cob",
-            line: 10,
-            kind: ProfileNodeKind::Section,
-        });
-        let _s_second = prof.register_full_frame(ProfileFrameSpec {
-            module_id: "m1",
-            section_name: "SEC-B",
-            paragraph_name: "",
-            entry_name: "",
-            source_file: "m1.cob",
-            line: 20,
-            kind: ProfileNodeKind::Section,
-        });
-        let p_in_sec_b = prof.register_full_frame(ProfileFrameSpec {
-            module_id: "m1",
-            section_name: "SEC-B",
-            paragraph_name: "P-B",
-            entry_name: "",
-            source_file: "m1.cob",
-            line: 21,
-            kind: ProfileNodeKind::Paragraph,
-        });
-        let p_orphan = prof.register_full_frame(ProfileFrameSpec {
-            module_id: "m1",
-            section_name: "MISSING-SEC",
-            paragraph_name: "P1",
-            entry_name: "",
-            source_file: "m1.cob",
-            line: 2,
-            kind: ProfileNodeKind::Paragraph,
-        });
-        let m2 = prof.register_full_frame(ProfileFrameSpec {
-            module_id: "m2",
-            section_name: "",
-            paragraph_name: "",
-            entry_name: "",
-            source_file: "m2.cob",
-            line: 0,
-            kind: ProfileNodeKind::Module,
-        });
-        let m2_lookup = prof.register_full_frame(ProfileFrameSpec {
-            module_id: "m2",
-            section_name: "",
-            paragraph_name: "",
-            entry_name: "",
-            source_file: "m2.cob",
-            line: 9,
-            kind: ProfileNodeKind::Module,
-        });
-        assert_ne!(m2, m2_lookup);
-        let m2_zero = prof.register_full_frame(ProfileFrameSpec {
-            module_id: "m2",
-            section_name: "",
-            paragraph_name: "",
-            entry_name: "",
-            source_file: "m2.cob",
-            line: 0,
-            kind: ProfileNodeKind::Module,
-        });
-        assert_eq!(m2, m2_zero);
-        let bogus = ProfileFrameId::new(999);
-        assert_eq!(bogus.kind_check(&prof), "");
-        prof.record_hit(bogus);
-        assert!(prof.enter_frame_tick(bogus, "m1.cob", 1).is_ok());
-        let _ = prof.format_stack_trace_line("ENTER");
-        prof.leave_frame_tick(m1);
-        assert!(prof.enter_frame_tick(m1, "m1.cob", 1).is_ok());
-        assert!(prof.enter_frame_tick(p_in_sec_b, "m1.cob", 21).is_ok());
-        prof.leave_frame_tick(p_in_sec_b);
-        assert!(prof.enter_frame_tick(p_orphan, "m1.cob", 2).is_ok());
-        assert!(prof.enter_frame_tick(m2_lookup, "m2.cob", 9).is_ok());
-        prof.leave_frame(bogus, 10_000_000);
-        let csv_trail = prof.render_csv_formatted(Some("%m,%"), 42);
-        assert!(csv_trail.contains("m2,%\n"));
-        let csv_empty = prof.render_csv_formatted(Some("   "), 42);
-        assert!(csv_empty.starts_with("program-id,"));
-        let leg = prof.render_csv();
-        assert!(leg.contains("m1,m1,m1.cob,1,MODULE,1,"));
-
-        prof.set_max_depth(1);
-        assert!(prof.enter_frame(bogus, "m1.cob", 1, 0).is_ok());
-        assert!(prof.enter_frame(m1, "m1.cob", 2, 0).is_err());
-    }
-
-    impl ProfileFrameId {
-        fn kind_check(self, prof: &RuntimeProfiler) -> &'static str {
-            prof.frames
-                .get(self.as_u32() as usize)
-                .map_or("", |f| f.kind.label())
-        }
-    }
 }

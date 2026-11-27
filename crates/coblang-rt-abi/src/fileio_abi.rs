@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead as _, BufReader, Write as _};
+use std::io::{self, BufReader, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -14,15 +14,18 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use coblang_common::{DigitCount, FileConnectorId, FileStatusCode, FileStatusKind, Result};
 use coblang_fileio::{
     AccessMode, AdvancingPhase, AdvancingSpec, AssignResolutionConfig, AssignResolutionOrigin,
-    AssignSource, CloseDisposition, DeclarativePresence, DeleteFileMissingPolicy, EnvLookup,
-    FileLockRegistry, FileOptionality, InlineClausePresence, IoFileFormatOverride, LinageParams,
+    AssignSource, CloseDisposition, DeclarativePresence, DecodedFcd, DeleteFileMissingPolicy,
+    EnvLookup, ExtfhOp, FileLockRegistry, FileOptionality, FileOrganization, InlineClausePresence,
+    IoFileFormatOverride, IoTraceEvent, IoTraceKeyInfo, KdbComponent, KdbKeyEntry, LinageParams,
     LineSequentialConfig, LineSequentialEnvOptions, LineSequentialFileEngine,
-    LineSequentialIoPolicy, LineSplitPolicy, LiteralEnvPolicy, LockMode, OpenMode,
-    PageOverflowOutcome, PipeDirection, PostIoDispatch, ReadDirection, ReadLockPolicy,
-    RecordByteLen, RecordLayout, RelativeFileConfig, RelativeFileEngine, RelativeSlotKey,
-    ResolvedAssignTarget, SequentialFileConfig, SequentialFileEngine, StandardDevice,
-    StartRelation, StatusClausePresence, VaryingHeaderFormat, VerbHandlerConfig, env_flag_disabled,
-    env_flag_enabled, make_status_code, parse_io_file_override, resolve_assign_target,
+    LineSequentialIoPolicy, LineSplitPolicy, LiteralEnvPolicy, LockMode, LockSharingMode,
+    MAX_VFILE_HEAPS, OpenMode, PageOverflowOutcome, PipeDirection, PostIoDispatch, ReadDirection,
+    ReadLockPolicy, RecordByteLen, RecordLayout, RelativeFileConfig, RelativeFileEngine,
+    ResolvedAssignTarget, SequentialAdvancingMode, SequentialFileConfig, SequentialFileEngine,
+    StandardDevice, StartRelation, StatusClausePresence, VFILE_HEAP_OUT_OF_BOUNDS,
+    VaryingHeaderFormat, VerbHandlerConfig, VirtualFileRegistry, encode_kdb_block,
+    env_flag_disabled, env_flag_enabled, format_io_trace_entry, make_status_code,
+    parse_io_file_override, parse_io_file_override_str, parse_kdb_block, resolve_assign_target,
     resolve_cob_file_path_with_probe, resolve_post_io_action, split_concatenated_paths,
     write_status_bytes,
 };
@@ -32,10 +35,10 @@ use coblang_hir::{
     HirPrintAdvancingMode, HirRecordFormat,
 };
 use coblang_isam::{
-    CloseDisposition as IsamCloseDisposition, CollatingId, CollatingSequence, DuplicateKeyPolicy,
-    FileOptionality as IsamFileOptionality, IsamAccessMode, IsamFile, IsamOpenMode, IsamSchema,
-    KeyIndexId, KeySegmentSpec, KeySpec, KeySuppression, RecordBounds,
-    StartRelation as IsamStartRelation,
+    CloseDisposition as IsamCloseDisposition, CollatingId, CollatingSequence, DiskAccessPerm,
+    DiskPageIo, DuplicateKeyPolicy, DuplicateStatusPolicy, FileOptionality as IsamFileOptionality,
+    IsamAccessMode, IsamFile, IsamOpenMode, IsamSchema, KeyIndexId, KeySegmentSpec, KeySpec,
+    KeySuppression, Pager, RecordBounds, StartRelation as IsamStartRelation,
 };
 use coblang_rt_core::{
     fileio_wire::{
@@ -150,12 +153,18 @@ enum ConnectorEngine {
 
 /// Wrapper around [`IsamFile`] adding dynamic path re-binding and open-mode tracking.
 struct IsamRuntimeAdapter {
+    /// Logical COBOL connector name (`SELECT <file-name>`).
+    file_name: String,
     /// Parsed `IsamSchema` including per-key collation and sparse `SUPPRESS WHEN` rules.
     schema: IsamSchema,
     /// Declared [`IsamAccessMode`].
     access_mode: IsamAccessMode,
     /// Declared [`IsamFileOptionality`].
     optionality: IsamFileOptionality,
+    /// Dialect duplicate-key `"02"` status reporting policy (`Iso85` vs `GnuBdb`).
+    dup_policy: DuplicateStatusPolicy,
+    /// Whether `-ffile-format=gc` clamps `START ... KEY <` before begin-of-index to the first entry.
+    is_gc_isam: bool,
     /// Active [`IsamFile`] instance (bound to `bound_path`).
     file: IsamFile,
     /// Path bound to `self.file`.
@@ -212,6 +221,16 @@ struct FatalFileError {
     verb_name: String,
     /// Optional extra diagnostic line emitted prior to the fatal file error line.
     extra_line: Option<String>,
+    /// Whether `-debug` / `>>TURN` / `DECLARATIVES` source location tracking was enabled on the unit.
+    has_source_location: bool,
+}
+
+/// Committed on-disk byte checkpoint for a transactional file path (`COMMIT` / `ROLLBACK`).
+struct TxCheckpoint {
+    /// Committed file contents (`None` if the file did not exist at the checkpoint).
+    committed_bytes: Option<Vec<u8>>,
+    /// Whether uncommitted mutations have occurred on this path since the last `COMMIT`/`ROLLBACK`.
+    dirty: bool,
 }
 
 /// Per-thread File I/O runtime table, staging registers, and declarative re-entrancy set.
@@ -222,6 +241,8 @@ struct FileIoThreadState {
     next_id: u32,
     /// Registered connectors keyed by [`WireConnectorIdentity`].
     connectors: BTreeMap<String, ManagedConnector>,
+    /// Transactional checkpoints keyed by physical path for `COMMIT` and `ROLLBACK`.
+    tx_checkpoints: BTreeMap<PathBuf, TxCheckpoint>,
     /// Active `(owner_unit, proc_start)` declarative frames preventing recursive self-invocation.
     active_declaratives: BTreeSet<(u32, u32)>,
     /// Staged actual record byte length from the last `READ` (`-1` when none).
@@ -234,21 +255,32 @@ struct FileIoThreadState {
     last_fatal: Option<FatalFileError>,
     /// Test-only flag suppressing `std::process::exit(1)` inside [`coblang_rt_file_fatal_abort`].
     suppress_exit_for_tests: bool,
+    /// Virtual-memory heap file registry (`CBL_*_VFILE*`).
+    vfiles: VirtualFileRegistry,
+    /// Next synthetic non-zero `FCD-HANDLE` token assigned on `EXTFH` `OPEN`.
+    next_extfh_handle: u64,
+    /// Active `EXTFH` sessions keyed by `FCD-HANDLE`.
+    extfh_sessions: BTreeMap<u64, ManagedConnector>,
 }
 
 impl FileIoThreadState {
     /// Creates an empty [`FileIoThreadState`].
     fn new() -> Self {
+        register_fileio_builtin_symbols();
         Self {
             locks: FileLockRegistry::new(),
             next_id: 1,
             connectors: BTreeMap::new(),
+            tx_checkpoints: BTreeMap::new(),
             active_declaratives: BTreeSet::new(),
             last_rec_len: -1,
             last_rel_key: -1,
             last_linage_counter: -1,
             last_fatal: None,
             suppress_exit_for_tests: false,
+            vfiles: VirtualFileRegistry::new(),
+            next_extfh_handle: 0x4558_5446_0000_0001,
+            extfh_sessions: BTreeMap::new(),
         }
     }
 
@@ -291,15 +323,145 @@ pub fn close_all_open_connectors() {
                 let _ = close_managed_connector(conn, CloseDisposition::Normal, &st.locks);
             }
         }
+        for conn in st.extfh_sessions.values_mut() {
+            let _ = close_managed_connector(conn, CloseDisposition::Normal, &st.locks);
+        }
         st.connectors.clear();
+        st.extfh_sessions.clear();
+        st.vfiles = VirtualFileRegistry::new();
+        st.tx_checkpoints.clear();
         st.active_declaratives.clear();
         st.clear_staging();
     });
+    register_fileio_builtin_symbols();
 }
 
-/// Releases all active record locks across all open file connectors in [`FILEIO_STATE`].
-fn release_all_active_connector_locks() {
+/// Records an initial transactional baseline on `OPEN` when rollback is enabled for `(file_name, path)`.
+///
+/// # Arguments
+///
+/// * `tx_checkpoints` - Thread checkpoint map.
+/// * `file_name` - Logical connector name.
+/// * `path` - Physical file path.
+/// * `mode` - Opened [`OpenMode`].
+fn record_tx_open_baseline(
+    tx_checkpoints: &mut BTreeMap<PathBuf, TxCheckpoint>,
+    file_name: &str,
+    path: &Path,
+    mode: OpenMode,
+) {
+    if mode == OpenMode::Input {
+        return;
+    }
+    if resolve_effective_io_override(file_name, Some(path)).with_rollback == Some(false) {
+        return;
+    }
+    if let Some(existing) = tx_checkpoints.get_mut(path) {
+        if mode == OpenMode::Output {
+            existing.dirty = true;
+        }
+        return;
+    }
+    tx_checkpoints.insert(
+        path.to_path_buf(),
+        TxCheckpoint {
+            committed_bytes: fs::read(path).ok(),
+            dirty: false,
+        },
+    );
+}
+
+/// Marks `conn.active_path` dirty in `tx_checkpoints` following a successful mutating verb.
+///
+/// # Arguments
+///
+/// * `tx_checkpoints` - Thread checkpoint map.
+/// * `conn` - Connector that executed `WRITE`, `REWRITE`, or `DELETE`.
+fn mark_tx_connector_dirty(
+    tx_checkpoints: &mut BTreeMap<PathBuf, TxCheckpoint>,
+    conn: &ManagedConnector,
+) {
+    if conn.pipe.is_some() {
+        return;
+    }
+    if let Some(path) = conn.active_path.as_deref().filter(|p| {
+        resolve_effective_io_override(&conn.spec.file_name, Some(p)).with_rollback != Some(false)
+    }) && let Some(cp) = tx_checkpoints.get_mut(path)
+    {
+        cp.dirty = true;
+    }
+}
+
+/// Flushes open buffers, snapshots committed disk state, and releases all active record locks.
+fn commit_all_active_connectors() {
     with_fileio_state_mut(|st| {
+        let locks = st.locks.clone();
+        for conn in st.connectors.values_mut() {
+            flush_connector_buffers(&mut conn.engine);
+            if conn.pipe.is_none()
+                && let Some(p) = &conn.active_path
+            {
+                locks.release_all_record_locks(p, conn.lock_id);
+                if resolve_effective_io_override(&conn.spec.file_name, Some(p)).with_rollback
+                    != Some(false)
+                {
+                    st.tx_checkpoints
+                        .entry(p.clone())
+                        .or_insert_with(|| TxCheckpoint {
+                            committed_bytes: None,
+                            dirty: false,
+                        });
+                }
+            }
+            if let ConnectorEngine::Relative(rel) = &mut conn.engine {
+                let _ = rel.unlock_records();
+            }
+        }
+        for (p, cp) in &mut st.tx_checkpoints {
+            cp.committed_bytes = fs::read(p).ok();
+            cp.dirty = false;
+        }
+    });
+}
+
+/// Restores dirty transactional files to their last committed snapshot and releases all record locks.
+fn rollback_all_active_connectors() {
+    with_fileio_state_mut(|st| {
+        let dirty_paths: Vec<(PathBuf, Option<Vec<u8>>)> = st
+            .tx_checkpoints
+            .iter_mut()
+            .filter(|(_, cp)| cp.dirty)
+            .map(|(p, cp)| {
+                cp.dirty = false;
+                (p.clone(), cp.committed_bytes.clone())
+            })
+            .collect();
+
+        for (path, committed) in dirty_paths {
+            let mut open_keys: Vec<(String, OpenMode)> = Vec::new();
+            for (k, conn) in &mut st.connectors {
+                if conn.pipe.is_none() && conn.active_path.as_deref() == Some(path.as_path()) {
+                    let m = conn.active_mode.unwrap_or(OpenMode::Input);
+                    let _ = close_engine_only(&mut conn.engine, CloseDisposition::Normal);
+                    open_keys.push((k.clone(), m));
+                }
+            }
+            match committed {
+                Some(bytes) => {
+                    let _ = fs::write(&path, &bytes);
+                }
+                None => {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+            for (k, m) in open_keys {
+                let _ = st
+                    .connectors
+                    .get_mut(&k)
+                    .map(|conn| reopen_engine_after_rollback(&mut conn.engine, &path, m));
+            }
+        }
+
         let locks = st.locks.clone();
         for conn in st.connectors.values_mut() {
             if let Some(p) = &conn.active_path {
@@ -312,25 +474,91 @@ fn release_all_active_connector_locks() {
     });
 }
 
-/// Executes COBOL `COMMIT`, releasing all held record locks across open file connectors.
+/// Flushes buffered writes to the OS file descriptor for `engine`.
+///
+/// # Arguments
+///
+/// * `engine` - Open connector engine.
+fn flush_connector_buffers(engine: &mut ConnectorEngine) {
+    match engine {
+        ConnectorEngine::Sequential(seq) => {
+            let _ = seq.sync_flush();
+        }
+        ConnectorEngine::LineSequential(ls) => {
+            let _ = ls.sync_flush();
+        }
+        ConnectorEngine::Relative(rel) => {
+            let _ = rel.sync_flush();
+        }
+        ConnectorEngine::Indexed(_) => {}
+    }
+}
+
+/// Reopens `engine` on `path` in non-truncating mode matching `mode` after `ROLLBACK` restores disk bytes.
+///
+/// # Arguments
+///
+/// * `engine` - Engine closed prior to restoring `path`.
+/// * `path` - Restored physical path.
+/// * `mode` - Logical [`OpenMode`] active before `ROLLBACK`.
+fn reopen_engine_after_rollback(engine: &mut ConnectorEngine, path: &Path, mode: OpenMode) {
+    match engine {
+        ConnectorEngine::Indexed(isam) => {
+            let isam_mode = match mode {
+                OpenMode::Input => IsamOpenMode::Input,
+                OpenMode::Output => IsamOpenMode::Output,
+                OpenMode::Io => IsamOpenMode::Io,
+                OpenMode::Extend => IsamOpenMode::Extend,
+            };
+            let _ = isam.file.reopen_after_rollback(isam_mode);
+            isam.active_kor = 0;
+        }
+        ConnectorEngine::Sequential(seq) => {
+            let reopen_m = if mode == OpenMode::Output {
+                OpenMode::Extend
+            } else {
+                mode
+            };
+            let _ = seq.open(path, reopen_m);
+        }
+        ConnectorEngine::LineSequential(ls) => {
+            let reopen_m = if mode == OpenMode::Output {
+                OpenMode::Extend
+            } else {
+                mode
+            };
+            let _ = ls.open(path, reopen_m);
+        }
+        ConnectorEngine::Relative(rel) => {
+            let reopen_m = if mode == OpenMode::Output {
+                OpenMode::Io
+            } else {
+                mode
+            };
+            let _ = rel.open(path, reopen_m);
+        }
+    }
+}
+
+/// Executes COBOL `COMMIT`, flushing transactional snapshots and releasing all held record locks.
 #[expect(
     unsafe_code,
     reason = "Exported clean-room `COMMIT` (`CBL_OC_COMMIT`) C-ABI runtime entrypoint."
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn CBL_OC_COMMIT() -> i32 {
-    release_all_active_connector_locks();
+    commit_all_active_connectors();
     0
 }
 
-/// Executes COBOL `ROLLBACK`, releasing all held record locks across open file connectors.
+/// Executes COBOL `ROLLBACK`, restoring uncommitted transactional writes and releasing all held record locks.
 #[expect(
     unsafe_code,
     reason = "Exported clean-room `ROLLBACK` (`CBL_OC_ROLLBACK`) C-ABI runtime entrypoint."
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn CBL_OC_ROLLBACK() -> i32 {
-    release_all_active_connector_locks();
+    rollback_all_active_connectors();
     0
 }
 
@@ -411,13 +639,7 @@ pub(crate) fn implicit_close_open_files_with_warning(site_label: &str) -> bool {
                     WireAssignKind::Literal(s)
                     | WireAssignKind::ExternalEnv(s)
                     | WireAssignKind::EnvOrLiteral(s) => s.as_str(),
-                    WireAssignKind::DynamicBuffer => {
-                        if !conn.last_assign_label.is_empty() {
-                            conn.last_assign_label.as_str()
-                        } else {
-                            conn.spec.file_name.as_str()
-                        }
-                    }
+                    WireAssignKind::DynamicBuffer => conn.last_assign_label.as_str(),
                     WireAssignKind::DisplayDevice | WireAssignKind::KeyboardDevice => {
                         conn.spec.file_name.as_str()
                     }
@@ -550,6 +772,7 @@ pub unsafe extern "C" fn coblang_rt_file_fatal_abort(spec_ptr: *const u8, spec_l
             assign_label: String::from("''"),
             verb_name: String::new(),
             extra_line: None,
+            has_source_location: false,
         });
         (f, st.suppress_exit_for_tests)
     });
@@ -557,7 +780,11 @@ pub unsafe extern "C" fn coblang_rt_file_fatal_abort(spec_ptr: *const u8, spec_l
     if let Some(extra) = &fatal.extra_line {
         let _ = writeln!(io::stderr(), "{extra}");
     }
-    let site_opt = current_armed_io_site();
+    let site_opt = if fatal.has_source_location {
+        current_armed_io_site()
+    } else {
+        None
+    };
     let loc_prefix = site_opt
         .as_deref()
         .map_or_else(String::new, |s| format!("{s}: "));
@@ -589,8 +816,8 @@ fn current_armed_io_site() -> Option<String> {
     let (m12_src, _) = crate::m12_abi::current_module_source_and_id();
     let src_trim = m12_src.trim();
     let last_loc = with_global_runtime(|rt| rt.exceptions().exception_location().to_owned());
+    let line_part = last_loc.rsplit(';').next().unwrap_or("");
     if !last_loc.is_empty()
-        && let Some(line_part) = last_loc.rsplit(';').next()
         && let Ok(line_no) = line_part.trim().parse::<u32>()
         && line_no > 0
         && !src_trim.is_empty()
@@ -619,7 +846,6 @@ fn fatal_file_status_description(code: FileStatusCode) -> &'static str {
         b"35" => "file does not exist",
         b"37" => "permission denied",
         b"38" => "file is closed with lock",
-        b"39" => "unknown file error",
         b"41" => "file already open",
         b"42" => "file not open",
         b"43" => "read must be executed first",
@@ -671,12 +897,12 @@ pub unsafe extern "C" fn coblang_rt_file_set_linage(
         return 0;
     };
     with_fileio_state_mut(|st| {
-        let Ok(key) = ensure_connector_registered(st, spec_bytes) else {
+        let Ok((_key, conn)) =
+            ensure_connector_registered(&mut st.connectors, &mut st.next_id, &st.locks, spec_bytes)
+        else {
             return 0;
         };
-        if let Some(conn) = st.connectors.get_mut(&key)
-            && let ConnectorEngine::Sequential(seq) = &mut conn.engine
-        {
+        if let ConnectorEngine::Sequential(seq) = &mut conn.engine {
             let body = usize::try_from(lin_body).unwrap_or(1);
             let foot = (lin_footing > 0).then(|| usize::try_from(lin_footing).unwrap_or(1));
             let top = usize::try_from(lin_top.max(0)).unwrap_or(0);
@@ -743,13 +969,15 @@ pub unsafe extern "C" fn coblang_rt_file_open(
     let mode = decode_open_mode(mode_code);
     with_fileio_state_mut(|st| {
         st.clear_staging();
-        let Ok(key) = ensure_connector_registered(st, spec_bytes) else {
-            return POST_IO_FATAL_ABORT;
-        };
         let locks = st.locks.clone();
         let mut out_lc: Option<i64> = None;
-        let (fname, status_code) = {
-            let Some(conn) = st.connectors.get_mut(&key) else {
+        let (key, fname, opened_path, raw_mf_status, status_code) = {
+            let Ok((key, conn)) = ensure_connector_registered(
+                &mut st.connectors,
+                &mut st.next_id,
+                &locks,
+                spec_bytes,
+            ) else {
                 return POST_IO_FATAL_ABORT;
             };
             let code = execute_open_on_connector(
@@ -762,13 +990,36 @@ pub unsafe extern "C" fn coblang_rt_file_open(
                 &mut out_lc,
             );
             conn.last_code = code;
-            (conn.spec.file_name.clone(), code)
+            maybe_trace_open(conn, mode, code);
+            let raw_mf = if conn.ext.dialect == FileDialectProfile::MicroFocus
+                && !is_status_success(code)
+                && conn.pipe.is_none()
+            {
+                mf_open_extended_status(Path::new(&conn.last_assign_label))
+            } else {
+                None
+            };
+            let op_path = (conn.pipe.is_none() && is_status_success(code))
+                .then(|| conn.active_path.clone())
+                .flatten();
+            (key, conn.spec.file_name.clone(), op_path, raw_mf, code)
         };
+        if let Some(ref p) = opened_path {
+            record_tx_open_baseline(&mut st.tx_checkpoints, &fname, p, mode);
+        }
         if let Some(lc) = out_lc {
             st.last_linage_counter = lc;
         }
-        // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
-        unsafe { store_status_if_present(status_ptr, status_code) };
+        if let Some(raw_bytes) = raw_mf_status {
+            if !status_ptr.is_null() {
+                // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
+                let slot: &mut [u8; 2] = unsafe { &mut *status_ptr.cast::<[u8; 2]>() };
+                *slot = raw_bytes;
+            }
+        } else {
+            // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
+            unsafe { store_status_if_present(status_ptr, status_code) };
+        }
         if opt_code == 7 && !is_status_success(status_code) {
             crate::m13_abi::note_io_exception(*status_code.as_bytes(), &fname);
             return select_matching_declarative_rc(decl_mask, Some(mode))
@@ -820,18 +1071,31 @@ pub unsafe extern "C" fn coblang_rt_file_close(
 
     with_fileio_state_mut(|st| {
         st.clear_staging();
-        let Ok(key) = ensure_connector_registered(st, spec_bytes) else {
-            return POST_IO_FATAL_ABORT;
-        };
         let locks = st.locks.clone();
-        let (prior_mode, status_code) = {
-            let Some(conn) = st.connectors.get_mut(&key) else {
+        let (key, prior_mode, status_code) = {
+            let Ok((key, conn)) = ensure_connector_registered(
+                &mut st.connectors,
+                &mut st.next_id,
+                &locks,
+                spec_bytes,
+            ) else {
                 return POST_IO_FATAL_ABORT;
             };
             let pm = conn.active_mode;
+            let trace_on = is_connector_trace_enabled(conn);
             let code = close_managed_connector(conn, disp, &locks);
             conn.last_code = code;
-            (pm, code)
+            if trace_on {
+                emit_io_trace(&IoTraceEvent {
+                    op_label: "CLOSE",
+                    file_name: &conn.spec.file_name,
+                    open_target: None,
+                    status: code,
+                    record: None,
+                    key_info: IoTraceKeyInfo::None,
+                });
+            }
+            (key, pm, code)
         };
         // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
         unsafe { store_status_if_present(status_ptr, status_code) };
@@ -911,20 +1175,23 @@ pub unsafe extern "C" fn coblang_rt_file_read(
 
     with_fileio_state_mut(|st| {
         st.clear_staging();
-        let Ok(key) = ensure_connector_registered(st, spec_bytes) else {
-            return POST_IO_FATAL_ABORT;
-        };
         let mut staged_len = -1_i64;
         let mut staged_rel = -1_i64;
-        let (cur_mode, status_code) = {
-            let Some(conn) = st.connectors.get_mut(&key) else {
+        let (key, cur_mode, status_code) = {
+            let Ok((key, conn)) = ensure_connector_registered(
+                &mut st.connectors,
+                &mut st.next_id,
+                &st.locks,
+                spec_bytes,
+            ) else {
                 return POST_IO_FATAL_ABORT;
             };
+            let resolved_kidx = u16::try_from(key_idx.max(0)).unwrap_or(0);
             let code = execute_read_on_connector(
                 conn,
                 rec_buf,
                 read_kind,
-                u16::try_from(key_idx.max(0)).unwrap_or(0),
+                resolved_kidx,
                 explicit_key.as_deref(),
                 rel_key_in,
                 decode_read_lock(lock_code),
@@ -932,7 +1199,16 @@ pub unsafe extern "C" fn coblang_rt_file_read(
                 &mut staged_rel,
             );
             conn.last_code = code;
-            (conn.active_mode, code)
+            maybe_trace_read(
+                conn,
+                read_kind,
+                resolved_kidx,
+                explicit_key.as_deref(),
+                rec_buf,
+                (staged_len, rel_key_in, staged_rel),
+                code,
+            );
+            (key, conn.active_mode, code)
         };
         st.last_rec_len = staged_len;
         st.last_rel_key = staged_rel;
@@ -1002,14 +1278,16 @@ pub unsafe extern "C" fn coblang_rt_file_write(
 
     with_fileio_state_mut(|st| {
         st.clear_staging();
-        let Ok(key) = ensure_connector_registered(st, spec_bytes) else {
-            return POST_IO_FATAL_ABORT;
-        };
         let mut staged_rel = -1_i64;
         let mut staged_lc = -1_i64;
         let mut reached_eop = false;
-        let (cur_mode, status_code) = {
-            let Some(conn) = st.connectors.get_mut(&key) else {
+        let (key, cur_mode, status_code) = {
+            let Ok((key, conn)) = ensure_connector_registered(
+                &mut st.connectors,
+                &mut st.next_id,
+                &st.locks,
+                spec_bytes,
+            ) else {
                 return POST_IO_FATAL_ABORT;
             };
             let code = execute_write_on_connector(
@@ -1023,7 +1301,11 @@ pub unsafe extern "C" fn coblang_rt_file_write(
                 &mut reached_eop,
             );
             conn.last_code = code;
-            (conn.active_mode, code)
+            maybe_trace_write(conn, rec_slice, rel_key_in, staged_rel, code);
+            if is_status_success(code) {
+                mark_tx_connector_dirty(&mut st.tx_checkpoints, conn);
+            }
+            (key, conn.active_mode, code)
         };
         st.last_rel_key = staged_rel;
         st.last_linage_counter = staged_lc;
@@ -1091,16 +1373,22 @@ pub unsafe extern "C" fn coblang_rt_file_rewrite(
 
     with_fileio_state_mut(|st| {
         st.clear_staging();
-        let Ok(key) = ensure_connector_registered(st, spec_bytes) else {
-            return POST_IO_FATAL_ABORT;
-        };
-        let (cur_mode, status_code) = {
-            let Some(conn) = st.connectors.get_mut(&key) else {
+        let (key, cur_mode, status_code) = {
+            let Ok((key, conn)) = ensure_connector_registered(
+                &mut st.connectors,
+                &mut st.next_id,
+                &st.locks,
+                spec_bytes,
+            ) else {
                 return POST_IO_FATAL_ABORT;
             };
             let code = execute_rewrite_on_connector(conn, rec_slice, rel_key_in);
             conn.last_code = code;
-            (conn.active_mode, code)
+            maybe_trace_rewrite(conn, rec_slice, rel_key_in, code);
+            if is_status_success(code) {
+                mark_tx_connector_dirty(&mut st.tx_checkpoints, conn);
+            }
+            (key, conn.active_mode, code)
         };
         // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
         unsafe { store_status_if_present(status_ptr, status_code) };
@@ -1159,16 +1447,22 @@ pub unsafe extern "C" fn coblang_rt_file_delete(
 
     with_fileio_state_mut(|st| {
         st.clear_staging();
-        let Ok(key) = ensure_connector_registered(st, spec_bytes) else {
-            return POST_IO_FATAL_ABORT;
-        };
-        let (cur_mode, status_code) = {
-            let Some(conn) = st.connectors.get_mut(&key) else {
+        let (key, cur_mode, status_code) = {
+            let Ok((key, conn)) = ensure_connector_registered(
+                &mut st.connectors,
+                &mut st.next_id,
+                &st.locks,
+                spec_bytes,
+            ) else {
                 return POST_IO_FATAL_ABORT;
             };
             let code = execute_delete_on_connector(conn, rec_slice, rel_key_in);
             conn.last_code = code;
-            (conn.active_mode, code)
+            maybe_trace_delete(conn, rec_slice, rel_key_in, code);
+            if is_status_success(code) {
+                mark_tx_connector_dirty(&mut st.tx_checkpoints, conn);
+            }
+            (key, conn.active_mode, code)
         };
         // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
         unsafe { store_status_if_present(status_ptr, status_code) };
@@ -1237,17 +1531,20 @@ pub unsafe extern "C" fn coblang_rt_file_delete_physical(
 
     with_fileio_state_mut(|st| {
         st.clear_staging();
-        let Ok(key) = ensure_connector_registered(st, spec_bytes) else {
-            return POST_IO_FATAL_ABORT;
-        };
         let locks = st.locks.clone();
-        let (cur_mode, raw_status_bytes, status_code) = {
-            let Some(conn) = st.connectors.get_mut(&key) else {
+        let (key, cur_mode, raw_status_bytes, status_code) = {
+            let Ok((key, conn)) = ensure_connector_registered(
+                &mut st.connectors,
+                &mut st.next_id,
+                &locks,
+                spec_bytes,
+            ) else {
                 return POST_IO_FATAL_ABORT;
             };
-            let (raw_bytes, code) = execute_delete_physical(conn, dyn_opt, &locks);
+            let (raw_bytes, code) =
+                execute_delete_physical(conn, dyn_opt, &locks, &st.tx_checkpoints);
             conn.last_code = code;
-            (conn.active_mode, raw_bytes, code)
+            (key, conn.active_mode, raw_bytes, code)
         };
         if !status_ptr.is_null() {
             // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
@@ -1328,24 +1625,36 @@ pub unsafe extern "C" fn coblang_rt_file_start(
 
     with_fileio_state_mut(|st| {
         st.clear_staging();
-        let Ok(key) = ensure_connector_registered(st, spec_bytes) else {
-            return POST_IO_FATAL_ABORT;
-        };
-        let (cur_mode, status_code) = {
-            let Some(conn) = st.connectors.get_mut(&key) else {
+        let (key, cur_mode, status_code) = {
+            let Ok((key, conn)) = ensure_connector_registered(
+                &mut st.connectors,
+                &mut st.next_id,
+                &st.locks,
+                spec_bytes,
+            ) else {
                 return POST_IO_FATAL_ABORT;
             };
+            let resolved_kidx = u16::try_from(key_idx.max(0)).unwrap_or(0);
             let code = execute_start_on_connector(
                 conn,
                 rec_slice,
                 start_kind,
-                u16::try_from(key_idx.max(0)).unwrap_or(0),
+                resolved_kidx,
                 explicit_key,
                 key_len,
                 rel_key_in,
             );
             conn.last_code = code;
-            (conn.active_mode, code)
+            maybe_trace_start(
+                conn,
+                resolved_kidx,
+                explicit_key,
+                key_len,
+                rec_slice,
+                rel_key_in,
+                code,
+            );
+            (key, conn.active_mode, code)
         };
         // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
         unsafe { store_status_if_present(status_ptr, status_code) };
@@ -1392,27 +1701,28 @@ pub unsafe extern "C" fn coblang_rt_file_unlock(
 
     with_fileio_state_mut(|st| {
         st.clear_staging();
-        let Ok(key) = ensure_connector_registered(st, spec_bytes) else {
-            return POST_IO_FATAL_ABORT;
-        };
         let locks = st.locks.clone();
-        let (cur_mode, status_code) = {
-            let Some(conn) = st.connectors.get_mut(&key) else {
+        let (key, cur_mode, status_code) = {
+            let Ok((key, conn)) = ensure_connector_registered(
+                &mut st.connectors,
+                &mut st.next_id,
+                &locks,
+                spec_bytes,
+            ) else {
                 return POST_IO_FATAL_ABORT;
             };
             let code = if conn.active_mode.is_none() {
                 FileStatusKind::Success00.code()
             } else {
-                if let Some(p) = &conn.active_path {
-                    locks.release_all_record_locks(p, conn.lock_id);
-                }
+                let p = conn.active_path.as_deref().unwrap_or("".as_ref());
+                locks.release_all_record_locks(p, conn.lock_id);
                 match &mut conn.engine {
                     ConnectorEngine::Relative(rel) => rel.unlock_records(),
                     _ => FileStatusKind::Success00.code(),
                 }
             };
             conn.last_code = code;
-            (conn.active_mode, code)
+            (key, conn.active_mode, code)
         };
         // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
         unsafe { store_status_if_present(status_ptr, status_code) };
@@ -1430,13 +1740,20 @@ pub unsafe extern "C" fn coblang_rt_file_unlock(
     })
 }
 
-/// Lazily registers a [`ManagedConnector`] in `st` if not already present, returning its lookup key.
+/// Lazily registers a [`ManagedConnector`] in `connectors` if not already present, returning its key and mutable reference.
 ///
 /// # Arguments
 ///
-/// * `st` - Mutable thread file state.
+/// * `connectors` - Thread connector registry map.
+/// * `next_id` - Mutable monotonic `FileConnectorId` counter.
+/// * `locks` - Shared intra-process [`FileLockRegistry`].
 /// * `spec_bytes` - Serialized [`FileConnectorWireSpec`].
-fn ensure_connector_registered(st: &mut FileIoThreadState, spec_bytes: &[u8]) -> Result<String> {
+fn ensure_connector_registered<'a>(
+    connectors: &'a mut BTreeMap<String, ManagedConnector>,
+    next_id: &mut u32,
+    locks: &FileLockRegistry,
+    spec_bytes: &[u8],
+) -> Result<(String, &'a mut ManagedConnector)> {
     let (spec, ext) = decode_file_connector_spec_with_ext(spec_bytes)?;
     let key = match &spec.identity {
         WireConnectorIdentity::UnitOwned {
@@ -1445,13 +1762,13 @@ fn ensure_connector_registered(st: &mut FileIoThreadState, spec_bytes: &[u8]) ->
         } => format!("U:{owner_unit}:{owner_fc}"),
         WireConnectorIdentity::External(name) => format!("E:{name}"),
     };
-    if !st.connectors.contains_key(&key) {
-        let lock_id = FileConnectorId::new(st.next_id);
-        st.next_id = st.next_id.saturating_add(1);
-        let engine = build_connector_engine(&spec, &ext, lock_id, st.locks.clone())?;
-        st.connectors.insert(
-            key.clone(),
-            ManagedConnector {
+    let conn = match connectors.entry(key.clone()) {
+        std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+        std::collections::btree_map::Entry::Vacant(v) => {
+            let lock_id = FileConnectorId::new(*next_id);
+            *next_id = next_id.saturating_add(1);
+            let engine = build_connector_engine(&spec, &ext, lock_id, locks.clone())?;
+            v.insert(ManagedConnector {
                 lock_id,
                 spec,
                 ext,
@@ -1465,10 +1782,10 @@ fn ensure_connector_registered(st: &mut FileIoThreadState, spec_bytes: &[u8]) ->
                 pipe: None,
                 closed_with_lock: false,
                 last_code: FileStatusKind::Success00.code(),
-            },
-        );
-    }
-    Ok(key)
+            })
+        }
+    };
+    Ok((key, conn))
 }
 
 /// Instantiates the concrete [`ConnectorEngine`] for `spec` and `ext`.
@@ -1485,9 +1802,8 @@ fn build_connector_engine(
     lock_id: FileConnectorId,
     locks: FileLockRegistry,
 ) -> Result<ConnectorEngine> {
-    let min_b = RecordByteLen::try_new(spec.min_record_bytes.max(1) as usize)?;
-    let max_b =
-        RecordByteLen::try_new(spec.max_record_bytes.max(spec.min_record_bytes).max(1) as usize)?;
+    let min_b = RecordByteLen::try_new(spec.min_record_bytes as usize)?;
+    let max_b = RecordByteLen::try_new(spec.max_record_bytes as usize)?;
     let rec_layout = match spec.record_format {
         HirRecordFormat::Fixed => RecordLayout::Fixed {
             record_len: max_b,
@@ -1504,13 +1820,17 @@ fn build_connector_engine(
         HirFileOptionality::Optional => FileOptionality::Optional,
     };
     let lmode = map_lock_mode(spec.lock_mode, spec.sharing_mode);
-    let io_ovr: IoFileFormatOverride = parse_io_file_override(&spec.file_name, &RuntimeEnvLookup);
+    let io_ovr: IoFileFormatOverride = resolve_effective_io_override(&spec.file_name, None);
 
     match spec.organization {
         HirFileOrganization::Sequential => {
             let mut cfg = SequentialFileConfig::new(&spec.file_name, lock_id, rec_layout);
             cfg.optionality = opt;
             cfg.lock_mode = lmode;
+            if io_ovr.is_mf_format.is_some() || io_ovr.is_advancing_type.is_some() {
+                cfg.advancing_mode = io_ovr
+                    .resolve_advancing_mode(ext.dialect == FileDialectProfile::MicroFocus, false);
+            }
             Ok(ConnectorEngine::Sequential(
                 SequentialFileEngine::with_backend(
                     cfg,
@@ -1520,7 +1840,7 @@ fn build_connector_engine(
             ))
         }
         HirFileOrganization::LineSequential => Ok(ConnectorEngine::LineSequential(
-            build_line_seq_engine(spec, ext, &io_ovr, lock_id, rec_layout, opt, lmode, locks),
+            build_line_seq_engine(spec, ext, io_ovr, lock_id, rec_layout, opt, lmode, locks),
         )),
         HirFileOrganization::Relative => {
             let acc = match spec.access_mode {
@@ -1563,7 +1883,7 @@ fn build_connector_engine(
 fn build_line_seq_engine(
     spec: &FileConnectorWireSpec,
     ext: &FileConnectorWireExt,
-    io_ovr: &IoFileFormatOverride,
+    io_ovr: IoFileFormatOverride,
     lock_id: FileConnectorId,
     rec_layout: RecordLayout,
     opt: FileOptionality,
@@ -1606,11 +1926,10 @@ fn build_indexed_adapter(
     ext: &FileConnectorWireExt,
 ) -> Result<ConnectorEngine> {
     let bounds = match spec.record_format {
-        HirRecordFormat::Fixed => RecordBounds::fixed(spec.max_record_bytes.max(1))?,
-        HirRecordFormat::Varying => RecordBounds::varying(
-            spec.min_record_bytes.max(1),
-            spec.max_record_bytes.max(spec.min_record_bytes).max(1),
-        )?,
+        HirRecordFormat::Fixed => RecordBounds::fixed(spec.max_record_bytes)?,
+        HirRecordFormat::Varying => {
+            RecordBounds::varying(spec.min_record_bytes, spec.max_record_bytes)?
+        }
     };
     let pk_segs = convert_isam_segments(&spec.primary_key_segments)?;
     let pk_spec = KeySpec::try_new(pk_segs, DuplicateKeyPolicy::Unique)?
@@ -1625,7 +1944,7 @@ fn build_indexed_adapter(
         };
         let apply_col = ext.alt_apply_collation.get(idx).copied().unwrap_or(true);
         let kspec = KeySpec::try_new(segs, dup_pol)?.with_collation(apply_col);
-        let kspec = attach_key_suppression(kspec, &ak.suppression);
+        let kspec = attach_key_suppression(kspec, ak.suppression.as_ref());
         alt_specs.push(kspec);
     }
     let collating = match spec.collating_ranks {
@@ -1642,12 +1961,24 @@ fn build_indexed_adapter(
         HirFileOptionality::Required => IsamFileOptionality::Required,
         HirFileOptionality::Optional => IsamFileOptionality::Optional,
     };
+    let dup_policy = if matches!(
+        ext.dialect,
+        FileDialectProfile::GnuStandard | FileDialectProfile::GcIsam
+    ) {
+        DuplicateStatusPolicy::GnuBdb
+    } else {
+        DuplicateStatusPolicy::Iso85
+    };
     let placeholder_path = PathBuf::from(&spec.file_name);
-    let file = IsamFile::new_disk(&placeholder_path, schema.clone(), isam_acc, isam_opt);
+    let mut file = IsamFile::new_disk(&placeholder_path, schema.clone(), isam_acc, isam_opt);
+    file.set_duplicate_status_policy(dup_policy);
     Ok(ConnectorEngine::Indexed(Box::new(IsamRuntimeAdapter {
+        file_name: spec.file_name.clone(),
         schema,
         access_mode: isam_acc,
         optionality: isam_opt,
+        dup_policy,
+        is_gc_isam: ext.dialect == FileDialectProfile::GcIsam,
         file,
         bound_path: placeholder_path,
         open_mode: None,
@@ -1657,13 +1988,36 @@ fn build_indexed_adapter(
     })))
 }
 
+/// Resolves merged [`IoFileFormatOverride`] from `IX_OPTIONS`, `IO_<path_stem>`, and `IO_<file_name>`.
+///
+/// # Arguments
+///
+/// * `file_name` - Logical COBOL connector name.
+/// * `resolved_path` - Optional resolved physical path whose stem may carry `IO_<STEM>`.
+fn resolve_effective_io_override(
+    file_name: &str,
+    resolved_path: Option<&Path>,
+) -> IoFileFormatOverride {
+    let mut merged = match RuntimeEnvLookup.get_var("IX_OPTIONS") {
+        Some(val) => parse_io_file_override_str(&val),
+        None => IoFileFormatOverride::default(),
+    };
+    if let Some(p) = resolved_path
+        && let Some(stem) = p.file_name().and_then(|s| s.to_str())
+    {
+        merged.merge_from(parse_io_file_override(stem, &RuntimeEnvLookup));
+    }
+    merged.merge_from(parse_io_file_override(file_name, &RuntimeEnvLookup));
+    merged
+}
+
 /// Attaches a sparse [`KeySuppression`] rule to `kspec` when `suppression` is present.
 ///
 /// # Arguments
 ///
 /// * `kspec` - Base [`KeySpec`].
 /// * `suppression` - Optional HIR `SUPPRESS WHEN` specification.
-fn attach_key_suppression(kspec: KeySpec, suppression: &Option<HirAltKeySuppression>) -> KeySpec {
+fn attach_key_suppression(kspec: KeySpec, suppression: Option<&HirAltKeySuppression>) -> KeySpec {
     let full_len = kspec.total_byte_len();
     match suppression {
         None => kspec,
@@ -1671,11 +2025,8 @@ fn attach_key_suppression(kspec: KeySpec, suppression: &Option<HirAltKeySuppress
             kspec.with_suppression(KeySuppression::WhenAllByte(*b))
         }
         Some(HirAltKeySuppression::WhenExactBytes(bs)) => {
-            let mut padded = vec![b' '; full_len];
-            for (d, &s) in padded.iter_mut().zip(bs.iter().take(full_len)) {
-                *d = s;
-            }
-            kspec.with_suppression(KeySuppression::WhenExactPadded(padded))
+            let prefix: Vec<u8> = bs.iter().copied().take(full_len).collect();
+            kspec.with_suppression(KeySuppression::WhenExactPadded(prefix))
         }
     }
 }
@@ -1686,14 +2037,39 @@ fn attach_key_suppression(kspec: KeySpec, suppression: &Option<HirAltKeySuppress
 ///
 /// * `segs` - HIR key segments.
 fn convert_isam_segments(segs: &[HirKeySegment]) -> Result<Vec<KeySegmentSpec>> {
-    if segs.is_empty() {
-        return Ok(vec![KeySegmentSpec::try_new(0, 1)?]);
-    }
-    let mut out = Vec::with_capacity(segs.len());
-    for s in segs {
-        out.push(KeySegmentSpec::try_new(s.offset, s.length.max(1))?);
+    let default_seg = [HirKeySegment {
+        offset: 0,
+        length: 1,
+    }];
+    let eff_segs = if segs.is_empty() { &default_seg } else { segs };
+    let mut out = Vec::with_capacity(eff_segs.len());
+    for s in eff_segs {
+        out.push(KeySegmentSpec::try_new(s.offset, s.length)?);
     }
     Ok(out)
+}
+
+/// Maps HIR sharing clauses and `OPEN ... SHARING` option codes to [`LockSharingMode`].
+///
+/// # Arguments
+///
+/// * `sharing` - Optional connector-level `SHARING WITH` mode.
+/// * `opt_code` - `HirOpenOption` integer code (`4` = `AllOther`, `5` = `NoOther`, `6` = `ReadOnly`).
+const fn map_sharing_mode(
+    sharing: Option<HirFileSharingMode>,
+    opt_code: i32,
+) -> Option<LockSharingMode> {
+    match opt_code {
+        4 => Some(LockSharingMode::AllOther),
+        5 => Some(LockSharingMode::NoOther),
+        6 => Some(LockSharingMode::ReadOnly),
+        _ => match sharing {
+            Some(HirFileSharingMode::AllOther) => Some(LockSharingMode::AllOther),
+            Some(HirFileSharingMode::NoOther) => Some(LockSharingMode::NoOther),
+            Some(HirFileSharingMode::ReadOnly) => Some(LockSharingMode::ReadOnly),
+            None => None,
+        },
+    }
 }
 
 /// Maps HIR lock and sharing modes to `coblang-fileio` [`LockMode`].
@@ -1703,9 +2079,12 @@ fn convert_isam_segments(segs: &[HirKeySegment]) -> Result<Vec<KeySegmentSpec>> 
 /// * `lock` - Declared `LOCK MODE`.
 /// * `sharing` - Optional `SHARING WITH` mode.
 const fn map_lock_mode(lock: HirFileLockMode, sharing: Option<HirFileSharingMode>) -> LockMode {
-    if matches!(lock, HirFileLockMode::Exclusive)
-        || matches!(sharing, Some(HirFileSharingMode::NoOther))
-    {
+    let eff_sharing = map_sharing_mode(sharing, 0);
+    let is_excl_sharing = match eff_sharing {
+        Some(sh) => sh.is_exclusive(),
+        None => false,
+    };
+    if matches!(lock, HirFileLockMode::Exclusive) || is_excl_sharing {
         LockMode::Exclusive
     } else if matches!(lock, HirFileLockMode::Manual) {
         LockMode::Manual
@@ -1748,10 +2127,22 @@ fn execute_open_on_connector(
     if matches!(
         conn.spec.organization,
         HirFileOrganization::LineSequential | HirFileOrganization::Sequential
-    ) && let Ok(fresh) =
-        build_connector_engine(&conn.spec, &conn.ext, conn.lock_id, locks.clone())
-    {
-        conn.engine = fresh;
+    ) {
+        let _ = build_connector_engine(&conn.spec, &conn.ext, conn.lock_id, locks.clone()).map(
+            |fresh| {
+                conn.engine = fresh;
+                if let ConnectorEngine::Sequential(seq) = &mut conn.engine {
+                    let path_ovr =
+                        resolve_effective_io_override(&conn.spec.file_name, Some(&resolved_path));
+                    if path_ovr.is_mf_format.is_some() || path_ovr.is_advancing_type.is_some() {
+                        seq.config_mut().advancing_mode = path_ovr.resolve_advancing_mode(
+                            conn.ext.dialect == FileDialectProfile::MicroFocus,
+                            false,
+                        );
+                    }
+                }
+            },
+        );
     }
 
     if lin_vals.0 > 0
@@ -1767,19 +2158,23 @@ fn execute_open_on_connector(
         seq.set_next_linage_params(params);
     }
 
+    let eff_sharing = map_sharing_mode(conn.spec.sharing_mode, opt_code);
     let wants_exclusive = conn.spec.lock_mode == HirFileLockMode::Exclusive
-        || conn.spec.sharing_mode == Some(HirFileSharingMode::NoOther)
-        || matches!(opt_code, 3 | 5);
-    let wants_shared_only =
-        conn.spec.sharing_mode == Some(HirFileSharingMode::ReadOnly) || opt_code == 6;
+        || opt_code == 3
+        || eff_sharing.is_some_and(LockSharingMode::is_exclusive);
+    let os_wants_exclusive = wants_exclusive
+        || mode == OpenMode::Output
+        || (mode != OpenMode::Input
+            && conn.spec.lock_mode == HirFileLockMode::Default
+            && eff_sharing.is_none());
 
-    if wants_shared_only && mode != OpenMode::Input {
+    if opt_code == 6 && mode != OpenMode::Input {
         return FileStatusKind::OpenPermissionDenied37.code();
     }
 
     let existed_before = pipe_opt.is_none() && resolved_path.exists();
     let pre_lock = if existed_before {
-        match acquire_os_flock(&resolved_path, wants_exclusive) {
+        match acquire_os_flock(&resolved_path, os_wants_exclusive) {
             Ok(f) => Some(f),
             Err(code) => return code,
         }
@@ -1807,7 +2202,7 @@ fn execute_open_on_connector(
         mode,
         opt_code,
         existed_before,
-        wants_exclusive,
+        os_wants_exclusive,
         resolved_path,
         pipe_opt,
         pre_lock,
@@ -1887,6 +2282,24 @@ fn finalize_open_attempt(
     code
 }
 
+/// Environment lookup wrapper masking `COB_FILE_PATH` so multi-directory probing runs once.
+struct EnvWithoutCobFilePath;
+
+impl EnvLookup for EnvWithoutCobFilePath {
+    /// Delegates all variables except `COB_FILE_PATH` to [`RuntimeEnvLookup`].
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Environment variable name.
+    fn get_var(&self, name: &str) -> Option<String> {
+        if name == "COB_FILE_PATH" {
+            None
+        } else {
+            RuntimeEnvLookup.get_var(name)
+        }
+    }
+}
+
 /// Resolves a connector's `ASSIGN TO` path (and optional pipe / standard stream / concatenation) at `OPEN`.
 ///
 /// # Arguments
@@ -1900,42 +2313,32 @@ fn resolve_connector_open_path(
     mode: OpenMode,
 ) -> core::result::Result<(PathBuf, Option<PipeAttachment>), FileStatusCode> {
     let assign_src = build_assign_source_and_labels(conn, dyn_opt)?;
+    let orig_name = if conn.ext.dyn_storage == DynamicAssignStorageKind::UnsetImplicit {
+        conn.ext
+            .dyn_var_name
+            .clone()
+            .unwrap_or_else(|| conn.last_assign_label.clone())
+    } else {
+        conn.last_assign_label.clone()
+    };
     let mut cfg = AssignResolutionConfig::default();
-    if env_flag_disabled(&RuntimeEnvLookup, "COB_FILE_MAPPING") {
+    if env_flag_disabled(&RuntimeEnvLookup, "COB_FILE_MAPPING")
+        || conn.ext.dyn_storage == DynamicAssignStorageKind::UnsetImplicit
+    {
         cfg.literal_env_policy = LiteralEnvPolicy::LiteralOnly;
     }
 
-    let resolved = resolve_assign_target(&conn.spec.file_name, &assign_src, cfg, &RuntimeEnvLookup)
-        .map_err(|_| make_status_code(*b"31"))?;
-
-    if let AssignSource::ExternalName(ext_name) = &assign_src {
-        let mapped_s = match &resolved.target {
-            ResolvedAssignTarget::FilesystemPath(p) => p.to_string_lossy().into_owned(),
-            ResolvedAssignTarget::StandardDevice(_) | ResolvedAssignTarget::Pipe { .. } => {
-                ext_name.clone()
-            }
-        };
-        let from_env = matches!(
-            resolved.origin,
-            AssignResolutionOrigin::DdUpperEnv
-                | AssignResolutionOrigin::DdLowerEnv
-                | AssignResolutionOrigin::DirectEnv
-        );
-        if from_env && mapped_s != *ext_name {
-            conn.last_assign_display = format!("'{ext_name}' => {mapped_s}");
-        } else {
-            conn.last_assign_display = format!("'{ext_name}'");
-        }
-        conn.last_assign_label = mapped_s;
-    }
+    let resolved = resolve_assign_target(
+        &conn.spec.file_name,
+        &assign_src,
+        cfg,
+        &EnvWithoutCobFilePath,
+    )
+    .map_err(|_| make_status_code(*b"31"))?;
 
     match resolved.target {
         ResolvedAssignTarget::FilesystemPath(p) => {
             let p_str = p.to_string_lossy().into_owned();
-            if !matches!(assign_src, AssignSource::ExternalName(_)) {
-                conn.last_assign_label.clone_from(&p_str);
-                conn.last_assign_display = format!("'{p_str}'");
-            }
             if mode == OpenMode::Input
                 && matches!(
                     conn.spec.organization,
@@ -1943,6 +2346,12 @@ fn resolve_connector_open_path(
                 )
                 && let Some(parts) = split_concatenated_paths(&p_str, &RuntimeEnvLookup)
             {
+                conn.last_assign_label.clone_from(&p_str);
+                conn.last_assign_display = if p_str != orig_name && !orig_name.is_empty() {
+                    format!("'{orig_name}' => {p_str}")
+                } else {
+                    format!("'{p_str}'")
+                };
                 return build_concatenated_input_temp(conn, &parts);
             }
             let prefer_existing = matches!(mode, OpenMode::Input | OpenMode::Io);
@@ -1950,6 +2359,22 @@ fn resolve_connector_open_path(
                 resolve_cob_file_path_with_probe(&p, &RuntimeEnvLookup, prefer_existing, |cand| {
                     cand.exists()
                 });
+            let final_str = final_path.to_string_lossy().into_owned();
+            let was_mapped = matches!(
+                resolved.origin,
+                AssignResolutionOrigin::DdUpperEnv
+                    | AssignResolutionOrigin::DdLowerEnv
+                    | AssignResolutionOrigin::DirectEnv
+            ) || final_str != p_str
+                || (conn.ext.dyn_storage == DynamicAssignStorageKind::UnsetImplicit
+                    && final_str != orig_name);
+            conn.last_assign_label.clone_from(&final_str);
+            conn.last_assign_display =
+                if was_mapped && final_str != orig_name && !orig_name.is_empty() {
+                    format!("'{orig_name}' => {final_str}")
+                } else {
+                    format!("'{final_str}'")
+                };
             Ok((final_path, None))
         }
         ResolvedAssignTarget::StandardDevice(dev) => open_standard_stream_target(conn, dev, mode),
@@ -2183,25 +2608,7 @@ fn open_pipe_command_target(
                 return Err(FileStatusKind::OpenPermissionDenied37.code());
             }
             let cmd = command.trim_start_matches('>').trim();
-            if is_missing_local_command(cmd) {
-                return Err(FileStatusKind::OpenPermissionDenied37.code());
-            }
-            let child = Command::new("sh")
-                .args(["-c", cmd])
-                .stdin(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|_| FileStatusKind::OpenPermissionDenied37.code())?;
-            let tmp = make_temp_pipe_path("out");
-            fs::write(&tmp, b"").map_err(|_| FileStatusKind::PermanentError30.code())?;
-            Ok((
-                tmp.clone(),
-                Some(PipeAttachment::OutputCommand {
-                    temp_path: tmp,
-                    child,
-                    forwarded_bytes: 0,
-                }),
-            ))
+            spawn_output_pipe_attachment(cmd)
         }
         PipeDirection::BidirectionalCommand => {
             if mode == OpenMode::Input {
@@ -2219,52 +2626,72 @@ fn open_pipe_command_target(
                 ));
             }
             if mode == OpenMode::Io {
-                let mut child = Command::new("sh")
+                let child = Command::new("sh")
                     .args(["-c", command])
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .spawn()
                     .map_err(|_| FileStatusKind::OpenPermissionDenied37.code())?;
-                let Some(cout) = child.stdout.take() else {
-                    return Err(FileStatusKind::PermanentError30.code());
-                };
-                let tmp = make_temp_pipe_path("bidi");
-                fs::write(&tmp, b"").map_err(|_| FileStatusKind::PermanentError30.code())?;
-                return Ok((
-                    tmp.clone(),
-                    Some(PipeAttachment::BidirectionalCommand {
-                        temp_path: tmp,
-                        child,
-                        reader: BufReader::new(cout),
-                        forwarded_bytes: 0,
-                    }),
-                ));
+                return finish_bidi_pipe_open(child);
             }
-            if !matches!(mode, OpenMode::Output | OpenMode::Extend) {
-                return Err(FileStatusKind::OpenPermissionDenied37.code());
-            }
-            if is_missing_local_command(command) {
-                return Err(FileStatusKind::OpenPermissionDenied37.code());
-            }
-            let child = Command::new("sh")
-                .args(["-c", command])
-                .stdin(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|_| FileStatusKind::OpenPermissionDenied37.code())?;
-            let tmp = make_temp_pipe_path("out");
-            fs::write(&tmp, b"").map_err(|_| FileStatusKind::PermanentError30.code())?;
-            Ok((
-                tmp.clone(),
-                Some(PipeAttachment::OutputCommand {
-                    temp_path: tmp,
-                    child,
-                    forwarded_bytes: 0,
-                }),
-            ))
+            spawn_output_pipe_attachment(command)
         }
     }
+}
+
+/// Wraps a spawned bidirectional pipe child process into a [`PipeAttachment::BidirectionalCommand`].
+///
+/// # Arguments
+///
+/// * `child` - Spawned child process whose stdout must be piped.
+fn finish_bidi_pipe_open(
+    mut child: Child,
+) -> core::result::Result<(PathBuf, Option<PipeAttachment>), FileStatusCode> {
+    let Some(cout) = child.stdout.take() else {
+        let _ = child.wait();
+        return Err(FileStatusKind::PermanentError30.code());
+    };
+    let tmp = make_temp_pipe_path("bidi");
+    fs::write(&tmp, b"").map_err(|_| FileStatusKind::PermanentError30.code())?;
+    Ok((
+        tmp.clone(),
+        Some(PipeAttachment::BidirectionalCommand {
+            temp_path: tmp,
+            child,
+            reader: BufReader::new(cout),
+            forwarded_bytes: 0,
+        }),
+    ))
+}
+
+/// Spawns a write-direction shell pipe child process and creates its staging temp file.
+///
+/// # Arguments
+///
+/// * `cmd` - Shell command string to execute via `sh -c`.
+fn spawn_output_pipe_attachment(
+    cmd: &str,
+) -> core::result::Result<(PathBuf, Option<PipeAttachment>), FileStatusCode> {
+    if is_missing_local_command(cmd) {
+        return Err(FileStatusKind::OpenPermissionDenied37.code());
+    }
+    let child = Command::new("sh")
+        .args(["-c", cmd])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| FileStatusKind::OpenPermissionDenied37.code())?;
+    let tmp = make_temp_pipe_path("out");
+    fs::write(&tmp, b"").map_err(|_| FileStatusKind::PermanentError30.code())?;
+    Ok((
+        tmp.clone(),
+        Some(PipeAttachment::OutputCommand {
+            temp_path: tmp,
+            child,
+            forwarded_bytes: 0,
+        }),
+    ))
 }
 
 /// Checks whether the leading program token in `cmd` specifies an explicit path that does not exist.
@@ -2353,17 +2780,19 @@ fn open_isam_adapter(
     lock_id: FileConnectorId,
     exclusive: bool,
 ) -> FileStatusCode {
-    if !isam.file.is_open() && !isam.closed_with_lock {
-        isam.bound_path.clone_from(path);
-        isam.file = IsamFile::new_disk(
-            &isam.bound_path,
-            isam.schema.clone(),
-            isam.access_mode,
-            isam.optionality,
-        );
-    }
-    isam.file
-        .set_strict_keycheck(!env_flag_disabled(&RuntimeEnvLookup, "COB_KEYCHECK"));
+    isam.bound_path.clone_from(path);
+    isam.file = IsamFile::new_disk(
+        &isam.bound_path,
+        isam.schema.clone(),
+        isam.access_mode,
+        isam.optionality,
+    );
+    isam.file.set_duplicate_status_policy(isam.dup_policy);
+    let io_ovr = resolve_effective_io_override(&isam.file_name, Some(path));
+    let strict_kc = io_ovr
+        .keycheck
+        .unwrap_or_else(|| !env_flag_disabled(&RuntimeEnvLookup, "COB_KEYCHECK"));
+    isam.file.set_strict_keycheck(strict_kc);
     let reg_mode = if exclusive {
         LockMode::Exclusive
     } else {
@@ -2445,9 +2874,8 @@ fn close_managed_connector(
             };
             let kind = isam.file.close(isam_disp);
             isam.open_mode = None;
-            if let Some(p) = &conn.active_path {
-                locks.unregister_close(p, conn.lock_id);
-            }
+            let p = conn.active_path.as_deref().unwrap_or("".as_ref());
+            locks.unregister_close(p, conn.lock_id);
             if disp == CloseDisposition::NoRewind {
                 FileStatusKind::SuccessNonReel07.code()
             } else {
@@ -2456,7 +2884,7 @@ fn close_managed_connector(
         }
     };
     if disp != CloseDisposition::ReelUnit {
-        if disp == CloseDisposition::WithLock && is_status_success(code) {
+        if disp == CloseDisposition::WithLock {
             conn.closed_with_lock = true;
         }
         conn.active_mode = None;
@@ -2493,7 +2921,11 @@ fn close_engine_only(engine: &mut ConnectorEngine, disp: CloseDisposition) -> Fi
 /// * `pipe` - Active [`PipeAttachment`].
 fn sync_pipe_attachment(pipe: &mut PipeAttachment) {
     match pipe {
-        PipeAttachment::InputTemp { .. } => {}
+        PipeAttachment::InputTemp { .. }
+        | PipeAttachment::StandardStream {
+            device: StandardDevice::KeyboardStdin,
+            ..
+        } => {}
         PipeAttachment::OutputCommand {
             temp_path,
             child,
@@ -2505,12 +2937,11 @@ fn sync_pipe_attachment(pipe: &mut PipeAttachment) {
             forwarded_bytes,
             ..
         } => {
-            if let Ok(bytes) = fs::read(&*temp_path)
-                && let Some(delta) = bytes.get(*forwarded_bytes..)
-                && !delta.is_empty()
-            {
+            let bytes = fs::read(&*temp_path).unwrap_or_default();
+            let delta: Vec<u8> = bytes.iter().skip(*forwarded_bytes).copied().collect();
+            if !delta.is_empty() {
                 if let Some(sin) = child.stdin.as_mut() {
-                    let _ = sin.write_all(delta);
+                    let _ = sin.write_all(&delta);
                     let _ = sin.flush();
                 }
                 *forwarded_bytes = bytes.len();
@@ -2521,20 +2952,15 @@ fn sync_pipe_attachment(pipe: &mut PipeAttachment) {
             device,
             forwarded_bytes,
         } => {
-            if let Ok(bytes) = fs::read(&*temp_path)
-                && let Some(delta) = bytes.get(*forwarded_bytes..)
-                && !delta.is_empty()
-            {
-                match device {
-                    StandardDevice::DisplayStdout => {
-                        let _ = io::stdout().write_all(delta);
-                        let _ = io::stdout().flush();
-                    }
-                    StandardDevice::SyserrStderr => {
-                        let _ = io::stderr().write_all(delta);
-                        let _ = io::stderr().flush();
-                    }
-                    StandardDevice::KeyboardStdin => {}
+            let bytes = fs::read(&*temp_path).unwrap_or_default();
+            let delta: Vec<u8> = bytes.iter().skip(*forwarded_bytes).copied().collect();
+            if !delta.is_empty() {
+                if *device == StandardDevice::DisplayStdout {
+                    let _ = io::stdout().write_all(&delta);
+                    let _ = io::stdout().flush();
+                } else {
+                    let _ = io::stderr().write_all(&delta);
+                    let _ = io::stderr().flush();
                 }
                 *forwarded_bytes = bytes.len();
             }
@@ -2679,43 +3105,55 @@ fn try_read_special_pipe(
 ) -> Option<FileStatusCode> {
     match &mut conn.pipe {
         Some(PipeAttachment::BidirectionalCommand { child, reader, .. }) => {
-            if read_kind != 0 {
-                return Some(FileStatusKind::ReadWrongOpenMode47.code());
-            }
             drop(child.stdin.take());
-            let mut raw = Vec::new();
-            let Ok(n) = reader.read_until(b'\n', &mut raw) else {
-                return Some(FileStatusKind::PermanentError30.code());
-            };
-            if n == 0 {
-                return Some(FileStatusKind::AtEnd10.code());
-            }
-            let payload = strip_line_ending(&raw);
-            copy_record_into_fd(rec_buf, payload, pad);
-            *out_len = i64::try_from(payload.len().min(rec_buf.len())).unwrap_or(0);
-            Some(FileStatusKind::Success00.code())
+            Some(read_pipe_line_into_fd(
+                reader, rec_buf, pad, read_kind, out_len,
+            ))
         }
         Some(PipeAttachment::StandardStream {
             device: StandardDevice::KeyboardStdin,
             ..
         }) => {
-            if read_kind != 0 {
-                return Some(FileStatusKind::ReadWrongOpenMode47.code());
-            }
-            let mut raw = Vec::new();
-            let Ok(n) = io::stdin().lock().read_until(b'\n', &mut raw) else {
-                return Some(FileStatusKind::PermanentError30.code());
-            };
-            if n == 0 {
-                return Some(FileStatusKind::AtEnd10.code());
-            }
-            let payload = strip_line_ending(&raw);
-            copy_record_into_fd(rec_buf, payload, pad);
-            *out_len = i64::try_from(payload.len().min(rec_buf.len())).unwrap_or(0);
-            Some(FileStatusKind::Success00.code())
+            let stdin = io::stdin();
+            let mut guard = stdin.lock();
+            Some(read_pipe_line_into_fd(
+                &mut guard, rec_buf, pad, read_kind, out_len,
+            ))
         }
         _ => None,
     }
+}
+
+/// Reads a single `\n`-delimited line from `reader` into `rec_buf` for pipe or `STDIN` connectors.
+///
+/// # Arguments
+///
+/// * `reader` - Buffered line source.
+/// * `rec_buf` - Destination `FD` record buffer.
+/// * `pad` - Trailing pad byte.
+/// * `read_kind` - `0 = Next`.
+/// * `out_len` - Output actual record length.
+fn read_pipe_line_into_fd(
+    reader: &mut dyn io::BufRead,
+    rec_buf: &mut [u8],
+    pad: u8,
+    read_kind: i32,
+    out_len: &mut i64,
+) -> FileStatusCode {
+    if read_kind != 0 {
+        return FileStatusKind::ReadWrongOpenMode47.code();
+    }
+    let mut raw = Vec::new();
+    let Ok(n) = reader.read_until(b'\n', &mut raw) else {
+        return FileStatusKind::PermanentError30.code();
+    };
+    if n == 0 {
+        return FileStatusKind::AtEnd10.code();
+    }
+    let payload = strip_line_ending(&raw);
+    copy_record_into_fd(rec_buf, payload, pad);
+    *out_len = i64::try_from(payload.len().min(rec_buf.len())).unwrap_or(0);
+    FileStatusKind::Success00.code()
 }
 
 /// Strips a trailing `\r\n` or `\n` from `raw`.
@@ -2818,9 +3256,8 @@ fn execute_write_on_connector(
             .rposition(|&b| b != b' ')
             .map_or(0, |i| i + 1);
         if let Some(sin) = child.stdin.as_mut() {
-            if let Some(line_bytes) = rec_slice.get(..trimmed_end) {
-                let _ = sin.write_all(line_bytes);
-            }
+            let line_bytes: Vec<u8> = rec_slice.iter().take(trimmed_end).copied().collect();
+            let _ = sin.write_all(&line_bytes);
             let _ = sin.write_all(b"\n");
             let _ = sin.flush();
         }
@@ -2829,7 +3266,15 @@ fn execute_write_on_connector(
     let adv_spec = decode_advancing_spec(adv_kind, adv_count, conn.spec.print_mode);
     let status = match &mut conn.engine {
         ConnectorEngine::Sequential(seq) => {
-            let res = seq.write_record(rec_slice, adv_spec);
+            let seq_adv = if adv_kind == 0
+                && seq.config_mut().linage.is_none()
+                && seq.config_mut().advancing_mode != SequentialAdvancingMode::LineFeedPrinter
+            {
+                AdvancingSpec::NoneRaw
+            } else {
+                adv_spec
+            };
+            let res = seq.write_record(rec_slice, seq_adv);
             *out_eop = res.page_overflow == PageOverflowOutcome::EndOfPageReached;
             if let Some(lc) = res.linage_counter {
                 *out_lc = i64::try_from(lc).unwrap_or(-1);
@@ -2929,6 +3374,12 @@ fn execute_rewrite_on_connector(
             rel.rewrite_record(rk, rec_slice)
         }
         ConnectorEngine::Indexed(isam) => match isam.file.rewrite(rec_slice) {
+            Ok(FileStatusKind::RecordNotFound23)
+                if conn.ext.dialect == FileDialectProfile::MicroFocus
+                    && conn.spec.lock_mode == HirFileLockMode::Manual =>
+            {
+                FileStatusKind::InvalidKeySequence21.code()
+            }
             Ok(kind) => kind.code(),
             Err(_) => FileStatusKind::PermanentError30.code(),
         },
@@ -2980,6 +3431,28 @@ fn execute_delete_on_connector(
     status
 }
 
+/// Computes Micro Focus extended `[b'9', n]` status bytes on `OPEN` path errors (`9/009` bad directory, `9/021` `EISDIR`).
+///
+/// # Arguments
+///
+/// * `path` - Resolved physical path attempted by `OPEN`.
+#[must_use]
+fn mf_open_extended_status(path: &Path) -> Option<[u8; 2]> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    if path.is_dir() {
+        Some([b'9', 21])
+    } else if path
+        .parent()
+        .is_some_and(|par| !par.as_os_str().is_empty() && !par.is_dir())
+    {
+        Some([b'9', 9])
+    } else {
+        None
+    }
+}
+
 /// Executes physical `DELETE FILE` on `conn`, returning both raw 2-byte status (`'05'` or `[b'9', 13]`) and logical [`FileStatusCode`].
 ///
 /// # Arguments
@@ -2987,10 +3460,12 @@ fn execute_delete_on_connector(
 /// * `conn` - Target connector.
 /// * `dyn_opt` - Optional dynamic `ASSIGN` bytes.
 /// * `locks` - Intra-process [`FileLockRegistry`].
+/// * `tx_checkpoints` - Active transactional checkpoints (rejects uncommitted dirty files with `"37"`).
 fn execute_delete_physical(
     conn: &mut ManagedConnector,
     dyn_opt: Option<&[u8]>,
     locks: &FileLockRegistry,
+    tx_checkpoints: &BTreeMap<PathBuf, TxCheckpoint>,
 ) -> ([u8; 2], FileStatusCode) {
     if conn.active_mode.is_some() {
         let code = FileStatusKind::AlreadyOpen41.code();
@@ -3009,6 +3484,13 @@ fn execute_delete_physical(
         let code = FileStatusKind::OpenPermissionDenied37.code();
         return (*code.as_bytes(), code);
     }
+    if tx_checkpoints.get(&path).is_some_and(|cp| cp.dirty)
+        && conn.spec.lock_mode == HirFileLockMode::Manual
+        && conn.ext.dialect == FileDialectProfile::MicroFocus
+    {
+        let code = FileStatusKind::OpenPermissionDenied37.code();
+        return (*code.as_bytes(), code);
+    }
     if let coblang_fileio::LockOutcome::Denied(kind) =
         locks.register_open(&path, conn.lock_id, LockMode::Exclusive)
     {
@@ -3017,12 +3499,23 @@ fn execute_delete_physical(
     }
     locks.unregister_close(&path, conn.lock_id);
 
-    let missing_policy = if conn.ext.dialect == FileDialectProfile::MicroFocus {
+    let ov = resolve_effective_io_override(&conn.spec.file_name, Some(&path));
+    let is_mf = ov
+        .is_mf_format
+        .unwrap_or(conn.ext.dialect == FileDialectProfile::MicroFocus);
+    let missing_policy = if is_mf {
         DeleteFileMissingPolicy::MfExtended9_013
     } else {
         DeleteFileMissingPolicy::Status05
     };
     if !path.exists() {
+        if !is_mf
+            && conn.ext.dialect == FileDialectProfile::IsoStandard
+            && conn.spec.optionality == HirFileOptionality::Required
+        {
+            let code = FileStatusKind::FileNotFound35.code();
+            return (*code.as_bytes(), code);
+        }
         return match missing_policy {
             DeleteFileMissingPolicy::Status05 => {
                 let code = FileStatusKind::SuccessOptionalFile05.code();
@@ -3039,16 +3532,12 @@ fn execute_delete_physical(
         return (*code.as_bytes(), code);
     };
     release_os_flock(lf);
-    match fs::remove_file(&path) {
-        Ok(()) => {
-            let code = FileStatusKind::Success00.code();
-            (*code.as_bytes(), code)
-        }
-        Err(_) => {
-            let code = FileStatusKind::OpenPermissionDenied37.code();
-            (*code.as_bytes(), code)
-        }
-    }
+    let code = if fs::remove_file(&path).is_ok() {
+        FileStatusKind::Success00.code()
+    } else {
+        FileStatusKind::OpenPermissionDenied37.code()
+    };
+    (*code.as_bytes(), code)
 }
 
 /// Executes `START` (`FIRST`, `LAST`, or relational key positioning) on `conn`.
@@ -3076,12 +3565,7 @@ fn execute_start_on_connector(
             FileStatusKind::ReadWrongOpenMode47.code()
         }
         ConnectorEngine::Relative(rel) => match start_kind {
-            5 => {
-                let Ok(first_slot) = RelativeSlotKey::try_new(1) else {
-                    return FileStatusKind::RecordNotFound23.code();
-                };
-                rel.start(StartRelation::GreaterOrEqual, first_slot.get())
-            }
+            5 => rel.start(StartRelation::GreaterOrEqual, 1),
             6 => rel.start(StartRelation::LessOrEqual, u64::MAX / 4),
             _ => {
                 let raw_slot = u64::try_from(rel_key_in).unwrap_or(0);
@@ -3160,6 +3644,28 @@ fn execute_isam_start(
     let rel = decode_isam_start_relation(start_kind);
 
     match isam.file.start(kid, rel, prefix) {
+        Ok(FileStatusKind::RecordNotFound23)
+            if isam.is_gc_isam && rel == IsamStartRelation::Less =>
+        {
+            let use_col = kspec.applies_collation();
+            let lo_byte = if use_col {
+                find_collation_extreme_byte(isam.schema.collating(), false)
+            } else {
+                0
+            };
+            match isam
+                .file
+                .start(kid, IsamStartRelation::GreaterOrEqual, &[lo_byte])
+            {
+                Ok(st_kind) => {
+                    if st_kind.code().is_success() {
+                        isam.active_kor = key_idx;
+                    }
+                    st_kind.code()
+                }
+                Err(_) => FileStatusKind::PermanentError30.code(),
+            }
+        }
         Ok(st_kind) => {
             if st_kind.code().is_success() {
                 isam.active_kor = key_idx;
@@ -3249,8 +3755,8 @@ fn copy_record_into_fd(dst: &mut [u8], src: &[u8], pad_byte: u8) {
     for (d, &s) in dst.iter_mut().zip(src.iter().take(n)) {
         *d = s;
     }
-    if let Some(tail) = dst.get_mut(n..) {
-        tail.fill(pad_byte);
+    for d in dst.iter_mut().skip(n) {
+        *d = pad_byte;
     }
 }
 
@@ -3288,22 +3794,24 @@ fn record_fatal_error(st: &mut FileIoThreadState, conn_key: &str, code: FileStat
         let raw = rt.exceptions().exception_statement_31();
         String::from(String::from_utf8_lossy(&raw).trim())
     });
-    let (file_name, assign_label, extra_line) = if let Some(conn) = st.connectors.get_mut(conn_key)
-    {
-        (
-            conn.spec.file_name.clone(),
-            conn.last_assign_display.clone(),
-            conn.pending_diag_note.take(),
-        )
-    } else {
-        (String::from(conn_key), String::from("''"), None)
-    };
+    let (file_name, assign_label, extra_line, has_source_location) =
+        if let Some(conn) = st.connectors.get_mut(conn_key) {
+            (
+                conn.spec.file_name.clone(),
+                conn.last_assign_display.clone(),
+                conn.pending_diag_note.take(),
+                conn.ext.has_source_location,
+            )
+        } else {
+            (String::from(conn_key), String::from("''"), None, false)
+        };
     st.last_fatal = Some(FatalFileError {
         file_name,
         code,
         assign_label,
         verb_name,
         extra_line,
+        has_source_location,
     });
 }
 
@@ -3341,8 +3849,8 @@ fn finalize_post_io(
         .connectors
         .get(conn_key)
         .map_or_else(|| String::from(conn_key), |c| c.spec.file_name.clone());
-    if *code.as_bytes() != *b"00" && !has_status_item {
-        crate::m13_abi::note_io_exception(*code.as_bytes(), &file_name);
+    if *code.as_bytes() != *b"00" {
+        crate::m13_abi::record_io_exception_status(*code.as_bytes(), &file_name, !has_status_item);
     }
 
     if verb_flavor == 4 {
@@ -3352,17 +3860,8 @@ fn finalize_post_io(
             } else {
                 POST_IO_CONTINUE
             }
-        } else if has_on {
-            POST_IO_FIRE_INVALID_KEY
-        } else if is_status_success(code) {
-            POST_IO_CONTINUE
-        } else if let Some(decl_rc) = select_matching_declarative_rc(decl_mask, effective_mode) {
-            decl_rc
-        } else if has_status_item {
-            POST_IO_CONTINUE
         } else {
-            record_fatal_error(st, conn_key, code);
-            POST_IO_FATAL_ABORT
+            POST_IO_FIRE_INVALID_KEY
         };
     }
 
@@ -3574,5 +4073,2817 @@ fn resolve_isam_key_id(key_idx: u16) -> KeyIndexId {
         KeyIndexId::PRIMARY
     } else {
         KeyIndexId::alternate(key_idx - 1).unwrap_or(KeyIndexId::PRIMARY)
+    }
+}
+
+/// Emits a GnuCOBOL-compatible `libcob: [<site>: ]warning: <msg>` runtime diagnostic to `stderr`.
+///
+/// # Arguments
+///
+/// * `msg` - Warning text following `warning: `.
+fn emit_libcob_runtime_warning(msg: &str) {
+    let prefix = current_armed_io_site()
+        .or_else(crate::cob_lifecycle_abi::current_runtime_file_line)
+        .map_or_else(String::new, |s| format!("{s}: "));
+    let _ = writeln!(io::stderr(), "libcob: {prefix}warning: {msg}");
+    let _ = io::stderr().flush();
+}
+
+/// Emits `libcob: [<site>: ]warning: heap out of bounds <heap_id>` when `heap_id` is outside `1..=512`.
+///
+/// # Arguments
+///
+/// * `heap_id` - Candidate 1-based virtual file heap ID.
+fn check_vfile_heap_bounds(heap_id: u32) -> bool {
+    let max_id = u32::try_from(MAX_VFILE_HEAPS).unwrap_or(512);
+    if heap_id == 0 || heap_id > max_id {
+        emit_libcob_runtime_warning(&format!("heap out of bounds {heap_id}"));
+        false
+    } else {
+        true
+    }
+}
+
+/// Opens a virtual-memory heap file (`CBL_OPEN_VFILE`), writing the 1-based `u16` heap ID and 2-byte status.
+///
+/// # Arguments
+///
+/// * `heap_id_ptr` - Output pointer to a 2-byte native `u16` (`PIC 9(4) COMP-5`).
+/// * `status_ptr` - Output pointer to a 2-byte `PIC X(2)` status buffer (`"00"` or `"99"`).
+///
+/// # Safety
+///
+/// `heap_id_ptr` (when non-null) must be writable for 2 bytes, and `status_ptr` (when non-null)
+/// must be writable for 2 bytes.
+#[expect(
+    unsafe_code,
+    reason = "Audited `#[unsafe(no_mangle)]` `CBL_OPEN_VFILE` C-ABI entrypoint."
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CBL_OPEN_VFILE(heap_id_ptr: *mut u16, status_ptr: *mut u8) -> i32 {
+    if heap_id_ptr.is_null() || status_ptr.is_null() {
+        return -1;
+    }
+    let res = with_fileio_state_mut(|st| st.vfiles.open_vfile());
+    // SAFETY: Caller guarantees `heap_id_ptr` and `status_ptr` are writable for 2 bytes each.
+    unsafe {
+        heap_id_ptr.write_unaligned(res.heap_id);
+        std::ptr::copy_nonoverlapping(res.status_bytes.as_ptr(), status_ptr, 2);
+    }
+    res.return_code
+}
+
+/// Writes `length` bytes from `buf_ptr` at 64-bit `rel_addr` inside virtual heap `heap_id` (`CBL_GC_WRITE_VFILE64`).
+///
+/// # Arguments
+///
+/// * `heap_id` - 1-based virtual file heap identifier (`1..=512`).
+/// * `rel_addr` - 0-based 64-bit byte offset within the virtual file.
+/// * `length` - Number of bytes to write.
+/// * `buf_ptr` - Source record buffer pointer.
+///
+/// # Safety
+///
+/// When `length > 0` and `!buf_ptr.is_null()`, `buf_ptr` must be readable for `length` bytes.
+#[expect(
+    unsafe_code,
+    reason = "Audited `#[unsafe(no_mangle)]` `CBL_GC_WRITE_VFILE64` C-ABI entrypoint."
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CBL_GC_WRITE_VFILE64(
+    heap_id: u32,
+    rel_addr: u64,
+    length: u32,
+    buf_ptr: *const u8,
+) -> i32 {
+    if !check_vfile_heap_bounds(heap_id) {
+        return VFILE_HEAP_OUT_OF_BOUNDS;
+    }
+    let len = usize::try_from(length).unwrap_or(0);
+    if len > 0 && buf_ptr.is_null() {
+        return -1;
+    }
+    let slice: &[u8] = if len == 0 {
+        &[]
+    } else {
+        // SAFETY: `len > 0` and `buf_ptr` was checked non-null; caller guarantees readability.
+        unsafe { std::slice::from_raw_parts(buf_ptr, len) }
+    };
+    with_fileio_state_mut(|st| st.vfiles.write_vfile(heap_id, rel_addr, slice))
+}
+
+/// Writes `length` bytes from `buf_ptr` at 32-bit `rel_addr` inside virtual heap `heap_id` (`CBL_WRITE_VFILE`).
+///
+/// # Arguments
+///
+/// * `heap_id` - 1-based virtual file heap identifier (`1..=512`).
+/// * `rel_addr` - 0-based 32-bit byte offset within the virtual file.
+/// * `length` - Number of bytes to write.
+/// * `buf_ptr` - Source record buffer pointer.
+///
+/// # Safety
+///
+/// When `length > 0` and `!buf_ptr.is_null()`, `buf_ptr` must be readable for `length` bytes.
+#[expect(
+    unsafe_code,
+    reason = "Audited `#[unsafe(no_mangle)]` `CBL_WRITE_VFILE` C-ABI entrypoint."
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CBL_WRITE_VFILE(
+    heap_id: u32,
+    rel_addr: u32,
+    length: u32,
+    buf_ptr: *const u8,
+) -> i32 {
+    // SAFETY: Forwards exact validated pointer/length contract to `CBL_GC_WRITE_VFILE64`.
+    unsafe { CBL_GC_WRITE_VFILE64(heap_id, u64::from(rel_addr), length, buf_ptr) }
+}
+
+/// Reads `length` bytes into `buf_ptr` from 64-bit `rel_addr` inside virtual heap `heap_id` (`CBL_GC_READ_VFILE64`).
+///
+/// # Arguments
+///
+/// * `heap_id` - 1-based virtual file heap identifier (`1..=512`).
+/// * `rel_addr` - 0-based 64-bit byte offset within the virtual file.
+/// * `length` - Number of bytes to read.
+/// * `buf_ptr` - Destination record buffer pointer.
+///
+/// # Safety
+///
+/// When `length > 0` and `!buf_ptr.is_null()`, `buf_ptr` must be writable for `length` bytes.
+#[expect(
+    unsafe_code,
+    reason = "Audited `#[unsafe(no_mangle)]` `CBL_GC_READ_VFILE64` C-ABI entrypoint."
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CBL_GC_READ_VFILE64(
+    heap_id: u32,
+    rel_addr: u64,
+    length: u32,
+    buf_ptr: *mut u8,
+) -> i32 {
+    if !check_vfile_heap_bounds(heap_id) {
+        return VFILE_HEAP_OUT_OF_BOUNDS;
+    }
+    let len = usize::try_from(length).unwrap_or(0);
+    if len > 0 && buf_ptr.is_null() {
+        return -1;
+    }
+    let mut empty = [];
+    let slice: &mut [u8] = if len == 0 {
+        &mut empty
+    } else {
+        // SAFETY: `len > 0` and `buf_ptr` was checked non-null; caller guarantees writability.
+        unsafe { std::slice::from_raw_parts_mut(buf_ptr, len) }
+    };
+    with_fileio_state_mut(|st| st.vfiles.read_vfile(heap_id, rel_addr, slice))
+}
+
+/// Reads `length` bytes into `buf_ptr` from 32-bit `rel_addr` inside virtual heap `heap_id` (`CBL_READ_VFILE`).
+///
+/// # Arguments
+///
+/// * `heap_id` - 1-based virtual file heap identifier (`1..=512`).
+/// * `rel_addr` - 0-based 32-bit byte offset within the virtual file.
+/// * `length` - Number of bytes to read.
+/// * `buf_ptr` - Destination record buffer pointer.
+///
+/// # Safety
+///
+/// When `length > 0` and `!buf_ptr.is_null()`, `buf_ptr` must be writable for `length` bytes.
+#[expect(
+    unsafe_code,
+    reason = "Audited `#[unsafe(no_mangle)]` `CBL_READ_VFILE` C-ABI entrypoint."
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn CBL_READ_VFILE(
+    heap_id: u32,
+    rel_addr: u32,
+    length: u32,
+    buf_ptr: *mut u8,
+) -> i32 {
+    // SAFETY: Forwards exact validated pointer/length contract to `CBL_GC_READ_VFILE64`.
+    unsafe { CBL_GC_READ_VFILE64(heap_id, u64::from(rel_addr), length, buf_ptr) }
+}
+
+/// Closes virtual heap `heap_id` (`CBL_CLOSE_VFILE`), freeing its backing buffer.
+///
+/// # Arguments
+///
+/// * `heap_id` - 1-based virtual file heap identifier (`1..=512`).
+#[expect(
+    unsafe_code,
+    reason = "Audited `#[unsafe(no_mangle)]` `CBL_CLOSE_VFILE` C-ABI entrypoint."
+)]
+#[unsafe(no_mangle)]
+pub extern "C" fn CBL_CLOSE_VFILE(heap_id: u32) -> i32 {
+    if !check_vfile_heap_bounds(heap_id) {
+        return VFILE_HEAP_OUT_OF_BOUNDS;
+    }
+    with_fileio_state_mut(|st| st.vfiles.close_vfile(heap_id))
+}
+
+/// Returns `true` when `COB_TRACE_IO` or per-file `IO_<NAME>=trace` is active for `conn`.
+///
+/// # Arguments
+///
+/// * `conn` - Active or opening [`ManagedConnector`].
+fn is_connector_trace_enabled(conn: &ManagedConnector) -> bool {
+    let ov = resolve_effective_io_override(&conn.spec.file_name, conn.active_path.as_deref());
+    ov.trace_io
+        .unwrap_or_else(|| env_flag_enabled(&RuntimeEnvLookup, "COB_TRACE_IO"))
+}
+
+/// Appends formatted `COB_TRACE_IO` text to `COB_TRACE_FILE` (or `stderr` when unset).
+///
+/// # Arguments
+///
+/// * `ev` - Structured [`IoTraceEvent`] to format and emit.
+fn emit_io_trace(ev: &IoTraceEvent<'_>) {
+    let text = format_io_trace_entry(ev);
+    if let Some(trace_path) = RuntimeEnvLookup
+        .get_var("COB_TRACE_FILE")
+        .map(|s| String::from(s.trim()))
+        .filter(|s| !s.is_empty())
+        && let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&trace_path)
+    {
+        let _ = f.write_all(text.as_bytes());
+        let _ = f.flush();
+        return;
+    }
+    let _ = io::stderr().write_all(text.as_bytes());
+    let _ = io::stderr().flush();
+}
+
+/// Returns whether key `key_idx` (`0 = primary`, `1.. = alternate`) uses alphanumeric collation.
+///
+/// # Arguments
+///
+/// * `conn` - Active [`ManagedConnector`].
+/// * `key_idx` - 0-based key slot.
+fn key_applies_collation(conn: &ManagedConnector, key_idx: u16) -> bool {
+    if key_idx == 0 {
+        conn.ext.primary_apply_collation
+    } else {
+        conn.ext
+            .alt_apply_collation
+            .get(usize::from(key_idx - 1))
+            .copied()
+            .unwrap_or(true)
+    }
+}
+
+/// Emits a `COB_TRACE_IO` `OPEN` line when tracing is active on `conn`.
+///
+/// # Arguments
+///
+/// * `conn` - Connector that just processed `OPEN`.
+/// * `mode` - Requested [`OpenMode`].
+/// * `code` - Resulting [`FileStatusCode`].
+fn maybe_trace_open(conn: &ManagedConnector, mode: OpenMode, code: FileStatusCode) {
+    if !is_connector_trace_enabled(conn) {
+        return;
+    }
+    let op_label = match mode {
+        OpenMode::Input => "OPEN INPUT",
+        OpenMode::Output => "OPEN OUTPUT",
+        OpenMode::Io => "OPEN I_O",
+        OpenMode::Extend => "OPEN EXTEND",
+    };
+    emit_io_trace(&IoTraceEvent {
+        op_label,
+        file_name: &conn.spec.file_name,
+        open_target: Some(conn.last_assign_label.as_str()),
+        status: code,
+        record: None,
+        key_info: IoTraceKeyInfo::None,
+    });
+}
+
+/// Emits a `COB_TRACE_IO` `READ` line (with record and key/slot details) when tracing is active.
+///
+/// # Arguments
+///
+/// * `conn` - Active [`ManagedConnector`].
+/// * `read_kind` - `0 = Next`, `1 = Previous`, `2 = Random`.
+/// * `key_idx` - 0-based key index.
+/// * `explicit_key` - Optional explicit key slice.
+/// * `rec_buf` - Destination record buffer.
+/// * `rel_info` - `(staged_len, rel_key_in, staged_rel)` tuple.
+/// * `code` - Resulting [`FileStatusCode`].
+fn maybe_trace_read(
+    conn: &ManagedConnector,
+    read_kind: i32,
+    key_idx: u16,
+    explicit_key: Option<&[u8]>,
+    rec_buf: &[u8],
+    rel_info: (i64, i64, i64),
+    code: FileStatusCode,
+) {
+    if !is_connector_trace_enabled(conn) {
+        return;
+    }
+    let (staged_len, rel_key_in, staged_rel) = rel_info;
+    let op_label = if read_kind == 2 {
+        "READ"
+    } else {
+        "READ Sequential"
+    };
+    let record = if is_status_success(code) {
+        let len = usize::try_from(staged_len)
+            .unwrap_or(rec_buf.len())
+            .min(rec_buf.len());
+        rec_buf.get(..len)
+    } else {
+        None
+    };
+    let extracted_key;
+    let key_info = match conn.spec.organization {
+        HirFileOrganization::Relative if read_kind == 2 || is_status_success(code) => {
+            let slot_val = if staged_rel > 0 {
+                staged_rel
+            } else {
+                rel_key_in.max(0)
+            };
+            IoTraceKeyInfo::RelativeSlot {
+                slot: u64::try_from(slot_val).unwrap_or(0),
+                digits: conn.spec.relative_key_digits,
+            }
+        }
+        HirFileOrganization::Indexed if read_kind == 2 => {
+            extracted_key = explicit_key
+                .map(<[u8]>::to_vec)
+                .or_else(|| extract_extfh_key_from_record(conn, key_idx, 0, rec_buf))
+                .unwrap_or_default();
+            IoTraceKeyInfo::IndexedKey {
+                raw: &extracted_key,
+                is_numeric: !key_applies_collation(conn, key_idx),
+            }
+        }
+        _ => IoTraceKeyInfo::None,
+    };
+    emit_io_trace(&IoTraceEvent {
+        op_label,
+        file_name: &conn.spec.file_name,
+        open_target: None,
+        status: code,
+        record,
+        key_info,
+    });
+}
+
+/// Emits a `COB_TRACE_IO` `WRITE` line when tracing is active on `conn`.
+///
+/// # Arguments
+///
+/// * `conn` - Active [`ManagedConnector`].
+/// * `rec_slice` - Written record payload.
+/// * `rel_key_in` - Input `RELATIVE KEY` value.
+/// * `staged_rel` - Output `RELATIVE KEY` value.
+/// * `code` - Resulting [`FileStatusCode`].
+fn maybe_trace_write(
+    conn: &ManagedConnector,
+    rec_slice: &[u8],
+    rel_key_in: i64,
+    staged_rel: i64,
+    code: FileStatusCode,
+) {
+    if !is_connector_trace_enabled(conn) {
+        return;
+    }
+    let key_info = if conn.spec.organization == HirFileOrganization::Relative {
+        let slot_val = if staged_rel > 0 {
+            staged_rel
+        } else {
+            rel_key_in.max(0)
+        };
+        IoTraceKeyInfo::RelativeSlot {
+            slot: u64::try_from(slot_val).unwrap_or(0),
+            digits: conn.spec.relative_key_digits,
+        }
+    } else {
+        IoTraceKeyInfo::None
+    };
+    emit_io_trace(&IoTraceEvent {
+        op_label: "WRITE",
+        file_name: &conn.spec.file_name,
+        open_target: None,
+        status: code,
+        record: Some(rec_slice),
+        key_info,
+    });
+}
+
+/// Emits a `COB_TRACE_IO` `REWRITE` line when tracing is active on `conn`.
+///
+/// # Arguments
+///
+/// * `conn` - Active [`ManagedConnector`].
+/// * `rec_slice` - Replacement record payload.
+/// * `rel_key_in` - Input `RELATIVE KEY` value.
+/// * `code` - Resulting [`FileStatusCode`].
+fn maybe_trace_rewrite(
+    conn: &ManagedConnector,
+    rec_slice: &[u8],
+    rel_key_in: i64,
+    code: FileStatusCode,
+) {
+    if !is_connector_trace_enabled(conn) {
+        return;
+    }
+    let key_info = if conn.spec.organization == HirFileOrganization::Relative
+        && conn.spec.access_mode != HirFileAccessMode::Sequential
+    {
+        IoTraceKeyInfo::RelativeSlot {
+            slot: u64::try_from(rel_key_in.max(0)).unwrap_or(0),
+            digits: conn.spec.relative_key_digits,
+        }
+    } else {
+        IoTraceKeyInfo::None
+    };
+    emit_io_trace(&IoTraceEvent {
+        op_label: "REWRITE",
+        file_name: &conn.spec.file_name,
+        open_target: None,
+        status: code,
+        record: Some(rec_slice),
+        key_info,
+    });
+}
+
+/// Emits a `COB_TRACE_IO` `DELETE` line when tracing is active on `conn`.
+///
+/// # Arguments
+///
+/// * `conn` - Active [`ManagedConnector`].
+/// * `rec_slice` - Current `FD` record buffer.
+/// * `rel_key_in` - Input `RELATIVE KEY` value.
+/// * `code` - Resulting [`FileStatusCode`].
+fn maybe_trace_delete(
+    conn: &ManagedConnector,
+    rec_slice: &[u8],
+    rel_key_in: i64,
+    code: FileStatusCode,
+) {
+    if !is_connector_trace_enabled(conn) {
+        return;
+    }
+    let extracted_key;
+    let key_info = if conn.spec.organization == HirFileOrganization::Relative
+        && conn.spec.access_mode != HirFileAccessMode::Sequential
+    {
+        IoTraceKeyInfo::RelativeSlot {
+            slot: u64::try_from(rel_key_in.max(0)).unwrap_or(0),
+            digits: conn.spec.relative_key_digits,
+        }
+    } else if conn.spec.organization == HirFileOrganization::Indexed
+        && conn.spec.access_mode != HirFileAccessMode::Sequential
+    {
+        extracted_key = extract_extfh_key_from_record(conn, 0, 0, rec_slice).unwrap_or_default();
+        IoTraceKeyInfo::IndexedKey {
+            raw: &extracted_key,
+            is_numeric: !key_applies_collation(conn, 0),
+        }
+    } else {
+        IoTraceKeyInfo::None
+    };
+    emit_io_trace(&IoTraceEvent {
+        op_label: "DELETE",
+        file_name: &conn.spec.file_name,
+        open_target: None,
+        status: code,
+        record: None,
+        key_info,
+    });
+}
+
+/// Emits a `COB_TRACE_IO` `START` line when tracing is active on `conn`.
+///
+/// # Arguments
+///
+/// * `conn` - Active [`ManagedConnector`].
+/// * `key_idx` - 0-based key index.
+/// * `explicit_key` - Optional explicit key prefix.
+/// * `key_len` - Explicit key byte length (`0` when full key).
+/// * `rec_slice` - Current `FD` record buffer.
+/// * `rel_key_in` - Input `RELATIVE KEY` value.
+/// * `code` - Resulting [`FileStatusCode`].
+fn maybe_trace_start(
+    conn: &ManagedConnector,
+    key_idx: u16,
+    explicit_key: Option<&[u8]>,
+    key_len: usize,
+    rec_slice: &[u8],
+    rel_key_in: i64,
+    code: FileStatusCode,
+) {
+    if !is_connector_trace_enabled(conn) {
+        return;
+    }
+    let extracted_key;
+    let key_info = match conn.spec.organization {
+        HirFileOrganization::Relative => IoTraceKeyInfo::RelativeSlot {
+            slot: u64::try_from(rel_key_in.max(0)).unwrap_or(0),
+            digits: conn.spec.relative_key_digits,
+        },
+        HirFileOrganization::Indexed => {
+            extracted_key = explicit_key
+                .map(<[u8]>::to_vec)
+                .or_else(|| {
+                    extract_extfh_key_from_record(
+                        conn,
+                        key_idx,
+                        u16::try_from(key_len).unwrap_or(0),
+                        rec_slice,
+                    )
+                })
+                .unwrap_or_default();
+            IoTraceKeyInfo::IndexedKey {
+                raw: &extracted_key,
+                is_numeric: !key_applies_collation(conn, key_idx),
+            }
+        }
+        _ => IoTraceKeyInfo::None,
+    };
+    emit_io_trace(&IoTraceEvent {
+        op_label: "START",
+        file_name: &conn.spec.file_name,
+        open_target: None,
+        status: code,
+        record: None,
+        key_info,
+    });
+}
+
+/// Reads argument `idx` from a `(argc, argv)` dynamic `CALL` thunk frame, returning `0` when absent.
+///
+/// # Arguments
+///
+/// * `param_count` - Argument count.
+/// * `param_words` - Unpacked `usize` argument word buffer.
+/// * `idx` - 0-based argument slot.
+///
+/// # Safety
+///
+/// When `param_words` is non-null and `param_count > 0`, `param_words` must be readable for `param_count` `usize` words.
+#[expect(
+    unsafe_code,
+    reason = "Reads bounds-checked `usize` argument word from `CobolThunkFn` frame."
+)]
+unsafe fn thunk_arg_word(param_count: i32, param_words: *const usize, idx: usize) -> usize {
+    let count = usize::try_from(param_count).unwrap_or(0);
+    if param_words.is_null() || idx >= count {
+        0
+    } else {
+        // SAFETY: `idx < count` and caller guarantees `param_words` spans `count` words.
+        unsafe { *param_words.add(idx) }
+    }
+}
+
+/// Zero-arg fallback C function pointer for [`coblang_dynload::ResolvedEntrySymbol::from_thunk`].
+extern "C" fn zero_arg_noop() -> i32 {
+    0
+}
+
+/// Dynamic `CALL "CBL_OC_COMMIT"` thunk.
+///
+/// # Arguments
+///
+/// * `_param_count` - Unused parameter count.
+/// * `_param_words` - Unused parameter array.
+extern "C" fn thunk_cbl_oc_commit(_param_count: i32, _param_words: *const usize) -> i64 {
+    i64::from(CBL_OC_COMMIT())
+}
+
+/// Dynamic `CALL "CBL_OC_ROLLBACK"` thunk.
+///
+/// # Arguments
+///
+/// * `_param_count` - Unused parameter count.
+/// * `_param_words` - Unused parameter array.
+extern "C" fn thunk_cbl_oc_rollback(_param_count: i32, _param_words: *const usize) -> i64 {
+    i64::from(CBL_OC_ROLLBACK())
+}
+
+/// Dynamic `CALL "EXTFH"` thunk forwarding `(opcode_ptr, fcd_ptr)` to [`EXTFH`].
+///
+/// # Arguments
+///
+/// * `param_count` - Argument count.
+/// * `param_words` - Argument pointer words.
+#[expect(
+    unsafe_code,
+    reason = "Forwards dynamic `CALL \"EXTFH\"` pointers to `EXTFH`."
+)]
+extern "C" fn thunk_extfh(param_count: i32, param_words: *const usize) -> i64 {
+    // SAFETY: `param_words` is unpacked by `coblang_rt_call_invoke` from caller `USING` descriptors.
+    unsafe {
+        let op_ptr =
+            core::ptr::with_exposed_provenance::<u8>(thunk_arg_word(param_count, param_words, 0));
+        let fcd_ptr = core::ptr::with_exposed_provenance_mut::<u8>(thunk_arg_word(
+            param_count,
+            param_words,
+            1,
+        ));
+        i64::from(EXTFH(op_ptr, fcd_ptr))
+    }
+}
+
+/// Dynamic `CALL "CBL_OPEN_VFILE"` thunk.
+///
+/// # Arguments
+///
+/// * `param_count` - Argument count.
+/// * `param_words` - Argument pointer words.
+#[expect(
+    unsafe_code,
+    reason = "Forwards dynamic `CALL \"CBL_OPEN_VFILE\"` pointers."
+)]
+extern "C" fn thunk_cbl_open_vfile(param_count: i32, param_words: *const usize) -> i64 {
+    // SAFETY: `param_words` holds caller `BY REFERENCE` pointers.
+    unsafe {
+        let hid_ptr = core::ptr::with_exposed_provenance_mut::<u16>(thunk_arg_word(
+            param_count,
+            param_words,
+            0,
+        ));
+        let st_ptr = core::ptr::with_exposed_provenance_mut::<u8>(thunk_arg_word(
+            param_count,
+            param_words,
+            1,
+        ));
+        i64::from(CBL_OPEN_VFILE(hid_ptr, st_ptr))
+    }
+}
+
+/// Dynamic `CALL "CBL_WRITE_VFILE"` thunk.
+///
+/// # Arguments
+///
+/// * `param_count` - Argument count.
+/// * `param_words` - Argument words (`heap_id`, `rel_addr`, `length`, `buf_ptr`).
+#[expect(
+    unsafe_code,
+    reason = "Forwards dynamic `CALL \"CBL_WRITE_VFILE\"` arguments."
+)]
+extern "C" fn thunk_cbl_write_vfile(param_count: i32, param_words: *const usize) -> i64 {
+    // SAFETY: `param_words` holds `BY VALUE` scalars and `BY REFERENCE` buffer pointer.
+    unsafe {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "32-bit VFILE ABI scalar parameter."
+        )]
+        let hid = thunk_arg_word(param_count, param_words, 0) as u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "32-bit VFILE ABI offset parameter."
+        )]
+        let rel = thunk_arg_word(param_count, param_words, 1) as u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "32-bit VFILE ABI length parameter."
+        )]
+        let len = thunk_arg_word(param_count, param_words, 2) as u32;
+        let buf =
+            core::ptr::with_exposed_provenance::<u8>(thunk_arg_word(param_count, param_words, 3));
+        i64::from(CBL_WRITE_VFILE(hid, rel, len, buf))
+    }
+}
+
+/// Dynamic `CALL "CBL_READ_VFILE"` thunk.
+///
+/// # Arguments
+///
+/// * `param_count` - Argument count.
+/// * `param_words` - Argument words (`heap_id`, `rel_addr`, `length`, `buf_ptr`).
+#[expect(
+    unsafe_code,
+    reason = "Forwards dynamic `CALL \"CBL_READ_VFILE\"` arguments."
+)]
+extern "C" fn thunk_cbl_read_vfile(param_count: i32, param_words: *const usize) -> i64 {
+    // SAFETY: `param_words` holds `BY VALUE` scalars and `BY REFERENCE` buffer pointer.
+    unsafe {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "32-bit VFILE ABI scalar parameter."
+        )]
+        let hid = thunk_arg_word(param_count, param_words, 0) as u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "32-bit VFILE ABI offset parameter."
+        )]
+        let rel = thunk_arg_word(param_count, param_words, 1) as u32;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "32-bit VFILE ABI length parameter."
+        )]
+        let len = thunk_arg_word(param_count, param_words, 2) as u32;
+        let buf = core::ptr::with_exposed_provenance_mut::<u8>(thunk_arg_word(
+            param_count,
+            param_words,
+            3,
+        ));
+        i64::from(CBL_READ_VFILE(hid, rel, len, buf))
+    }
+}
+
+/// Dynamic `CALL "CBL_CLOSE_VFILE"` thunk.
+///
+/// # Arguments
+///
+/// * `param_count` - Argument count.
+/// * `param_words` - Argument words (`heap_id`).
+#[expect(
+    unsafe_code,
+    reason = "Reads `heap_id` word for `CALL \"CBL_CLOSE_VFILE\"`."
+)]
+extern "C" fn thunk_cbl_close_vfile(param_count: i32, param_words: *const usize) -> i64 {
+    // SAFETY: `param_words` holds `BY VALUE` scalar `heap_id`.
+    let word = unsafe { thunk_arg_word(param_count, param_words, 0) };
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "32-bit VFILE ABI scalar parameter."
+    )]
+    let hid = word as u32;
+    i64::from(CBL_CLOSE_VFILE(hid))
+}
+
+/// Dynamic `CALL "CBL_GC_WRITE_VFILE64"` thunk.
+///
+/// # Arguments
+///
+/// * `param_count` - Argument count.
+/// * `param_words` - Argument words (`heap_id`, `rel_addr`, `length`, `buf_ptr`).
+#[expect(
+    unsafe_code,
+    reason = "Forwards dynamic `CALL \"CBL_GC_WRITE_VFILE64\"` arguments."
+)]
+extern "C" fn thunk_cbl_gc_write_vfile64(param_count: i32, param_words: *const usize) -> i64 {
+    // SAFETY: `param_words` holds `BY VALUE` scalars and `BY REFERENCE` buffer pointer.
+    unsafe {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "32-bit VFILE ABI scalar parameter."
+        )]
+        let hid = thunk_arg_word(param_count, param_words, 0) as u32;
+        let rel = thunk_arg_word(param_count, param_words, 1) as u64;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "32-bit VFILE ABI length parameter."
+        )]
+        let len = thunk_arg_word(param_count, param_words, 2) as u32;
+        let buf =
+            core::ptr::with_exposed_provenance::<u8>(thunk_arg_word(param_count, param_words, 3));
+        i64::from(CBL_GC_WRITE_VFILE64(hid, rel, len, buf))
+    }
+}
+
+/// Dynamic `CALL "CBL_GC_READ_VFILE64"` thunk.
+///
+/// # Arguments
+///
+/// * `param_count` - Argument count.
+/// * `param_words` - Argument words (`heap_id`, `rel_addr`, `length`, `buf_ptr`).
+#[expect(
+    unsafe_code,
+    reason = "Forwards dynamic `CALL \"CBL_GC_READ_VFILE64\"` arguments."
+)]
+extern "C" fn thunk_cbl_gc_read_vfile64(param_count: i32, param_words: *const usize) -> i64 {
+    // SAFETY: `param_words` holds `BY VALUE` scalars and `BY REFERENCE` buffer pointer.
+    unsafe {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "32-bit VFILE ABI scalar parameter."
+        )]
+        let hid = thunk_arg_word(param_count, param_words, 0) as u32;
+        let rel = thunk_arg_word(param_count, param_words, 1) as u64;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "32-bit VFILE ABI length parameter."
+        )]
+        let len = thunk_arg_word(param_count, param_words, 2) as u32;
+        let buf = core::ptr::with_exposed_provenance_mut::<u8>(thunk_arg_word(
+            param_count,
+            param_words,
+            3,
+        ));
+        i64::from(CBL_GC_READ_VFILE64(hid, rel, len, buf))
+    }
+}
+
+/// Registers `CBL_OC_COMMIT`, `CBL_OC_ROLLBACK`, `EXTFH`, and `CBL_*_VFILE*` in
+/// [`coblang_dynload::register_in_binary_module`] so dynamic `CALL` resolution succeeds even when
+/// static archive dead-stripping elides unreferenced C symbols.
+pub fn register_fileio_builtin_symbols() {
+    use coblang_dynload::{CobolThunkFn, ResolvedEntrySymbol, register_in_binary_module};
+    let table: &[(&str, extern "C" fn() -> i32, CobolThunkFn)] = &[
+        ("CBL_OC_COMMIT", CBL_OC_COMMIT, thunk_cbl_oc_commit),
+        ("CBL_OC_ROLLBACK", CBL_OC_ROLLBACK, thunk_cbl_oc_rollback),
+        ("EXTFH", zero_arg_noop, thunk_extfh),
+        ("COB_EXTFH", zero_arg_noop, thunk_extfh),
+        ("CBL_OPEN_VFILE", zero_arg_noop, thunk_cbl_open_vfile),
+        ("CBL_WRITE_VFILE", zero_arg_noop, thunk_cbl_write_vfile),
+        ("CBL_READ_VFILE", zero_arg_noop, thunk_cbl_read_vfile),
+        ("CBL_CLOSE_VFILE", zero_arg_noop, thunk_cbl_close_vfile),
+        (
+            "CBL_GC_WRITE_VFILE64",
+            zero_arg_noop,
+            thunk_cbl_gc_write_vfile64,
+        ),
+        (
+            "CBL_GC_READ_VFILE64",
+            zero_arg_noop,
+            thunk_cbl_gc_read_vfile64,
+        ),
+    ];
+    for &(name, entry_fn, thunk) in table {
+        register_in_binary_module(name, ResolvedEntrySymbol::from_thunk(entry_fn, thunk, None));
+    }
+}
+
+/// Process-startup initializer invoked automatically via `__DATA,__mod_init_func` / `.init_array`.
+extern "C" fn init_fileio_builtin_symbols() {
+    register_fileio_builtin_symbols();
+}
+
+/// Linker-retained constructor pointer ensuring [`init_fileio_builtin_symbols`] runs before `main()`.
+#[used]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[expect(
+    unsafe_code,
+    reason = "Standard Mach-O `__DATA,__mod_init_func` / ELF `.init_array` function pointer."
+)]
+static FILEIO_BUILTIN_INIT: extern "C" fn() = init_fileio_builtin_symbols;
+
+/// Callable External File Handler (`EXTFH`) C-ABI entrypoint supporting `FCD2` (`100`/`124` bytes)
+/// and `FCD3` (`216` bytes) control blocks across `LINE SEQUENTIAL`, `SEQUENTIAL`, `RELATIVE`,
+/// and `INDEXED` organizations.
+///
+/// # Arguments
+///
+/// * `opcode_ptr` - Pointer to a 2-byte `[hi, lo]` operation code (`0xFAxx` or `0x0006`/`0x0007`).
+/// * `fcd_ptr` - Pointer to a mutable `FCD2` or `FCD3` control block.
+///
+/// # Safety
+///
+/// When non-null, `opcode_ptr` must be readable for 2 bytes and `fcd_ptr` must be readable and
+/// writable for the byte length of its declared FCD version (`>= 100` for `FCD2`, `>= 216` for `FCD3`),
+/// with any non-null embedded `record_addr`, `filename_addr`, `key_def_addr`, and `col_seq_addr`
+/// pointers valid for their declared byte spans.
+#[expect(
+    unsafe_code,
+    reason = "Audited `#[unsafe(no_mangle)]` `EXTFH` C-ABI entrypoint."
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn EXTFH(opcode_ptr: *const u8, fcd_ptr: *mut u8) -> i32 {
+    if opcode_ptr.is_null() || fcd_ptr.is_null() {
+        return -1;
+    }
+    let op_bytes = {
+        // SAFETY: `opcode_ptr` was checked non-null and points to 2 opcode bytes per EXTFH ABI.
+        let s = unsafe { std::slice::from_raw_parts(opcode_ptr, 2) };
+        [
+            s.first().copied().unwrap_or(0),
+            s.get(1).copied().unwrap_or(0),
+        ]
+    };
+    let header_slice = {
+        // SAFETY: `fcd_ptr` is non-null; leading 6 bytes hold status, length, and version.
+        unsafe { std::slice::from_raw_parts(fcd_ptr, 6) }
+    };
+    let fcd_len =
+        DecodedFcd::required_byte_len(header_slice).unwrap_or(coblang_fileio::FCD3_BYTE_LEN);
+    // SAFETY: Caller guarantees `fcd_ptr` spans at least `fcd_len` bytes for its version.
+    let fcd_raw = unsafe { std::slice::from_raw_parts_mut(fcd_ptr, fcd_len) };
+    // SAFETY: `fcd_raw` spans `fcd_len` writable bytes and `op_bytes` is copied by value.
+    unsafe { dispatch_raw_extfh_slice(op_bytes, fcd_raw) }
+}
+
+/// Decodes `fcd_raw` and `op_bytes`, executes the operation, and writes status/lengths back into `fcd_raw`.
+///
+/// # Arguments
+///
+/// * `op_bytes` - 2-byte `[hi, lo]` `EXTFH` operation code.
+/// * `fcd_raw` - Mutable `FCD2`/`FCD3` byte slice.
+///
+/// # Safety
+///
+/// Any non-zero pointer addresses inside `fcd_raw` must be valid for their declared lengths.
+#[expect(
+    unsafe_code,
+    reason = "Forwards decoded FCD containing caller pointer words to `dispatch_extfh_op`."
+)]
+unsafe fn dispatch_raw_extfh_slice(op_bytes: [u8; 2], fcd_raw: &mut [u8]) -> i32 {
+    let Ok(mut fcd) = DecodedFcd::decode(fcd_raw) else {
+        return -1;
+    };
+    let Ok(op) = ExtfhOp::decode(op_bytes) else {
+        fcd.status = *b"30";
+        let _ = fcd.write_back(fcd_raw);
+        return 0;
+    };
+
+    // SAFETY: Embedded pointers inside `fcd` are validated against declared lengths inside `dispatch_extfh_op`.
+    unsafe { dispatch_extfh_op(op, &mut fcd) };
+    let _ = fcd.write_back(fcd_raw);
+    0
+}
+
+/// Dispatches a decoded [`ExtfhOp`] against `fcd`, updating `fcd`'s output fields in place.
+///
+/// # Arguments
+///
+/// * `op` - Decoded [`ExtfhOp`].
+/// * `fcd` - Decoded [`DecodedFcd`] snapshot updated with status, lengths, keys, and handle.
+///
+/// # Safety
+///
+/// Non-zero pointer addresses inside `fcd` must be valid for their declared lengths.
+#[expect(
+    unsafe_code,
+    reason = "Dereferences caller-supplied FCD filename, record, KDB, and collating pointers."
+)]
+unsafe fn dispatch_extfh_op(op: ExtfhOp, fcd: &mut DecodedFcd) {
+    match op {
+        ExtfhOp::Commit => {
+            let _ = CBL_OC_COMMIT();
+            fcd.status = *b"00";
+        }
+        ExtfhOp::Rollback => {
+            let _ = CBL_OC_ROLLBACK();
+            fcd.status = *b"00";
+        }
+        ExtfhOp::GetInfo => {
+            // SAFETY: Reads filename and writes KDB buffer according to `fcd` addresses/lengths.
+            unsafe { extfh_query_file_info(fcd) };
+        }
+        ExtfhOp::DeleteFile => {
+            // SAFETY: Reads `fcd.filename_addr` when non-zero.
+            let Some(raw_name) = (unsafe { read_extfh_filename(fcd) }) else {
+                emit_libcob_runtime_warning("ERROR: EXTFH called with no filename pointer");
+                fcd.status = [b'9', 141];
+                return;
+            };
+            let path = resolve_extfh_filesystem_path(&raw_name, true);
+            fcd.status = if path.exists() {
+                if fs::remove_file(&path).is_ok() {
+                    *b"00"
+                } else {
+                    *b"30"
+                }
+            } else {
+                *b"05"
+            };
+        }
+        ExtfhOp::Open(mode) => {
+            // SAFETY: Reads filename, KDB, and collating pointers from `fcd`.
+            unsafe { extfh_open_session(mode, fcd) };
+        }
+        ExtfhOp::Close(disp) => {
+            with_fileio_state_mut(|st| {
+                if fcd.open_mode.is_none() {
+                    fcd.status = *b"42";
+                    return;
+                }
+                let Some(mut conn) = st.extfh_sessions.remove(&fcd.handle_addr) else {
+                    fcd.status = *b"42";
+                    return;
+                };
+                let code = close_managed_connector(&mut conn, disp, &st.locks);
+                fcd.status = *code.as_bytes();
+                fcd.open_mode = None;
+                fcd.handle_addr = 0;
+            });
+        }
+        ExtfhOp::Flush | ExtfhOp::Unlock => {
+            with_fileio_state_mut(|st| {
+                let locks = st.locks.clone();
+                let Some(conn) = st.extfh_sessions.get_mut(&fcd.handle_addr) else {
+                    fcd.status = *b"42";
+                    return;
+                };
+                flush_connector_buffers(&mut conn.engine);
+                if op == ExtfhOp::Unlock {
+                    let p = conn.active_path.as_deref().unwrap_or("".as_ref());
+                    locks.release_all_record_locks(p, conn.lock_id);
+                    if let ConnectorEngine::Relative(rel) = &mut conn.engine {
+                        let _ = rel.unlock_records();
+                    }
+                }
+                fcd.status = *b"00";
+            });
+        }
+        ExtfhOp::ReadNext | ExtfhOp::ReadPrevious | ExtfhOp::ReadRandom => {
+            // SAFETY: Writes into `fcd.record_addr` up to `max_rec_len`.
+            unsafe { extfh_read_session(op, fcd) };
+        }
+        ExtfhOp::Write => {
+            // SAFETY: Reads from `fcd.record_addr` up to `write_len`.
+            unsafe { extfh_write_session(fcd) };
+        }
+        ExtfhOp::Rewrite => {
+            // SAFETY: Reads from `fcd.record_addr` up to `write_len`.
+            unsafe { extfh_rewrite_session(fcd) };
+        }
+        ExtfhOp::Delete => {
+            // SAFETY: Reads from `fcd.record_addr` when random delete requires primary key.
+            unsafe { extfh_delete_session(fcd) };
+        }
+        ExtfhOp::Start(rel) => {
+            // SAFETY: Reads key bytes from `fcd.record_addr`.
+            unsafe { extfh_start_session(rel, fcd) };
+        }
+    }
+}
+
+/// Converts an `FCD` 64-bit address word into a read-only `*const u8` via exposed provenance.
+///
+/// # Arguments
+///
+/// * `addr` - 64-bit pointer word decoded from an `FCD2`/`FCD3` block.
+fn fcd_const_ptr(addr: u64) -> *const u8 {
+    core::ptr::with_exposed_provenance(usize::try_from(addr).unwrap_or(0))
+}
+
+/// Converts an `FCD` 64-bit address word into a mutable `*mut u8` via exposed provenance.
+///
+/// # Arguments
+///
+/// * `addr` - 64-bit pointer word decoded from an `FCD2`/`FCD3` block.
+fn fcd_mut_ptr(addr: u64) -> *mut u8 {
+    core::ptr::with_exposed_provenance_mut(usize::try_from(addr).unwrap_or(0))
+}
+
+/// Reads and trims the filename string pointed to by `fcd.filename_addr` (`None` if pointer is `0`).
+///
+/// # Arguments
+///
+/// * `fcd` - Decoded [`DecodedFcd`].
+///
+/// # Safety
+///
+/// When `fcd.filename_addr != 0`, it must be readable for `fcd.filename_len` bytes (or up to 256 bytes if `0`).
+#[expect(
+    unsafe_code,
+    reason = "Reads caller-supplied filename buffer from `fcd.filename_addr`."
+)]
+unsafe fn read_extfh_filename(fcd: &DecodedFcd) -> Option<String> {
+    if fcd.filename_addr == 0 {
+        return None;
+    }
+    let ptr = fcd_const_ptr(fcd.filename_addr);
+    let cap = if fcd.filename_len > 0 {
+        usize::from(fcd.filename_len)
+    } else {
+        256
+    };
+    // SAFETY: Caller guarantees `ptr` is readable for `cap` bytes.
+    let raw = unsafe { std::slice::from_raw_parts(ptr, cap) };
+    let nul_cut = raw
+        .iter()
+        .position(|&b| b == 0)
+        .and_then(|i| raw.get(..i))
+        .unwrap_or(raw);
+    let text = String::from_utf8_lossy(nul_cut);
+    Some(String::from(text.trim()))
+}
+
+/// Resolves an `EXTFH` filename through `DD_<NAME>` / `COB_FILE_PATH` environment mapping.
+///
+/// # Arguments
+///
+/// * `raw_name` - Trimmed filename extracted from `fcd-filename-address`.
+/// * `prefer_existing` - Whether `COB_FILE_PATH` probes existing files (`INPUT`/`I-O`/`GETINFO`).
+fn resolve_extfh_filesystem_path(raw_name: &str, prefer_existing: bool) -> PathBuf {
+    let cfg = AssignResolutionConfig {
+        prefix_policy: coblang_fileio::AssignPrefixPolicy::StripMainframePrefix,
+        literal_env_policy: LiteralEnvPolicy::CheckEnvWhenBareName,
+    };
+    let src = AssignSource::ExternalName(String::from(raw_name));
+    match resolve_assign_target("EXTFH", &src, cfg, &EnvWithoutCobFilePath) {
+        Ok(res) => match res.target {
+            ResolvedAssignTarget::FilesystemPath(p) => {
+                resolve_cob_file_path_with_probe(&p, &RuntimeEnvLookup, prefer_existing, |c| {
+                    c.exists()
+                })
+            }
+            ResolvedAssignTarget::Pipe { command, .. } => PathBuf::from(command),
+            ResolvedAssignTarget::StandardDevice(_) => PathBuf::from(raw_name),
+        },
+        Err(_) => PathBuf::from(raw_name),
+    }
+}
+
+/// Handles `0x0006` (`ExtfhOp::GetInfo` / `OP-QUERY-FILE`) by inspecting an existing ISAM header.
+///
+/// # Arguments
+///
+/// * `fcd` - Decoded [`DecodedFcd`] populated with record lengths, organization, and KDB keys.
+///
+/// # Safety
+///
+/// `fcd.filename_addr` and `fcd.key_def_addr` (when non-zero) must point to valid caller buffers.
+#[expect(
+    unsafe_code,
+    reason = "Populates caller KDB buffer at `fcd.key_def_addr`."
+)]
+unsafe fn extfh_query_file_info(fcd: &mut DecodedFcd) {
+    // SAFETY: Validated non-zero filename pointer read.
+    let Some(raw_name) = (unsafe { read_extfh_filename(fcd) }) else {
+        emit_libcob_runtime_warning("ERROR: EXTFH called with no filename pointer");
+        fcd.status = [b'9', 141];
+        return;
+    };
+    let path = resolve_extfh_filesystem_path(&raw_name, true);
+    if !path.exists() {
+        fcd.status = *b"35";
+        return;
+    }
+    let Ok(io) = DiskPageIo::open_existing(&path, DiskAccessPerm::ReadOnly) else {
+        fcd.status = *b"30";
+        return;
+    };
+    let Ok(pager) = Pager::open_existing(Box::new(io)) else {
+        fcd.status = *b"30";
+        return;
+    };
+    let schema = pager.header().schema.clone();
+    fcd.organization = FileOrganization::Indexed;
+    fcd.min_rec_len = schema.record_bounds().min_bytes();
+    fcd.max_rec_len = schema.record_bounds().max_bytes();
+    if fcd.key_def_addr != 0 {
+        let kdb_ptr = fcd_mut_ptr(fcd.key_def_addr);
+        // SAFETY: Leading 2 bytes of KDB hold `KDB-LEN` in big-endian `COMP-X`.
+        let hdr = unsafe { std::slice::from_raw_parts(kdb_ptr, 2) };
+        let declared_len = usize::from(u16::from_be_bytes([
+            hdr.first().copied().unwrap_or(0),
+            hdr.get(1).copied().unwrap_or(0),
+        ]));
+        let mut entries = Vec::with_capacity(1 + schema.alternate_keys().len());
+        entries.push(isam_key_to_kdb(schema.primary_key(), false));
+        for alt in schema.alternate_keys() {
+            entries.push(isam_key_to_kdb(alt, true));
+        }
+        let needed: usize = 14
+            + entries.len() * 16
+            + entries
+                .iter()
+                .map(|e| e.components.len() * 10)
+                .sum::<usize>();
+        let cap = declared_len.max(needed);
+        // SAFETY: Caller allocated KDB block of `cap` bytes at `kdb_ptr`.
+        let kdb_slice = unsafe { std::slice::from_raw_parts_mut(kdb_ptr, cap) };
+        let _ = encode_kdb_block(&entries, kdb_slice);
+    }
+    fcd.status = *b"00";
+}
+
+/// Converts a persisted [`KeySpec`] into a [`KdbKeyEntry`] for `OP-QUERY-FILE` (`0x0006`).
+///
+/// # Arguments
+///
+/// * `ks` - Persisted ISAM [`KeySpec`].
+/// * `is_alt` - `true` for alternate keys (`allow_duplicates` propagated).
+fn isam_key_to_kdb(ks: &KeySpec, is_alt: bool) -> KdbKeyEntry {
+    let suppress_char = match ks.suppression() {
+        KeySuppression::None => None,
+        KeySuppression::WhenAllByte(ch) => Some(*ch),
+        KeySuppression::WhenExactPadded(b) => b.first().copied(),
+    };
+    KdbKeyEntry {
+        allow_duplicates: is_alt && ks.duplicates() == DuplicateKeyPolicy::AllowedFifo,
+        suppress_char,
+        is_numeric: !ks.applies_collation(),
+        components: ks
+            .segments()
+            .iter()
+            .map(|seg| KdbComponent {
+                offset: seg.offset(),
+                length: seg.length(),
+            })
+            .collect(),
+    }
+}
+
+/// Resolved `INDEXED` key layout `(primary_segments, alternate_keys, primary_col, alt_cols)` for `EXTFH`.
+type ExtfhResolvedKeys = (
+    Vec<HirKeySegment>,
+    Vec<coblang_rt_core::fileio_wire::WireAltKey>,
+    bool,
+    Vec<bool>,
+);
+
+/// Reads an on-disk `COBLISAM` header at `resolved_path` to populate missing key and record metadata.
+///
+/// # Arguments
+///
+/// * `resolved_path` - Existing ISAM file path on disk.
+/// * `min_rec` - Mutable minimum record length updated when `0`.
+/// * `max_rec` - Mutable maximum record length updated when `0`.
+fn load_extfh_keys_from_existing_isam(
+    resolved_path: &Path,
+    min_rec: &mut u32,
+    max_rec: &mut u32,
+) -> Option<ExtfhResolvedKeys> {
+    if !resolved_path.exists() {
+        return None;
+    }
+    let io = DiskPageIo::open_existing(resolved_path, DiskAccessPerm::ReadOnly).ok()?;
+    let pager = Pager::open_existing(Box::new(io)).ok()?;
+    let schema = pager.header().schema.clone();
+    if *max_rec == 0 {
+        *max_rec = schema.record_bounds().max_bytes();
+    }
+    if *min_rec == 0 {
+        *min_rec = schema.record_bounds().min_bytes();
+    }
+    let primary_apply_col = schema.primary_key().applies_collation();
+    let primary_segs = schema
+        .primary_key()
+        .segments()
+        .iter()
+        .map(|s| HirKeySegment {
+            offset: s.offset(),
+            length: s.length(),
+        })
+        .collect();
+    let mut alt_keys = Vec::new();
+    let mut alt_apply_col = Vec::new();
+    for ak in schema.alternate_keys() {
+        alt_apply_col.push(ak.applies_collation());
+        alt_keys.push(coblang_rt_core::fileio_wire::WireAltKey {
+            segments: ak
+                .segments()
+                .iter()
+                .map(|s| HirKeySegment {
+                    offset: s.offset(),
+                    length: s.length(),
+                })
+                .collect(),
+            duplicates: if ak.duplicates() == DuplicateKeyPolicy::AllowedFifo {
+                HirDuplicateKeyPolicy::WithDuplicates
+            } else {
+                HirDuplicateKeyPolicy::Unique
+            },
+            suppression: match ak.suppression() {
+                KeySuppression::None => None,
+                KeySuppression::WhenAllByte(ch) => Some(HirAltKeySuppression::WhenAllByte(*ch)),
+                KeySuppression::WhenExactPadded(b) => {
+                    Some(HirAltKeySuppression::WhenExactBytes(b.clone()))
+                }
+            },
+        });
+    }
+    Some((primary_segs, alt_keys, primary_apply_col, alt_apply_col))
+}
+
+/// Resolves primary and alternate key specifications from `fcd.key_def_addr` or existing ISAM header.
+///
+/// # Arguments
+///
+/// * `fcd` - Decoded [`DecodedFcd`].
+/// * `resolved_path` - Resolved physical path on disk.
+/// * `min_rec` - Mutable minimum record length updated from header when `0`.
+/// * `max_rec` - Mutable maximum record length updated from header when `0`.
+///
+/// # Safety
+///
+/// When `fcd.key_def_addr != 0`, it must point to a valid caller KDB buffer.
+#[expect(
+    unsafe_code,
+    reason = "Reads caller-supplied KDB block at `fcd.key_def_addr` during EXTFH OPEN."
+)]
+unsafe fn resolve_extfh_indexed_keys(
+    fcd: &DecodedFcd,
+    resolved_path: &Path,
+    min_rec: &mut u32,
+    max_rec: &mut u32,
+) -> ExtfhResolvedKeys {
+    let mut primary_segs = Vec::new();
+    let mut alt_keys = Vec::new();
+    let mut primary_apply_col = true;
+    let mut alt_apply_col = Vec::new();
+
+    if fcd.key_def_addr != 0 {
+        let kdb_ptr = fcd_const_ptr(fcd.key_def_addr);
+        // SAFETY: Read KDB header (14 bytes) first to compute exact KDB span.
+        let hdr = unsafe { std::slice::from_raw_parts(kdb_ptr, 14) };
+        let declared_len = usize::from(u16::from_be_bytes([
+            hdr.first().copied().unwrap_or(0),
+            hdr.get(1).copied().unwrap_or(0),
+        ]));
+        let nkeys = usize::from(u16::from_be_bytes([
+            hdr.get(6).copied().unwrap_or(0),
+            hdr.get(7).copied().unwrap_or(0),
+        ]));
+        let span = declared_len.max(14 + nkeys * 64).min(8192);
+        // SAFETY: Caller supplies KDB block at `kdb_ptr`.
+        let kdb_bytes = unsafe { std::slice::from_raw_parts(kdb_ptr, span) };
+        if let Ok(kdb_entries) = parse_kdb_block(kdb_bytes) {
+            for (idx, ke) in kdb_entries.into_iter().enumerate() {
+                let segs: Vec<HirKeySegment> = ke
+                    .components
+                    .into_iter()
+                    .map(|c| HirKeySegment {
+                        offset: c.offset,
+                        length: c.length,
+                    })
+                    .collect();
+                if idx == 0 {
+                    primary_apply_col = !ke.is_numeric;
+                    primary_segs = segs;
+                } else {
+                    alt_apply_col.push(!ke.is_numeric);
+                    alt_keys.push(coblang_rt_core::fileio_wire::WireAltKey {
+                        segments: segs,
+                        duplicates: if ke.allow_duplicates {
+                            HirDuplicateKeyPolicy::WithDuplicates
+                        } else {
+                            HirDuplicateKeyPolicy::Unique
+                        },
+                        suppression: ke.suppress_char.map(HirAltKeySuppression::WhenAllByte),
+                    });
+                }
+            }
+        }
+    }
+    if primary_segs.is_empty()
+        && let Some(loaded) = load_extfh_keys_from_existing_isam(resolved_path, min_rec, max_rec)
+    {
+        return loaded;
+    }
+    if primary_segs.is_empty() {
+        let key_len = u32::from(fcd.effective_key_len).max(1);
+        primary_segs.push(HirKeySegment {
+            offset: 0,
+            length: key_len,
+        });
+    }
+    (primary_segs, alt_keys, primary_apply_col, alt_apply_col)
+}
+
+/// Builds `(FileConnectorWireSpec, FileConnectorWireExt)` for an `EXTFH` `OPEN` request.
+///
+/// # Arguments
+///
+/// * `fcd` - Decoded [`DecodedFcd`].
+/// * `raw_name` - Trimmed logical/physical filename.
+/// * `bounds` - `(rec_fmt, min_rec, max_rec)`.
+/// * `collating_ranks` - Optional 256-byte collating rank table.
+/// * `keys` - Resolved [`ExtfhResolvedKeys`].
+fn build_extfh_wire_specs(
+    fcd: &DecodedFcd,
+    raw_name: String,
+    bounds: (HirRecordFormat, u32, u32),
+    collating_ranks: Option<&[u8; 256]>,
+    keys: ExtfhResolvedKeys,
+) -> (FileConnectorWireSpec, FileConnectorWireExt) {
+    let (rec_fmt, min_rec, max_rec) = bounds;
+    let (primary_segs, alt_keys, primary_apply_col, alt_apply_col) = keys;
+    let wire_spec = FileConnectorWireSpec {
+        identity: WireConnectorIdentity::External(format!("EXTFH:{raw_name}")),
+        file_name: raw_name.clone(),
+        organization: match fcd.organization {
+            FileOrganization::Sequential => HirFileOrganization::Sequential,
+            FileOrganization::LineSequential => HirFileOrganization::LineSequential,
+            FileOrganization::Relative => HirFileOrganization::Relative,
+            FileOrganization::Indexed => HirFileOrganization::Indexed,
+        },
+        access_mode: match fcd.organization {
+            FileOrganization::Sequential | FileOrganization::LineSequential => {
+                HirFileAccessMode::Sequential
+            }
+            FileOrganization::Relative | FileOrganization::Indexed => match fcd.access_mode {
+                AccessMode::Sequential => HirFileAccessMode::Sequential,
+                AccessMode::Random => HirFileAccessMode::Random,
+                AccessMode::Dynamic => HirFileAccessMode::Dynamic,
+            },
+        },
+        optionality: match fcd.optionality {
+            FileOptionality::Required => HirFileOptionality::Required,
+            FileOptionality::Optional => HirFileOptionality::Optional,
+        },
+        assign: WireAssignKind::EnvOrLiteral(raw_name),
+        record_format: rec_fmt,
+        min_record_bytes: min_rec,
+        max_record_bytes: max_rec,
+        relative_key_digits: 9,
+        lock_mode: HirFileLockMode::Manual,
+        sharing_mode: None,
+        padding_byte: b' ',
+        print_mode: HirPrintAdvancingMode::RawBinary,
+        collating_ranks: collating_ranks.copied(),
+        primary_key_segments: primary_segs,
+        alternate_keys: alt_keys,
+    };
+    let wire_ext = FileConnectorWireExt {
+        dialect: FileDialectProfile::GnuStandard,
+        dyn_storage: DynamicAssignStorageKind::None,
+        dyn_var_name: None,
+        primary_apply_collation: primary_apply_col,
+        alt_apply_collation: alt_apply_col,
+        has_source_location: false,
+    };
+    (wire_spec, wire_ext)
+}
+
+/// Opens a new `EXTFH` session for `mode` and registers its opaque handle in `extfh_sessions`.
+///
+/// # Arguments
+///
+/// * `mode` - Requested [`OpenMode`].
+/// * `fcd` - Decoded [`DecodedFcd`].
+///
+/// # Safety
+///
+/// Non-zero pointers in `fcd` (`filename_addr`, `key_def_addr`, `col_seq_addr`) must be valid.
+#[expect(
+    unsafe_code,
+    reason = "Reads caller-supplied filename, KDB, and collating buffers during EXTFH OPEN."
+)]
+unsafe fn extfh_open_session(mode: OpenMode, fcd: &mut DecodedFcd) {
+    if fcd.open_mode.is_some()
+        && fcd.handle_addr != 0
+        && with_fileio_state(|st| st.extfh_sessions.contains_key(&fcd.handle_addr))
+    {
+        fcd.status = *b"41";
+        return;
+    }
+    // SAFETY: Validated non-zero filename pointer read.
+    let Some(raw_name) = (unsafe { read_extfh_filename(fcd) }) else {
+        emit_libcob_runtime_warning("ERROR: EXTFH called with no filename pointer");
+        fcd.status = [b'9', 141];
+        return;
+    };
+    if raw_name.is_empty() {
+        fcd.status = *b"31";
+        return;
+    }
+
+    let prefer_existing = matches!(mode, OpenMode::Input | OpenMode::Io);
+    let resolved_path = resolve_extfh_filesystem_path(&raw_name, prefer_existing);
+    let mut max_rec = if fcd.max_rec_len == 0 {
+        fcd.current_rec_len
+    } else {
+        fcd.max_rec_len
+    };
+    let mut min_rec = fcd.min_rec_len;
+    let keys = if fcd.organization == FileOrganization::Indexed {
+        // SAFETY: Caller guarantees non-zero `fcd.key_def_addr` points to a valid KDB buffer.
+        unsafe { resolve_extfh_indexed_keys(fcd, &resolved_path, &mut min_rec, &mut max_rec) }
+    } else {
+        (Vec::new(), Vec::new(), true, Vec::new())
+    };
+
+    max_rec = max_rec.max(1);
+    let rec_fmt = if fcd.is_fixed {
+        min_rec = max_rec;
+        HirRecordFormat::Fixed
+    } else {
+        if min_rec == 0 || min_rec > max_rec {
+            min_rec = 1;
+        }
+        HirRecordFormat::Varying
+    };
+    let collating_ranks = (fcd.col_seq_addr != 0).then(|| {
+        let cptr = fcd_const_ptr(fcd.col_seq_addr);
+        // SAFETY: Non-zero `col_seq_addr` points to a 256-byte collating rank table.
+        let s = unsafe { std::slice::from_raw_parts(cptr, 256) };
+        let mut arr = [0_u8; 256];
+        arr.copy_from_slice(s);
+        arr
+    });
+    let (wire_spec, wire_ext) = build_extfh_wire_specs(
+        fcd,
+        raw_name,
+        (rec_fmt, min_rec, max_rec),
+        collating_ranks.as_ref(),
+        keys,
+    );
+    finish_extfh_open_session(mode, fcd, wire_spec, wire_ext, min_rec, max_rec);
+}
+
+/// Allocates, opens, and registers an `EXTFH` [`ManagedConnector`] inside `extfh_sessions`.
+///
+/// # Arguments
+///
+/// * `mode` - Requested [`OpenMode`].
+/// * `fcd` - Decoded [`DecodedFcd`] updated in place.
+/// * `wire_spec` - Synthesized [`FileConnectorWireSpec`].
+/// * `wire_ext` - Synthesized [`FileConnectorWireExt`].
+/// * `min_rec` - Effective minimum record byte length.
+/// * `max_rec` - Effective maximum record byte length.
+fn finish_extfh_open_session(
+    mode: OpenMode,
+    fcd: &mut DecodedFcd,
+    wire_spec: FileConnectorWireSpec,
+    wire_ext: FileConnectorWireExt,
+    min_rec: u32,
+    max_rec: u32,
+) {
+    with_fileio_state_mut(|st| {
+        let cid = FileConnectorId::new(st.next_id);
+        st.next_id = st.next_id.saturating_add(1);
+        let Ok(engine) = build_connector_engine(&wire_spec, &wire_ext, cid, st.locks.clone())
+        else {
+            fcd.status = *b"30";
+            return;
+        };
+        let mut conn = ManagedConnector {
+            lock_id: cid,
+            spec: wire_spec,
+            ext: wire_ext,
+            engine,
+            active_mode: None,
+            active_path: None,
+            last_assign_label: String::new(),
+            last_assign_display: String::from("''"),
+            pending_diag_note: None,
+            os_lock_file: None,
+            pipe: None,
+            closed_with_lock: false,
+            last_code: FileStatusKind::Success00.code(),
+        };
+        let mut dummy_lc = None;
+        let code = execute_open_on_connector(
+            &mut conn,
+            None,
+            mode,
+            0,
+            (0, 0, 0, 0),
+            &st.locks,
+            &mut dummy_lc,
+        );
+        fcd.status = *code.as_bytes();
+        if is_status_success(code) {
+            let p = conn.active_path.as_deref().unwrap_or("".as_ref());
+            record_tx_open_baseline(&mut st.tx_checkpoints, &conn.spec.file_name, p, mode);
+            let handle = st.next_extfh_handle;
+            st.next_extfh_handle = st.next_extfh_handle.saturating_add(1);
+            fcd.open_mode = Some(mode);
+            fcd.handle_addr = handle;
+            fcd.max_rec_len = max_rec;
+            if fcd.is_fixed {
+                fcd.min_rec_len = min_rec;
+                fcd.current_rec_len = max_rec;
+            }
+            st.extfh_sessions.insert(handle, conn);
+        }
+    });
+}
+
+/// Executes `READ` (`Next`, `Previous`, or `Random`) on an open `EXTFH` session.
+///
+/// # Arguments
+///
+/// * `op` - Read [`ExtfhOp`] variant.
+/// * `fcd` - Decoded [`DecodedFcd`].
+///
+/// # Safety
+///
+/// `fcd.record_addr` (when non-zero) must be writable for `max_rec_len` bytes.
+#[expect(
+    unsafe_code,
+    reason = "Populates caller record buffer at `fcd.record_addr` during EXTFH READ."
+)]
+unsafe fn extfh_read_session(op: ExtfhOp, fcd: &mut DecodedFcd) {
+    with_fileio_state_mut(|st| {
+        st.clear_staging();
+        let Some(conn) = st.extfh_sessions.get_mut(&fcd.handle_addr) else {
+            fcd.status = *b"47";
+            return;
+        };
+        let cap =
+            usize::try_from(fcd.max_rec_len.max(conn.spec.max_record_bytes).max(1)).unwrap_or(1);
+        if fcd.record_addr == 0 {
+            fcd.status = *b"30";
+            return;
+        }
+        let rec_ptr = fcd_mut_ptr(fcd.record_addr);
+        // SAFETY: Caller guarantees `rec_ptr` spans at least `cap` bytes.
+        let rec_slice = unsafe { std::slice::from_raw_parts_mut(rec_ptr, cap) };
+        let read_kind = match op {
+            ExtfhOp::ReadNext => 0,
+            ExtfhOp::ReadPrevious => 1,
+            _ => 2,
+        };
+        let mut staged_len = -1_i64;
+        let mut staged_rel = -1_i64;
+        let rel_in = i64::try_from(fcd.relative_key).unwrap_or(0);
+        let key_slice_vec = if read_kind == 2 && fcd.effective_key_len > 0 {
+            extract_extfh_key_from_record(conn, fcd.key_id, fcd.effective_key_len, rec_slice)
+        } else {
+            None
+        };
+        let code = execute_read_on_connector(
+            conn,
+            rec_slice,
+            read_kind,
+            fcd.key_id,
+            key_slice_vec.as_deref(),
+            rel_in,
+            ReadLockPolicy::DefaultLock,
+            &mut staged_len,
+            &mut staged_rel,
+        );
+        fcd.status = *code.as_bytes();
+        if is_status_success(code) {
+            fcd.current_rec_len = u32::try_from(staged_len).unwrap_or(fcd.current_rec_len);
+            if let Ok(rk) = u64::try_from(staged_rel) {
+                fcd.relative_key = rk;
+            }
+        }
+    });
+}
+
+/// Executes `WRITE` on an open `EXTFH` session.
+///
+/// # Arguments
+///
+/// * `fcd` - Decoded [`DecodedFcd`].
+///
+/// # Safety
+///
+/// `fcd.record_addr` (when non-zero) must be readable for the record write length.
+#[expect(
+    unsafe_code,
+    reason = "Reads caller record buffer at `fcd.record_addr` during EXTFH WRITE."
+)]
+unsafe fn extfh_write_session(fcd: &mut DecodedFcd) {
+    with_fileio_state_mut(|st| {
+        st.clear_staging();
+        let Some(conn) = st.extfh_sessions.get_mut(&fcd.handle_addr) else {
+            fcd.status = *b"48";
+            return;
+        };
+        if fcd.record_addr == 0 {
+            fcd.status = *b"30";
+            return;
+        }
+        let write_len = compute_extfh_write_len(conn, fcd);
+        let rec_ptr = fcd_const_ptr(fcd.record_addr);
+        // SAFETY: Caller guarantees `rec_ptr` is readable for `write_len` bytes.
+        let rec_slice = unsafe { std::slice::from_raw_parts(rec_ptr, write_len) };
+        let rel_in = i64::try_from(fcd.relative_key).unwrap_or(0);
+        let mut staged_rel = -1_i64;
+        let mut staged_lc = -1_i64;
+        let mut dummy_eop = false;
+        let code = execute_write_on_connector(
+            conn,
+            rec_slice,
+            0,
+            i64::from(fcd.line_count),
+            rel_in,
+            &mut staged_rel,
+            &mut staged_lc,
+            &mut dummy_eop,
+        );
+        fcd.status = *code.as_bytes();
+        if is_status_success(code) {
+            mark_tx_connector_dirty(&mut st.tx_checkpoints, conn);
+            if let Ok(rk) = u64::try_from(staged_rel) {
+                fcd.relative_key = rk;
+            }
+        }
+    });
+}
+
+/// Executes `REWRITE` on an open `EXTFH` session.
+///
+/// # Arguments
+///
+/// * `fcd` - Decoded [`DecodedFcd`].
+///
+/// # Safety
+///
+/// `fcd.record_addr` (when non-zero) must be readable for the record write length.
+#[expect(
+    unsafe_code,
+    reason = "Reads caller record buffer at `fcd.record_addr` during EXTFH REWRITE."
+)]
+unsafe fn extfh_rewrite_session(fcd: &mut DecodedFcd) {
+    with_fileio_state_mut(|st| {
+        st.clear_staging();
+        let Some(conn) = st.extfh_sessions.get_mut(&fcd.handle_addr) else {
+            fcd.status = *b"49";
+            return;
+        };
+        if fcd.record_addr == 0 {
+            fcd.status = *b"30";
+            return;
+        }
+        let write_len = compute_extfh_write_len(conn, fcd);
+        let rec_ptr = fcd_const_ptr(fcd.record_addr);
+        // SAFETY: Caller guarantees `rec_ptr` is readable for `write_len` bytes.
+        let rec_slice = unsafe { std::slice::from_raw_parts(rec_ptr, write_len) };
+        let rel_in = i64::try_from(fcd.relative_key).unwrap_or(0);
+        let code = execute_rewrite_on_connector(conn, rec_slice, rel_in);
+        fcd.status = *code.as_bytes();
+        if is_status_success(code) {
+            mark_tx_connector_dirty(&mut st.tx_checkpoints, conn);
+        }
+    });
+}
+
+/// Executes `DELETE` record on an open `EXTFH` session.
+///
+/// # Arguments
+///
+/// * `fcd` - Decoded [`DecodedFcd`].
+///
+/// # Safety
+///
+/// `fcd.record_addr` (when non-zero) must be readable for `max_rec_len` bytes.
+#[expect(
+    unsafe_code,
+    reason = "Reads primary key from `fcd.record_addr` during random EXTFH DELETE."
+)]
+unsafe fn extfh_delete_session(fcd: &mut DecodedFcd) {
+    with_fileio_state_mut(|st| {
+        st.clear_staging();
+        let Some(conn) = st.extfh_sessions.get_mut(&fcd.handle_addr) else {
+            fcd.status = *b"49";
+            return;
+        };
+        let cap =
+            usize::try_from(fcd.max_rec_len.max(conn.spec.max_record_bytes).max(1)).unwrap_or(1);
+        let rec_opt: Option<&[u8]> = if fcd.record_addr == 0 {
+            None
+        } else {
+            let rec_ptr = fcd_const_ptr(fcd.record_addr);
+            // SAFETY: Caller guarantees `rec_ptr` spans at least `cap` bytes.
+            Some(unsafe { std::slice::from_raw_parts(rec_ptr, cap) })
+        };
+        let rel_in = i64::try_from(fcd.relative_key).unwrap_or(0);
+        let code = execute_delete_on_connector(conn, rec_opt.unwrap_or(&[]), rel_in);
+        fcd.status = *code.as_bytes();
+        if is_status_success(code) {
+            mark_tx_connector_dirty(&mut st.tx_checkpoints, conn);
+        }
+    });
+}
+
+/// Executes `START` on an open `EXTFH` session.
+///
+/// # Arguments
+///
+/// * `rel` - Relational operator (`=`, `>`, `>=`, `<`, `<=`).
+/// * `fcd` - Decoded [`DecodedFcd`].
+///
+/// # Safety
+///
+/// `fcd.record_addr` (when non-zero) must be readable for `max_rec_len` bytes.
+#[expect(
+    unsafe_code,
+    reason = "Reads key bytes from `fcd.record_addr` during EXTFH START."
+)]
+unsafe fn extfh_start_session(rel: StartRelation, fcd: &mut DecodedFcd) {
+    with_fileio_state_mut(|st| {
+        st.clear_staging();
+        let Some(conn) = st.extfh_sessions.get_mut(&fcd.handle_addr) else {
+            fcd.status = *b"47";
+            return;
+        };
+        let cap =
+            usize::try_from(fcd.max_rec_len.max(conn.spec.max_record_bytes).max(1)).unwrap_or(1);
+        let rec_slice: &[u8] = if fcd.record_addr == 0 {
+            &[]
+        } else {
+            let rec_ptr = fcd_const_ptr(fcd.record_addr);
+            // SAFETY: Caller guarantees `rec_ptr` spans at least `cap` bytes.
+            unsafe { std::slice::from_raw_parts(rec_ptr, cap) }
+        };
+        let rel_code = match rel {
+            StartRelation::Equal => 0,
+            StartRelation::Greater => 1,
+            StartRelation::GreaterOrEqual => 2,
+            StartRelation::Less => 3,
+            StartRelation::LessOrEqual => 4,
+        };
+        let key_vec =
+            extract_extfh_key_from_record(conn, fcd.key_id, fcd.effective_key_len, rec_slice);
+        let rel_in = i64::try_from(fcd.relative_key).unwrap_or(0);
+        let code = execute_start_on_connector(
+            conn,
+            rec_slice,
+            rel_code,
+            fcd.key_id,
+            key_vec.as_deref(),
+            usize::from(fcd.effective_key_len),
+            rel_in,
+        );
+        fcd.status = *code.as_bytes();
+    });
+}
+
+/// Computes the byte length to write/rewrite for an `EXTFH` operation.
+///
+/// # Arguments
+///
+/// * `conn` - Active [`ManagedConnector`].
+/// * `fcd` - Decoded [`DecodedFcd`].
+fn compute_extfh_write_len(conn: &ManagedConnector, fcd: &DecodedFcd) -> usize {
+    let len32 = if fcd.is_fixed && conn.spec.record_format == HirRecordFormat::Fixed {
+        fcd.max_rec_len.max(conn.spec.max_record_bytes)
+    } else if fcd.current_rec_len > 0 {
+        fcd.current_rec_len
+    } else {
+        fcd.max_rec_len.max(conn.spec.max_record_bytes)
+    };
+    usize::try_from(len32.max(1)).unwrap_or(1)
+}
+
+/// Concatenates the key segments for `key_id` out of `rec_slice` (truncating to `eff_len` when `> 0`).
+///
+/// # Arguments
+///
+/// * `conn` - Active [`ManagedConnector`].
+/// * `key_id` - Key index (`0 = primary`, `1.. = alternate`).
+/// * `eff_len` - Partial key byte length (`0` = full key).
+/// * `rec_slice` - Caller record buffer.
+fn extract_extfh_key_from_record(
+    conn: &ManagedConnector,
+    key_id: u16,
+    eff_len: u16,
+    rec_slice: &[u8],
+) -> Option<Vec<u8>> {
+    let segs: &[HirKeySegment] = if key_id == 0 {
+        &conn.spec.primary_key_segments
+    } else {
+        conn.spec
+            .alternate_keys
+            .get(usize::from(key_id - 1))
+            .map_or(&[], |ak| ak.segments.as_slice())
+    };
+    if segs.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for seg in segs {
+        let start = usize::try_from(seg.offset).unwrap_or(0);
+        let end = start.saturating_add(usize::try_from(seg.length).unwrap_or(0));
+        if let Some(part) = rec_slice.get(start..end) {
+            out.extend_from_slice(part);
+        }
+    }
+    if eff_len > 0 {
+        out.truncate(usize::from(eff_len));
+    }
+    Some(out)
+}
+
+/// Safe test-only wrappers for integration testing `fileio_abi` from crates with `unsafe_code = "forbid"`.
+#[doc(hidden)]
+pub mod test_support {
+    use core::ffi::{c_int, c_void};
+    use core::ptr;
+    use std::fs::File;
+    use std::io;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    use coblang_common::{FileStatusCode, FileStatusKind};
+    use coblang_rt_core::exceptions::{ExceptionCode, ExceptionRecord};
+    use coblang_rt_core::with_global_runtime;
+
+    #[cfg(unix)]
+    #[expect(
+        unsafe_code,
+        reason = "POSIX `fork`/`waitpid`/`pipe`/`dup`/`dup2`/`close`/`write` bindings for testing file-I/O."
+    )]
+    unsafe extern "C" {
+        /// Forks a child process so `std::process::exit(1)` flushes coverage counters cleanly.
+        fn fork() -> c_int;
+
+        /// Waits for child `pid` to terminate.
+        ///
+        /// # Arguments
+        ///
+        /// * `pid` - Child process identifier.
+        /// * `status` - Output wait-status pointer.
+        /// * `options` - `waitpid` option flags.
+        fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+
+        /// Creates a unidirectional POSIX pipe `[read_fd, write_fd]`.
+        ///
+        /// # Arguments
+        ///
+        /// * `fds` - Two-element `[read_fd, write_fd]` output pointer.
+        fn pipe(fds: *mut c_int) -> c_int;
+
+        /// Duplicates file descriptor `oldfd`.
+        ///
+        /// # Arguments
+        ///
+        /// * `oldfd` - Source file descriptor.
+        fn dup(oldfd: c_int) -> c_int;
+
+        /// Duplicates `oldfd` onto `newfd`.
+        ///
+        /// # Arguments
+        ///
+        /// * `oldfd` - Source file descriptor.
+        /// * `newfd` - Destination file descriptor.
+        fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+
+        /// Closes file descriptor `fd`.
+        ///
+        /// # Arguments
+        ///
+        /// * `fd` - File descriptor to close.
+        fn close(fd: c_int) -> c_int;
+
+        /// Writes `count` bytes from `buf` to `fd`.
+        ///
+        /// # Arguments
+        ///
+        /// * `fd` - Destination file descriptor.
+        /// * `buf` - Source byte buffer pointer.
+        /// * `count` - Number of bytes to write.
+        fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+    }
+
+    /// Reader stub whose `read` and `fill_buf` methods deterministically fail with an I/O error.
+    struct FailingPipeReader;
+
+    impl io::Read for FailingPipeReader {
+        /// Deterministically returns an injected pipe `read` error.
+        ///
+        /// # Arguments
+        ///
+        /// * `_buf` - Ignored destination byte buffer.
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("injected pipe read failure"))
+        }
+    }
+
+    impl io::BufRead for FailingPipeReader {
+        /// Deterministically returns an injected pipe `fill_buf` error.
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            Err(io::Error::other("injected pipe fill_buf failure"))
+        }
+
+        /// No-op buffer consumption on [`FailingPipeReader`].
+        ///
+        /// # Arguments
+        ///
+        /// * `_amt` - Ignored byte count.
+        fn consume(&mut self, _amt: usize) {}
+    }
+
+    /// Converts `Option<&[u8]>` into `(*const u8, usize)`, using `(null, null_len)` for `None`.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - Optional byte slice.
+    /// * `null_len` - Length passed alongside a null pointer when `opt` is `None`.
+    fn raw_in_ptr_len(opt: Option<&[u8]>, null_len: usize) -> (*const u8, usize) {
+        match opt {
+            Some(s) => (s.as_ptr(), s.len()),
+            None => (ptr::null(), null_len),
+        }
+    }
+
+    /// Converts `Option<&mut [u8; 2]>` into a nullable status buffer pointer.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - Optional 2-byte status buffer.
+    fn status_mut_ptr(opt: Option<&mut [u8; 2]>) -> *mut u8 {
+        match opt {
+            Some(s) => s.as_mut_ptr(),
+            None => ptr::null_mut(),
+        }
+    }
+
+    /// Safe wrapper around [`super::coblang_rt_file_set_linage`].
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - Optional serialized wire spec (`None` passes `(null, 4)`).
+    /// * `lin` - `(body, footing, top, bottom)` `LINAGE` parameters.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards slice or null test pointers to C-ABI entrypoint."
+    )]
+    pub fn file_set_linage(spec: Option<&[u8]>, lin: (i64, i64, i64, i64)) -> i32 {
+        let (sp, sl) = raw_in_ptr_len(spec, 4);
+        // SAFETY: `sp` is either derived from `spec` with exact `sl` or null (handled by `read_raw_slice`).
+        unsafe { super::coblang_rt_file_set_linage(sp, sl, lin.0, lin.1, lin.2, lin.3) }
+    }
+
+    /// Safe wrapper around [`super::coblang_rt_file_open`].
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - Optional serialized wire spec (`None` passes `(null, 4)`).
+    /// * `dyn_path` - Optional dynamic `ASSIGN` buffer (`None` passes `(null, 0)`).
+    /// * `mode_opt` - `(mode_code, opt_code)` pair.
+    /// * `lin` - `(body, footing, top, bottom)` `LINAGE` values.
+    /// * `status` - Optional 2-byte `FILE STATUS` output buffer.
+    /// * `decl_mask` - `DECL_MASK_*` bitmask.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards slice or null test pointers to C-ABI entrypoint."
+    )]
+    pub fn file_open(
+        spec: Option<&[u8]>,
+        dyn_path: Option<&[u8]>,
+        mode_opt: (i32, i32),
+        lin: (i64, i64, i64, i64),
+        status: Option<&mut [u8; 2]>,
+        decl_mask: i32,
+    ) -> i32 {
+        let (sp, sl) = raw_in_ptr_len(spec, 4);
+        let (dp, dl) = raw_in_ptr_len(dyn_path, 0);
+        let st_ptr = status_mut_ptr(status);
+        // SAFETY: All non-null pointers span their exact slice lengths; null pointers test guard paths.
+        unsafe {
+            super::coblang_rt_file_open(
+                sp, sl, dp, dl, mode_opt.0, mode_opt.1, lin.0, lin.1, lin.2, lin.3, st_ptr,
+                decl_mask,
+            )
+        }
+    }
+
+    /// Safe wrapper around [`super::coblang_rt_file_close`].
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - Optional serialized wire spec (`None` passes `(null, 4)`).
+    /// * `disp_code` - Close disposition code (`0..=4`).
+    /// * `status` - Optional 2-byte `FILE STATUS` output buffer.
+    /// * `decl_mask` - `DECL_MASK_*` bitmask.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards slice or null test pointers to C-ABI entrypoint."
+    )]
+    pub fn file_close(
+        spec: Option<&[u8]>,
+        disp_code: i32,
+        status: Option<&mut [u8; 2]>,
+        decl_mask: i32,
+    ) -> i32 {
+        let (sp, sl) = raw_in_ptr_len(spec, 4);
+        let st_ptr = status_mut_ptr(status);
+        // SAFETY: Validated slice or null guard pointers.
+        unsafe { super::coblang_rt_file_close(sp, sl, disp_code, st_ptr, decl_mask) }
+    }
+
+    /// Safe wrapper around [`super::coblang_rt_file_read`].
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - Optional serialized wire spec (`None` passes `(null, 4)`).
+    /// * `rec` - Optional destination record buffer (`None` passes `(null, null_rec_len)`).
+    /// * `null_rec_len` - Byte length passed when `rec` is `None`.
+    /// * `kind_key_rel` - `(read_kind, key_idx, rel_key_in)` tuple.
+    /// * `key` - Optional explicit `KEY IS` slice.
+    /// * `lock_flags` - `(lock_code, inline_flags, decl_mask)` tuple.
+    /// * `status` - Optional 2-byte `FILE STATUS` output buffer.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards slice or null test pointers to C-ABI entrypoint."
+    )]
+    pub fn file_read(
+        spec: Option<&[u8]>,
+        rec: Option<&mut [u8]>,
+        null_rec_len: usize,
+        kind_key_rel: (i32, i32, i64),
+        key: Option<&[u8]>,
+        lock_flags: (i32, i32, i32),
+        status: Option<&mut [u8; 2]>,
+    ) -> i32 {
+        let (sp, sl) = raw_in_ptr_len(spec, 4);
+        let (rp, rl) = match rec {
+            Some(b) => (b.as_mut_ptr(), b.len()),
+            None => (ptr::null_mut(), null_rec_len),
+        };
+        let (kp, kl) = raw_in_ptr_len(key, 0);
+        let st_ptr = status_mut_ptr(status);
+        // SAFETY: Validated slice or null guard pointers.
+        unsafe {
+            super::coblang_rt_file_read(
+                sp,
+                sl,
+                rp,
+                rl,
+                kind_key_rel.0,
+                kind_key_rel.1,
+                kp,
+                kl,
+                kind_key_rel.2,
+                lock_flags.0,
+                lock_flags.1,
+                st_ptr,
+                lock_flags.2,
+            )
+        }
+    }
+
+    /// Safe wrapper around [`super::coblang_rt_file_write`].
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - Optional serialized wire spec (`None` passes `(null, 4)`).
+    /// * `rec` - Optional source record slice (`None` passes `(null, 4)`).
+    /// * `adv` - `(adv_kind, adv_count)` pair.
+    /// * `rel_handler_flags` - `(rel_key_in, handler_kind, inline_flags)` tuple.
+    /// * `status` - Optional 2-byte `FILE STATUS` output buffer.
+    /// * `decl_mask` - `DECL_MASK_*` bitmask.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards slice or null test pointers to C-ABI entrypoint."
+    )]
+    pub fn file_write(
+        spec: Option<&[u8]>,
+        rec: Option<&[u8]>,
+        adv: (i32, i64),
+        rel_handler_flags: (i64, i32, i32),
+        status: Option<&mut [u8; 2]>,
+        decl_mask: i32,
+    ) -> i32 {
+        let (sp, sl) = raw_in_ptr_len(spec, 4);
+        let (rp, rl) = raw_in_ptr_len(rec, 4);
+        let st_ptr = status_mut_ptr(status);
+        // SAFETY: Validated slice or null guard pointers.
+        unsafe {
+            super::coblang_rt_file_write(
+                sp,
+                sl,
+                rp,
+                rl,
+                adv.0,
+                adv.1,
+                rel_handler_flags.0,
+                rel_handler_flags.1,
+                rel_handler_flags.2,
+                st_ptr,
+                decl_mask,
+            )
+        }
+    }
+
+    /// Safe wrapper around [`super::coblang_rt_file_rewrite`].
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - Optional serialized wire spec (`None` passes `(null, 4)`).
+    /// * `rec` - Optional replacement record slice (`None` passes `(null, 4)`).
+    /// * `rel_key_in` - 1-based `RELATIVE KEY`.
+    /// * `inline_flags` - Inline clause bitmask.
+    /// * `status` - Optional 2-byte `FILE STATUS` output buffer.
+    /// * `decl_mask` - `DECL_MASK_*` bitmask.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards slice or null test pointers to C-ABI entrypoint."
+    )]
+    pub fn file_rewrite(
+        spec: Option<&[u8]>,
+        rec: Option<&[u8]>,
+        rel_key_in: i64,
+        inline_flags: i32,
+        status: Option<&mut [u8; 2]>,
+        decl_mask: i32,
+    ) -> i32 {
+        let (sp, sl) = raw_in_ptr_len(spec, 4);
+        let (rp, rl) = raw_in_ptr_len(rec, 4);
+        let st_ptr = status_mut_ptr(status);
+        // SAFETY: Validated slice or null guard pointers.
+        unsafe {
+            super::coblang_rt_file_rewrite(
+                sp,
+                sl,
+                rp,
+                rl,
+                rel_key_in,
+                inline_flags,
+                st_ptr,
+                decl_mask,
+            )
+        }
+    }
+
+    /// Safe wrapper around [`super::coblang_rt_file_delete`].
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - Optional serialized wire spec (`None` passes `(null, 4)`).
+    /// * `rec` - Optional current record slice (`None` passes `(null, 4)`).
+    /// * `rel_key_in` - 1-based `RELATIVE KEY`.
+    /// * `inline_flags` - Inline clause bitmask.
+    /// * `status` - Optional 2-byte `FILE STATUS` output buffer.
+    /// * `decl_mask` - `DECL_MASK_*` bitmask.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards slice or null test pointers to C-ABI entrypoint."
+    )]
+    pub fn file_delete(
+        spec: Option<&[u8]>,
+        rec: Option<&[u8]>,
+        rel_key_in: i64,
+        inline_flags: i32,
+        status: Option<&mut [u8; 2]>,
+        decl_mask: i32,
+    ) -> i32 {
+        let (sp, sl) = raw_in_ptr_len(spec, 4);
+        let (rp, rl) = raw_in_ptr_len(rec, 4);
+        let st_ptr = status_mut_ptr(status);
+        // SAFETY: Validated slice or null guard pointers.
+        unsafe {
+            super::coblang_rt_file_delete(
+                sp,
+                sl,
+                rp,
+                rl,
+                rel_key_in,
+                inline_flags,
+                st_ptr,
+                decl_mask,
+            )
+        }
+    }
+
+    /// Safe wrapper around [`super::coblang_rt_file_delete_physical`].
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - Optional serialized wire spec (`None` passes `(null, 4)`).
+    /// * `dyn_path` - Optional dynamic `ASSIGN` buffer (`None` passes `(null, 0)`).
+    /// * `inline_flags` - Inline clause bitmask.
+    /// * `status` - Optional 2-byte `FILE STATUS` output buffer.
+    /// * `decl_mask` - `DECL_MASK_*` bitmask.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards slice or null test pointers to C-ABI entrypoint."
+    )]
+    pub fn file_delete_physical(
+        spec: Option<&[u8]>,
+        dyn_path: Option<&[u8]>,
+        inline_flags: i32,
+        status: Option<&mut [u8; 2]>,
+        decl_mask: i32,
+    ) -> i32 {
+        let (sp, sl) = raw_in_ptr_len(spec, 4);
+        let (dp, dl) = raw_in_ptr_len(dyn_path, 0);
+        let st_ptr = status_mut_ptr(status);
+        // SAFETY: Validated slice or null guard pointers.
+        unsafe {
+            super::coblang_rt_file_delete_physical(sp, sl, dp, dl, inline_flags, st_ptr, decl_mask)
+        }
+    }
+
+    /// Safe wrapper around [`super::coblang_rt_file_start`].
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - Optional serialized wire spec (`None` passes `(null, 4)`).
+    /// * `rec` - Optional record buffer (`None` passes `(null, 4)`).
+    /// * `start_key_rel` - `(start_kind, key_idx, rel_key_in)` tuple.
+    /// * `key` - Optional explicit key prefix (`None` passes `(null, req_key_len)`).
+    /// * `req_key_len` - Explicit key length passed when `key` is `None`.
+    /// * `flags_decl` - `(inline_flags, decl_mask)` pair.
+    /// * `status` - Optional 2-byte `FILE STATUS` output buffer.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards slice or null test pointers to C-ABI entrypoint."
+    )]
+    pub fn file_start(
+        spec: Option<&[u8]>,
+        rec: Option<&[u8]>,
+        start_key_rel: (i32, i32, i64),
+        key: Option<&[u8]>,
+        req_key_len: usize,
+        flags_decl: (i32, i32),
+        status: Option<&mut [u8; 2]>,
+    ) -> i32 {
+        let (sp, sl) = raw_in_ptr_len(spec, 4);
+        let (rp, rl) = raw_in_ptr_len(rec, 4);
+        let (kp, kl) = raw_in_ptr_len(key, req_key_len);
+        let st_ptr = status_mut_ptr(status);
+        // SAFETY: Validated slice or null guard pointers.
+        unsafe {
+            super::coblang_rt_file_start(
+                sp,
+                sl,
+                rp,
+                rl,
+                start_key_rel.0,
+                start_key_rel.1,
+                kp,
+                kl,
+                start_key_rel.2,
+                flags_decl.0,
+                st_ptr,
+                flags_decl.1,
+            )
+        }
+    }
+
+    /// Safe wrapper around [`super::coblang_rt_file_unlock`].
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - Optional serialized wire spec (`None` passes `(null, 4)`).
+    /// * `status` - Optional 2-byte `FILE STATUS` output buffer.
+    /// * `decl_mask` - `DECL_MASK_*` bitmask.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards slice or null test pointers to C-ABI entrypoint."
+    )]
+    pub fn file_unlock(spec: Option<&[u8]>, status: Option<&mut [u8; 2]>, decl_mask: i32) -> i32 {
+        let (sp, sl) = raw_in_ptr_len(spec, 4);
+        let st_ptr = status_mut_ptr(status);
+        // SAFETY: Validated slice or null guard pointers.
+        unsafe { super::coblang_rt_file_unlock(sp, sl, st_ptr, decl_mask) }
+    }
+
+    /// Safe wrapper around [`super::coblang_rt_file_fatal_abort`] when process exit is suppressed.
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - Optional fallback wire spec (`None` passes `(null, 4)`).
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards slice or null test pointers to C-ABI entrypoint."
+    )]
+    pub fn file_fatal_abort(spec: Option<&[u8]>) -> i32 {
+        let (sp, sl) = raw_in_ptr_len(spec, 4);
+        // SAFETY: Validated slice or null guard pointers with `suppress_exit_for_tests` set by caller.
+        unsafe { super::coblang_rt_file_fatal_abort(sp, sl) }
+    }
+
+    /// Redirects POSIX `STDIN_FILENO` (`0`) to a pipe containing `input` for the duration of `f`.
+    ///
+    /// # Arguments
+    ///
+    /// * `input` - Bytes written to the pipe before calling `f`.
+    /// * `f` - Callback reading from standard input.
+    #[cfg(unix)]
+    #[expect(
+        unsafe_code,
+        reason = "Audited POSIX `pipe`/`dup`/`dup2` redirection under test lock."
+    )]
+    pub fn with_stdin_bytes(input: &[u8], f: impl FnOnce()) {
+        let mut fds: [c_int; 2] = [0; 2];
+        // SAFETY: `fds` is a 2-element stack array; caller holds `FILEIO_ABI_LOCK`.
+        unsafe {
+            let _ = pipe(fds.as_mut_ptr());
+            let [rfd, wfd] = fds;
+            let _ = write(wfd, input.as_ptr().cast::<c_void>(), input.len());
+            let _ = close(wfd);
+            let saved = dup(0);
+            let _ = dup2(rfd, 0);
+            let _ = close(rfd);
+            f();
+            let _ = dup2(saved, 0);
+            let _ = close(saved);
+        }
+    }
+
+    /// Forks a child process that runs [`super::coblang_rt_file_fatal_abort`] with `suppress = false`,
+    /// returning the `waitpid` status word.
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - Fallback wire spec slice.
+    #[cfg(unix)]
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Audited POSIX `fork`/`waitpid` around fatal exit path."
+    )]
+    pub fn run_forked_fatal_abort(spec: &[u8]) -> i32 {
+        // SAFETY: Standard POSIX `fork` in single-threaded test lock scope.
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            super::set_suppress_fatal_exit_for_tests(false);
+            // SAFETY: `spec` is a valid slice; child terminates via `std::process::exit(1)`.
+            unsafe { super::coblang_rt_file_fatal_abort(spec.as_ptr(), spec.len()) }
+        } else {
+            let mut wstatus: c_int = 0;
+            // SAFETY: `pid` is the positive child PID and `wstatus` is a valid stack `c_int`.
+            let _ = unsafe { waitpid(pid, &raw mut wstatus, 0) };
+            wstatus
+        }
+    }
+
+    /// Exposes `super::write_report_line_to_open_file` for integration tests.
+    ///
+    /// # Arguments
+    ///
+    /// * `file_name` - Logical COBOL `FD` name.
+    /// * `line_bytes` - Formatted report line bytes.
+    /// * `adv_kind` - Advancing mode (`2` = lines, `4` = page).
+    /// * `adv_count` - Line advance count.
+    pub fn write_report_line(file_name: &str, line_bytes: &[u8], adv_kind: u32, adv_count: i64) {
+        super::write_report_line_to_open_file(file_name, line_bytes, adv_kind, adv_count);
+    }
+
+    /// Exposes `super::implicit_close_open_files_with_warning` for integration tests.
+    ///
+    /// # Arguments
+    ///
+    /// * `site_label` - Source `<file>:<line>` site string.
+    #[must_use]
+    pub fn implicit_close_warning(site_label: &str) -> bool {
+        super::implicit_close_open_files_with_warning(site_label)
+    }
+
+    /// Exposes `super::fatal_file_status_description` for integration tests.
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - 2-byte [`FileStatusCode`].
+    #[must_use]
+    pub fn status_description(code: FileStatusCode) -> &'static str {
+        super::fatal_file_status_description(code)
+    }
+
+    /// Safe wrapper around [`super::EXTFH`].
+    ///
+    /// # Arguments
+    ///
+    /// * `opcode` - Optional 2-byte `[hi, lo]` opcode (`None` passes null).
+    /// * `fcd` - Optional mutable FCD byte buffer (`None` passes null).
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards validated FCD and opcode buffers to `EXTFH`."
+    )]
+    pub fn extfh_call(opcode: Option<&[u8; 2]>, fcd: Option<&mut [u8]>) -> i32 {
+        let op_ptr = match opcode {
+            Some(op) => op.as_ptr(),
+            None => ptr::null(),
+        };
+        let fcd_ptr = match fcd {
+            Some(buf) => buf.as_mut_ptr(),
+            None => ptr::null_mut(),
+        };
+        // SAFETY: Caller supplies full `FCD2`/`FCD3` buffers with exposed-provenance stack addresses, or null for guard checks.
+        unsafe { super::EXTFH(op_ptr, fcd_ptr) }
+    }
+
+    /// Safe wrapper around [`super::CBL_OPEN_VFILE`].
+    ///
+    /// # Arguments
+    ///
+    /// * `hid` - Optional output `u16` heap handle.
+    /// * `status` - Optional 2-byte status buffer.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards stack or null pointers to `CBL_OPEN_VFILE`."
+    )]
+    pub fn vfile_open(hid: Option<&mut u16>, status: Option<&mut [u8; 2]>) -> i32 {
+        let hp = match hid {
+            Some(h) => ptr::from_mut::<u16>(h),
+            None => ptr::null_mut(),
+        };
+        let sp = status_mut_ptr(status);
+        // SAFETY: Valid stack pointers or null guard pointers.
+        unsafe { super::CBL_OPEN_VFILE(hp, sp) }
+    }
+
+    /// Safe wrapper around [`super::CBL_WRITE_VFILE`] and [`super::CBL_GC_WRITE_VFILE64`].
+    ///
+    /// # Arguments
+    ///
+    /// * `is_64` - `true` for `CBL_GC_WRITE_VFILE64`, `false` for `CBL_WRITE_VFILE`.
+    /// * `hid` - 1-based heap ID.
+    /// * `off` - Byte offset.
+    /// * `buf` - Optional source payload (`None` passes `(null, null_len)`).
+    /// * `null_len` - Length passed when `buf` is `None`.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards slice or null pointers to VFILE write entrypoints."
+    )]
+    pub fn vfile_write(is_64: bool, hid: u32, off: u64, buf: Option<&[u8]>, null_len: u32) -> i32 {
+        let (bp, bl) = match buf {
+            Some(b) => (b.as_ptr(), u32::try_from(b.len()).unwrap_or(0)),
+            None => (ptr::null(), null_len),
+        };
+        // SAFETY: `bp` spans `bl` readable bytes when non-null.
+        unsafe {
+            if is_64 {
+                super::CBL_GC_WRITE_VFILE64(hid, off, bl, bp)
+            } else {
+                super::CBL_WRITE_VFILE(hid, u32::try_from(off).unwrap_or(0), bl, bp)
+            }
+        }
+    }
+
+    /// Safe wrapper around [`super::CBL_READ_VFILE`] and [`super::CBL_GC_READ_VFILE64`].
+    ///
+    /// # Arguments
+    ///
+    /// * `is_64` - `true` for `CBL_GC_READ_VFILE64`, `false` for `CBL_READ_VFILE`.
+    /// * `hid` - 1-based heap ID.
+    /// * `off` - Byte offset.
+    /// * `buf` - Optional destination buffer (`None` passes `(null, null_len)`).
+    /// * `null_len` - Length passed when `buf` is `None`.
+    #[must_use]
+    #[expect(
+        unsafe_code,
+        reason = "Forwards slice or null pointers to VFILE read entrypoints."
+    )]
+    pub fn vfile_read(
+        is_64: bool,
+        hid: u32,
+        off: u64,
+        buf: Option<&mut [u8]>,
+        null_len: u32,
+    ) -> i32 {
+        let (bp, bl) = match buf {
+            Some(b) => (b.as_mut_ptr(), u32::try_from(b.len()).unwrap_or(0)),
+            None => (ptr::null_mut(), null_len),
+        };
+        // SAFETY: `bp` spans `bl` writable bytes when non-null.
+        unsafe {
+            if is_64 {
+                super::CBL_GC_READ_VFILE64(hid, off, bl, bp)
+            } else {
+                super::CBL_READ_VFILE(hid, u32::try_from(off).unwrap_or(0), bl, bp)
+            }
+        }
+    }
+
+    /// Exercises `init_fileio_builtin_symbols`, `zero_arg_noop`, `thunk_arg_word`, and all dynamic `CALL` thunks.
+    pub fn exercise_builtin_thunks() {
+        super::init_fileio_builtin_symbols();
+        let _ = super::zero_arg_noop();
+        let _ = super::thunk_cbl_oc_commit(0, ptr::null());
+        let _ = super::thunk_cbl_oc_rollback(0, ptr::null());
+        let _ = super::thunk_extfh(0, ptr::null());
+
+        let mut hid: u16 = 0;
+        let mut vst = [0_u8; 2];
+        let open_w = [
+            (&raw mut hid).expose_provenance(),
+            vst.as_mut_ptr().expose_provenance(),
+        ];
+        let _ = super::thunk_cbl_open_vfile(2, open_w.as_ptr());
+        let payload = *b"THUNK64!";
+        let write_w = [usize::from(hid), 8, 8, payload.as_ptr().expose_provenance()];
+        let _ = super::thunk_cbl_write_vfile(4, write_w.as_ptr());
+        let _ = super::thunk_cbl_gc_write_vfile64(4, write_w.as_ptr());
+        let mut rbuf = [0_u8; 8];
+        let read_w = [
+            usize::from(hid),
+            8,
+            8,
+            rbuf.as_mut_ptr().expose_provenance(),
+        ];
+        let _ = super::thunk_cbl_read_vfile(4, read_w.as_ptr());
+        let _ = super::thunk_cbl_gc_read_vfile64(4, read_w.as_ptr());
+        let close_w = [usize::from(hid)];
+        let _ = super::thunk_cbl_close_vfile(1, close_w.as_ptr());
+        let _ = super::thunk_cbl_close_vfile(0, close_w.as_ptr());
+    }
+
+    /// Sets OS environment variable `key = val` under the serialized File I/O test mutex.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - Environment variable name.
+    /// * `val` - Value string.
+    #[expect(unsafe_code, reason = "Serialized test-only OS environment setter.")]
+    pub fn set_os_env(key: &str, val: &str) {
+        // SAFETY: Caller holds the global File I/O test mutex serializing environment access.
+        unsafe { std::env::set_var(key, val) };
+    }
+
+    /// Removes OS environment variable `key` under the serialized File I/O test mutex.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - Environment variable name.
+    #[expect(unsafe_code, reason = "Serialized test-only OS environment remover.")]
+    pub fn unset_os_env(key: &str) {
+        // SAFETY: Caller holds the global File I/O test mutex serializing environment access.
+        unsafe { std::env::remove_var(key) };
+    }
+
+    /// Temporarily sets OS environment variable `key = val` while running `f`, then restores the prior value.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - Environment variable name (`"TMPDIR"`, `"PATH"`, etc.).
+    /// * `val` - Temporary value.
+    /// * `f` - Callback executed while `key` is overridden.
+    #[expect(
+        unsafe_code,
+        reason = "Serialized test-only OS environment override for `std::env::temp_dir` / `Command`."
+    )]
+    pub fn with_os_env_override(key: &str, val: &str, f: &mut dyn FnMut()) {
+        let prev = std::env::var_os(key);
+        // SAFETY: Caller holds the global File I/O test mutex serializing environment access.
+        unsafe { std::env::set_var(key, val) };
+        f();
+        match prev {
+            Some(old) => {
+                // SAFETY: Restores previous variable under the serialized test mutex.
+                unsafe { std::env::set_var(key, old) };
+            }
+            None => {
+                // SAFETY: Removes temporary variable under the serialized test mutex.
+                unsafe { std::env::remove_var(key) };
+            }
+        }
+    }
+
+    /// Pushes a module frame and arms an `EC-I-O` location/statement record for diagnostic tests.
+    ///
+    /// # Arguments
+    ///
+    /// * `mod_name` - Module identifier.
+    /// * `src_file` - Source filename (`"t.cob"` or `""`).
+    /// * `location` - Exception location (`"MAIN;42"`, `"MAIN;0"`, `"MAIN;bad"`, or `""`).
+    /// * `statement` - Active statement verb (`"OPEN"`, `""`, etc.).
+    #[expect(
+        unsafe_code,
+        reason = "Pushes test module frame via `coblang_rt_m12_enter_module`."
+    )]
+    pub fn enter_module_and_arm_io_site(
+        mod_name: &str,
+        src_file: &str,
+        location: &str,
+        statement: &str,
+    ) {
+        // SAFETY: Valid UTF-8 string slice pointers and byte lengths.
+        let _ = unsafe {
+            crate::m12_abi::coblang_rt_m12_enter_module(
+                mod_name.as_ptr(),
+                mod_name.len(),
+                src_file.as_ptr(),
+                src_file.len(),
+            )
+        };
+        with_global_runtime(|rt| {
+            rt.exceptions_mut().raise_io_verbatim(
+                *b"30",
+                ExceptionRecord {
+                    code: ExceptionCode::EcIoPermanentError,
+                    statement: String::from(statement),
+                    location: String::from(location),
+                    file_name: String::from("F"),
+                },
+            );
+        });
+    }
+
+    /// Pops the module frame pushed by [`enter_module_and_arm_io_site`] and clears exception state.
+    pub fn leave_module_and_clear_io_site() {
+        let _ = crate::m12_abi::coblang_rt_m12_leave_module();
+        with_global_runtime(|rt| rt.exceptions_mut().clear_last_exception());
+    }
+
+    /// Exercises internal pipe/reader/fatal-note fallback paths that require synthetic fault injection.
+    ///
+    /// # Arguments
+    ///
+    /// * `note_conn_key` - Registered connector key (`"U:0:0"`) on which to stage `pending_diag_note`.
+    #[expect(
+        unsafe_code,
+        reason = "Exercises short-slice guard of `dispatch_raw_extfh_slice`."
+    )]
+    pub fn exercise_internal_fallbacks(note_conn_key: &str) {
+        let mut short_fcd = [0_u8; 8];
+        // SAFETY: `short_fcd` has no embedded non-zero pointers; tests `DecodedFcd::decode` `Err` path.
+        let _ = unsafe { super::dispatch_raw_extfh_slice([0xFA, 0x00], &mut short_fcd) };
+        let _ = Command::new("sh")
+            .args(["-c", "true"])
+            .stdout(Stdio::null())
+            .spawn()
+            .map(super::finish_bidi_pipe_open);
+        let _ = Command::new("sh")
+            .args(["-c", "true"])
+            .stdin(Stdio::null())
+            .spawn()
+            .map(|child| {
+                let otmp = super::make_temp_pipe_path("onull");
+                let _ = std::fs::write(&otmp, b"x");
+                super::finish_pipe_attachment(super::PipeAttachment::OutputCommand {
+                    temp_path: otmp,
+                    child,
+                    forwarded_bytes: 0,
+                });
+            });
+
+        let mut fail_r = FailingPipeReader;
+        let mut buf = [0_u8; 8];
+        let mut out_len = -1_i64;
+        let _ = io::Read::read(&mut fail_r, &mut buf);
+        let _ = super::read_pipe_line_into_fd(&mut fail_r, &mut buf, b' ', 0, &mut out_len);
+        io::BufRead::consume(&mut fail_r, 0);
+
+        super::with_fileio_state_mut(|st| {
+            if note_conn_key.is_empty() {
+                let _ = super::finalize_post_io(
+                    st,
+                    "__UNMAPPED__",
+                    FileStatusKind::PermanentError30.code(),
+                    None,
+                    0,
+                    0,
+                    false,
+                    0,
+                    false,
+                );
+                return;
+            }
+            let _ = st.connectors.get_mut(note_conn_key).map(|conn| {
+                let orig_opt = conn.spec.optionality;
+                conn.spec.optionality = super::HirFileOptionality::Optional;
+                let mut dummy_lc = None;
+                let _ = super::finalize_open_attempt(
+                    conn,
+                    FileStatusKind::Success00.code(),
+                    super::OpenMode::Input,
+                    0,
+                    false,
+                    false,
+                    std::path::PathBuf::new(),
+                    None,
+                    None,
+                    &mut dummy_lc,
+                );
+                conn.active_mode = None;
+                conn.active_path = None;
+
+                let flk_p = super::make_temp_pipe_path("flk");
+                let _ = std::fs::write(&flk_p, b"x");
+                let _ = super::acquire_os_flock(&flk_p, true).map(|held| {
+                    let _ = super::finalize_open_attempt(
+                        conn,
+                        FileStatusKind::Success00.code(),
+                        super::OpenMode::Output,
+                        0,
+                        false,
+                        true,
+                        flk_p.clone(),
+                        None,
+                        None,
+                        &mut dummy_lc,
+                    );
+                    super::release_os_flock(held);
+                });
+                let _ = std::fs::remove_file(&flk_p);
+
+                let ptmp = super::make_temp_pipe_path("pfail");
+                let _ = std::fs::write(&ptmp, b"");
+                let _ = super::finalize_open_attempt(
+                    conn,
+                    FileStatusKind::PermanentError30.code(),
+                    super::OpenMode::Input,
+                    0,
+                    false,
+                    false,
+                    ptmp.clone(),
+                    Some(super::PipeAttachment::InputTemp { temp_path: ptmp }),
+                    None,
+                    &mut dummy_lc,
+                );
+                conn.spec.optionality = orig_opt;
+                conn.pending_diag_note = Some(String::from("libcob: synthetic pre-fatal note"));
+            });
+            super::record_fatal_error(st, note_conn_key, FileStatusKind::PermanentError30.code());
+        });
+    }
+
+    /// Acquires an OS advisory `flock` on `path` from an independent file description to test `"61"` contention.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Existing file path to lock.
+    /// * `exclusive` - `true` for `LOCK_EX | LOCK_NB`.
+    #[must_use]
+    pub fn acquire_flock_for_test(path: &Path, exclusive: bool) -> Option<File> {
+        super::acquire_os_flock(path, exclusive).ok()
+    }
+
+    /// Releases an OS advisory `flock` acquired by [`acquire_flock_for_test`].
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - Held lock [`File`].
+    pub fn release_flock_for_test(file: File) {
+        super::release_os_flock(file);
     }
 }

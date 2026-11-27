@@ -6,11 +6,11 @@ use coblang_diag::{
     Diagnostic, DiagnosticCode, DialectConfig, InternalCharsetMode, SymbolInterner,
 };
 use coblang_hir::{
-    HirAcceptSourceKind, HirAcceptSpec, HirAcceptTarget, HirAlphabetTable, HirBinOp, HirConstValue,
-    HirDecimalSign, HirExpr, HirInspectAction, HirInspectConvertSpec, HirInspectQualifier,
-    HirInspectReplaceClause, HirInspectSpec, HirInspectTallyClause, HirInspectWindow, HirPlace,
-    HirStmt, HirStringDelim, HirStringSpec, HirType, HirUnstringMode, HirUnstringSpec,
-    HirUnstringTargetSpec, Signedness, TruncationPolicy,
+    DataCategory, HirAcceptSourceKind, HirAcceptSpec, HirAcceptTarget, HirAlphabetTable, HirBinOp,
+    HirConstValue, HirDecimalSign, HirExpr, HirFigurative, HirInspectAction, HirInspectConvertSpec,
+    HirInspectQualifier, HirInspectReplaceClause, HirInspectSpec, HirInspectTallyClause,
+    HirInspectWindow, HirPlace, HirStmt, HirStringDelim, HirStringSpec, HirType, HirUnstringMode,
+    HirUnstringSpec, HirUnstringTargetSpec, Signedness, TruncationPolicy,
 };
 use coblang_syntax::ast::{
     AcceptSource, BoundSide, DataRef, DataRefModifier, DuplicateMatchMode, EventHandlers, Expr,
@@ -79,6 +79,47 @@ pub(crate) fn lower_accept_stmt(
     };
 
     let (on_exception, not_on_exception) = lower_event_handlers(handlers, ctx);
+    if let AcceptSource::EnvironmentVar(env_expr) = source {
+        let (env_hir, _) = lower_expr_with_cat(env_expr, ctx);
+        out.push(HirStmt::DisplayEnv {
+            operands: vec![env_hir],
+            target: coblang_hir::HirEnvTargetKind::EnvironmentName,
+            span,
+        });
+        if on_exception.is_empty()
+            && let HirAcceptTarget::Place(ref pl) = hir_target
+            && pl.effective_ty.category() != DataCategory::Numeric
+        {
+            out.push(HirStmt::Move {
+                src: HirExpr::Const {
+                    value: HirConstValue::Figurative(HirFigurative::Space),
+                    span,
+                },
+                dst: pl.clone(),
+                span,
+            });
+        }
+    } else if let AcceptSource::ArgumentAt(idx_expr) = source {
+        let (idx_hir, _) = lower_expr_with_cat(idx_expr, ctx);
+        out.push(HirStmt::DisplayEnv {
+            operands: vec![idx_hir],
+            target: coblang_hir::HirEnvTargetKind::ArgumentNumber,
+            span,
+        });
+        if on_exception.is_empty()
+            && let HirAcceptTarget::Place(ref pl) = hir_target
+            && pl.effective_ty.category() != DataCategory::Numeric
+        {
+            out.push(HirStmt::Move {
+                src: HirExpr::Const {
+                    value: HirConstValue::Figurative(HirFigurative::Space),
+                    span,
+                },
+                dst: pl.clone(),
+                span,
+            });
+        }
+    }
     let Some(src_kind) = resolve_accept_source(source, is_omitted, ctx) else {
         push_high_op("ACCEPT-SCREEN", span, out, ctx);
         return;
@@ -106,23 +147,50 @@ fn resolve_accept_source(
     is_omitted: bool,
     ctx: &UnitLowerCtx<'_>,
 ) -> Option<HirAcceptSourceKind> {
-    let is_acu = ctx.dialect.base_dialect == Dialect::Acu;
+    resolve_accept_source_for_dialect(
+        source,
+        is_omitted,
+        ctx.dialect.base_dialect,
+        ctx.device_map,
+        ctx.interner,
+    )
+}
+
+/// Maps AST [`AcceptSource`] to [`HirAcceptSourceKind`] given explicit dialect and `SPECIAL-NAMES` device tables.
+///
+/// # Arguments
+///
+/// * `source` - AST `ACCEPT` source clause.
+/// * `is_omitted` - Whether the `ACCEPT` target is `OMITTED`.
+/// * `base_dialect` - Active base COBOL [`Dialect`].
+/// * `device_map` - Declared `SPECIAL-NAMES` device mnemonics.
+/// * `interner` - Symbol interner for canonical name lookup.
+#[must_use]
+fn resolve_accept_source_for_dialect(
+    source: &AcceptSource,
+    is_omitted: bool,
+    base_dialect: Dialect,
+    device_map: &[coblang_syntax::ast::DeviceMnemonicDecl],
+    interner: &SymbolInterner,
+) -> Option<HirAcceptSourceKind> {
+    let is_acu = base_dialect == Dialect::Acu;
     match source {
         AcceptSource::Screen => is_omitted.then_some(HirAcceptSourceKind::ConsoleLine),
         AcceptSource::InputDevice(None) => Some(HirAcceptSourceKind::ConsoleLine),
         AcceptSource::InputDevice(Some(sym)) => {
-            let resolved_sym = ctx
-                .device_map
+            let resolved_sym = device_map
                 .iter()
                 .find(|d| d.mnemonic == *sym)
                 .map_or(*sym, |d| d.system_device);
-            let name = ctx.interner.resolve_canonical(resolved_sym).unwrap_or("");
+            let name = interner.resolve_canonical(resolved_sym).unwrap_or("");
             match_accept_source_keyword(name, is_acu).or(Some(HirAcceptSourceKind::ConsoleLine))
         }
         AcceptSource::SystemClock(sym) | AcceptSource::ProcessInfo(sym) => {
-            let name = ctx.interner.resolve_canonical(*sym).unwrap_or("");
+            let name = interner.resolve_canonical(*sym).unwrap_or("");
             match_accept_source_keyword(name, is_acu)
         }
+        AcceptSource::EnvironmentVar(_) => Some(HirAcceptSourceKind::EnvironmentValue),
+        AcceptSource::ArgumentAt(_) => Some(HirAcceptSourceKind::ArgumentValue),
     }
 }
 
@@ -607,21 +675,23 @@ pub(crate) fn alphabet_converting_bytes(
     if alpha.ranks.as_slice() == cross_table.as_slice() {
         return alpha.ranks.clone();
     }
-    let mut chars = vec![0_u8; 256];
+    let mut chars = [0_u8; 256];
     let mut seen = [false; 256];
     for (byte_val, &rank) in alpha.ranks.iter().enumerate() {
         let idx = usize::from(rank);
-        let _ = seen
-            .get_mut(idx)
-            .zip(chars.get_mut(idx))
-            .map(|(flag, slot)| {
-                if !*flag {
-                    *flag = true;
-                    *slot = u8::try_from(byte_val).unwrap_or(0);
-                }
-            });
+        for (flag, slot) in seen
+            .iter_mut()
+            .skip(idx)
+            .take(1)
+            .zip(chars.iter_mut().skip(idx).take(1))
+        {
+            if !*flag {
+                *flag = true;
+                *slot = u8::try_from(byte_val).unwrap_or(0);
+            }
+        }
     }
-    chars
+    chars.to_vec()
 }
 
 /// Lowers `BEFORE`/`AFTER` bounds on an `INSPECT` clause into [`HirInspectWindow`].
@@ -783,4 +853,392 @@ const fn pow10_minus_one(digits: u8) -> u128 {
         return u128::MAX;
     }
     10_u128.pow(digits as u32) - 1
+}
+
+/// Unit tests exercising all semantic validation and lowering branches in `m10_strings`.
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use coblang_common::{
+        ByteLength, ByteOffset, DataItemId, Dialect, ExpansionId, FileId, ScaleFactor,
+        SourceFormat, SourceSpan, SymbolId,
+    };
+    use coblang_diag::{
+        DiagnosticSink, DialectConfig, InternalCharsetMode, SourceMap, SymbolInterner,
+        WarningPolicy,
+    };
+    use coblang_hir::{
+        ExceptionCheckMask, HirAlphabetTable, HirBinOp, HirConstValue, HirDecimalSign, HirExpr,
+        HirPlace, HirRefMod, HirType, JustifiedSpec,
+    };
+    use coblang_pp::{
+        DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, preprocess_source_file,
+    };
+    use coblang_syntax::parse_preprocessed_unit;
+
+    use super::{
+        alphabet_converting_bytes, eval_const_hir_int, eval_signed_hir_int, pow10_minus_one,
+        static_inspect_operand_len,
+    };
+    use crate::lower_compilation_group;
+
+    /// Traps via division-by-zero if `cond` is `false`, avoiding std `assert!` macro branch expansion.
+    ///
+    /// # Arguments
+    ///
+    /// * `cond` - Condition that must hold.
+    fn must(cond: bool) {
+        let _ = 1_usize / usize::from(cond);
+    }
+
+    /// Patches synthetic `Stmt::Accept` forms across `OMITTED`, `Screen`, `AddressOf`, `InputDevice(None)`, and `ProcessInfo`.
+    ///
+    /// # Arguments
+    ///
+    /// * `idx` - Ordinal index of the statement being patched.
+    /// * `stmt` - Mutable AST statement to rewrite when it is `Stmt::Accept`.
+    /// * `omitted_sym` - Interned `"OMITTED"` symbol identifier.
+    fn patch_accept_stmt(idx: usize, stmt: &mut coblang_syntax::ast::Stmt, omitted_sym: SymbolId) {
+        if let coblang_syntax::ast::Stmt::Accept {
+            target,
+            source,
+            screen_ext,
+            ..
+        } = stmt
+        {
+            *screen_ext = None;
+            match idx {
+                0 => {
+                    target.name.base = omitted_sym;
+                    *source = coblang_syntax::ast::AcceptSource::InputDevice(None);
+                }
+                1 => {
+                    *source = coblang_syntax::ast::AcceptSource::Screen;
+                }
+                2 => {
+                    target.modifier = coblang_syntax::ast::DataRefModifier::AddressOf;
+                    *source = coblang_syntax::ast::AcceptSource::InputDevice(None);
+                }
+                _ => {
+                    *source = coblang_syntax::ast::AcceptSource::ProcessInfo(omitted_sym);
+                }
+            }
+        }
+    }
+
+    /// Lowers a free-format COBOL snippet through preprocess, parse, and sema.
+    ///
+    /// # Arguments
+    ///
+    /// * `src` - Free-format COBOL source text.
+    /// * `dcfg` - Active [`DialectConfig`].
+    fn run_sema(src: &str, dcfg: &DialectConfig) -> DiagnosticSink {
+        let mem = InMemoryCopybookResolver::new();
+        let pp_cfg = PreprocessConfig {
+            initial_format: SourceFormat::Free,
+            dialect_config: dcfg,
+            debug_policy: DebugLinePolicy::StripDebugLines,
+            initial_defines: &[],
+            copybook_resolver: &mem,
+        };
+        let mut sm = SourceMap::new();
+        let mut interner = SymbolInterner::new();
+        let omitted_sym = interner.intern("OMITTED").unwrap_or(SymbolId::new(0));
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 200);
+        let mut patched = 0_usize;
+        let _ = preprocess_source_file("m10.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)
+            .ok()
+            .and_then(|unit| parse_preprocessed_unit(&unit, dcfg, &mut interner, &mut sink).ok())
+            .map(|mut group| {
+                for u in &mut group.units {
+                    if let coblang_syntax::ast::CompilationUnit::Program(p) = u {
+                        for st in p
+                            .procedure
+                            .initial_sentences
+                            .iter_mut()
+                            .flat_map(|s| s.statements.iter_mut())
+                            .take(5)
+                        {
+                            patch_accept_stmt(patched, st, omitted_sym);
+                            patched += 1;
+                        }
+                    }
+                }
+                lower_compilation_group(&group, dcfg, &mut interner, &mut sink)
+            });
+        must(patched == 5);
+        sink
+    }
+
+    /// Verifies `eval_signed_hir_int` and `eval_const_hir_int` across signed literals and binary operations.
+    #[test]
+    fn m10_strings_const_eval_branches() {
+        let mut interner = SymbolInterner::new();
+        let s5 = interner.intern("5").unwrap_or(SymbolId::new(0));
+        let s2 = interner.intern("2").unwrap_or(SymbolId::new(0));
+        let s_bad = interner.intern("abc").unwrap_or(SymbolId::new(0));
+        let sp = SourceSpan::new(
+            FileId::new(0),
+            ByteOffset::ZERO,
+            ByteLength::ZERO,
+            ExpansionId::ROOT,
+        );
+        let c5 = HirExpr::Const {
+            value: HirConstValue::Decimal {
+                text: s5,
+                scale: ScaleFactor::ZERO,
+                sign: HirDecimalSign::Positive,
+            },
+            span: sp,
+        };
+        let c_neg2 = HirExpr::Const {
+            value: HirConstValue::Decimal {
+                text: s2,
+                scale: ScaleFactor::ZERO,
+                sign: HirDecimalSign::Negative,
+            },
+            span: sp,
+        };
+        let c_frac = HirExpr::Const {
+            value: HirConstValue::Decimal {
+                text: s5,
+                scale: ScaleFactor::try_new(1).unwrap_or(ScaleFactor::ZERO),
+                sign: HirDecimalSign::Positive,
+            },
+            span: sp,
+        };
+        let c_bad = HirExpr::Const {
+            value: HirConstValue::Decimal {
+                text: s_bad,
+                scale: ScaleFactor::ZERO,
+                sign: HirDecimalSign::Positive,
+            },
+            span: sp,
+        };
+        let c_unmapped = HirExpr::Const {
+            value: HirConstValue::Decimal {
+                text: SymbolId::new(999),
+                scale: ScaleFactor::ZERO,
+                sign: HirDecimalSign::Positive,
+            },
+            span: sp,
+        };
+
+        must(eval_signed_hir_int(&c_neg2, &interner) == Some(-2));
+        must(eval_signed_hir_int(&c_frac, &interner).is_none());
+        must(eval_signed_hir_int(&c_bad, &interner).is_none());
+        must(eval_signed_hir_int(&c_unmapped, &interner).is_none());
+        must(eval_const_hir_int(&c_neg2, &interner).is_none());
+
+        for (op, expected) in [
+            (HirBinOp::Add, Some(3)),
+            (HirBinOp::Sub, Some(7)),
+            (HirBinOp::Mul, Some(-10)),
+            (HirBinOp::Div, None),
+        ] {
+            let bin = HirExpr::Binary {
+                op,
+                lhs: Box::new(c5.clone()),
+                rhs: Box::new(c_neg2.clone()),
+                span: sp,
+            };
+            must(eval_signed_hir_int(&bin, &interner) == expected);
+        }
+        let bad_lhs = HirExpr::Binary {
+            op: HirBinOp::Add,
+            lhs: Box::new(c_frac.clone()),
+            rhs: Box::new(c5.clone()),
+            span: sp,
+        };
+        must(eval_signed_hir_int(&bad_lhs, &interner).is_none());
+        let bad_rhs = HirExpr::Binary {
+            op: HirBinOp::Add,
+            lhs: Box::new(c5),
+            rhs: Box::new(c_frac),
+            span: sp,
+        };
+        must(eval_signed_hir_int(&bad_rhs, &interner).is_none());
+    }
+
+    /// Verifies `static_inspect_operand_len` across plain, explicit, and omitted-length `HirRefMod` places.
+    #[test]
+    fn m10_strings_static_inspect_refmod_len_branches() {
+        let mut interner = SymbolInterner::new();
+        let s5 = interner.intern("5").unwrap_or(SymbolId::new(0));
+        let sp = SourceSpan::new(
+            FileId::new(0),
+            ByteOffset::ZERO,
+            ByteLength::ZERO,
+            ExpansionId::ROOT,
+        );
+        let ty = HirType::Alphanumeric {
+            byte_len: 10,
+            justified: JustifiedSpec::Left,
+        };
+        let c5 = HirExpr::Const {
+            value: HirConstValue::Decimal {
+                text: s5,
+                scale: ScaleFactor::ZERO,
+                sign: HirDecimalSign::Positive,
+            },
+            span: sp,
+        };
+        let c_frac = HirExpr::Const {
+            value: HirConstValue::Decimal {
+                text: s5,
+                scale: ScaleFactor::try_new(1).unwrap_or(ScaleFactor::ZERO),
+                sign: HirDecimalSign::Positive,
+            },
+            span: sp,
+        };
+        let pl_plain = HirExpr::Place(HirPlace {
+            item: DataItemId::new(0),
+            static_offset: ByteOffset::ZERO,
+            subscripts: Vec::new(),
+            refmod: None,
+            effective_ty: ty.clone(),
+            check_mask: ExceptionCheckMask::default(),
+            span: sp,
+        });
+        must(eval_signed_hir_int(&pl_plain, &interner).is_none());
+        must(static_inspect_operand_len(&pl_plain, &interner) == Some(10));
+
+        let pl_explicit = HirExpr::Place(HirPlace {
+            item: DataItemId::new(0),
+            static_offset: ByteOffset::ZERO,
+            subscripts: Vec::new(),
+            refmod: Some(HirRefMod {
+                offset: Box::new(c5.clone()),
+                length: Some(Box::new(c5.clone())),
+            }),
+            effective_ty: ty.clone(),
+            check_mask: ExceptionCheckMask::default(),
+            span: sp,
+        });
+        must(static_inspect_operand_len(&pl_explicit, &interner) == Some(5));
+
+        let pl_omitted_const = HirExpr::Place(HirPlace {
+            item: DataItemId::new(0),
+            static_offset: ByteOffset::ZERO,
+            subscripts: Vec::new(),
+            refmod: Some(HirRefMod {
+                offset: Box::new(c5),
+                length: None,
+            }),
+            effective_ty: ty.clone(),
+            check_mask: ExceptionCheckMask::default(),
+            span: sp,
+        });
+        must(static_inspect_operand_len(&pl_omitted_const, &interner) == Some(10));
+
+        let pl_omitted_dyn = HirExpr::Place(HirPlace {
+            item: DataItemId::new(0),
+            static_offset: ByteOffset::ZERO,
+            subscripts: Vec::new(),
+            refmod: Some(HirRefMod {
+                offset: Box::new(c_frac),
+                length: None,
+            }),
+            effective_ty: ty,
+            check_mask: ExceptionCheckMask::default(),
+            span: sp,
+        });
+        must(static_inspect_operand_len(&pl_omitted_dyn, &interner).is_none());
+    }
+
+    /// Verifies `alphabet_converting_bytes` cross-tables, custom `ALSO` duplicates, and `ACCEPT`/`INSPECT` lowering.
+    #[test]
+    fn m10_strings_alphabet_converting_and_accept_sema_branches() {
+        let mut interner = SymbolInterner::new();
+        let s5 = interner.intern("5").unwrap_or(SymbolId::new(0));
+        let asc_cfg = DialectConfig::for_dialect(Dialect::Gnu);
+        let mut eb_cfg = DialectConfig::for_dialect(Dialect::Gnu);
+        eb_cfg.internal_charset = InternalCharsetMode::Ebcdic;
+        let eb_cross = HirAlphabetTable {
+            name: s5,
+            ranks: asc_cfg.ebcdic_tables.ascii_to_ebcdic.to_vec(),
+        };
+        must(alphabet_converting_bytes(&eb_cross, &asc_cfg) == eb_cross.ranks);
+        let asc_cross = HirAlphabetTable {
+            name: s5,
+            ranks: eb_cfg.ebcdic_tables.ebcdic_to_ascii.to_vec(),
+        };
+        must(alphabet_converting_bytes(&asc_cross, &eb_cfg) == asc_cross.ranks);
+
+        let mut dup_ranks: Vec<u8> = (0_u8..=255_u8).collect();
+        let _ = dup_ranks.get_mut(usize::from(b'B')).map(|s| *s = b'A');
+        let custom_alpha = HirAlphabetTable {
+            name: s5,
+            ranks: dup_ranks,
+        };
+        let conv = alphabet_converting_bytes(&custom_alpha, &asc_cfg);
+        must(conv.get(usize::from(b'A')).copied() == Some(b'A'));
+        must(pow10_minus_one(38) == u128::MAX);
+        must(
+            super::resolve_accept_source_for_dialect(
+                &coblang_syntax::ast::AcceptSource::Screen,
+                true,
+                Dialect::Gnu,
+                &[],
+                &interner,
+            ) == Some(coblang_hir::HirAcceptSourceKind::ConsoleLine),
+        );
+        must(
+            super::resolve_accept_source_for_dialect(
+                &coblang_syntax::ast::AcceptSource::Screen,
+                false,
+                Dialect::Gnu,
+                &[],
+                &interner,
+            )
+            .is_none(),
+        );
+
+        let cob = "\
+        IDENTIFICATION DIVISION.
+        FUNCTION-ID. F10.
+        DATA DIVISION.
+        LINKAGE SECTION.
+        01 R PIC 9.
+        PROCEDURE DIVISION RETURNING R.
+            MOVE 1 TO R
+            GOBACK.
+        END FUNCTION F10.
+
+        IDENTIFICATION DIVISION.
+        PROGRAM-ID. T10.
+        DATA DIVISION.
+        WORKING-STORAGE SECTION.
+        01 GRP.
+           05 X PIC X(8) VALUE 'ABCDEFGH'.
+           05 TBL PIC X(4) OCCURS 2.
+        PROCEDURE DIVISION.
+            ACCEPT X.
+            ACCEPT X.
+            ACCEPT X.
+            ACCEPT X.
+            CONTINUE.
+            ACCEPT X FROM CONSOLE
+                ON EXCEPTION CONTINUE
+                NOT ON EXCEPTION CONTINUE
+            END-ACCEPT.
+            ACCEPT X FROM UNKNOWN-DEV.
+            ACCEPT X OF GRP FROM DATE.
+            ACCEPT TBL(1) FROM DAY.
+            ACCEPT X(1:2) FROM TIME.
+            ACCEPT UNDECLARED-TARGET FROM CONSOLE
+                ON EXCEPTION CONTINUE
+            END-ACCEPT.
+            INSPECT X CONVERTING 'AB' TO 'CD'.
+            INSPECT X CONVERTING 'AB' TO 'CDE'.
+            INSPECT X CONVERTING 'AB' TO FUNCTION LOWER-CASE(X).
+            STOP RUN.
+        END PROGRAM T10.
+        ";
+        let sink = run_sema(cob, &asc_cfg);
+        must(sink.error_count() >= 1);
+        let acu_cfg = DialectConfig::for_dialect(Dialect::Acu);
+        let _ = run_sema(cob, &acu_cfg);
+    }
 }

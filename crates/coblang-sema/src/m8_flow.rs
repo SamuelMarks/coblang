@@ -256,54 +256,14 @@ pub(crate) fn emit_perform_control_loop(
             out.extend(core_body);
         }
         PerformControl::Times(count_ast) => {
-            let (count_expr, cat) = lower_expr_with_cat(count_ast, ctx);
-            validate_arith_category(
-                cat,
-                EditedTargetPolicy::StrictNumeric,
-                count_ast.span(),
-                ctx.sink,
+            emit_perform_times_loop(
+                count_ast,
+                wrap_loop_body(core_body),
+                trace_s,
+                span,
+                out,
+                ctx,
             );
-            if trace_s {
-                out.push(crate::m13_exceptions::make_trace_stmt_hook("PERFORM", span));
-                out.push(crate::m13_exceptions::make_trace_auto_guard(false, span));
-            }
-            let cnt_place = alloc_i64_counter_place(span, ctx);
-            out.push(HirStmt::AssignArith {
-                targets: vec![(cnt_place.clone(), HirRounding::Truncate)],
-                expr: count_expr,
-                on_size_error: Vec::new(),
-                not_on_size_error: Vec::new(),
-                span,
-            });
-            let zero = const_int_expr("0", span, ctx);
-            let one = const_int_expr("1", span, ctx);
-            let dec_step = HirStmt::AssignArith {
-                targets: vec![(cnt_place.clone(), HirRounding::Truncate)],
-                expr: HirExpr::Binary {
-                    op: HirBinOp::Sub,
-                    lhs: Box::new(HirExpr::Place(cnt_place.clone())),
-                    rhs: Box::new(one),
-                    span,
-                },
-                on_size_error: Vec::new(),
-                not_on_size_error: Vec::new(),
-                span,
-            };
-            out.push(HirStmt::Loop {
-                kind: HirLoopKind::UserPerform,
-                test_before: HirLoopTest::Before,
-                until: HirCondition::Compare {
-                    op: HirRelOp::Le,
-                    lhs: HirExpr::Place(cnt_place),
-                    rhs: zero,
-                },
-                body: wrap_loop_body(core_body),
-                cycle_step: vec![dec_step],
-                span,
-            });
-            if trace_s {
-                out.push(crate::m13_exceptions::make_trace_auto_guard(true, span));
-            }
         }
         PerformControl::Until {
             test_pos,
@@ -312,6 +272,7 @@ pub(crate) fn emit_perform_control_loop(
             let test_before = map_test_pos(*test_pos);
             let cond_span = crate::m13_exceptions::condition_span(condition);
             let until = lower_condition(condition, ctx);
+            emit_const_numlit_cond_warnings(&until, cond_span, ctx);
             if is_const_false_hir_cond(&until, ctx.interner) {
                 ctx.sink.emit(Diagnostic::warning(
                     DiagnosticCode::W0006GeneralWarning,
@@ -371,6 +332,74 @@ pub(crate) fn emit_perform_control_loop(
                 out.push(crate::m13_exceptions::make_trace_auto_guard(true, span));
             }
         }
+    }
+}
+
+/// Emits a `PERFORM <count> TIMES` counted loop into `out`.
+///
+/// # Arguments
+///
+/// * `count_ast` - AST repetition count expression.
+/// * `wrapped_body` - Lowered loop body statements.
+/// * `trace_s` - Whether `-ftraceall` statement tracing is active.
+/// * `span` - Statement span.
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Unit lowering context.
+fn emit_perform_times_loop(
+    count_ast: &Expr,
+    wrapped_body: Vec<HirStmt>,
+    trace_s: bool,
+    span: SourceSpan,
+    out: &mut Vec<HirStmt>,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    let (count_expr, cat) = lower_expr_with_cat(count_ast, ctx);
+    validate_arith_category(
+        cat,
+        EditedTargetPolicy::StrictNumeric,
+        count_ast.span(),
+        ctx.sink,
+    );
+    if trace_s {
+        out.push(crate::m13_exceptions::make_trace_stmt_hook("PERFORM", span));
+        out.push(crate::m13_exceptions::make_trace_auto_guard(false, span));
+    }
+    let cnt_place = alloc_i64_counter_place(span, ctx);
+    out.push(HirStmt::AssignArith {
+        targets: vec![(cnt_place.clone(), HirRounding::Truncate)],
+        expr: count_expr,
+        on_size_error: Vec::new(),
+        not_on_size_error: Vec::new(),
+        span,
+    });
+    let zero = const_int_expr("0", span, ctx);
+    let one = const_int_expr("1", span, ctx);
+    let dec_step = HirStmt::AssignArith {
+        targets: vec![(cnt_place.clone(), HirRounding::Truncate)],
+        expr: HirExpr::Binary {
+            op: HirBinOp::Sub,
+            lhs: Box::new(HirExpr::Place(cnt_place.clone())),
+            rhs: Box::new(one),
+            span,
+        },
+        on_size_error: Vec::new(),
+        not_on_size_error: Vec::new(),
+        span,
+    };
+    out.push(HirStmt::Loop {
+        kind: HirLoopKind::UserPerform,
+        test_before: HirLoopTest::Before,
+        until: HirCondition::Compare {
+            op: HirRelOp::Le,
+            lhs: HirExpr::Place(cnt_place),
+            rhs: zero,
+        },
+        body: wrapped_body,
+        cycle_step: vec![dec_step],
+        span,
+    });
+    if trace_s {
+        out.push(crate::m13_exceptions::make_trace_auto_guard(true, span));
     }
 }
 
@@ -482,18 +511,18 @@ fn build_varying_before_tier(
     core_body: Vec<HirStmt>,
     span: SourceSpan,
 ) -> HirStmt {
-    let cycle_step = vec![make_counter_step_stmt(cur, span)];
+    let mut cycle_step = vec![make_counter_step_stmt(cur, span)];
+    for inner in rest {
+        cycle_step.push(make_counter_init_stmt(inner, span));
+    }
     let body = if let Some((next_tier, tail)) = rest.split_first() {
-        vec![
-            build_varying_before_tier(
-                next_tier,
-                tail,
-                HirLoopKind::InternalAfterTier,
-                core_body,
-                span,
-            ),
-            make_counter_init_stmt(next_tier, span),
-        ]
+        vec![build_varying_before_tier(
+            next_tier,
+            tail,
+            HirLoopKind::InternalAfterTier,
+            core_body,
+            span,
+        )]
     } else {
         core_body
     };
@@ -984,14 +1013,31 @@ pub(crate) fn lower_set_actions(
     ctx: &mut UnitLowerCtx<'_>,
 ) {
     for act in actions {
-        validate_set_action(
+        let is_repo_proto_entry = matches!(
             act,
-            ctx.scope,
-            &ctx.layout.items,
-            ctx.symtab,
-            ctx.interner,
-            ctx.sink,
+            SetAction::ToEntry {
+                entry: Expr::Data(dref),
+                ..
+            } if dref.modifier == DataRefModifier::Plain
+                && dref.name.qualifiers.is_empty()
+                && dref.subscripts.is_empty()
+                && dref.refmod.is_none()
+                && ctx.repo_scope.program_imports.contains_key(&dref.name.base)
+                && ctx
+                    .symtab
+                    .resolve_symbol_silent(ctx.scope, dref.name.base, &[])
+                    .is_none()
         );
+        if !is_repo_proto_entry {
+            validate_set_action(
+                act,
+                ctx.scope,
+                &ctx.layout.items,
+                ctx.symtab,
+                ctx.interner,
+                ctx.sink,
+            );
+        }
         lower_single_set_action(act, span, out, ctx);
     }
 }
@@ -1163,17 +1209,13 @@ fn extract_set_index_const_int(
         return None;
     };
     match value {
-        HirConstValue::Figurative(HirFigurative::Zero) => Some(0),
-        HirConstValue::Decimal { text, scale, sign } if scale.get() == 0 => {
-            let raw = interner.resolve_original(*text).ok()?;
-            let parsed = raw.parse::<i128>().ok()?;
-            Some(if *sign == HirDecimalSign::Negative && parsed > 0 {
-                -parsed
-            } else {
-                parsed
-            })
+        HirConstValue::Decimal { text, sign, .. } => {
+            let raw = interner.resolve_original(*text).unwrap_or("").trim();
+            let is_neg = raw.starts_with('-') || (*sign == HirDecimalSign::Negative);
+            let mag = raw.trim_start_matches(['+', '-']).parse::<i128>().ok()?;
+            Some(if is_neg { -mag } else { mag })
         }
-        _ => None,
+        _ => Some(0),
     }
 }
 
@@ -1470,7 +1512,6 @@ pub(crate) fn build_parent_place_with_subscripts(
 fn is_const_false_hir_cond(cond: &HirCondition, interner: &coblang_diag::SymbolInterner) -> bool {
     match cond {
         HirCondition::BoolConst(HirTruthValue::False) => true,
-        HirCondition::BoolConst(HirTruthValue::True) => false,
         HirCondition::Not(inner) => is_const_true_hir_cond(inner, interner),
         HirCondition::And(lhs, rhs) => {
             is_const_false_hir_cond(lhs, interner) || is_const_false_hir_cond(rhs, interner)
@@ -1495,7 +1536,6 @@ fn is_const_false_hir_cond(cond: &HirCondition, interner: &coblang_diag::SymbolI
 fn is_const_true_hir_cond(cond: &HirCondition, interner: &coblang_diag::SymbolInterner) -> bool {
     match cond {
         HirCondition::BoolConst(HirTruthValue::True) => true,
-        HirCondition::BoolConst(HirTruthValue::False) => false,
         HirCondition::Not(inner) => is_const_false_hir_cond(inner, interner),
         HirCondition::And(lhs, rhs) => {
             is_const_true_hir_cond(lhs, interner) && is_const_true_hir_cond(rhs, interner)
@@ -1552,21 +1592,90 @@ fn parse_const_dec_expr(expr: &HirExpr, interner: &coblang_diag::SymbolInterner)
     else {
         return None;
     };
-    let raw = interner.resolve_original(*text).ok()?.trim();
-    let is_neg = *sign == HirDecimalSign::Negative || raw.starts_with('-');
+    let raw = interner.resolve_original(*text).unwrap_or("").trim();
+    let is_neg = raw.starts_with('-') || (*sign == HirDecimalSign::Negative);
     let digits_only: String = raw
         .trim_start_matches(['+', '-'])
         .chars()
         .filter(char::is_ascii_digit)
         .collect();
     let mag: i128 = digits_only.parse().ok()?;
-    let sc = u32::try_from(scale.get().max(0)).ok()?;
+    let sc = u32::from(scale.get().max(0).cast_unsigned());
     if sc > 18 {
         return None;
     }
-    let factor = 10_i128.checked_pow(18 - sc)?;
+    let factor = 10_i128.pow(18 - sc);
     let scaled = mag.checked_mul(factor)?;
     Some(if is_neg { -scaled } else { scaled })
+}
+
+/// Emits `-Wconstant-numlit-expression` (`WarningGroup::StrictTyping`) diagnostics for constant
+/// numeric-literal relational comparisons inside `cond`.
+///
+/// # Arguments
+///
+/// * `cond` - Lowered [`HirCondition`].
+/// * `span` - Condition source span.
+/// * `ctx` - Shared unit lowering context.
+pub(crate) fn emit_const_numlit_cond_warnings(
+    cond: &HirCondition,
+    span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    match cond {
+        HirCondition::Not(inner) => emit_const_numlit_cond_warnings(inner, span, ctx),
+        HirCondition::And(lhs, rhs) | HirCondition::Or(lhs, rhs) => {
+            emit_const_numlit_cond_warnings(lhs, span, ctx);
+            emit_const_numlit_cond_warnings(rhs, span, ctx);
+        }
+        HirCondition::Compare { op, lhs, rhs } => {
+            if let (
+                HirExpr::Const {
+                    value: HirConstValue::Decimal { text: lt, .. },
+                    ..
+                },
+                HirExpr::Const {
+                    value: HirConstValue::Decimal { text: rt, .. },
+                    ..
+                },
+                Some(res),
+            ) = (lhs, rhs, eval_const_dec_cmp(*op, lhs, rhs, ctx.interner))
+            {
+                let l_raw = ctx.interner.resolve_original(*lt).unwrap_or("");
+                let r_raw = ctx.interner.resolve_original(*rt).unwrap_or("");
+                let op_lbl = rel_op_diag_label(*op);
+                let tf_lbl = if res { "TRUE" } else { "FALSE" };
+                ctx.sink.emit(Diagnostic::warning(
+                    DiagnosticCode::W0006GeneralWarning,
+                    coblang_diag::WarningGroup::StrictTyping,
+                    Some(span),
+                    format!(
+                        "expression '{}' {op_lbl} '{}' is always {tf_lbl}",
+                        l_raw.trim(),
+                        r_raw.trim()
+                    ),
+                ));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Maps [`HirRelOp`] to the human-readable operator phrase used in `-Wconstant-numlit-expression`.
+///
+/// # Arguments
+///
+/// * `op` - Relational operator.
+#[must_use]
+const fn rel_op_diag_label(op: HirRelOp) -> &'static str {
+    match op {
+        HirRelOp::Eq => "EQUALS",
+        HirRelOp::Ne => "NOT EQUALS",
+        HirRelOp::Lt => "LESS THAN",
+        HirRelOp::Le => "LESS OR EQUAL",
+        HirRelOp::Gt => "GREATER THAN",
+        HirRelOp::Ge => "GREATER OR EQUAL",
+    }
 }
 
 /// Extracts the enclosing `SECTION` [`coblang_common::SymbolId`] from `ctx.active_proc_label` when present.
@@ -1575,7 +1684,9 @@ fn parse_const_dec_expr(expr: &HirExpr, interner: &coblang_diag::SymbolInterner)
 ///
 /// * `ctx` - Unit lowering context.
 #[must_use]
-fn current_section_symbol(ctx: &mut UnitLowerCtx<'_>) -> Option<coblang_common::SymbolId> {
+pub(crate) fn current_section_symbol(
+    ctx: &mut UnitLowerCtx<'_>,
+) -> Option<coblang_common::SymbolId> {
     if ctx.active_proc_label.is_empty() {
         return None;
     }

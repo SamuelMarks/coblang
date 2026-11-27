@@ -13,3 +13,7 @@ workspace = true
 coblang-common.workspace = true
 coblang-hir.workspace = true
 coblang-decimal.workspace = true
+
+[dev-dependencies]
+coblang-rt-abi.workspace = true
+coblang-rt-core.workspace = true

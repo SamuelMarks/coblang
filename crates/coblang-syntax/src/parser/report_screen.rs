@@ -1246,9 +1246,33 @@ impl Parser<'_> {
             };
 
             let mut clauses = Vec::new();
+            let mut gui_kind = GraphicalEntryKind::Standard;
+            let mut data_pos = DataItemPositionPresence::LiteralOnly;
             while !self.at_end_or_period() {
                 self.tick()?;
+                if self.try_parse_graphical_screen_clause(&mut gui_kind, &mut data_pos)? {
+                    continue;
+                }
                 if let Some(cl) = self.try_parse_screen_section_clause()? {
+                    if gui_kind == GraphicalEntryKind::GraphicalControl {
+                        match &cl {
+                            ScreenClauseAst::Color { .. } => {
+                                self.sink.emit(coblang_diag::Diagnostic::warning(
+                                    coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                                    coblang_diag::WarningGroup::Unfinished,
+                                    Some(self.current_span()),
+                                    String::from("COLOR clause (SCREEN) is not implemented"),
+                                ));
+                            }
+                            ScreenClauseAst::Size {
+                                expr: Expr::Data(_),
+                                ..
+                            } => {
+                                data_pos = DataItemPositionPresence::FromDataItem;
+                            }
+                            _ => {}
+                        }
+                    }
                     clauses.push(cl);
                 } else {
                     self.emit_syntax_error(
@@ -1259,6 +1283,7 @@ impl Parser<'_> {
                 }
             }
             let end_sp = self.current_span();
+            self.finalize_graphical_screen_entry(gui_kind, data_pos, start, end_sp, &mut clauses);
             let _ = self.consume_period();
             out.push(ScreenEntry {
                 level,
@@ -1268,6 +1293,119 @@ impl Parser<'_> {
             });
         }
         Ok(())
+    }
+
+    /// Emits trailing graphical screen diagnostics and synthesizes a benign `VALUE` clause when needed.
+    ///
+    /// # Arguments
+    ///
+    /// * `gui_kind` - Whether the entry declared an ACUCOBOL graphical control type.
+    /// * `data_pos` - Whether geometry clauses referenced a runtime data item.
+    /// * `start` - Entry start span.
+    /// * `end_sp` - Entry closing period span.
+    /// * `clauses` - Mutable clause list for the entry.
+    fn finalize_graphical_screen_entry(
+        &mut self,
+        gui_kind: GraphicalEntryKind,
+        data_pos: DataItemPositionPresence,
+        start: SourceSpan,
+        end_sp: SourceSpan,
+        clauses: &mut Vec<ScreenClauseAst>,
+    ) {
+        if data_pos == DataItemPositionPresence::FromDataItem {
+            self.sink.emit(coblang_diag::Diagnostic::warning(
+                coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                coblang_diag::WarningGroup::Unfinished,
+                Some(end_sp),
+                String::from("screen positions from data-item is not implemented"),
+            ));
+        }
+        if gui_kind == GraphicalEntryKind::GraphicalControl
+            && !clauses.iter().any(|c| {
+                matches!(
+                    c,
+                    ScreenClauseAst::Picture { .. }
+                        | ScreenClauseAst::Value { .. }
+                        | ScreenClauseAst::From { .. }
+                        | ScreenClauseAst::To { .. }
+                        | ScreenClauseAst::Using { .. }
+                )
+            })
+        {
+            clauses.push(ScreenClauseAst::Value {
+                atom: ValueAtom::String {
+                    prefix: crate::StringPrefix::Plain,
+                    bytes: vec![b' '],
+                },
+                implicit_keyword: false,
+                span: start,
+            });
+        }
+    }
+
+    /// Consumes ACUCOBOL graphical control type/modifier clauses in `SCREEN SECTION`.
+    ///
+    /// # Arguments
+    ///
+    /// * `gui_kind` - Updated to [`GraphicalEntryKind::GraphicalControl`] when a control type is seen.
+    /// * `data_pos` - Updated when `LINES` references a runtime data item.
+    fn try_parse_graphical_screen_clause(
+        &mut self,
+        gui_kind: &mut GraphicalEntryKind,
+        data_pos: &mut DataItemPositionPresence,
+    ) -> Result<bool> {
+        self.skip_separators();
+        if is_graphical_control_keyword(self.current_word()) {
+            let sp = self.current_span();
+            self.advance();
+            *gui_kind = GraphicalEntryKind::GraphicalControl;
+            self.sink.emit(coblang_diag::Diagnostic::warning(
+                coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                coblang_diag::WarningGroup::Unfinished,
+                Some(sp),
+                String::from("GRAPHICAL CONTROL is not implemented"),
+            ));
+            return Ok(true);
+        }
+        if self.consume_any_word(&[
+            "3-D", "UNSORTED", "BOXED", "ENGRAVED", "LOWERED", "RAISED", "RIMMED",
+        ]) {
+            return Ok(true);
+        }
+        if self.consume_any_word(&[
+            "EXCEPTION-VALUE",
+            "TERMINATION-VALUE",
+            "CLINE",
+            "CCOL",
+            "CSIZE",
+            "CLINES",
+            "EVENT",
+        ]) {
+            let _ = self.consume_word("IS");
+            if self.peek().kind == TokenKind::Eq {
+                self.advance();
+            }
+            let _ = self.parse_screen_bounded_expr()?;
+            return Ok(true);
+        }
+        if self.consume_word("LINES") {
+            let _ = self.consume_word("IS");
+            if self.peek().kind == TokenKind::Eq {
+                self.advance();
+            }
+            let expr = self.parse_screen_bounded_expr()?;
+            if matches!(expr, Expr::Data(_)) {
+                *data_pos = DataItemPositionPresence::FromDataItem;
+            }
+            self.sink.emit(coblang_diag::Diagnostic::warning(
+                coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                coblang_diag::WarningGroup::Unfinished,
+                Some(self.current_span()),
+                String::from("LINES clause is not implemented"),
+            ));
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Consumes a level number in `SCREEN SECTION` (allowing `88` without a parser error so sema reports it).
@@ -1367,7 +1505,7 @@ impl Parser<'_> {
             let occ = self.parse_occurs_clause();
             return Ok(Some(ScreenClauseAst::Occurs(occ)));
         }
-        self.try_parse_common_screen_attr_clause(cl_sp, true)
+        self.try_parse_common_screen_attr_clause(cl_sp, ScreenClauseSite::ScreenSection)
     }
 
     /// Parses `FROM <expr>` in `SCREEN SECTION`, rejecting dialect-reserved words used as data names.
@@ -1380,7 +1518,7 @@ impl Parser<'_> {
         } = self.peek().kind
         {
             let w = self.sym_str(sym);
-            if match_figurative_word(w).is_none() && !is_valid_reserved_expr_starter(w) {
+            if !is_valid_reserved_expr_starter(w) {
                 let sp = self.current_span();
                 self.emit_syntax_error(
                     sp,
@@ -1440,11 +1578,11 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `cl_sp` - Starting span of the clause.
-    /// * `in_screen_section` - `true` inside `SCREEN SECTION` (enables `BLANK WHEN ZERO`).
+    /// * `site` - Enclosing [`ScreenClauseSite`] (`ScreenSection` vs `AcceptOrDisplay`).
     fn try_parse_common_screen_attr_clause(
         &mut self,
         cl_sp: SourceSpan,
-        in_screen_section: bool,
+        site: ScreenClauseSite,
     ) -> Result<Option<ScreenClauseAst>> {
         let had_with = self.consume_word("WITH");
         let cl_sp = if had_with { cl_sp } else { self.current_span() };
@@ -1465,19 +1603,19 @@ impl Parser<'_> {
         if self.consume_word("LINE") {
             let _ = self.consume_word("NUMBER");
             let _ = self.consume_word("IS");
-            let coord = self.parse_screen_coord_ast(cl_sp, in_screen_section)?;
+            let coord = self.parse_screen_coord_ast(cl_sp, site)?;
             return Ok(Some(ScreenClauseAst::Line(coord)));
         }
         if !self.col_is_custom_register() && self.consume_any_word(&["COLUMN", "COL", "POS"]) {
             let _ = self.consume_word("NUMBER");
             let _ = self.consume_word("IS");
-            let coord = self.parse_screen_coord_ast(cl_sp, in_screen_section)?;
+            let coord = self.parse_screen_coord_ast(cl_sp, site)?;
             return Ok(Some(ScreenClauseAst::Column(coord)));
         }
         if self.consume_word("COLUMN") {
             let _ = self.consume_word("NUMBER");
             let _ = self.consume_word("IS");
-            let coord = self.parse_screen_coord_ast(cl_sp, in_screen_section)?;
+            let coord = self.parse_screen_coord_ast(cl_sp, site)?;
             return Ok(Some(ScreenClauseAst::Column(coord)));
         }
         if self.consume_word("BLANK") {
@@ -1487,7 +1625,7 @@ impl Parser<'_> {
             if self.consume_word("LINE") {
                 return Ok(Some(ScreenClauseAst::BlankLine(cl_sp)));
             }
-            if in_screen_section {
+            if site == ScreenClauseSite::ScreenSection {
                 let _ = self.consume_word("WHEN");
                 let _ = self.consume_any_word(&["ZERO", "ZEROS", "ZEROES"]);
                 return Ok(Some(ScreenClauseAst::BlankWhenZero(cl_sp)));
@@ -1507,7 +1645,7 @@ impl Parser<'_> {
         if let Some(flag_cl) = self.try_parse_simple_screen_flag(cl_sp) {
             return Ok(Some(flag_cl));
         }
-        self.try_parse_parameterized_screen_clause(cl_sp, in_screen_section)
+        self.try_parse_parameterized_screen_clause(cl_sp, site)
     }
 
     /// Parses zero-operand visual/editing screen attribute flags (`BELL`, `HIGHLIGHT`, `AUTO`, etc.).
@@ -1560,7 +1698,7 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `cl_sp` - Starting span of the screen clause.
-    /// * `in_screen_section` - `true` when parsing inside `SCREEN SECTION` rather than `DISPLAY`/`ACCEPT`.
+    /// * `site` - Enclosing [`ScreenClauseSite`] (`ScreenSection` vs `AcceptOrDisplay`).
     ///
     /// # Errors
     ///
@@ -1568,7 +1706,7 @@ impl Parser<'_> {
     fn try_parse_parameterized_screen_clause(
         &mut self,
         cl_sp: SourceSpan,
-        in_screen_section: bool,
+        site: ScreenClauseSite,
     ) -> Result<Option<ScreenClauseAst>> {
         if self.consume_word("PROMPT") {
             let _ = self.consume_word("CHARACTER");
@@ -1616,6 +1754,9 @@ impl Parser<'_> {
         }
         if self.consume_word("SIZE") {
             let _ = self.consume_word("IS");
+            if self.peek().kind == TokenKind::Eq {
+                self.advance();
+            }
             let expr = self.parse_screen_bounded_expr()?;
             return Ok(Some(ScreenClauseAst::Size {
                 span: cl_sp.merge(expr.span()),
@@ -1640,6 +1781,9 @@ impl Parser<'_> {
         }
         if self.consume_any_word(&["COLOR", "COLOUR"]) {
             let _ = self.consume_word("IS");
+            if self.peek().kind == TokenKind::Eq {
+                self.advance();
+            }
             let expr = self.parse_screen_bounded_expr()?;
             return Ok(Some(ScreenClauseAst::Color {
                 span: cl_sp.merge(expr.span()),
@@ -1662,7 +1806,7 @@ impl Parser<'_> {
         if self.consume_word("CONVERSION") {
             return Ok(Some(ScreenClauseAst::Conversion(cl_sp)));
         }
-        self.try_parse_scroll_timeout_cursor_clause(cl_sp, in_screen_section)
+        self.try_parse_scroll_timeout_cursor_clause(cl_sp, site)
     }
 
     /// Parses `SCROLL`, `TIME-OUT` / `BEFORE TIME`, and `CURSOR IS` screen clauses.
@@ -1670,7 +1814,7 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `cl_sp` - Starting span of the screen clause.
-    /// * `in_screen_section` - `true` when parsing inside `SCREEN SECTION`.
+    /// * `site` - Enclosing [`ScreenClauseSite`] (`ScreenSection` vs `AcceptOrDisplay`).
     ///
     /// # Errors
     ///
@@ -1678,7 +1822,7 @@ impl Parser<'_> {
     fn try_parse_scroll_timeout_cursor_clause(
         &mut self,
         cl_sp: SourceSpan,
-        in_screen_section: bool,
+        site: ScreenClauseSite,
     ) -> Result<Option<ScreenClauseAst>> {
         if self.consume_word("SCROLL") {
             let down = if self.consume_word("DOWN") {
@@ -1729,7 +1873,7 @@ impl Parser<'_> {
                 unit_ms: 10,
             }));
         }
-        if !in_screen_section && self.consume_word("CURSOR") {
+        if site == ScreenClauseSite::AcceptOrDisplay && self.consume_word("CURSOR") {
             let _ = self.consume_word("IS");
             let expr = self.parse_screen_bounded_expr()?;
             return Ok(Some(ScreenClauseAst::CursorOffset {
@@ -1745,11 +1889,11 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `cl_sp` - Span of `LINE` / `COLUMN`.
-    /// * `in_screen_section` - `true` when inside `SCREEN SECTION`.
+    /// * `site` - Enclosing [`ScreenClauseSite`] (`ScreenSection` vs `AcceptOrDisplay`).
     fn parse_screen_coord_ast(
         &mut self,
         cl_sp: SourceSpan,
-        in_screen_section: bool,
+        site: ScreenClauseSite,
     ) -> Result<ScreenCoordAst> {
         self.skip_separators();
         let dir = if self.consume_word("PLUS") {
@@ -1767,8 +1911,9 @@ impl Parser<'_> {
         };
         self.skip_separators();
         if self.at_end_or_period()
-            || (in_screen_section && is_screen_clause_starter(self.current_word(), self.peek()))
-            || (!in_screen_section && self.at_screen_io_coord_end())
+            || (site == ScreenClauseSite::ScreenSection
+                && is_screen_clause_starter(self.current_word(), self.peek()))
+            || (site == ScreenClauseSite::AcceptOrDisplay && self.at_screen_io_coord_end())
         {
             let default_expr = if dir == ScreenCoordDirAst::Absolute {
                 None
@@ -1898,6 +2043,12 @@ impl Parser<'_> {
     ///
     /// * `start` - Opening `DISPLAY` verb span.
     pub(crate) fn parse_display_stmt_m19(&mut self, start: SourceSpan) -> Result<Stmt> {
+        if self.at_display_window_start() {
+            return Ok(self.parse_display_window_stmt(start));
+        }
+        if self.at_display_message_start() {
+            return Ok(self.parse_display_message_stmt(start));
+        }
         let mut operands = Vec::new();
         let mut acc = DisplayParseAccum {
             items: Vec::new(),
@@ -1905,7 +2056,7 @@ impl Parser<'_> {
             trailing_upon: None,
             advancing: DisplayAdvancing::AdvanceLine,
             no_advancing_span: None,
-            has_any_screen_syntax: false,
+            screen_syntax: ScreenSyntaxPresence::NoneSeen,
         };
         let mut leading_clauses: Vec<ScreenClauseAst> = Vec::new();
 
@@ -1916,13 +2067,15 @@ impl Parser<'_> {
                 continue;
             }
             if let Some(ms_pos) = self.try_parse_ms_position_clause()? {
-                acc.has_any_screen_syntax = true;
+                acc.screen_syntax = ScreenSyntaxPresence::Seen;
                 leading_clauses.push(ms_pos);
                 continue;
             }
             let cl_sp = self.current_span();
-            if let Some(sc) = self.try_parse_common_screen_attr_clause(cl_sp, false)? {
-                acc.has_any_screen_syntax = true;
+            if let Some(sc) =
+                self.try_parse_common_screen_attr_clause(cl_sp, ScreenClauseSite::AcceptOrDisplay)?
+            {
+                acc.screen_syntax = ScreenSyntaxPresence::Seen;
                 if let Some(last) = acc.items.last_mut() {
                     last.clauses.push(sc);
                 } else {
@@ -1937,7 +2090,7 @@ impl Parser<'_> {
             self.parse_display_item_trailing_clauses(
                 &mut item_clauses,
                 &mut leading_clauses,
-                &mut acc.has_any_screen_syntax,
+                &mut acc.screen_syntax,
             )?;
             acc.items.push(ScreenDisplayItemAst {
                 operand: Some(expr),
@@ -1968,7 +2121,7 @@ impl Parser<'_> {
             ));
         }
         let stmt_span = start.merge(end_span);
-        let screen_ext = if acc.has_any_screen_syntax
+        let screen_ext = if acc.screen_syntax == ScreenSyntaxPresence::Seen
             || acc.advancing == DisplayAdvancing::NoAdvancing
             || acc.items.len() > 1
             || acc.upon.is_some()
@@ -1994,6 +2147,106 @@ impl Parser<'_> {
         })
     }
 
+    /// Checks whether the cursor sits at `DISPLAY [FLOATING|STANDARD|INITIAL|INDEPENDENT] WINDOW` or `DISPLAY SUBWINDOW`.
+    #[must_use]
+    fn at_display_window_start(&self) -> bool {
+        matches!(self.current_word(), Some("WINDOW" | "SUBWINDOW"))
+            || (matches!(
+                self.current_word(),
+                Some("FLOATING" | "STANDARD" | "INITIAL" | "INDEPENDENT")
+            ) && self.peek_word_at(1, "WINDOW"))
+    }
+
+    /// Returns `true` at the end of a `DISPLAY WINDOW` or `DISPLAY MESSAGE` statement.
+    #[must_use]
+    fn at_gui_display_end(&self) -> bool {
+        self.at_end_or_period()
+            || (self.current_word() != Some("TITLE") && self.at_clause_boundary(&["END-DISPLAY"]))
+    }
+
+    /// Parses ACUCOBOL `DISPLAY ... WINDOW` / `SUBWINDOW`, validating `POP-UP AREA` handle kinds.
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - Opening span of `DISPLAY`.
+    fn parse_display_window_stmt(&mut self, start: SourceSpan) -> Stmt {
+        self.sink.emit(coblang_diag::Diagnostic::warning(
+            coblang_diag::DiagnosticCode::W0006GeneralWarning,
+            coblang_diag::WarningGroup::Unfinished,
+            Some(start),
+            String::from("GRAPHICAL WINDOW is not implemented"),
+        ));
+        while !self.at_gui_display_end() {
+            if self.consume_word("POP-UP") {
+                let _ = self.consume_word("AREA");
+                let _ = self.consume_word("IS");
+                if self.peek().kind == TokenKind::Eq {
+                    self.advance();
+                }
+                if let Some((h_sym, h_sp, _)) = self.eat_word()
+                    && matches!(
+                        self.handle_items.get(&h_sym),
+                        Some(
+                            crate::parser::HandleSubkind::Thread
+                                | crate::parser::HandleSubkind::Menu
+                                | crate::parser::HandleSubkind::Control
+                        )
+                    )
+                {
+                    self.sink.emit(coblang_diag::Diagnostic::error(
+                        coblang_diag::DiagnosticCode::E0003Syntax,
+                        Some(h_sp),
+                        String::from("HANDLE must be either a generic or a WINDOW HANDLE or X(10)"),
+                    ));
+                }
+                continue;
+            }
+            self.advance();
+        }
+        let _ = self.consume_word("END-DISPLAY");
+        Stmt::Continue {
+            after_seconds: None,
+            span: start.merge(self.current_span()),
+        }
+    }
+
+    /// Checks whether the cursor sits at ACUCOBOL `DISPLAY MESSAGE [BOX] ...` (and `MESSAGE` is not a variable).
+    #[must_use]
+    fn at_display_message_start(&self) -> bool {
+        match self.peek().kind {
+            TokenKind::Word { sym, .. } => {
+                self.kw_str(sym) == "MESSAGE" && !self.declared_data_names.contains(&sym)
+            }
+            _ => false,
+        }
+    }
+
+    /// Parses ACUCOBOL `DISPLAY MESSAGE [BOX] ...`, emitting the `Unfinished` diagnostic.
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - Opening span of `DISPLAY`.
+    fn parse_display_message_stmt(&mut self, start: SourceSpan) -> Stmt {
+        self.advance();
+        let _ = self.consume_word("BOX");
+        self.sink.emit(coblang_diag::Diagnostic::warning(
+            coblang_diag::DiagnosticCode::W0006GeneralWarning,
+            coblang_diag::WarningGroup::Unfinished,
+            Some(start),
+            String::from(
+                "handling of DISPLAY MESSAGE is unfinished; implementation is likely to be changed",
+            ),
+        ));
+        while !self.at_gui_display_end() {
+            self.advance();
+        }
+        let _ = self.consume_word("END-DISPLAY");
+        Stmt::Continue {
+            after_seconds: None,
+            span: start.merge(self.current_span()),
+        }
+    }
+
     /// Consumes `UPON <device>` or `[WITH] [NO] ADVANCING` inside `DISPLAY`, returning `true` if matched.
     ///
     /// # Arguments
@@ -2004,7 +2257,7 @@ impl Parser<'_> {
             if let Some((dev, dev_sp, _)) = self.eat_word() {
                 let dev_s = self.sym_str(dev);
                 if matches!(dev_s, "CRT" | "CRT-UNDER") {
-                    acc.has_any_screen_syntax = true;
+                    acc.screen_syntax = ScreenSyntaxPresence::Seen;
                 }
                 acc.upon = Some(dev);
                 if !self.at_clause_boundary(&["END-DISPLAY"])
@@ -2057,7 +2310,7 @@ impl Parser<'_> {
     ///
     /// * `item_clauses` - Destination vector for operand-scoped screen clauses.
     /// * `leading_clauses` - Destination vector for next-item leading position clauses.
-    /// * `has_any_screen_syntax` - Set to `true` when any M19 screen clause is parsed.
+    /// * `screen_syntax` - Updated to [`ScreenSyntaxPresence::Seen`] when any M19 screen clause is parsed.
     ///
     /// # Errors
     ///
@@ -2066,7 +2319,7 @@ impl Parser<'_> {
         &mut self,
         item_clauses: &mut Vec<ScreenClauseAst>,
         leading_clauses: &mut Vec<ScreenClauseAst>,
-        has_any_screen_syntax: &mut bool,
+        screen_syntax: &mut ScreenSyntaxPresence,
     ) -> Result<()> {
         while !self.at_clause_boundary(&["END-DISPLAY"]) && !self.at_event_offset(0, &["EXCEPTION"])
         {
@@ -2078,13 +2331,15 @@ impl Parser<'_> {
                 break;
             }
             if let Some(ms_pos) = self.try_parse_ms_position_clause()? {
-                *has_any_screen_syntax = true;
+                *screen_syntax = ScreenSyntaxPresence::Seen;
                 leading_clauses.push(ms_pos);
                 break;
             }
             let sub_sp = self.current_span();
-            if let Some(sc) = self.try_parse_common_screen_attr_clause(sub_sp, false)? {
-                *has_any_screen_syntax = true;
+            if let Some(sc) =
+                self.try_parse_common_screen_attr_clause(sub_sp, ScreenClauseSite::AcceptOrDisplay)?
+            {
+                *screen_syntax = ScreenSyntaxPresence::Seen;
                 item_clauses.push(sc);
             } else {
                 break;
@@ -2193,6 +2448,18 @@ impl Parser<'_> {
             let sym = self.interner.intern("USER-NAME")?;
             *source = AcceptSource::ProcessInfo(sym);
             *is_non_screen_from = true;
+        } else if self.consume_word("ENVIRONMENT") {
+            if !self.at_clause_boundary(&["END-ACCEPT"])
+                && !self.at_event_offset(0, &["EXCEPTION", "ESCAPE"])
+                && !self.at_not_event_offset(&["EXCEPTION", "ESCAPE"])
+            {
+                let env_expr = self.parse_expr()?;
+                *source = AcceptSource::EnvironmentVar(Box::new(env_expr));
+            } else {
+                let sym = self.interner.intern("ENVIRONMENT-VALUE")?;
+                *source = AcceptSource::ProcessInfo(sym);
+            }
+            *is_non_screen_from = true;
         } else if let Some((src_sym, _, _)) = self.eat_word() {
             let s = self.sym_str(src_sym).to_owned();
             if matches!(
@@ -2218,7 +2485,16 @@ impl Parser<'_> {
                     | "LINES"
                     | "COLUMNS"
             ) {
-                *source = AcceptSource::ProcessInfo(src_sym);
+                if matches!(s.as_str(), "COMMAND-LINE" | "ARGUMENT-VALUE")
+                    && self.peek().kind == TokenKind::LParen
+                {
+                    self.enter_paren();
+                    let idx_expr = self.parse_expr()?;
+                    let _ = self.exit_paren();
+                    *source = AcceptSource::ArgumentAt(Box::new(idx_expr));
+                } else {
+                    *source = AcceptSource::ProcessInfo(src_sym);
+                }
                 *is_non_screen_from = true;
             } else if s == "CRT" {
                 *source = AcceptSource::Screen;
@@ -2256,7 +2532,9 @@ impl Parser<'_> {
                 continue;
             }
             let cl_sp = self.current_span();
-            if let Some(sc) = self.try_parse_common_screen_attr_clause(cl_sp, false)? {
+            if let Some(sc) =
+                self.try_parse_common_screen_attr_clause(cl_sp, ScreenClauseSite::AcceptOrDisplay)?
+            {
                 if matches!(sc, ScreenClauseAst::Timeout { .. }) {
                     let _ = self.consume_word("KEY");
                 }
@@ -2518,6 +2796,42 @@ fn is_report_clause_starter(w: Option<&str>) -> bool {
     )
 }
 
+/// Site where a shared screen attribute clause is being parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenClauseSite {
+    /// Inside a `SCREEN SECTION` item description.
+    ScreenSection,
+    /// Inside a `DISPLAY` or `ACCEPT` statement.
+    AcceptOrDisplay,
+}
+
+/// Whether any screen attribute clause or `UPON CRT` appeared on a `DISPLAY` statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenSyntaxPresence {
+    /// No screen clause or `CRT` target seen yet.
+    NoneSeen,
+    /// At least one screen clause or `CRT` target was seen.
+    Seen,
+}
+
+/// Distinguishes standard `SCREEN SECTION` items from ACUCOBOL graphical controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GraphicalEntryKind {
+    /// Standard character-mode screen item.
+    Standard,
+    /// ACUCOBOL graphical control (`LIST-BOX`, `ENTRY-FIELD`, etc.).
+    GraphicalControl,
+}
+
+/// Whether a `SCREEN SECTION` graphical geometry clause referenced a runtime data item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataItemPositionPresence {
+    /// Only literal/constant geometry coordinates seen.
+    LiteralOnly,
+    /// At least one `LINES` or `SIZE` coordinate referenced a data item.
+    FromDataItem,
+}
+
 /// Mutable accumulator for `parse_display_stmt_m19`.
 struct DisplayParseAccum {
     /// Staged `DISPLAY` operand items.
@@ -2531,7 +2845,37 @@ struct DisplayParseAccum {
     /// Span of `NO ADVANCING`.
     no_advancing_span: Option<SourceSpan>,
     /// Whether any M19 screen clause or `UPON CRT` appeared.
-    has_any_screen_syntax: bool,
+    screen_syntax: ScreenSyntaxPresence,
+}
+
+/// Returns `true` if `w` names an ACUCOBOL graphical control type in `SCREEN SECTION`.
+///
+/// # Arguments
+///
+/// * `w` - Optional uppercase word.
+#[must_use]
+fn is_graphical_control_keyword(w: Option<&str>) -> bool {
+    matches!(
+        w,
+        Some(
+            "LIST-BOX"
+                | "ENTRY-FIELD"
+                | "PUSH-BUTTON"
+                | "LABEL"
+                | "CHECK-BOX"
+                | "RADIO-BUTTON"
+                | "COMBO-BOX"
+                | "FRAME"
+                | "BAR"
+                | "TAB-CONTROL"
+                | "TREE-VIEW"
+                | "WEB-BROWSER"
+                | "STATUS-BAR"
+                | "SCROLL-BAR"
+                | "BITMAP"
+                | "ACTIVE-X"
+        )
+    )
 }
 
 /// Returns `true` if `w` (or implicit string literal `tok`) starts a `SCREEN SECTION` clause.
@@ -2542,7 +2886,10 @@ struct DisplayParseAccum {
 /// * `tok` - Current [`crate::token::Token`] for string-literal detection.
 #[must_use]
 fn is_screen_clause_starter(w: Option<&str>, tok: &crate::token::Token) -> bool {
-    if matches!(tok.kind, TokenKind::StringLit { .. }) || is_bare_usage_keyword(w) {
+    if matches!(tok.kind, TokenKind::StringLit { .. })
+        || is_bare_usage_keyword(w)
+        || is_graphical_control_keyword(w)
+    {
         return true;
     }
     matches!(
@@ -2551,6 +2898,11 @@ fn is_screen_clause_starter(w: Option<&str>, tok: &crate::token::Token) -> bool 
             "PIC"
                 | "PICTURE"
                 | "LINE"
+                | "LINES"
+                | "CLINE"
+                | "CLINES"
+                | "CCOL"
+                | "CSIZE"
                 | "COLUMN"
                 | "COL"
                 | "POS"
@@ -2575,6 +2927,10 @@ fn is_screen_clause_starter(w: Option<&str>, tok: &crate::token::Token) -> bool 
                 | "LEFTLINE"
                 | "RIGHTLINE"
                 | "GRID"
+                | "3-D"
+                | "UNSORTED"
+                | "BOXED"
+                | "EXCEPTION-VALUE"
                 | "AUTO"
                 | "AUTO-SKIP"
                 | "AUTOTERMINATE"

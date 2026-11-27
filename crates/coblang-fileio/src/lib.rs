@@ -32,8 +32,10 @@ pub use assign::{
 };
 pub use coblang_common::{FileConnectorId, FileStatusCode, FileStatusKind};
 pub use extfh::{
-    DecodedFcd, ExtfhOp, FCD_OPEN_CLOSED, FCD_OTHER_OPTIONAL, FCD2_BYTE_LEN, FCD3_BYTE_LEN,
-    FcdVersion, KdbComponent, KdbKeyEntry, XFHFCD_CPY, XFHFCD3_CPY, parse_kdb_block,
+    DecodedFcd, ExtfhOp, FCD_OPEN_CLOSED, FCD_OTHER_EXTERNAL_NAME, FCD_OTHER_OPTIONAL,
+    FCD2_64_BYTE_LEN, FCD2_BYTE_LEN, FCD3_BYTE_LEN, FcdVersion, IoTraceEvent, IoTraceKeyInfo,
+    KdbComponent, KdbKeyEntry, XFHFCD_CPY, XFHFCD3_CPY, encode_kdb_block, format_io_trace_entry,
+    parse_kdb_block,
 };
 pub use linage::{LinagePaginationState, LinageParams, LinageWriteResult};
 pub use line_sequential::{LineReadOutcome, LineSequentialConfig, LineSequentialFileEngine};
@@ -60,9 +62,10 @@ pub use types::{
     ASCII_CR, ASCII_FF, ASCII_LF, ASCII_NUL, AccessMode, AdvancingPhase, AdvancingSpec,
     CloseDisposition, ControlCharValidationPolicy, DeleteFileMissingPolicy, FileOptionality,
     FileOrganization, LineSequentialIoPolicy, LineSplitPolicy, LineTerminator, LockMode,
-    NullEscapePolicy, OpenMode, PageOverflowOutcome, ReadDirection, ReadLockPolicy, RecordByteLen,
-    RecordLayout, ReelMediumKind, RelativeSlotKey, SequentialAdvancingMode, StartRelation,
-    TabHandlingPolicy, TrailingSpacePolicy, VaryingHeaderFormat,
+    LockSharingMode, NullEscapePolicy, OpenMode, PageOverflowOutcome, ReadDirection,
+    ReadLockPolicy, RecordByteLen, RecordLayout, ReelMediumKind, RelativeSlotKey,
+    SequentialAdvancingMode, StartRelation, TabHandlingPolicy, TrailingSpacePolicy,
+    VaryingHeaderFormat,
 };
 pub use vfile::{
     MAX_VFILE_BYTES, MAX_VFILE_HEAPS, VFILE_HEAP_OUT_OF_BOUNDS, VFILE_MAX_HEAPS_EXCEEDED, VFILE_OK,

@@ -102,7 +102,7 @@ fn classify_turn_exception_bits(raw_ec: &str) -> ExceptionCheckMask {
         .union(ExceptionCheckMask::BOUND_ODO)
         .union(ExceptionCheckMask::BOUND_REF_MOD);
     match raw_ec.trim().to_ascii_uppercase().as_str() {
-        "EC-ALL" | "EC-BOUND" => all_bounds,
+        "EC-ALL" | "EC-BOUND" | "EC-BOUNDS" => all_bounds,
         "EC-BOUND-FATAL" => all_bounds.union(ExceptionCheckMask::BOUND_FATAL),
         "EC-BOUND-SUBSCRIPT" => ExceptionCheckMask::BOUND_SUBSCRIPT,
         "EC-BOUND-ODO" => ExceptionCheckMask::BOUND_ODO,
@@ -211,59 +211,115 @@ pub(crate) fn lower_search_stmt(
     }
 
     if !parts.at_end.is_empty() || trace_s {
-        let mut end_stmts = Vec::new();
-        if trace_s {
-            let at_end_span = if let Some(first_end) = parts.at_end.first() {
-                SourceSpan::new(
-                    parts.span.file_id,
-                    parts.span.start,
-                    ByteLength::new(
-                        first_end
-                            .span()
-                            .start
-                            .as_u32()
-                            .saturating_sub(parts.span.start.as_u32()),
-                    ),
-                    parts.span.expansion_id,
-                )
-            } else {
-                SourceSpan::new(
-                    parts.span.file_id,
-                    parts.span.end_saturating(),
-                    ByteLength::ZERO,
-                    parts.span.expansion_id,
-                )
-            };
-            end_stmts.push(crate::m13_exceptions::make_trace_stmt_hook(
-                "AT END",
-                at_end_span,
-            ));
-            end_stmts.push(crate::m13_exceptions::make_trace_auto_guard(
-                true, parts.span,
-            ));
-        }
-        crate::m13_exceptions::lower_stmt_slice_with_trace_cont(parts.at_end, &mut end_stmts, ctx);
-        if trace_s {
-            end_stmts.push(crate::m13_exceptions::make_trace_auto_guard(
-                false, parts.span,
-            ));
-        }
-        out.push(HirStmt::If {
-            cond: HirCondition::Compare {
-                op: HirRelOp::Eq,
-                lhs: HirExpr::Place(matched_pl),
-                rhs: const_int_expr("0", parts.span, ctx),
-            },
-            then_body: end_stmts,
-            else_body: Vec::new(),
-            span: parts.span,
-        });
+        emit_search_at_end_branch(parts, matched_pl, trace_s, out, ctx);
     }
     if trace_s {
         out.push(crate::m13_exceptions::make_trace_auto_guard(
             true, parts.span,
         ));
     }
+}
+
+/// Emits the `IF matched_pl == 0` `AT END` epilogue for `SEARCH` / `SEARCH ALL`.
+///
+/// # Arguments
+///
+/// * `parts` - [`SearchStmtParts`] AST components.
+/// * `matched_pl` - `0`/`1` match-found flag place.
+/// * `trace_s` - Whether `-ftraceall` statement tracing is active.
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Unit lowering context.
+fn emit_search_at_end_branch(
+    parts: &SearchStmtParts<'_>,
+    matched_pl: HirPlace,
+    trace_s: bool,
+    out: &mut Vec<HirStmt>,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    let mut end_stmts = Vec::new();
+    if trace_s {
+        let at_end_span = if let Some(first_end) = parts.at_end.first() {
+            SourceSpan::new(
+                parts.span.file_id,
+                parts.span.start,
+                ByteLength::new(
+                    first_end
+                        .span()
+                        .start
+                        .as_u32()
+                        .saturating_sub(parts.span.start.as_u32()),
+                ),
+                parts.span.expansion_id,
+            )
+        } else {
+            SourceSpan::new(
+                parts.span.file_id,
+                parts.span.end_saturating(),
+                ByteLength::ZERO,
+                parts.span.expansion_id,
+            )
+        };
+        end_stmts.push(crate::m13_exceptions::make_trace_stmt_hook(
+            "AT END",
+            at_end_span,
+        ));
+        end_stmts.push(crate::m13_exceptions::make_trace_auto_guard(
+            true, parts.span,
+        ));
+    }
+    crate::m13_exceptions::lower_stmt_slice_with_trace_cont(parts.at_end, &mut end_stmts, ctx);
+    if trace_s {
+        end_stmts.push(crate::m13_exceptions::make_trace_auto_guard(
+            false, parts.span,
+        ));
+    }
+    out.push(HirStmt::If {
+        cond: HirCondition::Compare {
+            op: HirRelOp::Eq,
+            lhs: HirExpr::Place(matched_pl),
+            rhs: const_int_expr("0", parts.span, ctx),
+        },
+        then_body: end_stmts,
+        else_body: Vec::new(),
+        span: parts.span,
+    });
+}
+
+/// Builds the `WHEN` match-hit body (`MOVE 1 TO matched_pl` + body + `ExitPerformBreak`).
+///
+/// # Arguments
+///
+/// * `body_ast` - AST `WHEN` arm body statements.
+/// * `one` - Constant `1` expression.
+/// * `matched_pl` - `0`/`1` match-found flag place.
+/// * `span` - Enclosing `SEARCH` span.
+/// * `trace_s` - Whether `-ftraceall` statement tracing is active.
+/// * `ctx` - Unit lowering context.
+fn build_search_hit_body(
+    body_ast: &[Stmt],
+    one: HirExpr,
+    matched_pl: &HirPlace,
+    span: SourceSpan,
+    trace_s: bool,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> Vec<HirStmt> {
+    let mut hit_body = vec![HirStmt::Move {
+        src: one,
+        dst: matched_pl.clone(),
+        span,
+    }];
+    if trace_s {
+        hit_body.push(crate::m13_exceptions::make_trace_auto_guard(true, span));
+    }
+    crate::m13_exceptions::lower_stmt_slice_with_trace_cont(body_ast, &mut hit_body, ctx);
+    if trace_s {
+        hit_body.push(crate::m13_exceptions::make_trace_auto_guard(false, span));
+    }
+    hit_body.push(HirStmt::FlowExit {
+        kind: HirFlowExitKind::ExitPerformBreak,
+        span,
+    });
+    hit_body
 }
 
 /// Emits the serial `SEARCH` loop (`primary_idx >= 1` guard + `WHEN` cascade + index increment).
@@ -428,26 +484,7 @@ fn emit_binary_search_all(
 
     let trace_s = crate::m13_exceptions::unit_may_trace_stmts(ctx);
     let full_cond = lower_condition(when_cond_ast, ctx);
-    let mut hit_body = vec![HirStmt::Move {
-        src: one.clone(),
-        dst: matched_pl.clone(),
-        span: parts.span,
-    }];
-    if trace_s {
-        hit_body.push(crate::m13_exceptions::make_trace_auto_guard(
-            true, parts.span,
-        ));
-    }
-    crate::m13_exceptions::lower_stmt_slice_with_trace_cont(when_body_ast, &mut hit_body, ctx);
-    if trace_s {
-        hit_body.push(crate::m13_exceptions::make_trace_auto_guard(
-            false, parts.span,
-        ));
-    }
-    hit_body.push(HirStmt::FlowExit {
-        kind: HirFlowExitKind::ExitPerformBreak,
-        span: parts.span,
-    });
+    let hit_body = build_search_hit_body(when_body_ast, one, matched_pl, parts.span, trace_s, ctx);
 
     let adjust_bounds = build_binary_key_cascade(
         &key_targets,
@@ -985,14 +1022,21 @@ fn resolve_table_target(dref: &DataRef, ctx: &mut UnitLowerCtx<'_>) -> Option<Re
     };
     let outer_dims = table_item.dimensions.len().saturating_sub(1);
     let mut outer_subs = Vec::with_capacity(outer_dims);
-    for (i, sub) in dref.subscripts.iter().take(outer_dims).enumerate() {
-        let stride = table_item
-            .dimensions
-            .get(i)
-            .map_or(1, |d| d.element_byte_stride);
-        let expr = match sub {
-            SubscriptItem::Expr(e) => lower_expr_with_cat(e, ctx).0,
-            SubscriptItem::AllWildcard(sp) => const_int_expr("1", *sp, ctx),
+    for i in 0..outer_dims {
+        let dim_opt = table_item.dimensions.get(i);
+        let stride = dim_opt.map_or(1, |d| d.element_byte_stride);
+        let expr = if let Some(sub) = dref.subscripts.get(i) {
+            match sub {
+                SubscriptItem::Expr(e) => lower_expr_with_cat(e, ctx).0,
+                SubscriptItem::AllWildcard(sp) => const_int_expr("1", *sp, ctx),
+            }
+        } else if let Some(idx_item) = dim_opt
+            .and_then(|d| d.indexed_by.first())
+            .and_then(|&idx_id| ctx.layout.items.get(idx_id.as_u32() as usize))
+        {
+            HirExpr::Place(simple_place_for_item(idx_item, dref.span))
+        } else {
+            const_int_expr("1", dref.span, ctx)
         };
         outer_subs.push((expr, stride));
     }

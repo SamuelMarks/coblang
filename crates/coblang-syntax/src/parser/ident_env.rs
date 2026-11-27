@@ -13,21 +13,21 @@ use crate::ast::{
     PrototypeKind, RecordKeySpec, Recursivity, RepositoryParagraph, SameAreaClause, SameAreaKind,
     SelectOptionality, SharingModeSpec, SpecialNamesParagraph, SwitchDecl, SymbolicCharDecl,
 };
-use crate::parser::Parser;
+use crate::parser::{IdentHeaderPresence, Parser};
 use crate::token::TokenKind;
 
 impl Parser<'_> {
-    /// Consumes `[IDENTIFICATION | ID] DIVISION.` if present and returns `true`.
-    pub(crate) fn consume_ident_division_header(&mut self) -> bool {
+    /// Consumes `[IDENTIFICATION | ID] DIVISION.` if present and returns [`IdentHeaderPresence`].
+    pub(crate) fn consume_ident_division_header(&mut self) -> IdentHeaderPresence {
         self.skip_noise();
         if self.consume_word_pair("IDENTIFICATION", "DIVISION")
             || self.consume_word_pair("ID", "DIVISION")
         {
             self.consume_header_period();
             self.skip_comment_paragraph_headers();
-            true
+            IdentHeaderPresence::Present
         } else {
-            false
+            IdentHeaderPresence::Absent
         }
     }
 
@@ -600,11 +600,11 @@ impl Parser<'_> {
             let default_disp = match self.dialect.base_dialect {
                 coblang_common::Dialect::Gnu
                 | coblang_common::Dialect::Default
-                | coblang_common::Dialect::MicroFocus => coblang_diag::FeatureDisposition::Ok,
+                | coblang_common::Dialect::MicroFocus
+                | coblang_common::Dialect::Cobol2023 => coblang_diag::FeatureDisposition::Ok,
                 coblang_common::Dialect::Cobol85
                 | coblang_common::Dialect::Cobol2002
-                | coblang_common::Dialect::Cobol2014
-                | coblang_common::Dialect::Cobol2023 => {
+                | coblang_common::Dialect::Cobol2014 => {
                     coblang_diag::FeatureDisposition::Unconformable
                 }
                 _ => coblang_diag::FeatureDisposition::Warning,
@@ -874,9 +874,25 @@ impl Parser<'_> {
     fn parse_switch_or_device_clause(
         &mut self,
         sn: &mut SpecialNamesParagraph,
-        sys_sym: SymbolId,
+        mut sys_sym: SymbolId,
         span: SourceSpan,
     ) {
+        if self.sym_str(sys_sym) == "SWITCH"
+            && !matches!(self.current_word(), Some("IS" | "ON" | "OFF"))
+            && let Some(tok) = self.tokens.get(self.pos).cloned()
+            && let TokenKind::Word { sym: next_sym, .. } | TokenKind::IntegerLit(next_sym) =
+                tok.kind
+        {
+            let combined = format!("SWITCH {}", self.sym_str(next_sym));
+            if self.dialect.explicit_reserved_words.contains(&combined)
+                || self.dialect.base_dialect == coblang_common::Dialect::Acu
+            {
+                self.advance();
+                if let Ok(interned) = self.interner.intern(&combined) {
+                    sys_sym = interned;
+                }
+            }
+        }
         let _ = self.consume_word("IS");
         let mnemonic = if matches!(self.current_word(), Some("ON" | "OFF")) {
             None
@@ -1076,6 +1092,7 @@ impl Parser<'_> {
         let optionality = if self.consume_word("OPTIONAL") {
             SelectOptionality::Optional
         } else {
+            let _ = self.consume_word_pair("NOT", "OPTIONAL");
             SelectOptionality::Required
         };
         let file_name = if let Some((sym, _, _)) = self.eat_word() {
@@ -1227,9 +1244,20 @@ impl Parser<'_> {
             let _ = self.consume_word("MANUAL");
             LockModeSpec::Manual
         };
-        while self.consume_any_word(&[
-            "WITH", "LOCK", "ON", "RECORD", "RECORDS", "MULTIPLE", "ROLLBACK",
-        ]) {}
+        loop {
+            if self.consume_any_word(&["WITH", "LOCK", "ON", "RECORDS", "MULTIPLE", "ROLLBACK"]) {
+                continue;
+            }
+            if self.at_word("RECORD")
+                && !self.at_word_pair("RECORD", "KEY")
+                && !self.at_word_pair("RECORD", "DELIMITER")
+                && !self.at_word_pair("RECORD", "SEQUENTIAL")
+            {
+                self.advance();
+                continue;
+            }
+            break;
+        }
         mode
     }
 

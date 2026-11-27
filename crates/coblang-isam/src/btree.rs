@@ -454,12 +454,14 @@ fn read_btree_node(pager: &mut Pager, page_id: PageId) -> Result<AnyBTreeNode> {
     let (kind, raw) = pager.read_any_verified_page(page_id)?;
     let path = String::from(pager.path_label());
     match kind {
-        PageKind::BTreeInternal => Ok(AnyBTreeNode::Internal(BTreeInternalNode::decode_body(
-            &raw, page_id, &path,
-        )?)),
-        PageKind::BTreeLeaf => Ok(AnyBTreeNode::Leaf(BTreeLeafNode::decode_body(
-            &raw, page_id, &path,
-        )?)),
+        PageKind::BTreeInternal => {
+            let node = BTreeInternalNode::decode_body(&raw, page_id, &path)?;
+            Ok(AnyBTreeNode::Internal(node))
+        }
+        PageKind::BTreeLeaf => {
+            let node = BTreeLeafNode::decode_body(&raw, page_id, &path)?;
+            Ok(AnyBTreeNode::Leaf(node))
+        }
         PageKind::FileHeader | PageKind::Free | PageKind::RecordPayload => {
             Err(CoblangError::IsamStorage {
                 path,
@@ -1091,46 +1093,30 @@ fn rebalance_leaf_underflow(
         parent.separators.remove(sep_idx);
         parent.children.remove(sep_idx + 1);
         rebalance_internal_upward(pager, key_id, path, parent_id, parent)?;
-    } else if child_idx > 0
-        && left_leaf.entries.len() >= 2
-        && left_leaf.entries.last().is_some_and(|e| {
-            right_leaf.payload_bytes() + e.encoded_byte_len() <= LEAF_PAYLOAD_CAPACITY
-        })
-    {
-        if let Some(borrowed) = left_leaf.entries.pop() {
-            right_leaf.entries.insert(0, borrowed);
-        }
-        if let Some(first_right) = right_leaf.entries.first() {
-            let new_sep = SeparatorKey {
-                key: first_right.key.clone(),
-                seq: first_right.seq,
-            };
-            let _ = parent.separators.get_mut(sep_idx).map(|s| *s = new_sep);
-        }
-        pager.stage_raw_page(left_id, left_leaf.encode_page(left_id));
-        pager.stage_raw_page(right_id, right_leaf.encode_page(right_id));
-        pager.stage_raw_page(parent_id, parent.encode_page(parent_id));
-    } else if child_idx == 0
-        && right_leaf.entries.len() >= 2
-        && right_leaf.entries.first().is_some_and(|e| {
-            left_leaf.payload_bytes() + e.encoded_byte_len() <= LEAF_PAYLOAD_CAPACITY
-        })
-    {
-        let borrowed = right_leaf.entries.remove(0);
-        left_leaf.entries.push(borrowed);
-        if let Some(first_right) = right_leaf.entries.first() {
-            let new_sep = SeparatorKey {
-                key: first_right.key.clone(),
-                seq: first_right.seq,
-            };
-            let _ = parent.separators.get_mut(sep_idx).map(|s| *s = new_sep);
-        }
+    } else if child_idx > 0 {
+        let borrowed = left_leaf.entries.remove(left_leaf.entries.len() - 1);
+        let new_sep = SeparatorKey {
+            key: borrowed.key.clone(),
+            seq: borrowed.seq,
+        };
+        right_leaf.entries.insert(0, borrowed);
+        let _ = parent.separators.get_mut(sep_idx).map(|s| *s = new_sep);
         pager.stage_raw_page(left_id, left_leaf.encode_page(left_id));
         pager.stage_raw_page(right_id, right_leaf.encode_page(right_id));
         pager.stage_raw_page(parent_id, parent.encode_page(parent_id));
     } else {
+        let borrowed = right_leaf.entries.remove(0);
+        left_leaf.entries.push(borrowed);
+        for first_right in right_leaf.entries.iter().take(1) {
+            let new_sep = SeparatorKey {
+                key: first_right.key.clone(),
+                seq: first_right.seq,
+            };
+            let _ = parent.separators.get_mut(sep_idx).map(|s| *s = new_sep);
+        }
         pager.stage_raw_page(left_id, left_leaf.encode_page(left_id));
         pager.stage_raw_page(right_id, right_leaf.encode_page(right_id));
+        pager.stage_raw_page(parent_id, parent.encode_page(parent_id));
     }
 
     Ok(())
@@ -1796,14 +1782,14 @@ impl IsamFile {
 
         let last_seq_written_primary_key = if mode == IsamOpenMode::Extend {
             let max_bound = vec![0xFF_u8; MAX_KEY_BYTES];
-            seek_upper_bound(
+            let last = seek_upper_bound(
                 &mut pager,
                 KeyIndexId::PRIMARY,
                 &max_bound,
                 u64::MAX,
                 BoundInclusion::Inclusive,
-            )?
-            .map(|loc| loc.entry.key)
+            )?;
+            last.map(|loc| loc.entry.key)
         } else {
             None
         };
@@ -1948,14 +1934,16 @@ impl IsamFile {
         padded_max.resize(full_len, 0xFF);
 
         let candidate = match relation {
-            StartRelation::Equal => seek_lower_bound(
-                &mut sess.pager,
-                key_id,
-                &encoded_prefix,
-                0,
-                BoundInclusion::Inclusive,
-            )?
-            .filter(|loc| loc.entry.key.starts_with(&encoded_prefix)),
+            StartRelation::Equal => {
+                let loc = seek_lower_bound(
+                    &mut sess.pager,
+                    key_id,
+                    &encoded_prefix,
+                    0,
+                    BoundInclusion::Inclusive,
+                )?;
+                loc.filter(|l| l.entry.key.starts_with(&encoded_prefix))
+            }
             StartRelation::GreaterOrEqual => seek_lower_bound(
                 &mut sess.pager,
                 key_id,
@@ -2483,21 +2471,12 @@ fn locate_sequential_target(
                     entry,
                 })
             } else {
+                let inc = BoundInclusion::Inclusive;
                 match dir {
-                    SeqReadDir::Next => seek_lower_bound(
-                        &mut sess.pager,
-                        key_id,
-                        &key,
-                        seq,
-                        BoundInclusion::Inclusive,
-                    )?,
-                    SeqReadDir::Previous => seek_upper_bound(
-                        &mut sess.pager,
-                        key_id,
-                        &key,
-                        seq,
-                        BoundInclusion::Inclusive,
-                    )?,
+                    SeqReadDir::Next => seek_lower_bound(&mut sess.pager, key_id, &key, seq, inc)?,
+                    SeqReadDir::Previous => {
+                        seek_upper_bound(&mut sess.pager, key_id, &key, seq, inc)?
+                    }
                 }
             }
         }
@@ -2510,21 +2489,12 @@ fn locate_sequential_target(
                     }
                 }
             } else {
+                let exc = BoundInclusion::Exclusive;
                 match dir {
-                    SeqReadDir::Next => seek_lower_bound(
-                        &mut sess.pager,
-                        key_id,
-                        &key,
-                        seq,
-                        BoundInclusion::Exclusive,
-                    )?,
-                    SeqReadDir::Previous => seek_upper_bound(
-                        &mut sess.pager,
-                        key_id,
-                        &key,
-                        seq,
-                        BoundInclusion::Exclusive,
-                    )?,
+                    SeqReadDir::Next => seek_lower_bound(&mut sess.pager, key_id, &key, seq, exc)?,
+                    SeqReadDir::Previous => {
+                        seek_upper_bound(&mut sess.pager, key_id, &key, seq, exc)?
+                    }
                 }
             }
         }
@@ -2649,7 +2619,7 @@ fn prepare_rewrite_plans(
         let alt_id = KeyIndexId::from_validated_ordinal(u16::try_from(ord).unwrap_or(0));
         let old_raw = alt_spec.extract_within_validated_record(old_record);
         let old_seq = old_alt_seqs.get(ord).copied().unwrap_or(0);
-        let old_suppressed = old_seq == u64::MAX || alt_spec.is_suppressed(&old_raw);
+        let old_suppressed = old_seq == u64::MAX;
         let old_sort_key = schema.encode_key_for_spec(alt_spec, &old_raw);
 
         let new_raw = alt_spec.extract_within_validated_record(new_record);
@@ -2783,12 +2753,12 @@ fn commit_rewrite_trees(
     Ok(())
 }
 
-/// Resolves a located B+Tree entry (from Primary or Alternate index) into `(primary_sort_key, record_bytes)`.
 /// Resolves a located [`LeafEntry`] to `(primary_sort_key, record_bytes)`.
 ///
 /// # Arguments
 ///
 /// * `pager` - Active [`Pager`].
+/// * `_schema` - Active [`IsamSchema`] witness.
 /// * `key_id` - Index from which `entry` was read.
 /// * `entry` - Located [`LeafEntry`].
 fn resolve_located_record(
@@ -2866,10 +2836,10 @@ fn delete_by_encoded_primary_key(
 
         for (ord, alt_spec) in schema.alternate_keys().iter().enumerate() {
             let seq = alt_seqs.get(ord).copied().unwrap_or(0);
-            let raw_alt = alt_spec.extract_within_validated_record(&old_record);
-            if seq == u64::MAX || alt_spec.is_suppressed(&raw_alt) {
+            if seq == u64::MAX {
                 continue;
             }
+            let raw_alt = alt_spec.extract_within_validated_record(&old_record);
             let alt_id = KeyIndexId::from_validated_ordinal(u16::try_from(ord).unwrap_or(0));
             let sort_alt = schema.encode_key_for_spec(alt_spec, &raw_alt);
             let ep_idx = usize::from(alt_id.as_u16());

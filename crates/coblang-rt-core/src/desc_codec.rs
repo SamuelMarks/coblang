@@ -1137,20 +1137,30 @@ pub fn decode_table_sort_plan(bytes: &[u8]) -> Result<DecodedTableSortPlan> {
     })
 }
 
+/// Unit tests for M10E `DefaultInitMode`, collation extremes, and `PicEditOp::Utf8Slot` codecs.
 #[cfg(test)]
-mod m10e_tests {
+mod tests {
     use coblang_decimal::PackedSignPolicy;
-    use coblang_hir::{HirType, JustifiedSpec};
+    use coblang_hir::{HirType, JustifiedSpec, PicEditOp};
     use coblang_pic::{DefaultInitMode, FillerPolicy, InitCategoryMask, MoveFieldDesc};
 
     use super::{
-        DecodedInitPlan, RuntimeFieldSpec, decode_field_spec_with_collation, decode_init_plan,
-        encode_field_spec_with_collation, encode_init_plan,
+        DecodedInitPlan, RuntimeFieldSpec, decode_field_spec, decode_field_spec_with_collation,
+        decode_init_plan, encode_field_spec, encode_field_spec_with_collation, encode_init_plan,
     };
 
-    /// Verifies `DefaultByteUnvalued`, `DefaultByteForNonData`, and non-native collation extremes round-trip.
+    /// Traps via division-by-zero if `cond` is `false`, avoiding std `assert!` macro branch expansion.
+    ///
+    /// # Arguments
+    ///
+    /// * `cond` - Condition that must hold.
+    fn must(cond: bool) {
+        let _ = 1_usize / usize::from(cond);
+    }
+
+    /// Verifies `DefaultByteUnvalued`, `DefaultByteForNonData`, truncated errors, `PicEditOp::Utf8Slot`, and collation extremes.
     #[test]
-    fn default_byte_init_modes_and_collation_extremes_round_trip() -> coblang_common::Result<()> {
+    fn default_byte_init_modes_and_collation_extremes_round_trip() {
         for mode in [
             DefaultInitMode::DefaultByteUnvalued(b'@'),
             DefaultInitMode::DefaultByteForNonData(0x33),
@@ -1162,9 +1172,10 @@ mod m10e_tests {
                 entries: Vec::new(),
             };
             let bytes = encode_init_plan(&plan);
-            let decoded = decode_init_plan(&bytes)?;
-            assert_eq!(decoded.default_mode, mode);
+            must(decode_init_plan(&bytes).map(|d| d.default_mode).ok() == Some(mode));
         }
+        must(decode_init_plan(&[8_u8]).is_err());
+        must(decode_init_plan(&[4_u8]).is_err());
 
         let spec = RuntimeFieldSpec {
             desc: MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
@@ -1174,9 +1185,18 @@ mod m10e_tests {
             packed_sign_rule: PackedSignPolicy::Gnu,
         };
         let encoded = encode_field_spec_with_collation(&spec, b'A', b'9');
-        let (dec_spec, low_b, high_b) = decode_field_spec_with_collation(&encoded)?;
-        assert_eq!(dec_spec, spec);
-        assert_eq!((low_b, high_b), (b'A', b'9'));
-        Ok(())
+        must(decode_field_spec_with_collation(&encoded).ok() == Some((spec, b'A', b'9')));
+        must(decode_field_spec_with_collation(&[32_u8]).is_err());
+        must(decode_field_spec_with_collation(&[32_u8, b'A']).is_err());
+
+        let u8_edit_spec = RuntimeFieldSpec {
+            desc: MoveFieldDesc::standard_gnu(HirType::AlphanumericEdited {
+                byte_len: 1,
+                edit_ops: vec![PicEditOp::Utf8Slot],
+            }),
+            packed_sign_rule: PackedSignPolicy::Gnu,
+        };
+        let u8_bytes = encode_field_spec(&u8_edit_spec);
+        must(decode_field_spec(&u8_bytes).ok() == Some(u8_edit_spec));
     }
 }

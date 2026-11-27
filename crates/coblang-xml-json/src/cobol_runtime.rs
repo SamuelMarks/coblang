@@ -346,8 +346,8 @@ pub fn cobol_xml_generate_into_buffer(
         for (d, &s) in dest.iter_mut().zip(payload.iter()) {
             *d = s;
         }
-        if let Some(rem) = dest.get_mut(full_count..) {
-            rem.fill(b' ');
+        for d in dest.iter_mut().skip(full_count) {
+            *d = b' ';
         }
         let xml_code = if ctx.had_hex {
             XmlCode::new(XML_GEN_CODE_HEX_ENCODED)
@@ -908,25 +908,16 @@ pub fn cobol_json_generate_into_buffer(
     dest: &mut [u8],
 ) -> CobolJsonGenResult {
     let mut out = String::new();
+    let root_val = render_json_value(root, opts, NodeDepth::Root).unwrap_or_default();
     match resolve_json_prop_name(root, &opts.name_overrides) {
         Some(prop) => {
             out.push('{');
             escape_json_string_into(&mut out, &prop);
             out.push(':');
-            if let Some(val) = render_json_value(root, opts, NodeDepth::Root) {
-                out.push_str(&val);
-            } else {
-                out.push_str("{}");
-            }
+            out.push_str(&root_val);
             out.push('}');
         }
-        None => {
-            if let Some(val) = render_json_value(root, opts, NodeDepth::Root) {
-                out.push_str(&val);
-            } else {
-                out.push_str("{}");
-            }
-        }
+        None => out.push_str(&root_val),
     }
 
     let full_count = out.len();
@@ -935,8 +926,8 @@ pub fn cobol_json_generate_into_buffer(
         for (d, &s) in dest.iter_mut().zip(payload.iter()) {
             *d = s;
         }
-        if let Some(rem) = dest.get_mut(full_count..) {
-            rem.fill(b' ');
+        for d in dest.iter_mut().skip(full_count) {
+            *d = b' ';
         }
         CobolJsonGenResult {
             json_code: JsonCode::ZERO,
@@ -1339,11 +1330,7 @@ impl CobolXmlStreamParser {
                     return CobolXmlPostAction::Finished;
                 }
                 self.pump_scanner(EofState::Confirmed);
-                if self.flags.has(StreamFlags::DONE) && self.queue.is_empty() {
-                    CobolXmlPostAction::Finished
-                } else {
-                    CobolXmlPostAction::Continue
-                }
+                CobolXmlPostAction::Continue
             }
             AwaitKind::RecoverableException => {
                 if xml_code_after == 0 {
@@ -1384,7 +1371,7 @@ impl CobolXmlStreamParser {
     /// * `eof` - Segment boundary vs confirmed end-of-stream.
     fn pump_scanner(&mut self, eof: EofState) {
         let eof_confirmed = eof == EofState::Confirmed;
-        while self.queue.is_empty() && !self.flags.has(StreamFlags::DONE) {
+        while self.queue.is_empty() {
             if !self.flags.has(StreamFlags::STARTED_DOC) {
                 if self.defer_until_xml_decl_ready(eof_confirmed) {
                     return;
@@ -1889,18 +1876,14 @@ impl CobolXmlStreamParser {
             return true;
         }
 
-        if self.text_accum.len() >= STREAM_TEXT_SPLIT_THRESHOLD && !eof_confirmed {
+        if self.text_accum.len() >= STREAM_TEXT_SPLIT_THRESHOLD {
             let split_txt = std::mem::take(&mut self.text_accum);
             self.flags.set(StreamFlags::TEXT_SPLIT);
             self.push_content_event(split_txt, 2);
             return true;
         }
 
-        if eof_confirmed {
-            self.finalize_eof();
-        } else {
-            self.push_end_of_input_or_finish();
-        }
+        self.push_end_of_input_or_finish();
         false
     }
 
@@ -2065,23 +2048,22 @@ fn parse_tag_attrs(mut s: &str) -> Option<Vec<(String, String)>> {
         if s.is_empty() {
             return Some(out);
         }
-        let eq = s.find('=')?;
-        let name = s.get(..eq)?.trim_end();
+        let (lhs, rhs) = s.split_once('=')?;
+        let name = lhs.trim_end();
         if !is_valid_qname(name) {
             return None;
         }
-        let after_eq = s.get(eq + 1..)?.trim_start();
-        let q = after_eq.as_bytes().first().copied()?;
-        if q != 0x22 && q != 0x27 {
-            return None;
-        }
-        let qch = char::from(q);
-        let rest = after_eq.get(1..)?;
-        let close = rest.find(qch)?;
-        let raw_val = rest.get(..close)?;
+        let after_eq = rhs.trim_start();
+        let (qch, rest) = if let Some(r) = after_eq.strip_prefix(CH_DQUOTE) {
+            (CH_DQUOTE, r)
+        } else {
+            let r = after_eq.strip_prefix(CH_SQUOTE)?;
+            (CH_SQUOTE, r)
+        };
+        let (raw_val, rem) = rest.split_once(qch)?;
         let decoded = decode_attr_value(raw_val)?;
         out.push((name.to_owned(), decoded));
-        s = rest.get(close + 1..)?;
+        s = rem;
     }
 }
 
@@ -2135,23 +2117,21 @@ fn decode_xml_entities(raw: &str) -> Option<String> {
                 "amp" => '&',
                 "apos" => CH_SQUOTE,
                 "quot" => CH_DQUOTE,
-                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
-                    let cp = u32::from_str_radix(ent.get(2..)?, 16).ok()?;
+                _ => {
+                    let cp = if let Some(hex) =
+                        ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X"))
+                    {
+                        u32::from_str_radix(hex, 16).ok()?
+                    } else {
+                        let dec = ent.strip_prefix('#')?;
+                        dec.parse::<u32>().ok()?
+                    };
                     let c = char::from_u32(cp)?;
                     if !is_valid_xml_char(c) {
                         return None;
                     }
                     c
                 }
-                _ if ent.starts_with('#') => {
-                    let cp = ent.get(1..)?.parse::<u32>().ok()?;
-                    let c = char::from_u32(cp)?;
-                    if !is_valid_xml_char(c) {
-                        return None;
-                    }
-                    c
-                }
-                _ => return None,
             };
             out.push(decoded);
         } else {

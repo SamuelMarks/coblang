@@ -60,6 +60,8 @@ pub struct UnitRepositoryScope {
     pub bare_intrinsics: BTreeSet<String>,
     /// User-defined functions imported in `REPOSITORY`, mapping internal `SymbolId` to `(external_sym, external_key, span)`.
     pub udf_imports: BTreeMap<SymbolId, (SymbolId, String, SourceSpan)>,
+    /// Program prototypes imported via `REPOSITORY. PROGRAM name [AS alias]`, mapping internal `SymbolId` to external name.
+    pub program_imports: BTreeMap<SymbolId, String>,
     /// Whether `SPECIAL-NAMES. LOCALE` binds an IBM EBCDIC codepage (`ibm1140`, `cp037`, `cp500`, `cp1047`) for `NATIONAL` classification.
     pub national_ebcdic: bool,
 }
@@ -323,7 +325,7 @@ fn estimate_entry_hir_type(
         blank_zero: entry.blank_when_zero,
     };
     let mut scratch = DiagnosticSink::new(WarningPolicy::new(), 10);
-    if entry.picture.is_some() || entry.usage.is_some() {
+    if entry.picture.is_some() | entry.usage.is_some() {
         return compile_elementary_type(&clauses, dialect, &mut scratch);
     }
     let mut group_len = 0_u32;
@@ -355,7 +357,7 @@ fn estimate_entry_hir_type(
                 justified: item.justified,
                 blank_zero: item.blank_when_zero,
             };
-            if item.picture.is_some() || item.usage.is_some() {
+            if item.picture.is_some() | item.usage.is_some() {
                 let sub_ty = compile_elementary_type(&sub_clauses, dialect, &mut scratch);
                 let mult = item.occurs.as_ref().map_or(1, |o| match o.max {
                     coblang_syntax::ast::OccursUpperBound::Bounded(n) => n,
@@ -430,8 +432,7 @@ pub fn build_unit_repository_scope(
         IntrinsicImportPolicy::SpecificIntrinsics(_) => {
             for &(isym, isp) in &repo.intrinsic_spans {
                 let canon = interner.resolve_canonical(isym).unwrap_or("");
-                if lookup_intrinsic_or_ext(canon).is_none() || !dialect.is_intrinsic_enabled(canon)
-                {
+                if lookup_intrinsic_or_ext(canon).is_none() | !dialect.is_intrinsic_enabled(canon) {
                     let orig = interner.resolve_original(isym).unwrap_or(canon);
                     sink.emit(Diagnostic::error(
                         DiagnosticCode::E0004UndefinedSymbol,
@@ -461,13 +462,11 @@ pub fn build_unit_repository_scope(
     let mut seen_programs: BTreeMap<SymbolId, String> = BTreeMap::new();
     let mut seen_ext_names: BTreeMap<String, SymbolId> = BTreeMap::new();
     for &(psym, palias, psp) in &repo.programs {
-        let ext_key = match palias {
-            Some(al) => interner
-                .resolve_original(al)
-                .unwrap_or("")
-                .to_ascii_uppercase(),
-            None => interner.resolve_canonical(psym).unwrap_or("").to_owned(),
+        let ext_orig = match palias {
+            Some(al) => interner.resolve_original(al).unwrap_or("").to_owned(),
+            None => interner.resolve_original(psym).unwrap_or("").to_owned(),
         };
+        let ext_key = ext_orig.to_ascii_uppercase();
         let orig = interner.resolve_original(psym).unwrap_or("");
         if let Some(prev_ext) = seen_programs.get(&psym) {
             if prev_ext == &ext_key {
@@ -484,16 +483,10 @@ pub fn build_unit_repository_scope(
                     format!("redefinition of program name '{orig}'"),
                 ));
             }
-        } else if let Some(&other_sym) = seen_ext_names.get(&ext_key)
-            && other_sym != psym
+        } else if let std::collections::btree_map::Entry::Vacant(ext_vac) =
+            seen_ext_names.entry(ext_key.clone())
         {
-            sink.emit(Diagnostic::error(
-                DiagnosticCode::E0004UndefinedSymbol,
-                Some(psp),
-                format!("external repository name '{ext_key}' already in use"),
-            ));
-        } else {
-            if psym != current_unit_name && !prog_keys.contains(&ext_key) {
+            if (psym != current_unit_name) & !prog_keys.contains(&ext_key) {
                 sink.emit(Diagnostic::warning(
                     DiagnosticCode::W0006GeneralWarning,
                     WarningGroup::CallParams,
@@ -501,9 +494,30 @@ pub fn build_unit_repository_scope(
                     format!("no definition/prototype seen for PROGRAM '{orig}'"),
                 ));
             }
-            let _ = seen_programs.insert(psym, ext_key.clone());
-            let _ = seen_ext_names.insert(ext_key, psym);
+            let _ = scope.program_imports.insert(psym, ext_orig);
+            let _ = seen_programs.insert(psym, ext_key);
+            let _ = ext_vac.insert(psym);
+        } else {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0004UndefinedSymbol,
+                Some(psp),
+                format!("external repository name '{ext_key}' already in use"),
+            ));
         }
+    }
+    if !repo.programs.is_empty()
+        && dialect.feature_rules.get("program-prototypes")
+            == Some(&coblang_diag::FeatureDisposition::Warning)
+    {
+        let warn_sp = repo
+            .terminator_span
+            .or_else(|| repo.programs.last().map(|p| p.2));
+        sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            WarningGroup::Others,
+            warn_sp,
+            String::from("PROGRAM phrase used"),
+        ));
     }
 
     for (idx, &(fsym, falias)) in repo.functions.iter().enumerate() {
@@ -515,7 +529,7 @@ pub fn build_unit_repository_scope(
         let canon = interner.resolve_canonical(fsym).unwrap_or("").to_owned();
         let orig = interner.resolve_original(fsym).unwrap_or(&canon).to_owned();
 
-        if lookup_intrinsic_or_ext(&canon).is_some() && dialect.is_intrinsic_enabled(&canon) {
+        if lookup_intrinsic_or_ext(&canon).is_some() & dialect.is_intrinsic_enabled(&canon) {
             let err_sp = repo.terminator_span.unwrap_or(fsp);
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0003Syntax,
@@ -539,8 +553,8 @@ pub fn build_unit_repository_scope(
             None => canon.clone(),
         };
 
-        if special_syms.contains(&fsym) || seen_programs.contains_key(&fsym) {
-            if special_syms.contains(&fsym) && !udf_sigs.contains_key(&ext_key) {
+        if special_syms.contains(&fsym) | seen_programs.contains_key(&fsym) {
+            if special_syms.contains(&fsym) & !udf_sigs.contains_key(&ext_key) {
                 sink.emit(Diagnostic::warning(
                     DiagnosticCode::W0006GeneralWarning,
                     WarningGroup::CallParams,
@@ -567,7 +581,7 @@ pub fn build_unit_repository_scope(
             continue;
         }
 
-        if is_function_unit && fsym == current_unit_name {
+        if is_function_unit && (fsym == current_unit_name) {
             sink.emit(Diagnostic::warning(
                 DiagnosticCode::W0006GeneralWarning,
                 WarningGroup::Redefinition,
@@ -608,7 +622,7 @@ pub fn build_unit_repository_scope(
         let _ = scope.udf_imports.insert(fsym, (ext_sym, ext_key, fsp));
     }
 
-    if is_function_unit && !scope.udf_imports.contains_key(&current_unit_name) {
+    if is_function_unit & !scope.udf_imports.contains_key(&current_unit_name) {
         let self_canon = interner
             .resolve_canonical(current_unit_name)
             .unwrap_or("")
@@ -637,7 +651,7 @@ pub(crate) fn is_bare_repository_function(sym: SymbolId, ctx: &UnitLowerCtx<'_>)
         return true;
     }
     let canon = ctx.interner.resolve_canonical(sym).unwrap_or("");
-    if !(ctx.repo_scope.all_intrinsics_bare || ctx.repo_scope.bare_intrinsics.contains(canon)) {
+    if !(ctx.repo_scope.all_intrinsics_bare | ctx.repo_scope.bare_intrinsics.contains(canon)) {
         return false;
     }
     let Some(kind) = lookup_intrinsic_or_ext(canon) else {
@@ -766,7 +780,7 @@ pub(crate) fn lower_m12_function_call(
         return dummy_fn_result(span);
     }
 
-    if syntax == FunctionCallSyntax::BareRepository
+    if (syntax == FunctionCallSyntax::BareRepository)
         && !ctx.repo_scope.all_intrinsics_bare
         && !ctx.repo_scope.bare_intrinsics.contains(&canon)
         && !ctx.dialect.is_bare_intrinsic_imported(&canon)
@@ -817,19 +831,8 @@ fn try_resolve_udf_target(
         return None;
     }
 
-    if ctx.is_function_unit && ctx.unit_name == name {
-        let key = ctx
-            .udf_sigs
-            .values()
-            .find(|s| s.internal_name == name)
-            .cloned();
-        if key.is_some() {
-            return key;
-        }
-    }
-
-    if syntax == FunctionCallSyntax::ExplicitKeyword
-        && (lookup_intrinsic_or_ext(canon).is_none() || !ctx.dialect.is_intrinsic_enabled(canon))
+    if (syntax == FunctionCallSyntax::ExplicitKeyword)
+        & (lookup_intrinsic_or_ext(canon).is_none() | !ctx.dialect.is_intrinsic_enabled(canon))
         && let Some(sig) = ctx.udf_sigs.get(canon)
     {
         return Some(sig.clone());
@@ -959,7 +962,7 @@ fn lower_resolved_intrinsic(
         ResolvedIntrinsicKind::Core(IntrinsicId::SubstituteCase) => argc.is_multiple_of(2),
         _ => false,
     };
-    if argc < min_a || argc > max_a || bad_sub_pairs {
+    if !(min_a..=max_a).contains(&argc) || bad_sub_pairs {
         ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,
             Some(span),
@@ -978,7 +981,7 @@ fn lower_resolved_intrinsic(
                 }));
             }
             SubscriptItem::Expr(expr) => {
-                lower_single_intrinsic_arg(intr_kind, orig, idx, argc, expr, &mut hir_args, ctx);
+                lower_single_intrinsic_arg(intr_kind, orig, idx, expr, &mut hir_args, ctx);
             }
         }
     }
@@ -987,34 +990,7 @@ fn lower_resolved_intrinsic(
 
     let (mut return_ty, mut return_cat, static_len_opt, allows_refmod) =
         compute_intrinsic_return_type(intr_kind, &hir_args, ctx.interner);
-    let needs_full_m12 = match intr_kind {
-        ResolvedIntrinsicKind::Core(IntrinsicId::Trim) => {
-            return_cat == DataCategory::National
-                || hir_args
-                    .iter()
-                    .skip(1)
-                    .any(|a| !matches!(a, HirM12Arg::Keyword(_)))
-        }
-        ResolvedIntrinsicKind::Core(IntrinsicId::HexOf) => ctx.repo_scope.national_ebcdic,
-        _ => false,
-    };
-    if needs_full_m12 && let Ok(full_sym) = ctx.interner.intern("__M12_FULL__") {
-        hir_args.insert(0, HirM12Arg::Keyword(full_sym));
-    }
-    if ctx.repo_scope.national_ebcdic
-        && matches!(
-            intr_kind,
-            ResolvedIntrinsicKind::Core(IntrinsicId::Convert | IntrinsicId::HexOf)
-        )
-        && let Ok(eb_sym) = ctx.interner.intern("__NAT_EBCDIC__")
-    {
-        hir_args.push(HirM12Arg::Keyword(eb_sym));
-    }
-    if ctx.dialect.base_dialect == coblang_common::Dialect::Cobol2023
-        && let Ok(iso_sym) = ctx.interner.intern("__ISO2023__")
-    {
-        hir_args.push(HirM12Arg::Keyword(iso_sym));
-    }
+    append_intrinsic_dialect_markers(intr_kind, return_cat, &mut hir_args, ctx);
     let hir_refmod = validate_and_lower_fn_refmod(
         orig,
         refmod,
@@ -1045,6 +1021,53 @@ fn lower_resolved_intrinsic(
     )
 }
 
+/// Injects hidden `__M12_FULL__`, `__NAT_EBCDIC__`, and `__ISO2023__` keyword markers onto `hir_args`.
+///
+/// # Arguments
+///
+/// * `intr_kind` - Resolved intrinsic kind.
+/// * `return_cat` - Computed return [`DataCategory`].
+/// * `hir_args` - Lowered argument vector to augment.
+/// * `ctx` - Active [`UnitLowerCtx`].
+fn append_intrinsic_dialect_markers(
+    intr_kind: ResolvedIntrinsicKind,
+    return_cat: DataCategory,
+    hir_args: &mut Vec<HirM12Arg>,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    let needs_full_m12 = match intr_kind {
+        ResolvedIntrinsicKind::Core(IntrinsicId::Trim) => {
+            return_cat == DataCategory::National
+                || hir_args
+                    .iter()
+                    .skip(1)
+                    .any(|a| !matches!(a, HirM12Arg::Keyword(_)))
+        }
+        ResolvedIntrinsicKind::Core(IntrinsicId::HexOf) => ctx.repo_scope.national_ebcdic,
+        _ => false,
+    };
+    if needs_full_m12 {
+        let full_sym = ctx.interner.intern("__M12_FULL__").unwrap_or(ctx.unit_name);
+        hir_args.insert(0, HirM12Arg::Keyword(full_sym));
+    }
+    if ctx.repo_scope.national_ebcdic
+        & matches!(
+            intr_kind,
+            ResolvedIntrinsicKind::Core(IntrinsicId::Convert | IntrinsicId::HexOf)
+        )
+    {
+        let eb_sym = ctx
+            .interner
+            .intern("__NAT_EBCDIC__")
+            .unwrap_or(ctx.unit_name);
+        hir_args.push(HirM12Arg::Keyword(eb_sym));
+    }
+    if ctx.dialect.base_dialect == coblang_common::Dialect::Cobol2023 {
+        let iso_sym = ctx.interner.intern("__ISO2023__").unwrap_or(ctx.unit_name);
+        hir_args.push(HirM12Arg::Keyword(iso_sym));
+    }
+}
+
 /// Returns `(min_args, max_args)` accounting for dialect-specific `GnuCOBOL`/ISO 2023 modifiers.
 ///
 /// # Arguments
@@ -1073,7 +1096,7 @@ fn effective_intrinsic_arity_for_dialect(
 fn effective_intrinsic_arity(intr_kind: ResolvedIntrinsicKind) -> (usize, usize) {
     match intr_kind {
         ResolvedIntrinsicKind::Core(IntrinsicId::ModuleId) => (0, 1),
-        ResolvedIntrinsicKind::Core(IntrinsicId::Convert) => (2, 4),
+        ResolvedIntrinsicKind::Core(IntrinsicId::Convert | IntrinsicId::FormattedTime) => (2, 4),
         ResolvedIntrinsicKind::Core(
             IntrinsicId::FormattedCurrentDate
             | IntrinsicId::Length
@@ -1081,7 +1104,6 @@ fn effective_intrinsic_arity(intr_kind: ResolvedIntrinsicKind) -> (usize, usize)
             | IntrinsicId::Char
             | IntrinsicId::Ord,
         ) => (1, 2),
-        ResolvedIntrinsicKind::Core(IntrinsicId::FormattedTime) => (2, 4),
         ResolvedIntrinsicKind::Core(IntrinsicId::FormattedDatetime) => (3, 5),
         ResolvedIntrinsicKind::Core(id) => id.arity_bounds(),
         ResolvedIntrinsicKind::Ext(HirExtIntrinsic::ContentLength) => (1, 1),
@@ -1101,7 +1123,6 @@ fn effective_intrinsic_arity(intr_kind: ResolvedIntrinsicKind) -> (usize, usize)
 /// * `intr_kind` - Target intrinsic.
 /// * `orig_fn` - Display name of the intrinsic.
 /// * `idx` - 0-based argument position.
-/// * `argc` - Total argument count.
 /// * `expr` - AST argument expression.
 /// * `out` - Output [`HirM12Arg`] buffer.
 /// * `ctx` - Active [`UnitLowerCtx`].
@@ -1113,7 +1134,6 @@ fn lower_single_intrinsic_arg(
     intr_kind: ResolvedIntrinsicKind,
     orig_fn: &str,
     idx: usize,
-    argc: usize,
     expr: &Expr,
     out: &mut Vec<HirM12Arg>,
     ctx: &mut UnitLowerCtx<'_>,
@@ -1123,7 +1143,7 @@ fn lower_single_intrinsic_arg(
         return;
     }
 
-    if let Some(kw_sym) = try_extract_intrinsic_keyword(intr_kind, idx, argc, expr, ctx) {
+    if let Some(kw_sym) = try_extract_intrinsic_keyword(intr_kind, idx, expr, ctx) {
         out.push(HirM12Arg::Keyword(kw_sym));
         return;
     }
@@ -1176,41 +1196,40 @@ fn lower_single_intrinsic_arg(
         return;
     }
 
-    if idx == 0
-        && matches!(
-            intr_kind,
-            ResolvedIntrinsicKind::Core(
-                IntrinsicId::BitOf
-                    | IntrinsicId::HexOf
-                    | IntrinsicId::ContentOf
-                    | IntrinsicId::DisplayOf
-                    | IntrinsicId::NationalOf
-                    | IntrinsicId::StoredCharLength
-                    | IntrinsicId::Ulength
-                    | IntrinsicId::Upos
-                    | IntrinsicId::Usubstr
-                    | IntrinsicId::Usupplementary
-                    | IntrinsicId::Uvalid
-                    | IntrinsicId::Uwidth
-                    | IntrinsicId::Trim
-                    | IntrinsicId::Convert
-            ) | ResolvedIntrinsicKind::Ext(HirExtIntrinsic::ContentLength)
-        )
-        && let Expr::Data(dref) = expr
-        && dref.modifier == DataRefModifier::Plain
-        && lookup_constant_silent(dref, ctx).is_none()
+    if let Expr::Data(dref) = expr
+        && ((idx == 0)
+            & matches!(
+                intr_kind,
+                ResolvedIntrinsicKind::Core(
+                    IntrinsicId::BitOf
+                        | IntrinsicId::HexOf
+                        | IntrinsicId::ContentOf
+                        | IntrinsicId::DisplayOf
+                        | IntrinsicId::NationalOf
+                        | IntrinsicId::StoredCharLength
+                        | IntrinsicId::Ulength
+                        | IntrinsicId::Upos
+                        | IntrinsicId::Usubstr
+                        | IntrinsicId::Usupplementary
+                        | IntrinsicId::Uvalid
+                        | IntrinsicId::Uwidth
+                        | IntrinsicId::Trim
+                        | IntrinsicId::Convert
+                ) | ResolvedIntrinsicKind::Ext(HirExtIntrinsic::ContentLength)
+            ))
+        && (dref.modifier == DataRefModifier::Plain) & lookup_constant_silent(dref, ctx).is_none()
         && let Some(pl) = resolve_place(dref, ctx)
     {
         let is_trim_or_conv = matches!(
             intr_kind,
             ResolvedIntrinsicKind::Core(IntrinsicId::Trim | IntrinsicId::Convert)
         );
-        if !is_trim_or_conv || pl.effective_ty.category() == DataCategory::National {
+        if !is_trim_or_conv | (pl.effective_ty.category() == DataCategory::National) {
             if matches!(
                 intr_kind,
                 ResolvedIntrinsicKind::Core(IntrinsicId::ContentOf)
                     | ResolvedIntrinsicKind::Ext(HirExtIntrinsic::ContentLength)
-            ) && pl.effective_ty.category() != DataCategory::Pointer
+            ) & (pl.effective_ty.category() != DataCategory::Pointer)
             {
                 ctx.sink.emit(Diagnostic::error(
                     DiagnosticCode::E0008TypeMismatch,
@@ -1223,7 +1242,8 @@ fn lower_single_intrinsic_arg(
         }
     }
 
-    if idx == 1
+    if let Expr::Data(dref) = expr
+        && idx == 1
         && matches!(
             intr_kind,
             ResolvedIntrinsicKind::Core(
@@ -1232,7 +1252,6 @@ fn lower_single_intrinsic_arg(
                     | IntrinsicId::SecondsFromFormattedTime
             )
         )
-        && let Expr::Data(dref) = expr
         && dref.modifier == DataRefModifier::Plain
         && lookup_constant_silent(dref, ctx).is_none()
         && let Some(pl) = resolve_place(dref, ctx)
@@ -1250,15 +1269,15 @@ fn lower_single_intrinsic_arg(
         return;
     }
 
-    if idx == 1
-        && matches!(
-            intr_kind,
-            ResolvedIntrinsicKind::Core(IntrinsicId::Char | IntrinsicId::Ord)
-        )
-        && let Expr::Data(dref) = expr
-        && dref.name.qualifiers.is_empty()
-        && dref.subscripts.is_empty()
-        && dref.refmod.is_none()
+    if let Expr::Data(dref) = expr
+        && ((idx == 1)
+            & matches!(
+                intr_kind,
+                ResolvedIntrinsicKind::Core(IntrinsicId::Char | IntrinsicId::Ord)
+            )
+            & dref.name.qualifiers.is_empty()
+            & dref.subscripts.is_empty()
+            & dref.refmod.is_none())
         && let Some(alph) = ctx.alphabets.iter().find(|a| a.name == dref.name.base)
     {
         out.push(HirM12Arg::Expr(HirExpr::Const {
@@ -1279,59 +1298,51 @@ fn lower_single_intrinsic_arg(
 ///
 /// * `intr_kind` - Target intrinsic.
 /// * `idx` - 0-based argument index.
-/// * `argc` - Total argument count.
 /// * `expr` - Candidate AST expression.
 /// * `ctx` - Active [`UnitLowerCtx`].
 fn try_extract_intrinsic_keyword(
     intr_kind: ResolvedIntrinsicKind,
     idx: usize,
-    argc: usize,
     expr: &Expr,
     ctx: &UnitLowerCtx<'_>,
 ) -> Option<SymbolId> {
     let Expr::Data(dref) = expr else {
         return None;
     };
-    if dref.modifier != DataRefModifier::Plain
-        || !dref.name.qualifiers.is_empty()
-        || !dref.subscripts.is_empty()
-        || dref.refmod.is_some()
+    if (dref.modifier != DataRefModifier::Plain)
+        | !dref.name.qualifiers.is_empty()
+        | !dref.subscripts.is_empty()
+        | dref.refmod.is_some()
     {
         return None;
     }
-    let word = ctx.interner.resolve_canonical(dref.name.base).ok()?;
-    let matched = match intr_kind {
-        ResolvedIntrinsicKind::Core(IntrinsicId::ModuleId) if idx == 0 => matches!(
+    let word = ctx.interner.resolve_canonical(dref.name.base).unwrap_or("");
+    let matched = match (intr_kind, idx) {
+        (ResolvedIntrinsicKind::Core(IntrinsicId::ModuleId), 0) => matches!(
             word,
             "CURRENT" | "NESTED" | "ACTIVATING" | "TOP-LEVEL" | "STACK"
         ),
-        ResolvedIntrinsicKind::Core(IntrinsicId::Trim) if idx == 1 => {
+        (ResolvedIntrinsicKind::Core(IntrinsicId::Trim), 1) => {
             matches!(word, "LEADING" | "TRAILING")
         }
-        ResolvedIntrinsicKind::Core(IntrinsicId::Substitute) if idx >= 1 => {
+        (ResolvedIntrinsicKind::Core(IntrinsicId::Substitute), i) if i >= 1 => {
             matches!(word, "ANYCASE" | "FIRST" | "LAST")
         }
-        ResolvedIntrinsicKind::Core(IntrinsicId::FormattedCurrentDate) if idx == 1 => {
+        (ResolvedIntrinsicKind::Core(IntrinsicId::FormattedCurrentDate), 1)
+        | (ResolvedIntrinsicKind::Core(IntrinsicId::FormattedTime), 2)
+        | (ResolvedIntrinsicKind::Core(IntrinsicId::FormattedDatetime), 3) => {
             word == "SYSTEM-OFFSET"
         }
-        ResolvedIntrinsicKind::Core(IntrinsicId::FormattedTime) if idx == 2 => {
-            word == "SYSTEM-OFFSET"
-        }
-        ResolvedIntrinsicKind::Core(IntrinsicId::FormattedDatetime) if idx == 3 => {
-            word == "SYSTEM-OFFSET"
-        }
-        ResolvedIntrinsicKind::Core(IntrinsicId::Length | IntrinsicId::ByteLength) if idx == 1 => {
+        (ResolvedIntrinsicKind::Core(IntrinsicId::Length | IntrinsicId::ByteLength), 1) => {
             matches!(word, "PHYSICAL" | "LOCALE")
         }
-        ResolvedIntrinsicKind::Core(IntrinsicId::FindString) if idx >= 2 => {
+        (ResolvedIntrinsicKind::Core(IntrinsicId::FindString), i) if i >= 2 => {
             matches!(word, "ANYCASE" | "LAST")
         }
-        ResolvedIntrinsicKind::Core(IntrinsicId::NumvalC | IntrinsicId::TestNumvalC)
-            if idx >= 1 && idx <= argc =>
-        {
+        (ResolvedIntrinsicKind::Core(IntrinsicId::NumvalC | IntrinsicId::TestNumvalC), 1..) => {
             matches!(word, "ANYCASE" | "OMITTED")
         }
-        ResolvedIntrinsicKind::Core(IntrinsicId::Convert) if idx >= 1 => matches!(
+        (ResolvedIntrinsicKind::Core(IntrinsicId::Convert), i) if i >= 1 => matches!(
             word,
             "ANY"
                 | "ANUM"
@@ -1498,20 +1509,28 @@ fn lower_length_target_arg(
     }
 
     if let Expr::Data(dref) = expr
-        && dref.modifier == DataRefModifier::Plain
-        && lookup_constant_silent(dref, ctx).is_none()
+        && ((dref.modifier == DataRefModifier::Plain) & lookup_constant_silent(dref, ctx).is_none())
     {
-        if !dref.subscripts.is_empty()
-            && dref.refmod.is_none()
-            && let Some(ResolvedSymbol::DataItem(item_id)) = ctx.symtab.resolve_symbol(
-                ctx.scope,
-                dref.name.base,
-                &dref.name.qualifiers,
-                dref.name.span,
-                ctx.interner,
-                ctx.sink,
-            )
-            && let Some(item) = ctx.layout.items.get(item_id.as_u32() as usize).cloned()
+        if (!dref.subscripts.is_empty() & dref.refmod.is_none())
+            && let Some((item_id, item)) = ctx
+                .symtab
+                .resolve_symbol(
+                    ctx.scope,
+                    dref.name.base,
+                    &dref.name.qualifiers,
+                    dref.name.span,
+                    ctx.interner,
+                    ctx.sink,
+                )
+                .and_then(|r| match r {
+                    ResolvedSymbol::DataItem(id) => ctx
+                        .layout
+                        .items
+                        .get(id.as_u32() as usize)
+                        .cloned()
+                        .map(|it| (id, it)),
+                    _ => None,
+                })
             && dref.subscripts.len() < item.dimensions.len()
         {
             for sub in &dref.subscripts {
@@ -1532,8 +1551,7 @@ fn lower_length_target_arg(
         }
         if let Some(pl) = crate::lower_hir::resolve_place_allow_table(dref, ctx) {
             let is_char_len = matches!(intr_kind, ResolvedIntrinsicKind::Core(IntrinsicId::Length));
-            if dref.refmod.is_none()
-                && dref.subscripts.is_empty()
+            if (dref.refmod.is_none() & dref.subscripts.is_empty())
                 && let Some(odo_probe) =
                     try_build_odo_group_length_probe(pl.item, is_char_len, dref.span, ctx)
             {
@@ -1569,9 +1587,7 @@ fn try_build_odo_group_length_probe(
             .parent
             .and_then(|pid| ctx.layout.items.get(pid.as_u32() as usize))
             .map_or(0, |p| p.dimensions.len());
-        if grp.dimensions.len() > parent_dims
-            && let Some(own_dim) = grp.dimensions.last()
-        {
+        if let Some(own_dim) = grp.dimensions.get(parent_dims..).and_then(<[_]>::last) {
             let mut stride = own_dim.element_byte_stride;
             if char_units && matches!(grp.ty.category(), DataCategory::National) {
                 stride /= 2;
@@ -1721,24 +1737,28 @@ fn lower_all_table_slice(
                 fixed_subs.push((sub_e, dim.element_byte_stride));
             }
             SubscriptItem::AllWildcard(_) => {
-                let bound = if let Some(dep_id) = dim.depending_on
-                    && let Some(dep_item) = ctx.layout.items.get(dep_id.as_u32() as usize)
-                {
-                    HirSliceBound::DynamicOdo {
-                        dep_place: HirPlace {
-                            item: dep_id,
-                            static_offset: dep_item.byte_offset,
-                            subscripts: Vec::new(),
-                            refmod: None,
-                            effective_ty: dep_item.ty.clone(),
-                            check_mask: ExceptionCheckMask::NONE,
-                            span: dref.span,
-                        },
-                        max_occurs: dim.max,
-                    }
-                } else {
-                    HirSliceBound::StaticCount(dim.max)
-                };
+                let bound = dim
+                    .depending_on
+                    .and_then(|dep_id| {
+                        ctx.layout
+                            .items
+                            .get(dep_id.as_u32() as usize)
+                            .map(|dep_item| (dep_id, dep_item))
+                    })
+                    .map_or(HirSliceBound::StaticCount(dim.max), |(dep_id, dep_item)| {
+                        HirSliceBound::DynamicOdo {
+                            dep_place: HirPlace {
+                                item: dep_id,
+                                static_offset: dep_item.byte_offset,
+                                subscripts: Vec::new(),
+                                refmod: None,
+                                effective_ty: dep_item.ty.clone(),
+                                check_mask: ExceptionCheckMask::NONE,
+                                span: dref.span,
+                            },
+                            max_occurs: dim.max,
+                        }
+                    });
                 varying_dims.push((bound, dim.element_byte_stride));
             }
         }
@@ -1856,11 +1876,12 @@ fn validate_intrinsic_arg_category(
         _ => false,
     };
 
-    let allow_group_date = ctx.dialect.base_dialect == coblang_common::Dialect::Cobol2023
-        && idx == 0
-        && cat == DataCategory::Alphanumeric
-        && matches!(
-            intr_kind,
+    let allow_group_date = matches!(
+        (ctx.dialect.base_dialect, idx, cat, intr_kind),
+        (
+            coblang_common::Dialect::Cobol2023,
+            0,
+            DataCategory::Alphanumeric | DataCategory::Group,
             ResolvedIntrinsicKind::Core(
                 IntrinsicId::DateToYyyymmdd
                     | IntrinsicId::DayToYyyyddd
@@ -1868,12 +1889,12 @@ fn validate_intrinsic_arg_category(
                     | IntrinsicId::TestDateYyyymmdd
                     | IntrinsicId::TestDayYyyyddd
             )
-        );
+        )
+    );
 
     if requires_numeric
         && !allow_group_date
-        && cat != DataCategory::Numeric
-        && cat != DataCategory::Index
+        && !matches!(cat, DataCategory::Numeric | DataCategory::Index)
     {
         ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,
@@ -1976,12 +1997,12 @@ fn validate_formatted_datetime_args(
         IntrinsicId::FormattedDate => dt_formatted_date(&fmt_str, 1).is_ok(),
         IntrinsicId::IntegerOfFormattedDate => {
             dt_formatted_date(&fmt_str, 1).is_ok()
-                || dt_formatted_datetime(&fmt_str, 1, &zero, None, None).is_ok()
-                || dt_formatted_datetime(&fmt_str, 1, &zero, Some(0), None).is_ok()
+                | dt_formatted_datetime(&fmt_str, 1, &zero, None, None).is_ok()
+                | dt_formatted_datetime(&fmt_str, 1, &zero, Some(0), None).is_ok()
         }
         IntrinsicId::FormattedCurrentDate => {
             fmt_str.contains('T')
-                && dt_formatted_current_date(&fmt_str, ClockSnapshot::from_unix_utc(0, 0), None)
+                & dt_formatted_current_date(&fmt_str, ClockSnapshot::from_unix_utc(0, 0), None)
                     .is_ok()
         }
         IntrinsicId::FormattedTime => {
@@ -1990,22 +2011,19 @@ fn validate_formatted_datetime_args(
             });
             if has_sys_off {
                 dt_formatted_time(&fmt_str, &zero, None, Some(0)).is_ok()
-                    || dt_formatted_time(&fmt_str, &zero, Some(0), None).is_ok()
+                    | dt_formatted_time(&fmt_str, &zero, Some(0), None).is_ok()
+            } else if raw_args.len() >= 3 {
+                dt_formatted_time(&fmt_str, &zero, Some(0), None).is_ok()
             } else {
-                let has_exp = raw_args.len() >= 3;
-                if has_exp {
-                    dt_formatted_time(&fmt_str, &zero, Some(0), None).is_ok()
-                } else {
-                    dt_formatted_time(&fmt_str, &zero, None, None).is_ok()
-                        || dt_formatted_time(&fmt_str, &zero, Some(0), None).is_ok()
-                }
+                dt_formatted_time(&fmt_str, &zero, None, None).is_ok()
+                    | dt_formatted_time(&fmt_str, &zero, Some(0), None).is_ok()
             }
         }
         IntrinsicId::SecondsFromFormattedTime => {
             dt_formatted_time(&fmt_str, &zero, None, None).is_ok()
-                || dt_formatted_time(&fmt_str, &zero, Some(0), None).is_ok()
-                || dt_formatted_datetime(&fmt_str, 1, &zero, None, None).is_ok()
-                || dt_formatted_datetime(&fmt_str, 1, &zero, Some(0), None).is_ok()
+                | dt_formatted_time(&fmt_str, &zero, Some(0), None).is_ok()
+                | dt_formatted_datetime(&fmt_str, 1, &zero, None, None).is_ok()
+                | dt_formatted_datetime(&fmt_str, 1, &zero, Some(0), None).is_ok()
         }
         IntrinsicId::FormattedDatetime => {
             let has_sys_off = raw_args.iter().skip(3).any(|s| {
@@ -2013,23 +2031,20 @@ fn validate_formatted_datetime_args(
             });
             if has_sys_off {
                 dt_formatted_datetime(&fmt_str, 1, &zero, None, Some(0)).is_ok()
-                    || dt_formatted_datetime(&fmt_str, 1, &zero, Some(0), None).is_ok()
+                    | dt_formatted_datetime(&fmt_str, 1, &zero, Some(0), None).is_ok()
+            } else if raw_args.len() >= 4 {
+                dt_formatted_datetime(&fmt_str, 1, &zero, Some(0), None).is_ok()
             } else {
-                let has_exp = raw_args.len() >= 4;
-                if has_exp {
-                    dt_formatted_datetime(&fmt_str, 1, &zero, Some(0), None).is_ok()
-                } else {
-                    dt_formatted_datetime(&fmt_str, 1, &zero, None, None).is_ok()
-                        || dt_formatted_datetime(&fmt_str, 1, &zero, Some(0), None).is_ok()
-                }
+                dt_formatted_datetime(&fmt_str, 1, &zero, None, None).is_ok()
+                    | dt_formatted_datetime(&fmt_str, 1, &zero, Some(0), None).is_ok()
             }
         }
         _ => {
             dt_formatted_date(&fmt_str, 1).is_ok()
-                || dt_formatted_time(&fmt_str, &zero, None, None).is_ok()
-                || dt_formatted_time(&fmt_str, &zero, Some(0), None).is_ok()
-                || dt_formatted_datetime(&fmt_str, 1, &zero, None, None).is_ok()
-                || dt_formatted_datetime(&fmt_str, 1, &zero, Some(0), None).is_ok()
+                | dt_formatted_time(&fmt_str, &zero, None, None).is_ok()
+                | dt_formatted_time(&fmt_str, &zero, Some(0), None).is_ok()
+                | dt_formatted_datetime(&fmt_str, 1, &zero, None, None).is_ok()
+                | dt_formatted_datetime(&fmt_str, 1, &zero, Some(0), None).is_ok()
         }
     };
 
@@ -2162,21 +2177,21 @@ fn compute_intrinsic_return_type(
                 )
             }
             IntrinsicReturnKind::Alphanumeric => {
-                let is_nat_trim = id == IntrinsicId::Trim
-                    && matches!(
+                let is_nat_trim = (id == IntrinsicId::Trim)
+                    & matches!(
                         args.first(),
                         Some(HirM12Arg::RawStoragePlace(pl))
                             if pl.effective_ty.category() == DataCategory::National
                     );
-                let is_nat_convert = id == IntrinsicId::Convert
-                    && args.last().is_some_and(|a| {
+                let is_nat_convert = (id == IntrinsicId::Convert)
+                    & args.last().is_some_and(|a| {
                         matches!(
                             a,
                             HirM12Arg::Keyword(s)
                                 if matches!(interner.resolve_canonical(*s), Ok("NAT" | "NATIONAL"))
                         )
                     });
-                if is_nat_trim || is_nat_convert {
+                if is_nat_trim | is_nat_convert {
                     return (
                         HirType::National {
                             char_len: 128,
@@ -2256,7 +2271,7 @@ fn validate_and_lower_fn_refmod(
 ) -> Option<HirRefMod> {
     let rm = refmod?;
     if !allows_refmod
-        || !matches!(
+        | !matches!(
             *return_cat,
             DataCategory::Alphanumeric | DataCategory::Alphabetic | DataCategory::National
         )
@@ -2302,8 +2317,7 @@ fn validate_and_lower_fn_refmod(
                 format!("reference modification length ({len}) must be >= 1"),
             ));
         } else if let (Some(off), Some(max_c)) = (static_off, static_max_len)
-            && off >= 1
-            && off.saturating_add(len).saturating_sub(1) > i128::from(max_c)
+            && (off >= 1) & (off.saturating_add(len).saturating_sub(1) > i128::from(max_c))
         {
             ctx.sink.emit(Diagnostic::error(
                 DiagnosticCode::E0008TypeMismatch,
@@ -2321,8 +2335,9 @@ fn validate_and_lower_fn_refmod(
         .as_ref()
         .map(|l| Box::new(lower_expr_with_cat(l, ctx).0));
 
-    if let Some(len_i) = static_len.and_then(|v| u32::try_from(v).ok())
-        && len_i >= 1
+    if let Some(len_i) = static_len
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&n| n >= 1)
     {
         *return_ty = if *return_cat == DataCategory::National {
             HirType::National {
@@ -2355,11 +2370,11 @@ fn is_keyword_word_expr(expr: &Expr, kw: &str, interner: &SymbolInterner) -> boo
     let Expr::Data(dref) = expr else {
         return false;
     };
-    dref.modifier == DataRefModifier::Plain
-        && dref.name.qualifiers.is_empty()
-        && dref.subscripts.is_empty()
-        && dref.refmod.is_none()
-        && interner.resolve_canonical(dref.name.base).ok() == Some(kw)
+    (dref.modifier == DataRefModifier::Plain)
+        & dref.name.qualifiers.is_empty()
+        & dref.subscripts.is_empty()
+        & dref.refmod.is_none()
+        & (interner.resolve_canonical(dref.name.base).unwrap_or("") == kw)
 }
 
 /// Produces a harmless fallback numeric `0` expression after emitting a function diagnostic.

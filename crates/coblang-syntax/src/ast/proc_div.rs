@@ -172,15 +172,23 @@ pub enum BinaryOp {
     Pow,
     /// String concatenation (`&`).
     Concat,
+    /// Bitwise `B-AND`.
+    BitAnd,
+    /// Bitwise `B-OR`.
+    BitOr,
+    /// Bitwise `B-XOR`.
+    BitXor,
 }
 
-/// Unary arithmetic operator in [`Expr::Unary`].
+/// Unary arithmetic or bitwise operator in [`Expr::Unary`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UnaryOp {
     /// Unary `+`.
     Plus,
     /// Unary `-`.
     Minus,
+    /// Unary `B-NOT`.
+    BitNot,
 }
 
 /// Arithmetic, string, intrinsic, UDF, or inline-method COBOL expression AST.
@@ -610,6 +618,10 @@ pub enum AcceptSource {
     SystemClock(SymbolId),
     /// Command-line / environment (`ARGUMENT-NUMBER`, `ARGUMENT-VALUE`, `COMMAND-LINE`, `ENVIRONMENT-NAME`, `ENVIRONMENT-VALUE`).
     ProcessInfo(SymbolId),
+    /// `ACCEPT target FROM ENVIRONMENT <expr>` (sets `ENVIRONMENT-NAME` then reads `ENVIRONMENT-VALUE`).
+    EnvironmentVar(Box<Expr>),
+    /// `ACCEPT target FROM COMMAND-LINE(<expr>)` / `ARGUMENT-VALUE(<expr>)` (sets `ARGUMENT-NUMBER` then reads `ARGUMENT-VALUE`).
+    ArgumentAt(Box<Expr>),
     /// `ACCEPT screen-name` TUI form.
     Screen,
 }
@@ -1198,8 +1210,8 @@ pub enum Stmt {
     },
     /// `INSPECT target TALLYING / REPLACING / CONVERTING ...`
     Inspect {
-        /// Inspected data item.
-        target: DataRef,
+        /// Inspected data item or expression.
+        target: Expr,
         /// Ordered `TALLYING` / `REPLACING` / `CONVERTING` operations.
         operations: Vec<InspectOperation>,
         /// Source span.

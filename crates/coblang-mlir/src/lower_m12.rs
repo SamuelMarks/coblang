@@ -777,13 +777,14 @@ fn stage_expr_m12_arg<'ctx, 'b, 'e: 'b>(
         ..
     } = expr
     {
-        let (sp_b, zr_b, qt_b) = match prog_ctx.prog.formatting.internal_charset {
-            coblang_hir::HirInternalCharset::Ebcdic => (0x40_u8, 0xF0_u8, 0x7F_u8),
-            coblang_hir::HirInternalCharset::Ascii => (b' ', b'0', b'"'),
+        let (sp_b, qt_b) = match prog_ctx.prog.formatting.internal_charset {
+            coblang_hir::HirInternalCharset::Ebcdic => (0x40_u8, 0x7F_u8),
+            coblang_hir::HirInternalCharset::Ascii => (b' ', b'"'),
         };
         let fig_bytes: &[u8] = match fig {
-            coblang_hir::HirFigurative::Space => core::slice::from_ref(&sp_b),
-            coblang_hir::HirFigurative::Zero => core::slice::from_ref(&zr_b),
+            coblang_hir::HirFigurative::Space | coblang_hir::HirFigurative::Zero => {
+                core::slice::from_ref(&sp_b)
+            }
             coblang_hir::HirFigurative::Quote => core::slice::from_ref(&qt_b),
             coblang_hir::HirFigurative::HighValue => &[0xFF],
             coblang_hir::HirFigurative::LowValue | coblang_hir::HirFigurative::Null => &[0x00],

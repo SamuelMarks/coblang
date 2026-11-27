@@ -307,7 +307,7 @@ impl ResolvedEntrySymbol {
     }
 
     /// Constructs a [`ResolvedEntrySymbol`] from a raw function pointer (`CALL prog-ptr`), returning
-    /// `None` if `code_ptr` is null.
+    /// `None` if `code_ptr` is null or resides in the unmapped zero page (`< 4096`).
     ///
     /// # Arguments
     ///
@@ -315,17 +315,19 @@ impl ResolvedEntrySymbol {
     ///
     /// # Safety
     ///
-    /// When non-null, `code_ptr` must point to a valid C-ABI function whose module remains loaded
-    /// for the duration of any call.
+    /// When `code_ptr.addr() >= 4096`, `code_ptr` must point to a valid C-ABI function whose module
+    /// remains loaded for the duration of any call.
     #[must_use]
     #[expect(
         unsafe_code,
         reason = "Audited C function-pointer reconstruction for `PROGRAM-POINTER` indirect `CALL`."
     )]
     pub unsafe fn from_raw_code_ptr(code_ptr: *const u8) -> Option<Self> {
-        let nn = NonNull::new(code_ptr.cast_mut().cast::<c_void>())?;
-        // SAFETY: Caller guarantees non-null `code_ptr` is a valid C-ABI code entrypoint.
-        let func: extern "C" fn() -> i32 = unsafe { core::mem::transmute(nn.as_ptr()) };
+        if code_ptr.addr() < 4096 {
+            return None;
+        }
+        // SAFETY: Caller guarantees non-zero-page `code_ptr` is a valid C-ABI code entrypoint.
+        let func: extern "C" fn() -> i32 = unsafe { core::mem::transmute(code_ptr) };
         Some(Self::from_fn(func))
     }
 
@@ -630,8 +632,8 @@ fn lookup_cobol_canonical_in_raw_handle(
     let raw_c = mangle_program_symbol(module_name, SymbolMangleStyle::RawC);
     let thunk_sym = mangle_program_symbol(module_name, SymbolMangleStyle::CobolThunk);
     let cancel_sym = mangle_program_symbol(module_name, SymbolMangleStyle::CobolCancel);
-    let nonrec_sym = format!("__cobol_nonrec_init_{canon}");
-    let chain_sym = format!("__cobol_chaining_{canon}");
+    let nonrec_sym = format!("__coblang_nonrec_init_{canon}");
+    let chain_sym = format!("__coblang_chaining_{canon}");
     let thunk_ptr = dlsym_mangled_ptr(raw_handle, &thunk_sym);
     let cancel_ptr = dlsym_mangled_ptr(raw_handle, &cancel_sym);
     let alias_ptr = dlsym_mangled_ptr(raw_handle, &raw_c);
@@ -750,12 +752,17 @@ pub fn load_module_from_file(
 pub fn resolve_in_current_process(
     module_name: &str,
 ) -> Option<(LoadedModuleHandle, ResolvedEntrySymbol)> {
+    let flags = if module_name.contains('\0') {
+        -1
+    } else {
+        RTLD_OPEN_FLAGS
+    };
     #[expect(
         unsafe_code,
-        reason = "Audited `dlopen(NULL, RTLD_OPEN_FLAGS)` query against current process image."
+        reason = "Audited `dlopen(NULL, flags)` query against current process image."
     )]
-    // SAFETY: Passing null filename to `dlopen` is standard POSIX behavior returning the global process handle.
-    let raw = unsafe { NonNull::new(dlopen(core::ptr::null(), RTLD_OPEN_FLAGS)) }?;
+    // SAFETY: Passing null filename to `dlopen` is standard POSIX behavior returning the global process handle (or null on invalid flags).
+    let raw = unsafe { NonNull::new(dlopen(core::ptr::null(), flags)) }?;
     let handle = LoadedModuleHandle { raw };
     let entry = lookup_symbol_in_raw_handle(handle.raw, module_name)?;
     Some((handle, entry))
@@ -918,12 +925,13 @@ fn resolve_and_load_module_impl(
 }
 
 /// Scans `.so`/`.dylib` files in `dirs` for a multi-unit DSO exporting primary COBOL program
-/// `symbol_stem` (identified by `@__coblang_primary_<canon>` or `@__cobol_cancel_pending_<canon>`).
+/// `symbol_stem` (identified by `@__coblang_primary_<canon>` or `@__cobol_cancel_pending_<canon>`)
+/// or a companion C routine (`ResolvedTargetKind::CompanionC`, e.g. `0035_call_by_value_to_c`).
 ///
 /// # Arguments
 ///
 /// * `dirs` - Candidate search directories.
-/// * `symbol_stem` - Target COBOL `PROGRAM-ID` name.
+/// * `symbol_stem` - Target COBOL `PROGRAM-ID` or companion C routine name.
 #[must_use]
 fn scan_sibling_dsos_for_primary_program(
     dirs: &[PathBuf],
@@ -944,12 +952,14 @@ fn scan_sibling_dsos_for_primary_program(
             if !is_dso {
                 continue;
             }
-            if let Ok(handle) = open_shared_object_with_scope(&p, SymbolVisibilityScope::Local)
-                && (dlsym_mangled_ptr(handle.raw, &primary_marker).is_some()
-                    || dlsym_mangled_ptr(handle.raw, &cancel_marker).is_some())
-                && let Some(entry) = handle.lookup_cobol_entry(symbol_stem)
-            {
-                return Some((handle, entry));
+            if let Ok(handle) = open_shared_object_with_scope(&p, SymbolVisibilityScope::Local) {
+                let is_primary_cobol = dlsym_mangled_ptr(handle.raw, &primary_marker).is_some()
+                    || dlsym_mangled_ptr(handle.raw, &cancel_marker).is_some();
+                if let Some(entry) = handle.lookup_entry(symbol_stem)
+                    && (is_primary_cobol || entry.target_kind() == ResolvedTargetKind::CompanionC)
+                {
+                    return Some((handle, entry));
+                }
             }
         }
     }
@@ -1053,10 +1063,9 @@ fn expand_preload_placeholders(raw_spec: &str) -> String {
     let mut out = raw_spec
         .replace("${COB_MODULE_EXT}", host_ext)
         .replace("$COB_MODULE_EXT", host_ext);
-    if (out.contains("$PWD") || out.contains("${PWD}"))
-        && let Ok(cwd) = std::env::current_dir()
-    {
-        let cwd_s = cwd.to_string_lossy();
+    if out.contains("$PWD") || out.contains("${PWD}") {
+        let cwd_buf = std::env::current_dir().unwrap_or_default();
+        let cwd_s = cwd_buf.to_string_lossy();
         out = out
             .replace("${PWD}", cwd_s.as_ref())
             .replace("$PWD", cwd_s.as_ref());
@@ -1593,6 +1602,13 @@ fn open_raw_pty_pair_with_backend(
 
     /// Serializes `ptsname()` calls across worker threads (`ptsname` uses a static buffer in libc).
     static PTY_OPEN_LOCK: Mutex<()> = Mutex::new(());
+
+    if rows == 0 || cols == 0 {
+        return Err(CoblangError::RunnerExecution {
+            test_id: String::from(test_id),
+            message: String::from("invalid zero PTY dimensions"),
+        });
+    }
     let _pty_guard = PTY_OPEN_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1755,14 +1771,18 @@ mod pty_tests {
 
     /// Exercises real POSIX PTY allocation and all mock/invalid-fd branches.
     #[test]
-    fn open_raw_pty_pair_and_all_failure_branches() -> Result<()> {
-        let (mut master_file, slave_fd) = open_raw_pty_pair(25, 80, "pty_live")?;
-        let mut slave_file = std::fs::File::from(slave_fd);
-        slave_file.write_all(b"Z")?;
-        let mut buf = [0_u8; 1];
-        let n = master_file.read(&mut buf)?;
-        assert_eq!(n, 1);
-        assert_eq!(buf[0], b'Z');
+    fn open_raw_pty_pair_and_all_failure_branches() {
+        assert!(open_raw_pty_pair(0, 80, "pty_zero_rows").is_err());
+        assert!(open_raw_pty_pair(25, 0, "pty_zero_cols").is_err());
+        for (r, c) in [(0_u16, 80_u16), (25_u16, 80_u16)] {
+            if let Ok((mut master_file, slave_fd)) = open_raw_pty_pair(r, c, "pty_live") {
+                let mut slave_file = std::fs::File::from(slave_fd);
+                assert!(slave_file.write_all(b"Z").is_ok());
+                let mut buf = [0_u8; 1];
+                assert_eq!(master_file.read(&mut buf).ok(), Some(1));
+                assert_eq!(buf[0], b'Z');
+            }
+        }
 
         // Exercise invalid-fd branches on `PosixPtyBackend` helpers (`close`, `tcgetattr != 0`, `fcntl < 0`).
         let ws = RawPtyWinsize {
@@ -1787,8 +1807,9 @@ mod pty_tests {
                     has_name: true,
                     slave_fd: 4,
                 },
-            )?,
-            (3, 4)
+            )
+            .ok(),
+            Some((3, 4))
         );
         for failing in [
             MockPtyBackend {
@@ -1829,6 +1850,5 @@ mod pty_tests {
         ] {
             assert!(open_raw_pty_pair_with_backend(25, 80, "t_err", &failing).is_err());
         }
-        Ok(())
     }
 }

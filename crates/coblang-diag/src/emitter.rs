@@ -324,10 +324,27 @@ impl DiagnosticSink {
                 if sev == DiagnosticSeverity::Error {
                     self.error_count += 1;
                 } else {
+                    diag.code = DiagnosticCode::W0006GeneralWarning;
                     self.warning_count += 1;
                 }
             }
             self.items.push(diag);
+        }
+    }
+
+    /// Downgrades pre-emitted empty-file errors under `group` and attaches `fallback_span`.
+    ///
+    /// # Arguments
+    ///
+    /// * `group` - Controlling [`WarningGroup`] for downgraded diagnostics.
+    /// * `fallback_span` - File-start [`SourceSpan`] assigned to spanless diagnostics.
+    pub fn downgrade_empty_unit_errors(&mut self, group: WarningGroup, fallback_span: SourceSpan) {
+        self.downgrade_errors_since(0, group);
+        for diag in &mut self.items {
+            if diag.primary_span.is_none() {
+                diag.primary_span = Some(fallback_span);
+                diag.message.push_str(" - assumed");
+            }
         }
     }
 
@@ -459,5 +476,31 @@ mod tests {
         sup_sink.downgrade_errors_since(0, WarningGroup::Others);
         assert_eq!(sup_sink.error_count(), 0);
         assert_eq!(sup_sink.diagnostics().len(), 0);
+
+        // Downgrade pre-emitted empty-unit errors with fallback span attachment.
+        let fb_span = SourceSpan::new(
+            coblang_common::FileId::new(1),
+            coblang_common::ByteOffset::ZERO,
+            coblang_common::ByteLength::ZERO,
+            coblang_common::ExpansionId::ROOT,
+        );
+        let mut emp_sink = DiagnosticSink::new(WarningPolicy::new(), 16);
+        emp_sink.emit(Diagnostic::error(
+            DiagnosticCode::E0003Syntax,
+            None,
+            String::from("PROGRAM-ID header missing"),
+        ));
+        emp_sink.emit(Diagnostic::error(
+            DiagnosticCode::E0003Syntax,
+            Some(fb_span),
+            String::from("spanned"),
+        ));
+        emp_sink.downgrade_empty_unit_errors(WarningGroup::Others, fb_span);
+        assert_eq!(emp_sink.error_count(), 0);
+        assert_eq!(emp_sink.warning_count(), 2);
+        assert_eq!(
+            emp_sink.diagnostics().first().map(|d| d.message.as_str()),
+            Some("PROGRAM-ID header missing - assumed")
+        );
     }
 }

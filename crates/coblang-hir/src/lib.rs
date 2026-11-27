@@ -710,6 +710,18 @@ pub struct HirLinageClause {
     pub counter_item: DataItemId,
 }
 
+/// Explicit `-ffile-format=<mf|gc>` override on a [`HirFileConnector`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HirFileFormatOverride {
+    /// Inherit file format from the active COBOL dialect.
+    #[default]
+    DefaultDialect,
+    /// Explicit Micro Focus file format (`-ffile-format=mf`).
+    MicroFocus,
+    /// Explicit GnuCOBOL GC-ISAM file format (`-ffile-format=gc`).
+    GcIsam,
+}
+
 /// Resolved `SELECT` + `FD`/`SD` file connector in HIR.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HirFileConnector {
@@ -767,6 +779,8 @@ pub struct HirFileConnector {
     pub linage: Option<HirLinageClause>,
     /// Optional `COLLATING SEQUENCE` index into `HirProgram::alphabets`.
     pub collating_alphabet: Option<usize>,
+    /// Optional `-ffile-format=<mf|gc>` CLI/config override.
+    pub file_format_override: HirFileFormatOverride,
     /// Source span.
     pub span: SourceSpan,
 }
@@ -793,6 +807,8 @@ impl ExceptionCheckMask {
     pub const SUBSCRIPT_MAX_STATIC: Self = Self(1 << 5);
     /// Permit zero-length reference modifications (`X(off:0)`) under `EC-BOUND-REF-MOD`.
     pub const REF_MOD_ZERO_OK: Self = Self(1 << 6);
+    /// Use static `PICTURE L` maximum byte length instead of dynamic `DEPENDING ON` (`LENGTH OF` / `MOVE CORRESPONDING`).
+    pub const STATIC_PIC_L_LEN: Self = Self(1 << 7);
 
     /// Creates a mask from raw bit flags.
     ///
@@ -938,6 +954,12 @@ pub enum HirBinOp {
     Pow,
     /// String concatenation (`&`).
     Concat,
+    /// Bitwise `B-AND`.
+    BitAnd,
+    /// Bitwise `B-OR`.
+    BitOr,
+    /// Bitwise `B-XOR`.
+    BitXor,
 }
 
 /// Resolved expression node in HIR.
@@ -2823,6 +2845,8 @@ pub struct HirProgram {
     pub data_items: Vec<HirDataItem>,
     /// Multi-occurrence table-format `VALUES` lists indexed by [`DataItemId`].
     pub table_init_values: std::collections::BTreeMap<DataItemId, Vec<HirConstValue>>,
+    /// ISO 2023 `PICTURE L` items mapping item [`DataItemId`] to `(depending_on_item_id, filler_ordinal_1based)`.
+    pub pic_l_depending: std::collections::BTreeMap<DataItemId, (DataItemId, u32)>,
     /// Resolved level-`88` condition definitions.
     pub conditions_88: Vec<HirCondition88>,
     /// Resolved `RD` report handles.
