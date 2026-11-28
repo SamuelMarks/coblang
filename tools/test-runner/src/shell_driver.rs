@@ -58,19 +58,21 @@ pub fn is_shell_driver_candidate(manifest: &TestManifest) -> bool {
         return true;
     }
     if manifest.provenance.source_file == "tests/testsuite.src/used_binaries.at" {
-        return !matches!(
-            manifest.id.as_str(),
-            "gnucobol/used_binaries/0002_compiler_warnings"
-                | "gnucobol/used_binaries/0033_signal_handling_sigpipe_in_cobol"
-        );
+        return manifest.id != "gnucobol/used_binaries/0002_compiler_warnings";
     }
     matches!(
         manifest.id.as_str(),
-        "gnucobol/run_misc/0032_dynamic_call_with_static_linking"
+        "gnucobol/syn_misc/0064_copy_replacing_with_nothing"
+            | "gnucobol/syn_misc/0146_error_handling_in_conditional_directives"
+            | "gnucobol/run_misc/0032_dynamic_call_with_static_linking"
             | "gnucobol/run_misc/0033_static_call_with_static_linking"
             | "gnucobol/run_misc/0035_static_call_with_on_exception"
             | "gnucobol/run_misc/0101_resolve_execution_in_parallel_threads"
             | "gnucobol/run_misc/0155_call_with_directory"
+            | "gnucobol/run_file/0021_assign_with_cob_file_path"
+            | "gnucobol/run_file/0046_system_routines_for_files_filename_mapping"
+            | "gnucobol/run_file/0097_extfh_auto_conversion_fcd2_fcd3_on_32bit"
+            | "gnucobol/run_file/0121_indexed_file_with_collation_on_group_key"
     )
 }
 

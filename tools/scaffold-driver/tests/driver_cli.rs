@@ -309,7 +309,7 @@ fn execute_compiler_driver_preprocess_and_listing_coverage() -> Result<()> {
     )?;
     std::fs::write(
         tmp.join("mlir_err.cob"),
-        "       IDENTIFICATION DIVISION.\u{000a}       PROGRAM-ID. B1.\u{000a}       PROCEDURE DIVISION.\u{000a}           IF \"A\" IS NUMERIC CONTINUE.\u{000a}           STOP RUN.\u{000a}",
+        "       IDENTIFICATION DIVISION.\u{000a}       PROGRAM-ID. B1.\u{000a}       PROCEDURE DIVISION.\u{000a}           MOVE UNDECLARED-SRC TO UNDECLARED-DST.\u{000a}           STOP RUN.\u{000a}",
     )?;
 
     assert_eq!(run_cdrv(&["--version"], &[], &tmp).0, 0);
@@ -524,7 +524,7 @@ fn execute_compiler_driver_mlir_and_native_codegen_modes() -> Result<()> {
     )?;
     std::fs::write(
         tmp.join("bad_cg.cob"),
-        "       IDENTIFICATION DIVISION.\u{000a}       PROGRAM-ID. BADCG.\u{000a}       PROCEDURE DIVISION.\u{000a}           BOGUS_STMT.\u{000a}",
+        "       IDENTIFICATION DIVISION.\u{000a}       PROGRAM-ID. BADCG.\u{000a}       PROCEDURE DIVISION.\u{000a}           MOVE UNDECLARED-SRC TO UNDECLARED-DST.\u{000a}",
     )?;
 
     // `--emit-mlir` & `--emit-mlir-llvm` to stdout and `-o` file.

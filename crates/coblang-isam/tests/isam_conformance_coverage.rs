@@ -474,3 +474,54 @@ fn leaf_underflow_borrow_and_oversized_sibling_boundaries() -> Result<()> {
     );
     Ok(())
 }
+
+/// Exercises `KeyNumericOrdering` variants in `encode_key_for_spec` and `FileHeaderState` page round-trips.
+#[test]
+fn numeric_key_orderings_and_header_extra_round_trip() -> Result<()> {
+    use coblang_isam::KeyNumericOrdering;
+
+    let bounds = RecordBounds::fixed(16)?;
+    let pk = KeySpec::single(0, 4, DuplicateKeyPolicy::Unique)?
+        .with_collation(false)
+        .with_numeric_ordering(KeyNumericOrdering::UnsignedLittleEndian);
+    let little_signed_key = KeySpec::single(4, 4, DuplicateKeyPolicy::AllowedFifo)?
+        .with_collation(false)
+        .with_numeric_ordering(KeyNumericOrdering::SignedLittleEndian);
+    let big_signed_key = KeySpec::single(8, 4, DuplicateKeyPolicy::AllowedFifo)?
+        .with_collation(false)
+        .with_numeric_ordering(KeyNumericOrdering::SignedBigEndian);
+    let schema = IsamSchema::try_new(
+        bounds,
+        pk.clone(),
+        vec![little_signed_key.clone(), big_signed_key.clone()],
+        CollatingSequence::native(),
+    )?;
+
+    assert_eq!(schema.encode_key_for_spec(&pk, b"\x01\x02"), vec![2, 1]);
+    assert_eq!(
+        schema.encode_key_for_spec(&little_signed_key, b""),
+        [] as [u8; 0]
+    );
+    assert_eq!(
+        schema.encode_key_for_spec(&little_signed_key, b"\x01\x80"),
+        vec![0x00, 0x01]
+    );
+    assert_eq!(
+        schema.encode_key_for_spec(&big_signed_key, b""),
+        [] as [u8; 0]
+    );
+    assert_eq!(
+        schema.encode_key_for_spec(&big_signed_key, b"\x80\x01"),
+        vec![0x00, 0x01]
+    );
+
+    let hdr = FileHeaderState::new_empty(schema);
+    let raw = hdr.encode_page();
+    let decoded = FileHeaderState::decode_page(&raw, "num_ord.idx")?;
+    assert_eq!(
+        decoded.schema.primary_key().numeric_ordering(),
+        KeyNumericOrdering::UnsignedLittleEndian
+    );
+    assert_eq!(decoded.schema.alternate_keys().len(), 2);
+    Ok(())
+}

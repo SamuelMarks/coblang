@@ -101,6 +101,7 @@ pub fn tokenize_normalized_lines(
     for line in lines {
         if line.indicator == crate::format::LineIndicator::VendorDirectiveDollar
             || line.code.trim().is_empty()
+            || line.code.trim_start().starts_with(">>")
         {
             continue;
         }
@@ -214,15 +215,22 @@ fn update_id_comment_mode(
     {
         *mode = QuoteDiagMode::ReportUnclosed;
     }
-    if *mode == QuoteDiagMode::ReportUnclosed
-        && latest.kind == PpTokenKind::Period
-        && let Some(prev) = prev_len.checked_sub(1).and_then(|p| out.get(p))
-        && prev.kind == PpTokenKind::Word
-        && (prev.zone == MarginZone::AreaA
-            || (prev.zone == MarginZone::FreeFlow && prev.spacing == SpacingHint::Newline))
-        && is_id_comment_paragraph_name(&prev.text)
-    {
-        *mode = QuoteDiagMode::IdCommentEntry;
+    if *mode == QuoteDiagMode::ReportUnclosed && latest.kind == PpTokenKind::Period {
+        let mut back = prev_len;
+        while let Some(idx) = back.checked_sub(1)
+            && out
+                .get(idx)
+                .is_some_and(|t| t.kind == PpTokenKind::SeparatorPunct)
+        {
+            back = idx;
+        }
+        if let Some(prev) = back.checked_sub(1).and_then(|p| out.get(p))
+            && prev.kind == PpTokenKind::Word
+            && (prev.zone == MarginZone::AreaA || prev.spacing == SpacingHint::Newline)
+            && is_id_comment_paragraph_name(&prev.text)
+        {
+            *mode = QuoteDiagMode::IdCommentEntry;
+        }
     }
 }
 
@@ -376,10 +384,14 @@ fn lex_one_pp_token(
 /// * `next_idx` - Index immediately following `.`.
 #[must_use]
 fn is_period_boundary(chars: &[(usize, char)], next_idx: usize) -> bool {
-    match chars.get(next_idx).map(|p| p.1) {
+    let mut k = next_idx;
+    while chars.get(k).map(|p| p.1) == Some('.') {
+        k += 1;
+    }
+    match chars.get(k).map(|p| p.1) {
         None | Some(',' | ';') => true,
         Some(c) if c.is_ascii_whitespace() => true,
-        Some('=') => chars.get(next_idx + 1).map(|p| p.1) == Some('='),
+        Some('=') => chars.get(k + 1).map(|p| p.1) == Some('='),
         Some(_) => false,
     }
 }

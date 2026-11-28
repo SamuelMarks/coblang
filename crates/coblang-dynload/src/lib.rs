@@ -805,7 +805,7 @@ pub fn resolve_and_load_module(
     module_name: &str,
     search_dirs: &[PathBuf],
 ) -> Result<(LoadedModuleHandle, ResolvedEntrySymbol)> {
-    resolve_and_load_module_impl(module_name, search_dirs, true)
+    resolve_and_load_module_impl(module_name, search_dirs, true, SiblingScanPolicy::Enabled)
 }
 
 /// Resolves and loads `module_name` solely from external shared objects in `search_dirs`, skipping
@@ -824,7 +824,44 @@ pub fn resolve_and_load_module_external_only(
     module_name: &str,
     search_dirs: &[PathBuf],
 ) -> Result<(LoadedModuleHandle, ResolvedEntrySymbol)> {
-    resolve_and_load_module_impl(module_name, search_dirs, false)
+    resolve_and_load_module_impl(module_name, search_dirs, false, SiblingScanPolicy::Enabled)
+}
+
+/// Policy controlling whether module resolution falls back to scanning sibling `.so`/`.dylib`
+/// files in `search_dirs` for primary COBOL programs or C companion routines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SiblingScanPolicy {
+    /// Scan sibling shared objects when no filename match exists (`CALL` resolution).
+    Enabled,
+    /// Match only explicit paths or DSO filenames matching the requested stem (`cobcrun`).
+    Disabled,
+}
+
+/// Checks whether `path` is a regular file beginning with a 4-byte ELF or Mach-O binary magic header.
+///
+/// Used as a fallback when a COBOL module was compiled without a `.so`/`.dylib` extension (`0148`).
+///
+/// # Arguments
+///
+/// * `path` - Candidate filesystem path.
+#[must_use]
+fn is_macho_or_elf_file(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0_u8; 4];
+    if f.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    matches!(
+        magic,
+        [0x7F, b'E', b'L', b'F']
+            | [0xCF | 0xCE, 0xFA, 0xED, 0xFE]
+            | [0xFE, 0xED, 0xFA, 0xCF | 0xCE]
+            | [0xCA, 0xFE, 0xBA, 0xBE]
+            | [0xBE, 0xBA, 0xFE, 0xCA]
+    )
 }
 
 /// Shared implementation of [`resolve_and_load_module`] and [`resolve_and_load_module_external_only`].
@@ -834,10 +871,12 @@ pub fn resolve_and_load_module_external_only(
 /// * `module_name` - Target COBOL module identifier.
 /// * `search_dirs` - Ordered directory list.
 /// * `allow_in_process` - Whether to query `resolve_in_current_process` before filesystem DSOs.
+/// * `sibling_scan` - Whether to scan sibling DSOs when no matching library filename exists.
 fn resolve_and_load_module_impl(
     module_name: &str,
     search_dirs: &[PathBuf],
     allow_in_process: bool,
+    sibling_scan: SiblingScanPolicy,
 ) -> Result<(LoadedModuleHandle, ResolvedEntrySymbol)> {
     let trimmed = module_name.trim();
     if trimmed.is_empty() {
@@ -909,11 +948,33 @@ fn resolve_and_load_module_impl(
         }
     }
 
+    if last_err.is_none() {
+        let lower_stem = symbol_stem.to_ascii_lowercase();
+        let mut bare_stems = vec![symbol_stem];
+        if lower_stem != symbol_stem {
+            bare_stems.push(lower_stem.as_str());
+        }
+        for dir in dirs_to_scan {
+            for bstem in &bare_stems {
+                let cand = dir.join(bstem);
+                if is_macho_or_elf_file(&cand) {
+                    searched.push(cand.display().to_string());
+                    match load_module_from_file(&cand, symbol_stem) {
+                        Ok(pair) => return Ok(pair),
+                        Err(err) => last_err = Some(err),
+                    }
+                }
+            }
+        }
+    }
+
     if let Some(err) = last_err {
         return Err(err);
     }
 
-    if let Some(pair) = scan_sibling_dsos_for_primary_program(dirs_to_scan, symbol_stem) {
+    if sibling_scan == SiblingScanPolicy::Enabled
+        && let Some(pair) = scan_sibling_dsos_for_primary_program(dirs_to_scan, symbol_stem)
+    {
         return Ok(pair);
     }
 
@@ -1290,7 +1351,12 @@ fn resolve_cobcrun_target<'a>(
         }
     }
 
-    let (mod_handle, entry) = resolve_and_load_module(spec.target, spec.search_dirs)?;
+    let (mod_handle, entry) = resolve_and_load_module_impl(
+        spec.target,
+        spec.search_dirs,
+        true,
+        SiblingScanPolicy::Disabled,
+    )?;
     kept_handles.push(mod_handle);
     Ok((entry, String::from(spec.target), spec.args))
 }
@@ -1850,5 +1916,28 @@ mod pty_tests {
         ] {
             assert!(open_raw_pty_pair_with_backend(25, 80, "t_err", &failing).is_err());
         }
+    }
+
+    /// Verifies `is_macho_or_elf_file` across missing, short, text, ELF, and Mach-O headers (`0148`).
+    #[test]
+    fn macho_or_elf_extensionless_binary_probe() {
+        let dir = std::env::temp_dir().join(format!("coblang-binprobe-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        assert!(!is_macho_or_elf_file(&dir.join("missing")));
+        let short_p = dir.join("short");
+        let _ = std::fs::write(&short_p, b"xy");
+        assert!(!is_macho_or_elf_file(&short_p));
+        let txt_p = dir.join("text");
+        let _ = std::fs::write(&txt_p, b"IDENTIFICATION");
+        assert!(!is_macho_or_elf_file(&txt_p));
+        let elf_p = dir.join("ELFBIN");
+        let _ = std::fs::write(&elf_p, [0x7F, b'E', b'L', b'F', 0, 0]);
+        assert!(is_macho_or_elf_file(&elf_p));
+        let macho_p = dir.join("machobin");
+        let _ = std::fs::write(&macho_p, [0xCF, 0xFA, 0xED, 0xFE, 0, 0]);
+        assert!(is_macho_or_elf_file(&macho_p));
+        assert!(resolve_and_load_module("ELFBIN", std::slice::from_ref(&dir)).is_err());
+        assert!(resolve_and_load_module("MACHObin", std::slice::from_ref(&dir)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

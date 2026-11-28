@@ -27,10 +27,22 @@ if [[ -d "/opt/homebrew/lib" ]]; then
 fi
 if [[ -z "${CARGO_TARGET_DIR:-}" ]]; then
     DEFAULT_TGT="$(cargo metadata --no-deps --format-version 1 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("target_directory",""))' || true)"
-    if [[ -n "$DEFAULT_TGT" && -d "$(dirname "$DEFAULT_TGT")" ]]; then
-        AVAIL_KB="$(df -Pk "$(dirname "$DEFAULT_TGT")" 2>/dev/null | awk 'NR==2 {print $4}')"
-        if [[ -n "$AVAIL_KB" && "$AVAIL_KB" -lt 1048576 ]]; then
-            export CARGO_TARGET_DIR="$ROOT_DIR/target"
+    if [[ -n "$DEFAULT_TGT" ]]; then
+        PROBE_DIR="$DEFAULT_TGT"
+        if [[ ! -d "$PROBE_DIR" ]]; then
+            PROBE_DIR="$(dirname "$DEFAULT_TGT")/"
+        fi
+        if [[ -d "$PROBE_DIR" ]]; then
+            AVAIL_KB="$(df -Pk "$PROBE_DIR" 2>/dev/null | awk 'NR==2 {print $4}')"
+            if [[ -n "$AVAIL_KB" && "$AVAIL_KB" -lt 1048576 ]]; then
+                export CARGO_TARGET_DIR="$ROOT_DIR/target"
+            elif [[ -n "$AVAIL_KB" && "$AVAIL_KB" -gt 10485760 && -d "$DEFAULT_TGT" ]]; then
+                TMP_AVAIL_KB="$(df -Pk "${TMPDIR:-/tmp}" 2>/dev/null | awk 'NR==2 {print $4}')"
+                if [[ -n "$TMP_AVAIL_KB" && "$TMP_AVAIL_KB" -lt 4194304 ]]; then
+                    export TMPDIR="$DEFAULT_TGT/tmp"
+                    mkdir -p "$TMPDIR"
+                fi
+            fi
         fi
     fi
 fi

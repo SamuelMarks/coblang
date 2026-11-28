@@ -211,6 +211,7 @@ fn compiler_domain_enum_roundtrips() -> Result<()> {
         Dialect::XOpen,
     ] {
         assert_eq!(Dialect::from_cli_name(d.as_str())?, d);
+        assert_ne!(d.display_label(), "");
     }
     for alias in [
         "cobol-85",

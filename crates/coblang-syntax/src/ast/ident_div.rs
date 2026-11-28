@@ -68,6 +68,8 @@ impl Default for ProgramAttributes {
 pub struct ProgramIdClause {
     /// Internal COBOL program identifier.
     pub name: SymbolId,
+    /// Optional exact case-preserved `PROGRAM-ID` spelling from preprocessed source tokens.
+    pub raw_name: Option<String>,
     /// Optional `AS "external-name"` literal alias.
     pub external_alias: Option<SymbolId>,
     /// Program visibility/lifecycle attributes.

@@ -655,6 +655,7 @@ fn synthetic_ast_edge_cases_duplicates_and_linkage() -> Result<()> {
         record_clause_span: None,
         after_fd_span: span(),
         code_set: None,
+        syntax_meta: coblang_syntax::ast::FdSyntaxMeta::default(),
         records: vec![
             blank_entry(LevelNumber::Hierarchy(1), DataEntryName::Named(sym_record)),
             dup_entry,

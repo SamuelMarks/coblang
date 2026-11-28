@@ -847,22 +847,14 @@ fn cobol85_unnamed_sections_and_context_aliases() -> Result<()> {
         &cob85,
         WarningPolicy::new(),
     )?;
-    assert!(has_diag(
-        &s_u1,
-        DiagnosticSeverity::Error,
-        "unnamed sections do not conform to COBOL 85"
-    ));
+    assert!(!s_u1.has_errors());
     let (_, s_u2) = run_parse_with(
         "IDENTIFICATION DIVISION.\nPROGRAM-ID. U2.\nPROCEDURE DIVISION.\nP1.\nDISPLAY 'A'.\nS1 SECTION.\nDISPLAY 'B'.\n",
         SourceFormat::Free,
         &cob85,
         WarningPolicy::new(),
     )?;
-    assert!(has_diag(
-        &s_u2,
-        DiagnosticSeverity::Error,
-        "unnamed sections do not conform to COBOL 85"
-    ));
+    assert!(!s_u2.has_errors());
 
     // 0132: invalid parenthesized operator after NOT / IS with condition terminators, verbs, period, and EOF.
     for cond_src in [
@@ -1012,12 +1004,16 @@ fn free_directives_and_missing_stmt_dispositions() -> Result<()> {
     let mut rel_gnu = gnu.clone();
     rel_gnu.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
     let (_, s_qfmt_rel) = run_parse_with(
-        ">>SOURCE FORMAT \"FREE\"\n",
+        ">>SOURCE FORMAT \"FREE\"\nPROGRAM-ID. D7.\n",
         SourceFormat::Free,
         &rel_gnu,
         WarningPolicy::new(),
     )?;
-    assert!(!s_qfmt_rel.has_errors());
+    assert!(has_diag(
+        &s_qfmt_rel,
+        DiagnosticSeverity::Error,
+        "invalid SOURCE directive option"
+    ));
 
     for disp in [
         Some(FeatureDisposition::Warning),

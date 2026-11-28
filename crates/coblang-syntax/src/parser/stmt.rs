@@ -53,17 +53,6 @@ impl Parser<'_> {
 
         while !self.at_eof() && !self.starts_after_proc_division() {
             if self.at_section_header() {
-                if sections.is_empty()
-                    && (!initial_sentences.is_empty() || !paragraphs.is_empty())
-                    && self.dialect.base_dialect == coblang_common::Dialect::Cobol85
-                    && !self.is_explicitly_relaxed()
-                {
-                    self.sink.emit(coblang_diag::Diagnostic::error(
-                        coblang_diag::DiagnosticCode::E0009DialectUnconformable,
-                        Some(self.current_span()),
-                        String::from("unnamed sections do not conform to COBOL 85"),
-                    ));
-                }
                 sections.push(self.parse_procedure_section()?);
             } else if self.at_paragraph_header() {
                 paragraphs.push(self.parse_paragraph()?);
@@ -84,15 +73,28 @@ impl Parser<'_> {
         })
     }
 
-    /// Returns `true` when positioned at a `PROCEDURE DIVISION` statement, paragraph, or section without its division header.
+    /// Returns `true` when positioned at a `PROCEDURE DIVISION` statement, paragraph, section, or residual body token without its division header.
     #[must_use]
     fn starts_proc_division_body_without_header(&self) -> bool {
         !self.at_eof()
             && !self.starts_after_proc_division()
-            && (self.at_word("DECLARATIVES")
-                || self.at_section_header()
-                || self.at_paragraph_header()
-                || is_verb_starter(self.current_word()))
+            && !matches!(
+                self.current_word(),
+                Some(
+                    "IDENTIFICATION"
+                        | "ID"
+                        | "PROGRAM-ID"
+                        | "FUNCTION-ID"
+                        | "CLASS-ID"
+                        | "INTERFACE-ID"
+                        | "FACTORY"
+                        | "OBJECT"
+                        | "METHOD-ID"
+                        | "ENVIRONMENT"
+                        | "DATA"
+                        | "END"
+                )
+            )
     }
 
     /// Parses `[conv] [USING ...] [CHAINING ...] [RETURNING/GIVING ...] [WITH ... LINKAGE]` on `PROCEDURE DIVISION`.
@@ -116,7 +118,10 @@ impl Parser<'_> {
                     header.chaining_params.push(sym);
                 }
             } else if self.consume_any_word(&["RETURNING", "GIVING"]) {
-                if !self.consume_any_word(&["OMITTED", "NOTHING"]) {
+                let kw_sp = self.current_span();
+                if self.consume_any_word(&["OMITTED", "NOTHING"]) {
+                    header.returning_omitted = Some(kw_sp);
+                } else {
                     header.returning = self.eat_word().map(|t| t.0);
                 }
             } else {
@@ -278,7 +283,14 @@ impl Parser<'_> {
                     self.advance();
                     targets.push(crate::ast::DebugUseTarget::AllProcedures(sp.merge(end_sp)));
                 } else if self.consume_word("ALL") {
-                    if self.dialect.base_dialect != coblang_common::Dialect::Acu {
+                    if (self.dialect.base_dialect != coblang_common::Dialect::Acu
+                        && !self
+                            .dialect
+                            .explicit_not_reserved_words
+                            .contains("REFERENCES"))
+                        || self.dialect.explicit_reserved_words.contains("REFERENCES")
+                        || self.dialect.reserved_words.contains("REFERENCES")
+                    {
                         let _ = self.consume_word("REFERENCES");
                     }
                     let _ = self.consume_word("OF");
@@ -316,6 +328,23 @@ impl Parser<'_> {
     /// Parses a named `ProcedureSection` (`name SECTION [priority]. ...`).
     fn parse_procedure_section(&mut self) -> Result<ProcedureSection> {
         let start = self.current_span();
+        if let Some(sec_kw) = self.current_word().filter(|w| {
+            matches!(
+                *w,
+                "WORKING-STORAGE"
+                    | "LOCAL-STORAGE"
+                    | "LINKAGE"
+                    | "FILE"
+                    | "REPORT"
+                    | "SCREEN"
+                    | "COMMUNICATION"
+                    | "CONFIGURATION"
+                    | "INPUT-OUTPUT"
+            )
+        }) {
+            let kw_owned = sec_kw.to_owned();
+            self.emit_syntax_error(start, &format!("syntax error, unexpected {kw_owned}"));
+        }
         let (name, _) = self
             .eat_any_word_or_string_sym()
             .unwrap_or((coblang_common::SymbolId::new(0), start));
@@ -443,8 +472,25 @@ impl Parser<'_> {
         while !self.at_sentence_boundary() {
             let sent_start = self.current_span();
             let mut statements = Vec::new();
+            let mut suppress_missing_period = false;
             while !self.at_period() && !self.at_sentence_boundary() {
+                if self.at_word_pair("PROCEDURE", "DIVISION") {
+                    self.emit_syntax_error(
+                        self.current_span(),
+                        "syntax error, unexpected PROCEDURE",
+                    );
+                    self.advance();
+                    self.advance();
+                    let _ = self.parse_procedure_header();
+                    let _ = self.consume_period();
+                    suppress_missing_period = true;
+                    break;
+                }
+                let errs_before = self.sink.error_count();
                 if let Some(stmt) = self.parse_one_stmt()? {
+                    if self.sink.error_count() > errs_before && self.at_section_header() {
+                        suppress_missing_period = true;
+                    }
                     statements.push(stmt);
                 } else if let Some(cw) = self.current_word() {
                     let bad_kw = cw.to_owned();
@@ -453,19 +499,56 @@ impl Parser<'_> {
                         &format!("syntax error, unexpected {bad_kw}"),
                     );
                     self.advance();
-                } else {
+                } else if matches!(self.peek().kind, TokenKind::IntegerLit(_)) {
+                    let err_sp = self
+                        .peek_non_sep_at(1)
+                        .map_or_else(|| self.current_span(), |t| t.span);
                     self.emit_syntax_error(
-                        self.current_span(),
-                        "unexpected token in PROCEDURE DIVISION sentence",
+                        err_sp,
+                        "syntax error, unexpected Identifier, expecting SECTION or .",
                     );
                     self.consume_to_period();
+                    suppress_missing_period = true;
                     break;
+                } else {
+                    let tok_lbl = match &self.peek().kind {
+                        TokenKind::Star => "*",
+                        TokenKind::Slash => "/",
+                        TokenKind::Lt => "<",
+                        TokenKind::Eq => "=",
+                        TokenKind::Gt => ">",
+                        TokenKind::Plus => "+",
+                        TokenKind::Minus => "-",
+                        TokenKind::StringLit { .. }
+                        | TokenKind::DecimalLit { .. }
+                        | TokenKind::FloatLit(_) => "Literal",
+                        _ => "token",
+                    };
+                    self.emit_syntax_error(
+                        self.current_span(),
+                        &format!("syntax error, unexpected {tok_lbl}"),
+                    );
+                    self.advance();
+                    while !self.at_end_or_period()
+                        && !self.at_sentence_boundary()
+                        && !self.current_word_and_sym().is_some_and(|(w, sym)| {
+                            !matches!(w, "PIC" | "PICTURE")
+                                && (self.is_active_verb_starter(w, sym)
+                                    || is_block_terminator_word(w))
+                        })
+                    {
+                        self.advance();
+                    }
+                    suppress_missing_period = true;
+                    if self.at_period() {
+                        break;
+                    }
                 }
             }
             let sent_end = self.current_span();
             let had_period = self.consume_period();
             if !statements.is_empty() {
-                if !had_period {
+                if !had_period && !suppress_missing_period {
                     self.emit_optional_period_warning(sent_end);
                 }
                 out.push(Sentence {
@@ -514,7 +597,7 @@ impl Parser<'_> {
             "COMPUTE" => self.parse_compute_stmt(start)?,
             "CONTINUE" => self.parse_continue_stmt(start)?,
             "DELETE" => self.parse_delete_stmt(start)?,
-            "DESTROY" => self.parse_destroy_stmt(start),
+            "DESTROY" if self.is_acu_handle_word_enabled() => self.parse_destroy_stmt(start),
             "DISABLE" | "ENABLE" => self.parse_comm_enable_disable_stmt(start)?,
             "DISPLAY" => self.parse_display_stmt(start)?,
             "DIVIDE" => self.parse_divide_stmt(start)?,
@@ -556,28 +639,104 @@ impl Parser<'_> {
             "STRING" => self.parse_string_stmt(start)?,
             "SUBTRACT" => self.parse_subtract_stmt(start)?,
             "TERMINATE" => self.parse_terminate_stmt(start),
-            "TRANSFORM" => self.parse_transform_stmt(start)?,
+            "TRANSFORM"
+                if !matches!(
+                    self.dialect.base_dialect,
+                    coblang_common::Dialect::Cobol85
+                        | coblang_common::Dialect::Cobol2002
+                        | coblang_common::Dialect::Cobol2014
+                        | coblang_common::Dialect::Cobol2023
+                        | coblang_common::Dialect::Ibm
+                ) || self.dialect.explicit_reserved_words.contains("TRANSFORM") =>
+            {
+                self.parse_transform_stmt(start)?
+            }
             "UNLOCK" => self.parse_unlock_stmt(start)?,
             "UNSTRING" => self.parse_unstring_stmt(start)?,
             "VALIDATE" => self.parse_validate_stmt(start)?,
             "WRITE" => self.parse_write_stmt(start)?,
             "XML" => self.parse_xml_stmt(start)?,
-            _ => {
-                let bad = self.sym_str(verb_sym).to_owned();
-                self.emit_syntax_error(start, &format!("unknown or invalid COBOL verb `{bad}`"));
-                self.advance();
+            _ => self.recover_invalid_stmt_verb(verb_sym, start),
+        };
+        Ok(stmt)
+    }
+
+    /// Emits syntax diagnostics and synchronizes to the end of the current statement when
+    /// `verb_sym` is not a valid statement verb in the active dialect.
+    ///
+    /// # Arguments
+    ///
+    /// * `verb_sym` - Unrecognized or disabled verb symbol at cursor.
+    /// * `start` - Opening span of the statement.
+    fn recover_invalid_stmt_verb(
+        &mut self,
+        verb_sym: coblang_common::SymbolId,
+        start: SourceSpan,
+    ) -> Stmt {
+        let bad_canon = self.sym_str(verb_sym).to_owned();
+        if (self.word_directives.unreserved_syms.contains(&verb_sym) || bad_canon == "TRANSFORM")
+            && let Some(next_tok) = self.peek_non_sep_at(1).cloned()
+        {
+            let unexpected_lbl = match next_tok.kind {
+                TokenKind::StringLit { .. }
+                | TokenKind::IntegerLit(_)
+                | TokenKind::DecimalLit { .. } => Some("Literal"),
+                TokenKind::Word { sym: nsym, .. } if self.kw_str(nsym) != "SECTION" => {
+                    Some("Identifier")
+                }
+                _ => None,
+            };
+            if let Some(kind_lbl) = unexpected_lbl {
+                self.emit_syntax_error(
+                    next_tok.span,
+                    &format!("syntax error, unexpected {kind_lbl}, expecting SECTION or ."),
+                );
                 while !self.at_end_or_period()
                     && !self.current_word().is_some_and(is_block_terminator_word)
                 {
                     self.advance();
                 }
-                Stmt::Continue {
+                return Stmt::Continue {
                     after_seconds: None,
                     span: start,
-                }
+                };
             }
-        };
-        Ok(stmt)
+        }
+        let bad = bad_canon;
+        if matches!(bad.as_str(), "SECTION" | "PROCEDURE") {
+            self.emit_syntax_error(start, &format!("syntax error, unexpected {bad}"));
+        } else {
+            self.emit_syntax_error(start, &format!("unknown or invalid COBOL verb `{bad}`"));
+        }
+        self.advance();
+        if matches!(bad.as_str(), "PIC" | "PICTURE")
+            && let TokenKind::PictureString(psym) = self.peek().kind
+            && self.interner.resolve_original(psym).is_ok_and(|s| {
+                s.starts_with('(') || s.as_bytes().first().is_some_and(u8::is_ascii_control)
+            })
+        {
+            let p_sp = self.current_span();
+            if self
+                .interner
+                .resolve_original(psym)
+                .is_ok_and(|s| s.as_bytes().first().is_some_and(u8::is_ascii_control))
+            {
+                self.emit_syntax_error(p_sp, "'P' is not defined");
+            }
+            self.emit_syntax_error(
+                p_sp,
+                "PICTURE string must contain at least one valid symbol",
+            );
+            self.emit_syntax_error(p_sp, "invalid repetition count in PICTURE string");
+        }
+        while !self.at_end_or_period() && !self.current_word().is_some_and(is_block_terminator_word)
+        {
+            self.advance();
+        }
+        Stmt::Continue {
+            after_seconds: None,
+            span: start,
+        }
     }
 
     /// Parses one-keyword / directive statements (`COMMIT`, `ROLLBACK`, `NEXT SENTENCE`, `READY/RESET TRACE`, `SUPPRESS`, `EJECT`/`SKIP*`/`TITLE`).
@@ -691,11 +850,18 @@ impl Parser<'_> {
                 ) | (Some("ON"), Some("SIZE" | "EXCEPTION" | "OVERFLOW"))
             );
         }
-        self.at_word("ON")
+        (self.at_word("ON")
             && matches!(
                 self.peek_word_str_at(1),
                 Some("SIZE" | "EXCEPTION" | "OVERFLOW")
-            )
+            ))
+            || self.at_word_pair("INVALID", "KEY")
+            || self.at_word_pair("SIZE", "ERROR")
+            || (self.at_word("AT")
+                && matches!(
+                    self.peek_word_str_at(1),
+                    Some("END" | "END-OF-PAGE" | "EOP")
+                ))
     }
 
     /// Parses `ACCEPT target [FROM ...] [ON EXCEPTION ...] [END-ACCEPT]`.
@@ -717,6 +883,14 @@ impl Parser<'_> {
         self.advance();
         let mode = if self.consume_any_word(&["CORRESPONDING", "CORR"]) {
             CorrespondingMode::Corresponding
+        } else if self.consume_word("TABLE") {
+            self.sink.emit(coblang_diag::Diagnostic::warning(
+                coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                coblang_diag::WarningGroup::Unfinished,
+                Some(start),
+                String::from("ADD TABLE is not implemented"),
+            ));
+            CorrespondingMode::Table
         } else {
             CorrespondingMode::Standard
         };
@@ -740,6 +914,22 @@ impl Parser<'_> {
         };
         let size_error = self.parse_size_error_handlers("END-ADD")?;
         let _ = self.consume_word("END-ADD");
+        if let Some((h_sym, h_sp)) = self
+            .first_handle_in_exprs(&operands)
+            .or_else(|| self.first_handle_in_rounded_targets(&to_targets))
+            .or_else(|| {
+                to_giving_mid
+                    .as_ref()
+                    .and_then(|e| self.first_handle_in_expr(e))
+            })
+            .or_else(|| self.first_handle_in_rounded_targets(&giving_targets))
+        {
+            self.emit_handle_not_allowed(h_sym, h_sp);
+            return Ok(Stmt::Continue {
+                after_seconds: None,
+                span: start.merge(self.current_span()),
+            });
+        }
         Ok(Stmt::Add {
             mode,
             operands,
@@ -823,6 +1013,11 @@ impl Parser<'_> {
         use crate::parser::stmt_diag::ConvSite;
 
         self.advance();
+        if self.at_word_pair("IN", "THREAD")
+            || (self.is_acu_thread_enabled() && self.at_word("THREAD"))
+        {
+            return self.parse_call_thread_stmt(start);
+        }
         let _ = self.consume_word("PROTOTYPE");
         let leading = self.try_eat_leading_call_convention(ConvSite::CallStmt);
         let callee = self.parse_expr()?;
@@ -879,7 +1074,35 @@ impl Parser<'_> {
             crate::ast::proc_div::CallReturning::Implicit
         };
         let _ = self.try_eat_with_linkage_clause(ConvSite::CallStmt, leading);
+        self.skip_separators();
         let handlers = self.parse_call_handlers()?;
+        if !handlers.on_event.is_empty() {
+            if leading == crate::parser::stmt_diag::LeadingConvPresence::Static {
+                self.sink.emit(coblang_diag::Diagnostic::warning(
+                    coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                    coblang_diag::WarningGroup::Others,
+                    Some(start),
+                    String::from("ON EXCEPTION ignored because of STATIC CALL"),
+                ));
+            } else if leading == crate::parser::stmt_diag::LeadingConvPresence::Absent
+                && self
+                    .word_directives
+                    .call_conv_directives
+                    .iter()
+                    .rev()
+                    .find(|(off, _)| *off <= start.start.as_u32())
+                    .is_some_and(|(_, k)| {
+                        *k == crate::parser::word_directives::CallConvDirectiveKind::Static
+                    })
+            {
+                self.sink.emit(coblang_diag::Diagnostic::warning(
+                    coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                    coblang_diag::WarningGroup::Others,
+                    Some(start),
+                    String::from("STATIC CALL convention ignored because of ON EXCEPTION"),
+                ));
+            }
+        }
         let _ = self.consume_word("END-CALL");
         Ok(Stmt::Call {
             callee,
@@ -997,6 +1220,16 @@ impl Parser<'_> {
         let expr = self.parse_expr()?;
         let size_error = self.parse_size_error_handlers("END-COMPUTE")?;
         let _ = self.consume_word("END-COMPUTE");
+        if let Some((h_sym, h_sp)) = self
+            .first_handle_in_rounded_targets(&targets)
+            .or_else(|| self.first_handle_in_expr(&expr))
+        {
+            self.emit_handle_not_allowed(h_sym, h_sp);
+            return Ok(Stmt::Continue {
+                after_seconds: None,
+                span: start.merge(self.current_span()),
+            });
+        }
         Ok(Stmt::Compute {
             targets,
             expr,
@@ -1167,7 +1400,54 @@ impl Parser<'_> {
         })
     }
 
-    /// Parses `ENTRY [conv] "name" [USING ...] [WITH ... LINKAGE]`.
+    /// Emits the dialect diagnostic for `ENTRY FOR GO TO` and `GO TO ENTRY` (`goto-entry`).
+    ///
+    /// # Arguments
+    ///
+    /// * `span` - Diagnostic anchor [`SourceSpan`].
+    fn emit_goto_entry_dialect_diag(&mut self, span: SourceSpan) {
+        let disp = self
+            .dialect
+            .feature_rules
+            .get("goto-entry")
+            .or_else(|| self.dialect.feature_rules.get("entry-for-goto"))
+            .copied()
+            .unwrap_or(match self.dialect.base_dialect {
+                coblang_common::Dialect::Gnu | coblang_common::Dialect::Default => {
+                    coblang_diag::FeatureDisposition::Warning
+                }
+                _ if !self.is_explicitly_relaxed() => {
+                    coblang_diag::FeatureDisposition::Unconformable
+                }
+                _ => coblang_diag::FeatureDisposition::Warning,
+            });
+        match disp {
+            coblang_diag::FeatureDisposition::Ok | coblang_diag::FeatureDisposition::Ignore => {}
+            coblang_diag::FeatureDisposition::Warning
+            | coblang_diag::FeatureDisposition::Archaic
+            | coblang_diag::FeatureDisposition::Obsolete => {
+                if !self.dialect.feature_rules.contains_key("__wno_dialect") {
+                    self.sink.emit(coblang_diag::Diagnostic::warning(
+                        coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                        coblang_diag::WarningGroup::Others,
+                        Some(span),
+                        String::from("ENTRY FOR GO TO used"),
+                    ));
+                }
+            }
+            coblang_diag::FeatureDisposition::Error
+            | coblang_diag::FeatureDisposition::Unconformable => {
+                let lbl = self.dialect.base_dialect.display_label();
+                self.sink.emit(coblang_diag::Diagnostic::error(
+                    coblang_diag::DiagnosticCode::E0009DialectUnconformable,
+                    Some(span),
+                    format!("ENTRY FOR GO TO does not conform to {lbl}"),
+                ));
+            }
+        }
+    }
+
+    /// Parses `ENTRY [conv] "name" [USING ...] [WITH ... LINKAGE]` or `ENTRY FOR GO [TO] name`.
     ///
     /// # Arguments
     ///
@@ -1176,6 +1456,21 @@ impl Parser<'_> {
         use crate::parser::stmt_diag::ConvSite;
 
         self.advance();
+        if self.at_word("FOR") && self.peek_word_at(1, "GO") {
+            self.advance();
+            self.advance();
+            let _ = self.consume_word("TO");
+            let (entry_name, _) = if let Some(p) = self.eat_any_word_or_string_sym() {
+                p
+            } else {
+                (self.interner.intern("__MISSING_ENTRY")?, start)
+            };
+            self.emit_goto_entry_dialect_diag(start);
+            return Ok(Stmt::EntryForGoTo {
+                entry_name,
+                span: start.merge(self.current_span()),
+            });
+        }
         let leading = self.try_eat_leading_call_convention(ConvSite::EntryStmt);
         let (entry_name, _) = if let Some(p) = self.eat_any_word_or_string_sym() {
             p
@@ -1641,7 +1936,7 @@ impl Parser<'_> {
         })
     }
 
-    /// Parses `GO [TO] [proc ...] [DEPENDING [ON] expr]`.
+    /// Parses `GO [TO] [proc ...] [DEPENDING [ON] expr]` or `GO [TO] ENTRY name ... [DEPENDING [ON] expr]`.
     ///
     /// # Arguments
     ///
@@ -1649,6 +1944,31 @@ impl Parser<'_> {
     fn parse_goto_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let _ = self.consume_word("TO");
+        if self.consume_word("ENTRY") {
+            let mut targets = Vec::new();
+            while !self.at_eof()
+                && (matches!(self.peek().kind, TokenKind::StringLit { .. })
+                    || !self.at_clause_boundary(&["DEPENDING"]))
+            {
+                let Some(pair) = self.eat_any_word_or_string_sym() else {
+                    break;
+                };
+                targets.push(pair);
+            }
+            let depending_on = if self.consume_word("DEPENDING") {
+                let _ = self.consume_word("ON");
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            let diag_sp = self.current_span();
+            self.emit_goto_entry_dialect_diag(diag_sp);
+            return Ok(Stmt::GoToEntry {
+                targets,
+                depending_on,
+                span: start.merge(diag_sp),
+            });
+        }
         let mut targets = Vec::new();
         while !self.at_clause_boundary(&["DEPENDING"]) {
             targets.push(self.parse_qualified_name()?);
@@ -1700,11 +2020,17 @@ impl Parser<'_> {
     /// * `start` - Opening span of the `IF` verb.
     fn parse_if_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
+        let errs_before = self.sink.error_count();
         let condition = self.parse_condition()?;
+        let had_cond_err = self.sink.error_count() > errs_before;
         let _ = self.consume_word("THEN");
         let then_body = self.parse_stmt_block(&["ELSE", "END-IF"])?;
         if then_body.is_empty() {
-            self.emit_configured_missing_statement(start, "IF");
+            if had_cond_err {
+                self.emit_syntax_error(start, "IF without imperative statement");
+            } else {
+                self.emit_configured_missing_statement(start, "IF");
+            }
         }
         let else_body = if self.consume_word("ELSE") {
             self.parse_stmt_block(&["ELSE", "END-IF"])?
@@ -1751,7 +2077,13 @@ impl Parser<'_> {
             if self.consume_word("FILLER") {
                 filler = InitializeFillerMode::IncludeFiller;
             } else if self.consume_word("DEFAULT") {
-                // Explicit `[THEN] DEFAULT` clause.
+                if matches!(
+                    value_mode,
+                    InitializeValueMode::DefinedValue
+                        | InitializeValueMode::CategoryDefinedValue(_)
+                ) {
+                    value_mode = InitializeValueMode::DefinedValueThenDefault;
+                }
             } else if let Some(cat_sym) = self.starts_init_category_to_value() {
                 self.advance();
                 let _ = self.consume_word("DATA");
@@ -1759,7 +2091,15 @@ impl Parser<'_> {
                 let _ = self.consume_word("VALUE");
                 value_mode = InitializeValueMode::CategoryDefinedValue(cat_sym);
             } else if self.consume_any_word(&["ALL", "VALUE", "TO"]) {
-                if !self.consume_word("DEFAULT") {
+                if self.consume_word("DEFAULT") {
+                    if matches!(
+                        value_mode,
+                        InitializeValueMode::DefinedValue
+                            | InitializeValueMode::CategoryDefinedValue(_)
+                    ) {
+                        value_mode = InitializeValueMode::DefinedValueThenDefault;
+                    }
+                } else {
                     let _ = self.consume_word("TO");
                     let _ = self.consume_word("VALUE");
                     value_mode = InitializeValueMode::DefinedValue;
@@ -1853,7 +2193,7 @@ impl Parser<'_> {
         } else {
             InspectScanDir::Forward
         };
-        let target = self.parse_data_ref()?;
+        let target = self.parse_expr()?;
         if self.consume_word("BACKWARD") {
             scan_dir = InspectScanDir::Backward;
         }
@@ -2033,10 +2373,10 @@ impl Parser<'_> {
     /// Returns `true` when the upcoming tokens form `<data-ref> FOR` (starting a new `TALLYING` counter).
     #[must_use]
     fn starts_next_tallying_counter_for(&self) -> bool {
-        let Some(first) = self.peek_non_sep_at(0) else {
-            return false;
-        };
-        if !matches!(first.kind, TokenKind::Word { .. }) {
+        if !self
+            .peek_non_sep_at(0)
+            .is_some_and(|first| matches!(first.kind, TokenKind::Word { .. }))
+        {
             return false;
         }
         let mut off = 1;
@@ -2322,6 +2662,24 @@ impl Parser<'_> {
         }
         let mut targets = Vec::new();
         while !self.at_clause_boundary(&[]) {
+            if !targets.is_empty()
+                && let Some(sec_sym) = self.section_header_sym()
+            {
+                let sec_sp = self.current_span();
+                let sec_orig = self
+                    .interner
+                    .resolve_original(sec_sym)
+                    .unwrap_or("?")
+                    .to_owned();
+                let kw_sp = self.peek_non_sep_at(1).map_or(sec_sp, |t| t.span);
+                self.sink.emit(coblang_diag::Diagnostic::error(
+                    coblang_diag::DiagnosticCode::E0004UndefinedSymbol,
+                    Some(sec_sp),
+                    format!("'{sec_orig}' is not defined"),
+                ));
+                self.emit_syntax_error(kw_sp, "syntax error, unexpected SECTION");
+                break;
+            }
             if matches!(
                 self.peek().kind,
                 TokenKind::StringLit { .. }
@@ -2455,15 +2813,63 @@ impl Parser<'_> {
     fn parse_open_entry_option(&mut self) -> OpenOptionSpec {
         let mut opt = OpenOptionSpec::Standard;
         loop {
+            let opt_sp = self.current_span();
             if self.consume_word("REVERSED") {
                 opt = OpenOptionSpec::Reversed;
             } else if self.consume_word("EXCLUSIVE") {
                 opt = OpenOptionSpec::SharingNoOther;
             } else if self.consume_word("SHARING") {
                 opt = self.parse_sharing_phrase_option();
+            } else if self.consume_word("ALLOWING") {
+                if self.consume_word("NO") {
+                    let _ = self.consume_any_word(&["OTHER", "OTHERS"]);
+                    opt = OpenOptionSpec::SharingNoOther;
+                } else if self.consume_word("READERS") {
+                    opt = OpenOptionSpec::SharingReadOnly;
+                } else if self.consume_any_word(&["UPDATERS", "WRITERS", "ALL"]) {
+                    opt = OpenOptionSpec::SharingAllOther;
+                }
+            } else if self.consume_word_pair("FOR", "LOCK") || self.consume_word("LOCK") {
+                opt = OpenOptionSpec::WithLock;
+            } else if self.consume_word("BULK-ADDITION") {
+                self.sink.emit(coblang_diag::Diagnostic::warning(
+                    coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                    coblang_diag::WarningGroup::Unfinished,
+                    Some(opt_sp),
+                    String::from("WITH BULK-ADDITION is not implemented"),
+                ));
+            } else if self.consume_word("MASS-UPDATE") {
+                self.sink.emit(coblang_diag::Diagnostic::warning(
+                    coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                    coblang_diag::WarningGroup::Unfinished,
+                    Some(opt_sp),
+                    String::from("WITH MASS-UPDATE is not implemented"),
+                ));
+            } else if self.consume_any_word(&["LEAVE", "REREAD", "DISP"]) {
+                self.sink.emit(coblang_diag::Diagnostic::warning(
+                    coblang_diag::DiagnosticCode::W0002Obsolete,
+                    coblang_diag::WarningGroup::Obsolete,
+                    Some(opt_sp),
+                    String::from("OPEN LEAVE/REREAD/DISP is obsolete in GnuCOBOL"),
+                ));
             } else if self.consume_word("WITH") {
+                let w_sp = self.current_span();
                 if self.consume_word("LOCK") {
                     opt = OpenOptionSpec::WithLock;
+                } else if self.consume_word("BULK-ADDITION") {
+                    self.sink.emit(coblang_diag::Diagnostic::warning(
+                        coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                        coblang_diag::WarningGroup::Unfinished,
+                        Some(w_sp),
+                        String::from("WITH BULK-ADDITION is not implemented"),
+                    ));
+                } else if self.consume_word("MASS-UPDATE") {
+                    self.sink.emit(coblang_diag::Diagnostic::warning(
+                        coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                        coblang_diag::WarningGroup::Unfinished,
+                        Some(w_sp),
+                        String::from("WITH MASS-UPDATE is not implemented"),
+                    ));
                 } else if self.consume_word("NO") {
                     if self.consume_word("REWIND") {
                         opt = OpenOptionSpec::WithNoRewind;
@@ -2487,6 +2893,9 @@ impl Parser<'_> {
     /// * `start` - Opening span of the `PERFORM` verb.
     fn parse_perform_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
+        if self.at_word("THREAD") {
+            return self.parse_perform_thread_stmt(start);
+        }
         if self.starts_inline_perform() {
             let control = self.parse_perform_control()?;
             self.inline_perform_depth = self.inline_perform_depth.saturating_add(1);
@@ -2955,19 +3364,41 @@ impl Parser<'_> {
             Vec::new()
         };
         let mut when_arms = Vec::new();
-        while self.consume_word("WHEN") {
+        while self.at_word("WHEN") {
+            let when_sp = self.current_span();
+            self.advance();
             let cond = self.parse_condition()?;
             let body = self.parse_stmt_block(&["WHEN", "END-SEARCH"])?;
-            when_arms.push((cond, body));
+            if mode == SearchMode::BinaryAll && !when_arms.is_empty() {
+                self.emit_syntax_error(when_sp, "syntax error, unexpected WHEN");
+            } else {
+                when_arms.push((cond, body));
+            }
         }
-        let _ = self.consume_word("END-SEARCH");
+        let mut end_sp = self.current_span();
+        if self.at_word_pair("AT", "END") || self.at_word("END") {
+            let at_sp = self.current_span();
+            self.emit_syntax_error(at_sp, "syntax error, unexpected AT END");
+            if !self.consume_word_pair("AT", "END") {
+                let _ = self.consume_word("END");
+            }
+            let _ = self.parse_stmt_block(&["WHEN", "END-SEARCH"])?;
+            end_sp = self.current_span();
+            if self.at_word("END-SEARCH") {
+                self.emit_syntax_error(end_sp, "syntax error, unexpected END-SEARCH");
+                self.advance();
+            }
+        } else if self.at_word("END-SEARCH") {
+            end_sp = self.current_span();
+            self.advance();
+        }
         Ok(Stmt::Search {
             mode,
             table,
             varying,
             at_end,
             when_arms,
-            span: start.merge(self.current_span()),
+            span: start.merge(end_sp),
         })
     }
 
@@ -3316,6 +3747,9 @@ impl Parser<'_> {
         if self.consume_word("ERROR") {
             return self.build_stop_error_stmt(start);
         }
+        if self.at_word("THREAD") {
+            return Ok(self.parse_stop_thread_stmt(start));
+        }
         let kind = if self.consume_word("RUN") {
             let status = if self.consume_any_word(&["RETURNING", "GIVING"]) {
                 Some(self.parse_expr()?)
@@ -3337,13 +3771,35 @@ impl Parser<'_> {
                     Some(self.parse_expr()?)
                 }
             } else if !self.at_clause_boundary(&[]) {
-                Some(self.parse_expr()?)
+                if let Some(sec_sym) = self.section_header_sym() {
+                    let sec_sp = self.current_span();
+                    let sec_orig = self
+                        .interner
+                        .resolve_original(sec_sym)
+                        .unwrap_or("?")
+                        .to_owned();
+                    let kw_sp = self.peek_non_sep_at(1).map_or(sec_sp, |t| t.span);
+                    self.sink.emit(coblang_diag::Diagnostic::error(
+                        coblang_diag::DiagnosticCode::E0004UndefinedSymbol,
+                        Some(sec_sp),
+                        format!("'{sec_orig}' is not defined"),
+                    ));
+                    self.emit_syntax_error(kw_sp, "syntax error, unexpected SECTION");
+                    None
+                } else {
+                    Some(self.parse_expr()?)
+                }
             } else {
                 None
             };
             StopKind::Run(status)
         } else {
-            StopKind::Literal(self.parse_expr()?)
+            let expr = self.parse_expr()?;
+            let next_tok_span = self.current_span();
+            StopKind::Literal {
+                expr,
+                next_tok_span,
+            }
         };
         Ok(Stmt::Stop {
             kind,
@@ -3473,6 +3929,22 @@ impl Parser<'_> {
         };
         let handlers = self.parse_event_handlers("OVERFLOW", "END-STRING")?;
         let _ = self.consume_word("END-STRING");
+        for grp in &groups {
+            if let Some((h_sym, h_sp)) = self.first_handle_in_exprs(&grp.sources) {
+                self.emit_handle_not_allowed(h_sym, h_sp);
+                return Ok(Stmt::Continue {
+                    after_seconds: None,
+                    span: start.merge(self.current_span()),
+                });
+            }
+        }
+        if let Some(h_sym) = self.handle_sym_in_dref(&into) {
+            self.emit_handle_not_allowed(h_sym, into.span);
+            return Ok(Stmt::Continue {
+                after_seconds: None,
+                span: start.merge(self.current_span()),
+            });
+        }
         Ok(Stmt::StringVerb {
             groups,
             into,
@@ -3531,6 +4003,14 @@ impl Parser<'_> {
         self.advance();
         let mode = if self.consume_any_word(&["CORRESPONDING", "CORR"]) {
             CorrespondingMode::Corresponding
+        } else if self.consume_word("TABLE") {
+            self.sink.emit(coblang_diag::Diagnostic::warning(
+                coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                coblang_diag::WarningGroup::Unfinished,
+                Some(start),
+                String::from("SUBTRACT TABLE is not implemented"),
+            ));
+            CorrespondingMode::Table
         } else {
             CorrespondingMode::Standard
         };
@@ -3590,6 +4070,48 @@ impl Parser<'_> {
     /// * `start` - Opening span of the `TRANSFORM` verb.
     fn parse_transform_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
+        let bad_target = if self.at_word("FUNCTION")
+            || matches!(
+                self.peek().kind,
+                TokenKind::Word { sym, .. }
+                    if self.is_active_bare_function(sym)
+                        && !self.peek_word_at(1, "IN")
+                        && !self.peek_word_at(1, "OF")
+            ) {
+            let err_sp = self.current_span();
+            let _ = self.parse_expr()?;
+            Some((
+                err_sp,
+                "syntax error, unexpected intrinsic function name, expecting class-name or SELF or SUPER or Identifier",
+            ))
+        } else if matches!(
+            self.peek().kind,
+            TokenKind::StringLit { .. }
+                | TokenKind::IntegerLit(_)
+                | TokenKind::DecimalLit { .. }
+                | TokenKind::FloatLit(_)
+        ) {
+            let err_sp = self.current_span();
+            self.advance();
+            Some((
+                err_sp,
+                "syntax error, unexpected Literal, expecting class-name or SELF or SUPER or Identifier",
+            ))
+        } else {
+            None
+        };
+        if let Some((err_sp, msg)) = bad_target {
+            self.emit_syntax_error(err_sp, msg);
+            let _ = self.consume_word("CHARACTERS");
+            let _ = self.consume_word("FROM");
+            let _ = self.parse_expr()?;
+            let _ = self.consume_word("TO");
+            let _ = self.parse_expr()?;
+            return Ok(Stmt::Continue {
+                after_seconds: None,
+                span: start.merge(self.current_span()),
+            });
+        }
         let target = self.parse_data_ref()?;
         let _ = self.consume_word("CHARACTERS");
         let _ = self.consume_word("FROM");
@@ -4368,7 +4890,30 @@ impl Parser<'_> {
 
     /// Parses a single `target [ROUNDED [MODE IS mode-sym]]`.
     fn parse_single_rounded_target(&mut self) -> Result<RoundedTarget> {
-        let target = self.parse_data_ref()?;
+        self.skip_separators();
+        let target = if matches!(self.peek().kind, TokenKind::StringLit { .. }) {
+            let sp = self.current_span();
+            self.sink.emit(coblang_diag::Diagnostic::error(
+                coblang_diag::DiagnosticCode::E0008TypeMismatch,
+                Some(sp),
+                String::from("literal is not a numeric or numeric-edited name"),
+            ));
+            self.advance();
+            let dummy = self.interner.intern("__INVALID_RESERVED_TARGET")?;
+            DataRef {
+                modifier: DataRefModifier::Plain,
+                name: QualifiedName {
+                    base: dummy,
+                    qualifiers: Vec::new(),
+                    span: sp,
+                },
+                subscripts: Vec::new(),
+                refmod: None,
+                span: sp,
+            }
+        } else {
+            self.parse_data_ref()?
+        };
         let rounding = if self.consume_word("ROUNDED") {
             let mode = if self.consume_word("MODE") {
                 let _ = self.consume_word("IS");
@@ -4524,6 +5069,38 @@ impl Parser<'_> {
         matches!(self.current_word(), Some("READY" | "RESET")) && self.peek_word_at(1, "TRACE")
     }
 
+    /// Returns the canonical uppercase keyword string and [`coblang_common::SymbolId`] of the next non-separator `Word` token.
+    #[must_use]
+    fn current_word_and_sym(&self) -> Option<(&str, coblang_common::SymbolId)> {
+        let tok = self.peek_non_sep_at(0).unwrap_or(&super::SENTINEL_EOF);
+        match tok.kind {
+            TokenKind::Word { sym, .. } => Some((self.kw_str(sym), sym)),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when `(w, sym)` starts a statement verb in the active dialect (excluding `SEND` when declared as data or in COBOL 2014+).
+    ///
+    /// # Arguments
+    ///
+    /// * `w` - Candidate uppercase word.
+    /// * `sym` - Underlying [`coblang_common::SymbolId`] of the candidate token.
+    #[must_use]
+    fn is_active_verb_starter(&self, w: &str, sym: coblang_common::SymbolId) -> bool {
+        if w == "SEND" {
+            if matches!(
+                self.dialect.base_dialect,
+                coblang_common::Dialect::Cobol2014 | coblang_common::Dialect::Cobol2023
+            ) {
+                return false;
+            }
+            if self.declared_data_names.contains(&sym) {
+                return false;
+            }
+        }
+        is_verb_starter(Some(w))
+    }
+
     /// Returns `true` when at `.`, EOF, a contextual `stop_words` entry, a verb starter, or `END-*`.
     ///
     /// # Arguments
@@ -4532,10 +5109,17 @@ impl Parser<'_> {
     #[must_use]
     pub(crate) fn at_clause_boundary(&self, stop_words: &[&str]) -> bool {
         self.at_end_or_period()
+            || ((self.dialect.format_variant
+                == coblang_diag::dialect_conf::SourceFormatVariant::Cobol85
+                || self.dialect.base_dialect == coblang_common::Dialect::Cobol85
+                || self.is_explicitly_relaxed())
+                && self.at_sentence_boundary())
             || self.starts_compound_handler()
             || self.at_trace_stmt_start()
-            || self.current_word().is_some_and(|w| {
-                stop_words.contains(&w) || is_verb_starter(Some(w)) || is_block_terminator_word(w)
+            || self.current_word_and_sym().is_some_and(|(w, sym)| {
+                stop_words.contains(&w)
+                    || self.is_active_verb_starter(w, sym)
+                    || is_block_terminator_word(w)
             })
     }
 
@@ -4549,9 +5133,10 @@ impl Parser<'_> {
         self.at_end_or_period()
             || self.starts_compound_handler()
             || self.at_trace_stmt_start()
-            || self.current_word().is_some_and(|w| {
+            || self.current_word_and_sym().is_some_and(|(w, sym)| {
                 stop_words.contains(&w)
-                    || is_verb_starter_excluding_call_arg(Some(w))
+                    || (is_verb_starter_excluding_call_arg(Some(w))
+                        && self.is_active_verb_starter(w, sym))
                     || is_block_terminator_word(w)
             })
     }
@@ -4600,26 +5185,25 @@ impl Parser<'_> {
         false
     }
 
-    /// Returns `true` when positioned at `<name> SECTION [seg-no].`.
+    /// Returns the leading section-name [`coblang_common::SymbolId`] when positioned at `<sec-name> SECTION [seg].`.
     #[must_use]
-    pub(crate) fn at_section_header(&self) -> bool {
+    pub(crate) fn section_header_sym(&self) -> Option<coblang_common::SymbolId> {
         let first = self.peek_non_sep_at(0).unwrap_or(&super::SENTINEL_EOF);
-        if !matches!(
-            first.kind,
-            TokenKind::Word { .. } | TokenKind::IntegerLit(_)
-        ) {
-            return false;
-        }
-        if let TokenKind::Word { sym, .. } = first.kind
-            && self.sym_str(sym) == "EXIT"
-        {
-            return false;
-        }
+        let sym = match first.kind {
+            TokenKind::Word { sym, .. } => {
+                if self.sym_str(sym) == "EXIT" {
+                    return None;
+                }
+                sym
+            }
+            TokenKind::IntegerLit(sym) => sym,
+            _ => return None,
+        };
         if !self.peek_word_at(1, "SECTION") {
-            return false;
+            return None;
         }
         let third = self.peek_non_sep_at(2).unwrap_or(&super::SENTINEL_EOF);
-        third.kind == TokenKind::Period
+        let has_dot = third.kind == TokenKind::Period
             || (matches!(third.kind, TokenKind::IntegerLit(_))
                 && self
                     .peek_non_sep_at(3)
@@ -4630,7 +5214,14 @@ impl Parser<'_> {
                     .is_some_and(|t| matches!(t.kind, TokenKind::IntegerLit(_)))
                 && self
                     .peek_non_sep_at(4)
-                    .is_some_and(|t| t.kind == TokenKind::Period))
+                    .is_some_and(|t| t.kind == TokenKind::Period));
+        has_dot.then_some(sym)
+    }
+
+    /// Returns `true` when positioned at `<sec-name> SECTION [seg].`.
+    #[must_use]
+    pub(crate) fn at_section_header(&self) -> bool {
+        self.section_header_sym().is_some()
     }
 
     /// Returns `true` when positioned at `<para-name>.` (Area A in fixed format, non-verb in free format).
@@ -4642,13 +5233,60 @@ impl Parser<'_> {
             return false;
         }
         match first.kind {
-            TokenKind::IntegerLit(_) => true,
-            TokenKind::Word { sym, area, .. } => {
-                let w = self.sym_str(sym);
-                if is_verb_starter(Some(w)) || is_block_terminator_word(w) || w == "END" {
+            TokenKind::IntegerLit(_) => {
+                let mut back = self.pos;
+                while let Some(prev_idx) = back.checked_sub(1)
+                    && self
+                        .tokens
+                        .get(prev_idx)
+                        .is_some_and(|t| matches!(t.kind, TokenKind::Comma | TokenKind::Semicolon))
+                {
+                    back = prev_idx;
+                }
+                let Some(prev) = back.checked_sub(1).and_then(|i| self.tokens.get(i)) else {
+                    return true;
+                };
+                if prev.kind == TokenKind::Period {
+                    return true;
+                }
+                let first_line = self.line_no_for_span(first.span);
+                let prev_line = self.line_no_for_span(prev.span);
+                if first_line <= prev_line {
                     return false;
                 }
-                matches!(area, MarginZone::AreaA | MarginZone::FreeFlow)
+                if first.span.expansion_id != coblang_common::ExpansionId::ROOT {
+                    return false;
+                }
+                let idx = self
+                    .root_line_map
+                    .partition_point(|&(off, _)| off <= first.span.start.as_u32());
+                let line_start = idx
+                    .checked_sub(1)
+                    .and_then(|i| self.root_line_map.get(i))
+                    .map_or(0, |&(off, _)| off);
+                first.span.start.as_u32().saturating_sub(line_start) < 11
+            }
+            TokenKind::Word { sym, area, .. } => {
+                let w = self.sym_str(sym);
+                if is_verb_starter(Some(w))
+                    || is_block_terminator_word(w)
+                    || matches!(w, "END" | "SECTION")
+                {
+                    return false;
+                }
+                match area {
+                    MarginZone::AreaA => true,
+                    MarginZone::FreeFlow => self
+                        .pos
+                        .checked_sub(1)
+                        .and_then(|i| self.tokens.get(i))
+                        .is_none_or(|prev| {
+                            prev.kind == TokenKind::Period
+                                || self.line_no_for_span(first.span)
+                                    > self.line_no_for_span(prev.span)
+                        }),
+                    _ => false,
+                }
             }
             _ => false,
         }
@@ -4961,5 +5599,326 @@ const fn orient_inspect_qualifier(
             InspectQualifier::Trailing => InspectQualifier::Leading,
             other => other,
         },
+    }
+}
+
+impl Parser<'_> {
+    /// Returns `true` when ACUCOBOL `THREAD` statement syntax is active in the current dialect.
+    #[must_use]
+    pub(crate) fn is_acu_thread_enabled(&self) -> bool {
+        if self.dialect.explicit_not_reserved_words.contains("THREAD") {
+            return false;
+        }
+        matches!(
+            self.dialect.base_dialect,
+            coblang_common::Dialect::Acu
+                | coblang_common::Dialect::Gnu
+                | coblang_common::Dialect::Default
+        ) || self.dialect.reserved_words.contains("THREAD")
+            || self.dialect.explicit_reserved_words.contains("THREAD")
+    }
+
+    /// Validates a `HANDLE [IN] <ident>` target on `PERFORM THREAD` or `CALL IN THREAD`.
+    ///
+    /// # Arguments
+    ///
+    /// * `h_sym` - Interned handle variable symbol.
+    /// * `h_sp` - Source span of the handle variable token.
+    fn check_thread_handle_target(&mut self, h_sym: coblang_common::SymbolId, h_sp: SourceSpan) {
+        if let Some(subkind) = self.handle_items.get(&h_sym)
+            && !matches!(
+                subkind,
+                crate::parser::HandleSubkind::Generic | crate::parser::HandleSubkind::Thread
+            )
+        {
+            self.sink.emit(coblang_diag::Diagnostic::error(
+                coblang_diag::DiagnosticCode::E0003Syntax,
+                Some(h_sp),
+                String::from("HANDLE must be either a generic or a THREAD HANDLE"),
+            ));
+        }
+    }
+
+    /// Parses ACUCOBOL `PERFORM THREAD ... [HANDLE [IN] h] body END-PERFORM` or diagnoses strict unreserved `THREAD`.
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - Opening span of `PERFORM`.
+    fn parse_perform_thread_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        if !self.is_acu_thread_enabled() {
+            let (proc_start, thru) = self.parse_proc_range()?;
+            if matches!(
+                self.current_word(),
+                Some("WITH" | "TEST" | "UNTIL" | "VARYING")
+            ) {
+                while !self.at_end_or_period()
+                    && !self.at_word("HANDLE")
+                    && !self.current_word_and_sym().is_some_and(|(w, sym)| {
+                        self.is_active_verb_starter(w, sym) || is_block_terminator_word(w)
+                    })
+                {
+                    self.advance();
+                }
+                if self.at_word("HANDLE") {
+                    let h_sp = self.current_span();
+                    self.advance();
+                    let _ = self.consume_any_word(&["IN", "OF"]);
+                    let _ = self.eat_word();
+                    self.emit_syntax_error(h_sp, "'handle' is not defined");
+                    self.emit_syntax_error(start, "invalid expression: unfinished expression");
+                    return Ok(Stmt::Continue {
+                        after_seconds: None,
+                        span: start.merge(self.current_span()),
+                    });
+                }
+            }
+            let control = self.parse_perform_control()?;
+            return Ok(Stmt::PerformOutofLine {
+                start: proc_start,
+                thru,
+                control,
+                span: start.merge(self.current_span()),
+            });
+        }
+
+        self.advance();
+        self.sink.emit(coblang_diag::Diagnostic::warning(
+            coblang_diag::DiagnosticCode::W0006GeneralWarning,
+            coblang_diag::WarningGroup::Unfinished,
+            Some(start),
+            String::from("THREAD is not implemented"),
+        ));
+        if self.consume_word("HANDLE") {
+            let _ = self.consume_any_word(&["IN", "OF"]);
+            if let Some((h_sym, h_sp, _)) = self.eat_word() {
+                self.check_thread_handle_target(h_sym, h_sp);
+            }
+        }
+        let control = self.parse_perform_control()?;
+        if self.consume_word("HANDLE") {
+            let _ = self.consume_any_word(&["IN", "OF"]);
+            if let Some((h_sym, h_sp, _)) = self.eat_word() {
+                self.check_thread_handle_target(h_sym, h_sp);
+            }
+        }
+        let body_sp = self.current_span();
+        self.sink.emit(coblang_diag::Diagnostic::warning(
+            coblang_diag::DiagnosticCode::W0006GeneralWarning,
+            coblang_diag::WarningGroup::Unfinished,
+            Some(body_sp),
+            String::from("THREAD is not implemented"),
+        ));
+        self.inline_perform_depth = self.inline_perform_depth.saturating_add(1);
+        let body_res = self.parse_stmt_block(&["END-PERFORM"]);
+        self.inline_perform_depth = self.inline_perform_depth.saturating_sub(1);
+        let body = body_res?;
+        let _ = self.consume_word("END-PERFORM");
+        Ok(Stmt::PerformInline {
+            control,
+            body,
+            span: start.merge(self.current_span()),
+        })
+    }
+
+    /// Parses ACUCOBOL `STOP THREAD <handle>` or diagnoses strict unreserved `THREAD`.
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - Opening span of `STOP`.
+    fn parse_stop_thread_stmt(&mut self, start: SourceSpan) -> Stmt {
+        if !self.is_acu_thread_enabled() {
+            let th_sp = self.current_span();
+            self.advance();
+            self.sink.emit(coblang_diag::Diagnostic::error(
+                coblang_diag::DiagnosticCode::E0004UndefinedSymbol,
+                Some(th_sp),
+                String::from("'thread' is not defined, but is a reserved word in another dialect"),
+            ));
+            if !self.at_clause_boundary(&[]) {
+                let next_sp = self.current_span();
+                self.emit_syntax_error(next_sp, "syntax error, unexpected Identifier");
+                self.advance();
+            }
+            return Stmt::Continue {
+                after_seconds: None,
+                span: start.merge(self.current_span()),
+            };
+        }
+        self.advance();
+        if let Some((h_sym, h_sp, _)) = self.eat_word() {
+            self.check_thread_handle_target(h_sym, h_sp);
+        }
+        self.sink.emit(coblang_diag::Diagnostic::warning(
+            coblang_diag::DiagnosticCode::W0006GeneralWarning,
+            coblang_diag::WarningGroup::Unfinished,
+            Some(start),
+            String::from("STOP THREAD is replaced by STOP RUN"),
+        ));
+        Stmt::Stop {
+            kind: StopKind::Run(None),
+            span: start.merge(self.current_span()),
+        }
+    }
+
+    /// Parses ACUCOBOL `CALL [IN] THREAD callee [HANDLE [IN] h] [USING ...] ... [END-CALL]` or diagnoses strict unreserved `THREAD`.
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - Opening span of `CALL`.
+    fn parse_call_thread_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        if !self.is_acu_thread_enabled() {
+            let _ = self.consume_word("IN");
+            let th_sp = self.current_span();
+            self.emit_syntax_error(
+                th_sp,
+                "syntax error, unexpected Identifier, expecting THREAD",
+            );
+            while !self.at_end_or_period() && !self.at_word("END-CALL") {
+                self.advance();
+            }
+            if self.at_word("END-CALL") {
+                self.emit_syntax_error(self.current_span(), "syntax error, unexpected END-CALL");
+                self.advance();
+            }
+            return Ok(Stmt::Continue {
+                after_seconds: None,
+                span: start.merge(self.current_span()),
+            });
+        }
+        let _ = self.consume_word("IN");
+        let _ = self.consume_word("THREAD");
+        self.sink.emit(coblang_diag::Diagnostic::warning(
+            coblang_diag::DiagnosticCode::W0006GeneralWarning,
+            coblang_diag::WarningGroup::Unfinished,
+            Some(start),
+            String::from("THREAD is not implemented"),
+        ));
+        let callee = self.parse_expr()?;
+        if self.consume_word("HANDLE") {
+            let _ = self.consume_any_word(&["IN", "OF"]);
+            if let Some((h_sym, h_sp, _)) = self.eat_word() {
+                self.check_thread_handle_target(h_sym, h_sp);
+            }
+        }
+        let post_sp = self.current_span();
+        self.sink.emit(coblang_diag::Diagnostic::warning(
+            coblang_diag::DiagnosticCode::W0006GeneralWarning,
+            coblang_diag::WarningGroup::Unfinished,
+            Some(post_sp),
+            String::from("THREAD is not implemented"),
+        ));
+        let mut args = Vec::new();
+        if self.consume_word("USING") {
+            let mut sticky_mode = PassingMode::ByReference;
+            while !self.at_call_arg_boundary(&[
+                "RETURNING",
+                "GIVING",
+                "ON",
+                "EXCEPTION",
+                "OVERFLOW",
+                "NOT",
+                "END-CALL",
+            ]) {
+                let arg = self.parse_single_call_arg(sticky_mode)?;
+                if let crate::ast::proc_div::CallArg::Value { mode, .. } = &arg {
+                    sticky_mode = *mode;
+                }
+                args.push(arg);
+            }
+        }
+        let returning = if self.consume_any_word(&["RETURNING", "GIVING"]) {
+            if self.consume_any_word(&["OMITTED", "NOTHING"]) {
+                crate::ast::proc_div::CallReturning::Omitted
+            } else {
+                crate::ast::proc_div::CallReturning::Target(self.parse_data_ref()?)
+            }
+        } else {
+            crate::ast::proc_div::CallReturning::Implicit
+        };
+        let handlers = self.parse_call_handlers()?;
+        let _ = self.consume_word("END-CALL");
+        Ok(Stmt::Call {
+            callee,
+            args,
+            returning,
+            handlers,
+            span: start.merge(self.current_span()),
+        })
+    }
+
+    /// Emits `HANDLE item not allowed here: '<name>'` for a misused ACUCOBOL handle variable.
+    ///
+    /// # Arguments
+    ///
+    /// * `h_sym` - Interned handle item symbol.
+    /// * `span` - Error span.
+    fn emit_handle_not_allowed(&mut self, h_sym: coblang_common::SymbolId, span: SourceSpan) {
+        let orig = self
+            .interner
+            .resolve_original(h_sym)
+            .unwrap_or("handle")
+            .to_owned();
+        self.sink.emit(coblang_diag::Diagnostic::error(
+            coblang_diag::DiagnosticCode::E0003Syntax,
+            Some(span),
+            format!("HANDLE item not allowed here: '{orig}'"),
+        ));
+    }
+
+    /// Returns `Some(sym)` if `dref` directly references a declared ACUCOBOL `USAGE HANDLE` variable.
+    ///
+    /// # Arguments
+    ///
+    /// * `dref` - Inspected [`DataRef`].
+    #[must_use]
+    fn handle_sym_in_dref(&self, dref: &DataRef) -> Option<coblang_common::SymbolId> {
+        (dref.modifier == DataRefModifier::Plain && self.handle_items.contains_key(&dref.name.base))
+            .then_some(dref.name.base)
+    }
+
+    /// Finds the first ACUCOBOL `USAGE HANDLE` reference inside `expr`, returning `(sym, span)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `expr` - Inspected [`Expr`].
+    #[must_use]
+    fn first_handle_in_expr(&self, expr: &Expr) -> Option<(coblang_common::SymbolId, SourceSpan)> {
+        match expr {
+            Expr::Data(dref) => self.handle_sym_in_dref(dref).map(|s| (s, dref.span)),
+            Expr::Unary { operand, .. } => self.first_handle_in_expr(operand),
+            Expr::Binary { lhs, rhs, .. } => self
+                .first_handle_in_expr(lhs)
+                .or_else(|| self.first_handle_in_expr(rhs)),
+            _ => None,
+        }
+    }
+
+    /// Finds the first ACUCOBOL `USAGE HANDLE` reference across `exprs`.
+    ///
+    /// # Arguments
+    ///
+    /// * `exprs` - Slice of [`Expr`]s.
+    #[must_use]
+    fn first_handle_in_exprs(
+        &self,
+        exprs: &[Expr],
+    ) -> Option<(coblang_common::SymbolId, SourceSpan)> {
+        exprs.iter().find_map(|e| self.first_handle_in_expr(e))
+    }
+
+    /// Finds the first ACUCOBOL `USAGE HANDLE` reference across `targets`.
+    ///
+    /// # Arguments
+    ///
+    /// * `targets` - Slice of [`RoundedTarget`]s.
+    #[must_use]
+    fn first_handle_in_rounded_targets(
+        &self,
+        targets: &[RoundedTarget],
+    ) -> Option<(coblang_common::SymbolId, SourceSpan)> {
+        targets.iter().find_map(|rt| {
+            self.handle_sym_in_dref(&rt.target)
+                .map(|s| (s, rt.target.span))
+        })
     }
 }

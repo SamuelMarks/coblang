@@ -1918,3 +1918,118 @@ fn run_pty_command_with_timeout_coverage() -> Result<()> {
     std::fs::remove_dir_all(&tmp)?;
     Ok(())
 }
+
+/// Exercises `InProcessCompiler` `gcobol/` flavor selection in `engine.rs`.
+#[test]
+fn engine_gcobol_inproc_flavor_coverage() -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("coblang-eng-gcob-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+
+    let inproc_cfg = RunnerConfig {
+        backend: CompilerBackend::InProcessCompiler,
+        sandbox_root: tmp.join("sbx_inproc"),
+        sandbox_retention: SandboxRetention::CleanAlways,
+        c_compiler: PathBuf::from("clang"),
+        capabilities: HostCapabilities::detect_host(),
+        jobs: 1,
+    };
+    let gcob_m = simple_canary(
+        "gcobol/syn_ok",
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. G1.\nPROCEDURE DIVISION.\n    STOP RUN.\n",
+        None,
+        Vec::new(),
+        None,
+        vec![TestStep::CompileCobol(base_cobol_spec(
+            CompilationMode::SyntaxOnly,
+            "prog.cob",
+            "g1.o",
+        ))],
+    );
+    assert_eq!(
+        execute_single_test(&gcob_m, &inproc_cfg, 0)?.outcome,
+        TestOutcome::Pass
+    );
+
+    std::fs::remove_dir_all(&tmp)?;
+    Ok(())
+}
+
+/// Exercises all `>` / `1>` / `2>` split and attached shell redirection shapes in `engine.rs`.
+#[test]
+fn engine_shell_redirection_branches_coverage() -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("coblang-eng-redir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+
+    let redir_comp = write_exec_script(
+        &tmp,
+        "mock_redir_comp.sh",
+        "#!/bin/sh\nprintf '#!/bin/sh\\nprintf \"OUT_V\"\\nprintf \"ERR_V\" >&2\\nexit 0\\n' > app.bin\nchmod +x app.bin\nexit 0\n",
+    )?;
+    let ext_cfg = RunnerConfig {
+        backend: CompilerBackend::External {
+            compiler_bin: redir_comp,
+            cobcrun_bin: None,
+            flavor: DriverFlavor::Coblang,
+            diagnostic_policy: DiagnosticMessagePolicy::IgnoreMessagePattern,
+            compile_timeout_ms: 5_000,
+        },
+        sandbox_root: tmp.join("sbx_ext"),
+        sandbox_retention: SandboxRetention::CleanAlways,
+        c_compiler: PathBuf::from("clang"),
+        capabilities: HostCapabilities::detect_host(),
+        jobs: 1,
+    };
+    let mk_run = |args: &[&str], out_f: &str, err_f: &str| {
+        TestStep::RunBinary(RunBinarySpec {
+            target: String::from("./app.bin"),
+            via_cobcrun: false,
+            args: args.iter().map(|s| String::from(*s)).collect(),
+            stdin: Vec::new(),
+            env: Vec::new(),
+            expected_exit_code: 0,
+            stdout: OutputMatcher::Exact(String::new()),
+            stderr: OutputMatcher::Exact(String::new()),
+            expected_files: vec![
+                (
+                    String::from(out_f),
+                    OutputMatcher::Exact(String::from("OUT_V")),
+                ),
+                (
+                    String::from(err_f),
+                    OutputMatcher::Exact(String::from("ERR_V")),
+                ),
+            ],
+            timeout_ms: 2_000,
+        })
+    };
+    let redir_m = simple_canary(
+        "canary/redirs",
+        "OK\n",
+        None,
+        Vec::new(),
+        None,
+        vec![
+            TestStep::CompileCobol(base_cobol_spec(
+                CompilationMode::BuildExecutable,
+                "prog.cob",
+                "app.bin",
+            )),
+            mk_run(&[">", "so1.txt", "2>", "se1.txt"], "so1.txt", "se1.txt"),
+            mk_run(&["1>", "so2.txt", "2>se2.txt", ">"], "so2.txt", "se2.txt"),
+            mk_run(
+                &[">so3.txt", "1>so4.txt", "2>se3.txt", "2>"],
+                "so4.txt",
+                "se3.txt",
+            ),
+        ],
+    );
+    assert_eq!(
+        execute_single_test(&redir_m, &ext_cfg, 1)?.outcome,
+        TestOutcome::Pass
+    );
+
+    std::fs::remove_dir_all(&tmp)?;
+    Ok(())
+}

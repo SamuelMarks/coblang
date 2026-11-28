@@ -120,10 +120,11 @@ unsafe fn dealloc_aligned_chunks(ptr: *mut c_void, alloc_len: usize) {
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_alloc(size: i64, fill_byte: i32) -> *mut u8 {
-    if size > MAX_HEAP_ALLOC_BYTES {
+    if size <= 0 || size > MAX_HEAP_ALLOC_BYTES {
+        with_global_runtime(|rt| rt.record_exception("EC-STORAGE-NOT-ALLOC"));
         return core::ptr::null_mut();
     }
-    let alloc_len = usize::try_from(size.max(1)).unwrap_or(1);
+    let alloc_len = usize::try_from(size).unwrap_or(1);
     let [fill, _, _, _] = fill_byte.clamp(0, 255).to_le_bytes();
     let ptr = alloc_aligned_chunks(alloc_len, fill);
     with_global_runtime(|rt| {
@@ -248,7 +249,7 @@ pub(crate) fn free_all_tracked_heap_blocks() {
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn cob_malloc(size: usize) -> *mut c_void {
-    let sz_i64 = i64::try_from(size).unwrap_or(i64::MAX);
+    let sz_i64 = i64::try_from(size.max(1)).unwrap_or(i64::MAX);
     coblang_rt_alloc(sz_i64, 0).cast::<c_void>()
 }
 
@@ -350,13 +351,23 @@ pub unsafe extern "C" fn coblang_rt_check_based(
         }
     }
 
-    let _ = evaluate_based_pointer(
-        0,
-        &formatted_loc,
-        &String::from_utf8_lossy(root_b),
-        &String::from_utf8_lossy(item_b),
-        &mut io::stderr(),
-    );
+    let owner_name = String::from_utf8_lossy(root_b);
+    let item_str = String::from_utf8_lossy(item_b);
+    let _ = evaluate_based_pointer(0, &formatted_loc, &owner_name, &item_str, &mut io::stderr());
+    crate::fileio_abi::implicit_close_open_files_with_warning(&formatted_loc);
+    let reason = if let Some(lk_root) = owner_name.strip_prefix("L:") {
+        if item_str.is_empty() || item_str == lk_root {
+            format!("LINKAGE item '{lk_root}' not passed by caller")
+        } else {
+            format!("LINKAGE item '{lk_root}' (accessed by '{item_str}') not passed by caller")
+        }
+    } else if item_str.is_empty() || item_str == owner_name.as_ref() {
+        format!("BASED/LINKAGE item '{owner_name}' has NULL address")
+    } else {
+        format!("BASED/LINKAGE item '{owner_name}' (accessed by '{item_str}') has NULL address")
+    };
+    crate::m13_abi::emit_runtime_abort_dump(&reason);
+    let _ = io::stderr().flush();
     with_global_runtime(|rt| {
         rt.record_exception("EC-DATA-PTR-NULL");
         rt.set_return_code(1);

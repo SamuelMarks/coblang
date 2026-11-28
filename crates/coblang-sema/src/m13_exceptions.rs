@@ -28,6 +28,17 @@ use coblang_syntax::ast::{
 use crate::lower_hir::{UnitLowerCtx, resolve_place};
 use crate::symbols::ResolvedSymbol;
 
+/// Dialect arithmetic mode governing `EC-SIZE-*` expression hoisting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArithEcDialectMode {
+    /// Standard `GnuCOBOL` decimal intermediate precision.
+    GnuStandard,
+    /// IBM OS/VS (`-farithmetic-osvs`) `dmax`-truncated intermediate precision.
+    GnuOsVs,
+    /// `ISO/IEC 1989:2023` fixed-point `EC-SIZE-TRUNCATION` recording.
+    Cobol2023,
+}
+
 /// Scratch `WorkingStorage` places used when hoisting `**` and `/` out of subscripts, refmods, and conditions.
 #[derive(Debug, Clone)]
 pub struct ArithEcScratchPool {
@@ -43,8 +54,8 @@ pub struct ArithEcScratchPool {
     pub sym_compute: SymbolId,
     /// Interned unit location fallback symbol.
     pub loc_sym: SymbolId,
-    /// `true` when allocated for a `Cobol2023` unit (fixed-point `EC-SIZE-TRUNCATION` recording).
-    pub is_cobol2023: bool,
+    /// Active dialect arithmetic policy for expression hoisting and fixed-point truncation.
+    pub dialect_mode: ArithEcDialectMode,
     /// Interned positive powers of 10 (`10^0 ..= 10^18`) for `Cobol2023` truncation bounds.
     pub pow10_syms: Vec<SymbolId>,
     /// Interned negative powers of 10 (`-10^0 ..= -10^18`) for `Cobol2023` truncation bounds.
@@ -151,6 +162,8 @@ pub struct UnitDebugInstrumentationPlan {
     pub mem_guards: Vec<MemGuardHookSpec>,
     /// `Cobol2023` `FILE STATUS` connectors (`FileConnectorId -> (file_name, status_place)`) synchronized into `LAST EXCEPTION`.
     pub iso2023_io_status_hooks: BTreeMap<FileConnectorId, (String, HirPlace)>,
+    /// Optional span of the last `DECLARATIVES` section header (used to anchor `Entry:` at `END DECLARATIVES`).
+    pub decl_anchor_span: Option<SourceSpan>,
 }
 
 impl Default for UnitDebugInstrumentationPlan {
@@ -190,6 +203,7 @@ impl Default for UnitDebugInstrumentationPlan {
             dump_vars: Vec::new(),
             mem_guards: Vec::new(),
             iso2023_io_status_hooks: BTreeMap::new(),
+            decl_anchor_span: None,
         }
     }
 }
@@ -210,21 +224,24 @@ pub enum MonitoredRefKind {
 /// * `dialect` - Active [`coblang_diag::DialectConfig`].
 #[must_use]
 fn initial_unit_ec_size_codes(dialect: &coblang_diag::DialectConfig) -> Vec<u16> {
-    let gnu_debug = (
-        dialect.base_dialect,
-        dialect.bounds_checks.subscript,
-        dialect.bounds_checks.odo,
-        dialect.bounds_checks.refmod,
-    ) == (
-        Dialect::Gnu,
-        coblang_diag::BoundCheckToggle::EnabledFatal,
-        coblang_diag::BoundCheckToggle::EnabledFatal,
-        coblang_diag::BoundCheckToggle::EnabledFatal,
-    );
+    let gnu_debug = matches!(dialect.base_dialect, Dialect::Gnu | Dialect::Default)
+        && (
+            dialect.bounds_checks.subscript,
+            dialect.bounds_checks.odo,
+            dialect.bounds_checks.refmod,
+        ) == (
+            coblang_diag::BoundCheckToggle::EnabledFatal,
+            coblang_diag::BoundCheckToggle::EnabledFatal,
+            coblang_diag::BoundCheckToggle::EnabledFatal,
+        );
     let mut init_codes = Vec::new();
     for (rule_key, ec, default_on) in [
-        ("ec-size-overflow", ExceptionCode::EcSizeOverflow, false),
-        ("ec-size-truncation", ExceptionCode::EcSizeTruncation, false),
+        ("ec-size-overflow", ExceptionCode::EcSizeOverflow, gnu_debug),
+        (
+            "ec-size-truncation",
+            ExceptionCode::EcSizeTruncation,
+            gnu_debug,
+        ),
         (
             "ec-size-zero-divide",
             ExceptionCode::EcSizeZeroDivide,
@@ -324,7 +341,10 @@ pub(crate) fn collect_unit_turn_directives(
                         format!("file '{raw_name}' does not exist"),
                     ));
                 }
-            } else if !matches!(up.as_str(), "REF-MOD-ZERO-LENGTH" | "ODOSLIDE") {
+            } else if !matches!(
+                up.as_str(),
+                "REF-MOD-ZERO-LENGTH" | "ODOSLIDE" | "COB-TRACE" | "TRACE" | "NOTRACE"
+            ) {
                 if up.starts_with("EC-") {
                     ctx.sink.emit(Diagnostic::warning(
                         DiagnosticCode::W0006GeneralWarning,
@@ -418,7 +438,7 @@ pub(crate) fn build_m13_unit_rules(
         debug_item,
         unit_orig_name: ctx.unit_orig_name.clone(),
         unit_decl_span,
-        gnu_cob_set_debug_gate: ctx.dialect.base_dialect == Dialect::Gnu,
+        gnu_cob_set_debug_gate: matches!(ctx.dialect.base_dialect, Dialect::Gnu | Dialect::Default),
         section_exit_check: ctx.dialect.feature_rules.get("section-exit-check")
             == Some(&coblang_diag::FeatureDisposition::Ok),
         implicit_goback_check: ctx.dialect.feature_rules.get("implicit-goback-check")
@@ -429,6 +449,7 @@ pub(crate) fn build_m13_unit_rules(
         trace_stmts: trace_s,
         stacktrace_enabled: stack_on,
         dump_enabled: dump_on,
+        decl_anchor_span: proc_div.declaratives.last().map(|d| d.span),
         ..UnitDebugInstrumentationPlan::default()
     };
     if dump_on {
@@ -457,7 +478,6 @@ pub(crate) fn build_m13_unit_rules(
         plan.proc_orig_names.insert(p.id, porig);
     }
     collect_proc_div_alt_entry_names(proc_div, ctx.interner, &mut plan.alt_entry_names);
-    plan.arith_ec_pool = allocate_arith_ec_scratch_pool(ctx)?;
     collect_iso2023_io_status_hooks(ctx, &mut plan.iso2023_io_status_hooks);
 
     let mut pre_pid = normal_proc_cnt;
@@ -474,6 +494,8 @@ pub(crate) fn build_m13_unit_rules(
     let mut ec_declaratives = Vec::new();
     let mut seen_all_procs = false;
     let mut seen_debug_procs: BTreeSet<ProcedureId> = BTreeSet::new();
+    let mut deferred_proc_targets: Vec<(ProcedureId, SymbolId, SourceSpan, HirDeclRef)> =
+        Vec::new();
     let mut seen_debug_items: BTreeSet<DataItemId> = BTreeSet::new();
     let mut seen_debug_files: BTreeSet<FileConnectorId> = BTreeSet::new();
     let mut max_debug_content_bytes = 0_u32;
@@ -500,21 +522,20 @@ pub(crate) fn build_m13_unit_rules(
                 );
             }
             UseClause::ForDebugging { targets } => {
-                if matches!(ctx.dialect.base_dialect, Dialect::Cobol85 | Dialect::Ibm) {
-                    ctx.sink.emit(Diagnostic::warning(
-                        DiagnosticCode::W0002Obsolete,
-                        WarningGroup::Obsolete,
-                        Some(decl.span),
-                        String::from("USE FOR DEBUGGING is obsolete in COBOL 85"),
-                    ));
-                }
+                let diag_sp = targets.last().map_or(decl.span, |last| match last {
+                    DebugUseTarget::AllProcedures(sp) => *sp,
+                    DebugUseTarget::AllReferencesOf(dref) | DebugUseTarget::Target(dref) => {
+                        dref.span
+                    }
+                });
+                emit_use_for_debugging_dialect_check(diag_sp, ctx);
                 for dbg_target in targets {
                     resolve_single_debug_target(
                         dbg_target,
                         decl.span,
                         target,
                         &mut seen_all_procs,
-                        &mut seen_debug_procs,
+                        &mut deferred_proc_targets,
                         &mut seen_debug_items,
                         &mut seen_debug_files,
                         &mut max_debug_content_bytes,
@@ -526,6 +547,13 @@ pub(crate) fn build_m13_unit_rules(
             UseClause::BeforeReporting { .. } => {}
         }
     }
+    finalize_debug_proc_targets(
+        &deferred_proc_targets,
+        seen_all_procs,
+        &mut seen_debug_procs,
+        &mut plan,
+        ctx,
+    );
 
     for inh in inherited_ec_decls {
         if inh.visibility == HirGlobalFlag::Global {
@@ -533,38 +561,44 @@ pub(crate) fn build_m13_unit_rules(
         }
     }
 
+    let observes_ec = !ec_declaratives.is_empty()
+        || !ctx.unit_turns.is_empty()
+        || proc_div_observes_last_exception(proc_div, ctx.interner);
+    plan.arith_ec_pool = allocate_arith_ec_scratch_pool(ctx, observes_ec)?;
+
     if !plan.data_hooks.is_empty() {
         collect_proc_div_qualified_drefs(proc_div, ctx.interner, &mut plan.site_qual_names);
     }
 
-    let root_id = debug_item.unwrap_or(DataItemId::new(0));
-    let has_debug_decl = !plan.debug_decl_pids.is_empty();
-    match (ctx.dialect.base_dialect, has_debug_decl) {
-        (Dialect::Gnu, true) => {
-            widen_debug_item_contents(
-                root_id,
-                max_debug_content_bytes.max(30),
-                &mut ctx.layout.items,
-            );
+    if let Some(root_id) = debug_item {
+        let has_debug_decl = !plan.debug_decl_pids.is_empty();
+        match (ctx.dialect.base_dialect, has_debug_decl) {
+            (Dialect::Gnu | Dialect::Default, true) => {
+                widen_debug_item_contents(
+                    root_id,
+                    max_debug_content_bytes.max(30),
+                    &mut ctx.layout.items,
+                );
+            }
+            (Dialect::Cobol2023, false) => {
+                let sym_75 = ctx.interner.intern("75")?;
+                let sym_76 = ctx.interner.intern("76")?;
+                let odo_spec = configure_cobol2023_debug_item_odo(
+                    root_id,
+                    ctx.scope,
+                    sym_75,
+                    sym_76,
+                    &mut ctx.layout.items,
+                );
+                debug_item = Some(odo_spec.new_root_id);
+                plan.debug_item = Some(odo_spec.new_root_id);
+                plan.cobol2023_dbg_odo = Some(odo_spec);
+            }
+            _ if max_debug_content_bytes > 76 => {
+                widen_debug_item_contents(root_id, max_debug_content_bytes, &mut ctx.layout.items);
+            }
+            _ => {}
         }
-        (Dialect::Cobol2023, false) => {
-            let sym_75 = ctx.interner.intern("75")?;
-            let sym_76 = ctx.interner.intern("76")?;
-            let odo_spec = configure_cobol2023_debug_item_odo(
-                root_id,
-                ctx.scope,
-                sym_75,
-                sym_76,
-                &mut ctx.layout.items,
-            );
-            debug_item = Some(odo_spec.new_root_id);
-            plan.debug_item = Some(odo_spec.new_root_id);
-            plan.cobol2023_dbg_odo = Some(odo_spec);
-        }
-        _ if max_debug_content_bytes > 76 => {
-            widen_debug_item_contents(root_id, max_debug_content_bytes, &mut ctx.layout.items);
-        }
-        _ => {}
     }
 
     let spec = HirM13UnitSpec {
@@ -625,6 +659,123 @@ fn collect_ec_declarative_rule(
     }
 }
 
+/// Returns the human-readable dialect label used in `USE FOR DEBUGGING` conformance diagnostics.
+///
+/// # Arguments
+///
+/// * `dialect` - Active [`coblang_diag::DialectConfig`].
+fn debugging_dialect_label(dialect: &coblang_diag::DialectConfig) -> &'static str {
+    match dialect.base_dialect {
+        Dialect::Cobol85 => "COBOL 85",
+        Dialect::Cobol2002 => "COBOL 2002",
+        Dialect::Cobol2014 => "COBOL 2014",
+        Dialect::Cobol2023 => "COBOL 2023",
+        Dialect::Acu => "ACUCOBOL-GT",
+        Dialect::Ibm => "IBM COBOL",
+        Dialect::MicroFocus => "Micro Focus COBOL",
+        Dialect::Bs2000 => "BS2000 COBOL",
+        Dialect::XOpen => "X/Open COBOL",
+        Dialect::Default | Dialect::Gnu => "GnuCOBOL",
+    }
+}
+
+/// Emits dialect obsolescence or strict non-conformance diagnostics for `USE FOR DEBUGGING` (`syn_misc/0094`).
+///
+/// # Arguments
+///
+/// * `diag_sp` - Span of the final debugging target (or declarative header when empty).
+/// * `ctx` - Active [`UnitLowerCtx`].
+fn emit_use_for_debugging_dialect_check(diag_sp: SourceSpan, ctx: &mut UnitLowerCtx<'_>) {
+    let default_disp = match ctx.dialect.base_dialect {
+        Dialect::Cobol85 | Dialect::Ibm => coblang_diag::FeatureDisposition::Obsolete,
+        Dialect::Acu if ctx.dialect.relaxed_syntax == coblang_diag::RelaxedSyntaxMode::Strict => {
+            coblang_diag::FeatureDisposition::Unconformable
+        }
+        _ => coblang_diag::FeatureDisposition::Ok,
+    };
+    let disp = ctx
+        .dialect
+        .feature_rules
+        .get("use-for-debugging")
+        .copied()
+        .unwrap_or(default_disp);
+    let label = debugging_dialect_label(ctx.dialect);
+    match disp {
+        coblang_diag::FeatureDisposition::Ok | coblang_diag::FeatureDisposition::Ignore => {}
+        coblang_diag::FeatureDisposition::Obsolete => {
+            ctx.sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0002Obsolete,
+                WarningGroup::Obsolete,
+                Some(diag_sp),
+                format!("USE FOR DEBUGGING is obsolete in {label}"),
+            ));
+        }
+        coblang_diag::FeatureDisposition::Archaic => {
+            ctx.sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0002Obsolete,
+                WarningGroup::Archaic,
+                Some(diag_sp),
+                format!("USE FOR DEBUGGING is archaic in {label}"),
+            ));
+        }
+        coblang_diag::FeatureDisposition::Warning => {
+            ctx.sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::DialectExtension,
+                Some(diag_sp),
+                String::from("USE FOR DEBUGGING used"),
+            ));
+        }
+        coblang_diag::FeatureDisposition::Error
+        | coblang_diag::FeatureDisposition::Unconformable => {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(diag_sp),
+                format!("USE FOR DEBUGGING does not conform to {label}"),
+            ));
+        }
+    }
+}
+
+/// Validates deferred procedure targets against `ALL PROCEDURES` and duplicate procedure entries (`syn_misc/0092`).
+///
+/// # Arguments
+///
+/// * `deferred` - Ordered `(ProcedureId, SymbolId, SourceSpan, HirDeclRef)` procedure targets collected across declaratives.
+/// * `seen_all_procs` - Whether any declarative specified `ALL PROCEDURES`.
+/// * `seen_procs` - Duplicate procedure target set.
+/// * `plan` - Output [`UnitDebugInstrumentationPlan`].
+/// * `ctx` - Active [`UnitLowerCtx`].
+fn finalize_debug_proc_targets(
+    deferred: &[(ProcedureId, SymbolId, SourceSpan, HirDeclRef)],
+    seen_all_procs: bool,
+    seen_procs: &mut BTreeSet<ProcedureId>,
+    plan: &mut UnitDebugInstrumentationPlan,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    for &(proc_id, sym, sp, target) in deferred {
+        let orig = ctx.interner.resolve_original(sym).unwrap_or("?");
+        if seen_procs.insert(proc_id) {
+            if seen_all_procs {
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0004UndefinedSymbol,
+                    Some(sp),
+                    format!("DEBUGGING target already specified with ALL PROCEDURES: '{orig}'"),
+                ));
+            } else {
+                let pname = ctx.interner.resolve_canonical(sym).unwrap_or("").to_owned();
+                let _ = plan.proc_hooks.insert(proc_id, (pname, target));
+            }
+        } else {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0004UndefinedSymbol,
+                Some(sp),
+                format!("duplicate DEBUGGING target: '{orig}'"),
+            ));
+        }
+    }
+}
+
 /// Validates and registers a single [`DebugUseTarget`] inside `USE FOR DEBUGGING ON ...`.
 ///
 /// # Arguments
@@ -633,7 +784,7 @@ fn collect_ec_declarative_rule(
 /// * `decl_span` - Enclosing declarative span.
 /// * `target` - Declarative [`HirDeclRef`].
 /// * `seen_all_procs` - Tracks duplicate `ALL PROCEDURES`.
-/// * `seen_procs` - Tracks duplicate procedure targets.
+/// * `deferred_procs` - Ordered deferred procedure target list for post-declarative conflict checking.
 /// * `seen_items` - Tracks duplicate data-item targets.
 /// * `seen_files` - Tracks duplicate file targets.
 /// * `max_content_bytes` - Maximum byte size among monitored items.
@@ -652,7 +803,7 @@ fn resolve_single_debug_target(
     decl_span: SourceSpan,
     target: HirDeclRef,
     seen_all_procs: &mut bool,
-    seen_procs: &mut BTreeSet<ProcedureId>,
+    deferred_procs: &mut Vec<(ProcedureId, SymbolId, SourceSpan, HirDeclRef)>,
     seen_items: &mut BTreeSet<DataItemId>,
     seen_files: &mut BTreeSet<FileConnectorId>,
     max_content_bytes: &mut u32,
@@ -661,7 +812,7 @@ fn resolve_single_debug_target(
 ) {
     match dbg_target {
         DebugUseTarget::AllProcedures(sp) => {
-            if *seen_all_procs || !seen_procs.is_empty() {
+            if *seen_all_procs {
                 ctx.sink.emit(Diagnostic::error(
                     DiagnosticCode::E0004UndefinedSymbol,
                     Some(*sp),
@@ -723,22 +874,7 @@ fn resolve_single_debug_target(
                         ));
                         return;
                     }
-                    let already_dup = !seen_procs.insert(pid);
-                    if *seen_all_procs | already_dup {
-                        let orig = ctx.interner.resolve_original(dref.name.base).unwrap_or("?");
-                        ctx.sink.emit(Diagnostic::error(
-                            DiagnosticCode::E0004UndefinedSymbol,
-                            Some(dref.span),
-                            format!("duplicate DEBUGGING target: '{orig}'"),
-                        ));
-                        return;
-                    }
-                    let pname = ctx
-                        .interner
-                        .resolve_canonical(dref.name.base)
-                        .unwrap_or("")
-                        .to_owned();
-                    plan.proc_hooks.insert(pid, (pname, target));
+                    deferred_procs.push((pid, dref.name.base, dref.span, target));
                     return;
                 }
             }
@@ -882,10 +1018,17 @@ fn register_debug_data_item(
         return;
     }
     if !seen_items.insert(id) {
+        let decl_orig = ctx
+            .layout
+            .items
+            .get(id.as_u32() as usize)
+            .and_then(|it| it.name)
+            .and_then(|s| ctx.interner.resolve_original(s).ok())
+            .unwrap_or(&orig);
         ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0004UndefinedSymbol,
             Some(dref.span),
-            format!("duplicate DEBUGGING target: '{orig}'"),
+            format!("duplicate DEBUGGING target: '{decl_orig}'"),
         ));
         return;
     }
@@ -1325,12 +1468,46 @@ pub(crate) fn validate_declarative_proc_ref(
             ));
         }
         (DeclarativeRegion::InDeclaratives, _) if tid < normal_proc_cnt => {
-            ctx.sink.emit(Diagnostic::warning(
-                DiagnosticCode::W0006GeneralWarning,
-                WarningGroup::DialectExtension,
-                Some(span),
-                format!("'{orig}' is not in DECLARATIVES"),
-            ));
+            let strict_iso = matches!(
+                ctx.dialect.base_dialect,
+                Dialect::Cobol85 | Dialect::Cobol2002 | Dialect::Cobol2014 | Dialect::Cobol2023
+            ) && ctx.dialect.explicit_relax_syntax
+                != coblang_diag::ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
+            let disp = ctx
+                .dialect
+                .feature_rules
+                .get("reference-out-of-declaratives")
+                .copied()
+                .unwrap_or(if strict_iso {
+                    coblang_diag::FeatureDisposition::Error
+                } else {
+                    coblang_diag::FeatureDisposition::Warning
+                });
+            let msg = format!("'{orig}' is not in DECLARATIVES");
+            match disp {
+                coblang_diag::FeatureDisposition::Ok | coblang_diag::FeatureDisposition::Ignore => {
+                }
+                coblang_diag::FeatureDisposition::Error
+                | coblang_diag::FeatureDisposition::Unconformable => {
+                    ctx.sink.emit(Diagnostic::error(
+                        DiagnosticCode::E0008TypeMismatch,
+                        Some(span),
+                        msg,
+                    ));
+                }
+                coblang_diag::FeatureDisposition::Warning
+                | coblang_diag::FeatureDisposition::Archaic
+                | coblang_diag::FeatureDisposition::Obsolete => {
+                    if !ctx.dialect.feature_rules.contains_key("__wno_dialect") {
+                        ctx.sink.emit(Diagnostic::warning(
+                            DiagnosticCode::W0006GeneralWarning,
+                            WarningGroup::Others,
+                            Some(span),
+                            msg,
+                        ));
+                    }
+                }
+            }
         }
         _ => {}
     }
@@ -2346,6 +2523,229 @@ fn resolve_site_debug_name(
         .unwrap_or_else(|| String::from(dname))
 }
 
+/// Returns `true` when `proc_div` contains `RAISE`, `SET LAST EXCEPTION TO OFF`, or `FUNCTION EXCEPTION-*`.
+///
+/// # Arguments
+///
+/// * `proc_div` - Unit [`ProcedureDivision`].
+/// * `interner` - Shared [`coblang_diag::SymbolInterner`].
+#[must_use]
+pub(crate) fn proc_div_observes_last_exception(
+    proc_div: &ProcedureDivision,
+    interner: &coblang_diag::SymbolInterner,
+) -> bool {
+    let all_sents = proc_div
+        .initial_sentences
+        .iter()
+        .chain(proc_div.paragraphs.iter().flat_map(|p| &p.sentences))
+        .chain(proc_div.sections.iter().flat_map(|s| {
+            s.initial_sentences
+                .iter()
+                .chain(s.paragraphs.iter().flat_map(|p| &p.sentences))
+        }))
+        .chain(proc_div.declaratives.iter().flat_map(|d| {
+            d.initial_sentences
+                .iter()
+                .chain(d.paragraphs.iter().flat_map(|p| &p.sentences))
+        }));
+    all_sents
+        .flat_map(|sent| &sent.statements)
+        .any(|stmt| stmt_observes_last_exception(stmt, interner))
+}
+
+/// Returns `true` when `stmt` or any nested statement/expression observes `LAST EXCEPTION`.
+///
+/// # Arguments
+///
+/// * `stmt` - Inspected [`Stmt`].
+/// * `interner` - Shared [`coblang_diag::SymbolInterner`].
+#[must_use]
+fn stmt_observes_last_exception(stmt: &Stmt, interner: &coblang_diag::SymbolInterner) -> bool {
+    match stmt {
+        Stmt::Raise { .. } => true,
+        Stmt::Set { actions, .. } => actions.iter().any(|a| {
+            matches!(a, coblang_syntax::ast::SetAction::LastExceptionOff)
+                || match a {
+                    coblang_syntax::ast::SetAction::ToValue { value, .. }
+                    | coblang_syntax::ast::SetAction::ToEntry { entry: value, .. }
+                    | coblang_syntax::ast::SetAction::StepIndex { amount: value, .. } => {
+                        expr_observes_last_exception(value, interner)
+                    }
+                    _ => false,
+                }
+        }),
+        Stmt::Display { operands, .. } => operands
+            .iter()
+            .any(|e| expr_observes_last_exception(e, interner)),
+        Stmt::Move { source, .. } => expr_observes_last_exception(source, interner),
+        Stmt::Compute {
+            expr, size_error, ..
+        } => {
+            expr_observes_last_exception(expr, interner)
+                || size_error
+                    .on_size_error
+                    .iter()
+                    .chain(&size_error.not_on_size_error)
+                    .any(|s| stmt_observes_last_exception(s, interner))
+        }
+        Stmt::If {
+            condition,
+            then_body,
+            else_body,
+            ..
+        } => {
+            cond_observes_last_exception(condition, interner)
+                || then_body
+                    .iter()
+                    .chain(else_body)
+                    .any(|s| stmt_observes_last_exception(s, interner))
+        }
+        Stmt::Evaluate {
+            subjects,
+            branches,
+            when_other,
+            ..
+        } => {
+            subjects.iter().any(|sub| match sub {
+                coblang_syntax::ast::EvaluateSubject::Expr(e) => {
+                    expr_observes_last_exception(e, interner)
+                }
+                coblang_syntax::ast::EvaluateSubject::Condition(c) => {
+                    cond_observes_last_exception(c, interner)
+                }
+            }) || branches.iter().any(|wb| {
+                wb.body
+                    .iter()
+                    .any(|s| stmt_observes_last_exception(s, interner))
+            }) || when_other
+                .iter()
+                .any(|s| stmt_observes_last_exception(s, interner))
+        }
+        Stmt::PerformInline { control, body, .. } => {
+            perform_ctrl_observes_last_exception(control, interner)
+                || body
+                    .iter()
+                    .any(|s| stmt_observes_last_exception(s, interner))
+        }
+        Stmt::Call { handlers, .. } => handlers
+            .on_event
+            .iter()
+            .chain(&handlers.not_on_event)
+            .any(|s| stmt_observes_last_exception(s, interner)),
+        _ => false,
+    }
+}
+
+/// Returns `true` when `ctrl` contains `FUNCTION EXCEPTION-*`.
+///
+/// # Arguments
+///
+/// * `ctrl` - Inspected [`PerformControl`].
+/// * `interner` - Shared [`coblang_diag::SymbolInterner`].
+#[must_use]
+fn perform_ctrl_observes_last_exception(
+    ctrl: &PerformControl,
+    interner: &coblang_diag::SymbolInterner,
+) -> bool {
+    match ctrl {
+        PerformControl::Once => false,
+        PerformControl::Times(e) => expr_observes_last_exception(e, interner),
+        PerformControl::Until { condition, .. } => {
+            cond_observes_last_exception(condition, interner)
+        }
+        PerformControl::Varying { clauses, .. } => clauses.iter().any(|c| {
+            expr_observes_last_exception(&c.from, interner)
+                || expr_observes_last_exception(&c.by, interner)
+                || cond_observes_last_exception(&c.until, interner)
+        }),
+    }
+}
+
+/// Returns `true` when `cond` references `FUNCTION EXCEPTION-*`.
+///
+/// # Arguments
+///
+/// * `cond` - Inspected [`Condition`].
+/// * `interner` - Shared [`coblang_diag::SymbolInterner`].
+#[must_use]
+fn cond_observes_last_exception(cond: &Condition, interner: &coblang_diag::SymbolInterner) -> bool {
+    match cond {
+        Condition::Relation { subject, rhs, .. } => {
+            expr_observes_last_exception(subject, interner)
+                || abbrev_rhs_observes_last_exception(rhs, interner)
+        }
+        Condition::ClassCheck { subject, .. } | Condition::SignCheck { subject, .. } => {
+            expr_observes_last_exception(subject, interner)
+        }
+        Condition::Not { inner, .. } => cond_observes_last_exception(inner, interner),
+        Condition::And { lhs, rhs, .. } | Condition::Or { lhs, rhs, .. } => {
+            cond_observes_last_exception(lhs, interner)
+                || cond_observes_last_exception(rhs, interner)
+        }
+        Condition::ConditionRef(_)
+        | Condition::OmittedCheck { .. }
+        | Condition::BooleanConst { .. } => false,
+    }
+}
+
+/// Returns `true` when `rhs` references `FUNCTION EXCEPTION-*`.
+///
+/// # Arguments
+///
+/// * `rhs` - Inspected [`coblang_syntax::ast::AbbrevRhs`].
+/// * `interner` - Shared [`coblang_diag::SymbolInterner`].
+#[must_use]
+fn abbrev_rhs_observes_last_exception(
+    rhs: &coblang_syntax::ast::AbbrevRhs,
+    interner: &coblang_diag::SymbolInterner,
+) -> bool {
+    match rhs {
+        coblang_syntax::ast::AbbrevRhs::Leaf { object, .. } => {
+            expr_observes_last_exception(object, interner)
+        }
+        coblang_syntax::ast::AbbrevRhs::Binary { lhs, rhs, .. } => {
+            abbrev_rhs_observes_last_exception(lhs, interner)
+                || abbrev_rhs_observes_last_exception(rhs, interner)
+        }
+    }
+}
+
+/// Returns `true` when `expr` invokes `FUNCTION EXCEPTION-*`.
+///
+/// # Arguments
+///
+/// * `expr` - Inspected [`Expr`].
+/// * `interner` - Shared [`coblang_diag::SymbolInterner`].
+#[must_use]
+fn expr_observes_last_exception(expr: &Expr, interner: &coblang_diag::SymbolInterner) -> bool {
+    match expr {
+        Expr::FunctionCall { name, args, .. } => {
+            interner
+                .resolve_canonical(*name)
+                .is_ok_and(|nm| nm.starts_with("EXCEPTION-"))
+                || args.iter().any(|a| match a {
+                    SubscriptItem::Expr(e) => expr_observes_last_exception(e, interner),
+                    SubscriptItem::AllWildcard(_) => false,
+                })
+        }
+        Expr::Unary { operand, .. } => expr_observes_last_exception(operand, interner),
+        Expr::Binary { lhs, rhs, .. } => {
+            expr_observes_last_exception(lhs, interner)
+                || expr_observes_last_exception(rhs, interner)
+        }
+        Expr::Data(dref) => {
+            interner
+                .resolve_canonical(dref.name.base)
+                .is_ok_and(|nm| nm == "EXCEPTION-OBJECT")
+                || dref.subscripts.iter().any(|s| match s {
+                    SubscriptItem::Expr(e) => expr_observes_last_exception(e, interner),
+                    SubscriptItem::AllWildcard(_) => false,
+                })
+        }
+        Expr::Literal { .. } | Expr::InlineInvoke { .. } => false,
+    }
+}
+
 /// Walks all non-declarative sentences in `proc_div` to record site-qualified `DEBUG-NAME` strings
 /// (`"BASE OF Q1 OF Q2"`) for every [`DataRef`] carrying `OF`/`IN` qualifiers.
 ///
@@ -2931,7 +3331,9 @@ fn collect_stmt_data_hooks(
                 | coblang_hir::HirPointerValue::StepBytes { amount: e, .. } => {
                     collect_expr_reads(e, plan, reads);
                 }
-                coblang_hir::HirPointerValue::Null => {}
+                coblang_hir::HirPointerValue::Null
+                | coblang_hir::HirPointerValue::FileFhFcd(_)
+                | coblang_hir::HirPointerValue::FileFhKeydef(_) => {}
             }
             for tgt in &spec.targets {
                 match tgt {
@@ -3207,23 +3609,37 @@ fn push_scratch_item_place(
     }
 }
 
-/// Allocates reusable `WorkingStorage` scratch items for `**`/`/` `EC-SIZE-*` hoisting on `Gnu` units.
+/// Allocates reusable `WorkingStorage` scratch items for `**`/`/` `EC-SIZE-*` hoisting on `Gnu`/`Cobol2023` units.
 ///
 /// # Arguments
 ///
 /// * `ctx` - Active [`UnitLowerCtx`].
+/// * `observes_ec` - Whether the unit has `EC-*` declaratives, `>>TURN`/`-fec=`, `RAISE`, or `EXCEPTION-*` intrinsics.
 ///
 /// # Errors
 ///
 /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
 fn allocate_arith_ec_scratch_pool(
     ctx: &mut UnitLowerCtx<'_>,
+    observes_ec: bool,
 ) -> Result<Option<ArithEcScratchPool>> {
-    if !matches!(ctx.dialect.base_dialect, Dialect::Gnu | Dialect::Cobol2023) {
+    if !matches!(
+        ctx.dialect.base_dialect,
+        Dialect::Gnu | Dialect::Default | Dialect::Cobol2023
+    ) {
         return Ok(None);
     }
-    let is_cobol2023 = ctx.dialect.base_dialect == Dialect::Cobol2023;
-    let digits = coblang_common::DigitCount::try_new(27).unwrap_or(coblang_common::DigitCount::ONE);
+    if ctx.dialect.base_dialect == Dialect::Cobol2023 && !observes_ec {
+        return Ok(None);
+    }
+    let dialect_mode = if ctx.dialect.base_dialect == Dialect::Cobol2023 {
+        ArithEcDialectMode::Cobol2023
+    } else if crate::lower_hir::is_arithmetic_osvs(ctx.dialect) {
+        ArithEcDialectMode::GnuOsVs
+    } else {
+        ArithEcDialectMode::GnuStandard
+    };
+    let digits = coblang_common::DigitCount::try_new(38).unwrap_or(coblang_common::DigitCount::ONE);
     let scale = ScaleFactor::try_new(9).unwrap_or(ScaleFactor::ZERO);
     let dec_ty = HirType::PackedDecimal {
         digits,
@@ -3243,7 +3659,7 @@ fn allocate_arith_ec_scratch_pool(
             &mut ctx.layout.items,
             ctx.scope,
             dec_ty.clone(),
-            14,
+            20,
             synth_span,
         ));
     }
@@ -3259,7 +3675,7 @@ fn allocate_arith_ec_scratch_pool(
     let loc_sym = ctx.interner.intern(&ctx.unit_orig_name)?;
     let mut pow10_syms = Vec::new();
     let mut neg_pow10_syms = Vec::new();
-    if is_cobol2023 {
+    if dialect_mode == ArithEcDialectMode::Cobol2023 {
         pow10_syms.reserve(19);
         neg_pow10_syms.reserve(19);
         let mut cur = 1_u128;
@@ -3278,7 +3694,7 @@ fn allocate_arith_ec_scratch_pool(
         sym_one,
         sym_compute,
         loc_sym,
-        is_cobol2023,
+        dialect_mode,
         pow10_syms,
         neg_pow10_syms,
     }))
@@ -3488,7 +3904,7 @@ fn hoist_arith_ec_block(
                         );
                     }
                 }
-                if pool.is_cobol2023
+                if (pool.dialect_mode == ArithEcDialectMode::Cobol2023)
                     & on_size_error.is_empty()
                     & not_on_size_error.is_empty()
                     & !expr_uses_float_place(&expr)
@@ -3716,8 +4132,10 @@ fn hoist_cond_pow_div(
         coblang_hir::HirCondition::Compare { lhs, rhs, .. } => {
             hoist_places_in_expr(lhs, span, proc_lbl, pool, next_slot, pre);
             hoist_places_in_expr(rhs, span, proc_lbl, pool, next_slot, pre);
-            hoist_subexpr_pow_div(lhs, proc_lbl, pool, next_slot, false, pre);
-            hoist_subexpr_pow_div(rhs, proc_lbl, pool, next_slot, false, pre);
+            if pool.dialect_mode != ArithEcDialectMode::GnuOsVs {
+                hoist_subexpr_pow_div(lhs, proc_lbl, pool, next_slot, false, pre);
+                hoist_subexpr_pow_div(rhs, proc_lbl, pool, next_slot, false, pre);
+            }
         }
         coblang_hir::HirCondition::Not(inner) => {
             hoist_cond_pow_div(inner, span, proc_lbl, pool, next_slot, pre);
@@ -3761,7 +4179,15 @@ fn hoist_place_subs_and_refmod(
                 span,
             });
             hoist_places_in_expr(sub_e, span, proc_lbl, pool, next_slot, pre);
-            hoist_subexpr_pow_div(sub_e, proc_lbl, pool, next_slot, true, pre);
+            hoist_subexpr_pow_div_with_span(
+                sub_e,
+                Some(span),
+                proc_lbl,
+                pool,
+                next_slot,
+                true,
+                pre,
+            );
             let t_sub = next_scratch_dec(pool, next_slot, span);
             pre.push(HirStmt::AssignArith {
                 targets: vec![(t_sub.clone(), HirRounding::Truncate)],
@@ -3793,13 +4219,29 @@ fn hoist_place_subs_and_refmod(
     if let Some(rm) = &mut pl.refmod {
         if expr_has_pow_or_div(&rm.offset) {
             hoist_places_in_expr(&mut rm.offset, span, proc_lbl, pool, next_slot, pre);
-            hoist_subexpr_pow_div(&mut rm.offset, proc_lbl, pool, next_slot, false, pre);
+            hoist_subexpr_pow_div_with_span(
+                &mut rm.offset,
+                Some(span),
+                proc_lbl,
+                pool,
+                next_slot,
+                false,
+                pre,
+            );
         }
         if let Some(len_e) = &mut rm.length
             && expr_has_pow_or_div(len_e)
         {
             hoist_places_in_expr(len_e, span, proc_lbl, pool, next_slot, pre);
-            hoist_subexpr_pow_div(len_e, proc_lbl, pool, next_slot, false, pre);
+            hoist_subexpr_pow_div_with_span(
+                len_e,
+                Some(span),
+                proc_lbl,
+                pool,
+                next_slot,
+                false,
+                pre,
+            );
         }
     }
 }
@@ -3814,12 +4256,35 @@ fn hoist_place_subs_and_refmod(
 /// * `next_slot` - Mutable scratch slot cursor.
 /// * `set_sub_flag` - `true` when hoisting inside a table subscript (`1` fallback on non-fatal `EC-SIZE-*`).
 /// * `pre` - Output hoisted [`HirStmt`] accumulator.
+fn hoist_subexpr_pow_div(
+    expr: &mut HirExpr,
+    proc_lbl: &str,
+    pool: &ArithEcScratchPool,
+    next_slot: &mut usize,
+    set_sub_flag: bool,
+    pre: &mut Vec<HirStmt>,
+) {
+    hoist_subexpr_pow_div_with_span(expr, None, proc_lbl, pool, next_slot, set_sub_flag, pre);
+}
+
+/// Evaluates `Pow` and `Div` subtrees with an optional statement-level `override_span` for diagnostics.
+///
+/// # Arguments
+///
+/// * `expr` - Mutable [`HirExpr`] subtree.
+/// * `override_span` - Optional statement start [`SourceSpan`] overriding inner operator spans.
+/// * `proc_lbl` - Enclosing paragraph/section label.
+/// * `pool` - Unit [`ArithEcScratchPool`].
+/// * `next_slot` - Mutable scratch slot cursor.
+/// * `set_sub_flag` - `true` when hoisting inside a table subscript.
+/// * `pre` - Output hoisted [`HirStmt`] accumulator.
 #[expect(
     clippy::too_many_lines,
     reason = "Handles Pow (0**0, 0**neg, neg**frac) and Div (x/0) hoisting with CheckException dispatch."
 )]
-fn hoist_subexpr_pow_div(
+fn hoist_subexpr_pow_div_with_span(
     expr: &mut HirExpr,
+    override_span: Option<SourceSpan>,
     proc_lbl: &str,
     pool: &ArithEcScratchPool,
     next_slot: &mut usize,
@@ -3833,10 +4298,26 @@ fn hoist_subexpr_pow_div(
             rhs,
             span: expr_span,
         } => {
-            let span = *expr_span;
+            let span = override_span.unwrap_or(*expr_span);
             let op_val = *op;
-            hoist_subexpr_pow_div(lhs, proc_lbl, pool, next_slot, set_sub_flag, pre);
-            hoist_subexpr_pow_div(rhs, proc_lbl, pool, next_slot, set_sub_flag, pre);
+            hoist_subexpr_pow_div_with_span(
+                lhs,
+                override_span,
+                proc_lbl,
+                pool,
+                next_slot,
+                set_sub_flag,
+                pre,
+            );
+            hoist_subexpr_pow_div_with_span(
+                rhs,
+                override_span,
+                proc_lbl,
+                pool,
+                next_slot,
+                set_sub_flag,
+                pre,
+            );
             let t_a = next_scratch_dec(pool, next_slot, span);
             let t_b = next_scratch_dec(pool, next_slot, span);
             let t_res = next_scratch_dec(pool, next_slot, span);
@@ -3976,11 +4457,35 @@ fn hoist_subexpr_pow_div(
             *expr = HirExpr::Place(t_res);
         }
         HirExpr::Binary { lhs, rhs, .. } => {
-            hoist_subexpr_pow_div(lhs, proc_lbl, pool, next_slot, set_sub_flag, pre);
-            hoist_subexpr_pow_div(rhs, proc_lbl, pool, next_slot, set_sub_flag, pre);
+            hoist_subexpr_pow_div_with_span(
+                lhs,
+                override_span,
+                proc_lbl,
+                pool,
+                next_slot,
+                set_sub_flag,
+                pre,
+            );
+            hoist_subexpr_pow_div_with_span(
+                rhs,
+                override_span,
+                proc_lbl,
+                pool,
+                next_slot,
+                set_sub_flag,
+                pre,
+            );
         }
         HirExpr::Neg(operand) => {
-            hoist_subexpr_pow_div(operand, proc_lbl, pool, next_slot, set_sub_flag, pre);
+            hoist_subexpr_pow_div_with_span(
+                operand,
+                override_span,
+                proc_lbl,
+                pool,
+                next_slot,
+                set_sub_flag,
+                pre,
+            );
         }
         _ => {}
     }
@@ -4066,6 +4571,16 @@ fn collect_stmt_alt_entry_names(
 /// * `p_name` - Procedure identifier string.
 #[must_use]
 fn is_synth_alt_entry_para(p_name: &str) -> bool {
+    p_name.starts_with("__COBLANG_ALT_ENTRY_") && !p_name.starts_with("__COBLANG_ALT_ENTRY_GOTO_")
+}
+
+/// Returns `true` if `p_name` is a compiler-synthesized `ENTRY` or `ENTRY FOR GO TO` paragraph.
+///
+/// # Arguments
+///
+/// * `p_name` - Procedure identifier string.
+#[must_use]
+fn is_any_synth_entry_para(p_name: &str) -> bool {
     p_name.starts_with("__COBLANG_ALT_ENTRY_")
 }
 
@@ -4282,13 +4797,6 @@ fn apply_prof_instrumentation(
                 first_body_span,
             ));
         }
-        if norm_len == 0 {
-            new_entry.push(make_rt_hook_stmt(
-                String::from("PROF:LEAVE:0:1"),
-                String::from("\t\t"),
-                first_body_span,
-            ));
-        }
     }
     *entry_stmts = new_entry;
 
@@ -4406,13 +4914,6 @@ fn apply_prof_instrumentation(
                     para_span,
                 ));
             }
-        }
-        if idx + 1 == norm_len {
-            p_body.push(make_rt_hook_stmt(
-                String::from("PROF:LEAVE:0:1"),
-                String::from("\t\t"),
-                para_span,
-            ));
         }
         para.statements = p_body;
     }
@@ -4714,17 +5215,38 @@ fn apply_trace_instrumentation(
     plan: &UnitDebugInstrumentationPlan,
     hook_prefix: &str,
 ) {
+    let first_body_span = entry_stmts
+        .iter()
+        .find(|s| is_user_entry_stmt(s))
+        .map(stmt_primary_span)
+        .or_else(|| {
+            procedures
+                .iter()
+                .take(normal_proc_cnt as usize)
+                .next()
+                .map(|p| p.span)
+        })
+        .unwrap_or(plan.unit_decl_span);
     let orig_entry = std::mem::take(entry_stmts);
     let mut new_entry = vec![make_rt_hook_stmt(
         format!("{hook_prefix}TOGGLE:2"),
         String::new(),
         plan.unit_decl_span,
     )];
-    if plan.trace_stmts {
-        new_entry.extend(instrument_trace_stmt_block(orig_entry));
+    if let Some(decl_sp) = plan.decl_anchor_span {
+        new_entry.push(make_rt_hook_stmt(
+            format!("{hook_prefix}MOD_ENTRY_DECL"),
+            plan.unit_orig_name.clone(),
+            decl_sp,
+        ));
     } else {
-        new_entry.extend(orig_entry);
+        new_entry.push(make_rt_hook_stmt(
+            format!("{hook_prefix}EV:0"),
+            plan.unit_orig_name.clone(),
+            first_body_span,
+        ));
     }
+    new_entry.extend(instrument_trace_stmt_block(orig_entry, plan, hook_prefix));
     *entry_stmts = new_entry;
 
     for para in procedures.iter_mut().take(normal_proc_cnt as usize) {
@@ -4735,7 +5257,7 @@ fn apply_trace_instrumentation(
             .unwrap_or_default();
         let orig_body = std::mem::take(&mut para.statements);
         let mut p_body = Vec::new();
-        if !is_synth_alt_entry_para(&p_orig) {
+        if !is_any_synth_entry_para(&p_orig) {
             let kind_id = if para.kind == coblang_hir::HirProcKind::SectionHeader {
                 1
             } else {
@@ -4747,11 +5269,7 @@ fn apply_trace_instrumentation(
                 para.span,
             ));
         }
-        if plan.trace_stmts {
-            p_body.extend(instrument_trace_stmt_block(orig_body));
-        } else {
-            p_body.extend(orig_body);
-        }
+        p_body.extend(instrument_trace_stmt_block(orig_body, plan, hook_prefix));
         para.statements = p_body;
     }
 }
@@ -4807,7 +5325,7 @@ fn resolve_unit_trace_modes(
         }
         for nm in &rec.exception_names {
             let up = nm.trim().to_ascii_uppercase();
-            if up == "TRACE" {
+            if matches!(up.as_str(), "TRACE" | "COB-TRACE") {
                 match rec.state {
                     TurnCheckingState::Disabled => {
                         trace_procs = false;
@@ -4873,9 +5391,35 @@ pub(crate) fn make_trace_auto_guard(enabled: bool, span: SourceSpan) -> HirStmt 
     )
 }
 
-/// Lowers `stmts` via [`crate::lower_hir::lower_stmt_slice`] while preserving `READY TRACE`,
-/// `RESET TRACE`, and `CONTINUE` spans (`Stmt::Continue { after_seconds: None, .. }`) when
-/// `-ftrace` or `-ftraceall` is active.
+/// Appends a `TRACE:CONT:{0|1}` or `TRACE:SET_CONT:0` hook for `Stmt::Continue { after_seconds: None, .. }`.
+///
+/// # Arguments
+///
+/// * `span` - Span of the `CONTINUE`, `READY TRACE`, or `RESET TRACE` statement.
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Active [`UnitLowerCtx`].
+pub(crate) fn emit_continue_trace_hook_if_needed(
+    span: SourceSpan,
+    out: &mut Vec<HirStmt>,
+    ctx: &UnitLowerCtx<'_>,
+) {
+    let trace_p = unit_may_trace_procs(ctx);
+    let set_notrace =
+        ctx.dialect.feature_rules.get("set-notrace") == Some(&coblang_diag::FeatureDisposition::Ok);
+    if !trace_p && set_notrace {
+        return;
+    }
+    let trace_s = trace_p && unit_may_trace_stmts(ctx);
+    let cont_tag = if trace_p {
+        format!("TRACE:CONT:{}", u8::from(trace_s))
+    } else {
+        String::from("TRACE:SET_CONT:0")
+    };
+    out.push(make_rt_hook_stmt(cont_tag, String::new(), span));
+}
+
+/// Lowers `stmts` via [`crate::lower_hir::lower_stmt_slice`] (`Stmt::Continue` trace hooks are
+/// emitted uniformly inside `lower_flow_or_display_partition`).
 ///
 /// # Arguments
 ///
@@ -4887,59 +5431,43 @@ pub(crate) fn lower_stmt_slice_with_trace_cont(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
-    let trace_p = unit_may_trace_procs(ctx);
-    let set_notrace =
-        ctx.dialect.feature_rules.get("set-notrace") == Some(&coblang_diag::FeatureDisposition::Ok);
-    if !trace_p
-        && (set_notrace
-            || !stmts.iter().any(|st| {
-                matches!(
-                    st,
-                    Stmt::Continue {
-                        after_seconds: None,
-                        ..
-                    }
-                )
-            }))
-    {
-        crate::lower_hir::lower_stmt_slice(stmts, out, ctx);
-        return;
-    }
-    let trace_s = trace_p && unit_may_trace_stmts(ctx);
-    let cont_tag = if trace_p {
-        format!("TRACE:CONT:{}", u8::from(trace_s))
-    } else {
-        String::from("TRACE:SET_CONT:0")
-    };
-    for stmt in stmts {
-        crate::lower_hir::lower_stmt_slice(std::slice::from_ref(stmt), out, ctx);
-        if let Stmt::Continue {
-            after_seconds: None,
-            span,
-        } = stmt
-        {
-            out.push(make_rt_hook_stmt(cont_tag.clone(), String::new(), *span));
-        }
-    }
+    crate::lower_hir::lower_stmt_slice(stmts, out, ctx);
 }
 
-/// Emits `TRACE:EV:3` verb trace events before executable statements under `-ftraceall`.
+/// Instruments `stmts` with `Entry:` (`AltEntry`), `Exit:` (`GOBACK`/`EXIT PROGRAM`), and `-ftraceall` verb events.
 ///
 /// # Arguments
 ///
 /// * `stmts` - Input [`HirStmt`] block.
-fn instrument_trace_stmt_block(stmts: Vec<HirStmt>) -> Vec<HirStmt> {
-    let mut auto_emit = true;
-    instrument_trace_stmt_block_inner(stmts, &mut auto_emit)
+/// * `plan` - Unit [`UnitDebugInstrumentationPlan`].
+/// * `hook_prefix` - `"TRACE:"` or `"TRACE:SET_"`.
+fn instrument_trace_stmt_block(
+    stmts: Vec<HirStmt>,
+    plan: &UnitDebugInstrumentationPlan,
+    hook_prefix: &str,
+) -> Vec<HirStmt> {
+    let mut auto_emit = plan.trace_stmts;
+    instrument_trace_stmt_block_inner(stmts, plan, hook_prefix, &mut auto_emit)
 }
 
-/// Recursively instruments `stmts` for `-ftraceall`, honoring `TRACE:AUTO:{0|1}` guards.
+/// Recursively instruments `stmts` for `-ftrace` / `-ftraceall`, honoring `TRACE:AUTO:{0|1}` guards.
 ///
 /// # Arguments
 ///
 /// * `stmts` - Input [`HirStmt`] block.
+/// * `plan` - Unit [`UnitDebugInstrumentationPlan`].
+/// * `hook_prefix` - `"TRACE:"` or `"TRACE:SET_"`.
 /// * `auto_emit` - Mutable auto-trace state toggled by `TRACE:AUTO:{0|1}` markers.
-fn instrument_trace_stmt_block_inner(stmts: Vec<HirStmt>, auto_emit: &mut bool) -> Vec<HirStmt> {
+#[expect(
+    clippy::too_many_lines,
+    reason = "Walks nested control-flow and inline exception/size-error handler blocks for trace instrumentation."
+)]
+fn instrument_trace_stmt_block_inner(
+    stmts: Vec<HirStmt>,
+    plan: &UnitDebugInstrumentationPlan,
+    hook_prefix: &str,
+    auto_emit: &mut bool,
+) -> Vec<HirStmt> {
     let mut out = Vec::with_capacity(stmts.len() * 2);
     for stmt in stmts {
         if let HirStmt::DebugTrace(ref dt) = stmt {
@@ -4948,14 +5476,14 @@ fn instrument_trace_stmt_block_inner(stmts: Vec<HirStmt>, auto_emit: &mut bool) 
                 continue;
             }
             if dt.line_text == "__M13_RT__:TRACE:AUTO:1" {
-                *auto_emit = true;
+                *auto_emit = plan.trace_stmts;
                 continue;
             }
         }
         match stmt {
             HirStmt::Sentence { body, span } => {
                 out.push(HirStmt::Sentence {
-                    body: instrument_trace_stmt_block_inner(body, auto_emit),
+                    body: instrument_trace_stmt_block_inner(body, plan, hook_prefix, auto_emit),
                     span,
                 });
             }
@@ -4965,19 +5493,23 @@ fn instrument_trace_stmt_block_inner(stmts: Vec<HirStmt>, auto_emit: &mut bool) 
                 else_body,
                 span,
             } => {
-                if *auto_emit {
-                    out.push(make_rt_hook_stmt(
-                        String::from("TRACE:EV:3"),
-                        String::from("IF"),
-                        span,
-                    ));
-                }
+                maybe_push_auto_trace_verb(plan, *auto_emit, hook_prefix, "IF", span, &mut out);
                 let mut then_auto = *auto_emit;
                 let mut else_auto = *auto_emit;
                 out.push(HirStmt::If {
                     cond,
-                    then_body: instrument_trace_stmt_block_inner(then_body, &mut then_auto),
-                    else_body: instrument_trace_stmt_block_inner(else_body, &mut else_auto),
+                    then_body: instrument_trace_stmt_block_inner(
+                        then_body,
+                        plan,
+                        hook_prefix,
+                        &mut then_auto,
+                    ),
+                    else_body: instrument_trace_stmt_block_inner(
+                        else_body,
+                        plan,
+                        hook_prefix,
+                        &mut else_auto,
+                    ),
                     span,
                 });
             }
@@ -4995,18 +5527,149 @@ fn instrument_trace_stmt_block_inner(stmts: Vec<HirStmt>, auto_emit: &mut bool) 
                     kind,
                     test_before,
                     until,
-                    body: instrument_trace_stmt_block_inner(body, &mut body_auto),
-                    cycle_step: instrument_trace_stmt_block_inner(cycle_step, &mut step_auto),
+                    body: instrument_trace_stmt_block_inner(
+                        body,
+                        plan,
+                        hook_prefix,
+                        &mut body_auto,
+                    ),
+                    cycle_step: instrument_trace_stmt_block_inner(
+                        cycle_step,
+                        plan,
+                        hook_prefix,
+                        &mut step_auto,
+                    ),
                     span,
                 });
             }
-            other => {
-                if *auto_emit && let Some(vname) = trace_verb_label(&other) {
+            HirStmt::AltEntry(spec) => {
+                let ent_orig = plan
+                    .alt_entry_names
+                    .get(&spec.entry_name)
+                    .cloned()
+                    .unwrap_or_default();
+                let ent_cmd = if plan.trace_stmts {
+                    format!("{hook_prefix}EV:0")
+                } else {
+                    format!("{hook_prefix}EV_CUR:0")
+                };
+                let ent_sp = spec.span;
+                out.push(HirStmt::AltEntry(spec));
+                out.push(make_rt_hook_stmt(ent_cmd, ent_orig, ent_sp));
+            }
+            HirStmt::AssignArith {
+                targets,
+                expr,
+                on_size_error,
+                not_on_size_error,
+                span,
+            } => {
+                maybe_push_auto_trace_verb(
+                    plan,
+                    *auto_emit,
+                    hook_prefix,
+                    "COMPUTE",
+                    span,
+                    &mut out,
+                );
+                let mut se_auto = plan.trace_stmts;
+                let mut nse_auto = plan.trace_stmts;
+                out.push(HirStmt::AssignArith {
+                    targets,
+                    expr,
+                    on_size_error: instrument_trace_stmt_block_inner(
+                        on_size_error,
+                        plan,
+                        hook_prefix,
+                        &mut se_auto,
+                    ),
+                    not_on_size_error: instrument_trace_stmt_block_inner(
+                        not_on_size_error,
+                        plan,
+                        hook_prefix,
+                        &mut nse_auto,
+                    ),
+                    span,
+                });
+            }
+            HirStmt::DivideRemainder(mut spec) => {
+                maybe_push_auto_trace_verb(
+                    plan,
+                    *auto_emit,
+                    hook_prefix,
+                    "COMPUTE",
+                    spec.span,
+                    &mut out,
+                );
+                let mut se_auto = plan.trace_stmts;
+                let mut nse_auto = plan.trace_stmts;
+                spec.on_size_error = instrument_trace_stmt_block_inner(
+                    spec.on_size_error,
+                    plan,
+                    hook_prefix,
+                    &mut se_auto,
+                );
+                spec.not_on_size_error = instrument_trace_stmt_block_inner(
+                    spec.not_on_size_error,
+                    plan,
+                    hook_prefix,
+                    &mut nse_auto,
+                );
+                out.push(HirStmt::DivideRemainder(spec));
+            }
+            HirStmt::Call(mut spec) => {
+                maybe_push_auto_trace_verb(
+                    plan,
+                    *auto_emit,
+                    hook_prefix,
+                    "CALL",
+                    spec.span,
+                    &mut out,
+                );
+                let mut ex_auto = plan.trace_stmts;
+                let mut nex_auto = plan.trace_stmts;
+                spec.on_exception = instrument_trace_stmt_block_inner(
+                    spec.on_exception,
+                    plan,
+                    hook_prefix,
+                    &mut ex_auto,
+                );
+                spec.not_on_exception = instrument_trace_stmt_block_inner(
+                    spec.not_on_exception,
+                    plan,
+                    hook_prefix,
+                    &mut nex_auto,
+                );
+                out.push(HirStmt::Call(spec));
+            }
+            HirStmt::Return { mode, code, span } => {
+                maybe_push_auto_trace_verb(
+                    plan,
+                    *auto_emit,
+                    hook_prefix,
+                    return_mode_trace_label(mode),
+                    span,
+                    &mut out,
+                );
+                if matches!(mode, HirReturnMode::Goback | HirReturnMode::ExitProgram) {
                     out.push(make_rt_hook_stmt(
-                        String::from("TRACE:EV:3"),
-                        String::from(vname),
-                        stmt_primary_span(&other),
+                        format!("{hook_prefix}EV_CUR:4"),
+                        plan.unit_orig_name.clone(),
+                        span,
                     ));
+                }
+                out.push(HirStmt::Return { mode, code, span });
+            }
+            other => {
+                if let Some(vname) = trace_verb_label(&other) {
+                    maybe_push_auto_trace_verb(
+                        plan,
+                        *auto_emit,
+                        hook_prefix,
+                        vname,
+                        stmt_primary_span(&other),
+                        &mut out,
+                    );
                 }
                 out.push(other);
             }
@@ -5015,7 +5678,48 @@ fn instrument_trace_stmt_block_inner(stmts: Vec<HirStmt>, auto_emit: &mut bool) 
     out
 }
 
-/// Maps an executable [`HirStmt`] to its `GnuCOBOL` `-ftraceall` verb label.
+/// Appends an `{hook_prefix}EV:3` verb hook when statement-level auto-tracing is active.
+///
+/// # Arguments
+///
+/// * `plan` - Unit [`UnitDebugInstrumentationPlan`].
+/// * `auto_emit` - Whether automatic statement tracing is currently unmasked.
+/// * `hook_prefix` - `"TRACE:"` or `"TRACE:SET_"`.
+/// * `verb` - Canonical `GnuCOBOL` verb label.
+/// * `span` - Statement source span.
+/// * `out` - Output [`HirStmt`] accumulator.
+fn maybe_push_auto_trace_verb(
+    plan: &UnitDebugInstrumentationPlan,
+    auto_emit: bool,
+    hook_prefix: &str,
+    verb: &str,
+    span: SourceSpan,
+    out: &mut Vec<HirStmt>,
+) {
+    if plan.trace_stmts && auto_emit {
+        out.push(make_rt_hook_stmt(
+            format!("{hook_prefix}EV:3"),
+            String::from(verb),
+            span,
+        ));
+    }
+}
+
+/// Maps a [`HirReturnMode`] to its `GnuCOBOL` `-ftraceall` verb label.
+///
+/// # Arguments
+///
+/// * `mode` - Return statement mode.
+#[must_use]
+const fn return_mode_trace_label(mode: HirReturnMode) -> &'static str {
+    match mode {
+        HirReturnMode::StopRun => "STOP RUN",
+        HirReturnMode::Goback => "GOBACK",
+        HirReturnMode::ExitProgram => "EXIT PROGRAM",
+    }
+}
+
+/// Maps a non-`Return` executable [`HirStmt`] to its `GnuCOBOL` `-ftraceall` verb label.
 ///
 /// # Arguments
 ///
@@ -5036,11 +5740,6 @@ const fn trace_verb_label(stmt: &HirStmt) -> Option<&'static str> {
         HirStmt::Unstring(_) => Some("UNSTRING"),
         HirStmt::Inspect(_) => Some("INSPECT"),
         HirStmt::SetPointer(_) | HirStmt::SetSwitch { .. } => Some("SET"),
-        HirStmt::Return { mode, .. } => match mode {
-            HirReturnMode::StopRun => Some("STOP"),
-            HirReturnMode::Goback => Some("GOBACK"),
-            HirReturnMode::ExitProgram => Some("EXIT PROGRAM"),
-        },
         HirStmt::FlowExit { .. } => Some("EXIT"),
         _ => None,
     }
@@ -5449,17 +6148,23 @@ fn maybe_push_io_sync(
 /// * `ctx` - Active [`UnitLowerCtx`].
 /// * `out` - Output [`DumpVarHookSpec`] vector.
 fn collect_unit_dump_vars(ctx: &UnitLowerCtx<'_>, out: &mut Vec<DumpVarHookSpec>) {
+    let has_explicit_scopes = ["fdump-fd", "fdump-ws", "fdump-lo", "fdump-ls", "fdump-sc"]
+        .iter()
+        .any(|k| ctx.dialect.feature_rules.contains_key(*k));
     for item in &ctx.layout.items {
         if !item.dimensions.is_empty() {
             continue;
         }
-        let sec_code = match item.section {
-            HirStorageSection::FileSection(_) => 0_i64,
-            HirStorageSection::WorkingStorage => 1_i64,
-            HirStorageSection::LocalStorage => 2_i64,
-            HirStorageSection::Linkage | HirStorageSection::BasedStorage => 3_i64,
+        let (sec_code, scope_key) = match item.section {
+            HirStorageSection::FileSection(_) => (0_i64, "fdump-fd"),
+            HirStorageSection::WorkingStorage => (1_i64, "fdump-ws"),
+            HirStorageSection::LocalStorage => (2_i64, "fdump-lo"),
+            HirStorageSection::Linkage | HirStorageSection::BasedStorage => (3_i64, "fdump-ls"),
             _ => continue,
         };
+        if has_explicit_scopes && !ctx.dialect.feature_rules.contains_key(scope_key) {
+            continue;
+        }
         let level_u8 = match item.level {
             LevelNumber::Hierarchy(lv) => lv,
             LevelNumber::Independent77 => 77,
@@ -5524,6 +6229,8 @@ fn allocate_unit_mem_guards(
         byte_len: 8,
         justified: JustifiedSpec::Left,
     };
+    let pointer_only = ctx.dialect.feature_rules.get("memory-check-pointer")
+        == Some(&coblang_diag::FeatureDisposition::Ok);
     for (root_id, root_name, cur_sz) in roots_to_guard {
         let cid_u32 = u32::try_from(ctx.layout.items.len()).unwrap_or(0);
         let canary_id = DataItemId::new(cid_u32);
@@ -5552,7 +6259,11 @@ fn allocate_unit_mem_guards(
             span,
         });
         out.push(MemGuardHookSpec {
-            after_item_name: root_name,
+            after_item_name: if pointer_only {
+                String::from("*")
+            } else {
+                root_name
+            },
             canary_place: HirPlace {
                 item: canary_id,
                 static_offset: ByteOffset::ZERO,

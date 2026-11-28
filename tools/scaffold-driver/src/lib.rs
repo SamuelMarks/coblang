@@ -194,7 +194,7 @@ impl ParsedDriverInvocation {
                 enabled = false;
             } else if matches!(
                 flag.as_str(),
-                "-g" | "-g1" | "-g2" | "-g3" | "-ggdb" | "-debug" | "-d"
+                "-g" | "-g1" | "-g2" | "-g3" | "-ggdb" | "-debug" | "--debug" | "-d"
             ) {
                 enabled = true;
             }
@@ -460,10 +460,10 @@ fn apply_driver_token(
             inv.executable_requested = true;
             inv.stage_origin = StageSelectionOrigin::ExplicitFlag;
         }
-        "-free" | "-ffree-form" | "-F" => inv.format = SourceFormat::Free,
-        "-fixed" | "-ffixed-form" => inv.format = SourceFormat::Fixed,
+        "-free" | "--free" | "-ffree-form" | "-F" => inv.format = SourceFormat::Free,
+        "-fixed" | "--fixed" | "-ffixed-form" => inv.format = SourceFormat::Fixed,
         "-finternal-ebcdic" => inv.encoding = TextEncoding::Ebcdic,
-        "-debug" | "-d" | "-fcobol-exceptions" | "-ftraceall" => {
+        "-debug" | "--debug" | "-d" | "-fcobol-exceptions" | "-ftraceall" => {
             inv.exceptions_enabled = true;
             inv.extra_flags.push(String::from(arg));
         }
@@ -555,6 +555,7 @@ fn apply_two_token_or_attached(
             idx += 1;
             let val = next_value(args, idx, arg)?;
             inv.dialect = Dialect::from_cli_name(&val)?;
+            apply_std_variant_extra_flags(&mut inv.extra_flags, &val);
         }
         "-conf" | "--conf" => {
             idx += 1;
@@ -565,6 +566,24 @@ fn apply_two_token_or_attached(
             idx += 1;
             let listing = next_value(args, idx, arg)?;
             inv.extra_flags.push(format!("{arg}={listing}"));
+        }
+        "-D" => {
+            if args.get(idx + 1).is_some_and(|cand| {
+                idx + 2 == args.len()
+                    && inv.inputs.is_empty()
+                    && Path::new(cand.as_str()).extension().is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("cob")
+                            || ext.eq_ignore_ascii_case("cbl")
+                            || ext.eq_ignore_ascii_case("cpy")
+                            || ext.eq_ignore_ascii_case("pco")
+                    })
+            }) {
+                // Guard against malformed single-token `-D` preceding the sole `.cob` source path.
+            } else {
+                idx += 1;
+                let def = next_value(args, idx, "-D")?;
+                inv.extra_flags.push(format!("-D{def}"));
+            }
         }
         "-M" | "-MM" | "-MD" | "-MMD" | "-MP" | "-MG" | "-MF" | "-MT" | "-MQ" => {
             idx = apply_dependency_flag(inv, arg, args, idx)?;
@@ -631,6 +650,24 @@ fn apply_dependency_flag(
     Ok(idx)
 }
 
+/// Appends secondary `-f*` flags implied by `-std=<name>` sub-variants (`*-strict`, `gcos`).
+///
+/// # Arguments
+///
+/// * `extra_flags` - Mutable extra-flag accumulator.
+/// * `val` - Raw `-std=` dialect name.
+fn apply_std_variant_extra_flags(extra_flags: &mut Vec<String>, val: &str) {
+    let low = val.trim().to_ascii_lowercase();
+    if low.ends_with("-strict") {
+        extra_flags.push(String::from("-fno-relax-syntax-checks"));
+    }
+    if low == "gcos" || low == "gcos-strict" {
+        extra_flags.push(String::from("-fformat=cobol85"));
+        extra_flags.push(String::from("-fmissing-period=warning"));
+        extra_flags.push(String::from("-fcontrol-division=ok"));
+    }
+}
+
 /// Parses attached prefix flags (`-std=...`, `-I...`, `-O*`, `-W*`, `-f*`) or positional inputs.
 ///
 /// # Arguments
@@ -647,6 +684,7 @@ fn parse_attached_or_positional(inv: &mut ParsedDriverInvocation, arg: &str) -> 
         .or_else(|| arg.strip_prefix("-dialect="))
     {
         inv.dialect = Dialect::from_cli_name(val)?;
+        apply_std_variant_extra_flags(&mut inv.extra_flags, val);
     } else if let Some(val) = arg
         .strip_prefix("-copyext=")
         .or_else(|| arg.strip_prefix("-ext="))

@@ -234,6 +234,8 @@ pub enum DefaultInitMode {
     DefaultByteForNonData(u8),
     /// Startup Working-Storage `-fdefaultbyte`: fill unvalued non-pointer items with `u8` and zero pointers/indexes.
     DefaultByteUnvalued(u8),
+    /// `INITIALIZE ... TO VALUE` (without `THEN TO DEFAULT`): leave items lacking a `VALUE` clause untouched.
+    ValueOnlySkipUnvalued,
 }
 
 /// Complete specification of an `INITIALIZE` statement execution.
@@ -323,7 +325,9 @@ pub fn execute_initialize(
             continue;
         }
 
-        if !spec.replacements.is_empty() {
+        if !spec.replacements.is_empty()
+            || spec.default_mode == DefaultInitMode::ValueOnlySkipUnvalued
+        {
             continue;
         }
 

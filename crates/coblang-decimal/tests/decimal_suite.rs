@@ -2100,3 +2100,84 @@ fn m10e_decimal_bid_cohort_and_parse_edges_coverage() -> Result<()> {
     assert_eq!(exp_neg_sci.format_general(1, b'.')?, b"12E-10");
     Ok(())
 }
+
+/// Failing `fmt::Write` target exercising `SignedInt256::fmt` write-error propagation.
+struct AlwaysFailFmtWriter;
+
+impl core::fmt::Write for AlwaysFailFmtWriter {
+    /// Rejects every write attempt with [`core::fmt::Error`].
+    ///
+    /// # Arguments
+    ///
+    /// * `_s` - Ignored string slice.
+    fn write_str(&mut self, _s: &str) -> core::fmt::Result {
+        Err(core::fmt::Error)
+    }
+}
+
+/// Covers all `FloatBinary128::to_f64_with_rounding` overflow/subnormal/tie/carry branches and `wide_int` edges.
+#[test]
+fn m10e_float_binary128_to_f64_and_wide_int_closure() -> Result<()> {
+    use core::fmt::Write as _;
+
+    // Direct exp64 >= 0x7FF overflow to +Infinity.
+    let huge = FloatBinary128::from_ne_bytes((17500_u128 << 112).to_ne_bytes());
+    assert_eq!(
+        huge.to_f64_with_rounding(RoundingMode::NearestEven)?,
+        f64::INFINITY
+    );
+
+    // Subnormal f64 (`exp64 == 0` -> `exp128 = 15360`, `shr = 61`, `half = 1 << 60`):
+    // Truncation, rem > half, rem == half (odd q), and rem == half (even q).
+    let sub_base = 15360_u128 << 112;
+    let sub_gt = FloatBinary128::from_ne_bytes((sub_base | (1_u128 << 60) | 1).to_ne_bytes());
+    assert!(sub_gt.to_f64_with_rounding(RoundingMode::Truncation)? > 0.0);
+    assert!(sub_gt.to_f64_with_rounding(RoundingMode::NearestEven)? > 0.0);
+    let sub_tie_odd =
+        FloatBinary128::from_ne_bytes((sub_base | (1_u128 << 61) | (1_u128 << 60)).to_ne_bytes());
+    assert!(sub_tie_odd.to_f64_with_rounding(RoundingMode::NearestEven)? > 0.0);
+    let sub_tie_even = FloatBinary128::from_ne_bytes((sub_base | (1_u128 << 60)).to_ne_bytes());
+    assert!(sub_tie_even.to_f64_with_rounding(RoundingMode::NearestEven)? > 0.0);
+
+    // Normal f64 (`exp128 = 16383`, `half60 = 1 << 59`): Truncation, rem > half, tie odd, tie even.
+    let norm_base = 16383_u128 << 112;
+    let norm_gt = FloatBinary128::from_ne_bytes((norm_base | (1_u128 << 59) | 1).to_ne_bytes());
+    assert_eq!(norm_gt.to_f64_with_rounding(RoundingMode::Truncation)?, 1.0);
+    assert!(norm_gt.to_f64_with_rounding(RoundingMode::NearestEven)? > 1.0);
+    let norm_tie_odd =
+        FloatBinary128::from_ne_bytes((norm_base | (1_u128 << 60) | (1_u128 << 59)).to_ne_bytes());
+    assert!(norm_tie_odd.to_f64_with_rounding(RoundingMode::NearestEven)? > 1.0);
+    let norm_tie_even = FloatBinary128::from_ne_bytes((norm_base | (1_u128 << 59)).to_ne_bytes());
+    assert_eq!(
+        norm_tie_even.to_f64_with_rounding(RoundingMode::NearestEven)?,
+        1.0
+    );
+
+    // Mantissa rounding carry (`q53 >> 53 != 0`) both below `0x7FF` and overflowing into `0x7FF`.
+    let mask52 = ((1_u128 << 52) - 1) << 60;
+    let carry_norm =
+        FloatBinary128::from_ne_bytes((norm_base | mask52 | (3_u128 << 58)).to_ne_bytes());
+    assert_eq!(
+        carry_norm.to_f64_with_rounding(RoundingMode::NearestEven)?,
+        2.0
+    );
+    let carry_inf = FloatBinary128::from_ne_bytes(
+        ((17406_u128 << 112) | mask52 | (3_u128 << 58)).to_ne_bytes(),
+    );
+    assert_eq!(
+        carry_inf.to_f64_with_rounding(RoundingMode::NearestEven)?,
+        f64::INFINITY
+    );
+
+    // `Uint256::checked_mul` accumulator overflow (`acc.checked_add(shifted)`), `SignedInt256` div-by-zero & fmt error.
+    let mul_a = Uint256::from_limbs([0, 0, u64::MAX, 0]);
+    let mul_b = Uint256::from_limbs([u64::MAX, 1, 0, 0]);
+    assert!(mul_a.checked_mul(mul_b).is_none());
+    assert!(
+        SignedInt256::from_i64(7)
+            .checked_div_rem(SignedInt256::ZERO)
+            .is_err()
+    );
+    assert!(write!(&mut AlwaysFailFmtWriter, "{}", SignedInt256::from_i64(-9)).is_err());
+    Ok(())
+}

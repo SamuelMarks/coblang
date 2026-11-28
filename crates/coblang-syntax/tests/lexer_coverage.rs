@@ -308,6 +308,8 @@ fn lexer_picture_mode_and_error_branches() -> Result<()> {
 ",
         "01 D PIC 9,.
 ",
+        "01 F PIC 9;.
+",
         "01 E PIC .
 ",
     );
@@ -323,6 +325,7 @@ fn lexer_picture_mode_and_error_branches() -> Result<()> {
     assert!(pics.contains(&"S9(5)V99"));
     assert!(pics.contains(&"$,$$9.99"));
     assert!(pics.contains(&"999,999"));
+    assert!(pics.contains(&"9,"));
     assert!(pics.contains(&"9"));
 
     // EOF while still in LexerMode::Picture (`01 Z PIC IS`, `01 Z PIC 9,`, and `01 Z PIC 99` at EOF), plus `:` at EOF.

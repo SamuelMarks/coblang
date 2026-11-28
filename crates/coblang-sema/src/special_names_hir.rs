@@ -126,6 +126,10 @@ pub fn build_special_names_tables_with_dialect(
     let switches: Vec<HirSwitchSpec> = sn
         .switches
         .iter()
+        .filter(|sw| {
+            let sys = interner.resolve_canonical(sw.system_name).unwrap_or("");
+            is_valid_switch_system_name(sys, dialect)
+        })
         .map(|sw| compile_switch_decl(sw, dialect, interner))
         .collect();
 
@@ -548,7 +552,7 @@ pub fn validate_special_names_division(
     validate_alphabet_decls(&sn.alphabets, interner, sink);
     validate_class_decls(&sn.classes, interner, sink);
     for cur in &sn.currency_signs {
-        validate_currency_sign_clause(cur, interner, sink);
+        validate_currency_sign_clause(cur, dialect, interner, sink);
     }
     validate_switch_decls(&sn.switches, dialect, interner, sink);
     let fallback_sp = env.span.unwrap_or_else(|| {
@@ -563,11 +567,21 @@ pub fn validate_special_names_division(
         validate_alphabet_reference(
             coll_sym,
             &sn.alphabets,
-            fallback_sp,
+            env.configuration
+                .program_collating_span
+                .unwrap_or(fallback_sp),
             (scope, symtab),
             interner,
             sink,
         );
+    }
+    for &nat_sp in &env.configuration.national_collating_spans {
+        sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            WarningGroup::Others,
+            Some(nat_sp),
+            String::from("NATIONAL COLLATING SEQUENCE is not implemented"),
+        ));
     }
     for cls in &sn.classes {
         if let Some(alpha_sym) = cls.alphabet {
@@ -690,7 +704,23 @@ fn validate_alphabet_decls(
                 format!("redefinition of alphabet `{orig}`"),
             ));
         }
-        if let AlphabetKind::Custom(specs) = &decl.kind {
+        if let Some(lit_sp) = decl.mismatched_literal_span {
+            let msg = match decl.domain {
+                coblang_syntax::ast::AlphabetDomain::Alphanumeric => {
+                    "only literals of type alphanumeric allowed for alphanumeric alphabet"
+                }
+                coblang_syntax::ast::AlphabetDomain::National => {
+                    "only literals of type national allowed for national alphabet"
+                }
+            };
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(lit_sp),
+                String::from(msg),
+            ));
+        } else if decl.domain == coblang_syntax::ast::AlphabetDomain::Alphanumeric
+            && let AlphabetKind::Custom(specs) = &decl.kind
+        {
             validate_custom_alphabet_duplicates(specs, orig, decl.span, interner, sink);
         }
     }
@@ -850,7 +880,7 @@ fn validate_class_decls(
                 DiagnosticCode::W0006GeneralWarning,
                 WarningGroup::Obsolete,
                 Some(cls.span),
-                format!("duplicate character values in class `{orig}`"),
+                format!("duplicate character values in class '{orig}'"),
             ));
         }
     }
@@ -901,38 +931,43 @@ const fn is_prohibited_currency_pic_char(ch: char) -> bool {
 /// # Arguments
 ///
 /// * `cur` - AST [`CurrencySignSpec`].
+/// * `dialect` - Active [`DialectConfig`].
 /// * `interner` - Symbol interner.
 /// * `sink` - Diagnostic sink.
 fn validate_currency_sign_clause(
     cur: &CurrencySignSpec,
+    dialect: &DialectConfig,
     interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
 ) {
     let sign_str = interner.resolve_original(cur.sign_literal).unwrap_or("");
     if let Some(pic_sym) = cur.picture_symbol {
-        sink.emit(Diagnostic::warning(
-            DiagnosticCode::W0006GeneralWarning,
-            WarningGroup::Unfinished,
-            Some(cur.span),
-            String::from("separate currency symbol and currency string is not implemented"),
-        ));
+        if dialect.base_dialect != Dialect::Cobol2023 {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::Unfinished,
+                Some(cur.span),
+                String::from("separate currency symbol and currency string is not implemented"),
+            ));
+        }
         if sign_str.trim().is_empty()
             || sign_str.chars().any(|c| {
                 c.is_ascii_digit()
                     || matches!(
                         c,
-                        '+' | '-' | ',' | '.' | '*' | '/' | ';' | '(' | ')' | '"' | '\'' | '='
+                        '+' | '-' | ',' | '.' | '*' | '/' | ';' | '"' | '\'' | '='
                     )
             })
         {
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0007InvalidLayout,
                 Some(cur.span),
-                format!("invalid `CURRENCY SIGN` `{sign_str}`"),
+                format!("invalid CURRENCY SIGN '{sign_str}'"),
             ));
         }
         let pic_str = interner.resolve_original(pic_sym).unwrap_or("");
-        validate_single_currency_symbol(pic_str, cur.span, sink);
+        let pic_sp = cur.picture_symbol_span.unwrap_or(cur.span);
+        validate_single_currency_symbol(pic_str, pic_sp, sink);
     } else {
         validate_single_currency_symbol(sign_str, cur.span, sink);
     }
@@ -959,7 +994,7 @@ fn validate_single_currency_symbol(sym_str: &str, span: SourceSpan, sink: &mut D
         sink.emit(Diagnostic::error(
             DiagnosticCode::E0007InvalidLayout,
             Some(span),
-            format!("invalid character `{ch}` in currency symbol"),
+            format!("invalid character '{ch}' in currency symbol"),
         ));
     }
 }
@@ -1033,24 +1068,51 @@ fn validate_switch_decls(
     interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
 ) {
-    let mut seen_sys = BTreeSet::new();
     for sw in switches {
         let canon = interner.resolve_canonical(sw.system_name).unwrap_or("");
         let orig = interner
             .resolve_original(sw.system_name)
             .unwrap_or("switch");
-        if !is_valid_switch_system_name(canon, dialect) {
+        if is_valid_switch_system_name(canon, dialect) {
+            let mut seen_on = false;
+            let mut seen_off = false;
+            for &(kind, cl_sp) in &sw.status_clauses {
+                match kind {
+                    coblang_syntax::ast::SwitchClauseKind::On => {
+                        if seen_on {
+                            sink.emit(Diagnostic::error(
+                                DiagnosticCode::E0007InvalidLayout,
+                                Some(cl_sp),
+                                String::from("duplicate ON clause"),
+                            ));
+                        }
+                        seen_on = true;
+                    }
+                    coblang_syntax::ast::SwitchClauseKind::Off => {
+                        if seen_off {
+                            sink.emit(Diagnostic::error(
+                                DiagnosticCode::E0007InvalidLayout,
+                                Some(cl_sp),
+                                String::from("duplicate OFF clause"),
+                            ));
+                        }
+                        seen_off = true;
+                    }
+                }
+            }
+        } else {
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0007InvalidLayout,
                 Some(sw.span),
-                format!("invalid system-name `{orig}`"),
+                format!("invalid system-name '{orig}'"),
             ));
-        } else if !seen_sys.insert(sw.system_name) {
-            sink.emit(Diagnostic::error(
-                DiagnosticCode::E0007InvalidLayout,
-                Some(sw.span),
-                format!("duplicate definition of `{orig}`"),
-            ));
+            for &(_, cl_sp) in &sw.status_clauses {
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0007InvalidLayout,
+                    Some(cl_sp),
+                    String::from("ON/OFF usage requires a SWITCH name"),
+                ));
+            }
         }
     }
 }
@@ -1082,41 +1144,44 @@ fn validate_crt_and_cursor_clauses(
     sink: &mut DiagnosticSink,
 ) {
     if let Some(crt_sym) = sn.crt_status {
+        let crt_sp = sn.crt_status_span.unwrap_or(span);
         if let Some((_, role_id)) = sn_role_items
             .iter()
             .find(|(r, _)| *r == SpecialNamesDataRole::CrtStatus)
         {
             let dup_sp = items
                 .get(role_id.as_u32() as usize)
-                .map_or(span, |it| it.span);
+                .map_or(crt_sp, |it| it.span);
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0007InvalidLayout,
                 Some(dup_sp),
-                String::from("duplicate `CRT STATUS` clause"),
+                String::from("duplicate CRT STATUS clause"),
             ));
         }
         if let Some(ResolvedSymbol::DataItem(id)) =
-            symtab.resolve_symbol(scope, crt_sym, &[], span, interner, sink)
+            symtab.resolve_symbol(scope, crt_sym, &[], crt_sp, interner, sink)
             && let Some(it) = items.get(id.as_u32() as usize)
         {
-            crate::layout::validate_crt_status_item_type(&it.ty, it.span, sink);
+            let crt_nm = interner.resolve_original(crt_sym).ok();
+            crate::layout::validate_crt_status_item_type_named(crt_nm, &it.ty, it.span, sink);
         }
     }
     if let Some(cur_sym) = sn.cursor {
+        let cur_sp = sn.cursor_span.unwrap_or(span);
         if let Some((_, role_id)) = sn_role_items
             .iter()
             .find(|(r, _)| *r == SpecialNamesDataRole::Cursor)
         {
             let dup_sp = items
                 .get(role_id.as_u32() as usize)
-                .map_or(span, |it| it.span);
+                .map_or(cur_sp, |it| it.span);
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0007InvalidLayout,
                 Some(dup_sp),
-                String::from("duplicate `CURSOR` clause"),
+                String::from("duplicate CURSOR clause"),
             ));
         }
-        let _ = symtab.resolve_symbol(scope, cur_sym, &[], span, interner, sink);
+        let _ = symtab.resolve_symbol(scope, cur_sym, &[], cur_sp, interner, sink);
     }
 }
 
@@ -1166,11 +1231,16 @@ pub fn validate_accept_display_device(
     let resolved_sys = mapped_sys.unwrap_or(device_sym);
     let canon = interner.resolve_canonical(resolved_sys).unwrap_or("");
     if !is_registered_mnem && dialect.explicit_not_reserved_words.contains(canon) {
-        sink.emit(Diagnostic::error(
-            DiagnosticCode::E0004UndefinedSymbol,
-            Some(span),
-            format!("`{orig}` is an unknown device; it may exist in another dialect"),
-        ));
+        let first_time = symtab
+            .scope(scope)
+            .is_none_or(|sc| sc.reported_unknown_devices.borrow_mut().insert(device_sym));
+        if first_time {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0004UndefinedSymbol,
+                Some(span),
+                format!("unknown device '{orig}'; it may exist in another dialect"),
+            ));
+        }
         return;
     }
     let is_in_only = matches!(canon, "SYSIN" | "SYSIPT" | "STDIN");
@@ -1200,13 +1270,13 @@ pub fn validate_accept_display_device(
         sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,
             Some(span),
-            format!("`{orig}` is not an input device"),
+            format!("'{orig}' is not an input device"),
         ));
     } else if !is_accept && is_in_only {
         sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,
             Some(span),
-            format!("`{orig}` is not an output device"),
+            format!("'{orig}' is not an output device"),
         ));
     } else if !is_in_only
         && !is_out_only
@@ -1214,11 +1284,16 @@ pub fn validate_accept_display_device(
         && !is_registered_mnem
         && !is_explicit_custom_system_name(canon, dialect)
     {
-        sink.emit(Diagnostic::error(
-            DiagnosticCode::E0004UndefinedSymbol,
-            Some(span),
-            format!("`{orig}` is not defined in `SPECIAL-NAMES`"),
-        ));
+        let first_time = symtab
+            .scope(scope)
+            .is_none_or(|sc| sc.reported_unknown_devices.borrow_mut().insert(device_sym));
+        if first_time {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0004UndefinedSymbol,
+                Some(span),
+                format!("unknown device '{orig}'; not defined in SPECIAL-NAMES"),
+            ));
+        }
     }
 }
 
@@ -1308,6 +1383,9 @@ mod tests {
         assert_eq!(parse_switch_index("SW-4"), 4);
         assert_eq!(parse_switch_index("SW7"), 7);
         assert_eq!(parse_switch_index("SWITCH B"), 2);
+        assert_eq!(parse_switch_index_for_dialect("SWITCH B", Dialect::Gnu), 12);
+        assert_eq!(parse_switch_index("CUSTOM-5"), 5);
+        assert_eq!(parse_switch_index("CUSTOM-XYZ"), 0);
         assert_eq!(parse_switch_index("UNKNOWN"), 0);
 
         let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -1469,6 +1547,7 @@ PROCEDURE DIVISION.
             mnemonic: None,
             on_condition: None,
             off_condition: None,
+            status_clauses: Vec::new(),
             span: sp(),
         });
         (env, data, interner)
@@ -1573,6 +1652,54 @@ PROCEDURE DIVISION.
             &interner,
             &mut sink,
         );
+        env.configuration.national_collating_spans.push(sp());
+        env.configuration.special_names.alphabets.extend([
+            AlphabetDecl {
+                name: sym(&mut interner, "MIS-ALNUM"),
+                domain: coblang_syntax::ast::AlphabetDomain::Alphanumeric,
+                mismatched_literal_span: Some(sp()),
+                kind: AlphabetKind::Custom(vec![SpecialNamesAtom::StringBytes(vec![b'A'])]),
+                span: sp(),
+            },
+            AlphabetDecl {
+                name: sym(&mut interner, "MIS-NAT"),
+                domain: coblang_syntax::ast::AlphabetDomain::National,
+                mismatched_literal_span: Some(sp()),
+                kind: AlphabetKind::Custom(vec![SpecialNamesAtom::StringBytes(vec![b'A'])]),
+                span: sp(),
+            },
+            AlphabetDecl {
+                name: sym(&mut interner, "OK-NAT"),
+                domain: coblang_syntax::ast::AlphabetDomain::National,
+                mismatched_literal_span: None,
+                kind: AlphabetKind::Custom(vec![SpecialNamesAtom::StringBytes(vec![b'A'])]),
+                span: sp(),
+            },
+        ]);
+        env.configuration.special_names.switches.push(SwitchDecl {
+            system_name: sym(&mut interner, "SWITCH-0"),
+            mnemonic: None,
+            on_condition: None,
+            off_condition: None,
+            status_clauses: vec![
+                (coblang_syntax::ast::SwitchClauseKind::On, sp()),
+                (coblang_syntax::ast::SwitchClauseKind::On, sp()),
+                (coblang_syntax::ast::SwitchClauseKind::Off, sp()),
+                (coblang_syntax::ast::SwitchClauseKind::Off, sp()),
+            ],
+            span: sp(),
+        });
+        let cob23 = DialectConfig::for_dialect(Dialect::Cobol2023);
+        validate_special_names_division(
+            &env,
+            scope,
+            &symtab,
+            &items,
+            &[],
+            &cob23,
+            &interner,
+            &mut sink,
+        );
         let def_env = EnvironmentDivision::default();
         validate_special_names_division(
             &def_env,
@@ -1648,6 +1775,7 @@ PROCEDURE DIVISION.
         let mut sink = DiagnosticSink::new(WarningPolicy::new(), 100);
         for (dev, dir) in [
             (disabled_dev, DeviceIoDirection::DisplayOutput),
+            (disabled_dev, DeviceIoDirection::DisplayOutput),
             (mnem_out, DeviceIoDirection::AcceptInput),
             (mnem_out, DeviceIoDirection::DisplayOutput),
             (sysin, DeviceIoDirection::DisplayOutput),
@@ -1655,6 +1783,7 @@ PROCEDURE DIVISION.
             (console, DeviceIoDirection::AcceptInput),
             (mnem_plain, DeviceIoDirection::DisplayOutput),
             (custom_dev, DeviceIoDirection::DisplayOutput),
+            (undef_dev, DeviceIoDirection::DisplayOutput),
             (undef_dev, DeviceIoDirection::DisplayOutput),
         ] {
             validate_accept_display_device(

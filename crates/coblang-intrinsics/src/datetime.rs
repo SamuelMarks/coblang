@@ -1601,6 +1601,54 @@ fn adjust_for_timezone(
     }
 }
 
+/// Appends a zero-padded 4-digit ASCII year (`0000`..`9999`) to `out` without `core::fmt`.
+///
+/// # Arguments
+///
+/// * `out` - Destination ASCII buffer.
+/// * `val` - Four-digit value (`0..=9999`).
+#[inline]
+fn push_u32_pad4(out: &mut String, val: u32) {
+    let rem = val % 10_000;
+    out.push(char::from(b'0' + u8::try_from(rem / 1_000).unwrap_or(0)));
+    out.push(char::from(
+        b'0' + u8::try_from((rem / 100) % 10).unwrap_or(0),
+    ));
+    out.push(char::from(
+        b'0' + u8::try_from((rem / 10) % 10).unwrap_or(0),
+    ));
+    out.push(char::from(b'0' + u8::try_from(rem % 10).unwrap_or(0)));
+}
+
+/// Appends a zero-padded 3-digit ASCII ordinal day (`000`..`999`) to `out` without `core::fmt`.
+///
+/// # Arguments
+///
+/// * `out` - Destination ASCII buffer.
+/// * `val` - Three-digit value (`0..=999`).
+#[inline]
+fn push_u16_pad3(out: &mut String, val: u16) {
+    let rem = val % 1_000;
+    out.push(char::from(b'0' + u8::try_from(rem / 100).unwrap_or(0)));
+    out.push(char::from(
+        b'0' + u8::try_from((rem / 10) % 10).unwrap_or(0),
+    ));
+    out.push(char::from(b'0' + u8::try_from(rem % 10).unwrap_or(0)));
+}
+
+/// Appends a zero-padded 2-digit ASCII number (`00`..`99`) to `out` without `core::fmt`.
+///
+/// # Arguments
+///
+/// * `out` - Destination ASCII buffer.
+/// * `val` - Two-digit value (`0..=99`).
+#[inline]
+fn push_u8_pad2(out: &mut String, val: u8) {
+    let rem = val % 100;
+    out.push(char::from(b'0' + (rem / 10)));
+    out.push(char::from(b'0' + (rem % 10)));
+}
+
 /// Formats `lilian` (`1..=3,067,671`) according to `dp`.
 ///
 /// # Arguments
@@ -1609,32 +1657,50 @@ fn adjust_for_timezone(
 /// * `lilian` - Validated Lilian day number.
 #[must_use]
 fn render_iso_date(dp: IsoDatePattern, lilian: u32) -> String {
+    let mut out = String::with_capacity(10);
     match dp {
         IsoDatePattern::BasicCalendar => {
             let (y, m, d) = ymd_from_lilian_u32(lilian);
-            format!("{y:04}{m:02}{d:02}")
+            push_u32_pad4(&mut out, u32::from(y));
+            push_u8_pad2(&mut out, m);
+            push_u8_pad2(&mut out, d);
         }
         IsoDatePattern::ExtendedCalendar => {
             let (y, m, d) = ymd_from_lilian_u32(lilian);
-            format!("{y:04}-{m:02}-{d:02}")
+            push_u32_pad4(&mut out, u32::from(y));
+            out.push('-');
+            push_u8_pad2(&mut out, m);
+            out.push('-');
+            push_u8_pad2(&mut out, d);
         }
         IsoDatePattern::BasicOrdinal => {
             let (y, doy) = ordinal_from_lilian_u32(lilian);
-            format!("{y:04}{doy:03}")
+            push_u32_pad4(&mut out, u32::from(y));
+            push_u16_pad3(&mut out, doy);
         }
         IsoDatePattern::ExtendedOrdinal => {
             let (y, doy) = ordinal_from_lilian_u32(lilian);
-            format!("{y:04}-{doy:03}")
+            push_u32_pad4(&mut out, u32::from(y));
+            out.push('-');
+            push_u16_pad3(&mut out, doy);
         }
         IsoDatePattern::BasicWeek => {
             let (wy, w, wd) = iso_week_date_from_lilian(lilian);
-            format!("{wy:04}W{w:02}{wd}")
+            push_u32_pad4(&mut out, u32::from(wy));
+            out.push('W');
+            push_u8_pad2(&mut out, w);
+            out.push(char::from(b'0' + (wd % 10)));
         }
         IsoDatePattern::ExtendedWeek => {
             let (wy, w, wd) = iso_week_date_from_lilian(lilian);
-            format!("{wy:04}-W{w:02}-{wd}")
+            push_u32_pad4(&mut out, u32::from(wy));
+            out.push_str("-W");
+            push_u8_pad2(&mut out, w);
+            out.push('-');
+            out.push(char::from(b'0' + (wd % 10)));
         }
     }
+    out
 }
 
 /// Formats `seconds` (`0 <= seconds < 86,400`) and `offset_minutes` according to `tp`.

@@ -697,6 +697,12 @@ fn eval_pointer_rhs<'ctx, 'b, 'e: 'b>(
                 loc,
             )
         }
+        HirPointerValue::FileFhFcd(fc_id) => {
+            crate::lower_m14::emit_file_fh_reg_ptr(*fc_id, false, span, block, prog_ctx, state, loc)
+        }
+        HirPointerValue::FileFhKeydef(fc_id) => {
+            crate::lower_m14::emit_file_fh_reg_ptr(*fc_id, true, span, block, prog_ctx, state, loc)
+        }
     }
 }
 
@@ -1323,12 +1329,14 @@ fn collect_containment_subtree(
             }
         }
     }
-    let orig_name = state
-        .interner
-        .resolve_original(prog.name)
-        .unwrap_or("PROG")
-        .trim()
-        .to_owned();
+    let orig_name = extract_program_id_raw_name(prog, state).unwrap_or_else(|| {
+        state
+            .interner
+            .resolve_original(prog.name)
+            .unwrap_or("PROG")
+            .trim()
+            .to_owned()
+    });
     let as_alias = extract_program_id_as_literal(prog, state);
     let effective_name = as_alias.clone().unwrap_or_else(|| orig_name.clone());
     let rec_tuple = (
@@ -1577,7 +1585,46 @@ fn find_unquoted_period(text: &str) -> usize {
     text.len()
 }
 
-/// Extracts an explicit `PROGRAM-ID. ident AS "literal"` external name from `prog.span` when present.
+/// Extracts the case-preserved `PROGRAM-ID` identifier or literal at `prog.span` when present.
+///
+/// # Arguments
+///
+/// * `prog` - Inspected [`HirProgram`].
+/// * `state` - Module lowering state.
+#[must_use]
+fn extract_program_id_raw_name(
+    prog: &HirProgram,
+    state: &ModuleLowerState<'_, '_>,
+) -> Option<String> {
+    let file = state.source_map.get_file(prog.span.file_id).ok()?;
+    let start = usize::try_from(prog.span.start.as_u32()).unwrap_or(0);
+    let src = file.content();
+    let window_end = start.saturating_add(512).min(src.len());
+    let raw_head = src.get(start..window_end)?;
+    let raw_upper = raw_head.to_ascii_uppercase();
+    let pid_off = raw_upper.find("PROGRAM-ID")?;
+    let after_kw = raw_head.get(pid_off + "PROGRAM-ID".len()..)?;
+    let trimmed_kw = after_kw.trim_start();
+    let after_pid_dot = trimmed_kw
+        .strip_prefix('.')
+        .unwrap_or(trimmed_kw)
+        .trim_start();
+    let first = after_pid_dot.chars().next()?;
+    if first == '"' || first == '\'' {
+        let inner = after_pid_dot.get(1..)?;
+        let end_q = inner.find(first)?;
+        let unq = inner.get(..end_q)?;
+        let trimmed = unq.trim_matches(' ');
+        return Some(if trimmed.is_empty() { unq } else { trimmed }.to_owned());
+    }
+    let end_w = after_pid_dot
+        .find(|c: char| c.is_ascii_whitespace() || c == '.')
+        .unwrap_or(after_pid_dot.len());
+    let tok = after_pid_dot.get(..end_w)?;
+    (!tok.is_empty()).then(|| tok.to_owned())
+}
+
+/// Inspects source text at `prog.span` for an explicit `PROGRAM-ID. name AS "literal"` alias.
 ///
 /// # Arguments
 ///
@@ -1743,7 +1790,9 @@ fn emit_storage_reinit_and_cancel_check<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<()> {
-    let is_initial = prog_ctx.prog.initial_state == HirInitialState::ResetInitial;
+    let is_initial = prog_ctx.prog.initial_state == HirInitialState::ResetInitial
+        || (prog_ctx.prog.formatting.display_style == coblang_hir::HirDisplayStyle::IsoPicWidth
+            && prog_ctx.prog.formatting.default_byte.is_some());
     let save_local = has_saved_direct_local_storage(prog_ctx);
     if save_local {
         let _ = emit_rt_call(
@@ -2157,42 +2206,7 @@ fn emit_formal_params_prologue<'ctx, 'b, 'e: 'b>(
                         loc,
                         llvm::LoadStoreOptions::new(),
                     ));
-                    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
-                    let dummy_ptr = append_val(
-                        prog_ctx.entry_block,
-                        llvm::alloca(
-                            raw,
-                            one64,
-                            ptr_ty,
-                            loc,
-                            llvm::AllocaOptions::new().elem_type(Some(TypeAttribute::new(i8_ty))),
-                        ),
-                        prog_ctx.fallback_val,
-                    );
-                    let sp_i8 = append_val(
-                        block,
-                        arith::constant(raw, IntegerAttribute::new(i8_ty, 0x20).into(), loc),
-                        prog_ctx.fallback_val,
-                    );
-                    let _ = block.append_operation(llvm::store(
-                        raw,
-                        sp_i8,
-                        dummy_ptr,
-                        loc,
-                        llvm::LoadStoreOptions::new(),
-                    ));
-                    let p_int = emit_ptr_to_i64(arg_ptr, block, prog_ctx, state, loc);
-                    let z_int = emit_i64(0, block, prog_ctx, state, loc);
-                    let is_null = append_val(
-                        block,
-                        arith::cmpi(raw, CmpiPredicate::Eq, p_int, z_int, loc),
-                        prog_ctx.fallback_val,
-                    );
-                    append_val(
-                        block,
-                        arith::select(is_null, dummy_ptr, arg_ptr, loc),
-                        prog_ctx.fallback_val,
-                    )
+                    arg_ptr
                 } else {
                     arg_ptr
                 };
@@ -4051,6 +4065,9 @@ pub(crate) fn lower_m11_call_stmt<'ctx, 'b, 'e: 'b>(
         state,
         loc,
     );
+    if prog_ctx.has_ec_tracking {
+        crate::lower_m13::emit_arm_stmt_location("CALL", spec.span, block, prog_ctx, state, loc)?;
+    }
     let status = emit_rt_call(
         RtDispatchTarget::CallInvoke,
         &[
@@ -4621,16 +4638,28 @@ fn is_group_place(pl: &HirPlace, prog_ctx: &ProgramLowerCtx<'_, '_, '_>) -> bool
 /// * `item_id` - Root or group [`DataItemId`].
 /// * `items` - Program data-item arena.
 #[must_use]
-fn place_has_dynamic_odo(item_id: DataItemId, items: &[coblang_hir::HirDataItem]) -> bool {
+pub(crate) fn place_has_dynamic_odo(
+    item_id: DataItemId,
+    items: &[coblang_hir::HirDataItem],
+) -> bool {
     let Some(it) = items.get(item_id.as_u32() as usize) else {
         return false;
     };
-    if it.dimensions.iter().any(|d| d.depending_on.is_some()) {
+    if matches!(
+        it.ty,
+        HirType::Group {
+            odo_presence: coblang_hir::DynamicOdoPresence::HasDynamicOdo,
+            ..
+        }
+    ) {
         return true;
     }
-    it.children
-        .iter()
-        .any(|&cid| place_has_dynamic_odo(cid, items))
+    it.children.iter().any(|&cid| {
+        items.get(cid.as_u32() as usize).is_some_and(|ch| {
+            ch.dimensions.iter().any(|d| d.depending_on.is_some())
+                || place_has_dynamic_odo(cid, items)
+        })
+    })
 }
 
 /// Determines whether `prog_ctx` uses big-endian `USAGE BINARY` (`COMP` / `COMP-4`) storage.
@@ -5931,7 +5960,7 @@ WORKING-STORAGE SECTION.
 LINKAGE SECTION.
 01 LK-AX  PIC X ANY LENGTH.
 01 LK-AX2 PIC X ANY LENGTH.
-01 LK-AN  PIC S9(4) ANY NUMERIC.
+01 LK-AN  PIC 9 ANY NUMERIC.
 01 BV-BE  PIC S9(4) COMP.
 01 BV-SB  PIC S9(4)V99 COMP.
 01 BV-C5  PIC S9(4) COMP-5.
@@ -5943,12 +5972,13 @@ LINKAGE SECTION.
 01 BV-PT  USAGE POINTER.
 01 BV-BIG PIC X(48).
 01 LK-OM  PIC X(4).
+01 LK-FIXED PIC X(8).
 PROCEDURE DIVISION USING
     BY REFERENCE LK-AX LK-AX2 LK-AN
     BY VALUE BV-BE BV-SB BV-C5 BV-C1 BV-C2 BV-ZD BV-PK BV-ED BV-PT BV-BIG
     BY REFERENCE LK-OM.
     CALL 'EXT_PASS' USING BY REFERENCE TBL-LEAF(1) LK-AX LK-AX(1:1) BY CONTENT LK-AX BY VALUE LK-AN.
-    ENTRY 'ALT-ANY' USING LK-AX WS-FIXED.
+    ENTRY 'ALT-ANY' USING LK-AX LK-FIXED.
     GOBACK.
 END PROGRAM SUB-ANY.
 
@@ -5965,7 +5995,7 @@ WORKING-STORAGE SECTION.
 LINKAGE SECTION.
 01 LK-AX   PIC X ANY LENGTH.
 01 LK-AX2  PIC X ANY LENGTH.
-01 LK-AN   PIC S9(4) ANY NUMERIC.
+01 LK-AN   PIC 9 ANY NUMERIC.
 01 LK-ANAT PIC N ANY LENGTH.
 01 LK-OM   PIC X(4).
 PROCEDURE DIVISION USING BY REFERENCE LK-AX LK-AX2 LK-AN LK-ANAT LK-OM.
@@ -5995,7 +6025,7 @@ IDENTIFICATION DIVISION.
 PROGRAM-ID. SUB-ANY-NO-NARG.
 DATA DIVISION.
 LINKAGE SECTION.
-01 LK-AN PIC S9(4) ANY NUMERIC.
+01 LK-AN PIC 9 ANY NUMERIC.
 PROCEDURE DIVISION USING BY REFERENCE LK-AN.
     DISPLAY LK-AN.
     GOBACK.
@@ -6376,6 +6406,143 @@ END PROGRAM ASBESTOS.
             h_syn.0.programs.last_mut().into_iter().for_each(|p| {
                 must(!is_local_storage_or_index_root(bad_id, p));
                 let ok_sp = p.span;
+                let mut ls_prog = p.clone();
+                ls_prog.data_items = vec![
+                    coblang_hir::HirDataItem {
+                        id: DataItemId::new(0),
+                        scope: coblang_common::ScopeId::new(0),
+                        name: None,
+                        level: coblang_common::LevelNumber::Hierarchy(77),
+                        parent: None,
+                        children: Vec::new(),
+                        section: HirStorageSection::WorkingStorage,
+                        ty: HirType::Index,
+                        byte_offset: ByteOffset::ZERO,
+                        total_byte_size: 8,
+                        dimensions: Vec::new(),
+                        redefines: None,
+                        initial_value: None,
+                        span: ok_sp,
+                    },
+                    coblang_hir::HirDataItem {
+                        id: DataItemId::new(1),
+                        scope: coblang_common::ScopeId::new(0),
+                        name: None,
+                        level: coblang_common::LevelNumber::Hierarchy(1),
+                        parent: None,
+                        children: Vec::new(),
+                        section: HirStorageSection::LocalStorage,
+                        ty: HirType::Index,
+                        byte_offset: ByteOffset::ZERO,
+                        total_byte_size: 8,
+                        dimensions: Vec::new(),
+                        redefines: None,
+                        initial_value: None,
+                        span: ok_sp,
+                    },
+                    coblang_hir::HirDataItem {
+                        id: DataItemId::new(2),
+                        scope: coblang_common::ScopeId::new(0),
+                        name: None,
+                        level: coblang_common::LevelNumber::Hierarchy(1),
+                        parent: None,
+                        children: vec![DataItemId::new(3), DataItemId::new(4)],
+                        section: HirStorageSection::LocalStorage,
+                        ty: HirType::Group {
+                            static_byte_len: 8,
+                            odo_presence: coblang_hir::DynamicOdoPresence::StaticSize,
+                        },
+                        byte_offset: ByteOffset::ZERO,
+                        total_byte_size: 8,
+                        dimensions: vec![coblang_hir::HirOccursDim {
+                            min: 1,
+                            max: 2,
+                            element_byte_stride: 4,
+                            depending_on: None,
+                            keys: Vec::new(),
+                            indexed_by: vec![DataItemId::new(0)],
+                        }],
+                        redefines: None,
+                        initial_value: None,
+                        span: ok_sp,
+                    },
+                    coblang_hir::HirDataItem {
+                        id: DataItemId::new(3),
+                        scope: coblang_common::ScopeId::new(0),
+                        name: None,
+                        level: coblang_common::LevelNumber::Hierarchy(5),
+                        parent: Some(DataItemId::new(2)),
+                        children: vec![DataItemId::new(4)],
+                        section: HirStorageSection::LocalStorage,
+                        ty: HirType::Group {
+                            static_byte_len: 4,
+                            odo_presence: coblang_hir::DynamicOdoPresence::StaticSize,
+                        },
+                        byte_offset: ByteOffset::ZERO,
+                        total_byte_size: 4,
+                        dimensions: Vec::new(),
+                        redefines: None,
+                        initial_value: None,
+                        span: ok_sp,
+                    },
+                    coblang_hir::HirDataItem {
+                        id: DataItemId::new(4),
+                        scope: coblang_common::ScopeId::new(0),
+                        name: None,
+                        level: coblang_common::LevelNumber::Hierarchy(10),
+                        parent: Some(DataItemId::new(3)),
+                        children: Vec::new(),
+                        section: HirStorageSection::LocalStorage,
+                        ty: HirType::Index,
+                        byte_offset: ByteOffset::ZERO,
+                        total_byte_size: 8,
+                        dimensions: vec![coblang_hir::HirOccursDim {
+                            min: 1,
+                            max: 2,
+                            element_byte_stride: 8,
+                            depending_on: Some(DataItemId::new(1)),
+                            keys: Vec::new(),
+                            indexed_by: Vec::new(),
+                        }],
+                        redefines: None,
+                        initial_value: None,
+                        span: ok_sp,
+                    },
+                    coblang_hir::HirDataItem {
+                        id: DataItemId::new(5),
+                        scope: coblang_common::ScopeId::new(0),
+                        name: None,
+                        level: coblang_common::LevelNumber::Hierarchy(1),
+                        parent: None,
+                        children: Vec::new(),
+                        section: HirStorageSection::WorkingStorage,
+                        ty: HirType::Group {
+                            static_byte_len: 8,
+                            odo_presence: coblang_hir::DynamicOdoPresence::HasDynamicOdo,
+                        },
+                        byte_offset: ByteOffset::ZERO,
+                        total_byte_size: 8,
+                        dimensions: Vec::new(),
+                        redefines: None,
+                        initial_value: None,
+                        span: ok_sp,
+                    },
+                ];
+                must(is_local_storage_or_index_root(DataItemId::new(0), &ls_prog));
+                must(is_local_storage_or_index_root(DataItemId::new(1), &ls_prog));
+                must(!place_has_dynamic_odo(bad_id, &ls_prog.data_items));
+                must(!place_has_dynamic_odo(
+                    DataItemId::new(0),
+                    &ls_prog.data_items,
+                ));
+                must(place_has_dynamic_odo(
+                    DataItemId::new(2),
+                    &ls_prog.data_items,
+                ));
+                must(place_has_dynamic_odo(
+                    DataItemId::new(5),
+                    &ls_prog.data_items,
+                ));
                 p.returning_item = Some(bad_id);
                 p.using_params.push(coblang_hir::HirUsingParam {
                     source: HirParamSource::Using,
@@ -6462,7 +6629,6 @@ END PROGRAM ASBESTOS.
                 let mut bad_sentinel = b"__COBLANG_FD_ARG__\0".to_vec();
                 bad_sentinel.extend_from_slice(&999_u32.to_le_bytes());
                 let short_sentinel = b"__COBLANG_FD_ARG__\0\x01".to_vec();
-                let _ = n5_pl;
                 p.entry_statements.push(HirStmt::Call(Box::new(HirCallSpec {
                     callee: HirExpr::Const {
                         value: HirConstValue::Bytes(b"   ".to_vec()),
@@ -6478,6 +6644,8 @@ END PROGRAM ASBESTOS.
                             span: ok_sp,
                         }),
                         HirCallArg::ByContent(trim_call),
+                        HirCallArg::ByContent(HirExpr::LengthOf(n5_pl.clone())),
+                        HirCallArg::ByValue(HirExpr::LengthOf(n5_pl)),
                         HirCallArg::ByValue(HirExpr::Const {
                             value: HirConstValue::Decimal {
                                 text: neg_dec_sym,

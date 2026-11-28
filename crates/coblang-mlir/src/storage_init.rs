@@ -593,60 +593,15 @@ fn populate_initial_root_images(
     interner: &SymbolInterner,
 ) -> Result<()> {
     allocate_blank_root_images(plan, prog, interner)?;
-
-    // Pass 1: apply default category initialization to primary elementary items on StaticImage roots
-    // (when `default_byte` is set on `DirectBuffer`, preserve `default_byte` except zeroing pointer/index leaves).
-    for item in &prog.data_items {
-        if matches!(
-            item.level,
-            LevelNumber::Condition88 | LevelNumber::Constant78 | LevelNumber::Renames66
-        ) || matches!(item.ty, HirType::Group { .. })
-            || is_item_under_redefines(item, None, &prog.data_items)
-        {
-            continue;
-        }
-        let Some(loc) = plan
-            .items
-            .get(item.id.as_u32() as usize)
-            .and_then(Option::as_ref)
-        else {
-            continue;
-        };
-        let Some(RootStorageRecord {
-            backing,
-            init: RootInitStrategy::StaticImage(init_bytes),
-            ..
-        }) = plan.roots.get_mut(loc.root_idx)
-        else {
-            continue;
-        };
-        let preserve_default_byte = *backing == RootBackingKind::DirectBuffer
-            && prog.formatting.default_byte.is_some()
-            && !matches!(
-                item.ty,
-                HirType::Pointer | HirType::ProgramPointer | HirType::Index
-            );
-        if preserve_default_byte {
-            continue;
-        }
-        let _ = apply_across_dims(
-            init_bytes,
-            loc.base_byte_offset as usize,
-            loc.elem_byte_len as usize,
-            &item.dimensions,
-            |slice| {
-                encode_default_category_bytes(slice, &loc.field_spec.desc);
-                Ok(())
-            },
-        );
-    }
+    apply_default_category_root_images(plan, prog);
 
     // Pass 2: apply explicit `VALUE` clauses in declaration order on StaticImage roots.
     for item in &prog.data_items {
         if matches!(
             item.level,
             LevelNumber::Condition88 | LevelNumber::Constant78 | LevelNumber::Renames66
-        ) {
+        ) || is_item_under_redefines(item, None, &prog.data_items)
+        {
             continue;
         }
         let Some(loc) = plan
@@ -692,6 +647,74 @@ fn populate_initial_root_images(
         )?;
     }
     Ok(())
+}
+
+/// Applies default category byte initialization to primary elementary items on `StaticImage` roots.
+///
+/// # Arguments
+///
+/// * `plan` - Mutable storage plan.
+/// * `prog` - Source [`HirProgram`].
+fn apply_default_category_root_images(plan: &mut ProgramStoragePlan, prog: &HirProgram) {
+    for item in &prog.data_items {
+        if matches!(
+            item.level,
+            LevelNumber::Condition88 | LevelNumber::Constant78 | LevelNumber::Renames66
+        ) || matches!(item.ty, HirType::Group { .. })
+            || is_item_under_redefines(item, None, &prog.data_items)
+        {
+            continue;
+        }
+        let Some(loc) = plan
+            .items
+            .get(item.id.as_u32() as usize)
+            .and_then(Option::as_ref)
+        else {
+            continue;
+        };
+        let Some(RootStorageRecord {
+            backing,
+            init: RootInitStrategy::StaticImage(init_bytes),
+            ..
+        }) = plan.roots.get_mut(loc.root_idx)
+        else {
+            continue;
+        };
+        let default_byte_opt = (*backing == RootBackingKind::DirectBuffer)
+            .then_some(prog.formatting.default_byte)
+            .flatten();
+        if let Some(fb) = default_byte_opt {
+            if matches!(item.ty, HirType::Index) {
+                let raw_idx = i64::from(i32::from_ne_bytes([fb; 4])).to_ne_bytes();
+                let _ = apply_across_dims(
+                    init_bytes,
+                    loc.base_byte_offset as usize,
+                    loc.elem_byte_len as usize,
+                    &item.dimensions,
+                    |slice| {
+                        for (d, s) in slice.iter_mut().zip(raw_idx) {
+                            *d = s;
+                        }
+                        Ok(())
+                    },
+                );
+                continue;
+            }
+            if !matches!(item.ty, HirType::Pointer | HirType::ProgramPointer) {
+                continue;
+            }
+        }
+        let _ = apply_across_dims(
+            init_bytes,
+            loc.base_byte_offset as usize,
+            loc.elem_byte_len as usize,
+            &item.dimensions,
+            |slice| {
+                encode_default_category_bytes(slice, &loc.field_spec.desc);
+                Ok(())
+            },
+        );
+    }
 }
 
 /// Builds a startup [`DecodedInitPlan`] (`IncludeFiller`, `RestoreValue`) for a large `.bss` root `01`/`77` item.
@@ -821,10 +844,8 @@ fn encode_default_category_bytes(slice: &mut [u8], desc: &MoveFieldDesc) {
             let _ = execute_move(MoveSource::Decimal(FixedDecimal::ZERO), slice, desc);
         }
         DataCategory::Index => {
-            if let Some(dst) = slice.get_mut(..8) {
-                dst.copy_from_slice(&1_i64.to_ne_bytes());
-            } else {
-                slice.fill(0);
+            for (d, s) in slice.iter_mut().zip(1_i64.to_ne_bytes()) {
+                *d = s;
             }
         }
         _ => {
@@ -891,15 +912,10 @@ pub fn encode_const_into_slice(
                 );
             }
             if desc.ty == HirType::Index {
-                if let Some(dst) = slice.get_mut(..8) {
-                    let iv = ascii.parse::<i64>().unwrap_or(1);
-                    dst.copy_from_slice(&iv.to_ne_bytes());
-                }
-                return Ok(());
-            }
-            if desc.ty == HirType::Index && slice.len() == 8 {
                 let iv = ascii.parse::<i64>().unwrap_or(1);
-                slice.copy_from_slice(&iv.to_ne_bytes());
+                for (d, s) in slice.iter_mut().zip(iv.to_ne_bytes()) {
+                    *d = s;
+                }
                 return Ok(());
             }
             let parsed_dec = FixedDecimal::parse_str(&ascii)?;
@@ -1115,6 +1131,10 @@ fn subtree_has_table_values(item_id: DataItemId, prog: &HirProgram) -> bool {
 /// * `value_mode` - `TO VALUE` restoration policy.
 /// * `prog` - Enclosing [`HirProgram`].
 /// * `interner` - Symbol interner for literal text decoding.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Builds serialized INITIALIZE plans across refmod, dynamic ODO, and subordinate trees."
+)]
 fn build_serialized_init_plan_for_outer(
     target: &HirPlace,
     outer_coords: &[usize],
@@ -1129,29 +1149,130 @@ fn build_serialized_init_plan_for_outer(
     };
     let to_value_mask = match value_mode {
         HirInitValueMode::DefaultCategory => InitCategoryMask::NONE,
-        HirInitValueMode::RestoreValue => InitCategoryMask::ALL,
+        HirInitValueMode::RestoreValue | HirInitValueMode::RestoreValueThenDefault => {
+            InitCategoryMask::ALL
+        }
         HirInitValueMode::RestoreCategory(cat) => InitCategoryMask::from_category(cat),
     };
+    let eff_default_mode = match value_mode {
+        HirInitValueMode::RestoreValue | HirInitValueMode::RestoreCategory(_) => {
+            DefaultInitMode::ValueOnlySkipUnvalued
+        }
+        HirInitValueMode::DefaultCategory | HirInitValueMode::RestoreValueThenDefault => {
+            prog.formatting.default_byte.map_or(
+                DefaultInitMode::StandardCobol,
+                DefaultInitMode::DefaultByteForNonData,
+            )
+        }
+    };
 
+    let base_item_opt = prog.data_items.get(target.item.as_u32() as usize);
     if target.refmod.is_some() {
-        let spec = make_runtime_field_spec(target.effective_ty.clone(), prog.formatting);
+        let mut spec = make_runtime_field_spec(target.effective_ty.clone(), prog.formatting);
+        let mut cap_len = target.effective_ty.static_byte_size().max(1);
+        let mut vb = None;
+        if value_mode != HirInitValueMode::DefaultCategory
+            && let Some(b_item) = base_item_opt
+            && let Some(gv) = &b_item.initial_value
+        {
+            let has_unb = prog
+                .data_items
+                .get((b_item.id.as_u32() as usize)..)
+                .unwrap_or(&[])
+                .iter()
+                .take_while(|cand| {
+                    cand.id == b_item.id || is_descendant_of(cand, b_item.id, &prog.data_items)
+                })
+                .any(|cand| cand.dimensions.iter().any(|d| d.max == u32::MAX));
+            cap_len = if has_unb {
+                65_536
+            } else {
+                b_item.total_byte_size.clamp(1, 65_536)
+            };
+            let mut g_buf = vec![spec.desc.overpunch.space_byte(); cap_len as usize];
+            spec.desc.ty = HirType::Group {
+                static_byte_len: cap_len,
+                odo_presence: coblang_hir::DynamicOdoPresence::StaticSize,
+            };
+            encode_const_for_program(gv, &mut g_buf, &spec.desc, prog, interner)?;
+            vb = Some(g_buf);
+        }
+        let has_vb = vb.is_some();
         let entry = RuntimeInitEntry {
             offset: 0,
             dims: Vec::new(),
-            byte_len: target.effective_ty.static_byte_size().max(1),
+            byte_len: cap_len,
             desc: spec.desc,
             filler: FillerMembership::NamedField,
             redefines: RedefinesMembership::PrimaryStorage,
-            value_bytes: None,
+            value_bytes: vb,
         };
         return Ok(encode_init_plan(&DecodedInitPlan {
             filler_policy: FillerPolicy::IncludeFiller,
             to_value_mask,
-            default_mode: prog.formatting.default_byte.map_or(
-                DefaultInitMode::StandardCobol,
-                DefaultInitMode::DefaultByteForNonData,
-            ),
+            default_mode: if has_vb {
+                eff_default_mode
+            } else {
+                prog.formatting.default_byte.map_or(
+                    DefaultInitMode::StandardCobol,
+                    DefaultInitMode::DefaultByteForNonData,
+                )
+            },
             entries: vec![entry],
+        }));
+    }
+
+    if value_mode != HirInitValueMode::DefaultCategory
+        && let Some(b_item) = base_item_opt
+        && matches!(
+            b_item.ty,
+            HirType::Group {
+                odo_presence: coblang_hir::DynamicOdoPresence::HasDynamicOdo,
+                ..
+            }
+        )
+        && let Some(gv) = &b_item.initial_value
+    {
+        let has_unb = prog
+            .data_items
+            .get((b_item.id.as_u32() as usize)..)
+            .unwrap_or(&[])
+            .iter()
+            .take_while(|cand| {
+                cand.id == b_item.id || is_descendant_of(cand, b_item.id, &prog.data_items)
+            })
+            .any(|cand| cand.dimensions.iter().any(|d| d.max == u32::MAX));
+        let cap_len = if has_unb {
+            65_536
+        } else {
+            b_item.total_byte_size.clamp(1, 65_536)
+        };
+        let mut spec = make_runtime_field_spec(
+            HirType::Group {
+                static_byte_len: cap_len,
+                odo_presence: coblang_hir::DynamicOdoPresence::StaticSize,
+            },
+            prog.formatting,
+        );
+        let mut g_buf = vec![spec.desc.overpunch.space_byte(); cap_len as usize];
+        encode_const_for_program(gv, &mut g_buf, &spec.desc, prog, interner)?;
+        spec.desc.ty = HirType::Group {
+            static_byte_len: cap_len,
+            odo_presence: coblang_hir::DynamicOdoPresence::StaticSize,
+        };
+        return Ok(encode_init_plan(&DecodedInitPlan {
+            filler_policy,
+            to_value_mask,
+            default_mode: eff_default_mode,
+            entries: vec![RuntimeInitEntry {
+                offset: 0,
+                dims: Vec::new(),
+                byte_len: cap_len,
+                desc: spec.desc,
+                filler: FillerMembership::NamedField,
+                redefines: RedefinesMembership::PrimaryStorage,
+                value_bytes: Some(g_buf),
+            }],
         }));
     }
 
@@ -1164,10 +1285,7 @@ fn build_serialized_init_plan_for_outer(
     Ok(encode_init_plan(&DecodedInitPlan {
         filler_policy,
         to_value_mask,
-        default_mode: prog.formatting.default_byte.map_or(
-            DefaultInitMode::StandardCobol,
-            DefaultInitMode::DefaultByteForNonData,
-        ),
+        default_mode: eff_default_mode,
         entries,
     }))
 }

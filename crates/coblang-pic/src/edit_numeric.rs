@@ -169,9 +169,9 @@ struct EditRenderState {
     seen_suppress_or_float: bool,
     /// Fill character used during suppression (`b' '` or `b'*'`).
     suppress_fill: u8,
-    /// Optional floating symbol (`'$'`, `'+'`, `'-'`, `' '`) waiting to be emitted right before the first significant position.
-    pending_float_char: Option<u8>,
-    /// Index of the most recent output byte written by a suppressed floating slot, so the float symbol can be placed there if `.` or `9` arrives.
+    /// Pending floating sign/currency byte string (`"$"` / `"$US"` / `"+"` / `"-"`) emitted before the first significant position.
+    pending_float_bytes: Vec<u8>,
+    /// Index of the most recent output byte written by a suppressed floating slot, so the float symbol can be placed ending there.
     last_float_out_idx: Option<usize>,
     /// Whether the first anchor `Floating*` op has already been seen.
     seen_float_anchor: bool,
@@ -199,12 +199,12 @@ fn render_edited_ops(
     } else {
         b' '
     };
-    let pending_float_char = detect_float_char(edit_ops, is_neg);
+    let pending_float_bytes = detect_float_bytes(edit_ops, is_neg);
     let mut st = EditRenderState {
         started: false,
         seen_suppress_or_float: false,
         suppress_fill: fill,
-        pending_float_char,
+        pending_float_bytes,
         last_float_out_idx: None,
         seen_float_anchor: false,
         digit_idx: 0,
@@ -214,34 +214,42 @@ fn render_edited_ops(
     for &op in edit_ops {
         render_single_op(op, digit_chars, is_neg, cfg, &mut st, &mut out);
     }
-    if let (Some(fl_ch), Some(pos)) = (st.pending_float_char.take(), st.last_float_out_idx) {
-        out.get_mut(pos..=pos).unwrap_or(&mut []).fill(fl_ch);
+    if !st.pending_float_bytes.is_empty() {
+        let fl = core::mem::take(&mut st.pending_float_bytes);
+        let end = st.last_float_out_idx.unwrap_or(0);
+        let start = (end + 1).saturating_sub(fl.len());
+        for (dst_b, &src_b) in out.iter_mut().skip(start).zip(fl.iter()) {
+            *dst_b = src_b;
+        }
     }
     out
 }
 
-/// Determines the floating insertion byte (`Some(b'$')`, `Some(b'+')`, `Some(b'-')`, `Some(b' ')`), if any.
+/// Determines the floating insertion byte sequence (`"$"` / `"$US"` / `"+"` / `"-"`, etc.), if any.
 ///
 /// # Arguments
 ///
 /// * `edit_ops` - Compiled `PicEditOp` slice.
 /// * `is_neg` - Whether quantized value is `< 0`.
 #[must_use]
-fn detect_float_char(edit_ops: &[PicEditOp], is_neg: bool) -> Option<u8> {
+fn detect_float_bytes(edit_ops: &[PicEditOp], is_neg: bool) -> Vec<u8> {
+    let mut prefix = Vec::new();
     for &op in edit_ops {
         match op {
-            PicEditOp::FloatingSignPlus => return Some(if is_neg { b'-' } else { b'+' }),
-            PicEditOp::FloatingSignMinus => return Some(if is_neg { b'-' } else { b' ' }),
+            PicEditOp::FloatingCurrencyPrefixByte(b) => prefix.push(b),
+            PicEditOp::FloatingSignPlus => return vec![if is_neg { b'-' } else { b'+' }],
+            PicEditOp::FloatingSignMinus => return vec![if is_neg { b'-' } else { b' ' }],
             PicEditOp::FloatingCurrency(ch) => {
-                return Some(if ch.is_ascii() { ch as u8 } else { b'$' });
+                prefix.push(u8::try_from(u32::from(ch)).unwrap_or(b'$'));
+                return prefix;
             }
             _ => {}
         }
     }
-    None
+    Vec::new()
 }
 
-/// Flushes any pending floating sign/currency character into `last_float_out_idx` when significance begins.
+/// Flushes any pending floating sign/currency bytes ending at `last_float_out_idx` when significance begins.
 ///
 /// # Arguments
 ///
@@ -250,9 +258,15 @@ fn detect_float_char(edit_ops: &[PicEditOp], is_neg: bool) -> Option<u8> {
 fn flush_float_on_start(st: &mut EditRenderState, out: &mut [u8]) {
     if !st.started {
         st.started = true;
-        if let Some(fl_ch) = st.pending_float_char.take() {
-            let pos = st.last_float_out_idx.unwrap_or(0);
-            out.get_mut(pos..=pos).unwrap_or(&mut []).fill(fl_ch);
+        if !st.pending_float_bytes.is_empty() {
+            let fl = core::mem::take(&mut st.pending_float_bytes);
+            let end = st.last_float_out_idx.unwrap_or(0);
+            let start = (end + 1).saturating_sub(fl.len());
+            if let Some(dst) = out.get_mut(start..=end)
+                && dst.len() == fl.len()
+            {
+                dst.copy_from_slice(&fl);
+            }
         }
     }
 }
@@ -312,6 +326,10 @@ fn render_single_op(
                 out.push(st.suppress_fill);
             }
         }
+        PicEditOp::FloatingCurrencyPrefixByte(_) => {
+            st.seen_suppress_or_float = true;
+            out.push(b' ');
+        }
         PicEditOp::FloatingSignPlus
         | PicEditOp::FloatingSignMinus
         | PicEditOp::FloatingCurrency(_) => {
@@ -348,7 +366,7 @@ fn render_single_op(
             out.extend_from_slice(if is_neg { b"DB" } else { b"  " });
         }
         PicEditOp::FixedCurrency(ch) => {
-            out.push(if ch.is_ascii() { ch as u8 } else { b'$' });
+            out.push(u8::try_from(u32::from(ch)).unwrap_or(b'$'));
         }
         PicEditOp::ScalingPosition
         | PicEditOp::AlphaSlot

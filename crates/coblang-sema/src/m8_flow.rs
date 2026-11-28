@@ -107,6 +107,7 @@ pub(crate) fn lower_sentence_list(
     sentences: &[Sentence],
     ctx: &mut UnitLowerCtx<'_>,
 ) -> Vec<HirStmt> {
+    check_unreachable_in_sentences(sentences, ctx);
     let mut out = Vec::new();
     for sent in sentences {
         if stmts_contain_next_sentence(&sent.statements) {
@@ -129,6 +130,104 @@ pub(crate) fn lower_sentence_list(
         }
     }
     out
+}
+
+/// Emits `-Wunreachable` (`WarningGroup::Unreachable`) on statements following an unconditional
+/// control transfer (`GO TO`, `GOBACK`, `STOP RUN`, `EXIT PROGRAM/SECTION/PARAGRAPH`) within a
+/// paragraph or section sentence list, exempting plain `CONTINUE` (`syn_misc/0023`).
+///
+/// # Arguments
+///
+/// * `sentences` - Consecutive sentences inside one paragraph or section header block.
+/// * `ctx` - Unit lowering context.
+fn check_unreachable_in_sentences(sentences: &[Sentence], ctx: &mut UnitLowerCtx<'_>) {
+    let mut unreachable = false;
+    let mut warned = false;
+    for sent in sentences {
+        for stmt in &sent.statements {
+            if matches!(stmt, Stmt::Entry { .. }) {
+                unreachable = false;
+                warned = false;
+                continue;
+            }
+            if unreachable
+                && !warned
+                && let Some(verb_lbl) = unreachable_stmt_verb_label(stmt)
+            {
+                ctx.sink.emit(Diagnostic::warning(
+                    DiagnosticCode::W0006GeneralWarning,
+                    coblang_diag::WarningGroup::Unreachable,
+                    Some(stmt.span()),
+                    format!("unreachable statement '{verb_lbl}'"),
+                ));
+                warned = true;
+            }
+            if is_unconditional_transfer_stmt(stmt) {
+                unreachable = true;
+                warned = false;
+            }
+        }
+    }
+}
+
+/// Returns `true` when `stmt` unconditionally transfers control out of sequential fallthrough.
+///
+/// # Arguments
+///
+/// * `stmt` - Inspected AST [`Stmt`].
+#[must_use]
+const fn is_unconditional_transfer_stmt(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::GoTo {
+            depending_on: None, ..
+        }
+        | Stmt::GoToEntry {
+            depending_on: None, ..
+        }
+        | Stmt::Goback { .. }
+        | Stmt::Stop {
+            kind: coblang_syntax::ast::StopKind::Run(_),
+            ..
+        } => true,
+        Stmt::Exit { kind, .. } => !matches!(kind, coblang_syntax::ast::ExitKind::PlainEndpoint),
+        _ => false,
+    }
+}
+
+/// Returns the display verb label for `-Wunreachable`, or `None` for plain `CONTINUE` (`after_seconds: None`).
+///
+/// # Arguments
+///
+/// * `stmt` - Unreachable AST [`Stmt`].
+#[must_use]
+const fn unreachable_stmt_verb_label(stmt: &Stmt) -> Option<&'static str> {
+    match stmt {
+        Stmt::Continue {
+            after_seconds: None,
+            ..
+        } => None,
+        Stmt::Continue {
+            after_seconds: Some(_),
+            ..
+        } => Some("CONTINUE AFTER"),
+        Stmt::Display { .. } => Some("DISPLAY"),
+        Stmt::Move { .. } => Some("MOVE"),
+        Stmt::Compute { .. } => Some("COMPUTE"),
+        Stmt::Add { .. } => Some("ADD"),
+        Stmt::Subtract { .. } => Some("SUBTRACT"),
+        Stmt::Multiply { .. } => Some("MULTIPLY"),
+        Stmt::Divide { .. } => Some("DIVIDE"),
+        Stmt::Call { .. } => Some("CALL"),
+        Stmt::PerformInline { .. } | Stmt::PerformOutofLine { .. } => Some("PERFORM"),
+        Stmt::If { .. } => Some("IF"),
+        Stmt::Evaluate { .. } => Some("EVALUATE"),
+        Stmt::Set { .. } => Some("SET"),
+        Stmt::GoTo { .. } | Stmt::GoToEntry { .. } => Some("GO TO"),
+        Stmt::Stop { .. } => Some("STOP"),
+        Stmt::Goback { .. } => Some("GOBACK"),
+        Stmt::Exit { .. } => Some("EXIT"),
+        _ => Some("STATEMENT"),
+    }
 }
 
 /// Allocates an unnamed compiler-internal `WORKING-STORAGE` temporary item and returns its [`HirPlace`].
@@ -222,8 +321,99 @@ pub(crate) fn const_int_expr(
 /// Lowers `PERFORM` (`Once`, `Times`, `Until`, and `Varying ... After ...`) around `core_body`.
 ///
 /// # Arguments
+/// Lowers an inline `PERFORM ... END-PERFORM` statement, evaluating `UNTIL` before `body` so
+/// constant-`UNTIL` warnings precede body diagnostics and `TEST BEFORE UNTIL TRUE` downgrades `body`.
+///
+/// # Arguments
 ///
 /// * `control` - AST [`PerformControl`] specification.
+/// * `body` - Inline loop body statements.
+/// * `span` - Statement span.
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Unit lowering context.
+pub(crate) fn emit_perform_inline_with_dead_check(
+    control: &PerformControl,
+    body: &[Stmt],
+    span: SourceSpan,
+    out: &mut Vec<HirStmt>,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    if let PerformControl::Until {
+        test_pos,
+        condition,
+    } = control
+    {
+        let trace_s = crate::m13_exceptions::unit_may_trace_stmts(ctx);
+        let test_before = map_test_pos(*test_pos);
+        let cond_span = crate::m13_exceptions::condition_span(condition);
+        let until = lower_condition(condition, ctx);
+        if !matches!(
+            condition,
+            coblang_syntax::ast::Condition::BooleanConst { .. }
+        ) {
+            emit_perform_until_const_warnings(&until, test_before, cond_span, ctx);
+        }
+        let is_dead_body =
+            test_before == HirLoopTest::Before && is_const_true_hir_cond(&until, ctx.interner);
+        let mut core_body = Vec::new();
+        if is_dead_body {
+            crate::lower_hir::run_in_dead_branch(ctx, |c| {
+                crate::lower_hir::lower_stmt_slice(body, &mut core_body, c);
+            });
+        } else {
+            crate::lower_hir::lower_stmt_slice(body, &mut core_body, ctx);
+        }
+        if trace_s {
+            out.push(crate::m13_exceptions::make_trace_stmt_hook("PERFORM", span));
+            if test_before == HirLoopTest::Before {
+                out.push(crate::m13_exceptions::make_trace_stmt_hook(
+                    "UNTIL", cond_span,
+                ));
+            }
+            out.push(crate::m13_exceptions::make_trace_auto_guard(false, span));
+        }
+        let mut body_stmts = if trace_s {
+            let mut wrapped = vec![crate::m13_exceptions::make_trace_auto_guard(true, span)];
+            wrapped.extend(core_body);
+            wrapped.push(crate::m13_exceptions::make_trace_auto_guard(false, span));
+            wrapped
+        } else {
+            core_body
+        };
+        let mut cycle_step = Vec::new();
+        if trace_s {
+            if test_before == HirLoopTest::Before {
+                cycle_step.push(crate::m13_exceptions::make_trace_stmt_hook(
+                    "UNTIL", cond_span,
+                ));
+            } else {
+                body_stmts.push(crate::m13_exceptions::make_trace_stmt_hook(
+                    "UNTIL", cond_span,
+                ));
+            }
+        }
+        out.push(HirStmt::Loop {
+            kind: HirLoopKind::UserPerform,
+            test_before,
+            until,
+            body: body_stmts,
+            cycle_step,
+            span,
+        });
+        if trace_s {
+            out.push(crate::m13_exceptions::make_trace_auto_guard(true, span));
+        }
+        return;
+    }
+    let mut b = Vec::new();
+    crate::lower_hir::lower_stmt_slice(body, &mut b, ctx);
+    emit_perform_control_loop(control, b, span, out, ctx);
+}
+
+/// Lowers out-of-line and counted/varying `PERFORM` loop structures into [`HirStmt::Loop`].
+///
+/// # Arguments
+/// * `control` - Parsed `PERFORM` iteration control specification.
 /// * `core_body` - Lowered loop body statements.
 /// * `span` - Statement span.
 /// * `out` - Output [`HirStmt`] accumulator.
@@ -272,14 +462,11 @@ pub(crate) fn emit_perform_control_loop(
             let test_before = map_test_pos(*test_pos);
             let cond_span = crate::m13_exceptions::condition_span(condition);
             let until = lower_condition(condition, ctx);
-            emit_const_numlit_cond_warnings(&until, cond_span, ctx);
-            if is_const_false_hir_cond(&until, ctx.interner) {
-                ctx.sink.emit(Diagnostic::warning(
-                    DiagnosticCode::W0006GeneralWarning,
-                    coblang_diag::WarningGroup::DialectExtension,
-                    Some(cond_span),
-                    String::from("PERFORM FOREVER since UNTIL is always FALSE"),
-                ));
+            if !matches!(
+                condition,
+                coblang_syntax::ast::Condition::BooleanConst { .. }
+            ) {
+                emit_perform_until_const_warnings(&until, test_before, cond_span, ctx);
             }
             if trace_s {
                 out.push(crate::m13_exceptions::make_trace_stmt_hook("PERFORM", span));
@@ -332,6 +519,43 @@ pub(crate) fn emit_perform_control_loop(
                 out.push(crate::m13_exceptions::make_trace_auto_guard(true, span));
             }
         }
+    }
+}
+
+/// Emits constant-condition warnings (`PERFORM FOREVER` / `NEVER` / `ONCE`) for `PERFORM UNTIL`.
+///
+/// # Arguments
+///
+/// * `until` - Lowered loop termination [`HirCondition`].
+/// * `test_before` - Loop test timing (`Before` vs `After`).
+/// * `cond_span` - Source span of the `UNTIL` condition.
+/// * `ctx` - Unit lowering context.
+fn emit_perform_until_const_warnings(
+    until: &HirCondition,
+    test_before: HirLoopTest,
+    cond_span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    emit_const_numlit_cond_warnings(until, cond_span, ctx);
+    if is_const_false_hir_cond(until, ctx.interner) {
+        ctx.sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            coblang_diag::WarningGroup::Additional,
+            Some(cond_span),
+            String::from("PERFORM FOREVER since UNTIL is always FALSE"),
+        ));
+    } else if is_const_true_hir_cond(until, ctx.interner) {
+        let msg = if test_before == HirLoopTest::Before {
+            "PERFORM NEVER since UNTIL is always TRUE"
+        } else {
+            "PERFORM ONCE since UNTIL is always TRUE"
+        };
+        ctx.sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            coblang_diag::WarningGroup::Additional,
+            Some(cond_span),
+            String::from(msg),
+        ));
     }
 }
 
@@ -679,41 +903,79 @@ pub(crate) fn lower_evaluate_stmt(
         lowered_subjects.push(prepare_evaluate_subject(subj, span, out, ctx));
     }
 
-    let mut fallback = Vec::new();
-    if trace_s && !when_other.is_empty() {
-        fallback.push(crate::m13_exceptions::make_trace_auto_guard(true, span));
-    }
-    crate::m13_exceptions::lower_stmt_slice_with_trace_cont(when_other, &mut fallback, ctx);
-    if trace_s && !when_other.is_empty() {
-        fallback.push(crate::m13_exceptions::make_trace_auto_guard(false, span));
-    }
-
-    for branch in branches.iter().rev() {
+    let mut lowered_branches = Vec::with_capacity(branches.len());
+    let mut prior_branch_always_true = false;
+    for branch in branches {
         let mut branch_cond: Option<HirCondition> = None;
+        let mut all_tuples_false = true;
+        let mut any_tuple_true = false;
         for tuple in &branch.alternatives {
             let tup_cond = build_when_tuple_condition(&lowered_subjects, tuple, span, ctx);
+            if !is_const_false_hir_cond(&tup_cond, ctx.interner) {
+                all_tuples_false = false;
+            }
+            if is_const_true_hir_cond(&tup_cond, ctx.interner) {
+                any_tuple_true = true;
+            }
             branch_cond = Some(match branch_cond {
                 None => tup_cond,
                 Some(prev) => HirCondition::Or(Box::new(prev), Box::new(tup_cond)),
             });
         }
+        let branch_is_dead = prior_branch_always_true || all_tuples_false;
+        if any_tuple_true {
+            prior_branch_always_true = true;
+        }
         let mut then_body = Vec::new();
         if trace_s {
             then_body.push(crate::m13_exceptions::make_trace_auto_guard(true, span));
         }
-        crate::m13_exceptions::lower_stmt_slice_with_trace_cont(&branch.body, &mut then_body, ctx);
+        if branch_is_dead {
+            crate::lower_hir::run_in_dead_branch(ctx, |c| {
+                crate::m13_exceptions::lower_stmt_slice_with_trace_cont(
+                    &branch.body,
+                    &mut then_body,
+                    c,
+                );
+            });
+        } else {
+            crate::m13_exceptions::lower_stmt_slice_with_trace_cont(
+                &branch.body,
+                &mut then_body,
+                ctx,
+            );
+        }
         if trace_s {
             then_body.push(crate::m13_exceptions::make_trace_auto_guard(false, span));
         }
         let cond = branch_cond.unwrap_or(HirCondition::BoolConst(HirTruthValue::False));
+        let w_span = evaluate_branch_when_span(branch, span);
+        lowered_branches.push((cond, then_body, w_span));
+    }
+
+    let mut fallback = Vec::new();
+    if trace_s && !when_other.is_empty() {
+        fallback.push(crate::m13_exceptions::make_trace_auto_guard(true, span));
+    }
+    if prior_branch_always_true {
+        crate::lower_hir::run_in_dead_branch(ctx, |c| {
+            crate::m13_exceptions::lower_stmt_slice_with_trace_cont(when_other, &mut fallback, c);
+        });
+    } else {
+        crate::m13_exceptions::lower_stmt_slice_with_trace_cont(when_other, &mut fallback, ctx);
+    }
+    if trace_s && !when_other.is_empty() {
+        fallback.push(crate::m13_exceptions::make_trace_auto_guard(false, span));
+    }
+
+    for (cond, then_body, w_span) in lowered_branches.into_iter().rev() {
         let if_stmt = HirStmt::If {
             cond,
             then_body,
             else_body: fallback,
-            span,
+            span: w_span,
         };
         fallback = if trace_s {
-            let w_span = evaluate_branch_when_span(branch, span);
             vec![
                 crate::m13_exceptions::make_trace_stmt_hook("WHEN", w_span),
                 if_stmt,
@@ -745,8 +1007,27 @@ fn prepare_evaluate_subject(
 ) -> LoweredEvalSubject {
     match subj {
         EvaluateSubject::Condition(c) => {
+            crate::typecheck::validate_condition_diagnostics_with_folding(
+                c,
+                (ctx.scope, ctx.symtab),
+                &ctx.layout.items,
+                &ctx.layout.conditions_88,
+                ctx.dialect.constant_folding,
+                ctx.interner,
+                ctx.sink,
+            );
             let hc = lower_condition(c, ctx);
-            snapshot_bool_subject(hc, span, out, ctx)
+            if !matches!(c, coblang_syntax::ast::Condition::BooleanConst { .. }) {
+                emit_const_numlit_cond_warnings(&hc, crate::m13_exceptions::condition_span(c), ctx);
+            }
+            let folded = if is_const_true_hir_cond(&hc, ctx.interner) {
+                HirCondition::BoolConst(HirTruthValue::True)
+            } else if is_const_false_hir_cond(&hc, ctx.interner) {
+                HirCondition::BoolConst(HirTruthValue::False)
+            } else {
+                hc
+            };
+            snapshot_bool_subject(folded, span, out, ctx)
         }
         EvaluateSubject::Expr(Expr::Data(dref)) if is_condition_symbol_silent(dref, ctx) => {
             let hc = expand_condition_ref(dref, ctx);
@@ -912,7 +1193,20 @@ fn match_subject_against_object(
     let norm_obj = match obj {
         EvaluateObject::Any => NormalizedWhenObject::Any,
         EvaluateObject::Condition(c) => {
-            NormalizedWhenObject::Condition(Box::new(lower_condition(c, ctx)))
+            crate::typecheck::validate_condition_diagnostics_with_folding(
+                c,
+                (ctx.scope, ctx.symtab),
+                &ctx.layout.items,
+                &ctx.layout.conditions_88,
+                ctx.dialect.constant_folding,
+                ctx.interner,
+                ctx.sink,
+            );
+            let oc = lower_condition(c, ctx);
+            if !matches!(c, coblang_syntax::ast::Condition::BooleanConst { .. }) {
+                emit_const_numlit_cond_warnings(&oc, crate::m13_exceptions::condition_span(c), ctx);
+            }
+            NormalizedWhenObject::Condition(Box::new(oc))
         }
         EvaluateObject::Range {
             negated,
@@ -938,27 +1232,7 @@ fn match_subject_against_object(
             },
             LoweredEvalSubject::Value(_) => *oc,
             LoweredEvalSubject::RuntimeBool(flag_pl) => {
-                let is_one = HirCondition::Compare {
-                    op: HirRelOp::Eq,
-                    lhs: HirExpr::Place(flag_pl.clone()),
-                    rhs: const_int_expr("1", span, ctx),
-                };
-                let is_zero = HirCondition::Compare {
-                    op: HirRelOp::Eq,
-                    lhs: HirExpr::Place(flag_pl.clone()),
-                    rhs: const_int_expr("0", span, ctx),
-                };
-                match *oc {
-                    HirCondition::BoolConst(HirTruthValue::True) => is_one,
-                    HirCondition::BoolConst(HirTruthValue::False) => is_zero,
-                    other => HirCondition::Or(
-                        Box::new(HirCondition::And(Box::new(is_one), Box::new(other.clone()))),
-                        Box::new(HirCondition::And(
-                            Box::new(is_zero),
-                            Box::new(HirCondition::Not(Box::new(other))),
-                        )),
-                    ),
-                }
+                match_runtime_bool_subject(flag_pl, *oc, span, ctx)
             }
         },
         NormalizedWhenObject::Range { negated, low, high } => match subj {
@@ -985,7 +1259,9 @@ fn match_subject_against_object(
                         rhs: lo_h,
                     }
                 };
-                apply_polarity(base_cmp, negated)
+                let full_cmp = apply_polarity(base_cmp, negated);
+                emit_const_numlit_cond_warnings(&full_cmp, low.span(), ctx);
+                full_cmp
             }
             LoweredEvalSubject::ConstBool(_) | LoweredEvalSubject::RuntimeBool(_) => {
                 let _ = lower_expr_with_cat(low, ctx);
@@ -995,6 +1271,43 @@ fn match_subject_against_object(
                 HirCondition::BoolConst(HirTruthValue::False)
             }
         },
+    }
+}
+
+/// Builds a boolean biconditional comparison between a materialized `0`/`1` `flag_pl` subject and `oc`.
+///
+/// # Arguments
+///
+/// * `flag_pl` - Materialized boolean subject place (`1` = true, `0` = false).
+/// * `oc` - Lowered `WHEN` condition object.
+/// * `span` - Enclosing `EVALUATE` span.
+/// * `ctx` - Unit lowering context.
+fn match_runtime_bool_subject(
+    flag_pl: &HirPlace,
+    oc: HirCondition,
+    span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> HirCondition {
+    let is_one = HirCondition::Compare {
+        op: HirRelOp::Eq,
+        lhs: HirExpr::Place(flag_pl.clone()),
+        rhs: const_int_expr("1", span, ctx),
+    };
+    let is_zero = HirCondition::Compare {
+        op: HirRelOp::Eq,
+        lhs: HirExpr::Place(flag_pl.clone()),
+        rhs: const_int_expr("0", span, ctx),
+    };
+    match oc {
+        HirCondition::BoolConst(HirTruthValue::True) => is_one,
+        HirCondition::BoolConst(HirTruthValue::False) => is_zero,
+        other => HirCondition::Or(
+            Box::new(HirCondition::And(Box::new(is_one), Box::new(other.clone()))),
+            Box::new(HirCondition::And(
+                Box::new(is_zero),
+                Box::new(HirCondition::Not(Box::new(other))),
+            )),
+        ),
     }
 }
 
@@ -1058,6 +1371,35 @@ fn lower_set_to_value_action(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
+    if let Expr::Data(dref) = value
+        && dref.modifier == DataRefModifier::AddressOf
+        && dref.subscripts.is_empty()
+        && dref.refmod.is_none()
+        && let canon = ctx.interner.resolve_canonical(dref.name.base).unwrap_or("")
+        && matches!(canon, "FH--FCD" | "FH--KEYDEF")
+    {
+        lower_set_fh_reg_address(targets, dref, canon == "FH--KEYDEF", span, out, ctx);
+        return;
+    }
+    if let Expr::Data(dref) = value
+        && is_condition_symbol_silent(dref, ctx)
+    {
+        let lbl = ctx
+            .interner
+            .resolve_original(dref.name.base)
+            .unwrap_or("condition");
+        let msg = if dref.modifier == DataRefModifier::AddressOf {
+            format!("condition-name not allowed here: '{lbl}'")
+        } else {
+            String::from("an integer, INDEX, or a POINTER is expected here")
+        };
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(dref.span),
+            msg,
+        ));
+        return;
+    }
     let (val_hir, val_cat) = lower_expr_with_cat(value, ctx);
     let any_obj_target = targets.iter().any(|t| {
         t.modifier != DataRefModifier::AddressOf
@@ -1105,6 +1447,70 @@ fn lower_set_to_value_action(
         return;
     }
     emit_scalar_set_targets(targets, &val_hir, val_cat, span, out, ctx);
+}
+
+/// Lowers `SET <targets> TO ADDRESS OF {FH--FCD | FH--KEYDEF} [OF <file>]` (`$SET FCDREG`).
+///
+/// # Arguments
+///
+/// * `targets` - Target pointer or `ADDRESS OF` [`DataRef`] slice.
+/// * `dref` - Right-hand `FH--FCD` / `FH--KEYDEF` [`DataRef`].
+/// * `is_keydef` - `true` for `FH--KEYDEF`, `false` for `FH--FCD`.
+/// * `span` - Statement span.
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Unit lowering context.
+fn lower_set_fh_reg_address(
+    targets: &[DataRef],
+    dref: &DataRef,
+    is_keydef: bool,
+    span: SourceSpan,
+    out: &mut Vec<HirStmt>,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    let fc_opt = if let Some(&qsym) = dref.name.qualifiers.first() {
+        ctx.symtab
+            .resolve_symbol(ctx.scope, qsym, &[], dref.span, ctx.interner, ctx.sink)
+            .and_then(|rs| match rs {
+                ResolvedSymbol::File(fid) => Some(fid),
+                _ => None,
+            })
+    } else if ctx.files.len() == 1 {
+        ctx.files.first().map(|fc| fc.id)
+    } else {
+        None
+    };
+    let Some(fc_id) = fc_opt else {
+        let lbl = ctx
+            .interner
+            .resolve_original(dref.name.base)
+            .unwrap_or("FH--FCD");
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0004UndefinedSymbol,
+            Some(dref.span),
+            format!("`{lbl}` is not defined"),
+        ));
+        return;
+    };
+    let ptr_val = if is_keydef {
+        coblang_hir::HirPointerValue::FileFhKeydef(fc_id)
+    } else {
+        coblang_hir::HirPointerValue::FileFhFcd(fc_id)
+    };
+    let mut resolved = Vec::with_capacity(targets.len());
+    for t in targets {
+        if let Some(pt) = crate::m11_pointers::resolve_pointer_set_target(t, ctx) {
+            resolved.push(pt);
+        }
+    }
+    if !resolved.is_empty() {
+        out.push(HirStmt::SetPointer(Box::new(
+            coblang_hir::HirSetPointerSpec {
+                targets: resolved,
+                value: ptr_val,
+                span,
+            },
+        )));
+    }
 }
 
 /// Validates and lowers scalar/index `SET <target>... TO <val>` assignments.
@@ -1183,13 +1589,29 @@ fn emit_scalar_set_targets(
                     format!("SET {idx_lbl} TO {const_int} is out of bounds"),
                 ));
             }
-            out.push(HirStmt::AssignArith {
-                targets: vec![(dst_pl, HirRounding::Truncate)],
-                expr: val_hir.clone(),
-                on_size_error: Vec::new(),
-                not_on_size_error: Vec::new(),
-                span,
-            });
+            if dst_cat == DataCategory::Numeric {
+                let trace_s = crate::m13_exceptions::unit_may_trace_stmts(ctx);
+                if trace_s {
+                    out.push(crate::m13_exceptions::make_trace_stmt_hook("SET", span));
+                    out.push(crate::m13_exceptions::make_trace_auto_guard(false, span));
+                }
+                out.push(HirStmt::Move {
+                    src: val_hir.clone(),
+                    dst: dst_pl,
+                    span,
+                });
+                if trace_s {
+                    out.push(crate::m13_exceptions::make_trace_auto_guard(true, span));
+                }
+            } else {
+                out.push(HirStmt::AssignArith {
+                    targets: vec![(dst_pl, HirRounding::Truncate)],
+                    expr: val_hir.clone(),
+                    on_size_error: Vec::new(),
+                    not_on_size_error: Vec::new(),
+                    span,
+                });
+            }
         }
     }
 }
@@ -1254,6 +1676,24 @@ fn lower_single_set_action(
                     state: h_state,
                     span,
                 });
+            } else {
+                let _ = ctx.symtab.resolve_symbol(
+                    ctx.scope,
+                    *switch_name,
+                    &[],
+                    span,
+                    ctx.interner,
+                    ctx.sink,
+                );
+                let kw = match state {
+                    TruthValue::True => "ON",
+                    TruthValue::False => "OFF",
+                };
+                ctx.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0003Syntax,
+                    Some(span),
+                    format!("syntax error, unexpected {kw}"),
+                ));
             }
         }
         SetAction::ToEntry { targets, entry } => {
@@ -1444,6 +1884,18 @@ fn lower_set_condition_88(
         ));
         return;
     }
+    crate::typecheck::validate_set_88_truncation(
+        &chosen_val,
+        &dst_place.effective_ty,
+        ctx.interner,
+        span,
+        ctx.sink,
+    );
+    let trace_s = crate::m13_exceptions::unit_may_trace_stmts(ctx);
+    if trace_s {
+        out.push(crate::m13_exceptions::make_trace_stmt_hook("SET", span));
+        out.push(crate::m13_exceptions::make_trace_auto_guard(false, span));
+    }
     out.push(HirStmt::Move {
         src: HirExpr::Const {
             value: chosen_val,
@@ -1452,6 +1904,9 @@ fn lower_set_condition_88(
         dst: dst_place,
         span,
     });
+    if trace_s {
+        out.push(crate::m13_exceptions::make_trace_auto_guard(true, span));
+    }
 }
 
 /// Constructs the [`HirPlace`] for a level-`88`'s parent item, inheriting any subscripts written on `cond_ref`.
@@ -1467,6 +1922,7 @@ pub(crate) fn build_parent_place_with_subscripts(
     cond_ref: &DataRef,
     ctx: &mut UnitLowerCtx<'_>,
 ) -> HirPlace {
+    ctx.referenced_items.insert(parent_id);
     let (byte_offset, dimensions, ty) = ctx.layout.items.get(parent_id.as_u32() as usize).map_or(
         (
             ByteOffset::new(0),
@@ -1647,7 +2103,7 @@ pub(crate) fn emit_const_numlit_cond_warnings(
                 let tf_lbl = if res { "TRUE" } else { "FALSE" };
                 ctx.sink.emit(Diagnostic::warning(
                     DiagnosticCode::W0006GeneralWarning,
-                    coblang_diag::WarningGroup::StrictTyping,
+                    coblang_diag::WarningGroup::ConstantNumlitExpression,
                     Some(span),
                     format!(
                         "expression '{}' {op_lbl} '{}' is always {tf_lbl}",
@@ -1776,6 +2232,35 @@ pub(crate) fn lower_alter_stmt(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
+    let alter_disp = ctx
+        .dialect
+        .feature_rules
+        .get("alter-statement")
+        .copied()
+        .unwrap_or(
+            if matches!(
+                ctx.dialect.base_dialect,
+                coblang_common::Dialect::Gnu
+                    | coblang_common::Dialect::Default
+                    | coblang_common::Dialect::Cobol85
+                    | coblang_common::Dialect::MicroFocus
+                    | coblang_common::Dialect::Acu
+                    | coblang_common::Dialect::XOpen
+            ) {
+                coblang_diag::FeatureDisposition::Obsolete
+            } else {
+                coblang_diag::FeatureDisposition::Ok
+            },
+        );
+    if alter_disp == coblang_diag::FeatureDisposition::Obsolete {
+        let lbl = ctx.dialect.base_dialect.display_label();
+        ctx.sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0002Obsolete,
+            coblang_diag::WarningGroup::Obsolete,
+            Some(span),
+            format!("ALTER is obsolete in {lbl}"),
+        ));
+    }
     let cur_sec = current_section_symbol(ctx);
     let mut resolved = Vec::with_capacity(pairs.len());
     for (p1, p2) in pairs {

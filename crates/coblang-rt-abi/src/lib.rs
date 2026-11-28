@@ -36,6 +36,7 @@ pub mod xml_json_oo_abi;
 use std::ffi::{CStr, c_char};
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock};
 
 pub use cob_builtins_abi::{
@@ -95,17 +96,17 @@ use coblang_rt_core::{
     exceptions::ExceptionCode, trim_ascii_spaces, with_global_runtime, write_display_items,
 };
 pub use field_abi::{
-    coblang_rt_check_odo, coblang_rt_check_refmod, coblang_rt_check_sub, coblang_rt_class_check,
-    coblang_rt_class_custom, coblang_rt_cmp_alpha, coblang_rt_cmp_alpha_ex, coblang_rt_dec_begin,
-    coblang_rt_dec_binop, coblang_rt_dec_cmp, coblang_rt_dec_div_rem, coblang_rt_dec_neg,
-    coblang_rt_dec_push_ascii, coblang_rt_dec_push_field, coblang_rt_dec_store,
+    coblang_rt_check_numeric, coblang_rt_check_odo, coblang_rt_check_refmod, coblang_rt_check_sub,
+    coblang_rt_class_check, coblang_rt_class_custom, coblang_rt_cmp_alpha, coblang_rt_cmp_alpha_ex,
+    coblang_rt_dec_begin, coblang_rt_dec_binop, coblang_rt_dec_cmp, coblang_rt_dec_div_rem,
+    coblang_rt_dec_neg, coblang_rt_dec_push_ascii, coblang_rt_dec_push_field, coblang_rt_dec_store,
     coblang_rt_disp_begin, coblang_rt_disp_flush, coblang_rt_disp_push_field,
     coblang_rt_disp_push_hex, coblang_rt_disp_push_raw, coblang_rt_get_switch,
     coblang_rt_init_begin, coblang_rt_init_exec, coblang_rt_init_push_rep, coblang_rt_move_desc,
     coblang_rt_set_switch, coblang_rt_sort_table, flush_staged_display_to, read_raw_slice,
     write_raw_slice,
 };
-pub use fileio_abi::{CBL_OC_COMMIT, CBL_OC_ROLLBACK};
+pub use fileio_abi::{CBL_OC_COMMIT, CBL_OC_ROLLBACK, coblang_rt_register_callfh};
 pub use m10_abi::{
     coblang_rt_accept, coblang_rt_disp_flush_env, coblang_rt_insp_begin, coblang_rt_insp_clear_win,
     coblang_rt_insp_convert, coblang_rt_insp_exec, coblang_rt_insp_get_delta,
@@ -153,6 +154,47 @@ pub use screen_abi::{
     coblang_rt_screen_set_attr, coblang_rt_screen_stage_display_item,
     coblang_rt_screen_stage_edit_item,
 };
+
+/// Tracks whether [`cob_init`] is currently active for the running OS process (`false` before `cob_init` and after `cob_tidy`).
+static RUN_UNIT_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+/// Tracks whether `-fimplicit-init` was requested at compile time for C-hosted entrypoints.
+static IMPLICIT_INIT_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` when [`cob_init`] has initialized the active run unit and [`cob_tidy`] has not yet torn it down.
+#[must_use]
+pub fn is_run_unit_initialized() -> bool {
+    RUN_UNIT_INITIALIZED.load(AtomicOrdering::SeqCst)
+}
+
+/// Updates the active run-unit initialization flag.
+///
+/// # Arguments
+///
+/// * `initialized` - `true` on `cob_init`, `false` on `cob_tidy` / `STOP RUN`.
+pub fn set_run_unit_initialized(initialized: bool) {
+    RUN_UNIT_INITIALIZED.store(initialized, AtomicOrdering::SeqCst);
+}
+
+/// Returns `true` when `-fimplicit-init` automatic initialization on C-to-COBOL entry is enabled.
+#[must_use]
+pub fn is_implicit_init_enabled() -> bool {
+    IMPLICIT_INIT_ENABLED.load(AtomicOrdering::SeqCst)
+}
+
+/// Configures `-fimplicit-init` automatic runtime initialization for C-hosted entrypoints.
+///
+/// # Arguments
+///
+/// * `enabled` - Non-zero to enable implicit `cob_init` on C-to-COBOL calls, `0` to disable.
+#[expect(
+    unsafe_code,
+    reason = "Exported clean-room `-fimplicit-init` C-ABI configuration hook."
+)]
+#[unsafe(no_mangle)]
+pub extern "C" fn coblang_rt_set_implicit_init(enabled: i32) {
+    IMPLICIT_INIT_ENABLED.store(enabled != 0, AtomicOrdering::SeqCst);
+}
 
 /// Returns a reference to the run-unit loaded-module handle cache mutex.
 #[must_use]
@@ -230,6 +272,7 @@ pub unsafe extern "C" fn cob_init(arg_count: i32, arg_values: *const *const c_ch
     }
     with_c_abi_state(CAbiRuntimeState::reset);
     with_global_runtime(|rt| rt.initialize(parsed_args));
+    set_run_unit_initialized(true);
 }
 
 /// Flushes standard streams and tears down run-unit state on normal exit.
@@ -239,6 +282,8 @@ pub unsafe extern "C" fn cob_init(arg_count: i32, arg_values: *const *const c_ch
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn cob_tidy() {
+    m13_abi::flush_prof_on_run_unit_exit();
+    set_run_unit_initialized(false);
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
     m11_abi::free_all_tracked_heap_blocks();
@@ -265,6 +310,8 @@ pub extern "C" fn cob_tidy() {
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_prepare_stop_run(status: i32) -> i32 {
+    m13_abi::flush_prof_on_run_unit_exit();
+    set_run_unit_initialized(false);
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
     fileio_abi::close_all_open_connectors();

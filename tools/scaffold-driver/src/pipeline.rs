@@ -25,16 +25,17 @@ use coblang_mlir::{
 };
 use coblang_pp::{
     CdfValue, DebugLinePolicy, FilesystemCopybookResolver, HeaderVisibility, ListingOptions,
-    ListingSymbols, ListingWidth, MessageVisibility, PreprocessConfig, emit_preprocessed_source,
-    preprocess_source_file, render_compiler_listing,
+    ListingSymbols, ListingWidth, MessageVisibility, PreprocessConfig, PreprocessLimits,
+    emit_preprocessed_source, preprocess_source_file_with_env,
+    render_compiler_listing_with_sources,
 };
 use coblang_sema::lower_compilation_group;
 use coblang_syntax::parse_preprocessed_unit;
 
 use crate::cli_features::{
     MgFallbackResolver, collect_ordered_copybooks, ensure_parent_dir, format_makefile_rule,
-    render_diagnostics_with_caret, render_driver_query, strip_call_convention_modifiers,
-    strip_return_path_wrapper, validate_c_include_headers, write_dependency_rules,
+    render_diagnostics_with_caret, render_driver_query, strip_return_path_wrapper,
+    validate_c_include_headers, write_dependency_rules,
 };
 use crate::runtime_conf::{
     EvaluatedRuntimeConfig, evaluate_runtime_config, is_known_compiler_conf_key,
@@ -171,6 +172,7 @@ pub fn execute_compiler_driver_typed_with_stdin(
             env_vars,
             cwd,
             stdin_buf.as_deref(),
+            stdout,
             stderr,
         )?;
         return Ok(CobolExitCode::new(code));
@@ -192,6 +194,7 @@ pub fn execute_compiler_driver_typed_with_stdin(
             env_vars,
             cwd,
             stdin_buf.as_deref(),
+            stdout,
             stderr,
         ),
         CompilationMode::EmitLlvmIr
@@ -549,7 +552,11 @@ fn build_driver_configs(
 ) -> Result<Option<ResolvedDriverConfigs>> {
     let mut dialect_cfg = DialectConfig::for_dialect(parsed.dialect);
     if parsed.flavor == DriverFlavor::Gcobol {
-        dialect_cfg.binary_byteorder = coblang_diag::BinaryByteOrder::Native;
+        dialect_cfg.pretty_display = coblang_diag::DisplayFormatMode::IsoStandard;
+        let _ = dialect_cfg.feature_rules.insert(
+            String::from("__gcobol_flavor"),
+            coblang_diag::FeatureDisposition::Ok,
+        );
     }
     apply_invocation_encoding(&mut dialect_cfg, &parsed.encoding)?;
     let mut warning_policy = WarningPolicy::new();
@@ -639,6 +646,10 @@ struct DriverFlagAccum<'a> {
 /// * `label` - Driver binary label.
 /// * `stderr` - Diagnostic error writer.
 /// * `accum` - Mutable configuration accumulators.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Centralized left-to-right CLI option dispatcher for driver/warning/dialect switches."
+)]
 fn apply_single_extra_driver_flag(
     flag: &str,
     parsed: &ParsedDriverInvocation,
@@ -654,6 +665,25 @@ fn apply_single_extra_driver_flag(
             .dialect_cfg
             .apply_conf_key_value(k.trim(), v.trim(), "<cli>", 1)?;
     } else if flag == "-w" || flag.starts_with("-W") {
+        if flag == "-Wno-dialect" || flag == "-w" || flag == "-Wno-all" {
+            accum.dialect_cfg.feature_rules.insert(
+                String::from("__wno_dialect"),
+                coblang_diag::FeatureDisposition::Ignore,
+            );
+        } else if matches!(flag, "-Wdialect" | "-Wall" | "-Wextra" | "-W") {
+            let _ = accum.dialect_cfg.feature_rules.remove("__wno_dialect");
+        }
+        if matches!(flag, "-Wunsupported" | "-Werror=unsupported") {
+            accum.dialect_cfg.feature_rules.insert(
+                String::from("__wunsupported_explicit"),
+                coblang_diag::FeatureDisposition::Error,
+            );
+        } else if flag == "-Wno-unsupported" {
+            let _ = accum
+                .dialect_cfg
+                .feature_rules
+                .remove("__wunsupported_explicit");
+        }
         accum.warning_policy.apply_cli_flag(flag).map_err(|err| {
             if parsed.flavor == DriverFlavor::Cobc {
                 CoblangError::InvalidCli {
@@ -667,7 +697,7 @@ fn apply_single_extra_driver_flag(
         accum.defines.push(parse_cli_define(def));
     } else if flag == "-fdebugging-line" {
         *accum.debug_policy = DebugLinePolicy::CompileDebugLines;
-    } else if flag == "-debug" || flag == "-d" {
+    } else if flag == "-debug" || flag == "-d" || flag == "--debug" {
         accum
             .dialect_cfg
             .bounds_checks
@@ -677,11 +707,21 @@ fn apply_single_extra_driver_flag(
             .dialect_cfg
             .bounds_checks
             .apply_ec_cli_flag(coblang_diag::BoundCheckToggle::EnabledFatal, ec_spec);
+        apply_ec_size_cli_rules(
+            accum.dialect_cfg,
+            ec_spec,
+            coblang_diag::FeatureDisposition::Ok,
+        );
     } else if let Some(ec_spec) = flag.strip_prefix("-fno-ec=") {
         accum
             .dialect_cfg
             .bounds_checks
             .apply_ec_cli_flag(coblang_diag::BoundCheckToggle::Disabled, ec_spec);
+        apply_ec_size_cli_rules(
+            accum.dialect_cfg,
+            ec_spec,
+            coblang_diag::FeatureDisposition::Ignore,
+        );
     } else if flag == "-fodoslide" {
         accum
             .dialect_cfg
@@ -701,17 +741,19 @@ fn apply_single_extra_driver_flag(
             "<cli>",
             1,
         )?;
-    } else if let Some(fcs_val) = flag.strip_prefix("-fdefault-file-colseq=") {
-        accum.dialect_cfg.apply_conf_key_value(
-            "default-file-colseq",
-            fcs_val.trim(),
-            "<cli>",
-            1,
-        )?;
     } else if flag == "-frelax-syntax-checks" {
         accum
             .dialect_cfg
             .apply_conf_key_value("relax-syntax-checks", "yes", "<cli>", 1)?;
+    } else if flag == "-fdiagnostics-show-option" {
+        let _ = accum.dialect_cfg.feature_rules.insert(
+            String::from("__diag_show_option"),
+            coblang_diag::FeatureDisposition::Ok,
+        );
+        let _ = accum
+            .warning_policy
+            .apply_cli_flag("-Wconstant-numlit-expression");
+        let _ = accum.warning_policy.apply_cli_flag("-Wadditional");
     } else if let Some(book) = flag.strip_prefix("--copy=") {
         accum
             .dialect_cfg
@@ -735,6 +777,71 @@ fn apply_single_extra_driver_flag(
         apply_extra_dialect_flag(accum.dialect_cfg, flag, cwd)?;
     }
     Ok(true)
+}
+
+/// Updates `ec-size-*` entries in `cfg.feature_rules` for CLI `-fec=<spec>` and `-fno-ec=<spec>`.
+///
+/// # Arguments
+///
+/// * `cfg` - Mutable [`coblang_diag::DialectConfig`].
+/// * `raw_spec` - Exception selector stem (`all`, `size`, `size-overflow`, `size-truncation`, `size-zero-divide`, `size-exponentiation`).
+/// * `disp` - Target [`coblang_diag::FeatureDisposition`] (`Ok` for `-fec=`, `Ignore` for `-fno-ec=`).
+fn apply_ec_size_cli_rules(
+    cfg: &mut DialectConfig,
+    raw_spec: &str,
+    disp: coblang_diag::FeatureDisposition,
+) {
+    let lower = raw_spec.trim().to_ascii_lowercase();
+    let norm = lower.strip_prefix("ec-").unwrap_or(&lower);
+    match norm {
+        "all" => {
+            for k in [
+                "ec-size-overflow",
+                "ec-size-truncation",
+                "ec-size-zero-divide",
+                "ec-size-exponentiation",
+                "ec-data-incompatible",
+            ] {
+                let _ = cfg.feature_rules.insert(String::from(k), disp);
+            }
+        }
+        "size" => {
+            for k in [
+                "ec-size-overflow",
+                "ec-size-truncation",
+                "ec-size-zero-divide",
+                "ec-size-exponentiation",
+            ] {
+                let _ = cfg.feature_rules.insert(String::from(k), disp);
+            }
+        }
+        "data" | "data-incompatible" => {
+            let _ = cfg
+                .feature_rules
+                .insert(String::from("ec-data-incompatible"), disp);
+        }
+        "size-overflow" => {
+            let _ = cfg
+                .feature_rules
+                .insert(String::from("ec-size-overflow"), disp);
+        }
+        "size-truncation" => {
+            let _ = cfg
+                .feature_rules
+                .insert(String::from("ec-size-truncation"), disp);
+        }
+        "size-zero-divide" => {
+            let _ = cfg
+                .feature_rules
+                .insert(String::from("ec-size-zero-divide"), disp);
+        }
+        "size-exponentiation" => {
+            let _ = cfg
+                .feature_rules
+                .insert(String::from("ec-size-exponentiation"), disp);
+        }
+        _ => {}
+    }
 }
 
 /// Returns `"cobc"` when running under `GnuCOBOL` flavor/dialect, otherwise `label`.
@@ -797,10 +904,10 @@ fn apply_listing_flag(
     } else if flag == "-ftsymbols" {
         listing_opts.symbols = ListingSymbols::IncludeSymbols;
         true
-    } else if flag == "-fno-theader" {
+    } else if matches!(flag, "-fno-theader" | "-fno-theaders") {
         listing_opts.header = HeaderVisibility::HideHeader;
         true
-    } else if flag == "-fno-tmessages" {
+    } else if matches!(flag, "-fno-tmessage" | "-fno-tmessages") {
         listing_opts.messages = MessageVisibility::HideMessages;
         true
     } else {
@@ -870,14 +977,23 @@ fn apply_extra_dialect_flag(dialect_cfg: &mut DialectConfig, flag: &str, cwd: &P
             String::from("memory-check"),
             coblang_diag::FeatureDisposition::Ok,
         );
+        if flag == "-fmemory-check=pointer" {
+            dialect_cfg.feature_rules.insert(
+                String::from("memory-check-pointer"),
+                coblang_diag::FeatureDisposition::Ok,
+            );
+        } else {
+            let _ = dialect_cfg.feature_rules.remove("memory-check-pointer");
+        }
     } else if flag == "-fno-memory-check" || flag == "-fmemory-check=none" {
         let _ = dialect_cfg.feature_rules.remove("memory-check");
-    } else if flag == "-fdump" || (flag.starts_with("-fdump=") && flag != "-fdump=none") {
-        dialect_cfg
-            .feature_rules
-            .insert(String::from("fdump"), coblang_diag::FeatureDisposition::Ok);
-    } else if flag == "-fno-dump" || flag == "-fdump=none" || flag.starts_with("-fno-dump=") {
-        let _ = dialect_cfg.feature_rules.remove("fdump");
+        let _ = dialect_cfg.feature_rules.remove("memory-check-pointer");
+    } else if flag == "-fdump"
+        || flag.starts_with("-fdump=")
+        || flag == "-fno-dump"
+        || flag.starts_with("-fno-dump=")
+    {
+        apply_fdump_cli_flag(dialect_cfg, flag);
     } else if flag.starts_with("-fmax-errors=") {
         // Accepted diagnostic limit switch.
     } else if let Some(tw_val) = flag.strip_prefix("-ftab-width=") {
@@ -946,6 +1062,72 @@ fn apply_extra_dialect_flag(dialect_cfg: &mut DialectConfig, flag: &str, cwd: &P
     Ok(())
 }
 
+/// Applies `-fdump`, `-fdump=<scopes>`, `-fno-dump`, and `-fno-dump=<scopes>` CLI switches.
+///
+/// # Arguments
+///
+/// * `dialect_cfg` - Mutable [`DialectConfig`] updated in place.
+/// * `flag` - Raw CLI `-fdump*` / `-fno-dump*` switch.
+fn apply_fdump_cli_flag(dialect_cfg: &mut DialectConfig, flag: &str) {
+    /// Canonical `-fdump` storage-section scope keys (`fd`, `ws`, `lo`, `ls`, `sc`).
+    const ALL_SCOPES: [&str; 5] = ["fdump-fd", "fdump-ws", "fdump-lo", "fdump-ls", "fdump-sc"];
+    let lower = flag.to_ascii_lowercase();
+    if lower == "-fdump" || lower == "-fdump=all" {
+        dialect_cfg
+            .feature_rules
+            .insert(String::from("fdump"), coblang_diag::FeatureDisposition::Ok);
+        for sc in ALL_SCOPES {
+            dialect_cfg
+                .feature_rules
+                .insert(String::from(sc), coblang_diag::FeatureDisposition::Ok);
+        }
+    } else if lower == "-fno-dump" || lower == "-fdump=none" || lower == "-fno-dump=all" {
+        let _ = dialect_cfg.feature_rules.remove("fdump");
+        for sc in ALL_SCOPES {
+            let _ = dialect_cfg.feature_rules.remove(sc);
+        }
+    } else if let Some(csv) = lower.strip_prefix("-fdump=") {
+        dialect_cfg
+            .feature_rules
+            .insert(String::from("fdump"), coblang_diag::FeatureDisposition::Ok);
+        for tok in csv.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            if tok == "all" {
+                for sc in ALL_SCOPES {
+                    dialect_cfg
+                        .feature_rules
+                        .insert(String::from(sc), coblang_diag::FeatureDisposition::Ok);
+                }
+            } else {
+                dialect_cfg
+                    .feature_rules
+                    .insert(format!("fdump-{tok}"), coblang_diag::FeatureDisposition::Ok);
+            }
+        }
+    } else {
+        let csv = lower.strip_prefix("-fno-dump=").unwrap_or("");
+        if dialect_cfg.feature_rules.contains_key("fdump")
+            && !ALL_SCOPES
+                .iter()
+                .any(|sc| dialect_cfg.feature_rules.contains_key(*sc))
+        {
+            for sc in ALL_SCOPES {
+                dialect_cfg
+                    .feature_rules
+                    .insert(String::from(sc), coblang_diag::FeatureDisposition::Ok);
+            }
+        }
+        for tok in csv.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            let _ = dialect_cfg.feature_rules.remove(&format!("fdump-{tok}"));
+        }
+        if !ALL_SCOPES
+            .iter()
+            .any(|sc| dialect_cfg.feature_rules.contains_key(*sc))
+        {
+            let _ = dialect_cfg.feature_rules.remove("fdump");
+        }
+    }
+}
+
 /// Applies generic `-f<key>=<val>`, `-fno-<key>`, and `-f<key>` switches after dedicated handlers.
 ///
 /// # Arguments
@@ -961,6 +1143,12 @@ fn apply_generic_f_flag(dialect_cfg: &mut DialectConfig, rest: &str, cwd: &Path)
     if let Some((k, v)) = rest.split_once('=') {
         let kt = k.trim();
         let vt = v.trim();
+        if kt == "callfh" && !vt.is_empty() {
+            dialect_cfg.feature_rules.insert(
+                String::from("__has_callfh"),
+                coblang_diag::FeatureDisposition::Ok,
+            );
+        }
         if validate_cli_f_key_value(kt, vt, cwd)? {
             return Ok(());
         }
@@ -993,6 +1181,26 @@ fn apply_generic_f_flag(dialect_cfg: &mut DialectConfig, rest: &str, cwd: &Path)
         raw_key
     };
     if is_known_driver_bool_f_switch(candidate_key) {
+        if candidate_key == "remove-unreachable" {
+            if bool_val == "no" {
+                dialect_cfg.feature_rules.insert(
+                    String::from("__no_remove_unreachable"),
+                    coblang_diag::FeatureDisposition::Ok,
+                );
+            } else {
+                let _ = dialect_cfg.feature_rules.remove("__no_remove_unreachable");
+            }
+        }
+        if candidate_key == "fast-compare" {
+            if bool_val == "no" {
+                dialect_cfg.feature_rules.insert(
+                    String::from("__no_fast_compare"),
+                    coblang_diag::FeatureDisposition::Ok,
+                );
+            } else {
+                let _ = dialect_cfg.feature_rules.remove("__no_fast_compare");
+            }
+        }
         if dialect_cfg
             .apply_conf_key_value(candidate_key, bool_val, "<cli>", 1)
             .is_err()
@@ -1522,11 +1730,13 @@ fn run_dependency_only_mode(
 
     for input in &parsed.inputs {
         let (disp_name, caller_dir, src_text) = load_cobol_unit_source(input, cwd, stdin_buf)?;
-        let unit_res = preprocess_source_file(
+        let unit_res = preprocess_source_file_with_env(
             &disp_name,
             &caller_dir,
             &src_text,
             &pp_cfg,
+            env_vars,
+            PreprocessLimits::default(),
             &mut source_map,
             &mut sink,
         );
@@ -1704,6 +1914,7 @@ fn emit_save_temps_sidecars(
 /// * `env_vars` - Environment variable pairs.
 /// * `cwd` - Working directory.
 /// * `stdin_buf` - Optional `stdin` bytes.
+/// * `stdout` - Output stream receiving `>>DISPLAY` compile-time messages.
 /// * `stderr` - Diagnostic error writer.
 fn run_emit_c_intermediate_mode(
     parsed: &ParsedDriverInvocation,
@@ -1711,6 +1922,7 @@ fn run_emit_c_intermediate_mode(
     env_vars: &[(String, String)],
     cwd: &Path,
     stdin_buf: Option<&[u8]>,
+    stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<u8> {
     let resolver = build_fs_resolver(parsed, env_vars, cwd);
@@ -1733,15 +1945,20 @@ fn run_emit_c_intermediate_mode(
 
     for input in &parsed.inputs {
         let (disp_name, caller_dir, src_text) = load_cobol_unit_source(input, cwd, stdin_buf)?;
-        let unit_res = preprocess_source_file(
+        let unit_res = preprocess_source_file_with_env(
             &disp_name,
             &caller_dir,
             &src_text,
             &pp_cfg,
+            env_vars,
+            PreprocessLimits::default(),
             &mut source_map,
             &mut sink,
         );
         let unit = unit_res?;
+        for msg in &unit.cdf_env.display_messages {
+            let _ = writeln!(stdout, "{msg}");
+        }
         let group = parse_preprocessed_unit(&unit, &configs.dialect_cfg, &mut interner, &mut sink)?;
         let _ = lower_compilation_group(&group, &configs.dialect_cfg, &mut interner, &mut sink);
 
@@ -1815,21 +2032,28 @@ fn run_preprocess_mode(
 
     for input in &parsed.inputs {
         let (disp_name, caller_dir, src_text) = load_cobol_unit_source(input, cwd, stdin_buf)?;
-        let unit_res = preprocess_source_file(
+        let unit_res = preprocess_source_file_with_env(
             &disp_name,
             &caller_dir,
             &src_text,
             &pp_cfg,
+            env_vars,
+            PreprocessLimits::default(),
             &mut source_map,
             &mut sink,
         );
         let unit = unit_res?;
+        for msg in &unit.cdf_env.display_messages {
+            let _ = writeln!(stdout, "{msg}");
+        }
 
         if let Some(req) = &configs.listing_req {
-            let rendered_lst = render_compiler_listing(
+            let rendered_lst = render_compiler_listing_with_sources(
                 &disp_name,
                 &unit.root_lines,
                 &unit.tokens,
+                Some(&source_map),
+                configs.dialect_cfg.tab_width,
                 &sink,
                 req.options,
             );
@@ -1904,6 +2128,7 @@ fn format_cobc_stdout_preprocess(disp_name: &str, raw_src: &str, emitted_pp: &st
 /// * `env_vars` - Environment variable pairs.
 /// * `cwd` - Working directory.
 /// * `stdin_buf` - Optional `stdin` bytes.
+/// * `stdout` - Output stream receiving `>>DISPLAY` compile-time messages.
 /// * `stderr` - Error stream receiving compiler diagnostics.
 fn run_syntax_only_mode(
     parsed: &ParsedDriverInvocation,
@@ -1911,6 +2136,7 @@ fn run_syntax_only_mode(
     env_vars: &[(String, String)],
     cwd: &Path,
     stdin_buf: Option<&[u8]>,
+    stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<u8> {
     let resolver = build_fs_resolver(parsed, env_vars, cwd);
@@ -1933,20 +2159,30 @@ fn run_syntax_only_mode(
 
     for input in &parsed.inputs {
         let (disp_name, caller_dir, src_text) = load_cobol_unit_source(input, cwd, stdin_buf)?;
-        let unit_res = preprocess_source_file(
+        let unit_res = preprocess_source_file_with_env(
             &disp_name,
             &caller_dir,
             &src_text,
             &pp_cfg,
+            env_vars,
+            PreprocessLimits::default(),
             &mut source_map,
             &mut sink,
         );
-        let mut unit = unit_res?;
+        let unit = unit_res?;
+        for msg in &unit.cdf_env.display_messages {
+            let _ = writeln!(stdout, "{msg}");
+        }
         if unit.tokens.is_empty() {
             let nl_count =
                 u32::try_from(src_text.bytes().filter(|&b| b == b'\n').count()).unwrap_or(0);
             empty_eof = Some((disp_name.clone(), nl_count.saturating_add(1)));
-            if !sink.has_errors() {
+            let only_lexical_errors = sink
+                .diagnostics()
+                .iter()
+                .filter(|d| d.severity == coblang_common::DiagnosticSeverity::Error)
+                .all(|d| d.code == DiagnosticCode::E0002Lexical);
+            if !sink.has_errors() || only_lexical_errors {
                 sink.emit(Diagnostic::error(
                     DiagnosticCode::E0003Syntax,
                     None,
@@ -1958,17 +2194,18 @@ fn run_syntax_only_mode(
         if !validate_c_include_headers(parsed, &unit.tokens, cwd, cli_lbl, stderr) {
             return Ok(EXIT_INPUT_ERROR);
         }
-        let _ = strip_call_convention_modifiers(&mut unit.tokens);
         let group = parse_preprocessed_unit(&unit, &configs.dialect_cfg, &mut interner, &mut sink)?;
         let hir_result: Result<ResolvedHirModule> =
             lower_compilation_group(&group, &configs.dialect_cfg, &mut interner, &mut sink);
         let _ = hir_result;
 
         if let Some(req) = &configs.listing_req {
-            let rendered_lst = render_compiler_listing(
+            let rendered_lst = render_compiler_listing_with_sources(
                 &disp_name,
                 &unit.root_lines,
                 &unit.tokens,
+                Some(&source_map),
+                configs.dialect_cfg.tab_width,
                 &sink,
                 req.options,
             );
@@ -2112,6 +2349,205 @@ fn stage_c_companion_input(
     Ok(())
 }
 
+/// Checks whether any companion `.c` input in `inputs` defines a top-level `main(...)` function.
+///
+/// # Arguments
+///
+/// * `inputs` - Ordered CLI input paths.
+/// * `cwd` - Working directory.
+#[must_use]
+fn any_c_companion_defines_main(inputs: &[String], cwd: &Path) -> bool {
+    for input in inputs {
+        if !is_c_or_asm_companion_input(input, cwd) {
+            continue;
+        }
+        let full = if Path::new(input).is_absolute() {
+            PathBuf::from(input)
+        } else {
+            cwd.join(input)
+        };
+        if std::fs::read_to_string(full).is_ok_and(|src| c_source_defines_main(&src)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Scans `src` outside comments and string/char literals for a top-level `main(...) {` definition.
+///
+/// # Arguments
+///
+/// * `src` - C companion source text.
+#[must_use]
+fn c_source_defines_main(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0_usize;
+    let mut brace_depth = 0_usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while bytes.get(i).is_some_and(|&c| c != b'\n') {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < len && !(bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/')) {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i += 1;
+            while let Some(&c) = bytes.get(i) {
+                if c == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                i += 1;
+                if c == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b == b'{' {
+            brace_depth = brace_depth.saturating_add(1);
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if brace_depth == 0 && (b.is_ascii_alphabetic() || b == b'_') {
+            let start = i;
+            while bytes
+                .get(i)
+                .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
+            {
+                i += 1;
+            }
+            if src.get(start..i) == Some("main") {
+                let mut k = i;
+                while bytes.get(k).is_some_and(u8::is_ascii_whitespace) {
+                    k += 1;
+                }
+                if bytes.get(k) == Some(&b'(') {
+                    let mut pdepth = 1_usize;
+                    k += 1;
+                    while let Some(&pc) = bytes.get(k) {
+                        if pc == b'(' {
+                            pdepth += 1;
+                        } else if pc == b')' {
+                            pdepth -= 1;
+                            if pdepth == 0 {
+                                k += 1;
+                                break;
+                            }
+                        }
+                        k += 1;
+                    }
+                    while bytes.get(k).is_some_and(u8::is_ascii_whitespace) {
+                        k += 1;
+                    }
+                    if bytes.get(k) == Some(&b'{') {
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Emits and compiles a tiny C constructor object when `-fcallfh=<handler>` (other than `EXTFH`)
+/// or `-fimplicit-init` is active on an executable/module build.
+///
+/// # Arguments
+///
+/// * `parsed` - Parsed driver CLI options.
+/// * `cwd` - Working directory.
+/// * `link_objects` - Accumulated linker object inputs.
+/// * `scratch_objects` - Accumulated temporary `.o` files to remove after linking.
+fn stage_runtime_ctor_shim_if_needed(
+    parsed: &ParsedDriverInvocation,
+    cwd: &Path,
+    link_objects: &mut Vec<PathBuf>,
+    scratch_objects: &mut Vec<PathBuf>,
+) -> Result<()> {
+    if !matches!(
+        parsed.mode,
+        CompilationMode::BuildExecutable | CompilationMode::CompileModule
+    ) {
+        return Ok(());
+    }
+    let mut callfh_sym: Option<&str> = None;
+    let mut implicit_init = false;
+    for flag in &parsed.extra_flags {
+        if let Some(val) = flag.strip_prefix("-fcallfh=") {
+            let vt = val.trim().trim_matches(|c| c == '"' || c == '\'');
+            callfh_sym = (!vt.is_empty()).then_some(vt);
+        } else if flag == "-fimplicit-init" {
+            implicit_init = true;
+        } else if flag == "-fno-implicit-init" {
+            implicit_init = false;
+        }
+    }
+    let custom_callfh = callfh_sym.filter(|sym| {
+        !sym.eq_ignore_ascii_case("EXTFH")
+            && !sym.eq_ignore_ascii_case("COB_EXTFH")
+            && sym.bytes().enumerate().all(|(i, b)| {
+                b == b'_'
+                    || (if i == 0 {
+                        b.is_ascii_alphabetic()
+                    } else {
+                        b.is_ascii_alphanumeric()
+                    })
+            })
+    });
+    if custom_callfh.is_none() && !implicit_init {
+        return Ok(());
+    }
+    let mut c_code = String::new();
+    if let Some(fh) = custom_callfh {
+        c_code.push_str("extern int ");
+        c_code.push_str(fh);
+        c_code.push_str("(unsigned char *, void *);\nextern void coblang_rt_register_callfh(int (*)(unsigned char *, void *));\n");
+    }
+    if implicit_init {
+        c_code.push_str("extern void coblang_rt_set_implicit_init(int);\n");
+    }
+    c_code.push_str("__attribute__((constructor)) static void __coblang_ctor_shim(void) {\n");
+    if let Some(fh) = custom_callfh {
+        c_code.push_str("    coblang_rt_register_callfh(");
+        c_code.push_str(fh);
+        c_code.push_str(");\n");
+    }
+    if implicit_init {
+        c_code.push_str("    coblang_rt_set_implicit_init(1);\n");
+    }
+    c_code.push_str("}\n");
+
+    let pid = std::process::id();
+    let tmp_c = cwd.join(format!("__coblang_ctor_{pid}.c"));
+    let tmp_o = cwd.join(format!("__coblang_ctor_{pid}.o"));
+    std::fs::write(&tmp_c, c_code.as_bytes())?;
+    let compile_res = compile_c_companion_object(&tmp_c, &tmp_o, parsed, cwd);
+    let _ = std::fs::remove_file(&tmp_c);
+    compile_res?;
+    link_objects.push(tmp_o.clone());
+    scratch_objects.push(tmp_o);
+    Ok(())
+}
+
 /// Resolves single-file stage outputs (`.c`, `.s`, `.o`, `.ll`), mapping `"-"` to stem `"a"`.
 ///
 /// # Arguments
@@ -2194,18 +2630,28 @@ struct FrontendUnitBundle {
 ///
 /// * `parsed` - Parsed driver CLI options.
 /// * `input` - Source file path relative to `cwd` (or `"-"`).
+/// * `is_primary_main` - Whether this unit is the primary executable entry point (`-x` first COBOL input).
 /// * `pp_cfg` - Preprocessor configuration.
 /// * `configs` - Resolved driver configs.
+/// * `env_vars` - Ambient `(KEY, VALUE)` environment variables for `>>DEFINE ... AS PARAMETER`.
 /// * `cwd` - Working directory.
 /// * `stdin_buf` - Optional `stdin` bytes.
+/// * `stdout` - Output stream receiving `>>DISPLAY` compile-time messages.
 /// * `stderr` - Diagnostic output writer.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Coordinates preprocessing, parsing, main-entry validation, HIR lowering, and listing emission."
+)]
 fn frontend_source_to_hir(
     parsed: &ParsedDriverInvocation,
     input: &str,
+    is_primary_main: bool,
     pp_cfg: &PreprocessConfig<'_>,
     configs: &ResolvedDriverConfigs,
+    env_vars: &[(String, String)],
     cwd: &Path,
     stdin_buf: Option<&[u8]>,
+    stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<Option<FrontendUnitBundle>> {
     let mut source_map = SourceMap::with_limits(
@@ -2217,19 +2663,29 @@ fn frontend_source_to_hir(
     let mut sink = DiagnosticSink::new(configs.warning_policy.clone(), 100);
 
     let (disp_name, caller_dir, src_text) = load_cobol_unit_source(input, cwd, stdin_buf)?;
-    let unit_res = preprocess_source_file(
+    let unit_res = preprocess_source_file_with_env(
         &disp_name,
         &caller_dir,
         &src_text,
         pp_cfg,
+        env_vars,
+        PreprocessLimits::default(),
         &mut source_map,
         &mut sink,
     );
-    let mut unit = unit_res?;
+    let unit = unit_res?;
+    for msg in &unit.cdf_env.display_messages {
+        let _ = writeln!(stdout, "{msg}");
+    }
     let copybooks = collect_ordered_copybooks(&source_map, unit.root_file_id.as_u32(), cwd);
     let empty_eof = if unit.tokens.is_empty() {
         let nl = u32::try_from(src_text.bytes().filter(|&b| b == b'\n').count()).unwrap_or(0);
-        if !sink.has_errors() {
+        let only_lexical_errors = sink
+            .diagnostics()
+            .iter()
+            .filter(|d| d.severity == coblang_common::DiagnosticSeverity::Error)
+            .all(|d| d.code == DiagnosticCode::E0002Lexical);
+        if !sink.has_errors() || only_lexical_errors {
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0003Syntax,
                 None,
@@ -2245,16 +2701,37 @@ fn frontend_source_to_hir(
     if !validate_c_include_headers(parsed, &unit.tokens, cwd, cli_lbl, stderr) {
         return Ok(None);
     }
-    let _ = strip_call_convention_modifiers(&mut unit.tokens);
 
     let group = parse_preprocessed_unit(&unit, &configs.dialect_cfg, &mut interner, &mut sink)?;
-    let hir_res = lower_compilation_group(&group, &configs.dialect_cfg, &mut interner, &mut sink);
+    if is_primary_main
+        && let Some(coblang_syntax::ast::CompilationUnit::Program(prog)) = group.units.first()
+        && let Some(ret_sp) = prog.procedure.header.returning_omitted
+    {
+        coblang_sema::symbols::validate_main_program_returning_omitted(
+            coblang_sema::symbols::ProgramEntryRole::ExecutableMain,
+            coblang_sema::symbols::ReturningHeaderClause::Omitted,
+            ret_sp,
+            &mut sink,
+        );
+    }
+    let hir_res = if is_primary_main {
+        let mut main_dialect = configs.dialect_cfg.clone();
+        main_dialect.feature_rules.insert(
+            String::from("__executable_main"),
+            coblang_diag::FeatureDisposition::Ok,
+        );
+        lower_compilation_group(&group, &main_dialect, &mut interner, &mut sink)
+    } else {
+        lower_compilation_group(&group, &configs.dialect_cfg, &mut interner, &mut sink)
+    };
 
     if let Some(req) = &configs.listing_req {
-        let rendered_lst = render_compiler_listing(
+        let rendered_lst = render_compiler_listing_with_sources(
             &disp_name,
             &unit.root_lines,
             &unit.tokens,
+            Some(&source_map),
+            configs.dialect_cfg.tab_width,
             &sink,
             req.options,
         );
@@ -2340,6 +2817,8 @@ fn run_codegen_mode(
     let mut md_rules = String::new();
     let mut cobol_idx: usize = 0;
     let mut had_frontend_error = false;
+    let force_main = parsed.extra_flags.iter().any(|f| f == "-main");
+    let has_c_main = !force_main && any_c_companion_defines_main(&parsed.inputs, cwd);
 
     for (input_idx, input) in parsed.inputs.iter().enumerate() {
         if is_prebuilt_link_input(input) {
@@ -2362,8 +2841,20 @@ fn run_codegen_mode(
             )?;
             continue;
         }
-        let Some(bundle) =
-            frontend_source_to_hir(parsed, input, &pp_cfg, configs, cwd, stdin_buf, stderr)?
+        let is_primary_main =
+            cobol_idx == 0 && !has_c_main && parsed.mode == CompilationMode::BuildExecutable;
+        let Some(bundle) = frontend_source_to_hir(
+            parsed,
+            input,
+            is_primary_main,
+            &pp_cfg,
+            configs,
+            env_vars,
+            cwd,
+            stdin_buf,
+            stdout,
+            stderr,
+        )?
         else {
             had_frontend_error = true;
             cobol_idx = cobol_idx.saturating_add(1);
@@ -2410,6 +2901,8 @@ fn run_codegen_mode(
         dep_res?;
     }
 
+    stage_runtime_ctor_shim_if_needed(parsed, cwd, &mut link_objects, &mut scratch_objects)?;
+
     let linked_artifact =
         finalize_link_if_needed(parsed, env_vars, cwd, &link_objects, &scratch_objects)?;
     if let (Some(job), Some(artifact_path)) = (&parsed.job_run, linked_artifact.as_deref()) {
@@ -2443,6 +2936,7 @@ fn lower_and_stage_unit(
     let emit_cobol_mlir = parsed.extra_flags.iter().any(|f| f == "--emit-mlir");
     let emit_llvm_mlir = parsed.extra_flags.iter().any(|f| f == "--emit-mlir-llvm");
     let force_main = parsed.extra_flags.iter().any(|f| f == "-main");
+    let has_c_main = !force_main && any_c_companion_defines_main(&parsed.inputs, cwd);
 
     let (hir, syms) = (&mut bundle.resolved_hir, &mut bundle.interner);
     disambiguate_multi_unit_entries(hir, syms, seen_entries, *cobol_idx)?;
@@ -2472,6 +2966,7 @@ fn lower_and_stage_unit(
 
     let main_mode = if ((parsed.mode == CompilationMode::BuildExecutable
         || parsed.executable_requested)
+        && !has_c_main
         && *cobol_idx == 0)
         || force_main
     {

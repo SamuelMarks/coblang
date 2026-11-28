@@ -2053,6 +2053,10 @@ pub enum RtDispatchTarget {
     FileFatalAbort,
     /// `coblang_rt_file_set_linage`.
     FileSetLinage,
+    /// `coblang_rt_file_fh_fcd_ptr`.
+    FileFhFcdPtr,
+    /// `coblang_rt_file_fh_keydef_ptr`.
+    FileFhKeydefPtr,
     /// `coblang_rt_decl_enter`.
     DeclEnter,
     /// `coblang_rt_decl_leave`.
@@ -2332,6 +2336,8 @@ impl RtDispatchTarget {
             Self::FileLastLinageCounter => Some("coblang_rt_file_last_linage_counter"),
             Self::FileFatalAbort => Some("coblang_rt_file_fatal_abort"),
             Self::FileSetLinage => Some("coblang_rt_file_set_linage"),
+            Self::FileFhFcdPtr => Some("coblang_rt_file_fh_fcd_ptr"),
+            Self::FileFhKeydefPtr => Some("coblang_rt_file_fh_keydef_ptr"),
             Self::DeclEnter => Some("coblang_rt_decl_enter"),
             Self::DeclLeave => Some("coblang_rt_decl_leave"),
             Self::SortBegin => Some("coblang_rt_sort_begin"),
@@ -2487,6 +2493,8 @@ impl RtDispatchTarget {
             | Self::ResolveEntry
             | Self::ResolveExternal
             | Self::GetCallParam
+            | Self::FileFhFcdPtr
+            | Self::FileFhKeydefPtr
             | Self::M20RegPtr
             | Self::M20OoSelfDataPtr => RtReturnKind::Ptr,
             _ => RtReturnKind::I32,

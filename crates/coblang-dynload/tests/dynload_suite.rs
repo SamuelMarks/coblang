@@ -14,6 +14,17 @@ use coblang_dynload::{
 /// Monotonic counter ensuring isolated per-test scratch directories.
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Serializes tests mutating process-wide `global_module_registry()`.
+static GLOBAL_REG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Acquires [`GLOBAL_REG_LOCK`], recovering cleanly if poisoned.
+fn lock_global_reg() -> std::sync::MutexGuard<'static, ()> {
+    match GLOBAL_REG_LOCK.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 /// Creates a fresh temporary directory for compiling test shared objects.
 fn make_scratch_dir() -> Result<PathBuf> {
     let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -134,6 +145,23 @@ fn dynamic_loader_end_to_end_and_error_branches() -> Result<()> {
         Err(CoblangError::DynamicModuleLoad { .. })
     ));
 
+    // 7b. Extensionless Mach-O/ELF binary fallback (`0148`): short file, corrupt header, and valid DSO.
+    fs::write(dir.join("shortbin"), b"xy")?;
+    assert!(resolve_and_load_module("shortbin", std::slice::from_ref(&dir)).is_err());
+    fs::write(dir.join("badmacho"), [0xCF, 0xFA, 0xED, 0xFE, 0, 0])?;
+    assert!(resolve_and_load_module("BADMACHO", std::slice::from_ref(&dir)).is_err());
+    let extless_tmp = dir.join("extless_tmp.dylib");
+    compile_c_shared(
+        &dir,
+        "extless_ok",
+        "int __coblang_prog_EXTLESS(void) { return 42; }",
+        &extless_tmp,
+    )?;
+    fs::copy(&extless_tmp, dir.join("EXTLESS"))?;
+    fs::remove_file(&extless_tmp)?;
+    let (_h_extless, sym_extless) = resolve_and_load_module("EXTLESS", std::slice::from_ref(&dir))?;
+    assert_eq!(sym_extless.call(), 42);
+
     // 8. Current-process lookup (`getpid` in libSystem/libc) + `format_dlerror_ptr` null/non-null branches.
     assert!(resolve_in_current_process("definitely_not_in_proc_xyz").is_none());
     let (_h_inproc, entry_inproc) = resolve_and_load_module("getpid", std::slice::from_ref(&dir))?;
@@ -219,6 +247,7 @@ fn preload_and_global_resolution_branches() -> Result<()> {
 fn cobcrun_session_dispatch_and_error_branches() -> Result<()> {
     use coblang_dynload::{CobcrunExecSpec, execute_cobcrun_session};
 
+    let _serial = lock_global_reg();
     let dir = make_scratch_dir()?;
     let sub = dir.join("sub");
     fs::create_dir_all(&sub)?;
@@ -551,20 +580,23 @@ fn registry_resolution_and_cancel_state_reset() -> Result<()> {
     assert!(reg.resolve_module("missing_mod_xyz", None).is_err());
     reg.clear_loaded_dsos();
 
-    register_in_binary_module("INBIN_GLOBAL", plain_sym);
-    set_extra_module_search_dirs(vec![env_dir]);
-    assert_eq!(resolve_dynamic_module("inbin_global", None)?.call(), 41);
-    assert_eq!(
-        cancel_dynamic_module("inbin_global"),
-        CancelOutcome::ResetInBinary
-    );
-    clear_dynamic_module_registry();
+    {
+        let _serial = lock_global_reg();
+        register_in_binary_module("INBIN_GLOBAL", plain_sym);
+        set_extra_module_search_dirs(vec![env_dir]);
+        assert_eq!(resolve_dynamic_module("inbin_global", None)?.call(), 41);
+        assert_eq!(
+            cancel_dynamic_module("inbin_global"),
+            CancelOutcome::ResetInBinary
+        );
+        clear_dynamic_module_registry();
 
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        let _guard = global_module_registry().lock();
-        std::panic::resume_unwind(Box::new("simulated registry poison"));
-    }));
-    with_module_registry(DynamicModuleRegistry::clear_all);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = global_module_registry().lock();
+            std::panic::resume_unwind(Box::new("simulated registry poison"));
+        }));
+        with_module_registry(DynamicModuleRegistry::clear_all);
+    }
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
@@ -875,12 +907,15 @@ fn verify_external_only_and_secondary_c_branches(dir: &Path, dir_str: &str) -> R
         11
     );
 
-    with_module_registry(DynamicModuleRegistry::clear_all);
-    assert_eq!(
-        resolve_dynamic_module_external_only("mainmod", Some(dir_str))?.call(),
-        101
-    );
-    with_module_registry(DynamicModuleRegistry::clear_all);
+    {
+        let _serial = lock_global_reg();
+        with_module_registry(DynamicModuleRegistry::clear_all);
+        assert_eq!(
+            resolve_dynamic_module_external_only("mainmod", Some(dir_str))?.call(),
+            101
+        );
+        with_module_registry(DynamicModuleRegistry::clear_all);
+    }
     Ok(())
 }
 
@@ -892,6 +927,8 @@ fn verify_global_registry_wrappers(dir_str: &str) {
         lookup_registered_code_ptr, register_containment_rule_global, register_entry_owner_global,
         register_in_binary_module, resolve_dynamic_module_for_caller, with_module_registry,
     };
+
+    let _serial = lock_global_reg();
 
     let empty_vec: Vec<String> = Vec::new();
     let alias_addr = (raw_c_0 as *const ()).expose_provenance();

@@ -505,7 +505,10 @@ fn subscript_unbounded_and_unary_bounds_branches() -> Result<()> {
     let plain_dref = |subs| make_dref(base, subs, None, DataRefModifier::Plain);
     let mut ok_sink = DiagnosticSink::new(WarningPolicy::new(), 50);
     let _ = validate_subscripts_and_refmod(
-        &plain_dref(Vec::new()),
+        &plain_dref(vec![
+            SubscriptItem::Expr(mk_int(s_two)),
+            SubscriptItem::Expr(mk_int(s_two)),
+        ]),
         &table_unbounded,
         &interner,
         &mut ok_sink,
@@ -1142,6 +1145,7 @@ fn check_and_resolve_files_out_of_range_status_id() -> Result<()> {
             padding_char: None,
             collating_sequence: None,
             organization_clause_count: 1,
+            syntax_meta: coblang_syntax::ast::SelectSyntaxMeta::default(),
             span: span(),
         });
     let mut layout = coblang_sema::layout::SolvedDataLayout::default();

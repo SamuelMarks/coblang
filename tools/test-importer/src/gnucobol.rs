@@ -1174,12 +1174,17 @@ fn apply_two_arg_cobc_flag(
             if val.eq_ignore_ascii_case("bs2000-strict") {
                 raw_flags.push(String::from("-fcomment-paragraphs=unconformable"));
             }
+            if val.eq_ignore_ascii_case("gcos") || val.eq_ignore_ascii_case("gcos-strict") {
+                raw_flags.push(String::from("-fformat=cobol85"));
+                raw_flags.push(String::from("-fmissing-period=warning"));
+                raw_flags.push(String::from("-fcontrol-division=ok"));
+            }
         }
         "--tlines" | "-tlines" => raw_flags.push(format!("--tlines={val}")),
         "-t" => raw_flags.push(format!("-t={val}")),
         "-T" => raw_flags.push(format!("-T={val}")),
-        "--copy" | "-copy" => raw_flags.push(format!("--copy={val}")),
-        _ => {}
+        // Caller matches `"-std" | "--tlines" | "-tlines" | "-t" | "-T" | "--copy" | "-copy"`.
+        _ => raw_flags.push(format!("--copy={val}")),
     }
 }
 
@@ -1211,6 +1216,11 @@ fn classify_cobc_extra_token(
         if val.eq_ignore_ascii_case("bs2000-strict") {
             raw_flags.push(String::from("-fcomment-paragraphs=unconformable"));
         }
+        if val.eq_ignore_ascii_case("gcos") || val.eq_ignore_ascii_case("gcos-strict") {
+            raw_flags.push(String::from("-fformat=cobol85"));
+            raw_flags.push(String::from("-fmissing-period=warning"));
+            raw_flags.push(String::from("-fcontrol-division=ok"));
+        }
     } else if let Some(ext) = tok
         .strip_prefix("-ext=")
         .or_else(|| tok.strip_prefix("-copyext="))
@@ -1222,13 +1232,16 @@ fn classify_cobc_extra_token(
         let supported = tok.starts_with("-W")
             || tok.starts_with("-f")
             || tok.starts_with("-D")
-            || matches!(tok, "-g" | "-v" | "-q" | "-w" | "-d" | "-debug")
+            || matches!(tok, "-g" | "-v" | "-q" | "-w" | "-d" | "-debug" | "--debug")
             || tok.starts_with("-conf=")
             || tok.starts_with("-cb_conf=")
             || tok.starts_with("--tlines=")
             || tok.starts_with("-tlines=")
             || tok.starts_with("--copy=");
-        if supported && (!matches!(tok, "-debug") || !raw_flags.iter().any(|f| f == "-debug")) {
+        if supported
+            && (!matches!(tok, "-debug" | "--debug")
+                || !raw_flags.iter().any(|f| f == "-debug" || f == "--debug"))
+        {
             raw_flags.push(String::from(tok));
         }
     } else {

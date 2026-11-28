@@ -1603,19 +1603,19 @@ impl Parser<'_> {
         if self.consume_word("LINE") {
             let _ = self.consume_word("NUMBER");
             let _ = self.consume_word("IS");
-            let coord = self.parse_screen_coord_ast(cl_sp, site)?;
+            let coord = self.parse_screen_coord_ast(cl_sp, site, ScreenCoordAxis::Line)?;
             return Ok(Some(ScreenClauseAst::Line(coord)));
         }
         if !self.col_is_custom_register() && self.consume_any_word(&["COLUMN", "COL", "POS"]) {
             let _ = self.consume_word("NUMBER");
             let _ = self.consume_word("IS");
-            let coord = self.parse_screen_coord_ast(cl_sp, site)?;
+            let coord = self.parse_screen_coord_ast(cl_sp, site, ScreenCoordAxis::Column)?;
             return Ok(Some(ScreenClauseAst::Column(coord)));
         }
         if self.consume_word("COLUMN") {
             let _ = self.consume_word("NUMBER");
             let _ = self.consume_word("IS");
-            let coord = self.parse_screen_coord_ast(cl_sp, site)?;
+            let coord = self.parse_screen_coord_ast(cl_sp, site, ScreenCoordAxis::Column)?;
             return Ok(Some(ScreenClauseAst::Column(coord)));
         }
         if self.consume_word("BLANK") {
@@ -1803,7 +1803,7 @@ impl Parser<'_> {
             let _ = self.consume_word("BLOCK");
             return Ok(Some(ScreenClauseAst::ModeIsBlock(cl_sp)));
         }
-        if self.consume_word("CONVERSION") {
+        if self.is_screen_conversion_reserved() && self.consume_word("CONVERSION") {
             return Ok(Some(ScreenClauseAst::Conversion(cl_sp)));
         }
         self.try_parse_scroll_timeout_cursor_clause(cl_sp, site)
@@ -1890,10 +1890,12 @@ impl Parser<'_> {
     ///
     /// * `cl_sp` - Span of `LINE` / `COLUMN`.
     /// * `site` - Enclosing [`ScreenClauseSite`] (`ScreenSection` vs `AcceptOrDisplay`).
+    /// * `axis` - Whether `LINE` or `COLUMN` is being parsed.
     fn parse_screen_coord_ast(
         &mut self,
         cl_sp: SourceSpan,
         site: ScreenClauseSite,
+        axis: ScreenCoordAxis,
     ) -> Result<ScreenCoordAst> {
         self.skip_separators();
         let dir = if self.consume_word("PLUS") {
@@ -1913,7 +1915,7 @@ impl Parser<'_> {
         if self.at_end_or_period()
             || (site == ScreenClauseSite::ScreenSection
                 && is_screen_clause_starter(self.current_word(), self.peek()))
-            || (site == ScreenClauseSite::AcceptOrDisplay && self.at_screen_io_coord_end())
+            || (site == ScreenClauseSite::AcceptOrDisplay && self.at_screen_io_coord_end(axis))
         {
             let default_expr = if dir == ScreenCoordDirAst::Absolute {
                 None
@@ -2042,6 +2044,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening `DISPLAY` verb span.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Parses stream DISPLAY, M19 screen attributes, MS POSITION, WINDOW/MESSAGE forms, and event handlers."
+    )]
     pub(crate) fn parse_display_stmt_m19(&mut self, start: SourceSpan) -> Result<Stmt> {
         if self.at_display_window_start() {
             return Ok(self.parse_display_window_stmt(start));
@@ -2060,7 +2066,18 @@ impl Parser<'_> {
         };
         let mut leading_clauses: Vec<ScreenClauseAst> = Vec::new();
 
-        while !self.at_clause_boundary(&["END-DISPLAY"]) && !self.at_event_offset(0, &["EXCEPTION"])
+        while !self.at_clause_boundary(&["END-DISPLAY"])
+            && !self.at_event_offset(
+                0,
+                &[
+                    "EXCEPTION",
+                    "INVALID",
+                    "OVERFLOW",
+                    "END",
+                    "EOP",
+                    "END-OF-PAGE",
+                ],
+            )
         {
             self.tick()?;
             if self.try_parse_display_upon_or_advancing(&mut acc) {
@@ -2321,7 +2338,18 @@ impl Parser<'_> {
         leading_clauses: &mut Vec<ScreenClauseAst>,
         screen_syntax: &mut ScreenSyntaxPresence,
     ) -> Result<()> {
-        while !self.at_clause_boundary(&["END-DISPLAY"]) && !self.at_event_offset(0, &["EXCEPTION"])
+        while !self.at_clause_boundary(&["END-DISPLAY"])
+            && !self.at_event_offset(
+                0,
+                &[
+                    "EXCEPTION",
+                    "INVALID",
+                    "OVERFLOW",
+                    "END",
+                    "EOP",
+                    "END-OF-PAGE",
+                ],
+            )
         {
             if self.at_word("UPON")
                 || (self.at_word("NO") && self.peek_word_at(1, "ADVANCING"))
@@ -2436,7 +2464,8 @@ impl Parser<'_> {
         from_crt: &mut bool,
         is_non_screen_from: &mut bool,
     ) -> Result<()> {
-        if self.consume_word_pair("ESCAPE", "KEY") {
+        if self.consume_word("ESCAPE") {
+            let _ = self.consume_word("KEY");
             let sym = self.interner.intern("ESCAPE-KEY")?;
             *source = AcceptSource::ProcessInfo(sym);
             *is_non_screen_from = true;
@@ -2475,16 +2504,18 @@ impl Parser<'_> {
                 };
                 *source = AcceptSource::SystemClock(final_sym);
                 *is_non_screen_from = true;
-            } else if matches!(
-                s.as_str(),
-                "ARGUMENT-NUMBER"
-                    | "ARGUMENT-VALUE"
-                    | "COMMAND-LINE"
-                    | "ENVIRONMENT-NAME"
-                    | "ENVIRONMENT-VALUE"
-                    | "LINES"
-                    | "COLUMNS"
-            ) {
+            } else if !self.word_directives.unreserved_syms.contains(&src_sym)
+                && matches!(
+                    s.as_str(),
+                    "ARGUMENT-NUMBER"
+                        | "ARGUMENT-VALUE"
+                        | "COMMAND-LINE"
+                        | "ENVIRONMENT-NAME"
+                        | "ENVIRONMENT-VALUE"
+                        | "LINES"
+                        | "COLUMNS"
+                )
+            {
                 if matches!(s.as_str(), "COMMAND-LINE" | "ARGUMENT-VALUE")
                     && self.peek().kind == TokenKind::LParen
                 {
@@ -2585,6 +2616,24 @@ impl Parser<'_> {
         self.dialect.custom_registers.contains("COL")
     }
 
+    /// Returns `true` when ACU/Gnu `CONVERSION` screen clause keyword is reserved in the active dialect.
+    #[must_use]
+    pub(crate) fn is_screen_conversion_reserved(&self) -> bool {
+        if let TokenKind::Word { sym, .. } = self.peek().kind
+            && self.word_directives.unreserved_syms.contains(&sym)
+        {
+            return false;
+        }
+        !matches!(
+            self.dialect.base_dialect,
+            Dialect::Cobol85
+                | Dialect::Cobol2002
+                | Dialect::Cobol2014
+                | Dialect::Cobol2023
+                | Dialect::Ibm
+        ) || self.dialect.explicit_reserved_words.contains("CONVERSION")
+    }
+
     /// Consumes an unsigned integer token and returns `(value, span)`.
     pub(crate) fn eat_u32_with_span(&mut self) -> Option<(u32, SourceSpan)> {
         self.skip_separators();
@@ -2647,20 +2696,42 @@ impl Parser<'_> {
     #[must_use]
     fn at_screen_io_boundary(&self) -> bool {
         self.at_clause_boundary(&["END-DISPLAY", "END-ACCEPT"])
-            || self.at_event_offset(0, &["EXCEPTION", "ESCAPE"])
-            || self.at_not_event_offset(&["EXCEPTION", "ESCAPE"])
+            || self.at_event_offset(
+                0,
+                &[
+                    "EXCEPTION",
+                    "ESCAPE",
+                    "INVALID",
+                    "OVERFLOW",
+                    "END",
+                    "END-OF-PAGE",
+                    "EOP",
+                ],
+            )
+            || self.at_not_event_offset(&[
+                "EXCEPTION",
+                "ESCAPE",
+                "INVALID",
+                "OVERFLOW",
+                "END",
+                "END-OF-PAGE",
+                "EOP",
+            ])
             || self.at_word("UPON")
     }
 
     /// Returns `true` when a bare `LINE` or `COLUMN` clause in `DISPLAY`/`ACCEPT` has no coordinate expression.
+    ///
+    /// # Arguments
+    ///
+    /// * `axis` - Whether `LINE` or `COLUMN` is checking for the start of the next clause.
     #[must_use]
-    fn at_screen_io_coord_end(&self) -> bool {
+    fn at_screen_io_coord_end(&self, axis: ScreenCoordAxis) -> bool {
         self.at_screen_io_boundary()
             || matches!(
                 self.current_word(),
                 Some(
                     "LINE"
-                        | "COLUMN"
                         | "AT"
                         | "WITH"
                         | "HIGHLIGHT"
@@ -2695,7 +2766,6 @@ impl Parser<'_> {
                         | "SCROLL"
                         | "TIME-OUT"
                         | "TIMEOUT"
-                        | "CONVERSION"
                         | "FOREGROUND-COLOR"
                         | "FOREGROUND-COLOUR"
                         | "BACKGROUND-COLOR"
@@ -2706,9 +2776,21 @@ impl Parser<'_> {
                         | "NO"
                 )
             )
-            || (!self.col_is_custom_register()
-                && matches!(self.current_word(), Some("COL" | "POS")))
+            || (self.is_screen_conversion_reserved() && self.current_word() == Some("CONVERSION"))
+            || (axis == ScreenCoordAxis::Line
+                && (self.at_word("COLUMN")
+                    || (!self.col_is_custom_register()
+                        && matches!(self.current_word(), Some("COL" | "POS")))))
     }
+}
+
+/// Identifies whether a screen coordinate clause specifies `LINE` or `COLUMN`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenCoordAxis {
+    /// `LINE` coordinate clause.
+    Line,
+    /// `COLUMN` / `COL` / `POS` coordinate clause.
+    Column,
 }
 
 /// Returns `true` if `w` starts an `RD`-level clause.

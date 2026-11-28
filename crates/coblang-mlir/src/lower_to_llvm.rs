@@ -234,10 +234,11 @@ pub fn lower_cobol_to_llvm_mlir<'ctx>(
         if name == CobolOpKind::Storage.op_name() {
             lower_storage_global(op, &rw)?;
         } else if name == CobolOpKind::Program.op_name() {
+            let rc_attr = read_str_attr(op, "rc_slot_sym");
             let sym = lower_program_func(op, &mut rw);
             if primary_prog_sym.is_none()
                 && !sym.starts_with("__cobol_proc_")
-                && !sym.starts_with("__UDF_")
+                && !rc_attr.starts_with("__coblang_rc_udf_")
             {
                 primary_prog_sym = Some(sym);
             }
@@ -691,6 +692,10 @@ fn emit_m20_runtime_declarations<'c>(
 ///
 /// * `rw` - Rewrite state.
 /// * `tys` - `(i32, i64, !llvm.ptr)` MLIR types.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Declares the complete M14-M16 File I/O, ISAM, and SORT/MERGE C-ABI symbol table."
+)]
 fn emit_m14_m16_runtime_declarations<'c>(
     rw: &LlvmRewriteState<'c>,
     tys: (Type<'c>, Type<'c>, Type<'c>),
@@ -766,6 +771,16 @@ fn emit_m14_m16_runtime_declarations<'c>(
             "coblang_rt_file_set_linage",
             &[ptr_ty, i64_ty, i64_ty, i64_ty, i64_ty, i64_ty],
             &[i32_ty],
+        ),
+        (
+            "coblang_rt_file_fh_fcd_ptr",
+            &[ptr_ty, i64_ty, ptr_ty],
+            &[ptr_ty],
+        ),
+        (
+            "coblang_rt_file_fh_keydef_ptr",
+            &[ptr_ty, i64_ty, ptr_ty],
+            &[ptr_ty],
         ),
         ("coblang_rt_decl_enter", &[i32_ty, i32_ty], &[i32_ty]),
         ("coblang_rt_decl_leave", &[i32_ty, i32_ty], &[i32_ty]),
@@ -1628,11 +1643,11 @@ fn populate_c_alias_param_slots<'ctx, 'b>(
     loc: Location<'ctx>,
 ) {
     let (_, i64_ty, ptr_ty) = tys;
-    for (idx, &spec) in specs.iter().enumerate() {
-        let Some(arg_val): Option<Value<'_, '_>> = alias_blk.argument(idx).ok().map(Into::into)
-        else {
-            continue;
-        };
+    for (idx, (&spec, arg_val)) in specs
+        .iter()
+        .zip((0..specs.len()).filter_map(|i| alias_blk.argument(i).ok().map(Into::into)))
+        .enumerate()
+    {
         let (pw, mw) = marshal_c_alias_param(alias_blk, raw, tys, spec, arg_val, fb32, loc);
         let base_slot = i64::try_from(idx * 2).unwrap_or(0);
         let idx0 = append_res0(
@@ -1730,72 +1745,71 @@ fn emit_c_alias_wrapper<'ctx>(
         IntegerAttribute::new(i32_ty, 0).into(),
         loc,
     ));
-    let Some(fb32): Option<Value<'_, '_>> = z32_op.result(0).ok().map(Into::into) else {
-        return;
-    };
-    let argc = i64::try_from(specs.len()).unwrap_or(0);
-    let argc_v = append_res0(
-        alias_blk,
-        arith::constant(raw, IntegerAttribute::new(i64_ty, argc).into(), loc),
-        fb32,
-    );
-    let slots_v = append_res0(
-        alias_blk,
-        arith::constant(raw, IntegerAttribute::new(i64_ty, argc * 2).into(), loc),
-        fb32,
-    );
-    let arr_ptr = append_res0(
-        alias_blk,
-        llvm::alloca(
+    for fb32 in (0..1).filter_map(|i| z32_op.result(i).ok().map(Into::into)) {
+        let argc = i64::try_from(specs.len()).unwrap_or(0);
+        let argc_v = append_res0(
+            alias_blk,
+            arith::constant(raw, IntegerAttribute::new(i64_ty, argc).into(), loc),
+            fb32,
+        );
+        let slots_v = append_res0(
+            alias_blk,
+            arith::constant(raw, IntegerAttribute::new(i64_ty, argc * 2).into(), loc),
+            fb32,
+        );
+        let arr_ptr = append_res0(
+            alias_blk,
+            llvm::alloca(
+                raw,
+                slots_v,
+                ptr_ty,
+                loc,
+                AllocaOptions::new().elem_type(Some(TypeAttribute::new(i64_ty))),
+            ),
+            fb32,
+        );
+        populate_c_alias_param_slots(
+            alias_blk,
             raw,
-            slots_v,
-            ptr_ty,
+            (i32_ty, i64_ty, ptr_ty),
+            &specs,
+            arr_ptr,
+            fb32,
             loc,
-            AllocaOptions::new().elem_type(Some(TypeAttribute::new(i64_ty))),
-        ),
-        fb32,
-    );
-    populate_c_alias_param_slots(
-        alias_blk,
-        raw,
-        (i32_ty, i64_ty, ptr_ty),
-        &specs,
-        arr_ptr,
-        fb32,
-        loc,
-    );
+        );
 
-    let null_p = append_res0(alias_blk, llvm::zero(ptr_ty, loc), fb32);
-    let saved_rc = append_res0(
-        alias_blk,
-        func::call(
+        let null_p = append_res0(alias_blk, llvm::zero(ptr_ty, loc), fb32);
+        let saved_rc = append_res0(
+            alias_blk,
+            func::call(
+                raw,
+                FlatSymbolRefAttribute::new(raw, "coblang_rt_push_call_frame"),
+                &[null_p, null_p, argc_v, arr_ptr],
+                &[i32_ty],
+                loc,
+            ),
+            fb32,
+        );
+        let _ = alias_blk.append_operation(func::call(
             raw,
-            FlatSymbolRefAttribute::new(raw, "coblang_rt_push_call_frame"),
-            &[null_p, null_p, argc_v, arr_ptr],
+            FlatSymbolRefAttribute::new(raw, sym_name),
+            &[],
             &[i32_ty],
             loc,
-        ),
-        fb32,
-    );
-    let _ = alias_blk.append_operation(func::call(
-        raw,
-        FlatSymbolRefAttribute::new(raw, sym_name),
-        &[],
-        &[i32_ty],
-        loc,
-    ));
-    let rc_out = append_res0(
-        alias_blk,
-        func::call(
-            raw,
-            FlatSymbolRefAttribute::new(raw, "coblang_rt_pop_call_frame"),
-            &[saved_rc, fb32],
-            &[i32_ty],
-            loc,
-        ),
-        fb32,
-    );
-    let _ = alias_blk.append_operation(func::r#return(&[rc_out], loc));
+        ));
+        let rc_out = append_res0(
+            alias_blk,
+            func::call(
+                raw,
+                FlatSymbolRefAttribute::new(raw, "coblang_rt_pop_call_frame"),
+                &[saved_rc, fb32],
+                &[i32_ty],
+                loc,
+            ),
+            fb32,
+        );
+        let _ = alias_blk.append_operation(func::r#return(&[rc_out], loc));
+    }
     let c_fn_ty = FunctionType::new(raw, &param_tys, &[i32_ty]);
     let alias_fn = func::func(
         raw,

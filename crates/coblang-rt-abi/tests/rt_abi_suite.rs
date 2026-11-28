@@ -1276,6 +1276,7 @@ fn m11_heap_based_entry_and_external_abi_coverage() {
     // SAFETY: Non-null pointers come from `coblang_rt_alloc`/`cob_malloc` or stack slices; null pointers test boundary guards.
     unsafe {
         cob_tidy();
+        assert!(coblang_rt_alloc(0, 0).is_null());
         assert!(coblang_rt_alloc(huge, 0).is_null());
         let p1 = coblang_rt_alloc(20, i32::from(b'A'));
         assert!(!p1.is_null());

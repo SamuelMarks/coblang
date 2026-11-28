@@ -85,8 +85,12 @@ pub(crate) fn lower_stop_stmt_m09a(
                 span,
             });
         }
-        StopKind::Literal(lit_expr) => {
+        StopKind::Literal {
+            expr: lit_expr,
+            next_tok_span,
+        } => {
             let (op_hir, _) = lower_expr_with_cat(lit_expr, ctx);
+            emit_stop_obsolete_diagnostics(lit_expr, &op_hir, *next_tok_span, ctx);
             out.push(HirStmt::Display {
                 operands: vec![op_hir],
                 device: HirDisplayDevice::Stdout,
@@ -100,6 +104,66 @@ pub(crate) fn lower_stop_stmt_m09a(
                 not_on_exception: Vec::new(),
                 span,
             })));
+        }
+    }
+}
+
+/// Emits `-Wobsolete` diagnostics for `STOP <identifier>` and `STOP <literal>` (`syn_misc/0098`).
+///
+/// # Arguments
+///
+/// * `lit_expr` - AST operand expression following `STOP`.
+/// * `op_hir` - Lowered [`HirExpr`] distinguishing storage items (`Place`) from constants (`Const`).
+/// * `next_tok_span` - Lookahead token span following `lit_expr`.
+/// * `ctx` - Shared unit lowering context.
+fn emit_stop_obsolete_diagnostics(
+    lit_expr: &Expr,
+    op_hir: &HirExpr,
+    next_tok_span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    let dialect_lbl = match ctx.dialect.base_dialect {
+        coblang_common::Dialect::Cobol85 => "COBOL 85",
+        coblang_common::Dialect::Cobol2002 => "COBOL 2002",
+        coblang_common::Dialect::Cobol2014 => "COBOL 2014",
+        coblang_common::Dialect::Cobol2023 => "COBOL 2023",
+        _ => "GnuCOBOL",
+    };
+    if matches!(op_hir, HirExpr::Place(_)) {
+        let disp = ctx
+            .dialect
+            .feature_rules
+            .get("stop-identifier")
+            .or_else(|| ctx.dialect.feature_rules.get("stop-identifier-statement"))
+            .copied()
+            .unwrap_or(coblang_diag::FeatureDisposition::Obsolete);
+        if disp == coblang_diag::FeatureDisposition::Obsolete
+            || disp == coblang_diag::FeatureDisposition::Warning
+        {
+            ctx.sink.emit(coblang_diag::Diagnostic::warning(
+                coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                coblang_diag::WarningGroup::Obsolete,
+                Some(next_tok_span),
+                format!("STOP identifier is obsolete in {dialect_lbl}"),
+            ));
+        }
+    } else if matches!(op_hir, HirExpr::Const { .. }) && matches!(lit_expr, Expr::Data(_)) {
+        let disp = ctx
+            .dialect
+            .feature_rules
+            .get("stop-literal")
+            .or_else(|| ctx.dialect.feature_rules.get("stop-literal-statement"))
+            .copied()
+            .unwrap_or(coblang_diag::FeatureDisposition::Obsolete);
+        if disp == coblang_diag::FeatureDisposition::Obsolete
+            || disp == coblang_diag::FeatureDisposition::Warning
+        {
+            ctx.sink.emit(coblang_diag::Diagnostic::warning(
+                coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                coblang_diag::WarningGroup::Obsolete,
+                Some(lit_expr.span()),
+                format!("STOP literal is obsolete in {dialect_lbl}"),
+            ));
         }
     }
 }
@@ -360,17 +424,24 @@ fn coerce_exhibit_display_expr(
         && let HirType::BinaryInt {
             digits,
             scale,
-            sign: coblang_hir::Signedness::Signed,
+            sign,
             byte_width: 4,
+            trunc: coblang_hir::TruncationPolicy::TruncateToPic,
             ..
         } = pl.effective_ty
-        && digits.get() == 9
         && scale == ScaleFactor::ZERO
+        && ((sign == coblang_hir::Signedness::Signed && digits.get() == 9)
+            || (sign == coblang_hir::Signedness::Unsigned && digits.get() == 5))
     {
+        let disp_sign = if sign == coblang_hir::Signedness::Signed {
+            NumericSignSpec::SeparateLeading
+        } else {
+            NumericSignSpec::Unsigned
+        };
         let disp_ty = HirType::ZonedDecimal {
             digits,
             scale: ScaleFactor::ZERO,
-            sign: NumericSignSpec::SeparateLeading,
+            sign: disp_sign,
             blank_zero: BlankZeroSpec::RetainZero,
         };
         let tmp_pl = alloc_temp_place(disp_ty, span, ctx);
@@ -620,6 +691,9 @@ pub(crate) fn lower_entry_stmt(
         ctx.interner,
         ctx.sink,
     );
+    for up in &resolved {
+        ctx.bound_items.insert(up.item);
+    }
     out.push(HirStmt::AltEntry(Box::new(HirAltEntrySpec {
         entry_name,
         using_params: resolved,
@@ -627,28 +701,32 @@ pub(crate) fn lower_entry_stmt(
     })));
 }
 
-/// Splits any top-level `Stmt::Entry` inside `proc_div` into the leading statement of its own
-/// synthetic fallthrough paragraph so MLIR can bind a callable `CobolProgramOp` to its `ProcedureId`.
+/// Flattens `PERFORM <n> TIMES` blocks containing `ENTRY FOR GO TO` and splits top-level
+/// `Stmt::Entry` / `Stmt::EntryForGoTo` labels into synthetic paragraphs, returning any
+/// synthesized signed loop-counter `(SymbolId, SourceSpan)` pairs to register in Working-Storage.
 ///
 /// # Arguments
 ///
 /// * `proc_div` - Source [`ProcedureDivision`].
-/// * `interner` - Mutable symbol interner for synthetic paragraph names.
+/// * `interner` - Mutable symbol interner.
 #[must_use]
-pub(crate) fn split_alt_entries_into_paragraphs(
+pub(crate) fn normalize_proc_entries_and_gotos(
     proc_div: &ProcedureDivision,
     interner: &mut SymbolInterner,
-) -> Option<ProcedureDivision> {
+) -> (Option<ProcedureDivision>, Vec<(SymbolId, SourceSpan)>) {
     if !proc_has_top_entry(proc_div) {
-        return None;
+        return (None, Vec::new());
     }
     let mut counter = 0_u32;
+    let mut goto_counters = Vec::new();
+    let flat_init =
+        flatten_sents_for_goto_entries(&proc_div.initial_sentences, &mut goto_counters, interner);
     let (init_head, mut extra_paras) =
-        split_sentences_at_entries(&proc_div.initial_sentences, &mut counter, interner);
+        split_sentences_at_entries(&flat_init, &mut counter, interner);
 
     for para in &proc_div.paragraphs {
-        let (p_head, tail_paras) =
-            split_sentences_at_entries(&para.sentences, &mut counter, interner);
+        let flat_p = flatten_sents_for_goto_entries(&para.sentences, &mut goto_counters, interner);
+        let (p_head, tail_paras) = split_sentences_at_entries(&flat_p, &mut counter, interner);
         extra_paras.push(Paragraph {
             name: para.name,
             sentences: p_head,
@@ -659,11 +737,14 @@ pub(crate) fn split_alt_entries_into_paragraphs(
 
     let mut new_sections = Vec::with_capacity(proc_div.sections.len());
     for sec in &proc_div.sections {
+        let flat_sec_init =
+            flatten_sents_for_goto_entries(&sec.initial_sentences, &mut goto_counters, interner);
         let (sec_init_head, mut sec_paras) =
-            split_sentences_at_entries(&sec.initial_sentences, &mut counter, interner);
+            split_sentences_at_entries(&flat_sec_init, &mut counter, interner);
         for para in &sec.paragraphs {
-            let (p_head, tail_paras) =
-                split_sentences_at_entries(&para.sentences, &mut counter, interner);
+            let flat_p =
+                flatten_sents_for_goto_entries(&para.sentences, &mut goto_counters, interner);
+            let (p_head, tail_paras) = split_sentences_at_entries(&flat_p, &mut counter, interner);
             sec_paras.push(Paragraph {
                 name: para.name,
                 sentences: p_head,
@@ -680,17 +761,270 @@ pub(crate) fn split_alt_entries_into_paragraphs(
         });
     }
 
-    Some(ProcedureDivision {
-        header: proc_div.header.clone(),
-        declaratives: proc_div.declaratives.clone(),
-        initial_sentences: init_head,
-        paragraphs: extra_paras,
-        sections: new_sections,
-        span: proc_div.span,
+    (
+        Some(ProcedureDivision {
+            header: proc_div.header.clone(),
+            declaratives: proc_div.declaratives.clone(),
+            initial_sentences: init_head,
+            paragraphs: extra_paras,
+            sections: new_sections,
+            span: proc_div.span,
+        }),
+        goto_counters,
+    )
+}
+
+/// Returns `true` if `stmts` (recursively across `IF`/`EVALUATE`/`PERFORM`) contains `Stmt::EntryForGoTo`.
+///
+/// # Arguments
+///
+/// * `stmts` - Inspected statement slice.
+#[must_use]
+fn stmts_have_entry_for_goto(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|st| match st {
+        Stmt::EntryForGoTo { .. } => true,
+        Stmt::PerformInline { body, .. } => stmts_have_entry_for_goto(body),
+        Stmt::If {
+            then_body,
+            else_body,
+            ..
+        } => stmts_have_entry_for_goto(then_body) || stmts_have_entry_for_goto(else_body),
+        Stmt::Evaluate {
+            branches,
+            when_other,
+            ..
+        } => {
+            branches.iter().any(|b| stmts_have_entry_for_goto(&b.body))
+                || stmts_have_entry_for_goto(when_other)
+        }
+        _ => false,
     })
 }
 
-/// Returns `true` if any top-level sentence in `proc_div` contains a `Stmt::Entry`.
+/// Flattens `PERFORM <n> TIMES` inline loops that contain `Stmt::EntryForGoTo` (`run_misc/0187`).
+///
+/// # Arguments
+///
+/// * `sents` - Input sentence slice.
+/// * `counters` - Output synthesized counter `(SymbolId, SourceSpan)` list.
+/// * `interner` - Mutable symbol interner.
+fn flatten_sents_for_goto_entries(
+    sents: &[Sentence],
+    counters: &mut Vec<(SymbolId, SourceSpan)>,
+    interner: &mut SymbolInterner,
+) -> Vec<Sentence> {
+    sents
+        .iter()
+        .map(|s| Sentence {
+            statements: flatten_stmts_for_goto_entries(&s.statements, counters, interner),
+            span: s.span,
+        })
+        .collect()
+}
+
+/// Flattens any `Stmt::PerformInline { control: PerformControl::Times(_), .. }` containing
+/// `Stmt::EntryForGoTo` into unstructured `EntryForGoTo` / `GoToEntry` statements.
+///
+/// # Arguments
+///
+/// * `stmts` - Input statement slice.
+/// * `counters` - Output synthesized counter `(SymbolId, SourceSpan)` list.
+/// * `interner` - Mutable symbol interner.
+fn flatten_stmts_for_goto_entries(
+    stmts: &[Stmt],
+    counters: &mut Vec<(SymbolId, SourceSpan)>,
+    interner: &mut SymbolInterner,
+) -> Vec<Stmt> {
+    use coblang_syntax::ast::PerformControl;
+
+    let mut out = Vec::with_capacity(stmts.len());
+    for st in stmts {
+        if let Stmt::PerformInline {
+            control: PerformControl::Times(count_expr),
+            body,
+            span,
+        } = st
+            && stmts_have_entry_for_goto(body)
+        {
+            expand_perform_times_for_goto(count_expr, body, *span, &mut out, counters, interner);
+        } else {
+            out.push(st.clone());
+        }
+    }
+    out
+}
+
+/// Expands a single `PERFORM <count_expr> TIMES` containing `ENTRY FOR GO TO` into explicit loop statements.
+///
+/// # Arguments
+///
+/// * `count_expr` - Iteration count expression.
+/// * `body` - Inline `PERFORM` body statements.
+/// * `sp` - Source span of the `PERFORM` statement.
+/// * `out` - Destination statement vector.
+/// * `counters` - Output synthesized counter `(SymbolId, SourceSpan)` list.
+/// * `interner` - Mutable symbol interner.
+fn expand_perform_times_for_goto(
+    count_expr: &Expr,
+    body: &[Stmt],
+    sp: SourceSpan,
+    out: &mut Vec<Stmt>,
+    counters: &mut Vec<(SymbolId, SourceSpan)>,
+    interner: &mut SymbolInterner,
+) {
+    use coblang_syntax::ast::{
+        AbbrevRhs, BinaryOp, Condition, DataRefModifier, NegationMode, QualifiedName, RelOp,
+        RoundedTarget, RoundingSpec, SizeErrorHandlers, ValueAtom,
+    };
+
+    let idx = counters.len();
+    let fallback_sym = SymbolId::new(0);
+    let cnt_sym = interner
+        .intern(&format!("__COBLANG_GOTO_CNT_{idx}"))
+        .unwrap_or(fallback_sym);
+    let top_sym = interner
+        .intern(&format!("__COBLANG_PERF_TOP_{idx}"))
+        .unwrap_or(fallback_sym);
+    let step_sym = interner
+        .intern(&format!("__COBLANG_PERF_STEP_{idx}"))
+        .unwrap_or(fallback_sym);
+    let end_sym = interner
+        .intern(&format!("__COBLANG_PERF_END_{idx}"))
+        .unwrap_or(fallback_sym);
+    let zero_sym = interner.intern("0").unwrap_or(fallback_sym);
+    let one_sym = interner.intern("1").unwrap_or(fallback_sym);
+    counters.push((cnt_sym, sp));
+    let cnt_dref = DataRef {
+        name: QualifiedName {
+            base: cnt_sym,
+            qualifiers: Vec::new(),
+            span: sp,
+        },
+        subscripts: Vec::new(),
+        refmod: None,
+        modifier: DataRefModifier::Plain,
+        span: sp,
+    };
+    out.push(Stmt::Compute {
+        targets: vec![RoundedTarget {
+            target: cnt_dref.clone(),
+            rounding: RoundingSpec::Unrounded,
+        }],
+        expr: count_expr.clone(),
+        size_error: SizeErrorHandlers::default(),
+        span: sp,
+    });
+    out.push(Stmt::EntryForGoTo {
+        entry_name: top_sym,
+        span: sp,
+    });
+    out.push(Stmt::If {
+        condition: Condition::Relation {
+            subject: Expr::Data(cnt_dref.clone()),
+            op: RelOp::Le,
+            rhs: AbbrevRhs::Leaf {
+                negated: NegationMode::Positive,
+                op: None,
+                object: Expr::Literal {
+                    atom: ValueAtom::Integer(zero_sym),
+                    span: sp,
+                },
+                span: sp,
+            },
+            span: sp,
+        },
+        then_body: vec![Stmt::GoToEntry {
+            targets: vec![(end_sym, sp)],
+            depending_on: None,
+            span: sp,
+        }],
+        else_body: Vec::new(),
+        span: sp,
+    });
+    let inner = flatten_stmts_for_goto_entries(body, counters, interner);
+    out.extend(rewrite_exit_perform_for_goto(&inner, step_sym, end_sym));
+    out.push(Stmt::EntryForGoTo {
+        entry_name: step_sym,
+        span: sp,
+    });
+    out.push(Stmt::Compute {
+        targets: vec![RoundedTarget {
+            target: cnt_dref.clone(),
+            rounding: RoundingSpec::Unrounded,
+        }],
+        expr: Expr::Binary {
+            op: BinaryOp::Sub,
+            lhs: Box::new(Expr::Data(cnt_dref)),
+            rhs: Box::new(Expr::Literal {
+                atom: ValueAtom::Integer(one_sym),
+                span: sp,
+            }),
+            span: sp,
+        },
+        size_error: SizeErrorHandlers::default(),
+        span: sp,
+    });
+    out.push(Stmt::GoToEntry {
+        targets: vec![(top_sym, sp)],
+        depending_on: None,
+        span: sp,
+    });
+    out.push(Stmt::EntryForGoTo {
+        entry_name: end_sym,
+        span: sp,
+    });
+}
+
+/// Rewrites `EXIT PERFORM` and `EXIT PERFORM CYCLE` inside a flattened `PERFORM` body into `GoToEntry` jumps.
+///
+/// # Arguments
+///
+/// * `stmts` - Flattened body statements.
+/// * `step_sym` - Target label symbol for `EXIT PERFORM CYCLE`.
+/// * `end_sym` - Target label symbol for `EXIT PERFORM`.
+fn rewrite_exit_perform_for_goto(
+    stmts: &[Stmt],
+    step_sym: SymbolId,
+    end_sym: SymbolId,
+) -> Vec<Stmt> {
+    use coblang_syntax::ast::ExitKind;
+
+    stmts
+        .iter()
+        .map(|st| match st {
+            Stmt::Exit {
+                kind: ExitKind::PerformBreak,
+                span,
+            } => Stmt::GoToEntry {
+                targets: vec![(end_sym, *span)],
+                depending_on: None,
+                span: *span,
+            },
+            Stmt::Exit {
+                kind: ExitKind::PerformCycle,
+                span,
+            } => Stmt::GoToEntry {
+                targets: vec![(step_sym, *span)],
+                depending_on: None,
+                span: *span,
+            },
+            Stmt::If {
+                condition,
+                then_body,
+                else_body,
+                span,
+            } => Stmt::If {
+                condition: condition.clone(),
+                then_body: rewrite_exit_perform_for_goto(then_body, step_sym, end_sym),
+                else_body: rewrite_exit_perform_for_goto(else_body, step_sym, end_sym),
+                span: *span,
+            },
+            _ => st.clone(),
+        })
+        .collect()
+}
+
+/// Returns `true` if any sentence in `proc_div` contains `Stmt::Entry` or `Stmt::EntryForGoTo`.
 ///
 /// # Arguments
 ///
@@ -702,6 +1036,7 @@ fn proc_has_top_entry(proc_div: &ProcedureDivision) -> bool {
             s.statements
                 .iter()
                 .any(|st| matches!(st, Stmt::Entry { .. }))
+                || stmts_have_entry_for_goto(&s.statements)
         })
     };
     in_sents(&proc_div.initial_sentences)
@@ -712,8 +1047,8 @@ fn proc_has_top_entry(proc_div: &ProcedureDivision) -> bool {
         })
 }
 
-/// Splits `sentences` whenever a top-level `Stmt::Entry` is encountered, returning
-/// `(leading_sentences, synthetic_entry_paragraphs)`.
+/// Splits `sentences` whenever a top-level `Stmt::Entry` or `Stmt::EntryForGoTo` is encountered,
+/// returning `(leading_sentences, synthetic_entry_paragraphs)`.
 ///
 /// # Arguments
 ///
@@ -731,34 +1066,57 @@ fn split_sentences_at_entries(
     for sent in sentences {
         let mut cur_stmts: Vec<Stmt> = Vec::new();
         for st in &sent.statements {
-            if let Stmt::Entry { entry_name, .. } = st {
-                if !cur_stmts.is_empty() {
-                    let part = Sentence {
-                        statements: std::mem::take(&mut cur_stmts),
-                        span: sent.span,
-                    };
-                    if let Some(last_p) = synth_paras.last_mut() {
-                        last_p.1.push(part);
-                    } else {
-                        head_sents.push(part);
+            match st {
+                Stmt::Entry { entry_name, .. } => {
+                    if !cur_stmts.is_empty() {
+                        let part = Sentence {
+                            statements: std::mem::take(&mut cur_stmts),
+                            span: sent.span,
+                        };
+                        if let Some(last_p) = synth_paras.last_mut() {
+                            last_p.1.push(part);
+                        } else {
+                            head_sents.push(part);
+                        }
                     }
+                    let p_name = interner
+                        .intern(&format!("__COBLANG_ALT_ENTRY_{}", *counter))
+                        .unwrap_or(*entry_name);
+                    *counter = counter.saturating_add(1);
+                    synth_paras.push((p_name, Vec::new(), st.span()));
+                    cur_stmts.push(st.clone());
                 }
-                let p_name = interner
-                    .intern(&format!("__COBLANG_ALT_ENTRY_{}", *counter))
-                    .unwrap_or(*entry_name);
-                *counter = counter.saturating_add(1);
-                synth_paras.push((p_name, Vec::new(), st.span()));
+                Stmt::EntryForGoTo { entry_name, span } => {
+                    if !cur_stmts.is_empty() {
+                        let part = Sentence {
+                            statements: std::mem::take(&mut cur_stmts),
+                            span: sent.span,
+                        };
+                        if let Some(last_p) = synth_paras.last_mut() {
+                            last_p.1.push(part);
+                        } else {
+                            head_sents.push(part);
+                        }
+                    }
+                    let raw = interner.resolve_original(*entry_name).unwrap_or("");
+                    let p_name = interner
+                        .intern(&format!("__COBLANG_ALT_ENTRY_GOTO_{raw}"))
+                        .unwrap_or(*entry_name);
+                    synth_paras.push((p_name, Vec::new(), *span));
+                }
+                _ => cur_stmts.push(st.clone()),
             }
-            cur_stmts.push(st.clone());
         }
-        let part = Sentence {
-            statements: cur_stmts,
-            span: sent.span,
-        };
-        if let Some(last_p) = synth_paras.last_mut() {
-            last_p.1.push(part);
-        } else {
-            head_sents.push(part);
+        if !cur_stmts.is_empty() || synth_paras.is_empty() {
+            let part = Sentence {
+                statements: cur_stmts,
+                span: sent.span,
+            };
+            if let Some(last_p) = synth_paras.last_mut() {
+                last_p.1.push(part);
+            } else {
+                head_sents.push(part);
+            }
         }
     }
 

@@ -957,10 +957,10 @@ PROCEDURE DIVISION.
 END PROGRAM SIBLING-TWO.
 
 IDENTIFICATION DIVISION.
-PROGRAM-ID. SIBLING-TWO.
+PROGRAM-ID. SIBLING-THREE.
 PROCEDURE DIVISION.
     STOP RUN.
-END PROGRAM SIBLING-TWO.
+END PROGRAM SIBLING-THREE.
 "#;
 
     let (sm, interner, hir) = compile_to_hir(src, Dialect::Gnu)?;
@@ -2008,10 +2008,11 @@ fn opt_fastpath_int_63bit_mul_coverage() -> Result<()> {
     let tgt0 = [(s4.clone(), HirRounding::Truncate)];
     let tgt_sc2 = [(s4_sc2, HirRounding::Truncate)];
 
+    let c_big = mk_dec_expr(interner.intern("5000000000")?, ScaleFactor::ZERO, sp);
     let add_c5 = HirExpr::Binary {
         op: HirBinOp::Add,
         lhs: Box::new(c5.clone()),
-        rhs: Box::new(c5.clone()),
+        rhs: Box::new(c_big),
         span: sp,
     };
     for bad_lhs in [HirExpr::Place(u8_p), add_c5] {
@@ -2037,7 +2038,11 @@ fn opt_fastpath_int_63bit_mul_coverage() -> Result<()> {
     let neg_mul = HirExpr::Binary {
         op: HirBinOp::Mul,
         lhs: Box::new(HirExpr::Place(s8_p.clone())),
-        rhs: Box::new(HirExpr::Neg(Box::new(zero_c.clone()))),
+        rhs: Box::new(HirExpr::Neg(Box::new(HirExpr::Neg(Box::new(
+            HirExpr::Neg(Box::new(HirExpr::Neg(Box::new(HirExpr::Neg(Box::new(
+                zero_c.clone(),
+            )))))),
+        ))))),
         span: sp,
     };
     assert!(try_classify_fast_int_arith(&tgt0, &neg_mul, &interner).is_none());
@@ -2643,9 +2648,13 @@ fn synthetic_hir_cond_and_expr_errors_coverage() -> Result<()> {
         args: Vec::new(),
         span: ok_sp,
     };
+    let bogus_a_pl = HirPlace {
+        item: DataItemId::new(999),
+        ..a_pl.clone()
+    };
     for st in [
         HirStmt::Move {
-            src: HirExpr::AddressOf(a_pl.clone()),
+            src: HirExpr::AddressOf(bogus_a_pl.clone()),
             dst: a_pl.clone(),
             span: ok_sp,
         },
@@ -2664,11 +2673,11 @@ fn synthetic_hir_cond_and_expr_errors_coverage() -> Result<()> {
             item: DataItemId::new(999),
         }),
         mk_if(HirCondition::ClassCheck {
-            expr: HirExpr::Place(a_pl.clone()),
+            expr: HirExpr::Place(a_pl),
             class_name: cls_sym,
         }),
         mk_if(HirCondition::ClassCheck {
-            expr: HirExpr::AddressOf(a_pl),
+            expr: HirExpr::AddressOf(bogus_a_pl),
             class_name: num_sym,
         }),
     ] {
@@ -2787,7 +2796,7 @@ fn synthetic_hir_arith_and_loop_errors_coverage() -> Result<()> {
 fn part6_m8_cfg_perform_osvs_alter_goto_and_special_names_coverage() -> Result<()> {
     let m8_src = concat!(
         "IDENTIFICATION DIVISION.\n",
-        "PROGRAM-ID. M8MLIR IS INITIAL RECURSIVE.\n",
+        "PROGRAM-ID. M8MLIR IS RECURSIVE.\n",
         "ENVIRONMENT DIVISION.\n",
         "CONFIGURATION SECTION.\n",
         "OBJECT-COMPUTER. M1 PROGRAM COLLATING SEQUENCE IS REV-A.\n",
@@ -3118,7 +3127,8 @@ fn m9_fixed_odo_bounds_and_sort_table_mlir_coverage() -> Result<()> {
         "   05 T-FIRST PIC X(2) OCCURS 1 TO 3 TIMES DEPENDING ON N.\n",
         "01 G-NESTED.\n",
         "   05 OUTER-ODO OCCURS 1 TO 2 TIMES DEPENDING ON N.\n",
-        "      10 INNER-ODO PIC X OCCURS 1 TO 2 TIMES DEPENDING ON N.\n",
+        "      10 INNER-ODO OCCURS 1 TO 2 TIMES DEPENDING ON N.\n",
+        "         15 INNER-CH PIC X.\n",
         "01 FIXED-TBL PIC X(2) OCCURS 3 TIMES.\n",
         "01 OUT-BUF PIC X(10).\n",
         "PROCEDURE DIVISION.\n",
@@ -3134,6 +3144,7 @@ fn m9_fixed_odo_bounds_and_sort_table_mlir_coverage() -> Result<()> {
         "    STOP RUN.\n",
     );
     let mut d_fixed = DialectConfig::for_dialect(Dialect::Gnu);
+    d_fixed.complex_odo = coblang_diag::OdoComplexity::ComplexAllowed;
     d_fixed.bounds_checks.subscript = BoundCheckToggle::EnabledFatal;
     d_fixed.bounds_checks.odo = BoundCheckToggle::EnabledFatal;
     d_fixed.bounds_checks.refmod = BoundCheckToggle::EnabledFatal;
@@ -3775,19 +3786,19 @@ fn m11_synthetic_hir_lowering_error_branches_coverage() -> Result<()> {
 
     for err_stmt in [
         HirStmt::Display {
-            operands: vec![HirExpr::AddressOf(bogus_pl)],
+            operands: vec![HirExpr::AddressOf(bogus_pl.clone())],
             device: coblang_hir::HirDisplayDevice::Stdout,
             advancing: coblang_hir::HirAdvancing::AdvanceLine,
             span: sp,
         },
         HirStmt::Move {
-            src: HirExpr::Neg(Box::new(HirExpr::AddressOf(ok_pl.clone()))),
+            src: HirExpr::Neg(Box::new(HirExpr::AddressOf(bogus_pl.clone()))),
             dst: ok_pl.clone(),
             span: sp,
         },
         HirStmt::SetPointer(Box::new(HirSetPointerSpec {
             targets: vec![HirPointerTarget::PointerPlace(ptr_pl.clone())],
-            value: HirPointerValue::Entry(HirExpr::LengthOf(ok_pl)),
+            value: HirPointerValue::Entry(HirExpr::LengthOf(bogus_pl)),
             span: sp,
         })),
         HirStmt::Allocate(Box::new(HirAllocateSpec {

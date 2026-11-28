@@ -82,17 +82,75 @@ pub fn parse_preprocessed_unit_with_limits(
         &tokens,
         eof_span,
         &root_line_map,
-        &unit.root_lines,
+        &unit.active_lines,
         dialect,
         limits,
         interner,
         sink,
     )?;
+    populate_program_raw_names(&mut group.units, &unit.tokens);
     group.turn_directives.clone_from(&unit.cdf_env.turn_records);
     group
         .dpc_in_data_directives
         .clone_from(&unit.cdf_env.dpc_in_data_records);
     Ok(group)
+}
+
+/// Populates case-preserved [`ast::ProgramIdClause::raw_name`] across `units` from `pp_tokens`.
+///
+/// # Arguments
+///
+/// * `units` - Mutable top-level compilation units.
+/// * `pp_tokens` - Preprocessed tokens retaining original identifier/literal casing.
+fn populate_program_raw_names(units: &mut [CompilationUnit], pp_tokens: &[coblang_pp::PpToken]) {
+    for unit in units {
+        if let CompilationUnit::Program(prog) = unit {
+            populate_unit_raw_name(prog, pp_tokens);
+        }
+    }
+}
+
+/// Recursively populates `prog.identification.program_id.raw_name` and nested subprograms.
+///
+/// # Arguments
+///
+/// * `prog` - Mutable [`ProgramUnit`].
+/// * `pp_tokens` - Preprocessed tokens retaining original identifier/literal casing.
+fn populate_unit_raw_name(prog: &mut ProgramUnit, pp_tokens: &[coblang_pp::PpToken]) {
+    let pid_span = prog.identification.program_id.span;
+    let target_end = pid_span
+        .start
+        .as_u32()
+        .saturating_add(pid_span.len.as_u32());
+    if let Some(tok) = pp_tokens.iter().find(|t| {
+        t.span.file_id == pid_span.file_id
+            && t.span.start.as_u32().saturating_add(t.span.len.as_u32()) == target_end
+    }) {
+        let raw = tok.text.trim();
+        let (unquoted, was_quoted) = raw
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .map_or((raw, false), |s| (s, true));
+        let norm = if was_quoted {
+            let trimmed = unquoted.trim_matches(' ');
+            if unquoted.is_empty() {
+                " "
+            } else if trimmed.is_empty() {
+                unquoted
+            } else {
+                trimmed
+            }
+        } else {
+            unquoted
+        };
+        if !norm.is_empty() && !norm.eq_ignore_ascii_case("PROGRAM-ID") {
+            prog.identification.program_id.raw_name = Some(String::from(norm));
+        }
+    }
+    for child in &mut prog.nested_programs {
+        populate_unit_raw_name(child, pp_tokens);
+    }
 }
 
 /// Checks `root_lines` for more than `528` consecutive `-` continuation lines (`COB_MEDIUM_MAX` overrun).

@@ -600,6 +600,20 @@ pub enum KeySuppression {
     WhenExactPadded(Vec<u8>),
 }
 
+/// Algebraic key-encoding mode for elementary binary integer `INDEXED` keys (`0123`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum KeyNumericOrdering {
+    /// Raw byte order (alphanumeric/group/unsigned-big-endian keys).
+    #[default]
+    RawBytes,
+    /// Unsigned little-endian binary integer (`reverse` bytes for unsigned lexicographic order).
+    UnsignedLittleEndian,
+    /// Two's-complement signed little-endian binary integer (`reverse` bytes and flip MSB `0x80`).
+    SignedLittleEndian,
+    /// Two's-complement signed big-endian binary integer (flip MSB `0x80`).
+    SignedBigEndian,
+}
+
 /// Complete single-segment or composite/split (`RECORD KEY IS seg1 seg2`) key descriptor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeySpec {
@@ -613,6 +627,8 @@ pub struct KeySpec {
     max_end: u32,
     /// Whether file/program `COLLATING SEQUENCE` applies to this key (`false` for elementary numeric keys).
     apply_collation: bool,
+    /// Optional binary numeric key normalization applied when `!apply_collation`.
+    numeric_ordering: KeyNumericOrdering,
     /// Optional per-key `COLLATING SEQUENCE OF key-name IS alphabet` override.
     collating_override: Option<CollatingSequence>,
     /// Optional sparse alternate index suppression rule.
@@ -661,9 +677,27 @@ impl KeySpec {
             total_len,
             max_end,
             apply_collation: true,
+            numeric_ordering: KeyNumericOrdering::RawBytes,
             collating_override: None,
             suppression: KeySuppression::None,
         })
+    }
+
+    /// Sets the algebraic [`KeyNumericOrdering`] used when `!self.apply_collation`.
+    ///
+    /// # Arguments
+    ///
+    /// * `ordering` - Binary integer key normalization mode.
+    #[must_use]
+    pub const fn with_numeric_ordering(mut self, ordering: KeyNumericOrdering) -> Self {
+        self.numeric_ordering = ordering;
+        self
+    }
+
+    /// Returns the [`KeyNumericOrdering`] configured on this key.
+    #[must_use]
+    pub const fn numeric_ordering(&self) -> KeyNumericOrdering {
+        self.numeric_ordering
     }
 
     /// Sets whether the schema's [`CollatingSequence`] applies when encoding this key.
@@ -1193,7 +1227,24 @@ impl IsamSchema {
     #[must_use]
     pub fn encode_key_for_spec(&self, key_spec: &KeySpec, raw_key: &[u8]) -> Vec<u8> {
         if !key_spec.applies_collation() {
-            raw_key.to_vec()
+            match key_spec.numeric_ordering() {
+                KeyNumericOrdering::RawBytes => raw_key.to_vec(),
+                KeyNumericOrdering::UnsignedLittleEndian => raw_key.iter().rev().copied().collect(),
+                KeyNumericOrdering::SignedLittleEndian => {
+                    let mut v: Vec<u8> = raw_key.iter().rev().copied().collect();
+                    if let Some(msb) = v.first_mut() {
+                        *msb ^= 0x80;
+                    }
+                    v
+                }
+                KeyNumericOrdering::SignedBigEndian => {
+                    let mut v = raw_key.to_vec();
+                    if let Some(msb) = v.first_mut() {
+                        *msb ^= 0x80;
+                    }
+                    v
+                }
+            }
         } else if let Some(override_col) = key_spec.collating_override() {
             override_col.encode_key(raw_key)
         } else {
@@ -1841,7 +1892,17 @@ fn decode_key_spec(rdr: &mut PayloadReader<'_, '_>, path: &str) -> Result<KeySpe
 /// * `out` - Destination header payload byte buffer.
 /// * `spec` - Key specification whose extended attributes are serialized.
 fn encode_key_extra(out: &mut Vec<u8>, spec: &KeySpec) {
-    out.push(u8::from(spec.applies_collation()));
+    let apply_tag = if spec.applies_collation() {
+        1_u8
+    } else {
+        match spec.numeric_ordering() {
+            KeyNumericOrdering::RawBytes => 0,
+            KeyNumericOrdering::UnsignedLittleEndian => 2,
+            KeyNumericOrdering::SignedLittleEndian => 3,
+            KeyNumericOrdering::SignedBigEndian => 4,
+        }
+    };
+    out.push(apply_tag);
     match spec.suppression() {
         KeySuppression::None => out.push(0),
         KeySuppression::WhenAllByte(b) => {
@@ -1867,9 +1928,12 @@ fn encode_key_extra(out: &mut Vec<u8>, spec: &KeySpec) {
 /// * `path` - File path label for corruption diagnostics.
 fn decode_key_extra(rdr: &mut PayloadReader<'_, '_>, spec: KeySpec, path: &str) -> Result<KeySpec> {
     let apply_tag = rdr.read_u8()?;
-    let apply_col = match apply_tag {
-        0 => false,
-        1 => true,
+    let (apply_col, num_ord) = match apply_tag {
+        0 => (false, KeyNumericOrdering::RawBytes),
+        1 => (true, KeyNumericOrdering::RawBytes),
+        2 => (false, KeyNumericOrdering::UnsignedLittleEndian),
+        3 => (false, KeyNumericOrdering::SignedLittleEndian),
+        4 => (false, KeyNumericOrdering::SignedBigEndian),
         other => {
             return Err(CoblangError::IsamStorage {
                 path: String::from(path),
@@ -1901,7 +1965,10 @@ fn decode_key_extra(rdr: &mut PayloadReader<'_, '_>, spec: KeySpec, path: &str) 
             });
         }
     };
-    Ok(spec.with_collation(apply_col).with_suppression(suppression))
+    Ok(spec
+        .with_collation(apply_col)
+        .with_numeric_ordering(num_ord)
+        .with_suppression(suppression))
 }
 
 /// Encodes a reclaimed [`PageKind::Free`] page pointing to `next_free`.

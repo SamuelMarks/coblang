@@ -53,6 +53,11 @@ AT_CLEANUP";
         parse_m4_calls("sed -e 's/a/b/' in.cob > out.cob", "ok.at")?.len(),
         1
     );
+    let empty_br_calls = parse_m4_calls(
+        "AT_SETUP([] trailing)\nAT_CHECK([cmd], [0], [[ok]\n], [[err]tail])\nAT_CLEANUP",
+        "ok.at",
+    )?;
+    assert_eq!(empty_br_calls.len(), 3);
     for bad_m4 in [
         "AT_SETUP([unclosed bracket",
         "AT_SETUP(unclosed paren",
@@ -164,7 +169,9 @@ AT_DATA([prog.cob], [
 AT_CHECK([])
 AT_CHECK([# comment only])
 AT_CHECK([export ONLY_ENV=1])
-AT_CHECK([export ONLY_ENV=2])
+AT_CHECK([export ONLY_ENV=2 && export DROP_ENV=9])
+AT_CHECK([unset DROP_ENV])
+AT_CHECK([-leading-dash])
 AT_CHECK([ONLY_ENV=3 ./prog], [0], [], [])
 AT_CHECK([sed short])
 AT_CHECK([sed -n s/a/b/ tmpl.cob > bad1.cob])
@@ -183,6 +190,8 @@ AT_CHECK([$COBC -I], [1], [], [])
 AT_CHECK([$COBC -ext], [1], [], [])
 AT_CHECK([$COBC -std], [1], [], [])
 AT_CHECK([$COBC -std bad prog.cob;], [1], [], [])
+AT_CHECK([$COBC prog.cob | $GREP -q], [0], [], [])
+AT_CHECK([$COBC -std ibm-strict -std bs2000-strict -std gcos -std gcos-strict --tlines 30 -t narrow.lst -T wide.lst --copy A.CPY -cb_conf=tab-width:8 prog.cob], [0], [], [])
 AT_CHECK([$COBC -x -free -fixed -I inc -Iinc2 -ext .cpy -std cobol85 -std=ibm -std=bad -Wall --tlines=0 --unknown-extra -o ./prog prog.cob < inp.txt], [0], [expout], [experr])
 AT_CHECK([./prog arg1 < inp.txt], [0], [expout], [ignore])
 AT_CHECK([./prog <], [0], [], [])
@@ -194,6 +203,8 @@ AT_CHECK([cat])
 AT_CHECK([cat ./out.txt], [0], [DONE])
 AT_DATA([ref_step], [STEP_REF])
 AT_CHECK([$DIFF ref_step ./out.txt], [0])
+AT_CHECK([$DIFF ref_step ./out.txt], [1])
+AT_CHECK([$DIFF only_one_arg], [0])
 AT_CHECK([$DIFF expout ./out2.txt], [0])
 AT_DATA([prog.cob], [OVERWRITTEN])
 AT_CLEANUP

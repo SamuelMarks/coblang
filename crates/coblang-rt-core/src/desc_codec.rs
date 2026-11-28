@@ -101,24 +101,43 @@ impl<'a> ByteReader<'a> {
 
     /// Reads a little-endian `u16`.
     fn read_u16(&mut self) -> Result<u16> {
-        let lo = self.read_u8()?;
-        let hi = self.read_u8()?;
+        let &[lo, hi] = self
+            .buf
+            .get(self.pos..)
+            .and_then(<[u8]>::first_chunk::<2>)
+            .ok_or_else(|| CoblangError::PictureCodec {
+                picture: String::from("<runtime-desc>"),
+                message: String::from("truncated runtime field descriptor"),
+            })?;
+        self.pos += 2;
         Ok(u16::from_le_bytes([lo, hi]))
     }
 
     /// Reads a little-endian `i16`.
     fn read_i16(&mut self) -> Result<i16> {
-        let lo = self.read_u8()?;
-        let hi = self.read_u8()?;
+        let &[lo, hi] = self
+            .buf
+            .get(self.pos..)
+            .and_then(<[u8]>::first_chunk::<2>)
+            .ok_or_else(|| CoblangError::PictureCodec {
+                picture: String::from("<runtime-desc>"),
+                message: String::from("truncated runtime field descriptor"),
+            })?;
+        self.pos += 2;
         Ok(i16::from_le_bytes([lo, hi]))
     }
 
     /// Reads a little-endian `u32`.
     fn read_u32(&mut self) -> Result<u32> {
-        let b0 = self.read_u8()?;
-        let b1 = self.read_u8()?;
-        let b2 = self.read_u8()?;
-        let b3 = self.read_u8()?;
+        let &[b0, b1, b2, b3] = self
+            .buf
+            .get(self.pos..)
+            .and_then(<[u8]>::first_chunk::<4>)
+            .ok_or_else(|| CoblangError::PictureCodec {
+                picture: String::from("<runtime-desc>"),
+                message: String::from("truncated runtime field descriptor"),
+            })?;
+        self.pos += 4;
         Ok(u32::from_le_bytes([b0, b1, b2, b3]))
     }
 
@@ -191,6 +210,52 @@ pub fn decode_field_spec(bytes: &[u8]) -> Result<RuntimeFieldSpec> {
     decode_field_spec_with_collation(bytes).map(|(spec, _, _)| spec)
 }
 
+/// Fast-path check returning `true` when `bytes` encodes an ASCII left-justified `HirType::Alphanumeric`
+/// field with native collation (`(hdr & 32) == 0 && (hdr & 0x03) != 2`, `ty == 1`, `justified == 0`).
+///
+/// # Arguments
+///
+/// * `bytes` - Serialized [`RuntimeFieldSpec`] slice.
+#[must_use]
+pub const fn is_ascii_left_alphanumeric_spec(bytes: &[u8]) -> bool {
+    matches!(
+        bytes,
+        &[hdr, _, _, _, _, _, 1, _, _, _, _, 0] if (hdr & 32) == 0 && (hdr & 0x03) != 2
+    )
+}
+
+/// Fast-path check returning `true` when `bytes` encodes an ASCII `HirType::Alphanumeric` or `HirType::Group`
+/// field with native collation (`(hdr & 32) == 0 && (hdr & 0x03) != 2`, `ty == 1 | 12`).
+///
+/// # Arguments
+///
+/// * `bytes` - Serialized [`RuntimeFieldSpec`] slice.
+#[must_use]
+pub const fn is_ascii_alpha_or_group_spec(bytes: &[u8]) -> bool {
+    matches!(
+        bytes,
+        &[hdr, _, _, _, _, _, 1 | 12, _, _, _, _, _] if (hdr & 32) == 0 && (hdr & 0x03) != 2
+    )
+}
+
+/// Fast-path check returning `Some(digits)` (`1..=18`) when `bytes` encodes an ASCII unsigned
+/// integer `HirType::ZonedDecimal` (`scale == 0`, `Unsigned`, `RetainZero`) with native collation.
+///
+/// # Arguments
+///
+/// * `bytes` - Serialized [`RuntimeFieldSpec`] slice.
+#[must_use]
+pub const fn is_ascii_unsigned_int_zoned_spec(bytes: &[u8]) -> Option<u8> {
+    match bytes {
+        &[hdr, _, _, _, _, _, 3, digits @ 1..=18, 0, 0, 0, 0]
+            if (hdr & 32) == 0 && (hdr & 0x03) != 2 =>
+        {
+            Some(digits)
+        }
+        _ => None,
+    }
+}
+
 /// Decodes a [`RuntimeFieldSpec`] and `(low_value_byte, high_value_byte)` from `bytes`.
 ///
 /// # Arguments
@@ -218,6 +283,7 @@ pub fn encode_init_plan(plan: &DecodedInitPlan) -> Vec<u8> {
         DefaultInitMode::IncludePointersAndBit => (2_u8, None),
         DefaultInitMode::DefaultByteForNonData(fb) => (4_u8, Some(fb)),
         DefaultInitMode::DefaultByteUnvalued(fb) => (8_u8, Some(fb)),
+        DefaultInitMode::ValueOnlySkipUnvalued => (16_u8, None),
     };
     let flags = (match plan.filler_policy {
         FillerPolicy::SkipFiller => 0_u8,
@@ -285,7 +351,9 @@ pub fn decode_init_plan(bytes: &[u8]) -> Result<DecodedInitPlan> {
     } else {
         FillerPolicy::SkipFiller
     };
-    let default_mode = if (flags & 8) != 0 {
+    let default_mode = if (flags & 16) != 0 {
+        DefaultInitMode::ValueOnlySkipUnvalued
+    } else if (flags & 8) != 0 {
         DefaultInitMode::DefaultByteUnvalued(rdr.read_u8()?)
     } else if (flags & 4) != 0 {
         DefaultInitMode::DefaultByteForNonData(rdr.read_u8()?)
@@ -919,6 +987,10 @@ fn write_edit_ops(out: &mut Vec<u8>, ops: &[PicEditOp]) {
             PicEditOp::BitSlot => out.push(20),
             PicEditOp::NationalSlot => out.push(21),
             PicEditOp::Utf8Slot => out.push(22),
+            PicEditOp::FloatingCurrencyPrefixByte(b) => {
+                out.push(23);
+                out.push(*b);
+            }
         }
     }
 }
@@ -956,6 +1028,7 @@ fn read_edit_ops(rdr: &mut ByteReader<'_>) -> Result<Vec<PicEditOp>> {
             20 => PicEditOp::BitSlot,
             21 => PicEditOp::NationalSlot,
             22 => PicEditOp::Utf8Slot,
+            23 => PicEditOp::FloatingCurrencyPrefixByte(rdr.read_u8()?),
             other => {
                 return Err(CoblangError::PictureCodec {
                     picture: String::from("<runtime-desc>"),
@@ -1164,6 +1237,7 @@ mod tests {
         for mode in [
             DefaultInitMode::DefaultByteUnvalued(b'@'),
             DefaultInitMode::DefaultByteForNonData(0x33),
+            DefaultInitMode::ValueOnlySkipUnvalued,
         ] {
             let plan = DecodedInitPlan {
                 filler_policy: FillerPolicy::IncludeFiller,
@@ -1191,12 +1265,91 @@ mod tests {
 
         let u8_edit_spec = RuntimeFieldSpec {
             desc: MoveFieldDesc::standard_gnu(HirType::AlphanumericEdited {
-                byte_len: 1,
-                edit_ops: vec![PicEditOp::Utf8Slot],
+                byte_len: 2,
+                edit_ops: vec![
+                    PicEditOp::Utf8Slot,
+                    PicEditOp::FloatingCurrencyPrefixByte(b'$'),
+                ],
             }),
             packed_sign_rule: PackedSignPolicy::Gnu,
         };
         let u8_bytes = encode_field_spec(&u8_edit_spec);
         must(decode_field_spec(&u8_bytes).ok() == Some(u8_edit_spec));
+    }
+
+    /// Verifies all pattern and guard branches of fast-path field spec classifiers.
+    #[test]
+    fn fast_path_spec_classifiers_branch_coverage() {
+        must(!super::is_ascii_left_alphanumeric_spec(&[0; 5]));
+        must(super::is_ascii_left_alphanumeric_spec(&[
+            0, b'.', b'$', 0, 0, 0, 1, 4, 0, 0, 0, 0,
+        ]));
+        must(!super::is_ascii_left_alphanumeric_spec(&[
+            32, b'.', b'$', 0, 0, 0, 1, 4, 0, 0, 0, 0,
+        ]));
+        must(!super::is_ascii_left_alphanumeric_spec(&[
+            2, b'.', b'$', 0, 0, 0, 1, 4, 0, 0, 0, 0,
+        ]));
+        must(!super::is_ascii_left_alphanumeric_spec(&[
+            0, b'.', b'$', 0, 0, 0, 1, 4, 0, 0, 0, 1,
+        ]));
+        must(!super::is_ascii_left_alphanumeric_spec(&[
+            0, b'.', b'$', 0, 0, 0, 9, 4, 0, 0, 0, 0,
+        ]));
+
+        must(!super::is_ascii_alpha_or_group_spec(&[0; 5]));
+        must(super::is_ascii_alpha_or_group_spec(&[
+            0, b'.', b'$', 0, 0, 0, 1, 4, 0, 0, 0, 1,
+        ]));
+        must(super::is_ascii_alpha_or_group_spec(&[
+            0, b'.', b'$', 0, 0, 0, 12, 4, 0, 0, 0, 0,
+        ]));
+        must(!super::is_ascii_alpha_or_group_spec(&[
+            32, b'.', b'$', 0, 0, 0, 1, 4, 0, 0, 0, 0,
+        ]));
+        must(!super::is_ascii_alpha_or_group_spec(&[
+            2, b'.', b'$', 0, 0, 0, 1, 4, 0, 0, 0, 0,
+        ]));
+        must(!super::is_ascii_alpha_or_group_spec(&[
+            0, b'.', b'$', 0, 0, 0, 9, 4, 0, 0, 0, 0,
+        ]));
+
+        must(super::is_ascii_unsigned_int_zoned_spec(&[0; 5]).is_none());
+        must(
+            super::is_ascii_unsigned_int_zoned_spec(&[0, b'.', b'$', 0, 0, 0, 3, 5, 0, 0, 0, 0])
+                == Some(5),
+        );
+        must(
+            super::is_ascii_unsigned_int_zoned_spec(&[32, b'.', b'$', 0, 0, 0, 3, 5, 0, 0, 0, 0])
+                .is_none(),
+        );
+        must(
+            super::is_ascii_unsigned_int_zoned_spec(&[2, b'.', b'$', 0, 0, 0, 3, 5, 0, 0, 0, 0])
+                .is_none(),
+        );
+        must(
+            super::is_ascii_unsigned_int_zoned_spec(&[0, b'.', b'$', 0, 0, 0, 3, 0, 0, 0, 0, 0])
+                .is_none(),
+        );
+        must(
+            super::is_ascii_unsigned_int_zoned_spec(&[0, b'.', b'$', 0, 0, 0, 3, 19, 0, 0, 0, 0])
+                .is_none(),
+        );
+        must(
+            super::is_ascii_unsigned_int_zoned_spec(&[0, b'.', b'$', 0, 0, 0, 3, 5, 1, 0, 0, 0])
+                .is_none(),
+        );
+        must(
+            super::is_ascii_unsigned_int_zoned_spec(&[0, b'.', b'$', 0, 0, 0, 3, 5, 0, 1, 0, 0])
+                .is_none(),
+        );
+        must(
+            super::is_ascii_unsigned_int_zoned_spec(&[0, b'.', b'$', 0, 0, 0, 3, 5, 0, 0, 1, 0])
+                .is_none(),
+        );
+        must(
+            super::is_ascii_unsigned_int_zoned_spec(&[0, b'.', b'$', 0, 0, 0, 3, 5, 0, 0, 0, 1])
+                .is_none(),
+        );
     }
 }

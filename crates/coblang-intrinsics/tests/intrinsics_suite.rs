@@ -1915,6 +1915,8 @@ fn iso2023_gcobol_f128_formatting_coverage() -> Result<()> {
             .cmp_numeric(&FixedDecimal::parse_str("12345.6")?)
             .is_eq()
     );
+    assert!(str_numval_f(b"0.0E+2", DecimalPointKind::Period)?.is_zero());
+    assert!(str_numval_f(b"   .   ", DecimalPointKind::Period).is_err());
     assert!(str_numval_f(b"1.0EX", DecimalPointKind::Period).is_err());
 
     assert_eq!(math_format_decimal_f128(&FixedDecimal::ZERO), "0");

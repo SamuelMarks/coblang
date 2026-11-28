@@ -281,3 +281,179 @@ fn runtime_context_lookup_env_overlay() {
         Some("overridden_path.dat")
     );
 }
+
+/// Verifies baseline `encode_file_connector_spec` fallback decoding under `with_ext` and `with_key_col`.
+#[test]
+fn wire_base_fallback_decode() -> Result<()> {
+    use coblang_rt_core::fileio_wire::{
+        FileDialectProfile, WireKeyCollationOverride, decode_file_connector_spec_with_ext,
+        decode_file_connector_spec_with_key_col,
+    };
+
+    let spec = sample_wire_spec();
+    let base_only = encode_file_connector_spec(&spec);
+    let (bs1, be1) = decode_file_connector_spec_with_ext(&base_only)?;
+    assert_eq!(bs1, spec);
+    assert_eq!(be1.dialect, FileDialectProfile::IsoStandard);
+    let (bs2, be2, bpk, balt) = decode_file_connector_spec_with_key_col(&base_only)?;
+    assert_eq!(bs2, spec);
+    assert_eq!(be2, be1);
+    assert_eq!(bpk, WireKeyCollationOverride::InheritFile);
+    assert_eq!(balt, []);
+    Ok(())
+}
+
+/// Verifies `encode_file_connector_spec_with_key_col` and `encode_file_connector_spec_with_ext`
+/// across all dialect, assign-storage, and key-collation variants.
+#[test]
+fn wire_ext_and_key_col_roundtrip() -> Result<()> {
+    use coblang_rt_core::fileio_wire::{
+        DynamicAssignStorageKind, FileConnectorWireExt, FileDialectProfile,
+        WireKeyCollationOverride, decode_file_connector_spec_with_ext,
+        decode_file_connector_spec_with_key_col, encode_file_connector_spec_with_ext,
+        encode_file_connector_spec_with_key_col,
+    };
+
+    let spec = sample_wire_spec();
+    let mut ranks = [0_u8; 256];
+    for (idx, r) in ranks.iter_mut().enumerate() {
+        *r = u8::try_from(255 - idx).unwrap_or(0);
+    }
+    let all_ovrs = [
+        WireKeyCollationOverride::InheritFile,
+        WireKeyCollationOverride::NativeAscii,
+        WireKeyCollationOverride::CustomRanks(ranks),
+        WireKeyCollationOverride::BinaryUnsignedLe,
+        WireKeyCollationOverride::BinarySignedLe,
+        WireKeyCollationOverride::BinarySignedBe,
+    ];
+    for (dialect, dyn_storage, var_opt, loc_flag) in [
+        (
+            FileDialectProfile::GnuStandard,
+            DynamicAssignStorageKind::None,
+            None,
+            false,
+        ),
+        (
+            FileDialectProfile::MicroFocus,
+            DynamicAssignStorageKind::WorkingOrLocal,
+            Some(String::from("WS-P")),
+            true,
+        ),
+        (
+            FileDialectProfile::IsoStandard,
+            DynamicAssignStorageKind::Based,
+            None,
+            true,
+        ),
+        (
+            FileDialectProfile::GcIsam,
+            DynamicAssignStorageKind::Linkage,
+            None,
+            false,
+        ),
+        (
+            FileDialectProfile::GnuStandard,
+            DynamicAssignStorageKind::UnsetImplicit,
+            Some(String::from("IMP-P")),
+            true,
+        ),
+    ] {
+        let ext = FileConnectorWireExt {
+            dialect,
+            dyn_storage,
+            dyn_var_name: var_opt,
+            primary_apply_collation: loc_flag,
+            alt_apply_collation: vec![true, false],
+            has_source_location: loc_flag,
+        };
+        let ext_bytes = encode_file_connector_spec_with_ext(&spec, &ext);
+        assert_eq!(
+            decode_file_connector_spec_with_ext(&ext_bytes)?,
+            (spec.clone(), ext.clone())
+        );
+
+        let no_ovr = encode_file_connector_spec_with_key_col(
+            &spec,
+            &ext,
+            &WireKeyCollationOverride::InheritFile,
+            &[WireKeyCollationOverride::InheritFile],
+        );
+        let (_, dec_e0, pk0, alt0) = decode_file_connector_spec_with_key_col(&no_ovr)?;
+        assert_eq!(dec_e0, ext);
+        assert_eq!(pk0, WireKeyCollationOverride::InheritFile);
+        assert_eq!(alt0, []);
+
+        let alt_only = encode_file_connector_spec_with_key_col(
+            &spec,
+            &ext,
+            &WireKeyCollationOverride::InheritFile,
+            &all_ovrs,
+        );
+        let (_, _, pk1, alt1) = decode_file_connector_spec_with_key_col(&alt_only)?;
+        assert_eq!(pk1, WireKeyCollationOverride::InheritFile);
+        assert_eq!(alt1, all_ovrs);
+
+        let pk_active = encode_file_connector_spec_with_key_col(
+            &spec,
+            &ext,
+            &WireKeyCollationOverride::NativeAscii,
+            &[],
+        );
+        let (_, _, pk2, alt2) = decode_file_connector_spec_with_key_col(&pk_active)?;
+        assert_eq!(pk2, WireKeyCollationOverride::NativeAscii);
+        assert_eq!(alt2, []);
+    }
+    Ok(())
+}
+
+/// Verifies legacy wire truncation and corrupted-tag error paths for `fileio_wire` extension trailers.
+#[test]
+fn wire_ext_and_key_col_error_branches() -> Result<()> {
+    use coblang_rt_core::fileio_wire::{
+        FileConnectorWireExt, WireKeyCollationOverride, decode_file_connector_spec_with_ext,
+        decode_file_connector_spec_with_key_col, encode_file_connector_spec_with_ext,
+        encode_file_connector_spec_with_key_col,
+    };
+
+    let spec = sample_wire_spec();
+    let base_only = encode_file_connector_spec(&spec);
+    let sample_ext = FileConnectorWireExt::default();
+    let mut legacy_no_loc = encode_file_connector_spec_with_ext(&spec, &sample_ext);
+    let _ = legacy_no_loc.pop();
+    assert!(
+        decode_file_connector_spec_with_ext(&legacy_no_loc)?
+            .1
+            .has_source_location
+    );
+    assert!(
+        decode_file_connector_spec_with_key_col(&legacy_no_loc)?
+            .1
+            .has_source_location
+    );
+
+    assert!(decode_file_connector_spec_with_ext(b"BAD").is_err());
+    assert!(decode_file_connector_spec_with_key_col(b"BAD").is_err());
+    let ranks = [0_u8; 256];
+    let full_kcol = encode_file_connector_spec_with_key_col(
+        &spec,
+        &sample_ext,
+        &WireKeyCollationOverride::CustomRanks(ranks),
+        &[WireKeyCollationOverride::BinarySignedBe],
+    );
+    for cut in base_only.len()..full_kcol.len() {
+        let prefix = full_kcol.get(..cut).unwrap_or(&[]);
+        let _ = decode_file_connector_spec_with_ext(prefix);
+        let _ = decode_file_connector_spec_with_key_col(prefix);
+    }
+    let ext_pos = base_only.len() + 4;
+    for off in [ext_pos, ext_pos + 1, ext_pos + 2, full_kcol.len() - 1] {
+        let mut bad = full_kcol.clone();
+        if let Some(b) = bad.get_mut(off) {
+            *b = 99;
+        }
+        assert!(decode_file_connector_spec_with_key_col(&bad).is_err());
+        let _ = decode_file_connector_spec_with_ext(&bad);
+    }
+    Ok(())
+}

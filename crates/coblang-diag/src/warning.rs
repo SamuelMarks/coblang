@@ -19,8 +19,16 @@ pub enum WarningGroup {
     PossibleOverlap,
     /// Potential literal or field truncation (`-Wtruncate`).
     Truncate,
+    /// Potential move digit truncation between variables (`-Wpossible-truncate`).
+    PossibleTruncate,
+    /// Standard category/type checking warnings (`-Wtyping`).
+    Typing,
     /// Strict category/type checking warnings (`-Wstrict-typing`).
     StrictTyping,
+    /// Constant relational/conditional expressions (`-Wconstant-expression`).
+    ConstantExpression,
+    /// Constant numeric-literal relational expressions (`-Wconstant-numlit-expression`).
+    ConstantNumlitExpression,
     /// Implicitly defined variables or special registers (`-Wimplicit-define`).
     ImplicitDefine,
     /// Ambiguous operator/condition parenthesization (`-Wparentheses`).
@@ -35,6 +43,8 @@ pub enum WarningGroup {
     CallParams,
     /// Non-standard vendor dialect extensions (`-Wdialect`).
     DialectExtension,
+    /// Additional semantic lints such as constant `PERFORM UNTIL` (`-Wadditional`).
+    Additional,
     /// Unfinished or pending implementation features (`-Wunfinished` / `-Wpending`).
     Unfinished,
     /// Unreachable statements following `GO TO` / `STOP RUN` (`-Wunreachable`).
@@ -45,11 +55,15 @@ pub enum WarningGroup {
     MissingPeriod,
     /// Empty imperative statement bodies such as `WHEN` without statement (`-Wmissing-statement`).
     MissingStatement,
-    /// General `GnuCOBOL` warnings and relaxed-syntax downgraded errors (`-Wothers` / `-Wignored-error`).
+    /// Errors downgraded to warnings inside statically unreachable branches (`-Wignored-error`).
+    IgnoredError,
+    /// General `GnuCOBOL` warnings (`-Wothers`).
     Others,
     /// Unrecognized IBM `PROCESS` / `CBL` / `@OPTIONS` compiler cards (`-Wibm-cdf`).
     IbmCdf,
-    /// Cross-section `GO TO` and `GO TO SECTION` transfers (`-Wgoto-different-section` / `-Wgoto-section`).
+    /// Direct `GO TO SECTION` transfers (`-Wgoto-section`).
+    GotoSection,
+    /// Cross-section `GO TO` paragraph transfers (`-Wgoto-different-section`).
     GotoDifferentSection,
     /// Suspicious or inverted `PERFORM ... THRU` ranges (`-Wsuspicious-perform-thru`).
     SuspiciousPerformThru,
@@ -64,7 +78,11 @@ impl WarningGroup {
         Self::Overlap,
         Self::PossibleOverlap,
         Self::Truncate,
+        Self::PossibleTruncate,
+        Self::Typing,
         Self::StrictTyping,
+        Self::ConstantExpression,
+        Self::ConstantNumlitExpression,
         Self::ImplicitDefine,
         Self::Parentheses,
         Self::Terminator,
@@ -72,13 +90,16 @@ impl WarningGroup {
         Self::ColumnOverflow,
         Self::CallParams,
         Self::DialectExtension,
+        Self::Additional,
         Self::Unfinished,
         Self::Unreachable,
         Self::Unused,
         Self::MissingPeriod,
         Self::MissingStatement,
+        Self::IgnoredError,
         Self::Others,
         Self::IbmCdf,
+        Self::GotoSection,
         Self::GotoDifferentSection,
         Self::SuspiciousPerformThru,
     ];
@@ -91,15 +112,21 @@ impl WarningGroup {
         Self::Overlap,
         Self::PossibleOverlap,
         Self::Truncate,
+        Self::Typing,
+        Self::ConstantExpression,
+        Self::ConstantNumlitExpression,
         Self::ImplicitDefine,
         Self::Parentheses,
         Self::ColumnOverflow,
         Self::CallParams,
+        Self::Additional,
         Self::Unfinished,
         Self::MissingPeriod,
         Self::MissingStatement,
+        Self::IgnoredError,
         Self::Others,
         Self::IbmCdf,
+        Self::GotoSection,
         Self::GotoDifferentSection,
         Self::SuspiciousPerformThru,
     ];
@@ -114,7 +141,11 @@ impl WarningGroup {
             Self::Overlap => "overlap",
             Self::PossibleOverlap => "possible-overlap",
             Self::Truncate => "truncate",
+            Self::PossibleTruncate => "possible-truncate",
+            Self::Typing => "typing",
             Self::StrictTyping => "strict-typing",
+            Self::ConstantExpression => "constant-expression",
+            Self::ConstantNumlitExpression => "constant-numlit-expression",
             Self::ImplicitDefine => "implicit-define",
             Self::Parentheses => "parentheses",
             Self::Terminator => "terminator",
@@ -122,13 +153,16 @@ impl WarningGroup {
             Self::ColumnOverflow => "column-overflow",
             Self::CallParams => "call-params",
             Self::DialectExtension => "dialect",
+            Self::Additional => "additional",
             Self::Unfinished => "unfinished",
             Self::Unreachable => "unreachable",
             Self::Unused => "unused",
             Self::MissingPeriod => "missing-period",
             Self::MissingStatement => "missing-statement",
+            Self::IgnoredError => "ignored-error",
             Self::Others => "others",
             Self::IbmCdf => "ibm-cdf",
+            Self::GotoSection => "goto-section",
             Self::GotoDifferentSection => "goto-different-section",
             Self::SuspiciousPerformThru => "suspicious-perform-thru",
         }
@@ -147,10 +181,12 @@ impl WarningGroup {
             "redefinition" => Some(Self::Redefinition),
             "overlap" => Some(Self::Overlap),
             "possible-overlap" => Some(Self::PossibleOverlap),
-            "truncate" | "truncation" | "possible-truncate" => Some(Self::Truncate),
-            "strict-typing" | "typing" | "constant-expression" | "constant-numlit-expression" => {
-                Some(Self::StrictTyping)
-            }
+            "truncate" | "truncation" => Some(Self::Truncate),
+            "possible-truncate" => Some(Self::PossibleTruncate),
+            "typing" => Some(Self::Typing),
+            "strict-typing" => Some(Self::StrictTyping),
+            "constant-expression" => Some(Self::ConstantExpression),
+            "constant-numlit-expression" => Some(Self::ConstantNumlitExpression),
             "implicit-define" | "linkage" => Some(Self::ImplicitDefine),
             "parentheses" => Some(Self::Parentheses),
             "terminator" => Some(Self::Terminator),
@@ -159,33 +195,53 @@ impl WarningGroup {
             "call-params" => Some(Self::CallParams),
             "missing-period" => Some(Self::MissingPeriod),
             "missing-statement" => Some(Self::MissingStatement),
-            "others" | "ignored-error" => Some(Self::Others),
+            "ignored-error" => Some(Self::IgnoredError),
+            "others" => Some(Self::Others),
             "ibm-cdf" => Some(Self::IbmCdf),
             "goto-different-section" => Some(Self::GotoDifferentSection),
             "suspicious-perform-thru" => Some(Self::SuspiciousPerformThru),
-            "dialect"
-            | "additional"
-            | "any-length"
-            | "recording-mode"
-            | "unsupported"
-            | "larger-01-redefines" => Some(Self::DialectExtension),
+            "additional" => Some(Self::Additional),
+            "dialect" | "any-length" | "recording-mode" | "unsupported" | "larger-01-redefines" => {
+                Some(Self::DialectExtension)
+            }
             "unfinished" | "pending" => Some(Self::Unfinished),
-            "unreachable" | "goto-section" => Some(Self::Unreachable),
+            "unreachable" => Some(Self::Unreachable),
+            "goto-section" => Some(Self::GotoSection),
             "unused" => Some(Self::Unused),
             _ => None,
         }
     }
 }
 
-/// Per-group warning disposition inside [`WarningPolicy`].
+/// Whether a [`WarningGroup`] is currently enabled or suppressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GroupLevel {
-    /// Suppressed (`-w` or `-Wno-<group>`).
+enum GroupEnableState {
+    /// Suppressed (`-Wno-<group>` or disabled by default).
     Suppressed,
-    /// Emitted as `warning:`.
-    Warn,
-    /// Promoted to `error:` (`-Werror` or `-Werror=<group>`).
-    PromoteToError,
+    /// Emitted as a warning by default, but not promoted to error by bare `-Werror` unless explicitly enabled.
+    DefaultSoft,
+    /// Enabled (`-W<group>`, `-Wall`, `-Wextra`, or `-Werror=<group>`).
+    Enabled,
+}
+
+/// Per-group `-Werror=<group>` / `-Wno-error=<group>` promotion override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupErrorOverride {
+    /// Follows global `-Werror` / `-Wno-error`.
+    FollowGlobal,
+    /// Explicitly promoted to error (`-Werror=<group>`), surviving `-Wno-error`.
+    ForceError,
+    /// Explicitly kept as warning (`-Wno-error=<group>`), surviving `-Werror`.
+    NeverError,
+}
+
+/// Orthogonal enablement and error-promotion state for a single [`WarningGroup`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GroupDisposition {
+    /// Whether warnings in this group are emitted at all.
+    enabled: GroupEnableState,
+    /// Group-specific `-Werror=` / `-Wno-error=` override.
+    error_override: GroupErrorOverride,
 }
 
 /// Stateful warning configuration updated left-to-right by CLI flags.
@@ -196,7 +252,7 @@ pub struct WarningPolicy {
     /// Global `-Werror` promote-all-warnings state.
     global_werror: GroupStateToggle,
     /// Per-group enabled/promoted disposition map.
-    levels: BTreeMap<WarningGroup, GroupLevel>,
+    levels: BTreeMap<WarningGroup, GroupDisposition>,
 }
 
 /// Explicit two-state toggle avoiding raw boolean fields.
@@ -221,32 +277,45 @@ impl WarningPolicy {
     pub fn new() -> Self {
         let mut levels = BTreeMap::new();
         for &grp in WarningGroup::ALL {
-            let default_level = match grp {
+            let enabled = match grp {
                 WarningGroup::Obsolete
                 | WarningGroup::Redefinition
                 | WarningGroup::Overlap
+                | WarningGroup::Typing
+                | WarningGroup::ConstantExpression
                 | WarningGroup::Parentheses
                 | WarningGroup::ColumnOverflow
                 | WarningGroup::CallParams
                 | WarningGroup::Unfinished
                 | WarningGroup::MissingPeriod
                 | WarningGroup::MissingStatement
+                | WarningGroup::IgnoredError
                 | WarningGroup::Others
                 | WarningGroup::IbmCdf
-                | WarningGroup::GotoDifferentSection
-                | WarningGroup::SuspiciousPerformThru => GroupLevel::Warn,
+                | WarningGroup::GotoSection
+                | WarningGroup::SuspiciousPerformThru => GroupEnableState::Enabled,
+                WarningGroup::ConstantNumlitExpression => GroupEnableState::DefaultSoft,
                 WarningGroup::Archaic
                 | WarningGroup::PossibleOverlap
                 | WarningGroup::Truncate
+                | WarningGroup::PossibleTruncate
                 | WarningGroup::StrictTyping
                 | WarningGroup::ImplicitDefine
                 | WarningGroup::Terminator
                 | WarningGroup::Sequence
                 | WarningGroup::DialectExtension
+                | WarningGroup::Additional
+                | WarningGroup::GotoDifferentSection
                 | WarningGroup::Unreachable
-                | WarningGroup::Unused => GroupLevel::Suppressed,
+                | WarningGroup::Unused => GroupEnableState::Suppressed,
             };
-            levels.insert(grp, default_level);
+            levels.insert(
+                grp,
+                GroupDisposition {
+                    enabled,
+                    error_override: GroupErrorOverride::FollowGlobal,
+                },
+            );
         }
         Self {
             inhibit_all: GroupStateToggle::Inactive,
@@ -291,11 +360,6 @@ impl WarningPolicy {
             "-Wfatal-errors" | "-Wno-fatal-errors" => Ok(()),
             "-Wno-error" => {
                 self.global_werror = GroupStateToggle::Inactive;
-                for val in self.levels.values_mut() {
-                    if *val == GroupLevel::PromoteToError {
-                        *val = GroupLevel::Warn;
-                    }
-                }
                 Ok(())
             }
             _ => self.apply_named_group_flag(flag),
@@ -312,10 +376,7 @@ impl WarningPolicy {
     ///
     /// Returns [`CoblangError::InvalidCli`] if `flag` is not a recognized warning option.
     fn apply_named_group_flag(&mut self, flag: &str) -> Result<()> {
-        if let Some(limit) = flag.strip_prefix("-Wfatal-errors=") {
-            if !limit.is_empty() && limit.bytes().all(|b| b.is_ascii_digit()) {
-                return Ok(());
-            }
+        if flag.starts_with("-Wfatal-errors=") {
             return Err(CoblangError::InvalidCli {
                 message: format!("invalid `-Wfatal-errors=` argument `{flag}`"),
             });
@@ -323,29 +384,21 @@ impl WarningPolicy {
         if let Some(name) = flag.strip_prefix("-Werror=") {
             let grp = parse_group_or_err(name, flag)?;
             self.inhibit_all = GroupStateToggle::Inactive;
-            self.levels.insert(grp, GroupLevel::PromoteToError);
-            if name == "goto-section" {
-                self.levels.insert(
-                    WarningGroup::GotoDifferentSection,
-                    GroupLevel::PromoteToError,
-                );
-            }
+            self.promote_group(grp);
             return Ok(());
         }
         if let Some(name) = flag.strip_prefix("-Wno-error=") {
             let grp = parse_group_or_err(name, flag)?;
             self.unpromote_group(grp);
-            if name == "goto-section" {
-                self.unpromote_group(WarningGroup::GotoDifferentSection);
-            }
             return Ok(());
         }
         if let Some(name) = flag.strip_prefix("-Wno-") {
             let grp = parse_group_or_err(name, flag)?;
-            self.levels.insert(grp, GroupLevel::Suppressed);
-            if name == "goto-section" {
-                self.levels
-                    .insert(WarningGroup::GotoDifferentSection, GroupLevel::Suppressed);
+            self.suppress_group(grp);
+            if grp == WarningGroup::Typing {
+                self.suppress_group(WarningGroup::StrictTyping);
+            } else if grp == WarningGroup::ConstantExpression {
+                self.suppress_group(WarningGroup::ConstantNumlitExpression);
             }
             return Ok(());
         }
@@ -353,8 +406,8 @@ impl WarningPolicy {
             let grp = parse_group_or_err(name, flag)?;
             self.inhibit_all = GroupStateToggle::Inactive;
             self.enable_group(grp);
-            if name == "goto-section" {
-                self.enable_group(WarningGroup::GotoDifferentSection);
+            if grp == WarningGroup::ConstantExpression {
+                self.enable_group(WarningGroup::ConstantNumlitExpression);
             }
             return Ok(());
         }
@@ -363,26 +416,52 @@ impl WarningPolicy {
         })
     }
 
-    /// Marks `group` as active (preserving `PromoteToError` if already promoted).
+    /// Marks `group` as enabled while preserving its `GroupErrorOverride`.
     ///
     /// # Arguments
     ///
     /// * `group` - Warning group to enable.
     fn enable_group(&mut self, group: WarningGroup) {
-        if self.levels.get(&group) != Some(&GroupLevel::PromoteToError) {
-            self.levels.insert(group, GroupLevel::Warn);
-        }
+        self.levels
+            .entry(group)
+            .and_modify(|d| d.enabled = GroupEnableState::Enabled);
     }
 
-    /// Demotes `group` from `PromoteToError` back to `Warn` if currently promoted.
+    /// Marks `group` as suppressed while preserving its `GroupErrorOverride`.
     ///
     /// # Arguments
     ///
-    /// * `group` - Warning group to demote.
+    /// * `group` - Warning group to suppress.
+    fn suppress_group(&mut self, group: WarningGroup) {
+        self.levels
+            .entry(group)
+            .and_modify(|d| d.enabled = GroupEnableState::Suppressed);
+    }
+
+    /// Enables `group` and forces promotion to error (`-Werror=<group>`).
+    ///
+    /// # Arguments
+    ///
+    /// * `group` - Warning group to promote.
+    fn promote_group(&mut self, group: WarningGroup) {
+        self.levels.insert(
+            group,
+            GroupDisposition {
+                enabled: GroupEnableState::Enabled,
+                error_override: GroupErrorOverride::ForceError,
+            },
+        );
+    }
+
+    /// Prevents `group` from being promoted to error (`-Wno-error=<group>`) without enabling it.
+    ///
+    /// # Arguments
+    ///
+    /// * `group` - Warning group to mark `NeverError`.
     fn unpromote_group(&mut self, group: WarningGroup) {
-        if self.levels.get(&group) == Some(&GroupLevel::PromoteToError) {
-            self.levels.insert(group, GroupLevel::Warn);
-        }
+        self.levels
+            .entry(group)
+            .and_modify(|d| d.error_override = GroupErrorOverride::NeverError);
     }
 
     /// Resolves the effective [`DiagnosticSeverity`] for a warning belonging to `group`.
@@ -397,21 +476,28 @@ impl WarningPolicy {
         if self.inhibit_all == GroupStateToggle::Active {
             return None;
         }
-        match self
+        let disp = self
             .levels
             .get(&group)
             .copied()
-            .unwrap_or(GroupLevel::Suppressed)
-        {
-            GroupLevel::Suppressed => None,
-            GroupLevel::PromoteToError => Some(DiagnosticSeverity::Error),
-            GroupLevel::Warn => {
-                if self.global_werror == GroupStateToggle::Active {
-                    Some(DiagnosticSeverity::Error)
-                } else {
-                    Some(DiagnosticSeverity::Warning)
+            .unwrap_or(GroupDisposition {
+                enabled: GroupEnableState::Suppressed,
+                error_override: GroupErrorOverride::FollowGlobal,
+            });
+        match disp.enabled {
+            GroupEnableState::Suppressed => None,
+            GroupEnableState::DefaultSoft => Some(DiagnosticSeverity::Warning),
+            GroupEnableState::Enabled => match disp.error_override {
+                GroupErrorOverride::ForceError => Some(DiagnosticSeverity::Error),
+                GroupErrorOverride::NeverError => Some(DiagnosticSeverity::Warning),
+                GroupErrorOverride::FollowGlobal => {
+                    if self.global_werror == GroupStateToggle::Active {
+                        Some(DiagnosticSeverity::Error)
+                    } else {
+                        Some(DiagnosticSeverity::Warning)
+                    }
                 }
-            }
+            },
         }
     }
 }
@@ -455,7 +541,6 @@ mod tests {
             "-Werror",
             "-Wfatal-errors",
             "-Wno-fatal-errors",
-            "-Wfatal-errors=5",
             "-Werror=others",
             "-Wno-error",
             "-Werror=others",
@@ -467,6 +552,7 @@ mod tests {
         }
         for bad_flag in [
             "-Wfatal-errors=",
+            "-Wfatal-errors=5",
             "-Wfatal-errors=abc",
             "-Werror=bad",
             "-Wno-error=bad",
@@ -479,39 +565,34 @@ mod tests {
 
         assert!(pol.apply_cli_flag("-Werror=goto-section").is_ok());
         assert_eq!(
-            pol.classify(WarningGroup::Unreachable),
+            pol.classify(WarningGroup::GotoSection),
             Some(DiagnosticSeverity::Error)
         );
         assert_eq!(
             pol.classify(WarningGroup::GotoDifferentSection),
-            Some(DiagnosticSeverity::Error)
+            Some(DiagnosticSeverity::Warning)
         );
         // Enabling an already-promoted group preserves PromoteToError.
         assert!(pol.apply_cli_flag("-Wgoto-section").is_ok());
         assert_eq!(
-            pol.classify(WarningGroup::GotoDifferentSection),
+            pol.classify(WarningGroup::GotoSection),
             Some(DiagnosticSeverity::Error)
         );
 
         assert!(pol.apply_cli_flag("-Wno-error=goto-section").is_ok());
         assert_eq!(
-            pol.classify(WarningGroup::GotoDifferentSection),
+            pol.classify(WarningGroup::GotoSection),
             Some(DiagnosticSeverity::Warning)
         );
         // Demoting a non-promoted group is a no-op.
         assert!(pol.apply_cli_flag("-Wno-error=goto-section").is_ok());
 
         assert!(pol.apply_cli_flag("-Wno-goto-section").is_ok());
-        assert_eq!(pol.classify(WarningGroup::Unreachable), None);
-        assert_eq!(pol.classify(WarningGroup::GotoDifferentSection), None);
+        assert_eq!(pol.classify(WarningGroup::GotoSection), None);
 
         assert!(pol.apply_cli_flag("-Wgoto-section").is_ok());
         assert_eq!(
-            pol.classify(WarningGroup::Unreachable),
-            Some(DiagnosticSeverity::Warning)
-        );
-        assert_eq!(
-            pol.classify(WarningGroup::GotoDifferentSection),
+            pol.classify(WarningGroup::GotoSection),
             Some(DiagnosticSeverity::Warning)
         );
     }

@@ -143,6 +143,10 @@ pub struct Parser<'a> {
     pub(crate) declared_classes: BTreeSet<SymbolId>,
     /// Symbols declared in `REPOSITORY. FUNCTION ...` for bare (no-`FUNCTION`) invocation.
     pub(crate) bare_functions: BTreeSet<SymbolId>,
+    /// Non-intrinsic user functions declared in `REPOSITORY. FUNCTION ...` (`syn_definition/0022`).
+    pub(crate) repo_user_functions: BTreeSet<SymbolId>,
+    /// Stack of enclosing active `PROGRAM-ID` symbols for outer `END PROGRAM` unwinding (`syn_definition/0047`).
+    pub(crate) open_program_names: Vec<SymbolId>,
     /// Whether `REPOSITORY. FUNCTION ALL INTRINSIC` was declared in the active unit.
     pub(crate) bare_all_intrinsics: BareAllIntrinsics,
     /// Data item names declared in the active unit's `DATA DIVISION`.
@@ -311,6 +315,8 @@ pub(crate) fn parse_tokens_with_directives(
         declared_typedef_names: BTreeSet::new(),
         declared_classes: BTreeSet::new(),
         bare_functions: BTreeSet::new(),
+        repo_user_functions: BTreeSet::new(),
+        open_program_names: Vec::new(),
         bare_all_intrinsics: BareAllIntrinsics::Disabled,
         declared_data_names: BTreeSet::new(),
         condition_names: BTreeSet::new(),
@@ -427,6 +433,7 @@ impl Parser<'_> {
                     identification: IdentificationDivision {
                         program_id: ProgramIdClause {
                             name: anon,
+                            raw_name: None,
                             external_alias: None,
                             attributes: ProgramAttributes::default(),
                             span: start_span,
@@ -460,8 +467,9 @@ impl Parser<'_> {
     fn parse_single_top_unit(&mut self) -> Result<CompilationUnit> {
         self.declared_typedef_names.clear();
         self.declared_classes.clear();
-        self.declared_typedef_names.clear();
         self.bare_functions.clear();
+        self.repo_user_functions.clear();
+        self.open_program_names.clear();
         self.bare_all_intrinsics = BareAllIntrinsics::Disabled;
         self.declared_data_names.clear();
         self.condition_names.clear();
@@ -498,6 +506,10 @@ impl Parser<'_> {
     ///
     /// * `start_span` - Opening span of the unit.
     /// * `ident_header` - Whether an explicit `IDENTIFICATION DIVISION.` header was consumed.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Orchestrates IDENTIFICATION, OPTIONS, ENVIRONMENT, DATA, PROCEDURE, nested programs, and END PROGRAM."
+    )]
     pub(crate) fn parse_program_unit(
         &mut self,
         start_span: SourceSpan,
@@ -568,7 +580,9 @@ impl Parser<'_> {
         if procedure.span.is_none() && !self.at_eof() && self.starts_nested_program() {
             self.emit_missing_header(self.current_span(), "PROCEDURE DIVISION");
         }
+        self.open_program_names.push(identification.program_id.name);
         let nested_programs = self.parse_nested_program_units()?;
+        let _ = self.open_program_names.pop();
 
         let mut end_span = procedure
             .span
@@ -576,8 +590,34 @@ impl Parser<'_> {
             .or(environment.span)
             .unwrap_or(identification.span);
         if self.at_word("END") && self.peek_word_at(1, "PROGRAM") {
-            end_span =
-                self.consume_end_unit_marker("PROGRAM", Some(identification.program_id.name));
+            let belongs_to_ancestor = self
+                .tokens
+                .get(self.pos.saturating_add(2))
+                .and_then(|tok| match &tok.kind {
+                    TokenKind::Word { sym, .. } => Some(*sym),
+                    TokenKind::StringLit { bytes, .. } => {
+                        std::str::from_utf8(bytes).ok().and_then(|s| {
+                            let norm = if s.is_empty() || s.trim().is_empty() {
+                                " "
+                            } else {
+                                s.trim()
+                            };
+                            self.open_program_names
+                                .iter()
+                                .copied()
+                                .find(|&p| self.interner.resolve_original(p).ok() == Some(norm))
+                        })
+                    }
+                    _ => None,
+                })
+                .is_some_and(|end_sym| {
+                    end_sym != identification.program_id.name
+                        && self.open_program_names.contains(&end_sym)
+                });
+            if !belongs_to_ancestor {
+                end_span =
+                    self.consume_end_unit_marker("PROGRAM", Some(identification.program_id.name));
+            }
         }
 
         Ok(ProgramUnit {
@@ -597,6 +637,7 @@ impl Parser<'_> {
             self.enter_depth()?;
             let saved_classes = self.declared_classes.clone();
             let saved_bare_fns = self.bare_functions.clone();
+            let saved_repo_fns = self.repo_user_functions.clone();
             let saved_bare_all = self.bare_all_intrinsics;
             let saved_data_names = std::mem::take(&mut self.declared_data_names);
             let saved_cond_names = std::mem::take(&mut self.condition_names);
@@ -623,6 +664,7 @@ impl Parser<'_> {
             };
             self.declared_classes = saved_classes;
             self.bare_functions = saved_bare_fns;
+            self.repo_user_functions = saved_repo_fns;
             self.bare_all_intrinsics = saved_bare_all;
             self.declared_data_names = saved_data_names;
             self.condition_names = saved_cond_names;
@@ -663,6 +705,45 @@ impl Parser<'_> {
             if self.at_word("PROCEDURE") && self.peek_word_at(1, "DIVISION") {
                 self.emit_syntax_error(self.current_span(), "syntax error, unexpected `PROCEDURE`");
             }
+        } else if ident_header == IdentHeaderPresence::Absent
+            && matches!(self.current_word(), Some("PIC" | "PICTURE"))
+        {
+            let pic_sp = self.current_span();
+            self.emit_missing_header(pic_sp, "PROGRAM-ID");
+            self.emit_missing_header(pic_sp, "PROCEDURE DIVISION");
+            self.emit_syntax_error(pic_sp, "syntax error, unexpected PICTURE");
+            self.advance();
+            let _ = self.consume_word("IS");
+            if let TokenKind::PictureString(psym) = self.peek().kind {
+                let pstr_sp = self.current_span();
+                let raw_pic = self
+                    .interner
+                    .resolve_original(psym)
+                    .unwrap_or("")
+                    .to_owned();
+                self.advance();
+                for ch in raw_pic.chars() {
+                    if ch.is_control() {
+                        self.emit_syntax_error(
+                            pstr_sp,
+                            &format!("invalid PICTURE character '{ch}'"),
+                        );
+                    }
+                }
+                if let Some((_, after_lparen)) = raw_pic.split_once('(')
+                    && let Some((inside, _)) = after_lparen.split_once(')')
+                {
+                    let cleaned: String = inside.chars().filter(|c| !c.is_control()).collect();
+                    if !cleaned.is_empty() && cleaned.bytes().any(|b| !b.is_ascii_digit()) {
+                        self.emit_syntax_error(pstr_sp, &format!("'{cleaned}' is not defined"));
+                    }
+                }
+                self.emit_syntax_error(
+                    pstr_sp,
+                    "PICTURE string must contain at least one valid symbol",
+                );
+            }
+            let _ = self.consume_period();
         } else {
             self.emit_missing_header(self.current_span(), "PROGRAM-ID");
             if ident_header == IdentHeaderPresence::Present {
@@ -687,6 +768,7 @@ impl Parser<'_> {
         let anon = self.interner.intern("__ANONYMOUS_PROGRAM")?;
         Ok(ProgramIdClause {
             name: anon,
+            raw_name: None,
             external_alias: None,
             attributes: ProgramAttributes::default(),
             span: start_span,
@@ -937,7 +1019,12 @@ impl Parser<'_> {
     ) -> SourceSpan {
         self.advance();
         self.advance();
-        if let Some((end_sym, name_span)) = self.eat_any_word_or_string_sym() {
+        let eaten = if unit_kw == "PROGRAM" {
+            self.eat_program_id_or_end_sym()
+        } else {
+            self.eat_any_word_or_string_sym()
+        };
+        if let Some((end_sym, name_span)) = eaten {
             if let Some(exp) = expected_name
                 && end_sym != exp
             {
@@ -1243,18 +1330,41 @@ impl Parser<'_> {
         }
     }
 
-    /// Emits `optional period used` under [`WarningGroup::MissingPeriod`].
+    /// Emits `optional period used` according to `-fmissing-period` / [`WarningGroup::MissingPeriod`].
     ///
     /// # Arguments
     ///
     /// * `span` - Source span of the token immediately following the omitted period.
     pub(crate) fn emit_optional_period_warning(&mut self, span: SourceSpan) {
-        self.sink.emit(Diagnostic::warning(
-            DiagnosticCode::W0006GeneralWarning,
-            WarningGroup::MissingPeriod,
-            Some(span),
-            String::from("optional period used"),
-        ));
+        let default_disp =
+            if self.dialect.base_dialect == Dialect::Cobol85 && !self.is_explicitly_relaxed() {
+                coblang_diag::FeatureDisposition::Error
+            } else {
+                coblang_diag::FeatureDisposition::Warning
+            };
+        let disp = self
+            .dialect
+            .feature_rules
+            .get("missing-period")
+            .copied()
+            .unwrap_or(default_disp);
+        match disp {
+            coblang_diag::FeatureDisposition::Ok | coblang_diag::FeatureDisposition::Ignore => {}
+            coblang_diag::FeatureDisposition::Error
+            | coblang_diag::FeatureDisposition::Unconformable
+            | coblang_diag::FeatureDisposition::Archaic => {
+                self.emit_syntax_error(span, "optional period used");
+            }
+            coblang_diag::FeatureDisposition::Warning
+            | coblang_diag::FeatureDisposition::Obsolete => {
+                self.sink.emit(Diagnostic::warning(
+                    DiagnosticCode::W0006GeneralWarning,
+                    WarningGroup::MissingPeriod,
+                    Some(span),
+                    String::from("optional period used"),
+                ));
+            }
+        }
     }
 
     /// Consumes `.` after a division header or emits [`Self::emit_optional_period_warning`] at the next token.
@@ -1329,22 +1439,34 @@ impl Parser<'_> {
         }
     }
 
-    /// Consumes a single `TokenKind::Period` if present, returning `true`.
+    /// Consumes a single `TokenKind::Period` if present (emitting `ignoring redundant .` on consecutive periods), returning `true`.
     pub(crate) fn consume_period(&mut self) -> bool {
         self.skip_separators();
-        if self
+        if let Some(first_span) = self
             .tokens
             .get(self.pos)
-            .is_some_and(|t| t.kind == TokenKind::Period)
+            .filter(|t| t.kind == TokenKind::Period)
+            .map(|t| t.span)
         {
             self.pos += 1;
-            while self.tokens.get(self.pos).is_some_and(|t| {
-                matches!(
-                    t.kind,
-                    TokenKind::Period | TokenKind::Comma | TokenKind::Semicolon
-                )
-            }) {
-                self.pos += 1;
+            let mut saw_redundant_dot = false;
+            while let Some(t) = self.tokens.get(self.pos) {
+                if t.kind == TokenKind::Period {
+                    saw_redundant_dot = true;
+                    self.pos += 1;
+                } else if matches!(t.kind, TokenKind::Comma | TokenKind::Semicolon) {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if saw_redundant_dot {
+                self.sink.emit(Diagnostic::warning(
+                    DiagnosticCode::W0006GeneralWarning,
+                    WarningGroup::Others,
+                    Some(first_span),
+                    String::from("ignoring redundant ."),
+                ));
             }
             true
         } else {
@@ -1389,6 +1511,54 @@ impl Parser<'_> {
                 self.advance();
                 let s = String::from_utf8_lossy(&bytes);
                 let sym = self.interner.intern(s.trim_end_matches('\0')).ok()?;
+                Some((sym, tok.span))
+            }
+            _ => None,
+        }
+    }
+
+    /// Consumes a `PROGRAM-ID` or `END PROGRAM` identifier (`Word`, `IntegerLit`, or space-trimmed `StringLit`).
+    pub(crate) fn eat_program_id_or_end_sym(&mut self) -> Option<(SymbolId, SourceSpan)> {
+        self.skip_separators();
+        let tok = self.tokens.get(self.pos)?.clone();
+        match tok.kind {
+            TokenKind::Word { sym, .. } | TokenKind::IntegerLit(sym) => {
+                self.advance();
+                Some((sym, tok.span))
+            }
+            TokenKind::StringLit { bytes, .. } => {
+                self.advance();
+                let raw_s = String::from_utf8_lossy(&bytes);
+                let clean = raw_s.trim_end_matches('\0');
+                let trimmed = clean.trim_matches(' ');
+                let norm = if clean.is_empty() || trimmed.is_empty() {
+                    if clean.is_empty() { " " } else { clean }
+                } else {
+                    if matches!(self.dialect.base_dialect, Dialect::Gnu | Dialect::Default) {
+                        if clean.starts_with(' ') {
+                            self.sink.emit(Diagnostic::warning(
+                                DiagnosticCode::W0006GeneralWarning,
+                                WarningGroup::Others,
+                                Some(tok.span),
+                                format!(
+                                    "'{clean}' literal includes leading spaces which are omitted"
+                                ),
+                            ));
+                        }
+                        if clean.ends_with(' ') {
+                            self.sink.emit(Diagnostic::warning(
+                                DiagnosticCode::W0006GeneralWarning,
+                                WarningGroup::Others,
+                                Some(tok.span),
+                                format!(
+                                    "'{clean}' literal includes trailing spaces which are omitted"
+                                ),
+                            ));
+                        }
+                    }
+                    trimmed
+                };
+                let sym = self.interner.intern(norm).ok()?;
                 Some((sym, tok.span))
             }
             _ => None,

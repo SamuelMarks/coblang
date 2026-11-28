@@ -379,6 +379,154 @@ int CBL_GET_PROGRAM_INFO(uint32_t func, void *param_block, char *name_buf, uint3
 int C_GETPID(void);
 int C_PRINTABLE(uint8_t *buf, const uint8_t *repl_ptr);
 
+/* External File Handler (`EXTFH` / `-fcallfh`) 216-byte 64-bit `FCD3` control block & opcodes. */
+#define LDCOMPX2(a) \
+    ((unsigned int)((((unsigned int)((const unsigned char *)(a))[0]) << 8) \
+                  |  ((unsigned int)((const unsigned char *)(a))[1])))
+#define LDCOMPX4(a) \
+    ((unsigned int)((((unsigned int)((const unsigned char *)(a))[0]) << 24) \
+                  | (((unsigned int)((const unsigned char *)(a))[1]) << 16) \
+                  | (((unsigned int)((const unsigned char *)(a))[2]) << 8) \
+                  |  ((unsigned int)((const unsigned char *)(a))[3])))
+
+#define ORG_LINE_SEQ             0
+#define ORG_SEQ                  1
+#define ORG_INDEXED              2
+#define ORG_RELATIVE             3
+#define ORG_DETERMINE            255
+
+#define OPEN_INPUT               0x00
+#define OPEN_OUTPUT              0x01
+#define OPEN_IO                  0x02
+#define OPEN_EXTEND              0x03
+#define OPEN_NOT_OPEN            0x80
+
+#define OTH_LINE_ADVANCE         0x01
+#define OTH_MULTIPLE_REEL        0x02
+#define OTH_NODETECTLOCK         0x04
+#define OTH_DOLSREAD             0x08
+#define OTH_EXTERNAL_NAME        0x10
+#define OTH_NOT_OPTIONAL         0x20
+#define OTH_OPTIONAL             0x80
+
+#define OP_GETINFO               0x0006
+#define OP_FLUSH                 0x0007
+#define OP_OPEN_INPUT            0xFA00
+#define OP_OPEN_OUTPUT           0xFA01
+#define OP_OPEN_IO               0xFA02
+#define OP_OPEN_EXTEND           0xFA03
+#define OP_OPEN_INPUT_NOREWIND   0xFA04
+#define OP_OPEN_OUTPUT_NOREWIND  0xFA05
+#define OP_OPEN_INPUT_REVERSED   0xFA08
+#define OP_UNLOCK                0xFA0E
+#define OP_CLOSE                 0xFA80
+#define OP_CLOSE_LOCK            0xFA81
+#define OP_CLOSE_NO_REWIND       0xFA82
+#define OP_CLOSE_REEL            0xFA84
+#define OP_CLOSE_REMOVE          0xFA85
+#define OP_CLOSE_NOREWIND        0xFA86
+#define OP_READ_PREV_NO_LOCK     0xFA8C
+#define OP_READ_SEQ_NO_LOCK      0xFA8D
+#define OP_READ_RAN_NO_LOCK      0xFA8E
+#define OP_READ_DIR_NO_LOCK      0xFA8F
+#define OP_READ_POSITION         0xFA96
+#define OP_READ_DIR              0xFAC9
+#define OP_READ_DIR_KEPT_LOCK    0xFAD6
+#define OP_READ_RAN_KEPT_LOCK    0xFAD7
+#define OP_READ_SEQ_LOCK         0xFAD8
+#define OP_READ_SEQ_KEPT_LOCK    0xFAD9
+#define OP_READ_RAN_LOCK         0xFADA
+#define OP_READ_DIR_LOCK         0xFADB
+#define OP_COMMIT                0xFADC
+#define OP_ROLLBACK              0xFADD
+#define OP_READ_PREV_LOCK        0xFADE
+#define OP_READ_PREV_KEPT_LOCK   0xFADF
+#define OP_WRITE_BEFORE          0xFAE1
+#define OP_WRITE_AFTER           0xFAE2
+#define OP_WRITE_BEFORE_TAB      0xFAE3
+#define OP_WRITE_AFTER_TAB       0xFAE4
+#define OP_WRITE_BEFORE_PAGE     0xFAE5
+#define OP_WRITE_AFTER_PAGE      0xFAE6
+#define OP_START_EQ_ANY          0xFAE8
+#define OP_START_EQ              0xFAE9
+#define OP_START_GT              0xFAEA
+#define OP_START_GE              0xFAEB
+#define OP_WRITE                 0xFAF3
+#define OP_REWRITE               0xFAF4
+#define OP_READ_SEQ              0xFAF5
+#define OP_READ_RAN              0xFAF6
+#define OP_DELETE                0xFAF7
+#define OP_DELETE_FILE           0xFAF8
+#define OP_READ_PREV             0xFAF9
+#define OP_START_LT              0xFAFE
+#define OP_START_LE              0xFAFF
+
+typedef struct __cob_fcd3 {
+    unsigned char fileStatus[2];
+    unsigned char fcdLen[2];
+    unsigned char fcdVer;
+    unsigned char fileOrg;
+    unsigned char accessFlags;
+    unsigned char openMode;
+    unsigned char recordMode;
+    unsigned char fileFormat;
+    unsigned char deviceFlag;
+    unsigned char lockAction;
+    unsigned char compType;
+    unsigned char blocking;
+    unsigned char idxCacheSz;
+    unsigned char percent;
+    unsigned char blockSize[2];
+    unsigned char flags1;
+    unsigned char flags2;
+    unsigned char mvsFlags;
+    unsigned char fstatusType;
+    unsigned char otherFlags;
+    unsigned char transLog;
+    unsigned char lockTypes;
+    unsigned char fsFlags;
+    unsigned char confFlags;
+    unsigned char miscFlags;
+    unsigned char confFlags2;
+    unsigned char lockMode;
+    unsigned char fsv2Flags;
+    unsigned char idxCacheArea;
+    unsigned char intFlags1;
+    unsigned char intFlags2;
+    unsigned char res3[14];
+    unsigned char nlsId[2];
+    unsigned char fsv2FileId[2];
+    unsigned char retryOpenCount[2];
+    unsigned char fnameLen[2];
+    unsigned char idxNameLen[2];
+    unsigned char retryCount[2];
+    unsigned char refKey[2];
+    unsigned char lineCount[2];
+    unsigned char useFiles;
+    unsigned char giveFiles;
+    unsigned char effKeyLen[2];
+    unsigned char res4[20];
+    unsigned char curRecLen[4];
+    unsigned char minRecLen[4];
+    unsigned char maxRecLen[4];
+    unsigned char fsv2SessionId[4];
+    unsigned char res5[24];
+    unsigned char relByteAdrs[8];
+    unsigned char maxRelKey[8];
+    void *fileHandle;
+    char *recPtr;
+    char *fnamePtr;
+    char *idxNamePtr;
+    void *kdbPtr;
+    void *colPtr;
+    void *fileDef;
+    void *dfSortAddr;
+    void *reservedPtr;
+} FCD3;
+
+int EXTFH(unsigned char *opcode, FCD3 *fcd);
+void coblang_rt_register_callfh(int (*handler)(unsigned char *, FCD3 *));
+
 #ifdef __cplusplus
 }
 #endif

@@ -223,8 +223,9 @@ pub(crate) fn try_emit_m12_call_decimal<'ctx, 'b, 'e: 'b>(
     match id {
         IntrinsicId::Length | IntrinsicId::ByteLength => {
             let len_i64 = match first {
-                HirM12Arg::RawStoragePlace(pl) => {
-                    lower_place_view(pl, block, prog_ctx, state)?.len_i64
+                HirM12Arg::RawStoragePlace(pl) | HirM12Arg::Expr(HirExpr::LengthOf(pl)) => {
+                    crate::lower_from_hir::lower_place_view_allow_null(pl, block, prog_ctx, state)?
+                        .len_i64
                 }
                 HirM12Arg::Expr(e) => lower_move_source_args(e, block, prog_ctx, state, loc)?.2,
                 HirM12Arg::OdoLengthProbe {
@@ -2039,12 +2040,16 @@ fn compute_oo_template_bytes(
         span,
     };
     let plan = build_program_storage_plan(&dummy_prog, "__oo_tmpl", source_map, interner)?;
-    for root in plan.roots.into_iter().rev() {
-        let is_ws = dummy_prog
+    for root in plan.roots {
+        let is_tmpl = dummy_prog
             .data_items
             .get(root.root_id.as_u32() as usize)
-            .is_some_and(|it| it.section == HirStorageSection::WorkingStorage);
-        if is_ws && let RootInitStrategy::StaticImage(mut bytes) = root.init {
+            .is_some_and(|it| {
+                it.section == HirStorageSection::WorkingStorage
+                    && it.name.and_then(|s| interner.resolve_canonical(s).ok())
+                        == Some("__OO_INSTANCE_TEMPLATE")
+            });
+        if is_tmpl && let RootInitStrategy::StaticImage(mut bytes) = root.init {
             bytes.resize(size.max(bytes.len()), b' ');
             return Ok(bytes);
         }

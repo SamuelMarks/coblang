@@ -336,11 +336,30 @@ pub fn process_cdf_lines(
         if line.indicator == LineIndicator::VendorDirectiveDollar {
             if active == BranchActivity::Active {
                 handle_vendor_dollar_directive(trimmed, line.span, env, sink);
+                let after_dollar = trimmed.strip_prefix('$').unwrap_or(trimmed).trim_start();
+                if after_dollar
+                    .get(..3)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("SET"))
+                {
+                    out.push(line.clone());
+                }
             }
             continue;
         }
         if let Some(directive_body) = trimmed.strip_prefix(">>") {
             handle_chevron_directive(directive_body, line.span, active, &mut stack, env, sink);
+            if active == BranchActivity::Active {
+                let d_trim = directive_body.trim_start();
+                let keep_for_parser = d_trim
+                    .get(..11)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("COBOL-WORDS"))
+                    || d_trim
+                        .get(..15)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("CALL-CONVENTION"));
+                if keep_for_parser {
+                    out.push(line.clone());
+                }
+            }
             continue;
         }
         if active == BranchActivity::Active && is_cbl_control_directive(trimmed) {
@@ -710,6 +729,16 @@ fn handle_dollar_set_options(
             }),
             "NOODOSLIDE" | "NO-ODOSLIDE" => env.turn_records.push(TurnDirectiveRecord {
                 exception_names: vec![String::from("ODOSLIDE")],
+                state: TurnCheckingState::Disabled,
+                span,
+            }),
+            "TRACE" => env.turn_records.push(TurnDirectiveRecord {
+                exception_names: vec![String::from("COB-TRACE")],
+                state: TurnCheckingState::Enabled,
+                span,
+            }),
+            "NOTRACE" | "NO-TRACE" => env.turn_records.push(TurnDirectiveRecord {
+                exception_names: vec![String::from("COB-TRACE")],
                 state: TurnCheckingState::Disabled,
                 span,
             }),
@@ -1677,7 +1706,10 @@ fn split_word_relational_expr(expr: &str) -> Option<(&str, RelKind, &str)> {
         (" LESS THAN ", RelKind::Lt),
         (" IS EQUAL TO ", RelKind::Eq),
         (" EQUAL TO ", RelKind::Eq),
+        (" IS EQUALS ", RelKind::Eq),
+        (" EQUALS ", RelKind::Eq),
         (" IS EQUAL ", RelKind::Eq),
+        (" EQUAL ", RelKind::Eq),
     ] {
         if let Some((lhs, rhs)) = split_top_kw(expr, pat) {
             return Some((lhs, kind, rhs));

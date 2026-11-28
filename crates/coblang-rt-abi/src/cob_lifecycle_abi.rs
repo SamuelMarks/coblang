@@ -12,9 +12,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use coblang_common::DigitCount;
 use coblang_decimal::{FixedDecimal, HighOrderPolicy, RoundingMode};
 use coblang_dynload::{
-    ResolvedTargetKind, SymbolVisibilityScope, apply_env_preloads, cancel_dynamic_module,
-    canonical_owner_for_target, is_entry_point_missing_error, lookup_registered_code_ptr,
-    resolve_dynamic_module_external_only, resolve_dynamic_module_for_caller,
+    ResolvedTargetKind, SymbolVisibilityScope, apply_env_preloads, canonical_owner_for_target,
+    is_entry_point_missing_error, lookup_registered_code_ptr, resolve_dynamic_module_external_only,
+    resolve_dynamic_module_for_caller,
 };
 use coblang_intrinsics::IntrinsicId;
 use coblang_pic::{
@@ -65,6 +65,8 @@ pub static cob_call_params: AtomicI32 = AtomicI32::new(0);
 
 /// Async-signal-safe flag mirroring `CAbiRuntimeState::stop_run_exit_enabled`.
 static SIGNAL_EXIT_ENABLED: AtomicBool = AtomicBool::new(true);
+/// Async-signal-safe re-entrancy guard preventing recursive dump attempts if a nested signal fires.
+static IN_FATAL_SIG_DUMP: AtomicBool = AtomicBool::new(false);
 /// Async-signal-safe `sigjmp_buf` address when `cob_call_with_exception_check` is active.
 static ACTIVE_JMP_ENV: AtomicUsize = AtomicUsize::new(0);
 /// Async-signal-safe `siglongjmp` bridge callback address when `cob_call_with_exception_check` is active.
@@ -76,6 +78,7 @@ static LAST_SIGNAL_LOC_LEN: AtomicUsize = AtomicUsize::new(0);
 /// Async-signal-safe `<file>:<line>` location buffer read by [`cob_sig_handler`].
 static LAST_SIGNAL_LOC_BYTES: [AtomicU8; 128] = [const { AtomicU8::new(0) }; 128];
 
+#[allow(unexpected_cfgs)]
 #[expect(
     unsafe_code,
     reason = "Audited POSIX `signal`, `dup`, `dup2`, `close`, `fileno`, `fflush`, `write`, and `_exit` declarations."
@@ -127,6 +130,16 @@ unsafe extern "C" {
     /// * `buf` - Source byte buffer pointer.
     /// * `count` - Number of bytes to write.
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+    /// Terminates the calling process immediately without flushing C/Rust stdio buffers (async-signal-safe).
+    ///
+    /// # Arguments
+    ///
+    /// * `status` - Process exit status code.
+    fn _exit(status: c_int) -> !;
+    /// Flushes LLVM coverage counters before raw `_exit` when compiled under `cargo llvm-cov`.
+    #[allow(unexpected_cfgs)]
+    #[cfg(coverage)]
+    fn __llvm_profile_write_file() -> c_int;
 }
 
 /// Non-local C jump bridge callback signature (`void (*)(void *env, int code)`).
@@ -219,6 +232,21 @@ pub struct ActiveModuleFrame {
     pub prev_call_params: i32,
     /// Whether an extra synthetic caller frame was pushed beneath this frame.
     pub pushed_root_caller: bool,
+    /// Saved `BY REFERENCE` `ANY NUMERIC` caller storage descriptors requiring exit writeback (`0152`).
+    pub any_numeric_writebacks: Vec<AnyNumericWriteback>,
+}
+
+/// Saved caller buffer address and length for an `ANY NUMERIC` `BY REFERENCE` parameter (`0152`).
+#[derive(Debug, Clone, Copy)]
+pub struct AnyNumericWriteback {
+    /// Zero-based formal parameter index.
+    pub param_idx: usize,
+    /// Original caller numeric storage address (`!= 0`).
+    pub orig_ptr: usize,
+    /// Original caller numeric storage byte length (`> 0`).
+    pub orig_size: usize,
+    /// Index of the coerced display buffer inside `ActiveModuleFrame::owned_by_val_bufs`.
+    pub buf_idx: usize,
 }
 
 /// Staged `cob_string_*` C-ABI session state.
@@ -370,6 +398,8 @@ pub struct CAbiRuntimeState {
     pub saved_sig_handlers: Vec<(c_int, usize)>,
     /// Registered `CBL_EXIT_PROC` `(function_addr, priority)` pairs (invoked LIFO on run-unit exit).
     pub exit_procs: Vec<(usize, u8)>,
+    /// Currently executing `CBL_EXIT_PROC` `(function_addr, priority)` pair so self-queries (`op = 2`) succeed.
+    pub active_exit_proc: Option<(usize, u8)>,
     /// Registered `CBL_ERROR_PROC` function addresses (invoked LIFO on unhandled fatal error).
     pub error_procs: Vec<usize>,
     /// Active `CBL_GET_PROGRAM_INFO` call-stack handles keyed by opaque handle ID.
@@ -440,6 +470,7 @@ impl Default for CAbiRuntimeState {
             saved_stdio_fds: [-1; 3],
             saved_sig_handlers: Vec::new(),
             exit_procs: Vec::new(),
+            active_exit_proc: None,
             error_procs: Vec::new(),
             gpi_handles: BTreeMap::new(),
             next_gpi_handle: 1,
@@ -567,6 +598,7 @@ impl CAbiRuntimeState {
         self.unresolved_cache.clear();
         self.lifecycle_bits = 0;
         self.exit_procs.clear();
+        self.active_exit_proc = None;
         self.error_procs.clear();
         self.gpi_handles.clear();
         self.next_gpi_handle = 1;
@@ -581,7 +613,7 @@ impl CAbiRuntimeState {
         LAST_SIGNAL_LOC_LEN.store(0, Ordering::SeqCst);
         cob_call_params.store(0, Ordering::SeqCst);
         SIGNAL_EXIT_ENABLED.store(self.stop_run_exit_enabled, Ordering::SeqCst);
-        self.install_signal_regime_handlers(false);
+        self.install_signal_regime_handlers(self.stop_run_exit_enabled);
         self.apply_argv_stderr_redirection_if_present();
         self.apply_env_stdio_redirections();
     }
@@ -1111,14 +1143,7 @@ pub unsafe extern "C" fn cob_init_c_abi(arg_count: i32, arg_values: *const *mut 
 )]
 pub extern "C" fn cob_tidy_c_abi() -> i32 {
     let had_m13_prof = with_global_runtime(|rt| rt.exceptions().profiler().can_emit_csv());
-    #[expect(
-        unsafe_code,
-        reason = "Flushes `-fprof` CSV before `cob_tidy` resets `m13_abi` state."
-    )]
-    // SAFETY: `"prof"` is a static 4-byte UTF-8 slice.
-    unsafe {
-        let _ = crate::m13_abi::coblang_rt_m13_prof_flush(b"prof".as_ptr(), 4);
-    }
+    crate::m13_abi::flush_prof_on_run_unit_exit();
     if !had_m13_prof
         && std::env::var_os("COB_IS_RUNNING_IN_TESTMODE").is_none()
         && let Ok(en) = std::env::var("COB_PROF_ENABLE")
@@ -1153,6 +1178,7 @@ pub extern "C" fn cob_tidy_c_abi() -> i32 {
 /// # Arguments
 ///
 /// * `signum` - Delivered POSIX signal number.
+#[allow(unexpected_cfgs)]
 #[unsafe(no_mangle)]
 #[expect(
     unsafe_code,
@@ -1210,10 +1236,39 @@ pub extern "C" fn cob_sig_handler(signum: i32) {
         let code = if signum == POSIX_SIGPIPE {
             0
         } else {
-            128_i32.saturating_add(signum)
+            if !IN_FATAL_SIG_DUMP.swap(true, Ordering::SeqCst) {
+                let mut loc_vec = Vec::with_capacity(loc_len);
+                for slot in LAST_SIGNAL_LOC_BYTES.iter().take(loc_len) {
+                    loc_vec.push(slot.load(Ordering::Relaxed));
+                }
+                let loc_s = String::from_utf8_lossy(&loc_vec);
+                crate::fileio_abi::implicit_close_open_files_with_warning(&loc_s);
+                crate::m13_abi::emit_runtime_abort_dump("signal SIGSEGV");
+                let _ = io::stderr().flush();
+                IN_FATAL_SIG_DUMP.store(false, Ordering::SeqCst);
+            }
+            signum
         };
-        std::process::exit(code);
+        // SAFETY: `_exit` terminates immediately with POSIX signal status (`11` for `SIGSEGV`, `0` for `SIGPIPE`);
+        // under `cfg(coverage)`, flush instrumentation counters first so `_exit` records `.profraw` hits.
+        unsafe {
+            #[allow(unexpected_cfgs)]
+            #[cfg(coverage)]
+            {
+                let _ = __llvm_profile_write_file();
+            }
+            _exit(code);
+        }
     }
+}
+
+/// Configures the async-signal-safe fatal-dump re-entrancy latch for isolated child-process tests.
+///
+/// # Arguments
+///
+/// * `in_dump` - `true` to simulate an already-in-progress fatal signal dump.
+pub fn set_in_fatal_sig_dump_for_test(in_dump: bool) {
+    IN_FATAL_SIG_DUMP.store(in_dump, Ordering::SeqCst);
 }
 
 /// Redirects runtime standard streams or rescans environment options (`cob_set_runtime_option`).
@@ -1701,7 +1756,8 @@ pub fn run_registered_exit_procs_once() {
             if st.is_exit_procs_running() {
                 return None;
             }
-            let (addr, _) = st.exit_procs.pop()?;
+            let (addr, prio) = st.exit_procs.pop()?;
+            st.active_exit_proc = Some((addr, prio));
             st.set_exit_procs_running(true);
             Some(addr)
         });
@@ -1710,6 +1766,7 @@ pub fn run_registered_exit_procs_once() {
         };
         invoke_zero_arg_code_ptr(addr);
         with_c_abi_state(|st| {
+            st.active_exit_proc = None;
             st.set_exit_procs_running(false);
         });
     }
@@ -1941,6 +1998,7 @@ pub unsafe extern "C" fn cob_module_enter(
             param_constants: Vec::new(),
             owned_by_val_bufs: Vec::new(),
             cobol_scalar_by_val: Vec::new(),
+            any_numeric_writebacks: Vec::new(),
             prev_call_params: prev_cp,
             pushed_root_caller: false,
         });
@@ -2094,6 +2152,19 @@ pub extern "C" fn cob_call_error() -> i32 {
     cob_call_error_to_writer(&mut stderr)
 }
 
+/// Returns `true` when `COB_PHYSICAL_CANCEL` requests physical `dlclose` unloading on `CANCEL`.
+#[must_use]
+fn is_physical_cancel_enabled() -> bool {
+    let raw = with_global_runtime(|rt| rt.lookup_env("COB_PHYSICAL_CANCEL"))
+        .or_else(|| std::env::var("COB_PHYSICAL_CANCEL").ok());
+    raw.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_uppercase().as_str(),
+            "1" | "Y" | "YES" | "TRUE" | "ON"
+        )
+    })
+}
+
 /// Cancels a dynamically loaded or registered module (`cob_cancel`).
 ///
 /// # Arguments
@@ -2115,7 +2186,10 @@ pub unsafe extern "C" fn cob_cancel(name: *const c_char) {
     // SAFETY: Validated non-null `name`.
     let mod_name = unsafe { c_str_or_empty(name) };
     with_c_abi_state(|st| st.unresolved_cache.clear());
-    let _ = cancel_dynamic_module(mod_name.trim());
+    let phys = is_physical_cancel_enabled();
+    let _ = coblang_dynload::with_module_registry(|reg| {
+        reg.cancel_module_with_policy(mod_name.trim(), phys)
+    });
 }
 
 /// Resolves and invokes subprogram `name` with `arg_count` pointer arguments (`cob_call`),
@@ -2780,6 +2854,14 @@ fn resolve_active_any_numeric_param(param_idx: usize) -> (usize, usize) {
         {
             return (p, s);
         }
+        if let Some(wb) = f
+            .any_numeric_writebacks
+            .iter()
+            .find(|wb| wb.param_idx == param_idx)
+            && let Some(existing_buf) = f.owned_by_val_bufs.get(wb.buf_idx)
+        {
+            return (existing_buf.as_ptr() as usize, existing_buf.len());
+        }
         #[expect(
             unsafe_code,
             reason = "Reads validated non-display numeric parameter `p[..s]`."
@@ -2808,9 +2890,64 @@ fn resolve_active_any_numeric_param(param_idx: usize) -> (usize, usize) {
         let r_len = rendered.len();
         let boxed = rendered.into_boxed_slice();
         let r_ptr = boxed.as_ptr() as usize;
+        let buf_idx = f.owned_by_val_bufs.len();
         f.owned_by_val_bufs.push(boxed);
+        let _ = f
+            .param_ptrs
+            .get_mut(param_idx)
+            .map(|p_slot| *p_slot = r_ptr);
+        let _ = f
+            .param_sizes
+            .get_mut(param_idx)
+            .map(|s_slot| *s_slot = r_len);
+        if f.param_constants.get(param_idx).copied().unwrap_or(0) == 0 {
+            f.any_numeric_writebacks.push(AnyNumericWriteback {
+                param_idx,
+                orig_ptr: p,
+                orig_size: s,
+                buf_idx,
+            });
+        }
         (r_ptr, r_len)
     })
+}
+
+/// Writes modified `ANY NUMERIC` display buffers back into `BY REFERENCE` non-display caller fields (`0152`).
+///
+/// # Arguments
+///
+/// * `frame` - Exiting [`ActiveModuleFrame`].
+fn sync_any_numeric_writebacks(frame: &ActiveModuleFrame) {
+    for wb in &frame.any_numeric_writebacks {
+        let p = wb.orig_ptr;
+        let s = wb.orig_size;
+        let Some(sa) = frame.param_attrs.get(wb.param_idx).copied() else {
+            continue;
+        };
+        let Some(buf) = frame.owned_by_val_bufs.get(wb.buf_idx) else {
+            continue;
+        };
+        if p == 0 || s == 0 {
+            continue;
+        }
+        let Ok(cstr) = CString::new(buf.as_ref()) else {
+            continue;
+        };
+        let ca = sa.to_cob_attr();
+        let fld = CobField {
+            size: s,
+            data: p as *mut u8,
+            attr: &raw const ca,
+        };
+        #[expect(
+            unsafe_code,
+            reason = "Writes coerced `ANY NUMERIC` display text back into validated caller numeric storage."
+        )]
+        // SAFETY: `p[..s]` is caller-supplied writable `BY REFERENCE` storage and `cstr` is NUL-terminated.
+        unsafe {
+            let _ = cob_put_field_str(&raw const fld, cstr.as_ptr());
+        }
+    }
 }
 
 /// Returns the active frame's 0-based `USING` parameter pointer (or null when omitted) and
@@ -2833,6 +2970,9 @@ pub unsafe extern "C" fn coblang_rt_get_call_param(
     param_idx: usize,
     out_size: *mut usize,
 ) -> *mut u8 {
+    /// Static 1-byte zero buffer backing unpassed root-program `ANY LENGTH` `USING` items (`ANY_LENGTH__7_`).
+    static EMPTY_ANY_LEN_BYTE: u8 = 0;
+
     let signed_idx = param_idx.cast_signed();
     if signed_idx < 0 {
         // SAFETY: Forwarded negative control-selector preconditions.
@@ -2845,14 +2985,24 @@ pub unsafe extern "C" fn coblang_rt_get_call_param(
         unsafe { *out_size == usize::MAX }
     };
     let (ptr_word, mut sz) = with_c_abi_state(|st| {
-        st.module_stack.last().map_or((0, 0), |f| {
-            if let Some(Some(raw_scalar)) = f.cobol_scalar_by_val.get(param_idx).copied() {
-                return (raw_scalar, 0);
-            }
-            let p = f.param_ptrs.get(param_idx).copied().unwrap_or(0);
-            let s = f.param_sizes.get(param_idx).copied().unwrap_or(0);
-            (p, s)
-        })
+        st.module_stack.last_mut().map_or_else(
+            || {
+                let root_p = usize::from(want_c_strlen) * (&raw const EMPTY_ANY_LEN_BYTE).addr();
+                (root_p, 0)
+            },
+            |f| {
+                if let Some(Some(raw_scalar)) = f.cobol_scalar_by_val.get(param_idx).copied() {
+                    return (raw_scalar, 0);
+                }
+                let p = f.param_ptrs.get(param_idx).copied().unwrap_or(0);
+                let mut s = f.param_sizes.get(param_idx).copied().unwrap_or(0);
+                if want_c_strlen && p == 0 && s == 0 && param_idx < f.param_ptrs.len() {
+                    s = 1;
+                    let _ = f.param_sizes.get_mut(param_idx).map(|sz_mut| *sz_mut = 1);
+                }
+                (p, s)
+            },
+        )
     });
     if want_c_strlen && sz == 0 && ptr_word != 0 {
         // SAFETY: `want_c_strlen` sentinel marks an `ANY LENGTH` formal called directly from C (`char *`).
@@ -2940,6 +3090,9 @@ pub fn current_runtime_file_line() -> Option<String> {
         })
     }) {
         return Some(stack_loc);
+    }
+    if let Some(armed_loc) = crate::m13_abi::current_armed_source_and_line() {
+        return Some(armed_loc);
     }
     let (m12_src, _) = crate::m12_abi::current_module_source_and_id();
     let src_trim = m12_src.trim();
@@ -3113,7 +3266,9 @@ pub unsafe extern "C" fn coblang_rt_cancel_by_slice(name_ptr: *const u8, name_le
         return;
     }
     with_c_abi_state(|st| st.unresolved_cache.clear());
-    let _ = cancel_dynamic_module(&trimmed);
+    let phys = is_physical_cancel_enabled();
+    let _ =
+        coblang_dynload::with_module_registry(|reg| reg.cancel_module_with_policy(&trimmed, phys));
 }
 
 /// Decoded call-site argument bundle produced by [`unpack_call_meta`].
@@ -3756,6 +3911,7 @@ unsafe fn execute_resolved_call_frame(
     with_c_abi_state(|st| {
         if let Some(popped) = st.module_stack.pop() {
             cob_call_params.store(popped.prev_call_params, Ordering::SeqCst);
+            sync_any_numeric_writebacks(&popped);
             sync_cob_file_bridge_assigns(&popped.param_ptrs, &popped.param_sizes);
         }
     });
@@ -3922,7 +4078,12 @@ fn resolve_dynamic_cached(
         return Err((target_name, false));
     }
     resolve_dynamic_module_for_caller(&target_name, caller_opt, env_lib.as_deref())
-        .map(|e| (e, target_name.clone()))
+        .map(|e| {
+            if target_name.contains(['/', '\\']) {
+                with_c_abi_state(|st| st.unresolved_cache.clear());
+            }
+            (e, target_name.clone())
+        })
         .map_err(|err| {
             let entry_missing = is_entry_point_missing_error(&err);
             if !entry_missing {
@@ -3970,6 +4131,9 @@ pub unsafe extern "C" fn coblang_rt_push_call_frame(
     // When entered from a C caller (`caller_cstr.is_null()`) with explicit `cob_call_params >= 0`,
     // honor the explicit count so trailing `OPTIONAL` parameters observe `IS OMITTED`.
     if caller_cstr.is_null() {
+        if target_cstr.is_null() {
+            verify_or_implicitly_init_for_c_entry();
+        }
         let explicit_cp = cob_call_params.load(Ordering::SeqCst);
         if let Ok(explicit_n) = usize::try_from(explicit_cp)
             && explicit_n < decoded.frame_ptrs.len()
@@ -4023,6 +4187,35 @@ pub unsafe extern "C" fn coblang_rt_push_call_frame(
     saved_rc
 }
 
+/// Enforces `cob_init` (or runs implicit initialization under `-fimplicit-init`) when a C caller
+/// invokes a COBOL entrypoint wrapper directly (`0118_call_in_from_c_with_init_missing_implicit`).
+fn verify_or_implicitly_init_for_c_entry() {
+    if crate::is_run_unit_initialized() {
+        return;
+    }
+    if crate::is_implicit_init_enabled() {
+        #[expect(
+            unsafe_code,
+            reason = "Performs `-fimplicit-init` zero-arg `cob_init_c_abi(0, null)` initialization."
+        )]
+        // SAFETY: Passing `(0, null)` is explicitly supported by `cob_init_c_abi`.
+        unsafe {
+            cob_init_c_abi(0, core::ptr::null());
+        }
+        return;
+    }
+    let should_abort =
+        with_c_abi_state(|st| st.stop_run_exit_enabled && st.module_stack.is_empty());
+    if should_abort {
+        let _ = writeln!(
+            io::stderr(),
+            "libcob: error: cob_init() has not been called"
+        );
+        let _ = io::stderr().flush();
+        std::process::exit(1);
+    }
+}
+
 /// Pops the active static `CALL` frame and returns the callee's `RETURN-CODE` (restoring `saved_rc`
 /// when `preserve_rc != 0`).
 ///
@@ -4037,14 +4230,19 @@ pub unsafe extern "C" fn coblang_rt_push_call_frame(
 )]
 pub extern "C" fn coblang_rt_pop_call_frame(saved_rc: i32, preserve_rc: i32) -> i32 {
     let callee_rc = with_global_runtime(|rt| rt.return_code());
+    let mut popped_frame = None;
     with_c_abi_state(|st| {
         if let Some(popped) = st.module_stack.pop() {
             cob_call_params.store(popped.prev_call_params, Ordering::SeqCst);
             if popped.pushed_root_caller {
                 let _ = st.module_stack.pop();
             }
+            popped_frame = Some(popped);
         }
     });
+    if let Some(popped) = popped_frame.as_ref() {
+        sync_any_numeric_writebacks(popped);
+    }
     if preserve_rc != 0 {
         with_global_runtime(|rt| rt.set_return_code(saved_rc));
     }
@@ -4094,7 +4292,7 @@ pub unsafe extern "C" fn coblang_rt_raw_copy(dst: *mut u8, src: *const u8, len: 
 /// * `num` - One-based parameter index.
 #[must_use]
 fn inspect_active_param(num: i32) -> Option<(usize, usize, CobFieldAttr, u8)> {
-    let idx = usize::try_from(num).ok()?.checked_sub(1)?;
+    let idx = usize::try_from(num).ok().and_then(|n| n.checked_sub(1))?;
     with_c_abi_state(|st| {
         let top = st.module_stack.last()?;
         let ptr = *top.param_ptrs.get(idx)?;
@@ -5343,6 +5541,42 @@ fn resolve_live_symbol_root_addr(ent: &LiveSymbolEntry) -> Option<usize> {
         let p = unsafe { *(ent.base_addr as *const usize) };
         (p != 0).then_some(p)
     }
+}
+
+/// Reverse-resolves `(addr, len)` in `registered_symbols` to the elementary field's COBOL name (`0030`).
+///
+/// # Arguments
+///
+/// * `addr` - Live byte address of the field.
+/// * `len` - Byte length of the field.
+#[must_use]
+pub fn lookup_live_symbol_name_by_addr(addr: usize, len: usize) -> Option<String> {
+    if addr == 0 || len == 0 {
+        return None;
+    }
+    let active_mod = current_m12_module_id().map(|s| s.to_ascii_uppercase());
+    with_c_abi_state(|st| {
+        let search_entries = |entries: &[LiveSymbolEntry]| -> Option<String> {
+            entries
+                .iter()
+                .rfind(|e| {
+                    e.name != "FILLER"
+                        && e.elem_len == len
+                        && resolve_live_symbol_root_addr(e)
+                            .is_some_and(|r| r.saturating_add(e.byte_offset) == addr)
+                })
+                .map(|e| e.name.clone())
+        };
+        if let Some(mk) = active_mod.as_deref()
+            && let Some(entries) = st.registered_symbols.get(mk)
+            && let Some(found) = search_entries(entries)
+        {
+            return Some(found);
+        }
+        st.registered_symbols
+            .values()
+            .find_map(|entries| search_entries(entries))
+    })
 }
 
 /// Resolves `raw_expr` in `mod_key` to `(live_data_addr, byte_len, effective_attr)`.

@@ -79,9 +79,9 @@ pub(crate) fn resolve_pointer_set_target(
             ));
             return None;
         }
-        return Some(HirPointerTarget::BaseAddressOf(resolve_root_item_id(
-            id, ctx,
-        )));
+        let root_id = resolve_root_item_id(id, ctx);
+        ctx.bound_items.insert(root_id);
+        return Some(HirPointerTarget::BaseAddressOf(root_id));
     }
 
     let pl = resolve_place(target, ctx)?;
@@ -297,7 +297,7 @@ pub(crate) fn lower_allocate_stmt(
         ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,
             Some(span),
-            String::from("`ALLOCATE ... CHARACTERS` requires a `RETURNING` pointer phrase"),
+            String::from("ALLOCATE CHARACTERS requires RETURNING clause"),
         ));
     }
 
@@ -310,9 +310,7 @@ pub(crate) fn lower_allocate_stmt(
                 ctx.sink.emit(Diagnostic::error(
                     DiagnosticCode::E0008TypeMismatch,
                     Some(span),
-                    String::from(
-                        "amount in `ALLOCATE ... CHARACTERS` must be a numeric expression",
-                    ),
+                    String::from("amount must be specified as a numeric expression"),
                 ));
                 None
             }
@@ -332,9 +330,7 @@ pub(crate) fn lower_allocate_stmt(
                 ctx.sink.emit(Diagnostic::error(
                     DiagnosticCode::E0008TypeMismatch,
                     Some(span),
-                    String::from(
-                        "`ALLOCATE ... CHARACTERS INITIALIZED TO` requires an alphanumeric or figurative value",
-                    ),
+                    String::from("INITIALIZED TO item is not alphanumeric"),
                 ));
             }
             HirAllocateInit::InitializedTo(fill_hir)
@@ -414,17 +410,28 @@ fn resolve_based_alloc_target(
         .items
         .get(pl.item.as_u32() as usize)
         .is_some_and(|item| {
-            item.section == HirStorageSection::BasedStorage
+            (item.section == HirStorageSection::BasedStorage
+                || (ctx.dialect.relaxed_syntax == coblang_diag::RelaxedSyntaxMode::Relaxed
+                    && item.section == HirStorageSection::Linkage))
                 && matches!(
                     item.level,
                     LevelNumber::Hierarchy(1) | LevelNumber::Independent77
                 )
         });
     if !is_based_root {
+        let msg = if ctx.dialect.relaxed_syntax == coblang_diag::RelaxedSyntaxMode::Relaxed {
+            let orig = ctx
+                .interner
+                .resolve_original(dref.name.base)
+                .unwrap_or("item");
+            format!("cannot change address of '{orig}', which is not BASED or a LINKAGE item")
+        } else {
+            String::from("target of ALLOCATE must have BASED clause")
+        };
         ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,
             Some(dref.span),
-            String::from("target of `ALLOCATE` is not a `01`/`77` `BASED` data item"),
+            msg,
         ));
         return None;
     }
@@ -448,7 +455,7 @@ pub(crate) fn lower_free_stmt(
     ctx: &mut UnitLowerCtx<'_>,
 ) {
     let mut lowered = Vec::with_capacity(targets.len());
-    for t in targets {
+    for (idx, t) in targets.iter().enumerate() {
         let Some((pl, item)) = resolve_place(t, ctx).and_then(|pl| {
             ctx.layout
                 .items
@@ -462,6 +469,7 @@ pub(crate) fn lower_free_stmt(
                 item.level,
                 LevelNumber::Hierarchy(1) | LevelNumber::Independent77
             );
+        let idx1 = idx + 1;
         if t.modifier == DataRefModifier::AddressOf {
             if is_based_root {
                 lowered.push(HirFreeTarget::BasedItem(resolve_root_item_id(pl.item, ctx)));
@@ -469,7 +477,7 @@ pub(crate) fn lower_free_stmt(
                 ctx.sink.emit(Diagnostic::error(
                     DiagnosticCode::E0008TypeMismatch,
                     Some(t.span),
-                    String::from("`FREE ADDRESS OF` target must be a `01`/`77` `BASED` data item"),
+                    format!("target {idx1} of FREE is not a BASED data item"),
                 ));
             }
         } else if pl.effective_ty == HirType::Pointer {
@@ -480,7 +488,7 @@ pub(crate) fn lower_free_stmt(
             ctx.sink.emit(Diagnostic::error(
                 DiagnosticCode::E0008TypeMismatch,
                 Some(t.span),
-                String::from("`FREE` target must be a `POINTER` or `01`/`77` `BASED` data item"),
+                format!("target {idx1} of FREE is not a BASED data item"),
             ));
         }
     }
@@ -531,7 +539,9 @@ fn collect_visible_global_candidates(
                 continue;
             }
             for cand in cands {
-                if cand.visibility == GlobalVisibility::Global {
+                if cand.visibility == GlobalVisibility::Global
+                    || matches!(cand.target, ResolvedSymbol::File(_))
+                {
                     out.push((sym, cand.clone()));
                     newly_bound.push(sym);
                 }
@@ -602,13 +612,16 @@ pub(crate) fn prepare_inherited_global_context(
             }
             ResolvedSymbol::File(fid) => {
                 let _ = global_files.insert(fid);
-                for did in parent_hir
-                    .files
-                    .get(fid.as_u32() as usize)
-                    .into_iter()
-                    .flat_map(crate::m14_fileio::collect_connector_referenced_items)
-                {
-                    let _ = global_roots.insert(primary_root_in_slice(did, &parent_hir.data_items));
+                if cand.visibility == GlobalVisibility::Global {
+                    for did in parent_hir
+                        .files
+                        .get(fid.as_u32() as usize)
+                        .into_iter()
+                        .flat_map(crate::m14_fileio::collect_connector_referenced_items)
+                    {
+                        let _ =
+                            global_roots.insert(primary_root_in_slice(did, &parent_hir.data_items));
+                    }
                 }
             }
             _ => {}
@@ -818,6 +831,28 @@ fn validate_literal_call_target_and_arity(
     else {
         return;
     };
+    if raw_b.as_slice() == [0x91] {
+        let disp = "X\"91\"";
+        if arg_count < 3 {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
+                Some(call_span),
+                format!(
+                    "wrong number of CALL parameters for '{disp}', {arg_count} given, 3 expected"
+                ),
+            ));
+        } else if arg_count > 3 {
+            ctx.sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::CallParams,
+                Some(call_span),
+                format!(
+                    "wrong number of CALL parameters for '{disp}', {arg_count} given, 3 expected"
+                ),
+            ));
+        }
+        return;
+    }
     let raw_lit = String::from_utf8_lossy(raw_b);
     let trimmed = raw_lit.trim();
     if !trimmed.is_empty() && ctx.dialect.base_dialect == Dialect::Gnu {

@@ -525,22 +525,23 @@ fn shell_driver_shim_and_runtime_probing_branches() -> Result<()> {
         resolve_embedded_shims_from(None),
         (String::from("cobc-shim"), String::from("cobcrun-shim"))
     );
-    let d_only_cobc = tmp.join("only_cobc/sub");
+    let deep = tmp.join("d1/d2/d3/d4/d5/d6/d7");
+    let d_only_cobc = deep.join("only_cobc/sub");
     std::fs::create_dir_all(&d_only_cobc)?;
-    std::fs::write(tmp.join("only_cobc/cobc-shim"), b"")?;
+    std::fs::write(deep.join("only_cobc/cobc-shim"), b"")?;
     let fb = resolve_embedded_shims_from(Some(&d_only_cobc.join("exe")));
     assert!(fb.0.contains("__cobc-shim"));
 
-    let d_runner = tmp.join("with_runner/sub");
+    let d_runner = deep.join("with_runner/sub");
     std::fs::create_dir_all(&d_runner)?;
-    std::fs::write(tmp.join("with_runner/coblang-test"), b"")?;
+    std::fs::write(deep.join("with_runner/coblang-test"), b"")?;
     let r_shims = resolve_embedded_shims_from(Some(&d_runner.join("exe")));
     assert!(r_shims.0.contains("coblang-test"));
 
-    let d_both = tmp.join("with_both/sub");
+    let d_both = deep.join("with_both/sub");
     std::fs::create_dir_all(&d_both)?;
-    std::fs::write(tmp.join("with_both/cobc-shim"), b"")?;
-    std::fs::write(tmp.join("with_both/cobcrun-shim"), b"")?;
+    std::fs::write(deep.join("with_both/cobc-shim"), b"")?;
+    std::fs::write(deep.join("with_both/cobcrun-shim"), b"")?;
     let b_shims = resolve_embedded_shims_from(Some(&d_both.join("exe")));
     assert!(!b_shims.0.contains("__cobc-shim"));
 
@@ -552,6 +553,11 @@ fn shell_driver_shim_and_runtime_probing_branches() -> Result<()> {
     let _ = resolve_shim_exec_lines(&CompilerBackend::CoblangCompiled {
         compiler_bin: tmp.join("only_cobc/coblang"),
         cobcrun_bin: tmp.join("only_cobc/cobcrun-shim"),
+        compile_timeout_ms: 1_000,
+    });
+    let _ = resolve_shim_exec_lines(&CompilerBackend::CoblangCompiled {
+        compiler_bin: deep.join("only_cobc/coblang"),
+        cobcrun_bin: deep.join("only_cobc/cobcrun-shim"),
         compile_timeout_ms: 1_000,
     });
 
@@ -658,6 +664,18 @@ fn shell_driver_m4_comment_and_runtime_symlink_edges() -> Result<()> {
             &sbx_ok,
             Some(&tmp.join("cache2")),
             Some(&rt_only_dylib)
+        )?,
+        ShellDriverOutcome::Completed(RawStepDisposition::Passed)
+    );
+    let sbx_no_rt = tmp.join("sbx_no_rt");
+    std::fs::create_dir_all(&sbx_no_rt)?;
+    assert_eq!(
+        try_execute_shell_driver_with_rt(
+            &edge_m,
+            &cfg,
+            &sbx_no_rt,
+            Some(&tmp.join("cache2")),
+            None
         )?,
         ShellDriverOutcome::Completed(RawStepDisposition::Passed)
     );

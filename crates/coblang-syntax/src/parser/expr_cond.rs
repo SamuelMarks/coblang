@@ -80,6 +80,65 @@ impl Parser<'_> {
             DataRefModifier::Plain
         };
 
+        self.skip_separators();
+        if let TokenKind::Word { sym, .. } = self.peek().kind
+            && !self.declared_data_names.contains(&sym)
+        {
+            let up = self.kw_str(sym);
+            if up == "COL" && !self.col_is_custom_register() {
+                let sp = self.current_span();
+                self.emit_syntax_error(sp, "syntax error, unexpected COL");
+                self.advance();
+                let dummy = self.interner.intern("__INVALID_RESERVED_TARGET")?;
+                return Ok(DataRef {
+                    modifier,
+                    name: QualifiedName {
+                        base: dummy,
+                        qualifiers: Vec::new(),
+                        span: sp,
+                    },
+                    subscripts: Vec::new(),
+                    refmod: None,
+                    span: start.merge(sp),
+                });
+            }
+            if matches!(
+                up,
+                "DEBUG-NAME"
+                    | "DEBUG-LINE"
+                    | "DEBUG-CONTENTS"
+                    | "DEBUG-SUB-1"
+                    | "DEBUG-SUB-2"
+                    | "DEBUG-SUB-3"
+            ) && self.dialect.explicit_reserved_words.contains(up)
+            {
+                let sp = self.current_span();
+                let up_owned = up.to_owned();
+                self.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0003Syntax,
+                    Some(sp),
+                    format!("'{up_owned}' is a reserved word, but isn't supported"),
+                ));
+                self.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0003Syntax,
+                    Some(sp),
+                    format!("'{up_owned}' cannot be used here"),
+                ));
+                self.advance();
+                let dummy = self.interner.intern("__INVALID_RESERVED_TARGET")?;
+                return Ok(DataRef {
+                    modifier,
+                    name: QualifiedName {
+                        base: dummy,
+                        qualifiers: Vec::new(),
+                        span: sp,
+                    },
+                    subscripts: Vec::new(),
+                    refmod: None,
+                    span: start.merge(sp),
+                });
+            }
+        }
         let name = self.parse_qualified_name()?;
         let mut subscripts = Vec::new();
         let mut refmod = None;
@@ -344,7 +403,7 @@ impl Parser<'_> {
             {
                 self.advance();
                 let rhs = self.parse_expr_bp(4)?;
-                lhs = self.build_bit_shift_expr(shift_op, lhs, rhs)?;
+                lhs = Self::build_bit_shift_expr(shift_op, lhs, rhs);
                 continue;
             }
 
@@ -460,7 +519,7 @@ impl Parser<'_> {
         if op != UnaryOp::BitNot && self.peek_starts_with_sign() {
             self.emit_syntax_error(start, "consecutive unary signs require parentheses");
         }
-        let operand = self.parse_expr_bp(14)?;
+        let operand = self.parse_expr_bp(16)?;
         let span = start.merge(operand.span());
         Ok(Expr::Unary {
             op,
@@ -619,7 +678,7 @@ impl Parser<'_> {
     ///
     /// * `sym` - Candidate word symbol.
     #[must_use]
-    fn is_active_bare_function(&self, sym: coblang_common::SymbolId) -> bool {
+    pub(super) fn is_active_bare_function(&self, sym: coblang_common::SymbolId) -> bool {
         if self.declared_data_names.contains(&sym) {
             return false;
         }
@@ -800,7 +859,7 @@ impl Parser<'_> {
             TokenKind::Minus => Some((BinaryOp::Sub, 10, 11)),
             TokenKind::Star => Some((BinaryOp::Mul, 12, 13)),
             TokenKind::Slash => Some((BinaryOp::Div, 12, 13)),
-            TokenKind::StarStar => Some((BinaryOp::Pow, 16, 15)),
+            TokenKind::StarStar => Some((BinaryOp::Pow, 14, 15)),
             _ => None,
         }
     }
@@ -974,6 +1033,28 @@ impl Parser<'_> {
                 },
                 CondOrigin::Boolean,
             ));
+        }
+
+        if let TokenKind::Word { sym, .. } = self.peek().kind
+            && !self.declared_data_names.contains(&sym)
+        {
+            let kw = self.kw_str(sym);
+            if matches!(
+                kw,
+                "IF" | "EVALUATE" | "PERFORM" | "SEARCH" | "MOVE" | "COMPUTE" | "DISPLAY" | "STOP"
+            ) {
+                let sp = self.current_span();
+                let bad_kw = kw.to_owned();
+                self.emit_syntax_error(sp, &format!("syntax error, unexpected {bad_kw}"));
+                self.advance();
+                return Ok((
+                    Condition::BooleanConst {
+                        value: TruthValue::False,
+                        span: sp,
+                    },
+                    CondOrigin::Boolean,
+                ));
+            }
         }
 
         let errs_before = self.sink.error_count();
@@ -1826,133 +1907,27 @@ impl Parser<'_> {
         }
     }
 
-    /// Synthesizes an exact arithmetic/intrinsic [`Expr`] for `lhs <shift_op> rhs`.
+    /// Synthesizes a bitwise shift or circular rotate [`Expr::Binary`] for `lhs <shift_op> rhs`.
     ///
     /// # Arguments
     ///
     /// * `shift_op` - Parsed [`BitShiftWordOp`].
     /// * `lhs` - Left-hand integer operand.
     /// * `rhs` - Right-hand bit count operand.
-    fn build_bit_shift_expr(
-        &mut self,
-        shift_op: BitShiftWordOp,
-        lhs: Expr,
-        rhs: Expr,
-    ) -> Result<Expr> {
+    #[must_use]
+    fn build_bit_shift_expr(shift_op: BitShiftWordOp, lhs: Expr, rhs: Expr) -> Expr {
         let span = lhs.span().merge(rhs.span());
-        let two_sym = self.interner.intern("2")?;
-        let int_part_sym = self.interner.intern("INTEGER-PART")?;
-        let pow2 = |exp: Expr| Expr::Binary {
-            op: BinaryOp::Pow,
-            lhs: Box::new(Expr::Literal {
-                atom: ValueAtom::Integer(two_sym),
-                span,
-            }),
-            rhs: Box::new(exp),
-            span,
+        let op = match shift_op {
+            BitShiftWordOp::Left => BinaryOp::BitShiftLeft,
+            BitShiftWordOp::Right => BinaryOp::BitShiftRight,
+            BitShiftWordOp::RotateLeft => BinaryOp::BitRotateLeft,
+            BitShiftWordOp::RotateRight => BinaryOp::BitRotateRight,
         };
-        match shift_op {
-            BitShiftWordOp::Left => Ok(Expr::Binary {
-                op: BinaryOp::Mul,
-                lhs: Box::new(lhs),
-                rhs: Box::new(pow2(rhs)),
-                span,
-            }),
-            BitShiftWordOp::Right => Ok(Expr::FunctionCall {
-                name: int_part_sym,
-                syntax: FunctionCallSyntax::ExplicitKeyword,
-                args: vec![SubscriptItem::Expr(Expr::Binary {
-                    op: BinaryOp::Div,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(pow2(rhs)),
-                    span,
-                })],
-                refmod: None,
-                span,
-            }),
-            BitShiftWordOp::RotateLeft | BitShiftWordOp::RotateRight => {
-                self.build_bit_rotate_expr(shift_op, lhs, rhs, span)
-            }
-        }
-    }
-
-    /// Synthesizes an exact circular bit-rotate [`Expr`] for `B-SHIFT-LC` / `B-SHIFT-RC`.
-    ///
-    /// # Arguments
-    ///
-    /// * `shift_op` - Circular shift direction (`RotateLeft` vs `RotateRight`).
-    /// * `lhs` - Left-hand integer operand.
-    /// * `rhs` - Bit count operand.
-    /// * `span` - Combined expression span.
-    fn build_bit_rotate_expr(
-        &mut self,
-        shift_op: BitShiftWordOp,
-        lhs: Expr,
-        rhs: Expr,
-        span: SourceSpan,
-    ) -> Result<Expr> {
-        let two_sym = self.interner.intern("2")?;
-        let eight_sym = self.interner.intern("8")?;
-        let sixty_four_sym = self.interner.intern("64")?;
-        let int_part_sym = self.interner.intern("INTEGER-PART")?;
-        let mod_sym = self.interner.intern("MOD")?;
-        let mk_int = |sym| Expr::Literal {
-            atom: ValueAtom::Integer(sym),
-            span,
-        };
-        let bin = |op, l, r| Expr::Binary {
+        Expr::Binary {
             op,
-            lhs: Box::new(l),
-            rhs: Box::new(r),
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
             span,
-        };
-        let pow2 = |exp| bin(BinaryOp::Pow, mk_int(two_sym), exp);
-        let call1 = |fn_sym, arg| Expr::FunctionCall {
-            name: fn_sym,
-            syntax: FunctionCallSyntax::ExplicitKeyword,
-            args: vec![SubscriptItem::Expr(arg)],
-            refmod: None,
-            span,
-        };
-        let call2 = |fn_sym, a, b| Expr::FunctionCall {
-            name: fn_sym,
-            syntax: FunctionCallSyntax::ExplicitKeyword,
-            args: vec![SubscriptItem::Expr(a), SubscriptItem::Expr(b)],
-            refmod: None,
-            span,
-        };
-        let bit_width = if let Expr::Data(d) = &lhs {
-            let mut len_ref = d.clone();
-            len_ref.modifier = DataRefModifier::LengthOf;
-            bin(BinaryOp::Mul, Expr::Data(len_ref), mk_int(eight_sym))
-        } else {
-            mk_int(sixty_four_sym)
-        };
-        let modulus = pow2(bit_width.clone());
-        let shift_pow = pow2(rhs.clone());
-        let comp_pow = pow2(bin(BinaryOp::Sub, bit_width, rhs));
-        if shift_op == BitShiftWordOp::RotateLeft {
-            let hi = call2(
-                mod_sym,
-                bin(BinaryOp::Mul, lhs.clone(), shift_pow),
-                modulus.clone(),
-            );
-            let lo = call1(
-                int_part_sym,
-                bin(BinaryOp::Div, call2(mod_sym, lhs, modulus), comp_pow),
-            );
-            Ok(bin(BinaryOp::Add, hi, lo))
-        } else {
-            let lo = call1(
-                int_part_sym,
-                bin(
-                    BinaryOp::Div,
-                    call2(mod_sym, lhs.clone(), modulus),
-                    shift_pow.clone(),
-                ),
-            );
-            let hi = bin(BinaryOp::Mul, call2(mod_sym, lhs, shift_pow), comp_pow);
-            Ok(bin(BinaryOp::Add, lo, hi))
         }
     }
 }

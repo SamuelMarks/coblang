@@ -27,8 +27,8 @@ pub use assign::{
     AssignPrefixPolicy, AssignResolutionConfig, AssignResolutionOrigin, AssignSource, EnvLookup,
     IoFileFormatOverride, LineSequentialEnvOptions, LiteralEnvPolicy, MapEnv, PipeDirection,
     ProcessEnv, ResolvedAssign, ResolvedAssignTarget, StandardDevice, env_flag_disabled,
-    env_flag_enabled, parse_io_file_override, parse_io_file_override_str, resolve_assign_target,
-    resolve_cob_file_path_with_probe, split_concatenated_paths,
+    env_flag_enabled, map_cobol_filename, parse_io_file_override, parse_io_file_override_str,
+    resolve_assign_target, resolve_cob_file_path_with_probe, split_concatenated_paths,
 };
 pub use coblang_common::{FileConnectorId, FileStatusCode, FileStatusKind};
 pub use extfh::{

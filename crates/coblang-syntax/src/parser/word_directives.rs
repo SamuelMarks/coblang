@@ -6,6 +6,15 @@ use coblang_common::{Result, SourceSpan, SymbolId};
 use coblang_diag::{Diagnostic, DiagnosticCode, DiagnosticSink, DialectConfig, SymbolInterner};
 use coblang_pp::{LineIndicator, NormalizedLine};
 
+/// Call convention mode set by a `>> CALL-CONVENTION` compiler directive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallConvDirectiveKind {
+    /// Default/dynamic COBOL call convention (`COBOL` / `DYNAMIC` / `EXTERN` / `STDCALL`).
+    DynamicOrOther,
+    /// `>> CALL-CONVENTION STATIC` convention (`syn_misc/0059`).
+    Static,
+}
+
 /// Precomputed reserved-word alias, removal, and unsupported-reservation table for [`crate::parser::Parser`].
 #[derive(Debug, Clone, Default)]
 pub(crate) struct WordDirectiveTable {
@@ -15,6 +24,12 @@ pub(crate) struct WordDirectiveTable {
     pub(crate) unreserved_syms: BTreeSet<SymbolId>,
     /// User-added reserved words with no grammar support (`RESERVE "cat"` / `ADDRSV "cat"`).
     pub(crate) unsupported_reserved_syms: BTreeSet<SymbolId>,
+    /// Ordered `(byte_offset, AssignModifier)` overrides from `$SET ASSIGN "EXTERNAL"` / `"DYNAMIC"`.
+    pub(crate) assign_directives: Vec<(u32, crate::ast::AssignModifier)>,
+    /// Ordered `(byte_offset, is_binary)` overrides from `$SET COMP-1(BINARY)` / `$SET COMP1 "float"`.
+    pub(crate) comp1_directives: Vec<(u32, bool)>,
+    /// Ordered `(byte_offset, CallConvDirectiveKind)` overrides from `>> CALL-CONVENTION`.
+    pub(crate) call_conv_directives: Vec<(u32, CallConvDirectiveKind)>,
 }
 
 impl WordDirectiveTable {
@@ -33,9 +48,10 @@ impl WordDirectiveTable {
         sink: &mut DiagnosticSink,
     ) -> Result<Self> {
         let mut table = Self::default();
-        let mut base_reserved = dialect.reserved_words.clone();
+        let mut base_reserved = DialectConfig::for_dialect(dialect.base_dialect).reserved_words;
         extend_core_grammar_words(&mut base_reserved);
-        let mut active_reserved = base_reserved.clone();
+        let mut active_reserved = dialect.reserved_words.clone();
+        extend_core_grammar_words(&mut active_reserved);
 
         for w in &dialect.explicit_not_reserved_words {
             active_reserved.remove(w);
@@ -83,6 +99,10 @@ impl WordDirectiveTable {
                         interner,
                         sink,
                     )?;
+                } else if let Some(conv_kind) = parse_call_convention_directive(trimmed) {
+                    table
+                        .call_conv_directives
+                        .push((ln.span.start.as_u32(), conv_kind));
                 } else if is_quoted_source_format_directive(trimmed) {
                     sink.emit(Diagnostic::error(
                         DiagnosticCode::E0003Syntax,
@@ -241,6 +261,40 @@ impl WordDirectiveTable {
                     self.unsupported_reserved_syms.remove(&sym);
                     self.word_aliases.remove(&sym);
                 }
+            }
+            "ASSIGN" => {
+                let mode_tok = args
+                    .iter()
+                    .find(|t| *t != "=")
+                    .map(|s| s.to_ascii_uppercase());
+                if let Some(m) = mode_tok {
+                    if m == "EXTERNAL" {
+                        self.assign_directives
+                            .push((span.start.as_u32(), crate::ast::AssignModifier::External));
+                    } else if m == "DYNAMIC" {
+                        self.assign_directives
+                            .push((span.start.as_u32(), crate::ast::AssignModifier::Dynamic));
+                    }
+                }
+            }
+            "COMP-1" | "COMP1" => {
+                let mode_tok = args
+                    .iter()
+                    .find(|t| !matches!(t.as_str(), "=" | "(" | ")"))
+                    .map(|s| s.to_ascii_uppercase());
+                if let Some(m) = mode_tok {
+                    if m == "BINARY" {
+                        self.comp1_directives.push((span.start.as_u32(), true));
+                    } else if m == "FLOAT" {
+                        self.comp1_directives.push((span.start.as_u32(), false));
+                    }
+                }
+            }
+            "NOBINARY-COMP-1" | "NO-BINARY-COMP-1" => {
+                self.comp1_directives.push((span.start.as_u32(), false));
+            }
+            "BINARY-COMP-1" => {
+                self.comp1_directives.push((span.start.as_u32(), true));
             }
             _ => {}
         }
@@ -418,6 +472,26 @@ enum PairRule {
     Substitute,
     /// Re-point existing reserved word `lhs` to existing reserved word `rhs` (`MAKESYN`).
     MakeSyn,
+}
+
+/// Parses `>> [CALL-CONVENTION] <mode>` on a normalized line when present.
+///
+/// # Arguments
+///
+/// * `s` - Trimmed line code.
+#[must_use]
+fn parse_call_convention_directive(s: &str) -> Option<CallConvDirectiveKind> {
+    let after_chevrons = s.strip_prefix(">>")?.trim_start();
+    let rest = after_chevrons.get(..15)?;
+    if !rest.eq_ignore_ascii_case("CALL-CONVENTION") {
+        return None;
+    }
+    let tail = after_chevrons.get(15..)?.trim().trim_end_matches('.');
+    if tail.eq_ignore_ascii_case("STATIC") {
+        Some(CallConvDirectiveKind::Static)
+    } else {
+        Some(CallConvDirectiveKind::DynamicOrOther)
+    }
 }
 
 /// Strips a case-insensitive `>>COBOL-WORDS` prefix (with optional whitespace after `>>`).

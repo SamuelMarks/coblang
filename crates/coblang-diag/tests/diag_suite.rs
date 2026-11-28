@@ -180,6 +180,11 @@ fn warning_policy_cli_state_machine_coverage() -> Result<()> {
     pol.apply_cli_flag("-Wno-error")?;
     assert_eq!(
         pol.classify(WarningGroup::Archaic),
+        Some(DiagnosticSeverity::Error)
+    );
+    pol.apply_cli_flag("-Wno-error=archaic")?;
+    assert_eq!(
+        pol.classify(WarningGroup::Archaic),
         Some(DiagnosticSeverity::Warning)
     );
     assert_eq!(
@@ -216,12 +221,13 @@ fn warning_and_builtin_conf_aliases_coverage() {
         ("unfinished", WarningGroup::Unfinished),
         ("pending", WarningGroup::Unfinished),
         ("unsupported", WarningGroup::DialectExtension),
-        ("typing", WarningGroup::StrictTyping),
+        ("typing", WarningGroup::Typing),
+        ("strict-typing", WarningGroup::StrictTyping),
         ("segment", WarningGroup::Archaic),
         ("overlap", WarningGroup::Overlap),
         ("possible-overlap", WarningGroup::PossibleOverlap),
         ("linkage", WarningGroup::ImplicitDefine),
-        ("goto-section", WarningGroup::Unreachable),
+        ("goto-section", WarningGroup::GotoSection),
     ] {
         assert_eq!(WarningGroup::from_flag_name(alias), Some(grp));
     }
@@ -386,7 +392,7 @@ fn diagnostic_sink_span_error_propagation_coverage() -> Result<()> {
 /// Exercises all 11 `Dialect` presets and `.conf` key/value/include parsing & error branches.
 #[test]
 fn dialect_config_presets_and_conf_parser_coverage() -> Result<()> {
-    for d in [
+    let dialects = [
         Dialect::Default,
         Dialect::Cobol85,
         Dialect::Cobol2002,
@@ -398,7 +404,8 @@ fn dialect_config_presets_and_conf_parser_coverage() -> Result<()> {
         Dialect::Bs2000,
         Dialect::Acu,
         Dialect::XOpen,
-    ] {
+    ];
+    for d in dialects {
         let cfg = DialectConfig::for_dialect(d);
         assert_eq!(cfg.base_dialect, d);
         assert!(cfg.reserved_words.contains("MOVE"));
@@ -418,7 +425,9 @@ text-column: 80
 word-length: 61
 pic-length: 38
 reserved: MY-VERB*
+reserved: MY-HARD-VERB
 reserved: ALIAS=MOVE
+reserved: CTX-ALIAS*=MOVE
 reserved: *
 not-reserved: ALTER
 binary-byteorder: native
@@ -466,9 +475,7 @@ stop-literal-statement: error
     assert_eq!(cfg.text_column, 80);
     assert_eq!(cfg.max_word_length, 61);
     assert_eq!(cfg.max_pic_digits, 38);
-    assert!(cfg.reserved_words.contains("MY-VERB"));
-    assert!(cfg.reserved_words.contains("ALIAS"));
-    assert!(!cfg.reserved_words.contains("ALTER"));
+    verify_parsed_reserved_words(&cfg);
     assert_eq!(cfg.binary_byteorder, BinaryByteOrder::BigEndian);
     assert_eq!(cfg.binary_size, BinarySizePolicy::OneToEight);
     assert_eq!(cfg.binary_truncate, TruncationMode::TruncateToPic);
@@ -485,6 +492,21 @@ stop-literal-statement: error
         Some(&FeatureDisposition::Obsolete)
     );
     Ok(())
+}
+
+/// Asserts unconditional, context-sensitive (`*`), alias, and unreserved word sets on `cfg`.
+///
+/// # Arguments
+///
+/// * `cfg` - Loaded [`DialectConfig`] under test.
+fn verify_parsed_reserved_words(cfg: &DialectConfig) {
+    assert!(!cfg.reserved_words.contains("MY-VERB"));
+    assert!(cfg.explicit_reserved_words.contains("MY-VERB*"));
+    assert!(cfg.reserved_words.contains("MY-HARD-VERB"));
+    assert!(cfg.reserved_words.contains("ALIAS"));
+    assert!(!cfg.reserved_words.contains("CTX-ALIAS"));
+    assert!(cfg.explicit_reserved_words.contains("CTX-ALIAS*=MOVE"));
+    assert!(!cfg.reserved_words.contains("ALTER"));
 }
 
 /// Exercises all error branches in `DialectConfig::load_conf_text` and `apply_conf_key_value`.
@@ -602,6 +624,7 @@ fn m9_bounds_odoslide_and_colseq_conf_coverage() -> Result<()> {
     assert_eq!(bc.subscript, BoundCheckToggle::Disabled);
 
     let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    assert!(cfg.is_intrinsic_enabled("ABS"));
     cfg.apply_conf_key_value("odoslide", "yes", "<test>", 1)?;
     assert_eq!(cfg.odo_slide, OdoSlidePolicy::SlideVariablyLocated);
     cfg.apply_conf_key_value("odoslide", "no", "<test>", 1)?;
@@ -765,5 +788,89 @@ fn intrinsic_cli_flags_and_sink_downgrade_coverage() -> Result<()> {
     );
     lcfg.apply_conf_key_value("relax-syntax-checks", "yes", "<test>", 1)?;
     lcfg.apply_conf_key_value("relax-syntax-checks", "no", "<test>", 1)?;
+    Ok(())
+}
+
+/// Closes remaining branches in `warning.rs` and `dialect_conf.rs`.
+#[test]
+fn dialect_conf_and_warning_remaining_branches_coverage() -> Result<()> {
+    let mut wp = WarningPolicy::new();
+    assert_eq!(
+        wp.classify(WarningGroup::ConstantNumlitExpression),
+        Some(DiagnosticSeverity::Warning)
+    );
+    assert!(wp.apply_cli_flag("-Wfatal-errors=extra").is_err());
+    wp.apply_cli_flag("-Wno-typing")?;
+    wp.apply_cli_flag("-Wno-constant-expression")?;
+    wp.apply_cli_flag("-Wconstant-expression")?;
+    wp.apply_cli_flag("-Werror")?;
+    assert_eq!(
+        wp.classify(WarningGroup::Obsolete),
+        Some(DiagnosticSeverity::Error)
+    );
+
+    assert!(DialectConfig::is_reserved_in_any_dialect("MOVE"));
+    assert!(DialectConfig::is_reserved_in_any_dialect("TYPEDEF"));
+    assert!(!DialectConfig::is_reserved_in_any_dialect("USER-FIELD-XYZ"));
+
+    let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    assert!(cfg.is_intrinsic_enabled("ABS"));
+    assert!(
+        cfg.load_conf_text(
+            "# comments only\n",
+            "empty.conf",
+            &mut |_| Ok(String::new())
+        )
+        .is_err()
+    );
+    cfg.load_conf_text(
+        "include \"default.conf\"\ninclude \"sub.conf\"\n",
+        "top.conf",
+        &mut |p| match p {
+            "default.conf" => Ok(String::new()),
+            _ => Ok(String::from("tab-width: 8,16\n")),
+        },
+    )?;
+    assert_eq!(cfg.tab_stops, vec![8, 16]);
+    assert!(
+        cfg.load_conf_text("include \"custom_empty.conf\"\n", "t2.conf", &mut |_| Ok(
+            String::new()
+        ))
+        .is_ok()
+    );
+    assert!(
+        cfg.apply_conf_key_value("tab-width", "0", "<t>", 1)
+            .is_err()
+    );
+    assert!(
+        cfg.apply_conf_key_value("tab-width", "65", "<t>", 1)
+            .is_err()
+    );
+
+    for v in ["ebcdic", "ascii"] {
+        cfg.apply_conf_key_value("default-file-colseq", v, "<t>", 1)?;
+    }
+    assert!(
+        cfg.apply_conf_key_value("default-file-colseq", "bad", "<t>", 1)
+            .is_err()
+    );
+    for v in ["mf", "gc", "default"] {
+        cfg.apply_conf_key_value("file-format", v, "<t>", 1)?;
+    }
+    assert!(
+        cfg.apply_conf_key_value("file-format", "bad", "<t>", 1)
+            .is_err()
+    );
+    cfg.apply_conf_key_value("system-name", "SYS1, , SYS\\ TWO", "<t>", 1)?;
+    for v in ["yes", "no"] {
+        cfg.apply_conf_key_value("recursive-check", v, "<t>", 1)?;
+    }
+    assert!(
+        cfg.apply_conf_key_value("recursive-check", "bad", "<t>", 1)
+            .is_err()
+    );
+    cfg.apply_reserved_words_spec("=RHS,LHS=,*=RHS,*,WORD");
+    cfg.apply_not_reserved_words_spec(" ,*,ALTER");
+    cfg.apply_conf_key_value("defaultbyte", "X", "<t>", 1)?;
     Ok(())
 }

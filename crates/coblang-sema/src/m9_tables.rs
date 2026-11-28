@@ -453,19 +453,34 @@ fn emit_binary_search_all(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
+    let has_declared_keys = !own_dim.keys.is_empty();
+    if !has_declared_keys {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(parts.span),
+            String::from("SEARCH ALL requires KEY phrase"),
+        ));
+    }
     let Some((when_cond_ast, when_body_ast)) = parts.when_arms.first() else {
         return;
     };
-    let key_targets = match_search_all_keys(&own_dim.keys, when_cond_ast, ctx);
-    if key_targets.is_empty() {
-        out.push(HirStmt::Move {
-            src: const_int_expr("1", parts.span, ctx),
-            dst: primary_idx.clone(),
-            span: parts.span,
-        });
-        emit_serial_search_loop(parts, primary_idx, None, count_expr, matched_pl, out, ctx);
-        return;
-    }
+    let key_match = match_search_all_keys(&own_dim.keys, when_cond_ast, ctx);
+    let key_targets = match key_match {
+        SearchAllKeyMatch::LeadingPrefix(targets) => targets,
+        SearchAllKeyMatch::SecondaryKeyOnly | SearchAllKeyMatch::NoDeclaredKey => {
+            emit_search_all_non_key_fallback(
+                parts,
+                when_cond_ast,
+                has_declared_keys && matches!(key_match, SearchAllKeyMatch::NoDeclaredKey),
+                primary_idx,
+                count_expr,
+                matched_pl,
+                out,
+                ctx,
+            );
+            return;
+        }
+    };
 
     let one = const_int_expr("1", parts.span, ctx);
     let two = const_u32_expr(2, parts.span, ctx);
@@ -542,6 +557,98 @@ fn emit_binary_search_all(
         cycle_step: Vec::new(),
         span: parts.span,
     });
+}
+
+/// Emits the serial-scan fallback and `SEARCH ALL` key-comparison diagnostics when `WHEN` does not constrain `own_dim.keys`.
+///
+/// # Arguments
+///
+/// * `parts` - [`SearchStmtParts`] AST components.
+/// * `when_cond_ast` - Primary `WHEN` [`Condition`] of the `SEARCH ALL` statement.
+/// * `has_declared_keys` - Whether the searched `OCCURS` table declared `ASCENDING`/`DESCENDING KEY`.
+/// * `primary_idx` - Primary `INDEXED BY` place.
+/// * `count_expr` - Active table occurrence count expression.
+/// * `matched_pl` - `0`/`1` match-found flag place.
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Unit lowering context.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal fallback helper threading lowered places and condition state cleanly"
+)]
+fn emit_search_all_non_key_fallback(
+    parts: &SearchStmtParts<'_>,
+    when_cond_ast: &Condition,
+    has_declared_keys: bool,
+    primary_idx: &HirPlace,
+    count_expr: HirExpr,
+    matched_pl: &HirPlace,
+    out: &mut Vec<HirStmt>,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    let errs_before = ctx.sink.error_count();
+    crate::typecheck::validate_condition_diagnostics_with_folding(
+        when_cond_ast,
+        (ctx.scope, ctx.symtab),
+        &ctx.layout.items,
+        &ctx.layout.conditions_88,
+        ctx.dialect.constant_folding,
+        ctx.interner,
+        ctx.sink,
+    );
+    out.push(HirStmt::Move {
+        src: const_int_expr("1", parts.span, ctx),
+        dst: primary_idx.clone(),
+        span: parts.span,
+    });
+    emit_serial_search_loop(parts, primary_idx, None, count_expr, matched_pl, out, ctx);
+    if has_declared_keys && ctx.sink.error_count() == errs_before {
+        let cond_span = crate::m13_exceptions::condition_span(when_cond_ast);
+        let msg = if search_all_cond_references_any_field(when_cond_ast) {
+            "SEARCH ALL requires comparision of KEY field"
+        } else {
+            "invalid SEARCH ALL condition"
+        };
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(cond_span),
+            String::from(msg),
+        ));
+    }
+}
+
+/// Returns `true` when `cond` references at least one data item or level-`88` condition-name (`syn_misc/0131`).
+///
+/// # Arguments
+///
+/// * `cond` - Candidate `SEARCH ALL` `WHEN` [`Condition`].
+#[must_use]
+fn search_all_cond_references_any_field(cond: &Condition) -> bool {
+    match cond {
+        Condition::ConditionRef(_) => true,
+        Condition::And { lhs, rhs, .. } | Condition::Or { lhs, rhs, .. } => {
+            search_all_cond_references_any_field(lhs) || search_all_cond_references_any_field(rhs)
+        }
+        Condition::Not { inner, .. } => search_all_cond_references_any_field(inner),
+        Condition::Relation { subject, rhs, .. } => {
+            matches!(subject, Expr::Data(_)) || abbrev_rhs_references_any_field(rhs)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when an [`AbbrevRhs`] subtree contains any `Expr::Data(_)` operand.
+///
+/// # Arguments
+///
+/// * `rhs` - Right-hand [`AbbrevRhs`] subtree.
+#[must_use]
+fn abbrev_rhs_references_any_field(rhs: &AbbrevRhs) -> bool {
+    match rhs {
+        AbbrevRhs::Leaf { object, .. } => matches!(object, Expr::Data(_)),
+        AbbrevRhs::Binary {
+            lhs, rhs: right, ..
+        } => abbrev_rhs_references_any_field(lhs) || abbrev_rhs_references_any_field(right),
+    }
 }
 
 /// Builds the lexicographic `low = idx + 1` / `high = idx - 1` cascade for `SEARCH ALL`.
@@ -643,6 +750,16 @@ fn build_binary_key_cascade(
     tie_branch
 }
 
+/// Classification of `WHEN` equality constraints against declared `SEARCH ALL` keys.
+enum SearchAllKeyMatch {
+    /// One or more leading declared `KEY` items are constrained (`binary search` legal).
+    LeadingPrefix(Vec<(HirTableKey, HirExpr)>),
+    /// A non-leading declared `KEY` item is constrained (`serial fallback` without key error).
+    SecondaryKeyOnly,
+    /// No declared `KEY` item is constrained (`emit key error` when `has_declared_keys`).
+    NoDeclaredKey,
+}
+
 /// Extracts leading `(HirTableKey, target_hir_expr)` equality constraints from a `SEARCH ALL` `WHEN` condition.
 ///
 /// # Arguments
@@ -654,7 +771,7 @@ fn match_search_all_keys(
     declared_keys: &[HirTableKey],
     cond: &Condition,
     ctx: &mut UnitLowerCtx<'_>,
-) -> Vec<(HirTableKey, HirExpr)> {
+) -> SearchAllKeyMatch {
     let mut eq_pairs = Vec::new();
     collect_search_eq_conjuncts(declared_keys, cond, &mut eq_pairs, ctx);
     let mut matched = Vec::new();
@@ -665,7 +782,13 @@ fn match_search_all_keys(
             break;
         }
     }
-    matched
+    if !matched.is_empty() {
+        SearchAllKeyMatch::LeadingPrefix(matched)
+    } else if !eq_pairs.is_empty() {
+        SearchAllKeyMatch::SecondaryKeyOnly
+    } else {
+        SearchAllKeyMatch::NoDeclaredKey
+    }
 }
 
 /// Recursively collects `(key_item_id, target_expr)` pairs from `AND`-connected `WHEN` equality conjuncts.

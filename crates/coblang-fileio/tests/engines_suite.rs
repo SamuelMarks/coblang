@@ -1175,6 +1175,7 @@ fn verify_relative_closed_and_edge_roundtrip(
     assert_eq!(rel.close(CloseDisposition::Normal).as_str(), "00");
 
     assert_eq!(rel.open(p_rel, OpenMode::Input).as_str(), "00");
+    assert_eq!(rel.positioned_slot(), None);
     assert_eq!(rel.write_keyed(3, b"NO").status.as_str(), "48");
     assert_eq!(rel.start(StartRelation::Equal, 0).as_str(), "23");
     assert_eq!(rel.start(StartRelation::Equal, 99).as_str(), "23");
@@ -1189,6 +1190,7 @@ fn verify_relative_closed_and_edge_roundtrip(
             .as_str(),
         "00"
     );
+    assert_eq!(rel.positioned_slot(), Some(2));
     assert_eq!(
         rel.read_sequential(ReadDirection::Next, ReadLockPolicy::DefaultLock)
             .status

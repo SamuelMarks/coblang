@@ -78,6 +78,19 @@ pub(crate) fn lower_accept_stmt(
         HirAcceptTarget::Place(pl)
     };
 
+    if let AcceptSource::InputDevice(Some(dev_sym)) = source {
+        crate::special_names_hir::validate_accept_display_device(
+            *dev_sym,
+            crate::special_names_hir::DeviceIoDirection::AcceptInput,
+            ctx.scope,
+            ctx.symtab,
+            ctx.dialect,
+            ctx.interner,
+            span,
+            ctx.sink,
+        );
+    }
+
     let (on_exception, not_on_exception) = lower_event_handlers(handlers, ctx);
     if let AcceptSource::EnvironmentVar(env_expr) = source {
         let (env_hir, _) = lower_expr_with_cat(env_expr, ctx);
@@ -275,11 +288,15 @@ pub(crate) fn lower_string_stmt(
         })
     });
 
-    let ptr_pl = pointer.and_then(|p_ref| {
-        let pl = resolve_place(p_ref, ctx)?;
-        validate_int_counter_or_pointer(&pl, static_into_len, "POINTER", p_ref.span, ctx);
-        Some(pl)
-    });
+    let ptr_pl = if into_opt.is_some() {
+        pointer.and_then(|p_ref| {
+            let pl = resolve_place(p_ref, ctx)?;
+            validate_int_counter_or_pointer(&pl, static_into_len, "POINTER", p_ref.span, ctx);
+            Some(pl)
+        })
+    } else {
+        None
+    };
     let (on_overflow, not_on_overflow) = lower_event_handlers(handlers, ctx);
 
     if let Some(into_pl) = into_opt {
@@ -332,8 +349,12 @@ pub(crate) fn lower_unstring_stmt(
     }
 
     let mut targets = Vec::with_capacity(parts.targets.len());
+    let mut all_into_ok = true;
     for t in parts.targets {
         let into_opt = resolve_place(&t.into, ctx);
+        if into_opt.is_none() {
+            all_into_ok = false;
+        }
         let delim_in = t
             .delimiter_in
             .as_ref()
@@ -352,11 +373,15 @@ pub(crate) fn lower_unstring_stmt(
         }
     }
 
-    let pointer = parts.pointer.and_then(|pr| {
-        let pl = resolve_place(pr, ctx)?;
-        validate_int_counter_or_pointer(&pl, static_src_len, "POINTER", pr.span, ctx);
-        Some(pl)
-    });
+    let pointer = if all_into_ok {
+        parts.pointer.and_then(|pr| {
+            let pl = resolve_place(pr, ctx)?;
+            validate_int_counter_or_pointer(&pl, static_src_len, "POINTER", pr.span, ctx);
+            Some(pl)
+        })
+    } else {
+        None
+    };
     let tallying = parts.tallying.and_then(|tr| {
         let pl = resolve_place(tr, ctx)?;
         validate_int_counter_or_pointer(&pl, None, "TALLYING", tr.span, ctx);
@@ -378,26 +403,128 @@ pub(crate) fn lower_unstring_stmt(
     }
 }
 
-/// Validates and lowers an `INSPECT` statement into one or more [`HirStmt::Inspect`] nodes.
+/// Emits `invalid target for TALLYING/REPLACING/CONVERTING` diagnostics on `operations` (`syn_misc/0081`).
 ///
 /// # Arguments
 ///
-/// * `target` - Inspected field reference.
-/// * `operations` - Ordered `TALLYING`, `REPLACING`, and `CONVERTING` operations.
+/// * `operations` - Ordered `INSPECT` operations.
+/// * `include_tallying` - Whether `TALLYING` is also rejected (e.g. non-field file connector target).
 /// * `span` - Statement span.
-/// * `out` - Output [`HirStmt`] accumulator.
 /// * `ctx` - Unit lowering context.
+fn emit_invalid_inspect_target_diags(
+    operations: &[InspectOperation],
+    include_tallying: bool,
+    span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    if include_tallying
+        && operations
+            .iter()
+            .any(|op| matches!(op, InspectOperation::Tallying { .. }))
+    {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(span),
+            String::from("invalid target for TALLYING"),
+        ));
+    }
+    if operations
+        .iter()
+        .any(|op| matches!(op, InspectOperation::Replacing { .. }))
+    {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(span),
+            String::from("invalid target for REPLACING"),
+        ));
+    }
+    if operations
+        .iter()
+        .any(|op| matches!(op, InspectOperation::Converting { .. }))
+    {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(span),
+            String::from("invalid target for CONVERTING"),
+        ));
+    }
+}
+
+/// Resolves or materializes the [`HirPlace`] inspected by an `INSPECT` statement.
+///
+/// # Arguments
+///
+/// * `target` - Inspected field or expression.
+/// * `operations` - Ordered `INSPECT` operations.
+/// * `span` - Statement span.
+/// * `out` - Output [`HirStmt`] accumulator for temporary `MOVE` staging.
+/// * `ctx` - Unit lowering context.
+fn resolve_inspect_target_place(
+    target: &Expr,
+    operations: &[InspectOperation],
+    span: SourceSpan,
+    out: &mut Vec<HirStmt>,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> Option<HirPlace> {
+    if let Expr::Data(dref) = target {
+        let resolved = resolve_place(dref, ctx);
+        if let Some(ref tpl) = resolved {
+            check_display_usage_type(&tpl.effective_ty, "INSPECT", dref.span, ctx);
+        } else {
+            emit_invalid_inspect_target_diags(operations, true, span, ctx);
+        }
+        return resolved;
+    }
+    let has_replace = operations
+        .iter()
+        .any(|op| matches!(op, InspectOperation::Replacing { .. }));
+    let has_convert = operations
+        .iter()
+        .any(|op| matches!(op, InspectOperation::Converting { .. }));
+    emit_invalid_inspect_target_diags(operations, false, span, ctx);
+    if has_replace || has_convert {
+        return None;
+    }
+    let (src_hir, _cat) = lower_expr_with_cat(target, ctx);
+    let byte_len = match &src_hir {
+        HirExpr::M12Call(call) => call.return_ty.static_byte_size().max(1),
+        HirExpr::Const {
+            value: HirConstValue::Bytes(bytes),
+            ..
+        } => u32::try_from(bytes.len()).unwrap_or(1).max(1),
+        HirExpr::Place(pl) => pl.effective_ty.static_byte_size().max(1),
+        _ => 1,
+    };
+    let tmp_ty = HirType::Alphanumeric {
+        byte_len,
+        justified: coblang_hir::JustifiedSpec::Left,
+    };
+    let tmp_pl = crate::m8_flow::alloc_temp_place(tmp_ty, target.span(), ctx);
+    out.push(HirStmt::Move {
+        src: src_hir,
+        dst: tmp_pl.clone(),
+        span: target.span(),
+    });
+    Some(tmp_pl)
+}
+
+/// Lowers a COBOL `INSPECT` statement (`TALLYING`, `REPLACING`, and `CONVERTING` clauses) into [`HirStmt::Inspect`].
+///
+/// # Arguments
+///
+/// * `target` - Inspected target [`Expr`] (data item, file connector record, or intrinsic call).
+/// * `operations` - Ordered [`InspectOperation`] clauses on the statement.
+/// * `span` - Statement source span.
+/// * `out` - Output [`HirStmt`] accumulator.
+/// * `ctx` - Active [`UnitLowerCtx`].
 pub(crate) fn lower_inspect_stmt(
-    target: &DataRef,
+    target: &Expr,
     operations: &[InspectOperation],
     span: SourceSpan,
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
-    let target_opt = resolve_place(target, ctx);
-    if let Some(ref tpl) = target_opt {
-        check_display_usage_type(&tpl.effective_ty, "INSPECT", target.span, ctx);
-    }
+    let target_opt = resolve_inspect_target_place(target, operations, span, out, ctx);
 
     let mut counters: Vec<HirPlace> = Vec::new();
     let mut tallies: Vec<HirInspectTallyClause> = Vec::new();
@@ -411,26 +538,15 @@ pub(crate) fn lower_inspect_stmt(
                 qualifier,
                 pattern,
                 bounds,
-            } => {
-                let pat_hir = pattern.as_ref().map(|p| lower_inspect_operand(p, ctx));
-                let window = lower_inspect_bounds(bounds, ctx);
-                if let Some(c_pl) = resolve_place(counter, ctx) {
-                    let c_idx = counters
-                        .iter()
-                        .position(|existing| existing == &c_pl)
-                        .unwrap_or_else(|| {
-                            let idx = counters.len();
-                            counters.push(c_pl);
-                            idx
-                        });
-                    tallies.push(HirInspectTallyClause {
-                        counter_idx: c_idx,
-                        qualifier: map_inspect_qualifier(*qualifier),
-                        pattern: pat_hir,
-                        window,
-                    });
-                }
-            }
+            } => lower_inspect_tally_clause(
+                counter,
+                *qualifier,
+                pattern.as_ref(),
+                bounds,
+                &mut counters,
+                &mut tallies,
+                ctx,
+            ),
             InspectOperation::Replacing {
                 qualifier,
                 pattern,
@@ -439,6 +555,9 @@ pub(crate) fn lower_inspect_stmt(
             } => {
                 let pat_hir = pattern.as_ref().map(|p| lower_inspect_operand(p, ctx));
                 let by_hir = lower_inspect_operand(by, ctx);
+                if let Some(ref ph) = pat_hir {
+                    validate_replacing_lengths(ph, &by_hir, span, ctx);
+                }
                 let window = lower_inspect_bounds(bounds, ctx);
                 replaces.push(HirInspectReplaceClause {
                     qualifier: map_inspect_qualifier(*qualifier),
@@ -450,7 +569,7 @@ pub(crate) fn lower_inspect_stmt(
             InspectOperation::Converting { from, to, bounds } => {
                 let from_hir = lower_inspect_operand(from, ctx);
                 let to_hir = lower_inspect_operand(to, ctx);
-                validate_converting_lengths(&from_hir, &to_hir, to.span(), ctx);
+                validate_converting_lengths(&from_hir, &to_hir, span, ctx);
                 let window = lower_inspect_bounds(bounds, ctx);
                 converts.push((from_hir, to_hir, window));
             }
@@ -481,6 +600,65 @@ pub(crate) fn lower_inspect_stmt(
             })),
             span,
         })));
+    }
+}
+
+/// Validates and lowers a single `INSPECT ... TALLYING` clause into `counters` and `tallies`.
+///
+/// # Arguments
+///
+/// * `counter` - Counter [`DataRef`] incremented by matches.
+/// * `qualifier` - `CHARACTERS` / `ALL` / `LEADING` / `TRAILING` [`InspectQualifier`].
+/// * `pattern` - Optional pattern [`Expr`] (`None` for `CHARACTERS`).
+/// * `bounds` - `BEFORE`/`AFTER INITIAL` [`InspectBound`] window clauses.
+/// * `counters` - Deduplicated counter [`HirPlace`] list.
+/// * `tallies` - Lowered [`HirInspectTallyClause`] accumulator.
+/// * `ctx` - Active [`UnitLowerCtx`].
+fn lower_inspect_tally_clause(
+    counter: &DataRef,
+    qualifier: InspectQualifier,
+    pattern: Option<&Expr>,
+    bounds: &[InspectBound],
+    counters: &mut Vec<HirPlace>,
+    tallies: &mut Vec<HirInspectTallyClause>,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    if let Some(c_pl) = resolve_place(counter, ctx) {
+        if !matches!(
+            c_pl.effective_ty.category(),
+            DataCategory::Numeric | DataCategory::Index
+        ) {
+            let lbl = ctx
+                .interner
+                .resolve_original(counter.name.base)
+                .unwrap_or("counter");
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
+                Some(counter.span),
+                format!("'{lbl}' is not numeric"),
+            ));
+        }
+        let pat_hir = pattern.map(|p| lower_inspect_operand(p, ctx));
+        let window = lower_inspect_bounds(bounds, ctx);
+        let c_idx = counters
+            .iter()
+            .position(|existing| existing == &c_pl)
+            .unwrap_or_else(|| {
+                let idx = counters.len();
+                counters.push(c_pl);
+                idx
+            });
+        tallies.push(HirInspectTallyClause {
+            counter_idx: c_idx,
+            qualifier: map_inspect_qualifier(qualifier),
+            pattern: pat_hir,
+            window,
+        });
+    } else {
+        if let Some(p) = pattern {
+            let _ = lower_inspect_operand(p, ctx);
+        }
+        let _ = lower_inspect_bounds(bounds, ctx);
     }
 }
 
@@ -534,6 +712,33 @@ fn eval_const_hir_int(expr: &HirExpr, interner: &SymbolInterner) -> Option<u32> 
     eval_signed_hir_int(expr, interner).and_then(|v| u32::try_from(v).ok())
 }
 
+/// Validates that `INSPECT ... REPLACING pat BY by` operands have compatible static character lengths (`syn_misc/0015`).
+///
+/// # Arguments
+///
+/// * `pat_hir` - Lowered `REPLACING` pattern expression.
+/// * `by_hir` - Lowered `BY` replacement expression.
+/// * `span` - Statement span.
+/// * `ctx` - Unit lowering context.
+fn validate_replacing_lengths(
+    pat_hir: &HirExpr,
+    by_hir: &HirExpr,
+    span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    let pat_len = static_inspect_source_len(pat_hir, ctx.interner);
+    let by_len = static_inspect_operand_len(by_hir, ctx.interner);
+    if let (Some(plen), Some(blen)) = (pat_len, by_len)
+        && plen != blen
+    {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(span),
+            String::from("REPLACING operands incompatible"),
+        ));
+    }
+}
+
 /// Validates that `INSPECT ... CONVERTING from TO to` operands have equal character lengths when statically determinable.
 ///
 /// # Arguments
@@ -549,18 +754,36 @@ fn validate_converting_lengths(
     ctx: &mut UnitLowerCtx<'_>,
 ) {
     if let (Some(flen), Some(tlen)) = (
-        static_inspect_operand_len(from_hir, ctx.interner),
+        static_inspect_source_len(from_hir, ctx.interner),
         static_inspect_operand_len(to_hir, ctx.interner),
     ) && flen != tlen
     {
         ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,
             Some(span),
-            format!(
-                "`INSPECT ... CONVERTING` operands incompatible (`{flen}` vs `{tlen}` characters)"
-            ),
+            String::from("CONVERTING operands incompatible"),
         ));
     }
+}
+
+/// Computes the static character/byte length of an `INSPECT` source/pattern operand (treating figurative constants as 1 byte).
+///
+/// # Arguments
+///
+/// * `expr` - Lowered [`HirExpr`].
+/// * `interner` - Symbol interner.
+#[must_use]
+fn static_inspect_source_len(expr: &HirExpr, interner: &SymbolInterner) -> Option<u32> {
+    if matches!(
+        expr,
+        HirExpr::Const {
+            value: HirConstValue::Figurative(_),
+            ..
+        }
+    ) {
+        return Some(1);
+    }
+    static_inspect_operand_len(expr, interner)
 }
 
 /// Computes the static character/byte length of a non-figurative `INSPECT` operand when statically known.
@@ -623,6 +846,12 @@ pub(crate) fn lower_transform_stmt(
             })),
             span,
         })));
+    } else {
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(span),
+            String::from("invalid target for TRANSFORM"),
+        ));
     }
 }
 
@@ -633,6 +862,25 @@ pub(crate) fn lower_transform_stmt(
 /// * `expr` - AST operand expression.
 /// * `ctx` - Unit lowering context.
 fn lower_inspect_operand(expr: &Expr, ctx: &mut UnitLowerCtx<'_>) -> HirExpr {
+    if let Expr::Literal { atom, span } = expr
+        && let Some(sym) = match atom {
+            coblang_syntax::ast::ValueAtom::Integer(s)
+            | coblang_syntax::ast::ValueAtom::Float(s) => Some(*s),
+            coblang_syntax::ast::ValueAtom::Decimal { digits, .. } => Some(*digits),
+            _ => None,
+        }
+    {
+        let lit_txt = ctx.interner.resolve_original(sym).unwrap_or("literal");
+        ctx.sink.emit(Diagnostic::error(
+            DiagnosticCode::E0008TypeMismatch,
+            Some(*span),
+            format!("{lit_txt} is not an alphanumeric literal"),
+        ));
+        return HirExpr::Const {
+            value: HirConstValue::Bytes(vec![b' ']),
+            span: *span,
+        };
+    }
     if let Expr::Data(dref) = expr
         && dref.modifier == DataRefModifier::Plain
         && dref.name.qualifiers.is_empty()

@@ -46,6 +46,8 @@ pub struct ProcedureHeader {
     pub chaining_params: Vec<SymbolId>,
     /// Optional `RETURNING` / `GIVING` target item symbol.
     pub returning: Option<SymbolId>,
+    /// Source span when `RETURNING OMITTED` / `RETURNING NOTHING` was explicitly specified.
+    pub returning_omitted: Option<SourceSpan>,
 }
 
 /// Monitored subject in a `USE FOR DEBUGGING ON ...` declarative clause (NIST `DB` module).
@@ -178,6 +180,14 @@ pub enum BinaryOp {
     BitOr,
     /// Bitwise `B-XOR`.
     BitXor,
+    /// Bitwise logical left shift (`B-LEFT` / `B-SHIFT-L`).
+    BitShiftLeft,
+    /// Bitwise logical right shift (`B-RIGHT` / `B-SHIFT-R`).
+    BitShiftRight,
+    /// Bitwise circular left rotate (`B-SHIFT-LC`).
+    BitRotateLeft,
+    /// Bitwise circular right rotate (`B-SHIFT-RC`).
+    BitRotateRight,
 }
 
 /// Unary arithmetic or bitwise operator in [`Expr::Unary`].
@@ -505,13 +515,15 @@ pub struct EventHandlers {
     pub not_on_event: Vec<Stmt>,
 }
 
-/// `CORRESPONDING` / `CORR` mode on `MOVE`, `ADD`, and `SUBTRACT`.
+/// `CORRESPONDING` / `CORR` / `TABLE` mode on `MOVE`, `ADD`, and `SUBTRACT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CorrespondingMode {
     /// Standard elementary/group operation.
     Standard,
     /// `CORRESPONDING` / `CORR` by-name group operation.
     Corresponding,
+    /// Unimplemented `ADD TABLE` / `SUBTRACT TABLE` table-slice operation (`syn_misc/0090`).
+    Table,
 }
 
 /// `CALL` / `INVOKE` actual argument (`BY REFERENCE/CONTENT/VALUE expr` or `OMITTED`).
@@ -949,8 +961,10 @@ pub enum InitializeFillerMode {
 pub enum InitializeValueMode {
     /// Category default (`0` / `SPACES`).
     CategoryDefault,
-    /// `ALL TO VALUE` / `TO VALUE` restores Data Division `VALUE` clauses across all categories.
+    /// `ALL TO VALUE` / `TO VALUE` restores Data Division `VALUE` clauses across all categories (skipping unvalued items).
     DefinedValue,
+    /// `ALL TO VALUE THEN TO DEFAULT` restores `VALUE` clauses and resets unvalued items to category defaults.
+    DefinedValueThenDefault,
     /// `<category> [DATA] TO VALUE` restores Data Division `VALUE` clauses only for one category.
     CategoryDefinedValue(SymbolId),
 }
@@ -1116,6 +1130,13 @@ pub enum Stmt {
         /// Source span.
         span: SourceSpan,
     },
+    /// `ENTRY FOR GO [TO] name` jumpable label extension.
+    EntryForGoTo {
+        /// Entry label symbol.
+        entry_name: SymbolId,
+        /// Source span.
+        span: SourceSpan,
+    },
     /// `EVALUATE subject [ALSO ...] WHEN ... [WHEN OTHER ...] END-EVALUATE`
     Evaluate {
         /// Evaluated subjects.
@@ -1165,6 +1186,15 @@ pub enum Stmt {
     GoTo {
         /// Target procedure names (0 for `ALTER`able bare `GO TO.`, 1 for unconditional, N for `DEPENDING ON`).
         targets: Vec<QualifiedName>,
+        /// Optional 1-based `DEPENDING ON` selector expression.
+        depending_on: Option<Expr>,
+        /// Source span.
+        span: SourceSpan,
+    },
+    /// `GO [TO] ENTRY name ... [DEPENDING [ON] expr]` jump extension.
+    GoToEntry {
+        /// Target `(entry_name, span)` pairs.
+        targets: Vec<(SymbolId, SourceSpan)>,
         /// Optional 1-based `DEPENDING ON` selector expression.
         depending_on: Option<Expr>,
         /// Source span.
@@ -1664,12 +1694,14 @@ impl Stmt {
             | Self::Display { span, .. }
             | Self::Divide { span, .. }
             | Self::Entry { span, .. }
+            | Self::EntryForGoTo { span, .. }
             | Self::Evaluate { span, .. }
             | Self::Exhibit { span, .. }
             | Self::Exit { span, .. }
             | Self::Free { span, .. }
             | Self::Generate { span, .. }
             | Self::GoTo { span, .. }
+            | Self::GoToEntry { span, .. }
             | Self::Goback { span, .. }
             | Self::If { span, .. }
             | Self::Initialize { span, .. }
@@ -1978,13 +2010,18 @@ pub enum WriteHandlerKind {
     InvalidKey,
 }
 
-/// `STOP RUN [RETURNING expr]` vs obsolete `STOP literal`.
+/// `STOP RUN [RETURNING expr]` vs obsolete `STOP literal` / `STOP identifier`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StopKind {
     /// `STOP RUN [RETURNING / WITH NORMAL|ERROR STATUS expr]`.
     Run(Option<Expr>),
-    /// Obsolete `STOP literal` operator pause.
-    Literal(Expr),
+    /// Obsolete `STOP literal` / `STOP identifier` operator pause.
+    Literal {
+        /// Pause literal or identifier operand.
+        expr: Expr,
+        /// Span of the lookahead token immediately following `expr`.
+        next_tok_span: SourceSpan,
+    },
 }
 
 /// Period-terminated COBOL sentence (`stmt ... .`).

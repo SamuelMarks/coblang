@@ -214,8 +214,10 @@ enum PrevQuoteState {
 enum DivPhase {
     /// Inside `CONTROL DIVISION` (`SUBSTITUTION` / `DEFAULT SECTION`).
     Control,
-    /// Inside `IDENTIFICATION DIVISION` (`AUTHOR.` prose allowed).
+    /// Inside `IDENTIFICATION DIVISION` header area.
     Ident,
+    /// Inside an `IDENTIFICATION DIVISION` comment-entry paragraph (`AUTHOR.` / `SECURITY.` / `REMARKS.`).
+    IdentComment,
     /// Inside `ENVIRONMENT DIVISION` (`SELECT` checked).
     Env,
     /// Inside `DATA DIVISION` (`01` / `77` checked).
@@ -376,6 +378,7 @@ pub fn normalize_text(
     let mut out: Vec<NormalizedLine> = Vec::new();
     let mut byte_cursor: u32 = 0;
     let mut active_debug = debug_policy;
+    let mut prev_was_debugging = false;
     let mut div_phase = DivPhase::Ident;
     let mut fixed_cont_state: (usize, usize) = (0, 0);
     let mut free_dash_span: Option<SourceSpan> = None;
@@ -431,7 +434,7 @@ pub fn normalize_text(
                 prev_quote,
                 meta.active_format,
                 debug_policy,
-                &mut active_debug,
+                (&mut active_debug, &mut prev_was_debugging),
                 &mut div_phase,
                 (meta.active_area_check, sink),
             );
@@ -567,9 +570,20 @@ fn try_consume_format_meta_line(
     }
     if try_consume_set_sourceformat(
         expanded,
-        loc.1,
+        loc,
         (default_right_col, dialect_cfg),
         meta,
+        out,
+        sink,
+    ) {
+        return true;
+    }
+    if try_consume_source_directive(
+        expanded,
+        loc,
+        (default_right_col, dialect_cfg),
+        meta,
+        out,
         sink,
     ) {
         return true;
@@ -619,7 +633,7 @@ fn check_prev_fixed_quote(
     active_format: ActiveRefFormat,
     out: &[NormalizedLine],
 ) -> PrevQuoteState {
-    if div_phase != DivPhase::Ident
+    if !matches!(div_phase, DivPhase::Ident | DivPhase::IdentComment)
         && matches!(
             active_format,
             ActiveRefFormat::Fixed { .. }
@@ -747,7 +761,7 @@ fn dispatch_line_by_format(
 /// * `prev_quote` - Whether the preceding line left an unclosed string quote.
 /// * `active_format` - Active [`ActiveRefFormat`].
 /// * `debug_policy` - Base [`DebugLinePolicy`].
-/// * `active_debug` - Mutable active [`DebugLinePolicy`].
+/// * `debug_state` - Mutable `(active_debug, prev_was_debugging)` state.
 /// * `div_phase` - Mutable [`DivPhase`] tracker.
 /// * `area_and_sink` - `(area_check_mode, sink)` pair.
 fn post_process_normalized_tail(
@@ -755,10 +769,11 @@ fn post_process_normalized_tail(
     prev_quote: PrevQuoteState,
     active_format: ActiveRefFormat,
     debug_policy: DebugLinePolicy,
-    active_debug: &mut DebugLinePolicy,
+    debug_state: (&mut DebugLinePolicy, &mut bool),
     div_phase: &mut DivPhase,
     area_and_sink: (AreaCheckMode, &mut DiagnosticSink),
 ) {
+    let (active_debug, prev_was_debugging) = debug_state;
     let (area_check, sink) = area_and_sink;
     if prev_quote == PrevQuoteState::Unclosed {
         sink.emit(Diagnostic::error(
@@ -767,7 +782,7 @@ fn post_process_normalized_tail(
             String::from("continuation character `-` expected in column 7"),
         ));
     }
-    update_active_debug_policy(&last.code, debug_policy, active_debug);
+    update_active_debug_policy(&last.code, debug_policy, active_debug, prev_was_debugging);
     if matches!(
         active_format,
         ActiveRefFormat::Fixed { .. }
@@ -829,34 +844,35 @@ fn try_consume_block_comment(
     false
 }
 
-/// Updates `active_debug` when a unit header or `DEBUGGING MODE` clause appears on `code`.
+/// Updates `active_debug` when a unit header or `DEBUGGING MODE` clause appears across lines.
 ///
 /// # Arguments
 ///
 /// * `code` - Normalized non-comment code text on the line.
 /// * `base_policy` - Initial CLI [`DebugLinePolicy`].
 /// * `active_debug` - Mutable per-unit active [`DebugLinePolicy`].
+/// * `prev_was_debugging` - Tracks whether the immediately preceding word was `"DEBUGGING"`.
 fn update_active_debug_policy(
     code: &str,
     base_policy: DebugLinePolicy,
     active_debug: &mut DebugLinePolicy,
+    prev_was_debugging: &mut bool,
 ) {
     let words: Vec<String> = code
-        .split(|c: char| c.is_ascii_whitespace() || c == '.')
+        .split(|c: char| c.is_ascii_whitespace() || matches!(c, '.' | ',' | ';'))
         .filter(|w| !w.is_empty())
         .map(str::to_ascii_uppercase)
         .collect();
-    if words
-        .iter()
-        .any(|w| matches!(w.as_str(), "PROGRAM-ID" | "FUNCTION-ID" | "CLASS-ID"))
-    {
-        *active_debug = base_policy;
-    }
-    if words
-        .windows(2)
-        .any(|pair| matches!(pair, [a, b] if a == "DEBUGGING" && b == "MODE"))
-    {
-        *active_debug = DebugLinePolicy::CompileDebugLines;
+    for w in &words {
+        if matches!(w.as_str(), "PROGRAM-ID" | "FUNCTION-ID" | "CLASS-ID") {
+            *active_debug = base_policy;
+            *prev_was_debugging = false;
+        } else if *prev_was_debugging && w == "MODE" {
+            *active_debug = DebugLinePolicy::CompileDebugLines;
+            *prev_was_debugging = false;
+        } else {
+            *prev_was_debugging = w == "DEBUGGING";
+        }
     }
 }
 
@@ -880,7 +896,7 @@ fn detect_initial_format(
             continue;
         }
         let leading_spaces = expanded.chars().take_while(|&c| c == ' ').count();
-        if leading_spaces >= 6 && (trimmed.starts_with("*>") || trimmed.starts_with(">>")) {
+        if leading_spaces >= 6 && trimmed.starts_with(">>") {
             continue;
         }
         if has_fixed_sequence_digits(&expanded) {
@@ -1028,17 +1044,20 @@ fn extract_set_directive_payload(expanded_line: &str) -> Option<&str> {
 /// # Arguments
 ///
 /// * `expanded_line` - Tab-expanded source line.
-/// * `span` - Directive [`SourceSpan`].
+/// * `loc` - `(line_no, span)` pair.
 /// * `ctx` - `(fixed_col, dialect_cfg)` tuple.
 /// * `meta` - Mutable [`FormatMetaState`].
+/// * `out` - Output [`NormalizedLine`] buffer (receives residual token on malformed literal).
 /// * `sink` - [`DiagnosticSink`] receiving `SOURCEFORMAT` validation errors/warnings.
 fn try_consume_set_sourceformat(
     expanded_line: &str,
-    span: SourceSpan,
+    loc: (u32, SourceSpan),
     ctx: (usize, &DialectConfig),
     meta: &mut FormatMetaState,
+    out: &mut Vec<NormalizedLine>,
     sink: &mut DiagnosticSink,
 ) -> bool {
+    let (line_no, span) = loc;
     let (fixed_col, dialect_cfg) = ctx;
     let Some(set_body) = extract_set_directive_payload(expanded_line) else {
         return false;
@@ -1076,8 +1095,29 @@ fn try_consume_set_sourceformat(
             ));
         }
     }
-    apply_parsed_sourceformat_arg(arg_raw, span, (fixed_col, dialect_cfg), meta, sink);
+    if apply_parsed_sourceformat_arg(arg_raw, span, (fixed_col, dialect_cfg), meta, sink)
+        == SourceFormatArgStatus::UnclosedLiteral
+    {
+        out.push(NormalizedLine {
+            line_no,
+            sequence: String::new(),
+            indicator: LineIndicator::NormalSpace,
+            zone: MarginZone::AreaB,
+            code: String::from("\"\""),
+            span,
+            listing_control: None,
+        });
+    }
     true
+}
+
+/// Outcome of validating a `$SET SOURCEFORMAT` / `>>SET SOURCEFORMAT` argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceFormatArgStatus {
+    /// Argument was consumed cleanly (valid or diagnosed unknown option).
+    Consumed,
+    /// Argument had a mismatched or unterminated quote delimiter.
+    UnclosedLiteral,
 }
 
 /// Validates and applies the argument token following `$SET SOURCEFORMAT` or `>>SET SOURCEFORMAT`.
@@ -1095,7 +1135,7 @@ fn apply_parsed_sourceformat_arg(
     ctx: (usize, &DialectConfig),
     meta: &mut FormatMetaState,
     sink: &mut DiagnosticSink,
-) {
+) -> SourceFormatArgStatus {
     let (fixed_col, dialect_cfg) = ctx;
     let body = arg_raw
         .get(..2)
@@ -1115,6 +1155,11 @@ fn apply_parsed_sourceformat_arg(
         sink.emit(Diagnostic::error(
             DiagnosticCode::E0001Preprocessor,
             Some(span),
+            String::from("syntax error, unexpected Variable, expecting Literal"),
+        ));
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0001Preprocessor,
+            Some(span),
             String::from("invalid SOURCEFORMAT directive option"),
         ));
         sink.emit(Diagnostic::error(
@@ -1122,7 +1167,7 @@ fn apply_parsed_sourceformat_arg(
             Some(span),
             format!("unterminated SOURCEFORMAT literal `{inner}`"),
         ));
-        return;
+        return SourceFormatArgStatus::UnclosedLiteral;
     }
 
     let raw_opt = if (first == '(' && last == ')') || first == DQ || first == SQ {
@@ -1145,9 +1190,103 @@ fn apply_parsed_sourceformat_arg(
             format!("invalid SOURCEFORMAT directive option '{raw_opt}'"),
         ));
     }
+    SourceFormatArgStatus::Consumed
 }
 
-/// Checks for `>>SOURCE [FORMAT] [IS] <fmt>` or multi-option `$SET ... SOURCEFORMAT"<fmt>"`.
+/// Consumes and validates standalone `>>SOURCE [FORMAT] [IS] <option>` directives.
+///
+/// # Arguments
+///
+/// * `expanded_line` - Tab-expanded line without trailing CR/LF.
+/// * `loc` - `(line_no, span)` pair.
+/// * `ctx` - `(fixed_col, dialect_cfg)` tuple.
+/// * `meta` - Mutable [`FormatMetaState`].
+/// * `out` - Output [`NormalizedLine`] buffer (receives invalid literal token when quoted).
+/// * `sink` - [`DiagnosticSink`] receiving `SOURCE` directive option errors.
+fn try_consume_source_directive(
+    expanded_line: &str,
+    loc: (u32, SourceSpan),
+    ctx: (usize, &DialectConfig),
+    meta: &mut FormatMetaState,
+    out: &mut Vec<NormalizedLine>,
+    sink: &mut DiagnosticSink,
+) -> bool {
+    let (fixed_col, dialect_cfg) = ctx;
+    let clean = strip_floating_comment(expanded_line.trim_start());
+    let trimmed = clean.trim();
+    let Some(after_chev) = trimmed.strip_prefix(">>") else {
+        return false;
+    };
+    let after_chev = after_chev.trim_start();
+    let Some(rest0) = after_chev
+        .get(..6)
+        .filter(|p| p.eq_ignore_ascii_case("SOURCE"))
+        .and_then(|_| after_chev.get(6..))
+    else {
+        return false;
+    };
+    if !rest0.is_empty() && !rest0.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let mut rest = rest0.trim().trim_end_matches('.').trim();
+    if let Some(after_fmt) = rest
+        .get(..6)
+        .filter(|p| p.eq_ignore_ascii_case("FORMAT"))
+        .and_then(|_| rest.get(6..))
+        .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+    {
+        rest = after_fmt.trim();
+    }
+    if let Some(after_is) = rest
+        .get(..2)
+        .filter(|p| p.eq_ignore_ascii_case("IS"))
+        .and_then(|_| rest.get(2..))
+        .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+    {
+        rest = after_is.trim();
+    }
+    if rest.starts_with(DQ) || rest.starts_with(SQ) {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0001Preprocessor,
+            Some(loc.1),
+            String::from("invalid SOURCE directive option"),
+        ));
+        out.push(NormalizedLine {
+            line_no: loc.0,
+            sequence: String::new(),
+            indicator: LineIndicator::NormalSpace,
+            zone: MarginZone::AreaB,
+            code: String::from(rest),
+            span: loc.1,
+            listing_control: None,
+        });
+        return true;
+    }
+    let opt = rest.split_whitespace().next().unwrap_or("");
+    if let Some((switched, area_override)) =
+        map_format_keyword(&opt.to_ascii_uppercase(), fixed_col, dialect_cfg)
+    {
+        meta.active_format = if meta.active_format == ActiveRefFormat::AutoExtended
+            && switched == ActiveRefFormat::IsoFree
+        {
+            ActiveRefFormat::AutoExtended
+        } else {
+            switched
+        };
+        if let Some(ac) = area_override {
+            meta.active_area_check = ac;
+        }
+    } else {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0001Preprocessor,
+            Some(loc.1),
+            format!("invalid SOURCE directive option '{opt}'"),
+        ));
+    }
+    true
+}
+
+/// Checks for multi-option `$SET ... SOURCEFORMAT"<fmt>"` directives.
 ///
 /// # Arguments
 ///
@@ -1160,18 +1299,6 @@ fn detect_inline_format_directive(
     fixed_col: usize,
     dialect_cfg: &DialectConfig,
 ) -> Option<(ActiveRefFormat, Option<AreaCheckMode>)> {
-    let trimmed = strip_floating_comment(expanded_line.trim_start());
-    let upper = trimmed.trim().to_ascii_uppercase();
-    if let Some(rest) = upper
-        .strip_prefix(">>SOURCE")
-        .or_else(|| upper.strip_prefix(">> SOURCE"))
-    {
-        for word in rest.split(|c: char| !c.is_ascii_alphanumeric()) {
-            if let Some(mapped) = map_format_keyword(word, fixed_col, dialect_cfg) {
-                return Some(mapped);
-            }
-        }
-    }
     if let Some(set_body) = extract_dollar_set_payload(expanded_line) {
         let up_set = strip_floating_comment(set_body).to_ascii_uppercase();
         if let Some(idx) = up_set.find("SOURCEFORMAT") {
@@ -1467,6 +1594,13 @@ fn check_fixed_area_placement(
         .unwrap_or(rest.len());
     let second_upper = rest.get(..second_len).unwrap_or("").to_ascii_uppercase();
 
+    if *div_phase == DivPhase::IdentComment {
+        if zone != MarginZone::AreaA {
+            return;
+        }
+        *div_phase = DivPhase::Ident;
+    }
+
     if second_upper == "DIVISION"
         && matches!(
             first_upper.as_str(),
@@ -1488,6 +1622,17 @@ fn check_fixed_area_placement(
                 sink,
             );
         }
+        return;
+    }
+
+    if *div_phase == DivPhase::Ident
+        && zone == MarginZone::AreaA
+        && matches!(
+            first_upper.as_str(),
+            "AUTHOR" | "INSTALLATION" | "DATE-WRITTEN" | "DATE-COMPILED" | "SECURITY" | "REMARKS"
+        )
+    {
+        *div_phase = DivPhase::IdentComment;
         return;
     }
 
@@ -1527,20 +1672,103 @@ fn check_fixed_area_placement(
             }
         }
         DivPhase::Procedure => {
-            if zone == MarginZone::AreaA
-                && second_upper != "SECTION"
-                && is_procedure_statement_verb(&first_upper)
-            {
-                emit_area_check_diagnostic(
-                    area_check,
-                    span,
-                    String::from("start of statement in Area A"),
-                    sink,
-                );
+            if zone == MarginZone::AreaA {
+                check_procedure_area_a(code, &first_upper, &second_upper, area_check, span, sink);
             }
         }
-        DivPhase::Ident => {}
+        DivPhase::Ident | DivPhase::IdentComment => {}
     }
+}
+
+/// Enforces Area A placement restrictions inside `PROCEDURE DIVISION`.
+///
+/// # Arguments
+///
+/// * `code` - Normalized non-comment code payload on the line.
+/// * `first_upper` - Uppercase leading token on the line.
+/// * `second_upper` - Uppercase second token on the line.
+/// * `area_check` - Active [`AreaCheckMode`] policy.
+/// * `span` - [`SourceSpan`] of the line.
+/// * `sink` - [`DiagnosticSink`] receiving placement diagnostics.
+fn check_procedure_area_a(
+    code: &str,
+    first_upper: &str,
+    second_upper: &str,
+    area_check: AreaCheckMode,
+    span: SourceSpan,
+    sink: &mut DiagnosticSink,
+) {
+    if code.trim_start().starts_with('.') {
+        emit_area_check_diagnostic(
+            area_check,
+            span,
+            String::from("separator period in Area A"),
+            sink,
+        );
+    } else if first_upper == "ENTRY" {
+        emit_area_check_diagnostic(
+            area_check,
+            span,
+            String::from("ENTRY should not start in Area A"),
+            sink,
+        );
+    } else if is_end_scope_terminator(first_upper) {
+        emit_area_check_diagnostic(
+            area_check,
+            span,
+            format!("{first_upper} should not start in Area A"),
+            sink,
+        );
+    } else if second_upper != "SECTION" && is_procedure_statement_verb(first_upper) {
+        emit_area_check_diagnostic(
+            area_check,
+            span,
+            String::from("start of statement in Area A"),
+            sink,
+        );
+    }
+}
+
+/// Returns `true` when `upper` is a COBOL `END-*` statement scope terminator forbidden in Area A.
+///
+/// # Arguments
+///
+/// * `upper` - Uppercase leading token on the line.
+#[must_use]
+fn is_end_scope_terminator(upper: &str) -> bool {
+    matches!(
+        upper,
+        "END-ACCEPT"
+            | "END-ADD"
+            | "END-CALL"
+            | "END-CHAIN"
+            | "END-COMPUTE"
+            | "END-DELETE"
+            | "END-DISPLAY"
+            | "END-DIVIDE"
+            | "END-EVALUATE"
+            | "END-EXEC"
+            | "END-IF"
+            | "END-INVOKE"
+            | "END-JSON"
+            | "END-MULTIPLY"
+            | "END-PERFORM"
+            | "END-READ"
+            | "END-RECEIVE"
+            | "END-RETURN"
+            | "END-REWRITE"
+            | "END-SEARCH"
+            | "END-SEND"
+            | "END-START"
+            | "END-STRING"
+            | "END-SUBTRACT"
+            | "END-SYNC"
+            | "END-TRY"
+            | "END-UNSTRING"
+            | "END-WAIT"
+            | "END-WRITE"
+            | "END-XML"
+    )
 }
 
 /// Returns `true` when `upper` is a COBOL `PROCEDURE DIVISION` statement verb forbidden in Area A.

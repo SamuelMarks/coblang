@@ -143,7 +143,7 @@ enum ActiveSeriesCollector {
     Bytes(Vec<Vec<u8>>),
 }
 
-/// Single re-entrant intrinsic evaluation frame on [`M12ProcessState::frames`].
+/// Single re-entrant intrinsic evaluation frame on [`M12ThreadState::frames`].
 #[derive(Debug)]
 struct M12EvalFrame {
     /// Positive `IntrinsicId::to_abi_code()`, or negative extension code (`-1..-5`).
@@ -158,6 +158,8 @@ struct M12EvalFrame {
     location: String,
     /// Staged arguments in positional order.
     args: Vec<StagedM12Arg>,
+    /// Recycled byte-argument buffers avoiding per-call heap allocations.
+    spare_bufs: Vec<Vec<u8>>,
     /// Open `ALL` table-slice collector, if currently inside `series_begin..series_end`.
     open_series: Option<ActiveSeriesCollector>,
     /// Whether ISO/IEC 1989:2023 / `gcobol` dialect mode is active for this call.
@@ -179,18 +181,52 @@ struct ActiveModuleEntry {
     source_file: String,
 }
 
-/// Process-wide Milestone M12 evaluation frames, PRNG/UUID4 state, arena ring, module stack, and UDF registry.
-struct M12ProcessState {
+/// Thread-local Milestone M12 evaluation frames and pinned byte-slice arena ring.
+struct M12ThreadState {
     /// Nested intrinsic evaluation frames.
     frames: Vec<M12EvalFrame>,
+    /// Pooled frame allocations recycled across sequential intrinsic evaluations.
+    spare_frames: Vec<M12EvalFrame>,
+    /// Pinned byte-slice ring keeping returned `*const u8` pointers valid across multi-operand statements.
+    arena_ring: Vec<Vec<u8>>,
+    /// Next overwrite cursor in `arena_ring` (`0..ARENA_RING_SLOTS`).
+    arena_cursor: usize,
+}
+
+impl Default for M12ThreadState {
+    /// Initializes an empty [`M12ThreadState`] with pre-allocated frame and arena capacity.
+    fn default() -> Self {
+        Self {
+            frames: Vec::with_capacity(4),
+            spare_frames: Vec::with_capacity(4),
+            arena_ring: Vec::with_capacity(ARENA_RING_SLOTS),
+            arena_cursor: 0,
+        }
+    }
+}
+
+thread_local! {
+    /// Thread-local M12 intrinsic evaluation stack and result arena.
+    static M12_TLS: std::cell::RefCell<Option<M12ThreadState>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Executes `f` with exclusive access to the calling thread's [`M12ThreadState`].
+///
+/// # Arguments
+///
+/// * `f` - Closure mutating [`M12ThreadState`].
+#[inline]
+fn with_m12_tls<R>(f: impl FnOnce(&mut M12ThreadState) -> R) -> R {
+    M12_TLS.with_borrow_mut(|opt| f(opt.get_or_insert_with(M12ThreadState::default)))
+}
+
+/// Process-wide Milestone M12 PRNG/UUID4 state, module stack, and UDF registry.
+struct M12ProcessState {
     /// Deterministic `FUNCTION RANDOM` state.
     rng: RandomGenerator,
     /// `FUNCTION UUID4` entropy state.
     uuid_gen: Uuid4Generator,
-    /// Pinned byte-slice ring keeping returned `*const u8` pointers valid across multi-operand statements.
-    arena_ring: Vec<Box<[u8]>>,
-    /// Next overwrite cursor in `arena_ring` (`0..ARENA_RING_SLOTS`).
-    arena_cursor: usize,
     /// Active call stack of `(module_id, root_module_id, source_file)` frames.
     module_stack: Vec<ActiveModuleEntry>,
     /// Mapping from nested `PROGRAM-ID` to outermost enclosing compilation-unit `PROGRAM-ID`.
@@ -205,11 +241,8 @@ impl Default for M12ProcessState {
     /// Initializes an empty [`M12ProcessState`] with seeded PRNG, `UUIDv4`, and compile timestamp.
     fn default() -> Self {
         Self {
-            frames: Vec::new(),
             rng: RandomGenerator::new(),
             uuid_gen: Uuid4Generator::from_system_clock(),
-            arena_ring: Vec::with_capacity(ARENA_RING_SLOTS),
-            arena_cursor: 0,
             module_stack: Vec::new(),
             nested_root_map: BTreeMap::new(),
             udf_registry: BTreeMap::new(),
@@ -234,8 +267,10 @@ fn lock_m12() -> MutexGuard<'static, M12ProcessState> {
 
 /// Resets transient M12 evaluation frames, PRNG seed, and module stack on `cob_tidy` (preserving static `udf_registry`).
 pub fn reset_m12_state() {
+    with_m12_tls(|tls| {
+        tls.frames.clear();
+    });
     let mut st = lock_m12();
-    st.frames.clear();
     st.rng = RandomGenerator::new();
     st.module_stack.clear();
 }
@@ -244,28 +279,47 @@ pub fn reset_m12_state() {
 ///
 /// # Arguments
 ///
-/// * `st` - Locked [`M12ProcessState`].
+/// * `tls` - Calling thread's [`M12ThreadState`].
 /// * `bytes` - Result byte vector (`empty` returns `(non-null dangling, 0)`).
-fn pin_arena_bytes(st: &mut M12ProcessState, bytes: Vec<u8>) -> (*const u8, i64) {
+fn pin_arena_bytes(tls: &mut M12ThreadState, bytes: Vec<u8>) -> (*const u8, i64) {
     if bytes.is_empty() {
         return (std::ptr::NonNull::<u8>::dangling().as_ptr(), 0);
     }
     let len_i64 = i64::try_from(bytes.len()).unwrap_or(0);
-    let boxed: Box<[u8]> = bytes.into_boxed_slice();
-    let ptr = boxed.as_ptr();
-    if st.arena_ring.len() < ARENA_RING_SLOTS {
-        st.arena_ring.push(boxed);
+    let ptr = bytes.as_ptr();
+    if tls.arena_ring.len() < ARENA_RING_SLOTS {
+        tls.arena_ring.push(bytes);
     } else {
-        let idx = st.arena_cursor % ARENA_RING_SLOTS;
-        for (i, slot) in st.arena_ring.iter_mut().enumerate() {
-            if i == idx {
-                *slot = boxed;
-                break;
-            }
-        }
-        st.arena_cursor = st.arena_cursor.wrapping_add(1);
+        let idx = tls.arena_cursor % ARENA_RING_SLOTS;
+        let _ = tls.arena_ring.get_mut(idx).map(|slot| *slot = bytes);
+        tls.arena_cursor = tls.arena_cursor.wrapping_add(1);
     }
     (ptr, len_i64)
+}
+
+/// Decodes a raw `(ptr, len)` C slice as UTF-8 into `out` in-place, writing `default` if invalid/null.
+///
+/// # Arguments
+///
+/// * `ptr` - Raw byte pointer.
+/// * `len` - Byte length.
+/// * `default` - Fallback string when `(ptr, len)` is null or empty.
+/// * `out` - Destination `String` buffer (cleared and populated in place).
+///
+/// # Safety
+///
+/// Non-zero `(ptr, len)` must reference readable bytes when non-null.
+#[expect(unsafe_code, reason = "Internal helper wrapping read_raw_slice.")]
+unsafe fn decode_c_utf8_into(ptr: *const u8, len: usize, default: &str, out: &mut String) {
+    out.clear();
+    // SAFETY: Forwarded from caller preconditions.
+    match unsafe { read_raw_slice(ptr, len, "m12_abi", "utf8") } {
+        Ok(b) if !b.is_empty() => match core::str::from_utf8(b) {
+            Ok(s) => out.push_str(s),
+            Err(_) => out.push_str(&String::from_utf8_lossy(b)),
+        },
+        _ => out.push_str(default),
+    }
 }
 
 /// Decodes a raw `(ptr, len)` C slice as UTF-8, returning `default` if invalid/null.
@@ -279,13 +333,12 @@ fn pin_arena_bytes(st: &mut M12ProcessState, bytes: Vec<u8>) -> (*const u8, i64)
 /// # Safety
 ///
 /// Non-zero `(ptr, len)` must reference readable bytes when non-null.
-#[expect(unsafe_code, reason = "Internal helper wrapping read_raw_slice.")]
+#[expect(unsafe_code, reason = "Internal helper wrapping decode_c_utf8_into.")]
 unsafe fn decode_c_utf8_or(ptr: *const u8, len: usize, default: &str) -> String {
+    let mut out = String::new();
     // SAFETY: Forwarded from caller preconditions.
-    match unsafe { read_raw_slice(ptr, len, "m12_abi", "utf8") } {
-        Ok(b) if !b.is_empty() => String::from_utf8_lossy(b).into_owned(),
-        _ => String::from(default),
-    }
+    unsafe { decode_c_utf8_into(ptr, len, default, &mut out) };
+    out
 }
 
 /// Pushes `(module_id, source_file)` onto the active module reflection stack on unit entry.
@@ -468,17 +521,32 @@ pub extern "C" fn coblang_rt_m12_begin(abi_code: i32, dec_is_comma: i32) -> i32 
     } else {
         DecimalPointKind::Period
     };
-    lock_m12().frames.push(M12EvalFrame {
-        abi_code,
-        dec_point,
-        currency_sign: String::from("$"),
-        collating_ranks: None,
-        location: String::new(),
-        args: Vec::new(),
-        open_series: None,
-        iso2023_mode: false,
-        nat_ebcdic_mode: false,
-        display_nat_le: false,
+    with_m12_tls(|tls| {
+        let mut frame = tls.spare_frames.pop().unwrap_or_else(|| M12EvalFrame {
+            abi_code: 0,
+            dec_point: DecimalPointKind::Period,
+            currency_sign: String::with_capacity(4),
+            collating_ranks: None,
+            location: String::with_capacity(64),
+            args: Vec::with_capacity(4),
+            spare_bufs: Vec::with_capacity(4),
+            open_series: None,
+            iso2023_mode: false,
+            nat_ebcdic_mode: false,
+            display_nat_le: false,
+        });
+        frame.abi_code = abi_code;
+        frame.dec_point = dec_point;
+        frame.currency_sign.clear();
+        frame.currency_sign.push('$');
+        frame.collating_ranks = None;
+        frame.location.clear();
+        frame.args.clear();
+        frame.open_series = None;
+        frame.iso2023_mode = false;
+        frame.nat_ebcdic_mode = false;
+        frame.display_nat_le = false;
+        tls.frames.push(frame);
     });
     0
 }
@@ -510,8 +578,6 @@ pub unsafe extern "C" fn coblang_rt_m12_set_context(
     loc_ptr: *const u8,
     loc_len: usize,
 ) -> i32 {
-    // SAFETY: Forwarded from caller preconditions.
-    let curr_s = unsafe { decode_c_utf8_or(curr_ptr, curr_len, "$") };
     let coll_opt = if coll_len == 256 && !coll_ptr.is_null() {
         let mut buf = [0_u8; 256];
         // SAFETY: Validated non-null `coll_ptr` and `coll_len == 256` above.
@@ -520,14 +586,24 @@ pub unsafe extern "C" fn coblang_rt_m12_set_context(
     } else {
         None
     };
-    // SAFETY: Forwarded from caller preconditions.
-    let loc_s = unsafe { decode_c_utf8_or(loc_ptr, loc_len, "") };
 
-    if let Some(frame) = lock_m12().frames.last_mut() {
-        frame.currency_sign = curr_s;
-        frame.collating_ranks = coll_opt;
-        frame.location = loc_s;
-    }
+    with_m12_tls(|tls| {
+        if let Some(frame) = tls.frames.last_mut() {
+            // SAFETY: Forwarded from caller preconditions.
+            unsafe { decode_c_utf8_into(curr_ptr, curr_len, "$", &mut frame.currency_sign) };
+            frame.collating_ranks = coll_opt;
+            // SAFETY: Forwarded from caller preconditions.
+            unsafe { decode_c_utf8_into(loc_ptr, loc_len, "", &mut frame.location) };
+        } else {
+            // Validate slices even when no active frame exists so invalid pointers are safely exercised.
+            let mut scratch = String::new();
+            // SAFETY: Forwarded from caller preconditions.
+            unsafe {
+                decode_c_utf8_into(curr_ptr, curr_len, "$", &mut scratch);
+                decode_c_utf8_into(loc_ptr, loc_len, "", &mut scratch);
+            }
+        }
+    });
     0
 }
 
@@ -543,14 +619,15 @@ pub extern "C" fn coblang_rt_m12_pop_dec_arg() -> i32 {
             .pop_decimal()
             .unwrap_or(FixedDecimal::ZERO)
     });
-    let mut m12 = lock_m12();
-    if let Some(frame) = m12.frames.last_mut() {
-        if let Some(ActiveSeriesCollector::Numeric(vec)) = &mut frame.open_series {
-            vec.push(val);
-        } else {
-            frame.args.push(StagedM12Arg::Decimal(val));
+    with_m12_tls(|tls| {
+        if let Some(frame) = tls.frames.last_mut() {
+            if let Some(ActiveSeriesCollector::Numeric(vec)) = &mut frame.open_series {
+                vec.push(val);
+            } else {
+                frame.args.push(StagedM12Arg::Decimal(val));
+            }
         }
-    }
+    });
     0
 }
 
@@ -581,36 +658,48 @@ pub unsafe extern "C" fn coblang_rt_m12_push_bytes_arg(
     else {
         return -1;
     };
-    let arg = if tag == BytesArgTag::PointerSlot {
-        let addr = raw
-            .get(..8)
-            .and_then(|b| <[u8; 8]>::try_from(b).ok())
-            .map_or(0_usize, usize::from_ne_bytes);
-        StagedM12Arg::RawPointer(addr)
-    } else if cat_code == 4 {
-        let mut swapped = Vec::with_capacity(raw.len());
-        for pair in raw.as_chunks::<2>().0 {
-            swapped.push(pair[1]);
-            swapped.push(pair[0]);
+    with_m12_tls(|tls| {
+        if let Some(frame) = tls.frames.last_mut() {
+            if tag == BytesArgTag::PointerSlot {
+                let addr = raw
+                    .get(..8)
+                    .and_then(|b| <[u8; 8]>::try_from(b).ok())
+                    .map_or(0_usize, usize::from_ne_bytes);
+                frame.args.push(StagedM12Arg::RawPointer(addr));
+            } else if cat_code == 4 {
+                let mut swapped = frame
+                    .spare_bufs
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(raw.len()));
+                swapped.clear();
+                swapped.reserve(raw.len());
+                for pair in raw.as_chunks::<2>().0 {
+                    swapped.push(pair[1]);
+                    swapped.push(pair[0]);
+                }
+                if let Some(&rem) = raw.as_chunks::<2>().1.first() {
+                    swapped.push(rem);
+                }
+                if let Some(ActiveSeriesCollector::Bytes(vec)) = &mut frame.open_series {
+                    vec.push(swapped);
+                } else {
+                    frame
+                        .args
+                        .push(StagedM12Arg::Bytes(swapped, BytesArgTag::NationalUtf16));
+                }
+            } else if let Some(ActiveSeriesCollector::Bytes(vec)) = &mut frame.open_series {
+                vec.push(raw.to_vec());
+            } else {
+                let mut buf = frame
+                    .spare_bufs
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(raw.len()));
+                buf.clear();
+                buf.extend_from_slice(raw);
+                frame.args.push(StagedM12Arg::Bytes(buf, tag));
+            }
         }
-        if let Some(&rem) = raw.as_chunks::<2>().1.first() {
-            swapped.push(rem);
-        }
-        StagedM12Arg::Bytes(swapped, BytesArgTag::NationalUtf16)
-    } else {
-        StagedM12Arg::Bytes(raw.to_vec(), tag)
-    };
-
-    let mut m12 = lock_m12();
-    if let Some(frame) = m12.frames.last_mut() {
-        if let (Some(ActiveSeriesCollector::Bytes(vec)), StagedM12Arg::Bytes(b, _)) =
-            (&mut frame.open_series, &arg)
-        {
-            vec.push(b.clone());
-        } else {
-            frame.args.push(arg);
-        }
-    }
+    });
     0
 }
 
@@ -635,16 +724,20 @@ pub unsafe extern "C" fn coblang_rt_m12_push_keyword_arg(ptr: *const u8, len: us
     else {
         return -1;
     };
-    let kw = String::from_utf8_lossy(raw).to_ascii_uppercase();
-    if let Some(frame) = lock_m12().frames.last_mut() {
-        match kw.as_str() {
-            "__ISO2023__" => frame.iso2023_mode = true,
-            "__NAT_EBCDIC__" => frame.nat_ebcdic_mode = true,
-            "__DISPLAY_NAT_LE__" => frame.display_nat_le = true,
-            "__M12_FULL__" => {}
-            _ => frame.args.push(StagedM12Arg::Keyword(kw)),
+    with_m12_tls(|tls| {
+        if let Some(frame) = tls.frames.last_mut() {
+            match raw {
+                b"__ISO2023__" => frame.iso2023_mode = true,
+                b"__NAT_EBCDIC__" => frame.nat_ebcdic_mode = true,
+                b"__DISPLAY_NAT_LE__" => frame.display_nat_le = true,
+                b"__M12_FULL__" => {}
+                _ => {
+                    let kw = String::from_utf8_lossy(raw).to_ascii_uppercase();
+                    frame.args.push(StagedM12Arg::Keyword(kw));
+                }
+            }
         }
-    }
+    });
     0
 }
 
@@ -655,9 +748,11 @@ pub unsafe extern "C" fn coblang_rt_m12_push_keyword_arg(ptr: *const u8, len: us
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_m12_push_omitted_arg() -> i32 {
-    if let Some(frame) = lock_m12().frames.last_mut() {
-        frame.args.push(StagedM12Arg::Omitted);
-    }
+    with_m12_tls(|tls| {
+        if let Some(frame) = tls.frames.last_mut() {
+            frame.args.push(StagedM12Arg::Omitted);
+        }
+    });
     0
 }
 
@@ -674,13 +769,15 @@ pub extern "C" fn coblang_rt_m12_push_omitted_arg() -> i32 {
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_m12_push_alg_probe(digits: i32, scale: i32, signed_flag: i32) -> i32 {
-    if let Some(frame) = lock_m12().frames.last_mut() {
-        frame.args.push(StagedM12Arg::AlgProbe {
-            digits,
-            scale,
-            signed: signed_flag != 0,
-        });
-    }
+    with_m12_tls(|tls| {
+        if let Some(frame) = tls.frames.last_mut() {
+            frame.args.push(StagedM12Arg::AlgProbe {
+                digits,
+                scale,
+                signed: signed_flag != 0,
+            });
+        }
+    });
     0
 }
 
@@ -695,13 +792,15 @@ pub extern "C" fn coblang_rt_m12_push_alg_probe(digits: i32, scale: i32, signed_
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_m12_series_begin(is_numeric: i32) -> i32 {
-    if let Some(frame) = lock_m12().frames.last_mut() {
-        frame.open_series = Some(if is_numeric != 0 {
-            ActiveSeriesCollector::Numeric(Vec::new())
-        } else {
-            ActiveSeriesCollector::Bytes(Vec::new())
-        });
-    }
+    with_m12_tls(|tls| {
+        if let Some(frame) = tls.frames.last_mut() {
+            frame.open_series = Some(if is_numeric != 0 {
+                ActiveSeriesCollector::Numeric(Vec::new())
+            } else {
+                ActiveSeriesCollector::Bytes(Vec::new())
+            });
+        }
+    });
     0
 }
 
@@ -712,14 +811,16 @@ pub extern "C" fn coblang_rt_m12_series_begin(is_numeric: i32) -> i32 {
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_m12_series_end() -> i32 {
-    if let Some(frame) = lock_m12().frames.last_mut()
-        && let Some(coll) = frame.open_series.take()
-    {
-        match coll {
-            ActiveSeriesCollector::Numeric(v) => frame.args.push(StagedM12Arg::NumericSlice(v)),
-            ActiveSeriesCollector::Bytes(v) => frame.args.push(StagedM12Arg::BytesSlice(v)),
+    with_m12_tls(|tls| {
+        if let Some(frame) = tls.frames.last_mut()
+            && let Some(coll) = frame.open_series.take()
+        {
+            match coll {
+                ActiveSeriesCollector::Numeric(v) => frame.args.push(StagedM12Arg::NumericSlice(v)),
+                ActiveSeriesCollector::Bytes(v) => frame.args.push(StagedM12Arg::BytesSlice(v)),
+            }
         }
-    }
+    });
     0
 }
 
@@ -731,22 +832,41 @@ pub extern "C" fn coblang_rt_m12_series_end() -> i32 {
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_m12_eval_to_dec() -> i32 {
-    let popped = lock_m12().frames.pop();
-    let Some(frame) = popped else {
+    let popped = with_m12_tls(|tls| tls.frames.pop());
+    let Some(mut frame) = popped else {
         with_global_runtime(|rt| rt.decimal_stack_mut().push_decimal(FixedDecimal::ZERO));
         return -1;
     };
-    let loc = frame.location.clone();
     let res = evaluate_numeric_frame(&frame);
-    match res {
+    let rc = match res {
         Ok(dec) => {
             with_global_runtime(|rt| rt.decimal_stack_mut().push_decimal(dec));
             0
         }
         Err((ec, fallback)) => {
-            note_runtime_exception(ec, "FUNCTION", &loc, true);
+            note_runtime_exception(ec, "FUNCTION", &frame.location, true);
             with_global_runtime(|rt| rt.decimal_stack_mut().push_decimal(fallback));
             1
+        }
+    };
+    recycle_frame_args(&mut frame);
+    with_m12_tls(|tls| tls.spare_frames.push(frame));
+    rc
+}
+
+/// Recycles `StagedM12Arg::Bytes` buffers into `frame.spare_bufs` and clears `frame.args`.
+///
+/// # Arguments
+///
+/// * `frame` - Completed [`M12EvalFrame`] being returned to `spare_frames`.
+fn recycle_frame_args(frame: &mut M12EvalFrame) {
+    for arg in frame.args.drain(..) {
+        if let StagedM12Arg::Bytes(mut b, _) = arg
+            && b.capacity() <= 4096
+            && frame.spare_bufs.len() < 8
+        {
+            b.clear();
+            frame.spare_bufs.push(b);
         }
     }
 }
@@ -774,8 +894,8 @@ pub unsafe extern "C" fn coblang_rt_m12_eval_bytes(
     if out_ptr.is_null() || out_len.is_null() {
         return -1;
     }
-    let popped = lock_m12().frames.pop();
-    let Some(frame) = popped else {
+    let popped = with_m12_tls(|tls| tls.frames.pop());
+    let Some(mut frame) = popped else {
         // SAFETY: Validated non-null `out_ptr` and `out_len` above.
         unsafe {
             *out_ptr = std::ptr::NonNull::<u8>::dangling().as_ptr();
@@ -783,12 +903,11 @@ pub unsafe extern "C" fn coblang_rt_m12_eval_bytes(
         }
         return -1;
     };
-    let loc = frame.location.clone();
     let disp_le = frame.display_nat_le;
     let (mut bytes, status) = match evaluate_bytes_frame(&frame) {
         Ok(b) => (b, 0),
         Err((ec, fallback)) => {
-            note_runtime_exception(ec, "FUNCTION", &loc, true);
+            note_runtime_exception(ec, "FUNCTION", &frame.location, true);
             (fallback, 1)
         }
     };
@@ -797,10 +916,11 @@ pub unsafe extern "C" fn coblang_rt_m12_eval_bytes(
             pair.swap(0, 1);
         }
     }
-    let (p, l) = {
-        let mut st = lock_m12();
-        pin_arena_bytes(&mut st, bytes)
-    };
+    recycle_frame_args(&mut frame);
+    let (p, l) = with_m12_tls(|tls| {
+        tls.spare_frames.push(frame);
+        pin_arena_bytes(tls, bytes)
+    });
     // SAFETY: Validated non-null `out_ptr` and `out_len` above.
     unsafe {
         *out_ptr = p;
@@ -914,10 +1034,7 @@ pub unsafe extern "C" fn coblang_rt_m12_apply_refmod(
         Vec::new()
     };
 
-    let (p, l) = {
-        let mut st = lock_m12();
-        pin_arena_bytes(&mut st, sliced)
-    };
+    let (p, l) = with_m12_tls(|tls| pin_arena_bytes(tls, sliced));
     // SAFETY: Validated non-null `out_ptr` and `out_len` above.
     unsafe {
         *out_ptr = p;
@@ -974,10 +1091,14 @@ fn evaluate_numeric_frame(
 ///
 /// * `dec` - Input [`FixedDecimal`].
 fn decimal_to_i64(dec: &FixedDecimal) -> Result<i64> {
-    let (tr, _) = dec.rescale(0, RoundingMode::Truncation)?;
-    tr.to_string()
-        .parse::<i64>()
-        .map_err(|_| ec_argument_function("INTEGER", tr.to_string(), "value out of i64 range"))
+    let mant = if dec.scale() == 0 {
+        dec.mantissa()
+    } else {
+        dec.rescale(0, RoundingMode::Truncation)?.0.mantissa()
+    };
+    mant.to_i128()
+        .and_then(|v| i64::try_from(v).ok())
+        .ok_or_else(|| ec_argument_function("INTEGER", dec.to_string(), "value out of i64 range"))
 }
 
 /// Extracts `StagedM12Arg::Decimal` at `idx`, parsing ASCII digits if staged as `Bytes` or defaulting to `FixedDecimal::ZERO`.
@@ -1057,11 +1178,6 @@ fn eval_core_numeric_intrinsic(id: IntrinsicId, frame: &M12EvalFrame) -> Result<
     let dec_at = |idx: usize| -> FixedDecimal { dec_arg_at(frame, idx) };
     let i64_at = |idx: usize| -> Result<i64> { decimal_to_i64(&dec_arg_at(frame, idx)) };
     let bytes_at = |idx: usize| -> &[u8] { bytes_arg_at(frame, idx) };
-    let coll_table = build_collation_bytes(frame);
-    let coll_ref = match &coll_table {
-        Some(arr) => CollatingTable::Custom(arr),
-        None => CollatingTable::NativeAscii,
-    };
 
     match id {
         IntrinsicId::Abs => Ok(math_abs(&dec_at(0))),
@@ -1105,7 +1221,12 @@ fn eval_core_numeric_intrinsic(id: IntrinsicId, frame: &M12EvalFrame) -> Result<
         }
         IntrinsicId::OrdMax => {
             if is_alpha_series_frame(&frame.args) {
-                let alpha = collect_alpha_series(&frame.args);
+                let raw_vecs =
+                    collect_collated_alpha_vecs(&frame.args, frame.collating_ranks.as_ref());
+                let alpha: Vec<AlphaSeriesArg<'_>> = raw_vecs
+                    .iter()
+                    .map(|v| AlphaSeriesArg::Scalar(v.as_slice()))
+                    .collect();
                 stats_ord_max_alpha(&alpha)
                     .map(|u| FixedDecimal::from_i64(i64::try_from(u).unwrap_or(0)))
             } else {
@@ -1116,7 +1237,12 @@ fn eval_core_numeric_intrinsic(id: IntrinsicId, frame: &M12EvalFrame) -> Result<
         }
         IntrinsicId::OrdMin => {
             if is_alpha_series_frame(&frame.args) {
-                let alpha = collect_alpha_series(&frame.args);
+                let raw_vecs =
+                    collect_collated_alpha_vecs(&frame.args, frame.collating_ranks.as_ref());
+                let alpha: Vec<AlphaSeriesArg<'_>> = raw_vecs
+                    .iter()
+                    .map(|v| AlphaSeriesArg::Scalar(v.as_slice()))
+                    .collect();
                 stats_ord_min_alpha(&alpha)
                     .map(|u| FixedDecimal::from_i64(i64::try_from(u).unwrap_or(0)))
             } else {
@@ -1257,15 +1383,26 @@ fn eval_core_numeric_intrinsic(id: IntrinsicId, frame: &M12EvalFrame) -> Result<
             Ok(FixedDecimal::from_i64(i64::try_from(n).unwrap_or(0)))
         }
         IntrinsicId::Ord => {
-            let explicit_coll = frame.args.get(1).and_then(|a| match a {
-                StagedM12Arg::Bytes(b, _) if b.len() == 256 => Some(rank_table_to_char_order(b)),
-                _ => None,
-            });
-            let eff_coll = match &explicit_coll {
+            let ranks_opt = frame
+                .args
+                .get(1)
+                .and_then(|a| match a {
+                    StagedM12Arg::Bytes(b, _) if b.len() == 256 => Some(b.as_slice()),
+                    _ => None,
+                })
+                .or(frame.collating_ranks.as_ref().map(<[u8; 256]>::as_slice));
+            if let Some(ranks) = ranks_opt
+                && let &[ch] = bytes_at(0)
+            {
+                let ord_1_based = i64::from(ranks.get(usize::from(ch)).copied().unwrap_or(ch)) + 1;
+                return Ok(FixedDecimal::from_i64(ord_1_based));
+            }
+            let coll_table = build_collation_bytes(frame);
+            let coll_ref = match &coll_table {
                 Some(arr) => CollatingTable::Custom(arr),
-                None => coll_ref,
+                None => CollatingTable::NativeAscii,
             };
-            str_ord(bytes_at(0), eff_coll).map(|u| FixedDecimal::from_i64(i64::from(u)))
+            str_ord(bytes_at(0), coll_ref).map(|u| FixedDecimal::from_i64(i64::from(u)))
         }
         IntrinsicId::FindString => {
             let mut spec = FindStringSpec::first_sensitive();
@@ -1451,11 +1588,6 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
             Err(_) => Err((ExceptionCode::EcArgumentFunction, Vec::new())),
         }
     };
-    let coll_table = build_collation_bytes(frame);
-    let coll_ref = match &coll_table {
-        Some(arr) => CollatingTable::Custom(arr),
-        None => CollatingTable::NativeAscii,
-    };
 
     match id {
         IntrinsicId::ContentOf => {
@@ -1491,15 +1623,29 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
             }
         }
         IntrinsicId::Char => {
-            let explicit_coll = frame.args.get(1).and_then(|a| match a {
-                StagedM12Arg::Bytes(b, _) if b.len() == 256 => Some(rank_table_to_char_order(b)),
-                _ => None,
-            });
-            let eff_coll = match &explicit_coll {
+            let ord_1_based = i64_at(0)?;
+            let ranks_opt = frame
+                .args
+                .get(1)
+                .and_then(|a| match a {
+                    StagedM12Arg::Bytes(b, _) if b.len() == 256 => Some(b.as_slice()),
+                    _ => None,
+                })
+                .or(frame.collating_ranks.as_ref().map(<[u8; 256]>::as_slice));
+            if let Some(ranks) = ranks_opt
+                && (1..=256).contains(&ord_1_based)
+            {
+                let target_rk = u8::try_from(ord_1_based - 1).unwrap_or(0);
+                if let Some(byte_idx) = ranks.iter().position(|&r| r == target_rk) {
+                    return Ok(vec![u8::try_from(byte_idx).unwrap_or(0)]);
+                }
+            }
+            let coll_table = build_collation_bytes(frame);
+            let coll_ref = match &coll_table {
                 Some(arr) => CollatingTable::Custom(arr),
-                None => coll_ref,
+                None => CollatingTable::NativeAscii,
             };
-            bytes_ok_or(str_char(i64_at(0)?, eff_coll).map(|b| vec![b]), &[0])
+            bytes_ok_or(str_char(ord_1_based, coll_ref).map(|b| vec![b]), &[0])
         }
         IntrinsicId::CharNational => bytes_ok_or(
             meta_char_national(i64_at(0)?, NationalByteOrder::BigEndian),
@@ -1700,6 +1846,11 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
                 u8::try_from(i64_at(3)?).ok()
             } else {
                 None
+            };
+            let coll_table = build_collation_bytes(frame);
+            let coll_ref = match &coll_table {
+                Some(arr) => CollatingTable::Custom(arr),
+                None => CollatingTable::NativeAscii,
             };
             bytes_ok_or(
                 str_standard_compare(bytes_at(0), bytes_at(1), coll_ref, lvl)
@@ -2049,6 +2200,51 @@ fn collect_alpha_series(args: &[StagedM12Arg]) -> Vec<AlphaSeriesArg<'_>> {
             }
             _ => {}
         }
+    }
+    out
+}
+
+/// Maps alphanumeric series arguments through `collating_ranks` (when active) so `ORD-MIN` / `ORD-MAX`
+/// compare collated character weights (space-padded with `ranks[b' ']`).
+///
+/// # Arguments
+///
+/// * `args` - Staged frame arguments.
+/// * `collating_ranks` - Optional 256-entry byte-to-rank weight table.
+#[must_use]
+fn collect_collated_alpha_vecs(
+    args: &[StagedM12Arg],
+    collating_ranks: Option<&[u8; 256]>,
+) -> Vec<Vec<u8>> {
+    let mut slices: Vec<&[u8]> = Vec::new();
+    for a in args {
+        match a {
+            StagedM12Arg::Bytes(b, _) => slices.push(b.as_slice()),
+            StagedM12Arg::BytesSlice(rows) => {
+                for r in rows {
+                    slices.push(r.as_slice());
+                }
+            }
+            _ => {}
+        }
+    }
+    let max_len = slices.iter().map(|s| s.len()).max().unwrap_or(0);
+    let mut out = Vec::with_capacity(slices.len());
+    for s in slices {
+        let mapped = if let Some(ranks) = collating_ranks {
+            let sp_rk = ranks.get(usize::from(b' ')).copied().unwrap_or(b' ');
+            let mut v = Vec::with_capacity(max_len);
+            for &b in s {
+                v.push(ranks.get(usize::from(b)).copied().unwrap_or(b));
+            }
+            while v.len() < max_len {
+                v.push(sp_rk);
+            }
+            v
+        } else {
+            s.to_vec()
+        };
+        out.push(mapped);
     }
     out
 }
@@ -2444,10 +2640,7 @@ pub unsafe extern "C" fn coblang_rt_m12_format_display_dec(
         }
         s.into_bytes()
     };
-    let (p, l) = {
-        let mut st = lock_m12();
-        pin_arena_bytes(&mut st, formatted)
-    };
+    let (p, l) = with_m12_tls(|tls| pin_arena_bytes(tls, formatted));
     // SAFETY: Validated non-null `out_ptr` and `out_len` above.
     unsafe {
         *out_ptr = p;
@@ -2526,7 +2719,7 @@ fn format_intrinsic_for_display(
     if let Some(IntrinsicId::Mean) = id_opt {
         return format_padded_int_trimmed_frac(val, 8);
     }
-    if let Some(IntrinsicId::Midrange) = id_opt {
+    if matches!(id_opt, Some(IntrinsicId::Midrange | IntrinsicId::Mod)) {
         return format_padded_int_trimmed_frac(val, 9);
     }
     if let Some(IntrinsicId::PresentValue) = id_opt {

@@ -455,13 +455,24 @@ impl DynamicModuleRegistry {
         self.resolve_module_for_caller(target, None, env_lib_path)
     }
 
-    /// Resets state and/or unloads `target` for COBOL `CANCEL`.
+    /// Resets state and physically unloads `target` for COBOL `CANCEL`.
     ///
     /// # Arguments
     ///
     /// * `target` - Unquoted COBOL `CANCEL` target name.
     #[must_use]
     pub fn cancel_module(&mut self, target: &str) -> CancelOutcome {
+        self.cancel_module_with_policy(target, true)
+    }
+
+    /// Resets state and optionally unloads `target` according to `physical` (`COB_PHYSICAL_CANCEL`).
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - Unquoted COBOL `CANCEL` target name.
+    /// * `physical` - `true` to unload (`dlclose`) matching cached DSOs; `false` for logical state reset only.
+    #[must_use]
+    pub fn cancel_module_with_policy(&mut self, target: &str, physical: bool) -> CancelOutcome {
         let trimmed = target.trim();
         if trimmed.is_empty() {
             return CancelOutcome::NotActive;
@@ -475,10 +486,42 @@ impl DynamicModuleRegistry {
             let _ = entry.reset_state();
             return CancelOutcome::ResetInBinary;
         }
-        if let Some((_handle, entry)) = self.dso_cache.remove(&key) {
-            self.dso_order.retain(|k| k != &key);
-            let _ = entry.reset_state();
-            return CancelOutcome::UnloadedDynamic;
+        if physical {
+            let mut removed_keys: Vec<String> = Vec::new();
+            let old_cache = std::mem::take(&mut self.dso_cache);
+            for (loaded_key, (handle, entry)) in old_cache {
+                let sub_opt = handle.lookup_cobol_entry(trimmed);
+                if loaded_key == key || sub_opt.is_some() {
+                    if let Some(sub_entry) = sub_opt {
+                        let _ = sub_entry.reset_state();
+                    }
+                    let _ = entry.reset_state();
+                    removed_keys.push(loaded_key);
+                } else {
+                    self.dso_cache.insert(loaded_key, (handle, entry));
+                }
+            }
+            if !removed_keys.is_empty() {
+                self.dso_order
+                    .retain(|k| !removed_keys.iter().any(|mk| mk == k));
+                return CancelOutcome::UnloadedDynamic;
+            }
+        } else {
+            let mut reset_any = false;
+            for (loaded_key, (handle, entry)) in &self.dso_cache {
+                let sub_opt = handle.lookup_cobol_entry(trimmed);
+                if loaded_key == &key || sub_opt.is_some() {
+                    if let Some(sub_entry) = sub_opt {
+                        let _ = sub_entry.reset_state();
+                    } else {
+                        let _ = entry.reset_state();
+                    }
+                    reset_any = true;
+                }
+            }
+            if reset_any {
+                return CancelOutcome::ResetInBinary;
+            }
         }
         let preloaded_hit = self
             .preloaded_dsos

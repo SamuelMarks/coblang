@@ -388,7 +388,7 @@ fn lower_fast_int_expr<'a>(
             let l = lower_fast_int_expr(lhs, expected_scale, interner)?;
             let r = lower_fast_int_expr(rhs, expected_scale, interner)?;
             if matches!(bin_op, FastIntBinOp::Mul | FastIntBinOp::Div)
-                && (!is_63bit_leaf(&l) || !is_63bit_leaf(&r))
+                && (!is_63bit_bounded(&l, 0) || !is_63bit_bounded(&r, 0))
             {
                 return None;
             }
@@ -402,18 +402,37 @@ fn lower_fast_int_expr<'a>(
     }
 }
 
-/// Returns `true` if `e` is a leaf constant or `<= 63`-bit magnitude load (`<= 4` bytes or signed `8` bytes).
+/// Returns `true` if `e` is guaranteed to fit within a signed 63-bit integer magnitude so `i128` `Mul`/`Div` cannot overflow.
 ///
 /// # Arguments
 ///
 /// * `e` - Candidate integer subexpression.
-fn is_63bit_leaf(e: &FastIntExpr<'_>) -> bool {
+/// * `depth` - Current `Add`/`Sub`/`Neg` nesting depth (`<= 4`).
+fn is_63bit_bounded(e: &FastIntExpr<'_>, depth: u8) -> bool {
     match e {
-        FastIntExpr::Const(_) => true,
+        FastIntExpr::Const(v) => {
+            if depth == 0 {
+                true
+            } else {
+                v.unsigned_abs() <= u128::from(u32::MAX)
+            }
+        }
         FastIntExpr::LoadBinary {
             byte_width, sign, ..
-        } => *byte_width <= 4 || *sign == Signedness::Signed,
-        FastIntExpr::Neg(_) | FastIntExpr::Binary { .. } => false,
+        } => {
+            if depth == 0 {
+                *byte_width <= 4 || *sign == Signedness::Signed
+            } else {
+                *byte_width <= 4
+            }
+        }
+        FastIntExpr::Neg(inner) => depth < 4 && is_63bit_bounded(inner, depth + 1),
+        FastIntExpr::Binary {
+            op: FastIntBinOp::Add | FastIntBinOp::Sub,
+            lhs,
+            rhs,
+        } => depth < 4 && is_63bit_bounded(lhs, depth + 1) && is_63bit_bounded(rhs, depth + 1),
+        FastIntExpr::Binary { .. } => false,
     }
 }
 

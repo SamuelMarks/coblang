@@ -65,6 +65,51 @@ regex = "1.11"
 [profile.dev]
 debug = 0
 
+[profile.dev.package.coblang-decimal]
+opt-level = 2
+
+[profile.dev.package.coblang-pic]
+opt-level = 2
+
+[profile.dev.package.coblang-intrinsics]
+opt-level = 2
+
+[profile.dev.package.coblang-fileio]
+opt-level = 2
+
+[profile.dev.package.coblang-isam]
+opt-level = 2
+
+[profile.dev.package.coblang-rt-core]
+opt-level = 2
+
+[profile.dev.package.coblang-rt-abi]
+opt-level = 2
+
+[profile.test]
+debug = 0
+
+[profile.test.package.coblang-decimal]
+opt-level = 0
+
+[profile.test.package.coblang-pic]
+opt-level = 0
+
+[profile.test.package.coblang-intrinsics]
+opt-level = 0
+
+[profile.test.package.coblang-fileio]
+opt-level = 0
+
+[profile.test.package.coblang-isam]
+opt-level = 0
+
+[profile.test.package.coblang-rt-core]
+opt-level = 0
+
+[profile.test.package.coblang-rt-abi]
+opt-level = 0
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "forbid"

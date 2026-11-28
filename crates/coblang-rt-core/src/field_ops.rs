@@ -350,6 +350,25 @@ pub fn runtime_execute_move(
     dst_bytes: &mut [u8],
     dst_spec_bytes: &[u8],
 ) -> Result<()> {
+    if crate::desc_codec::is_ascii_left_alphanumeric_spec(dst_spec_bytes) {
+        if src_kind == RuntimeMoveSourceKind::FigZero {
+            dst_bytes.fill(b'0');
+            return Ok(());
+        }
+        if src_kind == RuntimeMoveSourceKind::AlphanumericLiteral
+            || (src_kind == RuntimeMoveSourceKind::Field
+                && (crate::desc_codec::is_ascii_alpha_or_group_spec(src_spec_bytes)
+                    || (crate::desc_codec::is_ascii_unsigned_int_zoned_spec(src_spec_bytes)
+                        .is_some()
+                        && src_bytes.iter().all(u8::is_ascii_digit))))
+        {
+            let n = src_bytes.len().min(dst_bytes.len());
+            let (head, tail) = dst_bytes.split_at_mut(n);
+            let _ = src_bytes.get(..n).map(|s| head.copy_from_slice(s));
+            tail.fill(b' ');
+            return Ok(());
+        }
+    }
     let (dst_spec, low_byte, high_byte) =
         crate::desc_codec::decode_field_spec_with_collation(dst_spec_bytes)?;
     match src_kind {
@@ -411,29 +430,7 @@ pub fn runtime_execute_move(
             &dst_spec.desc,
         ),
         RuntimeMoveSourceKind::DecimalAscii => {
-            let text =
-                core::str::from_utf8(src_bytes).map_err(|_| CoblangError::DecimalDomain {
-                    operation: "runtime_execute_move(DecimalAscii)",
-                    message: String::from("non-UTF8 decimal ASCII literal"),
-                })?;
-            if matches!(
-                dst_spec.desc.ty,
-                HirType::FloatBinary { .. } | HirType::FloatDecimal { .. }
-            ) {
-                return coblang_pic::move_engine::encode_ascii_into_float_field(
-                    text,
-                    dst_bytes,
-                    &dst_spec.desc.ty,
-                );
-            }
-            let dec = if text.contains(['E', 'e']) {
-                let norm = text.trim().replace(',', ".");
-                let (d128, _) = Decimal128Bid::parse_str(&norm, RoundingMode::Truncation)?;
-                d128.to_fixed_decimal()?
-            } else {
-                FixedDecimal::parse_str(text)?
-            };
-            execute_move(MoveSource::Decimal(dec), dst_bytes, &dst_spec.desc)
+            move_decimal_ascii_to_field(src_bytes, dst_bytes, &dst_spec.desc)
         }
         RuntimeMoveSourceKind::NationalLiteral => {
             let u16_le = swap_utf16be_to_le(src_bytes);
@@ -449,6 +446,63 @@ pub fn runtime_execute_move(
             &dst_spec.desc,
         ),
     }
+}
+
+/// Moves an ASCII numeric/scientific literal (`src_bytes`) into `dst_bytes` according to `dst_desc`.
+///
+/// # Arguments
+///
+/// * `src_bytes` - UTF-8 numeric or floating-point literal bytes.
+/// * `dst_bytes` - Mutable destination storage slice.
+/// * `dst_desc` - Destination [`MoveFieldDesc`].
+fn move_decimal_ascii_to_field(
+    src_bytes: &[u8],
+    dst_bytes: &mut [u8],
+    dst_desc: &MoveFieldDesc,
+) -> Result<()> {
+    let text = core::str::from_utf8(src_bytes).map_err(|_| CoblangError::DecimalDomain {
+        operation: "runtime_execute_move(DecimalAscii)",
+        message: String::from("non-UTF8 decimal ASCII literal"),
+    })?;
+    if matches!(
+        dst_desc.ty,
+        HirType::FloatBinary { .. } | HirType::FloatDecimal { .. }
+    ) {
+        if dst_desc.display_style != HirDisplayStyle::IsoPicWidth
+            && dst_desc.ty
+                == (HirType::FloatBinary {
+                    width: FloatBinaryWidth::Bits64,
+                })
+            && text.contains(['E', 'e'])
+        {
+            let norm = text.trim().replace(',', ".");
+            let b128 = FloatBinary128::parse_str(&norm)?;
+            let v = b128.to_f64_with_rounding(RoundingMode::Truncation)?;
+            if !v.is_finite() {
+                return Err(CoblangError::DecimalDomain {
+                    operation: "encode_ascii_into_float_field(COMP-2)",
+                    message: format!("overflow in float literal `{text}`"),
+                });
+            }
+            if let Some(dst) = dst_bytes.get_mut(..8) {
+                dst.copy_from_slice(&v.to_ne_bytes());
+            }
+            return Ok(());
+        }
+        return coblang_pic::move_engine::encode_ascii_into_float_field(
+            text,
+            dst_bytes,
+            &dst_desc.ty,
+        );
+    }
+    let dec = if text.contains(['E', 'e']) {
+        let norm = text.trim().replace(',', ".");
+        let (d128, _) = Decimal128Bid::parse_str(&norm, RoundingMode::Truncation)?;
+        d128.to_fixed_decimal()?
+    } else {
+        FixedDecimal::parse_str(text)?
+    };
+    execute_move(MoveSource::Decimal(dec), dst_bytes, dst_desc)
 }
 
 /// Moves a non-`ZERO` single-character figurative constant to `dst_bytes`, filling raw bytes on
@@ -523,6 +577,23 @@ pub fn runtime_compare_alphanumeric_ex(
     rel: RelCmpOp,
     collation_ranks: Option<&[u8; 256]>,
 ) -> bool {
+    if collation_ranks.is_none()
+        && lhs.bytes.len() == rhs.bytes.len()
+        && matches!(
+            lhs.kind,
+            RuntimeMoveSourceKind::Field | RuntimeMoveSourceKind::AlphanumericLiteral
+        )
+        && matches!(
+            rhs.kind,
+            RuntimeMoveSourceKind::Field | RuntimeMoveSourceKind::AlphanumericLiteral
+        )
+        && (lhs.spec_bytes.is_empty()
+            || crate::desc_codec::is_ascii_alpha_or_group_spec(lhs.spec_bytes))
+        && (rhs.spec_bytes.is_empty()
+            || crate::desc_codec::is_ascii_alpha_or_group_spec(rhs.spec_bytes))
+    {
+        return rel.matches_ordering(lhs.bytes.cmp(rhs.bytes));
+    }
     if is_unicode_cmp_operand(lhs) || is_unicode_cmp_operand(rhs) {
         let ord = compare_unicode_operands(lhs, rhs);
         return rel.matches_ordering(ord);
@@ -1092,6 +1163,10 @@ pub fn utf8_refmod_byte_length(bytes: &[u8], byte_off: i64, char_count: i64) -> 
 ///
 /// Returns [`CoblangError::PictureCodec`] if `spec_bytes` is malformed.
 pub fn runtime_check_class(bytes: &[u8], spec_bytes: &[u8], kind: ClassTestKind) -> Result<bool> {
+    if kind == ClassTestKind::Numeric && crate::desc_codec::is_ascii_alpha_or_group_spec(spec_bytes)
+    {
+        return Ok(!bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit));
+    }
     let spec = decode_field_spec(spec_bytes)?;
     if kind == ClassTestKind::Numeric {
         return Ok(check_field_is_numeric(
@@ -1174,6 +1249,22 @@ pub struct DivRemOutcome {
     pub status: SizeErrorStatus,
 }
 
+/// Raw operand metadata retained for `GnuCOBOL` `-ffast-compare` relational comparisons (`0208`).
+#[derive(Debug, Clone, Copy)]
+enum FastCompareOperand {
+    /// Unsigned `USAGE DISPLAY` (`ZonedDecimal`) field of `1..=38` bytes.
+    UnsignedZoned {
+        /// Declared digit count (`1..=38`).
+        digits: u8,
+        /// Declared `PICTURE` scale factor.
+        scale: i16,
+        /// Raw field bytes in `raw[..digits]`.
+        raw: [u8; 38],
+    },
+    /// Unscaled integer `0` literal (`push_ascii(b"0")`).
+    IntZeroLiteral,
+}
+
 /// Typed intermediate operand on [`DecimalEvalStack`].
 #[derive(Debug, Clone)]
 enum EvalStackItem {
@@ -1181,8 +1272,8 @@ enum EvalStackItem {
     Decimal {
         /// Parsed or decoded fixed-point value.
         val: FixedDecimal,
-        /// `true` when decoded from an unsigned `USAGE DISPLAY` field whose bytes are all `< b'0'` (such as spaces).
-        unsigned_disp_lt_zero: bool,
+        /// Optional `-ffast-compare` raw `USAGE DISPLAY` / integer-zero metadata.
+        fast_cmp: Option<FastCompareOperand>,
     },
     /// Scientific literal or expression keeping full `f64`, `binary128`, `BID128`, and high-precision decimal representations.
     SciExpr {
@@ -1342,7 +1433,7 @@ impl EvalStackItem {
         match self {
             Self::Decimal { val, .. } => Self::Decimal {
                 val: val.negated(),
-                unsigned_disp_lt_zero: false,
+                fast_cmp: None,
             },
             Self::SciExpr {
                 f64_val,
@@ -1382,7 +1473,7 @@ impl EvalStackItem {
 
 /// Exact 38/76-digit and IEEE-754 floating-point RPN evaluation stack for `ADD`, `SUBTRACT`,
 /// `MULTIPLY`, `DIVIDE`, `COMPUTE`, and numeric `IF`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DecimalEvalStack {
     /// Stack of typed intermediate [`EvalStackItem`] operands.
     values: Vec<EvalStackItem>,
@@ -1394,6 +1485,15 @@ pub struct DecimalEvalStack {
     max_operand_scale: i16,
     /// Target `(scale, is_rounded)` hint for `Osvs` division intermediate precision.
     osvs_target: (i16, bool),
+    /// Whether `GnuCOBOL` `-ffast-compare` raw byte ordering on matching unsigned `DISPLAY` fields is active.
+    fast_compare: bool,
+}
+
+impl Default for DecimalEvalStack {
+    /// Creates an empty [`DecimalEvalStack`] with `fast_compare` enabled.
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DecimalEvalStack {
@@ -1406,7 +1506,23 @@ impl DecimalEvalStack {
             arith_mode: ArithmeticDialectMode::Default,
             max_operand_scale: 0,
             osvs_target: (0, false),
+            fast_compare: true,
         }
+    }
+
+    /// Configures whether `-ffast-compare` raw byte ordering on unsigned `DISPLAY` items is enabled.
+    ///
+    /// # Arguments
+    ///
+    /// * `enabled` - `true` for `-ffast-compare` (default), `false` for `-fno-fast-compare`.
+    pub const fn set_fast_compare(&mut self, enabled: bool) {
+        self.fast_compare = enabled;
+    }
+
+    /// Returns `true` when `-ffast-compare` raw byte ordering on unsigned `DISPLAY` items is enabled.
+    #[must_use]
+    pub const fn fast_compare(&self) -> bool {
+        self.fast_compare
     }
 
     /// Resets operands and clears sticky error state before an expression or arithmetic statement.
@@ -1446,6 +1562,33 @@ impl DecimalEvalStack {
     ///
     /// Returns [`CoblangError`] if descriptor decoding or numeric field decoding fails.
     pub fn push_field(&mut self, bytes: &[u8], spec_bytes: &[u8]) -> Result<()> {
+        if let Some(d) = crate::desc_codec::is_ascii_unsigned_int_zoned_spec(spec_bytes)
+            && usize::from(d) == bytes.len()
+            && bytes.iter().all(u8::is_ascii_digit)
+        {
+            let mut acc = 0_i64;
+            for &b in bytes {
+                acc = acc.wrapping_mul(10).wrapping_add(i64::from(b - b'0'));
+            }
+            let fast_cmp = if self.fast_compare {
+                let mut raw = [b'0'; 38];
+                for (dst_b, &src_b) in raw.iter_mut().zip(bytes.iter()) {
+                    *dst_b = src_b;
+                }
+                Some(FastCompareOperand::UnsignedZoned {
+                    digits: d,
+                    scale: 0,
+                    raw,
+                })
+            } else {
+                None
+            };
+            self.values.push(EvalStackItem::Decimal {
+                val: FixedDecimal::from_i64(acc),
+                fast_cmp,
+            });
+            return Ok(());
+        }
         let spec = decode_field_spec(spec_bytes)?;
         let gnu_tol = spec.desc.display_style != HirDisplayStyle::IsoPicWidth;
         match spec.desc.ty {
@@ -1472,7 +1615,27 @@ impl DecimalEvalStack {
                 self.values.push(EvalStackItem::FloatDec { d128_val });
                 Ok(())
             }
-            HirType::ZonedDecimal { scale, sign, .. } => {
+            HirType::ZonedDecimal {
+                digits,
+                scale,
+                sign,
+                ..
+            } => {
+                if digits.get() == 1
+                    && scale == ScaleFactor::ZERO
+                    && sign == NumericSignSpec::Unsigned
+                    && bytes.len() > 1
+                    && bytes.len() <= 38
+                    && let Ok(s) = core::str::from_utf8(bytes)
+                    && let Ok(val) = FixedDecimal::parse_str(s.trim())
+                {
+                    self.max_operand_scale = self.max_operand_scale.max(val.scale());
+                    self.values.push(EvalStackItem::Decimal {
+                        val,
+                        fast_cmp: None,
+                    });
+                    return Ok(());
+                }
                 self.push_zoned_decimal_field(bytes, &spec.desc, scale, sign, gnu_tol);
                 Ok(())
             }
@@ -1481,7 +1644,7 @@ impl DecimalEvalStack {
                 self.max_operand_scale = self.max_operand_scale.max(val.scale());
                 self.values.push(EvalStackItem::Decimal {
                     val,
-                    unsigned_disp_lt_zero: false,
+                    fast_cmp: None,
                 });
                 Ok(())
             }
@@ -1560,15 +1723,26 @@ impl DecimalEvalStack {
         gnu_tol: bool,
     ) {
         self.max_operand_scale = self.max_operand_scale.max(scale.get());
-        let lt_zero = gnu_tol
+        let fast_cmp = if self.fast_compare
+            && gnu_tol
             && sign == NumericSignSpec::Unsigned
             && !bytes.is_empty()
-            && bytes.iter().all(|&b| b < b'0');
+            && bytes.len() <= 38
+        {
+            let mut raw = [b'0'; 38];
+            for (dst_b, &src_b) in raw.iter_mut().zip(bytes.iter()) {
+                *dst_b = src_b;
+            }
+            Some(FastCompareOperand::UnsignedZoned {
+                digits: u8::try_from(bytes.len()).unwrap_or(1),
+                scale: scale.get(),
+                raw,
+            })
+        } else {
+            None
+        };
         if let Ok(val) = decode_numeric_field(bytes, desc) {
-            self.values.push(EvalStackItem::Decimal {
-                val,
-                unsigned_disp_lt_zero: lt_zero,
-            });
+            self.values.push(EvalStackItem::Decimal { val, fast_cmp });
             return;
         }
         let mut zero_desc = desc.clone();
@@ -1582,10 +1756,7 @@ impl DecimalEvalStack {
         let mut tmp = vec![b'0'; bytes.len().max(1)];
         let _ = execute_move(MoveSource::Field { bytes, desc }, &mut tmp, &zero_desc);
         let val = decode_numeric_field(&tmp, &zero_desc).unwrap_or(FixedDecimal::ZERO);
-        self.values.push(EvalStackItem::Decimal {
-            val,
-            unsigned_disp_lt_zero: lt_zero,
-        });
+        self.values.push(EvalStackItem::Decimal { val, fast_cmp });
     }
 
     /// Parses an exact ASCII decimal or scientific literal and pushes it onto the stack.
@@ -1607,10 +1778,13 @@ impl DecimalEvalStack {
             && let Ok(val) = FixedDecimal::parse_str(&norm)
         {
             self.max_operand_scale = self.max_operand_scale.max(val.scale());
-            self.values.push(EvalStackItem::Decimal {
-                val,
-                unsigned_disp_lt_zero: false,
-            });
+            let fast_cmp =
+                if self.fast_compare && val.is_zero() && val.scale() == 0 && !norm.contains('.') {
+                    Some(FastCompareOperand::IntZeroLiteral)
+                } else {
+                    None
+                };
+            self.values.push(EvalStackItem::Decimal { val, fast_cmp });
             return Ok(());
         }
         let f64_val = norm
@@ -1647,7 +1821,7 @@ impl DecimalEvalStack {
         self.max_operand_scale = self.max_operand_scale.max(val.scale());
         self.values.push(EvalStackItem::Decimal {
             val,
-            unsigned_disp_lt_zero: false,
+            fast_cmp: None,
         });
     }
 
@@ -1708,7 +1882,7 @@ impl DecimalEvalStack {
         self.max_operand_scale = self.max_operand_scale.max(res.scale());
         self.values.push(EvalStackItem::Decimal {
             val: res,
-            unsigned_disp_lt_zero: false,
+            fast_cmp: None,
         });
         Ok(())
     }
@@ -1721,6 +1895,10 @@ impl DecimalEvalStack {
     /// * `lhs_item` - Left-hand [`EvalStackItem`].
     /// * `rhs_item` - Right-hand [`EvalStackItem`].
     /// * `op` - Binary arithmetic operator.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Dispatches binary float, decimal float, and scientific float arithmetic across width and tolerance combinations."
+    )]
     fn try_apply_float_binop(
         &mut self,
         lhs_item: &EvalStackItem,
@@ -1788,14 +1966,29 @@ impl DecimalEvalStack {
             return true;
         }
         if has_float_bin {
-            let (res_f64, st) = apply_f64_binop(lhs_item.to_f64(), rhs_item.to_f64(), op);
+            let has_sci = matches!(lhs_item, EvalStackItem::SciExpr { .. })
+                || matches!(rhs_item, EvalStackItem::SciExpr { .. });
+            let (res_f64, quad_val, st) = if has_sci {
+                let (r128, s128) = apply_f128_binop(lhs_item.to_f128(), rhs_item.to_f128(), op);
+                let v = r128
+                    .to_f64_with_rounding(RoundingMode::Truncation)
+                    .unwrap_or(f64::INFINITY);
+                (v, r128, s128)
+            } else {
+                let (v, sf) = apply_f64_binop(lhs_item.to_f64(), rhs_item.to_f64(), op);
+                (
+                    v,
+                    FloatBinary128::from_f64(v).unwrap_or(FloatBinary128::ZERO),
+                    sf,
+                )
+            };
             if st.is_error() && self.sticky_status.is_none() {
                 self.sticky_status = Some(st);
             }
             self.values.push(EvalStackItem::FloatBin {
                 width: FloatBinaryWidth::Bits64,
                 f64_val: res_f64,
-                f128_val: FloatBinary128::from_f64(res_f64).unwrap_or(FloatBinary128::ZERO),
+                f128_val: quad_val,
                 gnu_tolerance: gnu_tol,
             });
             return true;
@@ -1863,6 +2056,10 @@ impl DecimalEvalStack {
     /// # Errors
     ///
     /// Returns [`CoblangError`] on empty stack or descriptor error.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Handles fast zoned integer path, binary/decimal float targets, packed capacity, and negative-zero preservation."
+    )]
     pub fn store_top_with_cause(
         &self,
         dst_bytes: &mut [u8],
@@ -1881,6 +2078,24 @@ impl DecimalEvalStack {
                 operation: "DecimalEvalStack::store_top",
                 message: String::from("empty decimal evaluation stack"),
             })?;
+        if let EvalStackItem::Decimal { val, .. } = item
+            && val.scale() == 0
+            && !val.is_negative()
+            && let Some(d) = crate::desc_codec::is_ascii_unsigned_int_zoned_spec(dst_spec_bytes)
+            && usize::from(d) == dst_bytes.len()
+            && let Some(mut rem) = val.mantissa().to_u128()
+            && let Ok(mut u) = u64::try_from(rem)
+        {
+            let _ = &mut rem;
+            let cap = 10_u64.saturating_pow(u32::from(d));
+            if u < cap || high_order == HighOrderPolicy::ModuloTruncate {
+                for slot in dst_bytes.iter_mut().rev() {
+                    *slot = b'0' + u8::try_from(u % 10).unwrap_or(0);
+                    u /= 10;
+                }
+                return Ok((SizeErrorStatus::Exact, SizeOverflowCause::HighOrderOverflow));
+            }
+        }
         let spec = decode_field_spec(dst_spec_bytes)?;
         match spec.desc.ty {
             HirType::FloatBinary { width } => {
@@ -1912,6 +2127,32 @@ impl DecimalEvalStack {
             return Ok((SizeErrorStatus::Exact, SizeOverflowCause::HighOrderOverflow));
         }
         let mut eff_desc = spec.desc.clone();
+        if let HirType::ZonedDecimal {
+            digits,
+            scale: ScaleFactor::ZERO,
+            sign: NumericSignSpec::Unsigned,
+            blank_zero,
+        } = eff_desc.ty
+            && digits.get() == 1
+            && dst_bytes.len() > 1
+            && dst_bytes.len() <= 38
+            && !dst_bytes.contains(&b'.')
+        {
+            let has_lead_sign = matches!(dst_bytes.first(), Some(b'+' | b'-'));
+            let dyn_digits = dst_bytes.len().saturating_sub(usize::from(has_lead_sign));
+            let n = u8::try_from(dyn_digits).unwrap_or(1);
+            let dc = DigitCount::try_new(n).unwrap_or(DigitCount::ONE);
+            eff_desc.ty = HirType::ZonedDecimal {
+                digits: dc,
+                scale: ScaleFactor::ZERO,
+                sign: if has_lead_sign {
+                    NumericSignSpec::SeparateLeading
+                } else {
+                    NumericSignSpec::Unsigned
+                },
+                blank_zero,
+            };
+        }
         if neg_zero == NegZeroPolicy::PackedIntByteCapacity
             && high_order == HighOrderPolicy::ModuloTruncate
             && let Ok(before) = decode_numeric_field(dst_bytes, &spec.desc)
@@ -2444,20 +2685,55 @@ fn compare_eval_items(lhs: &EvalStackItem, rhs: &EvalStackItem) -> Ordering {
     if let (
         EvalStackItem::Decimal {
             val: lv,
-            unsigned_disp_lt_zero: l_lt0,
+            fast_cmp: l_fast,
         },
         EvalStackItem::Decimal {
             val: rv,
-            unsigned_disp_lt_zero: r_lt0,
+            fast_cmp: r_fast,
         },
     ) = (lhs, rhs)
     {
-        if *l_lt0 != *r_lt0 && lv.is_zero() && rv.is_zero() {
-            return if *l_lt0 {
-                Ordering::Less
-            } else {
-                Ordering::Greater
-            };
+        match (l_fast, r_fast) {
+            (
+                Some(FastCompareOperand::UnsignedZoned {
+                    digits: d1,
+                    scale: s1,
+                    raw: b1,
+                }),
+                Some(FastCompareOperand::UnsignedZoned {
+                    digits: d2,
+                    scale: s2,
+                    raw: b2,
+                }),
+            ) if d1 == d2 && s1 == s2 => {
+                let n = usize::from(*d1);
+                return b1.get(..n).unwrap_or(&[]).cmp(b2.get(..n).unwrap_or(&[]));
+            }
+            (
+                Some(FastCompareOperand::UnsignedZoned {
+                    digits: d,
+                    scale: 0,
+                    raw: b,
+                }),
+                Some(FastCompareOperand::IntZeroLiteral),
+            ) => {
+                let n = usize::from(*d);
+                let zeros = [b'0'; 38];
+                return b.get(..n).unwrap_or(&[]).cmp(zeros.get(..n).unwrap_or(&[]));
+            }
+            (
+                Some(FastCompareOperand::IntZeroLiteral),
+                Some(FastCompareOperand::UnsignedZoned {
+                    digits: d,
+                    scale: 0,
+                    raw: b,
+                }),
+            ) => {
+                let n = usize::from(*d);
+                let zeros = [b'0'; 38];
+                return zeros.get(..n).unwrap_or(&[]).cmp(b.get(..n).unwrap_or(&[]));
+            }
+            _ => {}
         }
         return lv.cmp_numeric(rv);
     }
@@ -2916,18 +3192,23 @@ fn apply_init_entry_streaming(
     entry: &crate::desc_codec::RuntimeInitEntry,
     spec: &InitializeSpec<'_>,
 ) -> Result<()> {
+    if buf.is_empty() && entry.dims.iter().any(|&(c, _)| c == u32::MAX) {
+        return Ok(());
+    }
     let mut elem_len = entry.byte_len as usize;
     let first_off = entry.offset as usize;
     let mut eff_desc = entry.desc.clone();
-    if first_off == 0
-        && entry.dims.is_empty()
-        && !buf.is_empty()
-        && buf.len() < elem_len
-        && let Ok(clamped) = u32::try_from(buf.len())
-    {
+    if first_off == 0 && entry.dims.is_empty() && !buf.is_empty() && buf.len() < elem_len {
+        let clamped = u32::try_from(buf.len()).unwrap_or(u32::MAX);
         match &mut eff_desc.ty {
             HirType::Alphanumeric { byte_len, .. } | HirType::Alphabetic { byte_len, .. } => {
                 *byte_len = clamped;
+                elem_len = buf.len();
+            }
+            HirType::Group {
+                static_byte_len, ..
+            } => {
+                *static_byte_len = clamped;
                 elem_len = buf.len();
             }
             _ => {}
@@ -2953,11 +3234,18 @@ fn apply_init_entry_streaming(
     if !has_rep && !spec.to_value_mask.is_empty() && !spec.to_value_mask.contains(cat) {
         return Ok(());
     }
+    if !has_rep
+        && entry.value_bytes.is_none()
+        && spec.default_mode == coblang_pic::DefaultInitMode::ValueOnlySkipUnvalued
+    {
+        return Ok(());
+    }
 
     // Initialize the first element in place using `execute_initialize`, then if `entry.dims` repeats
     // AND the element was actually modified (not a skipped pointer/index), memcpy that exact `elem_len`
     // pattern across all remaining occurrences in `O(1)` per occurrence!
     let before_first = buf.get(first_off..first_end).map_or_default(<[u8]>::to_vec);
+    let is_index_ty = eff_desc.ty == HirType::Index;
     let single = [InitTargetField {
         offset: first_off,
         byte_len: elem_len,
@@ -2967,10 +3255,21 @@ fn apply_init_entry_streaming(
         value_bytes: entry.value_bytes.as_deref(),
     }];
     execute_initialize(buf, &single, spec)?;
-
-    if entry.dims.is_empty() {
-        return Ok(());
+    if !has_rep
+        && entry.value_bytes.is_none()
+        && is_index_ty
+        && let coblang_pic::DefaultInitMode::DefaultByteUnvalued(fb) = spec.default_mode
+        && elem_len == 8
+    {
+        let raw_idx = i64::from(i32::from_ne_bytes([fb; 4]));
+        for (dst_b, src_b) in buf.iter_mut().skip(first_off).zip(raw_idx.to_ne_bytes()) {
+            *dst_b = src_b;
+        }
     }
+
+    let Some((&(leaf_cnt, leaf_stride), outer_dims)) = entry.dims.split_last() else {
+        return Ok(());
+    };
     let pattern = buf.get(first_off..first_end).map_or_default(<[u8]>::to_vec);
     // Skip untouched categories (e.g. `Pointer`/`Index` under `StandardCobol` without `REPLACING`):
     if pattern == before_first
@@ -2982,47 +3281,64 @@ fn apply_init_entry_streaming(
     {
         return Ok(());
     }
-    splat_pattern_across_dims(buf, first_off, &entry.dims, &pattern, true)
+    splat_pattern_across_dims(
+        buf,
+        first_off,
+        outer_dims,
+        (leaf_cnt.max(1) as usize, leaf_stride as usize),
+        &pattern,
+        true,
+    )
 }
 
-/// Copies `pattern` across every multi-dimensional occurrence in `dims` (skipping the already-written `(0,0,...)` origin).
+/// Copies `pattern` across every multi-dimensional occurrence in `outer_dims` and innermost `leaf_dim`
+/// (skipping the already-written `(0,0,...)` origin).
 ///
 /// # Arguments
 ///
 /// * `buf` - Mutable target buffer.
 /// * `base_off` - Current dimension byte offset.
-/// * `dims` - Remaining `(count, stride)` pairs.
+/// * `outer_dims` - Remaining outer `(count, stride)` pairs.
+/// * `leaf_dim` - Innermost `(count, stride)` pair.
 /// * `pattern` - Pre-formatted elementary byte pattern.
 /// * `is_origin` - `true` when all outer indices so far are `0`.
 fn splat_pattern_across_dims(
     buf: &mut [u8],
     base_off: usize,
-    dims: &[(u32, u32)],
+    outer_dims: &[(u32, u32)],
+    leaf_dim: (usize, usize),
     pattern: &[u8],
     is_origin: bool,
 ) -> Result<()> {
-    if let Some((&(cnt, stride), rest)) = dims.split_first() {
+    if let Some((&(cnt, stride), rest)) = outer_dims.split_first() {
         let n = cnt.max(1) as usize;
         let st = stride as usize;
         for i in 0..n {
             let off = base_off.saturating_add(i.saturating_mul(st));
-            splat_pattern_across_dims(buf, off, rest, pattern, is_origin && i == 0)?;
+            splat_pattern_across_dims(buf, off, rest, leaf_dim, pattern, is_origin && i == 0)?;
         }
         Ok(())
-    } else if is_origin {
-        Ok(())
     } else {
+        let (leaf_n, leaf_st) = leaf_dim;
         let total_len = buf.len();
-        let end = base_off.saturating_add(pattern.len());
-        let dst = buf
-            .get_mut(base_off..end)
-            .ok_or_else(|| CoblangError::PictureCodec {
-                picture: String::from("INITIALIZE"),
-                message: format!(
-                    "INITIALIZE table element {base_off}..{end} exceeds buffer length {total_len}"
-                ),
-            })?;
-        dst.copy_from_slice(pattern);
+        let plen = pattern.len();
+        let is_unbounded = leaf_n == u32::MAX as usize;
+        for i in usize::from(is_origin)..leaf_n {
+            let off = base_off.saturating_add(i.saturating_mul(leaf_st));
+            let end = off.saturating_add(plen);
+            if is_unbounded && end > total_len {
+                break;
+            }
+            let dst = buf
+                .get_mut(off..end)
+                .ok_or_else(|| CoblangError::PictureCodec {
+                    picture: String::from("INITIALIZE"),
+                    message: format!(
+                        "INITIALIZE table element {off}..{end} exceeds buffer length {total_len}"
+                    ),
+                })?;
+            dst.copy_from_slice(pattern);
+        }
         Ok(())
     }
 }
@@ -3261,6 +3577,64 @@ pub fn evaluate_based_pointer(
     )
 }
 
+/// Validates that a `USAGE DISPLAY` or `PACKED-DECIMAL` source field holds valid numeric digits and sign
+/// (`EC-DATA-INCOMPATIBLE`, `0030`), returning the formatted `libcob:` fatal diagnostic on violation.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw source storage bytes.
+/// * `spec_bytes` - Serialized [`crate::desc_codec::RuntimeFieldSpec`] of the source field.
+/// * `loc_str` - Tab-separated `"<file>:<line>\t<field_name>"` location and identifier.
+#[must_use]
+pub fn format_non_numeric_error(bytes: &[u8], spec_bytes: &[u8], loc_str: &str) -> Option<String> {
+    use core::fmt::Write as _;
+    let Ok(spec) = decode_field_spec(spec_bytes) else {
+        return None;
+    };
+    let (type_label, is_hex_repr) = match spec.desc.ty {
+        HirType::ZonedDecimal { .. } => ("NUMERIC DISPLAY", false),
+        HirType::PackedDecimal {
+            sign,
+            unsigned_comp6,
+            ..
+        } => {
+            let lbl = if unsigned_comp6 == coblang_hir::Comp6Mode::UnsignedComp6 {
+                "PACKED-DECIMAL (COMP-6)"
+            } else if sign == Signedness::Unsigned {
+                "PACKED-DECIMAL (unsigned)"
+            } else {
+                "PACKED-DECIMAL"
+            };
+            (lbl, true)
+        }
+        _ => return None,
+    };
+    if check_field_is_numeric(bytes, &spec.desc, spec.packed_sign_rule) {
+        return None;
+    }
+    let (file_line, item_name) = loc_str.split_once('\t').unwrap_or((loc_str, "?"));
+    let mut val_repr = String::with_capacity(bytes.len() * 4 + 4);
+    val_repr.push('\'');
+    if is_hex_repr {
+        val_repr.push_str("0x");
+        for &b in bytes {
+            let _ = write!(val_repr, "{b:02x}");
+        }
+    } else {
+        for &b in bytes {
+            if (0x20..=0x7E).contains(&b) {
+                val_repr.push(char::from(b));
+            } else {
+                let _ = write!(val_repr, "\\{b:03o}");
+            }
+        }
+    }
+    val_repr.push('\'');
+    Some(format!(
+        "libcob: {file_line}: error: '{item_name}' (Type: {type_label}) not numeric: {val_repr}\n"
+    ))
+}
+
 /// Sorts `count` contiguous elements of an in-memory COBOL table in `buf` stably according to `plan_bytes`.
 ///
 /// # Arguments
@@ -3473,11 +3847,11 @@ mod tests {
     };
 
     use super::{
-        AlphaCmpOperand, DecimalArithOp, DecimalEvalStack, DisplayStagingBuffer, NegZeroPolicy,
-        RefModLengthArg, RelCmpOp, RuntimeBoundFailureMode, RuntimeMoveSourceKind,
+        AlphaCmpOperand, DecimalArithOp, DecimalEvalStack, DisplayStagingBuffer, InitStagingState,
+        NegZeroPolicy, RefModLengthArg, RelCmpOp, RuntimeBoundFailureMode, RuntimeMoveSourceKind,
         apply_init_entry_streaming, collation_extreme_bytes, collation_extreme_bytes_for_style,
-        evaluate_refmod_bound, evaluate_subscript_bound, runtime_compare_alphanumeric_ex,
-        runtime_execute_move,
+        evaluate_refmod_bound, evaluate_subscript_bound, format_non_numeric_error,
+        runtime_compare_alphanumeric_ex, runtime_execute_move,
     };
     use crate::desc_codec::{
         FillerMembership, RedefinesMembership, RuntimeFieldSpec, RuntimeInitEntry,
@@ -5222,5 +5596,597 @@ mod tests {
             "t.cob:1\tX",
             &mut sink,
         );
+    }
+
+    /// Covers `-ffast-compare` vs `-fno-fast-compare` (`0208`), `ANY NUMERIC` dynamic width (`0152`),
+    /// `DefaultByteUnvalued` index init (`0011`), and `format_non_numeric_error` (`0030`).
+    #[test]
+    fn fast_compare_any_numeric_index_defaultbyte_and_non_numeric_diag() {
+        let z6_int = spec_bytes(
+            HirType::ZonedDecimal {
+                digits: dc(6),
+                scale: ScaleFactor::ZERO,
+                sign: NumericSignSpec::Unsigned,
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let z6_dec = spec_bytes(
+            HirType::ZonedDecimal {
+                digits: dc(6),
+                scale: ScaleFactor::try_new(4).unwrap_or(ScaleFactor::ZERO),
+                sign: NumericSignSpec::Unsigned,
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let mut st = DecimalEvalStack::default();
+        must(st.fast_compare());
+        let _ = st.push_field(b"      ", &z6_int);
+        let _ = st.push_ascii(b"0");
+        must(st.compare_top_two(RelCmpOp::Lt).ok() == Some(true));
+        st.begin();
+        let _ = st.push_ascii(b"0");
+        let _ = st.push_field(b"      ", &z6_int);
+        must(st.compare_top_two(RelCmpOp::Gt).ok() == Some(true));
+        st.begin();
+        let _ = st.push_field(b"      ", &z6_int);
+        let _ = st.push_field(b"000000", &z6_int);
+        must(st.compare_top_two(RelCmpOp::Lt).ok() == Some(true));
+        st.begin();
+        let _ = st.push_field(b"      ", &z6_dec);
+        let _ = st.push_ascii(b"0");
+        must(st.compare_top_two(RelCmpOp::Eq).ok() == Some(true));
+        st.begin();
+        let _ = st.push_field(b"      ", &z6_dec);
+        let _ = st.push_field(b"000000", &z6_int);
+        must(st.compare_top_two(RelCmpOp::Eq).ok() == Some(true));
+        st.begin();
+        let _ = st.push_field(b"      ", &z6_dec);
+        let _ = st.push_field(b"000000", &z6_dec);
+        must(st.compare_top_two(RelCmpOp::Lt).ok() == Some(true));
+
+        st.set_fast_compare(false);
+        must(!st.fast_compare());
+        st.begin();
+        let _ = st.push_field(b"      ", &z6_int);
+        let _ = st.push_ascii(b"0");
+        must(st.compare_top_two(RelCmpOp::Eq).ok() == Some(true));
+        st.begin();
+        let _ = st.push_field(b"000000", &z6_int);
+        let _ = st.push_ascii(b"0");
+        must(st.compare_top_two(RelCmpOp::Eq).ok() == Some(true));
+    }
+
+    /// Covers `ANY NUMERIC` dynamic width (`0152`) and `DefaultByteUnvalued` index init (`0011`).
+    #[test]
+    fn any_numeric_dynamic_width_and_index_defaultbyte_coverage() {
+        let mut st = DecimalEvalStack::default();
+        let z1_any = spec_bytes(
+            HirType::ZonedDecimal {
+                digits: dc(1),
+                scale: ScaleFactor::ZERO,
+                sign: NumericSignSpec::Unsigned,
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let mut any_u = *b"000000000";
+        st.begin();
+        let _ = st.push_field(&any_u, &z1_any);
+        let _ = st.push_ascii(b"1");
+        let _ = st.apply_binop(DecimalArithOp::Add);
+        let _ = st.store_top(
+            &mut any_u,
+            &z1_any,
+            RoundingMode::Truncation,
+            HighOrderPolicy::ModuloTruncate,
+            NegZeroPolicy::NormalizePositiveZero,
+        );
+        must(&any_u == b"000000001");
+
+        let mut any_s = *b"+000004096";
+        st.begin();
+        let _ = st.push_field(&any_s, &z1_any);
+        let _ = st.push_ascii(b"1");
+        let _ = st.apply_binop(DecimalArithOp::Sub);
+        let _ = st.store_top(
+            &mut any_s,
+            &z1_any,
+            RoundingMode::Truncation,
+            HighOrderPolicy::ModuloTruncate,
+            NegZeroPolicy::NormalizePositiveZero,
+        );
+        must(&any_s == b"+000004095");
+
+        // `DefaultByteUnvalued(0)` on `HirType::Index` (`0011`):
+        let idx_plan = crate::desc_codec::encode_init_plan(&crate::desc_codec::DecodedInitPlan {
+            filler_policy: FillerPolicy::IncludeFiller,
+            to_value_mask: InitCategoryMask::ALL,
+            default_mode: DefaultInitMode::DefaultByteUnvalued(0),
+            entries: vec![RuntimeInitEntry {
+                offset: 0,
+                dims: Vec::new(),
+                byte_len: 8,
+                desc: MoveFieldDesc::standard_gnu(HirType::Index),
+                filler: FillerMembership::NamedField,
+                redefines: RedefinesMembership::PrimaryStorage,
+                value_bytes: None,
+            }],
+        });
+        let mut idx_buf = 99_i64.to_ne_bytes();
+        let mut init_st = InitStagingState::new();
+        must(init_st.execute_plan(&mut idx_buf, &idx_plan).is_ok());
+        must(i64::from_ne_bytes(idx_buf) == 0);
+    }
+
+    /// Covers `format_non_numeric_error` across `NUMERIC DISPLAY`, `COMP-3`, `COMP-6`, and non-numeric specs (`0030`).
+    #[test]
+    fn non_numeric_error_formatting_coverage() {
+        let z6_int = spec_bytes(
+            HirType::ZonedDecimal {
+                digits: dc(6),
+                scale: ScaleFactor::ZERO,
+                sign: NumericSignSpec::Unsigned,
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        must(format_non_numeric_error(b"000123", &z6_int, "prog.cob:16\tX-NUM").is_none());
+        must(
+            format_non_numeric_error(b"0\x00\x01123", &z6_int, "prog.cob:16\tX-NUM").as_deref()
+                == Some(
+                    "libcob: prog.cob:16: error: 'X-NUM' (Type: NUMERIC DISPLAY) not numeric: '0\\000\\001123'\n",
+                ),
+        );
+        let pk_u = spec_bytes(
+            HirType::PackedDecimal {
+                digits: dc(6),
+                scale: ScaleFactor::ZERO,
+                sign: Signedness::Unsigned,
+                unsigned_comp6: coblang_hir::Comp6Mode::StandardComp3,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let pk_s = spec_bytes(
+            HirType::PackedDecimal {
+                digits: dc(6),
+                scale: ScaleFactor::ZERO,
+                sign: Signedness::Signed,
+                unsigned_comp6: coblang_hir::Comp6Mode::StandardComp3,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let pk_c6 = spec_bytes(
+            HirType::PackedDecimal {
+                digits: dc(6),
+                scale: ScaleFactor::ZERO,
+                sign: Signedness::Unsigned,
+                unsigned_comp6: coblang_hir::Comp6Mode::UnsignedComp6,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        must(
+            format_non_numeric_error(&[0x00, 0x0A, 0x12, 0x3F], &pk_u, "prog2.cob:13\tX-NUM")
+                .as_deref()
+                == Some(
+                    "libcob: prog2.cob:13: error: 'X-NUM' (Type: PACKED-DECIMAL (unsigned)) not numeric: '0x000a123f'\n",
+                ),
+        );
+        must(format_non_numeric_error(&[0xFF; 4], &pk_s, "p.cob:1\tP").is_some());
+        must(format_non_numeric_error(&[0xFF; 3], &pk_c6, "p.cob:1\tC6").is_some());
+        must(format_non_numeric_error(b"x", &[0xFF], "p.cob:1\tB").is_none());
+        let al_s = spec_bytes(
+            HirType::Alphanumeric {
+                byte_len: 1,
+                justified: coblang_hir::JustifiedSpec::Left,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        must(format_non_numeric_error(b"x", &al_s, "p.cob:1\tA").is_none());
+    }
+
+    /// Closes remaining `MOVE` fast-path and `runtime_check_class` gaps in `field_ops`.
+    #[test]
+    fn remaining_field_ops_branch_and_streaming_init_closure() {
+        let al4 = spec_bytes(
+            HirType::Alphanumeric {
+                byte_len: 4,
+                justified: coblang_hir::JustifiedSpec::Left,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let z2_u = spec_bytes(
+            HirType::ZonedDecimal {
+                digits: dc(2),
+                scale: ScaleFactor::ZERO,
+                sign: NumericSignSpec::Unsigned,
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let z3_u = spec_bytes(
+            HirType::ZonedDecimal {
+                digits: dc(3),
+                scale: ScaleFactor::ZERO,
+                sign: NumericSignSpec::Unsigned,
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let pk2_s = spec_bytes(
+            HirType::PackedDecimal {
+                digits: dc(2),
+                scale: ScaleFactor::ZERO,
+                sign: Signedness::Signed,
+                unsigned_comp6: coblang_hir::Comp6Mode::StandardComp3,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+
+        let mut dst4 = [0_u8; 4];
+        must(
+            runtime_execute_move(RuntimeMoveSourceKind::Field, b"42", &z2_u, &mut dst4, &al4)
+                .is_ok(),
+        );
+        must(&dst4 == b"42  ");
+        must(
+            runtime_execute_move(RuntimeMoveSourceKind::Field, b"4 ", &z2_u, &mut dst4, &al4)
+                .is_ok(),
+        );
+        must(
+            runtime_execute_move(
+                RuntimeMoveSourceKind::Field,
+                &[0x04, 0x2C],
+                &pk2_s,
+                &mut dst4,
+                &al4,
+            )
+            .is_ok(),
+        );
+
+        must(
+            super::runtime_check_class(b"", &al4, super::ClassTestKind::Numeric).ok()
+                == Some(false),
+        );
+        must(
+            super::runtime_check_class(b"1234", &al4, super::ClassTestKind::Numeric).ok()
+                == Some(true),
+        );
+        must(
+            super::runtime_check_class(b"12A4", &al4, super::ClassTestKind::Numeric).ok()
+                == Some(false),
+        );
+
+        remaining_decimal_ascii_float_move_edges();
+        remaining_eval_stack_push_and_binop_edges(&z2_u, &z3_u);
+        remaining_streaming_init_cases();
+    }
+
+    /// Exercises `move_decimal_ascii_to_field` `GnuPrettyWidth` float branches (`COMP-1` and `COMP-2`).
+    fn remaining_decimal_ascii_float_move_edges() {
+        let f32_gnu = spec_bytes(
+            HirType::FloatBinary {
+                width: FloatBinaryWidth::Bits32,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let f64_gnu = spec_bytes(
+            HirType::FloatBinary {
+                width: FloatBinaryWidth::Bits64,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let mut b4 = [0_u8; 4];
+        let mut b8 = [0_u8; 8];
+        for (lit, spec) in [
+            (b"1.5E1".as_slice(), &f32_gnu),
+            (b"1.5e2".as_slice(), &f64_gnu),
+        ] {
+            must(
+                runtime_execute_move(RuntimeMoveSourceKind::DecimalAscii, lit, &[], &mut b4, spec)
+                    .is_ok(),
+            );
+        }
+        for lit in [b"12.5".as_slice(), b"1.5E2".as_slice()] {
+            must(
+                runtime_execute_move(
+                    RuntimeMoveSourceKind::DecimalAscii,
+                    lit,
+                    &[],
+                    &mut b8,
+                    &f64_gnu,
+                )
+                .is_ok(),
+            );
+        }
+        must(b8 == 150.0_f64.to_ne_bytes());
+        for bad in [b"1E1000".as_slice(), b"1E".as_slice()] {
+            must(
+                runtime_execute_move(
+                    RuntimeMoveSourceKind::DecimalAscii,
+                    bad,
+                    &[],
+                    &mut b8,
+                    &f64_gnu,
+                )
+                .is_err(),
+            );
+        }
+    }
+
+    /// Exercises `DecimalEvalStack` `push_field`, `push_ascii`, and `has_sci` float binop branches.
+    ///
+    /// # Arguments
+    ///
+    /// * `z2_u` - Unsigned 2-digit zoned spec.
+    /// * `z3_u` - Unsigned 3-digit zoned spec.
+    fn remaining_eval_stack_push_and_binop_edges(z2_u: &[u8], z3_u: &[u8]) {
+        let mut st = DecimalEvalStack::new();
+        let z1_any = spec_bytes(
+            HirType::ZonedDecimal {
+                digits: dc(1),
+                scale: ScaleFactor::ZERO,
+                sign: NumericSignSpec::Unsigned,
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let z2_iso_s = spec_bytes(
+            HirType::ZonedDecimal {
+                digits: dc(2),
+                scale: ScaleFactor::ZERO,
+                sign: NumericSignSpec::EmbeddedTrailing,
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            HirDisplayStyle::IsoPicWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let z_wide_scaled = spec_bytes(
+            HirType::ZonedDecimal {
+                digits: dc(38),
+                scale: ScaleFactor::try_new(1).unwrap_or(ScaleFactor::ZERO),
+                sign: NumericSignSpec::Unsigned,
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let f64_gnu = spec_bytes(
+            HirType::FloatBinary {
+                width: FloatBinaryWidth::Bits64,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+
+        let _ = st.push_field(b" ", &z1_any);
+        let _ = st.push_field(&[b'1'; 40], &z1_any);
+        let _ = st.push_field(&[0xFF, 0xFE], &z1_any);
+        let _ = st.push_field(b"AB", &z1_any);
+        let _ = st.push_field(b"12", &z2_iso_s);
+        let _ = st.push_field(&[b'0'; 40], &z_wide_scaled);
+        let _ = st.push_ascii(b"0.0");
+        let _ = st.push_ascii(b"0.");
+
+        st.begin();
+        let _ = st.push_field(&2.5_f64.to_ne_bytes(), &f64_gnu);
+        let _ = st.push_ascii(b"1.5E1");
+        let _ = st.apply_binop(DecimalArithOp::Add);
+        must(st.pop_decimal().is_ok());
+
+        remaining_eval_stack_store_and_cmp_edges(&mut st, &z1_any, z2_u, z3_u);
+    }
+
+    /// Exercises `store_top` >`u64`/>`u128`/dynamic-zoned/`PackedIntByteCapacity` and `d1 != d2` fast compare.
+    ///
+    /// # Arguments
+    ///
+    /// * `st` - Active [`DecimalEvalStack`].
+    /// * `z1_any` - 1-digit dynamic unsigned zoned spec.
+    /// * `z2_u` - Unsigned 2-digit zoned spec.
+    /// * `z3_u` - Unsigned 3-digit zoned spec.
+    fn remaining_eval_stack_store_and_cmp_edges(
+        st: &mut DecimalEvalStack,
+        z1_any: &[u8],
+        z2_u: &[u8],
+        z3_u: &[u8],
+    ) {
+        let z2_gnu_s = spec_bytes(
+            HirType::ZonedDecimal {
+                digits: dc(2),
+                scale: ScaleFactor::ZERO,
+                sign: NumericSignSpec::EmbeddedTrailing,
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            HirDisplayStyle::GnuPrettyWidth,
+            PackedSignPolicy::Gnu,
+        );
+        let mut z2_buf = *b"00";
+        st.begin();
+        let _ = st.push_ascii(b"100000000000000000000");
+        let _ = st.store_top(
+            &mut z2_buf,
+            z2_u,
+            RoundingMode::Truncation,
+            HighOrderPolicy::ModuloTruncate,
+            NegZeroPolicy::NormalizePositiveZero,
+        );
+        let _ = st.push_ascii(b"100000000000000000000");
+        let _ = st.apply_binop(DecimalArithOp::Mul);
+        let _ = st.store_top(
+            &mut z2_buf,
+            z2_u,
+            RoundingMode::Truncation,
+            HighOrderPolicy::ModuloTruncate,
+            NegZeroPolicy::NormalizePositiveZero,
+        );
+
+        st.begin();
+        let _ = st.push_ascii(b"5");
+        let mut long40 = [b'0'; 40];
+        let _ = st.store_top(
+            &mut long40,
+            z1_any,
+            RoundingMode::Truncation,
+            HighOrderPolicy::ModuloTruncate,
+            NegZeroPolicy::NormalizePositiveZero,
+        );
+        let mut dotted = *b"0.0";
+        let _ = st.store_top(
+            &mut dotted,
+            z1_any,
+            RoundingMode::Truncation,
+            HighOrderPolicy::ModuloTruncate,
+            NegZeroPolicy::NormalizePositiveZero,
+        );
+
+        let mut signed_zoned_out = *b"01";
+        let _ = st.store_top(
+            &mut signed_zoned_out,
+            &z2_gnu_s,
+            RoundingMode::Truncation,
+            HighOrderPolicy::ModuloTruncate,
+            NegZeroPolicy::PackedIntByteCapacity,
+        );
+
+        st.begin();
+        let _ = st.push_field(b"05", z2_u);
+        let _ = st.push_field(b"005", z3_u);
+        must(st.compare_top_two(RelCmpOp::Eq).ok() == Some(true));
+    }
+
+    /// Exercises `apply_init_entry_streaming` empty/clamped/value-only cases.
+    fn remaining_streaming_init_cases() {
+        let al2 = MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+            byte_len: 2,
+            justified: coblang_hir::JustifiedSpec::Left,
+        });
+        let grp4 = MoveFieldDesc::standard_gnu(HirType::Group {
+            static_byte_len: 4,
+            odo_presence: coblang_hir::DynamicOdoPresence::StaticSize,
+        });
+        let ptr_d = MoveFieldDesc::standard_gnu(HirType::Pointer);
+        let std_spec = InitializeSpec::default();
+
+        let unb_entry = RuntimeInitEntry {
+            offset: 0,
+            dims: vec![(u32::MAX, 2)],
+            byte_len: 2,
+            desc: al2.clone(),
+            filler: FillerMembership::NamedField,
+            redefines: RedefinesMembership::PrimaryStorage,
+            value_bytes: None,
+        };
+        must(apply_init_entry_streaming(&mut [], &unb_entry, &std_spec).is_ok());
+
+        let bnd_entry = RuntimeInitEntry {
+            dims: vec![(2, 2)],
+            ..unb_entry.clone()
+        };
+        must(apply_init_entry_streaming(&mut [], &bnd_entry, &std_spec).is_err());
+
+        let scl_entry = RuntimeInitEntry {
+            dims: Vec::new(),
+            ..unb_entry.clone()
+        };
+        must(apply_init_entry_streaming(&mut [], &scl_entry, &std_spec).is_err());
+
+        let grp_entry = RuntimeInitEntry {
+            offset: 0,
+            dims: Vec::new(),
+            byte_len: 4,
+            desc: grp4,
+            filler: FillerMembership::NamedField,
+            redefines: RedefinesMembership::PrimaryStorage,
+            value_bytes: None,
+        };
+        let mut short2 = *b"XY";
+        must(apply_init_entry_streaming(&mut short2, &grp_entry, &std_spec).is_ok());
+        must(&short2 == b"  ");
+
+        let ptr_entry = RuntimeInitEntry {
+            desc: ptr_d,
+            byte_len: 8,
+            ..grp_entry
+        };
+        must(apply_init_entry_streaming(&mut short2, &ptr_entry, &std_spec).is_err());
+
+        remaining_streaming_init_splat_cases(&al2, &unb_entry, &scl_entry, &std_spec);
+    }
+
+    /// Exercises `ValueOnlySkipUnvalued`, 4-byte `Index` defaultbyte, 3-D table splat, and unbounded 1-D splat.
+    ///
+    /// # Arguments
+    ///
+    /// * `al2` - 2-byte alphanumeric descriptor.
+    /// * `unb_entry` - Unbounded 1-D entry.
+    /// * `scl_entry` - Scalar entry.
+    /// * `std_spec` - Default [`InitializeSpec`].
+    fn remaining_streaming_init_splat_cases(
+        al2: &MoveFieldDesc,
+        unb_entry: &RuntimeInitEntry,
+        scl_entry: &RuntimeInitEntry,
+        std_spec: &InitializeSpec<'_>,
+    ) {
+        let vo_spec = InitializeSpec {
+            filler_policy: FillerPolicy::SkipFiller,
+            to_value_mask: InitCategoryMask::ALL,
+            replacements: &[],
+            default_mode: DefaultInitMode::ValueOnlySkipUnvalued,
+        };
+        let mut keep2 = *b"AB";
+        must(apply_init_entry_streaming(&mut keep2, scl_entry, &vo_spec).is_ok());
+        must(&keep2 == b"AB");
+
+        let idx4_entry = RuntimeInitEntry {
+            offset: 0,
+            dims: Vec::new(),
+            byte_len: 4,
+            desc: MoveFieldDesc::standard_gnu(HirType::Index),
+            filler: FillerMembership::NamedField,
+            redefines: RedefinesMembership::PrimaryStorage,
+            value_bytes: None,
+        };
+        let db_spec = InitializeSpec {
+            filler_policy: FillerPolicy::SkipFiller,
+            to_value_mask: InitCategoryMask::NONE,
+            replacements: &[],
+            default_mode: DefaultInitMode::DefaultByteUnvalued(0x11),
+        };
+        let mut idx4_buf = [0xFF_u8; 4];
+        must(apply_init_entry_streaming(&mut idx4_buf, &idx4_entry, &db_spec).is_ok());
+
+        let dim3_entry = RuntimeInitEntry {
+            offset: 0,
+            dims: vec![(2, 8), (2, 4), (2, 2)],
+            byte_len: 2,
+            desc: al2.clone(),
+            filler: FillerMembership::NamedField,
+            redefines: RedefinesMembership::PrimaryStorage,
+            value_bytes: None,
+        };
+        let mut buf16 = [b'X'; 16];
+        must(apply_init_entry_streaming(&mut buf16, &dim3_entry, std_spec).is_ok());
+        must(buf16 == [b' '; 16]);
+
+        let mut buf5 = [b'X'; 5];
+        must(apply_init_entry_streaming(&mut buf5, unb_entry, std_spec).is_ok());
+        must(&buf5 == b"    X");
     }
 }

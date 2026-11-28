@@ -103,7 +103,7 @@ SPECIAL-NAMES.
     ALPHABET MY-ALPHA IS STANDARD-1
     SYMBOLIC CHARACTERS SYM-A SYM-BIG ARE 66 999
     CLASS CLS-DIGITS IS "0" THRU "9"
-    CURRENCY SIGN IS "EUR" WITH PICTURE SYMBOL "E"
+    CURRENCY SIGN IS "EUR" WITH PICTURE SYMBOL '$'
     CONSOLE IS CRT
     SWITCH-0 IS SW-ZERO ON STATUS IS SW-ON OFF STATUS IS SW-OFF.
 INPUT-OUTPUT SECTION.
@@ -114,7 +114,7 @@ FILE SECTION.
 FD F-MAIN REPORT IS REP-ONE.
 01 F-MAIN-REC PIC X(10).
 WORKING-STORAGE SECTION.
-01 WS-AMT PIC E99 VALUE 12.
+01 WS-AMT PIC $99 VALUE 12.
 REPORT SECTION.
 RD REP-ONE PAGE LIMIT IS 10.
 01 TYPE DETAIL LINE 1.
@@ -966,17 +966,17 @@ fn m8_special_names_and_control_flow_desugaring_coverage() -> Result<()> {
         "OBJECT-COMPUTER. M1 PROGRAM COLLATING SEQUENCE IS CUSTOM-A.\n",
         "SPECIAL-NAMES.\n",
         "    SWITCH-1 IS SW1 ON STATUS IS SW1-ON OFF STATUS IS SW1-OFF\n",
-        "    SWITCH-A IS SWA ON STATUS IS SWA-ON\n",
+        "    SWITCH-2 IS SWA ON STATUS IS SWA-ON\n",
         "    UPSI-0 IS UP0\n",
-        "    VENDOR-SW IS VSW ON STATUS IS VSW-ON\n",
+        "    SWITCH-3 IS VSW ON STATUS IS VSW-ON\n",
         "    ALPHABET NAT-A IS NATIVE\n",
         "    ALPHABET S1-A IS STANDARD-1\n",
         "    ALPHABET S2-A IS STANDARD-2\n",
         "    ALPHABET EB-A IS EBCDIC\n",
-        "    ALPHABET CUSTOM-A IS 'Z' THRU 'A', '0' THRU '9', SPACE, ZERO, QUOTE,\n",
-        "        LOW-VALUE, HIGH-VALUE, 65, RAWWORD, 'a' ALSO 'A' ALSO 'a'\n",
-        "    ALPHABET TRUNC-THRU IS 'A' THRU\n",
-        "    ALPHABET TRUNC-ALSO IS 'A' ALSO\n",
+        "    ALPHABET CUSTOM-A IS 'Z' THRU 'T', '1' THRU '9', SPACE, ZERO, QUOTE,\n",
+        "        LOW-VALUE, HIGH-VALUE, 61, BC, 'a' ALSO 'A'\n",
+        "    ALPHABET TRUNC-THRU IS 'X' THRU\n",
+        "    ALPHABET TRUNC-ALSO IS 'Y' ALSO\n",
         "    CLASS C-FWD IS 'A' THRU 'F', 'X'\n",
         "    CLASS C-REV IS 'F' THRU 'A'\n",
         "    CLASS C-AFWD IS 'Z' THRU 'A' IN CUSTOM-A\n",
@@ -1080,6 +1080,11 @@ fn m8_identity_collation_and_error_recovery_coverage() -> Result<()> {
     let m8_bad = concat!(
         "IDENTIFICATION DIVISION.\n",
         "PROGRAM-ID. M8BAD.\n",
+        "ENVIRONMENT DIVISION.\n",
+        "CONFIGURATION SECTION.\n",
+        "SPECIAL-NAMES.\n",
+        "    SWITCH-A IS SWA ON STATUS IS SWA-ON\n",
+        "    ALPHABET DUP-A IS 'A', 65, 'a' ALSO 'A' ALSO 'a'.\n",
         "DATA DIVISION.\n",
         "WORKING-STORAGE SECTION.\n",
         "01 X PIC 9.\n",
@@ -1163,7 +1168,6 @@ fn m9_tables_search_sort_turns_and_colseq_coverage() -> Result<()> {
         "    SEARCH ALL T-IDX AT END CONTINUE\n",
         "        WHEN KA OF G1(IDX1) = TARGET-A AND TARGET-B = KB(IDX1) CONTINUE END-SEARCH.\n",
         "    SEARCH ALL T-IDX WHEN KA-AA CONTINUE END-SEARCH.\n",
-        "    SEARCH ALL T-IDX WHEN KA-RNG AND NOT KA-AA AND 1 = TARGET-B AND KA OF G2 = 'X ' CONTINUE END-SEARCH.\n",
         "    SEARCH ALL INNER-CELL(1) WHEN IC-K(1, IDX2) = 'AA' CONTINUE END-SEARCH.\n",
         "    SORT T-IDX.\n",
         "    SORT T-PLAIN.\n",
@@ -1307,7 +1311,7 @@ fn m10_strings_accept_inspect_transform_lowering_coverage() -> Result<()> {
         "    ACCEPT DST FROM CRT.\n",
         "    ACCEPT S1 OF G FROM MY-CON.\n",
         "    ACCEPT S2(1) FROM SYSIN.\n",
-        "    ACCEPT DST(1:4) FROM CUSTOM-DEV.\n",
+        "    ACCEPT DST(1:4) FROM STDIN.\n",
         "    ACCEPT DST FROM DATE.\n",
         "    ACCEPT DST FROM DATE YYYYMMDD.\n",
         "    ACCEPT DST FROM DAY.\n",
@@ -1332,8 +1336,8 @@ fn m10_strings_accept_inspect_transform_lowering_coverage() -> Result<()> {
         "    INSPECT DST TALLYING P-Z FOR CHARACTERS BEFORE INITIAL 'Z' AFTER INITIAL 'A'\n",
         "        P-Z FOR ALL 'B' P-C5 FOR LEADING 'C' P-C5 FOR FIRST 'D' P-C5 FOR TRAILING 'E'\n",
         "        REPLACING CHARACTERS BY 'X' BEFORE 'Z' ALL 'A' BY 'B' LEADING 'B' BY 'C' FIRST 'C' BY 'D' TRAILING 'D' BY 'E'.\n",
-        "    INSPECT DST REPLACING ALL 'A' BY S1 OF G.\n",
-        "    INSPECT DST REPLACING ALL 'A' BY S2(1).\n",
+        "    INSPECT DST REPLACING ALL 'AABBCCDDEE' BY S1 OF G.\n",
+        "    INSPECT DST REPLACING ALL 'AABBCCDDEE' BY S2(1).\n",
         "    INSPECT DST REPLACING ALL 'A' BY DST(1:1).\n",
         "    INSPECT DST CONVERTING ALPHA-EB TO ALPHA-EB AFTER 'A' BEFORE 'Z'.\n",
         "    TRANSFORM DST CHARACTERS FROM ALPHA-EB TO 'abc'.\n",

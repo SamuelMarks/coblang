@@ -36,6 +36,8 @@ pub enum PicEditOp {
     FloatingSignMinus,
     /// Floating currency symbol insertion/suppression (`$$`).
     FloatingCurrency(char),
+    /// Prefix byte of a multi-character floating currency string before the anchor `FloatingCurrency`.
+    FloatingCurrencyPrefixByte(u8),
     /// Fixed `+` sign character (`+`).
     FixedSignPlus,
     /// Fixed `-` sign character (`-`).
@@ -638,6 +640,20 @@ pub enum HirAltKeySuppression {
     WhenExactBytes(Vec<u8>),
 }
 
+/// Explicit per-key `COLLATING SEQUENCE OF <key> IS <alphabet>` override in HIR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HirKeyCollationOverride {
+    /// No per-key override declared; inherit the connector's file-level collating sequence.
+    #[default]
+    InheritFile,
+    /// Explicit `ASCII` / `NATIVE` identity byte order (`0..=255`).
+    NativeAscii,
+    /// Explicit `EBCDIC` byte order (`Cp1140`).
+    Ebcdic,
+    /// Explicit `SPECIAL-NAMES. ALPHABET` index into `HirProgram::alphabets`.
+    Alphabet(usize),
+}
+
 /// Resolved `ALTERNATE RECORD KEY` layout on a [`HirFileConnector`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HirAltKeySpec {
@@ -651,6 +667,8 @@ pub struct HirAltKeySpec {
     pub duplicates: HirDuplicateKeyPolicy,
     /// Optional sparse-index suppression rule.
     pub suppression: Option<HirAltKeySuppression>,
+    /// Optional per-key `COLLATING SEQUENCE` override.
+    pub collating_override: HirKeyCollationOverride,
 }
 
 /// Connector-level `LOCK MODE` in HIR.
@@ -718,7 +736,7 @@ pub enum HirFileFormatOverride {
     DefaultDialect,
     /// Explicit Micro Focus file format (`-ffile-format=mf`).
     MicroFocus,
-    /// Explicit GnuCOBOL GC-ISAM file format (`-ffile-format=gc`).
+    /// Explicit `GnuCOBOL` GC-ISAM file format (`-ffile-format=gc`).
     GcIsam,
 }
 
@@ -779,6 +797,8 @@ pub struct HirFileConnector {
     pub linage: Option<HirLinageClause>,
     /// Optional `COLLATING SEQUENCE` index into `HirProgram::alphabets`.
     pub collating_alphabet: Option<usize>,
+    /// Optional per-key `COLLATING SEQUENCE` override on the primary `RECORD KEY`.
+    pub primary_collating_override: HirKeyCollationOverride,
     /// Optional `-ffile-format=<mf|gc>` CLI/config override.
     pub file_format_override: HirFileFormatOverride,
     /// Source span.
@@ -809,6 +829,8 @@ impl ExceptionCheckMask {
     pub const REF_MOD_ZERO_OK: Self = Self(1 << 6);
     /// Use static `PICTURE L` maximum byte length instead of dynamic `DEPENDING ON` (`LENGTH OF` / `MOVE CORRESPONDING`).
     pub const STATIC_PIC_L_LEN: Self = Self(1 << 7);
+    /// IBM mainframe byte-by-byte forward `MVC` overlap (`-fmove-ibm`).
+    pub const MOVE_IBM: Self = Self(1 << 8);
 
     /// Creates a mask from raw bit flags.
     ///
@@ -960,6 +982,14 @@ pub enum HirBinOp {
     BitOr,
     /// Bitwise `B-XOR`.
     BitXor,
+    /// Bitwise logical left shift (`B-LEFT` / `B-SHIFT-L`).
+    BitShiftLeft,
+    /// Bitwise logical right shift (`B-RIGHT` / `B-SHIFT-R`).
+    BitShiftRight,
+    /// Bitwise circular left rotate (`B-SHIFT-LC`).
+    BitRotateLeft,
+    /// Bitwise circular right rotate (`B-SHIFT-RC`).
+    BitRotateRight,
 }
 
 /// Resolved expression node in HIR.
@@ -2110,6 +2140,10 @@ pub enum HirPointerValue {
     PointerPlace(HirPlace),
     /// Resolved subprogram/entry function address (`SET prog-ptr TO ENTRY / ADDRESS OF PROGRAM expr`).
     Entry(HirExpr),
+    /// Runtime address of a file connector's 216-byte `FCD3` register (`ADDRESS OF FH--FCD OF file`).
+    FileFhFcd(FileConnectorId),
+    /// Runtime address of a file connector's `KDB` key-definition block (`ADDRESS OF FH--KEYDEF OF file`).
+    FileFhKeydef(FileConnectorId),
     /// Byte-granular pointer arithmetic (`UP BY expr` / `DOWN BY expr`).
     StepBytes {
         /// Direction (`Up` vs `Down`).
@@ -2449,8 +2483,10 @@ pub enum HirInitFiller {
 pub enum HirInitValueMode {
     /// Default category zero/space fill.
     DefaultCategory,
-    /// Restore Data Division `VALUE` clauses across all categories (`ALL TO VALUE`).
+    /// Restore Data Division `VALUE` clauses across all categories (`ALL TO VALUE`), leaving unvalued items untouched.
     RestoreValue,
+    /// Restore Data Division `VALUE` clauses and reset unvalued items to category defaults (`ALL TO VALUE THEN TO DEFAULT`).
+    RestoreValueThenDefault,
     /// Restore Data Division `VALUE` clauses only for a single category (`<cat> TO VALUE`).
     RestoreCategory(DataCategory),
 }

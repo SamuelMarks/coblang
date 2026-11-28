@@ -1067,6 +1067,7 @@ fn solve_instance_template(
             recursive: Recursivity::NonRecursive,
             prototype: PrototypeKind::Concrete,
         },
+        default_rounded: None,
         env: &empty_env,
         data: &dd,
         proc_div: &empty_proc,
@@ -1224,6 +1225,7 @@ fn lower_one_oo_method(
             recursive: Recursivity::Recursive,
             prototype: PrototypeKind::Concrete,
         },
+        default_rounded: None,
         env: &merged_env,
         data: &merged_data,
         proc_div: &m.procedure,
@@ -1811,7 +1813,7 @@ pub(crate) fn lower_xml_generate_stmt(
     ctx: &mut UnitLowerCtx<'_>,
 ) {
     let dst_opt = resolve_place(parts.destination, ctx);
-    let src_opt = if sym_canon(parts.source.name.base, ctx.interner) == "__INVALID_MARKUP_SRC" {
+    let src_opt = if sym_canon(parts.source.name.base, ctx.interner) == "ZZ-INVALID-MARKUP-SRC" {
         None
     } else {
         crate::lower_hir::resolve_place_allow_table(parts.source, ctx)
@@ -2069,7 +2071,7 @@ fn resolve_markup_place(
     root_item: Option<DataItemId>,
     ctx: &mut UnitLowerCtx<'_>,
 ) -> Option<coblang_hir::HirPlace> {
-    if sym_canon(dref.name.base, ctx.interner) == "__INVALID_MARKUP_SRC" {
+    if sym_canon(dref.name.base, ctx.interner) == "ZZ-INVALID-MARKUP-SRC" {
         return None;
     }
     let root_qual = root_item
@@ -2795,7 +2797,7 @@ fn validate_xml_subclauses(
         let MarkupSuppressSubject::Field(dref) = &c.subject else {
             continue;
         };
-        if sym_canon(dref.name.base, ctx.interner) == "__INVALID_MARKUP_SRC" {
+        if sym_canon(dref.name.base, ctx.interner) == "ZZ-INVALID-MARKUP-SRC" {
             continue;
         }
         check_no_refmod_or_sub(dref, "SUPPRESS", ctx.sink);
@@ -3513,7 +3515,7 @@ WORKING-STORAGE SECTION.
 01 ENC-CODE PIC 9(4) COMP-5 VALUE 1208.
 01 SCHEMA-BUF PIC X(32) VALUE SPACES.
 01 REC.
-   05 __INVALID_MARKUP_SRC PIC X.
+   05 ZZ-INVALID-MARKUP-SRC PIC X.
    05 FLD-A PIC X(4) VALUE "ABCD".
    05 FLD-N PIC 99V99 VALUE 12,34.
    05 FLD-B1 PIC X VALUE "T".
@@ -3532,9 +3534,9 @@ MAIN-P.
         WITH ENCODING ENC-CODE
         NAMESPACE IS DOC-BUF
         NAME OF FLD-A IS OMITTED
-        NAME OF __INVALID_MARKUP_SRC IS "NOPE"
-        TYPE OF __INVALID_MARKUP_SRC IS ATTRIBUTE
-        SUPPRESS __INVALID_MARKUP_SRC
+        NAME OF ZZ-INVALID-MARKUP-SRC IS "NOPE"
+        TYPE OF ZZ-INVALID-MARKUP-SRC IS ATTRIBUTE
+        SUPPRESS ZZ-INVALID-MARKUP-SRC
         SUPPRESS EVERY ELEMENT WHEN ZERO
         SUPPRESS EVERY NUMERIC ATTRIBUTE WHEN ZERO
         SUPPRESS EVERY NONNUMERIC CONTENT WHEN SPACE
@@ -3547,7 +3549,7 @@ MAIN-P.
             ALSO FLD-B2 TO JSON BOOLEAN USING IS-B2
             ALSO FLD-B3 TO JSON BOOLEAN USING IS-B3
             ALSO FLD-B4 TO JSON BOOLEAN USING IS-B4
-            ALSO __INVALID_MARKUP_SRC TO JSON BOOLEAN
+            ALSO ZZ-INVALID-MARKUP-SRC TO JSON BOOLEAN
         SUPPRESS EVERY NUMERIC ELEMENT WHEN ZERO
     JSON PARSE DOC-BUF INTO REC
         WITH DETAIL
@@ -3556,7 +3558,7 @@ MAIN-P.
         CONVERTING FLD-B1 FROM JSON BOOLEAN USING IS-B1
             ALSO FLD-B4 FROM JSON BOOLEAN USING DOC-BUF
             ALSO FLD-B4 FROM JSON BOOLEAN USING "Y" AND "N"
-            ALSO __INVALID_MARKUP_SRC FROM JSON BOOLEAN
+            ALSO ZZ-INVALID-MARKUP-SRC FROM JSON BOOLEAN
     COPY MKPCPY.
     >>SET DPC-IN-DATA "JSON"
     XML GENERATE DOC-BUF FROM REC WITH XML-DECLARATION WITH ATTRIBUTES
@@ -3684,7 +3686,7 @@ PROCEDURE DIVISION.
         NAME OF FLD-A IS "x"
         TYPE OF FLD-A IS ELEMENT
         SUPPRESS FLD-A
-    XML GENERATE DOC-BUF FROM __INVALID_MARKUP_SRC
+    XML GENERATE DOC-BUF FROM ZZ-INVALID-MARKUP-SRC
     JSON GENERATE UNDEF-DST FROM UNDEF-SRC
     JSON PARSE DOC-BUF INTO UNDEF-DST
     XML PARSE DOC-BUF PROCESSING PROCEDURE UNDEF-PROC

@@ -1762,7 +1762,7 @@ fn check_fileio_sharing_and_lock_contention(dir: &std::path::Path) {
             ptr::null(),
             0,
             1,
-            0,
+            6,
             0,
             0,
             0,
@@ -2011,4 +2011,553 @@ fn sort_using_missing_file_open_coverage() {
         assert_ne!(rc_decl, POST_IO_FATAL_ABORT);
     }
     close_all_open_connectors();
+}
+
+/// Custom `-fcallfh` stub leaving `FCD3.openMode` open (`0x00`) on `CLOSE` (`0xFA80`) and closed (`0x80`) on `OPEN`.
+///
+/// # Arguments
+///
+/// * `opcode_ptr` - 2-byte `[hi, lo]` opcode buffer.
+/// * `fcd_ptr` - 216-byte `FCD3` buffer.
+#[expect(unsafe_code, reason = "C-ABI `-fcallfh` callback for branch coverage.")]
+unsafe extern "C" fn custom_keep_open_callfh(opcode_ptr: *const u8, fcd_ptr: *mut u8) -> i32 {
+    // SAFETY: Caller supplies 2 opcode bytes and 216 FCD3 bytes.
+    let op = unsafe { core::slice::from_raw_parts(opcode_ptr, 2) };
+    // SAFETY: Caller supplies mutable 216-byte FCD3 buffer.
+    let fcd = unsafe { core::slice::from_raw_parts_mut(fcd_ptr, 216) };
+    if op == [0xFA, 0x80] {
+        fcd.get_mut(7).into_iter().for_each(|b| *b = 0x00);
+        fcd.get_mut(0..2)
+            .into_iter()
+            .for_each(|s| s.copy_from_slice(b"00"));
+    } else {
+        fcd.get_mut(7).into_iter().for_each(|b| *b = 0x80);
+        fcd.get_mut(0..2)
+            .into_iter()
+            .for_each(|s| s.copy_from_slice(b"35"));
+    }
+    0
+}
+
+/// Exercises `-fcallfh` routing on `INDEXED` connectors across `OPEN`, `WRITE`, `START`, `READ`, `REWRITE`, `DELETE`, `UNLOCK`, and `CLOSE`.
+///
+/// # Arguments
+///
+/// * `dir` - Isolated scratch directory.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn exercise_callfh_indexed_verbs(dir: &std::path::Path) {
+    let idx_path = dir.join("cfh_idx.dat");
+    let mut spec = base_spec(
+        801,
+        1,
+        HirFileOrganization::Indexed,
+        &idx_path.to_string_lossy(),
+    );
+    spec.access_mode = HirFileAccessMode::Dynamic;
+    spec.assign = WireAssignKind::DynamicBuffer;
+    spec.primary_key_segments = vec![HirKeySegment {
+        offset: 0,
+        length: 4,
+    }];
+    spec.alternate_keys = vec![WireAltKey {
+        segments: vec![HirKeySegment {
+            offset: 4,
+            length: 4,
+        }],
+        duplicates: HirDuplicateKeyPolicy::WithDuplicates,
+        suppression: None,
+    }];
+    let sb = encode_file_connector_spec(&spec);
+    let dyn_bytes = idx_path.to_string_lossy().into_owned().into_bytes();
+    let mut st = *b"00";
+
+    // SAFETY: All pointers/lengths reference valid stack/heap buffers in scope.
+    unsafe {
+        // Missing input open (`is_open == false`) + `dyn_opt == None` on `DynamicBuffer`.
+        let _ = coblang_rt_file_open(
+            sb.as_ptr(),
+            sb.len(),
+            ptr::null(),
+            0,
+            0,
+            1,
+            1,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        // `CLOSE` on already-closed connector (`was_closed == true`, `disp_code == 4`, `COB_TRACE_IO` active).
+        let _ = coblang_rt_file_close(sb.as_ptr(), sb.len(), 4, st.as_mut_ptr(), 1);
+
+        // `OPEN OUTPUT` (`opt_code == 1`) with `dyn_opt == Some`.
+        let _ = coblang_rt_file_open(
+            sb.as_ptr(),
+            sb.len(),
+            dyn_bytes.as_ptr(),
+            dyn_bytes.len(),
+            1,
+            1,
+            1,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(&st, b"00");
+        for rec in [b"K001ALT1", b"K002ALT2"] {
+            let _ = coblang_rt_file_write(
+                sb.as_ptr(),
+                sb.len(),
+                rec.as_ptr(),
+                8,
+                0,
+                0,
+                0,
+                1,
+                0,
+                st.as_mut_ptr(),
+                0,
+            );
+            assert_eq!(&st, b"00");
+        }
+        let _ = coblang_rt_file_close(sb.as_ptr(), sb.len(), 0, st.as_mut_ptr(), 1);
+        assert_eq!(&st, b"00");
+    }
+    exercise_callfh_indexed_start_and_read(&sb, &dyn_bytes);
+}
+
+/// Exercises `-fcallfh` `OPEN INPUT`/`OPEN I-O`, `START`, `READ`, `REWRITE`, `DELETE`, `UNLOCK`, and `DELETE FILE`.
+///
+/// # Arguments
+///
+/// * `sb` - Encoded `INDEXED` [`FileConnectorWireSpec`] bytes.
+/// * `dyn_bytes` - Dynamic file path bytes.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn exercise_callfh_indexed_start_and_read(sb: &[u8], dyn_bytes: &[u8]) {
+    let mut st = *b"00";
+    // SAFETY: `sb` and `dyn_bytes` reference valid slices for the duration of this call.
+    unsafe {
+        // `OPEN INPUT` (`opt_code == 2`) + `CLOSE` then `OPEN I-O` (`mode == 2`).
+        let _ = coblang_rt_file_open(
+            sb.as_ptr(),
+            sb.len(),
+            dyn_bytes.as_ptr(),
+            dyn_bytes.len(),
+            0,
+            2,
+            1,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        let _ = coblang_rt_file_close(sb.as_ptr(), sb.len(), 0, st.as_mut_ptr(), 1);
+        let _ = coblang_rt_file_open(
+            sb.as_ptr(),
+            sb.len(),
+            dyn_bytes.as_ptr(),
+            dyn_bytes.len(),
+            2,
+            0,
+            1,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+
+        let rbuf = [b' '; 8];
+        let short_buf = [b' '; 2];
+        // `START` across `start_kind` 0..=5, primary/alt/out-of-range `key_idx`, short & full `rec_slice`, and `None` `explicit_key`.
+        for (sk, kidx, ek_opt, slice_ref) in [
+            (0_i32, 0_i32, Some(&b"K001"[..]), &rbuf[..]),
+            (1, 1, Some(&b"ALT1"[..]), &short_buf[..]),
+            (2, 5, Some(&b"K001"[..]), &rbuf[..]),
+            (3, 0, None, &rbuf[..]),
+            (4, 0, Some(&b"K002"[..]), &rbuf[..]),
+            (5, 0, None, &rbuf[..]),
+        ] {
+            let (kp, kl) = ek_opt.map_or((ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+            let _ = coblang_rt_file_start(
+                sb.as_ptr(),
+                sb.len(),
+                slice_ref.as_ptr(),
+                slice_ref.len(),
+                sk,
+                kidx,
+                kp,
+                kl,
+                0,
+                1,
+                st.as_mut_ptr(),
+                0,
+            );
+        }
+    }
+    exercise_callfh_indexed_read_and_mutate(sb, dyn_bytes);
+}
+
+/// Exercises `-fcallfh` `READ` (`Next`/`Previous`/`Random`), `REWRITE`, `DELETE`, `UNLOCK`, `CLOSE`, and `DELETE FILE`.
+///
+/// # Arguments
+///
+/// * `sb` - Encoded `INDEXED` [`FileConnectorWireSpec`] bytes.
+/// * `dyn_bytes` - Dynamic file path bytes.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn exercise_callfh_indexed_read_and_mutate(sb: &[u8], dyn_bytes: &[u8]) {
+    let mut st = *b"00";
+    let mut rbuf = [b' '; 8];
+    // SAFETY: `sb`, `dyn_bytes`, `rbuf`, and `st` are valid buffers in scope.
+    unsafe {
+        // `READ` Next (`0`), Previous (`1`), Random (`2`) on primary (`0`), alt (`1`), out-of-range (`9`), None, and missing (`23`).
+        let _ = coblang_rt_file_read(
+            sb.as_ptr(),
+            sb.len(),
+            rbuf.as_mut_ptr(),
+            8,
+            0,
+            0,
+            ptr::null(),
+            0,
+            0,
+            0,
+            1,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(coblang_rt_file_last_rec_len(), 8);
+        let _ = coblang_rt_file_read(
+            sb.as_ptr(),
+            sb.len(),
+            rbuf.as_mut_ptr(),
+            8,
+            1,
+            0,
+            ptr::null(),
+            0,
+            0,
+            0,
+            1,
+            st.as_mut_ptr(),
+            0,
+        );
+        for (kidx, ek_opt) in [
+            (0_i32, Some(&b"K001"[..])),
+            (1, Some(&b"ALT2"[..])),
+            (9, Some(&b"K001"[..])),
+            (0, None),
+            (0, Some(&b"ZZZZ"[..])),
+        ] {
+            let (kp, kl) = ek_opt.map_or((ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+            let _ = coblang_rt_file_read(
+                sb.as_ptr(),
+                sb.len(),
+                rbuf.as_mut_ptr(),
+                8,
+                2,
+                kidx,
+                kp,
+                kl,
+                0,
+                0,
+                1,
+                st.as_mut_ptr(),
+                0,
+            );
+        }
+
+        // `REWRITE`, `DELETE`, `UNLOCK`, `CLOSE`, and `DELETE FILE`.
+        rbuf.copy_from_slice(b"K001ALT9");
+        let _ = coblang_rt_file_rewrite(
+            sb.as_ptr(),
+            sb.len(),
+            rbuf.as_ptr(),
+            8,
+            0,
+            1,
+            st.as_mut_ptr(),
+            0,
+        );
+        let _ = coblang_rt_file_delete(
+            sb.as_ptr(),
+            sb.len(),
+            b"K002ALT2".as_ptr(),
+            8,
+            0,
+            1,
+            st.as_mut_ptr(),
+            0,
+        );
+        let _ = coblang_rt_file_unlock(sb.as_ptr(), sb.len(), st.as_mut_ptr(), 1);
+        let _ = coblang_rt_file_close(sb.as_ptr(), sb.len(), 0, st.as_mut_ptr(), 1);
+        let _ = coblang_rt_file_delete_physical(
+            sb.as_ptr(),
+            sb.len(),
+            dyn_bytes.as_ptr(),
+            dyn_bytes.len(),
+            1,
+            st.as_mut_ptr(),
+            0,
+        );
+    }
+}
+
+/// Sets an in-process runtime environment variable via `DISPLAY UPON ENVIRONMENT-NAME`/`ENVIRONMENT-VALUE`.
+///
+/// # Arguments
+///
+/// * `key` - Environment variable name.
+/// * `val` - Environment variable value.
+#[expect(unsafe_code, reason = "Stages UTF-8 slices into display env ABI.")]
+fn set_rt_env_fio(key: &str, val: &str) {
+    // SAFETY: `key` and `val` are valid UTF-8 byte slices.
+    unsafe {
+        let _ = coblang_rt::coblang_rt_disp_push_raw(key.as_ptr(), key.len());
+        let _ = coblang_rt::m10_abi::coblang_rt_disp_flush_env(0);
+        let _ = coblang_rt::coblang_rt_disp_push_raw(val.as_ptr(), val.len());
+        let _ = coblang_rt::m10_abi::coblang_rt_disp_flush_env(1);
+    }
+}
+
+/// Exercises `-fcallfh` routing across `RELATIVE` (`Sequential` & `Dynamic`), `SEQUENTIAL` advancing `WRITE`s,
+/// and custom [`custom_keep_open_callfh`] callback registration.
+#[test]
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn callfh_extfh_and_custom_callback_all_verbs_coverage() -> Result<()> {
+    use coblang_rt::fileio_abi::test_support::set_callfh_to_extfh;
+
+    let (dir, _guard) = fresh_dir("callfh-all")?;
+    set_rt_env_fio("COB_TRACE_IO", "1");
+    set_rt_env_fio("COB_TRACE_FILE", &dir.join("trace.log").to_string_lossy());
+    set_callfh_to_extfh(true);
+    exercise_callfh_indexed_verbs(&dir);
+
+    let seq_path = dir.join("cfh_seq.dat");
+    let mut seq_spec = base_spec(
+        802,
+        1,
+        HirFileOrganization::Sequential,
+        &seq_path.to_string_lossy(),
+    );
+    seq_spec.assign = WireAssignKind::ExternalEnv(String::from("CFHSEQ"));
+    set_rt_env_fio("DD_CFHSEQ", &seq_path.to_string_lossy());
+    let ssb = encode_file_connector_spec(&seq_spec);
+    let mut st = *b"00";
+
+    // SAFETY: `ssb` and `st` remain valid throughout.
+    unsafe {
+        // Sequential advancing `WRITE`s (`adv_kind` 0..=4) + failed write when closed.
+        let _ = coblang_rt_file_write(
+            ssb.as_ptr(),
+            ssb.len(),
+            b"CLOSEDWR".as_ptr(),
+            8,
+            0,
+            0,
+            0,
+            1,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        let _ = coblang_rt_file_open(
+            ssb.as_ptr(),
+            ssb.len(),
+            ptr::null(),
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        for adv in 0..=4 {
+            let _ = coblang_rt_file_write(
+                ssb.as_ptr(),
+                ssb.len(),
+                b"ADVLINE1".as_ptr(),
+                8,
+                adv,
+                1,
+                0,
+                1,
+                0,
+                st.as_mut_ptr(),
+                0,
+            );
+        }
+        let _ = coblang_rt_file_close(ssb.as_ptr(), ssb.len(), 0, st.as_mut_ptr(), 1);
+    }
+
+    exercise_callfh_relative_and_custom_cb(&dir);
+    set_rt_env_fio("COB_TRACE_IO", "0");
+    close_all_open_connectors();
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Exercises `-fcallfh` `RELATIVE` (`Sequential` & `Dynamic`) verbs and [`custom_keep_open_callfh`].
+///
+/// # Arguments
+///
+/// * `dir` - Isolated scratch directory.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn exercise_callfh_relative_and_custom_cb(dir: &std::path::Path) {
+    let rel_path = dir.join("cfh_rel.dat");
+    let rel_seq_spec = base_spec(
+        803,
+        1,
+        HirFileOrganization::Relative,
+        &rel_path.to_string_lossy(),
+    );
+    let rsb_seq = encode_file_connector_spec(&rel_seq_spec);
+    let mut rel_dyn_spec = rel_seq_spec;
+    rel_dyn_spec.identity = WireConnectorIdentity::UnitOwned {
+        owner_unit: 803,
+        owner_fc: 2,
+    };
+    rel_dyn_spec.access_mode = HirFileAccessMode::Dynamic;
+    let rsb_dyn = encode_file_connector_spec(&rel_dyn_spec);
+    let mut st = *b"00";
+
+    // SAFETY: `rsb_seq`, `rsb_dyn`, and `st` are valid buffers in scope.
+    unsafe {
+        let _ = coblang_rt_file_open(
+            rsb_seq.as_ptr(),
+            rsb_seq.len(),
+            ptr::null(),
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        let _ = coblang_rt_file_write(
+            rsb_seq.as_ptr(),
+            rsb_seq.len(),
+            b"RELREC01".as_ptr(),
+            8,
+            0,
+            0,
+            0,
+            1,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(coblang_rt_file_last_rel_key(), 1);
+        let _ = coblang_rt_file_close(rsb_seq.as_ptr(), rsb_seq.len(), 0, st.as_mut_ptr(), 1);
+    }
+    exercise_callfh_rel_dyn_and_custom_cb(&rsb_dyn);
+}
+
+/// Exercises `-fcallfh` dynamic `RELATIVE` `WRITE`/`START`/`READ` and [`custom_keep_open_callfh`] `CLOSE`/`OPEN`.
+///
+/// # Arguments
+///
+/// * `rsb_dyn` - Encoded dynamic `RELATIVE` [`FileConnectorWireSpec`] bytes.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn exercise_callfh_rel_dyn_and_custom_cb(rsb_dyn: &[u8]) {
+    use coblang_rt::{coblang_rt_register_callfh, fileio_abi::test_support::set_callfh_to_extfh};
+
+    let mut st = *b"00";
+    // SAFETY: `rsb_dyn` and `st` are valid buffers in scope.
+    unsafe {
+        let _ = coblang_rt_file_open(
+            rsb_dyn.as_ptr(),
+            rsb_dyn.len(),
+            ptr::null(),
+            0,
+            2,
+            0,
+            1,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        let _ = coblang_rt_file_write(
+            rsb_dyn.as_ptr(),
+            rsb_dyn.len(),
+            b"RELREC02".as_ptr(),
+            8,
+            0,
+            0,
+            2,
+            1,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        let mut rbuf = [0_u8; 8];
+        for rk in [99_i64, 1] {
+            let _ = coblang_rt_file_start(
+                rsb_dyn.as_ptr(),
+                rsb_dyn.len(),
+                rbuf.as_ptr(),
+                8,
+                0,
+                0,
+                ptr::null(),
+                0,
+                rk,
+                1,
+                st.as_mut_ptr(),
+                0,
+            );
+        }
+        for rk_mode in [0_i32, 2] {
+            let _ = coblang_rt_file_read(
+                rsb_dyn.as_ptr(),
+                rsb_dyn.len(),
+                rbuf.as_mut_ptr(),
+                8,
+                rk_mode,
+                0,
+                ptr::null(),
+                0,
+                1,
+                0,
+                1,
+                st.as_mut_ptr(),
+                0,
+            );
+        }
+        coblang_rt_register_callfh(Some(custom_keep_open_callfh));
+        let _ = coblang_rt_file_close(rsb_dyn.as_ptr(), rsb_dyn.len(), 0, st.as_mut_ptr(), 1);
+        let _ = coblang_rt_file_open(
+            rsb_dyn.as_ptr(),
+            rsb_dyn.len(),
+            ptr::null(),
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        set_callfh_to_extfh(true);
+        let _ = coblang_rt_file_close(rsb_dyn.as_ptr(), rsb_dyn.len(), 0, st.as_mut_ptr(), 1);
+    }
+    set_callfh_to_extfh(false);
+    // SAFETY: `rsb_dyn` and `st` are valid stack buffers; exercises `CLOSE` trace when `pm.is_none() && callfh.is_none()`.
+    unsafe {
+        let _ = coblang_rt_file_close(rsb_dyn.as_ptr(), rsb_dyn.len(), 0, st.as_mut_ptr(), 1);
+    }
 }

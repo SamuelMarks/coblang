@@ -3596,7 +3596,7 @@ fn exercise_extfh_isam_kdb_open_and_query(dir: &Path, fcd: &mut [u8; FCD3_BYTE_L
     let _ = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(fcd));
     assert_eq!(fcd.get(..2), Some(b"35".as_slice()));
     let _ = extfh_call(Some(&ExtfhOp::DeleteFile.encode()), Some(fcd));
-    assert_eq!(fcd.get(..2), Some(b"05".as_slice()));
+    assert_eq!(fcd.get(..2), Some(b"00".as_slice()));
 
     let _ = extfh_call(Some(&ExtfhOp::Open(OpenMode::Output).encode()), Some(fcd));
     assert_eq!(fcd.get(..2), Some(b"00".as_slice()));

@@ -326,6 +326,7 @@ fn lifecycle_isolated_worker() {
             with_c_abi_state(|st| st.stop_run_exit_enabled = true);
             cob_stop_run(19);
         }
+        "c_entry_uninit_exit" => run_c_entry_uninit_exit_worker(),
         "c_host_unres_exit" => {
             // SAFETY: Valid null argv init; exits with code 1 on missing module.
             unsafe {
@@ -390,6 +391,25 @@ fn lifecycle_isolated_worker() {
         }
         "longjmp_checks" => run_longjmp_checks_worker(),
         _ => {}
+    }
+}
+
+/// Subprocess worker arm verifying uninitialized C-entry `exit(1)` when implicit init is disabled.
+#[expect(
+    unsafe_code,
+    reason = "Invokes `coblang_rt_push_call_frame` with null C-entry sentinels."
+)]
+fn run_c_entry_uninit_exit_worker() {
+    with_c_abi_state(|st| {
+        st.reset();
+        st.stop_run_exit_enabled = true;
+    });
+    coblang_rt::set_run_unit_initialized(false);
+    coblang_rt::coblang_rt_set_implicit_init(0);
+    // SAFETY: Null C-entry sentinel pointers trigger uninitialized run-unit exit(1).
+    unsafe {
+        let _ =
+            coblang_rt_push_call_frame(core::ptr::null(), core::ptr::null(), 0, core::ptr::null());
     }
 }
 
@@ -559,7 +579,7 @@ fn lifecycle_init_tidy_stdio_signals_and_env_coverage() {
     for (mode, exp) in [
         ("check_ver_exit", 1),
         ("sigpipe_exit", 0),
-        ("sigsegv_exit", 139),
+        ("sigsegv_exit", 11),
         ("stop_run_exit", 19),
         ("c_host_unres_exit", 1),
         ("longjmp_checks", 0),
@@ -3583,6 +3603,277 @@ unsafe fn run_field_symbol_and_gpi_edge_arms() {
     }
 }
 
+/// Sets a runtime environment variable via `DISPLAY UPON ENVIRONMENT-NAME`/`ENVIRONMENT-VALUE`.
+///
+/// # Arguments
+///
+/// * `key` - Environment variable name.
+/// * `val` - Environment variable value.
+#[expect(unsafe_code, reason = "Stages UTF-8 slices into display env ABI.")]
+fn set_rt_env_10g(key: &str, val: &str) {
+    // SAFETY: `key` and `val` are valid UTF-8 byte slices.
+    unsafe {
+        let _ = coblang_rt::coblang_rt_disp_push_raw(key.as_ptr(), key.len());
+        let _ = coblang_rt::m10_abi::coblang_rt_disp_flush_env(0);
+        let _ = coblang_rt::coblang_rt_disp_push_raw(val.as_ptr(), val.len());
+        let _ = coblang_rt::m10_abi::coblang_rt_disp_flush_env(1);
+    }
+}
+
+/// Exercises C-entry `verify_or_implicitly_init_for_c_entry` branches, `COB_PHYSICAL_CANCEL`,
+/// directory-loaded `CALL`/`CANCEL` (`cancel_module_with_policy`), and `cob_tidy` profiler flush.
+#[expect(
+    unsafe_code,
+    reason = "Tests C-ABI push/pop call frames, dynamic CALL/CANCEL, and profiler tidy flush."
+)]
+fn verify_c_entry_init_cancel_policy_and_prof_tidy() {
+    assert_eq!(run_lifecycle_worker("c_entry_uninit_exit", &[], None), 1);
+
+    let _serial = serial_lock();
+    let dir = std::env::temp_dir().join(format!("coblang_10g_cpol_{}", std::process::id()));
+    let sub_dir = dir.join("sub");
+    let _ = fs::create_dir_all(&sub_dir);
+
+    // 1. C-entry init states: already initialized, implicit-init, and non-exiting uninitialized (empty vs non-empty stack).
+    // SAFETY: Null C-entry sentinel pointers and valid stack frame cleanup.
+    unsafe {
+        coblang_rt::set_run_unit_initialized(true);
+        assert!(coblang_rt::is_run_unit_initialized());
+        let sv0 =
+            coblang_rt_push_call_frame(core::ptr::null(), core::ptr::null(), 0, core::ptr::null());
+        let _ = coblang_rt_pop_call_frame(sv0, 0);
+
+        coblang_rt::set_run_unit_initialized(false);
+        coblang_rt::coblang_rt_set_implicit_init(1);
+        assert!(coblang_rt::is_implicit_init_enabled());
+        let sv1 =
+            coblang_rt_push_call_frame(core::ptr::null(), core::ptr::null(), 0, core::ptr::null());
+        assert!(coblang_rt::is_run_unit_initialized());
+        let _ = coblang_rt_pop_call_frame(sv1, 0);
+        coblang_rt::coblang_rt_set_implicit_init(0);
+        assert!(!coblang_rt::is_implicit_init_enabled());
+
+        coblang_rt::set_run_unit_initialized(false);
+        with_c_abi_state(|st| {
+            st.reset();
+            st.stop_run_exit_enabled = false;
+        });
+        let sv2 =
+            coblang_rt_push_call_frame(core::ptr::null(), core::ptr::null(), 0, core::ptr::null());
+        with_c_abi_state(|st| st.stop_run_exit_enabled = true);
+        let sv3 =
+            coblang_rt_push_call_frame(core::ptr::null(), core::ptr::null(), 0, core::ptr::null());
+        let _ = coblang_rt_pop_call_frame(sv3, 0);
+        let _ = coblang_rt_pop_call_frame(sv2, 0);
+        with_c_abi_state(|st| st.stop_run_exit_enabled = false);
+    }
+
+    verify_cancel_policy_and_dir_call(&dir, &sub_dir);
+    verify_prof_flush_on_run_unit_exit(&dir);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Exercises `DynamicModuleRegistry::cancel_module_with_policy`, `COB_PHYSICAL_CANCEL`, and directory `CALL` cache clearing.
+///
+/// # Arguments
+///
+/// * `dir` - Temporary scratch root directory.
+/// * `sub_dir` - Nested module subdirectory (`dir/sub`).
+#[expect(
+    unsafe_code,
+    reason = "Tests C-ABI `coblang_rt_call_invoke` and `cob_cancel` with directory DSOs."
+)]
+fn verify_cancel_policy_and_dir_call(dir: &std::path::Path, sub_dir: &std::path::Path) {
+    use coblang_dynload::{CancelOutcome, DynamicModuleRegistry};
+
+    let c1 = dir.join("subpol.c");
+    let so1 = sub_dir.join("subpol.so");
+    let _ = fs::write(
+        &c1,
+        "int __coblang_prog_SUBPOL(void) { return 42; }\nvoid __coblang_cancel_SUBPOL(void) {}\n",
+    );
+    let _ = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC"])
+        .arg(&c1)
+        .arg("-o")
+        .arg(&so1)
+        .status();
+
+    let c2 = dir.join("conly.c");
+    let so2 = sub_dir.join("conly.so");
+    let _ = fs::write(&c2, "int conly(void) { return 7; }\n");
+    let _ = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC"])
+        .arg(&c2)
+        .arg("-o")
+        .arg(&so2)
+        .status();
+
+    let mut reg = DynamicModuleRegistry::new();
+    assert_eq!(
+        reg.cancel_module_with_policy("  ", false),
+        CancelOutcome::NotActive
+    );
+    reg.register_entry_owner("ALT_POL", "OWNER_POL");
+    assert_eq!(
+        reg.cancel_module_with_policy("ALT_POL", false),
+        CancelOutcome::NotActive
+    );
+    reg.register_in_binary("INBIN_POL", ResolvedEntrySymbol::from_fn(target_ret77));
+    assert_eq!(
+        reg.cancel_module_with_policy("INBIN_POL", false),
+        CancelOutcome::ResetInBinary
+    );
+
+    let sub_pol_rel = sub_dir.join("subpol").to_string_lossy().into_owned();
+    let conly_rel = sub_dir.join("conly").to_string_lossy().into_owned();
+    let _ = reg.resolve_module(&sub_pol_rel, None);
+    let _ = reg.resolve_module(&conly_rel, None);
+    assert_eq!(
+        reg.cancel_module_with_policy("NO_SUCH_POL", false),
+        CancelOutcome::NotActive
+    );
+    assert_eq!(
+        reg.cancel_module_with_policy("SUBPOL", false),
+        CancelOutcome::ResetInBinary
+    );
+    assert_eq!(
+        reg.cancel_module_with_policy(&conly_rel, false),
+        CancelOutcome::ResetInBinary
+    );
+    assert_eq!(
+        reg.cancel_module_with_policy("SUBPOL", true),
+        CancelOutcome::UnloadedDynamic
+    );
+    assert_eq!(
+        reg.cancel_module_with_policy(&conly_rel, true),
+        CancelOutcome::UnloadedDynamic
+    );
+
+    // Exercise `unresolved_cache.clear()` on path-qualified `CALL` and `COB_PHYSICAL_CANCEL` (`N` vs `Y`).
+    let mut rc_out = 0_i32;
+    let sub_pol_len_i64 = i64::try_from(sub_pol_rel.len()).unwrap_or(0);
+    // SAFETY: Valid caller C string, target byte slices, and `rc_out` stack pointer.
+    unsafe {
+        let _ = coblang_rt_call_invoke(
+            c"M\tp.cob:1".as_ptr(),
+            b"SUBPOL".as_ptr(),
+            6,
+            1,
+            0,
+            core::ptr::null(),
+            &raw mut rc_out,
+        );
+        let _ = coblang_rt_call_invoke(
+            c"M\tp.cob:2".as_ptr(),
+            sub_pol_rel.as_ptr(),
+            sub_pol_len_i64,
+            1,
+            0,
+            core::ptr::null(),
+            &raw mut rc_out,
+        );
+        set_rt_env_10g("COB_PHYSICAL_CANCEL", "N");
+        cob_cancel(c"SUBPOL".as_ptr());
+        set_rt_env_10g("COB_PHYSICAL_CANCEL", "Y");
+        cob_cancel(c"SUBPOL".as_ptr());
+        set_rt_env_10g("COB_PHYSICAL_CANCEL", "");
+        coblang_rt::cob_tidy();
+    }
+}
+
+/// Exercises `m13_abi::flush_prof_on_run_unit_exit` and `0x104` deferred flushing while `is_run_unit_initialized()`.
+///
+/// # Arguments
+///
+/// * `dir` - Temporary scratch directory for CSV output files.
+#[expect(
+    unsafe_code,
+    reason = "Calls `cob_init` and `coblang_rt_m13_debug_prepare` with valid stack slices."
+)]
+fn verify_prof_flush_on_run_unit_exit(dir: &std::path::Path) {
+    use coblang_rt_core::exceptions::{ProfileFrameSpec, ProfileNodeKind, RuntimeProfiler};
+
+    let csv1 = dir.join("tidy1.csv").to_string_lossy().into_owned();
+    let csv2 = dir.join("tidy2.csv").to_string_lossy().into_owned();
+    let csv3 = dir.join("tidy3.csv").to_string_lossy().into_owned();
+
+    // SAFETY: Null `argv` and stack byte slices satisfy `cob_init` and `coblang_rt_m13_debug_prepare`.
+    unsafe {
+        // Case A: empty `prof_default_stem` and `prof_default_src`.
+        coblang_rt::cob_init(0, core::ptr::null());
+        set_rt_env_10g("COB_PROF_ENABLE", "1");
+        set_rt_env_10g("COB_PROF_FILE", &csv1);
+        with_global_runtime(|rt| {
+            let p = rt.exceptions_mut().profiler_mut();
+            *p = RuntimeProfiler::new();
+            let fid = p.register_full_frame(ProfileFrameSpec {
+                module_id: "M",
+                section_name: "",
+                paragraph_name: "",
+                entry_name: "",
+                source_file: "m.cob",
+                line: 1,
+                kind: ProfileNodeKind::Module,
+            });
+            let _ = p.enter_frame_tick(fid, "m.cob", 1);
+        });
+        coblang_rt::cob_tidy();
+
+        // Case B: non-empty `prof_default_stem` + empty `prof_default_src` (`"MSTEM\t"`), plus `0x104` while initialized.
+        coblang_rt::cob_init(0, core::ptr::null());
+        set_rt_env_10g("COB_PROF_ENABLE", "1");
+        set_rt_env_10g("COB_PROF_FILE", &csv2);
+        let _ = coblang_rt::coblang_rt_m13_debug_prepare(
+            core::ptr::null_mut(),
+            0,
+            1,
+            b"MSTEM\t".as_ptr(),
+            6,
+            0x103,
+            1,
+            0,
+            0,
+            b"\t\t".as_ptr(),
+            2,
+        );
+        let _ = coblang_rt::coblang_rt_m13_debug_prepare(
+            core::ptr::null_mut(),
+            0,
+            2,
+            b"MSTEM\t".as_ptr(),
+            6,
+            0x104,
+            1,
+            0,
+            1,
+            b"\t\t".as_ptr(),
+            2,
+        );
+        coblang_rt::cob_tidy();
+
+        // Case C: non-empty `prof_default_stem` and non-empty `prof_default_src`.
+        coblang_rt::cob_init(0, core::ptr::null());
+        set_rt_env_10g("COB_PROF_ENABLE", "1");
+        set_rt_env_10g("COB_PROF_FILE", &csv3);
+        let _ = coblang_rt::coblang_rt_m13_debug_prepare(
+            core::ptr::null_mut(),
+            0,
+            1,
+            b"MSTEM\tmsrc.cob".as_ptr(),
+            14,
+            0x103,
+            1,
+            0,
+            0,
+            b"\t\t".as_ptr(),
+            2,
+        );
+        let _ = coblang_rt::coblang_rt_prepare_stop_run(0);
+        coblang_rt::cob_tidy();
+    }
+}
+
 /// Runs all Track 10G `cob_lifecycle_abi` scenario groups sequentially on a single thread.
 #[test]
 fn track_10g_lifecycle_all_scenarios() {
@@ -3591,4 +3882,5 @@ fn track_10g_lifecycle_all_scenarios() {
     lifecycle_call_invoke_cancel_chaining_and_bridge_coverage();
     lifecycle_param_field_accessors_symbols_watch_and_gpi_coverage();
     lifecycle_remaining_edge_branches_coverage();
+    verify_c_entry_init_cancel_policy_and_prof_tidy();
 }

@@ -194,14 +194,14 @@ fn dump_section_formatting_and_rle_compression() {
 "
     ));
     assert!(ws.contains(
-        "05  A (2) same as (1)
+        "  05      A (2) same as (1)
 "
     ));
     assert!(ws.contains(
-        "10  B (2..3) same as (1)
+        "     10   B (2..3) same as (1)
 "
     ));
-    assert!(ws.contains("15  LEAF"));
+    assert!(ws.contains("       15 LEAF"));
 
     let lnk = format_dump_section(
         DumpSectionKind::Linkage,
@@ -462,6 +462,10 @@ fn exhaustive_exceptions_and_debug_item_edge_branches() {
 
 /// Covers `-fdump` sections and raw byte notation edge branches.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exhaustively checks all DumpSectionKind ABI codes and raw byte formatting branches."
+)]
 fn exhaustive_dump_section_and_raw_byte_branches() {
     assert_eq!(DumpSectionKind::FileSection.header_title(), "FILE");
     assert_eq!(DumpSectionKind::Linkage.header_title(), "LINKAGE");
@@ -499,8 +503,8 @@ fn exhaustive_dump_section_and_raw_byte_branches() {
 
     assert_eq!(format_dump_raw_bytes(b""), "''");
     assert_eq!(format_dump_raw_bytes(b"   "), "ALL SPACES");
-    assert_eq!(format_dump_raw_bytes(b"\0\0"), "LOW-VALUES");
-    assert_eq!(format_dump_raw_bytes(b"\xFF\xFF"), "HIGH-VALUES");
+    assert_eq!(format_dump_raw_bytes(b"\0\0"), "ALL LOW-VALUES");
+    assert_eq!(format_dump_raw_bytes(b"\xFF\xFF"), "ALL HIGH-VALUES");
     assert_eq!(format_dump_raw_bytes(b"AB"), "'AB'");
     assert_eq!(format_dump_raw_bytes(b"\x01\x7F"), "0x017f");
 
@@ -566,10 +570,10 @@ fn exhaustive_dump_section_and_raw_byte_branches() {
             },
         ],
     );
-    assert!(dump.contains("77  IND"));
-    assert!(dump.contains("  03  SINGLE-OCC (1)"));
+    assert!(dump.contains("77        IND"));
+    assert!(dump.contains("  03      SINGLE-OCC (1)"));
     assert!(dump.contains(
-        "  03  GRP-OCC (1).
+        "  03      GRP-OCC (1).
 "
     ));
 }
@@ -593,14 +597,17 @@ fn stacktrace_report_and_memory_canary_formatting() {
             entry_file: String::from("sub1.cob"),
             entry_line: 5,
             last_verb: String::from("MOVE"),
-            locations: vec![(String::from("MAIN-P"), String::from("sub1.cob"), 8)],
+            locations: vec![
+                (String::from("MAIN-P"), String::from("sub1.cob"), 8),
+                (String::new(), String::from("sub1.cob"), 6),
+            ],
         },
     ];
     let st_auto = format_cob_stacktrace(&frames, "");
     assert!(st_auto.contains(r#"Last statement of "sub1" was MOVE"#));
     assert!(st_auto.contains("MAIN-P at sub1.cob:8"));
-    assert!(st_auto.contains(r#"Last statement of "prog" was STATEMENT"#));
-    assert!(st_auto.contains("at prog.cob:12"));
+    assert!(st_auto.contains("\tat sub1.cob:6"));
+    assert!(st_auto.contains(r#"Last statement of "prog" was STATEMENT at line 12 of prog.cob"#));
     assert!(st_auto.contains("Started by prog"));
     let st_explicit = format_cob_stacktrace(&frames, "./prog");
     assert!(st_explicit.contains("Started by ./prog"));
@@ -634,7 +641,7 @@ fn stacktrace_report_and_memory_canary_formatting() {
     assert_eq!(
         bad.as_deref(),
         Some(
-            "libcob: prog.cob:20: error: memory corruption detected after 'TBL' in 'prog'
+            "libcob: prog.cob:20: error: memory violation detected for 'TBL' after CALL
 "
         )
     );

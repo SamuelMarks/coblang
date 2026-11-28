@@ -139,14 +139,27 @@ impl FloatBinary128 {
         Ok(Self(bits128.to_ne_bytes()))
     }
 
-    /// Decodes `self` into an IEEE 754 `f64`.
+    /// Decodes `self` into an IEEE 754 `f64` using round-to-nearest-even.
     ///
     /// # Errors
     ///
     /// Returns [`CoblangError::DecimalDomain`] if `self` encodes `NaN` or `Infinity`.
     pub fn to_f64(self) -> Result<f64> {
+        self.to_f64_with_rounding(RoundingMode::NearestEven)
+    }
+
+    /// Decodes `self` into an IEEE 754 `f64` under `mode` (`NearestEven` vs `Truncation` toward zero).
+    ///
+    /// # Arguments
+    ///
+    /// * `mode` - Rounding mode applied to the discarded 60 significand bits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::DecimalDomain`] if `self` encodes `NaN` or `Infinity`.
+    pub fn to_f64_with_rounding(self, mode: RoundingMode) -> Result<f64> {
         let bits128 = u128::from_ne_bytes(self.0);
-        let sign = (bits128 >> 127) != 0;
+        let sign_u64 = u64::from((bits128 >> 127) != 0) << 63;
         let exp128 = ((bits128 >> 112) & 0x7FFF) as i32;
         let frac128 = bits128 & ((1_u128 << 112) - 1);
 
@@ -157,28 +170,53 @@ impl FloatBinary128 {
             });
         }
         if exp128 == 0 && frac128 == 0 {
-            return Ok(if sign { -0.0 } else { 0.0 });
+            return Ok(f64::from_bits(sign_u64));
         }
 
-        let unbiased = if exp128 == 0 {
-            1 - Self::EXP_BIAS
+        let (unbiased, sig113) = if exp128 == 0 {
+            let lz = (frac128.leading_zeros().cast_signed()) - 15;
+            (1 - Self::EXP_BIAS - lz, frac128 << lz)
         } else {
-            exp128 - Self::EXP_BIAS
+            (exp128 - Self::EXP_BIAS, (1_u128 << 112) | frac128)
         };
-        let mant = if exp128 == 0 {
-            frac128
-        } else {
-            (1_u128 << 112) | frac128
-        };
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "Intentional narrowing from 113-bit binary128 significand to 53-bit f64."
-        )]
-        let mut val = (mant as f64) * 2.0_f64.powi(unbiased - 112);
-        if sign {
-            val = -val;
+        let exp64 = unbiased + 1023;
+        if exp64 >= 0x7FF {
+            return Ok(f64::from_bits(sign_u64 | (0x7FF_u64 << 52)));
         }
-        Ok(val)
+        if exp64 <= 0 {
+            let shr = 60 + (1 - exp64);
+            if shr >= 114 {
+                return Ok(f64::from_bits(sign_u64));
+            }
+            let shr_u32 = u32::try_from(shr).unwrap_or(113);
+            let mut q = u64::try_from(sig113 >> shr_u32).unwrap_or(0);
+            if mode != RoundingMode::Truncation {
+                let rem = sig113 & ((1_u128 << shr_u32) - 1);
+                let half = 1_u128 << (shr_u32 - 1);
+                if rem > half || (rem == half && (q & 1) != 0) {
+                    q += 1;
+                }
+            }
+            return Ok(f64::from_bits(sign_u64 | q));
+        }
+
+        let mut q53 = u64::try_from(sig113 >> 60).unwrap_or(0);
+        if mode != RoundingMode::Truncation {
+            let rem60 = u64::try_from(sig113 & ((1_u128 << 60) - 1)).unwrap_or(0);
+            let half60 = 1_u64 << 59;
+            if rem60 > half60 || (rem60 == half60 && (q53 & 1) != 0) {
+                q53 += 1;
+            }
+        }
+        let (exp_u64, frac52) = if (q53 >> 53) != 0 {
+            (u64::try_from(exp64 + 1).unwrap_or(0x7FF), 0_u64)
+        } else {
+            (u64::try_from(exp64).unwrap_or(0), q53 & ((1_u64 << 52) - 1))
+        };
+        if exp_u64 >= 0x7FF {
+            return Ok(f64::from_bits(sign_u64 | (0x7FF_u64 << 52)));
+        }
+        Ok(f64::from_bits(sign_u64 | (exp_u64 << 52) | frac52))
     }
 
     /// Returns `true` when `self` is finite (biased exponent `< 0x7FFF`).
@@ -952,6 +990,18 @@ impl Decimal128Bid {
             r_mag = r_mag.checked_div_rem(ten).map_or(Uint256::ZERO, |(q, _)| q);
             exp10 += 1;
         }
+        let billion = Uint256::from_u64(1_000_000_000);
+        while r_mag >= billion {
+            let (q, r) = r_mag
+                .checked_div_rem(billion)
+                .unwrap_or((Uint256::ZERO, Uint256::ONE));
+            if r.is_zero() {
+                r_mag = q;
+                exp10 += 9;
+            } else {
+                break;
+            }
+        }
         while r_mag >= ten {
             let (q, r) = r_mag
                 .checked_div_rem(ten)
@@ -1331,6 +1381,18 @@ impl Decimal64Bid {
         if r_mag > max_c {
             r_mag = r_mag.checked_div_rem(ten).map_or(Uint256::ZERO, |(q, _)| q);
             exp10 += 1;
+        }
+        let billion = Uint256::from_u64(1_000_000_000);
+        while r_mag >= billion {
+            let (q, r) = r_mag
+                .checked_div_rem(billion)
+                .unwrap_or((Uint256::ZERO, Uint256::ONE));
+            if r.is_zero() {
+                r_mag = q;
+                exp10 += 9;
+            } else {
+                break;
+            }
         }
         while r_mag >= ten {
             let (q, r) = r_mag

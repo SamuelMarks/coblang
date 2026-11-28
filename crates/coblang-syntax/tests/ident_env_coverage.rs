@@ -283,7 +283,7 @@ fn multi_unit_program_and_function_parsing() -> Result<()> {
     );
     let (grp, _interner, sink) = parse_snippet(src, &dialect)?;
     assert_eq!(grp.units.len(), 2);
-    assert_eq!(sink.error_count(), 2);
+    assert_eq!(sink.error_count(), 3);
 
     if let Some(CompilationUnit::Program(p)) = grp.units.first() {
         assert_eq!(

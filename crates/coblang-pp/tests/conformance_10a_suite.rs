@@ -998,7 +998,6 @@ fn lib_and_replace_limits_and_warning_flags_coverage() -> Result<()> {
     for ok_flag in [
         "-Wfatal-errors",
         "-Wno-fatal-errors",
-        "-Wfatal-errors=5",
         "-Werror=goto-section",
         "-Wno-error=goto-section",
         "-Wno-goto-section",
@@ -1007,6 +1006,7 @@ fn lib_and_replace_limits_and_warning_flags_coverage() -> Result<()> {
         wp.apply_cli_flag(ok_flag)?;
     }
     assert!(wp.apply_cli_flag("-Wfatal-errors=").is_err());
+    assert!(wp.apply_cli_flag("-Wfatal-errors=5").is_err());
     assert!(wp.apply_cli_flag("-Wfatal-errors=abc").is_err());
     let _ = wp.classify(WarningGroup::GotoDifferentSection);
 
@@ -1980,5 +1980,253 @@ fn relaxed_sourceformat_period_and_iso_chevron_warning_coverage() -> Result<()> 
         &mut sink_c23,
     )?;
     assert_eq!(sink_c23.warning_count(), 1);
+    Ok(())
+}
+
+/// Closes remaining `format.rs` branches (`AutoExtended` switches, `>>SOURCE` forms, `Auto` short headers, Area A checks).
+#[test]
+fn format_auto_source_and_area_a_branch_closure() -> Result<()> {
+    let mem = InMemoryCopybookResolver::new();
+    let c23 = DialectConfig::for_dialect(Dialect::Cobol2023);
+    let auto_c23 = PreprocessConfig {
+        initial_format: SourceFormat::Auto,
+        dialect_config: &c23,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &mem,
+    };
+    let mut sm = SourceMap::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+
+    // `AutoExtended` inline `$SET ... SOURCEFORMAT"FREE"`, `"FIXED"`, and `"COBOL85"`, plus `>>SOURCE FORMAT FREE`/`FIXED`.
+    let src_auto = concat!(
+        "      >>DEFINE K AS 1\n",
+        "PROGRAM-ID. A1.\n",
+        "$SET NOSEQ SOURCEFORMAT\"FREE\"\n",
+        "$SET NOSEQ SOURCEFORMAT\"FIXED\"\n",
+        "      $SET NOSEQ SOURCEFORMAT\"COBOL85\"\n",
+        "       PROCEDURE DIVISION.\n",
+        "       .\n",
+        "       ENTRY 'E1'.\n",
+        "       END-IF\n",
+    );
+    let _ = preprocess_source_file(
+        "a1.cob",
+        Path::new("."),
+        src_auto,
+        &auto_c23,
+        &mut sm,
+        &mut sink,
+    )?;
+    assert!(sink.has_errors());
+
+    // `AutoExtended` standalone `>>SOURCE`, `>>SOURCE FORMAT`, `>>SOURCE FORMAT IS`, quoted `'FREE'`/`"FREE"`, `>>SOURCE-COMPUTER`, `>>SOURCE FORMAT FREE`.
+    let mut sink2 = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let src_sdir = concat!(
+        "PROGRAM-ID. A2.\n",
+        ">>SOURCE\n",
+        ">>SOURCE FORMAT\n",
+        ">>SOURCE FORMAT IS\n",
+        ">>SOURCE FORMAT \"FREE\"\n",
+        ">>SOURCE FORMAT 'FREE'\n",
+        ">>SOURCE-COMPUTER.\n",
+        ">>SOURCE FORMAT FREE\n",
+        ">>SOURCE FORMAT COBOL85\n",
+    );
+    let _ = preprocess_source_file(
+        "a2.cob",
+        Path::new("."),
+        src_sdir,
+        &auto_c23,
+        &mut sm,
+        &mut sink2,
+    )?;
+    assert!(sink2.error_count() >= 5);
+
+    // Short first line (`<= 6` chars) in `Auto` both with and without fixed-indented body lines.
+    let gnu = DialectConfig::for_dialect(Dialect::Gnu);
+    let auto_gnu = PreprocessConfig {
+        initial_format: SourceFormat::Auto,
+        dialect_config: &gnu,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &mem,
+    };
+    let mut sink3 = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let _ = preprocess_source_file(
+        "s_fix.cob",
+        Path::new("."),
+        "ID.\n\n*> cmt\n>>DEFINE Z AS 1\nSHORT\n       PROGRAM-ID. P.\n",
+        &auto_gnu,
+        &mut sm,
+        &mut sink3,
+    )?;
+    let _ = preprocess_source_file(
+        "s_free.cob",
+        Path::new("."),
+        "ID.\nPROGRAM-ID. P.\n",
+        &auto_gnu,
+        &mut sm,
+        &mut sink3,
+    )?;
+    Ok(())
+}
+
+/// Closes remaining `listing.rs` branches (`render_compiler_listing_with_sources`, raw copybook tabs/CRLF, multiline `COPY`).
+#[test]
+fn listing_with_sources_and_multiline_copy_closure() -> Result<()> {
+    use coblang_pp::{
+        HeaderVisibility, ListingOptions, ListingSymbols, MessageVisibility,
+        render_compiler_listing_with_sources,
+    };
+
+    let mut mem = InMemoryCopybookResolver::new();
+    mem.insert(
+        None,
+        "raw.cpy",
+        "raw.cpy",
+        "\t01 CPY-A PIC X.\r\n   \n01 CPY-B PIC X.\n",
+    );
+    let gnu = DialectConfig::for_dialect(Dialect::Gnu);
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Fixed,
+        dialect_config: &gnu,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &mem,
+    };
+    let mut sm = SourceMap::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let src = concat!(
+        "       IDENTIFICATION DIVISION.\n",
+        "       PROGRAM-ID. L1.\n",
+        "       DATA DIVISION.\n",
+        "       WORKING-STORAGE SECTION.\n",
+        "       COPY 'raw.cpy'\n",
+        "      * mid-copy comment\n",
+        "           REPLACING ==CPY-A . X== BY ==WS-A==\n",
+        "                     ==Z== BY ==Y=1==.\n",
+        "       COPY \"raw.cpy\".\n",
+    );
+    let unit = preprocess_source_file("l1.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
+
+    // `HideHeader` + `HideMessages` + `OmitSymbols` (and `IncludeSymbols`, plus empty lines).
+    let quiet_opts = ListingOptions {
+        header: HeaderVisibility::HideHeader,
+        messages: MessageVisibility::HideMessages,
+        symbols: ListingSymbols::OmitSymbols,
+        ..ListingOptions::default()
+    };
+    let txt_raw = render_compiler_listing_with_sources(
+        "l1.cob",
+        &unit.root_lines,
+        &unit.tokens,
+        Some(&sm),
+        8,
+        &sink,
+        quiet_opts,
+    );
+    assert!(txt_raw.contains("000001C "));
+    assert!(txt_raw.contains("000002C\n"));
+
+    let sym_opts = ListingOptions {
+        symbols: ListingSymbols::IncludeSymbols,
+        ..quiet_opts
+    };
+    for opts_alt in [
+        sym_opts,
+        ListingOptions {
+            header: HeaderVisibility::HideHeader,
+            messages: MessageVisibility::ShowMessages,
+            ..ListingOptions::default()
+        },
+        ListingOptions {
+            header: HeaderVisibility::ShowHeader,
+            messages: MessageVisibility::HideMessages,
+            ..ListingOptions::default()
+        },
+    ] {
+        let _ = render_compiler_listing_with_sources(
+            "l1.cob",
+            &unit.root_lines,
+            &unit.tokens,
+            Some(&sm),
+            8,
+            &sink,
+            opts_alt,
+        );
+    }
+    let _ =
+        render_compiler_listing_with_sources("e.cob", &[], &[], Some(&sm), 8, &sink, quiet_opts);
+    verify_listing_fallbacks(&unit, &sm, &sink);
+    Ok(())
+}
+
+/// Exercises missing-`FileId` `source_map` fallback and unclosed multiline `COPY` at EOF.
+///
+/// # Arguments
+///
+/// * `unit` - Preprocessed unit with `COPY` lines.
+/// * `sm` - Populated [`SourceMap`].
+/// * `sink` - Diagnostic sink.
+fn verify_listing_fallbacks(
+    unit: &coblang_pp::PreprocessedUnit,
+    sm: &SourceMap,
+    sink: &DiagnosticSink,
+) {
+    use coblang_pp::{ListingOptions, render_compiler_listing_with_sources};
+
+    let empty_sm = SourceMap::new();
+    let _ = render_compiler_listing_with_sources(
+        "l1.cob",
+        &unit.root_lines,
+        &unit.tokens,
+        Some(&empty_sm),
+        8,
+        sink,
+        ListingOptions::default(),
+    );
+    let mut unclosed_lines = unit.root_lines.clone();
+    if let Some(last) = unclosed_lines.last_mut() {
+        last.code = String::from("COPY 'unclosed'");
+    }
+    let _ = render_compiler_listing_with_sources(
+        "u.cob",
+        &unclosed_lines,
+        &[],
+        Some(sm),
+        8,
+        sink,
+        ListingOptions::default(),
+    );
+}
+
+/// Verifies `syn_misc/0062_redundant_periods` consecutive periods on `REPLACE ==a== BY ==b==..` and `COPY a..`.
+#[test]
+fn regression_0062_consecutive_periods_on_replace_and_copy() -> Result<()> {
+    let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+    let mut mem = InMemoryCopybookResolver::new();
+    mem.insert(None, "a", "a.cpy", "       01  var PIC X\u{000a}");
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Fixed,
+        dialect_config: &dcfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &mem,
+    };
+    let src = concat!(
+        "       IDENTIFICATION   DIVISION.\u{000a}",
+        "       PROGRAM-ID.      prog.\u{000a}",
+        "       DATA DIVISION.\u{000a}",
+        "       WORKING-STORAGE SECTION.\u{000a}",
+        "       REPLACE ==a== BY ==b==.. *> comment\u{000a}",
+        "       COPY a..\u{000a}",
+    );
+    let mut sm = SourceMap::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let unit =
+        preprocess_source_file("prog.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
+    assert!(!sink.has_errors());
+    assert!(unit.tokens.iter().any(|t| t.text == "var"));
     Ok(())
 }

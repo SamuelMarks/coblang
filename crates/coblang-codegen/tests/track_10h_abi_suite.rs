@@ -109,6 +109,10 @@ fn call_ctrl(op: i32, line: i32, name: &[u8], s1: i64, s2: i64, s3: i64, cont: &
 
 /// Exercises `0x100`, `0x101`, `0x108`, and unhandled fatal `EC-*` source-file resolution paths.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exercises M13 control opcodes and fatal resolution across null/valid ABI probes."
+)]
 fn m13_control_ops_and_unhandled_fatal_resolution() {
     let _rt_guard = lock_and_reset_rt();
     let _ = coblang_rt_m13_clear_last_exception();

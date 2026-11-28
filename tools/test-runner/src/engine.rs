@@ -429,17 +429,16 @@ fn execute_cobol_compile(
             )))
         }
         CompilerBackend::InProcessCompiler => {
-            let args = build_driver_cli_args(DriverFlavor::Coblang, spec, opt);
+            let flavor = if test_id.starts_with("gcobol/") {
+                DriverFlavor::Gcobol
+            } else {
+                DriverFlavor::Coblang
+            };
+            let args = build_driver_cli_args(flavor, spec, opt);
             let mut out = Vec::new();
             let mut err = Vec::new();
-            let code = execute_compiler_driver(
-                DriverFlavor::Coblang,
-                &args,
-                &spec.env,
-                sandbox,
-                &mut out,
-                &mut err,
-            );
+            let code =
+                execute_compiler_driver(flavor, &args, &spec.env, sandbox, &mut out, &mut err);
             let proc_out = ProcessOutput {
                 exit_code: Some(i32::from(code)),
                 signal: None,
@@ -722,7 +721,8 @@ fn execute_run_binary(
         )));
     }
 
-    let (program, full_args) = resolve_run_command(spec, backend, sandbox);
+    let (program, raw_full_args) = resolve_run_command(spec, backend, sandbox);
+    let (full_args, stdout_redir, stderr_redir) = extract_shell_redirections(&raw_full_args);
     if !spec.via_cobcrun && !program.is_file() {
         return Ok(RawStepDisposition::AssertionFailed(format!(
             "target binary `{}` was not created",
@@ -753,6 +753,12 @@ fn execute_run_binary(
             "program crashed with signal {sig}"
         )));
     }
+    if let Some(out_rel) = &stdout_redir {
+        std::fs::write(sandbox.join(out_rel), &proc_out.stdout)?;
+    }
+    if let Some(err_rel) = &stderr_redir {
+        std::fs::write(sandbox.join(err_rel), &proc_out.stderr)?;
+    }
     if spec.via_cobcrun
         && matches!(
             backend,
@@ -770,17 +776,63 @@ fn execute_run_binary(
             spec.expected_exit_code, proc_out.exit_code
         )));
     }
-    if let Some(mismatch) = verify_output(&spec.stdout, &proc_out.stdout)? {
+    let eff_stdout: &[u8] = if stdout_redir.is_some() {
+        &[]
+    } else {
+        &proc_out.stdout
+    };
+    let eff_stderr: &[u8] = if stderr_redir.is_some() {
+        &[]
+    } else {
+        &proc_out.stderr
+    };
+    if let Some(mismatch) = verify_output(&spec.stdout, eff_stdout)? {
         return Ok(RawStepDisposition::AssertionFailed(format!(
             "stdout: {mismatch}"
         )));
     }
-    if let Some(mismatch) = verify_output(&spec.stderr, &proc_out.stderr)? {
+    if let Some(mismatch) = verify_output(&spec.stderr, eff_stderr)? {
         return Ok(RawStepDisposition::AssertionFailed(format!(
             "stderr: {mismatch}"
         )));
     }
     verify_expected_files(&spec.expected_files, sandbox)
+}
+
+/// Strips shell stdout/stderr redirection tokens (`>file`, `1>file`, `2>file`, or split `[">", "file"]`)
+/// from `args`, returning `(filtered_args, stdout_target, stderr_target)`.
+///
+/// # Arguments
+///
+/// * `args` - Raw argument list from [`RunBinarySpec`].
+#[must_use]
+fn extract_shell_redirections(args: &[String]) -> (Vec<String>, Option<String>, Option<String>) {
+    let mut filtered = Vec::with_capacity(args.len());
+    let mut stdout_file = None;
+    let mut stderr_file = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if (arg == ">" || arg == "1>")
+            && let Some(target) = iter.next()
+        {
+            stdout_file = Some(target.clone());
+        } else if arg == "2>"
+            && let Some(target) = iter.next()
+        {
+            stderr_file = Some(target.clone());
+        } else if let Some(rest) = arg.strip_prefix("1>").or_else(|| arg.strip_prefix('>'))
+            && !rest.is_empty()
+        {
+            stdout_file = Some(String::from(rest));
+        } else if let Some(rest) = arg.strip_prefix("2>")
+            && !rest.is_empty()
+        {
+            stderr_file = Some(String::from(rest));
+        } else {
+            filtered.push(arg.clone());
+        }
+    }
+    (filtered, stdout_file, stderr_file)
 }
 
 /// Locates the sibling `cobcrun-shim` binary next to `exe_path` (or its parent when running from `deps/`).

@@ -60,13 +60,15 @@ pub fn check_and_resolve_files(
     resolve_unit_file_connectors(env, data, &fenv, &mut items_scratch, sink)
 }
 
-/// Policy governing whether a table item (`OCCURS`) may be referenced with zero subscripts.
+/// Policy governing whether a table item (`OCCURS`) may be referenced with zero or partial subscripts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubscriptArityPolicy {
     /// Require all `OCCURS` dimensions to be subscripted.
     RequireAllSubscripts,
     /// Allow zero subscripts when referencing the whole table item (e.g. `LENGTH`, `BYTE-LENGTH`, `XML/JSON`).
     AllowUnsubscriptedTable,
+    /// Allow zero or partial subscripts on `ADD TABLE` / `SUBTRACT TABLE` slice operands.
+    AllowPartialTableSlice,
 }
 
 /// Validates subscript arity, static literal subscript bounds, and refmod bounds on a [`DataRef`].
@@ -188,12 +190,13 @@ pub(crate) fn validate_place_subscripts_and_refmod(
             .dimensions
             .last()
             .is_some_and(|d| d.max != u32::MAX && d.max > 1);
-    let allow_zero = arity_policy == SubscriptArityPolicy::AllowUnsubscriptedTable
-        && given_dims <= expected_dims
-        && !(dref.modifier == DataRefModifier::Plain
-            && relaxed_syntax == RelaxedSyntaxMode::Relaxed
-            && given_dims < expected_dims
-            && is_inherited_only_element);
+    let allow_zero = (arity_policy == SubscriptArityPolicy::AllowPartialTableSlice
+        && given_dims <= expected_dims)
+        || (arity_policy == SubscriptArityPolicy::AllowUnsubscriptedTable
+            && given_dims <= expected_dims
+            && !(dref.modifier == DataRefModifier::Plain
+                && given_dims < expected_dims
+                && is_inherited_only_element));
 
     if expected_dims == 0 && given_dims > 0 {
         sink.emit(Diagnostic::error(
@@ -202,8 +205,8 @@ pub(crate) fn validate_place_subscripts_and_refmod(
             String::from("cannot subscript a non-table data item"),
         ));
     } else if expected_dims > 0 && !allow_zero && given_dims != expected_dims {
+        let lbl = interner.resolve_original(dref.name.base).unwrap_or("item");
         if relaxed_syntax == RelaxedSyntaxMode::Relaxed && given_dims < expected_dims {
-            let lbl = interner.resolve_original(dref.name.base).unwrap_or("item");
             sink.emit(Diagnostic::warning(
                 DiagnosticCode::W0006GeneralWarning,
                 WarningGroup::Others,
@@ -211,10 +214,15 @@ pub(crate) fn validate_place_subscripts_and_refmod(
                 format!("subscript missing for '{lbl}' - defaulting to 1"),
             ));
         } else {
+            let msg = if expected_dims == 1 && given_dims == 0 {
+                format!("'{lbl}' requires one subscript")
+            } else {
+                format!("table item requires {expected_dims} subscript(s), found {given_dims}")
+            };
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0008TypeMismatch,
                 Some(dref.span),
-                format!("table item requires {expected_dims} subscript(s), found {given_dims}"),
+                msg,
             ));
         }
     }
@@ -318,10 +326,14 @@ fn validate_refmod_slice(
     } else if let Some(off) = off_opt
         && (off < 1 || (check_upper && off > max_units))
     {
+        let orig = item
+            .name
+            .and_then(|s| interner.resolve_original(s).ok())
+            .unwrap_or("item");
         sink.emit(Diagnostic::error(
             DiagnosticCode::E0008TypeMismatch,
             Some(rm.span),
-            format!("reference-modification offset `{off}` out of bounds `1..={max_units}`"),
+            format!("offset of '{orig}' out of bounds: {off}"),
         ));
     } else if check_upper
         && let Some(len_val) = len_opt
@@ -509,6 +521,7 @@ pub fn validate_move_compatibility(
 /// * `dialect` - Active [`DialectConfig`].
 /// * `span` - Statement span.
 /// * `sink` - Diagnostic sink.
+#[cfg(test)]
 pub(crate) fn validate_dialect_move_semantics(
     src_expr: &Expr,
     src_hir: &HirExpr,
@@ -518,26 +531,90 @@ pub(crate) fn validate_dialect_move_semantics(
     span: SourceSpan,
     sink: &mut DiagnosticSink,
 ) {
-    if matches!(
+    validate_dialect_move_semantics_with_dst(
         src_expr,
-        Expr::Literal {
-            atom: ValueAtom::Integer(_),
-            ..
+        src_hir,
+        (src_cat, dst_cat),
+        None,
+        None,
+        dialect,
+        span,
+        sink,
+    );
+}
+
+/// Validates dialect-aware `MOVE` legality with optional destination definition note and interner (`run_fundamental/0015`).
+///
+/// # Arguments
+///
+/// * `src_expr` - AST source expression.
+/// * `src_hir` - Lowered [`HirExpr`] source.
+/// * `cats` - `(src_cat, dst_cat)` [`DataCategory`] pair.
+/// * `dst_def` - Optional `(def_span, dst_name, byte_size)` for `-Wtyping` definition notes.
+/// * `interner` - Optional [`SymbolInterner`] for classifying `0` vs non-zero integer literals.
+/// * `dialect` - Active [`DialectConfig`].
+/// * `span` - Statement span.
+/// * `sink` - Diagnostic sink.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Forwards full MOVE source/destination category and note metadata."
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Validates dialect-specific MOVE source/destination category combinations and notes."
+)]
+pub(crate) fn validate_dialect_move_semantics_with_dst(
+    src_expr: &Expr,
+    src_hir: &HirExpr,
+    cats: (DataCategory, DataCategory),
+    dst_def: Option<(SourceSpan, &str, u32)>,
+    interner: Option<&SymbolInterner>,
+    dialect: &DialectConfig,
+    span: SourceSpan,
+    sink: &mut DiagnosticSink,
+) {
+    let (src_cat, dst_cat) = cats;
+    if let Expr::Literal {
+        atom: ValueAtom::Integer(sym),
+        ..
+    } = src_expr
+        && matches!(
+            dst_cat,
+            DataCategory::Group
+                | DataCategory::Alphanumeric
+                | DataCategory::AlphanumericEdited
+                | DataCategory::National
+                | DataCategory::NationalEdited
+        )
+    {
+        let is_zero_int = interner
+            .and_then(|int| int.resolve_original(*sym).ok())
+            .is_some_and(|s| {
+                let t = s.trim();
+                !t.is_empty() && t.bytes().all(|b| b == b'0')
+            });
+        if is_zero_int {
+            let mut diag = Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::Typing,
+                Some(span),
+                String::from("alphanumeric value is expected"),
+            );
+            if let Some((def_sp, dname, bsz)) = dst_def {
+                diag = diag.with_note(
+                    Some(def_sp),
+                    format!("'{dname}' defined here as PIC X({bsz:02})"),
+                );
+            }
+            sink.emit(diag);
+        } else {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::StrictTyping,
+                Some(span),
+                String::from("alphanumeric value is expected"),
+            ));
         }
-    ) && matches!(
-        dst_cat,
-        DataCategory::Group
-            | DataCategory::Alphanumeric
-            | DataCategory::AlphanumericEdited
-            | DataCategory::National
-            | DataCategory::NationalEdited
-    ) {
-        sink.emit(Diagnostic::warning(
-            DiagnosticCode::W0006GeneralWarning,
-            WarningGroup::StrictTyping,
-            Some(span),
-            String::from("alphanumeric value is expected"),
-        ));
     }
     if src_cat == DataCategory::Group || dst_cat == DataCategory::Group {
         return;
@@ -575,19 +652,39 @@ pub(crate) fn validate_dialect_move_semantics(
         let msg = String::from(
             "invalid MOVE statement: non-integer numeric source cannot move to character item",
         );
-        if dialect.screen_conflict_policy == coblang_diag::ScreenConflictPolicy::RelaxedWarning {
-            sink.emit(Diagnostic::warning(
-                DiagnosticCode::W0006GeneralWarning,
-                WarningGroup::Obsolete,
-                Some(span),
-                msg,
-            ));
-        } else {
-            sink.emit(Diagnostic::error(
-                DiagnosticCode::E0008TypeMismatch,
-                Some(span),
-                msg,
-            ));
+        let disp = dialect
+            .feature_rules
+            .get("move-noninteger-to-alphanumeric")
+            .copied()
+            .unwrap_or(
+                if dialect.screen_conflict_policy
+                    == coblang_diag::ScreenConflictPolicy::RelaxedWarning
+                {
+                    coblang_diag::FeatureDisposition::Warning
+                } else {
+                    coblang_diag::FeatureDisposition::Error
+                },
+            );
+        match disp {
+            coblang_diag::FeatureDisposition::Ok | coblang_diag::FeatureDisposition::Ignore => {}
+            coblang_diag::FeatureDisposition::Warning
+            | coblang_diag::FeatureDisposition::Archaic
+            | coblang_diag::FeatureDisposition::Obsolete => {
+                sink.emit(Diagnostic::warning(
+                    DiagnosticCode::W0006GeneralWarning,
+                    WarningGroup::Others,
+                    Some(span),
+                    String::from("MOVE of non-integer to alphanumeric"),
+                ));
+            }
+            coblang_diag::FeatureDisposition::Error
+            | coblang_diag::FeatureDisposition::Unconformable => {
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0008TypeMismatch,
+                    Some(span),
+                    msg,
+                ));
+            }
         }
         return;
     }
@@ -691,6 +788,9 @@ fn validate_figurative_move(
 ) {
     match (fig, dst_cat) {
         (FigurativeValue::Space, DataCategory::Numeric | DataCategory::NumericEdited) => {
+            if dialect == Dialect::Acu {
+                return;
+            }
             if dialect == Dialect::MicroFocus {
                 sink.emit(Diagnostic::warning(
                     DiagnosticCode::W0006GeneralWarning,
@@ -720,30 +820,10 @@ fn validate_figurative_move(
                 String::from("`NULL` cannot be used in `MOVE` (use `SET ... TO NULL`)"),
             ));
         }
-        (FigurativeValue::LowValue | FigurativeValue::HighValue, DataCategory::Numeric) => {
-            sink.emit(Diagnostic::warning(
-                DiagnosticCode::W0002Obsolete,
-                WarningGroup::Obsolete,
-                Some(span),
-                String::from("`MOVE` of figurative constant to numeric item is archaic"),
-            ));
-        }
-        (FigurativeValue::Quote, DataCategory::Numeric) => {
-            if dialect == Dialect::Gnu {
-                sink.emit(Diagnostic::warning(
-                    DiagnosticCode::W0002Obsolete,
-                    WarningGroup::Obsolete,
-                    Some(span),
-                    String::from("`MOVE QUOTE` to numeric item is obsolete"),
-                ));
-            }
-            sink.emit(Diagnostic::warning(
-                DiagnosticCode::W0002Obsolete,
-                WarningGroup::Obsolete,
-                Some(span),
-                String::from("`MOVE` of figurative constant to numeric item is archaic"),
-            ));
-        }
+        (
+            FigurativeValue::LowValue | FigurativeValue::HighValue | FigurativeValue::Quote,
+            DataCategory::Numeric | DataCategory::NumericEdited,
+        ) => emit_archaic_or_obsolete_fig_to_numeric(fig, dst_cat, dialect, span, sink),
         (FigurativeValue::All(_), DataCategory::Numeric) => {
             if let HirExpr::Const {
                 value: HirConstValue::Figurative(HirFigurative::All(bytes)),
@@ -760,6 +840,50 @@ fn validate_figurative_move(
             }
         }
         _ => {}
+    }
+}
+
+/// Emits dialect-specific archaic/obsolete diagnostics for `LOW-VALUE`/`HIGH-VALUE`/`QUOTE` moved to numeric items.
+///
+/// # Arguments
+///
+/// * `fig` - Source [`FigurativeValue`].
+/// * `dst_cat` - Destination [`DataCategory`].
+/// * `dialect` - Active base [`Dialect`].
+/// * `span` - Statement span.
+/// * `sink` - Diagnostic sink.
+fn emit_archaic_or_obsolete_fig_to_numeric(
+    fig: &FigurativeValue,
+    dst_cat: DataCategory,
+    dialect: Dialect,
+    span: SourceSpan,
+    sink: &mut DiagnosticSink,
+) {
+    if dialect == Dialect::Acu {
+        return;
+    }
+    if dialect == Dialect::MicroFocus {
+        sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            WarningGroup::Obsolete,
+            Some(span),
+            String::from("source is non-numeric - substituting zero"),
+        ));
+    } else if dst_cat == DataCategory::Numeric {
+        if *fig == FigurativeValue::Quote && dialect == Dialect::Gnu {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0002Obsolete,
+                WarningGroup::Obsolete,
+                Some(span),
+                String::from("`MOVE QUOTE` to numeric item is obsolete"),
+            ));
+        }
+        sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0002Obsolete,
+            WarningGroup::Obsolete,
+            Some(span),
+            String::from("`MOVE` of figurative constant to numeric item is archaic"),
+        ));
     }
 }
 
@@ -1274,7 +1398,15 @@ fn resolve_set_targets_and_rhs(
             sink,
         );
     }
-    if let Expr::Data(vref) = rhs {
+    if let Expr::Data(vref) = rhs
+        && !(vref.modifier == DataRefModifier::AddressOf
+            && vref.subscripts.is_empty()
+            && vref.refmod.is_none()
+            && matches!(
+                interner.resolve_canonical(vref.name.base),
+                Ok("FH--FCD" | "FH--KEYDEF")
+            ))
+    {
         let _ = symtab.resolve_symbol(
             scope,
             vref.name.base,
@@ -1686,6 +1818,38 @@ pub(crate) fn extract_static_int(expr: &Expr, interner: &SymbolInterner) -> Opti
     extract_static_int_in_scope(expr, None, interner, ConstantFoldingMode::Enabled)
 }
 
+/// Resolves an unsubscripted, non-refmod [`DataRef`] to a scale-`0` integer level-`78` constant and its source text.
+///
+/// # Arguments
+///
+/// * `dref` - Candidate constant [`DataRef`].
+/// * `const_env` - Optional `(scope, symtab)` pair.
+/// * `interner` - Symbol interner.
+#[must_use]
+fn resolve_const_decimal_int<'a>(
+    dref: &DataRef,
+    const_env: Option<(ScopeId, &SymbolTable)>,
+    interner: &'a SymbolInterner,
+) -> Option<(i128, &'a str)> {
+    let (scope, symtab) = const_env?;
+    let ResolvedSymbol::Constant(HirConstValue::Decimal { text, scale, sign }) =
+        symtab.resolve_symbol_silent(scope, dref.name.base, &dref.name.qualifiers)?
+    else {
+        return None;
+    };
+    if scale.get() != 0 {
+        return None;
+    }
+    let raw = interner.resolve_original(text).ok()?;
+    let mag = raw.trim_start_matches(['+', '-']).parse::<i128>().ok()?;
+    let val = if sign == HirDecimalSign::Negative {
+        -mag
+    } else {
+        mag
+    };
+    Some((val, raw))
+}
+
 /// Evaluates compile-time integer expressions (including level-`78` constants), folding `+`/`-`/`*`/`/` when `folding` is [`ConstantFoldingMode::Enabled`].
 ///
 /// # Arguments
@@ -1707,26 +1871,7 @@ pub(crate) fn extract_static_int_in_scope(
             ..
         } => interner.resolve_original(*sym).ok()?.parse::<i128>().ok(),
         Expr::Data(dref) if dref.subscripts.is_empty() && dref.refmod.is_none() => {
-            let (scope, symtab) = const_env?;
-            let ResolvedSymbol::Constant(HirConstValue::Decimal { text, scale, sign }) =
-                symtab.resolve_symbol_silent(scope, dref.name.base, &dref.name.qualifiers)?
-            else {
-                return None;
-            };
-            if scale.get() != 0 {
-                return None;
-            }
-            let mag = interner
-                .resolve_original(text)
-                .ok()?
-                .trim_start_matches(['+', '-'])
-                .parse::<i128>()
-                .ok()?;
-            Some(if sign == HirDecimalSign::Negative {
-                -mag
-            } else {
-                mag
-            })
+            resolve_const_decimal_int(dref, const_env, interner).map(|(v, _)| v)
         }
         Expr::Unary { op, operand, .. } => {
             let v = extract_static_int_in_scope(operand, const_env, interner, folding)?;
@@ -1836,12 +1981,54 @@ pub fn validate_condition_diagnostics(
     interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
 ) {
+    validate_condition_diagnostics_with_folding(
+        cond,
+        (scope, symtab),
+        items,
+        conditions_88,
+        ConstantFoldingMode::Enabled,
+        interner,
+        sink,
+    );
+}
+
+/// Validates constant-expression, literal-size, unsigned-relation, and level-`88` capacity warnings under `folding`.
+///
+/// # Arguments
+///
+/// * `cond` - AST [`Condition`] tree.
+/// * `scope_env` - Active `(scope, symtab)` pair.
+/// * `items` - Solved [`HirDataItem`] arena.
+/// * `conditions_88` - Solved [`HirCondition88`] slice.
+/// * `folding` - Active [`ConstantFoldingMode`].
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+pub fn validate_condition_diagnostics_with_folding(
+    cond: &Condition,
+    scope_env: (ScopeId, &SymbolTable),
+    items: &[HirDataItem],
+    conditions_88: &[HirCondition88],
+    folding: ConstantFoldingMode,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    let (scope, symtab) = scope_env;
     match cond {
         Condition::Relation {
-            subject, op, rhs, ..
+            subject,
+            op,
+            rhs,
+            span,
         } => {
             validate_abbrev_rhs_diagnostics(
-                subject, *op, rhs, scope, symtab, items, interner, sink,
+                subject,
+                *op,
+                rhs,
+                *span,
+                (scope, symtab, folding),
+                items,
+                interner,
+                sink,
             );
         }
         Condition::SignCheck {
@@ -1850,12 +2037,15 @@ pub fn validate_condition_diagnostics(
             span,
             ..
         } => {
-            if is_unsigned_data_expr(subject, scope, symtab, items) {
+            if let Expr::Data(dref) = subject
+                && is_unsigned_data_expr(subject, scope, symtab, items)
+            {
+                let lbl = interner.resolve_original(dref.name.base).unwrap_or("item");
                 sink.emit(Diagnostic::warning(
                     DiagnosticCode::W0006GeneralWarning,
-                    WarningGroup::StrictTyping,
+                    WarningGroup::Others,
                     Some(*span),
-                    String::from("unsigned item is never `NEGATIVE`"),
+                    format!("unsigned '{lbl}' may not be LESS THAN ZERO"),
                 ));
             }
         }
@@ -1871,32 +2061,32 @@ pub fn validate_condition_diagnostics(
             );
         }
         Condition::Not { inner, .. } => {
-            validate_condition_diagnostics(
+            validate_condition_diagnostics_with_folding(
                 inner,
-                scope,
-                symtab,
+                scope_env,
                 items,
                 conditions_88,
+                folding,
                 interner,
                 sink,
             );
         }
         Condition::And { lhs, rhs, .. } | Condition::Or { lhs, rhs, .. } => {
-            validate_condition_diagnostics(
+            validate_condition_diagnostics_with_folding(
                 lhs,
-                scope,
-                symtab,
+                scope_env,
                 items,
                 conditions_88,
+                folding,
                 interner,
                 sink,
             );
-            validate_condition_diagnostics(
+            validate_condition_diagnostics_with_folding(
                 rhs,
-                scope,
-                symtab,
+                scope_env,
                 items,
                 conditions_88,
+                folding,
                 interner,
                 sink,
             );
@@ -1915,21 +2105,21 @@ pub fn validate_condition_diagnostics(
 /// * `subject` - Left-hand relation subject.
 /// * `inherited_op` - Inherited [`RelOp`] from enclosing relation.
 /// * `rhs` - Right-hand [`AbbrevRhs`] node.
-/// * `scope` - Active [`ScopeId`].
-/// * `symtab` - Populated [`SymbolTable`].
+/// * `rel_span` - Enclosing [`Condition::Relation`] span (including trailing lookahead token).
+/// * `env` - `(scope, symtab, folding)` tuple.
 /// * `items` - Solved [`HirDataItem`] arena.
 /// * `interner` - Symbol interner.
 /// * `sink` - Diagnostic sink.
 #[expect(
     clippy::too_many_arguments,
-    reason = "Recursive helper threading relation subject and symbol tables across AbbrevRhs."
+    reason = "Threads full relation span, scope environment, and layout items through abbreviated chains."
 )]
 fn validate_abbrev_rhs_diagnostics(
     subject: &Expr,
     inherited_op: RelOp,
     rhs: &AbbrevRhs,
-    scope: ScopeId,
-    symtab: &SymbolTable,
+    rel_span: SourceSpan,
+    env: (ScopeId, &SymbolTable, ConstantFoldingMode),
     items: &[HirDataItem],
     interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
@@ -1942,8 +2132,23 @@ fn validate_abbrev_rhs_diagnostics(
             span,
         } => {
             let eff_op = op.unwrap_or(inherited_op);
+            let diag_span = if matches!(object, Expr::Binary { .. })
+                && rel_span.file_id == span.file_id
+                && rel_span.end_saturating().as_u32() > object.span().end_saturating().as_u32()
+            {
+                SourceSpan::new(
+                    rel_span.file_id,
+                    coblang_common::ByteOffset::new(
+                        rel_span.end_saturating().as_u32().saturating_sub(1),
+                    ),
+                    coblang_common::ByteLength::new(1),
+                    rel_span.expansion_id,
+                )
+            } else {
+                *span
+            };
             check_single_relation_leaf(
-                subject, eff_op, *negated, object, *span, scope, symtab, items, interner, sink,
+                subject, eff_op, *negated, object, diag_span, env, items, interner, sink,
             );
         }
         AbbrevRhs::Binary {
@@ -1953,15 +2158,15 @@ fn validate_abbrev_rhs_diagnostics(
                 subject,
                 inherited_op,
                 lhs,
-                scope,
-                symtab,
+                rel_span,
+                env,
                 items,
                 interner,
                 sink,
             );
             let next_op = rightmost_explicit_rel_op(lhs).unwrap_or(inherited_op);
             validate_abbrev_rhs_diagnostics(
-                subject, next_op, right, scope, symtab, items, interner, sink,
+                subject, next_op, right, rel_span, env, items, interner, sink,
             );
         }
     }
@@ -1982,7 +2187,68 @@ fn rightmost_explicit_rel_op(rhs: &AbbrevRhs) -> Option<RelOp> {
     }
 }
 
-/// Checks one `(subject, op, negated, object)` leaf for constant truth, unsigned `< 0`, and string literal overflow.
+/// Evaluates compile-time integer expressions including static `FUNCTION LENGTH(x)` / `BYTE-LENGTH(x)` (`run_misc/0162`).
+///
+/// # Arguments
+///
+/// * `expr` - Candidate AST [`Expr`].
+/// * `scope_env` - Active `(scope, symtab)` pair.
+/// * `items` - Solved [`HirDataItem`] arena.
+/// * `interner` - Symbol interner.
+/// * `folding` - Active [`ConstantFoldingMode`].
+#[must_use]
+fn extract_static_int_with_items(
+    expr: &Expr,
+    scope_env: (ScopeId, &SymbolTable),
+    items: &[HirDataItem],
+    interner: &SymbolInterner,
+    folding: ConstantFoldingMode,
+) -> Option<(i128, String)> {
+    let (sc, st) = scope_env;
+    if let Expr::Data(dref) = expr
+        && dref.subscripts.is_empty()
+        && dref.refmod.is_none()
+        && let Some((v, raw)) = resolve_const_decimal_int(dref, Some(scope_env), interner)
+    {
+        return Some((v, raw.to_owned()));
+    }
+    if let Some(v) = extract_static_int_in_scope(expr, Some(scope_env), interner, folding) {
+        return Some((v, v.to_string()));
+    }
+    if let Expr::FunctionCall { name, args, .. } = expr
+        && let [SubscriptItem::Expr(Expr::Data(dref))] = args.as_slice()
+        && dref.refmod.is_none()
+        && dref.subscripts.is_empty()
+        && let Ok(fn_canon) = interner.resolve_canonical(*name)
+        && matches!(fn_canon, "LENGTH" | "BYTE-LENGTH")
+        && let Some(ResolvedSymbol::DataItem(id)) =
+            st.resolve_symbol_silent(sc, dref.name.base, &dref.name.qualifiers)
+        && let Some(it) = items.get(id.as_u32() as usize)
+        && it.dimensions.is_empty()
+        && !matches!(
+            it.ty,
+            HirType::Group {
+                odo_presence: coblang_hir::DynamicOdoPresence::HasDynamicOdo,
+                ..
+            }
+        )
+    {
+        let units = if fn_canon == "LENGTH" {
+            match &it.ty {
+                HirType::National { char_len, .. } | HirType::NationalEdited { char_len, .. } => {
+                    i128::from(*char_len)
+                }
+                _ => i128::from(it.ty.static_byte_size()),
+            }
+        } else {
+            i128::from(it.ty.static_byte_size())
+        };
+        return Some((units, units.to_string()));
+    }
+    None
+}
+
+/// Checks one `(subject, op, negated, object)` leaf for constant truth, unsigned `< 0`, and literal overflow.
 ///
 /// # Arguments
 ///
@@ -1991,8 +2257,7 @@ fn rightmost_explicit_rel_op(rhs: &AbbrevRhs) -> Option<RelOp> {
 /// * `negated` - `NOT` polarity on the leaf.
 /// * `object` - Right-hand [`Expr`].
 /// * `span` - Leaf [`SourceSpan`].
-/// * `scope` - Active [`ScopeId`].
-/// * `symtab` - Populated [`SymbolTable`].
+/// * `env` - `(scope, symtab, folding)` tuple.
 /// * `items` - Solved [`HirDataItem`] arena.
 /// * `interner` - Symbol interner.
 /// * `sink` - Diagnostic sink.
@@ -2006,46 +2271,161 @@ fn check_single_relation_leaf(
     negated: NegationMode,
     object: &Expr,
     span: SourceSpan,
-    scope: ScopeId,
-    symtab: &SymbolTable,
+    env: (ScopeId, &SymbolTable, ConstantFoldingMode),
     items: &[HirDataItem],
     interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
 ) {
+    let (scope, symtab, folding) = env;
     let const_env = Some((scope, symtab));
-    if let (Some(l), Some(r)) = (
-        extract_static_int_in_scope(subject, const_env, interner, ConstantFoldingMode::Enabled),
-        extract_static_int_in_scope(object, const_env, interner, ConstantFoldingMode::Enabled),
-    ) {
+    if folding == ConstantFoldingMode::Enabled
+        && let (Some((l, l_disp)), Some((r, r_disp))) = (
+            extract_static_int_with_items(subject, (scope, symtab), items, interner, folding),
+            extract_static_int_with_items(object, (scope, symtab), items, interner, folding),
+        )
+    {
         let raw = eval_ord_rel_op(l.cmp(&r), op, negated);
         let word = if raw { "TRUE" } else { "FALSE" };
+        let rel_lbl = format_cobol_rel_op(op, negated);
         sink.emit(Diagnostic::warning(
             DiagnosticCode::W0006GeneralWarning,
-            WarningGroup::StrictTyping,
+            WarningGroup::ConstantNumlitExpression,
             Some(span),
-            format!("expression is always {word}"),
+            format!("expression '{l_disp}' {rel_lbl} '{r_disp}' is always {word}"),
         ));
         return;
     }
-    if let (Some(ls), Some(rs)) = (
-        extract_string_lit_bytes(subject),
-        extract_string_lit_bytes(object),
-    ) {
-        let raw = eval_ord_rel_op(cmp_cobol_space_padded(ls, rs), op, negated);
+    if folding == ConstantFoldingMode::Enabled
+        && let (Some(ls), Some(rs)) = (
+            extract_string_const_bytes(subject, const_env),
+            extract_string_const_bytes(object, const_env),
+        )
+    {
+        let raw = eval_ord_rel_op(cmp_cobol_space_padded(&ls, &rs), op, negated);
         let word = if raw { "TRUE" } else { "FALSE" };
+        let l_s = String::from_utf8_lossy(&ls);
+        let r_s = String::from_utf8_lossy(&rs);
+        let rel_lbl = format_cobol_rel_op(op, negated);
         sink.emit(Diagnostic::warning(
             DiagnosticCode::W0006GeneralWarning,
-            WarningGroup::StrictTyping,
+            WarningGroup::ConstantExpression,
             Some(span),
-            format!("expression is always {word}"),
+            format!("expression '{l_s}' {rel_lbl} '{r_s}' is always {word}"),
         ));
+        return;
+    }
+    let norm_op = effective_rel_op(op, negated);
+    if check_numeric_item_constant_relation(
+        subject, object, norm_op, span, env, items, interner, sink,
+    ) || check_numeric_item_constant_relation(
+        object,
+        subject,
+        flip_rel_op_sides(norm_op),
+        span,
+        env,
+        items,
+        interner,
+        sink,
+    ) {
         return;
     }
     check_unsigned_zero_relation(
         subject, op, negated, object, span, scope, symtab, items, interner, sink,
     );
-    check_relation_literal_length(subject, object, span, scope, symtab, items, sink);
-    check_relation_literal_length(object, subject, span, scope, symtab, items, sink);
+    check_relation_literal_length(subject, object, norm_op, span, env, items, interner, sink);
+    check_relation_literal_length(
+        object,
+        subject,
+        flip_rel_op_sides(norm_op),
+        span,
+        env,
+        items,
+        interner,
+        sink,
+    );
+}
+
+/// Applies `NOT` polarity (`negated`) to `op` to obtain a single unnegated [`RelOp`].
+///
+/// # Arguments
+///
+/// * `op` - Base relational operator.
+/// * `negated` - Leaf `NOT` polarity.
+#[must_use]
+const fn effective_rel_op(op: RelOp, negated: NegationMode) -> RelOp {
+    match (op, negated) {
+        (_, NegationMode::Positive) => op,
+        (RelOp::Eq, NegationMode::Negated) => RelOp::Ne,
+        (RelOp::Ne, NegationMode::Negated) => RelOp::Eq,
+        (RelOp::Lt, NegationMode::Negated) => RelOp::Ge,
+        (RelOp::Ge, NegationMode::Negated) => RelOp::Lt,
+        (RelOp::Gt, NegationMode::Negated) => RelOp::Le,
+        (RelOp::Le, NegationMode::Negated) => RelOp::Gt,
+    }
+}
+
+/// Reverses `lhs op rhs` into `rhs flipped_op lhs`.
+///
+/// # Arguments
+///
+/// * `op` - Relational operator with `lhs` on the left.
+#[must_use]
+const fn flip_rel_op_sides(op: RelOp) -> RelOp {
+    match op {
+        RelOp::Eq => RelOp::Eq,
+        RelOp::Ne => RelOp::Ne,
+        RelOp::Lt => RelOp::Gt,
+        RelOp::Gt => RelOp::Lt,
+        RelOp::Le => RelOp::Ge,
+        RelOp::Ge => RelOp::Le,
+    }
+}
+
+/// Extracts raw string bytes from a string literal or a level-`78`/`01 CONSTANT` string constant.
+///
+/// # Arguments
+///
+/// * `expr` - Candidate [`Expr`].
+/// * `const_env` - Optional `(scope, symtab)` pair.
+#[must_use]
+fn extract_string_const_bytes(
+    expr: &Expr,
+    const_env: Option<(ScopeId, &SymbolTable)>,
+) -> Option<Vec<u8>> {
+    match expr {
+        Expr::Literal {
+            atom: ValueAtom::String { bytes, .. },
+            ..
+        } => Some(bytes.clone()),
+        Expr::Data(dref) if dref.subscripts.is_empty() && dref.refmod.is_none() => {
+            let (sc, st) = const_env?;
+            match st.resolve_symbol_silent(sc, dref.name.base, &dref.name.qualifiers)? {
+                ResolvedSymbol::Constant(HirConstValue::Bytes(bytes)) => Some(bytes),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Formats `(op, negated)` into `GnuCOBOL`'s uppercase relational operator wording.
+///
+/// # Arguments
+///
+/// * `op` - Relational operator.
+/// * `negated` - Leaf `NOT` polarity.
+#[must_use]
+const fn format_cobol_rel_op(op: RelOp, negated: NegationMode) -> &'static str {
+    match (op, negated) {
+        (RelOp::Eq, NegationMode::Positive) | (RelOp::Ne, NegationMode::Negated) => "EQUALS",
+        (RelOp::Ne, NegationMode::Positive) | (RelOp::Eq, NegationMode::Negated) => "NOT EQUAL",
+        (RelOp::Lt, NegationMode::Positive) | (RelOp::Ge, NegationMode::Negated) => "LESS THAN",
+        (RelOp::Gt, NegationMode::Positive) | (RelOp::Le, NegationMode::Negated) => "GREATER THAN",
+        (RelOp::Le, NegationMode::Positive) | (RelOp::Gt, NegationMode::Negated) => "LESS OR EQUAL",
+        (RelOp::Ge, NegationMode::Positive) | (RelOp::Lt, NegationMode::Negated) => {
+            "GREATER OR EQUAL"
+        }
+    }
 }
 
 /// Evaluates [`RelOp`] and [`NegationMode`] on a `core::cmp::Ordering`.
@@ -2091,23 +2471,512 @@ fn cmp_cobol_space_padded(lhs: &[u8], rhs: &[u8]) -> core::cmp::Ordering {
     core::cmp::Ordering::Equal
 }
 
-/// Extracts raw alphanumeric literal bytes from `expr` when `expr` is `Expr::Literal { ValueAtom::String }`.
+/// Exact scaled decimal constant (`value = signed_scaled_9 * 10^-9`) for compile-time numeric relation diagnostics.
+struct StaticDecConst {
+    /// Whether the constant is strictly negative (`< 0`).
+    neg: bool,
+    /// Whether the constant is exact zero (`= 0`).
+    is_zero: bool,
+    /// Significant integer digit count (excluding leading zeros).
+    int_digits: usize,
+    /// Significant fractional digit count (excluding trailing fractional zeros).
+    eff_frac_digits: usize,
+    /// Display string for warning messages.
+    disp: String,
+    /// Value scaled by `10^9` when `eff_frac_digits <= 9` and `int_digits <= 18`.
+    scaled_9: Option<i128>,
+}
+
+/// Evaluates an AST [`Expr`] as an exact decimal constant (including `ZERO`, integer/decimal literals,
+/// all-digit string literals, level-`78` constants, and constant `+`/`-`/`*`/`/` expressions).
 ///
 /// # Arguments
 ///
 /// * `expr` - Candidate [`Expr`].
+/// * `const_env` - Optional `(scope, symtab)` pair.
+/// * `interner` - Symbol interner.
+/// * `folding` - Active [`ConstantFoldingMode`].
 #[must_use]
-const fn extract_string_lit_bytes(expr: &Expr) -> Option<&[u8]> {
+fn eval_static_dec_const(
+    expr: &Expr,
+    const_env: Option<(ScopeId, &SymbolTable)>,
+    interner: &SymbolInterner,
+    folding: ConstantFoldingMode,
+) -> Option<StaticDecConst> {
     match expr {
-        Expr::Literal {
-            atom: ValueAtom::String { bytes, .. },
-            ..
-        } => Some(bytes.as_slice()),
+        Expr::Literal { atom, .. } => eval_static_dec_atom(atom, interner),
+        Expr::Data(dref) if dref.subscripts.is_empty() && dref.refmod.is_none() => {
+            let (sc, st) = const_env?;
+            match st.resolve_symbol_silent(sc, dref.name.base, &dref.name.qualifiers)? {
+                ResolvedSymbol::Constant(HirConstValue::Decimal { text, scale, sign }) => {
+                    let raw = interner.resolve_original(text).ok()?;
+                    let mut s = String::new();
+                    if sign == HirDecimalSign::Negative && !raw.starts_with('-') {
+                        s.push('-');
+                    }
+                    let clean = raw.trim_start_matches(['+', '-']);
+                    let sc_u = usize::try_from(scale.get().max(0)).unwrap_or(0);
+                    if sc_u == 0 || clean.contains('.') {
+                        s.push_str(clean);
+                    } else if clean.len() > sc_u {
+                        let split = clean.len() - sc_u;
+                        s.push_str(clean.get(..split).unwrap_or(""));
+                        s.push('.');
+                        s.push_str(clean.get(split..).unwrap_or(""));
+                    } else {
+                        s.push_str("0.");
+                        for _ in 0..(sc_u - clean.len()) {
+                            s.push('0');
+                        }
+                        s.push_str(clean);
+                    }
+                    parse_dec_const_str(&s)
+                }
+                ResolvedSymbol::Constant(HirConstValue::Figurative(HirFigurative::Zero)) => {
+                    Some(StaticDecConst {
+                        neg: false,
+                        is_zero: true,
+                        int_digits: 0,
+                        eff_frac_digits: 0,
+                        disp: String::from("ZERO"),
+                        scaled_9: Some(0),
+                    })
+                }
+                _ => None,
+            }
+        }
+        Expr::Unary { op, operand, .. } => {
+            let inner = eval_static_dec_const(operand, const_env, interner, folding)?;
+            match op {
+                coblang_syntax::ast::UnaryOp::Plus => Some(inner),
+                coblang_syntax::ast::UnaryOp::Minus => {
+                    if inner.is_zero {
+                        Some(inner)
+                    } else {
+                        let neg = !inner.neg;
+                        let disp = if neg {
+                            format!("-{}", inner.disp.trim_start_matches(['+', '-']))
+                        } else {
+                            inner.disp.trim_start_matches(['+', '-']).to_owned()
+                        };
+                        Some(StaticDecConst {
+                            neg,
+                            scaled_9: inner.scaled_9.map(|v| -v),
+                            disp,
+                            ..inner
+                        })
+                    }
+                }
+                coblang_syntax::ast::UnaryOp::BitNot => None,
+            }
+        }
+        Expr::Binary { op, lhs, rhs, .. } if folding == ConstantFoldingMode::Enabled => {
+            let l = eval_static_dec_const(lhs, const_env, interner, folding)?.scaled_9?;
+            let r = eval_static_dec_const(rhs, const_env, interner, folding)?.scaled_9?;
+            let res_9 = match op {
+                BinaryOp::Add => l.checked_add(r)?,
+                BinaryOp::Sub => l.checked_sub(r)?,
+                BinaryOp::Mul => l.checked_mul(r)?.checked_div(1_000_000_000)?,
+                BinaryOp::Div if r != 0 => l.checked_mul(1_000_000_000)?.checked_div(r)?,
+                _ => return None,
+            };
+            format_scaled_9_to_dec_const(res_9)
+        }
         _ => None,
     }
 }
 
-/// Returns `true` when `expr` is a literal `ZERO` or static integer `0`.
+/// Evaluates a literal [`ValueAtom`] into a [`StaticDecConst`] when numeric.
+///
+/// # Arguments
+///
+/// * `atom` - Literal [`ValueAtom`].
+/// * `interner` - Symbol interner.
+#[must_use]
+fn eval_static_dec_atom(atom: &ValueAtom, interner: &SymbolInterner) -> Option<StaticDecConst> {
+    match atom {
+        ValueAtom::Figurative(FigurativeValue::Zero) => Some(StaticDecConst {
+            neg: false,
+            is_zero: true,
+            int_digits: 0,
+            eff_frac_digits: 0,
+            disp: String::from("ZERO"),
+            scaled_9: Some(0),
+        }),
+        ValueAtom::Integer(sym) => parse_dec_const_str(interner.resolve_original(*sym).ok()?),
+        ValueAtom::Decimal {
+            digits,
+            scale,
+            sign,
+        } => {
+            let raw_d = interner.resolve_original(*digits).ok()?;
+            let sc = usize::try_from(scale.get().max(0)).unwrap_or(0);
+            let mut formatted = String::new();
+            if *sign == coblang_syntax::LiteralSign::Negative && !raw_d.starts_with('-') {
+                formatted.push('-');
+            }
+            let clean = raw_d.trim_start_matches(['+', '-']);
+            if sc == 0 {
+                formatted.push_str(clean);
+            } else if clean.len() > sc {
+                let split = clean.len() - sc;
+                formatted.push_str(clean.get(..split).unwrap_or(""));
+                formatted.push('.');
+                formatted.push_str(clean.get(split..).unwrap_or(""));
+            } else {
+                formatted.push('.');
+                for _ in 0..(sc - clean.len()) {
+                    formatted.push('0');
+                }
+                formatted.push_str(clean);
+            }
+            parse_dec_const_str(&formatted)
+        }
+        ValueAtom::String { bytes, .. } => {
+            let s = core::str::from_utf8(bytes).ok()?;
+            if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+                parse_dec_const_str(s)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Formats a `10^9`-scaled signed integer into a [`StaticDecConst`].
+///
+/// # Arguments
+///
+/// * `val_9` - Signed value scaled by `10^9`.
+#[must_use]
+fn format_scaled_9_to_dec_const(val_9: i128) -> Option<StaticDecConst> {
+    let neg = val_9 < 0;
+    let abs = val_9.unsigned_abs();
+    let int_part = abs / 1_000_000_000;
+    let frac_part = abs % 1_000_000_000;
+    let s = if frac_part == 0 {
+        format!("{}{int_part}", if neg { "-" } else { "" })
+    } else {
+        let frac_s = format!("{frac_part:09}");
+        let trimmed_frac = frac_s.trim_end_matches('0');
+        format!("{}{int_part}.{trimmed_frac}", if neg { "-" } else { "" })
+    };
+    parse_dec_const_str(&s)
+}
+
+/// Parses a signed decimal string (`"0000234"`, `"-.1"`, `"1.100"`) into a [`StaticDecConst`].
+///
+/// # Arguments
+///
+/// * `raw` - Raw decimal string.
+#[must_use]
+fn parse_dec_const_str(raw: &str) -> Option<StaticDecConst> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let neg_sign = trimmed.starts_with('-');
+    let body = trimmed.trim_start_matches(['+', '-']);
+    let (int_raw, frac_raw, has_dot) = if let Some((i, f)) = body.split_once('.') {
+        (i, f, true)
+    } else {
+        (body, "", false)
+    };
+    if (int_raw.is_empty() && frac_raw.is_empty())
+        || !int_raw.bytes().all(|b| b.is_ascii_digit())
+        || !frac_raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let sig_int = int_raw.trim_start_matches('0');
+    let eff_frac = frac_raw.trim_end_matches('0');
+    let is_zero = sig_int.is_empty() && eff_frac.is_empty();
+    let neg = neg_sign && !is_zero;
+    let disp_int = if sig_int.is_empty() {
+        if int_raw.is_empty() { "" } else { "0" }
+    } else {
+        sig_int
+    };
+    let mut disp = String::new();
+    if neg {
+        disp.push('-');
+    }
+    disp.push_str(disp_int);
+    if has_dot {
+        disp.push('.');
+        disp.push_str(frac_raw);
+    }
+    let scaled_9 = if sig_int.len() <= 18 && eff_frac.len() <= 9 {
+        let i_val: i128 = if sig_int.is_empty() {
+            0
+        } else {
+            sig_int.parse().ok()?
+        };
+        let mut f_padded = String::from(eff_frac);
+        while f_padded.len() < 9 {
+            f_padded.push('0');
+        }
+        let f_val: i128 = f_padded.parse().ok()?;
+        let mag = i_val.checked_mul(1_000_000_000)?.checked_add(f_val)?;
+        Some(if neg { -mag } else { mag })
+    } else {
+        None
+    };
+    Some(StaticDecConst {
+        neg,
+        is_zero,
+        int_digits: sig_int.len(),
+        eff_frac_digits: eff_frac.len(),
+        disp,
+        scaled_9,
+    })
+}
+
+/// Checks numeric-item vs constant-literal/expression relations for precision, digit-overflow, sign, and max/min bounds (`syn_misc/0003`).
+///
+/// # Arguments
+///
+/// * `data_side` - Candidate numeric data-reference [`Expr`].
+/// * `const_side` - Candidate constant/literal [`Expr`].
+/// * `item_op` - Effective [`RelOp`] normalized with `data_side` on the left.
+/// * `span` - Diagnostic [`SourceSpan`].
+/// * `env` - `(scope, symtab, folding)` tuple.
+/// * `items` - Solved [`HirDataItem`] arena.
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Validates numeric capacity, fractional precision, unsigned < 0, and boundary relations."
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Covers alphanumeric-vs-numeric, unsigned <= 0, fractional precision, digit overflow, and min/max bounds."
+)]
+fn check_numeric_item_constant_relation(
+    data_side: &Expr,
+    const_side: &Expr,
+    item_op: RelOp,
+    span: SourceSpan,
+    env: (ScopeId, &SymbolTable, ConstantFoldingMode),
+    items: &[HirDataItem],
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) -> bool {
+    let (scope, symtab, folding) = env;
+    let Expr::Data(dref) = data_side else {
+        return false;
+    };
+    if dref.refmod.is_some()
+        || matches!(const_side, Expr::Data(od) if symtab.resolve_symbol_silent(scope, od.name.base, &od.name.qualifiers).is_some_and(|s| matches!(s, ResolvedSymbol::DataItem(_))))
+    {
+        return false;
+    }
+    let Some(ResolvedSymbol::DataItem(id)) =
+        symtab.resolve_symbol_silent(scope, dref.name.base, &dref.name.qualifiers)
+    else {
+        return false;
+    };
+    let Some(it) = items.get(id.as_u32() as usize) else {
+        return false;
+    };
+    let (digits, scale, is_unsigned) = match &it.ty {
+        HirType::ZonedDecimal {
+            digits,
+            scale,
+            sign,
+            ..
+        } => (*digits, *scale, *sign == NumericSignSpec::Unsigned),
+        HirType::PackedDecimal {
+            digits,
+            scale,
+            sign,
+            ..
+        }
+        | HirType::BinaryInt {
+            digits,
+            scale,
+            sign,
+            trunc: TruncationPolicy::TruncateToPic,
+            ..
+        } => (*digits, *scale, *sign == Signedness::Unsigned),
+        _ => return false,
+    };
+    let item_name = interner.resolve_original(dref.name.base).unwrap_or("item");
+    if let Expr::Literal {
+        atom: ValueAtom::String { bytes, .. },
+        ..
+    } = const_side
+        && !bytes.iter().all(u8::is_ascii_digit)
+    {
+        let lit_s = String::from_utf8_lossy(bytes);
+        sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            WarningGroup::ConstantExpression,
+            Some(span),
+            format!("literal '{lit_s}' is alphanumeric but '{item_name}' is numeric"),
+        ));
+        return true;
+    }
+    let Some(cst) = eval_static_dec_const(const_side, Some((scope, symtab)), interner, folding)
+    else {
+        return false;
+    };
+    let item_int_cap = usize::try_from((i16::from(digits.get()) - scale.get()).max(0)).unwrap_or(0);
+    let item_frac_cap = usize::try_from(scale.get().max(0)).unwrap_or(0);
+
+    if is_unsigned && cst.is_zero {
+        match item_op {
+            RelOp::Lt => {
+                sink.emit(Diagnostic::warning(
+                    DiagnosticCode::W0006GeneralWarning,
+                    WarningGroup::ConstantExpression,
+                    Some(span),
+                    format!("unsigned '{item_name}' may not be LESS THAN ZERO"),
+                ));
+            }
+            RelOp::Ge => {
+                sink.emit(Diagnostic::warning(
+                    DiagnosticCode::W0006GeneralWarning,
+                    WarningGroup::ConstantExpression,
+                    Some(span),
+                    format!("unsigned '{item_name}' may always be GREATER OR EQUAL ZERO"),
+                ));
+            }
+            _ => {}
+        }
+        return true;
+    }
+
+    if is_unsigned && cst.neg {
+        if cst.eff_frac_digits > item_frac_cap {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::ConstantExpression,
+                Some(span),
+                format!(
+                    "literal '{}' has more decimals than '{item_name}'",
+                    cst.disp
+                ),
+            ));
+        }
+        let msg = match item_op {
+            RelOp::Lt | RelOp::Le => {
+                format!("unsigned '{item_name}' may not be LESS THAN {}", cst.disp)
+            }
+            RelOp::Gt => format!(
+                "unsigned '{item_name}' may always be GREATER THAN {}",
+                cst.disp
+            ),
+            RelOp::Ge => format!(
+                "unsigned '{item_name}' may always be GREATER OR EQUAL {}",
+                cst.disp
+            ),
+            RelOp::Eq => String::from("expression is always FALSE"),
+            RelOp::Ne => String::from("expression is always TRUE"),
+        };
+        sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            WarningGroup::ConstantExpression,
+            Some(span),
+            msg,
+        ));
+        return true;
+    }
+
+    if cst.eff_frac_digits > item_frac_cap {
+        sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            WarningGroup::ConstantExpression,
+            Some(span),
+            format!(
+                "literal '{}' has more decimals than '{item_name}'",
+                cst.disp
+            ),
+        ));
+        if matches!(item_op, RelOp::Eq | RelOp::Ne) {
+            let word = if item_op == RelOp::Eq {
+                "FALSE"
+            } else {
+                "TRUE"
+            };
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::ConstantExpression,
+                Some(span),
+                format!("expression is always {word}"),
+            ));
+        }
+        return true;
+    }
+
+    if cst.int_digits > item_int_cap {
+        sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            WarningGroup::ConstantExpression,
+            Some(span),
+            format!("literal '{}' has more digits than '{item_name}'", cst.disp),
+        ));
+        let always_true = if cst.neg {
+            matches!(item_op, RelOp::Ne | RelOp::Gt | RelOp::Ge)
+        } else {
+            matches!(item_op, RelOp::Ne | RelOp::Lt | RelOp::Le)
+        };
+        let word = if always_true { "TRUE" } else { "FALSE" };
+        sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            WarningGroup::ConstantExpression,
+            Some(span),
+            format!("expression is always {word}"),
+        ));
+        return true;
+    }
+
+    if scale.get() >= 0 && usize::from(digits.get()) <= 18 && item_frac_cap <= 9 {
+        let c_9 = cst.scaled_9.unwrap_or(0);
+        let total_nines = 10_i128.pow(u32::from(digits.get())) - 1;
+        let scale_factor_9 = 10_i128.pow(9 - u32::try_from(item_frac_cap).unwrap_or(0));
+        let max_9 = total_nines.saturating_mul(scale_factor_9);
+        let max_disp = format_max_pic_bound(item_int_cap, item_frac_cap);
+        if c_9 == max_9 && matches!(item_op, RelOp::Gt | RelOp::Ge) {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::ConstantExpression,
+                Some(span),
+                format!("'{item_name}' may not be GREATER THAN {max_disp}"),
+            ));
+            return true;
+        }
+        if !is_unsigned && c_9 == -max_9 && matches!(item_op, RelOp::Lt | RelOp::Le) {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::ConstantExpression,
+                Some(span),
+                format!("'{item_name}' may not be LESS THAN -{max_disp}"),
+            ));
+            return true;
+        }
+    }
+    true
+}
+
+/// Formats the maximum `999[.99]` decimal magnitude for `int_digits` and `frac_digits`.
+///
+/// # Arguments
+///
+/// * `int_digits` - Integer digit positions.
+/// * `frac_digits` - Fractional digit positions.
+#[must_use]
+fn format_max_pic_bound(int_digits: usize, frac_digits: usize) -> String {
+    let mut s = "9".repeat(int_digits);
+    if frac_digits > 0 {
+        s.push('.');
+        s.push_str(&"9".repeat(frac_digits));
+    }
+    s
+}
+
+/// Returns `true` when `expr` is a literal `ZERO` or static zero constant (`0`, `0.0`, `.0`).
 ///
 /// # Arguments
 ///
@@ -2120,16 +2989,8 @@ fn is_zero_constant_expr(
     const_env: Option<(ScopeId, &SymbolTable)>,
     interner: &SymbolInterner,
 ) -> bool {
-    if matches!(
-        expr,
-        Expr::Literal {
-            atom: ValueAtom::Figurative(FigurativeValue::Zero),
-            ..
-        }
-    ) {
-        return true;
-    }
-    extract_static_int_in_scope(expr, const_env, interner, ConstantFoldingMode::Enabled) == Some(0)
+    eval_static_dec_const(expr, const_env, interner, ConstantFoldingMode::Enabled)
+        .is_some_and(|c| c.is_zero)
 }
 
 /// Returns `true` when `expr` resolves to an unsubscripted/elementary unsigned numeric [`HirDataItem`].
@@ -2226,61 +3087,160 @@ fn check_unsigned_zero_relation(
     if impossible_or_taut {
         sink.emit(Diagnostic::warning(
             DiagnosticCode::W0006GeneralWarning,
-            WarningGroup::StrictTyping,
+            WarningGroup::ConstantExpression,
             Some(span),
             String::from("unsigned item relation against `ZERO` has constant outcome"),
         ));
     }
 }
 
-/// Diagnoses string literals longer than the compared character/group data item (`syn_misc/0003`).
+/// Extracts literal bytes when comparing a character/group item (or reference-modified slice) against a literal (`syn_misc/0003`).
+///
+/// # Arguments
+///
+/// * `expr` - Candidate literal [`Expr`].
+/// * `interner` - Symbol interner.
+#[must_use]
+fn extract_alpha_cmp_lit_bytes(expr: &Expr, interner: &SymbolInterner) -> Option<Vec<u8>> {
+    match expr {
+        Expr::Literal { atom, .. } => match atom {
+            ValueAtom::String { bytes, .. } => Some(bytes.clone()),
+            ValueAtom::Integer(sym) => {
+                Some(interner.resolve_original(*sym).ok()?.as_bytes().to_vec())
+            }
+            ValueAtom::Decimal {
+                digits,
+                scale,
+                sign,
+            } => {
+                let raw = interner.resolve_original(*digits).ok()?;
+                let sc = usize::try_from(scale.get().max(0)).unwrap_or(0);
+                let mut s = String::new();
+                if *sign == coblang_syntax::LiteralSign::Negative && !raw.starts_with('-') {
+                    s.push('-');
+                }
+                let clean = raw.trim_start_matches(['+', '-']);
+                if sc == 0 {
+                    s.push_str(clean);
+                } else if clean.len() > sc {
+                    let split = clean.len() - sc;
+                    s.push_str(clean.get(..split).unwrap_or(""));
+                    s.push('.');
+                    s.push_str(clean.get(split..).unwrap_or(""));
+                } else {
+                    s.push('.');
+                    for _ in 0..(sc - clean.len()) {
+                        s.push('0');
+                    }
+                    s.push_str(clean);
+                }
+                Some(s.into_bytes())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Diagnoses literals longer than the compared character/group data item or reference-modification slice (`syn_misc/0003`).
 ///
 /// # Arguments
 ///
 /// * `data_side` - Candidate data-reference [`Expr`].
-/// * `lit_side` - Candidate string-literal [`Expr`].
+/// * `lit_side` - Candidate literal [`Expr`].
+/// * `item_op` - Effective [`RelOp`] normalized with `data_side` on the left.
 /// * `span` - Relation span.
-/// * `scope` - Active [`ScopeId`].
-/// * `symtab` - Populated [`SymbolTable`].
+/// * `env` - `(scope, symtab, folding)` tuple.
 /// * `items` - Solved [`HirDataItem`] arena.
+/// * `interner` - Symbol interner.
 /// * `sink` - Diagnostic sink.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Checks character/group items and reference-modified slices against literal byte lengths."
+)]
 fn check_relation_literal_length(
     data_side: &Expr,
     lit_side: &Expr,
+    item_op: RelOp,
     span: SourceSpan,
-    scope: ScopeId,
-    symtab: &SymbolTable,
+    env: (ScopeId, &SymbolTable, ConstantFoldingMode),
     items: &[HirDataItem],
+    interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
 ) {
-    let (Expr::Data(dref), Some(lit_bytes)) = (data_side, extract_string_lit_bytes(lit_side))
+    let (scope, symtab, folding) = env;
+    let (Expr::Data(dref), Some(lit_bytes)) =
+        (data_side, extract_alpha_cmp_lit_bytes(lit_side, interner))
     else {
         return;
     };
-    if dref.refmod.is_some() {
-        return;
-    }
     let Some(ResolvedSymbol::DataItem(id)) =
         symtab.resolve_symbol_silent(scope, dref.name.base, &dref.name.qualifiers)
     else {
         return;
     };
-    if let Some(it) = items.get(id.as_u32() as usize)
-        && matches!(
-            it.ty.category(),
-            DataCategory::Group
-                | DataCategory::Alphanumeric
-                | DataCategory::Alphabetic
-                | DataCategory::AlphanumericEdited
-        )
-        && lit_bytes.len() > it.ty.static_byte_size() as usize
-    {
+    let Some(it) = items.get(id.as_u32() as usize) else {
+        return;
+    };
+    let base_sz = it.ty.static_byte_size() as usize;
+    let max_len = if let Some(rm) = &dref.refmod {
+        let const_env = Some((scope, symtab));
+        let off_opt = extract_static_int_in_scope(&rm.offset, const_env, interner, folding);
+        let len_opt = rm
+            .length
+            .as_ref()
+            .and_then(|le| extract_static_int_in_scope(le, const_env, interner, folding));
+        let max_from_off = off_opt
+            .and_then(|o| usize::try_from(o).ok())
+            .filter(|&o| o >= 1 && o <= base_sz)
+            .map_or(base_sz, |o| base_sz - o + 1);
+        len_opt
+            .and_then(|l| usize::try_from(l).ok())
+            .filter(|&l| l >= 1)
+            .map_or(max_from_off, |l| max_from_off.min(l))
+    } else if matches!(
+        it.ty.category(),
+        DataCategory::Group
+            | DataCategory::Alphanumeric
+            | DataCategory::Alphabetic
+            | DataCategory::AlphanumericEdited
+    ) {
+        base_sz
+    } else {
+        return;
+    };
+
+    let non_space_overflow = lit_bytes.len() > max_len
+        && lit_bytes
+            .get(max_len..)
+            .is_some_and(|tail| tail.iter().any(|&b| b != b' '));
+    if non_space_overflow {
+        let lit_s = String::from_utf8_lossy(&lit_bytes);
+        let item_name = interner.resolve_original(dref.name.base).unwrap_or("item");
+        let msg = if dref.refmod.is_some() {
+            format!("literal '{lit_s}' is longer than reference-modification of '{item_name}'")
+        } else {
+            format!("literal '{lit_s}' is longer than '{item_name}'")
+        };
         sink.emit(Diagnostic::warning(
             DiagnosticCode::W0004Truncate,
-            WarningGroup::StrictTyping,
+            WarningGroup::ConstantExpression,
             Some(span),
-            String::from("alphanumeric literal is longer than compared data item"),
+            msg,
         ));
+        if matches!(item_op, RelOp::Eq | RelOp::Ne) {
+            let word = if item_op == RelOp::Eq {
+                "FALSE"
+            } else {
+                "TRUE"
+            };
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::ConstantExpression,
+                Some(span),
+                format!("expression is always {word}"),
+            ));
+        }
     }
 }
 
@@ -2315,56 +3275,98 @@ fn validate_condition_88_ref_capacity(
     let Some(parent) = items.get(cond_88.parent_item.as_u32() as usize) else {
         return;
     };
-    let mut all_impossible = !cond_88.ranges.is_empty();
+    let parent_lbl = parent
+        .name
+        .and_then(|s| interner.resolve_original(s).ok())
+        .unwrap_or("item");
     for (low, opt_high) in &cond_88.ranges {
-        let low_bad = opt_high.is_none() && const_value_exceeds_item(low, &parent.ty, interner);
-        if low_bad {
+        if opt_high.is_none()
+            && let Some(msg) = const_value_overflow_message(low, &parent.ty, parent_lbl, interner)
+        {
             sink.emit(Diagnostic::warning(
                 DiagnosticCode::W0004Truncate,
-                WarningGroup::StrictTyping,
+                WarningGroup::ConstantExpression,
                 Some(cond_88.span),
-                String::from("level-`88` literal exceeds conditional variable size"),
+                msg,
             ));
-        } else {
-            all_impossible = false;
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::ConstantExpression,
+                Some(cond_88.span),
+                String::from("expression is always FALSE"),
+            ));
         }
     }
-    if all_impossible {
+}
+
+/// Emits `value size exceeds data size` when `SET cond-88 TO TRUE/FALSE` moves an oversized value (`syn_misc/0004`).
+///
+/// # Arguments
+///
+/// * `val` - Chosen [`HirConstValue`] moved to the parent item.
+/// * `parent_ty` - Parent conditional variable [`HirType`].
+/// * `interner` - Symbol interner.
+/// * `span` - `SET` statement span.
+/// * `sink` - Diagnostic sink.
+pub(crate) fn validate_set_88_truncation(
+    val: &HirConstValue,
+    parent_ty: &HirType,
+    interner: &SymbolInterner,
+    span: SourceSpan,
+    sink: &mut DiagnosticSink,
+) {
+    if const_value_overflow_message(val, parent_ty, "item", interner).is_some() {
         sink.emit(Diagnostic::warning(
-            DiagnosticCode::W0006GeneralWarning,
-            WarningGroup::StrictTyping,
-            Some(cond_88.span),
-            String::from("expression is always FALSE"),
+            DiagnosticCode::W0004Truncate,
+            WarningGroup::Others,
+            Some(span),
+            String::from("value size exceeds data size"),
         ));
     }
 }
 
-/// Returns `true` when `val` cannot match any value stored in `ty` due to byte-length or digit-count overflow.
+/// Returns a truncation message when `val` cannot match any value stored in `ty` due to byte-length or digit-count overflow.
 ///
 /// # Arguments
 ///
 /// * `val` - Candidate [`HirConstValue`].
 /// * `ty` - Parent conditional variable [`HirType`].
+/// * `parent_lbl` - Display name of the parent conditional variable.
 /// * `interner` - Symbol interner.
 #[must_use]
-fn const_value_exceeds_item(val: &HirConstValue, ty: &HirType, interner: &SymbolInterner) -> bool {
+fn const_value_overflow_message(
+    val: &HirConstValue,
+    ty: &HirType,
+    parent_lbl: &str,
+    interner: &SymbolInterner,
+) -> Option<String> {
     match val {
-        HirConstValue::Bytes(bytes) => bytes.len() > ty.static_byte_size() as usize,
+        HirConstValue::Bytes(bytes) => {
+            let cap = ty.static_byte_size() as usize;
+            let overflows = bytes.len() > cap
+                && bytes
+                    .get(cap..)
+                    .is_some_and(|tail| tail.iter().any(|&b| b != b' '));
+            overflows.then(|| {
+                format!(
+                    "literal '{}' is longer than '{parent_lbl}'",
+                    String::from_utf8_lossy(bytes)
+                )
+            })
+        }
         HirConstValue::Decimal { text, scale, .. } => {
-            let raw = interner
-                .resolve_original(*text)
-                .unwrap_or("")
-                .trim_start_matches(['+', '-', '0']);
-            let sig_digits = raw.len();
+            let raw_orig = interner.resolve_original(*text).unwrap_or("");
+            let sig_digits = raw_orig.trim_start_matches(['+', '-', '0']).len();
             let item_digits = match ty {
                 HirType::ZonedDecimal { digits, .. }
                 | HirType::PackedDecimal { digits, .. }
                 | HirType::BinaryInt { digits, .. } => usize::from(digits.get()),
-                _ => return false,
+                _ => return None,
             };
-            scale.get() == 0 && sig_digits > item_digits
+            (scale.get() == 0 && sig_digits > item_digits)
+                .then(|| format!("literal '{raw_orig}' has more digits than '{parent_lbl}'"))
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -2431,6 +3433,36 @@ pub fn validate_dangling_linkage_items(
     interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
 ) {
+    let all_ids: BTreeSet<DataItemId> = items.iter().map(|i| i.id).collect();
+    validate_referenced_dangling_linkage_items(
+        items,
+        bound_roots,
+        based_items,
+        &all_ids,
+        interner,
+        sink,
+    );
+}
+
+/// Emits `-Wlinkage` (`WarningGroup::ImplicitDefine`) warnings for referenced root `LINKAGE` items
+/// not bound by `USING`, `RETURNING`, or `BASED` (`syn_misc/0087`).
+///
+/// # Arguments
+///
+/// * `items` - Unit [`HirDataItem`] arena.
+/// * `bound_roots` - Root symbols bound via `PROCEDURE DIVISION USING`/`RETURNING`, `ENTRY USING`, or `SET ADDRESS OF`.
+/// * `based_items` - Items declared with `BASED`.
+/// * `referenced_roots` - Primary `01`/`77` root [`DataItemId`]s referenced in `PROCEDURE DIVISION`.
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+pub(crate) fn validate_referenced_dangling_linkage_items(
+    items: &[HirDataItem],
+    bound_roots: &BTreeSet<SymbolId>,
+    based_items: &BTreeSet<DataItemId>,
+    referenced_roots: &BTreeSet<DataItemId>,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
     for item in items {
         if item.section == HirStorageSection::Linkage
             && item.parent.is_none()
@@ -2440,6 +3472,7 @@ pub fn validate_dangling_linkage_items(
                 LevelNumber::Hierarchy(1) | LevelNumber::Independent77
             )
             && !based_items.contains(&item.id)
+            && referenced_roots.contains(&item.id)
             && let Some(sym) = item.name
             && !bound_roots.contains(&sym)
         {
@@ -2448,7 +3481,7 @@ pub fn validate_dangling_linkage_items(
                 DiagnosticCode::W0006GeneralWarning,
                 WarningGroup::ImplicitDefine,
                 Some(item.span),
-                format!("LINKAGE item '{lbl}' is not used in `USING` or `RETURNING`"),
+                format!("LINKAGE item '{lbl}' is not a PROCEDURE USING parameter"),
             ));
         }
     }
@@ -2478,6 +3511,41 @@ pub fn validate_divide_by_zero_constant(
             WarningGroup::Others,
             Some(span),
             String::from("divide by constant ZERO"),
+        ));
+    }
+}
+
+/// Emits a warning when `0 ** exp` has a constant non-positive `exp <= 0` (`run_fundamental/0071`).
+///
+/// # Arguments
+///
+/// * `base` - Exponentiation base [`Expr`].
+/// * `exponent` - Exponent [`Expr`].
+/// * `scope` - Active [`ScopeId`].
+/// * `symtab` - Populated [`SymbolTable`].
+/// * `span` - Operator or statement span.
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+pub fn validate_pow_zero_constant(
+    base: &Expr,
+    exponent: &Expr,
+    scope: ScopeId,
+    symtab: &SymbolTable,
+    span: SourceSpan,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    let env = Some((scope, symtab));
+    if is_zero_constant_expr(base, env, interner)
+        && (is_zero_constant_expr(exponent, env, interner)
+            || extract_static_int_in_scope(exponent, env, interner, ConstantFoldingMode::Enabled)
+                .is_some_and(|e| e <= 0))
+    {
+        sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0006GeneralWarning,
+            WarningGroup::Others,
+            Some(span),
+            String::from("invalid exponentiation of constant ZERO"),
         ));
     }
 }
@@ -2620,11 +3688,28 @@ fn check_negative_literal_to_unsigned(
     }
 }
 
-/// Validates numeric literal `MOVE` sign loss and integer capacity overflow under `TruncationPolicy`.
+/// Returns the integer-digit capacity (`(digits - scale).max(0)`) of a fixed-point numeric [`HirType`].
 ///
 /// # Arguments
 ///
-/// * `src_hir` - Lowered source [`HirExpr`].
+/// * `ty` - Candidate [`HirType`].
+#[must_use]
+fn numeric_integer_digit_capacity(ty: &HirType) -> Option<i16> {
+    match ty {
+        HirType::ZonedDecimal { digits, scale, .. }
+        | HirType::PackedDecimal { digits, scale, .. }
+        | HirType::BinaryInt { digits, scale, .. } => {
+            Some((i16::from(digits.get()) - scale.get()).max(0))
+        }
+        _ => None,
+    }
+}
+
+/// Emits `-Wtruncate` / `-Wothers` / `-Wpossible-truncate` warnings for numeric `MOVE` truncation or unsigned destination sign loss.
+///
+/// # Arguments
+///
+/// * `src_hir` - Lowered `MOVE` source expression.
 /// * `dst_ty` - Destination [`HirType`].
 /// * `interner` - Symbol interner.
 /// * `span` - Statement span.
@@ -2637,6 +3722,47 @@ pub fn validate_move_numeric_size_and_sign(
     sink: &mut DiagnosticSink,
 ) {
     check_negative_literal_to_unsigned(src_hir, dst_ty, interner, span, sink);
+    if let HirExpr::Place(src_pl) = src_hir
+        && let (Some(src_int), Some(dst_int)) = (
+            numeric_integer_digit_capacity(&src_pl.effective_ty),
+            numeric_integer_digit_capacity(dst_ty),
+        )
+        && src_int > dst_int
+    {
+        sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0004Truncate,
+            WarningGroup::PossibleTruncate,
+            Some(span),
+            String::from("some digits may be truncated"),
+        ));
+    }
+    if let HirExpr::Const {
+        value: HirConstValue::Bytes(bytes),
+        ..
+    } = src_hir
+        && matches!(
+            dst_ty.category(),
+            DataCategory::Alphabetic
+                | DataCategory::Alphanumeric
+                | DataCategory::AlphanumericEdited
+                | DataCategory::Group
+        )
+    {
+        let cap = dst_ty.static_byte_size() as usize;
+        if bytes.len() > cap
+            && bytes
+                .get(cap..)
+                .is_some_and(|tail| tail.iter().any(|&b| b != b' '))
+        {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0004Truncate,
+                WarningGroup::Others,
+                Some(span),
+                String::from("value size exceeds data size"),
+            ));
+        }
+        return;
+    }
     let Some((text, scale, _)) = extract_decimal_literal_parts(src_hir, interner) else {
         return;
     };
@@ -2665,7 +3791,32 @@ pub fn validate_move_numeric_size_and_sign(
     } else {
         sig_head.len().saturating_add(pad_zeros)
     };
-    let exceeds = match dst_ty {
+    if dst_ty_exceeds_sig_digits(dst_ty, sig_head, pad_zeros, sig_len) {
+        sink.emit(Diagnostic::warning(
+            DiagnosticCode::W0004Truncate,
+            WarningGroup::Others,
+            Some(span),
+            String::from("value size exceeds data size"),
+        ));
+    }
+}
+
+/// Returns `true` when the decimal literal integer magnitude `(sig_head, pad_zeros, sig_len)` overflows `dst_ty`.
+///
+/// # Arguments
+///
+/// * `dst_ty` - Destination [`HirType`].
+/// * `sig_head` - Non-zero leading decimal digits (empty when zero).
+/// * `pad_zeros` - Trailing zero count from negative `ScaleFactor`.
+/// * `sig_len` - Total significant integer digits.
+#[must_use]
+fn dst_ty_exceeds_sig_digits(
+    dst_ty: &HirType,
+    sig_head: &str,
+    pad_zeros: usize,
+    sig_len: usize,
+) -> bool {
+    match dst_ty {
         HirType::ZonedDecimal {
             digits,
             scale: dscale,
@@ -2692,33 +3843,45 @@ pub fn validate_move_numeric_size_and_sign(
                     usize::try_from((i16::from(digits.get()) - dscale.get()).max(0)).unwrap_or(0);
                 sig_len > cap
             } else {
-                let mut full_int = String::with_capacity(sig_len);
-                if !sig_head.is_empty() {
-                    full_int.push_str(sig_head);
-                    full_int.extend(core::iter::repeat_n('0', pad_zeros));
-                }
-                let bits = u32::from(*byte_width).saturating_mul(8);
-                let max_val = match (*sign, bits) {
-                    (Signedness::Unsigned, 0..=127) => (1_u128 << bits) - 1,
-                    (Signedness::Unsigned, _) => u128::MAX,
-                    (Signedness::Signed, 1..=128) => (1_u128 << (bits - 1)) - 1,
-                    (Signedness::Signed, _) => 0,
-                };
-                full_int
-                    .parse::<u128>()
-                    .map_or(!full_int.is_empty(), |v| v > max_val)
+                exceeds_full_binary_range(sig_head, pad_zeros, sig_len, *byte_width, *sign)
             }
         }
         _ => false,
-    };
-    if exceeds {
-        sink.emit(Diagnostic::warning(
-            DiagnosticCode::W0004Truncate,
-            WarningGroup::Others,
-            Some(span),
-            String::from("value size exceeds data size"),
-        ));
     }
+}
+
+/// Returns `true` when the integer magnitude `(sig_head, pad_zeros)` overflows full binary `(byte_width, sign)`.
+///
+/// # Arguments
+///
+/// * `sig_head` - Non-zero leading decimal digits (empty when zero).
+/// * `pad_zeros` - Trailing zero count from negative `ScaleFactor`.
+/// * `sig_len` - Total significant integer digits.
+/// * `byte_width` - Binary storage byte width (`1..=16`).
+/// * `sign` - Signed vs unsigned binary mode.
+#[must_use]
+fn exceeds_full_binary_range(
+    sig_head: &str,
+    pad_zeros: usize,
+    sig_len: usize,
+    byte_width: u8,
+    sign: Signedness,
+) -> bool {
+    let mut full_int = String::with_capacity(sig_len);
+    if !sig_head.is_empty() {
+        full_int.push_str(sig_head);
+        full_int.extend(core::iter::repeat_n('0', pad_zeros));
+    }
+    let bits = u32::from(byte_width).saturating_mul(8);
+    let max_val = match (sign, bits) {
+        (Signedness::Unsigned, 0..=127) => (1_u128 << bits) - 1,
+        (Signedness::Unsigned, _) => u128::MAX,
+        (Signedness::Signed, 1..=128) => (1_u128 << (bits - 1)) - 1,
+        (Signedness::Signed, _) => 0,
+    };
+    full_int
+        .parse::<u128>()
+        .map_or(!full_int.is_empty(), |v| v > max_val)
 }
 
 /// Unit tests for dialect `MOVE` checks, static condition diagnostics, and `CALL`/`LINKAGE`/`CONVERTING` validators.
@@ -3476,8 +4639,7 @@ END FUNCTION TFUNC.
             NegationMode::Negated,
             &str_b,
             sp(),
-            ScopeId::new(0),
-            &symtab,
+            (ScopeId::new(0), &symtab, ConstantFoldingMode::Enabled),
             &[],
             &interner,
             &mut sink,
@@ -3630,7 +4792,16 @@ END FUNCTION TFUNC.
         ] {
             let de = Expr::Data(d);
             let _ = is_unsigned_data_expr(&de, scope, &symtab, &items);
-            check_relation_literal_length(&de, &str_e, sp(), scope, &symtab, &items, &mut sink);
+            check_relation_literal_length(
+                &de,
+                &str_e,
+                RelOp::Eq,
+                sp(),
+                (scope, &symtab, ConstantFoldingMode::Enabled),
+                &items,
+                &interner,
+                &mut sink,
+            );
         }
         let _ = is_unsigned_data_expr(&e1, scope, &symtab, &items);
     }
@@ -3702,10 +4873,11 @@ END FUNCTION TFUNC.
             },
         ];
         let mut sink = all_warn_sink();
-        let _ = const_value_exceeds_item(&dec1, &pk_ty, &interner);
-        let _ = const_value_exceeds_item(
+        let _ = const_value_overflow_message(&dec1, &pk_ty, "item", &interner);
+        let _ = const_value_overflow_message(
             &HirConstValue::Figurative(HirFigurative::Zero),
             &pk_ty,
+            "item",
             &interner,
         );
         for nm in [s1, s_c88_oob, s_c88_bad_parent, s_c88_grp] {
@@ -4881,5 +6053,1123 @@ END FUNCTION TFUNC.
             }
         }
         assert!(sink.has_errors());
+    }
+
+    /// Exercises `AllowPartialTableSlice`, 1D-with-2-subscripts, `validate_dialect_move_semantics_with_dst`,
+    /// `Dialect::Acu` figurative moves, `validate_set_88_truncation`, `validate_pow_zero_constant`,
+    /// and `validate_move_numeric_size_and_sign`.
+    #[test]
+    fn partial_slice_dialect_move_set88_pow_and_size_closure() {
+        let mut interner = SymbolInterner::new();
+        let s_arr = sym(&mut interner, "TBL");
+        let s_one = sym(&mut interner, "1");
+        let s_zero = sym(&mut interner, "0");
+        let s_blank = sym(&mut interner, "   ");
+        let s_42 = sym(&mut interner, "42");
+        let s_neg2 = sym(&mut interner, "-2");
+        let s_two = sym(&mut interner, "2");
+        let s_fh = sym(&mut interner, "FH--FCD");
+
+        let dim = HirOccursDim {
+            min: 1,
+            max: 4,
+            element_byte_stride: 4,
+            depending_on: None,
+            keys: Vec::new(),
+            indexed_by: Vec::new(),
+        };
+        let al4 = HirType::Alphanumeric {
+            byte_len: 4,
+            justified: JustifiedSpec::Left,
+        };
+        let tbl2 = mk_hir_item(
+            0,
+            Some(s_arr),
+            al4.clone(),
+            16,
+            vec![dim.clone(), dim.clone()],
+        );
+        let tbl1 = mk_hir_item(1, Some(s_arr), al4, 16, vec![dim]);
+        let sub1 = SubscriptItem::Expr(Expr::Literal {
+            atom: ValueAtom::Integer(s_one),
+            span: sp(),
+        });
+        let mut sink = all_warn_sink();
+        for subs in [
+            vec![sub1.clone()],
+            vec![sub1.clone(), sub1.clone(), sub1.clone()],
+        ] {
+            let _ = validate_subscripts_and_refmod_with_policy(
+                &mk_dref_full(s_arr, Vec::new(), subs, None),
+                &tbl2,
+                SubscriptArityPolicy::AllowPartialTableSlice,
+                RelaxedSyntaxMode::Strict,
+                &interner,
+                &mut sink,
+            );
+        }
+        let _ = validate_subscripts_and_refmod_with_policy(
+            &mk_dref_full(s_arr, Vec::new(), vec![sub1.clone(), sub1], None),
+            &tbl1,
+            SubscriptArityPolicy::RequireAllSubscripts,
+            RelaxedSyntaxMode::Strict,
+            &interner,
+            &mut sink,
+        );
+
+        let gnu = DialectConfig::for_dialect(Dialect::Gnu);
+        let mut gnu_ok = DialectConfig::for_dialect(Dialect::Gnu);
+        let _ = gnu_ok.feature_rules.insert(
+            String::from("move-noninteger-to-alphanumeric"),
+            coblang_diag::FeatureDisposition::Ok,
+        );
+        let z_hir = HirExpr::Const {
+            value: HirConstValue::Figurative(HirFigurative::Zero),
+            span: sp(),
+        };
+        for int_sym in [s_zero, s_blank, s_42] {
+            let e_int = Expr::Literal {
+                atom: ValueAtom::Integer(int_sym),
+                span: sp(),
+            };
+            for dst_def in [Some((sp(), "WS-X", 4_u32)), None] {
+                validate_dialect_move_semantics_with_dst(
+                    &e_int,
+                    &z_hir,
+                    (DataCategory::Numeric, DataCategory::Alphanumeric),
+                    dst_def,
+                    Some(&interner),
+                    &gnu,
+                    sp(),
+                    &mut sink,
+                );
+            }
+        }
+        let dec_e = Expr::Literal {
+            atom: ValueAtom::Decimal {
+                digits: s_42,
+                scale: ScaleFactor::try_new(1).unwrap_or(ScaleFactor::ZERO),
+                sign: coblang_syntax::LiteralSign::Positive,
+            },
+            span: sp(),
+        };
+        validate_dialect_move_semantics_with_dst(
+            &dec_e,
+            &z_hir,
+            (DataCategory::Numeric, DataCategory::Alphanumeric),
+            None,
+            Some(&interner),
+            &gnu_ok,
+            sp(),
+            &mut sink,
+        );
+
+        validate_figurative_move(
+            &FigurativeValue::Space,
+            &z_hir,
+            DataCategory::Numeric,
+            Dialect::Acu,
+            sp(),
+            &mut sink,
+        );
+        emit_archaic_or_obsolete_fig_to_numeric(
+            &FigurativeValue::Quote,
+            DataCategory::Numeric,
+            Dialect::Acu,
+            sp(),
+            &mut sink,
+        );
+        emit_archaic_or_obsolete_fig_to_numeric(
+            &FigurativeValue::HighValue,
+            DataCategory::NumericEdited,
+            Dialect::Gnu,
+            sp(),
+            &mut sink,
+        );
+
+        exercise_set_pow_and_move_size_helpers(
+            (s_arr, s_one, s_neg2, s_two, s_fh),
+            &interner,
+            &mut sink,
+        );
+    }
+
+    /// Exercises `SET` `FH--FCD` subscript/refmod, `validate_set_88_truncation`, `validate_pow_zero_constant`,
+    /// and `validate_move_numeric_size_and_sign` branches.
+    ///
+    /// # Arguments
+    ///
+    /// * `syms` - `(s_arr, s_one, s_neg2, s_two, s_fh)` symbols.
+    /// * `interner` - Symbol interner.
+    /// * `sink` - Diagnostic sink.
+    fn exercise_set_pow_and_move_size_helpers(
+        syms: (SymbolId, SymbolId, SymbolId, SymbolId, SymbolId),
+        interner: &SymbolInterner,
+        sink: &mut DiagnosticSink,
+    ) {
+        let (s_arr, s_one, s_neg2, s_two, s_fh) = syms;
+        let mut symtab = SymbolTable::default();
+        let sc = symtab.create_scope(None);
+        let sub1 = SubscriptItem::Expr(Expr::Literal {
+            atom: ValueAtom::Integer(s_one),
+            span: sp(),
+        });
+        let rm = mk_rm(
+            Expr::Literal {
+                atom: ValueAtom::Integer(s_one),
+                span: sp(),
+            },
+            None,
+        );
+        for (subs, r_opt) in [(vec![sub1], None), (Vec::new(), Some(rm))] {
+            let mut rhs = mk_dref_full(s_fh, Vec::new(), subs, r_opt);
+            rhs.modifier = DataRefModifier::AddressOf;
+            validate_set_action(
+                &SetAction::ToValue {
+                    targets: vec![mk_dref_full(s_arr, Vec::new(), Vec::new(), None)],
+                    value: Expr::Data(rhs),
+                },
+                sc,
+                &[],
+                &symtab,
+                interner,
+                sink,
+            );
+        }
+
+        let al2 = HirType::Alphanumeric {
+            byte_len: 2,
+            justified: JustifiedSpec::Left,
+        };
+        validate_set_88_truncation(
+            &HirConstValue::Bytes(b"ABCD".to_vec()),
+            &al2,
+            interner,
+            sp(),
+            sink,
+        );
+
+        let z_expr = Expr::Literal {
+            atom: ValueAtom::Figurative(FigurativeValue::Zero),
+            span: sp(),
+        };
+        for exp in [
+            z_expr.clone(),
+            Expr::Literal {
+                atom: ValueAtom::Integer(s_neg2),
+                span: sp(),
+            },
+            Expr::Literal {
+                atom: ValueAtom::Integer(s_two),
+                span: sp(),
+            },
+            Expr::Data(mk_dref_full(s_arr, Vec::new(), Vec::new(), None)),
+        ] {
+            validate_pow_zero_constant(&z_expr, &exp, sc, &symtab, sp(), interner, sink);
+        }
+
+        let z2 = HirType::ZonedDecimal {
+            digits: DigitCount::try_new(2).unwrap_or(DigitCount::ONE),
+            scale: ScaleFactor::ZERO,
+            sign: NumericSignSpec::Unsigned,
+            blank_zero: BlankZeroSpec::RetainZero,
+        };
+        let z4 = HirType::ZonedDecimal {
+            digits: DigitCount::try_new(4).unwrap_or(DigitCount::ONE),
+            scale: ScaleFactor::ZERO,
+            sign: NumericSignSpec::Unsigned,
+            blank_zero: BlankZeroSpec::RetainZero,
+        };
+        for (src_ty, dst_ty) in [
+            (z4.clone(), z2.clone()),
+            (z2.clone(), z4),
+            (HirType::Pointer, z2),
+        ] {
+            let pl = HirExpr::Place(HirPlace {
+                item: DataItemId::new(0),
+                static_offset: ByteOffset::ZERO,
+                subscripts: Vec::new(),
+                refmod: None,
+                effective_ty: src_ty,
+                check_mask: ExceptionCheckMask::NONE,
+                span: sp(),
+            });
+            validate_move_numeric_size_and_sign(&pl, &dst_ty, interner, sp(), sink);
+        }
+        for bytes in [b"ABCD".to_vec(), b"AB  ".to_vec(), b"A".to_vec()] {
+            validate_move_numeric_size_and_sign(
+                &HirExpr::Const {
+                    value: HirConstValue::Bytes(bytes),
+                    span: sp(),
+                },
+                &al2,
+                interner,
+                sp(),
+                sink,
+            );
+        }
+    }
+
+    /// Exercises private decimal/relation evaluators (`parse_dec_const_str`, `format_scaled_9_to_dec_const`,
+    /// `eval_static_dec_const`, `extract_static_int_with_items`, `check_numeric_item_constant_relation`,
+    /// `check_unsigned_zero_relation`, and `check_relation_literal_length`).
+    #[test]
+    fn condition_decimal_unsigned_and_refmod_relation_closure() {
+        for raw in [
+            "",
+            "   ",
+            ".",
+            ".0",
+            ".5",
+            "0.0",
+            "-0.0",
+            "-1.5",
+            "12A",
+            "12.3B",
+            "12345678901234567890",
+            "1.1234567891",
+        ] {
+            let _ = parse_dec_const_str(raw);
+        }
+        for v9 in [0_i128, 1_500_000_000, -1_500_000_000, 2_000_000_000] {
+            let _ = format_scaled_9_to_dec_const(v9);
+        }
+
+        let mut interner = SymbolInterner::new();
+        let mut symtab = SymbolTable::default();
+        let sc = symtab.create_scope(None);
+        let items = setup_unit_cond_items(&mut interner, &mut symtab, sc);
+        exercise_unit_static_fn_and_abbrev(sc, &symtab, &items, &mut interner);
+        exercise_unit_numeric_and_alpha_relations(sc, &symtab, &items, &mut interner);
+    }
+
+    /// Builds [`HirDataItem`]s and symbol bindings for condition diagnostic unit tests.
+    ///
+    /// # Arguments
+    ///
+    /// * `interner` - Mutable [`SymbolInterner`].
+    /// * `symtab` - Mutable [`SymbolTable`].
+    /// * `sc` - Target [`ScopeId`].
+    fn setup_unit_cond_items(
+        interner: &mut SymbolInterner,
+        symtab: &mut SymbolTable,
+        sc: ScopeId,
+    ) -> Vec<HirDataItem> {
+        let d = |n: u8| DigitCount::try_new(n).unwrap_or(DigitCount::ONE);
+        let s = |n: i16| ScaleFactor::try_new(n).unwrap_or(ScaleFactor::ZERO);
+        let defs: [(&str, HirType, Vec<HirOccursDim>); 9] = [
+            (
+                "U-99",
+                HirType::ZonedDecimal {
+                    digits: d(2),
+                    scale: s(0),
+                    sign: NumericSignSpec::Unsigned,
+                    blank_zero: BlankZeroSpec::RetainZero,
+                },
+                Vec::new(),
+            ),
+            (
+                "S-99V9",
+                HirType::PackedDecimal {
+                    digits: d(3),
+                    scale: s(1),
+                    sign: Signedness::Signed,
+                    unsigned_comp6: coblang_hir::Comp6Mode::StandardComp3,
+                },
+                Vec::new(),
+            ),
+            (
+                "P-SCALED",
+                HirType::ZonedDecimal {
+                    digits: d(2),
+                    scale: s(-2),
+                    sign: NumericSignSpec::Unsigned,
+                    blank_zero: BlankZeroSpec::RetainZero,
+                },
+                Vec::new(),
+            ),
+            (
+                "BIG-20",
+                HirType::ZonedDecimal {
+                    digits: d(20),
+                    scale: s(0),
+                    sign: NumericSignSpec::Unsigned,
+                    blank_zero: BlankZeroSpec::RetainZero,
+                },
+                Vec::new(),
+            ),
+            (
+                "FRAC-10",
+                HirType::ZonedDecimal {
+                    digits: d(12),
+                    scale: s(10),
+                    sign: NumericSignSpec::Unsigned,
+                    blank_zero: BlankZeroSpec::RetainZero,
+                },
+                Vec::new(),
+            ),
+            (
+                "FLT-UNS",
+                HirType::BinaryInt {
+                    byte_width: 4,
+                    digits: d(9),
+                    scale: s(0),
+                    sign: Signedness::Unsigned,
+                    endian: coblang_hir::BinaryEndianness::Native,
+                    trunc: TruncationPolicy::FullBinaryRange,
+                },
+                Vec::new(),
+            ),
+            (
+                "AL-4",
+                HirType::Alphanumeric {
+                    byte_len: 4,
+                    justified: JustifiedSpec::Left,
+                },
+                Vec::new(),
+            ),
+            (
+                "NAT-3",
+                HirType::National {
+                    char_len: 3,
+                    justified: JustifiedSpec::Left,
+                },
+                Vec::new(),
+            ),
+            (
+                "ODO-G",
+                HirType::Group {
+                    static_byte_len: 8,
+                    odo_presence: DynamicOdoPresence::HasDynamicOdo,
+                },
+                Vec::new(),
+            ),
+        ];
+        let mut out = Vec::new();
+        for (idx, (nm, ty, dims)) in defs.into_iter().enumerate() {
+            let id = u32::try_from(idx).unwrap_or(0);
+            let sym_id = sym(interner, nm);
+            let sz = ty.static_byte_size();
+            out.push(mk_hir_item(id, Some(sym_id), ty, sz, dims));
+            symtab.insert_symbol(
+                sc,
+                sym_id,
+                SymbolCandidate {
+                    target: ResolvedSymbol::DataItem(DataItemId::new(id)),
+                    qualifiers: Vec::new(),
+                    visibility: GlobalVisibility::Local,
+                },
+            );
+        }
+        let arr_sym = sym(interner, "ARR-1");
+        out.push(mk_hir_item(
+            9,
+            Some(arr_sym),
+            HirType::Alphanumeric {
+                byte_len: 2,
+                justified: JustifiedSpec::Left,
+            },
+            4,
+            vec![HirOccursDim {
+                min: 1,
+                max: 2,
+                element_byte_stride: 2,
+                depending_on: None,
+                keys: Vec::new(),
+                indexed_by: Vec::new(),
+            }],
+        ));
+        symtab.insert_symbol(
+            sc,
+            arr_sym,
+            SymbolCandidate {
+                target: ResolvedSymbol::DataItem(DataItemId::new(9)),
+                qualifiers: Vec::new(),
+                visibility: GlobalVisibility::Local,
+            },
+        );
+        for (nm, id) in [("DANG-IT", 999_u32)] {
+            let ds = sym(interner, nm);
+            symtab.insert_symbol(
+                sc,
+                ds,
+                SymbolCandidate {
+                    target: ResolvedSymbol::DataItem(DataItemId::new(id)),
+                    qualifiers: Vec::new(),
+                    visibility: GlobalVisibility::Local,
+                },
+            );
+        }
+        symtab.insert_symbol(
+            sc,
+            SymbolId::new(777_777),
+            SymbolCandidate {
+                target: ResolvedSymbol::DataItem(DataItemId::new(0)),
+                qualifiers: Vec::new(),
+                visibility: GlobalVisibility::Local,
+            },
+        );
+        out
+    }
+
+    /// Exercises `extract_static_int_with_items`, `BitNot`, `validate_abbrev_rhs_diagnostics` spans, and `SignCheck`.
+    ///
+    /// # Arguments
+    ///
+    /// * `sc` - Active [`ScopeId`].
+    /// * `symtab` - Populated [`SymbolTable`].
+    /// * `items` - Fixture [`HirDataItem`] slice.
+    /// * `interner` - Mutable [`SymbolInterner`].
+    fn exercise_unit_static_fn_and_abbrev(
+        sc: ScopeId,
+        symtab: &SymbolTable,
+        items: &[HirDataItem],
+        interner: &mut SymbolInterner,
+    ) {
+        let mut sink = all_warn_sink();
+        let s_five = sym(interner, "5");
+        let s_len = sym(interner, "LENGTH");
+        let s_blen = sym(interner, "BYTE-LENGTH");
+        let s_al = sym(interner, "AL-4");
+        let s_nat = sym(interner, "NAT-3");
+        let s_odo = sym(interner, "ODO-G");
+        let s_arr = sym(interner, "ARR-1");
+        let s_dang = sym(interner, "DANG-IT");
+
+        let int5 = Expr::Literal {
+            atom: ValueAtom::Integer(s_five),
+            span: sp(),
+        };
+        let rm1 = mk_rm(int5.clone(), None);
+        let bitnot5 = Expr::Unary {
+            op: UnaryOp::BitNot,
+            operand: Box::new(int5.clone()),
+            span: sp(),
+        };
+        let bin_obj = Expr::Binary {
+            op: BinaryOp::Add,
+            lhs: Box::new(bitnot5),
+            rhs: Box::new(int5.clone()),
+            span: sp(),
+        };
+
+        let other_file_sp = SourceSpan::new(
+            FileId::new(1),
+            ByteOffset::new(50),
+            ByteLength::new(10),
+            ExpansionId::ROOT,
+        );
+        let wider_sp = SourceSpan::new(
+            FileId::new(0),
+            ByteOffset::new(0),
+            ByteLength::new(40),
+            ExpansionId::ROOT,
+        );
+        for r_sp in [other_file_sp, sp(), wider_sp] {
+            let cond = Condition::Relation {
+                subject: int5.clone(),
+                op: RelOp::Eq,
+                rhs: AbbrevRhs::Leaf {
+                    negated: NegationMode::Positive,
+                    op: None,
+                    object: bin_obj.clone(),
+                    span: sp(),
+                },
+                span: r_sp,
+            };
+            validate_condition_diagnostics(&cond, sc, symtab, items, &[], interner, &mut sink);
+            validate_condition_diagnostics_with_folding(
+                &cond,
+                (sc, symtab),
+                items,
+                &[],
+                ConstantFoldingMode::Disabled,
+                interner,
+                &mut sink,
+            );
+        }
+
+        for dref_v in [
+            mk_dref_full(
+                s_al,
+                Vec::new(),
+                vec![SubscriptItem::Expr(int5.clone())],
+                None,
+            ),
+            mk_dref_full(s_al, Vec::new(), Vec::new(), Some(rm1.clone())),
+        ] {
+            let _ = extract_static_int_with_items(
+                &Expr::Data(dref_v.clone()),
+                (sc, symtab),
+                items,
+                interner,
+                ConstantFoldingMode::Enabled,
+            );
+            let _ = extract_string_const_bytes(&Expr::Data(dref_v.clone()), Some((sc, symtab)));
+            let _ = eval_static_dec_const(
+                &Expr::Data(dref_v),
+                Some((sc, symtab)),
+                interner,
+                ConstantFoldingMode::Enabled,
+            );
+        }
+        let _ = eval_static_dec_const(
+            &bin_obj,
+            Some((sc, symtab)),
+            interner,
+            ConstantFoldingMode::Disabled,
+        );
+
+        for (fn_s, arg_e) in [
+            (
+                s_len,
+                Expr::Data(mk_dref_full(s_al, Vec::new(), Vec::new(), None)),
+            ),
+            (
+                s_len,
+                Expr::Data(mk_dref_full(s_nat, Vec::new(), Vec::new(), None)),
+            ),
+            (
+                s_blen,
+                Expr::Data(mk_dref_full(s_nat, Vec::new(), Vec::new(), None)),
+            ),
+            (
+                s_len,
+                Expr::Data(mk_dref_full(s_odo, Vec::new(), Vec::new(), None)),
+            ),
+            (
+                s_len,
+                Expr::Data(mk_dref_full(s_arr, Vec::new(), Vec::new(), None)),
+            ),
+            (
+                s_len,
+                Expr::Data(mk_dref_full(s_dang, Vec::new(), Vec::new(), None)),
+            ),
+            (
+                s_len,
+                Expr::Data(mk_dref_full(
+                    SymbolId::new(777_999),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )),
+            ),
+            (
+                SymbolId::new(777_998),
+                Expr::Data(mk_dref_full(s_al, Vec::new(), Vec::new(), None)),
+            ),
+            (
+                s_five,
+                Expr::Data(mk_dref_full(s_al, Vec::new(), Vec::new(), None)),
+            ),
+            (
+                s_len,
+                Expr::Data(mk_dref_full(
+                    s_al,
+                    Vec::new(),
+                    vec![SubscriptItem::Expr(int5.clone())],
+                    None,
+                )),
+            ),
+            (
+                s_len,
+                Expr::Data(mk_dref_full(s_al, Vec::new(), Vec::new(), Some(rm1))),
+            ),
+            (s_len, int5.clone()),
+        ] {
+            let fc = Expr::FunctionCall {
+                name: fn_s,
+                syntax: FunctionCallSyntax::ExplicitKeyword,
+                args: vec![SubscriptItem::Expr(arg_e)],
+                refmod: None,
+                span: sp(),
+            };
+            let _ = extract_static_int_with_items(
+                &fc,
+                (sc, symtab),
+                items,
+                interner,
+                ConstantFoldingMode::Enabled,
+            );
+        }
+
+        let sign_lit = Condition::SignCheck {
+            subject: int5,
+            polarity: NegationMode::Positive,
+            sign: SignCheckKind::Negative,
+            span: sp(),
+        };
+        validate_condition_diagnostics(&sign_lit, sc, symtab, items, &[], interner, &mut sink);
+    }
+
+    /// Exercises `eval_static_dec_const`, `check_numeric_item_constant_relation`, `check_unsigned_zero_relation`,
+    /// `extract_alpha_cmp_lit_bytes`, and `check_relation_literal_length`.
+    ///
+    /// # Arguments
+    ///
+    /// * `sc` - Active [`ScopeId`].
+    /// * `symtab` - Populated [`SymbolTable`].
+    /// * `items` - Fixture [`HirDataItem`] slice.
+    /// * `interner` - Mutable [`SymbolInterner`].
+    fn exercise_unit_numeric_and_alpha_relations(
+        sc: ScopeId,
+        symtab: &SymbolTable,
+        items: &[HirDataItem],
+        interner: &mut SymbolInterner,
+    ) {
+        let mut sink = all_warn_sink();
+        let mut local_st = SymbolTable::default();
+        let psc = local_st.create_scope(None);
+        for nm in [
+            "U-99",
+            "S-99V9",
+            "P-SCALED",
+            "BIG-20",
+            "FRAC-10",
+            "FLT-UNS",
+            "AL-4",
+            "DANG-IT",
+            "NOT-BOUND",
+        ] {
+            let sid = sym(interner, nm);
+            if let Some(target) = symtab.resolve_symbol_silent(sc, sid, &[]) {
+                local_st.insert_symbol(
+                    psc,
+                    sid,
+                    SymbolCandidate {
+                        target,
+                        qualifiers: Vec::new(),
+                        visibility: GlobalVisibility::Global,
+                    },
+                );
+            }
+        }
+        let lsc = local_st.create_scope(Some(psc));
+        let k_str = sym(interner, "K-STR-C");
+        local_st.insert_symbol(
+            lsc,
+            k_str,
+            SymbolCandidate {
+                target: ResolvedSymbol::Constant(HirConstValue::Bytes(b"ABCDE".to_vec())),
+                qualifiers: Vec::new(),
+                visibility: GlobalVisibility::Local,
+            },
+        );
+        let k_str_e = Expr::Data(mk_dref_full(k_str, Vec::new(), Vec::new(), None));
+        validate_condition_diagnostics(
+            &Condition::Relation {
+                subject: k_str_e.clone(),
+                op: RelOp::Eq,
+                rhs: AbbrevRhs::Leaf {
+                    negated: NegationMode::Positive,
+                    op: None,
+                    object: k_str_e,
+                    span: sp(),
+                },
+                span: sp(),
+            },
+            lsc,
+            &local_st,
+            items,
+            &[],
+            interner,
+            &mut sink,
+        );
+        let al_e = Expr::Data(mk_dref_full(
+            sym(interner, "AL-4"),
+            Vec::new(),
+            Vec::new(),
+            None,
+        ));
+        for op in [
+            RelOp::Eq,
+            RelOp::Ne,
+            RelOp::Lt,
+            RelOp::Le,
+            RelOp::Gt,
+            RelOp::Ge,
+        ] {
+            let cond = Condition::Relation {
+                subject: Expr::Literal {
+                    atom: ValueAtom::String {
+                        bytes: b"ABCDE".to_vec(),
+                        prefix: StringPrefix::Plain,
+                    },
+                    span: sp(),
+                },
+                op,
+                rhs: AbbrevRhs::Leaf {
+                    negated: NegationMode::Negated,
+                    op: None,
+                    object: al_e.clone(),
+                    span: sp(),
+                },
+                span: sp(),
+            };
+            validate_condition_diagnostics(&cond, lsc, &local_st, items, &[], interner, &mut sink);
+            validate_condition_diagnostics_with_folding(
+                &cond,
+                (lsc, &local_st),
+                items,
+                &[],
+                ConstantFoldingMode::Disabled,
+                interner,
+                &mut sink,
+            );
+        }
+
+        let const_exprs = build_unit_dec_const_exprs(&mut local_st, lsc, interner);
+        let s_one = sym(interner, "1");
+        let u99_rm = Expr::Data(mk_dref_full(
+            sym(interner, "U-99"),
+            Vec::new(),
+            Vec::new(),
+            Some(mk_rm(
+                Expr::Literal {
+                    atom: ValueAtom::Integer(s_one),
+                    span: sp(),
+                },
+                None,
+            )),
+        ));
+        let _ = check_numeric_item_constant_relation(
+            &u99_rm,
+            &Expr::Literal {
+                atom: ValueAtom::Integer(s_one),
+                span: sp(),
+            },
+            RelOp::Eq,
+            sp(),
+            (lsc, &local_st, ConstantFoldingMode::Enabled),
+            items,
+            interner,
+            &mut sink,
+        );
+        for lhs_nm in ["U-99", "S-99V9", "P-SCALED", "BIG-20", "FRAC-10", "DANG-IT"] {
+            let lhs = Expr::Data(mk_dref_full(
+                sym(interner, lhs_nm),
+                Vec::new(),
+                Vec::new(),
+                None,
+            ));
+            for rhs_e in &const_exprs {
+                for op in [
+                    RelOp::Eq,
+                    RelOp::Ne,
+                    RelOp::Lt,
+                    RelOp::Le,
+                    RelOp::Gt,
+                    RelOp::Ge,
+                ] {
+                    validate_condition_diagnostics(
+                        &Condition::Relation {
+                            subject: lhs.clone(),
+                            op,
+                            rhs: AbbrevRhs::Leaf {
+                                negated: NegationMode::Positive,
+                                op: None,
+                                object: rhs_e.clone(),
+                                span: sp(),
+                            },
+                            span: sp(),
+                        },
+                        lsc,
+                        &local_st,
+                        items,
+                        &[],
+                        interner,
+                        &mut sink,
+                    );
+                }
+            }
+        }
+        exercise_unit_unsigned_zero_and_alpha_refmod(lsc, &local_st, items, interner, &mut sink);
+    }
+
+    /// Builds decimal, unary, binary, string, and constant `DataRef` candidates for `eval_static_dec_const`.
+    ///
+    /// # Arguments
+    ///
+    /// * `st` - Mutable [`SymbolTable`].
+    /// * `lsc` - Target [`ScopeId`].
+    /// * `interner` - Mutable [`SymbolInterner`].
+    fn build_unit_dec_const_exprs(
+        st: &mut SymbolTable,
+        lsc: ScopeId,
+        interner: &mut SymbolInterner,
+    ) -> Vec<Expr> {
+        let sc_fn = |n: i16| ScaleFactor::try_new(n).unwrap_or(ScaleFactor::ZERO);
+        let mut out = Vec::new();
+        for (knm, ktxt, ksc, ksgn) in [
+            ("K-NEG-1", "15", 1_i16, HirDecimalSign::Negative),
+            ("K-NEG-2", "-15", 0, HirDecimalSign::Negative),
+            ("K-DOT", "1.25", 2, HirDecimalSign::UnsignedOrEmbedded),
+            ("K-FRAC", "5", 3, HirDecimalSign::UnsignedOrEmbedded),
+        ] {
+            let ksym = sym(interner, knm);
+            let tsym = sym(interner, ktxt);
+            st.insert_symbol(
+                lsc,
+                ksym,
+                SymbolCandidate {
+                    target: ResolvedSymbol::Constant(HirConstValue::Decimal {
+                        text: tsym,
+                        scale: sc_fn(ksc),
+                        sign: ksgn,
+                    }),
+                    qualifiers: Vec::new(),
+                    visibility: GlobalVisibility::Local,
+                },
+            );
+            out.push(Expr::Data(mk_dref_full(ksym, Vec::new(), Vec::new(), None)));
+        }
+        let kz = sym(interner, "K-ZERO-C");
+        st.insert_symbol(
+            lsc,
+            kz,
+            SymbolCandidate {
+                target: ResolvedSymbol::Constant(HirConstValue::Figurative(HirFigurative::Zero)),
+                qualifiers: Vec::new(),
+                visibility: GlobalVisibility::Local,
+            },
+        );
+        out.push(Expr::Data(mk_dref_full(kz, Vec::new(), Vec::new(), None)));
+        for raw in ["99", "-99", "99.9", "-99.9", "9999", "-9999"] {
+            out.push(Expr::Literal {
+                atom: ValueAtom::Integer(sym(interner, raw)),
+                span: sp(),
+            });
+        }
+        let d_pos = sym(interner, "125");
+        let d_neg = sym(interner, "-125");
+        let d_tiny = sym(interner, "5");
+        for (dig, sc_n, lsign) in [
+            (d_pos, 0_i16, coblang_syntax::LiteralSign::Positive),
+            (d_pos, 2, coblang_syntax::LiteralSign::Negative),
+            (d_neg, 2, coblang_syntax::LiteralSign::Negative),
+            (d_tiny, 3, coblang_syntax::LiteralSign::Negative),
+        ] {
+            let de = Expr::Literal {
+                atom: ValueAtom::Decimal {
+                    digits: dig,
+                    scale: sc_fn(sc_n),
+                    sign: lsign,
+                },
+                span: sp(),
+            };
+            out.push(de.clone());
+            out.push(Expr::Unary {
+                op: UnaryOp::Plus,
+                operand: Box::new(de.clone()),
+                span: sp(),
+            });
+            out.push(Expr::Unary {
+                op: UnaryOp::Minus,
+                operand: Box::new(de),
+                span: sp(),
+            });
+        }
+        let d_zero = Expr::Literal {
+            atom: ValueAtom::Figurative(FigurativeValue::Zero),
+            span: sp(),
+        };
+        let d15 = Expr::Literal {
+            atom: ValueAtom::Decimal {
+                digits: d_pos,
+                scale: sc_fn(1),
+                sign: coblang_syntax::LiteralSign::Positive,
+            },
+            span: sp(),
+        };
+        out.push(Expr::Unary {
+            op: UnaryOp::Minus,
+            operand: Box::new(d_zero.clone()),
+            span: sp(),
+        });
+        out.push(Expr::Unary {
+            op: UnaryOp::BitNot,
+            operand: Box::new(d15.clone()),
+            span: sp(),
+        });
+        for bytes in [b"15".to_vec(), Vec::new(), b"AB".to_vec()] {
+            out.push(Expr::Literal {
+                atom: ValueAtom::String {
+                    bytes,
+                    prefix: StringPrefix::Plain,
+                },
+                span: sp(),
+            });
+        }
+        for bop in [
+            BinaryOp::Add,
+            BinaryOp::Sub,
+            BinaryOp::Mul,
+            BinaryOp::Div,
+            BinaryOp::Pow,
+        ] {
+            out.push(Expr::Binary {
+                op: bop,
+                lhs: Box::new(d15.clone()),
+                rhs: Box::new(d15.clone()),
+                span: sp(),
+            });
+        }
+        out.push(Expr::Binary {
+            op: BinaryOp::Sub,
+            lhs: Box::new(d_zero.clone()),
+            rhs: Box::new(d15.clone()),
+            span: sp(),
+        });
+        out.push(Expr::Binary {
+            op: BinaryOp::Div,
+            lhs: Box::new(d15),
+            rhs: Box::new(d_zero),
+            span: sp(),
+        });
+        out
+    }
+
+    /// Exercises `check_unsigned_zero_relation` on `FullBinaryRange` items and `check_relation_literal_length` refmods.
+    ///
+    /// # Arguments
+    ///
+    /// * `lsc` - Active [`ScopeId`].
+    /// * `local_st` - Populated [`SymbolTable`].
+    /// * `items` - Fixture [`HirDataItem`] slice.
+    /// * `interner` - Mutable [`SymbolInterner`].
+    /// * `sink` - Diagnostic sink.
+    fn exercise_unit_unsigned_zero_and_alpha_refmod(
+        lsc: ScopeId,
+        local_st: &SymbolTable,
+        items: &[HirDataItem],
+        interner: &mut SymbolInterner,
+        sink: &mut DiagnosticSink,
+    ) {
+        let zero_e = Expr::Literal {
+            atom: ValueAtom::Figurative(FigurativeValue::Zero),
+            span: sp(),
+        };
+        let flt_uns = Expr::Data(mk_dref_full(
+            sym(interner, "FLT-UNS"),
+            Vec::new(),
+            Vec::new(),
+            None,
+        ));
+        for (l, r, op) in [
+            (zero_e.clone(), flt_uns.clone(), RelOp::Gt),
+            (zero_e.clone(), flt_uns.clone(), RelOp::Eq),
+            (flt_uns, zero_e, RelOp::Lt),
+        ] {
+            validate_condition_diagnostics(
+                &Condition::Relation {
+                    subject: l,
+                    op,
+                    rhs: AbbrevRhs::Leaf {
+                        negated: NegationMode::Positive,
+                        op: None,
+                        object: r,
+                        span: sp(),
+                    },
+                    span: sp(),
+                },
+                lsc,
+                local_st,
+                items,
+                &[],
+                interner,
+                sink,
+            );
+        }
+
+        let s_al = sym(interner, "AL-4");
+        let mk_int = |s: &str, int: &mut SymbolInterner| Expr::Literal {
+            atom: ValueAtom::Integer(sym(int, s)),
+            span: sp(),
+        };
+        let e0 = mk_int("0", interner);
+        let e2 = mk_int("2", interner);
+        let e10 = mk_int("10", interner);
+        let lhs = [
+            Expr::Data(mk_dref_full(s_al, Vec::new(), Vec::new(), None)),
+            Expr::Data(mk_dref_full(
+                s_al,
+                Vec::new(),
+                Vec::new(),
+                Some(mk_rm(e0.clone(), Some(e2.clone()))),
+            )),
+            Expr::Data(mk_dref_full(
+                s_al,
+                Vec::new(),
+                Vec::new(),
+                Some(mk_rm(e10, Some(e2.clone()))),
+            )),
+            Expr::Data(mk_dref_full(
+                s_al,
+                Vec::new(),
+                Vec::new(),
+                Some(mk_rm(e2.clone(), Some(e0))),
+            )),
+            Expr::Data(mk_dref_full(
+                s_al,
+                Vec::new(),
+                Vec::new(),
+                Some(mk_rm(e2.clone(), Some(e2))),
+            )),
+        ];
+        let sc_fn = |n: i16| ScaleFactor::try_new(n).unwrap_or(ScaleFactor::ZERO);
+        let s_12345 = sym(interner, "12345");
+        let s_neg12345 = sym(interner, "-12345");
+        let s_5 = sym(interner, "5");
+        let lits = [
+            Expr::Literal {
+                atom: ValueAtom::Decimal {
+                    digits: s_12345,
+                    scale: sc_fn(0),
+                    sign: coblang_syntax::LiteralSign::Negative,
+                },
+                span: sp(),
+            },
+            Expr::Literal {
+                atom: ValueAtom::Decimal {
+                    digits: s_neg12345,
+                    scale: sc_fn(2),
+                    sign: coblang_syntax::LiteralSign::Negative,
+                },
+                span: sp(),
+            },
+            Expr::Literal {
+                atom: ValueAtom::Decimal {
+                    digits: s_5,
+                    scale: sc_fn(5),
+                    sign: coblang_syntax::LiteralSign::Positive,
+                },
+                span: sp(),
+            },
+        ];
+        for lhs in &lhs {
+            for lit in &lits {
+                for op in [RelOp::Eq, RelOp::Ne, RelOp::Lt] {
+                    validate_condition_diagnostics(
+                        &Condition::Relation {
+                            subject: lhs.clone(),
+                            op,
+                            rhs: AbbrevRhs::Leaf {
+                                negated: NegationMode::Positive,
+                                op: None,
+                                object: lit.clone(),
+                                span: sp(),
+                            },
+                            span: sp(),
+                        },
+                        lsc,
+                        local_st,
+                        items,
+                        &[],
+                        interner,
+                        sink,
+                    );
+                }
+            }
+        }
     }
 }

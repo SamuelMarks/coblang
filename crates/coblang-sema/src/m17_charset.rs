@@ -155,19 +155,22 @@ pub fn atom_to_hir_const_m17(
         }
         ValueAtom::Float(sym) => Some(HirConstValue::Float(*sym)),
         ValueAtom::Figurative(fig) => {
-            let default_extremes = if dialect.default_colseq == DefaultColSeqMode::Ebcdic
-                && dialect.internal_charset == InternalCharsetMode::Ascii
-                && symtab.scope(scope).is_none_or(|sc| sc.alphabets.is_empty())
-            {
-                let style = match dialect.pretty_display {
-                    DisplayFormatMode::IsoStandard => HirDisplayStyle::IsoPicWidth,
-                    DisplayFormatMode::GnuPretty => HirDisplayStyle::GnuPrettyWidth,
-                    DisplayFormatMode::GnuHardware => HirDisplayStyle::GnuHardwareWidth,
+            let default_extremes =
+                if let Some(ext) = symtab.scope(scope).and_then(|sc| sc.collating_extremes) {
+                    ext
+                } else if dialect.default_colseq == DefaultColSeqMode::Ebcdic
+                    && dialect.internal_charset == InternalCharsetMode::Ascii
+                    && symtab.scope(scope).is_none_or(|sc| sc.alphabets.is_empty())
+                {
+                    let style = match dialect.pretty_display {
+                        DisplayFormatMode::IsoStandard => HirDisplayStyle::IsoPicWidth,
+                        DisplayFormatMode::GnuPretty => HirDisplayStyle::GnuPrettyWidth,
+                        DisplayFormatMode::GnuHardware => HirDisplayStyle::GnuHardwareWidth,
+                    };
+                    collation_extremes_from_ranks(&dialect.ebcdic_tables.ascii_to_ebcdic, style)
+                } else {
+                    (0x00, 0xFF)
                 };
-                collation_extremes_from_ranks(&dialect.ebcdic_tables.ascii_to_ebcdic, style)
-            } else {
-                (0x00, 0xFF)
-            };
             Some(resolve_figurative_with_collating_extremes(
                 fig,
                 default_extremes,
@@ -612,6 +615,18 @@ mod tests {
                 &symtab_with_alpha,
                 &dcfg_eb,
             ) == Some(HirConstValue::Figurative(HirFigurative::HighValue)),
+        );
+        let _ = symtab_with_alpha.scope_mut(root_scope).map(|sc| {
+            sc.collating_extremes = Some((b'A', b'Z'));
+        });
+        must(
+            atom_to_hir_const_m17(
+                &ValueAtom::Figurative(FigurativeValue::HighValue),
+                root_scope,
+                &symtab_with_alpha,
+                &dcfg_eb,
+            )
+            .is_some(),
         );
     }
 

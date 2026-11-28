@@ -604,22 +604,6 @@ fn contains_disallowed_control_byte(slice: &[u8]) -> bool {
     slice.iter().any(|&b| b < b' ' && b != ASCII_TAB)
 }
 
-/// Scrubs disallowed control bytes (`< 0x20` excluding `0x09` `TAB`) in `slice` to `b' '`, returning `true` if any were replaced.
-///
-/// # Arguments
-///
-/// * `slice` - Mutable payload slice to inspect and scrub.
-fn scrub_disallowed_control_bytes(slice: &mut [u8]) -> bool {
-    let mut found = false;
-    for byte in slice.iter_mut() {
-        if *byte < b' ' && *byte != ASCII_TAB {
-            *byte = b' ';
-            found = true;
-        }
-    }
-    found
-}
-
 /// Constructs an empty [`LineReadOutcome`] with `status`.
 ///
 /// # Arguments
@@ -735,7 +719,7 @@ fn format_decoded_line(
     let copy_len = raw_len.min(max_cap);
     let bad_ctrl_09 = control_validation
         == ControlCharValidationPolicy::ValidateControlBytes09And71
-        && scrub_disallowed_control_bytes(&mut decoded_line);
+        && contains_disallowed_control_byte(decoded_line.get(..copy_len).unwrap_or(&decoded_line));
     let pos_key = if pending_split_tail.is_some() {
         u64::MAX
     } else {
@@ -759,10 +743,10 @@ fn format_decoded_line(
                 },
                 status_kind,
             );
-            let status = if bad_ctrl_09 {
-                state.record_ascii_status(*b"09")
-            } else if split_warning_06 {
+            let status = if split_warning_06 {
                 state.record_ascii_status(*b"06")
+            } else if bad_ctrl_09 {
+                state.record_ascii_status(*b"09")
             } else {
                 base_status
             };
@@ -787,10 +771,10 @@ fn format_decoded_line(
                 },
                 status_kind,
             );
-            let status = if bad_ctrl_09 {
-                state.record_ascii_status(*b"09")
-            } else if split_warning_06 {
+            let status = if split_warning_06 {
                 state.record_ascii_status(*b"06")
+            } else if bad_ctrl_09 {
+                state.record_ascii_status(*b"09")
             } else {
                 base_status
             };

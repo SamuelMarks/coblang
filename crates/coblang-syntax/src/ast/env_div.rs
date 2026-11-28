@@ -27,6 +27,8 @@ pub struct CurrencySignSpec {
     pub sign_literal: SymbolId,
     /// Single-character `PICTURE` symbol (defaults to `sign_literal` when 1 char).
     pub picture_symbol: Option<SymbolId>,
+    /// Optional source span of the `PICTURE SYMBOL` literal token.
+    pub picture_symbol_span: Option<SourceSpan>,
     /// Source span of the clause.
     pub span: SourceSpan,
 }
@@ -57,11 +59,25 @@ pub enum AlphabetKind {
     Custom(Vec<SpecialNamesAtom>),
 }
 
-/// `ALPHABET name IS ...` declaration in `SPECIAL-NAMES`.
+/// Character repertoire domain of an `ALPHABET` declaration (`ALPHANUMERIC` vs `NATIONAL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AlphabetDomain {
+    /// Default single-byte alphanumeric `ALPHABET`.
+    #[default]
+    Alphanumeric,
+    /// `ALPHABET ... [FOR] NATIONAL` declaration.
+    National,
+}
+
+/// `ALPHABET name [FOR NATIONAL] IS ...` declaration in `SPECIAL-NAMES`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlphabetDecl {
     /// Alphabet name.
     pub name: SymbolId,
+    /// Character repertoire domain (`Alphanumeric` vs `National`).
+    pub domain: AlphabetDomain,
+    /// Span of the first literal whose prefix conflicts with `domain`, if any.
+    pub mismatched_literal_span: Option<SourceSpan>,
     /// Alphabet definition kind.
     pub kind: AlphabetKind,
     /// Source span.
@@ -103,6 +119,15 @@ pub struct ClassDecl {
     pub span: SourceSpan,
 }
 
+/// Polarity of a switch status subclause (`ON STATUS` vs `OFF STATUS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SwitchClauseKind {
+    /// `ON [STATUS] [IS] cond-name`.
+    On,
+    /// `OFF [STATUS] [IS] cond-name`.
+    Off,
+}
+
 /// External hardware/software switch binding (`SWITCH-0 IS sw ON STATUS IS on-cond OFF STATUS IS off-cond`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchDecl {
@@ -114,6 +139,8 @@ pub struct SwitchDecl {
     pub on_condition: Option<SymbolId>,
     /// Optional condition-name for `OFF` state.
     pub off_condition: Option<SymbolId>,
+    /// Ordered `(SwitchClauseKind, SourceSpan)` records of all `ON`/`OFF` subclauses.
+    pub status_clauses: Vec<(SwitchClauseKind, SourceSpan)>,
     /// Source span.
     pub span: SourceSpan,
 }
@@ -149,6 +176,17 @@ pub enum ConsoleMode {
     ConsoleIsCrt,
 }
 
+/// `SPECIAL-NAMES. SYMBOLIC CONSTANT name [IS] literal` declaration (`syn_misc/0102`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolicConstantDecl {
+    /// Declared symbolic constant name.
+    pub name: SymbolId,
+    /// Constant literal value (`Integer`, `Decimal`, or `String`).
+    pub value: crate::ast::data_div::ValueAtom,
+    /// Clause source span.
+    pub span: SourceSpan,
+}
+
 /// `SPECIAL-NAMES.` paragraph AST node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpecialNamesParagraph {
@@ -160,6 +198,8 @@ pub struct SpecialNamesParagraph {
     pub alphabets: Vec<AlphabetDecl>,
     /// Declared `SYMBOLIC CHARACTERS`.
     pub symbolic_chars: Vec<SymbolicCharDecl>,
+    /// Declared `SYMBOLIC CONSTANT` entries.
+    pub symbolic_constants: Vec<SymbolicConstantDecl>,
     /// Declared `CLASS` character sets.
     pub classes: Vec<ClassDecl>,
     /// Declared switch mnemonics and status conditions.
@@ -170,8 +210,12 @@ pub struct SpecialNamesParagraph {
     pub locales: Vec<LocaleDecl>,
     /// Optional `CRT STATUS IS data-name` target.
     pub crt_status: Option<SymbolId>,
+    /// Optional source span of the `CRT STATUS` target identifier.
+    pub crt_status_span: Option<SourceSpan>,
     /// Optional `CURSOR IS data-name` target.
     pub cursor: Option<SymbolId>,
+    /// Optional source span of the `CURSOR` target identifier.
+    pub cursor_span: Option<SourceSpan>,
     /// `CONSOLE IS CRT` setting.
     pub console_mode: ConsoleMode,
 }
@@ -184,12 +228,15 @@ impl Default for SpecialNamesParagraph {
             currency_signs: Vec::new(),
             alphabets: Vec::new(),
             symbolic_chars: Vec::new(),
+            symbolic_constants: Vec::new(),
             classes: Vec::new(),
             switches: Vec::new(),
             devices: Vec::new(),
             locales: Vec::new(),
             crt_status: None,
+            crt_status_span: None,
             cursor: None,
+            cursor_span: None,
             console_mode: ConsoleMode::StandardStream,
         }
     }
@@ -245,6 +292,10 @@ pub struct ConfigurationSection {
     pub segment_limit: Option<u8>,
     /// Optional `PROGRAM COLLATING SEQUENCE IS alphabet-name`.
     pub program_collating_sequence: Option<SymbolId>,
+    /// Source span of the `PROGRAM COLLATING SEQUENCE` alphabet token, if specified.
+    pub program_collating_span: Option<SourceSpan>,
+    /// Source spans of `NATIONAL` collating sequence clauses in `OBJECT-COMPUTER`.
+    pub national_collating_spans: Vec<SourceSpan>,
     /// Parsed `SPECIAL-NAMES.` declarations.
     pub special_names: SpecialNamesParagraph,
     /// Parsed `REPOSITORY.` declarations.
@@ -260,6 +311,8 @@ impl Default for ConfigurationSection {
             object_computer: None,
             segment_limit: None,
             program_collating_sequence: None,
+            program_collating_span: None,
+            national_collating_spans: Vec::new(),
             special_names: SpecialNamesParagraph::default(),
             repository: RepositoryParagraph::default(),
         }
@@ -396,6 +449,57 @@ pub enum LockModeSpec {
     Exclusive,
 }
 
+/// Syntax-form classification of an `ASSIGN` target clause for `-fassign-*` diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AssignClauseFlavor {
+    /// Standard `ASSIGN [TO] [DISK | PRINTER] target`.
+    Standard,
+    /// `ASSIGN [TO] {USING | VARYING} var` or `ASSIGN DISK USING var` (`assign-using-variable`).
+    UsingOrVarying,
+    /// `ASSIGN DISK FROM var` (`assign-disk-from`).
+    DiskFrom,
+    /// Explicit `ASSIGN [TO] {DYNAMIC | EXTERNAL} ...` (`assign-ext-dyn`).
+    ExplicitDynamicOrExternal,
+}
+
+/// Source-level metadata parallel to [`FileControlEntry::assign_targets`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AssignTargetMeta {
+    /// Clause syntax flavor (`USING`/`VARYING`, `DISK FROM`, `DYNAMIC`/`EXTERNAL`, or standard).
+    pub flavor: AssignClauseFlavor,
+    /// Diagnostic span matching `cobc` reduction position.
+    pub diag_span: SourceSpan,
+}
+
+/// Extended `SELECT` clause spans and vendor syntax metadata preserved for semantic diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SelectSyntaxMeta {
+    /// Per-target metadata parallel to `FileControlEntry::assign_targets`.
+    pub assign_meta: Vec<AssignTargetMeta>,
+    /// Span of the `ORGANIZATION` keyword or organization mode token, if explicitly written.
+    pub organization_span: Option<SourceSpan>,
+    /// Span of the secondary VSAM status item, if present.
+    pub secondary_status_span: Option<SourceSpan>,
+    /// Span of the file-level `COLLATING SEQUENCE` clause, if present.
+    pub collating_span: Option<SourceSpan>,
+    /// Per-key `COLLATING SEQUENCE OF <key> IS <alphabet>` clauses `(key_sym, alphabet_sym, span)`.
+    pub key_collating_clauses: Vec<(SymbolId, SymbolId, SourceSpan)>,
+    /// Spans of `COLLATING SEQUENCE ... FOR NATIONAL ...` clauses.
+    pub national_collating_spans: Vec<SourceSpan>,
+    /// Parsed `RECORD DELIMITER IS <mode>` clauses `(mode_sym, span, preceded_explicit_org)`.
+    pub record_delimiters: Vec<(SymbolId, SourceSpan, bool)>,
+    /// Per-segment spans for `record_key`.
+    pub record_key_seg_spans: Vec<SourceSpan>,
+    /// Per-key per-segment spans parallel to `alternate_keys`.
+    pub alt_key_seg_spans: Vec<Vec<SourceSpan>>,
+    /// `PASSWORD IS <sym>` clauses recorded on primary or alternate keys `(sym, span)`.
+    pub password_clauses: Vec<(SymbolId, SourceSpan)>,
+    /// Unimplemented `SELECT` sub-clauses `(clause_label, span)` such as `"WITH MASS-UPDATE"`.
+    pub unimplemented_clauses: Vec<(&'static str, SourceSpan)>,
+    /// Obsolete OS/VS `SELECT` sub-clauses `(clause_label, span)` such as `"FILE-LIMIT"`.
+    pub obsolete_clauses: Vec<(&'static str, SourceSpan)>,
+}
+
 /// Single `SELECT [OPTIONAL] file-name ASSIGN TO ...` entry in `FILE-CONTROL`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileControlEntry {
@@ -429,6 +533,8 @@ pub struct FileControlEntry {
     pub collating_sequence: Option<SymbolId>,
     /// Count of duplicate `ORGANIZATION` clauses seen (for semantic diagnostics).
     pub organization_clause_count: u8,
+    /// Extended spans and vendor syntax metadata for diagnostics.
+    pub syntax_meta: SelectSyntaxMeta,
     /// Source span of the `SELECT` entry.
     pub span: SourceSpan,
 }
@@ -462,6 +568,8 @@ pub struct IoControlParagraph {
     pub same_areas: Vec<SameAreaClause>,
     /// `APPLY COMMIT [ON] target...` target symbols and spans.
     pub apply_commit_targets: Vec<(SymbolId, SourceSpan)>,
+    /// Obsolete `I-O-CONTROL` phrases `(phrase_label, span)` such as `"MULTIPLE FILE TAPE"`.
+    pub obsolete_clauses: Vec<(&'static str, SourceSpan)>,
 }
 
 /// `INPUT-OUTPUT SECTION.` AST node.

@@ -328,6 +328,7 @@ impl CobolRuntimeContext {
         }
         self.args = args;
         self.decimal_stack.begin();
+        self.decimal_stack.set_fast_compare(true);
         self.display_staging.clear();
         self.init_staging.clear();
         self.accept_env.reset();
@@ -345,6 +346,7 @@ impl CobolRuntimeContext {
         self.call_depth = 0;
         self.args.clear();
         self.decimal_stack.begin();
+        self.decimal_stack.set_fast_compare(true);
         self.display_staging.clear();
         self.init_staging.clear();
         self.accept_env.reset();

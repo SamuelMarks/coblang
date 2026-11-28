@@ -7,14 +7,14 @@ use coblang_common::{CoblangError, Result};
 use coblang_decimal::HighOrderPolicy;
 use coblang_rt_core::{
     LineAdvancing, OutputDevice, SwitchState,
-    desc_codec::decode_data_category,
+    desc_codec::{decode_data_category, decode_field_spec},
     field_ops::{
         AlphaCmpOperand, BoundCheckDisposition, ClassTestKind, DecimalArithOp, NegZeroPolicy,
         RefModLengthArg, RelCmpOp, RuntimeBoundFailureMode, RuntimeMoveSourceKind,
         evaluate_odo_bound, evaluate_refmod_bound, evaluate_subscript_bound,
-        rounding_from_abi_code, runtime_check_class, runtime_check_custom_class,
-        runtime_compare_alphanumeric, runtime_compare_alphanumeric_ex, runtime_execute_move,
-        runtime_sort_table,
+        format_non_numeric_error, rounding_from_abi_code, runtime_check_class,
+        runtime_check_custom_class, runtime_compare_alphanumeric, runtime_compare_alphanumeric_ex,
+        runtime_execute_move, runtime_sort_table,
     },
     with_global_runtime,
 };
@@ -110,6 +110,10 @@ pub unsafe fn write_raw_slice<'a>(
 /// # Safety
 ///
 /// Every non-zero-length pointer/length pair must reference valid readable (or writable for `dst_ptr`) bytes.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Single C-ABI `MOVE` entrypoint dispatching fast-path and full descriptor codecs."
+)]
 #[expect(unsafe_code, reason = "Audited clean-room `MOVE` C-ABI entrypoint.")]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn coblang_rt_move_desc(
@@ -123,13 +127,88 @@ pub unsafe extern "C" fn coblang_rt_move_desc(
     dst_spec_ptr: *const u8,
     dst_spec_len: usize,
 ) -> i32 {
-    // Snapshot `src` into owned `Vec<u8>` BEFORE creating `&mut` over `dst_ptr` so aliasing `REDEFINES` moves are UB-free.
-    // SAFETY: Forwarded from caller preconditions; shared borrow ends immediately after `.to_vec()`.
-    let Ok(src_owned) =
+    let move_ibm = (src_kind & 0x100) != 0;
+    let kind = RuntimeMoveSourceKind::from_abi_code(src_kind & 0xFF);
+    if !dst_ptr.is_null()
+        && matches!(
+            kind,
+            RuntimeMoveSourceKind::Field | RuntimeMoveSourceKind::AlphanumericLiteral
+        )
+        && (!src_ptr.is_null() || src_len == 0)
+        && let Ok(dst_spec) = (
+            // SAFETY: Forwarded from caller preconditions (`StaticConst` destination descriptor).
+            unsafe {
+                read_raw_slice(
+                    dst_spec_ptr,
+                    dst_spec_len,
+                    "coblang_rt_move_desc",
+                    "dst_spec_ptr",
+                )
+            }
+        )
+        && coblang_rt_core::desc_codec::is_ascii_left_alphanumeric_spec(dst_spec)
+    {
+        let src_ok = if kind == RuntimeMoveSourceKind::AlphanumericLiteral {
+            !move_ibm
+        } else {
+            // SAFETY: Forwarded from caller preconditions (`StaticConst` source descriptor).
+            unsafe {
+                read_raw_slice(
+                    src_spec_ptr,
+                    src_spec_len,
+                    "coblang_rt_move_desc",
+                    "src_spec_ptr",
+                )
+            }
+            .is_ok_and(coblang_rt_core::desc_codec::is_ascii_alpha_or_group_spec)
+        };
+        if src_ok {
+            let copy_n = src_len.min(dst_len);
+            let s_addr = src_ptr.addr();
+            let d_addr = dst_ptr.addr();
+            let non_overlapping = src_len == 0
+                || d_addr >= s_addr.saturating_add(src_len)
+                || s_addr >= d_addr.saturating_add(dst_len);
+            if !move_ibm && non_overlapping {
+                if copy_n > 0 {
+                    // SAFETY: `src_ptr` and `dst_ptr` are non-null, valid for `copy_n`, and non-overlapping.
+                    unsafe { core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, copy_n) };
+                }
+                if dst_len > copy_n {
+                    // SAFETY: `dst_ptr.add(copy_n)` is valid for `dst_len - copy_n` writable bytes.
+                    unsafe { core::ptr::write_bytes(dst_ptr.add(copy_n), b' ', dst_len - copy_n) };
+                }
+                return 0;
+            }
+            if move_ibm && d_addr > s_addr && d_addr < s_addr.saturating_add(copy_n) {
+                for i in 0..copy_n {
+                    // SAFETY: `i < src_len` and `i < dst_len` within overlapping shared storage buffer.
+                    unsafe { *dst_ptr.add(i) = *src_ptr.add(i) };
+                }
+                for i in copy_n..dst_len {
+                    // SAFETY: `i < dst_len` within destination slice.
+                    unsafe { *dst_ptr.add(i) = b' ' };
+                }
+                return 0;
+            }
+        }
+    }
+    // Snapshot `src` before creating `&mut` over `dst_ptr` so aliasing `REDEFINES` moves are UB-free,
+    // using an inline 64-byte stack buffer for common scalars/strings to avoid heap allocation.
+    let mut stack_src = [0_u8; 64];
+    let heap_src: Vec<u8>;
+    // SAFETY: Forwarded from caller preconditions; shared borrow ends immediately after copying.
+    let Ok(raw_src) =
         (unsafe { read_raw_slice(src_ptr, src_len, "coblang_rt_move_desc", "src_ptr") })
-            .map(<[u8]>::to_vec)
     else {
         return -1;
+    };
+    let src_snap: &[u8] = if let Some(slot) = stack_src.get_mut(..raw_src.len()) {
+        slot.copy_from_slice(raw_src);
+        slot
+    } else {
+        heap_src = raw_src.to_vec();
+        &heap_src
     };
     // SAFETY: Forwarded from caller preconditions (`StaticConst` descriptor cannot alias `dst_ptr`).
     let Ok(src_spec) = (unsafe {
@@ -159,8 +238,42 @@ pub unsafe extern "C" fn coblang_rt_move_desc(
     else {
         return -1;
     };
-    let kind = RuntimeMoveSourceKind::from_abi_code(src_kind);
-    if runtime_execute_move(kind, &src_owned, src_spec, dst_slice, dst_spec).is_ok() {
+    if kind == RuntimeMoveSourceKind::Field
+        && !src_ptr.is_null()
+        && crate::m13_abi::is_gnu_debug_numeric_check_enabled()
+        && matches!(
+            decode_field_spec(dst_spec).map(|s| s.desc.ty.category()),
+            Ok(coblang_hir::DataCategory::Numeric | coblang_hir::DataCategory::NumericEdited)
+        )
+    {
+        let sym_name =
+            crate::cob_lifecycle_abi::lookup_live_symbol_name_by_addr(src_ptr.addr(), src_len)
+                .unwrap_or_else(|| String::from("?"));
+        let file_line = crate::m13_abi::current_armed_source_and_line()
+            .or_else(crate::cob_lifecycle_abi::current_runtime_file_line)
+            .unwrap_or_else(|| String::from("prog.cob:1"));
+        let loc_tag = format!("{file_line}\t{sym_name}");
+        if let Some(diag) = format_non_numeric_error(src_snap, src_spec, &loc_tag) {
+            let _ = io::stdout().flush();
+            let _ = io::stderr().write_all(diag.as_bytes());
+            crate::fileio_abi::implicit_close_open_files_with_warning(&file_line);
+            let reason = diag
+                .split_once(": error: ")
+                .map_or("incompatible numeric data", |(_, r)| r.trim_end());
+            crate::m13_abi::emit_runtime_abort_dump(reason);
+            let _ = io::stderr().flush();
+            with_global_runtime(|rt| {
+                rt.record_exception("EC-DATA-INCOMPATIBLE");
+                rt.set_return_code(1);
+            });
+            crate::m11_abi::free_all_tracked_heap_blocks();
+            if crate::cob_lifecycle_abi::with_c_abi_state(|st| st.stop_run_exit_enabled) {
+                std::process::exit(1);
+            }
+            return 1;
+        }
+    }
+    if runtime_execute_move(kind, src_snap, src_spec, dst_slice, dst_spec).is_ok() {
         0
     } else {
         -1
@@ -450,19 +563,19 @@ pub unsafe extern "C" fn coblang_rt_dec_store(
         return -1;
     };
     let mode = rounding_from_abi_code(rounding);
-    let ec_size_enabled = with_global_runtime(|rt| {
-        let ex = rt.exceptions();
-        ex.is_enabled(coblang_rt_core::exceptions::ExceptionCode::EcSizeOverflow)
-            || (mode == coblang_decimal::RoundingMode::Prohibited
-                && ex.is_enabled(coblang_rt_core::exceptions::ExceptionCode::EcSizeTruncation))
-    });
-    let ho = if flag_overflow != 0 || ec_size_enabled {
-        HighOrderPolicy::FlagOverflow
-    } else {
-        HighOrderPolicy::ModuloTruncate
-    };
     let nz = NegZeroPolicy::from_abi_code(neg_zero);
     let res = with_global_runtime(|rt| {
+        let ec_size_enabled = {
+            let ex = rt.exceptions();
+            ex.is_enabled(coblang_rt_core::exceptions::ExceptionCode::EcSizeOverflow)
+                || (mode == coblang_decimal::RoundingMode::Prohibited
+                    && ex.is_enabled(coblang_rt_core::exceptions::ExceptionCode::EcSizeTruncation))
+        };
+        let ho = if flag_overflow != 0 || ec_size_enabled {
+            HighOrderPolicy::FlagOverflow
+        } else {
+            HighOrderPolicy::ModuloTruncate
+        };
         rt.decimal_stack_mut()
             .store_top_with_cause(dst, spec, mode, ho, nz)
     });
@@ -1251,6 +1364,101 @@ pub unsafe extern "C" fn coblang_rt_check_refmod(
         &mut io::stderr(),
     );
     finalize_bound_disposition(disp)
+}
+
+/// Validates that a `NUMERIC DISPLAY` or `PACKED-DECIMAL` source field contains valid numeric data
+/// (`EC-DATA-INCOMPATIBLE`, `0030`), returning `0` when valid, `1` when fatal abort requires `@exit(1)`,
+/// `2` when recorded non-fatally under `>>TURN`, or `-1` on invalid pointer.
+///
+/// # Arguments
+///
+/// * `ptr` - Raw source storage bytes.
+/// * `len` - Byte length of `ptr`.
+/// * `spec_ptr` - Serialized `RuntimeFieldSpec` bytes.
+/// * `spec_len` - Byte length of `spec_ptr`.
+/// * `is_fatal` - Check mode (`> 0` fatal, `0` record-only, `-1` dynamic `>>TURN` non-fatal, `-2` dynamic fatal).
+/// * `loc_ptr` - UTF-8 `"<file>:<line>\t<field_name>"` bytes.
+/// * `loc_len` - Byte length of `loc_ptr`.
+///
+/// # Safety
+///
+/// Non-zero `(ptr, len)`, `(spec_ptr, spec_len)`, and `(loc_ptr, loc_len)` pairs must reference readable bytes.
+#[expect(
+    unsafe_code,
+    reason = "Audited clean-room `EC-DATA-INCOMPATIBLE` numeric source check C-ABI entrypoint."
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coblang_rt_check_numeric(
+    ptr: *const u8,
+    len: usize,
+    spec_ptr: *const u8,
+    spec_len: usize,
+    is_fatal: i32,
+    loc_ptr: *const u8,
+    loc_len: usize,
+) -> i32 {
+    let mut eff_fatal = is_fatal;
+    if is_fatal < 0 {
+        let dyn_en = with_global_runtime(|rt| {
+            rt.exceptions()
+                .is_enabled(coblang_rt_core::exceptions::ExceptionCode::EcDataIncompatible)
+        });
+        if !dyn_en {
+            return 0;
+        }
+        eff_fatal = i32::from(is_fatal != -1);
+    }
+    // SAFETY: Forwarded from caller preconditions.
+    let Ok(bytes) = (unsafe { read_raw_slice(ptr, len, "coblang_rt_check_numeric", "ptr") }) else {
+        return -1;
+    };
+    // SAFETY: Forwarded from caller preconditions.
+    let Ok(spec_bytes) =
+        (unsafe { read_raw_slice(spec_ptr, spec_len, "coblang_rt_check_numeric", "spec_ptr") })
+    else {
+        return -1;
+    };
+    // SAFETY: Forwarded from caller preconditions.
+    let Ok(loc_bytes) =
+        (unsafe { read_raw_slice(loc_ptr, loc_len, "coblang_rt_check_numeric", "loc_ptr") })
+    else {
+        return -1;
+    };
+    let site_text = String::from_utf8_lossy(loc_bytes);
+    let Some(diag) = format_non_numeric_error(bytes, spec_bytes, &site_text) else {
+        return 0;
+    };
+    if is_fatal == -1 {
+        crate::m13_abi::note_runtime_exception(
+            coblang_rt_core::exceptions::ExceptionCode::EcDataIncompatible,
+            "",
+            "",
+            true,
+        );
+        return 2;
+    }
+    let mode = prepare_bound_mode(eff_fatal);
+    if mode == RuntimeBoundFailureMode::RecordOnly {
+        with_global_runtime(|rt| rt.record_exception("EC-DATA-INCOMPATIBLE"));
+        return 0;
+    }
+    let _ = io::stdout().flush();
+    let _ = io::stderr().write_all(diag.as_bytes());
+    let file_line = site_text
+        .split_once('\t')
+        .map_or(site_text.as_ref(), |(fl, _)| fl);
+    crate::fileio_abi::implicit_close_open_files_with_warning(file_line);
+    let reason = diag
+        .split_once(": error: ")
+        .map_or("incompatible numeric data", |(_, r)| r.trim_end());
+    crate::m13_abi::emit_runtime_abort_dump(reason);
+    let _ = io::stderr().flush();
+    with_global_runtime(|rt| {
+        rt.record_exception("EC-DATA-INCOMPATIBLE");
+        rt.set_return_code(1);
+    });
+    crate::m11_abi::free_all_tracked_heap_blocks();
+    1
 }
 
 /// Executes an in-memory `SORT table` over `count` elements in `base_ptr[..buf_cap]`.

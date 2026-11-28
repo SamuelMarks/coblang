@@ -20,7 +20,8 @@ use coblang_rt_core::fileio_wire::{
     POST_IO_FIRE_INVALID_KEY, POST_IO_FIRE_NOT_AT_END, POST_IO_FIRE_NOT_AT_EOP,
     POST_IO_FIRE_NOT_INVALID_KEY, POST_IO_INVOKE_DECL_EXTEND, POST_IO_INVOKE_DECL_FILE,
     POST_IO_INVOKE_DECL_INPUT, POST_IO_INVOKE_DECL_IO, POST_IO_INVOKE_DECL_OUTPUT, WireAltKey,
-    WireAssignKind, WireConnectorIdentity, encode_file_connector_spec_with_ext,
+    WireAssignKind, WireConnectorIdentity, WireKeyCollationOverride,
+    encode_file_connector_spec_with_key_col,
 };
 use melior::dialect::arith::CmpiPredicate;
 use melior::dialect::{arith, llvm, scf};
@@ -807,6 +808,11 @@ pub(crate) fn lower_file_start<'ctx, 'b, 'e: 'b>(
         loc,
     )?;
 
+    if fc.access_mode == coblang_hir::HirFileAccessMode::Sequential
+        || matches!(stmt.mode, HirStartMode::First | HirStartMode::Last)
+    {
+        sync_connector_registers(fc, SYNC_REL_KEY, stmt.span, block, prog_ctx, state, loc)?;
+    }
     emit_post_io_dispatch(
         rc,
         (h.spec_ptr, h.spec_len),
@@ -926,7 +932,17 @@ fn emit_connector_handles_for_verb<'ctx, 'b, 'e: 'b>(
         )?;
     }
     let (wire, ext) = build_connector_wire_spec(fc, prog_ctx, state);
-    let wire_bytes = encode_file_connector_spec_with_ext(&wire, &ext);
+    let pk_ovr = lower_key_collation_override(
+        fc.primary_collating_override,
+        &fc.primary_key_items,
+        prog_ctx,
+    );
+    let alt_ovrs: Vec<WireKeyCollationOverride> = fc
+        .alternate_keys
+        .iter()
+        .map(|ak| lower_key_collation_override(ak.collating_override, &ak.key_items, prog_ctx))
+        .collect();
+    let wire_bytes = encode_file_connector_spec_with_key_col(&wire, &ext, &pk_ovr, &alt_ovrs);
     let (spec_ptr, spec_len) = emit_const_slice(&wire_bytes, block, prog_ctx, state, loc)?;
 
     let null_ptr = emit_null_ptr(block, prog_ctx, state, loc);
@@ -963,6 +979,111 @@ fn emit_connector_handles_for_verb<'ctx, 'b, 'e: 'b>(
         rec_max_len,
         status_ptr,
     })
+}
+
+/// Maps a [`coblang_hir::HirKeyCollationOverride`] (or elementary binary key item) to its [`WireKeyCollationOverride`].
+///
+/// # Arguments
+///
+/// * `ovr` - Per-key HIR collation override.
+/// * `key_items` - Resolved [`DataItemId`]s forming the key.
+/// * `prog_ctx` - Program lowering context holding `alphabets` and `data_items`.
+fn lower_key_collation_override(
+    ovr: coblang_hir::HirKeyCollationOverride,
+    key_items: &[DataItemId],
+    prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
+) -> WireKeyCollationOverride {
+    match ovr {
+        coblang_hir::HirKeyCollationOverride::InheritFile => {
+            if let [kid] = key_items
+                && let Some(kit) = prog_ctx.prog.data_items.get(kid.as_u32() as usize)
+                && let HirType::BinaryInt { sign, endian, .. } = &kit.ty
+            {
+                let is_le = match endian {
+                    coblang_hir::BinaryEndianness::BigEndian => false,
+                    coblang_hir::BinaryEndianness::Native => cfg!(target_endian = "little"),
+                };
+                return match (sign, is_le) {
+                    (coblang_hir::Signedness::Unsigned, true) => {
+                        WireKeyCollationOverride::BinaryUnsignedLe
+                    }
+                    (coblang_hir::Signedness::Signed, true) => {
+                        WireKeyCollationOverride::BinarySignedLe
+                    }
+                    (coblang_hir::Signedness::Signed, false) => {
+                        WireKeyCollationOverride::BinarySignedBe
+                    }
+                    (coblang_hir::Signedness::Unsigned, false) => {
+                        WireKeyCollationOverride::InheritFile
+                    }
+                };
+            }
+            WireKeyCollationOverride::InheritFile
+        }
+        coblang_hir::HirKeyCollationOverride::NativeAscii => WireKeyCollationOverride::NativeAscii,
+        coblang_hir::HirKeyCollationOverride::Ebcdic => {
+            let mut arr = [0_u8; 256];
+            for (i, slot) in arr.iter_mut().enumerate() {
+                let b = u8::try_from(i).unwrap_or(0);
+                *slot = EbcdicCodepage::Cp1140.ascii_to_ebcdic_byte(b);
+            }
+            WireKeyCollationOverride::CustomRanks(arr)
+        }
+        coblang_hir::HirKeyCollationOverride::Alphabet(idx) => prog_ctx
+            .prog
+            .alphabets
+            .get(idx)
+            .map_or(WireKeyCollationOverride::InheritFile, |alpha| {
+                let mut arr = [0_u8; 256];
+                for (i, slot) in arr.iter_mut().enumerate() {
+                    *slot = alpha.ranks.get(i).copied().unwrap_or(0);
+                }
+                WireKeyCollationOverride::CustomRanks(arr)
+            }),
+    }
+}
+
+/// Emits a call to `coblang_rt_file_fh_fcd_ptr` or `coblang_rt_file_fh_keydef_ptr` for `$SET FCDREG`.
+///
+/// # Arguments
+///
+/// * `fc_id` - Target [`FileConnectorId`].
+/// * `is_keydef` - `true` for `FH--KEYDEF`, `false` for `FH--FCD`.
+/// * `span` - Source span.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - MLIR location.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] on MLIR build failure.
+pub(crate) fn emit_file_fh_reg_ptr<'ctx, 'b, 'e: 'b>(
+    fc_id: FileConnectorId,
+    is_keydef: bool,
+    span: SourceSpan,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<Value<'ctx, 'b>> {
+    let Some(fc) = prog_ctx.prog.files.get(fc_id.as_u32() as usize) else {
+        return Ok(emit_null_ptr(block, prog_ctx, state, loc));
+    };
+    let h = emit_connector_handles_for_verb("FCDREG", fc, span, block, prog_ctx, state, loc)?;
+    let target = if is_keydef {
+        RtDispatchTarget::FileFhKeydefPtr
+    } else {
+        RtDispatchTarget::FileFhFcdPtr
+    };
+    emit_rt_call(
+        target,
+        &[h.spec_ptr, h.spec_len, h.rec_ptr],
+        block,
+        prog_ctx,
+        state,
+        loc,
+    )
 }
 
 /// Evaluates [`HirWriteAdvancing`] into `(adv_kind_i32, adv_count_i64)`.
@@ -1945,10 +2066,8 @@ fn prog_has_runtime_location_tracking(
         return true;
     }
     let has_active_turn = |s: &HirStmt| {
-        matches!(
-            s,
-            HirStmt::SetTurn(turn) if turn.mode != coblang_hir::HirTurnMode::Off
-        )
+        matches!(s, HirStmt::CheckException(_) | HirStmt::SetTurn(_))
+            && !matches!(s, HirStmt::SetTurn(turn) if turn.mode == coblang_hir::HirTurnMode::Off)
     };
     if prog.entry_statements.iter().any(has_active_turn) {
         return true;

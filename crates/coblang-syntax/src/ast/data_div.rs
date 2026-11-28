@@ -65,6 +65,23 @@ pub struct LinageSpec {
     pub span: SourceSpan,
 }
 
+/// Extended `FD`/`SD` clause spans and vendor syntax metadata preserved for semantic diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FdSyntaxMeta {
+    /// Optional `RECORDING MODE IS <sym>` specification and clause span.
+    pub recording_mode: Option<(SymbolId, SourceSpan)>,
+    /// Span of the `CODE-SET` clause when present.
+    pub code_set_span: Option<SourceSpan>,
+    /// Optional `FOR item1, item2, ...` targets on `CODE-SET` `(qualified_path, item_span)`.
+    pub code_set_for_items: Vec<(Vec<SymbolId>, SourceSpan)>,
+    /// Span of the `DEPENDING [ON] <target>` item in `RECORD ... DEPENDING ON`.
+    pub depending_on_span: Option<SourceSpan>,
+    /// Span of `RECORD CONTAINS ... DEPENDING ON` when `CONTAINS` + `DEPENDING` were combined.
+    pub contains_depending_span: Option<SourceSpan>,
+    /// `VALUE OF FILE-ID ...` clauses `(optional_unquoted_var_sym, clause_span)`.
+    pub value_of_clauses: Vec<(Option<SymbolId>, SourceSpan)>,
+}
+
 /// `FD` or `SD` file description entry together with its associated `01` record descriptions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FdSdEntry {
@@ -94,6 +111,8 @@ pub struct FdSdEntry {
     pub after_fd_span: SourceSpan,
     /// Associated `CODE-SET IS` alphabet name.
     pub code_set: Option<SymbolId>,
+    /// Extended `FD`/`SD` clause metadata for diagnostics.
+    pub syntax_meta: FdSyntaxMeta,
     /// Child record description entries (`01`..`88`).
     pub records: Vec<DataEntry>,
     /// Source span of the `FD`/`SD` header.
@@ -481,13 +500,15 @@ pub enum ResidencyKind {
     CompileTimeConstant,
 }
 
-/// Elementary item length variability (`ANY LENGTH` / `DYNAMIC LENGTH`).
+/// Elementary item length variability (`ANY LENGTH` / `ANY NUMERIC` / `DYNAMIC LENGTH`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LengthVariability {
     /// Compile-time fixed byte/character count.
     Fixed,
     /// `ANY LENGTH` `LINKAGE` / `RETURNING` item.
     AnyLength,
+    /// `ANY NUMERIC` `LINKAGE` / `RETURNING` item.
+    AnyNumeric,
     /// ISO 2014+ `DYNAMIC LENGTH` item.
     DynamicLength,
 }

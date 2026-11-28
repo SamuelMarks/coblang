@@ -576,11 +576,56 @@ fn decode_numeric_edited_field(
             *second = b' ';
         }
     }
-    let val = de_edit_to_decimal(&work, desc.decimal_char, desc.currency_symbol)?;
+    let cur_bytes = extract_currency_bytes_from_ops(edit_ops, desc.currency_symbol);
+    let val = de_edit_to_decimal_with_currency(&work, desc.decimal_char, &cur_bytes)?;
     if !edit_ops.contains(&coblang_hir::PicEditOp::InsertDecimalPoint) && scale.get() != 0 {
         return FixedDecimal::try_new(val.mantissa(), scale.get());
     }
     Ok(val)
+}
+
+/// Extracts the active single- or multi-byte currency string encoded inside `edit_ops`,
+/// falling back to `fallback_sym` when `edit_ops` contains no currency instructions.
+///
+/// # Arguments
+///
+/// * `edit_ops` - Compiled `PicEditOp` bytecode slice.
+/// * `fallback_sym` - Program default single-character currency symbol.
+#[must_use]
+fn extract_currency_bytes_from_ops(
+    edit_ops: &[coblang_hir::PicEditOp],
+    fallback_sym: char,
+) -> Vec<u8> {
+    let mut fixed = Vec::new();
+    let mut float_prefix = Vec::new();
+    for &op in edit_ops {
+        match op {
+            coblang_hir::PicEditOp::FixedCurrency(ch) => {
+                if let Ok(b) = u8::try_from(u32::from(ch)) {
+                    fixed.push(b);
+                } else {
+                    let mut buf = [0_u8; 4];
+                    fixed.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+            coblang_hir::PicEditOp::FloatingCurrencyPrefixByte(b) => float_prefix.push(b),
+            coblang_hir::PicEditOp::FloatingCurrency(ch) => {
+                if let Ok(b) = u8::try_from(u32::from(ch)) {
+                    float_prefix.push(b);
+                } else {
+                    let mut buf = [0_u8; 4];
+                    float_prefix.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+                return float_prefix;
+            }
+            _ => {}
+        }
+    }
+    if !fixed.is_empty() {
+        return fixed;
+    }
+    let mut buf = [0_u8; 4];
+    fallback_sym.encode_utf8(&mut buf).as_bytes().to_vec()
 }
 
 /// Strongly-typed floating-point width selector for [`decode_float_field`].
@@ -988,45 +1033,32 @@ pub fn format_field_for_display(bytes: &[u8], desc: &MoveFieldDesc) -> Result<Ve
             digits,
             scale,
             sign,
+            endian,
             trunc,
-            ..
-        } => {
-            let val = decode_numeric_field(bytes, desc)?;
-            let (disp_digits, disp_scale) = match (desc.display_style, trunc) {
-                (HirDisplayStyle::GnuHardwareWidth, _) => (hw_display_digits(*byte_width), 0),
-                (HirDisplayStyle::IsoPicWidth, _)
-                | (
-                    HirDisplayStyle::GnuPrettyWidth,
-                    TruncationPolicy::TruncateToPic | TruncationPolicy::BinaryNoTrunc,
-                ) => (digits.get(), scale.get()),
-                (HirDisplayStyle::GnuPrettyWidth, TruncationPolicy::FullBinaryRange) => {
-                    let has_p_scaling = scale.get() < 0 || scale.get() > i16::from(digits.get());
-                    let eff_scale = if has_p_scaling { 0 } else { scale.get() };
-                    (hw_display_digits(*byte_width), eff_scale)
-                }
-            };
-            Ok(format_fixed_decimal_cobol_display(
-                &val,
-                disp_digits,
-                disp_scale,
-                *sign == Signedness::Signed,
-                desc.decimal_char,
-            ))
-        }
+        } => format_binary_int_for_display(
+            bytes,
+            desc,
+            *byte_width,
+            *digits,
+            *scale,
+            *sign,
+            *endian,
+            *trunc,
+        ),
         HirType::FloatBinary { width } => format_binary_float_for_display(bytes, *width, desc),
         HirType::FloatDecimal { width } => format_decimal_float_for_display(bytes, *width, desc),
         HirType::Index => {
+            if desc.display_style == HirDisplayStyle::IsoPicWidth
+                && let Ok(raw) = <[u8; 8]>::try_from(bytes)
+            {
+                return Ok(u64::from_ne_bytes(raw).to_string().into_bytes());
+            }
             let val = decode_numeric_field(bytes, desc)?;
             Ok(val.to_string().into_bytes())
         }
         HirType::Bit { bit_len } => Ok(format_bit_field_display(bytes, *bit_len)),
         HirType::Pointer | HirType::ProgramPointer | HirType::ObjectRef { .. } => {
-            let mut raw = [0_u8; 8];
-            for (dst_b, &src_b) in raw.iter_mut().zip(bytes.iter()) {
-                *dst_b = src_b;
-            }
-            let addr = u64::from_ne_bytes(raw);
-            Ok(format!("0x{addr:016x}").into_bytes())
+            Ok(format_pointer_for_display(bytes))
         }
         HirType::National { .. } | HirType::NationalEdited { .. } => transcode_bytes(
             bytes,
@@ -1053,6 +1085,81 @@ pub fn format_field_for_display(bytes: &[u8], desc: &MoveFieldDesc) -> Result<Ve
             }
         }
     }
+}
+
+/// Formats a binary integer (`BINARY`, `COMP`, `COMP-4`, `COMP-5`, `COMP-X`) for `DISPLAY`.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw binary integer storage bytes.
+/// * `desc` - Field [`MoveFieldDesc`].
+/// * `byte_width` - Storage width in bytes.
+/// * `digits` - Declared `PICTURE` digit count.
+/// * `scale` - Declared `PICTURE` decimal scale factor.
+/// * `sign` - Declared [`Signedness`].
+/// * `endian` - Storage [`BinaryEndianness`].
+/// * `trunc` - Active [`TruncationPolicy`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Forwards unpacked `HirType::BinaryInt` variant fields directly."
+)]
+fn format_binary_int_for_display(
+    bytes: &[u8],
+    desc: &MoveFieldDesc,
+    byte_width: u8,
+    digits: DigitCount,
+    scale: ScaleFactor,
+    sign: Signedness,
+    endian: BinaryEndianness,
+    trunc: TruncationPolicy,
+) -> Result<Vec<u8>> {
+    let val = decode_numeric_field(bytes, desc)?;
+    if endian == BinaryEndianness::Native
+        && trunc == TruncationPolicy::FullBinaryRange
+        && byte_width > 8
+        && scale.get() == 0
+    {
+        return Ok(val.to_string().into_bytes());
+    }
+    let (disp_digits, disp_scale) = match (desc.display_style, trunc) {
+        (HirDisplayStyle::GnuHardwareWidth, _) => (hw_display_digits(byte_width), 0),
+        (HirDisplayStyle::IsoPicWidth, _)
+        | (
+            HirDisplayStyle::GnuPrettyWidth,
+            TruncationPolicy::TruncateToPic | TruncationPolicy::BinaryNoTrunc,
+        ) => (digits.get(), scale.get()),
+        (HirDisplayStyle::GnuPrettyWidth, TruncationPolicy::FullBinaryRange) => {
+            let has_p_scaling = scale.get() < 0 || scale.get() > i16::from(digits.get());
+            let eff_scale = if has_p_scaling { 0 } else { scale.get() };
+            let w = if endian == BinaryEndianness::BigEndian {
+                digits.get()
+            } else {
+                hw_display_digits(byte_width)
+            };
+            (w, eff_scale)
+        }
+    };
+    Ok(format_fixed_decimal_cobol_display(
+        &val,
+        disp_digits,
+        disp_scale,
+        sign == Signedness::Signed,
+        desc.decimal_char,
+    ))
+}
+
+/// Formats an 8-byte native pointer or object reference as `0x<16-hex>`.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw pointer storage bytes.
+#[must_use]
+fn format_pointer_for_display(bytes: &[u8]) -> Vec<u8> {
+    let mut raw = [0_u8; 8];
+    for (dst_b, &src_b) in raw.iter_mut().zip(bytes.iter()) {
+        *dst_b = src_b;
+    }
+    format!("0x{:016x}", u64::from_ne_bytes(raw)).into_bytes()
 }
 
 /// Formats an IEEE-754 binary float (`COMP-1`, `COMP-2`, `FLOAT-EXTENDED`) for `DISPLAY`.
@@ -1440,44 +1547,8 @@ fn extract_alpha_source_bytes(
             Ok(digs)
         }
         MoveSource::Field { bytes, desc } => match desc.category() {
-            DataCategory::Numeric => {
-                if let HirType::ZonedDecimal {
-                    scale,
-                    sign: NumericSignSpec::Unsigned,
-                    ..
-                } = desc.ty
-                    && scale.get() == 0
-                    && (desc.overpunch == OverpunchDialect::EbcdicIbm)
-                        == (dst_desc.overpunch == OverpunchDialect::EbcdicIbm)
-                {
-                    return Ok(bytes.to_vec());
-                }
-                let dec = decode_numeric_field(bytes, desc)?;
-                let (int_dec, _) = dec.rescale(0, RoundingMode::Truncation)?;
-                let digits_width = numeric_pic_digits(&desc.ty);
-                let raw_digits = int_dec.mantissa().magnitude().to_decimal_digits();
-                let mut padded = vec![b'0'; digits_width];
-                let copy_len = raw_digits.len().min(digits_width);
-                let s_off = raw_digits.len() - copy_len;
-                let d_off = digits_width - copy_len;
-                for (slot, &b) in padded
-                    .get_mut(d_off..)
-                    .unwrap_or(&mut [])
-                    .iter_mut()
-                    .zip(raw_digits.get(s_off..).unwrap_or(&[]))
-                {
-                    *slot = b;
-                }
-                if dst_desc.overpunch == OverpunchDialect::EbcdicIbm {
-                    padded = transcode_bytes(
-                        &padded,
-                        Codepage::Iso8859_1,
-                        Codepage::Cp1140,
-                        UnmappedCharPolicy::Substitute('?'),
-                    )
-                    .unwrap_or(padded);
-                }
-                Ok(padded)
+            DataCategory::Numeric | DataCategory::Index => {
+                extract_numeric_field_as_alpha_digits(bytes, desc, dst_desc)
             }
             DataCategory::National | DataCategory::NationalEdited => {
                 let dst_cp = if dst_desc.overpunch == OverpunchDialect::EbcdicIbm {
@@ -1496,6 +1567,65 @@ fn extract_alpha_source_bytes(
             _ => Ok(bytes.to_vec()),
         },
     }
+}
+
+/// Extracts a numeric source field's integer digits for an alphanumeric `MOVE`.
+///
+/// # Arguments
+///
+/// * `bytes` - Source numeric field bytes.
+/// * `desc` - Source numeric field descriptor.
+/// * `dst_desc` - Destination alphanumeric field descriptor.
+fn extract_numeric_field_as_alpha_digits(
+    bytes: &[u8],
+    desc: &MoveFieldDesc,
+    dst_desc: &MoveFieldDesc,
+) -> Result<Vec<u8>> {
+    if let HirType::ZonedDecimal {
+        scale,
+        sign: NumericSignSpec::Unsigned,
+        ..
+    } = desc.ty
+        && scale.get() == 0
+        && (desc.overpunch == OverpunchDialect::EbcdicIbm)
+            == (dst_desc.overpunch == OverpunchDialect::EbcdicIbm)
+    {
+        return Ok(bytes.to_vec());
+    }
+    let decoded = decode_numeric_field(bytes, desc)?;
+    let raw_digits = if decoded.scale() >= 0
+        && !matches!(
+            desc.ty,
+            HirType::FloatBinary { .. } | HirType::FloatDecimal { .. }
+        ) {
+        decoded.mantissa().magnitude().to_decimal_digits()
+    } else {
+        let (int_dec, _) = decoded.rescale(0, RoundingMode::Truncation)?;
+        int_dec.mantissa().magnitude().to_decimal_digits()
+    };
+    let digits_width = numeric_pic_digits(&desc.ty);
+    let mut padded = vec![b'0'; digits_width];
+    let copy_len = raw_digits.len().min(digits_width);
+    let s_off = raw_digits.len() - copy_len;
+    let d_off = digits_width - copy_len;
+    for (slot, &b) in padded
+        .get_mut(d_off..)
+        .unwrap_or(&mut [])
+        .iter_mut()
+        .zip(raw_digits.get(s_off..).unwrap_or(&[]))
+    {
+        *slot = b;
+    }
+    if dst_desc.overpunch == OverpunchDialect::EbcdicIbm {
+        padded = transcode_bytes(
+            &padded,
+            Codepage::Iso8859_1,
+            Codepage::Cp1140,
+            UnmappedCharPolicy::Substitute('?'),
+        )
+        .unwrap_or(padded);
+    }
+    Ok(padded)
 }
 
 /// Moves `src` into a UTF-16LE `National` destination (`2 * char_len` bytes).

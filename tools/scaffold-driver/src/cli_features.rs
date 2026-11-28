@@ -850,6 +850,7 @@ pub fn render_diagnostics_with_caret(
     let mut show_caret = false;
     let mut show_line_nums = true;
     let mut abs_paths = false;
+    let mut show_option = false;
     for flag in &parsed.extra_flags {
         match flag.as_str() {
             "-fdiagnostics-plain-output" => {
@@ -862,11 +863,18 @@ pub fn render_diagnostics_with_caret(
             "-fno-diagnostics-show-line-numbers" => show_line_nums = false,
             "-fdiagnostics-absolute-paths" => abs_paths = true,
             "-fno-diagnostics-absolute-paths" => abs_paths = false,
+            "-fdiagnostics-show-option" => show_option = true,
+            "-fno-diagnostics-show-option" => show_option = false,
             _ => {}
         }
     }
 
-    if parsed.flavor != DriverFlavor::Cobc && !show_caret && !abs_paths && empty_unit_eof.is_none()
+    if parsed.flavor != DriverFlavor::Cobc
+        && !show_caret
+        && !abs_paths
+        && !show_option
+        && empty_unit_eof.is_none()
+        && sink.diagnostics().iter().all(|d| d.primary_span.is_some())
     {
         return sink.render_all(source_map);
     }
@@ -874,7 +882,7 @@ pub fn render_diagnostics_with_caret(
     let mut out = String::new();
     for diag in sink.diagnostics() {
         let single_line =
-            format_single_diagnostic(diag, source_map, parsed.flavor, abs_paths, cwd)?;
+            format_single_diagnostic(diag, source_map, parsed.flavor, abs_paths, show_option, cwd)?;
         let (adjusted_header, target_line) =
             adjust_empty_eof_header(&single_line, diag.code, empty_unit_eof, abs_paths, cwd);
         out.push_str(&adjusted_header);
@@ -903,6 +911,7 @@ pub fn render_diagnostics_with_caret(
 /// * `source_map` - [`SourceMap`] used to resolve spans.
 /// * `flavor` - Active [`DriverFlavor`].
 /// * `abs_paths` - Whether `-fdiagnostics-absolute-paths` was requested.
+/// * `show_option` - Whether `-fdiagnostics-show-option` was requested.
 /// * `cwd` - Working directory for resolving relative paths.
 ///
 /// # Errors
@@ -913,15 +922,26 @@ fn format_single_diagnostic(
     source_map: &SourceMap,
     flavor: DriverFlavor,
     abs_paths: bool,
+    show_option: bool,
     cwd: &Path,
 ) -> Result<String> {
     let mut buf = String::new();
+    let msg_with_opt = if show_option && let Some(grp) = diag.warning_group {
+        let stem = grp.flag_name();
+        if diag.severity == coblang_common::DiagnosticSeverity::Error {
+            format!("{} [-Werror={stem}]", diag.message)
+        } else {
+            format!("{} [-W{stem}]", diag.message)
+        }
+    } else {
+        diag.message.clone()
+    };
     append_diag_header(
         &mut buf,
         source_map,
         diag.primary_span,
         diag.severity,
-        &diag.message,
+        &msg_with_opt,
         flavor,
         abs_paths,
         cwd,
@@ -1047,6 +1067,9 @@ fn append_diag_header(
                 severity.as_str()
             );
         }
+    } else if let Ok(sf) = source_map.get_file(FileId::new(0)) {
+        let f_disp = resolve_display_file_path(sf.path(), abs_paths, cwd);
+        let _ = write!(buf, "{f_disp}: {}: {effective_msg}{LF}", severity.as_str());
     } else {
         let _ = write!(buf, "coblang: {}: {effective_msg}{LF}", severity.as_str());
     }
@@ -1162,6 +1185,7 @@ fn adjust_empty_eof_header(
     {
         let disp_path = resolve_display_file_path(f_path, abs_paths, cwd);
         if rendered.starts_with(&format!("{disp_path}:1:"))
+            || rendered.starts_with(&format!("{disp_path}: error:"))
             || rendered.starts_with("coblang: error:")
         {
             return (

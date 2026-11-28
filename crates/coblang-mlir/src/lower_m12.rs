@@ -4,9 +4,11 @@
 
 use coblang_common::Result;
 use coblang_hir::{
-    DataCategory, HirCallArg, HirExpr, HirExtIntrinsic, HirM12Arg, HirM12Callee,
-    HirM12FunctionCall, HirRefMod, HirSliceBound, HirTableSlice, HirType, Signedness,
+    DataCategory, HirCallArg, HirExpr, HirExtIntrinsic, HirInternalCharset, HirM12Arg,
+    HirM12Callee, HirM12FunctionCall, HirRefMod, HirSliceBound, HirTableSlice, HirType, Signedness,
 };
+use coblang_intrinsics::IntrinsicId;
+use coblang_rt_core::TrimDirection;
 use coblang_rt_core::field_ops::RuntimeMoveSourceKind;
 use melior::dialect::arith::CmpiPredicate;
 use melior::dialect::{arith, llvm, scf};
@@ -16,14 +18,14 @@ use melior::ir::r#type::IntegerType;
 use melior::ir::{Block, Location, Region, RegionLike, Type, Value};
 
 use crate::lower_from_hir::{
-    ModuleLowerState, ProgramLowerCtx, append_val, emit_const_slice, emit_decimal_expr, emit_i32,
-    emit_i64, emit_rt_call, emit_spec_slice, eval_expr_as_i64, lower_move_source_args,
-    lower_place_view,
+    ModuleLowerState, ProgramLowerCtx, append_val, append_val_pair, emit_const_slice,
+    emit_decimal_expr, emit_i32, emit_i64, emit_rt_call, emit_spec_slice, eval_expr_as_i64,
+    lower_move_source_args, lower_place_view,
 };
 use crate::lower_m11::{emit_ptr_to_i64, lower_single_call_arg};
 use crate::ops::{
-    CallDispatchKind, CobolCallOp, CobolGetReturnCodeOp, CobolSetReturnCodeOp, ExceptionBranches,
-    RtDispatchTarget, llvm_ptr_type,
+    CallDispatchKind, CobolCallOp, CobolGetReturnCodeOp, CobolSetReturnCodeOp, CobolTrimOp,
+    ExceptionBranches, RtDispatchTarget, llvm_ptr_type,
 };
 use crate::storage_init::make_runtime_field_spec;
 
@@ -300,14 +302,17 @@ pub(crate) fn pre_eval_m12_for_display<'ctx, 'b, 'e: 'b>(
         call.return_ty.category(),
         DataCategory::Numeric | DataCategory::Index
     ) {
-        let is_iso2023 = call.args.iter().any(|a| {
+        let is_iso_width = call.args.iter().any(|a| {
             matches!(
                 a,
                 HirM12Arg::Keyword(s)
                     if matches!(state.interner.resolve_canonical(*s), Ok("__ISO2023__"))
             )
-        });
-        let disp_mode = if is_iso2023 { 3 } else { 1 };
+        }) || prog_ctx.prog.formatting.display_style
+            != coblang_hir::HirDisplayStyle::GnuPrettyWidth
+            || prog_ctx.prog.formatting.sign_convention
+                == coblang_hir::HirSignConvention::MicroFocus;
+        let disp_mode = if is_iso_width { 3 } else { 1 };
         let _ = emit_rt_call(RtDispatchTarget::DecBegin, &[], block, prog_ctx, state, loc)?;
         emit_m12_call_decimal(call, block, prog_ctx, state, loc)?;
         let abi_code = intrinsic_abi_code(&call.callee);
@@ -353,6 +358,11 @@ fn eval_intrinsic_bytes_with_refmod<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<(Value<'ctx, 'b>, Value<'ctx, 'b>)> {
+    if let Some(fast_pair) =
+        try_eval_fast_ascii_trim(call, display_nat_le, block, prog_ctx, state, loc)?
+    {
+        return Ok(fast_pair);
+    }
     stage_intrinsic_frame(call, block, prog_ctx, state, loc)?;
     if display_nat_le {
         let (kp, kl) = emit_const_slice(b"__DISPLAY_NAT_LE__", block, prog_ctx, state, loc)?;
@@ -404,6 +414,71 @@ fn eval_intrinsic_bytes_with_refmod<'ctx, 'b, 'e: 'b>(
         return apply_m12_refmod((p, l), is_nat, rm, call, block, prog_ctx, state, loc);
     }
     Ok((p, l))
+}
+
+/// Lowers ASCII default-space `FUNCTION TRIM(place [, LEADING|TRAILING|BOTH])` directly via
+/// `cobol.trim` without staging an M12 C-ABI frame or allocating arena memory.
+///
+/// # Arguments
+///
+/// * `call` - Lowered [`HirM12FunctionCall`].
+/// * `display_nat_le` - Whether UTF-16LE display conversion was requested.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn try_eval_fast_ascii_trim<'ctx, 'b, 'e: 'b>(
+    call: &HirM12FunctionCall,
+    display_nat_le: bool,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<Option<(Value<'ctx, 'b>, Value<'ctx, 'b>)>> {
+    if display_nat_le
+        || prog_ctx.prog.formatting.internal_charset != HirInternalCharset::Ascii
+        || matches!(call.return_ty, HirType::National { .. })
+        || call.args.len() > 2
+    {
+        return Ok(None);
+    }
+    let HirM12Callee::Intrinsic { abi_code } = call.callee else {
+        return Ok(None);
+    };
+    if !matches!(IntrinsicId::from_abi_code(abi_code), Ok(IntrinsicId::Trim)) {
+        return Ok(None);
+    }
+    let Some(HirM12Arg::Expr(HirExpr::Place(pl)) | HirM12Arg::RawStoragePlace(pl)) =
+        call.args.first()
+    else {
+        return Ok(None);
+    };
+    if matches!(pl.effective_ty, HirType::National { .. }) {
+        return Ok(None);
+    }
+    let dir = match call.args.get(1) {
+        None | Some(HirM12Arg::Omitted) => TrimDirection::Both,
+        Some(HirM12Arg::Keyword(sym)) => {
+            match state.interner.resolve_canonical(*sym).unwrap_or("BOTH") {
+                "LEADING" => TrimDirection::Leading,
+                "TRAILING" => TrimDirection::Trailing,
+                _ => TrimDirection::Both,
+            }
+        }
+        _ => return Ok(None),
+    };
+    let pv = lower_place_view(pl, block, prog_ctx, state)?;
+    let trim_op = CobolTrimOp {
+        src_ptr: pv.ptr,
+        src_len: pv.len_i64,
+        direction: dir,
+    }
+    .build(state.ctx, loc)?;
+    let (p, l) = append_val_pair(block, trim_op, prog_ctx.fallback_val);
+    if let Some(rm) = &call.refmod {
+        return apply_m12_refmod((p, l), false, rm, call, block, prog_ctx, state, loc).map(Some);
+    }
+    Ok(Some((p, l)))
 }
 
 /// Applies `coblang_rt_m12_apply_refmod` to `(in_ptr, in_len)`.
@@ -549,46 +624,51 @@ fn stage_intrinsic_frame<'ctx, 'b, 'e: 'b>(
         loc,
     )?;
 
-    let mut curr_utf8 = [0_u8; 4];
-    let curr_b = prog_ctx
-        .prog
-        .formatting
-        .currency_symbol
-        .encode_utf8(&mut curr_utf8)
-        .as_bytes();
-    let (cp, cl) = emit_const_slice(curr_b, block, prog_ctx, state, loc)?;
-    let (coll_p, coll_l) = if let Some(alpha) = prog_ctx
-        .prog
-        .collating_sequence
-        .and_then(|idx| prog_ctx.prog.alphabets.get(idx))
-    {
-        emit_const_slice(&alpha.ranks, block, prog_ctx, state, loc)?
-    } else {
-        let null_p = append_val(
+    let needs_context = prog_ctx.has_ec_tracking
+        || prog_ctx.prog.formatting.currency_symbol != '$'
+        || prog_ctx.prog.collating_sequence.is_some();
+    if needs_context {
+        let mut curr_utf8 = [0_u8; 4];
+        let curr_b = prog_ctx
+            .prog
+            .formatting
+            .currency_symbol
+            .encode_utf8(&mut curr_utf8)
+            .as_bytes();
+        let (cp, cl) = emit_const_slice(curr_b, block, prog_ctx, state, loc)?;
+        let (coll_p, coll_l) = if let Some(alpha) = prog_ctx
+            .prog
+            .collating_sequence
+            .and_then(|idx| prog_ctx.prog.alphabets.get(idx))
+        {
+            emit_const_slice(&alpha.ranks, block, prog_ctx, state, loc)?
+        } else {
+            let null_p = append_val(
+                block,
+                llvm::zero(llvm_ptr_type(state.ctx), loc),
+                prog_ctx.fallback_val,
+            );
+            (null_p, emit_i64(0, block, prog_ctx, state, loc))
+        };
+        let loc_prefix = state
+            .interner
+            .resolve_original(call.location_sym)
+            .unwrap_or("");
+        let line_num = state
+            .source_map
+            .resolve_span(call.span)
+            .map_or(1, |sl| sl.line.get());
+        let full_loc = format!("{loc_prefix}; {line_num}");
+        let (lp, ll) = emit_const_slice(full_loc.as_bytes(), block, prog_ctx, state, loc)?;
+        let _ = emit_rt_call(
+            RtDispatchTarget::M12SetContext,
+            &[cp, cl, coll_p, coll_l, lp, ll],
             block,
-            llvm::zero(llvm_ptr_type(state.ctx), loc),
-            prog_ctx.fallback_val,
-        );
-        (null_p, emit_i64(0, block, prog_ctx, state, loc))
-    };
-    let loc_prefix = state
-        .interner
-        .resolve_original(call.location_sym)
-        .unwrap_or("");
-    let line_num = state
-        .source_map
-        .resolve_span(call.span)
-        .map_or(1, |sl| sl.line.get());
-    let full_loc = format!("{loc_prefix}; {line_num}");
-    let (lp, ll) = emit_const_slice(full_loc.as_bytes(), block, prog_ctx, state, loc)?;
-    let _ = emit_rt_call(
-        RtDispatchTarget::M12SetContext,
-        &[cp, cl, coll_p, coll_l, lp, ll],
-        block,
-        prog_ctx,
-        state,
-        loc,
-    )?;
+            prog_ctx,
+            state,
+            loc,
+        )?;
+    }
 
     for arg in &call.args {
         stage_single_m12_arg(arg, block, prog_ctx, state, loc)?;
@@ -778,8 +858,8 @@ fn stage_expr_m12_arg<'ctx, 'b, 'e: 'b>(
     } = expr
     {
         let (sp_b, qt_b) = match prog_ctx.prog.formatting.internal_charset {
-            coblang_hir::HirInternalCharset::Ebcdic => (0x40_u8, 0x7F_u8),
-            coblang_hir::HirInternalCharset::Ascii => (b' ', b'"'),
+            HirInternalCharset::Ebcdic => (0x40_u8, 0x7F_u8),
+            HirInternalCharset::Ascii => (b' ', b'"'),
         };
         let fig_bytes: &[u8] = match fig {
             coblang_hir::HirFigurative::Space | coblang_hir::HirFigurative::Zero => {

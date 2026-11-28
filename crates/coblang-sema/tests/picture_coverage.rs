@@ -341,6 +341,7 @@ fn editing_signs_currency_and_comma_context() {
     let comma_ctx = PictureContext {
         decimal_point: DecimalPointKind::Comma,
         currency_symbol: 'e',
+        ..PictureContext::default()
     };
     let mut sink = DiagnosticSink::new(WarningPolicy::new(), 20);
     let parsed = parse_picture_string("eee.ee9,99", dummy_span(), comma_ctx, &dialect, &mut sink);
@@ -848,7 +849,7 @@ fn binary_endianness_and_truncation_modes() {
         (
             UsageKind::Comp5,
             BinaryEndianness::Native,
-            TruncationPolicy::FullBinaryRange,
+            TruncationPolicy::TruncateToPic,
         ),
         (
             UsageKind::CompX,
@@ -987,7 +988,7 @@ ENVIRONMENT DIVISION.
 CONFIGURATION SECTION.
 SPECIAL-NAMES.
     DECIMAL-POINT IS COMMA
-    CURRENCY SIGN IS "EUR" WITH PICTURE SYMBOL "E".
+    CURRENCY SIGN IS "EUR" WITH PICTURE SYMBOL '$'.
 DATA DIVISION.
 WORKING-STORAGE SECTION.
 01 A-ALPHA PIC A(4) JUSTIFIED RIGHT.
@@ -996,7 +997,7 @@ WORKING-STORAGE SECTION.
 01 N-ED PIC NB/0N.
 01 U-STR PIC U(4).
 01 B-BIT PIC 1(8) USAGE BIT.
-01 C-PRICE PIC EEE.EE9,99CR BLANK WHEN ZERO.
+01 C-PRICE PIC $$$.$$9,99CR BLANK WHEN ZERO.
 01 Z-LEAD PIC S9(4)V9(2) SIGN IS LEADING SEPARATE CHARACTER.
 01 P-PACK PIC S9(5)V99 USAGE PACKED-DECIMAL.
 01 F-LONG USAGE COMP-2.

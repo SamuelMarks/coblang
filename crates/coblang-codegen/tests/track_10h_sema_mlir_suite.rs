@@ -206,6 +206,10 @@ fn mk_m12_expr(
 /// * `syms` - `[udf_sym, iso_sym, loc_sym]` interned symbols.
 /// * `places` - `[odo_pl, dst_pl, utf8_pl]` places.
 /// * `sp` - Source span.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Builds a single end-to-end synthetic M12 statement table for MLIR lowering coverage."
+)]
 fn build_m12_test_stmts(
     syms: [SymbolId; 3],
     places: [HirPlace; 3],
@@ -464,6 +468,10 @@ fn mk_dbg(
 ///
 /// * `pl` - Scratch [`HirPlace`].
 /// * `spans` - `[rdy, rst, cnt, mov, ntr, rdy_now, rst_now]` spans.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Enumerates every `__M13_RT__:*` hook variant in one deterministic fixture vector."
+)]
 fn build_m13_hook_stmts(pl: &HirPlace, spans: [SourceSpan; 7]) -> Vec<HirStmt> {
     let [
         sp_rdy,
@@ -770,6 +778,10 @@ fn build_m13_hook_stmts(pl: &HirPlace, spans: [SourceSpan; 7]) -> Vec<HirStmt> {
 
 /// Exercises all `__M13_RT__:*` runtime control hooks and `$SET`/`$set`/`$Set` directives in `lower_m13`.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Single end-to-end integration test exercising all M13 control hooks and `$SET` trace directives."
+)]
 fn lower_m13_all_rt_control_hooks_and_trace_directives() -> Result<()> {
     let src_text = "      $SET FOO TRACE\n      $set trace\n      $Set trace\n      *c\n       READY TRACE.\n       RESET TRACE.\n       CONTINUE.\n       MOVE A TO B.\n       READY NOW.\n       RESET NOW.\n      $SET NOTRACE\n       CONTINUE.\n";
     let mut sm = SourceMap::new();

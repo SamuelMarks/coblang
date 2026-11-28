@@ -136,6 +136,10 @@ impl Lexer<'_> {
     /// * `first` - Current [`PpToken`] at `self.cursor`.
     /// * `out` - Output token accumulator.
     fn lex_picture_step(&mut self, first: &PpToken, out: &mut Vec<Token>) -> Result<()> {
+        if first.kind == PpTokenKind::SeparatorPunct && matches!(first.text.as_str(), "," | ";") {
+            self.cursor += 1;
+            return Ok(());
+        }
         if first.kind == PpTokenKind::Word && first.text.eq_ignore_ascii_case("IS") {
             let tok = self.make_word_token(&first.text, first.zone, first.span)?;
             out.push(tok);
@@ -158,8 +162,17 @@ impl Lexer<'_> {
         self.cursor += 1;
 
         while let Some(next) = self.pp_tokens.get(self.cursor) {
-            if next.spacing != SpacingHint::Tight || next.kind == PpTokenKind::Period {
+            if next.spacing != SpacingHint::Tight {
                 break;
+            }
+            if next.kind == PpTokenKind::Period {
+                let keep_dot = self
+                    .pp_tokens
+                    .get(self.cursor + 1)
+                    .is_some_and(|after| after.spacing == SpacingHint::Tight);
+                if !keep_dot {
+                    break;
+                }
             }
             if next.kind == PpTokenKind::SeparatorPunct {
                 let keep_sep = self.pp_tokens.get(self.cursor + 1).is_some_and(|after| {
@@ -175,6 +188,15 @@ impl Lexer<'_> {
             self.cursor += 1;
         }
 
+        for b in pic_buf.bytes() {
+            if b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r') {
+                self.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0006InvalidPicture,
+                    Some(start_span),
+                    format!("invalid PICTURE character '\\x{b:02x}'"),
+                ));
+            }
+        }
         let sym = self.interner.intern(&pic_buf)?;
         out.push(Token {
             kind: TokenKind::PictureString(sym),
@@ -395,29 +417,36 @@ impl Lexer<'_> {
             }
             "AUTHOR" | "INSTALLATION" | "DATE-WRITTEN" | "DATE-COMPILED" | "SECURITY"
             | "REMARKS" => {
-                let at_header = area == MarginZone::AreaA
-                    || (area == MarginZone::FreeFlow && spacing == SpacingHint::Newline);
-                if self.ident_state == IdentDivisionState::Active
-                    && at_header
-                    && let Some(dot) = self.pp_tokens.get(self.cursor)
-                    && dot.kind == PpTokenKind::Period
-                {
-                    let diag_span = if area == MarginZone::FreeFlow {
-                        out.iter()
-                            .rev()
-                            .nth(1)
-                            .map_or(span, |prev_tok| prev_tok.span)
-                    } else {
-                        span
-                    };
-                    let dot_span = dot.span;
-                    self.cursor += 1;
-                    out.push(Token {
-                        kind: TokenKind::Period,
-                        span: dot_span,
-                    });
-                    self.diagnose_comment_paragraph(&upper, diag_span);
-                    self.mode = LexerMode::IdCommentParagraph;
+                let at_header = area == MarginZone::AreaA || spacing == SpacingHint::Newline;
+                if self.ident_state == IdentDivisionState::Active && at_header {
+                    let mut probe_idx = self.cursor;
+                    while self
+                        .pp_tokens
+                        .get(probe_idx)
+                        .is_some_and(|t| t.kind == PpTokenKind::SeparatorPunct)
+                    {
+                        probe_idx += 1;
+                    }
+                    if let Some(dot) = self.pp_tokens.get(probe_idx)
+                        && dot.kind == PpTokenKind::Period
+                    {
+                        let diag_span = if area == MarginZone::FreeFlow {
+                            out.iter()
+                                .rev()
+                                .nth(1)
+                                .map_or(span, |prev_tok| prev_tok.span)
+                        } else {
+                            span
+                        };
+                        let dot_span = dot.span;
+                        self.cursor = probe_idx + 1;
+                        out.push(Token {
+                            kind: TokenKind::Period,
+                            span: dot_span,
+                        });
+                        self.diagnose_comment_paragraph(&upper, diag_span);
+                        self.mode = LexerMode::IdCommentParagraph;
+                    }
                 }
             }
             _ => {}
@@ -573,10 +602,12 @@ impl Lexer<'_> {
     ) -> Result<()> {
         let mut combined = format!("{left_text}.{}", right.text);
         let mut merged_span = left_span.merge(right.span);
-        while let (Some(c_tok), Some(r_tok)) = (
-            self.pp_tokens.get(self.cursor).cloned(),
-            self.pp_tokens.get(self.cursor + 1).cloned(),
-        ) {
+        while combined.contains(['E', 'e'])
+            && let (Some(c_tok), Some(r_tok)) = (
+                self.pp_tokens.get(self.cursor).cloned(),
+                self.pp_tokens.get(self.cursor + 1).cloned(),
+            )
+        {
             if c_tok.kind == PpTokenKind::SeparatorPunct
                 && c_tok.text == ","
                 && c_tok.spacing == SpacingHint::Tight
@@ -615,6 +646,10 @@ impl Lexer<'_> {
     /// * `spacing` - Spacing hint preceding `raw`.
     /// * `base_span` - Enclosing [`SourceSpan`] of `raw`.
     /// * `out` - Output token accumulator.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Scans operators, signed/unsigned numbers, periods, radices, underscores, words, and PIC strings in one pass."
+    )]
     fn scan_word_segments(
         &mut self,
         raw: &str,
@@ -682,6 +717,30 @@ impl Lexer<'_> {
                 continue;
             }
 
+            if b == b'_' {
+                let end = scan_cobol_word_end(bytes, idx);
+                let span = slice_span(base_span, idx, end - idx);
+                self.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0002Lexical,
+                    Some(span),
+                    String::from("invalid symbol '_' - skipping word"),
+                ));
+                idx = end;
+                continue;
+            }
+
+            if b == b'|' {
+                let end = scan_cobol_word_end(bytes, idx + 1).max(idx + 1);
+                let span = slice_span(base_span, idx, end - idx);
+                self.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0002Lexical,
+                    Some(span),
+                    String::from("invalid symbol '|' - skipping word"),
+                ));
+                idx = end;
+                continue;
+            }
+
             if is_word_start_byte(b) {
                 let end = scan_cobol_word_end(bytes, idx);
                 let seg = raw.get(idx..end).unwrap_or("");
@@ -696,6 +755,36 @@ impl Lexer<'_> {
                 let tok = self.make_word_token(seg, sub_area, span)?;
                 out.push(tok);
                 word_count += 1;
+                if (seg.eq_ignore_ascii_case("PIC") || seg.eq_ignore_ascii_case("PICTURE"))
+                    && end < raw.len()
+                {
+                    let mut pic_buf = String::from(raw.get(end..).unwrap_or(""));
+                    let start_pic_sp = slice_span(base_span, end, raw.len() - end);
+                    let mut last_pic_sp = start_pic_sp;
+                    while let Some(next) = self.pp_tokens.get(self.cursor) {
+                        if next.spacing != SpacingHint::Tight {
+                            break;
+                        }
+                        if next.kind == PpTokenKind::Period {
+                            let keep_dot = self
+                                .pp_tokens
+                                .get(self.cursor + 1)
+                                .is_some_and(|after| after.spacing == SpacingHint::Tight);
+                            if !keep_dot {
+                                break;
+                            }
+                        }
+                        pic_buf.push_str(&next.text);
+                        last_pic_sp = next.span;
+                        self.cursor += 1;
+                    }
+                    let psym = self.interner.intern(&pic_buf)?;
+                    out.push(Token {
+                        kind: TokenKind::PictureString(psym),
+                        span: start_pic_sp.merge(last_pic_sp),
+                    });
+                    return Ok(false);
+                }
                 idx = end;
                 continue;
             }
@@ -1178,7 +1267,7 @@ impl Lexer<'_> {
                 });
             }
             if !dialect_rejected {
-                self.emit_zero_length_literal_diag(span);
+                self.emit_zero_length_literal_diag(prefix, span);
             }
             return Ok(Token {
                 kind: TokenKind::StringLit {
@@ -1254,7 +1343,25 @@ impl Lexer<'_> {
             }
             StringPrefix::HexX => self.decode_hex_pairs(body, span, OddNibblePolicy::Forbid, None),
             StringPrefix::BitHexBX => {
-                self.decode_hex_pairs(body, span, OddNibblePolicy::PadLeadingZero, Some(16))
+                let raw_bytes =
+                    self.decode_hex_pairs(body, span, OddNibblePolicy::PadLeadingZero, Some(16));
+                let is_iso_boolean = matches!(
+                    self.dialect.base_dialect,
+                    Dialect::Cobol2002 | Dialect::Cobol2014 | Dialect::Cobol2023
+                ) && self.dialect.feature_rules.get("numeric-boolean")
+                    != Some(&FeatureDisposition::Ok);
+                if !is_iso_boolean {
+                    let mut val = 0_u128;
+                    for &b in &raw_bytes {
+                        val = (val << 8) | u128::from(b);
+                    }
+                    let sym = self.interner.intern(&val.to_string())?;
+                    return Ok(Token {
+                        kind: TokenKind::IntegerLit(sym),
+                        span,
+                    });
+                }
+                raw_bytes
             }
             StringPrefix::NationalHexNX => self.decode_national_hex(body, span),
             StringPrefix::Utf8HexUX => self.decode_utf8_hex(body, span),
@@ -1335,8 +1442,9 @@ impl Lexer<'_> {
     ///
     /// # Arguments
     ///
+    /// * `prefix` - Parsed [`StringPrefix`] of the empty literal.
     /// * `span` - Literal span.
-    fn emit_zero_length_literal_diag(&mut self, span: SourceSpan) {
+    fn emit_zero_length_literal_diag(&mut self, prefix: StringPrefix, span: SourceSpan) {
         let default_disp = if self.dialect.base_dialect == Dialect::Cobol85 {
             FeatureDisposition::Unconformable
         } else {
@@ -1349,11 +1457,23 @@ impl Lexer<'_> {
             .copied()
             .unwrap_or(default_disp);
         emit_feature_disposition(self.sink, disp, span, "zero-length literal");
+        let msg = match prefix {
+            StringPrefix::NationalN | StringPrefix::NationalHexNX => {
+                "national literal has zero length; a SPACE will be assumed"
+            }
+            StringPrefix::HexX | StringPrefix::Utf8HexUX => {
+                "hexadecimal literal has zero length; X'00' will be assumed"
+            }
+            StringPrefix::BitB | StringPrefix::BitHexBX => {
+                "boolean literal has zero length; B'0' will be assumed"
+            }
+            _ => "alphanumeric literal has zero length; a SPACE will be assumed",
+        };
         self.sink.emit(Diagnostic::warning(
             DiagnosticCode::W0004Truncate,
             WarningGroup::Redefinition,
             Some(span),
-            String::from("literal has zero length; a SPACE or ZERO will be assumed"),
+            String::from(msg),
         ));
     }
 
@@ -1762,6 +1882,9 @@ fn should_exit_id_comment(pp: &PpToken) -> bool {
     if pp.kind != PpTokenKind::Word {
         return false;
     }
+    if pp.zone == MarginZone::AreaA && pp.spacing == SpacingHint::Newline {
+        return true;
+    }
     let at_header = pp.zone == MarginZone::AreaA
         || (pp.zone == MarginZone::FreeFlow && pp.spacing == SpacingHint::Newline);
     if !at_header {
@@ -1948,14 +2071,14 @@ fn scan_unsigned_numeric_end(bytes: &[u8], idx: usize) -> Option<usize> {
     Some(pos)
 }
 
-/// Returns `true` when `b` can start a COBOL word (`A-Z`, `a-z`, `0-9`, `_`, `$`, `#`).
+/// Returns `true` when `b` can start a COBOL word (`A-Z`, `a-z`, `0-9`, `$`, `#`).
 ///
 /// # Arguments
 ///
 /// * `b` - Candidate ASCII byte.
 #[must_use]
 const fn is_word_start_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'#'
+    b.is_ascii_alphanumeric() || b == b'$' || b == b'#'
 }
 
 /// Returns `true` when `b` can continue a COBOL word (`A-Z`, `a-z`, `0-9`, `-`, `_`, `$`, `#`).
@@ -1965,7 +2088,7 @@ const fn is_word_start_byte(b: u8) -> bool {
 /// * `b` - Candidate ASCII byte.
 #[must_use]
 const fn is_word_char(b: u8) -> bool {
-    is_word_start_byte(b) || b == b'-'
+    is_word_start_byte(b) || b == b'_' || b == b'-'
 }
 
 /// Scans until the end of a COBOL word starting at `bytes[idx]`.

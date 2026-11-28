@@ -78,6 +78,10 @@ pub struct ScopeSymbols {
     pub device_mnemonics: BTreeSet<SymbolId>,
     /// Mapping from user-defined device mnemonic `SymbolId` to underlying system device `SymbolId`.
     pub device_mnemonic_targets: BTreeMap<SymbolId, SymbolId>,
+    /// Optional `(low_value_byte, high_value_byte)` extremes for an active `PROGRAM COLLATING SEQUENCE`.
+    pub collating_extremes: Option<(u8, u8)>,
+    /// Unknown `ACCEPT FROM` / `DISPLAY UPON` device symbols already diagnosed in this scope.
+    pub reported_unknown_devices: std::cell::RefCell<BTreeSet<SymbolId>>,
     /// Contained child program names `(name, ScopeId, is_common)`.
     pub child_programs: Vec<(SymbolId, ScopeId, bool)>,
     /// Procedure Division paragraphs and sections in declaration order.
@@ -91,9 +95,53 @@ pub struct SymbolTable {
     scopes: Vec<ScopeSymbols>,
     /// Compilation-group level-`78 ... GLOBAL` constants visible across sibling `PROGRAM-ID` units.
     group_global_constants: BTreeMap<SymbolId, HirConstValue>,
+    /// Tracks `(scope, base, qualifiers)` tuples already diagnosed as hard undefined errors.
+    reported_undefined: std::cell::RefCell<BTreeSet<(ScopeId, SymbolId, Vec<SymbolId>)>>,
+    /// Tracks `(scope, base, qualifiers)` tuples diagnosed inside downgraded unreachable branches (`-Wignored-error`).
+    ignored_undefined: std::cell::RefCell<BTreeSet<(ScopeId, SymbolId, Vec<SymbolId>)>>,
+    /// `true` while lowering a statically unreachable branch whose errors will be downgraded under `-Wignored-error`.
+    in_ignored_branch: std::cell::Cell<bool>,
 }
 
 impl SymbolTable {
+    /// Returns `true` when lowering is currently inside a downgraded unreachable branch.
+    #[must_use]
+    pub fn in_ignored_branch(&self) -> bool {
+        self.in_ignored_branch.get()
+    }
+
+    /// Updates the unreachable-branch flag and returns the previous value.
+    ///
+    /// # Arguments
+    ///
+    /// * `active` - New unreachable-branch flag state.
+    pub fn set_in_ignored_branch(&self, active: bool) -> bool {
+        self.in_ignored_branch.replace(active)
+    }
+
+    /// Records an undefined `(scope, base, qualifiers)` tuple and returns `true` when a diagnostic should be emitted.
+    ///
+    /// # Arguments
+    ///
+    /// * `scope` - Enclosing lexical [`ScopeId`].
+    /// * `base` - Base identifier [`SymbolId`].
+    /// * `qualifiers` - `IN`/`OF` qualifier [`SymbolId`] chain.
+    fn should_report_undefined(
+        &self,
+        scope: ScopeId,
+        base: SymbolId,
+        qualifiers: Vec<SymbolId>,
+    ) -> bool {
+        let key = (scope, base, qualifiers);
+        if self.reported_undefined.borrow().contains(&key) {
+            return false;
+        }
+        if self.in_ignored_branch.get() {
+            self.ignored_undefined.borrow_mut().insert(key)
+        } else {
+            self.reported_undefined.borrow_mut().insert(key)
+        }
+    }
     /// Registers a compilation-group level-`78 ... GLOBAL` constant visible to subsequent sibling units.
     ///
     /// # Arguments
@@ -203,7 +251,7 @@ impl SymbolTable {
                 endian: BinaryEndianness::Native,
                 trunc: TruncationPolicy::TruncateToPic,
             };
-            self.register_special_item_with_visibility(
+            let tally_res = self.register_special_item_with_visibility(
                 scope,
                 "TALLY",
                 tally_ty,
@@ -212,10 +260,10 @@ impl SymbolTable {
                 synth_span,
                 items,
                 interner,
-            )?;
+            );
+            tally_res?;
         }
         let int_regs = [
-            "SORT-RETURN",
             "NUMBER-OF-CALL-PARAMETERS",
             "LINAGE-COUNTER",
             "PAGE-COUNTER",
@@ -227,12 +275,13 @@ impl SymbolTable {
         }
         for reg in [
             "RETURN-CODE",
+            "SORT-RETURN",
             "XML-CODE",
             "XML-INFORMATION",
             "JSON-CODE",
             "JSON-STATUS",
         ] {
-            self.register_special_item(
+            let reg_res = self.register_special_item(
                 scope,
                 reg,
                 s9_9_pic.clone(),
@@ -240,7 +289,8 @@ impl SymbolTable {
                 synth_span,
                 items,
                 interner,
-            )?;
+            );
+            reg_res?;
         }
 
         self.register_crt_status_special_register(scope, synth_span, items, interner)?;
@@ -598,6 +648,57 @@ impl SymbolTable {
         }
     }
 
+    /// Evicts synthesized `01 DEBUG-ITEM` and its `02` subfields from `scope` when neither
+    /// `WITH DEBUGGING MODE` nor `USE FOR DEBUGGING` is active (`syn_misc/0094`).
+    ///
+    /// User-declared items with non-empty source spans are preserved.
+    ///
+    /// # Arguments
+    ///
+    /// * `scope` - Starting lexical scope.
+    /// * `items` - Solved [`HirDataItem`] arena used to distinguish zero-length synthetic spans.
+    /// * `interner` - Symbol interner.
+    pub fn evict_synthesized_debug_item_group(
+        &mut self,
+        scope: ScopeId,
+        items: &[HirDataItem],
+        interner: &SymbolInterner,
+    ) {
+        /// Canonical names of synthesized `DEBUG-ITEM` special registers.
+        const DEBUG_REGS: &[&str] = &[
+            "DEBUG-ITEM",
+            "DEBUG-LINE",
+            "DEBUG-NAME",
+            "DEBUG-SUB-1",
+            "DEBUG-SUB-2",
+            "DEBUG-SUB-3",
+            "DEBUG-CONTENTS",
+        ];
+        let mut syms_to_evict = Vec::new();
+        let mut cur_opt = Some(scope);
+        for _ in 0..=self.scopes.len() {
+            let Some(cur) = cur_opt else {
+                break;
+            };
+            if let Some(sc) = self.scope(cur) {
+                for &sym in sc.by_name.keys() {
+                    if let Ok(canon) = interner.resolve_canonical(sym)
+                        && DEBUG_REGS.contains(&canon)
+                        && !syms_to_evict.contains(&sym)
+                    {
+                        syms_to_evict.push(sym);
+                    }
+                }
+                cur_opt = sc.parent_scope;
+            } else {
+                break;
+            }
+        }
+        for sym in syms_to_evict {
+            self.evict_synthesized_register_chain(scope, sym, items);
+        }
+    }
+
     /// Registers a `SPECIAL-NAMES` device mnemonic along with its underlying system device symbol.
     ///
     /// # Arguments
@@ -730,12 +831,26 @@ impl SymbolTable {
             return resolved;
         }
         if resolved.is_none() {
-            let label = interner.resolve_original(base).unwrap_or("identifier");
-            sink.emit(Diagnostic::error(
-                DiagnosticCode::E0004UndefinedSymbol,
-                Some(span),
-                format!("`{label}` is not defined"),
-            ));
+            if interner.resolve_canonical(base).ok() == Some("__MISSING_IDENT") {
+                return None;
+            }
+            if self.should_report_undefined(scope, base, qualifiers.to_vec()) {
+                let label = interner.resolve_original(base).unwrap_or("identifier");
+                let msg = if qualifiers.is_empty()
+                    && interner
+                        .resolve_canonical(base)
+                        .is_ok_and(DialectConfig::is_reserved_in_any_dialect)
+                {
+                    format!("'{label}' is not defined, but is a reserved word in another dialect")
+                } else {
+                    format!("'{label}' is not defined")
+                };
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0004UndefinedSymbol,
+                    Some(span),
+                    msg,
+                ));
+            }
         }
         resolved
     }
@@ -770,12 +885,14 @@ impl SymbolTable {
         if matches.len() == 1 {
             matches.first().copied()
         } else if matches.is_empty() {
-            let label = interner.resolve_original(name).unwrap_or("procedure");
-            sink.emit(Diagnostic::error(
-                DiagnosticCode::E0004UndefinedSymbol,
-                Some(span),
-                format!("`{label}` is not a defined paragraph or section"),
-            ));
+            if self.should_report_undefined(scope, name, section_qual.into_iter().collect()) {
+                let label = interner.resolve_original(name).unwrap_or("procedure");
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0004UndefinedSymbol,
+                    Some(span),
+                    format!("`{label}` is not a defined paragraph or section"),
+                ));
+            }
             None
         } else {
             let label = interner.resolve_original(name).unwrap_or("procedure");
@@ -824,12 +941,14 @@ impl SymbolTable {
         let chosen = if let [only] = matches.as_slice() {
             Some(*only)
         } else if matches.is_empty() {
-            let label = interner.resolve_original(name).unwrap_or("procedure");
-            sink.emit(Diagnostic::error(
-                DiagnosticCode::E0004UndefinedSymbol,
-                Some(span),
-                format!("`{label}` is not a defined paragraph or section"),
-            ));
+            if self.should_report_undefined(scope, name, section_qual.into_iter().collect()) {
+                let label = interner.resolve_original(name).unwrap_or("procedure");
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0004UndefinedSymbol,
+                    Some(span),
+                    format!("`{label}` is not a defined paragraph or section"),
+                ));
+            }
             None
         } else if section_qual.is_none()
             && let Some(cur_sec) = current_section
@@ -880,14 +999,10 @@ fn emit_goto_section_diagnostics(
         .unwrap_or("procedure");
     let is_section_hdr =
         target.section.is_none() && sc.procedures.iter().any(|p| p.section == Some(target.name));
-    if is_section_hdr && current_section != Some(target.name) {
-        sink.emit(Diagnostic::warning(
-            DiagnosticCode::W0006GeneralWarning,
-            WarningGroup::Unreachable,
-            Some(span),
-            format!("GO TO SECTION '{label}'"),
-        ));
-    } else if let Some(tgt_sec) = target.section
+    if is_section_hdr {
+        return;
+    }
+    if let Some(tgt_sec) = target.section
         && current_section.is_some_and(|cur| cur != tgt_sec)
     {
         sink.emit(Diagnostic::warning(
@@ -947,13 +1062,17 @@ pub fn validate_program_id_identifier(raw_name: &str, span: SourceSpan, sink: &m
             Some(span),
             format!("invalid PROGRAM-ID '{raw_name}' - name duplicates a 'C' keyword"),
         ));
-    } else if raw_name.starts_with([' ', '-']) || raw_name.ends_with([' ', '-']) {
+    } else if raw_name.starts_with([' ', '-']) {
         sink.emit(Diagnostic::error(
             DiagnosticCode::E0007InvalidLayout,
             Some(span),
-            format!(
-                "invalid PROGRAM-ID '{raw_name}' - name cannot begin or end with space or hyphen"
-            ),
+            format!("invalid PROGRAM-ID '{raw_name}' - name cannot begin with space or hyphen"),
+        ));
+    } else if raw_name.ends_with([' ', '-']) {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0007InvalidLayout,
+            Some(span),
+            format!("invalid PROGRAM-ID '{raw_name}' - name cannot end with space or hyphen"),
         ));
     } else if raw_name.contains(['/', '\\']) {
         sink.emit(Diagnostic::error(
@@ -1024,6 +1143,260 @@ pub fn validate_compilation_group_definitions(
     }
 }
 
+/// Dialect policy controlling `PROGRAM-ID` collision checks across [`validate_program_group_definitions`].
+#[derive(Clone, Copy)]
+struct ProgramDefValidationPolicy {
+    /// Whether data-item vs `PROGRAM-ID` collisions should be diagnosed.
+    check_data_vs_prog: bool,
+}
+
+/// Validates compilation-group `PROGRAM-ID` identifiers, `COMMON` placement, and sibling/nested program redefinitions (`syn_definition/0002..0003, 0020..0021`).
+///
+/// # Arguments
+///
+/// * `group` - Parsed [`CompilationGroup`].
+/// * `dialect` - Active [`DialectConfig`].
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+pub fn validate_program_group_definitions(
+    group: &CompilationGroup,
+    dialect: &DialectConfig,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    let check_data_vs_prog = dialect.feature_rules.get("program-name-redefinition")
+        != Some(&coblang_diag::FeatureDisposition::Ignore);
+    let policy = ProgramDefValidationPolicy { check_data_vs_prog };
+    let mut seen_concrete_progs = BTreeSet::new();
+    let mut seen_proto_progs = BTreeSet::new();
+    for unit in &group.units {
+        if let CompilationUnit::Program(prog) = unit {
+            let empty_data = BTreeSet::new();
+            validate_program_unit_defs_with_policy(
+                prog,
+                0,
+                (&mut seen_concrete_progs, &mut seen_proto_progs, &empty_data),
+                policy,
+                interner,
+                sink,
+            );
+        }
+    }
+}
+
+/// Recursively validates `PROGRAM-ID` identifiers, `COMMON` placement, and program/label collisions under `policy`.
+///
+/// # Arguments
+///
+/// * `prog` - AST [`ProgramUnit`].
+/// * `depth` - Nesting depth (`0` for outermost program).
+/// * `seen_and_data` - Mutable `(seen_concrete_progs, seen_proto_progs, enclosing_data)` sets.
+/// * `policy` - Active [`ProgramDefValidationPolicy`].
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+fn validate_program_unit_defs_with_policy(
+    prog: &ProgramUnit,
+    depth: usize,
+    seen_and_data: (
+        &mut BTreeSet<String>,
+        &mut BTreeSet<String>,
+        &BTreeSet<SymbolId>,
+    ),
+    policy: ProgramDefValidationPolicy,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    let (seen_concrete_progs, seen_proto_progs, enclosing_data) = seen_and_data;
+    let pid = &prog.identification.program_id;
+    let raw = pid
+        .raw_name
+        .as_deref()
+        .or_else(|| interner.resolve_original(pid.name).ok())
+        .unwrap_or("");
+    let is_synthetic = raw.starts_with("__");
+    if !is_synthetic {
+        validate_program_id_identifier(raw, pid.span, sink);
+    }
+    if depth == 0 && pid.attributes.common == CommonVisibility::Common {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0007InvalidLayout,
+            Some(pid.span),
+            String::from("`COMMON` may only be used in a contained program"),
+        ));
+    }
+    if policy.check_data_vs_prog && depth > 0 && !is_synthetic && enclosing_data.contains(&pid.name)
+    {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0007InvalidLayout,
+            Some(pid.span),
+            format!("redefinition of '{raw}'"),
+        ));
+        if !seen_concrete_progs.contains(raw) {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(pid.span),
+                format!("redefinition of program name '{raw}'"),
+            ));
+        }
+    }
+    if !is_synthetic {
+        let dup_prog = match pid.attributes.prototype {
+            PrototypeKind::Concrete => !seen_concrete_progs.insert(String::from(raw)),
+            PrototypeKind::Prototype => !seen_proto_progs.insert(String::from(raw)),
+        };
+        if dup_prog {
+            let msg = if depth == 0 {
+                format!("redefinition of program ID '{raw}'")
+            } else {
+                format!("redefinition of program name '{raw}'")
+            };
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(pid.span),
+                msg,
+            ));
+        }
+    }
+    let own_data_names = collect_and_check_prog_name_collisions_policy(
+        prog,
+        pid.name,
+        policy.check_data_vs_prog && !is_synthetic,
+        interner,
+        sink,
+    );
+    let mut merged_data = enclosing_data.clone();
+    merged_data.extend(own_data_names);
+    let mut isolated_concrete;
+    let child_concrete: &mut BTreeSet<String> = if depth == 0 {
+        isolated_concrete = seen_concrete_progs.clone();
+        &mut isolated_concrete
+    } else {
+        seen_concrete_progs
+    };
+    for child in &prog.nested_programs {
+        validate_program_unit_defs_with_policy(
+            child,
+            depth + 1,
+            (child_concrete, seen_proto_progs, &merged_data),
+            policy,
+            interner,
+            sink,
+        );
+    }
+}
+
+/// Collects data-item symbols declared in `prog`, optionally warning on data-vs-program collisions and always rejecting procedure-label collisions.
+///
+/// # Arguments
+///
+/// * `prog` - AST [`ProgramUnit`].
+/// * `prog_sym` - Enclosing `PROGRAM-ID` symbol.
+/// * `warn_data_collision` - Whether to emit `W0003Redefinition` when a data item matches `prog_sym`.
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+fn collect_and_check_prog_name_collisions_policy(
+    prog: &ProgramUnit,
+    prog_sym: SymbolId,
+    warn_data_collision: bool,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) -> BTreeSet<SymbolId> {
+    let mut data_syms = BTreeSet::new();
+    let all_entries = prog
+        .data
+        .working_storage
+        .iter()
+        .chain(prog.data.local_storage.iter())
+        .chain(prog.data.linkage.iter())
+        .chain(prog.data.file_section.iter().flat_map(|fd| &fd.records));
+    for entry in all_entries {
+        if let coblang_syntax::ast::DataEntryName::Named(sym) = entry.name {
+            let _ = data_syms.insert(sym);
+            if warn_data_collision && sym == prog_sym {
+                let lbl = interner.resolve_original(sym).unwrap_or("program");
+                sink.emit(Diagnostic::warning(
+                    DiagnosticCode::W0003Redefinition,
+                    WarningGroup::Redefinition,
+                    Some(entry.span),
+                    format!("redefinition of '{lbl}'"),
+                ));
+            }
+        }
+    }
+    for para in &prog.procedure.paragraphs {
+        if para.name == prog_sym {
+            let lbl = interner.resolve_original(para.name).unwrap_or("program");
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(para.span),
+                format!("redefinition of '{lbl}'"),
+            ));
+        }
+    }
+    for sec in &prog.procedure.sections {
+        if sec.name == prog_sym {
+            let lbl = interner.resolve_original(sec.name).unwrap_or("program");
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(sec.span),
+                format!("redefinition of '{lbl}'"),
+            ));
+        }
+        for para in &sec.paragraphs {
+            if para.name == prog_sym {
+                let lbl = interner.resolve_original(para.name).unwrap_or("program");
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0007InvalidLayout,
+                    Some(para.span),
+                    format!("redefinition of '{lbl}'"),
+                ));
+            }
+        }
+    }
+    data_syms
+}
+
+/// Validates duplicate `SECTION` headers and `SECTION`-vs-`PARAGRAPH` label collisions (`syn_definition/0033..0034`).
+///
+/// # Arguments
+///
+/// * `proc_div` - AST [`ProcedureDivision`].
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+pub fn validate_procedure_section_redefinitions(
+    proc_div: &ProcedureDivision,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    let mut seen_sections = BTreeSet::new();
+    let mut seen_paras = BTreeSet::new();
+    for para in &proc_div.paragraphs {
+        let _ = seen_paras.insert(para.name);
+    }
+    for sec in &proc_div.sections {
+        let is_dup_sec = !seen_sections.insert(sec.name) || seen_paras.contains(&sec.name);
+        if is_dup_sec {
+            let lbl = interner.resolve_original(sec.name).unwrap_or("section");
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(sec.span),
+                format!("redefinition of '{lbl}'"),
+            ));
+        }
+        for para in &sec.paragraphs {
+            if seen_sections.contains(&para.name) {
+                let lbl = interner.resolve_original(para.name).unwrap_or("paragraph");
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0007InvalidLayout,
+                    Some(para.span),
+                    format!("redefinition of '{lbl}'"),
+                ));
+            }
+            let _ = seen_paras.insert(para.name);
+        }
+    }
+}
+
 /// Entry-point role of a compiled COBOL program unit (`-x` executable main vs callable module).
 #[derive(Clone, Copy)]
 pub enum ProgramEntryRole {
@@ -1067,6 +1440,133 @@ pub fn validate_main_program_returning_omitted(
     }
 }
 
+/// Returns the span of the first executable statement in `proc_div`, if present.
+///
+/// # Arguments
+///
+/// * `proc_div` - Parsed [`ProcedureDivision`].
+fn first_proc_division_stmt_span(proc_div: &ProcedureDivision) -> Option<SourceSpan> {
+    if let Some(st) = proc_div
+        .initial_sentences
+        .iter()
+        .find_map(|s| s.statements.first())
+    {
+        return Some(st.span());
+    }
+    for para in &proc_div.paragraphs {
+        if let Some(st) = para.sentences.iter().find_map(|s| s.statements.first()) {
+            return Some(st.span());
+        }
+    }
+    for sec in &proc_div.sections {
+        if let Some(st) = sec
+            .initial_sentences
+            .iter()
+            .find_map(|s| s.statements.first())
+        {
+            return Some(st.span());
+        }
+        for para in &sec.paragraphs {
+            if let Some(st) = para.sentences.iter().find_map(|s| s.statements.first()) {
+                return Some(st.span());
+            }
+        }
+    }
+    None
+}
+
+/// Validates `PROCEDURE DIVISION USING` parameter layout on an executable main program (`syn_misc/0129`).
+///
+/// # Arguments
+///
+/// * `entry_role` - Executable main vs callable subprogram compilation role.
+/// * `proc_div` - Parsed [`ProcedureDivision`].
+/// * `scope` - Unit lexical [`ScopeId`].
+/// * `symtab` - Populated [`SymbolTable`].
+/// * `items` - Solved [`HirDataItem`] arena.
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+pub fn validate_main_program_using_params(
+    entry_role: ProgramEntryRole,
+    proc_div: &ProcedureDivision,
+    scope: ScopeId,
+    symtab: &SymbolTable,
+    items: &[HirDataItem],
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    if !matches!(entry_role, ProgramEntryRole::ExecutableMain)
+        || !proc_div.header.chaining_params.is_empty()
+    {
+        return;
+    }
+    let Some(first_param) = proc_div.header.using_params.first() else {
+        return;
+    };
+    if let Some(ResolvedSymbol::DataItem(parm_id)) =
+        symtab.resolve_symbol_silent(scope, first_param.name, &[])
+        && let Some(parm_item) = items.get(parm_id.as_u32() as usize)
+    {
+        if let Some(&c0_id) = parm_item.children.first()
+            && let Some(c0) = items.get(c0_id.as_u32() as usize)
+        {
+            let is_s16_comp = matches!(
+                c0.ty,
+                HirType::BinaryInt {
+                    byte_width: 2,
+                    sign: Signedness::Signed,
+                    trunc: TruncationPolicy::TruncateToPic | TruncationPolicy::BinaryNoTrunc,
+                    ..
+                }
+            );
+            if !is_s16_comp {
+                let lbl = c0
+                    .name
+                    .and_then(|s| interner.resolve_original(s).ok())
+                    .unwrap_or("FILLER");
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0007InvalidLayout,
+                    Some(c0.span),
+                    format!("item '{lbl}' is not a signed 16-bit COMP integer"),
+                ));
+            }
+        }
+        if let Some(&c1_id) = parm_item.children.get(1)
+            && let Some(c1) = items.get(c1_id.as_u32() as usize)
+        {
+            let is_display = matches!(
+                c1.ty,
+                HirType::Group { .. }
+                    | HirType::Alphanumeric { .. }
+                    | HirType::Alphabetic { .. }
+                    | HirType::AlphanumericEdited { .. }
+                    | HirType::ZonedDecimal { .. }
+                    | HirType::NumericEdited { .. }
+            );
+            if !is_display {
+                let lbl = c1
+                    .name
+                    .and_then(|s| interner.resolve_original(s).ok())
+                    .unwrap_or("FILLER");
+                sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0007InvalidLayout,
+                    Some(c1.span),
+                    format!("item '{lbl}' must be USAGE DISPLAY"),
+                ));
+            }
+        }
+    }
+    let warn_sp = first_proc_division_stmt_span(proc_div)
+        .or(proc_div.span)
+        .unwrap_or(first_param.span);
+    sink.emit(Diagnostic::warning(
+        DiagnosticCode::W0006GeneralWarning,
+        WarningGroup::Unfinished,
+        Some(warn_sp),
+        String::from("parameter for main program is not implemented"),
+    ));
+}
+
 /// Recursively validates `prog` and its contained `nested_programs` (`syn_definition/0002..0003, 0020..0021, 0025`).
 ///
 /// # Arguments
@@ -1080,12 +1580,8 @@ pub fn validate_main_program_returning_omitted(
 fn validate_program_unit_definitions(
     prog: &ProgramUnit,
     depth: usize,
-    sibling_names: &mut BTreeSet<SymbolId>,
-    enclosing: (
-        &mut Vec<SymbolId>,
-        &mut BTreeSet<SymbolId>,
-        &BTreeSet<SymbolId>,
-    ),
+    sibling_names: &mut BTreeSet<String>,
+    enclosing: (&mut Vec<String>, &mut BTreeSet<String>, &BTreeSet<SymbolId>),
     interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
 ) {
@@ -1107,9 +1603,10 @@ fn validate_program_unit_definitions(
             format!("redefinition of '{raw}'"),
         ));
     }
-    let dup_prog = !sibling_names.insert(pid.name)
-        || ancestors.contains(&pid.name)
-        || visible_commons.contains(&pid.name);
+    let raw_key = String::from(raw);
+    let dup_prog = !sibling_names.insert(raw_key.clone())
+        || ancestors.contains(&raw_key)
+        || visible_commons.contains(&raw_key);
     if dup_prog {
         sink.emit(Diagnostic::error(
             DiagnosticCode::E0007InvalidLayout,
@@ -1118,7 +1615,7 @@ fn validate_program_unit_definitions(
         ));
     }
     if depth > 0 && pid.attributes.common == CommonVisibility::Common {
-        let _ = visible_commons.insert(pid.name);
+        let _ = visible_commons.insert(raw_key.clone());
     }
     let own_data_names = collect_and_check_prog_name_collisions(prog, pid.name, interner, sink);
     if let Some(ret_sym) = prog.procedure.header.returning {
@@ -1135,7 +1632,7 @@ fn validate_program_unit_definitions(
     }
     let mut merged_data = enclosing_data.clone();
     merged_data.extend(own_data_names);
-    ancestors.push(pid.name);
+    ancestors.push(raw_key);
     let mut child_names = BTreeSet::new();
     let mut child_commons = visible_commons.clone();
     for child in &prog.nested_programs {
@@ -2085,6 +2582,10 @@ END CLASS C-DUMMY.
         let mut sink = DiagnosticSink::new(pol, 200);
         validate_compilation_group_definitions(&grp, Some("short"), &interner, &mut sink);
         validate_compilation_group_definitions(&grp, Some("ok_stem"), &interner, &mut sink);
+        let iso2023 = DialectConfig::for_dialect(Dialect::Cobol2023);
+        let gnu_cfg = DialectConfig::for_dialect(Dialect::Gnu);
+        validate_program_group_definitions(&grp, &iso2023, &interner, &mut sink);
+        validate_program_group_definitions(&grp, &gnu_cfg, &interner, &mut sink);
         validate_main_program_returning_omitted(
             ProgramEntryRole::ExecutableMain,
             ReturningHeaderClause::Omitted,
@@ -2273,5 +2774,317 @@ END CLASS LBL-CLS.
         ));
         assert!(st.resolve_symbol_silent(sc, g_sym, &[q_sym]).is_none());
         assert!(st.resolve_symbol_silent(sc, missing_sym, &[]).is_none());
+    }
+
+    /// Exercises `in_ignored_branch`, `evict_synthesized_debug_item_group`, `__MISSING_IDENT`,
+    /// dialect-reserved undefined words, duplicate `resolve_procedure`, synthetic/prototype programs,
+    /// section redefinitions, and `validate_main_program_using_params`.
+    #[test]
+    fn ignored_branch_debug_evict_synth_prog_and_main_using() {
+        let mut interner = SymbolInterner::new();
+        let s_undef = sym(&mut interner, "UNDEF-IG");
+        let s_missing = sym(&mut interner, "__MISSING_IDENT");
+        let s_other_res = sym(&mut interner, "CONSOLE");
+        let s_proc_miss = sym(&mut interner, "NO-SUCH-PARA");
+
+        let mut symtab = SymbolTable::default();
+        let parent = symtab.create_scope(None);
+        let child = symtab.create_scope(Some(parent));
+        let mut items = Vec::new();
+        let _ = symtab.inject_special_registers(parent, &mut items, &mut interner);
+        let _ = symtab.inject_special_registers(child, &mut items, &mut interner);
+        symtab.insert_symbol(
+            child,
+            SymbolId::new(99_999),
+            SymbolCandidate {
+                target: ResolvedSymbol::Condition88(0),
+                qualifiers: Vec::new(),
+                visibility: GlobalVisibility::Local,
+            },
+        );
+        symtab.evict_synthesized_debug_item_group(ScopeId::new(999), &items, &interner);
+        symtab.evict_synthesized_debug_item_group(child, &items, &interner);
+
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 200);
+        assert!(
+            symtab
+                .resolve_symbol(parent, s_missing, &[], sp(), &interner, &mut sink)
+                .is_none()
+        );
+        let _ = symtab.resolve_symbol(parent, s_other_res, &[], sp(), &interner, &mut sink);
+        let prev = symtab.set_in_ignored_branch(true);
+        assert!(!prev);
+        let _ = symtab.resolve_symbol(parent, s_undef, &[], sp(), &interner, &mut sink);
+        let _ = symtab.resolve_symbol(parent, s_undef, &[], sp(), &interner, &mut sink);
+        let _ = symtab.set_in_ignored_branch(false);
+        let _ = symtab.resolve_procedure(parent, s_proc_miss, None, sp(), &interner, &mut sink);
+        let _ = symtab.resolve_procedure(parent, s_proc_miss, None, sp(), &interner, &mut sink);
+
+        let prog_src = r"
+IDENTIFICATION DIVISION.
+FUNCTION-ID. FN-DUM.
+END FUNCTION FN-DUM.
+IDENTIFICATION DIVISION.
+PROGRAM-ID. PROTO-DUP IS PROTOTYPE.
+END PROGRAM PROTO-DUP.
+IDENTIFICATION DIVISION.
+PROGRAM-ID. PROTO-DUP IS PROTOTYPE.
+END PROGRAM PROTO-DUP.
+IDENTIFICATION DIVISION.
+PROGRAM-ID. OUTER-P.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 OUTER-P PIC X.
+01 __SYNTH PIC X.
+PROCEDURE DIVISION.
+TOP-DUP.
+    CONTINUE.
+SEC-A SECTION.
+    CONTINUE.
+SEC-A SECTION.
+SEC-A.
+    CONTINUE.
+TOP-DUP SECTION.
+    STOP RUN.
+IDENTIFICATION DIVISION.
+PROGRAM-ID. __SYNTH.
+END PROGRAM __SYNTH.
+END PROGRAM OUTER-P.
+";
+        let (mut grp, p_int) = parse_group(prog_src);
+        let mut ignore_redef = DialectConfig::for_dialect(Dialect::Cobol2023);
+        let _ = ignore_redef.feature_rules.insert(
+            String::from("program-name-redefinition"),
+            coblang_diag::FeatureDisposition::Ignore,
+        );
+        for u in &mut grp.units {
+            if let CompilationUnit::Program(p) = u {
+                p.identification.program_id.raw_name = None;
+                validate_procedure_section_redefinitions(&p.procedure, &p_int, &mut sink);
+            }
+        }
+        validate_program_group_definitions(&grp, &ignore_redef, &p_int, &mut sink);
+        exercise_main_using_unit_helper();
+    }
+
+    /// Exercises `validate_main_program_using_params` and `first_proc_division_stmt_span` across all AST shapes.
+    fn exercise_main_using_unit_helper() {
+        let mut pol = WarningPolicy::new();
+        let _ = pol.apply_cli_flag("-Wall");
+        let mut sink = DiagnosticSink::new(pol, 200);
+        let snippets = [
+            "IDENTIFICATION DIVISION.\nFUNCTION-ID. F0.\nEND FUNCTION F0.\nIDENTIFICATION DIVISION.\nPROGRAM-ID. M0.\nPROCEDURE DIVISION USING P-G.\n    STOP RUN.\n",
+            "IDENTIFICATION DIVISION.\nPROGRAM-ID. M1.\nPROCEDURE DIVISION.\nP1.\n    CONTINUE.\n",
+            "IDENTIFICATION DIVISION.\nPROGRAM-ID. M2.\nPROCEDURE DIVISION.\nSEC1 SECTION.\n    CONTINUE.\n",
+            "IDENTIFICATION DIVISION.\nPROGRAM-ID. M3.\nPROCEDURE DIVISION.\nSEC1 SECTION.\nP1.\n    CONTINUE.\n",
+            "IDENTIFICATION DIVISION.\nPROGRAM-ID. M4.\nPROCEDURE DIVISION.\nP1.\nSEC1 SECTION.\nP2.\n",
+        ];
+        for (idx, snippet) in snippets.iter().enumerate() {
+            let (mut grp, mut int) = parse_group(snippet);
+            let p_sym = sym(&mut int, "P-G");
+            let c0_sym = sym(&mut int, "C-LEN");
+            let c1_sym = sym(&mut int, "C-TXT");
+            let mut st = SymbolTable::default();
+            let sc = st.create_scope(None);
+            for u in &mut grp.units {
+                if let CompilationUnit::Program(p) = u {
+                    if idx > 0 {
+                        p.procedure.span = None;
+                        p.procedure
+                            .header
+                            .using_params
+                            .push(coblang_syntax::ast::UsingParam {
+                                mode: coblang_syntax::ast::PassingMode::ByReference,
+                                optionality: coblang_syntax::ast::ParamOptionality::Required,
+                                name: p_sym,
+                                span: sp(),
+                            });
+                    }
+                    validate_main_program_using_params(
+                        ProgramEntryRole::ExecutableMain,
+                        &p.procedure,
+                        sc,
+                        &st,
+                        &[],
+                        &int,
+                        &mut sink,
+                    );
+                    if idx == 0 {
+                        validate_main_program_using_params(
+                            ProgramEntryRole::Subprogram,
+                            &p.procedure,
+                            sc,
+                            &st,
+                            &[],
+                            &int,
+                            &mut sink,
+                        );
+                        let mut ch_proc = p.procedure.clone();
+                        ch_proc.header.chaining_params.push(p_sym);
+                        validate_main_program_using_params(
+                            ProgramEntryRole::ExecutableMain,
+                            &ch_proc,
+                            sc,
+                            &st,
+                            &[],
+                            &int,
+                            &mut sink,
+                        );
+                        let mut no_u = p.procedure.clone();
+                        no_u.header.using_params.clear();
+                        validate_main_program_using_params(
+                            ProgramEntryRole::ExecutableMain,
+                            &no_u,
+                            sc,
+                            &st,
+                            &[],
+                            &int,
+                            &mut sink,
+                        );
+                        check_main_using_item_variants(
+                            &p.procedure,
+                            sc,
+                            &mut st,
+                            (p_sym, c0_sym, c1_sym),
+                            &int,
+                            &mut sink,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Exercises valid, invalid, named, `FILLER`, and out-of-bounds parameter item trees for `validate_main_program_using_params`.
+    ///
+    /// # Arguments
+    ///
+    /// * `proc_div` - Parsed [`ProcedureDivision`].
+    /// * `sc` - Scope ID.
+    /// * `st` - Mutable [`SymbolTable`].
+    /// * `syms` - `(p_sym, c0_sym, c1_sym)` parameter and child symbols.
+    /// * `int` - Symbol interner.
+    /// * `sink` - Diagnostic sink.
+    fn check_main_using_item_variants(
+        proc_div: &ProcedureDivision,
+        sc: ScopeId,
+        st: &mut SymbolTable,
+        syms: (SymbolId, SymbolId, SymbolId),
+        int: &SymbolInterner,
+        sink: &mut DiagnosticSink,
+    ) {
+        let (p_sym, c0_sym, c1_sym) = syms;
+        st.insert_symbol(
+            sc,
+            p_sym,
+            SymbolCandidate {
+                target: ResolvedSymbol::DataItem(DataItemId::new(0)),
+                qualifiers: Vec::new(),
+                visibility: GlobalVisibility::Local,
+            },
+        );
+        validate_main_program_using_params(
+            ProgramEntryRole::ExecutableMain,
+            proc_div,
+            sc,
+            st,
+            &[],
+            int,
+            sink,
+        );
+        let mk =
+            |id: u32, nm: Option<SymbolId>, ty: HirType, children: Vec<DataItemId>| HirDataItem {
+                id: DataItemId::new(id),
+                scope: sc,
+                name: nm,
+                level: LevelNumber::Hierarchy(1),
+                parent: None,
+                children,
+                section: HirStorageSection::Linkage,
+                ty,
+                byte_offset: ByteOffset::ZERO,
+                total_byte_size: 4,
+                dimensions: Vec::new(),
+                redefines: None,
+                initial_value: None,
+                span: sp(),
+            };
+        let gty = HirType::Group {
+            static_byte_len: 4,
+            odo_presence: DynamicOdoPresence::StaticSize,
+        };
+        validate_main_program_using_params(
+            ProgramEntryRole::ExecutableMain,
+            proc_div,
+            sc,
+            st,
+            &[mk(0, None, gty.clone(), Vec::new())],
+            int,
+            sink,
+        );
+        validate_main_program_using_params(
+            ProgramEntryRole::ExecutableMain,
+            proc_div,
+            sc,
+            st,
+            &[mk(
+                0,
+                None,
+                gty.clone(),
+                vec![DataItemId::new(9), DataItemId::new(10)],
+            )],
+            int,
+            sink,
+        );
+        let s16_ty = HirType::BinaryInt {
+            byte_width: 2,
+            digits: DigitCount::try_new(4).unwrap_or(DigitCount::ONE),
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Signed,
+            endian: BinaryEndianness::BigEndian,
+            trunc: TruncationPolicy::TruncateToPic,
+        };
+        let disp_ty = HirType::Alphanumeric {
+            byte_len: 4,
+            justified: JustifiedSpec::Left,
+        };
+        validate_main_program_using_params(
+            ProgramEntryRole::ExecutableMain,
+            proc_div,
+            sc,
+            st,
+            &[
+                mk(
+                    0,
+                    None,
+                    gty.clone(),
+                    vec![DataItemId::new(1), DataItemId::new(2)],
+                ),
+                mk(1, Some(c0_sym), s16_ty, Vec::new()),
+                mk(2, Some(c1_sym), disp_ty, Vec::new()),
+            ],
+            int,
+            sink,
+        );
+        for (n0, n1) in [(Some(c0_sym), Some(c1_sym)), (None, None)] {
+            validate_main_program_using_params(
+                ProgramEntryRole::ExecutableMain,
+                proc_div,
+                sc,
+                st,
+                &[
+                    mk(
+                        0,
+                        None,
+                        gty.clone(),
+                        vec![DataItemId::new(1), DataItemId::new(2)],
+                    ),
+                    mk(1, n0, HirType::Pointer, Vec::new()),
+                    mk(2, n1, HirType::Pointer, Vec::new()),
+                ],
+                int,
+                sink,
+            );
+        }
     }
 }

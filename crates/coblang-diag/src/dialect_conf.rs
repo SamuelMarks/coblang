@@ -95,6 +95,8 @@ pub enum BoundCheckToggle {
     Disabled,
     /// Bounds check enabled with `libcob`-compatible diagnostic abort (`exit 1`).
     EnabledFatal,
+    /// Bounds check enabled with non-fatal EC status recording (`FUNCTION EXCEPTION-STATUS`).
+    EnabledNonFatal,
 }
 
 /// Runtime `OCCURS DEPENDING ON` subscript upper-bound policy (`-fsubscript-check=full|max`).
@@ -923,12 +925,12 @@ impl DialectConfig {
                     self.source_format_override = Some(SourceFormat::Fixed);
                     self.format_variant = SourceFormatVariant::Fixed;
                     self.text_column = 72;
+                    self.area_check = AreaCheckMode::Disabled;
                 }
                 "cobol85" => {
                     self.source_format_override = Some(SourceFormat::Fixed);
                     self.format_variant = SourceFormatVariant::Cobol85;
                     self.text_column = 72;
-                    self.area_check = AreaCheckMode::Error;
                 }
                 "variable" => {
                     self.source_format_override = Some(SourceFormat::Fixed);
@@ -1150,7 +1152,7 @@ impl DialectConfig {
                         AreaCheckMode::Disabled => AreaCheckMode::Warn,
                         AreaCheckMode::Warn | AreaCheckMode::Error => AreaCheckMode::Error,
                     };
-                    if self.base_dialect == Dialect::Gnu {
+                    if matches!(self.base_dialect, Dialect::Gnu | Dialect::MicroFocus) {
                         self.feature_rules
                             .entry(String::from("control-division"))
                             .or_insert(FeatureDisposition::Ok);
@@ -1497,10 +1499,30 @@ impl DialectConfig {
     /// * `spec` - Raw single or comma-separated reserved word specification.
     pub fn apply_reserved_words_spec(&mut self, spec: &str) {
         for item in spec.split(',') {
+            if let Some((lhs_raw, rhs_raw)) = item.split_once('=').or_else(|| item.split_once(':'))
+            {
+                let lhs_up = lhs_raw
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches(SQ)
+                    .to_ascii_uppercase();
+                let rhs_up = rhs_raw
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches(SQ)
+                    .to_ascii_uppercase();
+                let clean = lhs_up.trim_end_matches('*');
+                if !clean.is_empty() && !rhs_up.is_empty() {
+                    let _ = self.explicit_not_reserved_words.remove(clean);
+                    if !lhs_up.ends_with('*') {
+                        self.reserved_words.insert(String::from(clean));
+                    }
+                    self.explicit_reserved_words
+                        .insert(format!("{lhs_up}={rhs_up}"));
+                }
+                continue;
+            }
             let word = item
-                .split('=')
-                .next()
-                .unwrap_or(item)
                 .trim()
                 .trim_matches('"')
                 .trim_matches(SQ)
@@ -1508,8 +1530,10 @@ impl DialectConfig {
             let clean = word.trim_end_matches('*');
             if !clean.is_empty() {
                 let _ = self.explicit_not_reserved_words.remove(clean);
-                self.reserved_words.insert(String::from(clean));
-                self.explicit_reserved_words.insert(String::from(clean));
+                if !word.ends_with('*') {
+                    self.reserved_words.insert(String::from(clean));
+                }
+                self.explicit_reserved_words.insert(word);
             }
         }
     }
@@ -1763,7 +1787,9 @@ const KNOWN_CONF_FEATURE_KEYS: &[&str] = &[
     "sequential-delimiters",
     "special-names-clause",
     "stop-error-statement",
+    "stop-identifier",
     "stop-identifier-statement",
+    "stop-literal",
     "stop-literal-statement",
     "symbolic-constant",
     "sync-left-right",
@@ -1829,28 +1855,24 @@ fn apply_dialect_overrides(cfg: &mut DialectConfig, dialect: Dialect) {
     apply_preprocessor_feature_defaults(cfg, dialect);
     match dialect {
         Dialect::Cobol85 => {
+            cfg.area_check = AreaCheckMode::Error;
             cfg.max_word_length = 30;
             cfg.max_literal_length = 160;
             cfg.max_pic_digits = 18;
             cfg.pretty_display = DisplayFormatMode::IsoStandard;
             cfg.larger_redefines = FeatureDisposition::Unconformable;
         }
-        Dialect::Cobol2002 | Dialect::Cobol2014 => {
+        Dialect::Cobol2002 | Dialect::Cobol2014 | Dialect::Cobol2023 => {
             cfg.max_word_length = 63;
             cfg.max_pic_digits = 38;
             cfg.pretty_display = DisplayFormatMode::IsoStandard;
             cfg.larger_redefines = FeatureDisposition::Error;
             cfg.screen_section_rules = ScreenSectionRules::Std;
             let _ = cfg.disabled_registers.insert(String::from("WHEN-COMPILED"));
-        }
-        Dialect::Cobol2023 => {
-            cfg.max_word_length = 63;
-            cfg.max_pic_digits = 38;
-            cfg.binary_byteorder = BinaryByteOrder::Native;
-            cfg.pretty_display = DisplayFormatMode::IsoStandard;
-            cfg.larger_redefines = FeatureDisposition::Error;
-            cfg.screen_section_rules = ScreenSectionRules::Std;
-            let _ = cfg.disabled_registers.insert(String::from("WHEN-COMPILED"));
+            if dialect == Dialect::Cobol2002 {
+                let _ = cfg.explicit_reserved_words.insert(String::from("TERMINAL"));
+                let _ = cfg.explicit_reserved_words.insert(String::from("SEND"));
+            }
         }
         Dialect::Gnu | Dialect::Default => {
             cfg.complex_odo = if dialect == Dialect::Gnu {
@@ -1877,6 +1899,7 @@ fn apply_dialect_overrides(cfg: &mut DialectConfig, dialect: Dialect) {
             cfg.sticky_linkage = StickyLinkageMode::Sticky;
             cfg.perform_style = PerformReturnStyle::OsVsContinuation;
             cfg.assign_clause = AssignClauseDefault::External;
+            cfg.pretty_display = DisplayFormatMode::GnuHardware;
         }
         Dialect::MicroFocus => {
             cfg.binary_size = BinarySizePolicy::OneToEight;
@@ -1888,6 +1911,10 @@ fn apply_dialect_overrides(cfg: &mut DialectConfig, dialect: Dialect) {
             cfg.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
             cfg.assign_clause = AssignClauseDefault::MicroFocus;
             cfg.screen_section_rules = ScreenSectionRules::Mf;
+            let _ = cfg.feature_rules.insert(
+                String::from("move-noninteger-to-alphanumeric"),
+                FeatureDisposition::Warning,
+            );
         }
         Dialect::Bs2000 => {
             cfg.complex_odo = OdoComplexity::ComplexAllowed;
@@ -1901,6 +1928,7 @@ fn apply_dialect_overrides(cfg: &mut DialectConfig, dialect: Dialect) {
             cfg.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
             cfg.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
             cfg.screen_section_rules = ScreenSectionRules::Acu;
+            cfg.default_byte = Some(b' ');
         }
         Dialect::XOpen => {
             cfg.complex_odo = OdoComplexity::ComplexAllowed;
@@ -2112,6 +2140,53 @@ fn default_core_reserved_words() -> BTreeSet<String> {
         .copied()
         .map(String::from)
         .collect()
+}
+
+impl DialectConfig {
+    /// Returns `true` when `word_upper` (already uppercase) is a standard or vendor reserved word in at least one dialect.
+    ///
+    /// # Arguments
+    ///
+    /// * `word_upper` - Canonical uppercase identifier token.
+    #[must_use]
+    pub fn is_reserved_in_any_dialect(word_upper: &str) -> bool {
+        CORE_RESERVED_WORDS.contains(&word_upper)
+            || matches!(
+                word_upper,
+                "ALLOCATE"
+                    | "BASED"
+                    | "CD"
+                    | "COMMUNICATION"
+                    | "CONVERSION"
+                    | "CYCLE"
+                    | "DESTROY"
+                    | "DISABLE"
+                    | "ENABLE"
+                    | "ENTRY"
+                    | "EXAMINE"
+                    | "EXHIBIT"
+                    | "FREE"
+                    | "GOBACK"
+                    | "HANDLE"
+                    | "INQUIRE"
+                    | "MODIFY"
+                    | "PARAGRAPH"
+                    | "PURGE"
+                    | "READY"
+                    | "RECEIVE"
+                    | "REFERENCES"
+                    | "REPORT"
+                    | "REPORTS"
+                    | "RESET"
+                    | "RETURNING"
+                    | "SCREEN"
+                    | "SEND"
+                    | "THREAD"
+                    | "TRACE"
+                    | "TRANSFORM"
+                    | "TYPEDEF"
+            )
+    }
 }
 
 /// Case-folding policy for dynamic `CALL` symbol lookup in runtime `.cfg` files (`COB_LOAD_CASE`).
@@ -2611,7 +2686,11 @@ mod tests {
         );
         assert_eq!(via_builtin.base_dialect, Dialect::Default);
         assert_eq!(via_builtin.profile_name, "O#wn");
+    }
 
+    /// Exercises `SourceFormatVariant` key parsing across `MicroFocus` and standard profiles.
+    #[test]
+    fn dialect_conf_source_format_variants() {
         let mut mf_cfg = DialectConfig::for_dialect(Dialect::MicroFocus);
         assert!(
             mf_cfg
@@ -2620,6 +2699,7 @@ mod tests {
         );
         assert_eq!(mf_cfg.format_variant, SourceFormatVariant::XOpen);
 
+        let mut via_builtin = DialectConfig::for_dialect(Dialect::Default);
         for (fmt, expected_var) in [
             ("fixed", SourceFormatVariant::Fixed),
             ("cobol85", SourceFormatVariant::Cobol85),

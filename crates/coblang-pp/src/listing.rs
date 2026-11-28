@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
 use coblang_common::FileId;
-use coblang_diag::{Diagnostic, DiagnosticCode, DiagnosticSink, WarningGroup};
+use coblang_diag::{Diagnostic, DiagnosticCode, DiagnosticSink, SourceMap, WarningGroup};
 
 use crate::format::{LineIndicator, ListingControl, MarginZone, NormalizedLine};
 use crate::pseudo_text::{PpToken, PpTokenKind, SpacingHint};
@@ -286,35 +286,82 @@ pub fn render_compiler_listing(
     sink: &DiagnosticSink,
     opts: ListingOptions,
 ) -> String {
+    render_compiler_listing_with_sources(source_path, lines, expanded_tokens, None, 8, sink, opts)
+}
+
+/// Renders a formatted `-t` / `-T` compiler listing using raw copybook source lines from `source_map` when available.
+///
+/// # Arguments
+///
+/// * `source_path` - Source file path displayed in page headers.
+/// * `lines` - Normalized lines of the root source file.
+/// * `expanded_tokens` - Expanded tokens (used for `COPY` ordering and `-Xref` symbol tables).
+/// * `source_map` - Optional [`SourceMap`] providing raw copybook text for `000001C` rows.
+/// * `tab_width` - Tab stop width used when expanding raw copybook lines (`8` by default).
+/// * `sink` - Collected diagnostics.
+/// * `opts` - [`ListingOptions`] controlling width, pagination, header, symbols, and messages.
+#[must_use]
+pub fn render_compiler_listing_with_sources(
+    source_path: &str,
+    lines: &[NormalizedLine],
+    expanded_tokens: &[PpToken],
+    source_map: Option<&SourceMap>,
+    tab_width: u8,
+    sink: &DiagnosticSink,
+    opts: ListingOptions,
+) -> String {
     let (initial_subtitle, first_idx) = consume_leading_title(lines);
     let mut pager = ListingPager::new(source_path, opts, initial_subtitle);
     let root_file_id = lines.first().map(|l| l.span.file_id);
     let mut copy_blocks = extract_copy_expansion_blocks(root_file_id, expanded_tokens);
+    let mut copy_fids = extract_copy_expansion_file_ids(root_file_id, expanded_tokens);
 
     if lines.is_empty() && opts.header == HeaderVisibility::ShowHeader {
         pager.emit_page_header(PageRulerMode::IncludeRuler);
+    } else if !lines.is_empty()
+        && opts.header == HeaderVisibility::HideHeader
+        && opts.messages == MessageVisibility::HideMessages
+    {
+        pager.out.push(LF);
     }
 
-    for line in lines.get(first_idx..).unwrap_or(&[]) {
+    let visible_slice = lines.get(first_idx..).unwrap_or(&[]);
+    let mut line_no_subtract: u32 = 0;
+
+    for (rel_idx, line) in visible_slice.iter().enumerate() {
         if apply_listing_control(line.listing_control.as_ref(), &mut pager) {
             continue;
         }
         if !pager.source_visible {
             if line_starts_copy(&line.code) {
                 let _ = copy_blocks.pop_front();
+                let _ = copy_fids.pop_front();
             }
             continue;
         }
-        let row = format_normalized_source_row(line, pager.max_code_cols);
+        let disp_ln = line.line_no.saturating_sub(line_no_subtract).max(1);
+        let row = format_normalized_source_row_with_ln(line, disp_ln, pager.max_code_cols);
         pager.push_source_row(&row);
-        if line_starts_copy(&line.code)
-            && let Some(expanded_lines) = copy_blocks.pop_front()
-        {
-            for (cpy_idx, cpy_code) in expanded_lines.iter().enumerate() {
-                let cpy_ln = u32::try_from(cpy_idx + 1).unwrap_or(u32::MAX);
-                let trunc: String = cpy_code.chars().take(pager.max_code_cols).collect();
-                pager.push_source_row(&format!("{cpy_ln:06}C        {trunc}"));
+        if line_starts_copy(&line.code) {
+            let extra_copy_lines = count_multiline_copy_extra_lines(visible_slice, rel_idx);
+            let used_raw = if let Some(sm) = source_map
+                && let Some(cfid) = copy_fids.pop_front()
+                && let Ok(sf) = sm.get_file(cfid)
+            {
+                let _ = copy_blocks.pop_front();
+                emit_raw_copybook_rows(sf.content(), tab_width, &mut pager);
+                true
+            } else {
+                false
+            };
+            if !used_raw && let Some(expanded_lines) = copy_blocks.pop_front() {
+                for (cpy_idx, cpy_code) in expanded_lines.iter().enumerate() {
+                    let cpy_ln = u32::try_from(cpy_idx + 1).unwrap_or(u32::MAX);
+                    let trunc: String = cpy_code.chars().take(pager.max_code_cols).collect();
+                    pager.push_source_row(&format!("{cpy_ln:06}C        {trunc}"));
+                }
             }
+            line_no_subtract = line_no_subtract.saturating_add(extra_copy_lines);
         }
     }
 
@@ -335,6 +382,12 @@ pub fn render_compiler_listing(
             sink.warning_count(),
             sink.error_count()
         );
+    } else if !lines.is_empty()
+        && opts.header == HeaderVisibility::HideHeader
+        && opts.symbols == ListingSymbols::OmitSymbols
+    {
+        pager.out.push(LF);
+        pager.out.push(LF);
     }
     pager.out
 }
@@ -399,14 +452,19 @@ fn apply_listing_control(ctrl: Option<&ListingControl>, pager: &mut ListingPager
     }
 }
 
-/// Formats one [`NormalizedLine`] into `000001  000100  <code>` listing columns.
+/// Formats one [`NormalizedLine`] into `000001  000100 <code>` listing columns using `disp_line_no`.
 ///
 /// # Arguments
 ///
 /// * `line` - Source [`NormalizedLine`].
+/// * `disp_line_no` - Displayed 1-based line number.
 /// * `max_code_cols` - Maximum visible code columns (`65` or `105`).
 #[must_use]
-fn format_normalized_source_row(line: &NormalizedLine, max_code_cols: usize) -> String {
+fn format_normalized_source_row_with_ln(
+    line: &NormalizedLine,
+    disp_line_no: u32,
+    max_code_cols: usize,
+) -> String {
     let ind_char = match line.indicator {
         LineIndicator::NormalSpace => ' ',
         LineIndicator::CommentAsterisk | LineIndicator::FloatingComment => '*',
@@ -418,10 +476,122 @@ fn format_normalized_source_row(line: &NormalizedLine, max_code_cols: usize) -> 
     let seq_col: String = line.sequence.chars().take(6).collect();
     let truncated: String = line.code.chars().take(max_code_cols).collect();
     if truncated.is_empty() && ind_char == ' ' && seq_col.trim().is_empty() {
-        format!("{:06}", line.line_no)
+        format!("{disp_line_no:06}")
     } else {
-        format!("{:06}  {seq_col:<6} {ind_char}{truncated}", line.line_no)
+        format!("{disp_line_no:06}  {seq_col:<6}{ind_char}{truncated}")
     }
+}
+
+/// Emits raw copybook source lines (`000001C ...`) with tab expansion onto `pager`.
+///
+/// # Arguments
+///
+/// * `content` - Full copybook source text.
+/// * `tab_width` - Tab stop width (`8` by default).
+/// * `pager` - Destination [`ListingPager`].
+fn emit_raw_copybook_rows(content: &str, tab_width: u8, pager: &mut ListingPager<'_>) {
+    let tw = usize::from(tab_width.max(1));
+    let max_total = pager.max_code_cols.saturating_add(7);
+    for (idx, seg) in content.split_terminator(LF).enumerate() {
+        let clean = seg.strip_suffix('\u{000d}').unwrap_or(seg);
+        let mut expanded = String::with_capacity(clean.len());
+        let mut col = 0_usize;
+        for ch in clean.chars() {
+            if ch == '\u{0009}' {
+                let spaces = tw - (col % tw);
+                for _ in 0..spaces {
+                    expanded.push(' ');
+                }
+                col += spaces;
+            } else {
+                expanded.push(ch);
+                col += 1;
+            }
+        }
+        let cpy_ln = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        if expanded.trim().is_empty() {
+            pager.push_source_row(&format!("{cpy_ln:06}C"));
+        } else {
+            let trunc: String = expanded.chars().take(max_total).collect();
+            pager.push_source_row(&format!("{cpy_ln:06}C {trunc}"));
+        }
+    }
+}
+
+/// Counts continuation source lines belonging to a multiline `COPY` statement starting at `start_idx`.
+///
+/// # Arguments
+///
+/// * `lines` - Visible root [`NormalizedLine`] slice.
+/// * `start_idx` - Index of the line where `COPY` begins.
+#[must_use]
+fn count_multiline_copy_extra_lines(lines: &[NormalizedLine], start_idx: usize) -> u32 {
+    let mut in_pseudo = false;
+    let mut in_quote: Option<u8> = None;
+    let mut idx = start_idx;
+    while let Some(line) = lines.get(idx) {
+        if !matches!(
+            line.indicator,
+            LineIndicator::CommentAsterisk
+                | LineIndicator::CommentSlashPageEject
+                | LineIndicator::FloatingComment
+        ) {
+            let bytes = line.code.as_bytes();
+            let mut b_idx = 0_usize;
+            while let Some(&b) = bytes.get(b_idx) {
+                if let Some(q) = in_quote {
+                    if b == q {
+                        in_quote = None;
+                    }
+                    b_idx += 1;
+                    continue;
+                }
+                if !in_pseudo && (b == b'"' || b == b'\'') {
+                    in_quote = Some(b);
+                    b_idx += 1;
+                    continue;
+                }
+                if b == b'=' && bytes.get(b_idx + 1) == Some(&b'=') {
+                    in_pseudo = !in_pseudo;
+                    b_idx += 2;
+                    continue;
+                }
+                if !in_pseudo && b == b'.' {
+                    return u32::try_from(idx.saturating_sub(start_idx)).unwrap_or(0);
+                }
+                b_idx += 1;
+            }
+        }
+        idx += 1;
+    }
+    0
+}
+
+/// Extracts the ordered copybook [`FileId`]s corresponding to contiguous non-root [`PpToken`] runs.
+///
+/// # Arguments
+///
+/// * `root_file_id` - Primary [`FileId`], if known.
+/// * `tokens` - Post-`COPY`/`REPLACE` [`PpToken`] slice.
+#[must_use]
+fn extract_copy_expansion_file_ids(
+    root_file_id: Option<FileId>,
+    tokens: &[PpToken],
+) -> VecDeque<FileId> {
+    let Some(root_id) = root_file_id else {
+        return VecDeque::new();
+    };
+    let mut fids = VecDeque::new();
+    let mut cur: Option<FileId> = None;
+    for tok in tokens {
+        if tok.span.file_id == root_id {
+            cur = None;
+        } else if cur != Some(tok.span.file_id) {
+            fids.push_back(tok.span.file_id);
+            cur = Some(tok.span.file_id);
+        }
+    }
+    fids
 }
 
 /// Returns `true` if `code` contains a `COPY` statement header.

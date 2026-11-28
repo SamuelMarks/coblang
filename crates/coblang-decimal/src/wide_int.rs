@@ -314,6 +314,9 @@ impl Uint256 {
         if self < divisor {
             return Ok((Self::ZERO, self));
         }
+        if let (Some(n128), Some(d128)) = (self.to_u128(), divisor.to_u128()) {
+            return Ok((Self::from_u128(n128 / d128), Self::from_u128(n128 % d128)));
+        }
 
         let top_bit = self.highest_bit_index();
         let mut quot = Self::ZERO;
@@ -392,6 +395,8 @@ impl Uint256 {
         }
         let mut sig_len = 0_usize;
         let mut acc = Self::ZERO;
+        let mut chunk = 0_u64;
+        let mut chunk_pow10 = 1_u64;
         for &byte in digits {
             if !byte.is_ascii_digit() {
                 return Err(CoblangError::DecimalDomain {
@@ -400,7 +405,7 @@ impl Uint256 {
                 });
             }
             let d = u64::from(byte - b'0');
-            if !acc.is_zero() || d != 0 {
+            if sig_len > 0 || d != 0 {
                 sig_len += 1;
                 if sig_len > usize::from(Self::MAX_DECIMAL_DIGITS) {
                     return Err(CoblangError::DecimalDomain {
@@ -411,11 +416,30 @@ impl Uint256 {
                         ),
                     });
                 }
+                chunk = chunk * 10 + d;
+                if chunk_pow10 == 1_000_000_000_000_000_000 {
+                    acc = if acc.is_zero() {
+                        Self::from_u64(chunk)
+                    } else {
+                        acc.checked_mul_u64(Self::POW10_U64_CHUNK)
+                            .and_then(|v| v.checked_add(Self::from_u64(chunk)))
+                            .unwrap_or(Self::MAX)
+                    };
+                    chunk = 0;
+                    chunk_pow10 = 1;
+                } else {
+                    chunk_pow10 *= 10;
+                }
             }
-            acc = acc
-                .checked_mul_u64(10)
-                .and_then(|v| v.checked_add(Self::from_u64(d)))
-                .unwrap_or(Self::MAX);
+        }
+        if chunk_pow10 > 1 {
+            acc = if acc.is_zero() {
+                Self::from_u64(chunk)
+            } else {
+                acc.checked_mul_u64(chunk_pow10)
+                    .and_then(|v| v.checked_add(Self::from_u64(chunk)))
+                    .unwrap_or(Self::MAX)
+            };
         }
         Ok(acc)
     }
@@ -423,8 +447,9 @@ impl Uint256 {
     /// Formats `self` into canonical base-10 ASCII digit bytes (`"0"` for zero, no leading zeros otherwise).
     #[must_use]
     pub fn to_decimal_digits(self) -> Vec<u8> {
-        if self.is_zero() {
-            return vec![b'0'];
+        let [l0, l1, l2, l3] = self.0;
+        if (l1 | l2 | l3) == 0 {
+            return l0.to_string().into_bytes();
         }
         let mut rev_chunks: Vec<u64> = Vec::with_capacity(5);
         let mut cur = self;
@@ -449,19 +474,15 @@ impl Uint256 {
     /// Returns the zero-based index (`0..=255`) of the highest set bit of a non-zero `Uint256`.
     #[must_use]
     const fn highest_bit_index(self) -> u8 {
-        let [l0, l1, l2, l3] = self.0;
+        let [_, _, l2, l3] = self.0;
         #[expect(
             clippy::cast_possible_truncation,
             reason = "ilog2() on non-zero u64 is in 0..=63, so + 192 <= 255 fits in u8."
         )]
         if l3 != 0 {
             192 + l3.ilog2() as u8
-        } else if l2 != 0 {
-            128 + l2.ilog2() as u8
-        } else if l1 != 0 {
-            64 + l1.ilog2() as u8
         } else {
-            l0.ilog2() as u8
+            128 + (l2 | 1).ilog2() as u8
         }
     }
 
@@ -784,11 +805,17 @@ impl SignedInt256 {
             match self.magnitude.cmp(&rhs.magnitude) {
                 Ordering::Equal => Some(Self::ZERO),
                 Ordering::Greater => {
-                    let diff = self.magnitude.checked_sub(rhs.magnitude)?;
+                    let diff = self
+                        .magnitude
+                        .checked_sub(rhs.magnitude)
+                        .unwrap_or(Uint256::ZERO);
                     Some(Self::from_parts(diff, self.sign))
                 }
                 Ordering::Less => {
-                    let diff = rhs.magnitude.checked_sub(self.magnitude)?;
+                    let diff = rhs
+                        .magnitude
+                        .checked_sub(self.magnitude)
+                        .unwrap_or(Uint256::ZERO);
                     Some(Self::from_parts(diff, rhs.sign))
                 }
             }

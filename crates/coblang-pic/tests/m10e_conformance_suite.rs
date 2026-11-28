@@ -1274,3 +1274,166 @@ fn m10e_comp3_zero_and_comp6_numeric_class() -> Result<()> {
     ));
     Ok(())
 }
+
+/// Closes remaining line and branch gaps in `edit_numeric` and `initialize`.
+///
+/// # Errors
+///
+/// Returns an error if `DigitCount` construction, `format_numeric_edited`, or `execute_initialize` fails.
+#[test]
+fn pic_remaining_edit_numeric_and_initialize_closure() -> Result<()> {
+    use coblang_hir::DataCategory;
+
+    let cfg1 = NumericEditConfig::standard(
+        DigitCount::try_new(1)?,
+        ScaleFactor::ZERO,
+        Signedness::Signed,
+        BlankZeroSpec::RetainZero,
+    );
+    // 1. `edit_numeric`: `out` empty when `flush_float_on_start` runs (`out.get_mut(start..=end)` is `None`).
+    let (ed_empty_out, _) = format_numeric_edited(
+        &FixedDecimal::from_i64(5),
+        &[PicEditOp::DigitSlot, PicEditOp::FloatingSignPlus],
+        cfg1,
+        RoundingMode::Truncation,
+        HighOrderPolicy::ModuloTruncate,
+    )?;
+    assert_eq!(ed_empty_out, b"5 ");
+
+    // 2. `edit_numeric`: `FloatingCurrencyPrefixByte` with short prefix before `DigitSlot` (`dst.len() != fl.len()`).
+    let (ed_short_fl, _) = format_numeric_edited(
+        &FixedDecimal::from_i64(5),
+        &[
+            PicEditOp::FloatingCurrencyPrefixByte(b'U'),
+            PicEditOp::DigitSlot,
+            PicEditOp::FloatingCurrency('S'),
+        ],
+        cfg1,
+        RoundingMode::Truncation,
+        HighOrderPolicy::ModuloTruncate,
+    )?;
+    assert_eq!(ed_short_fl.len(), 3);
+
+    // 3. `edit_numeric`: normal multi-byte floating currency (`$US5`).
+    let (ed_us, _) = format_numeric_edited(
+        &FixedDecimal::from_i64(5),
+        &[
+            PicEditOp::FloatingCurrencyPrefixByte(b'$'),
+            PicEditOp::FloatingCurrencyPrefixByte(b'U'),
+            PicEditOp::FloatingCurrency('S'),
+            PicEditOp::FloatingCurrency('S'),
+            PicEditOp::DigitSlot,
+        ],
+        NumericEditConfig::standard(
+            DigitCount::try_new(2)?,
+            ScaleFactor::ZERO,
+            Signedness::Unsigned,
+            BlankZeroSpec::RetainZero,
+        ),
+        RoundingMode::Truncation,
+        HighOrderPolicy::ModuloTruncate,
+    )?;
+    assert_eq!(ed_us, b" $US5");
+
+    // 4. `initialize`: `DefaultInitMode::ValueOnlySkipUnvalued` with empty `replacements` and `value_bytes: None`.
+    let alpha2 = MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+        byte_len: 2,
+        justified: JustifiedSpec::Left,
+    });
+    let mut init_buf = *b"XY";
+    execute_initialize(
+        &mut init_buf,
+        &[InitTargetField {
+            offset: 0,
+            byte_len: 2,
+            desc: alpha2,
+            is_filler: false,
+            is_redefined: false,
+            value_bytes: None,
+        }],
+        &InitializeSpec {
+            filler_policy: FillerPolicy::SkipFiller,
+            to_value_mask: InitCategoryMask::from_category(DataCategory::Alphanumeric),
+            replacements: &[],
+            default_mode: DefaultInitMode::ValueOnlySkipUnvalued,
+        },
+    )?;
+    assert_eq!(&init_buf, b"XY");
+    Ok(())
+}
+
+/// Closes remaining line and branch gaps in `move_engine` (`extract_currency_bytes_from_ops`,
+/// `FloatBinary128` NaN, `IsoPicWidth` `Index`, and 16-byte scaled `BinaryInt` display).
+///
+/// # Errors
+///
+/// Returns an error if field decoding or display formatting fails unexpectedly.
+#[test]
+fn pic_remaining_move_engine_closure() -> Result<()> {
+    // 1. `move_engine`: `extract_currency_bytes_from_ops` non-ASCII `FixedCurrency` and ASCII/non-ASCII `FloatingCurrency`.
+    for (ops, sample) in [
+        (
+            vec![PicEditOp::FixedCurrency('\u{20AC}'), PicEditOp::DigitSlot],
+            "\u{20AC}5".as_bytes(),
+        ),
+        (
+            vec![
+                PicEditOp::FloatingCurrencyPrefixByte(b'U'),
+                PicEditOp::FloatingCurrency('S'),
+                PicEditOp::DigitSlot,
+            ],
+            b"US5".as_slice(),
+        ),
+        (
+            vec![
+                PicEditOp::FloatingCurrency('\u{20AC}'),
+                PicEditOp::DigitSlot,
+            ],
+            "\u{20AC}5".as_bytes(),
+        ),
+    ] {
+        let ne_desc = MoveFieldDesc::standard_gnu(HirType::NumericEdited {
+            byte_len: 4,
+            digits: DigitCount::ONE,
+            scale: ScaleFactor::ZERO,
+            sign_capability: Signedness::Unsigned,
+            edit_ops: ops,
+            blank_zero: BlankZeroSpec::RetainZero,
+        });
+        assert_eq!(
+            decode_numeric_field(sample, &ne_desc)?,
+            FixedDecimal::from_i64(5)
+        );
+    }
+
+    // 2. `move_engine`: `FloatBinary128` NaN decode error (`L668`).
+    let f128_desc = MoveFieldDesc::standard_gnu(HirType::FloatBinary {
+        width: FloatBinaryWidth::Bits128,
+    });
+    assert!(decode_numeric_field(&[0xFF_u8; 16], &f128_desc).is_err());
+
+    // 3. `move_engine`: `format_field_for_display` on `IsoPicWidth` `Index` (`8` bytes and `4` bytes).
+    let mut idx_iso = MoveFieldDesc::standard_gnu(HirType::Index);
+    idx_iso.display_style = HirDisplayStyle::IsoPicWidth;
+    assert_eq!(
+        format_field_for_display(&42_u64.to_ne_bytes(), &idx_iso)?,
+        b"42"
+    );
+    assert_eq!(
+        format_field_for_display(&42_u32.to_ne_bytes(), &idx_iso)?,
+        b"42"
+    );
+
+    // 4. `move_engine`: `format_binary_int_for_display` with `byte_width = 16` and `scale != 0` (`L1120 F` and `hw_display_digits` `L1328`).
+    let bin16_scaled = MoveFieldDesc::standard_gnu(HirType::BinaryInt {
+        byte_width: 16,
+        digits: DigitCount::try_new(10)?,
+        scale: ScaleFactor::try_new(2)?,
+        sign: Signedness::Signed,
+        endian: BinaryEndianness::Native,
+        trunc: TruncationPolicy::FullBinaryRange,
+    });
+    let disp16 = format_field_for_display(&1234_i128.to_ne_bytes(), &bin16_scaled)?;
+    assert_ne!(disp16, [] as [u8; 0]);
+    Ok(())
+}

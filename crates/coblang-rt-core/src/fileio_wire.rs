@@ -687,6 +687,198 @@ pub fn decode_file_connector_spec_with_ext(
     ))
 }
 
+/// Optional wire trailer magic for per-key `COLLATING SEQUENCE OF <key>` overrides.
+const FILE_WIRE_KEY_COL_MAGIC: &[u8; 4] = b"KCOL";
+
+/// Per-key `COLLATING SEQUENCE OF <key>` override serialized after [`FileConnectorWireExt`].
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Inline Copy 256-byte ordinal table avoids heap allocation per ISAM key descriptor."
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WireKeyCollationOverride {
+    /// Inherit the connector's file-level collating sequence.
+    #[default]
+    InheritFile,
+    /// Explicit `ASCII` / `NATIVE` identity byte order (`0..=255`).
+    NativeAscii,
+    /// Explicit 256-byte ordinal rank table (`EBCDIC` or `SPECIAL-NAMES. ALPHABET`).
+    CustomRanks([u8; 256]),
+    /// Elementary unsigned little-endian binary integer key.
+    BinaryUnsignedLe,
+    /// Elementary signed little-endian binary integer key.
+    BinarySignedLe,
+    /// Elementary signed big-endian binary integer key.
+    BinarySignedBe,
+}
+
+/// Appends one [`WireKeyCollationOverride`] to `out`.
+///
+/// # Arguments
+///
+/// * `out` - Destination byte buffer.
+/// * `ovr` - Key collation override to encode.
+fn push_key_col_override(out: &mut Vec<u8>, ovr: &WireKeyCollationOverride) {
+    match ovr {
+        WireKeyCollationOverride::InheritFile => out.push(0),
+        WireKeyCollationOverride::NativeAscii => out.push(1),
+        WireKeyCollationOverride::CustomRanks(ranks) => {
+            out.push(2);
+            out.extend_from_slice(ranks);
+        }
+        WireKeyCollationOverride::BinaryUnsignedLe => out.push(3),
+        WireKeyCollationOverride::BinarySignedLe => out.push(4),
+        WireKeyCollationOverride::BinarySignedBe => out.push(5),
+    }
+}
+
+/// Reads one [`WireKeyCollationOverride`] from `cur`.
+///
+/// # Arguments
+///
+/// * `cur` - Active wire cursor.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidDomainValue`] if the override tag or payload is truncated/invalid.
+fn decode_key_col_override(cur: &mut WireCursor<'_>) -> Result<WireKeyCollationOverride> {
+    match cur.u8()? {
+        0 => Ok(WireKeyCollationOverride::InheritFile),
+        1 => Ok(WireKeyCollationOverride::NativeAscii),
+        2 => {
+            let slice = cur
+                .bytes
+                .get(cur.pos..cur.pos + 256)
+                .ok_or_else(|| wire_err("truncated key collating ranks"))?;
+            cur.pos += 256;
+            let mut ranks = [0_u8; 256];
+            ranks.copy_from_slice(slice);
+            Ok(WireKeyCollationOverride::CustomRanks(ranks))
+        }
+        3 => Ok(WireKeyCollationOverride::BinaryUnsignedLe),
+        4 => Ok(WireKeyCollationOverride::BinarySignedLe),
+        5 => Ok(WireKeyCollationOverride::BinarySignedBe),
+        _ => Err(wire_err("invalid key collating override tag")),
+    }
+}
+
+/// Encodes `spec` and `ext` plus optional per-key [`WireKeyCollationOverride`] trailers when any key overrides file collation.
+///
+/// # Arguments
+///
+/// * `spec` - Base [`FileConnectorWireSpec`].
+/// * `ext` - Extended dialect/key/dynamic-assign metadata.
+/// * `primary_ovr` - Primary key collation override.
+/// * `alt_ovrs` - Per-alternate-key collation overrides.
+#[must_use]
+pub fn encode_file_connector_spec_with_key_col(
+    spec: &FileConnectorWireSpec,
+    ext: &FileConnectorWireExt,
+    primary_ovr: &WireKeyCollationOverride,
+    alt_ovrs: &[WireKeyCollationOverride],
+) -> Vec<u8> {
+    let mut out = encode_file_connector_spec_with_ext(spec, ext);
+    let any_ovr = *primary_ovr != WireKeyCollationOverride::InheritFile
+        || alt_ovrs
+            .iter()
+            .any(|o| *o != WireKeyCollationOverride::InheritFile);
+    if any_ovr {
+        out.extend_from_slice(FILE_WIRE_KEY_COL_MAGIC);
+        push_key_col_override(&mut out, primary_ovr);
+        let cnt = u16::try_from(alt_ovrs.len()).unwrap_or(0);
+        out.extend_from_slice(&cnt.to_le_bytes());
+        for ovr in alt_ovrs.iter().take(usize::from(cnt)) {
+            push_key_col_override(&mut out, ovr);
+        }
+    }
+    out
+}
+
+/// Decodes a [`FileConnectorWireSpec`], [`FileConnectorWireExt`], and optional per-key [`WireKeyCollationOverride`]s from `bytes`.
+///
+/// # Arguments
+///
+/// * `bytes` - Serialized wire payload.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidDomainValue`] if `bytes` has a malformed header or trailer.
+pub fn decode_file_connector_spec_with_key_col(
+    bytes: &[u8],
+) -> Result<(
+    FileConnectorWireSpec,
+    FileConnectorWireExt,
+    WireKeyCollationOverride,
+    Vec<WireKeyCollationOverride>,
+)> {
+    let mut cur = WireCursor { bytes, pos: 0 };
+    let spec = decode_base_spec(&mut cur)?;
+    if bytes.get(cur.pos..cur.pos + 4) != Some(FILE_WIRE_EXT_MAGIC) {
+        return Ok((
+            spec,
+            FileConnectorWireExt {
+                dialect: FileDialectProfile::IsoStandard,
+                primary_apply_collation: true,
+                has_source_location: true,
+                ..FileConnectorWireExt::default()
+            },
+            WireKeyCollationOverride::InheritFile,
+            Vec::new(),
+        ));
+    }
+    cur.pos += 4;
+    let dialect = match cur.u8()? {
+        0 => FileDialectProfile::GnuStandard,
+        1 => FileDialectProfile::MicroFocus,
+        2 => FileDialectProfile::IsoStandard,
+        3 => FileDialectProfile::GcIsam,
+        _ => return Err(wire_err("invalid dialect tag")),
+    };
+    let dyn_storage = match cur.u8()? {
+        0 => DynamicAssignStorageKind::None,
+        1 => DynamicAssignStorageKind::WorkingOrLocal,
+        2 => DynamicAssignStorageKind::Based,
+        3 => DynamicAssignStorageKind::Linkage,
+        4 => DynamicAssignStorageKind::UnsetImplicit,
+        _ => return Err(wire_err("invalid dyn_storage tag")),
+    };
+    let dyn_var_name = match cur.u8()? {
+        0 => None,
+        1 => Some(cur.str()?),
+        _ => return Err(wire_err("invalid dyn_var_name tag")),
+    };
+    let primary_apply_collation = cur.u8()? != 0;
+    let alt_n = usize::from(cur.u16()?);
+    let mut alt_apply_collation = Vec::with_capacity(alt_n);
+    for _ in 0..alt_n {
+        alt_apply_collation.push(cur.u8()? != 0);
+    }
+    let has_source_location = if cur.pos < bytes.len() {
+        cur.u8()? != 0
+    } else {
+        true
+    };
+    let ext = FileConnectorWireExt {
+        dialect,
+        dyn_storage,
+        dyn_var_name,
+        primary_apply_collation,
+        alt_apply_collation,
+        has_source_location,
+    };
+    if bytes.get(cur.pos..cur.pos + 4) != Some(FILE_WIRE_KEY_COL_MAGIC) {
+        return Ok((spec, ext, WireKeyCollationOverride::InheritFile, Vec::new()));
+    }
+    cur.pos += 4;
+    let pk_ovr = decode_key_col_override(&mut cur)?;
+    let ovr_n = usize::from(cur.u16()?);
+    let mut alt_ovrs = Vec::with_capacity(ovr_n);
+    for _ in 0..ovr_n {
+        alt_ovrs.push(decode_key_col_override(&mut cur)?);
+    }
+    Ok((spec, ext, pk_ovr, alt_ovrs))
+}
+
 /// Unit tests for [`FileConnectorWireExt`] trailer encoding and decoding.
 #[cfg(test)]
 mod tests {

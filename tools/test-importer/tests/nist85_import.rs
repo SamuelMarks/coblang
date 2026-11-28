@@ -127,6 +127,43 @@ fn exercise_nist_parse_errors() -> Result<()> {
     std::fs::create_dir_all(&tmp)?;
     std::fs::write(tmp.join("NC.txt"), "MISSING.CBL 1 1 0 0 0 OK\u{000a}")?;
     assert!(build_nist_manifests_from_archive(&arch, &tmp).is_err());
+
+    let mut sub_arch = arch;
+    let min_cob = String::from("000100 IDENTIFICATION DIVISION.\n000200 PROGRAM-ID. P1.\n");
+    sub_arch
+        .programs
+        .insert(String::from("ORPHAN.SUB"), (1, min_cob.clone()));
+    sub_arch
+        .programs
+        .insert(String::from("NOPAR.SUB"), (2, min_cob.clone()));
+    sub_arch
+        .sub_parents
+        .insert(String::from("NOPAR.SUB"), String::from("MISSING_P"));
+    sub_arch
+        .programs
+        .insert(String::from("RW101A.CBL"), (3, min_cob.clone()));
+    sub_arch
+        .programs
+        .insert(String::from("RWSUB1.SUB"), (4, min_cob.clone()));
+    sub_arch
+        .sub_parents
+        .insert(String::from("RWSUB1.SUB"), String::from("RW101A"));
+    sub_arch.attached_subs.insert(
+        String::from("RW101A"),
+        vec![(String::from("RWSUB1.SUB"), min_cob)],
+    );
+    for &m in NistModule::ALL {
+        let content = match m {
+            NistModule::Nc => "ORPHAN.SUB 1 1 0 0 0 OK\nNOPAR.SUB 1 1 0 0 0 OK\n",
+            NistModule::Rw => "RWSUB1.SUB 1 1 0 0 0 OK\n",
+            _ => "",
+        };
+        std::fs::write(tmp.join(format!("{}.txt", m.code())), content)?;
+    }
+    let built = build_nist_manifests_from_archive(&sub_arch, &tmp)?;
+    assert_eq!(built.get(&NistModule::Nc).map(Vec::len), Some(2));
+    assert_eq!(built.get(&NistModule::Rw).map(Vec::len), Some(1));
+
     std::fs::remove_dir_all(&tmp)?;
     Ok(())
 }

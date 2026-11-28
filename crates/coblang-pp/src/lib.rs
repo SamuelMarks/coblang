@@ -28,7 +28,8 @@ pub use format::{
 };
 pub use listing::{
     HeaderVisibility, ListingOptions, ListingSymbols, ListingWidth, MIN_LISTING_LINES_PER_PAGE,
-    MessageVisibility, emit_preprocessed_source, render_compiler_listing, validate_listing_options,
+    MessageVisibility, emit_preprocessed_source, render_compiler_listing,
+    render_compiler_listing_with_sources, validate_listing_options,
 };
 pub use pseudo_text::{
     PpToken, PpTokenKind, ReplacementPatternKind, ReplacementRule, SpacingHint,
@@ -94,6 +95,8 @@ pub struct PreprocessedUnit {
     pub root_eof_offset: coblang_common::ByteOffset,
     /// Normalized lines of the root source file (used for `-t` / `-T` source listings).
     pub root_lines: Vec<NormalizedLine>,
+    /// Active post-CDF normalized lines of the root source file (used for `$SET` / `>>COBOL-WORDS` scanning).
+    pub active_lines: Vec<NormalizedLine>,
     /// Final expanded token stream after CDF, `COPY`, and `REPLACE` processing.
     pub tokens: Vec<PpToken>,
     /// Final CDF environment state (including `>>TURN` directives).
@@ -267,6 +270,7 @@ pub fn preprocess_source_file_with_env(
         root_file_id,
         root_eof_offset,
         root_lines,
+        active_lines: cdf_filtered,
         tokens: final_tokens,
         cdf_env,
     })
@@ -303,6 +307,7 @@ fn derive_invocation_cwd(path: &str, caller_dir: &Path) -> std::path::PathBuf {
 /// * `lines` - Mutable CDF-filtered [`NormalizedLine`] slice.
 fn strip_unactivated_debug_lines(lines: &mut [NormalizedLine]) {
     let mut unit_debug_on = false;
+    let mut prev_was_debugging = false;
     for line in lines {
         if line.indicator == LineIndicator::DebugD {
             if !unit_debug_on {
@@ -312,21 +317,20 @@ fn strip_unactivated_debug_lines(lines: &mut [NormalizedLine]) {
         }
         let words: Vec<String> = line
             .code
-            .split(|c: char| c.is_ascii_whitespace() || c == '.')
+            .split(|c: char| c.is_ascii_whitespace() || matches!(c, '.' | ',' | ';'))
             .filter(|w| !w.is_empty())
             .map(str::to_ascii_uppercase)
             .collect();
-        if words
-            .iter()
-            .any(|w| matches!(w.as_str(), "PROGRAM-ID" | "FUNCTION-ID" | "CLASS-ID"))
-        {
-            unit_debug_on = false;
-        }
-        if words
-            .windows(2)
-            .any(|pair| matches!(pair, [a, b] if a == "DEBUGGING" && b == "MODE"))
-        {
-            unit_debug_on = true;
+        for w in &words {
+            if matches!(w.as_str(), "PROGRAM-ID" | "FUNCTION-ID" | "CLASS-ID") {
+                unit_debug_on = false;
+                prev_was_debugging = false;
+            } else if prev_was_debugging && w == "MODE" {
+                unit_debug_on = true;
+                prev_was_debugging = false;
+            } else {
+                prev_was_debugging = w == "DEBUGGING";
+            }
         }
     }
 }

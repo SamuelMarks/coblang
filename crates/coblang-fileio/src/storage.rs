@@ -596,6 +596,19 @@ impl FileLockRegistry {
         Self::default()
     }
 
+    /// Returns `true` when at least one connector in this process currently holds `path` open.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Physical file path to query.
+    #[must_use]
+    pub fn has_open_connectors(&self, path: &Path) -> bool {
+        self.entries
+            .borrow()
+            .get(path)
+            .is_some_and(|e| !e.open_connectors.is_empty())
+    }
+
     /// Acquires file-open registration for `(path, connector, mode)` or denies with `"61"`.
     ///
     /// # Arguments

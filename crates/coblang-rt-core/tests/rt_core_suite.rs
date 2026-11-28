@@ -3175,3 +3175,26 @@ fn ieee_float_display_formatting_and_error_coverage() -> Result<()> {
     assert!(render_one(&[0xFF_u8; 16], &s128_iso).is_err());
     Ok(())
 }
+
+/// Covers non-printable prefix before trailing NULs in `format_dump_raw_bytes` and cross-module `section_decl_line`.
+#[test]
+fn exceptions_dump_raw_bytes_and_profiler_section_line_closure() {
+    use coblang_rt_core::exceptions::{
+        ProfileFrameSpec, ProfileNodeKind, RuntimeProfiler, format_dump_raw_bytes,
+    };
+
+    assert_eq!(format_dump_raw_bytes(&[0x01, 0x00, 0x00]), "0x010000");
+
+    let mut prof = RuntimeProfiler::new();
+    let _ = prof.register_full_frame(ProfileFrameSpec {
+        module_id: "MOD-A",
+        section_name: "SEC-1",
+        paragraph_name: "",
+        entry_name: "",
+        source_file: "a.cob",
+        line: 42,
+        kind: ProfileNodeKind::Section,
+    });
+    assert_eq!(prof.section_decl_line("MOD-B", "SEC-1"), None);
+    assert_eq!(prof.section_decl_line("MOD-A", "SEC-1"), Some(42));
+}

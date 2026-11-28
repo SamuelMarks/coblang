@@ -1334,11 +1334,38 @@ fn scan_numval_plain(
         negative = first_b == b'-';
         pos = skip_ascii_spaces(input, pos + 1);
     }
-    let (digits, frac_count, next_pos) = scan_mantissa_digits(input, pos, dec_b, None)?;
-    if digits.len() > 38 {
+    let mut acc = 0_u128;
+    let mut digit_count = 0_usize;
+    while let Some(&b) = input.get(pos) {
+        if b.is_ascii_digit() {
+            acc = acc.wrapping_mul(10).wrapping_add(u128::from(b - b'0'));
+            digit_count += 1;
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    let mut frac_count = 0_usize;
+    if input.get(pos).copied() == Some(dec_b) {
+        pos += 1;
+        while let Some(&b) = input.get(pos) {
+            if b.is_ascii_digit() {
+                acc = acc.wrapping_mul(10).wrapping_add(u128::from(b - b'0'));
+                digit_count += 1;
+                frac_count += 1;
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if digit_count == 0 {
+        return Err(pos + 1);
+    }
+    if digit_count > 38 {
         return Err(input.len());
     }
-    pos = skip_ascii_spaces(input, next_pos);
+    pos = skip_ascii_spaces(input, pos);
     if !has_lead_sign && pos < input.len() {
         let (trail_neg, after_sign) = scan_trailing_sign(input, pos)?;
         negative = trail_neg;
@@ -1347,8 +1374,19 @@ fn scan_numval_plain(
     if pos < input.len() {
         return Err(pos + 1);
     }
+    let sign = if acc == 0 {
+        DecimalSign::UnsignedZero
+    } else if negative {
+        DecimalSign::Negative
+    } else {
+        DecimalSign::Positive
+    };
     let scale = i16::try_from(frac_count).unwrap_or(0);
-    build_parsed_decimal_with_scale(&digits, scale, negative, input.len())
+    Ok(FixedDecimal::try_new(
+        SignedInt256::from_parts(Uint256::from_u128(acc), sign),
+        scale,
+    )
+    .unwrap_or(FixedDecimal::ZERO))
 }
 
 /// Best-effort `NUMVAL` / `NUMVAL-C` fallback extractor invoked after `EC-ARGUMENT-FUNCTION`
@@ -1663,9 +1701,10 @@ fn build_parsed_decimal_with_scale(
     let Ok(mag) = Uint256::from_decimal_digits(digits) else {
         return Err(err_pos);
     };
-    let sign = if mag.is_zero() {
-        DecimalSign::UnsignedZero
-    } else if negative {
+    if mag.is_zero() {
+        return Ok(FixedDecimal::ZERO);
+    }
+    let sign = if negative {
         DecimalSign::Negative
     } else {
         DecimalSign::Positive
@@ -1683,11 +1722,9 @@ fn build_parsed_decimal_with_scale(
 /// * `input` - Input byte slice.
 /// * `pos` - Starting cursor index.
 #[must_use]
-fn skip_ascii_spaces(input: &[u8], mut pos: usize) -> usize {
-    while input.get(pos).copied() == Some(b' ') {
-        pos += 1;
-    }
-    pos
+fn skip_ascii_spaces(input: &[u8], pos: usize) -> usize {
+    let tail = input.get(pos..).unwrap_or(&[]);
+    pos + tail.iter().position(|&b| b != b' ').unwrap_or(tail.len())
 }
 
 /// Returns the decimal separator byte (`b'.'` or `b','`) for `dec_point`.

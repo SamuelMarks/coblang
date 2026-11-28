@@ -3,7 +3,7 @@
 use coblang_common::{Dialect, DigitCount, ScaleFactor, SourceSpan};
 use coblang_diag::{
     BinaryByteOrder, BinarySizePolicy, Diagnostic, DiagnosticCode, DiagnosticSink, DialectConfig,
-    TruncationMode, WarningGroup,
+    DisplayFormatMode, SymbolInterner, TruncationMode, WarningGroup,
 };
 use coblang_hir::{
     BinaryEndianness, BlankZeroSpec, Comp6Mode, FloatBinaryWidth, FloatDecimalWidth, HirType,
@@ -11,8 +11,71 @@ use coblang_hir::{
 };
 use coblang_syntax::ast::{
     BlankWhenZeroMode, DecimalPointKind, JustificationMode, SignClause, SignPlacement,
-    SignSeparation, UsageKind,
+    SignSeparation, SpecialNamesParagraph, UsageKind,
 };
+
+/// Single compiled `CURRENCY SIGN IS <lit> [WITH PICTURE SYMBOL <sym>]` binding in [`PictureContext`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CurrencySymbolEntry {
+    /// Single-character symbol matched in `PICTURE` strings (e.g. `'$'`, `'@'`, `'&'`).
+    pub pic_symbol: char,
+    /// Inline byte buffer of the displayed currency string (up to 23 bytes).
+    pub sign_bytes: [u8; 23],
+    /// Active byte length inside `sign_bytes` (`1..=23`).
+    pub sign_len: u8,
+}
+
+impl Default for CurrencySymbolEntry {
+    /// Returns the default `'$'` -> `"$"` single-byte currency entry.
+    fn default() -> Self {
+        let mut sign_bytes = [0_u8; 23];
+        let [first, ..] = &mut sign_bytes;
+        *first = b'$';
+        Self {
+            pic_symbol: '$',
+            sign_bytes,
+            sign_len: 1,
+        }
+    }
+}
+
+impl CurrencySymbolEntry {
+    /// Constructs a [`CurrencySymbolEntry`] from a `PICTURE` symbol and displayed currency string.
+    ///
+    /// # Arguments
+    ///
+    /// * `pic_symbol` - Single-character `PICTURE` symbol.
+    /// * `sign_str` - Displayed currency string (clamped to 23 bytes).
+    #[must_use]
+    pub fn from_symbol_and_str(pic_symbol: char, sign_str: &str) -> Self {
+        let mut sign_bytes = [0_u8; 23];
+        let raw = sign_str.as_bytes();
+        let copy_n = raw.len().min(sign_bytes.len());
+        for (dst, &src) in sign_bytes.iter_mut().zip(raw.iter()) {
+            *dst = src;
+        }
+        let sign_len = if copy_n == 0 {
+            let [first, ..] = &mut sign_bytes;
+            *first = u8::try_from(u32::from(pic_symbol)).unwrap_or(b'$');
+            1
+        } else {
+            u8::try_from(copy_n).unwrap_or(1)
+        };
+        Self {
+            pic_symbol,
+            sign_bytes,
+            sign_len,
+        }
+    }
+
+    /// Returns the active displayed currency string bytes.
+    #[must_use]
+    pub fn active_bytes(&self) -> &[u8] {
+        self.sign_bytes
+            .get(..usize::from(self.sign_len))
+            .unwrap_or(&[])
+    }
+}
 
 /// Environment parameters governing `PICTURE` interpretation in the current unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +84,10 @@ pub struct PictureContext {
     pub decimal_point: DecimalPointKind,
     /// Active primary currency picture symbol (`'$'` by default).
     pub currency_symbol: char,
+    /// Fixed-capacity table of declared `SPECIAL-NAMES` currency symbols (up to 8).
+    pub currencies: [CurrencySymbolEntry; 8],
+    /// Number of active entries in `currencies` (`0` uses `currency_symbol` single-char fallback).
+    pub currency_count: u8,
 }
 
 impl Default for PictureContext {
@@ -29,7 +96,89 @@ impl Default for PictureContext {
         Self {
             decimal_point: DecimalPointKind::Period,
             currency_symbol: '$',
+            currencies: [CurrencySymbolEntry::default(); 8],
+            currency_count: 0,
         }
+    }
+}
+
+impl PictureContext {
+    /// Builds a [`PictureContext`] from an AST [`SpecialNamesParagraph`].
+    ///
+    /// # Arguments
+    ///
+    /// * `sn` - Parsed `SPECIAL-NAMES` paragraph.
+    /// * `interner` - Shared [`SymbolInterner`].
+    #[must_use]
+    pub fn from_special_names(sn: &SpecialNamesParagraph, interner: &SymbolInterner) -> Self {
+        let mut currencies = [CurrencySymbolEntry::default(); 8];
+        let mut currency_count = 0_u8;
+        for cs in &sn.currency_signs {
+            let Ok(sign_str) = interner.resolve_original(cs.sign_literal) else {
+                continue;
+            };
+            let pic_opt = match cs.picture_symbol {
+                Some(ps) => interner
+                    .resolve_original(ps)
+                    .ok()
+                    .and_then(|s| s.chars().next()),
+                None => (sign_str.chars().count() == 1)
+                    .then(|| sign_str.chars().next())
+                    .flatten(),
+            };
+            let Some(pic_ch) = pic_opt else {
+                continue;
+            };
+            if let Some(slot) = currencies.get_mut(usize::from(currency_count)) {
+                *slot = CurrencySymbolEntry::from_symbol_and_str(pic_ch, sign_str);
+                currency_count += 1;
+            }
+        }
+        let currency_symbol = if currency_count > 0 {
+            currencies.first().map_or('$', |e| e.pic_symbol)
+        } else {
+            sn.currency_signs
+                .first()
+                .and_then(|cs| cs.picture_symbol.or(Some(cs.sign_literal)))
+                .and_then(|sym| interner.resolve_original(sym).ok())
+                .and_then(|s| s.chars().next())
+                .unwrap_or('$')
+        };
+        Self {
+            decimal_point: sn.decimal_point,
+            currency_symbol,
+            currencies,
+            currency_count,
+        }
+    }
+
+    /// Resolves `raw_ch` against declared multi-currency entries (or `currency_symbol` when `currency_count == 0`).
+    ///
+    /// # Arguments
+    ///
+    /// * `raw_ch` - Raw character from an expanded `PICTURE` string.
+    #[must_use]
+    pub fn lookup_currency(&self, raw_ch: char) -> Option<CurrencySymbolEntry> {
+        if self.currency_count > 0 {
+            let slice = self
+                .currencies
+                .get(..usize::from(self.currency_count))
+                .unwrap_or(&[]);
+            if let Some(&exact) = slice.iter().find(|e| e.pic_symbol == raw_ch) {
+                return Some(exact);
+            }
+            return slice
+                .iter()
+                .find(|e| e.pic_symbol.eq_ignore_ascii_case(&raw_ch))
+                .copied();
+        }
+        if self.currency_symbol.eq_ignore_ascii_case(&raw_ch) {
+            let upper = self.currency_symbol.to_ascii_uppercase();
+            let mut buf = [0_u8; 4];
+            let s = upper.encode_utf8(&mut buf);
+            return Some(CurrencySymbolEntry::from_symbol_and_str(upper, s));
+        }
+        None
     }
 }
 
@@ -151,7 +300,6 @@ fn resolve_pictureless_usage(
     dialect: &DialectConfig,
     sink: &mut DiagnosticSink,
 ) -> HirType {
-    let endian = dialect_binary_endian(dialect);
     let Some(u) = usage else {
         sink.emit(Diagnostic::error(
             DiagnosticCode::E0007InvalidLayout,
@@ -185,17 +333,39 @@ fn resolve_pictureless_usage(
         UsageKind::Pointer => HirType::Pointer,
         UsageKind::ProgramPointer | UsageKind::FunctionPointer => HirType::ProgramPointer,
         UsageKind::ObjectReference(cls) => HirType::ObjectRef { class_sym: *cls },
-        UsageKind::BinaryCharSigned => fixed_bin_int(1, 3, Signedness::Signed, endian),
-        UsageKind::BinaryCharUnsigned => fixed_bin_int(1, 3, Signedness::Unsigned, endian),
-        UsageKind::BinaryShortSigned => fixed_bin_int(2, 5, Signedness::Signed, endian),
-        UsageKind::BinaryShortUnsigned => fixed_bin_int(2, 5, Signedness::Unsigned, endian),
-        UsageKind::BinaryLongSigned => fixed_bin_int(4, 10, Signedness::Signed, endian),
-        UsageKind::BinaryLongUnsigned => fixed_bin_int(4, 10, Signedness::Unsigned, endian),
+        UsageKind::BinaryCharSigned => {
+            fixed_bin_int(1, 3, Signedness::Signed, BinaryEndianness::Native)
+        }
+        UsageKind::BinaryCharUnsigned => {
+            fixed_bin_int(1, 3, Signedness::Unsigned, BinaryEndianness::Native)
+        }
+        UsageKind::BinaryShortSigned => {
+            fixed_bin_int(2, 5, Signedness::Signed, BinaryEndianness::Native)
+        }
+        UsageKind::BinaryShortUnsigned => {
+            fixed_bin_int(2, 5, Signedness::Unsigned, BinaryEndianness::Native)
+        }
+        UsageKind::BinaryLongSigned => {
+            fixed_bin_int(4, 10, Signedness::Signed, BinaryEndianness::Native)
+        }
+        UsageKind::BinaryLongUnsigned => {
+            fixed_bin_int(4, 10, Signedness::Unsigned, BinaryEndianness::Native)
+        }
         UsageKind::BinaryDoubleSigned | UsageKind::BinaryCLongSigned => {
-            fixed_bin_int(8, 20, Signedness::Signed, endian)
+            let d = if dialect.pretty_display == DisplayFormatMode::IsoStandard {
+                19
+            } else {
+                20
+            };
+            fixed_bin_int(8, d, Signedness::Signed, BinaryEndianness::Native)
         }
         UsageKind::BinaryDoubleUnsigned | UsageKind::BinaryCLongUnsigned => {
-            fixed_bin_int(8, 20, Signedness::Unsigned, endian)
+            let d = if dialect.pretty_display == DisplayFormatMode::IsoStandard {
+                19
+            } else {
+                20
+            };
+            fixed_bin_int(8, d, Signedness::Unsigned, BinaryEndianness::Native)
         }
         _ => {
             sink.emit(Diagnostic::error(
@@ -447,10 +617,12 @@ fn resolve_numeric_edited_type(
             String::from("cannot have `*` in PICTURE string and `BLANK WHEN ZERO`"),
         ));
     }
-    let is_pure_floating_cur = parsed
-        .ops
-        .iter()
-        .all(|op| matches!(op, PicEditOp::FloatingCurrency(_)));
+    let is_pure_floating_cur = parsed.ops.iter().all(|op| {
+        matches!(
+            op,
+            PicEditOp::FloatingCurrency(_) | PicEditOp::FloatingCurrencyPrefixByte(_)
+        )
+    });
     let digits = if is_pure_floating_cur {
         let clamped = u8::try_from(parsed.digit_positions.clamp(1, 38)).unwrap_or(1);
         DigitCount::try_new(clamped).unwrap_or(DigitCount::ONE)
@@ -508,7 +680,9 @@ fn emit_gnu_unfinished_usage_warnings(ty: &HirType, span: SourceSpan, sink: &mut
                 DiagnosticCode::W0006GeneralWarning,
                 WarningGroup::Unfinished,
                 Some(span),
-                String::from("handling of `USAGE NATIONAL` is marked unfinished under `-std=gnu`"),
+                String::from(
+                    "handling of USAGE NATIONAL is unfinished; implementation is likely to be changed",
+                ),
             ));
         }
         HirType::Bit { .. } => {
@@ -639,8 +813,9 @@ fn resolve_numeric_storage(
         }
         UsageKind::Binary | UsageKind::Comp5 | UsageKind::CompX | UsageKind::CompN => {
             let is_comp5 = matches!(clauses.usage, Some(UsageKind::Comp5));
-            let is_raw = matches!(clauses.usage, Some(UsageKind::CompX | UsageKind::CompN));
-            let eff_signed = if is_raw && signed == Signedness::Signed {
+            let is_comp_x = matches!(clauses.usage, Some(UsageKind::CompX));
+            let is_raw = is_comp_x || matches!(clauses.usage, Some(UsageKind::CompN));
+            let eff_signed = if is_comp_x && signed == Signedness::Signed {
                 sink.emit(Diagnostic::warning(
                     DiagnosticCode::W0006GeneralWarning,
                     WarningGroup::Obsolete,
@@ -658,17 +833,24 @@ fn resolve_numeric_storage(
             } else {
                 dialect_binary_endian(dialect)
             };
-            let trunc = if is_comp5 || is_raw {
+            let trunc = if (is_comp5 && dialect.base_dialect != Dialect::Cobol2023) || is_raw {
                 TruncationPolicy::FullBinaryRange
             } else if dialect.binary_truncate == TruncationMode::NoTrunc {
                 TruncationPolicy::BinaryNoTrunc
             } else {
                 TruncationPolicy::TruncateToPic
             };
+            let bin_policy = if dialect.feature_rules.get("ibmcomp")
+                == Some(&coblang_diag::FeatureDisposition::Ok)
+            {
+                BinarySizePolicy::TwoFourEight
+            } else {
+                dialect.binary_size
+            };
             let byte_width = if is_raw {
                 compute_comp_x_numeric_byte_width(digits.get())
             } else {
-                compute_binary_byte_width(digits.get(), eff_signed, dialect.binary_size)
+                compute_binary_byte_width(digits.get(), eff_signed, bin_policy)
             };
             HirType::BinaryInt {
                 byte_width,
@@ -768,13 +950,6 @@ pub fn parse_picture_string(
     dialect: &DialectConfig,
     sink: &mut DiagnosticSink,
 ) -> ParsedPicture {
-    if raw.bytes().any(|b| b < 0x20 || b == 0x7F) {
-        sink.emit(Diagnostic::error(
-            DiagnosticCode::E0006InvalidPicture,
-            Some(span),
-            String::from("control character is not permitted in PICTURE character-string"),
-        ));
-    }
     let max_pic_chars = match dialect.base_dialect {
         Dialect::Cobol85 => 50_usize,
         Dialect::Cobol2002 | Dialect::Cobol2014 => 63_usize,
@@ -794,6 +969,15 @@ pub fn parse_picture_string(
     let expanded = expand_picture_repetitions(raw, span, sink);
 
     let chars: Vec<char> = expanded.chars().collect();
+    let mut seen_cur_syms: Vec<char> = Vec::new();
+    for &ch in &chars {
+        if let Some(entry) = ctx.lookup_currency(ch)
+            && !seen_cur_syms.contains(&entry.pic_symbol)
+        {
+            seen_cur_syms.push(entry.pic_symbol);
+        }
+    }
+    let distinct_cur = u8::try_from(seen_cur_syms.len()).unwrap_or(u8::MAX);
     let env = PicCharEnv {
         dec_ch: match ctx.decimal_point {
             DecimalPointKind::Period => '.',
@@ -803,14 +987,15 @@ pub fn parse_picture_string(
             DecimalPointKind::Period => ',',
             DecimalPointKind::Comma => '.',
         },
-        cur_ch: ctx.currency_symbol.to_ascii_uppercase(),
+        ctx,
         total_len: chars.len(),
         total_plus: chars.iter().filter(|&&c| c == '+').count(),
         total_minus: chars.iter().filter(|&&c| c == '-').count(),
         total_cur: chars
             .iter()
-            .filter(|&&c| c.eq_ignore_ascii_case(&ctx.currency_symbol))
+            .filter(|&&c| ctx.lookup_currency(c).is_some())
             .count(),
+        distinct_cur,
         span,
     };
 
@@ -852,7 +1037,7 @@ pub fn parse_picture_string(
             continue;
         }
 
-        scan_single_pic_char(c, idx, &env, &mut state, sink);
+        scan_single_pic_char(raw_c, idx, &env, &mut state, sink);
         idx += 1;
     }
 
@@ -998,7 +1183,7 @@ fn validate_numeric_edited_ops(
 ) {
     let multi_cnt =
         u8::from(env.total_plus > 1) + u8::from(env.total_minus > 1) + u8::from(env.total_cur > 1);
-    if multi_cnt > 1 || (env.total_plus > 0 && env.total_minus > 0) {
+    if env.distinct_cur > 1 || multi_cnt > 1 || (env.total_plus > 0 && env.total_minus > 0) {
         sink.emit(Diagnostic::error(
             DiagnosticCode::E0006InvalidPicture,
             Some(span),
@@ -1029,8 +1214,12 @@ fn validate_numeric_edited_ops(
             PicEditOp::ImpliedDecimal | PicEditOp::InsertDecimalPoint => flags |= NE_SEEN_DEC,
             PicEditOp::FloatingSignPlus
             | PicEditOp::FloatingSignMinus
-            | PicEditOp::FloatingCurrency(_) => {
-                if matches!(op, PicEditOp::FloatingCurrency(_)) {
+            | PicEditOp::FloatingCurrency(_)
+            | PicEditOp::FloatingCurrencyPrefixByte(_) => {
+                if matches!(
+                    op,
+                    PicEditOp::FloatingCurrency(_) | PicEditOp::FloatingCurrencyPrefixByte(_)
+                ) {
                     flags |= NE_SEEN_FLOAT_CUR;
                 }
                 if (flags & NE_SEEN_9) != 0 && (flags & NE_REP_FLOAT_9) == 0 {
@@ -1056,7 +1245,7 @@ fn validate_numeric_edited_ops(
             PicEditOp::FixedCurrency(_) => {
                 if (flags & (NE_SEEN_9 | NE_SEEN_Z | NE_SEEN_STAR)) != 0 {
                     flags |= NE_SEEN_TRAIL_CUR;
-                } else if (flags & NE_SEEN_SIMPLE_INS) != 0 {
+                } else if (flags & NE_SEEN_SIMPLE_INS) != 0 && (flags & NE_REP_FIXED_CUR) == 0 {
                     flags |= NE_REP_FIXED_CUR;
                     sink.emit(Diagnostic::error(
                         DiagnosticCode::E0006InvalidPicture,
@@ -1077,8 +1266,8 @@ struct PicCharEnv {
     dec_ch: char,
     /// Grouping separator character.
     grp_ch: char,
-    /// Uppercase currency character.
-    cur_ch: char,
+    /// Active [`PictureContext`] including multi-currency table.
+    ctx: PictureContext,
     /// Expanded string length.
     total_len: usize,
     /// Total `'+'` count.
@@ -1087,6 +1276,8 @@ struct PicCharEnv {
     total_minus: usize,
     /// Total currency symbol count.
     total_cur: usize,
+    /// Number of distinct currency picture symbols encountered in this `PICTURE`.
+    distinct_cur: u8,
     /// Clause span.
     span: SourceSpan,
 }
@@ -1173,22 +1364,23 @@ impl PicScanState {
     }
 }
 
-/// Processes one uppercase character in an expanded `PICTURE` string.
+/// Processes one character in an expanded `PICTURE` string.
 ///
 /// # Arguments
 ///
-/// * `c` - Uppercase character.
+/// * `raw_c` - Raw character from expanded `PICTURE` string.
 /// * `idx` - Character index.
 /// * `env` - Precomputed [`PicCharEnv`].
 /// * `st` - Mutable scan state.
 /// * `sink` - Diagnostic sink.
 fn scan_single_pic_char(
-    c: char,
+    raw_c: char,
     idx: usize,
     env: &PicCharEnv,
     st: &mut PicScanState,
     sink: &mut DiagnosticSink,
 ) {
+    let c = raw_c.to_ascii_uppercase();
     match c {
         'S' => {
             if idx != 0 {
@@ -1249,7 +1441,7 @@ fn scan_single_pic_char(
                 _ => PicEditOp::InsertSlash,
             });
         }
-        'L' if c != env.cur_ch => {
+        'L' if env.ctx.lookup_currency(raw_c).is_none() => {
             if idx != 0 {
                 st.set(PIC_L_BAD_POS);
                 sink.emit(Diagnostic::error(
@@ -1267,7 +1459,7 @@ fn scan_single_pic_char(
             }
             st.set(PIC_L);
         }
-        _ => scan_sign_or_currency_char(c, idx, env, st, sink),
+        _ => scan_sign_or_currency_char(raw_c, idx, env, st, sink),
     }
 }
 
@@ -1304,18 +1496,19 @@ fn scan_p_scaling(span: SourceSpan, st: &mut PicScanState, sink: &mut Diagnostic
 ///
 /// # Arguments
 ///
-/// * `c` - Uppercase character.
+/// * `raw_c` - Raw character from expanded `PICTURE` string.
 /// * `idx` - Character index.
 /// * `env` - Precomputed [`PicCharEnv`].
 /// * `st` - Mutable scan state.
 /// * `sink` - Diagnostic sink.
 fn scan_sign_or_currency_char(
-    c: char,
+    raw_c: char,
     idx: usize,
     env: &PicCharEnv,
     st: &mut PicScanState,
     sink: &mut DiagnosticSink,
 ) {
+    let c = raw_c.to_ascii_uppercase();
     if c == env.dec_ch {
         if st.has(PIC_DEC) {
             sink.emit(Diagnostic::error(
@@ -1371,17 +1564,28 @@ fn scan_sign_or_currency_char(
                 PicEditOp::FixedSignMinus
             });
         }
-    } else if c == env.cur_ch {
+    } else if let Some(cur_entry) = env.ctx.lookup_currency(raw_c) {
         st.set(PIC_NUM_EDIT);
-        st.display_len += 1;
+        let bytes = cur_entry.active_bytes();
+        let last_ch = bytes.last().copied().map_or('$', char::from);
         if env.total_cur > 1 {
             st.floating_cur += 1;
-            if st.floating_cur > 1 {
+            if st.floating_cur == 1 {
+                st.display_len += u32::try_from(bytes.len()).unwrap_or(1);
+                for &b in bytes.iter().take(bytes.len().saturating_sub(1)) {
+                    st.ops.push(PicEditOp::FloatingCurrencyPrefixByte(b));
+                }
+                st.ops.push(PicEditOp::FloatingCurrency(last_ch));
+            } else {
+                st.display_len += 1;
                 st.add_digit_slot();
+                st.ops.push(PicEditOp::FloatingCurrency(last_ch));
             }
-            st.ops.push(PicEditOp::FloatingCurrency(env.cur_ch));
         } else {
-            st.ops.push(PicEditOp::FixedCurrency(env.cur_ch));
+            st.display_len += u32::try_from(bytes.len()).unwrap_or(1);
+            for &b in bytes {
+                st.ops.push(PicEditOp::FixedCurrency(char::from(b)));
+            }
         }
     } else {
         sink.emit(Diagnostic::error(
@@ -2038,7 +2242,7 @@ mod tests {
             BlankWhenZeroMode::Normal,
             &gnu,
         );
-        must(m9.iter().any(|m| m.contains("ignoring sign")));
+        must(m9.is_empty());
     }
 
     /// Exercises `COMP-X`/`COMP-N` width tables across all `1..=38` digits and `1..=16` byte widths plus large vendor pictures.
@@ -2156,6 +2360,7 @@ mod tests {
                 PictureContext {
                     decimal_point: DecimalPointKind::Comma,
                     currency_symbol: '$',
+                    ..PictureContext::default()
                 },
                 &DialectConfig::for_dialect(Dialect::Cobol85),
                 &mut sink,
@@ -2456,5 +2661,147 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Exercises `CurrencySymbolEntry` empty strings, `PictureContext::from_special_names` fallbacks/overflow,
+    /// `ibmcomp`, `DisplayFormatMode::IsoStandard`, multi-byte currency insertion, and ISO 2023 `PICTURE L`.
+    #[test]
+    fn currency_context_ibmcomp_and_picture_l_closure() {
+        let empty_cur = CurrencySymbolEntry::from_symbol_and_str('@', "");
+        must(empty_cur.active_bytes() == b"@");
+
+        let mut interner = SymbolInterner::new();
+        let s_eur = interner
+            .intern("EUR")
+            .unwrap_or(coblang_common::SymbolId::new(0));
+        let s_at = interner
+            .intern("@")
+            .unwrap_or(coblang_common::SymbolId::new(0));
+        let mut sn_fb = SpecialNamesParagraph::default();
+        sn_fb
+            .currency_signs
+            .push(coblang_syntax::ast::CurrencySignSpec {
+                sign_literal: coblang_common::SymbolId::new(999_999),
+                picture_symbol: None,
+                picture_symbol_span: None,
+                span: dummy_span(),
+            });
+        sn_fb
+            .currency_signs
+            .push(coblang_syntax::ast::CurrencySignSpec {
+                sign_literal: s_eur,
+                picture_symbol: None,
+                picture_symbol_span: None,
+                span: dummy_span(),
+            });
+        must(PictureContext::from_special_names(&sn_fb, &interner).currency_count == 0);
+
+        let mut sn_eur = SpecialNamesParagraph::default();
+        sn_eur
+            .currency_signs
+            .push(coblang_syntax::ast::CurrencySignSpec {
+                sign_literal: s_eur,
+                picture_symbol: None,
+                picture_symbol_span: None,
+                span: dummy_span(),
+            });
+        must(PictureContext::from_special_names(&sn_eur, &interner).currency_symbol == 'E');
+
+        let mut sn_nine = SpecialNamesParagraph::default();
+        sn_nine
+            .currency_signs
+            .push(coblang_syntax::ast::CurrencySignSpec {
+                sign_literal: s_eur,
+                picture_symbol: Some(s_at),
+                picture_symbol_span: None,
+                span: dummy_span(),
+            });
+        for ch in ["$", "#", "%", "&", "!", "?", "~", "^"] {
+            let sym = interner
+                .intern(ch)
+                .unwrap_or(coblang_common::SymbolId::new(0));
+            sn_nine
+                .currency_signs
+                .push(coblang_syntax::ast::CurrencySignSpec {
+                    sign_literal: sym,
+                    picture_symbol: Some(sym),
+                    picture_symbol_span: None,
+                    span: dummy_span(),
+                });
+        }
+        let ctx_eight = PictureContext::from_special_names(&sn_nine, &interner);
+        must(ctx_eight.currency_count == 8);
+
+        let mut cob23 = DialectConfig::for_dialect(Dialect::Cobol2023);
+        let _ = cob23.feature_rules.insert(
+            String::from("ibmcomp"),
+            coblang_diag::FeatureDisposition::Ok,
+        );
+        for u in [
+            UsageKind::BinaryDoubleSigned,
+            UsageKind::BinaryDoubleUnsigned,
+        ] {
+            let _ = run_elem(
+                None,
+                Some(&u),
+                None,
+                JustificationMode::StandardLeft,
+                BlankWhenZeroMode::Normal,
+                &cob23,
+            );
+        }
+        let _ = run_elem(
+            Some("9(4)"),
+            Some(&UsageKind::Binary),
+            None,
+            JustificationMode::StandardLeft,
+            BlankWhenZeroMode::Normal,
+            &cob23,
+        );
+
+        for pic in ["$@99", "B@99", "@@9", "9+9", "9-9", "+-9"] {
+            let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+            let _ = parse_picture_string(pic, dummy_span(), ctx_eight, &cob23, &mut sink);
+        }
+
+        let mut pol = WarningPolicy::new();
+        let _ = pol.apply_cli_flag("-Wall");
+        for disp in [
+            coblang_diag::FeatureDisposition::Ok,
+            coblang_diag::FeatureDisposition::Warning,
+            coblang_diag::FeatureDisposition::Error,
+        ] {
+            let mut dcfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+            let _ = dcfg.feature_rules.insert(String::from("picture-l"), disp);
+            for (pic, u_opt) in [
+                ("LX(4)", None),
+                ("LX(4)", Some(&UsageKind::Display)),
+                ("LX(4)", Some(&UsageKind::CompX)),
+                ("XL", None),
+                ("9L", None),
+                ("L9", None),
+            ] {
+                let mut sink = DiagnosticSink::new(pol.clone(), 50);
+                let clauses = ElementaryClauses {
+                    raw_pic: Some((pic, dummy_span())),
+                    usage: u_opt,
+                    sign_clause: None,
+                    justified: JustificationMode::StandardLeft,
+                    blank_zero: BlankWhenZeroMode::Normal,
+                    pic_ctx: PictureContext::default(),
+                    entry_span: dummy_span(),
+                };
+                let _ = compile_elementary_type(&clauses, &dcfg, &mut sink);
+            }
+        }
+        let cur_l_ctx = PictureContext {
+            currency_symbol: 'L',
+            currencies: [CurrencySymbolEntry::from_symbol_and_str('L', "L"); 8],
+            currency_count: 1,
+            ..PictureContext::default()
+        };
+        let mut sink_l = DiagnosticSink::new(pol, 20);
+        let parsed_l = parse_picture_string("L99", dummy_span(), cur_l_ctx, &cob23, &mut sink_l);
+        must(parsed_l.display_len == 3);
     }
 }

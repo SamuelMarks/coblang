@@ -257,6 +257,16 @@ impl RelativeFileEngine {
         self.state.last_status_code()
     }
 
+    /// Returns the 1-based slot positioned by the most recent `START` or `READ` (`None` before first).
+    #[must_use]
+    pub const fn positioned_slot(&self) -> Option<u64> {
+        match self.fpi {
+            RelativeFpi::BeforeFirst => None,
+            RelativeFpi::AtStartTarget(k) => Some(k.get()),
+            RelativeFpi::AfterSlot(s) => Some(s),
+        }
+    }
+
     /// Returns the count of record locks currently held by this connector.
     #[must_use]
     pub fn held_lock_count(&self) -> usize {

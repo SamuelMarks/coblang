@@ -490,28 +490,156 @@ unsafe fn write_u32_slot(slot_ptr: *mut u8, val: u32) {
     out.copy_from_slice(&val.to_ne_bytes());
 }
 
-/// Reads a 64-bit file offset or 32-bit count from `ptr` depending on `width` (`4` or `8`, defaulting to `8` for offsets and `4` for counts).
+/// Byte-order mode for `CBL_READ_FILE` / `CBL_WRITE_FILE` integer parameters (`COMP-5` vs `COMP-X`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CblIntEndian {
+    /// Host-native endianness (`COMP-5` or direct C caller).
+    Native,
+    /// Network / `COMP-X` big-endian byte order.
+    BigEndian,
+}
+
+/// Queries the active call frame's declared endianness for parameter `param_idx`.
+///
+/// # Arguments
+///
+/// * `param_idx` - Zero-based parameter index.
+#[must_use]
+fn active_param_endian(param_idx: usize) -> CblIntEndian {
+    let is_be = with_c_abi_state(|st| {
+        st.module_stack.last().is_some_and(|f| {
+            if f.param_attrs.is_empty() {
+                f.param_constants.get(param_idx).copied().unwrap_or(0) != 0
+            } else {
+                f.param_attrs
+                    .get(param_idx)
+                    .is_some_and(|a| (a.flags & crate::cob_types::COB_FLAG_BINARY_SWAP) != 0)
+            }
+        })
+    });
+    if is_be {
+        CblIntEndian::BigEndian
+    } else {
+        CblIntEndian::Native
+    }
+}
+
+/// Environment lookup adapter consulting `coblang-rt-core` `SET ENVIRONMENT` overrides before `std::env`.
+struct CblEnvLookup;
+
+impl coblang_fileio::EnvLookup for CblEnvLookup {
+    /// Looks up `key` against active runtime overrides before falling back to `std::env::var`.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - Environment variable name.
+    fn get_var(&self, key: &str) -> Option<String> {
+        with_global_runtime(|rt| rt.lookup_env(key))
+    }
+}
+
+/// Maps `raw_path` through `DD_<name>` / `$VAR` / `COB_FILE_PATH` filename mapping (`COB_FILE_MAPPING`).
+///
+/// # Arguments
+///
+/// * `raw_path` - Trimmed COBOL path string.
+#[must_use]
+fn map_cbl_filename(raw_path: &str) -> std::path::PathBuf {
+    let allow_map = !coblang_fileio::env_flag_disabled(&CblEnvLookup, "COB_FILE_MAPPING");
+    coblang_fileio::map_cobol_filename(
+        raw_path,
+        coblang_fileio::AssignPrefixPolicy::PreserveFull,
+        allow_map,
+        &CblEnvLookup,
+    )
+    .0
+}
+
+/// Emits a `libcob: [<file>:<line>: ]warning: <msg>` line to `stderr`.
+///
+/// # Arguments
+///
+/// * `msg` - Warning text following `warning: `.
+fn emit_cbl_file_warning(msg: &str) {
+    let prefix = crate::cob_lifecycle_abi::current_runtime_file_line()
+        .map_or_else(String::new, |loc| format!("{loc}: "));
+    let _ = writeln!(std::io::stderr(), "libcob: {prefix}warning: {msg}");
+    let _ = std::io::stderr().flush();
+}
+
+/// Reads a small integer mode/lock/device parameter (`1`/`2`/`4`/`8` binary or ASCII numeric literal).
+///
+/// # Arguments
+///
+/// * `ptr` - Non-null parameter byte pointer.
+/// * `param_idx` - Zero-based parameter index in the active call frame.
+///
+/// # Safety
+///
+/// `ptr` must reference readable bytes matching the active parameter width (or at least 1 byte when invoked from C).
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Audited CBL_OPEN_FILE / CBL_CREATE_FILE mode/lock/dev reader."
+)]
+unsafe fn read_cbl_small_param(ptr: *const u8, param_idx: usize) -> i32 {
+    let width = active_param_len(param_idx);
+    if width == 0 {
+        // SAFETY: C caller supplies a 1-byte mode/lock/dev value.
+        let b = unsafe { *ptr };
+        return if b.is_ascii_digit() {
+            i32::from(b - b'0')
+        } else {
+            i32::from(b)
+        };
+    }
+    // SAFETY: COBOL caller supplies `width` addressable bytes at `ptr`.
+    let raw = unsafe { core::slice::from_raw_parts(ptr, width) };
+    if raw.iter().all(|b| b.is_ascii_digit() || *b == b' ')
+        && let Ok(parsed) = String::from_utf8_lossy(raw).trim().parse::<i32>()
+    {
+        return parsed;
+    }
+    let be = active_param_endian(param_idx) == CblIntEndian::BigEndian;
+    // SAFETY: Validated `width` readable bytes at `ptr`.
+    unsafe { read_signed_int_sized(ptr, width, be) }
+}
+
+/// Reads a 64-bit file offset or 32-bit count from `ptr` depending on `width` and `endian`.
 ///
 /// # Arguments
 ///
 /// * `ptr` - Pointer to integer storage.
 /// * `width` - Byte width (`1`, `2`, `4`, or `8`).
+/// * `endian` - Active [`CblIntEndian`] (`Native` vs `BigEndian`).
 ///
 /// # Safety
 ///
 /// Non-null `ptr` must reference `width` readable bytes.
-#[expect(unsafe_code, reason = "Audited `COMP-5` offset/count integer reader.")]
-unsafe fn read_comp5_u64(ptr: *const u8, width: usize) -> Option<u64> {
+#[expect(
+    unsafe_code,
+    reason = "Audited `COMP-5`/`COMP-X` offset/count integer reader."
+)]
+unsafe fn read_cbl_u64(ptr: *const u8, width: usize, endian: CblIntEndian) -> Option<u64> {
     if ptr.is_null() {
         return None;
     }
     // SAFETY: Caller guarantees `width` readable bytes at `ptr`.
     let s = unsafe { core::slice::from_raw_parts(ptr, width) };
-    match *s {
-        [b0] => Some(u64::from(b0)),
-        [b0, b1] => Some(u64::from(u16::from_ne_bytes([b0, b1]))),
-        [b0, b1, b2, b3] => Some(u64::from(u32::from_ne_bytes([b0, b1, b2, b3]))),
-        [b0, b1, b2, b3, b4, b5, b6, b7] => {
+    match (s, endian) {
+        (&[b0], _) => Some(u64::from(b0)),
+        (&[b0, b1], CblIntEndian::BigEndian) => Some(u64::from(u16::from_be_bytes([b0, b1]))),
+        (&[b0, b1], CblIntEndian::Native) => Some(u64::from(u16::from_ne_bytes([b0, b1]))),
+        (&[b0, b1, b2, b3], CblIntEndian::BigEndian) => {
+            Some(u64::from(u32::from_be_bytes([b0, b1, b2, b3])))
+        }
+        (&[b0, b1, b2, b3], CblIntEndian::Native) => {
+            Some(u64::from(u32::from_ne_bytes([b0, b1, b2, b3])))
+        }
+        (&[b0, b1, b2, b3, b4, b5, b6, b7], CblIntEndian::BigEndian) => {
+            Some(u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))
+        }
+        (&[b0, b1, b2, b3, b4, b5, b6, b7], CblIntEndian::Native) => {
             Some(u64::from_ne_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))
         }
         _ => None,
@@ -545,8 +673,33 @@ pub unsafe extern "C" fn CBL_OPEN_FILE(
     device: *const u8,
     file_handle: *mut u8,
 ) -> i32 {
-    let _ = (deny_mode, device);
     if access_mode.is_null() || file_handle.is_null() {
+        return -1;
+    }
+    if !deny_mode.is_null() {
+        // SAFETY: Validated non-null `deny_mode`.
+        let lock_v = unsafe { read_cbl_small_param(deny_mode, 2) };
+        if lock_v != 0 {
+            emit_cbl_file_warning(&format!(
+                "call to CBL_OPEN_FILE with wrong file_lock: {lock_v}"
+            ));
+        }
+    }
+    if !device.is_null() {
+        // SAFETY: Validated non-null `device`.
+        let dev_v = unsafe { read_cbl_small_param(device, 3) };
+        if dev_v != 0 {
+            emit_cbl_file_warning(&format!(
+                "call to CBL_OPEN_FILE with wrong file_dev: {dev_v}"
+            ));
+        }
+    }
+    // SAFETY: Validated non-null `access_mode`.
+    let mode = unsafe { read_cbl_small_param(access_mode, 1) };
+    if !matches!(mode, 1..=3) {
+        emit_cbl_file_warning(&format!(
+            "call to CBL_OPEN_FILE with wrong access mode: {mode}"
+        ));
         return -1;
     }
     let hint = active_param_len(0);
@@ -554,8 +707,7 @@ pub unsafe extern "C" fn CBL_OPEN_FILE(
     let Some(path_str) = (unsafe { extract_trimmed_text(file_name, hint) }) else {
         return 35;
     };
-    // SAFETY: Validated non-null `access_mode`.
-    let mode = unsafe { *access_mode };
+    let mapped_path = map_cbl_filename(&path_str);
     let mut opts = OpenOptions::new();
     match mode {
         1 => {
@@ -568,8 +720,10 @@ pub unsafe extern "C" fn CBL_OPEN_FILE(
             opts.read(true).write(true);
         }
     }
-    let Ok(file) = opts.open(&path_str) else {
-        return 35;
+    let file = match opts.open(&mapped_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && hint > 0 => return 0x0d39,
+        Err(_) => return 35,
     };
     let handle_id = with_c_abi_state(|st| {
         let id = st.next_file_handle;
@@ -609,23 +763,53 @@ pub unsafe extern "C" fn CBL_CREATE_FILE(
     device: *const u8,
     file_handle: *mut u8,
 ) -> i32 {
-    let _ = (access_mode, deny_mode, device);
     if file_handle.is_null() {
         return -1;
+    }
+    if !deny_mode.is_null() {
+        // SAFETY: Validated non-null `deny_mode`.
+        let lock_v = unsafe { read_cbl_small_param(deny_mode, 2) };
+        if lock_v != 0 {
+            emit_cbl_file_warning(&format!(
+                "call to CBL_CREATE_FILE with wrong file_lock: {lock_v}"
+            ));
+        }
+    }
+    if !device.is_null() {
+        // SAFETY: Validated non-null `device`.
+        let dev_v = unsafe { read_cbl_small_param(device, 3) };
+        if dev_v != 0 {
+            emit_cbl_file_warning(&format!(
+                "call to CBL_CREATE_FILE with wrong file_dev: {dev_v}"
+            ));
+        }
+    }
+    if !access_mode.is_null() {
+        // SAFETY: Validated non-null `access_mode`.
+        let mode_v = unsafe { read_cbl_small_param(access_mode, 1) };
+        if !matches!(mode_v, 1..=3) {
+            emit_cbl_file_warning(&format!(
+                "call to CBL_OPEN_FILE with wrong access mode: {mode_v}"
+            ));
+            return -1;
+        }
     }
     let hint = active_param_len(0);
     // SAFETY: Validated via `extract_trimmed_text`.
     let Some(path_str) = (unsafe { extract_trimmed_text(file_name, hint) }) else {
         return 30;
     };
-    let Ok(file) = OpenOptions::new()
+    let mapped_path = map_cbl_filename(&path_str);
+    let file = match OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(true)
-        .open(&path_str)
-    else {
-        return 30;
+        .open(&mapped_path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && hint > 0 => return 35,
+        Err(_) => return 30,
     };
     let handle_id = with_c_abi_state(|st| {
         let id = st.next_file_handle;
@@ -675,7 +859,8 @@ pub unsafe extern "C" fn CBL_READ_FILE(
         0_u8
     } else {
         // SAFETY: Validated non-null `flags`.
-        unsafe { *flags }
+        let raw_f = unsafe { *flags };
+        if raw_f == b'0' { 0_u8 } else { raw_f }
     };
     if flag_val == 128 {
         if file_offset.is_null() {
@@ -691,20 +876,31 @@ pub unsafe extern "C" fn CBL_READ_FILE(
         };
         // SAFETY: In `flags == 128` mode, `file_offset` points to an 8-byte writable size buffer.
         let out = unsafe { core::slice::from_raw_parts_mut(file_offset.cast_mut(), 8) };
-        out.copy_from_slice(&fsize.to_ne_bytes());
+        if active_param_endian(1) == CblIntEndian::BigEndian {
+            out.copy_from_slice(&fsize.to_be_bytes());
+        } else {
+            out.copy_from_slice(&fsize.to_ne_bytes());
+        }
         return 0;
     }
     let off_w = active_param_len(1);
     let cnt_w = active_param_len(2);
-    // SAFETY: Validated via `read_comp5_u64`.
-    let Some(offset) = (unsafe { read_comp5_u64(file_offset, if off_w > 0 { off_w } else { 8 }) })
+    let off_e = active_param_endian(1);
+    let cnt_e = active_param_endian(2);
+    // SAFETY: Validated via `read_cbl_u64`.
+    let Some(offset) =
+        (unsafe { read_cbl_u64(file_offset, if off_w > 0 { off_w } else { 8 }, off_e) })
     else {
         return -1;
     };
-    // SAFETY: Validated via `read_comp5_u64`.
-    let Some(req_u64) =
-        (unsafe { read_comp5_u64(byte_count.cast_const(), if cnt_w > 0 { cnt_w } else { 4 }) })
-    else {
+    // SAFETY: Validated via `read_cbl_u64`.
+    let Some(req_u64) = (unsafe {
+        read_cbl_u64(
+            byte_count.cast_const(),
+            if cnt_w > 0 { cnt_w } else { 4 },
+            cnt_e,
+        )
+    }) else {
         return -1;
     };
     let req_len = usize::try_from(req_u64).unwrap_or(0);
@@ -760,13 +956,17 @@ pub unsafe extern "C" fn CBL_WRITE_FILE(
     };
     let off_w = active_param_len(1);
     let cnt_w = active_param_len(2);
-    // SAFETY: Validated via `read_comp5_u64`.
-    let Some(offset) = (unsafe { read_comp5_u64(file_offset, if off_w > 0 { off_w } else { 8 }) })
+    let off_e = active_param_endian(1);
+    let cnt_e = active_param_endian(2);
+    // SAFETY: Validated via `read_cbl_u64`.
+    let Some(offset) =
+        (unsafe { read_cbl_u64(file_offset, if off_w > 0 { off_w } else { 8 }, off_e) })
     else {
         return -1;
     };
-    // SAFETY: Validated via `read_comp5_u64`.
-    let Some(cnt_u64) = (unsafe { read_comp5_u64(byte_count, if cnt_w > 0 { cnt_w } else { 4 }) })
+    // SAFETY: Validated via `read_cbl_u64`.
+    let Some(cnt_u64) =
+        (unsafe { read_cbl_u64(byte_count, if cnt_w > 0 { cnt_w } else { 4 }, cnt_e) })
     else {
         return -1;
     };
@@ -774,7 +974,8 @@ pub unsafe extern "C" fn CBL_WRITE_FILE(
         0_u8
     } else {
         // SAFETY: Validated non-null `flags`.
-        unsafe { *flags }
+        let raw_f = unsafe { *flags };
+        if raw_f == b'0' { 0_u8 } else { raw_f }
     };
     let write_len = usize::try_from(cnt_u64).unwrap_or(0);
     if write_len > 0 && buffer.is_null() {
@@ -887,10 +1088,11 @@ pub unsafe extern "C" fn CBL_DELETE_FILE(file_name: *const u8) -> i32 {
     let Some(path_str) = (unsafe { extract_trimmed_text(file_name, hint) }) else {
         return -1;
     };
-    if fs::remove_file(&path_str).is_ok() {
-        0
-    } else {
-        -1
+    let mapped_path = map_cbl_filename(&path_str);
+    match fs::remove_file(&mapped_path) {
+        Ok(()) => 0,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && hint > 0 => 0x0d39,
+        Err(_) => -1,
     }
 }
 
@@ -921,7 +1123,13 @@ pub unsafe extern "C" fn CBL_COPY_FILE(src_name: *const u8, dst_name: *const u8)
     }) else {
         return -1;
     };
-    if fs::copy(&src, &dst).is_ok() { 0 } else { -1 }
+    let m_src = map_cbl_filename(&src);
+    let m_dst = map_cbl_filename(&dst);
+    if fs::copy(&m_src, &m_dst).is_ok() {
+        0
+    } else {
+        -1
+    }
 }
 
 /// Checks whether `file_name` exists and populates optional 24-byte `file_details` (`CBL_CHECK_FILE_EXIST`).
@@ -945,7 +1153,8 @@ pub unsafe extern "C" fn CBL_CHECK_FILE_EXIST(file_name: *const u8, file_details
     let Some(path_str) = (unsafe { extract_trimmed_text(file_name, hint) }) else {
         return 35;
     };
-    let Ok(meta) = fs::metadata(&path_str) else {
+    let mapped_path = map_cbl_filename(&path_str);
+    let Ok(meta) = fs::metadata(&mapped_path) else {
         return 35;
     };
     if !file_details.is_null() {
@@ -999,7 +1208,9 @@ pub unsafe extern "C" fn CBL_RENAME_FILE(old_name: *const u8, new_name: *const u
     }) else {
         return -1;
     };
-    if fs::rename(&old_p, &new_p).is_ok() {
+    let m_old = map_cbl_filename(&old_p);
+    let m_new = map_cbl_filename(&new_p);
+    if fs::rename(&m_old, &m_new).is_ok() {
         0
     } else {
         -1
@@ -1819,7 +2030,7 @@ pub unsafe fn dispatch_builtin_from_call_invoke(
                 }
             }
         }
-        "CBL_GC_SET_SCR_SIZE" => {
+        "CBL_GC_SET_SCR_SIZE" | "CBL_GET_CURRENT_DIR" => {
             for idx in [0_usize, 1_usize] {
                 if let Some(slot) = norm_args.get_mut(idx) {
                     // SAFETY: Forwarded from `coblang_rt_call_invoke` caller preconditions.
@@ -1910,6 +2121,7 @@ pub unsafe fn try_dispatch_builtin_with_meta(
                 module_name: upper.clone(),
                 param_ptrs: args.to_vec(),
                 param_sizes: sizes.to_vec(),
+                param_constants: be_flags.to_vec(),
                 ..crate::ActiveModuleFrame::default()
             });
         });
@@ -1983,6 +2195,10 @@ unsafe fn dispatch_extended_builtin_with_meta(
         match upper {
             "CBL_GC_FORK" => Some(CBL_GC_FORK()),
             "CBL_GC_WAITPID" => Some(waitpid_sized(a0 as *const u8, sz0, be0)),
+            "CBL_OC_DUMP" => {
+                let dump_len = if a1 > 0 { a1 } else { sz0 };
+                Some(CBL_OC_DUMP(a0 as *const u8, dump_len))
+            }
             "CBL_GC_HOSTED" | "CBL_OC_HOSTED" => Some(hosted_with_sizes(
                 a0 as *mut u8,
                 sz0,
@@ -2015,6 +2231,43 @@ unsafe fn dispatch_extended_builtin_with_meta(
                 Some(crate::screen_abi::CBL_GC_SET_SCR_SIZE(r, c))
             }
             "CBL_GET_CSR_POS" => Some(crate::screen_abi::CBL_GET_CSR_POS(a0 as *mut u8)),
+            "CBL_OPEN_FILE" => Some(CBL_OPEN_FILE(
+                a0 as *const u8,
+                a1 as *const u8,
+                args.get(2).copied().unwrap_or(0) as *const u8,
+                args.get(3).copied().unwrap_or(0) as *const u8,
+                args.get(4).copied().unwrap_or(0) as *mut u8,
+            )),
+            "CBL_CREATE_FILE" => Some(CBL_CREATE_FILE(
+                a0 as *const u8,
+                a1 as *const u8,
+                args.get(2).copied().unwrap_or(0) as *const u8,
+                args.get(3).copied().unwrap_or(0) as *const u8,
+                args.get(4).copied().unwrap_or(0) as *mut u8,
+            )),
+            "CBL_READ_FILE" => Some(CBL_READ_FILE(
+                a0 as *const u8,
+                a1 as *const u8,
+                args.get(2).copied().unwrap_or(0) as *mut u8,
+                args.get(3).copied().unwrap_or(0) as *const u8,
+                args.get(4).copied().unwrap_or(0) as *mut u8,
+            )),
+            "CBL_WRITE_FILE" => Some(CBL_WRITE_FILE(
+                a0 as *const u8,
+                a1 as *const u8,
+                args.get(2).copied().unwrap_or(0) as *const u8,
+                args.get(3).copied().unwrap_or(0) as *const u8,
+                args.get(4).copied().unwrap_or(0) as *const u8,
+            )),
+            "CBL_CLOSE_FILE" => Some(CBL_CLOSE_FILE(a0 as *const u8)),
+            "CBL_FLUSH_FILE" => Some(CBL_FLUSH_FILE(a0 as *const u8)),
+            "CBL_DELETE_FILE" => Some(CBL_DELETE_FILE(a0 as *const u8)),
+            "CBL_COPY_FILE" => Some(CBL_COPY_FILE(a0 as *const u8, a1 as *const u8)),
+            "CBL_CHECK_FILE_EXIST" => Some(CBL_CHECK_FILE_EXIST(a0 as *const u8, a1 as *mut u8)),
+            "CBL_RENAME_FILE" => Some(CBL_RENAME_FILE(a0 as *const u8, a1 as *const u8)),
+            "CBL_CHANGE_DIR" => Some(CBL_CHANGE_DIR(a0 as *const u8)),
+            "CBL_CREATE_DIR" => Some(CBL_CREATE_DIR(a0 as *const u8)),
+            "CBL_DELETE_DIR" => Some(CBL_DELETE_DIR(a0 as *const u8)),
             other => dispatch_posix_or_extfh_builtin(other, args, sizes),
         }
     }
@@ -2346,6 +2599,77 @@ pub unsafe extern "C" fn CBL_FREE_MEM(mem_ptr: *mut u8) -> i32 {
 pub fn try_dispatch_builtin_c_abi(name: &str, args: &[usize]) -> Option<i32> {
     // SAFETY: `cob_call` caller guarantees argument words match the target built-in subroutine's C-ABI contract.
     unsafe { try_dispatch_builtin_with_meta(name, args, &[], &[]) }
+}
+
+/// Formats and writes a `GnuCOBOL`-compatible 16-byte-per-row hex/ASCII memory dump to `stderr` (`CBL_OC_DUMP`).
+///
+/// # Arguments
+///
+/// * `data_ptr` - Pointer to buffer to dump (may be null, which prints a null-address notice).
+/// * `byte_len` - Number of bytes in `data_ptr` to dump.
+///
+/// # Safety
+///
+/// When `!data_ptr.is_null()` and `byte_len > 0`, `data_ptr` must reference `byte_len` readable bytes.
+#[unsafe(no_mangle)]
+#[expect(
+    unsafe_code,
+    reason = "Exported clean-room `CBL_OC_DUMP` C-ABI symbol."
+)]
+pub unsafe extern "C" fn CBL_OC_DUMP(data_ptr: *const u8, byte_len: usize) -> i32 {
+    if data_ptr.is_null() {
+        eprintln!();
+        eprintln!("Address of dump is NULL");
+        eprintln!();
+        return 0;
+    }
+    if byte_len == 0 {
+        return 0;
+    }
+    // SAFETY: Non-null `data_ptr` and positive `byte_len` guaranteed readable by caller.
+    let bytes = unsafe { core::slice::from_raw_parts(data_ptr, byte_len) };
+    let spc_as_dot = with_global_runtime(|rt| rt.lookup_env("OC_DUMP_SPC"))
+        .is_some_and(|v| matches!(v.trim(), "N" | "n" | "0"));
+    cbl_oc_dump_slice(bytes, spc_as_dot);
+    0
+}
+
+/// Renders `bytes` in `CBL_OC_DUMP` 16-byte hex + printable ASCII rows to `stderr`.
+///
+/// # Arguments
+///
+/// * `bytes` - Non-empty byte slice to render.
+/// * `spc_as_dot` - When `true` (`OC_DUMP_SPC=N`), renders `0x20` as `'.'` instead of `' '`.
+fn cbl_oc_dump_slice(bytes: &[u8], spc_as_dot: bool) {
+    use std::fmt::Write as _;
+    let mut out = String::from(
+        "Offset  HEX-- -- -- -5 -- -- -- -- 10 -- -- -- -- 15 --   CHARS----1----5-\n",
+    );
+    let mut offset = 0_usize;
+    while offset < bytes.len() {
+        let _ = write!(out, "{offset:06}  ");
+        let mut chars_col = String::with_capacity(16);
+        for col in 0..16_usize {
+            if let Some(&b) = bytes.get(offset + col) {
+                let _ = write!(out, "{b:02x} ");
+                let ch = if (0x21..=0x7e).contains(&b) {
+                    char::from(b)
+                } else if b == b' ' && !spc_as_dot {
+                    ' '
+                } else {
+                    '.'
+                };
+                chars_col.push(ch);
+            } else {
+                out.push_str("   ");
+            }
+        }
+        out.push_str("  ");
+        out.push_str(&chars_col);
+        out.push('\n');
+        offset += 16;
+    }
+    eprint!("{out}");
 }
 
 /// Flushes streams and forks the current POSIX process (`CBL_GC_FORK`).
@@ -3417,7 +3741,13 @@ pub unsafe fn exit_proc_with_sizes(
             }
         }
         2 => {
-            let Some(&(_, prio)) = st.exit_procs.iter().find(|&&(a, _)| a == code_addr) else {
+            let Some((_, prio)) = st
+                .exit_procs
+                .iter()
+                .copied()
+                .find(|&(a, _)| a == code_addr)
+                .or_else(|| st.active_exit_proc.filter(|&(a, _)| a == code_addr))
+            else {
                 return -1;
             };
             if has_prio_byte {

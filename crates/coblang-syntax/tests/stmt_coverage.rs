@@ -361,7 +361,7 @@ fn exit_stop_call_invoke_and_exception_verbs_coverage() -> Result<()> {
     assert!(stmts.iter().any(|s| matches!(
         s,
         Stmt::Stop {
-            kind: StopKind::Literal(_),
+            kind: StopKind::Literal { .. },
             ..
         }
     )));
@@ -451,6 +451,7 @@ fn sort_merge_memory_and_data_manipulation_verbs_coverage() -> Result<()> {
         "    MOVE 1 B.\n",
         r#"    INITIALIZE A B WITH FILLER ALL TO VALUE REPLACING ALPHANUMERIC DATA BY "X" DEFAULT +.
 "#,
+        "    INITIALIZE A WITH FILLER ALL TO VALUE.\n",
         "    INITIALIZE A THEN TO DEFAULT.\n",
         r#"    SET IX1 TO 1 IX1 UP BY 1 IX2 DOWN BY 2 C88 TO TRUE C89 TO FALSE SW0 TO ON SW1 TO OFF FP TO ENTRY "s" +
 "#,
@@ -622,6 +623,10 @@ fn remaining_stmt_branch_coverage() -> Result<()> {
             "    STOP RUN NORMAL.\u{000a}",
             "    STOP RUN NORMAL STATUS 0.\u{000a}",
         ),
+        SourceFormat::Free,
+    )?;
+    let _ = parse_stmt_prog(
+        "P0.\u{000a}    DISPLAY X\u{000a}P1.\u{000a}    STOP RUN.\u{000a}",
         SourceFormat::Free,
     )?;
     Ok(())

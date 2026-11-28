@@ -300,18 +300,8 @@ fn estimate_entry_hir_type(
     dialect: &DialectConfig,
     interner: &SymbolInterner,
 ) -> HirType {
-    let sn = &func.environment.configuration.special_names;
-    let currency_symbol = sn
-        .currency_signs
-        .first()
-        .and_then(|cs| cs.picture_symbol.or(Some(cs.sign_literal)))
-        .and_then(|sym| interner.resolve_original(sym).ok())
-        .and_then(|s| s.chars().next())
-        .unwrap_or('$');
-    let pic_ctx = PictureContext {
-        decimal_point: sn.decimal_point,
-        currency_symbol,
-    };
+    let pic_ctx =
+        PictureContext::from_special_names(&func.environment.configuration.special_names, interner);
     let pic_pair = entry
         .picture
         .and_then(|(sym, sp)| interner.resolve_original(sym).ok().map(|raw| (raw, sp)));
@@ -1062,7 +1052,18 @@ fn append_intrinsic_dialect_markers(
             .unwrap_or(ctx.unit_name);
         hir_args.push(HirM12Arg::Keyword(eb_sym));
     }
-    if ctx.dialect.base_dialect == coblang_common::Dialect::Cobol2023 {
+    if ctx.dialect.base_dialect == coblang_common::Dialect::Cobol2023
+        && matches!(
+            intr_kind,
+            ResolvedIntrinsicKind::Core(
+                IntrinsicId::Sqrt
+                    | IntrinsicId::FormattedTime
+                    | IntrinsicId::FormattedDatetime
+                    | IntrinsicId::ExceptionStatement
+                    | IntrinsicId::ExceptionStatus
+            )
+        )
+    {
         let iso_sym = ctx.interner.intern("__ISO2023__").unwrap_or(ctx.unit_name);
         hir_args.push(HirM12Arg::Keyword(iso_sym));
     }
@@ -1144,6 +1145,23 @@ fn lower_single_intrinsic_arg(
     }
 
     if let Some(kw_sym) = try_extract_intrinsic_keyword(intr_kind, idx, expr, ctx) {
+        if ctx.interner.resolve_canonical(kw_sym).ok() == Some("SYSTEM-OFFSET")
+            && matches!(
+                (intr_kind, idx),
+                (ResolvedIntrinsicKind::Core(IntrinsicId::FormattedTime), 3)
+                    | (
+                        ResolvedIntrinsicKind::Core(IntrinsicId::FormattedDatetime),
+                        4
+                    )
+            )
+            && !matches!(out.last(), Some(HirM12Arg::Omitted))
+        {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0008TypeMismatch,
+                Some(expr.span()),
+                String::from("cannot specify offset and SYSTEM-OFFSET at the same time"),
+            ));
+        }
         out.push(HirM12Arg::Keyword(kw_sym));
         return;
     }
@@ -1329,8 +1347,8 @@ fn try_extract_intrinsic_keyword(
             matches!(word, "ANYCASE" | "FIRST" | "LAST")
         }
         (ResolvedIntrinsicKind::Core(IntrinsicId::FormattedCurrentDate), 1)
-        | (ResolvedIntrinsicKind::Core(IntrinsicId::FormattedTime), 2)
-        | (ResolvedIntrinsicKind::Core(IntrinsicId::FormattedDatetime), 3) => {
+        | (ResolvedIntrinsicKind::Core(IntrinsicId::FormattedTime), 2 | 3)
+        | (ResolvedIntrinsicKind::Core(IntrinsicId::FormattedDatetime), 3 | 4) => {
             word == "SYSTEM-OFFSET"
         }
         (ResolvedIntrinsicKind::Core(IntrinsicId::Length | IntrinsicId::ByteLength), 1) => {
@@ -1575,6 +1593,10 @@ fn lower_length_target_arg(
 /// * `char_units` - `true` for `FUNCTION LENGTH`, `false` for `FUNCTION BYTE-LENGTH`.
 /// * `span` - Call site span.
 /// * `ctx` - Active [`UnitLowerCtx`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "Walks subordinate OCCURS DEPENDING ON members and IBM table strides in one pass."
+)]
 fn try_build_odo_group_length_probe(
     item_id: coblang_common::DataItemId,
     char_units: bool,
@@ -1628,39 +1650,69 @@ fn try_build_odo_group_length_probe(
     if grp.children.is_empty() {
         return None;
     }
-    for &cid in &grp.children {
-        let child = ctx.layout.items.get(cid.as_u32() as usize)?;
-        if let Some(first_dim) = child.dimensions.first()
-            && let Some(dep_id) = first_dim.depending_on
-        {
-            let dep_item = ctx.layout.items.get(dep_id.as_u32() as usize)?;
-            let prefix_bytes = child
-                .byte_offset
-                .as_u32()
-                .saturating_sub(grp.byte_offset.as_u32());
-            let mut stride = first_dim.element_byte_stride;
-            let mut base = prefix_bytes;
-            if char_units && matches!(child.ty.category(), DataCategory::National) {
-                stride /= 2;
-                base /= 2;
+    let has_nat_odo_child = char_units
+        && grp.children.iter().any(|&cid| {
+            ctx.layout
+                .items
+                .get(cid.as_u32() as usize)
+                .is_some_and(|ch| {
+                    matches!(ch.ty.category(), DataCategory::National)
+                        && ch
+                            .dimensions
+                            .first()
+                            .is_some_and(|d| d.depending_on.is_some())
+                })
+        });
+    if !has_nat_odo_child {
+        return matches!(
+            grp.ty,
+            HirType::Group {
+                odo_presence: DynamicOdoPresence::HasDynamicOdo,
+                ..
             }
-            let odo_place = HirPlace {
-                item: dep_id,
-                static_offset: dep_item.byte_offset,
+        )
+        .then(|| {
+            HirM12Arg::Expr(HirExpr::LengthOf(HirPlace {
+                item: item_id,
+                static_offset: grp.byte_offset,
                 subscripts: Vec::new(),
                 refmod: None,
-                effective_ty: dep_item.ty.clone(),
+                effective_ty: grp.ty.clone(),
                 check_mask: ExceptionCheckMask::NONE,
                 span,
-            };
-            return Some(HirM12Arg::OdoLengthProbe {
-                base_bytes: base,
-                odo_place,
-                elem_stride: stride,
-            });
-        }
+            }))
+        });
     }
-    None
+    grp.children.iter().find_map(|&cid| {
+        let child = ctx.layout.items.get(cid.as_u32() as usize)?;
+        let first_dim = child.dimensions.first()?;
+        let dep_id = first_dim.depending_on?;
+        let dep_item = ctx.layout.items.get(dep_id.as_u32() as usize)?;
+        let prefix_bytes = child
+            .byte_offset
+            .as_u32()
+            .saturating_sub(grp.byte_offset.as_u32());
+        let mut stride = first_dim.element_byte_stride;
+        let mut base = prefix_bytes;
+        if matches!(child.ty.category(), DataCategory::National) {
+            stride /= 2;
+            base /= 2;
+        }
+        let odo_place = HirPlace {
+            item: dep_id,
+            static_offset: dep_item.byte_offset,
+            subscripts: Vec::new(),
+            refmod: None,
+            effective_ty: dep_item.ty.clone(),
+            check_mask: ExceptionCheckMask::NONE,
+            span,
+        };
+        Some(HirM12Arg::OdoLengthProbe {
+            base_bytes: base,
+            odo_place,
+            elem_stride: stride,
+        })
+    })
 }
 
 /// Returns `true` if `intr_kind` accepts `ALL` table-slice arguments per ISO 2023.

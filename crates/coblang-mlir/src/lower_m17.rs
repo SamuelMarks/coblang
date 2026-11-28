@@ -250,7 +250,7 @@ fn format_decimal_literal_for_display(
         base = base.replace('.', &(fmt.decimal_char as char).to_string());
     }
     if fmt.display_style != coblang_hir::HirDisplayStyle::IsoPicWidth
-        && raw.trim_start().starts_with('+')
+        && (sign == coblang_hir::HirDecimalSign::Positive || raw.trim_start().starts_with('+'))
         && !base.starts_with(['+', '-'])
     {
         let mut with_plus = String::with_capacity(base.len() + 1);

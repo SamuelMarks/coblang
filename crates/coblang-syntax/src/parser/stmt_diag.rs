@@ -31,7 +31,9 @@ pub(crate) enum ConvSite {
 pub(crate) enum LeadingConvPresence {
     /// No leading convention keyword was present.
     Absent,
-    /// A leading convention keyword was consumed.
+    /// Leading `STATIC` modifier on `CALL`.
+    Static,
+    /// Leading non-static convention keyword (`DYNAMIC`, `EXTERN`, `STDCALL`, or mnemonic).
     Present,
 }
 
@@ -114,7 +116,8 @@ impl Parser<'_> {
             return LeadingConvPresence::Absent;
         };
         let kw = self.kw_str(sym);
-        let is_conv = (matches!(kw, "EXTERN" | "STDCALL" | "STATIC")
+        let is_static_kw = kw == "STATIC" && !self.declared_data_names.contains(&sym);
+        let is_conv = (matches!(kw, "EXTERN" | "STDCALL" | "STATIC" | "DYNAMIC")
             && !self.declared_data_names.contains(&sym))
             || self.call_conventions.contains(&sym);
         if !is_conv {
@@ -146,7 +149,11 @@ impl Parser<'_> {
                 String::from("overriding convention specified in ENTRY-CONVENTION"),
             ));
         }
-        LeadingConvPresence::Present
+        if is_static_kw {
+            LeadingConvPresence::Static
+        } else {
+            LeadingConvPresence::Present
+        }
     }
 
     /// Consumes an optional `[WITH] <convention> LINKAGE` clause and enforces dialect/exclusivity rules.
@@ -195,7 +202,7 @@ impl Parser<'_> {
                 String::from("overriding convention specified in ENTRY-CONVENTION"),
             ));
         }
-        if leading == LeadingConvPresence::Present {
+        if leading != LeadingConvPresence::Absent {
             self.emit_syntax_error(
                 with_span,
                 "CALL-CONVENTION and WITH LINKAGE are mutually exclusive",
@@ -397,7 +404,7 @@ impl Parser<'_> {
 
         let span = start.merge(self.current_span());
         let inspect_stmt = Stmt::Inspect {
-            target,
+            target: Expr::Data(target),
             operations,
             span,
         };
@@ -637,7 +644,7 @@ impl Parser<'_> {
                         let sec_str = self.interner.resolve_original(target.base).unwrap_or("?");
                         self.sink.emit(Diagnostic::warning(
                             DiagnosticCode::W0006GeneralWarning,
-                            WarningGroup::GotoDifferentSection,
+                            WarningGroup::GotoSection,
                             Some(*span),
                             format!("GO TO SECTION '{sec_str}'"),
                         ));

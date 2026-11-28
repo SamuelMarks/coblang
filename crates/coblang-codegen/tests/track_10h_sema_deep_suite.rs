@@ -192,6 +192,10 @@ PROCEDURE DIVISION.
 
 /// Exercises `intrinsics` `LOCALE` EBCDIC, `REPOSITORY`, `MODULE-ID`, `SUBSTITUTE`, `CONTENT-OF`, `LENGTH` multi-dim/ODO, and `NATIONAL` returns.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exercises GNU, IBM, and ISO intrinsic/repository combinations in one multi-unit test."
+)]
 fn intrinsics_locale_repository_and_multidim_length_branches() -> Result<()> {
     let gnu_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     let src_gnu = "
@@ -1244,7 +1248,7 @@ CONFIGURATION SECTION.
 SOURCE-COMPUTER. COB-CPU WITH DEBUGGING MODE.
 DATA DIVISION.
 WORKING-STORAGE SECTION.
-01 __HIDDEN PIC X(4).
+01 WS-HIDDEN PIC X(4).
 01 FILLER   PIC X(4).
 01 WS-LIVE  PIC X(4) VALUE 'ABCD'.
 PROCEDURE DIVISION.
@@ -1317,7 +1321,7 @@ IDENTIFICATION DIVISION.
 PROGRAM-ID. ALTENT.
 DATA DIVISION.
 WORKING-STORAGE SECTION.
-01 __INTERNAL PIC X(4).
+01 WS-INTERN PIC X(4).
 01 FILLER     PIC X(4).
 01 DEBUG-ITEM PIC X(8).
 01 WS-V       PIC S9(4) VALUE 1.

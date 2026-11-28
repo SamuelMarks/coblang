@@ -105,9 +105,7 @@ impl VirtualFileRegistry {
         if end > buf.len() {
             buf.resize(end, 0);
         }
-        for (dst, &src) in buf.iter_mut().skip(start).zip(data.iter()) {
-            *dst = src;
-        }
+        let _ = buf.get_mut(start..end).map(|dst| dst.copy_from_slice(data));
         VFILE_OK
     }
 

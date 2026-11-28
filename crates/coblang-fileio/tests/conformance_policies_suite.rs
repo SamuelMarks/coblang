@@ -826,9 +826,8 @@ fn assert_ls_io_rewrite_and_split(
     {
         let mut s = fb.open_stream(p_ls, StorageOpenRequest::CreateTruncateWrite)?;
         s.write_bytes(&[
-            b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'X', b'Y', 0x0A, 0x09,
-            b'a', 0x01, b'b', 0x0A, b'S', b'H', b'O', b'R', b'T', b'L', b'I', b'N', b'E', b'!',
-            0x0A,
+            b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'X', b'Y', 0x0A, b'a',
+            0x01, b'b', 0x0A, b'S', b'H', b'O', b'R', b'T', b'L', b'I', b'N', b'E', b'!', 0x0A,
         ])?;
     }
     ls.config_mut().mf_line_advancing = false;
@@ -845,7 +844,6 @@ fn assert_ls_io_rewrite_and_split(
     assert_eq!(ls.rewrite_record(b"NEW").as_bytes(), b"44");
     assert_eq!(ls.read_next().status, FileStatusKind::Success00.code());
     assert_eq!(ls.read_next().status.as_bytes(), b"09");
-    let _ = ls.read_next();
     assert_eq!(ls.read_next().status, FileStatusKind::Success00.code());
     assert_eq!(
         ls.rewrite_record(b"REPLACED  "),
@@ -884,7 +882,7 @@ fn line_sequential_varying_splits_and_fault_injection() -> Result<()> {
         let mut s = fb.open_stream(p_ls, StorageOpenRequest::CreateTruncateWrite)?;
         s.write_bytes(&[
             b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'A', b'B', 0x0A, b'a',
-            0x01, 0x0A, b'H', b'I', 0x0A,
+            0x01, 0x0A, b'H', 0x09, b'I', 0x0A,
         ])?;
     }
     ls.config_mut().record_layout =
@@ -896,7 +894,12 @@ fn line_sequential_varying_splits_and_fault_injection() -> Result<()> {
     assert_eq!(ls.read_next().status.as_bytes(), b"06");
     let _ = ls.read_next();
     assert_eq!(ls.read_next().status.as_bytes(), b"09");
-    let _ = ls.read_next();
+    let tab_expanded = ls.read_next();
+    assert_eq!(tab_expanded.status, FileStatusKind::Success00.code());
+    assert_eq!(
+        tab_expanded.record.as_deref(),
+        Some(b"H       I".as_slice())
+    );
     assert_eq!(ls.rewrite_record(b"TOOLONG").as_bytes(), b"44");
     let _ = ls.close(CloseDisposition::Normal);
 

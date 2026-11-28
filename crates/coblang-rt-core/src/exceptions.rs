@@ -2247,6 +2247,8 @@ pub struct RuntimeTraceTracker {
     last_source: String,
     /// Last `Program-Id:` header printed.
     last_module: String,
+    /// Last active 1-based line number recorded per `Program-Id` (`-ftrace` `Entry:`/`Exit:` carryover).
+    module_lines: std::collections::BTreeMap<String, u32>,
 }
 
 impl Default for RuntimeTraceTracker {
@@ -2264,6 +2266,7 @@ impl RuntimeTraceTracker {
             active: false,
             last_source: String::new(),
             last_module: String::new(),
+            module_lines: std::collections::BTreeMap::new(),
         }
     }
 
@@ -2272,6 +2275,7 @@ impl RuntimeTraceTracker {
         self.active = false;
         self.last_source.clear();
         self.last_module.clear();
+        self.module_lines.clear();
     }
 
     /// Enables runtime trace output (`READY TRACE` or `COB_SET_TRACE=Y`).
@@ -2292,13 +2296,16 @@ impl RuntimeTraceTracker {
 
     /// Formats a trace event if `self.active` is `true`, prepending `Source:` / `Program-Id:` headers on context change.
     ///
+    /// When `line == 0` (used for `-ftrace` subprogram `Exit:` and fallthrough `Entry:` events where
+    /// statement-level line tracking is inactive), reuses the module's last recorded procedure line.
+    ///
     /// # Arguments
     ///
     /// * `source_file` - Source basename (e.g. `"caller.cob"`).
     /// * `module_id` - Active `PROGRAM-ID` (e.g. `"caller"`).
-    /// * `kind` - [`TraceItemKind`] (`Entry`, `Section`, `Paragraph`, or `Statement`).
+    /// * `kind` - [`TraceItemKind`] (`Entry`, `Exit`, `Section`, `Paragraph`, or `Statement`).
     /// * `item_name` - Procedure, entry, or statement verb name.
-    /// * `line` - 1-based source line number.
+    /// * `line` - 1-based source line number (`0` to reuse the module's last recorded line).
     #[must_use]
     pub fn format_event(
         &mut self,
@@ -2308,6 +2315,15 @@ impl RuntimeTraceTracker {
         item_name: &str,
         line: u32,
     ) -> Option<String> {
+        let eff_line = if line > 0 {
+            let _ = self.module_lines.insert(String::from(module_id), line);
+            line
+        } else {
+            self.module_lines.get(module_id).copied().unwrap_or(1)
+        };
+        if kind == TraceItemKind::Exit {
+            let _ = self.module_lines.remove(module_id);
+        }
         if !self.active {
             return None;
         }
@@ -2329,7 +2345,7 @@ impl RuntimeTraceTracker {
         }
         let col12 = kind.prefix_col_12();
         let line_fmt =
-            format!("Program-Id:  {module_id:<16}{col12} {item_name:<31} Line: {line:>6}\n");
+            format!("Program-Id:  {module_id:<16}{col12} {item_name:<31} Line: {eff_line:>6}\n");
         out.push_str(&line_fmt);
         Some(out)
     }
@@ -2466,14 +2482,14 @@ pub fn format_dump_section(section: DumpSectionKind, rows: &[DumpItemRow]) -> St
     out
 }
 
-/// Formats one indented `-fdump` item line (`"01  NAME.   <NULL> address\n"` or `"05  FLD   'abc'\n"`).
+/// Formats one indented `-fdump` item line (`"01        NAME.                          <NULL> address\n"` or `"  05      FLD                           'abc'\n"`).
 ///
 /// # Arguments
 ///
 /// * `level` - COBOL hierarchy level (`1..=49` or `77`).
 /// * `name` - Data-item name.
 /// * `sub` - Optional 1-based `OCCURS` subscript.
-/// * `val_opt` - Optional formatted display value (`None` for group headers).
+/// * `val_opt` - Optional formatted display value (`None` for group headers, `Some("<ABORTED>")` on unmapped memory).
 #[must_use]
 fn format_single_dump_row(
     level: u8,
@@ -2482,16 +2498,29 @@ fn format_single_dump_row(
     val_opt: Option<&str>,
 ) -> String {
     let indent = dump_level_indent(level);
+    let lvl_col = format!("{indent}{level:02}");
     let sub_suffix = sub.map_or_else(String::new, |s| format!(" ({s})"));
     match val_opt {
-        None => format!("{indent}{level:02}  {name}{sub_suffix}.\n"),
+        None => format!("{lvl_col:<10}{name}{sub_suffix}.\n"),
         Some("<NULL> address") => {
-            let lhs = format!("{indent}{level:02}  {name}{sub_suffix}.");
-            format!("{lhs:<40} <NULL> address\n")
+            let lhs = format!("{lvl_col:<10}{name}{sub_suffix}.");
+            if lhs.len() < 41 {
+                format!("{lhs:<41}<NULL> address\n")
+            } else {
+                format!("{lhs} <NULL> address\n")
+            }
+        }
+        Some("<ABORTED>") => {
+            let lhs = format!("{lvl_col:<10}{name}{sub_suffix}");
+            format!("{lhs:<41}\n >>>> Dump of {name} aborted! <<<< !!\n**********************\n")
         }
         Some(v) => {
-            let lhs = format!("{indent}{level:02}  {name}{sub_suffix}");
-            format!("{lhs:<40} {v}\n")
+            let lhs = format!("{lvl_col:<10}{name}{sub_suffix}");
+            if lhs.len() < 41 {
+                format!("{lhs:<41}{v}\n")
+            } else {
+                format!("{lhs} {v}\n")
+            }
         }
     }
 }
@@ -2507,7 +2536,8 @@ fn format_single_dump_row(
 #[must_use]
 fn format_same_as_line(level: u8, name: &str, range_label: &str, ref_sub: u32) -> String {
     let indent = dump_level_indent(level);
-    format!("{indent}{level:02}  {name} {range_label} same as ({ref_sub})\n")
+    let lvl_col = format!("{indent}{level:02}");
+    format!("{lvl_col:<10}{name} {range_label} same as ({ref_sub})\n")
 }
 
 /// Computes leading indentation spaces for a COBOL level number in `-fdump`.
@@ -2519,6 +2549,8 @@ fn format_same_as_line(level: u8, name: &str, range_label: &str, ref_sub: u32) -
 const fn dump_level_indent(level: u8) -> &'static str {
     if level == 1 || level == 77 {
         ""
+    } else if level == 2 {
+        " "
     } else if level <= 5 {
         "  "
     } else if level <= 10 {
@@ -2558,8 +2590,36 @@ pub fn resolve_dump_destination(cob_dump_file: Option<&str>) -> DumpDestination 
     }
 }
 
+/// Formats printable ASCII `bytes` in quoted 56-character `-fdump` continuation lines.
+///
+/// # Arguments
+///
+/// * `bytes` - Printable ASCII slice (`0x20..=0x7E`).
+#[must_use]
+fn format_quoted_dump_chunks(bytes: &[u8]) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::new();
+    let mut offset = 0_usize;
+    while offset < bytes.len() {
+        let end = (offset + 56).min(bytes.len());
+        let chunk = bytes.get(offset..end).unwrap_or(&[]);
+        if offset == 0 {
+            out.push('\'');
+        } else {
+            let pos1 = offset + 1;
+            let _ = write!(out, "\n{pos1:>40}:'");
+        }
+        for &b in chunk {
+            out.push(char::from(b));
+        }
+        out.push('\'');
+        offset = end;
+    }
+    out
+}
+
 /// Formats raw alphanumeric/numeric bytes into `GnuCOBOL` `-fdump` display notation
-/// (`ALL SPACES`, `ALL ZEROES`, `LOW-VALUES`, `HIGH-VALUES`, `'text'`, or `0x...` hex).
+/// (`ALL SPACES`, `ALL ZEROES`, `ALL LOW-VALUES`, `ALL HIGH-VALUES`, `'text'`, or `0x...` hex).
 ///
 /// # Arguments
 ///
@@ -2573,20 +2633,34 @@ pub fn format_dump_raw_bytes(bytes: &[u8]) -> String {
     if bytes.len() > 1 && bytes.iter().all(|&b| b == b' ') {
         return String::from("ALL SPACES");
     }
-    if bytes.len() > 1 && bytes.iter().all(|&b| b == 0) {
-        return String::from("LOW-VALUES");
+    if bytes.len() > 1 && bytes.iter().all(|&b| b == b'0') {
+        return String::from("ALL ZEROES");
     }
-    if bytes.len() > 1 && bytes.iter().all(|&b| b == 0xFF) {
-        return String::from("HIGH-VALUES");
+    if bytes.iter().all(|&b| b == 0) {
+        return if bytes.len() > 1 {
+            String::from("ALL LOW-VALUES")
+        } else {
+            String::from("LOW-VALUE")
+        };
+    }
+    if bytes.iter().all(|&b| b == 0xFF) {
+        return if bytes.len() > 1 {
+            String::from("ALL HIGH-VALUES")
+        } else {
+            String::from("HIGH-VALUE")
+        };
     }
     if bytes.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
-        let mut out = String::with_capacity(bytes.len() + 2);
-        out.push('\'');
-        for &b in bytes {
-            out.push(char::from(b));
+        return format_quoted_dump_chunks(bytes);
+    }
+    let non_nul_len = bytes.iter().rposition(|&b| b != 0).map_or(0, |idx| idx + 1);
+    if bytes.len() - non_nul_len >= 2 {
+        let prefix = bytes.get(..non_nul_len).unwrap_or(&[]);
+        if prefix.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+            let mut out = format_quoted_dump_chunks(prefix);
+            out.push_str("\n                                  trailing LOW-VALUES");
+            return out;
         }
-        out.push('\'');
-        return out;
     }
     let mut hex = String::with_capacity(2 + bytes.len() * 2);
     hex.push_str("0x");
@@ -2645,16 +2719,26 @@ pub fn format_cob_stacktrace(frames: &[DumpStackFrame], started_by: &str) -> Str
         } else {
             frame.last_verb.as_str()
         };
-        let _ = writeln!(
-            out,
-            " Last statement of \"{}\" was {verb}",
-            frame.module_name
-        );
-        for (proc_lbl, file, line) in &frame.locations {
-            if proc_lbl.is_empty() {
-                let _ = writeln!(out, "        at {file}:{line}");
-            } else {
-                let _ = writeln!(out, "        {proc_lbl} at {file}:{line}");
+        if let [(proc_lbl, file, line)] = frame.locations.as_slice()
+            && proc_lbl.is_empty()
+        {
+            let _ = writeln!(
+                out,
+                " Last statement of \"{}\" was {verb} at line {line} of {file}",
+                frame.module_name
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                " Last statement of \"{}\" was {verb}",
+                frame.module_name
+            );
+            for (proc_lbl, file, line) in &frame.locations {
+                if proc_lbl.is_empty() {
+                    let _ = writeln!(out, "\tat {file}:{line}");
+                } else {
+                    let _ = writeln!(out, "\t{proc_lbl} at {file}:{line}");
+                }
             }
         }
         let ent = if frame.entry_name.is_empty() {
@@ -2664,7 +2748,7 @@ pub fn format_cob_stacktrace(frames: &[DumpStackFrame], started_by: &str) -> Str
         };
         let _ = writeln!(
             out,
-            "        ENTRY {ent} at {}:{}",
+            "\tENTRY {ent} at {}:{}",
             frame.entry_file, frame.entry_line
         );
     }
@@ -2709,6 +2793,11 @@ pub fn format_module_dump_report(
                 out.push('\n');
             }
         }
+        let _ = writeln!(
+            out,
+            "END OF DUMP - {}\n**********************\n",
+            m.program_id
+        );
     }
     out
 }
@@ -2721,7 +2810,7 @@ pub const MEMORY_CHECK_CANARY: [u8; 8] = [0xC0, 0xB1, 0xA4, 0x6D, 0x5A, 0x5A, 0x
 /// # Arguments
 ///
 /// * `module_id` - Enclosing `PROGRAM-ID`.
-/// * `item_name` - Guarded data-item name preceding the canary.
+/// * `item_name` - Guarded data-item name preceding the canary (`""` or `"*"` for pointer-only checks).
 /// * `source_file` - Source filename at check site.
 /// * `line` - 1-based source line at check site.
 /// * `actual` - Live canary bytes read from storage.
@@ -2733,11 +2822,16 @@ pub fn verify_memory_canary(
     line: u32,
     actual: &[u8],
 ) -> Option<String> {
+    let _ = module_id;
     if actual == MEMORY_CHECK_CANARY {
         None
+    } else if item_name.is_empty() || item_name == "*" {
+        Some(format!(
+            "libcob: {source_file}:{line}: error: memory violation detected after CALL\n"
+        ))
     } else {
         Some(format!(
-            "libcob: {source_file}:{line}: error: memory corruption detected after '{item_name}' in '{module_id}'\n"
+            "libcob: {source_file}:{line}: error: memory violation detected for '{item_name}' after CALL\n"
         ))
     }
 }
@@ -2933,6 +3027,32 @@ impl RuntimeProfiler {
     #[must_use]
     pub fn top_frame_id(&self) -> Option<ProfileFrameId> {
         self.active_stack.last().map(|&(fid, _)| fid)
+    }
+
+    /// Returns the [`ProfileNodeKind`] and `module_id` of the innermost frame on `active_stack`, if any.
+    #[must_use]
+    pub fn top_frame_kind_and_module(&self) -> Option<(ProfileNodeKind, &str)> {
+        let fid = self.top_frame_id()?;
+        let meta = self.frames.get(fid.as_u32() as usize)?;
+        Some((meta.kind, meta.module_id.as_str()))
+    }
+
+    /// Returns the 1-based declaration line of a registered `Section` frame in `module_id`, if present.
+    ///
+    /// # Arguments
+    ///
+    /// * `module_id` - Enclosing `PROGRAM-ID` (`%m`).
+    /// * `section_name` - Registered `SECTION` name (`%s`).
+    #[must_use]
+    pub fn section_decl_line(&self, module_id: &str, section_name: &str) -> Option<u32> {
+        self.frames
+            .iter()
+            .find(|f| {
+                f.kind == ProfileNodeKind::Section
+                    && f.module_id == module_id
+                    && f.section_name == section_name
+            })
+            .map(|f| f.line)
     }
 
     /// Configures the maximum call-stack depth (`COB_PROF_MAX_DEPTH`).
@@ -3161,13 +3281,21 @@ impl RuntimeProfiler {
         }
     }
 
-    /// Credits `elapsed` nanoseconds to `top_id` and (when `top_id` is a `Paragraph`) to its parent `Section`.
+    /// Credits `elapsed` nanoseconds to `top_id` and (when `top_id` is a `Paragraph`) to its parent `Section`,
+    /// skipping recursive inner activations while an outer activation of `top_id` remains on `active_stack`.
     ///
     /// # Arguments
     ///
     /// * `top_id` - Completed [`ProfileFrameId`].
     /// * `elapsed` - Elapsed nanoseconds.
     fn credit_elapsed_to_frame_and_section(&mut self, top_id: ProfileFrameId, elapsed: u64) {
+        if self
+            .active_stack
+            .iter()
+            .any(|&(anc_id, _)| anc_id == top_id)
+        {
+            return;
+        }
         let mut parent_sec: Option<(String, String)> = None;
         if let Some(meta) = self.frames.get_mut(top_id.as_u32() as usize) {
             meta.total_ticks = meta.total_ticks.saturating_add(elapsed);
@@ -3358,4 +3486,163 @@ fn expand_prof_template_row(fmt_str: &str, f: &ProfileFrameMeta, pid: u32) -> St
         }
     }
     out
+}
+
+/// Unit tests for exception state formatting, `-fdump` output, and stacktrace rendering.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies `-fdump` raw byte, row, section, stacktrace, and module dump formatting (`0149`/`0150`/`0152`).
+    #[test]
+    fn dump_and_stacktrace_formatting_rules() {
+        assert_eq!(format_dump_raw_bytes(b""), "''");
+        assert_eq!(format_dump_raw_bytes(b"   "), "ALL SPACES");
+        assert_eq!(format_dump_raw_bytes(b"00"), "ALL ZEROES");
+        assert_eq!(format_dump_raw_bytes(&[0]), "LOW-VALUE");
+        assert_eq!(format_dump_raw_bytes(&[0, 0]), "ALL LOW-VALUES");
+        assert_eq!(format_dump_raw_bytes(&[0xFF]), "HIGH-VALUE");
+        assert_eq!(format_dump_raw_bytes(&[0xFF, 0xFF]), "ALL HIGH-VALUES");
+        assert_eq!(format_dump_raw_bytes(b"ABC"), "'ABC'");
+        let long_txt =
+            b"Quick brown fox jumped over the dog              Quick brown fox jumped over the dog";
+        let wrapped = format_dump_raw_bytes(long_txt);
+        assert!(wrapped.contains("57:'rown fox jumped over the dog'"));
+        let mut with_nuls = b"Quick brown fox".to_vec();
+        with_nuls.extend_from_slice(&[0, 0, 0]);
+        assert!(format_dump_raw_bytes(&with_nuls).contains("trailing LOW-VALUES"));
+        assert_eq!(format_dump_raw_bytes(&[0x01, 0x02]), "0x0102");
+
+        let rows = vec![
+            DumpItemRow {
+                level: 1,
+                name: String::from("GRP"),
+                subscript: None,
+                formatted_value: None,
+            },
+            DumpItemRow {
+                level: 2,
+                name: String::from("SUB2"),
+                subscript: None,
+                formatted_value: Some(String::from("'A'")),
+            },
+            DumpItemRow {
+                level: 5,
+                name: String::from("PTR-NULL"),
+                subscript: None,
+                formatted_value: Some(String::from("<NULL> address")),
+            },
+            DumpItemRow {
+                level: 10,
+                name: String::from("VERY-LONG-DATA-ITEM-NAME-EXCEEDING-FORTY-COLUMNS"),
+                subscript: None,
+                formatted_value: Some(String::from("<NULL> address")),
+            },
+            DumpItemRow {
+                level: 15,
+                name: String::from("VERY-LONG-DATA-ITEM-NAME-EXCEEDING-FORTY-COLUMNS-VAL"),
+                subscript: Some(1),
+                formatted_value: Some(String::from("'Z'")),
+            },
+            DumpItemRow {
+                level: 1,
+                name: String::from("TSP-RECORD"),
+                subscript: None,
+                formatted_value: Some(String::from("<ABORTED>")),
+            },
+        ];
+        let sec_txt = format_dump_section(DumpSectionKind::Linkage, &rows);
+        assert!(sec_txt.contains(" >>>> Dump of TSP-RECORD aborted! <<<< !!"));
+
+        let frames = vec![
+            DumpStackFrame {
+                module_name: String::from("prog"),
+                entry_name: String::from("prog"),
+                entry_file: String::from("prog.cob"),
+                entry_line: 91,
+                last_verb: String::from("CALL"),
+                locations: vec![
+                    (String::from("CALL-IT"), String::from("prog.cob"), 135),
+                    (String::new(), String::from("prog.cob"), 99),
+                ],
+            },
+            DumpStackFrame {
+                module_name: String::from("sub2"),
+                entry_name: String::new(),
+                entry_file: String::from("prog.cob"),
+                entry_line: 238,
+                last_verb: String::new(),
+                locations: vec![(String::new(), String::from("cpyabrt"), 4)],
+            },
+        ];
+        let st_txt = format_cob_stacktrace(&frames, "./prog");
+        assert!(st_txt.contains("Last statement of \"sub2\" was STATEMENT at line 4 of cpyabrt"));
+        assert!(st_txt.contains("\tCALL-IT at prog.cob:135"));
+        assert!(st_txt.contains("Started by ./prog"));
+
+        let report = format_module_dump_report(
+            "signal SIGSEGV",
+            &st_txt,
+            &[RenderedModuleDump {
+                program_id: String::from("sub2"),
+                source_file: String::from("prog.cob"),
+                compile_time: String::from("Jan 25 2002 12:00:00"),
+                sections: vec![(DumpSectionKind::Linkage, rows)],
+            }],
+        );
+        assert!(report.contains("END OF DUMP - sub2\n**********************\n\n"));
+    }
+
+    /// Verifies `verify_memory_canary` (`0210`) and recursive `RuntimeProfiler` (`0218`/`0219`/`0220`).
+    #[test]
+    fn memory_canary_and_recursive_profiler_semantics() {
+        assert_eq!(
+            verify_memory_canary("caller", "var", "caller.cob", 30, &MEMORY_CHECK_CANARY),
+            None
+        );
+        assert_eq!(
+            verify_memory_canary("caller", "var", "caller.cob", 30, &[0; 8]).as_deref(),
+            Some("libcob: caller.cob:30: error: memory violation detected for 'var' after CALL\n")
+        );
+        assert_eq!(
+            verify_memory_canary("caller", "", "caller.cob", 30, &[0; 8]).as_deref(),
+            Some("libcob: caller.cob:30: error: memory violation detected after CALL\n")
+        );
+        assert_eq!(
+            verify_memory_canary("caller", "*", "caller.cob", 30, &[0; 8]).as_deref(),
+            Some("libcob: caller.cob:30: error: memory violation detected after CALL\n")
+        );
+
+        let mut prof = RuntimeProfiler::new();
+        assert_eq!(prof.top_frame_kind_and_module(), None);
+        let mod_f = prof.register_frame("prog", "prog", "prog.cob", 5, ProfileNodeKind::Module);
+        let sec_f = prof.register_frame("prog", "INSIDE", "prog.cob", 18, ProfileNodeKind::Section);
+        assert_eq!(prof.section_decl_line("prog", "INSIDE"), Some(18));
+        assert_eq!(prof.section_decl_line("prog", "NONE"), None);
+        let par_f = prof.register_full_frame(ProfileFrameSpec {
+            module_id: "prog",
+            section_name: "INSIDE",
+            paragraph_name: "ITER",
+            entry_name: "",
+            source_file: "prog.cob",
+            line: 21,
+            kind: ProfileNodeKind::Paragraph,
+        });
+        assert!(prof.enter_frame_tick(mod_f, "prog.cob", 5).is_ok());
+        assert_eq!(
+            prof.top_frame_kind_and_module(),
+            Some((ProfileNodeKind::Module, "prog"))
+        );
+        prof.record_hit(sec_f);
+        assert!(prof.enter_frame_tick(par_f, "prog.cob", 21).is_ok());
+        // Recursive inner activation of `par_f` should NOT double-credit `ITER` or `INSIDE`:
+        assert!(prof.enter_frame_tick(par_f, "prog.cob", 21).is_ok());
+        assert!(prof.pop_top_frame_tick());
+        assert!(prof.pop_top_frame_tick());
+        prof.leave_frame_tick(mod_f);
+        let csv = prof.render_csv_formatted(None, 1);
+        // Outer `par_f` entered at 1ms, inner entered at 2ms, inner popped at 3ms (skipped!), outer popped at 4ms -> 4 - 1 = 3ms:
+        assert!(csv.contains("prog,INSIDE,ITER,,prog.cob:21,PARAGRAPH,3000000,0.003 s,2"));
+        assert!(csv.contains("prog,INSIDE,,,prog.cob:18,SECTION,3000000,0.003 s,1"));
+    }
 }

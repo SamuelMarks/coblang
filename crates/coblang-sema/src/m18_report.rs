@@ -676,21 +676,14 @@ fn validate_report_unit_fd_clauses(
         return;
     }
     for fd in &data.file_section {
-        if let Some(sp) = fd.label_records_span {
-            if base == Dialect::MicroFocus {
-                ctx.sink.emit(Diagnostic::warning(
-                    DiagnosticCode::W0006GeneralWarning,
-                    WarningGroup::Obsolete,
-                    Some(sp),
-                    String::from("`LABEL RECORDS` is obsolete in Micro Focus COBOL"),
-                ));
-            } else {
-                ctx.sink.emit(Diagnostic::error(
-                    DiagnosticCode::E0003Syntax,
-                    Some(sp),
-                    String::from("`LABEL RECORDS` is deleted in COBOL 2002"),
-                ));
-            }
+        if let Some(sp) = fd.label_records_span
+            && base == Dialect::Cobol2002
+        {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0003Syntax,
+                Some(sp),
+                String::from("`LABEL RECORDS` is deleted in COBOL 2002"),
+            ));
         }
         if let Some(sp) = fd.record_clause_span
             && base == Dialect::MicroFocus
@@ -704,16 +697,6 @@ fn validate_report_unit_fd_clauses(
                 WarningGroup::Redefinition,
                 Some(sp),
                 String::from("`RECORD` clause ignored for `LINE SEQUENTIAL`"),
-            ));
-        }
-        if let Some(sp) = fd.data_records_span
-            && base == Dialect::MicroFocus
-        {
-            ctx.sink.emit(Diagnostic::warning(
-                DiagnosticCode::W0006GeneralWarning,
-                WarningGroup::Obsolete,
-                Some(sp),
-                String::from("`DATA RECORDS` is obsolete in Micro Focus COBOL"),
             ));
         }
         if base == Dialect::Cobol2002

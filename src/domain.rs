@@ -154,6 +154,23 @@ impl Dialect {
         }
     }
 
+    /// Returns the human-readable standard or vendor prose label for diagnostics.
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Default | Self::Gnu => "GnuCOBOL",
+            Self::Cobol85 => "COBOL 85",
+            Self::Cobol2002 => "COBOL 2002",
+            Self::Cobol2014 => "COBOL 2014",
+            Self::Cobol2023 => "COBOL 2023",
+            Self::Ibm => "IBM COBOL",
+            Self::MicroFocus => "Micro Focus COBOL",
+            Self::Bs2000 => "BS2000 COBOL",
+            Self::Acu => "ACUCOBOL-GT",
+            Self::XOpen => "X/Open COBOL",
+        }
+    }
+
     /// Parses a [`Dialect`] from a CLI `-std=` / `-dialect` value or manifest token.
     ///
     /// # Arguments
@@ -171,7 +188,9 @@ impl Dialect {
             "cobol2014" => Ok(Self::Cobol2014),
             "cobol2023" | "iso" => Ok(Self::Cobol2023),
             "ibm" | "ibm-strict" | "mvs" | "mvs-strict" => Ok(Self::Ibm),
-            "mf" | "mf-strict" => Ok(Self::MicroFocus),
+            "mf" | "mf-strict" | "gcos" | "gcos-strict" | "realia" | "realia-strict" => {
+                Ok(Self::MicroFocus)
+            }
             "gnu" | "cobol-gnu" => Ok(Self::Gnu),
             "bs2000" | "bs2000-strict" => Ok(Self::Bs2000),
             "acu" | "acu-strict" => Ok(Self::Acu),
