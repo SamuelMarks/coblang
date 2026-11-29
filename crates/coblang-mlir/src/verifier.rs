@@ -56,6 +56,10 @@ pub fn verify_cobol_module(module: Module<'_>) -> Result<VerifiedCobolMlirModule
 /// # Arguments
 ///
 /// * `block` - MLIR [`BlockRef`] to inspect.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::MlirVerification`] if any operation in `block` or its nested regions violates `cobol.*` schema invariants.
 fn verify_block_ops(block: BlockRef<'_, '_>) -> Result<()> {
     let mut cursor = block.first_operation();
     while let Some(op) = cursor {
@@ -79,6 +83,10 @@ fn verify_block_ops(block: BlockRef<'_, '_>) -> Result<()> {
 /// * `op` - Operation reference under inspection.
 /// * `stage` - Static stage name for error reporting.
 /// * `keys` - Required attribute names.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::MlirVerification`] if any required attribute in `keys` is absent from `op`.
 fn require_attributes(op: OperationRef<'_, '_>, stage: &'static str, keys: &[&str]) -> Result<()> {
     for &key in keys {
         if !op.has_attribute(key) {
@@ -100,6 +108,10 @@ fn require_attributes(op: OperationRef<'_, '_>, stage: &'static str, keys: &[&st
 /// * `stage` - Static stage name for error reporting.
 /// * `expected_operands` - Exact expected operand count (`None` when variadic).
 /// * `expected_results` - Exact expected result count.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::MlirVerification`] if operand or result count does not match expectations.
 fn require_arity(
     op: OperationRef<'_, '_>,
     stage: &'static str,
@@ -136,6 +148,10 @@ fn require_arity(
 /// # Arguments
 ///
 /// * `op` - Operation reference under inspection.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::MlirVerification`] if `op` is an unknown or malformed `cobol.*` operation.
 fn verify_single_op(op: OperationRef<'_, '_>) -> Result<()> {
     let raw_id = op.name();
     let op_name = raw_id.as_string_ref().as_str().unwrap_or("<non-utf8-op>");
@@ -273,6 +289,10 @@ fn fixed_op_schema(kind: CobolOpKind) -> (Option<usize>, usize, &'static [&'stat
 ///
 /// * `op` - `cobol.program` operation reference.
 /// * `stage` - Static stage label.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::MlirVerification`] if `cobol.program` lacks required attributes or a non-empty entry block.
 fn verify_program_op(op: OperationRef<'_, '_>, stage: &'static str) -> Result<()> {
     require_arity(op, stage, Some(0), 0)?;
     require_attributes(
@@ -317,6 +337,10 @@ fn verify_program_op(op: OperationRef<'_, '_>, stage: &'static str) -> Result<()
 ///
 /// * `op` - `cobol.storage` operation reference.
 /// * `stage` - Static stage label.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::MlirVerification`] if `cobol.storage` attributes or hex initializer payload are malformed.
 fn verify_storage_op(op: OperationRef<'_, '_>, stage: &'static str) -> Result<()> {
     require_arity(op, stage, Some(0), 0)?;
     require_attributes(

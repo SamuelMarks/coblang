@@ -397,6 +397,10 @@ pub fn emit_target_object(
 /// * `triple` - Target triple string.
 /// * `opt` - Optimization level.
 /// * `file_type` - `LLVMAssemblyFile` or `LLVMObjectFile`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::CodegenTarget`] if `triple` is invalid/unsupported or LLVM target emission fails.
 fn emit_machine_buffer(
     module: &OwnedLlvmModule,
     triple: &str,

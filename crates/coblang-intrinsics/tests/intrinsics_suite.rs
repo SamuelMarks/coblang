@@ -56,12 +56,21 @@ use coblang_intrinsics::{
 use coblang_pic::DecimalPointKind;
 
 /// Parses a decimal literal in test assertions.
+///
+/// # Arguments
+///
+/// * `lit` - Test `&str` lit argument.
 #[must_use]
 fn dec(lit: &str) -> FixedDecimal {
     FixedDecimal::parse_str(lit).unwrap_or(FixedDecimal::ZERO)
 }
 
 /// Asserts that `err` is an `EC-ARGUMENT-FUNCTION` domain error mentioning `fn_name`.
+///
+/// # Arguments
+///
+/// * `err` - Test `&CoblangError` err argument.
+/// * `fn_name` - Test `&str` fn name argument.
 fn assert_ec_arg_fn(err: &CoblangError, fn_name: &str) {
     assert!(matches!(
         err,

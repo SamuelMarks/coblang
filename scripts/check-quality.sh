@@ -59,7 +59,7 @@ RUSTDOCFLAGS="-D warnings -D missing_docs -D rustdoc::broken_intra_doc_links -D 
 echo "==> [4/7] Checking 5-way doc coverage (file, module, struct/enum/trait, fn, & # Arguments)..."
 python3 scripts/update-readme-shields.py --metric doc --verify-strict-100
 
-echo "==> [5/7] Checking workspace members, no-push policy & GPLv3 clean-room boundary..."
+echo "==> [5/7] Checking workspace members, error policy, no-push policy & GPLv3 clean-room boundary..."
 python3 - <<'PY'
 import pathlib, re, sys
 
@@ -78,6 +78,12 @@ if configured_members != discovered_members:
     print(f"Workspace member mismatch in Cargo.toml: missing={missing}, stale={stale}", file=sys.stderr)
     sys.exit(1)
 
+forbidden_deps_re = re.compile(r"^\s*(?:anyhow|thiserror|eyre|miette|snafu)\b", re.M)
+for toml_path in [pathlib.Path("Cargo.toml"), *sorted(pathlib.Path("crates").glob("*/Cargo.toml")), *sorted(pathlib.Path("tools").glob("*/Cargo.toml"))]:
+    if toml_path.is_file() and forbidden_deps_re.search(toml_path.read_text(encoding="utf-8")):
+        print(f"Policy violation in {toml_path}: forbidden error crate detected (use unified CoblangError with derive_more)", file=sys.stderr)
+        sys.exit(1)
+
 no_push_re = re.compile(r"\bgit" + r"\s+" + r"push\b")
 for wf_path in [*sorted(pathlib.Path("scripts").glob("*")), *sorted(pathlib.Path(".github/workflows").glob("*.yml"))]:
     if wf_path.is_file() and no_push_re.search(wf_path.read_text(encoding="utf-8")):
@@ -85,6 +91,8 @@ for wf_path in [*sorted(pathlib.Path("scripts").glob("*")), *sorted(pathlib.Path
         sys.exit(1)
 
 forbidden = re.compile(r'include_(?:str|bytes)!\s*\([^)]*ported/')
+dyn_err_re = re.compile(r"Box<\s*dyn\s+(?:std::error::|core::error::)?Error\b")
+res_str_re = re.compile(r"\bResult\s*<\s*[^<>]+,\s*String\s*>")
 scan_roots = [pathlib.Path("src"), pathlib.Path("tools"), pathlib.Path("crates")]
 for base in scan_roots:
     if not base.exists():
@@ -94,10 +102,17 @@ for base in scan_roots:
         if forbidden.search(content):
             print(f"Clean-room violation in {path}: compiler/tooling embeds ported GPLv3 test data", file=sys.stderr)
             sys.exit(1)
+        for line_no, raw_ln in enumerate(content.splitlines(), 1):
+            if raw_ln.lstrip().startswith("//"):
+                continue
+            if dyn_err_re.search(raw_ln) or res_str_re.search(raw_ln):
+                print(f"Error-policy violation in {path}:{line_no}: use CoblangError instead of Box<dyn Error> or Result<T, String>", file=sys.stderr)
+                sys.exit(1)
 PY
 
 echo "==> [6/7] Running 100% function, line & branch coverage gate..."
-LLVM_COV_DIR="${CARGO_LLVM_COV_TARGET_DIR:-${CARGO_TARGET_DIR:-$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')}/llvm-cov-target}"
+LLVM_COV_DIR="${CARGO_LLVM_COV_TARGET_DIR:-${CARGO_TARGET_DIR:-$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')}/llvm-cov-coblang}"
+export CARGO_LLVM_COV_TARGET_DIR="$LLVM_COV_DIR"
 mkdir -p "$LLVM_COV_DIR"
 printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$LLVM_COV_DIR/CACHEDIR.TAG"
 LLVM_COV_DIR="$LLVM_COV_DIR" python3 - <<'PY'

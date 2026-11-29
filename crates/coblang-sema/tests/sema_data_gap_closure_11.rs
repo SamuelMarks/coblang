@@ -1,6 +1,7 @@
 //! Integration coverage suite closing remaining Data Division, `SPECIAL-NAMES`, `PICTURE`,
 //! symbol-table, intrinsic, and typecheck gaps in `coblang-sema`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,6 +84,10 @@ fn compile_cobol(
 /// Covers `intrinsics.rs` gaps: `program-prototypes: Warning` (`terminator_span` `Some` and `None`),
 /// `__ISO2023__` marker, `TRIM` in COBOL 2023 and on `78` constants, `SYSTEM-OFFSET` conflict vs `OMITTED`,
 /// and mixed `X` + `N` ODO subgroup `LENGTH`/`BYTE-LENGTH` probes.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning, CLI policy setup, or compilation fails.
 #[test]
 fn intrinsics_repository_iso2023_system_offset_and_odo_probes() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -156,6 +161,10 @@ PROCEDURE DIVISION.
 /// Covers `special_names_hir.rs` gaps in the `lib` instantiation (`NATIONAL COLLATING SEQUENCE`,
 /// `CURRENCY SIGN WITH PICTURE SYMBOL` under COBOL 2023, mismatched alphabet literals, duplicate
 /// `ON`/`OFF` switch clauses, and repeated unknown device diagnostics).
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning or warning policy setup fails.
 #[test]
 fn special_names_iso2023_alphabets_switches_and_devices() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -260,6 +269,10 @@ fn special_names_iso2023_alphabets_switches_and_devices() -> Result<()> {
 
 /// Covers end-to-end COBOL Data Division / Procedure Division combinations across `picture.rs`,
 /// `symbols.rs`, `typecheck.rs`, and `layout.rs` in the `lib` instantiation.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if preprocessing or parsing fails fatally.
 #[test]
 fn end_to_end_cobol_typedef_like_pic_l_and_relations() -> Result<()> {
     let cob23_src = r#"IDENTIFICATION DIVISION.

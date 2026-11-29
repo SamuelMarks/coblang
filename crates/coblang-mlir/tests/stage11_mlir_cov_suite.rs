@@ -1,6 +1,8 @@
 //! Stage 11 MLIR coverage closure suite covering remaining functions, lines, and branches
 //! across `lower_from_hir.rs`, `lower_m11.rs`, `lower_m12.rs`, `lower_m13.rs`, and `lower_m14.rs`.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -694,5 +696,39 @@ fn stage11_lower_m13_prof_entry_and_trace_span_edges() -> Result<()> {
     });
     let ctx = CobolMlirContext::new();
     let _ = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
+
+    let mut dbg_prog = mk_prog(psym, HirProgramFormatting::default(), Vec::new(), span_dbl);
+    dbg_prog.procedures = vec![
+        coblang_hir::HirParagraph {
+            id: ProcedureId::new(0),
+            name: psym,
+            kind: coblang_hir::HirProcKind::Paragraph,
+            segment_priority: 0,
+            section_end: ProcedureId::new(0),
+            statements: vec![mk_dt("__M13_RT__:PROF:ENTER:0", "P0", span_dbl)],
+            span: span_dbl,
+        },
+        coblang_hir::HirParagraph {
+            id: ProcedureId::new(1),
+            name: psym,
+            kind: coblang_hir::HirProcKind::Paragraph,
+            segment_priority: 0,
+            section_end: ProcedureId::new(1),
+            statements: vec![mk_dt("10", "P1", span_dbl)],
+            span: span_dbl,
+        },
+    ];
+    let dbg_mod = ResolvedHirModule(HirModule {
+        programs: vec![dbg_prog],
+        m13_units: vec![coblang_hir::HirM13UnitSpec {
+            unit_id: ProgramUnitId::new(0),
+            debugging_mode: coblang_hir::HirDebugCompileMode::WithDebuggingMode,
+            debug_item: None,
+            ec_declaratives: Vec::new(),
+            file_debug_hooks: Vec::new(),
+        }],
+        ..HirModule::default()
+    });
+    let _ = lower_hir_to_cobol_mlir(&ctx, &dbg_mod, &sm, &interner)?;
     Ok(())
 }

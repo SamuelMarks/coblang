@@ -348,6 +348,10 @@ pub fn emit_dwarf_debug_info(
 ///
 /// * `ctx` - Owning `LLVMContextRef`.
 /// * `raw_mod` - Target `LLVMModuleRef`.
+///
+/// # Safety
+///
+/// `ctx` and `raw_mod` must be valid, non-null handles belonging to the same live LLVM context.
 #[expect(
     unsafe_code,
     reason = "Audited `LLVMAddModuleFlag` setup for DWARF v4 metadata."
@@ -394,6 +398,10 @@ unsafe fn ensure_dwarf_module_flags(ctx: LLVMContextRef, raw_mod: LLVMModuleRef)
 /// * `dbg_kind_id` - Context `"dbg"` metadata kind ID.
 /// * `gvar` - [`DwarfGlobalVarSpec`] descriptor.
 /// * `attached_globals` - Set tracking globals that already own a primary `!dbg` attachment.
+///
+/// # Safety
+///
+/// `dib`, `raw_mod`, `cu_md`, and `di_file` must be valid, non-null handles owned by the same LLVM module/context.
 #[expect(
     unsafe_code,
     reason = "Audited `LLVMDIBuilderCreateGlobalVariableExpression` + `LLVMGlobalSetMetadata` FFI call."
@@ -458,6 +466,10 @@ unsafe fn emit_global_variable_expr(
 /// * `sub_ty` - Shared `DISubroutineType` (`() -> i32`).
 /// * `is_optimized` - Whether optimization passes are active.
 /// * `sub` - [`DwarfSubprogramSpec`] descriptor.
+///
+/// # Safety
+///
+/// `ctx`, `dib`, `raw_mod`, `di_file`, and `sub_ty` must be valid, non-null handles in the same LLVM context.
 #[expect(
     unsafe_code,
     reason = "Audited `DISubprogram`, `DILocalVariable`, and `DILocation` emission."
@@ -532,6 +544,10 @@ unsafe fn emit_subprogram_and_locals(
 /// * `sp_md` - Enclosing `DISubprogram` metadata handle.
 /// * `first_inst` - First instruction in the function entry basic block (`LLVMValueRef`).
 /// * `lvar` - [`DwarfLocalVarSpec`] descriptor.
+///
+/// # Safety
+///
+/// All LLVM context, builder, module, scope, and instruction handles must be valid and belong to the same module.
 #[expect(
     unsafe_code,
     reason = "Audited `LLVMDIBuilderCreateAutoVariable` + `LLVMDIBuilderInsertDbgValueRecordBefore` FFI call."
@@ -588,6 +604,10 @@ unsafe fn emit_local_variable(
 ///
 /// * `fn_val` - Defined `LLVMValueRef` function.
 /// * `default_loc` - Fallback `DILocation` scoped to `fn_val`'s `DISubprogram`.
+///
+/// # Safety
+///
+/// `fn_val` must be a valid non-declaration function and `default_loc` must belong to its `DISubprogram`.
 #[expect(
     unsafe_code,
     reason = "Audited basic-block / instruction traversal setting missing `DILocation`s."
@@ -615,6 +635,10 @@ unsafe fn annotate_function_instructions(fn_val: LLVMValueRef, default_loc: LLVM
 ///
 /// * `dib` - Active `LLVMDIBuilderRef`.
 /// * `di_file` - `DIFile` metadata handle.
+///
+/// # Safety
+///
+/// `dib` and `di_file` must be valid, non-null metadata builder handles in the same LLVM context.
 #[expect(
     unsafe_code,
     reason = "Audited `LLVMDIBuilderCreateSubroutineType` construction."
@@ -652,6 +676,10 @@ unsafe fn build_cobol_subroutine_type(
 /// * `dib` - Active `LLVMDIBuilderRef`.
 /// * `kind` - [`DwarfDataTypeKind`] classification.
 /// * `byte_size` - Storage width in bytes (`>= 1`).
+///
+/// # Safety
+///
+/// `dib` must be a valid, non-null `LLVMDIBuilderRef`.
 #[expect(
     unsafe_code,
     reason = "Audited `LLVMDIBuilderCreateBasicType` / `LLVMDIBuilderCreateArrayType` construction."
@@ -740,6 +768,14 @@ unsafe fn build_dwarf_type(
 /// # Arguments
 ///
 /// * `raw_mod` - Finalized `LLVMModuleRef`.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError::CodegenTarget`] if `LLVMVerifyModule` reports broken IR/DWARF metadata.
+///
+/// # Safety
+///
+/// `raw_mod` must be a valid, non-null `LLVMModuleRef`.
 #[expect(
     unsafe_code,
     reason = "Audited `LLVMVerifyModule` post-DWARF validation."

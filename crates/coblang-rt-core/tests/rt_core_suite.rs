@@ -22,6 +22,10 @@ struct FailingWriter {
 
 impl Write for FailingWriter {
     /// Writes `buf` or simulates an I/O failure on the configured call index.
+    ///
+    /// # Arguments
+    ///
+    /// * `buf` - Test `&[u8]` buf argument.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let current = self.writes;
         self.writes = self.writes.saturating_add(1);

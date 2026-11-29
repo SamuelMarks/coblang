@@ -81,10 +81,12 @@ pub fn parse_preprocessed_unit_with_limits(
     let mut group = parser::parse_tokens_with_directives(
         &tokens,
         eof_span,
-        &root_line_map,
-        &unit.active_lines,
-        dialect,
-        limits,
+        &parser::DirectiveParseEnv {
+            root_line_map: &root_line_map,
+            root_lines: &unit.active_lines,
+            dialect,
+            limits,
+        },
         interner,
         sink,
     )?;

@@ -31,6 +31,18 @@ use coblang_rt_core::with_global_runtime;
 static ABI_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Sample compiled UDF callback writing `"UDF!"` into `ret_ptr`.
+///
+/// # Arguments
+///
+/// * `argc` - Argument count.
+/// * `argv_ptrs` - Pointer to `argc` argument byte pointers.
+/// * `argv_lens` - Pointer to `argc` argument byte lengths.
+/// * `ret_ptr` - Return value byte buffer pointer.
+/// * `ret_len` - Return value byte buffer length.
+///
+/// # Safety
+///
+/// When `argc > 0` and pointers are non-null, `argv_ptrs`/`argv_lens` must span `argc` entries and `ret_ptr` must span `ret_len` writable bytes.
 #[expect(unsafe_code, reason = "Test UDF callback matching CobUdfEntryFn.")]
 unsafe extern "C" fn sample_udf_cb(
     argc: i32,
@@ -53,6 +65,10 @@ unsafe extern "C" fn sample_udf_cb(
 }
 
 /// Pushes a decimal string onto the runtime decimal stack and stages it as an M12 argument.
+///
+/// # Arguments
+///
+/// * `s` - Test `&str` s argument.
 fn stage_dec(s: &str) {
     let d = FixedDecimal::parse_str(s).unwrap_or(FixedDecimal::ZERO);
     with_global_runtime(|rt| rt.decimal_stack_mut().push_decimal(d));
@@ -69,6 +85,11 @@ fn pop_dec() -> FixedDecimal {
 }
 
 /// Stages a byte slice with `cat` (`0`=Alpha, `1`=National, `2`=Utf8, `3`=`PointerSlot`).
+///
+/// # Arguments
+///
+/// * `b` - Test `&[u8]` b argument.
+/// * `cat` - Test `i32` cat argument.
 #[expect(unsafe_code, reason = "Helper wrapping coblang_rt_m12_push_bytes_arg.")]
 fn stage_bytes(b: &[u8], cat: i32) {
     // SAFETY: `b` is a valid in-bounds slice for the duration of the FFI call.
@@ -82,6 +103,11 @@ fn stage_bytes(b: &[u8], cat: i32) {
     unsafe_code,
     reason = "Helper wrapping coblang_rt_m12_push_keyword_arg."
 )]
+/// Helper `stage_kw`.
+///
+/// # Arguments
+///
+/// * `kw` - Test `&str` kw argument.
 fn stage_kw(kw: &str) {
     // SAFETY: `kw` is a valid UTF-8 byte slice for the duration of the FFI call.
     unsafe {
@@ -97,6 +123,10 @@ fn eval_num_ok() -> FixedDecimal {
 }
 
 /// Evaluates the active M12 byte frame and returns the copied `Vec<u8>`.
+///
+/// # Arguments
+///
+/// * `expected_rc` - Test `i32` expected rc argument.
 #[expect(unsafe_code, reason = "Helper wrapping coblang_rt_m12_eval_bytes.")]
 fn eval_bytes_vec(expected_rc: i32) -> Vec<u8> {
     // SAFETY: Output pointers reference local stack variables, and returned arena slice is copied immediately.
@@ -1199,6 +1229,12 @@ fn check_m12_apply_refmod_branches() {
 }
 
 /// Exercises `coblang_rt_m12_apply_refmod` OOB non-fatal, OOB fatal, `>>TURN`, and empty/null input branches.
+///
+/// # Arguments
+///
+/// * `loc` - Test `&[u8]` loc argument.
+/// * `rm_p` - Test `*mut *const u8` rm p argument.
+/// * `rm_l` - Test `*mut i64` rm l argument.
 #[expect(unsafe_code, reason = "Calls coblang_rt_m12_apply_refmod.")]
 fn check_m12_apply_refmod_oob_and_empty(loc: &[u8], rm_p: *mut *const u8, rm_l: *mut i64) {
     // SAFETY: Caller passes valid `loc` slice and stack output pointers `rm_p` and `rm_l`.
@@ -1386,6 +1422,11 @@ fn check_m13_turn_raise_resume_and_unhandled() {
 }
 
 /// Exercises `coblang_rt_m13_match_ec`, declarative `RESUME` modes, and fatal unhandled checks.
+///
+/// # Arguments
+///
+/// * `zd_id` - Test `i32` zd id argument.
+/// * `user_ec` - Test `i32` user ec argument.
 fn check_m13_match_decl_and_fatal(zd_id: i32, user_ec: i32) {
     let cat_size = i32::from(ExceptionCode::EcSize.to_abi_id());
     assert_eq!(coblang_rt_m13_match_ec(-5, 0), 0);

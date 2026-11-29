@@ -1,5 +1,6 @@
 //! Exhaustive unit and branch-coverage tests for `DATA DIVISION` AST and parser (`parser/data.rs`).
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;
@@ -22,6 +23,10 @@ use coblang_syntax::parse_preprocessed_unit;
 /// # Arguments
 ///
 /// * `src` - Synthetic COBOL source text.
+///
+/// # Errors
+///
+/// Propagates preprocessing, lexing, or parsing capacity errors.
 fn parse_data_src(src: &str) -> Result<(CompilationGroup, SymbolInterner, DiagnosticSink)> {
     let dialect = DialectConfig::for_dialect(Dialect::Cobol2023);
     let mem = InMemoryCopybookResolver::new();

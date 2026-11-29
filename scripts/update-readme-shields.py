@@ -19,6 +19,8 @@ ITEM_RE = re.compile(
     r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait|union|type|const|static|macro_rules!)\s+([A-Za-z0-9_]+)"
 )
 INLINE_MOD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*\{")
+EXT_MOD_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z0-9_]+)\s*;")
+REAL_TEST_ATTR_RE = re.compile(r"#\[\s*(?:[\w:]+::)?test\b")
 
 DOC_SHIELD_RE = re.compile(
     r"!\[%? ?doc coverage\]\(https://img\.shields\.io/badge/[^)]*doc(?:%20|_)coverage-[^)]+\)",
@@ -89,7 +91,7 @@ def collect_preceding_docs(lines: Sequence[str], index: int) -> tuple[str, bool]
         if stripped.startswith("///") or stripped.startswith("#[doc"):
             doc_lines.append(stripped)
         elif stripped.startswith("#["):
-            if "test" in stripped:
+            if REAL_TEST_ATTR_RE.search(stripped):
                 has_test_attr = True
         elif stripped.endswith("]"):
             m = k - 1
@@ -114,7 +116,7 @@ def collect_preceding_docs(lines: Sequence[str], index: int) -> tuple[str, bool]
             joined_attr = " ".join(reversed(attr_chunks))
             if joined_attr.startswith("#[doc"):
                 doc_lines.append(joined_attr)
-            elif "test" in joined_attr:
+            elif REAL_TEST_ATTR_RE.search(joined_attr):
                 has_test_attr = True
             k = m
         else:
@@ -206,7 +208,6 @@ def compute_doc_coverage(root: pathlib.Path) -> tuple[int, int, list[str]]:
         else:
             errors.append(f"{rel}:1: missing `//!` file/module documentation header")
 
-        is_test_file = rel.parts[0] == "tests" or "tests" in rel.parts
         i = 0
         while i < len(lines):
             fn_match = FN_RE.match(lines[i])
@@ -246,7 +247,7 @@ def compute_doc_coverage(root: pathlib.Path) -> tuple[int, int, list[str]]:
                         f"{rel}:{i + 1}: function `{fn_name}` is missing `///` doc comment"
                     )
 
-                if not is_test_file and not has_test_attr:
+                if not has_test_attr:
                     arg_names = parse_fn_param_names(params_part)
                     if arg_names and "# Arguments" not in doc_text:
                         errors.append(
@@ -261,6 +262,20 @@ def compute_doc_coverage(root: pathlib.Path) -> tuple[int, int, list[str]]:
                                 f"{rel}:{i + 1}: function `{fn_name}` does not document parameter `{arg}`"
                             )
                 i = j + 1
+                continue
+
+            ext_mod_match = EXT_MOD_RE.match(lines[i])
+            if ext_mod_match:
+                mod_name = ext_mod_match.group(1)
+                doc_text, _ = collect_preceding_docs(lines, i)
+                total_units += 1
+                if doc_text:
+                    documented_units += 1
+                else:
+                    errors.append(
+                        f"{rel}:{i + 1}: module `{mod_name}` is missing `///` doc comment"
+                    )
+                i += 1
                 continue
 
             mod_match = INLINE_MOD_RE.match(lines[i])
@@ -312,6 +327,21 @@ def compute_test_coverage(root: pathlib.Path) -> tuple[int, int]:
     Returns:
         Tuple of `(covered_points, total_points)` summed across functions, lines, and branches.
     """
+    env = dict(os.environ)
+    if "CARGO_LLVM_COV_TARGET_DIR" not in env:
+        meta = subprocess.run(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        base_tgt = (
+            env.get("CARGO_TARGET_DIR") or json.loads(meta.stdout)["target_directory"]
+        )
+        cov_dir = pathlib.Path(base_tgt) / "llvm-cov-coblang"
+        cov_dir.mkdir(parents=True, exist_ok=True)
+        env["CARGO_LLVM_COV_TARGET_DIR"] = str(cov_dir)
     proc = subprocess.run(
         [
             "cargo",
@@ -323,6 +353,7 @@ def compute_test_coverage(root: pathlib.Path) -> tuple[int, int]:
             "--summary-only",
         ],
         cwd=root,
+        env=env,
         capture_output=True,
         text=True,
         check=False,

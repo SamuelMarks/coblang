@@ -15,6 +15,10 @@ use coblang_scaffold_driver::{
 use coblang_rt as _;
 
 /// Helper converting string slices into owned `Vec<String>`.
+///
+/// # Arguments
+///
+/// * `items` - Test `&[&str]` items argument.
 fn svec(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| String::from(*s)).collect()
 }
@@ -284,6 +288,12 @@ fn spawn_all_four_scaffold_binaries() -> Result<()> {
 }
 
 /// Runs `execute_compiler_driver` and returns `(exit_code, stdout_string)`.
+///
+/// # Arguments
+///
+/// * `args` - Test `&[&str]` args argument.
+/// * `env_vars` - Test `&[(String, String)]` env vars argument.
+/// * `cwd` - Test `&std::path::Path` cwd argument.
 fn run_cdrv(args: &[&str], env_vars: &[(String, String)], cwd: &std::path::Path) -> (u8, String) {
     let mut out = Vec::new();
     let mut err = Vec::new();

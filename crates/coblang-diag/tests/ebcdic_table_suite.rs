@@ -1,5 +1,8 @@
 //! Exhaustive unit tests for `coblang_diag::ebcdic_table` and `-finternal-ebcdic` / `ebcdic-table` `.conf` keys.
 
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+
 use std::fmt::Write as _;
 
 use coblang_common::{Dialect, Result};

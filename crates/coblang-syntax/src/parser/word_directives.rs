@@ -41,6 +41,10 @@ impl WordDirectiveTable {
     /// * `root_lines` - Normalized root source lines containing `>>COBOL-WORDS` and `$SET` directives.
     /// * `interner` - Mutable [`SymbolInterner`].
     /// * `sink` - Mutable [`DiagnosticSink`] for directive validation diagnostics.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning reserved or aliased words.
     pub(crate) fn from_dialect_and_lines(
         dialect: &DialectConfig,
         root_lines: &[NormalizedLine],
@@ -125,6 +129,10 @@ impl WordDirectiveTable {
     /// * `active_reserved` - Mutable active reserved word set.
     /// * `interner` - Mutable [`SymbolInterner`].
     /// * `sink` - Mutable [`DiagnosticSink`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning directive word arguments.
     fn eval_cobol_words_line(
         &mut self,
         body: &str,
@@ -196,6 +204,10 @@ impl WordDirectiveTable {
     /// * `active_reserved` - Mutable active reserved word set.
     /// * `interner` - Mutable [`SymbolInterner`].
     /// * `sink` - Mutable [`DiagnosticSink`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning `$SET` word arguments.
     fn eval_mf_set_line(
         &mut self,
         code: &str,
@@ -310,6 +322,10 @@ impl WordDirectiveTable {
     /// * `active_reserved` - Mutable active reserved word set.
     /// * `interner` - Mutable [`SymbolInterner`].
     /// * `sink` - Mutable [`DiagnosticSink`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning reserved or aliased words.
     fn apply_cli_reserved_spec(
         &mut self,
         spec: &str,
@@ -358,6 +374,10 @@ impl WordDirectiveTable {
     /// * `sets` - `(base_reserved, active_reserved)` word sets.
     /// * `interner` - Mutable [`SymbolInterner`].
     /// * `sink` - Mutable [`DiagnosticSink`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning alias and target words.
     fn apply_pair_list(
         &mut self,
         args: &[String],
@@ -445,6 +465,10 @@ impl WordDirectiveTable {
     /// * `base_reserved` - Built-in dialect reserved words.
     /// * `active_reserved` - Mutable active reserved word set.
     /// * `interner` - Mutable [`SymbolInterner`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning `raw`.
     fn reserve_word(
         &mut self,
         raw: &str,

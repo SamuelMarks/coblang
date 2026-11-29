@@ -3263,7 +3263,7 @@ pub(crate) fn lower_move_stmt(
                 dst_cat,
                 &mut dst_place,
                 span,
-                ctx.dialect.base_dialect,
+                ctx,
             );
             out.push(HirStmt::Move {
                 src: dst_src,
@@ -3274,7 +3274,8 @@ pub(crate) fn lower_move_stmt(
     }
 }
 
-/// Applies Micro Focus `ZERO`-substitution and ACUCOBOL-GT raw-byte fill semantics on figurative-to-numeric `MOVE`s (`run_misc/0144`).
+/// Applies Micro Focus `ZERO`-substitution, `-fno-move-non-numeric-lit-to-numeric-is-zero` / ACUCOBOL-GT raw-byte fill,
+/// and `MOVE ALL '<digits>'` numeric tiling semantics (`run_misc/0144` & `0145`).
 ///
 /// # Arguments
 ///
@@ -3283,42 +3284,96 @@ pub(crate) fn lower_move_stmt(
 /// * `dst_cat` - Destination [`DataCategory`].
 /// * `dst_place` - Mutable destination [`HirPlace`].
 /// * `span` - Statement span.
-/// * `base_dialect` - Active base [`coblang_common::Dialect`].
+/// * `ctx` - Unit lowering context.
 fn adapt_dialect_figurative_move(
     source: &Expr,
     emit_src: &HirExpr,
     dst_cat: DataCategory,
     dst_place: &mut HirPlace,
     span: SourceSpan,
-    base_dialect: coblang_common::Dialect,
+    ctx: &mut UnitLowerCtx<'_>,
 ) -> HirExpr {
-    if let Expr::Literal {
-        atom:
-            ValueAtom::Figurative(
-                FigurativeValue::Space
-                | FigurativeValue::LowValue
-                | FigurativeValue::HighValue
-                | FigurativeValue::Quote,
-            ),
+    let base_dialect = ctx.dialect.base_dialect;
+    let non_num_is_zero = ctx
+        .dialect
+        .feature_rules
+        .get("move-non-numeric-lit-to-numeric-is-zero")
+        != Some(&coblang_diag::FeatureDisposition::Error);
+    if let HirExpr::Const {
+        value: HirConstValue::Figurative(fig),
         ..
-    } = source
+    } = emit_src
     {
-        if base_dialect == coblang_common::Dialect::MicroFocus
-            && matches!(dst_cat, DataCategory::Numeric | DataCategory::NumericEdited)
-        {
-            return HirExpr::Const {
-                value: HirConstValue::Figurative(HirFigurative::Zero),
-                span,
-            };
-        }
-        if base_dialect == coblang_common::Dialect::Acu && dst_cat == DataCategory::Numeric {
-            let raw_len = dst_place.effective_ty.static_byte_size().max(1);
-            dst_place.effective_ty = coblang_hir::HirType::Alphanumeric {
-                byte_len: raw_len,
-                justified: coblang_hir::JustifiedSpec::Left,
-            };
+        match fig {
+            HirFigurative::Space
+            | HirFigurative::LowValue
+            | HirFigurative::HighValue
+            | HirFigurative::Quote => {
+                if base_dialect == coblang_common::Dialect::MicroFocus
+                    && non_num_is_zero
+                    && matches!(dst_cat, DataCategory::Numeric | DataCategory::NumericEdited)
+                {
+                    return HirExpr::Const {
+                        value: HirConstValue::Figurative(HirFigurative::Zero),
+                        span,
+                    };
+                }
+                if (base_dialect == coblang_common::Dialect::Acu
+                    || (base_dialect == coblang_common::Dialect::MicroFocus && !non_num_is_zero))
+                    && dst_cat == DataCategory::Numeric
+                {
+                    let raw_len = dst_place.effective_ty.static_byte_size().max(1);
+                    dst_place.effective_ty = coblang_hir::HirType::Alphanumeric {
+                        byte_len: raw_len,
+                        justified: coblang_hir::JustifiedSpec::Left,
+                    };
+                }
+            }
+            HirFigurative::All(pat) if dst_cat == DataCategory::Numeric && !pat.is_empty() => {
+                if pat.iter().all(u8::is_ascii_digit) {
+                    let target_digits = match &dst_place.effective_ty {
+                        coblang_hir::HirType::ZonedDecimal { digits, scale, .. }
+                        | coblang_hir::HirType::PackedDecimal { digits, scale, .. }
+                        | coblang_hir::HirType::BinaryInt { digits, scale, .. } => {
+                            if scale.get() == 0 {
+                                usize::from(digits.get().max(1))
+                            } else {
+                                0_usize
+                            }
+                        }
+                        // All remaining `DataCategory::Numeric` types are `FloatBinary` / `FloatDecimal`.
+                        _ => 38_usize,
+                    };
+                    if target_digits > 0 {
+                        let mut tiled = String::with_capacity(target_digits);
+                        for i in 0..target_digits {
+                            let b = pat.get(i % pat.len()).copied().unwrap_or(b'0');
+                            tiled.push(char::from(b));
+                        }
+                        let sym = ctx.interner.intern(&tiled).unwrap_or(ctx.builtins.zero);
+                        return HirExpr::Const {
+                            value: HirConstValue::Decimal {
+                                text: sym,
+                                scale: ScaleFactor::ZERO,
+                                sign: HirDecimalSign::UnsignedOrEmbedded,
+                            },
+                            span,
+                        };
+                    }
+                } else if base_dialect == coblang_common::Dialect::Acu
+                    || (base_dialect == coblang_common::Dialect::MicroFocus && !non_num_is_zero)
+                {
+                    let raw_len = dst_place.effective_ty.static_byte_size().max(1);
+                    dst_place.effective_ty = coblang_hir::HirType::Alphanumeric {
+                        byte_len: raw_len,
+                        justified: coblang_hir::JustifiedSpec::Left,
+                    };
+                }
+            }
+            _ => {}
         }
     }
+    let _ = source;
     emit_src.clone()
 }
 

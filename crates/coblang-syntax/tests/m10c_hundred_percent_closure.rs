@@ -1,5 +1,6 @@
 //! Complete 100.00% function, line, and branch closure suite for `coblang-syntax`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;
@@ -27,6 +28,10 @@ use coblang_syntax::{Token, TokenKind, WordRole, parse_preprocessed_unit};
 /// * `src` - Synthetic COBOL source snippet.
 /// * `fmt` - Source reference format.
 /// * `dialect` - Active [`DialectConfig`].
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 fn run_parse(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<DiagnosticSink> {
     let mem = InMemoryCopybookResolver::new();
     let pp_cfg = PreprocessConfig {
@@ -47,6 +52,10 @@ fn run_parse(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<Di
 }
 
 /// Closes `Condition::span` (`ast/proc_div.rs`) and `lexer.rs` to 100.00%.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_ast_and_lexer_100() -> Result<()> {
     let sp1 = SourceSpan::new(
@@ -116,6 +125,10 @@ STOP RUN.
 }
 
 /// Closes `parser/mod.rs`, `ident_env.rs`, and `expr_cond.rs` to 100.00%.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_mod_ident_env_and_expr_cond_100() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -169,6 +182,10 @@ IF +",
 }
 
 /// Closes every remaining branch in `parser/data.rs` to 100.00%.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_data_division_100() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -273,6 +290,10 @@ WORKING-STORAGE SECTION.
 }
 
 /// Closes `TITLE` shadowing, relaxed `EVALUATE`, and `Cobol85` relaxed `PERFORM` in `stmt.rs`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_stmt_tokens_and_relaxed_variants_100() -> Result<()> {
     let eof_sp = SourceSpan::new(
@@ -362,6 +383,10 @@ PERFORM VARYING I FROM 1 UNTIL I > 2 CONTINUE END-PERFORM.
 }
 
 /// Closes every remaining verb and clause recovery branch in `parser/stmt.rs` to 100.00%.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_stmt_division_100() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -447,6 +472,10 @@ P3.
 }
 
 /// Closes every remaining branch in `parser/report_screen.rs` (Part 1: `REPORT SECTION` & `RD` clauses).
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_report_section_100() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -491,6 +520,10 @@ RD R5 PAGE 60 LINES + .
 }
 
 /// Closes every remaining branch in `parser/report_screen.rs` (Part 2: `SCREEN SECTION` & TUI `DISPLAY`/`ACCEPT`).
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_screen_and_tui_100() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);

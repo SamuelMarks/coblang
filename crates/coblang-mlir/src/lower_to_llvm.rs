@@ -1155,6 +1155,10 @@ enum GlobalMutability {
 ///
 /// * `op` - Verified `cobol.storage` operation.
 /// * `rw` - Rewrite state.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::MlirVerification`] if `init_hex` cannot be decoded.
 fn lower_storage_global(op: OperationRef<'_, '_>, rw: &LlvmRewriteState<'_>) -> Result<()> {
     let sym_name = read_str_attr(op, "sym_name");
     let storage_kind = read_str_attr(op, "storage_kind");

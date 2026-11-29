@@ -475,7 +475,7 @@ pub fn decode_numeric_field(bytes: &[u8], desc: &MoveFieldDesc) -> Result<FixedD
             trunc,
         } => {
             let layout = build_binary_layout(*byte_width, *digits, *scale, *sign, *endian, *trunc);
-            decode_binary(bytes, layout)
+            decode_gnu_or_iso_binary(bytes, layout, desc.display_style)
         }
         HirType::FloatBinary { width } => decode_float_field(bytes, FloatFieldKind::Binary(*width)),
         HirType::FloatDecimal { width } => {
@@ -1994,9 +1994,10 @@ fn encode_decimal_payload(
                 *trunc
             };
             (
-                encode_binary(
+                encode_gnu_or_iso_binary(
                     dec,
                     build_binary_layout(*byte_width, *digits, *scale, *sign, *endian, eff_trunc),
+                    dst_desc.display_style,
                     mode,
                     high_order,
                 ),
@@ -2037,6 +2038,64 @@ fn encode_decimal_payload(
         ),
     };
     Ok((res?, pad_byte))
+}
+
+/// Encodes `dec` into binary bytes, matching `GnuCOBOL` GMP one's-complement storage on negative `> 8`-byte big-endian `COMP-4`.
+///
+/// # Arguments
+///
+/// * `dec` - Source fixed-point decimal value.
+/// * `layout` - Validated [`BinaryLayout`].
+/// * `display_style` - Active [`HirDisplayStyle`] (`GnuPrettyWidth`/`GnuHardwareWidth` vs `IsoPicWidth`).
+/// * `mode` - Active [`RoundingMode`].
+/// * `high_order` - Overflow vs wrap/modulo-truncation policy.
+fn encode_gnu_or_iso_binary(
+    dec: &FixedDecimal,
+    layout: BinaryLayout,
+    display_style: HirDisplayStyle,
+    mode: RoundingMode,
+    high_order: HighOrderPolicy,
+) -> Result<(Vec<u8>, SizeErrorStatus)> {
+    let (mut bytes, status) = encode_binary(dec, layout, mode, high_order)?;
+    if display_style != HirDisplayStyle::IsoPicWidth
+        && layout.byte_width > 8
+        && layout.byte_order == BinaryByteOrder::BigEndian
+        && layout.sign == BinarySignMode::Signed
+        && bytes.first().is_some_and(|b| (b & 0x80) != 0)
+    {
+        let _ = bytes.iter_mut().rev().fold(1_u8, |borrow, b| {
+            let (nb, next_borrow) = b.overflowing_sub(borrow);
+            *b = nb;
+            u8::from(next_borrow)
+        });
+    }
+    Ok((bytes, status))
+}
+
+/// Decodes binary `bytes`, reversing `GnuCOBOL` GMP one's-complement storage on negative `> 8`-byte big-endian `COMP-4`.
+///
+/// # Arguments
+///
+/// * `bytes` - Stored binary bytes.
+/// * `layout` - Declared [`BinaryLayout`].
+/// * `display_style` - Active [`HirDisplayStyle`].
+fn decode_gnu_or_iso_binary(
+    bytes: &[u8],
+    layout: BinaryLayout,
+    display_style: HirDisplayStyle,
+) -> Result<FixedDecimal> {
+    if display_style != HirDisplayStyle::IsoPicWidth
+        && layout.byte_width > 8
+        && layout.byte_order == BinaryByteOrder::BigEndian
+        && layout.sign == BinarySignMode::Signed
+        && bytes.first().is_some_and(|b| (b & 0x80) != 0)
+    {
+        let inv: Vec<u8> = bytes.iter().map(|&b| !b).collect();
+        let mut ul = layout;
+        ul.sign = BinarySignMode::Unsigned;
+        return decode_binary(&inv, ul).map(FixedDecimal::negate);
+    }
+    decode_binary(bytes, layout)
 }
 
 /// Encodes `dec` into a native-endian signed binary integer of width `dst_len.clamp(1, 16)` for non-numeric fallback destinations.

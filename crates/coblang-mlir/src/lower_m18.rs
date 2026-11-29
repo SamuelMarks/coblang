@@ -1,6 +1,7 @@
 //! Milestone M18 (`REPORT SECTION`, `INITIATE`, `GENERATE`, `TERMINATE`, `SUPPRESS`, and
 //! `USE BEFORE REPORTING`) HIR-to-`cobol` MLIR lowering.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use coblang_common::{DataItemId, DigitCount, Result, ScaleFactor, SourceSpan};

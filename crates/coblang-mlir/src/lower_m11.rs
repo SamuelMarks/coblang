@@ -2,6 +2,8 @@
 //! `BASED` / `LINKAGE` indirect base pointers, `SET` pointer/address/entry operations,
 //! `ALLOCATE`, and `FREE` from HIR to `cobol` MLIR.
 
+#![forbid(unsafe_code)]
+
 use coblang_common::{
     ByteLength, ByteOffset, DataItemId, DigitCount, FeatureTag, Result, ScaleFactor, SourceSpan,
 };
@@ -958,6 +960,10 @@ fn lower_based_item_alloc<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if constant image interning or move op emission fails.
 pub(crate) fn apply_based_root_value_image<'ctx, 'b, 'e: 'b>(
     raw_ptr: Value<'ctx, 'b>,
     root: &RootStorageRecord,
@@ -4931,7 +4937,11 @@ fn lower_fd_x91_bridge_arg<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
-fn effective_place_call_len<'ctx, 'b, 'e: 'b>(
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if resolving the `ANY LENGTH` global storage pointer fails.
+pub(crate) fn effective_place_call_len<'ctx, 'b, 'e: 'b>(
     pl: &HirPlace,
     default_len: Value<'ctx, 'b>,
     block: &'b Block<'ctx>,
@@ -4966,6 +4976,10 @@ fn effective_place_call_len<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if argument expression, place view, or temporary buffer lowering fails.
 pub(crate) fn lower_single_call_arg<'ctx, 'b, 'e: 'b>(
     arg: &HirCallArg,
     block: &'b Block<'ctx>,
@@ -5666,6 +5680,7 @@ fn emit_post_call_branches<'ctx, 'b, 'e: 'b>(
     );
     let exc_reg = Region::new();
     let exc_blk = exc_reg.append_block(Block::new(&[]));
+    state.last_emitted_stmt_trace = None;
     for st in &spec.on_exception {
         lower_stmt(st, &exc_blk, prog_ctx, state)?;
     }
@@ -5673,12 +5688,14 @@ fn emit_post_call_branches<'ctx, 'b, 'e: 'b>(
 
     let ok_reg = Region::new();
     let ok_blk = ok_reg.append_block(Block::new(&[]));
+    state.last_emitted_stmt_trace = None;
     store_call_returning(&spec.returning, callee_rc, &ok_blk, prog_ctx, state, loc)?;
     for st in &spec.not_on_exception {
         lower_stmt(st, &ok_blk, prog_ctx, state)?;
     }
     let _ = ok_blk.append_operation(scf::r#yield(&[], loc));
 
+    state.last_emitted_stmt_trace = None;
     let _ = block.append_operation(scf::r#if(is_exc, &[], exc_reg, ok_reg, loc));
     Ok(())
 }

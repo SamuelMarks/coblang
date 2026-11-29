@@ -1,5 +1,6 @@
 //! Stage 11 exhaustive 100% function, line, and branch coverage suite for `coblang-syntax`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;

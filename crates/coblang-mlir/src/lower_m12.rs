@@ -2,6 +2,8 @@
 //! `MODULE-*` call-stack tracking, `FUNCTION-ID` User-Defined Function invocation, and
 //! function-result reference modification) HIR-to-`cobol` MLIR lowering.
 
+#![forbid(unsafe_code)]
+
 use coblang_common::Result;
 use coblang_hir::{
     DataCategory, HirCallArg, HirExpr, HirExtIntrinsic, HirInternalCharset, HirM12Arg,

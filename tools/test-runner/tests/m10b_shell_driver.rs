@@ -236,6 +236,16 @@ fn m4_parser_unquoting_and_candidate_selection_branches() {
     );
     assert!(is_shell_driver_candidate(&rm_static));
 
+    let rm_dump = make_manifest(
+        "gnucobol/run_misc/0149_stack_and_dump_feature",
+        SuiteId::GnuCobol,
+        "tests/testsuite.src/run_misc.at",
+        1,
+        "t",
+        "prog.cob",
+    );
+    assert!(is_shell_driver_candidate(&rm_dump));
+
     let rm_other = make_manifest(
         "gnucobol/run_misc/0001_other",
         SuiteId::GnuCobol,

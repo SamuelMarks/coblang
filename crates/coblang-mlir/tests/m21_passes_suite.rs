@@ -1,6 +1,8 @@
 //! Exhaustive unit and optimization parity tests for Milestone M21 MLIR passes (`promote_perform`,
 //! `const_fold_move`, and `fuse_decimal`).
 
+#![forbid(unsafe_code)]
+
 use coblang_common::{CoblangError, Dialect, OptimizationLevel, Result, SourceFormat};
 use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap, SymbolInterner, WarningPolicy};
 use coblang_mlir::ops::{
@@ -35,6 +37,10 @@ use melior::ir::{Block, Identifier, Module, Region, RegionLike, Type, Value};
 ///
 /// * `ctx` - Owning [`CobolMlirContext`].
 /// * `src` - Free-form COBOL source text.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if preprocessing, parsing, semantic lowering, or MLIR verification fails.
 fn compile_cobol_mlir<'c>(
     ctx: &'c CobolMlirContext,
     src: &str,
@@ -70,6 +76,10 @@ fn compile_cobol_mlir<'c>(
 /// # Arguments
 ///
 /// * `res` - Result of `OperationRef::result(0)`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::MlirVerification`] if `res` lacks an SSA result.
 fn to_val<'c, 'a>(
     res: core::result::Result<melior::ir::operation::OperationResult<'c, 'a>, melior::Error>,
 ) -> Result<Value<'c, 'a>> {
@@ -347,6 +357,10 @@ STOP RUN.
 /// # Arguments
 ///
 /// * `ctx` - Owning [`CobolMlirContext`].
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if MLIR op construction or module verification fails.
 fn build_synthetic_move_edge_module(ctx: &CobolMlirContext) -> Result<VerifiedCobolMlirModule<'_>> {
     use coblang_common::{DigitCount, ScaleFactor};
     use coblang_hir::{Comp6Mode, HirProgramFormatting, HirType, JustifiedSpec, Signedness};
@@ -419,6 +433,10 @@ fn build_synthetic_move_edge_module(ctx: &CobolMlirContext) -> Result<VerifiedCo
 /// * `blk` - Target [`Block`].
 /// * `bit_width` - Integer bit width (`32` or `64`).
 /// * `val` - Constant value.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::MlirVerification`] if the appended constant lacks an SSA result.
 fn emit_const_int<'c, 'b>(
     ctx: &'c CobolMlirContext,
     blk: &'b Block<'c>,
@@ -445,6 +463,10 @@ fn emit_const_int<'c, 'b>(
 /// * `blk` - Target [`Block`].
 /// * `sym` - Storage global symbol name.
 /// * `byte_len` - Byte length.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if `cobol.field_view` construction fails.
 fn emit_fv<'c, 'b>(
     ctx: &'c CobolMlirContext,
     blk: &'b Block<'c>,
@@ -477,6 +499,10 @@ fn emit_fv<'c, 'b>(
 /// * `ctx` - Owning [`CobolMlirContext`].
 /// * `blk` - Target [`Block`].
 /// * `ops` - 9-element operand slice.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if `cobol.rt_dispatch` construction fails.
 fn emit_move_desc<'c>(
     ctx: &'c CobolMlirContext,
     blk: &Block<'c>,
@@ -499,6 +525,10 @@ fn emit_move_desc<'c>(
 /// * `blk` - Target [`Block`].
 /// * `spec_len` - Byte length of `@__ro_spec`.
 /// * `bcd_len` - Byte length of `@__ro_pspec`.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if synthetic MLIR operation building fails.
 fn populate_synthetic_move_edge_ops<'c>(
     ctx: &'c CobolMlirContext,
     blk: &Block<'c>,
@@ -696,5 +726,142 @@ STOP RUN.
             .to_mlir_text()
             .contains("NOFUSE")
     );
+    Ok(())
+}
+
+/// Combined COBOL torture program exercising `opt_fastpath`, `const_fold_move`, `fuse_decimal`,
+/// `promote_perform`, `LENGTH OF`, `ADDRESS OF`, `SET ... TO SIZE OF`, `WHEN-COMPILED`, and bitwise ops.
+const COMBINED_OPT_TORTURE_COBOL: &str = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. OPTTORT.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-FAST-A     PIC S9(9) COMP-5 VALUE 10.
+01 WS-FAST-B     PIC S9(9) COMP-5 VALUE 20.
+01 WS-FAST-WIDE  PIC S9(18) COMP-5 VALUE 1000.
+01 WS-ALPHA-SRC  PIC X(8) VALUE 'FASTPATH'.
+01 WS-ALPHA-DST  PIC X(8).
+01 WS-EDITED     PIC $$$,$$9.99CR.
+01 WS-PACKED     PIC S9(6)V99 COMP-3.
+01 WS-ZONED      PIC S9(4)V99 VALUE -12.50.
+01 WS-DEC-OUT    PIC S9(7)V99 COMP-3.
+01 WS-LEN        PIC 9(9) COMP-5.
+01 WS-SZ         PIC 9(9) COMP-5.
+01 WS-PTR        USAGE POINTER.
+01 WS-WC         PIC X(16).
+01 WS-BITS       PIC 9(9) COMP-5.
+PROCEDURE DIVISION.
+S-ENTRY SECTION.
+P-MAIN.
+    MOVE WS-ALPHA-SRC TO WS-ALPHA-DST.
+    COMPUTE WS-FAST-A = WS-FAST-A + WS-FAST-B * 3.
+    ADD WS-FAST-A TO WS-FAST-WIDE.
+    MOVE LENGTH OF WS-ALPHA-SRC TO WS-LEN.
+    SET WS-SZ TO SIZE OF WS-EDITED.
+    SET WS-PTR TO ADDRESS OF WS-ALPHA-DST.
+    MOVE WHEN-COMPILED TO WS-WC.
+    COMPUTE WS-BITS = (15 B-AND 7) B-OR (3 B-XOR 1) + (2 B-SHIFT-L 2) + (16 B-SHIFT-R 1).
+    PERFORM P-CHAIN.
+    PERFORM P-THRU-A THRU P-THRU-B.
+    STOP RUN.
+P-LEAF.
+    MOVE -987.25 TO WS-EDITED.
+    MOVE WS-ZONED TO WS-PACKED.
+    COMPUTE WS-DEC-OUT = WS-PACKED + 2.50.
+P-CHAIN.
+    MOVE 42.75 TO WS-PACKED.
+    PERFORM P-LEAF.
+P-THRU-A.
+    ADD 1 TO WS-FAST-B.
+P-THRU-B.
+    SUBTRACT 1 FROM WS-FAST-B.
+";
+
+/// Verifies `-O0`..`-Os` full pipeline and all pairwise/triple combinations of `promote_perform`,
+/// `const_fold_move`, `fuse_decimal`, and `opt_fastpath`.
+#[test]
+fn opt_passes_o0_to_os_and_pairwise_combinations_torture() -> Result<()> {
+    let ctx = CobolMlirContext::new();
+
+    for opt_level in [
+        OptimizationLevel::O0,
+        OptimizationLevel::O1,
+        OptimizationLevel::O2,
+        OptimizationLevel::O3,
+        OptimizationLevel::Os,
+    ] {
+        let verified = compile_cobol_mlir(&ctx, COMBINED_OPT_TORTURE_COBOL)?;
+        let opt_mod = run_cobol_opt_passes(&ctx, verified, opt_level)?;
+        let opt_txt = opt_mod.to_mlir_text();
+        if opt_level == OptimizationLevel::O0 {
+            assert!(!opt_txt.contains("__cobol_const_move_"));
+            assert!(!opt_txt.contains("promoted_callee"));
+        } else {
+            assert!(opt_txt.contains("__cobol_const_move_"));
+            assert!(opt_txt.contains("promoted_callee"));
+        }
+        for main_mode in [MainEntryMode::EmitMain, MainEntryMode::OmitMain] {
+            let fresh = compile_cobol_mlir(&ctx, COMBINED_OPT_TORTURE_COBOL)?;
+            let lowered = lower_cobol_to_llvm_mlir(&ctx, &fresh, opt_level, main_mode)?;
+            let llvm_txt = lowered.to_mlir_text();
+            assert!(llvm_txt.contains("__coblang_prog_OPTTORT"));
+            if opt_level != OptimizationLevel::O0 {
+                assert!(llvm_txt.contains("__cobol_const_move_"));
+                assert!(llvm_txt.contains("coblang_rt_dec_push_ascii"));
+            }
+            assert_eq!(
+                llvm_txt.contains("llvm.func @main"),
+                main_mode == MainEntryMode::EmitMain
+            );
+        }
+    }
+
+    // Verify pairwise and reverse-order pass compositions preserve dialect invariants and lower cleanly to LLVM.
+    let v_cf_fd = run_fuse_decimal_pass(
+        &ctx,
+        run_const_fold_move_pass(&ctx, compile_cobol_mlir(&ctx, COMBINED_OPT_TORTURE_COBOL)?)?,
+    )?;
+    let _ = lower_cobol_to_llvm_mlir(
+        &ctx,
+        &v_cf_fd,
+        OptimizationLevel::O0,
+        MainEntryMode::OmitMain,
+    )?;
+
+    let v_cf_pp = run_promote_perform_pass(
+        &ctx,
+        run_const_fold_move_pass(&ctx, compile_cobol_mlir(&ctx, COMBINED_OPT_TORTURE_COBOL)?)?,
+    )?;
+    let _ = lower_cobol_to_llvm_mlir(
+        &ctx,
+        &v_cf_pp,
+        OptimizationLevel::O0,
+        MainEntryMode::OmitMain,
+    )?;
+
+    let v_fd_pp = run_promote_perform_pass(
+        &ctx,
+        run_fuse_decimal_pass(&ctx, compile_cobol_mlir(&ctx, COMBINED_OPT_TORTURE_COBOL)?)?,
+    )?;
+    let _ = lower_cobol_to_llvm_mlir(
+        &ctx,
+        &v_fd_pp,
+        OptimizationLevel::O0,
+        MainEntryMode::OmitMain,
+    )?;
+
+    let v_pp_cf_fd = run_fuse_decimal_pass(
+        &ctx,
+        run_const_fold_move_pass(
+            &ctx,
+            run_promote_perform_pass(&ctx, compile_cobol_mlir(&ctx, COMBINED_OPT_TORTURE_COBOL)?)?,
+        )?,
+    )?;
+    let _ = lower_cobol_to_llvm_mlir(
+        &ctx,
+        &v_pp_cf_fd,
+        OptimizationLevel::O2,
+        MainEntryMode::EmitMain,
+    )?;
     Ok(())
 }

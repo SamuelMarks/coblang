@@ -1,6 +1,9 @@
 //! Milestone M9 table operations: scoped `EC-BOUND-*` masks, `SEARCH` / `SEARCH ALL` desugaring,
 //! and in-memory `SORT table` semantic lowering.
 
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+
 use coblang_common::{ByteLength, DataItemId, ScaleFactor, SourceSpan, SymbolId};
 use coblang_diag::{
     BoundCheckToggle, Diagnostic, DiagnosticCode, InitialBoundsChecks, RefModZeroLengthPolicy,

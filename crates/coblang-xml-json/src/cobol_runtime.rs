@@ -496,7 +496,15 @@ fn should_suppress_cobol_leaf(
     })
 }
 
-/// Formats an elementary item's text for XML output, returning `Err(hex_string)` on invalid XML bytes.
+/// Encoded XML scalar payload distinguishing valid character data from non-XML raw hex bytes.
+enum FormattedXmlScalar {
+    /// Valid XML character text ready for escaping.
+    Text(String),
+    /// Lowercase hex byte string emitted inside `<hex.tag>` when raw bytes are invalid XML/UTF-8.
+    InvalidHex(String),
+}
+
+/// Formats an elementary item's text for XML output, returning [`FormattedXmlScalar::InvalidHex`] on invalid XML bytes.
 ///
 /// # Arguments
 /// * `category` - Elementary category.
@@ -508,25 +516,27 @@ fn format_xml_scalar(
     formatted: &str,
     raw_bytes: &[u8],
     decimal_sep: DecimalSepMode,
-) -> Result<String, String> {
+) -> FormattedXmlScalar {
     match category {
         CobolGenCategory::Alphanumeric(just) => {
             let Ok(utf8) = std::str::from_utf8(raw_bytes) else {
-                return Err(hex_lower(raw_bytes));
+                return FormattedXmlScalar::InvalidHex(hex_lower(raw_bytes));
             };
             if utf8.chars().any(|c| !is_valid_xml_char(c)) {
-                return Err(hex_lower(raw_bytes));
+                return FormattedXmlScalar::InvalidHex(hex_lower(raw_bytes));
             }
-            Ok(trim_cobol_alpha(utf8, just))
+            FormattedXmlScalar::Text(trim_cobol_alpha(utf8, just))
         }
         CobolGenCategory::Numeric => {
             if decimal_sep == DecimalSepMode::Comma {
-                Ok(formatted.replace('.', ","))
+                FormattedXmlScalar::Text(formatted.replace('.', ","))
             } else {
-                Ok(formatted.to_owned())
+                FormattedXmlScalar::Text(formatted.to_owned())
             }
         }
-        CobolGenCategory::NumericEdited | CobolGenCategory::Boolean => Ok(formatted.to_owned()),
+        CobolGenCategory::NumericEdited | CobolGenCategory::Boolean => {
+            FormattedXmlScalar::Text(formatted.to_owned())
+        }
     }
 }
 
@@ -657,7 +667,7 @@ fn emit_xml_node(
             let qname = qualify_tag(ctx.ns_pfx, &local_tag);
             let xmlns_decl = root_xmlns_attr(depth, ctx.ns_uri, ctx.ns_pfx);
             match format_xml_scalar(*category, formatted, raw_bytes, ctx.opts.decimal_sep) {
-                Ok(val) => {
+                FormattedXmlScalar::Text(val) => {
                     if val.is_empty() {
                         let _ = write!(out, "<{qname}{xmlns_decl}/>");
                     } else {
@@ -666,7 +676,7 @@ fn emit_xml_node(
                         let _ = write!(out, "</{qname}>");
                     }
                 }
-                Err(hex_str) => {
+                FormattedXmlScalar::InvalidHex(hex_str) => {
                     ctx.had_hex = true;
                     let _ = write!(out, "<hex.{qname}{xmlns_decl}>{hex_str}</hex.{qname}>");
                 }
@@ -764,7 +774,8 @@ fn emit_xml_group_child(
             ) {
                 return false;
             }
-            let Ok(val) = format_xml_scalar(*category, formatted, raw_bytes, ctx.opts.decimal_sep)
+            let FormattedXmlScalar::Text(val) =
+                format_xml_scalar(*category, formatted, raw_bytes, ctx.opts.decimal_sep)
             else {
                 return false;
             };
@@ -795,7 +806,8 @@ fn emit_xml_group_child(
             ) {
                 return false;
             }
-            let Ok(val) = format_xml_scalar(*category, formatted, raw_bytes, ctx.opts.decimal_sep)
+            let FormattedXmlScalar::Text(val) =
+                format_xml_scalar(*category, formatted, raw_bytes, ctx.opts.decimal_sep)
             else {
                 return false;
             };

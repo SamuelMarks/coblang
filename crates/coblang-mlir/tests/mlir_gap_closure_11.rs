@@ -1,6 +1,8 @@
 //! Targeted HIR-to-MLIR and LLVM lowering integration suite closing all remaining function,
 //! line, and branch coverage gaps across `coblang-mlir`.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::path::Path;
 

@@ -249,9 +249,13 @@ fn runtime_profiler_stack_overflow_trace_and_csv() {
 "
     ));
 
-    assert!(prof.enter_frame(m_id, "prog.cob", 4, 300).is_ok());
+    let ok_enter = prof.enter_frame(m_id, "prog.cob", 4, 300);
+    assert!(ok_enter.is_ok());
+    assert!(!ok_enter.is_err());
+    assert_eq!(ok_enter.err(), None);
     assert!(prof.enter_frame(p_id, "prog.cob", 5, 310).is_ok());
     let ovf = prof.enter_frame(s_id, "prog.cob", 8, 320);
+    assert!(!ovf.is_ok());
     assert!(ovf.is_err());
     assert!(
         ovf.err()

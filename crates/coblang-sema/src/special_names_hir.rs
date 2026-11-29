@@ -1652,52 +1652,12 @@ PROCEDURE DIVISION.
             &interner,
             &mut sink,
         );
-        env.configuration.national_collating_spans.push(sp());
-        env.configuration.special_names.alphabets.extend([
-            AlphabetDecl {
-                name: sym(&mut interner, "MIS-ALNUM"),
-                domain: coblang_syntax::ast::AlphabetDomain::Alphanumeric,
-                mismatched_literal_span: Some(sp()),
-                kind: AlphabetKind::Custom(vec![SpecialNamesAtom::StringBytes(vec![b'A'])]),
-                span: sp(),
-            },
-            AlphabetDecl {
-                name: sym(&mut interner, "MIS-NAT"),
-                domain: coblang_syntax::ast::AlphabetDomain::National,
-                mismatched_literal_span: Some(sp()),
-                kind: AlphabetKind::Custom(vec![SpecialNamesAtom::StringBytes(vec![b'A'])]),
-                span: sp(),
-            },
-            AlphabetDecl {
-                name: sym(&mut interner, "OK-NAT"),
-                domain: coblang_syntax::ast::AlphabetDomain::National,
-                mismatched_literal_span: None,
-                kind: AlphabetKind::Custom(vec![SpecialNamesAtom::StringBytes(vec![b'A'])]),
-                span: sp(),
-            },
-        ]);
-        env.configuration.special_names.switches.push(SwitchDecl {
-            system_name: sym(&mut interner, "SWITCH-0"),
-            mnemonic: None,
-            on_condition: None,
-            off_condition: None,
-            status_clauses: vec![
-                (coblang_syntax::ast::SwitchClauseKind::On, sp()),
-                (coblang_syntax::ast::SwitchClauseKind::On, sp()),
-                (coblang_syntax::ast::SwitchClauseKind::Off, sp()),
-                (coblang_syntax::ast::SwitchClauseKind::Off, sp()),
-            ],
-            span: sp(),
-        });
-        let cob23 = DialectConfig::for_dialect(Dialect::Cobol2023);
-        validate_special_names_division(
-            &env,
+        exercise_mismatched_alphabets_and_dup_switches(
+            &mut env,
             scope,
             &symtab,
             &items,
-            &[],
-            &cob23,
-            &interner,
+            &mut interner,
             &mut sink,
         );
         let def_env = EnvironmentDivision::default();
@@ -1712,6 +1672,65 @@ PROCEDURE DIVISION.
             &mut sink,
         );
         assert!(sink.has_errors());
+    }
+
+    /// Exercises mismatched alphabet literal domains, `NATIONAL COLLATING`, and duplicate `ON`/`OFF` switch clauses.
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - Mutable [`EnvironmentDivision`].
+    /// * `scope` - Unit [`ScopeId`].
+    /// * `symtab` - Populated [`SymbolTable`].
+    /// * `items` - Solved [`HirDataItem`] slice.
+    /// * `interner` - Mutable [`SymbolInterner`].
+    /// * `sink` - Diagnostic sink.
+    fn exercise_mismatched_alphabets_and_dup_switches(
+        env: &mut EnvironmentDivision,
+        scope: ScopeId,
+        symtab: &SymbolTable,
+        items: &[HirDataItem],
+        interner: &mut SymbolInterner,
+        sink: &mut DiagnosticSink,
+    ) {
+        env.configuration.national_collating_spans.push(sp());
+        env.configuration.special_names.alphabets.extend([
+            AlphabetDecl {
+                name: sym(interner, "MIS-ALNUM"),
+                domain: coblang_syntax::ast::AlphabetDomain::Alphanumeric,
+                mismatched_literal_span: Some(sp()),
+                kind: AlphabetKind::Custom(vec![SpecialNamesAtom::StringBytes(vec![b'A'])]),
+                span: sp(),
+            },
+            AlphabetDecl {
+                name: sym(interner, "MIS-NAT"),
+                domain: coblang_syntax::ast::AlphabetDomain::National,
+                mismatched_literal_span: Some(sp()),
+                kind: AlphabetKind::Custom(vec![SpecialNamesAtom::StringBytes(vec![b'A'])]),
+                span: sp(),
+            },
+            AlphabetDecl {
+                name: sym(interner, "OK-NAT"),
+                domain: coblang_syntax::ast::AlphabetDomain::National,
+                mismatched_literal_span: None,
+                kind: AlphabetKind::Custom(vec![SpecialNamesAtom::StringBytes(vec![b'A'])]),
+                span: sp(),
+            },
+        ]);
+        env.configuration.special_names.switches.push(SwitchDecl {
+            system_name: sym(interner, "SWITCH-0"),
+            mnemonic: None,
+            on_condition: None,
+            off_condition: None,
+            status_clauses: vec![
+                (coblang_syntax::ast::SwitchClauseKind::On, sp()),
+                (coblang_syntax::ast::SwitchClauseKind::On, sp()),
+                (coblang_syntax::ast::SwitchClauseKind::Off, sp()),
+                (coblang_syntax::ast::SwitchClauseKind::Off, sp()),
+            ],
+            span: sp(),
+        });
+        let cob23 = DialectConfig::for_dialect(Dialect::Cobol2023);
+        validate_special_names_division(env, scope, symtab, items, &[], &cob23, interner, sink);
     }
 
     /// Exercises trailing `THRU` and `ALSO` atoms in `validate_custom_alphabet_duplicates`.

@@ -1,5 +1,8 @@
 //! Hermetic unit and integration coverage suite for Milestone `10A` (`coblang-pp`).
 
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -2228,5 +2231,149 @@ fn regression_0062_consecutive_periods_on_replace_and_copy() -> Result<()> {
         preprocess_source_file("prog.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
     assert!(!sink.has_errors());
     assert!(unit.tokens.iter().any(|t| t.text == "var"));
+    Ok(())
+}
+
+/// Verifies `$SET TRACE` / `NOTRACE` / `NO-TRACE` turn records and `>>COBOL-WORDS` / `>>CALL-CONVENTION` / `$SET` passthrough.
+#[test]
+fn stage11a_trace_set_and_directive_passthrough() -> Result<()> {
+    let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+    let mem = InMemoryCopybookResolver::new();
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &dcfg,
+        debug_policy: DebugLinePolicy::CompileDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &mem,
+    };
+    let src = concat!(
+        "$SET TRACE\n",
+        "$SET NOTRACE\n",
+        "$SET NO-TRACE\n",
+        ">>SET TRACE\n",
+        ">>SET NOTRACE\n",
+        ">>SET NO-TRACE\n",
+        ">> COBOL-WORDS EQUATE \"FOO\" WITH \"BAR\"\n",
+        ">> CALL-CONVENTION STATIC\n",
+        ">>IF 0 = 1\n",
+        "$SET TRACE\n",
+        ">>COBOL-WORDS EQUATE \"SKIP\" WITH \"DEAD\"\n",
+        ">>CALL-CONVENTION COBOL\n",
+        ">>END-IF\n",
+        "IDENTIFICATION DIVISION.\n",
+        "PROGRAM-ID. T11A.\n",
+    );
+    let mut sm = SourceMap::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let unit =
+        preprocess_source_file("t11a.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
+    assert!(!sink.has_errors());
+
+    let trace_states: Vec<TurnCheckingState> = unit
+        .cdf_env
+        .turn_records
+        .iter()
+        .filter(|r| r.exception_names == [String::from("COB-TRACE")])
+        .map(|r| r.state)
+        .collect();
+    assert_eq!(
+        trace_states,
+        vec![
+            TurnCheckingState::Enabled,
+            TurnCheckingState::Disabled,
+            TurnCheckingState::Disabled,
+            TurnCheckingState::Enabled,
+            TurnCheckingState::Disabled,
+            TurnCheckingState::Disabled,
+        ]
+    );
+    assert_eq!(
+        unit.active_lines
+            .iter()
+            .filter(|l| l.code.contains("COBOL-WORDS"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        unit.active_lines
+            .iter()
+            .filter(|l| l.code.contains("CALL-CONVENTION"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        unit.active_lines
+            .iter()
+            .filter(|l| {
+                l.indicator == LineIndicator::VendorDirectiveDollar
+                    && l.code.trim_start().starts_with("SET")
+            })
+            .count(),
+        3
+    );
+    assert!(
+        !unit
+            .tokens
+            .iter()
+            .any(|t| t.text == "COBOL-WORDS" || t.text == "CALL-CONVENTION")
+    );
+    Ok(())
+}
+
+/// Verifies `render_compiler_listing_with_sources` leading `TITLE`, multiline `COPY`, and raw copybook tab/blank rows.
+#[test]
+fn stage11a_listing_tab_and_banner_edge_cases() -> Result<()> {
+    use coblang_pp::render_compiler_listing_with_sources;
+
+    let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+    let mut mem = InMemoryCopybookResolver::new();
+    mem.insert(
+        None,
+        "TABBOOK",
+        "tabbook.cpy",
+        "\t01 TAB-VAR PIC X.\r\n\t   \r\n",
+    );
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &dcfg,
+        debug_policy: DebugLinePolicy::CompileDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &mem,
+    };
+    let src = concat!(
+        "TITLE \"Custom Listing Banner\"\n",
+        "IDENTIFICATION DIVISION.\n",
+        "PROGRAM-ID. T11B.\n",
+        "DATA DIVISION.\n",
+        "WORKING-STORAGE SECTION.\n",
+        "COPY\n",
+        "  TABBOOK.\n",
+        "PROCEDURE DIVISION.\n",
+        "    STOP RUN.\n",
+    );
+    let mut sm = SourceMap::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let unit =
+        preprocess_source_file("t11b.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
+    assert!(!sink.has_errors());
+
+    let listing = render_compiler_listing_with_sources(
+        "t11b.cob",
+        &unit.root_lines,
+        &unit.tokens,
+        Some(&sm),
+        4,
+        &sink,
+        ListingOptions {
+            width: ListingWidth::Wide120,
+            lines_per_page: 55,
+            symbols: ListingSymbols::IncludeSymbols,
+            header: HeaderVisibility::ShowHeader,
+            messages: MessageVisibility::ShowMessages,
+        },
+    );
+    assert!(listing.contains("Custom Listing Banner"));
+    assert!(listing.contains("000001C     01 TAB-VAR PIC X."));
+    assert!(listing.contains("000002C\n"));
     Ok(())
 }

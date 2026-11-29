@@ -4,9 +4,13 @@ use std::path::Path;
 
 use coblang_common::{Result, TestManifest, encode_manifest_bundle};
 
+/// Importer for GCC `gcobol` (`gcc/testsuite/cobol.dg` & `libgcobol`) DejaGnu tests.
 pub mod gcobol;
+/// Importer for `GnuCOBOL` Autotest (`tests/testsuite.src/*.at`) test groups.
 pub mod gnucobol;
+/// Importer for the US DoD / NIST CCVS-85 (`newcob.val`) COBOL-85 validation suite.
 pub mod nist85;
+/// Automatic `FeatureTag` classifier and cross-suite equivalence linker.
 pub mod taxonomy;
 
 /// Summary statistics returned by [`import_and_write_all_ported_suites`].

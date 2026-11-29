@@ -2,6 +2,8 @@
 //! `FUNCTION-ID` UDFs, algebraic/ODO probes, OO/unicode/pointer staging) and Milestone M13
 //! (`lower_m13.rs`: `>>TURN`, `RAISE`/`RESUME`, `DECLARATIVES`, recursive frames, and NIST `DB`).
 
+#![forbid(unsafe_code)]
+
 use std::path::Path;
 use std::sync::Mutex;
 

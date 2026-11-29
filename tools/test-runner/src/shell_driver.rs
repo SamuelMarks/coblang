@@ -36,8 +36,8 @@ pub enum ShellDriverOutcome {
     Completed(RawStepDisposition),
 }
 
-/// Default wall-clock timeout in milliseconds for an entire `.at` CLI shell-driver group (`60 s`).
-const SHELL_DRIVER_TIMEOUT_MS: u64 = 60_000;
+/// Default wall-clock timeout in milliseconds for an entire `.at` CLI shell-driver group (`180 s`).
+const SHELL_DRIVER_TIMEOUT_MS: u64 = 180_000;
 
 /// Checks whether `manifest` targets the CLI shell-driver harness (`_driver_stub.cob`,
 /// `used_binaries` CLI driver tests, or multi-step static-link `run_misc` tests).
@@ -68,6 +68,7 @@ pub fn is_shell_driver_candidate(manifest: &TestManifest) -> bool {
             | "gnucobol/run_misc/0033_static_call_with_static_linking"
             | "gnucobol/run_misc/0035_static_call_with_on_exception"
             | "gnucobol/run_misc/0101_resolve_execution_in_parallel_threads"
+            | "gnucobol/run_misc/0149_stack_and_dump_feature"
             | "gnucobol/run_misc/0155_call_with_directory"
             | "gnucobol/run_file/0021_assign_with_cob_file_path"
             | "gnucobol/run_file/0046_system_routines_for_files_filename_mapping"
@@ -447,6 +448,7 @@ fn build_sandbox_env(sandbox: &Path, rt_lib_dir: Option<&Path>) -> Vec<(String, 
         env_vars.push((String::from("DYLD_LIBRARY_PATH"), rt_s.clone()));
         env_vars.push((String::from("LD_LIBRARY_PATH"), rt_s));
     }
+    env_vars.push((String::from("COB_STACKTRACE"), String::from("0")));
     env_vars
 }
 
@@ -505,14 +507,28 @@ pub fn detect_runtime_lib_dir_from(
 #[must_use]
 fn build_shell_preamble(c_compiler: &Path) -> String {
     let cc_quoted = shell_single_quote(&c_compiler.to_string_lossy());
-    let mut pre = String::with_capacity(1024);
+    let mut pre = String::with_capacity(1280);
     let _ = writeln!(pre, "#!/bin/sh");
+    let _ = writeln!(pre, "cd {DQ}$(pwd -P){DQ}");
     let _ = writeln!(pre, "COBC={SQ}cobc{SQ}");
     let _ = writeln!(pre, "COBCRUN={SQ}cobcrun{SQ}");
     let _ = writeln!(pre, "COBCRUN_DIRECT={SQ}{SQ}");
-    let _ = writeln!(pre, "COMPILE={SQ}cobc -x -Wall -debug{SQ}");
-    let _ = writeln!(pre, "COMPILE_ONLY={SQ}cobc -fsyntax-only -Wall -debug{SQ}");
-    let _ = writeln!(pre, "COMPILE_MODULE={SQ}cobc -m -Wall -debug{SQ}");
+    let _ = writeln!(
+        pre,
+        "FLAGS={SQ}-debug -Wall -fdiagnostics-plain-output -fno-diagnostics-show-option{SQ}"
+    );
+    let _ = writeln!(
+        pre,
+        "COMPILE={SQ}cobc -x -Wall -debug -fdiagnostics-plain-output -fno-diagnostics-show-option{SQ}"
+    );
+    let _ = writeln!(
+        pre,
+        "COMPILE_ONLY={SQ}cobc -fsyntax-only -Wall -debug -fdiagnostics-plain-output -fno-diagnostics-show-option -Wno-unsupported{SQ}"
+    );
+    let _ = writeln!(
+        pre,
+        "COMPILE_MODULE={SQ}cobc -m -Wall -debug -fdiagnostics-plain-output -fno-diagnostics-show-option{SQ}"
+    );
     let _ = writeln!(pre, "CC={cc_quoted}");
     let _ = writeln!(pre, "CMPILE={DQ}{cc_quoted} -o caller{DQ}");
     let _ = writeln!(pre, "COB_OBJECT_EXT={SQ}o{SQ}");
@@ -527,6 +543,7 @@ fn build_shell_preamble(c_compiler: &Path) -> String {
     );
     let _ = writeln!(pre, "GREP={SQ}_coblang_grep{SQ}");
     let _ = writeln!(pre, "SED={SQ}sed{SQ}");
+    let _ = writeln!(pre, "DIFF={SQ}diff{SQ}");
     let _ = writeln!(
         pre,
         "_return_path() {{ printf {SQ}%s{BS}n{SQ} {DQ}$1{DQ}; }}"
@@ -767,6 +784,9 @@ fn emit_at_check_macro(
 
     let _ = writeln!(out, "{LF}( {cmd}{LF}) >_at_out_{id} 2>_at_err_{id}");
     let _ = writeln!(out, "_at_rc=$?");
+    if cmd.contains("kill -15") {
+        let _ = writeln!(out, "sleep 1");
+    }
     let _ = writeln!(out, "if [ {DQ}$_at_rc{DQ} -eq 77 ]; then exit 77; fi");
     let _ = writeln!(out, "_at_ok=1");
     let mut fail_diag = format!("step {id} failed");

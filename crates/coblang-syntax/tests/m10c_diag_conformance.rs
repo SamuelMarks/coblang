@@ -1,5 +1,6 @@
 //! Conformance and branch-coverage tests for Milestone 10C syntax recovery, word directives, and `-W*` diagnostics.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;
@@ -24,6 +25,10 @@ use coblang_syntax::parse_preprocessed_unit;
 /// * `fmt` - Initial reference format (`Fixed` or `Free`).
 /// * `dialect` - Active [`DialectConfig`].
 /// * `policy` - Active [`WarningPolicy`].
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 fn run_parse_with(
     src: &str,
     fmt: SourceFormat,
@@ -61,6 +66,10 @@ fn has_diag(sink: &DiagnosticSink, severity: DiagnosticSeverity, needle: &str) -
 }
 
 /// Exercises missing headers, empty/period-only/1-line files, duplicate `IDENTIFICATION DIVISION`, and nested-unit missing `PROCEDURE DIVISION`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn missing_headers_empty_files_and_duplicate_ident_division() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -139,6 +148,10 @@ fn missing_headers_empty_files_and_duplicate_ident_division() -> Result<()> {
 }
 
 /// Exercises missing `DATA DIVISION` / `FILE SECTION` headers and duplicate `IDENTIFICATION DIVISION.` headers.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn missing_data_fd_and_duplicate_ident_division() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -199,6 +212,10 @@ END PROGRAM OUTER-P.
 }
 
 /// Exercises `-Wmissing-period`, `-Wterminator`, `DATE-WRITTEN` obsolete warning, `NEXT SENTENCE`, and empty `WHEN` arms.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn optional_periods_terminators_next_sentence_and_empty_when() -> Result<()> {
     let mut pol = WarningPolicy::new();
@@ -282,6 +299,10 @@ PROCEDURE DIVISION.
 }
 
 /// Exercises `-debug` and custom feature dispositions for `NEXT SENTENCE` and `missing-statement`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn next_sentence_and_empty_when_disposition_variants() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -355,6 +376,10 @@ PROCEDURE DIVISION.
 }
 
 /// Exercises `-Wparentheses` abbreviated relation warnings and invalid conditional expressions.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn parentheses_warnings_and_invalid_conditional_expressions() -> Result<()> {
     let mut pol = WarningPolicy::new();
@@ -454,6 +479,10 @@ IF B"1" CONTINUE END-IF.
 }
 
 /// Exercises `INSPECT`, `EXAMINE`, `STRING`, `UNSTRING`, `PERFORM`, `GO TO SECTION`, and `ENTRY`/`CALL-CONVENTION` checks.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn inspect_examine_string_unstring_perform_and_conventions() -> Result<()> {
     let mut gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -554,6 +583,10 @@ S2 SECTION.
 /// * `cob85` - Strict COBOL-85 [`DialectConfig`].
 /// * `gnu` - `GnuCOBOL` [`DialectConfig`].
 /// * `pol` - Active [`WarningPolicy`].
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 fn verify_convention_dialect_and_override_warnings(
     cob85: &DialectConfig,
     gnu: &DialectConfig,
@@ -603,6 +636,10 @@ PROCEDURE DIVISION CHAINING P1 WITH C LINKAGE.
 }
 
 /// Exercises `>>COBOL-WORDS`, Micro Focus `$SET`, `-freserved=`, and `-fnot-reserved=` rules.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn cobol_words_mf_set_and_cli_reserved_word_directives() -> Result<()> {
     let mut gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -700,6 +737,10 @@ WORKING-STORAGE SECTION.
 }
 
 /// Exercises minimal `PROGRAM-ID` forms (`0042`), COBOL-85 unnamed sections (`0048`), invalid `NOT (...)` conditions (`0132`), and context-sensitive aliases (`0161`).
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn minimal_program_id_unnamed_sections_and_context_aliases() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -772,6 +813,10 @@ fn minimal_program_id_unnamed_sections_and_context_aliases() -> Result<()> {
 }
 
 /// Exercises bare `PROGRAM-ID.` / `PROGRAM-ID` missing-name diagnostics under `GnuCOBOL` and ISO dialects.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn bare_program_id_missing_name_diagnostics() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -837,6 +882,10 @@ fn bare_program_id_missing_name_diagnostics() -> Result<()> {
 }
 
 /// Exercises COBOL-85 unnamed sections, invalid parenthesized `NOT`/`IS` operators, and context-sensitive aliases.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn cobol85_unnamed_sections_and_context_aliases() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -908,6 +957,10 @@ PROCEDURE DIVISION.
 }
 
 /// Exercises continuation-line buffer overrun (`lib.rs`), AST `.span()` accessors, `stmt_diag`, `word_directives`, and `parser/mod` edge branches.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn continuation_overrun_ast_spans_and_directive_recovery_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -979,6 +1032,10 @@ PROCEDURE DIVISION.
 }
 
 /// Exercises `$SET`, `>>COBOL-WORDS`, quoted `>>SOURCE FORMAT`, and `missing-statement` disposition variants.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn free_directives_and_missing_stmt_dispositions() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -1058,6 +1115,10 @@ P2.
 }
 
 /// Exercises `parser/mod.rs` unit headers, nested function/program recovery, OO `IMPLEMENTS`, and `PROCESS`/`CBL` cards.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn mod_unit_headers_implements_and_card_recovery_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);

@@ -1,5 +1,6 @@
 //! Branch and line coverage suite for `lexer.rs`, `stmt_diag.rs`, `word_directives.rs`, `parser/mod.rs`, `ident_env.rs`, and `expr_cond.rs`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;
@@ -27,6 +28,10 @@ use coblang_syntax::{StringPrefix, Token, TokenKind, WordRole, parse_preprocesse
 /// * `fmt` - Source reference format (`Fixed` or `Free`).
 /// * `dialect` - Active [`DialectConfig`].
 /// * `policy` - Active [`WarningPolicy`].
+///
+/// # Errors
+///
+/// Propagates preprocessing, lexing, or parsing capacity errors.
 fn parse_src(
     src: &str,
     fmt: SourceFormat,

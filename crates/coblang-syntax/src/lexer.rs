@@ -96,6 +96,10 @@ impl Lexer<'_> {
     /// # Arguments
     ///
     /// * `eof_span` - Sentinel [`SourceSpan`] for the final `TokenKind::Eof` token.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors from [`SymbolInterner`].
     fn run(&mut self, eof_span: SourceSpan) -> Result<Vec<Token>> {
         let mut out = Vec::with_capacity(self.pp_tokens.len() + 1);
         while let Some(pp) = self.pp_tokens.get(self.cursor).cloned() {
@@ -122,10 +126,7 @@ impl Lexer<'_> {
                 String::from("missing PICTURE character-string before end of file"),
             ));
         }
-        out.push(Token {
-            kind: TokenKind::Eof,
-            span: eof_span,
-        });
+        out.push(Token::new(TokenKind::Eof, eof_span));
         Ok(out)
     }
 
@@ -135,6 +136,10 @@ impl Lexer<'_> {
     ///
     /// * `first` - Current [`PpToken`] at `self.cursor`.
     /// * `out` - Output token accumulator.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning `IS` or the `PICTURE` string.
     fn lex_picture_step(&mut self, first: &PpToken, out: &mut Vec<Token>) -> Result<()> {
         if first.kind == PpTokenKind::SeparatorPunct && matches!(first.text.as_str(), "," | ";") {
             self.cursor += 1;
@@ -212,6 +217,10 @@ impl Lexer<'_> {
     ///
     /// * `pp` - Current [`PpToken`] at `self.cursor`.
     /// * `out` - Output token accumulator.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning decoded literals or words.
     fn lex_normal_step(&mut self, pp: &PpToken, out: &mut Vec<Token>) -> Result<()> {
         let span = pp.span;
         match pp.kind {
@@ -301,6 +310,10 @@ impl Lexer<'_> {
     ///
     /// * `pp` - Current `PpTokenKind::SeparatorPunct` token at `self.cursor`.
     /// * `out` - Output token accumulator.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when fusing a comma-radix numeric literal.
     fn lex_separator_punct(&mut self, pp: &PpToken, out: &mut Vec<Token>) -> Result<()> {
         let span = pp.span;
         if pp.text == ","
@@ -333,6 +346,10 @@ impl Lexer<'_> {
     ///
     /// * `pp` - Current `PpTokenKind::Word` token at `self.cursor`.
     /// * `out` - Output token accumulator.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning words or numeric literals.
     fn lex_word_or_operators(&mut self, pp: &PpToken, out: &mut Vec<Token>) -> Result<()> {
         if self.decimal_mode == DecimalCommaMode::CommaIsDecimal
             && self.try_lex_comma_fused(pp, out)?
@@ -353,6 +370,10 @@ impl Lexer<'_> {
     /// * `spacing` - Preceding spacing hint.
     /// * `base_span` - Span of `raw_text`.
     /// * `out` - Output token accumulator.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning sub-tokens.
     fn update_state_on_raw_word(
         &mut self,
         raw_text: &str,
@@ -550,6 +571,10 @@ impl Lexer<'_> {
     ///
     /// * `left` - Current `PpTokenKind::Word` token at `self.cursor`.
     /// * `out` - Output token accumulator.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when emitting the fused numeric token.
     fn try_lex_comma_fused(&mut self, left: &PpToken, out: &mut Vec<Token>) -> Result<bool> {
         let (Some(mid), Some(right)) = (
             self.pp_tokens.get(self.cursor + 1).cloned(),
@@ -593,6 +618,10 @@ impl Lexer<'_> {
     /// * `left_span` - Span of `left_text` or leading `,`.
     /// * `right` - Token immediately following `,`.
     /// * `out` - Output token accumulator.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning the resulting numeric segments.
     fn emit_comma_fused_tokens(
         &mut self,
         left_text: &str,
@@ -646,6 +675,10 @@ impl Lexer<'_> {
     /// * `spacing` - Spacing hint preceding `raw`.
     /// * `base_span` - Enclosing [`SourceSpan`] of `raw`.
     /// * `out` - Output token accumulator.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning words, literals, or `PICTURE` strings.
     #[expect(
         clippy::too_many_lines,
         reason = "Scans operators, signed/unsigned numbers, periods, radices, underscores, words, and PIC strings in one pass."
@@ -815,6 +848,10 @@ impl Lexer<'_> {
     /// * `sub_area` - Margin zone of the sub-token.
     /// * `base_span` - Base span of `raw`.
     /// * `out` - Output token accumulator.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning directive or radix tokens.
     fn try_scan_directive_or_radix(
         &mut self,
         raw: &str,
@@ -916,6 +953,10 @@ impl Lexer<'_> {
     /// * `area` - Token margin zone.
     /// * `spacing` - Preceding spacing hint.
     /// * `span` - Source span of `seg`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning numeric digits.
     fn classify_numeric_segment(
         &mut self,
         seg: &str,
@@ -1080,6 +1121,10 @@ impl Lexer<'_> {
     ///
     /// * `raw` - Raw `%...` token text.
     /// * `span` - Source span.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning the decoded integer value.
     fn lex_octal_literal(&mut self, raw: &str, span: SourceSpan) -> Result<Token> {
         self.prev_word = None;
         let oct = raw.get(1..).unwrap_or("");
@@ -1130,6 +1175,10 @@ impl Lexer<'_> {
     /// * `digits` - Characters following `#`.
     /// * `raw` - Full token spelling for diagnostics.
     /// * `span` - Source span of the literal.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning the decoded integer value.
     fn lex_acu_radix_literal(
         &mut self,
         prefix_byte: u8,
@@ -1199,6 +1248,10 @@ impl Lexer<'_> {
     /// * `word` - Raw COBOL word text.
     /// * `area` - Source margin zone.
     /// * `span` - Source span.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning `word`.
     fn make_word_token(&mut self, word: &str, area: MarginZone, span: SourceSpan) -> Result<Token> {
         self.check_word_length_only(word, span);
         let sym = self.interner.intern(word)?;
@@ -1221,6 +1274,10 @@ impl Lexer<'_> {
     ///
     /// * `raw` - Raw literal token text including prefix and quotes.
     /// * `span` - Source span of the literal.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning numeric hex/bit fallback values.
     fn decode_string_literal(&mut self, raw: &str, span: SourceSpan) -> Result<Token> {
         let ParsedStringPrefix {
             prefix,
@@ -1306,6 +1363,10 @@ impl Lexer<'_> {
     /// * `body` - Inner literal characters between quotes.
     /// * `quote_ch` - Enclosing quote delimiter (`"` or `'`).
     /// * `span` - Source span of the literal.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning `H"..."` numeric hex values.
     fn decode_nonempty_string_body(
         &mut self,
         prefix: StringPrefix,

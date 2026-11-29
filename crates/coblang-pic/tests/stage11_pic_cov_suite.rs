@@ -8,8 +8,8 @@ use coblang_hir::{
 };
 use coblang_pic::{
     DefaultInitMode, FillerPolicy, InitCategoryMask, InitTargetField, InitializeSpec,
-    MoveFieldDesc, NumericEditConfig, decode_numeric_field, execute_initialize,
-    format_field_for_display, format_numeric_edited,
+    MoveFieldDesc, MoveSource, NumericEditConfig, decode_numeric_field, execute_initialize,
+    execute_move, format_field_for_display, format_numeric_edited,
 };
 
 /// Covers multi-byte floating currency prefixes and out-of-order float anchor guards in `edit_numeric`.
@@ -195,5 +195,112 @@ fn move_engine_unicode_currency_iso_index_and_wide_binary_display() -> Result<()
     let disp_wide = format_field_for_display(&12345_i128.to_ne_bytes(), &wide_bin_desc)?;
     assert_eq!(disp_wide.len(), 40);
     assert!(disp_wide.ends_with(b"123.45"));
+
+    let wide_trunc_desc = MoveFieldDesc::standard_gnu(HirType::BinaryInt {
+        byte_width: 16,
+        digits: d30,
+        scale: ScaleFactor::ZERO,
+        sign: Signedness::Signed,
+        endian: BinaryEndianness::Native,
+        trunc: TruncationPolicy::TruncateToPic,
+    });
+    let disp_wide_trunc = format_field_for_display(&42_i128.to_ne_bytes(), &wide_trunc_desc)?;
+    assert!(disp_wide_trunc.ends_with(b"42"));
+
+    exercise_gnu_or_iso_wide_big_endian_binary_ones_complement()?;
+    Ok(())
+}
+
+/// Covers all branches of `encode_gnu_or_iso_binary` and `decode_gnu_or_iso_binary` (`> 8`-byte `BigEndian` `Signed` vs `IsoPicWidth`, `<= 8`-byte, `Native`, `Unsigned`, and positive/negative values).
+///
+/// # Errors
+///
+/// Returns an error if valid moves or numeric decodes fail.
+fn exercise_gnu_or_iso_wide_big_endian_binary_ones_complement() -> Result<()> {
+    let d38 = DigitCount::try_new(38)?;
+    let gnu_be16_signed = MoveFieldDesc::standard_gnu(HirType::BinaryInt {
+        byte_width: 16,
+        digits: d38,
+        scale: ScaleFactor::ZERO,
+        sign: Signedness::Signed,
+        endian: BinaryEndianness::BigEndian,
+        trunc: TruncationPolicy::FullBinaryRange,
+    });
+    let mut iso_be16_signed = gnu_be16_signed.clone();
+    iso_be16_signed.display_style = HirDisplayStyle::IsoPicWidth;
+
+    let gnu_be16_unsigned = MoveFieldDesc::standard_gnu(HirType::BinaryInt {
+        byte_width: 16,
+        digits: d38,
+        scale: ScaleFactor::ZERO,
+        sign: Signedness::Unsigned,
+        endian: BinaryEndianness::BigEndian,
+        trunc: TruncationPolicy::FullBinaryRange,
+    });
+    let native16_signed = MoveFieldDesc::standard_gnu(HirType::BinaryInt {
+        byte_width: 16,
+        digits: d38,
+        scale: ScaleFactor::ZERO,
+        sign: Signedness::Signed,
+        endian: BinaryEndianness::Native,
+        trunc: TruncationPolicy::FullBinaryRange,
+    });
+
+    // Negative >8-byte BigEndian Signed under GnuPrettyWidth uses one's-complement (`-256` -> `...FEFF`):
+    let mut buf = [0_u8; 16];
+    execute_move(
+        MoveSource::Decimal(FixedDecimal::from_i64(-256)),
+        &mut buf,
+        &gnu_be16_signed,
+    )?;
+    assert_eq!(buf.get(14..16), Some([0xFE_u8, 0xFF_u8].as_slice()));
+    assert_eq!(
+        decode_numeric_field(&buf, &gnu_be16_signed)?,
+        FixedDecimal::from_i64(-256)
+    );
+
+    // Positive >8-byte BigEndian Signed under GnuPrettyWidth (`(b & 0x80) == 0`):
+    execute_move(
+        MoveSource::Decimal(FixedDecimal::from_i64(256)),
+        &mut buf,
+        &gnu_be16_signed,
+    )?;
+    assert_eq!(buf.get(14..16), Some([0x01_u8, 0x00_u8].as_slice()));
+    assert_eq!(
+        decode_numeric_field(&buf, &gnu_be16_signed)?,
+        FixedDecimal::from_i64(256)
+    );
+
+    // IsoPicWidth keeps two's-complement (`-256` -> `...FF00`):
+    execute_move(
+        MoveSource::Decimal(FixedDecimal::from_i64(-256)),
+        &mut buf,
+        &iso_be16_signed,
+    )?;
+    assert_eq!(buf.get(14..16), Some([0xFF_u8, 0x00_u8].as_slice()));
+    assert_eq!(
+        decode_numeric_field(&buf, &iso_be16_signed)?,
+        FixedDecimal::from_i64(-256)
+    );
+
+    // Unsigned >8-byte BigEndian & Native >8-byte Signed:
+    execute_move(
+        MoveSource::Decimal(FixedDecimal::from_i64(7)),
+        &mut buf,
+        &gnu_be16_unsigned,
+    )?;
+    assert_eq!(
+        decode_numeric_field(&buf, &gnu_be16_unsigned)?,
+        FixedDecimal::from_i64(7)
+    );
+    execute_move(
+        MoveSource::Decimal(FixedDecimal::from_i64(-7)),
+        &mut buf,
+        &native16_signed,
+    )?;
+    assert_eq!(
+        decode_numeric_field(&buf, &native16_signed)?,
+        FixedDecimal::from_i64(-7)
+    );
     Ok(())
 }

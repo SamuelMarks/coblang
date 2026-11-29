@@ -2,12 +2,19 @@
 
 use std::process::ExitCode;
 
+/// Host environment capability probing for conditional `SKIP` gating.
 pub mod capabilities;
+/// Command-line argument parsing and subcommand dispatch for `coblang-test`.
 pub mod cli;
+/// Parallel `.bundle` test execution engine and CCVS-85/Autotest evaluators.
 pub mod engine;
+/// Compiler diagnostic parser and line/severity expectation matcher.
 pub mod matcher;
+/// Sandboxed child-process execution, timeout enforcement, and PTY wrapping.
 pub mod process;
+/// Monotonic `baseline.toml` expectation loader, comparator, and `SCOREBOARD` emitter.
 pub mod ratchet;
+/// Clean-room shell-step interpreter for multi-command Autotest bundles.
 pub mod shell_driver;
 
 /// Validates that the test runner crate links cleanly with [`coblang_scaffold_driver`].

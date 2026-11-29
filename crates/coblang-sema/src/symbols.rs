@@ -434,6 +434,10 @@ impl SymbolTable {
     /// * `span` - Synthetic source span.
     /// * `items` - Unit `HirDataItem` arena.
     /// * `interner` - Shared [`SymbolInterner`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
     fn register_debug_item_group(
         &mut self,
         scope: ScopeId,
@@ -529,6 +533,10 @@ impl SymbolTable {
     /// * `span` - Synthetic source span.
     /// * `items` - Program data-item arena.
     /// * `interner` - Symbol interner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
     #[expect(
         clippy::too_many_arguments,
         reason = "Internal special-register builder helper."
@@ -567,6 +575,10 @@ impl SymbolTable {
     /// * `span` - Synthetic source span.
     /// * `items` - Program data-item arena.
     /// * `interner` - Symbol interner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`coblang_common::CoblangError`] if symbol interning fails.
     #[expect(
         clippy::too_many_arguments,
         reason = "Internal special-register builder helper with explicit visibility."
@@ -2955,6 +2967,40 @@ END PROGRAM OUTER-P.
         }
     }
 
+    /// Constructs a synthetic `LINKAGE SECTION` [`HirDataItem`] for `USING` parameter validation tests.
+    ///
+    /// # Arguments
+    ///
+    /// * `sc` - Scope ID.
+    /// * `id` - Raw item ID.
+    /// * `nm` - Optional item name.
+    /// * `ty` - Item [`HirType`].
+    /// * `children` - Child [`DataItemId`] list.
+    fn mk_using_test_item(
+        sc: ScopeId,
+        id: u32,
+        nm: Option<SymbolId>,
+        ty: HirType,
+        children: Vec<DataItemId>,
+    ) -> HirDataItem {
+        HirDataItem {
+            id: DataItemId::new(id),
+            scope: sc,
+            name: nm,
+            level: LevelNumber::Hierarchy(1),
+            parent: None,
+            children,
+            section: HirStorageSection::Linkage,
+            ty,
+            byte_offset: ByteOffset::ZERO,
+            total_byte_size: 4,
+            dimensions: Vec::new(),
+            redefines: None,
+            initial_value: None,
+            span: sp(),
+        }
+    }
+
     /// Exercises valid, invalid, named, `FILLER`, and out-of-bounds parameter item trees for `validate_main_program_using_params`.
     ///
     /// # Arguments
@@ -2983,57 +3029,34 @@ END PROGRAM OUTER-P.
                 visibility: GlobalVisibility::Local,
             },
         );
-        validate_main_program_using_params(
-            ProgramEntryRole::ExecutableMain,
-            proc_div,
-            sc,
-            st,
-            &[],
-            int,
-            sink,
-        );
-        let mk =
-            |id: u32, nm: Option<SymbolId>, ty: HirType, children: Vec<DataItemId>| HirDataItem {
-                id: DataItemId::new(id),
-                scope: sc,
-                name: nm,
-                level: LevelNumber::Hierarchy(1),
-                parent: None,
-                children,
-                section: HirStorageSection::Linkage,
-                ty,
-                byte_offset: ByteOffset::ZERO,
-                total_byte_size: 4,
-                dimensions: Vec::new(),
-                redefines: None,
-                initial_value: None,
-                span: sp(),
-            };
+        let run = |items: &[HirDataItem], sink_ref: &mut DiagnosticSink| {
+            validate_main_program_using_params(
+                ProgramEntryRole::ExecutableMain,
+                proc_div,
+                sc,
+                st,
+                items,
+                int,
+                sink_ref,
+            );
+        };
+        run(&[], sink);
         let gty = HirType::Group {
             static_byte_len: 4,
             odo_presence: DynamicOdoPresence::StaticSize,
         };
-        validate_main_program_using_params(
-            ProgramEntryRole::ExecutableMain,
-            proc_div,
-            sc,
-            st,
-            &[mk(0, None, gty.clone(), Vec::new())],
-            int,
+        run(
+            &[mk_using_test_item(sc, 0, None, gty.clone(), Vec::new())],
             sink,
         );
-        validate_main_program_using_params(
-            ProgramEntryRole::ExecutableMain,
-            proc_div,
-            sc,
-            st,
-            &[mk(
+        run(
+            &[mk_using_test_item(
+                sc,
                 0,
                 None,
                 gty.clone(),
                 vec![DataItemId::new(9), DataItemId::new(10)],
             )],
-            int,
             sink,
         );
         let s16_ty = HirType::BinaryInt {
@@ -3048,41 +3071,28 @@ END PROGRAM OUTER-P.
             byte_len: 4,
             justified: JustifiedSpec::Left,
         };
-        validate_main_program_using_params(
-            ProgramEntryRole::ExecutableMain,
-            proc_div,
+        let grp_12 = mk_using_test_item(
             sc,
-            st,
+            0,
+            None,
+            gty,
+            vec![DataItemId::new(1), DataItemId::new(2)],
+        );
+        run(
             &[
-                mk(
-                    0,
-                    None,
-                    gty.clone(),
-                    vec![DataItemId::new(1), DataItemId::new(2)],
-                ),
-                mk(1, Some(c0_sym), s16_ty, Vec::new()),
-                mk(2, Some(c1_sym), disp_ty, Vec::new()),
+                grp_12.clone(),
+                mk_using_test_item(sc, 1, Some(c0_sym), s16_ty, Vec::new()),
+                mk_using_test_item(sc, 2, Some(c1_sym), disp_ty, Vec::new()),
             ],
-            int,
             sink,
         );
         for (n0, n1) in [(Some(c0_sym), Some(c1_sym)), (None, None)] {
-            validate_main_program_using_params(
-                ProgramEntryRole::ExecutableMain,
-                proc_div,
-                sc,
-                st,
+            run(
                 &[
-                    mk(
-                        0,
-                        None,
-                        gty.clone(),
-                        vec![DataItemId::new(1), DataItemId::new(2)],
-                    ),
-                    mk(1, n0, HirType::Pointer, Vec::new()),
-                    mk(2, n1, HirType::Pointer, Vec::new()),
+                    grp_12.clone(),
+                    mk_using_test_item(sc, 1, n0, HirType::Pointer, Vec::new()),
+                    mk_using_test_item(sc, 2, n1, HirType::Pointer, Vec::new()),
                 ],
-                int,
                 sink,
             );
         }

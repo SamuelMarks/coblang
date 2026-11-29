@@ -1,5 +1,7 @@
 //! Build script adding Homebrew library search paths (`zstd` / `zlib`) on macOS when linking MLIR 20.
 
+#![forbid(unsafe_code)]
+
 use std::path::Path;
 
 /// Emits native link search directories for Homebrew system dependencies required by `mlir-sys`.

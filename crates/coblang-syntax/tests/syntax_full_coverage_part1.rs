@@ -1,5 +1,6 @@
 //! Targeted 100% function, line, and branch coverage tests for `lib`, `lexer`, `stmt_diag`, `report_screen`, `word_directives`, `parser/mod`, and `expr_cond`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;
@@ -20,12 +21,33 @@ use coblang_syntax::parser::parse_tokens;
 use coblang_syntax::{Token, TokenKind, WordRole, parse_preprocessed_unit};
 
 /// Preprocesses, lexes, and parses `src` under `fmt` and `dialect`.
+///
+/// # Arguments
+///
+/// * `src` - Synthetic COBOL source code.
+/// * `fmt` - Source reference format (`Fixed` or `Free`).
+/// * `dialect` - Active [`DialectConfig`].
+///
+/// # Errors
+///
+/// Propagates preprocessing, lexing, or parsing capacity errors.
 fn run_src(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<()> {
     let mem = InMemoryCopybookResolver::new();
     run_src_with_copybooks(src, fmt, dialect, &mem)
 }
 
-/// Preprocesses, lexes, and parses `src` with custom `copybooks` under `fmt` and `dialect`.
+/// Preprocesses, lexes, and parses `src` with custom `mem` copybooks under `fmt` and `dialect`.
+///
+/// # Arguments
+///
+/// * `src` - Synthetic COBOL source code.
+/// * `fmt` - Source reference format (`Fixed` or `Free`).
+/// * `dialect` - Active [`DialectConfig`].
+/// * `mem` - In-memory copybook resolver.
+///
+/// # Errors
+///
+/// Propagates CLI warning policy, preprocessing, lexing, or parsing errors.
 fn run_src_with_copybooks(
     src: &str,
     fmt: SourceFormat,
@@ -50,6 +72,13 @@ fn run_src_with_copybooks(
 }
 
 /// Constructs a synthetic [`PpToken`] for direct lexer branch tests.
+///
+/// # Arguments
+///
+/// * `kind` - Preprocessor token classification.
+/// * `text` - Raw token text.
+/// * `zone` - Margin zone (`AreaA` or `AreaB`).
+/// * `spacing` - Preceding whitespace classification.
 fn mk_pp(kind: PpTokenKind, text: &str, zone: MarginZone, spacing: SpacingHint) -> PpToken {
     PpToken {
         kind,
@@ -266,6 +295,14 @@ END PROGRAM \"NOTOPEN\".
 }
 
 /// Covers `missing-period` dialect disposition branches in `src/parser/mod.rs`.
+///
+/// # Arguments
+///
+/// * `gnu` - Base `GnuCOBOL` [`DialectConfig`] mutated to test `missing-period` dispositions.
+///
+/// # Errors
+///
+/// Propagates preprocessing, lexing, or parsing errors.
 fn cover_parser_mod_missing_period_dialects(gnu: DialectConfig) -> Result<()> {
     let mut c85 = DialectConfig::for_dialect(Dialect::Cobol85);
     c85.feature_rules.remove("missing-period");
@@ -443,6 +480,17 @@ PROCEDURE DIVISION.
 }
 
 /// Exercises all `emit_comma_fused_tokens` `E`/`e` exponent continuation branches in `src/lexer.rs`.
+///
+/// # Arguments
+///
+/// * `gnu` - Active [`DialectConfig`].
+/// * `eof_sp` - Sentinel EOF [`SourceSpan`].
+/// * `interner` - Mutable [`SymbolInterner`].
+/// * `sink` - Mutable [`DiagnosticSink`].
+///
+/// # Errors
+///
+/// Propagates lexical symbol interning errors.
 fn cover_lexer_comma_float_fusion(
     gnu: &DialectConfig,
     eof_sp: SourceSpan,

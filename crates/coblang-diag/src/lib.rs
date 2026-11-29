@@ -1,5 +1,6 @@
 //! Expansion-aware source maps, GCC/cobc-compatible diagnostics, and dialect configurations.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 /// Strongly-typed COBOL dialect policies and `.conf` configuration loader.

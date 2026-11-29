@@ -77,6 +77,13 @@ extern "C" fn dummy_proc_cb() -> i32 {
 }
 
 /// Builds a `38`-byte COBOL `OPTIONRECORD` entry for `CBL_GC_GETOPT` tests.
+///
+/// # Arguments
+///
+/// * `name` - Test `&[u8]` name argument.
+/// * `has_val` - Test `u8` has val argument.
+/// * `val_ptr` - Test `usize` val ptr argument.
+/// * `val` - Test `[u8; 4]` val argument.
 fn make_longopt_record(name: &[u8], has_val: u8, val_ptr: usize, val: [u8; 4]) -> [u8; 38] {
     let mut rec = [b' '; 38];
     for (d, &s) in rec.iter_mut().take(25).zip(name.iter()) {
@@ -97,6 +104,10 @@ fn make_longopt_record(name: &[u8], has_val: u8, val_ptr: usize, val: [u8; 4]) -
 
 /// Spawns the current test binary with `--test-threads=1 --exact isolated_fork_and_exit_worker`
 /// so POSIX `fork()` and process-exit paths run in a strictly single-threaded process.
+///
+/// # Arguments
+///
+/// * `mode` - Test `&str` mode argument.
 fn run_isolated_worker(mode: &str) -> i32 {
     let Ok(exe) = std::env::current_exe() else {
         return -1;
@@ -1057,6 +1068,13 @@ fn additional_10g_getopt_branches() {
 }
 
 /// Encodes a `LINE SEQUENTIAL` `FileConnectorWireSpec` for Track 10G `X'91'` bridge tests.
+///
+/// # Arguments
+///
+/// * `owner_unit` - Test `u32` owner unit argument.
+/// * `fc_id` - Test `u32` fc id argument.
+/// * `prefix` - Test `&str` prefix argument.
+/// * `assign` - Test `WireAssignKind` assign argument.
 fn make_x91_ls_spec(owner_unit: u32, fc_id: u32, prefix: &str, assign: WireAssignKind) -> Vec<u8> {
     encode_file_connector_spec(&FileConnectorWireSpec {
         identity: WireConnectorIdentity::UnitOwned {
@@ -1087,6 +1105,14 @@ fn make_x91_ls_spec(owner_unit: u32, fc_id: u32, prefix: &str, assign: WireAssig
     unsafe_code,
     reason = "Exercises live X91 file bridge reopen and fileio_abi calls."
 )]
+/// Helper `run_live_x91_write_cycles`.
+///
+/// # Arguments
+///
+/// * `lit_spec` - Test `&[u8]` lit spec argument.
+/// * `combined` - Test `&[u8; size_of::<CobFile>() + size_of::<CobX91FileBridge>()]` combined argument.
+/// * `rec_data` - Test `&[u8; 18]` rec data argument.
+/// * `fstat` - Test `&mut [u8; 2]` fstat argument.
 fn run_live_x91_write_cycles(
     lit_spec: &[u8],
     combined: &[u8; size_of::<CobFile>() + size_of::<CobX91FileBridge>()],
@@ -1162,6 +1188,15 @@ fn run_live_x91_write_cycles(
     unsafe_code,
     reason = "Exercises live X91 file bridge reopen and fileio_abi calls."
 )]
+/// Helper `run_live_x91_open_write_read_cycles`.
+///
+/// # Arguments
+///
+/// * `tmp_p` - Test `&std::path::Path` tmp p argument.
+/// * `lit_spec` - Test `&[u8]` lit spec argument.
+/// * `combined` - Test `&[u8; size_of::<CobFile>() + size_of::<CobX91FileBridge>()]` combined argument.
+/// * `rec_data` - Test `&mut [u8; 18]` rec data argument.
+/// * `fstat` - Test `&mut [u8; 2]` fstat argument.
 fn run_live_x91_open_write_read_cycles(
     tmp_p: &std::path::Path,
     lit_spec: &[u8],
@@ -1512,6 +1547,12 @@ fn remaining_10g_builtins_edge_and_getopt_branches() {
     unsafe_code,
     reason = "Exercises `dispatch_x91_builtin` null/magic/null-record guards."
 )]
+/// Helper `run_x91_bridge_guard_branches`.
+///
+/// # Arguments
+///
+/// * `br_empty` - Test `&CobX91FileBridge` br empty argument.
+/// * `fstat` - Test `&mut [u8; 2]` fstat argument.
 fn run_x91_bridge_guard_branches(br_empty: &CobX91FileBridge, fstat: &mut [u8; 2]) {
     let f46 = 46_u8;
     let mut rbyte = 0_u8;
@@ -1583,6 +1624,17 @@ fn run_x91_bridge_guard_branches(br_empty: &CobX91FileBridge, fstat: &mut [u8; 2
     unsafe_code,
     reason = "Exercises `refresh_open_x91_line_seq_file` seek and dynamic assign reopen."
 )]
+/// Helper `run_x91_seek_and_dyn_reopen_branches`.
+///
+/// # Arguments
+///
+/// * `tmp_p` - Test `&std::path::Path` tmp p argument.
+/// * `tmp_s` - Test `&str` tmp s argument.
+/// * `lit_spec` - Test `&[u8]` lit spec argument.
+/// * `dyn_spec` - Test `&[u8]` dyn spec argument.
+/// * `br_lit` - Test `&CobX91FileBridge` br lit argument.
+/// * `br_empty` - Test `&CobX91FileBridge` br empty argument.
+/// * `fstat` - Test `&mut [u8; 2]` fstat argument.
 fn run_x91_seek_and_dyn_reopen_branches(
     tmp_p: &std::path::Path,
     tmp_s: &str,
@@ -1687,6 +1739,16 @@ fn run_x91_seek_and_dyn_reopen_branches(
     clippy::too_many_lines,
     reason = "Exercises `refresh_open_x91_line_seq_file` `48`/`49` rewrite paths."
 )]
+/// Helper `run_x91_instab_rewrite_branches`.
+///
+/// # Arguments
+///
+/// * `tmp_p` - Test `&std::path::Path` tmp p argument.
+/// * `tmp_s` - Test `&str` tmp s argument.
+/// * `lit_spec` - Test `&[u8]` lit spec argument.
+/// * `br_lit` - Test `&CobX91FileBridge` br lit argument.
+/// * `br_empty` - Test `&CobX91FileBridge` br empty argument.
+/// * `fstat` - Test `&mut [u8; 2]` fstat argument.
 fn run_x91_instab_rewrite_branches(
     tmp_p: &std::path::Path,
     tmp_s: &str,

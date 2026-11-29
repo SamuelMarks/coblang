@@ -28,6 +28,10 @@ struct MockWriter {
 
 impl Write for MockWriter {
     /// Writes `buf` or injects a synthetic I/O failure.
+    ///
+    /// # Arguments
+    ///
+    /// * `buf` - Test `&[u8]` buf argument.
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         if self.fail_on_write {
             return Err(io::Error::other("injected write failure"));
@@ -52,21 +56,38 @@ struct HookProbeEnv {
 
 impl ReportEnv for HookProbeEnv {
     /// Returns an empty raw [`FieldValue`].
+    ///
+    /// # Arguments
+    ///
+    /// * `_field_id` - Test `FieldId` field id argument.
     fn read_field(&self, _field_id: FieldId) -> Result<FieldValue> {
         Ok(FieldValue::raw(b""))
     }
 
     /// No-op control restoration.
+    ///
+    /// # Arguments
+    ///
+    /// * `_field_id` - Test `FieldId` field id argument.
+    /// * `_bytes` - Test `&[u8]` bytes argument.
     fn write_control_bytes(&mut self, _field_id: FieldId, _bytes: &[u8]) -> Result<()> {
         Ok(())
     }
 
     /// Always returns `true`.
+    ///
+    /// # Arguments
+    ///
+    /// * `_condition_id` - Test `ConditionId` condition id argument.
     fn eval_condition(&self, _condition_id: ConditionId) -> Result<bool> {
         Ok(true)
     }
 
     /// Exercises `ReportHookContext` getters, `set_page_counter`, `suppress_printing`, and hook errors.
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx` - Test `&mut ReportHookContext<'_>` ctx argument.
     fn before_reporting(&mut self, ctx: &mut ReportHookContext<'_>) -> Result<()> {
         assert_eq!(ctx.report_name(), "MIN-REP");
         assert_eq!(ctx.group_name(), Some("DET-1"));
@@ -93,6 +114,12 @@ impl ReportEnv for HookProbeEnv {
 }
 
 /// Helper constructing an elementary printable literal item at `col` with optional `line`.
+///
+/// # Arguments
+///
+/// * `line` - Test `Option<LinePositionSpec>` line argument.
+/// * `col` - Test `u32` col argument.
+/// * `text` - Test `&[u8]` text argument.
 fn lit_item(line: Option<LinePositionSpec>, col: u32, text: &[u8]) -> ReportNode {
     ReportNode::Elementary(ReportFieldItem {
         name: None,
@@ -106,6 +133,13 @@ fn lit_item(line: Option<LinePositionSpec>, col: u32, text: &[u8]) -> ReportNode
 }
 
 /// Helper constructing an elementary printable `SOURCE` field item at `col`.
+///
+/// # Arguments
+///
+/// * `line` - Test `Option<LinePositionSpec>` line argument.
+/// * `col` - Test `u32` col argument.
+/// * `fid` - Test `FieldId` fid argument.
+/// * `indicate` - Test `GroupIndicatePolicy` indicate argument.
 fn src_item(
     line: Option<LinePositionSpec>,
     col: u32,
@@ -614,6 +648,13 @@ fn descriptor_validate_controls_and_groups() -> Result<()> {
 }
 
 /// Helper constructing a `01`-level `ReportGroupDesc` with `Always` visibility and no `NEXT GROUP`.
+///
+/// # Arguments
+///
+/// * `name` - Test `Option<&str>` name argument.
+/// * `kind` - Test `ReportGroupKind` kind argument.
+/// * `line` - Test `Option<LinePositionSpec>` line argument.
+/// * `children` - Test `Vec<ReportNode>` children argument.
 fn simple_grp(
     name: Option<&str>,
     kind: ReportGroupKind,

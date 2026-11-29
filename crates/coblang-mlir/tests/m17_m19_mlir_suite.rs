@@ -2,6 +2,8 @@
 //! for Milestone M17 (`NATIONAL` UTF-16, `UTF-8`, `-finternal-ebcdic`), Milestone M18
 //! (`REPORT SECTION` Report Writer), and Milestone M19 (`SCREEN SECTION` TUI).
 
+#![forbid(unsafe_code)]
+
 use std::path::Path;
 
 use coblang_common::{

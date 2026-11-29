@@ -1,5 +1,6 @@
 //! Required OOM / infinite-loop regression tests and `ParserLimits` / `SymbolInterner` safeguard tests.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;

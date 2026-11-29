@@ -1,5 +1,6 @@
 //! Exhaustive function, line, and branch coverage suite for `coblang_sema::layout`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;
@@ -408,22 +409,22 @@ fn build_like_ws_entries(interner: &mut SymbolInterner) -> Result<(Vec<DataEntry
     let s_zoned = interner.intern("BASE-9")?;
     let s_ptr = interner.intern("BASE-P")?;
     let s_c88 = interner.intern("COND-88")?;
-    let p_x4 = interner.intern("X(4)")?;
-    let p_a3 = interner.intern("A(3)")?;
-    let p_94 = interner.intern("S9(4)")?;
+    let pic_chr4 = interner.intern("X(4)")?;
+    let pic_let3 = interner.intern("A(3)")?;
+    let pic_sdig4 = interner.intern("S9(4)")?;
 
     let mut base_grp = entry(LevelNumber::Hierarchy(1), DataEntryName::Named(s_grp));
     base_grp.flags.global = GlobalVisibility::Global;
     let mut ch_x = entry(LevelNumber::Hierarchy(5), DataEntryName::Named(s_alpha));
-    ch_x.picture = Some((p_x4, sp()));
+    ch_x.picture = Some((pic_chr4, sp()));
     let mut ch_88 = entry(LevelNumber::Condition88, DataEntryName::Named(s_c88));
     ch_88.value = Some(val_atoms(vec![ValueAtom::Figurative(
         FigurativeValue::Space,
     )]));
     let mut ch_a = entry(LevelNumber::Hierarchy(5), DataEntryName::Named(s_alphab));
-    ch_a.picture = Some((p_a3, sp()));
+    ch_a.picture = Some((pic_let3, sp()));
     let mut ch_9 = entry(LevelNumber::Hierarchy(5), DataEntryName::Named(s_zoned));
-    ch_9.picture = Some((p_94, sp()));
+    ch_9.picture = Some((pic_sdig4, sp()));
     let mut ch_p = entry(LevelNumber::Hierarchy(5), DataEntryName::Named(s_ptr));
     ch_p.usage = Some(UsageKind::Pointer);
 
@@ -436,7 +437,7 @@ fn build_like_ws_entries(interner: &mut SymbolInterner) -> Result<(Vec<DataEntry
         LevelNumber::Hierarchy(10),
         DataEntryName::Named(interner.intern("LEAF-BASE")?),
     );
-    sub_10_leaf.picture = Some((p_x4, sp()));
+    sub_10_leaf.picture = Some((pic_chr4, sp()));
 
     let s_l5_base = interner.intern("L5-BASE")?;
     let mut l5_base = mk_like_entry(
@@ -562,7 +563,7 @@ fn layout_like_clause_all_branches() -> Result<()> {
         sc,
         &mut interner,
     )?;
-    assert!(!solved.items.is_empty());
+    assert!(solved.items.len() >= 5);
     Ok(())
 }
 
@@ -579,25 +580,25 @@ fn build_pic_l_ws_entries(interner: &mut SymbolInterner) -> Result<Vec<DataEntry
     let s_num = interner.intern("LEN-NUM")?;
     let s_txt = interner.intern("LEN-TXT")?;
     let s_undef = interner.intern("NO-LEN")?;
-    let p_94 = interner.intern("9(4)")?;
-    let p_x4 = interner.intern("X(4)")?;
-    let p_lx = interner.intern("lx(4)")?;
-    let p_llx = interner.intern("LLX")?;
-    let p_xl = interner.intern("X(4)L")?;
-    let p_l9 = interner.intern("L9(2)")?;
-    let p_par_l = interner.intern("x(l)")?;
+    let pic_dig4 = interner.intern("9(4)")?;
+    let pic_chr4 = interner.intern("X(4)")?;
+    let pic_var_x = interner.intern("lx(4)")?;
+    let pic_dup_l = interner.intern("LLX")?;
+    let pic_trail_l = interner.intern("X(4)L")?;
+    let pic_var_9 = interner.intern("L9(2)")?;
+    let pic_paren_l = interner.intern("x(l)")?;
 
     let mut n_item = entry(LevelNumber::Independent77, DataEntryName::Named(s_num));
-    n_item.picture = Some((p_94, sp()));
+    n_item.picture = Some((pic_dig4, sp()));
     let mut t_item = entry(LevelNumber::Independent77, DataEntryName::Named(s_txt));
-    t_item.picture = Some((p_x4, sp()));
+    t_item.picture = Some((pic_chr4, sp()));
 
     let mut dep_no_l = entry(LevelNumber::Independent77, DataEntryName::Filler);
-    dep_no_l.picture = Some((p_par_l, sp()));
+    dep_no_l.picture = Some((pic_paren_l, sp()));
     dep_no_l.flags.pic_depending_on = Some((vec![s_num], sp()));
 
     let mut dep_with_occ = entry(LevelNumber::Independent77, DataEntryName::Filler);
-    dep_with_occ.picture = Some((p_x4, sp()));
+    dep_with_occ.picture = Some((pic_chr4, sp()));
     dep_with_occ.flags.pic_depending_on = Some((vec![s_num], sp()));
     dep_with_occ.occurs = Some(OccursClause {
         min: 1,
@@ -613,7 +614,7 @@ fn build_pic_l_ws_entries(interner: &mut SymbolInterner) -> Result<Vec<DataEntry
         LevelNumber::Independent77,
         DataEntryName::Named(interner.intern("BAD-L")?),
     );
-    l_no_dep_named.picture = Some((p_lx, sp()));
+    l_no_dep_named.picture = Some((pic_var_x, sp()));
     l_no_dep_named.value = Some(val_atoms(vec![ValueAtom::Figurative(
         FigurativeValue::Space,
     )]));
@@ -621,7 +622,7 @@ fn build_pic_l_ws_entries(interner: &mut SymbolInterner) -> Result<Vec<DataEntry
     l_no_dep_named.justified = JustificationMode::JustifiedRight;
 
     let mut l_no_dep_filler = entry(LevelNumber::Independent77, DataEntryName::Filler);
-    l_no_dep_filler.picture = Some((p_lx, sp()));
+    l_no_dep_filler.picture = Some((pic_var_x, sp()));
 
     let mut ws = vec![
         n_item,
@@ -632,10 +633,10 @@ fn build_pic_l_ws_entries(interner: &mut SymbolInterner) -> Result<Vec<DataEntry
         l_no_dep_filler,
     ];
     for (pic, u_opt) in [
-        (p_l9, None),
-        (p_xl, None),
-        (p_llx, None),
-        (p_lx, Some(UsageKind::Binary)),
+        (pic_var_9, None),
+        (pic_trail_l, None),
+        (pic_dup_l, None),
+        (pic_var_x, Some(UsageKind::Binary)),
     ] {
         let mut e = entry(LevelNumber::Independent77, DataEntryName::Filler);
         e.picture = Some((pic, sp()));
@@ -645,7 +646,7 @@ fn build_pic_l_ws_entries(interner: &mut SymbolInterner) -> Result<Vec<DataEntry
     }
     for path in [vec![s_num], vec![s_txt], vec![s_undef], Vec::new()] {
         let mut e = entry(LevelNumber::Independent77, DataEntryName::Filler);
-        e.picture = Some((p_lx, sp()));
+        e.picture = Some((pic_var_x, sp()));
         e.usage = Some(UsageKind::Display);
         e.flags.pic_depending_on = Some((path, sp()));
         ws.push(e);
@@ -700,7 +701,7 @@ fn build_all_group_usage_entries(
     pics: (SymbolId, SymbolId, SymbolId, SymbolId),
     interner: &mut SymbolInterner,
 ) -> Result<Vec<DataEntry>> {
-    let (p_x1, p_x4, p_91, p_92) = pics;
+    let (pic_chr1, pic_chr4, pic_dig1, pic_dig2) = pics;
     let all_usages = [
         UsageKind::Display,
         UsageKind::Display1,
@@ -737,14 +738,14 @@ fn build_all_group_usage_entries(
         grp.usage = Some(u.clone());
         let mut ch_same = entry(LevelNumber::Hierarchy(5), DataEntryName::Filler);
         ch_same.usage = Some(u.clone());
-        ch_same.picture = Some((p_x1, sp()));
+        ch_same.picture = Some((pic_chr1, sp()));
         let mut ch_diff = entry(LevelNumber::Hierarchy(5), DataEntryName::Named(s_chu));
         ch_diff.usage = Some(if *u == UsageKind::Display {
             UsageKind::Comp5
         } else {
             UsageKind::Display
         });
-        ch_diff.picture = Some((p_91, sp()));
+        ch_diff.picture = Some((pic_dig1, sp()));
         ws.extend([grp, ch_same, ch_diff]);
     }
 
@@ -752,9 +753,9 @@ fn build_all_group_usage_entries(
     ptr_grp.usage = Some(UsageKind::Pointer);
     let ch_no_pic = entry(LevelNumber::Hierarchy(5), DataEntryName::Filler);
     let mut ch_char = entry(LevelNumber::Hierarchy(5), DataEntryName::Filler);
-    ch_char.picture = Some((p_x4, sp()));
+    ch_char.picture = Some((pic_chr4, sp()));
     let mut ch_num = entry(LevelNumber::Hierarchy(5), DataEntryName::Filler);
-    ch_num.picture = Some((p_92, sp()));
+    ch_num.picture = Some((pic_dig2, sp()));
     ws.extend([ptr_grp, ch_no_pic, ch_char, ch_num]);
     Ok(ws)
 }
@@ -765,16 +766,17 @@ fn build_all_group_usage_entries(
 #[test]
 fn layout_group_usages_any_length_renames88_and_pic_const_edges() -> Result<()> {
     let mut interner = SymbolInterner::new();
-    let p_x1 = interner.intern("X")?;
-    let p_x4 = interner.intern("X(4)")?;
-    let p_91 = interner.intern("9")?;
-    let p_92 = interner.intern("99")?;
-    let p_v9 = interner.intern("V9")?;
+    let pic_chr1 = interner.intern("X")?;
+    let pic_chr4 = interner.intern("X(4)")?;
+    let pic_dig1 = interner.intern("9")?;
+    let pic_dig2 = interner.intern("99")?;
+    let pic_frac1 = interner.intern("V9")?;
 
-    let mut ws = build_all_group_usage_entries((p_x1, p_x4, p_91, p_92), &mut interner)?;
+    let mut ws =
+        build_all_group_usage_entries((pic_chr1, pic_chr4, pic_dig1, pic_dig2), &mut interner)?;
     append_special_roles_lengths_odo_and_pic_consts(
         &mut ws,
-        (p_x1, p_x4, p_91, p_92, p_v9),
+        (pic_chr1, pic_chr4, pic_dig1, pic_dig2, pic_frac1),
         &mut interner,
     )?;
 
@@ -915,38 +917,38 @@ fn append_special_roles_lengths_odo_and_pic_consts(
     pics: (SymbolId, SymbolId, SymbolId, SymbolId, SymbolId),
     interner: &mut SymbolInterner,
 ) -> Result<()> {
-    let (p_x1, p_x4, p_91, p_92, p_v9) = pics;
+    let (pic_chr1, pic_chr4, pic_dig1, pic_dig2, pic_frac1) = pics;
 
     let mut crt_filler = entry(LevelNumber::Hierarchy(1), DataEntryName::Filler);
-    crt_filler.picture = Some((p_x4, sp()));
+    crt_filler.picture = Some((pic_chr4, sp()));
     crt_filler.flags.special_names_role = Some(SpecialNamesDataRole::CrtStatus);
     let mut crt_named = entry(
         LevelNumber::Hierarchy(1),
         DataEntryName::Named(interner.intern("CRT-DUP")?),
     );
-    crt_named.picture = Some((p_x4, sp()));
+    crt_named.picture = Some((pic_chr4, sp()));
     crt_named.flags.special_names_role = Some(SpecialNamesDataRole::CrtStatus);
     let mut ext_val = entry(
         LevelNumber::Hierarchy(1),
         DataEntryName::Named(interner.intern("EXT-VAL")?),
     );
-    ext_val.picture = Some((p_x4, sp()));
+    ext_val.picture = Some((pic_chr4, sp()));
     ext_val.flags.external = ExternalLinkage::External(None);
     ext_val.value = Some(val_atoms(vec![ValueAtom::String {
         bytes: b"ABCD".to_vec(),
         prefix: StringPrefix::Plain,
     }]));
     let mut num_str = entry(LevelNumber::Hierarchy(1), DataEntryName::Filler);
-    num_str.picture = Some((p_92, sp()));
+    num_str.picture = Some((pic_dig2, sp()));
     num_str.value = Some(val_atoms(vec![ValueAtom::String {
         bytes: b"AB".to_vec(),
         prefix: StringPrefix::Plain,
     }]));
     let mut num_lead0 = entry(LevelNumber::Hierarchy(1), DataEntryName::Filler);
-    num_lead0.picture = Some((p_91, sp()));
+    num_lead0.picture = Some((pic_dig1, sp()));
     num_lead0.value = Some(val_atoms(vec![ValueAtom::Integer(interner.intern("05")?)]));
     let mut num_non_dig = entry(LevelNumber::Hierarchy(1), DataEntryName::Filler);
-    num_non_dig.picture = Some((p_92, sp()));
+    num_non_dig.picture = Some((pic_dig2, sp()));
     num_non_dig.value = Some(val_atoms(vec![ValueAtom::Decimal {
         digits: interner.intern("1A")?,
         scale: ScaleFactor::ZERO,
@@ -962,13 +964,13 @@ fn append_special_roles_lengths_odo_and_pic_consts(
     ]);
 
     for (mode, pic) in [
-        (LengthVariability::DynamicLength, p_x1),
-        (LengthVariability::AnyLength, p_x1),
-        (LengthVariability::AnyLength, p_x4),
-        (LengthVariability::AnyLength, p_91),
-        (LengthVariability::AnyNumeric, p_91),
-        (LengthVariability::AnyNumeric, p_92),
-        (LengthVariability::AnyNumeric, p_v9),
+        (LengthVariability::DynamicLength, pic_chr1),
+        (LengthVariability::AnyLength, pic_chr1),
+        (LengthVariability::AnyLength, pic_chr4),
+        (LengthVariability::AnyLength, pic_dig1),
+        (LengthVariability::AnyNumeric, pic_dig1),
+        (LengthVariability::AnyNumeric, pic_dig2),
+        (LengthVariability::AnyNumeric, pic_frac1),
     ] {
         let mut e = entry(LevelNumber::Hierarchy(1), DataEntryName::Filler);
         e.picture = Some((pic, sp()));
@@ -986,7 +988,7 @@ fn append_special_roles_lengths_odo_and_pic_consts(
     flt_item.usage = Some(UsageKind::FloatShort);
     let mut odo_host = entry(LevelNumber::Hierarchy(1), DataEntryName::Filler);
     let mut odo_ch = entry(LevelNumber::Hierarchy(5), DataEntryName::Filler);
-    odo_ch.picture = Some((p_x1, sp()));
+    odo_ch.picture = Some((pic_chr1, sp()));
     odo_ch.occurs = Some(OccursClause {
         min: 1,
         max: OccursUpperBound::Bounded(3),
@@ -999,7 +1001,7 @@ fn append_special_roles_lengths_odo_and_pic_consts(
     let _ = &mut odo_host;
     ws.extend([flt_item, odo_host, odo_ch]);
 
-    append_pic_const_repetition_edges(ws, p_x1, interner)?;
+    append_pic_const_repetition_edges(ws, pic_chr1, interner)?;
     Ok(())
 }
 
@@ -1140,8 +1142,8 @@ fn build_const_expr_data_division(
     let op_amp = interner.intern("&")?;
     let lp = interner.intern("(")?;
     let rp = interner.intern(")")?;
-    let p_x4 = interner.intern("X(4)")?;
-    let p_92 = interner.intern("99")?;
+    let pic_chr4 = interner.intern("X(4)")?;
+    let pic_dig2 = interner.intern("99")?;
 
     let mk_c78 = |nm: SymbolId, atoms: Vec<ValueAtom>| {
         let mut e = entry(LevelNumber::Constant78, DataEntryName::Named(nm));
@@ -1151,7 +1153,7 @@ fn build_const_expr_data_division(
 
     let s_ws_x = interner.intern("WS-X")?;
     let mut ws_x = entry(LevelNumber::Hierarchy(1), DataEntryName::Named(s_ws_x));
-    ws_x.picture = Some((p_x4, sp()));
+    ws_x.picture = Some((pic_chr4, sp()));
 
     let mut ws = vec![
         mk_c78(
@@ -1181,7 +1183,7 @@ fn build_const_expr_data_division(
 
     append_open_and_closed_length_targets(
         &mut ws,
-        (kw_len, op_add, p_x4, p_92, s_ghost, s_ws_x),
+        (kw_len, op_add, pic_chr4, pic_dig2, s_ghost, s_ws_x),
         interner,
     )?;
     append_arith_precedence_variants(
@@ -1196,7 +1198,8 @@ fn build_const_expr_data_division(
         interner,
     )?;
 
-    let linkage = build_linkage_next_and_start_entries(kw_next, kw_start, op_add, p_x4, interner)?;
+    let linkage =
+        build_linkage_next_and_start_entries(kw_next, kw_start, op_add, pic_chr4, interner)?;
     Ok(DataDivision {
         working_storage: ws,
         linkage,
@@ -1220,11 +1223,11 @@ fn append_open_and_closed_length_targets(
     syms: (SymbolId, SymbolId, SymbolId, SymbolId, SymbolId, SymbolId),
     interner: &mut SymbolInterner,
 ) -> Result<()> {
-    let (kw_len, op_add, p_x4, p_92, s_ghost, s_ws_x) = syms;
+    let (kw_len, op_add, pic_chr4, pic_dig2, s_ghost, s_ws_x) = syms;
     let s_one = interner.intern("1")?;
     let s_cnt = interner.intern("CNT-L")?;
     let mut cnt = entry(LevelNumber::Hierarchy(1), DataEntryName::Named(s_cnt));
-    cnt.picture = Some((p_92, sp()));
+    cnt.picture = Some((pic_dig2, sp()));
 
     let s_open_stat = interner.intern("OPEN-STAT")?;
     let open_stat = entry(LevelNumber::Hierarchy(1), DataEntryName::Named(s_open_stat));
@@ -1239,7 +1242,7 @@ fn append_open_and_closed_length_targets(
         span: sp(),
     });
     let mut leaf_s = entry(LevelNumber::Hierarchy(10), DataEntryName::Filler);
-    leaf_s.picture = Some((p_x4, sp()));
+    leaf_s.picture = Some((pic_chr4, sp()));
 
     let mk_len_plus_1 = |nm: SymbolId, tgt: SymbolId| {
         let mut e = entry(LevelNumber::Constant78, DataEntryName::Named(nm));
@@ -1267,7 +1270,7 @@ fn append_open_and_closed_length_targets(
         span: sp(),
     });
     let mut grand_odo = entry(LevelNumber::Hierarchy(10), DataEntryName::Filler);
-    grand_odo.picture = Some((p_x4, sp()));
+    grand_odo.picture = Some((pic_chr4, sp()));
     grand_odo.occurs = Some(OccursClause {
         min: 1,
         max: OccursUpperBound::Bounded(3),
@@ -1282,7 +1285,7 @@ fn append_open_and_closed_length_targets(
 
     let s_dyn = interner.intern("DYN-IT")?;
     let mut dyn_it = entry(LevelNumber::Hierarchy(1), DataEntryName::Named(s_dyn));
-    dyn_it.picture = Some((p_x4, sp()));
+    dyn_it.picture = Some((pic_chr4, sp()));
     dyn_it.flags.length_mode = LengthVariability::DynamicLength;
 
     ws.extend([
@@ -1343,21 +1346,15 @@ fn append_arith_precedence_variants(
     let s_ten = interner.intern("10")?;
     let s_two = interner.intern("2")?;
     let s_zero = interner.intern("0")?;
-    let s_dot5 = interner.intern(".5")?;
-    let s_pdot5 = interner.intern("+.5")?;
-    let s_mdot5 = interner.intern("-.5")?;
+    let lit_half = interner.intern(".5")?;
+    let lit_plus_half = interner.intern("+.5")?;
+    let lit_minus_half = interner.intern("-.5")?;
     let s_125 = interner.intern("125")?;
     let k_pos = interner.intern("K-POS")?;
     let k_neg = interner.intern("K-NEG")?;
 
     let mk_c78 = |nm: SymbolId, atoms: Vec<ValueAtom>| {
         let mut e = entry(LevelNumber::Constant78, DataEntryName::Named(nm));
-        e.value = Some(val_atoms(atoms));
-        e
-    };
-    let mk_c01 = |nm: SymbolId, atoms: Vec<ValueAtom>| {
-        let mut e = entry(LevelNumber::Hierarchy(1), DataEntryName::Named(nm));
-        e.flags.residency = ResidencyKind::CompileTimeConstant;
         e.value = Some(val_atoms(atoms));
         e
     };
@@ -1386,11 +1383,11 @@ fn append_arith_precedence_variants(
         mk_c78(
             interner.intern("K-LTR")?,
             vec![
-                ValueAtom::Integer(s_dot5),
+                ValueAtom::Integer(lit_half),
                 ValueAtom::Identifier(op_add),
-                ValueAtom::Float(s_pdot5),
+                ValueAtom::Float(lit_plus_half),
                 ValueAtom::Identifier(op_sub),
-                ValueAtom::Integer(s_mdot5),
+                ValueAtom::Integer(lit_minus_half),
                 ValueAtom::Identifier(op_add),
                 ValueAtom::Decimal {
                     digits: s_125,
@@ -1412,6 +1409,42 @@ fn append_arith_precedence_variants(
                 ValueAtom::Identifier(rp),
             ],
         ),
+    ]);
+    append_c01_precedence_entries(
+        ws,
+        (op_add, op_sub, op_mul, op_div, lp, rp),
+        (s_ten, s_two),
+        interner,
+    )
+}
+
+/// Appends `01 CONSTANT` standard-precedence parenthesized and malformed expression entries onto `ws`.
+///
+/// # Arguments
+///
+/// * `ws` - Working-storage entry vector to extend.
+/// * `ops` - `(op_add, op_sub, op_mul, op_div, lp, rp)` symbols.
+/// * `nums` - `(s_ten, s_two)` integer symbols.
+/// * `interner` - Mutable [`SymbolInterner`].
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning fails.
+fn append_c01_precedence_entries(
+    ws: &mut Vec<DataEntry>,
+    ops: (SymbolId, SymbolId, SymbolId, SymbolId, SymbolId, SymbolId),
+    nums: (SymbolId, SymbolId),
+    interner: &mut SymbolInterner,
+) -> Result<()> {
+    let (op_add, op_sub, op_mul, op_div, lp, rp) = ops;
+    let (s_ten, s_two) = nums;
+    let mk_c01 = |nm: SymbolId, atoms: Vec<ValueAtom>| {
+        let mut e = entry(LevelNumber::Hierarchy(1), DataEntryName::Named(nm));
+        e.flags.residency = ResidencyKind::CompileTimeConstant;
+        e.value = Some(val_atoms(atoms));
+        e
+    };
+    ws.extend([
         mk_c01(
             interner.intern("C01-PREC")?,
             vec![

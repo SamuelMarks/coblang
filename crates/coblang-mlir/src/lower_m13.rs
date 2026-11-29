@@ -2,6 +2,8 @@
 //! `USE [GLOBAL] AFTER EXCEPTION CONDITION` declarative dispatch, NIST CCVS-85 `DB`
 //! `DEBUG-ITEM` / `USE FOR DEBUGGING` hooks, and recursive frame save/restore) HIR-to-`cobol` MLIR lowering.
 
+#![forbid(unsafe_code)]
+
 use coblang_common::Result;
 use coblang_hir::{
     HirCheckExceptionStmt, HirDebugCompileMode, HirDebugContents, HirDebugTraceStmt,
@@ -1638,12 +1640,24 @@ pub(crate) fn emit_implicit_fallthrough_debug_epilogue<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<()> {
-    let has_prof = prog_ctx.prog.entry_statements.iter().any(|st| {
+    let is_prof_stmt = |st: &coblang_hir::HirStmt| {
         matches!(
             st,
             coblang_hir::HirStmt::DebugTrace(dt) if dt.line_text.starts_with("__M13_RT__:PROF:")
         )
-    });
+    };
+    let has_prof = prog_ctx
+        .prog
+        .entry_statements
+        .iter()
+        .chain(
+            prog_ctx
+                .prog
+                .procedures
+                .iter()
+                .flat_map(|p| p.statements.iter()),
+        )
+        .any(is_prof_stmt);
     if !has_prof {
         return Ok(());
     }

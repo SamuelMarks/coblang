@@ -1,5 +1,6 @@
 //! Exhaustive unit and branch-coverage test suite for `coblang-pp`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::collections::BTreeMap;

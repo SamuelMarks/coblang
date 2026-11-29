@@ -1,5 +1,6 @@
 //! Final branch-closure tests targeting remaining edge arms across `coblang-syntax`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;
@@ -26,6 +27,10 @@ use coblang_syntax::{StringPrefix, Token, TokenKind, WordRole, parse_preprocesse
 /// * `src` - Synthetic COBOL source code.
 /// * `fmt` - Source reference format.
 /// * `dialect` - Active [`DialectConfig`].
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 fn parse_with(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<DiagnosticSink> {
     let mem = InMemoryCopybookResolver::new();
     let pp_cfg = PreprocessConfig {
@@ -46,6 +51,10 @@ fn parse_with(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<D
 }
 
 /// Closes remaining branches in `lexer.rs`, `stmt_diag.rs`, `word_directives.rs`, `parser/mod.rs`, `ident_env.rs`, and `expr_cond.rs`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_lexer_mod_directives_ident_and_expr_branches() -> Result<()> {
     let eof_sp = SourceSpan::new(
@@ -154,6 +163,10 @@ PROCEDURE DIVISION.
 }
 
 /// Exercises listing directives (`EJECT`, `TITLE`) via synthetic token streams.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_mod_and_stmt_listing_directive_tokens() -> Result<()> {
     let eof_sp = SourceSpan::new(
@@ -244,6 +257,10 @@ fn close_mod_and_stmt_listing_directive_tokens() -> Result<()> {
 }
 
 /// Closes `stmt_diag`, `ident_env`, and `expr_cond` linkage, repository, and abbreviated expression branches.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_stmt_diag_ident_and_expr_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -338,6 +355,10 @@ SELECT F1 OPTIONAL.
 }
 
 /// Closes remaining branches in `data.rs`, `stmt.rs`, and `report_screen.rs`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_data_stmt_and_report_screen_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -441,6 +462,10 @@ LOCAL-STORAGE SECTION.
 }
 
 /// Closes `stmt.rs` verb and clause recovery branches.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_stmt_verb_and_clause_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -515,6 +540,10 @@ P1.
 }
 
 /// Closes `report_screen.rs` RD, report group, screen section, and MS position branches.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_report_screen_ms_and_color_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -568,6 +597,10 @@ PROCEDURE DIVISION.
 }
 
 /// Exercises the remaining tail of lexical, directive, and diagnostic branches.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_remaining_edge_arms() -> Result<()> {
     let eof_sp = SourceSpan::new(
@@ -641,6 +674,10 @@ fn close_remaining_edge_arms() -> Result<()> {
 }
 
 /// Exercises `$SET MAKESYN`, `STDCALL ENTRY` without `OPTIONS`, `section-exit-check`, and `IMPLEMENTS` recovery.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_makesyn_stdcall_and_implements_arms() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -698,6 +735,10 @@ S2 SECTION.
 }
 
 /// Exercises bare intrinsic qualification and repository/file-control clauses.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_bare_intrinsic_and_repo_arms() -> Result<()> {
     use coblang_diag::dialect_conf::CliIntrinsicImportMode;
@@ -754,6 +795,10 @@ PROCEDURE DIVISION.
 }
 
 /// Exercises truncated EOF expressions and `ParserLimits` depth exhaustion.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_truncation_and_depth_limit_arms() -> Result<()> {
     use coblang_diag::dialect_conf::CliIntrinsicImportMode;
@@ -833,6 +878,10 @@ fn close_truncation_and_depth_limit_arms() -> Result<()> {
 }
 
 /// Closes synthetic non-EOF token stream and lexer GCOS/comma edge branches.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_all_remaining_branches() -> Result<()> {
     let eof_sp = SourceSpan::new(
@@ -909,6 +958,10 @@ fn close_all_remaining_branches() -> Result<()> {
 }
 
 /// Closes non-EOF token slices and `ACU`/`GNU` data division tail branches.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_non_eof_slices_and_acu_data_tail() -> Result<()> {
     let eof_sp = SourceSpan::new(
@@ -1012,6 +1065,10 @@ fn close_non_eof_slices_and_acu_data_tail() -> Result<()> {
 }
 
 /// Closes unreserved `FILLER` and malformed division/section headers in `CF1`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_cf1_unreserved_filler_and_division_headers() -> Result<()> {
     let mut no_filler = DialectConfig::for_dialect(Dialect::Gnu);
@@ -1047,6 +1104,10 @@ SCREEN SECTION.
 }
 
 /// Closes ACU handle/occurs/validation and report/screen/statement tail branches.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_acu_and_report_screen_stmt_tail() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -1089,6 +1150,10 @@ WORKING-STORAGE SECTION.
 }
 
 /// Closes final `RSF2` report, screen, and statement tail branches.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_rsf2_report_screen_stmt_tail() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -1150,6 +1215,10 @@ P1.
 }
 
 /// Closes final `RSF3` statement recovery and verb boundary branches.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_rsf3_stmt_tail() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -1219,6 +1288,10 @@ P3.
 }
 
 /// Closes `REPORT SECTION` and `SCREEN SECTION` trailing separator-before-EOF / section-boundary branches.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_report_screen_trailing_comma_boundaries() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);

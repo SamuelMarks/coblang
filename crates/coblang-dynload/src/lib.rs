@@ -358,7 +358,7 @@ impl ResolvedEntrySymbol {
     ///
     /// # Errors
     ///
-    /// Returns [`CoblangError::DynamicModuleLoad`] if `self` is a companion C function with `args.len() > 8`.
+    /// Returns [`CoblangError::DynamicModuleLoad`] if `self` is a companion C function with `args.len() > 6`.
     ///
     /// # Safety
     ///
@@ -378,7 +378,7 @@ impl ResolvedEntrySymbol {
     /// Invokes the resolved entrypoint passing `args` (`usize` pointer or `BY VALUE` scalar words).
     ///
     /// Uses [`CobolThunkFn`] when available (supporting arbitrary parameter counts), or dispatches
-    /// `0..=8` direct C-ABI pointer/word arguments for companion C functions.
+    /// `0..=6` direct C-ABI pointer/word arguments for companion C functions.
     ///
     /// # Arguments
     ///
@@ -386,7 +386,7 @@ impl ResolvedEntrySymbol {
     ///
     /// # Errors
     ///
-    /// Returns [`CoblangError::DynamicModuleLoad`] if `self` has no COBOL thunk and `args.len() > 8`.
+    /// Returns [`CoblangError::DynamicModuleLoad`] if `self` has no COBOL thunk and `args.len() > 6`.
     ///
     /// # Safety
     ///
@@ -872,6 +872,10 @@ fn is_macho_or_elf_file(path: &Path) -> bool {
 /// * `search_dirs` - Ordered directory list.
 /// * `allow_in_process` - Whether to query `resolve_in_current_process` before filesystem DSOs.
 /// * `sibling_scan` - Whether to scan sibling DSOs when no matching library filename exists.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::DynamicModuleLoad`] if `module_name` is empty or cannot be opened/resolved.
 fn resolve_and_load_module_impl(
     module_name: &str,
     search_dirs: &[PathBuf],
@@ -1219,6 +1223,10 @@ pub fn preload_module_by_name(spec: &str, search_dirs: &[PathBuf]) -> Result<Loa
 ///
 /// * `handle` - Open [`LoadedModuleHandle`].
 /// * `sym_cstr` - NUL-terminated C symbol literal.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::DynamicModuleLoad`] if `sym_cstr` is absent from `handle`.
 fn lookup_raw_symbol(handle: &LoadedModuleHandle, sym_cstr: &CStr) -> Result<NonNull<c_void>> {
     #[expect(
         unsafe_code,
@@ -1329,6 +1337,10 @@ pub fn execute_cobcrun_session(spec: &CobcrunExecSpec<'_>) -> Result<(u8, Vec<St
 ///
 /// * `spec` - [`CobcrunExecSpec`].
 /// * `kept_handles` - Open module handles kept alive through `cob_tidy`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::DynamicModuleLoad`] if `spec.target` cannot be resolved.
 fn resolve_cobcrun_target<'a>(
     spec: &'a CobcrunExecSpec<'a>,
     kept_handles: &mut Vec<LoadedModuleHandle>,
@@ -1658,6 +1670,10 @@ impl PtyBackend for PosixPtyBackend {
 /// * `cols` - Terminal column width.
 /// * `test_id` - Test identifier attached to [`CoblangError::RunnerExecution`] on failure.
 /// * `backend` - POSIX PTY syscall provider.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::RunnerExecution`] if dimensions are zero or PTY allocation/setup fails.
 fn open_raw_pty_pair_with_backend(
     rows: u16,
     cols: u16,

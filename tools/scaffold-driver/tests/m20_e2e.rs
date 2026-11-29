@@ -13,6 +13,10 @@ use coblang_scaffold_driver::execute_compiler_driver;
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Creates a unique scratch directory inside `std::env::temp_dir()`.
+///
+/// # Arguments
+///
+/// * `tag` - Test `&str` tag argument.
 fn make_tmp_dir(tag: &str) -> Result<PathBuf> {
     let n = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("coblang_m20_{tag}_{}_{n}", std::process::id()));
@@ -35,6 +39,12 @@ fn find_rt_lib_dir() -> Option<PathBuf> {
 }
 
 /// Compiles `src` with `coblang -x -free` + `extra_flags` and executes the resulting binary.
+///
+/// # Arguments
+///
+/// * `tag` - Test `&str` tag argument.
+/// * `src` - Test `&str` src argument.
+/// * `extra_flags` - Test `&[&str]` extra flags argument.
 fn compile_and_run_cobol(tag: &str, src: &str, extra_flags: &[&str]) -> Result<String> {
     let dir = make_tmp_dir(tag)?;
     let cob_path = dir.join("prog.cob");

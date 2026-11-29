@@ -170,6 +170,18 @@ extern "C" fn companion_c_inspector() -> i32 {
     clippy::too_many_arguments,
     reason = "Encodes all 7 bitfields of the 64-bit call metadata word."
 )]
+/// Helper `pack_explicit_meta`.
+///
+/// # Arguments
+///
+/// * `sz` - Test `u32` sz argument.
+/// * `ftype` - Test `u8` ftype argument.
+/// * `digits` - Test `u8` digits argument.
+/// * `scale` - Test `i8` scale argument.
+/// * `const_kind` - Test `u8` const kind argument.
+/// * `be` - Test `bool` be argument.
+/// * `by_val_copy` - Test `bool` by val copy argument.
+/// * `attr_bits` - Test `u8` attr bits argument.
 fn pack_explicit_meta(
     sz: u32,
     ftype: u8,
@@ -197,6 +209,12 @@ fn pack_explicit_meta(
 }
 
 /// Spawns this test binary in an isolated single-threaded subprocess for process-exit / signal / `argv` tests.
+///
+/// # Arguments
+///
+/// * `mode` - Test `&str` mode argument.
+/// * `extra_args` - Test `&[&str]` extra args argument.
+/// * `cwd` - Test `Option<&std::path::Path>` cwd argument.
 fn run_lifecycle_worker(mode: &str, extra_args: &[&str], cwd: Option<&std::path::Path>) -> i32 {
     let Ok(exe) = std::env::current_exe() else {
         return -1;
@@ -418,6 +436,11 @@ fn run_c_entry_uninit_exit_worker() {
     unsafe_code,
     reason = "Exercises `libcob.h` version, tidy, env, and exception-check FFI functions."
 )]
+/// Helper `run_lifecycle_version_tidy_env_and_exc_checks`.
+///
+/// # Arguments
+///
+/// * `tmp_dir` - Test `&std::path::Path` tmp dir argument.
 fn run_lifecycle_version_tidy_env_and_exc_checks(tmp_dir: &std::path::Path) {
     // SAFETY: Serialized under `serial_lock` with valid C string arguments.
     unsafe {
@@ -512,6 +535,11 @@ fn run_lifecycle_version_tidy_env_and_exc_checks(tmp_dir: &std::path::Path) {
     unsafe_code,
     reason = "Exercises `cob_set_runtime_option` and `fopen`/`fclose` stdio redirection."
 )]
+/// Helper `run_lifecycle_stdio_redirection_checks`.
+///
+/// # Arguments
+///
+/// * `tmp_dir` - Test `&std::path::Path` tmp dir argument.
 fn run_lifecycle_stdio_redirection_checks(tmp_dir: &std::path::Path) {
     let in_f = tmp_dir.join("stdin.txt");
     let out_f = tmp_dir.join("stdout.txt");
@@ -1085,6 +1113,12 @@ fn run_narg_m12_cancel_cli_and_raw_copy_checks() {
 }
 
 /// Encodes a `LINE SEQUENTIAL` `FileConnectorWireSpec` for `track_10g_lifecycle_suite`.
+///
+/// # Arguments
+///
+/// * `owner_unit` - Test `u32` owner unit argument.
+/// * `name` - Test `&str` name argument.
+/// * `assign` - Test `WireAssignKind` assign argument.
 fn make_lifecycle_ls_wire_spec(owner_unit: u32, name: &str, assign: WireAssignKind) -> Vec<u8> {
     encode_file_connector_spec(&FileConnectorWireSpec {
         identity: WireConnectorIdentity::UnitOwned {
@@ -1537,6 +1571,11 @@ fn run_param_and_field_accessor_checks() {
     unsafe_code,
     reason = "Exercises `cob_get_param_field` and `cob_get/put_field_*`."
 )]
+/// Helper `run_pinned_cob_field_accessor_checks`.
+///
+/// # Arguments
+///
+/// * `bin4_ptr` - Test `*mut u8` bin4 ptr argument.
 fn run_pinned_cob_field_accessor_checks(bin4_ptr: *mut u8) {
     // SAFETY: Called while `CSUB` frame with 6 parameters is active.
     unsafe {
@@ -1864,6 +1903,11 @@ extern "C" fn unregistered_raw_fn() -> i32 {
     clippy::too_many_lines,
     reason = "Exercises unregistered/dangling code pointer guards and dynamic `.dylib` probes."
 )]
+/// Helper `run_edge_raw_fn_prof_and_dylib_checks`.
+///
+/// # Arguments
+///
+/// * `tmp_dir` - Test `&std::path::Path` tmp dir argument.
 fn run_edge_raw_fn_prof_and_dylib_checks(tmp_dir: &std::path::Path) {
     let ca0 = CobFieldAttr::default_alphanumeric();
     let spa = ScalarParamAttr::from_cob_attr(ca0);
@@ -2840,6 +2884,10 @@ fn run_strict_100_branch_closure_part2() {
 }
 
 /// Helper covering `unpack_call_meta` arms, `handle_unresolved_call_invoke`, `decode_and_warn_call_target`, and `CobFile` bridge edges.
+///
+/// # Safety
+///
+/// Caller must hold [`TEST_LOCK`] so global runtime and module registry mutations are serialized.
 #[expect(
     unsafe_code,
     clippy::too_many_lines,
@@ -3327,6 +3375,10 @@ fn run_strict_100_branch_closure_part3() {
 }
 
 /// Helper covering `CobField` string accessors, live symbol-table edge cases, and `CBL_GET_PROGRAM_INFO` arms.
+///
+/// # Safety
+///
+/// Caller must hold [`TEST_LOCK`] so global runtime state mutations are serialized.
 #[expect(
     unsafe_code,
     clippy::too_many_lines,

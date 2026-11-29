@@ -366,6 +366,11 @@ fn assign_dollar_expansion_devices_pipes_and_ls_env_options() -> Result<()> {
 }
 
 /// Verifies `:CI:`/`:CO:`/`:CE:` devices, pipe prefixes, and `LineSequentialEnvOptions::from_env`.
+///
+/// # Arguments
+///
+/// * `cfg` - Test `AssignResolutionConfig` cfg argument.
+/// * `env_m` - Test `&MapEnv` env m argument.
 fn assert_standard_devices_pipes_and_ls_env(
     cfg: AssignResolutionConfig,
     env_m: &MapEnv,
@@ -818,6 +823,12 @@ fn line_sequential_io_rewrite_tabs_and_control_validation() -> Result<()> {
 }
 
 /// Verifies `LineSequentialFileEngine` `I-O` `REWRITE` status codes (`43`, `06`, `44`, `09`, `00`).
+///
+/// # Arguments
+///
+/// * `fb` - Test `&mut FaultyBackend` fb argument.
+/// * `ls` - Test `&mut LineSequentialFileEngine` ls argument.
+/// * `p_ls` - Test `&Path` p ls argument.
 fn assert_ls_io_rewrite_and_split(
     fb: &mut FaultyBackend,
     ls: &mut LineSequentialFileEngine,
@@ -932,6 +943,14 @@ fn line_sequential_varying_splits_and_fault_injection() -> Result<()> {
 }
 
 /// Verifies `LineSequentialFileEngine` flush, delete-permission, and rewrite-seek fault paths.
+///
+/// # Arguments
+///
+/// * `ls_cfg` - Test `LineSequentialConfig` ls cfg argument.
+/// * `fb_err` - Test `FaultyBackend` fb err argument.
+/// * `ls` - Test `&mut LineSequentialFileEngine` ls argument.
+/// * `p_ls` - Test `&Path` p ls argument.
+/// * `locks` - Test `FileLockRegistry` locks argument.
 fn assert_ls_flush_delete_and_seek_faults(
     ls_cfg: LineSequentialConfig,
     fb_err: FaultyBackend,

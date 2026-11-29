@@ -1,6 +1,8 @@
 //! Milestone M10 (`STRING`, `UNSTRING`, `INSPECT`, `TRANSFORM`, `ACCEPT`, and `DISPLAY UPON ENVIRONMENT-*`)
 //! HIR-to-`cobol` MLIR lowering helpers.
 
+#![forbid(unsafe_code)]
+
 use coblang_common::{DigitCount, FeatureTag, Result, ScaleFactor, SourceSpan};
 use coblang_diag::SourceMap;
 use coblang_hir::{
@@ -23,9 +25,9 @@ use melior::ir::{Block, Location, Region, RegionLike, Value};
 
 use crate::lower_from_hir::{
     ModuleLowerState, ProgramLowerCtx, append_val, const_to_display_bytes, emit_const_slice,
-    emit_display_operand, emit_i32, emit_i64, emit_rt_call, emit_size_error_branch,
-    emit_spec_slice, emit_storage_ptr, eval_expr_as_i64, expr_span, lower_intrinsic_as_move_source,
-    lower_place_view, unimpl,
+    emit_display_operand, emit_i32, emit_i64, emit_rt_call, emit_spec_slice, emit_storage_ptr,
+    eval_expr_as_i64, expr_span, lower_intrinsic_as_move_source, lower_place_view, lower_stmt,
+    unimpl,
 };
 use crate::ops::{RtDispatchTarget, llvm_ptr_type};
 use crate::storage_init::make_runtime_field_spec;
@@ -131,7 +133,7 @@ pub(crate) fn lower_accept_stmt<'ctx, 'b, 'e: 'b>(
             arith::cmpi(state.ctx.raw(), CmpiPredicate::Ne, st, zero_32, loc),
             prog_ctx.fallback_val,
         );
-        emit_size_error_branch(
+        emit_m10_cond_branches(
             cond,
             &spec.on_exception,
             &spec.not_on_exception,
@@ -222,7 +224,7 @@ pub(crate) fn lower_string_stmt<'ctx, 'b, 'e: 'b>(
             arith::cmpi(state.ctx.raw(), CmpiPredicate::Ne, st, zero_32, loc),
             prog_ctx.fallback_val,
         );
-        emit_size_error_branch(
+        emit_m10_cond_branches(
             cond,
             &spec.on_overflow,
             &spec.not_on_overflow,
@@ -333,7 +335,7 @@ pub(crate) fn lower_unstring_stmt<'ctx, 'b, 'e: 'b>(
             arith::cmpi(state.ctx.raw(), CmpiPredicate::Ne, st, zero_32, loc),
             prog_ctx.fallback_val,
         );
-        emit_size_error_branch(
+        emit_m10_cond_branches(
             cond,
             &spec.on_overflow,
             &spec.not_on_overflow,
@@ -343,6 +345,52 @@ pub(crate) fn lower_unstring_stmt<'ctx, 'b, 'e: 'b>(
             state,
         )?;
     }
+    Ok(())
+}
+
+/// Emits an `scf.if` pair for M10 `ON EXCEPTION` / `ON OVERFLOW` handlers while resetting
+/// `-ftraceall` consecutive statement deduplication across mutually exclusive regions.
+///
+/// # Arguments
+///
+/// * `cond_i1` - Boolean condition (`true` selects `on_stmts`).
+/// * `on_stmts` - Statements lowered in the `then` region.
+/// * `not_on_stmts` - Statements lowered in the `else` region.
+/// * `loc` - Source location.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if lowering any nested handler statement fails.
+fn emit_m10_cond_branches<'ctx, 'b, 'e: 'b>(
+    cond_i1: Value<'ctx, 'b>,
+    on_stmts: &[coblang_hir::HirStmt],
+    not_on_stmts: &[coblang_hir::HirStmt],
+    loc: Location<'ctx>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+) -> Result<()> {
+    let then_reg = Region::new();
+    let then_blk = then_reg.append_block(Block::new(&[]));
+    state.last_emitted_stmt_trace = None;
+    for st in on_stmts {
+        lower_stmt(st, &then_blk, prog_ctx, state)?;
+    }
+    let _ = then_blk.append_operation(scf::r#yield(&[], loc));
+
+    let else_reg = Region::new();
+    let else_blk = else_reg.append_block(Block::new(&[]));
+    state.last_emitted_stmt_trace = None;
+    for st in not_on_stmts {
+        lower_stmt(st, &else_blk, prog_ctx, state)?;
+    }
+    let _ = else_blk.append_operation(scf::r#yield(&[], loc));
+
+    state.last_emitted_stmt_trace = None;
+    let _ = block.append_operation(scf::r#if(cond_i1, &[], then_reg, else_reg, loc));
     Ok(())
 }
 
@@ -875,6 +923,10 @@ fn lower_char_operand_slices<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if place view lowering or decimal stack store fails.
 pub(crate) fn store_i64_to_place<'ctx, 'b, 'e: 'b>(
     val_i64: Value<'ctx, 'b>,
     place: &HirPlace,

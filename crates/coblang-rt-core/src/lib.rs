@@ -335,6 +335,7 @@ impl CobolRuntimeContext {
         self.m10_staging.clear();
         self.exceptions.reset();
         self.debug_item.clear();
+        field_ops::reset_float_dec_register();
         if let Some(dbg_env) = env_lookup("COB_SET_DEBUG") {
             self.debug_item
                 .set_runtime_switch(parse_cob_set_debug(&dbg_env));
@@ -353,6 +354,7 @@ impl CobolRuntimeContext {
         self.m10_staging.clear();
         self.exceptions.reset();
         self.debug_item.clear();
+        field_ops::reset_float_dec_register();
     }
 
     /// Records the most recent ISO `EC-*` exception condition name (`""` clears exception status).

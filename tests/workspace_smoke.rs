@@ -1,5 +1,8 @@
 //! Comprehensive tests for `coblang-common` error types, domain enums, and manifest bundle codec.
 
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+
 use std::error::Error as StdError;
 
 use coblang_common::{
@@ -592,6 +595,12 @@ fn manifest_decoder_rejects_malformed_records() {
 }
 
 /// Mutates each column of `STEP_COBOL` and `STEP_RUN` to verify all field error branches.
+///
+/// # Arguments
+///
+/// * `hdr` - Test `&str` hdr argument.
+/// * `base_cobol` - Test `&str` base cobol argument.
+/// * `base_run` - Test `&str` base run argument.
 fn assert_step_column_mutations_fail(hdr: &str, base_cobol: &str, base_run: &str) {
     let cobol_cols: Vec<&str> = base_cobol.split('\u{0009}').collect();
     for (idx, bad_val) in [

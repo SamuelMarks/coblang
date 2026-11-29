@@ -198,6 +198,7 @@ pub fn resolve_output_path(
 ///
 /// Returns [`CoblangError::LinkerInvocation`] if spawning `spec.linker_bin` fails or exits non-zero.
 pub fn invoke_system_linker(spec: &LinkerInvocationSpec) -> Result<()> {
+    let _ = std::fs::remove_file(&spec.output_path);
     let args = spec.build_args();
     let output = Command::new(&spec.linker_bin)
         .args(&args)
@@ -214,6 +215,13 @@ pub fn invoke_system_linker(spec: &LinkerInvocationSpec) -> Result<()> {
             exit_code: output.status.code(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("codesign")
+            .args(["-f", "-s", "-"])
+            .arg(&spec.output_path)
+            .output();
     }
     Ok(())
 }

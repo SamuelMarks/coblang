@@ -54,6 +54,12 @@ struct RichFixtures {
 }
 
 /// Sets `buf[idx] = val` safely without unchecked indexing.
+///
+/// # Arguments
+///
+/// * `buf` - Test `&mut [u8]` buf argument.
+/// * `idx` - Test `usize` idx argument.
+/// * `val` - Test `u8` val argument.
 fn set_byte(buf: &mut [u8], idx: usize, val: u8) {
     if let Some(slot) = buf.get_mut(idx) {
         *slot = val;
@@ -61,11 +67,21 @@ fn set_byte(buf: &mut [u8], idx: usize, val: u8) {
 }
 
 /// Encodes little-endian `u32` `v` into `out`.
+///
+/// # Arguments
+///
+/// * `out` - Test `&mut Vec<u8>` out argument.
+/// * `v` - Test `u32` v argument.
 fn push_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
 /// Encodes `u16`-prefixed UTF-8 `s` into `out`.
+///
+/// # Arguments
+///
+/// * `out` - Test `&mut Vec<u8>` out argument.
+/// * `s` - Test `&str` s argument.
 fn push_str16(out: &mut Vec<u8>, s: &str) {
     let b = s.as_bytes();
     let len = u16::try_from(b.len()).unwrap_or(0);
@@ -74,6 +90,10 @@ fn push_str16(out: &mut Vec<u8>, s: &str) {
 }
 
 /// Builds a serialized [`RuntimeFieldSpec`] for `ty`.
+///
+/// # Arguments
+///
+/// * `ty` - Test `HirType` ty argument.
 fn make_spec(ty: HirType) -> Vec<u8> {
     encode_field_spec(&RuntimeFieldSpec {
         desc: MoveFieldDesc {
@@ -88,6 +108,12 @@ fn make_spec(ty: HirType) -> Vec<u8> {
 }
 
 /// Appends a serialized elementary [`SchemaNode`] to `out`.
+///
+/// # Arguments
+///
+/// * `out` - Test `&mut Vec<u8>` out argument.
+/// * `meta` - Test `(u32, &str, u32, u32, u32, i32, u8)` meta argument.
+/// * `spec` - Test `&[u8]` spec argument.
 fn push_elem_node(out: &mut Vec<u8>, meta: (u32, &str, u32, u32, u32, i32, u8), spec: &[u8]) {
     let (fid, name, off, elen, occ, odo, cat) = meta;
     push_u32(out, fid);
@@ -291,6 +317,11 @@ fn track_10f_m20_abi_registers_and_xml_gen() {
 }
 
 /// Exercises `XML GENERATE` buffer overflow, invalid namespace, empty root, and byte-level plan truncations.
+///
+/// # Arguments
+///
+/// * `fx` - Test `&RichFixtures` fx argument.
+/// * `full_xml_plan` - Test `&[u8]` full xml plan argument.
 fn exercise_xml_gen_edge_and_truncation_cases(fx: &RichFixtures, full_xml_plan: &[u8]) {
     let mut src_rec = [b' '; 32];
     set_byte(&mut src_rec, 27, b'1');
@@ -477,6 +508,10 @@ fn track_10f_m20_abi_json_parse() {
 }
 
 /// Exercises `apply_single_parsed_target` mismatch, out-of-bounds, and non-numeric guards.
+///
+/// # Arguments
+///
+/// * `i32_sp` - Test `&[u8]` i32 sp argument.
 fn exercise_parsed_target_leaf_guards(i32_sp: &[u8]) {
     if let Ok(sp) = decode_field_spec(i32_sp)
         && let Ok(cf) = CobolFieldName::try_new("X")

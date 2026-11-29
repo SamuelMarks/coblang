@@ -1,5 +1,6 @@
 //! Zero-gap branch coverage suite closing targeted parser and lexer branches across `coblang-syntax`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;
@@ -25,6 +26,10 @@ use coblang_syntax::{parse_preprocessed_unit, parser::parse_tokens};
 /// * `src` - Synthetic COBOL source code.
 /// * `fmt` - Source reference format.
 /// * `dialect` - Active [`DialectConfig`].
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 fn run_one(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<()> {
     let mem = InMemoryCopybookResolver::new();
     let pp_cfg = PreprocessConfig {
@@ -45,6 +50,10 @@ fn run_one(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<()> 
 }
 
 /// Closes `lexer.rs`, `word_directives.rs`, `stmt_diag.rs`, and `parser/mod.rs` zero-gap branches.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_lexer_directives_and_mod_zero_gap() -> Result<()> {
     let eof_sp = SourceSpan::new(
@@ -148,6 +157,10 @@ END FUNCTION FN1.
 }
 
 /// Closes `ident_env.rs` and `expr_cond.rs` zero-gap branches.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_ident_and_expr_zero_gap() -> Result<()> {
     let eof_sp = SourceSpan::new(
@@ -246,6 +259,10 @@ IF X = 1 OR",
 }
 
 /// Closes `data.rs` and `stmt.rs` zero-gap branches.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_data_and_stmt_zero_gap() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -339,6 +356,10 @@ P1.
 }
 
 /// Closes `report_screen.rs` zero-gap branches.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_report_screen_zero_gap() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);

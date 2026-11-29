@@ -119,6 +119,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `out` - Output `RD` descriptor accumulator.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_report_section_m18(&mut self, out: &mut Vec<RdEntry>) -> Result<()> {
         loop {
             self.tick()?;
@@ -140,6 +144,10 @@ impl Parser<'_> {
     }
 
     /// Parses a single `RD report-name ... .` entry and its subordinate `01`..`49` items.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_rd_entry_m18(&mut self) -> Result<RdEntry> {
         let start = self.current_span();
         self.advance();
@@ -221,6 +229,10 @@ impl Parser<'_> {
     ///
     /// * `clause_sp` - Starting span of the clause.
     /// * `hdr` - Mutable `RD` header clause accumulator.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_one_rd_header_clause(
         &mut self,
         clause_sp: SourceSpan,
@@ -411,6 +423,10 @@ impl Parser<'_> {
     }
 
     /// Parses subordinate `01`..`49` `ReportGroupEntry` nodes following an `RD` header.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_rd_subordinate_groups(&mut self) -> Result<Vec<ReportGroupEntry>> {
         let mut groups = Vec::new();
         loop {
@@ -441,6 +457,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `clause_sp` - Starting span of `CODE`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_rd_code_clause(&mut self, clause_sp: SourceSpan) -> Result<Option<RdCodeClauseAst>> {
         self.skip_separators();
         let tok = self.peek().clone();
@@ -503,6 +523,10 @@ impl Parser<'_> {
     ///
     /// * `items` - Span-annotated control item accumulator.
     /// * `legacy` - Symbol-path accumulator.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_rd_controls(
         &mut self,
         items: &mut Vec<ReportControlAst>,
@@ -533,6 +557,10 @@ impl Parser<'_> {
     ///
     /// * `level` - Validated level number.
     /// * `start` - Level token span.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_report_group_entry_m18(
         &mut self,
         level: LevelNumber,
@@ -1045,6 +1073,10 @@ impl Parser<'_> {
     }
 
     /// Parses a `SOURCE IS <expr>` operand (typically a `DataRef` or arithmetic expression).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_report_source_expr(&mut self) -> Result<Expr> {
         self.parse_expr()
     }
@@ -1054,6 +1086,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `cl_sp` - Span of `SUM`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_report_sum_clause_m18(&mut self, cl_sp: SourceSpan) -> Result<ReportSumClauseAst> {
         let mut operands = Vec::new();
         let mut upon_details = Vec::new();
@@ -1094,6 +1130,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `cl_sp` - Starting clause span.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_report_present_gate_m18(
         &mut self,
         cl_sp: SourceSpan,
@@ -1212,6 +1252,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `out` - Output screen entry vector.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_screen_section_m19(&mut self, out: &mut Vec<ScreenEntry>) -> Result<()> {
         loop {
             self.tick()?;
@@ -1349,6 +1393,10 @@ impl Parser<'_> {
     ///
     /// * `gui_kind` - Updated to [`GraphicalEntryKind::GraphicalControl`] when a control type is seen.
     /// * `data_pos` - Updated when `LINES` references a runtime data item.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn try_parse_graphical_screen_clause(
         &mut self,
         gui_kind: &mut GraphicalEntryKind,
@@ -1429,6 +1477,10 @@ impl Parser<'_> {
     }
 
     /// Parses a single clause inside a `SCREEN SECTION` entry.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn try_parse_screen_section_clause(&mut self) -> Result<Option<ScreenClauseAst>> {
         self.skip_separators();
         let cl_sp = self.current_span();
@@ -1509,6 +1561,10 @@ impl Parser<'_> {
     }
 
     /// Parses `FROM <expr>` in `SCREEN SECTION`, rejecting dialect-reserved words used as data names.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_screen_from_expr(&mut self) -> Result<Expr> {
         self.skip_separators();
         if let TokenKind::Word {
@@ -1543,6 +1599,10 @@ impl Parser<'_> {
     }
 
     /// Parses `TO <data-ref>` or `USING <data-ref>` in `SCREEN SECTION`, rejecting reserved words.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_screen_target_ref(&mut self) -> Result<DataRef> {
         self.skip_separators();
         if let TokenKind::Word {
@@ -1579,6 +1639,10 @@ impl Parser<'_> {
     ///
     /// * `cl_sp` - Starting span of the clause.
     /// * `site` - Enclosing [`ScreenClauseSite`] (`ScreenSection` vs `AcceptOrDisplay`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn try_parse_common_screen_attr_clause(
         &mut self,
         cl_sp: SourceSpan,
@@ -1891,6 +1955,10 @@ impl Parser<'_> {
     /// * `cl_sp` - Span of `LINE` / `COLUMN`.
     /// * `site` - Enclosing [`ScreenClauseSite`] (`ScreenSection` vs `AcceptOrDisplay`).
     /// * `axis` - Whether `LINE` or `COLUMN` is being parsed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_screen_coord_ast(
         &mut self,
         cl_sp: SourceSpan,
@@ -1950,6 +2018,10 @@ impl Parser<'_> {
     }
 
     /// Parses a color value (`BLACK`..`WHITE` named constant or numeric expression).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_screen_color_expr(&mut self) -> Result<Expr> {
         self.skip_separators();
         if let TokenKind::Word { sym, .. } = self.peek().kind
@@ -1968,6 +2040,10 @@ impl Parser<'_> {
     }
 
     /// Parses a scalar operand inside a screen clause without greedily consuming binary `+`/`-` across clauses.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_screen_bounded_expr(&mut self) -> Result<Expr> {
         if self.peek().kind == TokenKind::LParen {
             return self.parse_expr();
@@ -1976,6 +2052,10 @@ impl Parser<'_> {
     }
 
     /// Parses a single primary/atom expression (`IntLit`, `StringLit`, `Figurative`, `FunctionCall`, or `DataRef`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_prefix_expr_for_screen(&mut self) -> Result<Expr> {
         self.in_fn_arg_list = self.in_fn_arg_list.saturating_add(1);
         let res = self.parse_prefix_expr();
@@ -1984,6 +2064,10 @@ impl Parser<'_> {
     }
 
     /// Checks whether `(` starts an MS-COBOL `( [line] , [col] )` position spec and parses it.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn try_parse_ms_position_clause(&mut self) -> Result<Option<ScreenClauseAst>> {
         self.skip_separators();
         if self.peek().kind != TokenKind::LParen || !self.lparen_has_top_level_comma() {
@@ -2044,6 +2128,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening `DISPLAY` verb span.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     #[expect(
         clippy::too_many_lines,
         reason = "Parses stream DISPLAY, M19 screen attributes, MS POSITION, WINDOW/MESSAGE forms, and event handlers."
@@ -2314,6 +2402,10 @@ impl Parser<'_> {
     }
 
     /// Parses a single `DISPLAY` operand without letting Pratt `+`/`-` eat `LINE + 1` or `,`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_display_operand_expr(&mut self) -> Result<Expr> {
         self.in_fn_arg_list = self.in_fn_arg_list.saturating_add(1);
         let res = self.parse_expr();
@@ -2381,6 +2473,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening `ACCEPT` verb span.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_accept_stmt_m19(&mut self, start: SourceSpan) -> Result<Stmt> {
         let mut clauses = Vec::new();
         while let Some(ms_pos) = self.try_parse_ms_position_clause()? {
@@ -2544,6 +2640,10 @@ impl Parser<'_> {
     ///
     /// * `clauses` - Clause accumulator.
     /// * `from_crt` - Set to `true` when `FROM CRT` is encountered.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_accept_screen_tail(
         &mut self,
         clauses: &mut Vec<ScreenClauseAst>,

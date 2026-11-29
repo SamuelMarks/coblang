@@ -1,6 +1,7 @@
 //! Milestone M19 (`SCREEN SECTION`, extended `DISPLAY`/`ACCEPT`, and `SET ... ATTRIBUTE`)
 //! HIR-to-`cobol` MLIR lowering.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use coblang_common::{DigitCount, Result, ScaleFactor, SourceSpan};
@@ -1697,15 +1698,18 @@ fn emit_exception_branches<'ctx, 'b, 'e: 'b>(
     let then_reg = Region::new();
     let else_reg = Region::new();
     let tb = then_reg.append_block(Block::new(&[]));
+    state.last_emitted_stmt_trace = None;
     for s in on_exception {
         lower_stmt(s, &tb, prog_ctx, state)?;
     }
     let _ = tb.append_operation(scf::r#yield(&[], loc));
     let eb = else_reg.append_block(Block::new(&[]));
+    state.last_emitted_stmt_trace = None;
     for s in not_on_exception {
         lower_stmt(s, &eb, prog_ctx, state)?;
     }
     let _ = eb.append_operation(scf::r#yield(&[], loc));
+    state.last_emitted_stmt_trace = None;
     let _ = block.append_operation(scf::r#if(cond, &[], then_reg, else_reg, loc));
     Ok(())
 }

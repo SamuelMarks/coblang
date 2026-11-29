@@ -32,6 +32,12 @@ unsafe extern "C" {
     /// Forks a child process so `std::process::exit(1)` flushes LLVM coverage counters cleanly.
     fn fork() -> c_int;
     /// Waits for child `pid` to exit.
+    ///
+    /// # Arguments
+    ///
+    /// * `pid` - Test `c_int` pid argument.
+    /// * `status` - Test `*mut c_int` status argument.
+    /// * `options` - Test `c_int` options argument.
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
 }
 

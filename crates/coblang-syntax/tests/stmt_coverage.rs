@@ -1,5 +1,6 @@
 //! Exhaustive unit and branch-coverage tests for `PROCEDURE DIVISION` headers, `DECLARATIVES`, and all 47 verbs.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;
@@ -23,6 +24,10 @@ use coblang_syntax::parse_preprocessed_unit;
 ///
 /// * `src` - Synthetic COBOL source text.
 /// * `fmt` - Source reference format (`Free` or `Fixed`).
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 fn parse_stmt_prog(
     src: &str,
     fmt: SourceFormat,
@@ -46,6 +51,10 @@ fn parse_stmt_prog(
 }
 
 /// Exercises `PROCEDURE DIVISION` header (`USING`/`CHAINING`/`RETURNING`) and `DECLARATIVES` sections.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn procedure_header_and_declaratives_coverage() -> Result<()> {
     let src = concat!(
@@ -111,6 +120,10 @@ fn procedure_header_and_declaratives_coverage() -> Result<()> {
 }
 
 /// Exercises `PROCEDURE DIVISION` sections, paragraphs, `NEXT SENTENCE`, `COMMIT`, `ROLLBACK`, and `GIVING` headers.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn procedure_sections_paragraphs_and_giving_header_coverage() -> Result<()> {
     let src = concat!(
@@ -141,6 +154,10 @@ fn procedure_sections_paragraphs_and_giving_header_coverage() -> Result<()> {
 }
 
 /// Exercises `ACCEPT` and `DISPLAY` statement clauses and exception handlers.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn accept_and_display_verbs_coverage() -> Result<()> {
     let src = concat!(
@@ -203,6 +220,10 @@ fn accept_and_display_verbs_coverage() -> Result<()> {
 }
 
 /// Exercises `ADD`, `SUBTRACT`, `MULTIPLY`, `DIVIDE`, and `COMPUTE` verbs.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn arithmetic_and_compute_verbs_coverage() -> Result<()> {
     let src = concat!(
@@ -247,6 +268,10 @@ fn arithmetic_and_compute_verbs_coverage() -> Result<()> {
 }
 
 /// Exercises branching and loop control-flow verbs: `IF`, `EVALUATE`, `PERFORM`, `CONTINUE`, `ALTER`, and `GO TO`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn control_flow_branch_and_perform_verbs_coverage() -> Result<()> {
     let src = concat!(
@@ -301,6 +326,10 @@ fn control_flow_branch_and_perform_verbs_coverage() -> Result<()> {
 }
 
 /// Exercises `EXIT`, `GOBACK`, `STOP`, `ENTRY`, `CALL`, `CANCEL`, `INVOKE`, `RAISE`, and `RESUME` verbs.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn exit_stop_call_invoke_and_exception_verbs_coverage() -> Result<()> {
     let src = concat!(
@@ -369,6 +398,10 @@ fn exit_stop_call_invoke_and_exception_verbs_coverage() -> Result<()> {
 }
 
 /// Exercises file I/O verbs: `OPEN`, `CLOSE`, `READ`, `WRITE`, `REWRITE`, `DELETE`, `START`, and `UNLOCK`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn file_io_verbs_coverage() -> Result<()> {
     let src = concat!(
@@ -429,6 +462,10 @@ fn file_io_verbs_coverage() -> Result<()> {
 }
 
 /// Exercises `SORT`, `MERGE`, `RELEASE`, `RETURN`, `ALLOCATE`, `FREE`, `MOVE`, `INITIALIZE`, and `SET` verbs.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn sort_merge_memory_and_data_manipulation_verbs_coverage() -> Result<()> {
     let src = concat!(
@@ -493,6 +530,10 @@ fn sort_merge_memory_and_data_manipulation_verbs_coverage() -> Result<()> {
 }
 
 /// Exercises `SEARCH`, string (`INSPECT`/`STRING`/`UNSTRING`/`TRANSFORM`), report writer, `JSON`, and `XML` verbs.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn search_string_report_json_and_xml_verbs_coverage() -> Result<()> {
     let src = concat!(
@@ -549,6 +590,10 @@ fn search_string_report_json_and_xml_verbs_coverage() -> Result<()> {
 }
 
 /// Exercises all remaining clause boundaries, truncated statements, and header edges in `stmt.rs`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn remaining_stmt_branch_coverage() -> Result<()> {
     let cases = [

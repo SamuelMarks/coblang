@@ -1,5 +1,6 @@
 //! Exhaustive unit and branch-coverage tests for `IDENTIFICATION` and `ENVIRONMENT` division parsing.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;
@@ -28,6 +29,10 @@ use coblang_syntax::{Token, TokenKind, WordRole, parse_preprocessed_unit, parse_
 ///
 /// * `src` - Synthetic COBOL source text.
 /// * `dialect` - Active dialect configuration.
+///
+/// # Errors
+///
+/// Propagates preprocessing, lexing, or parsing capacity errors.
 fn parse_snippet(
     src: &str,
     dialect: &DialectConfig,

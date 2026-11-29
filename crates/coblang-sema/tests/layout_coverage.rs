@@ -1,5 +1,6 @@
 //! Clean-room unit, branch, and end-to-end coverage tests for `coblang_sema::layout`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;

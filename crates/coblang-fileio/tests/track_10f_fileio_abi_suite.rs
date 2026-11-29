@@ -508,6 +508,11 @@ fn abi_sequential_linage_advancing_report_and_sync() {
 }
 
 /// Exercises `LINAGE` counter latches, `write_report_line`, and `AT END-OF-PAGE` branches.
+///
+/// # Arguments
+///
+/// * `wire` - Test `&[u8]` wire argument.
+/// * `st` - Test `&mut [u8; 2]` st argument.
 fn exercise_seq_linage_and_report_writes(wire: &[u8], st: &mut [u8; 2]) {
     assert_eq!(file_set_linage(Some(wire), (4, 9, 0, 0)), 0);
     assert_eq!(file_set_linage(Some(wire), (6, 0, 1, 1)), 0);
@@ -661,6 +666,11 @@ fn exercise_seq_varying_sharing_and_sync(dir: &Path) {
 }
 
 /// Exercises `SHARING WITH READ ONLY` and `SHARING WITH NO OTHER` sequential open modes.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
+/// * `st` - Test `&mut [u8; 2]` st argument.
 fn exercise_seq_sharing_modes(dir: &Path, st: &mut [u8; 2]) {
     let mut sp_ro = base_spec(
         (1, 2),
@@ -1371,6 +1381,10 @@ fn exercise_shell_pipes(w_dyn: &[u8]) {
 }
 
 /// Exercises `| cmd` bidirectional shell pipes across `INPUT`, `OUTPUT`, and `I-O`.
+///
+/// # Arguments
+///
+/// * `w_dyn` - Test `&[u8]` w dyn argument.
 fn exercise_bidirectional_shell_pipes(w_dyn: &[u8]) {
     let mut st = [0_u8; 2];
     let mut rbuf = [0_u8; 4];
@@ -1541,6 +1555,10 @@ fn exercise_pipe_fault_injection(w_dyn: &[u8], cat_ok: &str) {
 }
 
 /// Exercises pipe spawn failures when `PATH` is empty (`""`).
+///
+/// # Arguments
+///
+/// * `w_dyn` - Test `&[u8]` w dyn argument.
 fn exercise_pipe_empty_path_faults(w_dyn: &[u8]) {
     with_os_env_override("PATH", "", &mut || {
         let mut s = [0_u8; 2];
@@ -1682,6 +1700,10 @@ fn exercise_relative_connector(dir: &Path) {
 }
 
 /// Exercises `Dynamic` and `Random` `Relative` connector `START`, `READ`, `REWRITE`, and `DELETE` paths.
+///
+/// # Arguments
+///
+/// * `sp_seq` - Test `FileConnectorWireSpec` sp seq argument.
 fn exercise_relative_dynamic_and_random(sp_seq: FileConnectorWireSpec) {
     let mut st = [0_u8; 2];
     let mut rbuf = [0_u8; 4];
@@ -1924,6 +1946,12 @@ fn exercise_indexed_reads_starts_and_updates(w_ix: &[u8]) {
 }
 
 /// Exercises `Indexed` `START` relations, `READ NEXT`/`PREVIOUS`, `REWRITE`, and `DELETE`.
+///
+/// # Arguments
+///
+/// * `w_ix` - Test `&[u8]` w ix argument.
+/// * `rbuf` - Test `&mut [u8; 12]` rbuf argument.
+/// * `st` - Test `&mut [u8; 2]` st argument.
 fn exercise_indexed_starts_and_mutations(w_ix: &[u8], rbuf: &mut [u8; 12], st: &mut [u8; 2]) {
     for sk in 0..=6 {
         let _ = file_start(
@@ -2074,6 +2102,11 @@ fn exercise_indexed_keyspec_and_empty_start(dir: &Path) {
 }
 
 /// Exercises empty `START FIRST`/`LAST` under ascending collation and directory ISAM `OPEN` error `"30"`.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
+/// * `st` - Test `&mut [u8; 2]` st argument.
 fn exercise_indexed_empty_start_and_dir_open(dir: &Path, st: &mut [u8; 2]) {
     let mut asc_ranks = [0_u8; 256];
     for (i, slot) in asc_ranks.iter_mut().enumerate() {
@@ -2224,6 +2257,12 @@ fn exercise_indexed_seq_and_corruption(dir: &Path) {
 }
 
 /// Exercises on-disk ISAM corruption errors across `READ`, `WRITE`, `REWRITE`, `DELETE`, `START`, and `OPEN`.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
+/// * `ipath` - Test `&Path` ipath argument.
+/// * `sp_dyn` - Test `FileConnectorWireSpec` sp dyn argument.
 fn exercise_indexed_disk_corruption(dir: &Path, ipath: &Path, mut sp_dyn: FileConnectorWireSpec) {
     let mut st = [0_u8; 2];
     let mut rbuf = [0_u8; 8];
@@ -3047,6 +3086,11 @@ fn exercise_tx_rollback_open_modes(dir: &Path) {
 }
 
 /// Exercises `COMMIT` and `ROLLBACK` across `Output`, `Extend`, and `Input` `Indexed` open modes.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
+/// * `st` - Test `&mut [u8; 2]` st argument.
 fn exercise_tx_rollback_indexed(dir: &Path, st: &mut [u8; 2]) {
     let p_ix = dir.join("tx_ext_ix.idx");
     let mut spec_isam = base_spec(
@@ -3268,6 +3312,11 @@ fn exercise_io_tracing_rel_and_ix(dir: &Path, seed_rec: [u8; 4]) {
 }
 
 /// Exercises `COB_TRACE_IO` over `Dynamic` `Indexed` `READ`, `START`, and `DELETE` verbs.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
+/// * `st` - Test `&mut [u8; 2]` st argument.
 fn exercise_io_tracing_dynamic_ix(dir: &Path, st: &mut [u8; 2]) {
     let mut sp_i = base_spec(
         (7, 22),
@@ -3352,6 +3401,12 @@ fn exercise_io_tracing_dynamic_ix(dir: &Path, st: &mut [u8; 2]) {
 }
 
 /// Exercises `COB_TRACE_IO` over `Sequential`-access `Relative` and `Indexed` connectors.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
+/// * `rbuf` - Test `&mut [u8; 4]` rbuf argument.
+/// * `st` - Test `&mut [u8; 2]` st argument.
 fn exercise_io_tracing_seq_rel_and_ix(dir: &Path, rbuf: &mut [u8; 4], st: &mut [u8; 2]) {
     let mut ibuf = *b"K001DATA";
     let sp_rs = base_spec(
@@ -3760,6 +3815,11 @@ fn exercise_extfh_edge_cases(dir: &Path) {
 }
 
 /// Exercises KDB-free `Indexed` creation, stale `handle_addr` close `"42"`, and out-of-bounds KDB `"30"`.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
+/// * `fcd` - Test `&mut [u8; FCD3_BYTE_LEN]` fcd argument.
 fn exercise_extfh_nokdb_and_bad_kdb(dir: &Path, fcd: &mut [u8; FCD3_BYTE_LEN]) {
     let new_ix = dir.join("nokdb.idx");
     let nokdb_path_str = new_ix.to_string_lossy().into_owned();

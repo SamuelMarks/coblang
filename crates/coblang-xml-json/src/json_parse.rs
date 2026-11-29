@@ -744,8 +744,8 @@ fn normalize_json_number_for_cobol(raw: &str) -> Result<String> {
     normalize_cobol_number("JSON", &signed)
 }
 
-/// Internal RFC 8259 syntax error carrying exact byte offset and reason.
-struct JsonSyntaxError {
+/// Internal RFC 8259 syntax diagnostic carrying exact byte offset and reason for `JSON-CODE`.
+struct JsonSyntaxDiagnostic {
     /// Zero-based UTF-8 byte offset where parsing failed.
     offset: usize,
     /// Diagnostic failure message.
@@ -768,11 +768,11 @@ pub fn parse_json_document(source: &str) -> Result<JsonValue> {
     })
 }
 
-/// Parses `source` into a [`JsonValue`] or [`JsonSyntaxError`].
+/// Parses `source` into a [`JsonValue`] or [`JsonSyntaxDiagnostic`].
 ///
 /// # Arguments
 /// * `source` - Complete UTF-8 JSON document string.
-fn parse_rfc8259_inner(source: &str) -> core::result::Result<JsonValue, JsonSyntaxError> {
+fn parse_rfc8259_inner(source: &str) -> core::result::Result<JsonValue, JsonSyntaxDiagnostic> {
     let mut parser = Rfc8259Parser { source, pos: 0 };
     parser.skip_ws();
     let value = parser.parse_value()?;
@@ -797,12 +797,12 @@ impl<'a> Rfc8259Parser<'a> {
         self.source.get(self.pos..).unwrap_or("")
     }
 
-    /// Builds a [`JsonSyntaxError`] at `self.pos`.
+    /// Builds a [`JsonSyntaxDiagnostic`] at `self.pos`.
     ///
     /// # Arguments
     /// * `msg` - Error description.
-    fn err(&self, msg: &str) -> JsonSyntaxError {
-        JsonSyntaxError {
+    fn err(&self, msg: &str) -> JsonSyntaxDiagnostic {
+        JsonSyntaxDiagnostic {
             offset: self.pos,
             message: msg.to_owned(),
         }
@@ -819,7 +819,7 @@ impl<'a> Rfc8259Parser<'a> {
     }
 
     /// Parses a single JSON value at `self.pos`.
-    fn parse_value(&mut self) -> core::result::Result<JsonValue, JsonSyntaxError> {
+    fn parse_value(&mut self) -> core::result::Result<JsonValue, JsonSyntaxDiagnostic> {
         let Some(first) = self.rest().as_bytes().first().copied() else {
             return Err(self.err("unexpected end of JSON input"));
         };
@@ -844,7 +844,7 @@ impl<'a> Rfc8259Parser<'a> {
         &mut self,
         kw: &str,
         out: JsonValue,
-    ) -> core::result::Result<JsonValue, JsonSyntaxError> {
+    ) -> core::result::Result<JsonValue, JsonSyntaxDiagnostic> {
         if self.rest().starts_with(kw) {
             self.pos += kw.len();
             Ok(out)
@@ -854,7 +854,7 @@ impl<'a> Rfc8259Parser<'a> {
     }
 
     /// Parses an RFC 8259 JSON array `[...]`.
-    fn parse_array(&mut self) -> core::result::Result<JsonValue, JsonSyntaxError> {
+    fn parse_array(&mut self) -> core::result::Result<JsonValue, JsonSyntaxDiagnostic> {
         self.pos += 1;
         self.skip_ws();
         if self.rest().starts_with(']') {
@@ -878,7 +878,7 @@ impl<'a> Rfc8259Parser<'a> {
     }
 
     /// Parses an RFC 8259 JSON object `{...}`.
-    fn parse_object(&mut self) -> core::result::Result<JsonValue, JsonSyntaxError> {
+    fn parse_object(&mut self) -> core::result::Result<JsonValue, JsonSyntaxDiagnostic> {
         self.pos += 1;
         self.skip_ws();
         if self.rest().starts_with('}') {
@@ -913,7 +913,7 @@ impl<'a> Rfc8259Parser<'a> {
     }
 
     /// Parses an RFC 8259 quoted string, decoding all escape sequences and UTF-16 surrogate pairs.
-    fn parse_string(&mut self) -> core::result::Result<String, JsonSyntaxError> {
+    fn parse_string(&mut self) -> core::result::Result<String, JsonSyntaxDiagnostic> {
         self.pos += 1;
         let mut out = String::new();
         loop {
@@ -938,7 +938,7 @@ impl<'a> Rfc8259Parser<'a> {
     }
 
     /// Parses the character(s) following `U+005C` inside a JSON string literal.
-    fn parse_escape_sequence(&mut self) -> core::result::Result<char, JsonSyntaxError> {
+    fn parse_escape_sequence(&mut self) -> core::result::Result<char, JsonSyntaxDiagnostic> {
         let Some(esc) = self.rest().chars().next() else {
             return Err(self.err("unterminated escape sequence in JSON string"));
         };
@@ -958,7 +958,7 @@ impl<'a> Rfc8259Parser<'a> {
     }
 
     /// Parses a 4-hex-digit unicode escape (and trailing low surrogate when needed).
-    fn parse_unicode_escape(&mut self) -> core::result::Result<char, JsonSyntaxError> {
+    fn parse_unicode_escape(&mut self) -> core::result::Result<char, JsonSyntaxDiagnostic> {
         let unit = self.read_hex_u16()?;
         if (0xD800..=0xDBFF).contains(&unit) {
             let pair_prefix = format!("{CH_BACKSLASH}u");
@@ -980,7 +980,7 @@ impl<'a> Rfc8259Parser<'a> {
     }
 
     /// Reads 4 hexadecimal digits at `self.pos` into a `u16`.
-    fn read_hex_u16(&mut self) -> core::result::Result<u16, JsonSyntaxError> {
+    fn read_hex_u16(&mut self) -> core::result::Result<u16, JsonSyntaxDiagnostic> {
         let hex = self
             .rest()
             .get(..4)
@@ -992,7 +992,7 @@ impl<'a> Rfc8259Parser<'a> {
     }
 
     /// Parses an RFC 8259 JSON number `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`.
-    fn parse_number(&mut self) -> core::result::Result<JsonValue, JsonSyntaxError> {
+    fn parse_number(&mut self) -> core::result::Result<JsonValue, JsonSyntaxDiagnostic> {
         let start = self.pos;
         if self.rest().starts_with('-') {
             self.pos += 1;

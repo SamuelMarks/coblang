@@ -137,6 +137,10 @@ pub fn apply_replace_statements_with_mode(
 /// * `rule_stack` - Stack of active `(rules, expansion_id)` frames (`REPLACE ALSO` pushes, `REPLACE` replaces).
 /// * `max_expanded_tokens` - Maximum total output tokens allowed.
 /// * `out` - Destination token vector.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::ResourceLimitExceeded`] if expanded output exceeds `max_expanded_tokens`.
 fn flush_segment(
     segment: &mut Vec<PpToken>,
     rule_stack: &[(Vec<ReplacementRule>, coblang_common::ExpansionId)],

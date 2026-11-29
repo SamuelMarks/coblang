@@ -1,5 +1,7 @@
 //! Milestone M16 (`SORT`, `MERGE`, `RELEASE`, `RETURN`, and `SORT-RETURN`) HIR-to-`cobol` MLIR lowering.
 
+#![forbid(unsafe_code)]
+
 use coblang_common::{DataItemId, Result, SourceSpan};
 use coblang_hir::{
     HirCloseDisposition, HirExpr, HirFileConnector, HirMergeFileStmt, HirOpenMode, HirOpenOption,
@@ -296,6 +298,7 @@ pub(crate) fn lower_return_record<'ctx, 'b, 'e: 'b>(
 
     let ok_reg = Region::new();
     let ok_blk = ok_reg.append_block(Block::new(&[]));
+    state.last_emitted_stmt_trace = None;
     if let Some(dep_pl) = sd_fc
         .depending_on_item
         .and_then(|dep_id| simple_item_place(dep_id, prog_ctx, stmt.span))
@@ -312,6 +315,7 @@ pub(crate) fn lower_return_record<'ctx, 'b, 'e: 'b>(
 
     let end_reg = Region::new();
     let end_blk = end_reg.append_block(Block::new(&[]));
+    state.last_emitted_stmt_trace = None;
     let neg_two = emit_i64(-2, &end_blk, prog_ctx, state, loc);
     let is_aborted = append_val(
         &end_blk,
@@ -337,6 +341,7 @@ pub(crate) fn lower_return_record<'ctx, 'b, 'e: 'b>(
     }
     let _ = end_blk.append_operation(scf::r#yield(&[], loc));
 
+    state.last_emitted_stmt_trace = None;
     let _ = block.append_operation(scf::r#if(is_record, &[], ok_reg, end_reg, loc));
     Ok(())
 }

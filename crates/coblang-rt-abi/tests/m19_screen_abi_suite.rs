@@ -27,12 +27,30 @@ use coblang_screen::{
 )]
 unsafe extern "C" {
     /// Creates an anonymous POSIX pipe `[read_fd, write_fd]`.
+    ///
+    /// # Arguments
+    ///
+    /// * `fds` - Test `*mut c_int` fds argument.
     fn pipe(fds: *mut c_int) -> c_int;
     /// Writes `count` bytes from `buf` to `fd`.
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Test `c_int` fd argument.
+    /// * `buf` - Test `*const core::ffi::c_void` buf argument.
+    /// * `count` - Test `usize` count argument.
     fn write(fd: c_int, buf: *const core::ffi::c_void, count: usize) -> isize;
     /// Closes file descriptor `fd`.
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Test `c_int` fd argument.
     fn close(fd: c_int) -> c_int;
     /// Opens a pseudo-terminal master device (`O_RDWR | O_NOCTTY`).
+    ///
+    /// # Arguments
+    ///
+    /// * `flags` - Test `c_int` flags argument.
     fn posix_openpt(flags: c_int) -> c_int;
 }
 

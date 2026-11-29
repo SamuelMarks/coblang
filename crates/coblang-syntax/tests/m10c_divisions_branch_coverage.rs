@@ -1,5 +1,6 @@
 //! Comprehensive branch and function coverage tests for `parser/data.rs`, `parser/stmt.rs`, and `parser/report_screen.rs`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;
@@ -19,6 +20,10 @@ use coblang_syntax::parse_preprocessed_unit;
 ///
 /// * `src` - Synthetic COBOL source snippet.
 /// * `dialect` - Active [`DialectConfig`].
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 fn run_cov(src: &str, dialect: &DialectConfig) -> Result<DiagnosticSink> {
     let mem = InMemoryCopybookResolver::new();
     let pp_cfg = PreprocessConfig {
@@ -46,6 +51,10 @@ fn run_cov(src: &str, dialect: &DialectConfig) -> Result<DiagnosticSink> {
 }
 
 /// Exercises `DATA DIVISION` (`FD` clauses, `HANDLE`, `CONSTANT`, and `OCCURS`).
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn data_division_fd_handle_and_occurs_coverage() -> Result<()> {
     let mut acu = DialectConfig::for_dialect(Dialect::Acu);
@@ -106,6 +115,10 @@ WORKING-STORAGE SECTION
 }
 
 /// Exercises `DATA DIVISION` (`OCCURS` bounds, `VALIDATE`, `COMMUNICATION SECTION`, and unreserved `HANDLE`).
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn data_division_validate_and_comm_coverage() -> Result<()> {
     let mut acu = DialectConfig::for_dialect(Dialect::Acu);
@@ -171,6 +184,10 @@ PROCEDURE DIVISION USING LK1.
 }
 
 /// Exercises `PROCEDURE DIVISION` (`COMMUNICATION`, file I/O, `INITIALIZE`, `INSPECT`, and `SET`).
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn stmt_division_file_comm_and_set_coverage() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -252,6 +269,10 @@ P-START.
 }
 
 /// Exercises `PROCEDURE DIVISION` (`PERFORM`, `UNSTRING`, `XML`/`JSON`, `EVALUATE`, `STOP`, and dialect variants).
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn stmt_division_perform_markup_and_eval_coverage() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -321,6 +342,10 @@ P-START.
 }
 
 /// Exercises `REPORT SECTION` (`RD`, group clauses, `PRESENT`, `OCCURS STEP VARYING`) and `SCREEN SECTION` / TUI I/O clauses.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn report_and_screen_full_branch_coverage() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);

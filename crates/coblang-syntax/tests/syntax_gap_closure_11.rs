@@ -100,6 +100,10 @@ fn sweep_pp_unit_interner_caps(
 }
 
 /// Closes remaining lines and branches in `lexer.rs`, `lib.rs`, and `parser/mod.rs`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_lexer_lib_and_mod_100() -> Result<()> {
     let sp = SourceSpan::new(
@@ -154,6 +158,10 @@ fn close_lexer_lib_and_mod_100() -> Result<()> {
 }
 
 /// Closes remaining lines and branches in `word_directives.rs` and `lib.rs` raw-name normalization.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_word_directives_and_raw_name_100() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -255,6 +263,10 @@ fn close_word_directives_and_raw_name_100() -> Result<()> {
 }
 
 /// Closes remaining lines and branches in `parser/data.rs`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_parser_data_100() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -349,6 +361,10 @@ MY-SEC SECTION.
 }
 
 /// Closes remaining functions, lines, and branches in `parser/ident_env.rs`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_ident_env_100() -> Result<()> {
     let sp = SourceSpan::new(
@@ -415,6 +431,10 @@ fn close_ident_env_100() -> Result<()> {
 }
 
 /// Closes remaining `SELECT` clauses in `ident_env.rs` and `DISPLAY`/`ACCEPT` in `report_screen.rs`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_select_and_report_screen_100() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -494,6 +514,10 @@ PROCEDURE DIVISION.
 }
 
 /// Closes `ENTRY FOR GO TO`, `GO TO ENTRY`, `OPEN`, and `SEARCH` branches in `parser/stmt.rs`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_parser_stmt_goto_entry_open_search_100() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -598,6 +622,10 @@ S2 SECTION.
 }
 
 /// Closes `TRANSFORM` qualified intrinsic and integer paragraph-header branches in `parser/stmt.rs`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn close_parser_stmt_transform_and_int_para_100() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);

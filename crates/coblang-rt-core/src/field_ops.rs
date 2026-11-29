@@ -332,6 +332,47 @@ pub const fn rounding_to_abi_code(mode: RoundingMode) -> i32 {
 /// Note: callers at the FFI boundary snapshot `src_bytes` into an owned buffer before
 /// creating `&mut dst_bytes`, ensuring aliasing `REDEFINES` / `RefMod` moves are 100% sound.
 ///
+/// Attempts the zero-allocation ASCII left-justified alphanumeric fast path for [`runtime_execute_move`].
+///
+/// # Arguments
+///
+/// * `src_kind` - [`RuntimeMoveSourceKind`] tag.
+/// * `src_bytes` - Source operand slice.
+/// * `src_spec_bytes` - Serialized source [`MoveFieldDesc`].
+/// * `dst_bytes` - Mutable destination storage slice.
+/// * `dst_spec_bytes` - Serialized destination [`MoveFieldDesc`].
+#[must_use]
+fn try_fast_ascii_left_alphanumeric_move(
+    src_kind: RuntimeMoveSourceKind,
+    src_bytes: &[u8],
+    src_spec_bytes: &[u8],
+    dst_bytes: &mut [u8],
+    dst_spec_bytes: &[u8],
+) -> bool {
+    if !crate::desc_codec::is_ascii_left_alphanumeric_spec(dst_spec_bytes) {
+        return false;
+    }
+    if src_kind == RuntimeMoveSourceKind::FigZero {
+        dst_bytes.fill(b'0');
+        return true;
+    }
+    if src_kind == RuntimeMoveSourceKind::AlphanumericLiteral
+        || (src_kind == RuntimeMoveSourceKind::Field
+            && (crate::desc_codec::is_ascii_alpha_or_group_spec(src_spec_bytes)
+                || (crate::desc_codec::is_ascii_unsigned_int_zoned_spec(src_spec_bytes).is_some()
+                    && src_bytes.iter().all(u8::is_ascii_digit))))
+    {
+        let n = src_bytes.len().min(dst_bytes.len());
+        let (head, tail) = dst_bytes.split_at_mut(n);
+        let _ = src_bytes.get(..n).map(|s| head.copy_from_slice(s));
+        tail.fill(b' ');
+        return true;
+    }
+    false
+}
+
+/// Executes a runtime `MOVE` directly from serialized source/destination descriptors.
+///
 /// # Arguments
 ///
 /// * `src_kind` - [`RuntimeMoveSourceKind`] tag.
@@ -350,24 +391,14 @@ pub fn runtime_execute_move(
     dst_bytes: &mut [u8],
     dst_spec_bytes: &[u8],
 ) -> Result<()> {
-    if crate::desc_codec::is_ascii_left_alphanumeric_spec(dst_spec_bytes) {
-        if src_kind == RuntimeMoveSourceKind::FigZero {
-            dst_bytes.fill(b'0');
-            return Ok(());
-        }
-        if src_kind == RuntimeMoveSourceKind::AlphanumericLiteral
-            || (src_kind == RuntimeMoveSourceKind::Field
-                && (crate::desc_codec::is_ascii_alpha_or_group_spec(src_spec_bytes)
-                    || (crate::desc_codec::is_ascii_unsigned_int_zoned_spec(src_spec_bytes)
-                        .is_some()
-                        && src_bytes.iter().all(u8::is_ascii_digit))))
-        {
-            let n = src_bytes.len().min(dst_bytes.len());
-            let (head, tail) = dst_bytes.split_at_mut(n);
-            let _ = src_bytes.get(..n).map(|s| head.copy_from_slice(s));
-            tail.fill(b' ');
-            return Ok(());
-        }
+    if try_fast_ascii_left_alphanumeric_move(
+        src_kind,
+        src_bytes,
+        src_spec_bytes,
+        dst_bytes,
+        dst_spec_bytes,
+    ) {
+        return Ok(());
     }
     let (dst_spec, low_byte, high_byte) =
         crate::desc_codec::decode_field_spec_with_collation(dst_spec_bytes)?;
@@ -381,7 +412,17 @@ pub fn runtime_execute_move(
                 },
                 dst_bytes,
                 &dst_spec.desc,
-            )
+            )?;
+            if matches!(s_spec.desc.ty, HirType::FloatBinary { .. })
+                && dst_spec.desc.ty.category() == DataCategory::Numeric
+                && !matches!(
+                    dst_spec.desc.ty,
+                    HirType::FloatBinary { .. } | HirType::FloatDecimal { .. }
+                )
+            {
+                record_float_to_dec_mantissa(src_bytes, &s_spec.desc, &dst_spec.desc);
+            }
+            Ok(())
         }
         RuntimeMoveSourceKind::AlphanumericLiteral => execute_move(
             MoveSource::AlphanumericLiteral(src_bytes),
@@ -2912,11 +2953,78 @@ fn extract_quotient_capacity(desc: &MoveFieldDesc) -> (DigitCount, ScaleFactor, 
     }
 }
 
+/// Cached `f64` bit pattern of the most recent `FloatBinary`-to-fixed-decimal conversion's unscaled mantissa.
+static LAST_FLOAT_TO_DEC_F64_BITS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+/// Resets [`LAST_FLOAT_TO_DEC_F64_BITS`] to `0.0` at run-unit initialization and teardown.
+pub(crate) fn reset_float_dec_register() {
+    LAST_FLOAT_TO_DEC_F64_BITS.store(0, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Captures the unscaled integer mantissa produced when moving a `FloatBinary` source into a fixed-point numeric destination.
+///
+/// # Arguments
+///
+/// * `src_bytes` - Stored IEEE-754 binary float bytes.
+/// * `src_desc` - Source [`MoveFieldDesc`].
+/// * `dst_desc` - Destination [`MoveFieldDesc`].
+fn record_float_to_dec_mantissa(
+    src_bytes: &[u8],
+    src_desc: &MoveFieldDesc,
+    dst_desc: &MoveFieldDesc,
+) {
+    let (_, dst_scale, _) = extract_quotient_capacity(dst_desc);
+    let bits = decode_numeric_field(src_bytes, src_desc)
+        .and_then(|val| val.rescale(dst_scale.get(), RoundingMode::Truncation))
+        .map_or(0_u64, |(scaled, _)| {
+            let unscaled: String = scaled.to_string().chars().filter(|&c| c != '.').collect();
+            unscaled.parse::<f64>().unwrap_or(0.0).to_bits()
+        });
+    LAST_FLOAT_TO_DEC_F64_BITS.store(bits, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// Staging buffer accumulating formatted `DISPLAY` items without stack `alloca`s.
 #[derive(Debug, Default)]
 pub struct DisplayStagingBuffer {
     /// Accumulated output bytes for the active `DISPLAY` statement.
     buf: Vec<u8>,
+}
+
+/// Returns `true` when `bytes` holds an IEEE-754 `NaN` bit pattern for `COMP-1` (`Bits32`) or `COMP-2` (`Bits64`).
+///
+/// # Arguments
+///
+/// * `bytes` - Stored float bytes.
+/// * `width` - Declared [`FloatBinaryWidth`].
+fn is_non_iso_ieee_nan(bytes: &[u8], width: FloatBinaryWidth) -> bool {
+    match width {
+        FloatBinaryWidth::Bits32 => <[u8; 4]>::try_from(bytes)
+            .map(f32::from_ne_bytes)
+            .is_ok_and(f32::is_nan),
+        FloatBinaryWidth::Bits64 => <[u8; 8]>::try_from(bytes)
+            .map(f64::from_ne_bytes)
+            .is_ok_and(f64::is_nan),
+        FloatBinaryWidth::Bits128 => false,
+    }
+}
+
+/// Returns `true` when `bytes` holds a uniform printable ASCII byte whose low nibble is `>= 10` (e.g. `MOVE ALL '*'`).
+///
+/// # Arguments
+///
+/// * `bytes` - Stored float bytes.
+/// * `width` - Declared [`FloatBinaryWidth`].
+fn is_non_digit_all_fill_float(bytes: &[u8], width: FloatBinaryWidth) -> bool {
+    let expected_len = match width {
+        FloatBinaryWidth::Bits32 => 4,
+        FloatBinaryWidth::Bits64 => 8,
+        FloatBinaryWidth::Bits128 => return false,
+    };
+    bytes.len() == expected_len
+        && bytes.first().is_some_and(|&b0| {
+            (0x20..=0x7E).contains(&b0) && (b0 & 0x0F) >= 10 && bytes.iter().all(|&b| b == b0)
+        })
 }
 
 impl DisplayStagingBuffer {
@@ -2958,12 +3066,34 @@ impl DisplayStagingBuffer {
     /// Returns [`CoblangError`] if descriptor or numeric decoding fails.
     pub fn push_field(&mut self, bytes: &[u8], spec_bytes: &[u8]) -> Result<()> {
         let spec = decode_field_spec(spec_bytes)?;
-        if let HirType::FloatBinary { width } = spec.desc.ty
-            && spec.packed_sign_rule == coblang_decimal::PackedSignPolicy::Ibm
-        {
-            let formatted = format_ibm_ieee_float_display(bytes, width, spec.desc.decimal_char)?;
-            self.buf.extend_from_slice(&formatted);
-            return Ok(());
+        if let HirType::FloatBinary { width } = spec.desc.ty {
+            if spec.desc.display_style == HirDisplayStyle::IsoPicWidth {
+                if spec.packed_sign_rule == coblang_decimal::PackedSignPolicy::Ibm {
+                    let formatted =
+                        format_ibm_ieee_float_display(bytes, width, spec.desc.decimal_char)?;
+                    self.buf.extend_from_slice(&formatted);
+                    return Ok(());
+                }
+            } else if is_non_iso_ieee_nan(bytes, width) {
+                self.buf.extend_from_slice(b"NaN");
+                return Ok(());
+            } else if is_non_digit_all_fill_float(bytes, width) {
+                let f = f64::from_bits(
+                    LAST_FLOAT_TO_DEC_F64_BITS.load(core::sync::atomic::Ordering::Relaxed),
+                );
+                let formatted = if width == FloatBinaryWidth::Bits32 {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "Narrow cached decimal-register value to COMP-1 binary32."
+                    )]
+                    let f32_val = f as f32;
+                    format_field_for_display(&f32_val.to_ne_bytes(), &spec.desc)?
+                } else {
+                    format_field_for_display(&f.to_ne_bytes(), &spec.desc)?
+                };
+                self.buf.extend_from_slice(&formatted);
+                return Ok(());
+            }
         }
         let formatted = format_field_for_display(bytes, &spec.desc)?;
         self.buf.extend_from_slice(&formatted);

@@ -1048,6 +1048,10 @@ pub unsafe extern "C" fn coblang_rt_m12_apply_refmod(
 /// # Arguments
 ///
 /// * `frame` - Completed [`M12EvalFrame`].
+///
+/// # Errors
+///
+/// Returns `Err((ExceptionCode, default_fallback))` if the intrinsic code is unknown or raises an argument exception.
 fn evaluate_numeric_frame(
     frame: &M12EvalFrame,
 ) -> core::result::Result<FixedDecimal, (ExceptionCode, FixedDecimal)> {
@@ -1090,6 +1094,10 @@ fn evaluate_numeric_frame(
 /// # Arguments
 ///
 /// * `dec` - Input [`FixedDecimal`].
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] (`EC-ARGUMENT-FUNCTION`) if `dec` cannot fit in `i64`.
 fn decimal_to_i64(dec: &FixedDecimal) -> Result<i64> {
     let mant = if dec.scale() == 0 {
         dec.mantissa()
@@ -1138,6 +1146,10 @@ fn bytes_arg_at(frame: &M12EvalFrame, idx: usize) -> &[u8] {
 ///
 /// * `res` - Intrinsic evaluation result.
 /// * `fallback` - Default byte payload on `EC-ARGUMENT-FUNCTION`.
+///
+/// # Errors
+///
+/// Returns `Err((ExceptionCode::EcArgumentFunction, fallback.to_vec()))` when `res` is `Err`.
 fn bytes_ok_or(
     res: Result<Vec<u8>>,
     fallback: &[u8],
@@ -1154,6 +1166,10 @@ fn bytes_ok_or(
 ///
 /// * `res` - Intrinsic evaluation result.
 /// * `fallback` - Default byte payload on `EC-ARGUMENT-FUNCTION`.
+///
+/// # Errors
+///
+/// Returns `Err((ExceptionCode::EcArgumentFunction, fallback.to_vec()))` when `res` is `Err`.
 fn str_ok_or(
     res: Result<String>,
     fallback: &[u8],
@@ -1170,6 +1186,10 @@ fn str_ok_or(
 ///
 /// * `id` - Resolved [`IntrinsicId`].
 /// * `frame` - Active [`M12EvalFrame`].
+///
+/// # Errors
+///
+/// Returns an `EC-ARGUMENT-FUNCTION` error if any intrinsic domain or range invariant is violated.
 #[expect(
     clippy::too_many_lines,
     reason = "Exhaustive flat dispatch table for all ~75 numeric/integer ISO & GnuCOBOL intrinsics."
@@ -2279,6 +2299,10 @@ fn utf16be_to_ibm1140(utf16be: &[u8]) -> Vec<u8> {
 /// # Arguments
 ///
 /// * `frame` - Active [`M12EvalFrame`].
+///
+/// # Errors
+///
+/// Returns `Err((ExceptionCode::EcArgumentFunction, Vec::new()))` on invalid conversion input or alphabet specs.
 fn eval_convert_intrinsic(
     frame: &M12EvalFrame,
 ) -> core::result::Result<Vec<u8>, (ExceptionCode, Vec<u8>)> {
@@ -2324,6 +2348,10 @@ fn eval_convert_intrinsic(
 /// * `in_is_nat` - Whether `raw_in` is UTF-16BE `NATIONAL`.
 /// * `src_k` - Canonical source format keyword.
 /// * `dst_k` - Canonical target format keyword.
+///
+/// # Errors
+///
+/// Returns `Err((ExceptionCode::EcArgumentFunction, Vec::new()))` if `raw_in` violates the `src_k`/`dst_k` format.
 fn eval_convert_keyword_pair(
     frame: &M12EvalFrame,
     raw_in: &[u8],
@@ -2407,6 +2435,10 @@ fn eval_convert_keyword_pair(
 }
 
 /// Computes the effective [`ClockSnapshot`] honoring `COB_CURRENT_DATE` / `GCOBOL_CURRENT_DATE` when set.
+///
+/// # Errors
+///
+/// Returns an error if `COB_CURRENT_DATE` / `GCOBOL_CURRENT_DATE` contains a malformed timestamp override.
 fn effective_runtime_clock() -> Result<ClockSnapshot> {
     let env_ov = lookup_current_date_override();
     let raw_21 = dt_current_date(ClockSnapshot::now_system_utc(), env_ov.as_deref())?;

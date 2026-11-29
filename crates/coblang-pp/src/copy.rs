@@ -69,6 +69,10 @@ impl CopybookResolver for FilesystemCopybookResolver {
     /// * `name` - Copybook name token.
     /// * `library` - Optional library name token (`IN` / `OF`).
     /// * `caller_dir` - Directory containing the including file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::PreprocessError`] if no matching copybook file is found or readable.
     fn resolve_copybook(
         &self,
         name: &str,
@@ -339,6 +343,10 @@ impl CopybookResolver for InMemoryCopybookResolver {
     /// * `name` - Copybook name token.
     /// * `library` - Optional library qualifier.
     /// * `_caller_dir` - Unused caller directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::PreprocessError`] when `(library, name)` is absent from the map.
     fn resolve_copybook(
         &self,
         name: &str,
@@ -500,6 +508,10 @@ pub(crate) fn expand_copy_tokens_with_cwd(
 /// * `tokens` - Token slice to scan.
 /// * `caller_dir` - Caller directory.
 /// * `state` - Mutable expansion state.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::ResourceLimitExceeded`] or `SourceMap` capacity errors when limits are exceeded.
 fn expand_copy_inner(
     tokens: &[PpToken],
     caller_dir: &Path,
@@ -654,6 +666,10 @@ fn parse_copy_header<'a>(
 /// * `copy_span` - Span of the `COPY` keyword.
 /// * `caller_dir` - Caller directory for relative lookup.
 /// * `state` - Mutable expansion state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if nested `COPY` depth, token budgets, or `SourceMap` limits are exceeded.
 fn expand_single_copy_stmt(
     tokens: &[PpToken],
     copy_idx: usize,
@@ -911,6 +927,10 @@ fn resolve_copybook_with_lib_fallback(
 /// * `fold` - Active [`CopyFoldMode`].
 /// * `caller_dir` - Directory of the file containing `COPY`.
 /// * `state` - Active [`CopyExpandState`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::PreprocessError`] when neither folded nor raw copybook candidates resolve.
 fn try_resolve_across_dirs_and_fold(
     raw_name: &str,
     library: Option<&str>,
@@ -945,6 +965,10 @@ fn try_resolve_across_dirs_and_fold(
 /// * `library` - Optional library qualifier.
 /// * `caller_dir` - Immediate caller directory.
 /// * `state` - Active [`CopyExpandState`].
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] from `copybook_resolver` when lookup fails in both directories.
 fn resolve_in_caller_or_cwd(
     candidate_name: &str,
     library: Option<&str>,

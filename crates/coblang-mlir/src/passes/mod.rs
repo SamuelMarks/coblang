@@ -5,8 +5,11 @@
 //! - [`crate::passes::fuse_decimal`]: Redundant pack/unpack decimal round-trip fusion pass.
 //! - [`crate::passes::promote_perform`]: Static single-exit `PERFORM` -> structured `func.call` promotion pass.
 
+/// Compile-time constant `MOVE` and `PICTURE` formatting fold pass.
 pub mod const_fold_move;
+/// Redundant decimal pack/unpack round-trip fusion pass.
 pub mod fuse_decimal;
+/// Static single-exit `PERFORM` to structured `func.call` promotion pass.
 pub mod promote_perform;
 
 use std::collections::BTreeMap;

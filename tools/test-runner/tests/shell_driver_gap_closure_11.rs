@@ -76,7 +76,9 @@ fn close_shell_driver_shim_io_and_spawn_error_branches() -> Result<()> {
     std::fs::create_dir_all(&cache_dir)?;
     std::fs::write(
         cache_dir.join("used_binaries.at"),
-        format!("AT_SETUP([gap11 setup]){LF}AT_CHECK([true]){LF}AT_CLEANUP{LF}"),
+        format!(
+            "AT_SETUP([gap11 setup]){LF}AT_CHECK([echo \"kill -15 check\"], [0], [ignore], [ignore]){LF}AT_CLEANUP{LF}"
+        ),
     )?;
 
     let manifest = gap11_manifest();
@@ -88,6 +90,17 @@ fn close_shell_driver_shim_io_and_spawn_error_branches() -> Result<()> {
         capabilities: HostCapabilities::detect_host(),
         jobs: 1,
     };
+
+    let sbx_ok = tmp.join("sbx_ok");
+    std::fs::create_dir_all(&sbx_ok)?;
+    let ok_outcome =
+        try_execute_shell_driver_with_rt(&manifest, &cfg, &sbx_ok, Some(&tmp.join("cache")), None)?;
+    assert_eq!(
+        ok_outcome,
+        coblang_test_runner::shell_driver::ShellDriverOutcome::Completed(
+            coblang_test_runner::engine::RawStepDisposition::Passed
+        )
+    );
 
     let sbx_cobc_dir = tmp.join("sbx_cobc_dir");
     std::fs::create_dir_all(sbx_cobc_dir.join("_coblang_bin/cobc"))?;

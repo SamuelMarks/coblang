@@ -15,10 +15,10 @@ use coblang_hir::{
     HirEcDeclarativeRule, HirExpr, HirFigurative, HirGlobalFlag, HirM13UnitSpec, HirOccursDim,
     HirParagraph, HirPlace, HirRaiseStmt, HirRaiseTarget, HirRelOp, HirResumeStmt, HirResumeTarget,
     HirReturnMode, HirRounding, HirSetTurnStmt, HirStmt, HirStorageSection, HirTurnMode,
-    HirTurnTarget, HirType, JustifiedSpec, Signedness, TruncationPolicy,
+    HirTurnTarget, HirType, JustifiedSpec, NumericSignSpec, Signedness, TruncationPolicy,
 };
 use coblang_pp::{TurnCheckingState, TurnDirectiveRecord};
-use coblang_rt_core::exceptions::ExceptionCode;
+use coblang_rt_core::exceptions::{DumpValueSpec, ExceptionCode};
 use coblang_syntax::ast::{
     Condition, DataRef, DataRefModifier, DebugUseTarget, DebuggingMode, DeclarativeSection, Expr,
     GlobalVisibility, PerformControl, ProcedureDivision, QualifiedName, Sentence, Stmt,
@@ -77,14 +77,18 @@ pub struct Cobol2023DbgOdoSpec {
     pub sym_76: SymbolId,
 }
 
-/// Pre-resolved `-fdump` variable registration hook for a single unit data item.
+/// Pre-resolved `-fdump` variable registration hook for a single unit data item or `OCCURS` element.
 #[derive(Debug, Clone)]
 pub struct DumpVarHookSpec {
     /// Section ABI code (`0` = `FILE`, `1` = `WORKING-STORAGE`, `2` = `LOCAL-STORAGE`, `3` = `LINKAGE`).
     pub section_code: i64,
-    /// Packed `(level as i64) | ((is_group as i64) << 8)`.
+    /// Packed `(level, DumpValueSpec)` descriptor word (`s2`).
     pub level_flags: i64,
-    /// Data-item display name.
+    /// Packed `(extra_byte_offset << 32) | slot_id` word (`s3`).
+    pub slot_and_offset: i64,
+    /// Whether this binding resolves through a pointer-backed (`BasedStorage` or `Linkage`) root.
+    pub is_dynamic_base: bool,
+    /// Encoded `"{fd_name}\t{item_name}\t{subs_csv}"` (or `"\x01FD_STATUS\t{fd_name}"`).
     pub display_name: String,
     /// Null-tolerant [`HirPlace`] used to read live storage address and length.
     pub place: HirPlace,
@@ -158,6 +162,8 @@ pub struct UnitDebugInstrumentationPlan {
     pub dump_enabled: bool,
     /// Ordered `-fdump` variable descriptors registered on module entry.
     pub dump_vars: Vec<DumpVarHookSpec>,
+    /// `FileConnectorId -> original_fd_name` map used to emit `\x01FD_OPEN` / `\x01FD_CLOSE` hooks under `-fdump`.
+    pub dump_file_names: BTreeMap<FileConnectorId, String>,
     /// Ordered `-fmemory-check` canary slots initialized on module entry and checked on statements.
     pub mem_guards: Vec<MemGuardHookSpec>,
     /// `Cobol2023` `FILE STATUS` connectors (`FileConnectorId -> (file_name, status_place)`) synchronized into `LAST EXCEPTION`.
@@ -201,6 +207,7 @@ impl Default for UnitDebugInstrumentationPlan {
             stacktrace_enabled: false,
             dump_enabled: false,
             dump_vars: Vec::new(),
+            dump_file_names: BTreeMap::new(),
             mem_guards: Vec::new(),
             iso2023_io_status_hooks: BTreeMap::new(),
             decl_anchor_span: None,
@@ -453,7 +460,7 @@ pub(crate) fn build_m13_unit_rules(
         ..UnitDebugInstrumentationPlan::default()
     };
     if dump_on {
-        collect_unit_dump_vars(ctx, &mut plan.dump_vars);
+        collect_unit_dump_vars(ctx, &mut plan.dump_vars, &mut plan.dump_file_names);
     }
     if mem_chk_on {
         allocate_unit_mem_guards(ctx, unit_decl_span, &mut plan.mem_guards);
@@ -6141,58 +6148,308 @@ fn maybe_push_io_sync(
     }
 }
 
-/// Collects named non-synthesized data items in `ctx.layout.items` for `-fdump` variable registration.
+/// Maps a resolved [`HirType`] to its [`DumpValueSpec`] for `-fdump` formatting.
+///
+/// # Arguments
+///
+/// * `ty` - Resolved item [`HirType`].
+#[must_use]
+fn hir_type_to_dump_spec(ty: &HirType) -> DumpValueSpec {
+    match ty {
+        HirType::Group { .. } => DumpValueSpec::Group,
+        HirType::ZonedDecimal {
+            digits,
+            scale,
+            sign,
+            ..
+        } => {
+            let (signed, leading_sign, separate_sign) = match sign {
+                NumericSignSpec::Unsigned => (false, false, false),
+                NumericSignSpec::EmbeddedTrailing => (true, false, false),
+                NumericSignSpec::EmbeddedLeading => (true, true, false),
+                NumericSignSpec::SeparateTrailing => (true, false, true),
+                NumericSignSpec::SeparateLeading => (true, true, true),
+            };
+            DumpValueSpec::ZonedDecimal {
+                digits: digits.get(),
+                scale: u8::try_from(scale.get().max(0)).unwrap_or(0),
+                signed,
+                leading_sign,
+                separate_sign,
+            }
+        }
+        HirType::PackedDecimal {
+            digits,
+            scale,
+            sign,
+            unsigned_comp6,
+        } => DumpValueSpec::PackedDecimal {
+            digits: digits.get(),
+            scale: u8::try_from(scale.get().max(0)).unwrap_or(0),
+            signed: *sign == Signedness::Signed,
+            comp6: *unsigned_comp6 == Comp6Mode::UnsignedComp6,
+        },
+        HirType::BinaryInt {
+            byte_width,
+            digits,
+            scale,
+            sign,
+            endian,
+            trunc,
+        } => {
+            let sc_u8 = u8::try_from(scale.get().max(0)).unwrap_or(0);
+            let min_d = if *trunc == TruncationPolicy::FullBinaryRange && *byte_width == 1 {
+                3_u8
+            } else {
+                1_u8
+            };
+            let disp_digits = digits.get().max(min_d);
+            let big_endian = match endian {
+                BinaryEndianness::BigEndian => true,
+                BinaryEndianness::Native => cfg!(target_endian = "big"),
+            };
+            DumpValueSpec::BinaryInt {
+                digits: disp_digits,
+                scale: sc_u8,
+                signed: *sign == Signedness::Signed,
+                big_endian,
+            }
+        }
+        _ => DumpValueSpec::Alphanumeric,
+    }
+}
+
+/// Shared immutable context passed down while recursively expanding Data Division trees for `-fdump`.
+struct DumpTreeWalkCtx<'a, 'b> {
+    /// Active unit lowering context.
+    ctx: &'a UnitLowerCtx<'b>,
+    /// Whether explicit `-fdump=<scope>` filters were supplied.
+    has_explicit_scopes: bool,
+    /// `FileConnectorId -> original_fd_name` lookup table.
+    fd_names: &'a BTreeMap<FileConnectorId, String>,
+}
+
+/// Collects non-synthesized data items (including `FILLER` and `OCCURS` expansions) in `ctx.layout.items` for `-fdump`.
 ///
 /// # Arguments
 ///
 /// * `ctx` - Active [`UnitLowerCtx`].
 /// * `out` - Output [`DumpVarHookSpec`] vector.
-fn collect_unit_dump_vars(ctx: &UnitLowerCtx<'_>, out: &mut Vec<DumpVarHookSpec>) {
+/// * `fd_names_out` - Output `FileConnectorId -> original_fd_name` map.
+fn collect_unit_dump_vars(
+    ctx: &UnitLowerCtx<'_>,
+    out: &mut Vec<DumpVarHookSpec>,
+    fd_names_out: &mut BTreeMap<FileConnectorId, String>,
+) {
     let has_explicit_scopes = ["fdump-fd", "fdump-ws", "fdump-lo", "fdump-ls", "fdump-sc"]
         .iter()
         .any(|k| ctx.dialect.feature_rules.contains_key(*k));
+    let fd_scope_ok = !has_explicit_scopes || ctx.dialect.feature_rules.contains_key("fdump-fd");
+    for fc in ctx.files.iter() {
+        let fd_orig = ctx
+            .interner
+            .resolve_original(fc.name)
+            .unwrap_or("FILE")
+            .to_owned();
+        if fd_scope_ok && let Some(st_id) = fc.status_item {
+            let st_ty = ctx.layout.items.get(st_id.as_u32() as usize).map_or(
+                HirType::Alphanumeric {
+                    byte_len: 2,
+                    justified: JustifiedSpec::Left,
+                },
+                |it| it.ty.clone(),
+            );
+            out.push(DumpVarHookSpec {
+                section_code: 0,
+                level_flags: DumpValueSpec::Alphanumeric.to_packed_bits(1),
+                slot_and_offset: 0,
+                is_dynamic_base: false,
+                display_name: format!("\x01FD_STATUS\t{fd_orig}"),
+                place: HirPlace {
+                    item: st_id,
+                    static_offset: ByteOffset::ZERO,
+                    subscripts: Vec::new(),
+                    refmod: None,
+                    effective_ty: st_ty,
+                    check_mask: coblang_hir::ExceptionCheckMask::NONE,
+                    span: fc.span,
+                },
+            });
+        }
+        let _ = fd_names_out.insert(fc.id, fd_orig);
+    }
+
+    let walk_ctx = DumpTreeWalkCtx {
+        ctx,
+        has_explicit_scopes,
+        fd_names: fd_names_out,
+    };
+    let mut next_slot_id = 1_u32;
     for item in &ctx.layout.items {
-        if !item.dimensions.is_empty() {
-            continue;
+        if item.parent.is_none() {
+            collect_dump_item_recursive(item, &[], 0, &walk_ctx, &mut next_slot_id, out);
         }
-        let (sec_code, scope_key) = match item.section {
-            HirStorageSection::FileSection(_) => (0_i64, "fdump-fd"),
-            HirStorageSection::WorkingStorage => (1_i64, "fdump-ws"),
-            HirStorageSection::LocalStorage => (2_i64, "fdump-lo"),
-            HirStorageSection::Linkage | HirStorageSection::BasedStorage => (3_i64, "fdump-ls"),
-            _ => continue,
-        };
-        if has_explicit_scopes && !ctx.dialect.feature_rules.contains_key(scope_key) {
-            continue;
-        }
-        let level_u8 = match item.level {
-            LevelNumber::Hierarchy(lv) => lv,
-            LevelNumber::Independent77 => 77,
-            _ => continue,
-        };
-        let Some(sym) = item.name else {
-            continue;
-        };
-        let orig = ctx.interner.resolve_original(sym).unwrap_or("");
+    }
+}
+
+/// Recursively expands `item` (and its `OCCURS` dimensions + non-`REDEFINES` children) into `out`.
+///
+/// # Arguments
+///
+/// * `item` - Current [`HirDataItem`].
+/// * `inherited_subs` - Active 1-based ancestor subscripts.
+/// * `inherited_off` - Accumulated byte offset from ancestor `OCCURS` strides.
+/// * `wctx` - Shared [`DumpTreeWalkCtx`].
+/// * `next_slot_id` - Monotonic 1-based slot identifier counter.
+/// * `out` - Output [`DumpVarHookSpec`] accumulator.
+fn collect_dump_item_recursive(
+    item: &HirDataItem,
+    inherited_subs: &[u32],
+    inherited_off: u32,
+    wctx: &DumpTreeWalkCtx<'_, '_>,
+    next_slot_id: &mut u32,
+    out: &mut Vec<DumpVarHookSpec>,
+) {
+    if item.redefines.is_some() {
+        return;
+    }
+    let orig_name = if let Some(sym) = item.name {
+        let orig = wctx.ctx.interner.resolve_original(sym).unwrap_or("");
         if orig.is_empty() | orig.starts_with("__") | orig.eq_ignore_ascii_case("DEBUG-ITEM") {
-            continue;
+            return;
         }
-        let is_grp = matches!(item.ty, HirType::Group { .. });
-        let level_flags = i64::from(level_u8) | (i64::from(is_grp) << 8);
-        out.push(DumpVarHookSpec {
-            section_code: sec_code,
-            level_flags,
-            display_name: orig.to_owned(),
-            place: HirPlace {
-                item: item.id,
-                static_offset: ByteOffset::ZERO,
-                subscripts: Vec::new(),
-                refmod: None,
-                effective_ty: item.ty.clone(),
-                check_mask: coblang_hir::ExceptionCheckMask::NONE,
-                span: item.span,
-            },
-        });
+        orig
+    } else {
+        "FILLER"
+    };
+    let (sec_code, scope_key, fd_name, is_dyn) = match item.section {
+        HirStorageSection::FileSection(fc_id) => (
+            0_i64,
+            "fdump-fd",
+            wctx.fd_names.get(&fc_id).map_or("FILE", String::as_str),
+            false,
+        ),
+        HirStorageSection::WorkingStorage
+        | HirStorageSection::ExternalWorkingStorage { .. }
+        | HirStorageSection::InheritedGlobal { .. } => (1_i64, "fdump-ws", "", false),
+        HirStorageSection::BasedStorage => (1_i64, "fdump-ws", "", true),
+        HirStorageSection::LocalStorage => (2_i64, "fdump-lo", "", false),
+        HirStorageSection::Linkage => (3_i64, "fdump-ls", "", true),
+        _ => return,
+    };
+    if wctx.has_explicit_scopes && !wctx.ctx.dialect.feature_rules.contains_key(scope_key) {
+        return;
+    }
+    let level_u8 = item.level.as_u8();
+    let val_spec = hir_type_to_dump_spec(&item.ty);
+    let level_flags = val_spec.to_packed_bits(level_u8);
+    let own_dims = item.dimensions.get(inherited_subs.len()..).unwrap_or(&[]);
+    expand_own_dump_dims(
+        item,
+        orig_name,
+        fd_name,
+        sec_code,
+        level_flags,
+        is_dyn,
+        own_dims,
+        inherited_subs,
+        inherited_off,
+        wctx,
+        next_slot_id,
+        out,
+    );
+}
+
+/// Expands `own_dims` for `item`, emitting a [`DumpVarHookSpec`] and recursing into `item.children` for each occurrence.
+///
+/// # Arguments
+///
+/// * `item` - Current [`HirDataItem`].
+/// * `orig_name` - Resolved display name (`"FILLER"` when unnamed).
+/// * `fd_name` - Enclosing `FD` name (or `""`).
+/// * `sec_code` - Section ABI code (`0..=3`).
+/// * `level_flags` - Packed `(level, DumpValueSpec)` bits.
+/// * `is_dyn` - Whether `item` resides under a pointer-backed root.
+/// * `own_dims` - Remaining own `OCCURS` dimensions on `item`.
+/// * `cur_subs` - Active 1-based subscripts accumulated so far.
+/// * `cur_off` - Accumulated byte offset from `OCCURS` strides.
+/// * `wctx` - Shared [`DumpTreeWalkCtx`].
+/// * `next_slot_id` - Monotonic 1-based slot identifier counter.
+/// * `out` - Output [`DumpVarHookSpec`] accumulator.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Forwards item metadata, active subscripts, byte stride offset, and output accumulator across recursive OCCURS dimensions."
+)]
+fn expand_own_dump_dims(
+    item: &HirDataItem,
+    orig_name: &str,
+    fd_name: &str,
+    sec_code: i64,
+    level_flags: i64,
+    is_dyn: bool,
+    own_dims: &[HirOccursDim],
+    cur_subs: &[u32],
+    cur_off: u32,
+    wctx: &DumpTreeWalkCtx<'_, '_>,
+    next_slot_id: &mut u32,
+    out: &mut Vec<DumpVarHookSpec>,
+) {
+    if let Some((dim, rest_dims)) = own_dims.split_first() {
+        let bound = dim.max.min(256);
+        let mut sub_buf = cur_subs.to_vec();
+        for occ in 0..bound {
+            sub_buf.push(occ + 1);
+            let next_off = cur_off.saturating_add(occ.saturating_mul(dim.element_byte_stride));
+            expand_own_dump_dims(
+                item,
+                orig_name,
+                fd_name,
+                sec_code,
+                level_flags,
+                is_dyn,
+                rest_dims,
+                &sub_buf,
+                next_off,
+                wctx,
+                next_slot_id,
+                out,
+            );
+            let _ = sub_buf.pop();
+        }
+        return;
+    }
+    let slot_id = *next_slot_id;
+    *next_slot_id = next_slot_id.saturating_add(1);
+    let slot_and_offset = (i64::from(cur_off) << 32) | i64::from(slot_id);
+    let mut subs_csv = String::new();
+    for (i, &s) in cur_subs.iter().enumerate() {
+        if i > 0 {
+            subs_csv.push(',');
+        }
+        subs_csv.push_str(&s.to_string());
+    }
+    out.push(DumpVarHookSpec {
+        section_code: sec_code,
+        level_flags,
+        slot_and_offset,
+        is_dynamic_base: is_dyn,
+        display_name: format!("{fd_name}\t{orig_name}\t{subs_csv}"),
+        place: HirPlace {
+            item: item.id,
+            static_offset: ByteOffset::ZERO,
+            subscripts: Vec::new(),
+            refmod: None,
+            effective_ty: item.ty.clone(),
+            check_mask: coblang_hir::ExceptionCheckMask::NONE,
+            span: item.span,
+        },
+    });
+    for child in item
+        .children
+        .iter()
+        .filter_map(|cid| wctx.ctx.layout.items.get(cid.as_u32() as usize))
+    {
+        collect_dump_item_recursive(child, cur_subs, cur_off, wctx, next_slot_id, out);
     }
 }
 
@@ -6297,19 +6554,26 @@ fn apply_dump_and_memcheck_instrumentation(
         proc_end: ProcedureId::new(0),
     };
     let u_span = plan.unit_decl_span;
+    let norm_len = (normal_proc_cnt as usize).min(procedures.len());
+    let entry_span = entry_stmts
+        .iter()
+        .find(|s| is_user_entry_stmt(s))
+        .map(stmt_primary_span)
+        .or_else(|| procedures.first().filter(|_| norm_len > 0).map(|p| p.span))
+        .unwrap_or(u_span);
     let mut prologue = Vec::new();
     let flag_ch = if plan.dump_enabled { '1' } else { '0' };
     prologue.push(make_rt_hook_stmt(
         format!("DUMP:ENTER:{flag_ch}"),
         format!("{}\tJan 25 2002 12:00:00", plan.unit_orig_name),
-        u_span,
+        entry_span,
     ));
     for dv in &plan.dump_vars {
         prologue.push(HirStmt::DebugTrace(Box::new(HirDebugTraceStmt {
             section: dummy_decl,
             line_text: format!(
-                "__M13_RT__:DUMP:VAR:{}:{}:0",
-                dv.section_code, dv.level_flags
+                "__M13_RT__:DUMP:VAR:{}:{}:{}",
+                dv.section_code, dv.level_flags, dv.slot_and_offset
             ),
             name_text: dv.display_name.clone(),
             subscripts: Vec::new(),
@@ -6332,16 +6596,75 @@ fn apply_dump_and_memcheck_instrumentation(
     prologue.extend(inst_entry);
     *entry_stmts = prologue;
 
-    for para in procedures.iter_mut() {
-        if para.id.as_u32() >= normal_proc_cnt {
-            continue;
-        }
-        let proc_lbl = plan
+    let mut cur_sec: Option<String> = None;
+    for para in procedures.iter_mut().take(norm_len) {
+        let p_orig = plan
             .proc_orig_names
             .get(&para.id)
-            .map_or("", String::as_str);
+            .cloned()
+            .unwrap_or_default();
+        let proc_lbl = if para.kind == coblang_hir::HirProcKind::SectionHeader {
+            cur_sec = Some(p_orig.clone());
+            p_orig
+        } else if let Some(ref s) = cur_sec {
+            format!("{p_orig} OF {s}")
+        } else {
+            p_orig
+        };
         para.statements =
-            instrument_dump_mem_block(std::mem::take(&mut para.statements), proc_lbl, plan);
+            instrument_dump_mem_block(std::mem::take(&mut para.statements), &proc_lbl, plan);
+    }
+
+    let tail = match procedures
+        .get_mut(norm_len.wrapping_sub(1))
+        .filter(|_| norm_len > 0)
+    {
+        Some(p) => &mut p.statements,
+        None => entry_stmts,
+    };
+    if !matches!(
+        tail.last(),
+        Some(HirStmt::Return { .. } | HirStmt::Jump { .. })
+    ) {
+        tail.push(make_rt_hook_stmt(
+            String::from("DUMP:LOC"),
+            String::from("\x01FALLTHROUGH\t"),
+            u_span,
+        ));
+    }
+}
+
+/// Appends `DUMP:VAR` refresh hooks for pointer-backed (`BasedStorage` / `Linkage`) items after pointer mutations.
+///
+/// # Arguments
+///
+/// * `plan` - Unit [`UnitDebugInstrumentationPlan`].
+/// * `span` - Mutating statement [`SourceSpan`].
+/// * `out` - Output [`HirStmt`] accumulator.
+fn append_dynamic_dump_var_refresh(
+    plan: &UnitDebugInstrumentationPlan,
+    span: SourceSpan,
+    out: &mut Vec<HirStmt>,
+) {
+    let dummy_decl = HirDeclRef {
+        owner_unit: ProgramUnitId::new(0),
+        proc_start: ProcedureId::new(0),
+        proc_end: ProcedureId::new(0),
+    };
+    for dv in &plan.dump_vars {
+        if dv.is_dynamic_base {
+            out.push(HirStmt::DebugTrace(Box::new(HirDebugTraceStmt {
+                section: dummy_decl,
+                line_text: format!(
+                    "__M13_RT__:DUMP:VAR:{}:{}:{}",
+                    dv.section_code, dv.level_flags, dv.slot_and_offset
+                ),
+                name_text: dv.display_name.clone(),
+                subscripts: Vec::new(),
+                contents: HirDebugContents::PlaceValue(dv.place.clone()),
+                span,
+            })));
+        }
     }
 }
 
@@ -6352,6 +6675,10 @@ fn apply_dump_and_memcheck_instrumentation(
 /// * `stmts` - Input [`HirStmt`] block.
 /// * `proc_lbl` - Enclosing paragraph/section label.
 /// * `plan` - Unit [`UnitDebugInstrumentationPlan`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "Handles nested blocks, PERFORM location stack push/pop, FD open/close tracking, and dynamic BASED/LINKAGE refresh."
+)]
 fn instrument_dump_mem_block(
     stmts: Vec<HirStmt>,
     proc_lbl: &str,
@@ -6402,6 +6729,39 @@ fn instrument_dump_mem_block(
                     span,
                 });
             }
+            HirStmt::PerformRange {
+                start_proc,
+                end_proc,
+                span,
+            } => {
+                out.push(make_rt_hook_stmt(
+                    String::from("DUMP:LOC"),
+                    format!("{proc_lbl}\tPERFORM"),
+                    span,
+                ));
+                out.push(make_rt_hook_stmt(
+                    String::from("DUMP:LOC"),
+                    String::from("\x01PUSH\t"),
+                    span,
+                ));
+                out.push(HirStmt::PerformRange {
+                    start_proc,
+                    end_proc,
+                    span,
+                });
+                out.push(make_rt_hook_stmt(
+                    String::from("DUMP:LOC"),
+                    String::from("\x01POP\t"),
+                    span,
+                ));
+                if want_mem {
+                    out.push(make_rt_hook_stmt(
+                        String::from("MEM:CHECK"),
+                        String::new(),
+                        span,
+                    ));
+                }
+            }
             HirStmt::Return { mode, code, span } => {
                 if want_mem {
                     out.push(make_rt_hook_stmt(
@@ -6419,6 +6779,24 @@ fn instrument_dump_mem_block(
             }
             other => {
                 let sp = stmt_primary_span(&other);
+                let is_ptr_mut = plan.dump_enabled
+                    && matches!(
+                        other,
+                        HirStmt::Allocate(_) | HirStmt::Free { .. } | HirStmt::SetPointer(_)
+                    );
+                let fd_events: Vec<(&'static str, FileConnectorId)> = if plan.dump_enabled {
+                    match &other {
+                        HirStmt::FileOpen(s) => {
+                            s.entries.iter().map(|e| ("FD_OPEN", e.file)).collect()
+                        }
+                        HirStmt::FileClose(s) => {
+                            s.entries.iter().map(|e| ("FD_CLOSE", e.file)).collect()
+                        }
+                        _ => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                };
                 if !matches!(
                     other,
                     HirStmt::DebugTrace(_) | HirStmt::CheckException(_) | HirStmt::SetTurn(_)
@@ -6431,6 +6809,20 @@ fn instrument_dump_mem_block(
                     ));
                 }
                 out.push(other);
+                for (ev_tag, fc_id) in fd_events {
+                    let fd_nm = plan
+                        .dump_file_names
+                        .get(&fc_id)
+                        .map_or("FILE", String::as_str);
+                    out.push(make_rt_hook_stmt(
+                        String::from("DUMP:LOC"),
+                        format!("\x01{ev_tag}\t{fd_nm}"),
+                        sp,
+                    ));
+                }
+                if is_ptr_mut {
+                    append_dynamic_dump_var_refresh(plan, sp, &mut out);
+                }
                 if want_mem {
                     out.push(make_rt_hook_stmt(
                         String::from("MEM:CHECK"),

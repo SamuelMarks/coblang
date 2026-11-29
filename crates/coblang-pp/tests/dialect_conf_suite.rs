@@ -1,5 +1,6 @@
 //! Exhaustive unit and branch-coverage suite for `coblang_diag::dialect_conf` (`.conf` & `.cfg`).
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use coblang_common::{CoblangError, Dialect, Result};

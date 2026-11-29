@@ -189,17 +189,3 @@ cargo run -p coblang-test-runner --bin coblang-test -- emit-lit --bundle-dir tes
 ./scripts/check-quality.sh
 ```
 `check-quality.sh` enforces: (1) `cargo fmt --check`, (2) strict workspace `cargo clippy --all-targets -- -D warnings`, (3) `RUSTDOCFLAGS="-D warnings ..."` private-item Rustdoc build, (4) `100%` 5-way documentation coverage verification (`scripts/update-readme-shields.py --metric doc --verify-strict-100 --check`), (5) GPLv3 clean-room & forbidden-crate audit, (6) `100.00%` function, line, and branch coverage via `cargo +nightly llvm-cov --workspace --branch`, and (7) zero-regression `coblang-test --ratchet` across all 2,527 tests.
-
----
-
-## 7. Parallel Multi-Agent / Git-Worktree Execution Workflow
-
-Consult [`TODO_PLAN.md`](TODO_PLAN.md) and [`00_TODO_PLAN.md`](00_TODO_PLAN.md) to launch concurrent development tracks without file collisions. For example, to run three Stage `06` tracks in parallel git worktrees:
-
-```bash
-git worktree add ../coblang-06b -b feat/06b-intrinsics
-git worktree add ../coblang-06d -b feat/06d-fileio
-git worktree add ../coblang-06e -b feat/06e-isam
-```
-
-Each agent works strictly inside its assigned `06X_*_TODO_PLAN.md` crate directory, runs its fast per-crate `clippy` + `llvm-cov --branch` gate, and merges cleanly into the main integration branch without `git push`.

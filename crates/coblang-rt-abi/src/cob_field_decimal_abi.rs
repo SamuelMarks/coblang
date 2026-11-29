@@ -608,6 +608,10 @@ type DecimalBinOpFn = fn(&FixedDecimal, &FixedDecimal) -> Result<(FixedDecimal, 
 ///
 /// * `lhs` - Dividend decimal.
 /// * `rhs` - Divisor decimal.
+///
+/// # Errors
+///
+/// Returns an error if fixed-point division overflows internal 256-bit arithmetic bounds.
 fn decimal_div_trunc(
     lhs: &FixedDecimal,
     rhs: &FixedDecimal,
@@ -625,6 +629,10 @@ fn decimal_div_trunc(
 ///
 /// * `lhs` - Base decimal.
 /// * `rhs` - Exponent decimal.
+///
+/// # Errors
+///
+/// Returns an error if fixed-point exponentiation overflows or hits an unrepresentable domain error.
 fn decimal_pow_rounded(
     lhs: &FixedDecimal,
     rhs: &FixedDecimal,

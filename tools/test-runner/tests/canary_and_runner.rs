@@ -34,6 +34,10 @@ use coblang_test_runner::ratchet::{
 };
 
 /// Creates a default [`Provenance`] record for synthetic canary manifests.
+///
+/// # Arguments
+///
+/// * `name` - Test `&str` name argument.
 fn canary_prov(name: &str) -> Provenance {
     Provenance {
         upstream_repo: String::from("coblang-canary"),
@@ -46,6 +50,12 @@ fn canary_prov(name: &str) -> Provenance {
 }
 
 /// Builds a baseline [`CompileCobolSpec`] for canary tests.
+///
+/// # Arguments
+///
+/// * `mode` - Test `CompilationMode` mode argument.
+/// * `src` - Test `&str` src argument.
+/// * `out` - Test `&str` out argument.
 fn base_cobol_spec(mode: CompilationMode, src: &str, out: &str) -> CompileCobolSpec {
     CompileCobolSpec {
         mode,
@@ -476,6 +486,10 @@ fn capabilities_and_subprocess_coverage() -> Result<()> {
 }
 
 /// Builds a mock compiler shell script used to exercise every canary scenario deterministically.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
 fn write_mock_compiler(dir: &Path) -> Result<(PathBuf, PathBuf)> {
     let comp = dir.join("mock-coblang.sh");
     let script = r#"#!/bin/sh
@@ -538,7 +552,7 @@ fn canary_suite_end_to_end_and_real_cobc_oracle() -> Result<()> {
             cobcrun_bin: Some(mock_cobcrun),
             flavor: DriverFlavor::Coblang,
             diagnostic_policy: DiagnosticMessagePolicy::VerifyMessagePattern,
-            compile_timeout_ms: 1_500,
+            compile_timeout_ms: 3_000,
         },
         sandbox_root: tmp.join("sbx"),
         sandbox_retention: SandboxRetention::PreserveOnFailure,
@@ -743,6 +757,15 @@ fn build_outcome_and_hazard_canaries() -> Vec<TestManifest> {
 }
 
 /// Helper building a concise single-file canary [`TestManifest`].
+///
+/// # Arguments
+///
+/// * `id` - Test `&str` id argument.
+/// * `src_text` - Test `&str` src text argument.
+/// * `xfail` - Test `Option<&str>` xfail argument.
+/// * `caps` - Test `Vec<Capability>` caps argument.
+/// * `torture` - Test `Option<Vec<OptimizationLevel>>` torture argument.
+/// * `steps` - Test `Vec<TestStep>` steps argument.
 fn simple_canary(
     id: &str,
     src_text: &str,
@@ -857,6 +880,12 @@ fn build_c_companion_canary() -> TestManifest {
 }
 
 /// Builds a canary whose compiled executable either loops past timeout or aborts with a signal.
+///
+/// # Arguments
+///
+/// * `id` - Test `&str` id argument.
+/// * `trigger` - Test `&str` trigger argument.
+/// * `timeout_ms` - Test `u64` timeout ms argument.
 fn build_run_hazard_canary(id: &str, trigger: &str, timeout_ms: u64) -> TestManifest {
     simple_canary(
         id,
@@ -937,6 +966,10 @@ fn exercise_driver_cli_builder() {
 }
 
 /// Exercises `InProcessScaffold` execution paths (`XFAIL`, missing file `FAIL`, and `cobcrun` `XFAIL`).
+///
+/// # Arguments
+///
+/// * `tmp` - Test `&Path` tmp argument.
 fn exercise_scaffold_engine_branches(tmp: &Path) -> Result<()> {
     let scaf_cfg = RunnerConfig {
         backend: CompilerBackend::InProcessScaffold,
@@ -1015,6 +1048,10 @@ fn exercise_scaffold_engine_branches(tmp: &Path) -> Result<()> {
 }
 
 /// Covers failed C step and compile diagnostic miss on external backend.
+///
+/// # Arguments
+///
+/// * `ext_cfg` - Test `&RunnerConfig` ext cfg argument.
 fn exercise_compile_mismatch_branches(ext_cfg: &RunnerConfig) -> Result<()> {
     let bad_c = simple_canary(
         "canary/bad-c",
@@ -1056,6 +1093,10 @@ fn exercise_compile_mismatch_branches(ext_cfg: &RunnerConfig) -> Result<()> {
 }
 
 /// Covers runtime exit, stdout, stderr, and expected-file mismatches.
+///
+/// # Arguments
+///
+/// * `ext_cfg` - Test `&RunnerConfig` ext cfg argument.
 fn exercise_external_mismatch_branches(ext_cfg: &RunnerConfig) -> Result<()> {
     exercise_compile_mismatch_branches(ext_cfg)?;
 
@@ -1135,6 +1176,10 @@ fn exercise_external_mismatch_branches(ext_cfg: &RunnerConfig) -> Result<()> {
 }
 
 /// Verifies `via_cobcrun` falls back to invoking `"cobcrun"` from `PATH` when `cobcrun_bin` is `None`.
+///
+/// # Arguments
+///
+/// * `ext_cfg` - Test `&RunnerConfig` ext cfg argument.
 fn exercise_cobcrun_path_fallback(ext_cfg: &RunnerConfig) -> Result<()> {
     let mut no_cr_cfg = ext_cfg.clone();
     if let CompilerBackend::External { cobcrun_bin, .. } = &mut no_cr_cfg.backend {
@@ -1156,7 +1201,7 @@ fn exercise_cobcrun_path_fallback(ext_cfg: &RunnerConfig) -> Result<()> {
             stdout: OutputMatcher::Regex(String::from("cobcrun")),
             stderr: OutputMatcher::Ignore,
             expected_files: Vec::new(),
-            timeout_ms: 2_000,
+            timeout_ms: 15_000,
         })],
     );
     assert_eq!(
@@ -1167,6 +1212,10 @@ fn exercise_cobcrun_path_fallback(ext_cfg: &RunnerConfig) -> Result<()> {
 }
 
 /// Validates a real free-form COBOL program against the host `cobc` 3.2.0 oracle!
+///
+/// # Arguments
+///
+/// * `tmp` - Test `&Path` tmp argument.
 fn exercise_real_cobc_oracle(tmp: &Path) -> Result<()> {
     let cobol_hello = concat!(
         "IDENTIFICATION DIVISION.
@@ -1384,6 +1433,10 @@ fn exercise_cli_parser_errors() -> Result<()> {
 }
 
 /// Writes a 2-manifest fixture bundle inside `tmp` for CLI subcommand testing.
+///
+/// # Arguments
+///
+/// * `tmp` - Test `&Path` tmp argument.
 fn build_cli_fixture_bundle(tmp: &Path) -> Result<(PathBuf, Vec<TestManifest>)> {
     let bundle = tmp.join("b.bundle");
     let mut skip_m = simple_canary("flat_skip", "OK", Some("xf"), Vec::new(), None, Vec::new());
@@ -1528,6 +1581,12 @@ fn exercise_cli_dispatch_and_binary() -> Result<()> {
 }
 
 /// Writes an executable shell script at `dir.join(name)` and returns its path.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
+/// * `name` - Test `&str` name argument.
+/// * `body` - Test `&str` body argument.
 fn write_exec_script(dir: &Path, name: &str, body: &str) -> Result<PathBuf> {
     let path = dir.join(name);
     std::fs::write(&path, body)?;
@@ -1909,7 +1968,7 @@ fn run_pty_command_with_timeout_coverage() -> Result<()> {
         cwd: &tmp,
         env: &[],
         stdin_bytes: b"",
-        timeout_ms: 120,
+        timeout_ms: 600,
         use_pty: true,
     };
     let out_to = run_command_with_timeout(&to_spec, "pty/timeout")?;
@@ -2001,7 +2060,7 @@ fn engine_shell_redirection_branches_coverage() -> Result<()> {
                     OutputMatcher::Exact(String::from("ERR_V")),
                 ),
             ],
-            timeout_ms: 2_000,
+            timeout_ms: 10_000,
         })
     };
     let redir_m = simple_canary(

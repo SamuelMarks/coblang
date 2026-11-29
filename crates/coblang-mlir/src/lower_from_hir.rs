@@ -554,6 +554,10 @@ impl<'ctx> ModuleLowerState<'_, 'ctx> {
     ///
     /// * `bytes` - Payload bytes (`""` allocates a 1-byte placeholder with returned len `0`).
     /// * `loc` - MLIR source location.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`CoblangError`] if constructing `cobol.storage` fails.
     fn intern_const_bytes(&mut self, bytes: &[u8], loc: Location<'ctx>) -> Result<(String, u32)> {
         if let Some(existing) = self.const_pool.get(bytes) {
             return Ok(existing.clone());
@@ -584,6 +588,10 @@ impl<'ctx> ModuleLowerState<'_, 'ctx> {
     ///
     /// * `spec` - Runtime field specification.
     /// * `loc` - MLIR source location.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`CoblangError`] if interning the serialized descriptor bytes fails.
     fn intern_field_spec(
         &mut self,
         spec: &coblang_rt_core::desc_codec::RuntimeFieldSpec,
@@ -661,6 +669,10 @@ struct DeferredBssRoot {
 /// * `canon_sym` - Mangled program symbol name.
 /// * `prog_loc` - Program MLIR location.
 /// * `state` - Module-wide lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if emitting any `cobol.storage` global fails.
 fn emit_program_storage_globals(
     storage: &ProgramStoragePlan,
     canon_sym: &str,
@@ -746,6 +758,10 @@ fn emit_program_storage_globals(
 /// * `prog` - Resolved HIR program.
 /// * `rc_slot_sym` - Owning `RETURN-CODE` storage symbol.
 /// * `state` - Module-wide lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if storage planning, global emission, or body lowering fails.
 fn lower_single_program(
     prog: &HirProgram,
     rc_slot_sym: &str,
@@ -825,6 +841,10 @@ fn lower_single_program(
 /// * `bss_startup` - Optional `(guard_sym, deferred_roots)` for `.bss` tables `> 64 KiB`.
 /// * `body_env` - Shared [`ProgramBodySharedEnv`].
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if entry, alternate entry, or paragraph lowering fails.
 fn emit_program_entry_and_paragraphs(
     syms: (&str, &str, &str),
     bss_startup: Option<(&str, &[DeferredBssRoot])>,
@@ -938,6 +958,10 @@ fn emit_program_entry_and_paragraphs(
 /// * `bss_startup` - Optional `.bss` deferred initialization roots.
 /// * `body_env` - Shared program body environment.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if lowering the alternate entry body fails.
 fn emit_alt_entry_if_present(
     para: &coblang_hir::HirParagraph,
     normal_proc_limit: u32,
@@ -1127,6 +1151,10 @@ fn scan_stmts_for_alter(stmts: &[HirStmt], out: &mut BTreeSet<u32>) {
 /// * `alterable_procs` - Discovered `ALTER`able paragraph map.
 /// * `prog_loc` - Program source location.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if constructing any `PERFORM`, `ALTER`, or segment global fails.
 fn emit_perform_and_alter_globals(
     prog: &HirProgram,
     canon_sym: &str,
@@ -1210,6 +1238,10 @@ fn has_independent_segment_alter(prog: &HirProgram, alterable_procs: &BTreeMap<u
 /// * `spec` - Per-body [`ProgramBodySpec`].
 /// * `env` - Shared [`ProgramBodySharedEnv`].
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if span resolution, statement lowering, or `cobol.program` building fails.
 fn emit_program_or_para_body(
     spec: &ProgramBodySpec<'_>,
     env: &ProgramBodySharedEnv<'_>,
@@ -1410,6 +1442,10 @@ fn encode_program_c_abi_params(prog: &HirProgram, storage: &ProgramStoragePlan) 
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if emitting guard pointer views or `InitExec` dispatches fails.
 fn emit_deferred_bss_startup<'ctx, 'b, 'e: 'b>(
     guard_sym: &str,
     roots: &[DeferredBssRoot],
@@ -1847,6 +1883,10 @@ pub(crate) fn lower_place_static_dump_registration<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if `place` cannot be resolved or subscript/refmod lowering fails.
 fn lower_place_view_with_policy<'ctx, 'b, 'e: 'b>(
     place: &HirPlace,
     policy: crate::lower_m11::NullPtrPolicy,
@@ -1947,6 +1987,10 @@ fn lower_place_view_with_policy<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if EBCDIC transcoding, constant interning, or `refmod` lowering fails.
 fn try_lower_when_compiled_place_view<'ctx, 'b, 'e: 'b>(
     place: &HirPlace,
     block: &'b Block<'ctx>,
@@ -2044,6 +2088,10 @@ fn format_when_compiled_ascii() -> [u8; 16] {
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if `DigitCount` validation or `cobol.field_view` emission fails.
 fn lower_return_code_place_view<'ctx, 'b, 'e: 'b>(
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
@@ -2094,6 +2142,10 @@ pub(crate) struct RefModBaseView<'ctx, 'b> {
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if offset/length expression lowering or `cobol.refmod` construction fails.
 pub(crate) fn lower_place_refmod<'ctx, 'b, 'e: 'b>(
     place: &HirPlace,
     rm: &coblang_hir::HirRefMod,
@@ -2205,6 +2257,10 @@ pub(crate) fn lower_place_refmod<'ctx, 'b, 'e: 'b>(
 ///
 /// * `span` - Source span.
 /// * `source_map` - Compilation source map.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if `span` cannot be resolved in `source_map`.
 fn format_span_file_line(span: SourceSpan, source_map: &SourceMap) -> Result<String> {
     let r = source_map.resolve_span(span)?;
     Ok(format!("{}:{}", r.file_path, r.line.get()))
@@ -2219,6 +2275,10 @@ fn format_span_file_line(span: SourceSpan, source_map: &SourceMap) -> Result<Str
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if span resolution or scalar place evaluation fails.
 fn eval_scalar_item_as_i64<'ctx, 'b, 'e: 'b>(
     item_id: DataItemId,
     span: SourceSpan,
@@ -2283,6 +2343,10 @@ fn resolve_bound_fatal_code(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if ODO item evaluation or runtime check dispatch fails.
 fn eval_odo_dim_checked<'ctx, 'b, 'e: 'b>(
     dim_and_table: (&HirOccursDim, &str),
     check_mask: ExceptionCheckMask,
@@ -2388,6 +2452,10 @@ fn clamp_count_i64<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if subscript expression evaluation, bounds checking, or `cobol.subscript` construction fails.
 fn lower_place_subscripts<'ctx, 'b, 'e: 'b>(
     place: &HirPlace,
     hir_item: Option<&HirDataItem>,
@@ -2505,6 +2573,10 @@ fn lower_place_subscripts<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if dynamic element stride calculation fails.
 fn try_lower_slide_subscripts<'ctx, 'b, 'e: 'b>(
     item_opt: Option<&HirDataItem>,
     idx_vals: &[Value<'ctx, 'b>],
@@ -2634,6 +2706,10 @@ fn direct_primary_children(group_id: DataItemId, all_items: &[HirDataItem]) -> V
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if span resolution or subordinate ODO span evaluation fails.
 fn compute_dynamic_elem_len<'ctx, 'b, 'e: 'b>(
     item: &HirDataItem,
     check_mask: ExceptionCheckMask,
@@ -2734,6 +2810,10 @@ fn compute_dynamic_elem_len<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if child element length or ODO count evaluation fails.
 fn compute_child_active_span<'ctx, 'b, 'e: 'b>(
     child: &HirDataItem,
     parent_dim_depth: usize,
@@ -2831,6 +2911,10 @@ fn compute_child_active_span<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if sibling active byte span evaluation fails.
 fn compute_slide_offset_delta<'ctx, 'b, 'e: 'b>(
     item_opt: Option<&HirDataItem>,
     check_mask: ExceptionCheckMask,
@@ -2907,6 +2991,10 @@ fn compute_slide_offset_delta<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if lowering `stmt` fails.
 pub(crate) fn lower_stmt<'ctx, 'b, 'e: 'b>(
     stmt: &HirStmt,
     block: &'b Block<'ctx>,
@@ -3037,6 +3125,10 @@ fn lower_m10_or_m11_stmt<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if subsystem statement lowering fails or encounters an unimplemented verb.
 fn lower_file_or_milestone_stmt<'ctx, 'b, 'e: 'b>(
     stmt: &HirStmt,
     block: &'b Block<'ctx>,
@@ -3149,6 +3241,10 @@ fn lower_file_or_milestone_stmt<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if table view lowering, ODO checking, or `SortTable` dispatch fails.
 fn lower_sort_table_stmt<'ctx, 'b, 'e: 'b>(
     spec: &HirSortTableSpec,
     block: &'b Block<'ctx>,
@@ -3203,6 +3299,10 @@ fn lower_sort_table_stmt<'ctx, 'b, 'e: 'b>(
 /// * `verb` - Interned verb symbol.
 /// * `span` - Statement source span.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Always returns [`CoblangError::UnimplementedFeature`] tagged for `verb`.
 fn lower_unimpl_high_op(
     verb: coblang_common::SymbolId,
     span: SourceSpan,
@@ -3227,6 +3327,10 @@ fn lower_unimpl_high_op(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if `cobol.perform_range` or debug/segment helper emission fails.
 fn lower_perform_range<'ctx, 'b, 'e: 'b>(
     start_proc: u32,
     end_proc: u32,
@@ -3297,6 +3401,10 @@ fn lower_perform_range<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if condition, body, step, or `cobol.loop` construction fails.
 fn lower_loop_stmt<'ctx, 'b, 'e: 'b>(
     modes: (HirLoopKind, HirLoopTest, SourceSpan),
     until: &HirCondition,
@@ -3366,6 +3474,10 @@ fn lower_loop_stmt<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if sentence body lowering or `cobol.sentence` construction fails.
 fn lower_sentence_stmt<'ctx, 'b, 'e: 'b>(
     body: &[HirStmt],
     span: SourceSpan,
@@ -3394,6 +3506,10 @@ fn lower_sentence_stmt<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if `cobol.flow_exit` construction fails.
 fn lower_flow_exit_stmt<'ctx>(
     kind: HirFlowExitKind,
     span: SourceSpan,
@@ -3430,6 +3546,10 @@ fn lower_flow_exit_stmt<'ctx>(
 /// * `span` - Statement span.
 /// * `block` - Target insertion block.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if `cobol.alter` construction fails.
 fn lower_alter_stmt<'ctx>(
     pairs: &[(coblang_common::ProcedureId, coblang_common::ProcedureId)],
     span: SourceSpan,
@@ -3458,6 +3578,10 @@ fn lower_alter_stmt<'ctx>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if emitting the `SetSwitch` runtime dispatch fails.
 fn lower_set_switch_stmt<'ctx, 'b, 'e: 'b>(
     switch_index: u8,
     sw_state: HirTruthValue,
@@ -3497,6 +3621,10 @@ fn lower_set_switch_stmt<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if `DEPENDING ON` evaluation or `cobol.goto` construction fails.
 fn lower_jump_stmt<'ctx, 'b, 'e: 'b>(
     jump: (&[coblang_common::ProcedureId], Option<&HirExpr>, SourceSpan),
     block: &'b Block<'ctx>,
@@ -3595,6 +3723,10 @@ enum FastMoveOutcome {
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if source view lowering or `cobol.init` / `cobol.move` construction fails.
 fn try_lower_fast_move<'ctx, 'b, 'e: 'b>(
     src: &HirExpr,
     dst: &HirPlace,
@@ -3789,6 +3921,10 @@ fn should_check_gnu_numeric_move(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if source/destination lowering or runtime `MOVE` dispatch fails.
 fn lower_move<'ctx, 'b, 'e: 'b>(
     src: &HirExpr,
     dst: &HirPlace,
@@ -3929,6 +4065,10 @@ struct PreparedOdoMoveArgs<'ctx, 'b> {
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if subordinate ODO place view or `MoveDesc` emission fails.
 fn emit_sliding_odo_prefix_moves<'ctx, 'b, 'e: 'b>(
     args: &PreparedOdoMoveArgs<'ctx, 'b>,
     odo_items: &[DataItemId],
@@ -4017,6 +4157,10 @@ fn emit_sliding_odo_prefix_moves<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if prefix or full group `MoveDesc` lowering fails.
 fn emit_two_phase_odo_move<'ctx, 'b, 'e: 'b>(
     src: &HirExpr,
     dst: &HirPlace,
@@ -4087,6 +4231,10 @@ fn emit_two_phase_odo_move<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if constant interning or `MoveDesc` dispatch fails.
 fn try_lower_unsigned_int_literal_to_alpha_move<'ctx, 'b, 'e: 'b>(
     src: &HirExpr,
     dst_view: &LoweredPlaceView<'ctx, 'b>,
@@ -4160,6 +4308,10 @@ fn try_lower_unsigned_int_literal_to_alpha_move<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if lowering `src` as a runtime `MOVE` source fails.
 pub(crate) fn lower_move_source_args<'ctx, 'b, 'e: 'b>(
     src: &HirExpr,
     block: &'b Block<'ctx>,
@@ -4252,6 +4404,10 @@ pub(crate) fn lower_move_source_args<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if decimal expression evaluation or descriptor interning fails.
 fn lower_decimal_expr_move_source<'ctx, 'b, 'e: 'b>(
     src: &HirExpr,
     block: &'b Block<'ctx>,
@@ -4408,6 +4564,10 @@ fn parse_trim_dir(arg: Option<&HirExpr>, interner: &SymbolInterner) -> TrimDirec
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if expression evaluation, destination store, or `SIZE ERROR` handler lowering fails.
 fn lower_assign_arith<'ctx, 'b, 'e: 'b>(
     arith_op: (&[(HirPlace, HirRounding)], &HirExpr, SourceSpan),
     se_handlers: (&[HirStmt], &[HirStmt]),
@@ -4498,6 +4658,10 @@ fn lower_assign_arith<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if operand evaluation, destination view lowering, or `SIZE ERROR` handler lowering fails.
 fn emit_fast_int_arith<'ctx, 'b, 'e: 'b>(
     plan: &FastIntArithPlan<'_>,
     se_handlers: (&[HirStmt], &[HirStmt]),
@@ -4677,6 +4841,10 @@ fn check_fast_int_bounds<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if binary operand place lowering fails.
 fn eval_fast_i128<'ctx, 'b, 'e: 'b>(
     expr: &FastIntExpr<'_>,
     block: &'b Block<'ctx>,
@@ -5020,6 +5188,10 @@ pub(crate) fn emit_size_error_branch<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if place view lowering or decimal push dispatch fails.
 fn emit_length_of_decimal<'ctx, 'b, 'e: 'b>(
     pl: &HirPlace,
     block: &'b Block<'ctx>,
@@ -5028,11 +5200,13 @@ fn emit_length_of_decimal<'ctx, 'b, 'e: 'b>(
     loc: Location<'ctx>,
 ) -> Result<()> {
     let pv = lower_place_view_allow_null(pl, block, prog_ctx, state)?;
+    let eff_len =
+        crate::lower_m11::effective_place_call_len(pl, pv.len_i64, block, prog_ctx, state, loc)?;
     let scratch_ptr =
         emit_storage_ptr(&prog_ctx.idx_scratch_sym, 0, 8, block, prog_ctx, state, loc)?;
     let _ = block.append_operation(llvm::store(
         state.ctx.raw(),
-        pv.len_i64,
+        eff_len,
         scratch_ptr,
         loc,
         llvm::LoadStoreOptions::new(),
@@ -5072,6 +5246,10 @@ fn emit_length_of_decimal<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if operand `i64` evaluation or decimal push dispatch fails.
 fn emit_bitwise_decimal<'ctx, 'b, 'e: 'b>(
     op: HirBinOp,
     lhs: &HirExpr,
@@ -5190,6 +5368,10 @@ fn emit_bitwise_decimal<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if literal conversion or `DecPushAscii` dispatch fails.
 fn emit_decimal_const<'ctx, 'b, 'e: 'b>(
     value: &HirConstValue,
     span: SourceSpan,
@@ -5298,6 +5480,10 @@ fn osvs_targets_hint(targets: &[(HirPlace, HirRounding)]) -> i16 {
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if constant interning or decimal stack runtime calls fail.
 fn emit_osvs_truncate_top_to_scale<'ctx, 'b, 'e: 'b>(
     dmax: i16,
     block: &'b Block<'ctx>,
@@ -5430,6 +5616,10 @@ fn osvs_max_leaf_scale(expr: &HirExpr) -> i16 {
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if operand evaluation or OSVS truncation lowering fails.
 fn emit_decimal_expr_osvs<'ctx, 'b, 'e: 'b>(
     expr: &HirExpr,
     dmax: i16,
@@ -5505,6 +5695,10 @@ fn emit_decimal_expr_osvs<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if lowering `expr` onto the decimal evaluator stack fails.
 pub(crate) fn emit_decimal_expr<'ctx, 'b, 'e: 'b>(
     expr: &HirExpr,
     block: &'b Block<'ctx>,
@@ -5610,6 +5804,10 @@ pub(crate) fn emit_decimal_expr<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if address resolution or decimal push dispatch fails.
 fn emit_address_of_decimal<'ctx, 'b, 'e: 'b>(
     pl: &HirPlace,
     block: &'b Block<'ctx>,
@@ -5652,6 +5850,79 @@ fn emit_address_of_decimal<'ctx, 'b, 'e: 'b>(
     Ok(())
 }
 
+/// Loads an unscaled `HirType::Index` or native `HirType::BinaryInt` place directly as an `i64` SSA value when eligible.
+///
+/// # Arguments
+///
+/// * `pl` - Candidate [`HirPlace`].
+/// * `i64_ty` - 64-bit integer MLIR type.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if place view lowering fails.
+fn try_eval_unscaled_place_as_i64<'ctx, 'b, 'e: 'b>(
+    pl: &HirPlace,
+    i64_ty: Type<'ctx>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<Option<Value<'ctx, 'b>>> {
+    if pl.refmod.is_some() {
+        return Ok(None);
+    }
+    if pl.effective_ty == HirType::Index {
+        let pv = lower_place_view(pl, block, prog_ctx, state)?;
+        return Ok(Some(append_val(
+            block,
+            llvm::load(
+                state.ctx.raw(),
+                pv.ptr,
+                i64_ty,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ),
+            prog_ctx.fallback_val,
+        )));
+    }
+    if let HirType::BinaryInt {
+        byte_width: bw @ (1 | 2 | 4 | 8),
+        scale,
+        sign,
+        endian: BinaryEndianness::Native,
+        ..
+    } = &pl.effective_ty
+        && scale.get() == 0
+    {
+        let pv = lower_place_view(pl, block, prog_ctx, state)?;
+        let mem_ty: Type<'ctx> = IntegerType::new(state.ctx.raw(), u32::from(*bw) * 8).into();
+        let loaded = append_val(
+            block,
+            llvm::load(
+                state.ctx.raw(),
+                pv.ptr,
+                mem_ty,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ),
+            prog_ctx.fallback_val,
+        );
+        if *bw == 8 {
+            return Ok(Some(loaded));
+        }
+        let ext = match sign {
+            Signedness::Signed => arith::extsi(loaded, i64_ty, loc),
+            Signedness::Unsigned => arith::extui(loaded, i64_ty, loc),
+        };
+        return Ok(Some(append_val(block, ext, prog_ctx.fallback_val)));
+    }
+    Ok(None)
+}
+
 /// Evaluates `expr` as a signed `i64` SSA value (for subscripts, `RefMod` offsets/lengths, and exit codes).
 ///
 /// # Arguments
@@ -5673,7 +5944,9 @@ pub(crate) fn eval_expr_as_i64<'ctx, 'b, 'e: 'b>(
     let loc = state.loc(expr_span(expr))?;
     if let HirExpr::LengthOf(pl) = expr {
         let pv = lower_place_view_allow_null(pl, block, prog_ctx, state)?;
-        return Ok(pv.len_i64);
+        return crate::lower_m11::effective_place_call_len(
+            pl, pv.len_i64, block, prog_ctx, state, loc,
+        );
     }
     let i64_ty: Type<'ctx> = IntegerType::new(state.ctx.raw(), 64).into();
     if let HirExpr::Const {
@@ -5690,54 +5963,9 @@ pub(crate) fn eval_expr_as_i64<'ctx, 'b, 'e: 'b>(
         }
     }
     if let HirExpr::Place(pl) = expr
-        && pl.refmod.is_none()
-        && pl.effective_ty == HirType::Index
+        && let Some(val) = try_eval_unscaled_place_as_i64(pl, i64_ty, block, prog_ctx, state, loc)?
     {
-        let pv = lower_place_view(pl, block, prog_ctx, state)?;
-        return Ok(append_val(
-            block,
-            llvm::load(
-                state.ctx.raw(),
-                pv.ptr,
-                i64_ty,
-                loc,
-                llvm::LoadStoreOptions::new(),
-            ),
-            prog_ctx.fallback_val,
-        ));
-    }
-    if let HirExpr::Place(pl) = expr
-        && pl.refmod.is_none()
-        && let HirType::BinaryInt {
-            byte_width: bw @ (1 | 2 | 4 | 8),
-            scale,
-            sign,
-            endian: BinaryEndianness::Native,
-            ..
-        } = &pl.effective_ty
-        && scale.get() == 0
-    {
-        let pv = lower_place_view(pl, block, prog_ctx, state)?;
-        let mem_ty: Type<'ctx> = IntegerType::new(state.ctx.raw(), u32::from(*bw) * 8).into();
-        let loaded = append_val(
-            block,
-            llvm::load(
-                state.ctx.raw(),
-                pv.ptr,
-                mem_ty,
-                loc,
-                llvm::LoadStoreOptions::new(),
-            ),
-            prog_ctx.fallback_val,
-        );
-        if *bw == 8 {
-            return Ok(loaded);
-        }
-        let ext = match sign {
-            Signedness::Signed => arith::extsi(loaded, i64_ty, loc),
-            Signedness::Unsigned => arith::extui(loaded, i64_ty, loc),
-        };
-        return Ok(append_val(block, ext, prog_ctx.fallback_val));
+        return Ok(val);
     }
     if let HirExpr::Neg(inner) = expr
         && expr_is_unscaled_integer(inner)
@@ -5816,6 +6044,10 @@ fn expr_is_unscaled_integer(expr: &HirExpr) -> bool {
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if scratch storage, `MoveDesc`, or `DecimalEvalStack` emission fails.
 fn eval_expr_as_i64_slow<'ctx, 'b, 'e: 'b>(
     expr: &HirExpr,
     block: &'b Block<'ctx>,
@@ -5923,6 +6155,10 @@ fn eval_expr_as_i64_slow<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if operand evaluation, `DecDivRem`, or `SIZE ERROR` handler lowering fails.
 fn lower_divide_remainder<'ctx, 'b, 'e: 'b>(
     spec: &HirDivideRemainderSpec,
     block: &'b Block<'ctx>,
@@ -6001,6 +6237,10 @@ fn lower_divide_remainder<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if `DecDivRem`, remainder place lowering, or `RawCopy` dispatch fails.
 #[expect(
     clippy::too_many_arguments,
     reason = "Passes pre-lowered quotient descriptor values directly to avoid redundant MLIR ops."
@@ -6081,6 +6321,10 @@ fn emit_deferred_remainder_divrem<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if target view lowering, plan serialization, or `INITIALIZE` dispatch fails.
 fn lower_initialize<'ctx, 'b, 'e: 'b>(
     init_spec: (&[HirPlace], HirInitFiller, HirInitValueMode, SourceSpan),
     replacements: &[(DataCategory, HirExpr)],
@@ -6239,6 +6483,10 @@ fn uniform_group_init_const(group_id: DataItemId, items: &[HirDataItem]) -> Opti
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if source literal lowering or `MoveDesc` dispatch fails.
 #[expect(
     clippy::too_many_arguments,
     reason = "Threads pre-lowered pointer/length values and MLIR lowering state."
@@ -6304,6 +6552,10 @@ fn emit_dynamic_group_value_fill<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if unsubscripted base lowering or plan constant interning fails.
 fn select_subscripted_init_plan_slice<'ctx, 'b, 'e: 'b>(
     target: &HirPlace,
     sub_ptr: Value<'ctx, 'b>,
@@ -6363,6 +6615,10 @@ fn select_subscripted_init_plan_slice<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if operand evaluation or display staging dispatch fails.
 fn lower_display<'ctx, 'b, 'e: 'b>(
     operands: &[HirExpr],
     device: HirDisplayDevice,
@@ -6436,6 +6692,10 @@ type PreEvalM12Display<'ctx, 'b> = (
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if pre-evaluating any `M12Call` subexpression fails.
 fn collect_pre_eval_m12_display<'ctx, 'b, 'e: 'b>(
     operands: &[HirExpr],
     out: &mut Vec<Option<PreEvalM12Display<'ctx, 'b>>>,
@@ -6460,6 +6720,10 @@ fn collect_pre_eval_m12_display<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if lowering a non-deferred `M12Call` fails.
 fn collect_pre_eval_m12_expr<'ctx, 'b, 'e: 'b>(
     expr: &HirExpr,
     out: &mut Vec<Option<PreEvalM12Display<'ctx, 'b>>>,
@@ -6512,6 +6776,10 @@ fn collect_pre_eval_m12_expr<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if display operand push emission fails.
 fn emit_display_operand_with_m12<'ctx, 'b, 'e: 'b>(
     op_expr: &HirExpr,
     pre_m12: &[Option<PreEvalM12Display<'ctx, 'b>>],
@@ -6574,6 +6842,10 @@ fn emit_display_operand_with_m12<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if descriptor interning or runtime display push dispatch fails.
 fn try_emit_ibm_display_place<'ctx, 'b, 'e: 'b>(
     pl: &HirPlace,
     pv: &LoweredPlaceView<'ctx, 'b>,
@@ -6776,6 +7048,10 @@ pub(crate) fn emit_display_operand<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if `M12` call evaluation or display staging fails.
 fn emit_display_m12_call<'ctx, 'b, 'e: 'b>(
     c: &coblang_hir::HirM12FunctionCall,
     block: &'b Block<'ctx>,
@@ -6821,6 +7097,10 @@ fn emit_display_m12_call<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if scalar `i64` evaluation or `DispPushField` dispatch fails.
 fn emit_display_scalar_expr<'ctx, 'b, 'e: 'b>(
     other: &HirExpr,
     block: &'b Block<'ctx>,
@@ -6910,6 +7190,10 @@ fn emit_display_scalar_expr<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if address resolution or `DispPushField` dispatch fails.
 fn emit_display_address_of<'ctx, 'b, 'e: 'b>(
     pl: &HirPlace,
     block: &'b Block<'ctx>,
@@ -6952,6 +7236,10 @@ fn emit_display_address_of<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if intrinsic argument lowering or display staging fails.
 fn emit_display_call_fn<'ctx, 'b, 'e: 'b>(
     name: coblang_common::SymbolId,
     args: &[HirExpr],
@@ -7029,6 +7317,10 @@ pub(crate) fn const_to_display_bytes(value: &HirConstValue, interner: &SymbolInt
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if lowering `cond` or any nested operand fails.
 pub(crate) fn lower_condition<'ctx, 'b, 'e: 'b>(
     cond: &HirCondition,
     span: SourceSpan,
@@ -7165,6 +7457,10 @@ fn alloc_entry_u8_slot<'ctx, 'e>(
 /// * `block` - Current insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if lowering `lhs` or `rhs` fails.
 fn lower_short_circuit_logic<'ctx, 'b, 'e: 'b>(
     kind: ShortCircuitKind,
     lhs: &HirCondition,
@@ -7276,6 +7572,10 @@ fn lower_short_circuit_logic<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if subject lowering fails or `class_name` is unrecognized.
 fn lower_class_check<'ctx, 'b, 'e: 'b>(
     subject: &HirExpr,
     class_name: coblang_common::SymbolId,
@@ -7378,6 +7678,10 @@ fn lower_class_check<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if operand evaluation or comparison dispatch fails.
 fn lower_compare_cond<'ctx, 'b, 'e: 'b>(
     op: HirRelOp,
     lhs: &HirExpr,
@@ -7478,6 +7782,10 @@ fn lower_compare_cond<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if operand lowering, collation table interning, or `CmpAlphaEx` dispatch fails.
 fn lower_alpha_compare_cond<'ctx, 'b, 'e: 'b>(
     lhs: &HirExpr,
     rhs: &HirExpr,
@@ -7597,6 +7905,10 @@ fn classify_cmp_operand(expr: &HirExpr) -> CmpClass {
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if condition or branch body lowering fails.
 fn lower_if<'ctx, 'b, 'e: 'b>(
     cond: &HirCondition,
     then_body: &[HirStmt],
@@ -7640,6 +7952,10 @@ fn lower_if<'ctx, 'b, 'e: 'b>(
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if return-code evaluation or `cobol.stop_run` / `cobol.goback` construction fails.
 fn lower_return<'ctx, 'b, 'e: 'b>(
     mode: HirReturnMode,
     code: Option<&HirExpr>,
@@ -7981,7 +8297,7 @@ fn emit_body_startup_prologues<'ctx, 'b, 'e: 'b>(
             u.debugging_mode == coblang_hir::HirDebugCompileMode::WithDebuggingMode
         })
         && let Some(p) = env.prog.procedures.get(pid as usize)
-        && !matches!(p.statements.first(), Some(HirStmt::DebugTrace(_)))
+        && !starts_with_user_debug_trace(&p.statements)
         && !(p.kind == coblang_hir::HirProcKind::SectionHeader && p.statements.is_empty())
     {
         let zero_32 = emit_i32(0, entry_block, prog_ctx, state, loc);
@@ -8000,6 +8316,19 @@ fn emit_body_startup_prologues<'ctx, 'b, 'e: 'b>(
     Ok(())
 }
 
+/// Returns `true` when `stmts` starts with a user-visible NIST `DB` [`HirStmt::DebugTrace`]
+/// rather than an internal `__M13_RT__:*` runtime hook or ordinary statement.
+///
+/// # Arguments
+///
+/// * `stmts` - Paragraph body statement slice.
+fn starts_with_user_debug_trace(stmts: &[HirStmt]) -> bool {
+    let Some(HirStmt::DebugTrace(dt)) = stmts.first() else {
+        return false;
+    };
+    !dt.line_text.starts_with("__M13_RT__:")
+}
+
 /// Emits per-program `-98` (`NO_FAST_COMPARE`) and `-97` (`GNU_DEBUG_NUMERIC`) runtime turn flags on entry.
 ///
 /// # Arguments
@@ -8009,6 +8338,10 @@ fn emit_body_startup_prologues<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Entry source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if emitting `M13SetTurn` dispatches fails.
 fn emit_program_entry_mode_turns<'ctx, 'b, 'e: 'b>(
     prog: &HirProgram,
     entry_block: &'b Block<'ctx>,
@@ -8060,6 +8393,10 @@ fn emit_program_entry_mode_turns<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Body source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if emitting storage pointers for `ALTER` slots fails.
 fn emit_independent_segment_reset<'ctx, 'b, 'e: 'b>(
     seg: u8,
     entered_fresh: Value<'ctx, 'b>,
@@ -8117,6 +8454,10 @@ fn emit_independent_segment_reset<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Body source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if emitting segment state or `ALTER` reset pointers fails.
 fn emit_segment_alter_prologue<'ctx, 'b, 'e: 'b>(
     body_ctx: BodyExecContext,
     block: &'b Block<'ctx>,

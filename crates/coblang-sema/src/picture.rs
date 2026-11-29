@@ -2671,10 +2671,10 @@ mod tests {
         must(empty_cur.active_bytes() == b"@");
 
         let mut interner = SymbolInterner::new();
-        let s_eur = interner
+        let sym_euro = interner
             .intern("EUR")
             .unwrap_or(coblang_common::SymbolId::new(0));
-        let s_at = interner
+        let sym_at = interner
             .intern("@")
             .unwrap_or(coblang_common::SymbolId::new(0));
         let mut sn_fb = SpecialNamesParagraph::default();
@@ -2689,30 +2689,30 @@ mod tests {
         sn_fb
             .currency_signs
             .push(coblang_syntax::ast::CurrencySignSpec {
-                sign_literal: s_eur,
+                sign_literal: sym_euro,
                 picture_symbol: None,
                 picture_symbol_span: None,
                 span: dummy_span(),
             });
         must(PictureContext::from_special_names(&sn_fb, &interner).currency_count == 0);
 
-        let mut sn_eur = SpecialNamesParagraph::default();
-        sn_eur
+        let mut multi_only_sn = SpecialNamesParagraph::default();
+        multi_only_sn
             .currency_signs
             .push(coblang_syntax::ast::CurrencySignSpec {
-                sign_literal: s_eur,
+                sign_literal: sym_euro,
                 picture_symbol: None,
                 picture_symbol_span: None,
                 span: dummy_span(),
             });
-        must(PictureContext::from_special_names(&sn_eur, &interner).currency_symbol == 'E');
+        must(PictureContext::from_special_names(&multi_only_sn, &interner).currency_symbol == 'E');
 
         let mut sn_nine = SpecialNamesParagraph::default();
         sn_nine
             .currency_signs
             .push(coblang_syntax::ast::CurrencySignSpec {
-                sign_literal: s_eur,
-                picture_symbol: Some(s_at),
+                sign_literal: sym_euro,
+                picture_symbol: Some(sym_at),
                 picture_symbol_span: None,
                 span: dummy_span(),
             });
@@ -2731,7 +2731,15 @@ mod tests {
         }
         let ctx_eight = PictureContext::from_special_names(&sn_nine, &interner);
         must(ctx_eight.currency_count == 8);
+        exercise_ibmcomp_and_picture_l_unit_cases(ctx_eight);
+    }
 
+    /// Exercises `ibmcomp` binary widths, multi-byte currency insertion, and ISO 2023 `PICTURE L` dispositions.
+    ///
+    /// # Arguments
+    ///
+    /// * `ctx_eight` - Eight-currency [`PictureContext`] fixture.
+    fn exercise_ibmcomp_and_picture_l_unit_cases(ctx_eight: PictureContext) {
         let mut cob23 = DialectConfig::for_dialect(Dialect::Cobol2023);
         let _ = cob23.feature_rules.insert(
             String::from("ibmcomp"),

@@ -1,6 +1,9 @@
 //! Semantic validation and canonical HIR lowering for Milestone M10 (`STRING`, `UNSTRING`,
 //! `INSPECT`, `TRANSFORM`, `ACCEPT`, and `DISPLAY ... UPON ENVIRONMENT-*`).
 
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+
 use coblang_common::{Dialect, SourceSpan};
 use coblang_diag::{
     Diagnostic, DiagnosticCode, DialectConfig, InternalCharsetMode, SymbolInterner,
@@ -1194,6 +1197,16 @@ mod tests {
         let mut interner = SymbolInterner::new();
         let omitted_sym = interner.intern("OMITTED").unwrap_or(SymbolId::new(0));
         let mut sink = DiagnosticSink::new(WarningPolicy::new(), 200);
+        let mut dummy_cont = coblang_syntax::ast::Stmt::Continue {
+            after_seconds: None,
+            span: SourceSpan::new(
+                FileId::new(0),
+                ByteOffset::ZERO,
+                ByteLength::ZERO,
+                ExpansionId::ROOT,
+            ),
+        };
+        patch_accept_stmt(99, &mut dummy_cont, omitted_sym);
         let mut patched = 0_usize;
         let _ = preprocess_source_file("m10.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)
             .ok()
@@ -1206,7 +1219,7 @@ mod tests {
                             .initial_sentences
                             .iter_mut()
                             .flat_map(|s| s.statements.iter_mut())
-                            .take(5)
+                            .take(4)
                         {
                             patch_accept_stmt(patched, st, omitted_sym);
                             patched += 1;
@@ -1215,7 +1228,7 @@ mod tests {
                 }
                 lower_compilation_group(&group, dcfg, &mut interner, &mut sink)
             });
-        must(patched == 5);
+        must(patched == 4);
         sink
     }
 
@@ -1467,6 +1480,8 @@ mod tests {
             ACCEPT X.
             ACCEPT X.
             CONTINUE.
+            ACCEPT X FROM ENVIRONMENT 'PATH'.
+            ACCEPT X FROM ARGUMENT-VALUE(1).
             ACCEPT X FROM CONSOLE
                 ON EXCEPTION CONTINUE
                 NOT ON EXCEPTION CONTINUE
@@ -1478,6 +1493,8 @@ mod tests {
             ACCEPT UNDECLARED-TARGET FROM CONSOLE
                 ON EXCEPTION CONTINUE
             END-ACCEPT.
+            ACCEPT X FROM ENVIRONMENT-VALUE.
+            ACCEPT X FROM ARGUMENT-VALUE.
             INSPECT X CONVERTING 'AB' TO 'CD'.
             INSPECT X CONVERTING 'AB' TO 'CDE'.
             INSPECT X CONVERTING 'AB' TO FUNCTION LOWER-CASE(X).

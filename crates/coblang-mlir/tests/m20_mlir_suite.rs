@@ -1,5 +1,7 @@
 //! Milestone M20 (`XML`/`JSON` & Object-Oriented COBOL) MLIR + LLVM dialect lowering test suite.
 
+#![forbid(unsafe_code)]
+
 use coblang_common::{Dialect, OptimizationLevel, Result, SourceFormat};
 use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap, SymbolInterner, WarningPolicy};
 use coblang_hir::ResolvedHirModule;
@@ -13,6 +15,11 @@ use coblang_sema::lower_compilation_group;
 use coblang_syntax::parse_preprocessed_unit;
 
 /// Compiles inline free-format COBOL source into `(SourceMap, SymbolInterner, ResolvedHirModule)`.
+///
+/// # Arguments
+///
+/// * `src` - Test `&str` src argument.
+/// * `dialect` - Test `Dialect` dialect argument.
 fn compile_free_to_hir(
     src: &str,
     dialect: Dialect,

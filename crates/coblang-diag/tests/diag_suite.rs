@@ -1,5 +1,6 @@
 //! Exhaustive unit and branch-coverage tests for `coblang-diag`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use coblang_common::{
@@ -872,5 +873,60 @@ fn dialect_conf_and_warning_remaining_branches_coverage() -> Result<()> {
     cfg.apply_reserved_words_spec("=RHS,LHS=,*=RHS,*,WORD");
     cfg.apply_not_reserved_words_spec(" ,*,ALTER");
     cfg.apply_conf_key_value("defaultbyte", "X", "<t>", 1)?;
+    Ok(())
+}
+
+/// Audits `WarningGroup` (`-Werror=<grp>` / `-Wno-error=<grp>`), `Dialect::display_label`, and `gcos`/`realia` aliases.
+#[test]
+fn stage11a_warning_error_override_display_label_and_gcos_realia_audit() -> Result<()> {
+    let mut wp = WarningPolicy::new();
+    // `-Wno-error=<grp>` on a suppressed group must NOT implicitly enable it.
+    wp.apply_cli_flag("-Wno-error=strict-typing")?;
+    assert_eq!(wp.classify(WarningGroup::StrictTyping), None);
+    // Once enabled under global `-Werror`, `NeverError` keeps it at `Warning`.
+    wp.apply_cli_flag("-Werror")?;
+    wp.apply_cli_flag("-Wstrict-typing")?;
+    assert_eq!(
+        wp.classify(WarningGroup::StrictTyping),
+        Some(DiagnosticSeverity::Warning)
+    );
+    // `-Werror=<grp>` promotes even `DefaultSoft` groups and survives `-Wno-error`.
+    wp.apply_cli_flag("-Werror=constant-numlit-expression")?;
+    wp.apply_cli_flag("-Wno-error")?;
+    assert_eq!(
+        wp.classify(WarningGroup::ConstantNumlitExpression),
+        Some(DiagnosticSeverity::Error)
+    );
+
+    assert_eq!(Dialect::Default.display_label(), "GnuCOBOL");
+    assert_eq!(Dialect::Gnu.display_label(), "GnuCOBOL");
+    assert_eq!(Dialect::Cobol85.display_label(), "COBOL 85");
+    assert_eq!(Dialect::Cobol2002.display_label(), "COBOL 2002");
+    assert_eq!(Dialect::Cobol2014.display_label(), "COBOL 2014");
+    assert_eq!(Dialect::Cobol2023.display_label(), "COBOL 2023");
+    assert_eq!(Dialect::Ibm.display_label(), "IBM COBOL");
+    assert_eq!(Dialect::MicroFocus.display_label(), "Micro Focus COBOL");
+    assert_eq!(Dialect::Bs2000.display_label(), "BS2000 COBOL");
+    assert_eq!(Dialect::Acu.display_label(), "ACUCOBOL-GT");
+    assert_eq!(Dialect::XOpen.display_label(), "X/Open COBOL");
+
+    for alias in ["gcos", "gcos-strict", "realia", "realia-strict"] {
+        assert_eq!(Dialect::from_cli_name(alias)?, Dialect::MicroFocus);
+    }
+    for conf_alias in [
+        "gcos.conf",
+        "gcos-strict.conf",
+        "realia.conf",
+        "realia-strict.conf",
+    ] {
+        assert_eq!(
+            DialectConfig::builtin_from_conf_filename(conf_alias),
+            Some(Dialect::MicroFocus)
+        );
+    }
+    let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    for rw in ["gcos", "realia"] {
+        cfg.apply_conf_key_value("reserved-words", rw, "<t>", 1)?;
+    }
     Ok(())
 }

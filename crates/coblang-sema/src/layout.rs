@@ -1,5 +1,8 @@
 //! Data Division level-hierarchy normalization, byte-exact layout, `REDEFINES`, `66 RENAMES`, `OCCURS`/`ODO`, and `VALUE` validation.
 
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+
 use std::collections::BTreeSet;
 
 use coblang_common::{
@@ -633,28 +636,30 @@ enum WorkEntryOrigin {
     SplicedTemplate,
 }
 
-/// Attempts to handle `TYPEDEF`, `TYPE`/`USAGE <typedef>`, `SAME AS`, or `LIKE` role on `entry`.
+/// Cursor over an active [`DataEntry`] inside [`solve_entry_slice_with_ids`].
+struct TypeRoleCursor<'a> {
+    /// Active work slice.
+    entries: &'a [DataEntry],
+    /// Current entry index.
+    idx: usize,
+    /// Whether `entry` came from source or a spliced `TYPEDEF` template.
+    origin: WorkEntryOrigin,
+    /// Cloned [`DataEntry`] at `entries[idx]`.
+    entry: &'a DataEntry,
+}
+
+/// Attempts to handle `TYPEDEF`, `TYPE`/`USAGE <typedef>`, `SAME AS`, or `LIKE` role on `cursor.entry`.
 ///
 /// # Arguments
 ///
-/// * `entries` - Active mutable work slice.
-/// * `idx` - Current entry index.
-/// * `origin` - Whether `entry` came from source or a spliced `TYPEDEF` template.
-/// * `entry` - Cloned [`DataEntry`] at `entries[idx]`.
+/// * `cursor` - Active [`TypeRoleCursor`] pointing at the current entry.
 /// * `anchors` - `(&mut current_01_root, &mut current_renames_anchor, &mut last_conditional_item)` tuple.
-/// * `mapped_id` - Output mapped `Option<DataItemId>` for `idx`.
+/// * `mapped_id` - Output mapped `Option<DataItemId>` for `cursor.idx`.
 /// * `stack` - Open ancestor stack.
 /// * `out` - Output [`SolvedDataLayout`].
 /// * `ctx` - Section layout context.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bundles entry cursor, origin, record anchors, mapped ID output, and layout state."
-)]
 fn try_dispatch_type_role_entry(
-    entries: &[DataEntry],
-    idx: usize,
-    origin: WorkEntryOrigin,
-    entry: &DataEntry,
+    cursor: &TypeRoleCursor<'_>,
     anchors: (
         &mut Option<DataItemId>,
         &mut Option<DataItemId>,
@@ -665,6 +670,12 @@ fn try_dispatch_type_role_entry(
     out: &mut SolvedDataLayout,
     ctx: &mut SectionLayoutCtx<'_>,
 ) -> TypeRoleDispatch {
+    let TypeRoleCursor {
+        entries,
+        idx,
+        origin,
+        entry,
+    } = *cursor;
     let (current_01_root, current_renames_anchor, last_conditional_item) = anchors;
     match entry.flags.type_role {
         coblang_syntax::ast::TypeRole::DataInstance => TypeRoleDispatch::NotHandled,
@@ -775,10 +786,12 @@ pub(crate) fn solve_entry_slice_with_ids(
             WorkEntryOrigin::SplicedTemplate
         };
         match try_dispatch_type_role_entry(
-            &work,
-            idx,
-            origin,
-            &entry,
+            &TypeRoleCursor {
+                entries: &work,
+                idx,
+                origin,
+                entry: &entry,
+            },
             (
                 &mut current_01_root,
                 &mut current_renames_anchor,
@@ -904,10 +917,12 @@ fn dispatch_non_type_role_entry(
             Some(id)
         }
         LevelNumber::Hierarchy(lvl) => handle_hierarchy_entry(
-            work,
-            idx,
-            entry,
-            lvl,
+            &HierarchyCursor {
+                work,
+                idx,
+                entry,
+                lvl,
+            },
             (
                 current_01_root,
                 current_renames_anchor,
@@ -921,32 +936,40 @@ fn dispatch_non_type_role_entry(
     }
 }
 
+/// Cursor over a hierarchical (`01`..`49`) [`DataEntry`] inside [`dispatch_non_type_role_entry`].
+struct HierarchyCursor<'a> {
+    /// Expanded entry slice.
+    work: &'a [DataEntry],
+    /// Current index into `work`.
+    idx: usize,
+    /// Current [`DataEntry`].
+    entry: &'a DataEntry,
+    /// Numeric hierarchy level (`1`..=`49`).
+    lvl: u8,
+}
+
 /// Validates and instantiates a hierarchical (`01`..`49`) [`DataEntry`].
 ///
 /// # Arguments
 ///
-/// * `work` - Expanded entry slice.
-/// * `idx` - Current index into `work`.
-/// * `entry` - Current [`DataEntry`].
-/// * `lvl` - Numeric hierarchy level (`1`..=`49`).
+/// * `cursor` - Hierarchical entry cursor (`work`, `idx`, `entry`, `lvl`).
 /// * `anchors` - Mutable `(current_01_root, current_renames_anchor, last_conditional_item, last_data_item)` state.
 /// * `stack` - Open ancestor stack.
 /// * `out` - Output [`SolvedDataLayout`].
 /// * `ctx` - Section layout context.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal layout helper threading mutable section cursor state."
-)]
 fn handle_hierarchy_entry(
-    work: &[DataEntry],
-    idx: usize,
-    entry: &DataEntry,
-    lvl: u8,
+    cursor: &HierarchyCursor<'_>,
     anchors: HierarchyAnchors<'_>,
     stack: &mut Vec<AncestorFrame>,
     out: &mut SolvedDataLayout,
     ctx: &mut SectionLayoutCtx<'_>,
 ) -> Option<DataItemId> {
+    let HierarchyCursor {
+        work,
+        idx,
+        entry,
+        lvl,
+    } = *cursor;
     let (current_01_root, current_renames_anchor, last_conditional_item, last_data_item) = anchors;
     if entry.flags.residency == ResidencyKind::CompileTimeConstant {
         close_stack_to_level(stack, 1, &mut out.items, ctx);
@@ -1503,15 +1526,10 @@ fn instantiate_typedef_entries(
     let mut expanded = Vec::with_capacity(tpl.len());
     expanded.push(root_clone);
     for child in tpl.get(1..).unwrap_or(&[]) {
-        let mut ch = child.clone();
-        let ref_sym = match ch.flags.type_role {
-            coblang_syntax::ast::TypeRole::TypeInstance { type_sym: ts, .. }
-            | coblang_syntax::ast::TypeRole::Typedef(Some((ts, _))) => Some(ts),
-            _ => None,
-        };
-        if ref_sym == Some(type_sym) {
+        if is_self_referencing_typedef_child(&child.flags.type_role, type_sym) {
             continue;
         }
+        let mut ch = child.clone();
         ch.clause_counts.typedef_origin =
             coblang_syntax::ast::data_div::TypedefExpansionOrigin::ExpandedChild;
         if let LevelNumber::Hierarchy(cl) = ch.level {
@@ -1520,6 +1538,24 @@ fn instantiate_typedef_entries(
         expanded.push(ch);
     }
     Some(expanded)
+}
+
+/// Returns `true` when a `TYPEDEF` child directly references its own enclosing `type_sym`.
+///
+/// # Arguments
+///
+/// * `role` - Child [`coblang_syntax::ast::TypeRole`].
+/// * `type_sym` - Enclosing `TYPEDEF` symbol.
+fn is_self_referencing_typedef_child(
+    role: &coblang_syntax::ast::TypeRole,
+    type_sym: SymbolId,
+) -> bool {
+    let ref_sym = match role {
+        coblang_syntax::ast::TypeRole::TypeInstance { type_sym: ts, .. }
+        | coblang_syntax::ast::TypeRole::Typedef(Some((ts, _))) => Some(*ts),
+        _ => None,
+    };
+    ref_sym == Some(type_sym)
 }
 
 /// Validates and instantiates a `LIKE data-name [(delta)]` entry (`syn_definition/0061`).
@@ -3047,32 +3083,42 @@ fn compute_entry_dims(
     (dims, mult)
 }
 
+/// Symbol, hierarchy, and visibility metadata for registering a named data item.
+struct DataSymbolRegistration<'a> {
+    /// Item symbol.
+    sym: SymbolId,
+    /// Allocated [`DataItemId`].
+    item_id: DataItemId,
+    /// Optional parent group [`DataItemId`].
+    parent_id: Option<DataItemId>,
+    /// Ancestor qualifier chain.
+    qualifiers: &'a [SymbolId],
+    /// Effective `GLOBAL` visibility.
+    visibility: GlobalVisibility,
+    /// Entry span.
+    span: SourceSpan,
+}
+
 /// Checks `-Wredefinition` and `TALLY`/custom-register rules when registering a named data item.
 ///
 /// # Arguments
 ///
-/// * `sym` - Item symbol.
-/// * `item_id` - Allocated [`DataItemId`].
-/// * `parent_id` - Optional parent group [`DataItemId`].
-/// * `qualifiers` - Ancestor qualifier chain.
-/// * `visibility` - Effective `GLOBAL` visibility.
-/// * `span` - Entry span.
+/// * `reg` - Symbol, hierarchy, and visibility metadata.
 /// * `out` - Output [`SolvedDataLayout`].
 /// * `ctx` - Layout context.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Bundles symbol, hierarchy, visibility, and layout state for redefinition checking."
-)]
 fn check_and_register_data_symbol(
-    sym: SymbolId,
-    item_id: DataItemId,
-    parent_id: Option<DataItemId>,
-    qualifiers: &[SymbolId],
-    visibility: GlobalVisibility,
-    span: SourceSpan,
+    reg: &DataSymbolRegistration<'_>,
     out: &SolvedDataLayout,
     ctx: &mut SectionLayoutCtx<'_>,
 ) {
+    let DataSymbolRegistration {
+        sym,
+        item_id,
+        parent_id,
+        qualifiers,
+        visibility,
+        span,
+    } = *reg;
     let canon = ctx.interner.resolve_canonical(sym).unwrap_or("");
     let is_custom_reg = ctx.dialect.custom_registers.contains(canon);
     if canon == "TALLY"
@@ -3179,12 +3225,14 @@ fn record_data_item(
     };
     if let Some(sym) = item_name {
         check_and_register_data_symbol(
-            sym,
-            item_id,
-            parent_id,
-            &qualifiers,
-            visibility,
-            entry.span,
+            &DataSymbolRegistration {
+                sym,
+                item_id,
+                parent_id,
+                qualifiers: &qualifiers,
+                visibility,
+                span: entry.span,
+            },
             out,
             ctx,
         );
@@ -5123,10 +5171,6 @@ fn eval_const_int_primary(
 /// * `stack` - Currently open [`AncestorFrame`] stack.
 /// * `out` - Partial [`SolvedDataLayout`].
 /// * `ctx` - Layout context.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Handles NEXT, START OF, LENGTH OF, string `&` concatenation, and 78 vs 01 arithmetic precedence."
-)]
 fn eval_constant_value_clause(
     entry: &DataEntry,
     vc: &ValueClause,
@@ -5170,6 +5214,79 @@ fn eval_constant_value_clause(
         }
     }
 
+    let toks =
+        tokenize_constant_value_clause(entry, vc, const_orig, last_data_item, stack, out, ctx)?;
+
+    if toks
+        .iter()
+        .any(|t| matches!(t, ConstExprTok::Concat | ConstExprTok::Bytes(_)))
+    {
+        let mut buf = Vec::new();
+        for tok in &toks {
+            match tok {
+                ConstExprTok::Bytes(b) => buf.extend_from_slice(b),
+                ConstExprTok::Concat | ConstExprTok::Sub => {}
+                _ => return None,
+            }
+        }
+        return Some(HirConstValue::Bytes(buf));
+    }
+
+    let mut pos = 0_usize;
+    let is_78 = entry.level == LevelNumber::Constant78;
+    let val = eval_const_int_expr(&toks, &mut pos, is_78)?;
+    let abs_str = val.unsigned_abs().to_string();
+    let text = ctx.interner.intern(&abs_str).ok()?;
+    let sign = if val < 0 {
+        HirDecimalSign::Negative
+    } else {
+        HirDecimalSign::UnsignedOrEmbedded
+    };
+    Some(HirConstValue::Decimal {
+        text,
+        scale: ScaleFactor::ZERO,
+        sign,
+    })
+}
+
+/// Maps an arithmetic, concatenation, or parenthesis token string to [`ConstExprTok`].
+///
+/// # Arguments
+///
+/// * `canon` - Canonicalized uppercase token text.
+fn operator_const_expr_tok(canon: &str) -> Option<ConstExprTok> {
+    match canon {
+        "+" => Some(ConstExprTok::Add),
+        "-" => Some(ConstExprTok::Sub),
+        "*" => Some(ConstExprTok::Mul),
+        "/" => Some(ConstExprTok::Div),
+        "&" => Some(ConstExprTok::Concat),
+        "(" => Some(ConstExprTok::LParen),
+        ")" => Some(ConstExprTok::RParen),
+        _ => None,
+    }
+}
+
+/// Tokenizes a multi-atom constant [`ValueClause`] into [`ConstExprTok`] items.
+///
+/// # Arguments
+///
+/// * `entry` - Constant [`DataEntry`].
+/// * `vc` - Parsed [`ValueClause`].
+/// * `const_orig` - Original-case constant name.
+/// * `last_data_item` - Preceding data item in the active section.
+/// * `stack` - Currently open [`AncestorFrame`] stack.
+/// * `out` - Partial [`SolvedDataLayout`].
+/// * `ctx` - Layout context.
+fn tokenize_constant_value_clause(
+    entry: &DataEntry,
+    vc: &ValueClause,
+    const_orig: &str,
+    last_data_item: Option<DataItemId>,
+    stack: &[AncestorFrame],
+    out: &SolvedDataLayout,
+    ctx: &mut SectionLayoutCtx<'_>,
+) -> Option<Vec<ConstExprTok>> {
     let mut toks = Vec::with_capacity(vc.values.len());
     let mut idx = 0_usize;
     while let Some(vr) = vc.values.get(idx) {
@@ -5207,100 +5324,68 @@ fn eval_constant_value_clause(
                     .resolve_canonical(*sym)
                     .unwrap_or("")
                     .to_owned();
-                match canon.as_str() {
-                    "+" => toks.push(ConstExprTok::Add),
-                    "-" => toks.push(ConstExprTok::Sub),
-                    "*" => toks.push(ConstExprTok::Mul),
-                    "/" => toks.push(ConstExprTok::Div),
-                    "&" => toks.push(ConstExprTok::Concat),
-                    "(" => toks.push(ConstExprTok::LParen),
-                    ")" => toks.push(ConstExprTok::RParen),
-                    "NEXT" => {
-                        let off = eval_const_next_offset(
-                            const_orig,
-                            entry.span,
-                            last_data_item,
-                            out,
-                            ctx,
-                        )?;
-                        toks.push(ConstExprTok::Int(i128::from(off)));
-                    }
-                    "START" => {
-                        let next_vr = vc.values.get(idx + 1)?;
-                        let ValueAtom::Identifier(tsym) = next_vr.low else {
-                            return None;
-                        };
-                        idx += 1;
-                        let off = eval_const_start_of(const_orig, tsym, entry.span, out, ctx)?;
-                        toks.push(ConstExprTok::Int(i128::from(off)));
-                    }
-                    "LENGTH" => {
-                        let next_vr = vc.values.get(idx + 1)?;
-                        let ValueAtom::Identifier(tsym) = next_vr.low else {
-                            return None;
-                        };
-                        idx += 1;
-                        let len_val =
-                            eval_const_length_of(const_orig, tsym, entry.span, stack, out, ctx)?;
-                        toks.push(ConstExprTok::Int(len_val));
-                    }
-                    _ => match ctx.symtab.resolve_symbol_silent(ctx.scope, *sym, &[]) {
-                        Some(ResolvedSymbol::Constant(HirConstValue::Bytes(b))) => {
-                            toks.push(ConstExprTok::Bytes(b));
+                if let Some(op) = operator_const_expr_tok(&canon) {
+                    toks.push(op);
+                } else {
+                    match canon.as_str() {
+                        "NEXT" => {
+                            let off = eval_const_next_offset(
+                                const_orig,
+                                entry.span,
+                                last_data_item,
+                                out,
+                                ctx,
+                            )?;
+                            toks.push(ConstExprTok::Int(i128::from(off)));
                         }
-                        Some(ResolvedSymbol::Constant(HirConstValue::Decimal {
-                            text,
-                            sign,
-                            ..
-                        })) => {
-                            let txt = ctx.interner.resolve_original(text).unwrap_or("0");
-                            let mag = parse_truncated_i128(txt)?;
-                            let signed = if sign == HirDecimalSign::Negative {
-                                -mag
-                            } else {
-                                mag
+                        "START" => {
+                            let next_vr = vc.values.get(idx + 1)?;
+                            let ValueAtom::Identifier(tsym) = next_vr.low else {
+                                return None;
                             };
-                            toks.push(ConstExprTok::Int(signed));
+                            idx += 1;
+                            let off = eval_const_start_of(const_orig, tsym, entry.span, out, ctx)?;
+                            toks.push(ConstExprTok::Int(i128::from(off)));
                         }
-                        _ => return None,
-                    },
+                        "LENGTH" => {
+                            let next_vr = vc.values.get(idx + 1)?;
+                            let ValueAtom::Identifier(tsym) = next_vr.low else {
+                                return None;
+                            };
+                            idx += 1;
+                            let len_val = eval_const_length_of(
+                                const_orig, tsym, entry.span, stack, out, ctx,
+                            )?;
+                            toks.push(ConstExprTok::Int(len_val));
+                        }
+                        _ => match ctx.symtab.resolve_symbol_silent(ctx.scope, *sym, &[]) {
+                            Some(ResolvedSymbol::Constant(HirConstValue::Bytes(b))) => {
+                                toks.push(ConstExprTok::Bytes(b));
+                            }
+                            Some(ResolvedSymbol::Constant(HirConstValue::Decimal {
+                                text,
+                                sign,
+                                ..
+                            })) => {
+                                let txt = ctx.interner.resolve_original(text).unwrap_or("0");
+                                let mag = parse_truncated_i128(txt)?;
+                                let signed = if sign == HirDecimalSign::Negative {
+                                    -mag
+                                } else {
+                                    mag
+                                };
+                                toks.push(ConstExprTok::Int(signed));
+                            }
+                            _ => return None,
+                        },
+                    }
                 }
             }
             ValueAtom::Figurative(_) => return None,
         }
         idx += 1;
     }
-
-    if toks
-        .iter()
-        .any(|t| matches!(t, ConstExprTok::Concat | ConstExprTok::Bytes(_)))
-    {
-        let mut buf = Vec::new();
-        for tok in &toks {
-            match tok {
-                ConstExprTok::Bytes(b) => buf.extend_from_slice(b),
-                ConstExprTok::Concat | ConstExprTok::Sub => {}
-                _ => return None,
-            }
-        }
-        return Some(HirConstValue::Bytes(buf));
-    }
-
-    let mut pos = 0_usize;
-    let is_78 = entry.level == LevelNumber::Constant78;
-    let val = eval_const_int_expr(&toks, &mut pos, is_78)?;
-    let abs_str = val.unsigned_abs().to_string();
-    let text = ctx.interner.intern(&abs_str).ok()?;
-    let sign = if val < 0 {
-        HirDecimalSign::Negative
-    } else {
-        HirDecimalSign::UnsignedOrEmbedded
-    };
-    Some(HirConstValue::Decimal {
-        text,
-        scale: ScaleFactor::ZERO,
-        sign,
-    })
+    Some(toks)
 }
 
 /// Validates and registers a level-`78` or `01 CONSTANT` compile-time constant entry.
@@ -6323,34 +6408,43 @@ fn check_range_ordering(
     }
 }
 
+/// Resolved `OCCURS DEPENDING ON` binding coordinates for [`validate_and_bind_odo_object`].
+struct OdoObjectBinding {
+    /// Owning `OCCURS` table item identifier.
+    table_id: DataItemId,
+    /// Dimension index inside `table_id`.
+    dim_idx: usize,
+    /// Resolved `DEPENDING ON` object item identifier.
+    odo_id: DataItemId,
+    /// Unqualified symbol of the `DEPENDING ON` object.
+    base: SymbolId,
+    /// Source span of the `DEPENDING ON` reference.
+    dep_sp: SourceSpan,
+}
+
 /// Validates a resolved `OCCURS DEPENDING ON` object item and propagates it across `out.items`.
 ///
 /// # Arguments
 ///
 /// * `out` - Mutable [`SolvedDataLayout`].
-/// * `table_id` - Owning `OCCURS` table item identifier.
-/// * `dim_idx` - Dimension index inside `table_id`.
-/// * `odo_id` - Resolved `DEPENDING ON` object item identifier.
-/// * `base` - Unqualified symbol of the `DEPENDING ON` object.
-/// * `dep_sp` - Source span of the `DEPENDING ON` reference.
+/// * `binding` - Resolved `DEPENDING ON` coordinates.
 /// * `dialect` - Active [`DialectConfig`].
 /// * `interner` - Symbol interner.
 /// * `sink` - Diagnostic sink.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Forwards resolved ODO binding coordinates and diagnostic context directly."
-)]
 fn validate_and_bind_odo_object(
     out: &mut SolvedDataLayout,
-    table_id: DataItemId,
-    dim_idx: usize,
-    odo_id: DataItemId,
-    base: SymbolId,
-    dep_sp: SourceSpan,
+    binding: &OdoObjectBinding,
     dialect: &DialectConfig,
     interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
 ) {
+    let OdoObjectBinding {
+        table_id,
+        dim_idx,
+        odo_id,
+        base,
+        dep_sp,
+    } = *binding;
     let allow_float_odo = matches!(
         dialect.base_dialect,
         Dialect::Gnu | Dialect::Default | Dialect::Acu | Dialect::MicroFocus
@@ -6439,7 +6533,17 @@ fn resolve_odo_targets(
             match symtab.resolve_symbol(scope, base, quals, dep_sp, interner, sink) {
                 Some(ResolvedSymbol::DataItem(odo_id)) => {
                     validate_and_bind_odo_object(
-                        out, table_id, dim_idx, odo_id, base, dep_sp, dialect, interner, sink,
+                        out,
+                        &OdoObjectBinding {
+                            table_id,
+                            dim_idx,
+                            odo_id,
+                            base,
+                            dep_sp,
+                        },
+                        dialect,
+                        interner,
+                        sink,
                     );
                 }
                 Some(ResolvedSymbol::Condition88(_)) => {
@@ -7083,6 +7187,10 @@ mod tests {
     ///
     /// * `src` - Free-form COBOL source text.
     /// * `dcfg` - Active [`DialectConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`coblang_common::CoblangError`] if preprocessing, parsing, or warning flag setup fails.
     fn solve_src(src: &str, dcfg: &DialectConfig) -> Result<(SolvedDataLayout, Vec<String>)> {
         let mut sm = SourceMap::new();
         let mut interner = SymbolInterner::new();
@@ -8577,69 +8685,23 @@ LOCAL-STORAGE SECTION.
     /// * `sp` - Synthetic [`SourceSpan`].
     fn exercise_unit_typedef_and_like_edges(sp: SourceSpan) {
         let mut int = SymbolInterner::new();
-        let s_td = lsym(&mut int, "TD-B");
-        let s_bad_al = lsym(&mut int, "TD-BAD-AL");
-        let s_undef = lsym(&mut int, "NO-TD");
-        let s_i1 = lsym(&mut int, "I-1");
-        let s_i2 = lsym(&mut int, "I-2");
-        let s_i3 = lsym(&mut int, "I-3");
-        let p_x4 = lsym(&mut int, "X(4)");
-        let p_a3 = lsym(&mut int, "A(3)");
-        let p_s92 = lsym(&mut int, "S99");
-
-        let mut td77 = mk_syn_entry(LevelNumber::Independent77, DataEntryName::Named(s_td), sp);
-        td77.flags.type_role = coblang_syntax::ast::TypeRole::Typedef(None);
-        td77.picture = Some((p_x4, sp));
-        let sub77 = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
-        let mut td5 = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
-        td5.flags.type_role = coblang_syntax::ast::TypeRole::Typedef(None);
-        td5.picture = Some((p_x4, sp));
-        let mut bad_al = mk_syn_entry(
-            LevelNumber::Hierarchy(1),
-            DataEntryName::Named(s_bad_al),
+        let mut ws = build_unit_typedef_error_entries(sp, &mut int);
+        let pic_alpha4 = lsym(&mut int, "X(4)");
+        let pic_letters3 = lsym(&mut int, "A(3)");
+        let pic_signed92 = lsym(&mut int, "S99");
+        append_unit_like_entries(
+            &mut ws,
+            (pic_alpha4, pic_letters3, pic_signed92),
             sp,
+            &mut int,
         );
-        bad_al.flags.type_role = coblang_syntax::ast::TypeRole::Typedef(Some((
-            s_undef,
-            coblang_syntax::ast::TypeInstanceSyntax::UsageKeyword,
-        )));
 
-        let mut u_inst = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Named(s_i1), sp);
-        u_inst.flags.type_role = coblang_syntax::ast::TypeRole::TypeInstance {
-            type_sym: s_td,
-            syntax: coblang_syntax::ast::TypeInstanceSyntax::UsageKeyword,
-        };
-        u_inst.picture = Some((p_x4, sp));
-        let bad_sub = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
-
-        let mut t_inst = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Named(s_i2), sp);
-        t_inst.flags.type_role = coblang_syntax::ast::TypeRole::TypeInstance {
-            type_sym: s_td,
-            syntax: coblang_syntax::ast::TypeInstanceSyntax::TypeKeyword,
-        };
-        t_inst.usage = Some(UsageKind::Display);
-
-        let mut g_td = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Named(s_i3), sp);
-        g_td.flags.type_role = coblang_syntax::ast::TypeRole::Typedef(None);
-        let mut g_ch = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
-        g_ch.picture = Some((p_x4, sp));
-        let mut top48 = mk_syn_entry(LevelNumber::Hierarchy(48), DataEntryName::Filler, sp);
-        top48.flags.type_role = coblang_syntax::ast::TypeRole::TypeInstance {
-            type_sym: s_i3,
-            syntax: coblang_syntax::ast::TypeInstanceSyntax::UsageKeyword,
-        };
-
-        let mut ws = vec![
-            td77, sub77, td5, bad_al, u_inst, bad_sub, t_inst, g_td, g_ch, top48,
-        ];
-        append_unit_like_entries(&mut ws, (p_x4, p_a3, p_s92), sp, &mut int);
-
-        let s_fd = lsym(&mut int, "FD-G");
-        let s_bx = lsym(&mut int, "BASE-X");
+        let file_glb_sym = lsym(&mut int, "FD-G");
+        let base_chr_sym = lsym(&mut int, "BASE-X");
         let fd_r = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Filler, sp);
         let mut fd_l = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
         fd_l.flags.type_role = coblang_syntax::ast::TypeRole::Like {
-            path: vec![s_bx],
+            path: vec![base_chr_sym],
             length_delta: 0,
         };
         let mut data = DataDivision {
@@ -8648,7 +8710,7 @@ LOCAL-STORAGE SECTION.
         };
         data.file_section.push(coblang_syntax::ast::FdSdEntry {
             kind: coblang_syntax::ast::FdOrSd::Fd,
-            file_name: s_fd,
+            file_name: file_glb_sym,
             external: ExternalLinkage::Internal,
             global: GlobalVisibility::Global,
             record_size: None,
@@ -8704,12 +8766,92 @@ LOCAL-STORAGE SECTION.
         }
     }
 
+    /// Builds synthetic `TYPEDEF` and `TYPE`/`USAGE` clause-error working-storage entries.
+    ///
+    /// # Arguments
+    ///
+    /// * `sp` - Synthetic [`SourceSpan`].
+    /// * `int` - Mutable [`SymbolInterner`].
+    fn build_unit_typedef_error_entries(
+        sp: SourceSpan,
+        int: &mut SymbolInterner,
+    ) -> Vec<DataEntry> {
+        let sym_typedef = lsym(int, "TD-B");
+        let sym_bad_alias = lsym(int, "TD-BAD-AL");
+        let sym_missing = lsym(int, "NO-TD");
+        let inst_usage_sym = lsym(int, "I-1");
+        let inst_type_sym = lsym(int, "I-2");
+        let grp_td_sym = lsym(int, "I-3");
+        let pic_alpha4 = lsym(int, "X(4)");
+
+        let mut td77 = mk_syn_entry(
+            LevelNumber::Independent77,
+            DataEntryName::Named(sym_typedef),
+            sp,
+        );
+        td77.flags.type_role = coblang_syntax::ast::TypeRole::Typedef(None);
+        td77.picture = Some((pic_alpha4, sp));
+        let sub77 = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
+        let mut td5 = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
+        td5.flags.type_role = coblang_syntax::ast::TypeRole::Typedef(None);
+        td5.picture = Some((pic_alpha4, sp));
+        let mut bad_al = mk_syn_entry(
+            LevelNumber::Hierarchy(1),
+            DataEntryName::Named(sym_bad_alias),
+            sp,
+        );
+        bad_al.flags.type_role = coblang_syntax::ast::TypeRole::Typedef(Some((
+            sym_missing,
+            coblang_syntax::ast::TypeInstanceSyntax::UsageKeyword,
+        )));
+
+        let mut u_inst = mk_syn_entry(
+            LevelNumber::Hierarchy(1),
+            DataEntryName::Named(inst_usage_sym),
+            sp,
+        );
+        u_inst.flags.type_role = coblang_syntax::ast::TypeRole::TypeInstance {
+            type_sym: sym_typedef,
+            syntax: coblang_syntax::ast::TypeInstanceSyntax::UsageKeyword,
+        };
+        u_inst.picture = Some((pic_alpha4, sp));
+        let bad_sub = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
+
+        let mut t_inst = mk_syn_entry(
+            LevelNumber::Hierarchy(1),
+            DataEntryName::Named(inst_type_sym),
+            sp,
+        );
+        t_inst.flags.type_role = coblang_syntax::ast::TypeRole::TypeInstance {
+            type_sym: sym_typedef,
+            syntax: coblang_syntax::ast::TypeInstanceSyntax::TypeKeyword,
+        };
+        t_inst.usage = Some(UsageKind::Display);
+
+        let mut g_td = mk_syn_entry(
+            LevelNumber::Hierarchy(1),
+            DataEntryName::Named(grp_td_sym),
+            sp,
+        );
+        g_td.flags.type_role = coblang_syntax::ast::TypeRole::Typedef(None);
+        let mut g_ch = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
+        g_ch.picture = Some((pic_alpha4, sp));
+        let mut top48 = mk_syn_entry(LevelNumber::Hierarchy(48), DataEntryName::Filler, sp);
+        top48.flags.type_role = coblang_syntax::ast::TypeRole::TypeInstance {
+            type_sym: grp_td_sym,
+            syntax: coblang_syntax::ast::TypeInstanceSyntax::UsageKeyword,
+        };
+        vec![
+            td77, sub77, td5, bad_al, u_inst, bad_sub, t_inst, g_td, g_ch, top48,
+        ]
+    }
+
     /// Appends `LIKE` entries covering `01`, `77`, `05`, `OCCURS` parent, `GLOBAL`, `REDEFINES`, and value-fit edges.
     ///
     /// # Arguments
     ///
     /// * `ws` - Working-storage entry vector.
-    /// * `pics` - `(p_x4, p_a3, p_s92)` picture symbols.
+    /// * `pics` - `(pic_alpha4, pic_letters3, pic_signed92)` picture symbols.
     /// * `sp` - Synthetic [`SourceSpan`].
     /// * `int` - Mutable [`SymbolInterner`].
     fn append_unit_like_entries(
@@ -8718,34 +8860,34 @@ LOCAL-STORAGE SECTION.
         sp: SourceSpan,
         int: &mut SymbolInterner,
     ) {
-        let (p_x4, p_a3, p_s92) = pics;
-        let s_bg = lsym(int, "BASE-G");
-        let s_bx = lsym(int, "BASE-X");
-        let s_ba = lsym(int, "BASE-A");
-        let s_b9 = lsym(int, "BASE-9");
-        let s_bp = lsym(int, "BASE-P");
-        let s_c88 = lsym(int, "C-88");
+        let (pic_alpha4, pic_letters3, pic_signed92) = pics;
+        let sym_grp = lsym(int, "BASE-G");
+        let sym_chr = lsym(int, "BASE-X");
+        let sym_let = lsym(int, "BASE-A");
+        let sym_num = lsym(int, "BASE-9");
+        let sym_ptr = lsym(int, "BASE-P");
+        let sym_c88 = lsym(int, "C-88");
 
-        let mut bg = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Named(s_bg), sp);
-        bg.flags.global = GlobalVisibility::Global;
-        let mut bx = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Named(s_bx), sp);
-        bx.picture = Some((p_x4, sp));
-        let mut c88 = mk_syn_entry(LevelNumber::Condition88, DataEntryName::Named(s_c88), sp);
-        c88.value = Some(mk_vc(
+        let mut grp_e = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Named(sym_grp), sp);
+        grp_e.flags.global = GlobalVisibility::Global;
+        let mut chr_e = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Named(sym_chr), sp);
+        chr_e.picture = Some((pic_alpha4, sp));
+        let mut c88_e = mk_syn_entry(LevelNumber::Condition88, DataEntryName::Named(sym_c88), sp);
+        c88_e.value = Some(mk_vc(
             vec![ValueAtom::Figurative(FigurativeValue::Space)],
             sp,
         ));
-        let mut ba = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Named(s_ba), sp);
-        ba.picture = Some((p_a3, sp));
-        let mut b9 = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Named(s_b9), sp);
-        b9.picture = Some((p_s92, sp));
-        b9.value = Some(mk_vc(vec![ValueAtom::Integer(lsym(int, "+5"))], sp));
-        let mut b_fit0 = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
-        b_fit0.picture = Some((lsym(int, "9"), sp));
-        b_fit0.value = Some(mk_vc(vec![ValueAtom::Integer(lsym(int, "05"))], sp));
-        let mut b_fita = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
-        b_fita.picture = Some((lsym(int, "99"), sp));
-        b_fita.value = Some(mk_vc(
+        let mut let_e = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Named(sym_let), sp);
+        let_e.picture = Some((pic_letters3, sp));
+        let mut num_e = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Named(sym_num), sp);
+        num_e.picture = Some((pic_signed92, sp));
+        num_e.value = Some(mk_vc(vec![ValueAtom::Integer(lsym(int, "+5"))], sp));
+        let mut fit_zero = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
+        fit_zero.picture = Some((lsym(int, "9"), sp));
+        fit_zero.value = Some(mk_vc(vec![ValueAtom::Integer(lsym(int, "05"))], sp));
+        let mut fit_nondig = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
+        fit_nondig.picture = Some((lsym(int, "99"), sp));
+        fit_nondig.value = Some(mk_vc(
             vec![ValueAtom::Decimal {
                 digits: lsym(int, "1A"),
                 scale: ScaleFactor::ZERO,
@@ -8753,9 +8895,37 @@ LOCAL-STORAGE SECTION.
             }],
             sp,
         ));
-        let mut bp = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Named(s_bp), sp);
-        bp.usage = Some(UsageKind::Pointer);
+        let mut ptr_e = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Named(sym_ptr), sp);
+        ptr_e.usage = Some(UsageKind::Pointer);
+        ws.extend([
+            grp_e, chr_e, c88_e, let_e, num_e, fit_zero, fit_nondig, ptr_e,
+        ]);
+        append_unit_like_instances(
+            ws,
+            (sym_grp, sym_chr, sym_let, sym_num, sym_ptr, sym_c88),
+            pic_alpha4,
+            sp,
+            int,
+        );
+    }
 
+    /// Appends `TypeRole::Like` instance entries onto `ws`.
+    ///
+    /// # Arguments
+    ///
+    /// * `ws` - Working-storage entry vector.
+    /// * `targets` - `(sym_grp, sym_chr, sym_let, sym_num, sym_ptr, sym_c88)` target symbols.
+    /// * `pic_alpha4` - `"X(4)"` picture symbol.
+    /// * `sp` - Synthetic [`SourceSpan`].
+    /// * `int` - Mutable [`SymbolInterner`].
+    fn append_unit_like_instances(
+        ws: &mut Vec<DataEntry>,
+        targets: (SymbolId, SymbolId, SymbolId, SymbolId, SymbolId, SymbolId),
+        pic_alpha4: SymbolId,
+        sp: SourceSpan,
+        int: &mut SymbolInterner,
+    ) {
+        let (sym_grp, sym_chr, sym_let, sym_num, sym_ptr, sym_c88) = targets;
         let mk_like = |lvl: LevelNumber, nm: DataEntryName, path: Vec<SymbolId>, delta: i32| {
             let mut e = mk_syn_entry(lvl, nm, sp);
             e.flags.type_role = coblang_syntax::ast::TypeRole::Like {
@@ -8776,49 +8946,40 @@ LOCAL-STORAGE SECTION.
         });
         let sub_g = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
         let mut sub_l = mk_syn_entry(LevelNumber::Hierarchy(10), DataEntryName::Filler, sp);
-        sub_l.picture = Some((p_x4, sp));
+        sub_l.picture = Some((pic_alpha4, sp));
         let s_l5 = lsym(int, "L5-B");
-        let mut l5_b = mk_like(
+        let mut l5_base = mk_like(
             LevelNumber::Hierarchy(5),
             DataEntryName::Named(s_l5),
-            vec![s_ba],
+            vec![sym_let],
             1,
         );
-        l5_b.flags.global = GlobalVisibility::Global;
-        let mut l5_rs = mk_like(
+        l5_base.flags.global = GlobalVisibility::Global;
+        let mut l5_smaller = mk_like(
             LevelNumber::Hierarchy(5),
             DataEntryName::Filler,
-            vec![s_ba],
+            vec![sym_let],
             -1,
         );
-        l5_rs.redefines = Some(s_l5);
-        let mut l5_rl = mk_like(
+        l5_smaller.redefines = Some(s_l5);
+        let mut l5_larger = mk_like(
             LevelNumber::Hierarchy(5),
             DataEntryName::Filler,
-            vec![s_b9],
+            vec![sym_num],
             4,
         );
-        l5_rl.redefines = Some(s_l5);
-
+        l5_larger.redefines = Some(s_l5);
         ws.extend([
-            bg,
-            bx,
-            c88,
-            ba,
-            b9,
-            b_fit0,
-            b_fita,
-            bp,
             mk_like(
                 LevelNumber::Hierarchy(1),
                 DataEntryName::Named(lsym(int, "L01")),
-                vec![s_bg],
+                vec![sym_grp],
                 2,
             ),
             mk_like(
                 LevelNumber::Independent77,
                 DataEntryName::Named(lsym(int, "L77")),
-                vec![s_bx],
+                vec![sym_chr],
                 -1,
             ),
             mk_like(
@@ -8830,19 +8991,19 @@ LOCAL-STORAGE SECTION.
             mk_like(
                 LevelNumber::Hierarchy(1),
                 DataEntryName::Filler,
-                vec![s_c88],
+                vec![sym_c88],
                 0,
             ),
             occ_host,
             sub_g,
             sub_l,
-            l5_b,
-            l5_rs,
-            l5_rl,
+            l5_base,
+            l5_smaller,
+            l5_larger,
             mk_like(
                 LevelNumber::Hierarchy(5),
                 DataEntryName::Filler,
-                vec![s_bp],
+                vec![sym_ptr],
                 0,
             ),
         ]);
@@ -8859,27 +9020,27 @@ LOCAL-STORAGE SECTION.
         let s_num = lsym(&mut int, "LEN-N");
         let s_txt = lsym(&mut int, "LEN-T");
         let s_undef = lsym(&mut int, "NO-L");
-        let p_94 = lsym(&mut int, "9(4)");
-        let p_x1 = lsym(&mut int, "X");
-        let p_x4 = lsym(&mut int, "X(4)");
-        let p_91 = lsym(&mut int, "9");
-        let p_92 = lsym(&mut int, "99");
-        let p_v9 = lsym(&mut int, "V9");
+        let pic_num4 = lsym(&mut int, "9(4)");
+        let pic_chr1 = lsym(&mut int, "X");
+        let pic_chr4 = lsym(&mut int, "X(4)");
+        let pic_dig1 = lsym(&mut int, "9");
+        let pic_dig2 = lsym(&mut int, "99");
+        let pic_frac = lsym(&mut int, "V9");
         let p_lx = lsym(&mut int, "LX(4)");
         let p_lx_lo = lsym(&mut int, "lx(4)");
 
         let mut ws = Vec::new();
         let mut n_it = mk_syn_entry(LevelNumber::Independent77, DataEntryName::Named(s_num), sp);
-        n_it.picture = Some((p_94, sp));
+        n_it.picture = Some((pic_num4, sp));
         let mut t_it = mk_syn_entry(LevelNumber::Independent77, DataEntryName::Named(s_txt), sp);
-        t_it.picture = Some((p_x4, sp));
+        t_it.picture = Some((pic_chr4, sp));
 
         let mut dep_no_l = mk_syn_entry(LevelNumber::Independent77, DataEntryName::Filler, sp);
         dep_no_l.picture = Some((lsym(&mut int, "X(L)"), sp));
         dep_no_l.flags.pic_depending_on = Some((vec![s_num], sp));
 
         let mut dep_occ = mk_syn_entry(LevelNumber::Independent77, DataEntryName::Filler, sp);
-        dep_occ.picture = Some((p_x4, sp));
+        dep_occ.picture = Some((pic_chr4, sp));
         dep_occ.flags.pic_depending_on = Some((vec![s_num], sp));
         dep_occ.occurs = Some(OccursClause {
             min: 1,
@@ -8927,7 +9088,12 @@ LOCAL-STORAGE SECTION.
             ws.push(e);
         }
 
-        append_unit_group_usages_and_misc(&mut ws, (p_x1, p_x4, p_91, p_92, p_v9), sp, &mut int);
+        append_unit_group_usages_and_misc(
+            &mut ws,
+            (pic_chr1, pic_chr4, pic_dig1, pic_dig2, pic_frac),
+            sp,
+            &mut int,
+        );
 
         let data = DataDivision {
             working_storage: ws,
@@ -8952,7 +9118,7 @@ LOCAL-STORAGE SECTION.
     /// # Arguments
     ///
     /// * `ws` - Working-storage entry vector.
-    /// * `pics` - `(p_x1, p_x4, p_91, p_92, p_v9)` symbols.
+    /// * `pics` - `(pic_chr1, pic_chr4, pic_dig1, pic_dig2, pic_frac)` symbols.
     /// * `sp` - Synthetic [`SourceSpan`].
     /// * `int` - Mutable [`SymbolInterner`].
     fn append_unit_group_usages_and_misc(
@@ -8961,7 +9127,7 @@ LOCAL-STORAGE SECTION.
         sp: SourceSpan,
         int: &mut SymbolInterner,
     ) {
-        let (p_x1, p_x4, p_91, p_92, p_v9) = pics;
+        let (pic_chr1, pic_chr4, pic_dig1, pic_dig2, pic_frac) = pics;
         for u in [
             UsageKind::Display,
             UsageKind::Display1,
@@ -8994,7 +9160,7 @@ LOCAL-STORAGE SECTION.
             g.usage = Some(u.clone());
             let mut c_ok = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
             c_ok.usage = Some(u.clone());
-            c_ok.picture = Some((p_x1, sp));
+            c_ok.picture = Some((pic_chr1, sp));
             let mut c_bad = mk_syn_entry(
                 LevelNumber::Hierarchy(5),
                 DataEntryName::Named(lsym(int, "CU")),
@@ -9005,30 +9171,54 @@ LOCAL-STORAGE SECTION.
             } else {
                 UsageKind::Display
             });
-            c_bad.picture = Some((p_91, sp));
+            c_bad.picture = Some((pic_dig1, sp));
             ws.extend([g, c_ok, c_bad]);
         }
+        append_unit_any_len_odo_and_pic_const(
+            ws,
+            (pic_chr1, pic_chr4, pic_dig1, pic_dig2, pic_frac),
+            sp,
+            int,
+        );
+    }
+
+    /// Appends pointer-group children, `CRT STATUS`, `ANY LENGTH`/`NUMERIC`, float ODO, and `PIC (K-STR)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `ws` - Working-storage entry vector.
+    /// * `pics` - `(pic_chr1, pic_chr4, pic_dig1, pic_dig2, pic_frac)` symbols.
+    /// * `sp` - Synthetic [`SourceSpan`].
+    /// * `int` - Mutable [`SymbolInterner`].
+    fn append_unit_any_len_odo_and_pic_const(
+        ws: &mut Vec<DataEntry>,
+        pics: (SymbolId, SymbolId, SymbolId, SymbolId, SymbolId),
+        sp: SourceSpan,
+        int: &mut SymbolInterner,
+    ) {
+        let (pic_chr1, pic_chr4, pic_dig1, pic_dig2, pic_frac) = pics;
         let mut pg = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Filler, sp);
         pg.usage = Some(UsageKind::Pointer);
         let mut pc1 = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
-        pc1.picture = Some((p_x4, sp));
+        pc1.picture = Some((pic_chr4, sp));
         let mut pc2 = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
-        pc2.picture = Some((p_92, sp));
-        ws.extend([pg, pc1, pc2]);
-
+        pc2.picture = Some((pic_dig2, sp));
         let mut crt = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Filler, sp);
-        crt.picture = Some((p_x4, sp));
+        crt.picture = Some((pic_chr4, sp));
         crt.flags.special_names_role = Some(coblang_syntax::ast::SpecialNamesDataRole::CrtStatus);
-        ws.push(crt);
+        ws.extend([pg, pc1, pc2, crt]);
 
         for (mode, pic) in [
-            (coblang_syntax::ast::LengthVariability::DynamicLength, p_x1),
-            (coblang_syntax::ast::LengthVariability::AnyLength, p_x1),
-            (coblang_syntax::ast::LengthVariability::AnyLength, p_x4),
-            (coblang_syntax::ast::LengthVariability::AnyLength, p_91),
-            (coblang_syntax::ast::LengthVariability::AnyNumeric, p_91),
-            (coblang_syntax::ast::LengthVariability::AnyNumeric, p_92),
-            (coblang_syntax::ast::LengthVariability::AnyNumeric, p_v9),
+            (
+                coblang_syntax::ast::LengthVariability::DynamicLength,
+                pic_chr1,
+            ),
+            (coblang_syntax::ast::LengthVariability::AnyLength, pic_chr1),
+            (coblang_syntax::ast::LengthVariability::AnyLength, pic_chr4),
+            (coblang_syntax::ast::LengthVariability::AnyLength, pic_dig1),
+            (coblang_syntax::ast::LengthVariability::AnyNumeric, pic_dig1),
+            (coblang_syntax::ast::LengthVariability::AnyNumeric, pic_dig2),
+            (coblang_syntax::ast::LengthVariability::AnyNumeric, pic_frac),
         ] {
             let mut e = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Filler, sp);
             e.picture = Some((pic, sp));
@@ -9049,7 +9239,7 @@ LOCAL-STORAGE SECTION.
         flt_i.usage = Some(UsageKind::FloatShort);
         let odo_h = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Filler, sp);
         let mut odo_c = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
-        odo_c.picture = Some((p_x1, sp));
+        odo_c.picture = Some((pic_chr1, sp));
         odo_c.occurs = Some(OccursClause {
             min: 1,
             max: OccursUpperBound::Bounded(3),
@@ -9059,11 +9249,9 @@ LOCAL-STORAGE SECTION.
             meta: coblang_syntax::ast::OccursSyntaxMeta::default(),
             span: sp,
         });
-        ws.extend([flt_i, odo_h, odo_c]);
-
         let s_var = lsym(int, "PVAR");
         let mut pv = mk_syn_entry(LevelNumber::Independent77, DataEntryName::Named(s_var), sp);
-        pv.picture = Some((p_x1, sp));
+        pv.picture = Some((pic_chr1, sp));
         let s_ks = lsym(int, "K-STR-P");
         let mut ks = mk_syn_entry(LevelNumber::Constant78, DataEntryName::Named(s_ks), sp);
         ks.value = Some(mk_vc(
@@ -9077,7 +9265,7 @@ LOCAL-STORAGE SECTION.
         u_pv.picture = Some((lsym(int, "X(PVAR)"), sp));
         let mut u_ks = mk_syn_entry(LevelNumber::Independent77, DataEntryName::Filler, sp);
         u_ks.picture = Some((lsym(int, "X(K-STR-P)"), sp));
-        ws.extend([pv, ks, u_pv, u_ks]);
+        ws.extend([flt_i, odo_h, odo_c, pv, ks, u_pv, u_ks]);
     }
 
     /// Exercises `78`/`01 CONSTANT` expressions (`NEXT`, `START OF`, `FROM`, `LENGTH OF`, precedence, `&`)
@@ -9193,8 +9381,8 @@ LOCAL-STORAGE SECTION.
         let op_amp = lsym(int, "&");
         let lp = lsym(int, "(");
         let rp = lsym(int, ")");
-        let p_x4 = lsym(int, "X(4)");
-        let p_92 = lsym(int, "99");
+        let pic_chr4 = lsym(int, "X(4)");
+        let pic_dig2 = lsym(int, "99");
         let s_ws_x = lsym(int, "WS-X");
 
         let mk_c78 = |nm: SymbolId, atoms: Vec<ValueAtom>| {
@@ -9213,7 +9401,7 @@ LOCAL-STORAGE SECTION.
             span: sp,
         });
         let mut ws_x = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Named(s_ws_x), sp);
-        ws_x.picture = Some((p_x4, sp));
+        ws_x.picture = Some((pic_chr4, sp));
 
         let mut ws = vec![
             ren,
@@ -9240,7 +9428,7 @@ LOCAL-STORAGE SECTION.
             (
                 kw_from, kw_start, kw_len, op_add, op_sub, op_mul, op_div, op_amp, lp, rp,
             ),
-            (p_x4, p_92, s_ghost, s_ws_x),
+            (pic_chr4, pic_dig2, s_ghost, s_ws_x),
             sp,
             int,
         );
@@ -9248,7 +9436,7 @@ LOCAL-STORAGE SECTION.
         let s_lk = lsym(int, "LK-A");
         let s_1 = lsym(int, "1");
         let mut lk_a = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Named(s_lk), sp);
-        lk_a.picture = Some((p_x4, sp));
+        lk_a.picture = Some((pic_chr4, sp));
         let linkage = vec![
             lk_a,
             mk_c78(lsym(int, "LKN"), vec![ValueAtom::Identifier(kw_next)]),
@@ -9281,13 +9469,9 @@ LOCAL-STORAGE SECTION.
     ///
     /// * `ws` - Working-storage entry vector.
     /// * `ops` - Keyword and operator symbols.
-    /// * `refs` - `(p_x4, p_92, s_ghost, s_ws_x)` symbols.
+    /// * `refs` - `(pic_chr4, pic_dig2, s_ghost, s_ws_x)` symbols.
     /// * `sp` - Synthetic [`SourceSpan`].
     /// * `int` - Mutable [`SymbolInterner`].
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Builds exhaustive constant-expression token combinations for layout unit coverage."
-    )]
     fn append_unit_const_length_and_arith(
         ws: &mut Vec<DataEntry>,
         ops: (
@@ -9307,40 +9491,32 @@ LOCAL-STORAGE SECTION.
         int: &mut SymbolInterner,
     ) {
         let (kw_from, kw_start, kw_len, op_add, op_sub, op_mul, op_div, op_amp, lp, rp) = ops;
-        let (p_x4, p_92, s_ghost, s_ws_x) = refs;
-        let s_1 = lsym(int, "1");
-        let s_2 = lsym(int, "2");
-        let s_10 = lsym(int, "10");
-        let s_0 = lsym(int, "0");
+        let (pic_chr4, pic_dig2, s_ghost, s_ws_x) = refs;
+        let sym_one = lsym(int, "1");
         let s_cnt = lsym(int, "CNT-C");
         let mut cnt = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Named(s_cnt), sp);
-        cnt.picture = Some((p_92, sp));
+        cnt.picture = Some((pic_dig2, sp));
 
-        let mk_c78 = |nm: SymbolId, atoms: Vec<ValueAtom>| {
-            let mut e = mk_syn_entry(LevelNumber::Constant78, DataEntryName::Named(nm), sp);
-            e.value = Some(mk_vc(atoms, sp));
-            e
-        };
-        let mk_c01 = |nm: SymbolId, atoms: Vec<ValueAtom>| {
-            let mut e = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Named(nm), sp);
-            e.flags.residency = ResidencyKind::CompileTimeConstant;
-            e.value = Some(mk_vc(atoms, sp));
-            e
-        };
         let mk_len = |nm: SymbolId, tgt: SymbolId| {
-            mk_c78(
-                nm,
+            let mut e = mk_syn_entry(LevelNumber::Constant78, DataEntryName::Named(nm), sp);
+            e.value = Some(mk_vc(
                 vec![
                     ValueAtom::Identifier(kw_len),
                     ValueAtom::Identifier(tgt),
                     ValueAtom::Identifier(op_add),
-                    ValueAtom::Integer(s_1),
+                    ValueAtom::Integer(sym_one),
                 ],
-            )
+                sp,
+            ));
+            e
         };
 
-        let s_os = lsym(int, "OPEN-S");
-        let os = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Named(s_os), sp);
+        let stat_grp = lsym(int, "OPEN-S");
+        let os = mk_syn_entry(
+            LevelNumber::Hierarchy(1),
+            DataEntryName::Named(stat_grp),
+            sp,
+        );
         let mut so = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
         so.occurs = Some(OccursClause {
             min: 2,
@@ -9352,11 +9528,11 @@ LOCAL-STORAGE SECTION.
             span: sp,
         });
         let mut sl = mk_syn_entry(LevelNumber::Hierarchy(10), DataEntryName::Filler, sp);
-        sl.picture = Some((p_x4, sp));
-        let k_os = mk_len(lsym(int, "KOS"), s_os);
+        sl.picture = Some((pic_chr4, sp));
+        let k_open_stat = mk_len(lsym(int, "KOS"), stat_grp);
 
-        let s_oo = lsym(int, "OPEN-O");
-        let oo = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Named(s_oo), sp);
+        let odo_grp = lsym(int, "OPEN-O");
+        let oo = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Named(odo_grp), sp);
         let mut su = mk_syn_entry(LevelNumber::Hierarchy(5), DataEntryName::Filler, sp);
         su.occurs = Some(OccursClause {
             min: 1,
@@ -9368,7 +9544,7 @@ LOCAL-STORAGE SECTION.
             span: sp,
         });
         let mut go = mk_syn_entry(LevelNumber::Hierarchy(10), DataEntryName::Filler, sp);
-        go.picture = Some((p_x4, sp));
+        go.picture = Some((pic_chr4, sp));
         go.occurs = Some(OccursClause {
             min: 1,
             max: OccursUpperBound::Bounded(3),
@@ -9378,139 +9554,268 @@ LOCAL-STORAGE SECTION.
             meta: coblang_syntax::ast::OccursSyntaxMeta::default(),
             span: sp,
         });
-        let k_oo = mk_len(lsym(int, "KOO"), s_oo);
+        let k_open_odo = mk_len(lsym(int, "KOO"), odo_grp);
 
         let s_dyn = lsym(int, "DYN-I");
         let mut dyn_i = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Named(s_dyn), sp);
-        dyn_i.picture = Some((p_x4, sp));
+        dyn_i.picture = Some((pic_chr4, sp));
         dyn_i.flags.length_mode = coblang_syntax::ast::LengthVariability::DynamicLength;
+        ws.extend([cnt, os, so, sl, k_open_stat, oo, su, go, k_open_odo, dyn_i]);
+        let no_tgt = lsym(int, "NO-T");
+        let bl_ptr = lsym(int, "POINTER");
+        let bl_lng = lsym(int, "BINARY-LONG");
+        let bl_sht = lsym(int, "BINARY-SHORT");
+        let bl_chr = lsym(int, "BINARY-CHAR");
+        for (knm, tgt) in [
+            ("KCO", odo_grp),
+            ("KDY", s_dyn),
+            ("KCS", s_ws_x),
+            ("KGH", s_ghost),
+            ("KUN", no_tgt),
+            ("KBG", SymbolId::new(777_123)),
+            ("KBP", bl_ptr),
+            ("KBL", bl_lng),
+            ("KBS", bl_sht),
+            ("KBC", bl_chr),
+        ] {
+            ws.push(mk_len(lsym(int, knm), tgt));
+        }
+        append_unit_const_arith_and_concat(
+            ws,
+            [
+                kw_from, kw_start, kw_len, op_add, op_sub, op_mul, op_div, op_amp, lp, rp,
+            ],
+            s_ws_x,
+            sp,
+            int,
+        );
+    }
 
-        let k_pos = lsym(int, "KP");
-        let k_neg = lsym(int, "KN");
-        let k_str = lsym(int, "KSTR");
+    /// Appends `78` left-to-right, `01 CONSTANT` precedence, `&` concatenation, and invalid constant expressions.
+    ///
+    /// # Arguments
+    ///
+    /// * `ws` - Working-storage entry vector.
+    /// * `ops` - Keyword and operator symbol array.
+    /// * `s_ws_x` - Non-constant working-storage item symbol.
+    /// * `sp` - Synthetic [`SourceSpan`].
+    /// * `int` - Mutable [`SymbolInterner`].
+    fn append_unit_const_arith_and_concat(
+        ws: &mut Vec<DataEntry>,
+        ops: [SymbolId; 10],
+        s_ws_x: SymbolId,
+        sp: SourceSpan,
+        int: &mut SymbolInterner,
+    ) {
+        let [
+            kw_from,
+            kw_start,
+            kw_len,
+            op_add,
+            op_sub,
+            op_mul,
+            op_div,
+            op_amp,
+            lp,
+            rp,
+        ] = ops;
+        let sym_two = lsym(int, "2");
+        let sym_ten = lsym(int, "10");
+        let sym_zero = lsym(int, "0");
+        let cst_pos = lsym(int, "KP");
+        let cst_neg = lsym(int, "KN");
+        let cst_str = lsym(int, "KSTR");
         let sc5 = ScaleFactor::try_new(5).unwrap_or(ScaleFactor::ZERO);
         let sc1 = ScaleFactor::try_new(1).unwrap_or(ScaleFactor::ZERO);
-        let s_125 = lsym(int, "125");
-        ws.extend([
-            cnt,
-            os,
-            so,
-            sl,
-            k_os,
-            oo,
-            su,
-            go,
-            k_oo,
-            dyn_i,
-            mk_len(lsym(int, "KCO"), s_oo),
-            mk_len(lsym(int, "KDY"), s_dyn),
-            mk_len(lsym(int, "KCS"), s_ws_x),
-            mk_len(lsym(int, "KGH"), s_ghost),
-            mk_len(lsym(int, "KUN"), lsym(int, "NO-T")),
-            mk_len(lsym(int, "KBG"), SymbolId::new(777_123)),
-            mk_len(lsym(int, "KBP"), lsym(int, "POINTER")),
-            mk_len(lsym(int, "KBL"), lsym(int, "BINARY-LONG")),
-            mk_len(lsym(int, "KBS"), lsym(int, "BINARY-SHORT")),
-            mk_len(lsym(int, "KBC"), lsym(int, "BINARY-CHAR")),
-            mk_c78(k_pos, vec![ValueAtom::Integer(s_10)]),
-            mk_c78(
-                k_neg,
-                vec![ValueAtom::Identifier(op_sub), ValueAtom::Integer(s_2)],
+        for (nm, atoms) in [
+            (cst_pos, vec![ValueAtom::Integer(sym_ten)]),
+            (
+                cst_neg,
+                vec![ValueAtom::Identifier(op_sub), ValueAtom::Integer(sym_two)],
             ),
-            mk_c78(
+            (
                 lsym(int, "KFR"),
-                vec![ValueAtom::Identifier(kw_from), ValueAtom::Identifier(k_pos)],
+                vec![
+                    ValueAtom::Identifier(kw_from),
+                    ValueAtom::Identifier(cst_pos),
+                ],
             ),
-            mk_c78(
+            (
                 lsym(int, "K2I"),
                 vec![
                     ValueAtom::Identifier(lsym(int, "OKW")),
-                    ValueAtom::Identifier(k_pos),
+                    ValueAtom::Identifier(cst_pos),
                 ],
             ),
-            mk_c78(
+            (
                 lsym(int, "K2N"),
-                vec![ValueAtom::Integer(s_10), ValueAtom::Integer(s_2)],
+                vec![ValueAtom::Integer(sym_ten), ValueAtom::Integer(sym_two)],
             ),
-            mk_c78(
+            (
                 lsym(int, "K-EMPTY-TXT"),
                 vec![ValueAtom::Integer(lsym(int, ""))],
             ),
-            mk_c78(
+            (
                 lsym(int, "K-PLUS-TXT"),
                 vec![ValueAtom::Integer(lsym(int, "+"))],
             ),
-            mk_c78(
-                lsym(int, "KLTR"),
-                vec![
-                    ValueAtom::Integer(lsym(int, ".5")),
-                    ValueAtom::Identifier(op_add),
-                    ValueAtom::Float(lsym(int, "+.5")),
-                    ValueAtom::Identifier(op_sub),
-                    ValueAtom::Integer(lsym(int, "-.5")),
-                    ValueAtom::Identifier(op_add),
-                    ValueAtom::Integer(lsym(int, "12,3")),
-                    ValueAtom::Identifier(op_add),
-                    ValueAtom::Decimal {
-                        digits: s_125,
-                        scale: sc5,
-                        sign: coblang_syntax::LiteralSign::Positive,
-                    },
-                    ValueAtom::Identifier(op_add),
-                    ValueAtom::Decimal {
-                        digits: s_125,
-                        scale: sc1,
-                        sign: coblang_syntax::LiteralSign::Negative,
-                    },
-                    ValueAtom::Identifier(op_mul),
-                    ValueAtom::Identifier(k_pos),
-                    ValueAtom::Identifier(op_div),
-                    ValueAtom::Identifier(k_neg),
-                    ValueAtom::Identifier(op_div),
-                    ValueAtom::Integer(s_0),
-                    ValueAtom::Identifier(rp),
-                ],
-            ),
-            mk_c01(
-                lsym(int, "CPREC"),
-                vec![
-                    ValueAtom::Identifier(op_add),
-                    ValueAtom::Integer(s_2),
-                    ValueAtom::Identifier(op_sub),
-                    ValueAtom::Identifier(lp),
-                    ValueAtom::Identifier(op_sub),
-                    ValueAtom::Integer(s_2),
-                    ValueAtom::Identifier(rp),
-                    ValueAtom::Identifier(op_mul),
-                    ValueAtom::Integer(s_2),
-                    ValueAtom::Identifier(op_div),
-                    ValueAtom::Integer(s_2),
-                    ValueAtom::Identifier(op_div),
-                    ValueAtom::Integer(s_0),
-                    ValueAtom::Identifier(op_sub),
-                    ValueAtom::Integer(s_10),
-                    ValueAtom::Identifier(rp),
-                ],
-            ),
-            mk_c01(
-                lsym(int, "CUNC"),
-                vec![ValueAtom::Identifier(lp), ValueAtom::Integer(s_2)],
-            ),
-            mk_c01(
-                lsym(int, "CBAD"),
-                vec![ValueAtom::Identifier(rp), ValueAtom::Integer(s_2)],
-            ),
-            mk_c78(
-                k_str,
+            (
+                cst_str,
                 vec![ValueAtom::String {
                     bytes: b"AB".to_vec(),
                     prefix: coblang_syntax::StringPrefix::Plain,
                 }],
             ),
-            mk_c01(
-                lsym(int, "CCAT1"),
+        ] {
+            let mut e = mk_syn_entry(LevelNumber::Constant78, DataEntryName::Named(nm), sp);
+            e.value = Some(mk_vc(atoms, sp));
+            ws.push(e);
+        }
+        append_unit_ltr_c78_entry(
+            ws,
+            [
+                op_add, op_sub, op_mul, op_div, rp, cst_pos, cst_neg, sym_zero,
+            ],
+            (sc5, sc1),
+            sp,
+            int,
+        );
+        append_unit_c01_and_concat_entries(
+            ws,
+            [op_add, op_sub, op_mul, op_div, op_amp, lp, rp],
+            [sym_two, sym_ten, sym_zero, cst_str],
+            sp,
+            int,
+        );
+        append_unit_malformed_c78_entries(ws, [kw_start, kw_len, op_add, sym_two, s_ws_x], sp, int);
+    }
+
+    /// Appends the left-to-right `78 KLTR` constant expression onto `ws`.
+    ///
+    /// # Arguments
+    ///
+    /// * `ws` - Working-storage entry vector.
+    /// * `syms` - `[op_add, op_sub, op_mul, op_div, rp, cst_pos, cst_neg, sym_zero]` symbols.
+    /// * `scales` - `(sc5, sc1)` scale factors.
+    /// * `sp` - Synthetic [`SourceSpan`].
+    /// * `int` - Mutable [`SymbolInterner`].
+    fn append_unit_ltr_c78_entry(
+        ws: &mut Vec<DataEntry>,
+        syms: [SymbolId; 8],
+        scales: (ScaleFactor, ScaleFactor),
+        sp: SourceSpan,
+        int: &mut SymbolInterner,
+    ) {
+        let [
+            op_add,
+            op_sub,
+            op_mul,
+            op_div,
+            rp,
+            cst_pos,
+            cst_neg,
+            sym_zero,
+        ] = syms;
+        let (sc5, sc1) = scales;
+        let s_125 = lsym(int, "125");
+        let mut e = mk_syn_entry(
+            LevelNumber::Constant78,
+            DataEntryName::Named(lsym(int, "KLTR")),
+            sp,
+        );
+        e.value = Some(mk_vc(
+            vec![
+                ValueAtom::Integer(lsym(int, ".5")),
+                ValueAtom::Identifier(op_add),
+                ValueAtom::Float(lsym(int, "+.5")),
+                ValueAtom::Identifier(op_sub),
+                ValueAtom::Integer(lsym(int, "-.5")),
+                ValueAtom::Identifier(op_add),
+                ValueAtom::Integer(lsym(int, "12,3")),
+                ValueAtom::Identifier(op_add),
+                ValueAtom::Decimal {
+                    digits: s_125,
+                    scale: sc5,
+                    sign: coblang_syntax::LiteralSign::Positive,
+                },
+                ValueAtom::Identifier(op_add),
+                ValueAtom::Decimal {
+                    digits: s_125,
+                    scale: sc1,
+                    sign: coblang_syntax::LiteralSign::Negative,
+                },
+                ValueAtom::Identifier(op_mul),
+                ValueAtom::Identifier(cst_pos),
+                ValueAtom::Identifier(op_div),
+                ValueAtom::Identifier(cst_neg),
+                ValueAtom::Identifier(op_div),
+                ValueAtom::Integer(sym_zero),
+                ValueAtom::Identifier(rp),
+            ],
+            sp,
+        ));
+        ws.push(e);
+    }
+
+    /// Appends `01 CONSTANT` precedence and `&` concatenation entries onto `ws`.
+    ///
+    /// # Arguments
+    ///
+    /// * `ws` - Working-storage entry vector.
+    /// * `ops` - `[op_add, op_sub, op_mul, op_div, op_amp, lp, rp]` symbols.
+    /// * `vals` - `[sym_two, sym_ten, sym_zero, cst_str]` symbols.
+    /// * `sp` - Synthetic [`SourceSpan`].
+    /// * `int` - Mutable [`SymbolInterner`].
+    fn append_unit_c01_and_concat_entries(
+        ws: &mut Vec<DataEntry>,
+        ops: [SymbolId; 7],
+        vals: [SymbolId; 4],
+        sp: SourceSpan,
+        int: &mut SymbolInterner,
+    ) {
+        let [op_add, op_sub, op_mul, op_div, op_amp, lp, rp] = ops;
+        let [sym_two, sym_ten, sym_zero, cst_str] = vals;
+        let push_c01 = |out: &mut Vec<DataEntry>, nm: SymbolId, atoms: Vec<ValueAtom>| {
+            let mut e = mk_syn_entry(LevelNumber::Hierarchy(1), DataEntryName::Named(nm), sp);
+            e.flags.residency = ResidencyKind::CompileTimeConstant;
+            e.value = Some(mk_vc(atoms, sp));
+            out.push(e);
+        };
+        push_c01(
+            ws,
+            lsym(int, "CPREC"),
+            vec![
+                ValueAtom::Identifier(op_add),
+                ValueAtom::Integer(sym_two),
+                ValueAtom::Identifier(op_sub),
+                ValueAtom::Identifier(lp),
+                ValueAtom::Identifier(op_sub),
+                ValueAtom::Integer(sym_two),
+                ValueAtom::Identifier(rp),
+                ValueAtom::Identifier(op_mul),
+                ValueAtom::Integer(sym_two),
+                ValueAtom::Identifier(op_div),
+                ValueAtom::Integer(sym_two),
+                ValueAtom::Identifier(op_div),
+                ValueAtom::Integer(sym_zero),
+                ValueAtom::Identifier(op_sub),
+                ValueAtom::Integer(sym_ten),
+                ValueAtom::Identifier(rp),
+            ],
+        );
+        for (nm, atoms) in [
+            (
+                "CUNC",
+                vec![ValueAtom::Identifier(lp), ValueAtom::Integer(sym_two)],
+            ),
+            (
+                "CBAD",
+                vec![ValueAtom::Identifier(rp), ValueAtom::Integer(sym_two)],
+            ),
+            (
+                "CCAT1",
                 vec![
-                    ValueAtom::Identifier(k_str),
+                    ValueAtom::Identifier(cst_str),
                     ValueAtom::Identifier(op_amp),
                     ValueAtom::Identifier(op_sub),
                     ValueAtom::String {
@@ -9519,38 +9824,67 @@ LOCAL-STORAGE SECTION.
                     },
                 ],
             ),
-            mk_c01(
-                lsym(int, "CCAT2"),
+            (
+                "CCAT2",
                 vec![
-                    ValueAtom::Identifier(k_str),
+                    ValueAtom::Identifier(cst_str),
                     ValueAtom::Identifier(op_amp),
-                    ValueAtom::Integer(s_2),
+                    ValueAtom::Integer(sym_two),
                 ],
             ),
-            mk_c78(
-                lsym(int, "KSBAD"),
-                vec![ValueAtom::Identifier(kw_start), ValueAtom::Integer(s_2)],
+        ] {
+            push_c01(ws, lsym(int, nm), atoms);
+        }
+    }
+
+    /// Appends malformed `78` constant-expression entries onto `ws`.
+    ///
+    /// # Arguments
+    ///
+    /// * `ws` - Working-storage entry vector.
+    /// * `syms` - `[kw_start, kw_len, op_add, sym_two, s_ws_x]` symbols.
+    /// * `sp` - Synthetic [`SourceSpan`].
+    /// * `int` - Mutable [`SymbolInterner`].
+    fn append_unit_malformed_c78_entries(
+        ws: &mut Vec<DataEntry>,
+        syms: [SymbolId; 5],
+        sp: SourceSpan,
+        int: &mut SymbolInterner,
+    ) {
+        let [kw_start, kw_len, op_add, sym_two, s_ws_x] = syms;
+        for (nm, atoms) in [
+            (
+                "KSBAD",
+                vec![ValueAtom::Identifier(kw_start), ValueAtom::Integer(sym_two)],
             ),
-            mk_c78(
-                lsym(int, "KLBAD"),
-                vec![ValueAtom::Identifier(kw_len), ValueAtom::Integer(s_2)],
+            (
+                "KLBAD",
+                vec![ValueAtom::Identifier(kw_len), ValueAtom::Integer(sym_two)],
             ),
-            mk_c78(
-                lsym(int, "KNC"),
+            (
+                "KNC",
                 vec![
                     ValueAtom::Identifier(s_ws_x),
                     ValueAtom::Identifier(op_add),
-                    ValueAtom::Integer(s_2),
+                    ValueAtom::Integer(sym_two),
                 ],
             ),
-            mk_c78(
-                lsym(int, "KFIG"),
+            (
+                "KFIG",
                 vec![
                     ValueAtom::Figurative(FigurativeValue::Zero),
                     ValueAtom::Identifier(op_add),
-                    ValueAtom::Integer(s_2),
+                    ValueAtom::Integer(sym_two),
                 ],
             ),
-        ]);
+        ] {
+            let mut e = mk_syn_entry(
+                LevelNumber::Constant78,
+                DataEntryName::Named(lsym(int, nm)),
+                sp,
+            );
+            e.value = Some(mk_vc(atoms, sp));
+            ws.push(e);
+        }
     }
 }

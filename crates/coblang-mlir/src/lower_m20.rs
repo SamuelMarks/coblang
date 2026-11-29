@@ -1,6 +1,8 @@
 //! Milestone M20 (`XML GENERATE`/`PARSE`, `JSON GENERATE`/`PARSE`, `XML-*`/`JSON-*` special registers,
 //! and Object-Oriented COBOL `CLASS-ID` / `INVOKE` / inline `::`) HIR-to-`cobol` MLIR lowering.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeSet;
 
 use coblang_common::{DataItemId, DigitCount, LevelNumber, Result, ScaleFactor, SourceSpan};
@@ -866,6 +868,7 @@ fn emit_m20_exception_branch<'ctx, 'b, 'e: 'b>(
     );
     let then_reg = Region::new();
     let then_blk = then_reg.append_block(Block::new(&[]));
+    state.last_emitted_stmt_trace = None;
     for st in on_exc {
         lower_stmt(st, &then_blk, prog_ctx, state)?;
     }
@@ -873,10 +876,12 @@ fn emit_m20_exception_branch<'ctx, 'b, 'e: 'b>(
 
     let else_reg = Region::new();
     let else_blk = else_reg.append_block(Block::new(&[]));
+    state.last_emitted_stmt_trace = None;
     for st in not_on_exc {
         lower_stmt(st, &else_blk, prog_ctx, state)?;
     }
     let _ = else_blk.append_operation(scf::r#yield(&[], loc));
+    state.last_emitted_stmt_trace = None;
     let _ = block.append_operation(scf::r#if(is_exc, &[], then_reg, else_reg, loc));
     Ok(())
 }

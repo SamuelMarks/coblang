@@ -264,6 +264,10 @@ impl CopybookResolver for MgFallbackResolver<'_> {
     /// * `name` - Requested copybook name.
     /// * `library` - Optional `IN <library>` directory/library name.
     /// * `caller_dir` - Directory containing the including source file.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the underlying [`CopybookResolver`] error when `-MG` fallback synthesis is disabled.
     fn resolve_copybook(
         &self,
         name: &str,
@@ -850,7 +854,7 @@ pub fn render_diagnostics_with_caret(
     let mut show_caret = false;
     let mut show_line_nums = true;
     let mut abs_paths = false;
-    let mut show_option = false;
+    let mut show_option = parsed.flavor == DriverFlavor::Cobc;
     for flag in &parsed.extra_flags {
         match flag.as_str() {
             "-fdiagnostics-plain-output" => {
@@ -879,28 +883,94 @@ pub fn render_diagnostics_with_caret(
         return sink.render_all(source_map);
     }
 
+    let ordered = order_diagnostics_for_rendering(sink.diagnostics(), parsed.flavor);
     let mut out = String::new();
-    for diag in sink.diagnostics() {
+    let mut last_caret: Option<(FileId, usize)> = None;
+    for diag in ordered {
         let single_line =
             format_single_diagnostic(diag, source_map, parsed.flavor, abs_paths, show_option, cwd)?;
-        let (adjusted_header, target_line) =
-            adjust_empty_eof_header(&single_line, diag.code, empty_unit_eof, abs_paths, cwd);
+        let (adjusted_header, target_line) = adjust_empty_eof_header(
+            &single_line,
+            diag,
+            source_map,
+            parsed.flavor,
+            empty_unit_eof,
+            abs_paths,
+            cwd,
+        );
         out.push_str(&adjusted_header);
 
         if show_caret {
-            if let Some(span) = diag.primary_span {
+            let caret_target = if let Some(span) = diag.primary_span {
                 let sf = source_map.get_file(span.file_id)?;
                 let loc = source_map.resolve_span(span)?;
-                let disp_line = target_line.unwrap_or(loc.line.get());
-                append_caret_context(&mut out, sf.content(), disp_line as usize, show_line_nums);
+                Some((
+                    span.file_id,
+                    sf.content(),
+                    target_line.unwrap_or(loc.line.get()) as usize,
+                ))
             } else if let Some(eof_ln) = target_line
                 && let Ok(sf) = source_map.get_file(FileId::new(0))
             {
-                append_caret_context(&mut out, sf.content(), eof_ln as usize, show_line_nums);
+                Some((FileId::new(0), sf.content(), eof_ln as usize))
+            } else {
+                None
+            };
+            if let Some((fid, content, disp_line)) = caret_target {
+                let min_start = match last_caret {
+                    Some((prev_fid, prev_end)) if prev_fid == fid && disp_line > prev_end => {
+                        prev_end.saturating_add(1)
+                    }
+                    _ => 1,
+                };
+                if let Some(printed_end) = append_caret_context(
+                    &mut out,
+                    content,
+                    disp_line,
+                    min_start,
+                    show_line_nums,
+                    diag.code == DiagnosticCode::E0003Syntax,
+                ) {
+                    last_caret = Some((fid, printed_end));
+                }
             }
         }
     }
     Ok(out)
+}
+
+/// Orders diagnostics for rendering, sorting post-preprocessor syntax/sema diagnostics by span in `cobc` mode.
+///
+/// # Arguments
+///
+/// * `diags` - Diagnostics slice from [`DiagnosticSink`].
+/// * `flavor` - Active [`DriverFlavor`].
+#[must_use]
+fn order_diagnostics_for_rendering(
+    diags: &[coblang_diag::Diagnostic],
+    flavor: DriverFlavor,
+) -> Vec<&coblang_diag::Diagnostic> {
+    let mut refs: Vec<&coblang_diag::Diagnostic> = diags.iter().collect();
+    if flavor == DriverFlavor::Cobc {
+        let pp_prefix = refs
+            .iter()
+            .take_while(|d| {
+                matches!(
+                    d.code,
+                    DiagnosticCode::E0001Preprocessor
+                        | DiagnosticCode::E0002Lexical
+                        | DiagnosticCode::W0005SourceLayout
+                )
+            })
+            .count();
+        let (_, post_pp) = refs.split_at_mut(pp_prefix);
+        post_pp.sort_by_key(|d| {
+            d.primary_span.map_or((u32::MAX, u32::MAX), |sp| {
+                (sp.file_id.as_u32(), sp.start.as_u32())
+            })
+        });
+    }
+    refs
 }
 
 /// Formats a single [`coblang_diag::Diagnostic`] (plus expansion trace and notes) for driver output.
@@ -927,7 +997,13 @@ fn format_single_diagnostic(
 ) -> Result<String> {
     let mut buf = String::new();
     let msg_with_opt = if show_option && let Some(grp) = diag.warning_group {
-        let stem = grp.flag_name();
+        let stem = if diag.code == DiagnosticCode::W0005SourceLayout
+            && diag.message == "line not terminated by a newline"
+        {
+            "missing-newline"
+        } else {
+            grp.flag_name()
+        };
         if diag.severity == coblang_common::DiagnosticSeverity::Error {
             format!("{} [-Werror={stem}]", diag.message)
         } else {
@@ -1163,24 +1239,29 @@ fn resolve_display_file_path(raw_path: &str, abs_paths: bool, cwd: &Path) -> Str
     full.to_string_lossy().replace(BS, "/")
 }
 
-/// Rewrites `<file>:1:...` or spanless `coblang: error: ...` to `<file>:<eof>: error: PROGRAM-ID header missing` when an input had 0 tokens.
+/// Rewrites `<file>:1:...` or spanless `coblang: error: ...` to `<file>:<eof>: error: PROGRAM-ID header missing`
+/// when an input had 0 tokens, and normalizes `cobc` `-Wmissing-newline` line numbers.
 ///
 /// # Arguments
 ///
 /// * `rendered` - Base single-diagnostic text.
-/// * `code` - [`DiagnosticCode`] of the diagnostic.
+/// * `diag` - Originating [`coblang_diag::Diagnostic`].
+/// * `source_map` - [`SourceMap`] containing loaded source files.
+/// * `flavor` - Active [`DriverFlavor`].
 /// * `empty_unit_eof` - Optional `(file_path, eof_line)` for an all-comment/empty file.
 /// * `abs_paths` - Whether `-fdiagnostics-absolute-paths` was requested.
 /// * `cwd` - Working directory for absolute path expansion.
 #[must_use]
 fn adjust_empty_eof_header(
     rendered: &str,
-    code: DiagnosticCode,
+    diag: &coblang_diag::Diagnostic,
+    source_map: &SourceMap,
+    flavor: DriverFlavor,
     empty_unit_eof: Option<(&str, u32)>,
     abs_paths: bool,
     cwd: &Path,
 ) -> (String, Option<u32>) {
-    if code == DiagnosticCode::E0003Syntax
+    if diag.code == DiagnosticCode::E0003Syntax
         && let Some((f_path, eof_line)) = empty_unit_eof
     {
         let disp_path = resolve_display_file_path(f_path, abs_paths, cwd);
@@ -1194,18 +1275,52 @@ fn adjust_empty_eof_header(
             );
         }
     }
+    if flavor == DriverFlavor::Cobc
+        && diag.code == DiagnosticCode::W0005SourceLayout
+        && diag.message == "line not terminated by a newline"
+    {
+        let fid = diag.primary_span.map_or(FileId::new(0), |s| s.file_id);
+        if let Ok(sf) = source_map.get_file(fid) {
+            let raw_lines = u32::try_from(sf.content().lines().count()).unwrap_or(1);
+            let target_ln = if empty_unit_eof.is_some() {
+                raw_lines
+            } else {
+                raw_lines.saturating_add(1)
+            };
+            let disp_path = resolve_display_file_path(sf.path(), abs_paths, cwd);
+            let sev_lbl = if diag.severity == coblang_common::DiagnosticSeverity::Error {
+                "error: "
+            } else {
+                "warning: "
+            };
+            let tail = rendered.split_once(sev_lbl).map_or("", |(_, t)| t);
+            return (
+                format!("{disp_path}:{target_ln}: {sev_lbl}{tail}"),
+                Some(target_ln),
+            );
+        }
+    }
     (String::from(rendered), None)
 }
 
-/// Appends up to 2 context lines around `line_1based` (plus `<EOF>` marker when past end of text).
+/// Appends up to 2 context lines around `line_1based` starting no earlier than `min_start`.
 ///
 /// # Arguments
 ///
 /// * `out` - Destination string buffer.
 /// * `content` - Full source file content.
 /// * `line_1based` - 1-based line number of the diagnostic.
+/// * `min_start` - Minimum 1-based line number not yet printed for this file.
 /// * `show_line_nums` - Whether `-fdiagnostics-show-line-numbers` was requested.
-fn append_caret_context(out: &mut String, content: &str, line_1based: usize, show_line_nums: bool) {
+/// * `is_syntax_eof_diag` - Whether the diagnostic is an `E0003Syntax` EOF diagnostic.
+fn append_caret_context(
+    out: &mut String,
+    content: &str,
+    line_1based: usize,
+    min_start: usize,
+    show_line_nums: bool,
+    is_syntax_eof_diag: bool,
+) -> Option<usize> {
     let has_trailing_nl = content.is_empty() || content.ends_with(LF);
     let mut raw_lines: Vec<&str> = if content.is_empty() {
         Vec::new()
@@ -1219,12 +1334,15 @@ fn append_caret_context(out: &mut String, content: &str, line_1based: usize, sho
         let _ = raw_lines.pop();
     }
     let total = raw_lines.len();
-    if !has_trailing_nl && line_1based > total {
-        return;
+    if is_syntax_eof_diag && !has_trailing_nl && line_1based > total {
+        return None;
     }
     let max_line = if has_trailing_nl { total + 1 } else { total };
-    let start = line_1based.saturating_sub(2).max(1);
+    let start = line_1based.saturating_sub(2).max(min_start);
     let end = (line_1based + 2).min(max_line);
+    if start > end {
+        return None;
+    }
 
     for ln in start..=end {
         let is_focus = ln == line_1based;
@@ -1243,6 +1361,7 @@ fn append_caret_context(out: &mut String, content: &str, line_1based: usize, sho
             let _ = write!(out, "   {text}{LF}");
         }
     }
+    Some(end)
 }
 
 /// Trims trailing spaces/tabs, expands interior tabs, and truncates to `GnuCOBOL`'s 85-column caret width.

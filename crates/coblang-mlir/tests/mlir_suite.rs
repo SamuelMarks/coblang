@@ -1,5 +1,7 @@
 //! Exhaustive unit, negative-verifier, and HIR-to-LLVM-MLIR coverage suite for `coblang-mlir`.
 
+#![forbid(unsafe_code)]
+
 use coblang_common::{
     ByteLength, ByteOffset, CoblangError, Dialect, ExpansionId, FileId, OptimizationLevel, Result,
     SourceFormat, SourceSpan,
@@ -42,6 +44,10 @@ use melior::ir::{Block, Identifier, Module, Region, RegionLike};
 ///
 /// * `src` - COBOL source text.
 /// * `dialect` - Base dialect preset.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if preprocessing, parsing, or semantic lowering fails.
 fn compile_to_hir(
     src: &str,
     dialect: Dialect,
@@ -225,6 +231,10 @@ fn check_enum_string_tags() {
 }
 
 /// Builds a synthetic `cobol` MLIR module exercising every single `Cobol*Op` builder and runs `verify_cobol_module`.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if synthetic operation building, verification, or LLVM lowering fails.
 fn build_and_verify_kitchen_sink_cobol_module() -> Result<()> {
     let ctx = CobolMlirContext::new();
     let loc = ctx.unknown_location();
@@ -330,6 +340,10 @@ fn build_and_verify_kitchen_sink_cobol_module() -> Result<()> {
 /// * `c0` - `i32` zero SSA value.
 /// * `c1_64` - `i64` one SSA value.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if any `cobol.*` operation builder fails.
 fn append_remaining_ops_part1<'c, 'b>(
     ctx: &'c CobolMlirContext,
     blk: &'b Block<'c>,
@@ -445,6 +459,10 @@ fn append_remaining_ops_part1<'c, 'b>(
 /// * `c0` - `i32` zero SSA value.
 /// * `c1_64` - `i64` one SSA value.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if any `cobol.*` operation builder fails.
 fn append_remaining_ops_part2<'c, 'b>(
     ctx: &'c CobolMlirContext,
     blk: &'b Block<'c>,
@@ -528,6 +546,10 @@ fn append_remaining_ops_part2<'c, 'b>(
 /// * `c0` - `i32` zero SSA value.
 /// * `c1_64` - `i64` one SSA value.
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if any `cobol.*` operation builder fails.
 fn append_remaining_ops_part3<'c, 'b>(
     ctx: &'c CobolMlirContext,
     blk: &'b Block<'c>,
@@ -682,6 +704,10 @@ fn verifier_rejects_malformed_cobol_and_builtin_ops() -> Result<()> {
 /// * `ctx` - MLIR context.
 /// * `ptr_ty` - `!llvm.ptr` type.
 /// * `loc` - Unknown location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if synthetic operation construction fails unexpectedly.
 fn verify_special_op_arity_errors<'c>(
     ctx: &'c CobolMlirContext,
     ptr_ty: melior::ir::Type<'c>,
@@ -760,6 +786,10 @@ fn verify_special_op_arity_errors<'c>(
 ///
 /// * `ctx` - MLIR context.
 /// * `loc` - Unknown location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if synthetic operation construction fails unexpectedly.
 fn verify_program_and_storage_errors<'c>(
     ctx: &'c CobolMlirContext,
     loc: melior::ir::Location<'c>,
@@ -1177,6 +1207,10 @@ fn single_prog_mod(prog: coblang_hir::HirProgram) -> ResolvedHirModule {
 /// * `ctx` - MLIR context.
 /// * `sm` - Empty `SourceMap` (triggering `format_span_loc` `Err` fallback).
 /// * `interner` - Symbol interner.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if symbol interning or valid synthetic lowering fails.
 fn synthetic_hir_remaining_unimpl_edges(
     ctx: &CobolMlirContext,
     sm: &SourceMap,
@@ -1298,6 +1332,10 @@ fn synthetic_hir_remaining_unimpl_edges(
 /// * `interner` - Symbol interner.
 /// * `base_prog` - Template `HirProgram`.
 /// * `ok_span` - Valid source span.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if bounded type creation or valid synthetic lowering fails.
 fn synthetic_hir_data_item_edges(
     ctx: &CobolMlirContext,
     sm: &SourceMap,
@@ -1466,6 +1504,10 @@ fn assert_synthetic_sections(
 /// * `interner` - Symbol interner.
 /// * `base_prog` - Template `HirProgram`.
 /// * `spans` - Tuple `(ok_span, bad_span)`.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if symbol interning fails.
 fn synthetic_hir_place_and_verb_edges(
     ctx: &CobolMlirContext,
     sm: &SourceMap,
@@ -1579,6 +1621,10 @@ fn synthetic_hir_place_and_verb_edges(
 /// * `spec` - `(byte_width, digits, scale)` tuple.
 /// * `flags` - `(sign, endian, trunc)` tuple.
 /// * `sp` - Source span.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if `DigitCount` or `ScaleFactor` validation fails.
 fn mk_fast_bin_place(
     spec: (u8, u8, i16),
     flags: (
@@ -2308,6 +2354,10 @@ MAIN-P.
 }
 
 /// Compiles a minimal 4-line program and returns `(SourceMap, SymbolInterner, HirProgram)`.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if template compilation fails.
 fn empty_hir_template() -> Result<(SourceMap, SymbolInterner, coblang_hir::HirProgram)> {
     let (sm, interner, hir) = compile_to_hir(
         "IDENTIFICATION DIVISION.\nPROGRAM-ID. T.\nPROCEDURE DIVISION.\n    STOP RUN.\n",
@@ -2890,6 +2940,10 @@ fn part6_m8_cfg_perform_osvs_alter_goto_and_special_names_coverage() -> Result<(
 /// # Arguments
 ///
 /// * `ctx` - Owning [`CobolMlirContext`].
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if synthetic module construction, verification, or LLVM lowering fails.
 fn synthetic_m8_cfg_defensive_branches(ctx: &CobolMlirContext) -> Result<()> {
     use melior::ir::r#type::IntegerType;
 
@@ -2941,6 +2995,10 @@ fn synthetic_m8_cfg_defensive_branches(ctx: &CobolMlirContext) -> Result<()> {
 ///
 /// * `ctx` - Owning [`CobolMlirContext`].
 /// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if any synthetic `cobol.*` operation builder fails.
 fn build_synthetic_top_region<'c>(
     ctx: &'c CobolMlirContext,
     loc: melior::ir::Location<'c>,
@@ -3029,6 +3087,10 @@ fn build_synthetic_top_region<'c>(
 /// * `m` - Target module.
 /// * `loc` - Source location.
 /// * `i32_ty` - 32-bit integer type.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if helper `cobol.program` construction fails.
 fn append_synthetic_m8_helper_programs<'c>(
     ctx: &'c CobolMlirContext,
     m: &Module<'c>,
@@ -3850,6 +3912,10 @@ fn m11_synthetic_hir_lowering_error_branches_coverage() -> Result<()> {
 /// # Arguments
 ///
 /// * `ctx` - Shared `CobolMlirContext`.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if M11 compilation, MLIR verification, or LLVM lowering fails.
 fn verify_m11_subprogram_call_cancel_chaining_coverage(ctx: &CobolMlirContext) -> Result<()> {
     let full_m11_src = "\
 IDENTIFICATION DIVISION.
@@ -3938,6 +4004,10 @@ END PROGRAM CALLER-MAIN.
 /// * `sm` - Source map.
 /// * `int` - Symbol interner.
 /// * `hir` - Base `ResolvedHirModule`.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if ghost-parameter HIR lowering fails unexpectedly.
 fn verify_m11_synthetic_call_and_cancel_guards(
     ctx: &CobolMlirContext,
     sm: &SourceMap,
@@ -4014,6 +4084,10 @@ fn verify_m11_synthetic_call_and_cancel_guards(
 /// # Arguments
 ///
 /// * `ctx` - Shared `CobolMlirContext`.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] if `CobolCallOp` construction, verification, or LLVM lowering fails.
 fn verify_dynamic_literal_call_op_llvm_lowering(ctx: &CobolMlirContext) -> Result<()> {
     let loc = ctx.unknown_location();
     let dyn_mod = Module::new(loc);

@@ -1,8 +1,11 @@
 //! Comprehensive semantic and HIR-desugaring coverage tests for Milestone `09A` (`m09a_verbs`).
 
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+
 use std::path::Path;
 
-use coblang_common::{Dialect, Result, SourceFormat};
+use coblang_common::{CoblangError, Dialect, Result, SourceFormat};
 use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap, SymbolInterner, WarningPolicy};
 use coblang_hir::ResolvedHirModule;
 use coblang_pp::{
@@ -16,6 +19,10 @@ use coblang_syntax::parse_preprocessed_unit;
 /// # Arguments
 ///
 /// * `src` - Free-format COBOL source text.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if preprocessing or parsing exceeds configured resource limits.
 fn run_sema(src: &str) -> Result<(Result<ResolvedHirModule>, DiagnosticSink)> {
     let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
     let mem = InMemoryCopybookResolver::new();
@@ -34,6 +41,26 @@ fn run_sema(src: &str) -> Result<(Result<ResolvedHirModule>, DiagnosticSink)> {
     let grp = parse_preprocessed_unit(&unit, &dcfg, &mut interner, &mut sink)?;
     let res = lower_compilation_group(&grp, &dcfg, &mut interner, &mut sink);
     Ok((res, sink))
+}
+
+/// Verifies `cond` and returns [`CoblangError::InvalidCli`] when `false`.
+///
+/// # Arguments
+///
+/// * `cond` - Condition expected to hold.
+/// * `msg` - Failure diagnostic message.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidCli`] when `!cond`.
+fn ensure_ok(cond: bool, msg: &str) -> Result<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(CoblangError::InvalidCli {
+            message: String::from(msg),
+        })
+    }
 }
 
 /// Covers all `SET LOCALE` categories (`LC_ALL`, `LC_COLLATE`, `LC_CTYPE`, `LC_MESSAGES`,
@@ -64,8 +91,8 @@ PROCEDURE DIVISION.
     STOP RUN.
 "#;
     let (res, sink) = run_sema(ok_src)?;
-    assert!(res.is_ok(), "unexpected sema error");
-    assert!(!sink.has_errors());
+    ensure_ok(res.is_ok(), "unexpected sema error")?;
+    ensure_ok(!sink.has_errors(), "unexpected diagnostic error")?;
 
     let bad_src = "IDENTIFICATION DIVISION.
 PROGRAM-ID. LOCBAD.
@@ -74,7 +101,7 @@ PROCEDURE DIVISION.
     STOP RUN.
 ";
     let (_, bad_sink) = run_sema(bad_src)?;
-    assert!(bad_sink.has_errors());
+    ensure_ok(bad_sink.has_errors(), "expected unresolved target error")?;
     Ok(())
 }
 
@@ -106,8 +133,8 @@ PROCEDURE DIVISION.
     STOP RUN.
 "#;
     let (res, sink) = run_sema(src)?;
-    assert!(res.is_ok());
-    assert!(!sink.has_errors());
+    ensure_ok(res.is_ok(), "expected clean exhibit/stop/tx lowering")?;
+    ensure_ok(!sink.has_errors(), "unexpected exhibit/stop/tx errors")?;
     Ok(())
 }
 
@@ -130,8 +157,8 @@ P1.
     GOBACK.
 "#;
     let (r1, s1) = run_sema(para_src)?;
-    assert!(r1.is_ok());
-    assert!(!s1.has_errors());
+    ensure_ok(r1.is_ok(), "expected clean paragraph ENTRY lowering")?;
+    ensure_ok(!s1.has_errors(), "unexpected paragraph ENTRY errors")?;
 
     let sec_init_src = r#"IDENTIFICATION DIVISION.
 PROGRAM-ID. ENTSEC1.
@@ -145,8 +172,8 @@ S1 SECTION.
     GOBACK.
 "#;
     let (r2, s2) = run_sema(sec_init_src)?;
-    assert!(r2.is_ok());
-    assert!(!s2.has_errors());
+    ensure_ok(r2.is_ok(), "expected clean section header ENTRY lowering")?;
+    ensure_ok(!s2.has_errors(), "unexpected section header ENTRY errors")?;
 
     let sec_para_src = r#"IDENTIFICATION DIVISION.
 PROGRAM-ID. ENTSEC2.
@@ -161,8 +188,14 @@ SP1.
     GOBACK.
 "#;
     let (r3, s3) = run_sema(sec_para_src)?;
-    assert!(r3.is_ok());
-    assert!(!s3.has_errors());
+    ensure_ok(
+        r3.is_ok(),
+        "expected clean section paragraph ENTRY lowering",
+    )?;
+    ensure_ok(
+        !s3.has_errors(),
+        "unexpected section paragraph ENTRY errors",
+    )?;
     Ok(())
 }
 
@@ -192,8 +225,8 @@ PROCEDURE DIVISION.
     STOP RUN.
 "#;
     let (res, sink) = run_sema(ok_src)?;
-    assert!(res.is_ok());
-    assert!(!sink.has_errors());
+    ensure_ok(res.is_ok(), "expected clean VALIDATE lowering")?;
+    ensure_ok(!sink.has_errors(), "unexpected VALIDATE errors")?;
 
     let neg_src = r"IDENTIFICATION DIVISION.
 PROGRAM-ID. VALNEG.
@@ -210,7 +243,7 @@ PROCEDURE DIVISION.
     STOP RUN.
 ";
     let (_, neg_sink) = run_sema(neg_src)?;
-    assert!(neg_sink.has_errors());
+    ensure_ok(neg_sink.has_errors(), "expected VALIDATE diagnostic errors")?;
     Ok(())
 }
 
@@ -247,7 +280,7 @@ PROCEDURE DIVISION.
     STOP RUN.
 "#;
     let (res, sink) = run_sema(src)?;
-    assert!(res.is_ok());
-    assert!(!sink.has_errors());
+    ensure_ok(res.is_ok(), "expected clean VALFULL lowering")?;
+    ensure_ok(!sink.has_errors(), "unexpected VALFULL errors")?;
     Ok(())
 }

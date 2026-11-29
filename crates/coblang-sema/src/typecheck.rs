@@ -635,7 +635,7 @@ pub(crate) fn validate_dialect_move_semantics_with_dst(
     } = src_expr
     {
         if !validate_figurative_special_target(fig, dst_cat, index_policy, span, sink) {
-            validate_figurative_move(fig, src_hir, dst_cat, dialect.base_dialect, span, sink);
+            validate_figurative_move(fig, src_hir, dst_cat, dialect, span, sink);
         }
         return;
     }
@@ -775,20 +775,27 @@ fn validate_figurative_special_target(
 /// * `fig` - AST [`FigurativeValue`].
 /// * `src_hir` - Lowered [`HirExpr`].
 /// * `dst_cat` - Destination [`DataCategory`].
-/// * `dialect` - Active base [`Dialect`].
+/// * `dialect_cfg` - Active [`DialectConfig`].
 /// * `span` - Statement span.
 /// * `sink` - Diagnostic sink.
 fn validate_figurative_move(
     fig: &FigurativeValue,
     src_hir: &HirExpr,
     dst_cat: DataCategory,
-    dialect: Dialect,
+    dialect_cfg: &DialectConfig,
     span: SourceSpan,
     sink: &mut DiagnosticSink,
 ) {
+    let dialect = dialect_cfg.base_dialect;
+    let raw_fig_fill = dialect == Dialect::Acu
+        || (dialect == Dialect::MicroFocus
+            && dialect_cfg
+                .feature_rules
+                .get("move-non-numeric-lit-to-numeric-is-zero")
+                == Some(&coblang_diag::FeatureDisposition::Error));
     match (fig, dst_cat) {
         (FigurativeValue::Space, DataCategory::Numeric | DataCategory::NumericEdited) => {
-            if dialect == Dialect::Acu {
+            if raw_fig_fill {
                 return;
             }
             if dialect == Dialect::MicroFocus {
@@ -823,7 +830,11 @@ fn validate_figurative_move(
         (
             FigurativeValue::LowValue | FigurativeValue::HighValue | FigurativeValue::Quote,
             DataCategory::Numeric | DataCategory::NumericEdited,
-        ) => emit_archaic_or_obsolete_fig_to_numeric(fig, dst_cat, dialect, span, sink),
+        ) => {
+            if !raw_fig_fill {
+                emit_archaic_or_obsolete_fig_to_numeric(fig, dst_cat, dialect, span, sink);
+            }
+        }
         (FigurativeValue::All(_), DataCategory::Numeric) => {
             if let HirExpr::Const {
                 value: HirConstValue::Figurative(HirFigurative::All(bytes)),
@@ -859,9 +870,6 @@ fn emit_archaic_or_obsolete_fig_to_numeric(
     span: SourceSpan,
     sink: &mut DiagnosticSink,
 ) {
-    if dialect == Dialect::Acu {
-        return;
-    }
     if dialect == Dialect::MicroFocus {
         sink.emit(Diagnostic::warning(
             DiagnosticCode::W0006GeneralWarning,
@@ -6063,9 +6071,6 @@ END FUNCTION TFUNC.
         let mut interner = SymbolInterner::new();
         let s_arr = sym(&mut interner, "TBL");
         let s_one = sym(&mut interner, "1");
-        let s_zero = sym(&mut interner, "0");
-        let s_blank = sym(&mut interner, "   ");
-        let s_42 = sym(&mut interner, "42");
         let s_neg2 = sym(&mut interner, "-2");
         let s_two = sym(&mut interner, "2");
         let s_fh = sym(&mut interner, "FH--FCD");
@@ -6117,6 +6122,27 @@ END FUNCTION TFUNC.
             &mut sink,
         );
 
+        exercise_dialect_move_and_acu_figurative_helpers(&mut interner, &mut sink);
+        exercise_set_pow_and_move_size_helpers(
+            (s_arr, s_one, s_neg2, s_two, s_fh),
+            &interner,
+            &mut sink,
+        );
+    }
+
+    /// Exercises `validate_dialect_move_semantics_with_dst` and `Dialect::Acu` figurative move helpers.
+    ///
+    /// # Arguments
+    ///
+    /// * `interner` - Mutable [`SymbolInterner`].
+    /// * `sink` - Diagnostic sink.
+    fn exercise_dialect_move_and_acu_figurative_helpers(
+        interner: &mut SymbolInterner,
+        sink: &mut DiagnosticSink,
+    ) {
+        let s_zero = sym(interner, "0");
+        let s_blank = sym(interner, "   ");
+        let s_42 = sym(interner, "42");
         let gnu = DialectConfig::for_dialect(Dialect::Gnu);
         let mut gnu_ok = DialectConfig::for_dialect(Dialect::Gnu);
         let _ = gnu_ok.feature_rules.insert(
@@ -6138,10 +6164,10 @@ END FUNCTION TFUNC.
                     &z_hir,
                     (DataCategory::Numeric, DataCategory::Alphanumeric),
                     dst_def,
-                    Some(&interner),
+                    Some(interner),
                     &gnu,
                     sp(),
-                    &mut sink,
+                    sink,
                 );
             }
         }
@@ -6158,39 +6184,40 @@ END FUNCTION TFUNC.
             &z_hir,
             (DataCategory::Numeric, DataCategory::Alphanumeric),
             None,
-            Some(&interner),
+            Some(interner),
             &gnu_ok,
             sp(),
-            &mut sink,
+            sink,
         );
-
         validate_figurative_move(
             &FigurativeValue::Space,
             &z_hir,
             DataCategory::Numeric,
-            Dialect::Acu,
+            &DialectConfig::for_dialect(Dialect::Acu),
             sp(),
-            &mut sink,
+            sink,
+        );
+        validate_figurative_move(
+            &FigurativeValue::LowValue,
+            &z_hir,
+            DataCategory::Numeric,
+            &DialectConfig::for_dialect(Dialect::Acu),
+            sp(),
+            sink,
         );
         emit_archaic_or_obsolete_fig_to_numeric(
             &FigurativeValue::Quote,
             DataCategory::Numeric,
             Dialect::Acu,
             sp(),
-            &mut sink,
+            sink,
         );
         emit_archaic_or_obsolete_fig_to_numeric(
             &FigurativeValue::HighValue,
             DataCategory::NumericEdited,
             Dialect::Gnu,
             sp(),
-            &mut sink,
-        );
-
-        exercise_set_pow_and_move_size_helpers(
-            (s_arr, s_one, s_neg2, s_two, s_fh),
-            &interner,
-            &mut sink,
+            sink,
         );
     }
 
@@ -6357,17 +6384,14 @@ END FUNCTION TFUNC.
     ) -> Vec<HirDataItem> {
         let d = |n: u8| DigitCount::try_new(n).unwrap_or(DigitCount::ONE);
         let s = |n: i16| ScaleFactor::try_new(n).unwrap_or(ScaleFactor::ZERO);
-        let defs: [(&str, HirType, Vec<HirOccursDim>); 9] = [
-            (
-                "U-99",
-                HirType::ZonedDecimal {
-                    digits: d(2),
-                    scale: s(0),
-                    sign: NumericSignSpec::Unsigned,
-                    blank_zero: BlankZeroSpec::RetainZero,
-                },
-                Vec::new(),
-            ),
+        let z_uns = |dig: u8, sc_n: i16| HirType::ZonedDecimal {
+            digits: d(dig),
+            scale: s(sc_n),
+            sign: NumericSignSpec::Unsigned,
+            blank_zero: BlankZeroSpec::RetainZero,
+        };
+        let defs: [(&str, HirType); 9] = [
+            ("U-99", z_uns(2, 0)),
             (
                 "S-99V9",
                 HirType::PackedDecimal {
@@ -6376,38 +6400,10 @@ END FUNCTION TFUNC.
                     sign: Signedness::Signed,
                     unsigned_comp6: coblang_hir::Comp6Mode::StandardComp3,
                 },
-                Vec::new(),
             ),
-            (
-                "P-SCALED",
-                HirType::ZonedDecimal {
-                    digits: d(2),
-                    scale: s(-2),
-                    sign: NumericSignSpec::Unsigned,
-                    blank_zero: BlankZeroSpec::RetainZero,
-                },
-                Vec::new(),
-            ),
-            (
-                "BIG-20",
-                HirType::ZonedDecimal {
-                    digits: d(20),
-                    scale: s(0),
-                    sign: NumericSignSpec::Unsigned,
-                    blank_zero: BlankZeroSpec::RetainZero,
-                },
-                Vec::new(),
-            ),
-            (
-                "FRAC-10",
-                HirType::ZonedDecimal {
-                    digits: d(12),
-                    scale: s(10),
-                    sign: NumericSignSpec::Unsigned,
-                    blank_zero: BlankZeroSpec::RetainZero,
-                },
-                Vec::new(),
-            ),
+            ("P-SCALED", z_uns(2, -2)),
+            ("BIG-20", z_uns(20, 0)),
+            ("FRAC-10", z_uns(12, 10)),
             (
                 "FLT-UNS",
                 HirType::BinaryInt {
@@ -6418,7 +6414,6 @@ END FUNCTION TFUNC.
                     endian: coblang_hir::BinaryEndianness::Native,
                     trunc: TruncationPolicy::FullBinaryRange,
                 },
-                Vec::new(),
             ),
             (
                 "AL-4",
@@ -6426,7 +6421,6 @@ END FUNCTION TFUNC.
                     byte_len: 4,
                     justified: JustifiedSpec::Left,
                 },
-                Vec::new(),
             ),
             (
                 "NAT-3",
@@ -6434,7 +6428,6 @@ END FUNCTION TFUNC.
                     char_len: 3,
                     justified: JustifiedSpec::Left,
                 },
-                Vec::new(),
             ),
             (
                 "ODO-G",
@@ -6442,15 +6435,14 @@ END FUNCTION TFUNC.
                     static_byte_len: 8,
                     odo_presence: DynamicOdoPresence::HasDynamicOdo,
                 },
-                Vec::new(),
             ),
         ];
         let mut out = Vec::new();
-        for (idx, (nm, ty, dims)) in defs.into_iter().enumerate() {
+        for (idx, (nm, ty)) in defs.into_iter().enumerate() {
             let id = u32::try_from(idx).unwrap_or(0);
             let sym_id = sym(interner, nm);
             let sz = ty.static_byte_size();
-            out.push(mk_hir_item(id, Some(sym_id), ty, sz, dims));
+            out.push(mk_hir_item(id, Some(sym_id), ty, sz, Vec::new()));
             symtab.insert_symbol(
                 sc,
                 sym_id,
@@ -6461,6 +6453,24 @@ END FUNCTION TFUNC.
                 },
             );
         }
+        bind_unit_cond_table_and_dangling(&mut out, interner, symtab, sc);
+        out
+    }
+
+    /// Appends the `ARR-1` table item and dangling/uninterned bindings onto `out` and `symtab`.
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - Output [`HirDataItem`] vector.
+    /// * `interner` - Mutable [`SymbolInterner`].
+    /// * `symtab` - Mutable [`SymbolTable`].
+    /// * `sc` - Target [`ScopeId`].
+    fn bind_unit_cond_table_and_dangling(
+        out: &mut Vec<HirDataItem>,
+        interner: &mut SymbolInterner,
+        symtab: &mut SymbolTable,
+        sc: ScopeId,
+    ) {
         let arr_sym = sym(interner, "ARR-1");
         out.push(mk_hir_item(
             9,
@@ -6479,37 +6489,22 @@ END FUNCTION TFUNC.
                 indexed_by: Vec::new(),
             }],
         ));
-        symtab.insert_symbol(
-            sc,
-            arr_sym,
-            SymbolCandidate {
-                target: ResolvedSymbol::DataItem(DataItemId::new(9)),
-                qualifiers: Vec::new(),
-                visibility: GlobalVisibility::Local,
-            },
-        );
-        for (nm, id) in [("DANG-IT", 999_u32)] {
-            let ds = sym(interner, nm);
+        let dang_sym = sym(interner, "DANG-IT");
+        for (sid, raw_id) in [
+            (arr_sym, 9_u32),
+            (dang_sym, 999),
+            (SymbolId::new(777_777), 0),
+        ] {
             symtab.insert_symbol(
                 sc,
-                ds,
+                sid,
                 SymbolCandidate {
-                    target: ResolvedSymbol::DataItem(DataItemId::new(id)),
+                    target: ResolvedSymbol::DataItem(DataItemId::new(raw_id)),
                     qualifiers: Vec::new(),
                     visibility: GlobalVisibility::Local,
                 },
             );
         }
-        symtab.insert_symbol(
-            sc,
-            SymbolId::new(777_777),
-            SymbolCandidate {
-                target: ResolvedSymbol::DataItem(DataItemId::new(0)),
-                qualifiers: Vec::new(),
-                visibility: GlobalVisibility::Local,
-            },
-        );
-        out
     }
 
     /// Exercises `extract_static_int_with_items`, `BitNot`, `validate_abbrev_rhs_diagnostics` spans, and `SignCheck`.
@@ -6528,14 +6523,7 @@ END FUNCTION TFUNC.
     ) {
         let mut sink = all_warn_sink();
         let s_five = sym(interner, "5");
-        let s_len = sym(interner, "LENGTH");
-        let s_blen = sym(interner, "BYTE-LENGTH");
         let s_al = sym(interner, "AL-4");
-        let s_nat = sym(interner, "NAT-3");
-        let s_odo = sym(interner, "ODO-G");
-        let s_arr = sym(interner, "ARR-1");
-        let s_dang = sym(interner, "DANG-IT");
-
         let int5 = Expr::Literal {
             atom: ValueAtom::Integer(s_five),
             span: sp(),
@@ -6619,51 +6607,53 @@ END FUNCTION TFUNC.
             interner,
             ConstantFoldingMode::Disabled,
         );
+        exercise_unit_fn_length_matrix(sc, symtab, items, (s_five, s_al), rm1, interner, &mut sink);
+    }
 
+    /// Exercises `extract_static_int_with_items` across `LENGTH` / `BYTE-LENGTH` call shapes and `SignCheck` literals.
+    ///
+    /// # Arguments
+    ///
+    /// * `sc` - Active [`ScopeId`].
+    /// * `symtab` - Populated [`SymbolTable`].
+    /// * `items` - Fixture [`HirDataItem`] slice.
+    /// * `base_syms` - `(s_five, s_al)` symbols.
+    /// * `rm1` - Reference modification fixture.
+    /// * `interner` - Mutable [`SymbolInterner`].
+    /// * `sink` - Diagnostic sink.
+    fn exercise_unit_fn_length_matrix(
+        sc: ScopeId,
+        symtab: &SymbolTable,
+        items: &[HirDataItem],
+        base_syms: (SymbolId, SymbolId),
+        rm1: RefModSpec,
+        interner: &mut SymbolInterner,
+        sink: &mut DiagnosticSink,
+    ) {
+        let (s_five, s_al) = base_syms;
+        let fn_char_len = sym(interner, "LENGTH");
+        let fn_byte_len = sym(interner, "BYTE-LENGTH");
+        let s_nat = sym(interner, "NAT-3");
+        let s_odo = sym(interner, "ODO-G");
+        let s_arr = sym(interner, "ARR-1");
+        let s_dang = sym(interner, "DANG-IT");
+        let int5 = Expr::Literal {
+            atom: ValueAtom::Integer(s_five),
+            span: sp(),
+        };
+        let plain = |sid: SymbolId| Expr::Data(mk_dref_full(sid, Vec::new(), Vec::new(), None));
         for (fn_s, arg_e) in [
+            (fn_char_len, plain(s_al)),
+            (fn_char_len, plain(s_nat)),
+            (fn_byte_len, plain(s_nat)),
+            (fn_char_len, plain(s_odo)),
+            (fn_char_len, plain(s_arr)),
+            (fn_char_len, plain(s_dang)),
+            (fn_char_len, plain(SymbolId::new(777_999))),
+            (SymbolId::new(777_998), plain(s_al)),
+            (s_five, plain(s_al)),
             (
-                s_len,
-                Expr::Data(mk_dref_full(s_al, Vec::new(), Vec::new(), None)),
-            ),
-            (
-                s_len,
-                Expr::Data(mk_dref_full(s_nat, Vec::new(), Vec::new(), None)),
-            ),
-            (
-                s_blen,
-                Expr::Data(mk_dref_full(s_nat, Vec::new(), Vec::new(), None)),
-            ),
-            (
-                s_len,
-                Expr::Data(mk_dref_full(s_odo, Vec::new(), Vec::new(), None)),
-            ),
-            (
-                s_len,
-                Expr::Data(mk_dref_full(s_arr, Vec::new(), Vec::new(), None)),
-            ),
-            (
-                s_len,
-                Expr::Data(mk_dref_full(s_dang, Vec::new(), Vec::new(), None)),
-            ),
-            (
-                s_len,
-                Expr::Data(mk_dref_full(
-                    SymbolId::new(777_999),
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                )),
-            ),
-            (
-                SymbolId::new(777_998),
-                Expr::Data(mk_dref_full(s_al, Vec::new(), Vec::new(), None)),
-            ),
-            (
-                s_five,
-                Expr::Data(mk_dref_full(s_al, Vec::new(), Vec::new(), None)),
-            ),
-            (
-                s_len,
+                fn_char_len,
                 Expr::Data(mk_dref_full(
                     s_al,
                     Vec::new(),
@@ -6672,10 +6662,10 @@ END FUNCTION TFUNC.
                 )),
             ),
             (
-                s_len,
+                fn_char_len,
                 Expr::Data(mk_dref_full(s_al, Vec::new(), Vec::new(), Some(rm1))),
             ),
-            (s_len, int5.clone()),
+            (fn_char_len, int5.clone()),
         ] {
             let fc = Expr::FunctionCall {
                 name: fn_s,
@@ -6692,14 +6682,13 @@ END FUNCTION TFUNC.
                 ConstantFoldingMode::Enabled,
             );
         }
-
         let sign_lit = Condition::SignCheck {
             subject: int5,
             polarity: NegationMode::Positive,
             sign: SignCheckKind::Negative,
             span: sp(),
         };
-        validate_condition_diagnostics(&sign_lit, sc, symtab, items, &[], interner, &mut sink);
+        validate_condition_diagnostics(&sign_lit, sc, symtab, items, &[], interner, sink);
     }
 
     /// Exercises `eval_static_dec_const`, `check_numeric_item_constant_relation`, `check_unsigned_zero_relation`,
@@ -6745,6 +6734,88 @@ END FUNCTION TFUNC.
             }
         }
         let lsc = local_st.create_scope(Some(psc));
+        exercise_unit_string_const_relations(lsc, &mut local_st, items, interner, &mut sink);
+
+        let const_exprs = build_unit_dec_const_exprs(&mut local_st, lsc, interner);
+        let s_one = sym(interner, "1");
+        let one_e = Expr::Literal {
+            atom: ValueAtom::Integer(s_one),
+            span: sp(),
+        };
+        let u99_rm = Expr::Data(mk_dref_full(
+            sym(interner, "U-99"),
+            Vec::new(),
+            Vec::new(),
+            Some(mk_rm(one_e.clone(), None)),
+        ));
+        let _ = check_numeric_item_constant_relation(
+            &u99_rm,
+            &one_e,
+            RelOp::Eq,
+            sp(),
+            (lsc, &local_st, ConstantFoldingMode::Enabled),
+            items,
+            interner,
+            &mut sink,
+        );
+        for lhs_nm in ["U-99", "S-99V9", "P-SCALED", "BIG-20", "FRAC-10", "DANG-IT"] {
+            let lhs = Expr::Data(mk_dref_full(
+                sym(interner, lhs_nm),
+                Vec::new(),
+                Vec::new(),
+                None,
+            ));
+            for rhs_e in &const_exprs {
+                for op in [
+                    RelOp::Eq,
+                    RelOp::Ne,
+                    RelOp::Lt,
+                    RelOp::Le,
+                    RelOp::Gt,
+                    RelOp::Ge,
+                ] {
+                    let rel = Condition::Relation {
+                        subject: lhs.clone(),
+                        op,
+                        rhs: AbbrevRhs::Leaf {
+                            negated: NegationMode::Positive,
+                            op: None,
+                            object: rhs_e.clone(),
+                            span: sp(),
+                        },
+                        span: sp(),
+                    };
+                    validate_condition_diagnostics(
+                        &rel,
+                        lsc,
+                        &local_st,
+                        items,
+                        &[],
+                        interner,
+                        &mut sink,
+                    );
+                }
+            }
+        }
+        exercise_unit_unsigned_zero_and_alpha_refmod(lsc, &local_st, items, interner, &mut sink);
+    }
+
+    /// Exercises constant string relation folding and negated relational operators in `local_st`.
+    ///
+    /// # Arguments
+    ///
+    /// * `lsc` - Active [`ScopeId`].
+    /// * `local_st` - Mutable [`SymbolTable`].
+    /// * `items` - Fixture [`HirDataItem`] slice.
+    /// * `interner` - Mutable [`SymbolInterner`].
+    /// * `sink` - Diagnostic sink.
+    fn exercise_unit_string_const_relations(
+        lsc: ScopeId,
+        local_st: &mut SymbolTable,
+        items: &[HirDataItem],
+        interner: &mut SymbolInterner,
+        sink: &mut DiagnosticSink,
+    ) {
         let k_str = sym(interner, "K-STR-C");
         local_st.insert_symbol(
             lsc,
@@ -6756,25 +6827,18 @@ END FUNCTION TFUNC.
             },
         );
         let k_str_e = Expr::Data(mk_dref_full(k_str, Vec::new(), Vec::new(), None));
-        validate_condition_diagnostics(
-            &Condition::Relation {
-                subject: k_str_e.clone(),
-                op: RelOp::Eq,
-                rhs: AbbrevRhs::Leaf {
-                    negated: NegationMode::Positive,
-                    op: None,
-                    object: k_str_e,
-                    span: sp(),
-                },
+        let eq_c = Condition::Relation {
+            subject: k_str_e.clone(),
+            op: RelOp::Eq,
+            rhs: AbbrevRhs::Leaf {
+                negated: NegationMode::Positive,
+                op: None,
+                object: k_str_e,
                 span: sp(),
             },
-            lsc,
-            &local_st,
-            items,
-            &[],
-            interner,
-            &mut sink,
-        );
+            span: sp(),
+        };
+        validate_condition_diagnostics(&eq_c, lsc, local_st, items, &[], interner, sink);
         let al_e = Expr::Data(mk_dref_full(
             sym(interner, "AL-4"),
             Vec::new(),
@@ -6806,84 +6870,17 @@ END FUNCTION TFUNC.
                 },
                 span: sp(),
             };
-            validate_condition_diagnostics(&cond, lsc, &local_st, items, &[], interner, &mut sink);
+            validate_condition_diagnostics(&cond, lsc, local_st, items, &[], interner, sink);
             validate_condition_diagnostics_with_folding(
                 &cond,
-                (lsc, &local_st),
+                (lsc, local_st),
                 items,
                 &[],
                 ConstantFoldingMode::Disabled,
                 interner,
-                &mut sink,
+                sink,
             );
         }
-
-        let const_exprs = build_unit_dec_const_exprs(&mut local_st, lsc, interner);
-        let s_one = sym(interner, "1");
-        let u99_rm = Expr::Data(mk_dref_full(
-            sym(interner, "U-99"),
-            Vec::new(),
-            Vec::new(),
-            Some(mk_rm(
-                Expr::Literal {
-                    atom: ValueAtom::Integer(s_one),
-                    span: sp(),
-                },
-                None,
-            )),
-        ));
-        let _ = check_numeric_item_constant_relation(
-            &u99_rm,
-            &Expr::Literal {
-                atom: ValueAtom::Integer(s_one),
-                span: sp(),
-            },
-            RelOp::Eq,
-            sp(),
-            (lsc, &local_st, ConstantFoldingMode::Enabled),
-            items,
-            interner,
-            &mut sink,
-        );
-        for lhs_nm in ["U-99", "S-99V9", "P-SCALED", "BIG-20", "FRAC-10", "DANG-IT"] {
-            let lhs = Expr::Data(mk_dref_full(
-                sym(interner, lhs_nm),
-                Vec::new(),
-                Vec::new(),
-                None,
-            ));
-            for rhs_e in &const_exprs {
-                for op in [
-                    RelOp::Eq,
-                    RelOp::Ne,
-                    RelOp::Lt,
-                    RelOp::Le,
-                    RelOp::Gt,
-                    RelOp::Ge,
-                ] {
-                    validate_condition_diagnostics(
-                        &Condition::Relation {
-                            subject: lhs.clone(),
-                            op,
-                            rhs: AbbrevRhs::Leaf {
-                                negated: NegationMode::Positive,
-                                op: None,
-                                object: rhs_e.clone(),
-                                span: sp(),
-                            },
-                            span: sp(),
-                        },
-                        lsc,
-                        &local_st,
-                        items,
-                        &[],
-                        interner,
-                        &mut sink,
-                    );
-                }
-            }
-        }
-        exercise_unit_unsigned_zero_and_alpha_refmod(lsc, &local_st, items, interner, &mut sink);
     }
 
     /// Builds decimal, unary, binary, string, and constant `DataRef` candidates for `eval_static_dec_const`.
@@ -6940,6 +6937,18 @@ END FUNCTION TFUNC.
                 span: sp(),
             });
         }
+        append_unit_dec_arith_exprs(&mut out, interner);
+        out
+    }
+
+    /// Appends decimal unary, binary, and string literal candidates onto `out`.
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - Output [`Expr`] vector.
+    /// * `interner` - Mutable [`SymbolInterner`].
+    fn append_unit_dec_arith_exprs(out: &mut Vec<Expr>, interner: &mut SymbolInterner) {
+        let sc_fn = |n: i16| ScaleFactor::try_new(n).unwrap_or(ScaleFactor::ZERO);
         let d_pos = sym(interner, "125");
         let d_neg = sym(interner, "-125");
         let d_tiny = sym(interner, "5");
@@ -7026,7 +7035,6 @@ END FUNCTION TFUNC.
             rhs: Box::new(d_zero),
             span: sp(),
         });
-        out
     }
 
     /// Exercises `check_unsigned_zero_relation` on `FullBinaryRange` items and `check_relation_literal_length` refmods.
@@ -7060,25 +7068,18 @@ END FUNCTION TFUNC.
             (zero_e.clone(), flt_uns.clone(), RelOp::Eq),
             (flt_uns, zero_e, RelOp::Lt),
         ] {
-            validate_condition_diagnostics(
-                &Condition::Relation {
-                    subject: l,
-                    op,
-                    rhs: AbbrevRhs::Leaf {
-                        negated: NegationMode::Positive,
-                        op: None,
-                        object: r,
-                        span: sp(),
-                    },
+            let rel = Condition::Relation {
+                subject: l,
+                op,
+                rhs: AbbrevRhs::Leaf {
+                    negated: NegationMode::Positive,
+                    op: None,
+                    object: r,
                     span: sp(),
                 },
-                lsc,
-                local_st,
-                items,
-                &[],
-                interner,
-                sink,
-            );
+                span: sp(),
+            };
+            validate_condition_diagnostics(&rel, lsc, local_st, items, &[], interner, sink);
         }
 
         let s_al = sym(interner, "AL-4");
@@ -7089,85 +7090,42 @@ END FUNCTION TFUNC.
         let e0 = mk_int("0", interner);
         let e2 = mk_int("2", interner);
         let e10 = mk_int("10", interner);
-        let lhs = [
-            Expr::Data(mk_dref_full(s_al, Vec::new(), Vec::new(), None)),
-            Expr::Data(mk_dref_full(
-                s_al,
-                Vec::new(),
-                Vec::new(),
-                Some(mk_rm(e0.clone(), Some(e2.clone()))),
-            )),
-            Expr::Data(mk_dref_full(
-                s_al,
-                Vec::new(),
-                Vec::new(),
-                Some(mk_rm(e10, Some(e2.clone()))),
-            )),
-            Expr::Data(mk_dref_full(
-                s_al,
-                Vec::new(),
-                Vec::new(),
-                Some(mk_rm(e2.clone(), Some(e0))),
-            )),
-            Expr::Data(mk_dref_full(
-                s_al,
-                Vec::new(),
-                Vec::new(),
-                Some(mk_rm(e2.clone(), Some(e2))),
-            )),
+        let rm_dref = |rm_opt| Expr::Data(mk_dref_full(s_al, Vec::new(), Vec::new(), rm_opt));
+        let lhs_list = [
+            rm_dref(None),
+            rm_dref(Some(mk_rm(e0.clone(), Some(e2.clone())))),
+            rm_dref(Some(mk_rm(e10, Some(e2.clone())))),
+            rm_dref(Some(mk_rm(e2.clone(), Some(e0)))),
+            rm_dref(Some(mk_rm(e2.clone(), Some(e2)))),
         ];
-        let sc_fn = |n: i16| ScaleFactor::try_new(n).unwrap_or(ScaleFactor::ZERO);
-        let s_12345 = sym(interner, "12345");
-        let s_neg12345 = sym(interner, "-12345");
-        let s_5 = sym(interner, "5");
+        let dec_lit = |s: &str, sc_n: i16, sgn, int: &mut SymbolInterner| Expr::Literal {
+            atom: ValueAtom::Decimal {
+                digits: sym(int, s),
+                scale: ScaleFactor::try_new(sc_n).unwrap_or(ScaleFactor::ZERO),
+                sign: sgn,
+            },
+            span: sp(),
+        };
         let lits = [
-            Expr::Literal {
-                atom: ValueAtom::Decimal {
-                    digits: s_12345,
-                    scale: sc_fn(0),
-                    sign: coblang_syntax::LiteralSign::Negative,
-                },
-                span: sp(),
-            },
-            Expr::Literal {
-                atom: ValueAtom::Decimal {
-                    digits: s_neg12345,
-                    scale: sc_fn(2),
-                    sign: coblang_syntax::LiteralSign::Negative,
-                },
-                span: sp(),
-            },
-            Expr::Literal {
-                atom: ValueAtom::Decimal {
-                    digits: s_5,
-                    scale: sc_fn(5),
-                    sign: coblang_syntax::LiteralSign::Positive,
-                },
-                span: sp(),
-            },
+            dec_lit("12345", 0, coblang_syntax::LiteralSign::Negative, interner),
+            dec_lit("-12345", 2, coblang_syntax::LiteralSign::Negative, interner),
+            dec_lit("5", 5, coblang_syntax::LiteralSign::Positive, interner),
         ];
-        for lhs in &lhs {
+        for lhs in &lhs_list {
             for lit in &lits {
                 for op in [RelOp::Eq, RelOp::Ne, RelOp::Lt] {
-                    validate_condition_diagnostics(
-                        &Condition::Relation {
-                            subject: lhs.clone(),
-                            op,
-                            rhs: AbbrevRhs::Leaf {
-                                negated: NegationMode::Positive,
-                                op: None,
-                                object: lit.clone(),
-                                span: sp(),
-                            },
+                    let rel = Condition::Relation {
+                        subject: lhs.clone(),
+                        op,
+                        rhs: AbbrevRhs::Leaf {
+                            negated: NegationMode::Positive,
+                            op: None,
+                            object: lit.clone(),
                             span: sp(),
                         },
-                        lsc,
-                        local_st,
-                        items,
-                        &[],
-                        interner,
-                        sink,
-                    );
+                        span: sp(),
+                    };
+                    validate_condition_diagnostics(&rel, lsc, local_st, items, &[], interner, sink);
                 }
             }
         }

@@ -2,6 +2,8 @@
 //! HIR-to-`cobol` MLIR lowering, `LINAGE`/`RELATIVE KEY`/`DEPENDING ON` register sync,
 //! and post-I/O `DECLARATIVES` dispatch.
 
+#![forbid(unsafe_code)]
+
 use coblang_common::{DataItemId, FileConnectorId, Result, SourceSpan};
 use coblang_decimal::EbcdicCodepage;
 use coblang_hir::{
@@ -706,15 +708,24 @@ pub(crate) fn lower_file_delete_physical<'ctx, 'b, 'e: 'b>(
             arith::cmpi(state.ctx.raw(), CmpiPredicate::Ne, any_failed, z0, loc),
             prog_ctx.fallback_val,
         );
-        emit_size_error_branch(
-            cond,
-            &stmt.on_exception,
-            &stmt.not_on_exception,
-            loc,
-            block,
-            prog_ctx,
-            state,
-        )?;
+        let then_reg = Region::new();
+        let then_blk = then_reg.append_block(Block::new(&[]));
+        state.last_emitted_stmt_trace = None;
+        for st in &stmt.on_exception {
+            lower_stmt(st, &then_blk, prog_ctx, state)?;
+        }
+        let _ = then_blk.append_operation(scf::r#yield(&[], loc));
+
+        let else_reg = Region::new();
+        let else_blk = else_reg.append_block(Block::new(&[]));
+        state.last_emitted_stmt_trace = None;
+        for st in &stmt.not_on_exception {
+            lower_stmt(st, &else_blk, prog_ctx, state)?;
+        }
+        let _ = else_blk.append_operation(scf::r#yield(&[], loc));
+
+        state.last_emitted_stmt_trace = None;
+        let _ = block.append_operation(scf::r#if(cond, &[], then_reg, else_reg, loc));
     }
     Ok(())
 }
@@ -1344,7 +1355,9 @@ pub(crate) fn emit_post_io_dispatch<'ctx, 'b, 'e: 'b>(
         let c5 = emit_eq_i32(rc, POST_IO_FIRE_AT_EOP, block, prog_ctx, state, loc);
         let c13 = append_val(block, arith::ori(c1, c3, loc), prog_ctx.fallback_val);
         let fire_on = append_val(block, arith::ori(c13, c5, loc), prog_ctx.fallback_val);
+        state.last_emitted_stmt_trace = None;
         emit_size_error_branch(fire_on, on_stmts, &[], loc, block, prog_ctx, state)?;
+        state.last_emitted_stmt_trace = None;
     }
 
     if !not_on_stmts.is_empty() {
@@ -1360,7 +1373,9 @@ pub(crate) fn emit_post_io_dispatch<'ctx, 'b, 'e: 'b>(
         let c6 = emit_eq_i32(rc, POST_IO_FIRE_NOT_AT_EOP, block, prog_ctx, state, loc);
         let c24 = append_val(block, arith::ori(c2, c4, loc), prog_ctx.fallback_val);
         let fire_not = append_val(block, arith::ori(c24, c6, loc), prog_ctx.fallback_val);
+        state.last_emitted_stmt_trace = None;
         emit_size_error_branch(fire_not, not_on_stmts, &[], loc, block, prog_ctx, state)?;
+        state.last_emitted_stmt_trace = None;
     }
 
     for (code, slot) in [
@@ -1781,6 +1796,10 @@ const fn extract_decimal_digits(ty: &HirType) -> u8 {
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - MLIR location.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if dynamic `ASSIGN` place view lowering fails.
 pub(crate) fn emit_dynamic_assign_slice<'ctx, 'b, 'e: 'b>(
     fc: &HirFileConnector,
     span: SourceSpan,
@@ -1879,6 +1898,10 @@ fn eval_one_linage_param<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - MLIR location.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if `RELATIVE KEY` integer evaluation fails.
 pub(crate) fn eval_rel_key_i64<'ctx, 'b, 'e: 'b>(
     fc: &HirFileConnector,
     span: SourceSpan,

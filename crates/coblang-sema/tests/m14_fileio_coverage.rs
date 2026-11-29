@@ -12,6 +12,11 @@ use coblang_sema::lower_compilation_group;
 use coblang_syntax::parse_preprocessed_unit;
 
 /// Runs preprocess + parse + sema on `src`, returning `(Result<ResolvedHirModule>, DiagnosticSink)`.
+///
+/// # Arguments
+///
+/// * `src` - Test `&str` src argument.
+/// * `dialect` - Test `Dialect` dialect argument.
 fn sema_check(src: &str, dialect: Dialect) -> Result<(Result<ResolvedHirModule>, DiagnosticSink)> {
     let dcfg = DialectConfig::for_dialect(dialect);
     let mem = InMemoryCopybookResolver::new();

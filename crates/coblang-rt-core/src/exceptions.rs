@@ -2734,6 +2734,9 @@ pub fn format_cob_stacktrace(frames: &[DumpStackFrame], started_by: &str) -> Str
                 frame.module_name
             );
             for (proc_lbl, file, line) in &frame.locations {
+                if file.is_empty() {
+                    continue;
+                }
                 if proc_lbl.is_empty() {
                     let _ = writeln!(out, "\tat {file}:{line}");
                 } else {
@@ -2788,6 +2791,833 @@ pub fn format_module_dump_report(
         );
         for (sec_kind, rows) in &m.sections {
             let rendered = format_dump_section(*sec_kind, rows);
+            if !rendered.is_empty() {
+                out.push_str(&rendered);
+                out.push('\n');
+            }
+        }
+        let _ = writeln!(
+            out,
+            "END OF DUMP - {}\n**********************\n",
+            m.program_id
+        );
+    }
+    out
+}
+
+/// Typed storage formatting descriptor for `GnuCOBOL`-compatible `-fdump` variable output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DumpValueSpec {
+    /// Legacy raw `0x...` hex fallback (`kind_tag == 0` for unannotated callers).
+    LegacyRaw {
+        /// Whether this entry is a group header.
+        is_group: bool,
+    },
+    /// Group header (`"."` when non-null, `"."` + `<NULL> address` when null).
+    Group,
+    /// Elementary alphanumeric / edited / raw item.
+    Alphanumeric,
+    /// Elementary `USAGE DISPLAY` zoned decimal item.
+    ZonedDecimal {
+        /// Total declared decimal digits (`1..=38`).
+        digits: u8,
+        /// Fractional decimal digits (`0..=digits`).
+        scale: u8,
+        /// Whether declared `SIGNED` (`PIC S9...`).
+        signed: bool,
+        /// `SIGN IS LEADING` flag.
+        leading_sign: bool,
+        /// `SIGN IS SEPARATE` flag.
+        separate_sign: bool,
+    },
+    /// Elementary `COMP-3` / `COMP-6` packed BCD item.
+    PackedDecimal {
+        /// Total declared decimal digits (`1..=38`).
+        digits: u8,
+        /// Fractional decimal digits (`0..=digits`).
+        scale: u8,
+        /// Whether declared `SIGNED` (`PIC S9...`).
+        signed: bool,
+        /// `true` for unsigned nibble-only `COMP-6`.
+        comp6: bool,
+    },
+    /// Elementary `BINARY` / `COMP` / `COMP-4` / `COMP-5` / `COMP-X` integer item.
+    BinaryInt {
+        /// Declared display digit width (`1..=38`).
+        digits: u8,
+        /// Fractional decimal digits (`0..=digits`).
+        scale: u8,
+        /// Whether declared `SIGNED` (`PIC S9...`).
+        signed: bool,
+        /// `true` when stored big-endian (`COMP` / `COMP-4` / `COMP-X`).
+        big_endian: bool,
+    },
+}
+
+impl DumpValueSpec {
+    /// Returns `true` when `self` represents a group header.
+    #[must_use]
+    pub const fn is_group(self) -> bool {
+        match self {
+            Self::LegacyRaw { is_group } => is_group,
+            Self::Group => true,
+            Self::Alphanumeric
+            | Self::ZonedDecimal { .. }
+            | Self::PackedDecimal { .. }
+            | Self::BinaryInt { .. } => false,
+        }
+    }
+
+    /// Packs `(level, self)` into the 64-bit `s2` word of `__M13_RT__:DUMP:VAR`.
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - COBOL hierarchy level (`1..=49` or `77`).
+    #[must_use]
+    pub const fn to_packed_bits(self, level: u8) -> i64 {
+        let base = (level as i64) & 0x7F;
+        match self {
+            Self::LegacyRaw { is_group } => base | ((is_group as i64) << 8),
+            Self::Group => base | (1 << 8) | (1 << 9),
+            Self::Alphanumeric => base | (2 << 9),
+            Self::ZonedDecimal {
+                digits,
+                scale,
+                signed,
+                leading_sign,
+                separate_sign,
+            } => {
+                base | (3 << 9)
+                    | ((digits as i64) << 12)
+                    | ((scale as i64) << 20)
+                    | ((signed as i64) << 28)
+                    | ((leading_sign as i64) << 29)
+                    | ((separate_sign as i64) << 30)
+            }
+            Self::PackedDecimal {
+                digits,
+                scale,
+                signed,
+                comp6,
+            } => {
+                base | (4 << 9)
+                    | ((digits as i64) << 12)
+                    | ((scale as i64) << 20)
+                    | ((signed as i64) << 28)
+                    | ((comp6 as i64) << 29)
+            }
+            Self::BinaryInt {
+                digits,
+                scale,
+                signed,
+                big_endian,
+            } => {
+                base | (5 << 9)
+                    | ((digits as i64) << 12)
+                    | ((scale as i64) << 20)
+                    | ((signed as i64) << 28)
+                    | ((big_endian as i64) << 29)
+            }
+        }
+    }
+
+    /// Unpacks `(level, DumpValueSpec)` from a 64-bit `s2` word produced by [`Self::to_packed_bits`].
+    ///
+    /// # Arguments
+    ///
+    /// * `bits` - Packed 64-bit `s2` descriptor word.
+    #[must_use]
+    pub fn from_packed_bits(bits: i64) -> (u8, Self) {
+        let level = u8::try_from(bits & 0x7F).unwrap_or(1);
+        let is_grp = (bits & 0x100) != 0;
+        let tag = (bits >> 9) & 0x7;
+        let digits = u8::try_from((bits >> 12) & 0xFF).unwrap_or(1);
+        let scale = u8::try_from((bits >> 20) & 0xFF).unwrap_or(0);
+        let signed = ((bits >> 28) & 1) != 0;
+        let flag_a = ((bits >> 29) & 1) != 0;
+        let flag_b = ((bits >> 30) & 1) != 0;
+        let spec = match tag {
+            1 => Self::Group,
+            2 => Self::Alphanumeric,
+            3 => Self::ZonedDecimal {
+                digits,
+                scale,
+                signed,
+                leading_sign: flag_a,
+                separate_sign: flag_b,
+            },
+            4 => Self::PackedDecimal {
+                digits,
+                scale,
+                signed,
+                comp6: flag_a,
+            },
+            5 => Self::BinaryInt {
+                digits,
+                scale,
+                signed,
+                big_endian: flag_a,
+            },
+            _ => Self::LegacyRaw { is_group: is_grp },
+        };
+        (level, spec)
+    }
+}
+
+/// Multi-dimensional `-fdump` row supporting group vs elementary `<NULL> address` punctuation and N-D `same as (...)` compression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DumpRichRow {
+    /// COBOL hierarchy level (`1..=49` or `77`).
+    pub level: u8,
+    /// Data-item display name (`"FILLER"` when unnamed).
+    pub name: String,
+    /// Whether this item is a group header (`"."` suffix).
+    pub is_group: bool,
+    /// 1-based `OCCURS` subscripts from outermost to innermost (`[]`, `[1]`, `[1, 2]`).
+    pub subscripts: Vec<u32>,
+    /// Formatted value (`None` for non-null groups, `Some("<NULL> address")`, `Some("<ABORTED>")`, or display text).
+    pub formatted_value: Option<String>,
+}
+
+/// Named `-fdump` section block (`FD <name>`, `WORKING-STORAGE`, `LOCAL-STORAGE`, or `LINKAGE`) inside [`RenderedRichModuleDump`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DumpSectionBlock {
+    /// Banner title (`"FD FLATFILE"`, `"WORKING-STORAGE"`, `"LOCAL-STORAGE"`, `"LINKAGE"`).
+    pub header_title: String,
+    /// Optional status preamble printed immediately after `**********************\n` (e.g. `FD` open/status lines).
+    pub preamble: String,
+    /// Ordered item rows for this section block.
+    pub rows: Vec<DumpRichRow>,
+}
+
+/// Pre-rendered module blocks for [`format_rich_module_dump_report`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedRichModuleDump {
+    /// Module `PROGRAM-ID` / `ENTRY` identifier.
+    pub program_id: String,
+    /// Source filename (e.g. `"prog.cob"`).
+    pub source_file: String,
+    /// Compile timestamp label.
+    pub compile_time: String,
+    /// Ordered [`DumpSectionBlock`]s (`FD`s, `WORKING-STORAGE`, `LOCAL-STORAGE`, `LINKAGE`).
+    pub blocks: Vec<DumpSectionBlock>,
+}
+
+/// Formats `bytes` according to `spec` using `GnuCOBOL` `-fdump` numeric, figurative, quoted, escaped, and hex-ruler rules.
+///
+/// # Arguments
+///
+/// * `bytes` - Live storage bytes of the item.
+/// * `spec` - [`DumpValueSpec`] describing the item's storage representation.
+#[must_use]
+pub fn format_dump_typed_bytes(bytes: &[u8], spec: DumpValueSpec) -> Option<String> {
+    match spec {
+        DumpValueSpec::LegacyRaw { is_group: true } | DumpValueSpec::Group => None,
+        DumpValueSpec::LegacyRaw { is_group: false } => Some(format_dump_raw_bytes(bytes)),
+        DumpValueSpec::Alphanumeric => Some(format_gnu_dump_alphanumeric(bytes)),
+        DumpValueSpec::ZonedDecimal {
+            digits,
+            scale,
+            signed,
+            leading_sign,
+            separate_sign,
+        } => Some(
+            try_format_dump_zoned(bytes, digits, scale, signed, leading_sign, separate_sign)
+                .unwrap_or_else(|| format_gnu_dump_alphanumeric(bytes)),
+        ),
+        DumpValueSpec::PackedDecimal {
+            digits,
+            scale,
+            signed,
+            comp6,
+        } => Some(
+            try_format_dump_packed(bytes, digits, scale, signed, comp6)
+                .unwrap_or_else(|| format_gnu_dump_alphanumeric(bytes)),
+        ),
+        DumpValueSpec::BinaryInt {
+            digits,
+            scale,
+            signed,
+            big_endian,
+        } => Some(format_dump_binary(bytes, digits, scale, signed, big_endian)),
+    }
+}
+
+/// Formats a decimal digit string with `GnuCOBOL` `-fdump` sign column (`'-'`, `'+'`, or `' '`) and optional `'.'` scale point.
+///
+/// # Arguments
+///
+/// * `digits_ascii` - Zero-padded ASCII digit slice of length `digits`.
+/// * `scale` - Fractional digit count (`0..=digits.len()`).
+/// * `signed` - Whether the field is declared `SIGNED`.
+/// * `is_neg` - Whether the decoded value is strictly negative (`< 0`).
+#[must_use]
+fn format_dump_fixed_digits(
+    digits_ascii: &[u8],
+    scale: usize,
+    signed: bool,
+    is_neg: bool,
+) -> String {
+    let any_nonzero = digits_ascii.iter().any(|&d| d != b'0');
+    let eff_scale = scale.min(digits_ascii.len());
+    let split_at = digits_ascii.len() - eff_scale;
+    let mut out = String::with_capacity(digits_ascii.len() + 3);
+    out.push(' ');
+    if signed {
+        out.push(if is_neg && any_nonzero { '-' } else { '+' });
+    }
+    for &b in digits_ascii.get(..split_at).unwrap_or(&[]) {
+        out.push(char::from(b));
+    }
+    if eff_scale > 0 {
+        out.push('.');
+        for &b in digits_ascii.get(split_at..).unwrap_or(&[]) {
+            out.push(char::from(b));
+        }
+    }
+    out
+}
+
+/// Decodes a single ASCII/overpunch sign byte into `(ascii_digit, is_negative)`.
+///
+/// # Arguments
+///
+/// * `b` - Raw sign-bearing byte in a `USAGE DISPLAY` field.
+#[must_use]
+const fn decode_zoned_sign_byte(b: u8) -> Option<(u8, bool)> {
+    match b {
+        b'0'..=b'9' => Some((b, false)),
+        b'{' | b'@' => Some((b'0', false)),
+        b'A'..=b'I' => Some((b'1' + (b - b'A'), false)),
+        b'}' => Some((b'0', true)),
+        b'J'..=b'R' => Some((b'1' + (b - b'J'), true)),
+        b'p'..=b'y' => Some((b'0' + (b - b'p'), true)),
+        _ => None,
+    }
+}
+
+/// Attempts to format a `USAGE DISPLAY` zoned decimal field, returning `None` when bytes contain non-numeric data.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw storage slice.
+/// * `digits` - Declared decimal digit count.
+/// * `scale` - Fractional digit count.
+/// * `signed` - Whether declared `SIGNED`.
+/// * `leading_sign` - `SIGN IS LEADING` flag.
+/// * `separate_sign` - `SIGN IS SEPARATE` flag.
+#[must_use]
+fn try_format_dump_zoned(
+    bytes: &[u8],
+    digits: u8,
+    scale: u8,
+    signed: bool,
+    leading_sign: bool,
+    separate_sign: bool,
+) -> Option<String> {
+    let mut out_digits = Vec::with_capacity(bytes.len());
+    let mut is_neg = false;
+    if signed && separate_sign {
+        let (sign_b, body) = if leading_sign {
+            let (&first, rest) = bytes.split_first()?;
+            (first, rest)
+        } else {
+            let (&last, rest) = bytes.split_last()?;
+            (last, rest)
+        };
+        is_neg = match sign_b {
+            b'-' => true,
+            b'+' | b' ' => false,
+            _ => return None,
+        };
+        if body.is_empty() {
+            return None;
+        }
+        for &b in body {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            out_digits.push(b);
+        }
+    } else {
+        if bytes.is_empty() {
+            return None;
+        }
+        let sign_idx = if leading_sign { 0 } else { bytes.len() - 1 };
+        for (i, &b) in bytes.iter().enumerate() {
+            if signed && i == sign_idx {
+                let (d, neg) = decode_zoned_sign_byte(b)?;
+                is_neg = neg;
+                out_digits.push(d);
+            } else if b.is_ascii_digit() {
+                out_digits.push(b);
+            } else {
+                return None;
+            }
+        }
+    }
+    let want = usize::from(digits).max(out_digits.len());
+    while out_digits.len() < want {
+        out_digits.insert(0, b'0');
+    }
+    Some(format_dump_fixed_digits(
+        &out_digits,
+        usize::from(scale),
+        signed,
+        is_neg,
+    ))
+}
+
+/// Attempts to format a `COMP-3` / `COMP-6` BCD field, returning `None` when any digit nibble exceeds `9`.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw packed storage slice.
+/// * `digits` - Declared decimal digit count.
+/// * `scale` - Fractional digit count.
+/// * `signed` - Whether declared `SIGNED`.
+/// * `comp6` - `true` for unsigned `COMP-6`.
+#[must_use]
+fn try_format_dump_packed(
+    bytes: &[u8],
+    digits: u8,
+    scale: u8,
+    signed: bool,
+    comp6: bool,
+) -> Option<String> {
+    let (&last, prefix) = bytes.split_last()?;
+    let mut nibs = Vec::with_capacity(bytes.len() * 2);
+    for &b in prefix {
+        let hi = b >> 4;
+        let lo = b & 0x0F;
+        if hi > 9 || lo > 9 {
+            return None;
+        }
+        nibs.push(b'0' + hi);
+        nibs.push(b'0' + lo);
+    }
+    let hi_last = last >> 4;
+    let lo_last = last & 0x0F;
+    let is_neg = if comp6 {
+        if hi_last > 9 || lo_last > 9 {
+            return None;
+        }
+        nibs.push(b'0' + hi_last);
+        nibs.push(b'0' + lo_last);
+        false
+    } else {
+        if hi_last > 9 {
+            return None;
+        }
+        nibs.push(b'0' + hi_last);
+        signed && matches!(lo_last, 0x0B | 0x0D)
+    };
+    let want = usize::from(digits);
+    let start = nibs.len().saturating_sub(want);
+    let mut trimmed = nibs.get(start..).unwrap_or(&nibs).to_vec();
+    while trimmed.len() < want {
+        trimmed.insert(0, b'0');
+    }
+    Some(format_dump_fixed_digits(
+        &trimmed,
+        usize::from(scale),
+        signed,
+        is_neg,
+    ))
+}
+
+/// Formats a `1..=16`-byte binary integer (`BINARY`, `COMP`, `COMP-4`, `COMP-5`, `COMP-X`) for `-fdump`.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw integer bytes.
+/// * `digits` - Declared decimal digit width.
+/// * `scale` - Fractional digit count.
+/// * `signed` - Whether declared `SIGNED`.
+/// * `big_endian` - `true` for big-endian storage (`COMP` / `COMP-4` / `COMP-X`).
+#[must_use]
+fn format_dump_binary(
+    bytes: &[u8],
+    digits: u8,
+    scale: u8,
+    signed: bool,
+    big_endian: bool,
+) -> String {
+    if bytes.is_empty() || bytes.len() > 16 {
+        return format_gnu_dump_alphanumeric(bytes);
+    }
+    let is_neg_ones_comp =
+        big_endian && signed && bytes.len() > 8 && bytes.first().is_some_and(|b| (b & 0x80) != 0);
+    let (mag, is_neg) = if is_neg_ones_comp {
+        let mut acc = 0_u128;
+        for &b in bytes {
+            acc = (acc << 8) | u128::from(!b);
+        }
+        (acc, acc != 0)
+    } else if signed {
+        let msb_neg = if big_endian {
+            bytes.first().is_some_and(|b| (b & 0x80) != 0)
+        } else {
+            bytes.last().is_some_and(|b| (b & 0x80) != 0)
+        };
+        let mut acc = if msb_neg { u128::MAX } else { 0_u128 };
+        if big_endian {
+            for &b in bytes {
+                acc = (acc << 8) | u128::from(b);
+            }
+        } else {
+            for &b in bytes.iter().rev() {
+                acc = (acc << 8) | u128::from(b);
+            }
+        }
+        let v = i128::from_ne_bytes(acc.to_ne_bytes());
+        (v.unsigned_abs(), v < 0)
+    } else {
+        let mut acc = 0_u128;
+        if big_endian {
+            for &b in bytes {
+                acc = (acc << 8) | u128::from(b);
+            }
+        } else {
+            for &b in bytes.iter().rev() {
+                acc = (acc << 8) | u128::from(b);
+            }
+        }
+        (acc, false)
+    };
+    let dec_str = mag.to_string();
+    let dec_b = dec_str.as_bytes();
+    let want = usize::from(digits).max(1);
+    let mut padded = Vec::with_capacity(want.max(dec_b.len()));
+    if dec_b.len() < want {
+        padded.resize(want - dec_b.len(), b'0');
+        padded.extend_from_slice(dec_b);
+    } else {
+        let keep_from = dec_b.len() - want;
+        padded.extend_from_slice(dec_b.get(keep_from..).unwrap_or(dec_b));
+    }
+    format_dump_fixed_digits(&padded, usize::from(scale), signed, is_neg)
+}
+
+/// Formats printable ASCII `bytes` in `GnuCOBOL` 57-character quoted `-fdump` chunks (`57:'...'`).
+///
+/// # Arguments
+///
+/// * `bytes` - Printable ASCII slice (`0x20..=0x7E`).
+#[must_use]
+fn format_gnu_quoted_chunks(bytes: &[u8]) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::new();
+    let mut offset = 0_usize;
+    while offset < bytes.len() {
+        let end = (offset + 57).min(bytes.len());
+        let chunk = bytes.get(offset..end).unwrap_or(&[]);
+        if offset == 0 {
+            out.push('\'');
+        } else {
+            let _ = write!(out, "\n{offset:>40}:'");
+        }
+        for &b in chunk {
+            out.push(char::from(b));
+        }
+        out.push('\'');
+        offset = end;
+    }
+    out
+}
+
+/// Formats escapable ASCII + `{NUL, TAB, LF, CR}` bytes in `GnuCOBOL` 57-column unquoted backslash notation.
+///
+/// # Arguments
+///
+/// * `bytes` - Non-empty byte slice containing only `{0x00, 0x09, 0x0A, 0x0D, 0x20..=0x7E}`.
+#[must_use]
+fn format_gnu_escaped_chunks(bytes: &[u8]) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::new();
+    let mut col_used = 0_usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        let (esc_prefix, ch, width) = match b {
+            0x00 => (true, '0', 2_usize),
+            b'\\' => (true, '\\', 2),
+            b'\t' => (true, 't', 2),
+            b'\n' => (true, 'n', 2),
+            b'\r' => (true, 'r', 2),
+            _ => (false, char::from(b), 1),
+        };
+        if col_used > 0 && col_used + width > 57 {
+            let pos1 = idx + 1;
+            let _ = write!(out, "\n{pos1:>38} : ");
+            col_used = 0;
+        }
+        if esc_prefix {
+            out.push('\\');
+        }
+        out.push(ch);
+        col_used += width;
+    }
+    out
+}
+
+/// Formats arbitrary binary/control bytes using `GnuCOBOL`'s 24-byte 2-line character + uppercase hex ruler.
+///
+/// # Arguments
+///
+/// * `bytes` - Non-empty raw byte slice.
+#[must_use]
+fn format_gnu_hex_ruler(bytes: &[u8]) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::new();
+    let mut row_off = 0_usize;
+    while row_off < bytes.len() {
+        let end = (row_off + 24).min(bytes.len());
+        let chunk = bytes.get(row_off..end).unwrap_or(&[]);
+        if row_off > 0 {
+            out.push_str("\n                                         ");
+        }
+        for (i, &b) in chunk.iter().enumerate() {
+            if i > 0 && i % 4 == 0 {
+                out.push(' ');
+            }
+            out.push(' ');
+            out.push(if (0x20..=0x7E).contains(&b) {
+                char::from(b)
+            } else {
+                ' '
+            });
+        }
+        let pos1 = row_off + 1;
+        let _ = write!(out, "\n{pos1:>38} x ");
+        for (i, &b) in chunk.iter().enumerate() {
+            if i > 0 && i % 4 == 0 {
+                out.push(' ');
+            }
+            let _ = write!(out, "{b:02X}");
+        }
+        row_off = end;
+    }
+    out
+}
+
+/// Formats elementary alphanumeric or invalid-numeric bytes using `GnuCOBOL` `-fdump` conventions.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw storage slice.
+#[must_use]
+pub fn format_gnu_dump_alphanumeric(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::from("''");
+    }
+    if bytes.iter().all(|&b| b == b' ') {
+        return if bytes.len() > 1 {
+            String::from("ALL SPACES")
+        } else {
+            String::from("SPACE")
+        };
+    }
+    if bytes.len() > 1 && bytes.iter().all(|&b| b == b'0') {
+        return String::from("ALL ZEROES");
+    }
+    if bytes.iter().all(|&b| b == 0) {
+        return if bytes.len() > 1 {
+            String::from("ALL LOW-VALUES")
+        } else {
+            String::from("LOW-VALUE")
+        };
+    }
+    if bytes.iter().all(|&b| b == 0xFF) {
+        return if bytes.len() > 1 {
+            String::from("ALL HIGH-VALUES")
+        } else {
+            String::from("HIGH-VALUE")
+        };
+    }
+    if bytes.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+        let trim_len = bytes
+            .iter()
+            .rposition(|&b| b != b' ')
+            .map_or(1, |idx| idx + 1);
+        return format_gnu_quoted_chunks(bytes.get(..trim_len).unwrap_or(bytes));
+    }
+    let non_nul_len = bytes.iter().rposition(|&b| b != 0).map_or(0, |idx| idx + 1);
+    if bytes.len() - non_nul_len >= 2 {
+        let prefix = bytes.get(..non_nul_len).unwrap_or(&[]);
+        if prefix.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+            let mut out = format_gnu_quoted_chunks(prefix);
+            out.push_str("\n                                  trailing LOW-VALUES");
+            return out;
+        }
+    }
+    if bytes
+        .iter()
+        .all(|&b| matches!(b, 0x00 | b'\t' | b'\n' | b'\r' | 0x20..=0x7E))
+    {
+        let trim_len = bytes
+            .iter()
+            .rposition(|&b| b != b' ')
+            .map_or(bytes.len(), |idx| idx + 1);
+        return format_gnu_escaped_chunks(bytes.get(..trim_len).unwrap_or(bytes));
+    }
+    format_gnu_hex_ruler(bytes)
+}
+
+/// Formats comma-separated 1-based subscripts (`" (1)"` or `" (1,2)"`), returning `""` when `subs` is empty.
+///
+/// # Arguments
+///
+/// * `subs` - 1-based subscript slice.
+#[must_use]
+fn format_sub_list_suffix(subs: &[u32]) -> String {
+    use core::fmt::Write as _;
+    if subs.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from(" (");
+    for (i, &v) in subs.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        let _ = write!(s, "{v}");
+    }
+    s.push(')');
+    s
+}
+
+/// Formats a single [`DumpRichRow`] line.
+///
+/// # Arguments
+///
+/// * `row` - Item row to format.
+#[must_use]
+fn format_single_rich_dump_row(row: &DumpRichRow) -> String {
+    let indent = dump_level_indent(row.level);
+    let lvl_col = format!("{indent}{:02}", row.level);
+    let sub_suffix = format_sub_list_suffix(&row.subscripts);
+    let dot = if row.is_group { "." } else { "" };
+    match row.formatted_value.as_deref() {
+        None => format!("{lvl_col:<10}{}{sub_suffix}.\n", row.name),
+        Some("<NULL> address") => {
+            let lhs = format!("{lvl_col:<10}{}{sub_suffix}{dot}", row.name);
+            if lhs.len() < 41 {
+                format!("{lhs:<41}<NULL> address\n")
+            } else {
+                format!("{lhs} <NULL> address\n")
+            }
+        }
+        Some("<ABORTED>") => {
+            let lhs = format!("{lvl_col:<10}{}{sub_suffix}", row.name);
+            format!(
+                "{lhs:<41}\n >>>> Dump of {} aborted! <<<< !!\n**********************\n",
+                row.name
+            )
+        }
+        Some(v) => {
+            let lhs = format!("{lvl_col:<10}{}{sub_suffix}", row.name);
+            if lhs.len() < 41 {
+                format!("{lhs:<41}{v}\n")
+            } else {
+                format!("{lhs} {v}\n")
+            }
+        }
+    }
+}
+
+/// Renders a [`DumpSectionBlock`] with multi-dimensional `OCCURS` `same as (...)` run-length compression.
+///
+/// # Arguments
+///
+/// * `block` - Section block to render.
+#[must_use]
+pub fn format_dump_section_block(block: &DumpSectionBlock) -> String {
+    use core::fmt::Write as _;
+    if block.rows.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    out.push_str(&block.header_title);
+    out.push_str("\n**********************\n");
+    out.push_str(&block.preamble);
+    let mut idx = 0_usize;
+    while let Some(row) = block.rows.get(idx) {
+        if !row.is_group
+            && let Some((&sub_start, prefix_subs)) = row.subscripts.split_last()
+            && let Some(val) = row.formatted_value.as_deref()
+            && val != "<NULL> address"
+            && val != "<ABORTED>"
+        {
+            let mut run_end_idx = idx;
+            let mut last_sub = sub_start;
+            while let Some(next_row) = block.rows.get(run_end_idx + 1) {
+                if !next_row.is_group
+                    && next_row.level == row.level
+                    && next_row.name == row.name
+                    && next_row.subscripts.split_last() == Some((&(last_sub + 1), prefix_subs))
+                    && next_row.formatted_value.as_deref() == Some(val)
+                {
+                    run_end_idx += 1;
+                    last_sub += 1;
+                } else {
+                    break;
+                }
+            }
+            out.push_str(&format_single_rich_dump_row(row));
+            if last_sub > sub_start {
+                let tail_range = if last_sub == sub_start + 1 {
+                    format!("{last_sub}")
+                } else {
+                    format!("{}..{last_sub}", sub_start + 1)
+                };
+                let mut range_lbl = String::from("(");
+                for &ps in prefix_subs {
+                    let _ = write!(range_lbl, "{ps},");
+                }
+                range_lbl.push_str(&tail_range);
+                range_lbl.push(')');
+                let indent = dump_level_indent(row.level);
+                let lvl_col = format!("{indent}{:02}", row.level);
+                let _ = writeln!(
+                    out,
+                    "{lvl_col:<10}{} {range_lbl} same as ({sub_start})",
+                    row.name
+                );
+            }
+            idx = run_end_idx + 1;
+        } else {
+            out.push_str(&format_single_rich_dump_row(row));
+            idx += 1;
+        }
+    }
+    out
+}
+
+/// Formats a complete `-fdump` report from [`RenderedRichModuleDump`] entries.
+///
+/// # Arguments
+///
+/// * `reason` - Human-readable abort cause.
+/// * `stacktrace` - Pre-formatted [`format_cob_stacktrace`] text (or `""` when suppressed).
+/// * `modules` - Inner-to-outer [`RenderedRichModuleDump`] slice.
+#[must_use]
+pub fn format_rich_module_dump_report(
+    reason: &str,
+    stacktrace: &str,
+    modules: &[RenderedRichModuleDump],
+) -> String {
+    use core::fmt::Write as _;
+    let mut out = format!("\nModule dump due to {reason}\n\n");
+    if !stacktrace.is_empty() {
+        out.push_str(stacktrace);
+        out.push('\n');
+    }
+    for m in modules {
+        let _ = writeln!(
+            out,
+            "Dump Program-Id {} from {} compiled {}\n",
+            m.program_id, m.source_file, m.compile_time
+        );
+        for blk in &m.blocks {
+            let rendered = format_dump_section_block(blk);
             if !rendered.is_empty() {
                 out.push_str(&rendered);
                 out.push('\n');
@@ -2952,6 +3782,37 @@ pub const PROF_VIRTUAL_TICK_NS: u64 = 1_000_000;
 /// Default `GnuCOBOL` `COB_PROF_FORMAT` column template when unset or `"."`.
 pub const DEFAULT_PROF_CSV_FORMAT: &str = "%m,%s,%p,%e,%w,%k,%t,%h,%n";
 
+/// Strongly-typed outcome of entering a `-fprof` call-stack frame.
+pub enum ProfileEnterOutcome {
+    /// Frame entry was recorded cleanly (or ignored after an earlier overflow abort).
+    Recorded,
+    /// Call-stack depth reached `max_depth`, aborting profiling with formatted `libcob:` warning text.
+    OverflowWarning(String),
+}
+
+impl ProfileEnterOutcome {
+    /// Returns `true` when the frame entry completed without triggering a new overflow abort.
+    #[must_use]
+    pub const fn is_ok(&self) -> bool {
+        matches!(self, Self::Recorded)
+    }
+
+    /// Returns `true` when this call triggered a `COB_PROF_MAX_DEPTH` overflow abort.
+    #[must_use]
+    pub const fn is_err(&self) -> bool {
+        matches!(self, Self::OverflowWarning(_))
+    }
+
+    /// Consumes `self`, returning `Some(warning_text)` when [`Self::OverflowWarning`] occurred.
+    #[must_use]
+    pub fn err(self) -> Option<String> {
+        match self {
+            Self::Recorded => None,
+            Self::OverflowWarning(msg) => Some(msg),
+        }
+    }
+}
+
 /// Run-unit `-fprof` execution profiler tracking call counts, stack depth overflow, and CSV output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeProfiler {
@@ -2969,6 +3830,8 @@ pub struct RuntimeProfiler {
     aborted_on_overflow: bool,
     /// Remaining `ALT_ENTRY` enter hooks to skip when sequential fallthrough crosses an `ENTRY` statement.
     alt_fallthrough_skip: u8,
+    /// Deferred implicit `MODULE -> EXIT\n` trace line prepended to the next `"ENTER"` trace output.
+    pending_enter_prefix: String,
 }
 
 impl Default for RuntimeProfiler {
@@ -2990,6 +3853,7 @@ impl RuntimeProfiler {
             max_depth: DEFAULT_PROF_MAX_DEPTH,
             aborted_on_overflow: false,
             alt_fallthrough_skip: 0,
+            pending_enter_prefix: String::new(),
         }
     }
 
@@ -3002,6 +3866,7 @@ impl RuntimeProfiler {
         self.max_depth = DEFAULT_PROF_MAX_DEPTH;
         self.aborted_on_overflow = false;
         self.alt_fallthrough_skip = 0;
+        self.pending_enter_prefix.clear();
     }
 
     /// Arms a skip counter for the next `count` `ALT_ENTRY` enter hooks during sequential fallthrough.
@@ -3151,6 +4016,37 @@ impl RuntimeProfiler {
         }
     }
 
+    /// Returns `true` when entering a caller `CALL` frame finds an un-popped recursive `MODULE` frame
+    /// sitting directly above the caller's `PARAGRAPH` frame after an `ENTRY` implicit fallthrough.
+    ///
+    /// # Arguments
+    ///
+    /// * `incoming_id` - Candidate [`ProfileFrameId`] about to enter.
+    #[must_use]
+    fn should_unwind_dangling_entry_module(&self, incoming_id: ProfileFrameId) -> bool {
+        self.frames
+            .get(incoming_id.as_u32() as usize)
+            .filter(|m| m.kind == ProfileNodeKind::Call && !m.paragraph_name.is_empty())
+            .is_some_and(|in_meta| {
+                self.active_stack
+                    .split_last()
+                    .is_some_and(|(&(top_id, _), below)| {
+                        below.last().is_some_and(|&(caller_id, _)| {
+                            self.frames
+                                .get(top_id.as_u32() as usize)
+                                .zip(self.frames.get(caller_id.as_u32() as usize))
+                                .is_some_and(|(top_meta, caller_meta)| {
+                                    top_meta.kind == ProfileNodeKind::Module
+                                        && top_meta.module_id == in_meta.module_id
+                                        && caller_meta.kind == ProfileNodeKind::Paragraph
+                                        && caller_meta.module_id == in_meta.module_id
+                                        && caller_meta.paragraph_name == in_meta.paragraph_name
+                                })
+                        })
+                    })
+            })
+    }
+
     /// Enters `frame_id` advancing the internal deterministic [`PROF_VIRTUAL_TICK_NS`] clock.
     ///
     /// # Arguments
@@ -3158,26 +4054,39 @@ impl RuntimeProfiler {
     /// * `frame_id` - Entered [`ProfileFrameId`].
     /// * `call_site_file` - Source file at the call site.
     /// * `call_site_line` - 1-based line number at the call site.
-    ///
-    /// # Errors
-    ///
-    /// Propagates the `[[cob_prof]] Profiling overflow` warning text when `max_depth` is exceeded.
+    #[must_use]
     pub fn enter_frame_tick(
         &mut self,
         frame_id: ProfileFrameId,
         call_site_file: &str,
         call_site_line: u32,
-    ) -> core::result::Result<(), String> {
-        let ts = self.virtual_clock_ns;
-        self.enter_frame(frame_id, call_site_file, call_site_line, ts)?;
-        if !self.aborted_on_overflow {
-            self.virtual_clock_ns = self.virtual_clock_ns.saturating_add(PROF_VIRTUAL_TICK_NS);
+    ) -> ProfileEnterOutcome {
+        self.pending_enter_prefix.clear();
+        if !self.aborted_on_overflow && self.should_unwind_dangling_entry_module(frame_id) {
+            self.pending_enter_prefix = self.render_current_stack_line("EXIT").unwrap_or_default();
+            let _ = self.pop_top_frame_tick_inner();
         }
-        Ok(())
+        let ts = self.virtual_clock_ns;
+        match self.enter_frame(frame_id, call_site_file, call_site_line, ts) {
+            ProfileEnterOutcome::Recorded => {
+                if !self.aborted_on_overflow {
+                    self.virtual_clock_ns =
+                        self.virtual_clock_ns.saturating_add(PROF_VIRTUAL_TICK_NS);
+                }
+                ProfileEnterOutcome::Recorded
+            }
+            ProfileEnterOutcome::OverflowWarning(msg) => ProfileEnterOutcome::OverflowWarning(msg),
+        }
     }
 
     /// Pops only the single innermost frame from `active_stack` advancing [`PROF_VIRTUAL_TICK_NS`].
     pub fn pop_top_frame_tick(&mut self) -> bool {
+        self.pending_enter_prefix.clear();
+        self.pop_top_frame_tick_inner()
+    }
+
+    /// Pops the innermost frame from `active_stack` without clearing `pending_enter_prefix`.
+    fn pop_top_frame_tick_inner(&mut self) -> bool {
         if self.aborted_on_overflow {
             return false;
         }
@@ -3196,6 +4105,7 @@ impl RuntimeProfiler {
     ///
     /// * `frame_id` - Exiting [`ProfileFrameId`].
     pub fn leave_frame_tick(&mut self, frame_id: ProfileFrameId) {
+        self.pending_enter_prefix.clear();
         if self.aborted_on_overflow {
             return;
         }
@@ -3209,7 +4119,7 @@ impl RuntimeProfiler {
         }
     }
 
-    /// Enters `frame_id` at `now_ns`; returns `Err(warning_lines)` if `max_depth` is exceeded.
+    /// Enters `frame_id` at `now_ns`; returns [`ProfileEnterOutcome::OverflowWarning`] if `max_depth` is exceeded.
     ///
     /// # Arguments
     ///
@@ -3217,21 +4127,17 @@ impl RuntimeProfiler {
     /// * `call_site_file` - Source file at the call site.
     /// * `call_site_line` - 1-based line number at the call site.
     /// * `now_ns` - Monotonic timestamp in nanoseconds.
-    ///
-    /// # Errors
-    ///
-    /// Returns the formatted `libcob: ... [[cob_prof]] Profiling overflow` warning text when
-    /// `active_stack.len() >= max_depth`.
+    #[must_use]
     pub fn enter_frame(
         &mut self,
         frame_id: ProfileFrameId,
         call_site_file: &str,
         call_site_line: u32,
         now_ns: u64,
-    ) -> core::result::Result<(), String> {
+    ) -> ProfileEnterOutcome {
         use core::fmt::Write as _;
         if self.aborted_on_overflow {
-            return Ok(());
+            return ProfileEnterOutcome::Recorded;
         }
         if self.active_stack.len() >= self.max_depth {
             self.aborted_on_overflow = true;
@@ -3250,7 +4156,7 @@ impl RuntimeProfiler {
                 }
             }
             self.active_stack.clear();
-            return Err(msg);
+            return ProfileEnterOutcome::OverflowWarning(msg);
         }
         if let Some(meta) = self.frames.get_mut(frame_id.as_u32() as usize) {
             meta.call_count += 1;
@@ -3260,7 +4166,7 @@ impl RuntimeProfiler {
             }
         }
         self.active_stack.push((frame_id, now_ns));
-        Ok(())
+        ProfileEnterOutcome::Recorded
     }
 
     /// Leaves the top frame on `active_stack` (matching up to `frame_id` on multi-level `EXIT SECTION`/`GOBACK`).
@@ -3314,13 +4220,13 @@ impl RuntimeProfiler {
         }
     }
 
-    /// Formats the active stack chain for `COB_PROF_TRACE` live trace (`"a (f:1 MODULE) -> ENTER\n"`).
+    /// Formats the current `active_stack` chain with trailing `action` without consulting `pending_enter_prefix`.
     ///
     /// # Arguments
     ///
     /// * `action` - `"ENTER"` or `"EXIT"`.
     #[must_use]
-    pub fn format_stack_trace_line(&self, action: &str) -> Option<String> {
+    fn render_current_stack_line(&self, action: &str) -> Option<String> {
         use core::fmt::Write as _;
         if self.aborted_on_overflow || self.active_stack.is_empty() {
             return None;
@@ -3341,6 +4247,21 @@ impl RuntimeProfiler {
         out.push_str(action);
         out.push('\n');
         Some(out)
+    }
+
+    /// Formats the active stack chain for `COB_PROF_TRACE` live trace (`"a (f:1 MODULE) -> ENTER\n"`).
+    ///
+    /// # Arguments
+    ///
+    /// * `action` - `"ENTER"` or `"EXIT"`.
+    #[must_use]
+    pub fn format_stack_trace_line(&self, action: &str) -> Option<String> {
+        let cur = self.render_current_stack_line(action)?;
+        if action == "ENTER" && !self.pending_enter_prefix.is_empty() {
+            Some(format!("{}{cur}", self.pending_enter_prefix))
+        } else {
+            Some(cur)
+        }
     }
 
     /// Returns `true` if profiling recorded at least one frame and did not abort on overflow.

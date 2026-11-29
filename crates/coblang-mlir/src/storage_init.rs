@@ -323,6 +323,10 @@ pub fn build_program_storage_plan_with_owners(
 /// * `root_sec` - Root [`HirStorageSection`].
 /// * `files` - Program file connectors (used to detect `FD ... EXTERNAL`).
 /// * `interner` - Symbol interner.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if external symbol resolution fails in `interner`.
 fn resolve_root_backing(
     root_sec: HirStorageSection,
     files: &[coblang_hir::HirFileConnector],
@@ -375,6 +379,10 @@ fn resolve_root_backing(
 /// * `interner` - Symbol interner.
 /// * `plan` - Mutable [`ProgramStoragePlan`].
 /// * `root_idx_by_id` - Map from `DataItemId` to index in `plan.roots`.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if root backing symbol resolution fails.
 fn upsert_storage_root(
     item: &HirDataItem,
     root_meta: (DataItemId, HirStorageSection, &str, bool),
@@ -546,6 +554,10 @@ pub fn is_item_under_redefines(
 /// * `plan` - Mutable storage plan.
 /// * `prog` - Source HIR program.
 /// * `interner` - Symbol interner for literal text resolution.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if deferred `.bss` startup plan encoding fails.
 fn allocate_blank_root_images(
     plan: &mut ProgramStoragePlan,
     prog: &HirProgram,
@@ -587,6 +599,10 @@ fn allocate_blank_root_images(
 /// * `plan` - Mutable storage plan.
 /// * `prog` - Source HIR program.
 /// * `interner` - Symbol interner for literal text resolution.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if initial `VALUE` literal encoding or symbol lookup fails.
 fn populate_initial_root_images(
     plan: &mut ProgramStoragePlan,
     prog: &HirProgram,
@@ -725,6 +741,10 @@ fn apply_default_category_root_images(plan: &mut ProgramStoragePlan, prog: &HirP
 /// * `backing` - Root storage backing kind.
 /// * `prog` - Enclosing [`HirProgram`].
 /// * `interner` - Symbol interner.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if subordinate `VALUE` encoding fails.
 fn build_root_startup_init_plan(
     root_id: DataItemId,
     backing: RootBackingKind,
@@ -776,6 +796,10 @@ fn collect_pointer_leaf_offsets(base_off: u32, dims: &[HirOccursDim], out: &mut 
 /// * `elem_len` - Single-element byte length.
 /// * `dims` - Dimension table.
 /// * `writer` - Element encoder callback.
+///
+/// # Errors
+///
+/// Propagates any [`coblang_common::CoblangError`] returned by `writer`.
 fn apply_across_dims<F>(
     buf: &mut [u8],
     base_off: usize,
@@ -798,6 +822,10 @@ where
 /// * `elem_len` - Leaf byte length.
 /// * `dims` - Remaining dimensions.
 /// * `writer` - Borrowed element encoder callback.
+///
+/// # Errors
+///
+/// Propagates any [`coblang_common::CoblangError`] returned by `writer`.
 fn apply_across_dims_ref<F>(
     buf: &mut [u8],
     base_off: usize,
@@ -1131,6 +1159,10 @@ fn subtree_has_table_values(item_id: DataItemId, prog: &HirProgram) -> bool {
 /// * `value_mode` - `TO VALUE` restoration policy.
 /// * `prog` - Enclosing [`HirProgram`].
 /// * `interner` - Symbol interner for literal text decoding.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if initial `VALUE` literal encoding fails.
 #[expect(
     clippy::too_many_lines,
     reason = "Builds serialized INITIALIZE plans across refmod, dynamic ODO, and subordinate trees."
@@ -1356,6 +1388,10 @@ fn row_major_flat_index(
 /// * `prog` - Enclosing [`HirProgram`].
 /// * `interner` - Symbol interner.
 /// * `entries` - Output entry accumulator.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if `VALUE` encoding fails for `base_item` or its descendants.
 fn collect_item_or_group_init_entries(
     base_item: &HirDataItem,
     outer_coords: &[usize],
@@ -1370,8 +1406,10 @@ fn collect_item_or_group_init_entries(
         base_item,
         0,
         outer_coords,
-        FillerMembership::NamedField,
-        RedefinesMembership::PrimaryStorage,
+        (
+            FillerMembership::NamedField,
+            RedefinesMembership::PrimaryStorage,
+        ),
         prog,
         interner,
         entries,
@@ -1387,6 +1425,10 @@ fn collect_item_or_group_init_entries(
 /// * `prog` - Enclosing [`HirProgram`].
 /// * `interner` - Symbol interner.
 /// * `entries` - Output entry accumulator.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if `VALUE` encoding fails for any subordinate item.
 fn collect_group_init_entries(
     group_item: &HirDataItem,
     outer_coords: &[usize],
@@ -1447,8 +1489,7 @@ fn collect_group_init_entries(
             cand,
             rel_off,
             outer_coords,
-            filler,
-            redefines,
+            (filler, redefines),
             prog,
             interner,
             entries,
@@ -1464,22 +1505,24 @@ fn collect_group_init_entries(
 /// * `cand` - Elementary [`HirDataItem`].
 /// * `rel_off` - Relative byte offset of element `(1, ...)` from the target base.
 /// * `outer_coords` - Zero-based outer subscript coordinates already applied on the target.
-/// * `filler` - `FILLER` membership classification.
-/// * `redefines` - `REDEFINES` / ODO-object alias classification.
+/// * `membership` - `(FillerMembership, RedefinesMembership)` classification pair.
 /// * `prog` - Enclosing [`HirProgram`].
 /// * `interner` - Symbol interner.
 /// * `entries` - Output entry accumulator.
-#[allow(clippy::too_many_arguments)]
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if initial `VALUE` literal encoding fails.
 fn append_elementary_init_entries(
     cand: &HirDataItem,
     rel_off: u32,
     outer_coords: &[usize],
-    filler: FillerMembership,
-    redefines: RedefinesMembership,
+    membership: (FillerMembership, RedefinesMembership),
     prog: &HirProgram,
     interner: &SymbolInterner,
     entries: &mut Vec<RuntimeInitEntry>,
 ) -> Result<()> {
+    let (filler, redefines) = membership;
     let elem_len = cand.ty.static_byte_size().max(1);
     let desc = make_runtime_field_spec(cand.ty.clone(), prog.formatting).desc;
     let inner_dims = cand.dimensions.get(outer_coords.len()..).unwrap_or(&[]);
@@ -1559,6 +1602,10 @@ fn is_descendant_of(
 /// * `elem_len` - Elementary byte length.
 /// * `desc` - Field descriptor.
 /// * `interner` - Symbol interner for literal text resolution.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if item or inherited group `VALUE` encoding fails.
 fn encode_effective_init_value(
     item: &HirDataItem,
     prog: &HirProgram,
@@ -1648,6 +1695,10 @@ pub fn program_collation_extremes(prog: &HirProgram) -> Option<(u8, u8)> {
 /// * `desc` - Field descriptor.
 /// * `prog` - Enclosing [`HirProgram`].
 /// * `interner` - Symbol interner.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if numeric literal parsing or symbol interner lookup fails.
 fn encode_const_for_program(
     val: &HirConstValue,
     slice: &mut [u8],

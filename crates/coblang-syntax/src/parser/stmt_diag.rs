@@ -1,5 +1,7 @@
 //! Auxiliary `PROCEDURE DIVISION` statement diagnostics (`EXAMINE`, conventions, `NEXT SENTENCE`, and control-flow checks).
 
+#![deny(clippy::indexing_slicing)]
+
 use std::collections::BTreeMap;
 
 use coblang_common::{Dialect, Result, SourceSpan, SymbolId};
@@ -329,6 +331,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of `EXAMINE`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_examine_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let target = self.parse_data_ref()?;
@@ -444,6 +450,10 @@ impl Parser<'_> {
     }
 
     /// Parses and validates a 1-character literal, figurative constant, or unsubscripted 1-byte item in `EXAMINE`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_examine_single_char_operand(&mut self) -> Result<Expr> {
         self.skip_separators();
         let sp = self.current_span();

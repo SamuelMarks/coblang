@@ -58,6 +58,12 @@ unsafe extern "C" {
     /// Forks a child process so `std::process::exit(0)` flushes LLVM coverage counters cleanly.
     fn fork() -> c_int;
     /// Waits for child `pid` to exit.
+    ///
+    /// # Arguments
+    ///
+    /// * `pid` - Test `c_int` pid argument.
+    /// * `status` - Test `*mut c_int` status argument.
+    /// * `options` - Test `c_int` options argument.
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
 }
 
@@ -83,6 +89,13 @@ fn make_temp_dir() -> Result<PathBuf> {
 }
 
 /// Builds a [`CobFieldAttr`] helper value.
+///
+/// # Arguments
+///
+/// * `field_type` - Test `u8` field type argument.
+/// * `digits` - Test `u8` digits argument.
+/// * `scale` - Test `i16` scale argument.
+/// * `flags` - Test `u8` flags argument.
 const fn make_attr(field_type: u8, digits: u8, scale: i16, flags: u8) -> CobFieldAttr {
     CobFieldAttr {
         field_type,

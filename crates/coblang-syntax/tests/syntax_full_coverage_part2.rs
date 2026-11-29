@@ -1,5 +1,6 @@
 //! Targeted 100% function, line, and branch coverage tests for `parser/ident_env.rs` and `parser/data.rs`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;
@@ -18,6 +19,16 @@ use coblang_syntax::parser::parse_tokens;
 use coblang_syntax::{Token, TokenKind, WordRole, parse_preprocessed_unit};
 
 /// Preprocesses, lexes, and parses `src` under `fmt` and `dialect`.
+///
+/// # Arguments
+///
+/// * `src` - Synthetic COBOL source code.
+/// * `fmt` - Source reference format.
+/// * `dialect` - Active [`DialectConfig`].
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 fn run_src(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<()> {
     let mem = InMemoryCopybookResolver::new();
     let pp_cfg = PreprocessConfig {
@@ -38,6 +49,11 @@ fn run_src(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<()> 
 }
 
 /// Constructs a word [`Token`] for direct token-stream parser tests.
+///
+/// # Arguments
+///
+/// * `sym` - Interned symbol identifier for the word token.
+/// * `sp` - Source span attached to the token.
 fn mk_word(sym: coblang_common::SymbolId, sp: SourceSpan) -> Token {
     Token {
         kind: TokenKind::Word {
@@ -50,6 +66,10 @@ fn mk_word(sym: coblang_common::SymbolId, sp: SourceSpan) -> Token {
 }
 
 /// Covers `PROGRAM-ID`, `OBJECT-COMPUTER`, and `SPECIAL-NAMES` branches in `ident_env.rs`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn cover_ident_and_config_section_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -141,6 +161,10 @@ fn cover_ident_and_config_section_branches() -> Result<()> {
 }
 
 /// Covers `SPECIAL-NAMES` (`ALPHABET`, `SYMBOLIC CONSTANT`, `SWITCH`) across dialects in `ident_env.rs`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn cover_special_names_symbolic_constant_and_switch_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -237,6 +261,10 @@ SPECIAL-NAMES.
 }
 
 /// Covers `FILE-CONTROL` / `SELECT` / `ASSIGN` clauses and feature rules in `ident_env.rs`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn cover_select_and_assign_branches() -> Result<()> {
     let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
@@ -287,6 +315,10 @@ fn cover_select_and_assign_branches() -> Result<()> {
 }
 
 /// Covers `DATA DIVISION`, `FD`, `TYPEDEF`, `LIKE`, `USAGE`, and `CONSTANT` dialect branches in `data.rs`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn cover_data_fd_typedef_like_and_usage_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -377,6 +409,14 @@ fn cover_data_fd_typedef_like_and_usage_branches() -> Result<()> {
 }
 
 /// Covers `SKIP1` inside `DataEntry` and `CONSTANT` under `Gnu`, `Ibm`, and `MicroFocus` in `data.rs`.
+///
+/// # Arguments
+///
+/// * `gnu` - Base `GnuCOBOL` [`DialectConfig`].
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 fn cover_data_dialect_and_token_edges(gnu: &DialectConfig) -> Result<()> {
     let eof_sp = SourceSpan::new(
         FileId::new(1),
@@ -448,6 +488,10 @@ PROCEDURE DIVISION.
 }
 
 /// Covers `Ibm` `CONSTANT`, `MicroFocus` `CONSTANT AS`, and `Cobol85` `USAGE` diagnostics in `data.rs`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 fn cover_data_ibm_mf_and_cobol85_edges() -> Result<()> {
     let mut ibm_const = DialectConfig::for_dialect(Dialect::Ibm);
     ibm_const.reserved_words.insert(String::from("CONSTANT"));
@@ -508,6 +552,10 @@ PROCEDURE DIVISION.
 }
 
 /// Covers `parse_const_expr_value_clause`, `eval_const_int_slice`, and `parse_word_value_atom` in `data.rs`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn cover_data_const_expr_and_value_atom_branches() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);

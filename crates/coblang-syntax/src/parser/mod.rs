@@ -229,6 +229,18 @@ pub fn parse_tokens_with_limits(
     parse_tokens_with_line_map(tokens, eof_span, &[], dialect, limits, interner, sink)
 }
 
+/// Immutable source-line, dialect, and budget inputs for [`parse_tokens_with_directives`].
+pub(crate) struct DirectiveParseEnv<'a> {
+    /// Sorted `(byte_offset, line_no)` entries of the root file.
+    pub(crate) root_line_map: &'a [(u32, u32)],
+    /// Normalized active source lines for `>>COBOL-WORDS` and `$SET` scanning.
+    pub(crate) root_lines: &'a [NormalizedLine],
+    /// Active [`DialectConfig`].
+    pub(crate) dialect: &'a DialectConfig,
+    /// Explicit [`ParserLimits`] step and recursion ceilings.
+    pub(crate) limits: ParserLimits,
+}
+
 /// Parses a `TokenKind::Eof`-terminated [`Token`] slice with a root `(byte_offset, line_no)` map.
 ///
 /// # Arguments
@@ -257,10 +269,12 @@ pub(crate) fn parse_tokens_with_line_map(
     parse_tokens_with_directives(
         tokens,
         eof_span,
-        root_line_map,
-        &[],
-        dialect,
-        limits,
+        &DirectiveParseEnv {
+            root_line_map,
+            root_lines: &[],
+            dialect,
+            limits,
+        },
         interner,
         sink,
     )
@@ -272,42 +286,38 @@ pub(crate) fn parse_tokens_with_line_map(
 ///
 /// * `tokens` - Lexed token stream ending in `TokenKind::Eof`.
 /// * `eof_span` - Span covering EOF when `tokens` has no body tokens.
-/// * `root_line_map` - Sorted `(byte_offset, line_no)` entries of the root file.
-/// * `root_lines` - Normalized root source lines for `>>COBOL-WORDS` and `$SET` scanning.
-/// * `dialect` - Active [`DialectConfig`].
-/// * `limits` - Explicit [`ParserLimits`] step and recursion ceilings.
+/// * `env` - Line-map, directive source lines, [`DialectConfig`], and [`ParserLimits`].
 /// * `interner` - Mutable [`SymbolInterner`].
 /// * `sink` - Mutable [`DiagnosticSink`] receiving syntax diagnostics.
 ///
 /// # Errors
 ///
-/// Returns [`CoblangError::ResourceLimitExceeded`] if `limits` are exceeded, or propagates
+/// Returns [`CoblangError::ResourceLimitExceeded`] if `env.limits` are exceeded, or propagates
 /// symbol interning capacity errors.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_tokens_with_directives(
     tokens: &[Token],
     eof_span: SourceSpan,
-    root_line_map: &[(u32, u32)],
-    root_lines: &[NormalizedLine],
-    dialect: &DialectConfig,
-    limits: ParserLimits,
+    env: &DirectiveParseEnv<'_>,
     interner: &mut SymbolInterner,
     sink: &mut DiagnosticSink,
 ) -> Result<CompilationGroup> {
     let word_directives = word_directives::WordDirectiveTable::from_dialect_and_lines(
-        dialect, root_lines, interner, sink,
+        env.dialect,
+        env.root_lines,
+        interner,
+        sink,
     )?;
     let mut parser = Parser {
         tokens,
         pos: 0,
         eof_span,
-        dialect,
+        dialect: env.dialect,
         interner,
         sink,
         steps: 0,
-        max_steps: limits.max_steps,
+        max_steps: env.limits.max_steps,
         depth: 0,
-        max_depth: limits.max_depth,
+        max_depth: env.limits.max_depth,
         paren_depth: 0,
         in_fn_arg_list: 0,
         in_subscript_parens: 0,
@@ -326,7 +336,7 @@ pub(crate) fn parse_tokens_with_directives(
         level_78_ints: BTreeMap::new(),
         data_item_sizes: BTreeMap::new(),
         synth_ws_entries: Vec::new(),
-        root_line_map,
+        root_line_map: env.root_line_map,
         handle_items: BTreeMap::new(),
         word_directives,
     };
@@ -351,6 +361,10 @@ impl Parser<'_> {
     }
 
     /// Increments the parser step counter and enforces `self.max_steps`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::ResourceLimitExceeded`] if `self.steps` exceeds `self.max_steps`.
     pub(crate) fn tick(&mut self) -> Result<()> {
         self.steps = self.steps.saturating_add(1);
         if self.steps > self.max_steps {
@@ -364,6 +378,10 @@ impl Parser<'_> {
     }
 
     /// Increments recursion depth and enforces `self.max_depth`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::ResourceLimitExceeded`] if nesting depth exceeds `self.max_depth`.
     pub(crate) fn enter_depth(&mut self) -> Result<()> {
         let next = self.depth.saturating_add(1);
         if next > self.max_depth {
@@ -395,6 +413,10 @@ impl Parser<'_> {
     }
 
     /// Parses all top-level compilation units (`PROGRAM`, `FUNCTION`, `CLASS`, `INTERFACE`) in the file.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_compilation_group(&mut self) -> Result<CompilationGroup> {
         let start_span = self.current_span();
         let had_non_eof = !self.at_eof();
@@ -464,6 +486,10 @@ impl Parser<'_> {
     }
 
     /// Dispatches a top-level unit (`PROGRAM`, `FUNCTION`, `CLASS`, or `INTERFACE`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_single_top_unit(&mut self) -> Result<CompilationUnit> {
         self.declared_typedef_names.clear();
         self.declared_classes.clear();
@@ -506,6 +532,10 @@ impl Parser<'_> {
     ///
     /// * `start_span` - Opening span of the unit.
     /// * `ident_header` - Whether an explicit `IDENTIFICATION DIVISION.` header was consumed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     #[expect(
         clippy::too_many_lines,
         reason = "Orchestrates IDENTIFICATION, OPTIONS, ENVIRONMENT, DATA, PROCEDURE, nested programs, and END PROGRAM."
@@ -631,6 +661,10 @@ impl Parser<'_> {
     }
 
     /// Parses zero or more nested `PROGRAM-ID` subprograms while isolating outer unit symbol sets.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_nested_program_units(&mut self) -> Result<Vec<ProgramUnit>> {
         let mut nested_programs = Vec::new();
         while !self.at_eof() && self.starts_nested_program() {
@@ -688,6 +722,10 @@ impl Parser<'_> {
     ///
     /// * `start_span` - Opening span of the unit.
     /// * `ident_header` - Whether an explicit `IDENTIFICATION DIVISION.` header preceded this position.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning the anonymous program identifier.
     fn recover_missing_program_id(
         &mut self,
         start_span: SourceSpan,
@@ -780,6 +818,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start_span` - Opening span of the unit.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_function_unit(&mut self, start_span: SourceSpan) -> Result<FunctionUnit> {
         let function_id = self.parse_function_id_clause()?;
         if function_id.prototype == crate::ast::PrototypeKind::Concrete {
@@ -846,6 +888,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start_span` - Opening span of the unit.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_class_unit(&mut self, start_span: SourceSpan) -> Result<ClassUnit> {
         let class_id = self.parse_class_id_clause()?;
         let environment = self.parse_optional_environment_division()?;
@@ -888,6 +934,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `kind_kw` - `"FACTORY"` or `"OBJECT"`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_class_compartment(&mut self, kind_kw: &str) -> Result<ClassCompartment> {
         self.advance();
         let mut implements = Vec::new();
@@ -944,6 +994,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start_span` - Opening span of the unit.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_interface_unit(&mut self, start_span: SourceSpan) -> Result<InterfaceUnit> {
         let interface_id = self.parse_interface_id_clause()?;
         let environment = self.parse_optional_environment_division()?;
@@ -973,6 +1027,10 @@ impl Parser<'_> {
     }
 
     /// Parses a single `METHOD-ID` unit.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_method_unit(&mut self) -> Result<MethodUnit> {
         let start = self.current_span();
         let method_id = self.parse_method_id_clause()?;

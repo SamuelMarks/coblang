@@ -1,5 +1,7 @@
 //! Pratt expression, `DataRef` subscript/refmod, and ANSI-85 abbreviated condition parser.
 
+#![deny(clippy::indexing_slicing)]
+
 use coblang_common::{Dialect, Result, SourceSpan};
 use coblang_diag::{Diagnostic, DiagnosticCode, WarningGroup};
 
@@ -33,6 +35,10 @@ enum AbbrevParentOp {
 
 impl Parser<'_> {
     /// Parses a qualified name (`base [{IN | OF} qual ...]`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_qualified_name(&mut self) -> Result<QualifiedName> {
         self.tick()?;
         let start = self.current_span();
@@ -64,6 +70,10 @@ impl Parser<'_> {
     }
 
     /// Parses a [`DataRef`] (`[ADDRESS OF | LENGTH OF] base [IN/OF ...] [(subs...)] [(off:len)]`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_data_ref(&mut self) -> Result<DataRef> {
         let start = self.current_span();
         let modifier = if self.at_word("ADDRESS") && self.peek_word_at(1, "OF") {
@@ -172,6 +182,10 @@ impl Parser<'_> {
     ///
     /// * `subscripts` - Output accumulator for parsed subscript items.
     /// * `refmod` - Output slot populated when the parentheses encode `(offset:length)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_data_ref_parens(
         &mut self,
         subscripts: &mut Vec<SubscriptItem>,
@@ -259,6 +273,10 @@ impl Parser<'_> {
     }
 
     /// Parses a trailing `(offset : [length])` reference modification slice.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_explicit_refmod(&mut self) -> Result<RefModSpec> {
         let start = self.current_span();
         self.enter_paren();
@@ -309,6 +327,10 @@ impl Parser<'_> {
     }
 
     /// Parses an arithmetic/string/intrinsic COBOL [`Expr`] using Pratt operator precedence.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_expr(&mut self) -> Result<Expr> {
         self.parse_expr_bp(0)
     }
@@ -318,6 +340,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `min_bp` - Minimum infix binding power.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_expr_bp(&mut self, min_bp: u8) -> Result<Expr> {
         self.tick()?;
         self.enter_depth()?;
@@ -331,6 +357,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `min_bp` - Minimum infix binding power.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_expr_bp_inner(&mut self, min_bp: u8) -> Result<Expr> {
         let mut lhs = self.parse_prefix_expr()?;
 
@@ -428,6 +458,10 @@ impl Parser<'_> {
     }
 
     /// Parses a prefix/primary [`Expr`] (`+e`, `-e`, `(e)`, `FUNCTION f(...)`, literal, or `DataRef`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_prefix_expr(&mut self) -> Result<Expr> {
         self.skip_separators();
         let start = self.current_span();
@@ -511,6 +545,10 @@ impl Parser<'_> {
     ///
     /// * `op` - Unary `+` or `-` operator.
     /// * `start` - Span of the unary sign token.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_unary_sign_expr(&mut self, op: UnaryOp, start: SourceSpan) -> Result<Expr> {
         self.advance();
         if self.at_missing_unary_operand() {
@@ -566,6 +604,10 @@ impl Parser<'_> {
     ///
     /// * `sym` - Interned symbol ID of the word.
     /// * `start` - Opening span.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_word_expr(
         &mut self,
         sym: coblang_common::SymbolId,
@@ -644,6 +686,10 @@ impl Parser<'_> {
     ///
     /// * `is_byte_len` - `true` for `BYTE-LENGTH`, `false` for `LENGTH` / `SIZE`.
     /// * `start` - Opening span of the `LENGTH` / `BYTE-LENGTH` / `SIZE` keyword.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_length_of_expr(&mut self, is_byte_len: bool, start: SourceSpan) -> Result<Expr> {
         self.advance();
         let _ = self.consume_word("OF");
@@ -698,6 +744,10 @@ impl Parser<'_> {
     ///
     /// * `name` - Resolved function symbol.
     /// * `start` - Opening span of `name`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_bare_function_call(
         &mut self,
         name: coblang_common::SymbolId,
@@ -712,6 +762,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Span of the `FUNCTION` keyword.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_explicit_function_call(&mut self, start: SourceSpan) -> Result<Expr> {
         self.advance();
         let (name, end_span, _) = if let Some(triple) = self.eat_word() {
@@ -735,6 +789,10 @@ impl Parser<'_> {
     /// * `syntax` - `ExplicitKeyword` vs `BareRepository`.
     /// * `start` - Opening span of the call expression.
     /// * `name_end` - Ending span of the function identifier.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn finish_function_call_tail(
         &mut self,
         name: coblang_common::SymbolId,
@@ -812,6 +870,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `default_mode` - Active sticky `BY REFERENCE/CONTENT/VALUE` mode.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_single_call_arg(&mut self, default_mode: PassingMode) -> Result<CallArg> {
         let _ = self.consume_word("BY");
         let mode = if self.consume_word("VALUE") {
@@ -895,6 +957,10 @@ impl Parser<'_> {
     }
 
     /// Parses a full boolean [`Condition`] (`OR` -> `AND` -> `NOT` -> relation/class/sign/condition-name).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_condition(&mut self) -> Result<Condition> {
         let (cond, origin) = self.parse_or_condition_with_origin()?;
         if let CondOrigin::NonBoolean(sp) = origin {
@@ -904,6 +970,10 @@ impl Parser<'_> {
     }
 
     /// Parses `OR`-conjoined conditions while tracking [`CondOrigin`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_or_condition_with_origin(&mut self) -> Result<(Condition, CondOrigin)> {
         let (mut lhs, mut lhs_orig) = self.parse_and_condition_with_origin()?;
         while self.consume_word("OR") {
@@ -930,6 +1000,10 @@ impl Parser<'_> {
     }
 
     /// Parses `AND`-conjoined conditions while tracking [`CondOrigin`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_and_condition_with_origin(&mut self) -> Result<(Condition, CondOrigin)> {
         let (mut lhs, mut lhs_orig) = self.parse_not_condition_with_origin()?;
         while self.consume_word("AND") {
@@ -956,6 +1030,10 @@ impl Parser<'_> {
     }
 
     /// Parses optional leading `NOT` condition negation while preserving [`CondOrigin`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_not_condition_with_origin(&mut self) -> Result<(Condition, CondOrigin)> {
         if self.at_word("NOT") {
             self.enter_depth()?;
@@ -1000,6 +1078,10 @@ impl Parser<'_> {
     }
 
     /// Parses a primary condition (`(cond)`, `TRUE`/`FALSE`, class/sign/omitted check, relation + abbreviated tail, or `88` ref).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_primary_condition_with_origin(&mut self) -> Result<(Condition, CondOrigin)> {
         self.tick()?;
         self.skip_separators();
@@ -1074,6 +1156,10 @@ impl Parser<'_> {
     ///
     /// * `subject` - Parsed left-hand / subject expression.
     /// * `start` - Start span of `subject`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_post_subject_condition(
         &mut self,
         subject: Expr,
@@ -1090,6 +1176,10 @@ impl Parser<'_> {
     ///
     /// * `subject` - Parsed left-hand / subject expression.
     /// * `start` - Start span of `subject`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_post_subject_condition_with_origin(
         &mut self,
         subject: Expr,
@@ -1214,6 +1304,10 @@ impl Parser<'_> {
     /// * `start` - Start span of `subject`.
     /// * `polarity` - Optional `NOT` negation before the relational operator.
     /// * `base_op` - Base [`RelOp`] before negation.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_rel_op_tail_with_origin(
         &mut self,
         subject: Expr,
@@ -1259,6 +1353,10 @@ impl Parser<'_> {
     ///
     /// * `subject` - Parsed expression.
     /// * `start` - Expression span.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn fallback_condition_from_subject(
         &mut self,
         subject: Expr,
@@ -1319,6 +1417,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `first` - Initial right-hand leaf.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_abbrev_tail(&mut self, first: AbbrevRhs) -> Result<AbbrevRhs> {
         let mut lhs = self.parse_abbrev_and_chain(first, AbbrevParentOp::Initial)?;
         while self.at_word("OR") && self.next_after_logic_is_abbreviated() {
@@ -1357,6 +1459,10 @@ impl Parser<'_> {
     ///
     /// * `first` - Left-hand abbreviated operand.
     /// * `parent_op` - Enclosing abbreviated logical context.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_abbrev_and_chain(
         &mut self,
         mut first: AbbrevRhs,
@@ -1415,6 +1521,10 @@ impl Parser<'_> {
     ///
     /// * `op` - Unary `+` or `-` operator.
     /// * `start` - Span of the unary sign token.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn recover_missing_unary_operand(&mut self, op: UnaryOp, start: SourceSpan) -> Result<Expr> {
         let diag_sp = self.current_span();
         self.emit_syntax_error(diag_sp, "invalid expression");
@@ -1430,6 +1540,10 @@ impl Parser<'_> {
     }
 
     /// Parses one abbreviated right-hand atom (`[NOT] [rel_op] expr`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_abbrev_atom(&mut self) -> Result<AbbrevRhs> {
         let start = self.current_span();
         let _ = self.consume_word("IS");
@@ -1822,6 +1936,10 @@ impl Parser<'_> {
 /// # Arguments
 ///
 /// * `parser` - Active parser.
+///
+/// # Errors
+///
+/// Propagates parser step/recursion budget and symbol interning errors.
 fn lhs_dummy_sym(parser: &mut Parser<'_>) -> Result<coblang_common::SymbolId> {
     parser.interner.intern("__MISSING_METHOD")
 }

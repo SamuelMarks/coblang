@@ -66,6 +66,12 @@ unsafe extern "C" {
     /// Forks a child process so `_exit` / `std::process::exit` flushes LLVM coverage cleanly.
     fn fork() -> c_int;
     /// Waits for child `pid` termination.
+    ///
+    /// # Arguments
+    ///
+    /// * `pid` - Test `c_int` pid argument.
+    /// * `status` - Test `*mut c_int` status argument.
+    /// * `options` - Test `c_int` options argument.
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
 }
 
@@ -89,6 +95,10 @@ fn acquire_clean_guard() -> MutexGuard<'static, ()> {
 }
 
 /// Creates a unique scratch directory for file/POSIX tests.
+///
+/// # Arguments
+///
+/// * `tag` - Test `&str` tag argument.
 fn make_scratch_dir(tag: &str) -> Result<PathBuf> {
     let n = GAP_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = PathBuf::from("/tmp").join(format!("cg-{tag}-{}-{n}", std::process::id()));
@@ -97,6 +107,11 @@ fn make_scratch_dir(tag: &str) -> Result<PathBuf> {
 }
 
 /// Resets runtime arguments and populates in-process `SET ENVIRONMENT` overrides.
+///
+/// # Arguments
+///
+/// * `args` - Test `&[&str]` args argument.
+/// * `vars` - Test `&[(&str, &str)]` vars argument.
 fn init_runtime_with_env_overrides(args: &[&str], vars: &[(&str, &str)]) {
     with_global_runtime(|rt| {
         rt.initialize_with_env(args.iter().map(|s| String::from(*s)).collect(), |_| None);
@@ -119,6 +134,10 @@ fn init_runtime_with_env_overrides(args: &[&str], vars: &[(&str, &str)]) {
 }
 
 /// Encodes a left-justified ASCII `PIC X(len)` [`RuntimeFieldSpec`].
+///
+/// # Arguments
+///
+/// * `len` - Test `u32` len argument.
 fn make_alpha_spec(len: u32) -> Vec<u8> {
     encode_field_spec(&RuntimeFieldSpec {
         desc: MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
@@ -130,6 +149,10 @@ fn make_alpha_spec(len: u32) -> Vec<u8> {
 }
 
 /// Encodes an unsigned `PIC 9(digits)` [`RuntimeFieldSpec`].
+///
+/// # Arguments
+///
+/// * `digits` - Test `u8` digits argument.
 fn make_zoned_spec(digits: u8) -> Vec<u8> {
     let dc = DigitCount::try_new(digits).unwrap_or(DigitCount::ONE);
     encode_field_spec(&RuntimeFieldSpec {
@@ -148,6 +171,11 @@ fn make_zoned_spec(digits: u8) -> Vec<u8> {
     unsafe_code,
     reason = "Audited single-threaded `fork`/`waitpid` wrapper while holding `GAP_LOCK`."
 )]
+/// Helper `run_in_forked_child`.
+///
+/// # Arguments
+///
+/// * `child_fn` - Test `impl FnOnce()` child fn argument.
 fn run_in_forked_child(child_fn: impl FnOnce()) -> c_int {
     // SAFETY: Caller holds `GAP_LOCK`, ensuring single-threaded fork in this test binary.
     let pid = unsafe { fork() };
@@ -306,6 +334,14 @@ fn field_abi_move_desc_fastpaths_ibm_overlap_and_heap_snap() {
     unsafe_code,
     reason = "Tests `coblang_rt_move_desc` with stack buffers matching declared lengths."
 )]
+/// Helper `exercise_move_desc_heap_snapshot`.
+///
+/// # Arguments
+///
+/// * `a5` - Test `&[u8]` a5 argument.
+/// * `a2` - Test `&[u8]` a2 argument.
+/// * `z3` - Test `&[u8]` z3 argument.
+/// * `dst5` - Test `&mut [u8; 5]` dst5 argument.
 fn exercise_move_desc_heap_snapshot(a5: &[u8], a2: &[u8], z3: &[u8], dst5: &mut [u8; 5]) {
     let big_src = [b'Q'; 80];
     let a80 = make_alpha_spec(80);
@@ -436,6 +472,11 @@ fn field_abi_gnu_debug_move_and_check_numeric_modes() {
     unsafe_code,
     reason = "Calls `coblang_rt_check_numeric` with valid and null-slice test arguments."
 )]
+/// Helper `check_numeric_all_branches`.
+///
+/// # Arguments
+///
+/// * `z3` - Test `&[u8]` z3 argument.
 fn check_numeric_all_branches(z3: &[u8]) {
     let loc_tab = b"chk.cob:7\tMY-NUM";
     let loc_plain = b"chk.cob:7";
@@ -504,6 +545,13 @@ fn check_numeric_all_branches(z3: &[u8]) {
     unsafe_code,
     reason = "Calls `coblang_rt_check_numeric` with valid stack slices."
 )]
+/// Helper `check_numeric_enabled_ec_branches`.
+///
+/// # Arguments
+///
+/// * `z3` - Test `&[u8]` z3 argument.
+/// * `loc_tab` - Test `&[u8]` loc tab argument.
+/// * `loc_plain` - Test `&[u8]` loc plain argument.
 fn check_numeric_enabled_ec_branches(z3: &[u8], loc_tab: &[u8], loc_plain: &[u8]) {
     // SAFETY: All pointer/length pairs reference valid byte slices.
     unsafe {
@@ -831,6 +879,13 @@ fn exercise_any_numeric_and_sig_handler() {
     unsafe_code,
     reason = "Uses `cob_module_enter` with a stack `CobModule` carrying `CobField` parameters so `cob_call` populates `param_attrs`."
 )]
+/// Helper `invoke_any_numeric_with_typed_attrs`.
+///
+/// # Arguments
+///
+/// * `n0` - Test `&mut [u8; 4]` n0 argument.
+/// * `n1` - Test `&mut [u8; 4]` n1 argument.
+/// * `bin_attr` - Test `ScalarParamAttr` bin attr argument.
 fn invoke_any_numeric_with_typed_attrs(
     n0: &mut [u8; 4],
     n1: &mut [u8; 4],
@@ -941,6 +996,16 @@ fn m12_and_m13_remaining_coverage_gaps() {
 }
 
 /// Helper exercising M12 custom collation branches on `Ord`, `Char`, `StandardCompare`, `OrdMax`, and `OrdMin`.
+///
+/// # Arguments
+///
+/// * `ranks` - 256-byte custom collation rank table.
+/// * `out_p` - Output byte-slice pointer slot.
+/// * `out_l` - Output byte-slice length slot.
+///
+/// # Safety
+///
+/// `out_p` and `out_l` must be valid, writable, non-null pointers.
 #[expect(
     unsafe_code,
     reason = "Calls M12 C-ABI functions with stack `ranks` and output pointers."
@@ -1235,6 +1300,11 @@ fn builtins_oc_dump_posix_prototypes_and_cbl_file_branches() -> Result<()> {
     unsafe_code,
     reason = "Calls `try_dispatch_builtin_with_meta` with valid stack buffers."
 )]
+/// Helper `exercise_posix_udf_and_errno_builtins`.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
 fn exercise_posix_udf_and_errno_builtins(dir: &Path) -> Result<()> {
     let mut ret4 = [0_u8; 4];
     let mut timespec_buf = [0_u8; 16];
@@ -1339,6 +1409,11 @@ fn exercise_posix_udf_and_errno_builtins(dir: &Path) -> Result<()> {
     unsafe_code,
     reason = "Calls `try_dispatch_builtin_with_meta` with valid stack buffers."
 )]
+/// Helper `exercise_posix_localtime_builtin`.
+///
+/// # Arguments
+///
+/// * `ret4` - Test `&mut [u8; 4]` ret4 argument.
 fn exercise_posix_localtime_builtin(ret4: &mut [u8; 4]) {
     let mut broken_time_buf = [0_u8; 36];
     // SAFETY: Stack buffers match all declared sizes in `sizes`.
@@ -1380,6 +1455,11 @@ fn exercise_posix_localtime_builtin(ret4: &mut [u8; 4]) {
     unsafe_code,
     reason = "Calls `try_dispatch_builtin_with_meta` and `posix_errno` with valid stack buffers."
 )]
+/// Helper `exercise_posix_errno_and_extfh_builtins`.
+///
+/// # Arguments
+///
+/// * `ret4` - Test `&mut [u8; 4]` ret4 argument.
 fn exercise_posix_errno_and_extfh_builtins(ret4: &mut [u8; 4]) {
     // SAFETY: Stack buffers match all declared sizes in `sizes`.
     unsafe {
@@ -1438,6 +1518,11 @@ fn exercise_posix_errno_and_extfh_builtins(ret4: &mut [u8; 4]) {
     unsafe_code,
     reason = "Tests `CBL_*_FILE` C-ABI symbols with valid stack buffers and active parameter metadata."
 )]
+/// Helper `exercise_cbl_file_warnings_and_big_endian`.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
 fn exercise_cbl_file_warnings_and_big_endian(dir: &Path) {
     let fpath = dir.join("cbl_warn.bin");
     let c_path = format!("{}\0", fpath.display());
@@ -1519,6 +1604,12 @@ fn exercise_cbl_file_warnings_and_big_endian(dir: &Path) {
     clippy::too_many_lines,
     reason = "Sequentially exercises big-endian 2B/4B/8B `CBL_*_FILE` parameter width combinations."
 )]
+/// Helper `exercise_cbl_file_big_endian_rw`.
+///
+/// # Arguments
+///
+/// * `c_path` - Test `&str` c path argument.
+/// * `handle` - Test `&mut [u8; 4]` handle argument.
 fn exercise_cbl_file_big_endian_rw(c_path: &str, handle: &mut [u8; 4]) {
     let [u_128, b_0] = [128_u8, b'0'];
     let two_zero_bytes = [0_u8, 0];
@@ -1643,6 +1734,11 @@ extern "C" fn dummy_exit_cb() -> i32 {
     unsafe_code,
     reason = "Dispatches `CBL_*` file/dir subroutines with stack buffers and tests `exit_proc_with_sizes`."
 )]
+/// Helper `exercise_builtin_file_dispatch_and_exit_proc`.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
 fn exercise_builtin_file_dispatch_and_exit_proc(dir: &Path) -> Result<()> {
     let f1 = format!("{}\0", dir.join("d1.bin").display());
     let f2 = format!("{}\0", dir.join("d2.bin").display());
@@ -1734,6 +1830,17 @@ fn exercise_builtin_file_dispatch_and_exit_proc(dir: &Path) -> Result<()> {
     unsafe_code,
     reason = "Dispatches `CBL_*` file/dir subroutines and `exit_proc_with_sizes` with valid stack buffers."
 )]
+/// Helper `exercise_builtin_dir_and_exit_proc_branches`.
+///
+/// # Arguments
+///
+/// * `_dir` - Test `&Path` dir argument.
+/// * `f1` - Test `&str` f1 argument.
+/// * `f2` - Test `&str` f2 argument.
+/// * `f3` - Test `&str` f3 argument.
+/// * `sub` - Test `&str` sub argument.
+/// * `finfo` - Test `&mut [u8; 32]` finfo argument.
+/// * `saved_cwd` - Test `&Path` saved cwd argument.
 fn exercise_builtin_dir_and_exit_proc_branches(
     _dir: &Path,
     f1: &str,
@@ -1831,6 +1938,13 @@ fn exercise_builtin_dir_and_exit_proc_branches(
 }
 
 /// Builds a baseline [`FileConnectorWireSpec`] for `fileio_abi` tests.
+///
+/// # Arguments
+///
+/// * `unit` - Test `u32` unit argument.
+/// * `fc` - Test `u32` fc argument.
+/// * `org` - Test `HirFileOrganization` org argument.
+/// * `path` - Test `&str` path argument.
 fn make_file_spec(
     unit: u32,
     fc: u32,
@@ -1896,6 +2010,11 @@ fn fileio_rollback_fcdreg_mf_gc_isam_and_extfh_gaps() -> Result<()> {
     clippy::too_many_lines,
     reason = "Exercises multi-connector `CBL_OC_COMMIT` and `CBL_OC_ROLLBACK` state transitions."
 )]
+/// Helper `exercise_fileio_rollback_closed_and_multi`.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
 fn exercise_fileio_rollback_closed_and_multi(dir: &Path) {
     let p1 = dir.join("rb1.dat").to_string_lossy().into_owned();
     let p2 = dir.join("rb2.dat").to_string_lossy().into_owned();
@@ -2010,6 +2129,13 @@ fn exercise_fileio_rollback_closed_and_multi(dir: &Path) {
     unsafe_code,
     reason = "Calls `coblang_rt_file_*` with valid local buffers."
 )]
+/// Helper `exercise_fileio_rollback_pipe_and_uncommitted`.
+///
+/// # Arguments
+///
+/// * `s1` - Test `&[u8]` s1 argument.
+/// * `s3` - Test `&[u8]` s3 argument.
+/// * `st` - Test `&mut [u8; 2]` st argument.
 fn exercise_fileio_rollback_pipe_and_uncommitted(s1: &[u8], s3: &[u8], st: &mut [u8; 2]) {
     // SAFETY: All encoded spec and record slices are valid for their lengths.
     unsafe {
@@ -2091,6 +2217,11 @@ fn exercise_fileio_rollback_pipe_and_uncommitted(s1: &[u8], s3: &[u8], st: &mut 
     unsafe_code,
     reason = "Tests `FH--FCD` and `FH--KEYDEF` C-ABI pointers and mutates their pinned buffers."
 )]
+/// Helper `exercise_fileio_fcd_keydef_overrides`.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
 fn exercise_fileio_fcd_keydef_overrides(dir: &Path) {
     let mut rec = [b' '; 8];
     // SAFETY: Null/invalid and valid spec slices tested against `coblang_rt_file_fh_*_ptr`.
@@ -2177,6 +2308,12 @@ fn exercise_fileio_fcd_keydef_overrides(dir: &Path) {
     unsafe_code,
     reason = "Tests `FH--FCD` and `FH--KEYDEF` C-ABI pointers on an indexed file connector."
 )]
+/// Helper `exercise_fileio_fcd_keydef_indexed_mutations`.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
+/// * `rec` - Test `&mut [u8; 8]` rec argument.
 fn exercise_fileio_fcd_keydef_indexed_mutations(dir: &Path, rec: &mut [u8; 8]) {
     let mut st = *b"00";
     let isam_path = dir.join("fcd_idx.ism").to_string_lossy().into_owned();
@@ -2263,6 +2400,10 @@ fn exercise_fileio_fcd_keydef_indexed_mutations(dir: &Path, rec: &mut [u8; 8]) {
 }
 
 /// Covers `WireKeyCollationOverride::NativeAscii` and `CustomRanks` across `apply_col = true` and `false`.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
 fn exercise_fileio_collation_overrides(dir: &Path) {
     let mut col_sp = make_file_spec(
         91,
@@ -2332,6 +2473,11 @@ fn exercise_fileio_collation_overrides(dir: &Path) {
     unsafe_code,
     reason = "Calls `coblang_rt_file_*` with valid local buffers."
 )]
+/// Helper `exercise_fileio_concat_optional_and_cob_file_path`.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
 fn exercise_fileio_concat_optional_and_cob_file_path(dir: &Path) -> Result<()> {
     let mut st = *b"00";
     // 1. Missing `OPTIONAL` file in `OPEN INPUT` (`resolved_path.exists()` false at L3494):
@@ -2442,6 +2588,11 @@ fn exercise_fileio_concat_optional_and_cob_file_path(dir: &Path) -> Result<()> {
     unsafe_code,
     reason = "Calls `coblang_rt_file_*` with valid local buffers."
 )]
+/// Helper `exercise_fileio_mf_and_gc_isam_branches`.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
 fn exercise_fileio_mf_and_gc_isam_branches(dir: &Path) {
     let mf_ext = FileConnectorWireExt {
         dialect: FileDialectProfile::MicroFocus,
@@ -2545,6 +2696,11 @@ fn exercise_fileio_mf_and_gc_isam_branches(dir: &Path) {
 }
 
 /// Covers `GcIsam` `START <` (`start_kind = 3`) fallback across collated, numeric, and empty indexed files.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
+/// * `st` - Test `&mut [u8; 2]` st argument.
 fn exercise_fileio_gc_isam_start_less(dir: &Path, st: &mut [u8; 2]) {
     // 3. `GcIsam` `START <` (`start_kind = 3`) fallback on collated, numeric, and empty files:
     for (fc, apply_col, populate) in [(8_u32, true, true), (9, false, true), (10, true, false)] {
@@ -2602,6 +2758,11 @@ fn exercise_fileio_gc_isam_start_less(dir: &Path, st: &mut [u8; 2]) {
     unsafe_code,
     reason = "Constructs valid `FCD3` blocks and calls `EXTFH`."
 )]
+/// Helper `exercise_fileio_extfh_close_mismatch_and_stdin`.
+///
+/// # Arguments
+///
+/// * `dir` - Test `&Path` dir argument.
 fn exercise_fileio_extfh_close_mismatch_and_stdin(dir: &Path) {
     let p1 = dir.join("ext1.seq").to_string_lossy().into_owned();
     let p2 = dir.join("ext2.seq").to_string_lossy().into_owned();
@@ -3110,7 +3271,13 @@ fn exercise_final_m12_and_m13_prof_edges() {
 
     // 2. `m13_abi`: `handle_m13_prof_control_op` `0x104` (`PROF_LEAVE`) `s3 == 1 | 3` module-leave guards:
     reset_m13_state();
-    init_runtime_with_env_overrides(&["prog"], &[("COB_PROF_ENABLE", "1")]);
+    let prof_tmp =
+        PathBuf::from("/tmp").join(format!("cob-gap-prof-leave-{}.csv", std::process::id()));
+    let prof_tmp_s = prof_tmp.to_string_lossy().into_owned();
+    init_runtime_with_env_overrides(
+        &["prog"],
+        &[("COB_PROF_ENABLE", "1"), ("COB_PROF_FILE", &prof_tmp_s)],
+    );
     let prof_op = |op: i32, line: i32, name: &[u8], cont: &[u8], s1: i64, s2: i64, s3: i64| {
         // SAFETY: Valid slices passed to `coblang_rt_m13_debug_prepare` control-opcode dispatcher.
         unsafe {
@@ -3169,4 +3336,6 @@ fn exercise_final_m12_and_m13_prof_edges() {
     prof_op(0x104, 50, m1, b"\tP1\t", 50, 3, 0);
     prof_op(0x104, 50, m1, b"\t\t", 1, 0, 3);
     reset_m13_state();
+    init_runtime_with_env_overrides(&["prog"], &[]);
+    let _ = fs::remove_file(&prof_tmp);
 }

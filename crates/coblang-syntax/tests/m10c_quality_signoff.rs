@@ -1,5 +1,6 @@
 //! Track 10C conformance and 100.00% branch-coverage sign-off tests for `coblang-syntax`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;
@@ -26,6 +27,10 @@ use coblang_syntax::{Token, TokenKind, parse_preprocessed_unit};
 /// * `src` - Synthetic COBOL source text.
 /// * `fmt` - Reference format (`Fixed` or `Free`).
 /// * `dialect` - Active [`DialectConfig`].
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 fn parse_src(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<DiagnosticSink> {
     let mem = InMemoryCopybookResolver::new();
     let pp_cfg = PreprocessConfig {
@@ -59,6 +64,10 @@ fn has_msg(sink: &DiagnosticSink, needle: &str) -> bool {
 }
 
 /// Covers empty-unit relaxation, lexer word-length/comma-fusion edges, and segmentation priorities.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn empty_unit_lexer_and_segmentation_conformance() -> Result<()> {
     let eof_sp = SourceSpan::new(
@@ -148,6 +157,10 @@ WORKING-STORAGE SECTION.
 }
 
 /// Covers COBOL-85 and `GnuCOBOL` segmentation module section priorities (`0043`).
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn segmentation_module_priority_conformance() -> Result<()> {
     let seg_src = "
@@ -211,6 +224,10 @@ S4 SECTION 100.
 }
 
 /// Covers ACUCOBOL window, graphical control, `DISPLAY MESSAGE`, and CGI `EXTERNAL-FORM` rules.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn acucobol_window_graphical_message_and_cgi_conformance() -> Result<()> {
     let mut acu = DialectConfig::for_dialect(Dialect::Acu);
@@ -298,6 +315,10 @@ PROCEDURE DIVISION.
 }
 
 /// Covers `78 VALUE` in IBM, `CONTINUE AFTER` in COBOL 2014, `NOT` before `ON` in COBOL 85, and duplicate `USING`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn dialect_78_continue_handler_order_and_duplicate_using() -> Result<()> {
     // 0100: 78 VALUE under IBM strict vs IBM relaxed.
@@ -395,6 +416,10 @@ PROCEDURE DIVISION USING L1 L1 BY VALUE L2 L2.
 }
 
 /// Covers ISO `VALIDATE` data clauses and remaining `data.rs`, `expr_cond.rs`, `report_screen.rs`, and `stmt.rs` branches.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn iso_validate_and_remaining_parser_branch_closure() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -471,6 +496,10 @@ WORKING-STORAGE SECTION.
 }
 
 /// Closes the final residual micro-branches across `lexer.rs`, `data.rs`, `expr_cond.rs`, `report_screen.rs`, and `stmt.rs`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn final_micro_branch_closure() -> Result<()> {
     // 1. Lexer L948: Gnu with DefaultStandard + RelaxedSyntaxMode::Relaxed on >31-char word.

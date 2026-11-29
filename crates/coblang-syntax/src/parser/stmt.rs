@@ -1,5 +1,7 @@
 //! `PROCEDURE DIVISION`, `DECLARATIVES`, section/paragraph, and 47-verb statement parser.
 
+#![deny(clippy::indexing_slicing)]
+
 use coblang_common::{Result, SourceSpan};
 use coblang_pp::MarginZone;
 
@@ -26,6 +28,10 @@ use crate::token::TokenKind;
 
 impl Parser<'_> {
     /// Parses optional `PROCEDURE DIVISION [USING ...] [RETURNING ...] [CHAINING ...].`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_optional_procedure_division(&mut self) -> Result<ProcedureDivision> {
         let start = self.current_span();
         let header = if self.consume_word_pair("PROCEDURE", "DIVISION") {
@@ -209,6 +215,10 @@ impl Parser<'_> {
     }
 
     /// Parses `DECLARATIVES. ... END DECLARATIVES.`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_declaratives(&mut self) -> Result<Vec<DeclarativeSection>> {
         let mut out = Vec::new();
         while !self.at_eof() && !self.at_end_declaratives() && !self.starts_after_proc_division() {
@@ -251,6 +261,10 @@ impl Parser<'_> {
     }
 
     /// Parses `USE [GLOBAL] AFTER ...` / `USE [GLOBAL] BEFORE REPORTING ...` / `USE FOR DEBUGGING ...`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_use_clause(&mut self) -> Result<UseClause> {
         let use_start = self.current_span();
         let _ = self.consume_word("USE");
@@ -326,6 +340,10 @@ impl Parser<'_> {
     }
 
     /// Parses a named `ProcedureSection` (`name SECTION [priority]. ...`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_procedure_section(&mut self) -> Result<ProcedureSection> {
         let start = self.current_span();
         if let Some(sec_kw) = self.current_word().filter(|w| {
@@ -447,6 +465,10 @@ impl Parser<'_> {
     }
 
     /// Parses a named `Paragraph` (`name. sentence...`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_paragraph(&mut self) -> Result<Paragraph> {
         let start = self.current_span();
         let (name, _) = self
@@ -468,6 +490,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `out` - Output [`Sentence`] list.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_sentences_until_header(&mut self, out: &mut Vec<Sentence>) -> Result<()> {
         while !self.at_sentence_boundary() {
             let sent_start = self.current_span();
@@ -561,6 +587,10 @@ impl Parser<'_> {
     }
 
     /// Parses a single COBOL statement (returning `None` on block/scope terminators like `ELSE`, `WHEN`, `END-*`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_one_stmt(&mut self) -> Result<Option<Stmt>> {
         self.skip_separators();
         let TokenKind::Word { sym, .. } = self.peek().kind else {
@@ -581,6 +611,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `verb_sym` - Interned symbol ID of the verb at cursor.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_one_stmt_inner(&mut self, verb_sym: coblang_common::SymbolId) -> Result<Stmt> {
         let start = self.current_span();
         if let Some(simple) = self.try_parse_inline_simple_stmt(verb_sym, start) {
@@ -810,6 +844,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `stop_words` - Additional contextual stop keywords (e.g. `&["ELSE", "END-IF"]`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_stmt_block(&mut self, stop_words: &[&str]) -> Result<Vec<Stmt>> {
         let mut stmts = Vec::new();
         while !self.at_period() && !self.at_sentence_boundary() {
@@ -869,6 +907,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `ACCEPT` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_accept_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         self.parse_accept_stmt_m19(start)
@@ -879,6 +921,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `ADD` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_add_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let mode = if self.consume_any_word(&["CORRESPONDING", "CORR"]) {
@@ -946,6 +992,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `ALLOCATE` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_allocate_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let target = self.parse_expr()?;
@@ -987,6 +1037,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `ALTER` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_alter_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let mut pairs = Vec::new();
@@ -1009,6 +1063,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `CALL` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_call_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         use crate::parser::stmt_diag::ConvSite;
 
@@ -1118,6 +1176,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `CANCEL` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_cancel_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let mut targets = Vec::new();
@@ -1201,6 +1263,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `COMPUTE` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_compute_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let mut targets = Vec::new();
@@ -1243,6 +1309,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `CONTINUE` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_continue_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let after_sp = self.current_span();
@@ -1316,6 +1386,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `DELETE` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_delete_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let kind = if self.consume_word("FILE") {
@@ -1349,6 +1423,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `DISPLAY` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_display_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         self.parse_display_stmt_m19(start)
@@ -1359,6 +1437,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `DIVIDE` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_divide_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let lhs = self.parse_expr()?;
@@ -1452,6 +1534,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `ENTRY` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_entry_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         use crate::parser::stmt_diag::ConvSite;
 
@@ -1502,6 +1588,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `EVALUATE` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_evaluate_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let mut subjects = vec![self.parse_evaluate_subject()?];
@@ -1604,6 +1694,10 @@ impl Parser<'_> {
     }
 
     /// Parses one `EVALUATE` selection subject (`TRUE`, `FALSE`, condition, or value expression).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_evaluate_subject(&mut self) -> Result<EvaluateSubject> {
         if self.at_word("TRUE") || self.at_word("FALSE") || self.subject_is_boolean_condition() {
             Ok(EvaluateSubject::Condition(self.parse_condition()?))
@@ -1617,6 +1711,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `subj_opt` - Corresponding `EVALUATE` column subject, if present.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_evaluate_object(
         &mut self,
         subj_opt: Option<&EvaluateSubject>,
@@ -1814,6 +1912,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `EXHIBIT` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_exhibit_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let mut named = ExhibitNamedMode::ValuesOnly;
@@ -1850,6 +1952,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `EXIT` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_exit_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let kind = if self.consume_word("PROGRAM") {
@@ -1906,6 +2012,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `FREE` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_free_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let mut targets = Vec::new();
@@ -1923,6 +2033,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `GENERATE` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_generate_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let target = if let Some((s, _, _)) = self.eat_word() {
@@ -1941,6 +2055,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `GO` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_goto_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let _ = self.consume_word("TO");
@@ -1991,6 +2109,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `GOBACK` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_goback_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let has_status = if self.consume_any_word(&["RETURNING", "GIVING"]) {
@@ -2018,6 +2140,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `IF` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_if_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let errs_before = self.sink.error_count();
@@ -2051,6 +2177,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `INITIALIZE` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_initialize_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let mut targets = Vec::new();
@@ -2184,6 +2314,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `INSPECT` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_inspect_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         use crate::parser::stmt_diag::InspectScanDir;
 
@@ -2266,6 +2400,10 @@ impl Parser<'_> {
     ///
     /// * `scan_dir` - Forward or `BACKWARD` scan orientation.
     /// * `operations` - Output [`InspectOperation`] list.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_inspect_tallying_clauses(
         &mut self,
         scan_dir: crate::parser::stmt_diag::InspectScanDir,
@@ -2302,6 +2440,10 @@ impl Parser<'_> {
     /// * `counter` - Target tallying counter [`DataRef`].
     /// * `scan_dir` - Forward or `BACKWARD` scan orientation.
     /// * `operations` - Output [`InspectOperation`] list.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_inspect_tallying_qualifiers(
         &mut self,
         counter: &DataRef,
@@ -2423,6 +2565,10 @@ impl Parser<'_> {
     }
 
     /// Parses zero or more `[BEFORE|AFTER [INITIAL] expr]` window clauses in `INSPECT`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_inspect_bounds(&mut self) -> Result<Vec<InspectBound>> {
         use crate::parser::stmt_diag::InspectBoundsSeen;
 
@@ -2454,6 +2600,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `INVOKE` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_invoke_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let receiver = self.parse_expr()?;
@@ -2489,6 +2639,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `JSON` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_json_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         if self.consume_word("GENERATE") {
@@ -2594,6 +2748,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `MERGE` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_merge_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let sd_file = if let Some((s, _, _)) = self.eat_word() {
@@ -2649,6 +2807,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `MOVE` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_move_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let mode = if self.consume_any_word(&["CORRESPONDING", "CORR"]) {
@@ -2709,6 +2871,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `MULTIPLY` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_multiply_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let lhs = self.parse_expr()?;
@@ -2891,6 +3057,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `PERFORM` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_perform_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         if self.at_word("THREAD") {
@@ -3022,6 +3192,10 @@ impl Parser<'_> {
     }
 
     /// Parses `[n TIMES | [WITH TEST BEFORE|AFTER] {UNTIL {EXIT | cond} | VARYING ...}]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_perform_control(&mut self) -> Result<PerformControl> {
         let mut test_pos = PerformTestPosition::Before;
         let _ = self.consume_word("WITH");
@@ -3091,6 +3265,10 @@ impl Parser<'_> {
     }
 
     /// Parses `counter FROM expr [BY expr] UNTIL cond`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_varying_clause(&mut self) -> Result<PerformVaryingClause> {
         let counter = self.parse_data_ref()?;
         let _ = self.consume_word("FROM");
@@ -3124,6 +3302,10 @@ impl Parser<'_> {
     }
 
     /// Parses `proc-1 [{THRU | THROUGH} proc-2]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_proc_range(&mut self) -> Result<(QualifiedName, Option<QualifiedName>)> {
         let p1 = self.parse_qualified_name()?;
         let p2 = if self.consume_any_word(&["THRU", "THROUGH"]) {
@@ -3139,6 +3321,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `RAISE` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_raise_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let _ = self.consume_word("EXCEPTION");
@@ -3158,6 +3344,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `READ` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_read_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let file = if let Some((s, _, _)) = self.eat_word() {
@@ -3242,6 +3432,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `RELEASE` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_release_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let record = self.parse_data_ref()?;
@@ -3262,6 +3456,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `RESUME` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_resume_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let _ = self.consume_word("AT");
@@ -3284,6 +3482,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `RETURN` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_return_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let sd_file = if let Some((s, _, _)) = self.eat_word() {
@@ -3315,6 +3517,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `REWRITE` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_rewrite_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let target_mode = if self.consume_word("FILE") {
@@ -3345,6 +3551,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `SEARCH` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_search_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let mode = if self.consume_word("ALL") {
@@ -3407,6 +3617,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `SET` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_set_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let mut actions = Vec::new();
@@ -3486,6 +3700,10 @@ impl Parser<'_> {
     ///
     /// * `targets` - Left-hand target data references.
     /// * `actions` - Output [`SetAction`] accumulator.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_set_to_clause(
         &mut self,
         targets: Vec<DataRef>,
@@ -3532,6 +3750,10 @@ impl Parser<'_> {
     }
 
     /// Parses `[category] TO {DEFAULT | USER-DEFAULT | SYSTEM-DEFAULT | expr}` after `SET LOCALE`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_set_locale_action(&mut self) -> Result<SetAction> {
         let category = if self.at_word("TO") || self.at_end_or_period() {
             None
@@ -3569,6 +3791,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `SORT` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_sort_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let first_ref = self.parse_data_ref()?;
@@ -3643,6 +3869,10 @@ impl Parser<'_> {
     }
 
     /// Parses `[ON] {ASCENDING | DESCENDING} [KEY] [IS] key ...` clauses for `SORT`/`MERGE`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_sort_merge_keys(&mut self) -> Result<Vec<(KeyOrder, Vec<DataRef>)>> {
         let mut keys = Vec::new();
         loop {
@@ -3682,6 +3912,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `START` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_start_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let file = if let Some((s, _, _)) = self.eat_word() {
@@ -3742,6 +3976,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `STOP` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_stop_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         if self.consume_word("ERROR") {
@@ -3812,6 +4050,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `STOP` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn build_stop_error_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         let span = start.merge(self.current_span());
         let line_no = self.line_no_for_span(start);
@@ -3878,6 +4120,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `STRING` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_string_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let errs_before = self.sink.error_count();
@@ -3960,6 +4206,10 @@ impl Parser<'_> {
     ///
     /// * `start` - Opening span of the `STRING` verb.
     /// * `prior_err` - Whether an earlier `DELIMITED` group already emitted a diagnostic.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_string_into_clause(
         &mut self,
         start: SourceSpan,
@@ -3999,6 +4249,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `SUBTRACT` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_subtract_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let mode = if self.consume_any_word(&["CORRESPONDING", "CORR"]) {
@@ -4068,6 +4322,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `TRANSFORM` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_transform_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let bad_target = if self.at_word("FUNCTION")
@@ -4131,6 +4389,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `UNLOCK` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_unlock_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let file = if let Some((s, _, _)) = self.eat_word() {
@@ -4150,6 +4412,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `UNSTRING` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_unstring_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         if self.at_word("DELIMITED") || self.at_word("INTO") {
@@ -4251,6 +4517,10 @@ impl Parser<'_> {
     }
 
     /// Parses the mandatory `INTO target [DELIMITER IN d] [COUNT IN c] ...` list of `UNSTRING`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_unstring_into_targets(&mut self) -> Result<Vec<UnstringTarget>> {
         let mut targets = Vec::new();
         if self.consume_word("INTO") {
@@ -4306,6 +4576,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `src_expr` - Parsed `UNSTRING` source expression.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn materialize_unstring_source(&mut self, src_expr: Expr) -> Result<(DataRef, Option<Expr>)> {
         if let Expr::Data(d) = src_expr {
             return Ok((d, None));
@@ -4416,6 +4690,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `VALIDATE` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_validate_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let mut targets = Vec::new();
@@ -4433,6 +4711,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `WRITE` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_write_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let target_mode = if self.consume_word("FILE") {
@@ -4484,6 +4766,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `XML` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_xml_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         if self.consume_word("GENERATE") {
@@ -4498,6 +4784,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `XML` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_xml_generate_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         let destination = self.parse_data_ref()?;
         let _ = self.consume_word("FROM");
@@ -4584,6 +4874,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `XML` verb.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_xml_parse_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         let _ = self.consume_word("PARSE");
         let source = self.parse_expr()?;
@@ -4629,6 +4923,10 @@ impl Parser<'_> {
     }
 
     /// Parses the `FROM` record data reference of `XML GENERATE` / `JSON GENERATE`, rejecting `FUNCTION`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_markup_source_ref(&mut self) -> Result<DataRef> {
         if self.at_word("FUNCTION") {
             let err_sp = self.current_span();
@@ -4681,6 +4979,10 @@ impl Parser<'_> {
     ///
     /// * `stop_words` - Clause stop keywords.
     /// * `out` - Output [`MarkupNameClause`] list.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_markup_name_clauses(
         &mut self,
         stop_words: &[&str],
@@ -4712,6 +5014,10 @@ impl Parser<'_> {
     ///
     /// * `stop_words` - Clause stop keywords.
     /// * `out` - Output [`XmlTypeClause`] list.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_xml_type_clauses(
         &mut self,
         stop_words: &[&str],
@@ -4745,6 +5051,10 @@ impl Parser<'_> {
     ///
     /// * `stop_words` - Clause stop keywords.
     /// * `out` - Output [`MarkupSuppressClause`] list.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_markup_suppress_clauses(
         &mut self,
         stop_words: &[&str],
@@ -4840,6 +5150,10 @@ impl Parser<'_> {
     ///
     /// * `stop_words` - Clause stop keywords.
     /// * `out` - Output [`JsonBoolClause`] list.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_json_converting_clauses(
         &mut self,
         stop_words: &[&str],
@@ -4878,6 +5192,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `stop_words` - Clause stop keywords.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_rounded_targets(&mut self, stop_words: &[&str]) -> Result<Vec<RoundedTarget>> {
         let mut out = Vec::new();
         while !self.at_clause_boundary(stop_words)
@@ -4889,6 +5207,10 @@ impl Parser<'_> {
     }
 
     /// Parses a single `target [ROUNDED [MODE IS mode-sym]]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_single_rounded_target(&mut self) -> Result<RoundedTarget> {
         self.skip_separators();
         let target = if matches!(self.peek().kind, TokenKind::StringLit { .. }) {
@@ -4933,6 +5255,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `end_kw` - Explicit scope terminator (`"END-ADD"`, `"END-COMPUTE"`, etc.).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_size_error_handlers(&mut self, end_kw: &str) -> Result<SizeErrorHandlers> {
         let ev = self.parse_generic_event_handlers(&["SIZE"], end_kw)?;
         Ok(SizeErrorHandlers {
@@ -4947,11 +5273,19 @@ impl Parser<'_> {
     ///
     /// * `event_kw` - `"EXCEPTION"` or `"OVERFLOW"`.
     /// * `end_kw` - Scope terminator keyword.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_event_handlers(&mut self, event_kw: &str, end_kw: &str) -> Result<EventHandlers> {
         self.parse_generic_event_handlers(&[event_kw], end_kw)
     }
 
     /// Parses `CALL` `ON EXCEPTION` / `ON OVERFLOW` / `NOT ON EXCEPTION` handlers.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_call_handlers(&mut self) -> Result<EventHandlers> {
         self.parse_generic_event_handlers(&["EXCEPTION", "OVERFLOW"], "END-CALL")
     }
@@ -4961,6 +5295,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `end_kw` - `"END-READ"` or `"END-RETURN"`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_read_or_return_handlers(&mut self, end_kw: &str) -> Result<EventHandlers> {
         self.parse_generic_event_handlers(&["END", "INVALID"], end_kw)
     }
@@ -4970,11 +5308,19 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `end_kw` - Scope terminator keyword.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_invalid_key_or_exception_handlers(&mut self, end_kw: &str) -> Result<EventHandlers> {
         self.parse_generic_event_handlers(&["INVALID", "EXCEPTION"], end_kw)
     }
 
     /// Parses `WRITE` `[AT] END-OF-PAGE` / `EOP` / `INVALID KEY` handlers alongside their kind.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_write_handlers(&mut self) -> Result<(WriteHandlerKind, EventHandlers)> {
         let kind = if self.at_event_offset(0, &["END-OF-PAGE", "EOP"])
             || (self.at_word("NOT") && self.at_event_offset(1, &["END-OF-PAGE", "EOP"]))
@@ -4998,6 +5344,10 @@ impl Parser<'_> {
     ///
     /// * `event_kws` - Event trigger keywords (e.g. `&["SIZE"]`, `&["END", "INVALID"]`).
     /// * `end_kw` - Enclosing verb scope terminator.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_generic_event_handlers(
         &mut self,
         event_kws: &[&str],
@@ -5303,6 +5653,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of `ENABLE` or `DISABLE`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_comm_enable_disable_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let _ = self.consume_any_word(&["INPUT", "I-O", "OUTPUT"]);
@@ -5323,6 +5677,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of `PURGE`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_comm_purge_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let _ = self.parse_data_ref()?;
@@ -5337,6 +5695,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of `RECEIVE`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_comm_receive_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let _ = self.parse_data_ref()?;
@@ -5383,6 +5745,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of `SEND`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_comm_send_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let _ = self.parse_data_ref()?;
@@ -5644,6 +6010,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of `PERFORM`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_perform_thread_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         if !self.is_acu_thread_enabled() {
             let (proc_start, thru) = self.parse_proc_range()?;
@@ -5765,6 +6135,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of `CALL`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_call_thread_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         if !self.is_acu_thread_enabled() {
             let _ = self.consume_word("IN");

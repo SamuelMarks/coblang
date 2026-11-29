@@ -1,5 +1,6 @@
 //! Targeted 100% function, line, and branch coverage tests for `parser/stmt.rs`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;
@@ -18,12 +19,33 @@ use coblang_syntax::parser::parse_tokens;
 use coblang_syntax::{Token, TokenKind, WordRole, parse_preprocessed_unit};
 
 /// Preprocesses, lexes, and parses `src` under `fmt` and `dialect`.
+///
+/// # Arguments
+///
+/// * `src` - Synthetic COBOL source code.
+/// * `fmt` - Source reference format.
+/// * `dialect` - Active [`DialectConfig`].
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 fn run_src(src: &str, fmt: SourceFormat, dialect: &DialectConfig) -> Result<()> {
     let mem = InMemoryCopybookResolver::new();
     run_src_with_copybooks(src, fmt, dialect, &mem)
 }
 
 /// Preprocesses, lexes, and parses `src` with custom `mem` copybooks under `fmt` and `dialect`.
+///
+/// # Arguments
+///
+/// * `src` - Synthetic COBOL source code.
+/// * `fmt` - Source reference format.
+/// * `dialect` - Active [`DialectConfig`].
+/// * `mem` - In-memory copybook resolver.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 fn run_src_with_copybooks(
     src: &str,
     fmt: SourceFormat,
@@ -48,6 +70,11 @@ fn run_src_with_copybooks(
 }
 
 /// Constructs a word [`Token`] for direct token-stream parser tests.
+///
+/// # Arguments
+///
+/// * `sym` - Interned symbol identifier for the word token.
+/// * `sp` - Source span attached to the token.
 fn mk_word(sym: coblang_common::SymbolId, sp: SourceSpan) -> Token {
     Token {
         kind: TokenKind::Word {
@@ -60,6 +87,10 @@ fn mk_word(sym: coblang_common::SymbolId, sp: SourceSpan) -> Token {
 }
 
 /// Covers `DECLARATIVES`, stray tokens/verbs, `PIC`, `TRANSFORM`, `MOVE`/`STOP` section headers, and `INSPECT` lookahead.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn cover_stmt_declaratives_invalid_verbs_and_transform() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -134,6 +165,14 @@ PROCEDURE DIVISION.
 }
 
 /// Covers `recover_invalid_stmt_verb` under `Cobol85` and slice-EOF token streams in `stmt.rs`.
+///
+/// # Arguments
+///
+/// * `gnu` - Base `GnuCOBOL` [`DialectConfig`].
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 fn cover_stmt_invalid_verb_and_token_slices(gnu: &DialectConfig) -> Result<()> {
     let c85 = DialectConfig::for_dialect(Dialect::Cobol85);
     run_src(
@@ -177,6 +216,15 @@ PROCEDURE DIVISION.
 }
 
 /// Covers raw slice-EOF token streams in `stmt.rs`.
+///
+/// # Arguments
+///
+/// * `gnu` - Base `GnuCOBOL` [`DialectConfig`].
+/// * `c85` - Strict COBOL-85 [`DialectConfig`].
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 fn cover_stmt_raw_token_slices(gnu: &DialectConfig, c85: &DialectConfig) -> Result<()> {
     let eof_sp = SourceSpan::new(
         FileId::new(1),
@@ -259,6 +307,17 @@ fn cover_stmt_raw_token_slices(gnu: &DialectConfig, c85: &DialectConfig) -> Resu
 }
 
 /// Covers `INSPECT` slice-EOF token streams without trailing `TokenKind::Eof` in `stmt.rs`.
+///
+/// # Arguments
+///
+/// * `gnu` - Base `GnuCOBOL` [`DialectConfig`].
+/// * `eof_sp` - Synthetic end-of-file span.
+/// * `interner` - Shared mutable [`SymbolInterner`].
+/// * `sink` - Shared mutable [`DiagnosticSink`].
+///
+/// # Errors
+///
+/// Propagates symbol interning or parser resource errors.
 fn cover_stmt_inspect_eof_slices(
     gnu: &DialectConfig,
     eof_sp: SourceSpan,
@@ -316,6 +375,10 @@ fn cover_stmt_inspect_eof_slices(
 }
 
 /// Covers `ADD`/`SUBTRACT`/`COMPUTE`/`STRING` with `HANDLE`/`TABLE`, `CALL` conventions, `EXIT`, `INITIALIZE`, `OPEN`, `PERFORM`, `SEARCH`, and `STOP`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn cover_stmt_verbs_open_perform_search_and_paragraphs() -> Result<()> {
     let gnu = DialectConfig::for_dialect(Dialect::Gnu);
@@ -388,6 +451,14 @@ fn cover_stmt_verbs_open_perform_search_and_paragraphs() -> Result<()> {
 }
 
 /// Covers `SEND` verb/data disambiguation, numeric paragraph headers in `COPY`, and relaxed `PERFORM`.
+///
+/// # Arguments
+///
+/// * `gnu` - Base `GnuCOBOL` [`DialectConfig`].
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 fn cover_stmt_send_paragraph_and_relaxed_perform(gnu: &DialectConfig) -> Result<()> {
     run_src(
         "PROGRAM-ID. SP1.
@@ -464,6 +535,10 @@ PROCEDURE DIVISION.
 }
 
 /// Covers ACUCOBOL `THREAD` statements (`PERFORM THREAD`, `STOP THREAD`, `CALL [IN] THREAD`) in both enabled and disabled dialects.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn cover_stmt_acu_thread_branches() -> Result<()> {
     let acu = DialectConfig::for_dialect(Dialect::Acu);

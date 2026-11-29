@@ -18,6 +18,10 @@ use coblang_sort::{
 };
 
 /// Creates a unique scratch directory inside the system temp directory for hermetic spill-file tests.
+///
+/// # Arguments
+///
+/// * `tag` - Test `&str` tag argument.
 fn make_scratch_dir(tag: &str) -> Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("coblang-sort-test-{tag}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);

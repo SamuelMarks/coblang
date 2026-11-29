@@ -16,6 +16,11 @@ use coblang_syntax::parse_preprocessed_unit;
 
 /// Runs full preprocessing, parsing, and semantic lowering with configurable `DialectConfig`,
 /// returning `(DiagnosticSink, Option<ResolvedHirModule>)`.
+///
+/// # Arguments
+///
+/// * `src` - Test `&str` src argument.
+/// * `cfg` - Test `&DialectConfig` cfg argument.
 fn lower_with_config(
     src: &str,
     cfg: &DialectConfig,
@@ -47,6 +52,11 @@ fn lower_with_config(
 }
 
 /// Asserts that `src` compiles cleanly to `ResolvedHirModule` with zero semantic errors.
+///
+/// # Arguments
+///
+/// * `src` - Test `&str` src argument.
+/// * `dialect` - Test `Dialect` dialect argument.
 fn assert_clean_hir(src: &str, dialect: Dialect) -> Result<ResolvedHirModule> {
     let (sink, hir_opt) = lower_with_config(src, &DialectConfig::for_dialect(dialect))?;
     assert_eq!(

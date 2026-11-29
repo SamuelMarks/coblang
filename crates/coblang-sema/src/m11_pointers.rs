@@ -1,6 +1,9 @@
 //! Semantic validation and HIR lowering for Milestone M11 pointers, `SET` pointer/address/entry
 //! operations, `ALLOCATE`, `FREE`, and nested `IS GLOBAL` storage inheritance.
 
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use coblang_common::{DataItemId, Dialect, LevelNumber, ScopeId, SourceSpan, SymbolId};
@@ -1059,9 +1062,9 @@ pub(crate) fn lower_cancel_stmt(
     });
 }
 
-#[cfg(test)]
 /// Unit tests covering `CALL` builtin arity validation, literal space diagnostics, `FD` sentinel
 /// arguments, `BY VALUE`/`BY CONTENT`/`RETURNING OMITTED` lowering, and `IS GLOBAL` inheritance.
+#[cfg(test)]
 mod track_10g_tests {
     use std::path::Path;
 

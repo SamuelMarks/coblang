@@ -1,5 +1,8 @@
 //! Milestone M8 control-flow and `SET` / `EVALUATE` / `PERFORM` semantic desugaring helpers.
 
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+
 use coblang_common::{
     ByteOffset, DataItemId, DigitCount, LevelNumber, ProcedureId, ScaleFactor, SourceSpan,
 };

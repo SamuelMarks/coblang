@@ -510,6 +510,12 @@ fn fixed_decimal_rescale_div_pow_and_cmp() -> Result<()> {
 }
 
 /// Verifies `checked_div`, `checked_div_rem_cobol`, `checked_pow`, `from_f64`, and `cmp_numeric`.
+///
+/// # Arguments
+///
+/// * `max_d` - Test `FixedDecimal` max d argument.
+/// * `d2` - Test `DigitCount` d2 argument.
+/// * `sc0` - Test `ScaleFactor` sc0 argument.
 fn fixed_decimal_div_pow_f64_and_cmp(
     max_d: FixedDecimal,
     d2: DigitCount,
@@ -1729,6 +1735,12 @@ fn m10e_float_binary128_arithmetic_and_formatting_coverage() -> Result<()> {
 }
 
 /// Exercises `FloatBinary128` binary operators (`+`, `-`, `*`, `/`) and `cmp_numeric` branches.
+///
+/// # Arguments
+///
+/// * `inf_b` - Test `FloatBinary128` inf b argument.
+/// * `z_pos` - Test `FloatBinary128` z pos argument.
+/// * `z_neg` - Test `FloatBinary128` z neg argument.
 fn m10e_float_binary128_ops_and_cmp(
     inf_b: FloatBinary128,
     z_pos: FloatBinary128,
@@ -1854,6 +1866,11 @@ fn m10e_decimal_bid_and_general_hfp_formatters_coverage() -> Result<()> {
 }
 
 /// Exercises `Decimal128Bid` arithmetic, comparisons, quantum formatting, and IEEE/IBM float formatters.
+///
+/// # Arguments
+///
+/// * `nan128` - Test `Decimal128Bid` nan128 argument.
+/// * `z128` - Test `Decimal128Bid` z128 argument.
 fn m10e_decimal128_arith_and_formatters(nan128: Decimal128Bid, z128: Decimal128Bid) -> Result<()> {
     let mode = RoundingMode::NearestEven;
     let (a, _) = Decimal128Bid::parse_str("125.50", mode)?;

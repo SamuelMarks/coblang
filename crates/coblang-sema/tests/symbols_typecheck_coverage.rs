@@ -1,5 +1,6 @@
 //! Clean-room unit, branch, and end-to-end coverage tests for `symbols.rs` and `typecheck.rs`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;
@@ -136,6 +137,10 @@ fn make_dref(
 }
 
 /// Tests `SymbolTable` scope creation, invalid scope lookups, `GLOBAL` propagation, and qualifier matching.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning or special-register injection fails.
 #[test]
 fn symbol_table_scopes_qualifiers_and_global_resolution() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -237,6 +242,10 @@ fn symbol_table_scopes_qualifiers_and_global_resolution() -> Result<()> {
 }
 
 /// Tests `SymbolTable` exact vs partial ambiguity branches, invalid `ScopeId` walk, and bogus `SymbolId` labels.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning fails.
 #[test]
 fn symbol_table_ambiguity_and_bogus_symbol_branches() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -317,6 +326,10 @@ fn symbol_table_ambiguity_and_bogus_symbol_branches() -> Result<()> {
 }
 
 /// Tests `SymbolTable::resolve_procedure` across invalid scopes, qualified sections, undefined, and ambiguous labels.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning fails.
 #[test]
 fn symbol_table_procedure_resolution_branches() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -390,6 +403,10 @@ fn symbol_table_procedure_resolution_branches() -> Result<()> {
 }
 
 /// Tests `validate_subscripts_and_refmod` across scalar items and fixed-bound table subscripts.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning fails.
 #[test]
 fn subscript_arity_and_fixed_bounds_branches() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -465,6 +482,10 @@ fn subscript_arity_and_fixed_bounds_branches() -> Result<()> {
 }
 
 /// Tests `validate_subscripts_and_refmod` across unbounded table dimensions and unary literal subscripts.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning fails.
 #[test]
 fn subscript_unbounded_and_unary_bounds_branches() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -548,6 +569,10 @@ fn subscript_unbounded_and_unary_bounds_branches() -> Result<()> {
 }
 
 /// Tests `validate_refmod_slice` across `Alphanumeric`, `National`, and `NationalEdited` static/dynamic bounds.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning fails.
 #[test]
 fn refmod_bounds_and_slice_types() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -616,6 +641,10 @@ fn refmod_bounds_and_slice_types() -> Result<()> {
 }
 
 /// Tests `validate_refmod_slice` rejection across all non-character computational/pointer/bit `HirType` variants.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning fails.
 #[test]
 fn refmod_rejects_computational_and_handle_types() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -696,6 +725,10 @@ fn refmod_rejects_computational_and_handle_types() -> Result<()> {
 }
 
 /// Tests `validate_move_compatibility` across `CORRESPONDING`, group, pointer, index, and object-reference categories.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning fails.
 #[test]
 fn move_corresponding_group_and_handle_category_matrix() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -830,6 +863,10 @@ fn move_figurative_category_matrix() {
 }
 
 /// Tests elementary `validate_move_compatibility` and `validate_arith_category` policies.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning fails.
 #[test]
 fn move_elementary_and_arith_category_matrix() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -886,6 +923,10 @@ fn move_elementary_and_arith_category_matrix() -> Result<()> {
 }
 
 /// Tests `validate_set_action` across `ConditionState`, `StepIndex`, `ToValue`, and `SwitchState`.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning fails.
 #[test]
 fn set_action_validation_branches() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -983,6 +1024,10 @@ fn set_action_validation_branches() -> Result<()> {
 }
 
 /// Tests `intrinsic_arity_bounds` and `validate_intrinsic_arity` across every arity class and unknown names.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning fails.
 #[test]
 fn intrinsic_function_arity_catalog() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -1030,6 +1075,10 @@ fn intrinsic_function_arity_catalog() -> Result<()> {
 }
 
 /// Tests `FILE-CONTROL` and `FD` validation diagnostics and clean file connector resolution end-to-end.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if preprocessing, parsing, or semantic lowering fails fatally.
 #[test]
 fn end_to_end_file_control_and_fd_diagnostics() -> Result<()> {
     let valid_files = r#"IDENTIFICATION DIVISION.
@@ -1100,6 +1149,10 @@ PROCEDURE DIVISION.
 }
 
 /// Tests `check_and_resolve_files` when `FILE STATUS` resolves to an out-of-range `DataItemId`.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning fails.
 #[test]
 fn check_and_resolve_files_out_of_range_status_id() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -1167,6 +1220,10 @@ fn check_and_resolve_files_out_of_range_status_id() -> Result<()> {
 }
 
 /// Tests end-to-end nested programs (`GLOBAL`, `COMMON`), `SPECIAL-NAMES`, `CORRESPONDING`, `SET`, and intrinsics.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if preprocessing, parsing, or semantic lowering fails fatally.
 #[test]
 fn end_to_end_nested_programs_and_procedure_typechecking() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.
@@ -1217,6 +1274,10 @@ END PROGRAM OUTER-PROG.
 }
 
 /// Exercises dialect-aware `MOVE` diagnostics, storage overlap analysis, static `IF` folding, and `78`-constant `PIC` repetitions.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if preprocessing, parsing, or semantic lowering fails fatally.
 #[test]
 fn move_overlap_static_if_folding_and_refmod_bounds_coverage() -> Result<()> {
     let overlap_src = r#"IDENTIFICATION DIVISION.

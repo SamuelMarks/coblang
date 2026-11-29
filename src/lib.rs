@@ -1,5 +1,8 @@
 //! Shared strongly-typed domain model, arena/span/bound newtypes, manifest codec, and unified error enum for `coblang`.
 
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+
 /// Validated COBOL level numbers, numeric precision bounds, exit codes, and `FILE STATUS` types.
 pub mod bounds;
 /// Strongly-typed compiler modes, dialects, capabilities, and taxonomy tags.

@@ -1695,3 +1695,112 @@ fn xml_generate_sema_validation_coverage() -> Result<()> {
     assert!(s_xml.error_count() >= 25);
     Ok(())
 }
+
+/// Helper lowering free-format `src` with an explicit [`DialectConfig`].
+///
+/// # Arguments
+///
+/// * `src` - Free-format COBOL source text.
+/// * `cfg` - Explicit [`DialectConfig`] with feature-rule overrides.
+///
+/// # Errors
+///
+/// Returns an error if preprocessing, parsing, or HIR lowering fails.
+fn lower_with_dialect_cfg(src: &str, cfg: &DialectConfig) -> Result<DiagnosticSink> {
+    let mut sm = SourceMap::new();
+    let mut sk = DiagnosticSink::new(WarningPolicy::new(), 500);
+    let resolver = InMemoryCopybookResolver::new();
+    let pp = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let u = preprocess_source_file("s11g.cob", Path::new("."), src, &pp, &mut sm, &mut sk)?;
+    let mut int = SymbolInterner::new();
+    let g = parse_preprocessed_unit(&u, cfg, &mut int, &mut sk)?;
+    let _ = lower_compilation_group(&g, cfg, &mut int, &mut sk)?;
+    Ok(sk)
+}
+
+/// Covers `adapt_dialect_figurative_move`, `validate_figurative_move` (`-std=mf` / `-std=acu` raw byte fill & `ALL` tiling),
+/// and `-fdump` variable/file/dynamic-base instrumentation in `m13_exceptions`.
+#[test]
+fn mf_acu_figurative_to_numeric_and_fdump_sema_closure() -> Result<()> {
+    let fig_src = concat!(
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. FIGTST.\n",
+        "DATA DIVISION.\nWORKING-STORAGE SECTION.\n",
+        "01 N-INT PIC 9(4).\n",
+        "01 N-DEC PIC 99V99.\n",
+        "01 N-FLT COMP-1.\n",
+        "01 A-STR PIC X(4).\n",
+        "PROCEDURE DIVISION.\n",
+        "    MOVE SPACES TO N-INT.\n",
+        "    MOVE SPACES TO A-STR.\n",
+        "    MOVE ALL 'A1' TO N-INT.\n",
+        "    MOVE ALL '21' TO N-INT.\n",
+        "    MOVE ALL '21' TO N-DEC.\n",
+        "    MOVE ALL '21' TO N-FLT.\n",
+        "    MOVE ALL '' TO N-INT.\n",
+        "    STOP RUN.\n",
+    );
+    let mf_default = DialectConfig::for_dialect(Dialect::MicroFocus);
+    let _ = lower_with_dialect_cfg(fig_src, &mf_default)?;
+
+    let mut mf_raw = DialectConfig::for_dialect(Dialect::MicroFocus);
+    let _ = mf_raw.feature_rules.insert(
+        String::from("move-non-numeric-lit-to-numeric-is-zero"),
+        coblang_diag::FeatureDisposition::Error,
+    );
+    let sk_mf_raw = lower_with_dialect_cfg(fig_src, &mf_raw)?;
+    assert_eq!(sk_mf_raw.error_count(), 0);
+
+    let acu_cfg = DialectConfig::for_dialect(Dialect::Acu);
+    let _ = lower_with_dialect_cfg(fig_src, &acu_cfg)?;
+
+    let dump_src = concat!(
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. DMPTST.\n",
+        "ENVIRONMENT DIVISION.\nINPUT-OUTPUT SECTION.\nFILE-CONTROL.\n",
+        "    SELECT F1 ASSIGN TO 'f1.dat' FILE STATUS IS F1-ST.\n",
+        "    SELECT F2 ASSIGN TO 'f2.dat'.\n",
+        "DATA DIVISION.\nFILE SECTION.\n",
+        "FD F1.\n01 F1-REC PIC X(4).\n",
+        "FD F2.\n01 F2-REC PIC X(4).\n",
+        "WORKING-STORAGE SECTION.\n",
+        "01 F1-ST PIC XX.\n",
+        "01 Z-LEAD PIC S99 SIGN IS LEADING.\n",
+        "01 Z-TR-SEP PIC S99 SIGN IS TRAILING SEPARATE.\n",
+        "01 Z-LD-SEP PIC S99 SIGN IS LEADING SEPARATE.\n",
+        "01 PK-S PIC S9(3) COMP-3.\n",
+        "01 PK-6 PIC 9(3) COMP-6.\n",
+        "01 B-CX PIC X COMP-X.\n",
+        "01 B-BE PIC 9(4) COMP.\n",
+        "01 B-NA PIC S9(4) COMP-5.\n",
+        "01 FLAG-V PIC X.\n   88 IS-YES VALUE 'Y'.\n",
+        "01 TBL-G.\n   05 T1 OCCURS 2.\n      10 T2 PIC X OCCURS 2.\n",
+        "01 BSD-REC BASED.\n   05 BSD-F PIC X(4).\n",
+        "PROCEDURE DIVISION.\n",
+        "    OPEN INPUT F1 F2.\n",
+        "    ALLOCATE BSD-REC INITIALIZED.\n",
+        "    PERFORM SUB-P.\n",
+        "    CLOSE F1 F2.\n",
+        "SUB-P.\n",
+        "    MOVE 'A' TO BSD-F.\n",
+    );
+    let mut dump_all = DialectConfig::for_dialect(Dialect::Gnu);
+    let _ = dump_all
+        .feature_rules
+        .insert(String::from("fdump"), coblang_diag::FeatureDisposition::Ok);
+    let sk_dmp = lower_with_dialect_cfg(dump_src, &dump_all)?;
+    assert_eq!(sk_dmp.error_count(), 0);
+
+    let mut dump_ws = dump_all.clone();
+    let _ = dump_ws.feature_rules.insert(
+        String::from("fdump-ws"),
+        coblang_diag::FeatureDisposition::Ok,
+    );
+    let sk_ws = lower_with_dialect_cfg(dump_src, &dump_ws)?;
+    assert_eq!(sk_ws.error_count(), 0);
+    Ok(())
+}

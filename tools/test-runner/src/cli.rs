@@ -450,14 +450,14 @@ pub fn resolve_oracle_backend(oracle: Option<&str>) -> Result<CompilerBackend> {
             cobcrun_bin: Some(PathBuf::from("cobcrun")),
             flavor: DriverFlavor::Cobc,
             diagnostic_policy: DiagnosticMessagePolicy::IgnoreMessagePattern,
-            compile_timeout_ms: 15_000,
+            compile_timeout_ms: 30_000,
         }),
         "gcobol" => Ok(CompilerBackend::External {
             compiler_bin: PathBuf::from("gcobol"),
             cobcrun_bin: None,
             flavor: DriverFlavor::Gcobol,
             diagnostic_policy: DiagnosticMessagePolicy::IgnoreMessagePattern,
-            compile_timeout_ms: 15_000,
+            compile_timeout_ms: 30_000,
         }),
         other => Err(CoblangError::InvalidCli {
             message: format!("unsupported --oracle `{other}` (expected cobc or gcobol)"),

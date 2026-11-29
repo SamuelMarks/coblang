@@ -1,5 +1,5 @@
 //! Stage 11 gap-closure coverage suite for `coblang-rt-abi` (`cob_builtins_abi`, `cob_lifecycle_abi`,
-//! `fileio_abi`, `m12_abi`, and `m13_abi`).
+//! `field_abi`, `fileio_abi`, `m10_abi`, `m12_abi`, and `m13_abi`).
 
 use std::ffi::c_void;
 use std::fs;
@@ -1056,20 +1056,20 @@ fn exercise_extfh_close_handle_mismatch(dir: &Path, rec: &mut [u8; 16]) {
     assert_eq!(fcd.get(..2), Some(b"00".as_slice()));
 }
 
-/// Covers `field_abi::coblang_rt_move_desc` equal-length non-overlapping copy and `m13_abi` armed line parse,
-/// dump file without stacktrace, and unset `COB_SET_TRACE` branches.
+/// Closes the remaining branches in `field_abi::coblang_rt_move_desc` (equal-length non-empty ASCII alpha fast path)
+/// and `m13_abi` (non-numeric statement line, file dump with `COB_STACKTRACE=0`, and `0x106` trace toggle without `COB_SET_TRACE`).
 ///
 /// # Errors
 ///
-/// Returns an error if scratch directory setup fails.
+/// Returns an error if scratch directory creation fails.
 #[test]
 #[expect(
     unsafe_code,
     reason = "Passes valid stack slices to `coblang_rt_move_desc` and `coblang_rt_m13_set_stmt_loc`."
 )]
-fn field_abi_equal_len_move_and_m13_dump_trace_edges() -> Result<()> {
+fn field_abi_and_m13_remaining_branch_closure() -> Result<()> {
     let _g = acquire_clean_guard();
-    let dir = make_scratch_dir("field_m13")?;
+    let dir = make_scratch_dir("m13rem")?;
     let alpha4 = encode_field_spec(&RuntimeFieldSpec {
         desc: MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
             byte_len: 4,
@@ -1079,41 +1079,766 @@ fn field_abi_equal_len_move_and_m13_dump_trace_edges() -> Result<()> {
     });
     let src = *b"ABCD";
     let mut dst = [0_u8; 4];
-    // SAFETY: `src`, `dst`, and `alpha4` are valid non-overlapping buffers.
-    let mv_rc = unsafe {
-        coblang_rt_move_desc(
-            1,
-            src.as_ptr(),
-            src.len(),
-            ptr::null(),
-            0,
-            dst.as_mut_ptr(),
-            dst.len(),
-            alpha4.as_ptr(),
-            alpha4.len(),
-        )
-    };
-    assert_eq!(mv_rc, 0);
+    // SAFETY: `src`, `dst`, and `alpha4` are valid non-overlapping stack slices.
+    unsafe {
+        assert_eq!(
+            coblang_rt_move_desc(
+                1,
+                src.as_ptr(),
+                src.len(),
+                ptr::null(),
+                0,
+                dst.as_mut_ptr(),
+                dst.len(),
+                alpha4.as_ptr(),
+                alpha4.len(),
+            ),
+            0
+        );
+    }
     assert_eq!(&dst, b"ABCD");
 
-    let bad_loc = b"M;P;BADLINE\tsrc.cob";
-    // SAFETY: Valid UTF-8 byte slices.
+    let bad_loc = b"M;P;NOTANUM\tsrc.cob";
+    // SAFETY: Valid UTF-8 slices passed to `coblang_rt_m13_set_stmt_loc`.
     unsafe {
         let _ = coblang_rt_m13_set_stmt_loc(bad_loc.as_ptr(), bad_loc.len(), b"MOVE".as_ptr(), 4);
     }
     assert_eq!(current_armed_source_and_line(), None);
 
-    let dump_file = dir.join("abort_dump.txt");
+    assert_eq!(
+        m13_prof_op(0x109, 1, "DMPMOD\ts11.cob", "DMPMOD\tJan 01", 1, 0, 0),
+        0
+    );
+    let dump_file = dir.join("abort_no_st.dump");
     set_env_overrides(&[
         ("COB_DUMP_FILE", &dump_file.to_string_lossy()),
         ("COB_STACKTRACE", "0"),
     ]);
-    emit_runtime_abort_dump("s11-no-stderr-stacktrace");
+    assert_eq!(
+        m13_prof_op(0x109, 1, "M\ts11.cob", "M\tJan 25 2002 12:00:00", 1, 0, 0),
+        0
+    );
+    emit_runtime_abort_dump("s11-file-dump-no-stacktrace");
+    assert_eq!(m13_prof_op(0x10C, 1, "M\ts11.cob", "", 0, 0, 0), 0);
     assert!(dump_file.exists());
+    assert!(dump_file.exists());
+    assert_eq!(m13_prof_op(0x10C, 1, "DMPMOD\ts11.cob", "", 0, 0, 0), 0);
 
     set_env_overrides(&[]);
     assert_eq!(m13_prof_op(0x106, 1, "m.cob\tM", "", 2, 0, 0), 0);
-
     let _ = fs::remove_dir_all(&dir);
+    exercise_companion_c_unconsumed_call_params();
+    exercise_m13_rich_dump_frame_and_fd_blocks(&dir)?;
     Ok(())
+}
+
+/// Covers all new `m13_abi` rich `-fdump` opcodes (`\x01PUSH`, `\x01POP`, `\x01FD_OPEN`, `\x01FD_CLOSE`, `\x01FD_STATUS`,
+/// `DumpValueSpec` group/subordinate suppression, `slot_id` refresh, and `extra_offset`).
+///
+/// # Errors
+///
+/// Returns an error if scratch dump file inspection fails.
+#[expect(
+    unsafe_code,
+    reason = "Passes valid stack buffers into `coblang_rt_m13_debug_prepare`."
+)]
+/// Helper `exercise_m13_rich_dump_frame_and_fd_blocks`.
+///
+/// # Arguments
+///
+/// * `base_dir` - Test `&Path` base dir argument.
+fn exercise_m13_rich_dump_frame_and_fd_blocks(base_dir: &Path) -> Result<()> {
+    use coblang_rt_core::exceptions::DumpValueSpec;
+
+    fs::create_dir_all(base_dir)?;
+    let dump_out = base_dir.join("rich_m13.dump");
+    // Exercise 0x10A and 0x10B when `dump_modules` is empty:
+    assert_eq!(m13_prof_op(0x10A, 1, "M\tf.cob", "\x01PUSH\t", 0, 0, 0), 0);
+    // SAFETY: Null destination/value pointers and 1-byte static `"X"` slice are valid for `0x10B`.
+    let empty_rc = unsafe {
+        coblang_rt_m13_debug_prepare(
+            ptr::null_mut(),
+            0,
+            1,
+            b"X".as_ptr(),
+            1,
+            0x10B,
+            1,
+            DumpValueSpec::Alphanumeric.to_packed_bits(1),
+            1,
+            ptr::null(),
+            1,
+        )
+    };
+    assert_eq!(empty_rc, 0);
+
+    set_env_overrides(&[
+        ("COB_DUMP_FILE", &dump_out.to_string_lossy()),
+        ("COB_STACKTRACE", "1"),
+    ]);
+    assert_eq!(
+        m13_prof_op(0x109, 10, "M\tf.cob", "M\tJan 25 2002 12:00:00", 1, 0, 0),
+        0
+    );
+    // POP on empty locations, then LOC + PUSH + inner LOC + POP + unknown ctrl:
+    assert_eq!(m13_prof_op(0x10A, 10, "M\tf.cob", "\x01POP\t", 0, 0, 0), 0);
+    assert_eq!(
+        m13_prof_op(0x10A, 12, "M\tf.cob", "MAIN\tPERFORM", 0, 0, 0),
+        0
+    );
+    assert_eq!(m13_prof_op(0x10A, 12, "M\tf.cob", "\x01PUSH\t", 0, 0, 0), 0);
+    assert_eq!(m13_prof_op(0x10A, 20, "M\tf.cob", "SUBP\tMOVE", 0, 0, 0), 0);
+    assert_eq!(m13_prof_op(0x10A, 20, "M\tf.cob", "\x01POP\t", 0, 0, 0), 0);
+    assert_eq!(m13_prof_op(0x10A, 21, "M\tf.cob", "\x01PUSH\t", 0, 0, 0), 0);
+    assert_eq!(m13_prof_op(0x10A, 22, "M\tf.cob", "SUBP\tMOVE", 0, 0, 0), 0);
+    // `FALLTHROUGH` while nested inside PERFORM (`locations.len() == 2 > 1`) is a no-op:
+    assert_eq!(
+        m13_prof_op(0x10A, 22, "M\tf.cob", "\x01FALLTHROUGH\t", 0, 0, 0),
+        0
+    );
+    assert_eq!(m13_prof_op(0x10A, 22, "M\tf.cob", "\x01NOOP\t", 0, 0, 0), 0);
+    assert_eq!(
+        m13_prof_op(0x10A, 15, "M\tf.cob", "\x01FD_OPEN\tF1", 0, 0, 0),
+        0
+    );
+    assert_eq!(
+        m13_prof_op(0x10A, 16, "M\tf.cob", "\x01FD_OPEN\tF2", 0, 0, 0),
+        0
+    );
+    assert_eq!(
+        m13_prof_op(0x10A, 17, "M\tf.cob", "\x01FD_CLOSE\tF2", 0, 0, 0),
+        0
+    );
+    assert_eq!(
+        m13_prof_op(0x10A, 18, "M\tf.cob", "\x01FD_OPEN\tF3", 0, 0, 0),
+        0
+    );
+
+    register_rich_m13_test_vars();
+    emit_runtime_abort_dump("rich-m13-check");
+    let txt = fs::read_to_string(&dump_out)?;
+    assert!(txt.contains("FD F1") && txt.contains("FILE STATUS  '00'"));
+    assert!(txt.contains("FD F2") && txt.contains("File is CLOSED"));
+    assert!(txt.contains("FD F3") && txt.contains("FILE STATUS  '00'"));
+    assert!(!txt.contains("SKIP-CHILD") && !txt.contains("SKIP-BAD-CHILD"));
+    assert!(txt.contains("IND-77") && txt.contains("'CD'"));
+    assert_eq!(m13_prof_op(0x10A, 29, "M\tf.cob", "\x01POP\t", 0, 0, 0), 0);
+    assert_eq!(
+        m13_prof_op(0x10A, 30, "M\tf.cob", "\x01FALLTHROUGH\t", 0, 0, 0),
+        0
+    );
+    let _ = fs::remove_dir_all(base_dir);
+    Ok(())
+}
+
+/// Helper registering FD status, null/aborted groups, `extra_offset`, and `slot_id` refresh entries on active frame.
+#[expect(
+    unsafe_code,
+    reason = "Passes valid stack slices and sentinel addresses to `coblang_rt_m13_debug_prepare`."
+)]
+fn register_rich_m13_test_vars() {
+    use coblang_rt_core::exceptions::DumpValueSpec;
+
+    let st_bytes: &'static [u8] = b"00";
+    let rec_bytes: &'static [u8] = b"ABCD";
+    let root_grp_bits = DumpValueSpec::Group.to_packed_bits(1);
+    let sub_grp_bits = DumpValueSpec::Group.to_packed_bits(5);
+    let ch10_bits = DumpValueSpec::Alphanumeric.to_packed_bits(10);
+    let a1_bits = DumpValueSpec::Alphanumeric.to_packed_bits(1);
+    let a77_bits = DumpValueSpec::Alphanumeric.to_packed_bits(77);
+    let reg = |sec: i64, bits: i64, s3: i64, nm: &[u8], p: *const u8, len: usize| {
+        // SAFETY: `nm` is a valid byte slice and `0x10B` only records `p.expose_provenance()` without dereferencing `p`.
+        unsafe {
+            let _ = coblang_rt_m13_debug_prepare(
+                ptr::null_mut(),
+                0,
+                1,
+                nm.as_ptr(),
+                nm.len(),
+                0x10B,
+                sec,
+                bits,
+                s3,
+                p,
+                len,
+            );
+        }
+    };
+    reg(
+        0,
+        a1_bits,
+        0,
+        b"\x01FD_STATUS\tF1",
+        st_bytes.as_ptr(),
+        st_bytes.len(),
+    );
+    reg(0, a1_bits, 0, b"\x01FD_STATUS\tF2", ptr::null(), 2);
+    reg(0, a1_bits, 1, b"F1\tR1\t", rec_bytes.as_ptr(), 2);
+    reg(0, a1_bits, 2, b"F1\tR1B\t", rec_bytes.as_ptr(), 2);
+    reg(0, root_grp_bits, 11, b"F1\tNULL-F1-G\t", ptr::null(), 4);
+    reg(0, a1_bits, 3, b"F2\tR2\t", rec_bytes.as_ptr(), 2);
+    reg(0, a1_bits, 4, b"F3\tR3\t", rec_bytes.as_ptr(), 2);
+    // Zero `slot_id` item (`slot_id > 0` false branch):
+    reg(1, a1_bits, 0, b"\tZERO-SLOT\t", rec_bytes.as_ptr(), 2);
+    // Null group + skipped child + 77 item (not skipped!) + aborted group + skipped child + refreshed item with extra_offset=2:
+    reg(1, root_grp_bits, 5, b"\tNULL-G\t", ptr::null(), 4);
+    reg(1, ch10_bits, 6, b"\tSKIP-CHILD\t", rec_bytes.as_ptr(), 2);
+    reg(1, a77_bits, 7, b"IND-77", rec_bytes.as_ptr(), 2);
+    reg(
+        1,
+        sub_grp_bits,
+        8,
+        b"\tBAD-G\t",
+        ptr::with_exposed_provenance::<u8>(0xDEAD_0000),
+        4,
+    );
+    reg(
+        1,
+        ch10_bits,
+        9,
+        b"\tSKIP-BAD-CHILD\t",
+        rec_bytes.as_ptr(),
+        2,
+    );
+    let s3_off2_slot10 = (0x02_i64 << 32) | 0x0A_i64;
+    reg(1, a1_bits, s3_off2_slot10, b"\tDYN-X\t1", ptr::null(), 2);
+    reg(
+        1,
+        a1_bits,
+        s3_off2_slot10,
+        b"\tDYN-X\t1",
+        rec_bytes.as_ptr(),
+        2,
+    );
+    // Null group in `WorkingStorage` followed by `LocalStorage` child (`item.section == sk_sec` false branch):
+    reg(1, root_grp_bits, 12, b"\tWS-TAIL-NULL\t", ptr::null(), 4);
+    reg(2, ch10_bits, 13, b"\tLS-ITEM\t", rec_bytes.as_ptr(), 2);
+}
+
+/// Companion C test helper that directly enters a 2-argument COBOL frame without overwriting `cob_call_params`,
+/// then enters a second frame after `UNCONSUMED_C_CALLEE_CP` was consumed.
+#[expect(
+    unsafe_code,
+    reason = "Invokes `coblang_rt_push_call_frame`, `coblang_rt_get_call_param`, and `coblang_rt_pop_call_frame`."
+)]
+extern "C" fn companion_c_direct_cobol_caller() -> i32 {
+    let a = 11_u64;
+    let b = 22_u64;
+    let meta = [
+        (&raw const a).addr() as u64,
+        8,
+        (&raw const b).addr() as u64,
+        8,
+    ];
+    // First direct entry from C companion: `explicit_cp == stale_c_cp` (`1 == 1`), so 2 params are preserved!
+    // SAFETY: Valid 2-entry `meta` (`4` `u64` words) and NUL-terminated target name.
+    unsafe {
+        let saved = coblang_rt::coblang_rt_push_call_frame(
+            ptr::null(),
+            c"routine2".as_ptr(),
+            2,
+            meta.as_ptr(),
+        );
+        let p1 = coblang_rt_get_call_param(1, ptr::null_mut());
+        assert!(!p1.is_null());
+        coblang_rt::coblang_rt_pop_call_frame(saved, 0);
+
+        // Now simulate C explicitly setting `cob_call_params = 1` (`UNCONSUMED_C_CALLEE_CP` is now `-1`):
+        coblang_rt::cob_lifecycle_abi::cob_call_params.store(1, Ordering::SeqCst);
+        let saved2 = coblang_rt::coblang_rt_push_call_frame(
+            ptr::null(),
+            c"routine2".as_ptr(),
+            2,
+            meta.as_ptr(),
+        );
+        let p1_trunc = coblang_rt_get_call_param(1, ptr::null_mut());
+        assert!(p1_trunc.is_null());
+        coblang_rt::coblang_rt_pop_call_frame(saved2, 0);
+
+        // Negative `cob_call_params != -1` (`-2`) exercises `usize::try_from(explicit_cp)` `Err` branch:
+        coblang_rt::cob_lifecycle_abi::cob_call_params.store(-2, Ordering::SeqCst);
+        let saved3 = coblang_rt::coblang_rt_push_call_frame(
+            ptr::null(),
+            c"routine2".as_ptr(),
+            2,
+            meta.as_ptr(),
+        );
+        let p1_neg = coblang_rt_get_call_param(1, ptr::null_mut());
+        assert!(!p1_neg.is_null());
+        coblang_rt::coblang_rt_pop_call_frame(saved3, 0);
+    }
+    0
+}
+
+/// Covers `UNCONSUMED_C_CALLEE_CP` preservation vs explicit `cob_call_params` truncation across companion C calls.
+#[expect(
+    unsafe_code,
+    reason = "Registers in-binary `CompanionC` function and invokes `cob_call` with 1 argument."
+)]
+fn exercise_companion_c_unconsumed_call_params() {
+    register_in_binary_module(
+        "s11_comp_c_one_param",
+        ResolvedEntrySymbol::from_fn(companion_c_direct_cobol_caller),
+    );
+    let mut arg0 = [0_u8; 4];
+    let mut ptrs: [*mut c_void; 1] = [arg0.as_mut_ptr().cast::<c_void>()];
+    // SAFETY: Valid NUL-terminated symbol name and 1-element `ptrs` array.
+    let rc = unsafe { cob_call(c"s11_comp_c_one_param".as_ptr(), 1, ptrs.as_mut_ptr()) };
+    assert_eq!(rc, 0);
+}
+
+/// Mock [`std::io::BufRead`] yielding a fixed list of byte chunks before failing with `BrokenPipe`.
+struct ChunkThenFailBufRead {
+    /// Queued byte chunks returned sequentially before raising an I/O error.
+    chunks: std::collections::VecDeque<Vec<u8>>,
+    /// Active chunk byte buffer.
+    cur: Vec<u8>,
+    /// Read offset inside `cur`.
+    pos: usize,
+}
+
+impl ChunkThenFailBufRead {
+    /// Creates a [`ChunkThenFailBufRead`] yielding `lines` before failing on the next read.
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - Byte slices yielded in order before returning `ErrorKind::BrokenPipe`.
+    fn new(lines: &[&[u8]]) -> Self {
+        Self {
+            chunks: lines.iter().map(|s| s.to_vec()).collect(),
+            cur: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl std::io::Read for ChunkThenFailBufRead {
+    /// Copies bytes from the current queued chunk or returns `BrokenPipe` when exhausted.
+    ///
+    /// # Arguments
+    ///
+    /// * `buf` - Destination read buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ErrorKind::BrokenPipe` once all queued chunks have been consumed.
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let avail = std::io::BufRead::fill_buf(self)?;
+        let n = avail.len().min(buf.len());
+        if let (Some(dst), Some(src)) = (buf.get_mut(..n), avail.get(..n)) {
+            dst.copy_from_slice(src);
+        }
+        std::io::BufRead::consume(self, n);
+        Ok(n)
+    }
+}
+
+impl std::io::BufRead for ChunkThenFailBufRead {
+    /// Returns the buffered remainder of `cur`, popping the next chunk or failing when empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ErrorKind::BrokenPipe` once `chunks` is empty.
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.pos >= self.cur.len() {
+            if let Some(next) = self.chunks.pop_front() {
+                self.cur = next;
+                self.pos = 0;
+            } else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated console read failure",
+                ));
+            }
+        }
+        Ok(self.cur.get(self.pos..).unwrap_or(&[]))
+    }
+
+    /// Advances `self.pos` by `amt` bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `amt` - Number of buffered bytes consumed.
+    fn consume(&mut self, amt: usize) {
+        self.pos = self.pos.saturating_add(amt);
+    }
+}
+
+/// Exercises `field_abi` safe slice wrappers, `EcSizeTruncation`/`EcSizeOverflow` store/div-rem paths,
+/// `map_size_error_to_exception_code`, and `finalize_bound_disposition`.
+///
+/// # Errors
+///
+/// Returns an error if `DigitCount` construction fails.
+fn exercise_field_abi_decimal_and_size_errors() -> Result<()> {
+    use coblang_common::{DigitCount, ScaleFactor};
+    use coblang_decimal::SizeErrorStatus;
+    use coblang_hir::{BlankZeroSpec, NumericSignSpec};
+    use coblang_rt::field_abi::{
+        dec_div_rem_slice, dec_push_ascii_slice, dec_store_slice, finalize_bound_disposition,
+        map_size_error_to_exception_code,
+    };
+    use coblang_rt::m13_abi::coblang_rt_m13_set_turn;
+    use coblang_rt_core::exceptions::ExceptionCode;
+    use coblang_rt_core::field_ops::BoundCheckDisposition;
+
+    assert_eq!(
+        map_size_error_to_exception_code(SizeErrorStatus::Exact),
+        None
+    );
+    assert_eq!(
+        map_size_error_to_exception_code(SizeErrorStatus::Overflowed),
+        Some(ExceptionCode::EcSizeOverflow)
+    );
+    assert_eq!(
+        map_size_error_to_exception_code(SizeErrorStatus::DivisionByZero),
+        Some(ExceptionCode::EcSizeZeroDivide)
+    );
+    assert_eq!(
+        map_size_error_to_exception_code(SizeErrorStatus::InvalidExponent),
+        Some(ExceptionCode::EcSizeExponentiation)
+    );
+    assert_eq!(
+        finalize_bound_disposition(BoundCheckDisposition::RecordedNonFatal(
+            "EC-UNKNOWN-CUSTOM-BOUND"
+        )),
+        0
+    );
+
+    let zd2_spec = encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
+            digits: DigitCount::try_new(2)?,
+            scale: ScaleFactor::ZERO,
+            sign: NumericSignSpec::Unsigned,
+            blank_zero: BlankZeroSpec::RetainZero,
+        }),
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+    let mut dst2 = [b'0'; 2];
+    let mut rem2 = [b'0'; 2];
+
+    // `RoundingMode::Prohibited` (`4`) with `EcAll` disabled (`EcSizeTruncation` false) vs enabled (`EcSizeTruncation` true):
+    let proh =
+        coblang_rt_core::field_ops::rounding_to_abi_code(coblang_decimal::RoundingMode::Prohibited);
+    assert_eq!(coblang_rt_m13_set_turn(0, 0), 0);
+    coblang_rt::coblang_rt_dec_begin();
+    assert_eq!(dec_push_ascii_slice(b"12.3"), 0);
+    assert_eq!(dec_store_slice(&mut dst2, &zd2_spec, (proh, 0, 0)), 1);
+
+    assert_eq!(
+        coblang_rt_m13_set_turn(i32::from(ExceptionCode::EcSizeTruncation.to_abi_id()), 1),
+        0
+    );
+    coblang_rt::coblang_rt_dec_begin();
+    assert_eq!(dec_push_ascii_slice(b"12.3"), 0);
+    assert_eq!(dec_store_slice(&mut dst2, &zd2_spec, (proh, 0, 0)), 1);
+
+    // `dec_div_rem_slice` with `flag_overflow == 0` when `EcSizeOverflow` is disabled vs enabled:
+    assert_eq!(coblang_rt_m13_set_turn(0, 0), 0);
+    coblang_rt::coblang_rt_dec_begin();
+    assert_eq!(dec_push_ascii_slice(b"25"), 0);
+    assert_eq!(dec_push_ascii_slice(b"7"), 0);
+    assert_eq!(
+        dec_div_rem_slice((&mut dst2, &zd2_spec, 0), (&mut rem2, &zd2_spec), 0),
+        0
+    );
+
+    assert_eq!(
+        coblang_rt_m13_set_turn(i32::from(ExceptionCode::EcSizeOverflow.to_abi_id()), 1),
+        0
+    );
+    coblang_rt::coblang_rt_dec_begin();
+    assert_eq!(dec_push_ascii_slice(b"25"), 0);
+    assert_eq!(dec_push_ascii_slice(b"7"), 0);
+    assert_eq!(
+        dec_div_rem_slice((&mut dst2, &zd2_spec, 0), (&mut rem2, &zd2_spec), 0),
+        0
+    );
+    assert_eq!(coblang_rt_m13_set_turn(0, 0), 0);
+    Ok(())
+}
+
+/// Exercises `check_odo_slice`, `check_sub_slice`, and `check_refmod_slice` across dynamic `>>TURN` modes.
+fn exercise_field_abi_dynamic_bounds() {
+    use coblang_rt::field_abi::{check_odo_slice, check_refmod_slice, check_sub_slice};
+    use coblang_rt::m13_abi::coblang_rt_m13_set_turn;
+
+    let loc = b"t.cob:10\tITEM";
+    // `EcAll` disabled (`!dyn_en` early return on `is_fatal < 0`, plus `has_len == 2` on `is_fatal == 0`):
+    assert_eq!(coblang_rt_m13_set_turn(0, 0), 0);
+    assert_eq!(check_odo_slice(0, (1, 5), -1, loc), 0);
+    assert_eq!(check_sub_slice(0, 5, -1, loc), 0);
+    assert_eq!(check_refmod_slice(4, (0, 0, 0), -1, loc), 0);
+    assert_eq!(check_refmod_slice(4, (1, 2, 0), 0, loc), 0);
+
+    // `EcAll` enabled (`is_fatal == -1` non-fatal return `2` vs `0`, and `is_fatal == -2` fallthrough):
+    assert_eq!(coblang_rt_m13_set_turn(0, 1), 0);
+    assert_eq!(check_odo_slice(3, (1, 5), -1, loc), 0);
+    assert_eq!(check_odo_slice(0, (1, 5), -1, loc), 2);
+    assert_eq!(check_odo_slice(6, (1, 5), -1, loc), 2);
+    assert_eq!(check_odo_slice(3, (1, 5), -2, loc), 0);
+
+    assert_eq!(check_sub_slice(2, 5, -1, loc), 0);
+    assert_eq!(check_sub_slice(0, 5, -1, loc), 2);
+    assert_eq!(check_sub_slice(6, 5, -1, loc), 2);
+    assert_eq!(check_sub_slice(2, 5, -2, loc), 0);
+
+    assert_eq!(check_refmod_slice(4, (1, 0, 0), -1, loc), 0);
+    assert_eq!(check_refmod_slice(4, (0, 0, 0), -1, loc), 2);
+    assert_eq!(check_refmod_slice(4, (5, 0, 0), -1, loc), 2);
+    assert_eq!(check_refmod_slice(4, (1, 1, 0), -1, loc), 2);
+    assert_eq!(check_refmod_slice(4, (1, 2, 0), -1, loc), 0);
+    assert_eq!(check_refmod_slice(4, (1, 2, -1), -1, loc), 2);
+    assert_eq!(check_refmod_slice(4, (3, 1, 3), -1, loc), 2);
+    assert_eq!(check_refmod_slice(4, (2, 1, 2), -1, loc), 0);
+    assert_eq!(check_refmod_slice(4, (1, 1, 2), -2, loc), 0);
+    assert_eq!(coblang_rt_m13_set_turn(0, 0), 0);
+}
+
+/// Temporarily redirects `STDIN_FILENO` (`0`) to a pipe containing `payload` across `f`.
+///
+/// # Arguments
+///
+/// * `payload` - Bytes written to the pipe before closing its write end.
+/// * `f` - Closure executed while `fd 0` reads from the pipe.
+#[expect(
+    unsafe_code,
+    reason = "Uses POSIX `pipe`/`dup`/`dup2`/`write`/`close` under `S11_LOCK` so `accept_field_slice(0, ...)` never blocks on open `stdin`."
+)]
+fn with_piped_stdin<R>(payload: &[u8], f: impl FnOnce() -> R) -> R {
+    unsafe extern "C" {
+        /// Creates an anonymous POSIX pipe `[read_fd, write_fd]`.
+        ///
+        /// # Arguments
+        ///
+        /// * `fds` - Test `*mut i32` fds argument.
+        fn pipe(fds: *mut i32) -> i32;
+        /// Duplicates file descriptor `oldfd`.
+        ///
+        /// # Arguments
+        ///
+        /// * `oldfd` - Test `i32` oldfd argument.
+        fn dup(oldfd: i32) -> i32;
+        /// Duplicates `oldfd` onto `newfd`.
+        ///
+        /// # Arguments
+        ///
+        /// * `oldfd` - Test `i32` oldfd argument.
+        /// * `newfd` - Test `i32` newfd argument.
+        fn dup2(oldfd: i32, newfd: i32) -> i32;
+        /// Writes `count` bytes from `buf` to `fd`.
+        ///
+        /// # Arguments
+        ///
+        /// * `fd` - Test `i32` fd argument.
+        /// * `buf` - Test `*const c_void` buf argument.
+        /// * `count` - Test `usize` count argument.
+        fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+        /// Closes file descriptor `fd`.
+        ///
+        /// # Arguments
+        ///
+        /// * `fd` - Test `i32` fd argument.
+        fn close(fd: i32) -> i32;
+    }
+    let mut fds = [0_i32; 2];
+    // SAFETY: `fds` is a valid 2-element `i32` array; `S11_LOCK` serializes all tests in this binary.
+    unsafe {
+        assert_eq!(pipe(fds.as_mut_ptr()), 0);
+        let [rfd, wfd] = fds;
+        let _ = write(wfd, payload.as_ptr().cast::<c_void>(), payload.len());
+        let _ = close(wfd);
+        let saved_in = dup(0);
+        let _ = dup2(rfd, 0);
+        let _ = close(rfd);
+        let out = f();
+        if saved_in >= 0 {
+            let _ = dup2(saved_in, 0);
+            let _ = close(saved_in);
+        }
+        out
+    }
+}
+
+/// Exercises `m10_abi` `accept_field_slice` and `execute_console_field_accept` 80-column continuation arms.
+fn exercise_m10_console_80col_continuation() {
+    use coblang_rt::m10_abi::{accept_field_slice, execute_console_field_accept};
+
+    let make_alpha = |byte_len: u32| {
+        encode_field_spec(&RuntimeFieldSpec {
+            desc: MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+                byte_len,
+                justified: JustifiedSpec::Left,
+            }),
+            packed_sign_rule: PackedSignPolicy::Gnu,
+        })
+    };
+    let alpha4 = make_alpha(4);
+    let alpha100 = make_alpha(100);
+
+    let mut dst4 = [b' '; 4];
+    let rc0 = with_piped_stdin(b"OK\n", || accept_field_slice(0, &mut dst4, &alpha4));
+    assert_eq!(rc0, 0);
+    assert_eq!(&dst4, b"OK  ");
+    assert_eq!(accept_field_slice(1, &mut dst4, &alpha4), 0);
+
+    let run_acc = |dst: &mut [u8], spec: &[u8], inp: &mut dyn std::io::BufRead| -> i32 {
+        let mut err_sink = Vec::new();
+        let mut no_env = |_: &str| -> Option<String> { None };
+        execute_console_field_accept(dst, spec, inp, &mut err_sink, &mut no_env)
+    };
+    assert_eq!(
+        run_acc(&mut dst4, b"", &mut std::io::Cursor::new(b"X\n")),
+        -1
+    );
+    let mut fail1 = ChunkThenFailBufRead::new(&[]);
+    assert_eq!(run_acc(&mut dst4, &alpha4, &mut fail1), -1);
+    let _ = run_acc(&mut dst4, &alpha4, &mut std::io::Cursor::new(b""));
+    assert_eq!(
+        run_acc(&mut dst4, &alpha4, &mut std::io::Cursor::new(b"HI\r\n")),
+        0
+    );
+    assert_eq!(&dst4, b"HI  ");
+
+    let mut dst100 = [b' '; 100];
+    let mut full_in = [b'A'; 80].to_vec();
+    full_in.push(b'\n');
+    full_in.extend_from_slice(&[b'B'; 25]);
+    full_in.push(b'\n');
+    assert_eq!(
+        run_acc(&mut dst100, &alpha100, &mut std::io::Cursor::new(full_in)),
+        0
+    );
+
+    let mut short_cont = [b'C'; 80].to_vec();
+    short_cont.extend_from_slice(b"\nTAIL\nEXTRA\n");
+    assert_eq!(
+        run_acc(
+            &mut dst100,
+            &alpha100,
+            &mut std::io::Cursor::new(short_cont)
+        ),
+        0
+    );
+
+    let mut eof_cont = [b'D'; 80].to_vec();
+    eof_cont.push(b'\n');
+    assert_eq!(
+        run_acc(&mut dst100, &alpha100, &mut std::io::Cursor::new(&eof_cont)),
+        0
+    );
+    let mut fail2 = ChunkThenFailBufRead::new(&[&eof_cont]);
+    assert_eq!(run_acc(&mut dst100, &alpha100, &mut fail2), 0);
+}
+
+/// Exercises `m10_abi` unsigned zoned decimal console `ACCEPT` arms and safe slice/null-probe wrappers.
+///
+/// # Errors
+///
+/// Returns an error if `DigitCount` construction fails.
+fn exercise_m10_console_zoned_and_wrappers() -> Result<()> {
+    use coblang_common::{DigitCount, ScaleFactor};
+    use coblang_decimal::OverpunchDialect;
+    use coblang_hir::{BlankZeroSpec, NumericSignSpec};
+    use coblang_rt::m10_abi::{
+        execute_console_field_accept, insp_set_direction_abi, str_set_dst_spec_checked,
+        utf8_refmod_len_checked, utf8_refmod_off_checked,
+    };
+
+    let alpha4 = encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+            byte_len: 4,
+            justified: JustifiedSpec::Left,
+        }),
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+    let zd4_ty = HirType::ZonedDecimal {
+        digits: DigitCount::try_new(4)?,
+        scale: ScaleFactor::ZERO,
+        sign: NumericSignSpec::Unsigned,
+        blank_zero: BlankZeroSpec::RetainZero,
+    };
+    let zd4_ascii = encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc::standard_gnu(zd4_ty.clone()),
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+    let mut ebcdic_desc = MoveFieldDesc::standard_gnu(zd4_ty);
+    ebcdic_desc.overpunch = OverpunchDialect::EbcdicIbm;
+    let zd4_ebcdic = encode_field_spec(&RuntimeFieldSpec {
+        desc: ebcdic_desc,
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+
+    let mut dst4 = [b' '; 4];
+    let mut err_sink = Vec::new();
+    let mut no_env = |_: &str| -> Option<String> { None };
+    assert_eq!(
+        execute_console_field_accept(
+            &mut dst4,
+            &zd4_ascii,
+            &mut std::io::Cursor::new(b"1234\n"),
+            &mut err_sink,
+            &mut no_env
+        ),
+        0
+    );
+    assert_eq!(&dst4, b"1234");
+    assert_eq!(
+        execute_console_field_accept(
+            &mut dst4,
+            &zd4_ebcdic,
+            &mut std::io::Cursor::new(b"1234\n"),
+            &mut err_sink,
+            &mut no_env
+        ),
+        0
+    );
+    assert_eq!(dst4, [0xF1, 0xF2, 0xF3, 0xF4]);
+    let _ = execute_console_field_accept(
+        &mut dst4,
+        &zd4_ascii,
+        &mut std::io::Cursor::new(b"12\n"),
+        &mut err_sink,
+        &mut no_env,
+    );
+    let _ = execute_console_field_accept(
+        &mut dst4,
+        &zd4_ascii,
+        &mut std::io::Cursor::new(b"12AB\n"),
+        &mut err_sink,
+        &mut no_env,
+    );
+    let _ = execute_console_field_accept(
+        &mut [],
+        &zd4_ascii,
+        &mut std::io::Cursor::new(b"12\n"),
+        &mut err_sink,
+        &mut no_env,
+    );
+
+    assert_eq!(insp_set_direction_abi(0), 0);
+    assert_eq!(insp_set_direction_abi(1), 0);
+    coblang_rt::coblang_rt_str_begin();
+    assert_eq!(str_set_dst_spec_checked(None), -1);
+    assert_eq!(str_set_dst_spec_checked(Some(b"bad")), -1);
+    assert_eq!(str_set_dst_spec_checked(Some(&alpha4)), 0);
+    assert_eq!(utf8_refmod_off_checked(None, 1), 0);
+    assert_eq!(utf8_refmod_off_checked(Some("héllo".as_bytes()), 2), 1);
+    assert_eq!(utf8_refmod_len_checked(None, 0, 1), 0);
+    assert_eq!(utf8_refmod_len_checked(Some("héllo".as_bytes()), 1, 2), 3);
+    Ok(())
+}
+
+/// Covers remaining `field_abi` and `m10_abi` safe slice wrappers, dynamic bound modes, and 80-col `ACCEPT`.
+///
+/// # Errors
+///
+/// Returns an error if field descriptor setup fails.
+#[test]
+fn field_and_m10_abi_slice_and_console_accept_closure() -> Result<()> {
+    let _g = acquire_clean_guard();
+    exercise_field_abi_decimal_and_size_errors()?;
+    exercise_field_abi_dynamic_bounds();
+    exercise_m10_console_80col_continuation();
+    exercise_m10_console_zoned_and_wrappers()
 }

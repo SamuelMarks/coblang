@@ -16,6 +16,10 @@ use crate::token::TokenKind;
 
 impl Parser<'_> {
     /// Parses optional `DATA DIVISION.` across all six COBOL data sections.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_optional_data_division(&mut self) -> Result<DataDivision> {
         let start = self.current_span();
         if self.at_word_pair("DATA", "DIVISION") {
@@ -130,6 +134,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `out` - Output `FD`/`SD` vector.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_file_section(&mut self, out: &mut Vec<FdSdEntry>) -> Result<()> {
         while !self.at_eof()
             && !self.starts_after_data_division()
@@ -158,6 +166,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `kind` - Whether the entry header opened with `FD` or `SD`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     #[expect(
         clippy::too_many_lines,
         reason = "Parses all ISO and vendor FD/SD clauses (EXTERNAL, GLOBAL, LABEL, VALUE OF, DATA, BLOCK, RECORD, LINAGE, REPORT, CODE-SET) in a single loop."
@@ -467,6 +479,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `out` - Output [`DataEntry`] list.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_storage_entries(&mut self, out: &mut Vec<DataEntry>) -> Result<()> {
         while !self.at_eof()
             && !self.starts_after_data_division()
@@ -497,6 +513,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `out` - Storage entry accumulator registering synthesized `CD` descriptors and record items.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_communication_section(&mut self, out: &mut Vec<DataEntry>) -> Result<()> {
         let pic_sym = self.interner.intern("X(87)")?;
         while !self.at_eof()
@@ -588,6 +608,10 @@ impl Parser<'_> {
     ///
     /// * `level` - Validated [`LevelNumber`].
     /// * `start_span` - Span of the level number token.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_single_data_entry(
         &mut self,
         level: LevelNumber,
@@ -735,6 +759,10 @@ impl Parser<'_> {
     ///
     /// * `entry` - Mutable [`DataEntry`] being populated.
     /// * `ext_form` - Mutable [`ExternalFormPresence`] state for CGI `EXTERNAL-FORM` items.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_data_entry_clause(
         &mut self,
         entry: &mut DataEntry,
@@ -838,6 +866,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `entry` - Mutable [`DataEntry`] being populated.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_data_value_entry_clause(&mut self, entry: &mut DataEntry) -> Result<()> {
         let kw_span = self.current_span();
         let is_plural = self.consume_word("VALUES");
@@ -907,6 +939,10 @@ impl Parser<'_> {
     ///
     /// * `entry` - Mutable [`DataEntry`] being populated.
     /// * `const_sp` - Source span of the `CONSTANT` keyword.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_01_constant_flag_clause(
         &mut self,
         entry: &mut DataEntry,
@@ -1003,6 +1039,10 @@ impl Parser<'_> {
     ///
     /// * `entry` - Mutable [`DataEntry`] being populated.
     /// * `ext_form` - Mutable [`ExternalFormPresence`] state for CGI `EXTERNAL-FORM` items.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_data_storage_flag_clause(
         &mut self,
         entry: &mut DataEntry,
@@ -1199,6 +1239,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `entry` - Mutable [`DataEntry`] receiving either `Some(UsageKind)` or a `TypeRole` binding.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when synthesizing fallback `PICTURE` strings.
     fn try_parse_usage_or_typedef(&mut self, entry: &mut DataEntry) -> Result<Option<UsageKind>> {
         let is_std_usage = is_bare_usage_keyword(self.current_word())
             || (self.is_acu_float_double_enabled()
@@ -1683,6 +1727,10 @@ impl Parser<'_> {
     ///
     /// * `span` - Source span of the `VALUE` / `VALUES` keyword.
     /// * `_unused_fold` - Reserved compatibility parameter (`false` for storage/88 entries).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_value_clause_with_mode(
         &mut self,
         span: SourceSpan,
@@ -1739,6 +1787,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `span` - Opening span of the `VALUE` / `CONSTANT` value expression.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when interning constant expression tokens.
     #[expect(
         clippy::too_many_lines,
         reason = "Tokenizes NEXT, START OF, LENGTH OF, adjacent signed decimals/integers, `&`, and parenthesized arithmetic."
@@ -2247,6 +2299,10 @@ impl Parser<'_> {
     }
 
     /// Parses a single literal, figurative constant, or constant identifier [`ValueAtom`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_value_atom(&mut self) -> Result<Option<ValueAtom>> {
         self.skip_separators();
         if self.at_word("ALL") {
@@ -2332,6 +2388,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `sym` - Leading word [`SymbolId`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_word_value_atom(&mut self, sym: SymbolId) -> Result<Option<ValueAtom>> {
         let w = self.kw_str(sym);
         if matches!(w, "LENGTH" | "BYTE-LENGTH" | "SIZE")
@@ -2429,6 +2489,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `out` - Output `RD` list.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_report_section(&mut self, out: &mut Vec<RdEntry>) -> Result<()> {
         self.parse_report_section_m18(out)
     }
@@ -2438,6 +2502,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `out` - Output screen entry list.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_screen_section(&mut self, out: &mut Vec<ScreenEntry>) -> Result<()> {
         self.parse_screen_section_m19(out)
     }
@@ -2891,6 +2959,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `entry` - Mutable [`DataEntry`] being populated.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn try_parse_data_validation_clause(&mut self, entry: &mut DataEntry) -> Result<bool> {
         use crate::ast::data_div::{Validate88Role, ValidateDefaultSpec};
 
@@ -2978,6 +3050,10 @@ impl Parser<'_> {
     }
 
     /// Parses the body of a `VALIDATE-STATUS [IS] ...` clause after `VALIDATE-STATUS` has been consumed.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_validate_status_clause(
         &mut self,
     ) -> Result<crate::ast::data_div::ValidateStatusClause> {

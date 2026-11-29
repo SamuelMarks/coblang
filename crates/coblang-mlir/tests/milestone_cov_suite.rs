@@ -1,6 +1,8 @@
 //! Comprehensive MLIR & LLVM lowering coverage suite for `ops`, `opt_fastpath`, `storage_init`,
 //! `lower_m11`, `lower_m12`, `lower_m13`, `lower_m14`, `lower_m20`, and `lower_to_llvm`.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::path::Path;
 

@@ -525,6 +525,10 @@ fn run_pty_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
 /// * `master` - Non-blocking master PTY file.
 /// * `pgid` - Child process-group ID for timeout cleanup.
 /// * `timeout_ms` - Maximum wall-clock runtime in milliseconds.
+///
+/// # Errors
+///
+/// Propagates OS child process wait errors.
 fn poll_pty_child_until_done(
     child: &mut std::process::Child,
     master: &mut File,

@@ -6,11 +6,12 @@ use std::io::{self, Write as _};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use coblang_rt_core::exceptions::{
-    DeclarativeGuardState, DumpDestination, DumpItemRow, DumpSectionKind, DumpStackFrame,
-    ExceptionCode, ExceptionLevel, ExceptionRecord, ExceptionSeverity, MEMORY_CHECK_CANARY,
-    ProgramDebugMode, RenderedModuleDump, ResumeTarget, TurnCheckingMode, format_cob_stacktrace,
-    format_dump_raw_bytes, format_module_dump_report, parse_cob_set_debug,
-    resolve_dump_destination, verify_memory_canary,
+    DeclarativeGuardState, DumpDestination, DumpRichRow, DumpSectionBlock, DumpSectionKind,
+    DumpStackFrame, DumpValueSpec, ExceptionCode, ExceptionLevel, ExceptionRecord,
+    ExceptionSeverity, MEMORY_CHECK_CANARY, ProgramDebugMode, RenderedRichModuleDump, ResumeTarget,
+    TurnCheckingMode, format_cob_stacktrace, format_dump_typed_bytes,
+    format_rich_module_dump_report, parse_cob_set_debug, resolve_dump_destination,
+    verify_memory_canary,
 };
 use coblang_rt_core::with_global_runtime;
 
@@ -19,16 +20,20 @@ use crate::{read_raw_slice, write_raw_slice};
 /// Registered live variable binding inside an active `-fdump` module frame.
 #[derive(Clone)]
 struct RegisteredDumpItem {
+    /// Non-zero unique slot index within the module (used for in-place `BASED`/`LINKAGE` pointer refresh).
+    slot_id: u32,
     /// Owning data section (`FILE`, `WORKING-STORAGE`, `LOCAL-STORAGE`, `LINKAGE`).
     section: DumpSectionKind,
+    /// Optional `FD` connector name when `section == DumpSectionKind::FileSection`.
+    fd_name: String,
     /// COBOL hierarchy level (`1..=49` or `77`).
     level: u8,
     /// Data-item display name.
     name: String,
-    /// Optional 1-based `OCCURS` subscript.
-    subscript: Option<u32>,
-    /// `true` when this entry represents a group header (`None` value when non-null).
-    is_group: bool,
+    /// 1-based `OCCURS` subscripts from outermost to innermost.
+    subscripts: Vec<u32>,
+    /// Typed storage formatting descriptor.
+    value_spec: DumpValueSpec,
     /// Live storage address (`0` when `BASED`/`LINKAGE` base pointer is `NULL`).
     addr: usize,
     /// Byte length of the storage region.
@@ -46,6 +51,10 @@ struct RegisteredDumpModule {
     dump_enabled: bool,
     /// Registered variable rows in declaration order.
     items: Vec<RegisteredDumpItem>,
+    /// Currently open `FD` names in this module (`OPEN` without subsequent explicit `CLOSE`).
+    open_fds: std::collections::BTreeSet<String>,
+    /// Registered 2-byte `FILE STATUS` variable addresses (`fd_name -> addr`).
+    fd_status_addrs: std::collections::BTreeMap<String, usize>,
 }
 
 /// Registered 8-byte `-fmemory-check` canary slot.
@@ -1093,11 +1102,40 @@ fn handle_m13_dump_frame_op(
                 compile_time: String::from(comp_ts),
                 dump_enabled: s1 != 0,
                 items: Vec::new(),
+                open_fds: std::collections::BTreeSet::new(),
+                fd_status_addrs: std::collections::BTreeMap::new(),
             });
         }
         0x10A => {
-            crate::cob_lifecycle_abi::record_signal_stmt_location(&format!("{src_file}:{line_u}"));
             let (proc_lbl, verb) = cont_s.split_once('\t').unwrap_or(("", cont_s));
+            if let Some(ctrl) = proc_lbl.strip_prefix('\x01') {
+                if let Some(top) = m13.dump_modules.last_mut() {
+                    match ctrl {
+                        "PUSH" => {
+                            top.stack_frame
+                                .locations
+                                .insert(0, (String::new(), String::new(), 0));
+                        }
+                        "POP" => {
+                            if !top.stack_frame.locations.is_empty() {
+                                let _ = top.stack_frame.locations.remove(0);
+                            }
+                        }
+                        "FD_OPEN" => {
+                            let _ = top.open_fds.insert(String::from(verb));
+                        }
+                        "FD_CLOSE" => {
+                            let _ = top.open_fds.remove(verb);
+                        }
+                        "FALLTHROUGH" if top.stack_frame.locations.len() <= 1 => {
+                            let _ = m13.dump_modules.pop();
+                        }
+                        _ => {}
+                    }
+                }
+                return 0;
+            }
+            crate::cob_lifecycle_abi::record_signal_stmt_location(&format!("{src_file}:{line_u}"));
             if let Some(top) = m13.dump_modules.last_mut() {
                 if !verb.is_empty() {
                     top.stack_frame.last_verb.clear();
@@ -1118,14 +1156,14 @@ fn handle_m13_dump_frame_op(
     0
 }
 
-/// Registers a live `-fdump` variable descriptor (`0x10B`) on the innermost [`RegisteredDumpModule`].
+/// Registers or refreshes a live `-fdump` variable descriptor (`0x10B`) on the innermost [`RegisteredDumpModule`].
 ///
 /// # Arguments
 ///
-/// * `item_name` - COBOL data-item display name.
+/// * `item_name` - COBOL data-item display name (or `"{fd}\t{name}\t{subs}"` when typed).
 /// * `s1` - [`DumpSectionKind`] ABI code (`0..=3`).
-/// * `s2` - Packed `(level as i64) | ((is_group as i64) << 8)`.
-/// * `s3` - Optional 1-based `OCCURS` subscript (`0` when unsubscripted).
+/// * `s2` - Packed `(level, DumpValueSpec)` descriptor word.
+/// * `s3` - Legacy 1-based subscript (`LegacyRaw`) or `(extra_offset << 32) | slot_id`.
 /// * `ptr` - Live storage pointer (`null` when unallocated `BASED`/`LINKAGE`).
 /// * `byte_len` - Storage byte length.
 fn handle_m13_dump_item_reg(
@@ -1137,26 +1175,77 @@ fn handle_m13_dump_item_reg(
     byte_len: usize,
 ) -> i32 {
     let section = DumpSectionKind::from_abi_code(s1);
-    let level = u8::try_from(s2 & 0x7F).unwrap_or(1);
-    let is_group = (s2 & 0x100) != 0;
-    let subscript = u32::try_from(s3).ok().filter(|&v| v > 0);
-    let addr = if ptr.is_null() {
+    let (level, value_spec) = DumpValueSpec::from_packed_bits(s2);
+    let raw_addr = if ptr.is_null() {
         0
     } else {
         ptr.expose_provenance()
     };
     let mut m13 = lock_m13();
-    if let Some(top) = m13.dump_modules.last_mut() {
+    let Some(top) = m13.dump_modules.last_mut() else {
+        return 0;
+    };
+    if let Some(fd_st_name) = item_name.strip_prefix("\x01FD_STATUS\t") {
+        if raw_addr != 0 {
+            let _ = top
+                .fd_status_addrs
+                .insert(String::from(fd_st_name), raw_addr);
+        }
+        return 0;
+    }
+    if matches!(value_spec, DumpValueSpec::LegacyRaw { .. }) {
+        let subscripts = u32::try_from(s3)
+            .ok()
+            .filter(|&v| v > 0)
+            .into_iter()
+            .collect();
         top.items.push(RegisteredDumpItem {
+            slot_id: 0,
             section,
+            fd_name: String::new(),
             level,
             name: String::from(item_name),
-            subscript,
-            is_group,
-            addr,
+            subscripts,
+            value_spec,
+            addr: raw_addr,
             byte_len,
         });
+        return 0;
     }
+    let s3_u = s3.cast_unsigned();
+    let slot_id = u32::try_from(s3_u & 0xFFFF_FFFF).unwrap_or(0);
+    let extra_off = usize::try_from(s3_u >> 32).unwrap_or(0);
+    let addr = if raw_addr == 0 {
+        0
+    } else {
+        raw_addr.saturating_add(extra_off)
+    };
+    if slot_id > 0
+        && let Some(existing) = top.items.iter_mut().find(|it| it.slot_id == slot_id)
+    {
+        existing.addr = addr;
+        return 0;
+    }
+    let mut parts = item_name.splitn(3, '\t');
+    let (fd_name, clean_name, subs_csv) = match (parts.next(), parts.next(), parts.next()) {
+        (Some(fd), Some(nm), Some(sb)) => (String::from(fd), String::from(nm), sb),
+        _ => (String::new(), String::from(item_name), ""),
+    };
+    let subscripts: Vec<u32> = subs_csv
+        .split(',')
+        .filter_map(|tok| tok.parse::<u32>().ok().filter(|&v| v > 0))
+        .collect();
+    top.items.push(RegisteredDumpItem {
+        slot_id,
+        section,
+        fd_name,
+        level,
+        name: clean_name,
+        subscripts,
+        value_spec,
+        addr,
+        byte_len,
+    });
     0
 }
 
@@ -1333,25 +1422,18 @@ pub fn emit_runtime_abort_dump(reason: &str) {
     if modules.is_empty() {
         return;
     }
-    let (dump_env, stacktrace_stderr_on, stacktrace_dump_on, arg0_opt) =
-        with_global_runtime(|rt| {
-            let df = rt.lookup_env("COB_DUMP_FILE");
-            let st_env = rt.lookup_env("COB_STACKTRACE");
-            let stderr_on = st_env.as_deref().is_some_and(|raw| {
-                matches!(
-                    raw.trim().to_ascii_uppercase().as_str(),
-                    "1" | "Y" | "YES" | "TRUE" | "ON"
-                )
-            });
-            let dump_on = st_env.as_deref().is_none_or(|raw| {
-                !matches!(
-                    raw.trim().to_ascii_uppercase().as_str(),
-                    "0" | "N" | "NO" | "FALSE" | "OFF"
-                )
-            });
-            let a0 = rt.args().first().cloned().filter(|s| !s.is_empty());
-            (df, stderr_on, dump_on, a0)
+    let (dump_env, stacktrace_stderr_on, arg0_opt) = with_global_runtime(|rt| {
+        let df = rt.lookup_env("COB_DUMP_FILE");
+        let st_env = rt.lookup_env("COB_STACKTRACE");
+        let stderr_on = st_env.as_deref().is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_uppercase().as_str(),
+                "1" | "Y" | "YES" | "TRUE" | "ON"
+            )
         });
+        let a0 = rt.args().first().cloned().filter(|s| !s.is_empty());
+        (df, stderr_on, a0)
+    });
     let frames: Vec<DumpStackFrame> = modules.iter().map(|m| m.stack_frame.clone()).collect();
     let fallback_arg0 = arg0_opt.or_else(|| std::env::args().next().filter(|s| !s.is_empty()));
     let default_started = frames.first().map_or("", |f| f.module_name.as_str());
@@ -1370,46 +1452,16 @@ pub fn emit_runtime_abort_dump(reason: &str) {
 
     let mut rendered_mods = Vec::new();
     for m in modules.iter().rev().filter(|m| m.dump_enabled) {
-        let mut by_sec: std::collections::BTreeMap<DumpSectionKind, Vec<DumpItemRow>> =
-            std::collections::BTreeMap::new();
-        for item in &m.items {
-            let formatted_value = if item.addr == 0 {
-                Some(String::from("<NULL> address"))
-            } else if !is_readable_memory_range(item.addr, item.byte_len) {
-                Some(String::from("<ABORTED>"))
-            } else if item.is_group {
-                None
-            } else {
-                let ptr = std::ptr::with_exposed_provenance::<u8>(item.addr);
-                #[expect(
-                    unsafe_code,
-                    reason = "Reads kernel-validated live storage bytes of registered COBOL data item during -fdump."
-                )]
-                // SAFETY: `is_readable_memory_range` verified `item.addr[..item.byte_len]` is mapped and readable.
-                let slice = unsafe { core::slice::from_raw_parts(ptr, item.byte_len) };
-                Some(format_dump_raw_bytes(slice))
-            };
-            by_sec.entry(item.section).or_default().push(DumpItemRow {
-                level: item.level,
-                name: item.name.clone(),
-                subscript: item.subscript,
-                formatted_value,
-            });
-        }
-        rendered_mods.push(RenderedModuleDump {
+        let blocks = build_module_dump_blocks(m);
+        rendered_mods.push(RenderedRichModuleDump {
             program_id: m.stack_frame.entry_name.clone(),
             source_file: m.stack_frame.entry_file.clone(),
             compile_time: m.compile_time.clone(),
-            sections: by_sec.into_iter().collect(),
+            blocks,
         });
     }
 
-    let dump_stack = if stacktrace_dump_on {
-        stack_text.as_str()
-    } else {
-        ""
-    };
-    let full_report = format_module_dump_report(reason, dump_stack, &rendered_mods);
+    let full_report = format_rich_module_dump_report(reason, &stack_text, &rendered_mods);
     match dest {
         DumpDestination::Stderr | DumpDestination::Disabled => {
             let _ = io::stderr().write_all(full_report.as_bytes());
@@ -1424,6 +1476,116 @@ pub fn emit_runtime_abort_dump(reason: &str) {
             }
         }
     }
+}
+
+/// Builds ordered [`DumpSectionBlock`]s (`FD <name>`, `WORKING-STORAGE`, `LOCAL-STORAGE`, `LINKAGE`) for `m`,
+/// suppressing subordinate children under `<NULL> address` or `<ABORTED>` groups.
+///
+/// # Arguments
+///
+/// * `m` - Active [`RegisteredDumpModule`] being dumped.
+fn build_module_dump_blocks(m: &RegisteredDumpModule) -> Vec<DumpSectionBlock> {
+    use core::fmt::Write as _;
+    let mut fd_groups: Vec<(String, Vec<DumpRichRow>)> = Vec::new();
+    let mut other_sec: std::collections::BTreeMap<DumpSectionKind, Vec<DumpRichRow>> =
+        std::collections::BTreeMap::new();
+    let mut skip_subordinate: Option<(DumpSectionKind, String, u8)> = None;
+
+    for item in &m.items {
+        if let Some((sk_sec, ref sk_fd, sk_lvl)) = skip_subordinate {
+            if item.section == sk_sec
+                && item.fd_name == *sk_fd
+                && item.level != 77
+                && item.level > sk_lvl
+            {
+                continue;
+            }
+            skip_subordinate = None;
+        }
+        let is_grp = item.value_spec.is_group();
+        let formatted_value = if item.addr == 0 {
+            if is_grp {
+                skip_subordinate = Some((item.section, item.fd_name.clone(), item.level));
+            }
+            Some(String::from("<NULL> address"))
+        } else if !is_readable_memory_range(item.addr, item.byte_len) {
+            if is_grp {
+                skip_subordinate = Some((item.section, item.fd_name.clone(), item.level));
+            }
+            Some(String::from("<ABORTED>"))
+        } else if is_grp {
+            None
+        } else {
+            let ptr = std::ptr::with_exposed_provenance::<u8>(item.addr);
+            #[expect(
+                unsafe_code,
+                reason = "Reads kernel-validated live storage bytes of registered COBOL data item during -fdump."
+            )]
+            // SAFETY: `is_readable_memory_range` verified `item.addr[..item.byte_len]` is mapped and readable.
+            let slice = unsafe { core::slice::from_raw_parts(ptr, item.byte_len) };
+            format_dump_typed_bytes(slice, item.value_spec)
+        };
+        let row = DumpRichRow {
+            level: item.level,
+            name: item.name.clone(),
+            is_group: is_grp,
+            subscripts: item.subscripts.clone(),
+            formatted_value,
+        };
+        if item.section == DumpSectionKind::FileSection && !item.fd_name.is_empty() {
+            if let Some((_, rows)) = fd_groups.iter_mut().find(|(k, _)| *k == item.fd_name) {
+                rows.push(row);
+            } else {
+                fd_groups.push((item.fd_name.clone(), vec![row]));
+            }
+        } else {
+            other_sec.entry(item.section).or_default().push(row);
+        }
+    }
+
+    let mut blocks = Vec::new();
+    for (fd_name, rows) in fd_groups {
+        let is_open = m.open_fds.contains(&fd_name);
+        let mut preamble = if is_open {
+            String::from("   File is OPEN\n")
+        } else {
+            String::from("   File is CLOSED\n")
+        };
+        if is_open {
+            let st_txt = m
+                .fd_status_addrs
+                .get(&fd_name)
+                .copied()
+                .filter(|&a| is_readable_memory_range(a, 2))
+                .map_or_else(
+                    || String::from("'00'"),
+                    |a| {
+                        let p = std::ptr::with_exposed_provenance::<u8>(a);
+                        #[expect(
+                            unsafe_code,
+                            reason = "Reads kernel-validated 2-byte FILE STATUS variable."
+                        )]
+                        // SAFETY: `is_readable_memory_range(a, 2)` verified readability.
+                        let sb = unsafe { core::slice::from_raw_parts(p, 2) };
+                        format!("'{}'", String::from_utf8_lossy(sb))
+                    },
+                );
+            let _ = writeln!(preamble, "   FILE STATUS  {st_txt}");
+        }
+        blocks.push(DumpSectionBlock {
+            header_title: format!("FD {fd_name}"),
+            preamble,
+            rows,
+        });
+    }
+    for (sec, rows) in other_sec {
+        blocks.push(DumpSectionBlock {
+            header_title: String::from(sec.header_title()),
+            preamble: String::new(),
+            rows,
+        });
+    }
+    blocks
 }
 
 /// Checks whether runtime profiling is enabled via `COB_PROF_ENABLE` (disabled when unset).

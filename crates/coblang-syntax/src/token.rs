@@ -152,3 +152,16 @@ pub struct Token {
     /// Source span covering the token.
     pub span: SourceSpan,
 }
+
+impl Token {
+    /// Constructs a [`Token`] pairing `kind` with `span`.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - Lexical category and payload.
+    /// * `span` - Source span covering the token.
+    #[must_use]
+    pub const fn new(kind: TokenKind, span: SourceSpan) -> Self {
+        Self { kind, span }
+    }
+}

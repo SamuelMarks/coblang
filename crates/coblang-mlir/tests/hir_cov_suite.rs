@@ -1,5 +1,7 @@
 //! Targeted HIR-to-MLIR coverage suite closing every remaining function, line, and branch in `lower_from_hir.rs`.
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 
 use coblang_common::{
@@ -513,6 +515,10 @@ fn hir_bounds_check_combinations_with_and_without_ec() -> Result<()> {
 ///
 /// * `psym` - Symbol ID.
 /// * `sp` - Source span.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if bounded `DigitCount` construction fails.
 fn build_odo_group_items(psym: SymbolId, sp: SourceSpan) -> Result<Vec<HirDataItem>> {
     let i16_ty = HirType::BinaryInt {
         byte_width: 2,

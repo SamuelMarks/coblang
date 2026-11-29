@@ -1,6 +1,9 @@
 //! Milestone M12 intrinsic function typechecker, `REPOSITORY` resolver, `ALL` table-slice
 //! expander, and User-Defined Function (`FUNCTION-ID`) signature table for `coblang-sema`.
 
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use coblang_common::{

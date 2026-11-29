@@ -63,6 +63,9 @@ pub const META_BY_VALUE_COPY_PTR_BIT: u64 = 1_u64 << 57;
 #[unsafe(no_mangle)]
 pub static cob_call_params: AtomicI32 = AtomicI32::new(0);
 
+/// Parameter count installed exclusively for an active companion-C callee (`-1` when none).
+static UNCONSUMED_C_CALLEE_CP: AtomicI32 = AtomicI32::new(-1);
+
 /// Async-signal-safe flag mirroring `CAbiRuntimeState::stop_run_exit_enabled`.
 static SIGNAL_EXIT_ENABLED: AtomicBool = AtomicBool::new(true);
 /// Async-signal-safe re-entrancy guard preventing recursive dump attempts if a nested signal fires.
@@ -1124,6 +1127,7 @@ pub unsafe extern "C" fn cob_init_c_abi(arg_count: i32, arg_values: *const *mut 
         cob_init(arg_count, arg_values.cast::<*const c_char>());
     }
     cob_call_params.store(-1, Ordering::SeqCst);
+    UNCONSUMED_C_CALLEE_CP.store(-1, Ordering::SeqCst);
     with_c_abi_state(|st| {
         st.set_c_host_active();
         st.c_host_argc = arg_count.max(0);
@@ -2253,6 +2257,14 @@ pub unsafe extern "C" fn cob_call(
 
     let n_i32 = i32::try_from(args_usize.len()).unwrap_or(0);
     let prev_cp = cob_call_params.swap(n_i32, Ordering::SeqCst);
+    let prev_unconsumed = UNCONSUMED_C_CALLEE_CP.swap(
+        if entry.target_kind() == ResolvedTargetKind::CompanionC {
+            n_i32
+        } else {
+            -1
+        },
+        Ordering::SeqCst,
+    );
     with_c_abi_state(|st| {
         st.last_cobol_return = None;
         st.last_raw_ret64 = 0;
@@ -2267,6 +2279,7 @@ pub unsafe extern "C" fn cob_call(
     coblang_rt_enter_call();
     // SAFETY: Caller guarantees `args_usize` satisfies target subprogram's ABI.
     let call_res = unsafe { entry.call_cobol_or_c(&args_usize) };
+    UNCONSUMED_C_CALLEE_CP.store(prev_unconsumed, Ordering::SeqCst);
     coblang_rt_leave_call();
     with_c_abi_state(|st| {
         if let Some(popped) = st.module_stack.pop() {
@@ -2379,6 +2392,7 @@ pub unsafe extern "C" fn cob_call_entry_vec(
     }
     let code_addr = func.expose_provenance();
     let prev_cp = cob_call_params.swap(arg_count.max(0), Ordering::SeqCst);
+    UNCONSUMED_C_CALLEE_CP.store(-1, Ordering::SeqCst);
 
     if let Some((entry, label)) = lookup_registered_code_ptr(code_addr)
         && entry.c_alias_addr() != Some(code_addr)
@@ -3866,6 +3880,10 @@ fn decode_and_warn_call_target(target_ptr: *const u8, name_len: usize) -> String
 /// * `invoked_label` - Invoked module / `ENTRY` identifier.
 /// * `decoded` - Unpacked call arguments and frame-owned buffers.
 ///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError::DynamicModuleLoad`] if a companion C call exceeds supported arity.
+///
 /// # Safety
 ///
 /// Caller guarantees `decoded.c_arg_words` satisfy `entry`'s ABI contract.
@@ -3882,6 +3900,8 @@ unsafe fn execute_resolved_call_frame(
     let prev_cp = cob_call_params.swap(n_i32, Ordering::SeqCst);
     let c_words = decoded.c_arg_words;
     let is_c_companion = entry.target_kind() == ResolvedTargetKind::CompanionC;
+    let prev_unconsumed =
+        UNCONSUMED_C_CALLEE_CP.swap(if is_c_companion { n_i32 } else { -1 }, Ordering::SeqCst);
     with_c_abi_state(|st| {
         st.module_stack.push(ActiveModuleFrame {
             module_name: invoked_label,
@@ -3907,6 +3927,7 @@ unsafe fn execute_resolved_call_frame(
             entry.call_cobol_or_c(&c_words)
         }
     };
+    UNCONSUMED_C_CALLEE_CP.store(prev_unconsumed, Ordering::SeqCst);
     coblang_rt_leave_call();
     with_c_abi_state(|st| {
         if let Some(popped) = st.module_stack.pop() {
@@ -4057,6 +4078,10 @@ fn finalize_call_invoke(
 /// * `target_name` - Trimmed dynamic call target identifier.
 /// * `caller_opt` - Optional enclosing caller `PROGRAM-ID` for nested visibility checks.
 /// * `external_only` - When `true`, skips in-binary symbols (`0033` / `0034`).
+///
+/// # Errors
+///
+/// Returns `Err((target_name, is_entry_point_missing))` if `target_name` cannot be resolved.
 fn resolve_dynamic_cached(
     target_name: String,
     caller_opt: Option<&str>,
@@ -4135,7 +4160,9 @@ pub unsafe extern "C" fn coblang_rt_push_call_frame(
             verify_or_implicitly_init_for_c_entry();
         }
         let explicit_cp = cob_call_params.load(Ordering::SeqCst);
-        if let Ok(explicit_n) = usize::try_from(explicit_cp)
+        let stale_c_cp = UNCONSUMED_C_CALLEE_CP.swap(-1, Ordering::SeqCst);
+        if explicit_cp != stale_c_cp
+            && let Ok(explicit_n) = usize::try_from(explicit_cp)
             && explicit_n < decoded.frame_ptrs.len()
         {
             decoded.frame_ptrs.truncate(explicit_n);

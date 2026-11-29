@@ -688,7 +688,7 @@ impl FeatureTag {
         Self::DialectGnucobol,
     ];
 
-    /// Returns the canonical taxonomy tag string (matching Phase 5.1 of `TODO_PLAN.md`).
+    /// Returns the canonical taxonomy tag string.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {

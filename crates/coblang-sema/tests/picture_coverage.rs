@@ -1,5 +1,6 @@
 //! Clean-room unit, branch, and end-to-end coverage tests for `coblang_sema::picture`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;
@@ -980,6 +981,10 @@ fn binary_size_policies_across_digit_buckets() {
 }
 
 /// Exercises end-to-end COBOL compilation of `SPECIAL-NAMES` picture context and diverse elementary items.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if preprocessing, parsing, or semantic lowering fails.
 #[test]
 fn end_to_end_cobol_picture_and_usage_lowering() -> Result<()> {
     let src = r#"IDENTIFICATION DIVISION.

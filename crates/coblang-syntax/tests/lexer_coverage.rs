@@ -1,5 +1,6 @@
 //! Exhaustive unit and branch-coverage tests for `coblang-syntax` lexical analysis and crate entrypoints.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;

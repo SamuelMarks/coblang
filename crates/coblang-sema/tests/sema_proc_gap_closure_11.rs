@@ -2,6 +2,9 @@
 //! (`lower_hir`, `m09a_verbs`, `m10_strings`, `m11_pointers`, `m13_exceptions`, `m14_fileio`,
 //! `m8_flow`, and `m9_tables`).
 
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+
 use coblang_common::{CoblangError, Dialect, Result, SourceFormat};
 use coblang_diag::{
     AssignClauseDefault, BoundCheckToggle, ConstantFoldingMode, DefaultColSeqMode, DiagnosticSink,
@@ -594,6 +597,10 @@ PROCEDURE DIVISION.
 
 /// Covers `ADD/SUBTRACT TABLE`, `LENGTH OF <typedef>`, `PIC L DEPENDING`, report-entry `NumericEdited`,
 /// relaxed missing subscripts, `__INVALID_RESERVED_TARGET`, copybook `>>TURN` refmod, and empty handlers.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if warning policy configuration, preprocessing, parsing, or invariant verification fails.
 fn lower_hir_table_arith_typedef_and_copy_refmod() -> Result<()> {
     let mut no_rm_cfg = DialectConfig::for_dialect(Dialect::Gnu);
     no_rm_cfg.constant_folding = ConstantFoldingMode::Enabled;
@@ -1015,6 +1022,10 @@ P-OUT.
 
 /// Exercises `Cobol2023` `*_observes_last_exception` branches, `GnuOsVs` arithmetic EC hoisting,
 /// `-ftraceall`, `-fdump-ws`, and `-fmemory-check-pointer`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if preprocessing, parsing, or invariant verification fails.
 fn m13_iso_observers_osvs_trace_and_dump() -> Result<()> {
     let iso_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
     let iso_dbg_not = "
@@ -1306,6 +1317,10 @@ fn m14_fileio_assign_delims_codeset_and_collation() -> Result<()> {
 
 /// Covers remaining `m14_fileio` `RECORD DELIMITER` combinations, `GcIsam` format, `assign-variable`
 /// error disposition, `Cobol2014` `LABEL/DATA RECORDS`, split keys, and `KEY COLLATING SEQUENCE`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if preprocessing, parsing, or invariant verification fails.
 fn m14_fileio_delimiters_collations_and_missing_headers() -> Result<()> {
     let mut gc_cfg = DialectConfig::for_dialect(Dialect::Cobol2014);
     gc_cfg.assign_clause = AssignClauseDefault::Dynamic;

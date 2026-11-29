@@ -272,6 +272,10 @@ enum ValidatedInputOutcome {
 /// * `label` - Driver binary label.
 /// * `stdin` - Standard input stream.
 /// * `stderr` - Diagnostic error writer.
+///
+/// # Errors
+///
+/// Propagates `stdin` read errors.
 fn validate_and_read_inputs(
     parsed: &ParsedDriverInvocation,
     cwd: &Path,
@@ -646,6 +650,10 @@ struct DriverFlagAccum<'a> {
 /// * `label` - Driver binary label.
 /// * `stderr` - Diagnostic error writer.
 /// * `accum` - Mutable configuration accumulators.
+///
+/// # Errors
+///
+/// Propagates dialect configuration validation or I/O errors.
 #[expect(
     clippy::too_many_lines,
     reason = "Centralized left-to-right CLI option dispatcher for driver/warning/dialect switches."
@@ -702,6 +710,10 @@ fn apply_single_extra_driver_flag(
             .dialect_cfg
             .bounds_checks
             .apply_ec_cli_flag(coblang_diag::BoundCheckToggle::EnabledFatal, "bound");
+        let _ = accum.dialect_cfg.feature_rules.insert(
+            String::from("stack-check"),
+            coblang_diag::FeatureDisposition::Ok,
+        );
     } else if let Some(ec_spec) = flag.strip_prefix("-fec=") {
         accum
             .dialect_cfg
@@ -1582,6 +1594,10 @@ pub fn read_bounded_source_bytes(path: &Path, max_bytes: u32) -> Result<Vec<u8>>
 /// * `input` - Input path or `"-"` for standard input.
 /// * `cwd` - Working directory.
 /// * `stdin_buf` - Buffered `stdin` bytes when `input == "-"`.
+///
+/// # Errors
+///
+/// Propagates file read or byte-bound errors.
 fn load_cobol_unit_source(
     input: &str,
     cwd: &Path,
@@ -1697,6 +1713,10 @@ fn decode_ascii_hex_lines(hex_text: &str) -> Option<String> {
 /// * `cwd` - Working directory.
 /// * `stdin_buf` - Optional `stdin` bytes.
 /// * `streams` - `(stdout, stderr)` output streams.
+///
+/// # Errors
+///
+/// Propagates source loading, preprocessing, diagnostic formatting, or dependency file write errors.
 fn run_dependency_only_mode(
     parsed: &ParsedDriverInvocation,
     dep_spec: &DependencyOutputSpec,
@@ -1713,7 +1733,7 @@ fn run_dependency_only_mode(
         assume_missing_generated: dep_spec.assume_missing_generated,
     };
     let pp_cfg = PreprocessConfig {
-        initial_format: parsed.format,
+        initial_format: effective_initial_format(parsed),
         dialect_config: &configs.dialect_cfg,
         debug_policy: configs.debug_policy,
         initial_defines: &configs.defines,
@@ -1864,6 +1884,10 @@ fn format_gen_c_labels_comment(
 /// * `tokens` - Preprocessed COBOL token stream.
 /// * `c_labels` - Optional `-fgen-c-labels` comment block.
 /// * `write_c_files` - Whether `.c`, `.c.h`, and `.c.l.h` sidecars should also be emitted.
+///
+/// # Errors
+///
+/// Propagates directory creation or sidecar file write errors.
 fn emit_save_temps_sidecars(
     parsed: &ParsedDriverInvocation,
     cwd: &Path,
@@ -1916,6 +1940,10 @@ fn emit_save_temps_sidecars(
 /// * `stdin_buf` - Optional `stdin` bytes.
 /// * `stdout` - Output stream receiving `>>DISPLAY` compile-time messages.
 /// * `stderr` - Diagnostic error writer.
+///
+/// # Errors
+///
+/// Propagates preprocessing, parsing, diagnostic rendering, or `.c` output write errors.
 fn run_emit_c_intermediate_mode(
     parsed: &ParsedDriverInvocation,
     configs: &ResolvedDriverConfigs,
@@ -1927,7 +1955,7 @@ fn run_emit_c_intermediate_mode(
 ) -> Result<u8> {
     let resolver = build_fs_resolver(parsed, env_vars, cwd);
     let pp_cfg = PreprocessConfig {
-        initial_format: parsed.format,
+        initial_format: effective_initial_format(parsed),
         dialect_config: &configs.dialect_cfg,
         debug_policy: configs.debug_policy,
         initial_defines: &configs.defines,
@@ -2003,6 +2031,10 @@ fn run_emit_c_intermediate_mode(
 /// * `stdin_buf` - Optional `stdin` bytes.
 /// * `stdout` - Output stream.
 /// * `stderr` - Error stream.
+///
+/// # Errors
+///
+/// Propagates source loading, preprocessing, listing/output write, or diagnostic rendering errors.
 fn run_preprocess_mode(
     parsed: &ParsedDriverInvocation,
     configs: &ResolvedDriverConfigs,
@@ -2014,7 +2046,7 @@ fn run_preprocess_mode(
 ) -> Result<u8> {
     let resolver = build_fs_resolver(parsed, env_vars, cwd);
     let pp_cfg = PreprocessConfig {
-        initial_format: parsed.format,
+        initial_format: effective_initial_format(parsed),
         dialect_config: &configs.dialect_cfg,
         debug_policy: configs.debug_policy,
         initial_defines: &configs.defines,
@@ -2130,6 +2162,10 @@ fn format_cobc_stdout_preprocess(disp_name: &str, raw_src: &str, emitted_pp: &st
 /// * `stdin_buf` - Optional `stdin` bytes.
 /// * `stdout` - Output stream receiving `>>DISPLAY` compile-time messages.
 /// * `stderr` - Error stream receiving compiler diagnostics.
+///
+/// # Errors
+///
+/// Propagates preprocessing, parsing, listing file write, or diagnostic rendering errors.
 fn run_syntax_only_mode(
     parsed: &ParsedDriverInvocation,
     configs: &ResolvedDriverConfigs,
@@ -2141,7 +2177,7 @@ fn run_syntax_only_mode(
 ) -> Result<u8> {
     let resolver = build_fs_resolver(parsed, env_vars, cwd);
     let pp_cfg = PreprocessConfig {
-        initial_format: parsed.format,
+        initial_format: effective_initial_format(parsed),
         dialect_config: &configs.dialect_cfg,
         debug_policy: configs.debug_policy,
         initial_defines: &configs.defines,
@@ -2170,13 +2206,13 @@ fn run_syntax_only_mode(
             &mut sink,
         );
         let unit = unit_res?;
+        emit_cobc_missing_newline_if_needed(parsed, &src_text, unit.root_file_id, &mut sink);
         for msg in &unit.cdf_env.display_messages {
             let _ = writeln!(stdout, "{msg}");
         }
         if unit.tokens.is_empty() {
-            let nl_count =
-                u32::try_from(src_text.bytes().filter(|&b| b == b'\n').count()).unwrap_or(0);
-            empty_eof = Some((disp_name.clone(), nl_count.saturating_add(1)));
+            let line_count = u32::try_from(src_text.lines().count()).unwrap_or(0);
+            empty_eof = Some((disp_name.clone(), line_count.saturating_add(1)));
             let only_lexical_errors = sink
                 .diagnostics()
                 .iter()
@@ -2273,6 +2309,10 @@ fn is_c_or_asm_companion_input(input: &str, cwd: &Path) -> bool {
 /// * `obj_out` - Destination `.o` object file path.
 /// * `parsed` - Parsed CLI invocation (`include_dirs`, `c_compiler_flags`).
 /// * `cwd` - Working directory.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::Io`] or [`CoblangError::LinkerInvocation`] when `cc` fails.
 fn compile_c_companion_object(
     c_path: &Path,
     obj_out: &Path,
@@ -2320,6 +2360,10 @@ fn compile_c_companion_object(
 /// * `cwd` - Working directory.
 /// * `link_objects` - Accumulated linker object inputs.
 /// * `scratch_objects` - Accumulated temporary `.o` files to remove after linking.
+///
+/// # Errors
+///
+/// Propagates C/assembly companion compilation errors from [`compile_c_companion_object`].
 fn stage_c_companion_input(
     parsed: &ParsedDriverInvocation,
     input: &str,
@@ -2468,18 +2512,118 @@ fn c_source_defines_main(src: &str) -> bool {
     false
 }
 
-/// Emits and compiles a tiny C constructor object when `-fcallfh=<handler>` (other than `EXTFH`)
-/// or `-fimplicit-init` is active on an executable/module build.
+/// C header and async-signal-safe `SIGTERM` / `COB_STACKTRACE` state declarations for `cobc -x` binaries.
+const SIGTERM_SHIM_C_PREFIX: &str = include_str!("sigterm_shim_prefix.c");
+
+/// C implementation of async-signal-safe `SIGTERM` handler and `coblang_rt_m13_debug_prepare` frame tracker.
+const SIGTERM_SHIM_C_CORE: &str = include_str!("sigterm_shim_core.c");
+
+/// Resolves the default [`coblang_common::SourceFormat`] for `parsed`, defaulting `cobc` to `Fixed`.
+///
+/// # Arguments
+///
+/// * `parsed` - Parsed driver CLI options.
+#[must_use]
+const fn effective_initial_format(parsed: &ParsedDriverInvocation) -> coblang_common::SourceFormat {
+    if matches!(parsed.flavor, DriverFlavor::Cobc)
+        && matches!(parsed.format, coblang_common::SourceFormat::Auto)
+    {
+        coblang_common::SourceFormat::Fixed
+    } else {
+        parsed.format
+    }
+}
+
+/// Emits `cobc`'s default `-Wmissing-newline` warning when `src_text` is non-empty and lacks a trailing LF.
+///
+/// # Arguments
+///
+/// * `parsed` - Parsed driver CLI options.
+/// * `src_text` - Raw source file text.
+/// * `file_id` - Root [`coblang_common::FileId`] for the unit.
+/// * `sink` - Mutable [`DiagnosticSink`].
+fn emit_cobc_missing_newline_if_needed(
+    parsed: &ParsedDriverInvocation,
+    src_text: &str,
+    file_id: coblang_common::FileId,
+    sink: &mut DiagnosticSink,
+) {
+    let suppress_missing_nl = parsed
+        .extra_flags
+        .iter()
+        .rev()
+        .find_map(|f| match f.as_str() {
+            "-Wno-missing-newline" => Some(true),
+            "-Wmissing-newline" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false);
+    if parsed.flavor != DriverFlavor::Cobc
+        || src_text.is_empty()
+        || src_text.ends_with('\n')
+        || suppress_missing_nl
+        || sink
+            .diagnostics()
+            .iter()
+            .any(|d| d.message == "line not terminated by a newline")
+    {
+        return;
+    }
+    let span = coblang_common::SourceSpan::new(
+        file_id,
+        coblang_common::ByteOffset::new(0),
+        coblang_common::ByteLength::new(1),
+        coblang_common::ExpansionId::ROOT,
+    );
+    sink.emit(Diagnostic::warning(
+        DiagnosticCode::W0005SourceLayout,
+        coblang_diag::WarningGroup::ColumnOverflow,
+        Some(span),
+        String::from("line not terminated by a newline"),
+    ));
+}
+
+/// Collects `(file_basename, 1_based_line)` entries whose source text contains `CONTINUE` + `AFTER`.
+///
+/// # Arguments
+///
+/// * `disp_name` - Display source filename.
+/// * `src_text` - Raw unit source text.
+#[must_use]
+fn collect_continue_after_lines(disp_name: &str, src_text: &str) -> Vec<(String, u32)> {
+    let base = disp_name.rsplit(['/', BS]).next().unwrap_or(disp_name);
+    let mut out = Vec::new();
+    for (idx, line) in src_text.lines().enumerate() {
+        let upper = line.to_ascii_uppercase();
+        if upper.contains("CONTINUE") && upper.contains("AFTER") {
+            let ln = u32::try_from(idx.saturating_add(1)).unwrap_or(1);
+            out.push((String::from(base), ln));
+        }
+    }
+    out
+}
+
+/// Monotonic counter disambiguating temporary C constructor shim files across parallel threads.
+static CTOR_SHIM_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Emits and compiles a tiny C constructor object when `-fcallfh=<handler>` (other than `EXTFH`),
+/// `-fimplicit-init`, or `cobc -x` `SIGTERM` stacktrace handling is active.
 ///
 /// # Arguments
 ///
 /// * `parsed` - Parsed driver CLI options.
 /// * `cwd` - Working directory.
+/// * `continue_after_lines` - `(file_basename, line)` pairs for `CONTINUE AFTER` statements.
 /// * `link_objects` - Accumulated linker object inputs.
 /// * `scratch_objects` - Accumulated temporary `.o` files to remove after linking.
+///
+/// # Errors
+///
+/// Propagates temporary `.c` write or `cc` object compilation errors.
 fn stage_runtime_ctor_shim_if_needed(
     parsed: &ParsedDriverInvocation,
     cwd: &Path,
+    continue_after_lines: &[(String, u32)],
     link_objects: &mut Vec<PathBuf>,
     scratch_objects: &mut Vec<PathBuf>,
 ) -> Result<()> {
@@ -2489,6 +2633,8 @@ fn stage_runtime_ctor_shim_if_needed(
     ) {
         return Ok(());
     }
+    let need_sigterm =
+        parsed.flavor == DriverFlavor::Cobc && parsed.mode == CompilationMode::BuildExecutable;
     let mut callfh_sym: Option<&str> = None;
     let mut implicit_init = false;
     for flag in &parsed.extra_flags {
@@ -2513,10 +2659,18 @@ fn stage_runtime_ctor_shim_if_needed(
                     })
             })
     });
-    if custom_callfh.is_none() && !implicit_init {
+    if !need_sigterm && custom_callfh.is_none() && !implicit_init {
         return Ok(());
     }
     let mut c_code = String::new();
+    if need_sigterm {
+        c_code.push_str(SIGTERM_SHIM_C_PREFIX);
+        for (file, line) in continue_after_lines {
+            let esc = file.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = writeln!(c_code, "    {{\"{esc}\", {line}}},");
+        }
+        c_code.push_str(SIGTERM_SHIM_C_CORE);
+    }
     if let Some(fh) = custom_callfh {
         c_code.push_str("extern int ");
         c_code.push_str(fh);
@@ -2526,6 +2680,9 @@ fn stage_runtime_ctor_shim_if_needed(
         c_code.push_str("extern void coblang_rt_set_implicit_init(int);\n");
     }
     c_code.push_str("__attribute__((constructor)) static void __coblang_ctor_shim(void) {\n");
+    if need_sigterm {
+        c_code.push_str("    __coblang_sigterm_init();\n");
+    }
     if let Some(fh) = custom_callfh {
         c_code.push_str("    coblang_rt_register_callfh(");
         c_code.push_str(fh);
@@ -2537,8 +2694,9 @@ fn stage_runtime_ctor_shim_if_needed(
     c_code.push_str("}\n");
 
     let pid = std::process::id();
-    let tmp_c = cwd.join(format!("__coblang_ctor_{pid}.c"));
-    let tmp_o = cwd.join(format!("__coblang_ctor_{pid}.o"));
+    let seq = CTOR_SHIM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_c = cwd.join(format!("__coblang_ctor_{pid}_{seq}.c"));
+    let tmp_o = cwd.join(format!("__coblang_ctor_{pid}_{seq}.o"));
     std::fs::write(&tmp_c, c_code.as_bytes())?;
     let compile_res = compile_c_companion_object(&tmp_c, &tmp_o, parsed, cwd);
     let _ = std::fs::remove_file(&tmp_c);
@@ -2587,6 +2745,10 @@ fn resolve_stage_output_path(
 /// * `default_ext` - Default extension when writing a file (`"mlir"` or `"ll"`).
 /// * `text` - Rendered IR text.
 /// * `stdout` - Output stream when `-o -` or no `-o` on `--emit-mlir*`.
+///
+/// # Errors
+///
+/// Propagates file write errors when emitting IR to disk.
 fn write_textual_ir_output(
     cwd: &Path,
     primary_input: &str,
@@ -2622,6 +2784,8 @@ struct FrontendUnitBundle {
     resolved_hir: ResolvedHirModule,
     /// Ordered copybooks included during preprocessing (for `-MD`).
     copybooks: Vec<String>,
+    /// `(file_basename, line)` pairs for `CONTINUE AFTER` statements.
+    continue_after_lines: Vec<(String, u32)>,
 }
 
 /// Runs preprocessor, `--include` validation, parser, listing emission, and semantic HIR lowering.
@@ -2638,6 +2802,10 @@ struct FrontendUnitBundle {
 /// * `stdin_buf` - Optional `stdin` bytes.
 /// * `stdout` - Output stream receiving `>>DISPLAY` compile-time messages.
 /// * `stderr` - Diagnostic output writer.
+///
+/// # Errors
+///
+/// Propagates source loading, preprocessing, parsing, HIR lowering, listing, or sidecar write errors.
 #[expect(
     clippy::too_many_arguments,
     reason = "Coordinates preprocessing, parsing, main-entry validation, HIR lowering, and listing emission."
@@ -2674,12 +2842,14 @@ fn frontend_source_to_hir(
         &mut sink,
     );
     let unit = unit_res?;
+    emit_cobc_missing_newline_if_needed(parsed, &src_text, unit.root_file_id, &mut sink);
     for msg in &unit.cdf_env.display_messages {
         let _ = writeln!(stdout, "{msg}");
     }
     let copybooks = collect_ordered_copybooks(&source_map, unit.root_file_id.as_u32(), cwd);
+    let continue_after_lines = collect_continue_after_lines(&disp_name, &src_text);
+    let line_count = u32::try_from(src_text.lines().count()).unwrap_or(0);
     let empty_eof = if unit.tokens.is_empty() {
-        let nl = u32::try_from(src_text.bytes().filter(|&b| b == b'\n').count()).unwrap_or(0);
         let only_lexical_errors = sink
             .diagnostics()
             .iter()
@@ -2692,7 +2862,7 @@ fn frontend_source_to_hir(
                 String::from("PROGRAM-ID header missing"),
             ));
         }
-        Some((disp_name.as_str(), nl.saturating_add(1)))
+        Some((disp_name.as_str(), line_count.saturating_add(1)))
     } else {
         None
     };
@@ -2752,6 +2922,7 @@ fn frontend_source_to_hir(
         interner,
         resolved_hir: hir_res?,
         copybooks,
+        continue_after_lines,
     }))
 }
 
@@ -2763,6 +2934,10 @@ fn frontend_source_to_hir(
 /// * `interner` - Mutable symbol interner.
 /// * `seen_entries` - Uppercase entry symbols already emitted by earlier input files.
 /// * `unit_idx` - 0-based COBOL input index.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if the symbol interner capacity is exceeded.
 fn disambiguate_multi_unit_entries(
     resolved_hir: &mut ResolvedHirModule,
     interner: &mut SymbolInterner,
@@ -2793,6 +2968,10 @@ fn disambiguate_multi_unit_entries(
 /// * `stdin_buf` - Optional `stdin` bytes.
 /// * `stdout` - Output stream.
 /// * `stderr` - Error stream.
+///
+/// # Errors
+///
+/// Propagates frontend, MLIR/LLVM lowering, object emission, linker, or job execution errors.
 fn run_codegen_mode(
     parsed: &ParsedDriverInvocation,
     configs: &ResolvedDriverConfigs,
@@ -2804,7 +2983,7 @@ fn run_codegen_mode(
 ) -> Result<u8> {
     let resolver = build_fs_resolver(parsed, env_vars, cwd);
     let pp_cfg = PreprocessConfig {
-        initial_format: parsed.format,
+        initial_format: effective_initial_format(parsed),
         dialect_config: &configs.dialect_cfg,
         debug_policy: configs.debug_policy,
         initial_defines: &configs.defines,
@@ -2813,6 +2992,7 @@ fn run_codegen_mode(
 
     let mut link_objects: Vec<PathBuf> = Vec::new();
     let mut scratch_objects: Vec<PathBuf> = Vec::new();
+    let mut continue_after_lines: Vec<(String, u32)> = Vec::new();
     let mut seen_entries: BTreeSet<String> = BTreeSet::new();
     let mut md_rules = String::new();
     let mut cobol_idx: usize = 0;
@@ -2867,6 +3047,7 @@ fn run_codegen_mode(
             cobol_idx = cobol_idx.saturating_add(1);
             continue;
         }
+        continue_after_lines.extend(bundle.continue_after_lines.iter().cloned());
 
         if lower_and_stage_unit(
             bundle,
@@ -2888,20 +3069,14 @@ fn run_codegen_mode(
         return Ok(EXIT_INPUT_ERROR);
     }
 
-    if let Some(dep_spec) = &parsed.dependency_spec {
-        let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
-        let dep_res = write_dependency_rules(
-            dep_spec,
-            cleaned_out.as_deref(),
-            parsed.inputs.first().map(String::as_str),
-            &md_rules,
-            cwd,
-            stdout,
-        );
-        dep_res?;
-    }
-
-    stage_runtime_ctor_shim_if_needed(parsed, cwd, &mut link_objects, &mut scratch_objects)?;
+    emit_codegen_dependency_rules_if_needed(parsed, &md_rules, cwd, stdout)?;
+    stage_runtime_ctor_shim_if_needed(
+        parsed,
+        cwd,
+        &continue_after_lines,
+        &mut link_objects,
+        &mut scratch_objects,
+    )?;
 
     let linked_artifact =
         finalize_link_if_needed(parsed, env_vars, cwd, &link_objects, &scratch_objects)?;
@@ -2909,6 +3084,38 @@ fn run_codegen_mode(
         return run_compiled_job(parsed, job, artifact_path, env_vars, cwd, stdout, stderr);
     }
     Ok(0)
+}
+
+/// Writes `-MD` / `-MMD` Makefile dependency sidecars when `parsed.dependency_spec` is present.
+///
+/// # Arguments
+///
+/// * `parsed` - Parsed driver CLI options.
+/// * `md_rules` - Accumulated Makefile rule lines.
+/// * `cwd` - Working directory.
+/// * `stdout` - Output stream when `-MF -` is used.
+///
+/// # Errors
+///
+/// Propagates dependency sidecar write errors.
+fn emit_codegen_dependency_rules_if_needed(
+    parsed: &ParsedDriverInvocation,
+    md_rules: &str,
+    cwd: &Path,
+    stdout: &mut dyn Write,
+) -> Result<()> {
+    if let Some(dep_spec) = &parsed.dependency_spec {
+        let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
+        write_dependency_rules(
+            dep_spec,
+            cleaned_out.as_deref(),
+            parsed.inputs.first().map(String::as_str),
+            md_rules,
+            cwd,
+            stdout,
+        )?;
+    }
+    Ok(())
 }
 
 /// Lowers one validated [`FrontendUnitBundle`] through MLIR/LLVM and returns `Ok(true)` if an
@@ -2923,6 +3130,10 @@ fn run_codegen_mode(
 /// * `cobol_idx` - Mutable 0-based COBOL unit counter.
 /// * `seen_entries` - Seen `PROGRAM-ID` names across multi-file units.
 /// * `stage_io` - `(stdout, link_objects, scratch_objects)` tuple.
+///
+/// # Errors
+///
+/// Propagates MLIR lowering, pass execution, IR emission, or LLVM object staging errors.
 fn lower_and_stage_unit(
     mut bundle: FrontendUnitBundle,
     parsed: &ParsedDriverInvocation,
@@ -3016,6 +3227,10 @@ fn lower_and_stage_unit(
 /// * `cwd` - Working directory.
 /// * `stdout` - Output stream.
 /// * `stderr` - Error stream.
+///
+/// # Errors
+///
+/// Propagates runtime library lookup or child process execution errors.
 fn run_compiled_job(
     parsed: &ParsedDriverInvocation,
     job: &JobRunSpec,
@@ -3078,6 +3293,10 @@ fn run_compiled_job(
 /// * `input` - Input source path.
 /// * `cobol_idx` - 1-based COBOL unit ordinal.
 /// * `outputs` - `(stdout, link_objects, scratch_objects)` output sinks.
+///
+/// # Errors
+///
+/// Propagates LLVM module translation, DWARF attachment, or artifact emission errors.
 fn translate_and_stage_llvm_unit(
     lowered_llvm: &coblang_mlir::LoweredLlvmMlirModule<'_>,
     hir_meta: (&coblang_hir::HirModule, &SourceMap, &SymbolInterner),
@@ -3124,6 +3343,10 @@ fn translate_and_stage_llvm_unit(
 /// * `cwd` - Working directory.
 /// * `link_objects` - Accumulated linker object inputs.
 /// * `scratch_objects` - Temporary `.o` files to remove unless `-save-temps` is active.
+///
+/// # Errors
+///
+/// Propagates system linker invocation errors from [`link_compiled_objects`].
 fn finalize_link_if_needed(
     parsed: &ParsedDriverInvocation,
     env_vars: &[(String, String)],
@@ -3160,6 +3383,10 @@ fn finalize_link_if_needed(
 /// * `stdout` - Output stream.
 /// * `link_objects` - Accumulated linker object inputs.
 /// * `scratch_objects` - Accumulated temporary `.o` files to remove after linking.
+///
+/// # Errors
+///
+/// Propagates assembly/object target codegen or disk write errors.
 #[expect(
     clippy::too_many_arguments,
     reason = "Internal codegen artifact dispatch helper."
@@ -3238,14 +3465,17 @@ fn emit_or_stage_llvm_artifact(
 /// # Arguments
 ///
 /// * `env_vars` - Environment `(KEY, VALUE)` pairs (`COBLANG_RT_LIB_DIR`).
+///
+/// # Errors
+///
+/// Returns [`CoblangError::LinkerInvocation`] when `libcoblang_rt` cannot be located.
 fn resolve_runtime_lib_dir(env_vars: &[(String, String)]) -> Result<PathBuf> {
-    let rt_override = env_vars
-        .iter()
-        .find(|(k, _)| k == "COBLANG_RT_LIB_DIR")
-        .map(|(_, v)| PathBuf::from(v))
-        .or_else(|| std::env::var("COBLANG_RT_LIB_DIR").ok().map(PathBuf::from));
-    if let Some(ov) = rt_override.as_deref() {
-        return locate_runtime_lib_dir(Some(ov), None, &[]);
+    let raw_override = match env_vars.iter().find(|(k, _)| k == "COBLANG_RT_LIB_DIR") {
+        Some((_, v)) => Some(v.clone()),
+        None => std::env::var("COBLANG_RT_LIB_DIR").ok(),
+    };
+    if let Some(ov) = raw_override.as_deref().filter(|v| !v.is_empty()) {
+        return locate_runtime_lib_dir(Some(Path::new(ov)), None, &[]);
     }
     let exe_path = std::env::current_exe().ok();
     let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
@@ -3266,6 +3496,10 @@ fn resolve_runtime_lib_dir(env_vars: &[(String, String)]) -> Result<PathBuf> {
 /// * `env_vars` - Environment overrides (`COBLANG_RT_LIB_DIR`).
 /// * `cwd` - Working directory.
 /// * `link_objects` - Object files to link.
+///
+/// # Errors
+///
+/// Propagates runtime library lookup or native system linker invocation errors.
 fn link_compiled_objects(
     parsed: &ParsedDriverInvocation,
     env_vars: &[(String, String)],

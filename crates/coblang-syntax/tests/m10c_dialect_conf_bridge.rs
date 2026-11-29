@@ -1,5 +1,6 @@
 //! Dialect configuration coverage bridge ensuring 100% `coblang-diag` coverage under `coblang-syntax` gate runs.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use coblang_common::{CoblangError, Dialect, Result};

@@ -62,6 +62,10 @@ fn lock_abi_test() -> std::sync::MutexGuard<'static, ()> {
 }
 
 /// Creates a fresh isolated temporary directory for one test while holding [`ABI_TEST_LOCK`].
+///
+/// # Arguments
+///
+/// * `tag` - Test `&str` tag argument.
 fn fresh_dir(tag: &str) -> Result<(PathBuf, std::sync::MutexGuard<'static, ()>)> {
     let guard = lock_abi_test();
     let n = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -72,6 +76,13 @@ fn fresh_dir(tag: &str) -> Result<(PathBuf, std::sync::MutexGuard<'static, ()>)>
 }
 
 /// Builds a baseline [`FileConnectorWireSpec`].
+///
+/// # Arguments
+///
+/// * `unit` - Test `u32` unit argument.
+/// * `fc` - Test `u32` fc argument.
+/// * `org` - Test `HirFileOrganization` org argument.
+/// * `path` - Test `&str` path argument.
 fn base_spec(unit: u32, fc: u32, org: HirFileOrganization, path: &str) -> FileConnectorWireSpec {
     FileConnectorWireSpec {
         identity: WireConnectorIdentity::UnitOwned {
@@ -1070,6 +1081,14 @@ fn isam_corrupted_page_crc32_and_physical_delete_abi() -> Result<()> {
 }
 
 /// Builds a [`RuntimeTableSortKey`] helper for `sort_abi` type-mapping tests.
+///
+/// # Arguments
+///
+/// * `offset` - Test `u32` offset argument.
+/// * `len` - Test `u32` len argument.
+/// * `dir` - Test `HirSortDirection` dir argument.
+/// * `ty` - Test `HirType` ty argument.
+/// * `overpunch` - Test `OverpunchDialect` overpunch argument.
 fn make_sort_key(
     offset: u32,
     len: u32,

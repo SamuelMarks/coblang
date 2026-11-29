@@ -388,26 +388,65 @@ extern "C" fn raw_c_0() -> isize {
     10
 }
 /// Sample 1-arg C companion function.
+///
+/// # Arguments
+///
+/// * `a0` - Test `usize` a0 argument.
 extern "C" fn raw_c_1(a0: usize) -> isize {
     a0.cast_signed()
 }
 /// Sample 2-arg C companion function.
+///
+/// # Arguments
+///
+/// * `a0` - Test `usize` a0 argument.
+/// * `a1` - Test `usize` a1 argument.
 extern "C" fn raw_c_2(a0: usize, a1: usize) -> isize {
     (a0 + a1).cast_signed()
 }
 /// Sample 3-arg C companion function.
+///
+/// # Arguments
+///
+/// * `a0` - Test `usize` a0 argument.
+/// * `a1` - Test `usize` a1 argument.
+/// * `a2` - Test `usize` a2 argument.
 extern "C" fn raw_c_3(a0: usize, a1: usize, a2: usize) -> isize {
     (a0 + a1 + a2).cast_signed()
 }
 /// Sample 4-arg C companion function.
+///
+/// # Arguments
+///
+/// * `a0` - Test `usize` a0 argument.
+/// * `a1` - Test `usize` a1 argument.
+/// * `a2` - Test `usize` a2 argument.
+/// * `a3` - Test `usize` a3 argument.
 extern "C" fn raw_c_4(a0: usize, a1: usize, a2: usize, a3: usize) -> isize {
     (a0 + a1 + a2 + a3).cast_signed()
 }
 /// Sample 5-arg C companion function.
+///
+/// # Arguments
+///
+/// * `a0` - Test `usize` a0 argument.
+/// * `a1` - Test `usize` a1 argument.
+/// * `a2` - Test `usize` a2 argument.
+/// * `a3` - Test `usize` a3 argument.
+/// * `a4` - Test `usize` a4 argument.
 extern "C" fn raw_c_5(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
     (a0 + a1 + a2 + a3 + a4).cast_signed()
 }
 /// Sample 6-arg C companion function.
+///
+/// # Arguments
+///
+/// * `a0` - Test `usize` a0 argument.
+/// * `a1` - Test `usize` a1 argument.
+/// * `a2` - Test `usize` a2 argument.
+/// * `a3` - Test `usize` a3 argument.
+/// * `a4` - Test `usize` a4 argument.
+/// * `a5` - Test `usize` a5 argument.
 extern "C" fn raw_c_6(a0: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> isize {
     (a0 + a1 + a2 + a3 + a4 + a5).cast_signed()
 }
@@ -680,6 +719,12 @@ fn containment_visibility_and_reverse_code_ptr_lookup() -> Result<()> {
 }
 
 /// Verifies multi-unit DSO primary-program fallback scanning across missing/corrupt/matching DSOs.
+///
+/// # Arguments
+///
+/// * `reg` - Test `&mut coblang_dynload::DynamicModuleRegistry` reg argument.
+/// * `dir` - Test `&Path` dir argument.
+/// * `dir_str` - Test `&str` dir str argument.
 fn verify_sibling_primary_dso_scan(
     reg: &mut coblang_dynload::DynamicModuleRegistry,
     dir: &Path,
@@ -920,6 +965,10 @@ fn verify_external_only_and_secondary_c_branches(dir: &Path, dir_str: &str) -> R
 }
 
 /// Exercises global registry wrapper functions (`register_containment_rule_global`, `apply_env_preloads`).
+///
+/// # Arguments
+///
+/// * `dir_str` - Test `&str` dir str argument.
 fn verify_global_registry_wrappers(dir_str: &str) {
     use coblang_dynload::{
         ContainedVisibility, DynamicModuleRegistry, ResolvedEntrySymbol, SymbolVisibilityScope,

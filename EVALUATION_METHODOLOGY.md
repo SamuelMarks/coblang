@@ -61,7 +61,6 @@ All external suites can be re-fetched and cryptographically SHA-256 verified fro
 - **Metrics**:
   - `cargo +nightly llvm-cov --workspace --branch --json --summary-only`: exact function, line, and branch counts (`covered / count = 100.00%`).
   - `python3 scripts/update-readme-shields.py --metric doc --verify-strict-100 --check`: item-level documentation verification across files, modules, types/fields/variants, functions, and `# Arguments`.
-  - Critical-path vs. total-work ratio in the 35-file DAG (`00_TODO_PLAN.md`–`11_*`): quantifying how Stage `06`'s 10-way disjoint crate fan-out and Stage `10`'s 8-way disjoint conformance fan-out compress critical-path serial depth compared to a monolithic sequential backlog.
 
 ---
 

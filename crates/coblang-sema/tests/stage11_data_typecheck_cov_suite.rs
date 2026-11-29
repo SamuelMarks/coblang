@@ -1,5 +1,6 @@
 //! Exhaustive function, line, and branch coverage suite for `intrinsics.rs`, `special_names_hir.rs`, `picture.rs`, `symbols.rs`, and `typecheck.rs`.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -157,6 +158,10 @@ fn mk_dref(
 
 /// Covers remaining gaps in `intrinsics.rs`: `program-prototypes` warning spans, `__ISO2023__` marker,
 /// `SYSTEM-OFFSET` conflict vs `OMITTED`, and `BYTE-LENGTH` on an ODO subgroup.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning, CLI policy setup, or compilation fails.
 #[test]
 fn intrinsics_remaining_branches_and_closures() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -261,6 +266,10 @@ PROCEDURE DIVISION.
 /// Covers remaining gaps in `special_names_hir.rs`: non-ACU letter switch index, `rsplit_once('-')` switch index,
 /// `NATIONAL COLLATING SEQUENCE`, `AlphabetDecl` mismatched literal domains, duplicate `ON`/`OFF` switch clauses,
 /// and repeated unknown device deduplication.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning or warning policy setup fails.
 #[test]
 fn special_names_hir_remaining_lines_and_branches() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -372,6 +381,10 @@ fn special_names_hir_remaining_lines_and_branches() -> Result<()> {
 
 /// Covers remaining gaps in `picture.rs`: empty `sign_str`, `PictureContext::from_special_names` fallbacks and
 /// 9-currency overflow, multi-currency conflict, `"B@99"` multi-byte fixed currency after insertion, and `ibmcomp`.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning fails.
 #[test]
 fn picture_currency_and_ibmcomp_branches() -> Result<()> {
     let empty_cur = CurrencySymbolEntry::from_symbol_and_str('@', "");
@@ -510,6 +523,10 @@ fn picture_variable_length_l_all_branches() {
 
 /// Covers `symbols.rs` gaps in `in_ignored_branch`, `evict_synthesized_debug_item_group`, `__MISSING_IDENT`,
 /// reserved-in-other-dialect undefined message, and duplicate `resolve_procedure` suppression.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning or special-register injection fails.
 #[test]
 fn symbols_scope_eviction_and_ignored_branch_coverage() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -557,6 +574,10 @@ fn symbols_scope_eviction_and_ignored_branch_coverage() -> Result<()> {
 }
 
 /// Covers `symbols.rs` gaps in `validate_program_group_definitions` and `validate_procedure_section_redefinitions`.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if preprocessing, parsing, or symbol interning fails.
 #[test]
 fn symbols_program_and_section_redefinition_branches() -> Result<()> {
     let src = r"IDENTIFICATION DIVISION.
@@ -689,6 +710,10 @@ fn patch_synthetic_program_ids(
 }
 
 /// Covers `symbols.rs` gaps in `validate_main_program_using_params` and `first_proc_division_stmt_span`.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if preprocessing, parsing, or symbol interning fails.
 #[test]
 fn symbols_main_program_using_params_and_stmt_spans() -> Result<()> {
     let base_src = r"IDENTIFICATION DIVISION.
@@ -734,49 +759,86 @@ PROCEDURE DIVISION USING P-GRP.
     let c0_sym = interner.intern("C-LEN")?;
     let c1_sym = interner.intern("C-TXT")?;
 
-    validate_main_program_using_params(
-        ProgramEntryRole::Subprogram,
+    exercise_main_using_roles_and_headers(
         &prog.procedure,
         sc,
-        &symtab,
-        &[],
+        &mut symtab,
+        p_sym,
         &interner,
         &mut sink,
     );
+    exercise_main_using_child_combinations(
+        &prog.procedure,
+        sc,
+        &symtab,
+        (c0_sym, c1_sym),
+        &interner,
+        &mut sink,
+    )?;
+    exercise_proc_stmt_span_shapes(p_sym, sc, &symtab, &interner, &mut sink)?;
+    Ok(())
+}
 
-    let mut chain_proc = prog.procedure.clone();
+/// Exercises `Subprogram`, `CHAINING`, empty `USING`, unresolved parameter, and out-of-bounds parameter paths.
+///
+/// # Arguments
+///
+/// * `proc_div` - Parsed [`coblang_syntax::ast::ProcedureDivision`].
+/// * `sc` - Unit [`ScopeId`].
+/// * `symtab` - Mutable [`SymbolTable`].
+/// * `p_sym` - Parameter symbol (`"P-GRP"`).
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+fn exercise_main_using_roles_and_headers(
+    proc_div: &coblang_syntax::ast::ProcedureDivision,
+    sc: ScopeId,
+    symtab: &mut SymbolTable,
+    p_sym: SymbolId,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    validate_main_program_using_params(
+        ProgramEntryRole::Subprogram,
+        proc_div,
+        sc,
+        symtab,
+        &[],
+        interner,
+        sink,
+    );
+
+    let mut chain_proc = proc_div.clone();
     chain_proc.header.chaining_params.push(p_sym);
     validate_main_program_using_params(
         ProgramEntryRole::ExecutableMain,
         &chain_proc,
         sc,
-        &symtab,
+        symtab,
         &[],
-        &interner,
-        &mut sink,
+        interner,
+        sink,
     );
 
-    let mut empty_using = prog.procedure.clone();
+    let mut empty_using = proc_div.clone();
     empty_using.header.using_params.clear();
     validate_main_program_using_params(
         ProgramEntryRole::ExecutableMain,
         &empty_using,
         sc,
-        &symtab,
+        symtab,
         &[],
-        &interner,
-        &mut sink,
+        interner,
+        sink,
     );
 
-    // Unresolved param, out-of-bounds param, scalar param, valid children, and invalid children.
     validate_main_program_using_params(
         ProgramEntryRole::ExecutableMain,
-        &prog.procedure,
+        proc_div,
         sc,
-        &symtab,
+        symtab,
         &[],
-        &interner,
-        &mut sink,
+        interner,
+        sink,
     );
     symtab.insert_symbol(
         sc,
@@ -789,24 +851,13 @@ PROCEDURE DIVISION USING P-GRP.
     );
     validate_main_program_using_params(
         ProgramEntryRole::ExecutableMain,
-        &prog.procedure,
+        proc_div,
         sc,
-        &symtab,
+        symtab,
         &[],
-        &interner,
-        &mut sink,
+        interner,
+        sink,
     );
-
-    exercise_main_using_child_combinations(
-        &prog.procedure,
-        sc,
-        &symtab,
-        (c0_sym, c1_sym),
-        &interner,
-        &mut sink,
-    )?;
-    exercise_proc_stmt_span_shapes(p_sym, sc, &symtab, &interner, &mut sink)?;
-    Ok(())
 }
 
 /// Exercises valid, invalid, named, `FILLER`, and out-of-bounds child items in `validate_main_program_using_params`.
@@ -980,6 +1031,10 @@ fn exercise_proc_stmt_span_shapes(
 }
 
 /// Covers `typecheck.rs` gaps in `AllowPartialTableSlice` and `SET ... TO ADDRESS OF` subscript/refmod.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning fails.
 #[test]
 fn typecheck_partial_slice_and_set_address_branches() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -1064,6 +1119,25 @@ fn typecheck_partial_slice_and_set_address_branches() -> Result<()> {
         );
     }
 
+    exercise_set_address_of_sub_and_refmod((s_arr, s_fh, s_one), sub1, &interner, &mut sink);
+    Ok(())
+}
+
+/// Exercises `SET ... TO ADDRESS OF` subscript and reference-modification validation for unresolved symbols.
+///
+/// # Arguments
+///
+/// * `syms` - `(s_arr, s_fh, s_one)` symbols.
+/// * `sub1` - Subscript item `1`.
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+fn exercise_set_address_of_sub_and_refmod(
+    syms: (SymbolId, SymbolId, SymbolId),
+    sub1: SubscriptItem,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    let (s_arr, s_fh, s_one) = syms;
     let mut symtab = SymbolTable::default();
     let sc = symtab.create_scope(None);
     let ptr_targets = vec![mk_dref(s_arr, Vec::new(), None, DataRefModifier::Plain)];
@@ -1087,15 +1161,18 @@ fn typecheck_partial_slice_and_set_address_branches() -> Result<()> {
             sc,
             &[],
             &symtab,
-            &interner,
-            &mut sink,
+            interner,
+            sink,
         );
     }
-    Ok(())
 }
 
 /// Covers `typecheck.rs` gaps in `validate_pow_zero_constant`, space-padded `validate_move_numeric_size_and_sign`,
 /// `MOVE 0` / figurative / non-integer dialect rules, and `validate_set_88_truncation`.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning or helper setup fails.
 #[test]
 fn typecheck_move_pow_and_set88_branches() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -1276,9 +1353,15 @@ PROCEDURE DIVISION.
     c23_warn.profile_name = String::from("rm-strict");
     let _ = compile_with_cfg(gnu_src, &c23_warn)?;
     let _ = compile_with_cfg(gnu_src, &DialectConfig::for_dialect(Dialect::Cobol2023))?;
+    exercise_uninterned_move_zero_and_blank()
+}
 
-    // Also test `MOVE <empty-int> TO <uninterned-dest>` in the SAME sentence so `is_zero_int == false` (`!t.is_empty()` false)
-    // and `MOVE 0 TO <uninterned-dest>` so `dst_def == None`!
+/// Exercises `MOVE 0` and `MOVE <blank>` onto an uninterned destination symbol in `lower_compilation_group`.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if preprocessing or parsing fails.
+fn exercise_uninterned_move_zero_and_blank() -> Result<()> {
     let mem = InMemoryCopybookResolver::new();
     let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
     let pp_cfg = PreprocessConfig {
@@ -1334,11 +1417,15 @@ PROCEDURE DIVISION.
 
 /// Covers `typecheck.rs` constant folding, `FUNCTION LENGTH`/`BYTE-LENGTH` in conditions, negated relational ops,
 /// string constant comparisons, and `BitNot` static evaluation.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if symbol interning fails.
 #[test]
 fn typecheck_condition_static_int_and_string_const_branches() -> Result<()> {
     let mut interner = SymbolInterner::new();
-    let s_len = interner.intern("LENGTH")?;
-    let s_blen = interner.intern("BYTE-LENGTH")?;
+    let fn_char_len = interner.intern("LENGTH")?;
+    let fn_byte_len = interner.intern("BYTE-LENGTH")?;
     let s_x = interner.intern("WS-X")?;
     let s_nat = interner.intern("WS-NAT")?;
     let s_odo = interner.intern("WS-ODO")?;
@@ -1393,9 +1480,17 @@ fn typecheck_condition_static_int_and_string_const_branches() -> Result<()> {
         sc,
         &symtab,
         &items,
-        (
-            s_len, s_blen, s_x, s_nat, s_odo, s_arr, s_k_int, s_k_str, s_five,
-        ),
+        [
+            fn_char_len,
+            fn_byte_len,
+            s_x,
+            s_nat,
+            s_odo,
+            s_arr,
+            s_k_int,
+            s_k_str,
+            s_five,
+        ],
         &interner,
     );
     Ok(())
@@ -1469,26 +1564,16 @@ fn build_condition_test_items(
 /// * `sc` - Active [`ScopeId`].
 /// * `symtab` - Populated [`SymbolTable`].
 /// * `items` - Fixture [`HirDataItem`] slice.
-/// * `syms` - Tuple of interned test symbols.
+/// * `syms` - Array of interned test symbols.
 /// * `interner` - Symbol interner.
 fn run_static_fn_and_rel_conditions(
     sc: ScopeId,
     symtab: &SymbolTable,
     items: &[HirDataItem],
-    syms: (
-        SymbolId,
-        SymbolId,
-        SymbolId,
-        SymbolId,
-        SymbolId,
-        SymbolId,
-        SymbolId,
-        SymbolId,
-        SymbolId,
-    ),
+    syms: [SymbolId; 9],
     interner: &SymbolInterner,
 ) {
-    let (s_len, s_blen, s_x, s_nat, s_odo, s_arr, s_k_int, s_k_str, s_five) = syms;
+    let [_, _, _, _, _, _, s_k_int, _, s_five] = syms;
     let mut pol = WarningPolicy::new();
     let _ = pol.apply_cli_flag("-Wall");
     let mut sink = DiagnosticSink::new(pol, 300);
@@ -1576,16 +1661,7 @@ fn run_static_fn_and_rel_conditions(
         );
     }
 
-    run_static_fn_length_cases(
-        sc,
-        symtab,
-        items,
-        (
-            s_len, s_blen, s_x, s_nat, s_odo, s_arr, s_k_int, s_k_str, s_five,
-        ),
-        interner,
-        &mut sink,
-    );
+    run_static_fn_length_cases(sc, symtab, items, syms, interner, &mut sink);
 }
 
 /// Evaluates `FUNCTION LENGTH`/`BYTE-LENGTH` argument shapes, string constants, and negated relational operators.
@@ -1595,28 +1671,28 @@ fn run_static_fn_and_rel_conditions(
 /// * `sc` - Active [`ScopeId`].
 /// * `symtab` - Populated [`SymbolTable`].
 /// * `items` - Fixture [`HirDataItem`] slice.
-/// * `syms` - Tuple of interned test symbols.
+/// * `syms` - Array of interned test symbols.
 /// * `interner` - Symbol interner.
 /// * `sink` - Diagnostic sink.
 fn run_static_fn_length_cases(
     sc: ScopeId,
     symtab: &SymbolTable,
     items: &[HirDataItem],
-    syms: (
-        SymbolId,
-        SymbolId,
-        SymbolId,
-        SymbolId,
-        SymbolId,
-        SymbolId,
-        SymbolId,
-        SymbolId,
-        SymbolId,
-    ),
+    syms: [SymbolId; 9],
     interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
 ) {
-    let (s_len, s_blen, s_x, s_nat, s_odo, s_arr, s_k_int, s_k_str, s_five) = syms;
+    let [
+        fn_char_len,
+        fn_byte_len,
+        s_x,
+        s_nat,
+        s_odo,
+        s_arr,
+        s_k_int,
+        s_k_str,
+        s_five,
+    ] = syms;
     let int5 = Expr::Literal {
         atom: ValueAtom::Integer(s_five),
         span: sp(),
@@ -1635,17 +1711,17 @@ fn run_static_fn_length_cases(
         span: sp(),
     };
     let fn_calls = [
-        (s_len, vec![dref_e(s_x)]),
-        (s_len, vec![dref_e(s_nat)]),
-        (s_blen, vec![dref_e(s_nat)]),
-        (s_len, vec![dref_e(s_odo)]),
-        (s_len, vec![dref_e(s_arr)]),
-        (s_len, vec![dref_e(SymbolId::new(777_777))]),
-        (s_len, vec![dref_e(SymbolId::new(777_778))]),
+        (fn_char_len, vec![dref_e(s_x)]),
+        (fn_char_len, vec![dref_e(s_nat)]),
+        (fn_byte_len, vec![dref_e(s_nat)]),
+        (fn_char_len, vec![dref_e(s_odo)]),
+        (fn_char_len, vec![dref_e(s_arr)]),
+        (fn_char_len, vec![dref_e(SymbolId::new(777_777))]),
+        (fn_char_len, vec![dref_e(SymbolId::new(777_778))]),
         (SymbolId::new(777_779), vec![dref_e(s_x)]),
         (s_k_int, vec![dref_e(s_x)]),
         (
-            s_len,
+            fn_char_len,
             vec![SubscriptItem::Expr(Expr::Data(mk_dref(
                 s_x,
                 vec![SubscriptItem::Expr(int5.clone())],
@@ -1654,7 +1730,7 @@ fn run_static_fn_length_cases(
             )))],
         ),
         (
-            s_len,
+            fn_char_len,
             vec![SubscriptItem::Expr(Expr::Data(mk_dref(
                 s_x,
                 Vec::new(),
@@ -1662,7 +1738,7 @@ fn run_static_fn_length_cases(
                 DataRefModifier::Plain,
             )))],
         ),
-        (s_len, vec![SubscriptItem::Expr(int5.clone())]),
+        (fn_char_len, vec![SubscriptItem::Expr(int5.clone())]),
     ];
     for (fname, fargs) in fn_calls {
         let fc = Expr::FunctionCall {
@@ -1694,7 +1770,38 @@ fn run_static_fn_length_cases(
             sink,
         );
     }
+    run_static_string_and_negated_rel_cases(
+        sc,
+        symtab,
+        items,
+        (s_arr, s_k_str, s_x),
+        &int5,
+        interner,
+        sink,
+    );
+}
 
+/// Evaluates static string-constant comparisons and negated relational operators.
+///
+/// # Arguments
+///
+/// * `sc` - Active [`ScopeId`].
+/// * `symtab` - Populated [`SymbolTable`].
+/// * `items` - Fixture [`HirDataItem`] slice.
+/// * `syms` - `(s_arr, s_k_str, s_x)` symbols.
+/// * `int5` - Integer `5` literal expression.
+/// * `interner` - Symbol interner.
+/// * `sink` - Diagnostic sink.
+fn run_static_string_and_negated_rel_cases(
+    sc: ScopeId,
+    symtab: &SymbolTable,
+    items: &[HirDataItem],
+    syms: (SymbolId, SymbolId, SymbolId),
+    int5: &Expr,
+    interner: &SymbolInterner,
+    sink: &mut DiagnosticSink,
+) {
+    let (s_arr, s_k_str, s_x) = syms;
     let sub_dref = Expr::Data(mk_dref(
         s_arr,
         vec![SubscriptItem::Expr(int5.clone())],
@@ -1747,6 +1854,10 @@ fn run_static_fn_length_cases(
 /// Covers `typecheck.rs` numeric relation diagnostics (`StaticDecConst`, `eval_static_dec_const`,
 /// `format_scaled_9_to_dec_const`, `parse_dec_const_str`, unsigned `< 0`, precision/digit overflow,
 /// min/max bounds, `0 > unsigned`, and literal length checks).
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if fixture construction or symbol interning fails.
 #[test]
 fn typecheck_numeric_and_alpha_relation_diagnostics_matrix() -> Result<()> {
     let mut interner = SymbolInterner::new();
@@ -2048,6 +2159,27 @@ fn append_dec_unary_and_binary_candidates(
             span: sp(),
         });
     }
+    append_dec_binary_candidates(out, &d_zero, &d15, interner)
+}
+
+/// Appends binary arithmetic, figurative `Space`, and subscripted data candidates onto `out`.
+///
+/// # Arguments
+///
+/// * `out` - Output [`Expr`] vector.
+/// * `d_zero` - Zero literal expression.
+/// * `d15` - `1.5` decimal literal expression.
+/// * `interner` - Mutable [`SymbolInterner`].
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if interning fails.
+fn append_dec_binary_candidates(
+    out: &mut Vec<Expr>,
+    d_zero: &Expr,
+    d15: &Expr,
+    interner: &mut SymbolInterner,
+) -> Result<()> {
     for bop in [
         BinaryOp::Add,
         BinaryOp::Sub,
@@ -2095,8 +2227,8 @@ fn append_dec_unary_and_binary_candidates(
     });
     out.push(Expr::Binary {
         op: BinaryOp::Div,
-        lhs: Box::new(d15),
-        rhs: Box::new(d_zero),
+        lhs: Box::new(d15.clone()),
+        rhs: Box::new(d_zero.clone()),
         span: sp(),
     });
     Ok(())

@@ -57,6 +57,10 @@ impl Parser<'_> {
     }
 
     /// Parses `PROGRAM-ID. name [AS alias] [IS COMMON | INITIAL | RECURSIVE | PROTOTYPE].`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when synthesizing fallback program names.
     #[expect(
         clippy::too_many_lines,
         reason = "Handles PROGRAM-ID name validation, missing-period recovery, and attribute clauses."
@@ -206,6 +210,10 @@ impl Parser<'_> {
     }
 
     /// Parses `FUNCTION-ID. name [AS alias] [IS PROTOTYPE].`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when synthesizing fallback function names.
     pub(crate) fn parse_function_id_clause(&mut self) -> Result<FunctionIdClause> {
         let start = self.current_span();
         self.advance();
@@ -238,6 +246,10 @@ impl Parser<'_> {
     }
 
     /// Parses `CLASS-ID. name [AS alias] [INHERITS [FROM] base ...] [IS FINAL|ABSTRACT|PUBLIC|INTERNAL|PARTIAL] [USING param ...].`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when synthesizing fallback class names.
     pub(crate) fn parse_class_id_clause(&mut self) -> Result<ClassIdClause> {
         let start = self.current_span();
         self.advance();
@@ -325,6 +337,10 @@ impl Parser<'_> {
     }
 
     /// Parses `INTERFACE-ID. name [AS alias] [INHERITS ...] [USING param ...].`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when synthesizing fallback interface names.
     pub(crate) fn parse_interface_id_clause(&mut self) -> Result<InterfaceIdClause> {
         let start = self.current_span();
         self.advance();
@@ -375,6 +391,10 @@ impl Parser<'_> {
     }
 
     /// Parses `METHOD-ID. {name | GET PROPERTY prop | SET PROPERTY prop} [AS alias].`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates symbol interning capacity errors when synthesizing fallback method names.
     pub(crate) fn parse_method_id_clause(&mut self) -> Result<MethodIdClause> {
         let start = self.current_span();
         self.advance();
@@ -475,6 +495,10 @@ impl Parser<'_> {
     }
 
     /// Parses optional `ENVIRONMENT DIVISION.` (`CONFIGURATION` and `INPUT-OUTPUT` sections).
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_optional_environment_division(&mut self) -> Result<EnvironmentDivision> {
         self.skip_comment_paragraph_headers();
         let start = self.current_span();
@@ -1430,6 +1454,10 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `io` - Mutable [`InputOutputSection`] AST node.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_input_output_section(&mut self, io: &mut InputOutputSection) -> Result<()> {
         while !self.at_eof() && !self.starts_after_env_division() {
             if self.consume_word("FILE-CONTROL") {
@@ -1455,6 +1483,10 @@ impl Parser<'_> {
     }
 
     /// Parses a single `SELECT [OPTIONAL] file-name ASSIGN TO ... .` entry.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_select_entry(&mut self) -> Result<FileControlEntry> {
         let start = self.current_span();
         self.advance();

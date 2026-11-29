@@ -16,6 +16,10 @@ use coblang_xml_json::{
 };
 
 /// Helper constructing a validated [`CobolFieldName`].
+///
+/// # Arguments
+///
+/// * `raw` - Test `&str` raw argument.
 fn fname(raw: &str) -> Result<CobolFieldName> {
     CobolFieldName::try_new(raw)
 }
@@ -1300,6 +1304,10 @@ fn json_parse_mapping_and_detail_warnings() -> Result<()> {
 }
 
 /// Asserts expected field values on the populated `CLIENT` target node.
+///
+/// # Arguments
+///
+/// * `target` - Test `&ParseTargetNode` target argument.
 fn verify_populated_client(target: &ParseTargetNode) {
     let val = |k: &str| target.child(k).and_then(ParseTargetNode::elementary_value);
     assert_eq!(val("NAME"), Some("Alexa"));

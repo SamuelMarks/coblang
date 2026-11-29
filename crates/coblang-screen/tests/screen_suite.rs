@@ -47,6 +47,10 @@ impl StepWriter {
     }
 
     /// Creates a [`StepWriter`] that fails on `call_idx`.
+    ///
+    /// # Arguments
+    ///
+    /// * `call_idx` - Test `usize` call idx argument.
     fn failing_at(call_idx: usize) -> Self {
         Self {
             buf: Rc::new(RefCell::new(Vec::new())),
@@ -69,6 +73,10 @@ impl StepWriter {
 
 impl Write for StepWriter {
     /// Appends `data` unless `fail_on_call` triggers on this step.
+    ///
+    /// # Arguments
+    ///
+    /// * `data` - Test `&[u8]` data argument.
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.check_step()?;
         self.buf.borrow_mut().extend_from_slice(data);
@@ -93,6 +101,11 @@ struct StepReader {
 
 impl StepReader {
     /// Creates a [`StepReader`] over `bytes` that fails on `fail_on_call` (`None` for never).
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Test `&[u8]` bytes argument.
+    /// * `fail_on_call` - Test `Option<usize>` fail on call argument.
     fn new(bytes: &[u8], fail_on_call: Option<usize>) -> Self {
         Self {
             data: bytes.iter().copied().collect(),
@@ -104,6 +117,10 @@ impl StepReader {
 
 impl Read for StepReader {
     /// Reads at most one byte into `buf` unless `fail_on_call` triggers.
+    ///
+    /// # Arguments
+    ///
+    /// * `buf` - Test `&mut [u8]` buf argument.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let cur = self.calls;
         self.calls = cur.saturating_add(1);
@@ -133,6 +150,11 @@ struct FaultyBackend {
 
 impl FaultyBackend {
     /// Creates a [`FaultyBackend`] wrapping `inner` and failing on `fail_at`.
+    ///
+    /// # Arguments
+    ///
+    /// * `inner` - Test `VirtualGridBackend` inner argument.
+    /// * `fail_at` - Test `usize` fail at argument.
     fn new(inner: VirtualGridBackend, fail_at: usize) -> Self {
         Self {
             inner,
@@ -172,36 +194,63 @@ impl TerminalBackend for FaultyBackend {
     }
 
     /// Injects fault if scheduled, otherwise delegates [`TerminalBackend::set_cursor`].
+    ///
+    /// # Arguments
+    ///
+    /// * `pos` - Test `CursorPosition` pos argument.
     fn set_cursor(&mut self, pos: CursorPosition) -> Result<()> {
         self.step()?;
         self.inner.set_cursor(pos)
     }
 
     /// Injects fault if scheduled, otherwise delegates [`TerminalBackend::set_cursor_visibility`].
+    ///
+    /// # Arguments
+    ///
+    /// * `visibility` - Test `CursorVisibility` visibility argument.
     fn set_cursor_visibility(&mut self, visibility: CursorVisibility) -> Result<()> {
         self.step()?;
         self.inner.set_cursor_visibility(visibility)
     }
 
     /// Injects fault if scheduled, otherwise delegates [`TerminalBackend::clear_screen`].
+    ///
+    /// # Arguments
+    ///
+    /// * `style` - Test `CellStyle` style argument.
     fn clear_screen(&mut self, style: CellStyle) -> Result<()> {
         self.step()?;
         self.inner.clear_screen(style)
     }
 
     /// Injects fault if scheduled, otherwise delegates [`TerminalBackend::clear_line`].
+    ///
+    /// # Arguments
+    ///
+    /// * `row` - Test `ScreenRow` row argument.
+    /// * `style` - Test `CellStyle` style argument.
     fn clear_line(&mut self, row: ScreenRow, style: CellStyle) -> Result<()> {
         self.step()?;
         self.inner.clear_line(row, style)
     }
 
     /// Injects fault if scheduled, otherwise delegates [`TerminalBackend::erase_to_end_of_line`].
+    ///
+    /// # Arguments
+    ///
+    /// * `pos` - Test `CursorPosition` pos argument.
+    /// * `style` - Test `CellStyle` style argument.
     fn erase_to_end_of_line(&mut self, pos: CursorPosition, style: CellStyle) -> Result<()> {
         self.step()?;
         self.inner.erase_to_end_of_line(pos, style)
     }
 
     /// Injects fault if scheduled, otherwise delegates [`TerminalBackend::erase_to_end_of_screen`].
+    ///
+    /// # Arguments
+    ///
+    /// * `pos` - Test `CursorPosition` pos argument.
+    /// * `style` - Test `CellStyle` style argument.
     fn erase_to_end_of_screen(&mut self, pos: CursorPosition, style: CellStyle) -> Result<()> {
         self.step()?;
         self.inner.erase_to_end_of_screen(pos, style)
@@ -214,6 +263,12 @@ impl TerminalBackend for FaultyBackend {
     }
 
     /// Injects fault if scheduled, otherwise delegates [`TerminalBackend::write_span`].
+    ///
+    /// # Arguments
+    ///
+    /// * `pos` - Test `CursorPosition` pos argument.
+    /// * `text` - Test `&str` text argument.
+    /// * `style` - Test `CellStyle` style argument.
     fn write_span(
         &mut self,
         pos: CursorPosition,
@@ -245,11 +300,19 @@ struct ReadOnlyFaultStorage {
 
 impl FieldStorage for ReadOnlyFaultStorage {
     /// Reads field bytes from `self.inner`.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - Test `DataItemId` id argument.
     fn read_field(&self, id: DataItemId) -> Result<&[u8]> {
         self.inner.read_field(id)
     }
 
     /// Always returns [`CoblangError::ScreenBackend`] to test write-back failure propagation.
+    ///
+    /// # Arguments
+    ///
+    /// * `_id` - Test `DataItemId` id argument.
     fn write_field_mut(&mut self, _id: DataItemId) -> Result<&mut [u8]> {
         Err(CoblangError::ScreenBackend {
             message: String::from("read-only fault storage"),
@@ -1113,6 +1176,13 @@ fn zoned_u4_type() -> Result<HirType> {
 }
 
 /// Builds a `ScreenFieldSpec` with `Absolute` coordinates (`row`, `col`), `attrs`, and `binding`.
+///
+/// # Arguments
+///
+/// * `row` - Test `u16` row argument.
+/// * `col` - Test `u16` col argument.
+/// * `attrs` - Test `ScreenAttributeSet` attrs argument.
+/// * `binding` - Test `ScreenDataBinding` binding argument.
 fn elem_at(
     row: u16,
     col: u16,
@@ -1385,6 +1455,12 @@ fn engine_display_to_update_prompt_and_accept_blank_ignored() -> Result<()> {
 }
 
 /// Constructs the 3-field `SCREEN SECTION` layout used to test multi-field `ACCEPT` navigation.
+///
+/// # Arguments
+///
+/// * `id_using` - Test `DataItemId` id using argument.
+/// * `id_num` - Test `DataItemId` id num argument.
+/// * `id_to` - Test `DataItemId` id to argument.
 fn build_multifield_form(
     id_using: DataItemId,
     id_num: DataItemId,

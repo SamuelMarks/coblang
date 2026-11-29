@@ -1,5 +1,6 @@
 //! Exhaustive unit and branch-coverage tests for Pratt expressions, `DataRef`s, and conditions.
 
+#![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
 use std::path::Path;
@@ -21,6 +22,10 @@ use coblang_syntax::parse_preprocessed_unit;
 /// # Arguments
 ///
 /// * `proc_body` - Synthetic statements inside `PROCEDURE DIVISION.`.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 fn parse_proc(proc_body: &str) -> Result<(CompilationGroup, SymbolInterner, DiagnosticSink)> {
     let src = format!(
         "PROGRAM-ID. EXPR-TEST.
@@ -53,6 +58,10 @@ PROCEDURE DIVISION.
 }
 
 /// Exercises `DataRef` modifiers, qualification, subscripts (`ALL`), refmods, and `Expr::span()` across all variants.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn data_ref_subscripts_refmods_and_expr_spans_coverage() -> Result<()> {
     let body = concat!(
@@ -135,6 +144,10 @@ fn data_ref_subscripts_refmods_and_expr_spans_coverage() -> Result<()> {
 }
 
 /// Exercises truncated EOF edge cases inside subscripts, refmods, parens, inline invoke, and `FUNCTION` calls.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn data_ref_and_expr_truncated_eof_coverage() -> Result<()> {
     for eof_tail in [
@@ -175,6 +188,10 @@ fn data_ref_and_expr_truncated_eof_coverage() -> Result<()> {
 }
 
 /// Exercises relational operators, `NOT <rel_op>`, class/sign/omitted checks, custom classes, and parenthesized conditions.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn conditions_relational_class_sign_omitted_and_parentheses_coverage() -> Result<()> {
     let body = concat!(
@@ -283,6 +300,10 @@ fn contains_condition(cond: &Condition, pred: &dyn Fn(&Condition) -> bool) -> bo
 }
 
 /// Exercises ANSI-85 abbreviated combined relation lookahead and disambiguation against full conditions.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
 #[test]
 fn abbreviated_combined_relation_conditions_coverage() -> Result<()> {
     let body = concat!(

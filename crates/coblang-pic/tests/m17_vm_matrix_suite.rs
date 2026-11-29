@@ -842,6 +842,13 @@ fn m17_move_engine_paths() -> Result<()> {
 }
 
 /// Exercises M17 `Figurative`, `Utf8`, `EBCDIC`, and `Group` -> `National` branches in `move_engine.rs`.
+///
+/// # Arguments
+///
+/// * `utf8_4` - Test `&MoveFieldDesc` utf8 4 argument.
+/// * `nat2` - Test `&MoveFieldDesc` nat2 argument.
+/// * `ebc_alpha` - Test `&MoveFieldDesc` ebc alpha argument.
+/// * `ebc_zoned` - Test `&MoveFieldDesc` ebc zoned argument.
 fn m17_move_to_national_paths(
     utf8_4: &MoveFieldDesc,
     nat2: &MoveFieldDesc,
