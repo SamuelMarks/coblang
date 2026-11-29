@@ -951,6 +951,12 @@ pub fn parse_picture_string(
     sink: &mut DiagnosticSink,
 ) -> ParsedPicture {
     let max_pic_chars = match dialect.base_dialect {
+        Dialect::Cobol60
+        | Dialect::Cobol61
+        | Dialect::Cobol61Extended
+        | Dialect::Cobol65
+        | Dialect::Cobol68
+        | Dialect::Cobol74 => 30_usize,
         Dialect::Cobol85 => 50_usize,
         Dialect::Cobol2002 | Dialect::Cobol2014 => 63_usize,
         _ => 255_usize,

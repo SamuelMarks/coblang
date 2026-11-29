@@ -37,14 +37,20 @@ jobs:
 
       - name: Install LLVM 20 & MLIR 20 development libraries
         run: |
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
-          CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME}")"
-          echo "deb http://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
+          if ! apt-cache show llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+            CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME}")"
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
+            sudo apt-get update
+          fi
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
           echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "TABLEGEN_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-20/lib" >> "$GITHUB_ENV"
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -82,14 +88,20 @@ jobs:
       - name: Install host oracle, LLVM 20, MLIR 20 & C companion dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
-          CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME}")"
-          echo "deb http://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang gnucobol llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
+          if ! apt-cache show llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+            CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME}")"
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
+            sudo apt-get update
+          fi
+          sudo apt-get install -y --no-install-recommends \
+            clang gnucobol llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
           echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "TABLEGEN_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-20/lib" >> "$GITHUB_ENV"
 
       - name: Install host oracle & LLVM 20 dependencies (macOS)
         if: runner.os == 'macOS'
@@ -117,10 +129,17 @@ jobs:
           key: upstream-tests-v1-${{ hashFiles('scripts/fetch-upstream-tests.sh') }}
 
       - name: Fetch & cryptographically verify upstream test suites
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/fetch-upstream-tests.sh
 
       - name: Run workspace unit & integration tests
         run: cargo test --workspace --all-targets --locked
+
+      - name: Build optimized dev runtime ABI & cobcrun shim
+        run: |
+          cargo build --locked -p coblang-rt-abi --lib
+          cargo build --locked -p coblang-scaffold-driver --bin cobcrun-shim
 
       - name: Run full ported test suite with expectation ratchet
         run: cargo run --locked -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet -j 8
@@ -137,14 +156,20 @@ jobs:
 
       - name: Install host oracle, LLVM 20, MLIR 20 & C companion dependencies
         run: |
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
-          CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME}")"
-          echo "deb http://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang gnucobol llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
+          if ! apt-cache show llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+            CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME}")"
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
+            sudo apt-get update
+          fi
+          sudo apt-get install -y --no-install-recommends \
+            clang gnucobol llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
           echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "TABLEGEN_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-20/lib" >> "$GITHUB_ENV"
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -169,6 +194,8 @@ jobs:
           key: upstream-tests-v1-${{ hashFiles('scripts/fetch-upstream-tests.sh') }}
 
       - name: Fetch & cryptographically verify upstream test suites
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/fetch-upstream-tests.sh
 
       - name: Execute full 7-step quality & 100% coverage gate
@@ -199,7 +226,7 @@ jobs:
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-apple-darwin
-            os: macos-latest
+            os: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -208,21 +235,27 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg lsb-release
-          CODENAME="$(lsb_release -cs)"
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] http://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
-          sudo apt-get update
+          if ! apt-cache show llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+            CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME}")"
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
+            sudo apt-get update
+          fi
           sudo apt-get install -y --no-install-recommends \
-            clang llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
+            clang llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
           echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "TABLEGEN_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-20/lib" >> "$GITHUB_ENV"
 
       - name: Install LLVM 20 & MLIR 20 development libraries (macOS)
         if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          brew install llvm@20
+          brew install llvm@20 zstd
           LLVM_PREFIX="$(brew --prefix llvm@20)"
           BREW_LIB="$(brew --prefix)/lib"
           echo "MLIR_SYS_200_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
@@ -240,8 +273,10 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Build workspace binaries (--release --locked)
-        run: cargo build --workspace --bins --release --locked --target "${{ matrix.target }}"
+      - name: Build workspace binaries & runtime ABI (--release --locked)
+        run: |
+          cargo build --workspace --bins --release --locked --target "${{ matrix.target }}"
+          cargo build -p coblang-rt-abi --lib --release --locked --target "${{ matrix.target }}"
 
       - name: Package release archive & SHA-256 checksum
         shell: bash
@@ -252,10 +287,15 @@ jobs:
           PKG_NAME="coblang-${TAG}-${TARGET}"
           STAGE_DIR="dist/${PKG_NAME}"
 
-          mkdir -p "${STAGE_DIR}/bin"
+          mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/lib"
           for bin in coblang cobc-shim cobcrun-shim gcobol-shim coblang-test; do
             cp "target/${TARGET}/release/${bin}" "${STAGE_DIR}/bin/"
             chmod 0755 "${STAGE_DIR}/bin/${bin}"
+          done
+          for rtlib in target/"${TARGET}"/release/libcoblang_rt.*; do
+            if [[ -f "${rtlib}" ]]; then
+              cp "${rtlib}" "${STAGE_DIR}/lib/"
+            fi
           done
 
           for doc in LICENSE LICENSE-APACHE README.md tests/LICENSE_MANIFEST.md; do

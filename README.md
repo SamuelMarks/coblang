@@ -17,7 +17,7 @@
 | Crate | Path | Responsibility |
 | :--- | :--- | :--- |
 | `coblang-common` | `.` (`src/`) | Arena IDs, `SourceSpan`, validated domain bounds, unified `CoblangError`, `.bundle` manifest parser |
-| `coblang-diag` | `crates/coblang-diag` | Case-folding `SymbolInterner`, expansion-aware `SourceMap`, warning engine, 11-dialect `.conf` loader |
+| `coblang-diag` | `crates/coblang-diag` | Case-folding `SymbolInterner`, expansion-aware `SourceMap`, warning engine, 17-dialect `.conf` loader (`COBOL-60`–`COBOL-2023` & vendor profiles) |
 | `coblang-pp` | `crates/coblang-pp` | Fixed/Free/Auto scanner, `COPY ... REPLACING`, `REPLACE`, ISO CDF (`>>IF`, `>>DEFINE`), `-t`/`-T` listings |
 | `coblang-syntax` | `crates/coblang-syntax` | Context-sensitive lexer (`LexerMode::Picture`), 4-division AST, resilient recursive-descent & Pratt parser |
 | `coblang-hir` | `crates/coblang-hir` | Canonical symbol-resolved `HirModule`, `HirType` (28 usages), and `HirPlace` |

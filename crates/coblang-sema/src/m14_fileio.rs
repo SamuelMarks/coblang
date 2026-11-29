@@ -1150,9 +1150,7 @@ fn emit_vsam_status_diagnostic(
         .copied()
         .unwrap_or(match fenv.dialect.base_dialect {
             Dialect::Ibm => FeatureDisposition::Ignore,
-            Dialect::Cobol85 | Dialect::Cobol2002 | Dialect::Cobol2014 | Dialect::Cobol2023 => {
-                FeatureDisposition::Unconformable
-            }
+            d if d.is_standard_cobol() => FeatureDisposition::Unconformable,
             _ => FeatureDisposition::Warning,
         });
     let sp = sel
@@ -1162,12 +1160,10 @@ fn emit_vsam_status_diagnostic(
     match disp {
         FeatureDisposition::Ok | FeatureDisposition::Ignore => {}
         FeatureDisposition::Error | FeatureDisposition::Unconformable => {
-            let std_lbl = match fenv.dialect.base_dialect {
-                Dialect::Cobol85 => "COBOL 85",
-                Dialect::Cobol2002 => "COBOL 2002",
-                Dialect::Cobol2014 => "COBOL 2014",
-                Dialect::Cobol2023 => "COBOL 2023",
-                _ => "active COBOL standard",
+            let std_lbl = if fenv.dialect.base_dialect.is_standard_cobol() {
+                fenv.dialect.base_dialect.display_label()
+            } else {
+                "active COBOL standard"
             };
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0007InvalidLayout,

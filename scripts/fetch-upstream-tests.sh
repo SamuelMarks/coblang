@@ -73,7 +73,11 @@ if stamp_file.exists() and stamp_file.read_text(encoding="utf-8").strip() == com
     sys.exit(0)
 
 def api_get(url: str):
-    req = urllib.request.Request(url, headers={"User-Agent": "coblang-test-fetcher/0.1"})
+    headers = {"User-Agent": "coblang-test-fetcher/0.1"}
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=30) as resp:
         return json.loads(resp.read().decode("utf-8"))
 

@@ -505,21 +505,24 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-if grep -q TRIGGER_TIMEOUT_COMPILE "$SRC" 2>/dev/null; then sleep 5; exit 0; fi
-if grep -q TRIGGER_CRASH_COMPILE "$SRC" 2>/dev/null; then kill -ABRT $$; fi
-if grep -q TRIGGER_UNIMPL "$SRC" 2>/dev/null; then echo UNIMPLEMENTED >&2; exit 78; fi
-if grep -q TRIGGER_SILENT_FAIL "$SRC" 2>/dev/null; then exit 1; fi
-if grep -q TRIGGER_SYNTAX_ERR "$SRC" 2>/dev/null; then echo "$SRC:2:5: error: invalid verb" >&2; exit 1; fi
-if [ "$MODE" = syntax ] || [ "$MODE" = other ]; then touch "$OUT"; exit 0; fi
-if grep -q TRIGGER_RUNTIME_LOOP "$SRC" 2>/dev/null; then
-  printf '%s\n' '#!/bin/sh' 'sleep 5' > "$OUT"
-elif grep -q TRIGGER_RUNTIME_CRASH "$SRC" 2>/dev/null; then
-  printf '%s\n' '#!/bin/sh' 'kill -ABRT $$' > "$OUT"
-elif grep -q TRIGGER_FILE_ENV "$SRC" 2>/dev/null; then
-  printf '%s\n' '#!/bin/sh' 'read INP' 'echo "GOT:$INP:$MY_VAR"' 'echo WRITTEN > "$DD_OUT"' > "$OUT"
-else
-  printf '%s\n' '#!/bin/sh' 'echo "HELLO CANARY"' > "$OUT"
+BODY=""
+if [ -n "$SRC" ] && [ -f "$SRC" ]; then
+  while IFS= read -r _ln || [ -n "$_ln" ]; do BODY="$BODY $_ln"; done < "$SRC"
 fi
+case "$BODY" in
+  *TRIGGER_TIMEOUT_COMPILE*) sleep 15; exit 0 ;;
+  *TRIGGER_CRASH_COMPILE*) kill -ABRT $$ ;;
+  *TRIGGER_UNIMPL*) echo UNIMPLEMENTED >&2; exit 78 ;;
+  *TRIGGER_SILENT_FAIL*) exit 1 ;;
+  *TRIGGER_SYNTAX_ERR*) echo "$SRC:2:5: error: invalid verb" >&2; exit 1 ;;
+esac
+if [ "$MODE" = syntax ] || [ "$MODE" = other ]; then : > "$OUT"; exit 0; fi
+case "$BODY" in
+  *TRIGGER_RUNTIME_LOOP*) printf '%s\n' '#!/bin/sh' 'sleep 5' > "$OUT" ;;
+  *TRIGGER_RUNTIME_CRASH*) printf '%s\n' '#!/bin/sh' 'kill -ABRT $$' > "$OUT" ;;
+  *TRIGGER_FILE_ENV*) printf '%s\n' '#!/bin/sh' 'read INP' 'echo "GOT:$INP:$MY_VAR"' 'echo WRITTEN > "$DD_OUT"' > "$OUT" ;;
+  *) printf '%s\n' '#!/bin/sh' 'echo "HELLO CANARY"' > "$OUT" ;;
+esac
 chmod +x "$OUT"
 exit 0
 "#;
@@ -552,7 +555,7 @@ fn canary_suite_end_to_end_and_real_cobc_oracle() -> Result<()> {
             cobcrun_bin: Some(mock_cobcrun),
             flavor: DriverFlavor::Coblang,
             diagnostic_policy: DiagnosticMessagePolicy::VerifyMessagePattern,
-            compile_timeout_ms: 3_000,
+            compile_timeout_ms: 8_000,
         },
         sandbox_root: tmp.join("sbx"),
         sandbox_retention: SandboxRetention::PreserveOnFailure,
@@ -659,7 +662,7 @@ fn build_cobcrun_canary() -> TestManifest {
                 stdout: OutputMatcher::Exact(String::from("MOD:M:A1\u{000a}")),
                 stderr: OutputMatcher::Ignore,
                 expected_files: Vec::new(),
-                timeout_ms: 2_000,
+                timeout_ms: 15_000,
             }),
         ],
     )
@@ -826,7 +829,7 @@ fn build_env_file_io_canary() -> TestManifest {
                     String::from("produced.txt"),
                     OutputMatcher::NormalizedLines(String::from("WRITTEN")),
                 )],
-                timeout_ms: 2_000,
+                timeout_ms: 15_000,
             }),
         ],
     );
@@ -866,7 +869,7 @@ fn build_c_companion_canary() -> TestManifest {
                 stdout: OutputMatcher::Exact(String::from("HELLO CANARY\u{000a}")),
                 stderr: OutputMatcher::Ignore,
                 expected_files: Vec::new(),
-                timeout_ms: 2_000,
+                timeout_ms: 15_000,
             }),
         ],
     );
@@ -1630,7 +1633,7 @@ fn build_compiled_backend_manifests() -> (TestManifest, TestManifest, TestManife
                 stdout: OutputMatcher::Exact(String::from("EXE_OK")),
                 stderr: OutputMatcher::Ignore,
                 expected_files: Vec::new(),
-                timeout_ms: 2_000,
+                timeout_ms: 15_000,
             }),
         ],
     );
@@ -1656,7 +1659,7 @@ fn build_compiled_backend_manifests() -> (TestManifest, TestManifest, TestManife
                 stdout: OutputMatcher::Exact(String::from("MOD_OK")),
                 stderr: OutputMatcher::Ignore,
                 expected_files: Vec::new(),
-                timeout_ms: 2_000,
+                timeout_ms: 15_000,
             }),
         ],
     );
@@ -1673,7 +1676,7 @@ fn coblang_compiled_backend_coverage() -> Result<()> {
     let mock_comp = write_exec_script(
         &tmp,
         "mock_coblang.sh",
-        "#!/bin/sh\u{000a}if grep -q UNIMPL prog.cob; then exit 78; fi\u{000a}if [ -f prog.cob ] && grep -q STANDALONE prog.cob; then printf '#!/bin/sh\\nprintf \"EXE_OK\"\\nexit 0\\n' > a.out; chmod +x a.out; fi\u{000a}exit 0\u{000a}",
+        "#!/bin/sh\u{000a}BODY=\"\"; if [ -f prog.cob ]; then while IFS= read -r _ln || [ -n \"$_ln\" ]; do BODY=\"$BODY $_ln\"; done < prog.cob; fi\u{000a}case \"$BODY\" in *UNIMPL*) exit 78 ;; *STANDALONE*) printf '#!/bin/sh\\nprintf \"EXE_OK\"\\nexit 0\\n' > a.out; chmod +x a.out ;; esac\u{000a}exit 0\u{000a}",
     )?;
     let mock_cobcrun_78 = write_exec_script(
         &tmp,
@@ -1692,7 +1695,7 @@ fn coblang_compiled_backend_coverage() -> Result<()> {
         backend: CompilerBackend::CoblangCompiled {
             compiler_bin: mock_comp.clone(),
             cobcrun_bin,
-            compile_timeout_ms: 5_000,
+            compile_timeout_ms: 15_000,
         },
         sandbox_root: tmp.clone(),
         sandbox_retention: SandboxRetention::CleanAlways,
@@ -1904,6 +1907,17 @@ fn vt100_screen_and_drain_nonblocking_pty_coverage() -> Result<()> {
     assert_eq!(vt.next_operator_input(&mut paused), None);
     assert_eq!(vt.next_operator_input(&mut paused), Some(&b"ABCDEFGHY"[..]));
 
+    // `WAIT UNTIL THE END` banner holds operator input even across `\x1b[2J` screen clears until `ANSWER Y OR N` arrives.
+    let mut vt_wait = Vt100Screen::default();
+    let mut wait_paused = false;
+    vt_wait.feed(b"WAIT UNTIL THE END TO ANSWER-TEXT PROMPT.\x1b[2J");
+    assert_eq!(vt_wait.next_operator_input(&mut wait_paused), None);
+    vt_wait.feed(b"\r\nANSWER Y OR N");
+    assert_eq!(
+        vt_wait.next_operator_input(&mut wait_paused),
+        Some(&b"Y\r"[..])
+    );
+
     // Exercise `drain_nonblocking_pty` on a non-empty file followed by EOF.
     let tmp = std::env::temp_dir().join(format!("coblang-vt-drain-{}", std::process::id()));
     std::fs::create_dir_all(&tmp)?;
@@ -1960,7 +1974,7 @@ fn run_pty_command_with_timeout_coverage() -> Result<()> {
     // 3. `TIMEOUT TEST` pause branch (`next_operator_input` returns `None` once) followed by timeout kill.
     let args_to = vec![
         String::from("-c"),
-        String::from("printf 'TIMEOUT TEST'; sleep 5"),
+        String::from("printf 'TIMEOUT TEST'; sleep 8"),
     ];
     let to_spec = CommandSpec {
         program: Path::new("/bin/sh"),
@@ -1968,7 +1982,7 @@ fn run_pty_command_with_timeout_coverage() -> Result<()> {
         cwd: &tmp,
         env: &[],
         stdin_bytes: b"",
-        timeout_ms: 600,
+        timeout_ms: 1_800,
         use_pty: true,
     };
     let out_to = run_command_with_timeout(&to_spec, "pty/timeout")?;

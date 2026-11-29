@@ -8,6 +8,8 @@ cd "$ROOT_DIR"
 if [[ -z "${MLIR_SYS_200_PREFIX:-}" ]]; then
     if [[ -d "/opt/homebrew/opt/llvm@20" ]]; then
         export MLIR_SYS_200_PREFIX="/opt/homebrew/opt/llvm@20"
+    elif [[ -d "/usr/local/opt/llvm@20" ]]; then
+        export MLIR_SYS_200_PREFIX="/usr/local/opt/llvm@20"
     elif [[ -d "/usr/lib/llvm-20" ]]; then
         export MLIR_SYS_200_PREFIX="/usr/lib/llvm-20"
     fi
@@ -18,9 +20,11 @@ fi
 if [[ -z "${TABLEGEN_200_PREFIX:-}" && -n "${MLIR_SYS_200_PREFIX:-}" ]]; then
     export TABLEGEN_200_PREFIX="$MLIR_SYS_200_PREFIX"
 fi
-if [[ -d "/opt/homebrew/lib" ]]; then
-    export LIBRARY_PATH="/opt/homebrew/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
-fi
+for brew_lib in "/opt/homebrew/lib" "/usr/local/lib"; do
+    if [[ -d "$brew_lib" && ":${LIBRARY_PATH:-}:" != *":$brew_lib:"* ]]; then
+        export LIBRARY_PATH="$brew_lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+    fi
+done
 
 echo "==> [1/4] Checking strict Clippy lints (workspace, all targets)..."
 cargo clippy --workspace --all-targets -- -D warnings

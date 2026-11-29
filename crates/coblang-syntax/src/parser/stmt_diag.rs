@@ -326,6 +326,50 @@ impl Parser<'_> {
         }
     }
 
+    /// Emits a dialect obsolescence warning or non-conformance error when `rule_key` is restricted in `self.dialect`.
+    ///
+    /// # Arguments
+    ///
+    /// * `rule_key` - Configuration feature key (e.g. `"sort-statement"`, `"examine-statement"`).
+    /// * `label` - Human-readable construct label.
+    /// * `span` - Source span of the construct.
+    pub(crate) fn check_era_feature(&mut self, rule_key: &str, label: &str, span: SourceSpan) {
+        let Some(disp) = self.dialect.feature_rules.get(rule_key).copied() else {
+            return;
+        };
+        let std_lbl = self.dialect.base_dialect.display_label();
+        match disp {
+            FeatureDisposition::Ok | FeatureDisposition::Ignore => {}
+            FeatureDisposition::Warning
+            | FeatureDisposition::Archaic
+            | FeatureDisposition::Obsolete => {
+                self.sink.emit(Diagnostic::warning(
+                    DiagnosticCode::W0002Obsolete,
+                    WarningGroup::Obsolete,
+                    Some(span),
+                    format!("{label} is obsolete in {std_lbl}"),
+                ));
+            }
+            FeatureDisposition::Error | FeatureDisposition::Unconformable => {
+                self.sink.emit(Diagnostic::error(
+                    DiagnosticCode::E0009DialectUnconformable,
+                    Some(span),
+                    format!("{label} does not conform to {std_lbl}"),
+                ));
+            }
+        }
+    }
+
+    /// Returns `true` when the CODASYL `NOTE` comment verb is active in `self.dialect`.
+    #[must_use]
+    pub(crate) fn is_note_verb_enabled(&self) -> bool {
+        self.dialect
+            .feature_rules
+            .get("note-statement")
+            .copied()
+            .is_some_and(|d| d != FeatureDisposition::Ignore)
+    }
+
     /// Parses OS/VS `EXAMINE target {TALLYING ... | REPLACING ...}` and lowers it to `Inspect` (with `TALLY` reset).
     ///
     /// # Arguments
@@ -336,6 +380,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_examine_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.check_era_feature("examine-statement", "EXAMINE", start);
         self.advance();
         let target = self.parse_data_ref()?;
         let mut operations = Vec::new();

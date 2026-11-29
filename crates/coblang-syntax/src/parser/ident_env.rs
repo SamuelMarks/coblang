@@ -1080,13 +1080,7 @@ impl Parser<'_> {
         let mf_strict = self.dialect.base_dialect == coblang_common::Dialect::MicroFocus
             && !self.is_explicitly_relaxed();
         let iso_unconformable = !self.is_explicitly_relaxed()
-            && matches!(
-                self.dialect.base_dialect,
-                coblang_common::Dialect::Cobol85
-                    | coblang_common::Dialect::Cobol2002
-                    | coblang_common::Dialect::Cobol2014
-                    | coblang_common::Dialect::Cobol2023
-            )
+            && self.dialect.base_dialect.is_standard_cobol()
             && self.dialect.feature_rules.get("symbolic-constant")
                 != Some(&coblang_diag::FeatureDisposition::Ok);
         let mut last_sp = span.merge(self.current_span());
@@ -1177,12 +1171,7 @@ impl Parser<'_> {
     ///
     /// * `last_sp` - Span of the `SYMBOLIC CONSTANT` clause.
     fn emit_iso_symbolic_constant_diag(&mut self, last_sp: SourceSpan) {
-        let std_lbl = match self.dialect.base_dialect {
-            coblang_common::Dialect::Cobol85 => "COBOL 85",
-            coblang_common::Dialect::Cobol2002 => "COBOL 2002",
-            coblang_common::Dialect::Cobol2014 => "COBOL 2014",
-            _ => "COBOL 2023",
-        };
+        let std_lbl = self.dialect.base_dialect.display_label();
         self.sink.emit(coblang_diag::Diagnostic::error(
             coblang_diag::DiagnosticCode::E0009DialectUnconformable,
             Some(last_sp),

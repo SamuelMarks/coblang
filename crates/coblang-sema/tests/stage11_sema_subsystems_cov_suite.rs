@@ -983,3 +983,66 @@ PROCEDURE DIVISION.
         "expected XML GENERATE destination/NAME OF diagnostics",
     )
 }
+
+/// Covers `Cobol60..=Cobol74` semantic branches across `layout` (`RENAMES` uncommon levels),
+/// `m09a_verbs` (`STOP identifier` dialect label), `m13_exceptions` (`USE FOR DEBUGGING` label),
+/// and `m14_fileio` (`vsam-status` standard vs vendor error prose).
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if lowering fails unexpectedly.
+#[test]
+fn pre_cobol85_sema_renames_stop_debugging_and_vsam_status_branches() -> Result<()> {
+    let era_src = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. PERASEMA.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+SOURCE-COMPUTER. X WITH DEBUGGING MODE.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F-VSAM ASSIGN TO 'vsam.dat' FILE STATUS IS WS-FS1 WS-FS2.
+DATA DIVISION.
+FILE SECTION.
+FD F-VSAM.
+01 R-VSAM PIC X(4).
+WORKING-STORAGE SECTION.
+01 WS-GRP PIC X(4).
+66 WS-REN RENAMES WS-GRP.
+01 WS-FS1 PIC XX.
+01 WS-FS2 PIC X(6).
+01 WS-STOP-ID PIC 9 VALUE 1.
+PROCEDURE DIVISION.
+DECLARATIVES.
+D-SEC SECTION.
+    USE FOR DEBUGGING ON ALL PROCEDURES.
+D-P.
+    CONTINUE.
+END DECLARATIVES.
+MAIN-S SECTION.
+MAIN-P.
+    STOP WS-STOP-ID.
+    GOBACK.
+";
+    for dial in [
+        Dialect::Cobol60,
+        Dialect::Cobol61,
+        Dialect::Cobol61Extended,
+        Dialect::Cobol65,
+        Dialect::Cobol68,
+        Dialect::Cobol74,
+    ] {
+        let mut dcfg = DialectConfig::for_dialect(dial);
+        dcfg.feature_rules
+            .insert(String::from("use-for-debugging"), FeatureDisposition::Error);
+        let sink = lower_free_with_cfg("era_sema.cob", era_src, &dcfg)?;
+        ensure_cond(sink.has_errors(), "expected era non-conformance errors")?;
+    }
+
+    let mut gnu_vsam_err = DialectConfig::for_dialect(Dialect::Gnu);
+    gnu_vsam_err
+        .feature_rules
+        .insert(String::from("vsam-status"), FeatureDisposition::Error);
+    let sink_gnu = lower_free_with_cfg("gnu_vsam_err.cob", era_src, &gnu_vsam_err)?;
+    ensure_cond(sink_gnu.has_errors(), "expected vendor vsam-status error")
+}

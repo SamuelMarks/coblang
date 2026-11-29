@@ -1,5 +1,6 @@
-//! End-to-end matrix verification for `09A` Section 3: all 11 `Dialect` profiles,
-//! all 7 `CompilationMode`s, and all 5 `OptimizationLevel`s.
+//! End-to-end matrix verification for `09A` Section 3: all 17 `Dialect` profiles (including all
+//! 10 CODASYL/ANSI/ISO standards `COBOL-60` through `COBOL-2023`), all 7 `CompilationMode`s,
+//! and all 5 `OptimizationLevel`s.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -101,7 +102,7 @@ fn run_native_bin(bin_path: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&run.stdout).into_owned())
 }
 
-/// Verifies all 11 `Dialect` profiles and CLI flag aliases compile and execute end-to-end.
+/// Verifies all 17 `Dialect` profiles (including all 10 COBOL standards) and CLI flag aliases compile and execute end-to-end.
 #[test]
 fn section3_all_11_dialects_compile_and_execute_e2e() -> Result<()> {
     let src = "
@@ -119,10 +120,26 @@ PROCEDURE DIVISION.
 ";
     let dialect_cases: &[(&str, &[&str])] = &[
         ("default", &["-std=default"]),
+        ("cobol60", &["-std=cobol60"]),
+        ("cobol_60", &["-std=cobol-60"]),
+        ("cobol61", &["-std=cobol61"]),
+        ("cobol_61", &["-std=cobol-61"]),
+        ("cobol61ext", &["-std=cobol61ext"]),
+        ("cobol_61_extended", &["-std=cobol-61-extended"]),
+        ("cobol65", &["-std=cobol65"]),
+        ("cobol_65", &["-std=cobol-65"]),
+        ("cobol68", &["-std=cobol68"]),
+        ("cobol_68", &["-std=cobol-68"]),
+        ("cobol74", &["-std=cobol74"]),
+        ("cobol_74", &["-std=cobol-74"]),
         ("cobol85", &["-std=cobol85"]),
+        ("cobol_85", &["-std=cobol-85"]),
         ("cobol2002", &["-std=cobol2002"]),
+        ("cobol_2002", &["-std=cobol-2002"]),
         ("cobol2014", &["-std=cobol2014"]),
+        ("cobol_2014", &["-std=cobol-2014"]),
         ("cobol2023", &["-std=cobol2023"]),
+        ("cobol_2023", &["-std=cobol-2023"]),
         ("iso_alias", &["-dialect", "iso"]),
         ("gnu_std", &["-std=gnu"]),
         ("gnu_dialect", &["-dialect", "gnu"]),
@@ -375,6 +392,91 @@ PROCEDURE DIVISION.
         } else {
             baseline_out = Some(out);
         }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Verifies era-authentic fixed-format programs compile and execute natively across historical standards
+/// (`COBOL-60`, `COBOL-61`, `COBOL-61 Extended`, `COBOL-65`, `COBOL-68`, `COBOL-74`, `COBOL-85`, `COBOL-2002`, `COBOL-2014`, `COBOL-2023`).
+#[test]
+fn section3_all_10_cobol_standards_historical_features_e2e() -> Result<()> {
+    let dir = make_tmp_dir("era10")?;
+
+    let cob60_src = "\
+000100 IDENTIFICATION DIVISION.
+000200 PROGRAM-ID. C60DEMO.
+000300 AUTHOR. CODASYL-1960.
+000400 DATA DIVISION.
+000500 WORKING-STORAGE SECTION.
+000600 01 WS-A PIC 99 VALUE 25.
+000700 01 WS-B PIC 99 VALUE 10.
+000800 01 WS-TXT PIC X(4) VALUE 'A1A2'.
+000900 CONSTANT SECTION.
+001000 01 K-TAG PIC X(3) VALUE 'C60'.
+001100 PROCEDURE DIVISION.
+001200 P-COMMENT.
+001300     NOTE THIS WHOLE PARAGRAPH IS IGNORED BY COBOL-60.
+001400 P-RUN.
+001500     EXAMINE WS-TXT REPLACING ALL 'A' BY 'B'.
+001600     IF WS-A EXCEEDS WS-B AND WS-A UNEQUAL TO 0
+001700         DISPLAY K-TAG ':' WS-TXT
+001800     OTHERWISE
+001900         DISPLAY 'BAD'.
+002000     STOP RUN.
+";
+    fs::write(dir.join("c60.cob"), cob60_src)?;
+    for (std_flag, tag) in [
+        ("-std=cobol-60", "60"),
+        ("-std=cobol-61", "61"),
+        ("-std=cobol-61-extended", "61e"),
+        ("-std=cobol-65", "65"),
+    ] {
+        let bin = format!("c_{tag}.bin");
+        let (rc, _, err) = invoke_driver(
+            DriverFlavor::Coblang,
+            &["-x", std_flag, "c60.cob", "-o", &bin],
+            &dir,
+        );
+        assert_eq!(rc, 0, "`{std_flag}` failed: {err}");
+        assert_eq!(run_native_bin(&dir.join(&bin))?.trim(), "C60:B1B2");
+    }
+
+    let cob68_74_src = "\
+000100 IDENTIFICATION DIVISION.
+000200 PROGRAM-ID. C74DEMO.
+000300 DATA DIVISION.
+000400 WORKING-STORAGE SECTION.
+000500 01 G-TBL.
+000600    05 FILLER PIC X(2) VALUE 'K1'.
+000700    05 FILLER PIC X(2) VALUE 'K2'.
+000800 01 TBL REDEFINES G-TBL.
+000900    05 ITEM OCCURS 2 INDEXED BY IDX PIC X(2).
+001000 PROCEDURE DIVISION.
+001100 P-MAIN.
+001200     SET IDX TO 1.
+001300     SEARCH ITEM
+001400         WHEN ITEM(IDX) = 'K2' DISPLAY 'FOUND:' ITEM(IDX).
+001500     STOP RUN.
+";
+    fs::write(dir.join("c74.cob"), cob68_74_src)?;
+    for (std_flag, tag) in [
+        ("-std=cobol-68", "68"),
+        ("-std=cobol-74", "74"),
+        ("-std=cobol-85", "85"),
+        ("-std=cobol-2002", "02"),
+        ("-std=cobol-2014", "14"),
+        ("-std=cobol-2023", "23"),
+    ] {
+        let bin = format!("s_{tag}.bin");
+        let (rc, _, err) = invoke_driver(
+            DriverFlavor::Coblang,
+            &["-x", "-fixed", std_flag, "c74.cob", "-o", &bin],
+            &dir,
+        );
+        assert_eq!(rc, 0, "`{std_flag}` failed: {err}");
+        assert_eq!(run_native_bin(&dir.join(&bin))?.trim(), "FOUND:K2");
     }
 
     let _ = fs::remove_dir_all(&dir);

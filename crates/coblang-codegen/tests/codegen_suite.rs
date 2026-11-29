@@ -281,6 +281,15 @@ fn linker_executable_shared_module_and_error_paths() -> Result<()> {
         fake_rt_dir
     );
 
+    let dist_prefix = dir.join("distpkg");
+    fs::create_dir_all(dist_prefix.join("bin"))?;
+    fs::create_dir_all(dist_prefix.join("lib"))?;
+    fs::write(dist_prefix.join("lib/libcoblang_rt.a"), b"stub")?;
+    assert_eq!(
+        locate_runtime_lib_dir(None, Some(&dist_prefix.join("bin/coblang")), &[])?,
+        dist_prefix.join("lib")
+    );
+
     let exe_path = std::env::current_exe()?;
     let real_rt_dir = locate_runtime_lib_dir(None, Some(&exe_path), &[])?;
 

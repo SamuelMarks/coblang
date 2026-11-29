@@ -46,7 +46,7 @@ repos:
       - id: cargo-build
         name: Build workspace (cargo build)
         description: Builds all workspace library, binary, and test targets.
-        entry: cargo build --workspace --all-targets --locked
+        entry: bash -c 'if [[ -z "${MLIR_SYS_200_PREFIX:-}" ]]; then for d in /opt/homebrew/opt/llvm@20 /usr/local/opt/llvm@20 /usr/lib/llvm-20; do [[ -d "$d" ]] && export MLIR_SYS_200_PREFIX="$d" && break; done; fi; [[ -n "${MLIR_SYS_200_PREFIX:-}" ]] && export LLVM_SYS_201_PREFIX="${LLVM_SYS_201_PREFIX:-$MLIR_SYS_200_PREFIX}" TABLEGEN_200_PREFIX="${TABLEGEN_200_PREFIX:-$MLIR_SYS_200_PREFIX}"; for b in /opt/homebrew/lib /usr/local/lib; do [[ -d "$b" && ":${LIBRARY_PATH:-}:" != *":$b:"* ]] && export LIBRARY_PATH="$b${LIBRARY_PATH:+:$LIBRARY_PATH}"; done; cargo build --workspace --all-targets --locked'
         language: system
         pass_filenames: false
         always_run: true
@@ -62,7 +62,7 @@ repos:
       - id: cargo-test
         name: Test workspace & ported suite ratchet (cargo test)
         description: Runs all unit/integration tests and the 2,527-test conformance ratchet.
-        entry: bash -c 'cargo test --workspace --all-targets --locked && cargo run --quiet --locked -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet -j 8'
+        entry: bash -c 'if [[ -z "${MLIR_SYS_200_PREFIX:-}" ]]; then for d in /opt/homebrew/opt/llvm@20 /usr/local/opt/llvm@20 /usr/lib/llvm-20; do [[ -d "$d" ]] && export MLIR_SYS_200_PREFIX="$d" && break; done; fi; [[ -n "${MLIR_SYS_200_PREFIX:-}" ]] && export LLVM_SYS_201_PREFIX="${LLVM_SYS_201_PREFIX:-$MLIR_SYS_200_PREFIX}" TABLEGEN_200_PREFIX="${TABLEGEN_200_PREFIX:-$MLIR_SYS_200_PREFIX}"; for b in /opt/homebrew/lib /usr/local/lib; do [[ -d "$b" && ":${LIBRARY_PATH:-}:" != *":$b:"* ]] && export LIBRARY_PATH="$b${LIBRARY_PATH:+:$LIBRARY_PATH}"; done; cargo test --workspace --all-targets --locked && cargo build --quiet --locked -p coblang-rt-abi --lib && cargo build --quiet --locked -p coblang-scaffold-driver --bin cobcrun-shim && cargo run --quiet --locked -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet -j 8'
         language: system
         pass_filenames: false
         always_run: true

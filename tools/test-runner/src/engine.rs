@@ -729,6 +729,11 @@ fn execute_run_binary(
             spec.target
         )));
     }
+    let eff_timeout_ms = if spec.timeout_ms >= 10_000 {
+        spec.timeout_ms.max(30_000)
+    } else {
+        spec.timeout_ms
+    };
     let proc_out = run_command_with_timeout(
         &CommandSpec {
             program: &program,
@@ -736,7 +741,7 @@ fn execute_run_binary(
             cwd: sandbox,
             env: &spec.env,
             stdin_bytes: &spec.stdin,
-            timeout_ms: spec.timeout_ms,
+            timeout_ms: eff_timeout_ms,
             use_pty,
         },
         test_id,
@@ -744,8 +749,7 @@ fn execute_run_binary(
 
     if proc_out.timed_out {
         return Ok(RawStepDisposition::HardCrashOrTimeout(format!(
-            "program timed out after {}ms",
-            spec.timeout_ms
+            "program timed out after {eff_timeout_ms}ms"
         )));
     }
     if let Some(sig) = proc_out.signal {

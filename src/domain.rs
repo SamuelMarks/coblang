@@ -113,13 +113,25 @@ impl SourceFormat {
 pub enum Dialect {
     /// Default compiler dialect profile.
     Default,
-    /// ANS X3.23-1985 / ISO 1989:1985 COBOL-85 standard.
+    /// CODASYL April 1960 initial COBOL specification (`cobol60`).
+    Cobol60,
+    /// CODASYL 1961 revised COBOL specification (`cobol61`).
+    Cobol61,
+    /// CODASYL 1962 COBOL-61 Extended specification (`cobol61ext`, adding `SORT` and `REPORT WRITER`).
+    Cobol61Extended,
+    /// CODASYL 1965 COBOL edition (`cobol65`, adding table handling/`SEARCH` and mass storage).
+    Cobol65,
+    /// ANS X3.23-1968 USA Standard COBOL (`cobol68`).
+    Cobol68,
+    /// ANS X3.23-1974 / ISO 1989:1978 COBOL-74 standard (`cobol74`).
+    Cobol74,
+    /// ANS X3.23-1985 / ISO 1989:1985 COBOL-85 standard (`cobol85`).
     Cobol85,
-    /// ISO/IEC 1989:2002 standard.
+    /// ISO/IEC 1989:2002 standard (`cobol2002`).
     Cobol2002,
-    /// ISO/IEC 1989:2014 standard.
+    /// ISO/IEC 1989:2014 standard (`cobol2014`).
     Cobol2014,
-    /// ISO/IEC 1989:2023 standard (`iso` in `gcobol`).
+    /// ISO/IEC 1989:2023 standard (`cobol2023` / `iso` in `gcobol`).
     Cobol2023,
     /// IBM Enterprise COBOL compatibility dialect.
     Ibm,
@@ -136,11 +148,65 @@ pub enum Dialect {
 }
 
 impl Dialect {
+    /// Complete ordered slice of every supported [`Dialect`] variant (`17` profiles, including all `10` CODASYL/ANSI/ISO standards).
+    pub const ALL: &'static [Self] = &[
+        Self::Default,
+        Self::Cobol60,
+        Self::Cobol61,
+        Self::Cobol61Extended,
+        Self::Cobol65,
+        Self::Cobol68,
+        Self::Cobol74,
+        Self::Cobol85,
+        Self::Cobol2002,
+        Self::Cobol2014,
+        Self::Cobol2023,
+        Self::Ibm,
+        Self::MicroFocus,
+        Self::Gnu,
+        Self::Bs2000,
+        Self::Acu,
+        Self::XOpen,
+    ];
+
+    /// Returns `true` when `self` is a pre-COBOL-85 historical CODASYL/ANSI standard (`COBOL-60` through `COBOL-74`).
+    #[must_use]
+    pub const fn is_pre_cobol85(self) -> bool {
+        matches!(
+            self,
+            Self::Cobol60
+                | Self::Cobol61
+                | Self::Cobol61Extended
+                | Self::Cobol65
+                | Self::Cobol68
+                | Self::Cobol74
+        )
+    }
+
+    /// Returns `true` when `self` is `COBOL-85` or an earlier CODASYL/ANSI standard (`COBOL-60` through `COBOL-85`).
+    #[must_use]
+    pub const fn is_cobol85_or_earlier(self) -> bool {
+        self.is_pre_cobol85() || matches!(self, Self::Cobol85)
+    }
+
+    /// Returns `true` when `self` is one of the 10 formal CODASYL/ANSI/ISO standards (`COBOL-60` through `COBOL-2023`).
+    #[must_use]
+    pub const fn is_standard_cobol(self) -> bool {
+        self.is_cobol85_or_earlier()
+            || matches!(self, Self::Cobol2002 | Self::Cobol2014 | Self::Cobol2023)
+    }
+
     /// Returns the canonical manifest token for this dialect.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Default => "default",
+            Self::Cobol60 => "cobol60",
+            Self::Cobol61 => "cobol61",
+            Self::Cobol61Extended => "cobol61ext",
+            Self::Cobol65 => "cobol65",
+            Self::Cobol68 => "cobol68",
+            Self::Cobol74 => "cobol74",
             Self::Cobol85 => "cobol85",
             Self::Cobol2002 => "cobol2002",
             Self::Cobol2014 => "cobol2014",
@@ -159,6 +225,12 @@ impl Dialect {
     pub const fn display_label(self) -> &'static str {
         match self {
             Self::Default | Self::Gnu => "GnuCOBOL",
+            Self::Cobol60 => "COBOL-60",
+            Self::Cobol61 => "COBOL-61",
+            Self::Cobol61Extended => "COBOL-61 Extended",
+            Self::Cobol65 => "COBOL-65",
+            Self::Cobol68 => "COBOL-68",
+            Self::Cobol74 => "COBOL-74",
             Self::Cobol85 => "COBOL 85",
             Self::Cobol2002 => "COBOL 2002",
             Self::Cobol2014 => "COBOL 2014",
@@ -183,10 +255,18 @@ impl Dialect {
     pub fn from_cli_name(name: &str) -> Result<Self> {
         match name {
             "default" => Ok(Self::Default),
+            "cobol60" | "cobol-60" => Ok(Self::Cobol60),
+            "cobol61" | "cobol-61" => Ok(Self::Cobol61),
+            "cobol61ext" | "cobol-61-ext" | "cobol61-extended" | "cobol-61-extended" => {
+                Ok(Self::Cobol61Extended)
+            }
+            "cobol65" | "cobol-65" => Ok(Self::Cobol65),
+            "cobol68" | "cobol-68" => Ok(Self::Cobol68),
+            "cobol74" | "cobol-74" => Ok(Self::Cobol74),
             "cobol85" | "cobol-85" => Ok(Self::Cobol85),
-            "cobol2002" => Ok(Self::Cobol2002),
-            "cobol2014" => Ok(Self::Cobol2014),
-            "cobol2023" | "iso" => Ok(Self::Cobol2023),
+            "cobol2002" | "cobol-2002" => Ok(Self::Cobol2002),
+            "cobol2014" | "cobol-2014" => Ok(Self::Cobol2014),
+            "cobol2023" | "cobol-2023" | "iso" => Ok(Self::Cobol2023),
             "ibm" | "ibm-strict" | "mvs" | "mvs-strict" => Ok(Self::Ibm),
             "mf" | "mf-strict" | "gcos" | "gcos-strict" | "realia" | "realia-strict" => {
                 Ok(Self::MicroFocus)

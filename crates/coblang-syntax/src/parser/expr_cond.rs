@@ -1729,7 +1729,10 @@ impl Parser<'_> {
             | TokenKind::Gt
             | TokenKind::Ge => true,
             TokenKind::Word { sym, .. } => {
-                matches!(self.sym_str(sym), "EQUAL" | "EQUALS" | "GREATER" | "LESS")
+                let w = self.sym_str(sym);
+                matches!(w, "EQUAL" | "EQUALS" | "GREATER" | "LESS")
+                    || (self.dialect.base_dialect.is_pre_cobol85()
+                        && matches!(w, "EXCEEDS" | "UNEQUAL"))
             }
             _ => false,
         }
@@ -1907,6 +1910,11 @@ impl Parser<'_> {
         if self.consume_word("EQUAL") || self.consume_word("EQUALS") {
             let _ = self.consume_word("TO");
             Some(RelOp::Eq)
+        } else if self.dialect.base_dialect.is_pre_cobol85() && self.consume_word("EXCEEDS") {
+            Some(RelOp::Gt)
+        } else if self.dialect.base_dialect.is_pre_cobol85() && self.consume_word("UNEQUAL") {
+            let _ = self.consume_word("TO");
+            Some(RelOp::Ne)
         } else if self.consume_word("GREATER") {
             let _ = self.consume_word("THAN");
             if self.consume_word("OR") {

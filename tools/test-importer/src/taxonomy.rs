@@ -60,7 +60,16 @@ pub const fn map_dialect_tag(dialect: Dialect) -> Option<FeatureTag> {
         Dialect::Ibm => Some(FeatureTag::DialectIbm),
         Dialect::MicroFocus => Some(FeatureTag::DialectMf),
         Dialect::Gnu => Some(FeatureTag::DialectGnucobol),
-        Dialect::Default | Dialect::Bs2000 | Dialect::Acu | Dialect::XOpen => None,
+        Dialect::Default
+        | Dialect::Cobol60
+        | Dialect::Cobol61
+        | Dialect::Cobol61Extended
+        | Dialect::Cobol65
+        | Dialect::Cobol68
+        | Dialect::Cobol74
+        | Dialect::Bs2000
+        | Dialect::Acu
+        | Dialect::XOpen => None,
     }
 }
 

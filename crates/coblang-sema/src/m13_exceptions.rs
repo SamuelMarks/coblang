@@ -672,18 +672,7 @@ fn collect_ec_declarative_rule(
 ///
 /// * `dialect` - Active [`coblang_diag::DialectConfig`].
 fn debugging_dialect_label(dialect: &coblang_diag::DialectConfig) -> &'static str {
-    match dialect.base_dialect {
-        Dialect::Cobol85 => "COBOL 85",
-        Dialect::Cobol2002 => "COBOL 2002",
-        Dialect::Cobol2014 => "COBOL 2014",
-        Dialect::Cobol2023 => "COBOL 2023",
-        Dialect::Acu => "ACUCOBOL-GT",
-        Dialect::Ibm => "IBM COBOL",
-        Dialect::MicroFocus => "Micro Focus COBOL",
-        Dialect::Bs2000 => "BS2000 COBOL",
-        Dialect::XOpen => "X/Open COBOL",
-        Dialect::Default | Dialect::Gnu => "GnuCOBOL",
-    }
+    dialect.base_dialect.display_label()
 }
 
 /// Emits dialect obsolescence or strict non-conformance diagnostics for `USE FOR DEBUGGING` (`syn_misc/0094`).

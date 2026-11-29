@@ -125,6 +125,36 @@ def collect_preceding_docs(lines: Sequence[str], index: int) -> tuple[str, bool]
     return chr(10).join(reversed(doc_lines)), has_test_attr
 
 
+def build_cargo_env() -> dict[str, str]:
+    """Builds a subprocess environment with auto-detected LLVM 20 and Homebrew library paths.
+
+    Returns:
+        Environment dictionary suitable for `cargo` and `cargo-llvm-cov` invocations.
+    """
+    env = dict(os.environ)
+    if not env.get("MLIR_SYS_200_PREFIX"):
+        for candidate in (
+            "/opt/homebrew/opt/llvm@20",
+            "/usr/local/opt/llvm@20",
+            "/usr/lib/llvm-20",
+        ):
+            if pathlib.Path(candidate).is_dir():
+                env["MLIR_SYS_200_PREFIX"] = candidate
+                break
+    mlir_prefix = env.get("MLIR_SYS_200_PREFIX", "")
+    if mlir_prefix:
+        env.setdefault("LLVM_SYS_201_PREFIX", mlir_prefix)
+        env.setdefault("TABLEGEN_200_PREFIX", mlir_prefix)
+
+    lib_parts = [p for p in env.get("LIBRARY_PATH", "").split(":") if p]
+    for brew_lib in ("/opt/homebrew/lib", "/usr/local/lib"):
+        if pathlib.Path(brew_lib).is_dir() and brew_lib not in lib_parts:
+            lib_parts.insert(0, brew_lib)
+    if lib_parts:
+        env["LIBRARY_PATH"] = ":".join(lib_parts)
+    return env
+
+
 def count_compiler_missing_doc_warnings(root: pathlib.Path) -> int:
     """Counts compiler/Clippy missing-documentation diagnostics across the workspace.
 
@@ -145,6 +175,7 @@ def count_compiler_missing_doc_warnings(root: pathlib.Path) -> int:
             "--quiet",
         ],
         cwd=root,
+        env=build_cargo_env(),
         capture_output=True,
         text=True,
         check=False,
@@ -327,11 +358,12 @@ def compute_test_coverage(root: pathlib.Path) -> tuple[int, int]:
     Returns:
         Tuple of `(covered_points, total_points)` summed across functions, lines, and branches.
     """
-    env = dict(os.environ)
+    env = build_cargo_env()
     if "CARGO_LLVM_COV_TARGET_DIR" not in env:
         meta = subprocess.run(
             ["cargo", "metadata", "--format-version", "1", "--no-deps"],
             cwd=root,
+            env=env,
             capture_output=True,
             text=True,
             check=True,

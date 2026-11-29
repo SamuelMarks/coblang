@@ -144,7 +144,27 @@ fn repetition_expansion_and_max_length_safeguards() {
     assert!(s_ov4.has_errors());
     assert_eq!(ov4.display_len, 65_535);
 
-    // Raw character-string length cap in COBOL-85 (50) vs COBOL-2023 (255).
+    // Raw character-string length cap in pre-COBOL-85 (30), COBOL-85 (50), COBOL-2002 (63), and COBOL-2023 (255).
+    let d60 = DialectConfig::for_dialect(Dialect::Cobol60);
+    let mut s60_ok = DiagnosticSink::new(WarningPolicy::new(), 20);
+    let _ = parse_picture_string(
+        &"X".repeat(30),
+        dummy_span(),
+        PictureContext::default(),
+        &d60,
+        &mut s60_ok,
+    );
+    assert!(!s60_ok.has_errors());
+    let mut s60_err = DiagnosticSink::new(WarningPolicy::new(), 20);
+    let _ = parse_picture_string(
+        &"X".repeat(31),
+        dummy_span(),
+        PictureContext::default(),
+        &d60,
+        &mut s60_err,
+    );
+    assert!(s60_err.has_errors());
+
     let d85 = DialectConfig::for_dialect(Dialect::Cobol85);
     let mut s85_ok = DiagnosticSink::new(WarningPolicy::new(), 20);
     let _ = parse_picture_string(

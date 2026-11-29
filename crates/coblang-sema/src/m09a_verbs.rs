@@ -122,12 +122,10 @@ fn emit_stop_obsolete_diagnostics(
     next_tok_span: SourceSpan,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
-    let dialect_lbl = match ctx.dialect.base_dialect {
-        coblang_common::Dialect::Cobol85 => "COBOL 85",
-        coblang_common::Dialect::Cobol2002 => "COBOL 2002",
-        coblang_common::Dialect::Cobol2014 => "COBOL 2014",
-        coblang_common::Dialect::Cobol2023 => "COBOL 2023",
-        _ => "GnuCOBOL",
+    let dialect_lbl = if ctx.dialect.base_dialect.is_standard_cobol() {
+        ctx.dialect.base_dialect.display_label()
+    } else {
+        "GnuCOBOL"
     };
     if matches!(op_hir, HirExpr::Place(_)) {
         let disp = ctx

@@ -4414,9 +4414,16 @@ fn check_renames_target_level(
         return;
     }
     let default_disp = match ctx.dialect.base_dialect {
-        Dialect::Cobol85 | Dialect::Cobol2002 | Dialect::Cobol2014 | Dialect::Cobol2023 => {
-            coblang_diag::FeatureDisposition::Unconformable
-        }
+        Dialect::Cobol60
+        | Dialect::Cobol61
+        | Dialect::Cobol61Extended
+        | Dialect::Cobol65
+        | Dialect::Cobol68
+        | Dialect::Cobol74
+        | Dialect::Cobol85
+        | Dialect::Cobol2002
+        | Dialect::Cobol2014
+        | Dialect::Cobol2023 => coblang_diag::FeatureDisposition::Unconformable,
         Dialect::Gnu
         | Dialect::Default
         | Dialect::MicroFocus

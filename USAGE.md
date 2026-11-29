@@ -14,7 +14,10 @@ brew install llvm@20 zstd
 export MLIR_SYS_200_PREFIX="$(brew --prefix llvm@20)"
 export LLVM_SYS_201_PREFIX="$(brew --prefix llvm@20)"
 export TABLEGEN_200_PREFIX="$(brew --prefix llvm@20)"
+export LIBRARY_PATH="$(brew --prefix)/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 ```
+
+> **Tip**: `.cargo/config.toml` already passes `-L native=/opt/homebrew/lib` (`aarch64-apple-darwin`) and `-L native=/usr/local/lib` (`x86_64-apple-darwin`) so `melior-macro` and `mlir-sys` resolve Homebrew's `libzstd` during standard `cargo` commands; exporting `LIBRARY_PATH` preserves that search path even when custom `RUSTFLAGS` override `.cargo/config.toml`.
 
 ### Ubuntu / Debian (`apt.llvm.org`)
 ```bash
@@ -105,10 +108,16 @@ coblang -fsyntax-only -t report_narrow.lst -T report_wide.lst --tlines=60 ledger
 | Flag | Description |
 | :--- | :--- |
 | `-std=default` | Default `coblang` / GnuCOBOL-compatible permissive mode |
-| `-std=cobol85` | Strict ANSI X3.23-1985 / ISO 1989:1985 (`nist85` profile) |
-| `-std=cobol2002` | ISO/IEC 1989:2002 standard profile |
-| `-std=cobol2014` | ISO/IEC 1989:2014 standard profile |
-| `-std=cobol2023`, `-dialect iso` | ISO/IEC 1989:2023 standard profile |
+| `-std=cobol60`, `-std=cobol-60` | CODASYL April 1960 initial COBOL specification |
+| `-std=cobol61`, `-std=cobol-61` | CODASYL 1961 revised COBOL specification |
+| `-std=cobol61ext`, `-std=cobol-61-extended` | CODASYL 1962 COBOL-61 Extended (`SORT` & `REPORT WRITER`) |
+| `-std=cobol65`, `-std=cobol-65` | CODASYL 1965 COBOL edition (`SEARCH` / table indexing & mass storage) |
+| `-std=cobol68`, `-std=cobol-68` | ANS X3.23-1968 USA Standard COBOL |
+| `-std=cobol74`, `-std=cobol-74` | ANS X3.23-1974 / ISO 1989:1978 COBOL-74 (`INSPECT`, `STRING`, `UNSTRING`, `MERGE`) |
+| `-std=cobol85`, `-std=cobol-85` | Strict ANSI X3.23-1985 / ISO 1989:1985 (`nist85` profile) |
+| `-std=cobol2002`, `-std=cobol-2002` | ISO/IEC 1989:2002 standard profile |
+| `-std=cobol2014`, `-std=cobol-2014` | ISO/IEC 1989:2014 standard profile |
+| `-std=cobol2023`, `-std=cobol-2023`, `-dialect iso` | ISO/IEC 1989:2023 standard profile |
 | `-std=gnu`, `-dialect gnu` | GnuCOBOL extended dialect |
 | `-std=ibm`, `-std=mvs`, `-std=ibm-strict`, `-dialect ibm` | IBM Enterprise COBOL compatibility profile |
 | `-std=mf`, `-std=mf-strict`, `-dialect mf` | Micro Focus COBOL compatibility profile |

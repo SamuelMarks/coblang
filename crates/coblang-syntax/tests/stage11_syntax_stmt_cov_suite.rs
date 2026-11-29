@@ -485,3 +485,211 @@ END PROGRAM SE1.
     )?;
     Ok(())
 }
+
+/// Preprocesses, lexes, and parses `src`, returning both [`CompilationGroup`] and [`DiagnosticSink`].
+///
+/// # Arguments
+///
+/// * `src` - Synthetic COBOL source text.
+/// * `fmt` - Active [`SourceFormat`].
+/// * `dialect` - Active [`DialectConfig`].
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
+fn run_src_with_sink(
+    src: &str,
+    fmt: SourceFormat,
+    dialect: &DialectConfig,
+) -> Result<(CompilationGroup, DiagnosticSink)> {
+    let mem = InMemoryCopybookResolver::new();
+    let pp_cfg = PreprocessConfig {
+        initial_format: fmt,
+        dialect_config: dialect,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &mem,
+    };
+    let mut sm = SourceMap::new();
+    let mut pol = WarningPolicy::new();
+    pol.apply_cli_flag("-Wall")?;
+    let mut sink = DiagnosticSink::new(pol, 2048);
+    let unit = preprocess_source_file(
+        "era11.cob",
+        Path::new("."),
+        src,
+        &pp_cfg,
+        &mut sm,
+        &mut sink,
+    )?;
+    let mut interner = SymbolInterner::new();
+    let grp = parse_preprocessed_unit(&unit, dialect, &mut interner, &mut sink)?;
+    Ok((grp, sink))
+}
+
+/// Covers pre-COBOL-85 (`COBOL-60`..=`COBOL-74`) syntax features: `CONSTANT SECTION`, `NOTE`,
+/// `IF ... OTHERWISE`, `EXCEEDS`/`UNEQUAL`, segment priorities, comment paragraphs, and era feature gates.
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
+#[test]
+fn cover_pre_cobol85_era_syntax_features_and_gates() -> Result<()> {
+    let c60 = DialectConfig::for_dialect(Dialect::Cobol60);
+    let c60_ok = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. ERA60OK.
+AUTHOR. CODASYL.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F1 ASSIGN TO 'f1.dat'.
+DATA DIVISION.
+FILE SECTION.
+FD F1.
+01 R1 PIC X(4).
+WORKING-STORAGE SECTION.
+01 A PIC 99 VALUE 10.
+01 B PIC 99 VALUE 5.
+01 S PIC X(4) VALUE 'ABCD'.
+CONSTANT SECTION.
+01 K1 PIC 99 VALUE 1.
+PROCEDURE DIVISION.
+DECLARATIVES.
+D-OK SECTION 49.
+    USE AFTER ERROR PROCEDURE ON F1.
+D-P1.
+    CONTINUE.
+END DECLARATIVES.
+S-OK SECTION 99.
+P-NOTE-PARA.
+    NOTE ENTIRE PARAGRAPH IS COMMENTARY. SECOND IGNORED SENTENCE.
+P-MAIN.
+    IF (A EXCEEDS B) OR (A UNEQUAL TO B) OR (A UNEQUAL B) OR (A GREATER THAN 0)
+        MOVE K1 TO B
+    OTHERWISE
+        MOVE 0 TO B.
+    IF A = 1 MOVE 2 TO B ELSE MOVE 3 TO B.
+    IF A = 1 MOVE 2 TO B.
+    EXAMINE S REPLACING ALL 'A' BY 'Z'.
+    NOTE INLINE SENTENCE WITH PERIOD.
+    MOVE 1 TO A.
+    NOTE INLINE SENTENCE AT EOF WITHOUT PERIOD
+";
+    let (_grp60, sink60) = run_src_with_sink(c60_ok, SourceFormat::Free, &c60)?;
+    assert!(
+        !sink60.has_errors(),
+        "unexpected COBOL-60 errors: {:?}",
+        sink60.diagnostics()
+    );
+
+    cover_pre_cobol85_era_restrictions_and_dispositions(&c60)
+}
+
+/// Covers era restriction diagnostics (`Unconformable`, `Error`, `Obsolete`, `Warning`, `Archaic`, `Ignore`),
+/// missing-header/missing-period `CONSTANT`/`REPORT SECTION`, segment bounds, and `SYMBOLIC CONSTANT`.
+///
+/// # Arguments
+///
+/// * `c60` - Base `COBOL-60` [`DialectConfig`].
+///
+/// # Errors
+///
+/// Propagates preprocessing or parser resource errors.
+fn cover_pre_cobol85_era_restrictions_and_dispositions(c60: &DialectConfig) -> Result<()> {
+    let era_restricted = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. ERAREST.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+SPECIAL-NAMES.
+    SYMBOLIC CONSTANT SYM-C IS 1.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F1 ASSIGN TO 'f1.dat'.
+    SELECT SF1 ASSIGN TO 'sf1.dat'.
+DATA DIVISION.
+FILE SECTION.
+FD F1. 01 R1 PIC X(8).
+SD SF1. 01 SR1. 05 SK1 PIC X(4).
+WORKING-STORAGE SECTION.
+01 X PIC X(8) VALUE '' .
+01 N1 PIC N(2) VALUE NC'AB'.
+01 U1 PIC X(2) VALUE U'AB'.
+01 G. 05 TBL OCCURS 2 INDEXED BY IDX PIC X.
+REPORT SECTION.
+RD RPT1.
+01 RPT-DET TYPE IS DETAIL LINE 1.
+   05 COLUMN 1 PIC X VALUE 'A'.
+PROCEDURE DIVISION.
+DECLARATIVES.
+D-BAD SECTION 50.
+    USE AFTER ERROR PROCEDURE ON F1.
+D-P.
+    CONTINUE.
+END DECLARATIVES.
+S-BAD SECTION 100.
+P1.
+    SORT SF1 ON ASCENDING KEY SK1 USING F1 GIVING F1.
+    MERGE SF1 ON ASCENDING KEY SK1 USING F1 F1 GIVING F1.
+    SEARCH TBL WHEN TBL(1) = 'A' CONTINUE.
+    INSPECT X REPLACING ALL 'A' BY 'B'.
+    STRING 'A' DELIMITED BY SIZE INTO X.
+    UNSTRING X DELIMITED BY ' ' INTO X.
+    EVALUATE X WHEN 'A' CONTINUE END-EVALUATE.
+    INITIALIZE X.
+    INITIATE RPT1.
+    GENERATE RPT-DET.
+    TERMINATE RPT1.
+    STOP RUN.
+";
+    let (_g, s_rest) = run_src_with_sink(era_restricted, SourceFormat::Free, c60)?;
+    assert!(s_rest.has_errors());
+
+    let c74 = DialectConfig::for_dialect(Dialect::Cobol74);
+    let (_g74, s74) = run_src_with_sink(
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. E74.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 S PIC X(4).\nPROCEDURE DIVISION.\nP1.\n    EXAMINE S REPLACING ALL 'A' BY 'B'.\n    NOTE DISALLOWED IN 74.\n",
+        SourceFormat::Free,
+        &c74,
+    )?;
+    assert!(s74.has_errors());
+    assert!(s74.warning_count() >= 1);
+
+    for disp in [
+        FeatureDisposition::Ignore,
+        FeatureDisposition::Warning,
+        FeatureDisposition::Archaic,
+        FeatureDisposition::Error,
+    ] {
+        let mut custom = DialectConfig::for_dialect(Dialect::Gnu);
+        custom
+            .feature_rules
+            .insert(String::from("initialize-statement"), disp);
+        custom
+            .feature_rules
+            .insert(String::from("note-statement"), FeatureDisposition::Ignore);
+        custom.feature_rules.insert(
+            String::from("symbolic-constant"),
+            FeatureDisposition::Unconformable,
+        );
+        let _ = run_src_with_sink(
+            "IDENTIFICATION DIVISION.\nPROGRAM-ID. C1.\nENVIRONMENT DIVISION.\nCONFIGURATION SECTION.\nSPECIAL-NAMES.\n    SYMBOLIC CONSTANT SC1 IS 1.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 X PIC X.\nPROCEDURE DIVISION.\nP1.\n    NOTE.\n    IF X = 'A' NOTE NOPE END-IF.\n    INITIALIZE X.\n",
+            SourceFormat::Free,
+            &custom,
+        )?;
+    }
+
+    let c2023 = DialectConfig::for_dialect(Dialect::Cobol2023);
+    let _ = run_src_with_sink(
+        "PROGRAM-ID. NOHDR.\nCONSTANT SECTION.\n01 K PIC 9 VALUE 1.\nPROCEDURE DIVISION.\n    STOP RUN.\n",
+        SourceFormat::Free,
+        c60,
+    )?;
+    let (_gnp, snp) = run_src_with_sink(
+        "IDENTIFICATION DIVISION.\nPROGRAM-ID. NOPER.\nDATA DIVISION.\nCONSTANT SECTION\n01 K PIC 9.\nREPORT SECTION\n01 R PIC 9.\nPROCEDURE DIVISION.\n    STOP RUN.\n",
+        SourceFormat::Free,
+        &c2023,
+    )?;
+    assert!(snp.has_errors());
+    Ok(())
+}

@@ -234,10 +234,27 @@ fn warning_and_builtin_conf_aliases_coverage() {
     }
     for (fname, expected) in [
         ("default.conf", Some(Dialect::Default)),
+        ("cobol60.conf", Some(Dialect::Cobol60)),
+        ("cobol-60.conf", Some(Dialect::Cobol60)),
+        ("cobol61.conf", Some(Dialect::Cobol61)),
+        ("cobol-61.conf", Some(Dialect::Cobol61)),
+        ("cobol61ext.conf", Some(Dialect::Cobol61Extended)),
+        ("cobol61-extended.conf", Some(Dialect::Cobol61Extended)),
+        ("cobol-61-extended.conf", Some(Dialect::Cobol61Extended)),
+        ("cobol65.conf", Some(Dialect::Cobol65)),
+        ("cobol-65.conf", Some(Dialect::Cobol65)),
+        ("cobol68.conf", Some(Dialect::Cobol68)),
+        ("cobol-68.conf", Some(Dialect::Cobol68)),
+        ("cobol74.conf", Some(Dialect::Cobol74)),
+        ("cobol-74.conf", Some(Dialect::Cobol74)),
         ("cobol85.conf", Some(Dialect::Cobol85)),
+        ("cobol-85.conf", Some(Dialect::Cobol85)),
         ("cobol2002.conf", Some(Dialect::Cobol2002)),
+        ("cobol-2002.conf", Some(Dialect::Cobol2002)),
         ("cobol2014.conf", Some(Dialect::Cobol2014)),
+        ("cobol-2014.conf", Some(Dialect::Cobol2014)),
         ("cobol2023.conf", Some(Dialect::Cobol2023)),
+        ("cobol-2023.conf", Some(Dialect::Cobol2023)),
         ("gnu.conf", Some(Dialect::Gnu)),
         ("ibm.conf", Some(Dialect::Ibm)),
         ("mf.conf", Some(Dialect::MicroFocus)),
@@ -390,27 +407,55 @@ fn diagnostic_sink_span_error_propagation_coverage() -> Result<()> {
     Ok(())
 }
 
-/// Exercises all 11 `Dialect` presets and `.conf` key/value/include parsing & error branches.
-#[test]
-fn dialect_config_presets_and_conf_parser_coverage() -> Result<()> {
-    let dialects = [
-        Dialect::Default,
-        Dialect::Cobol85,
-        Dialect::Cobol2002,
-        Dialect::Cobol2014,
-        Dialect::Cobol2023,
-        Dialect::Gnu,
-        Dialect::Ibm,
-        Dialect::MicroFocus,
-        Dialect::Bs2000,
-        Dialect::Acu,
-        Dialect::XOpen,
-    ];
-    for d in dialects {
+/// Verifies all 17 [`Dialect`] presets and pre-COBOL-85 era feature dispositions (`COBOL-60`..=`COBOL-74`).
+fn assert_pre_cobol85_dialect_presets() {
+    for &d in Dialect::ALL {
         let cfg = DialectConfig::for_dialect(d);
         assert_eq!(cfg.base_dialect, d);
         assert!(cfg.reserved_words.contains("MOVE"));
     }
+    assert_eq!(
+        DialectConfig::for_dialect(Dialect::Cobol60)
+            .feature_rules
+            .get("sort-statement"),
+        Some(&FeatureDisposition::Unconformable)
+    );
+    assert_eq!(
+        DialectConfig::for_dialect(Dialect::Cobol61Extended)
+            .feature_rules
+            .get("sort-statement"),
+        Some(&FeatureDisposition::Ok)
+    );
+    assert_eq!(
+        DialectConfig::for_dialect(Dialect::Cobol61Extended)
+            .feature_rules
+            .get("search-statement"),
+        Some(&FeatureDisposition::Unconformable)
+    );
+    assert_eq!(
+        DialectConfig::for_dialect(Dialect::Cobol65)
+            .feature_rules
+            .get("search-statement"),
+        Some(&FeatureDisposition::Ok)
+    );
+    assert_eq!(
+        DialectConfig::for_dialect(Dialect::Cobol68)
+            .feature_rules
+            .get("constant-section"),
+        Some(&FeatureDisposition::Unconformable)
+    );
+    assert_eq!(
+        DialectConfig::for_dialect(Dialect::Cobol74)
+            .feature_rules
+            .get("examine-statement"),
+        Some(&FeatureDisposition::Obsolete)
+    );
+}
+
+/// Exercises all 17 `Dialect` presets and `.conf` key/value/include parsing & error branches.
+#[test]
+fn dialect_config_presets_and_conf_parser_coverage() -> Result<()> {
+    assert_pre_cobol85_dialect_presets();
 
     let mut cfg = DialectConfig::for_dialect(Dialect::Cobol85);
     let conf_doc = r#"
@@ -900,6 +945,15 @@ fn stage11a_warning_error_override_display_label_and_gcos_realia_audit() -> Resu
 
     assert_eq!(Dialect::Default.display_label(), "GnuCOBOL");
     assert_eq!(Dialect::Gnu.display_label(), "GnuCOBOL");
+    assert_eq!(Dialect::Cobol60.display_label(), "COBOL-60");
+    assert_eq!(Dialect::Cobol61.display_label(), "COBOL-61");
+    assert_eq!(
+        Dialect::Cobol61Extended.display_label(),
+        "COBOL-61 Extended"
+    );
+    assert_eq!(Dialect::Cobol65.display_label(), "COBOL-65");
+    assert_eq!(Dialect::Cobol68.display_label(), "COBOL-68");
+    assert_eq!(Dialect::Cobol74.display_label(), "COBOL-74");
     assert_eq!(Dialect::Cobol85.display_label(), "COBOL 85");
     assert_eq!(Dialect::Cobol2002.display_label(), "COBOL 2002");
     assert_eq!(Dialect::Cobol2014.display_label(), "COBOL 2014");
@@ -925,7 +979,28 @@ fn stage11a_warning_error_override_display_label_and_gcos_realia_audit() -> Resu
         );
     }
     let mut cfg = DialectConfig::for_dialect(Dialect::Gnu);
-    for rw in ["gcos", "realia"] {
+    for sf in [
+        "cobol60",
+        "cobol61",
+        "cobol61ext",
+        "cobol65",
+        "cobol68",
+        "cobol74",
+        "cobol85",
+    ] {
+        cfg.apply_conf_key_value("source-format", sf, "<t>", 1)?;
+    }
+    for rw in [
+        "cobol60",
+        "cobol61",
+        "cobol61ext",
+        "cobol65",
+        "cobol68",
+        "cobol74",
+        "cobol2023",
+        "gcos",
+        "realia",
+    ] {
         cfg.apply_conf_key_value("reserved-words", rw, "<t>", 1)?;
     }
     Ok(())

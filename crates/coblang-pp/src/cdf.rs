@@ -228,18 +228,7 @@ impl CdfEnv {
 /// * `dialect` - Active [`Dialect`].
 #[must_use]
 const fn format_dialect_standard_name(dialect: Dialect) -> &'static str {
-    match dialect {
-        Dialect::Cobol85 => "COBOL 85",
-        Dialect::Cobol2002 => "COBOL 2002",
-        Dialect::Cobol2014 => "COBOL 2014",
-        Dialect::Cobol2023 => "COBOL 2023",
-        Dialect::Gnu | Dialect::Default => "GnuCOBOL",
-        Dialect::Ibm => "IBM COBOL",
-        Dialect::MicroFocus => "Micro Focus COBOL",
-        Dialect::Bs2000 => "BS2000 COBOL",
-        Dialect::Acu => "ACUCOBOL-GT",
-        Dialect::XOpen => "X/Open COBOL",
-    }
+    dialect.display_label()
 }
 
 /// Converts a raw environment string value into a [`CdfValue`].

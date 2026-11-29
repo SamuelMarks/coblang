@@ -502,7 +502,14 @@ impl Lexer<'_> {
                         FeatureDisposition::Unconformable
                     }
                 }
-                Dialect::Cobol2023 | Dialect::Bs2000 => FeatureDisposition::Ok,
+                Dialect::Cobol60
+                | Dialect::Cobol61
+                | Dialect::Cobol61Extended
+                | Dialect::Cobol65
+                | Dialect::Cobol68
+                | Dialect::Cobol74
+                | Dialect::Cobol2023
+                | Dialect::Bs2000 => FeatureDisposition::Ok,
             });
         if disp == FeatureDisposition::Obsolete
             && matches!(self.dialect.base_dialect, Dialect::Gnu | Dialect::Default)
@@ -1506,7 +1513,7 @@ impl Lexer<'_> {
     /// * `prefix` - Parsed [`StringPrefix`] of the empty literal.
     /// * `span` - Literal span.
     fn emit_zero_length_literal_diag(&mut self, prefix: StringPrefix, span: SourceSpan) {
-        let default_disp = if self.dialect.base_dialect == Dialect::Cobol85 {
+        let default_disp = if self.dialect.base_dialect.is_cobol85_or_earlier() {
             FeatureDisposition::Unconformable
         } else {
             FeatureDisposition::Ok
@@ -1553,7 +1560,7 @@ impl Lexer<'_> {
         span: SourceSpan,
     ) -> bool {
         if nc_form == NationalPrefixForm::TwoCharNc {
-            let default_nc = if self.dialect.base_dialect == Dialect::Cobol85 {
+            let default_nc = if self.dialect.base_dialect.is_cobol85_or_earlier() {
                 FeatureDisposition::Unconformable
             } else {
                 FeatureDisposition::Warning
@@ -1602,7 +1609,7 @@ impl Lexer<'_> {
             StringPrefix::Utf8U => ("utf8-literals", "`U'...'` UTF-8 literal"),
             StringPrefix::Utf8HexUX => ("hexadecimal-utf8-literals", "`UX'...'` UTF-8 hex literal"),
         };
-        let default_disp = if self.dialect.base_dialect == Dialect::Cobol85 {
+        let default_disp = if self.dialect.base_dialect.is_cobol85_or_earlier() {
             FeatureDisposition::Unconformable
         } else {
             FeatureDisposition::Ok

@@ -418,7 +418,19 @@ impl Parser<'_> {
                 String::from("unsigned integer value expected"),
             ));
         }
-        if self.dialect.base_dialect == coblang_common::Dialect::Cobol85 {
+        if self.dialect.base_dialect.is_pre_cobol85() {
+            let invalid_seg = match scope {
+                SectionScope::Declaratives => val >= 50,
+                SectionScope::MainBody => val > 99,
+            };
+            if invalid_seg {
+                self.sink.emit(coblang_diag::Diagnostic::error(
+                    coblang_diag::DiagnosticCode::E0003Syntax,
+                    Some(seg_sp),
+                    String::from("SECTION segment-number out of valid range"),
+                ));
+            }
+        } else if self.dialect.base_dialect == coblang_common::Dialect::Cobol85 {
             self.sink.emit(coblang_diag::Diagnostic::warning(
                 coblang_diag::DiagnosticCode::W0006GeneralWarning,
                 coblang_diag::WarningGroup::Obsolete,
@@ -477,7 +489,15 @@ impl Parser<'_> {
         let _ = self.consume_period();
 
         let mut sentences = Vec::new();
-        self.parse_sentences_until_header(&mut sentences)?;
+        if self.is_note_verb_enabled() && self.at_word("NOTE") {
+            let note_sp = self.current_span();
+            self.check_era_feature("note-statement", "NOTE", note_sp);
+            while !self.at_sentence_boundary() {
+                self.advance();
+            }
+        } else {
+            self.parse_sentences_until_header(&mut sentences)?;
+        }
         Ok(Paragraph {
             name,
             sentences,
@@ -596,7 +616,7 @@ impl Parser<'_> {
         let TokenKind::Word { sym, .. } = self.peek().kind else {
             return Ok(None);
         };
-        if is_block_terminator_word(self.kw_str(sym)) {
+        if self.is_active_block_terminator(self.kw_str(sym)) {
             return Ok(None);
         }
         self.tick()?;
@@ -654,6 +674,7 @@ impl Parser<'_> {
             "MERGE" => self.parse_merge_stmt(start)?,
             "MOVE" => self.parse_move_stmt(start)?,
             "MULTIPLY" => self.parse_multiply_stmt(start)?,
+            "NOTE" if self.is_note_verb_enabled() => self.parse_note_stmt(start),
             "OPEN" => self.parse_open_stmt(start),
             "PERFORM" => self.parse_perform_stmt(start)?,
             "PURGE" => self.parse_comm_purge_stmt(start)?,
@@ -1593,6 +1614,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_evaluate_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.check_era_feature("evaluate-statement", "EVALUATE", start);
         self.advance();
         let mut subjects = vec![self.parse_evaluate_subject()?];
         while self.consume_word("ALSO") {
@@ -2038,6 +2060,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_generate_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.check_era_feature("report-writer", "GENERATE", start);
         self.advance();
         let target = if let Some((s, _, _)) = self.eat_word() {
             s
@@ -2150,7 +2173,13 @@ impl Parser<'_> {
         let condition = self.parse_condition()?;
         let had_cond_err = self.sink.error_count() > errs_before;
         let _ = self.consume_word("THEN");
-        let then_body = self.parse_stmt_block(&["ELSE", "END-IF"])?;
+        let pre85 = self.dialect.base_dialect.is_pre_cobol85();
+        let stops: &[&str] = if pre85 {
+            &["ELSE", "OTHERWISE", "END-IF"]
+        } else {
+            &["ELSE", "END-IF"]
+        };
+        let then_body = self.parse_stmt_block(stops)?;
         if then_body.is_empty() {
             if had_cond_err {
                 self.emit_syntax_error(start, "IF without imperative statement");
@@ -2158,8 +2187,8 @@ impl Parser<'_> {
                 self.emit_configured_missing_statement(start, "IF");
             }
         }
-        let else_body = if self.consume_word("ELSE") {
-            self.parse_stmt_block(&["ELSE", "END-IF"])?
+        let else_body = if self.consume_word("ELSE") || (pre85 && self.consume_word("OTHERWISE")) {
+            self.parse_stmt_block(stops)?
         } else {
             Vec::new()
         };
@@ -2182,6 +2211,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_initialize_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.check_era_feature("initialize-statement", "INITIALIZE", start);
         self.advance();
         let mut targets = Vec::new();
         while !self.at_clause_boundary(&[
@@ -2296,6 +2326,7 @@ impl Parser<'_> {
     ///
     /// * `start` - Opening span of the `INITIATE` verb.
     fn parse_initiate_stmt(&mut self, start: SourceSpan) -> Stmt {
+        self.check_era_feature("report-writer", "INITIATE", start);
         self.advance();
         let mut reports = Vec::new();
         while !self.at_clause_boundary(&[])
@@ -2321,6 +2352,7 @@ impl Parser<'_> {
     fn parse_inspect_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         use crate::parser::stmt_diag::InspectScanDir;
 
+        self.check_era_feature("inspect-statement", "INSPECT", start);
         self.advance();
         let mut scan_dir = if self.consume_word("BACKWARD") {
             InspectScanDir::Backward
@@ -2743,6 +2775,23 @@ impl Parser<'_> {
         }
     }
 
+    /// Parses a CODASYL `NOTE` commentary sentence, consuming tokens until `.` or sentence boundary.
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - Opening span of the `NOTE` verb.
+    fn parse_note_stmt(&mut self, start: SourceSpan) -> Stmt {
+        self.check_era_feature("note-statement", "NOTE", start);
+        self.advance();
+        while !self.at_period() && !self.at_sentence_boundary() {
+            self.advance();
+        }
+        Stmt::Continue {
+            after_seconds: None,
+            span: start.merge(self.current_span()),
+        }
+    }
+
     /// Parses `MERGE sd-file ON KEY ... USING ... {GIVING ... | OUTPUT PROCEDURE ...}`.
     ///
     /// # Arguments
@@ -2753,6 +2802,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_merge_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.check_era_feature("merge-statement", "MERGE", start);
         self.advance();
         let sd_file = if let Some((s, _, _)) = self.eat_word() {
             s
@@ -3556,6 +3606,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_search_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.check_era_feature("search-statement", "SEARCH", start);
         self.advance();
         let mode = if self.consume_word("ALL") {
             SearchMode::BinaryAll
@@ -3796,6 +3847,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_sort_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.check_era_feature("sort-statement", "SORT", start);
         self.advance();
         let first_ref = self.parse_data_ref()?;
         let keys = self.parse_sort_merge_keys()?;
@@ -4125,6 +4177,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_string_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.check_era_feature("string-statement", "STRING", start);
         self.advance();
         let errs_before = self.sink.error_count();
         let mut groups = Vec::new();
@@ -4304,6 +4357,7 @@ impl Parser<'_> {
     ///
     /// * `start` - Opening span of the `TERMINATE` verb.
     fn parse_terminate_stmt(&mut self, start: SourceSpan) -> Stmt {
+        self.check_era_feature("report-writer", "TERMINATE", start);
         self.advance();
         let mut reports = Vec::new();
         while !self.at_clause_boundary(&[])
@@ -4417,6 +4471,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_unstring_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.check_era_feature("unstring-statement", "UNSTRING", start);
         self.advance();
         if self.at_word("DELIMITED") || self.at_word("INTO") {
             let kw = self.current_word().unwrap_or("DELIMITED");
@@ -5451,6 +5506,17 @@ impl Parser<'_> {
         is_verb_starter(Some(w))
     }
 
+    /// Returns `true` when `w` is a block/branch terminator in the active dialect (`ELSE`, `WHEN`, `END-*`, or pre-COBOL-85 `OTHERWISE`).
+    ///
+    /// # Arguments
+    ///
+    /// * `w` - Uppercase keyword string.
+    #[must_use]
+    fn is_active_block_terminator(&self, w: &str) -> bool {
+        is_block_terminator_word(w)
+            || (self.dialect.base_dialect.is_pre_cobol85() && w == "OTHERWISE")
+    }
+
     /// Returns `true` when at `.`, EOF, a contextual `stop_words` entry, a verb starter, or `END-*`.
     ///
     /// # Arguments
@@ -5461,7 +5527,7 @@ impl Parser<'_> {
         self.at_end_or_period()
             || ((self.dialect.format_variant
                 == coblang_diag::dialect_conf::SourceFormatVariant::Cobol85
-                || self.dialect.base_dialect == coblang_common::Dialect::Cobol85
+                || self.dialect.base_dialect.is_cobol85_or_earlier()
                 || self.is_explicitly_relaxed())
                 && self.at_sentence_boundary())
             || self.starts_compound_handler()
@@ -5469,7 +5535,7 @@ impl Parser<'_> {
             || self.current_word_and_sym().is_some_and(|(w, sym)| {
                 stop_words.contains(&w)
                     || self.is_active_verb_starter(w, sym)
-                    || is_block_terminator_word(w)
+                    || self.is_active_block_terminator(w)
             })
     }
 
@@ -5487,7 +5553,7 @@ impl Parser<'_> {
                 stop_words.contains(&w)
                     || (is_verb_starter_excluding_call_arg(Some(w))
                         && self.is_active_verb_starter(w, sym))
-                    || is_block_terminator_word(w)
+                    || self.is_active_block_terminator(w)
             })
     }
 
@@ -5619,7 +5685,7 @@ impl Parser<'_> {
             TokenKind::Word { sym, area, .. } => {
                 let w = self.sym_str(sym);
                 if is_verb_starter(Some(w))
-                    || is_block_terminator_word(w)
+                    || self.is_active_block_terminator(w)
                     || matches!(w, "END" | "SECTION")
                 {
                     return false;

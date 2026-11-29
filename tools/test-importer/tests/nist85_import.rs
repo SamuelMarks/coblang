@@ -84,6 +84,12 @@ ignored non-seq
         nist_program_extra_flags("IC115A"),
         vec![String::from("-Wno-goto-section")]
     );
+    for &d in coblang_common::Dialect::ALL {
+        let mapped = coblang_test_importer::taxonomy::map_dialect_tag(d);
+        if d.is_pre_cobol85() {
+            assert_eq!(mapped, None);
+        }
+    }
 
     exercise_nist_parse_errors()
 }

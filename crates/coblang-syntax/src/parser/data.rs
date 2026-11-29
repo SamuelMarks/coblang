@@ -49,6 +49,14 @@ impl Parser<'_> {
                 if self.consume_data_section_period() {
                     self.parse_storage_entries(&mut data.working_storage)?;
                 }
+            } else if self.at_word_pair("CONSTANT", "SECTION") {
+                let sec_sp = self.current_span();
+                self.advance();
+                self.advance();
+                self.check_era_feature("constant-section", "CONSTANT SECTION", sec_sp);
+                if self.consume_data_section_period() {
+                    self.parse_storage_entries(&mut data.working_storage)?;
+                }
             } else if self.consume_word_pair("LOCAL-STORAGE", "SECTION") {
                 if self.consume_data_section_period() {
                     self.parse_storage_entries(&mut data.local_storage)?;
@@ -57,7 +65,11 @@ impl Parser<'_> {
                 if self.consume_data_section_period() {
                     self.parse_storage_entries(&mut data.linkage)?;
                 }
-            } else if self.consume_word_pair("REPORT", "SECTION") {
+            } else if self.at_word_pair("REPORT", "SECTION") {
+                let sec_sp = self.current_span();
+                self.advance();
+                self.advance();
+                self.check_era_feature("report-writer", "REPORT SECTION", sec_sp);
                 if self.consume_data_section_period() {
                     self.parse_report_section(&mut data.report_section)?;
                 }
@@ -98,6 +110,7 @@ impl Parser<'_> {
             Some(
                 "FILE"
                     | "WORKING-STORAGE"
+                    | "CONSTANT"
                     | "LOCAL-STORAGE"
                     | "LINKAGE"
                     | "REPORT"
@@ -689,7 +702,7 @@ impl Parser<'_> {
             }
             if (self.dialect.format_variant
                 == coblang_diag::dialect_conf::SourceFormatVariant::Cobol85
-                || self.dialect.base_dialect == coblang_common::Dialect::Cobol85)
+                || self.dialect.base_dialect.is_cobol85_or_earlier())
                 && self.line_no_for_span(self.current_span()) > prev_line
                 && (self.peek_level_number().is_some() || self.starts_other_data_section())
             {
@@ -703,7 +716,7 @@ impl Parser<'_> {
         if !self.consume_period() {
             if self.dialect.format_variant
                 == coblang_diag::dialect_conf::SourceFormatVariant::Cobol85
-                || self.dialect.base_dialect == coblang_common::Dialect::Cobol85
+                || self.dialect.base_dialect.is_cobol85_or_earlier()
                 || self.dialect.relaxed_syntax == coblang_diag::RelaxedSyntaxMode::Relaxed
             {
                 self.emit_optional_period_warning(end_span);
@@ -2642,6 +2655,7 @@ impl Parser<'_> {
             Some(
                 "FILE"
                     | "WORKING-STORAGE"
+                    | "CONSTANT"
                     | "LOCAL-STORAGE"
                     | "LINKAGE"
                     | "REPORT"

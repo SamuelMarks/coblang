@@ -108,6 +108,7 @@ pub fn locate_runtime_lib_dir(
         for anc in exe.ancestors().skip(1).take(5) {
             candidates.push(anc.to_path_buf());
             candidates.push(anc.join("deps"));
+            candidates.push(anc.join("lib"));
             let rt_pkg_dir = anc.join("build").join("coblang-rt-abi");
             if let Ok(entries) = std::fs::read_dir(rt_pkg_dir) {
                 for entry in entries.flatten() {

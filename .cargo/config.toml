@@ -1,0 +1,9 @@
+# Platform-specific native library search paths so upstream proc-macros
+# (`melior-macro` -> `tblgen` -> `llvm-config --system-libs` -> `-lzstd`)
+# resolve Homebrew system libraries (`zstd`, `zlib`) on macOS out of the box.
+
+[target.aarch64-apple-darwin]
+rustflags = ["-L", "native=/opt/homebrew/lib"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-L", "native=/usr/local/lib"]

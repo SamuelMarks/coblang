@@ -3545,7 +3545,7 @@ fn link_compiled_objects(
     let mut object_inputs = link_objects.to_vec();
     #[cfg(not(target_os = "macos"))]
     if kind == LinkArtifactKind::Executable {
-        object_inputs.push(PathBuf::from("-Wl,-export-dynamic"));
+        object_inputs.push(PathBuf::from("-Wl,--export-dynamic"));
     }
     for lflag in &parsed.linker_flags {
         for tok in lflag.split_whitespace() {

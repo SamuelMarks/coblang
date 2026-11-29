@@ -297,6 +297,8 @@ pub struct Vt100Screen {
     col: usize,
     /// Whether terminal bell (`0x07`) was emitted since the last operator reply.
     saw_bell: bool,
+    /// Sticky flag set once `"WAIT UNTIL THE END"` is observed on the PTY stream.
+    saw_wait_until_end: bool,
     /// Active escape-sequence parser state.
     state: VtParseState,
 }
@@ -317,6 +319,7 @@ impl Vt100Screen {
             row: 0,
             col: 0,
             saw_bell: false,
+            saw_wait_until_end: false,
             state: VtParseState::Ground,
         }
     }
@@ -327,6 +330,9 @@ impl Vt100Screen {
     ///
     /// * `bytes` - Raw PTY master output slice.
     pub fn feed(&mut self, bytes: &[u8]) {
+        if String::from_utf8_lossy(bytes).contains("WAIT UNTIL THE END") {
+            self.saw_wait_until_end = true;
+        }
         for &b in bytes {
             self.step_byte(b);
         }
@@ -416,6 +422,9 @@ impl Vt100Screen {
         }
         if full_text.contains("TIMEOUT TEST") && !*did_timeout_pause {
             *did_timeout_pause = true;
+            return None;
+        }
+        if self.saw_wait_until_end && !full_text.contains("ANSWER Y OR N") {
             return None;
         }
         for &(needle, reply) in ROW_PROMPT_RULES {

@@ -200,24 +200,37 @@ fn compiler_domain_enum_roundtrips() -> Result<()> {
     }
     assert!(SourceFormat::parse_token("weird", 1).is_err());
 
-    for d in [
-        Dialect::Default,
-        Dialect::Cobol85,
-        Dialect::Cobol2002,
-        Dialect::Cobol2014,
-        Dialect::Cobol2023,
-        Dialect::Ibm,
-        Dialect::MicroFocus,
-        Dialect::Gnu,
-        Dialect::Bs2000,
-        Dialect::Acu,
-        Dialect::XOpen,
-    ] {
+    assert_eq!(Dialect::ALL.len(), 17);
+    for &d in Dialect::ALL {
         assert_eq!(Dialect::from_cli_name(d.as_str())?, d);
         assert_ne!(d.display_label(), "");
+        if d.is_pre_cobol85() {
+            assert!(d.is_cobol85_or_earlier());
+            assert!(d.is_standard_cobol());
+        }
+        if d.is_cobol85_or_earlier() {
+            assert!(d.is_standard_cobol());
+        }
     }
+    assert!(Dialect::Cobol60.is_pre_cobol85());
+    assert!(!Dialect::Cobol85.is_pre_cobol85());
+    assert!(Dialect::Cobol85.is_cobol85_or_earlier());
+    assert!(!Dialect::Cobol2002.is_cobol85_or_earlier());
+    assert!(Dialect::Cobol2023.is_standard_cobol());
+    assert!(!Dialect::Gnu.is_standard_cobol());
     for alias in [
+        "cobol-60",
+        "cobol-61",
+        "cobol-61-ext",
+        "cobol61-extended",
+        "cobol-61-extended",
+        "cobol-65",
+        "cobol-68",
+        "cobol-74",
         "cobol-85",
+        "cobol-2002",
+        "cobol-2014",
+        "cobol-2023",
         "iso",
         "ibm-strict",
         "mvs",

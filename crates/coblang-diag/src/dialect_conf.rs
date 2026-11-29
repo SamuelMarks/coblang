@@ -581,10 +581,18 @@ impl DialectConfig {
         let base = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
         match base {
             "default.conf" | "lax.conf-inc" => Some(Dialect::Default),
-            "cobol85.conf" => Some(Dialect::Cobol85),
-            "cobol2002.conf" => Some(Dialect::Cobol2002),
-            "cobol2014.conf" | "strict.conf" => Some(Dialect::Cobol2014),
-            "cobol2023.conf" => Some(Dialect::Cobol2023),
+            "cobol60.conf" | "cobol-60.conf" => Some(Dialect::Cobol60),
+            "cobol61.conf" | "cobol-61.conf" => Some(Dialect::Cobol61),
+            "cobol61ext.conf" | "cobol61-extended.conf" | "cobol-61-extended.conf" => {
+                Some(Dialect::Cobol61Extended)
+            }
+            "cobol65.conf" | "cobol-65.conf" => Some(Dialect::Cobol65),
+            "cobol68.conf" | "cobol-68.conf" => Some(Dialect::Cobol68),
+            "cobol74.conf" | "cobol-74.conf" => Some(Dialect::Cobol74),
+            "cobol85.conf" | "cobol-85.conf" => Some(Dialect::Cobol85),
+            "cobol2002.conf" | "cobol-2002.conf" => Some(Dialect::Cobol2002),
+            "cobol2014.conf" | "cobol-2014.conf" | "strict.conf" => Some(Dialect::Cobol2014),
+            "cobol2023.conf" | "cobol-2023.conf" => Some(Dialect::Cobol2023),
             "gnu.conf" => Some(Dialect::Gnu),
             "ibm.conf" | "ibm-strict.conf" | "mvs.conf" | "mvs-strict.conf" => Some(Dialect::Ibm),
             "mf.conf" | "mf-strict.conf" | "rm.conf" | "rm-strict.conf" | "realia.conf"
@@ -927,7 +935,8 @@ impl DialectConfig {
                     self.text_column = 72;
                     self.area_check = AreaCheckMode::Disabled;
                 }
-                "cobol85" => {
+                "cobol60" | "cobol61" | "cobol61ext" | "cobol65" | "cobol68" | "cobol74"
+                | "cobol85" => {
                     self.source_format_override = Some(SourceFormat::Fixed);
                     self.format_variant = SourceFormatVariant::Cobol85;
                     self.text_column = 72;
@@ -1282,9 +1291,16 @@ impl DialectConfig {
                 if !matches!(
                     lower_val,
                     "default"
+                        | "cobol60"
+                        | "cobol61"
+                        | "cobol61ext"
+                        | "cobol65"
+                        | "cobol68"
+                        | "cobol74"
                         | "cobol85"
                         | "cobol2002"
                         | "cobol2014"
+                        | "cobol2023"
                         | "cobol"
                         | "gnu"
                         | "ibm"
@@ -1712,6 +1728,7 @@ const KNOWN_CONF_FEATURE_KEYS: &[&str] = &[
     "console-is-crt",
     "constant-01",
     "constant-78",
+    "constant-section",
     "continue-after",
     "control-division",
     "data-records-clause",
@@ -1724,6 +1741,8 @@ const KNOWN_CONF_FEATURE_KEYS: &[&str] = &[
     "ebcdic-symbolic-characters",
     "eject-statement",
     "entry-statement",
+    "evaluate-statement",
+    "examine-statement",
     "filename-mapping",
     "free-redefines-position",
     "goto-entry",
@@ -1735,6 +1754,8 @@ const KNOWN_CONF_FEATURE_KEYS: &[&str] = &[
     "implicit-assign-dynamic-var",
     "incorrect-conf-sec-order",
     "init-justify",
+    "initialize-statement",
+    "inspect-statement",
     "keycompress",
     "label-records-clause",
     "length-in-data-division",
@@ -1742,6 +1763,7 @@ const KNOWN_CONF_FEATURE_KEYS: &[&str] = &[
     "listing-statements",
     "local-implies-recursive",
     "memory-size-clause",
+    "merge-statement",
     "mfcomment",
     "missing-period",
     "missing-statement",
@@ -1758,6 +1780,7 @@ const KNOWN_CONF_FEATURE_KEYS: &[&str] = &[
     "no-echo-means-secure",
     "nonnumeric-with-numeric-group-usage",
     "not-exception-before-exception",
+    "note-statement",
     "numeric-boolean",
     "numeric-pointer",
     "numeric-value-for-edited-item",
@@ -1781,22 +1804,27 @@ const KNOWN_CONF_FEATURE_KEYS: &[&str] = &[
     "relax-level-hierarchy",
     "renames-uncommon-levels",
     "report-column-plus",
+    "report-writer",
     "same-as-clause",
+    "search-statement",
     "section-segments",
     "self-call-recursive",
     "sequential-delimiters",
+    "sort-statement",
     "special-names-clause",
     "stop-error-statement",
     "stop-identifier",
     "stop-identifier-statement",
     "stop-literal",
     "stop-literal-statement",
+    "string-statement",
     "symbolic-constant",
     "sync-left-right",
     "synchronized-clause",
     "title-statement",
     "top-level-occurs-clause",
     "type-to-clause",
+    "unstring-statement",
     "usage-type",
     "use-for-debugging",
     "value-of-clause",
@@ -1832,7 +1860,13 @@ fn apply_preprocessor_feature_defaults(cfg: &mut DialectConfig, dialect: Dialect
             (FeatureDisposition::Warning, FeatureDisposition::Archaic)
         }
         Dialect::MicroFocus => (FeatureDisposition::Ok, FeatureDisposition::Ok),
-        Dialect::Cobol85
+        Dialect::Cobol60
+        | Dialect::Cobol61
+        | Dialect::Cobol61Extended
+        | Dialect::Cobol65
+        | Dialect::Cobol68
+        | Dialect::Cobol74
+        | Dialect::Cobol85
         | Dialect::Cobol2002
         | Dialect::Ibm
         | Dialect::Bs2000
@@ -1845,6 +1879,103 @@ fn apply_preprocessor_feature_defaults(cfg: &mut DialectConfig, dialect: Dialect
         .insert(String::from("define-constant-directive"), def_const);
 }
 
+/// Populates era-specific CODASYL/ANSI feature dispositions for pre-COBOL-85 dialects (`COBOL-60` through `COBOL-74`).
+///
+/// # Arguments
+///
+/// * `cfg` - Mutable [`DialectConfig`] updated in place.
+/// * `dialect` - Pre-COBOL-85 [`Dialect`] (`Cobol60`..=`Cobol74`).
+fn apply_pre_cobol85_era_rules(cfg: &mut DialectConfig, dialect: Dialect) {
+    let has_sort_report = !matches!(dialect, Dialect::Cobol60 | Dialect::Cobol61);
+    let has_search = matches!(
+        dialect,
+        Dialect::Cobol65 | Dialect::Cobol68 | Dialect::Cobol74
+    );
+    let is_cobol74 = dialect == Dialect::Cobol74;
+    let has_const_sec = matches!(
+        dialect,
+        Dialect::Cobol60 | Dialect::Cobol61 | Dialect::Cobol61Extended | Dialect::Cobol65
+    );
+    let gate = |ok: bool| {
+        if ok {
+            FeatureDisposition::Ok
+        } else {
+            FeatureDisposition::Unconformable
+        }
+    };
+    for (key, disp) in [
+        ("comment-paragraphs", FeatureDisposition::Ok),
+        ("alter-statement", FeatureDisposition::Ok),
+        ("goto-statement-without-name", FeatureDisposition::Ok),
+        ("stop-literal-statement", FeatureDisposition::Ok),
+        ("memory-size-clause", FeatureDisposition::Ok),
+        ("constant-section", gate(has_const_sec)),
+        ("note-statement", gate(!is_cobol74)),
+        (
+            "examine-statement",
+            if is_cobol74 {
+                FeatureDisposition::Obsolete
+            } else {
+                FeatureDisposition::Ok
+            },
+        ),
+        ("sort-statement", gate(has_sort_report)),
+        ("report-writer", gate(has_sort_report)),
+        ("search-statement", gate(has_search)),
+        ("inspect-statement", gate(is_cobol74)),
+        ("string-statement", gate(is_cobol74)),
+        ("unstring-statement", gate(is_cobol74)),
+        ("merge-statement", gate(is_cobol74)),
+        ("evaluate-statement", FeatureDisposition::Unconformable),
+        ("initialize-statement", FeatureDisposition::Unconformable),
+    ] {
+        let _ = cfg.feature_rules.insert(String::from(key), disp);
+    }
+}
+
+/// Applies IBM Enterprise COBOL preset overrides to `cfg`.
+///
+/// # Arguments
+///
+/// * `cfg` - Mutable [`DialectConfig`] updated in place.
+fn apply_ibm_dialect_overrides(cfg: &mut DialectConfig) {
+    cfg.max_word_length = 30;
+    cfg.area_check = AreaCheckMode::Warn;
+    cfg.binary_size = BinarySizePolicy::TwoFourEight;
+    cfg.display_sign = DisplaySignMode::Ebcdic;
+    cfg.complex_odo = OdoComplexity::ComplexAllowed;
+    cfg.odo_slide = OdoSlidePolicy::SlideVariablyLocated;
+    cfg.indirect_redefines = RedefinesChainPolicy::IndirectAllowed;
+    cfg.larger_redefines = FeatureDisposition::Warning;
+    cfg.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
+    cfg.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
+    cfg.sticky_linkage = StickyLinkageMode::Sticky;
+    cfg.perform_style = PerformReturnStyle::OsVsContinuation;
+    cfg.assign_clause = AssignClauseDefault::External;
+    cfg.pretty_display = DisplayFormatMode::GnuHardware;
+}
+
+/// Applies Micro Focus COBOL preset overrides to `cfg`.
+///
+/// # Arguments
+///
+/// * `cfg` - Mutable [`DialectConfig`] updated in place.
+fn apply_mf_dialect_overrides(cfg: &mut DialectConfig) {
+    cfg.binary_size = BinarySizePolicy::OneToEight;
+    cfg.binary_truncate = TruncationMode::NoTrunc;
+    cfg.complex_odo = OdoComplexity::ComplexAllowed;
+    cfg.indirect_redefines = RedefinesChainPolicy::IndirectAllowed;
+    cfg.larger_redefines = FeatureDisposition::Ok;
+    cfg.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
+    cfg.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
+    cfg.assign_clause = AssignClauseDefault::MicroFocus;
+    cfg.screen_section_rules = ScreenSectionRules::Mf;
+    let _ = cfg.feature_rules.insert(
+        String::from("move-noninteger-to-alphanumeric"),
+        FeatureDisposition::Warning,
+    );
+}
+
 /// Applies preset differences for each [`Dialect`] variant.
 ///
 /// # Arguments
@@ -1854,6 +1985,20 @@ fn apply_preprocessor_feature_defaults(cfg: &mut DialectConfig, dialect: Dialect
 fn apply_dialect_overrides(cfg: &mut DialectConfig, dialect: Dialect) {
     apply_preprocessor_feature_defaults(cfg, dialect);
     match dialect {
+        Dialect::Cobol60
+        | Dialect::Cobol61
+        | Dialect::Cobol61Extended
+        | Dialect::Cobol65
+        | Dialect::Cobol68
+        | Dialect::Cobol74 => {
+            cfg.area_check = AreaCheckMode::Error;
+            cfg.max_word_length = 30;
+            cfg.max_literal_length = 120;
+            cfg.max_pic_digits = 18;
+            cfg.pretty_display = DisplayFormatMode::IsoStandard;
+            cfg.larger_redefines = FeatureDisposition::Unconformable;
+            apply_pre_cobol85_era_rules(cfg, dialect);
+        }
         Dialect::Cobol85 => {
             cfg.area_check = AreaCheckMode::Error;
             cfg.max_word_length = 30;
@@ -1861,6 +2006,10 @@ fn apply_dialect_overrides(cfg: &mut DialectConfig, dialect: Dialect) {
             cfg.max_pic_digits = 18;
             cfg.pretty_display = DisplayFormatMode::IsoStandard;
             cfg.larger_redefines = FeatureDisposition::Unconformable;
+            let _ = cfg.feature_rules.insert(
+                String::from("constant-section"),
+                FeatureDisposition::Unconformable,
+            );
         }
         Dialect::Cobol2002 | Dialect::Cobol2014 | Dialect::Cobol2023 => {
             cfg.max_word_length = 63;
@@ -1869,6 +2018,10 @@ fn apply_dialect_overrides(cfg: &mut DialectConfig, dialect: Dialect) {
             cfg.larger_redefines = FeatureDisposition::Error;
             cfg.screen_section_rules = ScreenSectionRules::Std;
             let _ = cfg.disabled_registers.insert(String::from("WHEN-COMPILED"));
+            let _ = cfg.feature_rules.insert(
+                String::from("constant-section"),
+                FeatureDisposition::Unconformable,
+            );
             if dialect == Dialect::Cobol2002 {
                 let _ = cfg.explicit_reserved_words.insert(String::from("TERMINAL"));
                 let _ = cfg.explicit_reserved_words.insert(String::from("SEND"));
@@ -1885,37 +2038,8 @@ fn apply_dialect_overrides(cfg: &mut DialectConfig, dialect: Dialect) {
             cfg.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
             cfg.bounds_checks.ref_mod_zero_length = RefModZeroLengthPolicy::Allowed;
         }
-        Dialect::Ibm => {
-            cfg.max_word_length = 30;
-            cfg.area_check = AreaCheckMode::Warn;
-            cfg.binary_size = BinarySizePolicy::TwoFourEight;
-            cfg.display_sign = DisplaySignMode::Ebcdic;
-            cfg.complex_odo = OdoComplexity::ComplexAllowed;
-            cfg.odo_slide = OdoSlidePolicy::SlideVariablyLocated;
-            cfg.indirect_redefines = RedefinesChainPolicy::IndirectAllowed;
-            cfg.larger_redefines = FeatureDisposition::Warning;
-            cfg.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
-            cfg.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
-            cfg.sticky_linkage = StickyLinkageMode::Sticky;
-            cfg.perform_style = PerformReturnStyle::OsVsContinuation;
-            cfg.assign_clause = AssignClauseDefault::External;
-            cfg.pretty_display = DisplayFormatMode::GnuHardware;
-        }
-        Dialect::MicroFocus => {
-            cfg.binary_size = BinarySizePolicy::OneToEight;
-            cfg.binary_truncate = TruncationMode::NoTrunc;
-            cfg.complex_odo = OdoComplexity::ComplexAllowed;
-            cfg.indirect_redefines = RedefinesChainPolicy::IndirectAllowed;
-            cfg.larger_redefines = FeatureDisposition::Ok;
-            cfg.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
-            cfg.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
-            cfg.assign_clause = AssignClauseDefault::MicroFocus;
-            cfg.screen_section_rules = ScreenSectionRules::Mf;
-            let _ = cfg.feature_rules.insert(
-                String::from("move-noninteger-to-alphanumeric"),
-                FeatureDisposition::Warning,
-            );
-        }
+        Dialect::Ibm => apply_ibm_dialect_overrides(cfg),
+        Dialect::MicroFocus => apply_mf_dialect_overrides(cfg),
         Dialect::Bs2000 => {
             cfg.complex_odo = OdoComplexity::ComplexAllowed;
             cfg.larger_redefines = FeatureDisposition::Warning;
