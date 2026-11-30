@@ -929,3 +929,178 @@ impl NistModule {
         })
     }
 }
+
+/// Supported major LLVM and MLIR toolchain versions (`20` and `23`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LlvmToolchainVersion {
+    /// LLVM 20 + MLIR 20 (`20.x.y`).
+    V20,
+    /// LLVM 23 + MLIR 23 (`23.x.y`).
+    V23,
+}
+
+impl LlvmToolchainVersion {
+    /// Ordered slice of all supported LLVM/MLIR major toolchain versions.
+    pub const ALL: &'static [Self] = &[Self::V20, Self::V23];
+
+    /// Returns the numeric major version (`20` or `23`).
+    #[must_use]
+    pub const fn major(self) -> u32 {
+        match self {
+            Self::V20 => 20,
+            Self::V23 => 23,
+        }
+    }
+
+    /// Returns the canonical major-version token (`"20"` or `"23"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V20 => "20",
+            Self::V23 => "23",
+        }
+    }
+
+    /// Returns the Cargo feature flag selecting this toolchain (`"llvm-20"` or `"llvm-23"`).
+    #[must_use]
+    pub const fn feature_flag(self) -> &'static str {
+        match self {
+            Self::V20 => "llvm-20",
+            Self::V23 => "llvm-23",
+        }
+    }
+
+    /// Returns the `MLIR_SYS_*_PREFIX` environment variable name for this toolchain.
+    #[must_use]
+    pub const fn mlir_prefix_env_var(self) -> &'static str {
+        match self {
+            Self::V20 => "MLIR_SYS_200_PREFIX",
+            Self::V23 => "MLIR_SYS_230_PREFIX",
+        }
+    }
+
+    /// Returns the `LLVM_SYS_*_PREFIX` environment variable name for this toolchain.
+    #[must_use]
+    pub const fn llvm_prefix_env_var(self) -> &'static str {
+        match self {
+            Self::V20 => "LLVM_SYS_201_PREFIX",
+            Self::V23 => "LLVM_SYS_231_PREFIX",
+        }
+    }
+
+    /// Returns the `TABLEGEN_*_PREFIX` environment variable name for this toolchain.
+    #[must_use]
+    pub const fn tablegen_prefix_env_var(self) -> &'static str {
+        match self {
+            Self::V20 => "TABLEGEN_200_PREFIX",
+            Self::V23 => "TABLEGEN_230_PREFIX",
+        }
+    }
+
+    /// Returns the bracketed CLI `--version` tag (`"[MLIR/LLVM 20]"` or `"[MLIR/LLVM 23]"`).
+    #[must_use]
+    pub const fn version_banner_tag(self) -> &'static str {
+        match self {
+            Self::V20 => "[MLIR/LLVM 20]",
+            Self::V23 => "[MLIR/LLVM 23]",
+        }
+    }
+
+    /// Returns the DWARF `DW_AT_producer` string emitted in `-g` `DICompileUnit` metadata.
+    #[must_use]
+    pub const fn dwarf_producer(self) -> &'static str {
+        match self {
+            Self::V20 => "coblang 0.1.0 [MLIR/LLVM 20]",
+            Self::V23 => "coblang 0.1.0 [MLIR/LLVM 23]",
+        }
+    }
+
+    /// Returns the parenthesized compiler descriptor used in `--info` output.
+    #[must_use]
+    pub const fn info_compiler_label(self) -> &'static str {
+        match self {
+            Self::V20 => "coblang MLIR/LLVM 20 COBOL compiler",
+            Self::V23 => "coblang MLIR/LLVM 23 COBOL compiler",
+        }
+    }
+
+    /// Returns the `backend` summary line emitted in `--info` output.
+    #[must_use]
+    pub const fn info_backend_line(self) -> &'static str {
+        match self {
+            Self::V20 => "  backend          : MLIR + LLVM 20 native codegen",
+            Self::V23 => "  backend          : MLIR + LLVM 23 native codegen",
+        }
+    }
+
+    /// Constructs an [`LlvmToolchainVersion`] from a numeric major version (`20` or `23`).
+    ///
+    /// # Arguments
+    ///
+    /// * `major` - Numeric LLVM/MLIR major version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::UnsupportedToolchain`] if `major` is neither `20` nor `23`.
+    pub fn from_major(major: u32) -> Result<Self> {
+        match major {
+            20 => Ok(Self::V20),
+            23 => Ok(Self::V23),
+            _ => Err(CoblangError::UnsupportedToolchain {
+                requested: major.to_string(),
+                reason: String::from("expected LLVM/MLIR major version 20 or 23"),
+            }),
+        }
+    }
+
+    /// Parses an [`LlvmToolchainVersion`] from `llvm-config --version` output (e.g. `"20.1.8"` or `"23.1.6"`).
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw version text emitted by `llvm-config --version`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::UnsupportedToolchain`] if `raw` does not start with a supported major version (`20.` or `23.`).
+    pub fn parse_llvm_config_version(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        let Some((major_part, _rest)) = trimmed.split_once('.') else {
+            return Err(CoblangError::UnsupportedToolchain {
+                requested: String::from(trimmed),
+                reason: String::from(
+                    "missing `.minor` component in `llvm-config --version` output",
+                ),
+            });
+        };
+        let Ok(major) = major_part.parse::<u32>() else {
+            return Err(CoblangError::UnsupportedToolchain {
+                requested: String::from(trimmed),
+                reason: String::from("non-numeric major version in `llvm-config --version` output"),
+            });
+        };
+        Self::from_major(major)
+    }
+
+    /// Parses a user-provided selector token (`"20"`, `"llvm-20"`, `"mlir-20"`, `"23"`, `"llvm-23"`, `"mlir-23"`).
+    ///
+    /// # Arguments
+    ///
+    /// * `token` - Toolchain selector string from `COBLANG_LLVM_VERSION` or CLI/build config.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::UnsupportedToolchain`] if `token` does not name `20` or `23`.
+    pub fn parse_selector(token: &str) -> Result<Self> {
+        let normalized = token.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "20" | "llvm-20" | "llvm20" | "mlir-20" | "mlir20" => Ok(Self::V20),
+            "23" | "llvm-23" | "llvm23" | "mlir-23" | "mlir23" => Ok(Self::V23),
+            _ => Err(CoblangError::UnsupportedToolchain {
+                requested: String::from(token.trim()),
+                reason: String::from(
+                    "expected one of `20`, `llvm-20`, `mlir-20`, `23`, `llvm-23`, or `mlir-23`",
+                ),
+            }),
+        }
+    }
+}

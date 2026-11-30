@@ -21,8 +21,9 @@ pub use bounds::{
     ScaleFactor,
 };
 pub use domain::{
-    Capability, CompilationMode, DiagnosticSeverity, Dialect, DriverFlavor, FeatureTag, NistModule,
-    OptimizationLevel, SourceFormat, SuiteId, TestOutcome, TextEncoding,
+    Capability, CompilationMode, DiagnosticSeverity, Dialect, DriverFlavor, FeatureTag,
+    LlvmToolchainVersion, NistModule, OptimizationLevel, SourceFormat, SuiteId, TestOutcome,
+    TextEncoding,
 };
 pub use error::{CoblangError, Result};
 pub use ids::{

@@ -10,6 +10,13 @@ description = "Minimal zero-compiler scaffold CLI driver and compatibility shims
 name = "coblang_scaffold_driver"
 path = "src/lib.rs"
 
+[features]
+default = []
+llvm-20 = ["mlir-20", "coblang-codegen/llvm-20", "coblang-mlir/llvm-20"]
+mlir-20 = ["coblang-codegen/mlir-20", "coblang-mlir/mlir-20"]
+llvm-23 = ["mlir-23", "coblang-codegen/llvm-23", "coblang-mlir/llvm-23"]
+mlir-23 = ["coblang-codegen/mlir-23", "coblang-mlir/mlir-23"]
+
 [[bin]]
 name = "coblang"
 path = "src/bin/coblang.rs"

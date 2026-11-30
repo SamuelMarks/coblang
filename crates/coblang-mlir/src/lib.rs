@@ -1,10 +1,10 @@
-//! Custom COBOL MLIR 20 dialect builders, verifiers, canonicalizers, and LLVM dialect lowering.
+//! Custom COBOL MLIR 20 & MLIR 23 dialect builders, verifiers, canonicalizers, and LLVM dialect lowering.
 
 #![forbid(unsafe_code)]
 
 /// Zero-heap-allocation `PERFORM ... THRU`, sequential fallthrough, `GO TO` / `ALTER`, and loop CFG lowering.
 pub mod cfg_perform;
-/// MLIR 20 context initialization and source-span location mapping.
+/// MLIR 20 & 23 context initialization and source-span location mapping.
 pub mod context;
 /// HIR-to-`cobol` MLIR dialect lowering pass.
 pub mod lower_from_hir;
@@ -44,5 +44,6 @@ pub mod verifier;
 pub use context::CobolMlirContext;
 pub use lower_from_hir::lower_hir_to_cobol_mlir;
 pub use lower_to_llvm::{LoweredLlvmMlirModule, MainEntryMode, lower_cobol_to_llvm_mlir};
+pub use melior::active_llvm_toolchain_version;
 pub use passes::run_cobol_opt_passes;
 pub use verifier::{VerifiedCobolMlirModule, verify_cobol_module};

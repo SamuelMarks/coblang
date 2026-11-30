@@ -27,10 +27,9 @@ use coblang_syntax::parse_preprocessed_unit;
 
 /// Silence `unused_crate_dependencies` across crate dependencies.
 use coblang_dynload as _;
+use coblang_mlir_ffi as _;
 use coblang_rt as _;
 use coblang_rt_core as _;
-use llvm_sys as _;
-use mlir_sys as _;
 
 /// Monotonic sequence counter for isolated E2E test directories.
 static E2E_SEQ: AtomicU64 = AtomicU64::new(1);

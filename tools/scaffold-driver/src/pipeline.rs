@@ -2274,7 +2274,36 @@ fn is_prebuilt_link_input(input: &str) -> bool {
         .is_some_and(|ext| matches!(ext, "o" | "a" | "so" | "dylib"))
 }
 
-/// Checks whether `input` is a native C (`.c` not produced by `cobc -C`) or assembly (`.s`/`.S`) file.
+/// Explicit `-x <lang>` frontend language override for `cc` companion compilation.
+enum CompanionCcLanguage {
+    /// Let `cc` infer the source language from a portable suffix (`.c`, `.s`, `.S`).
+    InferredFromSuffix,
+    /// Force preprocessed assembly (`-x assembler-with-cpp`) for `.asm` inputs,
+    /// which GCC otherwise treats as unused linker inputs under `-c`.
+    AssemblerWithCpp,
+}
+
+impl CompanionCcLanguage {
+    /// Selects the `cc` frontend language mode for `source_path`.
+    ///
+    /// # Arguments
+    ///
+    /// * `source_path` - Path to the companion `.c`, `.s`, `.S`, or `.asm` file.
+    #[must_use]
+    fn from_source_path(source_path: &Path) -> Self {
+        let is_asm = source_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("asm"));
+        if is_asm {
+            Self::AssemblerWithCpp
+        } else {
+            Self::InferredFromSuffix
+        }
+    }
+}
+
+/// Checks whether `input` is a native C (`.c` not produced by `cobc -C`) or assembly (`.s`/`.S`/`.asm`) file.
 ///
 /// # Arguments
 ///
@@ -2301,11 +2330,11 @@ fn is_c_or_asm_companion_input(input: &str, cwd: &Path) -> bool {
     false
 }
 
-/// Compiles a companion `.c` or `.s` source file into a native PIC `.o` object file using `cc`.
+/// Compiles a companion `.c`, `.s`, `.S`, or `.asm` source file into a native PIC `.o` object file using `cc`.
 ///
 /// # Arguments
 ///
-/// * `c_path` - Full path to the `.c` or `.s` source file.
+/// * `c_path` - Full path to the `.c`, `.s`, `.S`, or `.asm` source file.
 /// * `obj_out` - Destination `.o` object file path.
 /// * `parsed` - Parsed CLI invocation (`include_dirs`, `c_compiler_flags`).
 /// * `cwd` - Working directory.
@@ -2321,16 +2350,10 @@ fn compile_c_companion_object(
 ) -> Result<()> {
     ensure_parent_dir(obj_out);
     let mut cmd = std::process::Command::new("cc");
-    cmd.arg("-c")
-        .arg("-fPIC")
-        .arg("-I")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../crates/coblang-rt-abi/include"
-        ))
-        .arg(c_path)
-        .arg("-o")
-        .arg(obj_out);
+    cmd.arg("-c").arg("-fPIC").arg("-I").arg(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../crates/coblang-rt-abi/include"
+    ));
     for dir in &parsed.include_dirs {
         cmd.arg("-I").arg(cwd.join(dir.trim_end_matches(['/', BS])));
     }
@@ -2339,6 +2362,19 @@ fn compile_c_companion_object(
             cmd.arg(tok);
         }
     }
+    match CompanionCcLanguage::from_source_path(c_path) {
+        CompanionCcLanguage::AssemblerWithCpp => {
+            cmd.arg("-x")
+                .arg("assembler-with-cpp")
+                .arg(c_path)
+                .arg("-x")
+                .arg("none");
+        }
+        CompanionCcLanguage::InferredFromSuffix => {
+            cmd.arg(c_path);
+        }
+    }
+    cmd.arg("-o").arg(obj_out);
     let output = cmd.output()?;
     if !output.status.success() {
         return Err(CoblangError::LinkerInvocation {

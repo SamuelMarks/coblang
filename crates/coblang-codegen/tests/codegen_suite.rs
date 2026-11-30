@@ -11,22 +11,24 @@ use coblang_codegen::llvm_bridge::{
     map_codegen_opt_level, maybe_internalize_value, translate_raw_mlir_op,
 };
 use coblang_codegen::{
-    LinkArtifactKind, LinkerInvocationSpec, emit_llvm_ir_text, emit_target_assembly,
-    emit_target_object, host_default_target_triple, invoke_system_linker, locate_runtime_lib_dir,
-    resolve_output_path, translate_to_llvm_module,
+    LinkArtifactKind, LinkerInvocationSpec, active_llvm_toolchain_version, emit_llvm_ir_text,
+    emit_target_assembly, emit_target_object, host_default_target_triple, invoke_system_linker,
+    locate_runtime_lib_dir, resolve_output_path, translate_to_llvm_module,
 };
 use coblang_common::{CoblangError, Dialect, OptimizationLevel, Result, SourceFormat};
 use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap, SymbolInterner, WarningPolicy};
 use coblang_mlir::{
     CobolMlirContext, MainEntryMode, lower_cobol_to_llvm_mlir, lower_hir_to_cobol_mlir,
 };
+use coblang_mlir_ffi::llvm_c::core::{
+    LLVMCreateMemoryBufferWithMemoryRangeCopy, LLVMCreateMessage,
+};
+use coblang_mlir_ffi::llvm_c::target_machine::LLVMCodeGenOptLevel;
 use coblang_pp::{
     DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, preprocess_source_file,
 };
 use coblang_sema::lower_compilation_group;
 use coblang_syntax::parse_preprocessed_unit;
-use llvm_sys::core::{LLVMCreateMemoryBufferWithMemoryRangeCopy, LLVMCreateMessage};
-use llvm_sys::target_machine::LLVMCodeGenOptLevel;
 
 use coblang_rt_core as _;
 
@@ -219,14 +221,20 @@ fn test_low_level_buffer_and_message_helpers() -> Result<()> {
         let empty_vec = check_emit_buffer_result(0, core::ptr::null_mut(), empty_buf, "t")?;
         assert_eq!(empty_vec.len(), 0);
 
-        let ctx = llvm_sys::core::LLVMContextCreate();
-        let m = llvm_sys::core::LLVMModuleCreateWithNameInContext(c"anon_test".as_ptr(), ctx);
-        let i8_ty = llvm_sys::core::LLVMInt8TypeInContext(ctx);
-        let anon_g = llvm_sys::core::LLVMAddGlobal(m, i8_ty, c"".as_ptr());
-        llvm_sys::core::LLVMSetInitializer(anon_g, llvm_sys::core::LLVMConstInt(i8_ty, 0, 0));
+        let ctx = coblang_mlir_ffi::llvm_c::core::LLVMContextCreate();
+        let m = coblang_mlir_ffi::llvm_c::core::LLVMModuleCreateWithNameInContext(
+            c"anon_test".as_ptr(),
+            ctx,
+        );
+        let i8_ty = coblang_mlir_ffi::llvm_c::core::LLVMInt8TypeInContext(ctx);
+        let anon_g = coblang_mlir_ffi::llvm_c::core::LLVMAddGlobal(m, i8_ty, c"".as_ptr());
+        coblang_mlir_ffi::llvm_c::core::LLVMSetInitializer(
+            anon_g,
+            coblang_mlir_ffi::llvm_c::core::LLVMConstInt(i8_ty, 0, 0),
+        );
         maybe_internalize_value(anon_g);
-        llvm_sys::core::LLVMDisposeModule(m);
-        llvm_sys::core::LLVMContextDispose(ctx);
+        coblang_mlir_ffi::llvm_c::core::LLVMDisposeModule(m);
+        coblang_mlir_ffi::llvm_c::core::LLVMContextDispose(ctx);
     }
     Ok(())
 }
@@ -593,6 +601,10 @@ fn dwarf_debug_info_emission_and_hir_type_coverage() -> Result<()> {
         OptimizationLevel::O0,
     );
     assert_eq!(cu_spec.source_filename, "stdin.cob");
+    assert_eq!(
+        cu_spec.producer,
+        active_llvm_toolchain_version().dwarf_producer()
+    );
     augment_spec_with_guard_entries(&mut cu_spec);
 
     let (sm_clean, int_clean, clean_hir) = lower_cobol_hir(RICH_DWARF_COBOL)?;

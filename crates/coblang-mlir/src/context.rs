@@ -1,4 +1,4 @@
-//! MLIR 20 context initialization and `SourceSpan`-to-`Location` mapping.
+//! MLIR 20 & MLIR 23 context initialization and `SourceSpan`-to-`Location` mapping.
 
 use coblang_common::{Result, SourceSpan};
 use coblang_diag::SourceMap;
@@ -7,10 +7,10 @@ use melior::dialect::DialectRegistry;
 use melior::ir::Location;
 use melior::utility::{register_all_dialects, register_all_llvm_translations, register_all_passes};
 
-/// Thread-local/stack-owned MLIR 20 context configured with standard dialects, LLVM translations, and `cobol.*` support.
+/// Thread-local/stack-owned MLIR 20/23 context configured with standard dialects, LLVM translations, and `cobol.*` support.
 #[derive(Debug)]
 pub struct CobolMlirContext {
-    /// Underlying `melior` MLIR 20 context.
+    /// Underlying MLIR 20/23 context.
     context: Context,
 }
 
@@ -22,7 +22,7 @@ impl Default for CobolMlirContext {
 }
 
 impl CobolMlirContext {
-    /// Creates and initializes a new single-threaded [`CobolMlirContext`] with all MLIR 20 dialects and passes registered.
+    /// Creates and initializes a new single-threaded [`CobolMlirContext`] with all MLIR 20/23 dialects and passes registered.
     #[must_use]
     pub fn new() -> Self {
         register_all_passes();

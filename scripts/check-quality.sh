@@ -8,21 +8,49 @@ if [[ -d "$HOME/.cargo/bin" ]]; then
     export PATH="$HOME/.cargo/bin:$PATH"
 fi
 
-# Auto-detect LLVM/MLIR 20 installation prefix when not explicitly exported.
-if [[ -z "${MLIR_SYS_200_PREFIX:-}" ]]; then
-    if [[ -d "/opt/homebrew/opt/llvm@20" ]]; then
-        export MLIR_SYS_200_PREFIX="/opt/homebrew/opt/llvm@20"
-    elif [[ -d "/usr/local/opt/llvm@20" ]]; then
-        export MLIR_SYS_200_PREFIX="/usr/local/opt/llvm@20"
-    elif [[ -d "/usr/lib/llvm-20" ]]; then
-        export MLIR_SYS_200_PREFIX="/usr/lib/llvm-20"
+# Auto-detect LLVM/MLIR 20 or 23 installation prefix when not explicitly exported.
+WANT_VER="${COBLANG_LLVM_VERSION:-}"
+if [[ "$WANT_VER" == "23" || "$WANT_VER" == "llvm-23" || "$WANT_VER" == "mlir-23" || -n "${MLIR_SYS_230_PREFIX:-}" || -n "${LLVM_SYS_231_PREFIX:-}" ]]; then
+    if [[ -z "${MLIR_SYS_230_PREFIX:-}" ]]; then
+        for cand23 in "/opt/homebrew/opt/llvm@23" "/opt/homebrew/opt/llvm" "/usr/local/opt/llvm@23" "/usr/local/opt/llvm" "/usr/lib/llvm-23"; do
+            if [[ -x "$cand23/bin/llvm-config" ]] && "$cand23/bin/llvm-config" --version 2>/dev/null | grep -q '^23\.'; then
+                export MLIR_SYS_230_PREFIX="$cand23"
+                break
+            fi
+        done
     fi
-fi
-if [[ -z "${LLVM_SYS_201_PREFIX:-}" && -n "${MLIR_SYS_200_PREFIX:-}" ]]; then
-    export LLVM_SYS_201_PREFIX="$MLIR_SYS_200_PREFIX"
-fi
-if [[ -z "${TABLEGEN_200_PREFIX:-}" && -n "${MLIR_SYS_200_PREFIX:-}" ]]; then
-    export TABLEGEN_200_PREFIX="$MLIR_SYS_200_PREFIX"
+    if [[ -z "${LLVM_SYS_231_PREFIX:-}" && -n "${MLIR_SYS_230_PREFIX:-}" ]]; then
+        export LLVM_SYS_231_PREFIX="$MLIR_SYS_230_PREFIX"
+    fi
+    if [[ -z "${TABLEGEN_230_PREFIX:-}" && -n "${MLIR_SYS_230_PREFIX:-}" ]]; then
+        export TABLEGEN_230_PREFIX="$MLIR_SYS_230_PREFIX"
+    fi
+else
+    if [[ -z "${MLIR_SYS_200_PREFIX:-}" ]]; then
+        if [[ -d "/opt/homebrew/opt/llvm@20" ]]; then
+            export MLIR_SYS_200_PREFIX="/opt/homebrew/opt/llvm@20"
+        elif [[ -d "/usr/local/opt/llvm@20" ]]; then
+            export MLIR_SYS_200_PREFIX="/usr/local/opt/llvm@20"
+        elif [[ -d "/usr/lib/llvm-20" ]]; then
+            export MLIR_SYS_200_PREFIX="/usr/lib/llvm-20"
+        fi
+    fi
+    if [[ -z "${LLVM_SYS_201_PREFIX:-}" && -n "${MLIR_SYS_200_PREFIX:-}" ]]; then
+        export LLVM_SYS_201_PREFIX="$MLIR_SYS_200_PREFIX"
+    fi
+    if [[ -z "${TABLEGEN_200_PREFIX:-}" && -n "${MLIR_SYS_200_PREFIX:-}" ]]; then
+        export TABLEGEN_200_PREFIX="$MLIR_SYS_200_PREFIX"
+    fi
+    if [[ -z "${MLIR_SYS_200_PREFIX:-}" && -z "$WANT_VER" ]]; then
+        for cand23 in "/opt/homebrew/opt/llvm@23" "/opt/homebrew/opt/llvm" "/usr/local/opt/llvm@23" "/usr/local/opt/llvm" "/usr/lib/llvm-23"; do
+            if [[ -x "$cand23/bin/llvm-config" ]] && "$cand23/bin/llvm-config" --version 2>/dev/null | grep -q '^23\.'; then
+                export MLIR_SYS_230_PREFIX="$cand23"
+                export LLVM_SYS_231_PREFIX="$cand23"
+                export TABLEGEN_230_PREFIX="$cand23"
+                break
+            fi
+        done
+    fi
 fi
 for brew_lib in "/opt/homebrew/lib" "/usr/local/lib"; do
     if [[ -d "$brew_lib" && ":${LIBRARY_PATH:-}:" != *":$brew_lib:"* ]]; then

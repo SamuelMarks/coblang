@@ -4,7 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Custom COBOL MLIR 20 dialect builders, verifiers, and LLVM dialect lowering passes."
+description = "Custom COBOL MLIR 20 & 23 dialect builders, verifiers, and LLVM dialect lowering passes."
+
+[features]
+default = []
+llvm-20 = ["mlir-20", "melior/llvm-20"]
+mlir-20 = ["melior/mlir-20"]
+llvm-23 = ["mlir-23", "melior/llvm-23"]
+mlir-23 = ["melior/mlir-23"]
 
 [dependencies]
 coblang-common.workspace = true
@@ -15,7 +22,7 @@ coblang-hir.workspace = true
 coblang-intrinsics.workspace = true
 coblang-pic.workspace = true
 coblang-rt-core.workspace = true
-melior.workspace = true
+melior = { package = "coblang-mlir-ffi", path = "../coblang-mlir-ffi" }
 
 [dev-dependencies]
 coblang-pp.workspace = true

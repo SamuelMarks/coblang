@@ -73,7 +73,7 @@ jobs:
   # 2. Cross-Platform Workspace Tests & Ported Conformance Suite Ratchet
   # ---------------------------------------------------------------------------
   test:
-    name: Test (${{ matrix.os }})
+    name: Test (${{ matrix.os }}, LLVM/MLIR ${{ matrix.llvm_version }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -81,39 +81,54 @@ jobs:
         os:
           - ubuntu-latest
           - macos-latest
+        llvm_version:
+          - "20"
+          - "23"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install host oracle, LLVM 20, MLIR 20 & C companion dependencies (Linux)
+      - name: Install host oracle, LLVM ${{ matrix.llvm_version }}, MLIR ${{ matrix.llvm_version }} & C companion dependencies (Linux)
         if: runner.os == 'Linux'
         run: |
+          VER="${{ matrix.llvm_version }}"
           sudo apt-get update
-          if ! apt-cache show llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev >/dev/null 2>&1; then
+          if ! apt-cache show "llvm-${VER}-dev" "libmlir-${VER}-dev" "mlir-${VER}-tools" "libpolly-${VER}-dev" >/dev/null 2>&1; then
             sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
             CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME}")"
             curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
-            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
-            sudo apt-get update
+            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-${VER} main" | sudo tee "/etc/apt/sources.list.d/llvm-${VER}.list"
+            if ! sudo apt-get update || ! apt-cache show "llvm-${VER}-dev" >/dev/null 2>&1; then
+              echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME} main" | sudo tee "/etc/apt/sources.list.d/llvm-${VER}.list"
+              sudo apt-get update
+            fi
           fi
           sudo apt-get install -y --no-install-recommends \
-            clang gnucobol llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
-          echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
-          echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
-          echo "TABLEGEN_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
-          echo "LIBCLANG_PATH=/usr/lib/llvm-20/lib" >> "$GITHUB_ENV"
+            clang gnucobol "llvm-${VER}-dev" "libclang-${VER}-dev" "libmlir-${VER}-dev" "mlir-${VER}-tools" "libpolly-${VER}-dev" zlib1g-dev libzstd-dev
+          echo "COBLANG_LLVM_VERSION=${VER}" >> "$GITHUB_ENV"
+          echo "MLIR_SYS_${VER}0_PREFIX=/usr/lib/llvm-${VER}" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_${VER}1_PREFIX=/usr/lib/llvm-${VER}" >> "$GITHUB_ENV"
+          echo "TABLEGEN_${VER}0_PREFIX=/usr/lib/llvm-${VER}" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-${VER}/lib" >> "$GITHUB_ENV"
 
-      - name: Install host oracle & LLVM 20 dependencies (macOS)
+      - name: Install host oracle & LLVM ${{ matrix.llvm_version }} dependencies (macOS)
         if: runner.os == 'macOS'
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          brew install gnucobol llvm@20
-          LLVM20_PREFIX="$(brew --prefix llvm@20)"
-          echo "MLIR_SYS_200_PREFIX=${LLVM20_PREFIX}" >> "$GITHUB_ENV"
-          echo "LLVM_SYS_201_PREFIX=${LLVM20_PREFIX}" >> "$GITHUB_ENV"
-          echo "TABLEGEN_200_PREFIX=${LLVM20_PREFIX}" >> "$GITHUB_ENV"
+          VER="${{ matrix.llvm_version }}"
+          if [[ "${VER}" == "23" ]]; then
+            brew install gnucobol llvm@23 || brew install gnucobol llvm
+            LLVM_PREFIX="$(brew --prefix llvm@23 2>/dev/null || brew --prefix llvm)"
+          else
+            brew install gnucobol "llvm@${VER}"
+            LLVM_PREFIX="$(brew --prefix "llvm@${VER}")"
+          fi
+          echo "COBLANG_LLVM_VERSION=${VER}" >> "$GITHUB_ENV"
+          echo "MLIR_SYS_${VER}0_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_${VER}1_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
+          echo "TABLEGEN_${VER}0_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
           echo "LIBRARY_PATH=$(brew --prefix)/lib" >> "$GITHUB_ENV"
 
       - name: Install Rust stable toolchain
@@ -134,15 +149,15 @@ jobs:
         run: ./scripts/fetch-upstream-tests.sh
 
       - name: Run workspace unit & integration tests
-        run: cargo test --workspace --all-targets --locked
+        run: cargo test --workspace --all-targets --features "llvm-${{ matrix.llvm_version }}" --locked
 
       - name: Build optimized dev runtime ABI & cobcrun shim
         run: |
           cargo build --locked -p coblang-rt-abi --lib
-          cargo build --locked -p coblang-scaffold-driver --bin cobcrun-shim
+          cargo build --locked -p coblang-scaffold-driver --features "llvm-${{ matrix.llvm_version }}" --bin cobcrun-shim
 
       - name: Run full ported test suite with expectation ratchet
-        run: cargo run --locked -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet -j 8
+        run: cargo run --locked -p coblang-test-runner --features "llvm-${{ matrix.llvm_version }}" --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet -j 8
 
   # ---------------------------------------------------------------------------
   # 3. Full 7-Gate Quality Script & 100% Function/Line/Branch Coverage Gate
@@ -171,15 +186,15 @@ jobs:
           echo "TABLEGEN_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "LIBCLANG_PATH=/usr/lib/llvm-20/lib" >> "$GITHUB_ENV"
 
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
       - name: Install Rust nightly toolchain (for branch coverage)
         uses: dtolnay/rust-toolchain@nightly
         with:
           components: llvm-tools-preview
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
@@ -203,6 +218,10 @@ jobs:
 
       - name: Verify README.md '% test coverage' shield
         run: python3 scripts/update-readme-shields.py --metric test --readme README.md --check
+
+      - name: Clean transient llvm-cov build artifacts before cache save
+        if: always()
+        run: rm -rf target/llvm-cov-coblang
 
   # ---------------------------------------------------------------------------
   # 4. Build Release Binaries (runs on v* tags after lint, test & coverage pass)

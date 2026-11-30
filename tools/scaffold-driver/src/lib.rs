@@ -1,4 +1,4 @@
-//! MLIR/LLVM 20 compiler CLI driver and compatibility shims (`coblang`, `cobc`, `cobcrun`, `gcobol`).
+//! MLIR/LLVM 20 & 23 compiler CLI driver and compatibility shims (`coblang`, `cobc`, `cobcrun`, `gcobol`).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
@@ -14,11 +14,12 @@ pub use coblang_common::{CobolExitCode, DriverFlavor};
 
 /// CLI informational queries, Makefile dependency generation, C header validation, and caret formatting.
 pub mod cli_features;
-/// Real MLIR/LLVM 20 compiler pipeline runner (`-E`, `-fsyntax-only`, `-S`, `-c`, `-m`, `-x`, `-g`, `-O0`..`-Os`).
+/// Real MLIR/LLVM 20 & 23 compiler pipeline runner (`-E`, `-fsyntax-only`, `-S`, `-c`, `-m`, `-x`, `-g`, `-O0`..`-Os`).
 pub mod pipeline;
 /// `cobcrun` runtime `.cfg` and `cobc` `.conf` configuration validation and `--runtime-conf` reporter.
 pub mod runtime_conf;
 
+pub use coblang_codegen::active_llvm_toolchain_version;
 pub use coblang_dynload::open_raw_pty_pair;
 pub use pipeline::{
     execute_cobcrun_driver, execute_compiler_driver, execute_compiler_driver_typed,

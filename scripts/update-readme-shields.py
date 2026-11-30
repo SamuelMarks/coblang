@@ -10,7 +10,7 @@ import pathlib
 import re
 import subprocess
 import sys
-from typing import Sequence
+from collections.abc import Sequence
 
 FN_RE = re.compile(
     r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+\"[^\"]*\"\s+)?fn\s+([A-Za-z0-9_]+)\s*(?:<[^>]*>)?\s*\((.*)"
@@ -88,7 +88,7 @@ def collect_preceding_docs(lines: Sequence[str], index: int) -> tuple[str, bool]
     has_test_attr = False
     while k >= 0:
         stripped = lines[k].strip()
-        if stripped.startswith("///") or stripped.startswith("#[doc"):
+        if stripped.startswith(("///", "#[doc")):
             doc_lines.append(stripped)
         elif stripped.startswith("#["):
             if REAL_TEST_ATTR_RE.search(stripped):
@@ -103,12 +103,7 @@ def collect_preceding_docs(lines: Sequence[str], index: int) -> tuple[str, bool]
                 if prev.startswith("#["):
                     found_open = True
                     break
-                if (
-                    prev.startswith("///")
-                    or prev.endswith(";")
-                    or prev.endswith("}")
-                    or prev.endswith("{")
-                ):
+                if prev.startswith("///") or prev.endswith((";", "}", "{")):
                     break
                 m -= 1
             if not found_open:
@@ -558,14 +553,48 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     root = pathlib.Path(__file__).resolve().parent.parent
     os.chdir(root)
-    if "MLIR_SYS_200_PREFIX" not in os.environ:
-        for candidate in ("/opt/homebrew/opt/llvm@20", "/usr/lib/llvm-20"):
-            if pathlib.Path(candidate).is_dir():
-                os.environ["MLIR_SYS_200_PREFIX"] = candidate
-                break
-    if "MLIR_SYS_200_PREFIX" in os.environ:
-        os.environ.setdefault("LLVM_SYS_201_PREFIX", os.environ["MLIR_SYS_200_PREFIX"])
-        os.environ.setdefault("TABLEGEN_200_PREFIX", os.environ["MLIR_SYS_200_PREFIX"])
+    want_ver = os.environ.get("COBLANG_LLVM_VERSION", "").strip().lower()
+    if want_ver in ("23", "llvm-23", "mlir-23") or "MLIR_SYS_230_PREFIX" in os.environ or "LLVM_SYS_231_PREFIX" in os.environ:
+        if "MLIR_SYS_230_PREFIX" not in os.environ:
+            for candidate in (
+                "/opt/homebrew/opt/llvm@23",
+                "/opt/homebrew/opt/llvm",
+                "/usr/local/opt/llvm@23",
+                "/usr/local/opt/llvm",
+                "/usr/lib/llvm-23",
+            ):
+                if pathlib.Path(candidate).is_dir():
+                    os.environ["MLIR_SYS_230_PREFIX"] = candidate
+                    break
+        if "MLIR_SYS_230_PREFIX" in os.environ:
+            os.environ.setdefault("LLVM_SYS_231_PREFIX", os.environ["MLIR_SYS_230_PREFIX"])
+            os.environ.setdefault("TABLEGEN_230_PREFIX", os.environ["MLIR_SYS_230_PREFIX"])
+    else:
+        if "MLIR_SYS_200_PREFIX" not in os.environ:
+            for candidate in (
+                "/opt/homebrew/opt/llvm@20",
+                "/usr/local/opt/llvm@20",
+                "/usr/lib/llvm-20",
+            ):
+                if pathlib.Path(candidate).is_dir():
+                    os.environ["MLIR_SYS_200_PREFIX"] = candidate
+                    break
+        if "MLIR_SYS_200_PREFIX" in os.environ:
+            os.environ.setdefault("LLVM_SYS_201_PREFIX", os.environ["MLIR_SYS_200_PREFIX"])
+            os.environ.setdefault("TABLEGEN_200_PREFIX", os.environ["MLIR_SYS_200_PREFIX"])
+        elif not want_ver:
+            for candidate in (
+                "/opt/homebrew/opt/llvm@23",
+                "/opt/homebrew/opt/llvm",
+                "/usr/local/opt/llvm@23",
+                "/usr/local/opt/llvm",
+                "/usr/lib/llvm-23",
+            ):
+                if pathlib.Path(candidate).is_dir():
+                    os.environ["MLIR_SYS_230_PREFIX"] = candidate
+                    os.environ.setdefault("LLVM_SYS_231_PREFIX", candidate)
+                    os.environ.setdefault("TABLEGEN_230_PREFIX", candidate)
+                    break
     readme_path = root / args.readme
 
     if args.verify_strict_100:

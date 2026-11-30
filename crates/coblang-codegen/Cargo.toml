@@ -4,7 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Audited LLVM 20 TargetMachine codegen (`.ll`, `.s`, `.o`) and system linker driver."
+description = "Audited LLVM 20 & 23 TargetMachine codegen (`.ll`, `.s`, `.o`) and system linker driver."
+
+[features]
+default = []
+llvm-20 = ["mlir-20", "coblang-mlir/llvm-20", "coblang-mlir-ffi/llvm-20"]
+mlir-20 = ["coblang-mlir/mlir-20", "coblang-mlir-ffi/mlir-20"]
+llvm-23 = ["mlir-23", "coblang-mlir/llvm-23", "coblang-mlir-ffi/llvm-23"]
+mlir-23 = ["coblang-mlir/mlir-23", "coblang-mlir-ffi/mlir-23"]
 
 [dependencies]
 coblang-common.workspace = true
@@ -12,8 +19,7 @@ coblang-diag.workspace = true
 coblang-dynload.workspace = true
 coblang-hir.workspace = true
 coblang-mlir.workspace = true
-llvm-sys.workspace = true
-mlir-sys.workspace = true
+coblang-mlir-ffi.workspace = true
 
 [dev-dependencies]
 coblang-pp.workspace = true

@@ -3,11 +3,11 @@
 ![doc coverage](https://img.shields.io/badge/doc%20coverage-100%25-brightgreen) ![test coverage](https://img.shields.io/badge/test%20coverage-100%25-brightgreen) ![license](https://img.shields.io/badge/license-Apache--2.0%20WITH%20LLVM--exception-blue)
 [![CI & Release](https://github.com/SamuelMarks/coblang/actions/workflows/ci.yml/badge.svg)](https://github.com/SamuelMarks/coblang/actions/workflows/ci.yml)
 
-`coblang` is a clean-room, memory-safe **MLIR 20 (`melior`) -> LLVM 20** COBOL compiler frontend and **pure-Rust `libcob` / `libgcobol` ABI-compatible runtime** (`libcoblang_rt`), driven monotonically by **2,527** conformance tests across **56 `.bundle` manifests** (`canary`, `nist85`, `gcobol`, `gnucobol`).
+`coblang` is a clean-room, memory-safe **MLIR 20 / MLIR 23 -> LLVM 20 / LLVM 23** COBOL compiler frontend and **pure-Rust `libcob` / `libgcobol` ABI-compatible runtime** (`libcoblang_rt`), driven monotonically by **2,527** conformance tests across **56 `.bundle` manifests** (`canary`, `nist85`, `gcobol`, `gnucobol`).
 
 ## Root Documentation & Academic Paper Artifacts
 
-- **[`ARCHITECTURE.md`](ARCHITECTURE.md)** — End-to-end compiler & runtime architecture, 23-crate safety matrix (`20/23` `#![forbid(unsafe_code)]`), custom `cobol.*` MLIR 20 dialect, and lowering passes.
+- **[`ARCHITECTURE.md`](ARCHITECTURE.md)** — End-to-end compiler & runtime architecture, 24-crate safety matrix (`20/24` `#![forbid(unsafe_code)]`), custom `cobol.*` MLIR 20/23 dialect, and lowering passes.
 - **[`USAGE.md`](USAGE.md)** — Complete CLI reference (`coblang`, `cobc-shim`, `gcobol-shim`, `cobcrun-shim`), dialect profiles, runtime environment variables, and `coblang-test` harness guide.
 - **[`FORMAL_SEMANTICS.md`](FORMAL_SEMANTICS.md)** — Mathematical models for Data Division `REDEFINES`/`ODO` byte layout, `SignedInt256` 38/76-digit decimal rounding, and `PERFORM ... THRU` / `ALTER` CFG semantics.
 - **[`EVALUATION_METHODOLOGY.md`](EVALUATION_METHODOLOGY.md)** — Reproducible experimental design, MLIR fast-path ablation benchmarks, TCB safety audit, and ACM Artifact Evaluation guide.
@@ -31,8 +31,9 @@
 | `coblang-report` | `crates/coblang-report` | Declarative `REPORT SECTION` (`RD`) page-zone layout, hierarchical control breaks, `SUM ... RESET ON`, `GROUP INDICATE` |
 | `coblang-screen` | `crates/coblang-screen` | `SCREEN SECTION` field model, `AnsiVt100Backend` interactive TUI, and deterministic 24x80 `VirtualGridBackend` |
 | `coblang-xml-json` | `crates/coblang-xml-json` | Streaming event-driven `XML PARSE`, `XML GENERATE`, `JSON PARSE`, and `JSON GENERATE` engines |
-| `coblang-mlir` | `crates/coblang-mlir` | Custom `cobol.*` MLIR 20 dialect, verifier, `opt_fastpath` (`i64`/`i128`), `cfg_perform`, `M21` passes, `llvm` lowering |
-| `coblang-codegen` | `crates/coblang-codegen` | Audited LLVM 20 `TargetMachine` bridge (`.ll`, `.s`, `.o`), DWARF `-g` debug info, and native executable/module linker |
+| `coblang-mlir-ffi` | `crates/coblang-mlir-ffi` | Audited dual-version LLVM 20/23 & MLIR 20/23 C-API bindings, toolchain discovery, and safe IR builders |
+| `coblang-mlir` | `crates/coblang-mlir` | Custom `cobol.*` MLIR 20/23 dialect, verifier, `opt_fastpath` (`i64`/`i128`), `cfg_perform`, `M21` passes, `llvm` lowering |
+| `coblang-codegen` | `crates/coblang-codegen` | Audited LLVM 20/23 `TargetMachine` bridge (`.ll`, `.s`, `.o`), DWARF `-g` debug info, and native executable/module linker |
 | `coblang-rt-core` | `crates/coblang-rt-core` | Pure-Rust runtime context, field descriptors, `DISPLAY`, extended `ACCEPT`, heap & `EC-*` exception/profiler state |
 | `coblang-dynload` | `crates/coblang-dynload` | Audited POSIX `dlopen`/`dlsym` dynamic module resolver for `CALL`, `CANCEL`, and `cobcrun` |
 | `coblang-rt-abi` | `crates/coblang-rt-abi` | Audited clean-room C-ABI library (`libcoblang_rt`: internal, `libcob`, `CBL_*`/`C$*`, EXTFH, and `libgcobol` shims) |

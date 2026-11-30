@@ -32,11 +32,10 @@ use coblang_diag as _;
 use coblang_dynload as _;
 use coblang_hir as _;
 use coblang_mlir as _;
+use coblang_mlir_ffi as _;
 use coblang_pp as _;
 use coblang_sema as _;
 use coblang_syntax as _;
-use llvm_sys as _;
-use mlir_sys as _;
 
 /// Monotonic counter for isolated temporary test directories.
 static M13_SEQ: AtomicU64 = AtomicU64::new(1);

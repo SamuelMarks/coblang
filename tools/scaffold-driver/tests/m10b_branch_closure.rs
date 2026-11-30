@@ -934,6 +934,7 @@ fn pipeline_final_save_temps_and_companion_branches() -> Result<()> {
     );
 
     std::fs::write(tmp.join("s1.s"), format!(".text{LF}"))?;
+    std::fs::write(tmp.join("s_ok.asm"), format!(".text{LF}"))?;
     std::fs::write(tmp.join("s2.asm"), format!("bad_asm_insn_xyz{LF}"))?;
     let abs_c = tmp.join("comp.c");
     std::fs::write(&abs_c, format!("int c4(void) {{ return 0; }}{LF}"))?;
@@ -966,6 +967,11 @@ fn pipeline_final_save_temps_and_companion_branches() -> Result<()> {
         .0,
         0
     );
+    assert_eq!(
+        run_drv(DriverFlavor::Cobc, &["-c", "s_ok.asm"], &[], &tmp).0,
+        0
+    );
+    assert!(tmp.join("s_ok.o").is_file());
     assert_ne!(
         run_drv(DriverFlavor::Cobc, &["-c", "s2.asm"], &[], &tmp).0,
         0

@@ -1688,6 +1688,8 @@ fn coblang_compiled_backend_coverage() -> Result<()> {
         "mock_cobcrun_0.sh",
         "#!/bin/sh\u{000a}printf 'MOD_OK'\u{000a}exit 0\u{000a}",
     )?;
+    let mock_cobcrun_1 =
+        write_exec_script(&tmp, "mock_cobcrun_1.sh", "#!/bin/sh\u{000a}exit 1\u{000a}")?;
 
     let (unimpl_m, exe_m, mod_m) = build_compiled_backend_manifests();
 
@@ -1721,6 +1723,12 @@ fn coblang_compiled_backend_coverage() -> Result<()> {
     assert_eq!(
         execute_single_test(&mod_m, &cfg_0, 3)?.outcome,
         TestOutcome::Pass
+    );
+
+    let cfg_1 = mk_cfg(mock_cobcrun_1);
+    assert_eq!(
+        execute_single_test(&mod_m, &cfg_1, 4)?.outcome,
+        TestOutcome::XFail
     );
 
     std::fs::remove_dir_all(&tmp)?;

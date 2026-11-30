@@ -6,29 +6,48 @@ This manual documents building `coblang`, invoking its four compiler/runtime dri
 
 ## 1. Host Prerequisites & Environment Setup
 
-`coblang` targets **LLVM 20** and **MLIR 20** via `melior` (`0.27`), `mlir-sys` (`200`), and `llvm-sys` (`201`).
+`coblang` supports **both** **LLVM 20 + MLIR 20** and **LLVM 23 + MLIR 23** via the workspace's audited `coblang-mlir-ffi` C-API bridge (`--features llvm-20` / `--features mlir-20` or `--features llvm-23` / `--features mlir-23`, plus `COBLANG_LLVM_VERSION=20|23` and automatic prefix discovery).
 
-### macOS (Homebrew)
+### macOS (Homebrew — LLVM 20 or LLVM 23)
 ```bash
+# Option A: LLVM 20 + MLIR 20
 brew install llvm@20 zstd
+export COBLANG_LLVM_VERSION=20
 export MLIR_SYS_200_PREFIX="$(brew --prefix llvm@20)"
 export LLVM_SYS_201_PREFIX="$(brew --prefix llvm@20)"
 export TABLEGEN_200_PREFIX="$(brew --prefix llvm@20)"
 export LIBRARY_PATH="$(brew --prefix)/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+
+# Option B: LLVM 23 + MLIR 23
+brew install llvm@23 zstd   # or `brew install llvm zstd` when Homebrew `llvm` is 23.x
+export COBLANG_LLVM_VERSION=23
+export MLIR_SYS_230_PREFIX="$(brew --prefix llvm@23)"
+export LLVM_SYS_231_PREFIX="$(brew --prefix llvm@23)"
+export TABLEGEN_230_PREFIX="$(brew --prefix llvm@23)"
+export LIBRARY_PATH="$(brew --prefix)/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 ```
 
-> **Tip**: `.cargo/config.toml` already passes `-L native=/opt/homebrew/lib` (`aarch64-apple-darwin`) and `-L native=/usr/local/lib` (`x86_64-apple-darwin`) so `melior-macro` and `mlir-sys` resolve Homebrew's `libzstd` during standard `cargo` commands; exporting `LIBRARY_PATH` preserves that search path even when custom `RUSTFLAGS` override `.cargo/config.toml`.
+> **Tip**: `.cargo/config.toml` already passes `-L native=/opt/homebrew/lib` (`aarch64-apple-darwin`) and `-L native=/usr/local/lib` (`x86_64-apple-darwin`) so `coblang-mlir-ffi` resolves Homebrew's `libzstd` during standard `cargo` commands; exporting `LIBRARY_PATH` preserves that search path even when custom `RUSTFLAGS` override `.cargo/config.toml`.
 
-### Ubuntu / Debian (`apt.llvm.org`)
+### Ubuntu / Debian (`apt.llvm.org` — LLVM 20 or LLVM 23)
 ```bash
+# Option A: LLVM 20 + MLIR 20
 sudo apt-get update
 sudo apt-get install -y llvm-20-dev libmlir-20-dev mlir-20-tools clang-20 lld-20 zlib1g-dev libzstd-dev
+export COBLANG_LLVM_VERSION=20
 export MLIR_SYS_200_PREFIX=/usr/lib/llvm-20
 export LLVM_SYS_201_PREFIX=/usr/lib/llvm-20
 export TABLEGEN_200_PREFIX=/usr/lib/llvm-20
+
+# Option B: LLVM 23 + MLIR 23
+sudo apt-get install -y llvm-23-dev libmlir-23-dev mlir-23-tools clang-23 lld-23 zlib1g-dev libzstd-dev
+export COBLANG_LLVM_VERSION=23
+export MLIR_SYS_230_PREFIX=/usr/lib/llvm-23
+export LLVM_SYS_231_PREFIX=/usr/lib/llvm-23
+export TABLEGEN_230_PREFIX=/usr/lib/llvm-23
 ```
 
-> **Note**: `./scripts/check-quality.sh` automatically detects `/opt/homebrew/opt/llvm@20`, `/usr/local/opt/llvm@20`, and `/usr/lib/llvm-20` when these environment variables are unset.
+> **Note**: `./scripts/check-quality.sh` and `crates/coblang-mlir-ffi/build.rs` automatically detect `/opt/homebrew/opt/llvm@20`, `/opt/homebrew/opt/llvm@23`, `/opt/homebrew/opt/llvm`, `/usr/local/opt/llvm@{20,23}`, and `/usr/lib/llvm-{20,23}` when environment variables are unset. You can also pin a version via Cargo features (`--features llvm-20` or `--features llvm-23`).
 
 ### Building All Compiler, Shim, Runtime, & Test Binaries
 ```bash

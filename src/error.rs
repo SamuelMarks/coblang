@@ -203,7 +203,27 @@ pub enum CoblangError {
         message: String,
     },
 
-    /// LLVM 20 target lookup, data-layout configuration, or machine-code emission failure.
+    /// MLIR operation, block, attribute, or module construction/parsing failure.
+    #[display("MLIR IR build error in `{construct}`: {message}")]
+    #[from(ignore)]
+    MlirIrBuild {
+        /// Specific MLIR construct (`Module::parse`, `OperationBuilder`, `Attribute`, etc.).
+        construct: &'static str,
+        /// Detailed failure explanation.
+        message: String,
+    },
+
+    /// Unsupported or misconfigured host LLVM/MLIR toolchain version or installation prefix.
+    #[display("unsupported LLVM/MLIR toolchain `{requested}`: {reason}")]
+    #[from(ignore)]
+    UnsupportedToolchain {
+        /// Requested or detected toolchain selector or version string.
+        requested: String,
+        /// Explanation of why the toolchain could not be selected.
+        reason: String,
+    },
+
+    /// LLVM 20/23 target lookup, data-layout configuration, or machine-code emission failure.
     #[display("LLVM target codegen error for `{triple}`: {message}")]
     #[from(ignore)]
     CodegenTarget {

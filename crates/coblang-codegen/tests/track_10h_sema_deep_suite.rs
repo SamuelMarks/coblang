@@ -17,10 +17,9 @@ use coblang_syntax::parse_preprocessed_unit;
 use coblang_codegen as _;
 use coblang_dynload as _;
 use coblang_hir as _;
+use coblang_mlir_ffi as _;
 use coblang_rt as _;
 use coblang_rt_core as _;
-use llvm_sys as _;
-use mlir_sys as _;
 
 /// Preprocesses, parses, and runs `coblang-sema` on `src`, optionally lowering valid HIR to MLIR.
 ///

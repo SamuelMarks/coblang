@@ -10,6 +10,13 @@ description = "Unified parallel test runner, diagnostic matcher, and expectation
 name = "coblang_test_runner"
 path = "src/lib.rs"
 
+[features]
+default = []
+llvm-20 = ["mlir-20", "coblang-scaffold-driver/llvm-20"]
+mlir-20 = ["coblang-scaffold-driver/mlir-20"]
+llvm-23 = ["mlir-23", "coblang-scaffold-driver/llvm-23"]
+mlir-23 = ["coblang-scaffold-driver/mlir-23"]
+
 [[bin]]
 name = "coblang-test"
 path = "src/bin/coblang_test.rs"

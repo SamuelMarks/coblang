@@ -1,4 +1,4 @@
-//! Audited LLVM 20 `LLVMDIBuilder` DWARF debug info synthesis (`Milestone M21`).
+//! Audited LLVM 20 & LLVM 23 `LLVMDIBuilder` DWARF debug info synthesis (`Milestone M21`).
 //!
 //! Emits standard DWARF v4 debug metadata when `-g` is passed:
 //! - `DICompileUnit` (`DW_LANG_Cobol85`) + `DIFile` + module flags (`Dwarf Version`, `Debug Info Version`);
@@ -15,9 +15,10 @@ use coblang_diag::{SourceMap, SymbolInterner};
 use coblang_dynload::{SymbolMangleStyle, mangle_program_symbol};
 use coblang_hir::{HirDataItem, HirModule, HirProgram, HirStorageSection, HirType, Signedness};
 use coblang_mlir::storage_init::build_program_storage_plan_with_owners;
-use llvm_sys::LLVMModuleFlagBehavior;
-use llvm_sys::analysis::{LLVMVerifierFailureAction, LLVMVerifyModule};
-use llvm_sys::core::{
+use coblang_mlir_ffi::active_llvm_toolchain_version;
+use coblang_mlir_ffi::llvm_c::LLVMModuleFlagBehavior;
+use coblang_mlir_ffi::llvm_c::analysis::{LLVMVerifierFailureAction, LLVMVerifyModule};
+use coblang_mlir_ffi::llvm_c::core::{
     LLVMAddFunction, LLVMAddGlobal, LLVMAddModuleFlag, LLVMAppendBasicBlockInContext, LLVMConstInt,
     LLVMContextCreate, LLVMFunctionType, LLVMGetFirstBasicBlock, LLVMGetFirstInstruction,
     LLVMGetMDKindIDInContext, LLVMGetModuleFlag, LLVMGetNamedFunctionWithLength,
@@ -25,7 +26,7 @@ use llvm_sys::core::{
     LLVMGlobalSetMetadata, LLVMInt32TypeInContext, LLVMIsDeclaration,
     LLVMModuleCreateWithNameInContext, LLVMValueAsMetadata,
 };
-use llvm_sys::debuginfo::{
+use coblang_mlir_ffi::llvm_c::debuginfo::{
     LLVMCreateDIBuilder, LLVMDIBuilderCreateArrayType, LLVMDIBuilderCreateAutoVariable,
     LLVMDIBuilderCreateBasicType, LLVMDIBuilderCreateCompileUnit, LLVMDIBuilderCreateDebugLocation,
     LLVMDIBuilderCreateExpression, LLVMDIBuilderCreateFile, LLVMDIBuilderCreateFunction,
@@ -36,7 +37,7 @@ use llvm_sys::debuginfo::{
     LLVMGetModuleDebugMetadataVersion, LLVMGetSubprogram, LLVMInstructionGetDebugLoc,
     LLVMInstructionSetDebugLoc, LLVMSetSubprogram,
 };
-use llvm_sys::prelude::{
+use coblang_mlir_ffi::llvm_c::prelude::{
     LLVMContextRef, LLVMDIBuilderRef, LLVMMetadataRef, LLVMModuleRef, LLVMValueRef,
 };
 
@@ -245,7 +246,7 @@ pub fn build_dwarf_compile_unit_spec(
     DwarfCompileUnitSpec {
         source_filename,
         source_directory,
-        producer: String::from("coblang 0.1.0 [MLIR/LLVM 20]"),
+        producer: String::from(active_llvm_toolchain_version().dwarf_producer()),
         is_optimized: opt_level != OptimizationLevel::O0,
         subprograms,
         global_variables,

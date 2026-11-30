@@ -1,4 +1,4 @@
-//! Audited `mlir-sys` / `llvm-sys` 201 translation and `TargetMachine` artifact emission.
+//! Audited `coblang-mlir-ffi` MLIR 20/23 -> LLVM 20/23 translation and `TargetMachine` artifact emission.
 
 use std::ffi::{CStr, CString, c_char};
 use std::sync::Once;
@@ -6,28 +6,28 @@ use std::{ptr, slice};
 
 use coblang_common::{CoblangError, OptimizationLevel, Result};
 use coblang_mlir::LoweredLlvmMlirModule;
-use llvm_sys::LLVMLinkage;
-use llvm_sys::core::{
+use coblang_mlir_ffi::llvm_c::core::{
     LLVMContextCreate, LLVMContextDispose, LLVMDisposeMemoryBuffer, LLVMDisposeMessage,
     LLVMDisposeModule, LLVMGetBufferSize, LLVMGetBufferStart, LLVMGetFirstFunction,
     LLVMGetFirstGlobal, LLVMGetNextFunction, LLVMGetNextGlobal, LLVMGetValueName2,
     LLVMIsDeclaration, LLVMPrintModuleToString, LLVMSetDataLayout, LLVMSetLinkage, LLVMSetTarget,
 };
-use llvm_sys::prelude::{LLVMContextRef, LLVMMemoryBufferRef, LLVMModuleRef, LLVMValueRef};
-use llvm_sys::target::{
-    LLVM_InitializeAllAsmParsers, LLVM_InitializeAllAsmPrinters, LLVM_InitializeAllTargetInfos,
-    LLVM_InitializeAllTargetMCs, LLVM_InitializeAllTargets, LLVMCopyStringRepOfTargetData,
-    LLVMDisposeTargetData,
+use coblang_mlir_ffi::llvm_c::prelude::{
+    LLVMContextRef, LLVMMemoryBufferRef, LLVMModuleRef, LLVMValueRef,
 };
-use llvm_sys::target_machine::{
+use coblang_mlir_ffi::llvm_c::target::{
+    LLVMCopyStringRepOfTargetData, LLVMDisposeTargetData, coblang_llvm_initialize_all_targets,
+};
+use coblang_mlir_ffi::llvm_c::target_machine::{
     LLVMCodeGenFileType, LLVMCodeGenOptLevel, LLVMCodeModel, LLVMCreateTargetDataLayout,
     LLVMCreateTargetMachine, LLVMDisposeTargetMachine, LLVMGetDefaultTargetTriple,
     LLVMGetTargetFromTriple, LLVMRelocMode, LLVMTargetMachineEmitToMemoryBuffer,
     LLVMTargetMachineRef, LLVMTargetRef,
 };
-use mlir_sys::mlirTranslateModuleToLLVMIR;
+use coblang_mlir_ffi::llvm_c::{self, LLVMLinkage};
+use coblang_mlir_ffi::mlir_c::{self, mlirTranslateModuleToLLVMIR};
 
-/// Typestate-verified native relocatable object file artifact emitted by LLVM 20.
+/// Typestate-verified native relocatable object file artifact emitted by LLVM 20 or LLVM 23.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledObjectArtifact {
     /// Raw ELF / Mach-O / COFF `.o` bytes.
@@ -119,27 +119,23 @@ impl Drop for OwnedTargetMachine {
     }
 }
 
-/// Initializes all compiled-in LLVM 20 target infos, MC layers, asm parsers, and asm printers once per process.
+/// Initializes all compiled-in LLVM 20/23 target infos, MC layers, asm parsers, and asm printers once per process.
 pub fn ensure_llvm_targets_initialized() {
     /// Process-wide one-time guard preventing concurrent target-registry initialization races.
     static INIT_TARGETS: Once = Once::new();
     INIT_TARGETS.call_once(|| {
         #[expect(
             unsafe_code,
-            reason = "Audited one-time LLVM 20 global target registry initialization."
+            reason = "Audited one-time LLVM 20/23 global target registry initialization."
         )]
         // SAFETY: Protected by `Once`, so global LLVM target registries are initialized at most once across all threads.
         unsafe {
-            LLVM_InitializeAllTargetInfos();
-            LLVM_InitializeAllTargets();
-            LLVM_InitializeAllTargetMCs();
-            LLVM_InitializeAllAsmParsers();
-            LLVM_InitializeAllAsmPrinters();
+            coblang_llvm_initialize_all_targets();
         }
     });
 }
 
-/// Queries LLVM 20's default host target triple (e.g. `arm64-apple-darwin...` or `x86_64-unknown-linux-gnu`).
+/// Queries LLVM 20/23's default host target triple (e.g. `arm64-apple-darwin...` or `x86_64-unknown-linux-gnu`).
 #[must_use]
 pub fn host_default_target_triple() -> String {
     ensure_llvm_targets_initialized();
@@ -206,7 +202,7 @@ pub fn translate_to_llvm_module(lowered: &LoweredLlvmMlirModule<'_>) -> Result<O
 /// # Errors
 ///
 /// Returns [`CoblangError::CodegenTarget`] if MLIR-to-LLVM-IR translation fails.
-pub fn translate_raw_mlir_op(raw_op: mlir_sys::MlirOperation) -> Result<OwnedLlvmModule> {
+pub fn translate_raw_mlir_op(raw_op: mlir_c::MlirOperation) -> Result<OwnedLlvmModule> {
     ensure_llvm_targets_initialized();
     #[expect(
         unsafe_code,
@@ -215,9 +211,9 @@ pub fn translate_raw_mlir_op(raw_op: mlir_sys::MlirOperation) -> Result<OwnedLlv
     // SAFETY: `LLVMContextCreate` creates a dedicated context; `raw_op` is a live `MlirOperation`. On failure `llvm_ctx` is disposed immediately.
     unsafe {
         let llvm_ctx = LLVMContextCreate();
-        let mlir_llvm_ctx = llvm_ctx.cast::<mlir_sys::LLVMOpaqueContext>();
+        let mlir_llvm_ctx = llvm_ctx.cast::<mlir_c::LLVMOpaqueContext>();
         let raw_mod = mlirTranslateModuleToLLVMIR(raw_op, mlir_llvm_ctx);
-        let llvm_mod = raw_mod.cast::<llvm_sys::LLVMModule>();
+        let llvm_mod = raw_mod.cast::<llvm_c::LLVMModule>();
         if llvm_mod.is_null() {
             LLVMContextDispose(llvm_ctx);
             return Err(CoblangError::CodegenTarget {

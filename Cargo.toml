@@ -13,6 +13,7 @@ members = [
     "crates/coblang-fileio",
     "crates/coblang-isam",
     "crates/coblang-report",
+    "crates/coblang-mlir-ffi",
     "crates/coblang-mlir",
     "crates/coblang-codegen",
     "crates/coblang-rt-core",
@@ -45,6 +46,7 @@ coblang-intrinsics = { path = "crates/coblang-intrinsics" }
 coblang-fileio = { path = "crates/coblang-fileio" }
 coblang-isam = { path = "crates/coblang-isam" }
 coblang-report = { path = "crates/coblang-report" }
+coblang-mlir-ffi = { path = "crates/coblang-mlir-ffi" }
 coblang-mlir = { path = "crates/coblang-mlir" }
 coblang-codegen = { path = "crates/coblang-codegen" }
 coblang-rt-core = { path = "crates/coblang-rt-core" }
@@ -56,10 +58,8 @@ coblang-xml-json = { path = "crates/coblang-xml-json" }
 coblang-scaffold-driver = { path = "tools/scaffold-driver" }
 coblang-test-runner = { path = "tools/test-runner" }
 coblang-test-importer = { path = "tools/test-importer" }
+cc = "1.2"
 derive_more = { version = "2.0.1", default-features = false, features = ["display", "error", "from"] }
-llvm-sys = { version = "201.1.1", features = ["no-llvm-linking"] }
-melior = { version = "0.25.1", default-features = false }
-mlir-sys = "0.5.0"
 regex = "1.11"
 
 [profile.dev]
@@ -146,6 +146,13 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 description = "Shared strongly-typed domain model and unified error enum for coblang test tooling."
+
+[features]
+default = []
+llvm-20 = ["mlir-20"]
+mlir-20 = []
+llvm-23 = ["mlir-23"]
+mlir-23 = []
 
 [dependencies]
 derive_more.workspace = true

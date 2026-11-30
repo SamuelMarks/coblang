@@ -1039,7 +1039,7 @@ fn driver_memory_check_and_dwarf_debug_info_flags() -> Result<()> {
     assert!(ll_txt.contains("!DILocalVariable("));
     assert!(ll_txt.contains("!DIGlobalVariableExpression("));
 
-    // Verify `--emit-mlir -O2` and `--version` `[MLIR/LLVM 20]` banner via typed API.
+    // Verify `--emit-mlir -O2` and `--version` `[MLIR/LLVM 20|23]` banner via typed API.
     let mut mlir_out = Vec::new();
     let mlir_code = coblang_scaffold_driver::execute_compiler_driver_typed(
         DriverFlavor::Coblang,
@@ -1060,7 +1060,9 @@ fn driver_memory_check_and_dwarf_debug_info_flags() -> Result<()> {
         &mut ll_err,
     )?;
     assert_eq!(ver_code, coblang_scaffold_driver::CobolExitCode::SUCCESS);
-    assert!(String::from_utf8_lossy(&ver_out).contains("[MLIR/LLVM 20]"));
+    let expected_tag =
+        coblang_scaffold_driver::active_llvm_toolchain_version().version_banner_tag();
+    assert!(String::from_utf8_lossy(&ver_out).contains(expected_tag));
 
     std::fs::remove_dir_all(&tmp)?;
     Ok(())

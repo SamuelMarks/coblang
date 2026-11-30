@@ -9,11 +9,11 @@ use coblang_common::{
     ByteLength, ByteOffset, Capability, CoblangError, CobolExitCode, ColumnNumber, CompilationMode,
     CompileCSpec, CompileCobolSpec, DataItemId, DiagnosticSeverity, Dialect, DigitCount,
     ExpansionId, ExpectedDiagnostic, FeatureTag, FileConnectorId, FileId, FileStatusCode,
-    FileStatusKind, LevelNumber, LineNumber, NistModule, OptimizationLevel, OutputMatcher,
-    ProcedureId, ProgramUnitId, Provenance, ReportId, ResolvedLocation, ResourceLimitKind, Result,
-    RunBinarySpec, ScaleFactor, ScopeId, SourceFormat, SourceSpan, SuiteId, SymbolId, TestManifest,
-    TestOutcome, TestStep, TextEncoding, WorkspaceFile, decode_manifest_bundle,
-    encode_manifest_bundle, hex_decode, hex_decode_utf8, hex_encode,
+    FileStatusKind, LevelNumber, LineNumber, LlvmToolchainVersion, NistModule, OptimizationLevel,
+    OutputMatcher, ProcedureId, ProgramUnitId, Provenance, ReportId, ResolvedLocation,
+    ResourceLimitKind, Result, RunBinarySpec, ScaleFactor, ScopeId, SourceFormat, SourceSpan,
+    SuiteId, SymbolId, TestManifest, TestOutcome, TestStep, TextEncoding, WorkspaceFile,
+    decode_manifest_bundle, encode_manifest_bundle, hex_decode, hex_decode_utf8, hex_encode,
 };
 
 /// Exercises harness/frontend `Display` and `Error` implementations of [`CoblangError`].
@@ -115,6 +115,14 @@ fn backend_and_runtime_error_variants_format_cleanly() {
         CoblangError::MlirPassExecution {
             pass_pipeline: String::from("lower-to-llvm"),
             message: String::from("pass failed"),
+        },
+        CoblangError::MlirIrBuild {
+            construct: "OperationBuilder",
+            message: String::from("invalid operand count"),
+        },
+        CoblangError::UnsupportedToolchain {
+            requested: String::from("19"),
+            reason: String::from("expected 20 or 23"),
         },
         CoblangError::CodegenTarget {
             triple: String::from("unknown-triple"),
@@ -820,6 +828,111 @@ fn strong_typed_bounds_and_file_status_roundtrip() -> Result<()> {
         };
         assert!(err.to_string().contains(rk.as_str()));
     }
+    Ok(())
+}
+
+/// Exercises all [`LlvmToolchainVersion`] accessors, banners, env-var keys, and version parsers.
+#[test]
+fn llvm_toolchain_version_domain_roundtrip() -> Result<()> {
+    assert_eq!(
+        LlvmToolchainVersion::ALL,
+        &[LlvmToolchainVersion::V20, LlvmToolchainVersion::V23]
+    );
+    assert_eq!(LlvmToolchainVersion::V20.major(), 20);
+    assert_eq!(LlvmToolchainVersion::V23.major(), 23);
+    assert_eq!(LlvmToolchainVersion::V20.as_str(), "20");
+    assert_eq!(LlvmToolchainVersion::V23.as_str(), "23");
+    assert_eq!(LlvmToolchainVersion::V20.feature_flag(), "llvm-20");
+    assert_eq!(LlvmToolchainVersion::V23.feature_flag(), "llvm-23");
+    assert_eq!(
+        LlvmToolchainVersion::V20.mlir_prefix_env_var(),
+        "MLIR_SYS_200_PREFIX"
+    );
+    assert_eq!(
+        LlvmToolchainVersion::V23.mlir_prefix_env_var(),
+        "MLIR_SYS_230_PREFIX"
+    );
+    assert_eq!(
+        LlvmToolchainVersion::V20.llvm_prefix_env_var(),
+        "LLVM_SYS_201_PREFIX"
+    );
+    assert_eq!(
+        LlvmToolchainVersion::V23.llvm_prefix_env_var(),
+        "LLVM_SYS_231_PREFIX"
+    );
+    assert_eq!(
+        LlvmToolchainVersion::V20.tablegen_prefix_env_var(),
+        "TABLEGEN_200_PREFIX"
+    );
+    assert_eq!(
+        LlvmToolchainVersion::V23.tablegen_prefix_env_var(),
+        "TABLEGEN_230_PREFIX"
+    );
+    assert_eq!(
+        LlvmToolchainVersion::V20.version_banner_tag(),
+        "[MLIR/LLVM 20]"
+    );
+    assert_eq!(
+        LlvmToolchainVersion::V23.version_banner_tag(),
+        "[MLIR/LLVM 23]"
+    );
+    assert_eq!(
+        LlvmToolchainVersion::V20.dwarf_producer(),
+        "coblang 0.1.0 [MLIR/LLVM 20]"
+    );
+    assert_eq!(
+        LlvmToolchainVersion::V23.dwarf_producer(),
+        "coblang 0.1.0 [MLIR/LLVM 23]"
+    );
+    assert_eq!(
+        LlvmToolchainVersion::V20.info_compiler_label(),
+        "coblang MLIR/LLVM 20 COBOL compiler"
+    );
+    assert_eq!(
+        LlvmToolchainVersion::V23.info_compiler_label(),
+        "coblang MLIR/LLVM 23 COBOL compiler"
+    );
+    assert_eq!(
+        LlvmToolchainVersion::V20.info_backend_line(),
+        "  backend          : MLIR + LLVM 20 native codegen"
+    );
+    assert_eq!(
+        LlvmToolchainVersion::V23.info_backend_line(),
+        "  backend          : MLIR + LLVM 23 native codegen"
+    );
+    assert_eq!(
+        LlvmToolchainVersion::from_major(20)?,
+        LlvmToolchainVersion::V20
+    );
+    assert_eq!(
+        LlvmToolchainVersion::from_major(23)?,
+        LlvmToolchainVersion::V23
+    );
+    assert!(LlvmToolchainVersion::from_major(21).is_err());
+    assert_eq!(
+        LlvmToolchainVersion::parse_llvm_config_version("20.1.8\n")?,
+        LlvmToolchainVersion::V20
+    );
+    assert_eq!(
+        LlvmToolchainVersion::parse_llvm_config_version("23.1.6git")?,
+        LlvmToolchainVersion::V23
+    );
+    assert!(LlvmToolchainVersion::parse_llvm_config_version("20").is_err());
+    assert!(LlvmToolchainVersion::parse_llvm_config_version("xx.1.0").is_err());
+    assert!(LlvmToolchainVersion::parse_llvm_config_version("22.1.8").is_err());
+    for sel20 in ["20", "llvm-20", "LLVM20", "mlir-20", "mlir20"] {
+        assert_eq!(
+            LlvmToolchainVersion::parse_selector(sel20)?,
+            LlvmToolchainVersion::V20
+        );
+    }
+    for sel23 in [" 23 ", "llvm-23", "LLVM23", "mlir-23", "mlir23"] {
+        assert_eq!(
+            LlvmToolchainVersion::parse_selector(sel23)?,
+            LlvmToolchainVersion::V23
+        );
+    }
+    assert!(LlvmToolchainVersion::parse_selector("llvm-19").is_err());
 
     Ok(())
 }

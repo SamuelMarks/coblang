@@ -444,10 +444,15 @@ fn build_sandbox_env(sandbox: &Path, rt_lib_dir: Option<&Path>) -> Vec<(String, 
     ];
     if let Some(rt_dir) = rt_lib_dir {
         let rt_s = rt_dir.to_string_lossy().into_owned();
-        env_vars.push((String::from("COBLANG_RT_LIB_DIR"), rt_s.clone()));
-        env_vars.push((String::from("DYLD_LIBRARY_PATH"), rt_s.clone()));
-        env_vars.push((String::from("LD_LIBRARY_PATH"), rt_s));
+        let lib_search = format!("{}:{rt_s}", sandbox.display());
+        env_vars.push((String::from("COBLANG_RT_LIB_DIR"), rt_s));
+        env_vars.push((String::from("DYLD_LIBRARY_PATH"), lib_search.clone()));
+        env_vars.push((String::from("LD_LIBRARY_PATH"), lib_search));
     }
+    env_vars.push((
+        String::from("GLIBC_TUNABLES"),
+        String::from("glibc.rtld.optional_static_tls=4096"),
+    ));
     env_vars.push((String::from("COB_STACKTRACE"), String::from("0")));
     env_vars
 }
