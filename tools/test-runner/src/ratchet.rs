@@ -162,9 +162,10 @@ pub fn verify_ratchet(
         {
             if baseline.outcome == TestOutcome::Pass && rec.outcome != TestOutcome::Pass {
                 violations.push(format!(
-                    "REGRESSION {}: baseline PASS became {}",
+                    "REGRESSION {}: baseline PASS became {} ({})",
                     rec.id,
-                    rec.outcome.as_str()
+                    rec.outcome.as_str(),
+                    rec.detail
                 ));
             } else if baseline.outcome == TestOutcome::XFail && rec.outcome == TestOutcome::Pass {
                 violations.push(format!(

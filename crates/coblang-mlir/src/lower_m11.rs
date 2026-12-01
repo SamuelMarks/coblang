@@ -1240,6 +1240,44 @@ pub(crate) fn emit_cancel_pending_global(
     Ok(())
 }
 
+/// Strongly-typed set tracking live, parented MLIR `Operation` raw addresses already rewritten
+/// by `visit_and_rewrite_block_ops`.
+///
+/// Operations detached and destroyed via `remove_from_parent` MUST go through
+/// [`Self::evict_and_remove`] so their freed C++ heap addresses are removed before destruction
+/// and cannot collide with later allocations (allocator ABA).
+#[derive(Default)]
+struct PatchedOpSet {
+    /// Raw `MlirOperation.ptr` addresses of currently live, parented operations.
+    live_addrs: std::collections::BTreeSet<usize>,
+}
+
+impl PatchedOpSet {
+    /// Clears all tracked live operation addresses when switching to a new compilation unit.
+    fn clear(&mut self) {
+        self.live_addrs.clear();
+    }
+
+    /// Marks `op` as patched, returning `true` if `op` had not previously been recorded.
+    ///
+    /// # Arguments
+    ///
+    /// * `op` - Live MLIR operation handle being visited.
+    fn mark_if_new<'c, 'a, T: OperationLike<'c, 'a>>(&mut self, op: &T) -> bool {
+        self.live_addrs.insert(op.to_raw().ptr as usize)
+    }
+
+    /// Evicts `op`'s address from the live set and detaches/destroys `op` from its parent block.
+    ///
+    /// # Arguments
+    ///
+    /// * `op` - Mutably borrowed MLIR operation to remove and destroy.
+    fn evict_and_remove(&mut self, op: melior::ir::operation::OperationRefMut<'_, '_>) {
+        let _ = self.live_addrs.remove(&(op.to_raw().ptr as usize));
+        let _ = op.remove_from_parent();
+    }
+}
+
 /// Compile-time metadata tracked per [`ModuleLowerState`] for nested visibility, `AS` aliases,
 /// `INITIAL`/`CHAINING` markers, and post-lowering `ANY LENGTH` / `POINTER` / `NARG` IR fixups.
 #[derive(Default)]
@@ -1262,8 +1300,8 @@ pub(crate) struct ModuleM11UnitRules {
     pointer_ssa_ptrs: std::collections::BTreeSet<usize>,
     /// Recorded SSA pointer keys of `NUMBER-OF-CALL-PARAMETERS` special-register views.
     narg_ssa_ptrs: std::collections::BTreeSet<usize>,
-    /// Raw MLIR `Operation` pointers already rewritten by `visit_and_rewrite_block_ops`.
-    patched_ops: std::collections::BTreeSet<usize>,
+    /// Live MLIR `Operation` handles already rewritten by `visit_and_rewrite_block_ops`.
+    patched_ops: PatchedOpSet,
 }
 
 /// Recursively records containment, `COMMON` visibility, and `PROGRAM-ID ... AS "..."` aliases
@@ -3446,17 +3484,21 @@ fn visit_and_rewrite_block_ops<'ctx, 'b, 'e: 'b>(
     }
     let (any_map, _, narg_set) = tables;
     if spec_infos.0.is_some() || !any_map.is_empty() {
+        let mut rules = state.m11_rules.borrow_mut();
         while drop_one_unpatched_disp(
             cur_blk.first_operation_mut(),
             spec_infos.0.is_some(),
             narg_set,
             any_map,
+            &mut rules.patched_ops,
         ) {}
     }
     Ok(())
 }
 
-/// Removes at most one unpatched `DispPushField` operation referencing `narg_set` or `any_map`, returning `true` if removed.
+/// Removes at most one unpatched `DispPushField` or `DispPushRaw` operation referencing `narg_set`
+/// or `any_map`, evicting its address from `patched_ops` prior to destruction, and returning `true`
+/// if removed.
 ///
 /// # Arguments
 ///
@@ -3464,11 +3506,13 @@ fn visit_and_rewrite_block_ops<'ctx, 'b, 'e: 'b>(
 /// * `drop_narg` - Whether `narg_spec_info` was active.
 /// * `narg_set` - Recorded `NUMBER-OF-CALL-PARAMETERS` SSA pointer keys.
 /// * `any_map` - Recorded `ANY LENGTH` SSA pointer keys.
+/// * `patched_ops` - Live patched-operation tracker evicted before removing `cur`.
 fn drop_one_unpatched_disp(
     cur: Option<melior::ir::operation::OperationRefMut<'_, '_>>,
     drop_narg: bool,
     narg_set: &std::collections::BTreeSet<usize>,
     any_map: &std::collections::BTreeMap<usize, u32>,
+    patched_ops: &mut PatchedOpSet,
 ) -> bool {
     let Some(mut op) = cur else {
         return false;
@@ -3502,10 +3546,16 @@ fn drop_one_unpatched_disp(
         drop_for_narg || drop_for_any
     };
     if should_drop {
-        op.remove_from_parent();
+        patched_ops.evict_and_remove(op);
         true
     } else {
-        drop_one_unpatched_disp(op.next_in_block_mut(), drop_narg, narg_set, any_map)
+        drop_one_unpatched_disp(
+            op.next_in_block_mut(),
+            drop_narg,
+            narg_set,
+            any_map,
+            patched_ops,
+        )
     }
 }
 
@@ -3552,8 +3602,7 @@ fn apply_single_op_m11_fixup<'ctx, 'b, 'e: 'b>(
     state: &ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<()> {
-    let op_raw_id = op.to_raw().ptr as usize;
-    let already_patched = !state.m11_rules.borrow_mut().patched_ops.insert(op_raw_id);
+    let already_patched = !state.m11_rules.borrow_mut().patched_ops.mark_if_new(&op);
     if already_patched {
         return Ok(());
     }
@@ -6737,5 +6786,110 @@ END PROGRAM ASBESTOS.
                 must(lower_hir_to_cobol_mlir(&ctx, &h_err, &sm, &interner).is_err());
             }
         });
+    }
+
+    /// Verifies that `drop_one_unpatched_disp` evicts destroyed operation addresses from
+    /// [`PatchedOpSet`] prior to removal so recycled heap allocations cannot collide (ABA).
+    #[test]
+    fn drop_unpatched_disp_evicts_patched_ops_before_destruction() {
+        let ctx = CobolMlirContext::new();
+        let raw = ctx.raw();
+        let loc = Location::unknown(raw);
+        let region = Region::new();
+        let block = region.append_block(Block::new(&[]));
+
+        let ptr_ty = llvm_ptr_type(&ctx);
+        let i64_ty: Type<'_> = IntegerType::new(raw, 64).into();
+        let p0_op = block.append_operation(llvm::zero(ptr_ty, loc));
+        let len_op = block.append_operation(arith::constant(
+            raw,
+            IntegerAttribute::new(i64_ty, 1).into(),
+            loc,
+        ));
+        let checked_evict =
+            p0_op
+                .result(0)
+                .ok()
+                .zip(len_op.result(0).ok())
+                .is_some_and(|(p0_res, len_res)| {
+                    let p0_val: Value<'_, '_> = p0_res.into();
+                    let len_val: Value<'_, '_> = len_res.into();
+                    (CobolRtDispatchOp {
+                        target: RtDispatchTarget::DispPushRaw,
+                        operands: &[p0_val, len_val],
+                    })
+                    .build(&ctx, loc)
+                    .is_ok_and(|raw_disp| {
+                        let disp_ref = block.append_operation(raw_disp);
+                        let disp_addr = disp_ref.to_raw().ptr as usize;
+
+                        let mut patched = PatchedOpSet::default();
+                        must(patched.mark_if_new(&disp_ref));
+                        must(!patched.mark_if_new(&disp_ref));
+                        must(patched.live_addrs.contains(&disp_addr));
+
+                        let narg_set = std::collections::BTreeSet::new();
+                        let mut any_map = std::collections::BTreeMap::new();
+                        let _ = any_map.insert(p0_val.to_raw().ptr as usize, 39_u32);
+
+                        must(drop_one_unpatched_disp(
+                            block.first_operation_mut(),
+                            false,
+                            &narg_set,
+                            &any_map,
+                            &mut patched,
+                        ));
+                        must(!patched.live_addrs.contains(&disp_addr));
+                        must(!drop_one_unpatched_disp(
+                            block.first_operation_mut(),
+                            false,
+                            &narg_set,
+                            &any_map,
+                            &mut patched,
+                        ));
+                        true
+                    })
+                });
+        must(checked_evict);
+    }
+
+    /// Verifies that multi-`ENTRY` subprograms displaying `ANY LENGTH` parameters retain their
+    /// rewritten `coblang_rt_disp_push_raw` call in every entry body (regression for `0193`).
+    #[test]
+    fn multi_entry_any_length_preserves_display_in_all_bodies() {
+        let ctx = CobolMlirContext::new();
+        let src = r"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. SUB.
+DATA DIVISION.
+LINKAGE SECTION.
+01 N PIC 9(8).
+01 X PIC X ANY LENGTH.
+01 Z PIC X ANY LENGTH.
+01 CN PIC 9(9) COMP-5.
+PROCEDURE DIVISION USING BY VALUE N, BY REFERENCE X.
+    DISPLAY N X.
+    EXIT PROGRAM.
+ENTRY 'SUB2' USING Z, BY VALUE N.
+    DISPLAY N Z.
+    EXIT PROGRAM.
+ENTRY 'CSUB5' USING BY VALUE CN, BY REFERENCE Z.
+    DISPLAY CN Z.
+    EXIT PROGRAM.
+END PROGRAM SUB.
+";
+        let dcfg = DialectConfig::for_dialect(Dialect::Ibm);
+        let checked_multi_entry = build_hir(src, &dcfg).is_some_and(|(h, sm, interner)| {
+            lower_hir_to_cobol_mlir(&ctx, &h, &sm, &interner).is_ok_and(|vm| {
+                let rendered = vm.as_module().as_operation().to_string();
+                must(rendered.matches("m11_any_fixed").count() == 3);
+                lower_cobol_to_llvm_mlir(&ctx, &vm, OptimizationLevel::O0, MainEntryMode::EmitMain)
+                    .is_ok_and(|lm| {
+                        let ll = lm.as_module().as_operation().to_string();
+                        ll.matches("coblang_rt_disp_push_raw").count() >= 3
+                    })
+            })
+        });
+        must(checked_multi_entry);
     }
 }

@@ -1365,11 +1365,31 @@ fn ratchet_cli_lit_and_binary_coverage() -> Result<()> {
     let js = render_summary_json(&recs);
     assert!(js.contains(r#""canary":{"total":1"#));
 
-    for (id, suite, outcome) in [
-        ("t/fail", SuiteId::Canary, TestOutcome::Fail),
-        ("t/xpass", SuiteId::Canary, TestOutcome::XPass),
-        ("t/pass", SuiteId::Canary, TestOutcome::XFail),
-        ("t/xfail", SuiteId::Gcobol, TestOutcome::Pass),
+    for (id, suite, outcome, expected_snippet) in [
+        (
+            "t/fail",
+            SuiteId::Canary,
+            TestOutcome::Fail,
+            "FAIL t/fail: delta",
+        ),
+        (
+            "t/xpass",
+            SuiteId::Canary,
+            TestOutcome::XPass,
+            "XPASS t/xpass: delta",
+        ),
+        (
+            "t/pass",
+            SuiteId::Canary,
+            TestOutcome::XFail,
+            "REGRESSION t/pass: baseline PASS became XFAIL (delta)",
+        ),
+        (
+            "t/xfail",
+            SuiteId::Gcobol,
+            TestOutcome::Pass,
+            "UNRECORDED PROGRESSION t/xfail: baseline XFAIL became PASS",
+        ),
     ] {
         let bad = TestExecutionRecord {
             id: String::from(id),
@@ -1378,7 +1398,13 @@ fn ratchet_cli_lit_and_binary_coverage() -> Result<()> {
             detail: String::from("delta"),
             feature_tags: Vec::new(),
         };
-        assert!(verify_ratchet(&[bad], Some(&snap)).is_err());
+        let err_msg = verify_ratchet(&[bad], Some(&snap))
+            .err()
+            .map_or_else(String::new, |e| e.to_string());
+        assert!(
+            err_msg.contains(expected_snippet),
+            "expected `{expected_snippet}` in `{err_msg}`"
+        );
     }
 
     exercise_cli_parser_errors()?;
