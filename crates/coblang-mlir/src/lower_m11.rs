@@ -214,23 +214,6 @@ fn collect_prog_any_length_item_ids(prog: &HirProgram) -> std::collections::BTre
     out
 }
 
-/// Returns `true` when `module.body()` already contains at least one `cobol.program` operation.
-///
-/// # Arguments
-///
-/// * `module` - Active MLIR [`melior::ir::Module`].
-#[must_use]
-fn module_has_any_cobol_program(module: &melior::ir::Module<'_>) -> bool {
-    let mut cur = module.body().first_operation();
-    while let Some(op) = cur {
-        if op.name().as_string_ref().as_str() == Ok("cobol.program") {
-            return true;
-        }
-        cur = op.next_in_block();
-    }
-    false
-}
-
 /// Formats the module-level 8-byte global symbol storing the active byte length of an `ANY LENGTH` item.
 ///
 /// # Arguments
@@ -243,7 +226,7 @@ fn any_len_global_sym(prog_id: u32, item_id: u32) -> String {
 }
 
 /// Records SSA pointer handles of unsubscripted `ANY LENGTH` parameters, elementary `POINTER`
-/// items, and `NUMBER-OF-CALL-PARAMETERS` in [`MODULE_M11_RULES`] for post-lowering IR fixup.
+/// items, and `NUMBER-OF-CALL-PARAMETERS` in `state.m11_rules` for post-lowering IR fixup.
 ///
 /// # Arguments
 ///
@@ -261,15 +244,15 @@ fn record_special_place_ssa_ptr(
         return;
     }
     let raw_key = ptr.to_raw().ptr as usize;
-    let state_key = (&raw const state.program_symbols) as usize;
     let prog_u32 = prog_ctx.prog.id.as_u32();
     let item_u32 = place.item.as_u32();
 
-    let is_any_item = MODULE_M11_RULES.with(|cell| {
-        cell.borrow()
-            .get(&state_key)
-            .is_some_and(|r| r.any_len_items.contains(&(prog_u32, item_u32)))
-    }) || collect_prog_any_length_item_ids(prog_ctx.prog).contains(&item_u32);
+    let is_any_item = state
+        .m11_rules
+        .borrow()
+        .any_len_items
+        .contains(&(prog_u32, item_u32))
+        || collect_prog_any_length_item_ids(prog_ctx.prog).contains(&item_u32);
     let is_ptr_ty = matches!(
         place.effective_ty,
         HirType::Pointer | HirType::ProgramPointer
@@ -289,22 +272,17 @@ fn record_special_place_ssa_ptr(
     if !is_any_item && !is_ptr_ty && !is_narg {
         return;
     }
-    let mod_ptr_id = state.module.as_operation().to_raw().ptr as usize;
-    MODULE_M11_RULES.with(|cell| {
-        let mut map = cell.borrow_mut();
-        let entry = map.entry(state_key).or_default();
-        entry.module_raw_ptr = mod_ptr_id;
-        if is_any_item {
-            let _ = entry.any_len_items.insert((prog_u32, item_u32));
-            let _ = entry.any_len_ssa_ptrs.insert(raw_key, item_u32);
-        }
-        if is_ptr_ty {
-            let _ = entry.pointer_ssa_ptrs.insert(raw_key);
-        }
-        if is_narg {
-            let _ = entry.narg_ssa_ptrs.insert(raw_key);
-        }
-    });
+    let mut entry = state.m11_rules.borrow_mut();
+    if is_any_item {
+        let _ = entry.any_len_items.insert((prog_u32, item_u32));
+        let _ = entry.any_len_ssa_ptrs.insert(raw_key, item_u32);
+    }
+    if is_ptr_ty {
+        let _ = entry.pointer_ssa_ptrs.insert(raw_key);
+    }
+    if is_narg {
+        let _ = entry.narg_ssa_ptrs.insert(raw_key);
+    }
 }
 
 /// Emits `@coblang_rt_check_based` with `file:line`, root name, and accessed item name.
@@ -1265,11 +1243,7 @@ pub(crate) fn emit_cancel_pending_global(
 /// Compile-time metadata tracked per [`ModuleLowerState`] for nested visibility, `AS` aliases,
 /// `INITIAL`/`CHAINING` markers, and post-lowering `ANY LENGTH` / `POINTER` / `NARG` IR fixups.
 #[derive(Default)]
-struct ModuleM11UnitRules {
-    /// Raw MLIR `Module` operation pointer identifying the active compilation unit.
-    module_raw_ptr: usize,
-    /// Whether `ProgramUnitId(0)` primary entry has already been processed in this module.
-    seen_root_zero: bool,
+pub(crate) struct ModuleM11UnitRules {
     /// Active `ProgramUnitId` whose SSA fixup maps are currently populated.
     active_unit_id: Option<u32>,
     /// Map of `child_canon_sym -> (parent_canon_sym, is_common)` for all nested programs in tree.
@@ -1290,12 +1264,6 @@ struct ModuleM11UnitRules {
     narg_ssa_ptrs: std::collections::BTreeSet<usize>,
     /// Raw MLIR `Operation` pointers already rewritten by `visit_and_rewrite_block_ops`.
     patched_ops: std::collections::BTreeSet<usize>,
-}
-
-std::thread_local! {
-    /// Per-thread lowering table keyed by `&state.program_symbols` address.
-    static MODULE_M11_RULES: std::cell::RefCell<std::collections::BTreeMap<usize, ModuleM11UnitRules>> =
-        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
 }
 
 /// Recursively records containment, `COMMON` visibility, and `PROGRAM-ID ... AS "..."` aliases
@@ -1437,7 +1405,6 @@ fn register_program_m11_markers_and_tree(
     state: &mut ModuleLowerState<'_, '_>,
     loc: Location<'_>,
 ) -> Result<()> {
-    let key = (&raw const state.program_symbols) as usize;
     let is_nonrec_init = prog_ctx.prog.initial_state == HirInitialState::ResetInitial
         && prog_ctx.prog.recursivity != HirRecursivity::Recursive;
     let has_chaining = prog_ctx
@@ -1445,25 +1412,14 @@ fn register_program_m11_markers_and_tree(
         .using_params
         .iter()
         .any(|p| p.source == HirParamSource::Chaining);
-    let is_first_prog_in_module = !module_has_any_cobol_program(&state.module);
     let prog_u32 = prog_ctx.prog.id.as_u32();
     let any_ids = collect_prog_any_length_item_ids(prog_ctx.prog);
 
-    let mod_ptr_id = state.module.as_operation().to_raw().ptr as usize;
     let mut new_markers: Vec<String> = Vec::new();
     let mut new_anylen_globals: Vec<String> = Vec::new();
     let mut alias_wrappers: Vec<(String, String)> = Vec::new();
-    let mut is_top_level = false;
-    MODULE_M11_RULES.with(|cell| {
-        let mut map = cell.borrow_mut();
-        let entry = map.entry(key).or_default();
-        if entry.module_raw_ptr != mod_ptr_id || is_first_prog_in_module {
-            *entry = ModuleM11UnitRules {
-                module_raw_ptr: mod_ptr_id,
-                ..ModuleM11UnitRules::default()
-            };
-        }
-        entry.seen_root_zero = true;
+    {
+        let mut entry = state.m11_rules.borrow_mut();
         if entry.active_unit_id != Some(prog_u32) {
             entry.active_unit_id = Some(prog_u32);
             entry.any_len_ssa_ptrs.clear();
@@ -1478,7 +1434,7 @@ fn register_program_m11_markers_and_tree(
                 new_anylen_globals.push(gsym);
             }
         }
-        is_top_level = !entry.contained.contains_key(&prog_ctx.canon_sym);
+        let is_top_level = !entry.contained.contains_key(&prog_ctx.canon_sym);
         let parent_c = entry
             .contained
             .get(&prog_ctx.canon_sym)
@@ -1487,7 +1443,7 @@ fn register_program_m11_markers_and_tree(
             prog_ctx.prog,
             parent_c.as_deref(),
             state,
-            entry,
+            &mut entry,
             &mut alias_wrappers,
         );
         if is_nonrec_init || has_chaining {
@@ -1505,7 +1461,7 @@ fn register_program_m11_markers_and_tree(
                 }
             }
         }
-    });
+    }
 
     emit_registered_anylen_and_marker_stubs(
         &new_anylen_globals,
@@ -3348,14 +3304,12 @@ type FixupSpecPair<'a> = (Option<&'a (String, u32)>, Option<&'a (String, u32)>);
 ///
 /// * `sym` - Global symbol name.
 /// * `ty` - Encoded [`HirType`].
-/// * `state_key` - Thread-local module rule key.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
 fn emit_static_const_spec_once(
     sym: String,
     ty: HirType,
-    state_key: usize,
     prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
     state: &mut ModuleLowerState<'_, '_>,
     loc: Location<'_>,
@@ -3363,13 +3317,11 @@ fn emit_static_const_spec_once(
     let spec = make_runtime_field_spec(ty, prog_ctx.prog.formatting);
     let encoded = coblang_rt_core::desc_codec::encode_field_spec(&spec);
     let len_u32 = u32::try_from(encoded.len().max(1)).unwrap_or(1);
-    let need_emit = MODULE_M11_RULES.with(|cell| {
-        cell.borrow_mut()
-            .entry(state_key)
-            .or_default()
-            .emitted_markers
-            .insert(sym.clone())
-    });
+    let need_emit = state
+        .m11_rules
+        .borrow_mut()
+        .emitted_markers
+        .insert(sym.clone());
     if need_emit {
         let st_op = CobolStorageOp {
             sym_name: &sym,
@@ -3400,16 +3352,14 @@ fn rewrite_m11_special_ops_in_block<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<()> {
-    let state_key = (&raw const state.program_symbols) as usize;
-    let (any_map, ptr_set, narg_set) = MODULE_M11_RULES.with(|cell| {
-        let mut map = cell.borrow_mut();
-        let r = map.entry(state_key).or_default();
+    let (any_map, ptr_set, narg_set) = {
+        let r = state.m11_rules.borrow();
         (
             r.any_len_ssa_ptrs.clone(),
             r.pointer_ssa_ptrs.clone(),
             r.narg_ssa_ptrs.clone(),
         )
-    });
+    };
     let alpha_spec_sym_len = if any_map.is_empty() {
         None
     } else {
@@ -3420,7 +3370,6 @@ fn rewrite_m11_special_ops_in_block<'ctx, 'b, 'e: 'b>(
                 byte_len: 1,
                 justified: coblang_hir::JustifiedSpec::Left,
             },
-            state_key,
             prog_ctx,
             state,
             loc,
@@ -3445,7 +3394,6 @@ fn rewrite_m11_special_ops_in_block<'ctx, 'b, 'e: 'b>(
                 endian: BinaryEndianness::Native,
                 trunc: TruncationPolicy::TruncateToPic,
             },
-            state_key,
             prog_ctx,
             state,
             loc,
@@ -3604,16 +3552,8 @@ fn apply_single_op_m11_fixup<'ctx, 'b, 'e: 'b>(
     state: &ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<()> {
-    let state_key = (&raw const state.program_symbols) as usize;
     let op_raw_id = op.to_raw().ptr as usize;
-    let already_patched = MODULE_M11_RULES.with(|cell| {
-        !cell
-            .borrow_mut()
-            .entry(state_key)
-            .or_default()
-            .patched_ops
-            .insert(op_raw_id)
-    });
+    let already_patched = !state.m11_rules.borrow_mut().patched_ops.insert(op_raw_id);
     if already_patched {
         return Ok(());
     }
@@ -4258,61 +4198,56 @@ fn resolve_in_module_callee(
         return InModuleCallResolution::DynamicDispatch;
     }
     let upper = orig.to_ascii_uppercase();
-    let key = (&raw const state.program_symbols) as usize;
     let caller_sym = prog_ctx.canon_sym.as_str();
+    let rules = state.m11_rules.borrow();
 
-    MODULE_M11_RULES.with(|cell| {
-        let mut map = cell.borrow_mut();
-        let rules = map.entry(key).or_default();
-
-        let mut matched_hidden = false;
-        for exact_case in [true, false] {
-            for (_, cand_name, cand_canon, cand_rec) in &rules.scoped_names {
-                let name_matches = if exact_case {
-                    cand_name == &orig
-                } else {
-                    cand_name.eq_ignore_ascii_case(&orig)
-                };
-                if !name_matches {
-                    continue;
-                }
-                if cand_canon == caller_sym && !*cand_rec {
-                    continue;
-                }
-                if is_in_module_target_callable(rules, state, caller_sym, cand_canon) {
-                    if rules.guarded_targets.contains(cand_canon)
-                        || (!rules.contained.contains_key(cand_canon) && has_on_exc)
-                    {
-                        return InModuleCallResolution::DynamicDispatch;
-                    }
-                    return InModuleCallResolution::StaticVisible(cand_canon.clone(), orig);
-                }
-                matched_hidden = true;
+    let mut matched_hidden = false;
+    for exact_case in [true, false] {
+        for (_, cand_name, cand_canon, cand_rec) in &rules.scoped_names {
+            let name_matches = if exact_case {
+                cand_name == &orig
+            } else {
+                cand_name.eq_ignore_ascii_case(&orig)
+            };
+            if !name_matches {
+                continue;
             }
-        }
-
-        if let Some(canon) = prog_ctx
-            .local_children
-            .get(&upper)
-            .or_else(|| state.in_module_programs.get(&upper))
-        {
-            if is_in_module_target_callable(rules, state, caller_sym, canon) {
-                if !rules.guarded_targets.contains(canon)
-                    && (rules.contained.contains_key(canon) || !has_on_exc)
+            if cand_canon == caller_sym && !*cand_rec {
+                continue;
+            }
+            if is_in_module_target_callable(&rules, state, caller_sym, cand_canon) {
+                if rules.guarded_targets.contains(cand_canon)
+                    || (!rules.contained.contains_key(cand_canon) && has_on_exc)
                 {
-                    return InModuleCallResolution::StaticVisible(canon.clone(), orig);
+                    return InModuleCallResolution::DynamicDispatch;
                 }
-                return InModuleCallResolution::DynamicDispatch;
+                return InModuleCallResolution::StaticVisible(cand_canon.clone(), orig);
             }
             matched_hidden = true;
         }
+    }
 
-        if matched_hidden {
-            InModuleCallResolution::HiddenContained
-        } else {
-            InModuleCallResolution::DynamicDispatch
+    if let Some(canon) = prog_ctx
+        .local_children
+        .get(&upper)
+        .or_else(|| state.in_module_programs.get(&upper))
+    {
+        if is_in_module_target_callable(&rules, state, caller_sym, canon) {
+            if !rules.guarded_targets.contains(canon)
+                && (rules.contained.contains_key(canon) || !has_on_exc)
+            {
+                return InModuleCallResolution::StaticVisible(canon.clone(), orig);
+            }
+            return InModuleCallResolution::DynamicDispatch;
         }
-    })
+        matched_hidden = true;
+    }
+
+    if matched_hidden {
+        InModuleCallResolution::HiddenContained
+    } else {
+        InModuleCallResolution::DynamicDispatch
+    }
 }
 
 /// Lowers a dynamic literal, alphanumeric identifier, or `PROGRAM-POINTER` callee into `(target_ptr, mode_i64)`.

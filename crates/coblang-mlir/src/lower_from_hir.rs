@@ -119,6 +119,8 @@ pub(crate) struct ModuleLowerState<'a, 'ctx> {
     pub(crate) udf_param_types: BTreeMap<String, (Vec<HirType>, coblang_hir::HirProgramFormatting)>,
     /// Last emitted sequential `-ftraceall` `(FileId, line, verb)` tuple inside the active basic block.
     pub(crate) last_emitted_stmt_trace: Option<(coblang_common::FileId, i32, String)>,
+    /// Per-module Milestone M11 containment, `AS` alias, marker, and SSA post-lowering fixup state.
+    pub(crate) m11_rules: RefCell<crate::lower_m11::ModuleM11UnitRules>,
 }
 
 /// Dominated entry-block SSA constant and `CobolFieldViewOp` deduplication pool.
@@ -371,6 +373,7 @@ pub fn lower_hir_to_cobol_mlir<'ctx>(
         udf_unit_ids,
         udf_param_types,
         last_emitted_stmt_trace: None,
+        m11_rules: RefCell::new(crate::lower_m11::ModuleM11UnitRules::default()),
     };
     emit_module_shared_globals(has_oo, emitted_rc_roots, &mut state)?;
 

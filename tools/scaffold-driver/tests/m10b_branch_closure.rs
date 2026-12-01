@@ -937,7 +937,10 @@ fn pipeline_final_save_temps_and_companion_branches() -> Result<()> {
     std::fs::write(tmp.join("s_ok.asm"), format!(".text{LF}"))?;
     std::fs::write(tmp.join("s2.asm"), format!("bad_asm_insn_xyz{LF}"))?;
     let abs_c = tmp.join("comp.c");
-    std::fs::write(&abs_c, format!("int c4(void) {{ return 0; }}{LF}"))?;
+    std::fs::write(
+        &abs_c,
+        format!("extern int c4_ext();{LF}int c4(int a) {{ return c4_ext(a, 1); }}{LF}"),
+    )?;
     assert_eq!(
         run_drv(
             DriverFlavor::Cobc,
@@ -957,6 +960,7 @@ fn pipeline_final_save_temps_and_companion_branches() -> Result<()> {
         .0,
         0
     );
+    verify_c_companion_std_override_flags(&abs_c, &tmp);
     assert_eq!(
         run_drv(
             DriverFlavor::Cobc,
@@ -979,6 +983,31 @@ fn pipeline_final_save_temps_and_companion_branches() -> Result<()> {
 
     std::fs::remove_dir_all(&tmp)?;
     Ok(())
+}
+
+/// Verifies explicit `-A -std=...` and `-A --std=...` companion C standard overrides succeed.
+///
+/// # Arguments
+///
+/// * `abs_c` - Absolute path to the companion `.c` test file.
+/// * `tmp` - Temporary working directory for object output.
+fn verify_c_companion_std_override_flags(abs_c: &Path, tmp: &Path) {
+    let abs_s = abs_c.to_string_lossy();
+    for (std_flag, out_name) in [
+        ("-std=gnu11", "comp_std1.o"),
+        ("--std=gnu11", "comp_std2.o"),
+    ] {
+        assert_eq!(
+            run_drv(
+                DriverFlavor::Cobc,
+                &["-c", "-A", std_flag, "-o", out_name, &abs_s],
+                &[],
+                tmp,
+            )
+            .0,
+            0
+        );
+    }
 }
 
 /// Closes `-m -j` module execution, `$COB_*_EXT` link suffixes, absolute `.o` inputs, and `cobcrun -c` precedence.

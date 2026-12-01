@@ -13,7 +13,8 @@ use coblang_codegen::llvm_bridge::{
 use coblang_codegen::{
     LinkArtifactKind, LinkerInvocationSpec, active_llvm_toolchain_version, emit_llvm_ir_text,
     emit_target_assembly, emit_target_object, host_default_target_triple, invoke_system_linker,
-    locate_runtime_lib_dir, resolve_output_path, translate_to_llvm_module,
+    locate_runtime_lib_dir, normalize_target_assembly_for_gnu_as, resolve_output_path,
+    translate_to_llvm_module,
 };
 use coblang_common::{CoblangError, Dialect, OptimizationLevel, Result, SourceFormat};
 use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap, SymbolInterner, WarningPolicy};
@@ -137,6 +138,24 @@ STOP RUN 0.
 
     let asm = emit_target_assembly(&llvm_mod, &triple, OptimizationLevel::O1)?;
     assert_ne!(asm, "");
+    assert!(!asm.contains(".prefalign"));
+
+    // Cross-target x86_64 ELF assembly emission must never leak LLVM 23 `.prefalign` directives.
+    let x86_asm =
+        emit_target_assembly(&llvm_mod, "x86_64-unknown-linux-gnu", OptimizationLevel::O0)?;
+    assert!(!x86_asm.contains(".prefalign"));
+
+    // Unit-test every branch of `normalize_target_assembly_for_gnu_as`.
+    assert_eq!(
+        normalize_target_assembly_for_gnu_as("\t.text\n\t.p2align\t4\n"),
+        "\t.text\n\t.p2align\t4\n"
+    );
+    assert_eq!(
+        normalize_target_assembly_for_gnu_as(
+            "\t.text\n\t.prefalign\t4, .Lfunc_end0, nop\n.prefalign_sym:\n\t.prefalign , nop\n\t.prefalign 5, .Lend, 0x90"
+        ),
+        "\t.text\n\t.p2align\t4\n.prefalign_sym:\n\t.prefalign , nop\n\t.p2align\t5"
+    );
 
     let obj = emit_target_object(&llvm_mod, &triple, OptimizationLevel::O2)?;
     assert_eq!(obj.target_triple(), triple);

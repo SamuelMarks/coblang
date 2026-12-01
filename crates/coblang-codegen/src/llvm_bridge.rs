@@ -342,6 +342,46 @@ pub const fn map_codegen_opt_level(opt: OptimizationLevel) -> LLVMCodeGenOptLeve
     }
 }
 
+/// Rewrites LLVM 23+ ELF `.prefalign <pow2>, <end_sym>, <fill>` directives into portable
+/// `.p2align <pow2>` directives accepted by GNU `as` and older Clang assemblers.
+///
+/// # Arguments
+///
+/// * `raw_asm` - Target assembly text emitted by `LLVMTargetMachineEmitToMemoryBuffer`.
+#[must_use]
+pub fn normalize_target_assembly_for_gnu_as(raw_asm: &str) -> String {
+    if !raw_asm.contains(".prefalign") {
+        return String::from(raw_asm);
+    }
+    let mut out = String::with_capacity(raw_asm.len());
+    for line in raw_asm.split_inclusive('\n') {
+        let (body, nl) = match line.strip_suffix('\n') {
+            Some(stripped) => (stripped, "\n"),
+            None => (line, ""),
+        };
+        let trimmed = body.trim_start();
+        if let Some(after_dir) = trimmed.strip_prefix(".prefalign")
+            && let Some(arg_head) = after_dir.strip_prefix(|c: char| c.is_ascii_whitespace())
+            && let Some(pow2) = arg_head
+                .trim_start()
+                .split(',')
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let indent_len = body.len().saturating_sub(trimmed.len());
+            let indent = body.get(..indent_len).unwrap_or("");
+            out.push_str(indent);
+            out.push_str(".p2align\t");
+            out.push_str(pow2);
+            out.push_str(nl);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
 /// Emits target assembly (`.s` / `-S`) for `triple` at `opt`.
 ///
 /// # Arguments
@@ -359,7 +399,8 @@ pub fn emit_target_assembly(
     opt: OptimizationLevel,
 ) -> Result<String> {
     let bytes = emit_machine_buffer(module, triple, opt, LLVMCodeGenFileType::LLVMAssemblyFile)?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    let raw_asm = String::from_utf8_lossy(&bytes);
+    Ok(normalize_target_assembly_for_gnu_as(&raw_asm))
 }
 
 /// Emits native relocatable object code (`.o` / `-c`) for `triple` at `opt`.

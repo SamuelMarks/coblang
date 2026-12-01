@@ -123,7 +123,7 @@ impl CopybookResolver for FilesystemCopybookResolver {
                     base.join(format!("{clean_name}.{ext}"))
                 };
                 let candidate = normalize_lexical_dotdot(&raw_candidate);
-                if candidate.is_file() && (ext.is_empty() || has_exact_filename_case(&candidate)) {
+                if candidate_matches_on_disk(&candidate, !ext.is_empty()) {
                     let content = std::fs::read_to_string(&candidate)?;
                     return Ok((candidate, content));
                 }
@@ -145,11 +145,29 @@ impl CopybookResolver for FilesystemCopybookResolver {
     }
 }
 
+/// Checks whether `candidate` is an existing regular file, enforcing exact directory-entry
+/// filename casing on case-insensitive filesystems when `require_exact_case` is `true`.
+///
+/// # Arguments
+///
+/// * `candidate` - Candidate copybook filesystem path.
+/// * `require_exact_case` - `true` for extension-probed candidates (`.cpy` vs `.CPY`).
+#[must_use]
+fn candidate_matches_on_disk(candidate: &Path, require_exact_case: bool) -> bool {
+    if !candidate.is_file() {
+        return false;
+    }
+    if !require_exact_case {
+        return true;
+    }
+    has_exact_filename_case(candidate)
+}
+
 /// Checks that `candidate.file_name()` matches the exact casing of the directory entry on disk.
 ///
 /// # Arguments
 ///
-/// * `candidate` - Existing regular file path to verify.
+/// * `candidate` - Candidate file path whose basename is checked against its parent directory.
 #[must_use]
 fn has_exact_filename_case(candidate: &Path) -> bool {
     let parent = candidate
@@ -1004,4 +1022,32 @@ fn resolve_in_caller_or_cwd(
 #[must_use]
 fn unquote(raw: &str) -> &str {
     raw.trim_matches(DQ).trim_matches(SQ)
+}
+
+#[cfg(test)]
+/// Unit tests for copybook filename casing checks on both case-sensitive and case-insensitive filesystems.
+mod tests {
+    use super::{candidate_matches_on_disk, has_exact_filename_case};
+
+    /// Verifies `has_exact_filename_case` and `candidate_matches_on_disk` accept exact casing
+    /// and reject mismatched casing on both case-sensitive and case-insensitive filesystems.
+    #[test]
+    fn exact_filename_case_check_is_filesystem_independent() -> coblang_common::Result<()> {
+        let dir = std::env::temp_dir().join(format!("coblang-pp-copy-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let exact = dir.join("SampleBook.CPY");
+        std::fs::write(&exact, b"       01 X PIC X.\n")?;
+        let wrong_case = dir.join("SampleBook.cpy");
+
+        assert!(has_exact_filename_case(&exact));
+        assert!(!has_exact_filename_case(&wrong_case));
+        assert!(candidate_matches_on_disk(&exact, true));
+        assert!(candidate_matches_on_disk(&exact, false));
+        assert!(!candidate_matches_on_disk(&wrong_case, true));
+        assert!(!candidate_matches_on_disk(&dir.join("missing.cpy"), false));
+
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
 }

@@ -3918,6 +3918,7 @@ fn spawn_output_pipe_attachment(
     if is_missing_local_command(cmd) {
         return Err(FileStatusKind::OpenPermissionDenied37.code());
     }
+    let _ = io::stdout().flush();
     let child = Command::new("sh")
         .args(["-c", cmd])
         .stdin(Stdio::piped())
@@ -4246,6 +4247,61 @@ fn close_engine_only(engine: &mut ConnectorEngine, disp: CloseDisposition) -> Fi
     }
 }
 
+/// RAII guard temporarily setting POSIX `SIGPIPE` (`13`) to `SIG_IGN` (`1`) while writing to
+/// a spawned pipe subprocess's `stdin`, restoring the prior disposition on drop.
+#[cfg(unix)]
+struct ScopedIgnoreSigpipe {
+    /// Previous `SIGPIPE` disposition returned by `signal(13, 1)`.
+    prev_handler: usize,
+}
+
+#[cfg(unix)]
+impl ScopedIgnoreSigpipe {
+    /// Installs `SIG_IGN` for `SIGPIPE` and returns a guard that restores the prior disposition.
+    #[expect(
+        unsafe_code,
+        reason = "Audited POSIX `signal(SIGPIPE, SIG_IGN)` guard around pipe-child stdin writes."
+    )]
+    fn enter() -> Self {
+        unsafe extern "C" {
+            /// Installs a POSIX signal disposition for `sig`, returning the previous handler word.
+            ///
+            /// # Arguments
+            ///
+            /// * `sig` - POSIX signal number.
+            /// * `handler` - Handler address or `SIG_DFL` (`0`) / `SIG_IGN` (`1`).
+            fn signal(sig: core::ffi::c_int, handler: usize) -> usize;
+        }
+        // SAFETY: `13` is POSIX `SIGPIPE` and `1` is `SIG_IGN`; prior disposition is saved for `Drop`.
+        let prev_handler = unsafe { signal(13, 1) };
+        Self { prev_handler }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ScopedIgnoreSigpipe {
+    /// Restores the saved `SIGPIPE` disposition captured in [`Self::enter`].
+    #[expect(
+        unsafe_code,
+        reason = "Audited restoration of the prior POSIX `SIGPIPE` disposition."
+    )]
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            /// Installs a POSIX signal disposition for `sig`, returning the previous handler word.
+            ///
+            /// # Arguments
+            ///
+            /// * `sig` - POSIX signal number.
+            /// * `handler` - Saved signal handler word.
+            fn signal(sig: core::ffi::c_int, handler: usize) -> usize;
+        }
+        // SAFETY: `self.prev_handler` was returned by `signal(13, 1)` in `enter()`.
+        unsafe {
+            let _ = signal(13, self.prev_handler);
+        }
+    }
+}
+
 /// Streams any newly written bytes in `pipe`'s staging file to the live subprocess or standard stream.
 ///
 /// # Arguments
@@ -4293,6 +4349,8 @@ fn sync_pipe_attachment(pipe: &mut PipeAttachment) {
             let delta: Vec<u8> = bytes.iter().skip(*forwarded_bytes).copied().collect();
             if !delta.is_empty() {
                 if let Some(sin) = child.stdin.as_mut() {
+                    #[cfg(unix)]
+                    let _sigpipe_guard = ScopedIgnoreSigpipe::enter();
                     let _ = sin.write_all(&delta);
                     let _ = sin.flush();
                 }
@@ -4608,6 +4666,8 @@ fn execute_write_on_connector(
             .rposition(|&b| b != b' ')
             .map_or(0, |i| i + 1);
         if let Some(sin) = child.stdin.as_mut() {
+            #[cfg(unix)]
+            let _sigpipe_guard = ScopedIgnoreSigpipe::enter();
             let line_bytes: Vec<u8> = rec_slice.iter().take(trimmed_end).copied().collect();
             let _ = sin.write_all(&line_bytes);
             let _ = sin.write_all(b"\n");

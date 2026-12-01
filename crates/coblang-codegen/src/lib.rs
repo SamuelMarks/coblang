@@ -18,5 +18,6 @@ pub use linker::{
 };
 pub use llvm_bridge::{
     CompiledObjectArtifact, OwnedLlvmModule, emit_llvm_ir_text, emit_target_assembly,
-    emit_target_object, host_default_target_triple, translate_to_llvm_module,
+    emit_target_object, host_default_target_triple, normalize_target_assembly_for_gnu_as,
+    translate_to_llvm_module,
 };

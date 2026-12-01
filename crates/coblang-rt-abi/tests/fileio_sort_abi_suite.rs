@@ -504,8 +504,88 @@ fn line_sequential_pipes_abi() -> Result<()> {
         assert_eq!(&buf, b"FROM_PIPE       ");
         let _ = coblang_rt_file_close(lsb.as_ptr(), lsb.len(), 0, st.as_mut_ptr(), 0);
     }
+    verify_dead_bidi_pipe_ignores_sigpipe(&lsb);
     let _ = fs::remove_dir_all(&dir);
     Ok(())
+}
+
+/// Verifies writing to an already-exited bidirectional pipe child never triggers `SIGPIPE`
+/// even when `SIGPIPE` is set to `SIG_DFL` (as configured by `cob_init`).
+///
+/// # Arguments
+///
+/// * `lsb` - Encoded `LINE SEQUENTIAL` [`FileConnectorWireSpec`] byte slice.
+#[expect(
+    unsafe_code,
+    reason = "Direct POSIX `signal` setup and `coblang_rt_file_*` C-ABI harness calls."
+)]
+fn verify_dead_bidi_pipe_ignores_sigpipe(lsb: &[u8]) {
+    let mut st = *b"00";
+    let dead_bidi_cmd = String::from("| sh -c 'exit 0'");
+    // SAFETY: `signal(13, 0)` temporarily sets `SIGPIPE` to `SIG_DFL` and restores the previous handler afterward;
+    // all slice/buffer pointers passed to `coblang_rt_file_*` are valid in-bounds locals.
+    unsafe {
+        unsafe extern "C" {
+            /// Installs a POSIX signal disposition for `sig`, returning the prior handler word.
+            ///
+            /// # Arguments
+            ///
+            /// * `sig` - POSIX signal number.
+            /// * `handler` - Handler address or `SIG_DFL` (`0`) / `SIG_IGN` (`1`).
+            fn signal(sig: core::ffi::c_int, handler: usize) -> usize;
+        }
+        let prev = signal(13, 0);
+        let rc_bidi = coblang_rt_file_open(
+            lsb.as_ptr(),
+            lsb.len(),
+            dead_bidi_cmd.as_ptr(),
+            dead_bidi_cmd.len(),
+            2,
+            0,
+            0,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(rc_bidi, POST_IO_CONTINUE);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let wrc_bidi = coblang_rt_file_write(
+            lsb.as_ptr(),
+            lsb.len(),
+            b"001             ".as_ptr(),
+            16,
+            0,
+            0,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(wrc_bidi, POST_IO_CONTINUE);
+        assert_eq!(&st, b"00");
+        let mut eof_buf = [b' '; 16];
+        let _ = coblang_rt_file_read(
+            lsb.as_ptr(),
+            lsb.len(),
+            eof_buf.as_mut_ptr(),
+            16,
+            0,
+            0,
+            ptr::null(),
+            0,
+            0,
+            0,
+            INLINE_FLAG_HAS_ON,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(&st, b"10");
+        let _ = coblang_rt_file_close(lsb.as_ptr(), lsb.len(), 0, st.as_mut_ptr(), 0);
+        let _ = signal(13, prev);
+    }
 }
 
 /// Exercises `RELATIVE` `I-O` `START FIRST`/`LAST`, `READ PREVIOUS`, and `UNLOCK`.

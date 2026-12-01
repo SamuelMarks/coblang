@@ -2274,10 +2274,14 @@ fn is_prebuilt_link_input(input: &str) -> bool {
         .is_some_and(|ext| matches!(ext, "o" | "a" | "so" | "dylib"))
 }
 
-/// Explicit `-x <lang>` frontend language override for `cc` companion compilation.
+/// Explicit `-x <lang>` and C-standard policy for `cc` companion compilation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompanionCcLanguage {
-    /// Let `cc` infer the source language from a portable suffix (`.c`, `.s`, `.S`).
-    InferredFromSuffix,
+    /// Companion C source (`.c`): defaults to `-std=gnu17` unless `-std=...` is supplied so
+    /// legacy K&R unprototyped declarations (`extern int FOO();`) compile under GCC 15+ (C23 default).
+    CSource,
+    /// Portable assembly source (`.s`, `.S`) inferred from its filename suffix without `-std=`.
+    AssemblyInferred,
     /// Force preprocessed assembly (`-x assembler-with-cpp`) for `.asm` inputs,
     /// which GCC otherwise treats as unused linker inputs under `-c`.
     AssemblerWithCpp,
@@ -2291,16 +2295,32 @@ impl CompanionCcLanguage {
     /// * `source_path` - Path to the companion `.c`, `.s`, `.S`, or `.asm` file.
     #[must_use]
     fn from_source_path(source_path: &Path) -> Self {
-        let is_asm = source_path
+        let ext = source_path
             .extension()
             .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("asm"));
-        if is_asm {
+            .unwrap_or("");
+        if ext.eq_ignore_ascii_case("asm") {
             Self::AssemblerWithCpp
+        } else if ext.eq_ignore_ascii_case("s") {
+            Self::AssemblyInferred
         } else {
-            Self::InferredFromSuffix
+            Self::CSource
         }
     }
+}
+
+/// Returns `true` when any user-supplied C compiler flag explicitly selects a `-std=...` dialect.
+///
+/// # Arguments
+///
+/// * `c_compiler_flags` - Raw C compiler flag strings collected from `-A` / `-Q` options.
+#[must_use]
+fn has_explicit_c_std_flag(c_compiler_flags: &[String]) -> bool {
+    c_compiler_flags.iter().any(|cflag| {
+        cflag
+            .split_whitespace()
+            .any(|tok| tok.starts_with("-std=") || tok.starts_with("--std="))
+    })
 }
 
 /// Checks whether `input` is a native C (`.c` not produced by `cobc -C`) or assembly (`.s`/`.S`/`.asm`) file.
@@ -2357,12 +2377,16 @@ fn compile_c_companion_object(
     for dir in &parsed.include_dirs {
         cmd.arg("-I").arg(cwd.join(dir.trim_end_matches(['/', BS])));
     }
+    let lang = CompanionCcLanguage::from_source_path(c_path);
+    if lang == CompanionCcLanguage::CSource && !has_explicit_c_std_flag(&parsed.c_compiler_flags) {
+        cmd.arg("-std=gnu17");
+    }
     for cflag in &parsed.c_compiler_flags {
         for tok in cflag.split_whitespace() {
             cmd.arg(tok);
         }
     }
-    match CompanionCcLanguage::from_source_path(c_path) {
+    match lang {
         CompanionCcLanguage::AssemblerWithCpp => {
             cmd.arg("-x")
                 .arg("assembler-with-cpp")
@@ -2370,7 +2394,7 @@ fn compile_c_companion_object(
                 .arg("-x")
                 .arg("none");
         }
-        CompanionCcLanguage::InferredFromSuffix => {
+        CompanionCcLanguage::CSource | CompanionCcLanguage::AssemblyInferred => {
             cmd.arg(c_path);
         }
     }

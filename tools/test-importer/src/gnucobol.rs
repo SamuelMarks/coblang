@@ -1048,7 +1048,7 @@ fn build_cobc_step(
 ) -> Option<TestStep> {
     let mut mode = match head {
         "$COMPILE_ONLY" | "$COMPILE_LISTING" | "$COMPILE_LISTING0" => CompilationMode::SyntaxOnly,
-        "$COMPILE_MODULE" => CompilationMode::CompileModule,
+        "$COMPILE_MODULE" | "$COBC" => CompilationMode::CompileModule,
         _ => CompilationMode::BuildExecutable,
     };
     let mut format = SourceFormat::Fixed;

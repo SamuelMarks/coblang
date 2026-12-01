@@ -198,7 +198,7 @@ pub fn compile_c_companion(
     timeout_ms: u64,
     test_id: &str,
 ) -> Result<Option<String>> {
-    let mut args = Vec::new();
+    let mut args = vec![String::from("-std=gnu17")];
     if spec.shared {
         args.push(String::from("-shared"));
         args.push(String::from("-fPIC"));
