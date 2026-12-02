@@ -1,0 +1,1522 @@
+//! Exhaustive 100% function, line, and branch coverage suite for `coblang-bench-runner`.
+
+#![forbid(
+    unsafe_code,
+    missing_docs,
+    clippy::unwrap_used,
+    clippy::unwrap_in_result,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::todo,
+    clippy::unimplemented,
+    clippy::dbg_macro,
+    clippy::indexing_slicing
+)]
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsStr;
+use std::fmt::Debug;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use coblang_bench_runner::cli::{
+    BenchmarkCliCommand, bench_usage_text, parse_benchmark_cli, run_bench_cli,
+};
+use coblang_bench_runner::domain::{
+    BenchmarkSuiteReport, BenchmarkTimeoutMs, BenchmarkWorkloadRow, ByteSize, CoblangOptSlot,
+    CompilerAvailabilityMode, CompilerModeMetrics, GnuOracleKind, MAX_MEASURED_RUNS,
+    MAX_TIMEOUT_MS, MAX_WARMUP_RUNS, MIN_TIMEOUT_MS, MeasuredRunCount, Microseconds,
+    OracleSlotState, SampleStats, TableUpdateMode, WarmupCount, WorkloadStem,
+};
+use coblang_bench_runner::hyperfine_json::{parse_hyperfine_json, parse_scaled_u64};
+use coblang_bench_runner::markdown::{
+    BENCHMARK_TABLE_END, BENCHMARK_TABLE_START, render_benchmark_json, render_benchmark_table,
+    upsert_benchmark_table_in_markdown,
+};
+use coblang_bench_runner::ports::{
+    BenchCommandOutput, BenchCommandSpec, BenchmarkFsPort, BenchmarkProcessPort,
+    ExecutablePresence, ProcessTimeoutState, StdBenchmarkFs, StdBenchmarkProcessRunner,
+    ToolSearchEnv, drain_bounded_pipe, is_cobol_source_extension,
+};
+use coblang_bench_runner::runner::{
+    BenchmarkCliArgs, format_hyperfine_command, run_benchmark_suite, shell_quote_posix,
+    summarize_version_banner,
+};
+use coblang_common::{CoblangError, Result};
+
+/// Sample `hyperfine` v2 JSON payload used by virtual filesystem seeds.
+const SAMPLE_HF_V2_JSON: &[u8] = br#"{"results":[{"summary":{"time_wall_clock":{"median":0.020,"stddev":0.001},"memory_peak_resident":{"median":3145728.0}}}]}"#;
+
+/// Verifies `cond`, returning a descriptive [`CoblangError::RunnerExecution`] on `false`.
+///
+/// # Arguments
+///
+/// * `cond` - Boolean invariant that must hold.
+/// * `msg` - Diagnostic explanation when `cond` is `false`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::RunnerExecution`] if `!cond`.
+fn check(cond: bool, msg: &str) -> Result<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(CoblangError::RunnerExecution {
+            test_id: String::from("bench_coverage"),
+            message: msg.to_owned(),
+        })
+    }
+}
+
+/// Exercises `Clone`, `PartialEq`, `Eq`, and `Debug` on two distinct values `left` and `right`.
+///
+/// # Arguments
+///
+/// * `left` - First sample value.
+/// * `right` - Distinct second sample value (`left != right`).
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if clone equality, inequality, or `Debug` formatting fails.
+fn assert_value_traits<T: Clone + Eq + Debug>(left: &T, right: &T) -> Result<()> {
+    let cloned = left.clone();
+    check(
+        *left == cloned && *left != *right && !format!("{left:?}{right:?}").is_empty(),
+        "derived Clone/Eq/Debug traits",
+    )
+}
+
+/// Converts a slice of `&str` tokens into owned `Vec<String>` CLI arguments.
+///
+/// # Arguments
+///
+/// * `raw` - Borrowed CLI flag/value tokens.
+fn cli_vec(raw: &[&str]) -> Vec<String> {
+    raw.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// Deterministic in-memory [`BenchmarkFsPort`] supporting targeted path fault injection.
+#[derive(Default)]
+struct InMemoryBenchmarkFs {
+    /// Stored virtual files (`path -> raw_bytes`).
+    files: RefCell<BTreeMap<PathBuf, Vec<u8>>>,
+    /// Paths marked executable (`ExecutablePresence::Executable`).
+    executables: RefCell<BTreeSet<PathBuf>>,
+    /// Paths configured to fail with `ErrorKind::PermissionDenied`.
+    faults: RefCell<BTreeSet<PathBuf>>,
+    /// Paths configured to succeed on reads and fail only on `write_bytes`.
+    write_faults: RefCell<BTreeSet<PathBuf>>,
+}
+
+impl InMemoryBenchmarkFs {
+    /// Constructs an empty [`InMemoryBenchmarkFs`].
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers an executable binary file at `path`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Virtual executable path.
+    fn add_executable(&self, path: &str) {
+        let pb = PathBuf::from(path);
+        self.files.borrow_mut().insert(pb.clone(), b"BIN".to_vec());
+        self.executables.borrow_mut().insert(pb);
+    }
+
+    /// Stores a regular non-executable virtual file at `path`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Virtual file path.
+    /// * `data` - File contents.
+    fn put_file(&self, path: &Path, data: &[u8]) {
+        self.files
+            .borrow_mut()
+            .insert(path.to_path_buf(), data.to_vec());
+    }
+
+    /// Injects an `io::Error` whenever `path` is accessed by any [`BenchmarkFsPort`] method.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Fault target path.
+    fn inject_fault(&self, path: &Path) {
+        self.faults.borrow_mut().insert(path.to_path_buf());
+    }
+
+    /// Injects an `io::Error` only when `write_bytes` targets `path`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Write-only fault target path.
+    fn inject_write_fault(&self, path: &Path) {
+        self.write_faults.borrow_mut().insert(path.to_path_buf());
+    }
+
+    /// Returns `Err(CoblangError::Io)` if `path` has an active fault injection.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Accessed virtual path.
+    fn check_fault(&self, path: &Path) -> Result<()> {
+        if self.faults.borrow().contains(path) {
+            return Err(CoblangError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("injected fault on {}", path.display()),
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl BenchmarkFsPort for InMemoryBenchmarkFs {
+    /// Reads a UTF-8 file from the virtual map.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Virtual file path.
+    fn read_to_string(&self, path: &Path) -> Result<String> {
+        let raw = self.read_bytes(path)?;
+        String::from_utf8(raw).map_err(|err| {
+            CoblangError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+        })
+    }
+
+    /// Reads raw bytes from the virtual map.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Virtual file path.
+    fn read_bytes(&self, path: &Path) -> Result<Vec<u8>> {
+        self.check_fault(path)?;
+        self.files.borrow().get(path).cloned().ok_or_else(|| {
+            CoblangError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("missing virtual file {}", path.display()),
+            ))
+        })
+    }
+
+    /// Writes raw bytes into the virtual map.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Destination virtual path.
+    /// * `bytes` - Byte slice to store.
+    fn write_bytes(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        self.check_fault(path)?;
+        if self.write_faults.borrow().contains(path) {
+            return Err(CoblangError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("injected write fault on {}", path.display()),
+            )));
+        }
+        self.files
+            .borrow_mut()
+            .insert(path.to_path_buf(), bytes.to_vec());
+        Ok(())
+    }
+
+    /// Validates fault injection on virtual directory creation.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Virtual directory path.
+    fn create_dir_all(&self, path: &Path) -> Result<()> {
+        self.check_fault(path)
+    }
+
+    /// Checks whether `path` is marked executable in `self.executables`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Candidate executable path.
+    fn check_executable(&self, path: &Path) -> ExecutablePresence {
+        if self.executables.borrow().contains(path) {
+            ExecutablePresence::Executable
+        } else {
+            ExecutablePresence::MissingOrNonExecutable
+        }
+    }
+
+    /// Lists direct child `.cob`/`.cbl` files under `dir` in sorted order.
+    ///
+    /// # Arguments
+    ///
+    /// * `dir` - Virtual suite directory.
+    fn list_cob_files_sorted(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        self.check_fault(dir)?;
+        let mut out: Vec<PathBuf> = self
+            .files
+            .borrow()
+            .keys()
+            .filter(|p| p.parent() == Some(dir) && is_cobol_source_extension(p))
+            .cloned()
+            .collect();
+        out.sort();
+        Ok(out)
+    }
+}
+
+/// Queue-driven deterministic [`BenchmarkProcessPort`] test double.
+#[derive(Default)]
+struct RecordedProcessRunner {
+    /// Queued FIFO subprocess results popped on each `run_command` call.
+    queue: RefCell<VecDeque<Result<BenchCommandOutput>>>,
+}
+
+impl RecordedProcessRunner {
+    /// Constructs an empty [`RecordedProcessRunner`].
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears any unconsumed responses remaining in the queue after an early-exit error test.
+    fn clear(&self) {
+        self.queue.borrow_mut().clear();
+    }
+
+    /// Appends a successful `exit 0` output with `stdout` bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `stdout` - Simulated standard output bytes.
+    fn push_ok(&self, stdout: &[u8]) {
+        self.queue.borrow_mut().push_back(Ok(BenchCommandOutput {
+            exit_code: Some(0),
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+            timeout_state: ProcessTimeoutState::CompletedWithinLimit,
+        }));
+    }
+
+    /// Appends an arbitrary queued [`BenchCommandOutput`] or [`CoblangError`].
+    ///
+    /// # Arguments
+    ///
+    /// * `item` - Queued result to return on the next `run_command` call.
+    fn push_raw(&self, item: Result<BenchCommandOutput>) {
+        self.queue.borrow_mut().push_back(item);
+    }
+}
+
+impl BenchmarkProcessPort for RecordedProcessRunner {
+    /// Pops and returns the next queued subprocess response (or a queue-exhausted error).
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - Invoked [`BenchCommandSpec`].
+    fn run_command(&self, spec: &BenchCommandSpec) -> Result<BenchCommandOutput> {
+        self.queue.borrow_mut().pop_front().unwrap_or_else(|| {
+            Err(CoblangError::RunnerExecution {
+                test_id: spec.program.display().to_string(),
+                message: String::from("mock subprocess queue exhausted"),
+            })
+        })
+    }
+}
+
+/// Tests all domain newtypes, smart constructors, formatters, and enums in `domain.rs`.
+#[test]
+fn domain_types_and_formatters_cover_all_branches() -> Result<()> {
+    let w0 = WarmupCount::new(0)?;
+    let w_def = WarmupCount::DEFAULT;
+    check(
+        w0.get() == 0 && w_def.get() == 2 && WarmupCount::parse_str("5")?.get() == 5,
+        "warmup valid",
+    )?;
+    assert_value_traits(&w0, &w_def)?;
+    check(
+        WarmupCount::new(MAX_WARMUP_RUNS + 1).is_err()
+            && WarmupCount::parse_str("bad").is_err()
+            && WarmupCount::parse_str("9999").is_err(),
+        "warmup invalid",
+    )?;
+
+    let r1 = MeasuredRunCount::new(1)?;
+    let r_def = MeasuredRunCount::DEFAULT;
+    check(
+        r1.get() == 1 && r_def.get() == 7 && MeasuredRunCount::parse_str("3")?.get() == 3,
+        "runs valid",
+    )?;
+    assert_value_traits(&r1, &r_def)?;
+    check(
+        MeasuredRunCount::new(0).is_err()
+            && MeasuredRunCount::new(MAX_MEASURED_RUNS + 1).is_err()
+            && MeasuredRunCount::parse_str("bad").is_err()
+            && MeasuredRunCount::parse_str("0").is_err(),
+        "runs invalid",
+    )?;
+
+    let t_min = BenchmarkTimeoutMs::new(MIN_TIMEOUT_MS)?;
+    let t_def = BenchmarkTimeoutMs::TWO_MINUTES;
+    check(
+        t_min.get() == MIN_TIMEOUT_MS
+            && BenchmarkTimeoutMs::TEN_SECONDS.get() == 10_000
+            && t_def.get() == 120_000
+            && BenchmarkTimeoutMs::parse_str("500")?.get() == 500,
+        "timeout valid",
+    )?;
+    assert_value_traits(&t_min, &t_def)?;
+    check(
+        BenchmarkTimeoutMs::new(0).is_err()
+            && BenchmarkTimeoutMs::new(MIN_TIMEOUT_MS - 1).is_err()
+            && BenchmarkTimeoutMs::new(MAX_TIMEOUT_MS + 1).is_err()
+            && BenchmarkTimeoutMs::parse_str("nope").is_err()
+            && BenchmarkTimeoutMs::parse_str("10").is_err(),
+        "timeout invalid",
+    )?;
+
+    exercise_units_and_enums()
+}
+
+/// Exercises `Microseconds`, `ByteSize`, `WorkloadStem`, compiler slots, and mode enums.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if any unit conversion or enum check fails.
+fn exercise_units_and_enums() -> Result<()> {
+    let us_a = Microseconds::ZERO.saturating_add(Microseconds::from_raw(12_345));
+    let us_b = Microseconds::from_raw(10_000);
+    assert_value_traits(&us_a, &us_b)?;
+    check(
+        us_a.as_u64() == 12_345
+            && us_a.format_ms() == "12.35 ms"
+            && Microseconds::from_raw(75).format_speed_ratio(Microseconds::from_raw(100))
+                == "0.75x"
+            && Microseconds::from_raw(100).format_speed_ratio(Microseconds::ZERO) == "100.00x",
+        "microsecond formatting",
+    )?;
+
+    let b_small = ByteSize::ZERO.saturating_add(ByteSize::from_raw(4_096));
+    let b_large = ByteSize::from_raw(2_621_440);
+    assert_value_traits(&b_small, &b_large)?;
+    check(
+        b_small.as_u64() == 4_096
+            && b_small.max_with(b_large) == b_large
+            && b_large.max_with(b_small) == b_large
+            && b_large.average_over(0) == b_large
+            && b_large.average_over(2) == ByteSize::from_raw(1_310_720)
+            && b_large.format_mib() == "2.5 MiB"
+            && b_small.format_kib() == "4 KiB",
+        "bytesize helpers",
+    )?;
+
+    let s1 = WorkloadStem::new("bench_01_loop")?;
+    let s2 = WorkloadStem::new("custom-2")?;
+    assert_value_traits(&s1, &s2)?;
+    check(
+        s1.as_str() == "bench_01_loop"
+            && s1.display_label() == "01_loop"
+            && s2.display_label() == "custom-2"
+            && WorkloadStem::new("").is_err()
+            && WorkloadStem::new("bad stem!").is_err(),
+        "workload stem validation",
+    )?;
+
+    assert_value_traits(&GnuOracleKind::Cobc, &GnuOracleKind::Gcobol)?;
+    check(
+        GnuOracleKind::Cobc.binary_name() == "cobc"
+            && GnuOracleKind::Gcobol.binary_name() == "gcobol"
+            && GnuOracleKind::Cobc.compile_json_name() == "compile_cobc_o2.json"
+            && GnuOracleKind::Gcobol.compile_json_name() == "compile_gcobol_o2.json"
+            && GnuOracleKind::Cobc.run_json_name() == "run_cobc_o2.json"
+            && GnuOracleKind::Gcobol.run_json_name() == "run_gcobol_o2.json"
+            && GnuOracleKind::Cobc
+                .compile_args("a.cob")
+                .contains(&String::from("-x"))
+            && GnuOracleKind::Gcobol
+                .compile_args("a.cob")
+                .contains(&String::from("-ffree-form")),
+        "gnu oracle slots",
+    )?;
+
+    assert_value_traits(&CoblangOptSlot::O2, &CoblangOptSlot::O3)?;
+    check(
+        CoblangOptSlot::O2.opt_flag() == "-O2"
+            && CoblangOptSlot::O3.opt_flag() == "-O3"
+            && CoblangOptSlot::O2.compile_json_name() == "compile_coblang_o2.json"
+            && CoblangOptSlot::O3.run_json_name() == "run_coblang_o3.json"
+            && CoblangOptSlot::O3
+                .compile_args("a.cob")
+                .contains(&String::from("-O3")),
+        "coblang opt slots",
+    )?;
+
+    for mode in [
+        CompilerAvailabilityMode::AutoDetect,
+        CompilerAvailabilityMode::Required,
+        CompilerAvailabilityMode::Disabled,
+    ] {
+        check(
+            CompilerAvailabilityMode::parse_token(mode.as_str())? == mode,
+            "availability mode roundtrip",
+        )?;
+    }
+    assert_value_traits(
+        &CompilerAvailabilityMode::AutoDetect,
+        &CompilerAvailabilityMode::Required,
+    )?;
+    check(
+        CompilerAvailabilityMode::parse_token("nope").is_err(),
+        "invalid availability mode",
+    )?;
+
+    for um in [
+        TableUpdateMode::UpdateInPlace,
+        TableUpdateMode::PrintOnly,
+        TableUpdateMode::CheckSynchronized,
+    ] {
+        check(
+            TableUpdateMode::parse_token(um.as_str())? == um,
+            "update mode roundtrip",
+        )?;
+    }
+    assert_value_traits(&TableUpdateMode::UpdateInPlace, &TableUpdateMode::PrintOnly)?;
+    check(
+        TableUpdateMode::parse_token("nope").is_err(),
+        "invalid update mode",
+    )
+}
+
+/// Tests `parse_scaled_u64` and `parse_hyperfine_json` across v1, v2, and invalid inputs.
+#[test]
+fn hyperfine_json_parser_covers_all_branches() -> Result<()> {
+    for bad in ["", "   ", "-1.0", "1eX", ".", "+.", "12a.3", "1.2b"] {
+        check(
+            parse_scaled_u64(bad, 6, "ctx").is_err(),
+            "invalid scaled decimal rejected",
+        )?;
+    }
+    check(
+        parse_scaled_u64("0", 0, "c")? == 0
+            && parse_scaled_u64("+1.5", 6, "c")? == 1_500_000
+            && parse_scaled_u64(".5", 6, "c")? == 500_000
+            && parse_scaled_u64("5.", 6, "c")? == 5_000_000
+            && parse_scaled_u64("0.0100306", 6, "c")? == 10_031
+            && parse_scaled_u64("0.0100302", 6, "c")? == 10_030
+            && parse_scaled_u64("1.987", 0, "c")? == 2
+            && parse_scaled_u64("4.8e-5", 6, "c")? == 48
+            && parse_scaled_u64("1.2E+2", 0, "c")? == 120
+            && parse_scaled_u64("9999999999999999999999999999", 6, "c")? == u64::MAX,
+        "scaled decimal rounding and saturation",
+    )?;
+
+    for bad_json in [
+        "not json",
+        "[]",
+        "{}",
+        r#"{"results": 1}"#,
+        r#"{"results": []}"#,
+        r#"{"results": [123]}"#,
+        r#"{"results": [{"summary": 1}]}"#,
+        r#"{"results": [{"summary": {}}]}"#,
+        r#"{"results": [{"summary": {"time_wall_clock": {}}}]}"#,
+        r#"{"results": [{"summary": {"time_wall_clock": {"median": "x"}}}]}"#,
+        r#"{"results": [{"summary": {"time_wall_clock": {"median": -1}}}]}"#,
+        r#"{"results": [{"summary": {"time_wall_clock": {"median": 0.1, "stddev": true}}}]}"#,
+        r#"{"results": [{"summary": {"time_wall_clock": {"median": 0.1, "stddev": "s"}}}]}"#,
+        r#"{"results": [{"summary": {"time_wall_clock": {"median": 0.1, "stddev": []}}}]}"#,
+        r#"{"results": [{"summary": {"time_wall_clock": {"median": 0.1, "stddev": {}}}}]}"#,
+        r#"{"results": [{"summary": {"time_wall_clock": {"median": 0.1, "stddev": -1}}}]}"#,
+        r#"{"results": [{"summary": {"time_wall_clock": {"median": 0.1}, "memory_peak_resident": {"median": -1}}}]}"#,
+        r#"{"results": [{}]}"#,
+        r#"{"results": [{"median": -1}]}"#,
+        r#"{"results": [{"median": 0.1, "stddev": -1}]}"#,
+        r#"{"results": [{"median": 0.1, "memory_bytes": -1}]}"#,
+    ] {
+        check(
+            parse_hyperfine_json("hf.json", bad_json).is_err(),
+            "malformed hyperfine json rejected",
+        )?;
+    }
+
+    let v2 = parse_hyperfine_json("v2", std::str::from_utf8(SAMPLE_HF_V2_JSON).unwrap_or(""))?;
+    let v2_nomem = parse_hyperfine_json(
+        "v2n",
+        r#"{"results":[{"summary":{"time_wall_clock":{"median":0.010,"stddev":null}}}]}"#,
+    )?;
+    let v1 = parse_hyperfine_json(
+        "v1",
+        r#"{"results":[{"median":0.050,"stddev":null,"memory_bytes":1048576}]}"#,
+    )?;
+    assert_value_traits(&v2, &v2_nomem)?;
+    check(
+        v2.median.as_u64() == 20_000
+            && v2.stddev.as_u64() == 1_000
+            && v2.peak_rss.as_u64() == 3_145_728
+            && v2_nomem.peak_rss.as_u64() == 0
+            && v1.median.as_u64() == 50_000
+            && v1.peak_rss.as_u64() == 1_048_576,
+        "hyperfine v1 and v2 valid",
+    )
+}
+
+/// Tests `render_benchmark_table`, `upsert_benchmark_table_in_markdown`, and `render_benchmark_json`.
+#[test]
+fn markdown_and_json_renderers_cover_all_branches() -> Result<()> {
+    let stats_a = SampleStats {
+        median: Microseconds::from_raw(20_000),
+        stddev: Microseconds::from_raw(1_000),
+        peak_rss: ByteSize::from_raw(2_097_152),
+    };
+    let mode_a = CompilerModeMetrics {
+        compile: stats_a,
+        execution: stats_a,
+        binary_size: ByteSize::from_raw(65_536),
+    };
+    let mut mode_b = mode_a;
+    mode_b.binary_size = ByteSize::from_raw(131_072);
+    assert_value_traits(&mode_a, &mode_b)?;
+
+    let meas = OracleSlotState::Measured(mode_a);
+    let unav = OracleSlotState::Unavailable {
+        reason: String::from("not installed"),
+    };
+    assert_value_traits(&meas, &unav)?;
+
+    let row_both = BenchmarkWorkloadRow {
+        stem: WorkloadStem::new("bench_01_both")?,
+        cobc: meas.clone(),
+        gcobol: meas,
+        coblang_o2: mode_a,
+        coblang_o3: mode_b,
+    };
+    let row_none = BenchmarkWorkloadRow {
+        stem: WorkloadStem::new("02_none")?,
+        cobc: unav.clone(),
+        gcobol: unav,
+        coblang_o2: mode_a,
+        coblang_o3: mode_a,
+    };
+    assert_value_traits(&row_both, &row_none)?;
+
+    let empty_tbl = render_benchmark_table(&[], "cobc N/A", "gcobol N/A");
+    let full_tbl = render_benchmark_table(
+        &[row_both.clone(), row_none.clone()],
+        "cobc 3.2.0",
+        "gcobol 16.0",
+    );
+    check(
+        empty_tbl.contains("| **N/A** | **N/A** |")
+            && full_tbl.contains("`01_both`")
+            && full_tbl.contains("`02_none`")
+            && full_tbl.contains("N/A (not installed)"),
+        "table rendering combinations",
+    )?;
+
+    check(
+        upsert_benchmark_table_in_markdown("m.md", "no markers", "| t |").is_err()
+            && upsert_benchmark_table_in_markdown("m.md", BENCHMARK_TABLE_START, "| t |").is_err()
+            && upsert_benchmark_table_in_markdown(
+                "m.md",
+                &format!("{BENCHMARK_TABLE_END}\n{BENCHMARK_TABLE_START}"),
+                "| t |",
+            )
+            .is_err(),
+        "markdown marker errors",
+    )?;
+
+    let md_src = format!(
+        "# H\nInline `{BENCHMARK_TABLE_START}` ok.\n{BENCHMARK_TABLE_START}\nold\n{BENCHMARK_TABLE_END}\nFooter\n"
+    );
+    let md_new = upsert_benchmark_table_in_markdown("m.md", &md_src, "| Col |")?;
+    check(
+        md_new.contains("Inline `<!-- BENCHMARK_TABLE_START -->` ok.")
+            && md_new.contains("| Col |")
+            && !md_new.contains("old")
+            && md_new.ends_with("Footer\n"),
+        "surgical marker replacement",
+    )?;
+
+    let rep_a = BenchmarkSuiteReport {
+        coblang_version: String::from("coblang \"0.0.1\""),
+        cobc_header: String::from("cobc 3.2.0"),
+        gcobol_header: String::from("gcobol N/A"),
+        rows: vec![row_both, row_none],
+        rendered_table: full_tbl,
+    };
+    let mut rep_b = rep_a.clone();
+    rep_b.rows.clear();
+    assert_value_traits(&rep_a, &rep_b)?;
+    let json_a = render_benchmark_json(&rep_a);
+    let json_b = render_benchmark_json(&rep_b);
+    check(
+        json_a.contains("\"bench_01_both\"")
+            && json_a.contains("null")
+            && json_b.contains("\"workloads\": [\n  ]"),
+        "json report export",
+    )
+}
+
+/// Tests `parse_benchmark_cli` and helper functions across all valid and invalid flag combinations.
+#[test]
+fn cli_parser_and_quoting_helpers_cover_all_branches() -> Result<()> {
+    let cwd = Path::new("/repo");
+    for help_tok in ["-h", "--help", "help"] {
+        check(
+            parse_benchmark_cli(&cli_vec(&[help_tok]), cwd)? == BenchmarkCliCommand::Help,
+            "help flags",
+        )?;
+    }
+
+    let def_cmd = parse_benchmark_cli(&[], cwd)?;
+    let full_cmd = parse_benchmark_cli(
+        &cli_vec(&[
+            "--suite-dir",
+            "rel_suite",
+            "--markdown-out",
+            "/abs/BENCH.md",
+            "--json-out",
+            "out.json",
+            "--work-dir",
+            "/abs/work",
+            "--warmup",
+            "1",
+            "--runs",
+            "3",
+            "--filter",
+            "01",
+            "--timeout-ms",
+            "500",
+            "--coblang-bin",
+            "/bin/coblang",
+            "--cobc-bin",
+            "bin/cobc",
+            "--gcobol-bin",
+            "/bin/gcobol",
+            "--hyperfine-bin",
+            "/bin/hyperfine",
+            "--rt-lib-dir",
+            "/lib/rt",
+            "--cobc-mode",
+            "required",
+            "--gcobol-mode",
+            "disabled",
+            "--update-mode",
+            "print-only",
+        ]),
+        cwd,
+    )?;
+    assert_value_traits(&def_cmd, &full_cmd)?;
+    assert_value_traits(&BenchmarkCliCommand::Help, &def_cmd)?;
+    check(
+        bench_usage_text().contains("--gcobol-mode"),
+        "usage banner text",
+    )?;
+
+    for bad in [
+        &["--unknown"][..],
+        &["--suite-dir"],
+        &["--suite-dir", "  "],
+        &["--markdown-out", ""],
+        &["--json-out", ""],
+        &["--work-dir", ""],
+        &["--warmup", "bad"],
+        &["--runs", "0"],
+        &["--filter", ""],
+        &["--timeout-ms", "1"],
+        &["--coblang-bin", ""],
+        &["--cobc-bin", ""],
+        &["--gcobol-bin", ""],
+        &["--hyperfine-bin", ""],
+        &["--rt-lib-dir", ""],
+        &["--cobc-mode", "bad"],
+        &["--gcobol-mode", "bad"],
+        &["--update-mode", "bad"],
+    ] {
+        check(
+            parse_benchmark_cli(&cli_vec(bad), cwd).is_err(),
+            "invalid cli flag rejected",
+        )?;
+    }
+
+    check(
+        shell_quote_posix("abc/def-1.cob") == "abc/def-1.cob"
+            && shell_quote_posix("") == "''"
+            && shell_quote_posix("a'b c") == "'a'\\''b c'"
+            && format_hyperfine_command(Path::new("/my dir/cobc"), &[String::from("-O2")])
+                == "'/my dir/cobc' -O2"
+            && summarize_version_banner("cobc", "") == "cobc"
+            && summarize_version_banner("coblang", "coblang 0.0.1 [MLIR/LLVM 20]\n")
+                == "coblang 0.0.1 [MLIR/LLVM 20]"
+            && summarize_version_banner("cobc", "cobc (GnuCOBOL) 3.2.0\nCopyright") == "cobc 3.2.0"
+            && summarize_version_banner("cobc", "cobc custom-dev") == "cobc custom-dev",
+        "shell quoting and version banner summaries",
+    )
+}
+
+/// Seeds a complete 4-compiler (`cobc`, `gcobol`, `coblang -O2`, `coblang -O3`) virtual benchmark workspace.
+///
+/// # Arguments
+///
+/// * `vfs` - Target [`InMemoryBenchmarkFs`].
+fn seed_four_way_vfs(vfs: &InMemoryBenchmarkFs) {
+    for bin in ["/bin/coblang", "/bin/cobc", "/bin/gcobol", "/bin/hyperfine"] {
+        vfs.add_executable(bin);
+    }
+    let md = format!("# Bench\n{BENCHMARK_TABLE_START}\nold\n{BENCHMARK_TABLE_END}\nTail\n");
+    vfs.put_file(Path::new("/repo/BENCHMARKS.md"), md.as_bytes());
+    vfs.put_file(Path::new("/repo/suite/ignore.txt"), b"txt");
+    vfs.put_file(Path::new("/repo/suite/bench_01.cob"), b"IDENTIFICATION.\n");
+    vfs.put_file(Path::new("/repo/suite/bench_02.cbl"), b"IDENTIFICATION.\n");
+
+    let sb = Path::new("/work/bench_01");
+    for exe in [
+        "coblang_o2_bin",
+        "coblang_o3_bin",
+        "cobc_o2_bin",
+        "gcobol_o2_bin",
+    ] {
+        vfs.put_file(&sb.join(exe), &[0_u8; 4_096]);
+    }
+    for jf in [
+        "compile_coblang_o2.json",
+        "run_coblang_o2.json",
+        "compile_coblang_o3.json",
+        "run_coblang_o3.json",
+        "compile_cobc_o2.json",
+        "run_cobc_o2.json",
+        "compile_gcobol_o2.json",
+        "run_gcobol_o2.json",
+    ] {
+        vfs.put_file(&sb.join(jf), SAMPLE_HF_V2_JSON);
+    }
+}
+
+/// Builds a baseline [`BenchmarkCliArgs`] filtered to `"01"` inside `/repo` and `/work`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if default domain construction fails.
+fn sample_bench_args() -> Result<BenchmarkCliArgs> {
+    Ok(BenchmarkCliArgs {
+        suite_dir: PathBuf::from("/repo/suite"),
+        markdown_out: PathBuf::from("/repo/BENCHMARKS.md"),
+        json_out: Some(PathBuf::from("/repo/bench.json")),
+        work_dir: PathBuf::from("/work"),
+        warmup_runs: WarmupCount::new(1)?,
+        measured_runs: MeasuredRunCount::new(2)?,
+        suite_filter: Some(String::from("01")),
+        timeout: BenchmarkTimeoutMs::TEN_SECONDS,
+        coblang_bin: None,
+        cobc_bin: None,
+        gcobol_bin: None,
+        hyperfine_bin: None,
+        rt_lib_dir: None,
+        cobc_mode: CompilerAvailabilityMode::AutoDetect,
+        gcobol_mode: CompilerAvailabilityMode::AutoDetect,
+        update_mode: TableUpdateMode::UpdateInPlace,
+    })
+}
+
+/// Enqueues subprocess responses for a 4-way (`coblang`, `cobc`, `gcobol`) workload run.
+///
+/// # Arguments
+///
+/// * `runner` - Target [`RecordedProcessRunner`].
+/// * `o2_out` - `coblang -O2` stdout.
+/// * `o3_out` - `coblang -O3` stdout.
+/// * `cobc_out` - `cobc -O2` stdout.
+/// * `gcob_out` - `gcobol -O2` stdout.
+/// * `hf_ok_count` - Number of trailing `hyperfine` invocations (`0..=8`) that succeed.
+fn push_four_way_responses(
+    runner: &RecordedProcessRunner,
+    o2_out: &[u8],
+    o3_out: &[u8],
+    cobc_out: &[u8],
+    gcob_out: &[u8],
+    hf_ok_count: usize,
+) {
+    runner.clear();
+    runner.push_ok(b"coblang 0.0.1 [MLIR/LLVM 20]\n");
+    runner.push_ok(b"cobc (GnuCOBOL) 3.2.0\n");
+    runner.push_ok(b"gcobol (GCC) 16.0.0\n");
+    for probe_out in [o2_out, o3_out, cobc_out, gcob_out] {
+        runner.push_ok(b"");
+        runner.push_ok(probe_out);
+    }
+    for _ in 0..hf_ok_count {
+        runner.push_ok(b"");
+    }
+}
+
+/// Tests prerequisite discovery, `--version` calibration, and availability modes in `run_benchmark_suite`.
+#[test]
+fn runner_discovery_and_oracle_modes_cover_all_branches() -> Result<()> {
+    let env = ToolSearchEnv::from_raw_parts(
+        Some(PathBuf::from("/sib/coblang-bench")),
+        Some(OsStr::new("/bin")),
+        vec![(String::from("PATH"), String::from("/bin"))],
+    );
+    let empty_env = ToolSearchEnv::from_raw_parts(None, None, Vec::new());
+    assert_value_traits(&env, &empty_env)?;
+    check(
+        env.get_env("PATH") == Some("/bin") && empty_env.get_env("MISSING").is_none(),
+        "env lookup",
+    )?;
+
+    let args = sample_bench_args()?;
+    let empty_fs = InMemoryBenchmarkFs::new();
+    let runner = RecordedProcessRunner::new();
+
+    // Missing markdown & invalid markers in UpdateInPlace and CheckSynchronized
+    check(
+        run_benchmark_suite(&args, &env, &empty_fs, &runner).is_err(),
+        "missing markdown fails",
+    )?;
+    let mut check_args = args.clone();
+    check_args.update_mode = TableUpdateMode::CheckSynchronized;
+    check(
+        run_benchmark_suite(&check_args, &env, &empty_fs, &runner).is_err(),
+        "check mode missing markdown fails",
+    )?;
+    empty_fs.put_file(Path::new("/repo/BENCHMARKS.md"), b"no markers");
+    check(
+        run_benchmark_suite(&args, &env, &empty_fs, &runner).is_err()
+            && run_benchmark_suite(&check_args, &env, &empty_fs, &runner).is_err(),
+        "invalid markers fail early",
+    )?;
+
+    // Workdir fault, missing coblang, missing hyperfine, explicit binary hit/miss, sibling hit
+    let md_ok = format!("{BENCHMARK_TABLE_START}\n{BENCHMARK_TABLE_END}");
+    empty_fs.put_file(Path::new("/repo/BENCHMARKS.md"), md_ok.as_bytes());
+    empty_fs.inject_fault(Path::new("/work"));
+    check(
+        run_benchmark_suite(&args, &env, &empty_fs, &runner).is_err(),
+        "work_dir create fault",
+    )?;
+
+    let fs2 = InMemoryBenchmarkFs::new();
+    fs2.put_file(Path::new("/repo/BENCHMARKS.md"), md_ok.as_bytes());
+    check(
+        run_benchmark_suite(&args, &empty_env, &fs2, &runner).is_err(),
+        "missing coblang",
+    )?;
+    fs2.add_executable("/sib/coblang");
+    check(
+        run_benchmark_suite(&args, &env, &fs2, &runner).is_err(),
+        "sibling coblang found, missing hyperfine",
+    )?;
+    let mut bad_exp = args.clone();
+    bad_exp.coblang_bin = Some(PathBuf::from("/nope/coblang"));
+    check(
+        run_benchmark_suite(&bad_exp, &env, &fs2, &runner).is_err(),
+        "explicit missing coblang rejected",
+    )?;
+
+    exercise_version_and_oracle_mode_branches(&args, &env, &md_ok)
+}
+
+/// Exercises compiler `--version` failures and `AutoDetect` / `Required` / `Disabled` oracle combinations.
+///
+/// # Arguments
+///
+/// * `base_args` - Baseline [`BenchmarkCliArgs`].
+/// * `env` - Shared [`ToolSearchEnv`].
+/// * `md_ok` - Minimal valid marker-delimited Markdown string.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] on unexpected test outcomes.
+fn exercise_version_and_oracle_mode_branches(
+    base_args: &BenchmarkCliArgs,
+    env: &ToolSearchEnv,
+    md_ok: &str,
+) -> Result<()> {
+    let fs = InMemoryBenchmarkFs::new();
+    fs.put_file(Path::new("/repo/BENCHMARKS.md"), md_ok.as_bytes());
+    fs.add_executable("/bin/coblang");
+    fs.add_executable("/bin/hyperfine");
+    let runner = RecordedProcessRunner::new();
+
+    // coblang --version spawn err and empty banner err
+    check(
+        run_benchmark_suite(base_args, env, &fs, &runner).is_err(),
+        "coblang --version queue err",
+    )?;
+    runner.push_ok(b"   \n");
+    check(
+        run_benchmark_suite(base_args, env, &fs, &runner).is_err(),
+        "coblang --version empty banner",
+    )?;
+
+    // Both AutoDetect and neither cobc nor gcobol installed -> BenchmarkToolMissing
+    runner.push_ok(b"coblang 0.0.1\n");
+    check(
+        run_benchmark_suite(base_args, env, &fs, &runner).is_err(),
+        "both gnu compilers missing in AutoDetect",
+    )?;
+
+    // Required mode missing binary & Required mode --version failure
+    let mut req_args = base_args.clone();
+    req_args.cobc_mode = CompilerAvailabilityMode::Required;
+    runner.push_ok(b"coblang 0.0.1\n");
+    check(
+        run_benchmark_suite(&req_args, env, &fs, &runner).is_err(),
+        "required cobc missing",
+    )?;
+    fs.add_executable("/bin/cobc");
+    runner.push_ok(b"coblang 0.0.1\n");
+    check(
+        run_benchmark_suite(&req_args, env, &fs, &runner).is_err(),
+        "required cobc --version fail",
+    )?;
+
+    // AutoDetect with explicit --gcobol-bin (missing, version fail, and success -> empty suite error)
+    let mut exp_gcob = base_args.clone();
+    exp_gcob.cobc_mode = CompilerAvailabilityMode::Disabled;
+    exp_gcob.gcobol_bin = Some(PathBuf::from("/bin/gcobol"));
+    runner.push_ok(b"coblang 0.0.1\n");
+    check(
+        run_benchmark_suite(&exp_gcob, env, &fs, &runner).is_err(),
+        "explicit --gcobol-bin missing",
+    )?;
+    fs.add_executable("/bin/gcobol");
+    runner.push_ok(b"coblang 0.0.1\n");
+    check(
+        run_benchmark_suite(&exp_gcob, env, &fs, &runner).is_err(),
+        "explicit --gcobol-bin version fail",
+    )?;
+    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"gcobol 16.0.0\n");
+    check(
+        run_benchmark_suite(&exp_gcob, env, &fs, &runner).is_err(),
+        "explicit --gcobol-bin calibrated, empty suite rejected",
+    )?;
+
+    // AutoDetect without explicit where cobc exists but cobc --version fails
+    runner.push_ok(b"coblang 0.0.1\n");
+    check(
+        run_benchmark_suite(base_args, env, &fs, &runner).is_err(),
+        "autodetect cobc --version failure",
+    )?;
+
+    // AutoDetect cobc + Disabled gcobol where cobc is calibrated (covers cobc=AutoDetect && gcobol!=AutoDetect)
+    let mut auto_cobc_only = base_args.clone();
+    auto_cobc_only.cobc_mode = CompilerAvailabilityMode::AutoDetect;
+    auto_cobc_only.gcobol_mode = CompilerAvailabilityMode::Disabled;
+    runner.clear();
+    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"cobc 3.2.0\n");
+    check(
+        run_benchmark_suite(&auto_cobc_only, env, &fs, &runner).is_err(),
+        "auto cobc + disabled gcobol reaches suite check",
+    )?;
+
+    // Required mode calibration success + bare `coblang` binary name (rt_dir == None)
+    fs.add_executable("coblang");
+    let empty_rt_env = ToolSearchEnv::from_raw_parts(None, Some(OsStr::new("/bin")), Vec::new());
+    let mut req_ok = req_args;
+    req_ok.coblang_bin = Some(PathBuf::from("coblang"));
+    req_ok.gcobol_mode = CompilerAvailabilityMode::Disabled;
+    runner.clear();
+    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"cobc 3.2.0\n");
+    check(
+        run_benchmark_suite(&req_ok, &empty_rt_env, &fs, &runner).is_err(),
+        "required cobc calibrated, empty suite rejected",
+    )
+}
+
+/// Tests workload staging faults, subprocess failures, parity mismatches, `hyperfine` errors, and green runs.
+#[test]
+fn runner_workload_faults_parity_and_modes_cover_all_branches() -> Result<()> {
+    let env = ToolSearchEnv::from_raw_parts(
+        None,
+        Some(OsStr::new("/bin")),
+        vec![
+            (String::from("PATH"), String::from("/bin")),
+            (String::from("COBLANG_RT_LIB_DIR"), String::from("/rt_env")),
+        ],
+    );
+    let base = sample_bench_args()?;
+    let runner = RecordedProcessRunner::new();
+
+    // Suite directory fault & invalid workload stem
+    let bad_suite_fs = InMemoryBenchmarkFs::new();
+    seed_four_way_vfs(&bad_suite_fs);
+    bad_suite_fs.inject_fault(Path::new("/repo/suite"));
+    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"cobc 3.2.0\n");
+    runner.push_ok(b"gcobol 16.0.0\n");
+    check(
+        run_benchmark_suite(&base, &env, &bad_suite_fs, &runner).is_err(),
+        "suite_dir list fault",
+    )?;
+
+    let bad_stem_fs = InMemoryBenchmarkFs::new();
+    seed_four_way_vfs(&bad_stem_fs);
+    bad_stem_fs.put_file(Path::new("/repo/suite/bad stem.cob"), b"X");
+    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"cobc 3.2.0\n");
+    runner.push_ok(b"gcobol 16.0.0\n");
+    check(
+        run_benchmark_suite(&base, &env, &bad_stem_fs, &runner).is_err(),
+        "invalid stem filename rejected",
+    )?;
+
+    // Staging faults: sandbox mkdir, source read, staged write, missing compiled binary
+    for fault_target in [
+        "/work/bench_01",
+        "/repo/suite/bench_01.cob",
+        "/work/bench_01/workload.cob",
+    ] {
+        let ffs = InMemoryBenchmarkFs::new();
+        seed_four_way_vfs(&ffs);
+        ffs.inject_fault(Path::new(fault_target));
+        runner.push_ok(b"coblang 0.0.1\n");
+        runner.push_ok(b"cobc 3.2.0\n");
+        runner.push_ok(b"gcobol 16.0.0\n");
+        check(
+            run_benchmark_suite(&base, &env, &ffs, &runner).is_err(),
+            "staging fault",
+        )?;
+    }
+
+    let miss_exe_fs = InMemoryBenchmarkFs::new();
+    seed_four_way_vfs(&miss_exe_fs);
+    miss_exe_fs.inject_fault(Path::new("/work/bench_01/coblang_o2_bin"));
+    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"cobc 3.2.0\n");
+    runner.push_ok(b"gcobol 16.0.0\n");
+    runner.push_ok(b"");
+    check(
+        run_benchmark_suite(&base, &env, &miss_exe_fs, &runner).is_err(),
+        "missing compiled exe",
+    )?;
+
+    exercise_probe_and_hyperfine_failures(&base, &env)?;
+    exercise_successful_update_check_and_print_modes(&base, &env)
+}
+
+/// Exercises subprocess timeout/exit/UTF-8 errors, parity mismatches, and `hyperfine` step errors.
+///
+/// # Arguments
+///
+/// * `base` - Baseline [`BenchmarkCliArgs`].
+/// * `env` - Shared [`ToolSearchEnv`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] on unexpected test outcomes.
+fn exercise_probe_and_hyperfine_failures(
+    base: &BenchmarkCliArgs,
+    env: &ToolSearchEnv,
+) -> Result<()> {
+    let vfs = InMemoryBenchmarkFs::new();
+    seed_four_way_vfs(&vfs);
+    let runner = RecordedProcessRunner::new();
+
+    // Timeout, non-zero exit, and invalid UTF-8 stdout during probe
+    for bad_out in [
+        BenchCommandOutput {
+            exit_code: None,
+            stdout: Vec::new(),
+            stderr: b"killed".to_vec(),
+            timeout_state: ProcessTimeoutState::TimedOut,
+        },
+        BenchCommandOutput {
+            exit_code: Some(1),
+            stdout: Vec::new(),
+            stderr: b"compile failed\n".to_vec(),
+            timeout_state: ProcessTimeoutState::CompletedWithinLimit,
+        },
+        BenchCommandOutput {
+            exit_code: Some(0),
+            stdout: vec![0xFF_u8],
+            stderr: Vec::new(),
+            timeout_state: ProcessTimeoutState::CompletedWithinLimit,
+        },
+    ] {
+        runner.push_ok(b"coblang 0.0.1\n");
+        runner.push_ok(b"cobc 3.2.0\n");
+        runner.push_ok(b"gcobol 16.0.0\n");
+        runner.push_raw(Ok(bad_out));
+        check(
+            run_benchmark_suite(base, env, &vfs, &runner).is_err(),
+            "bad subprocess output rejected",
+        )?;
+    }
+
+    // Queue exhaustion at o2 run, o3 compile, cobc compile, gcobol compile
+    for pre_oks in [4_usize, 5, 7, 9] {
+        for _ in 0..pre_oks {
+            runner.push_ok(b"v 1.0\n");
+        }
+        check(
+            run_benchmark_suite(base, env, &vfs, &runner).is_err(),
+            "probe step failure",
+        )?;
+    }
+
+    // Parity mismatches: o2 != o3, cobc != o2, gcobol != o2
+    push_four_way_responses(&runner, b"A\n", b"B\n", b"A\n", b"A\n", 0);
+    check(
+        run_benchmark_suite(base, env, &vfs, &runner).is_err(),
+        "o2 != o3 mismatch",
+    )?;
+    push_four_way_responses(&runner, b"A\n", b"A\n", b"B\n", b"A\n", 0);
+    check(
+        run_benchmark_suite(base, env, &vfs, &runner).is_err(),
+        "cobc != o2 mismatch",
+    )?;
+    push_four_way_responses(&runner, b"A\n", b"A\n", b"A\n", b"B\n", 0);
+    check(
+        run_benchmark_suite(base, env, &vfs, &runner).is_err(),
+        "gcobol != o2 mismatch",
+    )?;
+
+    // Failure at each of the 8 hyperfine steps (cobc cmp/run, gcobol cmp/run, o2 cmp/run, o3 cmp/run)
+    for hf_ok in 0..8_usize {
+        push_four_way_responses(&runner, b"42\n", b"42\n", b"42\n", b"42\n", hf_ok);
+        check(
+            run_benchmark_suite(base, env, &vfs, &runner).is_err(),
+            "hyperfine step failure",
+        )?;
+    }
+
+    // Missing and corrupt hyperfine JSON export
+    let miss_json_fs = InMemoryBenchmarkFs::new();
+    seed_four_way_vfs(&miss_json_fs);
+    miss_json_fs.inject_fault(Path::new("/work/bench_01/compile_cobc_o2.json"));
+    push_four_way_responses(&runner, b"42\n", b"42\n", b"42\n", b"42\n", 1);
+    check(
+        run_benchmark_suite(base, env, &miss_json_fs, &runner).is_err(),
+        "missing hyperfine json",
+    )?;
+
+    let bad_json_fs = InMemoryBenchmarkFs::new();
+    seed_four_way_vfs(&bad_json_fs);
+    bad_json_fs.put_file(Path::new("/work/bench_01/compile_cobc_o2.json"), b"{bad");
+    push_four_way_responses(&runner, b"42\n", b"42\n", b"42\n", b"42\n", 1);
+    check(
+        run_benchmark_suite(base, env, &bad_json_fs, &runner).is_err(),
+        "corrupt hyperfine json",
+    )
+}
+
+/// Exercises `Default`, `Clone`, `PartialEq`, and `Debug` on zero-sized unit structs `val`.
+///
+/// # Arguments
+///
+/// * `val` - Sample default-constructible value.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if clone/default equality or `Debug` formatting fails.
+fn assert_unit_struct_traits<T: Clone + Default + Eq + Debug>(val: &T) -> Result<()> {
+    let cloned = val.clone();
+    let def = T::default();
+    check(
+        *val == cloned && *val == def && !format!("{val:?}").is_empty(),
+        "unit struct Clone/Default/Eq/Debug traits",
+    )
+}
+
+/// Exercises full green 4-way `UpdateInPlace`, `CheckSynchronized`, `--json-out`, and write faults.
+///
+/// # Arguments
+///
+/// * `base` - Baseline [`BenchmarkCliArgs`].
+/// * `env` - Shared [`ToolSearchEnv`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] on unexpected test outcomes.
+fn exercise_successful_update_check_and_print_modes(
+    base: &BenchmarkCliArgs,
+    env: &ToolSearchEnv,
+) -> Result<()> {
+    let vfs = InMemoryBenchmarkFs::new();
+    seed_four_way_vfs(&vfs);
+    let runner = RecordedProcessRunner::new();
+
+    push_four_way_responses(&runner, b"42\r\n", b"42\n", b"42\n", b"42\n", 8);
+    let rep = run_benchmark_suite(base, env, &vfs, &runner)?;
+    let synced_md = vfs.read_to_string(Path::new("/repo/BENCHMARKS.md"))?;
+    let exported_json = vfs.read_to_string(Path::new("/repo/bench.json"))?;
+    check(
+        rep.rows.len() == 1 && synced_md.contains("`01`") && exported_json.contains("\"bench_01\""),
+        "4-way update-in-place and json export",
+    )?;
+
+    let mut check_cfg = base.clone();
+    check_cfg.update_mode = TableUpdateMode::CheckSynchronized;
+    check_cfg.json_out = None;
+    check_cfg.rt_lib_dir = Some(PathBuf::from("/explicit_rt"));
+    push_four_way_responses(&runner, b"42\n", b"42\n", b"42\n", b"42\n", 8);
+    check(
+        run_benchmark_suite(&check_cfg, env, &vfs, &runner).is_ok(),
+        "check mode passes when synchronized",
+    )?;
+
+    vfs.put_file(
+        Path::new("/repo/BENCHMARKS.md"),
+        format!("{BENCHMARK_TABLE_START}\nstale\n{BENCHMARK_TABLE_END}").as_bytes(),
+    );
+    push_four_way_responses(&runner, b"42\n", b"42\n", b"42\n", b"42\n", 8);
+    check(
+        run_benchmark_suite(&check_cfg, env, &vfs, &runner).is_err(),
+        "check mode rejects stale markdown",
+    )?;
+
+    let ro_md_fs = InMemoryBenchmarkFs::new();
+    seed_four_way_vfs(&ro_md_fs);
+    ro_md_fs.inject_write_fault(Path::new("/repo/BENCHMARKS.md"));
+    push_four_way_responses(&runner, b"42\n", b"42\n", b"42\n", b"42\n", 8);
+    check(
+        run_benchmark_suite(base, env, &ro_md_fs, &runner).is_err(),
+        "markdown_out write fault",
+    )?;
+
+    let json_fault_fs = InMemoryBenchmarkFs::new();
+    seed_four_way_vfs(&json_fault_fs);
+    json_fault_fs.inject_fault(Path::new("/repo/bench.json"));
+    push_four_way_responses(&runner, b"42\n", b"42\n", b"42\n", b"42\n", 8);
+    check(
+        run_benchmark_suite(base, env, &json_fault_fs, &runner).is_err(),
+        "json_out write fault",
+    )?;
+
+    exercise_print_only_and_cli_runner(&runner)
+}
+
+/// Exercises `PrintOnly` mode with both GNU oracles disabled and `run_bench_cli` exit codes.
+///
+/// # Arguments
+///
+/// * `runner` - Shared [`RecordedProcessRunner`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] on unexpected test outcomes.
+fn exercise_print_only_and_cli_runner(runner: &RecordedProcessRunner) -> Result<()> {
+    runner.clear();
+    let env_no_rt = ToolSearchEnv::from_raw_parts(None, Some(OsStr::new("/bin")), Vec::new());
+    let single_fs = InMemoryBenchmarkFs::new();
+    single_fs.add_executable("/bin/coblang");
+    single_fs.add_executable("/bin/hyperfine");
+    single_fs.put_file(Path::new("/repo/suite/bench_01.cob"), b"ID.\n");
+    let sb = Path::new("/work/bench_01");
+    for exe in ["coblang_o2_bin", "coblang_o3_bin"] {
+        single_fs.put_file(&sb.join(exe), &[0_u8; 2_048]);
+    }
+    for jf in [
+        "compile_coblang_o2.json",
+        "run_coblang_o2.json",
+        "compile_coblang_o3.json",
+        "run_coblang_o3.json",
+    ] {
+        single_fs.put_file(&sb.join(jf), SAMPLE_HF_V2_JSON);
+    }
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    check(
+        run_bench_cli(
+            &cli_vec(&["--help"]),
+            Path::new("/repo"),
+            &env_no_rt,
+            &single_fs,
+            runner,
+            &mut out_buf,
+            &mut err_buf,
+        ) == 0
+            && run_bench_cli(
+                &cli_vec(&["--bad"]),
+                Path::new("/repo"),
+                &env_no_rt,
+                &single_fs,
+                runner,
+                &mut out_buf,
+                &mut err_buf,
+            ) == 2
+            && run_bench_cli(
+                &cli_vec(&["--update-mode", "print-only"]),
+                Path::new("/repo"),
+                &env_no_rt,
+                &single_fs,
+                runner,
+                &mut out_buf,
+                &mut err_buf,
+            ) == 1,
+        "run_bench_cli help, invalid flag, and error exit codes",
+    )?;
+
+    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"");
+    runner.push_ok(b"OK\n");
+    runner.push_ok(b"");
+    runner.push_ok(b"OK\n");
+    for _ in 0..4 {
+        runner.push_ok(b"");
+    }
+    out_buf.clear();
+    let ok_code = run_bench_cli(
+        &cli_vec(&[
+            "--suite-dir",
+            "/repo/suite",
+            "--work-dir",
+            "/work",
+            "--cobc-mode",
+            "disabled",
+            "--gcobol-mode",
+            "disabled",
+            "--update-mode",
+            "print-only",
+        ]),
+        Path::new("/repo"),
+        &env_no_rt,
+        &single_fs,
+        runner,
+        &mut out_buf,
+        &mut err_buf,
+    );
+    check(
+        ok_code == 0 && String::from_utf8_lossy(&out_buf).contains("completed 1 workload(s)"),
+        "run_bench_cli print-only success",
+    )
+}
+
+/// Exercises `StdBenchmarkFs`, `StdBenchmarkProcessRunner`, `drain_bounded_pipe`, and `coblang-bench` binary.
+#[test]
+fn real_os_ports_and_binary_entrypoint_cover_all_branches() -> Result<()> {
+    check(
+        drain_bounded_pipe::<&[u8]>(None).is_empty()
+            && drain_bounded_pipe(Some(&b"abc"[..])) == b"abc",
+        "drain_bounded_pipe None and Some",
+    )?;
+
+    let std_fs = StdBenchmarkFs;
+    let std_proc = StdBenchmarkProcessRunner;
+    assert_value_traits(
+        &ExecutablePresence::Executable,
+        &ExecutablePresence::MissingOrNonExecutable,
+    )?;
+    assert_value_traits(
+        &ProcessTimeoutState::CompletedWithinLimit,
+        &ProcessTimeoutState::TimedOut,
+    )?;
+    assert_unit_struct_traits(&std_fs)?;
+    assert_unit_struct_traits(&std_proc)?;
+
+    let tmp = std::env::temp_dir().join(format!("coblang_bench_cov_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std_fs.create_dir_all(&tmp)?;
+
+    let cob_a = tmp.join("b02.cbl");
+    let cob_b = tmp.join("b01.cob");
+    let txt_f = tmp.join("notes.txt");
+    std_fs.write_bytes(&cob_a, b"A")?;
+    std_fs.write_bytes(&cob_b, b"B")?;
+    std_fs.write_bytes(&txt_f, b"hello")?;
+    check(
+        std_fs.read_bytes(&txt_f)? == b"hello"
+            && std_fs.read_to_string(&txt_f)? == "hello"
+            && std_fs.read_bytes(&tmp.join("missing")).is_err()
+            && std_fs.read_to_string(&tmp.join("missing")).is_err()
+            && std_fs.write_bytes(&tmp, b"dir").is_err()
+            && std_fs.create_dir_all(&txt_f.join("sub")).is_err(),
+        "StdBenchmarkFs read/write/mkdir success and error branches",
+    )?;
+
+    std::fs::set_permissions(&txt_f, std::fs::Permissions::from_mode(0o644))?;
+    std::fs::set_permissions(&cob_b, std::fs::Permissions::from_mode(0o755))?;
+    check(
+        std_fs.check_executable(&tmp.join("missing")) == ExecutablePresence::MissingOrNonExecutable
+            && std_fs.check_executable(&tmp) == ExecutablePresence::MissingOrNonExecutable
+            && std_fs.check_executable(&txt_f) == ExecutablePresence::MissingOrNonExecutable
+            && std_fs.check_executable(&cob_b) == ExecutablePresence::Executable,
+        "StdBenchmarkFs check_executable cases",
+    )?;
+
+    let listed = std_fs.list_cob_files_sorted(&tmp)?;
+    check(
+        listed == vec![cob_b, cob_a] && std_fs.list_cob_files_sorted(&tmp.join("missing")).is_err(),
+        "StdBenchmarkFs list_cob_files_sorted",
+    )?;
+
+    exercise_real_process_runner_and_binary(std_proc, &tmp)?;
+    std::fs::remove_dir_all(&tmp)?;
+    Ok(())
+}
+
+/// Exercises `StdBenchmarkProcessRunner` subprocess lifecycles and the compiled `coblang-bench` binary.
+///
+/// # Arguments
+///
+/// * `std_proc` - Production [`StdBenchmarkProcessRunner`] adapter.
+/// * `tmp` - Temporary working directory.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] on unexpected subprocess results.
+fn exercise_real_process_runner_and_binary(
+    std_proc: StdBenchmarkProcessRunner,
+    tmp: &Path,
+) -> Result<()> {
+    let ok_spec = BenchCommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: cli_vec(&["-c", "printf 'hi'; printf 'warn' >&2; exit 0"]),
+        cwd: tmp.to_path_buf(),
+        env: vec![(String::from("FOO"), String::from("BAR"))],
+        timeout: BenchmarkTimeoutMs::TEN_SECONDS,
+    };
+    let mut err_spec = ok_spec.clone();
+    err_spec.args = cli_vec(&["-c", "exit 3"]);
+    assert_value_traits(&ok_spec, &err_spec)?;
+
+    let out_ok = std_proc.run_command(&ok_spec)?;
+    let out_nz = std_proc.run_command(&err_spec)?;
+    assert_value_traits(&out_ok, &out_nz)?;
+    check(
+        out_ok.exit_code == Some(0)
+            && out_ok.stdout_utf8("sh")? == "hi"
+            && out_ok.stderr_trimmed_lossy() == "warn"
+            && out_nz.exit_code == Some(3),
+        "StdBenchmarkProcessRunner normal exits",
+    )?;
+
+    let bad_spawn = BenchCommandSpec {
+        program: tmp.join("does_not_exist_bin"),
+        args: Vec::new(),
+        cwd: tmp.to_path_buf(),
+        env: Vec::new(),
+        timeout: BenchmarkTimeoutMs::TEN_SECONDS,
+    };
+    check(
+        std_proc.run_command(&bad_spawn).is_err(),
+        "StdBenchmarkProcessRunner spawn failure",
+    )?;
+
+    let slow_spec = BenchCommandSpec {
+        program: PathBuf::from("/bin/sh"),
+        args: cli_vec(&["-c", "sleep 5"]),
+        cwd: tmp.to_path_buf(),
+        env: Vec::new(),
+        timeout: BenchmarkTimeoutMs::new(60)?,
+    };
+    let timed_out = std_proc.run_command(&slow_spec)?;
+    check(
+        timed_out.timeout_state == ProcessTimeoutState::TimedOut,
+        "StdBenchmarkProcessRunner timeout kill",
+    )?;
+
+    let bin_exe = Path::new(env!("CARGO_BIN_EXE_coblang-bench"));
+    let st_help = Command::new(bin_exe).arg("--help").status()?;
+    let st_bad = Command::new(bin_exe).arg("--unknown-opt").status()?;
+    let st_err = Command::new(bin_exe)
+        .args(["--markdown-out", "/nonexistent_dir_xyz/BENCH.md"])
+        .status()?;
+    check(
+        st_help.code() == Some(0)
+            && st_bad.code() == Some(2)
+            && st_err.code() == Some(1)
+            && !ToolSearchEnv::from_process_env().ambient_env.is_empty(),
+        "coblang-bench binary exit codes",
+    )
+}

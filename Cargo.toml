@@ -25,10 +25,11 @@ members = [
     "tools/scaffold-driver",
     "tools/test-runner",
     "tools/test-importer",
+    "tools/bench-runner",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
 license = "Apache-2.0 WITH LLVM-exception"
 publish = false
@@ -58,6 +59,7 @@ coblang-xml-json = { path = "crates/coblang-xml-json" }
 coblang-scaffold-driver = { path = "tools/scaffold-driver" }
 coblang-test-runner = { path = "tools/test-runner" }
 coblang-test-importer = { path = "tools/test-importer" }
+coblang-bench-runner = { path = "tools/bench-runner" }
 cc = "1.2"
 derive_more = { version = "2.0.1", default-features = false, features = ["display", "error", "from"] }
 regex = "1.11"

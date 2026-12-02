@@ -133,7 +133,7 @@ pub struct DwarfCompileUnitSpec {
     pub source_filename: String,
     /// Source parent directory path (e.g. `"/workspace"`).
     pub source_directory: String,
-    /// Compiler producer banner (`"coblang 0.1.0 [MLIR/LLVM 20]"`).
+    /// Compiler producer banner (`"coblang 0.0.1 [MLIR/LLVM 20]"`).
     pub producer: String,
     /// `true` when compiled with `-O1`, `-O2`, `-O3`, or `-Os`.
     pub is_optimized: bool,

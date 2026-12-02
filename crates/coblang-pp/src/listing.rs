@@ -223,7 +223,7 @@ impl<'a> ListingPager<'a> {
         if self.opts.header == HeaderVisibility::ShowHeader {
             let _ = write!(
                 self.out,
-                "coblang 0.1.0           {:<24} Page {:04}{LF}",
+                "coblang 0.0.1           {:<24} Page {:04}{LF}",
                 self.source_path, self.page_no
             );
             if let Some(sub) = &self.subtitle {

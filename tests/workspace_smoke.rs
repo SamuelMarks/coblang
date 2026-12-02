@@ -180,9 +180,26 @@ fn backend_and_runtime_error_variants_format_cleanly() {
             construct: String::from("CLASS-ID"),
             location: String::from("oo.cob:1:8"),
         },
+        CoblangError::BenchmarkToolMissing {
+            tool: String::from("gcobol"),
+            reason: String::from("binary not found on PATH"),
+        },
+        CoblangError::BenchmarkParityMismatch {
+            workload: String::from("bench_01"),
+            details: String::from("stdout mismatch"),
+        },
+        CoblangError::BenchmarkJsonParse {
+            context: String::from("run.json"),
+            message: String::from("missing results array"),
+        },
+        CoblangError::BenchmarkMarkdownMarkers {
+            path: String::from("BENCHMARKS.md"),
+            message: String::from("missing start marker"),
+        },
     ];
     for err in &backend_errors {
         assert_ne!(err.to_string(), "");
+        assert_ne!(format!("{err:?}"), "");
         assert!(err.source().is_none());
     }
 }
@@ -878,11 +895,11 @@ fn llvm_toolchain_version_domain_roundtrip() -> Result<()> {
     );
     assert_eq!(
         LlvmToolchainVersion::V20.dwarf_producer(),
-        "coblang 0.1.0 [MLIR/LLVM 20]"
+        "coblang 0.0.1 [MLIR/LLVM 20]"
     );
     assert_eq!(
         LlvmToolchainVersion::V23.dwarf_producer(),
-        "coblang 0.1.0 [MLIR/LLVM 23]"
+        "coblang 0.0.1 [MLIR/LLVM 23]"
     );
     assert_eq!(
         LlvmToolchainVersion::V20.info_compiler_label(),

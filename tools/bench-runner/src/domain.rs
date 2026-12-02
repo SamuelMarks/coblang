@@ -1,0 +1,652 @@
+//! Strongly-typed domain newtypes, compiler slot enums, and telemetry records for `coblang-bench`.
+
+use coblang_common::{CoblangError, Result};
+
+/// Maximum permitted `--warmup` count to keep benchmark runs bounded.
+pub const MAX_WARMUP_RUNS: u32 = 1_000;
+
+/// Maximum permitted `--runs` sample count per measured command.
+pub const MAX_MEASURED_RUNS: u32 = 10_000;
+
+/// Minimum permitted per-subprocess timeout in milliseconds (`50 ms`).
+pub const MIN_TIMEOUT_MS: u64 = 50;
+
+/// Maximum permitted per-subprocess timeout in milliseconds (`10 minutes`).
+pub const MAX_TIMEOUT_MS: u64 = 600_000;
+
+/// Validated `hyperfine --warmup <N>` run count (`0..=1_000`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WarmupCount(u32);
+
+impl WarmupCount {
+    /// Default warmup iteration count (`2`).
+    pub const DEFAULT: Self = Self(2);
+
+    /// Constructs a validated [`WarmupCount`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Requested warmup run count (`0..=MAX_WARMUP_RUNS`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `raw > MAX_WARMUP_RUNS`.
+    pub fn new(raw: u32) -> Result<Self> {
+        if raw > MAX_WARMUP_RUNS {
+            return Err(CoblangError::InvalidDomainValue {
+                domain_type: "WarmupCount",
+                value: raw.to_string(),
+                reason: format!("warmup count must not exceed {MAX_WARMUP_RUNS}"),
+            });
+        }
+        Ok(Self(raw))
+    }
+
+    /// Parses a [`WarmupCount`] from a decimal CLI token.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Decimal text representation (e.g. `"2"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] on non-numeric input or [`CoblangError::InvalidDomainValue`] if out of range.
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        let Ok(parsed) = raw.parse::<u32>() else {
+            return Err(CoblangError::InvalidCli {
+                message: format!("invalid --warmup count `{raw}`"),
+            });
+        };
+        Self::new(parsed)
+    }
+
+    /// Returns the underlying `u32` warmup count.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// Validated `hyperfine --runs <N>` sample count (`1..=10_000`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeasuredRunCount(u32);
+
+impl MeasuredRunCount {
+    /// Default timed sample count (`7`).
+    pub const DEFAULT: Self = Self(7);
+
+    /// Constructs a validated [`MeasuredRunCount`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Requested timed run count (`1..=MAX_MEASURED_RUNS`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `raw == 0` or `raw > MAX_MEASURED_RUNS`.
+    pub fn new(raw: u32) -> Result<Self> {
+        if raw == 0 {
+            return Err(CoblangError::InvalidDomainValue {
+                domain_type: "MeasuredRunCount",
+                value: String::from("0"),
+                reason: String::from("measured run count must be at least 1"),
+            });
+        }
+        if raw > MAX_MEASURED_RUNS {
+            return Err(CoblangError::InvalidDomainValue {
+                domain_type: "MeasuredRunCount",
+                value: raw.to_string(),
+                reason: format!("measured run count must not exceed {MAX_MEASURED_RUNS}"),
+            });
+        }
+        Ok(Self(raw))
+    }
+
+    /// Parses a [`MeasuredRunCount`] from a decimal CLI token.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Decimal text representation (e.g. `"7"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] on non-numeric input or [`CoblangError::InvalidDomainValue`] if out of range.
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        let Ok(parsed) = raw.parse::<u32>() else {
+            return Err(CoblangError::InvalidCli {
+                message: format!("invalid --runs count `{raw}`"),
+            });
+        };
+        Self::new(parsed)
+    }
+
+    /// Returns the underlying `u32` sample count.
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+/// Validated subprocess wall-clock timeout in milliseconds (`50..=600_000`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BenchmarkTimeoutMs(u64);
+
+impl BenchmarkTimeoutMs {
+    /// Ten-second timeout (`10_000 ms`) used for quick `--version` calibration probes.
+    pub const TEN_SECONDS: Self = Self(10_000);
+
+    /// Two-minute default timeout (`120_000 ms`) per compilation, parity run, or `hyperfine` step.
+    pub const TWO_MINUTES: Self = Self(120_000);
+
+    /// Constructs a validated [`BenchmarkTimeoutMs`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Timeout duration in milliseconds (`MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `raw < MIN_TIMEOUT_MS` or `raw > MAX_TIMEOUT_MS`.
+    pub fn new(raw: u64) -> Result<Self> {
+        if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&raw) {
+            return Err(CoblangError::InvalidDomainValue {
+                domain_type: "BenchmarkTimeoutMs",
+                value: raw.to_string(),
+                reason: format!("timeout must be between {MIN_TIMEOUT_MS} and {MAX_TIMEOUT_MS} ms"),
+            });
+        }
+        Ok(Self(raw))
+    }
+
+    /// Parses a [`BenchmarkTimeoutMs`] from a decimal CLI token.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Decimal milliseconds text (e.g. `"120000"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] on non-numeric input or [`CoblangError::InvalidDomainValue`] if out of range.
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        let Ok(parsed) = raw.parse::<u64>() else {
+            return Err(CoblangError::InvalidCli {
+                message: format!("invalid --timeout-ms value `{raw}`"),
+            });
+        };
+        Self::new(parsed)
+    }
+
+    /// Returns the underlying timeout duration in milliseconds.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Exact non-negative duration in microseconds (`10^-6 s`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Microseconds(u64);
+
+impl Microseconds {
+    /// Zero duration (`0 us`).
+    pub const ZERO: Self = Self(0);
+
+    /// Wraps a raw microsecond count.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Duration in microseconds.
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the raw `u64` microsecond value.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    /// Adds `rhs` using saturating 64-bit arithmetic.
+    ///
+    /// # Arguments
+    ///
+    /// * `rhs` - Duration to add.
+    #[must_use]
+    pub const fn saturating_add(self, rhs: Self) -> Self {
+        Self(self.0.saturating_add(rhs.0))
+    }
+
+    /// Formats this duration as milliseconds with two fractional digits (e.g. `"12.35 ms"`).
+    #[must_use]
+    pub fn format_ms(self) -> String {
+        let hundredths = self.0.saturating_add(5) / 10;
+        let whole = hundredths / 100;
+        let frac = hundredths % 100;
+        format!("{whole}.{frac:02} ms")
+    }
+
+    /// Formats the relative latency ratio `self / baseline` with two fractional digits (e.g. `"0.78x"`).
+    ///
+    /// Values `< 1.00x` mean the candidate (`self`) ran faster than `baseline`.
+    ///
+    /// # Arguments
+    ///
+    /// * `baseline` - Reference compiler duration.
+    #[must_use]
+    pub fn format_speed_ratio(self, baseline: Self) -> String {
+        let denom = baseline.0.max(1);
+        let hundredths = self
+            .0
+            .saturating_mul(100)
+            .saturating_add(denom / 2)
+            .checked_div(denom)
+            .unwrap_or(0);
+        let whole = hundredths / 100;
+        let frac = hundredths % 100;
+        format!("{whole}.{frac:02}x")
+    }
+}
+
+/// Exact non-negative memory or file size in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteSize(u64);
+
+impl ByteSize {
+    /// Zero bytes (`0 B`).
+    pub const ZERO: Self = Self(0);
+
+    /// Wraps a raw byte count.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Size in bytes.
+    #[must_use]
+    pub const fn from_raw(raw: u64) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the raw `u64` byte value.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    /// Adds `rhs` using saturating 64-bit arithmetic.
+    ///
+    /// # Arguments
+    ///
+    /// * `rhs` - Byte size to add.
+    #[must_use]
+    pub const fn saturating_add(self, rhs: Self) -> Self {
+        Self(self.0.saturating_add(rhs.0))
+    }
+
+    /// Returns the larger of `self` and `other`.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - Candidate [`ByteSize`] to compare.
+    #[must_use]
+    pub const fn max_with(self, other: Self) -> Self {
+        if self.0 >= other.0 { self } else { other }
+    }
+
+    /// Computes `self / count` (clamping `count` to at least `1`).
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - Number of items over which to average.
+    #[must_use]
+    pub fn average_over(self, count: u64) -> Self {
+        let denom = count.max(1);
+        Self(self.0.checked_div(denom).unwrap_or(0))
+    }
+
+    /// Formats this size in mebibytes (`MiB`) rounded to one decimal place (e.g. `"2.5 MiB"`).
+    #[must_use]
+    pub fn format_mib(self) -> String {
+        let tenths = self.0.saturating_mul(10).saturating_add(524_288) / 1_048_576;
+        format!("{}.{} MiB", tenths / 10, tenths % 10)
+    }
+
+    /// Formats this size in kibibytes (`KiB`) rounded to the nearest whole `KiB` (e.g. `"412 KiB"`).
+    #[must_use]
+    pub fn format_kib(self) -> String {
+        let kib = self.0.saturating_add(512) / 1_024;
+        format!("{kib} KiB")
+    }
+}
+
+/// Validated non-empty ASCII filename stem (`[A-Za-z0-9_-]+`) identifying a `.cob` benchmark workload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkloadStem(String);
+
+impl WorkloadStem {
+    /// Validates and constructs a [`WorkloadStem`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Candidate stem string without file extension.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `raw` is empty or contains characters outside `[A-Za-z0-9_-]`.
+    pub fn new(raw: &str) -> Result<Self> {
+        if raw.is_empty()
+            || !raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(CoblangError::InvalidDomainValue {
+                domain_type: "WorkloadStem",
+                value: raw.to_owned(),
+                reason: String::from("stem must be non-empty ASCII [A-Za-z0-9_-]+"),
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Returns the full validated stem string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the compact table display label (stripping an optional `"bench_"` prefix).
+    #[must_use]
+    pub fn display_label(&self) -> &str {
+        self.0.strip_prefix("bench_").unwrap_or(&self.0)
+    }
+}
+
+/// Identifies one of the two external GNU COBOL reference compilers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GnuOracleKind {
+    /// `GnuCOBOL` (`cobc -x -free -O2`, transpiling COBOL to C + `libcob`).
+    Cobc,
+    /// `GCC COBOL` (`gcobol -ffree-form -O2`, GCC 15/16+ COBOL frontend + `libgcobol`).
+    Gcobol,
+}
+
+impl GnuOracleKind {
+    /// Returns the default executable name searched on `PATH`.
+    #[must_use]
+    pub const fn binary_name(self) -> &'static str {
+        match self {
+            Self::Cobc => "cobc",
+            Self::Gcobol => "gcobol",
+        }
+    }
+
+    /// Returns the sandbox output executable filename for this GNU compiler.
+    #[must_use]
+    pub const fn exe_name(self) -> &'static str {
+        match self {
+            Self::Cobc => "cobc_o2_bin",
+            Self::Gcobol => "gcobol_o2_bin",
+        }
+    }
+
+    /// Returns the `hyperfine --export-json` filename for warm compilation timing.
+    #[must_use]
+    pub const fn compile_json_name(self) -> &'static str {
+        match self {
+            Self::Cobc => "compile_cobc_o2.json",
+            Self::Gcobol => "compile_gcobol_o2.json",
+        }
+    }
+
+    /// Returns the `hyperfine --export-json` filename for native execution timing.
+    #[must_use]
+    pub const fn run_json_name(self) -> &'static str {
+        match self {
+            Self::Cobc => "run_cobc_o2.json",
+            Self::Gcobol => "run_gcobol_o2.json",
+        }
+    }
+
+    /// Builds the Free-Format `-O2` executable compilation arguments for `staged_cob`.
+    ///
+    /// # Arguments
+    ///
+    /// * `staged_cob` - Staged `.cob` source filename inside the workload sandbox.
+    #[must_use]
+    pub fn compile_args(self, staged_cob: &str) -> Vec<String> {
+        match self {
+            Self::Cobc => vec![
+                String::from("-x"),
+                String::from("-free"),
+                String::from("-O2"),
+                staged_cob.to_owned(),
+                String::from("-o"),
+                String::from(self.exe_name()),
+            ],
+            Self::Gcobol => vec![
+                String::from("-ffree-form"),
+                String::from("-O2"),
+                staged_cob.to_owned(),
+                String::from("-o"),
+                String::from(self.exe_name()),
+            ],
+        }
+    }
+}
+
+/// Identifies a `coblang` optimization configuration benchmarked on each workload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoblangOptSlot {
+    /// Standard release optimization (`coblang -x -free -O2`).
+    O2,
+    /// Aggressive optimization (`coblang -x -free -O3`).
+    O3,
+}
+
+impl CoblangOptSlot {
+    /// Returns the optimization flag passed to `coblang`.
+    #[must_use]
+    pub const fn opt_flag(self) -> &'static str {
+        match self {
+            Self::O2 => "-O2",
+            Self::O3 => "-O3",
+        }
+    }
+
+    /// Returns the sandbox output executable filename for this `coblang` slot.
+    #[must_use]
+    pub const fn exe_name(self) -> &'static str {
+        match self {
+            Self::O2 => "coblang_o2_bin",
+            Self::O3 => "coblang_o3_bin",
+        }
+    }
+
+    /// Returns the `hyperfine --export-json` filename for warm compilation timing.
+    #[must_use]
+    pub const fn compile_json_name(self) -> &'static str {
+        match self {
+            Self::O2 => "compile_coblang_o2.json",
+            Self::O3 => "compile_coblang_o3.json",
+        }
+    }
+
+    /// Returns the `hyperfine --export-json` filename for native execution timing.
+    #[must_use]
+    pub const fn run_json_name(self) -> &'static str {
+        match self {
+            Self::O2 => "run_coblang_o2.json",
+            Self::O3 => "run_coblang_o3.json",
+        }
+    }
+
+    /// Builds the `coblang` Free-Format executable compilation arguments for `staged_cob`.
+    ///
+    /// # Arguments
+    ///
+    /// * `staged_cob` - Staged `.cob` source filename inside the workload sandbox.
+    #[must_use]
+    pub fn compile_args(self, staged_cob: &str) -> Vec<String> {
+        vec![
+            String::from("-x"),
+            String::from("-free"),
+            String::from(self.opt_flag()),
+            staged_cob.to_owned(),
+            String::from("-o"),
+            String::from(self.exe_name()),
+        ]
+    }
+}
+
+/// Policy governing whether an external GNU COBOL compiler (`cobc` or `gcobol`) must exist on `PATH`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompilerAvailabilityMode {
+    /// Probe for the compiler; measure it if installed, or mark its column `N/A` when absent.
+    AutoDetect,
+    /// Require the compiler to be installed and calibrated, failing with [`CoblangError::BenchmarkToolMissing`] otherwise.
+    Required,
+    /// Explicitly skip this GNU compiler even if installed on the host.
+    Disabled,
+}
+
+impl CompilerAvailabilityMode {
+    /// Returns the canonical CLI token for this availability mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AutoDetect => "auto",
+            Self::Required => "required",
+            Self::Disabled => "disabled",
+        }
+    }
+
+    /// Parses a [`CompilerAvailabilityMode`] from its CLI token (`auto` | `required` | `disabled`).
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - CLI option token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] if `raw` is not a recognized mode token.
+    pub fn parse_token(raw: &str) -> Result<Self> {
+        match raw {
+            "auto" => Ok(Self::AutoDetect),
+            "required" => Ok(Self::Required),
+            "disabled" => Ok(Self::Disabled),
+            _ => Err(CoblangError::InvalidCli {
+                message: format!(
+                    "invalid compiler availability mode `{raw}` (expected auto|required|disabled)"
+                ),
+            }),
+        }
+    }
+}
+
+/// Policy controlling how `BENCHMARKS.md` is handled after table rendering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableUpdateMode {
+    /// Surgically replace the marker-delimited table in `BENCHMARKS.md` on disk.
+    UpdateInPlace,
+    /// Render and print the benchmark table without writing to `BENCHMARKS.md`.
+    PrintOnly,
+    /// Verify that `BENCHMARKS.md` already matches the rendered table byte-for-byte.
+    CheckSynchronized,
+}
+
+impl TableUpdateMode {
+    /// Returns the canonical CLI token for this table update mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UpdateInPlace => "in-place",
+            Self::PrintOnly => "print-only",
+            Self::CheckSynchronized => "check",
+        }
+    }
+
+    /// Parses a [`TableUpdateMode`] from its CLI token (`in-place` | `print-only` | `check`).
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - CLI option token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] if `raw` is not a recognized mode token.
+    pub fn parse_token(raw: &str) -> Result<Self> {
+        match raw {
+            "in-place" => Ok(Self::UpdateInPlace),
+            "print-only" => Ok(Self::PrintOnly),
+            "check" => Ok(Self::CheckSynchronized),
+            _ => Err(CoblangError::InvalidCli {
+                message: format!(
+                    "invalid --update-mode `{raw}` (expected in-place|print-only|check)"
+                ),
+            }),
+        }
+    }
+}
+
+/// Wall-clock latency distribution and peak resident memory parsed from one `hyperfine` series.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SampleStats {
+    /// Median wall-clock time.
+    pub median: Microseconds,
+    /// Sample standard deviation of wall-clock time.
+    pub stddev: Microseconds,
+    /// Median peak resident set size (`0 B` when omitted by `hyperfine` 1.x).
+    pub peak_rss: ByteSize,
+}
+
+/// Complete compilation, execution, RSS, and binary-size metrics for an active compiler slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompilerModeMetrics {
+    /// Warm single-file compile + link telemetry.
+    pub compile: SampleStats,
+    /// Native compiled executable runtime telemetry.
+    pub execution: SampleStats,
+    /// Linked native executable file size.
+    pub binary_size: ByteSize,
+}
+
+/// Measured telemetry or unavailability state for a GNU COBOL baseline compiler on one workload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OracleSlotState {
+    /// Compiler was present, passed stdout parity, and completed `hyperfine` timing.
+    Measured(CompilerModeMetrics),
+    /// Compiler was absent under `AutoDetect` or skipped via `Disabled`.
+    Unavailable {
+        /// Short human-readable reason (e.g. `"not installed"` or `"disabled"`).
+        reason: String,
+    },
+}
+
+/// Complete comparison row for a single `.cob` workload across `cobc`, `gcobol`, `coblang -O2`, and `coblang -O3`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BenchmarkWorkloadRow {
+    /// Validated workload filename stem.
+    pub stem: WorkloadStem,
+    /// `GnuCOBOL` (`cobc -x -free -O2`) measurement or unavailability state.
+    pub cobc: OracleSlotState,
+    /// `GCC COBOL` (`gcobol -ffree-form -O2`) measurement or unavailability state.
+    pub gcobol: OracleSlotState,
+    /// `coblang -x -free -O2` measurement.
+    pub coblang_o2: CompilerModeMetrics,
+    /// `coblang -x -free -O3` measurement.
+    pub coblang_o3: CompilerModeMetrics,
+}
+
+/// Final structured report returned by `run_benchmark_suite`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BenchmarkSuiteReport {
+    /// Calibrated `coblang --version` summary banner.
+    pub coblang_version: String,
+    /// Header label describing the calibrated `cobc` version (or `"N/A"`).
+    pub cobc_header: String,
+    /// Header label describing the calibrated `gcobol` version (or `"N/A"`).
+    pub gcobol_header: String,
+    /// Ordered per-workload measurement rows.
+    pub rows: Vec<BenchmarkWorkloadRow>,
+    /// Rendered GitHub-Flavored Markdown comparison table.
+    pub rendered_table: String,
+}

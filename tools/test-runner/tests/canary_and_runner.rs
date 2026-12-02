@@ -2140,3 +2140,88 @@ fn engine_shell_redirection_branches_coverage() -> Result<()> {
     std::fs::remove_dir_all(&tmp)?;
     Ok(())
 }
+
+/// Exercises `coblang-test benchmark` (`Help`, CLI error, execution error, and mock `PrintOnly` run).
+#[test]
+fn coblang_test_benchmark_subcommand_coverage() -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("coblang_test_bench_sub_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("suite"))?;
+    std::fs::write(tmp.join("suite/bench_01.cob"), "IDENTIFICATION DIVISION.\n")?;
+
+    let fake_compiler = tmp.join("fake_compiler.sh");
+    std::fs::write(
+        &fake_compiler,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'fake 1.0.0'; exit 0; fi\nout=''\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi; shift; done\nprintf '#!/bin/sh\\necho OK\\n' > \"$out\"\nchmod +x \"$out\"\n",
+    )?;
+    std::fs::set_permissions(&fake_compiler, std::fs::Permissions::from_mode(0o755))?;
+
+    let fake_hf = tmp.join("fake_hyperfine.sh");
+    std::fs::write(
+        &fake_hf,
+        "#!/bin/sh\njf=''\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"--export-json\" ]; then shift; jf=\"$1\"; fi; shift; done\nprintf '{\"results\":[{\"median\":0.005,\"stddev\":0.001,\"memory_bytes\":1048576}]}' > \"$jf\"\n",
+    )?;
+    std::fs::set_permissions(&fake_hf, std::fs::Permissions::from_mode(0o755))?;
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        run_cli(
+            &[String::from("benchmark"), String::from("--help")],
+            &tmp,
+            &mut out,
+            &mut err,
+        ),
+        0
+    );
+    assert_eq!(
+        run_cli(
+            &[String::from("benchmark"), String::from("--unknown")],
+            &tmp,
+            &mut out,
+            &mut err,
+        ),
+        2
+    );
+    assert_eq!(
+        run_cli(
+            &[
+                String::from("benchmark"),
+                String::from("--markdown-out"),
+                tmp.join("missing.md").display().to_string(),
+            ],
+            &tmp,
+            &mut out,
+            &mut err,
+        ),
+        1
+    );
+
+    out.clear();
+    let ok_args = vec![
+        String::from("benchmark"),
+        String::from("--suite-dir"),
+        tmp.join("suite").display().to_string(),
+        String::from("--work-dir"),
+        tmp.join("work").display().to_string(),
+        String::from("--coblang-bin"),
+        fake_compiler.display().to_string(),
+        String::from("--cobc-bin"),
+        fake_compiler.display().to_string(),
+        String::from("--gcobol-mode"),
+        String::from("disabled"),
+        String::from("--hyperfine-bin"),
+        fake_hf.display().to_string(),
+        String::from("--update-mode"),
+        String::from("print-only"),
+        String::from("--warmup"),
+        String::from("0"),
+        String::from("--runs"),
+        String::from("1"),
+    ];
+    assert_eq!(run_cli(&ok_args, &tmp, &mut out, &mut err), 0);
+    assert!(String::from_utf8_lossy(&out).contains("coblang-test benchmark: completed 1 workload"));
+
+    std::fs::remove_dir_all(&tmp)?;
+    Ok(())
+}

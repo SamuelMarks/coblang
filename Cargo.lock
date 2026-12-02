@@ -22,8 +22,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "coblang-bench-runner"
+version = "0.0.1"
+dependencies = [
+ "coblang-common",
+ "coblang-xml-json",
+]
+
+[[package]]
 name = "coblang-codegen"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
  "coblang-diag",
@@ -40,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-common"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-scaffold-driver",
  "coblang-test-importer",
@@ -50,21 +58,21 @@ dependencies = [
 
 [[package]]
 name = "coblang-decimal"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
 ]
 
 [[package]]
 name = "coblang-diag"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
 ]
 
 [[package]]
 name = "coblang-dynload"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -75,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-fileio"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
  "coblang-hir",
@@ -86,14 +94,14 @@ dependencies = [
 
 [[package]]
 name = "coblang-hir"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
 ]
 
 [[package]]
 name = "coblang-intrinsics"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -102,14 +110,14 @@ dependencies = [
 
 [[package]]
 name = "coblang-isam"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
 ]
 
 [[package]]
 name = "coblang-mlir"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -127,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-mlir-ffi"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "cc",
  "coblang-common",
@@ -135,7 +143,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-pic"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -146,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-pp"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
  "coblang-diag",
@@ -154,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-report"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -164,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-rt-abi"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -183,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-rt-core"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -193,7 +201,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-scaffold-driver"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-codegen",
  "coblang-common",
@@ -209,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-screen"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -220,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-sema"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -234,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-sort"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -242,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-syntax"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
  "coblang-diag",
@@ -251,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-test-importer"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
  "coblang-test-runner",
@@ -259,8 +267,9 @@ dependencies = [
 
 [[package]]
 name = "coblang-test-runner"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
+ "coblang-bench-runner",
  "coblang-common",
  "coblang-scaffold-driver",
  "regex",
@@ -268,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-xml-json"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "coblang-common",
  "coblang-decimal",

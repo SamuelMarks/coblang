@@ -1010,8 +1010,8 @@ impl LlvmToolchainVersion {
     #[must_use]
     pub const fn dwarf_producer(self) -> &'static str {
         match self {
-            Self::V20 => "coblang 0.1.0 [MLIR/LLVM 20]",
-            Self::V23 => "coblang 0.1.0 [MLIR/LLVM 23]",
+            Self::V20 => "coblang 0.0.1 [MLIR/LLVM 20]",
+            Self::V23 => "coblang 0.0.1 [MLIR/LLVM 23]",
         }
     }
 

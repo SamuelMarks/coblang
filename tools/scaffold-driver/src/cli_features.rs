@@ -47,12 +47,12 @@ pub fn render_driver_query(
             let banner = coblang_codegen::active_llvm_toolchain_version().version_banner_tag();
             let _ = write!(
                 stdout,
-                "{label} (coblang compiler) 0.1.0 {banner}{LF}Built     Nov 24 2026{LF}"
+                "{label} (coblang compiler) 0.0.1 {banner}{LF}Built     Nov 24 2026{LF}"
             );
             CobolExitCode::SUCCESS
         }
         DriverQuery::DumpVersion => {
-            let _ = write!(stdout, "0.1.0{LF}");
+            let _ = write!(stdout, "0.0.1{LF}");
             CobolExitCode::SUCCESS
         }
         DriverQuery::Help => {
@@ -234,7 +234,7 @@ fn write_compiler_help(label: &str, stdout: &mut dyn Write) {
 fn write_compiler_info(label: &str, stdout: &mut dyn Write) {
     let tc = coblang_codegen::active_llvm_toolchain_version();
     let info_lines = [
-        format!("{label} ({}) 0.1.0", tc.info_compiler_label()),
+        format!("{label} ({}) 0.0.1", tc.info_compiler_label()),
         String::from("build environment"),
         String::from(tc.info_backend_line()),
         String::from("  C compiler       : cc"),

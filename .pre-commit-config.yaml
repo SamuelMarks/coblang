@@ -1,8 +1,11 @@
 # =============================================================================
-# coblang — pre-commit configuration (https://pre-commit.com)
+# coblang — PyPI pre-commit configuration (https://pre-commit.com)
+# Install locally via: `pre-commit install`
 # =============================================================================
 minimum_pre_commit_version: "3.2.0"
 default_install_hook_types:
+  - pre-commit
+default_stages:
   - pre-commit
 fail_fast: false
 
@@ -30,46 +33,53 @@ repos:
         exclude: (\.bundle$|^tests/expectations/baseline\.toml$|\.md$|\.(cob|COB|cbl|CBL|cpy|CPY|pco)$)
 
   # ---------------------------------------------------------------------------
-  # Rust & coblang workspace gates + README coverage shields
+  # Rust & coblang workspace gates + README '% doc coverage' & '% test coverage' shields
   # ---------------------------------------------------------------------------
   - repo: local
     hooks:
-      - id: cargo-fmt
-        name: Format & recheck Rust code (cargo fmt)
-        description: Auto-formats all Rust code with `cargo fmt`, then re-verifies formatting with `--check`.
-        entry: bash -c 'cargo fmt --all && cargo fmt --all -- --check'
+      - id: cargo-fmt-fix
+        name: Auto-format Rust code (cargo fmt)
+        description: Runs `cargo fmt --all` to auto-format all workspace Rust code in place.
+        entry: bash -c 'source scripts/precommit-env.sh && cargo fmt --all'
         language: system
-        types: [rust]
+        pass_filenames: false
+        always_run: true
+
+      - id: cargo-fmt-check
+        name: Recheck Rust code formatting (cargo fmt --check)
+        description: Re-verifies that all workspace Rust code conforms to rustfmt (`--check`).
+        entry: bash -c 'source scripts/precommit-env.sh && cargo fmt --all -- --check'
+        language: system
         pass_filenames: false
         always_run: true
 
       - id: cargo-build
         name: Build workspace (cargo build)
-        description: Builds all workspace library, binary, and test targets.
-        entry: bash -c 'if [[ -z "${MLIR_SYS_200_PREFIX:-}" ]]; then for d in /opt/homebrew/opt/llvm@20 /usr/local/opt/llvm@20 /usr/lib/llvm-20; do [[ -d "$d" ]] && export MLIR_SYS_200_PREFIX="$d" && break; done; fi; [[ -n "${MLIR_SYS_200_PREFIX:-}" ]] && export LLVM_SYS_201_PREFIX="${LLVM_SYS_201_PREFIX:-$MLIR_SYS_200_PREFIX}" TABLEGEN_200_PREFIX="${TABLEGEN_200_PREFIX:-$MLIR_SYS_200_PREFIX}"; for b in /opt/homebrew/lib /usr/local/lib; do [[ -d "$b" && ":${LIBRARY_PATH:-}:" != *":$b:"* ]] && export LIBRARY_PATH="$b${LIBRARY_PATH:+:$LIBRARY_PATH}"; done; cargo build --workspace --all-targets --locked'
+        description: Builds all workspace library, CLI binary, and test targets across LLVM/MLIR 20 or 23.
+        entry: bash -c 'source scripts/precommit-env.sh && cargo build --workspace --all-targets --locked --quiet'
         language: system
         pass_filenames: false
         always_run: true
 
       - id: cargo-lint
-        name: Lint workspace (clippy, rustdoc, doc-args, clean-room)
-        description: Enforces strict Clippy, Rustdoc, 100% file/arg docs, and GPLv3 clean-room isolation.
+        name: Lint workspace (clippy, rustdoc, 100% doc-args, clean-room)
+        description: Enforces strictest Clippy, Rustdoc, 100% 5-way doc coverage, unified error enum, and GPLv3 clean-room rules.
         entry: ./scripts/precommit-lint.sh
         language: system
         pass_filenames: false
         always_run: true
 
       - id: cargo-test
-        name: Test workspace & ported suite ratchet (cargo test)
-        description: Runs all unit/integration tests and the 2,527-test conformance ratchet.
-        entry: bash -c 'if [[ -z "${MLIR_SYS_200_PREFIX:-}" ]]; then for d in /opt/homebrew/opt/llvm@20 /usr/local/opt/llvm@20 /usr/lib/llvm-20; do [[ -d "$d" ]] && export MLIR_SYS_200_PREFIX="$d" && break; done; fi; [[ -n "${MLIR_SYS_200_PREFIX:-}" ]] && export LLVM_SYS_201_PREFIX="${LLVM_SYS_201_PREFIX:-$MLIR_SYS_200_PREFIX}" TABLEGEN_200_PREFIX="${TABLEGEN_200_PREFIX:-$MLIR_SYS_200_PREFIX}"; for b in /opt/homebrew/lib /usr/local/lib; do [[ -d "$b" && ":${LIBRARY_PATH:-}:" != *":$b:"* ]] && export LIBRARY_PATH="$b${LIBRARY_PATH:+:$LIBRARY_PATH}"; done; cargo test --workspace --all-targets --locked && cargo build --quiet --locked -p coblang-rt-abi --lib && cargo build --quiet --locked -p coblang-scaffold-driver --bin cobcrun-shim && cargo run --quiet --locked -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet -j 8'
+        name: Test workspace, 100% branch coverage & conformance ratchet
+        description: Runs all unit/integration tests, enforces 100% fn/line/branch coverage, and runs the 2,527-test ratchet.
+        entry: ./scripts/precommit-test.sh
         language: system
         pass_filenames: false
         always_run: true
 
       - id: readme-doc-coverage-shield
         name: Add/update '% doc coverage' shield in README.md
-        description: Computes workspace documentation coverage % and adds/updates the shield in README.md.
+        description: Computes workspace documentation coverage % and adds/updates the '% doc coverage' shield in README.md.
         entry: python3 scripts/update-readme-shields.py --metric doc --readme README.md
         language: system
         pass_filenames: false
@@ -77,8 +87,12 @@ repos:
 
       - id: readme-test-coverage-shield
         name: Add/update '% test coverage' shield in README.md
-        description: Computes workspace function/line/branch test coverage % and adds/updates the shield in README.md.
-        entry: python3 scripts/update-readme-shields.py --metric test --readme README.md
+        description: Computes workspace function/line/branch test coverage % and adds/updates the '% test coverage' shield in README.md.
+        entry: >-
+          bash -c 'source scripts/precommit-env.sh &&
+          BASE_TGT="${CARGO_TARGET_DIR:-$(cargo metadata --format-version 1 --no-deps | python3 -c "import json,sys; print(json.load(sys.stdin)[\"target_directory\"])")}" &&
+          SUMMARY_JSON="${CARGO_LLVM_COV_TARGET_DIR:-$BASE_TGT/llvm-cov-coblang}/llvm-cov-summary.json" &&
+          python3 scripts/update-readme-shields.py --metric test --readme README.md --summary-json "$SUMMARY_JSON"'
         language: system
         pass_filenames: false
         always_run: true

@@ -3809,11 +3809,11 @@ fn parse_cobcrun_options(
         match arg {
             "-q" | "--brief" | "-v" | "--verbose" => {}
             "--version" | "-V" => {
-                let _ = write!(stdout, "cobcrun (coblang) 0.1.0{LF}");
+                let _ = write!(stdout, "cobcrun (coblang) 0.0.1{LF}");
                 return CobcrunParseOutcome::ShortCircuit(0);
             }
             "--dumpversion" | "-dumpversion" => {
-                let _ = write!(stdout, "0.1.0{LF}");
+                let _ = write!(stdout, "0.0.1{LF}");
                 return CobcrunParseOutcome::ShortCircuit(0);
             }
             "--help" | "-h" => {
@@ -3826,7 +3826,7 @@ fn parse_cobcrun_options(
             "--info" | "-i" => {
                 let _ = write!(
                     stdout,
-                    "cobcrun (coblang) 0.1.0{LF}COB_MODULE_EXT : so{LF}COB_OBJECT_EXT : o{LF}dynamic loading : system{LF}"
+                    "cobcrun (coblang) 0.0.1{LF}COB_MODULE_EXT : so{LF}COB_OBJECT_EXT : o{LF}dynamic loading : system{LF}"
                 );
                 return CobcrunParseOutcome::ShortCircuit(0);
             }

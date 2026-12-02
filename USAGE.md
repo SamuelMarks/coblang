@@ -212,6 +212,15 @@ cargo run -p coblang-test-runner --bin coblang-test -- summary --bundle-dir test
 cargo run -p coblang-test-runner --bin coblang-test -- emit-lit --bundle-dir tests --out-dir target/lit-suite
 ```
 
+### Run Differential Performance Benchmarks (`coblang-bench` / `coblang-test benchmark`)
+```bash
+# Build release binaries, verify exact stdout parity across all 8 workloads, and update BENCHMARKS.md
+./benchmarks/run_benchmarks.sh
+
+# Customize hyperfine warmup/runs or filter by workload stem
+./benchmarks/run_benchmarks.sh --warmup 2 --runs 5 --filter 01_comp5
+```
+
 ### Execute All 7 Mandatory Repository Quality Gates
 ```bash
 ./scripts/check-quality.sh

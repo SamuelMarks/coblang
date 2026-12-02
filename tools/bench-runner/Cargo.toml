@@ -1,0 +1,29 @@
+[package]
+name = "coblang-bench-runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Clean-room differential Rust benchmarking tool comparing coblang against GnuCOBOL (cobc) and GCC COBOL (gcobol)."
+
+[lib]
+name = "coblang_bench_runner"
+path = "src/lib.rs"
+
+[features]
+default = []
+llvm-20 = ["mlir-20", "coblang-common/llvm-20"]
+mlir-20 = ["coblang-common/mlir-20"]
+llvm-23 = ["mlir-23", "coblang-common/llvm-23"]
+mlir-23 = ["coblang-common/mlir-23"]
+
+[[bin]]
+name = "coblang-bench"
+path = "src/bin/coblang_bench.rs"
+
+[dependencies]
+coblang-common.workspace = true
+coblang-xml-json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,322 @@
+//! Command-line parser and output dispatcher for `coblang-bench` and `coblang-test benchmark`.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use coblang_common::{CoblangError, Result};
+
+use crate::domain::{
+    BenchmarkTimeoutMs, CompilerAvailabilityMode, MeasuredRunCount, TableUpdateMode, WarmupCount,
+};
+use crate::ports::{BenchmarkFsPort, BenchmarkProcessPort, ToolSearchEnv};
+use crate::runner::{BenchmarkCliArgs, run_benchmark_suite};
+
+/// Parsed action requested from the `coblang-bench` CLI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BenchmarkCliCommand {
+    /// Display usage summary and exit `0`.
+    Help,
+    /// Execute the benchmark suite with validated options.
+    Execute(Box<BenchmarkCliArgs>),
+}
+
+/// Returns the static `--help` usage banner for `coblang-bench`.
+#[must_use]
+pub const fn bench_usage_text() -> &'static str {
+    "Usage: coblang-bench [options]\n\
+     \n\
+     Compares coblang (-O2, -O3) against GnuCOBOL (cobc -O2) and GCC COBOL (gcobol -O2).\n\
+     \n\
+     Options:\n\
+       --suite-dir <dir>         Directory of .cob/.cbl workloads (default: benchmarks/suite)\n\
+       --markdown-out <file>     BENCHMARKS.md path to update/check (default: BENCHMARKS.md)\n\
+       --json-out <file>         Optional JSON summary output path\n\
+       --work-dir <dir>          Scratch sandbox directory (default: target/benchmarks-work)\n\
+       --warmup <N>              hyperfine warmup runs (default: 2)\n\
+       --runs <N>                hyperfine measured runs >= 1 (default: 7)\n\
+       --filter <substr>         Only run workloads whose stem contains <substr>\n\
+       --timeout-ms <ms>         Per-command timeout in ms (default: 120000)\n\
+       --coblang-bin <path>      Explicit coblang compiler executable\n\
+       --cobc-bin <path>         Explicit GnuCOBOL cobc executable\n\
+       --gcobol-bin <path>       Explicit GCC gcobol executable\n\
+       --hyperfine-bin <path>    Explicit hyperfine executable\n\
+       --rt-lib-dir <dir>        Explicit COBLANG_RT_LIB_DIR path\n\
+       --cobc-mode <mode>        cobc availability: auto|required|disabled (default: auto)\n\
+       --gcobol-mode <mode>      gcobol availability: auto|required|disabled (default: auto)\n\
+       --update-mode <mode>      Markdown mode: in-place|print-only|check (default: in-place)\n\
+       -h, --help                Print this help text\n"
+}
+
+/// Resolves `raw_path` relative to `cwd` when `raw_path` is not already absolute.
+///
+/// # Arguments
+///
+/// * `cwd` - Base working directory.
+/// * `raw_path` - User-supplied path token.
+/// * `flag` - Option flag name for empty-path rejection.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidCli`] if `raw_path` is empty.
+fn resolve_cli_path(cwd: &Path, raw_path: &str, flag: &str) -> Result<PathBuf> {
+    if raw_path.trim().is_empty() {
+        return Err(CoblangError::InvalidCli {
+            message: format!("empty path passed to `{flag}`"),
+        });
+    }
+    let candidate = Path::new(raw_path);
+    if candidate.is_absolute() {
+        Ok(candidate.to_path_buf())
+    } else {
+        Ok(cwd.join(candidate))
+    }
+}
+
+/// Extracts the required value token following `flag` at index `val_idx`.
+///
+/// # Arguments
+///
+/// * `args` - Full CLI argument slice.
+/// * `val_idx` - Index of the expected value argument.
+/// * `flag` - Option flag name reported on missing value.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidCli`] if `val_idx` is out of bounds.
+fn require_flag_value<'a>(args: &'a [String], val_idx: usize, flag: &str) -> Result<&'a str> {
+    let Some(val) = args.get(val_idx) else {
+        return Err(CoblangError::InvalidCli {
+            message: format!("missing value after `{flag}`"),
+        });
+    };
+    Ok(val.as_str())
+}
+
+/// Strongly-typed representation of every valued `coblang-bench` CLI option flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValuedBenchFlag {
+    /// `--suite-dir <dir>`
+    SuiteDir,
+    /// `--markdown-out <file>`
+    MarkdownOut,
+    /// `--json-out <file>`
+    JsonOut,
+    /// `--work-dir <dir>`
+    WorkDir,
+    /// `--warmup <N>`
+    Warmup,
+    /// `--runs <N>`
+    Runs,
+    /// `--filter <substr>`
+    Filter,
+    /// `--timeout-ms <ms>`
+    TimeoutMs,
+    /// `--coblang-bin <path>`
+    CoblangBin,
+    /// `--cobc-bin <path>`
+    CobcBin,
+    /// `--gcobol-bin <path>`
+    GcobolBin,
+    /// `--hyperfine-bin <path>`
+    HyperfineBin,
+    /// `--rt-lib-dir <dir>`
+    RtLibDir,
+    /// `--cobc-mode <mode>`
+    CobcMode,
+    /// `--gcobol-mode <mode>`
+    GcobolMode,
+    /// `--update-mode <mode>`
+    UpdateMode,
+}
+
+impl ValuedBenchFlag {
+    /// Parses a CLI flag string into a [`ValuedBenchFlag`], returning `None` for unknown flags.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Candidate option flag string.
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "--suite-dir" => Some(Self::SuiteDir),
+            "--markdown-out" => Some(Self::MarkdownOut),
+            "--json-out" => Some(Self::JsonOut),
+            "--work-dir" => Some(Self::WorkDir),
+            "--warmup" => Some(Self::Warmup),
+            "--runs" => Some(Self::Runs),
+            "--filter" => Some(Self::Filter),
+            "--timeout-ms" => Some(Self::TimeoutMs),
+            "--coblang-bin" => Some(Self::CoblangBin),
+            "--cobc-bin" => Some(Self::CobcBin),
+            "--gcobol-bin" => Some(Self::GcobolBin),
+            "--hyperfine-bin" => Some(Self::HyperfineBin),
+            "--rt-lib-dir" => Some(Self::RtLibDir),
+            "--cobc-mode" => Some(Self::CobcMode),
+            "--gcobol-mode" => Some(Self::GcobolMode),
+            "--update-mode" => Some(Self::UpdateMode),
+            _ => None,
+        }
+    }
+}
+
+/// Applies one validated [`ValuedBenchFlag`] and its value `val` onto `cfg`.
+///
+/// # Arguments
+///
+/// * `cfg` - Mutable [`BenchmarkCliArgs`] accumulator.
+/// * `flag` - Parsed option flag variant.
+/// * `raw_flag` - Original flag token for diagnostic messages.
+/// * `val` - Value token following `raw_flag`.
+/// * `cwd` - Base working directory.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidCli`] or [`CoblangError::InvalidDomainValue`] if `val` is invalid.
+fn apply_valued_flag(
+    cfg: &mut BenchmarkCliArgs,
+    flag: ValuedBenchFlag,
+    raw_flag: &str,
+    val: &str,
+    cwd: &Path,
+) -> Result<()> {
+    match flag {
+        ValuedBenchFlag::SuiteDir => cfg.suite_dir = resolve_cli_path(cwd, val, raw_flag)?,
+        ValuedBenchFlag::MarkdownOut => cfg.markdown_out = resolve_cli_path(cwd, val, raw_flag)?,
+        ValuedBenchFlag::JsonOut => cfg.json_out = Some(resolve_cli_path(cwd, val, raw_flag)?),
+        ValuedBenchFlag::WorkDir => cfg.work_dir = resolve_cli_path(cwd, val, raw_flag)?,
+        ValuedBenchFlag::Warmup => cfg.warmup_runs = WarmupCount::parse_str(val)?,
+        ValuedBenchFlag::Runs => cfg.measured_runs = MeasuredRunCount::parse_str(val)?,
+        ValuedBenchFlag::Filter => {
+            if val.is_empty() {
+                return Err(CoblangError::InvalidCli {
+                    message: String::from("--filter value must not be empty"),
+                });
+            }
+            cfg.suite_filter = Some(val.to_owned());
+        }
+        ValuedBenchFlag::TimeoutMs => cfg.timeout = BenchmarkTimeoutMs::parse_str(val)?,
+        ValuedBenchFlag::CoblangBin => {
+            cfg.coblang_bin = Some(resolve_cli_path(cwd, val, raw_flag)?);
+        }
+        ValuedBenchFlag::CobcBin => cfg.cobc_bin = Some(resolve_cli_path(cwd, val, raw_flag)?),
+        ValuedBenchFlag::GcobolBin => cfg.gcobol_bin = Some(resolve_cli_path(cwd, val, raw_flag)?),
+        ValuedBenchFlag::HyperfineBin => {
+            cfg.hyperfine_bin = Some(resolve_cli_path(cwd, val, raw_flag)?);
+        }
+        ValuedBenchFlag::RtLibDir => cfg.rt_lib_dir = Some(resolve_cli_path(cwd, val, raw_flag)?),
+        ValuedBenchFlag::CobcMode => cfg.cobc_mode = CompilerAvailabilityMode::parse_token(val)?,
+        ValuedBenchFlag::GcobolMode => {
+            cfg.gcobol_mode = CompilerAvailabilityMode::parse_token(val)?;
+        }
+        ValuedBenchFlag::UpdateMode => cfg.update_mode = TableUpdateMode::parse_token(val)?,
+    }
+    Ok(())
+}
+
+/// Parses `coblang-bench` command-line arguments (excluding `argv[0]`).
+///
+/// # Arguments
+///
+/// * `args` - Raw CLI arguments after the binary/subcommand name.
+/// * `cwd` - Working directory used to anchor default and relative paths.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidCli`] or [`CoblangError::InvalidDomainValue`] on invalid flags/values.
+pub fn parse_benchmark_cli(args: &[String], cwd: &Path) -> Result<BenchmarkCliCommand> {
+    let mut cfg = BenchmarkCliArgs {
+        suite_dir: cwd.join("benchmarks/suite"),
+        markdown_out: cwd.join("BENCHMARKS.md"),
+        json_out: None,
+        work_dir: cwd.join("target/benchmarks-work"),
+        warmup_runs: WarmupCount::DEFAULT,
+        measured_runs: MeasuredRunCount::DEFAULT,
+        suite_filter: None,
+        timeout: BenchmarkTimeoutMs::TWO_MINUTES,
+        coblang_bin: None,
+        cobc_bin: None,
+        gcobol_bin: None,
+        hyperfine_bin: None,
+        rt_lib_dir: None,
+        cobc_mode: CompilerAvailabilityMode::AutoDetect,
+        gcobol_mode: CompilerAvailabilityMode::AutoDetect,
+        update_mode: TableUpdateMode::UpdateInPlace,
+    };
+
+    let mut idx: usize = 0;
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        if matches!(arg, "-h" | "--help" | "help") {
+            return Ok(BenchmarkCliCommand::Help);
+        }
+        let Some(flag) = ValuedBenchFlag::parse(arg) else {
+            return Err(CoblangError::InvalidCli {
+                message: format!("unknown benchmark option `{arg}`"),
+            });
+        };
+        idx = idx.saturating_add(1);
+        let val = require_flag_value(args, idx, arg)?;
+        apply_valued_flag(&mut cfg, flag, arg, val, cwd)?;
+        idx = idx.saturating_add(1);
+    }
+
+    Ok(BenchmarkCliCommand::Execute(Box::new(cfg)))
+}
+
+/// Runs the benchmark CLI over injected ports, writing output to `stdout`/`stderr` and returning an exit code.
+///
+/// # Arguments
+///
+/// * `args` - CLI arguments excluding `argv[0]`.
+/// * `cwd` - Base working directory.
+/// * `env` - [`ToolSearchEnv`] binary search context.
+/// * `fs` - [`BenchmarkFsPort`] implementation.
+/// * `runner` - [`BenchmarkProcessPort`] implementation.
+/// * `stdout` - Output stream receiving the rendered summary.
+/// * `stderr` - Error stream receiving formatted [`CoblangError`] diagnostics.
+///
+/// # Returns
+///
+/// `0` on success, `1` on benchmark/parity/I/O error, or `2` on invalid CLI usage.
+pub fn run_bench_cli<W1: Write, W2: Write>(
+    args: &[String],
+    cwd: &Path,
+    env: &ToolSearchEnv,
+    fs: &dyn BenchmarkFsPort,
+    runner: &dyn BenchmarkProcessPort,
+    stdout: &mut W1,
+    stderr: &mut W2,
+) -> u8 {
+    let parsed = match parse_benchmark_cli(args, cwd) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            let _ = writeln!(stderr, "coblang-bench: error: {err}");
+            return 2;
+        }
+    };
+
+    match parsed {
+        BenchmarkCliCommand::Help => {
+            let _ = write!(stdout, "{}", bench_usage_text());
+            0
+        }
+        BenchmarkCliCommand::Execute(bench_args) => {
+            match run_benchmark_suite(&bench_args, env, fs, runner) {
+                Ok(report) => {
+                    let _ = writeln!(
+                        stdout,
+                        "coblang-bench: completed {} workload(s) ({} vs {} & {})\n\n{}",
+                        report.rows.len(),
+                        report.coblang_version,
+                        report.cobc_header,
+                        report.gcobol_header,
+                        report.rendered_table
+                    );
+                    0
+                }
+                Err(err) => {
+                    let _ = writeln!(stderr, "coblang-bench: {err}");
+                    1
+                }
+            }
+        }
+    }
+}

@@ -121,25 +121,68 @@ def collect_preceding_docs(lines: Sequence[str], index: int) -> tuple[str, bool]
 
 
 def build_cargo_env() -> dict[str, str]:
-    """Builds a subprocess environment with auto-detected LLVM 20 and Homebrew library paths.
+    """Builds a subprocess environment with auto-detected LLVM 20/23, rustup, and Homebrew library paths.
 
     Returns:
         Environment dictionary suitable for `cargo` and `cargo-llvm-cov` invocations.
     """
     env = dict(os.environ)
-    if not env.get("MLIR_SYS_200_PREFIX"):
-        for candidate in (
-            "/opt/homebrew/opt/llvm@20",
-            "/usr/local/opt/llvm@20",
-            "/usr/lib/llvm-20",
-        ):
-            if pathlib.Path(candidate).is_dir():
-                env["MLIR_SYS_200_PREFIX"] = candidate
-                break
-    mlir_prefix = env.get("MLIR_SYS_200_PREFIX", "")
-    if mlir_prefix:
-        env.setdefault("LLVM_SYS_201_PREFIX", mlir_prefix)
-        env.setdefault("TABLEGEN_200_PREFIX", mlir_prefix)
+    cargo_bin = str(pathlib.Path.home() / ".cargo" / "bin")
+    path_entries = [p for p in env.get("PATH", "").split(":") if p]
+    if pathlib.Path(cargo_bin).is_dir() and cargo_bin not in path_entries:
+        path_entries.insert(0, cargo_bin)
+        env["PATH"] = ":".join(path_entries)
+    rustup_default = pathlib.Path.home() / ".rustup"
+    if not env.get("RUSTUP_HOME") and rustup_default.exists():
+        env["RUSTUP_HOME"] = str(rustup_default.resolve())
+
+    want_ver = env.get("COBLANG_LLVM_VERSION", "").strip().lower()
+    if (
+        want_ver in ("23", "llvm-23", "mlir-23")
+        or env.get("MLIR_SYS_230_PREFIX")
+        or env.get("LLVM_SYS_231_PREFIX")
+    ):
+        if not env.get("MLIR_SYS_230_PREFIX"):
+            for cand23 in (
+                "/opt/homebrew/opt/llvm@23",
+                "/opt/homebrew/opt/llvm",
+                "/usr/local/opt/llvm@23",
+                "/usr/local/opt/llvm",
+                "/usr/lib/llvm-23",
+            ):
+                if pathlib.Path(cand23).is_dir():
+                    env["MLIR_SYS_230_PREFIX"] = cand23
+                    break
+        if env.get("MLIR_SYS_230_PREFIX"):
+            env.setdefault("LLVM_SYS_231_PREFIX", env["MLIR_SYS_230_PREFIX"])
+            env.setdefault("TABLEGEN_230_PREFIX", env["MLIR_SYS_230_PREFIX"])
+    else:
+        if not env.get("MLIR_SYS_200_PREFIX"):
+            for candidate in (
+                "/opt/homebrew/opt/llvm@20",
+                "/usr/local/opt/llvm@20",
+                "/usr/lib/llvm-20",
+            ):
+                if pathlib.Path(candidate).is_dir():
+                    env["MLIR_SYS_200_PREFIX"] = candidate
+                    break
+        mlir_prefix = env.get("MLIR_SYS_200_PREFIX", "")
+        if mlir_prefix:
+            env.setdefault("LLVM_SYS_201_PREFIX", mlir_prefix)
+            env.setdefault("TABLEGEN_200_PREFIX", mlir_prefix)
+        elif not want_ver:
+            for cand23 in (
+                "/opt/homebrew/opt/llvm@23",
+                "/opt/homebrew/opt/llvm",
+                "/usr/local/opt/llvm@23",
+                "/usr/local/opt/llvm",
+                "/usr/lib/llvm-23",
+            ):
+                if pathlib.Path(cand23).is_dir():
+                    env["MLIR_SYS_230_PREFIX"] = cand23
+                    env.setdefault("LLVM_SYS_231_PREFIX", cand23)
+                    env.setdefault("TABLEGEN_230_PREFIX", cand23)
+                    break
 
     lib_parts = [p for p in env.get("LIBRARY_PATH", "").split(":") if p]
     for brew_lib in ("/opt/homebrew/lib", "/usr/local/lib"):
@@ -344,52 +387,61 @@ def compute_doc_coverage(root: pathlib.Path) -> tuple[int, int, list[str]]:
     return documented_units, total_units, errors
 
 
-def compute_test_coverage(root: pathlib.Path) -> tuple[int, int]:
-    """Runs `cargo +nightly llvm-cov --branch` and aggregates function/line/branch totals.
+def compute_test_coverage(
+    root: pathlib.Path, summary_json: pathlib.Path | None = None
+) -> tuple[int, int]:
+    """Reads cached `--summary-json` or runs `cargo +nightly llvm-cov --branch` to aggregate coverage totals.
 
     Args:
         root: Repository root directory.
+        summary_json: Optional path to an existing `llvm-cov --json --summary-only` file.
 
     Returns:
         Tuple of `(covered_points, total_points)` summed across functions, lines, and branches.
     """
-    env = build_cargo_env()
-    if "CARGO_LLVM_COV_TARGET_DIR" not in env:
-        meta = subprocess.run(
-            ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+    if summary_json is not None and summary_json.is_file():
+        report = json.loads(summary_json.read_text(encoding="utf-8"))
+    else:
+        env = build_cargo_env()
+        if "CARGO_LLVM_COV_TARGET_DIR" not in env:
+            meta = subprocess.run(
+                ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            base_tgt = (
+                env.get("CARGO_TARGET_DIR")
+                or json.loads(meta.stdout)["target_directory"]
+            )
+            cov_dir = pathlib.Path(base_tgt) / "llvm-cov-coblang"
+            cov_dir.mkdir(parents=True, exist_ok=True)
+            env["CARGO_LLVM_COV_TARGET_DIR"] = str(cov_dir)
+        proc = subprocess.run(
+            [
+                "cargo",
+                "+nightly",
+                "llvm-cov",
+                "--workspace",
+                "--branch",
+                "--json",
+                "--summary-only",
+            ],
             cwd=root,
             env=env,
             capture_output=True,
             text=True,
-            check=True,
+            check=False,
         )
-        base_tgt = (
-            env.get("CARGO_TARGET_DIR") or json.loads(meta.stdout)["target_directory"]
-        )
-        cov_dir = pathlib.Path(base_tgt) / "llvm-cov-coblang"
-        cov_dir.mkdir(parents=True, exist_ok=True)
-        env["CARGO_LLVM_COV_TARGET_DIR"] = str(cov_dir)
-    proc = subprocess.run(
-        [
-            "cargo",
-            "+nightly",
-            "llvm-cov",
-            "--workspace",
-            "--branch",
-            "--json",
-            "--summary-only",
-        ],
-        cwd=root,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        sys.stderr.write(proc.stderr)
-        raise RuntimeError(f"cargo llvm-cov failed with exit code {proc.returncode}")
+        if proc.returncode != 0:
+            sys.stderr.write(proc.stderr)
+            raise RuntimeError(
+                f"cargo llvm-cov failed with exit code {proc.returncode}"
+            )
+        report = json.loads(proc.stdout)
 
-    report = json.loads(proc.stdout)
     totals = report["data"][0]["totals"]
     covered = 0
     total = 0
@@ -549,12 +601,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Exit non-zero if documentation coverage has any undocumented item/parameter.",
     )
+    parser.add_argument(
+        "--summary-json",
+        default=None,
+        help="Optional path to precomputed cargo llvm-cov --json --summary-only output.",
+    )
     args = parser.parse_args(argv)
 
     root = pathlib.Path(__file__).resolve().parent.parent
     os.chdir(root)
     want_ver = os.environ.get("COBLANG_LLVM_VERSION", "").strip().lower()
-    if want_ver in ("23", "llvm-23", "mlir-23") or "MLIR_SYS_230_PREFIX" in os.environ or "LLVM_SYS_231_PREFIX" in os.environ:
+    if (
+        want_ver in ("23", "llvm-23", "mlir-23")
+        or "MLIR_SYS_230_PREFIX" in os.environ
+        or "LLVM_SYS_231_PREFIX" in os.environ
+    ):
         if "MLIR_SYS_230_PREFIX" not in os.environ:
             for candidate in (
                 "/opt/homebrew/opt/llvm@23",
@@ -567,8 +628,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     os.environ["MLIR_SYS_230_PREFIX"] = candidate
                     break
         if "MLIR_SYS_230_PREFIX" in os.environ:
-            os.environ.setdefault("LLVM_SYS_231_PREFIX", os.environ["MLIR_SYS_230_PREFIX"])
-            os.environ.setdefault("TABLEGEN_230_PREFIX", os.environ["MLIR_SYS_230_PREFIX"])
+            os.environ.setdefault(
+                "LLVM_SYS_231_PREFIX", os.environ["MLIR_SYS_230_PREFIX"]
+            )
+            os.environ.setdefault(
+                "TABLEGEN_230_PREFIX", os.environ["MLIR_SYS_230_PREFIX"]
+            )
     else:
         if "MLIR_SYS_200_PREFIX" not in os.environ:
             for candidate in (
@@ -580,8 +645,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     os.environ["MLIR_SYS_200_PREFIX"] = candidate
                     break
         if "MLIR_SYS_200_PREFIX" in os.environ:
-            os.environ.setdefault("LLVM_SYS_201_PREFIX", os.environ["MLIR_SYS_200_PREFIX"])
-            os.environ.setdefault("TABLEGEN_200_PREFIX", os.environ["MLIR_SYS_200_PREFIX"])
+            os.environ.setdefault(
+                "LLVM_SYS_201_PREFIX", os.environ["MLIR_SYS_200_PREFIX"]
+            )
+            os.environ.setdefault(
+                "TABLEGEN_200_PREFIX", os.environ["MLIR_SYS_200_PREFIX"]
+            )
         elif not want_ver:
             for candidate in (
                 "/opt/homebrew/opt/llvm@23",
@@ -613,7 +682,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         ok = update_or_check_readme(readme_path, "doc", doc_shield, args.check) and ok
 
     if args.metric in ("test", "all"):
-        test_cov, test_tot = compute_test_coverage(root)
+        summary_path = pathlib.Path(args.summary_json) if args.summary_json else None
+        test_cov, test_tot = compute_test_coverage(root, summary_path)
         test_shield = build_shield_markdown("test", test_cov, test_tot)
         print(f"test coverage: {test_cov}/{test_tot} -> {test_shield}")
         ok = update_or_check_readme(readme_path, "test", test_shield, args.check) and ok

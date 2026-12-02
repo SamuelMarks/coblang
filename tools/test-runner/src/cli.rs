@@ -1,8 +1,11 @@
-//! Command-line interface for `coblang-test` (`run`, `run-one`, `summary`, `emit-lit`).
+//! Command-line interface for `coblang-test` (`run`, `run-one`, `summary`, `emit-lit`, `benchmark`).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use coblang_bench_runner::cli::{BenchmarkCliCommand, bench_usage_text, parse_benchmark_cli};
+use coblang_bench_runner::ports::{StdBenchmarkFs, StdBenchmarkProcessRunner, ToolSearchEnv};
+use coblang_bench_runner::runner::run_benchmark_suite;
 use coblang_common::{
     CoblangError, DriverFlavor, FeatureTag, Result, TestManifest, decode_manifest_bundle,
 };
@@ -108,6 +111,8 @@ pub enum RunnerCommand {
         /// Destination directory for `.lit.test` files.
         out_dir: PathBuf,
     },
+    /// Execute differential compiler & runtime benchmarks (`coblang` vs. `cobc` & `gcobol`).
+    Benchmark(BenchmarkCliCommand),
 }
 
 /// Parses `coblang-test` command-line arguments into a [`RunnerCommand`].
@@ -131,6 +136,13 @@ pub fn parse_runner_cli(args: &[String]) -> Result<RunnerCommand> {
         "run-one" => parse_run_one_subcommand(args.get(1..).unwrap_or(&[])),
         "summary" => parse_summary_subcommand(args.get(1..).unwrap_or(&[])),
         "emit-lit" => parse_emit_lit_subcommand(args.get(1..).unwrap_or(&[])),
+        "benchmark" => {
+            let cwd = std::env::current_dir().unwrap_or(PathBuf::from("."));
+            Ok(RunnerCommand::Benchmark(parse_benchmark_cli(
+                args.get(1..).unwrap_or(&[]),
+                &cwd,
+            )?))
+        }
         other => Err(CoblangError::InvalidCli {
             message: format!("unknown coblang-test subcommand `{other}`"),
         }),
@@ -612,7 +624,7 @@ fn dispatch_command<W: Write>(
         RunnerCommand::Help => {
             let _ = write!(
                 stdout,
-                "Usage: coblang-test <run|run-one|summary|emit-lit> [options]{LF}"
+                "Usage: coblang-test <run|run-one|summary|emit-lit|benchmark> [options]{LF}"
             );
             Ok(())
         }
@@ -699,6 +711,42 @@ fn dispatch_command<W: Write>(
             let manifests = load_single_bundle(&bundle)?;
             let count = emit_lit_wrappers(&manifests, &bundle, &out_dir)?;
             let _ = write!(stdout, "Emitted {count} llvm-lit test wrapper(s).{LF}");
+            Ok(())
+        }
+        RunnerCommand::Benchmark(bench_cmd) => dispatch_benchmark_subcommand(bench_cmd, stdout),
+    }
+}
+
+/// Dispatches `coblang-test benchmark` to [`coblang_bench_runner`].
+///
+/// # Arguments
+///
+/// * `bench_cmd` - Parsed benchmark CLI command (`Help` or `Execute`).
+/// * `stdout` - Output stream receiving usage text or the rendered benchmark summary.
+///
+/// # Errors
+///
+/// Propagates benchmark prerequisite, parity, `hyperfine`, or I/O errors.
+fn dispatch_benchmark_subcommand<W: Write>(
+    bench_cmd: BenchmarkCliCommand,
+    stdout: &mut W,
+) -> Result<()> {
+    match bench_cmd {
+        BenchmarkCliCommand::Help => {
+            let _ = write!(stdout, "{}", bench_usage_text());
+            Ok(())
+        }
+        BenchmarkCliCommand::Execute(bench_args) => {
+            let env = ToolSearchEnv::from_process_env();
+            let fs = StdBenchmarkFs;
+            let runner = StdBenchmarkProcessRunner;
+            let report = run_benchmark_suite(&bench_args, &env, &fs, &runner)?;
+            let _ = write!(
+                stdout,
+                "coblang-test benchmark: completed {} workload(s){LF}{LF}{}",
+                report.rows.len(),
+                report.rendered_table
+            );
             Ok(())
         }
     }

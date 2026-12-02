@@ -381,4 +381,44 @@ pub enum CoblangError {
         /// Observed count or byte length that exceeded `limit`.
         observed: usize,
     },
+
+    /// Required external benchmark compiler or timing binary could not be resolved or calibrated.
+    #[display("benchmark prerequisite `{tool}` unavailable: {reason}")]
+    #[from(ignore)]
+    BenchmarkToolMissing {
+        /// Binary or compiler role name (`"coblang"`, `"cobc"`, `"gcobol"`, or `"hyperfine"`).
+        tool: String,
+        /// Detailed discovery or `--version` calibration failure reason.
+        reason: String,
+    },
+
+    /// Compiled benchmark binary exited non-zero or produced divergent `stdout` across compilers.
+    #[display("benchmark parity failure on `{workload}`: {details}")]
+    #[from(ignore)]
+    BenchmarkParityMismatch {
+        /// Canonical benchmark workload stem.
+        workload: String,
+        /// Detailed exit-code or `stdout` comparison mismatch.
+        details: String,
+    },
+
+    /// Malformed or schema-invalid `hyperfine --export-json` telemetry payload.
+    #[display("benchmark JSON parse error in `{context}`: {message}")]
+    #[from(ignore)]
+    BenchmarkJsonParse {
+        /// File path or logical JSON context label.
+        context: String,
+        /// Detailed schema or numeric scaling failure reason.
+        message: String,
+    },
+
+    /// Target Markdown report is missing ordered `BENCHMARK_TABLE_START` / `BENCHMARK_TABLE_END` markers or is out of sync.
+    #[display("benchmark Markdown marker error in `{path}`: {message}")]
+    #[from(ignore)]
+    BenchmarkMarkdownMarkers {
+        /// Target Markdown file path.
+        path: String,
+        /// Detailed marker validation or synchronization failure message.
+        message: String,
+    },
 }

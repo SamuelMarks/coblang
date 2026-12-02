@@ -7,6 +7,9 @@ cd "$ROOT_DIR"
 if [[ -d "$HOME/.cargo/bin" ]]; then
     export PATH="$HOME/.cargo/bin:$PATH"
 fi
+if [[ -z "${RUSTUP_HOME:-}" && -e "$HOME/.rustup" ]]; then
+    export RUSTUP_HOME="$(python3 -c 'import os; print(os.path.realpath(os.path.expanduser("~/.rustup")))')"
+fi
 
 # Auto-detect LLVM/MLIR 20 or 23 installation prefix when not explicitly exported.
 WANT_VER="${COBLANG_LLVM_VERSION:-}"

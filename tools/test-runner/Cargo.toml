@@ -22,6 +22,7 @@ name = "coblang-test"
 path = "src/bin/coblang_test.rs"
 
 [dependencies]
+coblang-bench-runner.workspace = true
 coblang-common.workspace = true
 coblang-scaffold-driver.workspace = true
 regex.workspace = true

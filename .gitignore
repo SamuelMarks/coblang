@@ -1,51 +1,107 @@
 # =============================================================================
-# coblang — Root .gitignore
+# coblang — Extensive Root .gitignore
 # =============================================================================
 # Note: Cargo.lock is intentionally tracked for reproducible workspace builds.
 
 # -----------------------------------------------------------------------------
-# Rust / Cargo Build Artifacts
+# Rust & Cargo Build Artifacts
 # -----------------------------------------------------------------------------
+/target
 /target/
 **/target/
 **/*.rs.bk
 *.pdb
+Cargo.lock.bk
+cargo-timing*.html
+.cargo-ok
+/mutants.out/
+/mutants.out.old/
 
 # -----------------------------------------------------------------------------
-# Code Coverage, Profiling, Fuzzing & Benchmarks
+# Code Coverage, Profiling, Sanitizers, Fuzzing & Benchmarks
 # -----------------------------------------------------------------------------
 *.profraw
 *.profdata
+*.gcno
+*.gcda
+*.gcov
 lcov.info
 cov.json
+llvm-cov-summary.json
 cobertura.xml
 /coverage/
+/llvm-cov-target/
 /tarpaulin-report.html
 /tarpaulin-report.json
+
+# Profilers (perf, FlameGraph, Valgrind, Instruments, samply)
 perf.data
 perf.data.old
 flamegraph.svg
+callgrind.out.*
+cachegrind.out.*
+massif.out.*
+dhat-heap.json
+samply-*.json
+samply-*.json.gz
+*.cpuprofile
+*.heapprofile
 *.trace/
+
+# Sanitizers
+asan.*
+lsan.*
+tsan.*
+ubsan.*
+msan.*
+
+# Fuzzing (cargo-fuzz / libFuzzer / AFL)
 /fuzz/artifacts/
 /fuzz/corpus/
+crash-*
+leak-*
+timeout-*
+oom-*
+slow-unit-*
+
+# Benchmark scratch workspaces & ad-hoc hyperfine exports
+/benchmarks-work/
+/benchmarks/.tmp/
+compile_coblang_*.json
+run_coblang_*.json
+compile_cobc_*.json
+run_cobc_*.json
+compile_gcobol_*.json
+run_gcobol_*.json
 
 # -----------------------------------------------------------------------------
-# C / C++ / LLVM / CMake / Native Compilation Artifacts
+# C / C++ / LLVM / MLIR / CMake / Ninja / Autotools Artifacts
 # -----------------------------------------------------------------------------
 /build/
+/build-*/
 /out/
 /cmake-build-*/
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
 CTestTestfile.cmake
+CPackConfig.cmake
+CPackSourceConfig.cmake
+install_manifest.txt
 compile_commands.json
+Testing/
 _deps/
 .ninja_deps
 .ninja_log
 .cache/
+.clangd/
+autom4te.cache/
+config.log
+config.status
+libtool
+stamp-h1
 
-# Object files, static/dynamic libraries, executables & debug symbols
+# Object files, static/shared libraries, native binaries, bitcode & debug info
 *.o
 *.obj
 *.ko
@@ -58,38 +114,61 @@ _deps/
 *.so.*
 *.dylib
 *.dll
+*.dll.a
 *.exe
+*.app/
 *.wasm
 *.bc
 *.pch
 *.gch
 *.pcm
+*.d
+*.dwo
+*.dwp
 *.dSYM/
 *.su
 *.idb
 *.ilk
 *.exp
+*.def
+*.map
 a.out
 core
 core.*
 vgcore.*
 
 # -----------------------------------------------------------------------------
-# COBOL Compiler, Shim & Runtime Scratch Artifacts
+# COBOL Compilers (coblang, GnuCOBOL cobc, GCC gcobol) & Runtime Scratch Files
 # -----------------------------------------------------------------------------
 *.cob.h
 *.cob.c
 *.cob.i
+*.c.h
+*.c.l*.h
+*.i
 *.lst
 *.lis
+*.prn
+*.sym
+*.dump
+
+# ISAM / B+Tree / BerkeleyDB / VBISAM / SORT temporary files
 *.idx
+*.vix
+*.dat.idx
+*.sort.tmp
 __db.*
+log.0000*
+bench08_in.dat
+bench08_out.dat
+bench08_work.tmp
 
 # -----------------------------------------------------------------------------
-# Upstream Test Cache, Test Runner Sandboxes & llvm-lit Outputs
+# Upstream Test Cache, Conformance Sandboxes & llvm-lit Outputs
 # -----------------------------------------------------------------------------
 /.upstream-cache/
 /tmp/
+/scratch/
 /tests/.tmp/
 /tests/run-artifacts/
 /tests/lit-out/
@@ -97,32 +176,83 @@ __db.*
 .lit_test_times.txt
 
 # -----------------------------------------------------------------------------
-# Python (llvm-lit & Verification Scripts)
+# Python, Pre-Commit & Verification Script Environments
 # -----------------------------------------------------------------------------
 __pycache__/
 *.py[cod]
 *$py.class
+*.egg-info/
+.eggs/
 .venv/
 venv/
+ENV/
 .pytest_cache/
 .mypy_cache/
+.pyright/
 .ruff_cache/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+
+# Node / Web Tooling (if invoked by auxiliary doc/diagram tools)
+node_modules/
+.npm/
+.eslintcache
+.stylelintcache
 
 # -----------------------------------------------------------------------------
-# Release & Distribution Staging
+# LaTeX / Academic Paper Build Intermediates
+# -----------------------------------------------------------------------------
+*.aux
+*.bbl
+*.bcf
+*.blg
+*.fdb_latexmk
+*.fls
+*.lof
+*.lot
+*.nav
+*.out
+*.run.xml
+*.snm
+*.synctex.gz
+*.toc
+*.vrb
+*.xdv
+_minted-*/
+
+# -----------------------------------------------------------------------------
+# Release, Packaging & Archive Staging
 # -----------------------------------------------------------------------------
 /dist/
 /release/
+/artifacts/
+*.tar
 *.tar.gz
 *.tar.xz
+*.tar.bz2
 *.tar.zst
 *.tgz
+*.tbz2
 *.zip
+*.7z
+*.rar
+*.dmg
+*.pkg
+*.deb
+*.rpm
+*.msi
 *.sha256
+*.sha512
+*.sig
+*.asc
 SHA256SUMS.txt
 
 # -----------------------------------------------------------------------------
-# Editors & IDEs
+# Editors, IDEs, Worktrees & Temporary Backup Files
 # -----------------------------------------------------------------------------
 # VS Code (ignore local state unless shared workspace config is explicitly added)
 .vscode/*
@@ -131,6 +261,7 @@ SHA256SUMS.txt
 !.vscode/launch.json
 !.vscode/extensions.json
 *.code-workspace
+.history/
 
 # JetBrains (RustRover, CLion, IntelliJ)
 .idea/
@@ -142,21 +273,40 @@ SHA256SUMS.txt
 *.swp
 *.swo
 *.swn
+*.svo
 *~
 .netrwhist
+.nvimlog
+Session.vim
 
-# Emacs / Tags
+# Emacs / Code-Navigation Tags
 *#
 .#*
+auto-save-list/
+tramp
 TAGS
 GTAGS
 GRTAGS
 GPATH
+cscope.*
 
-# Zed / Helix / Sublime
+# Zed / Helix / Sublime / Xcode
 .zed/
+.helix/local.toml
 *.sublime-workspace
 *.sublime-project
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+
+# Worktrees, patches & ad-hoc scratch logs
+/.worktrees/
+*.orig
+*.rej
+*.bak
+*.tmp
+*.temp
+*.log
 
 # -----------------------------------------------------------------------------
 # Operating System & Filesystem Metadata
@@ -166,25 +316,39 @@ GPATH
 .AppleDouble
 .LSOverride
 ._*
+.DocumentRevisions-V100
+.fseventsd
 .Spotlight-V100
+.TemporaryItems
 .Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
 
 # Windows
 Thumbs.db
 Thumbs.db:encryptable
 ehthumbs.db
+ehthumbs_vista.db
 [Dd]esktop.ini
 $RECYCLE.BIN/
+*.lnk
+*.stackdump
 
 # Linux
 .directory
 .Trash-*
 .nfs*
+.fuse_hidden*
 
 # -----------------------------------------------------------------------------
-# Local Environment & Secrets
+# Local Environment, Direnv & Credentials
 # -----------------------------------------------------------------------------
 .env
 .env.*
 !.env.example
+.envrc
 .direnv/
+*.pem
+*.key
+*.p12
+*.pfx

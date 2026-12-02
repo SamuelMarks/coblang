@@ -11,6 +11,7 @@
 - **[`USAGE.md`](USAGE.md)** — Complete CLI reference (`coblang`, `cobc-shim`, `gcobol-shim`, `cobcrun-shim`), dialect profiles, runtime environment variables, and `coblang-test` harness guide.
 - **[`FORMAL_SEMANTICS.md`](FORMAL_SEMANTICS.md)** — Mathematical models for Data Division `REDEFINES`/`ODO` byte layout, `SignedInt256` 38/76-digit decimal rounding, and `PERFORM ... THRU` / `ALTER` CFG semantics.
 - **[`EVALUATION_METHODOLOGY.md`](EVALUATION_METHODOLOGY.md)** — Reproducible experimental design, MLIR fast-path ablation benchmarks, TCB safety audit, and ACM Artifact Evaluation guide.
+- **[`BENCHMARKS.md`](BENCHMARKS.md)** — Reproducible differential performance, Peak RSS, warm compile, and binary-size benchmarks (`coblang` `-O2`/`-O3` vs. `GnuCOBOL` `cobc` & GCC `gcobol`).
 
 ## Active Workspace Crates
 
@@ -40,6 +41,7 @@
 | `coblang-scaffold-driver` | `tools/scaffold-driver` | Multi-personality compiler & module runner CLIs (`coblang`, `cobc-shim`, `gcobol-shim`, `cobcrun-shim`) |
 | `coblang-test-importer` | `tools/test-importer` | Clean-room importers for NIST CCVS-85 (`newcob.val`), GnuCOBOL (`.at`), and GCC COBOL (`cobol.dg`) |
 | `coblang-test-runner` | `tools/test-runner` | Parallel `coblang-test` runner, diagnostic matcher, capability detector, and `baseline.toml` ratchet |
+| `coblang-bench-runner` | `tools/bench-runner` | Differential Rust benchmark runner (`coblang-bench` / `coblang-test benchmark`) comparing `coblang` to `cobc` & `gcobol` |
 
 ## Quick Start
 
@@ -49,6 +51,9 @@ cargo run -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --
 
 # Regenerate the conformance scoreboard (currently 2,477 PASS / 28 XFAIL / 22 SKIP)
 cargo run -p coblang-test-runner --bin coblang-test -- summary --bundle-dir tests --output tests/expectations/SCOREBOARD.md --json tests/expectations/SCOREBOARD.json -j 8
+
+# Run release benchmarks comparing coblang (-O2/-O3) to GnuCOBOL (cobc) & GCC COBOL (gcobol)
+./benchmarks/run_benchmarks.sh
 
 # Run all 7 quality gates (fmt, clippy, rustdoc, 100% 5-way docs, clean-room, 100% branch cov, ratchet)
 ./scripts/check-quality.sh
