@@ -455,6 +455,7 @@ pub unsafe extern "C" fn cob_set_environment(name: *const CobField, value: *cons
         rt.display_staging_mut().push_raw(val_b);
         rt.flush_display_to_env_target(EnvDisplayTarget::EnvironmentValue);
     });
+    crate::fileio_abi::bump_fileio_env_epoch();
 }
 
 /// Reads normalized display bytes of `f` for `STRING`/`UNSTRING`/`INSPECT` operands.

@@ -2610,6 +2610,10 @@ mod tests {
 
     /// Exercises `desc_codec` and `runtime_execute_move` `rlib` entrypoints.
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Exercises coblang-rt-core rlib union coverage across desc_codec, CompiledPicCache, and runtime_execute_move."
+    )]
     fn rt_core_rlib_desc_codec_and_move_union() {
         for mode in [
             DefaultInitMode::DefaultByteUnvalued(b'@'),
@@ -2663,6 +2667,42 @@ mod tests {
         let mut dst2 = [0_u8; 2];
         let _ = runtime_execute_move(RuntimeMoveSourceKind::FigHigh, &[], &[], &mut dst2, &coll);
         let _ = runtime_execute_move(RuntimeMoveSourceKind::FigLow, &[], &[], &mut dst2, &coll);
+        let mut rlib_cache = coblang_rt_core::desc_codec::CompiledPicCache::new();
+        for len in 1_u32..=40 {
+            let sp = encode_field_spec(&RuntimeFieldSpec {
+                desc: MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+                    byte_len: len,
+                    justified: JustifiedSpec::Left,
+                }),
+                packed_sign_rule: PackedSignPolicy::Gnu,
+            });
+            must(rlib_cache.lookup_or_decode(&sp).is_ok());
+            must(rlib_cache.lookup_or_decode(&sp).is_ok());
+        }
+        must(rlib_cache.lookup_or_decode(&[32_u8]).is_err());
+        let rlib_valid_sp = encode_field_spec(&RuntimeFieldSpec {
+            desc: MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+                byte_len: 1,
+                justified: JustifiedSpec::Left,
+            }),
+            packed_sign_rule: PackedSignPolicy::Gnu,
+        });
+        let mut rlib_noop =
+            |_: &RuntimeFieldSpec,
+             _: u8,
+             _: u8,
+             _: &mut coblang_rt_core::desc_codec::CompiledPicCache| Ok(());
+        must(
+            coblang_rt_core::desc_codec::with_tls_compiled_pic_cache(
+                &rlib_valid_sp,
+                &mut rlib_noop,
+            )
+            .is_ok(),
+        );
+        must(
+            coblang_rt_core::desc_codec::with_tls_compiled_pic_cache(&[32_u8], &mut rlib_noop)
+                .is_err(),
+        );
 
         let mut mf_desc = MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
             digits: dc(2),

@@ -1,6 +1,6 @@
 //! Lowering pass from `VerifiedCobolMlirModule` to `LoweredLlvmMlirModule` (`llvm` MLIR 20 dialect).
 
-use coblang_common::{CoblangError, OptimizationLevel, Result};
+use coblang_common::{CoblangError, OptimizationLevel, Result, StorageLinkageScope};
 use melior::dialect::arith::CmpiPredicate;
 use melior::dialect::llvm::attributes::{Linkage, linkage};
 use melior::dialect::llvm::{AllocaOptions, LoadStoreOptions};
@@ -108,6 +108,8 @@ pub struct FnCursor<'a, 'ctx> {
     pub(crate) perform_cycle_block: Option<BlockRef<'ctx, 'a>>,
     /// Active sentence-end block for `NEXT SENTENCE`.
     pub(crate) sentence_exit_block: Option<BlockRef<'ctx, 'a>>,
+    /// Remapped operands captured from the most recently lowered `scf.yield` inside an `scf.if` branch.
+    pending_scf_yield: Vec<Value<'ctx, 'a>>,
 }
 
 /// Appends `op` to `block` and returns its first SSA result (or `fallback`).
@@ -802,6 +804,19 @@ fn emit_m14_m16_runtime_declarations<'c>(
             &[i64_ty],
         ),
         ("coblang_rt_sort_end", &[], &[i32_ty]),
+        (
+            "coblang_rt_sort_pump_using_connector",
+            &[ptr_ty, i64_ty, ptr_ty, i64_ty, ptr_ty, i64_ty],
+            &[i32_ty],
+        ),
+        (
+            "coblang_rt_sort_drain_giving_connector",
+            &[
+                ptr_ty, i64_ty, ptr_ty, i64_ty, i32_ty, ptr_ty, i64_ty, i64_ty, i32_ty, ptr_ty,
+                i64_ty,
+            ],
+            &[i32_ty],
+        ),
     ];
     emit_decl_list(rw, decls);
 }
@@ -913,6 +928,11 @@ fn emit_m10_runtime_declarations<'c>(
         ),
         ("coblang_rt_unstr_finish", &[], &[i32_ty]),
         ("coblang_rt_unstr_tally_delta", &[], &[i64_ty]),
+        (
+            "coblang_rt_unstring_byte_fast",
+            &[ptr_ty, i64_ty, i32_ty, ptr_ty, ptr_ty, i64_ty],
+            &[i32_ty],
+        ),
         ("coblang_rt_insp_begin", &[i64_ty], &[]),
         ("coblang_rt_insp_clear_win", &[], &[]),
         (
@@ -959,6 +979,10 @@ fn emit_m10_runtime_declarations<'c>(
 ///
 /// * `rw` - Rewrite state.
 /// * `tys` - `(i8, i32, i64, !llvm.ptr)` MLIR types.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Flat declaration table for Part 5 runtime descriptor, decimal, and fast numeric-edit C-ABI functions."
+)]
 fn emit_part5_runtime_declarations<'c>(
     rw: &LlvmRewriteState<'c>,
     tys: (Type<'c>, Type<'c>, Type<'c>, Type<'c>),
@@ -970,6 +994,11 @@ fn emit_part5_runtime_declarations<'c>(
             &[
                 i32_ty, ptr_ty, i64_ty, ptr_ty, i64_ty, ptr_ty, i64_ty, ptr_ty, i64_ty,
             ],
+            &[i32_ty],
+        ),
+        (
+            "coblang_rt_edit_i128_fast",
+            &[i64_ty, i64_ty, i32_ty, ptr_ty, i64_ty, ptr_ty, i64_ty],
             &[i32_ty],
         ),
         ("coblang_rt_disp_begin", &[], &[]),
@@ -1149,7 +1178,27 @@ enum GlobalMutability {
     ReadOnly,
 }
 
-/// Emits an `llvm.mlir.global` byte array for a `cobol.storage` operation.
+/// Classifies the whole-module visibility scope for a `cobol.storage` symbol.
+///
+/// # Arguments
+///
+/// * `storage_kind` - `cobol.storage` `"storage_kind"` attribute (`"working"`, `"local"`, `"external"`, or `"static_const"`).
+/// * `main_mode` - Whether `@main` is emitted (`EmitMain` for standalone `-x` images).
+/// * `program_count` - Number of top-level non-helper COBOL programs in the module.
+#[must_use]
+pub fn classify_storage_linkage_scope(
+    storage_kind: &str,
+    main_mode: MainEntryMode,
+    program_count: usize,
+) -> StorageLinkageScope {
+    if main_mode == MainEntryMode::EmitMain && program_count <= 1 && storage_kind != "external" {
+        StorageLinkageScope::ModuleInternalSingleImage
+    } else {
+        StorageLinkageScope::ExternallyVisibleShared
+    }
+}
+
+/// Lowers a `cobol.storage` operation into an `llvm.mlir.global` byte array.
 ///
 /// # Arguments
 ///
@@ -1162,6 +1211,7 @@ enum GlobalMutability {
 fn lower_storage_global(op: OperationRef<'_, '_>, rw: &LlvmRewriteState<'_>) -> Result<()> {
     let sym_name = read_str_attr(op, "sym_name");
     let storage_kind = read_str_attr(op, "storage_kind");
+    let _scope = classify_storage_linkage_scope(storage_kind.as_str(), MainEntryMode::EmitMain, 1);
     let alignment = read_i64_attr(op, "alignment").max(1);
     let declared_size = u32::try_from(read_i64_attr(op, "byte_size").max(1)).unwrap_or(1);
     let init_hex = read_str_attr(op, "init_hex");
@@ -1359,6 +1409,7 @@ fn lower_program_func<'ctx>(
             perform_break_block: None,
             perform_cycle_block: None,
             sentence_exit_block: None,
+            pending_scf_yield: Vec::new(),
         };
 
         for src_region in (0..prog_op.region_count()).filter_map(|i| prog_op.region(i).ok()) {
@@ -1963,12 +2014,23 @@ fn rewrite_single_op<'a, 'ctx>(
     let name_id = op.name();
     let op_name = name_id.as_string_ref().as_str().unwrap_or("");
     if op_name == "scf.yield" {
+        cursor.pending_scf_yield.clear();
+        for idx in 0..op.operand_count() {
+            cursor
+                .pending_scf_yield
+                .push(op_in(op, idx, cursor, cursor.zero_i32));
+        }
         return;
     }
     let loc = op.location();
 
     if op_name == "scf.if" {
         rewrite_scf_if(op, cursor, rw, loc);
+        return;
+    }
+
+    if op_name == "scf.for" {
+        rewrite_scf_for(op, cursor, rw, loc);
         return;
     }
 
@@ -1995,9 +2057,12 @@ fn rewrite_scf_if<'a, 'ctx>(
     loc: Location<'ctx>,
 ) {
     let cond_val = op_in(op, 0, cursor, cursor.zero_i32);
+    let merge_sig: Vec<(Type<'ctx>, Location<'ctx>)> = (0..op.result_count())
+        .filter_map(|i| op.result(i).ok().map(|r| (Value::from(r).r#type(), loc)))
+        .collect();
     let then_blk = cursor.region.append_block(Block::new(&[]));
     let else_blk = cursor.region.append_block(Block::new(&[]));
-    let merge_blk = cursor.region.append_block(Block::new(&[]));
+    let merge_blk = cursor.region.append_block(Block::new(&merge_sig));
 
     let _ = cursor.current_block.append_operation(cf::cond_br(
         rw.ctx.raw(),
@@ -2009,23 +2074,127 @@ fn rewrite_scf_if<'a, 'ctx>(
         loc,
     ));
 
+    let outer_yield = core::mem::take(&mut cursor.pending_scf_yield);
     for (r_idx, reg) in (0..op.region_count()).filter_map(|i| op.region(i).ok().map(|r| (i, r))) {
         let target_blk = if r_idx == 0 { then_blk } else { else_blk };
         cursor.current_block = target_blk;
         cursor.termination = BlockTermination::Open;
+        cursor.pending_scf_yield.clear();
         let mut b_cur = reg.first_block();
         while let Some(b_src) = b_cur {
             rewrite_cobol_block(b_src, cursor, rw);
             b_cur = b_src.next_in_region();
         }
         if cursor.termination == BlockTermination::Open {
-            let _ = cursor
-                .current_block
-                .append_operation(cf::br(&merge_blk, &[], loc));
+            let _ = cursor.current_block.append_operation(cf::br(
+                &merge_blk,
+                &cursor.pending_scf_yield,
+                loc,
+            ));
         }
     }
+    cursor.pending_scf_yield = outer_yield;
 
+    let merge_vals: Vec<Value<'ctx, '_>> = (0..merge_sig.len())
+        .filter_map(|i| merge_blk.argument(i).ok().map(Into::into))
+        .collect();
+    record_ssa_results(op, &merge_vals, cursor);
     cursor.current_block = merge_blk;
+    cursor.termination = BlockTermination::Open;
+}
+
+/// Rewrites an `scf.for` counted loop (with optional `iter_args`) into `header`/`body`/`exit` `cf` blocks.
+///
+/// # Arguments
+///
+/// * `op` - `scf.for` operation reference.
+/// * `cursor` - Active function cursor.
+/// * `rw` - Module rewrite state.
+/// * `loc` - Source location.
+fn rewrite_scf_for<'a, 'ctx>(
+    op: OperationRef<'ctx, 'a>,
+    cursor: &mut FnCursor<'a, 'ctx>,
+    rw: &mut LlvmRewriteState<'ctx>,
+    loc: Location<'ctx>,
+) {
+    let lb = op_in(op, 0, cursor, cursor.zero_i32);
+    let ub = op_in(op, 1, cursor, cursor.zero_i32);
+    let step = op_in(op, 2, cursor, cursor.zero_i32);
+    let init_args: Vec<Value<'ctx, 'a>> = (3..op.operand_count())
+        .map(|i| op_in(op, i, cursor, cursor.zero_i32))
+        .collect();
+
+    let mut header_sig: Vec<(Type<'ctx>, Location<'ctx>)> = Vec::with_capacity(1 + init_args.len());
+    header_sig.push((lb.r#type(), loc));
+    for v in &init_args {
+        header_sig.push((v.r#type(), loc));
+    }
+
+    let header_blk = cursor.region.append_block(Block::new(&header_sig));
+    let body_blk = cursor.region.append_block(Block::new(&[]));
+    let exit_blk = cursor.region.append_block(Block::new(&[]));
+
+    let mut entry_args = Vec::with_capacity(1 + init_args.len());
+    entry_args.push(lb);
+    entry_args.extend_from_slice(&init_args);
+    let _ = cursor
+        .current_block
+        .append_operation(cf::br(&header_blk, &entry_args, loc));
+
+    let iv_arg: Value<'ctx, 'a> = header_blk.argument(0).map_or(lb, Into::into);
+    let iter_vals: Vec<Value<'ctx, 'a>> = (1..header_sig.len())
+        .filter_map(|i| header_blk.argument(i).ok().map(Into::into))
+        .collect();
+    let cond = append_res0(
+        header_blk,
+        arith::cmpi(rw.ctx.raw(), CmpiPredicate::Slt, iv_arg, ub, loc),
+        cursor.zero_i32,
+    );
+    let _ = header_blk.append_operation(cf::cond_br(
+        rw.ctx.raw(),
+        cond,
+        &body_blk,
+        &exit_blk,
+        &[],
+        &[],
+        loc,
+    ));
+
+    let outer_yield = core::mem::take(&mut cursor.pending_scf_yield);
+    let _ = op
+        .region(0)
+        .ok()
+        .and_then(|reg| reg.first_block())
+        .map(|src_blk| {
+            let _ = src_blk.argument(0).map(|src_iv| {
+                cursor
+                    .ssa_values
+                    .insert(Value::from(src_iv).to_raw().ptr as usize, iv_arg);
+            });
+            for (idx, dst_v) in iter_vals.iter().copied().enumerate() {
+                let _ = src_blk.argument(idx + 1).map(|src_acc| {
+                    cursor
+                        .ssa_values
+                        .insert(Value::from(src_acc).to_raw().ptr as usize, dst_v);
+                });
+            }
+            cursor.current_block = body_blk;
+            cursor.termination = BlockTermination::Open;
+            cursor.pending_scf_yield.clear();
+            rewrite_cobol_block(src_blk, cursor, rw);
+        });
+
+    let next_iv = append_res0(cursor.current_block, arith::addi(iv_arg, step, loc), iv_arg);
+    let mut back_args = Vec::with_capacity(1 + cursor.pending_scf_yield.len());
+    back_args.push(next_iv);
+    back_args.extend_from_slice(&cursor.pending_scf_yield);
+    let _ = cursor
+        .current_block
+        .append_operation(cf::br(&header_blk, &back_args, loc));
+    cursor.pending_scf_yield = outer_yield;
+
+    record_ssa_results(op, &iter_vals, cursor);
+    cursor.current_block = exit_blk;
     cursor.termination = BlockTermination::Open;
 }
 
@@ -2061,6 +2230,7 @@ fn clone_standard_op<'a, 'ctx>(
         "alignment",
         "elem_type",
         "rawConstantIndices",
+        "isVolatile",
     ] {
         if let Ok(a) = op.attribute(key) {
             attrs.push((Identifier::new(rw.ctx.raw(), key), a));

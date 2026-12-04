@@ -17,13 +17,13 @@ pub mod manifest;
 pub mod span;
 
 pub use bounds::{
-    CobolExitCode, DigitCount, FileStatusCode, FileStatusKind, LevelNumber, ResourceLimitKind,
-    ScaleFactor,
+    CobolExitCode, DigitCount, FileStatusCode, FileStatusKind, IoSlabCapacity, LevelNumber,
+    PackedByteLen, ResourceLimitKind, ScaleFactor, SpeedupRatioCeiling,
 };
 pub use domain::{
     Capability, CompilationMode, DiagnosticSeverity, Dialect, DriverFlavor, FeatureTag,
-    LlvmToolchainVersion, NistModule, OptimizationLevel, SourceFormat, SuiteId, TestOutcome,
-    TextEncoding,
+    LlvmPassPipelinePreset, LlvmToolchainVersion, NistModule, OptimizationLevel, SourceFormat,
+    StorageLinkageScope, SuiteId, TestOutcome, TextEncoding,
 };
 pub use error::{CoblangError, Result};
 pub use ids::{

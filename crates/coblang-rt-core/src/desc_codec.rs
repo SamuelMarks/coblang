@@ -1210,6 +1210,143 @@ pub fn decode_table_sort_plan(bytes: &[u8]) -> Result<DecodedTableSortPlan> {
     })
 }
 
+/// Cached entry in [`CompiledPicCache`] pairing raw wire descriptor bytes with decoded [`RuntimeFieldSpec`] and collation extremes.
+#[derive(Debug, Clone)]
+struct CachedPicSpecEntry {
+    /// Original serialized `RuntimeFieldSpec` wire slice.
+    raw_wire: Box<[u8]>,
+    /// Pre-decoded [`RuntimeFieldSpec`] (including compiled `Vec<PicEditOp>`).
+    spec: RuntimeFieldSpec,
+    /// Program `LOW-VALUE` byte.
+    low_byte: u8,
+    /// Program `HIGH-VALUE` byte.
+    high_byte: u8,
+}
+
+/// Four-way direct-mapped bucket node avoiding slice indexing while guaranteeing total `&mut` slot access.
+#[derive(Debug, Default)]
+struct QuadBucket<T>(
+    /// Bucket `0`.
+    T,
+    /// Bucket `1`.
+    T,
+    /// Bucket `2`.
+    T,
+    /// Bucket `3`.
+    T,
+);
+
+impl<T> QuadBucket<T> {
+    /// Selects bucket `bits & 3` mutably without bounds-check branches.
+    ///
+    /// # Arguments
+    ///
+    /// * `bits` - Selector bits (`0..=3` in low 2 bits).
+    fn select_mut(&mut self, bits: u64) -> &mut T {
+        match bits & 3 {
+            0 => &mut self.0,
+            1 => &mut self.1,
+            2 => &mut self.2,
+            _ => &mut self.3,
+        }
+    }
+}
+
+/// Lock-free thread-local 16-slot direct-mapped cache of decoded [`RuntimeFieldSpec`] / `PicEditOp` programs.
+#[derive(Debug, Default)]
+pub struct CompiledPicCache {
+    /// 16 (`4 x 4`) direct-mapped cache slots indexed by low 4 bits of FNV-1a hash.
+    buckets: QuadBucket<QuadBucket<Option<CachedPicSpecEntry>>>,
+}
+
+impl CompiledPicCache {
+    /// Constructs an empty 16-slot [`CompiledPicCache`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Computes a 64-bit FNV-1a hash of `bytes`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Wire descriptor slice.
+    #[must_use]
+    fn hash_wire(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Resolves `bytes` into a borrowed `(&RuntimeFieldSpec, low_byte, high_byte)` without heap allocation on cache hit.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Serialized [`RuntimeFieldSpec`] bytes.
+    ///
+    /// # Errors
+    ///
+    /// Propagates [`CoblangError`] if `bytes` is malformed on a cache miss.
+    pub fn lookup_or_decode<'a>(
+        &'a mut self,
+        bytes: &[u8],
+    ) -> Result<(&'a RuntimeFieldSpec, u8, u8)> {
+        let h = Self::hash_wire(bytes);
+        let slot = self.buckets.select_mut(h).select_mut(h >> 2);
+        let entry = if let Some(existing) = slot {
+            if existing.raw_wire.as_ref() != bytes {
+                let (spec, low_byte, high_byte) = decode_field_spec_with_collation(bytes)?;
+                *existing = CachedPicSpecEntry {
+                    raw_wire: Box::from(bytes),
+                    spec,
+                    low_byte,
+                    high_byte,
+                };
+            }
+            existing
+        } else {
+            let (spec, low_byte, high_byte) = decode_field_spec_with_collation(bytes)?;
+            slot.insert(CachedPicSpecEntry {
+                raw_wire: Box::from(bytes),
+                spec,
+                low_byte,
+                high_byte,
+            })
+        };
+        Ok((&entry.spec, entry.low_byte, entry.high_byte))
+    }
+}
+
+/// Executes `visit` with the thread-local cached destination `(&RuntimeFieldSpec, low_byte, high_byte)` and mutable source [`CompiledPicCache`].
+///
+/// # Arguments
+///
+/// * `dst_wire` - Serialized destination [`RuntimeFieldSpec`].
+/// * `visit` - Non-generic callback receiving `(dst_spec, low_byte, high_byte, src_cache)`.
+///
+/// # Errors
+///
+/// Propagates [`CoblangError`] from descriptor decoding or `visit`.
+pub fn with_tls_compiled_pic_cache(
+    dst_wire: &[u8],
+    visit: &mut dyn FnMut(&RuntimeFieldSpec, u8, u8, &mut CompiledPicCache) -> Result<()>,
+) -> Result<()> {
+    thread_local! {
+        /// Per-thread `(dst_cache, src_cache)` pair avoiding aliasing borrows on source + destination specs.
+        static TLS_CACHES: core::cell::RefCell<(CompiledPicCache, CompiledPicCache)> =
+            core::cell::RefCell::new((CompiledPicCache::new(), CompiledPicCache::new()));
+    }
+    TLS_CACHES.with(|cell| {
+        let mut pair = cell.borrow_mut();
+        let (ref mut dst_cache, ref mut src_cache) = *pair;
+        let (dst_spec, low_byte, high_byte) = dst_cache.lookup_or_decode(dst_wire)?;
+        visit(dst_spec, low_byte, high_byte, src_cache)
+    })
+}
+
 /// Unit tests for M10E `DefaultInitMode`, collation extremes, and `PicEditOp::Utf8Slot` codecs.
 #[cfg(test)]
 mod tests {
@@ -1351,5 +1488,29 @@ mod tests {
             super::is_ascii_unsigned_int_zoned_spec(&[0, b'.', b'$', 0, 0, 0, 3, 5, 0, 0, 0, 1])
                 .is_none(),
         );
+
+        let mut cache = super::CompiledPicCache::new();
+        for len in 1_u32..=40 {
+            let sp = encode_field_spec(&RuntimeFieldSpec {
+                desc: MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+                    byte_len: len,
+                    justified: JustifiedSpec::Left,
+                }),
+                packed_sign_rule: PackedSignPolicy::Gnu,
+            });
+            must(cache.lookup_or_decode(&sp).is_ok());
+            must(cache.lookup_or_decode(&sp).is_ok());
+        }
+        must(cache.lookup_or_decode(&[32_u8]).is_err());
+        let valid_sp = encode_field_spec(&RuntimeFieldSpec {
+            desc: MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+                byte_len: 1,
+                justified: JustifiedSpec::Left,
+            }),
+            packed_sign_rule: PackedSignPolicy::Gnu,
+        });
+        let mut noop = |_: &RuntimeFieldSpec, _: u8, _: u8, _: &mut super::CompiledPicCache| Ok(());
+        must(super::with_tls_compiled_pic_cache(&valid_sp, &mut noop).is_ok());
+        must(super::with_tls_compiled_pic_cache(&[32_u8], &mut noop).is_err());
     }
 }

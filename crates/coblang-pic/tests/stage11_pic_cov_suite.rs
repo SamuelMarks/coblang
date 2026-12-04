@@ -304,3 +304,566 @@ fn exercise_gnu_or_iso_wide_big_endian_binary_ones_complement() -> Result<()> {
     );
     Ok(())
 }
+
+/// Covers Phase 5 `DIGIT_PAIRS_100`, `FastNumericEditTemplate::try_compile`, and `format_i128_fast_wire` across all masks and error paths.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exhaustive Phase 5 fast numeric-edited template & zero-allocation wire interpreter test matrix."
+)]
+fn phase5_fast_numeric_edit_template_and_wire_formatter() -> Result<()> {
+    use coblang_hir::{BlankZeroSpec, PicEditOp, Signedness};
+    use coblang_pic::{
+        DIGIT_PAIRS_100, FastNumericEditMaskKind, FastNumericEditTemplate, HardDigitPresence,
+        NumericEditConfig, SuppressFillKind, format_i128_fast_wire,
+    };
+
+    assert_eq!(DIGIT_PAIRS_100.get(0..2), Some(b"00".as_slice()));
+    assert_eq!(DIGIT_PAIRS_100.get(198..200), Some(b"99".as_slice()));
+    for (kind, tag) in [
+        (FastNumericEditMaskKind::FloatingCurrencyMask, 0_u8),
+        (FastNumericEditMaskKind::ZeroSuppressMask, 1),
+        (FastNumericEditMaskKind::PureFixedDigitsDotMask, 2),
+    ] {
+        assert_eq!(kind.to_wire_tag(), tag);
+        assert_eq!(FastNumericEditMaskKind::from_wire_tag(tag)?, kind);
+    }
+    assert!(FastNumericEditMaskKind::from_wire_tag(9).is_err());
+
+    // Rejection branches in `try_compile`.
+    let cfg_38 = NumericEditConfig::standard(
+        DigitCount::try_new(38)?,
+        ScaleFactor::ZERO,
+        Signedness::Signed,
+        BlankZeroSpec::RetainZero,
+    );
+    assert!(FastNumericEditTemplate::try_compile(&[PicEditOp::DigitSlot; 38], cfg_38).is_none());
+    let cfg_1 = NumericEditConfig::standard(
+        DigitCount::ONE,
+        ScaleFactor::ZERO,
+        Signedness::Signed,
+        BlankZeroSpec::RetainZero,
+    );
+    assert!(FastNumericEditTemplate::try_compile(&[PicEditOp::ScalingPosition], cfg_1).is_none());
+    assert!(FastNumericEditTemplate::try_compile(&[PicEditOp::InsertBlank; 260], cfg_1).is_none());
+    for bad_op in [
+        PicEditOp::FloatingCurrency('\u{00A3}'),
+        PicEditOp::FloatingCurrency('\0'),
+        PicEditOp::FixedCurrency('\u{20AC}'),
+        PicEditOp::FloatingCurrencyPrefixByte(b'U'),
+        PicEditOp::AlphaSlot,
+        PicEditOp::AnyCharSlot,
+        PicEditOp::BitSlot,
+        PicEditOp::NationalSlot,
+        PicEditOp::Utf8Slot,
+    ] {
+        assert!(
+            FastNumericEditTemplate::try_compile(&[PicEditOp::DigitSlot, bad_op], cfg_1).is_none()
+        );
+    }
+
+    // Floating currency (`$$$,$$$,$$9.99CR`) + parity check.
+    let ops_cur = vec![
+        PicEditOp::FloatingCurrency('$'),
+        PicEditOp::FloatingCurrency('$'),
+        PicEditOp::FloatingCurrency('$'),
+        PicEditOp::InsertGroupSep,
+        PicEditOp::FloatingCurrency('$'),
+        PicEditOp::FloatingCurrency('$'),
+        PicEditOp::FloatingCurrency('$'),
+        PicEditOp::InsertGroupSep,
+        PicEditOp::FloatingCurrency('$'),
+        PicEditOp::FloatingCurrency('$'),
+        PicEditOp::DigitSlot,
+        PicEditOp::InsertDecimalPoint,
+        PicEditOp::DigitSlot,
+        PicEditOp::DigitSlot,
+        PicEditOp::FixedCreditCr,
+    ];
+    let cfg_cur = NumericEditConfig::standard(
+        DigitCount::try_new(10)?,
+        ScaleFactor::try_new(2)?,
+        Signedness::Signed,
+        BlankZeroSpec::RetainZero,
+    );
+    let tpl_cur = FastNumericEditTemplate::try_compile(&ops_cur, cfg_cur).ok_or_else(|| {
+        coblang_common::CoblangError::PictureCodec {
+            picture: String::from("cur"),
+            message: String::from("tpl_cur"),
+        }
+    })?;
+    assert_eq!(
+        tpl_cur.mask_kind,
+        FastNumericEditMaskKind::FloatingCurrencyMask
+    );
+    assert_eq!(tpl_cur.suppress_fill, SuppressFillKind::Space);
+    assert_eq!(tpl_cur.hard_digit, HardDigitPresence::HasHardDigit);
+    let wire_cur = tpl_cur.encode_wire();
+    let mut out16 = [0_u8; 16];
+    format_i128_fast_wire(-1_234_567, 0, &wire_cur, &mut out16)?;
+    assert_eq!(&out16, b"    $12,345.67CR");
+    format_i128_fast_wire(0, 0, &wire_cur, &mut out16)?;
+    assert_eq!(&out16, b"         $0.00  ");
+    format_i128_fast_wire(9_999_999_999, 0, &wire_cur, &mut out16)?;
+    assert_eq!(&out16, b"$99,999,999.99  ");
+
+    // Zero-suppress (`ZZZ,ZZZ,ZZ9.99-`), asterisk all-suppressed (`***,***.**DB`), `BLANK WHEN ZERO`, floating `+` / `-`, fixed `+` / `$`, `B` / `0` / `/`, `V` / `P`.
+    let ops_zs = vec![
+        PicEditOp::ZeroSuppressSpace,
+        PicEditOp::InsertBlank,
+        PicEditOp::ZeroSuppressSpace,
+        PicEditOp::InsertZero,
+        PicEditOp::ZeroSuppressSpace,
+        PicEditOp::InsertSlash,
+        PicEditOp::DigitSlot,
+        PicEditOp::ImpliedDecimal,
+        PicEditOp::ScalingPosition,
+        PicEditOp::DigitSlot,
+        PicEditOp::FixedSignMinus,
+    ];
+    let cfg_zs = NumericEditConfig::standard(
+        DigitCount::try_new(5)?,
+        ScaleFactor::try_new(1)?,
+        Signedness::Signed,
+        BlankZeroSpec::BlankWhenZero,
+    );
+    let tpl_zs = FastNumericEditTemplate::try_compile(&ops_zs, cfg_zs).ok_or_else(|| {
+        coblang_common::CoblangError::PictureCodec {
+            picture: String::from("zs"),
+            message: String::from("tpl_zs"),
+        }
+    })?;
+    assert_eq!(tpl_zs.mask_kind, FastNumericEditMaskKind::ZeroSuppressMask);
+    let wire_zs = tpl_zs.encode_wire();
+    let mut out9 = [0_u8; 9];
+    format_i128_fast_wire(0, 0, &wire_zs, &mut out9)?;
+    assert_eq!(&out9, b"         ");
+    format_i128_fast_wire(-5, 0, &wire_zs, &mut out9)?;
+    assert_eq!(&out9, b"      05-");
+    format_i128_fast_wire(12345, 0, &wire_zs, &mut out9)?;
+    assert_eq!(&out9, b"1 203/45 ");
+
+    // Asterisk all-suppressed (`***.**DB`) + `ImpliedDecimal` inside asterisk zero.
+    let ops_ast = vec![
+        PicEditOp::ZeroSuppressAsterisk,
+        PicEditOp::ZeroSuppressAsterisk,
+        PicEditOp::ImpliedDecimal,
+        PicEditOp::InsertDecimalPoint,
+        PicEditOp::ZeroSuppressAsterisk,
+        PicEditOp::FixedDebitDb,
+    ];
+    let cfg_ast = NumericEditConfig::standard(
+        DigitCount::try_new(3)?,
+        ScaleFactor::try_new(1)?,
+        Signedness::Signed,
+        BlankZeroSpec::RetainZero,
+    );
+    let tpl_ast = FastNumericEditTemplate::try_compile(&ops_ast, cfg_ast).ok_or_else(|| {
+        coblang_common::CoblangError::PictureCodec {
+            picture: String::from("ast"),
+            message: String::from("tpl_ast"),
+        }
+    })?;
+    assert_eq!(tpl_ast.suppress_fill, SuppressFillKind::Asterisk);
+    assert_eq!(tpl_ast.hard_digit, HardDigitPresence::AllSuppressed);
+    let wire_ast = tpl_ast.encode_wire();
+    let mut ast_buf = [0_u8; 6];
+    format_i128_fast_wire(0, 0, &wire_ast, &mut ast_buf)?;
+    assert_eq!(&ast_buf, b"**.***");
+    format_i128_fast_wire(-7, 0, &wire_ast, &mut ast_buf)?;
+    assert_eq!(&ast_buf, b"**.7DB");
+
+    // All-suppressed space fill (`ZZZ`) and floating `+` / `-` with no hard digit (`+++`, `---`) so pending_float flushes at end when non-zero or suppressed.
+    let ops_z_only = vec![PicEditOp::ZeroSuppressSpace, PicEditOp::ZeroSuppressSpace];
+    let uns_two_cfg = NumericEditConfig::standard(
+        DigitCount::try_new(2)?,
+        ScaleFactor::ZERO,
+        Signedness::Unsigned,
+        BlankZeroSpec::RetainZero,
+    );
+    let wire_all_z = FastNumericEditTemplate::try_compile(&ops_z_only, uns_two_cfg)
+        .ok_or_else(|| coblang_common::CoblangError::PictureCodec {
+            picture: String::from("zo"),
+            message: String::from("zo"),
+        })?
+        .encode_wire();
+    let mut z2_buf = [0_u8; 2];
+    format_i128_fast_wire(0, 0, &wire_all_z, &mut z2_buf)?;
+    assert_eq!(&z2_buf, b"  ");
+
+    for (fop, pos_exp, neg_exp) in [
+        (PicEditOp::FloatingSignPlus, b" +5", b" -5"),
+        (PicEditOp::FloatingSignMinus, b"  5", b" -5"),
+    ] {
+        let f_ops = vec![fop, fop, fop];
+        let sgn_two_cfg = NumericEditConfig::standard(
+            DigitCount::try_new(2)?,
+            ScaleFactor::ZERO,
+            Signedness::Signed,
+            BlankZeroSpec::RetainZero,
+        );
+        let w = FastNumericEditTemplate::try_compile(&f_ops, sgn_two_cfg)
+            .ok_or_else(|| coblang_common::CoblangError::PictureCodec {
+                picture: String::from("fl"),
+                message: String::from("fl"),
+            })?
+            .encode_wire();
+        let mut flt_buf = [0_u8; 3];
+        format_i128_fast_wire(5, 0, &w, &mut flt_buf)?;
+        assert_eq!(&flt_buf, pos_exp);
+        format_i128_fast_wire(-5, 0, &w, &mut flt_buf)?;
+        assert_eq!(&flt_buf, neg_exp);
+    }
+
+    // Floating currency with HardDigit = true where all float digits are 0 and no `.`/`9` follows (`PIC $$$` with `flags |= 8` synthetic) to cover trailing `pending_float` flush.
+    let mut syn_float_wire = FastNumericEditTemplate::try_compile(
+        &[
+            PicEditOp::FloatingCurrency('$'),
+            PicEditOp::InsertGroupSep,
+            PicEditOp::FloatingCurrency('$'),
+        ],
+        NumericEditConfig::standard(
+            DigitCount::ONE,
+            ScaleFactor::ZERO,
+            Signedness::Unsigned,
+            BlankZeroSpec::RetainZero,
+        ),
+    )
+    .ok_or_else(|| coblang_common::CoblangError::PictureCodec {
+        picture: String::from("sf"),
+        message: String::from("sf"),
+    })?
+    .encode_wire();
+    if let Some(fl) = syn_float_wire.get_mut(4) {
+        *fl |= 8;
+    }
+    let mut syn_buf = [0_u8; 3];
+    format_i128_fast_wire(0, 0, &syn_float_wire, &mut syn_buf)?;
+    assert_eq!(&syn_buf, b"  $");
+
+    // PureFixedDigitsDotMask (`+$9(20).99`) covering >18-digit `extract_u128_digits_pairs`, `FixedSignPlus`, `FixedCurrencyByte`, and `scale_diff` (>0, >=digits, <0, <=-39).
+    let mut ops_pure = vec![PicEditOp::FixedSignPlus, PicEditOp::FixedCurrency('$')];
+    ops_pure.extend(core::iter::repeat_n(PicEditOp::DigitSlot, 20));
+    ops_pure.push(PicEditOp::InsertDecimalPoint);
+    ops_pure.push(PicEditOp::DigitSlot);
+    ops_pure.push(PicEditOp::DigitSlot);
+    let cfg_pure = NumericEditConfig::standard(
+        DigitCount::try_new(22)?,
+        ScaleFactor::try_new(2)?,
+        Signedness::Signed,
+        BlankZeroSpec::RetainZero,
+    );
+    let tpl_pure = FastNumericEditTemplate::try_compile(&ops_pure, cfg_pure).ok_or_else(|| {
+        coblang_common::CoblangError::PictureCodec {
+            picture: String::from("pure"),
+            message: String::from("pure"),
+        }
+    })?;
+    assert_eq!(
+        tpl_pure.mask_kind,
+        FastNumericEditMaskKind::PureFixedDigitsDotMask
+    );
+    let wire_pure = tpl_pure.encode_wire();
+    let mut pure_buf = [0_u8; 25];
+    format_i128_fast_wire(
+        1_234_567_890_123_456_789_012_i128,
+        0,
+        &wire_pure,
+        &mut pure_buf,
+    )?;
+    assert_eq!(&pure_buf, b"+$12345678901234567890.12");
+    format_i128_fast_wire(-15, 2, &wire_pure, &mut pure_buf)?;
+    assert_eq!(&pure_buf, b"-$00000000000000000015.00");
+    format_i128_fast_wire(99, 25, &wire_pure, &mut pure_buf)?;
+    assert_eq!(&pure_buf, b"+$00000000000000000000.00");
+    format_i128_fast_wire(12345, -2, &wire_pure, &mut pure_buf)?;
+    assert_eq!(&pure_buf, b"+$00000000000000000001.23");
+    format_i128_fast_wire(12345, -40, &wire_pure, &mut pure_buf)?;
+    assert_eq!(&pure_buf, b"+$00000000000000000000.00");
+
+    format_i128_fast_wire(5_000_000_000_000_000_000_i128, 0, &wire_pure, &mut pure_buf)?;
+    assert_eq!(&pure_buf, b"+$00050000000000000000.00");
+
+    // Insertion literal (`B`) preceding any suppression/float position (`!seen_sup_or_float`).
+    let tpl_lead_ins = FastNumericEditTemplate::try_compile(
+        &[
+            PicEditOp::InsertBlank,
+            PicEditOp::ZeroSuppressSpace,
+            PicEditOp::DigitSlot,
+        ],
+        NumericEditConfig::standard(
+            DigitCount::try_new(2)?,
+            ScaleFactor::ZERO,
+            Signedness::Unsigned,
+            BlankZeroSpec::RetainZero,
+        ),
+    )
+    .ok_or_else(|| coblang_common::CoblangError::PictureCodec {
+        picture: String::from("bzz"),
+        message: String::from("bzz"),
+    })?;
+    let mut lead_ins_buf = [0_u8; 3];
+    format_i128_fast_wire(5, 0, &tpl_lead_ins.encode_wire(), &mut lead_ins_buf)?;
+    assert_eq!(&lead_ins_buf, b"  5");
+
+    // Wire validation errors: truncated header, digits=0, dst len mismatch, unknown slot opcode.
+    assert!(format_i128_fast_wire(0, 0, &[0_u8; 5], &mut z2_buf).is_err());
+    let mut bad_digits_wire = wire_all_z.clone();
+    if let Some(d) = bad_digits_wire.get_mut(1) {
+        *d = 0;
+    }
+    assert!(format_i128_fast_wire(0, 0, &bad_digits_wire, &mut z2_buf).is_err());
+    assert!(format_i128_fast_wire(0, 0, &wire_all_z, &mut syn_buf).is_err());
+    let mut bad_op_wire = wire_pure;
+    if let Some(last) = bad_op_wire.last_mut() {
+        *last = 99;
+    }
+    assert!(format_i128_fast_wire(1, 0, &bad_op_wire, &mut pure_buf).is_err());
+    Ok(())
+}
+
+/// Covers Phase 6 `unstring_single_delim_alpha_fast` and `UnstringFastOutcome` byte scanning.
+#[test]
+fn phase6_fast_unstring_byte_scanner() {
+    use coblang_pic::{UnstringFastOutcome, UnstringMatchMode, unstring_single_delim_alpha_fast};
+
+    let mut t1 = *b"XXXXXXXXXX";
+    let mut t2 = *b"YYYYYYYYYY";
+    let mut t3 = *b"ZZZZZZZZZZ";
+    {
+        let mut slots: [&mut [u8]; 3] = [&mut t1, &mut t2, &mut t3];
+        assert_eq!(
+            unstring_single_delim_alpha_fast(
+                b"",
+                b'|',
+                UnstringMatchMode::Single,
+                b' ',
+                &mut slots
+            ),
+            UnstringFastOutcome::Overflow
+        );
+        assert_eq!(&t1, b"XXXXXXXXXX");
+    }
+    {
+        let mut slots: [&mut [u8]; 3] = [&mut t1, &mut t2, &mut t3];
+        let out = unstring_single_delim_alpha_fast(
+            b"ACCT-042|REG-WEST|STAT-ACT",
+            b'|',
+            UnstringMatchMode::Single,
+            b' ',
+            &mut slots,
+        );
+        assert_eq!(out, UnstringFastOutcome::Completed);
+        assert_eq!(out.to_abi_code(), 0);
+        assert_eq!(UnstringFastOutcome::Overflow.to_abi_code(), 1);
+    }
+    assert_eq!(&t1, b"ACCT-042  ");
+    assert_eq!(&t2, b"REG-WEST  ");
+    assert_eq!(&t3, b"STAT-ACT  ");
+
+    t3 = *b"KEEP_ME___";
+    {
+        let mut slots: [&mut [u8]; 3] = [&mut t1, &mut t2, &mut t3];
+        assert_eq!(
+            unstring_single_delim_alpha_fast(
+                b"A|||B",
+                b'|',
+                UnstringMatchMode::AllRepeated,
+                b' ',
+                &mut slots
+            ),
+            UnstringFastOutcome::Completed
+        );
+    }
+    assert_eq!(&t1, b"A         ");
+    assert_eq!(&t2, b"B         ");
+    assert_eq!(&t3, b"KEEP_ME___");
+
+    {
+        let mut slots: [&mut [u8]; 3] = [&mut t1, &mut t2, &mut t3];
+        assert_eq!(
+            unstring_single_delim_alpha_fast(
+                b"A||B|",
+                b'|',
+                UnstringMatchMode::Single,
+                0x40,
+                &mut slots
+            ),
+            UnstringFastOutcome::Completed
+        );
+    }
+    assert_eq!(
+        &t1,
+        &[b'A', 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40]
+    );
+    assert_eq!(&t2, &[0x40; 10]);
+    assert_eq!(
+        &t3,
+        &[b'B', 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40]
+    );
+
+    let mut short_slot = [0_u8; 3];
+    {
+        let mut slots: [&mut [u8]; 1] = [&mut short_slot];
+        assert_eq!(
+            unstring_single_delim_alpha_fast(
+                b"ABCDEF|TAIL",
+                b'|',
+                UnstringMatchMode::Single,
+                b' ',
+                &mut slots
+            ),
+            UnstringFastOutcome::Overflow
+        );
+    }
+    assert_eq!(&short_slot, b"ABC");
+}
+
+/// Covers Phase 6 zero-allocation single-clause `INSPECT TALLYING` and `REPLACING` fastpaths.
+#[test]
+fn phase6_fast_inspect_single_clause_paths() {
+    use coblang_pic::{
+        InspectMatchKind, InspectOperand, InspectReplaceClause, InspectTallyClause,
+        InspectWindowSpec, execute_inspect_replacing, execute_inspect_tallying,
+    };
+
+    let mut deltas = [0_i64; 2];
+    execute_inspect_tallying(
+        b"A-B--C",
+        None,
+        &[InspectTallyClause {
+            counter_slot: 0,
+            kind: InspectMatchKind::Characters,
+            pattern: InspectOperand::Bytes(b""),
+            window: InspectWindowSpec::default(),
+        }],
+        &mut deltas,
+    );
+    assert_eq!(deltas, [6, 0]);
+
+    for (pat, expected) in [
+        (InspectOperand::Bytes(b"-"), 3_i64),
+        (InspectOperand::FigurativeByte(b'-'), 3),
+        (InspectOperand::FigurativeAll(b""), 0),
+        (InspectOperand::FigurativeAll(b"-X"), 3),
+        (InspectOperand::Bytes(b""), 0),
+        (InspectOperand::Bytes(b"--"), 1),
+    ] {
+        let mut d = [0_i64; 1];
+        execute_inspect_tallying(
+            b"A-B--C",
+            None,
+            &[InspectTallyClause {
+                counter_slot: 0,
+                kind: InspectMatchKind::All,
+                pattern: pat,
+                window: InspectWindowSpec::default(),
+            }],
+            &mut d,
+        );
+        assert_eq!(d, [expected]);
+    }
+
+    let mut buf = *b"A-B--C";
+    execute_inspect_replacing(
+        &mut buf,
+        None,
+        &[InspectReplaceClause {
+            kind: InspectMatchKind::All,
+            pattern: InspectOperand::Bytes(b"-"),
+            by: InspectOperand::Bytes(b"_"),
+            window: InspectWindowSpec::default(),
+        }],
+    );
+    assert_eq!(&buf, b"A_B__C");
+
+    execute_inspect_replacing(
+        &mut buf,
+        None,
+        &[InspectReplaceClause {
+            kind: InspectMatchKind::Characters,
+            pattern: InspectOperand::Bytes(b""),
+            by: InspectOperand::Bytes(b"XY"),
+            window: InspectWindowSpec::default(),
+        }],
+    );
+    assert_eq!(&buf, b"XXXXXX");
+    execute_inspect_replacing(
+        &mut buf,
+        None,
+        &[InspectReplaceClause {
+            kind: InspectMatchKind::Characters,
+            pattern: InspectOperand::Bytes(b""),
+            by: InspectOperand::FigurativeAll(b""),
+            window: InspectWindowSpec::default(),
+        }],
+    );
+    assert_eq!(&buf, b"      ");
+    execute_inspect_replacing(
+        &mut buf,
+        None,
+        &[InspectReplaceClause {
+            kind: InspectMatchKind::All,
+            pattern: InspectOperand::Bytes(b" "),
+            by: InspectOperand::Bytes(b"ZZ"),
+            window: InspectWindowSpec::default(),
+        }],
+    );
+    assert_eq!(&buf, b"ZZZZZZ");
+}
+
+/// Covers Phase 6 `INSPECT` window (`BEFORE` / `AFTER`) and `Backward` direction fallback paths.
+#[test]
+fn phase6_fast_inspect_window_and_backward_fallbacks() {
+    use coblang_pic::{
+        InspectDirection, InspectMatchKind, InspectOperand, InspectReplaceClause,
+        InspectTallyClause, InspectWindowSpec, execute_inspect_replacing,
+        execute_inspect_replacing_with_direction, execute_inspect_tallying,
+    };
+
+    let mut deltas = [0_i64; 2];
+    let mut buf = *b"ZZZZZZ";
+    let win_after = InspectWindowSpec {
+        after: Some(InspectOperand::Bytes(b"Z")),
+        before: None,
+    };
+    let win_before = InspectWindowSpec {
+        after: None,
+        before: Some(InspectOperand::Bytes(b"Z")),
+    };
+    for win in [win_after, win_before] {
+        execute_inspect_tallying(
+            &buf,
+            None,
+            &[InspectTallyClause {
+                counter_slot: 0,
+                kind: InspectMatchKind::All,
+                pattern: InspectOperand::Bytes(b"Z"),
+                window: win,
+            }],
+            &mut deltas,
+        );
+        execute_inspect_replacing(
+            &mut buf,
+            None,
+            &[InspectReplaceClause {
+                kind: InspectMatchKind::All,
+                pattern: InspectOperand::Bytes(b"Z"),
+                by: InspectOperand::Bytes(b"Y"),
+                window: win,
+            }],
+        );
+    }
+    execute_inspect_replacing_with_direction(
+        &mut buf,
+        None,
+        &[InspectReplaceClause {
+            kind: InspectMatchKind::All,
+            pattern: InspectOperand::Bytes(b"Z"),
+            by: InspectOperand::Bytes(b"W"),
+            window: InspectWindowSpec::default(),
+        }],
+        InspectDirection::Backward,
+    );
+    assert_eq!(&buf, b"WYYYYY");
+}

@@ -1104,3 +1104,73 @@ impl LlvmToolchainVersion {
         }
     }
 }
+
+/// Canonical LLVM 20/23 New Pass Manager (`LLVMRunPasses`) middle-end optimization preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LlvmPassPipelinePreset {
+    /// Skip middle-end IR passes at `-O0` for fast debug builds and 1:1 DWARF step fidelity.
+    NoneO0,
+    /// LLVM `"default<O1>"` pipeline.
+    DefaultO1,
+    /// LLVM `"default<O2>"` pipeline.
+    DefaultO2,
+    /// LLVM `"default<O3>"` pipeline with aggressive inlining, LICM, and loop/SLP vectorization.
+    DefaultO3,
+    /// LLVM size-optimized preset (`"default<O2>"` paired with `optsize` function attributes across LLVM 20 & 23).
+    DefaultOs,
+}
+
+impl LlvmPassPipelinePreset {
+    /// Maps a workspace [`OptimizationLevel`] to its corresponding [`LlvmPassPipelinePreset`].
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - Requested compiler optimization level.
+    #[must_use]
+    pub const fn from_opt_level(opt: OptimizationLevel) -> Self {
+        match opt {
+            OptimizationLevel::O0 => Self::NoneO0,
+            OptimizationLevel::O1 => Self::DefaultO1,
+            OptimizationLevel::O2 => Self::DefaultO2,
+            OptimizationLevel::O3 => Self::DefaultO3,
+            OptimizationLevel::Os => Self::DefaultOs,
+        }
+    }
+
+    /// Returns the textual `PassBuilder` pipeline specification passed to `LLVMRunPasses`, or `None` at `-O0`.
+    ///
+    /// Upstream LLVM 23 removed `"default<Os>"` in favor of `"default<O2>"` paired with the `optsize`
+    /// function attribute, which both LLVM 20 and LLVM 23 honor natively.
+    #[must_use]
+    pub const fn pipeline_str(self) -> Option<&'static str> {
+        match self {
+            Self::NoneO0 => None,
+            Self::DefaultO1 => Some("default<O1>"),
+            Self::DefaultO2 | Self::DefaultOs => Some("default<O2>"),
+            Self::DefaultO3 => Some("default<O3>"),
+        }
+    }
+
+    /// Returns `true` when defined functions in the module should receive LLVM's `optsize` attribute (`DefaultOs`).
+    #[must_use]
+    pub const fn requires_optsize_attr(self) -> bool {
+        matches!(self, Self::DefaultOs)
+    }
+}
+
+/// Whole-translation-unit symbol linkage scope for lowered COBOL `WORKING-STORAGE` and `LOCAL-STORAGE` globals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StorageLinkageScope {
+    /// Single-program `-x` image with no external/dynamic aliasing; globals may use `LLVMInternalLinkage` (`GlobalOpt`/`SROA`).
+    ModuleInternalSingleImage,
+    /// Shared/relocatable module (`-c`/`-m`), `EXTERNAL` storage, or multi-program/CALL unit requiring external visibility.
+    ExternallyVisibleShared,
+}
+
+impl StorageLinkageScope {
+    /// Returns `true` when globals are private to a standalone executable translation unit (`ModuleInternalSingleImage`).
+    #[must_use]
+    pub const fn is_module_internal(self) -> bool {
+        matches!(self, Self::ModuleInternalSingleImage)
+    }
+}

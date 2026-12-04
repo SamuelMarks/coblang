@@ -9,11 +9,13 @@ use coblang_common::{
     ByteLength, ByteOffset, Capability, CoblangError, CobolExitCode, ColumnNumber, CompilationMode,
     CompileCSpec, CompileCobolSpec, DataItemId, DiagnosticSeverity, Dialect, DigitCount,
     ExpansionId, ExpectedDiagnostic, FeatureTag, FileConnectorId, FileId, FileStatusCode,
-    FileStatusKind, LevelNumber, LineNumber, LlvmToolchainVersion, NistModule, OptimizationLevel,
-    OutputMatcher, ProcedureId, ProgramUnitId, Provenance, ReportId, ResolvedLocation,
-    ResourceLimitKind, Result, RunBinarySpec, ScaleFactor, ScopeId, SourceFormat, SourceSpan,
-    SuiteId, SymbolId, TestManifest, TestOutcome, TestStep, TextEncoding, WorkspaceFile,
-    decode_manifest_bundle, encode_manifest_bundle, hex_decode, hex_decode_utf8, hex_encode,
+    FileStatusKind, IoSlabCapacity, LevelNumber, LineNumber, LlvmPassPipelinePreset,
+    LlvmToolchainVersion, NistModule, OptimizationLevel, OutputMatcher, PackedByteLen, ProcedureId,
+    ProgramUnitId, Provenance, ReportId, ResolvedLocation, ResourceLimitKind, Result,
+    RunBinarySpec, ScaleFactor, ScopeId, SourceFormat, SourceSpan, SpeedupRatioCeiling,
+    StorageLinkageScope, SuiteId, SymbolId, TestManifest, TestOutcome, TestStep, TextEncoding,
+    WorkspaceFile, decode_manifest_bundle, encode_manifest_bundle, hex_decode, hex_decode_utf8,
+    hex_encode,
 };
 
 /// Exercises harness/frontend `Display` and `Error` implementations of [`CoblangError`].
@@ -180,6 +182,18 @@ fn backend_and_runtime_error_variants_format_cleanly() {
             construct: String::from("CLASS-ID"),
             location: String::from("oo.cob:1:8"),
         },
+    ];
+    for err in &backend_errors {
+        assert_ne!(err.to_string(), "");
+        assert_ne!(format!("{err:?}"), "");
+        assert!(err.source().is_none());
+    }
+}
+
+/// Exercises benchmark and LLVM `PassBuilder` `Display`/`Error` variants of [`CoblangError`].
+#[test]
+fn benchmark_and_passbuilder_error_variants_format_cleanly() {
+    let bench_errors = [
         CoblangError::BenchmarkToolMissing {
             tool: String::from("gcobol"),
             reason: String::from("binary not found on PATH"),
@@ -196,8 +210,19 @@ fn backend_and_runtime_error_variants_format_cleanly() {
             path: String::from("BENCHMARKS.md"),
             message: String::from("missing start marker"),
         },
+        CoblangError::LlvmPassBuilderFailure {
+            pipeline: String::from("default<O2>"),
+            triple: String::from("aarch64-apple-darwin"),
+            message: String::from("unknown pass"),
+        },
+        CoblangError::BenchmarkRegressionExceeded {
+            metric: "workload-ratio",
+            workload: String::from("06_table_search_subscript"),
+            observed_ratio: String::from("1.25x"),
+            ceiling_ratio: String::from("1.00x"),
+        },
     ];
-    for err in &backend_errors {
+    for err in &bench_errors {
         assert_ne!(err.to_string(), "");
         assert_ne!(format!("{err:?}"), "");
         assert!(err.source().is_none());
@@ -951,5 +976,71 @@ fn llvm_toolchain_version_domain_roundtrip() -> Result<()> {
     }
     assert!(LlvmToolchainVersion::parse_selector("llvm-19").is_err());
 
+    Ok(())
+}
+
+/// Exercises Phase 1 optimization domain types (`IoSlabCapacity`, `PackedByteLen`,
+/// `SpeedupRatioCeiling`, `LlvmPassPipelinePreset`, and `StorageLinkageScope`).
+#[test]
+fn optimization_and_benchmark_domain_types_roundtrip() -> Result<()> {
+    assert_eq!(IoSlabCapacity::DEFAULT_64_KIB.get(), 65_536);
+    assert_eq!(IoSlabCapacity::try_new(64)?.get(), 64);
+    assert_eq!(IoSlabCapacity::try_new(1_048_576)?.get(), 1_048_576);
+    assert!(IoSlabCapacity::try_new(63).is_err());
+    assert!(IoSlabCapacity::try_new(1_048_577).is_err());
+
+    let p1 = PackedByteLen::try_new(1)?;
+    assert_eq!(p1.get(), 1);
+    assert_eq!(p1.max_decimal_digits(), 1);
+    assert!(p1.fits_in_i128());
+
+    let p19 = PackedByteLen::try_new(19)?;
+    assert_eq!(p19.max_decimal_digits(), 37);
+    assert!(p19.fits_in_i128());
+
+    let p20 = PackedByteLen::try_new(20)?;
+    assert_eq!(p20.max_decimal_digits(), 39);
+    assert!(!p20.fits_in_i128());
+    assert_eq!(PackedByteLen::try_new(32)?.get(), 32);
+    assert!(PackedByteLen::try_new(0).is_err());
+    assert!(PackedByteLen::try_new(33).is_err());
+
+    let ceil = SpeedupRatioCeiling::try_new(1.0)?;
+    assert!((ceil.get() - 1.0).abs() < f64::EPSILON);
+    assert!(!ceil.is_exceeded_by(0.85));
+    assert!(!ceil.is_exceeded_by(1.0));
+    assert!(ceil.is_exceeded_by(1.01));
+    assert!(ceil.is_exceeded_by(f64::NAN));
+    assert!(ceil.is_exceeded_by(f64::INFINITY));
+    assert!(SpeedupRatioCeiling::try_new(0.0).is_err());
+    assert!(SpeedupRatioCeiling::try_new(-0.5).is_err());
+    assert!(SpeedupRatioCeiling::try_new(f64::NAN).is_err());
+    assert!(SpeedupRatioCeiling::try_new(f64::INFINITY).is_err());
+
+    assert_eq!(
+        LlvmPassPipelinePreset::from_opt_level(OptimizationLevel::O0).pipeline_str(),
+        None
+    );
+    assert_eq!(
+        LlvmPassPipelinePreset::from_opt_level(OptimizationLevel::O1).pipeline_str(),
+        Some("default<O1>")
+    );
+    assert_eq!(
+        LlvmPassPipelinePreset::from_opt_level(OptimizationLevel::O2).pipeline_str(),
+        Some("default<O2>")
+    );
+    assert_eq!(
+        LlvmPassPipelinePreset::from_opt_level(OptimizationLevel::O3).pipeline_str(),
+        Some("default<O3>")
+    );
+    assert_eq!(
+        LlvmPassPipelinePreset::from_opt_level(OptimizationLevel::Os).pipeline_str(),
+        Some("default<O2>")
+    );
+    assert!(!LlvmPassPipelinePreset::DefaultO2.requires_optsize_attr());
+    assert!(LlvmPassPipelinePreset::DefaultOs.requires_optsize_attr());
+
+    assert!(StorageLinkageScope::ModuleInternalSingleImage.is_module_internal());
+    assert!(!StorageLinkageScope::ExternallyVisibleShared.is_module_internal());
     Ok(())
 }

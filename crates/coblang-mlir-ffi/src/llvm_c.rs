@@ -70,11 +70,18 @@ pub struct LLVMOpaqueDbgRecord {
     _private: [u8; 0],
 }
 
+/// Opaque LLVM IR attribute struct (`LLVMOpaqueAttributeRef`).
+#[repr(C)]
+pub struct LLVMOpaqueAttributeRef {
+    /// Private zero-sized marker field.
+    _private: [u8; 0],
+}
+
 /// Pointer prelude matching `llvm_sys::prelude`.
 pub mod prelude {
     use super::{
         LLVMBasicBlock, LLVMContext, LLVMMemoryBuffer, LLVMMetadata, LLVMModule,
-        LLVMOpaqueDIBuilder, LLVMOpaqueDbgRecord, LLVMType, LLVMValue,
+        LLVMOpaqueAttributeRef, LLVMOpaqueDIBuilder, LLVMOpaqueDbgRecord, LLVMType, LLVMValue,
     };
 
     /// Raw pointer to an LLVM context.
@@ -95,6 +102,8 @@ pub mod prelude {
     pub type LLVMDIBuilderRef = *mut LLVMOpaqueDIBuilder;
     /// Raw pointer to an LLVM debug variable record.
     pub type LLVMDbgRecordRef = *mut LLVMOpaqueDbgRecord;
+    /// Raw pointer to an LLVM IR attribute.
+    pub type LLVMAttributeRef = *mut LLVMOpaqueAttributeRef;
 }
 
 /// Global symbol linkage kinds (`LLVMLinkage`, identical across LLVM 20 and LLVM 23).
@@ -200,10 +209,13 @@ pub mod core {
     use std::ffi::{c_char, c_uint, c_ulonglong};
 
     use super::prelude::{
-        LLVMBasicBlockRef, LLVMContextRef, LLVMMemoryBufferRef, LLVMMetadataRef, LLVMModuleRef,
-        LLVMTypeRef, LLVMValueRef,
+        LLVMAttributeRef, LLVMBasicBlockRef, LLVMContextRef, LLVMMemoryBufferRef, LLVMMetadataRef,
+        LLVMModuleRef, LLVMTypeRef, LLVMValueRef,
     };
     use super::{LLVMBool, LLVMLinkage, LLVMModuleFlagBehavior};
+
+    /// Attribute slot index targeting the function itself (`LLVMAttributeFunctionIndex = ~0U`).
+    pub const LLVMAttributeFunctionIndex: c_uint = c_uint::MAX;
 
     #[expect(
         unsafe_code,
@@ -265,6 +277,43 @@ pub mod core {
         ///
         /// * `M` - Owned `LLVMModuleRef`.
         pub fn LLVMDisposeModule(M: LLVMModuleRef);
+
+        /// Returns the `LLVMContextRef` owning `M` (`LLVMGetModuleContext`).
+        ///
+        /// # Arguments
+        ///
+        /// * `M` - Target `LLVMModuleRef`.
+        pub fn LLVMGetModuleContext(M: LLVMModuleRef) -> LLVMContextRef;
+
+        /// Looks up the numeric kind ID for a built-in LLVM enum attribute (`LLVMGetEnumAttributeKindForName`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Name` - Attribute name bytes (e.g. `"optsize"`).
+        /// * `SLen` - Byte length of `Name`.
+        pub fn LLVMGetEnumAttributeKindForName(Name: *const c_char, SLen: usize) -> c_uint;
+
+        /// Creates an enum `LLVMAttributeRef` in `C` (`LLVMCreateEnumAttribute`).
+        ///
+        /// # Arguments
+        ///
+        /// * `C` - Owning `LLVMContextRef`.
+        /// * `KindID` - Enum attribute kind ID returned by `LLVMGetEnumAttributeKindForName`.
+        /// * `Val` - Optional integer payload (`0` for flag attributes like `optsize`).
+        pub fn LLVMCreateEnumAttribute(
+            C: LLVMContextRef,
+            KindID: c_uint,
+            Val: u64,
+        ) -> LLVMAttributeRef;
+
+        /// Attaches attribute `A` at slot `Idx` on function `F` (`LLVMAddAttributeAtIndex`).
+        ///
+        /// # Arguments
+        ///
+        /// * `F` - Function `LLVMValueRef`.
+        /// * `Idx` - Attribute index (`LLVMAttributeFunctionIndex`, `0`, or `1..=N`).
+        /// * `A` - Attribute handle.
+        pub fn LLVMAddAttributeAtIndex(F: LLVMValueRef, Idx: c_uint, A: LLVMAttributeRef);
 
         /// Assigns the target data-layout string on `M` (`LLVMSetDataLayout`).
         ///
@@ -1172,6 +1221,145 @@ pub mod debuginfo {
         /// * `Inst` - Instruction `LLVMValueRef`.
         /// * `Loc` - `DILocation` metadata handle.
         pub fn LLVMInstructionSetDebugLoc(Inst: LLVMValueRef, Loc: LLVMMetadataRef);
+    }
+}
+
+/// Structured error handling declarations (`<llvm-c/Error.h>`).
+pub mod error_handling {
+    use std::ffi::c_char;
+
+    /// Opaque LLVM error object (`LLVMOpaqueError`; null represents `LLVMErrorSuccess`).
+    #[repr(C)]
+    pub struct LLVMOpaqueError {
+        /// Private zero-sized marker field.
+        _private: [u8; 0],
+    }
+
+    /// Nullable handle to an `LLVMOpaqueError` (`null` on success).
+    pub type LLVMErrorRef = *mut LLVMOpaqueError;
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited `extern 'C'` declarations for `<llvm-c/Error.h>`."
+    )]
+    // SAFETY: Matches `<llvm-c/Error.h>` identically across LLVM 20 and LLVM 23.
+    unsafe extern "C" {
+        /// Consumes `Err` and returns a heap-allocated NUL-terminated error message (`LLVMGetErrorMessage`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Err` - Non-null `LLVMErrorRef` consumed by this call.
+        pub fn LLVMGetErrorMessage(Err: LLVMErrorRef) -> *mut c_char;
+
+        /// Disposes a message buffer returned by [`LLVMGetErrorMessage`] (`LLVMDisposeErrorMessage`).
+        ///
+        /// # Arguments
+        ///
+        /// * `ErrMsg` - Error string buffer allocated by `LLVMGetErrorMessage`.
+        pub fn LLVMDisposeErrorMessage(ErrMsg: *mut c_char);
+
+        /// Allocates a new `StringError` instance for testing and diagnostics (`LLVMCreateStringError`).
+        ///
+        /// # Arguments
+        ///
+        /// * `ErrMsg` - NUL-terminated C string message.
+        pub fn LLVMCreateStringError(ErrMsg: *const c_char) -> LLVMErrorRef;
+    }
+}
+
+/// New Pass Manager (`PassBuilder`) declarations (`<llvm-c/Transforms/PassBuilder.h>`).
+pub mod transforms {
+    use std::ffi::c_char;
+
+    use super::LLVMBool;
+    use super::error_handling::LLVMErrorRef;
+    use super::prelude::LLVMModuleRef;
+    use super::target_machine::LLVMTargetMachineRef;
+
+    /// Opaque `PassBuilder` configuration object (`LLVMOpaquePassBuilderOptions`).
+    #[repr(C)]
+    pub struct LLVMOpaquePassBuilderOptions {
+        /// Private zero-sized marker field.
+        _private: [u8; 0],
+    }
+
+    /// Raw pointer to an `LLVMOpaquePassBuilderOptions`.
+    pub type LLVMPassBuilderOptionsRef = *mut LLVMOpaquePassBuilderOptions;
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited `extern 'C'` declarations for `<llvm-c/Transforms/PassBuilder.h>`."
+    )]
+    // SAFETY: Matches `<llvm-c/Transforms/PassBuilder.h>` identically across LLVM 20 and LLVM 23.
+    unsafe extern "C" {
+        /// Runs the textual New Pass Manager `Passes` pipeline over `M` (`LLVMRunPasses`).
+        ///
+        /// # Arguments
+        ///
+        /// * `M` - Target `LLVMModuleRef` mutated in place.
+        /// * `Passes` - NUL-terminated pass pipeline string (e.g. `"default<O2>"`).
+        /// * `TM` - Optional or active `LLVMTargetMachineRef` providing target transform info.
+        /// * `Options` - Configured `LLVMPassBuilderOptionsRef`.
+        pub fn LLVMRunPasses(
+            M: LLVMModuleRef,
+            Passes: *const c_char,
+            TM: LLVMTargetMachineRef,
+            Options: LLVMPassBuilderOptionsRef,
+        ) -> LLVMErrorRef;
+
+        /// Allocates default `PassBuilder` options (`LLVMCreatePassBuilderOptions`).
+        pub fn LLVMCreatePassBuilderOptions() -> LLVMPassBuilderOptionsRef;
+
+        /// Enables or disables loop vectorization in `Options` (`LLVMPassBuilderOptionsSetLoopVectorization`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Options` - Target `LLVMPassBuilderOptionsRef`.
+        /// * `LoopVectorization` - Non-zero to enable loop vectorization.
+        pub fn LLVMPassBuilderOptionsSetLoopVectorization(
+            Options: LLVMPassBuilderOptionsRef,
+            LoopVectorization: LLVMBool,
+        );
+
+        /// Enables or disables SLP superword-level vectorization in `Options` (`LLVMPassBuilderOptionsSetSLPVectorization`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Options` - Target `LLVMPassBuilderOptionsRef`.
+        /// * `SLPVectorization` - Non-zero to enable SLP vectorization.
+        pub fn LLVMPassBuilderOptionsSetSLPVectorization(
+            Options: LLVMPassBuilderOptionsRef,
+            SLPVectorization: LLVMBool,
+        );
+
+        /// Enables or disables loop unrolling in `Options` (`LLVMPassBuilderOptionsSetLoopUnrolling`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Options` - Target `LLVMPassBuilderOptionsRef`.
+        /// * `LoopUnrolling` - Non-zero to enable loop unrolling.
+        pub fn LLVMPassBuilderOptionsSetLoopUnrolling(
+            Options: LLVMPassBuilderOptionsRef,
+            LoopUnrolling: LLVMBool,
+        );
+
+        /// Enables or disables identical-function merging in `Options` (`LLVMPassBuilderOptionsSetMergeFunctions`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Options` - Target `LLVMPassBuilderOptionsRef`.
+        /// * `MergeFunctions` - Non-zero to enable function merging.
+        pub fn LLVMPassBuilderOptionsSetMergeFunctions(
+            Options: LLVMPassBuilderOptionsRef,
+            MergeFunctions: LLVMBool,
+        );
+
+        /// Disposes an owned `LLVMPassBuilderOptionsRef` (`LLVMDisposePassBuilderOptions`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Options` - Owned `LLVMPassBuilderOptionsRef`.
+        pub fn LLVMDisposePassBuilderOptions(Options: LLVMPassBuilderOptionsRef);
     }
 }
 

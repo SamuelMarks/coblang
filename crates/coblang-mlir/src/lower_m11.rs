@@ -3200,7 +3200,7 @@ fn insert_i64_after<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
-fn emit_entry_seed_alloca<'ctx, 'b: 'e, 'e>(
+pub(crate) fn emit_entry_seed_alloca<'ctx, 'b: 'e, 'e>(
     count: i64,
     elem_ty: Type<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,

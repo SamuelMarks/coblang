@@ -5,7 +5,9 @@
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 
-use coblang_common::{CoblangError, FileConnectorId, FileStatusCode, FileStatusKind};
+use coblang_common::{
+    CoblangError, FileConnectorId, FileStatusCode, FileStatusKind, IoSlabCapacity,
+};
 
 use crate::linage::{LinagePaginationState, LinageParams};
 use crate::status::{
@@ -13,14 +15,14 @@ use crate::status::{
     PrecheckOutcome, PriorReadRecord, classify_storage_error,
 };
 use crate::storage::{
-    FileLockRegistry, FilePresence, LockOutcome, OsFileSystem, RandomAccessStream, StorageBackend,
-    StorageOpenRequest, read_up_to_full,
+    FileLockRegistry, FilePresence, LockOutcome, OsFileSystem, RandomAccessStream, SlabWriteBuffer,
+    StorageBackend, StorageOpenRequest, read_up_to_full, should_enable_write_slab,
 };
 use crate::types::{
     ASCII_CR, ASCII_FF, ASCII_LF, ASCII_NUL, AccessMode, AdvancingPhase, AdvancingSpec,
     CloseDisposition, DeleteFileMissingPolicy, FileOptionality, FileOrganization, LockMode,
     OpenMode, PageOverflowOutcome, RecordByteLen, RecordLayout, ReelMediumKind,
-    SequentialAdvancingMode, VaryingHeaderFormat,
+    SequentialAdvancingMode, VaryingHeaderFormat, WriteSlabPolicy,
 };
 
 /// Policy governing how fixed-length `SEQUENTIAL` files handle non-multiple existing file sizes.
@@ -53,6 +55,10 @@ pub struct SequentialFileConfig {
     pub lock_mode: LockMode,
     /// Non-`LINAGE` `BEFORE`/`AFTER ADVANCING` framing mode (`LineFeedPrinter`, `IgnoreAdvancing`, `ZeroFilledAdvancingRecords`, `CarriageControlBytes`).
     pub advancing_mode: SequentialAdvancingMode,
+    /// Write slab capacity (`64 KiB` by default).
+    pub slab_capacity: IoSlabCapacity,
+    /// Write-slab batching policy (`BackendDefault` by default).
+    pub write_slab_policy: WriteSlabPolicy,
 }
 
 impl SequentialFileConfig {
@@ -79,7 +85,31 @@ impl SequentialFileConfig {
             linage: None,
             lock_mode: LockMode::Automatic,
             advancing_mode: SequentialAdvancingMode::LineFeedPrinter,
+            slab_capacity: IoSlabCapacity::DEFAULT_64_KIB,
+            write_slab_policy: WriteSlabPolicy::BackendDefault,
         }
+    }
+
+    /// Overrides the write [`IoSlabCapacity`] used on `OPEN`.
+    ///
+    /// # Arguments
+    ///
+    /// * `capacity` - Validated [`IoSlabCapacity`] (`64..=1_048_576` bytes).
+    #[must_use]
+    pub const fn with_slab_capacity(mut self, capacity: IoSlabCapacity) -> Self {
+        self.slab_capacity = capacity;
+        self
+    }
+
+    /// Overrides the [`WriteSlabPolicy`] governing `OUTPUT` and `EXTEND` write batching.
+    ///
+    /// # Arguments
+    ///
+    /// * `policy` - Desired [`WriteSlabPolicy`].
+    #[must_use]
+    pub const fn with_write_slab_policy(mut self, policy: WriteSlabPolicy) -> Self {
+        self.write_slab_policy = policy;
+        self
     }
 }
 
@@ -121,6 +151,8 @@ struct SequentialSession {
     path: PathBuf,
     /// Active stream or virtual-absent handle.
     handle: ActiveSequentialHandle,
+    /// Optional `64 KiB` write batching slab when opened in `OUTPUT` or `EXTEND`.
+    write_buf: Option<SlabWriteBuffer>,
     /// Whether the immediately preceding `WRITE` under `CarriageControlBytes` ended with a trailing `CR` (`0x0D`).
     after_wrote_trailing_cr: bool,
 }
@@ -248,6 +280,7 @@ impl SequentialFileEngine {
             self.session = Some(SequentialSession {
                 path: PathBuf::from(path),
                 handle: ActiveSequentialHandle::OptionalAbsentInput,
+                write_buf: None,
                 after_wrote_trailing_cr: false,
             });
             self.linage_state = None;
@@ -283,9 +316,18 @@ impl SequentialFileEngine {
             return self.state.record_status(fail_kind);
         }
 
+        let write_buf = should_enable_write_slab(
+            mode,
+            self.config.medium,
+            self.config.lock_mode,
+            self.config.write_slab_policy,
+            self.backend.default_write_buffering(),
+        )
+        .then(|| SlabWriteBuffer::new(self.config.slab_capacity));
         self.session = Some(SequentialSession {
             path: PathBuf::from(path),
             handle: ActiveSequentialHandle::Stream(stream),
+            write_buf,
             after_wrote_trailing_cr: false,
         });
         self.state.commit_open(mode, success_kind)
@@ -404,6 +446,7 @@ impl SequentialFileEngine {
         let current_lc = self.linage_counter();
         let Some(SequentialSession {
             handle: ActiveSequentialHandle::Stream(stream),
+            write_buf,
             after_wrote_trailing_cr,
             ..
         }) = self.session.as_mut()
@@ -434,7 +477,11 @@ impl SequentialFileEngine {
 
         if let Some(linage) = self.linage_state.as_mut() {
             let res = linage.write_record(record, advancing);
-            if let Err(err) = stream.write_bytes(&res.framed_bytes) {
+            let w_res = match write_buf.as_mut() {
+                Some(wb) => wb.write_two_slices(stream.as_mut(), &res.framed_bytes, &[]),
+                None => stream.write_bytes(&res.framed_bytes),
+            };
+            if let Err(err) = w_res {
                 let kind = classify_storage_error(&err, IoErrorContext::SequentialWrite);
                 return SequentialWriteOutcome {
                     status: self.state.record_status(kind),
@@ -449,15 +496,28 @@ impl SequentialFileEngine {
             };
         }
 
-        let encoded_payload = encode_sequential_record(self.config.record_layout, record);
-        let framed = frame_with_advancing_mode(
-            self.config.record_layout,
-            &encoded_payload,
-            advancing,
-            self.config.advancing_mode,
-            after_wrote_trailing_cr,
-        );
-        if let Err(err) = stream.write_bytes(&framed) {
+        let w_res = if matches!(self.config.record_layout, RecordLayout::Fixed { .. })
+            && advancing == AdvancingSpec::NoneRaw
+        {
+            match write_buf.as_mut() {
+                Some(wb) => wb.write_two_slices(stream.as_mut(), record, &[]),
+                None => stream.write_bytes(record),
+            }
+        } else {
+            let encoded_payload = encode_sequential_record(self.config.record_layout, record);
+            let framed = frame_with_advancing_mode(
+                self.config.record_layout,
+                &encoded_payload,
+                advancing,
+                self.config.advancing_mode,
+                after_wrote_trailing_cr,
+            );
+            match write_buf.as_mut() {
+                Some(wb) => wb.write_two_slices(stream.as_mut(), &framed, &[]),
+                None => stream.write_bytes(&framed),
+            }
+        };
+        if let Err(err) = w_res {
             let kind = classify_storage_error(&err, IoErrorContext::SequentialWrite);
             return SequentialWriteOutcome {
                 status: self.state.record_status(kind),
@@ -543,9 +603,15 @@ impl SequentialFileEngine {
 
         let mut close_err = None;
         if let ActiveSequentialHandle::Stream(mut stream) = session.handle {
+            if let Some(mut wb) = session.write_buf
+                && let Err(err) = wb.flush_to(stream.as_mut())
+            {
+                close_err = Some(err);
+            }
             if let Some(mut linage) = self.linage_state.take() {
                 let trailing = linage.finish_on_close();
-                if !trailing.is_empty()
+                if close_err.is_none()
+                    && !trailing.is_empty()
                     && let Err(err) = stream.write_bytes(&trailing)
                 {
                     close_err = Some(err);
@@ -574,10 +640,15 @@ impl SequentialFileEngine {
     pub fn sync_flush(&mut self) -> FileStatusCode {
         if let Some(session) = self.session.as_mut()
             && let ActiveSequentialHandle::Stream(stream) = &mut session.handle
-            && let Err(err) = stream.flush_bytes()
         {
-            let kind = classify_storage_error(&err, IoErrorContext::GeneralIo);
-            return self.state.record_status(kind);
+            let slab_res = match session.write_buf.as_mut() {
+                Some(wb) => wb.flush_to(stream.as_mut()),
+                None => Ok(()),
+            };
+            if let Err(err) = slab_res.and_then(|()| stream.flush_bytes()) {
+                let kind = classify_storage_error(&err, IoErrorContext::GeneralIo);
+                return self.state.record_status(kind);
+            }
         }
         FileStatusKind::Success00.code()
     }

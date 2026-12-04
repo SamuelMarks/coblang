@@ -1655,3 +1655,62 @@ pub fn check_refmod_slice(
         )
     }
 }
+
+/// Formats an unpacked signed `i128` (`(val_hi << 64) | val_lo`) directly into `(dst_ptr, dst_len)`
+/// using a precompiled `FastNumericEditTemplate` wire slice (`(template_ptr, template_len)`) with zero heap allocations.
+///
+/// Returns `0` on success or `-1` on null/invalid pointer or malformed template wire bytes.
+///
+/// # Arguments
+///
+/// * `val_lo` - Low 64 bits of the two's-complement signed `i128` source mantissa.
+/// * `val_hi` - High signed 64 bits of the two's-complement signed `i128` source mantissa.
+/// * `scale_diff` - `i32::from(dst_scale) - i32::from(src_scale)`.
+/// * `dst_ptr` - Non-null mutable destination storage pointer (`dst_len >= 1`).
+/// * `dst_len` - Byte length of `dst_ptr`.
+/// * `template_ptr` - Non-null static wire template pointer.
+/// * `template_len` - Byte length of `template_ptr`.
+///
+/// # Safety
+///
+/// When `dst_len > 0` and `!dst_ptr.is_null()`, `dst_ptr` must exclusively reference `dst_len` writable bytes.
+/// When `template_len > 0` and `!template_ptr.is_null()`, `template_ptr` must reference `template_len` readable bytes.
+#[expect(
+    unsafe_code,
+    reason = "Audited zero-allocation numeric-edited `MOVE` C-ABI entrypoint."
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coblang_rt_edit_i128_fast(
+    val_lo: u64,
+    val_hi: i64,
+    scale_diff: i32,
+    dst_ptr: *mut u8,
+    dst_len: usize,
+    template_ptr: *const u8,
+    template_len: usize,
+) -> i32 {
+    // SAFETY: Forwarded from caller preconditions (`template_ptr` is an immutable static constant).
+    let Ok(wire) = (unsafe {
+        read_raw_slice(
+            template_ptr,
+            template_len,
+            "coblang_rt_edit_i128_fast",
+            "template_ptr",
+        )
+    }) else {
+        return -1;
+    };
+    // SAFETY: Forwarded from caller preconditions (`dst_ptr` is exclusively borrowed after source evaluation).
+    let Ok(dst) =
+        (unsafe { write_raw_slice(dst_ptr, dst_len, "coblang_rt_edit_i128_fast", "dst_ptr") })
+    else {
+        return -1;
+    };
+    let hi_bits = u128::from(val_hi.cast_unsigned()) << 64;
+    let raw_signed = (hi_bits | u128::from(val_lo)).cast_signed();
+    if coblang_pic::format_i128_fast_wire(raw_signed, scale_diff, wire, dst).is_ok() {
+        0
+    } else {
+        -1
+    }
+}

@@ -9,7 +9,290 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use coblang_common::{CoblangError, Result};
 
-use crate::comparator::SortComparator;
+use crate::comparator::{FastPrefixValidity, PrimaryKeyFastPrefix, SortComparator};
+
+/// Initial contiguous byte capacity (`64 KiB`) reserved when a [`RecordArena`] receives its first record.
+const INITIAL_ARENA_CAPACITY_BYTES: usize = 64 * 1024;
+
+/// Bounded growth increment (`256 KiB`) when expanding [`RecordArena::payload_bytes`] to avoid `2x` RSS overshoot.
+const ARENA_PAYLOAD_STEP_BYTES: usize = 256 * 1024;
+
+/// Initial entry capacity (`2,048` entries = `40 KiB`) reserved when a [`RecordArena`] receives its first record.
+const INITIAL_ARENA_ENTRIES: usize = 2048;
+
+/// Bounded growth increment (`8,192` entries = `160 KiB`) when expanding [`RecordArena::entries`].
+const ARENA_ENTRIES_STEP: usize = 8192;
+
+/// Bit `31` flag in [`ArenaRecordEntry::byte_len_and_valid`] indicating [`FastPrefixValidity::Valid`].
+const ENTRY_PREFIX_VALID_BIT: u32 = 1 << 31;
+
+/// Mask (`bits 0..31`) extracting `byte_len` (`<= 64 MiB`) from [`ArenaRecordEntry::byte_len_and_valid`].
+const ENTRY_BYTE_LEN_MASK: u32 = !ENTRY_PREFIX_VALID_BIT;
+
+/// Compact 20-byte L1-cache-resident index entry referencing one record inside [`RecordArena`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArenaRecordEntry {
+    /// Upper 32 bits of big-endian packed primary key prefix (`!raw` when `Descending`).
+    pub key_prefix_hi: u32,
+    /// Lower 32 bits of big-endian packed primary key prefix (`!raw` when `Descending`).
+    pub key_prefix_lo: u32,
+    /// Zero-based starting byte offset inside `payload_bytes`.
+    pub byte_offset: u32,
+    /// Record length in bytes (`bits 0..31`) OR-ed with [`ENTRY_PREFIX_VALID_BIT`] in bit `31`.
+    byte_len_and_valid: u32,
+    /// Zero-based arrival ordinal preserving `WITH DUPLICATES IN ORDER` stability.
+    pub seq_order: u32,
+}
+
+impl ArenaRecordEntry {
+    /// Constructs a compact 20-byte [`ArenaRecordEntry`].
+    ///
+    /// # Arguments
+    ///
+    /// * `byte_offset` - Starting byte offset inside `payload_bytes`.
+    /// * `byte_len` - Record payload byte length (`<= 64 MiB`).
+    /// * `seq_order` - Arrival ordinal (`0..`).
+    /// * `prefix_validity` - Whether `key_prefix_be` is valid for fast comparison.
+    /// * `key_prefix_be` - Big-endian primary key prefix (`!raw` when `Descending`).
+    #[must_use]
+    pub const fn new(
+        byte_offset: u32,
+        byte_len: u32,
+        seq_order: u32,
+        prefix_validity: FastPrefixValidity,
+        key_prefix_be: u64,
+    ) -> Self {
+        let valid_bit = match prefix_validity {
+            FastPrefixValidity::Valid => ENTRY_PREFIX_VALID_BIT,
+            FastPrefixValidity::Fallback => 0,
+        };
+        Self {
+            key_prefix_hi: (key_prefix_be >> 32) as u32,
+            key_prefix_lo: (key_prefix_be & 0xFFFF_FFFF) as u32,
+            byte_offset,
+            byte_len_and_valid: (byte_len & ENTRY_BYTE_LEN_MASK) | valid_bit,
+            seq_order,
+        }
+    }
+
+    /// Returns the unpacked record length in bytes.
+    #[must_use]
+    pub const fn byte_len(self) -> u32 {
+        self.byte_len_and_valid & ENTRY_BYTE_LEN_MASK
+    }
+
+    /// Returns [`FastPrefixValidity::Valid`] when [`Self::key_prefix_be`] can short-circuit comparisons.
+    #[must_use]
+    pub const fn prefix_validity(self) -> FastPrefixValidity {
+        if (self.byte_len_and_valid & ENTRY_PREFIX_VALID_BIT) != 0 {
+            FastPrefixValidity::Valid
+        } else {
+            FastPrefixValidity::Fallback
+        }
+    }
+
+    /// Reconstructs the 64-bit big-endian packed primary key prefix.
+    #[must_use]
+    pub const fn key_prefix_be(self) -> u64 {
+        ((self.key_prefix_hi as u64) << 32) | (self.key_prefix_lo as u64)
+    }
+}
+
+/// Contiguous byte-arena storing variable- or fixed-length `SORT` records without per-record `Vec<u8>` heap allocations.
+#[derive(Debug, Default)]
+pub struct RecordArena {
+    /// Single contiguous backing slab holding concatenated record payloads.
+    payload_bytes: Vec<u8>,
+    /// Per-record offset, length, arrival sequence, and key-prefix metadata entries.
+    entries: Vec<ArenaRecordEntry>,
+}
+
+impl RecordArena {
+    /// Constructs an empty [`RecordArena`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            payload_bytes: Vec::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    /// Returns `true` when no records are currently stored in the arena.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Returns the number of records stored in the arena.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns the total concatenated payload byte count currently stored in the arena.
+    #[must_use]
+    pub const fn payload_len(&self) -> usize {
+        self.payload_bytes.len()
+    }
+
+    /// Clears all entries and payload bytes while retaining backing heap capacity for reuse.
+    pub fn clear(&mut self) {
+        self.payload_bytes.clear();
+        self.entries.clear();
+    }
+
+    /// Pre-reserves exact payload byte and entry capacities on an empty arena to avoid `Vec` growth reallocations.
+    ///
+    /// # Arguments
+    ///
+    /// * `payload_cap` - Target contiguous byte capacity.
+    /// * `entry_cap` - Target [`ArenaRecordEntry`] slot capacity.
+    pub fn reserve_exact(&mut self, payload_cap: usize, entry_cap: usize) {
+        if payload_cap > self.payload_bytes.capacity() {
+            self.payload_bytes
+                .reserve_exact(payload_cap - self.payload_bytes.len());
+        }
+        if entry_cap > self.entries.capacity() {
+            self.entries.reserve_exact(entry_cap - self.entries.len());
+        }
+    }
+
+    /// Appends `record` into the contiguous `payload_bytes` slab and records its [`ArenaRecordEntry`] with precomputed `fast_prefix`.
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - Validated `SD` record payload bytes.
+    /// * `fast_prefix` - Precomputed [`PrimaryKeyFastPrefix`] extractor from [`SortComparator`].
+    pub fn push_record(&mut self, record: &[u8], fast_prefix: PrimaryKeyFastPrefix) {
+        if self.payload_bytes.capacity() == 0 {
+            self.payload_bytes
+                .reserve_exact(INITIAL_ARENA_CAPACITY_BYTES.max(record.len()));
+        } else if self.payload_bytes.len().saturating_add(record.len())
+            > self.payload_bytes.capacity()
+        {
+            self.payload_bytes
+                .reserve_exact(ARENA_PAYLOAD_STEP_BYTES.max(record.len()));
+        }
+        if self.entries.capacity() == 0 {
+            self.entries.reserve_exact(INITIAL_ARENA_ENTRIES);
+        } else if self.entries.len() == self.entries.capacity() {
+            self.entries.reserve_exact(ARENA_ENTRIES_STEP);
+        }
+        let byte_offset = u32::try_from(self.payload_bytes.len()).unwrap_or(u32::MAX);
+        let byte_len = u32::try_from(record.len()).unwrap_or(ENTRY_BYTE_LEN_MASK);
+        let seq_order = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
+        let (prefix_validity, key_prefix_be) = fast_prefix.extract(record);
+        self.payload_bytes.extend_from_slice(record);
+        self.entries.push(ArenaRecordEntry::new(
+            byte_offset,
+            byte_len,
+            seq_order,
+            prefix_validity,
+            key_prefix_be,
+        ));
+    }
+
+    /// Returns the borrowed record slice corresponding to `entry`.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - [`ArenaRecordEntry`] indexing into `self`.
+    #[must_use]
+    pub fn record_slice(&self, entry: ArenaRecordEntry) -> &[u8] {
+        let start = entry.byte_offset as usize;
+        let end = start.saturating_add(entry.byte_len() as usize);
+        self.payload_bytes.get(start..end).unwrap_or(&[])
+    }
+
+    /// Returns the borrowed record slice at `index` in `self.entries`, if in bounds.
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - Entry ordinal in `0..self.len()`.
+    #[must_use]
+    pub fn get_record(&self, index: usize) -> Option<&[u8]> {
+        self.entries.get(index).map(|&e| self.record_slice(e))
+    }
+
+    /// Sorts `self.entries` in place using `key_prefix_be` register comparisons before falling back to `comparator`.
+    ///
+    /// # Arguments
+    ///
+    /// * `comparator` - Multi-key [`SortComparator`].
+    pub fn sort_entries(&mut self, comparator: &SortComparator) {
+        self.sort_entries_with_order(comparator, comparator.duplicates_order());
+    }
+
+    /// Sorts `self.entries` in place overriding tie-breaking order with `order`.
+    ///
+    /// # Arguments
+    ///
+    /// * `comparator` - Multi-key [`SortComparator`].
+    /// * `order` - Effective [`crate::comparator::DuplicatesOrder`] tie-breaker.
+    fn sort_entries_with_order(
+        &mut self,
+        comparator: &SortComparator,
+        order: crate::comparator::DuplicatesOrder,
+    ) {
+        let exhaustive = comparator.primary_fast_prefix().is_exhaustive();
+        let in_order = order.is_in_order();
+        let payload = self.payload_bytes.as_slice();
+        self.entries.sort_unstable_by(|a, b| {
+            compare_arena_entries(*a, *b, payload, comparator, exhaustive, in_order)
+        });
+    }
+}
+
+/// Compares two [`ArenaRecordEntry`] items using 64-bit `key_prefix_be` fast-path before touching `payload`.
+///
+/// # Arguments
+///
+/// * `a` - Left record metadata entry.
+/// * `b` - Right record metadata entry.
+/// * `payload` - Backing `RecordArena` byte slab.
+/// * `comparator` - Multi-key [`SortComparator`].
+/// * `exhaustive` - Whether equal 8-byte prefixes guarantee full key equality.
+/// * `in_order` - Whether `WITH DUPLICATES IN ORDER` breaks ties via `seq_order`.
+fn compare_arena_entries(
+    a: ArenaRecordEntry,
+    b: ArenaRecordEntry,
+    payload: &[u8],
+    comparator: &SortComparator,
+    exhaustive: bool,
+    in_order: bool,
+) -> Ordering {
+    if a.prefix_validity() == FastPrefixValidity::Valid
+        && b.prefix_validity() == FastPrefixValidity::Valid
+    {
+        let ord = a.key_prefix_be().cmp(&b.key_prefix_be());
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        if exhaustive {
+            return if in_order {
+                a.seq_order.cmp(&b.seq_order)
+            } else {
+                Ordering::Equal
+            };
+        }
+    }
+    let a_start = a.byte_offset as usize;
+    let a_slice = payload
+        .get(a_start..a_start.saturating_add(a.byte_len() as usize))
+        .unwrap_or(&[]);
+    let b_start = b.byte_offset as usize;
+    let b_slice = payload
+        .get(b_start..b_start.saturating_add(b.byte_len() as usize))
+        .unwrap_or(&[]);
+    let key_ord = comparator.compare_records(a_slice, b_slice);
+    if key_ord != Ordering::Equal {
+        key_ord
+    } else if in_order {
+        a.seq_order.cmp(&b.seq_order)
+    } else {
+        Ordering::Equal
+    }
+}
 
 /// 8-byte magic header prefixing every temporary `coblang-sort` spill run file.
 const SPILL_MAGIC: &[u8; 8] = b"COBSRUN1";
@@ -383,14 +666,12 @@ pub struct SortSession {
     state: SortSessionState,
     /// Current `SORT-RETURN` register value (`0` or `16`).
     sort_return: SortReturnStatus,
-    /// Buffered records during `AcceptingInput` or pure in-memory `ReturningOutput`.
-    in_memory_records: Vec<Vec<u8>>,
-    /// Total payload bytes currently held in `in_memory_records`.
-    in_memory_bytes: usize,
-    /// Read index into `in_memory_records` during pure in-memory `ReturningOutput`.
+    /// Contiguous arena holding released records during `AcceptingInput` or pure in-memory `ReturningOutput`.
+    in_memory_arena: RecordArena,
+    /// Read index into `in_memory_arena` during pure in-memory `ReturningOutput`.
     in_memory_cursor: usize,
-    /// Buffered records of the currently open `MERGE` input stream (`AcceptingMergeRuns`).
-    active_merge_records: Option<Vec<Vec<u8>>>,
+    /// Contiguous arena of the currently open `MERGE` input stream (`AcceptingMergeRuns`).
+    active_merge_arena: Option<RecordArena>,
     /// Unique per-session directory created lazily on the first external spill.
     session_dir: PathBuf,
     /// Whether `session_dir` has been created on disk.
@@ -456,10 +737,9 @@ impl SortSession {
             config,
             state: initial_state,
             sort_return: SortReturnStatus::Success0,
-            in_memory_records: Vec::new(),
-            in_memory_bytes: 0,
+            in_memory_arena: RecordArena::new(),
             in_memory_cursor: 0,
-            active_merge_records: None,
+            active_merge_arena: None,
             session_dir,
             dir_created: false,
             next_run_id: 0,
@@ -498,17 +778,15 @@ impl SortSession {
     pub fn abort(&mut self) {
         self.sort_return = SortReturnStatus::Failed16;
         self.state = SortSessionState::Aborted;
-        self.in_memory_records.clear();
-        self.in_memory_bytes = 0;
-        self.active_merge_records = None;
+        self.in_memory_arena = RecordArena::new();
+        self.active_merge_arena = None;
         self.cleanup_spill_artifacts();
     }
 
     /// Closes the session cleanly, removing any remaining spill files and transitioning non-aborted sessions to [`SortSessionState::Completed`].
     pub fn close(&mut self) {
-        self.in_memory_records.clear();
-        self.in_memory_bytes = 0;
-        self.active_merge_records = None;
+        self.in_memory_arena = RecordArena::new();
+        self.active_merge_arena = None;
         self.cleanup_spill_artifacts();
         if self.state != SortSessionState::Aborted {
             self.state = SortSessionState::Completed;
@@ -546,6 +824,28 @@ impl SortSession {
             .join(format!("run-{:06}.spill", self.next_run_id))
     }
 
+    /// Returns `true` when the session is in [`SortSessionState::AcceptingInput`] with zero records buffered yet.
+    #[must_use]
+    pub const fn can_reserve_input(&self) -> bool {
+        matches!(self.state, SortSessionState::AcceptingInput) && self.in_memory_arena.is_empty()
+    }
+
+    /// Pre-reserves exact in-memory arena capacity (clamped to `COB_SORT_MEMORY`) from a known `USING` file size.
+    ///
+    /// # Arguments
+    ///
+    /// * `file_bytes` - Known physical input file byte length.
+    pub fn reserve_for_input_bytes(&mut self, file_bytes: u64) {
+        if !self.can_reserve_input() || file_bytes == 0 {
+            return;
+        }
+        let ceiling = self.config.memory_limit.as_bytes().min(u32::MAX as usize);
+        let est_payload = usize::try_from(file_bytes).unwrap_or(ceiling).min(ceiling);
+        let avg_rec = self.config.record_bounds.min_bytes().max(1);
+        let est_entries = (est_payload / avg_rec).saturating_add(16);
+        self.in_memory_arena.reserve_exact(est_payload, est_entries);
+    }
+
     /// Releases a single unsorted `SD` record into a `SORT` session (`RELEASE` verb).
     ///
     /// Automatically sorts and spills the current in-memory buffer to a temporary run file
@@ -567,15 +867,19 @@ impl SortSession {
         }
         self.config.record_bounds.validate_record(record)?;
 
-        if !self.in_memory_records.is_empty()
-            && self.in_memory_bytes.saturating_add(record.len())
-                > self.config.memory_limit.as_bytes()
+        let byte_ceiling = self.config.memory_limit.as_bytes().min(u32::MAX as usize);
+        if !self.in_memory_arena.is_empty()
+            && self
+                .in_memory_arena
+                .payload_len()
+                .saturating_add(record.len())
+                > byte_ceiling
         {
             self.spill_in_memory_run()?;
         }
 
-        self.in_memory_bytes = self.in_memory_bytes.saturating_add(record.len());
-        self.in_memory_records.push(record.to_vec());
+        self.in_memory_arena
+            .push_record(record, self.comparator.primary_fast_prefix());
         Ok(())
     }
 
@@ -594,7 +898,7 @@ impl SortSession {
             });
         }
         self.finish_active_merge_run()?;
-        self.active_merge_records = Some(Vec::new());
+        self.active_merge_arena = Some(RecordArena::new());
         Ok(())
     }
 
@@ -615,12 +919,13 @@ impl SortSession {
             });
         }
         self.config.record_bounds.validate_record(record)?;
-        let Some(buf) = &mut self.active_merge_records else {
+        let fast_prefix = self.comparator.primary_fast_prefix();
+        let Some(arena) = &mut self.active_merge_arena else {
             return Err(CoblangError::SortMerge {
                 message: String::from("push_merge_record called before begin_merge_run"),
             });
         };
-        buf.push(record.to_vec());
+        arena.push_record(record, fast_prefix);
         Ok(())
     }
 
@@ -679,32 +984,32 @@ impl SortSession {
         }
     }
 
-    /// Returns the next globally sorted/merged record (`RETURN` verb), or `Ok(None)` at `AT END`.
+    /// Invokes `visitor` on a borrowed slice of the next globally sorted/merged record without allocating a `Vec<u8>` on in-memory runs.
     ///
-    /// Automatically deletes temporary spill files and transitions to [`SortSessionState::Completed`]
-    /// once the final record has been consumed.
+    /// # Arguments
+    ///
+    /// * `visitor` - Closure inspecting or copying the next returned record slice.
     ///
     /// # Errors
     ///
     /// Returns [`CoblangError::SortMerge`] if called before [`Self::finish_input`], after [`Self::abort`],
     /// or on corrupted spill frames, or [`CoblangError::Io`] on spill read failure.
-    pub fn return_next(&mut self) -> Result<Option<Vec<u8>>> {
+    pub fn return_next_with<R>(&mut self, visitor: impl FnOnce(&[u8]) -> R) -> Result<Option<R>> {
         match self.state {
             SortSessionState::ReturningOutput => {
                 if let Some(cursor) = &mut self.merge_cursor {
                     if let Some(rec) = cursor.next_record(&self.comparator)? {
-                        return Ok(Some(rec));
+                        return Ok(Some(visitor(&rec)));
                     }
                     self.cleanup_spill_artifacts();
                     self.state = SortSessionState::Completed;
                     Ok(None)
-                } else if let Some(rec) = self.in_memory_records.get(self.in_memory_cursor).cloned()
-                {
+                } else if let Some(rec) = self.in_memory_arena.get_record(self.in_memory_cursor) {
+                    let out = visitor(rec);
                     self.in_memory_cursor += 1;
-                    Ok(Some(rec))
+                    Ok(Some(out))
                 } else {
-                    self.in_memory_records.clear();
-                    self.in_memory_bytes = 0;
+                    self.in_memory_arena = RecordArena::new();
                     self.state = SortSessionState::Completed;
                     Ok(None)
                 }
@@ -716,6 +1021,19 @@ impl SortSession {
                 message: format!("cannot RETURN record in session state {:?}", self.state),
             }),
         }
+    }
+
+    /// Returns the next globally sorted/merged record (`RETURN` verb), or `Ok(None)` at `AT END`.
+    ///
+    /// Automatically deletes temporary spill files and transitions to [`SortSessionState::Completed`]
+    /// once the final record has been consumed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::SortMerge`] if called before [`Self::finish_input`], after [`Self::abort`],
+    /// or on corrupted spill frames, or [`CoblangError::Io`] on spill read failure.
+    pub fn return_next(&mut self) -> Result<Option<Vec<u8>>> {
+        self.return_next_with(<[u8]>::to_vec)
     }
 
     /// Drains all remaining sorted/merged records from [`SortSessionState::ReturningOutput`] into a vector.
@@ -731,38 +1049,33 @@ impl SortSession {
         Ok(out)
     }
 
-    /// Sorts `self.in_memory_records` using stable sort for `InOrder` and unstable sort for `Arbitrary`.
+    /// Sorts `self.in_memory_arena` using `key_prefix_be` fast-path and `seq_order` tie-breaking.
     fn sort_in_memory_buffer(&mut self) {
-        let cmp = &self.comparator;
-        if cmp.duplicates_order().is_in_order() {
-            self.in_memory_records
-                .sort_by(|lhs, rhs| cmp.compare_records(lhs, rhs));
-        } else {
-            self.in_memory_records
-                .sort_unstable_by(|lhs, rhs| cmp.compare_records(lhs, rhs));
-        }
+        self.in_memory_arena.sort_entries(&self.comparator);
     }
 
-    /// Sorts `self.in_memory_records` and writes them out to a new numbered spill file.
+    /// Sorts `self.in_memory_arena` and writes its ordered slices out to a new numbered spill file.
     fn spill_in_memory_run(&mut self) -> Result<()> {
         self.sort_in_memory_buffer();
         self.ensure_session_dir()?;
         let path = self.allocate_spill_path();
-        let records = core::mem::take(&mut self.in_memory_records);
-        self.in_memory_bytes = 0;
-        write_run_file(&path, &records)?;
+        write_arena_run_file(&path, &self.in_memory_arena)?;
+        self.in_memory_arena.clear();
         self.spill_files.push(path);
         self.total_spilled_runs += 1;
         Ok(())
     }
 
-    /// Flushes `self.active_merge_records` (if open) to a numbered spill file.
+    /// Flushes `self.active_merge_arena` (if open) to a numbered spill file.
     fn finish_active_merge_run(&mut self) -> Result<()> {
-        if let Some(mut records) = self.active_merge_records.take() {
-            records.sort_by(|lhs, rhs| self.comparator.compare_records(lhs, rhs));
+        if let Some(mut arena) = self.active_merge_arena.take() {
+            arena.sort_entries_with_order(
+                &self.comparator,
+                crate::comparator::DuplicatesOrder::InOrder,
+            );
             self.ensure_session_dir()?;
             let path = self.allocate_spill_path();
-            write_run_file(&path, &records)?;
+            write_arena_run_file(&path, &arena)?;
             self.spill_files.push(path);
             self.total_spilled_runs += 1;
         }
@@ -1028,19 +1341,19 @@ fn read_next_from_slot(
         .map_or(Ok(None), |reader| read_run_record(reader, bounds))
 }
 
-/// Encodes `records` with `SPILL_MAGIC` header, length-prefixed frames, and `0_u32` EOF sentinel,
+/// Encodes `arena`'s sorted records with `SPILL_MAGIC` header, length-prefixed frames, and `0_u32` EOF sentinel,
 /// writing the buffer to `path`.
 ///
 /// # Arguments
 ///
 /// * `path` - Destination spill file path.
-/// * `records` - Ordered records to persist.
-fn write_run_file(path: &Path, records: &[Vec<u8>]) -> Result<()> {
-    let total_payload: usize = records.iter().map(|r| 4 + r.len()).sum();
+/// * `arena` - Sorted [`RecordArena`] to persist.
+fn write_arena_run_file(path: &Path, arena: &RecordArena) -> Result<()> {
+    let total_payload = arena.payload_len().saturating_add(arena.len() * 4);
     let mut buf = Vec::with_capacity(SPILL_MAGIC.len() + total_payload + 4);
     buf.extend_from_slice(SPILL_MAGIC);
-    for rec in records {
-        append_framed_record(&mut buf, rec);
+    for &entry in &arena.entries {
+        append_framed_record(&mut buf, arena.record_slice(entry));
     }
     buf.extend_from_slice(&0_u32.to_le_bytes());
     fs::write(path, buf).map_err(CoblangError::from)

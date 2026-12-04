@@ -1895,6 +1895,8 @@ impl<'c> CobolTrimOp<'c, '_> {
 pub enum RtDispatchTarget {
     /// `coblang_rt_move_desc`.
     MoveDesc,
+    /// `coblang_rt_edit_i128_fast`.
+    EditI128Fast,
     /// `coblang_rt_disp_begin`.
     DispBegin,
     /// `coblang_rt_disp_push_raw`.
@@ -1973,6 +1975,8 @@ pub enum RtDispatchTarget {
     UnstrFinish,
     /// `coblang_rt_unstr_tally_delta`.
     UnstrTallyDelta,
+    /// `coblang_rt_unstring_byte_fast`.
+    UnstrByteFast,
     /// `coblang_rt_insp_begin`.
     InspBegin,
     /// `coblang_rt_insp_clear_win`.
@@ -2073,6 +2077,10 @@ pub enum RtDispatchTarget {
     SortReturn,
     /// `coblang_rt_sort_end`.
     SortEnd,
+    /// `coblang_rt_sort_pump_using_connector`.
+    SortPumpUsingConnector,
+    /// `coblang_rt_sort_drain_giving_connector`.
+    SortDrainGivingConnector,
     /// `coblang_rt_m20_reg_ptr`.
     M20RegPtr,
     /// `coblang_rt_m20_reg_len`.
@@ -2257,6 +2265,7 @@ impl RtDispatchTarget {
     const fn core_or_io_symbol_name(self) -> Option<&'static str> {
         match self {
             Self::MoveDesc => Some("coblang_rt_move_desc"),
+            Self::EditI128Fast => Some("coblang_rt_edit_i128_fast"),
             Self::DispBegin => Some("coblang_rt_disp_begin"),
             Self::DispPushRaw => Some("coblang_rt_disp_push_raw"),
             Self::DispPushField => Some("coblang_rt_disp_push_field"),
@@ -2296,6 +2305,7 @@ impl RtDispatchTarget {
             Self::UnstrStep => Some("coblang_rt_unstr_step"),
             Self::UnstrFinish => Some("coblang_rt_unstr_finish"),
             Self::UnstrTallyDelta => Some("coblang_rt_unstr_tally_delta"),
+            Self::UnstrByteFast => Some("coblang_rt_unstring_byte_fast"),
             Self::InspBegin => Some("coblang_rt_insp_begin"),
             Self::InspClearWin => Some("coblang_rt_insp_clear_win"),
             Self::InspSetWin => Some("coblang_rt_insp_set_win"),
@@ -2346,6 +2356,8 @@ impl RtDispatchTarget {
             Self::SortFinishInput => Some("coblang_rt_sort_finish_input"),
             Self::SortReturn => Some("coblang_rt_sort_return"),
             Self::SortEnd => Some("coblang_rt_sort_end"),
+            Self::SortPumpUsingConnector => Some("coblang_rt_sort_pump_using_connector"),
+            Self::SortDrainGivingConnector => Some("coblang_rt_sort_drain_giving_connector"),
             _ => None,
         }
     }

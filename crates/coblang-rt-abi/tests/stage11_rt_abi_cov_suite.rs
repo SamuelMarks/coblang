@@ -1842,3 +1842,191 @@ fn field_and_m10_abi_slice_and_console_accept_closure() -> Result<()> {
     exercise_m10_console_80col_continuation();
     exercise_m10_console_zoned_and_wrappers()
 }
+
+/// Covers `coblang_rt_edit_i128_fast` positive/negative `i128` formatting and null/malformed pointer guards.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Tests exported C-ABI `coblang_rt_edit_i128_fast` with valid and null pointers."
+)]
+fn phase5_edit_i128_fast_abi_surface_and_guards() -> Result<()> {
+    use coblang_common::{CoblangError, DigitCount, ScaleFactor};
+    use coblang_hir::{BlankZeroSpec, PicEditOp, Signedness};
+    use coblang_pic::{FastNumericEditTemplate, NumericEditConfig};
+    use coblang_rt::coblang_rt_edit_i128_fast;
+
+    let ops = [
+        PicEditOp::FloatingCurrency('$'),
+        PicEditOp::FloatingCurrency('$'),
+        PicEditOp::DigitSlot,
+        PicEditOp::InsertDecimalPoint,
+        PicEditOp::DigitSlot,
+        PicEditOp::DigitSlot,
+        PicEditOp::FixedCreditCr,
+    ];
+    let cfg = NumericEditConfig::standard(
+        DigitCount::try_new(4)?,
+        ScaleFactor::try_new(2)?,
+        Signedness::Signed,
+        BlankZeroSpec::RetainZero,
+    );
+    let wire = FastNumericEditTemplate::try_compile(&ops, cfg)
+        .ok_or_else(|| CoblangError::PictureCodec {
+            picture: String::from("tpl"),
+            message: String::from("tpl"),
+        })?
+        .encode_wire();
+    let mut dst = [0_u8; 8];
+    let neg_v: i128 = -1234;
+    let lo = u64::try_from(neg_v.cast_unsigned() & u128::from(u64::MAX)).unwrap_or(0);
+    let hi = i64::from_ne_bytes(
+        u64::try_from(neg_v.cast_unsigned() >> 64)
+            .unwrap_or(0)
+            .to_ne_bytes(),
+    );
+    // SAFETY: `dst` and `wire` are valid non-overlapping buffers, and null pointers test the explicit guard branches.
+    unsafe {
+        assert_eq!(
+            coblang_rt_edit_i128_fast(
+                lo,
+                hi,
+                0,
+                dst.as_mut_ptr(),
+                dst.len(),
+                wire.as_ptr(),
+                wire.len()
+            ),
+            0
+        );
+        assert_eq!(&dst, b"$12.34CR");
+        assert_eq!(
+            coblang_rt_edit_i128_fast(0, 0, 0, dst.as_mut_ptr(), dst.len(), ptr::null(), 4),
+            -1
+        );
+        assert_eq!(
+            coblang_rt_edit_i128_fast(0, 0, 0, ptr::null_mut(), 8, wire.as_ptr(), wire.len()),
+            -1
+        );
+        let bad = [99_u8; 4];
+        assert_eq!(
+            coblang_rt_edit_i128_fast(
+                0,
+                0,
+                0,
+                dst.as_mut_ptr(),
+                dst.len(),
+                bad.as_ptr(),
+                bad.len()
+            ),
+            -1
+        );
+    }
+    Ok(())
+}
+
+/// Covers Phase 6 `coblang_rt_unstring_byte_fast` and `unstring_byte_fast_checked` outcomes and null guards.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Exercises valid and null-pointer arguments on `coblang_rt_unstring_byte_fast`."
+)]
+fn phase6_unstring_byte_fast_abi_surface_and_guards() {
+    use coblang_rt::coblang_rt_unstring_byte_fast;
+    use coblang_rt::m10_abi::unstring_byte_fast_checked;
+
+    let mut d1 = [b'?'; 8];
+    let mut d2 = [b'?'; 8];
+    let mut d3 = [b'?'; 8];
+    let flags_single = u32::from(b'|') | (0x20_u32 << 8);
+    let flags_all = flags_single | 0x1_0000;
+
+    {
+        let mut slots: [&mut [u8]; 3] = [&mut d1, &mut d2, &mut d3];
+        assert_eq!(
+            unstring_byte_fast_checked(Some(b"ONE|TWO|THREE"), flags_single, &mut slots),
+            0
+        );
+        assert_eq!(
+            unstring_byte_fast_checked(None, flags_single, &mut slots),
+            -1
+        );
+    }
+    assert_eq!(&d1, b"ONE     ");
+    assert_eq!(&d2, b"TWO     ");
+    assert_eq!(&d3, b"THREE   ");
+
+    {
+        let mut slots: [&mut [u8]; 2] = [&mut d1, &mut d2];
+        assert_eq!(
+            unstring_byte_fast_checked(Some(b"A|||B|EXTRA"), flags_all, &mut slots),
+            1
+        );
+    }
+    assert_eq!(&d1, b"A       ");
+    assert_eq!(&d2, b"B       ");
+
+    // Direct C-ABI null/zero-count/null-slot guards.
+    let src = b"X|Y";
+    let mut zero_slot = [0_u8; 0];
+    let bad_ptrs: [*mut u8; 2] = [zero_slot.as_mut_ptr(), ptr::null_mut()];
+    let lens_zero_ok: [usize; 2] = [0, 0];
+    let lens_null_bad: [usize; 2] = [0, 4];
+    // SAFETY: Validated pointer/length combinations testing `dst_count == 0`, null `dst_ptrs`/`dst_lens`, zero-len slot, and null non-zero slot.
+    unsafe {
+        assert_eq!(
+            coblang_rt_unstring_byte_fast(
+                src.as_ptr(),
+                src.len(),
+                flags_single,
+                ptr::null(),
+                ptr::null(),
+                0
+            ),
+            1
+        );
+        assert_eq!(
+            coblang_rt_unstring_byte_fast(
+                src.as_ptr(),
+                src.len(),
+                flags_single,
+                ptr::null(),
+                lens_zero_ok.as_ptr(),
+                2
+            ),
+            -1
+        );
+        assert_eq!(
+            coblang_rt_unstring_byte_fast(
+                src.as_ptr(),
+                src.len(),
+                flags_single,
+                bad_ptrs.as_ptr(),
+                ptr::null(),
+                2
+            ),
+            -1
+        );
+        assert_eq!(
+            coblang_rt_unstring_byte_fast(
+                src.as_ptr(),
+                src.len(),
+                flags_single,
+                bad_ptrs.as_ptr(),
+                lens_zero_ok.as_ptr(),
+                2
+            ),
+            0
+        );
+        assert_eq!(
+            coblang_rt_unstring_byte_fast(
+                src.as_ptr(),
+                src.len(),
+                flags_single,
+                bad_ptrs.as_ptr(),
+                lens_null_bad.as_ptr(),
+                2
+            ),
+            -1
+        );
+    }
+}

@@ -27,6 +27,7 @@ use crate::field_abi::{read_raw_slice, write_raw_slice};
 pub extern "C" fn coblang_rt_disp_flush_env(target_code: i32) -> i32 {
     let target = EnvDisplayTarget::from_abi_code(target_code);
     with_global_runtime(|rt| rt.flush_display_to_env_target(target));
+    crate::fileio_abi::bump_fileio_env_epoch();
     0
 }
 
@@ -999,4 +1000,121 @@ pub fn utf8_refmod_len_checked(bytes: Option<&[u8]>, byte_off: i64, char_count: 
     };
     // SAFETY: Either `s` is readable for `s.len()` bytes, or `ptr` is null which `read_raw_slice` rejects before dereferencing.
     unsafe { coblang_rt_utf8_refmod_len(ptr, len, byte_off, char_count) }
+}
+
+/// Executes a single-call zero-allocation 1-byte-delimited `UNSTRING` into `dst_count` plain
+/// left-justified `Alphanumeric` destination slices (`0` = `Completed`, `1` = `Overflow`, `-1` = null pointer).
+///
+/// `delim_and_flags` bit layout:
+/// - bits `0..8`: 1-byte delimiter character.
+/// - bits `8..16`: destination trailing pad byte (`0x20` ASCII or `0x40` EBCDIC).
+/// - bit `16`: `0` for [`UnstringMatchMode::Single`], `1` for [`UnstringMatchMode::AllRepeated`].
+///
+/// # Arguments
+///
+/// * `src_ptr` - Source character buffer pointer (`src_len == 0` permits null).
+/// * `src_len` - Source byte length.
+/// * `delim_and_flags` - Packed `(delim_byte | (pad_byte << 8) | (is_all << 16))`.
+/// * `dst_ptrs` - Pointer to `dst_count` mutable destination buffer pointers (`dst_count == 0` permits null).
+/// * `dst_lens` - Pointer to `dst_count` destination byte lengths (`dst_count == 0` permits null).
+/// * `dst_count` - Number of `INTO` destination slices.
+///
+/// # Safety
+///
+/// - When `src_len > 0`, `src_ptr` must reference `src_len` readable bytes not aliasing any destination slice.
+/// - When `dst_count > 0`, `dst_ptrs` and `dst_lens` must each reference `dst_count` readable elements, and every `(dst_ptrs[i], dst_lens[i])` with `dst_lens[i] > 0` must reference non-overlapping writable bytes.
+#[expect(
+    unsafe_code,
+    reason = "Audited single-call fast `UNSTRING` C-ABI entrypoint."
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coblang_rt_unstring_byte_fast(
+    src_ptr: *const u8,
+    src_len: usize,
+    delim_and_flags: u32,
+    dst_ptrs: *const *mut u8,
+    dst_lens: *const usize,
+    dst_count: usize,
+) -> i32 {
+    // SAFETY: Validated via `read_raw_slice`.
+    let Ok(src) =
+        (unsafe { read_raw_slice(src_ptr, src_len, "coblang_rt_unstring_byte_fast", "src_ptr") })
+    else {
+        return -1;
+    };
+    if dst_count > 0 && (dst_ptrs.is_null() || dst_lens.is_null()) {
+        return -1;
+    }
+    let (ptrs_slice, lens_slice): (&[*mut u8], &[usize]) = if dst_count == 0 {
+        (&[], &[])
+    } else {
+        // SAFETY: `dst_count > 0` and caller guarantees non-null `dst_ptrs` and `dst_lens` (checked above).
+        unsafe {
+            (
+                core::slice::from_raw_parts(dst_ptrs, dst_count),
+                core::slice::from_raw_parts(dst_lens, dst_count),
+            )
+        }
+    };
+    for (&p, &l) in ptrs_slice.iter().zip(lens_slice.iter()) {
+        if l > 0 && p.is_null() {
+            return -1;
+        }
+    }
+    let delim_byte = (delim_and_flags & 0xFF) as u8;
+    let pad_byte = ((delim_and_flags >> 8) & 0xFF) as u8;
+    let mode = if (delim_and_flags & 0x1_0000) != 0 {
+        UnstringMatchMode::AllRepeated
+    } else {
+        UnstringMatchMode::Single
+    };
+    let mut scanner = coblang_pic::UnstringByteScanner::new(src, delim_byte, mode, pad_byte);
+    for (&p, &l) in ptrs_slice.iter().zip(lens_slice.iter()) {
+        // SAFETY: Validated non-null when `l > 0` above; `write_raw_slice` handles `l == 0` safely.
+        let _ = unsafe { write_raw_slice(p, l, "coblang_rt_unstring_byte_fast", "dst_ptrs[i]") }
+            .map(|dst_buf| scanner.next_into(dst_buf));
+    }
+    scanner.finish().to_abi_code()
+}
+
+/// Safe slice/null-probe wrapper around [`coblang_rt_unstring_byte_fast`].
+///
+/// Passing `src: None` supplies `(null, 1)` to exercise the source null-pointer guard safely.
+///
+/// # Arguments
+///
+/// * `src` - Optional source byte slice (`None` probes `(null, 1)`).
+/// * `delim_and_flags` - Packed `(delim_byte | (pad_byte << 8) | (is_all << 16))`.
+/// * `targets` - Mutable destination slices.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Forwards valid slices or `(null, 1)` sentinel to `coblang_rt_unstring_byte_fast`."
+)]
+pub fn unstring_byte_fast_checked(
+    src: Option<&[u8]>,
+    delim_and_flags: u32,
+    targets: &mut [&mut [u8]],
+) -> i32 {
+    let (s_ptr, s_len) = match src {
+        Some(s) => (s.as_ptr(), s.len()),
+        None => (core::ptr::null(), 1),
+    };
+    let mut ptrs: Vec<*mut u8> = Vec::with_capacity(targets.len());
+    let mut lens: Vec<usize> = Vec::with_capacity(targets.len());
+    for slot in targets.iter_mut() {
+        ptrs.push(slot.as_mut_ptr());
+        lens.push(slot.len());
+    }
+    // SAFETY: `ptrs` and `lens` come from disjoint mutable slices in `targets`, and `s_ptr` is either valid or `(null, 1)`.
+    unsafe {
+        coblang_rt_unstring_byte_fast(
+            s_ptr,
+            s_len,
+            delim_and_flags,
+            ptrs.as_ptr(),
+            lens.as_ptr(),
+            ptrs.len(),
+        )
+    }
 }

@@ -413,3 +413,131 @@ fn store_unstring_slot(slot: &mut UnstringIntoSlot<'_>, token: &[u8], delim: &[u
     }
     Ok(())
 }
+
+/// Completion status of [`unstring_single_delim_alpha_fast`] and [`UnstringByteScanner::finish`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UnstringFastOutcome {
+    /// Entire source slice was consumed (`NOT ON OVERFLOW`).
+    Completed,
+    /// Source started empty (`1 > len`) or unconsumed bytes remained after filling all destinations (`ON OVERFLOW`).
+    Overflow,
+}
+
+impl UnstringFastOutcome {
+    /// Encodes `self` into its C-ABI status integer (`0` = `Completed`, `1` = `Overflow`).
+    #[must_use]
+    pub const fn to_abi_code(self) -> i32 {
+        match self {
+            Self::Completed => 0,
+            Self::Overflow => 1,
+        }
+    }
+}
+
+/// Zero-allocation stateful byte-delimiter scanner for plain left-justified `Alphanumeric` `UNSTRING` targets.
+#[derive(Debug, Clone, Copy)]
+pub struct UnstringByteScanner<'a> {
+    /// Inspected source byte slice.
+    src: &'a [u8],
+    /// Single-byte delimiter character.
+    delim_byte: u8,
+    /// `Single` vs `AllRepeated` delimiter collapse policy.
+    mode: UnstringMatchMode,
+    /// Padding byte (`0x20` ASCII or `0x40` EBCDIC).
+    pad_byte: u8,
+    /// Current 0-based scan offset into `src`.
+    pos: usize,
+    /// `true` when `src` started empty (`initial_ptr = 1 > src.len()`).
+    initial_overflow: bool,
+}
+
+impl<'a> UnstringByteScanner<'a> {
+    /// Creates a new [`UnstringByteScanner`] starting at 1-based position `1` of `src`.
+    ///
+    /// # Arguments
+    ///
+    /// * `src` - Source character byte slice.
+    /// * `delim_byte` - 1-byte delimiter character.
+    /// * `mode` - [`UnstringMatchMode`] (`Single` vs `AllRepeated`).
+    /// * `pad_byte` - Trailing pad byte (`0x20` ASCII or `0x40` EBCDIC).
+    #[must_use]
+    pub const fn new(src: &'a [u8], delim_byte: u8, mode: UnstringMatchMode, pad_byte: u8) -> Self {
+        Self {
+            src,
+            delim_byte,
+            mode,
+            pad_byte,
+            pos: 0,
+            initial_overflow: src.is_empty(),
+        }
+    }
+
+    /// Extracts the next token (if `pos < src.len()`) and writes it left-justified with `pad_byte` into `dst`.
+    ///
+    /// Leaves `dst` untouched once `pos >= src.len()`, matching ISO/IEC 1989:2023 `UNSTRING` General Rules.
+    ///
+    /// # Arguments
+    ///
+    /// * `dst` - Mutable destination `Alphanumeric` storage slice.
+    pub fn next_into(&mut self, dst: &mut [u8]) {
+        if self.pos >= self.src.len() {
+            return;
+        }
+        let rem = self.src.get(self.pos..).unwrap_or(&[]);
+        let (tok, next_pos) = if let Some(rel_idx) = rem.iter().position(|&b| b == self.delim_byte)
+        {
+            let token = rem.get(..rel_idx).unwrap_or(&[]);
+            let mut after_rel = rel_idx + 1;
+            if self.mode == UnstringMatchMode::AllRepeated {
+                while rem.get(after_rel) == Some(&self.delim_byte) {
+                    after_rel += 1;
+                }
+            }
+            (token, self.pos + after_rel)
+        } else {
+            (rem, self.src.len())
+        };
+        let copy_n = tok.len().min(dst.len());
+        let _ = dst
+            .get_mut(..copy_n)
+            .zip(tok.get(..copy_n))
+            .map(|(d_sub, s_sub)| d_sub.copy_from_slice(s_sub));
+        let _ = dst.get_mut(copy_n..).map(|tail| tail.fill(self.pad_byte));
+        self.pos = next_pos;
+    }
+
+    /// Finalizes the scan and returns [`UnstringFastOutcome`].
+    #[must_use]
+    pub const fn finish(self) -> UnstringFastOutcome {
+        if self.initial_overflow || self.pos < self.src.len() {
+            UnstringFastOutcome::Overflow
+        } else {
+            UnstringFastOutcome::Completed
+        }
+    }
+}
+
+/// Executes a single-byte-delimited `UNSTRING` directly into plain left-justified `Alphanumeric` `targets`
+/// with zero heap allocations and zero `RuntimeFieldSpec` decoding.
+///
+/// # Arguments
+///
+/// * `src` - Source character byte slice.
+/// * `delim_byte` - 1-byte delimiter character.
+/// * `mode` - [`UnstringMatchMode`] (`Single` vs `AllRepeated`).
+/// * `pad_byte` - Trailing pad byte (`0x20` ASCII or `0x40` EBCDIC).
+/// * `targets` - Ordered mutable destination `Alphanumeric` slices.
+#[must_use]
+pub fn unstring_single_delim_alpha_fast(
+    src: &[u8],
+    delim_byte: u8,
+    mode: UnstringMatchMode,
+    pad_byte: u8,
+    targets: &mut [&mut [u8]],
+) -> UnstringFastOutcome {
+    let mut scanner = UnstringByteScanner::new(src, delim_byte, mode, pad_byte);
+    for dst in targets {
+        scanner.next_into(dst);
+    }
+    scanner.finish()
+}

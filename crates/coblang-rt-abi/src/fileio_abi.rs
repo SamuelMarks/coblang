@@ -2,13 +2,14 @@
 //! and M15 (`INDEXED` ISAM), including `LINAGE`, `DELETE FILE`, OS `flock` sharing, shell pipes,
 //! `SUPPRESS WHEN`, `FILE STATUS`, and post-I/O `DECLARATIVES` dispatch.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
 use coblang_common::{DigitCount, FileConnectorId, FileStatusCode, FileStatusKind, Result};
@@ -64,6 +65,55 @@ pub const INLINE_FLAG_HAS_NOT_ON: i32 = 1 << 1;
 
 /// Monotonic nonce for temporary pipe staging files and synthetic connector handles.
 static NEXT_PIPE_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic epoch bumped whenever runtime environment variables (`COB_SYNC`, `COB_TRACE_IO`, `IO_*`) change.
+static FILEIO_ENV_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Increments [`FILEIO_ENV_EPOCH`] to invalidate per-connector cached `COB_SYNC` / `COB_TRACE_IO` / `IO_*` flags.
+pub(crate) fn bump_fileio_env_epoch() {
+    let _ = FILEIO_ENV_EPOCH.fetch_add(1, AtomicOrdering::Relaxed);
+}
+
+/// Zero-allocation (for `UnitOwned`) map key identifying a registered COBOL file connector.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ConnectorRegistryKey {
+    /// Unit-scoped connector `(owner_unit, owner_fc)` (`Copy`-cheap, zero heap allocation).
+    UnitOwned {
+        /// Defining compilation unit index.
+        owner_unit: u32,
+        /// Defining connector index within `owner_unit`.
+        owner_fc: u32,
+    },
+    /// Run-unit-wide `FD ... IS EXTERNAL` connector or synthetic diagnostic key.
+    Named(Rc<str>),
+}
+
+impl ConnectorRegistryKey {
+    /// Formats `self` into its diagnostic string representation (`"U:<u>:<f>"` or `"<name>"`).
+    #[must_use]
+    fn to_diag_string(&self) -> String {
+        match self {
+            Self::UnitOwned {
+                owner_unit,
+                owner_fc,
+            } => format!("U:{owner_unit}:{owner_fc}"),
+            Self::Named(s) => String::from(s.as_ref()),
+        }
+    }
+}
+
+/// Epoch-stamped per-connector cache of `COB_TRACE_IO`, `COB_SYNC`, and `IO_<name>` rollback flags.
+#[derive(Debug, Clone, Copy, Default)]
+struct CachedConnectorEnv {
+    /// [`FILEIO_ENV_EPOCH`] value when this cache entry was computed (`0` = stale).
+    epoch: u64,
+    /// Cached `COB_TRACE_IO` / `IO_<name>=trace` flag.
+    trace_io: bool,
+    /// Cached `COB_SYNC` flag.
+    sync_on_write: bool,
+    /// Cached `IO_<name>` `with_rollback != Some(false)` flag.
+    with_rollback: bool,
+}
 
 /// Custom `-fcallfh=<handler>` C-ABI callback signature `(opcode_ptr, fcd_ptr) -> rc`.
 pub type CallfhCallbackFn = unsafe extern "C" fn(*const u8, *mut u8) -> i32;
@@ -266,6 +316,38 @@ struct ManagedConnector {
     closed_with_lock: bool,
     /// Most recent 2-byte [`FileStatusCode`] produced on this connector.
     last_code: FileStatusCode,
+    /// Epoch-stamped cache of `COB_TRACE_IO`, `COB_SYNC`, and `with_rollback` flags.
+    env_cache: Cell<CachedConnectorEnv>,
+    /// Fast latch avoiding repeated `tx_checkpoints` `PathBuf` lookups once marked dirty for the current open session.
+    tx_marked_dirty: Cell<bool>,
+}
+
+impl ManagedConnector {
+    /// Returns current `(trace_io, sync_on_write, with_rollback)` flags, refreshing only when [`FILEIO_ENV_EPOCH`] changed.
+    fn env_flags(&self) -> CachedConnectorEnv {
+        let cur_epoch = FILEIO_ENV_EPOCH.load(AtomicOrdering::Relaxed);
+        let cached = self.env_cache.get();
+        if cached.epoch == cur_epoch {
+            return cached;
+        }
+        let ov = resolve_effective_io_override(&self.spec.file_name, self.active_path.as_deref());
+        let trace_io = ov
+            .trace_io
+            .unwrap_or_else(|| env_flag_enabled(&RuntimeEnvLookup, "COB_TRACE_IO"));
+        let sync_raw = RuntimeEnvLookup.get_var("COB_SYNC");
+        let sync_on_write = env_flag_enabled(&RuntimeEnvLookup, "COB_SYNC")
+            || sync_raw
+                .as_deref()
+                .is_some_and(|v| matches!(v.trim(), "P" | "p" | "S" | "s"));
+        let fresh = CachedConnectorEnv {
+            epoch: cur_epoch,
+            trace_io,
+            sync_on_write,
+            with_rollback: ov.with_rollback != Some(false),
+        };
+        self.env_cache.set(fresh);
+        fresh
+    }
 }
 
 /// Detailed fatal file error payload captured for [`coblang_rt_file_fatal_abort`].
@@ -302,8 +384,8 @@ struct FileIoThreadState {
     locks: FileLockRegistry,
     /// Next monotonic `FileConnectorId` assigned to newly registered connectors.
     next_id: u32,
-    /// Registered connectors keyed by [`WireConnectorIdentity`].
-    connectors: BTreeMap<String, ManagedConnector>,
+    /// Registered connectors keyed by [`ConnectorRegistryKey`].
+    connectors: BTreeMap<ConnectorRegistryKey, ManagedConnector>,
     /// Transactional checkpoints keyed by physical path for `COMMIT` and `ROLLBACK`.
     tx_checkpoints: BTreeMap<PathBuf, TxCheckpoint>,
     /// Active `(owner_unit, proc_start)` declarative frames preventing recursive self-invocation.
@@ -321,7 +403,7 @@ struct FileIoThreadState {
     /// Virtual-memory heap file registry (`CBL_*_VFILE*`).
     vfiles: VirtualFileRegistry,
     /// Lazily materialized `FH--FCD` / `FH--KEYDEF` buffers keyed by connector registry key (`$SET FCDREG`).
-    fh_regs: BTreeMap<String, ConnectorFhRegState>,
+    fh_regs: BTreeMap<ConnectorRegistryKey, ConnectorFhRegState>,
 }
 
 /// Separate thread-local `EXTFH` session state so `-fcallfh` callbacks invoking `EXTFH`
@@ -445,8 +527,18 @@ fn with_fileio_state_mut<R>(f: impl FnOnce(&mut FileIoThreadState) -> R) -> R {
     FILEIO_STATE.with_borrow_mut(|opt| f(opt.get_or_insert_with(FileIoThreadState::new)))
 }
 
+/// Flushes buffered write slabs across all open file connectors without closing them.
+pub fn flush_all_open_connector_buffers() {
+    with_fileio_state_mut(|st| {
+        for conn in st.connectors.values_mut() {
+            flush_connector_buffers(&mut conn.engine);
+        }
+    });
+}
+
 /// Flushes, closes, and clears all open file connectors on `STOP RUN` or `cob_tidy`.
 pub fn close_all_open_connectors() {
+    bump_fileio_env_epoch();
     with_fileio_state_mut(|st| {
         for conn in st.connectors.values_mut() {
             if conn.active_mode.is_some() {
@@ -519,16 +611,22 @@ fn mark_tx_connector_dirty(
     tx_checkpoints: &mut BTreeMap<PathBuf, TxCheckpoint>,
     conn: &ManagedConnector,
 ) {
-    if conn.pipe.is_some() {
+    if conn.tx_marked_dirty.get() || conn.pipe.is_some() || !conn.env_flags().with_rollback {
         return;
     }
-    if let Some(path) = conn.active_path.as_deref().filter(|p| {
-        resolve_effective_io_override(&conn.spec.file_name, Some(p)).with_rollback != Some(false)
-    }) && let Some(cp) = tx_checkpoints.get_mut(path)
+    if let Some(path) = conn.active_path.as_deref()
+        && let Some(cp) = tx_checkpoints.get_mut(path)
     {
-        cp.dirty = true;
-        cp.dirty_file_name = Some(conn.spec.file_name.clone());
-        cp.dirty_mode = conn.active_mode.unwrap_or(OpenMode::Io);
+        let mode = conn.active_mode.unwrap_or(OpenMode::Io);
+        if !cp.dirty
+            || cp.dirty_mode != mode
+            || cp.dirty_file_name.as_deref() != Some(conn.spec.file_name.as_str())
+        {
+            cp.dirty = true;
+            cp.dirty_file_name = Some(conn.spec.file_name.clone());
+            cp.dirty_mode = mode;
+        }
+        conn.tx_marked_dirty.set(true);
     }
 }
 
@@ -537,6 +635,7 @@ fn commit_all_active_connectors() {
     with_fileio_state_mut(|st| {
         let locks = st.locks.clone();
         for conn in st.connectors.values_mut() {
+            conn.tx_marked_dirty.set(false);
             flush_connector_buffers(&mut conn.engine);
             if conn.pipe.is_none()
                 && let Some(p) = &conn.active_path
@@ -573,6 +672,9 @@ type DirtyRollbackEntry = (PathBuf, Option<Vec<u8>>, String, OpenMode);
 /// Restores dirty transactional files to their last committed snapshot and releases all record locks.
 fn rollback_all_active_connectors() {
     with_fileio_state_mut(|st| {
+        for conn in st.connectors.values() {
+            conn.tx_marked_dirty.set(false);
+        }
         let dirty_paths: Vec<DirtyRollbackEntry> = st
             .tx_checkpoints
             .iter_mut()
@@ -585,7 +687,7 @@ fn rollback_all_active_connectors() {
             .collect();
 
         for (path, committed, dirty_fname, dirty_mode) in dirty_paths {
-            let mut open_keys: Vec<(String, OpenMode)> = Vec::new();
+            let mut open_keys: Vec<(ConnectorRegistryKey, OpenMode)> = Vec::new();
             for (k, conn) in &mut st.connectors {
                 if let Some(m) = conn.active_mode
                     && conn.pipe.is_none()
@@ -1156,6 +1258,7 @@ pub unsafe extern "C" fn coblang_rt_file_open(
                 // SAFETY: `fh_reg.fcd_buf` is a pinned 216-byte `FCD3` block and `dyn_opt` spans valid caller bytes.
                 let code =
                     unsafe { dispatch_callfh_open(callfh, conn, fh_reg, dyn_opt, mode, opt_code) };
+                conn.tx_marked_dirty.set(false);
                 conn.last_code = code;
                 maybe_trace_open(conn, mode, code);
                 (key, conn.spec.file_name.clone(), None, None, code)
@@ -1173,6 +1276,7 @@ pub unsafe extern "C" fn coblang_rt_file_open(
                     &locks,
                     &mut out_lc,
                 );
+                conn.tx_marked_dirty.set(false);
                 conn.last_code = code;
                 maybe_trace_open(conn, mode, code);
                 let raw_mf = if conn.ext.dialect == FileDialectProfile::MicroFocus
@@ -2041,6 +2145,56 @@ pub unsafe extern "C" fn coblang_rt_file_unlock(
     })
 }
 
+/// Parses the [`ConnectorRegistryKey`] header (`"CBFC"` + identity tag) from `spec_bytes` without decoding the full wire spec.
+///
+/// # Arguments
+///
+/// * `spec_bytes` - Raw `FileConnectorWireSpec` byte slice.
+fn peek_wire_registry_key(spec_bytes: &[u8]) -> Result<ConnectorRegistryKey> {
+    if spec_bytes.get(..4) != Some(b"CBFC") {
+        return Err(coblang_common::CoblangError::InvalidDomainValue {
+            domain_type: "FileConnectorWireSpec",
+            value: spec_bytes.len().to_string(),
+            reason: String::from("missing CBFC wire header"),
+        });
+    }
+    let invalid = || coblang_common::CoblangError::InvalidDomainValue {
+        domain_type: "FileConnectorWireSpec",
+        value: spec_bytes.len().to_string(),
+        reason: String::from("truncated or invalid connector identity header"),
+    };
+    match spec_bytes.get(4).copied().ok_or_else(invalid)? {
+        0 => {
+            let u_bytes: [u8; 4] = spec_bytes
+                .get(5..9)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(invalid)?;
+            let f_bytes: [u8; 4] = spec_bytes
+                .get(9..13)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(invalid)?;
+            Ok(ConnectorRegistryKey::UnitOwned {
+                owner_unit: u32::from_le_bytes(u_bytes),
+                owner_fc: u32::from_le_bytes(f_bytes),
+            })
+        }
+        1 => {
+            let len_bytes: [u8; 2] = spec_bytes
+                .get(5..7)
+                .and_then(|s| s.try_into().ok())
+                .ok_or_else(invalid)?;
+            let nlen = usize::from(u16::from_le_bytes(len_bytes));
+            let end = 7 + nlen;
+            let raw_name = spec_bytes.get(7..end).ok_or_else(invalid)?;
+            let name_str = core::str::from_utf8(raw_name).map_err(|_| invalid())?;
+            Ok(ConnectorRegistryKey::Named(Rc::from(format!(
+                "E:{name_str}"
+            ))))
+        }
+        _ => Err(invalid()),
+    }
+}
+
 /// Lazily registers a [`ManagedConnector`] in `connectors` if not already present, returning its key and mutable reference.
 ///
 /// # Arguments
@@ -2050,22 +2204,17 @@ pub unsafe extern "C" fn coblang_rt_file_unlock(
 /// * `locks` - Shared intra-process [`FileLockRegistry`].
 /// * `spec_bytes` - Serialized [`FileConnectorWireSpec`].
 fn ensure_connector_registered<'a>(
-    connectors: &'a mut BTreeMap<String, ManagedConnector>,
+    connectors: &'a mut BTreeMap<ConnectorRegistryKey, ManagedConnector>,
     next_id: &mut u32,
     locks: &FileLockRegistry,
     spec_bytes: &[u8],
-) -> Result<(String, &'a mut ManagedConnector)> {
-    let (spec, ext, pk_ovr, alt_ovrs) = decode_file_connector_spec_with_key_col(spec_bytes)?;
-    let key = match &spec.identity {
-        WireConnectorIdentity::UnitOwned {
-            owner_unit,
-            owner_fc,
-        } => format!("U:{owner_unit}:{owner_fc}"),
-        WireConnectorIdentity::External(name) => format!("E:{name}"),
-    };
+) -> Result<(ConnectorRegistryKey, &'a mut ManagedConnector)> {
+    let key = peek_wire_registry_key(spec_bytes)?;
     let conn = match connectors.entry(key.clone()) {
         std::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
         std::collections::btree_map::Entry::Vacant(v) => {
+            let (spec, ext, pk_ovr, alt_ovrs) =
+                decode_file_connector_spec_with_key_col(spec_bytes)?;
             let lock_id = FileConnectorId::new(*next_id);
             *next_id = next_id.saturating_add(1);
             let engine = if spec.organization == HirFileOrganization::Indexed {
@@ -2087,6 +2236,8 @@ fn ensure_connector_registered<'a>(
                 pipe: None,
                 closed_with_lock: false,
                 last_code: FileStatusKind::Success00.code(),
+                env_cache: Cell::new(CachedConnectorEnv::default()),
+                tx_marked_dirty: Cell::new(false),
             })
         }
     };
@@ -2303,13 +2454,13 @@ fn build_initial_fh_reg_state(conn: &ManagedConnector, rec_addr: u64) -> Connect
 /// * `conn` - Registered connector.
 /// * `rec_addr` - Optional caller record buffer address (`0` to leave unchanged).
 fn ensure_connector_fh_reg<'a>(
-    fh_regs: &'a mut BTreeMap<String, ConnectorFhRegState>,
-    key: &str,
+    fh_regs: &'a mut BTreeMap<ConnectorRegistryKey, ConnectorFhRegState>,
+    key: &ConnectorRegistryKey,
     conn: &ManagedConnector,
     rec_addr: u64,
 ) -> &'a mut ConnectorFhRegState {
     let state = fh_regs
-        .entry(String::from(key))
+        .entry(key.clone())
         .or_insert_with(|| build_initial_fh_reg_state(conn, rec_addr));
     if rec_addr != 0 {
         fcd_put_bytes(&mut state.fcd_buf, 152, &rec_addr.to_ne_bytes());
@@ -3487,6 +3638,7 @@ fn finalize_open_attempt(
         conn.active_path = Some(resolved_path);
         conn.os_locks = held_locks;
         conn.pipe = pipe_opt;
+        conn.env_cache.set(CachedConnectorEnv::default());
         if let ConnectorEngine::Sequential(seq) = &conn.engine
             && let Some(lc) = seq.linage_counter()
         {
@@ -4455,10 +4607,9 @@ fn execute_read_on_connector(
             if read_kind != 0 {
                 return FileStatusKind::ReadWrongOpenMode47.code();
             }
-            let res = ls.read_next();
-            if let Some(bytes) = &res.record {
-                copy_record_into_fd(rec_buf, bytes, pad);
-                *out_len = i64::try_from(res.actual_len.unwrap_or(bytes.len())).unwrap_or(0);
+            let res = ls.read_next_into(rec_buf);
+            if let Some(len) = res.actual_len {
+                *out_len = i64::try_from(len).unwrap_or(0);
             }
             res.status
         }
@@ -4716,10 +4867,13 @@ fn execute_write_on_connector(
         ConnectorEngine::Indexed(isam) => execute_isam_write(isam, rec_slice),
     };
     if is_status_success(status) {
+        if conn.pipe.is_some() || conn.spec.sharing_mode.is_some() {
+            flush_connector_buffers(&mut conn.engine);
+        }
         if let Some(pipe) = &mut conn.pipe {
             sync_pipe_attachment(pipe);
         }
-        maybe_sync_connector(&mut conn.engine);
+        maybe_sync_connector(conn);
     }
     status
 }
@@ -4728,28 +4882,12 @@ fn execute_write_on_connector(
 ///
 /// # Arguments
 ///
-/// * `engine` - Active [`ConnectorEngine`].
-fn maybe_sync_connector(engine: &mut ConnectorEngine) {
-    let sync_raw = RuntimeEnvLookup.get_var("COB_SYNC");
-    let sync_on = env_flag_enabled(&RuntimeEnvLookup, "COB_SYNC")
-        || sync_raw
-            .as_deref()
-            .is_some_and(|v| matches!(v.trim(), "P" | "p" | "S" | "s"));
-    if !sync_on {
+/// * `conn` - Active [`ManagedConnector`].
+fn maybe_sync_connector(conn: &mut ManagedConnector) {
+    if !conn.env_flags().sync_on_write {
         return;
     }
-    match engine {
-        ConnectorEngine::Sequential(seq) => {
-            let _ = seq.sync_flush();
-        }
-        ConnectorEngine::LineSequential(ls) => {
-            let _ = ls.sync_flush();
-        }
-        ConnectorEngine::Relative(rel) => {
-            let _ = rel.sync_flush();
-        }
-        ConnectorEngine::Indexed(_) => {}
-    }
+    flush_connector_buffers(&mut conn.engine);
 }
 
 /// Executes `WRITE` on an [`IsamRuntimeAdapter`].
@@ -4797,7 +4935,7 @@ fn execute_rewrite_on_connector(
         },
     };
     if is_status_success(status) {
-        maybe_sync_connector(&mut conn.engine);
+        maybe_sync_connector(conn);
     }
     status
 }
@@ -4838,7 +4976,7 @@ fn execute_delete_on_connector(
         }
     };
     if is_status_success(status) {
-        maybe_sync_connector(&mut conn.engine);
+        maybe_sync_connector(conn);
     }
     status
 }
@@ -5160,12 +5298,11 @@ fn extract_segments_from_record(kspec: &KeySpec, record: &[u8]) -> Vec<u8> {
 /// * `pad_byte` - Pad byte (`b' '` by default).
 fn copy_record_into_fd(dst: &mut [u8], src: &[u8], pad_byte: u8) {
     let n = src.len().min(dst.len());
-    for (d, &s) in dst.iter_mut().zip(src.iter().take(n)) {
-        *d = s;
-    }
-    for d in dst.iter_mut().skip(n) {
-        *d = pad_byte;
-    }
+    let _ = dst
+        .get_mut(..n)
+        .zip(src.get(..n))
+        .map(|(d, s)| d.copy_from_slice(s));
+    let _ = dst.get_mut(n..).map(|tail| tail.fill(pad_byte));
 }
 
 /// Writes 2 ASCII status bytes into `status_ptr` when non-null.
@@ -5197,7 +5334,11 @@ unsafe fn store_status_if_present(status_ptr: *mut u8, code: FileStatusCode) {
 /// * `st` - Thread file state.
 /// * `conn_key` - Connector registry key.
 /// * `code` - Fatal [`FileStatusCode`].
-fn record_fatal_error(st: &mut FileIoThreadState, conn_key: &str, code: FileStatusCode) {
+fn record_fatal_error(
+    st: &mut FileIoThreadState,
+    conn_key: &ConnectorRegistryKey,
+    code: FileStatusCode,
+) {
     let verb_name = with_global_runtime(|rt| {
         let raw = rt.exceptions().exception_statement_31();
         String::from(String::from_utf8_lossy(&raw).trim())
@@ -5211,7 +5352,7 @@ fn record_fatal_error(st: &mut FileIoThreadState, conn_key: &str, code: FileStat
                 conn.ext.has_source_location,
             )
         } else {
-            (String::from(conn_key), String::from("''"), None, false)
+            (conn_key.to_diag_string(), String::from("''"), None, false)
         };
     st.last_fatal = Some(FatalFileError {
         file_name,
@@ -5242,7 +5383,7 @@ fn record_fatal_error(st: &mut FileIoThreadState, conn_key: &str, code: FileStat
 )]
 fn finalize_post_io(
     st: &mut FileIoThreadState,
-    conn_key: &str,
+    conn_key: &ConnectorRegistryKey,
     code: FileStatusCode,
     effective_mode: Option<OpenMode>,
     verb_flavor: i32,
@@ -5253,13 +5394,15 @@ fn finalize_post_io(
 ) -> i32 {
     let has_on = (inline_flags & INLINE_FLAG_HAS_ON) != 0;
     let has_not_on = (inline_flags & INLINE_FLAG_HAS_NOT_ON) != 0;
-    let file_name = st
-        .connectors
-        .get(conn_key)
-        .map_or_else(|| String::from(conn_key), |c| c.spec.file_name.clone());
-    if *code.as_bytes() != *b"00" {
-        crate::m13_abi::record_io_exception_status(*code.as_bytes(), &file_name, !has_status_item);
-    }
+    let non_zero_name = (*code.as_bytes() != *b"00").then(|| {
+        let fname = st
+            .connectors
+            .get(conn_key)
+            .map_or_else(|| conn_key.to_diag_string(), |c| c.spec.file_name.clone());
+        crate::m13_abi::record_io_exception_status(*code.as_bytes(), &fname, !has_status_item);
+        fname
+    });
+    let file_name_ref = non_zero_name.as_deref().unwrap_or("");
 
     if verb_flavor == 4 {
         return if code == FileStatusKind::Success00.code() {
@@ -5298,7 +5441,7 @@ fn finalize_post_io(
         },
     };
 
-    match resolve_post_io_action(&file_name, kind, handlers) {
+    match resolve_post_io_action(file_name_ref, kind, handlers) {
         Ok(PostIoDispatch::NormalCompletion) => match verb_flavor {
             1 if has_not_on => POST_IO_FIRE_NOT_AT_END,
             2 if has_not_on => POST_IO_FIRE_NOT_INVALID_KEY,
@@ -5697,9 +5840,7 @@ pub extern "C" fn CBL_CLOSE_VFILE(heap_id: u32) -> i32 {
 ///
 /// * `conn` - Active or opening [`ManagedConnector`].
 fn is_connector_trace_enabled(conn: &ManagedConnector) -> bool {
-    let ov = resolve_effective_io_override(&conn.spec.file_name, conn.active_path.as_deref());
-    ov.trace_io
-        .unwrap_or_else(|| env_flag_enabled(&RuntimeEnvLookup, "COB_TRACE_IO"))
+    conn.env_flags().trace_io
 }
 
 /// Appends formatted `COB_TRACE_IO` text to `COB_TRACE_FILE` (or `stderr` when unset).
@@ -7056,6 +7197,8 @@ fn finish_extfh_open_session(
             pipe: None,
             closed_with_lock: false,
             last_code: FileStatusKind::Success00.code(),
+            env_cache: Cell::new(CachedConnectorEnv::default()),
+            tx_marked_dirty: Cell::new(false),
         };
         let mut dummy_lc = None;
         let code = execute_open_on_connector(
@@ -7385,6 +7528,292 @@ fn extract_extfh_key_from_record(
         out.truncate(usize::from(eff_len));
     }
     Some(out)
+}
+
+/// Pumps all sequential records from an already-open `USING` connector directly into `sess`.
+///
+/// Returns `0` at normal `AT END` / absorbed status, `16` on `SORT-RETURN` session failure,
+/// or `-1` when an unhandled file error requires [`coblang_rt_file_fatal_abort`].
+///
+/// # Arguments
+///
+/// * `spec_bytes` - Validated `FileConnectorWireSpec` bytes for the open `USING` connector.
+/// * `rec_buf` - Mutable `FD` record buffer receiving each read record.
+/// * `status_ptr` - Optional 2-byte `FILE STATUS` destination pointer.
+/// * `sess` - Active `SORT` or `MERGE` session receiving each record.
+///
+/// # Safety
+///
+/// When non-null, `status_ptr` must point to 2 writable bytes.
+#[expect(
+    unsafe_code,
+    reason = "Forwards validated `status_ptr` and `-fcallfh` buffers during bulk `USING` pump."
+)]
+pub(crate) unsafe fn pump_open_connector_into_sort(
+    spec_bytes: &[u8],
+    rec_buf: &mut [u8],
+    status_ptr: *mut u8,
+    sess: &mut coblang_sort::SortSession,
+) -> i32 {
+    with_fileio_state_mut(|st| {
+        let mut checked_reserve = false;
+        loop {
+            st.clear_staging();
+            let mut staged_len = -1_i64;
+            let mut staged_rel = -1_i64;
+            let (key, cur_mode, status_code) = {
+                let Ok((key, conn)) = ensure_connector_registered(
+                    &mut st.connectors,
+                    &mut st.next_id,
+                    &st.locks,
+                    spec_bytes,
+                ) else {
+                    return -1;
+                };
+                if !checked_reserve {
+                    checked_reserve = true;
+                    if sess.can_reserve_input()
+                        && let Some(path) = conn.active_path.as_deref()
+                        && let Ok(meta) = fs::metadata(path)
+                    {
+                        sess.reserve_for_input_bytes(meta.len());
+                    }
+                }
+                let code = if let Some(callfh) = active_callfh_handler() {
+                    let fh_reg = ensure_connector_fh_reg(
+                        &mut st.fh_regs,
+                        &key,
+                        conn,
+                        rec_buf.as_mut_ptr() as usize as u64,
+                    );
+                    // SAFETY: `fh_reg.fcd_buf` is a pinned `FCD3` block and `rec_buf` is valid.
+                    unsafe {
+                        dispatch_callfh_read(
+                            callfh,
+                            conn,
+                            fh_reg,
+                            rec_buf,
+                            0,
+                            0,
+                            None,
+                            0,
+                            &mut staged_len,
+                            &mut staged_rel,
+                        )
+                    }
+                } else {
+                    execute_read_on_connector(
+                        conn,
+                        rec_buf,
+                        0,
+                        0,
+                        None,
+                        0,
+                        ReadLockPolicy::DefaultLock,
+                        &mut staged_len,
+                        &mut staged_rel,
+                    )
+                };
+                conn.last_code = code;
+                maybe_trace_read(conn, 0, 0, None, rec_buf, (staged_len, 0, staged_rel), code);
+                (key, conn.active_mode, code)
+            };
+            st.last_rec_len = staged_len;
+            st.last_rel_key = staged_rel;
+            // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
+            unsafe { store_status_if_present(status_ptr, status_code) };
+            let post_rc = finalize_post_io(
+                st,
+                &key,
+                status_code,
+                cur_mode,
+                1,
+                INLINE_FLAG_HAS_ON,
+                !status_ptr.is_null(),
+                0,
+                false,
+            );
+            if post_rc == POST_IO_FATAL_ABORT {
+                return -1;
+            }
+            if post_rc != POST_IO_CONTINUE || !is_status_success(status_code) {
+                return 0;
+            }
+            let actual = usize::try_from(staged_len.max(0))
+                .unwrap_or(0)
+                .min(rec_buf.len());
+            let raw_rec = rec_buf.get(..actual).unwrap_or(&[]);
+            if crate::sort_abi::release_slice_into_session(sess, raw_rec) != 0 {
+                return 16;
+            }
+        }
+    })
+}
+
+/// Parameters describing the `SD` and `FD` record buffers during [`drain_sort_into_open_connector`].
+pub(crate) struct BulkGivingDrainSpec {
+    /// Mutable `SD` record area pointer (may alias `fd_ptr` under `SAME RECORD AREA`).
+    pub(crate) sd_ptr: *mut u8,
+    /// `SD` record area byte capacity.
+    pub(crate) sd_max_len: usize,
+    /// `SD` pad byte.
+    pub(crate) sd_pad_byte: u8,
+    /// Mutable `FD` record area pointer.
+    pub(crate) fd_ptr: *mut u8,
+    /// Minimum `FD` record byte length (`>= 1`).
+    pub(crate) fd_min_len: usize,
+    /// Maximum `FD` record byte length (`>= fd_min_len`).
+    pub(crate) fd_max_len: usize,
+    /// Whether the target `GIVING` file uses `RECORD IS VARYING`.
+    pub(crate) is_varying: bool,
+    /// Optional 2-byte `FILE STATUS` destination pointer.
+    pub(crate) status_ptr: *mut u8,
+}
+
+/// Writes one returned `SORT`/`MERGE` record `rec` into the open `GIVING` connector `spec_bytes`.
+///
+/// # Arguments
+///
+/// * `st` - Mutable thread-local [`FileIoThreadState`].
+/// * `spec_bytes` - Validated `FileConnectorWireSpec` bytes for the open `GIVING` connector.
+/// * `drain` - [`BulkGivingDrainSpec`] buffer pointers and bounds.
+/// * `rec` - Returned record slice from `SortSession`.
+///
+/// # Safety
+///
+/// Non-null `sd_ptr`, `fd_ptr`, and `status_ptr` in `drain` must be writable for `sd_max_len`, `fd_max_len`, and `2` bytes respectively.
+#[expect(
+    unsafe_code,
+    reason = "Copies returned record into disjointly scoped `sd_ptr`/`fd_ptr` buffers and updates `status_ptr`."
+)]
+unsafe fn drain_single_record_into_connector(
+    st: &mut FileIoThreadState,
+    spec_bytes: &[u8],
+    drain: &BulkGivingDrainSpec,
+    rec: &[u8],
+) -> i32 {
+    if drain.sd_max_len > 0 {
+        // SAFETY: Validated non-null `sd_ptr` for `sd_max_len` bytes; borrow ends immediately.
+        let sd_buf = unsafe { core::slice::from_raw_parts_mut(drain.sd_ptr, drain.sd_max_len) };
+        copy_record_into_fd(sd_buf, rec, drain.sd_pad_byte);
+    }
+    st.clear_staging();
+    let mut staged_rel = -1_i64;
+    let mut staged_lc = -1_i64;
+    let mut reached_eop = false;
+    let (key, cur_mode, status_code) = {
+        let Ok((key, conn)) =
+            ensure_connector_registered(&mut st.connectors, &mut st.next_id, &st.locks, spec_bytes)
+        else {
+            return -1;
+        };
+        let fd_pad = conn.spec.padding_byte;
+        let write_len = if drain.is_varying {
+            rec.len().clamp(drain.fd_min_len, drain.fd_max_len)
+        } else {
+            drain.fd_max_len
+        }
+        .min(drain.fd_max_len);
+        // SAFETY: Validated non-null `fd_ptr` for `fd_max_len >= 1` bytes; disjoint scope from `sd_buf`.
+        let fd_buf = unsafe { core::slice::from_raw_parts_mut(drain.fd_ptr, drain.fd_max_len) };
+        copy_record_into_fd(fd_buf, rec, fd_pad);
+        let write_slice: &[u8] = fd_buf.get(..write_len).unwrap_or(&[]);
+        let code = if let Some(callfh) = active_callfh_handler() {
+            let fh_reg = ensure_connector_fh_reg(
+                &mut st.fh_regs,
+                &key,
+                conn,
+                write_slice.as_ptr() as usize as u64,
+            );
+            // SAFETY: `fh_reg.fcd_buf` is a pinned `FCD3` block and `write_slice` is valid.
+            unsafe {
+                dispatch_callfh_write(callfh, conn, fh_reg, write_slice, 0, 0, 0, &mut staged_rel)
+            }
+        } else {
+            execute_write_on_connector(
+                conn,
+                write_slice,
+                0,
+                0,
+                0,
+                &mut staged_rel,
+                &mut staged_lc,
+                &mut reached_eop,
+            )
+        };
+        conn.last_code = code;
+        maybe_trace_write(conn, write_slice, 0, staged_rel, code);
+        if is_status_success(code) {
+            mark_tx_connector_dirty(&mut st.tx_checkpoints, conn);
+        }
+        (key, conn.active_mode, code)
+    };
+    st.last_rel_key = staged_rel;
+    st.last_linage_counter = staged_lc;
+    // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
+    unsafe { store_status_if_present(drain.status_ptr, status_code) };
+    let post_rc = finalize_post_io(
+        st,
+        &key,
+        status_code,
+        cur_mode,
+        0,
+        0,
+        !drain.status_ptr.is_null(),
+        0,
+        reached_eop,
+    );
+    if post_rc == POST_IO_FATAL_ABORT {
+        -1
+    } else {
+        0
+    }
+}
+
+/// Drains all sorted/merged records from `sess` directly into an already-open `GIVING` connector.
+///
+/// Returns `0` when all records are written, `16` on `SORT-RETURN` session failure,
+/// or `-1` when an unhandled file error requires [`coblang_rt_file_fatal_abort`].
+///
+/// # Arguments
+///
+/// * `spec_bytes` - Validated `FileConnectorWireSpec` bytes for the open `GIVING` connector.
+/// * `drain` - [`BulkGivingDrainSpec`] buffer pointers and bounds.
+/// * `sess` - Active `SORT` or `MERGE` session in `ReturningOutput` state.
+///
+/// # Safety
+///
+/// Non-null `sd_ptr`, `fd_ptr`, and `status_ptr` must be writable for `sd_max_len`, `fd_max_len`, and `2` bytes respectively.
+#[expect(
+    unsafe_code,
+    reason = "Delegates per-record buffer writes to audited `drain_single_record_into_connector`."
+)]
+pub(crate) unsafe fn drain_sort_into_open_connector(
+    spec_bytes: &[u8],
+    drain: &BulkGivingDrainSpec,
+    sess: &mut coblang_sort::SortSession,
+) -> i32 {
+    with_fileio_state_mut(|st| {
+        loop {
+            let mut step_rc = 0_i32;
+            let next_res = sess.return_next_with(|rec| {
+                // SAFETY: Caller upholds `sd_ptr`, `fd_ptr`, and `status_ptr` validity across the drain loop.
+                step_rc = unsafe { drain_single_record_into_connector(st, spec_bytes, drain, rec) };
+            });
+            match next_res {
+                Ok(Some(())) => {
+                    if step_rc != 0 {
+                        return step_rc;
+                    }
+                }
+                Ok(None) => return 0,
+                Err(_) => {
+                    sess.abort();
+                    return 16;
+                }
+            }
+        }
+    })
 }
 
 /// Safe test-only wrappers for integration testing `fileio_abi` from crates with `unsafe_code = "forbid"`.
@@ -8128,6 +8557,7 @@ pub mod test_support {
     pub fn set_os_env(key: &str, val: &str) {
         // SAFETY: Caller holds the global File I/O test mutex serializing environment access.
         unsafe { std::env::set_var(key, val) };
+        super::bump_fileio_env_epoch();
     }
 
     /// Removes OS environment variable `key` under the serialized File I/O test mutex.
@@ -8139,6 +8569,7 @@ pub mod test_support {
     pub fn unset_os_env(key: &str) {
         // SAFETY: Caller holds the global File I/O test mutex serializing environment access.
         unsafe { std::env::remove_var(key) };
+        super::bump_fileio_env_epoch();
     }
 
     /// Temporarily sets OS environment variable `key = val` while running `f`, then restores the prior value.
@@ -8156,6 +8587,7 @@ pub mod test_support {
         let prev = std::env::var_os(key);
         // SAFETY: Caller holds the global File I/O test mutex serializing environment access.
         unsafe { std::env::set_var(key, val) };
+        super::bump_fileio_env_epoch();
         f();
         match prev {
             Some(old) => {
@@ -8167,6 +8599,7 @@ pub mod test_support {
                 unsafe { std::env::remove_var(key) };
             }
         }
+        super::bump_fileio_env_epoch();
     }
 
     /// Pushes a module frame and arms an `EC-I-O` location/statement record for diagnostic tests.
@@ -8297,6 +8730,24 @@ pub mod test_support {
         let _ = std::fs::remove_file(&wg_p);
     }
 
+    /// Exercises orphan transaction-checkpoint rollback cleanup.
+    fn exercise_orphan_tx_rollback_fallback() {
+        let orphan_tx = super::make_temp_pipe_path("orphan-tx");
+        super::with_fileio_state_mut(|st| {
+            st.tx_checkpoints.insert(
+                orphan_tx.clone(),
+                super::TxCheckpoint {
+                    committed_bytes: Some(b"restored".to_vec()),
+                    dirty: true,
+                    dirty_file_name: Some(String::from("__ORPHAN_TX_FILE__")),
+                    dirty_mode: super::OpenMode::Io,
+                },
+            );
+        });
+        super::rollback_all_active_connectors();
+        let _ = std::fs::remove_file(&orphan_tx);
+    }
+
     /// Exercises internal pipe/reader/fatal-note fallback paths that require synthetic fault injection.
     ///
     /// # Arguments
@@ -8308,9 +8759,11 @@ pub mod test_support {
 
         super::with_fileio_state_mut(|st| {
             if note_conn_key.is_empty() {
+                let unmapped =
+                    super::ConnectorRegistryKey::Named(std::rc::Rc::from("__UNMAPPED__"));
                 let _ = super::finalize_post_io(
                     st,
-                    "__UNMAPPED__",
+                    &unmapped,
                     FileStatusKind::PermanentError30.code(),
                     None,
                     0,
@@ -8321,7 +8774,19 @@ pub mod test_support {
                 );
                 return;
             }
-            let _ = st.connectors.get_mut(note_conn_key).map(|conn| {
+            let parsed_key = note_conn_key
+                .strip_prefix("U:")
+                .and_then(|rest| rest.split_once(':'))
+                .and_then(|(u_str, f_str)| {
+                    Some(super::ConnectorRegistryKey::UnitOwned {
+                        owner_unit: u_str.parse().ok()?,
+                        owner_fc: f_str.parse().ok()?,
+                    })
+                })
+                .unwrap_or_else(|| {
+                    super::ConnectorRegistryKey::Named(std::rc::Rc::from(note_conn_key))
+                });
+            let _ = st.connectors.get_mut(&parsed_key).map(|conn| {
                 let orig_opt = conn.spec.optionality;
                 conn.spec.optionality = super::HirFileOptionality::Optional;
                 let mut dummy_lc = None;
@@ -8382,23 +8847,10 @@ pub mod test_support {
                 conn.spec.optionality = orig_opt;
                 conn.pending_diag_note = Some(String::from("libcob: synthetic pre-fatal note"));
             });
-            super::record_fatal_error(st, note_conn_key, FileStatusKind::PermanentError30.code());
+            super::record_fatal_error(st, &parsed_key, FileStatusKind::PermanentError30.code());
         });
 
-        let orphan_tx = super::make_temp_pipe_path("orphan-tx");
-        super::with_fileio_state_mut(|st| {
-            st.tx_checkpoints.insert(
-                orphan_tx.clone(),
-                super::TxCheckpoint {
-                    committed_bytes: Some(b"restored".to_vec()),
-                    dirty: true,
-                    dirty_file_name: Some(String::from("__ORPHAN_TX_FILE__")),
-                    dirty_mode: super::OpenMode::Io,
-                },
-            );
-        });
-        super::rollback_all_active_connectors();
-        let _ = std::fs::remove_file(&orphan_tx);
+        exercise_orphan_tx_rollback_fallback();
     }
 
     /// Acquires an OS advisory `flock` on `path` from an independent file description to test `"61"` contention.

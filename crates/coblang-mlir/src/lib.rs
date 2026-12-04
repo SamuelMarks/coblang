@@ -6,6 +6,8 @@
 pub mod cfg_perform;
 /// MLIR 20 & 23 context initialization and source-span location mapping.
 pub mod context;
+/// Strongly-typed fixed-point IR planner, inline `COMP-3` / `ZonedDecimal` codecs, and `i64`/`i128`/`i256` `ROUNDED` lowering.
+pub mod fast_decimal;
 /// HIR-to-`cobol` MLIR dialect lowering pass.
 pub mod lower_from_hir;
 /// Milestone M10 (`STRING`, `UNSTRING`, `INSPECT`, `TRANSFORM`, `ACCEPT`, `DISPLAY UPON ENVIRONMENT-*`) MLIR lowering.

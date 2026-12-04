@@ -6,8 +6,8 @@ use core::cmp::Ordering;
 use coblang_common::{CoblangError, Result};
 use coblang_decimal::{
     BinaryLayout, Decimal64Bid, Decimal128Bid, FixedDecimal, FloatBinary128, PackedLayout,
-    RoundingMode, ZonedLayout, decode_binary, decode_comp1_ne, decode_comp2_ne, decode_packed,
-    decode_zoned,
+    RoundingMode, SignPlacement, ZonedLayout, decode_binary, decode_comp1_ne, decode_comp2_ne,
+    decode_packed, decode_zoned,
 };
 
 use crate::alphabet::AlphabetTable;
@@ -182,6 +182,152 @@ impl SortKeySpec {
     }
 }
 
+/// Indicates whether a record's precomputed 64-bit primary-key prefix can participate in register comparisons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FastPrefixValidity {
+    /// `key_prefix_be` accurately represents the primary key's leading bytes in big-endian collation order.
+    Valid,
+    /// Record requires full [`SortComparator`] evaluation (non-digit zoned bytes, short record, or unsupported codec).
+    Fallback,
+}
+
+/// Precomputed primary-key prefix extractor accelerating in-memory [`crate::session::RecordArena`] sorting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrimaryKeyFastPrefix {
+    /// Native-ASCII bytewise alphanumeric primary key (`PIC X(n)` or group).
+    NativeAlphanumeric {
+        /// Zero-based byte offset of the primary key.
+        offset: usize,
+        /// Declared byte length of the primary key (`>= 1`).
+        length: usize,
+        /// Space pad byte (`0x20` or `0x40`) for short variable-length records.
+        space_byte: u8,
+        /// Primary key sort direction (`Ascending` or `Descending`).
+        direction: KeyDirection,
+        /// `true` when `keys.len() == 1 && length <= 8` (prefix comparison completely decides key order).
+        exhaustive: bool,
+    },
+    /// Unsigned `USAGE DISPLAY` zoned decimal primary key (`PIC 9(n)`).
+    UnsignedAsciiZoned {
+        /// Zero-based byte offset of the primary key.
+        offset: usize,
+        /// Declared byte length of the primary key (`1..=38`).
+        length: usize,
+        /// Primary key sort direction (`Ascending` or `Descending`).
+        direction: KeyDirection,
+        /// `true` when `keys.len() == 1 && length <= 8` (prefix comparison completely decides key order for valid ASCII digits).
+        exhaustive: bool,
+    },
+    /// Primary key uses custom `ALPHABET`, signed/packed/binary/float/national codec; defer to full comparator.
+    Unsupported,
+}
+
+impl PrimaryKeyFastPrefix {
+    /// Compiles a [`PrimaryKeyFastPrefix`] plan from the primary [`SortKeySpec`], single-key status, and [`AlphabetTable`].
+    ///
+    /// # Arguments
+    ///
+    /// * `primary` - Primary (`keys[0]`) key specification.
+    /// * `is_single_key` - `true` when the `SORT` has exactly one key (`keys.len() == 1`).
+    /// * `alphabet` - Active [`AlphabetTable`].
+    #[must_use]
+    pub fn compile(primary: &SortKeySpec, is_single_key: bool, alphabet: &AlphabetTable) -> Self {
+        match primary.key_type {
+            SortKeyType::Alphanumeric { space_byte } if alphabet.is_native_identity() => {
+                Self::NativeAlphanumeric {
+                    offset: primary.offset,
+                    length: primary.length,
+                    space_byte,
+                    direction: primary.direction,
+                    exhaustive: is_single_key && primary.length <= 8,
+                }
+            }
+            SortKeyType::Zoned(layout) if layout.sign == SignPlacement::Unsigned => {
+                Self::UnsignedAsciiZoned {
+                    offset: primary.offset,
+                    length: primary.length,
+                    direction: primary.direction,
+                    exhaustive: is_single_key && primary.length <= 8,
+                }
+            }
+            SortKeyType::Alphanumeric { .. }
+            | SortKeyType::NationalUtf16Be
+            | SortKeyType::Zoned(_)
+            | SortKeyType::Packed(_)
+            | SortKeyType::Binary(_)
+            | SortKeyType::FloatShort
+            | SortKeyType::FloatLong
+            | SortKeyType::FloatExtended
+            | SortKeyType::FloatDecimal16
+            | SortKeyType::FloatDecimal34 => Self::Unsupported,
+        }
+    }
+
+    /// Returns `true` when an equal `(Valid, Valid)` 8-byte prefix guarantees full key equality across all sort keys.
+    #[must_use]
+    pub const fn is_exhaustive(self) -> bool {
+        match self {
+            Self::NativeAlphanumeric { exhaustive, .. }
+            | Self::UnsignedAsciiZoned { exhaustive, .. } => exhaustive,
+            Self::Unsupported => false,
+        }
+    }
+
+    /// Extracts `(FastPrefixValidity, key_prefix_be)` from `record` in big-endian collation order (`!raw` for `Descending`).
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - Raw released `SD` record payload.
+    #[must_use]
+    pub fn extract(self, record: &[u8]) -> (FastPrefixValidity, u64) {
+        match self {
+            Self::Unsupported => (FastPrefixValidity::Fallback, 0),
+            Self::NativeAlphanumeric {
+                offset,
+                length,
+                space_byte,
+                direction,
+                ..
+            } => {
+                let take_n = length.min(8);
+                let mut bytes = [0_u8; 8];
+                for (pos, dst) in bytes.iter_mut().take(take_n).enumerate() {
+                    *dst = record.get(offset + pos).copied().unwrap_or(space_byte);
+                }
+                let raw = u64::from_be_bytes(bytes);
+                let directed = match direction {
+                    KeyDirection::Ascending => raw,
+                    KeyDirection::Descending => !raw,
+                };
+                (FastPrefixValidity::Valid, directed)
+            }
+            Self::UnsignedAsciiZoned {
+                offset,
+                length,
+                direction,
+                ..
+            } => {
+                let Some(key_slice) = record.get(offset..offset + length) else {
+                    return (FastPrefixValidity::Fallback, 0);
+                };
+                if !key_slice.iter().all(u8::is_ascii_digit) {
+                    return (FastPrefixValidity::Fallback, 0);
+                }
+                let mut bytes = [0_u8; 8];
+                for (dst, &src) in bytes.iter_mut().zip(key_slice.iter()) {
+                    *dst = src;
+                }
+                let raw = u64::from_be_bytes(bytes);
+                let directed = match direction {
+                    KeyDirection::Ascending => raw,
+                    KeyDirection::Descending => !raw,
+                };
+                (FastPrefixValidity::Valid, directed)
+            }
+        }
+    }
+}
+
 /// Multi-key record comparator for COBOL file `SORT`, `MERGE`, and table `SORT`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SortComparator {
@@ -191,6 +337,8 @@ pub struct SortComparator {
     alphabet: AlphabetTable,
     /// Duplicate-key stability policy (`WITH DUPLICATES IN ORDER`).
     duplicates: DuplicatesOrder,
+    /// Precomputed primary-key 64-bit prefix plan for [`crate::session::RecordArena`].
+    fast_prefix: PrimaryKeyFastPrefix,
 }
 
 impl SortComparator {
@@ -210,16 +358,24 @@ impl SortComparator {
         alphabet: AlphabetTable,
         duplicates: DuplicatesOrder,
     ) -> Result<Self> {
-        if keys.is_empty() {
+        let Some((primary, rest)) = keys.split_first() else {
             return Err(CoblangError::SortMerge {
                 message: String::from("SortComparator requires at least one SortKeySpec"),
             });
-        }
+        };
+        let fast_prefix = PrimaryKeyFastPrefix::compile(primary, rest.is_empty(), &alphabet);
         Ok(Self {
             keys,
             alphabet,
             duplicates,
+            fast_prefix,
         })
+    }
+
+    /// Returns the precomputed [`PrimaryKeyFastPrefix`] extractor for this comparator.
+    #[must_use]
+    pub const fn primary_fast_prefix(&self) -> PrimaryKeyFastPrefix {
+        self.fast_prefix
     }
 
     /// Returns the ordered major-to-minor [`SortKeySpec`] slice.

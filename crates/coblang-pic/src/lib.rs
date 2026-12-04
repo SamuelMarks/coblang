@@ -27,7 +27,11 @@ pub use edit_alpha::{
     ascii_to_national_utf16le, format_alphanumeric, format_alphanumeric_edited, format_national,
     format_national_edited,
 };
-pub use edit_numeric::{NumericEditConfig, format_numeric_edited};
+pub use edit_numeric::{
+    DIGIT_PAIRS_100, FastEditSlotOp, FastFloatSymbol, FastNumericEditMaskKind,
+    FastNumericEditTemplate, HardDigitPresence, NumericEditConfig, SuppressFillKind,
+    format_i128_fast_wire, format_numeric_edited,
+};
 pub use initialize::{
     DefaultInitMode, FillerPolicy, InitCategoryMask, InitTargetField, InitializePlan,
     InitializeSpec, ReplacingRule, ValueMode, WithFiller, execute_initialize,
@@ -55,6 +59,7 @@ pub use move_matrix::{
     transcode_to_national_utf16le, transcode_to_utf8,
 };
 pub use string_verbs::{
-    StringDelimiter, StringFlowOutcome, StringSourcePiece, UnstringDelimSpec, UnstringIntoSlot,
-    UnstringMatchMode, execute_string, execute_unstring, normalize_display_operand_bytes,
+    StringDelimiter, StringFlowOutcome, StringSourcePiece, UnstringByteScanner, UnstringDelimSpec,
+    UnstringFastOutcome, UnstringIntoSlot, UnstringMatchMode, execute_string, execute_unstring,
+    normalize_display_operand_bytes, unstring_single_delim_alpha_fast,
 };

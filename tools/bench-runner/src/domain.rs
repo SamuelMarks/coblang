@@ -1,6 +1,6 @@
 //! Strongly-typed domain newtypes, compiler slot enums, and telemetry records for `coblang-bench`.
 
-use coblang_common::{CoblangError, Result};
+use coblang_common::{CoblangError, Result, SpeedupRatioCeiling};
 
 /// Maximum permitted `--warmup` count to keep benchmark runs bounded.
 pub const MAX_WARMUP_RUNS: u32 = 1_000;
@@ -245,6 +245,103 @@ impl Microseconds {
         let whole = hundredths / 100;
         let frac = hundredths % 100;
         format!("{whole}.{frac:02}x")
+    }
+
+    /// Computes the floating-point latency ratio `self / baseline.max(1 us)` without `as` casts.
+    ///
+    /// # Arguments
+    ///
+    /// * `baseline` - Reference compiler duration.
+    #[must_use]
+    pub fn ratio_over(self, baseline: Self) -> f64 {
+        u64_to_f64_lossless_hi_lo(self.0) / u64_to_f64_lossless_hi_lo(baseline.0.max(1))
+    }
+}
+
+/// Converts a `u64` integer into `f64` via exact 32-bit halves without `as` conversions.
+///
+/// # Arguments
+///
+/// * `val` - Unsigned 64-bit integer value.
+#[must_use]
+fn u64_to_f64_lossless_hi_lo(val: u64) -> f64 {
+    let hi = u32::try_from(val >> 32).unwrap_or(0);
+    let lo = u32::try_from(val & 0xFFFF_FFFF).unwrap_or(0);
+    f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
+}
+
+/// Parses a CLI floating-point token into a validated [`SpeedupRatioCeiling`].
+///
+/// # Arguments
+///
+/// * `raw` - Raw floating-point CLI value (e.g. `"1.0"`).
+/// * `flag` - CLI flag name for diagnostic reporting.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidCli`] on syntax failure or [`CoblangError::InvalidDomainValue`] if `<= 0.0` / non-finite.
+pub fn parse_ratio_ceiling_str(raw: &str, flag: &str) -> Result<SpeedupRatioCeiling> {
+    let Ok(parsed) = raw.parse::<f64>() else {
+        return Err(CoblangError::InvalidCli {
+            message: format!("invalid `{flag}` floating-point ratio `{raw}`"),
+        });
+    };
+    SpeedupRatioCeiling::try_new(parsed)
+}
+
+/// Validated non-negative percentage tolerance (`>= 0.0%`) by which `coblang -O3` may exceed `coblang -O2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct O3SlowdownTolerancePct(
+    /// Equivalent `o3 / o2` [`SpeedupRatioCeiling`] (`1.0 + pct / 100.0`).
+    SpeedupRatioCeiling,
+);
+
+impl O3SlowdownTolerancePct {
+    /// Validates `pct >= 0.0` (finite) and converts it into an `o3 / o2` [`SpeedupRatioCeiling`].
+    ///
+    /// # Arguments
+    ///
+    /// * `pct` - Maximum permitted percentage slowdown of `-O3` relative to `-O2` (`>= 0.0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `pct` is `NaN`, infinite, or negative.
+    pub fn try_new(pct: f64) -> Result<Self> {
+        if !pct.is_finite() || pct < 0.0 {
+            return Err(CoblangError::InvalidDomainValue {
+                domain_type: "O3SlowdownTolerancePct",
+                value: pct.to_string(),
+                reason: String::from(
+                    "-O3 vs -O2 slowdown tolerance percentage must be finite and >= 0.0",
+                ),
+            });
+        }
+        let ratio = 1.0 + (pct / 100.0);
+        Ok(Self(SpeedupRatioCeiling::try_new(ratio)?))
+    }
+
+    /// Parses an [`O3SlowdownTolerancePct`] from a CLI percentage token.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Floating-point percentage token (e.g. `"5.0"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] on syntax failure or [`CoblangError::InvalidDomainValue`] if `< 0.0` / non-finite.
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        let Ok(parsed) = raw.parse::<f64>() else {
+            return Err(CoblangError::InvalidCli {
+                message: format!("invalid --require-o3-not-slower-than-o2-pct percentage `{raw}`"),
+            });
+        };
+        Self::try_new(parsed)
+    }
+
+    /// Returns the equivalent `o3 / o2` [`SpeedupRatioCeiling`] (`1.0 + pct / 100.0`).
+    #[must_use]
+    pub const fn ceiling(self) -> SpeedupRatioCeiling {
+        self.0
     }
 }
 

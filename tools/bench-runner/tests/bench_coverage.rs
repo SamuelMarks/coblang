@@ -28,7 +28,8 @@ use coblang_bench_runner::domain::{
     BenchmarkSuiteReport, BenchmarkTimeoutMs, BenchmarkWorkloadRow, ByteSize, CoblangOptSlot,
     CompilerAvailabilityMode, CompilerModeMetrics, GnuOracleKind, MAX_MEASURED_RUNS,
     MAX_TIMEOUT_MS, MAX_WARMUP_RUNS, MIN_TIMEOUT_MS, MeasuredRunCount, Microseconds,
-    OracleSlotState, SampleStats, TableUpdateMode, WarmupCount, WorkloadStem,
+    O3SlowdownTolerancePct, OracleSlotState, SampleStats, TableUpdateMode, WarmupCount,
+    WorkloadStem, parse_ratio_ceiling_str,
 };
 use coblang_bench_runner::hyperfine_json::{parse_hyperfine_json, parse_scaled_u64};
 use coblang_bench_runner::markdown::{
@@ -42,9 +43,9 @@ use coblang_bench_runner::ports::{
 };
 use coblang_bench_runner::runner::{
     BenchmarkCliArgs, format_hyperfine_command, run_benchmark_suite, shell_quote_posix,
-    summarize_version_banner,
+    summarize_version_banner, verify_regression_ratchets,
 };
-use coblang_common::{CoblangError, Result};
+use coblang_common::{CoblangError, Result, SpeedupRatioCeiling};
 
 /// Sample `hyperfine` v2 JSON payload used by virtual filesystem seeds.
 const SAMPLE_HF_V2_JSON: &[u8] = br#"{"results":[{"summary":{"time_wall_clock":{"median":0.020,"stddev":0.001},"memory_peak_resident":{"median":3145728.0}}}]}"#;
@@ -699,6 +700,12 @@ fn cli_parser_and_quoting_helpers_cover_all_branches() -> Result<()> {
             "disabled",
             "--update-mode",
             "print-only",
+            "--max-workload-ratio",
+            "1.0",
+            "--max-total-ratio",
+            "0.95",
+            "--require-o3-not-slower-than-o2-pct",
+            "5.0",
         ]),
         cwd,
     )?;
@@ -728,6 +735,12 @@ fn cli_parser_and_quoting_helpers_cover_all_branches() -> Result<()> {
         &["--cobc-mode", "bad"],
         &["--gcobol-mode", "bad"],
         &["--update-mode", "bad"],
+        &["--max-workload-ratio", "bad"],
+        &["--max-workload-ratio", "0.0"],
+        &["--max-total-ratio", "bad"],
+        &["--max-total-ratio", "-1.0"],
+        &["--require-o3-not-slower-than-o2-pct", "bad"],
+        &["--require-o3-not-slower-than-o2-pct", "-0.5"],
     ] {
         check(
             parse_benchmark_cli(&cli_vec(bad), cwd).is_err(),
@@ -735,6 +748,15 @@ fn cli_parser_and_quoting_helpers_cover_all_branches() -> Result<()> {
         )?;
     }
 
+    exercise_quoting_and_version_banners()
+}
+
+/// Verifies `shell_quote_posix`, `format_hyperfine_command`, and `summarize_version_banner` edge cases.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if any quoting or banner assertion fails.
+fn exercise_quoting_and_version_banners() -> Result<()> {
     check(
         shell_quote_posix("abc/def-1.cob") == "abc/def-1.cob"
             && shell_quote_posix("") == "''"
@@ -811,6 +833,9 @@ fn sample_bench_args() -> Result<BenchmarkCliArgs> {
         cobc_mode: CompilerAvailabilityMode::AutoDetect,
         gcobol_mode: CompilerAvailabilityMode::AutoDetect,
         update_mode: TableUpdateMode::UpdateInPlace,
+        max_workload_ratio: None,
+        max_total_ratio: None,
+        o3_vs_o2_tolerance: None,
     })
 }
 
@@ -1518,5 +1543,237 @@ fn exercise_real_process_runner_and_binary(
             && st_err.code() == Some(1)
             && !ToolSearchEnv::from_process_env().ambient_env.is_empty(),
         "coblang-bench binary exit codes",
+    )
+}
+
+/// Tests `SpeedupRatioCeiling`, `O3SlowdownTolerancePct`, `verify_regression_ratchets`, and mock `cobc`/`gcobol`/`hyperfine` binaries.
+#[test]
+fn regression_ratchets_and_mock_gnu_executables_cover_all_branches() -> Result<()> {
+    let hi_us = Microseconds::from_raw((1_u64 << 33) + 500);
+    check(
+        Microseconds::from_raw(100).ratio_over(Microseconds::ZERO) > 99.0
+            && hi_us.ratio_over(hi_us) > 0.999
+            && parse_ratio_ceiling_str("1.25", "--max-workload-ratio")?.get() > 1.2
+            && parse_ratio_ceiling_str("nope", "--max-workload-ratio").is_err()
+            && parse_ratio_ceiling_str("0.0", "--max-workload-ratio").is_err(),
+        "Microseconds::ratio_over and parse_ratio_ceiling_str",
+    )?;
+
+    let tol0 = O3SlowdownTolerancePct::try_new(0.0)?;
+    let tol5 = O3SlowdownTolerancePct::parse_str("5.0")?;
+    assert_value_traits(&tol0, &tol5)?;
+    check(
+        tol5.ceiling().get() > 1.04
+            && O3SlowdownTolerancePct::try_new(-0.1).is_err()
+            && O3SlowdownTolerancePct::try_new(f64::NAN).is_err()
+            && O3SlowdownTolerancePct::try_new(f64::INFINITY).is_err()
+            && O3SlowdownTolerancePct::parse_str("bad").is_err(),
+        "O3SlowdownTolerancePct validation",
+    )?;
+
+    exercise_ratchet_ceiling_matrix(tol5)?;
+    exercise_mock_gnu_binaries_auto_and_required()
+}
+
+/// Exercises pass and `CoblangError::BenchmarkRegressionExceeded` branches across workload, total, and `-O3 vs -O2` ratchets.
+///
+/// # Arguments
+///
+/// * `tol5` - Validated `5%` `-O3 vs -O2` tolerance.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] on unexpected test outcomes.
+fn exercise_ratchet_ceiling_matrix(tol5: O3SlowdownTolerancePct) -> Result<()> {
+    let mk_metrics = |exec_us: u64| CompilerModeMetrics {
+        compile: SampleStats {
+            median: Microseconds::from_raw(1_000),
+            stddev: Microseconds::from_raw(10),
+            peak_rss: ByteSize::from_raw(1_024),
+        },
+        execution: SampleStats {
+            median: Microseconds::from_raw(exec_us),
+            stddev: Microseconds::from_raw(5),
+            peak_rss: ByteSize::from_raw(1_024),
+        },
+        binary_size: ByteSize::from_raw(4_096),
+    };
+
+    let row_measured = BenchmarkWorkloadRow {
+        stem: WorkloadStem::new("bench_01")?,
+        cobc: OracleSlotState::Measured(mk_metrics(100)),
+        gcobol: OracleSlotState::Measured(mk_metrics(100)),
+        coblang_o2: mk_metrics(80),
+        coblang_o3: mk_metrics(82),
+    };
+    let row_unavail = BenchmarkWorkloadRow {
+        stem: WorkloadStem::new("bench_02")?,
+        cobc: OracleSlotState::Unavailable {
+            reason: String::from("not installed"),
+        },
+        gcobol: OracleSlotState::Unavailable {
+            reason: String::from("not installed"),
+        },
+        coblang_o2: mk_metrics(80),
+        coblang_o3: mk_metrics(90),
+    };
+
+    let mut args = sample_bench_args()?;
+    args.max_workload_ratio = Some(SpeedupRatioCeiling::try_new(1.0)?);
+    args.max_total_ratio = Some(SpeedupRatioCeiling::try_new(1.0)?);
+    args.o3_vs_o2_tolerance = Some(tol5);
+    verify_regression_ratchets(&args, core::slice::from_ref(&row_measured))?;
+
+    // Unavailable oracle slots skip oracle ratio checks; O3 90 vs O2 80 (+12.5%) fails 5% tolerance!
+    check(
+        matches!(
+            verify_regression_ratchets(&args, &[row_measured.clone(), row_unavail]),
+            Err(CoblangError::BenchmarkRegressionExceeded {
+                metric: "o3-vs-o2",
+                ..
+            })
+        ),
+        "o3-vs-o2 regression detected",
+    )?;
+
+    // Workload ceiling exceeded: 0.82 > 0.81 fails on O3; 0.80 > 0.70 fails on O2.
+    args.max_workload_ratio = Some(SpeedupRatioCeiling::try_new(0.81)?);
+    check(
+        matches!(
+            verify_regression_ratchets(&args, core::slice::from_ref(&row_measured)),
+            Err(CoblangError::BenchmarkRegressionExceeded {
+                metric: "workload-ratio",
+                ..
+            })
+        ),
+        "workload-ratio O3 ceiling exceeded",
+    )?;
+    args.max_workload_ratio = None;
+    args.max_total_ratio = Some(SpeedupRatioCeiling::try_new(0.81)?);
+    check(
+        matches!(
+            verify_regression_ratchets(&args, core::slice::from_ref(&row_measured)),
+            Err(CoblangError::BenchmarkRegressionExceeded {
+                metric: "total-ratio",
+                ..
+            })
+        ),
+        "total-ratio ceiling exceeded",
+    )
+}
+
+/// Exercises real mock `coblang`, `cobc`, `gcobol`, and `hyperfine` shell executables across `--gcobol-mode required` and `auto`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] on unexpected filesystem or subprocess errors.
+fn exercise_mock_gnu_binaries_auto_and_required() -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("coblang_bench_mock_gnu_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let bin_dir = tmp.join("bin");
+    let suite_dir = tmp.join("suite");
+    let work_dir = tmp.join("work");
+    std::fs::create_dir_all(&bin_dir)?;
+    std::fs::create_dir_all(&suite_dir)?;
+    std::fs::write(
+        suite_dir.join("bench_01_mock.cob"),
+        b"IDENTIFICATION DIVISION.\n",
+    )?;
+    let md_path = tmp.join("BENCHMARKS.md");
+    std::fs::write(
+        &md_path,
+        format!("# Mock\n{BENCHMARK_TABLE_START}\nold\n{BENCHMARK_TABLE_END}\n"),
+    )?;
+
+    let compiler_script = "#!/bin/sh\n\
+if [ \"$1\" = \"--version\" ]; then echo \"${0##*/} 1.2.3\"; exit 0; fi\n\
+out=\"\"\n\
+while [ $# -gt 0 ]; do\n\
+  if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi\n\
+  shift\n\
+done\n\
+printf '#!/bin/sh\\necho MOCK_OK\\n' > \"$out\"\n\
+/bin/chmod +x \"$out\"\n";
+    let hf_script = "#!/bin/sh\n\
+json=\"\"\n\
+while [ $# -gt 0 ]; do\n\
+  if [ \"$1\" = \"--export-json\" ]; then shift; json=\"$1\"; fi\n\
+  shift\n\
+done\n\
+printf '{\"results\":[{\"summary\":{\"time_wall_clock\":{\"median\":0.010,\"stddev\":0.001},\"memory_peak_resident\":{\"median\":2097152.0}}}]}' > \"$json\"\n";
+
+    for name in ["coblang", "cobc", "gcobol"] {
+        let p = bin_dir.join(name);
+        std::fs::write(&p, compiler_script)?;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let hf_p = bin_dir.join("hyperfine");
+    std::fs::write(&hf_p, hf_script)?;
+    std::fs::set_permissions(&hf_p, std::fs::Permissions::from_mode(0o755))?;
+
+    let env = ToolSearchEnv::from_raw_parts(
+        None,
+        Some(bin_dir.as_os_str()),
+        vec![(String::from("PATH"), bin_dir.display().to_string())],
+    );
+    let fs = StdBenchmarkFs;
+    let proc_runner = StdBenchmarkProcessRunner;
+
+    // 1. Both `--cobc-mode required` and `--gcobol-mode required` -> all 4 columns populated + ratchets pass!
+    let mut args = BenchmarkCliArgs {
+        suite_dir,
+        markdown_out: md_path,
+        json_out: None,
+        work_dir,
+        warmup_runs: WarmupCount::new(0)?,
+        measured_runs: MeasuredRunCount::new(1)?,
+        suite_filter: None,
+        timeout: BenchmarkTimeoutMs::TEN_SECONDS,
+        coblang_bin: None,
+        cobc_bin: None,
+        gcobol_bin: None,
+        hyperfine_bin: None,
+        rt_lib_dir: None,
+        cobc_mode: CompilerAvailabilityMode::Required,
+        gcobol_mode: CompilerAvailabilityMode::Required,
+        update_mode: TableUpdateMode::UpdateInPlace,
+        max_workload_ratio: Some(SpeedupRatioCeiling::try_new(1.5)?),
+        max_total_ratio: Some(SpeedupRatioCeiling::try_new(1.5)?),
+        o3_vs_o2_tolerance: Some(O3SlowdownTolerancePct::try_new(10.0)?),
+    };
+    let rep4 = run_benchmark_suite(&args, &env, &fs, &proc_runner)?;
+    check(
+        rep4.rendered_table.contains("cobc 1.2.3")
+            && rep4.rendered_table.contains("gcobol 1.2.3")
+            && !rep4.rendered_table.contains("N/A"),
+        "4-way mock execution populated all 4 compiler columns",
+    )?;
+
+    // 2. Regression ceiling failure inside `run_benchmark_suite` (`1.000x > 0.500x`).
+    args.max_workload_ratio = Some(SpeedupRatioCeiling::try_new(0.5)?);
+    check(
+        matches!(
+            run_benchmark_suite(&args, &env, &fs, &proc_runner),
+            Err(CoblangError::BenchmarkRegressionExceeded { .. })
+        ),
+        "run_benchmark_suite propagates BenchmarkRegressionExceeded",
+    )?;
+
+    // 3. Remove `gcobol`: `--gcobol-mode required` fails, while `--gcobol-mode auto` marks `gcobol` `N/A`!
+    std::fs::remove_file(bin_dir.join("gcobol"))?;
+    args.max_workload_ratio = Some(SpeedupRatioCeiling::try_new(1.5)?);
+    check(
+        matches!(
+            run_benchmark_suite(&args, &env, &fs, &proc_runner),
+            Err(CoblangError::BenchmarkToolMissing { .. })
+        ),
+        "--gcobol-mode required rejects missing gcobol",
+    )?;
+    args.gcobol_mode = CompilerAvailabilityMode::AutoDetect;
+    let rep_auto = run_benchmark_suite(&args, &env, &fs, &proc_runner)?;
+    std::fs::remove_dir_all(&tmp)?;
+    check(
+        rep_auto.rendered_table.contains("N/A (not installed)"),
+        "--gcobol-mode auto renders N/A when gcobol is absent",
     )
 }

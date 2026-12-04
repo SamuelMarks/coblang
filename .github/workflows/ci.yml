@@ -104,7 +104,7 @@ jobs:
             fi
           fi
           sudo apt-get install -y --no-install-recommends \
-            clang gnucobol "llvm-${VER}-dev" "libclang-${VER}-dev" "libmlir-${VER}-dev" "mlir-${VER}-tools" "libpolly-${VER}-dev" zlib1g-dev libzstd-dev
+            clang gnucobol hyperfine "llvm-${VER}-dev" "libclang-${VER}-dev" "libmlir-${VER}-dev" "mlir-${VER}-tools" "libpolly-${VER}-dev" zlib1g-dev libzstd-dev
           echo "COBLANG_LLVM_VERSION=${VER}" >> "$GITHUB_ENV"
           echo "MLIR_SYS_${VER}0_PREFIX=/usr/lib/llvm-${VER}" >> "$GITHUB_ENV"
           echo "LLVM_SYS_${VER}1_PREFIX=/usr/lib/llvm-${VER}" >> "$GITHUB_ENV"
@@ -158,6 +158,19 @@ jobs:
 
       - name: Run full ported test suite with expectation ratchet
         run: cargo run --locked -p coblang-test-runner --features "llvm-${{ matrix.llvm_version }}" --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet -j 8
+
+      - name: Validate benchmark parity against GNU COBOL (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked -p coblang-scaffold-driver --features "llvm-${{ matrix.llvm_version }}" --bin coblang
+          cargo run --locked -p coblang-bench-runner --bin coblang-bench -- \
+            --coblang-bin target/debug/coblang \
+            --rt-lib-dir target/debug \
+            --warmup 1 \
+            --runs 3 \
+            --cobc-mode required \
+            --gcobol-mode auto \
+            --update-mode print-only
 
   # ---------------------------------------------------------------------------
   # 3. Full 7-Gate Quality Script & 100% Function/Line/Branch Coverage Gate

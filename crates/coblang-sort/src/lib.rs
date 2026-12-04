@@ -9,8 +9,11 @@ pub mod comparator;
 pub mod session;
 
 pub use alphabet::{AlphabetSpecEntry, AlphabetTable};
-pub use comparator::{DuplicatesOrder, KeyDirection, SortComparator, SortKeySpec, SortKeyType};
+pub use comparator::{
+    DuplicatesOrder, FastPrefixValidity, KeyDirection, PrimaryKeyFastPrefix, SortComparator,
+    SortKeySpec, SortKeyType,
+};
 pub use session::{
-    RecordLengthBounds, SortMemoryLimit, SortReturnStatus, SortSession, SortSessionConfig,
-    SortSessionState,
+    ArenaRecordEntry, RecordArena, RecordLengthBounds, SortMemoryLimit, SortReturnStatus,
+    SortSession, SortSessionConfig, SortSessionState,
 };

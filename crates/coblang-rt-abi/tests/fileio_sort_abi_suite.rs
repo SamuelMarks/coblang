@@ -29,8 +29,9 @@ use coblang_rt::{
     },
     sort_abi::{
         SORT_FLAG_DUPLICATES_IN_ORDER, SORT_FLAG_IS_MERGE, SORT_RETURN_ABORTED, SORT_RETURN_AT_END,
-        coblang_rt_sort_begin, coblang_rt_sort_begin_merge_stream, coblang_rt_sort_end,
-        coblang_rt_sort_finish_input, coblang_rt_sort_release, coblang_rt_sort_return,
+        coblang_rt_sort_begin, coblang_rt_sort_begin_merge_stream,
+        coblang_rt_sort_drain_giving_connector, coblang_rt_sort_end, coblang_rt_sort_finish_input,
+        coblang_rt_sort_pump_using_connector, coblang_rt_sort_release, coblang_rt_sort_return,
         reset_all_sort_sessions,
     },
 };
@@ -2659,4 +2660,1009 @@ fn exercise_callfh_rel_dyn_and_custom_cb(rsb_dyn: &[u8]) {
     unsafe {
         let _ = coblang_rt_file_close(rsb_dyn.as_ptr(), rsb_dyn.len(), 0, st.as_mut_ptr(), 1);
     }
+}
+
+/// Covers Phase 7 `coblang_rt_sort_pump_using_connector`, `coblang_rt_sort_drain_giving_connector`,
+/// `peek_wire_registry_key` malformed inputs, and `coblang_rt_m13_set_stmt_loc` fast-path states.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Direct C-ABI test harness calls for Phase 7 bulk sort/fileio entrypoints."
+)]
+fn phase7_bulk_sort_io_registry_and_stmt_loc_abi_coverage() -> Result<()> {
+    let (dir, _g) = fresh_dir("phase7-bulk")?;
+    reset_all_sort_sessions();
+    close_all_open_connectors();
+    set_suppress_fatal_exit_for_tests(true);
+    coblang_rt::m13_abi::reset_m13_state();
+
+    // 1. coblang_rt_m13_set_stmt_loc: unarmed empty -> armed -> loc_len==0 && stmt_len>0 -> armed empty clear!
+    // SAFETY: Null pointers with zero lengths and valid static byte slices satisfy preconditions.
+    unsafe {
+        assert_eq!(
+            coblang_rt::coblang_rt_m13_set_stmt_loc(ptr::null(), 0, ptr::null(), 0),
+            0
+        );
+        let loc_bytes = b"MAIN; P1; 12\tprog.cob";
+        assert_eq!(
+            coblang_rt::coblang_rt_m13_set_stmt_loc(
+                loc_bytes.as_ptr(),
+                loc_bytes.len(),
+                b"READ".as_ptr(),
+                4
+            ),
+            0
+        );
+        assert_eq!(
+            coblang_rt::coblang_rt_m13_set_stmt_loc(ptr::null(), 0, b"WRITE".as_ptr(), 5),
+            0
+        );
+        assert_eq!(
+            coblang_rt::coblang_rt_m13_set_stmt_loc(ptr::null(), 0, ptr::null(), 0),
+            0
+        );
+    }
+
+    // 2. Malformed wire specs for `peek_wire_registry_key` + `UnitOwned::to_diag_string` + `mark_tx_connector_dirty`.
+    exercise_phase7_wire_keys_and_tx_dirty(&dir);
+
+    // 3. Bulk pump & drain pointer guards, empty stack, `sort_return_val != 0`, and full lifecycle matrix.
+    exercise_phase7_bulk_pump_and_drain_guards(&dir);
+    exercise_phase7_bulk_pump_and_drain_lifecycles(&dir)?;
+
+    set_suppress_fatal_exit_for_tests(false);
+    reset_all_sort_sessions();
+    close_all_open_connectors();
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Exercises `peek_wire_registry_key` malformed tags/lengths, `UnitOwned::to_diag_string`, and `mark_tx_connector_dirty`.
+///
+/// # Arguments
+///
+/// * `dir` - Isolated scratch directory.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn exercise_phase7_wire_keys_and_tx_dirty(dir: &std::path::Path) {
+    use coblang_rt::fileio_abi::test_support::exercise_internal_fallbacks;
+
+    let mut st = *b"00";
+    for bad_wire in [
+        &b"BAD"[..],
+        &b"CBFC"[..],
+        &b"CBFC\x00\x01"[..],
+        &b"CBFC\x00\x01\x02\x03\x04\x05"[..],
+        &b"CBFC\x00\x99\x00\x00\x00\x99\x00\x00\x00TRUNC"[..],
+        &b"CBFC\x01\x01"[..],
+        &b"CBFC\x01\x04\x00AB"[..],
+        &b"CBFC\x01\x01\x00\xFF"[..],
+        &b"CBFC\x09"[..],
+    ] {
+        // SAFETY: `bad_wire` and `st` are valid stack slices.
+        unsafe {
+            assert_eq!(
+                coblang_rt_file_close(bad_wire.as_ptr(), bad_wire.len(), 0, st.as_mut_ptr(), 0),
+                POST_IO_FATAL_ABORT
+            );
+        }
+    }
+
+    // Exercises `parsed_key = UnitOwned { 77777, 88888 }` + `ConnectorRegistryKey::UnitOwned::to_diag_string()` and `Named` fallback!
+    exercise_internal_fallbacks("U:77777:88888");
+    exercise_internal_fallbacks("U:77777:bad");
+    exercise_internal_fallbacks("U:bad:bad");
+
+    // Two distinct connector names sharing one path in `Extend` mode to hit `cp.dirty_file_name != Some(...)` in `mark_tx_connector_dirty`.
+    let shared_tx = dir.join("shared_tx.txt");
+    let mut sp_a = base_spec(
+        910,
+        1,
+        HirFileOrganization::LineSequential,
+        &shared_tx.to_string_lossy(),
+    );
+    sp_a.file_name = String::from("FTX-A");
+    sp_a.sharing_mode = Some(coblang_hir::HirFileSharingMode::AllOther);
+    let mut sp_b = base_spec(
+        910,
+        2,
+        HirFileOrganization::LineSequential,
+        &shared_tx.to_string_lossy(),
+    );
+    sp_b.file_name = String::from("FTX-B");
+    sp_b.sharing_mode = Some(coblang_hir::HirFileSharingMode::AllOther);
+    let wb_a = encode_file_connector_spec(&sp_a);
+    let wb_b = encode_file_connector_spec(&sp_b);
+    // SAFETY: `wb_a`, `wb_b`, and `st` are valid buffers; keep both open simultaneously so `cp.dirty` stays true!
+    unsafe {
+        let _ = coblang_rt_file_open(
+            wb_a.as_ptr(),
+            wb_a.len(),
+            ptr::null(),
+            0,
+            3,
+            0,
+            1,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        let _ = coblang_rt_file_open(
+            wb_b.as_ptr(),
+            wb_b.len(),
+            ptr::null(),
+            0,
+            3,
+            0,
+            1,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        let _ = coblang_rt_file_write(
+            wb_a.as_ptr(),
+            wb_a.len(),
+            b"TXLINE01".as_ptr(),
+            8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        let _ = coblang_rt_file_write(
+            wb_b.as_ptr(),
+            wb_b.len(),
+            b"TXLINE02".as_ptr(),
+            8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        let _ = coblang_rt_file_close(wb_a.as_ptr(), wb_a.len(), 0, st.as_mut_ptr(), 0);
+        let _ = coblang_rt_file_close(wb_b.as_ptr(), wb_b.len(), 0, st.as_mut_ptr(), 0);
+    }
+}
+
+/// Exercises null/zero pointer guards and empty-session guards on `coblang_rt_sort_drain_giving_connector`.
+///
+/// # Arguments
+///
+/// * `sp` - Encoded `FileConnectorWireSpec` bytes.
+#[expect(
+    unsafe_code,
+    reason = "Direct C-ABI test harness calls testing null/invalid pointer guards."
+)]
+fn exercise_phase7_drain_pointer_guards(sp: &[u8]) {
+    let mut sd = [b' '; 8];
+    let mut fd = [b' '; 8];
+    let mut st = *b"00";
+    // SAFETY: Validated stack buffers and explicit null-pointer guard combinations.
+    unsafe {
+        assert_eq!(
+            coblang_rt_sort_drain_giving_connector(
+                sp.as_ptr(),
+                sp.len(),
+                ptr::null_mut(),
+                8,
+                0x20,
+                fd.as_mut_ptr(),
+                8,
+                8,
+                0,
+                st.as_mut_ptr(),
+                0
+            ),
+            16
+        );
+        assert_eq!(
+            coblang_rt_sort_drain_giving_connector(
+                sp.as_ptr(),
+                sp.len(),
+                ptr::null_mut(),
+                0,
+                0x20,
+                fd.as_mut_ptr(),
+                0,
+                0,
+                0,
+                st.as_mut_ptr(),
+                0
+            ),
+            16
+        );
+        assert_eq!(
+            coblang_rt_sort_drain_giving_connector(
+                sp.as_ptr(),
+                sp.len(),
+                sd.as_mut_ptr(),
+                8,
+                0x20,
+                ptr::null_mut(),
+                8,
+                8,
+                0,
+                st.as_mut_ptr(),
+                0
+            ),
+            16
+        );
+        assert_eq!(
+            coblang_rt_sort_drain_giving_connector(
+                ptr::null(),
+                4,
+                ptr::null_mut(),
+                0,
+                0x20,
+                fd.as_mut_ptr(),
+                8,
+                8,
+                0,
+                st.as_mut_ptr(),
+                0
+            ),
+            16
+        );
+        assert_eq!(
+            coblang_rt_sort_drain_giving_connector(
+                sp.as_ptr(),
+                sp.len(),
+                sd.as_mut_ptr(),
+                8,
+                0x20,
+                fd.as_mut_ptr(),
+                8,
+                8,
+                0,
+                st.as_mut_ptr(),
+                0
+            ),
+            16
+        );
+    }
+}
+
+/// Exercises `sort_return != 0` early-abort guards on Phase 7 pump and drain C-ABI functions.
+///
+/// # Arguments
+///
+/// * `sp` - Encoded connector wire spec.
+/// * `empty_keys_plan` - Encoded empty-keys sort plan.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn exercise_phase7_sort_return_abort_guards(sp: &[u8], empty_keys_plan: &[u8]) {
+    let mut sd = [b' '; 8];
+    let mut fd = [b' '; 8];
+    let mut st = *b"00";
+    // SAFETY: Validated stack buffers for `sort_return != 0` abort tests.
+    unsafe {
+        assert_eq!(
+            coblang_rt_sort_begin(empty_keys_plan.as_ptr(), empty_keys_plan.len(), 8, 8, 0),
+            0
+        );
+        assert_eq!(
+            coblang_rt_sort_pump_using_connector(
+                sp.as_ptr(),
+                sp.len(),
+                fd.as_mut_ptr(),
+                8,
+                st.as_mut_ptr(),
+                16
+            ),
+            16
+        );
+        assert_eq!(coblang_rt_sort_end(), 16);
+
+        assert_eq!(
+            coblang_rt_sort_begin(empty_keys_plan.as_ptr(), empty_keys_plan.len(), 8, 8, 0),
+            0
+        );
+        assert_eq!(
+            coblang_rt_sort_drain_giving_connector(
+                sp.as_ptr(),
+                sp.len(),
+                sd.as_mut_ptr(),
+                8,
+                0x20,
+                fd.as_mut_ptr(),
+                8,
+                8,
+                0,
+                st.as_mut_ptr(),
+                16
+            ),
+            16
+        );
+        assert_eq!(coblang_rt_sort_end(), 16);
+    }
+}
+
+/// Exercises null/zero pointer guards, empty-session guards, `sort_return != 0`, and invalid plan specs on Phase 7 sort ABI functions.
+///
+/// # Arguments
+///
+/// * `dir` - Isolated scratch directory.
+#[expect(
+    unsafe_code,
+    reason = "Direct C-ABI test harness calls testing null/invalid pointer guards."
+)]
+fn exercise_phase7_bulk_pump_and_drain_guards(dir: &std::path::Path) {
+    let dummy_path = dir.join("guard.txt");
+    let sp = encode_file_connector_spec(&base_spec(
+        911,
+        1,
+        HirFileOrganization::LineSequential,
+        &dummy_path.to_string_lossy(),
+    ));
+    let mut st = *b"00";
+
+    let empty_keys_plan = encode_table_sort_plan(&DecodedTableSortPlan {
+        stride: 8,
+        collating_ranks: None,
+        keys: Vec::new(),
+    });
+    let zero_key_plan = encode_table_sort_plan(&DecodedTableSortPlan {
+        stride: 8,
+        collating_ranks: None,
+        keys: vec![RuntimeTableSortKey {
+            direction: HirSortDirection::Ascending,
+            rel_offset: 0,
+            byte_len: 0,
+            spec: RuntimeFieldSpec {
+                desc: MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+                    byte_len: 1,
+                    justified: JustifiedSpec::Left,
+                }),
+                packed_sign_rule: PackedSignPolicy::Gnu,
+            },
+        }],
+    });
+
+    // SAFETY: Validated stack buffers and explicit null-pointer guard combinations.
+    unsafe {
+        assert_eq!(
+            coblang_rt_sort_begin(zero_key_plan.as_ptr(), zero_key_plan.len(), 8, 8, 0),
+            16
+        );
+        assert_eq!(
+            coblang_rt_sort_pump_using_connector(
+                sp.as_ptr(),
+                sp.len(),
+                ptr::null_mut(),
+                8,
+                st.as_mut_ptr(),
+                0
+            ),
+            16
+        );
+        assert_eq!(
+            coblang_rt_sort_pump_using_connector(
+                ptr::null(),
+                4,
+                ptr::null_mut(),
+                0,
+                st.as_mut_ptr(),
+                0
+            ),
+            16
+        );
+        assert_eq!(
+            coblang_rt_sort_pump_using_connector(
+                sp.as_ptr(),
+                sp.len(),
+                ptr::null_mut(),
+                0,
+                st.as_mut_ptr(),
+                0
+            ),
+            16
+        );
+    }
+    exercise_phase7_drain_pointer_guards(&sp);
+    exercise_phase7_sort_return_abort_guards(&sp, &empty_keys_plan);
+}
+
+/// Exercises draining while `SortSession` is still in `AcceptingInput` phase (`return 16`).
+///
+/// # Arguments
+///
+/// * `plan` - Encoded sort plan.
+/// * `sp_out_fix` - Fixed output wire spec.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn exercise_phase7_premature_drain_before_finish(plan: &[u8], sp_out_fix: &[u8]) {
+    let mut sd = [b' '; 8];
+    let mut fd = [b' '; 8];
+    let mut st = *b"00";
+    // SAFETY: Stack buffers and encoded wire specs remain valid across synchronous C-ABI calls.
+    unsafe {
+        assert_eq!(
+            coblang_rt_sort_begin(
+                plan.as_ptr(),
+                plan.len(),
+                2,
+                8,
+                SORT_FLAG_DUPLICATES_IN_ORDER
+            ),
+            0
+        );
+        assert_eq!(
+            coblang_rt_sort_drain_giving_connector(
+                sp_out_fix.as_ptr(),
+                sp_out_fix.len(),
+                sd.as_mut_ptr(),
+                8,
+                0x20,
+                fd.as_mut_ptr(),
+                8,
+                8,
+                0,
+                st.as_mut_ptr(),
+                0
+            ),
+            16
+        );
+        assert_eq!(coblang_rt_sort_end(), 16);
+    }
+}
+
+/// Exercises corrupt wire specs and unopened connectors during bulk `SORT` pump and drain phases.
+///
+/// # Arguments
+///
+/// * `plan` - Encoded sort plan.
+/// * `sp_in` - Input wire spec.
+/// * `sp_out_fix` - Fixed output wire spec.
+/// * `sp_unopen` - Unopened connector wire spec.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn exercise_phase7_corrupt_and_unopened_pump_drain(
+    plan: &[u8],
+    sp_in: &[u8],
+    sp_out_fix: &[u8],
+    sp_unopen: &[u8],
+) {
+    exercise_phase7_premature_drain_before_finish(plan, sp_out_fix);
+    let mut fd = [b' '; 8];
+    let mut st = *b"00";
+    // SAFETY: All slices and stack buffers remain valid throughout these synchronous C-ABI calls.
+    unsafe {
+        assert_eq!(
+            coblang_rt_sort_begin(
+                plan.as_ptr(),
+                plan.len(),
+                2,
+                8,
+                SORT_FLAG_DUPLICATES_IN_ORDER
+            ),
+            0
+        );
+        assert_eq!(
+            coblang_rt_sort_pump_using_connector(
+                b"BAD".as_ptr(),
+                3,
+                fd.as_mut_ptr(),
+                8,
+                st.as_mut_ptr(),
+                0
+            ),
+            -1
+        );
+        assert_eq!(
+            coblang_rt_sort_pump_using_connector(
+                sp_unopen.as_ptr(),
+                sp_unopen.len(),
+                fd.as_mut_ptr(),
+                8,
+                st.as_mut_ptr(),
+                0
+            ),
+            0
+        );
+        assert_eq!(&st, b"47");
+        assert_eq!(
+            coblang_rt_sort_pump_using_connector(
+                sp_unopen.as_ptr(),
+                sp_unopen.len(),
+                fd.as_mut_ptr(),
+                8,
+                ptr::null_mut(),
+                0
+            ),
+            -1
+        );
+
+        let _ = coblang_rt_file_open(
+            sp_in.as_ptr(),
+            sp_in.len(),
+            ptr::null(),
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(
+            coblang_rt_sort_pump_using_connector(
+                sp_in.as_ptr(),
+                sp_in.len(),
+                fd.as_mut_ptr(),
+                8,
+                st.as_mut_ptr(),
+                0
+            ),
+            0
+        );
+        let _ = coblang_rt_file_close(sp_in.as_ptr(), sp_in.len(), 0, st.as_mut_ptr(), 0);
+        assert_eq!(coblang_rt_sort_finish_input(0), 0);
+    }
+    exercise_phase7_corrupt_and_unopened_drain(sp_unopen);
+}
+
+/// Exercises corrupt wire spec (`-1`) and unopened connector (`"48"`) paths on `coblang_rt_sort_drain_giving_connector`.
+///
+/// # Arguments
+///
+/// * `sp_unopen` - Unopened connector wire spec.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn exercise_phase7_corrupt_and_unopened_drain(sp_unopen: &[u8]) {
+    let mut sd = [b' '; 8];
+    let mut fd = [b' '; 8];
+    let mut st = *b"00";
+    // SAFETY: Stack buffers and encoded wire specs remain valid across synchronous C-ABI calls.
+    unsafe {
+        assert_eq!(
+            coblang_rt_sort_drain_giving_connector(
+                b"BAD".as_ptr(),
+                3,
+                sd.as_mut_ptr(),
+                8,
+                0x20,
+                fd.as_mut_ptr(),
+                8,
+                8,
+                0,
+                st.as_mut_ptr(),
+                0
+            ),
+            -1
+        );
+        assert_eq!(
+            coblang_rt_sort_drain_giving_connector(
+                sp_unopen.as_ptr(),
+                sp_unopen.len(),
+                ptr::null_mut(),
+                0,
+                0x20,
+                fd.as_mut_ptr(),
+                2,
+                8,
+                1,
+                st.as_mut_ptr(),
+                0
+            ),
+            0
+        );
+        assert_eq!(&st, b"48");
+        assert_eq!(coblang_rt_sort_end(), 0);
+    }
+}
+
+/// Exercises full `SORT` + `MERGE` bulk pump/drain lifecycles, `-fcallfh`, unlinked metadata fallback, and error/abort paths.
+///
+/// # Arguments
+///
+/// * `dir` - Isolated scratch directory.
+fn exercise_phase7_bulk_pump_and_drain_lifecycles(dir: &std::path::Path) -> Result<()> {
+    use coblang_rt::fileio_abi::test_support::set_callfh_to_extfh;
+
+    let plan = encode_table_sort_plan(&DecodedTableSortPlan {
+        stride: 8,
+        collating_ranks: None,
+        keys: Vec::new(),
+    });
+    let in_p = dir.join("bulk_in.txt");
+    let out_fix_p = dir.join("bulk_out_fix.txt");
+    let out_var_p = dir.join("bulk_out_var.txt");
+    fs::write(&in_p, b"CC000003\nAA000001\nBB000002\n")?;
+
+    let sp_in = encode_file_connector_spec(&base_spec(
+        912,
+        1,
+        HirFileOrganization::LineSequential,
+        &in_p.to_string_lossy(),
+    ));
+    let sp_out_fix = encode_file_connector_spec(&base_spec(
+        912,
+        2,
+        HirFileOrganization::LineSequential,
+        &out_fix_p.to_string_lossy(),
+    ));
+    let mut var_wire = base_spec(
+        912,
+        3,
+        HirFileOrganization::LineSequential,
+        &out_var_p.to_string_lossy(),
+    );
+    var_wire.record_format = HirRecordFormat::Varying;
+    var_wire.min_record_bytes = 2;
+    let sp_out_var = encode_file_connector_spec(&var_wire);
+    let sp_unopen = encode_file_connector_spec(&base_spec(
+        912,
+        4,
+        HirFileOrganization::LineSequential,
+        &dir.join("unopen.txt").to_string_lossy(),
+    ));
+
+    exercise_phase7_corrupt_and_unopened_pump_drain(&plan, &sp_in, &sp_out_fix, &sp_unopen);
+    exercise_phase7_clean_merge_callfh_and_varying(
+        dir,
+        &plan,
+        &in_p,
+        &sp_in,
+        &sp_out_fix,
+        &sp_out_var,
+        &sp_unopen,
+    )?;
+    set_callfh_to_extfh(false);
+    assert_eq!(
+        fs::read_to_string(&out_fix_p)?,
+        "AA000001\nBB000002\nCC000003\n"
+    );
+    Ok(())
+}
+
+/// Exercises Fixed `GIVING` drain and post-finish `pump` rejection (`return 16`).
+///
+/// # Arguments
+///
+/// * `plan` - Encoded sort plan.
+/// * `sp_in` - Input wire spec.
+/// * `sp_out_fix` - Fixed output wire spec.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn exercise_phase7_fixed_sort_and_late_pump(plan: &[u8], sp_in: &[u8], sp_out_fix: &[u8]) {
+    let mut sd = [b' '; 8];
+    let mut fd = [b' '; 8];
+    let mut st = *b"00";
+    // SAFETY: Stack buffers and encoded wire specs remain valid across synchronous C-ABI calls.
+    unsafe {
+        assert_eq!(coblang_rt_sort_begin(plan.as_ptr(), plan.len(), 2, 8, 0), 0);
+        let _ = coblang_rt_file_open(
+            sp_in.as_ptr(),
+            sp_in.len(),
+            ptr::null(),
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(
+            coblang_rt_sort_pump_using_connector(
+                sp_in.as_ptr(),
+                sp_in.len(),
+                fd.as_mut_ptr(),
+                8,
+                st.as_mut_ptr(),
+                0
+            ),
+            0
+        );
+        let _ = coblang_rt_file_close(sp_in.as_ptr(), sp_in.len(), 0, st.as_mut_ptr(), 0);
+        assert_eq!(coblang_rt_sort_finish_input(0), 0);
+        let _ = coblang_rt_file_open(
+            sp_in.as_ptr(),
+            sp_in.len(),
+            ptr::null(),
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        let _ = coblang_rt_file_open(
+            sp_out_fix.as_ptr(),
+            sp_out_fix.len(),
+            ptr::null(),
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(
+            coblang_rt_sort_drain_giving_connector(
+                sp_out_fix.as_ptr(),
+                sp_out_fix.len(),
+                sd.as_mut_ptr(),
+                8,
+                0x20,
+                fd.as_mut_ptr(),
+                8,
+                8,
+                0,
+                st.as_mut_ptr(),
+                0
+            ),
+            0
+        );
+        let _ = coblang_rt_file_close(sp_out_fix.as_ptr(), sp_out_fix.len(), 0, st.as_mut_ptr(), 0);
+        assert_eq!(
+            coblang_rt_sort_pump_using_connector(
+                sp_in.as_ptr(),
+                sp_in.len(),
+                fd.as_mut_ptr(),
+                8,
+                st.as_mut_ptr(),
+                0
+            ),
+            16
+        );
+        let _ = coblang_rt_file_close(sp_in.as_ptr(), sp_in.len(), 0, st.as_mut_ptr(), 0);
+        assert_eq!(coblang_rt_sort_end(), 16);
+    }
+}
+
+/// Exercises `-fcallfh` `MERGE` input pump and Varying `GIVING` drain.
+///
+/// # Arguments
+///
+/// * `plan` - Encoded sort plan.
+/// * `sp_out_fix` - Existing sorted file wire spec used as `MERGE` input.
+/// * `sp_out_var` - Varying output wire spec.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn exercise_phase7_callfh_merge_and_varying_drain(
+    plan: &[u8],
+    sp_out_fix: &[u8],
+    sp_out_var: &[u8],
+) {
+    use coblang_rt::fileio_abi::test_support::set_callfh_to_extfh;
+
+    let mut fd = [b' '; 8];
+    let mut st = *b"00";
+    // SAFETY: Stack buffers and encoded wire specs remain valid across synchronous C-ABI calls.
+    unsafe {
+        set_callfh_to_extfh(true);
+        assert_eq!(
+            coblang_rt_sort_begin(plan.as_ptr(), plan.len(), 2, 8, SORT_FLAG_IS_MERGE),
+            0
+        );
+        assert_eq!(coblang_rt_sort_begin_merge_stream(), 0);
+        let _ = coblang_rt_file_open(
+            sp_out_fix.as_ptr(),
+            sp_out_fix.len(),
+            ptr::null(),
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(
+            coblang_rt_sort_pump_using_connector(
+                sp_out_fix.as_ptr(),
+                sp_out_fix.len(),
+                fd.as_mut_ptr(),
+                8,
+                st.as_mut_ptr(),
+                0
+            ),
+            0
+        );
+        let _ = coblang_rt_file_close(sp_out_fix.as_ptr(), sp_out_fix.len(), 0, st.as_mut_ptr(), 0);
+        assert_eq!(coblang_rt_sort_finish_input(0), 0);
+        let _ = coblang_rt_file_open(
+            sp_out_var.as_ptr(),
+            sp_out_var.len(),
+            ptr::null(),
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        assert_eq!(
+            coblang_rt_sort_drain_giving_connector(
+                sp_out_var.as_ptr(),
+                sp_out_var.len(),
+                ptr::null_mut(),
+                0,
+                0x20,
+                fd.as_mut_ptr(),
+                2,
+                8,
+                1,
+                st.as_mut_ptr(),
+                0
+            ),
+            0
+        );
+        let _ = coblang_rt_file_close(sp_out_var.as_ptr(), sp_out_var.len(), 0, st.as_mut_ptr(), 0);
+        assert_eq!(coblang_rt_sort_end(), 0);
+    }
+}
+
+/// Exercises unlinked-file `fs::metadata` fallback, `MERGE` pump, and `-fcallfh` Varying `GIVING` drain.
+///
+/// # Arguments
+///
+/// * `dir` - Scratch directory.
+/// * `plan` - Encoded sort plan.
+/// * `in_p` - Input file path.
+/// * `sp_in` - Input wire spec.
+/// * `sp_out_fix` - Fixed output wire spec.
+/// * `sp_out_var` - Varying output wire spec.
+/// * `sp_unopen` - Unopened connector wire spec.
+///
+/// # Errors
+///
+/// Propagates scratch file I/O errors.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn exercise_phase7_clean_merge_callfh_and_varying(
+    dir: &std::path::Path,
+    plan: &[u8],
+    in_p: &std::path::Path,
+    sp_in: &[u8],
+    sp_out_fix: &[u8],
+    sp_out_var: &[u8],
+    sp_unopen: &[u8],
+) -> Result<()> {
+    exercise_phase7_fixed_sort_and_late_pump(plan, sp_in, sp_out_fix);
+    let _ = in_p;
+    let mut fd = [b' '; 8];
+    let mut st = *b"00";
+    let unlinked_p = dir.join("unlinked_in.txt");
+    fs::write(&unlinked_p, b"BB000002\nAA000001\n")?;
+    let sp_unlink = encode_file_connector_spec(&base_spec(
+        913,
+        1,
+        HirFileOrganization::LineSequential,
+        &unlinked_p.to_string_lossy(),
+    ));
+
+    // SAFETY: Stack buffers and encoded wire specs remain valid across synchronous C-ABI calls.
+    unsafe {
+        assert_eq!(coblang_rt_sort_begin(plan.as_ptr(), plan.len(), 2, 8, 0), 0);
+        let _ = coblang_rt_file_open(
+            sp_unlink.as_ptr(),
+            sp_unlink.len(),
+            ptr::null(),
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+        fs::remove_file(&unlinked_p)?;
+        assert_eq!(
+            coblang_rt_sort_pump_using_connector(
+                sp_unlink.as_ptr(),
+                sp_unlink.len(),
+                fd.as_mut_ptr(),
+                8,
+                st.as_mut_ptr(),
+                0
+            ),
+            0
+        );
+        let _ = coblang_rt_file_close(sp_unlink.as_ptr(), sp_unlink.len(), 0, st.as_mut_ptr(), 0);
+        assert_eq!(coblang_rt_sort_finish_input(0), 0);
+        assert_eq!(
+            coblang_rt_sort_drain_giving_connector(
+                sp_unopen.as_ptr(),
+                sp_unopen.len(),
+                ptr::null_mut(),
+                0,
+                0x20,
+                fd.as_mut_ptr(),
+                2,
+                8,
+                1,
+                ptr::null_mut(),
+                0
+            ),
+            -1
+        );
+        assert_eq!(coblang_rt_sort_end(), 0);
+    }
+
+    exercise_phase7_shared_rollback_extend(dir)?;
+    exercise_phase7_callfh_merge_and_varying_drain(plan, sp_out_fix, sp_out_var);
+    Ok(())
+}
+
+/// Exercises two distinct rollback-enabled connectors extending the same backing file path.
+///
+/// # Arguments
+///
+/// * `dir` - Temporary test directory.
+///
+/// # Errors
+///
+/// Propagates scratch file I/O errors.
+#[expect(unsafe_code, reason = "Direct C-ABI test harness calls.")]
+fn exercise_phase7_shared_rollback_extend(dir: &std::path::Path) -> Result<()> {
+    let mut st = *b"00";
+    let shared_tx_p = dir.join("shared_tx_ext.txt");
+    fs::write(&shared_tx_p, b"INIT0000\n")?;
+    let spec_first = encode_file_connector_spec(&base_spec(
+        914,
+        1,
+        HirFileOrganization::LineSequential,
+        &shared_tx_p.to_string_lossy(),
+    ));
+    let spec_second = encode_file_connector_spec(&base_spec(
+        914,
+        2,
+        HirFileOrganization::LineSequential,
+        &shared_tx_p.to_string_lossy(),
+    ));
+    // SAFETY: Stack buffers and encoded wire specs remain valid across synchronous C-ABI calls.
+    unsafe {
+        for sb_cur in [&spec_first, &spec_second, &spec_second] {
+            let _ = coblang_rt_file_open(
+                sb_cur.as_ptr(),
+                sb_cur.len(),
+                ptr::null(),
+                0,
+                3,
+                0,
+                1,
+                0,
+                0,
+                0,
+                st.as_mut_ptr(),
+                0,
+            );
+            let _ = coblang_rt_file_write(
+                sb_cur.as_ptr(),
+                sb_cur.len(),
+                b"REC00001".as_ptr(),
+                8,
+                0,
+                0,
+                0,
+                1,
+                0,
+                st.as_mut_ptr(),
+                0,
+            );
+            let _ = coblang_rt_file_close(sb_cur.as_ptr(), sb_cur.len(), 0, st.as_mut_ptr(), 0);
+        }
+    }
+    Ok(())
 }

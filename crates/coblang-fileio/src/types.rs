@@ -658,3 +658,15 @@ impl RelativeSlotKey {
         }
     }
 }
+
+/// Write-slab batching policy for `SEQUENTIAL` and `LINE SEQUENTIAL` `OUTPUT` and `EXTEND` streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WriteSlabPolicy {
+    /// Batch writes in an [`coblang_common::IoSlabCapacity`] buffer when the [`crate::storage::StorageBackend`]
+    /// defaults to slab buffering (`OsFileSystem`), `medium == NonReelDisk`, and `lock_mode != LockMode::Manual`.
+    BackendDefault,
+    /// Force user-space write-slab batching regardless of backend (when `medium == NonReelDisk` and `lock_mode != LockMode::Manual`).
+    ForceSlabBuffered,
+    /// Forward every `WRITE` record directly to [`crate::storage::RandomAccessStream::write_bytes`] without slab batching.
+    Unbuffered,
+}

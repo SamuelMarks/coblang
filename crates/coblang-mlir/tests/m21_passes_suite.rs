@@ -647,6 +647,9 @@ WORKING-STORAGE SECTION.
 LOCAL-STORAGE SECTION.
 01 LS-TMP PIC S9(6)V99 COMP-3.
 PROCEDURE DIVISION.
+    MOVE 45.25 TO WS-DST-Z.
+    COMPUTE WS-SRC-Z = WS-DST-Z + 1.
+    MOVE -12.34 TO WS-SRC-Z.
     MOVE 45.25 TO WS-TMP-P.
     COMPUTE WS-OUT = WS-TMP-P + 1.
     MOVE 45.25 TO WS-TMP-P.
@@ -704,13 +707,63 @@ PROCEDURE DIVISION.
     STOP RUN.
 ";
 
-/// Tests redundant pack/unpack decimal round-trip fusion and alias invalidation.
+/// Tests redundant pack/unpack decimal round-trip fusion and alias invalidation across both fast-inline (`<=37` digits) and runtime-descriptor (`38` digits) widths.
 #[test]
 fn fuse_decimal_pack_unpack_forwarding_and_invalidation() -> Result<()> {
     let ctx = CobolMlirContext::new();
     let verified = compile_cobol_mlir(&ctx, DFUSE_COBOL)?;
     let fused = run_fuse_decimal_pass(&ctx, verified)?;
     assert!(fused.to_mlir_text().contains("coblang_rt_dec_push_ascii"));
+
+    // Also compile a 38-digit `COMP-3` variant (`> 37` digits bypasses `fast_decimal` so `MoveDesc` -> `MoveDesc` and `MoveDesc` -> `DecPushField` exercise every `fuse_decimal` branch).
+    let wide_src = DFUSE_COBOL
+        .replace("PIC S9(6)V99 COMP-3", "PIC S9(36)V99 COMP-3")
+        .replace("PIC S9(5)V99 COMP-3", "PIC S9(36)V99 COMP-3")
+        .replace("PIC S9(4)V99 COMP-3", "PIC S9(36)V99 COMP-3")
+        .replace("PIC S9(7)V99 COMP-3", "PIC S9(36)V99 COMP-3")
+        .replace("PIC 9(6)V99 COMP-3", "PIC 9(36)V99 COMP-3")
+        .replace("PIC 9(2)V9 COMP-3", "PIC S9(2)V9")
+        .replace("PIC 99P COMP-3", "PIC 9(38)P COMP-3")
+        .replace("PIC VP999 COMP-3", "PIC VP9(38) COMP-3")
+        .replace(
+            "01 WS-P-NARROW PIC S9(36)V99 COMP-3 VALUE 11.22.",
+            "01 WS-P-NARROW PIC S9(36)V99 COMP-3 VALUE 11.22.\n01 WS-P-REDEF REDEFINES WS-P-NARROW PIC 9(36)V99 COMP-3.",
+        )
+        .replace(
+            "MOVE WS-TMP-P TO WS-P-NARROW.",
+            "MOVE WS-TMP-P TO WS-P-NARROW.\n    MOVE WS-P-NARROW TO WS-TMP-P.\n    MOVE WS-TMP-P TO WS-OUT.\n    MOVE WS-P-NARROW TO WS-TMP-P.\n    MOVE WS-TMP-P TO WS-P-REDEF.",
+        );
+    let mut wide_dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+    wide_dcfg.screen_conflict_policy = coblang_diag::ScreenConflictPolicy::RelaxedWarning;
+    wide_dcfg.max_pic_digits = 38;
+    let resolver = InMemoryCopybookResolver::new();
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &wide_dcfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let mut sm = SourceMap::new();
+    let mut interner = SymbolInterner::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 64);
+    let pp = preprocess_source_file(
+        "m21_wide38.cob",
+        std::path::Path::new("."),
+        &wide_src,
+        &pp_cfg,
+        &mut sm,
+        &mut sink,
+    )?;
+    let group = parse_preprocessed_unit(&pp, &wide_dcfg, &mut interner, &mut sink)?;
+    let hir = lower_compilation_group(&group, &wide_dcfg, &mut interner, &mut sink)?;
+    let v_wide = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
+    let fused_wide = run_fuse_decimal_pass(&ctx, v_wide)?;
+    assert!(
+        fused_wide
+            .to_mlir_text()
+            .contains("coblang_rt_dec_push_field")
+    );
 
     let v_none = compile_cobol_mlir(
         &ctx,
@@ -766,7 +819,8 @@ P-MAIN.
     STOP RUN.
 P-LEAF.
     MOVE -987.25 TO WS-EDITED.
-    MOVE WS-ZONED TO WS-PACKED.
+    MOVE 12.50 TO WS-ZONED.
+    COMPUTE WS-ZONED = WS-ZONED + 2.50.
     COMPUTE WS-DEC-OUT = WS-PACKED + 2.50.
 P-CHAIN.
     MOVE 42.75 TO WS-PACKED.
@@ -864,4 +918,41 @@ fn opt_passes_o0_to_os_and_pairwise_combinations_torture() -> Result<()> {
         MainEntryMode::EmitMain,
     )?;
     Ok(())
+}
+
+/// Verifies [`coblang_mlir::lower_to_llvm::classify_storage_linkage_scope`] across single-image and shared configurations.
+#[test]
+fn storage_linkage_scope_classification() {
+    assert_eq!(
+        coblang_mlir::lower_to_llvm::classify_storage_linkage_scope(
+            "working",
+            MainEntryMode::EmitMain,
+            1
+        ),
+        coblang_common::StorageLinkageScope::ModuleInternalSingleImage
+    );
+    assert_eq!(
+        coblang_mlir::lower_to_llvm::classify_storage_linkage_scope(
+            "external",
+            MainEntryMode::EmitMain,
+            1
+        ),
+        coblang_common::StorageLinkageScope::ExternallyVisibleShared
+    );
+    assert_eq!(
+        coblang_mlir::lower_to_llvm::classify_storage_linkage_scope(
+            "working",
+            MainEntryMode::OmitMain,
+            1
+        ),
+        coblang_common::StorageLinkageScope::ExternallyVisibleShared
+    );
+    assert_eq!(
+        coblang_mlir::lower_to_llvm::classify_storage_linkage_scope(
+            "working",
+            MainEntryMode::EmitMain,
+            2
+        ),
+        coblang_common::StorageLinkageScope::ExternallyVisibleShared
+    );
 }

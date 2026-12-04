@@ -931,16 +931,6 @@ fn emit_connector_handles_for_verb<'ctx, 'b, 'e: 'b>(
 ) -> Result<ConnectorSsaHandles<'ctx, 'b>> {
     if prog_has_runtime_location_tracking(prog_ctx.prog, state) {
         crate::lower_m13::emit_arm_stmt_location(verb, span, block, prog_ctx, state, loc)?;
-    } else {
-        let (ep, el) = emit_const_slice(b"", block, prog_ctx, state, loc)?;
-        let _ = emit_rt_call(
-            RtDispatchTarget::M13SetStmtLoc,
-            &[ep, el, ep, el],
-            block,
-            prog_ctx,
-            state,
-            loc,
-        )?;
     }
     let (wire, ext) = build_connector_wire_spec(fc, prog_ctx, state);
     let pk_ovr = lower_key_collation_override(
@@ -2077,7 +2067,7 @@ const fn encode_read_lock(pol: HirReadLockPolicy) -> i32 {
 ///
 /// * `prog` - Enclosing [`coblang_hir::HirProgram`].
 /// * `state` - Module lowering state.
-fn prog_has_runtime_location_tracking(
+pub(crate) fn prog_has_runtime_location_tracking(
     prog: &coblang_hir::HirProgram,
     state: &ModuleLowerState<'_, '_>,
 ) -> bool {

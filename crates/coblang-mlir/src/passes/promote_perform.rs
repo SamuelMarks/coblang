@@ -294,8 +294,13 @@ fn rewrite_block_performs<'a, 'ctx>(
             for r_idx in 0..op.region_count() {
                 let sub_reg = Region::new();
                 for s_b in region_blocks(op, r_idx) {
-                    let d_b = sub_reg.append_block(Block::new(&[]));
-                    rewrite_block_performs(ctx, s_b, d_b, owning_prog, plan, remap);
+                    let (d_b, mut child_remap) = crate::passes::append_block_preserving_args(
+                        &sub_reg,
+                        s_b,
+                        op.location(),
+                        remap,
+                    );
+                    rewrite_block_performs(ctx, s_b, d_b, owning_prog, plan, &mut child_remap);
                 }
                 regions.push(sub_reg);
             }

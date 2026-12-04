@@ -477,3 +477,157 @@ impl ResourceLimitKind {
         }
     }
 }
+
+/// Validated byte capacity (`64..=1_048_576`) for slab-buffered `SEQUENTIAL` and `LINE SEQUENTIAL` I/O.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IoSlabCapacity(
+    /// Validated buffer byte length in `64..=1_048_576`.
+    usize,
+);
+
+impl IoSlabCapacity {
+    /// Minimum allowed slab size (`64` bytes, enabling deterministic small-slab boundary testing).
+    pub const MIN_BYTES: usize = 64;
+
+    /// Maximum allowed slab size (`1_048_576` bytes = `1 MiB`).
+    pub const MAX_BYTES: usize = 1_048_576;
+
+    /// Default `64 KiB` (`65_536`-byte) slab capacity used for high-throughput sequential file I/O.
+    pub const DEFAULT_64_KIB: Self = Self(65_536);
+
+    /// Validates and constructs an [`IoSlabCapacity`] in `64..=1_048_576`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Requested read or write slab byte capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `bytes` lies outside `64..=1_048_576`.
+    pub fn try_new(bytes: usize) -> Result<Self> {
+        if (Self::MIN_BYTES..=Self::MAX_BYTES).contains(&bytes) {
+            Ok(Self(bytes))
+        } else {
+            Err(CoblangError::InvalidDomainValue {
+                domain_type: "IoSlabCapacity",
+                value: bytes.to_string(),
+                reason: String::from("I/O slab byte capacity must be in 64..=1048576"),
+            })
+        }
+    }
+
+    /// Returns the validated slab byte capacity.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0
+    }
+}
+
+/// Validated byte length (`1..=32`) for a `COMP-3` / `PACKED-DECIMAL` / `COMP-6` BCD storage slice.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PackedByteLen(
+    /// Validated packed BCD storage width in `1..=32` bytes.
+    u8,
+);
+
+impl PackedByteLen {
+    /// Minimum packed BCD byte width (`1` byte = `1` digit + sign nibble).
+    pub const MIN_BYTES: u8 = 1;
+
+    /// Maximum packed BCD byte width (`32` bytes = up to `63` digits + sign nibble).
+    pub const MAX_BYTES: u8 = 32;
+
+    /// Maximum standard signed `COMP-3` byte width whose `2 * bytes - 1` digits (`<= 37`) fit inside signed `i128`.
+    pub const MAX_I128_BYTES: u8 = 19;
+
+    /// Validates and constructs a [`PackedByteLen`] in `1..=32`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Packed BCD storage byte length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `bytes == 0` or `bytes > 32`.
+    pub fn try_new(bytes: u8) -> Result<Self> {
+        if (Self::MIN_BYTES..=Self::MAX_BYTES).contains(&bytes) {
+            Ok(Self(bytes))
+        } else {
+            Err(CoblangError::InvalidDomainValue {
+                domain_type: "PackedByteLen",
+                value: bytes.to_string(),
+                reason: String::from("packed BCD byte length must be in 1..=32"),
+            })
+        }
+    }
+
+    /// Returns the underlying `1..=32` byte count.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+
+    /// Returns the maximum standard `COMP-3` decimal digit capacity (`2 * bytes - 1`).
+    #[must_use]
+    pub const fn max_decimal_digits(self) -> u8 {
+        self.0.saturating_mul(2).saturating_sub(1)
+    }
+
+    /// Returns `true` when `2 * bytes - 1 <= 37`, guaranteeing every representable signed BCD integer fits in `i128`.
+    #[must_use]
+    pub const fn fits_in_i128(self) -> bool {
+        self.0 <= Self::MAX_I128_BYTES
+    }
+}
+
+/// Validated strictly positive finite relative runtime ratio ceiling (`coblang / reference_compiler`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpeedupRatioCeiling(
+    /// Finite upper-bound ratio `> 0.0` (e.g. `1.0` requires `coblang` to be at least as fast as the baseline).
+    f64,
+);
+
+/// Finite positive values exclude `NaN`, so `PartialEq` forms a total equivalence relation.
+impl Eq for SpeedupRatioCeiling {}
+
+impl SpeedupRatioCeiling {
+    /// Validates that `max_ratio` is finite and strictly greater than `0.0`.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_ratio` - Maximum permitted `coblang / oracle` wall-clock runtime ratio.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `max_ratio` is `NaN`, infinite, or `<= 0.0`.
+    pub fn try_new(max_ratio: f64) -> Result<Self> {
+        if max_ratio.is_finite() && max_ratio > 0.0 {
+            Ok(Self(max_ratio))
+        } else {
+            Err(CoblangError::InvalidDomainValue {
+                domain_type: "SpeedupRatioCeiling",
+                value: max_ratio.to_string(),
+                reason: String::from("speedup ratio ceiling must be finite and > 0.0"),
+            })
+        }
+    }
+
+    /// Returns the underlying `f64` ratio ceiling.
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+
+    /// Returns `true` when `observed_ratio` is non-finite or strictly exceeds `self.get()`.
+    ///
+    /// # Arguments
+    ///
+    /// * `observed_ratio` - Measured `coblang / oracle` runtime ratio.
+    #[must_use]
+    pub fn is_exceeded_by(self, observed_ratio: f64) -> bool {
+        !observed_ratio.is_finite() || observed_ratio > self.0
+    }
+}

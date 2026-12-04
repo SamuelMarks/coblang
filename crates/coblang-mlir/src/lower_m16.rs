@@ -26,7 +26,8 @@ use crate::lower_m10::store_i64_to_place;
 use crate::lower_m14::{
     ABI_INLINE_HAS_ON, emit_connector_handles, emit_eq_i32, emit_null_ptr, emit_post_io_dispatch,
     emit_single_file_close, emit_single_file_open, encode_decl_mask, eval_active_write_len,
-    eval_rel_key_i64, simple_item_place, sync_connector_registers,
+    eval_rel_key_i64, prog_has_runtime_location_tracking, simple_item_place,
+    sync_connector_registers,
 };
 use crate::ops::{CobolLoopOp, CobolPerformRangeOp, CobolYieldOp, RtDispatchTarget};
 use crate::storage_init::make_runtime_field_spec;
@@ -438,6 +439,81 @@ fn emit_sort_or_merge_begin<'ctx, 'b, 'e: 'b>(
     Ok(())
 }
 
+/// Emits the per-record `CobolLoopOp(READ -> SortRelease)` fallback loop when bulk `USING` pumping is ineligible.
+///
+/// # Arguments
+///
+/// * `fc` - Input file connector.
+/// * `tf` - `USING` transfer file + declaratives.
+/// * `sort_return_item` - Optional `SORT-RETURN` item ID.
+/// * `span` - Statement span.
+/// * `pump_blk` - Block inside the `opened_ok` `scf.if` region.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - MLIR location.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Per-record USING loop emitter forwarding connector, declarative, and lowering contexts."
+)]
+fn emit_using_pump_record_loop<'ctx, 'b, 'e: 'b>(
+    fc: &HirFileConnector,
+    tf: &HirSortTransferFile,
+    sort_return_item: Option<DataItemId>,
+    span: SourceSpan,
+    pump_blk: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    let cond_region = build_using_cond_region(fc, tf, span, prog_ctx, state, loc)?;
+
+    let body_region = Region::new();
+    let body_blk = body_region.append_block(Block::new(&[]));
+    let bh = emit_connector_handles(fc, span, &body_blk, prog_ctx, state, loc)?;
+    let actual_len = emit_rt_call(
+        RtDispatchTarget::FileLastRecLen,
+        &[],
+        &body_blk,
+        prog_ctx,
+        state,
+        loc,
+    )?;
+    let sr = eval_sort_return_i64(sort_return_item, span, &body_blk, prog_ctx, state, loc)?;
+    let rel_rc = emit_rt_call(
+        RtDispatchTarget::SortRelease,
+        &[bh.rec_ptr, actual_len, sr],
+        &body_blk,
+        prog_ctx,
+        state,
+        loc,
+    )?;
+    sync_sort_return_if_nonzero(
+        rel_rc,
+        sort_return_item,
+        span,
+        &body_blk,
+        prog_ctx,
+        state,
+        loc,
+    )?;
+    let _ = body_blk.append_operation(CobolYieldOp { value: None }.build(state.ctx, loc)?);
+
+    let step_region = Region::new();
+    let step_blk = step_region.append_block(Block::new(&[]));
+    let _ = step_blk.append_operation(CobolYieldOp { value: None }.build(state.ctx, loc)?);
+
+    let loop_op = CobolLoopOp {
+        loop_kind: "after_tier",
+        test_pos: "before",
+        cond_region,
+        body_region,
+        step_region,
+    }
+    .build(state.ctx, loc)?;
+    let _ = pump_blk.append_operation(loop_op);
+    Ok(())
+}
+
 /// Emits `OPEN INPUT -> CobolLoopOp(READ -> SortRelease) -> CLOSE` for one `USING` file.
 ///
 /// # Arguments
@@ -474,52 +550,51 @@ fn emit_using_pump<'ctx, 'b, 'e: 'b>(
     let pump_then = Region::new();
     let pump_blk = pump_then.append_block(Block::new(&[]));
     if let Some(fc) = prog_ctx.prog.files.get(tf.file.as_u32() as usize) {
-        let cond_region = build_using_cond_region(fc, tf, span, prog_ctx, state, loc)?;
-
-        let body_region = Region::new();
-        let body_blk = body_region.append_block(Block::new(&[]));
-        let bh = emit_connector_handles(fc, span, &body_blk, prog_ctx, state, loc)?;
-        let actual_len = emit_rt_call(
-            RtDispatchTarget::FileLastRecLen,
-            &[],
-            &body_blk,
-            prog_ctx,
-            state,
-            loc,
-        )?;
-        let sr = eval_sort_return_i64(sort_return_item, span, &body_blk, prog_ctx, state, loc)?;
-        let rel_rc = emit_rt_call(
-            RtDispatchTarget::SortRelease,
-            &[bh.rec_ptr, actual_len, sr],
-            &body_blk,
-            prog_ctx,
-            state,
-            loc,
-        )?;
-        sync_sort_return_if_nonzero(
-            rel_rc,
-            sort_return_item,
-            span,
-            &body_blk,
-            prog_ctx,
-            state,
-            loc,
-        )?;
-        let _ = body_blk.append_operation(CobolYieldOp { value: None }.build(state.ctx, loc)?);
-
-        let step_region = Region::new();
-        let step_blk = step_region.append_block(Block::new(&[]));
-        let _ = step_blk.append_operation(CobolYieldOp { value: None }.build(state.ctx, loc)?);
-
-        let loop_op = CobolLoopOp {
-            loop_kind: "after_tier",
-            test_pos: "before",
-            cond_region,
-            body_region,
-            step_region,
+        let can_bulk_pump = !prog_has_runtime_location_tracking(prog_ctx.prog, state)
+            && encode_decl_mask(&tf.decls) == 0
+            && fc.depending_on_item.is_none()
+            && fc.relative_key_item.is_none();
+        if can_bulk_pump {
+            let bh = emit_connector_handles(fc, span, &pump_blk, prog_ctx, state, loc)?;
+            let sr = eval_sort_return_i64(sort_return_item, span, &pump_blk, prog_ctx, state, loc)?;
+            let pump_rc = emit_rt_call(
+                RtDispatchTarget::SortPumpUsingConnector,
+                &[
+                    bh.spec_ptr,
+                    bh.spec_len,
+                    bh.rec_ptr,
+                    bh.rec_max_len,
+                    bh.status_ptr,
+                    sr,
+                ],
+                &pump_blk,
+                prog_ctx,
+                state,
+                loc,
+            )?;
+            emit_bulk_pump_or_drain_postcheck(
+                pump_rc,
+                bh.spec_ptr,
+                bh.spec_len,
+                sort_return_item,
+                span,
+                &pump_blk,
+                prog_ctx,
+                state,
+                loc,
+            )?;
+        } else {
+            emit_using_pump_record_loop(
+                fc,
+                tf,
+                sort_return_item,
+                span,
+                &pump_blk,
+                prog_ctx,
+                state,
+                loc,
+            )?;
         }
-        .build(state.ctx, loc)?;
-        let _ = pump_blk.append_operation(loop_op);
 
         let _ = emit_single_file_close(
             tf.file,
@@ -749,110 +824,179 @@ fn emit_giving_fanout<'ctx, 'b, 'e: 'b>(
         )?;
     }
 
-    let i64_ty = IntegerType::new(state.ctx.raw(), 64).into();
-    let cond_region = Region::new();
-    let cond_blk = cond_region.append_block(Block::new(&[]));
-    let sd_h = emit_connector_handles(sd_fc, span, &cond_blk, prog_ctx, state, loc)?;
-    let pad_v = emit_i32(
-        i32::from(sd_fc.padding_byte),
-        &cond_blk,
-        prog_ctx,
-        state,
-        loc,
-    );
-    let sr = eval_sort_return_i64(sort_return_item, span, &cond_blk, prog_ctx, state, loc)?;
-    let ret_len = emit_rt_call(
-        RtDispatchTarget::SortReturn,
-        &[sd_h.rec_ptr, sd_h.rec_max_len, pad_v, sr],
-        &cond_blk,
-        prog_ctx,
-        state,
-        loc,
-    )?;
-    let scratch_ptr = emit_storage_ptr(
-        &prog_ctx.idx_scratch_sym,
-        0,
-        8,
-        &cond_blk,
-        prog_ctx,
-        state,
-        loc,
-    )?;
-    let _ = cond_blk.append_operation(llvm::store(
-        state.ctx.raw(),
-        ret_len,
-        scratch_ptr,
-        loc,
-        llvm::LoadStoreOptions::new(),
-    ));
-    let z64 = emit_i64(0, &cond_blk, prog_ctx, state, loc);
-    let is_done = append_val(
-        &cond_blk,
-        arith::cmpi(state.ctx.raw(), CmpiPredicate::Slt, ret_len, z64, loc),
-        prog_ctx.fallback_val,
-    );
-    let _ = cond_blk.append_operation(
-        CobolYieldOp {
-            value: Some(is_done),
+    let bulk_out_fc = match giving_files {
+        [gf] if !prog_has_runtime_location_tracking(prog_ctx.prog, state)
+            && encode_decl_mask(&gf.decls) == 0 =>
+        {
+            prog_ctx
+                .prog
+                .files
+                .get(gf.file.as_u32() as usize)
+                .filter(|fc| {
+                    fc.depending_on_item.is_none()
+                        && fc.relative_key_item.is_none()
+                        && fc.linage.is_none()
+                })
         }
-        .build(state.ctx, loc)?,
-    );
+        _ => None,
+    };
 
-    let body_region = Region::new();
-    let body_blk = body_region.append_block(Block::new(&[]));
-    let b_scratch = emit_storage_ptr(
-        &prog_ctx.idx_scratch_sym,
-        0,
-        8,
-        &body_blk,
-        prog_ctx,
-        state,
-        loc,
-    )?;
-    let cur_len = append_val(
-        &body_blk,
-        llvm::load(
+    if let Some(out_fc) = bulk_out_fc {
+        let sd_h = emit_connector_handles(sd_fc, span, block, prog_ctx, state, loc)?;
+        let gh = emit_connector_handles(out_fc, span, block, prog_ctx, state, loc)?;
+        let sd_pad = emit_i32(i32::from(sd_fc.padding_byte), block, prog_ctx, state, loc);
+        let fd_min = emit_i64(
+            i64::from(out_fc.min_record_bytes.max(1)),
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+        let is_var = emit_i32(
+            i32::from(out_fc.record_format == HirRecordFormat::Varying),
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+        let sr = eval_sort_return_i64(sort_return_item, span, block, prog_ctx, state, loc)?;
+        let drain_rc = emit_rt_call(
+            RtDispatchTarget::SortDrainGivingConnector,
+            &[
+                gh.spec_ptr,
+                gh.spec_len,
+                sd_h.rec_ptr,
+                sd_h.rec_max_len,
+                sd_pad,
+                gh.rec_ptr,
+                fd_min,
+                gh.rec_max_len,
+                is_var,
+                gh.status_ptr,
+                sr,
+            ],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )?;
+        emit_bulk_pump_or_drain_postcheck(
+            drain_rc,
+            gh.spec_ptr,
+            gh.spec_len,
+            sort_return_item,
+            span,
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )?;
+    } else {
+        let i64_ty = IntegerType::new(state.ctx.raw(), 64).into();
+        let cond_region = Region::new();
+        let cond_blk = cond_region.append_block(Block::new(&[]));
+        let sd_h = emit_connector_handles(sd_fc, span, &cond_blk, prog_ctx, state, loc)?;
+        let pad_v = emit_i32(
+            i32::from(sd_fc.padding_byte),
+            &cond_blk,
+            prog_ctx,
+            state,
+            loc,
+        );
+        let sr = eval_sort_return_i64(sort_return_item, span, &cond_blk, prog_ctx, state, loc)?;
+        let ret_len = emit_rt_call(
+            RtDispatchTarget::SortReturn,
+            &[sd_h.rec_ptr, sd_h.rec_max_len, pad_v, sr],
+            &cond_blk,
+            prog_ctx,
+            state,
+            loc,
+        )?;
+        let scratch_ptr = emit_storage_ptr(
+            &prog_ctx.idx_scratch_sym,
+            0,
+            8,
+            &cond_blk,
+            prog_ctx,
+            state,
+            loc,
+        )?;
+        let _ = cond_blk.append_operation(llvm::store(
             state.ctx.raw(),
-            b_scratch,
-            i64_ty,
+            ret_len,
+            scratch_ptr,
             loc,
             llvm::LoadStoreOptions::new(),
-        ),
-        prog_ctx.fallback_val,
-    );
-    let body_sd_handles = emit_connector_handles(sd_fc, span, &body_blk, prog_ctx, state, loc)?;
+        ));
+        let z64 = emit_i64(0, &cond_blk, prog_ctx, state, loc);
+        let is_done = append_val(
+            &cond_blk,
+            arith::cmpi(state.ctx.raw(), CmpiPredicate::Slt, ret_len, z64, loc),
+            prog_ctx.fallback_val,
+        );
+        let _ = cond_blk.append_operation(
+            CobolYieldOp {
+                value: Some(is_done),
+            }
+            .build(state.ctx, loc)?,
+        );
 
-    for gf in giving_files {
-        let Some(out_fc) = prog_ctx.prog.files.get(gf.file.as_u32() as usize) else {
-            continue;
-        };
-        emit_single_giving_write(
-            out_fc,
-            gf,
-            body_sd_handles.rec_ptr,
-            cur_len,
-            span,
+        let body_region = Region::new();
+        let body_blk = body_region.append_block(Block::new(&[]));
+        let b_scratch = emit_storage_ptr(
+            &prog_ctx.idx_scratch_sym,
+            0,
+            8,
             &body_blk,
             prog_ctx,
             state,
             loc,
         )?;
-    }
-    let _ = body_blk.append_operation(CobolYieldOp { value: None }.build(state.ctx, loc)?);
+        let cur_len = append_val(
+            &body_blk,
+            llvm::load(
+                state.ctx.raw(),
+                b_scratch,
+                i64_ty,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ),
+            prog_ctx.fallback_val,
+        );
+        let body_sd_handles = emit_connector_handles(sd_fc, span, &body_blk, prog_ctx, state, loc)?;
 
-    let step_region = Region::new();
-    let step_blk = step_region.append_block(Block::new(&[]));
-    let _ = step_blk.append_operation(CobolYieldOp { value: None }.build(state.ctx, loc)?);
+        for gf in giving_files {
+            let Some(out_fc) = prog_ctx.prog.files.get(gf.file.as_u32() as usize) else {
+                continue;
+            };
+            emit_single_giving_write(
+                out_fc,
+                gf,
+                body_sd_handles.rec_ptr,
+                cur_len,
+                span,
+                &body_blk,
+                prog_ctx,
+                state,
+                loc,
+            )?;
+        }
+        let _ = body_blk.append_operation(CobolYieldOp { value: None }.build(state.ctx, loc)?);
 
-    let loop_op = CobolLoopOp {
-        loop_kind: "after_tier",
-        test_pos: "before",
-        cond_region,
-        body_region,
-        step_region,
+        let step_region = Region::new();
+        let step_blk = step_region.append_block(Block::new(&[]));
+        let _ = step_blk.append_operation(CobolYieldOp { value: None }.build(state.ctx, loc)?);
+
+        let loop_op = CobolLoopOp {
+            loop_kind: "after_tier",
+            test_pos: "before",
+            cond_region,
+            body_region,
+            step_region,
+        }
+        .build(state.ctx, loc)?;
+        let _ = block.append_operation(loop_op);
     }
-    .build(state.ctx, loc)?;
-    let _ = block.append_operation(loop_op);
 
     for gf in giving_files {
         let _ = emit_single_file_close(
@@ -1074,6 +1218,63 @@ fn sync_sort_return_if_nonzero<'ctx, 'b, 'e: 'b>(
     Ok(())
 }
 
+/// Checks the `i32` return code from [`RtDispatchTarget::SortPumpUsingConnector`] or
+/// [`RtDispatchTarget::SortDrainGivingConnector`], invoking [`RtDispatchTarget::FileFatalAbort`]
+/// when `rc == -1` and synchronizing `SORT-RETURN` when `rc != 0`.
+///
+/// # Arguments
+///
+/// * `rc` - Returned `i32` status (`0` ok, `16` sort abort, `-1` fatal file error).
+/// * `spec_ptr` - Connector `FileConnectorWireSpec` pointer.
+/// * `spec_len` - Byte length of `spec_ptr`.
+/// * `sr_opt` - Optional `SORT-RETURN` `DataItemId`.
+/// * `span` - Source span.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - MLIR location.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared fatal-abort and SORT-RETURN postcheck for bulk USING/GIVING C-ABI calls."
+)]
+fn emit_bulk_pump_or_drain_postcheck<'ctx, 'b, 'e: 'b>(
+    rc: Value<'ctx, 'b>,
+    spec_ptr: Value<'ctx, 'b>,
+    spec_len: Value<'ctx, 'b>,
+    sr_opt: Option<DataItemId>,
+    span: SourceSpan,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    let neg_one = emit_i32(-1, block, prog_ctx, state, loc);
+    let is_fatal = append_val(
+        block,
+        arith::cmpi(state.ctx.raw(), CmpiPredicate::Eq, rc, neg_one, loc),
+        prog_ctx.fallback_val,
+    );
+    let fatal_reg = Region::new();
+    let fatal_blk = fatal_reg.append_block(Block::new(&[]));
+    let _ = emit_rt_call(
+        RtDispatchTarget::FileFatalAbort,
+        &[spec_ptr, spec_len],
+        &fatal_blk,
+        prog_ctx,
+        state,
+        loc,
+    )?;
+    let _ = fatal_blk.append_operation(scf::r#yield(&[], loc));
+
+    let cont_reg = Region::new();
+    let cont_blk = cont_reg.append_block(Block::new(&[]));
+    sync_sort_return_if_nonzero(rc, sr_opt, span, &cont_blk, prog_ctx, state, loc)?;
+    let _ = cont_blk.append_operation(scf::r#yield(&[], loc));
+
+    let _ = block.append_operation(scf::r#if(is_fatal, &[], fatal_reg, cont_reg, loc));
+    Ok(())
+}
+
 /// Unit tests for Milestone 16 `SORT` / `MERGE` MLIR lowering edge paths.
 #[cfg(test)]
 mod tests {
@@ -1171,6 +1372,13 @@ FILE-CONTROL.
     SELECT F-IN1 ASSIGN "in1.dat".
     SELECT F-IN2 ASSIGN "in2.dat".
     SELECT F-OUT ASSIGN "out.dat".
+    SELECT F-DEC-IN ASSIGN "din.dat".
+    SELECT F-DEC-OUT ASSIGN "dout.dat".
+    SELECT F-VAR ASSIGN "var.dat".
+    SELECT F-REL ASSIGN "rel.dat"
+        ORGANIZATION IS RELATIVE
+        ACCESS MODE IS SEQUENTIAL
+        RELATIVE KEY IS WS-RKEY.
     SELECT S-WK ASSIGN "wk.tmp".
 DATA DIVISION.
 FILE SECTION.
@@ -1180,12 +1388,33 @@ FD F-IN2.
 01 R-IN2 PIC X(8).
 FD F-OUT.
 01 R-OUT PIC X(8).
+FD F-DEC-IN.
+01 R-DEC-IN PIC X(8).
+FD F-DEC-OUT.
+01 R-DEC-OUT PIC X(8).
+FD F-VAR
+    RECORD IS VARYING IN SIZE FROM 2 TO 8 CHARACTERS DEPENDING ON WS-VLEN.
+01 R-VAR PIC X(8).
+FD F-REL.
+01 R-REL PIC X(8).
 SD S-WK.
 01 R-WK PIC X(8).
 WORKING-STORAGE SECTION.
 01 WS-BUF PIC X(8).
+01 WS-VLEN PIC 99 VALUE 8.
+01 WS-RKEY PIC 99 VALUE 1.
 PROCEDURE DIVISION.
+DECLARATIVES.
+D-SEC SECTION.
+    USE AFTER EXCEPTION PROCEDURE ON F-DEC-IN F-DEC-OUT.
+D-PARA.
+    CONTINUE.
+END DECLARATIVES.
+MAIN-SEC SECTION.
     SORT S-WK ON ASCENDING KEY R-WK USING F-IN1 GIVING F-OUT
+    SORT S-WK ON ASCENDING KEY R-WK USING F-DEC-IN GIVING F-DEC-OUT
+    SORT S-WK ON ASCENDING KEY R-WK USING F-VAR GIVING F-REL
+    SORT S-WK ON ASCENDING KEY R-WK USING F-IN1 GIVING F-VAR
     SORT S-WK ON ASCENDING KEY R-WK INPUT PROCEDURE S-IN OUTPUT PROCEDURE S-OUT
     MERGE S-WK ON ASCENDING KEY R-WK USING F-IN1 F-IN2 GIVING F-OUT
     STOP RUN.

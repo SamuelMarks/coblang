@@ -5,14 +5,16 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use coblang_common::{DigitCount, FileConnectorId, FileStatusKind, Result};
+use coblang_common::{DigitCount, FileConnectorId, FileStatusKind, IoSlabCapacity, Result};
 use coblang_fileio::{
     AccessMode, AdvancingPhase, AdvancingSpec, CloseDisposition, FileLockRegistry, FileOptionality,
     FixedAlignmentPolicy, InMemoryFileSystem, LinageParams, LineSequentialConfig,
     LineSequentialFileEngine, LineTerminator, LockMode, NullEscapePolicy, OpenMode,
-    PageOverflowOutcome, ReadDirection, ReadLockPolicy, RecordLayout, RelativeFileConfig,
-    RelativeFileEngine, RelativeSlotKey, SequentialFileConfig, SequentialFileEngine, StartRelation,
-    TrailingSpacePolicy, VaryingHeaderFormat,
+    PageOverflowOutcome, ReadDirection, ReadLockPolicy, RecordLayout, ReelMediumKind,
+    RelativeFileConfig, RelativeFileEngine, RelativeSlotKey, SequentialAdvancingMode,
+    SequentialFileConfig, SequentialFileEngine, SlabWriteBuffer, StartRelation, StorageBackend,
+    StorageOpenRequest, TabHandlingPolicy, TrailingSpacePolicy, VaryingHeaderFormat,
+    WriteSlabPolicy,
 };
 
 /// Monotonic counter for unique OS temporary paths in engine round-trip tests.
@@ -1248,5 +1250,288 @@ fn verify_relative_under_min_and_seq_boundary(
     fs.inject_fault_after(0, ErrorKind::StorageFull);
     assert_eq!(rel_seq.write_sequential(b"AB").status.as_str(), "24");
     assert_eq!(rel_seq.close(CloseDisposition::Normal).as_str(), "00");
+    Ok(())
+}
+
+/// Tests `64`-byte `LineReadBuffer` boundary refills, `read_next_into`, `SlabWriteBuffer`, and `WriteSlabPolicy`.
+#[test]
+fn slab_buffered_line_and_sequential_io_boundaries_and_policies() -> Result<()> {
+    let cap64 = IoSlabCapacity::try_new(64)?;
+    let mut mem_fs = InMemoryFileSystem::new();
+    let locks = FileLockRegistry::new();
+
+    // Direct SlabWriteBuffer unit coverage: pending_len, capacity, empty/non-empty flush, overflow, oversized bypass.
+    let mut stream = mem_fs.open_stream(
+        Path::new("/slab/direct.bin"),
+        StorageOpenRequest::CreateTruncateWrite,
+    )?;
+    let fs = mem_fs;
+    let mut wb = SlabWriteBuffer::new(cap64);
+    assert_eq!(wb.capacity(), 64);
+    assert_eq!(wb.pending_len(), 0);
+    wb.flush_to(stream.as_mut())?;
+    wb.write_two_slices(stream.as_mut(), &[b'A'; 40], b"\n")?;
+    assert_eq!(wb.pending_len(), 41);
+    // Overflow when pending > 0 and second record fits in fresh 64-byte slab.
+    wb.write_two_slices(stream.as_mut(), &[b'B'; 40], b"\n")?;
+    assert_eq!(wb.pending_len(), 41);
+    wb.flush_to(stream.as_mut())?;
+    assert_eq!(wb.pending_len(), 0);
+    // Oversized write (> 64 bytes) when pending == 0 (skips flush_to, writes directly).
+    wb.write_two_slices(stream.as_mut(), &[b'C'; 70], b"\n")?;
+    assert_eq!(wb.pending_len(), 0);
+    // Oversized write (> 64 bytes) when pending > 0 (flushes pending first, then writes oversized directly).
+    wb.write_two_slices(stream.as_mut(), &[b'D'; 10], b"\n")?;
+    wb.write_two_slices(stream.as_mut(), &[b'E'; 70], b"\n")?;
+    drop(stream);
+
+    exercise_line_read_buffer_boundary_splits(&fs, &locks, cap64)?;
+    exercise_line_and_seq_slab_write_policies(&fs, &locks, cap64)
+}
+
+/// Exercises `LineReadBuffer` `\r\n` and `\0` splits across byte `63/64`, refill faults, and `Varying` `read_next_into`.
+///
+/// # Arguments
+///
+/// * `fs` - Shared in-memory filesystem.
+/// * `locks` - Shared file-lock registry.
+/// * `cap64` - `64`-byte [`IoSlabCapacity`].
+fn exercise_line_read_buffer_boundary_splits(
+    fs: &InMemoryFileSystem,
+    locks: &FileLockRegistry,
+    cap64: IoSlabCapacity,
+) -> Result<()> {
+    // 1. CRLF split across byte 63 (`\r`) and byte 64 (`\n`) + subsequent line (`refill()? > 0` inside peek_or_refill_byte!).
+    let p_crlf = Path::new("/slab/crlf_split.txt");
+    let mut crlf_bytes = vec![b'X'; 63];
+    crlf_bytes.push(b'\r');
+    crlf_bytes.push(b'\n');
+    crlf_bytes.extend_from_slice(b"TAIL\n");
+    fs.seed_file(p_crlf, &crlf_bytes);
+
+    let mut ls_var_cfg = LineSequentialConfig::new(
+        "LS-VAR64",
+        FileConnectorId::new(70),
+        RecordLayout::varying(1, 80, VaryingHeaderFormat::FourByteBigEndian)?,
+    )
+    .with_slab_capacity(cap64)
+    .with_write_slab_policy(WriteSlabPolicy::Unbuffered);
+    ls_var_cfg.null_escapes = NullEscapePolicy::NullPrefixControlBytes;
+    let mut ls_var = LineSequentialFileEngine::with_backend(
+        ls_var_cfg.clone(),
+        Box::new(fs.clone()),
+        locks.clone(),
+    );
+
+    let mut caller = [0_u8; 80];
+    // Closed read_next_into returns Err(status) -> None actual_len.
+    assert_eq!(ls_var.read_next_into(&mut caller).actual_len, None);
+    assert_eq!(ls_var.open(p_crlf, OpenMode::Input).as_str(), "00");
+    let r1 = ls_var.read_next_into(&mut caller);
+    assert_eq!((r1.status.as_str(), r1.actual_len), ("00", Some(63)));
+    let r2 = ls_var.read_next_into(&mut caller);
+    assert_eq!((r2.status.as_str(), r2.actual_len), ("00", Some(4)));
+    assert_eq!(caller.get(..8), Some(&b"TAIL    "[..]));
+    assert_eq!(ls_var.read_next_into(&mut caller).status.as_str(), "10");
+    assert_eq!(ls_var.close(CloseDisposition::Normal).as_str(), "00");
+
+    // 2. Refill fault on second read_bytes inside peek_or_refill_byte after `\r` at byte 63 AND after `\0` at byte 63!
+    for (tail_b, p_fault) in [(b'\r', "/slab/cr_fault.txt"), (0_u8, "/slab/nul_fault.txt")] {
+        let mut raw = vec![b'Y'; 63];
+        raw.push(tail_b);
+        raw.push(b'\n');
+        fs.seed_file(Path::new(p_fault), &raw);
+        let mut eng = LineSequentialFileEngine::with_backend(
+            ls_var_cfg.clone(),
+            Box::new(fs.clone()),
+            locks.clone(),
+        );
+        assert_eq!(eng.open(Path::new(p_fault), OpenMode::Input).as_str(), "00");
+        // Allow first 64-byte refill (op 0), fault on second refill inside peek_or_refill_byte!
+        fs.inject_fault_after(1, ErrorKind::BrokenPipe);
+        assert_eq!(eng.read_next_into(&mut caller).status.as_str(), "30");
+        assert_eq!(eng.close(CloseDisposition::Normal).as_str(), "00");
+    }
+    Ok(())
+}
+
+/// Exercises `LineSequentialFileEngine` write policies, `NoneRaw`, `PreserveFixedSpaces`, and `sync_flush`.
+///
+/// # Arguments
+///
+/// * `fs` - Shared in-memory filesystem.
+/// * `locks` - Shared file-lock registry.
+/// * `cap64` - `64`-byte [`IoSlabCapacity`].
+fn exercise_line_and_seq_slab_write_policies(
+    fs: &InMemoryFileSystem,
+    locks: &FileLockRegistry,
+    cap64: IoSlabCapacity,
+) -> Result<()> {
+    let mut ls_unbuf_cfg = LineSequentialConfig::new(
+        "LS-UNBUF",
+        FileConnectorId::new(71),
+        RecordLayout::fixed_spaces(8)?,
+    )
+    .with_slab_capacity(cap64)
+    .with_write_slab_policy(WriteSlabPolicy::Unbuffered);
+    ls_unbuf_cfg.trailing_spaces = TrailingSpacePolicy::PreserveFixedSpaces;
+    let mut ls_unbuf =
+        LineSequentialFileEngine::with_backend(ls_unbuf_cfg, Box::new(fs.clone()), locks.clone());
+    let p_unbuf = Path::new("/slab/ls_unbuf.txt");
+    assert_eq!(ls_unbuf.open(p_unbuf, OpenMode::Output).as_str(), "00");
+    assert_eq!(
+        ls_unbuf
+            .write_record(b"AB      ", AdvancingSpec::DefaultSingleLine)
+            .as_str(),
+        "00"
+    );
+    assert_eq!(
+        ls_unbuf
+            .write_record(b"CD      ", AdvancingSpec::NoneRaw)
+            .as_str(),
+        "00"
+    );
+    assert_eq!(ls_unbuf.close(CloseDisposition::Normal).as_str(), "00");
+    assert_eq!(
+        fs.snapshot(p_unbuf).as_deref(),
+        Some(&b"AB      \nCD      "[..])
+    );
+
+    let mut ls_reel_cfg = LineSequentialConfig::new(
+        "LS-REEL",
+        FileConnectorId::new(72),
+        RecordLayout::fixed_spaces(16)?,
+    )
+    .with_write_slab_policy(WriteSlabPolicy::ForceSlabBuffered);
+    ls_reel_cfg.medium = ReelMediumKind::ReelTape;
+    ls_reel_cfg.tab_policy = TabHandlingPolicy::InsertAndExpandTabs;
+    let mut ls_reel =
+        LineSequentialFileEngine::with_backend(ls_reel_cfg, Box::new(fs.clone()), locks.clone());
+    assert_eq!(
+        ls_reel
+            .open(Path::new("/slab/ls_reel.txt"), OpenMode::Output)
+            .as_str(),
+        "00"
+    );
+    assert_eq!(
+        ls_reel
+            .write_record(b"A       B       ", AdvancingSpec::DefaultSingleLine)
+            .as_str(),
+        "00"
+    );
+    assert_eq!(ls_reel.close(CloseDisposition::Normal).as_str(), "00");
+
+    let ls_forced_cfg = LineSequentialConfig::new(
+        "LS-FORCED",
+        FileConnectorId::new(73),
+        RecordLayout::fixed_spaces(8)?,
+    )
+    .with_slab_capacity(cap64)
+    .with_write_slab_policy(WriteSlabPolicy::ForceSlabBuffered);
+    let mut ls_forced =
+        LineSequentialFileEngine::with_backend(ls_forced_cfg, Box::new(fs.clone()), locks.clone());
+    assert_eq!(
+        ls_forced
+            .open(Path::new("/slab/ls_forced.txt"), OpenMode::Output)
+            .as_str(),
+        "00"
+    );
+    assert_eq!(
+        ls_forced
+            .write_record(b"ROW1    ", AdvancingSpec::DefaultSingleLine)
+            .as_str(),
+        "00"
+    );
+    assert_eq!(ls_forced.sync_flush().as_str(), "00");
+    assert_eq!(ls_forced.close(CloseDisposition::Normal).as_str(), "00");
+
+    exercise_seq_slab_write_and_linage_flush_faults(fs, locks, cap64)
+}
+
+/// Exercises `SequentialFileEngine` `with_slab_capacity`, `ZeroFilledAdvancingRecords`, and `LINAGE` close flush faults.
+///
+/// # Arguments
+///
+/// * `fs` - Shared in-memory filesystem.
+/// * `locks` - Shared file-lock registry.
+/// * `cap64` - `64`-byte [`IoSlabCapacity`].
+fn exercise_seq_slab_write_and_linage_flush_faults(
+    fs: &InMemoryFileSystem,
+    locks: &FileLockRegistry,
+    cap64: IoSlabCapacity,
+) -> Result<()> {
+    let mut seq_zf_cfg = SequentialFileConfig::new(
+        "SEQ-ZF",
+        FileConnectorId::new(74),
+        RecordLayout::fixed_spaces(4)?,
+    )
+    .with_slab_capacity(cap64)
+    .with_write_slab_policy(WriteSlabPolicy::ForceSlabBuffered);
+    seq_zf_cfg.advancing_mode = SequentialAdvancingMode::ZeroFilledAdvancingRecords;
+    let mut seq_zf =
+        SequentialFileEngine::with_backend(seq_zf_cfg, Box::new(fs.clone()), locks.clone());
+    assert_eq!(
+        seq_zf
+            .open(Path::new("/slab/seq_zf.dat"), OpenMode::Output)
+            .as_str(),
+        "00"
+    );
+    assert_eq!(
+        seq_zf
+            .write_record(b"ABCD", AdvancingSpec::DefaultSingleLine)
+            .status
+            .as_str(),
+        "00"
+    );
+    let mut seq_zf_raw_cfg = SequentialFileConfig::new(
+        "SEQ-ZFR",
+        FileConnectorId::new(75),
+        RecordLayout::varying(1, 8, VaryingHeaderFormat::FourByteBigEndian)?,
+    )
+    .with_write_slab_policy(WriteSlabPolicy::Unbuffered);
+    seq_zf_raw_cfg.advancing_mode = SequentialAdvancingMode::ZeroFilledAdvancingRecords;
+    let mut seq_zfr =
+        SequentialFileEngine::with_backend(seq_zf_raw_cfg, Box::new(fs.clone()), locks.clone());
+    assert_eq!(
+        seq_zfr
+            .open(Path::new("/slab/seq_zfr.dat"), OpenMode::Output)
+            .as_str(),
+        "00"
+    );
+    assert_eq!(
+        seq_zfr
+            .write_record(b"XY", AdvancingSpec::NoneRaw)
+            .status
+            .as_str(),
+        "00"
+    );
+    assert_eq!(seq_zfr.close(CloseDisposition::Normal).as_str(), "00");
+    assert_eq!(seq_zf.close(CloseDisposition::Normal).as_str(), "00");
+
+    let mut seq_lin_cfg = SequentialFileConfig::new(
+        "SEQ-LIN-FLT",
+        FileConnectorId::new(76),
+        RecordLayout::fixed_spaces(4)?,
+    )
+    .with_slab_capacity(cap64)
+    .with_write_slab_policy(WriteSlabPolicy::ForceSlabBuffered);
+    seq_lin_cfg.linage = Some(LinageParams::try_new(5, Some(4), 0, 1)?);
+    let mut seq_lin =
+        SequentialFileEngine::with_backend(seq_lin_cfg, Box::new(fs.clone()), locks.clone());
+    assert_eq!(
+        seq_lin
+            .open(Path::new("/slab/seq_lin_flt.dat"), OpenMode::Output)
+            .as_str(),
+        "00"
+    );
+    assert_eq!(
+        seq_lin
+            .write_record(b"LINE", AdvancingSpec::DefaultSingleLine)
+            .status
+            .as_str(),
+        "00"
+    );
+    fs.inject_fault_after(0, ErrorKind::BrokenPipe);
+    assert_eq!(seq_lin.close(CloseDisposition::Normal).as_str(), "30");
     Ok(())
 }

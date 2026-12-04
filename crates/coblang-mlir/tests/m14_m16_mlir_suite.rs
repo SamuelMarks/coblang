@@ -173,6 +173,7 @@ FILE-CONTROL.
     SELECT F-IN2 ASSIGN TO 'in2.dat'.
     SELECT F-OUT1 ASSIGN TO 'out1.dat'.
     SELECT F-OUT2 ASSIGN TO 'out2.dat'.
+    SELECT F-OUT3 ASSIGN TO 'out3.dat'.
     SELECT SD-S.
 I-O-CONTROL.
     SAME RECORD AREA FOR SD-S F-OUT1.
@@ -186,6 +187,10 @@ FD F-OUT1 RECORD IS VARYING IN SIZE FROM 4 TO 12 CHARACTERS DEPENDING ON WS-LEN.
 01 OUT1-R PIC X(12).
 FD F-OUT2.
 01 OUT2-R PIC X(12).
+FD F-OUT3 RECORD IS VARYING IN SIZE FROM 4 TO 12 CHARACTERS.
+01 OUT3-R.
+   05 OUT3-A PIC X(4).
+01 OUT3-R2 PIC X(12).
 SD SD-S RECORD IS VARYING IN SIZE FROM 4 TO 12 CHARACTERS DEPENDING ON WS-LEN.
 01 SD-R.
    05 SD-K PIC X(4).
@@ -200,6 +205,12 @@ MAIN-S.
         COLLATING SEQUENCE IS SRT-A
         USING F-IN1 F-IN2
         GIVING F-OUT1 F-OUT2.
+    SORT SD-S ON ASCENDING KEY SD-K
+        USING F-IN2
+        GIVING F-OUT1.
+    SORT SD-S ON ASCENDING KEY SD-K
+        USING F-IN2
+        GIVING F-OUT3.
     SORT SD-S ON DESCENDING KEY SD-K
         INPUT PROCEDURE IS P-IN
         OUTPUT PROCEDURE IS P-OUT.
@@ -221,6 +232,8 @@ P-OUT.
     let ir = lower_all_to_llvm_ir(src, Dialect::Default)?;
     assert!(ir.contains("coblang_rt_sort_begin"));
     assert!(ir.contains("coblang_rt_sort_begin_merge_stream"));
+    assert!(ir.contains("coblang_rt_sort_pump_using_connector"));
+    assert!(ir.contains("coblang_rt_sort_drain_giving_connector"));
     assert!(ir.contains("coblang_rt_sort_release"));
     assert!(ir.contains("coblang_rt_sort_finish_input"));
     assert!(ir.contains("coblang_rt_sort_return"));

@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use coblang_codegen::linker::has_runtime_lib;
 use coblang_codegen::llvm_bridge::{
     check_emit_buffer_result, consume_llvm_error_message, is_module_private_helper_symbol,
-    map_codegen_opt_level, maybe_internalize_value, translate_raw_mlir_op,
+    map_codegen_opt_level, maybe_internalize_value, select_baseline_cpu_for_triple,
+    translate_raw_mlir_op,
 };
 use coblang_codegen::{
     LinkArtifactKind, LinkerInvocationSpec, active_llvm_toolchain_version, emit_llvm_ir_text,
@@ -108,6 +109,18 @@ fn llvm_bridge_ir_asm_object_and_error_guards() -> Result<()> {
     assert_eq!(
         map_codegen_opt_level(OptimizationLevel::O3),
         LLVMCodeGenOptLevel::LLVMCodeGenLevelAggressive
+    );
+    assert_eq!(
+        select_baseline_cpu_for_triple("arm64-apple-darwin24.0.0"),
+        c"apple-m1"
+    );
+    assert_eq!(
+        select_baseline_cpu_for_triple("aarch64-apple-darwin"),
+        c"apple-m1"
+    );
+    assert_eq!(
+        select_baseline_cpu_for_triple("x86_64-unknown-linux-gnu"),
+        c"generic"
     );
 
     assert!(is_module_private_helper_symbol(b"__cobol_proc_m11_mk_0_0"));
@@ -731,5 +744,74 @@ fn dwarf_debug_info_synthetic_module_and_verifier_guards() -> Result<()> {
         emit_dwarf_debug_info(&synth_bad, &synth_spec),
         Err(CoblangError::CodegenTarget { .. })
     ));
+    Ok(())
+}
+
+/// Exercises `optimize_llvm_module`, `run_llvm_pass_pipeline`, and `consume_llvm_error_ref` across all presets and failure branches.
+#[test]
+fn llvm_middle_end_pass_builder_presets_and_errors() -> Result<()> {
+    use coblang_codegen::llvm_bridge::consume_llvm_error_ref;
+    use coblang_codegen::{optimize_llvm_module, run_llvm_pass_pipeline};
+    use coblang_mlir_ffi::llvm_c::error_handling::LLVMCreateStringError;
+
+    let src = "IDENTIFICATION DIVISION.\nPROGRAM-ID. PBOPT.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 WS-X PIC S9(9) COMP-5 VALUE 41.\nPROCEDURE DIVISION.\nADD 1 TO WS-X.\nSTOP RUN 0.\n";
+    let triple = host_default_target_triple();
+
+    for opt in [
+        OptimizationLevel::O0,
+        OptimizationLevel::O1,
+        OptimizationLevel::O2,
+        OptimizationLevel::O3,
+        OptimizationLevel::Os,
+    ] {
+        let m = compile_cobol_to_llvm_mod(src, MainEntryMode::EmitMain)?;
+        optimize_llvm_module(&m, &triple, opt)?;
+        if opt == OptimizationLevel::Os {
+            assert!(emit_llvm_ir_text(&m).contains("optsize"));
+        }
+        let obj = emit_target_object(&m, &triple, opt)?;
+        assert_ne!(obj.as_bytes(), []);
+    }
+
+    let err_mod = compile_cobol_to_llvm_mod(src, MainEntryMode::EmitMain)?;
+    assert!(matches!(
+        run_llvm_pass_pipeline(
+            &err_mod,
+            "bad\0triple",
+            "default<O2>",
+            OptimizationLevel::O2
+        ),
+        Err(CoblangError::CodegenTarget { .. })
+    ));
+    assert!(matches!(
+        run_llvm_pass_pipeline(
+            &err_mod,
+            "unknown-bogus-triple",
+            "default<O2>",
+            OptimizationLevel::O2
+        ),
+        Err(CoblangError::CodegenTarget { .. })
+    ));
+    assert!(matches!(
+        run_llvm_pass_pipeline(&err_mod, &triple, "bad\0pass", OptimizationLevel::O2),
+        Err(CoblangError::LlvmPassBuilderFailure { .. })
+    ));
+    assert!(matches!(
+        run_llvm_pass_pipeline(
+            &err_mod,
+            &triple,
+            "nonexistent-pass-xyz",
+            OptimizationLevel::O3
+        ),
+        Err(CoblangError::LlvmPassBuilderFailure { .. })
+    ));
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited FFI test exercising `LLVMCreateStringError` + `consume_llvm_error_ref`."
+    )]
+    // SAFETY: `LLVMCreateStringError` creates a fresh `LLVMErrorRef` consumed immediately by `consume_llvm_error_ref`.
+    let consumed = unsafe { consume_llvm_error_ref(LLVMCreateStringError(c"pb-err".as_ptr())) };
+    assert!(consumed.contains("pb-err"));
     Ok(())
 }

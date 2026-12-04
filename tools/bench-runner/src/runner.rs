@@ -2,12 +2,13 @@
 
 use std::path::{Path, PathBuf};
 
-use coblang_common::{CoblangError, Result};
+use coblang_common::{CoblangError, Result, SpeedupRatioCeiling};
 
 use crate::domain::{
     BenchmarkSuiteReport, BenchmarkTimeoutMs, BenchmarkWorkloadRow, ByteSize, CoblangOptSlot,
-    CompilerAvailabilityMode, CompilerModeMetrics, GnuOracleKind, MeasuredRunCount,
-    OracleSlotState, SampleStats, TableUpdateMode, WarmupCount, WorkloadStem,
+    CompilerAvailabilityMode, CompilerModeMetrics, GnuOracleKind, MeasuredRunCount, Microseconds,
+    O3SlowdownTolerancePct, OracleSlotState, SampleStats, TableUpdateMode, WarmupCount,
+    WorkloadStem,
 };
 use crate::hyperfine_json::parse_hyperfine_json;
 use crate::markdown::{
@@ -52,6 +53,12 @@ pub struct BenchmarkCliArgs {
     pub gcobol_mode: CompilerAvailabilityMode,
     /// Policy governing how `markdown_out` is updated or checked.
     pub update_mode: TableUpdateMode,
+    /// Optional per-workload `coblang / oracle` execution ratio ceiling (`--max-workload-ratio`).
+    pub max_workload_ratio: Option<SpeedupRatioCeiling>,
+    /// Optional suite-wide total `coblang / oracle` execution ratio ceiling (`--max-total-ratio`).
+    pub max_total_ratio: Option<SpeedupRatioCeiling>,
+    /// Optional tolerance ceiling for `coblang -O3` vs `coblang -O2` (`--require-o3-not-slower-than-o2-pct`).
+    pub o3_vs_o2_tolerance: Option<O3SlowdownTolerancePct>,
 }
 
 /// Calibrated active or inactive state of one GNU COBOL oracle compiler.
@@ -825,6 +832,139 @@ fn persist_benchmark_outputs(
     Ok(())
 }
 
+/// Checks a single `(candidate / baseline)` latency pair against `ceiling`, returning
+/// [`CoblangError::BenchmarkRegressionExceeded`] when violated.
+///
+/// # Arguments
+///
+/// * `metric` - Ratchet category (`"workload-ratio"`, `"total-ratio"`, or `"o3-vs-o2"`).
+/// * `workload` - Workload stem or `"TOTAL"` label.
+/// * `candidate` - Measured candidate duration.
+/// * `baseline` - Reference compiler duration.
+/// * `ceiling` - Configured [`SpeedupRatioCeiling`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::BenchmarkRegressionExceeded`] if `candidate / baseline` exceeds `ceiling`.
+fn check_ratio_ceiling(
+    metric: &'static str,
+    workload: &str,
+    candidate: Microseconds,
+    baseline: Microseconds,
+    ceiling: SpeedupRatioCeiling,
+) -> Result<()> {
+    let observed = candidate.ratio_over(baseline);
+    if ceiling.is_exceeded_by(observed) {
+        return Err(CoblangError::BenchmarkRegressionExceeded {
+            metric,
+            workload: workload.to_owned(),
+            observed_ratio: format!("{observed:.3}x"),
+            ceiling_ratio: format!("{:.3}x", ceiling.get()),
+        });
+    }
+    Ok(())
+}
+
+/// Sums the execution median across `rows` for a single GNU oracle when every row is [`OracleSlotState::Measured`].
+///
+/// # Arguments
+///
+/// * `rows` - Measured workload rows.
+/// * `oracle` - Target [`GnuOracleKind`].
+#[must_use]
+fn sum_oracle_execution_if_complete(
+    rows: &[BenchmarkWorkloadRow],
+    oracle: GnuOracleKind,
+) -> Option<Microseconds> {
+    let mut total = Microseconds::ZERO;
+    for row in rows {
+        let slot = match oracle {
+            GnuOracleKind::Cobc => &row.cobc,
+            GnuOracleKind::Gcobol => &row.gcobol,
+        };
+        match slot {
+            OracleSlotState::Measured(m) => {
+                total = total.saturating_add(m.execution.median);
+            }
+            OracleSlotState::Unavailable { .. } => return None,
+        }
+    }
+    Some(total)
+}
+
+/// Evaluates all configured regression ratchets (`--max-workload-ratio`, `--max-total-ratio`,
+/// and `--require-o3-not-slower-than-o2-pct`) against `rows`.
+///
+/// # Arguments
+///
+/// * `args` - Benchmark CLI configuration holding optional ceiling thresholds.
+/// * `rows` - Measured [`BenchmarkWorkloadRow`] slice (`>= 1` element).
+///
+/// # Errors
+///
+/// Returns [`CoblangError::BenchmarkRegressionExceeded`] when any active ceiling is exceeded.
+pub fn verify_regression_ratchets(
+    args: &BenchmarkCliArgs,
+    rows: &[BenchmarkWorkloadRow],
+) -> Result<()> {
+    if let Some(wl_ceiling) = args.max_workload_ratio {
+        for row in rows {
+            for (oracle_name, slot) in [("cobc", &row.cobc), ("gcobol", &row.gcobol)] {
+                if let OracleSlotState::Measured(m) = slot {
+                    for (opt, cand) in [
+                        (CoblangOptSlot::O2, row.coblang_o2.execution.median),
+                        (CoblangOptSlot::O3, row.coblang_o3.execution.median),
+                    ] {
+                        let label = format!(
+                            "{} ({} vs {oracle_name})",
+                            row.stem.as_str(),
+                            opt.opt_flag()
+                        );
+                        check_ratio_ceiling(
+                            "workload-ratio",
+                            &label,
+                            cand,
+                            m.execution.median,
+                            wl_ceiling,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(tot_ceiling) = args.max_total_ratio {
+        let mut tot_o2 = Microseconds::ZERO;
+        let mut tot_o3 = Microseconds::ZERO;
+        for row in rows {
+            tot_o2 = tot_o2.saturating_add(row.coblang_o2.execution.median);
+            tot_o3 = tot_o3.saturating_add(row.coblang_o3.execution.median);
+        }
+        for oracle in [GnuOracleKind::Cobc, GnuOracleKind::Gcobol] {
+            if let Some(tot_oracle) = sum_oracle_execution_if_complete(rows, oracle) {
+                for (opt, cand) in [(CoblangOptSlot::O2, tot_o2), (CoblangOptSlot::O3, tot_o3)] {
+                    let label = format!("TOTAL ({} vs {})", opt.opt_flag(), oracle.binary_name());
+                    check_ratio_ceiling("total-ratio", &label, cand, tot_oracle, tot_ceiling)?;
+                }
+            }
+        }
+    }
+
+    if let Some(o3_tol) = args.o3_vs_o2_tolerance {
+        let ceiling = o3_tol.ceiling();
+        for row in rows {
+            check_ratio_ceiling(
+                "o3-vs-o2",
+                row.stem.as_str(),
+                row.coblang_o3.execution.median,
+                row.coblang_o2.execution.median,
+                ceiling,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Executes the complete `coblang-bench` suite and updates/checks `BENCHMARKS.md` + optional JSON output.
 ///
 /// # Arguments
@@ -914,6 +1054,8 @@ pub fn run_benchmark_suite(
     for (source_path, stem) in &workloads {
         rows.push(benchmark_single_workload(source_path, stem, &ctx)?);
     }
+
+    verify_regression_ratchets(args, &rows)?;
 
     let rendered_table = render_benchmark_table(&rows, &cobc_header, &gcobol_header);
     let report = BenchmarkSuiteReport {

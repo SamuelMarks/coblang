@@ -31,9 +31,15 @@ use coblang_hir::{
     NumericSignSpec, ResolvedHirModule, Signedness, TruncationPolicy,
 };
 use coblang_intrinsics::IntrinsicId;
+use coblang_mlir::fast_decimal::{
+    FastDecimalStoreKind, FastNumericWidth, PackedSignRule, ScaleAlignPlan,
+    classify_fast_decimal_expr, classify_fast_decimal_load, classify_fast_decimal_store,
+    try_classify_fast_decimal_arith, try_classify_fast_decimal_cmp,
+};
 use coblang_mlir::ops::{RtDispatchTarget, RtReturnKind};
 use coblang_mlir::opt_fastpath::{
-    try_classify_fast_int_cmp, try_classify_fast_int_move, try_classify_fast_move,
+    FastIntWidth, ModuloSemantics, select_fast_cmp_width, try_classify_fast_int_cmp,
+    try_classify_fast_int_move, try_classify_fast_move,
 };
 use coblang_mlir::storage_init::{build_program_storage_plan, build_serialized_init_plan};
 use coblang_mlir::{
@@ -227,6 +233,10 @@ fn ops_and_opt_fastpath_remaining_arms() -> Result<()> {
     assert_eq!(
         RtDispatchTarget::M12LeaveModule.symbol_name(),
         "coblang_rt_m12_leave_module"
+    );
+    assert_eq!(
+        RtDispatchTarget::UnstrByteFast.symbol_name(),
+        "coblang_rt_unstring_byte_fast"
     );
     assert_eq!(
         RtDispatchTarget::Utf8RefModOff.return_kind(),
@@ -1569,5 +1579,2259 @@ PAR-TWO.
 END PROGRAM PROFDMP1.
 ";
     let _ = compile_and_lower_llvm("profdmp1.cob", SourceFormat::Free, src2, &cfg2)?;
+    Ok(())
+}
+
+/// Exercises Phase 3 `opt_fastpath` `HirType::Index`, `FUNCTION MOD`/`REM`, and `FastIntWidth::{I64, I128}` interval bounds.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exhaustive Phase 3 branch matrix for Index, IntModRem, and i64/i128 interval selection."
+)]
+fn phase3_opt_fastpath_index_mod_rem_and_width_bounds() -> Result<()> {
+    let mut interner = SymbolInterner::new();
+    let sym_3 = interner.intern("3")?;
+    let sym_neg1 = interner.intern("-1")?;
+    let sym_u63 = interner.intern("9223372036854775808")?;
+    let sym_udf = interner.intern("MYUDF")?;
+    let sym_loc = interner.intern("P; ; 1")?;
+    let sp = mk_span(FileId::new(0));
+
+    let mk_bin = |bw: u8,
+                  digs: u8,
+                  scale: i16,
+                  sign: Signedness,
+                  trunc: TruncationPolicy|
+     -> Result<HirPlace> {
+        Ok(mk_place(
+            0,
+            0,
+            HirType::BinaryInt {
+                byte_width: bw,
+                digits: DigitCount::try_new(digs)?,
+                scale: ScaleFactor::try_new(scale)?,
+                sign,
+                endian: BinaryEndianness::Native,
+                trunc,
+            },
+            sp,
+        ))
+    };
+
+    let idx_pl = mk_place(0, 0, HirType::Index, sp);
+    let s4_pl = mk_bin(
+        4,
+        9,
+        0,
+        Signedness::Signed,
+        TruncationPolicy::FullBinaryRange,
+    )?;
+    let u4_pl = mk_bin(
+        4,
+        9,
+        0,
+        Signedness::Unsigned,
+        TruncationPolicy::FullBinaryRange,
+    )?;
+    let s8_pl = mk_bin(
+        8,
+        18,
+        0,
+        Signedness::Signed,
+        TruncationPolicy::FullBinaryRange,
+    )?;
+    let u8_pl = mk_bin(
+        8,
+        18,
+        0,
+        Signedness::Unsigned,
+        TruncationPolicy::FullBinaryRange,
+    )?;
+    let s4_sc2 = mk_bin(
+        4,
+        9,
+        2,
+        Signedness::Signed,
+        TruncationPolicy::FullBinaryRange,
+    )?;
+    let narrow_pic_pl = mk_bin(4, 9, 0, Signedness::Signed, TruncationPolicy::TruncateToPic)?;
+    let wide_pic_pl = mk_bin(
+        8,
+        19,
+        0,
+        Signedness::Signed,
+        TruncationPolicy::TruncateToPic,
+    )?;
+
+    let c3 = HirExpr::Const {
+        value: HirConstValue::Decimal {
+            text: sym_3,
+            scale: ScaleFactor::ZERO,
+            sign: HirDecimalSign::UnsignedOrEmbedded,
+        },
+        span: sp,
+    };
+    let c_neg1 = HirExpr::Const {
+        value: HirConstValue::Decimal {
+            text: sym_neg1,
+            scale: ScaleFactor::ZERO,
+            sign: HirDecimalSign::Negative,
+        },
+        span: sp,
+    };
+    let c_u63 = HirExpr::Const {
+        value: HirConstValue::Decimal {
+            text: sym_u63,
+            scale: ScaleFactor::ZERO,
+            sign: HirDecimalSign::UnsignedOrEmbedded,
+        },
+        span: sp,
+    };
+
+    // Index target and source (scale == 0 vs scale != 0).
+    let idx_plan = try_classify_fast_int_move(&idx_pl, &c3, &interner);
+    assert_eq!(idx_plan.as_ref().map(|p| p.width), Some(FastIntWidth::I64));
+    assert!(idx_plan.is_some_and(|p| !p.expr.has_div()));
+    assert!(
+        try_classify_fast_int_move(&s4_pl, &HirExpr::Place(idx_pl.clone()), &interner).is_some()
+    );
+    assert!(
+        try_classify_fast_int_move(&s4_sc2, &HirExpr::Place(idx_pl.clone()), &interner).is_none()
+    );
+
+    // Build M12 calls for MOD, REM, and rejection cases.
+    let mk_m12 = |callee: HirM12Callee, args: Vec<HirM12Arg>, refmod: Option<HirRefMod>| {
+        HirExpr::M12Call(Box::new(HirM12FunctionCall {
+            callee,
+            args,
+            refmod,
+            return_ty: s8_pl.effective_ty.clone(),
+            location_sym: sym_loc,
+            span: sp,
+        }))
+    };
+    let mod_cal = HirM12Callee::Intrinsic {
+        abi_code: IntrinsicId::Mod.to_abi_code(),
+    };
+    let rem_cal = HirM12Callee::Intrinsic {
+        abi_code: IntrinsicId::Rem.to_abi_code(),
+    };
+    let abs_cal = HirM12Callee::Intrinsic {
+        abi_code: IntrinsicId::Abs.to_abi_code(),
+    };
+
+    let mod_ok = mk_m12(
+        mod_cal.clone(),
+        vec![
+            HirM12Arg::Expr(HirExpr::Place(s4_pl.clone())),
+            HirM12Arg::Expr(c3.clone()),
+        ],
+        None,
+    );
+    let rem_ok = mk_m12(
+        rem_cal.clone(),
+        vec![
+            HirM12Arg::Expr(HirExpr::Place(s4_pl.clone())),
+            HirM12Arg::Expr(c3.clone()),
+        ],
+        None,
+    );
+    assert_ne!(
+        ModuloSemantics::FlooredIsoMod,
+        ModuloSemantics::TruncatedIsoRem
+    );
+    assert_eq!(
+        try_classify_fast_int_move(&s4_pl, &mod_ok, &interner).map(|p| p.width),
+        Some(FastIntWidth::I64)
+    );
+    assert_eq!(
+        try_classify_fast_int_move(&s4_pl, &rem_ok, &interner).map(|p| p.width),
+        Some(FastIntWidth::I64)
+    );
+    // MOD nested inside Mul (`is_63bit_bounded` on `IntModRem`).
+    let mod_mul = HirExpr::Binary {
+        op: HirBinOp::Mul,
+        lhs: Box::new(mod_ok.clone()),
+        rhs: Box::new(c3.clone()),
+        span: sp,
+    };
+    assert_eq!(
+        try_classify_fast_int_move(&s4_pl, &mod_mul, &interner).map(|p| p.width),
+        Some(FastIntWidth::I64)
+    );
+
+    // Reject scale != 0, refmod, UDF, non-MOD/REM, bad arg count/kind, non-fast args, Div args, and unbounded 64-bit unsigned args.
+    assert!(try_classify_fast_int_move(&s4_sc2, &mod_ok, &interner).is_none());
+    let rm_some = Some(HirRefMod {
+        offset: Box::new(c3.clone()),
+        length: None,
+    });
+    let div_s4 = HirExpr::Binary {
+        op: HirBinOp::Div,
+        lhs: Box::new(HirExpr::Place(s4_pl.clone())),
+        rhs: Box::new(c3.clone()),
+        span: sp,
+    };
+    for bad_call in [
+        mk_m12(
+            mod_cal.clone(),
+            vec![HirM12Arg::Expr(c3.clone()), HirM12Arg::Expr(c3.clone())],
+            rm_some,
+        ),
+        mk_m12(
+            HirM12Callee::UserDefined {
+                external_name: sym_udf,
+            },
+            vec![HirM12Arg::Expr(c3.clone()), HirM12Arg::Expr(c3.clone())],
+            None,
+        ),
+        mk_m12(abs_cal, vec![HirM12Arg::Expr(c3.clone())], None),
+        mk_m12(mod_cal.clone(), vec![HirM12Arg::Expr(c3.clone())], None),
+        mk_m12(
+            mod_cal.clone(),
+            vec![HirM12Arg::Omitted, HirM12Arg::Expr(c3.clone())],
+            None,
+        ),
+        mk_m12(
+            mod_cal.clone(),
+            vec![
+                HirM12Arg::Expr(HirExpr::LengthOf(s4_pl.clone())),
+                HirM12Arg::Expr(c3.clone()),
+            ],
+            None,
+        ),
+        mk_m12(
+            mod_cal.clone(),
+            vec![
+                HirM12Arg::Expr(c3.clone()),
+                HirM12Arg::Expr(HirExpr::LengthOf(s4_pl.clone())),
+            ],
+            None,
+        ),
+        mk_m12(
+            mod_cal.clone(),
+            vec![HirM12Arg::Expr(div_s4.clone()), HirM12Arg::Expr(c3.clone())],
+            None,
+        ),
+        mk_m12(
+            mod_cal.clone(),
+            vec![HirM12Arg::Expr(c3.clone()), HirM12Arg::Expr(div_s4.clone())],
+            None,
+        ),
+        mk_m12(
+            mod_cal.clone(),
+            vec![
+                HirM12Arg::Expr(HirExpr::Place(u8_pl.clone())),
+                HirM12Arg::Expr(c3.clone()),
+            ],
+            None,
+        ),
+        mk_m12(
+            mod_cal.clone(),
+            vec![
+                HirM12Arg::Expr(c3.clone()),
+                HirM12Arg::Expr(HirExpr::Place(u8_pl.clone())),
+            ],
+            None,
+        ),
+    ] {
+        assert!(try_classify_fast_int_move(&s4_pl, &bad_call, &interner).is_none());
+    }
+
+    // Width selection across `I64` vs `I128` interval bounds & target rules.
+    assert_eq!(
+        try_classify_fast_int_move(&s8_pl, &c_u63, &interner).map(|p| p.width),
+        Some(FastIntWidth::I128)
+    );
+    assert_eq!(
+        try_classify_fast_int_move(
+            &s8_pl,
+            &HirExpr::Neg(Box::new(HirExpr::Place(u8_pl.clone()))),
+            &interner
+        )
+        .map(|p| p.width),
+        Some(FastIntWidth::I128)
+    );
+    assert_eq!(
+        try_classify_fast_int_move(
+            &s8_pl,
+            &HirExpr::Neg(Box::new(HirExpr::Place(s8_pl.clone()))),
+            &interner
+        )
+        .map(|p| p.width),
+        Some(FastIntWidth::I128)
+    );
+    assert_eq!(
+        try_classify_fast_int_move(
+            &s8_pl,
+            &HirExpr::Neg(Box::new(HirExpr::Place(s4_pl.clone()))),
+            &interner
+        )
+        .map(|p| p.width),
+        Some(FastIntWidth::I64)
+    );
+    // Binary lhs None, rhs None, lo < i64::MIN (`s8 + (-1)`), Sub, Mul, Div i64 vs Div i128.
+    let left_wide_add = HirExpr::Binary {
+        op: HirBinOp::Add,
+        lhs: Box::new(HirExpr::Place(u8_pl.clone())),
+        rhs: Box::new(c3.clone()),
+        span: sp,
+    };
+    let right_wide_add = HirExpr::Binary {
+        op: HirBinOp::Add,
+        lhs: Box::new(c3.clone()),
+        rhs: Box::new(HirExpr::Place(u8_pl.clone())),
+        span: sp,
+    };
+    let s8_underflow = HirExpr::Binary {
+        op: HirBinOp::Add,
+        lhs: Box::new(HirExpr::Place(s8_pl.clone())),
+        rhs: Box::new(c_neg1),
+        span: sp,
+    };
+    let s4_sub = HirExpr::Binary {
+        op: HirBinOp::Sub,
+        lhs: Box::new(HirExpr::Place(s4_pl.clone())),
+        rhs: Box::new(c3.clone()),
+        span: sp,
+    };
+    let div_s8 = HirExpr::Binary {
+        op: HirBinOp::Div,
+        lhs: Box::new(HirExpr::Place(s8_pl.clone())),
+        rhs: Box::new(c3.clone()),
+        span: sp,
+    };
+    assert_eq!(
+        try_classify_fast_int_move(&s8_pl, &left_wide_add, &interner).map(|p| p.width),
+        Some(FastIntWidth::I128)
+    );
+    assert_eq!(
+        try_classify_fast_int_move(&s8_pl, &right_wide_add, &interner).map(|p| p.width),
+        Some(FastIntWidth::I128)
+    );
+    assert_eq!(
+        try_classify_fast_int_move(&s8_pl, &s8_underflow, &interner).map(|p| p.width),
+        Some(FastIntWidth::I128)
+    );
+    assert_eq!(
+        try_classify_fast_int_move(&s4_pl, &s4_sub, &interner).map(|p| p.width),
+        Some(FastIntWidth::I64)
+    );
+    assert_eq!(
+        try_classify_fast_int_move(&s4_pl, &div_s4, &interner).map(|p| p.width),
+        Some(FastIntWidth::I64)
+    );
+    assert_eq!(
+        try_classify_fast_int_move(&s8_pl, &div_s8, &interner).map(|p| p.width),
+        Some(FastIntWidth::I128)
+    );
+
+    // IntModRem where dividend or divisor overflows signed i64 (`s4` vs `u4 * u4`? No: `u4 * u4` fits i64 (`2^64`? `4.29e9^2 = 1.84e19 > i64::MAX`!)).
+    let u4_sq = HirExpr::Binary {
+        op: HirBinOp::Mul,
+        lhs: Box::new(HirExpr::Place(u4_pl.clone())),
+        rhs: Box::new(HirExpr::Place(u4_pl.clone())),
+        span: sp,
+    };
+    // Or `s8` cannot be inside `Mod` at depth > 0, so use `c_u63` (`2^63 > i64::MAX`, depth 0!).
+    let mod_div_i128 = mk_m12(
+        mod_cal.clone(),
+        vec![HirM12Arg::Expr(c_u63.clone()), HirM12Arg::Expr(c3.clone())],
+        None,
+    );
+    let mod_den_i128 = mk_m12(
+        mod_cal,
+        vec![HirM12Arg::Expr(c3.clone()), HirM12Arg::Expr(c_u63)],
+        None,
+    );
+    assert_eq!(
+        try_classify_fast_int_move(&s8_pl, &u4_sq, &interner).map(|p| p.width),
+        Some(FastIntWidth::I128)
+    );
+    assert_eq!(
+        try_classify_fast_int_move(&s8_pl, &mod_div_i128, &interner).map(|p| p.width),
+        Some(FastIntWidth::I128)
+    );
+    assert_eq!(
+        try_classify_fast_int_move(&s8_pl, &mod_den_i128, &interner).map(|p| p.width),
+        Some(FastIntWidth::I128)
+    );
+
+    // Unsigned target magnitude guard (`lo <= i64::MIN`), FullBinary u8 target, PicModulo 9 vs 19 digits, and cmp width.
+    assert_eq!(
+        try_classify_fast_int_move(&u4_pl, &HirExpr::Place(s8_pl.clone()), &interner)
+            .map(|p| p.width),
+        Some(FastIntWidth::I128)
+    );
+    assert_eq!(
+        try_classify_fast_int_move(&u4_pl, &HirExpr::Place(s4_pl.clone()), &interner)
+            .map(|p| p.width),
+        Some(FastIntWidth::I64)
+    );
+    assert_eq!(
+        try_classify_fast_int_move(&u8_pl, &HirExpr::Place(s4_pl.clone()), &interner)
+            .map(|p| p.width),
+        Some(FastIntWidth::I128)
+    );
+    assert_eq!(
+        try_classify_fast_int_move(&narrow_pic_pl, &c3, &interner).map(|p| p.width),
+        Some(FastIntWidth::I64)
+    );
+    assert_eq!(
+        try_classify_fast_int_move(&wide_pic_pl, &c3, &interner).map(|p| p.width),
+        Some(FastIntWidth::I128)
+    );
+
+    assert!(matches!(
+        try_classify_fast_int_cmp(&HirExpr::Place(idx_pl), &c3, &interner),
+        Some((left_64, right_64)) if select_fast_cmp_width(&left_64, &right_64) == FastIntWidth::I64
+    ));
+    assert!(matches!(
+        try_classify_fast_int_cmp(&HirExpr::Place(u8_pl), &c3, &interner),
+        Some((left_128, right_128))
+            if select_fast_cmp_width(&left_128, &right_128) == FastIntWidth::I128
+                && select_fast_cmp_width(&right_128, &left_128) == FastIntWidth::I128
+    ));
+    Ok(())
+}
+
+/// Exercises Phase 3 MLIR/LLVM lowering for `INDEXED BY`, `FUNCTION MOD`/`REM` (with/without `>>TURN`), and static/dynamic `OCCURS` subscripts.
+#[test]
+fn phase3_mlir_lowering_mod_rem_index_and_static_subscripts() -> Result<()> {
+    let cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    let src_no_ec = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. P3FAST.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-I        PIC S9(9) COMP-5 VALUE 7.
+01 WS-J        PIC S9(9) COMP-5 VALUE 2.
+01 WS-R4       PIC S9(9) COMP-5 VALUE 0.
+01 WS-R8       PIC S9(18) COMP-5 VALUE 0.
+01 WS-PIC      PIC S9(9) COMP VALUE 0.
+01 WS-DEC      PIC S9(5)V99 COMP-3 VALUE 12.50.
+01 WS-TBL.
+   05 WS-CH    PIC X OCCURS 8 TIMES INDEXED BY IDX-1.
+   05 WS-MAT   OCCURS 4 TIMES INDEXED BY IDX-M1.
+      10 WS-CELL PIC S9(9) COMP-5 OCCURS 4 TIMES INDEXED BY IDX-M2.
+PROCEDURE DIVISION.
+    MOVE 'A' TO WS-CH(1).
+    MOVE 'B' TO WS-CH(2).
+    MOVE 'C' TO WS-CH(WS-I).
+    COMPUTE WS-CELL(1, 1) = 10.
+    COMPUTE WS-CELL(2, WS-J) = WS-I / WS-J.
+    COMPUTE WS-CELL(WS-I, WS-J) = FUNCTION MOD(WS-I, 4) + FUNCTION REM(WS-I, -3).
+    MOVE WS-CH(FUNCTION MOD(WS-I, 4) + 1) TO WS-CH(FUNCTION REM(WS-I, 4) + 1).
+    MOVE WS-CH(FUNCTION MOD(WS-DEC, 2) + 1) TO WS-CH(FUNCTION MOD(2, WS-DEC) + 1).
+    MOVE WS-CH(FUNCTION ABS(WS-I)) TO WS-CH(1).
+    COMPUTE WS-R8 = FUNCTION MOD(WS-I, 3).
+    COMPUTE WS-PIC = FUNCTION REM(WS-I, 3).
+    SET IDX-1 TO 1.
+    SET IDX-1 UP BY 2.
+    SET IDX-1 DOWN BY 1.
+    IF IDX-1 > 4 OR FUNCTION MOD(WS-I, 2) = 0
+        ADD 1 TO WS-R4
+    END-IF.
+    STOP RUN.
+";
+    let llvm_no_ec = compile_and_lower_llvm("p3fast.cob", SourceFormat::Free, src_no_ec, &cfg)?;
+    assert!(llvm_no_ec.contains("llvm.srem"));
+
+    let src_with_ec = "
+>>TURN EC-ARGUMENT-FUNCTION CHECKING ON
+IDENTIFICATION DIVISION.
+PROGRAM-ID. P3EC.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-I   PIC S9(9) COMP-5 VALUE 7.
+01 WS-Z   PIC S9(9) COMP-5 VALUE 0.
+01 WS-OUT PIC S9(9) COMP-5 VALUE 0.
+01 WS-ARR.
+   05 WS-EL PIC X OCCURS 4 TIMES.
+PROCEDURE DIVISION.
+DECLARATIVES.
+EC-SEC SECTION.
+    USE AFTER EXCEPTION EC-ARGUMENT-FUNCTION.
+EC-PAR.
+    ADD 1 TO WS-OUT.
+    RESUME AT NEXT STATEMENT.
+END DECLARATIVES.
+MAIN-SEC SECTION.
+MAIN-PAR.
+    MOVE FUNCTION MOD(WS-I, WS-Z) TO WS-OUT.
+    MOVE WS-EL(FUNCTION REM(WS-I, WS-Z) + 1) TO WS-EL(1).
+    IF FUNCTION MOD(WS-I, WS-Z) = 0
+        ADD 1 TO WS-OUT
+    END-IF.
+    STOP RUN.
+";
+    let llvm_ec = compile_and_lower_llvm("p3ec.cob", SourceFormat::Free, src_with_ec, &cfg)?;
+    assert!(llvm_ec.contains("coblang_rt_m13_debug_prepare"));
+    Ok(())
+}
+
+/// Exercises Phase 3 synthetic HIR subscript constants (`ZERO`, negative, 19-digit) and `M12Call` subscript guards.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Constructs synthetic HIR subscript constant and M12Call guard variants in one module."
+)]
+fn phase3_synthetic_hir_subscript_constants_and_m12_guards() -> Result<()> {
+    let cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    let src_base = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. P3SYN.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-TBL.
+   05 WS-CH PIC X OCCURS 8 TIMES.
+PROCEDURE DIVISION.
+    STOP RUN.
+";
+    let resolver = InMemoryCopybookResolver::new();
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let mut sm = SourceMap::new();
+    let mut interner = SymbolInterner::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let unit = preprocess_source_file(
+        "p3syn.cob",
+        Path::new("."),
+        src_base,
+        &pp_cfg,
+        &mut sm,
+        &mut sink,
+    )?;
+    let grp = parse_preprocessed_unit(&unit, &cfg, &mut interner, &mut sink)?;
+    let mut hir = lower_compilation_group(&grp, &cfg, &mut interner, &mut sink)?;
+    let sym_neg2 = interner.intern("-2")?;
+    let sym_19d = interner.intern("9999999999999999999")?;
+    let sym_udf = interner.intern("EXTUDF")?;
+    let sym_loc = interner.intern("P3FAST; ; 1")?;
+    if let Some(p0) = hir.0.programs.first_mut() {
+        let sp = p0.span;
+        if let Some((ch_idx, ch_item)) = p0
+            .data_items
+            .iter()
+            .enumerate()
+            .find(|(_, it)| !it.dimensions.is_empty() && it.ty.static_byte_size() == 1)
+        {
+            let ch_id = DataItemId::new(u32::try_from(ch_idx).unwrap_or(0));
+            let ch_ty = ch_item.ty.clone();
+            let one_c = HirExpr::Const {
+                value: HirConstValue::Figurative(HirFigurative::Zero),
+                span: sp,
+            };
+            let neg_c = HirExpr::Const {
+                value: HirConstValue::Decimal {
+                    text: sym_neg2,
+                    scale: ScaleFactor::ZERO,
+                    sign: HirDecimalSign::Negative,
+                },
+                span: sp,
+            };
+            let big_c = HirExpr::Const {
+                value: HirConstValue::Decimal {
+                    text: sym_19d,
+                    scale: ScaleFactor::ZERO,
+                    sign: HirDecimalSign::UnsignedOrEmbedded,
+                },
+                span: sp,
+            };
+            let m12_rm = HirExpr::M12Call(Box::new(HirM12FunctionCall {
+                callee: HirM12Callee::Intrinsic {
+                    abi_code: IntrinsicId::Mod.to_abi_code(),
+                },
+                args: vec![
+                    HirM12Arg::Expr(one_c.clone()),
+                    HirM12Arg::Expr(one_c.clone()),
+                ],
+                refmod: Some(HirRefMod {
+                    offset: Box::new(one_c.clone()),
+                    length: None,
+                }),
+                return_ty: HirType::Alphanumeric {
+                    byte_len: 2,
+                    justified: JustifiedSpec::Left,
+                },
+                location_sym: sym_loc,
+                span: sp,
+            }));
+            let m12_1arg = HirExpr::M12Call(Box::new(HirM12FunctionCall {
+                callee: HirM12Callee::Intrinsic {
+                    abi_code: IntrinsicId::Mod.to_abi_code(),
+                },
+                args: vec![HirM12Arg::Expr(one_c.clone())],
+                refmod: None,
+                return_ty: HirType::Index,
+                location_sym: sym_loc,
+                span: sp,
+            }));
+            let m12_udf = HirExpr::M12Call(Box::new(HirM12FunctionCall {
+                callee: HirM12Callee::UserDefined {
+                    external_name: sym_udf,
+                },
+                args: Vec::new(),
+                refmod: None,
+                return_ty: HirType::Index,
+                location_sym: sym_loc,
+                span: sp,
+            }));
+            for sub_e in [one_c.clone(), neg_c, big_c, m12_rm, m12_1arg, m12_udf] {
+                let pl = HirPlace {
+                    item: ch_id,
+                    static_offset: ByteOffset::ZERO,
+                    subscripts: vec![(sub_e, 1)],
+                    refmod: None,
+                    effective_ty: ch_ty.clone(),
+                    check_mask: ExceptionCheckMask::default(),
+                    span: sp,
+                };
+                p0.entry_statements.insert(
+                    0,
+                    HirStmt::Move {
+                        src: one_c.clone(),
+                        dst: pl,
+                        span: sp,
+                    },
+                );
+            }
+        }
+    }
+    let ctx = CobolMlirContext::new();
+    let verified = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
+    let _ = lower_cobol_to_llvm_mlir(
+        &ctx,
+        &verified,
+        OptimizationLevel::O2,
+        MainEntryMode::EmitMain,
+    )?;
+    Ok(())
+}
+
+/// Exercises Phase 4 `fast_decimal` domain types, `ScaleAlignPlan`, load/store/expr/arith/cmp classifiers, and all rejection arms.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exhaustive Phase 4 planner unit-test matrix covering every domain method and classifier branch."
+)]
+fn phase4_fast_decimal_planner_domain_and_rejection_matrix() -> Result<()> {
+    use coblang_common::PackedByteLen;
+    use coblang_hir::{
+        Comp6Mode, HirDisplayStyle, HirParamLengthMode, HirParamOptionality, HirParamSource,
+        HirPassingMode, HirUsingParam,
+    };
+
+    assert_eq!(
+        FastNumericWidth::from_max_digits(0),
+        Some(FastNumericWidth::Bits64)
+    );
+    assert_eq!(
+        FastNumericWidth::from_max_digits(18),
+        Some(FastNumericWidth::Bits64)
+    );
+    assert_eq!(
+        FastNumericWidth::from_max_digits(19),
+        Some(FastNumericWidth::Bits128)
+    );
+    assert_eq!(
+        FastNumericWidth::from_max_digits(37),
+        Some(FastNumericWidth::Bits128)
+    );
+    assert_eq!(
+        FastNumericWidth::from_max_digits(38),
+        Some(FastNumericWidth::Bits256)
+    );
+    assert_eq!(
+        FastNumericWidth::from_max_digits(75),
+        Some(FastNumericWidth::Bits256)
+    );
+    assert_eq!(FastNumericWidth::from_max_digits(76), None);
+
+    assert_eq!(FastNumericWidth::Bits64.bit_width(), 64);
+    assert_eq!(FastNumericWidth::Bits128.bit_width(), 128);
+    assert_eq!(FastNumericWidth::Bits256.bit_width(), 256);
+    assert_eq!(FastNumericWidth::Bits64.max_safe_digits(), 18);
+    assert_eq!(FastNumericWidth::Bits128.max_safe_digits(), 37);
+    assert_eq!(FastNumericWidth::Bits256.max_safe_digits(), 75);
+
+    assert!(PackedSignRule::SignedStandard.is_signed());
+    assert!(!PackedSignRule::UnsignedStandardF.is_signed());
+    assert!(!PackedSignRule::UnsignedComp6NoSignNibble.is_signed());
+
+    let narrow_len = PackedByteLen::try_new(2)?;
+    let wide_len = PackedByteLen::try_new(12)?;
+    let d3 = DigitCount::try_new(3)?;
+    let d23 = DigitCount::try_new(23)?;
+    for (sk, exp_sign, exp_w, exp_max_d) in [
+        (
+            FastDecimalStoreKind::BinaryNative {
+                byte_width: 1,
+                sign: Signedness::Signed,
+                digits: d3,
+                trunc: TruncationPolicy::FullBinaryRange,
+            },
+            Signedness::Signed,
+            FastNumericWidth::Bits64,
+            3_u8,
+        ),
+        (
+            FastDecimalStoreKind::BinaryNative {
+                byte_width: 2,
+                sign: Signedness::Unsigned,
+                digits: d3,
+                trunc: TruncationPolicy::FullBinaryRange,
+            },
+            Signedness::Unsigned,
+            FastNumericWidth::Bits64,
+            5,
+        ),
+        (
+            FastDecimalStoreKind::BinaryNative {
+                byte_width: 4,
+                sign: Signedness::Signed,
+                digits: d3,
+                trunc: TruncationPolicy::FullBinaryRange,
+            },
+            Signedness::Signed,
+            FastNumericWidth::Bits64,
+            10,
+        ),
+        (
+            FastDecimalStoreKind::BinaryNative {
+                byte_width: 8,
+                sign: Signedness::Signed,
+                digits: d3,
+                trunc: TruncationPolicy::FullBinaryRange,
+            },
+            Signedness::Signed,
+            FastNumericWidth::Bits64,
+            19,
+        ),
+        (
+            FastDecimalStoreKind::BinaryNative {
+                byte_width: 8,
+                sign: Signedness::Unsigned,
+                digits: d3,
+                trunc: TruncationPolicy::FullBinaryRange,
+            },
+            Signedness::Unsigned,
+            FastNumericWidth::Bits128,
+            20,
+        ),
+        (
+            FastDecimalStoreKind::PackedBcd {
+                byte_len: narrow_len,
+                digits: d3,
+                sign_rule: PackedSignRule::SignedStandard,
+            },
+            Signedness::Signed,
+            FastNumericWidth::Bits64,
+            3,
+        ),
+        (
+            FastDecimalStoreKind::PackedBcd {
+                byte_len: wide_len,
+                digits: d23,
+                sign_rule: PackedSignRule::UnsignedStandardF,
+            },
+            Signedness::Unsigned,
+            FastNumericWidth::Bits128,
+            23,
+        ),
+        (
+            FastDecimalStoreKind::UnsignedAsciiZoned {
+                byte_len: 3,
+                digits: d3,
+            },
+            Signedness::Unsigned,
+            FastNumericWidth::Bits64,
+            3,
+        ),
+        (
+            FastDecimalStoreKind::UnsignedAsciiZoned {
+                byte_len: 23,
+                digits: d23,
+            },
+            Signedness::Unsigned,
+            FastNumericWidth::Bits128,
+            23,
+        ),
+    ] {
+        assert_eq!(sk.signedness(), exp_sign);
+        assert_eq!(sk.stored_width(), exp_w);
+        assert_eq!(sk.to_load_kind_and_digits().1, exp_max_d);
+    }
+
+    // ScaleAlignPlan::try_align boundary cases.
+    assert!(ScaleAlignPlan::try_align((-200, 5), (100, 5), 0).is_none());
+    assert!(ScaleAlignPlan::try_align((100, 5), (-200, 5), 0).is_none());
+    assert!(ScaleAlignPlan::try_align((0, 40), (40, 40), 1).is_none());
+    assert!(ScaleAlignPlan::try_align((0, 0), (75, 0), 0).is_none());
+    assert!(ScaleAlignPlan::try_align((75, 0), (0, 0), 0).is_none());
+    assert!(ScaleAlignPlan::try_align((2, 5), (4, 7), 1).is_some());
+
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("P4DOM")?;
+    let sym_12 = interner.intern("12")?;
+    let sym_neg5 = interner.intern("-5")?;
+    let sym_bad = interner.intern("not_num")?;
+    let sym_huge = interner.intern("340282366920938463463374607431768211455")?;
+    let sym_19d = interner.intern("1234567890123456789")?;
+    let sym_37d = interner.intern("9999999999999999999999999999999999999")?;
+    let sym_udf = interner.intern("UDF4")?;
+    let sp = mk_span(FileId::new(0));
+
+    let mut prog = empty_prog(
+        psym,
+        HirProgramFormatting::default(),
+        HirPerformStyle::IsoStack,
+        Vec::new(),
+        sp,
+    );
+    prog.pic_l_depending
+        .insert(DataItemId::new(90), (DataItemId::new(0), 1));
+    prog.using_params.push(HirUsingParam {
+        source: HirParamSource::Using,
+        mode: HirPassingMode::ByReference,
+        optionality: HirParamOptionality::Required,
+        length_mode: HirParamLengthMode::AnyLength,
+        item: DataItemId::new(91),
+        span: sp,
+    });
+    prog.using_params.push(HirUsingParam {
+        source: HirParamSource::Using,
+        mode: HirPassingMode::ByReference,
+        optionality: HirParamOptionality::Required,
+        length_mode: HirParamLengthMode::Fixed,
+        item: DataItemId::new(92),
+        span: sp,
+    });
+
+    let c3_ty = HirType::PackedDecimal {
+        digits: DigitCount::try_new(7)?,
+        scale: ScaleFactor::try_new(2)?,
+        sign: Signedness::Signed,
+        unsigned_comp6: Comp6Mode::StandardComp3,
+    };
+    let c3_u_ty = HirType::PackedDecimal {
+        digits: DigitCount::try_new(6)?,
+        scale: ScaleFactor::ZERO,
+        sign: Signedness::Unsigned,
+        unsigned_comp6: Comp6Mode::StandardComp3,
+    };
+    let c6_ty = HirType::PackedDecimal {
+        digits: DigitCount::try_new(5)?,
+        scale: ScaleFactor::ZERO,
+        sign: Signedness::Unsigned,
+        unsigned_comp6: Comp6Mode::UnsignedComp6,
+    };
+    let c3_38_ty = HirType::PackedDecimal {
+        digits: DigitCount::try_new(38)?,
+        scale: ScaleFactor::ZERO,
+        sign: Signedness::Signed,
+        unsigned_comp6: Comp6Mode::StandardComp3,
+    };
+    let z0_ty = HirType::ZonedDecimal {
+        digits: DigitCount::try_new(4)?,
+        scale: ScaleFactor::ZERO,
+        sign: NumericSignSpec::Unsigned,
+        blank_zero: BlankZeroSpec::RetainZero,
+    };
+    let z2_ty = HirType::ZonedDecimal {
+        digits: DigitCount::try_new(4)?,
+        scale: ScaleFactor::try_new(2)?,
+        sign: NumericSignSpec::Unsigned,
+        blank_zero: BlankZeroSpec::RetainZero,
+    };
+    let z_signed_ty = HirType::ZonedDecimal {
+        digits: DigitCount::try_new(4)?,
+        scale: ScaleFactor::ZERO,
+        sign: NumericSignSpec::EmbeddedTrailing,
+        blank_zero: BlankZeroSpec::RetainZero,
+    };
+    let z_bwz_ty = HirType::ZonedDecimal {
+        digits: DigitCount::try_new(4)?,
+        scale: ScaleFactor::ZERO,
+        sign: NumericSignSpec::Unsigned,
+        blank_zero: BlankZeroSpec::BlankWhenZero,
+    };
+    let z_38_ty = HirType::ZonedDecimal {
+        digits: DigitCount::try_new(38)?,
+        scale: ScaleFactor::ZERO,
+        sign: NumericSignSpec::Unsigned,
+        blank_zero: BlankZeroSpec::RetainZero,
+    };
+
+    // Load & Store classification matrix.
+    let mut rm_pl = mk_place(1, 0, c3_ty.clone(), sp);
+    rm_pl.refmod = Some(HirRefMod {
+        offset: Box::new(HirExpr::Const {
+            value: HirConstValue::Figurative(HirFigurative::Zero),
+            span: sp,
+        }),
+        length: None,
+    });
+    assert!(classify_fast_decimal_load(&rm_pl, &prog).is_none());
+    assert!(classify_fast_decimal_store(&rm_pl, &prog).is_none());
+    assert!(classify_fast_decimal_load(&mk_place(90, 0, c3_ty.clone(), sp), &prog).is_none());
+    assert!(classify_fast_decimal_store(&mk_place(90, 0, c3_ty.clone(), sp), &prog).is_none());
+    assert!(classify_fast_decimal_load(&mk_place(91, 0, c3_ty.clone(), sp), &prog).is_none());
+    assert!(classify_fast_decimal_store(&mk_place(91, 0, c3_ty.clone(), sp), &prog).is_none());
+    assert!(classify_fast_decimal_load(&mk_place(92, 0, HirType::Index, sp), &prog).is_some());
+    assert!(classify_fast_decimal_store(&mk_place(92, 0, HirType::Index, sp), &prog).is_none());
+
+    for bw in [1_u8, 2, 4, 8] {
+        for sgn in [Signedness::Signed, Signedness::Unsigned] {
+            let bty = HirType::BinaryInt {
+                byte_width: bw,
+                digits: DigitCount::try_new(4)?,
+                scale: ScaleFactor::ZERO,
+                sign: sgn,
+                endian: BinaryEndianness::Native,
+                trunc: TruncationPolicy::FullBinaryRange,
+            };
+            let pl = mk_place(1, 0, bty, sp);
+            assert!(classify_fast_decimal_load(&pl, &prog).is_some());
+            assert!(classify_fast_decimal_store(&pl, &prog).is_some());
+        }
+    }
+    for bad_ty in [
+        HirType::BinaryInt {
+            byte_width: 3,
+            digits: DigitCount::try_new(4)?,
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Signed,
+            endian: BinaryEndianness::Native,
+            trunc: TruncationPolicy::FullBinaryRange,
+        },
+        HirType::BinaryInt {
+            byte_width: 4,
+            digits: DigitCount::try_new(4)?,
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Signed,
+            endian: BinaryEndianness::BigEndian,
+            trunc: TruncationPolicy::FullBinaryRange,
+        },
+        c3_38_ty,
+        z_signed_ty,
+        z_bwz_ty,
+        z_38_ty,
+        HirType::Pointer,
+    ] {
+        let pl = mk_place(1, 0, bad_ty, sp);
+        assert!(classify_fast_decimal_load(&pl, &prog).is_none());
+        assert!(classify_fast_decimal_store(&pl, &prog).is_none());
+    }
+    let bin_38_pl = mk_place(
+        1,
+        0,
+        HirType::BinaryInt {
+            byte_width: 8,
+            digits: DigitCount::try_new(38)?,
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Signed,
+            endian: BinaryEndianness::Native,
+            trunc: TruncationPolicy::TruncateToPic,
+        },
+        sp,
+    );
+    assert!(classify_fast_decimal_load(&bin_38_pl, &prog).is_some());
+    assert!(classify_fast_decimal_store(&bin_38_pl, &prog).is_none());
+
+    for good_ty in [c3_ty.clone(), c3_u_ty, c6_ty.clone(), z0_ty.clone()] {
+        let pl = mk_place(1, 0, good_ty, sp);
+        assert!(classify_fast_decimal_load(&pl, &prog).is_some());
+        assert!(classify_fast_decimal_store(&pl, &prog).is_some());
+    }
+    let mut ebcdic_prog = prog.clone();
+    ebcdic_prog.formatting.internal_charset = HirInternalCharset::Ebcdic;
+    assert!(classify_fast_decimal_load(&mk_place(1, 0, z0_ty.clone(), sp), &ebcdic_prog).is_none());
+    assert!(
+        classify_fast_decimal_store(&mk_place(1, 0, z0_ty.clone(), sp), &ebcdic_prog).is_none()
+    );
+
+    // Expression & ModRem & Arith & Cmp classification matrix.
+    let c3_pl = mk_place(1, 0, c3_ty, sp);
+    let c6_pl = mk_place(2, 0, c6_ty, sp);
+    let z0_pl = mk_place(3, 0, z0_ty, sp);
+    let z2_pl = mk_place(4, 0, z2_ty, sp);
+    let ptr_pl = mk_place(5, 0, HirType::Pointer, sp);
+    let zero_e = HirExpr::Const {
+        value: HirConstValue::Figurative(HirFigurative::Zero),
+        span: sp,
+    };
+    let space_e = HirExpr::Const {
+        value: HirConstValue::Figurative(HirFigurative::Space),
+        span: sp,
+    };
+    let dec12_e = HirExpr::Const {
+        value: HirConstValue::Decimal {
+            text: sym_12,
+            scale: ScaleFactor::ZERO,
+            sign: HirDecimalSign::UnsignedOrEmbedded,
+        },
+        span: sp,
+    };
+    let neg5_txt_e = HirExpr::Const {
+        value: HirConstValue::Decimal {
+            text: sym_neg5,
+            scale: ScaleFactor::ZERO,
+            sign: HirDecimalSign::UnsignedOrEmbedded,
+        },
+        span: sp,
+    };
+    let neg12_sgn_e = HirExpr::Const {
+        value: HirConstValue::Decimal {
+            text: sym_12,
+            scale: ScaleFactor::ZERO,
+            sign: HirDecimalSign::Negative,
+        },
+        span: sp,
+    };
+    let bad_dec_e = HirExpr::Const {
+        value: HirConstValue::Decimal {
+            text: sym_bad,
+            scale: ScaleFactor::ZERO,
+            sign: HirDecimalSign::UnsignedOrEmbedded,
+        },
+        span: sp,
+    };
+    let huge_dec_e = HirExpr::Const {
+        value: HirConstValue::Decimal {
+            text: sym_huge,
+            scale: ScaleFactor::ZERO,
+            sign: HirDecimalSign::UnsignedOrEmbedded,
+        },
+        span: sp,
+    };
+    let d19_e = HirExpr::Const {
+        value: HirConstValue::Decimal {
+            text: sym_19d,
+            scale: ScaleFactor::ZERO,
+            sign: HirDecimalSign::UnsignedOrEmbedded,
+        },
+        span: sp,
+    };
+    let d37_sc38_e = HirExpr::Const {
+        value: HirConstValue::Decimal {
+            text: sym_37d,
+            scale: ScaleFactor::try_new(38)?,
+            sign: HirDecimalSign::UnsignedOrEmbedded,
+        },
+        span: sp,
+    };
+    let d37_neg38_e = HirExpr::Const {
+        value: HirConstValue::Decimal {
+            text: sym_37d,
+            scale: ScaleFactor::try_new(-38)?,
+            sign: HirDecimalSign::UnsignedOrEmbedded,
+        },
+        span: sp,
+    };
+
+    assert!(classify_fast_decimal_expr(&zero_e, &prog, &interner).is_some());
+    assert!(classify_fast_decimal_expr(&dec12_e, &prog, &interner).is_some());
+    assert!(classify_fast_decimal_expr(&neg5_txt_e, &prog, &interner).is_some());
+    assert!(classify_fast_decimal_expr(&neg12_sgn_e, &prog, &interner).is_some());
+    assert!(classify_fast_decimal_expr(&space_e, &prog, &interner).is_none());
+    assert!(classify_fast_decimal_expr(&bad_dec_e, &prog, &interner).is_none());
+    assert!(classify_fast_decimal_expr(&huge_dec_e, &prog, &interner).is_none());
+    assert!(
+        classify_fast_decimal_expr(&HirExpr::Place(ptr_pl.clone()), &prog, &interner).is_none()
+    );
+    assert!(
+        classify_fast_decimal_expr(&HirExpr::LengthOf(c3_pl.clone()), &prog, &interner).is_none()
+    );
+    assert!(
+        classify_fast_decimal_expr(&HirExpr::Neg(Box::new(space_e.clone())), &prog, &interner)
+            .is_none()
+    );
+    assert!(
+        classify_fast_decimal_expr(&HirExpr::Neg(Box::new(dec12_e.clone())), &prog, &interner)
+            .is_some()
+    );
+
+    // Add/Sub/Mul/Div inside classify_fast_decimal_expr.
+    let mk_bin_e = |op: HirBinOp, l: HirExpr, r: HirExpr| HirExpr::Binary {
+        op,
+        lhs: Box::new(l),
+        rhs: Box::new(r),
+        span: sp,
+    };
+    assert!(
+        classify_fast_decimal_expr(
+            &mk_bin_e(HirBinOp::Add, space_e.clone(), dec12_e.clone()),
+            &prog,
+            &interner
+        )
+        .is_none()
+    );
+    assert!(
+        classify_fast_decimal_expr(
+            &mk_bin_e(HirBinOp::Sub, dec12_e.clone(), space_e.clone()),
+            &prog,
+            &interner
+        )
+        .is_none()
+    );
+    assert!(
+        classify_fast_decimal_expr(
+            &mk_bin_e(HirBinOp::Add, d37_sc38_e.clone(), d37_neg38_e.clone()),
+            &prog,
+            &interner
+        )
+        .is_none()
+    );
+    assert!(
+        classify_fast_decimal_expr(
+            &mk_bin_e(HirBinOp::Mul, space_e.clone(), dec12_e.clone()),
+            &prog,
+            &interner
+        )
+        .is_none()
+    );
+    assert!(
+        classify_fast_decimal_expr(
+            &mk_bin_e(HirBinOp::Mul, dec12_e.clone(), space_e.clone()),
+            &prog,
+            &interner
+        )
+        .is_none()
+    );
+    assert!(
+        classify_fast_decimal_expr(
+            &mk_bin_e(HirBinOp::Mul, d37_sc38_e.clone(), d37_sc38_e.clone()),
+            &prog,
+            &interner
+        )
+        .is_none()
+    );
+    assert!(
+        classify_fast_decimal_expr(
+            &mk_bin_e(HirBinOp::Mul, d37_neg38_e.clone(), d37_neg38_e.clone()),
+            &prog,
+            &interner
+        )
+        .is_none()
+    );
+    let mul_74d_sc0 = mk_bin_e(HirBinOp::Mul, d37_sc38_e.clone(), d37_neg38_e.clone());
+    assert!(
+        classify_fast_decimal_expr(
+            &mk_bin_e(HirBinOp::Mul, mul_74d_sc0.clone(), dec12_e.clone()),
+            &prog,
+            &interner
+        )
+        .is_none()
+    );
+    assert!(
+        classify_fast_decimal_expr(
+            &mk_bin_e(HirBinOp::Div, dec12_e.clone(), dec12_e.clone()),
+            &prog,
+            &interner
+        )
+        .is_none()
+    );
+
+    // M12Call Mod/Rem inside classify_fast_decimal_expr.
+    let mk_m12 = |callee: HirM12Callee, args: Vec<HirM12Arg>, refmod: Option<HirRefMod>| {
+        HirExpr::M12Call(Box::new(HirM12FunctionCall {
+            callee,
+            args,
+            refmod,
+            return_ty: HirType::Index,
+            location_sym: psym,
+            span: sp,
+        }))
+    };
+    let mod_c = HirM12Callee::Intrinsic {
+        abi_code: IntrinsicId::Mod.to_abi_code(),
+    };
+    let rem_c = HirM12Callee::Intrinsic {
+        abi_code: IntrinsicId::Rem.to_abi_code(),
+    };
+    assert!(
+        classify_fast_decimal_expr(
+            &mk_m12(
+                mod_c.clone(),
+                vec![
+                    HirM12Arg::Expr(dec12_e.clone()),
+                    HirM12Arg::Expr(dec12_e.clone())
+                ],
+                None
+            ),
+            &prog,
+            &interner
+        )
+        .is_some()
+    );
+    assert!(
+        classify_fast_decimal_expr(
+            &mk_m12(
+                rem_c,
+                vec![
+                    HirM12Arg::Expr(dec12_e.clone()),
+                    HirM12Arg::Expr(dec12_e.clone())
+                ],
+                None
+            ),
+            &prog,
+            &interner
+        )
+        .is_some()
+    );
+    for bad_m12 in [
+        mk_m12(
+            mod_c.clone(),
+            vec![
+                HirM12Arg::Expr(dec12_e.clone()),
+                HirM12Arg::Expr(dec12_e.clone()),
+            ],
+            rm_pl.refmod.clone(),
+        ),
+        mk_m12(
+            HirM12Callee::UserDefined {
+                external_name: sym_udf,
+            },
+            vec![HirM12Arg::Expr(dec12_e.clone())],
+            None,
+        ),
+        mk_m12(
+            HirM12Callee::Intrinsic {
+                abi_code: IntrinsicId::Abs.to_abi_code(),
+            },
+            vec![HirM12Arg::Expr(dec12_e.clone())],
+            None,
+        ),
+        mk_m12(mod_c.clone(), vec![HirM12Arg::Expr(dec12_e.clone())], None),
+        mk_m12(
+            mod_c.clone(),
+            vec![
+                HirM12Arg::Expr(space_e.clone()),
+                HirM12Arg::Expr(dec12_e.clone()),
+            ],
+            None,
+        ),
+        mk_m12(
+            mod_c.clone(),
+            vec![
+                HirM12Arg::Expr(dec12_e.clone()),
+                HirM12Arg::Expr(space_e.clone()),
+            ],
+            None,
+        ),
+        mk_m12(
+            mod_c.clone(),
+            vec![
+                HirM12Arg::Expr(HirExpr::Place(c3_pl.clone())),
+                HirM12Arg::Expr(dec12_e.clone()),
+            ],
+            None,
+        ),
+        mk_m12(
+            mod_c.clone(),
+            vec![
+                HirM12Arg::Expr(dec12_e.clone()),
+                HirM12Arg::Expr(HirExpr::Place(c3_pl.clone())),
+            ],
+            None,
+        ),
+        mk_m12(
+            mod_c.clone(),
+            vec![
+                HirM12Arg::Expr(d19_e.clone()),
+                HirM12Arg::Expr(dec12_e.clone()),
+            ],
+            None,
+        ),
+        mk_m12(
+            mod_c,
+            vec![HirM12Arg::Expr(dec12_e.clone()), HirM12Arg::Expr(d19_e)],
+            None,
+        ),
+    ] {
+        assert!(classify_fast_decimal_expr(&bad_m12, &prog, &interner).is_none());
+    }
+
+    // try_classify_fast_decimal_arith (TopDiv and non-div Expr).
+    let u8_bin_pl = mk_place(
+        6,
+        0,
+        HirType::BinaryInt {
+            byte_width: 8,
+            digits: DigitCount::try_new(18)?,
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Unsigned,
+            endian: BinaryEndianness::Native,
+            trunc: TruncationPolicy::FullBinaryRange,
+        },
+        sp,
+    );
+    let s8_bin_pl = mk_place(
+        7,
+        0,
+        HirType::BinaryInt {
+            byte_width: 8,
+            digits: DigitCount::try_new(18)?,
+            scale: ScaleFactor::ZERO,
+            sign: Signedness::Signed,
+            endian: BinaryEndianness::Native,
+            trunc: TruncationPolicy::FullBinaryRange,
+        },
+        sp,
+    );
+    assert!(
+        try_classify_fast_decimal_arith(&ptr_pl, HirRounding::Truncate, &dec12_e, &prog, &interner)
+            .is_none()
+    );
+    assert!(
+        try_classify_fast_decimal_arith(
+            &u8_bin_pl,
+            HirRounding::Truncate,
+            &dec12_e,
+            &prog,
+            &interner
+        )
+        .is_some()
+    );
+    assert!(
+        try_classify_fast_decimal_arith(
+            &s8_bin_pl,
+            HirRounding::Truncate,
+            &dec12_e,
+            &prog,
+            &interner
+        )
+        .is_some()
+    );
+    assert!(
+        try_classify_fast_decimal_arith(&c3_pl, HirRounding::Truncate, &space_e, &prog, &interner)
+            .is_none()
+    );
+    assert!(
+        try_classify_fast_decimal_arith(
+            &c3_pl,
+            HirRounding::Truncate,
+            &mk_bin_e(HirBinOp::Div, space_e.clone(), dec12_e.clone()),
+            &prog,
+            &interner
+        )
+        .is_none()
+    );
+    assert!(
+        try_classify_fast_decimal_arith(
+            &c3_pl,
+            HirRounding::Truncate,
+            &mk_bin_e(HirBinOp::Div, dec12_e.clone(), space_e.clone()),
+            &prog,
+            &interner
+        )
+        .is_none()
+    );
+    // TopDiv shift > 74 (`dst_scale=0`, `ls=-38`, `rs=38` -> `shift=76`), shift < -74 (`ls=38`, `rs=-38` -> `shift=-76`), shift < 0, req_digits > 75.
+    assert!(
+        try_classify_fast_decimal_arith(
+            &c6_pl,
+            HirRounding::Truncate,
+            &mk_bin_e(HirBinOp::Div, d37_neg38_e.clone(), d37_sc38_e.clone()),
+            &prog,
+            &interner
+        )
+        .is_none()
+    );
+    assert!(
+        try_classify_fast_decimal_arith(
+            &c6_pl,
+            HirRounding::Truncate,
+            &mk_bin_e(HirBinOp::Div, d37_sc38_e.clone(), d37_neg38_e.clone()),
+            &prog,
+            &interner
+        )
+        .is_none()
+    );
+    assert!(
+        try_classify_fast_decimal_arith(
+            &c6_pl,
+            HirRounding::Truncate,
+            &mk_bin_e(
+                HirBinOp::Div,
+                HirExpr::Place(c3_pl.clone()),
+                dec12_e.clone()
+            ),
+            &prog,
+            &interner
+        )
+        .is_some()
+    );
+    assert!(
+        try_classify_fast_decimal_arith(
+            &c6_pl,
+            HirRounding::Truncate,
+            &mk_bin_e(HirBinOp::Div, d37_neg38_e.clone(), dec12_e.clone()),
+            &prog,
+            &interner
+        )
+        .is_none()
+    );
+    // Expr diff > 74 (`dst_scale=38`, `es=-38` -> `diff=76`) & req_digits > 75 (`mul_74d_sc0` into `c3_pl` `dst_scale=2` -> `scaled_d = 77 > 75`).
+    let dst_sc38_pl = mk_place(
+        8,
+        0,
+        HirType::PackedDecimal {
+            digits: DigitCount::try_new(5)?,
+            scale: ScaleFactor::try_new(38)?,
+            sign: Signedness::Signed,
+            unsigned_comp6: Comp6Mode::StandardComp3,
+        },
+        sp,
+    );
+    assert!(
+        try_classify_fast_decimal_arith(
+            &dst_sc38_pl,
+            HirRounding::Truncate,
+            &d37_neg38_e,
+            &prog,
+            &interner
+        )
+        .is_none()
+    );
+    assert!(
+        try_classify_fast_decimal_arith(
+            &c3_pl,
+            HirRounding::Truncate,
+            &mul_74d_sc0,
+            &prog,
+            &interner
+        )
+        .is_none()
+    );
+    assert!(
+        try_classify_fast_decimal_arith(
+            &c6_pl,
+            HirRounding::Truncate,
+            &HirExpr::Place(c3_pl.clone()),
+            &prog,
+            &interner
+        )
+        .is_some()
+    );
+
+    // try_classify_fast_decimal_cmp & GnuCOBOL raw-zoned zero guard.
+    assert!(
+        try_classify_fast_decimal_cmp(&HirExpr::Place(z0_pl.clone()), &zero_e, &prog, &interner)
+            .is_none()
+    );
+    assert!(
+        try_classify_fast_decimal_cmp(&HirExpr::Place(z0_pl.clone()), &dec12_e, &prog, &interner)
+            .is_some()
+    );
+    assert!(
+        try_classify_fast_decimal_cmp(&zero_e, &HirExpr::Place(z0_pl.clone()), &prog, &interner)
+            .is_none()
+    );
+    assert!(
+        try_classify_fast_decimal_cmp(&HirExpr::Place(z2_pl), &zero_e, &prog, &interner).is_some()
+    );
+    assert!(
+        try_classify_fast_decimal_cmp(&HirExpr::Place(c3_pl.clone()), &zero_e, &prog, &interner)
+            .is_some()
+    );
+    let mut iso_prog = prog.clone();
+    iso_prog.formatting.display_style = HirDisplayStyle::IsoPicWidth;
+    assert!(
+        try_classify_fast_decimal_cmp(&HirExpr::Place(z0_pl), &zero_e, &iso_prog, &interner)
+            .is_some()
+    );
+    assert!(try_classify_fast_decimal_cmp(&space_e, &dec12_e, &prog, &interner).is_none());
+    assert!(try_classify_fast_decimal_cmp(&dec12_e, &space_e, &prog, &interner).is_none());
+    assert!(try_classify_fast_decimal_cmp(&d37_sc38_e, &d37_neg38_e, &prog, &interner).is_none());
+    Ok(())
+}
+
+/// Exercises Phase 4 MLIR/LLVM lowering across all BCD/Zoned/Binary codecs, all 8 ISO roundings, `Bits64`/`Bits128`/`Bits256`, `SIZE ERROR`, and `bb_cache`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Covers all Phase 4 MLIR emission paths (codecs, roundings, widths, SIZE ERROR, and cache invalidation) in one compile."
+)]
+fn phase4_fast_decimal_mlir_lowering_all_codecs_roundings_and_caches() -> Result<()> {
+    let mut cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    cfg.max_pic_digits = 38;
+    for k in ["comp-6", "based-storage"] {
+        cfg.feature_rules
+            .insert(String::from(k), FeatureDisposition::Ok);
+    }
+    let src = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. P4MLIR.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-P1-S      PIC S9 COMP-3 VALUE -5.
+01 WS-GLOB      PIC S9(5)V99 COMP-3 IS GLOBAL VALUE 1.00.
+01 WS-P1-U      PIC 9 COMP-3 VALUE 5.
+01 WS-P4-S      PIC S9(2)V99 COMP-3 VALUE -12.34.
+01 WS-P4-U      PIC 9(2)V99 COMP-3 VALUE 12.34.
+01 WS-P25-S     PIC S9(17)V9(8) COMP-3 VALUE -12345678901234567.12345678.
+01 WS-C6-1      PIC 9 COMP-6 VALUE 7.
+01 WS-C6-2      PIC 99 COMP-6 VALUE 42.
+01 WS-C6-3      PIC 999 COMP-6 VALUE 314.
+01 WS-C6-4      PIC 9(4) COMP-6 VALUE 2718.
+01 WS-Z1        PIC 9 VALUE 8.
+01 WS-Z4        PIC 99V99 VALUE 12.50.
+01 WS-Z20       PIC 9(20) VALUE 12345678901234567890.
+01 WS-B4-S      PIC S9(9) COMP-5 VALUE -100.
+01 WS-B8-S      PIC S9(18) COMP-5 VALUE -1000.
+01 WS-B8-U      PIC 9(18) COMP-5 VALUE 1000.
+01 WS-BD-S      USAGE BINARY-DOUBLE VALUE -1000.
+01 WS-BD-U      USAGE BINARY-DOUBLE UNSIGNED VALUE 1000.
+01 WS-BL-S      USAGE BINARY-LONG VALUE -10.
+01 WS-EXT       PIC S9(5)V99 COMP-3 EXTERNAL.
+01 WS-BPIC      PIC S9(4) COMP VALUE 10.
+01 WS-W31-A     PIC S9(23)V9(8) COMP-3 VALUE 12345678901234567890123.12345678.
+01 WS-W31-B     PIC S9(23)V9(8) COMP-3 VALUE 3.00000000.
+01 WS-W31-Q     PIC S9(23)V9(8) COMP-3 VALUE 0.
+01 WS-W37-H     PIC S9(37) COMP-3 VALUE 9999999999999999999999999999999999999.
+01 WS-W37-F     PIC S9V9(36) COMP-3 VALUE 1.500000000000000000000000000000000000.
+01 WS-SE-CNT    PIC 9(4) COMP-5 VALUE 0.
+01 WS-REDEF-A   PIC S9(5)V99 COMP-3 VALUE 10.00.
+01 WS-REDEF-B   REDEFINES WS-REDEF-A PIC X(4).
+01 WS-BASED     PIC S9(5)V99 COMP-3 BASED.
+01 WS-GRP.
+   05 WS-G-EL   PIC X VALUE 'A'.
+   05 WS-G-C3   PIC S9(5)V99 COMP-3 OCCURS 2 TIMES.
+66 WS-REN       RENAMES WS-G-EL.
+LOCAL-STORAGE SECTION.
+01 LS-P5        PIC S9(3)V99 COMP-3 VALUE 1.25.
+LINKAGE SECTION.
+01 LK-P5        PIC S9(3)V99 COMP-3.
+PROCEDURE DIVISION.
+    *> 1-byte & multi-byte COMP-3 / COMP-6 / Zoned loads & stores + bb_cache forwarding.
+    COMPUTE WS-P4-S = WS-P1-S + WS-P4-S.
+    COMPUTE WS-P4-S = WS-P1-S + WS-P1-U - WS-C6-1 + WS-C6-2 - WS-C6-3 + WS-C6-4.
+    COMPUTE WS-P4-U = WS-P4-S + WS-Z1 + WS-Z4.
+    COMPUTE WS-C6-1 = WS-P1-U.
+    COMPUTE WS-C6-2 = WS-P4-U.
+    COMPUTE WS-C6-3 = WS-P4-U.
+    COMPUTE WS-C6-4 = WS-P4-U.
+    COMPUTE WS-P1-S = - WS-P1-S.
+    COMPUTE WS-P1-U = WS-Z1.
+    COMPUTE WS-Z1 = WS-P1-U.
+    COMPUTE WS-P25-S = WS-Z20 * 1.25 + LS-P5.
+    COMPUTE WS-Z20 = WS-P25-S + 1.
+    COMPUTE WS-REDEF-A = WS-P1-S + 1.
+    *> BinaryNative (4/8 signed/unsigned + FullBinaryRange + Bits128 -> Bits64 coerce_signed_width Greater).
+    COMPUTE WS-B8-S = WS-P4-S + WS-B8-S.
+    COMPUTE WS-B8-U = WS-P4-U + WS-B8-U.
+    COMPUTE WS-BD-S = WS-P4-S + WS-BD-S.
+    COMPUTE WS-BD-U = WS-P4-U + WS-BD-U.
+    COMPUTE WS-BL-S = WS-P25-S + 1.
+    COMPUTE WS-B4-S = WS-P25-S + 1.
+    COMPUTE WS-BPIC = WS-P4-S + 1.
+    *> MOD and REM inside scaled COMP-3 expressions.
+    COMPUTE WS-P4-S = WS-P4-S + FUNCTION MOD(WS-B4-S, 7) + FUNCTION REM(WS-B4-S, 5).
+    *> All 8 ISO 2023 ROUNDED modes on Expr (diff < 0) and TopDiv (scale_shift < 0, == 0, > 0, Bits256).
+    COMPUTE WS-P4-S ROUNDED MODE IS TRUNCATION = WS-P4-S * 1.111.
+    COMPUTE WS-P4-S ROUNDED MODE IS PROHIBITED = WS-P4-S * 1.111
+        ON SIZE ERROR ADD 1 TO WS-SE-CNT
+    END-COMPUTE.
+    COMPUTE WS-P4-S ROUNDED MODE IS AWAY-FROM-ZERO = WS-P4-S * 1.111.
+    COMPUTE WS-P4-S ROUNDED MODE IS TOWARD-GREATER = WS-P4-S * 1.111.
+    COMPUTE WS-P4-S ROUNDED MODE IS TOWARD-LESSER = WS-P4-S * 1.111.
+    COMPUTE WS-P4-S ROUNDED MODE IS NEAREST-AWAY-FROM-ZERO = WS-P4-S * 1.111.
+    COMPUTE WS-P4-S ROUNDED MODE IS NEAREST-TOWARD-ZERO = WS-P4-S * 1.111.
+    COMPUTE WS-P4-S ROUNDED MODE IS NEAREST-EVEN = WS-P4-S * 1.111.
+    *> TopDiv unguarded, cached ON SIZE ERROR, uncached NOT ON SIZE ERROR, and Bits256 multi-limb pow10.
+    DIVIDE WS-P4-S BY 3 GIVING WS-P1-S.
+    DIVIDE WS-P1-S BY 3 GIVING WS-P4-S.
+    DIVIDE WS-W31-A BY WS-W31-B GIVING WS-W31-Q ROUNDED.
+    DIVIDE WS-W37-H BY WS-W37-F GIVING WS-W31-Q ROUNDED
+        ON SIZE ERROR ADD 1 TO WS-SE-CNT
+    END-DIVIDE.
+    DIVIDE WS-P4-S BY WS-P1-S GIVING WS-P4-S
+        ON SIZE ERROR ADD 1 TO WS-SE-CNT
+        NOT ON SIZE ERROR ADD 2 TO WS-SE-CNT
+    END-DIVIDE.
+    COMPUTE WS-G-C3(1) = WS-P4-S + 1.50.
+    DIVIDE WS-P4-S BY 3 GIVING WS-G-C3(1).
+    COMPUTE WS-G-C3(2) = WS-G-C3(1) * 2
+        ON SIZE ERROR ADD 1 TO WS-SE-CNT
+    END-COMPUTE.
+    MOVE -999999999999999999999.99 TO WS-P25-S.
+    *> All 6 relational operators in IF and PERFORM UNTIL with lhs_scale_up and rhs_scale_up.
+    IF WS-P4-S = WS-P1-S ADD 1 TO WS-SE-CNT END-IF.
+    IF WS-P4-S NOT = WS-P1-S ADD 1 TO WS-SE-CNT END-IF.
+    IF WS-P1-S < WS-P4-S ADD 1 TO WS-SE-CNT END-IF.
+    IF WS-P4-S <= WS-P25-S ADD 1 TO WS-SE-CNT END-IF.
+    IF WS-P25-S > WS-P4-S ADD 1 TO WS-SE-CNT END-IF.
+    IF WS-P4-S >= WS-P1-S ADD 1 TO WS-SE-CNT END-IF.
+    PERFORM UNTIL WS-P4-S > 100.00
+        ADD 50.25 TO WS-P4-S
+    END-PERFORM.
+    STOP RUN.
+IDENTIFICATION DIVISION.
+PROGRAM-ID. P4NEST.
+PROCEDURE DIVISION.
+    COMPUTE WS-GLOB = WS-GLOB + 1.00.
+    GOBACK.
+END PROGRAM P4NEST.
+END PROGRAM P4MLIR.
+";
+    let resolver = InMemoryCopybookResolver::new();
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let mut sm = SourceMap::new();
+    let mut interner = SymbolInterner::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let unit = preprocess_source_file(
+        "p4mlir.cob",
+        Path::new("."),
+        src,
+        &pp_cfg,
+        &mut sm,
+        &mut sink,
+    )?;
+    let grp = parse_preprocessed_unit(&unit, &cfg, &mut interner, &mut sink)?;
+    let mut hir = lower_compilation_group(&grp, &cfg, &mut interner, &mut sink)?;
+    // Inject a synthetic `01` item with non-empty `dimensions` to cover `it.dimensions.is_empty() == false` in `compute_non_aliased_fast_items`.
+    if let Some(p0) = hir.0.programs.first_mut() {
+        let sp = p0.span;
+        let next_id = DataItemId::new(u32::try_from(p0.data_items.len()).unwrap_or(0));
+        let mut syn_occ = mk_ws_item(next_id.as_u32(), None, 0, 8, HirType::Index, sp);
+        syn_occ.dimensions = vec![HirOccursDim {
+            min: 1,
+            max: 2,
+            element_byte_stride: 8,
+            depending_on: None,
+            keys: Vec::new(),
+            indexed_by: Vec::new(),
+        }];
+        syn_occ.total_byte_size = 16;
+        p0.data_items.push(syn_occ);
+    }
+    let ctx = CobolMlirContext::new();
+    let verified = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
+    let llvm_ir = lower_cobol_to_llvm_mlir(
+        &ctx,
+        &verified,
+        OptimizationLevel::O2,
+        MainEntryMode::EmitMain,
+    )?;
+    assert!(llvm_ir.to_mlir_text().contains("i256"));
+    Ok(())
+}
+
+/// Exercises Phase 5 `EditI128Fast`, constant SBCS `RefMod` folding, and `try_lower_fast_alpha_cmp` across all widths and fallback guards.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Covers Phase 5 fast numeric-edited MOVE, constant RefMod, and 1..=16-byte Eq/Ne + 1..=8-byte Lt/Le/Gt/Ge alpha comparisons."
+)]
+fn phase5_fast_edited_move_const_refmod_and_alpha_cmp_lowering() -> Result<()> {
+    let mut cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    cfg.max_pic_digits = 38;
+    let src = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. P5MLIR.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+SPECIAL-NAMES.
+    DECIMAL-POINT IS COMMA.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-AMT-64    PIC S9(7)V99 COMP-3 VALUE -12345,67.
+01 WS-INT-64    PIC 9(4) COMP-5 VALUE 42.
+01 WS-AMT-128   PIC S9(21)V99 COMP-3 VALUE -123456789012345678901,23.
+01 WS-SRC-38    PIC S9(36)V99 COMP-3 VALUE 1,00.
+01 WS-ARR-GRP.
+   05 WS-ARR-C3 PIC S9(5)V99 COMP-3 OCCURS 2 TIMES.
+01 WS-ED-A      PIC $$$.$$$.$$9,99CR.
+01 WS-ED-B      PIC ZZZ.ZZZ.ZZ9,99-.
+01 WS-ED-RED    REDEFINES WS-ED-B PIC ZZZ.ZZZ.ZZ9,99-.
+01 WS-ED-WIDE   PIC Z(21)9,99-.
+01 WS-ED-38     PIC 9(38).
+01 WS-C1        PIC X VALUE 'A'.
+01 WS-C2        PIC X(2) VALUE 'AB'.
+01 WS-C3        PIC X(3) VALUE 'ABC'.
+01 WS-C4        PIC X(4) VALUE 'ABCD'.
+01 WS-C5        PIC X(5) VALUE 'ABCDE'.
+01 WS-C6        PIC X(6) VALUE 'ABCDEF'.
+01 WS-C8        PIC X(8) VALUE 'ABCDEFGH'.
+01 WS-C10       PIC X(10) VALUE 'REG_WEST  '.
+01 WS-C20       PIC X(20) VALUE SPACES.
+01 WS-NAT       PIC N(4) USAGE NATIONAL.
+01 WS-CNT       PIC 9(4) COMP-5 VALUE 0.
+01 WS-ODO-N     PIC 9(2) COMP-5 VALUE 2.
+01 WS-ODO-GRP.
+   05 WS-ODO-EL PIC X(2) OCCURS 1 TO 4 TIMES DEPENDING ON WS-ODO-N.
+LINKAGE SECTION.
+01 LK-ANY       PIC X ANY LENGTH.
+PROCEDURE DIVISION USING LK-ANY.
+    *> Fast edited MOVE (Bits64 cached load reuse across ED-A/ED-B + aliased REDEFINES + subscripted COMP-3 + Bits128 + 38-digit fallback).
+    MOVE WS-AMT-64 TO WS-ED-A.
+    MOVE WS-AMT-64 TO WS-ED-B.
+    MOVE WS-AMT-64 TO WS-ED-RED.
+    MOVE WS-ARR-C3(1) TO WS-ED-A.
+    MOVE WS-ARR-C3(FUNCTION MOD(WS-CNT; 2) + 1) TO WS-ED-A.
+    MOVE WS-AMT-128 TO WS-ED-WIDE.
+    MOVE WS-SRC-38 TO WS-ED-WIDE.
+    MOVE WS-AMT-128 TO WS-ED-38.
+    ADD 1 TO WS-AMT-64 WS-AMT-128.
+    COMPUTE WS-AMT-64 WS-AMT-128 = 1.
+    MOVE SPACES TO WS-ED-A(1:2).
+    MOVE WS-INT-64 TO WS-C8.
+    MOVE FUNCTION LENGTH(WS-C8) TO WS-ED-WIDE.
+    *> Constant RefMod off==1, off>1, omitted length, ANY LENGTH, and dynamic ODO group/element fallback.
+    IF WS-ED-A(1:1) = '$' ADD 1 TO WS-CNT END-IF.
+    IF WS-ED-A(15:2) = 'CR' ADD 1 TO WS-CNT END-IF.
+    IF WS-ED-B(15:) NOT = '-' ADD 1 TO WS-CNT END-IF.
+    IF LK-ANY(1:1) = 'A' ADD 1 TO WS-CNT END-IF.
+    MOVE 'XY' TO WS-ODO-GRP(1:2).
+    MOVE 'XY' TO WS-ODO-EL(1).
+    MOVE N'A' TO WS-NAT(1:1).
+    *> Fast alpha Eq / Ne across 1, 2, 4, 6-vs-8, 10-vs-8, SPACE, ZERO, BinaryInt, Const-vs-Const, and >16 fallback.
+    IF WS-C1 = SPACE ADD 1 TO WS-CNT END-IF.
+    IF WS-C2 NOT = 'XY' ADD 1 TO WS-CNT END-IF.
+    IF WS-C4 = 'ABCD' ADD 1 TO WS-CNT END-IF.
+    IF WS-C6 = 'ABCDEFGH' ADD 1 TO WS-CNT END-IF.
+    IF 'ABCDEFGH' = WS-C6 ADD 1 TO WS-CNT END-IF.
+    IF WS-C10 = 'REG_WEST' ADD 1 TO WS-CNT END-IF.
+    IF 'AB' = 'AB' ADD 1 TO WS-CNT END-IF.
+    IF WS-C20 = '12345678901234567890' ADD 1 TO WS-CNT END-IF.
+    IF '12345678901234567890' = WS-C8 ADD 1 TO WS-CNT END-IF.
+    IF WS-C8 = ZERO ADD 1 TO WS-CNT END-IF.
+    IF WS-INT-64 = '0042' ADD 1 TO WS-CNT END-IF.
+    *> Fast alpha Lt / Le / Gt / Ge across 1, 2, 3 (padded to 4), 4, 5 (padded to 8), 8, and >8 fallback.
+    IF WS-C1 < 'Z' ADD 1 TO WS-CNT END-IF.
+    IF WS-C2 <= 'ZZ' ADD 1 TO WS-CNT END-IF.
+    IF WS-C3 > 'AAA' ADD 1 TO WS-CNT END-IF.
+    IF WS-C4 >= 'AAAA' ADD 1 TO WS-CNT END-IF.
+    IF WS-C5 < 'ZZZZZZZZ' ADD 1 TO WS-CNT END-IF.
+    IF WS-C8 > '00000000' ADD 1 TO WS-CNT END-IF.
+    IF WS-C10 < 'ZZZZZZZZZZ' ADD 1 TO WS-CNT END-IF.
+    IF WS-CNT = 9999 STOP RUN RETURNING FUNCTION REM(WS-AMT-64; 1) END-IF.
+    IF WS-CNT = 9998 STOP RUN RETURNING FUNCTION REM(1; WS-AMT-64) END-IF.
+    GOBACK.
+";
+    let resolver = InMemoryCopybookResolver::new();
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let mut sm = SourceMap::new();
+    let mut interner = SymbolInterner::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let unit = preprocess_source_file(
+        "p5mlir.cob",
+        Path::new("."),
+        src,
+        &pp_cfg,
+        &mut sm,
+        &mut sink,
+    )?;
+    let grp = parse_preprocessed_unit(&unit, &cfg, &mut interner, &mut sink)?;
+    let mut hir = lower_compilation_group(&grp, &cfg, &mut interner, &mut sink)?;
+
+    // Inject synthetic edge cases (`try_compile -> None`, `expected_byte_len != byte_len`, `pic_l_depending`, fractional/non-const/out-of-bounds refmods, `BOUND_REF_MOD` alpha cmp, non-int REM in i64 eval).
+    let sym_zero = interner.intern("0")?;
+    let sym_1 = interner.intern("1")?;
+    let sym_15 = interner.intern("15")?;
+    let sym_18 = interner.intern("18")?;
+    let sym_99 = interner.intern("99")?;
+    let ws_idx_u32 = hir
+        .0
+        .programs
+        .first()
+        .and_then(|p| {
+            p.data_items
+                .iter()
+                .find(|it| {
+                    it.section == HirStorageSection::WorkingStorage
+                        && matches!(it.ty, HirType::BinaryInt { .. })
+                })
+                .map(|it| it.id.as_u32())
+        })
+        .unwrap_or(0);
+    if let Some(p0) = hir.0.programs.first_mut() {
+        let sp = p0.span;
+        let bad_ne_pl = mk_place(
+            ws_idx_u32,
+            0,
+            HirType::NumericEdited {
+                byte_len: 99,
+                digits: DigitCount::ONE,
+                scale: ScaleFactor::ZERO,
+                sign_capability: Signedness::Unsigned,
+                edit_ops: vec![coblang_hir::PicEditOp::DigitSlot],
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            sp,
+        );
+        let unsup_ne_pl = mk_place(
+            ws_idx_u32,
+            0,
+            HirType::NumericEdited {
+                byte_len: 1,
+                digits: DigitCount::ONE,
+                scale: ScaleFactor::ZERO,
+                sign_capability: Signedness::Unsigned,
+                edit_ops: Vec::new(),
+                blank_zero: BlankZeroSpec::RetainZero,
+            },
+            sp,
+        );
+        let z_expr = HirExpr::Const {
+            value: HirConstValue::Decimal {
+                text: sym_zero,
+                scale: ScaleFactor::ZERO,
+                sign: HirDecimalSign::UnsignedOrEmbedded,
+            },
+            span: sp,
+        };
+        let one_expr = HirExpr::Const {
+            value: HirConstValue::Decimal {
+                text: sym_1,
+                scale: ScaleFactor::ZERO,
+                sign: HirDecimalSign::UnsignedOrEmbedded,
+            },
+            span: sp,
+        };
+        let frac_expr = HirExpr::Const {
+            value: HirConstValue::Decimal {
+                text: sym_15,
+                scale: ScaleFactor::try_new(1)?,
+                sign: HirDecimalSign::UnsignedOrEmbedded,
+            },
+            span: sp,
+        };
+        let n99_expr = HirExpr::Const {
+            value: HirConstValue::Decimal {
+                text: sym_99,
+                scale: ScaleFactor::ZERO,
+                sign: HirDecimalSign::UnsignedOrEmbedded,
+            },
+            span: sp,
+        };
+        for ne_dst in [bad_ne_pl, unsup_ne_pl] {
+            p0.entry_statements.insert(
+                0,
+                HirStmt::Move {
+                    src: z_expr.clone(),
+                    dst: ne_dst,
+                    span: sp,
+                },
+            );
+        }
+        // Out-of-bounds / fractional / dynamic-len constant refmods and `pic_l_depending` + `BOUND_REF_MOD` on alpha compare.
+        if let Some(c6_it) = p0
+            .data_items
+            .iter()
+            .find(|it| {
+                it.section == HirStorageSection::WorkingStorage
+                    && matches!(it.ty, HirType::Alphanumeric { byte_len: 6, .. })
+            })
+            .cloned()
+        {
+            let c6_id = c6_it.id;
+            p0.pic_l_depending
+                .insert(c6_id, (DataItemId::new(ws_idx_u32), 6));
+            let mut r_picl = mk_place(c6_id.as_u32(), 0, c6_it.ty, sp);
+            r_picl.refmod = Some(HirRefMod {
+                offset: Box::new(one_expr.clone()),
+                length: Some(Box::new(one_expr.clone())),
+            });
+            p0.entry_statements.insert(
+                0,
+                HirStmt::If {
+                    cond: coblang_hir::HirCondition::Compare {
+                        op: coblang_hir::HirRelOp::Eq,
+                        lhs: HirExpr::Place(r_picl),
+                        rhs: HirExpr::Const {
+                            value: HirConstValue::Bytes(vec![b'A']),
+                            span: sp,
+                        },
+                    },
+                    then_body: Vec::new(),
+                    else_body: Vec::new(),
+                    span: sp,
+                },
+            );
+        }
+        if let Some(c8_it) = p0
+            .data_items
+            .iter()
+            .find(|it| {
+                it.section == HirStorageSection::WorkingStorage
+                    && matches!(it.ty, HirType::Alphanumeric { byte_len: 8, .. })
+            })
+            .cloned()
+        {
+            let c8_id = c8_it.id;
+            let c8_ty = c8_it.ty;
+            for (o_e, l_e, mask) in [
+                (
+                    z_expr.clone(),
+                    Some(n99_expr.clone()),
+                    ExceptionCheckMask::NONE,
+                ),
+                (n99_expr.clone(), None, ExceptionCheckMask::NONE),
+                (
+                    one_expr.clone(),
+                    Some(z_expr.clone()),
+                    ExceptionCheckMask::NONE,
+                ),
+                (
+                    one_expr.clone(),
+                    Some(n99_expr.clone()),
+                    ExceptionCheckMask::NONE,
+                ),
+                (frac_expr, None, ExceptionCheckMask::NONE),
+                (
+                    one_expr.clone(),
+                    Some(HirExpr::Place(mk_place(ws_idx_u32, 0, HirType::Index, sp))),
+                    ExceptionCheckMask::NONE,
+                ),
+                (
+                    HirExpr::Const {
+                        value: HirConstValue::Bytes(vec![b'A']),
+                        span: sp,
+                    },
+                    None,
+                    ExceptionCheckMask::NONE,
+                ),
+                (
+                    HirExpr::Place(mk_place(ws_idx_u32, 0, HirType::Index, sp)),
+                    None,
+                    ExceptionCheckMask::BOUND_REF_MOD,
+                ),
+            ] {
+                let mut rpl = mk_place(c8_id.as_u32(), 0, c8_ty.clone(), sp);
+                rpl.check_mask = mask;
+                rpl.refmod = Some(HirRefMod {
+                    offset: Box::new(o_e),
+                    length: l_e.map(Box::new),
+                });
+                p0.entry_statements.insert(
+                    0,
+                    HirStmt::If {
+                        cond: coblang_hir::HirCondition::Compare {
+                            op: coblang_hir::HirRelOp::Eq,
+                            lhs: HirExpr::Place(rpl),
+                            rhs: HirExpr::Const {
+                                value: HirConstValue::Bytes(vec![b'X']),
+                                span: sp,
+                            },
+                        },
+                        then_body: Vec::new(),
+                        else_body: Vec::new(),
+                        span: sp,
+                    },
+                );
+            }
+        }
+        if let Some(c20_it) = p0
+            .data_items
+            .iter()
+            .find(|it| {
+                it.section == HirStorageSection::WorkingStorage
+                    && matches!(it.ty, HirType::Alphanumeric { byte_len: 20, .. })
+            })
+            .cloned()
+        {
+            let mut r20 = mk_place(c20_it.id.as_u32(), 0, c20_it.ty, sp);
+            r20.refmod = Some(HirRefMod {
+                offset: Box::new(one_expr),
+                length: Some(Box::new(HirExpr::Const {
+                    value: HirConstValue::Decimal {
+                        text: sym_18,
+                        scale: ScaleFactor::ZERO,
+                        sign: HirDecimalSign::UnsignedOrEmbedded,
+                    },
+                    span: sp,
+                })),
+            });
+            p0.entry_statements.insert(
+                0,
+                HirStmt::If {
+                    cond: coblang_hir::HirCondition::Compare {
+                        op: coblang_hir::HirRelOp::Eq,
+                        lhs: HirExpr::Place(r20),
+                        rhs: HirExpr::Const {
+                            value: HirConstValue::Bytes(vec![b'X']),
+                            span: sp,
+                        },
+                    },
+                    then_body: Vec::new(),
+                    else_body: Vec::new(),
+                    span: sp,
+                },
+            );
+        }
+    }
+    let ctx = CobolMlirContext::new();
+    let verified = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
+    let llvm_ir = lower_cobol_to_llvm_mlir(
+        &ctx,
+        &verified,
+        OptimizationLevel::O2,
+        MainEntryMode::OmitMain,
+    )?;
+    assert!(llvm_ir.to_mlir_text().contains("coblang_rt_edit_i128_fast"));
+    assert!(llvm_ir.to_mlir_text().contains("llvm.intr.bswap"));
+
+    // Also lower a second variant with EBCDIC charset + `__COBLANG_NO_FAST_COMPARE` marker to cover charset/marker fallback branches.
+    let no_fast_sym = interner.intern("__COBLANG_NO_FAST_COMPARE")?;
+    if let Some(p0) = hir.0.programs.first_mut() {
+        p0.formatting.internal_charset = HirInternalCharset::Ebcdic;
+        let next_id = u32::try_from(p0.data_items.len()).unwrap_or(0);
+        p0.data_items.push(mk_ws_item(
+            next_id,
+            Some(no_fast_sym),
+            0,
+            1,
+            HirType::Alphanumeric {
+                byte_len: 1,
+                justified: JustifiedSpec::Left,
+            },
+            p0.span,
+        ));
+        p0.entry_statements.insert(
+            0,
+            HirStmt::If {
+                cond: coblang_hir::HirCondition::Compare {
+                    op: coblang_hir::HirRelOp::Eq,
+                    lhs: HirExpr::Place(mk_place(
+                        ws_idx_u32,
+                        0,
+                        HirType::PackedDecimal {
+                            digits: DigitCount::try_new(5)?,
+                            scale: ScaleFactor::try_new(2)?,
+                            sign: Signedness::Signed,
+                            unsigned_comp6: coblang_hir::Comp6Mode::StandardComp3,
+                        },
+                        p0.span,
+                    )),
+                    rhs: HirExpr::Const {
+                        value: HirConstValue::Figurative(HirFigurative::Zero),
+                        span: p0.span,
+                    },
+                },
+                then_body: Vec::new(),
+                else_body: Vec::new(),
+                span: p0.span,
+            },
+        );
+    }
+    let verified_eb = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
+    let _ = lower_cobol_to_llvm_mlir(
+        &ctx,
+        &verified_eb,
+        OptimizationLevel::O0,
+        MainEntryMode::OmitMain,
+    )?;
+    Ok(())
+}
+
+/// Covers Phase 6 inline `STRING ... DELIMITED BY SIZE`, inline single-byte `INSPECT`, and `coblang_rt_unstring_byte_fast` MLIR lowering + fallback guards.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exercises all Phase 6 inline STRING, INSPECT TALLYING/REPLACING, and UNSTRING fast-path and fallback branches."
+)]
+fn phase6_fast_string_inspect_and_unstring_mlir_lowering() -> Result<()> {
+    let mut cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    cfg.max_pic_digits = 38;
+    let src = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. P6MLIR.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-P1        PIC X(4) VALUE 'ACCT'.
+01 WS-PA        PIC A(4) VALUE 'ABCD'.
+01 WS-PAE       PIC XX/XX VALUE 'AB/CD'.
+01 WS-PNE       PIC Z9.99 VALUE 12.34.
+01 WS-PGRP.
+   05 WS-PG1    PIC X(2) VALUE 'GR'.
+01 WS-ZU        PIC 9(4) VALUE 1234.
+01 WS-ZSL       PIC S9(3) SIGN LEADING SEPARATE VALUE -12.
+01 WS-ZST       PIC S9(3) SIGN TRAILING SEPARATE VALUE +34.
+01 WS-SZ        PIC S9(4) VALUE -123.
+01 WS-REC       PIC X(16) VALUE SPACES.
+01 WS-TINY      PIC X(3) VALUE SPACES.
+01 WS-RJ        PIC X(8) JUSTIFIED RIGHT.
+01 WS-T1        PIC X(6) VALUE SPACES.
+01 WS-T2        PIC X(6) VALUE SPACES.
+01 WS-D1        PIC X(2) VALUE SPACES.
+01 WS-C1        PIC X VALUE '-'.
+01 WS-PTR       PIC 9(4) COMP-5 VALUE 1.
+01 WS-SCNT      PIC S9(9) COMP-5 VALUE 0.
+01 WS-UCNT      USAGE BINARY-LONG UNSIGNED VALUE 0.
+01 WS-ICNT      USAGE INDEX.
+01 WS-ZCNT      PIC 9(4) VALUE 0.
+01 WS-FCNT      PIC S9(4)V99 COMP-5 VALUE 0.
+01 WS-NAT       PIC N(4) USAGE NATIONAL.
+01 WS-NAT2      PIC N(4) USAGE NATIONAL.
+LINKAGE SECTION.
+01 LK-ANY       PIC X ANY LENGTH.
+PROCEDURE DIVISION USING LK-ANY.
+    *> 6.1 Fast STRING DELIMITED BY SIZE (1-byte, multi-byte, SPACE, static places, overflow clamping, ON/NOT ON OVERFLOW) + fallbacks.
+    STRING WS-P1 DELIMITED BY SIZE
+           '|' DELIMITED BY SIZE
+           'XY' DELIMITED BY SIZE
+           SPACE DELIMITED BY SIZE
+           WS-PA DELIMITED BY SIZE
+           WS-PAE DELIMITED BY SIZE
+           WS-PNE DELIMITED BY SIZE
+           WS-PGRP DELIMITED BY SIZE
+           WS-ZU DELIMITED BY SIZE
+           WS-ZSL DELIMITED BY SIZE
+           WS-ZST DELIMITED BY SIZE
+           INTO WS-REC
+           NOT ON OVERFLOW ADD 1 TO WS-SCNT
+    END-STRING.
+    STRING 'ABC' DELIMITED BY SIZE
+           'DEF' DELIMITED BY SIZE
+           INTO WS-TINY
+           ON OVERFLOW ADD 1 TO WS-SCNT
+    END-STRING.
+    STRING WS-P1 DELIMITED BY SIZE INTO WS-REC WITH POINTER WS-PTR.
+    STRING WS-P1 DELIMITED BY SIZE INTO WS-REC(1:4).
+    STRING WS-P1 DELIMITED BY SIZE INTO WS-RJ.
+    STRING WS-P1 DELIMITED BY SIZE INTO LK-ANY.
+    STRING WS-P1 DELIMITED BY ' ' INTO WS-REC
+           NOT ON OVERFLOW ADD 1 TO WS-SCNT
+    END-STRING.
+    STRING ALL 'AB' DELIMITED BY SIZE INTO WS-REC.
+    STRING WS-P1(1:2) DELIMITED BY SIZE INTO WS-REC.
+    STRING WS-REC DELIMITED BY SIZE INTO WS-REC.
+    STRING WS-SZ DELIMITED BY SIZE INTO WS-REC.
+    STRING LK-ANY DELIMITED BY SIZE INTO WS-REC.
+    STRING FUNCTION TRIM(WS-P1) DELIMITED BY SIZE INTO WS-REC.
+
+    *> 6.2 Fast INSPECT TALLYING / REPLACING + fallbacks.
+    INSPECT WS-REC TALLYING WS-SCNT FOR ALL '-'.
+    INSPECT WS-REC TALLYING WS-UCNT FOR ALL SPACE.
+    INSPECT WS-REC TALLYING WS-ICNT FOR ALL 'A'.
+    INSPECT WS-REC REPLACING ALL '-' BY '_'.
+    INSPECT WS-REC REPLACING ALL SPACE BY ZERO.
+    INSPECT BACKWARD WS-REC TALLYING WS-SCNT FOR ALL '-'.
+    INSPECT WS-SZ REPLACING ALL '1' BY '2'.
+    INSPECT WS-NAT REPLACING ALL N'A' BY N'B'.
+    INSPECT WS-REC CONVERTING 'a' TO 'A'.
+    INSPECT BACKWARD WS-REC CONVERTING 'a' TO 'A'.
+    IF WS-P1 = WS-T1
+        ADD 1 TO WS-SCNT
+    END-IF.
+    MOVE WS-P1 TO RETURN-CODE.
+    INSPECT WS-REC TALLYING WS-SCNT FOR ALL '-' REPLACING ALL '-' BY '_'.
+    INSPECT WS-REC TALLYING WS-SCNT FOR LEADING '-'.
+    INSPECT WS-REC TALLYING WS-SCNT FOR ALL '-' AFTER 'A'.
+    INSPECT WS-REC TALLYING WS-SCNT FOR ALL '-' BEFORE 'Z'.
+    INSPECT WS-REC TALLYING WS-ZCNT FOR ALL '-'.
+    INSPECT WS-REC TALLYING WS-FCNT FOR ALL '-'.
+    INSPECT WS-REC TALLYING WS-SCNT FOR ALL '--'.
+    INSPECT WS-REC TALLYING WS-SCNT FOR ALL WS-C1.
+    INSPECT WS-REC REPLACING FIRST '-' BY '_'.
+    INSPECT WS-REC REPLACING ALL '-' BY '_' AFTER 'A'.
+    INSPECT WS-REC REPLACING ALL '-' BY '_' BEFORE 'Z'.
+    INSPECT WS-REC REPLACING ALL '--' BY '__'.
+    INSPECT WS-REC REPLACING ALL '-' BY WS-C1.
+
+    *> 6.3 Fast UNSTRING + fallbacks.
+    UNSTRING WS-REC DELIMITED BY '|' INTO WS-T1 WS-T2
+        ON OVERFLOW ADD 1 TO WS-SCNT
+        NOT ON OVERFLOW ADD 1 TO WS-UCNT
+    END-UNSTRING.
+    UNSTRING WS-REC DELIMITED BY ALL SPACE INTO WS-T1.
+    UNSTRING WS-REC DELIMITED BY '|' INTO WS-T1
+        NOT ON OVERFLOW ADD 1 TO WS-SCNT
+    END-UNSTRING.
+    UNSTRING WS-REC DELIMITED BY '|' INTO WS-T1 WITH POINTER WS-PTR.
+    UNSTRING WS-REC DELIMITED BY '|' INTO WS-T1 TALLYING IN WS-SCNT.
+    UNSTRING WS-SZ DELIMITED BY '1' INTO WS-T1.
+    UNSTRING WS-NAT DELIMITED BY N'|' INTO WS-NAT2.
+    UNSTRING WS-REC INTO WS-T1.
+    UNSTRING WS-REC DELIMITED BY '||' INTO WS-T1.
+    UNSTRING WS-REC DELIMITED BY WS-C1 INTO WS-T1.
+    UNSTRING WS-REC DELIMITED BY '|' INTO WS-T1 DELIMITER IN WS-D1.
+    UNSTRING WS-REC DELIMITED BY '|' INTO WS-T1 COUNT IN WS-SCNT.
+    UNSTRING WS-REC DELIMITED BY '|' INTO WS-REC.
+    UNSTRING WS-REC DELIMITED BY '|' INTO WS-RJ.
+    GOBACK.
+";
+    let resolver = InMemoryCopybookResolver::new();
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let mut sm = SourceMap::new();
+    let mut interner = SymbolInterner::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let unit = preprocess_source_file(
+        "p6mlir.cob",
+        Path::new("."),
+        src,
+        &pp_cfg,
+        &mut sm,
+        &mut sink,
+    )?;
+    let grp = parse_preprocessed_unit(&unit, &cfg, &mut interner, &mut sink)?;
+    let mut hir = lower_compilation_group(&grp, &cfg, &mut interner, &mut sink)?;
+
+    let ctx = CobolMlirContext::new();
+    let verified = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
+    let llvm_ir = lower_cobol_to_llvm_mlir(
+        &ctx,
+        &verified,
+        OptimizationLevel::O2,
+        MainEntryMode::OmitMain,
+    )?;
+    let text = llvm_ir.to_mlir_text();
+    assert!(text.contains("coblang_rt_unstring_byte_fast"));
+    assert!(text.contains("llvm.intr.memcpy"));
+
+    // Lower a second variant with EBCDIC charset (`pad_byte == 0x40`), and an EC-enabled program (`has_ec_tracking`).
+    if let Some(p0) = hir.0.programs.first_mut() {
+        p0.formatting.internal_charset = HirInternalCharset::Ebcdic;
+    }
+    let verified_eb = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
+    let _ = lower_cobol_to_llvm_mlir(
+        &ctx,
+        &verified_eb,
+        OptimizationLevel::O0,
+        MainEntryMode::OmitMain,
+    )?;
+
+    let ec_src = "
+>>TURN EC-ALL CHECKING ON
+IDENTIFICATION DIVISION.
+PROGRAM-ID. P6EC.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-A PIC X(4) VALUE 'A-B|'.
+01 WS-B PIC X(4) VALUE SPACES.
+01 WS-N PIC 9(4) COMP-5 VALUE 0.
+PROCEDURE DIVISION.
+    STRING WS-A DELIMITED BY SIZE INTO WS-B.
+    INSPECT WS-A TALLYING WS-N FOR ALL '-'.
+    UNSTRING WS-A DELIMITED BY '|' INTO WS-B.
+    STOP RUN.
+";
+    let _ = compile_and_lower_llvm("p6ec.cob", SourceFormat::Free, ec_src, &cfg)?;
     Ok(())
 }

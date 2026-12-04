@@ -163,7 +163,12 @@ fn fold_block_const_moves<'a, 'ctx>(
             for r_idx in 0..op.region_count() {
                 let sub_reg = Region::new();
                 for s_b in region_blocks(op, r_idx) {
-                    let d_b = sub_reg.append_block(Block::new(&[]));
+                    let (d_b, mut child_remap) = crate::passes::append_block_preserving_args(
+                        &sub_reg,
+                        s_b,
+                        op.location(),
+                        remap,
+                    );
                     let mut scoped_origins = origins.clone();
                     count = count.saturating_add(fold_block_const_moves(
                         ctx,
@@ -171,7 +176,7 @@ fn fold_block_const_moves<'a, 'ctx>(
                         d_b,
                         pool,
                         &mut scoped_origins,
-                        remap,
+                        &mut child_remap,
                     ));
                 }
                 regions.push(sub_reg);

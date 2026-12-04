@@ -536,6 +536,132 @@ fn try_match_backward(
     }
 }
 
+/// Resolves a 1-byte [`InspectOperand`] without heap allocation when `op` represents a single-byte pattern/replacement.
+///
+/// # Arguments
+///
+/// * `op` - [`InspectOperand`] to inspect.
+#[must_use]
+const fn single_byte_inspect_operand(op: InspectOperand<'_>) -> Option<u8> {
+    match op {
+        InspectOperand::FigurativeAll(&[]) => Some(b' '),
+        InspectOperand::Bytes(&[b])
+        | InspectOperand::FigurativeByte(b)
+        | InspectOperand::FigurativeAll(&[b, ..]) => Some(b),
+        InspectOperand::Bytes(_) => None,
+    }
+}
+
+/// Attempts a zero-allocation forward single-clause `TALLYING` scan (`CHARACTERS` or `ALL` without `BEFORE`/`AFTER`).
+///
+/// # Arguments
+///
+/// * `buf` - Normalized inspected byte slice.
+/// * `clauses` - Candidate [`InspectTallyClause`] slice.
+/// * `deltas` - Mutable counter increments indexed by `clause.counter_slot`.
+/// * `direction` - [`InspectDirection`].
+#[must_use]
+fn try_execute_single_tally_fast(
+    buf: &[u8],
+    clauses: &[InspectTallyClause<'_>],
+    deltas: &mut [i64],
+    direction: InspectDirection,
+) -> bool {
+    let [c] = clauses else {
+        return false;
+    };
+    if direction != InspectDirection::Forward
+        || c.window.after.is_some()
+        || c.window.before.is_some()
+    {
+        return false;
+    }
+    match c.kind {
+        InspectMatchKind::Characters => {
+            let n = i64::try_from(buf.len()).unwrap_or(0);
+            let _ = deltas.get_mut(c.counter_slot).map(|acc| *acc += n);
+            true
+        }
+        InspectMatchKind::All => match c.pattern {
+            InspectOperand::Bytes([]) => true,
+            InspectOperand::Bytes(pat) if pat.len() > 1 => {
+                let mut hits = 0_i64;
+                let mut pos = 0;
+                while pos + pat.len() <= buf.len() {
+                    if slice_matches(buf, pos, pat) {
+                        hits += 1;
+                        pos += pat.len();
+                    } else {
+                        pos += 1;
+                    }
+                }
+                let _ = deltas.get_mut(c.counter_slot).map(|acc| *acc += hits);
+                true
+            }
+            other => {
+                let b0 = single_byte_inspect_operand(other).unwrap_or(b' ');
+                let mut hits = 0_i64;
+                for &ch in buf {
+                    if ch == b0 {
+                        hits += 1;
+                    }
+                }
+                let _ = deltas.get_mut(c.counter_slot).map(|acc| *acc += hits);
+                true
+            }
+        },
+        InspectMatchKind::Leading | InspectMatchKind::First | InspectMatchKind::Trailing => false,
+    }
+}
+
+/// Attempts a zero-allocation forward single-clause `REPLACING` pass (`CHARACTERS` or `ALL` without `BEFORE`/`AFTER`).
+///
+/// # Arguments
+///
+/// * `target` - Mutable inspected field bytes (embedded zoned sign already detached).
+/// * `clauses` - Candidate [`InspectReplaceClause`] slice.
+/// * `direction` - [`InspectDirection`].
+#[must_use]
+fn try_execute_single_replace_fast(
+    target: &mut [u8],
+    clauses: &[InspectReplaceClause<'_>],
+    direction: InspectDirection,
+) -> bool {
+    let [c] = clauses else {
+        return false;
+    };
+    if direction != InspectDirection::Forward
+        || c.window.after.is_some()
+        || c.window.before.is_some()
+    {
+        return false;
+    }
+    match c.kind {
+        InspectMatchKind::Characters => {
+            let Some(rep_b) = single_byte_inspect_operand(c.by) else {
+                return false;
+            };
+            target.fill(rep_b);
+            true
+        }
+        InspectMatchKind::All => {
+            let (Some(from_b), Some(to_b)) = (
+                single_byte_inspect_operand(c.pattern),
+                single_byte_inspect_operand(c.by),
+            ) else {
+                return false;
+            };
+            for ch in target.iter_mut() {
+                if *ch == from_b {
+                    *ch = to_b;
+                }
+            }
+            true
+        }
+        InspectMatchKind::Leading | InspectMatchKind::First | InspectMatchKind::Trailing => false,
+    }
+}
+
 /// Executes an `INSPECT [BACKWARD] ... TALLYING ...` pass over `target` with explicit [`InspectDirection`].
 ///
 /// # Arguments
@@ -566,6 +692,9 @@ pub fn execute_inspect_tallying_with_direction(
         std::borrow::Cow::Borrowed(target)
     };
     let buf: &[u8] = &norm;
+    if try_execute_single_tally_fast(buf, clauses, deltas, direction) {
+        return;
+    }
     let mut prepared: Vec<(usize, PreparedClause)> = clauses
         .iter()
         .map(|c| {
@@ -648,6 +777,10 @@ pub fn execute_inspect_replacing_with_direction(
     direction: InspectDirection,
 ) {
     let sign_restore = detach_target_zoned_sign(target, target_desc);
+    if try_execute_single_replace_fast(target, clauses, direction) {
+        restore_target_zoned_sign(target, sign_restore);
+        return;
+    }
     let snapshot = target.to_vec();
     let mut prepared: Vec<(PreparedClause, Vec<u8>)> = clauses
         .iter()

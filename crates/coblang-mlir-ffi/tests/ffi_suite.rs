@@ -970,3 +970,67 @@ fn run_full_pass_pipeline_and_error_check<'c>(
     ));
     Ok(())
 }
+
+/// Exercises `<llvm-c/Error.h>` and `<llvm-c/Transforms/PassBuilder.h>` C-API bindings on LLVM 20 & 23.
+#[test]
+fn llvm_pass_builder_and_error_handling_c_api_coverage() {
+    use std::ffi::CStr;
+
+    use coblang_mlir_ffi::llvm_c::core::{
+        LLVMContextCreate, LLVMContextDispose, LLVMDisposeModule, LLVMModuleCreateWithNameInContext,
+    };
+    use coblang_mlir_ffi::llvm_c::error_handling::{
+        LLVMCreateStringError, LLVMDisposeErrorMessage, LLVMGetErrorMessage,
+    };
+    use coblang_mlir_ffi::llvm_c::target::coblang_llvm_initialize_all_targets;
+    use coblang_mlir_ffi::llvm_c::transforms::{
+        LLVMCreatePassBuilderOptions, LLVMDisposePassBuilderOptions,
+        LLVMPassBuilderOptionsSetLoopUnrolling, LLVMPassBuilderOptionsSetLoopVectorization,
+        LLVMPassBuilderOptionsSetMergeFunctions, LLVMPassBuilderOptionsSetSLPVectorization,
+        LLVMRunPasses,
+    };
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited FFI test exercising `<llvm-c/Error.h>` and `<llvm-c/Transforms/PassBuilder.h>`."
+    )]
+    // SAFETY: Audited FFI test creating an isolated LLVMContext/LLVMModule, exercising PassBuilder success and error paths, and disposing all handles.
+    unsafe {
+        coblang_llvm_initialize_all_targets();
+        let str_err = LLVMCreateStringError(c"synthetic error".as_ptr());
+        assert!(!str_err.is_null());
+        let raw_msg = LLVMGetErrorMessage(str_err);
+        assert!(
+            CStr::from_ptr(raw_msg)
+                .to_string_lossy()
+                .contains("synthetic")
+        );
+        LLVMDisposeErrorMessage(raw_msg);
+
+        let ctx = LLVMContextCreate();
+        let module = LLVMModuleCreateWithNameInContext(c"pb_test".as_ptr(), ctx);
+        let opts = LLVMCreatePassBuilderOptions();
+        LLVMPassBuilderOptionsSetLoopVectorization(opts, 1);
+        LLVMPassBuilderOptionsSetSLPVectorization(opts, 1);
+        LLVMPassBuilderOptionsSetLoopUnrolling(opts, 1);
+        LLVMPassBuilderOptionsSetMergeFunctions(opts, 0);
+
+        let ok_err = LLVMRunPasses(module, c"default<O2>".as_ptr(), ptr::null_mut(), opts);
+        assert!(ok_err.is_null());
+
+        let bad_err = LLVMRunPasses(
+            module,
+            c"unknown-invalid-pass-name".as_ptr(),
+            ptr::null_mut(),
+            opts,
+        );
+        assert!(!bad_err.is_null());
+        let bad_msg = LLVMGetErrorMessage(bad_err);
+        assert_ne!(CStr::from_ptr(bad_msg).to_string_lossy(), "");
+        LLVMDisposeErrorMessage(bad_msg);
+
+        LLVMDisposePassBuilderOptions(opts);
+        LLVMDisposeModule(module);
+        LLVMContextDispose(ctx);
+    }
+}

@@ -401,6 +401,40 @@ pub(crate) fn emit_cloned_op_shell<'a, 'ctx>(
     bind_cloned_results(op, appended, remap);
 }
 
+/// Appends a new block to `dst_reg` matching `src_blk`'s block-argument signature and returns `(dst_blk, child_remap)`.
+///
+/// # Arguments
+///
+/// * `dst_reg` - Destination [`Region`].
+/// * `src_blk` - Source [`BlockRef`] whose block arguments are mirrored.
+/// * `loc` - Block argument [`Location`].
+/// * `parent_remap` - Enclosing [`SsaRemap`] inherited by `dst_blk`.
+pub(crate) fn append_block_preserving_args<'r, 'p: 'r, 'ctx>(
+    dst_reg: &'r Region<'ctx>,
+    src_blk: BlockRef<'ctx, '_>,
+    loc: Location<'ctx>,
+    parent_remap: &SsaRemap<'p, 'ctx>,
+) -> (BlockRef<'ctx, 'r>, SsaRemap<'r, 'ctx>) {
+    let mut child_remap: SsaRemap<'r, 'ctx> = parent_remap.iter().map(|(&k, &v)| (k, v)).collect();
+    let arg_sig: Vec<(melior::ir::Type<'ctx>, Location<'ctx>)> = (0..src_blk.argument_count())
+        .filter_map(|i| {
+            src_blk
+                .argument(i)
+                .ok()
+                .map(|a| (Value::from(a).r#type(), loc))
+        })
+        .collect();
+    let dst_blk = dst_reg.append_block(Block::new(&arg_sig));
+    for i in 0..arg_sig.len() {
+        let _ = src_blk
+            .argument(i)
+            .ok()
+            .zip(dst_blk.argument(i).ok())
+            .map(|(sa, da)| child_remap.insert(val_key(Value::from(sa)), Value::from(da)));
+    }
+    (dst_blk, child_remap)
+}
+
 /// Clones `op` (including all attributes, operands, results, and nested single-block regions) into `dst_block`,
 /// updating `remap` with newly produced SSA result values.
 ///
@@ -420,10 +454,11 @@ pub(crate) fn clone_op_into_block<'a, 'ctx>(
     for r_idx in 0..op.region_count() {
         let new_reg = Region::new();
         for src_blk in region_blocks(op, r_idx) {
-            let dst_blk = new_reg.append_block(Block::new(&[]));
+            let (dst_blk, mut child_remap) =
+                append_block_preserving_args(&new_reg, src_blk, op.location(), remap);
             let mut inner_op = src_blk.first_operation();
             while let Some(child) = inner_op {
-                clone_op_into_block(child, dst_blk, remap, &[]);
+                clone_op_into_block(child, dst_blk, &mut child_remap, &[]);
                 inner_op = child.next_in_block();
             }
         }

@@ -4248,6 +4248,7 @@ pub fn refresh_open_x91_line_seq_file(
         WireAssignKind::DisplayDevice | WireAssignKind::KeyboardDevice => String::new(),
     };
     let target_path = Path::new(raw_target.trim());
+    crate::fileio_abi::flush_all_open_connector_buffers();
     if !raw_target.trim().is_empty()
         && let Some((_, reopen_mode, cur_off)) = inspect_open_fd_for_path(target_path)
     {

@@ -38,7 +38,10 @@ pub use extfh::{
     parse_kdb_block,
 };
 pub use linage::{LinagePaginationState, LinageParams, LinageWriteResult};
-pub use line_sequential::{LineReadOutcome, LineSequentialConfig, LineSequentialFileEngine};
+pub use line_sequential::{
+    LineReadBuffer, LineReadIntoOutcome, LineReadOutcome, LineSequentialConfig,
+    LineSequentialFileEngine,
+};
 pub use relative::{
     RelativeFileConfig, RelativeFileEngine, RelativeReadOutcome, RelativeWriteOutcome,
 };
@@ -55,8 +58,9 @@ pub use status::{
     write_status_bytes,
 };
 pub use storage::{
-    FileLockRegistry, FilePresence, InMemoryFileSystem, InMemoryStream, LockOutcome, OsFileSystem,
-    RandomAccessStream, StorageBackend, StorageOpenRequest,
+    BackendWriteBuffering, FileLockRegistry, FilePresence, InMemoryFileSystem, InMemoryStream,
+    LockOutcome, OsFileSystem, RandomAccessStream, SlabWriteBuffer, StorageBackend,
+    StorageOpenRequest,
 };
 pub use types::{
     ASCII_CR, ASCII_FF, ASCII_LF, ASCII_NUL, AccessMode, AdvancingPhase, AdvancingSpec,
@@ -65,7 +69,7 @@ pub use types::{
     LockSharingMode, NullEscapePolicy, OpenMode, PageOverflowOutcome, ReadDirection,
     ReadLockPolicy, RecordByteLen, RecordLayout, ReelMediumKind, RelativeSlotKey,
     SequentialAdvancingMode, StartRelation, TabHandlingPolicy, TrailingSpacePolicy,
-    VaryingHeaderFormat,
+    VaryingHeaderFormat, WriteSlabPolicy,
 };
 pub use vfile::{
     MAX_VFILE_BYTES, MAX_VFILE_HEAPS, VFILE_HEAP_OUT_OF_BOUNDS, VFILE_MAX_HEAPS_EXCEEDED, VFILE_OK,

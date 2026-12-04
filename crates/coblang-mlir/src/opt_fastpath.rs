@@ -1,16 +1,17 @@
 //! MLIR Numeric & Move Fast-Path Classifier and Builder (`crates/coblang-mlir/src/opt_fastpath.rs`).
 //!
 //! Lowers fixed-length non-aliasing alphanumeric/group `MOVE`s directly to `llvm.intr.memcpy` + `llvm.intr.memset`,
-//! and lowers native `COMP-5` / `<= 37`-digit fixed-scale `BINARY` `ADD` / `SUBTRACT` / `MULTIPLY` / `DIVIDE` / `COMPUTE`
-//! to inline `i64` / `i128` `arith.*` operations + `@llvm.s*.with.overflow` checks when `ON SIZE ERROR` is attached.
+//! and lowers `HirType::Index` (`INDEXED BY`), `FUNCTION MOD` / `FUNCTION REM`, and native `COMP-5` / `<= 37`-digit
+//! fixed-scale `BINARY` arithmetic & comparisons to inline `i64` / `i128` `arith.*` operations.
 
-use coblang_common::DataItemId;
+use coblang_common::{DataItemId, SourceSpan, SymbolId};
 use coblang_diag::SymbolInterner;
 use coblang_hir::{
     BinaryEndianness, DynamicOdoPresence, HirBinOp, HirConstValue, HirDecimalSign, HirExpr,
-    HirFigurative, HirPlace, HirProgramFormatting, HirRounding, HirType, JustifiedSpec, Signedness,
-    TruncationPolicy,
+    HirFigurative, HirM12Arg, HirM12Callee, HirM12FunctionCall, HirPlace, HirProgramFormatting,
+    HirRounding, HirType, JustifiedSpec, Signedness, TruncationPolicy,
 };
+use coblang_intrinsics::IntrinsicId;
 
 /// Fast-path source payload for fixed-length alphanumeric/group `MOVE`.
 #[derive(Debug, Clone)]
@@ -44,16 +45,34 @@ pub enum FastMovePlan<'a> {
     },
 }
 
+/// Remainder sign semantics for inline integer `FUNCTION MOD` vs `FUNCTION REM`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModuloSemantics {
+    /// ISO COBOL `FUNCTION MOD(a, b)` (`a - b * FLOOR(a / b)`; non-zero remainder takes the sign of `b`).
+    FlooredIsoMod,
+    /// ISO COBOL `FUNCTION REM(a, b)` (`a - b * INTEGER-PART(a / b)`; non-zero remainder takes the sign of `a`).
+    TruncatedIsoRem,
+}
+
+/// Machine integer SSA evaluation width selected for [`FastIntArithPlan`] and fast integer comparisons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FastIntWidth {
+    /// Native 64-bit signed SSA arithmetic (`i64`) when every intermediate and bound fits in `[i64::MIN..=i64::MAX]`.
+    I64,
+    /// Extended 128-bit signed SSA arithmetic (`i128`) when intermediate results or bounds exceed signed `i64`.
+    I128,
+}
+
 /// Binary arithmetic operator inside a [`FastIntExpr`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FastIntBinOp {
-    /// Checked `i128` addition (`@llvm.sadd.with.overflow.i128` or `arith.addi`).
+    /// Checked `i64` / `i128` addition (`arith.addi`).
     Add,
-    /// Checked `i128` subtraction (`@llvm.ssub.with.overflow.i128` or `arith.subi`).
+    /// Checked `i64` / `i128` subtraction (`arith.subi`).
     Sub,
-    /// Checked `i128` multiplication (`@llvm.smul.with.overflow.i128` or `arith.muli`).
+    /// Checked `i64` / `i128` multiplication (`arith.muli`).
     Mul,
-    /// Signed `i128` truncating division (`arith.divsi` guarded by `rhs != 0`).
+    /// Signed `i64` / `i128` truncating division (`arith.divsi` guarded by `rhs != 0`).
     Div,
 }
 
@@ -62,7 +81,7 @@ pub enum FastIntBinOp {
 pub enum FastIntExpr<'a> {
     /// Immediate scaled `i128` constant.
     Const(i128),
-    /// Native-endian `BinaryInt` load (`1`, `2`, `4`, or `8` bytes, signed or unsigned).
+    /// Native-endian `BinaryInt` or `Index` load (`1`, `2`, `4`, or `8` bytes, signed or unsigned).
     LoadBinary {
         /// Source [`HirPlace`].
         place: &'a HirPlace,
@@ -82,12 +101,33 @@ pub enum FastIntExpr<'a> {
         /// Right operand.
         rhs: Box<FastIntExpr<'a>>,
     },
+    /// Inline unscaled integer `FUNCTION MOD(dividend, divisor)` or `FUNCTION REM(dividend, divisor)`.
+    IntModRem {
+        /// Floored (`MOD`) vs truncating (`REM`) remainder semantics.
+        semantics: ModuloSemantics,
+        /// Unscaled integer dividend expression.
+        dividend: Box<FastIntExpr<'a>>,
+        /// Unscaled integer divisor expression.
+        divisor: Box<FastIntExpr<'a>>,
+        /// Interned ISO exception location (`"<unit>; <proc>; <line>"`) for `EC-ARGUMENT-FUNCTION` on zero divisor.
+        location_sym: SymbolId,
+        /// Source span of the intrinsic call.
+        span: SourceSpan,
+    },
+}
+
+impl FastIntExpr<'_> {
+    /// Returns `true` if `self` contains any [`FastIntBinOp::Div`] node that could divide by zero at runtime.
+    #[must_use]
+    pub fn has_div(&self) -> bool {
+        fast_expr_has_div(self)
+    }
 }
 
 /// Storage truncation/overflow bound rule for a [`FastIntArithPlan`] destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastIntBoundRule {
-    /// `COMP-5` / `-fnotrunc` hardware integer bounds (`[min_val..=max_val]`).
+    /// `COMP-5` / `INDEX` / `-fnotrunc` hardware integer bounds (`[min_val..=max_val]`).
     FullBinary {
         /// Inclusive minimum representable integer (`0` when unsigned).
         min_val: i128,
@@ -101,10 +141,10 @@ pub enum FastIntBoundRule {
     },
 }
 
-/// Verified inline `i64` / `i128` arithmetic lowering plan for `HirStmt::AssignArith`.
+/// Verified inline `i64` / `i128` arithmetic lowering plan for `HirStmt::AssignArith` and `HirStmt::Move`.
 #[derive(Debug, Clone)]
 pub struct FastIntArithPlan<'a> {
-    /// Destination native `BinaryInt` place.
+    /// Destination native `BinaryInt` or `Index` place.
     pub dst_place: &'a HirPlace,
     /// Destination byte width (`1`, `2`, `4`, or `8`).
     pub dst_byte_width: u8,
@@ -114,6 +154,8 @@ pub struct FastIntArithPlan<'a> {
     pub bound_rule: FastIntBoundRule,
     /// Verified integer expression tree.
     pub expr: FastIntExpr<'a>,
+    /// Selected SSA evaluation width (`I64` when all intermediate values and bounds fit in signed `i64`).
+    pub width: FastIntWidth,
 }
 
 /// Attempts to classify `MOVE src TO dst` into a zero-runtime-call [`FastMovePlan`].
@@ -241,11 +283,17 @@ pub fn try_classify_fast_int_arith<'a>(
     try_classify_fast_int_move(dst_place, expr, interner)
 }
 
-/// Attempts to classify `MOVE src TO dst` (or single-target unrounded `AssignArith`) into an inline `i128` [`FastIntArithPlan`].
+/// Minimum signed 64-bit value widened to `i128` for interval bound checks.
+const I64_MIN_128: i128 = i64::MIN as i128;
+
+/// Maximum signed 64-bit value widened to `i128` for interval bound checks.
+const I64_MAX_128: i128 = i64::MAX as i128;
+
+/// Attempts to classify `MOVE src TO dst` (or single-target unrounded `AssignArith` / `SET`) into an inline `i64`/`i128` [`FastIntArithPlan`].
 ///
 /// # Arguments
 ///
-/// * `dst_place` - Destination [`HirPlace`].
+/// * `dst_place` - Destination [`HirPlace`] (`HirType::Index` or native `HirType::BinaryInt`).
 /// * `expr` - Source or right-hand expression.
 /// * `interner` - Symbol interner for literal text decoding.
 #[must_use]
@@ -257,49 +305,61 @@ pub fn try_classify_fast_int_move<'a>(
     if dst_place.refmod.is_some() {
         return None;
     }
-    let HirType::BinaryInt {
-        byte_width,
-        digits,
-        scale,
-        sign,
-        endian: BinaryEndianness::Native,
-        trunc,
-    } = &dst_place.effective_ty
-    else {
-        return None;
-    };
-    if !matches!(*byte_width, 1 | 2 | 4 | 8) || digits.get() > 37 {
-        return None;
-    }
-    let target_scale = scale.get();
-    let bound_rule = match trunc {
-        TruncationPolicy::FullBinaryRange | TruncationPolicy::BinaryNoTrunc => {
-            let (min_val, max_val) = hardware_bounds(*byte_width, *sign).unwrap_or((0, 0));
-            FastIntBoundRule::FullBinary { min_val, max_val }
+    let (dst_byte_width, dst_sign, target_scale, bound_rule) = match &dst_place.effective_ty {
+        HirType::Index => (
+            8_u8,
+            Signedness::Signed,
+            0_i16,
+            FastIntBoundRule::FullBinary {
+                min_val: I64_MIN_128,
+                max_val: I64_MAX_128,
+            },
+        ),
+        HirType::BinaryInt {
+            byte_width,
+            digits,
+            scale,
+            sign,
+            endian: BinaryEndianness::Native,
+            trunc,
+        } => {
+            if !matches!(*byte_width, 1 | 2 | 4 | 8) || digits.get() > 37 {
+                return None;
+            }
+            let rule = match trunc {
+                TruncationPolicy::FullBinaryRange | TruncationPolicy::BinaryNoTrunc => {
+                    let (min_val, max_val) = hardware_bounds(*byte_width, *sign).unwrap_or((0, 0));
+                    FastIntBoundRule::FullBinary { min_val, max_val }
+                }
+                TruncationPolicy::TruncateToPic => {
+                    let modulus = pow10_i128(digits.get()).unwrap_or(10);
+                    FastIntBoundRule::PicModulo { modulus }
+                }
+            };
+            (*byte_width, *sign, scale.get(), rule)
         }
-        TruncationPolicy::TruncateToPic => {
-            let modulus = pow10_i128(digits.get()).unwrap_or(10);
-            FastIntBoundRule::PicModulo { modulus }
-        }
+        _ => return None,
     };
     let fast_expr = lower_fast_int_expr(expr, target_scale, interner)?;
+    let width = select_fast_plan_width(&fast_expr, dst_sign, bound_rule);
     Some(FastIntArithPlan {
         dst_place,
-        dst_byte_width: *byte_width,
-        dst_sign: *sign,
+        dst_byte_width,
+        dst_sign,
         bound_rule,
         expr: fast_expr,
+        width,
     })
 }
 
-/// Attempts to classify a numeric relational comparison `lhs <op> rhs` into exact inline `i128` [`FastIntExpr`] operands.
+/// Attempts to classify a numeric or index relational comparison `lhs <op> rhs` into exact inline [`FastIntExpr`] operands.
 ///
 /// Rejects trees containing `Div` so intermediate fractional quotients (`5 / 2 = 2.5`) preserve full decimal precision.
 ///
 /// # Arguments
 ///
-/// * `lhs` - Left numeric expression.
-/// * `rhs` - Right numeric expression.
+/// * `lhs` - Left numeric or index expression.
+/// * `rhs` - Right numeric or index expression.
 /// * `interner` - Symbol interner.
 #[must_use]
 pub fn try_classify_fast_int_cmp<'a>(
@@ -315,6 +375,21 @@ pub fn try_classify_fast_int_cmp<'a>(
     Some((fl, fr))
 }
 
+/// Selects [`FastIntWidth::I64`] when both `lhs` and `rhs` evaluate without signed 64-bit overflow, else [`FastIntWidth::I128`].
+///
+/// # Arguments
+///
+/// * `lhs` - Left classified integer expression.
+/// * `rhs` - Right classified integer expression.
+#[must_use]
+pub fn select_fast_cmp_width(lhs: &FastIntExpr<'_>, rhs: &FastIntExpr<'_>) -> FastIntWidth {
+    if expr_bounds_i64_safe(lhs).is_some() && expr_bounds_i64_safe(rhs).is_some() {
+        FastIntWidth::I64
+    } else {
+        FastIntWidth::I128
+    }
+}
+
 /// Returns `true` if `expr` contains any [`FastIntBinOp::Div`] node.
 ///
 /// # Arguments
@@ -322,7 +397,9 @@ pub fn try_classify_fast_int_cmp<'a>(
 /// * `expr` - Candidate integer expression tree.
 fn fast_expr_has_div(expr: &FastIntExpr<'_>) -> bool {
     match expr {
-        FastIntExpr::Const(_) | FastIntExpr::LoadBinary { .. } => false,
+        FastIntExpr::Const(_) | FastIntExpr::LoadBinary { .. } | FastIntExpr::IntModRem { .. } => {
+            false
+        }
         FastIntExpr::Neg(inner) => fast_expr_has_div(inner),
         FastIntExpr::Binary { op, lhs, rhs } => {
             *op == FastIntBinOp::Div || fast_expr_has_div(lhs) || fast_expr_has_div(rhs)
@@ -330,7 +407,7 @@ fn fast_expr_has_div(expr: &FastIntExpr<'_>) -> bool {
     }
 }
 
-/// Recursively classifies `expr` at fixed scale `expected_scale` (`Mul`/`Div` require `expected_scale == 0`).
+/// Recursively classifies `expr` at fixed scale `expected_scale` (`Mul`/`Div`/`Mod`/`Rem` require `expected_scale == 0`).
 ///
 /// # Arguments
 ///
@@ -347,24 +424,27 @@ fn lower_fast_int_expr<'a>(
             if pl.refmod.is_some() {
                 return None;
             }
-            let HirType::BinaryInt {
-                byte_width,
-                scale,
-                sign,
-                endian: BinaryEndianness::Native,
-                ..
-            } = &pl.effective_ty
-            else {
-                return None;
-            };
-            if !matches!(*byte_width, 1 | 2 | 4 | 8) || scale.get() != expected_scale {
-                return None;
+            match &pl.effective_ty {
+                HirType::Index if expected_scale == 0 => Some(FastIntExpr::LoadBinary {
+                    place: pl,
+                    byte_width: 8,
+                    sign: Signedness::Signed,
+                }),
+                HirType::BinaryInt {
+                    byte_width,
+                    scale,
+                    sign,
+                    endian: BinaryEndianness::Native,
+                    ..
+                } if matches!(*byte_width, 1 | 2 | 4 | 8) && scale.get() == expected_scale => {
+                    Some(FastIntExpr::LoadBinary {
+                        place: pl,
+                        byte_width: *byte_width,
+                        sign: *sign,
+                    })
+                }
+                _ => None,
             }
-            Some(FastIntExpr::LoadBinary {
-                place: pl,
-                byte_width: *byte_width,
-                sign: *sign,
-            })
         }
         HirExpr::Const { value, .. } => {
             let scaled = const_to_scaled_i128(value, expected_scale, interner)?;
@@ -398,11 +478,55 @@ fn lower_fast_int_expr<'a>(
                 rhs: Box::new(r),
             })
         }
+        HirExpr::M12Call(call) if expected_scale == 0 && call.refmod.is_none() => {
+            lower_fast_mod_rem_call(call, interner)
+        }
         _ => None,
     }
 }
 
-/// Returns `true` if `e` is guaranteed to fit within a signed 63-bit integer magnitude so `i128` `Mul`/`Div` cannot overflow.
+/// Classifies an unscaled two-argument `FUNCTION MOD(a, b)` or `FUNCTION REM(a, b)` intrinsic call.
+///
+/// # Arguments
+///
+/// * `call` - Resolved [`HirM12FunctionCall`].
+/// * `interner` - Symbol interner for constant arguments.
+fn lower_fast_mod_rem_call<'a>(
+    call: &'a HirM12FunctionCall,
+    interner: &SymbolInterner,
+) -> Option<FastIntExpr<'a>> {
+    let HirM12Callee::Intrinsic { abi_code } = call.callee else {
+        return None;
+    };
+    let semantics = if abi_code == IntrinsicId::Mod.to_abi_code() {
+        ModuloSemantics::FlooredIsoMod
+    } else if abi_code == IntrinsicId::Rem.to_abi_code() {
+        ModuloSemantics::TruncatedIsoRem
+    } else {
+        return None;
+    };
+    let [HirM12Arg::Expr(lhs), HirM12Arg::Expr(rhs)] = call.args.as_slice() else {
+        return None;
+    };
+    let dividend = lower_fast_int_expr(lhs, 0, interner)?;
+    let divisor = lower_fast_int_expr(rhs, 0, interner)?;
+    if fast_expr_has_div(&dividend)
+        || fast_expr_has_div(&divisor)
+        || !is_63bit_bounded(&dividend, 0)
+        || !is_63bit_bounded(&divisor, 0)
+    {
+        return None;
+    }
+    Some(FastIntExpr::IntModRem {
+        semantics,
+        dividend: Box::new(dividend),
+        divisor: Box::new(divisor),
+        location_sym: call.location_sym,
+        span: call.span,
+    })
+}
+
+/// Returns `true` if `e` is guaranteed to fit within a signed 63-bit integer magnitude so `i128` `Mul`/`Div`/`Mod`/`Rem` cannot overflow.
 ///
 /// # Arguments
 ///
@@ -433,6 +557,100 @@ fn is_63bit_bounded(e: &FastIntExpr<'_>, depth: u8) -> bool {
             rhs,
         } => depth < 4 && is_63bit_bounded(lhs, depth + 1) && is_63bit_bounded(rhs, depth + 1),
         FastIntExpr::Binary { .. } => false,
+        FastIntExpr::IntModRem { divisor, .. } => is_63bit_bounded(divisor, depth),
+    }
+}
+
+/// Selects [`FastIntWidth::I64`] when `expr`, unsigned magnitude conversion, and `bound_rule` all fit within signed `i64`.
+///
+/// # Arguments
+///
+/// * `expr` - Classified integer expression.
+/// * `dst_sign` - Target signedness.
+/// * `bound_rule` - Target overflow/modulo bound rule.
+fn select_fast_plan_width(
+    expr: &FastIntExpr<'_>,
+    dst_sign: Signedness,
+    bound_rule: FastIntBoundRule,
+) -> FastIntWidth {
+    let Some((lo, _hi)) = expr_bounds_i64_safe(expr) else {
+        return FastIntWidth::I128;
+    };
+    if dst_sign == Signedness::Unsigned && lo <= I64_MIN_128 {
+        return FastIntWidth::I128;
+    }
+    let rule_fits = match bound_rule {
+        FastIntBoundRule::FullBinary { max_val, .. } => max_val <= I64_MAX_128,
+        FastIntBoundRule::PicModulo { modulus } => modulus <= I64_MAX_128,
+    };
+    if rule_fits {
+        FastIntWidth::I64
+    } else {
+        FastIntWidth::I128
+    }
+}
+
+/// Returns `Some((lo, hi))` iff `lo >= i64::MIN` and `hi <= i64::MAX`.
+///
+/// # Arguments
+///
+/// * `lo` - Lower interval bound in `i128`.
+/// * `hi` - Upper interval bound in `i128`.
+const fn check_i64_interval(lo: i128, hi: i128) -> Option<(i128, i128)> {
+    if lo >= I64_MIN_128 && hi <= I64_MAX_128 {
+        Some((lo, hi))
+    } else {
+        None
+    }
+}
+
+/// Computes exact worst-case `[lo, hi]` interval bounds for `expr`, returning `None` if any node can overflow signed `i64`.
+///
+/// # Arguments
+///
+/// * `expr` - Classified integer expression tree.
+fn expr_bounds_i64_safe(expr: &FastIntExpr<'_>) -> Option<(i128, i128)> {
+    match expr {
+        FastIntExpr::Const(v) => check_i64_interval(*v, *v),
+        FastIntExpr::LoadBinary {
+            byte_width, sign, ..
+        } => {
+            let (lo, hi) =
+                hardware_bounds(*byte_width, *sign).unwrap_or((I64_MIN_128, i128::from(u64::MAX)));
+            check_i64_interval(lo, hi)
+        }
+        FastIntExpr::Neg(inner) => {
+            let (lo, hi) = expr_bounds_i64_safe(inner)?;
+            check_i64_interval(-hi, -lo)
+        }
+        FastIntExpr::Binary { op, lhs, rhs } => {
+            let (l_lo, l_hi) = expr_bounds_i64_safe(lhs)?;
+            let (r_lo, r_hi) = expr_bounds_i64_safe(rhs)?;
+            match op {
+                FastIntBinOp::Add => check_i64_interval(l_lo + r_lo, l_hi + r_hi),
+                FastIntBinOp::Sub => check_i64_interval(l_lo - r_hi, l_hi - r_lo),
+                FastIntBinOp::Mul => {
+                    let p1 = l_lo * r_lo;
+                    let p2 = l_lo * r_hi;
+                    let p3 = l_hi * r_lo;
+                    let p4 = l_hi * r_hi;
+                    check_i64_interval(p1.min(p2).min(p3).min(p4), p1.max(p2).max(p3).max(p4))
+                }
+                FastIntBinOp::Div => {
+                    let max_mag = (-l_lo).max(l_hi);
+                    check_i64_interval(-max_mag, max_mag)
+                }
+            }
+        }
+        FastIntExpr::IntModRem {
+            dividend, divisor, ..
+        } => {
+            let _ = expr_bounds_i64_safe(dividend)?;
+            let (r_lo, r_hi) = expr_bounds_i64_safe(divisor)?;
+            let max_div = r_lo.unsigned_abs().max(r_hi.unsigned_abs());
+            let max_rem = i128::try_from(max_div.saturating_sub(1)).unwrap_or(0);
+            Some((-max_rem, max_rem))
+        }
     }
 }
 

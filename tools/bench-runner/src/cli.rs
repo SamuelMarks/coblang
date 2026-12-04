@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use coblang_common::{CoblangError, Result};
 
 use crate::domain::{
-    BenchmarkTimeoutMs, CompilerAvailabilityMode, MeasuredRunCount, TableUpdateMode, WarmupCount,
+    BenchmarkTimeoutMs, CompilerAvailabilityMode, MeasuredRunCount, O3SlowdownTolerancePct,
+    TableUpdateMode, WarmupCount, parse_ratio_ceiling_str,
 };
 use crate::ports::{BenchmarkFsPort, BenchmarkProcessPort, ToolSearchEnv};
 use crate::runner::{BenchmarkCliArgs, run_benchmark_suite};
@@ -44,6 +45,10 @@ pub const fn bench_usage_text() -> &'static str {
        --cobc-mode <mode>        cobc availability: auto|required|disabled (default: auto)\n\
        --gcobol-mode <mode>      gcobol availability: auto|required|disabled (default: auto)\n\
        --update-mode <mode>      Markdown mode: in-place|print-only|check (default: in-place)\n\
+       --max-workload-ratio <R>  Fail if any active coblang/oracle workload ratio exceeds <R>\n\
+       --max-total-ratio <R>     Fail if total suite coblang/oracle ratio exceeds <R>\n\
+       --require-o3-not-slower-than-o2-pct <P>\n\
+                                 Fail if coblang -O3 exceeds coblang -O2 by more than <P>%\n\
        -h, --help                Print this help text\n"
 }
 
@@ -127,6 +132,12 @@ enum ValuedBenchFlag {
     GcobolMode,
     /// `--update-mode <mode>`
     UpdateMode,
+    /// `--max-workload-ratio <f64>`
+    MaxWorkloadRatio,
+    /// `--max-total-ratio <f64>`
+    MaxTotalRatio,
+    /// `--require-o3-not-slower-than-o2-pct <f64>`
+    RequireO3NotSlowerThanO2Pct,
 }
 
 impl ValuedBenchFlag {
@@ -153,6 +164,9 @@ impl ValuedBenchFlag {
             "--cobc-mode" => Some(Self::CobcMode),
             "--gcobol-mode" => Some(Self::GcobolMode),
             "--update-mode" => Some(Self::UpdateMode),
+            "--max-workload-ratio" => Some(Self::MaxWorkloadRatio),
+            "--max-total-ratio" => Some(Self::MaxTotalRatio),
+            "--require-o3-not-slower-than-o2-pct" => Some(Self::RequireO3NotSlowerThanO2Pct),
             _ => None,
         }
     }
@@ -208,6 +222,15 @@ fn apply_valued_flag(
             cfg.gcobol_mode = CompilerAvailabilityMode::parse_token(val)?;
         }
         ValuedBenchFlag::UpdateMode => cfg.update_mode = TableUpdateMode::parse_token(val)?,
+        ValuedBenchFlag::MaxWorkloadRatio => {
+            cfg.max_workload_ratio = Some(parse_ratio_ceiling_str(val, raw_flag)?);
+        }
+        ValuedBenchFlag::MaxTotalRatio => {
+            cfg.max_total_ratio = Some(parse_ratio_ceiling_str(val, raw_flag)?);
+        }
+        ValuedBenchFlag::RequireO3NotSlowerThanO2Pct => {
+            cfg.o3_vs_o2_tolerance = Some(O3SlowdownTolerancePct::parse_str(val)?);
+        }
     }
     Ok(())
 }
@@ -240,6 +263,9 @@ pub fn parse_benchmark_cli(args: &[String], cwd: &Path) -> Result<BenchmarkCliCo
         cobc_mode: CompilerAvailabilityMode::AutoDetect,
         gcobol_mode: CompilerAvailabilityMode::AutoDetect,
         update_mode: TableUpdateMode::UpdateInPlace,
+        max_workload_ratio: None,
+        max_total_ratio: None,
+        o3_vs_o2_tolerance: None,
     };
 
     let mut idx: usize = 0;

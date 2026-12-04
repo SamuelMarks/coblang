@@ -1293,6 +1293,7 @@ pub fn set_in_fatal_sig_dump_for_test(in_dump: bool) {
 pub unsafe extern "C" fn cob_set_runtime_option(opt: i32, value: *mut c_void) {
     match opt {
         COB_SET_RUNTIME_RESCAN_ENV => {
+            crate::fileio_abi::bump_fileio_env_epoch();
             with_c_abi_state(CAbiRuntimeState::apply_env_stdio_redirections);
         }
         COB_SET_RUNTIME_STDIN_FILE | COB_SET_RUNTIME_STDOUT_FILE | COB_SET_RUNTIME_STDERR_FILE => {
@@ -1381,6 +1382,7 @@ pub unsafe extern "C" fn cob_unsetenv(name: *const c_void) -> i32 {
     unsafe {
         std::env::remove_var(trimmed);
     }
+    crate::fileio_abi::bump_fileio_env_epoch();
     0
 }
 

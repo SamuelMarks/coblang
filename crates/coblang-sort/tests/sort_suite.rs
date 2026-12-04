@@ -12,9 +12,10 @@ use coblang_decimal::{
     encode_comp2_ne, encode_packed, encode_zoned,
 };
 use coblang_sort::{
-    AlphabetSpecEntry, AlphabetTable, DuplicatesOrder, KeyDirection, RecordLengthBounds,
-    SortComparator, SortKeySpec, SortKeyType, SortMemoryLimit, SortReturnStatus, SortSession,
-    SortSessionConfig, SortSessionState,
+    AlphabetSpecEntry, AlphabetTable, ArenaRecordEntry, DuplicatesOrder, FastPrefixValidity,
+    KeyDirection, PrimaryKeyFastPrefix, RecordArena, RecordLengthBounds, SortComparator,
+    SortKeySpec, SortKeyType, SortMemoryLimit, SortReturnStatus, SortSession, SortSessionConfig,
+    SortSessionState,
 };
 
 /// Creates a unique scratch directory inside the system temp directory for hermetic spill-file tests.
@@ -1078,5 +1079,153 @@ fn spill_corrupt_frame_and_compaction_fault_detection() -> Result<()> {
     assert!(m_comp_next_err.finish_input().is_err());
 
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Verifies `PrimaryKeyFastPrefix`, `ArenaRecordEntry`, `RecordArena` growth/reservation, and `Arbitrary` vs `InOrder` ties.
+#[test]
+fn record_arena_and_primary_key_fast_prefix_cover_all_branches() -> Result<()> {
+    assert_eq!(size_of::<ArenaRecordEntry>(), 20);
+    let e_valid =
+        ArenaRecordEntry::new(10, 32, 7, FastPrefixValidity::Valid, 0x0102_0304_0506_0708);
+    assert_eq!(e_valid.byte_len(), 32);
+    assert_eq!(e_valid.prefix_validity(), FastPrefixValidity::Valid);
+    assert_eq!(e_valid.key_prefix_be(), 0x0102_0304_0506_0708);
+    let e_fb = ArenaRecordEntry::new(0, 16, 1, FastPrefixValidity::Fallback, 0);
+    assert_eq!(e_fb.prefix_validity(), FastPrefixValidity::Fallback);
+
+    // RecordArena reserve_exact (initial vs smaller no-op) + dynamic >64 KiB payload & >2048 entries step growth.
+    let mut arena = RecordArena::new();
+    arena.reserve_exact(128, 8);
+    arena.reserve_exact(64, 4);
+    arena.clear();
+
+    let mut step_arena = RecordArena::new();
+    let alpha_fp = PrimaryKeyFastPrefix::NativeAlphanumeric {
+        offset: 0,
+        length: 4,
+        space_byte: b' ',
+        direction: KeyDirection::Ascending,
+        exhaustive: true,
+    };
+    let chunk36 = [b'M'; 36];
+    for _ in 0..2050 {
+        step_arena.push_record(&chunk36, alpha_fp);
+    }
+    assert_eq!(step_arena.len(), 2050);
+    assert_eq!(step_arena.payload_len(), 2050 * 36);
+
+    exercise_fast_prefix_zoned_unsupported_and_ties()
+}
+
+/// Exercises `UnsignedAsciiZoned`, `Unsupported`, `>8`-byte prefixes, short records, non-digit fallbacks, and `reserve_for_input_bytes`.
+fn exercise_fast_prefix_zoned_unsupported_and_ties() -> Result<()> {
+    let uz_layout = ZonedLayout {
+        digits: DigitCount::try_new(4)?,
+        scale: ScaleFactor::try_new(0)?,
+        sign: SignPlacement::Unsigned,
+        dialect: OverpunchDialect::AsciiGnu,
+        blank_zero: BlankZeroMode::RetainZero,
+    };
+    let uz_key4 =
+        SortKeySpec::try_new(0, 4, KeyDirection::Ascending, SortKeyType::Zoned(uz_layout))?;
+    let uz_desc4 = SortKeySpec::try_new(
+        0,
+        4,
+        KeyDirection::Descending,
+        SortKeyType::Zoned(uz_layout),
+    )?;
+    let uz10_layout = ZonedLayout {
+        digits: DigitCount::try_new(10)?,
+        ..uz_layout
+    };
+    let uz_key10 = SortKeySpec::try_new(
+        0,
+        10,
+        KeyDirection::Ascending,
+        SortKeyType::Zoned(uz10_layout),
+    )?;
+
+    let fp_uz4 = PrimaryKeyFastPrefix::compile(&uz_key4, true, &AlphabetTable::native_ascii());
+    let fp_uz_desc =
+        PrimaryKeyFastPrefix::compile(&uz_desc4, false, &AlphabetTable::native_ascii());
+    assert!(fp_uz4.is_exhaustive());
+    assert!(!fp_uz_desc.is_exhaustive());
+    assert_eq!(fp_uz4.extract(b"12").0, FastPrefixValidity::Fallback);
+    assert_eq!(fp_uz4.extract(b"12A4").0, FastPrefixValidity::Fallback);
+    assert_eq!(fp_uz4.extract(b"1234").0, FastPrefixValidity::Valid);
+    assert_eq!(fp_uz_desc.extract(b"1234").0, FastPrefixValidity::Valid);
+
+    let fp_unsup = PrimaryKeyFastPrefix::compile(&uz_key4, true, &AlphabetTable::ebcdic_cp037());
+    let alpha_ebcdic = SortComparator::try_new(
+        vec![SortKeySpec::try_new(
+            0,
+            4,
+            KeyDirection::Ascending,
+            SortKeyType::alphanumeric_ascii(),
+        )?],
+        AlphabetTable::ebcdic_cp037(),
+        DuplicatesOrder::Arbitrary,
+    )?;
+    assert_eq!(
+        alpha_ebcdic.primary_fast_prefix(),
+        PrimaryKeyFastPrefix::Unsupported
+    );
+    assert!(!PrimaryKeyFastPrefix::Unsupported.is_exhaustive());
+    assert_eq!(
+        PrimaryKeyFastPrefix::Unsupported.extract(b"ABCD"),
+        (FastPrefixValidity::Fallback, 0)
+    );
+    let _ = fp_unsup;
+
+    // Exhaustive Valid-Valid tie with DuplicatesOrder::Arbitrary AND non-digit Fallback mixed with Valid!
+    let cmp_uz_arb = SortComparator::try_new(
+        vec![uz_key4],
+        AlphabetTable::native_ascii(),
+        DuplicatesOrder::Arbitrary,
+    )?;
+    let cfg_var = SortSessionConfig::new(RecordLengthBounds::try_new(2, 12)?);
+    // 2-element [Fallback, Valid] guarantees `compare_arena_entries(a = Valid, b = Fallback)` hits L265 F!
+    let mut sess_vf = SortSession::new_sort(cmp_uz_arb.clone(), cfg_var.clone());
+    sess_vf.release(b"001AX")?;
+    sess_vf.release(b"0050A")?;
+    sess_vf.finish_input()?;
+    assert_eq!(sess_vf.collect_remaining()?.len(), 2);
+
+    let mut sess_arb = SortSession::new_sort(cmp_uz_arb, cfg_var.clone());
+    sess_arb.reserve_for_input_bytes(0);
+    sess_arb.reserve_for_input_bytes(512);
+    assert!(sess_arb.add_merge_run(&[]).is_err());
+    for rec in [
+        &b"0050A"[..],
+        &b"0050B"[..],
+        &b"0012X"[..],
+        &b"001AX"[..],
+        &b"99"[..],
+    ] {
+        sess_arb.release(rec)?;
+    }
+    sess_arb.reserve_for_input_bytes(512);
+    sess_arb.finish_input()?;
+    assert_eq!(sess_arb.collect_remaining()?.len(), 5);
+
+    // Non-exhaustive (>8 byte UnsignedAsciiZoned) equal 8-byte prefix + unequal & equal full records (InOrder & Arbitrary)!
+    for dup_mode in [DuplicatesOrder::InOrder, DuplicatesOrder::Arbitrary] {
+        let cmp10 =
+            SortComparator::try_new(vec![uz_key10], AlphabetTable::native_ascii(), dup_mode)?;
+        let mut s10 = SortSession::new_sort(cmp10, cfg_var.clone());
+        for rec in [&b"1234567899"[..], &b"1234567801"[..], &b"1234567801"[..]] {
+            s10.release(rec)?;
+        }
+        s10.finish_input()?;
+        let out10 = s10.collect_remaining()?;
+        assert_eq!(out10.first().map(Vec::as_slice), Some(&b"1234567801"[..]));
+        assert_eq!(out10.get(2).map(Vec::as_slice), Some(&b"1234567899"[..]));
+    }
+
+    // MERGE session reserve_for_input_bytes no-op & add_merge_run push_merge_record error propagation!
+    let mut m_err = SortSession::new_merge(alpha_ebcdic, cfg_var);
+    m_err.reserve_for_input_bytes(512);
+    assert!(m_err.add_merge_run(&[b"X".to_vec()]).is_err());
     Ok(())
 }

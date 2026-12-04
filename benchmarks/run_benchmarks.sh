@@ -69,6 +69,9 @@ RELEASE_DIR="${TARGET_DIR}/release"
 COBLANG_RT_LIB_DIR="${RELEASE_DIR}"
 export COBLANG_RT_LIB_DIR
 
+mkdir -p "${TARGET_DIR}/benchmarks-work"
+: > "${TARGET_DIR}/benchmarks-work/.metadata_never_index"
+
 printf '%s\n' "==> Running benchmark suite and updating table in BENCHMARKS.md..."
 exec "${RELEASE_DIR}/coblang-bench" \
     --suite-dir "${REPO_ROOT}/benchmarks/suite" \

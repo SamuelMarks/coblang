@@ -8,9 +8,9 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use coblang_common::{CoblangError, FileConnectorId, FileStatusKind, Result};
+use coblang_common::{CoblangError, FileConnectorId, FileStatusKind, IoSlabCapacity, Result};
 
-use crate::types::LockMode;
+use crate::types::{LockMode, OpenMode, ReelMediumKind, WriteSlabPolicy};
 
 /// Physical file existence indicator returned by [`StorageBackend::path_exists`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -92,6 +92,15 @@ pub trait RandomAccessStream: std::fmt::Debug {
     fn seek_pos(&mut self, pos: SeekFrom) -> Result<u64>;
 }
 
+/// Indicates whether a [`StorageBackend`] benefits from user-space sequential write-slab batching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BackendWriteBuffering {
+    /// Batch sequential `OUTPUT`/`EXTEND` writes in a `64 KiB` slab to coalesce kernel `write()` syscalls.
+    SlabBuffered,
+    /// Forward every `write_record` directly to [`RandomAccessStream::write_bytes`] (virtual/fault-injection backends).
+    DirectPerRecord,
+}
+
 /// Pluggable filesystem backend enabling both native OS files and deterministic fault-injected tests.
 pub trait StorageBackend: std::fmt::Debug {
     /// Checks whether `path` currently exists in this storage backend.
@@ -100,6 +109,11 @@ pub trait StorageBackend: std::fmt::Debug {
     ///
     /// * `path` - Target filesystem path.
     fn path_exists(&self, path: &Path) -> FilePresence;
+
+    /// Returns this backend's default sequential write-slab buffering preference.
+    fn default_write_buffering(&self) -> BackendWriteBuffering {
+        BackendWriteBuffering::DirectPerRecord
+    }
 
     /// Opens `path` using the requested [`StorageOpenRequest`] disposition.
     ///
@@ -179,6 +193,11 @@ impl StorageBackend for OsFileSystem {
         } else {
             FilePresence::Absent
         }
+    }
+
+    /// Enables `64 KiB` write-slab batching over host OS file descriptors.
+    fn default_write_buffering(&self) -> BackendWriteBuffering {
+        BackendWriteBuffering::SlabBuffered
     }
 
     /// Opens `path` using [`OpenOptions`] matching `request`.
@@ -783,4 +802,135 @@ pub(crate) fn read_up_to_full(
         total = total.saturating_add(n);
     }
     Ok(total)
+}
+
+/// Contiguous user-space write batching buffer for `OUTPUT` and `EXTEND` sequential file streams.
+#[derive(Debug)]
+pub struct SlabWriteBuffer {
+    /// Pre-allocated contiguous write slab sized via [`IoSlabCapacity`].
+    slab: Box<[u8]>,
+    /// Count of buffered pending bytes in `slab[0..filled]`.
+    filled: usize,
+}
+
+impl SlabWriteBuffer {
+    /// Allocates an empty [`SlabWriteBuffer`] of `capacity` bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `capacity` - Validated [`IoSlabCapacity`] (`64..=1_048_576` bytes).
+    #[must_use]
+    pub fn new(capacity: IoSlabCapacity) -> Self {
+        Self {
+            slab: vec![0_u8; capacity.get()].into_boxed_slice(),
+            filled: 0,
+        }
+    }
+
+    /// Returns the number of unflushed bytes currently staged in this slab.
+    #[must_use]
+    pub const fn pending_len(&self) -> usize {
+        self.filled
+    }
+
+    /// Returns the total byte capacity of this slab.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.slab.len()
+    }
+
+    /// Writes any buffered bytes in `slab[0..filled]` to `stream` and resets `filled` to `0`.
+    ///
+    /// # Arguments
+    ///
+    /// * `stream` - Destination [`RandomAccessStream`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`CoblangError::Io`] from [`RandomAccessStream::write_bytes`].
+    pub fn flush_to(&mut self, stream: &mut dyn RandomAccessStream) -> Result<()> {
+        if self.filled == 0 {
+            return Ok(());
+        }
+        let n = self.filled;
+        self.filled = 0;
+        let pending = self.slab.get(..n).unwrap_or(&[]);
+        stream.write_bytes(pending)
+    }
+
+    /// Appends `first` followed by `second` into the write slab, flushing to `stream` first if needed.
+    ///
+    /// Records whose combined length exceeds `self.capacity()` bypass the slab after flushing
+    /// any previously staged bytes so each oversized record issues a single `write_bytes` call.
+    ///
+    /// # Arguments
+    ///
+    /// * `stream` - Destination [`RandomAccessStream`].
+    /// * `first` - Leading payload byte slice.
+    /// * `second` - Trailing framing/delimiter byte slice (`""` when already framed).
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`CoblangError::Io`] from [`Self::flush_to`] or [`RandomAccessStream::write_bytes`].
+    pub fn write_two_slices(
+        &mut self,
+        stream: &mut dyn RandomAccessStream,
+        first: &[u8],
+        second: &[u8],
+    ) -> Result<()> {
+        let total = first.len().saturating_add(second.len());
+        if total > self.slab.len().saturating_sub(self.filled) && self.filled > 0 {
+            self.flush_to(stream)?;
+        }
+        if total <= self.slab.len() {
+            let mid = self.filled + first.len();
+            let _ = self
+                .slab
+                .get_mut(self.filled..mid)
+                .map(|dst_a| dst_a.copy_from_slice(first));
+            let _ = self
+                .slab
+                .get_mut(mid..mid + second.len())
+                .map(|dst_b| dst_b.copy_from_slice(second));
+            self.filled = mid + second.len();
+            Ok(())
+        } else {
+            let mut combined = Vec::with_capacity(total);
+            combined.extend_from_slice(first);
+            combined.extend_from_slice(second);
+            stream.write_bytes(&combined)
+        }
+    }
+}
+
+/// Evaluates whether user-space [`SlabWriteBuffer`] batching should be enabled for an open stream.
+///
+/// # Arguments
+///
+/// * `mode` - Opened [`OpenMode`].
+/// * `medium` - Physical [`ReelMediumKind`].
+/// * `lock_mode` - Connector [`LockMode`].
+/// * `policy` - Configured [`WriteSlabPolicy`].
+/// * `backend_pref` - Default [`BackendWriteBuffering`] of the active [`StorageBackend`].
+#[must_use]
+pub(crate) const fn should_enable_write_slab(
+    mode: OpenMode,
+    medium: ReelMediumKind,
+    lock_mode: LockMode,
+    policy: WriteSlabPolicy,
+    backend_pref: BackendWriteBuffering,
+) -> bool {
+    if !matches!(mode, OpenMode::Output | OpenMode::Extend) {
+        return false;
+    }
+    if !matches!(medium, ReelMediumKind::NonReelDisk) || matches!(lock_mode, LockMode::Manual) {
+        return false;
+    }
+    match policy {
+        WriteSlabPolicy::BackendDefault => {
+            matches!(backend_pref, BackendWriteBuffering::SlabBuffered)
+        }
+        WriteSlabPolicy::ForceSlabBuffered => true,
+        WriteSlabPolicy::Unbuffered => false,
+    }
 }

@@ -421,4 +421,32 @@ pub enum CoblangError {
         /// Detailed marker validation or synchronization failure message.
         message: String,
     },
+
+    /// LLVM 20/23 New Pass Manager (`LLVMRunPasses`) middle-end optimization failure.
+    #[display("LLVM PassBuilder pipeline `{pipeline}` failed for `{triple}`: {message}")]
+    #[from(ignore)]
+    LlvmPassBuilderFailure {
+        /// Textual LLVM pass pipeline string (e.g. `"default<O2>"`).
+        pipeline: String,
+        /// Target triple active on the module.
+        triple: String,
+        /// Underlying `LLVMErrorRef` diagnostic message.
+        message: String,
+    },
+
+    /// Benchmark performance ratchet violation where an observed runtime ratio exceeded its configured ceiling.
+    #[display(
+        "benchmark regression on `{workload}` ({metric}): observed {observed_ratio} > ceiling {ceiling_ratio}"
+    )]
+    #[from(ignore)]
+    BenchmarkRegressionExceeded {
+        /// Checked metric category (`"workload-ratio"`, `"total-ratio"`, or `"o3-vs-o2"`).
+        metric: &'static str,
+        /// Benchmark workload identifier or `"TOTAL"`.
+        workload: String,
+        /// Formatted observed speed ratio or slowdown percentage.
+        observed_ratio: String,
+        /// Formatted maximum allowed ratio or tolerance ceiling.
+        ceiling_ratio: String,
+    },
 }

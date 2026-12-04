@@ -4,13 +4,18 @@ use std::ffi::{CStr, CString, c_char};
 use std::sync::Once;
 use std::{ptr, slice};
 
-use coblang_common::{CoblangError, OptimizationLevel, Result};
+use coblang_common::{CoblangError, LlvmPassPipelinePreset, OptimizationLevel, Result};
 use coblang_mlir::LoweredLlvmMlirModule;
 use coblang_mlir_ffi::llvm_c::core::{
-    LLVMContextCreate, LLVMContextDispose, LLVMDisposeMemoryBuffer, LLVMDisposeMessage,
-    LLVMDisposeModule, LLVMGetBufferSize, LLVMGetBufferStart, LLVMGetFirstFunction,
-    LLVMGetFirstGlobal, LLVMGetNextFunction, LLVMGetNextGlobal, LLVMGetValueName2,
-    LLVMIsDeclaration, LLVMPrintModuleToString, LLVMSetDataLayout, LLVMSetLinkage, LLVMSetTarget,
+    LLVMAddAttributeAtIndex, LLVMAttributeFunctionIndex, LLVMContextCreate, LLVMContextDispose,
+    LLVMCreateEnumAttribute, LLVMDisposeMemoryBuffer, LLVMDisposeMessage, LLVMDisposeModule,
+    LLVMGetBufferSize, LLVMGetBufferStart, LLVMGetEnumAttributeKindForName, LLVMGetFirstFunction,
+    LLVMGetFirstGlobal, LLVMGetModuleContext, LLVMGetNextFunction, LLVMGetNextGlobal,
+    LLVMGetValueName2, LLVMIsDeclaration, LLVMPrintModuleToString, LLVMSetDataLayout,
+    LLVMSetLinkage, LLVMSetTarget,
+};
+use coblang_mlir_ffi::llvm_c::error_handling::{
+    LLVMDisposeErrorMessage, LLVMErrorRef, LLVMGetErrorMessage,
 };
 use coblang_mlir_ffi::llvm_c::prelude::{
     LLVMContextRef, LLVMMemoryBufferRef, LLVMModuleRef, LLVMValueRef,
@@ -23,6 +28,11 @@ use coblang_mlir_ffi::llvm_c::target_machine::{
     LLVMCreateTargetMachine, LLVMDisposeTargetMachine, LLVMGetDefaultTargetTriple,
     LLVMGetTargetFromTriple, LLVMRelocMode, LLVMTargetMachineEmitToMemoryBuffer,
     LLVMTargetMachineRef, LLVMTargetRef,
+};
+use coblang_mlir_ffi::llvm_c::transforms::{
+    LLVMCreatePassBuilderOptions, LLVMDisposePassBuilderOptions, LLVMPassBuilderOptionsRef,
+    LLVMPassBuilderOptionsSetLoopUnrolling, LLVMPassBuilderOptionsSetLoopVectorization,
+    LLVMPassBuilderOptionsSetSLPVectorization, LLVMRunPasses,
 };
 use coblang_mlir_ffi::llvm_c::{self, LLVMLinkage};
 use coblang_mlir_ffi::mlir_c::{self, mlirTranslateModuleToLLVMIR};
@@ -115,6 +125,26 @@ impl Drop for OwnedTargetMachine {
         // SAFETY: `self.raw` is a valid non-null `LLVMTargetMachineRef` created by `LLVMCreateTargetMachine`.
         unsafe {
             LLVMDisposeTargetMachine(self.raw);
+        }
+    }
+}
+
+/// RAII owner of an `LLVMPassBuilderOptionsRef`.
+struct OwnedPassBuilderOptions {
+    /// Non-null `PassBuilder` options pointer.
+    raw: LLVMPassBuilderOptionsRef,
+}
+
+impl Drop for OwnedPassBuilderOptions {
+    /// Disposes the underlying `LLVMPassBuilderOptionsRef`.
+    fn drop(&mut self) {
+        #[expect(
+            unsafe_code,
+            reason = "Audited RAII disposal of `LLVMPassBuilderOptionsRef`."
+        )]
+        // SAFETY: `self.raw` is a valid non-null `LLVMPassBuilderOptionsRef` created by `LLVMCreatePassBuilderOptions`.
+        unsafe {
+            LLVMDisposePassBuilderOptions(self.raw);
         }
     }
 }
@@ -426,24 +456,108 @@ pub fn emit_target_object(
     })
 }
 
-/// Configures an `LLVMTargetMachineRef` for `triple` and emits `file_type` into a `Vec<u8>`.
+/// Consumes a non-null `LLVMErrorRef` via `LLVMGetErrorMessage` and disposes the message buffer.
 ///
 /// # Arguments
 ///
-/// * `module` - Translated [`OwnedLlvmModule`].
-/// * `triple` - Target triple string.
-/// * `opt` - Optimization level.
-/// * `file_type` - `LLVMAssemblyFile` or `LLVMObjectFile`.
+/// * `err` - Non-null `LLVMErrorRef` returned by an LLVM C-API routine.
+///
+/// # Safety
+///
+/// `err` must be a valid non-null `LLVMErrorRef` not yet consumed by another error handler.
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Audited `LLVMGetErrorMessage` + `LLVMDisposeErrorMessage` consumption."
+)]
+pub unsafe fn consume_llvm_error_ref(err: LLVMErrorRef) -> String {
+    // SAFETY: Caller guarantees `err` is a live non-null `LLVMErrorRef`; `LLVMGetErrorMessage` consumes `err` and allocates a C string freed by `LLVMDisposeErrorMessage`.
+    unsafe {
+        let raw_msg = LLVMGetErrorMessage(err);
+        let msg = CStr::from_ptr(raw_msg).to_string_lossy().into_owned();
+        LLVMDisposeErrorMessage(raw_msg);
+        msg
+    }
+}
+
+/// Runs an explicit LLVM 20/23 New Pass Manager `pipeline` string on `module` for `triple`.
+///
+/// # Arguments
+///
+/// * `module` - Target [`OwnedLlvmModule`] mutated in place.
+/// * `triple` - Target triple string used to configure `TargetMachine` and `DataLayout`.
+/// * `pipeline` - Textual pass pipeline specification (e.g. `"default<O2>"`).
+/// * `opt` - Optimization level governing vectorization and unrolling toggles.
 ///
 /// # Errors
 ///
-/// Returns [`CoblangError::CodegenTarget`] if `triple` is invalid/unsupported or LLVM target emission fails.
-fn emit_machine_buffer(
+/// Returns [`CoblangError::CodegenTarget`] if `triple` is invalid or [`CoblangError::LlvmPassBuilderFailure`]
+/// if `pipeline` contains an interior NUL byte or `LLVMRunPasses` fails.
+pub fn run_llvm_pass_pipeline(
+    module: &OwnedLlvmModule,
+    triple: &str,
+    pipeline: &str,
+    opt: OptimizationLevel,
+) -> Result<()> {
+    let (_c_triple, tm) = create_configured_target_machine(module, triple, opt)?;
+    run_passes_on_configured_tm(module.llvm_mod, tm.raw, triple, pipeline, opt)
+}
+
+/// Runs the canonical middle-end LLVM 20/23 `PassBuilder` pipeline corresponding to `opt` (`no-op` at `-O0`).
+///
+/// # Arguments
+///
+/// * `module` - Target [`OwnedLlvmModule`] mutated in place.
+/// * `triple` - Target triple string.
+/// * `opt` - Requested [`OptimizationLevel`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if target configuration or `LLVMRunPasses` fails.
+pub fn optimize_llvm_module(
     module: &OwnedLlvmModule,
     triple: &str,
     opt: OptimizationLevel,
-    file_type: LLVMCodeGenFileType,
-) -> Result<Vec<u8>> {
+) -> Result<()> {
+    let Some(passes) = LlvmPassPipelinePreset::from_opt_level(opt).pipeline_str() else {
+        return Ok(());
+    };
+    run_llvm_pass_pipeline(module, triple, passes, opt)
+}
+
+/// Selects the baseline target CPU model for `triple` (`"apple-m1"` on Apple Silicon Darwin, `"generic"` otherwise).
+///
+/// Matches `clang` and `rustc`'s `aarch64-apple-darwin` target baseline so LLVM's `AArch64` scheduler and
+/// `MachineCombiner` at `-O2`/`-O3` target wide out-of-order Apple Silicon pipelines rather than in-order Cortex-A53.
+///
+/// # Arguments
+///
+/// * `triple` - Target triple string.
+#[must_use]
+pub fn select_baseline_cpu_for_triple(triple: &str) -> &'static CStr {
+    if triple.starts_with("arm64-apple-") || triple.starts_with("aarch64-apple-") {
+        c"apple-m1"
+    } else {
+        c"generic"
+    }
+}
+
+/// Looks up `triple`, creates an [`OwnedTargetMachine`], and assigns target + data-layout on `module`.
+///
+/// # Arguments
+///
+/// * `module` - Target [`OwnedLlvmModule`].
+/// * `triple` - Target triple string.
+/// * `opt` - Optimization level.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::CodegenTarget`] if `triple` contains NUL or is unsupported by LLVM.
+fn create_configured_target_machine(
+    module: &OwnedLlvmModule,
+    triple: &str,
+    opt: OptimizationLevel,
+) -> Result<(CString, OwnedTargetMachine)> {
     ensure_llvm_targets_initialized();
     let c_triple = CString::new(triple).map_err(|_| CoblangError::CodegenTarget {
         triple: String::from(triple),
@@ -452,9 +566,9 @@ fn emit_machine_buffer(
 
     #[expect(
         unsafe_code,
-        reason = "Audited LLVM 20 `TargetMachine` lookup, data-layout assignment, and memory-buffer codegen."
+        reason = "Audited LLVM 20/23 `TargetMachine` creation and `DataLayout` assignment."
     )]
-    // SAFETY: All C strings are NUL-terminated; `OwnedTargetMachine` and `LLVMDisposeMemoryBuffer` ensure deterministic cleanup on all paths.
+    // SAFETY: `c_triple` is NUL-terminated; `OwnedTargetMachine` and `LLVMDisposeTargetData` clean up all handles.
     unsafe {
         let mut target: LLVMTargetRef = ptr::null_mut();
         let mut err_msg: *mut c_char = ptr::null_mut();
@@ -465,10 +579,11 @@ fn emit_machine_buffer(
             });
         }
 
+        let cpu = select_baseline_cpu_for_triple(triple);
         let tm_raw = LLVMCreateTargetMachine(
             target,
             c_triple.as_ptr(),
-            c"generic".as_ptr(),
+            cpu.as_ptr(),
             c"".as_ptr(),
             map_codegen_opt_level(opt),
             LLVMRelocMode::LLVMRelocPIC,
@@ -482,7 +597,123 @@ fn emit_machine_buffer(
         LLVMSetDataLayout(module.llvm_mod, dl_str);
         LLVMDisposeMessage(dl_str);
         LLVMDisposeTargetData(data_layout);
+        Ok((c_triple, tm))
+    }
+}
 
+/// Executes `LLVMRunPasses` with an already-configured `LLVMTargetMachineRef`.
+///
+/// # Arguments
+///
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+/// * `tm_raw` - Active `LLVMTargetMachineRef`.
+/// * `triple` - Target triple string for diagnostics.
+/// * `pipeline` - Textual pass pipeline string.
+/// * `opt` - Active [`OptimizationLevel`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::LlvmPassBuilderFailure`] if `pipeline` has an interior NUL or `LLVMRunPasses` fails.
+fn run_passes_on_configured_tm(
+    llvm_mod: LLVMModuleRef,
+    tm_raw: LLVMTargetMachineRef,
+    triple: &str,
+    pipeline: &str,
+    opt: OptimizationLevel,
+) -> Result<()> {
+    let c_passes = CString::new(pipeline).map_err(|_| CoblangError::LlvmPassBuilderFailure {
+        pipeline: String::from(pipeline),
+        triple: String::from(triple),
+        message: String::from("pass pipeline contains interior NUL byte"),
+    })?;
+    let enable_vec = i32::from(matches!(opt, OptimizationLevel::O2 | OptimizationLevel::O3));
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited `LLVMCreatePassBuilderOptions` + `LLVMRunPasses` execution."
+    )]
+    // SAFETY: `llvm_mod`, `tm_raw`, and `c_passes` are valid; `OwnedPassBuilderOptions` disposes options on exit.
+    unsafe {
+        if LlvmPassPipelinePreset::from_opt_level(opt).requires_optsize_attr() {
+            mark_defined_functions_optsize(llvm_mod);
+        }
+        let opts = OwnedPassBuilderOptions {
+            raw: LLVMCreatePassBuilderOptions(),
+        };
+        LLVMPassBuilderOptionsSetLoopVectorization(opts.raw, enable_vec);
+        LLVMPassBuilderOptionsSetSLPVectorization(opts.raw, enable_vec);
+        LLVMPassBuilderOptionsSetLoopUnrolling(opts.raw, enable_vec);
+
+        let err_ref = LLVMRunPasses(llvm_mod, c_passes.as_ptr(), tm_raw, opts.raw);
+        if !err_ref.is_null() {
+            return Err(CoblangError::LlvmPassBuilderFailure {
+                pipeline: String::from(pipeline),
+                triple: String::from(triple),
+                message: consume_llvm_error_ref(err_ref),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Annotates all defined (non-declaration) functions in `llvm_mod` with LLVM's `optsize` attribute (`-Os`).
+///
+/// # Arguments
+///
+/// * `llvm_mod` - Target `LLVMModuleRef` whose defined functions receive `optsize`.
+///
+/// # Safety
+///
+/// `llvm_mod` must be a valid non-null `LLVMModuleRef`.
+#[expect(
+    unsafe_code,
+    reason = "Audited `optsize` function attribute attachment on defined functions for `-Os`."
+)]
+unsafe fn mark_defined_functions_optsize(llvm_mod: LLVMModuleRef) {
+    // SAFETY: Caller guarantees `llvm_mod` is valid; `"optsize"` is a built-in enum attribute in LLVM 20 and 23.
+    unsafe {
+        let ctx = LLVMGetModuleContext(llvm_mod);
+        let kind_id = LLVMGetEnumAttributeKindForName(c"optsize".as_ptr(), 7);
+        let attr = LLVMCreateEnumAttribute(ctx, kind_id, 0);
+        let mut cur_fn = LLVMGetFirstFunction(llvm_mod);
+        while !cur_fn.is_null() {
+            if LLVMIsDeclaration(cur_fn) == 0 {
+                LLVMAddAttributeAtIndex(cur_fn, LLVMAttributeFunctionIndex, attr);
+            }
+            cur_fn = LLVMGetNextFunction(cur_fn);
+        }
+    }
+}
+
+/// Configures an `LLVMTargetMachineRef` for `triple`, runs middle-end LLVM passes at `O1..Os`, and emits `file_type`.
+///
+/// # Arguments
+///
+/// * `module` - Translated [`OwnedLlvmModule`].
+/// * `triple` - Target triple string.
+/// * `opt` - Optimization level.
+/// * `file_type` - `LLVMAssemblyFile` or `LLVMObjectFile`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if `triple` is invalid, middle-end optimization fails, or target emission fails.
+fn emit_machine_buffer(
+    module: &OwnedLlvmModule,
+    triple: &str,
+    opt: OptimizationLevel,
+    file_type: LLVMCodeGenFileType,
+) -> Result<Vec<u8>> {
+    let (_c_triple, tm) = create_configured_target_machine(module, triple, opt)?;
+    if let Some(passes) = LlvmPassPipelinePreset::from_opt_level(opt).pipeline_str() {
+        run_passes_on_configured_tm(module.llvm_mod, tm.raw, triple, passes, opt)?;
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited LLVM 20/23 `TargetMachine` memory-buffer codegen."
+    )]
+    // SAFETY: `tm.raw` and `module.llvm_mod` are valid; `check_emit_buffer_result` disposes `mem_buf` or `emit_err`.
+    unsafe {
         let mut mem_buf: LLVMMemoryBufferRef = ptr::null_mut();
         let mut emit_err: *mut c_char = ptr::null_mut();
         let emit_rc = LLVMTargetMachineEmitToMemoryBuffer(

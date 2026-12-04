@@ -163,22 +163,54 @@ pub unsafe extern "C" fn coblang_rt_sort_release(
             sess.set_sort_return(SortReturnStatus::Failed16);
             return 16;
         }
-        let clamped_rec = clamp_or_pad_to_bounds(raw_rec, sess.config().record_bounds());
-        let res = match sess.state() {
-            SortSessionState::AcceptingInput => sess.release(&clamped_rec),
-            SortSessionState::AcceptingMergeRuns => sess.push_merge_record(&clamped_rec),
-            _ => {
-                sess.abort();
-                return 16;
-            }
-        };
-        if res.is_ok() {
-            0
-        } else {
-            sess.abort();
-            16
-        }
+        release_slice_into_session(sess, raw_rec)
     })
+}
+
+/// Clamps or space-pads `raw_rec` to `sess`'s [`RecordLengthBounds`] and appends it into `sess`,
+/// avoiding per-record heap allocations whenever `raw_rec.len() >= min_bytes`.
+///
+/// # Arguments
+///
+/// * `sess` - Active [`SortSession`].
+/// * `raw_rec` - Source record slice.
+pub(crate) fn release_slice_into_session(sess: &mut SortSession, raw_rec: &[u8]) -> i32 {
+    let bounds = sess.config().record_bounds();
+    let res = if raw_rec.len() < bounds.min_bytes() {
+        let mut padded = vec![b' '; bounds.min_bytes()];
+        let _ = padded
+            .get_mut(..raw_rec.len())
+            .map(|dst| dst.copy_from_slice(raw_rec));
+        dispatch_session_ingest(sess, &padded)
+    } else {
+        let clamped_len = raw_rec.len().min(bounds.max_bytes());
+        let slice = raw_rec.get(..clamped_len).unwrap_or(raw_rec);
+        dispatch_session_ingest(sess, slice)
+    };
+    if res.is_ok() {
+        0
+    } else {
+        sess.abort();
+        16
+    }
+}
+
+/// Dispatches a normalized record slice to `sess.release` or `sess.push_merge_record`.
+///
+/// # Arguments
+///
+/// * `sess` - Active [`SortSession`].
+/// * `slice` - Bounds-validated record slice.
+fn dispatch_session_ingest(sess: &mut SortSession, slice: &[u8]) -> Result<()> {
+    match sess.state() {
+        SortSessionState::AcceptingInput => sess.release(slice),
+        SortSessionState::AcceptingMergeRuns => sess.push_merge_record(slice),
+        SortSessionState::ReturningOutput
+        | SortSessionState::Completed
+        | SortSessionState::Aborted => Err(coblang_common::CoblangError::SortMerge {
+            message: String::from("session is not accepting input records"),
+        }),
+    }
 }
 
 /// Completes input ingestion on the active `SORT`/`MERGE` session and prepares output retrieval.
@@ -252,22 +284,21 @@ pub unsafe extern "C" fn coblang_rt_sort_return(
             sess.set_sort_return(SortReturnStatus::Failed16);
             return SORT_RETURN_ABORTED;
         }
-        match sess.return_next() {
-            Ok(Some(rec)) => {
-                if max_len > 0 {
-                    // SAFETY: Verified `rec_ptr` is non-null for `max_len > 0`.
-                    let dst = unsafe { core::slice::from_raw_parts_mut(rec_ptr, max_len) };
-                    let fill = u8::try_from(pad_byte & 0xFF).unwrap_or(b' ');
-                    let copy_n = rec.len().min(max_len);
-                    for (d, &s) in dst.iter_mut().zip(rec.iter().take(copy_n)) {
-                        *d = s;
-                    }
-                    for slot in dst.iter_mut().skip(copy_n) {
-                        *slot = fill;
-                    }
-                }
-                i64::try_from(rec.len()).unwrap_or(0)
+        match sess.return_next_with(|rec| {
+            if max_len > 0 {
+                // SAFETY: Verified `rec_ptr` is non-null for `max_len > 0`.
+                let dst = unsafe { core::slice::from_raw_parts_mut(rec_ptr, max_len) };
+                let fill = u8::try_from(pad_byte & 0xFF).unwrap_or(b' ');
+                let copy_n = rec.len().min(max_len);
+                let _ = dst
+                    .get_mut(..copy_n)
+                    .zip(rec.get(..copy_n))
+                    .map(|(d, s)| d.copy_from_slice(s));
+                let _ = dst.get_mut(copy_n..).map(|tail| tail.fill(fill));
             }
+            i64::try_from(rec.len()).unwrap_or(0)
+        }) {
+            Ok(Some(len_i64)) => len_i64,
             Ok(None) => SORT_RETURN_AT_END,
             Err(_) => {
                 sess.abort();
@@ -291,6 +322,150 @@ pub extern "C" fn coblang_rt_sort_end() -> i32 {
         let code = sess.sort_return().as_code();
         sess.close();
         code
+    })
+}
+
+/// Bulk-pumps all records from an already-open `USING` file connector into the active `SORT`/`MERGE` session.
+///
+/// # Arguments
+///
+/// * `spec_ptr` - Serialized `FileConnectorWireSpec` pointer for the open `USING` connector.
+/// * `spec_len` - Byte length of `spec_ptr`.
+/// * `fd_ptr` - Mutable `FD` record buffer pointer.
+/// * `fd_max_len` - Byte capacity of `fd_ptr`.
+/// * `status_ptr` - Optional 2-byte `FILE STATUS` destination pointer (or null).
+/// * `sort_return_val` - Current COBOL `SORT-RETURN` special register value (`!= 0` aborts immediately).
+///
+/// # Returns
+///
+/// `0` on normal completion, `16` on `SORT-RETURN` abort/error, or `-1` on fatal unhandled file I/O error.
+///
+/// # Safety
+///
+/// Non-null `spec_ptr`, `fd_ptr`, and `status_ptr` must be valid for `spec_len`, `fd_max_len`, and `2` bytes respectively.
+#[expect(
+    unsafe_code,
+    reason = "Audited C-ABI bulk `SORT`/`MERGE` `USING` pump entrypoint."
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coblang_rt_sort_pump_using_connector(
+    spec_ptr: *const u8,
+    spec_len: usize,
+    fd_ptr: *mut u8,
+    fd_max_len: usize,
+    status_ptr: *mut u8,
+    sort_return_val: i64,
+) -> i32 {
+    if fd_max_len > 0 && fd_ptr.is_null() {
+        return 16;
+    }
+    // SAFETY: Caller guarantees `spec_ptr[0..spec_len]` is readable when non-null.
+    let Ok(spec_bytes) = (unsafe {
+        read_raw_slice(
+            spec_ptr,
+            spec_len,
+            "coblang_rt_sort_pump_using_connector",
+            "spec_ptr",
+        )
+    }) else {
+        return 16;
+    };
+    let rec_buf = if fd_max_len > 0 {
+        // SAFETY: Verified non-null `fd_ptr` for `fd_max_len` writable bytes above.
+        unsafe { core::slice::from_raw_parts_mut(fd_ptr, fd_max_len) }
+    } else {
+        &mut []
+    };
+    with_sort_sessions_mut(|stack| {
+        let Some(sess) = stack.last_mut() else {
+            return 16;
+        };
+        if sort_return_val != 0 {
+            sess.set_sort_return(SortReturnStatus::Failed16);
+            return 16;
+        }
+        // SAFETY: Validated `spec_bytes`, `rec_buf`, and caller `status_ptr` contract.
+        unsafe {
+            crate::fileio_abi::pump_open_connector_into_sort(spec_bytes, rec_buf, status_ptr, sess)
+        }
+    })
+}
+
+/// Bulk-drains all sorted/merged records from the active `SORT`/`MERGE` session into an open `GIVING` file connector.
+///
+/// # Arguments
+///
+/// * `spec_ptr` - Serialized `FileConnectorWireSpec` pointer for the open `GIVING` connector.
+/// * `spec_len` - Byte length of `spec_ptr`.
+/// * `sd_ptr` - Mutable `SD` record area pointer.
+/// * `sd_max_len` - Byte capacity of `sd_ptr`.
+/// * `sd_pad_byte` - `SD` trailing pad byte (`0x20` ASCII space by default).
+/// * `fd_ptr` - Mutable `FD` record area pointer (may alias `sd_ptr` under `SAME RECORD AREA`).
+/// * `fd_min_len` - Minimum `FD` record byte length (`>= 1`).
+/// * `fd_max_len` - Maximum `FD` record byte length (`>= fd_min_len`).
+/// * `is_varying` - Non-zero when the `GIVING` file uses `RECORD IS VARYING`.
+/// * `status_ptr` - Optional 2-byte `FILE STATUS` destination pointer (or null).
+/// * `sort_return_val` - Current COBOL `SORT-RETURN` special register value (`!= 0` aborts immediately).
+///
+/// # Returns
+///
+/// `0` on normal completion, `16` on `SORT-RETURN` abort/error, or `-1` on fatal unhandled file I/O error.
+///
+/// # Safety
+///
+/// Non-null `spec_ptr`, `sd_ptr`, `fd_ptr`, and `status_ptr` must be valid for their respective byte lengths.
+#[expect(
+    unsafe_code,
+    reason = "Audited C-ABI bulk `SORT`/`MERGE` `GIVING` drain entrypoint."
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coblang_rt_sort_drain_giving_connector(
+    spec_ptr: *const u8,
+    spec_len: usize,
+    sd_ptr: *mut u8,
+    sd_max_len: usize,
+    sd_pad_byte: i32,
+    fd_ptr: *mut u8,
+    fd_min_len: usize,
+    fd_max_len: usize,
+    is_varying: i32,
+    status_ptr: *mut u8,
+    sort_return_val: i64,
+) -> i32 {
+    if (sd_max_len > 0 && sd_ptr.is_null()) || fd_max_len == 0 || fd_ptr.is_null() {
+        return 16;
+    }
+    // SAFETY: Caller guarantees `spec_ptr[0..spec_len]` is readable when non-null.
+    let Ok(spec_bytes) = (unsafe {
+        read_raw_slice(
+            spec_ptr,
+            spec_len,
+            "coblang_rt_sort_drain_giving_connector",
+            "spec_ptr",
+        )
+    }) else {
+        return 16;
+    };
+    let drain = crate::fileio_abi::BulkGivingDrainSpec {
+        sd_ptr,
+        sd_max_len,
+        sd_pad_byte: u8::try_from(sd_pad_byte & 0xFF).unwrap_or(b' '),
+        fd_ptr,
+        fd_min_len: fd_min_len.max(1),
+        fd_max_len: fd_max_len.max(fd_min_len.max(1)),
+        is_varying: is_varying != 0,
+        status_ptr,
+    };
+    with_sort_sessions_mut(|stack| {
+        let Some(sess) = stack.last_mut() else {
+            return 16;
+        };
+        if sort_return_val != 0 {
+            sess.set_sort_return(SortReturnStatus::Failed16);
+            return 16;
+        }
+        // SAFETY: Validated non-null `sd_ptr`/`fd_ptr` and caller `status_ptr` contract.
+        unsafe { crate::fileio_abi::drain_sort_into_open_connector(spec_bytes, &drain, sess) }
     })
 }
 
@@ -352,29 +527,6 @@ fn build_session_from_plan(
     } else {
         SortSession::new_sort(comparator, config)
     })
-}
-
-/// Normalizes an incoming `USING` / `RELEASE` record slice so it fits within `SD` `bounds`.
-///
-/// In COBOL, when a `USING` file has shorter fixed/variable records than `SD` `min_bytes`,
-/// records are space-padded to `min_bytes`; if longer than `max_bytes`, truncated to `max_bytes`.
-///
-/// # Arguments
-///
-/// * `raw` - Source record slice.
-/// * `bounds` - Target `SD` [`RecordLengthBounds`].
-fn clamp_or_pad_to_bounds(raw: &[u8], bounds: RecordLengthBounds) -> Vec<u8> {
-    if raw.len() < bounds.min_bytes() {
-        let mut padded = vec![b' '; bounds.min_bytes()];
-        for (d, &s) in padded.iter_mut().zip(raw) {
-            *d = s;
-        }
-        padded
-    } else if raw.len() > bounds.max_bytes() {
-        raw.iter().take(bounds.max_bytes()).copied().collect()
-    } else {
-        raw.to_vec()
-    }
 }
 
 /// Maps a runtime [`MoveFieldDesc`] to the exact [`SortKeyType`] used by [`SortComparator`].

@@ -384,6 +384,10 @@ fn try_fast_ascii_left_alphanumeric_move(
 /// # Errors
 ///
 /// Returns [`CoblangError`] if descriptor decoding or `MOVE` conversion fails.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Dispatches all 12 RuntimeMoveSourceKind arms through the thread-local CompiledPicCache."
+)]
 pub fn runtime_execute_move(
     src_kind: RuntimeMoveSourceKind,
     src_bytes: &[u8],
@@ -400,93 +404,102 @@ pub fn runtime_execute_move(
     ) {
         return Ok(());
     }
-    let (dst_spec, low_byte, high_byte) =
-        crate::desc_codec::decode_field_spec_with_collation(dst_spec_bytes)?;
-    match src_kind {
-        RuntimeMoveSourceKind::Field => {
-            let s_spec = decode_field_spec(src_spec_bytes)?;
-            execute_move(
-                MoveSource::Field {
-                    bytes: src_bytes,
-                    desc: &s_spec.desc,
-                },
-                dst_bytes,
-                &dst_spec.desc,
-            )?;
-            if matches!(s_spec.desc.ty, HirType::FloatBinary { .. })
-                && dst_spec.desc.ty.category() == DataCategory::Numeric
-                && !matches!(
-                    dst_spec.desc.ty,
-                    HirType::FloatBinary { .. } | HirType::FloatDecimal { .. }
-                )
-            {
-                record_float_to_dec_mantissa(src_bytes, &s_spec.desc, &dst_spec.desc);
+    crate::desc_codec::with_tls_compiled_pic_cache(
+        dst_spec_bytes,
+        &mut |dst_spec, low_byte, high_byte, src_cache| match src_kind {
+            RuntimeMoveSourceKind::Field => {
+                let (s_spec, _, _) = src_cache.lookup_or_decode(src_spec_bytes)?;
+                execute_move(
+                    MoveSource::Field {
+                        bytes: src_bytes,
+                        desc: &s_spec.desc,
+                    },
+                    dst_bytes,
+                    &dst_spec.desc,
+                )?;
+                if matches!(s_spec.desc.ty, HirType::FloatBinary { .. })
+                    && dst_spec.desc.ty.category() == DataCategory::Numeric
+                    && !matches!(
+                        dst_spec.desc.ty,
+                        HirType::FloatBinary { .. } | HirType::FloatDecimal { .. }
+                    )
+                {
+                    record_float_to_dec_mantissa(src_bytes, &s_spec.desc, &dst_spec.desc);
+                }
+                Ok(())
             }
-            Ok(())
-        }
-        RuntimeMoveSourceKind::AlphanumericLiteral => execute_move(
-            MoveSource::AlphanumericLiteral(src_bytes),
-            dst_bytes,
-            &dst_spec.desc,
-        ),
-        RuntimeMoveSourceKind::FigZero => execute_move(
-            MoveSource::Figurative(HirFigurative::Zero),
-            dst_bytes,
-            &dst_spec.desc,
-        ),
-        RuntimeMoveSourceKind::FigSpace => {
-            let fill = dst_spec.desc.overpunch.space_byte();
-            move_figurative_to_zoned_or_exec(HirFigurative::Space, fill, dst_bytes, &dst_spec.desc)
-        }
-        RuntimeMoveSourceKind::FigHigh => {
-            let fig = if high_byte == 0xFF {
-                HirFigurative::HighValue
-            } else {
-                HirFigurative::All(vec![high_byte])
-            };
-            move_figurative_to_zoned_or_exec(fig, high_byte, dst_bytes, &dst_spec.desc)
-        }
-        RuntimeMoveSourceKind::FigLow => {
-            let fig = if low_byte == 0x00 {
-                HirFigurative::LowValue
-            } else {
-                HirFigurative::All(vec![low_byte])
-            };
-            move_figurative_to_zoned_or_exec(fig, low_byte, dst_bytes, &dst_spec.desc)
-        }
-        RuntimeMoveSourceKind::FigQuote => {
-            let q = if dst_spec.desc.overpunch == OverpunchDialect::EbcdicIbm {
-                0x7F
-            } else {
-                b'"'
-            };
-            move_figurative_to_zoned_or_exec(HirFigurative::Quote, q, dst_bytes, &dst_spec.desc)
-        }
-        RuntimeMoveSourceKind::FigNull => {
-            move_figurative_to_zoned_or_exec(HirFigurative::Null, 0x00, dst_bytes, &dst_spec.desc)
-        }
-        RuntimeMoveSourceKind::FigAll => execute_move(
-            MoveSource::Figurative(HirFigurative::All(src_bytes.to_vec())),
-            dst_bytes,
-            &dst_spec.desc,
-        ),
-        RuntimeMoveSourceKind::DecimalAscii => {
-            move_decimal_ascii_to_field(src_bytes, dst_bytes, &dst_spec.desc)
-        }
-        RuntimeMoveSourceKind::NationalLiteral => {
-            let u16_le = swap_utf16be_to_le(src_bytes);
-            execute_move(
-                MoveSource::NationalLiteralUtf16Le(&u16_le),
+            RuntimeMoveSourceKind::AlphanumericLiteral => execute_move(
+                MoveSource::AlphanumericLiteral(src_bytes),
                 dst_bytes,
                 &dst_spec.desc,
-            )
-        }
-        RuntimeMoveSourceKind::Utf8Literal => execute_move(
-            MoveSource::Utf8Literal(src_bytes),
-            dst_bytes,
-            &dst_spec.desc,
-        ),
-    }
+            ),
+            RuntimeMoveSourceKind::FigZero => execute_move(
+                MoveSource::Figurative(HirFigurative::Zero),
+                dst_bytes,
+                &dst_spec.desc,
+            ),
+            RuntimeMoveSourceKind::FigSpace => {
+                let fill = dst_spec.desc.overpunch.space_byte();
+                move_figurative_to_zoned_or_exec(
+                    HirFigurative::Space,
+                    fill,
+                    dst_bytes,
+                    &dst_spec.desc,
+                )
+            }
+            RuntimeMoveSourceKind::FigHigh => {
+                let fig = if high_byte == 0xFF {
+                    HirFigurative::HighValue
+                } else {
+                    HirFigurative::All(vec![high_byte])
+                };
+                move_figurative_to_zoned_or_exec(fig, high_byte, dst_bytes, &dst_spec.desc)
+            }
+            RuntimeMoveSourceKind::FigLow => {
+                let fig = if low_byte == 0x00 {
+                    HirFigurative::LowValue
+                } else {
+                    HirFigurative::All(vec![low_byte])
+                };
+                move_figurative_to_zoned_or_exec(fig, low_byte, dst_bytes, &dst_spec.desc)
+            }
+            RuntimeMoveSourceKind::FigQuote => {
+                let q = if dst_spec.desc.overpunch == OverpunchDialect::EbcdicIbm {
+                    0x7F
+                } else {
+                    b'"'
+                };
+                move_figurative_to_zoned_or_exec(HirFigurative::Quote, q, dst_bytes, &dst_spec.desc)
+            }
+            RuntimeMoveSourceKind::FigNull => move_figurative_to_zoned_or_exec(
+                HirFigurative::Null,
+                0x00,
+                dst_bytes,
+                &dst_spec.desc,
+            ),
+            RuntimeMoveSourceKind::FigAll => execute_move(
+                MoveSource::Figurative(HirFigurative::All(src_bytes.to_vec())),
+                dst_bytes,
+                &dst_spec.desc,
+            ),
+            RuntimeMoveSourceKind::DecimalAscii => {
+                move_decimal_ascii_to_field(src_bytes, dst_bytes, &dst_spec.desc)
+            }
+            RuntimeMoveSourceKind::NationalLiteral => {
+                let u16_le = swap_utf16be_to_le(src_bytes);
+                execute_move(
+                    MoveSource::NationalLiteralUtf16Le(&u16_le),
+                    dst_bytes,
+                    &dst_spec.desc,
+                )
+            }
+            RuntimeMoveSourceKind::Utf8Literal => execute_move(
+                MoveSource::Utf8Literal(src_bytes),
+                dst_bytes,
+                &dst_spec.desc,
+            ),
+        },
+    )
 }
 
 /// Moves an ASCII numeric/scientific literal (`src_bytes`) into `dst_bytes` according to `dst_desc`.

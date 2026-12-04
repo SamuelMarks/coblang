@@ -101,10 +101,10 @@ pub use field_abi::{
     coblang_rt_dec_begin, coblang_rt_dec_binop, coblang_rt_dec_cmp, coblang_rt_dec_div_rem,
     coblang_rt_dec_neg, coblang_rt_dec_push_ascii, coblang_rt_dec_push_field, coblang_rt_dec_store,
     coblang_rt_disp_begin, coblang_rt_disp_flush, coblang_rt_disp_push_field,
-    coblang_rt_disp_push_hex, coblang_rt_disp_push_raw, coblang_rt_get_switch,
-    coblang_rt_init_begin, coblang_rt_init_exec, coblang_rt_init_push_rep, coblang_rt_move_desc,
-    coblang_rt_set_switch, coblang_rt_sort_table, flush_staged_display_to, read_raw_slice,
-    write_raw_slice,
+    coblang_rt_disp_push_hex, coblang_rt_disp_push_raw, coblang_rt_edit_i128_fast,
+    coblang_rt_get_switch, coblang_rt_init_begin, coblang_rt_init_exec, coblang_rt_init_push_rep,
+    coblang_rt_move_desc, coblang_rt_set_switch, coblang_rt_sort_table, flush_staged_display_to,
+    read_raw_slice, write_raw_slice,
 };
 pub use fileio_abi::{CBL_OC_COMMIT, CBL_OC_ROLLBACK, coblang_rt_register_callfh};
 pub use m10_abi::{
@@ -114,7 +114,7 @@ pub use m10_abi::{
     coblang_rt_insp_set_win, coblang_rt_str_begin, coblang_rt_str_exec, coblang_rt_str_last_ptr,
     coblang_rt_str_push_src, coblang_rt_str_set_delim, coblang_rt_unstr_begin,
     coblang_rt_unstr_finish, coblang_rt_unstr_push_delim, coblang_rt_unstr_set_delim_spec,
-    coblang_rt_unstr_step, coblang_rt_unstr_tally_delta,
+    coblang_rt_unstr_step, coblang_rt_unstr_tally_delta, coblang_rt_unstring_byte_fast,
 };
 pub use m11_abi::{
     cob_free, cob_malloc, coblang_rt_alloc, coblang_rt_alloc_fill_pattern, coblang_rt_check_based,
@@ -153,6 +153,11 @@ pub use screen_abi::{
     coblang_rt_screen_execute_accept, coblang_rt_screen_execute_display,
     coblang_rt_screen_set_attr, coblang_rt_screen_stage_display_item,
     coblang_rt_screen_stage_edit_item,
+};
+pub use sort_abi::{
+    coblang_rt_sort_begin, coblang_rt_sort_begin_merge_stream,
+    coblang_rt_sort_drain_giving_connector, coblang_rt_sort_end, coblang_rt_sort_finish_input,
+    coblang_rt_sort_pump_using_connector, coblang_rt_sort_release, coblang_rt_sort_return,
 };
 
 /// Tracks whether [`cob_init`] is currently active for the running OS process (`false` before `cob_init` and after `cob_tidy`).

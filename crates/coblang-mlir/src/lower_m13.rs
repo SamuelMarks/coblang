@@ -933,13 +933,7 @@ fn lower_m13_rt_control_hook<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
 ) -> Result<()> {
     let loc = state.loc(spec.span)?;
-    let sl = state.source_map.resolve_span(spec.span)?;
-    let file_base = std::path::Path::new(&sl.file_path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&sl.file_path)
-        .to_owned();
-    let mut line_num = i32::try_from(sl.line.get()).unwrap_or(0);
+    let (file_base, mut line_num) = resolve_span_file_and_line(spec.span, state)?;
     if spec.name_text == "PROCEDURE DIVISION" {
         let file = state.source_map.get_file(spec.span.file_id)?;
         let total_lines = i32::try_from(file.line_count()).unwrap_or(line_num);
@@ -1153,6 +1147,158 @@ fn lower_m13_note_ec_hook<'ctx, 'b, 'e: 'b>(
             loc,
         )?;
     }
+    Ok(())
+}
+
+/// Resolves `(file_basename, line_number)` from `span` via `state.source_map`.
+///
+/// # Arguments
+///
+/// * `span` - Target [`coblang_common::SourceSpan`].
+/// * `state` - Module lowering state.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if `span` cannot be resolved in `state.source_map`.
+fn resolve_span_file_and_line(
+    span: coblang_common::SourceSpan,
+    state: &ModuleLowerState<'_, '_>,
+) -> Result<(String, i32)> {
+    let sl = state.source_map.resolve_span(span)?;
+    let file_base = std::path::Path::new(&sl.file_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&sl.file_path)
+        .to_owned();
+    let line_num = i32::try_from(sl.line.get()).unwrap_or(0);
+    Ok((file_base, line_num))
+}
+
+/// Emits an inline `NOTE_EC` (`0x101`) runtime notification for `EC-ARGUMENT-FUNCTION` on zero-divisor `MOD`/`REM`.
+///
+/// # Arguments
+///
+/// * `location_sym` - Interned ISO `"<unit>; <proc>; <line>"` location symbol from `HirM12FunctionCall`.
+/// * `span` - Call-site source span.
+/// * `block` - Target insertion block (inside the `divisor == 0` guard branch).
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - MLIR source location.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if source span resolution or MLIR op construction fails.
+pub(crate) fn emit_note_ec_argument_function<'ctx, 'b, 'e: 'b>(
+    location_sym: coblang_common::SymbolId,
+    span: coblang_common::SourceSpan,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    let (file_base, line_num) = resolve_span_file_and_line(span, state)?;
+    let loc_txt = state.interner.resolve_original(location_sym).unwrap_or("");
+    let loc_payload = format!("{loc_txt}\tFUNCTION");
+    let ec_id =
+        i64::from(coblang_rt_core::exceptions::ExceptionCode::EcArgumentFunction.to_abi_id());
+    emit_m13_rt_op_call(
+        0x101,
+        line_num,
+        &file_base,
+        ec_id,
+        0,
+        0,
+        &loc_payload,
+        block,
+        prog_ctx,
+        state,
+        loc,
+    )
+}
+
+/// Emits cold-branch `ON SIZE ERROR` exception metadata (`EC-SIZE-ZERO-DIVIDE`, `EC-SIZE-TRUNCATION`,
+/// or `EC-SIZE-OVERFLOW` + ISO `"<unit>; <proc>; <line>"` location) when an inline fast-path arithmetic
+/// statement triggers its `ON SIZE ERROR` handler.
+///
+/// # Arguments
+///
+/// * `ec_flags` - `(div_zero_i1, proh_err_i1)` boolean cause flags evaluated prior to `scf.if`.
+/// * `span` - Arithmetic statement source span.
+/// * `block` - Cold `then_blk` (`SIZE ERROR` active) insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - MLIR source location.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if source span resolution or MLIR op construction fails.
+pub(crate) fn emit_note_ec_size_error<'ctx, 'b, 'e: 'b>(
+    ec_flags: (Value<'ctx, 'b>, Value<'ctx, 'b>),
+    span: coblang_common::SourceSpan,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    let (div_zero_i1, proh_err_i1) = ec_flags;
+    let ptr_ty = llvm_ptr_type(state.ctx);
+    let unit_orig = state
+        .interner
+        .resolve_original(prog_ctx.prog.name)
+        .unwrap_or("MAIN");
+    let (file_base, line_num) = resolve_span_file_and_line(span, state)?;
+    let proc_lbl = prog_ctx.active_proc_label.as_deref().unwrap_or("");
+    let loc_payload = format!("{unit_orig}; {proc_lbl}; {line_num}\tCOMPUTE");
+
+    let ov_id = emit_i64(
+        i64::from(coblang_rt_core::exceptions::ExceptionCode::EcSizeOverflow.to_abi_id()),
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
+    let tr_id = emit_i64(
+        i64::from(coblang_rt_core::exceptions::ExceptionCode::EcSizeTruncation.to_abi_id()),
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
+    let zd_id = emit_i64(
+        i64::from(coblang_rt_core::exceptions::ExceptionCode::EcSizeZeroDivide.to_abi_id()),
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
+    let tr_or_ov = append_val(
+        block,
+        arith::select(proh_err_i1, tr_id, ov_id, loc),
+        prog_ctx.fallback_val,
+    );
+    let ec_id = append_val(
+        block,
+        arith::select(div_zero_i1, zd_id, tr_or_ov, loc),
+        prog_ctx.fallback_val,
+    );
+
+    let null_p = append_val(block, llvm::zero(ptr_ty, loc), prog_ctx.fallback_val);
+    let zero_64 = emit_i64(0, block, prog_ctx, state, loc);
+    let one_64 = emit_i64(1, block, prog_ctx, state, loc);
+    let line_v = emit_i32(line_num, block, prog_ctx, state, loc);
+    let op_v = emit_i32(0x101, block, prog_ctx, state, loc);
+    let (np, nl) = emit_const_slice(file_base.as_bytes(), block, prog_ctx, state, loc)?;
+    let (cp, cl) = emit_const_slice(loc_payload.as_bytes(), block, prog_ctx, state, loc)?;
+    let _ = emit_rt_call(
+        RtDispatchTarget::M13DebugPrepare,
+        &[
+            null_p, zero_64, line_v, np, nl, op_v, ec_id, one_64, zero_64, cp, cl,
+        ],
+        block,
+        prog_ctx,
+        state,
+        loc,
+    )?;
     Ok(())
 }
 

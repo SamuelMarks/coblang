@@ -3,7 +3,11 @@
 //! recursive `FUNCTION-ID`/`PROGRAM-ID` frame snapshots, and NIST CCVS-85 `DB` `DEBUG-ITEM` hooks).
 
 use std::io::{self, Write as _};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+
+/// Fast relaxed flag tracking whether [`M13ProcessState::armed_stmt_location`] or `armed_stmt_verb` is currently non-empty.
+static STMT_LOC_ARMED: AtomicBool = AtomicBool::new(false);
 
 use coblang_rt_core::exceptions::{
     DeclarativeGuardState, DumpDestination, DumpRichRow, DumpSectionBlock, DumpSectionKind,
@@ -138,6 +142,7 @@ pub fn reset_m13_state() {
     st.armed_stmt_location.clear();
     st.armed_source_file.clear();
     st.armed_stmt_verb.clear();
+    STMT_LOC_ARMED.store(false, AtomicOrdering::Relaxed);
     st.debug_entry_mode = 0;
     st.debug_goto_line = 0;
     st.cobol2023_nonfatal_bounds = false;
@@ -196,6 +201,15 @@ pub unsafe extern "C" fn coblang_rt_m13_set_stmt_loc(
     stmt_ptr: *const u8,
     stmt_len: usize,
 ) -> i32 {
+    if loc_len == 0 && stmt_len == 0 {
+        if STMT_LOC_ARMED.load(AtomicOrdering::Relaxed) {
+            let mut m13 = lock_m13();
+            m13.armed_stmt_location.clear();
+            m13.armed_stmt_verb.clear();
+            STMT_LOC_ARMED.store(false, AtomicOrdering::Relaxed);
+        }
+        return 0;
+    }
     // SAFETY: Forwarded from caller preconditions.
     let loc_s = unsafe { read_raw_slice(loc_ptr, loc_len, "coblang_rt_m13_set_stmt_loc", "loc") }
         .map_or_else(
@@ -212,6 +226,7 @@ pub unsafe extern "C" fn coblang_rt_m13_set_stmt_loc(
     let mut parts = loc_s.split('\t');
     let iso_loc = parts.next().unwrap_or("").to_owned();
     let src_file_opt = parts.next();
+    let is_nonempty = !iso_loc.is_empty() || !stmt_s.is_empty();
     let mut m13 = lock_m13();
     m13.armed_stmt_location = iso_loc;
     if let Some(sf) = src_file_opt
@@ -220,6 +235,7 @@ pub unsafe extern "C" fn coblang_rt_m13_set_stmt_loc(
         sf.clone_into(&mut m13.armed_source_file);
     }
     m13.armed_stmt_verb = stmt_s;
+    STMT_LOC_ARMED.store(is_nonempty, AtomicOrdering::Relaxed);
     let sig_loc = m13
         .armed_stmt_location
         .rsplit_once(';')
@@ -1028,7 +1044,7 @@ unsafe fn dispatch_m13_rt_control_op(
                 && let Ok(code) = ExceptionCode::from_abi_id(id_u16)
             {
                 let (loc_part, verb_part) = cont_s.split_once('\t').unwrap_or((&cont_s, "COMPUTE"));
-                note_runtime_exception(code, verb_part, loc_part, true);
+                note_runtime_exception(code, verb_part, loc_part, s2 == 0);
                 if !name_s.is_empty() {
                     let mut m13 = lock_m13();
                     m13.armed_source_file.clear();
