@@ -43,70 +43,70 @@ mod win32_job {
     use core::ffi::c_void;
 
     /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (`0x0000_2000`).
-    pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    pub(super) const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     /// `JobObjectExtendedLimitInformation` info class (`9`).
-    pub const JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS: i32 = 9;
+    pub(super) const JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS: i32 = 9;
     /// `PROCESS_SET_QUOTA | PROCESS_TERMINATE` (`0x0100 | 0x0001`).
-    pub const PROCESS_JOB_ACCESS: u32 = 0x0101;
+    pub(super) const PROCESS_JOB_ACCESS: u32 = 0x0101;
 
     /// Win32 `JOBOBJECT_BASIC_LIMIT_INFORMATION` layout (`x64` / `ARM64`).
     #[repr(C)]
     #[derive(Clone, Copy)]
-    pub struct JobObjectBasicLimitInfo {
+    pub(super) struct JobObjectBasicLimitInfo {
         /// Per-process user-mode time limit.
-        pub per_process_user_time_limit: i64,
+        pub(super) per_process_user_time_limit: i64,
         /// Per-job user-mode time limit.
-        pub per_job_user_time_limit: i64,
+        pub(super) per_job_user_time_limit: i64,
         /// Active `JOB_OBJECT_LIMIT_*` flags.
-        pub limit_flags: u32,
+        pub(super) limit_flags: u32,
         /// Minimum working set bytes.
-        pub minimum_working_set_size: usize,
+        pub(super) minimum_working_set_size: usize,
         /// Maximum working set bytes.
-        pub maximum_working_set_size: usize,
+        pub(super) maximum_working_set_size: usize,
         /// Active process count limit.
-        pub active_process_limit: u32,
+        pub(super) active_process_limit: u32,
         /// Processor affinity mask.
-        pub affinity: usize,
+        pub(super) affinity: usize,
         /// Priority class.
-        pub priority_class: u32,
+        pub(super) priority_class: u32,
         /// Scheduling class.
-        pub scheduling_class: u32,
+        pub(super) scheduling_class: u32,
     }
 
     /// Win32 `IO_COUNTERS` layout.
     #[repr(C)]
     #[derive(Clone, Copy)]
-    pub struct IoCounters {
-        /// Read operation count.
-        pub read_operation_count: u64,
-        /// Write operation count.
-        pub write_operation_count: u64,
-        /// Other operation count.
-        pub other_operation_count: u64,
-        /// Read byte count.
-        pub read_transfer_count: u64,
-        /// Write byte count.
-        pub write_transfer_count: u64,
-        /// Other byte count.
-        pub other_transfer_count: u64,
+    pub(super) struct IoCounters {
+        /// Read operation counter.
+        pub(super) read_ops: u64,
+        /// Write operation counter.
+        pub(super) write_ops: u64,
+        /// Other operation counter.
+        pub(super) other_ops: u64,
+        /// Read byte total.
+        pub(super) read_bytes: u64,
+        /// Write byte total.
+        pub(super) write_bytes: u64,
+        /// Other byte total.
+        pub(super) other_bytes: u64,
     }
 
     /// Win32 `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` layout.
     #[repr(C)]
     #[derive(Clone, Copy)]
-    pub struct JobObjectExtendedLimitInfo {
+    pub(super) struct JobObjectExtendedLimitInfo {
         /// Embedded basic limit fields.
-        pub basic_limit_information: JobObjectBasicLimitInfo,
+        pub(super) basic_limit_information: JobObjectBasicLimitInfo,
         /// I/O accounting counters.
-        pub io_info: IoCounters,
+        pub(super) io_info: IoCounters,
         /// Per-process committed memory limit.
-        pub process_memory_limit: usize,
+        pub(super) process_memory_limit: usize,
         /// Per-job committed memory limit.
-        pub job_memory_limit: usize,
+        pub(super) job_memory_limit: usize,
         /// Peak per-process memory used.
-        pub peak_process_memory_used: usize,
+        pub(super) peak_process_memory_used: usize,
         /// Peak per-job memory used.
-        pub peak_job_memory_used: usize,
+        pub(super) peak_job_memory_used: usize,
     }
 
     #[expect(
@@ -121,7 +121,10 @@ mod win32_job {
         ///
         /// * `lpJobAttributes` - Optional `SECURITY_ATTRIBUTES` (`null`).
         /// * `lpName` - Optional UTF-16 job object name (`null` for anonymous).
-        pub fn CreateJobObjectW(lpJobAttributes: *mut c_void, lpName: *const u16) -> *mut c_void;
+        pub(super) fn CreateJobObjectW(
+            lpJobAttributes: *mut c_void,
+            lpName: *const u16,
+        ) -> *mut c_void;
         /// Configures limits (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) on `hJob`.
         ///
         /// # Arguments
@@ -130,7 +133,7 @@ mod win32_job {
         /// * `JobObjectInformationClass` - Info class (`9` for extended limits).
         /// * `lpJobObjectInformation` - Pointer to limit descriptor struct.
         /// * `cbJobObjectInformationLength` - Byte size of `lpJobObjectInformation`.
-        pub fn SetInformationJobObject(
+        pub(super) fn SetInformationJobObject(
             hJob: *mut c_void,
             JobObjectInformationClass: i32,
             lpJobObjectInformation: *const c_void,
@@ -143,7 +146,7 @@ mod win32_job {
         /// * `dwDesiredAccess` - Desired `PROCESS_*` access bitmask.
         /// * `bInheritHandle` - Non-zero to make handle inheritable.
         /// * `dwProcessId` - Target process ID.
-        pub fn OpenProcess(
+        pub(super) fn OpenProcess(
             dwDesiredAccess: u32,
             bInheritHandle: i32,
             dwProcessId: u32,
@@ -154,20 +157,20 @@ mod win32_job {
         ///
         /// * `hJob` - Open Job Object handle.
         /// * `hProcess` - Open process handle with `PROCESS_SET_QUOTA | PROCESS_TERMINATE`.
-        pub fn AssignProcessToJobObject(hJob: *mut c_void, hProcess: *mut c_void) -> i32;
+        pub(super) fn AssignProcessToJobObject(hJob: *mut c_void, hProcess: *mut c_void) -> i32;
         /// Terminates all processes currently associated with `hJob`.
         ///
         /// # Arguments
         ///
         /// * `hJob` - Open Job Object handle.
         /// * `uExitCode` - Exit status assigned to terminated processes.
-        pub fn TerminateJobObject(hJob: *mut c_void, uExitCode: u32) -> i32;
+        pub(super) fn TerminateJobObject(hJob: *mut c_void, uExitCode: u32) -> i32;
         /// Closes an open Win32 kernel handle.
         ///
         /// # Arguments
         ///
         /// * `hObject` - Open Win32 handle to close.
-        pub fn CloseHandle(hObject: *mut c_void) -> i32;
+        pub(super) fn CloseHandle(hObject: *mut c_void) -> i32;
     }
 }
 
@@ -256,56 +259,159 @@ pub fn send_group_sigkill_for_pid(pid: u32) {
 }
 
 #[cfg(windows)]
+/// Internal Win32 Job Object syscall provider enabling deterministic branch testing.
+trait Win32JobBackend {
+    /// Creates an unnamed Win32 Job Object (`0` on failure).
+    fn create_job(&self) -> usize;
+    /// Enables `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on `job` (`true` on success).
+    ///
+    /// # Arguments
+    ///
+    /// * `job` - Non-zero Job Object handle.
+    fn enable_kill_on_close(&self, job: usize) -> bool;
+    /// Opens `pid` with `PROCESS_SET_QUOTA | PROCESS_TERMINATE` (`0` on failure).
+    ///
+    /// # Arguments
+    ///
+    /// * `pid` - Target Win32 process ID.
+    fn open_process(&self, pid: u32) -> usize;
+    /// Assigns `proc_h` to `job` (`true` on success).
+    ///
+    /// # Arguments
+    ///
+    /// * `job` - Non-zero Job Object handle.
+    /// * `proc_h` - Non-zero process handle.
+    fn assign_process(&self, job: usize, proc_h: usize) -> bool;
+    /// Closes raw Win32 handle `handle`.
+    ///
+    /// # Arguments
+    ///
+    /// * `handle` - Non-zero Win32 handle to close.
+    fn close_handle(&self, handle: usize);
+}
+
+#[cfg(windows)]
+/// Production [`Win32JobBackend`] backed by `kernel32` Job Object APIs.
+struct Kernel32JobBackend;
+
+#[cfg(windows)]
+impl Win32JobBackend for Kernel32JobBackend {
+    /// Calls `CreateJobObjectW(null, null)`.
+    fn create_job(&self) -> usize {
+        #[expect(unsafe_code, reason = "Audited `CreateJobObjectW` call.")]
+        // SAFETY: Null attributes and null name create a new anonymous Job Object.
+        unsafe {
+            win32_job::CreateJobObjectW(core::ptr::null_mut(), core::ptr::null())
+                .expose_provenance()
+        }
+    }
+
+    /// Calls `SetInformationJobObject` with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+    ///
+    /// # Arguments
+    ///
+    /// * `job` - Non-zero Job Object handle.
+    fn enable_kill_on_close(&self, job: usize) -> bool {
+        use core::mem::{size_of, zeroed};
+        #[expect(unsafe_code, reason = "Audited `SetInformationJobObject` call.")]
+        // SAFETY: `info` is zero-initialized on the stack and passed with its exact byte length.
+        unsafe {
+            let mut info: win32_job::JobObjectExtendedLimitInfo = zeroed();
+            info.basic_limit_information.limit_flags =
+                win32_job::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let info_len =
+                u32::try_from(size_of::<win32_job::JobObjectExtendedLimitInfo>()).unwrap_or(0);
+            win32_job::SetInformationJobObject(
+                core::ptr::with_exposed_provenance_mut(job),
+                win32_job::JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS,
+                (&raw const info).cast(),
+                info_len,
+            ) != 0
+        }
+    }
+
+    /// Calls `OpenProcess(PROCESS_JOB_ACCESS, 0, pid)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `pid` - Target Win32 process ID.
+    fn open_process(&self, pid: u32) -> usize {
+        #[expect(unsafe_code, reason = "Audited `OpenProcess` call.")]
+        // SAFETY: Queries process handle by integer PID; returns null (`0`) if inaccessible.
+        unsafe {
+            win32_job::OpenProcess(win32_job::PROCESS_JOB_ACCESS, 0, pid).expose_provenance()
+        }
+    }
+
+    /// Calls `AssignProcessToJobObject(job, proc_h)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `job` - Non-zero Job Object handle.
+    /// * `proc_h` - Non-zero process handle.
+    fn assign_process(&self, job: usize, proc_h: usize) -> bool {
+        #[expect(unsafe_code, reason = "Audited `AssignProcessToJobObject` call.")]
+        // SAFETY: `job` and `proc_h` are valid open kernel handles.
+        unsafe {
+            win32_job::AssignProcessToJobObject(
+                core::ptr::with_exposed_provenance_mut(job),
+                core::ptr::with_exposed_provenance_mut(proc_h),
+            ) != 0
+        }
+    }
+
+    /// Calls `CloseHandle(handle)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `handle` - Non-zero Win32 handle to close.
+    fn close_handle(&self, handle: usize) {
+        #[expect(unsafe_code, reason = "Audited `CloseHandle` release.")]
+        // SAFETY: `handle` is an owned Win32 handle.
+        unsafe {
+            let _ = win32_job::CloseHandle(core::ptr::with_exposed_provenance_mut(handle));
+        }
+    }
+}
+
+#[cfg(windows)]
+/// Core implementation of [`attach_pid_to_win32_job`] parameterized over [`Win32JobBackend`].
+///
+/// # Arguments
+///
+/// * `pid` - Target Win32 process ID.
+/// * `backend` - Win32 Job Object syscall provider.
+fn attach_pid_to_win32_job_with_backend(pid: u32, backend: &dyn Win32JobBackend) -> usize {
+    let job = backend.create_job();
+    if job == 0 {
+        return 0;
+    }
+    if !backend.enable_kill_on_close(job) {
+        backend.close_handle(job);
+        return 0;
+    }
+    let proc_h = backend.open_process(pid);
+    if proc_h == 0 {
+        backend.close_handle(job);
+        return 0;
+    }
+    let assigned = backend.assign_process(job, proc_h);
+    backend.close_handle(proc_h);
+    if !assigned {
+        backend.close_handle(job);
+        return 0;
+    }
+    job
+}
+
+#[cfg(windows)]
 /// Creates a `KILL_ON_JOB_CLOSE` Win32 Job Object and assigns `pid` to it, returning the raw handle (`0` on failure).
 ///
 /// # Arguments
 ///
 /// * `pid` - Target Win32 process ID.
 fn attach_pid_to_win32_job(pid: u32) -> usize {
-    use core::mem::{size_of, zeroed};
-    use core::ptr;
-    use win32_job::{
-        AssignProcessToJobObject, CloseHandle, CreateJobObjectW,
-        JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JobObjectExtendedLimitInfo, OpenProcess, PROCESS_JOB_ACCESS, SetInformationJobObject,
-    };
-
-    #[expect(
-        unsafe_code,
-        reason = "Audited Win32 `CreateJobObjectW` + `SetInformationJobObject` + `AssignProcessToJobObject`."
-    )]
-    // SAFETY: All kernel handles are checked for null and cleaned up on failure.
-    unsafe {
-        let job = CreateJobObjectW(ptr::null_mut(), ptr::null());
-        if job.is_null() {
-            return 0;
-        }
-        let mut info: JobObjectExtendedLimitInfo = zeroed();
-        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let info_len = u32::try_from(size_of::<JobObjectExtendedLimitInfo>()).unwrap_or(0);
-        if SetInformationJobObject(
-            job,
-            JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS,
-            (&raw const info).cast(),
-            info_len,
-        ) == 0
-        {
-            let _ = CloseHandle(job);
-            return 0;
-        }
-        let proc_h = OpenProcess(PROCESS_JOB_ACCESS, 0, pid);
-        if proc_h.is_null() {
-            let _ = CloseHandle(job);
-            return 0;
-        }
-        let assigned = AssignProcessToJobObject(job, proc_h);
-        let _ = CloseHandle(proc_h);
-        if assigned == 0 {
-            let _ = CloseHandle(job);
-            return 0;
-        }
-        job.expose_provenance()
-    }
+    attach_pid_to_win32_job_with_backend(pid, &Kernel32JobBackend)
 }
 
 #[cfg(windows)]
@@ -320,6 +426,130 @@ impl Drop for ProcessTreeGuard {
             // SAFETY: `self.job_handle` was created by `CreateJobObjectW` and is closed once in `Drop`.
             unsafe {
                 let _ = win32_job::CloseHandle(self.job_handle as *mut core::ffi::c_void);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+/// Unit tests covering [`ProcessTreeGuard`] and every [`Win32JobBackend`] failure branch on Windows.
+mod win32_job_tests {
+    use super::*;
+
+    /// Configurable mock [`Win32JobBackend`] exercising every failure and success branch.
+    struct MockJobBackend {
+        /// Handle returned by `create_job`.
+        job: usize,
+        /// Return value of `enable_kill_on_close`.
+        kill_ok: bool,
+        /// Handle returned by `open_process`.
+        proc_h: usize,
+        /// Return value of `assign_process`.
+        assign_ok: bool,
+    }
+
+    impl Win32JobBackend for MockJobBackend {
+        /// Returns configured `job`.
+        fn create_job(&self) -> usize {
+            self.job
+        }
+
+        /// Returns configured `kill_ok`.
+        ///
+        /// # Arguments
+        ///
+        /// * `_job` - Ignored Job Object handle.
+        fn enable_kill_on_close(&self, _job: usize) -> bool {
+            self.kill_ok
+        }
+
+        /// Returns configured `proc_h`.
+        ///
+        /// # Arguments
+        ///
+        /// * `_pid` - Ignored process ID.
+        fn open_process(&self, _pid: u32) -> usize {
+            self.proc_h
+        }
+
+        /// Returns configured `assign_ok`.
+        ///
+        /// # Arguments
+        ///
+        /// * `_job` - Ignored Job Object handle.
+        /// * `_proc_h` - Ignored process handle.
+        fn assign_process(&self, _job: usize, _proc_h: usize) -> bool {
+            self.assign_ok
+        }
+
+        /// No-op handle close stub.
+        ///
+        /// # Arguments
+        ///
+        /// * `_handle` - Ignored handle.
+        fn close_handle(&self, _handle: usize) {}
+    }
+
+    /// Exercises all mock branches and live `ProcessTreeGuard` (`job_handle == 0` and `!= 0`).
+    #[test]
+    fn win32_job_backend_and_guard_branches() {
+        for failing in [
+            MockJobBackend {
+                job: 0,
+                kill_ok: true,
+                proc_h: 2,
+                assign_ok: true,
+            },
+            MockJobBackend {
+                job: 1,
+                kill_ok: false,
+                proc_h: 2,
+                assign_ok: true,
+            },
+            MockJobBackend {
+                job: 1,
+                kill_ok: true,
+                proc_h: 0,
+                assign_ok: true,
+            },
+            MockJobBackend {
+                job: 1,
+                kill_ok: true,
+                proc_h: 2,
+                assign_ok: false,
+            },
+        ] {
+            assert_eq!(attach_pid_to_win32_job_with_backend(42, &failing), 0);
+        }
+        assert_eq!(
+            attach_pid_to_win32_job_with_backend(
+                42,
+                &MockJobBackend {
+                    job: 99,
+                    kill_ok: true,
+                    proc_h: 2,
+                    assign_ok: true,
+                },
+            ),
+            99
+        );
+        // Also cover `Kernel32JobBackend::close_handle` via invalid PID `0` (`OpenProcess` returns `0` -> closes real job handle).
+        assert_eq!(attach_pid_to_win32_job(0), 0);
+
+        for prog in ["/missing_win32_cmd_xyz", "cmd"] {
+            let mut cmd = Command::new(prog);
+            cmd.args(["/C", "ping -n 5 127.0.0.1 >NUL"]);
+            configure_isolated_command(&mut cmd);
+            if let Ok(mut child) = cmd.spawn() {
+                let zero_guard = ProcessTreeGuard {
+                    child_pid: child.id(),
+                    job_handle: 0,
+                };
+                let live_guard = ProcessTreeGuard::attach(&child);
+                assert_eq!(live_guard.child_pid(), child.id());
+                zero_guard.kill_tree(&mut child);
+                live_guard.kill_tree(&mut child);
+                let _ = child.wait();
             }
         }
     }

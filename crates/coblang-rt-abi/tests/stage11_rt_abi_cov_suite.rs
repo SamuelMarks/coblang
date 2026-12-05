@@ -1601,62 +1601,76 @@ fn exercise_field_abi_dynamic_bounds() {
 ///
 /// * `payload` - Bytes written to the pipe before closing its write end.
 /// * `f` - Closure executed while `fd 0` reads from the pipe.
-#[expect(
-    unsafe_code,
-    reason = "Uses POSIX `pipe`/`dup`/`dup2`/`write`/`close` under `S11_LOCK` so `accept_field_slice(0, ...)` never blocks on open `stdin`."
+#[cfg_attr(
+    unix,
+    expect(
+        unsafe_code,
+        reason = "Uses POSIX `pipe`/`dup`/`dup2`/`write`/`close` under `S11_LOCK` so `accept_field_slice(0, ...)` never blocks on open `stdin`."
+    )
 )]
 fn with_piped_stdin<R>(payload: &[u8], f: impl FnOnce() -> R) -> R {
-    unsafe extern "C" {
-        /// Creates an anonymous POSIX pipe `[read_fd, write_fd]`.
-        ///
-        /// # Arguments
-        ///
-        /// * `fds` - Test `*mut i32` fds argument.
-        fn pipe(fds: *mut i32) -> i32;
-        /// Duplicates file descriptor `oldfd`.
-        ///
-        /// # Arguments
-        ///
-        /// * `oldfd` - Test `i32` oldfd argument.
-        fn dup(oldfd: i32) -> i32;
-        /// Duplicates `oldfd` onto `newfd`.
-        ///
-        /// # Arguments
-        ///
-        /// * `oldfd` - Test `i32` oldfd argument.
-        /// * `newfd` - Test `i32` newfd argument.
-        fn dup2(oldfd: i32, newfd: i32) -> i32;
-        /// Writes `count` bytes from `buf` to `fd`.
-        ///
-        /// # Arguments
-        ///
-        /// * `fd` - Test `i32` fd argument.
-        /// * `buf` - Test `*const c_void` buf argument.
-        /// * `count` - Test `usize` count argument.
-        fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
-        /// Closes file descriptor `fd`.
-        ///
-        /// # Arguments
-        ///
-        /// * `fd` - Test `i32` fd argument.
-        fn close(fd: i32) -> i32;
-    }
-    let mut fds = [0_i32; 2];
-    // SAFETY: `fds` is a valid 2-element `i32` array; `S11_LOCK` serializes all tests in this binary.
-    unsafe {
-        assert_eq!(pipe(fds.as_mut_ptr()), 0);
-        let [rfd, wfd] = fds;
-        let _ = write(wfd, payload.as_ptr().cast::<c_void>(), payload.len());
-        let _ = close(wfd);
-        let saved_in = dup(0);
-        let _ = dup2(rfd, 0);
-        let _ = close(rfd);
-        let out = f();
-        if saved_in >= 0 {
-            let _ = dup2(saved_in, 0);
-            let _ = close(saved_in);
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            /// Creates an anonymous POSIX pipe `[read_fd, write_fd]`.
+            ///
+            /// # Arguments
+            ///
+            /// * `fds` - Test `*mut i32` fds argument.
+            fn pipe(fds: *mut i32) -> i32;
+            /// Duplicates file descriptor `oldfd`.
+            ///
+            /// # Arguments
+            ///
+            /// * `oldfd` - Test `i32` oldfd argument.
+            fn dup(oldfd: i32) -> i32;
+            /// Duplicates `oldfd` onto `newfd`.
+            ///
+            /// # Arguments
+            ///
+            /// * `oldfd` - Test `i32` oldfd argument.
+            /// * `newfd` - Test `i32` newfd argument.
+            fn dup2(oldfd: i32, newfd: i32) -> i32;
+            /// Writes `count` bytes from `buf` to `fd`.
+            ///
+            /// # Arguments
+            ///
+            /// * `fd` - Test `i32` fd argument.
+            /// * `buf` - Test `*const c_void` buf argument.
+            /// * `count` - Test `usize` count argument.
+            fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
+            /// Closes file descriptor `fd`.
+            ///
+            /// # Arguments
+            ///
+            /// * `fd` - Test `i32` fd argument.
+            fn close(fd: i32) -> i32;
         }
-        out
+        let mut fds = [0_i32; 2];
+        // SAFETY: `fds` is a valid 2-element `i32` array; `S11_LOCK` serializes all tests in this binary.
+        unsafe {
+            assert_eq!(pipe(fds.as_mut_ptr()), 0);
+            let [rfd, wfd] = fds;
+            let _ = write(wfd, payload.as_ptr().cast::<c_void>(), payload.len());
+            let _ = close(wfd);
+            let saved_in = dup(0);
+            let _ = dup2(rfd, 0);
+            let _ = close(rfd);
+            let out = f();
+            if saved_in >= 0 {
+                let _ = dup2(saved_in, 0);
+                let _ = close(saved_in);
+            }
+            out
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut out_slot: Option<R> = None;
+        test_support::with_stdin_bytes(payload, || {
+            out_slot = Some(f());
+        });
+        out_slot.unwrap_or_else(|| std::process::abort())
     }
 }
 

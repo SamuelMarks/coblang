@@ -47,7 +47,7 @@ fn find_rt_lib_dir() -> Option<PathBuf> {
             }
         }
         for cand in cands {
-            if cand.join("libcoblang_rt.dylib").exists() || cand.join("libcoblang_rt.so").exists() {
+            if coblang_codegen::has_runtime_lib(&cand) {
                 return Some(cand);
             }
         }
@@ -229,9 +229,18 @@ fn cobc_stdin_invalid_filenames_and_temp_env_warnings() -> Result<()> {
             String::from_utf8_lossy(&err)
         );
     }
-    assert!(tmp.join("a.o").is_file());
-    assert!(tmp.join("a.so").is_file());
-    assert!(tmp.join("a.out").is_file());
+    assert!(
+        tmp.join(if cfg!(windows) { "a.obj" } else { "a.o" })
+            .is_file()
+    );
+    assert!(
+        tmp.join(if cfg!(windows) { "a.dll" } else { "a.so" })
+            .is_file()
+    );
+    assert!(
+        tmp.join(if cfg!(windows) { "a.exe" } else { "a.out" })
+            .is_file()
+    );
 
     std::fs::remove_dir_all(&tmp)?;
     Ok(())
@@ -292,7 +301,14 @@ fn cobc_dependencies_output_routing_save_temps_and_job_run() -> Result<()> {
         0
     );
     assert!(tmp.join("deps/out.d").is_file());
-    assert!(tmp.join("sub/prog").is_file());
+    assert!(
+        tmp.join(if cfg!(windows) {
+            "sub/prog.exe"
+        } else {
+            "sub/prog"
+        })
+        .is_file()
+    );
 
     std::fs::write(
         tmp.join("mg.cob"),

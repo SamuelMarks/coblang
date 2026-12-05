@@ -150,6 +150,10 @@ def configure_llvm_mlir_env(env: dict[str, str]) -> None:
         "/usr/local/opt/llvm@20",
         "/usr/lib/llvm-20",
     )
+    def _has_mlir_headers(candidate: str) -> bool:
+        p = pathlib.Path(candidate)
+        return p.is_dir() and (p / "include" / "mlir-c" / "IR.h").is_file()
+
     if (
         want_ver in ("23", "llvm-23", "mlir-23")
         or env.get("MLIR_SYS_230_PREFIX")
@@ -157,7 +161,7 @@ def configure_llvm_mlir_env(env: dict[str, str]) -> None:
     ):
         if not env.get("MLIR_SYS_230_PREFIX"):
             for cand in cand_23:
-                if pathlib.Path(cand).is_dir():
+                if _has_mlir_headers(cand):
                     env["MLIR_SYS_230_PREFIX"] = cand
                     break
         if env.get("MLIR_SYS_230_PREFIX"):
@@ -167,7 +171,7 @@ def configure_llvm_mlir_env(env: dict[str, str]) -> None:
 
     if not env.get("MLIR_SYS_200_PREFIX"):
         for cand in cand_20:
-            if pathlib.Path(cand).is_dir():
+            if _has_mlir_headers(cand):
                 env["MLIR_SYS_200_PREFIX"] = cand
                 break
     mlir_prefix = env.get("MLIR_SYS_200_PREFIX", "")
@@ -176,7 +180,7 @@ def configure_llvm_mlir_env(env: dict[str, str]) -> None:
         env.setdefault("TABLEGEN_200_PREFIX", mlir_prefix)
     elif not want_ver:
         for cand in cand_23:
-            if pathlib.Path(cand).is_dir():
+            if _has_mlir_headers(cand):
                 env["MLIR_SYS_230_PREFIX"] = cand
                 env.setdefault("LLVM_SYS_231_PREFIX", cand)
                 env.setdefault("TABLEGEN_230_PREFIX", cand)

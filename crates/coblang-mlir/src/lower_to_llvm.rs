@@ -1506,7 +1506,8 @@ fn build_program_func_attrs<'ctx>(
     if read_str_attr(prog_op, "leaf_willreturn") == "true" {
         let fallback_attr: Attribute<'ctx> = StringAttribute::new(raw, "willreturn").into();
         let passthrough_arr = Attribute::parse(raw, "[\"willreturn\"]").unwrap_or(fallback_attr);
-        fn_attrs.push((Identifier::new(raw, "passthrough"), passthrough_arr));
+        let passthrough_key = melior::active_llvm_toolchain_version().func_passthrough_attr_key();
+        fn_attrs.push((Identifier::new(raw, passthrough_key), passthrough_arr));
     }
     fn_attrs
 }

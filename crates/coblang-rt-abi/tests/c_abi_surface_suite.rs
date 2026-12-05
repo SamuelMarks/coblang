@@ -1,7 +1,9 @@
 //! Exhaustive 100% fn/line/branch coverage tests for the clean-room `libcob` and `libgcobol`
 //! C-ABI surface in `coblang-rt-abi`.
 
-use std::ffi::{c_char, c_int, c_void};
+#[cfg(unix)]
+use std::ffi::c_int;
+use std::ffi::{c_char, c_void};
 use std::fs;
 use std::io::Cursor;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -50,6 +52,7 @@ use coblang_rt::{
 use coblang_rt_core::accept_env::RuntimeAcceptSource;
 use coblang_rt_core::with_global_runtime;
 
+#[cfg(unix)]
 #[expect(
     unsafe_code,
     reason = "POSIX `fork`/`waitpid` declarations for testing `cob_stop_run` and `posix_exit` child termination."
@@ -65,6 +68,19 @@ unsafe extern "C" {
     /// * `status` - Test `*mut c_int` status argument.
     /// * `options` - Test `c_int` options argument.
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+}
+
+#[cfg(windows)]
+/// Isolated child worker covering `cob_stop_run(0)` and `posix_exit(0)` termination on Windows.
+#[test]
+#[ignore = "invoked via --ignored subprocess on Windows"]
+fn cabi_windows_exit_worker() {
+    with_c_abi_state(|st| st.stop_run_exit_enabled = true);
+    if std::env::var("CABI_EXIT_KIND").as_deref() == Ok("posix") {
+        posix_exit(0);
+    } else {
+        cob_stop_run(0);
+    }
 }
 
 /// Monotonic scratch directory counter.
@@ -226,19 +242,38 @@ fn cob_lifecycle_and_module_frames_abi() {
         posix_exit(3);
         with_c_abi_state(|st| st.stop_run_exit_enabled = true);
 
-        let pid1 = fork();
-        if pid1 == 0 {
-            cob_stop_run(0);
-        } else if pid1 > 0 {
-            let mut st = 0;
-            let _ = waitpid(pid1, &raw mut st, 0);
+        #[cfg(unix)]
+        {
+            let pid1 = fork();
+            if pid1 == 0 {
+                cob_stop_run(0);
+            } else if pid1 > 0 {
+                let mut st = 0;
+                let _ = waitpid(pid1, &raw mut st, 0);
+            }
+            let pid2 = fork();
+            if pid2 == 0 {
+                posix_exit(0);
+            } else if pid2 > 0 {
+                let mut st = 0;
+                let _ = waitpid(pid2, &raw mut st, 0);
+            }
         }
-        let pid2 = fork();
-        if pid2 == 0 {
-            posix_exit(0);
-        } else if pid2 > 0 {
-            let mut st = 0;
-            let _ = waitpid(pid2, &raw mut st, 0);
+        #[cfg(windows)]
+        if let Ok(exe) = std::env::current_exe() {
+            for kind in ["stop_run", "posix"] {
+                let st = std::process::Command::new(&exe)
+                    .env("CABI_EXIT_KIND", kind)
+                    .args([
+                        "--test-threads=1",
+                        "--ignored",
+                        "--exact",
+                        "cabi_windows_exit_worker",
+                        "--nocapture",
+                    ])
+                    .status();
+                assert!(st.is_ok_and(|s| s.success()));
+            }
         }
 
         cob_set_location(

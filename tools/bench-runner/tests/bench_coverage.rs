@@ -1450,13 +1450,15 @@ fn real_os_ports_and_binary_entrypoint_cover_all_branches() -> Result<()> {
         "StdBenchmarkFs read/write/mkdir success and error branches",
     )?;
 
+    let exe_probe = tmp.join("probe.cmd");
+    std_fs.write_bytes(&exe_probe, b"@echo off\r\n")?;
     set_unix_mode(&txt_f, 0o644)?;
-    set_unix_mode(&cob_b, 0o755)?;
+    set_unix_mode(&exe_probe, 0o755)?;
     check(
         std_fs.check_executable(&tmp.join("missing")) == ExecutablePresence::MissingOrNonExecutable
             && std_fs.check_executable(&tmp) == ExecutablePresence::MissingOrNonExecutable
             && std_fs.check_executable(&txt_f) == ExecutablePresence::MissingOrNonExecutable
-            && std_fs.check_executable(&cob_b) == ExecutablePresence::Executable,
+            && std_fs.check_executable(&exe_probe) == ExecutablePresence::Executable,
         "StdBenchmarkFs check_executable cases",
     )?;
 
@@ -1485,15 +1487,29 @@ fn exercise_real_process_runner_and_binary(
     std_proc: StdBenchmarkProcessRunner,
     tmp: &Path,
 ) -> Result<()> {
+    #[cfg(not(windows))]
+    let (shell_prog, ok_args, err_args, slow_args) = (
+        PathBuf::from("/bin/sh"),
+        cli_vec(&["-c", "printf 'hi'; printf 'warn' >&2; exit 0"]),
+        cli_vec(&["-c", "exit 3"]),
+        cli_vec(&["-c", "sleep 5"]),
+    );
+    #[cfg(windows)]
+    let (shell_prog, ok_args, err_args, slow_args) = (
+        PathBuf::from("cmd"),
+        cli_vec(&["/C", "<nul set /p =hi& echo warn>&2& exit /b 0"]),
+        cli_vec(&["/C", "exit /b 3"]),
+        cli_vec(&["/C", "ping -n 6 127.0.0.1 >NUL"]),
+    );
     let ok_spec = BenchCommandSpec {
-        program: PathBuf::from("/bin/sh"),
-        args: cli_vec(&["-c", "printf 'hi'; printf 'warn' >&2; exit 0"]),
+        program: shell_prog.clone(),
+        args: ok_args,
         cwd: tmp.to_path_buf(),
         env: vec![(String::from("FOO"), String::from("BAR"))],
         timeout: BenchmarkTimeoutMs::TEN_SECONDS,
     };
     let mut err_spec = ok_spec.clone();
-    err_spec.args = cli_vec(&["-c", "exit 3"]);
+    err_spec.args = err_args;
     assert_value_traits(&ok_spec, &err_spec)?;
 
     let out_ok = std_proc.run_command(&ok_spec)?;
@@ -1501,7 +1517,7 @@ fn exercise_real_process_runner_and_binary(
     assert_value_traits(&out_ok, &out_nz)?;
     check(
         out_ok.exit_code == Some(0)
-            && out_ok.stdout_utf8("sh")? == "hi"
+            && out_ok.stdout_utf8("sh")?.trim_end() == "hi"
             && out_ok.stderr_trimmed_lossy() == "warn"
             && out_nz.exit_code == Some(3),
         "StdBenchmarkProcessRunner normal exits",
@@ -1520,8 +1536,8 @@ fn exercise_real_process_runner_and_binary(
     )?;
 
     let slow_spec = BenchCommandSpec {
-        program: PathBuf::from("/bin/sh"),
-        args: cli_vec(&["-c", "sleep 5"]),
+        program: shell_prog,
+        args: slow_args,
         cwd: tmp.to_path_buf(),
         env: Vec::new(),
         timeout: BenchmarkTimeoutMs::new(60)?,
@@ -1535,8 +1551,10 @@ fn exercise_real_process_runner_and_binary(
     let bin_exe = Path::new(env!("CARGO_BIN_EXE_coblang-bench"));
     let st_help = Command::new(bin_exe).arg("--help").status()?;
     let st_bad = Command::new(bin_exe).arg("--unknown-opt").status()?;
+    let bad_md_out = tmp.join("missing_parent_dir_xyz").join("BENCH.md");
     let st_err = Command::new(bin_exe)
-        .args(["--markdown-out", "/nonexistent_dir_xyz/BENCH.md"])
+        .arg("--markdown-out")
+        .arg(&bad_md_out)
         .status()?;
     check(
         st_help.code() == Some(0)
@@ -1668,6 +1686,10 @@ fn exercise_ratchet_ceiling_matrix(tol5: O3SlowdownTolerancePct) -> Result<()> {
 /// # Errors
 ///
 /// Returns [`CoblangError`] on unexpected filesystem or subprocess errors.
+#[allow(
+    clippy::too_many_lines,
+    reason = "Covers both Unix sh and Windows cmd/cl mock toolchains across required and auto modes."
+)]
 fn exercise_mock_gnu_binaries_auto_and_required() -> Result<()> {
     let tmp = std::env::temp_dir().join(format!("coblang_bench_mock_gnu_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1686,7 +1708,9 @@ fn exercise_mock_gnu_binaries_auto_and_required() -> Result<()> {
         format!("# Mock\n{BENCHMARK_TABLE_START}\nold\n{BENCHMARK_TABLE_END}\n"),
     )?;
 
-    let compiler_script = "#!/bin/sh\n\
+    #[cfg(not(windows))]
+    let gcobol_bin_path = {
+        let compiler_script = "#!/bin/sh\n\
 if [ \"$1\" = \"--version\" ]; then echo \"${0##*/} 1.2.3\"; exit 0; fi\n\
 out=\"\"\n\
 while [ $# -gt 0 ]; do\n\
@@ -1695,7 +1719,7 @@ while [ $# -gt 0 ]; do\n\
 done\n\
 printf '#!/bin/sh\\necho MOCK_OK\\n' > \"$out\"\n\
 /bin/chmod +x \"$out\"\n";
-    let hf_script = "#!/bin/sh\n\
+        let hf_script = "#!/bin/sh\n\
 json=\"\"\n\
 while [ $# -gt 0 ]; do\n\
   if [ \"$1\" = \"--export-json\" ]; then shift; json=\"$1\"; fi\n\
@@ -1703,19 +1727,76 @@ while [ $# -gt 0 ]; do\n\
 done\n\
 printf '{\"results\":[{\"summary\":{\"time_wall_clock\":{\"median\":0.010,\"stddev\":0.001},\"memory_peak_resident\":{\"median\":2097152.0}}}]}' > \"$json\"\n";
 
-    for name in ["coblang", "cobc", "gcobol"] {
-        let p = bin_dir.join(name);
-        std::fs::write(&p, compiler_script)?;
-        set_unix_mode(&p, 0o755)?;
-    }
-    let hf_p = bin_dir.join("hyperfine");
-    std::fs::write(&hf_p, hf_script)?;
-    set_unix_mode(&hf_p, 0o755)?;
+        for name in ["coblang", "cobc", "gcobol"] {
+            let p = bin_dir.join(name);
+            std::fs::write(&p, compiler_script)?;
+            set_unix_mode(&p, 0o755)?;
+        }
+        let hf_p = bin_dir.join("hyperfine");
+        std::fs::write(&hf_p, hf_script)?;
+        set_unix_mode(&hf_p, 0o755)?;
+        bin_dir.join("gcobol")
+    };
+    #[cfg(windows)]
+    let gcobol_bin_path = {
+        let stub_c = tmp.join("mock_ok.c");
+        let stub_exe = tmp.join("mock_ok.exe");
+        std::fs::write(
+            &stub_c,
+            "#include <stdio.h>\nint main(void) { puts(\"MOCK_OK\"); return 0; }\n",
+        )?;
+        let st = Command::new("cl.exe")
+            .current_dir(&tmp)
+            .args(["/nologo", "/MD"])
+            .arg(&stub_c)
+            .arg(format!("/Fe:{}", stub_exe.display()))
+            .status()?;
+        check(st.success(), "compiled mock_ok.exe with cl.exe")?;
+        let compiler_cmd = format!(
+            "@echo off\r\n\
+if \"%~1\"==\"--version\" (\r\n\
+  echo %~n0 1.2.3\r\n\
+  exit /b 0\r\n\
+)\r\n\
+set \"OUT=\"\r\n\
+:loop\r\n\
+if \"%~1\"==\"\" goto done\r\n\
+if \"%~1\"==\"-o\" (\r\n\
+  shift\r\n\
+  set \"OUT=%~1\"\r\n\
+)\r\n\
+shift\r\n\
+goto loop\r\n\
+:done\r\n\
+copy /Y \"{}\" \"%OUT%\" >NUL\r\n",
+            stub_exe.display()
+        );
+        let hf_cmd = "@echo off\r\n\
+set \"JSON=\"\r\n\
+:hloop\r\n\
+if \"%~1\"==\"\" goto hdone\r\n\
+if \"%~1\"==\"--export-json\" (\r\n\
+  shift\r\n\
+  set \"JSON=%~1\"\r\n\
+)\r\n\
+shift\r\n\
+goto hloop\r\n\
+:hdone\r\n\
+>\"%JSON%\" echo {\"results\":[{\"summary\":{\"time_wall_clock\":{\"median\":0.010,\"stddev\":0.001},\"memory_peak_resident\":{\"median\":2097152.0}}}]}\r\n";
+        for name in ["coblang.cmd", "cobc.cmd", "gcobol.cmd"] {
+            std::fs::write(bin_dir.join(name), &compiler_cmd)?;
+        }
+        std::fs::write(bin_dir.join("hyperfine.cmd"), hf_cmd)?;
+        bin_dir.join("gcobol.cmd")
+    };
 
+    let sys_path = std::env::var("PATH").unwrap_or_default();
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let combined_path = format!("{}{sep}{sys_path}", bin_dir.display());
     let env = ToolSearchEnv::from_raw_parts(
         None,
         Some(bin_dir.as_os_str()),
-        vec![(String::from("PATH"), bin_dir.display().to_string())],
+        vec![(String::from("PATH"), combined_path)],
     );
     let fs = StdBenchmarkFs;
     let proc_runner = StdBenchmarkProcessRunner;
@@ -1761,7 +1842,7 @@ printf '{\"results\":[{\"summary\":{\"time_wall_clock\":{\"median\":0.010,\"stdd
     )?;
 
     // 3. Remove `gcobol`: `--gcobol-mode required` fails, while `--gcobol-mode auto` marks `gcobol` `N/A`!
-    std::fs::remove_file(bin_dir.join("gcobol"))?;
+    std::fs::remove_file(&gcobol_bin_path)?;
     args.max_workload_ratio = Some(SpeedupRatioCeiling::try_new(1.5)?);
     check(
         matches!(
@@ -1789,6 +1870,10 @@ printf '{\"results\":[{\"summary\":{\"time_wall_clock\":{\"median\":0.010,\"stdd
 /// # Errors
 ///
 /// Propagates `std::fs::set_permissions` errors on Unix.
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "Returns Result<()> on Unix where set_permissions is fallible; no-op on Windows."
+)]
 fn set_unix_mode(path: &Path, mode: u32) -> Result<()> {
     #[cfg(unix)]
     {

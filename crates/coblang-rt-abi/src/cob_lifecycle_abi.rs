@@ -49,7 +49,6 @@ pub const COB_SET_RUNTIME_STDERR_FILE: i32 = 5;
 /// POSIX `SIGSEGV` signal number (`11`).
 const POSIX_SIGSEGV: c_int = 11;
 /// POSIX `SIGPIPE` signal number (`13`).
-#[cfg(unix)]
 const POSIX_SIGPIPE: c_int = 13;
 
 /// Bit `63` in `packed_meta` word indicating explicit COBOL parameter attribute encoding.
@@ -695,13 +694,11 @@ impl CAbiRuntimeState {
                 reason = "Transfers owned Win32 `HANDLE` to UCRT `_open_osfhandle`, duplicates onto `target_fd`, and closes temporary slot."
             )]
             // SAFETY: `f.into_raw_handle()` transfers exclusive ownership to `_open_osfhandle`, which is closed after `dup2`.
-            unsafe {
+            crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| unsafe {
                 let crt_fd = _open_osfhandle(f.into_raw_handle() as isize, 0);
-                if crt_fd >= 0 {
-                    self.redirect_std_fd(target_fd, crt_fd);
-                    let _ = close(crt_fd);
-                }
-            }
+                self.redirect_std_fd(target_fd, crt_fd);
+                let _ = close(crt_fd);
+            });
         }
     }
 
@@ -752,11 +749,22 @@ impl CAbiRuntimeState {
         )]
         // SAFETY: `target_fd` is `0..=2` and `src_fd >= 0` is a valid open descriptor.
         unsafe {
-            let _ = fflush(core::ptr::null_mut());
-            if *saved_slot < 0 {
-                *saved_slot = dup(target_fd);
+            #[cfg(windows)]
+            crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| {
+                let _ = fflush(core::ptr::null_mut());
+                if *saved_slot < 0 {
+                    *saved_slot = dup(target_fd);
+                }
+                let _ = dup2(src_fd, target_fd);
+            });
+            #[cfg(not(windows))]
+            {
+                let _ = fflush(core::ptr::null_mut());
+                if *saved_slot < 0 {
+                    *saved_slot = dup(target_fd);
+                }
+                let _ = dup2(src_fd, target_fd);
             }
-            let _ = dup2(src_fd, target_fd);
         }
     }
 
@@ -1519,6 +1527,10 @@ pub fn open_stderr_tee_pipe_with(
     // SAFETY: `fflush(NULL)`, `dup`, `dup2`, and `close` operate on integer file descriptors.
     unsafe {
         let _ = fflush(core::ptr::null_mut());
+        #[cfg(windows)]
+        let saved =
+            crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| dup(target_fd));
+        #[cfg(not(windows))]
         let saved = dup(target_fd);
         if saved < 0 {
             return None;
@@ -1534,11 +1546,11 @@ pub fn open_stderr_tee_pipe_with(
         #[cfg(windows)]
         {
             use std::os::windows::io::IntoRawHandle as _;
-            let w_fd = _open_osfhandle(writer.into_raw_handle() as isize, 0);
-            if w_fd >= 0 {
+            crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| {
+                let w_fd = _open_osfhandle(writer.into_raw_handle() as isize, 0);
                 let _ = dup2(w_fd, target_fd);
                 let _ = close(w_fd);
-            }
+            });
         }
         Some((reader, saved))
     }

@@ -345,6 +345,7 @@ fn linker_executable_shared_module_and_error_paths() -> Result<()> {
 ///
 /// * `dir` - Temporary working directory.
 /// * `rt_dir` - Directory containing compiled `libcoblang_rt`.
+#[cfg(not(windows))]
 fn link_and_run_native_artifacts(dir: &std::path::Path, rt_dir: &std::path::Path) -> Result<()> {
     let triple = host_default_target_triple();
 
@@ -424,6 +425,137 @@ STOP RUN.
     };
     assert!(matches!(
         invoke_system_linker(&bad_link),
+        Err(CoblangError::LinkerInvocation {
+            exit_code: Some(_),
+            ..
+        })
+    ));
+    Ok(())
+}
+
+/// Compiles, links, and executes a shared module (`.dll`) + standalone executable (`.exe`) on Windows MSVC,
+/// plus both `invoke_msvc_linker` and `invoke_system_linker` success/error branches.
+///
+/// # Arguments
+///
+/// * `dir` - Temporary working directory.
+/// * `rt_dir` - Directory containing compiled `coblang_rt.dll` and `coblang_rt.dll.lib`.
+#[cfg(windows)]
+fn link_and_run_native_artifacts(dir: &std::path::Path, rt_dir: &std::path::Path) -> Result<()> {
+    use coblang_codegen::{
+        HostMsvcFsProbe, MsvcLinkerSpec, discover_msvc_environment, invoke_msvc_linker,
+    };
+    use coblang_common::{RuntimeLinkStrategy, StackReserveBytes, TargetArch};
+
+    let triple = host_default_target_triple();
+    let arch = TargetArch::from_target_triple(&triple);
+    let msvc = discover_msvc_environment(
+        arch,
+        true,
+        &|k| std::env::var(k).ok(),
+        &HostMsvcFsProbe::default(),
+    )?;
+    let lib_dirs = msvc.all_lib_dirs();
+
+    let mod_src = "IDENTIFICATION DIVISION.
+PROGRAM-ID. SUBMOD.
+PROCEDURE DIVISION.
+MOVE 7 TO RETURN-CODE.
+EXIT PROGRAM.
+";
+    let mod_llvm = compile_cobol_to_llvm_mod(mod_src, MainEntryMode::OmitMain)?;
+    let mod_obj = emit_target_object(&mod_llvm, &triple, OptimizationLevel::O1)?;
+    let mod_o_path = dir.join("submod.obj");
+    let mod_dll_path = dir.join("submod.dll");
+    fs::write(&mod_o_path, mod_obj.as_bytes())?;
+
+    let mod_spec = MsvcLinkerSpec {
+        flavor: msvc.linker_flavor,
+        linker_bin: msvc.linker_path.display().to_string(),
+        arch,
+        kind: LinkArtifactKind::SharedModule,
+        object_inputs: vec![mod_o_path],
+        output_path: mod_dll_path.clone(),
+        runtime_lib_dir: rt_dir.to_path_buf(),
+        extra_lib_dirs: lib_dirs.clone(),
+        extra_libs: Vec::new(),
+        runtime_strategy: RuntimeLinkStrategy::DynamicRuntime,
+        debug_pdb_path: None,
+        opt_level: OptimizationLevel::O1,
+        stack_reserve: StackReserveBytes::DEFAULT_8_MIB,
+        exported_symbols: Vec::new(),
+    };
+    invoke_msvc_linker(&mod_spec)?;
+    assert!(mod_dll_path.is_file());
+
+    let exe_src = "IDENTIFICATION DIVISION.
+PROGRAM-ID. MAINPROG.
+PROCEDURE DIVISION.
+CALL 'SUBMOD'.
+DISPLAY 'OK'.
+STOP RUN.
+";
+    let exe_llvm = compile_cobol_to_llvm_mod(exe_src, MainEntryMode::EmitMain)?;
+    let exe_obj = emit_target_object(&exe_llvm, &triple, OptimizationLevel::O2)?;
+    let exe_o_path = dir.join("mainprog.obj");
+    let exe_bin_path = dir.join("mainprog.exe");
+    fs::write(&exe_o_path, exe_obj.as_bytes())?;
+
+    let exe_spec = MsvcLinkerSpec {
+        kind: LinkArtifactKind::Executable,
+        object_inputs: vec![exe_o_path],
+        output_path: exe_bin_path.clone(),
+        opt_level: OptimizationLevel::O2,
+        ..mod_spec
+    };
+    invoke_msvc_linker(&exe_spec)?;
+
+    let path_env = match std::env::var("PATH") {
+        Ok(p) => format!("{};{p}", rt_dir.display()),
+        Err(_) => rt_dir.display().to_string(),
+    };
+    let run_out = Command::new(&exe_bin_path)
+        .current_dir(dir)
+        .env("PATH", path_env)
+        .output()?;
+    assert_eq!(run_out.status.code(), Some(7));
+    assert_eq!(run_out.stdout, [b'O', b'K', 0x0A]);
+    verify_system_linker_on_windows(dir, rt_dir)
+}
+
+/// Exercises `LinkerInvocationSpec` / `invoke_system_linker` success, missing-binary, and non-zero exit branches on Windows.
+///
+/// # Arguments
+///
+/// * `dir` - Temporary working directory.
+/// * `rt_dir` - Runtime library directory.
+#[cfg(windows)]
+fn verify_system_linker_on_windows(dir: &std::path::Path, rt_dir: &std::path::Path) -> Result<()> {
+    let sys_base = LinkerInvocationSpec {
+        linker_bin: String::from("cmd.exe"),
+        kind: LinkArtifactKind::SharedModule,
+        object_inputs: vec![PathBuf::from("/C"), PathBuf::from("rem")],
+        output_path: dir.join("sys_ok.tmp"),
+        runtime_lib_dir: rt_dir.to_path_buf(),
+        extra_lib_dirs: vec![dir.to_path_buf()],
+        extra_libs: vec![String::from("m")],
+    };
+    invoke_system_linker(&sys_base)?;
+    assert!(matches!(
+        invoke_system_linker(&LinkerInvocationSpec {
+            linker_bin: String::from("C:/definitely/missing/linker-xyz.exe"),
+            ..sys_base.clone()
+        }),
+        Err(CoblangError::LinkerInvocation {
+            exit_code: None,
+            ..
+        })
+    ));
+    assert!(matches!(
+        invoke_system_linker(&LinkerInvocationSpec {
+            object_inputs: vec![PathBuf::from("/C"), PathBuf::from("exit 1")],
+            ..sys_base
+        }),
         Err(CoblangError::LinkerInvocation {
             exit_code: Some(_),
             ..
@@ -1613,5 +1745,28 @@ fn msvc_sdk_path_tool_fallback_and_stale_vs_listing_coverage() -> Result<()> {
         },
         &stale_vs_probe,
     )?;
+
+    let ok_asm = coblang_codegen::assemble_inline_asm_to_object(
+        ".text\n",
+        "x86_64-pc-windows-msvc",
+        OptimizationLevel::O0,
+    )?;
+    assert_ne!(ok_asm.as_bytes(), []);
+    assert!(
+        coblang_codegen::assemble_inline_asm_to_object(
+            ".text\n",
+            "bogus-triple-xyz",
+            OptimizationLevel::O0,
+        )
+        .is_err()
+    );
+    assert!(
+        coblang_codegen::assemble_inline_asm_to_object(
+            "definitely_invalid_asm_mnemonic_xyz\n",
+            "x86_64-pc-windows-msvc",
+            OptimizationLevel::O0,
+        )
+        .is_err()
+    );
     Ok(())
 }

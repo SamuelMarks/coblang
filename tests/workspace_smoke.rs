@@ -896,6 +896,10 @@ fn strong_typed_bounds_and_file_status_roundtrip() -> Result<()> {
 
 /// Exercises all [`LlvmToolchainVersion`] accessors, banners, env-var keys, and version parsers.
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "Exhaustively verifies every method and parser case on LlvmToolchainVersion."
+)]
 fn llvm_toolchain_version_domain_roundtrip() -> Result<()> {
     assert_eq!(
         LlvmToolchainVersion::ALL,
@@ -954,6 +958,14 @@ fn llvm_toolchain_version_domain_roundtrip() -> Result<()> {
     assert_eq!(
         LlvmToolchainVersion::V23.info_compiler_label(),
         "coblang MLIR/LLVM 23 COBOL compiler"
+    );
+    assert_eq!(
+        LlvmToolchainVersion::V20.func_passthrough_attr_key(),
+        "passthrough"
+    );
+    assert_eq!(
+        LlvmToolchainVersion::V23.func_passthrough_attr_key(),
+        "llvm.passthrough"
     );
     assert_eq!(
         LlvmToolchainVersion::V20.info_backend_line(),

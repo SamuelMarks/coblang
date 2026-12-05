@@ -984,8 +984,8 @@ pub fn parse_cobcrun_args(
 ) -> Result<ParsedCobcrunInvocation> {
     let mut module_dirs = Vec::new();
     if let Some(env_dirs) = cob_library_path {
-        for part in env_dirs.split(':').filter(|s| !s.is_empty()) {
-            module_dirs.push(String::from(part));
+        for part in coblang_dynload::split_cobol_search_path_list(env_dirs) {
+            module_dirs.push(part.to_string_lossy().into_owned());
         }
     }
 

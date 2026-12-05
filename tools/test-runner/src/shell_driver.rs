@@ -210,7 +210,7 @@ const fn current_host_os_family() -> TargetOsFamily {
 
 /// Resolves the host POSIX shell binary (`/bin/sh` on Unix, Git for Windows / MSYS2 `sh.exe` on Windows).
 #[must_use]
-fn resolve_host_posix_shell() -> PathBuf {
+pub(crate) fn resolve_host_posix_shell() -> PathBuf {
     let ov = std::env::var("COBLANG_SH_BIN").ok();
     let path_os = std::env::var_os("PATH");
     resolve_posix_shell_from(
@@ -612,9 +612,9 @@ pub fn build_sandbox_env_for_os(
     env_vars
 }
 
-/// Locates the directory containing `libcoblang_rt.{dylib,so}` from ambient environment and executable ancestors.
+/// Locates the directory containing `libcoblang_rt.{dylib,so}` / `coblang_rt.dll` from ambient environment and executable ancestors.
 #[must_use]
-fn detect_workspace_runtime_lib_dir() -> Option<PathBuf> {
+pub(crate) fn detect_workspace_runtime_lib_dir() -> Option<PathBuf> {
     let env_ov = std::env::var("COBLANG_RT_LIB_DIR").ok();
     let exe = std::env::current_exe().ok();
     detect_runtime_lib_dir_from(
@@ -671,11 +671,19 @@ pub fn detect_runtime_lib_dir_from(
 #[must_use]
 pub fn build_shell_preamble_for_os(c_compiler: &Path, host_os: TargetOsFamily) -> String {
     let cc_quoted = shell_single_quote(&c_compiler.to_string_lossy());
-    let (obj_ext, mod_ext, exe_ext, pathsep, on_win) = if host_os == TargetOsFamily::Windows {
-        ("obj", "dll", ".exe", ";", "yes")
-    } else {
-        ("o", "so", "", ":", "no")
-    };
+    let (obj_ext, mod_ext, exe_ext, pathsep, on_win, cmpile_cmd) =
+        if host_os == TargetOsFamily::Windows {
+            (
+                "obj",
+                "dll",
+                ".exe",
+                ";",
+                "yes",
+                String::from("cobc -x -o caller.exe"),
+            )
+        } else {
+            ("o", "so", "", ":", "no", format!("{cc_quoted} -o caller"))
+        };
     let mut pre = String::with_capacity(1280);
     let _ = writeln!(pre, "#!/bin/sh");
     let _ = writeln!(pre, "cd {DQ}$(pwd -P){DQ}");
@@ -699,7 +707,7 @@ pub fn build_shell_preamble_for_os(c_compiler: &Path, host_os: TargetOsFamily) -
         "COMPILE_MODULE={SQ}cobc -m -Wall -debug -fdiagnostics-plain-output -fno-diagnostics-show-option{SQ}"
     );
     let _ = writeln!(pre, "CC={cc_quoted}");
-    let _ = writeln!(pre, "CMPILE={DQ}{cc_quoted} -o caller{exe_ext}{DQ}");
+    let _ = writeln!(pre, "CMPILE={DQ}{cmpile_cmd}{DQ}");
     let _ = writeln!(pre, "COB_OBJECT_EXT={SQ}{obj_ext}{SQ}");
     let _ = writeln!(pre, "COB_MODULE_EXT={SQ}{mod_ext}{SQ}");
     let _ = writeln!(pre, "COB_EXE_EXT={SQ}{exe_ext}{SQ}");

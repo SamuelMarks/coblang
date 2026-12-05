@@ -167,7 +167,10 @@ fn msvc_cl_companion_args_ctor_shim_and_path_helpers() -> Result<()> {
     assert!(cl_dbg.iter().any(|a| a == "/W3"));
     assert!(cl_dbg.iter().any(|a| a == "/IC:/sdk/ucrt"));
 
-    let p_opt = parse_driver_args(DriverFlavor::Cobc, &svec(&["-c", "-O2", "comp.c"]))?;
+    let p_opt = parse_driver_args(
+        DriverFlavor::Cobc,
+        &svec(&["-c", "-O2", "-A", "-bogus-gnu-flag", "comp.c"]),
+    )?;
     let cl_opt = build_msvc_cl_companion_args(
         Path::new("comp.c"),
         Path::new("comp.obj"),
@@ -176,6 +179,7 @@ fn msvc_cl_companion_args_ctor_shim_and_path_helpers() -> Result<()> {
         &[],
     );
     assert!(cl_opt.iter().any(|a| a == "/O2"));
+    assert!(cl_opt.iter().any(|a| a == "/D"));
     assert!(!cl_opt.iter().any(|a| a == "/Z7"));
 
     let shim_c = format_portable_ctor_shim_c_source(
@@ -253,6 +257,24 @@ fn cross_target_windows_msvc_coff_and_thinlto_driver_e2e() -> Result<()> {
     assert_eq!(lto_code, CobolExitCode::SUCCESS);
     let lto_bytes = fs::read(dir.join("winprog_lto.obj"))?;
     assert_eq!(lto_bytes.get(..2), Some(&b"BC"[..]));
+
+    #[cfg(windows)]
+    {
+        let host_env = [(
+            String::from("PATH"),
+            std::env::var("PATH").unwrap_or_default(),
+        )];
+        let dbg_exe_code = execute_compiler_driver_typed(
+            DriverFlavor::Coblang,
+            &svec(&["-x", "-g", "-o", "winprog_dbg.exe", "winprog.cob"]),
+            &host_env,
+            &dir,
+            &mut out,
+            &mut err,
+        )?;
+        assert_eq!(dbg_exe_code, CobolExitCode::SUCCESS);
+        assert!(dir.join("winprog_dbg.pdb").is_file());
+    }
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

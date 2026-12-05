@@ -27,15 +27,7 @@ fn make_tmp_dir(tag: &str) -> Result<PathBuf> {
 /// Locates the directory containing `libcoblang_rt` so `-x` linking finds `-lcoblang_rt`.
 fn find_rt_lib_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let deps_dir = exe.parent()?;
-    let target_profile = deps_dir.parent()?;
-    if target_profile.join("libcoblang_rt.a").exists()
-        || target_profile.join("libcoblang_rt.dylib").exists()
-        || target_profile.join("libcoblang_rt.so").exists()
-    {
-        return Some(target_profile.to_path_buf());
-    }
-    Some(deps_dir.to_path_buf())
+    coblang_codegen::locate_runtime_lib_dir(None, Some(&exe), &[]).ok()
 }
 
 /// Compiles `src` with `coblang -x -free` + `extra_flags` and executes the resulting binary.
@@ -85,6 +77,14 @@ fn compile_and_run_cobol(tag: &str, src: &str, extra_flags: &[&str]) -> Result<S
     if let Some(rt_dir) = find_rt_lib_dir() {
         cmd.env("DYLD_LIBRARY_PATH", &rt_dir);
         cmd.env("LD_LIBRARY_PATH", &rt_dir);
+        #[cfg(windows)]
+        {
+            let path_val = match std::env::var("PATH") {
+                Ok(p) => format!("{};{p}", rt_dir.display()),
+                Err(_) => rt_dir.display().to_string(),
+            };
+            cmd.env("PATH", path_val);
+        }
     }
     let run = cmd.output()?;
     let _ = fs::remove_dir_all(&dir);

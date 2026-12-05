@@ -10,9 +10,12 @@ use coblang_test_importer::gnucobol::{
     import_gnucobol_tree, parse_m4_calls, shell_like_split,
 };
 use coblang_test_runner::capabilities::HostCapabilities;
+#[cfg(unix)]
 use coblang_test_runner::cli::resolve_oracle_backend;
+#[cfg(unix)]
+use coblang_test_runner::engine::execute_single_test;
 use coblang_test_runner::engine::{
-    CompilerBackend, RunnerConfig, SandboxRetention, execute_single_test, execute_suite_parallel,
+    CompilerBackend, RunnerConfig, SandboxRetention, execute_suite_parallel,
 };
 
 /// Tests quadrigraph decoding, M4 lexer/macro expansion, and M4 error branches.
@@ -255,50 +258,53 @@ fn import_full_gnucobol_suite_and_verify_oracle() -> Result<()> {
         );
     }
 
-    let oracle_cfg = RunnerConfig {
-        backend: resolve_oracle_backend(Some("cobc"))?,
-        sandbox_root: std::env::temp_dir().join("coblang-gnu-oracle"),
-        sandbox_retention: SandboxRetention::CleanAlways,
-        c_compiler: PathBuf::from("clang"),
-        capabilities: HostCapabilities::detect_host(),
-        jobs: 1,
-    };
-    let syn_move_first = imported
-        .by_file
-        .get("syn_move")
-        .and_then(|v| v.first())
-        .ok_or_else(|| CoblangError::InvalidCli {
-            message: String::from("missing syn_move[0]"),
-        })?;
-    let run_fund_first = imported
-        .by_file
-        .get("run_fundamental")
-        .and_then(|v| v.first())
-        .ok_or_else(|| CoblangError::InvalidCli {
-            message: String::from("missing run_fundamental[0]"),
-        })?;
-    assert_eq!(
-        execute_single_test(syn_move_first, &oracle_cfg, 0)?.outcome,
-        TestOutcome::Pass
-    );
-    assert_eq!(
-        execute_single_test(run_fund_first, &oracle_cfg, 1)?.outcome,
-        TestOutcome::Pass
-    );
-    let rw_0026 = imported
-        .by_file
-        .get("run_reportwriter")
-        .and_then(|v| {
-            v.iter()
-                .find(|m| m.id.ends_with("0026_report_present_after"))
-        })
-        .ok_or_else(|| CoblangError::InvalidCli {
-            message: String::from("missing run_reportwriter/0026"),
-        })?;
-    assert_eq!(
-        execute_single_test(rw_0026, &oracle_cfg, 2)?.outcome,
-        TestOutcome::Pass
-    );
+    #[cfg(unix)]
+    {
+        let oracle_cfg = RunnerConfig {
+            backend: resolve_oracle_backend(Some("cobc"))?,
+            sandbox_root: std::env::temp_dir().join("coblang-gnu-oracle"),
+            sandbox_retention: SandboxRetention::CleanAlways,
+            c_compiler: PathBuf::from("clang"),
+            capabilities: HostCapabilities::detect_host(),
+            jobs: 1,
+        };
+        let syn_move_first = imported
+            .by_file
+            .get("syn_move")
+            .and_then(|v| v.first())
+            .ok_or_else(|| CoblangError::InvalidCli {
+                message: String::from("missing syn_move[0]"),
+            })?;
+        let run_fund_first = imported
+            .by_file
+            .get("run_fundamental")
+            .and_then(|v| v.first())
+            .ok_or_else(|| CoblangError::InvalidCli {
+                message: String::from("missing run_fundamental[0]"),
+            })?;
+        assert_eq!(
+            execute_single_test(syn_move_first, &oracle_cfg, 0)?.outcome,
+            TestOutcome::Pass
+        );
+        assert_eq!(
+            execute_single_test(run_fund_first, &oracle_cfg, 1)?.outcome,
+            TestOutcome::Pass
+        );
+        let rw_0026 = imported
+            .by_file
+            .get("run_reportwriter")
+            .and_then(|v| {
+                v.iter()
+                    .find(|m| m.id.ends_with("0026_report_present_after"))
+            })
+            .ok_or_else(|| CoblangError::InvalidCli {
+                message: String::from("missing run_reportwriter/0026"),
+            })?;
+        assert_eq!(
+            execute_single_test(rw_0026, &oracle_cfg, 2)?.outcome,
+            TestOutcome::Pass
+        );
+    }
     let regen_dir = std::env::temp_dir().join("coblang-ported-m18-m19");
     let _ = std::fs::remove_dir_all(&regen_dir);
     let _ = coblang_test_importer::import_and_write_all_ported_suites(

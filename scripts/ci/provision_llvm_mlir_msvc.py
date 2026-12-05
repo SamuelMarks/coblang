@@ -35,8 +35,21 @@ from collections.abc import Sequence
 
 LLVM_GIT_REFS: dict[str, str] = {
     "20": "llvmorg-20.1.8",
-    "23": "main",
+    "23": "llvmorg-23.1.7",
 }
+
+CMAKE_BUILD_TARGETS: tuple[str, ...] = (
+    "install-llvm-headers",
+    "install-mlir-headers",
+    "install-llvm-libraries",
+    "install-mlir-libraries",
+    "llvm-config",
+    "mlir-tblgen",
+    "llvm-tblgen",
+    "lld",
+    "llvm-pdbutil",
+    "llvm-profdata",
+)
 
 STAGED_TOOL_NAMES: tuple[str, ...] = (
     "llvm-config.exe",
@@ -124,17 +137,24 @@ def build_cmake_configure_args(
     source_llvm_dir: pathlib.Path,
     build_dir: pathlib.Path,
     install_dir: pathlib.Path,
+    which_fn: object = None,
 ) -> list[str]:
     """Constructs minimal Release `/MD` CMake configuration arguments for `llvm-project/llvm`.
+
+    Prefers Visual Studio's native `cl.exe` (matching the active MSVC STL headers initialized by
+    `ilammy/msvc-dev-cmd`) so runner STL upgrades never trigger `STL1000` Clang version mismatches.
+    Falls back to `clang-cl` with `/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH` only when `cl` is absent.
 
     Args:
         source_llvm_dir: Path to `llvm-project/llvm`.
         build_dir: CMake Ninja build directory.
         install_dir: Staging install directory (`CMAKE_INSTALL_PREFIX`).
+        which_fn: Optional `shutil.which`-compatible callable for deterministic unit testing.
 
     Returns:
         Complete `cmake` CLI argument list.
     """
+    lookup = shutil.which if which_fn is None else which_fn
     args = [
         "cmake",
         "-G",
@@ -160,15 +180,25 @@ def build_cmake_configure_args(
         "-DLLVM_INCLUDE_EXAMPLES=OFF",
         "-DLLVM_INCLUDE_BENCHMARKS=OFF",
         "-DLLVM_INCLUDE_DOCS=OFF",
+        "-DLLVM_INCLUDE_UTILS=OFF",
+        "-DLLVM_BUILD_UTILS=OFF",
+        "-DLLVM_BUILD_TOOLS=OFF",
         "-DMLIR_INCLUDE_TESTS=OFF",
         "-DMLIR_INCLUDE_INTEGRATION_TESTS=OFF",
         "-DMLIR_INCLUDE_DOCS=OFF",
-        "-DLLVM_BUILD_TOOLS=ON",
+        "-DMLIR_ENABLE_EXECUTION_ENGINE=OFF",
+        "-DMLIR_ENABLE_BINDINGS_PYTHON=OFF",
     ]
-    clang_cl = shutil.which("clang-cl")
-    if clang_cl:
-        args.append(f"-DCMAKE_C_COMPILER={clang_cl}")
-        args.append(f"-DCMAKE_CXX_COMPILER={clang_cl}")
+    cl_bin = lookup("cl")  # type: ignore[operator]
+    if cl_bin:
+        args.append(f"-DCMAKE_C_COMPILER={cl_bin}")
+        args.append(f"-DCMAKE_CXX_COMPILER={cl_bin}")
+    else:
+        clang_cl = lookup("clang-cl")  # type: ignore[operator]
+        if clang_cl:
+            args.append(f"-DCMAKE_C_COMPILER={clang_cl}")
+            args.append(f"-DCMAKE_CXX_COMPILER={clang_cl}")
+            args.append("-DCMAKE_CXX_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH")
     return args
 
 
@@ -310,7 +340,8 @@ def build_and_stage_from_source(spec: ProvisionSpec) -> None:
 
         print("==> Building & installing LLVM + MLIR libraries, headers, and tools...")
         subprocess.run(
-            ["cmake", "--build", str(build_dir), "--target", "install"], check=True
+            ["cmake", "--build", str(build_dir), "--target", *CMAKE_BUILD_TARGETS],
+            check=True,
         )
 
         stage_compact_sdk(raw_install_dir, build_dir, spec.prefix)
@@ -320,6 +351,20 @@ def build_and_stage_from_source(spec: ProvisionSpec) -> None:
     if not is_valid_staged_sdk(spec.prefix):
         raise RuntimeError(
             f"staged MSVC LLVM/MLIR SDK at {spec.prefix} failed post-build validation"
+        )
+    if os.name == "nt":
+        llvm_cfg_exe = str(spec.prefix / "bin" / "llvm-config.exe")
+        ver_out = subprocess.check_output(
+            [llvm_cfg_exe, "--version"], text=True
+        ).strip()
+        if not ver_out.startswith(f"{spec.llvm_version}."):
+            raise RuntimeError(
+                f"staged llvm-config reported `{ver_out}`, expected `{spec.llvm_version}.x`"
+            )
+        subprocess.run(
+            [llvm_cfg_exe, "--link-static", "--libnames"],
+            stdout=subprocess.DEVNULL,
+            check=True,
         )
 
 
@@ -342,10 +387,18 @@ def stage_compact_sdk(
     (prefix / "lib").mkdir(parents=True, exist_ok=True)
 
     for tool_name in STAGED_TOOL_NAMES:
-        for cand in (
+        candidates = [
             raw_install_dir / "bin" / tool_name,
             build_dir / "bin" / tool_name,
-        ):
+        ]
+        if tool_name == "lld-link.exe":
+            candidates.extend(
+                (
+                    raw_install_dir / "bin" / "lld.exe",
+                    build_dir / "bin" / "lld.exe",
+                )
+            )
+        for cand in candidates:
             if cand.is_file():
                 shutil.copy2(cand, prefix / "bin" / tool_name)
                 break
@@ -401,9 +454,53 @@ def run_self_test() -> int:
         assert exports["LLVM_SYS_201_PREFIX"] == str(fake_prefix)
         assert exports["TABLEGEN_200_PREFIX"] == str(fake_prefix)
 
-        cmake_args = build_cmake_configure_args(tmp / "src", tmp / "build", fake_prefix)
-        assert "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL" in cmake_args
-        assert "-DLLVM_TARGETS_TO_BUILD=X86;AArch64" in cmake_args
+        cmake_cl = build_cmake_configure_args(
+            tmp / "src",
+            tmp / "build",
+            fake_prefix,
+            which_fn=lambda name: "C:/VC/cl.exe" if name == "cl" else "C:/LLVM/clang-cl.exe",
+        )
+        assert "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL" in cmake_cl
+        assert "-DLLVM_TARGETS_TO_BUILD=X86;AArch64" in cmake_cl
+        assert "-DLLVM_BUILD_TOOLS=OFF" in cmake_cl
+        assert "-DCMAKE_CXX_COMPILER=C:/VC/cl.exe" in cmake_cl
+        assert (
+            "-DCMAKE_CXX_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+            not in cmake_cl
+        )
+
+        cmake_clang = build_cmake_configure_args(
+            tmp / "src",
+            tmp / "build",
+            fake_prefix,
+            which_fn=lambda name: (
+                "C:/LLVM/clang-cl.exe" if name == "clang-cl" else None
+            ),
+        )
+        assert "-DCMAKE_CXX_COMPILER=C:/LLVM/clang-cl.exe" in cmake_clang
+        assert (
+            "-DCMAKE_CXX_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+            in cmake_clang
+        )
+        assert LLVM_GIT_REFS["20"] == "llvmorg-20.1.8"
+        assert LLVM_GIT_REFS["23"] == "llvmorg-23.1.7"
+
+        raw_inst = tmp / "raw-inst"
+        bld_dir = tmp / "bld-dir"
+        (bld_dir / "bin").mkdir(parents=True)
+        (bld_dir / "bin" / "lld.exe").write_bytes(b"MZ")
+        (bld_dir / "bin" / "llvm-config.exe").write_bytes(b"MZ")
+        (raw_inst / "include" / "mlir-c").mkdir(parents=True)
+        (raw_inst / "include" / "llvm-c").mkdir(parents=True)
+        (raw_inst / "include" / "mlir-c" / "IR.h").write_text("/* ir */\n", encoding="utf-8")
+        (raw_inst / "include" / "llvm-c" / "Core.h").write_text("/* core */\n", encoding="utf-8")
+        (raw_inst / "lib").mkdir(parents=True)
+        (raw_inst / "lib" / "MLIRIR.lib").write_bytes(b"LIB")
+        (raw_inst / "lib" / "LLVMCore.lib").write_bytes(b"LIB")
+        staged_out = tmp / "staged-out"
+        stage_compact_sdk(raw_inst, bld_dir, staged_out)
+        assert is_valid_staged_sdk(staged_out)
+        assert (staged_out / "bin" / "lld-link.exe").is_file()
 
     print("provision_llvm_mlir_msvc.py: self-test passed.")
     return 0

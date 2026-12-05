@@ -380,7 +380,7 @@ fn shell_driver_end_to_end_execution_pass_skip_and_fail_paths() -> Result<()> {
         backend: CompilerBackend::InProcessCompiler,
         sandbox_root: tmp.join("sbx"),
         sandbox_retention: SandboxRetention::CleanAlways,
-        c_compiler: PathBuf::from("cc"),
+        c_compiler: coblang_test_runner::process::default_host_c_compiler(),
         capabilities: HostCapabilities::detect_host(),
         jobs: 1,
     };
@@ -484,7 +484,7 @@ fn shell_driver_upstream_cache_single_test_integration() -> Result<()> {
         backend: CompilerBackend::InProcessCompiler,
         sandbox_root: tmp.join("sbx"),
         sandbox_retention: SandboxRetention::CleanAlways,
-        c_compiler: PathBuf::from("cc"),
+        c_compiler: coblang_test_runner::process::default_host_c_compiler(),
         capabilities: HostCapabilities::detect_host(),
         jobs: 1,
     };
@@ -656,7 +656,7 @@ fn shell_driver_m4_comment_and_runtime_symlink_edges() -> Result<()> {
         backend: CompilerBackend::InProcessCompiler,
         sandbox_root: tmp.join("sbx_root"),
         sandbox_retention: SandboxRetention::CleanAlways,
-        c_compiler: PathBuf::from("cc"),
+        c_compiler: coblang_test_runner::process::default_host_c_compiler(),
         capabilities: HostCapabilities::detect_host(),
         jobs: 1,
     };

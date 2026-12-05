@@ -522,20 +522,27 @@ fn line_sequential_pipes_abi() -> Result<()> {
 )]
 fn verify_dead_bidi_pipe_ignores_sigpipe(lsb: &[u8]) {
     let mut st = *b"00";
-    let dead_bidi_cmd = String::from("| sh -c 'exit 0'");
-    // SAFETY: `signal(13, 0)` temporarily sets `SIGPIPE` to `SIG_DFL` and restores the previous handler afterward;
-    // all slice/buffer pointers passed to `coblang_rt_file_*` are valid in-bounds locals.
+    let dead_bidi_cmd = if cfg!(windows) {
+        String::from("| exit /b 0")
+    } else {
+        String::from("| sh -c 'exit 0'")
+    };
+    // SAFETY: All slice/buffer pointers passed to `coblang_rt_file_*` are valid in-bounds locals;
+    // on Unix `signal(13, 0)` temporarily sets `SIGPIPE` to `SIG_DFL` and restores it afterward.
     unsafe {
-        unsafe extern "C" {
-            /// Installs a POSIX signal disposition for `sig`, returning the prior handler word.
-            ///
-            /// # Arguments
-            ///
-            /// * `sig` - POSIX signal number.
-            /// * `handler` - Handler address or `SIG_DFL` (`0`) / `SIG_IGN` (`1`).
-            fn signal(sig: core::ffi::c_int, handler: usize) -> usize;
-        }
-        let prev = signal(13, 0);
+        #[cfg(unix)]
+        let prev = {
+            unsafe extern "C" {
+                /// Installs a POSIX signal disposition for `sig`, returning the prior handler word.
+                ///
+                /// # Arguments
+                ///
+                /// * `sig` - POSIX signal number.
+                /// * `handler` - Handler address or `SIG_DFL` (`0`) / `SIG_IGN` (`1`).
+                fn signal(sig: core::ffi::c_int, handler: usize) -> usize;
+            }
+            signal(13, 0)
+        };
         let rc_bidi = coblang_rt_file_open(
             lsb.as_ptr(),
             lsb.len(),
@@ -585,7 +592,19 @@ fn verify_dead_bidi_pipe_ignores_sigpipe(lsb: &[u8]) {
         );
         assert_eq!(&st, b"10");
         let _ = coblang_rt_file_close(lsb.as_ptr(), lsb.len(), 0, st.as_mut_ptr(), 0);
-        let _ = signal(13, prev);
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                /// Restores the prior POSIX signal disposition for `sig`.
+                ///
+                /// # Arguments
+                ///
+                /// * `sig` - POSIX signal number.
+                /// * `handler` - Prior handler word.
+                fn signal(sig: core::ffi::c_int, handler: usize) -> usize;
+            }
+            let _ = signal(13, prev);
+        }
     }
 }
 

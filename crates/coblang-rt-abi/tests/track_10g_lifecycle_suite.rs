@@ -61,9 +61,9 @@ fn serial_lock() -> MutexGuard<'static, ()> {
 
 #[expect(
     unsafe_code,
-    reason = "POSIX `fopen`/`fclose`/`signal`/`setjmp`/`longjmp` declarations for C-ABI lifecycle tests."
+    reason = "Standard C `fopen`/`fclose`/`signal` declarations for C-ABI lifecycle tests."
 )]
-// SAFETY: Standard C / POSIX library signatures.
+// SAFETY: Standard C library signatures present in both POSIX `libc` and Windows UCRT.
 unsafe extern "C" {
     /// Opens `path` with `mode` returning a C `FILE *`.
     ///
@@ -78,42 +78,63 @@ unsafe extern "C" {
     ///
     /// * `stream` - Open `FILE *`.
     fn fclose(stream: *mut c_void) -> c_int;
-    /// Installs POSIX signal handler.
+    /// Installs C signal handler.
     ///
     /// # Arguments
     ///
     /// * `sig` - Signal number.
     /// * `handler` - Handler address.
     fn signal(sig: c_int, handler: usize) -> usize;
-    /// Saves non-local jump context on `env`.
-    ///
-    /// # Arguments
-    ///
-    /// * `env` - Jump buffer.
-    fn setjmp(env: *mut usize) -> c_int;
-    /// Restores non-local jump context `env` with `val`.
-    ///
-    /// # Arguments
-    ///
-    /// * `env` - Jump buffer.
-    /// * `val` - Non-zero status value.
-    fn longjmp(env: *mut usize, val: c_int) -> !;
 }
 
-/// Bridge callback passed to `cob_enter_exception_check` invoking `longjmp`.
+/// Bridge callback passed to `cob_enter_exception_check` recording `val` into `*env` across Unix and Windows.
 ///
 /// # Arguments
 ///
-/// * `env` - Jump buffer pointer.
-/// * `val` - Non-zero jump status.
+/// * `env` - Pointer to a stack `c_int` / `usize` slot.
+/// * `val` - Non-zero jump status (`1`, `2`, or `4`).
 #[expect(
     unsafe_code,
-    reason = "Invokes `longjmp` on stack `jmp_buf` in C-ABI test."
+    reason = "Writes jump code into stack slot passed via `cob_enter_exception_check`."
 )]
 extern "C" fn test_siglongjmp_bridge(env: *mut c_void, val: c_int) {
-    // SAFETY: `env` points to an active stack `[usize; 64]` `jmp_buf` armed by `setjmp`.
-    unsafe {
-        longjmp(env.cast::<usize>(), val);
+    if !env.is_null() {
+        // SAFETY: `env` points to a valid aligned stack `c_int` or `usize` slot in the caller frame.
+        unsafe {
+            *env.cast::<c_int>() = val;
+        }
+    }
+}
+
+/// Compiles `c_src` into a dynamically loadable shared object `out_dso` (`cc -shared` on Unix, `cl.exe /LD` on MSVC).
+///
+/// # Arguments
+///
+/// * `c_src` - C source file path.
+/// * `out_dso` - Output `.so`/`.dylib`/`.dll` path.
+fn compile_test_c_shared(c_src: &std::path::Path, out_dso: &std::path::Path) -> bool {
+    #[cfg(not(target_env = "msvc"))]
+    {
+        std::process::Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(c_src)
+            .arg("-o")
+            .arg(out_dso)
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(target_env = "msvc")]
+    {
+        let work_dir = out_dso
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::process::Command::new("cl.exe")
+            .current_dir(work_dir)
+            .args(["/nologo", "/MD", "/LD"])
+            .arg(c_src)
+            .arg(format!("/Fe{}", out_dso.display()))
+            .status()
+            .is_ok_and(|s| s.success())
     }
 }
 
@@ -238,25 +259,22 @@ fn run_lifecycle_worker(mode: &str, extra_args: &[&str], cwd: Option<&std::path:
 /// Executes the `"longjmp_checks"` isolated worker modes (`STOP RUN`, `EC-*`, and `SIGSEGV`).
 #[expect(
     unsafe_code,
-    reason = "Executes `setjmp`/`longjmp` exception-check interception tests."
+    reason = "Executes C-ABI exception-check bridge interception tests."
 )]
 fn run_longjmp_checks_worker() {
     with_c_abi_state(|st| st.stop_run_exit_enabled = false);
-    let mut jbuf = [0_usize; 64];
-    // SAFETY: Stack `jbuf` valid across `try_intercept_stop_run_or_fatal`.
+    let mut captured: c_int = 0;
+    // SAFETY: Stack `captured` valid across `try_intercept_stop_run_or_fatal`.
     unsafe {
-        cob_enter_exception_check(jbuf.as_mut_ptr().cast(), Some(test_siglongjmp_bridge));
-        let code = setjmp(jbuf.as_mut_ptr());
-        if code == 0 {
-            try_intercept_stop_run_or_fatal(None);
-        } else {
-            assert_eq!(cob_leave_exception_check(code), 1);
-        }
+        cob_enter_exception_check((&raw mut captured).cast(), Some(test_siglongjmp_bridge));
+        try_intercept_stop_run_or_fatal(None);
+        assert_eq!(cob_leave_exception_check(captured), 1);
     }
     for loc_str in ["", "MOD; PARA; 9"] {
-        // SAFETY: Stack `jbuf` valid across `try_intercept_stop_run_or_fatal`.
+        captured = 0;
+        // SAFETY: Stack `captured` valid across `try_intercept_stop_run_or_fatal`.
         unsafe {
-            cob_enter_exception_check(jbuf.as_mut_ptr().cast(), Some(test_siglongjmp_bridge));
+            cob_enter_exception_check((&raw mut captured).cast(), Some(test_siglongjmp_bridge));
             with_global_runtime(|rt| {
                 rt.exceptions_mut().raise(ExceptionRecord {
                     code: ExceptionCode::EcProgramRecursiveCall,
@@ -270,37 +288,27 @@ fn run_longjmp_checks_worker() {
                 b"libcob: error: synthetic teed error\nlibcob: f.cob:4: error: synthetic loc error\nlibcob: \nplain line\n",
             );
             let _ = std::io::Write::flush(&mut std::io::stderr());
-            let code = setjmp(jbuf.as_mut_ptr());
-            if code == 0 {
-                try_intercept_stop_run_or_fatal(Some(1));
-            } else {
-                assert_eq!(cob_leave_exception_check(code), -1);
-            }
+            try_intercept_stop_run_or_fatal(Some(1));
+            assert_eq!(cob_leave_exception_check(captured), -1);
         }
     }
     // Also exercise `teed_diag == Some(...)` with `jmp_code != 2` (`jmp_code == 1`).
-    // SAFETY: Stack `jbuf` valid across `try_intercept_stop_run_or_fatal`.
+    captured = 0;
+    // SAFETY: Stack `captured` valid across `try_intercept_stop_run_or_fatal`.
     unsafe {
-        cob_enter_exception_check(jbuf.as_mut_ptr().cast(), Some(test_siglongjmp_bridge));
+        cob_enter_exception_check((&raw mut captured).cast(), Some(test_siglongjmp_bridge));
         let _ =
             std::io::Write::write_all(&mut std::io::stderr(), b"libcob: error: non_fatal_jmp\n");
         let _ = std::io::Write::flush(&mut std::io::stderr());
-        let code = setjmp(jbuf.as_mut_ptr());
-        if code == 0 {
-            try_intercept_stop_run_or_fatal(Some(0));
-        } else {
-            assert_eq!(cob_leave_exception_check(code), 1);
-        }
+        try_intercept_stop_run_or_fatal(Some(0));
+        assert_eq!(cob_leave_exception_check(captured), 1);
     }
-    // SAFETY: Stack `jbuf` valid across `cob_sig_handler(11)`.
+    captured = 0;
+    // SAFETY: Stack `captured` valid across `cob_sig_handler(11)`.
     unsafe {
-        cob_enter_exception_check(jbuf.as_mut_ptr().cast(), Some(test_siglongjmp_bridge));
-        let code = setjmp(jbuf.as_mut_ptr());
-        if code == 0 {
-            cob_sig_handler(11);
-        } else {
-            assert_eq!(cob_leave_exception_check(code), -3);
-        }
+        cob_enter_exception_check((&raw mut captured).cast(), Some(test_siglongjmp_bridge));
+        cob_sig_handler(11);
+        assert_eq!(cob_leave_exception_check(captured), -3);
     }
 }
 
@@ -2002,32 +2010,30 @@ fn run_edge_raw_fn_prof_and_dylib_checks(tmp_dir: &std::path::Path) {
 
     let c_src = tmp_dir.join("ext10g.c");
     let noep_src = tmp_dir.join("noep10g.c");
-    let ext_so = tmp_dir.join(if cfg!(target_os = "macos") {
+    let ext_so = tmp_dir.join(if cfg!(windows) {
+        "EXT10G.dll"
+    } else if cfg!(target_os = "macos") {
         "EXT10G.dylib"
     } else {
         "EXT10G.so"
     });
-    let noep_so = tmp_dir.join(if cfg!(target_os = "macos") {
+    let noep_so = tmp_dir.join(if cfg!(windows) {
+        "NOEP10G.dll"
+    } else if cfg!(target_os = "macos") {
         "NOEP10G.dylib"
     } else {
         "NOEP10G.so"
     });
-    let _ = fs::write(&c_src, b"int EXT10G(void) { return 31; }\n");
-    let _ = fs::write(&noep_src, b"int OTHER_ONLY(void) { return 0; }\n");
-    let cc1 = std::process::Command::new("cc")
-        .args(["-shared", "-fPIC"])
-        .arg(&c_src)
-        .arg("-o")
-        .arg(&ext_so)
-        .status()
-        .is_ok_and(|s| s.success());
-    let cc2 = std::process::Command::new("cc")
-        .args(["-shared", "-fPIC"])
-        .arg(&noep_src)
-        .arg("-o")
-        .arg(&noep_so)
-        .status()
-        .is_ok_and(|s| s.success());
+    let _ = fs::write(
+        &c_src,
+        b"#ifdef _WIN32\n__declspec(dllexport)\n#endif\nint EXT10G(void) { return 31; }\n",
+    );
+    let _ = fs::write(
+        &noep_src,
+        b"#ifdef _WIN32\n__declspec(dllexport)\n#endif\nint OTHER_ONLY(void) { return 0; }\n",
+    );
+    let cc1 = compile_test_c_shared(&c_src, &ext_so);
+    let cc2 = compile_test_c_shared(&noep_src, &noep_so);
     if cc1 && cc2 {
         let mut dummy_jb = 0_usize;
         // SAFETY: Serialized under `serial_lock`.
@@ -3739,27 +3745,30 @@ fn verify_cancel_policy_and_dir_call(dir: &std::path::Path, sub_dir: &std::path:
     use coblang_dynload::{CancelOutcome, DynamicModuleRegistry};
 
     let c1 = dir.join("subpol.c");
-    let so1 = sub_dir.join("subpol.so");
+    let so1 = sub_dir.join(if cfg!(windows) {
+        "subpol.dll"
+    } else {
+        "subpol.so"
+    });
     let _ = fs::write(
         &c1,
-        "int __coblang_prog_SUBPOL(void) { return 42; }\nvoid __coblang_cancel_SUBPOL(void) {}\n",
+        "#ifdef _WIN32\n#define T_EXP __declspec(dllexport)\n#else\n#define T_EXP\n#endif\n\
+         T_EXP int __coblang_prog_SUBPOL(void) { return 42; }\n\
+         T_EXP void __coblang_cancel_SUBPOL(void) {}\n",
     );
-    let _ = std::process::Command::new("cc")
-        .args(["-shared", "-fPIC"])
-        .arg(&c1)
-        .arg("-o")
-        .arg(&so1)
-        .status();
+    let _ = compile_test_c_shared(&c1, &so1);
 
     let c2 = dir.join("conly.c");
-    let so2 = sub_dir.join("conly.so");
-    let _ = fs::write(&c2, "int conly(void) { return 7; }\n");
-    let _ = std::process::Command::new("cc")
-        .args(["-shared", "-fPIC"])
-        .arg(&c2)
-        .arg("-o")
-        .arg(&so2)
-        .status();
+    let so2 = sub_dir.join(if cfg!(windows) {
+        "conly.dll"
+    } else {
+        "conly.so"
+    });
+    let _ = fs::write(
+        &c2,
+        "#ifdef _WIN32\n__declspec(dllexport)\n#endif\nint conly(void) { return 7; }\n",
+    );
+    let _ = compile_test_c_shared(&c2, &so2);
 
     let mut reg = DynamicModuleRegistry::new();
     assert_eq!(

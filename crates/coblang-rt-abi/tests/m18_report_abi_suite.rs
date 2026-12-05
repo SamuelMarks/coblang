@@ -24,6 +24,7 @@ use coblang_rt::report_abi::{
 };
 use coblang_rt_core::desc_codec::{RuntimeFieldSpec, encode_field_spec};
 
+#[cfg(unix)]
 #[expect(
     unsafe_code,
     reason = "POSIX `fork`/`waitpid` declarations for testing fatal un-initiated report exit paths."
@@ -39,6 +40,27 @@ unsafe extern "C" {
     /// * `status` - Test `*mut c_int` status argument.
     /// * `options` - Test `c_int` options argument.
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+}
+
+#[cfg(windows)]
+/// Isolated child worker covering fatal `coblang_rt_report_begin_*` `exit(1)` paths on Windows.
+#[test]
+#[ignore = "invoked via --ignored subprocess on Windows"]
+#[expect(
+    unsafe_code,
+    reason = "Exercises fatal M18 C-ABI exit in child process."
+)]
+fn m18_windows_fatal_exit_worker() {
+    reset_report_runtime_state();
+    set_suppress_fatal_exit_for_tests(false);
+    // SAFETY: Static byte slices passed to fatal report entrypoints.
+    unsafe {
+        if std::env::var("M18_FATAL_GEN").as_deref() == Ok("1") {
+            let _ = coblang_rt_report_begin_generate(998, b"R".as_ptr(), 1, 0, b"s:9".as_ptr(), 3);
+        } else {
+            let _ = coblang_rt_report_begin_terminate(998, b"R".as_ptr(), 1, b"s:9".as_ptr(), 3);
+        }
+    }
 }
 
 /// Serializes tests that mutate process-global M18 report and file-I/O state.
@@ -296,14 +318,18 @@ fn m18_lifecycle_transitions_and_fatal_exit() {
 
 /// Verifies forked child `std::process::exit(1)` paths when `suppress_fatal_exit` is disabled.
 #[test]
-#[expect(
-    unsafe_code,
-    reason = "Tests forked fatal exit paths on un-initiated reports."
+#[cfg_attr(
+    unix,
+    expect(
+        unsafe_code,
+        reason = "Tests forked fatal exit paths on un-initiated reports."
+    )
 )]
 fn m18_forked_fatal_exit_paths() {
     let _g = lock_m18();
     reset_report_runtime_state();
     set_suppress_fatal_exit_for_tests(false);
+    #[cfg(unix)]
     for is_gen in [true, false] {
         // SAFETY: Immediate exit in forked child flushes profraw cleanly.
         unsafe {
@@ -332,6 +358,23 @@ fn m18_forked_fatal_exit_paths() {
             }
             let mut st: c_int = 0;
             let _ = waitpid(pid, &raw mut st, 0);
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = c_int::default();
+        for flag in ["1", "0"] {
+            let st = std::process::Command::new(&exe)
+                .env("M18_FATAL_GEN", flag)
+                .args([
+                    "--test-threads=1",
+                    "--ignored",
+                    "--exact",
+                    "m18_windows_fatal_exit_worker",
+                    "--nocapture",
+                ])
+                .status();
+            assert!(st.is_ok_and(|s| !s.success()));
         }
     }
     set_suppress_fatal_exit_for_tests(true);

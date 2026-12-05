@@ -455,8 +455,9 @@ fn capabilities_and_subprocess_coverage() -> Result<()> {
         shared: false,
         output: String::from("ok.o"),
     };
+    let host_cc = coblang_test_runner::process::default_host_c_compiler();
     assert_eq!(
-        compile_c_companion(&cc_obj, &tmp, Path::new("clang"), 10_000, "c1")?,
+        compile_c_companion(&cc_obj, &tmp, &host_cc, 10_000, "c1")?,
         None
     );
     let cc_so = CompileCSpec {
@@ -465,7 +466,7 @@ fn capabilities_and_subprocess_coverage() -> Result<()> {
         output: String::from("libok.dylib"),
     };
     assert_eq!(
-        compile_c_companion(&cc_so, &tmp, Path::new("clang"), 10_000, "c2")?,
+        compile_c_companion(&cc_so, &tmp, &host_cc, 10_000, "c2")?,
         None
     );
     let cc_bad = CompileCSpec {
@@ -473,7 +474,7 @@ fn capabilities_and_subprocess_coverage() -> Result<()> {
         shared: false,
         output: String::from("bad.o"),
     };
-    assert!(compile_c_companion(&cc_bad, &tmp, Path::new("clang"), 10_000, "c3")?.is_some());
+    assert!(compile_c_companion(&cc_bad, &tmp, &host_cc, 10_000, "c3")?.is_some());
 
     let slow_cc = tmp.join("slow_cc.sh");
     std::fs::write(&slow_cc, "#!/bin/sh\u{000a}sleep 5\u{000a}")?;
@@ -484,14 +485,16 @@ fn capabilities_and_subprocess_coverage() -> Result<()> {
     Ok(())
 }
 
-/// Builds a mock compiler shell script used to exercise every canary scenario deterministically.
+/// Builds a mock compiler used to exercise every canary scenario deterministically.
 ///
 /// # Arguments
 ///
 /// * `dir` - Test `&Path` dir argument.
 fn write_mock_compiler(dir: &Path) -> Result<(PathBuf, PathBuf)> {
-    let comp = dir.join("mock-coblang.sh");
-    let script = r#"#!/bin/sh
+    #[cfg(not(windows))]
+    let comp = {
+        let comp = dir.join("mock-coblang.sh");
+        let script = r#"#!/bin/sh
 MODE=exe; OUT=a.out; SRC=
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -525,8 +528,13 @@ esac
 chmod +x "$OUT"
 exit 0
 "#;
-    std::fs::write(&comp, script)?;
-    mark_exec_permissions(&comp)?;
+        std::fs::write(&comp, script)?;
+        mark_exec_permissions(&comp)?;
+        comp
+    };
+
+    #[cfg(windows)]
+    let comp = build_windows_mock_compiler_exe(dir)?;
 
     let cobcrun = dir.join("mock-cobcrun.sh");
     let cr_script = r#"#!/bin/sh
@@ -537,11 +545,100 @@ echo "MOD:$1:$2"
     Ok((comp, cobcrun))
 }
 
+/// Compiles native `crash_helper.exe` and `mock-coblang.exe` on Windows so `__fastfail` (`0xC0000409`)
+/// crash canaries report genuine NTSTATUS termination signals.
+///
+/// # Arguments
+///
+/// * `dir` - Scratch directory receiving `.c`, `.obj`, and `.exe` files.
+#[cfg(windows)]
+fn build_windows_mock_compiler_exe(dir: &Path) -> Result<PathBuf> {
+    let crash_c = dir.join("crash_helper.c");
+    let crash_exe = dir.join("crash_helper.exe");
+    std::fs::write(
+        &crash_c,
+        "#include <intrin.h>\nint main(void) { __fastfail(7); return 0; }\n",
+    )?;
+    let st_crash = Command::new("cl.exe")
+        .arg("/nologo")
+        .arg(&crash_c)
+        .arg(format!("/Fo{}", dir.join("crash_helper.obj").display()))
+        .arg(format!("/Fe{}", crash_exe.display()))
+        .status()?;
+    assert!(st_crash.success());
+
+    let crash_escaped = crash_exe.to_string_lossy().replace('\\', "\\\\");
+    let mock_c = dir.join("mock_coblang.c");
+    let comp = dir.join("mock-coblang.exe");
+    let c_src = format!(
+        r##"#define _CRT_SECURE_NO_WARNINGS
+#include <stdio.h>
+#include <string.h>
+#include <windows.h>
+#include <intrin.h>
+
+int main(int argc, char **argv) {{
+    int mode = 0;
+    char const *out = "a.out";
+    char const *src = NULL;
+    for (int i = 1; i < argc; ++i) {{
+        char const *a = argv[i];
+        if (strcmp(a, "-fsyntax-only") == 0) mode = 1;
+        else if (strcmp(a, "-E") == 0 || strcmp(a, "-S") == 0 || strcmp(a, "-emit-llvm") == 0 ||
+                 strcmp(a, "-c") == 0 || strcmp(a, "-m") == 0 || strcmp(a, "-shared") == 0) mode = 2;
+        else if (strcmp(a, "-o") == 0 && i + 1 < argc) out = argv[++i];
+        else if ((strcmp(a, "-I") == 0 || strcmp(a, "-L") == 0 || strcmp(a, "-l") == 0 ||
+                  strcmp(a, "-ext") == 0 || strcmp(a, "-copyext") == 0 || strcmp(a, "-dialect") == 0) && i + 1 < argc) ++i;
+        else if (a[0] == '-') {{}}
+        else if (!src) src = a;
+    }}
+    char body[8192] = {{0}};
+    if (src) {{
+        FILE *fp = fopen(src, "rb");
+        if (fp) {{ fread(body, 1, sizeof(body) - 1, fp); fclose(fp); }}
+    }}
+    if (strstr(body, "TRIGGER_TIMEOUT_COMPILE")) {{ Sleep(15000); return 0; }}
+    if (strstr(body, "TRIGGER_CRASH_COMPILE")) {{ __fastfail(7); }}
+    if (strstr(body, "TRIGGER_UNIMPL")) {{ fprintf(stderr, "UNIMPLEMENTED\n"); return 78; }}
+    if (strstr(body, "TRIGGER_SILENT_FAIL")) {{ return 1; }}
+    if (strstr(body, "TRIGGER_SYNTAX_ERR")) {{ fprintf(stderr, "%s:2:5: error: invalid verb\n", src ? src : ""); return 1; }}
+    if (mode != 0) {{
+        FILE *fo = fopen(out, "wb");
+        if (fo) fclose(fo);
+        return 0;
+    }}
+    if (strstr(body, "TRIGGER_RUNTIME_CRASH")) {{
+        CopyFileA("{crash_escaped}", out, FALSE);
+        return 0;
+    }}
+    FILE *fo = fopen(out, "wb");
+    if (fo) {{
+        if (strstr(body, "TRIGGER_RUNTIME_LOOP")) fprintf(fo, "#!/bin/sh\nsleep 5\n");
+        else if (strstr(body, "TRIGGER_FILE_ENV")) fprintf(fo, "#!/bin/sh\nread INP\necho \"GOT:$INP:$MY_VAR\"\necho WRITTEN > \"$DD_OUT\"\n");
+        else fprintf(fo, "#!/bin/sh\necho \"HELLO CANARY\"\n");
+        fclose(fo);
+    }}
+    return 0;
+}}
+"##
+    );
+    std::fs::write(&mock_c, c_src)?;
+    let st_comp = Command::new("cl.exe")
+        .arg("/nologo")
+        .arg(&mock_c)
+        .arg(format!("/Fo{}", dir.join("mock_coblang.obj").display()))
+        .arg(format!("/Fe{}", comp.display()))
+        .status()?;
+    assert!(st_comp.success());
+    Ok(comp)
+}
+
 /// Marks `path` executable (`0o755`) on Unix hosts (no-op on Windows).
 ///
 /// # Arguments
 ///
 /// * `path` - Script or binary path.
+#[allow(clippy::unnecessary_wraps)]
 fn mark_exec_permissions(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -574,7 +671,7 @@ fn canary_suite_end_to_end_and_real_cobc_oracle() -> Result<()> {
         },
         sandbox_root: tmp.join("sbx"),
         sandbox_retention: SandboxRetention::PreserveOnFailure,
-        c_compiler: PathBuf::from("clang"),
+        c_compiler: coblang_test_runner::process::default_host_c_compiler(),
         capabilities: HostCapabilities::detect_host(),
         jobs: 4,
     };
@@ -606,6 +703,7 @@ fn canary_suite_end_to_end_and_real_cobc_oracle() -> Result<()> {
     exercise_driver_cli_builder();
     exercise_scaffold_engine_branches(&tmp)?;
     exercise_external_mismatch_branches(&cfg)?;
+    #[cfg(unix)]
     exercise_real_cobc_oracle(&tmp)?;
     write_committed_canary_bundle()?;
 
@@ -993,7 +1091,7 @@ fn exercise_scaffold_engine_branches(tmp: &Path) -> Result<()> {
         backend: CompilerBackend::InProcessScaffold,
         sandbox_root: tmp.join("sbx"),
         sandbox_retention: SandboxRetention::CleanAlways,
-        c_compiler: PathBuf::from("clang"),
+        c_compiler: coblang_test_runner::process::default_host_c_compiler(),
         capabilities: HostCapabilities::detect_host(),
         jobs: 1,
     };
@@ -1203,6 +1301,19 @@ fn exercise_cobcrun_path_fallback(ext_cfg: &RunnerConfig) -> Result<()> {
     if let CompilerBackend::External { cobcrun_bin, .. } = &mut no_cr_cfg.backend {
         *cobcrun_bin = None;
     }
+    #[cfg(windows)]
+    let cr_env = {
+        let cr_dir = ext_cfg.sandbox_root.join("mock_cr_path_bin");
+        std::fs::create_dir_all(&cr_dir)?;
+        std::fs::write(cr_dir.join("cobcrun.cmd"), "@echo cobcrun mock 1.0\r\n")?;
+        let base_path = std::env::var("PATH").unwrap_or_default();
+        vec![(
+            String::from("PATH"),
+            format!("{};{base_path}", cr_dir.display()),
+        )]
+    };
+    #[cfg(not(windows))]
+    let cr_env = Vec::new();
     let cr_default = simple_canary(
         "canary/cr-path",
         "OK",
@@ -1214,7 +1325,7 @@ fn exercise_cobcrun_path_fallback(ext_cfg: &RunnerConfig) -> Result<()> {
             via_cobcrun: true,
             args: Vec::new(),
             stdin: Vec::new(),
-            env: Vec::new(),
+            env: cr_env,
             expected_exit_code: 0,
             stdout: OutputMatcher::Regex(String::from("cobcrun")),
             stderr: OutputMatcher::Ignore,
@@ -1234,6 +1345,7 @@ fn exercise_cobcrun_path_fallback(ext_cfg: &RunnerConfig) -> Result<()> {
 /// # Arguments
 ///
 /// * `tmp` - Test `&Path` tmp argument.
+#[cfg(unix)]
 fn exercise_real_cobc_oracle(tmp: &Path) -> Result<()> {
     let cobol_hello = concat!(
         "IDENTIFICATION DIVISION.
@@ -1277,7 +1389,7 @@ fn exercise_real_cobc_oracle(tmp: &Path) -> Result<()> {
         backend: resolve_oracle_backend(Some("cobc"))?,
         sandbox_root: tmp.join("oracle-sbx"),
         sandbox_retention: SandboxRetention::CleanAlways,
-        c_compiler: PathBuf::from("clang"),
+        c_compiler: coblang_test_runner::process::default_host_c_compiler(),
         capabilities: HostCapabilities::detect_host(),
         jobs: 1,
     };
@@ -1742,7 +1854,7 @@ fn coblang_compiled_backend_coverage() -> Result<()> {
         },
         sandbox_root: tmp.clone(),
         sandbox_retention: SandboxRetention::CleanAlways,
-        c_compiler: PathBuf::from("clang"),
+        c_compiler: coblang_test_runner::process::default_host_c_compiler(),
         capabilities: HostCapabilities::detect_host(),
         jobs: 1,
     };
@@ -1811,7 +1923,7 @@ fn inprocess_backend_missing_bin_and_bounded_pipe_coverage() -> Result<()> {
         backend: CompilerBackend::InProcessCompiler,
         sandbox_root: tmp.clone(),
         sandbox_retention: SandboxRetention::CleanAlways,
-        c_compiler: PathBuf::from("clang"),
+        c_compiler: coblang_test_runner::process::default_host_c_compiler(),
         capabilities: HostCapabilities::detect_host(),
         jobs: 1,
     };
@@ -1887,6 +1999,51 @@ fn inprocess_backend_missing_bin_and_bounded_pipe_coverage() -> Result<()> {
     Ok(())
 }
 
+/// Verifies `resolve_run_command` resolves `./prog_ext_test` to `prog_ext_test.exe` on Windows.
+#[cfg(windows)]
+#[test]
+fn windows_exe_extension_fallback_coverage() -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("coblang-win-ext-fb-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+    let inproc_cfg = RunnerConfig {
+        backend: CompilerBackend::InProcessCompiler,
+        sandbox_root: tmp.clone(),
+        sandbox_retention: SandboxRetention::CleanAlways,
+        c_compiler: coblang_test_runner::process::default_host_c_compiler(),
+        capabilities: HostCapabilities::detect_host(),
+        jobs: 1,
+    };
+    let mut with_exe_m = simple_canary(
+        "comp/with_exe_ext",
+        "OK",
+        None,
+        Vec::new(),
+        None,
+        vec![TestStep::RunBinary(RunBinarySpec {
+            target: String::from("./prog_ext_test"),
+            via_cobcrun: false,
+            args: Vec::new(),
+            stdin: Vec::new(),
+            env: Vec::new(),
+            expected_exit_code: 0,
+            stdout: OutputMatcher::Ignore,
+            stderr: OutputMatcher::Ignore,
+            expected_files: Vec::new(),
+            timeout_ms: 5_000,
+        })],
+    );
+    with_exe_m.files.push(WorkspaceFile {
+        relative_path: String::from("prog_ext_test.exe"),
+        contents: b"#!/bin/sh\nexit 0\n".to_vec(),
+    });
+    assert_eq!(
+        execute_single_test(&with_exe_m, &inproc_cfg, 6)?.outcome,
+        TestOutcome::Pass
+    );
+    std::fs::remove_dir_all(&tmp)?;
+    Ok(())
+}
+
 /// Verifies [`coblang_test_runner::engine::locate_cobcrun_shim`] across missing, parent, and direct shim paths.
 #[test]
 fn locate_cobcrun_shim_paths_coverage() -> Result<()> {
@@ -1894,30 +2051,35 @@ fn locate_cobcrun_shim_paths_coverage() -> Result<()> {
     let _ = std::fs::remove_dir_all(&tmp);
     let shim_sub = tmp.join("deps");
     std::fs::create_dir_all(&shim_sub)?;
+    let shim_name = if cfg!(windows) {
+        "cobcrun-shim.exe"
+    } else {
+        "cobcrun-shim"
+    };
 
     assert_eq!(
         coblang_test_runner::engine::locate_cobcrun_shim(None),
-        PathBuf::from("cobcrun-shim")
+        PathBuf::from(shim_name)
     );
     assert_eq!(
         coblang_test_runner::engine::locate_cobcrun_shim(Some(Path::new("/"))),
-        PathBuf::from("cobcrun-shim")
+        PathBuf::from(shim_name)
     );
     assert_eq!(
         coblang_test_runner::engine::locate_cobcrun_shim(Some(Path::new("/single_level"))),
-        PathBuf::from("cobcrun-shim")
+        PathBuf::from(shim_name)
     );
     assert_eq!(
         coblang_test_runner::engine::locate_cobcrun_shim(Some(&shim_sub.join("runner"))),
-        PathBuf::from("cobcrun-shim")
+        PathBuf::from(shim_name)
     );
-    let up_shim = tmp.join("cobcrun-shim");
+    let up_shim = tmp.join(shim_name);
     std::fs::write(&up_shim, b"")?;
     assert_eq!(
         coblang_test_runner::engine::locate_cobcrun_shim(Some(&shim_sub.join("runner"))),
         up_shim
     );
-    let direct_shim = shim_sub.join("cobcrun-shim");
+    let direct_shim = shim_sub.join(shim_name);
     std::fs::write(&direct_shim, b"")?;
     assert_eq!(
         coblang_test_runner::engine::locate_cobcrun_shim(Some(&shim_sub.join("runner"))),
@@ -2000,6 +2162,18 @@ fn run_pty_command_with_timeout_coverage() -> Result<()> {
     };
     assert!(run_command_with_timeout(&bad_spec, "pty/bad").is_err());
 
+    let host_os = if cfg!(windows) {
+        coblang_common::TargetOsFamily::Windows
+    } else {
+        coblang_common::TargetOsFamily::Linux
+    };
+    let sh_bin = coblang_test_runner::shell_driver::resolve_posix_shell_from(
+        std::env::var("COBLANG_SH_BIN").ok().as_deref(),
+        std::env::var_os("PATH").as_deref(),
+        host_os,
+        &Path::is_file,
+    );
+
     // 2. Interactive PTY child: emits prompt, waits for operator reply, exits 0; also exercises non-empty stdin_bytes & env.
     let args_ok = vec![
         String::from("-c"),
@@ -2008,7 +2182,7 @@ fn run_pty_command_with_timeout_coverage() -> Result<()> {
         ),
     ];
     let ok_spec = CommandSpec {
-        program: Path::new("/bin/sh"),
+        program: &sh_bin,
         args: &args_ok,
         cwd: &tmp,
         env: &[(String::from("PTY_EXTRA"), String::from("1"))],
@@ -2026,7 +2200,7 @@ fn run_pty_command_with_timeout_coverage() -> Result<()> {
         String::from("printf 'TIMEOUT TEST'; sleep 8"),
     ];
     let to_spec = CommandSpec {
-        program: Path::new("/bin/sh"),
+        program: &sh_bin,
         args: &args_to,
         cwd: &tmp,
         env: &[],
@@ -2052,7 +2226,7 @@ fn engine_gcobol_inproc_flavor_coverage() -> Result<()> {
         backend: CompilerBackend::InProcessCompiler,
         sandbox_root: tmp.join("sbx_inproc"),
         sandbox_retention: SandboxRetention::CleanAlways,
-        c_compiler: PathBuf::from("clang"),
+        c_compiler: coblang_test_runner::process::default_host_c_compiler(),
         capabilities: HostCapabilities::detect_host(),
         jobs: 1,
     };
@@ -2099,7 +2273,7 @@ fn engine_shell_redirection_branches_coverage() -> Result<()> {
         },
         sandbox_root: tmp.join("sbx_ext"),
         sandbox_retention: SandboxRetention::CleanAlways,
-        c_compiler: PathBuf::from("clang"),
+        c_compiler: coblang_test_runner::process::default_host_c_compiler(),
         capabilities: HostCapabilities::detect_host(),
         jobs: 1,
     };
@@ -2298,14 +2472,32 @@ fn windows_msvc_crash_and_c_companion_helpers() {
         CCompilerFlavor::MsvcCl,
         Path::new("C:\\inc"),
         Some(Path::new("C:\\rt")),
+        &[String::from("helper_fn")],
         TargetOsFamily::Windows,
     );
-    assert!(cl_dll.iter().any(|a| a == "/LD") && cl_dll.iter().any(|a| a == "coblang_rt.dll.lib"));
+    assert!(
+        cl_dll.iter().any(|a| a == "/LD")
+            && cl_dll.iter().any(|a| a == "coblang_rt.dll.lib")
+            && cl_dll.iter().any(|a| a == "/EXPORT:helper_fn")
+    );
+    let cl_dll_export_only = build_c_companion_args(
+        &dll_spec,
+        CCompilerFlavor::MsvcCl,
+        Path::new("C:\\inc"),
+        None,
+        &[String::from("helper_fn")],
+        TargetOsFamily::Windows,
+    );
+    assert!(
+        cl_dll_export_only.iter().any(|a| a == "/link")
+            && cl_dll_export_only.iter().any(|a| a == "/EXPORT:helper_fn")
+    );
     let cl_dll_no_rt = build_c_companion_args(
         &dll_spec,
         CCompilerFlavor::ClangCl,
         Path::new("C:\\inc"),
         None,
+        &[],
         TargetOsFamily::Windows,
     );
     assert!(!cl_dll_no_rt.iter().any(|a| a == "/link"));
@@ -2314,6 +2506,7 @@ fn windows_msvc_crash_and_c_companion_helpers() {
         CCompilerFlavor::MsvcCl,
         Path::new("C:\\inc"),
         None,
+        &[],
         TargetOsFamily::Windows,
     );
     assert!(cl_obj.iter().any(|a| a == "/c") && cl_obj.iter().any(|a| a == "/Fohelper.obj"));
@@ -2322,9 +2515,22 @@ fn windows_msvc_crash_and_c_companion_helpers() {
         CCompilerFlavor::PosixCc,
         Path::new("/inc"),
         None,
+        &[],
         TargetOsFamily::Linux,
     );
     assert!(!cc_linux.iter().any(|a| a.contains("dynamic_lookup")));
+}
+
+/// Verifies `extract_c_top_level_function_names` across prototypes, function pointers, `DllMain`, and nested parens.
+#[test]
+fn extract_c_top_level_function_names_all_branches() {
+    let c_fns = coblang_test_runner::process::extract_c_top_level_function_names(
+        "(anon);\nint proto(void);\nvoid (*fp)(void);\nint DllMain(void) { return 1; }\nint spaced (void) { return 0; }\nint real_fn_1(int (x)) { if (x) { return 1; } return 0; }\nint unclosed(",
+    );
+    assert_eq!(
+        c_fns,
+        vec![String::from("spaced"), String::from("real_fn_1")]
+    );
 }
 
 /// Exercises Windows POSIX shell discovery, DLL runtime staging, `.exe` shim lookup, and `.at` preamble/env generation.

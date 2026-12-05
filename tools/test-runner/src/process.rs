@@ -43,7 +43,49 @@ pub struct CommandSpec<'a> {
     pub use_pty: bool,
 }
 
-/// Executes a child command in its own Unix process group with bounded wall-clock timeout.
+/// Resolves `(effective_program, effective_args)` on Windows, transparently routing `#!`
+/// POSIX shell scripts through [`crate::shell_driver::resolve_host_posix_shell`].
+///
+/// # Arguments
+///
+/// * `spec` - Subprocess launch specification.
+#[cfg(windows)]
+fn resolve_windows_command_target(spec: &CommandSpec<'_>) -> (std::path::PathBuf, Vec<String>) {
+    let resolved_file = if spec.program.is_absolute() {
+        spec.program.to_path_buf()
+    } else {
+        spec.cwd.join(spec.program)
+    };
+    let is_shebang = File::open(&resolved_file)
+        .and_then(|mut f| {
+            let mut magic = [0_u8; 2];
+            f.read_exact(&mut magic).map(|()| magic == *b"#!")
+        })
+        .unwrap_or(false);
+    if is_shebang {
+        let mut sh_args = Vec::with_capacity(spec.args.len() + 1);
+        sh_args.push(resolved_file.to_string_lossy().into_owned());
+        sh_args.extend_from_slice(spec.args);
+        (crate::shell_driver::resolve_host_posix_shell(), sh_args)
+    } else {
+        (spec.program.to_path_buf(), spec.args.to_vec())
+    }
+}
+
+/// Returns the default host C compiler executable name (`"cl.exe"` on Windows MSVC, `"clang"` on Unix).
+#[must_use]
+pub fn default_host_c_compiler() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        std::path::PathBuf::from("cl.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::PathBuf::from("clang")
+    }
+}
+
+/// Executes a child command in its own Unix process group / Win32 Job Object with bounded wall-clock timeout.
 ///
 /// # Arguments
 ///
@@ -62,8 +104,15 @@ pub fn run_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
     } else {
         Stdio::piped()
     };
-    let mut cmd = Command::new(spec.program);
-    cmd.args(spec.args)
+    #[cfg(windows)]
+    let (eff_prog, eff_args) = resolve_windows_command_target(spec);
+    #[cfg(windows)]
+    let (prog_ref, args_ref): (&Path, &[String]) = (&eff_prog, &eff_args);
+    #[cfg(not(windows))]
+    let (prog_ref, args_ref): (&Path, &[String]) = (spec.program, spec.args);
+
+    let mut cmd = Command::new(prog_ref);
+    cmd.args(args_ref)
         .current_dir(spec.cwd)
         .stdin(stdin_cfg)
         .stdout(Stdio::piped())
@@ -235,6 +284,71 @@ pub fn detect_test_c_compiler_flavor(c_compiler: &Path) -> CCompilerFlavor {
     }
 }
 
+/// Scans backward and forward around `'('` at `open_paren` in `c_src` to extract `(fn_name, has_body_brace)`.
+///
+/// # Arguments
+///
+/// * `c_src` - C source text.
+/// * `open_paren` - Byte offset of a top-level `'('` token.
+#[must_use]
+fn scan_c_fn_header_at_paren(c_src: &str, open_paren: usize) -> Option<(&str, bool)> {
+    let bytes = c_src.as_bytes();
+    let trimmed_before = c_src
+        .get(..open_paren)?
+        .trim_end_matches(|c: char| c.is_ascii_whitespace());
+    let ident_len = trimmed_before
+        .bytes()
+        .rev()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        .count();
+    let ident = trimmed_before
+        .get(trimmed_before.len() - ident_len..)
+        .filter(|s| !s.is_empty())?;
+    let mut paren_depth = 1_usize;
+    let mut j = open_paren + 1;
+    while paren_depth > 0 {
+        let ch = *bytes.get(j)?;
+        if ch == b'(' {
+            paren_depth += 1;
+        } else if ch == b')' {
+            paren_depth -= 1;
+        }
+        j += 1;
+    }
+    while bytes.get(j).is_some_and(u8::is_ascii_whitespace) {
+        j += 1;
+    }
+    Some((ident, bytes.get(j) == Some(&b'{')))
+}
+
+/// Extracts top-level C function identifiers (`name(...) {`) from `c_src` for MSVC `/EXPORT:` flags.
+///
+/// # Arguments
+///
+/// * `c_src` - C source text.
+#[must_use]
+pub fn extract_c_top_level_function_names(c_src: &str) -> Vec<String> {
+    let bytes = c_src.as_bytes();
+    let mut names = Vec::new();
+    let mut depth = 0_usize;
+    let mut i = 0_usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'{' {
+            depth = depth.saturating_add(1);
+        } else if b == b'}' {
+            depth = depth.saturating_sub(1);
+        } else if b == b'('
+            && depth == 0
+            && let Some((ident, true)) = scan_c_fn_header_at_paren(c_src, i)
+            && ident != "DllMain"
+        {
+            names.push(String::from(ident));
+        }
+        i += 1;
+    }
+    names
+}
+
 /// Builds command-line arguments for compiling a companion C test source or shared library.
 ///
 /// # Arguments
@@ -243,6 +357,7 @@ pub fn detect_test_c_compiler_flavor(c_compiler: &Path) -> CCompilerFlavor {
 /// * `flavor` - Detected [`CCompilerFlavor`].
 /// * `include_dir` - Directory containing `libcob.h`.
 /// * `rt_lib_dir` - Optional directory containing `coblang_rt.dll.lib` for MSVC `/LD` DLL links.
+/// * `exported_fns` - Explicit `/EXPORT:` symbol names for MSVC `/LD` DLL links.
 /// * `host_os` - Target [`TargetOsFamily`].
 #[must_use]
 pub fn build_c_companion_args(
@@ -250,6 +365,7 @@ pub fn build_c_companion_args(
     flavor: CCompilerFlavor,
     include_dir: &Path,
     rt_lib_dir: Option<&Path>,
+    exported_fns: &[String],
     host_os: TargetOsFamily,
 ) -> Vec<String> {
     match flavor {
@@ -266,10 +382,15 @@ pub fn build_c_companion_args(
             if spec.shared {
                 args.push(String::from("/LD"));
                 args.push(format!("/Fe{}", spec.output));
-                if let Some(rt_dir) = rt_lib_dir {
+                if rt_lib_dir.is_some() || !exported_fns.is_empty() {
                     args.push(String::from("/link"));
-                    args.push(format!("/LIBPATH:{}", rt_dir.display()));
-                    args.push(String::from("coblang_rt.dll.lib"));
+                    if let Some(rt_dir) = rt_lib_dir {
+                        args.push(format!("/LIBPATH:{}", rt_dir.display()));
+                        args.push(String::from("coblang_rt.dll.lib"));
+                    }
+                    for sym in exported_fns {
+                        args.push(format!("/EXPORT:{sym}"));
+                    }
                 }
             } else {
                 args.push(String::from("/c"));
@@ -278,6 +399,7 @@ pub fn build_c_companion_args(
             args
         }
         CCompilerFlavor::PosixCc => {
+            let _ = exported_fns;
             let mut args = vec![String::from("-std=gnu17")];
             if spec.shared {
                 args.push(String::from("-shared"));
@@ -325,12 +447,20 @@ pub fn compile_c_companion(
         "/../../crates/coblang-rt-abi/include"
     ));
     let flavor = detect_test_c_compiler_flavor(c_compiler);
-    let rt_dir = std::env::var_os("COBLANG_RT_LIB_DIR").map(std::path::PathBuf::from);
+    let rt_dir = crate::shell_driver::detect_workspace_runtime_lib_dir();
+    let mut exports = Vec::new();
+    if spec.shared {
+        for src in &spec.sources {
+            let text = std::fs::read_to_string(sandbox.join(src)).unwrap_or_default();
+            exports.extend(extract_c_top_level_function_names(&text));
+        }
+    }
     let args = build_c_companion_args(
         spec,
         flavor,
         inc_dir,
         rt_dir.as_deref(),
+        &exports,
         crate::HOST_OS_FAMILY,
     );
 
@@ -621,7 +751,7 @@ fn run_pty_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
     };
     #[cfg(windows)]
     let (mut pty_in, mut pty_out, child_in, child_out, _conpty_guard) = {
-        let mut session = coblang_dynload::open_conpty_session(25, 80, test_id)?;
+        let session = coblang_dynload::open_conpty_session(25, 80, test_id)?;
         let host_in = session.host_input.try_clone()?;
         let host_out = session.host_output.try_clone()?;
         let c_in = Stdio::from(session.child_stdin.try_clone()?);
@@ -629,8 +759,15 @@ fn run_pty_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
         (host_in, host_out, c_in, c_out, session)
     };
 
-    let mut cmd = Command::new(spec.program);
-    cmd.args(spec.args)
+    #[cfg(windows)]
+    let (eff_prog, eff_args) = resolve_windows_command_target(spec);
+    #[cfg(windows)]
+    let (prog_ref, args_ref): (&Path, &[String]) = (&eff_prog, &eff_args);
+    #[cfg(not(windows))]
+    let (prog_ref, args_ref): (&Path, &[String]) = (spec.program, spec.args);
+
+    let mut cmd = Command::new(prog_ref);
+    cmd.args(args_ref)
         .current_dir(spec.cwd)
         .stdin(child_in)
         .stdout(child_out)

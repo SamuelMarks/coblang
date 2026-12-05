@@ -15,18 +15,19 @@ use coblang_mlir_ffi::llvm_c::comdat::{
 };
 use coblang_mlir_ffi::llvm_c::core::{
     LLVMAddAttributeAtIndex, LLVMAttributeFunctionIndex, LLVMContextCreate, LLVMContextDispose,
-    LLVMCreateEnumAttribute, LLVMDisposeMemoryBuffer, LLVMDisposeMessage, LLVMDisposeModule,
-    LLVMGetBufferSize, LLVMGetBufferStart, LLVMGetEnumAttributeKindForName, LLVMGetFirstFunction,
+    LLVMContextSetDiagnosticHandler, LLVMCreateEnumAttribute, LLVMDisposeMemoryBuffer,
+    LLVMDisposeMessage, LLVMDisposeModule, LLVMGetBufferSize, LLVMGetBufferStart,
+    LLVMGetDiagInfoDescription, LLVMGetEnumAttributeKindForName, LLVMGetFirstFunction,
     LLVMGetFirstGlobal, LLVMGetModuleContext, LLVMGetNextFunction, LLVMGetNextGlobal,
-    LLVMGetValueName2, LLVMIsDeclaration, LLVMIsGlobalConstant, LLVMPrintModuleToString,
-    LLVMSetDLLStorageClass, LLVMSetDataLayout, LLVMSetLinkage, LLVMSetTarget,
-    LLVMSetUnnamedAddress, coblang_llvm_set_dso_local,
+    LLVMGetValueName2, LLVMIsDeclaration, LLVMIsGlobalConstant, LLVMModuleCreateWithNameInContext,
+    LLVMPrintModuleToString, LLVMSetDLLStorageClass, LLVMSetDataLayout, LLVMSetLinkage,
+    LLVMSetModuleInlineAsm2, LLVMSetTarget, LLVMSetUnnamedAddress, coblang_llvm_set_dso_local,
 };
 use coblang_mlir_ffi::llvm_c::error_handling::{
     LLVMDisposeErrorMessage, LLVMErrorRef, LLVMGetErrorMessage,
 };
 use coblang_mlir_ffi::llvm_c::prelude::{
-    LLVMContextRef, LLVMMemoryBufferRef, LLVMModuleRef, LLVMValueRef,
+    LLVMContextRef, LLVMDiagnosticInfoRef, LLVMMemoryBufferRef, LLVMModuleRef, LLVMValueRef,
 };
 use coblang_mlir_ffi::llvm_c::target::{
     LLVMCopyStringRepOfTargetData, LLVMDisposeTargetData, coblang_llvm_initialize_all_targets,
@@ -680,6 +681,81 @@ pub fn emit_target_object(
     opt: OptimizationLevel,
 ) -> Result<CompiledObjectArtifact> {
     emit_target_object_with_options(module, triple, opt, &CodegenEmissionOptions::default())
+}
+
+/// LLVM context diagnostic callback recording assembly/MC diagnostics into `ctx_ptr` (`*mut Option<String>`).
+///
+/// # Arguments
+///
+/// * `diag_info` - Borrowed `LLVMDiagnosticInfoRef` supplied by LLVM's `MCContext`.
+/// * `ctx_ptr` - Non-null pointer to stack `Option<String>` diagnostic slot.
+///
+/// # Safety
+///
+/// `diag_info` must be a valid `LLVMDiagnosticInfoRef` and `ctx_ptr` must point to a live `Option<String>`.
+#[expect(
+    unsafe_code,
+    reason = "Audited `LLVMDiagnosticHandler` callback capturing `MCAsmParser` diagnostic text."
+)]
+unsafe extern "C" fn capture_llvm_context_diagnostic(
+    diag_info: LLVMDiagnosticInfoRef,
+    ctx_ptr: *mut core::ffi::c_void,
+) {
+    // SAFETY: `diag_info` is supplied by LLVM and `ctx_ptr` points to `diag_slot` in `assemble_inline_asm_to_object`.
+    unsafe {
+        let msg = consume_llvm_error_message(LLVMGetDiagInfoDescription(diag_info));
+        *ctx_ptr.cast::<Option<String>>() = Some(msg);
+    }
+}
+
+/// Assembles standalone `.s` / `.asm` text into a native relocatable object file via LLVM's integrated MC assembler.
+///
+/// # Arguments
+///
+/// * `asm_source` - Standalone assembly text (`.s` or `.asm`).
+/// * `triple` - Target triple string (e.g. `"x86_64-pc-windows-msvc"`).
+/// * `opt` - Codegen optimization level.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::CodegenTarget`] if `triple` is unsupported or LLVM's MC assembler reports an error.
+pub fn assemble_inline_asm_to_object(
+    asm_source: &str,
+    triple: &str,
+    opt: OptimizationLevel,
+) -> Result<CompiledObjectArtifact> {
+    ensure_llvm_targets_initialized();
+    let mut diag_slot: Option<String> = None;
+    #[expect(
+        unsafe_code,
+        reason = "Audited isolated `LLVMContext` + `LLVMSetModuleInlineAsm2` MC object assembly."
+    )]
+    // SAFETY: `llvm_ctx` and `llvm_mod` are owned by `module`; `diag_slot` outlives the diagnostic handler registration.
+    let res = unsafe {
+        let llvm_ctx = LLVMContextCreate();
+        LLVMContextSetDiagnosticHandler(
+            llvm_ctx,
+            Some(capture_llvm_context_diagnostic),
+            (&raw mut diag_slot).cast(),
+        );
+        let llvm_mod = LLVMModuleCreateWithNameInContext(c"coblang_asm".as_ptr(), llvm_ctx);
+        LLVMSetModuleInlineAsm2(
+            llvm_mod,
+            asm_source.as_ptr().cast::<c_char>(),
+            asm_source.len(),
+        );
+        let module = OwnedLlvmModule { llvm_ctx, llvm_mod };
+        let emitted = emit_target_object(&module, triple, opt);
+        LLVMContextSetDiagnosticHandler(module.llvm_ctx, None, ptr::null_mut());
+        emitted
+    };
+    if let Some(message) = diag_slot {
+        return Err(CoblangError::CodegenTarget {
+            triple: String::from(triple),
+            message,
+        });
+    }
+    res
 }
 
 /// Emits either a native relocatable `.o`/`.obj` or an LLVM `ThinLTO`/`FatLTO` bitcode object for `triple`.

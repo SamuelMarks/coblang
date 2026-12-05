@@ -142,22 +142,41 @@ fn isolated_fork_and_exit_worker() {
     match mode.as_str() {
         "posix_fork" => {
             let pid = posix_fork_flushed();
-            if pid == 0 {
-                std::process::exit(17);
+            #[cfg(unix)]
+            {
+                if pid == 0 {
+                    std::process::exit(17);
+                }
+                assert_eq!(posix_waitpid_status(pid), 17);
             }
-            assert_eq!(posix_waitpid_status(pid), 17);
+            #[cfg(windows)]
+            {
+                assert_eq!(pid, -1);
+                assert_eq!(posix_waitpid_status(1234), -1);
+            }
         }
         "cbl_fork" => {
             // SAFETY: Zero-argument `CBL_GC_FORK` dispatch in single-threaded worker.
             let pid = unsafe { try_dispatch_builtin_with_meta("CBL_GC_FORK", &[], &[], &[]) }
                 .unwrap_or(-1);
-            if pid == 0 {
-                std::process::exit(23);
+            #[cfg(unix)]
+            {
+                if pid == 0 {
+                    std::process::exit(23);
+                }
+                let pid_bytes = pid.to_ne_bytes();
+                // SAFETY: Validated 4-byte `pid_bytes`.
+                let rc_wait = unsafe { CBL_GC_WAITPID(pid_bytes.as_ptr()) };
+                assert_eq!(rc_wait, 23);
             }
-            let pid_bytes = pid.to_ne_bytes();
-            // SAFETY: Validated 4-byte `pid_bytes`.
-            let rc_wait = unsafe { CBL_GC_WAITPID(pid_bytes.as_ptr()) };
-            assert_eq!(rc_wait, 23);
+            #[cfg(windows)]
+            {
+                assert_eq!(pid, -1);
+                let pid_bytes = 1234_i32.to_ne_bytes();
+                // SAFETY: Validated 4-byte `pid_bytes`.
+                let rc_wait = unsafe { CBL_GC_WAITPID(pid_bytes.as_ptr()) };
+                assert_eq!(rc_wait, -1);
+            }
         }
         "sig_regime" => {
             // SAFETY: Single-threaded worker process.
@@ -322,7 +341,7 @@ fn check_based_x91_status_offset_branches() {
             };
             #[cfg(windows)]
             let raw_fd = {
-                use std::os::windows::io::AsRawHandle as _;
+                use std::os::windows::io::IntoRawHandle as _;
                 unsafe extern "C" {
                     /// Associates a UCRT descriptor with a Win32 OS `HANDLE`.
                     ///
@@ -332,8 +351,9 @@ fn check_based_x91_status_offset_branches() {
                     /// * `flags` - UCRT open flags (`0`).
                     fn _open_osfhandle(osfhandle: isize, flags: i32) -> i32;
                 }
-                // SAFETY: `f` owns a valid Win32 file handle for the duration of this loop body.
-                unsafe { _open_osfhandle(f.as_raw_handle() as isize, 0) }
+                let dup_f = f.try_clone().unwrap_or_else(|_| std::process::abort());
+                // SAFETY: `dup_f.into_raw_handle()` transfers exclusive ownership of a duplicated handle sharing the kernel `FILE_OBJECT` offset with `f`.
+                unsafe { _open_osfhandle(dup_f.into_raw_handle() as isize, 0) }
             };
             arm_x91_bad_char_fstat((&raw mut st_buf) as usize, raw_fd, 0);
             // SAFETY: Valid non-null `other_buf` pointer and zeroed slice lengths.
@@ -379,6 +399,21 @@ fn check_based_x91_status_offset_branches() {
             };
             assert_eq!(rc_after, 0);
             assert_eq!(&st_buf, b"71");
+            #[cfg(windows)]
+            if raw_fd >= 0 {
+                unsafe extern "C" {
+                    /// Closes open UCRT descriptor `fd`.
+                    ///
+                    /// # Arguments
+                    ///
+                    /// * `fd` - Descriptor to close.
+                    fn _close(fd: i32) -> i32;
+                }
+                // SAFETY: `raw_fd` owns the duplicated `HANDLE` transferred to `_open_osfhandle` above.
+                unsafe {
+                    let _ = _close(raw_fd);
+                }
+            }
         }
     }
     let _ = fs::remove_file(&tmp_path);

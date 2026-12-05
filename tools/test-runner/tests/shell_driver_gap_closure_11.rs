@@ -86,7 +86,7 @@ fn close_shell_driver_shim_io_and_spawn_error_branches() -> Result<()> {
         backend: CompilerBackend::InProcessCompiler,
         sandbox_root: tmp.join("sbx_root"),
         sandbox_retention: SandboxRetention::CleanAlways,
-        c_compiler: PathBuf::from("cc"),
+        c_compiler: coblang_test_runner::process::default_host_c_compiler(),
         capabilities: HostCapabilities::detect_host(),
         jobs: 1,
     };
@@ -130,7 +130,7 @@ fn close_shell_driver_shim_io_and_spawn_error_branches() -> Result<()> {
 
     let sbx_e2big = tmp.join("sbx_e2big");
     std::fs::create_dir_all(&sbx_e2big)?;
-    let huge_rt = PathBuf::from("a".repeat(450_000));
+    let huge_rt = PathBuf::from("bad\0rt");
     assert!(
         try_execute_shell_driver_with_rt(
             &manifest,

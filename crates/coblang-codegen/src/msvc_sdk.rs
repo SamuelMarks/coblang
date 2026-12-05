@@ -253,10 +253,12 @@ fn locate_vc_tools_dir(
     if let Some(vswhere_root) = fs_probe.query_vswhere_install_path() {
         vs_roots.push(vswhere_root);
     }
-    for edition in ["Enterprise", "Professional", "Community", "BuildTools"] {
-        vs_roots.push(PathBuf::from(format!(
-            "C:/Program Files/Microsoft Visual Studio/2022/{edition}"
-        )));
+    for vs_ver in ["18", "2022"] {
+        for edition in ["Enterprise", "Professional", "Community", "BuildTools"] {
+            vs_roots.push(PathBuf::from(format!(
+                "C:/Program Files/Microsoft Visual Studio/{vs_ver}/{edition}"
+            )));
+        }
     }
     for root in vs_roots {
         let msvc_parent = root.join("VC").join("Tools").join("MSVC");
@@ -448,7 +450,11 @@ fn resolve_msvc_linker(
         for root in [
             "C:/Program Files/LLVM/bin",
             "C:/llvm-mlir-20/bin",
+            "C:/llvm-mlir-20-x64/bin",
+            "C:/llvm-mlir-20-arm64/bin",
             "C:/llvm-mlir-23/bin",
+            "C:/llvm-mlir-23-x64/bin",
+            "C:/llvm-mlir-23-arm64/bin",
         ] {
             let cand = Path::new(root).join("lld-link.exe");
             if fs_probe.is_file(&cand) {
@@ -459,13 +465,15 @@ fn resolve_msvc_linker(
     };
     let find_msvc_link = || -> Option<PathBuf> {
         if let Some(vc) = vc_tools_dir {
-            let cand = vc
-                .join("bin")
-                .join("Hostx64")
-                .join(arch_sub)
-                .join("link.exe");
-            if fs_probe.is_file(&cand) {
-                return Some(cand);
+            for host_dir in ["Hostx64", "Hostarm64"] {
+                let cand = vc
+                    .join("bin")
+                    .join(host_dir)
+                    .join(arch_sub)
+                    .join("link.exe");
+                if fs_probe.is_file(&cand) {
+                    return Some(cand);
+                }
             }
         }
         for dir in path_dirs {
@@ -511,9 +519,11 @@ fn resolve_msvc_c_compiler(
     fs_probe: &dyn MsvcFsProbe,
 ) -> Result<(CCompilerFlavor, PathBuf)> {
     if let Some(vc) = vc_tools_dir {
-        let cand = vc.join("bin").join("Hostx64").join(arch_sub).join("cl.exe");
-        if fs_probe.is_file(&cand) {
-            return Ok((CCompilerFlavor::MsvcCl, cand));
+        for host_dir in ["Hostx64", "Hostarm64"] {
+            let cand = vc.join("bin").join(host_dir).join(arch_sub).join("cl.exe");
+            if fs_probe.is_file(&cand) {
+                return Ok((CCompilerFlavor::MsvcCl, cand));
+            }
         }
     }
     for dir in path_dirs {

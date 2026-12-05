@@ -565,11 +565,25 @@ fn execute_compiler_driver_mlir_and_native_codegen_modes() -> Result<()> {
         run_cdrv(&["-c", "-t", "cg.lst", "hello.cob"], &[], &tmp).0,
         0
     );
-    assert!(tmp.join("hello.o").is_file());
+    assert!(
+        tmp.join(if cfg!(windows) {
+            "hello.obj"
+        } else {
+            "hello.o"
+        })
+        .is_file()
+    );
     assert!(tmp.join("cg.lst").is_file());
 
     assert_eq!(run_cdrv(&["-m", "hello.cob", "-o", "."], &[], &tmp).0, 0);
-    assert!(tmp.join("hello.so").is_file());
+    assert!(
+        tmp.join(if cfg!(windows) {
+            "hello.dll"
+        } else {
+            "hello.so"
+        })
+        .is_file()
+    );
 
     assert_eq!(
         run_cdrv(
@@ -593,44 +607,69 @@ fn execute_compiler_driver_mlir_and_native_codegen_modes() -> Result<()> {
         0
     );
     assert!(tmp.join("progalt").is_file());
-    let out = Command::new(tmp.join("hello.bin"))
-        .current_dir(&tmp)
-        .output()?;
-    assert!(out.status.success());
-    assert_eq!(out.stdout, [b'D', b'R', b'V', b'-', b'O', b'K', 0x0A]);
-
     let exe_path = std::env::current_exe()?;
     let rt_dir = coblang_codegen::locate_runtime_lib_dir(None, Some(&exe_path), &[])?;
     let rt_env = [(
         String::from("COBLANG_RT_LIB_DIR"),
         rt_dir.to_string_lossy().into_owned(),
     )];
+    verify_hello_and_multi_unit_links(&tmp, &rt_dir, &rt_env)?;
+
+    verify_driver_error_and_screen_cli_flags(&tmp);
+    verify_c_companion_and_dialect_cli_flags(&tmp, &rt_env)?;
+
+    std::fs::remove_dir_all(&tmp)?;
+    Ok(())
+}
+
+/// Runs `hello.bin` and verifies multi-unit and prebuilt `.o` linking inside `tmp`.
+///
+/// # Arguments
+///
+/// * `tmp` - Scratch directory containing `hello.bin`, `hello.cob`, and `sub2.cob`.
+/// * `rt_dir` - Directory containing `libcoblang_rt` / `coblang_rt.dll`.
+/// * `rt_env` - `COBLANG_RT_LIB_DIR` environment slice.
+fn verify_hello_and_multi_unit_links(
+    tmp: &std::path::Path,
+    rt_dir: &std::path::Path,
+    rt_env: &[(String, String)],
+) -> Result<()> {
+    #[cfg(not(windows))]
+    let _ = rt_dir;
+    let mut hello_cmd = Command::new(tmp.join("hello.bin"));
+    hello_cmd.current_dir(tmp);
+    #[cfg(windows)]
+    {
+        let path_val = match std::env::var("PATH") {
+            Ok(p) => format!("{};{p}", rt_dir.display()),
+            Err(_) => rt_dir.display().to_string(),
+        };
+        hello_cmd.env("PATH", path_val);
+    }
+    let out = hello_cmd.output()?;
+    assert!(out.status.success());
+    assert_eq!(out.stdout, [b'D', b'R', b'V', b'-', b'O', b'K', 0x0A]);
+
     assert_eq!(
         run_cdrv(
             &["-x", "-L", ".", "hello.cob", "sub2.cob", "-o", "multi.bin"],
-            &rt_env,
-            &tmp
+            rt_env,
+            tmp
         )
         .0,
         0
     );
     assert!(tmp.join("multi.bin").is_file());
 
-    // Link prebuilt `.o` directly with `-main`.
     assert_eq!(
-        run_cdrv(&["-c", "-main", "hello.cob", "-o", "pre.o"], &[], &tmp).0,
+        run_cdrv(&["-c", "-main", "hello.cob", "-o", "pre.o"], &[], tmp).0,
         0
     );
     assert_eq!(
-        run_cdrv(&["-x", "pre.o", "-o", "from_pre.bin"], &[], &tmp).0,
+        run_cdrv(&["-x", "pre.o", "-o", "from_pre.bin"], &[], tmp).0,
         0
     );
     assert!(tmp.join("from_pre.bin").is_file());
-
-    verify_driver_error_and_screen_cli_flags(&tmp);
-    verify_c_companion_and_dialect_cli_flags(&tmp, &rt_env)?;
-
-    std::fs::remove_dir_all(&tmp)?;
     Ok(())
 }
 
@@ -894,6 +933,82 @@ fn cobcrun_driver_cli_and_config_parsing_coverage() -> Result<()> {
 }
 
 /// Exercises `execute_cobcrun_driver` end-to-end with compiled `.so` modules, directory/config targets,
+/// Compiles `mock_rt.c` and `hello_mod.c` into shared objects inside `tmp` using the host C toolchain.
+///
+/// # Arguments
+///
+/// * `tmp` - Temporary directory containing `mock_rt.c` and `hello_mod.c`.
+fn compile_mock_cobcrun_dsos(tmp: &std::path::Path) -> Result<()> {
+    #[cfg(not(target_env = "msvc"))]
+    {
+        assert!(
+            Command::new("cc")
+                .args([
+                    "-shared",
+                    "-fPIC",
+                    "mock_rt.c",
+                    "-o",
+                    "mock_rt/libcoblang_rt.so"
+                ])
+                .current_dir(tmp)
+                .status()?
+                .success()
+        );
+        assert!(
+            Command::new("cc")
+                .args(["-shared", "-fPIC", "hello_mod.c", "-o", "sub/HELLO.so"])
+                .current_dir(tmp)
+                .status()?
+                .success()
+        );
+    }
+    #[cfg(target_env = "msvc")]
+    {
+        std::fs::write(
+            tmp.join("mock_rt.def"),
+            "LIBRARY\nEXPORTS\n  cob_init\n  cob_tidy\n",
+        )?;
+        std::fs::write(
+            tmp.join("hello_mod.def"),
+            "LIBRARY\nEXPORTS\n  __coblang_prog_HELLO\n",
+        )?;
+        assert!(
+            Command::new("cl.exe")
+                .args([
+                    "/nologo",
+                    "/MD",
+                    "/LD",
+                    "mock_rt.c",
+                    "/Femock_rt/libcoblang_rt.so",
+                    "/link",
+                    "/DEF:mock_rt.def",
+                    "/IMPLIB:mock_rt/mock_rt.imp.lib",
+                ])
+                .current_dir(tmp)
+                .status()?
+                .success()
+        );
+        assert!(
+            Command::new("cl.exe")
+                .args([
+                    "/nologo",
+                    "/MD",
+                    "/LD",
+                    "hello_mod.c",
+                    "/Fesub/HELLO.so",
+                    "/link",
+                    "/DEF:hello_mod.def",
+                    "/IMPLIB:sub/hello_mod.imp.lib",
+                ])
+                .current_dir(tmp)
+                .status()?
+                .success()
+        );
+    }
+    Ok(())
+}
+
+/// Exercises `execute_cobcrun_driver` across bare stems, directories, `.cfg` files,
 /// >31-char preload shifting, `COB_LIBRARY_PATH`, and preload warning diagnostics.
 #[test]
 fn cobcrun_driver_dynamic_execution_and_error_coverage() -> Result<()> {
@@ -925,26 +1040,7 @@ fn cobcrun_driver_dynamic_execution_and_error_coverage() -> Result<()> {
         tmp.join("hello_mod.c"),
         "int __coblang_prog_HELLO(void) { return 0; }\n",
     )?;
-    assert!(
-        Command::new("cc")
-            .args([
-                "-shared",
-                "-fPIC",
-                "mock_rt.c",
-                "-o",
-                "mock_rt/libcoblang_rt.so"
-            ])
-            .current_dir(&tmp)
-            .status()?
-            .success()
-    );
-    assert!(
-        Command::new("cc")
-            .args(["-shared", "-fPIC", "hello_mod.c", "-o", "sub/HELLO.so"])
-            .current_dir(&tmp)
-            .status()?
-            .success()
-    );
+    compile_mock_cobcrun_dsos(&tmp)?;
     std::fs::write(tmp.join("load.cfg"), "library_path = sub\n")?;
 
     let env_ok = vec![

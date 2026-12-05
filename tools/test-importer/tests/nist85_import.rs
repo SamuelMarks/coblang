@@ -9,9 +9,12 @@ use coblang_test_importer::nist85::{
     nist_program_extra_flags, parse_exec85_config, parse_module_baseline, preprocess_exec85_lines,
 };
 use coblang_test_runner::capabilities::HostCapabilities;
+#[cfg(unix)]
 use coblang_test_runner::cli::resolve_oracle_backend;
+#[cfg(unix)]
+use coblang_test_runner::engine::execute_single_test;
 use coblang_test_runner::engine::{
-    CompilerBackend, RunnerConfig, SandboxRetention, execute_single_test, execute_suite_parallel,
+    CompilerBackend, RunnerConfig, SandboxRetention, execute_suite_parallel,
 };
 
 /// Exercises `EXEC85` config parsing, col-7 optional switches, `XXXX` substitution, and error cases.
@@ -241,34 +244,35 @@ fn import_all_12_nist_modules_and_verify_cobc_oracle() -> Result<()> {
         );
     }
 
-    let oracle_cfg = RunnerConfig {
-        backend: resolve_oracle_backend(Some("cobc"))?,
-        sandbox_root: std::env::temp_dir().join("coblang-nist-oracle"),
-        sandbox_retention: SandboxRetention::CleanAlways,
-        c_compiler: PathBuf::from("clang"),
-        capabilities: HostCapabilities::detect_host(),
-        jobs: 1,
-    };
-    for (slot, m) in [
-        (0, NistModule::Nc),
-        (1, NistModule::Sm),
-        (2, NistModule::Ic),
-    ] {
-        let target =
-            by_module
-                .get(&m)
-                .and_then(|v| v.first())
-                .ok_or_else(|| CoblangError::InvalidCli {
+    #[cfg(unix)]
+    {
+        let oracle_cfg = RunnerConfig {
+            backend: resolve_oracle_backend(Some("cobc"))?,
+            sandbox_root: std::env::temp_dir().join("coblang-nist-oracle"),
+            sandbox_retention: SandboxRetention::CleanAlways,
+            c_compiler: PathBuf::from("clang"),
+            capabilities: HostCapabilities::detect_host(),
+            jobs: 1,
+        };
+        for (slot, m) in [
+            (0, NistModule::Nc),
+            (1, NistModule::Sm),
+            (2, NistModule::Ic),
+        ] {
+            let target = by_module.get(&m).and_then(|v| v.first()).ok_or_else(|| {
+                CoblangError::InvalidCli {
                     message: format!("missing first test in {}", m.code()),
-                })?;
-        let res = execute_single_test(target, &oracle_cfg, slot)?;
-        assert_eq!(
-            res.outcome,
-            TestOutcome::Pass,
-            "oracle failed on {}: {}",
-            res.id,
-            res.detail
-        );
+                }
+            })?;
+            let res = execute_single_test(target, &oracle_cfg, slot)?;
+            assert_eq!(
+                res.outcome,
+                TestOutcome::Pass,
+                "oracle failed on {}: {}",
+                res.id,
+                res.detail
+            );
+        }
     }
 
     Ok(())

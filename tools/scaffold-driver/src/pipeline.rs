@@ -6,12 +6,14 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use coblang_codegen::{
-    CodegenEmissionOptions, DebugInfoEmissionConfig, LinkArtifactKind, LinkerInvocationSpec,
+    CodegenEmissionOptions, DebugInfoEmissionConfig, LinkArtifactKind,
     build_dwarf_compile_unit_spec, emit_debug_info_for_format, emit_llvm_ir_text,
     emit_target_assembly, emit_target_object_with_options, format_combined_command_error,
-    host_default_target_triple, invoke_system_linker, locate_runtime_lib_dir, resolve_output_path,
+    host_default_target_triple, locate_runtime_lib_dir, resolve_output_path,
     translate_to_llvm_module,
 };
+#[cfg(not(windows))]
+use coblang_codegen::{LinkerInvocationSpec, invoke_system_linker};
 use coblang_common::{
     CoblangError, CobolExitCode, CompilationMode, DebugInfoFormat, DriverFlavor, FeatureTag,
     LtoMode, OptimizationLevel, Result, RuntimeLinkStrategy, TargetObjectFormat, TextEncoding,
@@ -2292,7 +2294,7 @@ pub fn is_prebuilt_link_input(input: &str) -> bool {
         })
 }
 
-/// Explicit `-x <lang>` and C-standard policy for `cc` companion compilation.
+/// Explicit `-x <lang>` and C-standard policy for companion `.c` / `.s` / `.asm` compilation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CompanionCcLanguage {
     /// Companion C source (`.c`): defaults to `-std=gnu17` unless `-std=...` is supplied so
@@ -2327,6 +2329,7 @@ impl CompanionCcLanguage {
     }
 }
 
+#[cfg(not(windows))]
 /// Returns `true` when any user-supplied C compiler flag explicitly selects a `-std=...` dialect.
 ///
 /// # Arguments
@@ -2429,18 +2432,19 @@ fn compile_c_companion_object(
     Ok(())
 }
 
-/// Compiles a companion `.c` source file into a COFF `.obj` on Windows using `cl.exe` or `clang-cl.exe`.
+/// Compiles a companion `.c`, `.s`, or `.asm` source file into a COFF `.obj`/`.o` on Windows
+/// using LLVM's integrated MC assembler for assembly inputs and `cl.exe` / `clang-cl.exe` for C inputs.
 ///
 /// # Arguments
 ///
-/// * `c_path` - Full path to the `.c` source file.
-/// * `obj_out` - Destination `.obj` file path.
+/// * `c_path` - Full path to the `.c`, `.s`, or `.asm` source file.
+/// * `obj_out` - Destination `.obj` / `.o` file path.
 /// * `parsed` - Parsed CLI invocation.
 /// * `cwd` - Working directory.
 ///
 /// # Errors
 ///
-/// Returns [`CoblangError`] if MSVC discovery fails or `cl.exe` / `clang-cl.exe` exits non-zero.
+/// Returns [`CoblangError`] if MC assembly fails, MSVC discovery fails, or `cl.exe` / `clang-cl.exe` exits non-zero.
 #[cfg(windows)]
 fn compile_c_companion_object(
     c_path: &Path,
@@ -2448,13 +2452,21 @@ fn compile_c_companion_object(
     parsed: &ParsedDriverInvocation,
     cwd: &Path,
 ) -> Result<()> {
-    use coblang_codegen::{HostMsvcFsProbe, discover_msvc_environment};
+    use coblang_codegen::{
+        HostMsvcFsProbe, assemble_inline_asm_to_object, discover_msvc_environment,
+    };
     use coblang_common::TargetArch;
 
     ensure_parent_dir(obj_out);
     let triple = parsed
         .target_triple_override()
         .map_or_else(host_default_target_triple, String::from);
+    if CompanionCcLanguage::from_source_path(c_path) != CompanionCcLanguage::CSource {
+        let asm_src = std::fs::read_to_string(c_path)?;
+        let obj = assemble_inline_asm_to_object(&asm_src, &triple, parsed.optimization)?;
+        std::fs::write(obj_out, obj.as_bytes())?;
+        return Ok(());
+    }
     let arch = TargetArch::from_target_triple(&triple);
     let msvc = discover_msvc_environment(
         arch,
@@ -2474,6 +2486,30 @@ fn compile_c_companion_object(
         });
     }
     Ok(())
+}
+
+/// Returns `true` when `tok` is a standard GCC/Clang companion C flag handled or benignly ignored under MSVC `cl.exe`.
+///
+/// # Arguments
+///
+/// * `tok` - Whitespace-delimited token from `-A <cflags>`.
+#[must_use]
+fn is_known_gnu_companion_cflag(tok: &str) -> bool {
+    /// Portable GCC/Clang C companion flag prefixes tolerated when translating `-A` flags for `cl.exe`.
+    const KNOWN_PREFIXES: &[&str] = &[
+        "-W",
+        "-O",
+        "-g",
+        "-f",
+        "-std=",
+        "--std=",
+        "-m",
+        "-pipe",
+        "-pthread",
+        "-pedantic",
+        "-ansi",
+    ];
+    KNOWN_PREFIXES.iter().any(|pfx| tok.starts_with(pfx))
 }
 
 /// Builds MSVC `cl.exe` / `clang-cl.exe` command-line flags for compiling a companion `.c` source into `obj_out`.
@@ -2535,6 +2571,8 @@ pub fn build_msvc_cl_companion_args(
                 args.push(format!("/I{inc}"));
             } else if tok.starts_with('/') {
                 args.push(String::from(tok));
+            } else if !is_known_gnu_companion_cflag(tok) {
+                args.push(String::from("/D"));
             }
         }
     }
@@ -3951,6 +3989,11 @@ fn link_compiled_objects(
         exported_symbols: Vec::new(),
     };
     invoke_msvc_linker(&spec)?;
+    if kind == LinkArtifactKind::Executable
+        && output_path.extension().and_then(|e| e.to_str()) == Some("c")
+    {
+        let _ = std::fs::copy(&output_path, output_path.with_extension(""));
+    }
     Ok(output_path)
 }
 

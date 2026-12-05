@@ -759,12 +759,19 @@ fn execute_run_binary(
     } else {
         spec.timeout_ms
     };
+    #[cfg(windows)]
+    let win_env = build_windows_run_env(sandbox, &spec.env);
+    #[cfg(windows)]
+    let eff_env: &[(String, String)] = &win_env;
+    #[cfg(not(windows))]
+    let eff_env: &[(String, String)] = &spec.env;
+
     let proc_out = run_command_with_timeout(
         &CommandSpec {
             program: &program,
             args: &full_args,
             cwd: sandbox,
-            env: &spec.env,
+            env: eff_env,
             stdin_bytes: &spec.stdin,
             timeout_ms: eff_timeout_ms,
             use_pty,
@@ -828,6 +835,25 @@ fn execute_run_binary(
     verify_expected_files(&spec.expected_files, sandbox)
 }
 
+/// Builds the Windows runtime environment prepending `sandbox` and `coblang_rt` to `PATH`.
+///
+/// # Arguments
+///
+/// * `sandbox` - Sandbox directory containing compiled `.dll`/`.exe` artifacts.
+/// * `spec_env` - Explicit environment overrides from [`RunBinarySpec`].
+#[cfg(windows)]
+#[must_use]
+fn build_windows_run_env(sandbox: &Path, spec_env: &[(String, String)]) -> Vec<(String, String)> {
+    let mut parts = vec![sandbox.display().to_string()];
+    parts.extend(
+        crate::shell_driver::detect_workspace_runtime_lib_dir().map(|d| d.display().to_string()),
+    );
+    parts.extend(std::env::var("PATH").ok());
+    let mut merged = vec![(String::from("PATH"), parts.join(";"))];
+    merged.extend_from_slice(spec_env);
+    merged
+}
+
 /// Strips shell stdout/stderr redirection tokens (`>file`, `1>file`, `2>file`, or split `[">", "file"]`)
 /// from `args`, returning `(filtered_args, stdout_target, stderr_target)`.
 ///
@@ -871,21 +897,28 @@ fn extract_shell_redirections(args: &[String]) -> (Vec<String>, Option<String>, 
 /// * `exe_path` - Optional path to the currently running test/runner executable.
 #[must_use]
 pub fn locate_cobcrun_shim(exe_path: Option<&Path>) -> PathBuf {
+    #[cfg(windows)]
+    /// Platform filename for the `cobcrun-shim` executable on Windows.
+    const SHIM_NAME: &str = "cobcrun-shim.exe";
+    #[cfg(not(windows))]
+    /// Platform filename for the `cobcrun-shim` executable on Unix.
+    const SHIM_NAME: &str = "cobcrun-shim";
+
     if let Some(exe) = exe_path
         && let Some(dir) = exe.parent()
     {
-        let direct = dir.join("cobcrun-shim");
+        let direct = dir.join(SHIM_NAME);
         if direct.is_file() {
             return direct;
         }
         if let Some(parent_dir) = dir.parent() {
-            let up = parent_dir.join("cobcrun-shim");
+            let up = parent_dir.join(SHIM_NAME);
             if up.is_file() {
                 return up;
             }
         }
     }
-    PathBuf::from("cobcrun-shim")
+    PathBuf::from(SHIM_NAME)
 }
 
 /// Resolves executable path and arguments for direct binary vs `cobcrun` module execution.
@@ -917,7 +950,20 @@ fn resolve_run_command(
         args.extend(spec.args.iter().cloned());
         (bin, args)
     } else {
-        (sandbox.join(&spec.target), spec.args.clone())
+        #[cfg(not(windows))]
+        let bin = sandbox.join(&spec.target);
+        #[cfg(windows)]
+        let bin = {
+            let mut cand = sandbox.join(&spec.target);
+            if !cand.is_file() {
+                let with_exe = cand.with_extension("exe");
+                if with_exe.is_file() {
+                    cand = with_exe;
+                }
+            }
+            cand
+        };
+        (bin, spec.args.clone())
     }
 }
 

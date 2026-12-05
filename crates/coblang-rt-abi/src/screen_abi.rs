@@ -55,26 +55,28 @@ unsafe extern "C" {
 }
 
 #[cfg(windows)]
-/// Audited Win32 Console & UCRT bindings enabling VT100 output and raw key polling on Windows.
+/// Audited Win32 Console, Pipe, & UCRT bindings enabling VT100 output and raw key polling on Windows.
 mod win32_console {
     use core::ffi::{c_int, c_uint, c_void};
 
     /// `STD_INPUT_HANDLE` (`(DWORD)-10`).
-    pub const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
+    pub(super) const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
     /// `STD_OUTPUT_HANDLE` (`(DWORD)-11`).
-    pub const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+    pub(super) const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
     /// `ENABLE_VIRTUAL_TERMINAL_PROCESSING` (`0x0004`).
-    pub const ENABLE_VT_OUTPUT: u32 = 0x0004;
+    pub(super) const ENABLE_VT_OUTPUT: u32 = 0x0004;
     /// `ENABLE_VIRTUAL_TERMINAL_INPUT` (`0x0200`).
-    pub const ENABLE_VT_INPUT: u32 = 0x0200;
+    pub(super) const ENABLE_VT_INPUT: u32 = 0x0200;
     /// `WAIT_OBJECT_0` (`0x0000_0000`).
-    pub const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    pub(super) const WAIT_OBJECT_0: u32 = 0x0000_0000;
     /// `INFINITE` (`0xFFFF_FFFF`).
-    pub const INFINITE: u32 = 0xFFFF_FFFF;
+    pub(super) const INFINITE: u32 = 0xFFFF_FFFF;
+    /// `FILE_TYPE_PIPE` (`0x0003`).
+    pub(super) const FILE_TYPE_PIPE: u32 = 0x0003;
 
     #[expect(
         unsafe_code,
-        reason = "Audited `kernel32` Console VT and `WaitForSingleObject` declarations."
+        reason = "Audited `kernel32` Console VT, `GetFileType`, `PeekNamedPipe`, and `WaitForSingleObject` declarations."
     )]
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -83,33 +85,57 @@ mod win32_console {
         /// # Arguments
         ///
         /// * `nStdHandle` - Standard handle constant (`STD_INPUT_HANDLE` / `STD_OUTPUT_HANDLE`).
-        pub fn GetStdHandle(nStdHandle: u32) -> *mut c_void;
+        pub(super) fn GetStdHandle(nStdHandle: u32) -> *mut c_void;
         /// Queries console input/output mode flags (`0` if not a console).
         ///
         /// # Arguments
         ///
         /// * `hConsoleHandle` - Console handle.
         /// * `lpMode` - Output console mode bitmask slot.
-        pub fn GetConsoleMode(hConsoleHandle: *mut c_void, lpMode: *mut u32) -> i32;
+        pub(super) fn GetConsoleMode(hConsoleHandle: *mut c_void, lpMode: *mut u32) -> i32;
         /// Sets console input/output mode flags.
         ///
         /// # Arguments
         ///
         /// * `hConsoleHandle` - Console handle.
         /// * `dwMode` - Desired console mode bitmask.
-        pub fn SetConsoleMode(hConsoleHandle: *mut c_void, dwMode: u32) -> i32;
+        pub(super) fn SetConsoleMode(hConsoleHandle: *mut c_void, dwMode: u32) -> i32;
         /// Waits for `hHandle` to become signaled for up to `dwMilliseconds`.
         ///
         /// # Arguments
         ///
         /// * `hHandle` - Waitable Win32 handle.
         /// * `dwMilliseconds` - Timeout in milliseconds (`INFINITE` for unbounded).
-        pub fn WaitForSingleObject(hHandle: *mut c_void, dwMilliseconds: u32) -> u32;
+        pub(super) fn WaitForSingleObject(hHandle: *mut c_void, dwMilliseconds: u32) -> u32;
+        /// Queries the Win32 file object category (`FILE_TYPE_CHAR`, `FILE_TYPE_PIPE`, `FILE_TYPE_DISK`).
+        ///
+        /// # Arguments
+        ///
+        /// * `hFile` - Open Win32 handle.
+        pub(super) fn GetFileType(hFile: *mut c_void) -> u32;
+        /// Peeks queued byte count on an anonymous or named Win32 pipe (`0` on broken pipe / error).
+        ///
+        /// # Arguments
+        ///
+        /// * `hNamedPipe` - Open pipe read handle.
+        /// * `lpBuffer` - Optional peek buffer (`null`).
+        /// * `nBufferSize` - Peek buffer capacity (`0`).
+        /// * `lpBytesRead` - Optional bytes-peeked output (`null`).
+        /// * `lpTotalBytesAvail` - Output total queued bytes available.
+        /// * `lpBytesLeftThisMessage` - Optional message bytes output (`null`).
+        pub(super) fn PeekNamedPipe(
+            hNamedPipe: *mut c_void,
+            lpBuffer: *mut c_void,
+            nBufferSize: u32,
+            lpBytesRead: *mut u32,
+            lpTotalBytesAvail: *mut u32,
+            lpBytesLeftThisMessage: *mut u32,
+        ) -> i32;
     }
 
     #[expect(
         unsafe_code,
-        reason = "Audited UCRT `_isatty` and `_read` declarations."
+        reason = "Audited UCRT `_isatty`, `_read`, and `_get_osfhandle` declarations."
     )]
     unsafe extern "C" {
         /// Returns non-zero if UCRT `fd` refers to a character/console device.
@@ -117,7 +143,7 @@ mod win32_console {
         /// # Arguments
         ///
         /// * `fd` - UCRT file descriptor.
-        pub fn _isatty(fd: c_int) -> c_int;
+        pub(super) fn _isatty(fd: c_int) -> c_int;
         /// Reads up to `cnt` bytes from UCRT `fd`.
         ///
         /// # Arguments
@@ -125,29 +151,261 @@ mod win32_console {
         /// * `fd` - UCRT file descriptor.
         /// * `buf` - Destination byte buffer.
         /// * `cnt` - Maximum byte count to read.
-        pub fn _read(fd: c_int, buf: *mut c_void, cnt: c_uint) -> c_int;
+        pub(super) fn _read(fd: c_int, buf: *mut c_void, cnt: c_uint) -> c_int;
         /// Maps a UCRT file descriptor to its underlying Win32 OS `HANDLE`.
         ///
         /// # Arguments
         ///
         /// * `fd` - UCRT file descriptor.
-        pub fn _get_osfhandle(fd: c_int) -> isize;
+        pub(super) fn _get_osfhandle(fd: c_int) -> isize;
+    }
+
+    /// Syscall seam for Win32 Console VT mode, pipe peeking, and UCRT `stdin` reads.
+    pub(super) trait Win32ScreenIoBackend {
+        /// Returns `(stdout_handle_addr, get_console_mode_ok, mode)` for `STD_OUTPUT_HANDLE`.
+        fn query_stdout_console(&self) -> (usize, c_int, u32);
+        /// Returns `(stdin_handle_addr, get_console_mode_ok, mode)` for `STD_INPUT_HANDLE`.
+        fn query_stdin_console(&self) -> (usize, c_int, u32);
+        /// Applies `mode` to Win32 console `handle_addr`.
+        ///
+        /// # Arguments
+        ///
+        /// * `handle_addr` - Console handle provenance address.
+        /// * `mode` - Console mode bitmask.
+        fn set_console_mode(&self, handle_addr: usize, mode: u32);
+        /// Queries `_get_osfhandle(fd)` (`-1` on invalid descriptor).
+        ///
+        /// # Arguments
+        ///
+        /// * `fd` - UCRT file descriptor.
+        fn osfhandle(&self, fd: c_int) -> isize;
+        /// Returns `true` when `raw_h` is a Win32 pipe (`GetFileType == FILE_TYPE_PIPE`).
+        ///
+        /// # Arguments
+        ///
+        /// * `raw_h` - Raw Win32 handle from `_get_osfhandle`.
+        fn is_pipe_handle(&self, raw_h: isize) -> bool;
+        /// Peeks `(ok, avail_bytes)` on pipe handle `raw_h` (`ok == false` on broken/closed pipe).
+        ///
+        /// # Arguments
+        ///
+        /// * `raw_h` - Raw Win32 pipe handle.
+        fn peek_pipe(&self, raw_h: isize) -> (bool, u32);
+        /// Calls `WaitForSingleObject` on non-pipe handle `raw_h` (`true` on `WAIT_OBJECT_0`).
+        ///
+        /// # Arguments
+        ///
+        /// * `raw_h` - Raw Win32 handle.
+        /// * `wait_ms` - Timeout in milliseconds (`INFINITE` for unbounded).
+        fn wait_handle(&self, raw_h: isize, wait_ms: u32) -> bool;
+        /// Reads at most 1 byte from UCRT `fd`, returning `(bytes_read, byte_val)`.
+        ///
+        /// # Arguments
+        ///
+        /// * `fd` - UCRT file descriptor.
+        fn read_one_byte(&self, fd: c_int) -> (c_int, u8);
+    }
+
+    /// Production [`Win32ScreenIoBackend`] backed by `kernel32` and UCRT.
+    pub(super) struct Kernel32ScreenIoBackend;
+
+    impl Win32ScreenIoBackend for Kernel32ScreenIoBackend {
+        /// Queries `GetStdHandle(STD_OUTPUT_HANDLE)` + `GetConsoleMode`.
+        fn query_stdout_console(&self) -> (usize, c_int, u32) {
+            #[expect(
+                unsafe_code,
+                reason = "Audited `GetStdHandle` + `GetConsoleMode` probe."
+            )]
+            // SAFETY: `mode` is stack-allocated; `GetConsoleMode` returns `0` cleanly on pipes/null.
+            unsafe {
+                let h = GetStdHandle(STD_OUTPUT_HANDLE);
+                let mut mode = 0_u32;
+                let ok = GetConsoleMode(h, &raw mut mode);
+                (h.expose_provenance(), ok, mode)
+            }
+        }
+
+        /// Queries `GetStdHandle(STD_INPUT_HANDLE)` + `GetConsoleMode`.
+        fn query_stdin_console(&self) -> (usize, c_int, u32) {
+            #[expect(
+                unsafe_code,
+                reason = "Audited `GetStdHandle` + `GetConsoleMode` probe."
+            )]
+            // SAFETY: `mode` is stack-allocated; `GetConsoleMode` returns `0` cleanly on pipes/null.
+            unsafe {
+                let h = GetStdHandle(STD_INPUT_HANDLE);
+                let mut mode = 0_u32;
+                let ok = GetConsoleMode(h, &raw mut mode);
+                (h.expose_provenance(), ok, mode)
+            }
+        }
+
+        /// Calls `SetConsoleMode`.
+        ///
+        /// # Arguments
+        ///
+        /// * `handle_addr` - Console handle provenance address.
+        /// * `mode` - Console mode bitmask.
+        fn set_console_mode(&self, handle_addr: usize, mode: u32) {
+            #[expect(unsafe_code, reason = "Audited `SetConsoleMode` call.")]
+            // SAFETY: `handle_addr` came from `GetStdHandle`.
+            unsafe {
+                let _ = SetConsoleMode(core::ptr::with_exposed_provenance_mut(handle_addr), mode);
+            }
+        }
+
+        /// Calls UCRT `_get_osfhandle(fd)` with fastfail suppressed.
+        ///
+        /// # Arguments
+        ///
+        /// * `fd` - UCRT file descriptor.
+        fn osfhandle(&self, fd: c_int) -> isize {
+            #[expect(unsafe_code, reason = "Audited UCRT `_get_osfhandle` call.")]
+            crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| {
+                // SAFETY: `_get_osfhandle` returns `-1` cleanly when UCRT invalid-parameter fastfail is suppressed.
+                unsafe { _get_osfhandle(fd) }
+            })
+        }
+
+        /// Calls `GetFileType` comparing against `FILE_TYPE_PIPE`.
+        ///
+        /// # Arguments
+        ///
+        /// * `raw_h` - Raw Win32 handle.
+        fn is_pipe_handle(&self, raw_h: isize) -> bool {
+            #[expect(unsafe_code, reason = "Audited `GetFileType` query.")]
+            // SAFETY: `GetFileType` accepts any Win32 handle value and returns `FILE_TYPE_*`.
+            unsafe {
+                GetFileType(core::ptr::with_exposed_provenance_mut(
+                    raw_h.cast_unsigned(),
+                )) == FILE_TYPE_PIPE
+            }
+        }
+
+        /// Calls `PeekNamedPipe` on `raw_h`.
+        ///
+        /// # Arguments
+        ///
+        /// * `raw_h` - Raw Win32 pipe handle.
+        fn peek_pipe(&self, raw_h: isize) -> (bool, u32) {
+            let mut avail = 0_u32;
+            #[expect(unsafe_code, reason = "Audited `PeekNamedPipe` query.")]
+            // SAFETY: `avail` is stack-allocated and all optional pointers are null.
+            let ok = unsafe {
+                PeekNamedPipe(
+                    core::ptr::with_exposed_provenance_mut(raw_h.cast_unsigned()),
+                    core::ptr::null_mut(),
+                    0,
+                    core::ptr::null_mut(),
+                    &raw mut avail,
+                    core::ptr::null_mut(),
+                )
+            };
+            (ok != 0, avail)
+        }
+
+        /// Calls `WaitForSingleObject` on `raw_h`.
+        ///
+        /// # Arguments
+        ///
+        /// * `raw_h` - Raw Win32 handle.
+        /// * `wait_ms` - Timeout in milliseconds.
+        fn wait_handle(&self, raw_h: isize, wait_ms: u32) -> bool {
+            #[expect(unsafe_code, reason = "Audited `WaitForSingleObject` call.")]
+            // SAFETY: `raw_h` is a valid non-`-1` handle.
+            unsafe {
+                WaitForSingleObject(
+                    core::ptr::with_exposed_provenance_mut(raw_h.cast_unsigned()),
+                    wait_ms,
+                ) == WAIT_OBJECT_0
+            }
+        }
+
+        /// Calls UCRT `_read(fd, &mut byte, 1)` with fastfail suppressed.
+        ///
+        /// # Arguments
+        ///
+        /// * `fd` - UCRT file descriptor.
+        fn read_one_byte(&self, fd: c_int) -> (c_int, u8) {
+            let mut byte = 0_u8;
+            #[expect(unsafe_code, reason = "Audited 1-byte UCRT `_read` call.")]
+            let n = crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| {
+                // SAFETY: `byte` is a 1-byte stack slot and UCRT invalid-parameter fastfail is suppressed.
+                unsafe { _read(fd, (&raw mut byte).cast(), 1) }
+            });
+            (n, byte)
+        }
     }
 
     /// Enables Win32 `ENABLE_VIRTUAL_TERMINAL_PROCESSING` on `STD_OUTPUT_HANDLE` when attached to a console.
-    pub fn ensure_vt_output_enabled() {
-        #[expect(
-            unsafe_code,
-            reason = "Audited `GetStdHandle` + `GetConsoleMode` + `SetConsoleMode` VT enablement."
-        )]
-        // SAFETY: `mode` is a stack `u32`; `GetConsoleMode` returns `0` cleanly when stdout is redirected.
-        unsafe {
-            let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
-            let mut mode = 0_u32;
-            if !h_out.is_null() && GetConsoleMode(h_out, &raw mut mode) != 0 {
-                let _ = SetConsoleMode(h_out, mode | ENABLE_VT_OUTPUT);
+    ///
+    /// # Arguments
+    ///
+    /// * `backend` - Win32 console/pipe I/O backend.
+    pub(super) fn ensure_vt_output_with(backend: &dyn Win32ScreenIoBackend) {
+        let (h_out, ok, mode) = backend.query_stdout_console();
+        if ok != 0 {
+            backend.set_console_mode(h_out, mode | ENABLE_VT_OUTPUT);
+        }
+    }
+
+    /// Polls `stdin_fd` for up to `timeout_ms` (`-1` = infinite) and reads 1 byte via `backend`.
+    ///
+    /// # Arguments
+    ///
+    /// * `stdin_fd` - UCRT input file descriptor.
+    /// * `timeout_ms` - Timeout in milliseconds (`-1` = infinite).
+    /// * `backend` - Win32 console/pipe I/O backend.
+    pub(super) fn poll_stdin_byte_with(
+        stdin_fd: c_int,
+        timeout_ms: i32,
+        backend: &dyn Win32ScreenIoBackend,
+    ) -> Option<coblang_common::Result<u8>> {
+        let (h_in, in_ok, orig_con_mode) = backend.query_stdin_console();
+        if in_ok != 0 {
+            backend.set_console_mode(h_in, ENABLE_VT_INPUT);
+        }
+        let restore_con = || {
+            if in_ok != 0 {
+                backend.set_console_mode(h_in, orig_con_mode);
+            }
+        };
+        let raw_h = backend.osfhandle(stdin_fd);
+        if raw_h != -1 {
+            let ready = if backend.is_pipe_handle(raw_h) {
+                let mut waited_ms = 0_i32;
+                loop {
+                    let (ok, avail) = backend.peek_pipe(raw_h);
+                    if !ok || avail > 0 {
+                        break true;
+                    }
+                    if timeout_ms >= 0 && waited_ms >= timeout_ms {
+                        break false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    waited_ms = waited_ms.saturating_add(1);
+                }
+            } else {
+                let wait_ms = if timeout_ms < 0 {
+                    INFINITE
+                } else {
+                    u32::try_from(timeout_ms).unwrap_or(0)
+                };
+                backend.wait_handle(raw_h, wait_ms)
+            };
+            if !ready {
+                restore_con();
+                return None;
             }
         }
+        let (n, byte) = backend.read_one_byte(stdin_fd);
+        restore_con();
+        if n <= 0 {
+            return Some(Err(coblang_common::CoblangError::ScreenBackend {
+                message: String::from("_read(stdin) EOF"),
+            }));
+        }
+        Some(Ok(byte))
     }
 }
 
@@ -686,12 +944,12 @@ pub fn fd_is_tty(fd: i32) -> bool {
     }
     #[cfg(windows)]
     {
-        win32_console::ensure_vt_output_enabled();
-        #[expect(unsafe_code, reason = "Audited UCRT `_isatty` check on standard fd.")]
-        // SAFETY: `_isatty` handles any integer descriptor cleanly.
-        unsafe {
-            win32_console::_isatty(fd) != 0
-        }
+        win32_console::ensure_vt_output_with(&win32_console::Kernel32ScreenIoBackend);
+        fd >= 0
+            && crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| {
+                // SAFETY: `_isatty` returns `0` cleanly with UCRT invalid-parameter fastfail suppressed.
+                unsafe { win32_console::_isatty(fd) != 0 }
+            })
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -707,7 +965,10 @@ pub fn fd_is_tty(fd: i32) -> bool {
 /// * `stdin_fd` - Input file descriptor to poll.
 /// * `lookahead` - Buffered lookahead bytes from prior CRLF/escape probes.
 /// * `timeout_ms` - Timeout in milliseconds (`-1` = infinite).
-#[expect(unsafe_code, reason = "Audited POSIX `poll` + `read` on `stdin_fd`.")]
+#[cfg_attr(
+    unix,
+    expect(unsafe_code, reason = "Audited POSIX `poll` + `read` on `stdin_fd`.")
+)]
 fn poll_stdin_byte(
     stdin_fd: core::ffi::c_int,
     lookahead: &mut VecDeque<u8>,
@@ -740,47 +1001,11 @@ fn poll_stdin_byte(
     }
     #[cfg(windows)]
     {
-        #[expect(
-            unsafe_code,
-            reason = "Audited Win32 `WaitForSingleObject` + VT input + UCRT `_read` 1-byte key poll."
-        )]
-        // SAFETY: `h` is queried via `_get_osfhandle`; `byte` is a 1-byte stack slot.
-        unsafe {
-            let h_in = win32_console::GetStdHandle(win32_console::STD_INPUT_HANDLE);
-            let mut orig_mode = 0_u32;
-            let has_con =
-                !h_in.is_null() && win32_console::GetConsoleMode(h_in, &raw mut orig_mode) != 0;
-            if has_con {
-                let _ = win32_console::SetConsoleMode(h_in, win32_console::ENABLE_VT_INPUT);
-            }
-            let raw_h = win32_console::_get_osfhandle(stdin_fd);
-            if raw_h != -1 {
-                let wait_ms = if timeout_ms < 0 {
-                    win32_console::INFINITE
-                } else {
-                    u32::try_from(timeout_ms).unwrap_or(0)
-                };
-                let wrc =
-                    win32_console::WaitForSingleObject(raw_h as *mut core::ffi::c_void, wait_ms);
-                if wrc != win32_console::WAIT_OBJECT_0 {
-                    if has_con {
-                        let _ = win32_console::SetConsoleMode(h_in, orig_mode);
-                    }
-                    return None;
-                }
-            }
-            let mut byte = 0_u8;
-            let n = win32_console::_read(stdin_fd, (&raw mut byte).cast(), 1);
-            if has_con {
-                let _ = win32_console::SetConsoleMode(h_in, orig_mode);
-            }
-            if n <= 0 {
-                return Some(Err(coblang_common::CoblangError::ScreenBackend {
-                    message: String::from("_read(stdin) EOF"),
-                }));
-            }
-            Some(Ok(byte))
-        }
+        win32_console::poll_stdin_byte_with(
+            stdin_fd,
+            timeout_ms,
+            &win32_console::Kernel32ScreenIoBackend,
+        )
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -2766,4 +2991,322 @@ pub unsafe extern "C" fn CBL_GC_WINDOW(mode_ptr: *const u8, parms_ptr: *mut u8) 
         let parm_buf = unsafe { core::slice::from_raw_parts_mut(parms_ptr, 16) };
         apply_gc_window_parm_op(st, mode, parm_buf)
     })
+}
+
+#[cfg(all(test, windows))]
+/// Unit tests covering all [`win32_console::Win32ScreenIoBackend`] console, pipe, and timeout branches.
+mod win32_screen_tests {
+    use super::win32_console::{
+        Kernel32ScreenIoBackend, Win32ScreenIoBackend, ensure_vt_output_with, poll_stdin_byte_with,
+    };
+    use core::ffi::c_int;
+    use std::cell::Cell;
+
+    /// Configurable mock [`Win32ScreenIoBackend`] for headless CI branch coverage.
+    struct MockScreenBackend {
+        /// Simulated stdout console mode.
+        out_con: Option<u32>,
+        /// Simulated stdin console mode.
+        in_con: Option<u32>,
+        /// Simulated `_get_osfhandle` return value.
+        raw_h: isize,
+        /// Simulated `is_pipe_handle` result.
+        is_pipe: bool,
+        /// Sequence of `(ok, avail)` values returned by `peek_pipe`.
+        peek_empty_calls: Cell<u8>,
+        /// Whether `peek_pipe` reports broken pipe (`false`) vs ready byte (`true`) once `peek_empty_calls == 0`.
+        peek_ok: bool,
+        /// Simulated `wait_handle` result.
+        wait_ok: bool,
+        /// Simulated `read_one_byte` result.
+        read_res: (c_int, u8),
+    }
+
+    impl Win32ScreenIoBackend for MockScreenBackend {
+        /// Returns `(1, ok, mode)` from `self.out_con`.
+        fn query_stdout_console(&self) -> (usize, c_int, u32) {
+            match self.out_con {
+                Some(m) => (1, 1, m),
+                None => (1, 0, 0),
+            }
+        }
+
+        /// Returns `(2, ok, mode)` from `self.in_con`.
+        fn query_stdin_console(&self) -> (usize, c_int, u32) {
+            match self.in_con {
+                Some(m) => (2, 1, m),
+                None => (2, 0, 0),
+            }
+        }
+
+        /// No-op console mode setter (`Kernel32ScreenIoBackend::set_console_mode` is also exercised with `0`).
+        ///
+        /// # Arguments
+        ///
+        /// * `_handle_addr` - Ignored handle.
+        /// * `_mode` - Ignored mode.
+        fn set_console_mode(&self, _handle_addr: usize, _mode: u32) {}
+
+        /// Returns `self.raw_h`.
+        ///
+        /// # Arguments
+        ///
+        /// * `_fd` - Ignored descriptor.
+        fn osfhandle(&self, _fd: c_int) -> isize {
+            self.raw_h
+        }
+
+        /// Returns `self.is_pipe`.
+        ///
+        /// # Arguments
+        ///
+        /// * `_raw_h` - Ignored handle.
+        fn is_pipe_handle(&self, _raw_h: isize) -> bool {
+            self.is_pipe
+        }
+
+        /// Decrements `peek_empty_calls` before returning `(self.peek_ok, 1)`.
+        ///
+        /// # Arguments
+        ///
+        /// * `_raw_h` - Ignored handle.
+        fn peek_pipe(&self, _raw_h: isize) -> (bool, u32) {
+            let rem = self.peek_empty_calls.get();
+            if rem > 0 {
+                self.peek_empty_calls.set(rem - 1);
+                (true, 0)
+            } else {
+                (self.peek_ok, u32::from(self.peek_ok))
+            }
+        }
+
+        /// Returns `self.wait_ok`.
+        ///
+        /// # Arguments
+        ///
+        /// * `_raw_h` - Ignored handle.
+        /// * `_wait_ms` - Ignored timeout.
+        fn wait_handle(&self, _raw_h: isize, _wait_ms: u32) -> bool {
+            self.wait_ok
+        }
+
+        /// Returns `self.read_res`.
+        ///
+        /// # Arguments
+        ///
+        /// * `_fd` - Ignored descriptor.
+        fn read_one_byte(&self, _fd: c_int) -> (c_int, u8) {
+            self.read_res
+        }
+    }
+
+    /// Exercises every console, pipe, non-pipe, timeout, EOF, and invalid-fd branch on Windows.
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Table-driven mock + live Win32 pipe/console branch suite."
+    )]
+    fn win32_screen_console_and_pipe_branches() {
+        Kernel32ScreenIoBackend.set_console_mode(0, 0);
+        let _ = super::fd_is_tty(-1);
+        let _ = super::fd_is_tty(0);
+
+        ensure_vt_output_with(&MockScreenBackend {
+            out_con: Some(1),
+            in_con: None,
+            raw_h: -1,
+            is_pipe: false,
+            peek_empty_calls: Cell::new(0),
+            peek_ok: true,
+            wait_ok: true,
+            read_res: (1, b'A'),
+        });
+        ensure_vt_output_with(&MockScreenBackend {
+            out_con: None,
+            in_con: None,
+            raw_h: -1,
+            is_pipe: false,
+            peek_empty_calls: Cell::new(0),
+            peek_ok: true,
+            wait_ok: true,
+            read_res: (1, b'A'),
+        });
+
+        // 1. Invalid handle (`raw_h == -1`) + console mode present + EOF (`n <= 0`).
+        let eof_res = poll_stdin_byte_with(
+            -1,
+            0,
+            &MockScreenBackend {
+                out_con: None,
+                in_con: Some(3),
+                raw_h: -1,
+                is_pipe: false,
+                peek_empty_calls: Cell::new(0),
+                peek_ok: true,
+                wait_ok: true,
+                read_res: (0, 0),
+            },
+        );
+        assert!(matches!(eof_res, Some(Err(_))));
+
+        // 2. Non-pipe handle (`WaitForSingleObject`) timeout (`wait_ok == false`) & infinite ready (`timeout_ms < 0`).
+        assert!(
+            poll_stdin_byte_with(
+                0,
+                5,
+                &MockScreenBackend {
+                    out_con: None,
+                    in_con: Some(3),
+                    raw_h: 10,
+                    is_pipe: false,
+                    peek_empty_calls: Cell::new(0),
+                    peek_ok: true,
+                    wait_ok: false,
+                    read_res: (1, b'X'),
+                },
+            )
+            .is_none()
+        );
+        assert_eq!(
+            poll_stdin_byte_with(
+                0,
+                -1,
+                &MockScreenBackend {
+                    out_con: None,
+                    in_con: None,
+                    raw_h: 10,
+                    is_pipe: false,
+                    peek_empty_calls: Cell::new(0),
+                    peek_ok: true,
+                    wait_ok: true,
+                    read_res: (1, b'Q'),
+                },
+            )
+            .and_then(Result::ok),
+            Some(b'Q')
+        );
+
+        // 3. Pipe handle: 1 empty sleep tick then ready (`timeout_ms < 0`), timeout (`timeout_ms == 0`), and broken pipe (`!ok`).
+        assert_eq!(
+            poll_stdin_byte_with(
+                0,
+                -1,
+                &MockScreenBackend {
+                    out_con: None,
+                    in_con: None,
+                    raw_h: 20,
+                    is_pipe: true,
+                    peek_empty_calls: Cell::new(1),
+                    peek_ok: true,
+                    wait_ok: false,
+                    read_res: (1, b'P'),
+                },
+            )
+            .and_then(Result::ok),
+            Some(b'P')
+        );
+        assert!(
+            poll_stdin_byte_with(
+                0,
+                0,
+                &MockScreenBackend {
+                    out_con: None,
+                    in_con: None,
+                    raw_h: 20,
+                    is_pipe: true,
+                    peek_empty_calls: Cell::new(2),
+                    peek_ok: true,
+                    wait_ok: false,
+                    read_res: (1, b'P'),
+                },
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            poll_stdin_byte_with(
+                0,
+                5,
+                &MockScreenBackend {
+                    out_con: None,
+                    in_con: None,
+                    raw_h: 20,
+                    is_pipe: true,
+                    peek_empty_calls: Cell::new(0),
+                    peek_ok: false,
+                    wait_ok: false,
+                    read_res: (0, 0),
+                },
+            ),
+            Some(Err(_))
+        ));
+
+        // 4. Exercise real `Kernel32ScreenIoBackend` methods (`osfhandle`, `is_pipe_handle`, `peek_pipe`, `wait_handle`, `read_one_byte`).
+        let mut la = std::collections::VecDeque::new();
+        let _ = super::poll_stdin_byte(-1, &mut la, 0);
+        {
+            #[expect(
+                unsafe_code,
+                reason = "Audited UCRT `_pipe`, `_write`, and `_close` test declarations."
+            )]
+            unsafe extern "C" {
+                /// Creates an anonymous UCRT `(read_fd, write_fd)` pipe pair.
+                ///
+                /// # Arguments
+                ///
+                /// * `pfds` - Two-element `[read_fd, write_fd]` output array.
+                /// * `psize` - Pipe buffer size in bytes.
+                /// * `textmode` - UCRT translation mode (`_O_BINARY = 0x8000`).
+                fn _pipe(pfds: *mut c_int, psize: u32, textmode: c_int) -> c_int;
+                /// Writes `count` bytes from `buf` to UCRT descriptor `fd`.
+                ///
+                /// # Arguments
+                ///
+                /// * `fd` - Destination UCRT descriptor.
+                /// * `buf` - Source byte buffer.
+                /// * `count` - Byte count.
+                fn _write(fd: c_int, buf: *const core::ffi::c_void, count: u32) -> c_int;
+                /// Closes UCRT descriptor `fd`.
+                ///
+                /// # Arguments
+                ///
+                /// * `fd` - Descriptor to close.
+                fn _close(fd: c_int) -> c_int;
+            }
+            #[expect(
+                unsafe_code,
+                reason = "Exercises real Win32 pipe fd with `poll_stdin_byte`."
+            )]
+            crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| {
+                // SAFETY: `fds` is a 2-element stack array closed cleanly before returning.
+                unsafe {
+                    let mut fds = [-1_i32; 2];
+                    let _ = _pipe(fds.as_mut_ptr(), 4096, 0x8000);
+                    let [rfd, wfd] = fds;
+                    assert!(super::poll_stdin_byte(rfd, &mut la, 0).is_none());
+                    let k = b'K';
+                    let _ = _write(wfd, (&raw const k).cast(), 1);
+                    assert_eq!(
+                        super::poll_stdin_byte(rfd, &mut la, 10).and_then(Result::ok),
+                        Some(b'K')
+                    );
+                    let _ = _close(wfd);
+                    assert!(matches!(
+                        super::poll_stdin_byte(rfd, &mut la, 10),
+                        Some(Err(_))
+                    ));
+                    let _ = _close(rfd);
+                }
+            });
+        }
+        let tmp = std::env::temp_dir().join(format!("coblang-scr-wait-{}", std::process::id()));
+        let miss = tmp.with_extension("missing");
+        let _ = std::fs::write(&tmp, b"W");
+        for p in [&miss, &tmp] {
+            if let Ok(f) = std::fs::File::open(p) {
+                use std::os::windows::io::AsRawHandle as _;
+                assert!(Kernel32ScreenIoBackend.wait_handle(f.as_raw_handle() as isize, 0));
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

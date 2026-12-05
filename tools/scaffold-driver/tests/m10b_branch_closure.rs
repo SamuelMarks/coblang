@@ -985,7 +985,7 @@ fn pipeline_final_save_temps_and_companion_branches() -> Result<()> {
     Ok(())
 }
 
-/// Verifies explicit `-A -std=...` and `-A --std=...` companion C standard overrides succeed.
+/// Verifies explicit `-A -std=...` / `-A --std=...` overrides and blocked assembly output error paths.
 ///
 /// # Arguments
 ///
@@ -1008,6 +1008,16 @@ fn verify_c_companion_std_override_flags(abs_c: &Path, tmp: &Path) {
             0
         );
     }
+    assert_ne!(
+        run_drv(
+            DriverFlavor::Cobc,
+            &["-c", "-o", "comp_std1.o/sub.o", "s1.s"],
+            &[],
+            tmp,
+        )
+        .0,
+        0
+    );
 }
 
 /// Closes `-m -j` module execution, `$COB_*_EXT` link suffixes, absolute `.o` inputs, and `cobcrun -c` precedence.

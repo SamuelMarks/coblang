@@ -255,7 +255,7 @@ mod win32_flock {
     ///
     /// * `file` - Open [`File`] handle.
     /// * `exclusive` - `true` for exclusive lock, `false` for shared lock.
-    pub fn try_lock_file(file: &File, exclusive: bool) -> bool {
+    pub(super) fn try_lock_file(file: &File, exclusive: bool) -> bool {
         let flags = if exclusive {
             LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK
         } else {
@@ -283,7 +283,7 @@ mod win32_flock {
     /// # Arguments
     ///
     /// * `file` - Open [`File`] handle.
-    pub fn unlock_file(file: &File) {
+    pub(super) fn unlock_file(file: &File) {
         let mut ov = Win32Overlapped {
             internal: 0,
             internal_high: 0,
@@ -6618,9 +6618,10 @@ extern "C" fn init_fileio_builtin_symbols() {
 #[used]
 #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
 #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(windows, unsafe(link_section = ".CRT$XCU"))]
 #[expect(
     unsafe_code,
-    reason = "Standard Mach-O `__DATA,__mod_init_func` / ELF `.init_array` function pointer."
+    reason = "Standard Mach-O `__DATA,__mod_init_func` / ELF `.init_array` / PE `.CRT$XCU` initializer pointer."
 )]
 static FILEIO_BUILTIN_INIT: extern "C" fn() = init_fileio_builtin_symbols;
 
@@ -7975,7 +7976,9 @@ pub(crate) unsafe fn drain_sort_into_open_connector(
 /// Safe test-only wrappers for integration testing `fileio_abi` from crates with `unsafe_code = "forbid"`.
 #[doc(hidden)]
 pub mod test_support {
-    use core::ffi::{c_int, c_void};
+    use core::ffi::c_int;
+    #[cfg(unix)]
+    use core::ffi::c_void;
     use core::ptr;
     use std::fs::File;
     use std::io;
@@ -8517,6 +8520,94 @@ pub mod test_support {
             let _ = unsafe { waitpid(pid, &raw mut wstatus, 0) };
             wstatus
         }
+    }
+
+    /// Redirects Windows UCRT `stdin` (`fd 0`) to a pipe containing `input` for the duration of `f`.
+    ///
+    /// # Arguments
+    ///
+    /// * `input` - Bytes written to the pipe before calling `f`.
+    /// * `f` - Callback reading from standard input.
+    #[cfg(windows)]
+    #[expect(
+        unsafe_code,
+        reason = "Audited UCRT `_open_osfhandle`/`_dup`/`_dup2`/`_close` stdin redirection under test lock."
+    )]
+    pub fn with_stdin_bytes(input: &[u8], f: impl FnOnce()) {
+        use std::io::Write as _;
+        use std::os::windows::io::IntoRawHandle as _;
+
+        unsafe extern "C" {
+            /// Associates a UCRT descriptor with a Win32 OS `HANDLE`.
+            ///
+            /// # Arguments
+            ///
+            /// * `osfhandle` - Raw Win32 handle.
+            /// * `flags` - UCRT open flags (`0`).
+            fn _open_osfhandle(osfhandle: isize, flags: c_int) -> c_int;
+            /// Duplicates open UCRT descriptor `oldfd`.
+            ///
+            /// # Arguments
+            ///
+            /// * `oldfd` - Source descriptor.
+            fn _dup(oldfd: c_int) -> c_int;
+            /// Duplicates `oldfd` onto target descriptor `newfd`.
+            ///
+            /// # Arguments
+            ///
+            /// * `oldfd` - Source descriptor.
+            /// * `newfd` - Target descriptor.
+            fn _dup2(oldfd: c_int, newfd: c_int) -> c_int;
+            /// Closes UCRT descriptor `fd`.
+            ///
+            /// # Arguments
+            ///
+            /// * `fd` - Descriptor to close.
+            fn _close(fd: c_int) -> c_int;
+        }
+
+        let _ = io::pipe().ok().map(|(reader, mut writer)| {
+            let _ = writer.write_all(input);
+            drop(writer);
+            // SAFETY: Transfers `reader` exclusively to UCRT `_open_osfhandle` and restores fd `0` around `f()`.
+            crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| unsafe {
+                let rfd = _open_osfhandle(reader.into_raw_handle() as isize, 0);
+                let saved = _dup(0);
+                let _ = _dup2(rfd, 0);
+                let _ = _close(rfd);
+                f();
+                let _ = _dup2(saved, 0);
+                let _ = _close(saved);
+            });
+        });
+    }
+
+    /// Spawns an isolated single-threaded child worker on Windows that runs
+    /// [`super::coblang_rt_file_fatal_abort`] with `suppress = false`, returning its non-zero exit code.
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - Fallback wire spec slice.
+    #[cfg(windows)]
+    #[must_use]
+    pub fn run_forked_fatal_abort(spec: &[u8]) -> i32 {
+        let _ = spec;
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                Command::new(exe)
+                    .args([
+                        "--test-threads=1",
+                        "--ignored",
+                        "--exact",
+                        "isolated_windows_fatal_abort_worker",
+                        "--nocapture",
+                    ])
+                    .status()
+                    .ok()
+            })
+            .and_then(|st| st.code())
+            .unwrap_or(1)
     }
 
     /// Exposes `super::write_report_line_to_open_file` for integration tests.

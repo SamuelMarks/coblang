@@ -17,12 +17,13 @@ pub use debug_info::{
 };
 pub use linker::{
     LinkArtifactKind, LinkerInvocationSpec, MsvcLinkerSpec, format_combined_command_error,
-    invoke_msvc_linker, invoke_system_linker, locate_runtime_lib_dir, resolve_output_path,
+    has_runtime_lib, invoke_msvc_linker, invoke_system_linker, locate_runtime_lib_dir,
+    resolve_output_path,
 };
 pub use llvm_bridge::{
     CodegenEmissionOptions, CoffSymbolBinding, CompiledObjectArtifact, OwnedLlvmModule,
-    apply_coff_module_attributes, classify_coff_symbol_visibility, emit_llvm_ir_text,
-    emit_target_assembly, emit_target_object, emit_target_object_with_options,
+    apply_coff_module_attributes, assemble_inline_asm_to_object, classify_coff_symbol_visibility,
+    emit_llvm_ir_text, emit_target_assembly, emit_target_object, emit_target_object_with_options,
     host_default_target_triple, is_runtime_abi_symbol, normalize_target_assembly_for_gnu_as,
     optimize_llvm_module, resolve_target_cpu_and_features, run_llvm_pass_pipeline,
     run_lto_pre_link_passes, select_baseline_cpu_for_triple, select_baseline_features_for_triple,

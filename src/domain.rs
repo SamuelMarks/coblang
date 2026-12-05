@@ -997,6 +997,16 @@ impl LlvmToolchainVersion {
         }
     }
 
+    /// Returns the `func.func` attribute dictionary key that `--convert-func-to-llvm` forwards to
+    /// `llvm.func` `passthrough` attributes (`"passthrough"` in MLIR 20, `"llvm.passthrough"` in MLIR 23).
+    #[must_use]
+    pub const fn func_passthrough_attr_key(self) -> &'static str {
+        match self {
+            Self::V20 => "passthrough",
+            Self::V23 => "llvm.passthrough",
+        }
+    }
+
     /// Returns the bracketed CLI `--version` tag (`"[MLIR/LLVM 20]"` or `"[MLIR/LLVM 23]"`).
     #[must_use]
     pub const fn version_banner_tag(self) -> &'static str {

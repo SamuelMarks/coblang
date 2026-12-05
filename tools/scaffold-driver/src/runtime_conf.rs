@@ -569,13 +569,13 @@ pub fn evaluate_runtime_config(
     let mut preloads: Vec<String> = Vec::new();
     let mut search_dirs: Vec<PathBuf> = Vec::new();
     if let Some(lp) = env_map.get("COB_LIBRARY_PATH") {
-        for part in lp.split(':').filter(|s| !s.is_empty()) {
+        for part in coblang_dynload::split_cobol_search_path_list(lp) {
             search_dirs.push(cwd.join(part));
         }
     }
     if let Some(pl) = env_map.get("COB_PRE_LOAD") {
-        for part in pl.split(':').filter(|s| !s.is_empty()) {
-            preloads.push(String::from(part));
+        for part in coblang_dynload::split_cobol_search_path_list(pl) {
+            preloads.push(part.to_string_lossy().into_owned());
         }
     }
 
@@ -770,12 +770,12 @@ fn apply_runtime_cfg_entry(
             }
         }
         "pre_load" | "cob_pre_load" => {
-            for item in raw_val.split(':').filter(|s| !s.is_empty()) {
-                ctx.preloads.push(String::from(item));
+            for item in coblang_dynload::split_cobol_search_path_list(raw_val) {
+                ctx.preloads.push(item.to_string_lossy().into_owned());
             }
         }
         "library_path" | "cob_library_path" => {
-            for item in raw_val.split(':').filter(|s| !s.is_empty()) {
+            for item in coblang_dynload::split_cobol_search_path_list(raw_val) {
                 ctx.search_dirs.push(ctx.cwd.join(item));
             }
         }

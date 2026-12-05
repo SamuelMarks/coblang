@@ -188,6 +188,7 @@ static void __coblang_sigterm_init(void) {
     }
 }
 
+#ifndef _WIN32
 typedef int32_t (*__cob_real_dbg_prep_t)(
     uint8_t *, int64_t, int32_t, const uint8_t *, int64_t,
     int32_t, int64_t, int64_t, int64_t, const uint8_t *, int64_t);
@@ -280,14 +281,8 @@ int32_t coblang_rt_m13_debug_prepare(
     }
     static __cob_real_dbg_prep_t real_fn = 0;
     if (!real_fn) {
-#ifdef _WIN32
-        HMODULE rt_mod = GetModuleHandleW(L"coblang_rt.dll");
-        if (rt_mod) {
-            real_fn = (__cob_real_dbg_prep_t)(void *)GetProcAddress(rt_mod, "coblang_rt_m13_debug_prepare");
-        }
-#else
         real_fn = (__cob_real_dbg_prep_t)dlsym(RTLD_NEXT, "coblang_rt_m13_debug_prepare");
-#endif
     }
     return real_fn ? real_fn(di, dil, ln, nm, nml, op, s1, s2, s3, ct, ctl) : 0;
 }
+#endif

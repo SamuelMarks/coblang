@@ -58,6 +58,7 @@ use coblang_rt_core::{
     with_global_runtime,
 };
 
+#[cfg(unix)]
 #[expect(
     unsafe_code,
     reason = "POSIX `fork` and `waitpid` declarations for isolated child-process exit/signal tests."
@@ -101,7 +102,7 @@ fn acquire_clean_guard() -> MutexGuard<'static, ()> {
 /// * `tag` - Test `&str` tag argument.
 fn make_scratch_dir(tag: &str) -> Result<PathBuf> {
     let n = GAP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = PathBuf::from("/tmp").join(format!("cg-{tag}-{}-{n}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("cg-{tag}-{}-{n}", std::process::id()));
     fs::create_dir_all(&dir)?;
     Ok(dir)
 }
@@ -166,27 +167,105 @@ fn make_zoned_spec(digits: u8) -> Vec<u8> {
     })
 }
 
-/// Runs `child_fn` inside a forked child process and returns the raw `waitpid` status.
-#[expect(
-    unsafe_code,
-    reason = "Audited single-threaded `fork`/`waitpid` wrapper while holding `GAP_LOCK`."
-)]
-/// Helper `run_in_forked_child`.
+/// Runs `mode` inside a forked/spawned child process and returns a non-zero status on exit/abort.
 ///
 /// # Arguments
 ///
-/// * `child_fn` - Test `impl FnOnce()` child fn argument.
-fn run_in_forked_child(child_fn: impl FnOnce()) -> c_int {
-    // SAFETY: Caller holds `GAP_LOCK`, ensuring single-threaded fork in this test binary.
-    let pid = unsafe { fork() };
-    if pid == 0 {
-        child_fn();
-        std::process::exit(0);
+/// * `mode` - Worker mode selector (`"move_desc_exit"`, `"sig_dump_false"`, or `"sig_dump_true"`).
+/// * `child_fn` - Closure executed directly inside `fork()` on Unix.
+#[cfg_attr(
+    unix,
+    expect(
+        unsafe_code,
+        reason = "Audited single-threaded `fork`/`waitpid` wrapper while holding `GAP_LOCK`."
+    )
+)]
+fn run_in_forked_child(mode: &str, child_fn: impl FnOnce()) -> c_int {
+    #[cfg(unix)]
+    {
+        let _ = mode;
+        // SAFETY: Caller holds `GAP_LOCK`, ensuring single-threaded fork in this test binary.
+        let pid = unsafe { fork() };
+        if pid == 0 {
+            child_fn();
+            std::process::exit(0);
+        }
+        let mut wstatus: c_int = 0;
+        // SAFETY: `pid` is a valid child PID and `wstatus` is a writable stack slot.
+        let _ = unsafe { waitpid(pid, &raw mut wstatus, 0) };
+        wstatus
     }
-    let mut wstatus: c_int = 0;
-    // SAFETY: `pid` is a valid child PID and `wstatus` is a writable stack slot.
-    let _ = unsafe { waitpid(pid, &raw mut wstatus, 0) };
-    wstatus
+    #[cfg(windows)]
+    {
+        let _ = child_fn;
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| {
+                std::process::Command::new(exe)
+                    .env("GAP_WORKER_MODE", mode)
+                    .args([
+                        "--test-threads=1",
+                        "--ignored",
+                        "--exact",
+                        "gap_windows_isolated_exit_worker",
+                        "--nocapture",
+                    ])
+                    .status()
+                    .ok()
+            })
+            .and_then(|st| st.code())
+            .unwrap_or(1)
+    }
+}
+
+#[cfg(windows)]
+/// Isolated single-threaded child worker exercising exit/signal branches on Windows.
+#[test]
+#[ignore = "invoked via --ignored subprocess by run_in_forked_child on Windows"]
+#[expect(
+    unsafe_code,
+    reason = "Exercises C-ABI fatal exit/signal paths in child process."
+)]
+fn gap_windows_isolated_exit_worker() {
+    match std::env::var("GAP_WORKER_MODE").as_deref() {
+        Ok("move_desc_exit") => {
+            let z3 = make_zoned_spec(3);
+            let _ = coblang_rt_m13_set_turn(-97, 1);
+            with_c_abi_state(|st| st.stop_run_exit_enabled = true);
+            let mut child_dst = *b"000";
+            // SAFETY: Valid stack buffers in isolated child process.
+            unsafe {
+                let _ = coblang_rt_move_desc(
+                    0,
+                    b"ABC".as_ptr(),
+                    3,
+                    z3.as_ptr(),
+                    z3.len(),
+                    child_dst.as_mut_ptr(),
+                    3,
+                    z3.as_ptr(),
+                    z3.len(),
+                );
+            }
+        }
+        Ok("sig_dump_false") => {
+            with_c_abi_state(|st| {
+                st.stop_run_exit_enabled = true;
+                st.reset();
+            });
+            record_signal_stmt_location("sig_gap.cob:33");
+            set_in_fatal_sig_dump_for_test(false);
+            cob_sig_handler(11);
+        }
+        _ => {
+            with_c_abi_state(|st| {
+                st.stop_run_exit_enabled = true;
+                st.reset();
+            });
+            set_in_fatal_sig_dump_for_test(true);
+            cob_sig_handler(11);
+        }
+    }
 }
 
 /// Exercises all `L:` Linkage and `BASED` owner/item message branches in `m11_abi::coblang_rt_check_based`.
@@ -443,7 +522,7 @@ fn field_abi_gnu_debug_move_and_check_numeric_modes() {
     }
 
     // Forked child covering `stop_run_exit_enabled == true` -> `std::process::exit(1)`:
-    let wst = run_in_forked_child(|| {
+    let wst = run_in_forked_child("move_desc_exit", || {
         with_c_abi_state(|st| st.stop_run_exit_enabled = true);
         let mut child_dst = *b"000";
         // SAFETY: Valid stack buffers in child process.
@@ -852,7 +931,7 @@ fn exercise_any_numeric_and_sig_handler() {
     with_c_abi_state(|st| st.module_stack.clear());
     invoke_any_numeric_with_typed_attrs(&mut n0, &mut n1, bin_attr);
 
-    let wst1 = run_in_forked_child(|| {
+    let wst1 = run_in_forked_child("sig_dump_false", || {
         with_c_abi_state(|st| {
             st.stop_run_exit_enabled = true;
             st.reset();
@@ -863,7 +942,7 @@ fn exercise_any_numeric_and_sig_handler() {
     });
     assert_ne!(wst1, 0);
 
-    let wst2 = run_in_forked_child(|| {
+    let wst2 = run_in_forked_child("sig_dump_true", || {
         with_c_abi_state(|st| {
             st.stop_run_exit_enabled = true;
             st.reset();

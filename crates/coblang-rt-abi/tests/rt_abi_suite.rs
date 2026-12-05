@@ -325,14 +325,29 @@ fn dynamic_call_abi_and_search_dirs() -> Result<()> {
     fs::create_dir_all(&dir)?;
 
     let c_path = dir.join("abimod.c");
-    let so_path = dir.join("abimod.so");
-    fs::write(&c_path, "int __coblang_prog_ABIMOD(void) { return 23; }\n")?;
+    let so_path = dir.join(if cfg!(windows) {
+        "abimod.dll"
+    } else {
+        "abimod.so"
+    });
+    fs::write(
+        &c_path,
+        "#ifdef _WIN32\n__declspec(dllexport)\n#endif\nint __coblang_prog_ABIMOD(void) { return 23; }\n",
+    )?;
+    #[cfg(not(target_env = "msvc"))]
     let status = Command::new("cc")
         .arg("-shared")
         .arg("-fPIC")
         .arg(&c_path)
         .arg("-o")
         .arg(&so_path)
+        .status()?;
+    #[cfg(target_env = "msvc")]
+    let status = Command::new("cl.exe")
+        .current_dir(&dir)
+        .args(["/nologo", "/MD", "/LD"])
+        .arg(&c_path)
+        .arg(format!("/Fe{}", so_path.display()))
         .status()?;
     assert!(status.success());
 
@@ -1370,6 +1385,21 @@ fn windows_ucrt_mbi_helpers_and_libcob_header_conformance() {
     assert!(is_win32_mbi_readable(0x1000, 0x02));
     assert!(is_win32_mbi_readable(0x1000, 0x04));
 
+    let probe_val = 0x1234_5678_u64;
+    assert!(coblang_rt::m13_abi::is_readable_memory_range(
+        (&raw const probe_val).addr(),
+        size_of::<u64>()
+    ));
+    assert!(!coblang_rt::m13_abi::is_readable_memory_range(0x1000, 16));
+    assert!(!coblang_rt::m13_abi::is_readable_memory_range(
+        usize::MAX,
+        2
+    ));
+    assert!(!coblang_rt::m13_abi::is_readable_memory_range(
+        usize::MAX - 4096,
+        16
+    ));
+
     let _guard = ABI_STATE_LOCK.lock();
     #[expect(
         unsafe_code,
@@ -1388,9 +1418,12 @@ fn windows_ucrt_mbi_helpers_and_libcob_header_conformance() {
     let tmp_dir = std::env::temp_dir().join(format!("coblang_hdr_chk_{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp_dir);
     let c_src = tmp_dir.join("hdr_c17.c");
+    let c_preinc_src = tmp_dir.join("hdr_c17_preinc.c");
     let cxx_src = tmp_dir.join("hdr_cxx20.cpp");
     let snippet = "#include <libcob.h>\nint check_hdr(void) { return COB_TYPE_ALPHANUMERIC; }\n";
+    let preinc_snippet = "#include <stdio.h>\n#include <setjmp.h>\n#include <libcob.h>\nint check_hdr(void) { return cob_call_with_exception_check(\"X\", 0, (void **)0); }\n";
     let _ = fs::write(&c_src, snippet);
+    let _ = fs::write(&c_preinc_src, preinc_snippet);
     let _ = fs::write(&cxx_src, snippet);
 
     #[cfg(not(target_env = "msvc"))]
@@ -1402,6 +1435,14 @@ fn windows_ucrt_mbi_helpers_and_libcob_header_conformance() {
             .arg(&c_src)
             .status();
         assert!(st_c.is_ok_and(|s| s.success()));
+
+        let st_c_preinc = Command::new("cc")
+            .args(["-std=c17", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"])
+            .arg("-I")
+            .arg(&inc_dir)
+            .arg(&c_preinc_src)
+            .status();
+        assert!(st_c_preinc.is_ok_and(|s| s.success()));
 
         let st_cxx = Command::new("c++")
             .args(["-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"])

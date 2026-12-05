@@ -29,25 +29,10 @@ fn make_tmp_dir(tag: &str) -> Result<PathBuf> {
 
 /// Resolves the directory containing `libcoblang_rt` for native linking and dynamic execution.
 fn find_rt_lib_dir() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors().skip(1).take(6) {
-            let mut cands = vec![anc.to_path_buf(), anc.join("deps")];
-            if let Ok(entries) = fs::read_dir(anc.join("build").join("coblang-rt-abi")) {
-                for entry in entries.flatten() {
-                    cands.push(entry.path().join("out"));
-                }
-            }
-            for cand in cands {
-                if cand.join("libcoblang_rt.dylib").exists()
-                    || cand.join("libcoblang_rt.so").exists()
-                    || cand.join("libcoblang_rt.a").exists()
-                {
-                    return cand;
-                }
-            }
-        }
-    }
-    PathBuf::from(".")
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| coblang_codegen::locate_runtime_lib_dir(None, Some(&exe), &[]).ok())
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Invokes `execute_compiler_driver` with `flavor` and `raw_args` inside `cwd`.
@@ -88,10 +73,18 @@ fn invoke_driver(flavor: DriverFlavor, raw_args: &[&str], cwd: &Path) -> (u8, St
 /// * `bin_path` - Path to the compiled native binary.
 fn run_native_bin(bin_path: &Path) -> Result<String> {
     let rt_dir = find_rt_lib_dir();
-    let run = Command::new(bin_path)
-        .env("DYLD_LIBRARY_PATH", &rt_dir)
-        .env("LD_LIBRARY_PATH", &rt_dir)
-        .output()?;
+    let mut cmd = Command::new(bin_path);
+    cmd.env("DYLD_LIBRARY_PATH", &rt_dir)
+        .env("LD_LIBRARY_PATH", &rt_dir);
+    #[cfg(windows)]
+    {
+        let path_val = match std::env::var("PATH") {
+            Ok(p) => format!("{};{p}", rt_dir.display()),
+            Err(_) => rt_dir.display().to_string(),
+        };
+        cmd.env("PATH", path_val);
+    }
+    let run = cmd.output()?;
     assert!(
         run.status.success(),
         "binary `{}` failed ({:?}): {}",
@@ -307,13 +300,22 @@ PROCEDURE DIVISION.
         );
         assert_eq!(rc_m, 0, "{flag} failed: {err_m}");
         let rt_dir = find_rt_lib_dir();
-        let cr_run = Command::new(env!("CARGO_BIN_EXE_cobcrun-shim"))
+        let mut cr_cmd = Command::new(env!("CARGO_BIN_EXE_cobcrun-shim"));
+        cr_cmd
             .args(["-M", ".", "MODETEST"])
             .current_dir(&mod_dir)
             .env("COBLANG_RT_LIB_DIR", &rt_dir)
             .env("DYLD_LIBRARY_PATH", &rt_dir)
-            .env("LD_LIBRARY_PATH", &rt_dir)
-            .output()?;
+            .env("LD_LIBRARY_PATH", &rt_dir);
+        #[cfg(windows)]
+        {
+            let path_val = match std::env::var("PATH") {
+                Ok(p) => format!("{};{p}", rt_dir.display()),
+                Err(_) => rt_dir.display().to_string(),
+            };
+            cr_cmd.env("PATH", path_val);
+        }
+        let cr_run = cr_cmd.output()?;
         assert!(
             cr_run.status.success(),
             "cobcrun failed: {}",

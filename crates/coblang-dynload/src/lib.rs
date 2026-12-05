@@ -5,7 +5,9 @@ pub mod process_sandbox;
 /// Audited in-binary and shared-library dynamic `CALL` / `CANCEL` module registry.
 pub mod registry;
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+#[cfg(unix)]
+use std::ffi::CString;
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -93,11 +95,11 @@ mod win32_dl {
     use core::ffi::{c_char, c_void};
 
     /// `LOAD_WITH_ALTERED_SEARCH_PATH` (`0x0000_0008`).
-    pub const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+    pub(super) const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
     /// `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` (`0x0000_0004`).
-    pub const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+    pub(super) const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
     /// `FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS` (`0x1000 | 0x0200`).
-    pub const FORMAT_MESSAGE_FLAGS: u32 = 0x0000_1200;
+    pub(super) const FORMAT_MESSAGE_FLAGS: u32 = 0x0000_1200;
 
     #[expect(
         unsafe_code,
@@ -112,7 +114,7 @@ mod win32_dl {
         /// * `lpLibFileName` - NUL-terminated UTF-16 module path.
         /// * `hFile` - Reserved (`null`).
         /// * `dwFlags` - `LOAD_LIBRARY_*` bitmask.
-        pub fn LoadLibraryExW(
+        pub(super) fn LoadLibraryExW(
             lpLibFileName: *const u16,
             hFile: *mut c_void,
             dwFlags: u32,
@@ -124,7 +126,7 @@ mod win32_dl {
         /// * `dwFlags` - `GET_MODULE_HANDLE_EX_FLAG_*` bitmask.
         /// * `lpModuleName` - Module name or symbol address.
         /// * `phModule` - Output `HMODULE` slot.
-        pub fn GetModuleHandleExW(
+        pub(super) fn GetModuleHandleExW(
             dwFlags: u32,
             lpModuleName: *const u16,
             phModule: *mut *mut c_void,
@@ -135,15 +137,18 @@ mod win32_dl {
         ///
         /// * `hModule` - Loaded `HMODULE` handle.
         /// * `lpProcName` - NUL-terminated ASCII export name.
-        pub fn GetProcAddress(hModule: *mut c_void, lpProcName: *const c_char) -> *mut c_void;
+        pub(super) fn GetProcAddress(
+            hModule: *mut c_void,
+            lpProcName: *const c_char,
+        ) -> *mut c_void;
         /// Decrements the reference count on `hLibModule` and unmaps it when zero.
         ///
         /// # Arguments
         ///
         /// * `hLibModule` - Loaded `HMODULE` handle.
-        pub fn FreeLibrary(hLibModule: *mut c_void) -> i32;
+        pub(super) fn FreeLibrary(hLibModule: *mut c_void) -> i32;
         /// Returns the calling thread's last Win32 error code.
-        pub fn GetLastError() -> u32;
+        pub(super) fn GetLastError() -> u32;
         /// Formats a Win32 error code into UTF-16 message characters.
         ///
         /// # Arguments
@@ -155,7 +160,7 @@ mod win32_dl {
         /// * `lpBuffer` - Destination UTF-16 buffer.
         /// * `nSize` - Capacity of `lpBuffer` in `u16` code units.
         /// * `Arguments` - Optional insert array (`null`).
-        pub fn FormatMessageW(
+        pub(super) fn FormatMessageW(
             dwFlags: u32,
             lpSource: *const c_void,
             dwMessageId: u32,
@@ -165,7 +170,7 @@ mod win32_dl {
             Arguments: *const c_void,
         ) -> u32;
         /// Returns the pseudo-handle for the current process (`-1`).
-        pub fn GetCurrentProcess() -> *mut c_void;
+        pub(super) fn GetCurrentProcess() -> *mut c_void;
         /// Enumerates loaded `HMODULE` handles in `hProcess`.
         ///
         /// # Arguments
@@ -174,7 +179,7 @@ mod win32_dl {
         /// * `lphModule` - Output array of `HMODULE` pointers.
         /// * `cb` - Byte capacity of `lphModule`.
         /// * `lpcbNeeded` - Output byte count required for all modules.
-        pub fn K32EnumProcessModules(
+        pub(super) fn K32EnumProcessModules(
             hProcess: *mut c_void,
             lphModule: *mut *mut c_void,
             cb: u32,
@@ -188,7 +193,7 @@ mod win32_dl {
         /// * `hWritePipe` - Output write pipe handle slot.
         /// * `lpPipeAttributes` - Optional `SECURITY_ATTRIBUTES` (`null`).
         /// * `nSize` - Suggested buffer size (`0` for system default).
-        pub fn CreatePipe(
+        pub(super) fn CreatePipe(
             hReadPipe: *mut *mut c_void,
             hWritePipe: *mut *mut c_void,
             lpPipeAttributes: *const c_void,
@@ -203,7 +208,7 @@ mod win32_dl {
         /// * `hOutput` - Pseudo-console output pipe write handle.
         /// * `dwFlags` - `PSEUDOCONSOLE_*` flags (`0`).
         /// * `phPC` - Output `HPCON` handle slot.
-        pub fn CreatePseudoConsole(
+        pub(super) fn CreatePseudoConsole(
             size: u32,
             hInput: *mut c_void,
             hOutput: *mut c_void,
@@ -215,7 +220,7 @@ mod win32_dl {
         /// # Arguments
         ///
         /// * `hPC` - Pseudo-console handle created by `CreatePseudoConsole`.
-        pub fn ClosePseudoConsole(hPC: *mut c_void);
+        pub(super) fn ClosePseudoConsole(hPC: *mut c_void);
         /// Queries queued byte count on an anonymous or named Win32 pipe without blocking (`PeekNamedPipe`).
         ///
         /// # Arguments
@@ -226,7 +231,7 @@ mod win32_dl {
         /// * `lpBytesRead` - Optional bytes-peeked output (`null`).
         /// * `lpTotalBytesAvail` - Output total queued bytes available to read without blocking.
         /// * `lpBytesLeftThisMessage` - Optional message bytes output (`null`).
-        pub fn PeekNamedPipe(
+        pub(super) fn PeekNamedPipe(
             hNamedPipe: *mut c_void,
             lpBuffer: *mut c_void,
             nBufferSize: u32,
@@ -690,6 +695,22 @@ pub unsafe fn format_dlerror_ptr(ptr: *const c_char) -> String {
     }
 }
 
+#[cfg(windows)]
+/// Formats a Win32 error code and decoded UTF-16 message slice into a trimmed diagnostic string.
+///
+/// # Arguments
+///
+/// * `code` - Raw Win32 error code returned by `GetLastError`.
+/// * `utf16_units` - UTF-16 slice populated by `FormatMessageW` (`empty` when unmapped).
+#[must_use]
+fn format_win32_error_slice(code: u32, utf16_units: &[u16]) -> String {
+    if utf16_units.is_empty() {
+        format!("Win32 error {code}")
+    } else {
+        String::from_utf16_lossy(utf16_units).trim().to_owned()
+    }
+}
+
 /// Reads the most recent dynamic linker error (`dlerror()` on Unix, `GetLastError()`/`FormatMessageW` on Windows).
 #[must_use]
 fn last_dlerror_message() -> String {
@@ -720,13 +741,7 @@ fn last_dlerror_message() -> String {
             512,
             core::ptr::null(),
         ) as usize;
-        if len == 0 {
-            format!("Win32 error {code}")
-        } else {
-            String::from_utf16_lossy(buf.get(..len).unwrap_or(&[]))
-                .trim()
-                .to_owned()
-        }
+        format_win32_error_slice(code, buf.get(..len).unwrap_or(&[]))
     }
 }
 
@@ -959,45 +974,35 @@ pub fn resolve_in_current_process(
         }
         #[expect(
             unsafe_code,
-            reason = "Audited `GetModuleHandleExW` + `K32EnumProcessModules` export scan across loaded process modules."
+            reason = "Audited `K32EnumProcessModules` + `GetModuleHandleExW` export scan across loaded process modules."
         )]
-        // SAFETY: All output slots and module pointer arrays are stack-initialized and bounds-checked.
+        // SAFETY: `mods` and `needed` are stack-initialized and bounds-checked (`mods[0]` is the main `.exe`).
         unsafe {
-            let mut main_mod: *mut c_void = core::ptr::null_mut();
-            if win32_dl::GetModuleHandleExW(0, core::ptr::null(), &raw mut main_mod) != 0
-                && let Some(raw) = NonNull::new(main_mod)
-            {
-                let handle = LoadedModuleHandle { raw };
-                if let Some(entry) = lookup_symbol_in_raw_handle(handle.raw, module_name) {
-                    return Some((handle, entry));
-                }
-            }
             let mut mods: [*mut c_void; 256] = [core::ptr::null_mut(); 256];
             let mut needed: u32 = 0;
-            let cap_bytes = u32::try_from(core::mem::size_of_val(&mods)).unwrap_or(0);
-            if win32_dl::K32EnumProcessModules(
+            let cap_bytes = u32::try_from(size_of_val(&mods)).unwrap_or(0);
+            let _ = win32_dl::K32EnumProcessModules(
                 win32_dl::GetCurrentProcess(),
                 mods.as_mut_ptr(),
                 cap_bytes,
                 &raw mut needed,
-            ) != 0
+            );
+            let count = (needed as usize / size_of::<*mut c_void>()).min(mods.len());
+            for raw in mods
+                .get(..count)
+                .unwrap_or(&[])
+                .iter()
+                .copied()
+                .filter_map(NonNull::new)
             {
-                let count = (needed as usize / core::mem::size_of::<*mut c_void>()).min(mods.len());
-                for &m in mods.get(..count).unwrap_or(&[]) {
-                    if let Some(raw) = NonNull::new(m)
-                        && let Some(entry) = lookup_symbol_in_raw_handle(raw, module_name)
-                    {
-                        let mut pinned: *mut c_void = core::ptr::null_mut();
-                        if win32_dl::GetModuleHandleExW(
-                            win32_dl::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                            m.cast::<u16>(),
-                            &raw mut pinned,
-                        ) != 0
-                            && let Some(pinned_nn) = NonNull::new(pinned)
-                        {
-                            return Some((LoadedModuleHandle { raw: pinned_nn }, entry));
-                        }
-                    }
+                if let Some(entry) = lookup_symbol_in_raw_handle(raw, module_name) {
+                    let mut pinned: *mut c_void = core::ptr::null_mut();
+                    let _ = win32_dl::GetModuleHandleExW(
+                        win32_dl::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                        raw.as_ptr().cast::<u16>(),
+                        &raw mut pinned,
+                    );
+                    return NonNull::new(pinned).map(|nn| (LoadedModuleHandle { raw: nn }, entry));
                 }
             }
             None
@@ -1431,6 +1436,9 @@ fn open_shared_object_named(
             });
         }
         let mut wide: Vec<u16> = lib_path.as_os_str().encode_wide().collect();
+        if lib_path.extension().is_none() {
+            wide.push(u16::from(b'.'));
+        }
         wide.push(0);
         let flags = if lib_path.is_absolute() {
             win32_dl::LOAD_WITH_ALTERED_SEARCH_PATH
@@ -2158,8 +2166,8 @@ pub fn open_raw_pty_pair(
 /// RAII Windows 10/11 `ConPTY` (`HPCON`) session owning master write/read pipes and child stdio pipes.
 #[derive(Debug)]
 pub struct WinConPtySession {
-    /// Raw `HPCON` pseudo-console handle (`ClosePseudoConsole` on drop).
-    hpcon: usize,
+    /// Non-zero `HPCON` pseudo-console handle (`ClosePseudoConsole` on drop).
+    hpcon: core::num::NonZeroUsize,
     /// Host pipe writing keystrokes into the pseudo-console.
     pub host_input: std::fs::File,
     /// Host pipe reading VT100 output rendered by the pseudo-console.
@@ -2174,17 +2182,167 @@ pub struct WinConPtySession {
 impl Drop for WinConPtySession {
     /// Closes the owned `HPCON` pseudo-console handle via `ClosePseudoConsole`.
     fn drop(&mut self) {
-        if self.hpcon != 0 {
-            #[expect(
-                unsafe_code,
-                reason = "Audited RAII `ClosePseudoConsole` release of `HPCON`."
-            )]
-            // SAFETY: `self.hpcon` was created by `CreatePseudoConsole` and is closed once in `Drop`.
-            unsafe {
-                win32_dl::ClosePseudoConsole(self.hpcon as *mut c_void);
-            }
+        #[expect(
+            unsafe_code,
+            reason = "Audited RAII `ClosePseudoConsole` release of non-zero `HPCON`."
+        )]
+        // SAFETY: `self.hpcon` was created by `CreatePseudoConsole` and is closed once in `Drop`.
+        unsafe {
+            win32_dl::ClosePseudoConsole(self.hpcon.get() as *mut c_void);
         }
     }
+}
+
+#[cfg(windows)]
+/// Internal Windows `ConPTY` syscall provider enabling deterministic failure-branch testing.
+trait Win32ConPtyBackend {
+    /// Allocates an anonymous Win32 `(ok_flag, read_raw, write_raw)` pipe pair.
+    fn create_pipe_raw(&self) -> (c_int, *mut c_void, *mut c_void);
+    /// Allocates a Windows 10/11 `HPCON` pseudo-console (`(hresult, hpcon_addr)`).
+    ///
+    /// # Arguments
+    ///
+    /// * `coord` - Packed `(cols | (rows << 16))` console size.
+    /// * `pty_in` - Borrowed input read handle.
+    /// * `pty_out` - Borrowed output write handle.
+    fn create_pseudo_console(
+        &self,
+        coord: u32,
+        pty_in: *mut c_void,
+        pty_out: *mut c_void,
+    ) -> (i32, usize);
+}
+
+#[cfg(windows)]
+/// Production [`Win32ConPtyBackend`] backed by `kernel32!CreatePipe` and `CreatePseudoConsole`.
+struct Kernel32ConPtyBackend;
+
+#[cfg(windows)]
+impl Win32ConPtyBackend for Kernel32ConPtyBackend {
+    /// Calls `CreatePipe` and returns `(ok_flag, read_raw, write_raw)` without internal branches.
+    fn create_pipe_raw(&self) -> (c_int, *mut c_void, *mut c_void) {
+        #[expect(unsafe_code, reason = "Audited `CreatePipe` raw handle allocation.")]
+        // SAFETY: `r` and `w` are stack-allocated output slots populated when `CreatePipe != 0`.
+        unsafe {
+            let (mut r, mut w) = (core::ptr::null_mut(), core::ptr::null_mut());
+            let ok = win32_dl::CreatePipe(&raw mut r, &raw mut w, core::ptr::null(), 0);
+            (ok, r, w)
+        }
+    }
+
+    /// Calls `CreatePseudoConsole(coord, pty_in, pty_out, 0, &mut hpcon)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `coord` - Packed `(cols | (rows << 16))` console size.
+    /// * `pty_in` - Borrowed input read handle.
+    /// * `pty_out` - Borrowed output write handle.
+    fn create_pseudo_console(
+        &self,
+        coord: u32,
+        pty_in: *mut c_void,
+        pty_out: *mut c_void,
+    ) -> (i32, usize) {
+        #[expect(unsafe_code, reason = "Audited `CreatePseudoConsole` call.")]
+        // SAFETY: `pty_in` and `pty_out` are open Win32 pipe handles; `hpcon` is stack-allocated.
+        unsafe {
+            let mut hpcon: *mut c_void = core::ptr::null_mut();
+            let hr = win32_dl::CreatePseudoConsole(coord, pty_in, pty_out, 0, &raw mut hpcon);
+            (hr, hpcon.expose_provenance())
+        }
+    }
+}
+
+#[cfg(windows)]
+/// Wraps a raw `(ok_flag, read_raw, write_raw)` result from [`Win32ConPtyBackend::create_pipe_raw`]
+/// into owned `(read_handle, write_handle)` guards.
+///
+/// # Arguments
+///
+/// * `raw` - Tuple `(ok_flag, read_raw, write_raw)` returned by `create_pipe_raw`.
+#[expect(
+    unsafe_code,
+    reason = "Audited `OwnedHandle::from_raw_handle` wrapping of `CreatePipe` output handles."
+)]
+fn wrap_pipe_pair(
+    raw: (c_int, *mut c_void, *mut c_void),
+) -> Option<(
+    std::os::windows::io::OwnedHandle,
+    std::os::windows::io::OwnedHandle,
+)> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    let (ok, r, w) = raw;
+    if ok == 0 {
+        None
+    } else {
+        // SAFETY: `ok != 0` guarantees `r` and `w` are freshly created Win32 pipe handles.
+        unsafe {
+            Some((
+                OwnedHandle::from_raw_handle(r),
+                OwnedHandle::from_raw_handle(w),
+            ))
+        }
+    }
+}
+
+#[cfg(windows)]
+/// Core implementation of [`open_conpty_session`] parameterized over [`Win32ConPtyBackend`].
+///
+/// # Arguments
+///
+/// * `rows` - Terminal row height (`>= 1`).
+/// * `cols` - Terminal column width (`>= 1`).
+/// * `test_id` - Test identifier attached to [`CoblangError::RunnerExecution`] on failure.
+/// * `backend` - Win32 `CreatePipe` / `CreatePseudoConsole` syscall provider.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::RunnerExecution`] if dimensions are zero or pipe/`ConPTY` creation fails.
+fn open_conpty_session_with_backend(
+    rows: u16,
+    cols: u16,
+    test_id: &str,
+    backend: &dyn Win32ConPtyBackend,
+) -> Result<WinConPtySession> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    if rows == 0 || cols == 0 {
+        return Err(CoblangError::RunnerExecution {
+            test_id: String::from(test_id),
+            message: String::from("invalid zero ConPTY dimensions"),
+        });
+    }
+    let coord: u32 = u32::from(cols) | (u32::from(rows) << 16);
+    let Some((pty_in_guard, host_in_guard)) = wrap_pipe_pair(backend.create_pipe_raw()) else {
+        return Err(CoblangError::RunnerExecution {
+            test_id: String::from(test_id),
+            message: String::from("CreatePipe(input) failed"),
+        });
+    };
+    let Some((host_out_guard, pty_out_guard)) = wrap_pipe_pair(backend.create_pipe_raw()) else {
+        return Err(CoblangError::RunnerExecution {
+            test_id: String::from(test_id),
+            message: String::from("CreatePipe(output) failed"),
+        });
+    };
+    let (hr, hpcon_addr) = backend.create_pseudo_console(
+        coord,
+        pty_in_guard.as_raw_handle(),
+        pty_out_guard.as_raw_handle(),
+    );
+    let Some(hpcon) = core::num::NonZeroUsize::new(hpcon_addr).filter(|_| hr == 0) else {
+        return Err(CoblangError::RunnerExecution {
+            test_id: String::from(test_id),
+            message: format!("CreatePseudoConsole failed (HRESULT 0x{hr:08X})"),
+        });
+    };
+    Ok(WinConPtySession {
+        hpcon,
+        host_input: std::fs::File::from(host_in_guard),
+        host_output: std::fs::File::from(host_out_guard),
+        child_stdin: pty_in_guard,
+        child_stdout: pty_out_guard,
+    })
 }
 
 #[cfg(windows)]
@@ -2200,63 +2358,7 @@ impl Drop for WinConPtySession {
 ///
 /// Returns [`CoblangError::RunnerExecution`] if dimensions are zero or pipe/`ConPTY` creation fails.
 pub fn open_conpty_session(rows: u16, cols: u16, test_id: &str) -> Result<WinConPtySession> {
-    use std::os::windows::io::{FromRawHandle, OwnedHandle};
-
-    if rows == 0 || cols == 0 {
-        return Err(CoblangError::RunnerExecution {
-            test_id: String::from(test_id),
-            message: String::from("invalid zero ConPTY dimensions"),
-        });
-    }
-    let coord: u32 = u32::from(cols) | (u32::from(rows) << 16);
-    #[expect(
-        unsafe_code,
-        reason = "Audited `CreatePipe` + `CreatePseudoConsole` setup wrapping raw handles into `OwnedHandle`."
-    )]
-    // SAFETY: All pipe handles are checked and wrapped in `OwnedHandle` immediately so early returns never leak.
-    unsafe {
-        let (mut pty_in_r, mut host_in_w) = (core::ptr::null_mut(), core::ptr::null_mut());
-        if win32_dl::CreatePipe(&raw mut pty_in_r, &raw mut host_in_w, core::ptr::null(), 0) == 0 {
-            return Err(CoblangError::RunnerExecution {
-                test_id: String::from(test_id),
-                message: String::from("CreatePipe(input) failed"),
-            });
-        }
-        let pty_in_guard = OwnedHandle::from_raw_handle(pty_in_r);
-        let host_in_guard = OwnedHandle::from_raw_handle(host_in_w);
-
-        let (mut host_out_r, mut pty_out_w) = (core::ptr::null_mut(), core::ptr::null_mut());
-        if win32_dl::CreatePipe(
-            &raw mut host_out_r,
-            &raw mut pty_out_w,
-            core::ptr::null(),
-            0,
-        ) == 0
-        {
-            return Err(CoblangError::RunnerExecution {
-                test_id: String::from(test_id),
-                message: String::from("CreatePipe(output) failed"),
-            });
-        }
-        let host_out_guard = OwnedHandle::from_raw_handle(host_out_r);
-        let pty_out_guard = OwnedHandle::from_raw_handle(pty_out_w);
-
-        let mut hpcon: *mut c_void = core::ptr::null_mut();
-        let hr = win32_dl::CreatePseudoConsole(coord, pty_in_r, pty_out_w, 0, &raw mut hpcon);
-        if hr != 0 || hpcon.is_null() {
-            return Err(CoblangError::RunnerExecution {
-                test_id: String::from(test_id),
-                message: format!("CreatePseudoConsole failed (HRESULT 0x{hr:08X})"),
-            });
-        }
-        Ok(WinConPtySession {
-            hpcon: hpcon.expose_provenance(),
-            host_input: std::fs::File::from(host_in_guard),
-            host_output: std::fs::File::from(host_out_guard),
-            child_stdin: pty_in_guard,
-            child_stdout: pty_out_guard,
-        })
-    }
+    open_conpty_session_with_backend(rows, cols, test_id, &Kernel32ConPtyBackend)
 }
 
 #[cfg(windows)]
@@ -2289,11 +2391,13 @@ pub fn win32_pipe_available_bytes(pipe: &std::fs::File) -> usize {
 }
 
 #[cfg(test)]
-/// Unit tests covering [`open_raw_pty_pair`] and every [`PtyBackend`] error branch.
+/// Unit tests covering [`open_raw_pty_pair`], [`open_conpty_session`], and binary magic probing.
 mod pty_tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::{Read, Write};
 
+    #[cfg(unix)]
     /// Configurable mock [`PtyBackend`] for deterministic error-branch testing.
     struct MockPtyBackend {
         /// Return value of `openpt`.
@@ -2308,6 +2412,7 @@ mod pty_tests {
         slave_fd: c_int,
     }
 
+    #[cfg(unix)]
     impl PtyBackend for MockPtyBackend {
         /// Returns configured `master_fd`.
         fn openpt(&self) -> c_int {
@@ -2370,6 +2475,7 @@ mod pty_tests {
         fn set_master_nonblocking(&self, _master_fd: c_int) {}
     }
 
+    #[cfg(unix)]
     /// Exercises real POSIX PTY allocation and all mock/invalid-fd branches.
     #[test]
     fn open_raw_pty_pair_and_all_failure_branches() {
@@ -2451,6 +2557,113 @@ mod pty_tests {
         ] {
             assert!(open_raw_pty_pair_with_backend(25, 80, "t_err", &failing).is_err());
         }
+    }
+
+    #[cfg(windows)]
+    /// Configurable mock [`Win32ConPtyBackend`] for deterministic error-branch testing.
+    struct MockWin32ConPtyBackend {
+        /// Number of `create_pipe` calls allowed to succeed (`0`, `1`, or `2`).
+        pipes_ok: std::cell::Cell<u8>,
+        /// `(hresult, hpcon)` returned by `create_pseudo_console`.
+        pty_res: (i32, usize),
+    }
+
+    #[cfg(windows)]
+    impl Win32ConPtyBackend for MockWin32ConPtyBackend {
+        /// Succeeds while `pipes_ok > 0` by delegating to [`Kernel32ConPtyBackend`].
+        fn create_pipe_raw(&self) -> (c_int, *mut c_void, *mut c_void) {
+            let rem = self.pipes_ok.get();
+            if rem == 0 {
+                (0, core::ptr::null_mut(), core::ptr::null_mut())
+            } else {
+                self.pipes_ok.set(rem - 1);
+                Kernel32ConPtyBackend.create_pipe_raw()
+            }
+        }
+
+        /// Returns configured `pty_res`.
+        ///
+        /// # Arguments
+        ///
+        /// * `_coord` - Ignored terminal size.
+        /// * `_pty_in` - Ignored input pipe handle.
+        /// * `_pty_out` - Ignored output pipe handle.
+        fn create_pseudo_console(
+            &self,
+            _coord: u32,
+            _pty_in: *mut c_void,
+            _pty_out: *mut c_void,
+        ) -> (i32, usize) {
+            self.pty_res
+        }
+    }
+
+    #[cfg(windows)]
+    /// Exercises Win32 `ConPTY`, `PeekNamedPipe`, `FormatMessageW`, `LoadLibraryExW`, and `resolve_in_current_process` branches.
+    #[test]
+    fn win32_conpty_and_dl_all_branches() {
+        assert!(open_conpty_session(25, 0, "zero_c").is_err());
+        for (r, c) in [(0_u16, 80_u16), (25_u16, 80_u16)] {
+            if let Ok(sess) = open_conpty_session(r, c, "live_conpty") {
+                assert_eq!(win32_pipe_available_bytes(&sess.host_output), 0);
+            }
+        }
+
+        for (pipes_ok, pty_res) in [
+            (0_u8, (0, 1)),
+            (1_u8, (0, 1)),
+            (2_u8, (-1, 1)),
+            (2_u8, (0, 0)),
+        ] {
+            let mock = MockWin32ConPtyBackend {
+                pipes_ok: std::cell::Cell::new(pipes_ok),
+                pty_res,
+            };
+            assert!(open_conpty_session_with_backend(25, 80, "mock_err", &mock).is_err());
+        }
+
+        let reg_path = std::env::temp_dir().join(format!("coblang-peek-{}", std::process::id()));
+        let miss_path = reg_path.with_extension("missing");
+        let _ = std::fs::write(&reg_path, b"not_a_pipe");
+        for p in [&miss_path, &reg_path] {
+            if let Ok(reg_file) = std::fs::File::open(p) {
+                assert_eq!(win32_pipe_available_bytes(&reg_file), 0);
+            }
+        }
+        let _ = std::fs::remove_file(&reg_path);
+
+        assert_eq!(format_win32_error_slice(126, &[]), "Win32 error 126");
+        assert_eq!(
+            format_win32_error_slice(5, &[b'O'.into(), b'K'.into()]),
+            "OK"
+        );
+
+        assert!(
+            open_shared_object_with_scope(Path::new("bad\0.dll"), SymbolVisibilityScope::Local)
+                .is_err()
+        );
+        assert!(
+            open_shared_object_with_scope(Path::new("kernel32.dll"), SymbolVisibilityScope::Local)
+                .is_ok()
+        );
+        assert!(
+            open_shared_object_with_scope(
+                Path::new("C:\\definitely_missing_coblang_mod"),
+                SymbolVisibilityScope::Global,
+            )
+            .is_err()
+        );
+        assert!(
+            open_shared_object_with_scope(
+                Path::new("C:\\definitely_missing_coblang_mod.dll"),
+                SymbolVisibilityScope::Global,
+            )
+            .is_err()
+        );
+
+        assert!(resolve_in_current_process("BAD\0SYM").is_none());
+        assert!(resolve_in_current_process("GetCurrentProcessId").is_some());
+        assert!(resolve_in_current_process("DEFINITELY_MISSING_WIN32_SYMBOL_999").is_none());
     }
 
     /// Verifies `is_macho_or_elf_file` across missing, short, text, ELF, and Mach-O headers (`0148`).

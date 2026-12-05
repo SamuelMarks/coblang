@@ -2558,6 +2558,15 @@ fn abi_delete_physical_post_io_declaratives_fatal_tx_and_trace() {
     exercise_transactions_and_trace(&dir);
 }
 
+#[cfg(windows)]
+/// Isolated child-process worker exercising `coblang_rt_file_fatal_abort` with `suppress = false` on Windows.
+#[test]
+#[ignore = "invoked via --ignored subprocess by run_forked_fatal_abort on Windows"]
+fn isolated_windows_fatal_abort_worker() {
+    set_suppress_fatal_exit_for_tests(false);
+    let _ = file_fatal_abort(None);
+}
+
 /// Exercises `DELETE FILE` across `GnuCOBOL`, Micro Focus, and ISO dialects, plus directory/pipe/dynamic paths.
 ///
 /// # Arguments

@@ -1535,19 +1535,13 @@ fn is_readable_memory_range_windows(addr: usize, len: usize) -> bool {
             VirtualQuery(
                 std::ptr::with_exposed_provenance(cur),
                 &raw mut mbi,
-                core::mem::size_of::<Win32MemoryBasicInfo>(),
+                size_of::<Win32MemoryBasicInfo>(),
             )
         };
         if queried == 0 || !is_win32_mbi_readable(mbi.state, mbi.protect) {
             return false;
         }
-        let Some(region_end) = mbi.base_address.checked_add(mbi.region_size) else {
-            return true;
-        };
-        if region_end <= cur {
-            return false;
-        }
-        cur = region_end;
+        cur = mbi.base_address.saturating_add(mbi.region_size.max(4096));
     }
     true
 }

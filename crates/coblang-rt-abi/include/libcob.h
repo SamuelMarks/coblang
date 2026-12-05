@@ -4,6 +4,11 @@
 #ifndef COBLANG_RT_LIBCOB_H
 #define COBLANG_RT_LIBCOB_H
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE) && !defined(_XOPEN_SOURCE) && \
+    !defined(_GNU_SOURCE) && !defined(_DEFAULT_SOURCE) && !defined(_ANSI_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -274,7 +279,10 @@ int cob_call_checked_inner(const char *name, int argc, void *const *argv);
 int cob_finish_exception_check(int call_rc);
 int cob_leave_exception_check(int jmp_code);
 
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(_ANSI_SOURCE) || \
+    (defined(__GLIBC__) && !defined(__USE_POSIX)) || \
+    (defined(__STRICT_ANSI__) && !defined(_POSIX_C_SOURCE) && !defined(_XOPEN_SOURCE) && \
+     !defined(_GNU_SOURCE) && !defined(_DEFAULT_SOURCE) && !defined(__APPLE__))
 typedef jmp_buf __cob_jmp_buf_t;
 #define __COB_SETJMP(env) setjmp(env)
 #define __COB_LONGJMP(env, code) longjmp((env), (code))

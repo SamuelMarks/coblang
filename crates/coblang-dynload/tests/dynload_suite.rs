@@ -34,6 +34,44 @@ fn make_scratch_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Extracts top-level C function identifiers preceding `'('` at brace depth `0` for MSVC `.def` export generation.
+///
+/// # Arguments
+///
+/// * `c_src` - C source text.
+#[cfg(target_env = "msvc")]
+fn extract_c_function_exports(c_src: &str) -> Vec<String> {
+    let bytes = c_src.as_bytes();
+    let mut exports = Vec::new();
+    let mut depth = 0_usize;
+    let mut i = 0_usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'{' {
+            depth = depth.saturating_add(1);
+        } else if b == b'}' {
+            depth = depth.saturating_sub(1);
+        } else if b == b'(' && depth == 0 {
+            let mut end = i;
+            while end > 0 && bytes.get(end - 1).is_some_and(u8::is_ascii_whitespace) {
+                end -= 1;
+            }
+            let mut start = end;
+            while start > 0
+                && bytes
+                    .get(start - 1)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            {
+                start -= 1;
+            }
+            if let Some(ident) = c_src.get(start..end).filter(|s| !s.is_empty()) {
+                exports.push(String::from(ident));
+            }
+        }
+        i += 1;
+    }
+    exports
+}
+
 /// Compiles a small C snippet into a shared library at `out_lib`.
 ///
 /// # Arguments
@@ -41,18 +79,55 @@ fn make_scratch_dir() -> Result<PathBuf> {
 /// * `dir` - Temporary working directory.
 /// * `stem` - C source stem name.
 /// * `c_src` - C source text.
-/// * `out_lib` - Destination `.so` / `.dylib` path.
+/// * `out_lib` - Destination `.so` / `.dylib` / `.dll` path.
 fn compile_c_shared(dir: &Path, stem: &str, c_src: &str, out_lib: &Path) -> Result<()> {
     let c_path = dir.join(format!("{stem}.c"));
     fs::write(&c_path, c_src)?;
-    let status = Command::new("cc")
-        .arg("-shared")
-        .arg("-fPIC")
-        .arg(&c_path)
-        .arg("-o")
-        .arg(out_lib)
-        .status()?;
-    assert!(status.success(), "cc -shared failed with {status}");
+    #[cfg(not(target_env = "msvc"))]
+    {
+        let status = Command::new("cc")
+            .arg("-shared")
+            .arg("-fPIC")
+            .arg(&c_path)
+            .arg("-o")
+            .arg(out_lib)
+            .status()?;
+        assert!(status.success(), "cc -shared failed with {status}");
+    }
+    #[cfg(target_env = "msvc")]
+    {
+        let exports = extract_c_function_exports(c_src);
+        let obj_path = dir.join(format!("{stem}.obj"));
+        let imp_path = dir.join(format!("{stem}.imp.lib"));
+        let mut cmd = Command::new("cl.exe");
+        cmd.arg("/nologo")
+            .arg("/MD")
+            .arg("/LD")
+            .arg(&c_path)
+            .arg(format!("/Fo{}", obj_path.display()))
+            .arg(format!("/Fe{}", out_lib.display()))
+            .arg("/link")
+            .arg(format!("/IMPLIB:{}", imp_path.display()));
+        if !exports.is_empty() {
+            let def_path = dir.join(format!("{stem}.def"));
+            let mut def_text = String::from("LIBRARY\nEXPORTS\n");
+            for sym in &exports {
+                def_text.push_str("  ");
+                def_text.push_str(sym);
+                def_text.push('\n');
+            }
+            fs::write(&def_path, def_text)?;
+            cmd.arg(format!("/DEF:{}", def_path.display()));
+        }
+        let out = cmd.output()?;
+        assert!(
+            out.status.success(),
+            "cl.exe /LD failed ({}): {}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     Ok(())
 }
 
@@ -162,9 +237,14 @@ fn dynamic_loader_end_to_end_and_error_branches() -> Result<()> {
     let (_h_extless, sym_extless) = resolve_and_load_module("EXTLESS", std::slice::from_ref(&dir))?;
     assert_eq!(sym_extless.call(), 42);
 
-    // 8. Current-process lookup (`getpid` in libSystem/libc) + `format_dlerror_ptr` null/non-null branches.
+    // 8. Current-process lookup (`getpid` / `GetCurrentProcessId`) + `format_dlerror_ptr` null/non-null branches.
     assert!(resolve_in_current_process("definitely_not_in_proc_xyz").is_none());
-    let (_h_inproc, entry_inproc) = resolve_and_load_module("getpid", std::slice::from_ref(&dir))?;
+    let proc_sym = if cfg!(windows) {
+        "GetCurrentProcessId"
+    } else {
+        "getpid"
+    };
+    let (_h_inproc, entry_inproc) = resolve_and_load_module(proc_sym, std::slice::from_ref(&dir))?;
     assert!(entry_inproc.call() > 0);
 
     #[expect(
@@ -557,9 +637,10 @@ fn registry_resolution_and_cancel_state_reset() -> Result<()> {
         &dir,
         "stateful",
         concat!(
+            "#include <stddef.h>\n",
             "static int counter = 10;\n",
             "int __coblang_prog_STATEFUL(void) { counter += 1; return counter; }\n",
-            "long long __coblang_thunk_STATEFUL(int wc, const unsigned long *wp) {\n",
+            "long long __coblang_thunk_STATEFUL(int wc, const size_t *wp) {\n",
             "  (void)wc; (void)wp; counter += 1; return counter;\n",
             "}\n",
             "void __coblang_cancel_STATEFUL(void) { counter = 10; }\n"
@@ -598,13 +679,16 @@ fn registry_resolution_and_cancel_state_reset() -> Result<()> {
     assert_eq!(reg.resolve_module("STATEFUL", None)?.call(), 99);
     assert_eq!(reg.cancel_module("   "), CancelOutcome::NotActive);
     assert_eq!(reg.cancel_module("stateful"), CancelOutcome::ResetInBinary);
-    assert_eq!(reg.cancel_module("getpid"), CancelOutcome::NotActive);
+    #[cfg(windows)]
+    let proc_sym = "GetCurrentProcessId";
+    #[cfg(not(windows))]
+    let proc_sym = "getpid";
+    assert_eq!(reg.cancel_module(proc_sym), CancelOutcome::NotActive);
     assert_eq!(reg.cancel_module("GPROCMOD"), CancelOutcome::ResetInBinary);
     assert_eq!(
         reg.cancel_module("NEVER_LOADED_XYZ"),
         CancelOutcome::NotActive
     );
-
     reg.clear_all();
     reg.set_extra_search_dirs(vec![m_dir]);
     let s1 = reg.resolve_module("stateful", Some(&env_str))?;

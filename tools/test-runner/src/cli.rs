@@ -641,7 +641,7 @@ fn dispatch_command<W: Write>(
                 backend: resolve_oracle_backend(oracle.as_deref())?,
                 sandbox_root: sandbox_root.to_path_buf(),
                 sandbox_retention: SandboxRetention::CleanAlways,
-                c_compiler: PathBuf::from("clang"),
+                c_compiler: crate::process::default_host_c_compiler(),
                 capabilities: HostCapabilities::detect_host(),
                 jobs,
             };
@@ -674,7 +674,7 @@ fn dispatch_command<W: Write>(
                 backend: CompilerBackend::InProcessCompiler,
                 sandbox_root: sandbox_root.to_path_buf(),
                 sandbox_retention: SandboxRetention::CleanAlways,
-                c_compiler: PathBuf::from("clang"),
+                c_compiler: crate::process::default_host_c_compiler(),
                 capabilities: HostCapabilities::detect_host(),
                 jobs: 1,
             };
@@ -692,7 +692,7 @@ fn dispatch_command<W: Write>(
                 backend: CompilerBackend::InProcessCompiler,
                 sandbox_root: sandbox_root.to_path_buf(),
                 sandbox_retention: SandboxRetention::CleanAlways,
-                c_compiler: PathBuf::from("clang"),
+                c_compiler: crate::process::default_host_c_compiler(),
                 capabilities: HostCapabilities::detect_host(),
                 jobs,
             };

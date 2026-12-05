@@ -47,11 +47,23 @@ unsafe extern "C" {
 }
 
 #[cfg(windows)]
+/// UCRT `_invalid_parameter_handler` C-ABI callback signature (`<stdlib.h>`).
+type UcrtInvalidParamHandler = unsafe extern "C" fn(*const u16, *const u16, *const u16, u32, usize);
+
+#[cfg(windows)]
 #[expect(
     unsafe_code,
     reason = "Audited MSVC Universal CRT (`ucrtbase`) file-descriptor, `errno`, `stdio`, and timezone declarations."
 )]
 unsafe extern "C" {
+    /// Installs a thread-local UCRT invalid-parameter callback, returning the previous callback.
+    ///
+    /// # Arguments
+    ///
+    /// * `pNew` - Replacement callback (`None` restores global behavior).
+    fn _set_thread_local_invalid_parameter_handler(
+        pNew: Option<UcrtInvalidParamHandler>,
+    ) -> Option<UcrtInvalidParamHandler>;
     /// Reads up to `cnt` bytes from UCRT file descriptor `fd` into `buf`.
     ///
     /// # Arguments
@@ -103,6 +115,50 @@ unsafe extern "C" {
     ///
     /// * `stream` - Target `FILE *` pointer, or null for all streams.
     fn fflush(stream: *mut c_void) -> c_int;
+}
+
+#[cfg(windows)]
+/// No-op UCRT invalid-parameter callback converting invalid file-descriptor probes into `-1` (`EBADF`)
+/// instead of terminating the process with `STATUS_INVALID_CRUNTIME_PARAMETER` (`0xC0000417`).
+///
+/// # Arguments
+///
+/// * `_expr` - Ignored wide expression string.
+/// * `_func` - Ignored wide function string.
+/// * `_file` - Ignored wide source path string.
+/// * `_line` - Ignored source line number.
+/// * `_reserved` - Ignored reserved word.
+#[expect(
+    unsafe_code,
+    reason = "Audited stateless no-op UCRT `_invalid_parameter_handler` C-ABI callback."
+)]
+unsafe extern "C" fn noop_ucrt_invalid_param(
+    _expr: *const u16,
+    _func: *const u16,
+    _file: *const u16,
+    _line: u32,
+    _reserved: usize,
+) {
+}
+
+#[cfg(windows)]
+/// Executes `op` with a thread-local no-op UCRT invalid-parameter handler installed and restored.
+///
+/// # Arguments
+///
+/// * `op` - Closure invoking UCRT file-descriptor operations (`_read`, `_write`, `_close`, `_dup`, `_isatty`).
+pub(crate) fn with_suppressed_ucrt_invalid_param<R>(op: impl FnOnce() -> R) -> R {
+    #[expect(
+        unsafe_code,
+        reason = "Audited UCRT `_set_thread_local_invalid_parameter_handler` guard."
+    )]
+    // SAFETY: Installs a stateless `extern "C"` callback on the current thread and restores `prev` immediately.
+    unsafe {
+        let prev = _set_thread_local_invalid_parameter_handler(Some(noop_ucrt_invalid_param));
+        let out = op();
+        let _ = _set_thread_local_invalid_parameter_handler(prev);
+        out
+    }
 }
 
 /// Portable `O_ACCMODE` mask (`0x0003`) for [`posix_open`].
@@ -569,10 +625,13 @@ pub unsafe extern "C" fn posix_read(fd: i32, buf: *mut u8, count: usize) -> isiz
         read(fd, buf.cast::<c_void>(), count)
     }
     #[cfg(windows)]
-    // SAFETY: Validated `fd >= 0`, non-null `buf`, and clamped `c_uint` byte count.
-    unsafe {
+    {
         let clamped = core::ffi::c_uint::try_from(count).unwrap_or(core::ffi::c_uint::MAX);
-        isize::try_from(_read(fd, buf.cast::<c_void>(), clamped)).unwrap_or(-1)
+        with_suppressed_ucrt_invalid_param(|| {
+            // SAFETY: Validated `fd >= 0`, non-null `buf`, clamped `c_uint` byte count, and suppressed UCRT fastfail.
+            let n = unsafe { _read(fd, buf.cast::<c_void>(), clamped) };
+            isize::try_from(n).unwrap_or(-1)
+        })
     }
 }
 
@@ -605,10 +664,13 @@ pub unsafe extern "C" fn posix_write(fd: i32, buf: *const u8, count: usize) -> i
         write(fd, buf.cast::<c_void>(), count)
     }
     #[cfg(windows)]
-    // SAFETY: Validated `fd >= 0`, non-null `buf`, and clamped `c_uint` byte count.
-    unsafe {
+    {
         let clamped = core::ffi::c_uint::try_from(count).unwrap_or(core::ffi::c_uint::MAX);
-        isize::try_from(_write(fd, buf.cast::<c_void>(), clamped)).unwrap_or(-1)
+        with_suppressed_ucrt_invalid_param(|| {
+            // SAFETY: Validated `fd >= 0`, non-null `buf`, clamped `c_uint` byte count, and suppressed UCRT fastfail.
+            let n = unsafe { _write(fd, buf.cast::<c_void>(), clamped) };
+            isize::try_from(n).unwrap_or(-1)
+        })
     }
 }
 
@@ -632,9 +694,11 @@ pub extern "C" fn posix_close(fd: i32) -> i32 {
         close(fd)
     }
     #[cfg(windows)]
-    // SAFETY: Validated `fd >= 0`; UCRT `_close` handles invalid descriptors cleanly.
-    unsafe {
-        _close(fd)
+    {
+        with_suppressed_ucrt_invalid_param(|| {
+            // SAFETY: Validated `fd >= 0`; UCRT `_close` returns `-1` cleanly with invalid-param handler suppressed.
+            unsafe { _close(fd) }
+        })
     }
 }
 

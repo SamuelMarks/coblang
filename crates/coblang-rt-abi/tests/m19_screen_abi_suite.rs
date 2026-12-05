@@ -21,6 +21,7 @@ use coblang_screen::{
     ScreenDimensions, ScreenRow, TerminalBackend,
 };
 
+#[cfg(unix)]
 #[expect(
     unsafe_code,
     reason = "POSIX `pipe`/`write`/`close`/`posix_openpt` declarations for pipe & PTY fd tests."
@@ -52,6 +53,138 @@ unsafe extern "C" {
     ///
     /// * `flags` - Test `c_int` flags argument.
     fn posix_openpt(flags: c_int) -> c_int;
+}
+
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "Audited UCRT `_open_osfhandle`, `_write`, and `_close` declarations for M19 pipe/TTY fd tests."
+)]
+unsafe extern "C" {
+    /// Associates a UCRT descriptor with a Win32 OS `HANDLE`.
+    ///
+    /// # Arguments
+    ///
+    /// * `osfhandle` - Raw Win32 handle.
+    /// * `flags` - UCRT open flags (`0`).
+    fn _open_osfhandle(osfhandle: isize, flags: c_int) -> c_int;
+    /// Writes `cnt` bytes from `buf` to UCRT `fd`.
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Open UCRT descriptor.
+    /// * `buf` - Source byte buffer.
+    /// * `cnt` - Byte count.
+    fn _write(fd: c_int, buf: *const core::ffi::c_void, cnt: core::ffi::c_uint) -> c_int;
+    /// Closes UCRT descriptor `fd`.
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Descriptor to close.
+    fn _close(fd: c_int) -> c_int;
+}
+
+/// Opens a character-device / PTY descriptor (`posix_openpt` on Unix, `"NUL"` `FILE_TYPE_CHAR` on Windows).
+fn open_test_tty_fd() -> c_int {
+    #[cfg(unix)]
+    #[expect(unsafe_code, reason = "Audited `posix_openpt` call.")]
+    // SAFETY: `posix_openpt` opens an unattached PTY master descriptor.
+    unsafe {
+        posix_openpt(0x0002 | 0x20000)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::IntoRawHandle as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("NUL")
+            .map_or(-1, |f| {
+                #[expect(
+                    unsafe_code,
+                    reason = "Transfers `NUL` `HANDLE` to UCRT `_open_osfhandle`."
+                )]
+                // SAFETY: `f.into_raw_handle()` transfers exclusive ownership to UCRT `_open_osfhandle`.
+                unsafe {
+                    _open_osfhandle(f.into_raw_handle() as isize, 0)
+                }
+            })
+    }
+}
+
+/// Creates a C-runtime `(read_fd, write_fd)` pipe pair across Unix and Windows UCRT.
+fn open_test_pipe_fds() -> (c_int, c_int) {
+    #[cfg(unix)]
+    #[expect(unsafe_code, reason = "Audited POSIX `pipe` call.")]
+    // SAFETY: `fds` is a 2-element stack array.
+    unsafe {
+        let mut fds = [0_i32; 2];
+        assert_eq!(pipe(fds.as_mut_ptr()), 0);
+        (fds[0], fds[1])
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::IntoRawHandle as _;
+        let (reader, writer) = std::io::pipe().unwrap_or_else(|_| std::process::abort());
+        #[expect(
+            unsafe_code,
+            reason = "Transfers pipe `HANDLE`s to UCRT `_open_osfhandle`."
+        )]
+        // SAFETY: `into_raw_handle` transfers ownership of both pipe endpoints to UCRT descriptors.
+        unsafe {
+            (
+                _open_osfhandle(reader.into_raw_handle() as isize, 0),
+                _open_osfhandle(writer.into_raw_handle() as isize, 0),
+            )
+        }
+    }
+}
+
+/// Writes `bytes` to C-runtime `fd`.
+///
+/// # Arguments
+///
+/// * `fd` - Open C-runtime write descriptor.
+/// * `bytes` - Byte slice to write.
+fn write_test_fd(fd: c_int, bytes: &[u8]) {
+    #[cfg(unix)]
+    #[expect(unsafe_code, reason = "Audited POSIX `write` call.")]
+    // SAFETY: `bytes` is a valid slice.
+    unsafe {
+        let _ = write(fd, bytes.as_ptr().cast(), bytes.len());
+    }
+    #[cfg(windows)]
+    #[expect(unsafe_code, reason = "Audited UCRT `_write` call.")]
+    // SAFETY: `bytes` is a valid slice.
+    unsafe {
+        let _ = _write(
+            fd,
+            bytes.as_ptr().cast(),
+            core::ffi::c_uint::try_from(bytes.len()).unwrap_or(0),
+        );
+    }
+}
+
+/// Closes C-runtime `fd` when `fd >= 0`.
+///
+/// # Arguments
+///
+/// * `fd` - C-runtime descriptor to close.
+fn close_test_fd(fd: c_int) {
+    if fd >= 0 {
+        #[cfg(unix)]
+        #[expect(unsafe_code, reason = "Audited POSIX `close` call.")]
+        // SAFETY: Validated `fd >= 0`.
+        unsafe {
+            let _ = close(fd);
+        }
+        #[cfg(windows)]
+        #[expect(unsafe_code, reason = "Audited UCRT `_close` call.")]
+        // SAFETY: Validated `fd >= 0`.
+        unsafe {
+            let _ = _close(fd);
+        }
+    }
 }
 
 /// Serializes tests that mutate process-global `SCREEN_STATE`.
@@ -130,10 +263,6 @@ fn run_omitted_with_bytes(seq: &[u8]) -> i32 {
 
 /// Exercises all [`TerminalBackend`] methods on [`LiveAnsiBackend`] and [`fd_is_tty`].
 #[test]
-#[expect(
-    unsafe_code,
-    reason = "Opens and closes POSIX PTY descriptor for `fd_is_tty`."
-)]
 fn m19_live_ansi_backend_and_fd_is_tty() -> Result<()> {
     let mut cap = Vec::new();
     let mut b = LiveAnsiBackend {
@@ -174,13 +303,10 @@ fn m19_live_ansi_backend_and_fd_is_tty() -> Result<()> {
     b.flush()?;
 
     assert!(!fd_is_tty(-1));
-    // SAFETY: `posix_openpt(O_RDWR | O_NOCTTY = 0x20002)` opens a PTY fd on Darwin/Unix.
-    unsafe {
-        let pty_fd = posix_openpt(0x0002 | 0x20000);
-        if pty_fd >= 0 {
-            let _ = fd_is_tty(pty_fd);
-            let _ = close(pty_fd);
-        }
+    let pty_fd = open_test_tty_fd();
+    if pty_fd >= 0 {
+        let _ = fd_is_tty(pty_fd);
+        close_test_fd(pty_fd);
     }
     Ok(())
 }
@@ -490,12 +616,7 @@ fn m19_display_compact_at_and_exceptions() {
 fn m19_live_stdin_pipe_and_vt100_escape_decoder() {
     let _g = lock_m19();
     reset_screen_runtime_state();
-    let mut fds = [0_i32; 2];
-    // SAFETY: `fds` is a 2-element `c_int` array.
-    unsafe {
-        assert_eq!(pipe(fds.as_mut_ptr()), 0);
-    }
-    let [rfd, wfd] = fds;
+    let (rfd, wfd) = open_test_pipe_fds();
     set_test_stdio_fds(rfd, -1);
 
     let run_omitted = |timeout_ms: i64| -> i32 {
@@ -520,20 +641,11 @@ fn m19_live_stdin_pipe_and_vt100_escape_decoder() {
         push_test_stdin_bytes(seq.iter().copied());
         assert_eq!(run_omitted(0), 1);
     }
-    // SAFETY: Valid pipe write fd.
-    unsafe {
-        let _ = write(wfd, b"\x0d".as_ptr().cast(), 1);
-    }
+    write_test_fd(wfd, b"\x0d");
     assert_eq!(run_omitted(50), 0);
-    // SAFETY: Valid pipe write/read fds.
-    unsafe {
-        let _ = close(wfd);
-    }
+    close_test_fd(wfd);
     assert_eq!(run_omitted(50), 1);
-    // SAFETY: Valid pipe read fd.
-    unsafe {
-        let _ = close(rfd);
-    }
+    close_test_fd(rfd);
     set_test_stdio_fds(-1, -1);
 
     let spec = alpha_spec(4);
@@ -1076,9 +1188,9 @@ fn m19_color_codes_and_tty_fd_branches() {
     let _g = lock_m19();
     reset_screen_runtime_state();
 
-    // SAFETY: Valid pointers and PTY descriptor.
+    let pty_fd = open_test_tty_fd();
+    // SAFETY: Valid pointers and character-device/PTY descriptor.
     unsafe {
-        let pty_fd = posix_openpt(0x0002 | 0x20000);
         for &(in_fd, out_fd) in &[(-1, -1), (pty_fd, -1), (-1, pty_fd)] {
             set_test_stdio_fds(in_fd, out_fd);
             coblang_rt_screen_begin_stmt();
@@ -1121,9 +1233,7 @@ fn m19_color_codes_and_tty_fd_branches() {
                 ptr::null_mut(),
             );
         }
-        if pty_fd >= 0 {
-            let _ = close(pty_fd);
-        }
+        close_test_fd(pty_fd);
         set_test_stdio_fds(0, 1);
     }
 }

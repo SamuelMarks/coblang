@@ -8,8 +8,8 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use coblang_codegen::{
-    LinkArtifactKind, LinkerInvocationSpec, emit_target_object, host_default_target_triple,
-    invoke_system_linker, locate_runtime_lib_dir, translate_to_llvm_module,
+    LinkArtifactKind, emit_target_object, host_default_target_triple, locate_runtime_lib_dir,
+    translate_to_llvm_module,
 };
 use coblang_common::{Dialect, OptimizationLevel, Result, SourceFormat};
 use coblang_diag::{
@@ -93,20 +93,59 @@ fn build_native_exe(
     let llvm_mod = translate_to_llvm_module(&lowered)?;
     let triple = host_default_target_triple();
     let obj = emit_target_object(&llvm_mod, &triple, OptimizationLevel::O0)?;
-    let obj_path = dir.join(format!("{bin_name}.o"));
-    fs::write(&obj_path, obj.as_bytes())?;
-    let bin_path = dir.join(bin_name);
-    let spec = LinkerInvocationSpec {
-        linker_bin: String::from("cc"),
-        kind: LinkArtifactKind::Executable,
-        object_inputs: vec![obj_path],
-        output_path: bin_path.clone(),
-        runtime_lib_dir: rt_dir.to_path_buf(),
-        extra_lib_dirs: Vec::new(),
-        extra_libs: Vec::new(),
-    };
-    invoke_system_linker(&spec)?;
-    Ok(bin_path)
+    #[cfg(not(windows))]
+    {
+        let obj_path = dir.join(format!("{bin_name}.o"));
+        fs::write(&obj_path, obj.as_bytes())?;
+        let bin_path = dir.join(bin_name);
+        let spec = coblang_codegen::LinkerInvocationSpec {
+            linker_bin: String::from("cc"),
+            kind: LinkArtifactKind::Executable,
+            object_inputs: vec![obj_path],
+            output_path: bin_path.clone(),
+            runtime_lib_dir: rt_dir.to_path_buf(),
+            extra_lib_dirs: Vec::new(),
+            extra_libs: Vec::new(),
+        };
+        coblang_codegen::invoke_system_linker(&spec)?;
+        Ok(bin_path)
+    }
+    #[cfg(windows)]
+    {
+        use coblang_codegen::{
+            HostMsvcFsProbe, MsvcLinkerSpec, discover_msvc_environment, invoke_msvc_linker,
+        };
+        use coblang_common::{RuntimeLinkStrategy, StackReserveBytes, TargetArch};
+
+        let obj_path = dir.join(format!("{bin_name}.obj"));
+        fs::write(&obj_path, obj.as_bytes())?;
+        let bin_path = dir.join(format!("{bin_name}.exe"));
+        let arch = TargetArch::from_target_triple(&triple);
+        let msvc = discover_msvc_environment(
+            arch,
+            true,
+            &|k| std::env::var(k).ok(),
+            &HostMsvcFsProbe::default(),
+        )?;
+        let spec = MsvcLinkerSpec {
+            flavor: msvc.linker_flavor,
+            linker_bin: msvc.linker_path.display().to_string(),
+            arch,
+            kind: LinkArtifactKind::Executable,
+            object_inputs: vec![obj_path],
+            output_path: bin_path.clone(),
+            runtime_lib_dir: rt_dir.to_path_buf(),
+            extra_lib_dirs: msvc.all_lib_dirs(),
+            extra_libs: Vec::new(),
+            runtime_strategy: RuntimeLinkStrategy::DynamicRuntime,
+            debug_pdb_path: None,
+            opt_level: OptimizationLevel::O0,
+            stack_reserve: StackReserveBytes::DEFAULT_8_MIB,
+            exported_symbols: Vec::new(),
+        };
+        invoke_msvc_linker(&spec)?;
+        Ok(bin_path)
+    }
 }
 
 /// Runs `bin` inside `dir` with extra `envs`.
@@ -119,6 +158,14 @@ fn build_native_exe(
 fn run_bin(bin: &Path, dir: &Path, envs: &[(&str, &str)]) -> Result<Output> {
     let mut cmd = Command::new(bin);
     cmd.current_dir(dir);
+    #[cfg(windows)]
+    if let Ok(rt_dir) = find_rt_dir() {
+        let path_val = match std::env::var("PATH") {
+            Ok(p) => format!("{};{p}", rt_dir.display()),
+            Err(_) => rt_dir.display().to_string(),
+        };
+        cmd.env("PATH", path_val);
+    }
     for &(k, v) in envs {
         cmd.env(k, v);
     }

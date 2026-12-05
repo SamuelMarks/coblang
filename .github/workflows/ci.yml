@@ -26,10 +26,51 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
+  # 0. Pre-warm Cached Windows MSVC LLVM + MLIR SDKs Once (Avoids 3x Cold Build)
+  # ---------------------------------------------------------------------------
+  provision-msvc:
+    name: Provision MSVC LLVM/MLIR ${{ matrix.llvm_version }} (${{ matrix.msvc_arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            llvm_version: "20"
+            msvc_arch: "x64"
+          - os: windows-latest
+            llvm_version: "23"
+            msvc_arch: "x64"
+          - os: windows-11-arm
+            llvm_version: "20"
+            msvc_arch: "arm64"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Configure Visual Studio MSVC ${{ matrix.msvc_arch }} environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Cache MSVC LLVM ${{ matrix.llvm_version }} + MLIR ${{ matrix.llvm_version }} SDK
+        uses: actions/cache@v6
+        with:
+          path: C:/llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}
+          key: msvc-llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}-v2-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+
+      - name: Provision MSVC LLVM ${{ matrix.llvm_version }} + MLIR ${{ matrix.llvm_version }} SDK
+        shell: bash
+        run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version "${{ matrix.llvm_version }}" --arch "${{ matrix.msvc_arch }}"
+
+  # ---------------------------------------------------------------------------
   # 1. Formatting, Clippy, Rustdoc, Doc-Argument & Clean-Room Lints (Linux + MSVC)
   # ---------------------------------------------------------------------------
   lint:
     name: Lint (${{ matrix.os }}, fmt, clippy, rustdoc, clean-room)
+    needs:
+      - provision-msvc
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -41,7 +82,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Configure Visual Studio 2022 x64 environment (Windows)
+      - name: Configure Visual Studio MSVC x64 environment (Windows)
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -52,7 +93,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm-mlir-20-x64
-          key: msvc-llvm-mlir-20-x64-v1-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+          key: msvc-llvm-mlir-20-x64-v2-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
 
       - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
         if: runner.os == 'Windows'
@@ -110,6 +151,8 @@ jobs:
   # ---------------------------------------------------------------------------
   test:
     name: Test (${{ matrix.os }}, LLVM/MLIR ${{ matrix.llvm_version }})
+    needs:
+      - provision-msvc
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -140,7 +183,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Configure Visual Studio 2022 ${{ matrix.msvc_arch }} environment (Windows)
+      - name: Configure Visual Studio MSVC ${{ matrix.msvc_arch }} environment (Windows)
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -151,7 +194,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}
-          key: msvc-llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}-v1-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+          key: msvc-llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}-v2-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
 
       - name: Provision MSVC LLVM ${{ matrix.llvm_version }} + MLIR ${{ matrix.llvm_version }} SDK (Windows)
         if: runner.os == 'Windows'
@@ -279,6 +322,8 @@ jobs:
   # ---------------------------------------------------------------------------
   coverage:
     name: Quality Gate & 100% Coverage (${{ matrix.os }})
+    needs:
+      - provision-msvc
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -290,7 +335,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Configure Visual Studio 2022 x64 environment (Windows)
+      - name: Configure Visual Studio MSVC x64 environment (Windows)
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -301,7 +346,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm-mlir-20-x64
-          key: msvc-llvm-mlir-20-x64-v1-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+          key: msvc-llvm-mlir-20-x64-v2-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
 
       - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
         if: runner.os == 'Windows'
@@ -416,7 +461,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Configure Visual Studio 2022 ${{ matrix.msvc_arch }} environment (Windows)
+      - name: Configure Visual Studio MSVC ${{ matrix.msvc_arch }} environment (Windows)
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -427,7 +472,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm-mlir-20-${{ matrix.msvc_arch }}
-          key: msvc-llvm-mlir-20-${{ matrix.msvc_arch }}-v1-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+          key: msvc-llvm-mlir-20-${{ matrix.msvc_arch }}-v2-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
 
       - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
         if: runner.os == 'Windows'

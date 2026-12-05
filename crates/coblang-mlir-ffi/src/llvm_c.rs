@@ -77,11 +77,19 @@ pub struct LLVMOpaqueAttributeRef {
     _private: [u8; 0],
 }
 
+/// Opaque LLVM diagnostic info struct (`LLVMOpaqueDiagnosticInfo`).
+#[repr(C)]
+pub struct LLVMOpaqueDiagnosticInfo {
+    /// Private zero-sized marker field.
+    _private: [u8; 0],
+}
+
 /// Pointer prelude matching `llvm_sys::prelude`.
 pub mod prelude {
     use super::{
         LLVMBasicBlock, LLVMContext, LLVMMemoryBuffer, LLVMMetadata, LLVMModule,
-        LLVMOpaqueAttributeRef, LLVMOpaqueDIBuilder, LLVMOpaqueDbgRecord, LLVMType, LLVMValue,
+        LLVMOpaqueAttributeRef, LLVMOpaqueDIBuilder, LLVMOpaqueDbgRecord, LLVMOpaqueDiagnosticInfo,
+        LLVMType, LLVMValue,
     };
 
     /// Raw pointer to an LLVM context.
@@ -104,6 +112,11 @@ pub mod prelude {
     pub type LLVMDbgRecordRef = *mut LLVMOpaqueDbgRecord;
     /// Raw pointer to an LLVM IR attribute.
     pub type LLVMAttributeRef = *mut LLVMOpaqueAttributeRef;
+    /// Raw pointer to an LLVM context diagnostic record.
+    pub type LLVMDiagnosticInfoRef = *mut LLVMOpaqueDiagnosticInfo;
+    /// Optional C callback invoked by `LLVMContext` on inline-asm or IR diagnostics.
+    pub type LLVMDiagnosticHandler =
+        Option<unsafe extern "C" fn(LLVMDiagnosticInfoRef, *mut core::ffi::c_void)>;
 }
 
 /// Global symbol linkage kinds (`LLVMLinkage`, identical across LLVM 20 and LLVM 23).
@@ -233,8 +246,9 @@ pub mod core {
     use std::ffi::{c_char, c_uint, c_ulonglong};
 
     use super::prelude::{
-        LLVMAttributeRef, LLVMBasicBlockRef, LLVMContextRef, LLVMMemoryBufferRef, LLVMMetadataRef,
-        LLVMModuleRef, LLVMTypeRef, LLVMValueRef,
+        LLVMAttributeRef, LLVMBasicBlockRef, LLVMContextRef, LLVMDiagnosticHandler,
+        LLVMDiagnosticInfoRef, LLVMMemoryBufferRef, LLVMMetadataRef, LLVMModuleRef, LLVMTypeRef,
+        LLVMValueRef,
     };
     use super::{
         LLVMBool, LLVMDLLStorageClass, LLVMLinkage, LLVMModuleFlagBehavior, LLVMUnnamedAddr,
@@ -273,6 +287,26 @@ pub mod core {
         /// * `C` - Owned `LLVMContextRef`.
         pub fn LLVMContextDispose(C: LLVMContextRef);
 
+        /// Installs or clears a diagnostic callback on `C` (`LLVMContextSetDiagnosticHandler`).
+        ///
+        /// # Arguments
+        ///
+        /// * `C` - Target `LLVMContextRef`.
+        /// * `Handler` - Optional C callback invoked on context diagnostics.
+        /// * `DiagnosticContext` - Opaque user state pointer passed to `Handler`.
+        pub fn LLVMContextSetDiagnosticHandler(
+            C: LLVMContextRef,
+            Handler: LLVMDiagnosticHandler,
+            DiagnosticContext: *mut core::ffi::c_void,
+        );
+
+        /// Formats a heap-allocated description string for `DI` (`LLVMGetDiagInfoDescription`).
+        ///
+        /// # Arguments
+        ///
+        /// * `DI` - Diagnostic record passed to `LLVMDiagnosticHandler`.
+        pub fn LLVMGetDiagInfoDescription(DI: LLVMDiagnosticInfoRef) -> *mut c_char;
+
         /// Looks up or registers a metadata kind ID in `C` (`LLVMGetMDKindIDInContext`).
         ///
         /// # Arguments
@@ -303,6 +337,15 @@ pub mod core {
         ///
         /// * `M` - Owned `LLVMModuleRef`.
         pub fn LLVMDisposeModule(M: LLVMModuleRef);
+
+        /// Sets module-level assembly source text on `M` (`LLVMSetModuleInlineAsm2`).
+        ///
+        /// # Arguments
+        ///
+        /// * `M` - Target `LLVMModuleRef`.
+        /// * `Asm` - UTF-8/ASCII assembly text buffer.
+        /// * `Len` - Byte length of `Asm`.
+        pub fn LLVMSetModuleInlineAsm2(M: LLVMModuleRef, Asm: *const c_char, Len: usize);
 
         /// Returns the `LLVMContextRef` owning `M` (`LLVMGetModuleContext`).
         ///

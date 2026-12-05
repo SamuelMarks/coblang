@@ -113,16 +113,16 @@ def configure_quality_env(repo_root: pathlib.Path) -> dict[str, str]:
 
 
 def _prefix_matches_llvm_major(prefix: pathlib.Path, major: str) -> bool:
-    """Checks whether `prefix` contains an LLVM installation matching `major`.
+    """Checks whether `prefix` contains an LLVM + MLIR installation matching `major`.
 
     Args:
         prefix: Candidate installation directory.
         major: Expected LLVM major version string (`"20"` or `"23"`).
 
     Returns:
-        `True` if `prefix` exists and its `llvm-config` (when runnable) matches `major`.
+        `True` if `prefix` ships `include/mlir-c/IR.h` and its `llvm-config` matches `major`.
     """
-    if not prefix.is_dir():
+    if not prefix.is_dir() or not (prefix / "include" / "mlir-c" / "IR.h").is_file():
         return False
     exe_name = "llvm-config.exe" if os.name == "nt" else "llvm-config"
     cfg_bin = prefix / "bin" / exe_name
