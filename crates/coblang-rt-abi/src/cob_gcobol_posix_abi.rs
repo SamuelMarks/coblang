@@ -4,7 +4,9 @@
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::fd::IntoRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
 use crate::cob_field_decimal_abi::{
@@ -14,6 +16,7 @@ use crate::cob_field_decimal_abi::{
 use crate::cob_lifecycle_abi::{cob_call, with_c_abi_state};
 use crate::cob_types::{CobDecimal, CobField};
 
+#[cfg(unix)]
 #[expect(
     unsafe_code,
     reason = "Audited POSIX `read`, `write`, and `close` declarations from system `libc`."
@@ -41,6 +44,65 @@ unsafe extern "C" {
     ///
     /// * `fd` - Open POSIX file descriptor to release.
     fn close(fd: c_int) -> c_int;
+}
+
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "Audited MSVC Universal CRT (`ucrtbase`) file-descriptor, `errno`, `stdio`, and timezone declarations."
+)]
+unsafe extern "C" {
+    /// Reads up to `cnt` bytes from UCRT file descriptor `fd` into `buf`.
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Open UCRT file descriptor.
+    /// * `buf` - Destination buffer pointer.
+    /// * `cnt` - Maximum byte count to read.
+    fn _read(fd: c_int, buf: *mut c_void, cnt: core::ffi::c_uint) -> c_int;
+    /// Writes up to `cnt` bytes from `buf` to UCRT file descriptor `fd`.
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Open UCRT file descriptor.
+    /// * `buf` - Source buffer pointer.
+    /// * `cnt` - Byte count to write.
+    fn _write(fd: c_int, buf: *const c_void, cnt: core::ffi::c_uint) -> c_int;
+    /// Closes UCRT file descriptor `fd`.
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Open UCRT file descriptor to release.
+    fn _close(fd: c_int) -> c_int;
+    /// Associates a UCRT C file descriptor with an existing Win32 OS `HANDLE`.
+    ///
+    /// # Arguments
+    ///
+    /// * `osfhandle` - Raw Win32 OS file handle.
+    /// * `flags` - UCRT open flags (`0` for binary read/write).
+    fn _open_osfhandle(osfhandle: isize, flags: c_int) -> c_int;
+    /// Returns the calling thread's UCRT `errno` pointer.
+    fn _errno() -> *mut c_int;
+    /// Returns the UCRT `FILE *` pointer for stream index `ix` (`0=stdin`, `1=stdout`, `2=stderr`).
+    ///
+    /// # Arguments
+    ///
+    /// * `ix` - Standard stream index (`0..=2`).
+    fn __acrt_iob_func(ix: core::ffi::c_uint) -> *mut c_void;
+    /// Initializes UCRT timezone globals from `TZ` or Windows system timezone.
+    fn _tzset();
+    /// Returns pointer to the 2-element UCRT `_tzname` array.
+    fn __tzname() -> *mut *mut c_char;
+    /// Returns pointer to UCRT `_timezone` seconds west of UTC.
+    fn __timezone() -> *mut core::ffi::c_long;
+    /// Returns pointer to UCRT `_daylight` non-zero DST indicator.
+    fn __daylight() -> *mut c_int;
+    /// Flushes `stream` (or all open UCRT output streams when null).
+    ///
+    /// # Arguments
+    ///
+    /// * `stream` - Target `FILE *` pointer, or null for all streams.
+    fn fflush(stream: *mut c_void) -> c_int;
 }
 
 /// Portable `O_ACCMODE` mask (`0x0003`) for [`posix_open`].
@@ -461,20 +523,31 @@ pub unsafe extern "C" fn posix_open(path: *const c_char, flags: i32, mode: u32) 
     if (flags & COB_POSIX_O_APPEND) != 0 {
         opts.append(true);
     }
+    #[cfg(unix)]
     if mode != 0 {
         opts.mode(mode);
     }
+    #[cfg(not(unix))]
+    let _ = mode;
     match opts.open(path_str.as_ref()) {
+        #[cfg(unix)]
         Ok(file) => file.into_raw_fd(),
+        #[cfg(windows)]
+        Ok(file) => {
+            use std::os::windows::io::IntoRawHandle as _;
+            let raw_h = file.into_raw_handle() as isize;
+            // SAFETY: `raw_h` is a newly opened Win32 `HANDLE` transferred exclusively to UCRT `_open_osfhandle`.
+            unsafe { _open_osfhandle(raw_h, 0) }
+        }
         Err(_) => -1,
     }
 }
 
-/// Reads up to `count` bytes from POSIX file descriptor `fd` into `buf` (`posix_read`).
+/// Reads up to `count` bytes from POSIX/UCRT file descriptor `fd` into `buf` (`posix_read`).
 ///
 /// # Arguments
 ///
-/// * `fd` - Open POSIX file descriptor.
+/// * `fd` - Open POSIX/UCRT file descriptor.
 /// * `buf` - Destination byte pointer.
 /// * `count` - Maximum byte count to read.
 ///
@@ -490,15 +563,24 @@ pub unsafe extern "C" fn posix_read(fd: i32, buf: *mut u8, count: usize) -> isiz
     if fd < 0 || buf.is_null() {
         return -1;
     }
+    #[cfg(unix)]
     // SAFETY: Validated `fd >= 0`, non-null `buf`, and `count > 0`.
-    unsafe { read(fd, buf.cast::<c_void>(), count) }
+    unsafe {
+        read(fd, buf.cast::<c_void>(), count)
+    }
+    #[cfg(windows)]
+    // SAFETY: Validated `fd >= 0`, non-null `buf`, and clamped `c_uint` byte count.
+    unsafe {
+        let clamped = core::ffi::c_uint::try_from(count).unwrap_or(core::ffi::c_uint::MAX);
+        isize::try_from(_read(fd, buf.cast::<c_void>(), clamped)).unwrap_or(-1)
+    }
 }
 
-/// Writes up to `count` bytes from `buf` to POSIX file descriptor `fd` (`posix_write`).
+/// Writes up to `count` bytes from `buf` to POSIX/UCRT file descriptor `fd` (`posix_write`).
 ///
 /// # Arguments
 ///
-/// * `fd` - Open POSIX file descriptor.
+/// * `fd` - Open POSIX/UCRT file descriptor.
 /// * `buf` - Source byte pointer.
 /// * `count` - Byte count to write.
 ///
@@ -517,15 +599,24 @@ pub unsafe extern "C" fn posix_write(fd: i32, buf: *const u8, count: usize) -> i
     if fd < 0 || buf.is_null() {
         return -1;
     }
+    #[cfg(unix)]
     // SAFETY: Validated `fd >= 0`, non-null `buf`, and `count > 0`.
-    unsafe { write(fd, buf.cast::<c_void>(), count) }
+    unsafe {
+        write(fd, buf.cast::<c_void>(), count)
+    }
+    #[cfg(windows)]
+    // SAFETY: Validated `fd >= 0`, non-null `buf`, and clamped `c_uint` byte count.
+    unsafe {
+        let clamped = core::ffi::c_uint::try_from(count).unwrap_or(core::ffi::c_uint::MAX);
+        isize::try_from(_write(fd, buf.cast::<c_void>(), clamped)).unwrap_or(-1)
+    }
 }
 
-/// Closes POSIX file descriptor `fd` (`posix_close`).
+/// Closes POSIX/UCRT file descriptor `fd` (`posix_close`).
 ///
 /// # Arguments
 ///
-/// * `fd` - Open POSIX file descriptor.
+/// * `fd` - Open POSIX/UCRT file descriptor.
 #[unsafe(no_mangle)]
 #[expect(
     unsafe_code,
@@ -535,8 +626,49 @@ pub extern "C" fn posix_close(fd: i32) -> i32 {
     if fd < 0 {
         return -1;
     }
+    #[cfg(unix)]
     // SAFETY: Validated `fd >= 0`; OS `close` handles invalid descriptors by returning `-1`.
-    unsafe { close(fd) }
+    unsafe {
+        close(fd)
+    }
+    #[cfg(windows)]
+    // SAFETY: Validated `fd >= 0`; UCRT `_close` handles invalid descriptors cleanly.
+    unsafe {
+        _close(fd)
+    }
+}
+
+/// Converts a Windows `FILETIME` (`100 ns` ticks since `1601-01-01`) into Unix epoch seconds.
+///
+/// # Arguments
+///
+/// * `ticks_100ns` - Raw 64-bit Windows `FILETIME` counter.
+#[must_use]
+pub const fn windows_filetime_to_unix_secs(ticks_100ns: u64) -> i64 {
+    /// `100 ns` intervals between `1601-01-01T00:00:00Z` and `1970-01-01T00:00:00Z`.
+    const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+    if ticks_100ns >= EPOCH_DIFF_100NS {
+        ((ticks_100ns - EPOCH_DIFF_100NS) / 10_000_000).cast_signed()
+    } else {
+        0
+    }
+}
+
+/// Synthesizes POSIX-style `st_mode` bits from Win32 `dwFileAttributes` (`FILE_ATTRIBUTE_READONLY = 0x1`).
+///
+/// # Arguments
+///
+/// * `file_attrs` - Win32 `dwFileAttributes` bitmask.
+/// * `is_dir` - `true` when the metadata represents a directory.
+#[must_use]
+pub const fn synthesize_windows_stat_mode(file_attrs: u32, is_dir: bool) -> u64 {
+    let readonly = (file_attrs & 0x0001) != 0;
+    match (is_dir, readonly) {
+        (true, false) => 0o040_755,
+        (true, true) => 0o040_555,
+        (false, false) => 0o100_644,
+        (false, true) => 0o100_444,
+    }
 }
 
 /// Queries filesystem metadata of `path` into portable [`CobPosixStatBuf`] (`posix_stat`).
@@ -566,6 +698,7 @@ pub unsafe extern "C" fn posix_stat(
     let Ok(meta) = fs::metadata(path_str.as_ref()) else {
         return -1;
     };
+    #[cfg(unix)]
     let populated = CobPosixStatBuf {
         st_dev: meta.dev(),
         st_ino: meta.ino(),
@@ -581,6 +714,26 @@ pub unsafe extern "C" fn posix_stat(
         st_mtime: meta.mtime(),
         st_ctime: meta.ctime(),
     };
+    #[cfg(windows)]
+    let populated = {
+        use std::os::windows::fs::MetadataExt as _;
+        let fsize = i64::try_from(meta.file_size()).unwrap_or(i64::MAX);
+        CobPosixStatBuf {
+            st_dev: 0,
+            st_ino: 0,
+            st_mode: synthesize_windows_stat_mode(meta.file_attributes(), meta.is_dir()),
+            st_nlink: 1,
+            st_uid: 0,
+            st_gid: 0,
+            st_rdev: 0,
+            st_size: fsize,
+            st_blksize: 4096,
+            st_blocks: (fsize.saturating_add(511)) / 512,
+            st_atime: windows_filetime_to_unix_secs(meta.last_access_time()),
+            st_mtime: windows_filetime_to_unix_secs(meta.last_write_time()),
+            st_ctime: windows_filetime_to_unix_secs(meta.creation_time()),
+        }
+    };
     // SAFETY: Validated non-null `stat_out` and `buf_size >= size_of::<CobPosixStatBuf>()`.
     unsafe {
         *stat_out = populated;
@@ -588,6 +741,7 @@ pub unsafe extern "C" fn posix_stat(
     0
 }
 
+#[cfg(unix)]
 #[expect(
     unsafe_code,
     reason = "Audited POSIX C-runtime `errno`, `stdio`, `tzset`, `fork`, and `waitpid` declarations."
@@ -660,9 +814,13 @@ pub fn hosted_errno_ptr() -> *mut i32 {
         {
             __error()
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             __errno_location()
+        }
+        #[cfg(windows)]
+        {
+            _errno()
         }
     }
 }
@@ -699,7 +857,7 @@ pub fn hosted_stdio_ptr(kind: HostedStdioKind) -> *mut c_void {
                 HostedStdioKind::Stderr => __stderrp,
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
             match kind {
                 HostedStdioKind::Stdin => stdin,
@@ -707,12 +865,22 @@ pub fn hosted_stdio_ptr(kind: HostedStdioKind) -> *mut c_void {
                 HostedStdioKind::Stderr => stderr,
             }
         }
+        #[cfg(windows)]
+        {
+            let ix = match kind {
+                HostedStdioKind::Stdin => 0,
+                HostedStdioKind::Stdout => 1,
+                HostedStdioKind::Stderr => 2,
+            };
+            __acrt_iob_func(ix)
+        }
     }
 }
 
 /// Initializes C timezone globals via `tzset()` and returns `(tzname_ptr, timezone_secs, daylight_flag)`.
 #[must_use]
 pub fn hosted_tz_globals() -> (*mut *mut c_char, isize, i32) {
+    #[cfg(unix)]
     #[expect(
         unsafe_code,
         reason = "Calls POSIX `tzset()` and inspects `tzname`, `timezone`, and `daylight`."
@@ -722,13 +890,26 @@ pub fn hosted_tz_globals() -> (*mut *mut c_char, isize, i32) {
         tzset();
         ((&raw mut tzname).cast::<*mut c_char>(), timezone, daylight)
     }
+    #[cfg(windows)]
+    #[expect(
+        unsafe_code,
+        reason = "Calls UCRT `_tzset()` and queries `__tzname()`, `__timezone()`, and `__daylight()`."
+    )]
+    // SAFETY: UCRT `_tzset` initializes internal timezone slots returned by `__tzname`/`__timezone`/`__daylight`.
+    unsafe {
+        _tzset();
+        let tz_sec = (*__timezone()) as isize;
+        let dst = *__daylight();
+        (__tzname(), tz_sec, dst)
+    }
 }
 
-/// Flushes Rust and C standard streams and invokes POSIX `fork()`.
+/// Flushes Rust and C standard streams and invokes POSIX `fork()` (returns `-1` with `ENOSYS` on Windows).
 #[must_use]
 pub fn posix_fork_flushed() -> i32 {
     let _ = io::stdout().flush();
     let _ = io::stderr().flush();
+    #[cfg(unix)]
     #[expect(
         unsafe_code,
         reason = "Flushes C stdio buffers via `fflush(NULL)` before `fork()`."
@@ -737,6 +918,17 @@ pub fn posix_fork_flushed() -> i32 {
     unsafe {
         let _ = fflush(core::ptr::null_mut());
         fork()
+    }
+    #[cfg(windows)]
+    #[expect(
+        unsafe_code,
+        reason = "Flushes UCRT stdio buffers and sets `*_errno() = ENOSYS` (`40`) on Windows."
+    )]
+    // SAFETY: `fflush(NULL)` is valid in UCRT and `_errno()` returns the thread's writable `errno` slot.
+    unsafe {
+        let _ = fflush(core::ptr::null_mut());
+        *_errno() = 40;
+        -1
     }
 }
 
@@ -750,17 +942,29 @@ pub fn posix_waitpid_status(pid: i32) -> i32 {
     if pid <= 0 {
         return -1;
     }
-    let mut raw_status: c_int = 0;
-    #[expect(
-        unsafe_code,
-        reason = "Calls POSIX `waitpid` with stack-local `raw_status`."
-    )]
-    // SAFETY: `&raw mut raw_status` is a valid aligned stack `c_int`.
-    let waited = unsafe { waitpid(pid, &raw mut raw_status, 0) };
-    if waited < 0 {
-        return -1;
+    #[cfg(unix)]
+    {
+        let mut raw_status: c_int = 0;
+        #[expect(
+            unsafe_code,
+            reason = "Calls POSIX `waitpid` with stack-local `raw_status`."
+        )]
+        // SAFETY: `&raw mut raw_status` is a valid aligned stack `c_int`.
+        let waited = unsafe { waitpid(pid, &raw mut raw_status, 0) };
+        if waited < 0 {
+            return -1;
+        }
+        decode_wait_status(raw_status)
     }
-    decode_wait_status(raw_status)
+    #[cfg(windows)]
+    {
+        #[expect(unsafe_code, reason = "Sets UCRT `errno = ENOSYS` (`40`) on Windows.")]
+        // SAFETY: `_errno()` returns the calling thread's writable `errno` slot.
+        unsafe {
+            *_errno() = 40;
+        }
+        -1
+    }
 }
 
 /// Decodes a POSIX `waitpid` status word into exit status (`WEXITSTATUS`) or negative signal code.

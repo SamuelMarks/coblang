@@ -26,6 +26,7 @@ name = "coblang-bench-runner"
 version = "0.0.1"
 dependencies = [
  "coblang-common",
+ "coblang-dynload",
  "coblang-xml-json",
 ]
 
@@ -271,6 +272,7 @@ version = "0.0.1"
 dependencies = [
  "coblang-bench-runner",
  "coblang-common",
+ "coblang-dynload",
  "coblang-scaffold-driver",
  "regex",
 ]

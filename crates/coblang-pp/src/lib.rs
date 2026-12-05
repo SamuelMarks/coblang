@@ -22,7 +22,10 @@ pub mod pseudo_text;
 pub mod replace;
 
 pub use cdf::{CdfEnv, CdfValue, DpcInDataRecord, TurnCheckingState, TurnDirectiveRecord};
-pub use copy::{CopybookResolver, FilesystemCopybookResolver, InMemoryCopybookResolver};
+pub use copy::{
+    CopybookResolver, FilesystemCopybookResolver, InMemoryCopybookResolver,
+    split_cob_copy_dir_segments,
+};
 pub use format::{
     DebugLinePolicy, LineIndicator, ListingControl, MarginZone, NormalizedLine, normalize_file,
 };

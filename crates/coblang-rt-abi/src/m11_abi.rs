@@ -44,13 +44,14 @@ pub fn poll_armed_x91_bad_char_fstat() {
     // SAFETY: `lseek(fd, 0, SEEK_CUR)` never mutates `fd`; `pending_addr` is a registered 2-byte `FILE STATUS` buffer.
     unsafe {
         unsafe extern "C" {
-            /// Queries or repositions open file descriptor `fd`.
+            /// Queries or repositions open file descriptor `fd` (`_lseeki64` on Windows UCRT).
             ///
             /// # Arguments
             ///
-            /// * `fd` - Open POSIX file descriptor.
+            /// * `fd` - Open POSIX/UCRT file descriptor.
             /// * `offset` - Byte offset relative to `whence`.
             /// * `whence` - `SEEK_SET` (`0`), `SEEK_CUR` (`1`), or `SEEK_END` (`2`).
+            #[cfg_attr(windows, link_name = "_lseeki64")]
             fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
         }
         let cur_off = lseek(fd, 0, 1);
@@ -78,6 +79,10 @@ struct AlignedChunk([u8; 16]);
 /// * `fill` - Initial fill byte.
 fn alloc_aligned_chunks(alloc_len: usize, fill: u8) -> *mut u8 {
     let chunks = alloc_len.div_ceil(16);
+    if fill == 0 {
+        let zeroed: Box<[core::mem::MaybeUninit<AlignedChunk>]> = Box::new_zeroed_slice(chunks);
+        return Box::into_raw(zeroed).cast::<u8>();
+    }
     let boxed: Box<[AlignedChunk]> = vec![AlignedChunk([fill; 16]); chunks].into_boxed_slice();
     Box::into_raw(boxed).cast::<u8>()
 }

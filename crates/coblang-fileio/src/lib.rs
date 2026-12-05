@@ -27,8 +27,9 @@ pub use assign::{
     AssignPrefixPolicy, AssignResolutionConfig, AssignResolutionOrigin, AssignSource, EnvLookup,
     IoFileFormatOverride, LineSequentialEnvOptions, LiteralEnvPolicy, MapEnv, PipeDirection,
     ProcessEnv, ResolvedAssign, ResolvedAssignTarget, StandardDevice, env_flag_disabled,
-    env_flag_enabled, map_cobol_filename, parse_io_file_override, parse_io_file_override_str,
-    resolve_assign_target, resolve_cob_file_path_with_probe, split_concatenated_paths,
+    env_flag_enabled, is_null_device_path, map_cobol_filename, parse_io_file_override,
+    parse_io_file_override_str, resolve_assign_target, resolve_cob_file_path_with_probe,
+    split_cob_file_path_entries, split_concatenated_paths,
 };
 pub use coblang_common::{FileConnectorId, FileStatusCode, FileStatusKind};
 pub use extfh::{
@@ -60,7 +61,7 @@ pub use status::{
 pub use storage::{
     BackendWriteBuffering, FileLockRegistry, FilePresence, InMemoryFileSystem, InMemoryStream,
     LockOutcome, OsFileSystem, RandomAccessStream, SlabWriteBuffer, StorageBackend,
-    StorageOpenRequest,
+    StorageOpenRequest, ntfs_cache_flags_for_request, win32_share_mode_for_sharing,
 };
 pub use types::{
     ASCII_CR, ASCII_FF, ASCII_LF, ASCII_NUL, AccessMode, AdvancingPhase, AdvancingSpec,

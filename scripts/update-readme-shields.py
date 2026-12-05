@@ -120,76 +120,94 @@ def collect_preceding_docs(lines: Sequence[str], index: int) -> tuple[str, bool]
     return chr(10).join(reversed(doc_lines)), has_test_attr
 
 
-def build_cargo_env() -> dict[str, str]:
-    """Builds a subprocess environment with auto-detected LLVM 20/23, rustup, and Homebrew library paths.
+def configure_llvm_mlir_env(env: dict[str, str]) -> None:
+    """Populates `MLIR_SYS_*_PREFIX`, `LLVM_SYS_*_PREFIX`, and `TABLEGEN_*_PREFIX` in `env`.
 
-    Returns:
-        Environment dictionary suitable for `cargo` and `cargo-llvm-cov` invocations.
+    Probes both Windows MSVC (`C:/llvm-mlir-*`, `C:/Program Files/LLVM`) and Unix
+    (`/opt/homebrew/opt/llvm*`, `/usr/local/opt/llvm*`, `/usr/lib/llvm-*`) prefixes.
+
+    Args:
+        env: Mutable environment dictionary to update in place.
     """
-    env = dict(os.environ)
-    cargo_bin = str(pathlib.Path.home() / ".cargo" / "bin")
-    path_entries = [p for p in env.get("PATH", "").split(":") if p]
-    if pathlib.Path(cargo_bin).is_dir() and cargo_bin not in path_entries:
-        path_entries.insert(0, cargo_bin)
-        env["PATH"] = ":".join(path_entries)
-    rustup_default = pathlib.Path.home() / ".rustup"
-    if not env.get("RUSTUP_HOME") and rustup_default.exists():
-        env["RUSTUP_HOME"] = str(rustup_default.resolve())
-
     want_ver = env.get("COBLANG_LLVM_VERSION", "").strip().lower()
+    cand_23 = (
+        "C:/llvm-mlir-23",
+        "C:/llvm-mlir-23-x64",
+        "C:/llvm-mlir-23-arm64",
+        "C:/Program Files/LLVM",
+        "/opt/homebrew/opt/llvm@23",
+        "/opt/homebrew/opt/llvm",
+        "/usr/local/opt/llvm@23",
+        "/usr/local/opt/llvm",
+        "/usr/lib/llvm-23",
+    )
+    cand_20 = (
+        "C:/llvm-mlir-20",
+        "C:/llvm-mlir-20-x64",
+        "C:/llvm-mlir-20-arm64",
+        "C:/Program Files/LLVM",
+        "/opt/homebrew/opt/llvm@20",
+        "/usr/local/opt/llvm@20",
+        "/usr/lib/llvm-20",
+    )
     if (
         want_ver in ("23", "llvm-23", "mlir-23")
         or env.get("MLIR_SYS_230_PREFIX")
         or env.get("LLVM_SYS_231_PREFIX")
     ):
         if not env.get("MLIR_SYS_230_PREFIX"):
-            for cand23 in (
-                "/opt/homebrew/opt/llvm@23",
-                "/opt/homebrew/opt/llvm",
-                "/usr/local/opt/llvm@23",
-                "/usr/local/opt/llvm",
-                "/usr/lib/llvm-23",
-            ):
-                if pathlib.Path(cand23).is_dir():
-                    env["MLIR_SYS_230_PREFIX"] = cand23
+            for cand in cand_23:
+                if pathlib.Path(cand).is_dir():
+                    env["MLIR_SYS_230_PREFIX"] = cand
                     break
         if env.get("MLIR_SYS_230_PREFIX"):
             env.setdefault("LLVM_SYS_231_PREFIX", env["MLIR_SYS_230_PREFIX"])
             env.setdefault("TABLEGEN_230_PREFIX", env["MLIR_SYS_230_PREFIX"])
-    else:
-        if not env.get("MLIR_SYS_200_PREFIX"):
-            for candidate in (
-                "/opt/homebrew/opt/llvm@20",
-                "/usr/local/opt/llvm@20",
-                "/usr/lib/llvm-20",
-            ):
-                if pathlib.Path(candidate).is_dir():
-                    env["MLIR_SYS_200_PREFIX"] = candidate
-                    break
-        mlir_prefix = env.get("MLIR_SYS_200_PREFIX", "")
-        if mlir_prefix:
-            env.setdefault("LLVM_SYS_201_PREFIX", mlir_prefix)
-            env.setdefault("TABLEGEN_200_PREFIX", mlir_prefix)
-        elif not want_ver:
-            for cand23 in (
-                "/opt/homebrew/opt/llvm@23",
-                "/opt/homebrew/opt/llvm",
-                "/usr/local/opt/llvm@23",
-                "/usr/local/opt/llvm",
-                "/usr/lib/llvm-23",
-            ):
-                if pathlib.Path(cand23).is_dir():
-                    env["MLIR_SYS_230_PREFIX"] = cand23
-                    env.setdefault("LLVM_SYS_231_PREFIX", cand23)
-                    env.setdefault("TABLEGEN_230_PREFIX", cand23)
-                    break
+        return
 
-    lib_parts = [p for p in env.get("LIBRARY_PATH", "").split(":") if p]
-    for brew_lib in ("/opt/homebrew/lib", "/usr/local/lib"):
-        if pathlib.Path(brew_lib).is_dir() and brew_lib not in lib_parts:
-            lib_parts.insert(0, brew_lib)
-    if lib_parts:
-        env["LIBRARY_PATH"] = ":".join(lib_parts)
+    if not env.get("MLIR_SYS_200_PREFIX"):
+        for cand in cand_20:
+            if pathlib.Path(cand).is_dir():
+                env["MLIR_SYS_200_PREFIX"] = cand
+                break
+    mlir_prefix = env.get("MLIR_SYS_200_PREFIX", "")
+    if mlir_prefix:
+        env.setdefault("LLVM_SYS_201_PREFIX", mlir_prefix)
+        env.setdefault("TABLEGEN_200_PREFIX", mlir_prefix)
+    elif not want_ver:
+        for cand in cand_23:
+            if pathlib.Path(cand).is_dir():
+                env["MLIR_SYS_230_PREFIX"] = cand
+                env.setdefault("LLVM_SYS_231_PREFIX", cand)
+                env.setdefault("TABLEGEN_230_PREFIX", cand)
+                break
+
+
+def build_cargo_env() -> dict[str, str]:
+    """Builds a subprocess environment with auto-detected LLVM 20/23, rustup, and library paths.
+
+    Returns:
+        Environment dictionary suitable for `cargo` and `cargo-llvm-cov` invocations.
+    """
+    env = dict(os.environ)
+    cargo_bin = str(pathlib.Path.home() / ".cargo" / "bin")
+    path_entries = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    if pathlib.Path(cargo_bin).is_dir() and cargo_bin not in path_entries:
+        path_entries.insert(0, cargo_bin)
+        env["PATH"] = os.pathsep.join(path_entries)
+    rustup_default = pathlib.Path.home() / ".rustup"
+    if not env.get("RUSTUP_HOME") and rustup_default.exists():
+        env["RUSTUP_HOME"] = str(rustup_default.resolve())
+
+    configure_llvm_mlir_env(env)
+
+    if os.name != "nt":
+        lib_parts = [p for p in env.get("LIBRARY_PATH", "").split(os.pathsep) if p]
+        for brew_lib in ("/opt/homebrew/lib", "/usr/local/lib"):
+            if pathlib.Path(brew_lib).is_dir() and brew_lib not in lib_parts:
+                lib_parts.insert(0, brew_lib)
+        if lib_parts:
+            env["LIBRARY_PATH"] = os.pathsep.join(lib_parts)
     return env
 
 
@@ -610,60 +628,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     root = pathlib.Path(__file__).resolve().parent.parent
     os.chdir(root)
-    want_ver = os.environ.get("COBLANG_LLVM_VERSION", "").strip().lower()
-    if (
-        want_ver in ("23", "llvm-23", "mlir-23")
-        or "MLIR_SYS_230_PREFIX" in os.environ
-        or "LLVM_SYS_231_PREFIX" in os.environ
-    ):
-        if "MLIR_SYS_230_PREFIX" not in os.environ:
-            for candidate in (
-                "/opt/homebrew/opt/llvm@23",
-                "/opt/homebrew/opt/llvm",
-                "/usr/local/opt/llvm@23",
-                "/usr/local/opt/llvm",
-                "/usr/lib/llvm-23",
-            ):
-                if pathlib.Path(candidate).is_dir():
-                    os.environ["MLIR_SYS_230_PREFIX"] = candidate
-                    break
-        if "MLIR_SYS_230_PREFIX" in os.environ:
-            os.environ.setdefault(
-                "LLVM_SYS_231_PREFIX", os.environ["MLIR_SYS_230_PREFIX"]
-            )
-            os.environ.setdefault(
-                "TABLEGEN_230_PREFIX", os.environ["MLIR_SYS_230_PREFIX"]
-            )
-    else:
-        if "MLIR_SYS_200_PREFIX" not in os.environ:
-            for candidate in (
-                "/opt/homebrew/opt/llvm@20",
-                "/usr/local/opt/llvm@20",
-                "/usr/lib/llvm-20",
-            ):
-                if pathlib.Path(candidate).is_dir():
-                    os.environ["MLIR_SYS_200_PREFIX"] = candidate
-                    break
-        if "MLIR_SYS_200_PREFIX" in os.environ:
-            os.environ.setdefault(
-                "LLVM_SYS_201_PREFIX", os.environ["MLIR_SYS_200_PREFIX"]
-            )
-            os.environ.setdefault(
-                "TABLEGEN_200_PREFIX", os.environ["MLIR_SYS_200_PREFIX"]
-            )
-        elif not want_ver:
-            for candidate in (
-                "/opt/homebrew/opt/llvm@23",
-                "/opt/homebrew/opt/llvm",
-                "/usr/local/opt/llvm@23",
-                "/usr/local/opt/llvm",
-                "/usr/lib/llvm-23",
-            ):
-                if pathlib.Path(candidate).is_dir():
-                    os.environ["MLIR_SYS_230_PREFIX"] = candidate
-                    os.environ.setdefault("LLVM_SYS_231_PREFIX", candidate)
-                    os.environ.setdefault("TABLEGEN_230_PREFIX", candidate)
-                    break
+    env_copy = dict(os.environ)
+    configure_llvm_mlir_env(env_copy)
+    os.environ.update(env_copy)
     readme_path = root / args.readme
 
     if args.verify_strict_100:

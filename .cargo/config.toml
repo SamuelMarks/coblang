@@ -1,9 +1,24 @@
-# Platform-specific native library search paths so upstream proc-macros
-# (`melior-macro` -> `tblgen` -> `llvm-config --system-libs` -> `-lzstd`)
-# resolve Homebrew system libraries (`zstd`, `zlib`) on macOS out of the box.
+# Platform-specific native library search paths and PE/COFF stack/reproducibility flags.
+# - macOS: resolves Homebrew system libraries (`zstd`, `zlib`) required by `llvm-config --system-libs`.
+# - Windows MSVC: sets an 8 MiB main-thread stack reserve (`/STACK:8388608`, matching Unix defaults
+#   rather than PE's 1 MiB default), deterministic COFF timestamps (`/BREPRO`), and dynamic `/MD` UCRT.
 
 [target.aarch64-apple-darwin]
 rustflags = ["-L", "native=/opt/homebrew/lib"]
 
 [target.x86_64-apple-darwin]
 rustflags = ["-L", "native=/usr/local/lib"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-feature=-crt-static",
+    "-C", "link-arg=/STACK:8388608",
+    "-C", "link-arg=/BREPRO",
+]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = [
+    "-C", "target-feature=-crt-static",
+    "-C", "link-arg=/STACK:8388608",
+    "-C", "link-arg=/BREPRO",
+]

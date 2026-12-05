@@ -1335,3 +1335,23 @@ fn continuation_overflow_and_nc_l_prefixes_coverage() -> Result<()> {
     assert!(free_sink2.has_errors());
     Ok(())
 }
+
+/// Verifies Windows drive-letter-aware `COB_COPY_DIR` path list splitting (`;` and `:`).
+#[test]
+fn cob_copy_dir_drive_letter_and_semicolon_splitting() {
+    use coblang_pp::split_cob_copy_dir_segments;
+
+    assert_eq!(
+        split_cob_copy_dir_segments(r"C:\copy;D:/inc::1:/rel:ab:C:"),
+        vec![
+            String::from(r"C:\copy"),
+            String::from("D:/inc"),
+            String::new(),
+            String::from("1"),
+            String::from("/rel"),
+            String::from("ab"),
+            String::from("C"),
+            String::new(),
+        ]
+    );
+}

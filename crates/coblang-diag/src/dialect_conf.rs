@@ -2,7 +2,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use coblang_common::{CoblangError, Dialect, Result, SourceFormat};
+use coblang_common::{CoblangError, Dialect, Result, SourceFormat, TargetDataModel};
+
+/// Returns the host compile-time default [`TargetDataModel`] (`Llp64` on Windows, `Lp64` on Unix).
+#[must_use]
+const fn default_host_data_model() -> TargetDataModel {
+    #[cfg(windows)]
+    {
+        TargetDataModel::Llp64
+    }
+    #[cfg(not(windows))]
+    {
+        TargetDataModel::Lp64
+    }
+}
 
 /// Single-quote character (`0x27`).
 const SQ: char = '\u{0027}';
@@ -502,6 +515,8 @@ pub struct DialectConfig {
     pub max_pic_digits: u8,
     /// `USAGE BINARY` byte order.
     pub binary_byteorder: BinaryByteOrder,
+    /// Target C-interoperability data model (`Lp64` on Unix vs `Llp64` on Windows MSVC).
+    pub data_model: TargetDataModel,
     /// `USAGE BINARY` storage width policy.
     pub binary_size: BinarySizePolicy,
     /// `USAGE BINARY` decimal truncation mode.
@@ -627,6 +642,7 @@ impl DialectConfig {
             max_literal_length: 8191,
             max_pic_digits: 38,
             binary_byteorder: BinaryByteOrder::BigEndian,
+            data_model: default_host_data_model(),
             binary_size: BinarySizePolicy::OneTwoFourEight,
             binary_truncate: TruncationMode::TruncateToPic,
             pretty_display: DisplayFormatMode::GnuPretty,
@@ -663,6 +679,15 @@ impl DialectConfig {
         };
         apply_dialect_overrides(&mut cfg, dialect);
         cfg
+    }
+
+    /// Updates `self.data_model` to match `triple` (`Llp64` for `*-windows-*`, `Lp64` otherwise).
+    ///
+    /// # Arguments
+    ///
+    /// * `triple` - Target triple string (e.g. `"x86_64-pc-windows-msvc"`).
+    pub fn apply_target_triple(&mut self, triple: &str) {
+        self.data_model = TargetDataModel::from_target_triple(triple);
     }
 
     /// Loads and applies a `.conf` configuration text buffer, resolving `include "..."` directives.

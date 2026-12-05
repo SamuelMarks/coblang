@@ -512,8 +512,56 @@ fn lookup_dd_environment(
     None
 }
 
+/// Splits a `COB_FILE_PATH` value into non-empty directory entries, honoring `;`, `:`, and `${PATHSEP}`
+/// without splitting Windows `C:\...` or `C:/...` drive-letter prefixes.
+///
+/// # Arguments
+///
+/// * `raw` - Raw `COB_FILE_PATH` environment string.
+#[must_use]
+pub fn split_cob_file_path_entries(raw: &str) -> Vec<String> {
+    let norm = raw.replace("${PATHSEP}", ";").replace("$PATHSEP", ";");
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = norm.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let is_drive_colon = ch == ':'
+            && cur.len() == 1
+            && cur.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && chars
+                .peek()
+                .is_some_and(|&next_ch| next_ch == '/' || next_ch == '\\');
+        if ch == ';' || (ch == ':' && !is_drive_colon) {
+            let trimmed = trim_cobol_path_str(&cur);
+            if !trimmed.is_empty() {
+                out.push(String::from(trimmed));
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let trimmed = trim_cobol_path_str(&cur);
+    if !trimmed.is_empty() {
+        out.push(String::from(trimmed));
+    }
+    out
+}
+
+/// Returns `true` when `raw_path` names the POSIX `"/dev/null"` or Windows `"NUL"` / `"\\\\.\\NUL"` sink device.
+///
+/// # Arguments
+///
+/// * `raw_path` - Trimmed path candidate.
+#[must_use]
+pub fn is_null_device_path(raw_path: &str) -> bool {
+    raw_path == "/dev/null"
+        || raw_path.eq_ignore_ascii_case("NUL")
+        || raw_path.eq_ignore_ascii_case(r"\\.\NUL")
+}
+
 /// Applies `COB_FILE_PATH` base-directory prepending when `raw_path` is a relative unanchored
-/// filename or subdirectory path (not starting with `/`, `\`, `.`, `:`, pipe, or drive letter).
+/// filename or subdirectory path (not starting with `/`, `\`, `.`, `:`, pipe, `NUL`, or drive letter).
 ///
 /// # Arguments
 ///
@@ -525,13 +573,10 @@ fn apply_cob_file_path(raw_path: &str, env: &dyn EnvLookup) -> PathBuf {
     if candidate.is_absolute() || starts_with_explicit_anchor(raw_path) {
         return PathBuf::from(candidate);
     }
-    if let Some(base) = env.get_var("COB_FILE_PATH") {
-        for entry in base.split(':') {
-            let trimmed_base = trim_cobol_path_str(entry);
-            if !trimmed_base.is_empty() {
-                return Path::new(trimmed_base).join(candidate);
-            }
-        }
+    if let Some(base) = env.get_var("COB_FILE_PATH")
+        && let Some(first_dir) = split_cob_file_path_entries(&base).into_iter().next()
+    {
+        return Path::new(&first_dir).join(candidate);
     }
     PathBuf::from(candidate)
 }
@@ -581,12 +626,8 @@ fn resolve_cob_file_path_dyn(
         return raw_path.to_path_buf();
     };
     let mut first_candidate: Option<PathBuf> = None;
-    for entry in base.split(':') {
-        let trimmed = trim_cobol_path_str(entry);
-        if trimmed.is_empty() {
-            continue;
-        }
-        let joined = Path::new(trimmed).join(raw_path);
+    for dir_entry in split_cob_file_path_entries(&base) {
+        let joined = Path::new(&dir_entry).join(raw_path);
         if prefer_existing && exists_fn(&joined) {
             return joined;
         }
@@ -597,13 +638,16 @@ fn resolve_cob_file_path_dyn(
     first_candidate.unwrap_or_else(|| raw_path.to_path_buf())
 }
 
-/// Checks whether `raw_path` starts with `.`, `/`, `\`, `:`, `<`, `>`, `|`, or `X:` drive prefix.
+/// Checks whether `raw_path` starts with `.`, `/`, `\`, `:`, `<`, `>`, `|`, `NUL`, or `X:` drive prefix.
 ///
 /// # Arguments
 ///
 /// * `raw_path` - Non-empty path candidate.
 #[must_use]
 fn starts_with_explicit_anchor(raw_path: &str) -> bool {
+    if is_null_device_path(raw_path) {
+        return true;
+    }
     let bytes = raw_path.as_bytes();
     let Some(&first) = bytes.first() else {
         return false;

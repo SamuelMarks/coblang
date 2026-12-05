@@ -16,7 +16,7 @@ This document defines the reproducible experimental protocol, metrics, ablation 
 | **`GnuCOBOL`** | `tests/testsuite.src/*.at` (`02294c68...`) | `GPL-3.0-or-later` | 39 | 1,556 | 17 negative/positive syntax suites, BCD/binary codecs, ISAM/file I/O, `SCREEN`, `REPORT`, `XML`/`JSON`, `CBL_*` ABI |
 | **Total** | — | Clean-Room Out-of-Process Execution | **56** | **2,527** | **41 Orthogonal `FeatureTag` Dimensions** |
 
-All external suites can be re-fetched and cryptographically SHA-256 verified from upstream mirrors via `./scripts/fetch-upstream-tests.sh` without touching compiler source code (`tests/LICENSE_MANIFEST.md`).
+All external suites can be re-fetched and cryptographically SHA-256 / Git-blob-SHA-1 verified from upstream mirrors via `python scripts/fetch_upstream_tests.py` (`./scripts/fetch-upstream-tests.sh` on POSIX) across Windows PowerShell, Linux, and macOS without touching compiler source code (`tests/LICENSE_MANIFEST.md`).
 
 ---
 
@@ -43,24 +43,25 @@ All external suites can be re-fetched and cryptographically SHA-256 verified fro
   6. `bench_isam_sort`: $10^6$-record `coblang-isam` primary/alternate-key load + random probe + external spill `coblang-sort`.
 - **Ablation Configurations**:
   - `coblang -O0` (runtime descriptor baseline, fast-paths disabled)
-  - `coblang -O2` with `opt_fastpath` (`i64`/`i128` inline arithmetic + `llvm.memcpy`)
-  - `coblang -O2` + Milestone `M21` passes (`promote_perform` + `const_fold_move` + `fuse_decimal`)
+  - `coblang -O2` with `opt_fastpath` (`i64`/`i128` inline arithmetic + `llvm.memcpy` + wide-word alphanumeric compares)
+  - `coblang -O2` / `-O3` + Milestone `M21`–`M22` passes (`promote_perform` leaf helpers + `const_fold_move` + `fuse_decimal` loop-carried SSA hoisting + SWAR/SIMD BCD codecs)
+  - Microarchitectural & Whole-Program Ablation: `-march=x86-64-v2` vs `-march=x86-64-v3` (`AVX2`, `BMI2`, `MOVBE`), `-flto=thin` Cross-Language ThinLTO, and 3-stage `llvm-profdata` PGO (`scripts/build_pgo.py`)
   - External baselines (black-box binary timing only): `cobc -x -O2` (`GnuCOBOL`) and `gcobol -O2` (`GCC`).
-- **Metrics**: Median wall-clock execution time across $N=30$ runs (with 95% bootstrap confidence intervals), peak RSS (`/usr/bin/time -l` on macOS, `/usr/bin/time -v` on Linux), and emitted native instruction counts (`llvm-objdump --disassemble`).
+- **Metrics**: Median wall-clock execution time via `hyperfine --shell=none` (eliminating `cmd.exe` / `/bin/sh` spawn jitter across Windows MSVC, Linux, and macOS), Peak RSS / Windows Peak Working Set (`MiB`), and emitted native instruction counts (`llvm-objdump --disassemble` / `llvm-pdbutil`).
 
 ### Experiment 3 (RQ3): Compilation Throughput & Memory Footprint
 - **Protocol**: Measure cold and warm single-threaded compilation wall time (`-fsyntax-only`, `-c -O0`, `-c -O2`, `-x -O2`) across small (`< 100` LOC), medium (`1,000` LOC NIST CCVS-85 modules with heavy `COPY` expansion), and synthetic large (`25,000` LOC multi-program batch units) inputs, decomposing time spent per phase (`pp`, `syntax`, `sema`, `cobol-mlir`, `llvm-mlir`, `llvm-codegen`, `ld`).
 
 ### Experiment 4 (RQ4): Memory-Safety & Trusted Computing Base (TCB) Audit
 - **Metrics**:
-  1. Proportion of workspace crates enforcing `#![forbid(unsafe_code)]` (`20 / 23` crates = `87.0%` of crates; `> 97%` of Rust LOC).
-  2. Exact count and line-of-code volume of `unsafe` blocks across the 3 FFI boundary crates (`coblang-codegen`, `coblang-dynload`, `coblang-rt-abi`), verified automatically by `rg "unsafe\s*\{" crates/ src/ tools/`.
+  1. Proportion of workspace crates enforcing `#![forbid(unsafe_code)]` (`21 / 25` crates = `84.0%` of crates; `> 97%` of Rust LOC).
+  2. Exact count and line-of-code volume of `unsafe` blocks across the 4 FFI boundary crates (`coblang-mlir-ffi`, `coblang-codegen`, `coblang-dynload`, `coblang-rt-abi`), verified automatically by `rg "unsafe\s*\{" crates/ src/ tools/`.
   3. Contrast with external C/C++ implementations where 100% of parser, optimizer, decimal runtime, and ISAM storage code executes in memory-unsafe C/C++.
 
 ### Experiment 5 (RQ5): Verification Gate & Parallel DAG Decomposition Analysis
 - **Metrics**:
-  - `cargo +nightly llvm-cov --workspace --branch --json --summary-only`: exact function, line, and branch counts (`covered / count = 100.00%`).
-  - `python3 scripts/update-readme-shields.py --metric doc --verify-strict-100 --check`: item-level documentation verification across files, modules, types/fields/variants, functions, and `# Arguments`.
+  - `python scripts/check_quality.py` (`./scripts/check-quality.sh`): executes all 7 quality gates identically on Linux (`ubuntu-latest`), macOS, and Windows MSVC (`windows-latest` `x86_64-pc-windows-msvc`), enforcing `covered == count` (`100.00%`) across functions, lines, and branches via `cargo +nightly llvm-cov --workspace --branch --json --summary-only`.
+  - `python scripts/update-readme-shields.py --metric doc --verify-strict-100`: item-level documentation verification across files, modules, types/fields/variants, functions, and `# Arguments`.
 
 ---
 
@@ -68,4 +69,4 @@ All external suites can be re-fetched and cryptographically SHA-256 verified fro
 
 1. **Construct Validity (Benchmark Representativeness)**: Conformance tests (`nist85`, `gcobol`, `gnucobol`) emphasize edge-case semantic compliance rather than multi-gigabyte batch throughput. Experiment 2 mitigates this by pairing conformance pass rates with dedicated macro-benchmarks over million-record `COMP-3`, `COMP-5`, `PICTURE`, `SORT`, and `ISAM` workloads.
 2. **Internal Validity (Clean-Room ABI Fidelity)**: Deriving `libcob` and `libgcobol` ABI structures without inspecting GPLv3 source code risks subtle struct-layout mismatches when linking precompiled third-party C objects. We mitigate this via black-box companion C tests (`STEP_CC` in `used_binaries.bundle`, `run_extensions.bundle`, and `libgcobol.bundle`) and explicit `#[repr(C)]` layout assertions.
-3. **External Validity (Host Target Portability)**: Measurements on `aarch64-apple-darwin` and `x86_64-unknown-linux-gnu` share identical MLIR lowering up to target data-layout parameterization; big-endian mainframe semantics (`USAGE BINARY`, `-finternal-ebcdic`) are explicitly modeled in `DialectConfig` and tested via byte-level codecs (`data_binary.bundle`, `data_packed.bundle`, `feature:ebcdic`).
+3. **External Validity (Host Target Portability)**: Measurements and CI gates span `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, and `aarch64-pc-windows-msvc` (`TargetDataModel::Llp64` vs `Lp64` and PE/COFF vs ELF/Mach-O); big-endian mainframe semantics (`USAGE BINARY`, `-finternal-ebcdic`) are explicitly modeled in `DialectConfig` and tested via byte-level codecs (`data_binary.bundle`, `data_packed.bundle`, `feature:ebcdic`).

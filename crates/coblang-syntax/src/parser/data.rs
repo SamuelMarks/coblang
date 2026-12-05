@@ -1444,8 +1444,10 @@ impl Parser<'_> {
             "UNSIGNED-CHAR" => UsageKind::BinaryCharUnsigned,
             "SIGNED-SHORT" => UsageKind::BinaryShortSigned,
             "UNSIGNED-SHORT" => UsageKind::BinaryShortUnsigned,
-            "SIGNED-INT" | "SIGNED-LONG" => UsageKind::BinaryLongSigned,
-            "UNSIGNED-INT" | "UNSIGNED-LONG" => UsageKind::BinaryLongUnsigned,
+            "SIGNED-INT" => UsageKind::BinaryLongSigned,
+            "UNSIGNED-INT" => UsageKind::BinaryLongUnsigned,
+            "SIGNED-LONG" => UsageKind::BinaryCLongSigned,
+            "UNSIGNED-LONG" => UsageKind::BinaryCLongUnsigned,
             "BINARY-DOUBLE" | "BINARY-LONG-LONG" => {
                 if self.consume_word("UNSIGNED") {
                     UsageKind::BinaryDoubleUnsigned

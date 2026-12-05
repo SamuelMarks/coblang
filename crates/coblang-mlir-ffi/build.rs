@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 /// Shared pure-safe toolchain discovery and `llvm-config` output parsers.
+#[allow(dead_code)]
 #[path = "src/toolchain_config.rs"]
 pub mod toolchain_config;
 
@@ -12,11 +13,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use coblang_common::{CoblangError, LlvmToolchainVersion, Result};
+use coblang_common::{CoblangError, LlvmToolchainVersion, MsvcCrtLinkage, Result};
 use toolchain_config::{
-    LlvmLinkMode, ToolchainEnvInputs, candidate_llvm_config_paths, cxx_stdlib_link_name,
-    parse_shared_library_stem, parse_static_archive_stem, parse_system_lib_tokens,
-    resolve_requested_version, validate_probed_version,
+    LlvmLinkMode, ToolchainEnvInputs, candidate_llvm_config_paths, classify_llvm_link_mode,
+    cxx_stdlib_link_name, parse_shared_library_stem, parse_static_archive_stem,
+    parse_system_lib_directives, resolve_requested_version, tokenize_llvm_config_words,
+    validate_probed_version, verify_msvc_crt_compatibility,
 };
 
 /// Entrypoint invoked by Cargo prior to compiling `coblang-mlir-ffi`.
@@ -37,6 +39,7 @@ fn try_main() -> Result<()> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/toolchain_config.rs");
     println!("cargo:rerun-if-changed=csrc/llvm_mlir_shim.c");
+    println!("cargo:rerun-if-changed=csrc/llvm_global_shim.cpp");
     for var in [
         "COBLANG_LLVM_VERSION",
         "MLIR_SYS_200_PREFIX",
@@ -70,15 +73,59 @@ fn try_main() -> Result<()> {
 
     let include_dir = run_llvm_config(&llvm_config, &["--includedir"])?;
     let lib_dir = run_llvm_config(&llvm_config, &["--libdir"])?;
+    let cxxflags = run_llvm_config(&llvm_config, &["--cxxflags"])?;
     let link_mode = detect_link_mode(Path::new(&lib_dir));
+
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    let cargo_crt_static = target_features.split(',').any(|f| f == "crt-static");
+    let crt_mode =
+        verify_msvc_crt_compatibility(&target_env, cargo_crt_static, &cxxflags, &lib_dir)?;
 
     // Compile the C shim BEFORE emitting static MLIR/LLVM archive flags so single-pass ELF
     // linkers resolve shim references against the subsequent `-lMLIR*` and `-lLLVM*` archives.
-    cc::Build::new()
+    let mut shim_build = cc::Build::new();
+    shim_build
         .file("csrc/llvm_mlir_shim.c")
         .include(&include_dir)
-        .warnings(false)
-        .compile("coblang_llvm_mlir_shim");
+        .warnings(false);
+    if target_env == "msvc" {
+        shim_build
+            .static_crt(crt_mode == MsvcCrtLinkage::StaticMt)
+            .flag_if_supported("/std:c17")
+            .flag_if_supported("/O2")
+            .flag_if_supported("/Gy")
+            .flag_if_supported("/Gw")
+            .flag_if_supported("/Brepro")
+            .flag_if_supported("/Zc:preprocessor");
+    }
+    shim_build.compile("coblang_llvm_mlir_shim");
+
+    let mut cpp_shim_build = cc::Build::new();
+    cpp_shim_build
+        .cpp(true)
+        .file("csrc/llvm_global_shim.cpp")
+        .include(&include_dir)
+        .warnings(false);
+    if target_env == "msvc" {
+        cpp_shim_build
+            .static_crt(crt_mode == MsvcCrtLinkage::StaticMt)
+            .flag_if_supported("/std:c++17")
+            .flag_if_supported("/EHs-c-")
+            .flag_if_supported("/GR-")
+            .flag_if_supported("/O2")
+            .flag_if_supported("/Gy")
+            .flag_if_supported("/Gw")
+            .flag_if_supported("/Brepro")
+            .flag_if_supported("/Zc:preprocessor");
+    } else {
+        cpp_shim_build
+            .flag_if_supported("-std=c++17")
+            .flag_if_supported("-fno-exceptions")
+            .flag_if_supported("-fno-rtti")
+            .flag_if_supported("-O2");
+    }
+    cpp_shim_build.compile("coblang_llvm_global_shim");
 
     for brew_candidate in ["/opt/homebrew/lib", "/usr/local/lib"] {
         if Path::new(brew_candidate).is_dir() {
@@ -146,33 +193,22 @@ fn locate_toolchain(
 ///
 /// * `lib_dir` - Directory returned by `llvm-config --libdir`.
 fn detect_link_mode(lib_dir: &Path) -> LlvmLinkMode {
-    if env::var_os("LLVM_LINK_SHARED").is_some() {
-        return LlvmLinkMode::Shared;
-    }
     let profile = env::var("PROFILE").unwrap_or_default();
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if env::var_os("LLVM_LINK_STATIC").is_none()
-        && profile != "release"
-        && target_os == "macos"
-        && lib_dir.join("libMLIR.dylib").is_file()
-        && lib_dir.join("libLLVM.dylib").is_file()
-        && lib_dir.join("libMLIRCAPIIR.a").is_file()
-    {
-        return LlvmLinkMode::CapiStaticPlusShared;
-    }
-    let has_static_mlir = fs::read_dir(lib_dir).is_ok_and(|entries| {
-        entries.flatten().any(|entry| {
-            entry
-                .file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with("libMLIR") && parse_static_archive_stem(n).is_some())
-        })
+    let owned_names: Vec<String> = fs::read_dir(lib_dir).map_or_default(|entries| {
+        entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect()
     });
-    if has_static_mlir {
-        LlvmLinkMode::Static
-    } else {
-        LlvmLinkMode::Shared
-    }
+    let borrowed: Vec<&str> = owned_names.iter().map(String::as_str).collect();
+    classify_llvm_link_mode(
+        env::var_os("LLVM_LINK_SHARED").is_some(),
+        env::var_os("LLVM_LINK_STATIC").is_some(),
+        &profile,
+        &target_os,
+        &borrowed,
+    )
 }
 
 /// Emits `cargo:rustc-link-lib` directives for MLIR, LLVM, system libraries, and the C++ runtime.
@@ -233,15 +269,15 @@ fn emit_mlir_and_llvm_libs(
 
     let mode_flag = link_mode.llvm_config_flag();
     let libnames = run_llvm_config(llvm_config, &[mode_flag, "--libnames"])?;
-    for token in libnames.split_whitespace() {
+    for token in tokenize_llvm_config_words(&libnames) {
         match link_mode {
             LlvmLinkMode::Static => {
-                if let Some(stem) = parse_static_archive_stem(token) {
+                if let Some(stem) = parse_static_archive_stem(&token) {
                     println!("cargo:rustc-link-lib=static={stem}");
                 }
             }
             LlvmLinkMode::CapiStaticPlusShared | LlvmLinkMode::Shared => {
-                if let Some(stem) = parse_shared_library_stem(token) {
+                if let Some(stem) = parse_shared_library_stem(&token) {
                     println!("cargo:rustc-link-lib={stem}");
                 }
             }
@@ -250,7 +286,11 @@ fn emit_mlir_and_llvm_libs(
 
     if link_mode == LlvmLinkMode::Static {
         let sys_libs = run_llvm_config(llvm_config, &[mode_flag, "--system-libs"])?;
-        for lib in parse_system_lib_tokens(&sys_libs) {
+        let parsed_sys = parse_system_lib_directives(&sys_libs);
+        for search_dir in parsed_sys.search_dirs {
+            println!("cargo:rustc-link-search=native={}", search_dir.display());
+        }
+        for lib in parsed_sys.link_libs {
             println!("cargo:rustc-link-lib={lib}");
         }
     }

@@ -4175,3 +4175,59 @@ END PROGRAM ENTM2.
     assert!(mlir_txt.contains("_e1_"), "mlir_txt was:\n{mlir_txt}");
     Ok(())
 }
+
+/// Exercises 64-byte inline wide alphanumeric comparisons, figurative constants, `> 64B` fallback, and `I128` fast int comparison.
+#[test]
+fn wide_alpha_figurative_cmp_and_i128_fast_cmp_coverage() -> Result<()> {
+    let src = r#"IDENTIFICATION DIVISION.
+PROGRAM-ID. WIDECMP.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-24 PIC X(24) VALUE SPACES.
+01 WS-80 PIC X(80) VALUE SPACES.
+01 WS-U64 PIC 9(18) COMP-5 VALUE 999999999999999999.
+PROCEDURE DIVISION.
+    IF WS-24 = LOW-VALUES
+        DISPLAY "LV"
+    END-IF.
+    IF WS-24 = HIGH-VALUES
+        DISPLAY "HV"
+    END-IF.
+    IF WS-24 = QUOTES
+        DISPLAY "QT"
+    END-IF.
+    IF WS-24 = ALL "Z"
+        DISPLAY "AZ"
+    END-IF.
+    IF WS-24 = ALL "AB"
+        DISPLAY "AB"
+    END-IF.
+    IF WS-24 = 123
+        DISPLAY "NM"
+    END-IF.
+    IF WS-24 = ""
+        DISPLAY "EM"
+    END-IF.
+    IF WS-80 = SPACES
+        DISPLAY "80"
+    END-IF.
+    IF WS-80(1:70) = SPACES
+        DISPLAY "70"
+    END-IF.
+    IF WS-U64 = 1
+        DISPLAY "U64"
+    END-IF.
+    GOBACK.
+"#;
+    let ctx = CobolMlirContext::new();
+    let (sm, interner, hir) = compile_to_hir(src, Dialect::Gnu)?;
+    let verified = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
+    let lowered = lower_cobol_to_llvm_mlir(
+        &ctx,
+        &verified,
+        OptimizationLevel::O2,
+        MainEntryMode::OmitMain,
+    )?;
+    assert!(lowered.to_mlir_text().contains("llvm.func"));
+    Ok(())
+}

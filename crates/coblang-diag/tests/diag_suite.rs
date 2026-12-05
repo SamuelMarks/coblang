@@ -1003,5 +1003,9 @@ fn stage11a_warning_error_override_display_label_and_gcos_realia_audit() -> Resu
     ] {
         cfg.apply_conf_key_value("reserved-words", rw, "<t>", 1)?;
     }
+    cfg.apply_target_triple("x86_64-pc-windows-msvc");
+    assert_eq!(cfg.data_model, coblang_common::TargetDataModel::Llp64);
+    cfg.apply_target_triple("x86_64-unknown-linux-gnu");
+    assert_eq!(cfg.data_model, coblang_common::TargetDataModel::Lp64);
     Ok(())
 }

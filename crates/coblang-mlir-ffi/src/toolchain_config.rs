@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use coblang_common::{CoblangError, LlvmToolchainVersion, Result};
+use coblang_common::{CoblangError, LlvmToolchainVersion, MsvcCrtLinkage, Result, TargetOsFamily};
 
 /// Linking strategy used for host LLVM and MLIR libraries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -136,7 +136,7 @@ pub fn resolve_requested_version(
     }
 }
 
-/// Builds the ordered list of candidate `llvm-config` executable paths to probe.
+/// Builds the ordered list of candidate `llvm-config` executable paths to probe on the current host.
 ///
 /// # Arguments
 ///
@@ -147,44 +147,138 @@ pub fn candidate_llvm_config_paths(
     inputs: &ToolchainEnvInputs,
     requested: Option<LlvmToolchainVersion>,
 ) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    let host_os = TargetOsFamily::Windows;
+    #[cfg(not(windows))]
+    let host_os = TargetOsFamily::Linux;
+    candidate_llvm_config_paths_for_os(inputs, requested, host_os)
+}
+
+/// Builds the ordered list of candidate `llvm-config` / `llvm-config.exe` paths for `host_os`.
+///
+/// # Arguments
+///
+/// * `inputs` - Captured [`ToolchainEnvInputs`] with optional prefixes.
+/// * `requested` - Optional pinned [`LlvmToolchainVersion`]; when `None`, probes both `20` and `23`.
+/// * `host_os` - Host [`TargetOsFamily`] (`Windows` adds `.exe` binaries and standard Windows prefixes).
+#[must_use]
+pub fn candidate_llvm_config_paths_for_os(
+    inputs: &ToolchainEnvInputs,
+    requested: Option<LlvmToolchainVersion>,
+    host_os: TargetOsFamily,
+) -> Vec<PathBuf> {
     let versions: &[LlvmToolchainVersion] = match requested {
         Some(LlvmToolchainVersion::V20) => &[LlvmToolchainVersion::V20],
         Some(LlvmToolchainVersion::V23) => &[LlvmToolchainVersion::V23],
         None => &[LlvmToolchainVersion::V20, LlvmToolchainVersion::V23],
     };
+    let bin_name = if host_os == TargetOsFamily::Windows {
+        "llvm-config.exe"
+    } else {
+        "llvm-config"
+    };
 
     let mut out = Vec::new();
     for &ver in versions {
         if let Some(prefix) = inputs.configured_prefix_for(ver) {
-            out.push(prefix.join("bin").join("llvm-config"));
+            out.push(prefix.join("bin").join(bin_name));
+            if host_os == TargetOsFamily::Windows {
+                out.push(prefix.join("bin").join("llvm-config"));
+            }
         }
         match ver {
             LlvmToolchainVersion::V20 => {
-                for prefix in [
-                    "/opt/homebrew/opt/llvm@20",
-                    "/usr/local/opt/llvm@20",
-                    "/usr/lib/llvm-20",
-                ] {
-                    out.push(PathBuf::from(prefix).join("bin").join("llvm-config"));
+                if host_os == TargetOsFamily::Windows {
+                    for win_prefix in [
+                        "C:/llvm-mlir-20",
+                        "C:/llvm-mlir-20-x64",
+                        "C:/llvm-mlir-20-arm64",
+                        "C:/Program Files/LLVM",
+                    ] {
+                        out.push(PathBuf::from(win_prefix).join("bin").join(bin_name));
+                    }
+                    out.push(PathBuf::from("llvm-config-20.exe"));
+                } else {
+                    for prefix in [
+                        "/opt/homebrew/opt/llvm@20",
+                        "/usr/local/opt/llvm@20",
+                        "/usr/lib/llvm-20",
+                    ] {
+                        out.push(PathBuf::from(prefix).join("bin").join("llvm-config"));
+                    }
+                    out.push(PathBuf::from("llvm-config-20"));
                 }
-                out.push(PathBuf::from("llvm-config-20"));
             }
             LlvmToolchainVersion::V23 => {
-                for prefix in [
-                    "/opt/homebrew/opt/llvm@23",
-                    "/opt/homebrew/opt/llvm",
-                    "/usr/local/opt/llvm@23",
-                    "/usr/local/opt/llvm",
-                    "/usr/lib/llvm-23",
-                ] {
-                    out.push(PathBuf::from(prefix).join("bin").join("llvm-config"));
+                if host_os == TargetOsFamily::Windows {
+                    for win_prefix in [
+                        "C:/llvm-mlir-23",
+                        "C:/llvm-mlir-23-x64",
+                        "C:/llvm-mlir-23-arm64",
+                        "C:/Program Files/LLVM",
+                    ] {
+                        out.push(PathBuf::from(win_prefix).join("bin").join(bin_name));
+                    }
+                    out.push(PathBuf::from("llvm-config-23.exe"));
+                } else {
+                    for prefix in [
+                        "/opt/homebrew/opt/llvm@23",
+                        "/opt/homebrew/opt/llvm",
+                        "/usr/local/opt/llvm@23",
+                        "/usr/local/opt/llvm",
+                        "/usr/lib/llvm-23",
+                    ] {
+                        out.push(PathBuf::from(prefix).join("bin").join("llvm-config"));
+                    }
+                    out.push(PathBuf::from("llvm-config-23"));
                 }
-                out.push(PathBuf::from("llvm-config-23"));
             }
         }
     }
-    out.push(PathBuf::from("llvm-config"));
+    out.push(PathBuf::from(bin_name));
     out
+}
+
+/// Selects the optimal [`LlvmLinkMode`] given environment overrides, Cargo profile, target OS, and `--libdir` filenames.
+///
+/// Recognizes both Unix `libMLIR*.a` and MSVC unprefixed `MLIR*.lib` static archives.
+///
+/// # Arguments
+///
+/// * `force_shared` - `true` when `LLVM_LINK_SHARED` is set.
+/// * `force_static` - `true` when `LLVM_LINK_STATIC` is set.
+/// * `profile` - Cargo `PROFILE` string (`"debug"` or `"release"`).
+/// * `target_os` - Cargo `CARGO_CFG_TARGET_OS` string.
+/// * `lib_dir_filenames` - Filenames present inside `llvm-config --libdir`.
+#[must_use]
+pub fn classify_llvm_link_mode(
+    force_shared: bool,
+    force_static: bool,
+    profile: &str,
+    target_os: &str,
+    lib_dir_filenames: &[&str],
+) -> LlvmLinkMode {
+    if force_shared {
+        return LlvmLinkMode::Shared;
+    }
+    if !force_static
+        && profile != "release"
+        && target_os == "macos"
+        && lib_dir_filenames.contains(&"libMLIR.dylib")
+        && lib_dir_filenames.contains(&"libLLVM.dylib")
+        && lib_dir_filenames.contains(&"libMLIRCAPIIR.a")
+    {
+        return LlvmLinkMode::CapiStaticPlusShared;
+    }
+    let has_static_mlir = lib_dir_filenames.iter().any(|name| {
+        (name.starts_with("libMLIR") || name.starts_with("MLIR"))
+            && parse_static_archive_stem(name).is_some()
+    });
+    if has_static_mlir {
+        LlvmLinkMode::Static
+    } else {
+        LlvmLinkMode::Shared
+    }
 }
 
 /// Validates whether a `llvm-config --version` string satisfies `requested`.
@@ -254,40 +348,169 @@ pub fn parse_shared_library_stem(file_name: &str) -> Option<&str> {
     })
 }
 
-/// Parses `llvm-config --system-libs` tokens into Cargo `rustc-link-lib` names (`z`, `zstd`, `pthread`, etc.).
+/// Parsed link libraries and search directories extracted from `llvm-config --link-static --system-libs`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ParsedSystemLibs {
+    /// Ordered library stems for `cargo:rustc-link-lib=<name>`.
+    pub link_libs: Vec<String>,
+    /// Unique parent directories of full library paths (e.g. Windows `DIA SDK\lib\amd64`) for `cargo:rustc-link-search=native=<dir>`.
+    pub search_dirs: Vec<PathBuf>,
+}
+
+/// Splits a `llvm-config` output line into tokens while honoring double-quoted spaced Windows paths.
 ///
 /// # Arguments
 ///
-/// * `system_libs_output` - Whitespace-separated output of `llvm-config --link-static --system-libs`.
+/// * `raw` - Raw output line from `llvm-config` (e.g. `--system-libs` or `--libnames`).
 #[must_use]
-pub fn parse_system_lib_tokens(system_libs_output: &str) -> Vec<String> {
-    let mut libs = Vec::new();
-    for raw in system_libs_output.split_whitespace() {
-        if raw.starts_with("-Wl,") || raw.starts_with("-L") {
+pub fn tokenize_llvm_config_words(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in raw.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch.is_whitespace() && !in_quotes {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// Splits a Unix or Windows path string on the rightmost `'/'` or `'\\'`, returning `(parent_dir, file_name)`.
+///
+/// # Arguments
+///
+/// * `raw_path` - Path token potentially using POSIX `'/'` or Windows `'\\'` separators.
+#[must_use]
+pub fn split_cross_platform_path(raw_path: &str) -> (Option<&str>, &str) {
+    match raw_path.rfind(['/', '\\']) {
+        Some(idx) => {
+            let parent = raw_path.get(..idx).filter(|p| !p.is_empty());
+            let file = raw_path.get(idx + 1..).unwrap_or("");
+            (parent, file)
+        }
+        None => (None, raw_path),
+    }
+}
+
+/// Parses `llvm-config --system-libs` output into both `rustc-link-lib` stems and `rustc-link-search` directories.
+///
+/// Handles `-lfoo`, `-L<dir>`, `/LIBPATH:<dir>`, and quoted spaced Windows `.lib` paths.
+///
+/// # Arguments
+///
+/// * `system_libs_output` - Raw output of `llvm-config --link-static --system-libs`.
+#[must_use]
+pub fn parse_system_lib_directives(system_libs_output: &str) -> ParsedSystemLibs {
+    let mut out = ParsedSystemLibs::default();
+    for raw in tokenize_llvm_config_words(system_libs_output) {
+        if raw.starts_with("-Wl,") {
+            continue;
+        }
+        if let Some(search_dir) = raw
+            .strip_prefix("/LIBPATH:")
+            .or_else(|| raw.strip_prefix("-LIBPATH:"))
+            .or_else(|| raw.strip_prefix("-L"))
+        {
+            if !search_dir.is_empty() {
+                let pb = PathBuf::from(search_dir);
+                if !out.search_dirs.contains(&pb) {
+                    out.search_dirs.push(pb);
+                }
+            }
             continue;
         }
         if let Some(flag_lib) = raw.strip_prefix("-l") {
             if !flag_lib.is_empty() {
-                libs.push(String::from(flag_lib));
+                out.link_libs.push(String::from(flag_lib));
             }
             continue;
         }
-        let file_name = std::path::Path::new(raw)
-            .file_name()
-            .and_then(|os| os.to_str())
-            .unwrap_or(raw);
-        if let Some(stem) =
-            parse_shared_library_stem(file_name).or_else(|| parse_static_archive_stem(file_name))
-        {
-            libs.push(String::from(stem));
-        } else if let Some(stem) = file_name
-            .strip_prefix("lib")
-            .and_then(|s| s.strip_suffix(".tbd"))
-        {
-            libs.push(String::from(stem));
+        let (parent_opt, file_name) = split_cross_platform_path(&raw);
+        let stem_opt = parse_shared_library_stem(file_name)
+            .or_else(|| parse_static_archive_stem(file_name))
+            .or_else(|| {
+                file_name
+                    .strip_prefix("lib")
+                    .and_then(|s| s.strip_suffix(".tbd"))
+            });
+        if let Some(stem) = stem_opt {
+            if let Some(parent) = parent_opt {
+                let pb = PathBuf::from(parent);
+                if !out.search_dirs.contains(&pb) {
+                    out.search_dirs.push(pb);
+                }
+            }
+            out.link_libs.push(String::from(stem));
         }
     }
-    libs
+    out
+}
+
+/// Parses `llvm-config --system-libs` tokens into Cargo `rustc-link-lib` names (`z`, `zstd`, `pthread`, etc.).
+///
+/// # Arguments
+///
+/// * `system_libs_output` - Whitespace- or quote-delimited output of `llvm-config --link-static --system-libs`.
+#[must_use]
+pub fn parse_system_lib_tokens(system_libs_output: &str) -> Vec<String> {
+    parse_system_lib_directives(system_libs_output).link_libs
+}
+
+/// Validates that MSVC `/MD` vs `/MT` flags in `llvm-config --cxxflags` match Cargo's `crt-static` target feature.
+///
+/// Prevents cryptic `LNK2038: mismatch detected for 'RuntimeLibrary'` errors when linking static LLVM/MLIR `.lib`s.
+///
+/// # Arguments
+///
+/// * `target_env` - Cargo `CARGO_CFG_TARGET_ENV` (`"msvc"`, `"gnu"`, `""`, etc.).
+/// * `cargo_crt_static` - `true` when `CARGO_CFG_TARGET_FEATURE` contains `"crt-static"`.
+/// * `llvm_cxxflags` - Output of `llvm-config --cxxflags`.
+/// * `lib_dir_display` - Display path of `llvm-config --libdir` for diagnostic reporting.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::CrtLinkageMismatch`] when `target_env == "msvc"` and `llvm_cxxflags`
+/// explicitly specifies a conflicting `/MT`/`/MTd` or `/MD`/`/MDd` runtime library.
+pub fn verify_msvc_crt_compatibility(
+    target_env: &str,
+    cargo_crt_static: bool,
+    llvm_cxxflags: &str,
+    lib_dir_display: &str,
+) -> Result<MsvcCrtLinkage> {
+    let expected = if cargo_crt_static {
+        MsvcCrtLinkage::StaticMt
+    } else {
+        MsvcCrtLinkage::DynamicMd
+    };
+    if target_env != "msvc" {
+        return Ok(expected);
+    }
+    for tok in tokenize_llvm_config_words(llvm_cxxflags) {
+        let detected = match tok.as_str() {
+            "/MT" | "-MT" | "/MTd" | "-MTd" => Some((MsvcCrtLinkage::StaticMt, tok.as_str())),
+            "/MD" | "-MD" | "/MDd" | "-MDd" => Some((MsvcCrtLinkage::DynamicMd, tok.as_str())),
+            _ => None,
+        };
+        if let Some((found_mode, raw_flag)) = detected
+            && found_mode != expected
+        {
+            return Err(CoblangError::CrtLinkageMismatch {
+                expected_crt: expected.cl_flag(),
+                detected_crt: String::from(raw_flag),
+                library_path: String::from(lib_dir_display),
+            });
+        }
+    }
+    Ok(expected)
 }
 
 /// Returns the platform C++ standard library link target (`"c++"` on Apple/FreeBSD/OpenBSD, `"stdc++"` on Linux/GNU).

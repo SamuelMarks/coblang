@@ -4,15 +4,23 @@ use std::ffi::{CStr, CString, c_char};
 use std::sync::Once;
 use std::{ptr, slice};
 
-use coblang_common::{CoblangError, LlvmPassPipelinePreset, OptimizationLevel, Result};
+use coblang_common::{
+    CoblangError, LlvmPassPipelinePreset, LtoMode, OptimizationLevel, Result, RuntimeLinkStrategy,
+    TargetCpuSpec, TargetObjectFormat,
+};
 use coblang_mlir::LoweredLlvmMlirModule;
+use coblang_mlir_ffi::llvm_c::bit_writer::LLVMWriteBitcodeToMemoryBuffer;
+use coblang_mlir_ffi::llvm_c::comdat::{
+    LLVMComdatSelectionKind, LLVMGetOrInsertComdat, LLVMSetComdat, LLVMSetComdatSelectionKind,
+};
 use coblang_mlir_ffi::llvm_c::core::{
     LLVMAddAttributeAtIndex, LLVMAttributeFunctionIndex, LLVMContextCreate, LLVMContextDispose,
     LLVMCreateEnumAttribute, LLVMDisposeMemoryBuffer, LLVMDisposeMessage, LLVMDisposeModule,
     LLVMGetBufferSize, LLVMGetBufferStart, LLVMGetEnumAttributeKindForName, LLVMGetFirstFunction,
     LLVMGetFirstGlobal, LLVMGetModuleContext, LLVMGetNextFunction, LLVMGetNextGlobal,
-    LLVMGetValueName2, LLVMIsDeclaration, LLVMPrintModuleToString, LLVMSetDataLayout,
-    LLVMSetLinkage, LLVMSetTarget,
+    LLVMGetValueName2, LLVMIsDeclaration, LLVMIsGlobalConstant, LLVMPrintModuleToString,
+    LLVMSetDLLStorageClass, LLVMSetDataLayout, LLVMSetLinkage, LLVMSetTarget,
+    LLVMSetUnnamedAddress, coblang_llvm_set_dso_local,
 };
 use coblang_mlir_ffi::llvm_c::error_handling::{
     LLVMDisposeErrorMessage, LLVMErrorRef, LLVMGetErrorMessage,
@@ -26,16 +34,47 @@ use coblang_mlir_ffi::llvm_c::target::{
 use coblang_mlir_ffi::llvm_c::target_machine::{
     LLVMCodeGenFileType, LLVMCodeGenOptLevel, LLVMCodeModel, LLVMCreateTargetDataLayout,
     LLVMCreateTargetMachine, LLVMDisposeTargetMachine, LLVMGetDefaultTargetTriple,
-    LLVMGetTargetFromTriple, LLVMRelocMode, LLVMTargetMachineEmitToMemoryBuffer,
-    LLVMTargetMachineRef, LLVMTargetRef,
+    LLVMGetHostCPUFeatures, LLVMGetHostCPUName, LLVMGetTargetFromTriple, LLVMRelocMode,
+    LLVMTargetMachineEmitToMemoryBuffer, LLVMTargetMachineRef, LLVMTargetRef,
 };
 use coblang_mlir_ffi::llvm_c::transforms::{
     LLVMCreatePassBuilderOptions, LLVMDisposePassBuilderOptions, LLVMPassBuilderOptionsRef,
     LLVMPassBuilderOptionsSetLoopUnrolling, LLVMPassBuilderOptionsSetLoopVectorization,
     LLVMPassBuilderOptionsSetSLPVectorization, LLVMRunPasses,
 };
-use coblang_mlir_ffi::llvm_c::{self, LLVMLinkage};
+use coblang_mlir_ffi::llvm_c::{self, LLVMDLLStorageClass, LLVMLinkage, LLVMUnnamedAddr};
 use coblang_mlir_ffi::mlir_c::{self, mlirTranslateModuleToLLVMIR};
+
+/// Target CPU, runtime DLL linkage, and LTO bitcode emission options for `llvm_bridge`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodegenEmissionOptions {
+    /// Target CPU selection policy (`BaselineForTriple`, `NativeHost`, or `ExplicitCpu`).
+    pub cpu_spec: TargetCpuSpec,
+    /// Runtime linkage strategy (`DynamicRuntime`, `StaticRuntime`, `CrossLangThinLto`).
+    pub runtime_link: RuntimeLinkStrategy,
+    /// LTO bitcode serialization mode (`Disabled`, `Thin`, `Fat`).
+    pub lto_mode: LtoMode,
+}
+
+impl Default for CodegenEmissionOptions {
+    /// Returns baseline CPU, dynamic runtime linkage, and native non-LTO object emission.
+    fn default() -> Self {
+        Self {
+            cpu_spec: TargetCpuSpec::BaselineForTriple,
+            runtime_link: RuntimeLinkStrategy::DynamicRuntime,
+            lto_mode: LtoMode::Disabled,
+        }
+    }
+}
+
+/// Resolved PE/COFF DLL storage class and `dso_local` placement for a global or function symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoffSymbolBinding {
+    /// PE/COFF storage class (`Default`, `DLLImport`, or `DLLExport`).
+    pub storage_class: LLVMDLLStorageClass,
+    /// Whether the symbol resides in the local PE image (`dso_local`).
+    pub dso_local: bool,
+}
 
 /// Typestate-verified native relocatable object file artifact emitted by LLVM 20 or LLVM 23.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,8 +121,16 @@ impl OwnedLlvmModule {
     ///
     /// * `llvm_ctx` - Owning `LLVMContextRef`.
     /// * `llvm_mod` - Module allocated inside `llvm_ctx`.
+    ///
+    /// # Safety
+    ///
+    /// `llvm_ctx` and `llvm_mod` must be valid, uniquely owned handles created together so `Drop` can dispose both.
     #[must_use]
-    pub(crate) const fn from_raw_parts(llvm_ctx: LLVMContextRef, llvm_mod: LLVMModuleRef) -> Self {
+    #[expect(
+        unsafe_code,
+        reason = "Audited transfer of raw `LLVMContextRef` + `LLVMModuleRef` ownership into RAII `OwnedLlvmModule`."
+    )]
+    pub const unsafe fn from_raw_parts(llvm_ctx: LLVMContextRef, llvm_mod: LLVMModuleRef) -> Self {
         Self { llvm_ctx, llvm_mod }
     }
 
@@ -251,8 +298,183 @@ pub fn translate_raw_mlir_op(raw_op: mlir_c::MlirOperation) -> Result<OwnedLlvmM
                 message: String::from("`mlirTranslateModuleToLLVMIR` rejected module"),
             });
         }
-        internalize_module_private_symbols(llvm_mod);
+        internalize_module_private_symbols(llvm_ctx, llvm_mod);
         Ok(OwnedLlvmModule { llvm_ctx, llvm_mod })
+    }
+}
+
+/// Returns `true` when `sym_bytes` names an external `coblang_rt` / `libcob` / `gcobol` runtime symbol.
+///
+/// # Arguments
+///
+/// * `sym_bytes` - Raw ASCII/UTF-8 LLVM IR symbol name bytes.
+#[must_use]
+pub fn is_runtime_abi_symbol(sym_bytes: &[u8]) -> bool {
+    sym_bytes.starts_with(b"coblang_rt_")
+        || sym_bytes.starts_with(b"cob_")
+        || sym_bytes.starts_with(b"CBL_")
+        || sym_bytes.starts_with(b"C$")
+        || sym_bytes.starts_with(b"__gg__")
+        || sym_bytes == b"EXTFH"
+}
+
+/// Classifies the PE/COFF `LLVMDLLStorageClass` and `dso_local` flag for a symbol in a COFF module.
+///
+/// Returns `None` for anonymous globals (`""`) and LLVM intrinsics (`"llvm.*"`).
+///
+/// # Arguments
+///
+/// * `sym_bytes` - Raw LLVM IR symbol name bytes.
+/// * `is_declaration` - `true` if the symbol is an undefined external declaration.
+/// * `rt_strategy` - Active [`RuntimeLinkStrategy`] (`DynamicRuntime` uses `dllimport` for `coblang_rt`).
+#[must_use]
+pub fn classify_coff_symbol_visibility(
+    sym_bytes: &[u8],
+    is_declaration: bool,
+    rt_strategy: RuntimeLinkStrategy,
+) -> Option<CoffSymbolBinding> {
+    if sym_bytes.is_empty() || sym_bytes.starts_with(b"llvm.") {
+        return None;
+    }
+    if is_declaration {
+        if is_runtime_abi_symbol(sym_bytes) {
+            return match rt_strategy {
+                RuntimeLinkStrategy::DynamicRuntime => Some(CoffSymbolBinding {
+                    storage_class: LLVMDLLStorageClass::LLVMDLLImportStorageClass,
+                    dso_local: false,
+                }),
+                RuntimeLinkStrategy::StaticRuntime | RuntimeLinkStrategy::CrossLangThinLto => {
+                    Some(CoffSymbolBinding {
+                        storage_class: LLVMDLLStorageClass::LLVMDefaultStorageClass,
+                        dso_local: true,
+                    })
+                }
+            };
+        }
+        return Some(CoffSymbolBinding {
+            storage_class: LLVMDLLStorageClass::LLVMDefaultStorageClass,
+            dso_local: false,
+        });
+    }
+    if is_module_private_helper_symbol(sym_bytes) || sym_bytes == b"main" {
+        Some(CoffSymbolBinding {
+            storage_class: LLVMDLLStorageClass::LLVMDefaultStorageClass,
+            dso_local: true,
+        })
+    } else {
+        Some(CoffSymbolBinding {
+            storage_class: LLVMDLLStorageClass::LLVMDLLExportStorageClass,
+            dso_local: true,
+        })
+    }
+}
+
+/// Applies PE/COFF `dllexport`/`dllimport`, `dso_local`, constant `unnamed_addr`/COMDATs, and Win64/ARM64 `uwtable`
+/// attributes across all globals and functions in `module`.
+///
+/// # Arguments
+///
+/// * `module` - Target [`OwnedLlvmModule`] mutated in place.
+/// * `rt_strategy` - Active [`RuntimeLinkStrategy`].
+pub fn apply_coff_module_attributes(module: &OwnedLlvmModule, rt_strategy: RuntimeLinkStrategy) {
+    #[expect(
+        unsafe_code,
+        reason = "Audited COFF `DLLStorageClass`, `dso_local`, `unnamed_addr`, `Comdat`, and `uwtable` annotation."
+    )]
+    // SAFETY: `module.llvm_ctx` and `module.llvm_mod` are live handles owned exclusively by `module`.
+    unsafe {
+        let mut g = LLVMGetFirstGlobal(module.llvm_mod);
+        while !g.is_null() {
+            apply_coff_global_attrs(module.llvm_mod, g, rt_strategy);
+            g = LLVMGetNextGlobal(g);
+        }
+
+        let uwtable_id = LLVMGetEnumAttributeKindForName(c"uwtable".as_ptr(), 7);
+        let uwtable_attr = LLVMCreateEnumAttribute(module.llvm_ctx, uwtable_id, 2);
+        let mut f = LLVMGetFirstFunction(module.llvm_mod);
+        while !f.is_null() {
+            let is_decl = LLVMIsDeclaration(f) != 0;
+            let (_name_ptr, sym_bytes) = borrow_llvm_value_name(f);
+            if let Some(binding) = classify_coff_symbol_visibility(sym_bytes, is_decl, rt_strategy)
+            {
+                LLVMSetDLLStorageClass(f, binding.storage_class);
+                coblang_llvm_set_dso_local(f, i32::from(binding.dso_local));
+            }
+            if !is_decl {
+                LLVMAddAttributeAtIndex(f, LLVMAttributeFunctionIndex, uwtable_attr);
+            }
+            f = LLVMGetNextFunction(f);
+        }
+    }
+}
+
+/// Borrows `(c_ptr, bytes)` for an LLVM `Value` name via `LLVMGetValueName2`.
+///
+/// # Arguments
+///
+/// * `val` - Valid global or function `LLVMValueRef`.
+///
+/// # Safety
+///
+/// `val` must be a valid, non-null `LLVMValueRef` that outlives `'a`.
+#[expect(
+    unsafe_code,
+    reason = "Audited `LLVMGetValueName2` borrow for global/function symbol names."
+)]
+unsafe fn borrow_llvm_value_name<'a>(val: LLVMValueRef) -> (*const c_char, &'a [u8]) {
+    // SAFETY: `LLVMGetValueName2` returns a NUL-terminated `StringMapEntry` buffer of `name_len` bytes.
+    unsafe {
+        let mut name_len: usize = 0;
+        let name_ptr = LLVMGetValueName2(val, &raw mut name_len);
+        let bytes = if name_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(name_ptr.cast::<u8>(), name_len)
+        };
+        (name_ptr, bytes)
+    }
+}
+
+/// Applies PE/COFF storage class, `dso_local`, `unnamed_addr`, and `COMDAT` attributes to one global variable.
+///
+/// # Arguments
+///
+/// * `llvm_mod` - Parent `LLVMModuleRef`.
+/// * `global_val` - Target global variable `LLVMValueRef`.
+/// * `rt_strategy` - Active [`RuntimeLinkStrategy`].
+///
+/// # Safety
+///
+/// `llvm_mod` and `global_val` must be valid, non-null handles belonging to the same module.
+#[expect(
+    unsafe_code,
+    reason = "Audited per-global COFF storage class, `unnamed_addr`, and `Comdat` annotation."
+)]
+unsafe fn apply_coff_global_attrs(
+    llvm_mod: LLVMModuleRef,
+    global_val: LLVMValueRef,
+    rt_strategy: RuntimeLinkStrategy,
+) {
+    // SAFETY: Caller guarantees `llvm_mod` and `global_val` are valid handles in the same module.
+    unsafe {
+        let is_decl = LLVMIsDeclaration(global_val) != 0;
+        let (name_ptr, sym_bytes) = borrow_llvm_value_name(global_val);
+        if let Some(binding) = classify_coff_symbol_visibility(sym_bytes, is_decl, rt_strategy) {
+            LLVMSetDLLStorageClass(global_val, binding.storage_class);
+            coblang_llvm_set_dso_local(global_val, i32::from(binding.dso_local));
+        }
+        if !is_decl && LLVMIsGlobalConstant(global_val) != 0 {
+            LLVMSetUnnamedAddress(global_val, LLVMUnnamedAddr::LLVMGlobalUnnamedAddr);
+            if !sym_bytes.is_empty() && !is_module_private_helper_symbol(sym_bytes) {
+                let comdat = LLVMGetOrInsertComdat(llvm_mod, name_ptr);
+                LLVMSetComdatSelectionKind(
+                    comdat,
+                    LLVMComdatSelectionKind::LLVMComdatSelectionKindAny,
+                );
+                LLVMSetComdat(global_val, comdat);
+                LLVMSetDLLStorageClass(global_val, LLVMDLLStorageClass::LLVMDefaultStorageClass);
+            }
+        }
     }
 }
 
@@ -273,30 +495,38 @@ pub fn is_module_private_helper_symbol(sym_bytes: &[u8]) -> bool {
         || sym_bytes.starts_with(b"__coblang_m20_scratch_")
 }
 
-/// Marks defined module-private helper functions and globals in `llvm_mod` with `LLVMInternalLinkage`.
+/// Marks defined module-private helper functions and globals in `llvm_mod` with `LLVMInternalLinkage`,
+/// and attaches `nounwind` to promoted `__cobol_proc_*` paragraph helpers and `extern "C"` runtime declarations.
 ///
 /// # Arguments
 ///
+/// * `llvm_ctx` - Owning `LLVMContextRef` used to construct enum attributes.
 /// * `llvm_mod` - Live `LLVMModuleRef` produced by MLIR translation.
 ///
 /// # Safety
 ///
-/// `llvm_mod` must be a valid, non-null `LLVMModuleRef` owned by the caller.
+/// `llvm_ctx` and `llvm_mod` must be valid, non-null handles owned by the caller.
 #[expect(
     unsafe_code,
-    reason = "Audited `LLVMGetFirstGlobal`/`LLVMGetFirstFunction` + `LLVMSetLinkage` walk."
+    reason = "Audited `LLVMGetFirstGlobal`/`LLVMGetFirstFunction` + `LLVMSetLinkage` + `nounwind` walk."
 )]
-unsafe fn internalize_module_private_symbols(llvm_mod: LLVMModuleRef) {
-    // SAFETY: `llvm_mod` is valid; `LLVMGetNextGlobal` advances until null.
+unsafe fn internalize_module_private_symbols(llvm_ctx: LLVMContextRef, llvm_mod: LLVMModuleRef) {
+    // SAFETY: `llvm_ctx` and `llvm_mod` are valid; iterators advance until null.
     unsafe {
         let mut g = LLVMGetFirstGlobal(llvm_mod);
         while !g.is_null() {
             maybe_internalize_value(g);
             g = LLVMGetNextGlobal(g);
         }
+        let nounwind_id = LLVMGetEnumAttributeKindForName(c"nounwind".as_ptr(), 8);
+        let nounwind_attr = LLVMCreateEnumAttribute(llvm_ctx, nounwind_id, 0);
         let mut f = LLVMGetFirstFunction(llvm_mod);
         while !f.is_null() {
             maybe_internalize_value(f);
+            let (_name_ptr, sym_bytes) = borrow_llvm_value_name(f);
+            if sym_bytes.starts_with(b"__cobol_proc_") || is_runtime_abi_symbol(sym_bytes) {
+                LLVMAddAttributeAtIndex(f, LLVMAttributeFunctionIndex, nounwind_attr);
+            }
             f = LLVMGetNextFunction(f);
         }
     }
@@ -449,11 +679,168 @@ pub fn emit_target_object(
     triple: &str,
     opt: OptimizationLevel,
 ) -> Result<CompiledObjectArtifact> {
-    let bytes = emit_machine_buffer(module, triple, opt, LLVMCodeGenFileType::LLVMObjectFile)?;
+    emit_target_object_with_options(module, triple, opt, &CodegenEmissionOptions::default())
+}
+
+/// Emits either a native relocatable `.o`/`.obj` or an LLVM `ThinLTO`/`FatLTO` bitcode object for `triple`.
+///
+/// Automatically applies PE/COFF `dllexport`/`dllimport`, `dso_local`, `unnamed_addr`, COMDAT, and `uwtable`
+/// attributes when `triple` targets COFF (`*-windows-msvc` / `*-windows-gnu`).
+///
+/// # Arguments
+///
+/// * `module` - Translated [`OwnedLlvmModule`].
+/// * `triple` - Target triple string.
+/// * `opt` - Codegen optimization level.
+/// * `options` - CPU, runtime linkage, and LTO emission options.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if `triple`/`cpu_spec` is invalid, optimization passes fail, or object/bitcode emission fails.
+pub fn emit_target_object_with_options(
+    module: &OwnedLlvmModule,
+    triple: &str,
+    opt: OptimizationLevel,
+    options: &CodegenEmissionOptions,
+) -> Result<CompiledObjectArtifact> {
+    if TargetObjectFormat::from_target_triple(triple) == TargetObjectFormat::Coff {
+        apply_coff_module_attributes(module, options.runtime_link);
+    }
+    match options.lto_mode {
+        LtoMode::Disabled => {
+            let bytes = emit_machine_buffer_with_cpu(
+                module,
+                triple,
+                opt,
+                &options.cpu_spec,
+                LLVMCodeGenFileType::LLVMObjectFile,
+            )?;
+            Ok(CompiledObjectArtifact {
+                bytes,
+                target_triple: String::from(triple),
+            })
+        }
+        LtoMode::Thin | LtoMode::Fat => emit_lto_bitcode_object(module, triple, opt, options),
+    }
+}
+
+/// Selects the LLVM New Pass Manager pre-link LTO pipeline string for `(lto_mode, opt)`.
+///
+/// # Arguments
+///
+/// * `lto_mode` - Requested [`LtoMode`] (`Thin` or `Fat`).
+/// * `opt` - Requested [`OptimizationLevel`].
+#[must_use]
+pub const fn select_lto_pre_link_pipeline(
+    lto_mode: LtoMode,
+    opt: OptimizationLevel,
+) -> Option<&'static str> {
+    match (lto_mode, opt) {
+        (LtoMode::Disabled, _) | (_, OptimizationLevel::O0) => None,
+        (LtoMode::Thin, OptimizationLevel::O1) => Some("thinlto-pre-link<O1>"),
+        (LtoMode::Thin, OptimizationLevel::O2) => Some("thinlto-pre-link<O2>"),
+        (LtoMode::Thin, OptimizationLevel::O3) => Some("thinlto-pre-link<O3>"),
+        (LtoMode::Thin, OptimizationLevel::Os) => Some("thinlto-pre-link<Os>"),
+        (LtoMode::Fat, OptimizationLevel::O1) => Some("lto-pre-link<O1>"),
+        (LtoMode::Fat, OptimizationLevel::O2) => Some("lto-pre-link<O2>"),
+        (LtoMode::Fat, OptimizationLevel::O3) => Some("lto-pre-link<O3>"),
+        (LtoMode::Fat, OptimizationLevel::Os) => Some("lto-pre-link<Os>"),
+    }
+}
+
+/// Runs a pre-link LTO pass pipeline on `module` and maps pass failures to [`CoblangError::LtoPipeline`].
+///
+/// # Arguments
+///
+/// * `module` - Target [`OwnedLlvmModule`].
+/// * `triple` - Target triple string.
+/// * `lto_mode` - Active [`LtoMode`] (`Thin` or `Fat`).
+/// * `pipeline` - Pre-link pass pipeline string (e.g. `"thinlto-pre-link<O2>"`).
+/// * `opt` - Optimization level.
+/// * `cpu_spec` - Requested [`TargetCpuSpec`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::CodegenTarget`] on invalid target/CPU or [`CoblangError::LtoPipeline`] on pass failure.
+pub fn run_lto_pre_link_passes(
+    module: &OwnedLlvmModule,
+    triple: &str,
+    lto_mode: LtoMode,
+    pipeline: &str,
+    opt: OptimizationLevel,
+    cpu_spec: &TargetCpuSpec,
+) -> Result<()> {
+    let (_c_triple, tm) = create_configured_target_machine_with_cpu(module, triple, opt, cpu_spec)?;
+    run_passes_on_configured_tm(module.llvm_mod, tm.raw, triple, pipeline, opt).map_err(|err| {
+        CoblangError::LtoPipeline {
+            mode: if lto_mode == LtoMode::Thin {
+                "ThinLTO"
+            } else {
+                "FatLTO"
+            },
+            stage: "pre-link-passes",
+            message: err.to_string(),
+        }
+    })
+}
+
+/// Runs pre-link LTO passes and serializes LLVM bitcode (`BC\xC0\xDE`) into a [`CompiledObjectArtifact`].
+///
+/// # Arguments
+///
+/// * `module` - Translated [`OwnedLlvmModule`].
+/// * `triple` - Target triple string.
+/// * `opt` - Codegen optimization level.
+/// * `options` - Active [`CodegenEmissionOptions`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::LtoPipeline`] or [`CoblangError::CodegenTarget`] on pre-link pass failure.
+fn emit_lto_bitcode_object(
+    module: &OwnedLlvmModule,
+    triple: &str,
+    opt: OptimizationLevel,
+    options: &CodegenEmissionOptions,
+) -> Result<CompiledObjectArtifact> {
+    if let Some(pre_link_passes) = select_lto_pre_link_pipeline(options.lto_mode, opt) {
+        run_lto_pre_link_passes(
+            module,
+            triple,
+            options.lto_mode,
+            pre_link_passes,
+            opt,
+            &options.cpu_spec,
+        )?;
+    } else {
+        let _ = create_configured_target_machine_with_cpu(module, triple, opt, &options.cpu_spec)?;
+    }
+    let bytes = serialize_llvm_bitcode_to_vec(module.llvm_mod);
     Ok(CompiledObjectArtifact {
         bytes,
         target_triple: String::from(triple),
     })
+}
+
+/// Serializes `llvm_mod` into an in-memory LLVM bitcode byte vector via `LLVMWriteBitcodeToMemoryBuffer`.
+///
+/// # Arguments
+///
+/// * `llvm_mod` - Configured `LLVMModuleRef`.
+#[must_use]
+fn serialize_llvm_bitcode_to_vec(llvm_mod: LLVMModuleRef) -> Vec<u8> {
+    #[expect(
+        unsafe_code,
+        reason = "Audited `LLVMWriteBitcodeToMemoryBuffer` + `LLVMDisposeMemoryBuffer` serialization."
+    )]
+    // SAFETY: `llvm_mod` is a live `LLVMModuleRef`; `LLVMWriteBitcodeToMemoryBuffer` returns a valid non-empty buffer disposed before return.
+    unsafe {
+        let mem_buf = LLVMWriteBitcodeToMemoryBuffer(llvm_mod);
+        let start = LLVMGetBufferStart(mem_buf).cast::<u8>();
+        let len = LLVMGetBufferSize(mem_buf);
+        let bytes = slice::from_raw_parts(start, len).to_vec();
+        LLVMDisposeMemoryBuffer(mem_buf);
+        bytes
+    }
 }
 
 /// Consumes a non-null `LLVMErrorRef` via `LLVMGetErrorMessage` and disposes the message buffer.
@@ -525,10 +912,7 @@ pub fn optimize_llvm_module(
     run_llvm_pass_pipeline(module, triple, passes, opt)
 }
 
-/// Selects the baseline target CPU model for `triple` (`"apple-m1"` on Apple Silicon Darwin, `"generic"` otherwise).
-///
-/// Matches `clang` and `rustc`'s `aarch64-apple-darwin` target baseline so LLVM's `AArch64` scheduler and
-/// `MachineCombiner` at `-O2`/`-O3` target wide out-of-order Apple Silicon pipelines rather than in-order Cortex-A53.
+/// Selects the baseline target CPU model for `triple` (`"apple-m1"` on Apple Silicon, `"x86-64-v2"` on Windows x64, `"generic"` otherwise).
 ///
 /// # Arguments
 ///
@@ -537,8 +921,73 @@ pub fn optimize_llvm_module(
 pub fn select_baseline_cpu_for_triple(triple: &str) -> &'static CStr {
     if triple.starts_with("arm64-apple-") || triple.starts_with("aarch64-apple-") {
         c"apple-m1"
+    } else if triple.starts_with("x86_64-pc-windows-") || triple.starts_with("x86_64-w64-") {
+        c"x86-64-v2"
     } else {
         c"generic"
+    }
+}
+
+/// Selects baseline target subtarget features for `triple` (`"+neon,+crc,+lse"` on Windows ARM64, `""` otherwise).
+///
+/// # Arguments
+///
+/// * `triple` - Target triple string.
+#[must_use]
+pub fn select_baseline_features_for_triple(triple: &str) -> &'static CStr {
+    if triple.starts_with("aarch64-pc-windows-") || triple.starts_with("arm64-pc-windows-") {
+        c"+neon,+crc,+lse"
+    } else {
+        c""
+    }
+}
+
+/// Resolves `(cpu, features)` `CString` pairs for `LLVMCreateTargetMachine` from `(triple, cpu_spec)`.
+///
+/// # Arguments
+///
+/// * `triple` - Target triple string.
+/// * `cpu_spec` - Requested [`TargetCpuSpec`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::CodegenTarget`] if an explicit CPU name contains an interior NUL byte.
+pub fn resolve_target_cpu_and_features(
+    triple: &str,
+    cpu_spec: &TargetCpuSpec,
+) -> Result<(CString, CString)> {
+    match cpu_spec {
+        TargetCpuSpec::BaselineForTriple => Ok((
+            CString::from(select_baseline_cpu_for_triple(triple)),
+            CString::from(select_baseline_features_for_triple(triple)),
+        )),
+        TargetCpuSpec::NativeHost => {
+            #[expect(
+                unsafe_code,
+                reason = "Audited `LLVMGetHostCPUName` + `LLVMGetHostCPUFeatures` query and disposal."
+            )]
+            // SAFETY: Both LLVM queries return NUL-terminated heap strings disposed immediately via `LLVMDisposeMessage`.
+            unsafe {
+                let raw_cpu = LLVMGetHostCPUName();
+                let cpu = CStr::from_ptr(raw_cpu).to_owned();
+                LLVMDisposeMessage(raw_cpu);
+
+                let raw_feat = LLVMGetHostCPUFeatures();
+                let feat = CStr::from_ptr(raw_feat).to_owned();
+                LLVMDisposeMessage(raw_feat);
+                Ok((cpu, feat))
+            }
+        }
+        TargetCpuSpec::ExplicitCpu(explicit) => {
+            let cpu = CString::new(explicit.as_str()).map_err(|_| CoblangError::CodegenTarget {
+                triple: String::from(triple),
+                message: String::from("explicit target CPU contains interior NUL byte"),
+            })?;
+            Ok((
+                cpu,
+                CString::from(select_baseline_features_for_triple(triple)),
+            ))
+        }
     }
 }
 
@@ -558,17 +1007,44 @@ fn create_configured_target_machine(
     triple: &str,
     opt: OptimizationLevel,
 ) -> Result<(CString, OwnedTargetMachine)> {
+    create_configured_target_machine_with_cpu(
+        module,
+        triple,
+        opt,
+        &TargetCpuSpec::BaselineForTriple,
+    )
+}
+
+/// Looks up `triple`, resolves `cpu_spec`, creates an [`OwnedTargetMachine`], and assigns `DataLayout` on `module`.
+///
+/// # Arguments
+///
+/// * `module` - Target [`OwnedLlvmModule`].
+/// * `triple` - Target triple string.
+/// * `opt` - Optimization level.
+/// * `cpu_spec` - Requested [`TargetCpuSpec`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::CodegenTarget`] if `triple` or `cpu_spec` contains NUL or is unsupported by LLVM.
+fn create_configured_target_machine_with_cpu(
+    module: &OwnedLlvmModule,
+    triple: &str,
+    opt: OptimizationLevel,
+    cpu_spec: &TargetCpuSpec,
+) -> Result<(CString, OwnedTargetMachine)> {
     ensure_llvm_targets_initialized();
     let c_triple = CString::new(triple).map_err(|_| CoblangError::CodegenTarget {
         triple: String::from(triple),
         message: String::from("target triple contains interior NUL byte"),
     })?;
+    let (c_cpu, c_features) = resolve_target_cpu_and_features(triple, cpu_spec)?;
 
     #[expect(
         unsafe_code,
         reason = "Audited LLVM 20/23 `TargetMachine` creation and `DataLayout` assignment."
     )]
-    // SAFETY: `c_triple` is NUL-terminated; `OwnedTargetMachine` and `LLVMDisposeTargetData` clean up all handles.
+    // SAFETY: `c_triple`, `c_cpu`, and `c_features` are NUL-terminated; `OwnedTargetMachine` and `LLVMDisposeTargetData` clean up all handles.
     unsafe {
         let mut target: LLVMTargetRef = ptr::null_mut();
         let mut err_msg: *mut c_char = ptr::null_mut();
@@ -579,12 +1055,11 @@ fn create_configured_target_machine(
             });
         }
 
-        let cpu = select_baseline_cpu_for_triple(triple);
         let tm_raw = LLVMCreateTargetMachine(
             target,
             c_triple.as_ptr(),
-            cpu.as_ptr(),
-            c"".as_ptr(),
+            c_cpu.as_ptr(),
+            c_features.as_ptr(),
             map_codegen_opt_level(opt),
             LLVMRelocMode::LLVMRelocPIC,
             LLVMCodeModel::LLVMCodeModelDefault,
@@ -703,7 +1178,39 @@ fn emit_machine_buffer(
     opt: OptimizationLevel,
     file_type: LLVMCodeGenFileType,
 ) -> Result<Vec<u8>> {
-    let (_c_triple, tm) = create_configured_target_machine(module, triple, opt)?;
+    if TargetObjectFormat::from_target_triple(triple) == TargetObjectFormat::Coff {
+        apply_coff_module_attributes(module, RuntimeLinkStrategy::DynamicRuntime);
+    }
+    emit_machine_buffer_with_cpu(
+        module,
+        triple,
+        opt,
+        &TargetCpuSpec::BaselineForTriple,
+        file_type,
+    )
+}
+
+/// Configures an `LLVMTargetMachineRef` with `cpu_spec`, runs middle-end LLVM passes, and emits `file_type`.
+///
+/// # Arguments
+///
+/// * `module` - Translated [`OwnedLlvmModule`].
+/// * `triple` - Target triple string.
+/// * `opt` - Optimization level.
+/// * `cpu_spec` - Requested [`TargetCpuSpec`].
+/// * `file_type` - `LLVMAssemblyFile` or `LLVMObjectFile`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if `triple`/`cpu_spec` is invalid, middle-end optimization fails, or target emission fails.
+fn emit_machine_buffer_with_cpu(
+    module: &OwnedLlvmModule,
+    triple: &str,
+    opt: OptimizationLevel,
+    cpu_spec: &TargetCpuSpec,
+    file_type: LLVMCodeGenFileType,
+) -> Result<Vec<u8>> {
+    let (_c_triple, tm) = create_configured_target_machine_with_cpu(module, triple, opt, cpu_spec)?;
     if let Some(passes) = LlvmPassPipelinePreset::from_opt_level(opt).pipeline_str() {
         run_passes_on_configured_tm(module.llvm_mod, tm.raw, triple, passes, opt)?;
     }

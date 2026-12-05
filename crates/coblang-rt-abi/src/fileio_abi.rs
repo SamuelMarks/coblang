@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Write as _};
+#[cfg(unix)]
 use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
@@ -168,11 +169,138 @@ unsafe extern "C" {
 }
 
 /// POSIX `flock` shared lock constant (`1`).
+#[cfg(unix)]
 const FLOCK_SH_NB: core::ffi::c_int = 1 | 4;
 /// POSIX `flock` exclusive lock constant (`2 | 4`).
+#[cfg(unix)]
 const FLOCK_EX_NB: core::ffi::c_int = 2 | 4;
 /// POSIX `flock` unlock constant (`8`).
+#[cfg(unix)]
 const FLOCK_UN: core::ffi::c_int = 8;
+
+#[cfg(windows)]
+/// Audited Win32 `LockFileEx` / `UnlockFileEx` bindings on a high non-data sentinel offset (`0x7FFF_0000_0000_0000`).
+mod win32_flock {
+    use core::ffi::c_void;
+    use std::fs::File;
+    use std::os::windows::io::AsRawHandle as _;
+
+    /// `LOCKFILE_FAIL_IMMEDIATELY` (`0x0000_0001`).
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+    /// `LOCKFILE_EXCLUSIVE_LOCK` (`0x0000_0002`).
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+    /// High sentinel offset upper 32 bits (`0x7FFF_0000`, `~128 PiB`) avoiding data-region collisions.
+    const SENTINEL_OFFSET_HIGH: u32 = 0x7FFF_0000;
+
+    /// Minimal `OVERLAPPED` layout (`32` bytes on 64-bit Windows).
+    #[repr(C)]
+    struct Win32Overlapped {
+        /// Internal OS status word.
+        internal: usize,
+        /// Internal OS byte-count word.
+        internal_high: usize,
+        /// Lower 32 bits of lock byte offset.
+        offset: u32,
+        /// Upper 32 bits of lock byte offset.
+        offset_high: u32,
+        /// Event handle (`null`).
+        h_event: *mut c_void,
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited `kernel32!LockFileEx` and `UnlockFileEx` declarations for cross-handle file locking."
+    )]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// Acquires a shared or exclusive byte-range lock on `hFile`.
+        ///
+        /// # Arguments
+        ///
+        /// * `hFile` - Open Win32 file handle.
+        /// * `dwFlags` - `LOCKFILE_*` flags.
+        /// * `dwReserved` - Reserved (`0`).
+        /// * `nNumberOfBytesToLockLow` - Lower 32 bits of byte length.
+        /// * `nNumberOfBytesToLockHigh` - Upper 32 bits of byte length.
+        /// * `lpOverlapped` - `OVERLAPPED` structure specifying starting offset.
+        fn LockFileEx(
+            hFile: *mut c_void,
+            dwFlags: u32,
+            dwReserved: u32,
+            nNumberOfBytesToLockLow: u32,
+            nNumberOfBytesToLockHigh: u32,
+            lpOverlapped: *mut Win32Overlapped,
+        ) -> i32;
+        /// Releases a byte-range lock previously acquired on `hFile`.
+        ///
+        /// # Arguments
+        ///
+        /// * `hFile` - Open Win32 file handle.
+        /// * `dwReserved` - Reserved (`0`).
+        /// * `nNumberOfBytesToUnlockLow` - Lower 32 bits of byte length.
+        /// * `nNumberOfBytesToUnlockHigh` - Upper 32 bits of byte length.
+        /// * `lpOverlapped` - `OVERLAPPED` structure specifying starting offset.
+        fn UnlockFileEx(
+            hFile: *mut c_void,
+            dwReserved: u32,
+            nNumberOfBytesToUnlockLow: u32,
+            nNumberOfBytesToUnlockHigh: u32,
+            lpOverlapped: *mut Win32Overlapped,
+        ) -> i32;
+    }
+
+    /// Acquires a non-blocking Win32 sentinel-offset lock on `file` (`true` on success).
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - Open [`File`] handle.
+    /// * `exclusive` - `true` for exclusive lock, `false` for shared lock.
+    pub fn try_lock_file(file: &File, exclusive: bool) -> bool {
+        let flags = if exclusive {
+            LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK
+        } else {
+            LOCKFILE_FAIL_IMMEDIATELY
+        };
+        let mut ov = Win32Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: SENTINEL_OFFSET_HIGH,
+            h_event: core::ptr::null_mut(),
+        };
+        #[expect(
+            unsafe_code,
+            reason = "Audited `LockFileEx` call on valid `file.as_raw_handle()` and stack `OVERLAPPED`."
+        )]
+        // SAFETY: `file` owns a live Win32 `HANDLE` and `ov` is stack-allocated.
+        unsafe {
+            LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &raw mut ov) != 0
+        }
+    }
+
+    /// Releases the Win32 sentinel-offset lock on `file`.
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - Open [`File`] handle.
+    pub fn unlock_file(file: &File) {
+        let mut ov = Win32Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: SENTINEL_OFFSET_HIGH,
+            h_event: core::ptr::null_mut(),
+        };
+        #[expect(
+            unsafe_code,
+            reason = "Audited `UnlockFileEx` call on valid `file.as_raw_handle()` and stack `OVERLAPPED`."
+        )]
+        // SAFETY: `file` owns a live Win32 `HANDLE` and `ov` is stack-allocated.
+        unsafe {
+            let _ = UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &raw mut ov);
+        }
+    }
+}
 
 /// Environment lookup adapter consulting `coblang-rt-core` `SET ENVIRONMENT` overrides before `std::env`.
 struct RuntimeEnvLookup;
@@ -3954,6 +4082,26 @@ fn open_standard_stream_target(
     }
 }
 
+/// Builds a cross-platform shell `Command` (`cmd.exe /C` on Windows, `sh -c` on Unix) for pipe `ASSIGN`s.
+///
+/// # Arguments
+///
+/// * `command` - Shell command string following `<`, `>`, or `|`.
+fn build_pipe_shell_command(command: &str) -> Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", command]);
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", command]);
+        cmd
+    }
+}
+
 /// Spawns or stages a `< cmd`, `> cmd`, or `| cmd` shell pipe for `OPEN`.
 ///
 /// # Arguments
@@ -3979,8 +4127,7 @@ fn open_pipe_command_target(
             if mode != OpenMode::Input {
                 return Err(FileStatusKind::OpenPermissionDenied37.code());
             }
-            let out = Command::new("sh")
-                .args(["-c", command])
+            let out = build_pipe_shell_command(command)
                 .stderr(Stdio::null())
                 .output()
                 .map_err(|_| FileStatusKind::OpenPermissionDenied37.code())?;
@@ -4003,8 +4150,7 @@ fn open_pipe_command_target(
         }
         PipeDirection::BidirectionalCommand => {
             if mode == OpenMode::Input {
-                let out = Command::new("sh")
-                    .args(["-c", command])
+                let out = build_pipe_shell_command(command)
                     .stderr(Stdio::null())
                     .output()
                     .map_err(|_| FileStatusKind::OpenPermissionDenied37.code())?;
@@ -4020,8 +4166,7 @@ fn open_pipe_command_target(
                 ));
             }
             if mode == OpenMode::Io {
-                let child = Command::new("sh")
-                    .args(["-c", command])
+                let child = build_pipe_shell_command(command)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
@@ -4071,8 +4216,7 @@ fn spawn_output_pipe_attachment(
         return Err(FileStatusKind::OpenPermissionDenied37.code());
     }
     let _ = io::stdout().flush();
-    let child = Command::new("sh")
-        .args(["-c", cmd])
+    let child = build_pipe_shell_command(cmd)
         .stdin(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -4098,7 +4242,7 @@ fn is_missing_local_command(cmd: &str) -> bool {
     let Some(first) = cmd.split_whitespace().next() else {
         return true;
     };
-    first.contains('/') && !Path::new(first).exists()
+    first.contains(['/', '\\']) && !Path::new(first).exists()
 }
 
 /// Generates a unique temporary file path for shell-pipe staging.
@@ -4143,17 +4287,13 @@ fn acquire_os_locks_for_path(
     })
 }
 
-/// Acquires a non-blocking POSIX advisory `flock` on the companion write-gate file in `gate_dir` for `path`.
+/// Acquires a non-blocking OS file lock on the companion write-gate file in `gate_dir` for `path`.
 ///
 /// # Arguments
 ///
 /// * `gate_dir` - Directory storing companion `.lck` files (`std::env::temp_dir()`).
 /// * `path` - Target data file path (canonicalized before hashing).
-/// * `exclusive` - `true` for `LOCK_EX | LOCK_NB`, `false` for `LOCK_SH | LOCK_NB`.
-#[expect(
-    unsafe_code,
-    reason = "Audited POSIX flock call on owned companion write-gate File descriptor."
-)]
+/// * `exclusive` - `true` for exclusive lock, `false` for shared lock.
 fn acquire_write_gate_flock_in(
     gate_dir: &Path,
     path: &Path,
@@ -4178,14 +4318,22 @@ fn acquire_write_gate_flock_in(
     #[cfg(unix)]
     {
         let op = if exclusive { FLOCK_EX_NB } else { FLOCK_SH_NB };
+        #[expect(
+            unsafe_code,
+            reason = "Audited POSIX flock call on owned companion write-gate File descriptor."
+        )]
         // SAFETY: `gf.as_raw_fd()` is a valid open file descriptor owned by `gf`.
         let rc = unsafe { flock(gf.as_raw_fd(), op) };
         if rc != 0 {
             return Err(FileStatusKind::FileSharingConflict61.code());
         }
     }
-    #[cfg(not(unix))]
-    let _ = exclusive;
+    #[cfg(windows)]
+    {
+        if !win32_flock::try_lock_file(&gf, exclusive) {
+            return Err(FileStatusKind::FileSharingConflict61.code());
+        }
+    }
     Ok(gf)
 }
 
@@ -4201,16 +4349,12 @@ fn release_held_os_locks(locks: HeldOsLocks) {
     release_os_flock(locks.primary);
 }
 
-/// Acquires a non-blocking POSIX advisory `flock` (`EX` or `SH`) on `path`, returning `"61"` on contention.
+/// Acquires a non-blocking OS file lock (`EX` or `SH`) on `path`, returning `"61"` on contention.
 ///
 /// # Arguments
 ///
 /// * `path` - Target filesystem path.
-/// * `exclusive` - `true` for `LOCK_EX | LOCK_NB`, `false` for `LOCK_SH | LOCK_NB`.
-#[expect(
-    unsafe_code,
-    reason = "Audited POSIX flock call on owned open File descriptor."
-)]
+/// * `exclusive` - `true` for exclusive lock, `false` for shared lock.
 fn acquire_os_flock(path: &Path, exclusive: bool) -> core::result::Result<File, FileStatusCode> {
     let Ok(f) = OpenOptions::new().read(true).open(path) else {
         return Err(FileStatusKind::OpenPermissionDenied37.code());
@@ -4218,31 +4362,43 @@ fn acquire_os_flock(path: &Path, exclusive: bool) -> core::result::Result<File, 
     #[cfg(unix)]
     {
         let op = if exclusive { FLOCK_EX_NB } else { FLOCK_SH_NB };
+        #[expect(
+            unsafe_code,
+            reason = "Audited POSIX flock call on owned open File descriptor."
+        )]
         // SAFETY: `f.as_raw_fd()` is a valid open file descriptor owned by `f`.
         let rc = unsafe { flock(f.as_raw_fd(), op) };
         if rc != 0 {
             return Err(FileStatusKind::FileSharingConflict61.code());
         }
     }
-    #[cfg(not(unix))]
-    let _ = exclusive;
+    #[cfg(windows)]
+    {
+        if !win32_flock::try_lock_file(&f, exclusive) {
+            return Err(FileStatusKind::FileSharingConflict61.code());
+        }
+    }
     Ok(f)
 }
 
-/// Releases an advisory POSIX `flock` and closes `file`.
+/// Releases an OS file lock and closes `file`.
 ///
 /// # Arguments
 ///
 /// * `file` - Held lock [`File`].
-#[expect(
-    unsafe_code,
-    reason = "Audited POSIX flock unlock call on owned open File descriptor."
-)]
 fn release_os_flock(file: File) {
     #[cfg(unix)]
     {
+        #[expect(
+            unsafe_code,
+            reason = "Audited POSIX flock unlock call on owned open File descriptor."
+        )]
         // SAFETY: `file.as_raw_fd()` is a valid open file descriptor.
         let _ = unsafe { flock(file.as_raw_fd(), FLOCK_UN) };
+    }
+    #[cfg(windows)]
+    {
+        win32_flock::unlock_file(&file);
     }
     drop(file);
 }

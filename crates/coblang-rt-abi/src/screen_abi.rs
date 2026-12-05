@@ -54,7 +54,105 @@ unsafe extern "C" {
     fn read(fd: core::ffi::c_int, buf: *mut core::ffi::c_void, count: usize) -> isize;
 }
 
+#[cfg(windows)]
+/// Audited Win32 Console & UCRT bindings enabling VT100 output and raw key polling on Windows.
+mod win32_console {
+    use core::ffi::{c_int, c_uint, c_void};
+
+    /// `STD_INPUT_HANDLE` (`(DWORD)-10`).
+    pub const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
+    /// `STD_OUTPUT_HANDLE` (`(DWORD)-11`).
+    pub const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+    /// `ENABLE_VIRTUAL_TERMINAL_PROCESSING` (`0x0004`).
+    pub const ENABLE_VT_OUTPUT: u32 = 0x0004;
+    /// `ENABLE_VIRTUAL_TERMINAL_INPUT` (`0x0200`).
+    pub const ENABLE_VT_INPUT: u32 = 0x0200;
+    /// `WAIT_OBJECT_0` (`0x0000_0000`).
+    pub const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    /// `INFINITE` (`0xFFFF_FFFF`).
+    pub const INFINITE: u32 = 0xFFFF_FFFF;
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited `kernel32` Console VT and `WaitForSingleObject` declarations."
+    )]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// Retrieves a standard console/pipe handle.
+        ///
+        /// # Arguments
+        ///
+        /// * `nStdHandle` - Standard handle constant (`STD_INPUT_HANDLE` / `STD_OUTPUT_HANDLE`).
+        pub fn GetStdHandle(nStdHandle: u32) -> *mut c_void;
+        /// Queries console input/output mode flags (`0` if not a console).
+        ///
+        /// # Arguments
+        ///
+        /// * `hConsoleHandle` - Console handle.
+        /// * `lpMode` - Output console mode bitmask slot.
+        pub fn GetConsoleMode(hConsoleHandle: *mut c_void, lpMode: *mut u32) -> i32;
+        /// Sets console input/output mode flags.
+        ///
+        /// # Arguments
+        ///
+        /// * `hConsoleHandle` - Console handle.
+        /// * `dwMode` - Desired console mode bitmask.
+        pub fn SetConsoleMode(hConsoleHandle: *mut c_void, dwMode: u32) -> i32;
+        /// Waits for `hHandle` to become signaled for up to `dwMilliseconds`.
+        ///
+        /// # Arguments
+        ///
+        /// * `hHandle` - Waitable Win32 handle.
+        /// * `dwMilliseconds` - Timeout in milliseconds (`INFINITE` for unbounded).
+        pub fn WaitForSingleObject(hHandle: *mut c_void, dwMilliseconds: u32) -> u32;
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited UCRT `_isatty` and `_read` declarations."
+    )]
+    unsafe extern "C" {
+        /// Returns non-zero if UCRT `fd` refers to a character/console device.
+        ///
+        /// # Arguments
+        ///
+        /// * `fd` - UCRT file descriptor.
+        pub fn _isatty(fd: c_int) -> c_int;
+        /// Reads up to `cnt` bytes from UCRT `fd`.
+        ///
+        /// # Arguments
+        ///
+        /// * `fd` - UCRT file descriptor.
+        /// * `buf` - Destination byte buffer.
+        /// * `cnt` - Maximum byte count to read.
+        pub fn _read(fd: c_int, buf: *mut c_void, cnt: c_uint) -> c_int;
+        /// Maps a UCRT file descriptor to its underlying Win32 OS `HANDLE`.
+        ///
+        /// # Arguments
+        ///
+        /// * `fd` - UCRT file descriptor.
+        pub fn _get_osfhandle(fd: c_int) -> isize;
+    }
+
+    /// Enables Win32 `ENABLE_VIRTUAL_TERMINAL_PROCESSING` on `STD_OUTPUT_HANDLE` when attached to a console.
+    pub fn ensure_vt_output_enabled() {
+        #[expect(
+            unsafe_code,
+            reason = "Audited `GetStdHandle` + `GetConsoleMode` + `SetConsoleMode` VT enablement."
+        )]
+        // SAFETY: `mode` is a stack `u32`; `GetConsoleMode` returns `0` cleanly when stdout is redirected.
+        unsafe {
+            let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+            let mut mode = 0_u32;
+            if !h_out.is_null() && GetConsoleMode(h_out, &raw mut mode) != 0 {
+                let _ = SetConsoleMode(h_out, mode | ENABLE_VT_OUTPUT);
+            }
+        }
+    }
+}
+
 /// POSIX `struct pollfd` layout (`fd`, `events`, `revents`).
+#[cfg(unix)]
 #[repr(C)]
 struct PollFd {
     /// File descriptor (`0` for `STDIN_FILENO`).
@@ -66,6 +164,7 @@ struct PollFd {
 }
 
 /// POSIX `POLLIN` bit (`0x0001`).
+#[cfg(unix)]
 const POLLIN_MASK: core::ffi::c_short = 0x0001;
 
 /// Dynamic coordinate mode encoded across the C-ABI boundary.
@@ -585,7 +684,16 @@ pub fn fd_is_tty(fd: i32) -> bool {
         // SAFETY: `isatty` is safe for any integer file descriptor.
         (unsafe { isatty(fd) }) != 0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        win32_console::ensure_vt_output_enabled();
+        #[expect(unsafe_code, reason = "Audited UCRT `_isatty` check on standard fd.")]
+        // SAFETY: `_isatty` handles any integer descriptor cleanly.
+        unsafe {
+            win32_console::_isatty(fd) != 0
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = fd;
         false
@@ -630,7 +738,51 @@ fn poll_stdin_byte(
         }
         Some(Ok(byte))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        #[expect(
+            unsafe_code,
+            reason = "Audited Win32 `WaitForSingleObject` + VT input + UCRT `_read` 1-byte key poll."
+        )]
+        // SAFETY: `h` is queried via `_get_osfhandle`; `byte` is a 1-byte stack slot.
+        unsafe {
+            let h_in = win32_console::GetStdHandle(win32_console::STD_INPUT_HANDLE);
+            let mut orig_mode = 0_u32;
+            let has_con =
+                !h_in.is_null() && win32_console::GetConsoleMode(h_in, &raw mut orig_mode) != 0;
+            if has_con {
+                let _ = win32_console::SetConsoleMode(h_in, win32_console::ENABLE_VT_INPUT);
+            }
+            let raw_h = win32_console::_get_osfhandle(stdin_fd);
+            if raw_h != -1 {
+                let wait_ms = if timeout_ms < 0 {
+                    win32_console::INFINITE
+                } else {
+                    u32::try_from(timeout_ms).unwrap_or(0)
+                };
+                let wrc =
+                    win32_console::WaitForSingleObject(raw_h as *mut core::ffi::c_void, wait_ms);
+                if wrc != win32_console::WAIT_OBJECT_0 {
+                    if has_con {
+                        let _ = win32_console::SetConsoleMode(h_in, orig_mode);
+                    }
+                    return None;
+                }
+            }
+            let mut byte = 0_u8;
+            let n = win32_console::_read(stdin_fd, (&raw mut byte).cast(), 1);
+            if has_con {
+                let _ = win32_console::SetConsoleMode(h_in, orig_mode);
+            }
+            if n <= 0 {
+                return Some(Err(coblang_common::CoblangError::ScreenBackend {
+                    message: String::from("_read(stdin) EOF"),
+                }));
+            }
+            Some(Ok(byte))
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (stdin_fd, timeout_ms);
         None

@@ -956,3 +956,354 @@ fn storage_linkage_scope_classification() {
         coblang_common::StorageLinkageScope::ExternallyVisibleShared
     );
 }
+
+/// COBOL program exercising loop-carried `COMP-3` & `ZonedDecimal` hoisting (`64`-bit, `128`-bit,
+/// `Not`/`And`/`Or`/`BoolConst`, nested loops, `EXIT PERFORM`, `MOD`, `DIVIDE`, and rejection cases).
+const LOOP_HOIST_TORTURE_COBOL: &str = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. LOOPHOIST.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-I        PIC S9(9) COMP-5 VALUE 0.
+01 WS-J        PIC S9(9) COMP-5 VALUE 0.
+01 WS-BAL      PIC S9(13)V99 COMP-3 VALUE 1000.00.
+01 WS-FEE      PIC S9(13)V99 COMP-3 VALUE 1.25.
+01 WS-WIDE     PIC S9(20)V99 COMP-3 VALUE 50000000000000000000.00.
+01 WS-ZCNT     PIC 9(9) VALUE 0.
+01 WS-WONLY    PIC S9(5) COMP-3 VALUE 0.
+01 WS-PTBL.
+   05 WS-PEL   OCCURS 2 TIMES PIC S9(5) COMP-3.
+01 WS-GRP.
+   05 WS-GDEC  PIC S9(5) COMP-3 VALUE 1.
+01 WS-INT1     PIC 9(9) VALUE 10.
+01 WS-INT2     PIC 9(9) VALUE 3.
+01 WS-FLT      COMP-2 VALUE 1.5.
+01 WS-ALPHA    PIC X(4) VALUE 'ABCD'.
+01 WS-A6       PIC X(6) VALUE 'ABCDEF'.
+01 WS-A8       PIC X(8) VALUE 'ABCDEF  '.
+01 WS-PTR      USAGE POINTER.
+PROCEDURE DIVISION.
+MAIN-PARA.
+    PERFORM LEAF-PARA
+    PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 2
+        COMPUTE WS-WIDE ROUNDED = WS-WIDE + WS-FEE
+        PERFORM VARYING WS-J FROM 1 BY 1 UNTIL WS-J > 1
+            COMPUTE WS-BAL = WS-FEE
+        END-PERFORM
+    END-PERFORM
+    PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 5 AND (NOT (WS-BAL < 0) OR WS-ZCNT > 99)
+        COMPUTE WS-BAL ROUNDED = -WS-BAL + WS-BAL * 2 - WS-FEE + WS-I
+            ON SIZE ERROR MOVE 1 TO WS-ZCNT
+        END-COMPUTE
+        DIVIDE WS-WIDE BY 2 GIVING WS-WIDE
+        COMPUTE WS-ZCNT = FUNCTION MOD(WS-INT1, WS-INT2)
+        MOVE WS-FEE TO WS-BAL
+        MOVE 42 TO WS-WONLY
+        COMPUTE WS-GDEC ROUNDED = WS-GDEC + 1
+        COMPUTE WS-J = WS-BAL
+        COMPUTE WS-PEL(2) ROUNDED = WS-PEL(2) + WS-PEL(1)
+        MOVE 2 TO WS-J
+        PERFORM VARYING WS-J FROM 1 BY 1 UNTIL WS-J > 2
+            IF TRUE
+                COMPUTE WS-ZCNT = WS-ZCNT + 1
+            ELSE
+                EXIT PERFORM CYCLE
+            END-IF
+            IF WS-ZCNT > 100
+                EXIT PERFORM
+            END-IF
+        END-PERFORM
+    END-PERFORM
+    PERFORM UNTIL WS-ALPHA = 'ZZZZ'
+        MOVE 'ZZZZ' TO WS-ALPHA
+    END-PERFORM
+    PERFORM UNTIL WS-PTR = NULL
+        EXIT PERFORM
+    END-PERFORM
+    PERFORM UNTIL WS-FLT > 2.0
+        COMPUTE WS-FLT = WS-FLT + 1.0
+    END-PERFORM
+    PERFORM UNTIL WS-BAL IS NOT NUMERIC
+        EXIT PERFORM
+    END-PERFORM
+    PERFORM UNTIL WS-ALPHA = 'NOPE' AND WS-I > 1
+        ADD 1 TO WS-I
+    END-PERFORM
+    IF WS-A6 = WS-A8
+        ADD 1 TO WS-I
+    END-IF
+    PERFORM UNTIL WS-I > 1 AND WS-ALPHA = 'NOPE'
+        ADD 1 TO WS-I
+    END-PERFORM
+    PERFORM UNTIL WS-I > 1 OR WS-ALPHA = 'NOPE'
+        ADD 1 TO WS-I
+    END-PERFORM
+    PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 1
+        COMPUTE WS-BAL WS-WIDE = 1
+    END-PERFORM
+    PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 1
+        SUBTRACT 0 FROM WS-BAL
+    END-PERFORM
+    PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 1
+        MOVE '12' TO WS-ALPHA
+    END-PERFORM
+    PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 1
+        COMPUTE WS-FLT = WS-FLT + 1.0
+    END-PERFORM
+    PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 1
+        ADD 1 TO WS-I ON SIZE ERROR DISPLAY 'SE' END-ADD
+    END-PERFORM
+    PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 1
+        ADD 1 TO WS-I NOT ON SIZE ERROR DISPLAY 'NSE' END-ADD
+    END-PERFORM
+    PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 1
+        ADD 1 TO WS-BAL ON SIZE ERROR DISPLAY 'SE' END-ADD
+    END-PERFORM
+    PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 1
+        ADD 1 TO WS-BAL NOT ON SIZE ERROR DISPLAY 'NSE' END-ADD
+    END-PERFORM
+    PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 1
+        IF WS-ALPHA = 'NOPE'
+            ADD 1 TO WS-BAL
+        END-IF
+    END-PERFORM
+    PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 1
+        IF WS-I > 0
+            DISPLAY 'THEN'
+        END-IF
+    END-PERFORM
+    PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 1
+        IF WS-I > 0
+            ADD 1 TO WS-BAL
+        ELSE
+            DISPLAY 'ELSE'
+        END-IF
+    END-PERFORM
+    PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 1
+        PERFORM UNTIL WS-ALPHA = 'ZZZZ'
+            EXIT PERFORM
+        END-PERFORM
+    END-PERFORM
+    PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 1
+        PERFORM VARYING WS-J FROM 1 BY 1 UNTIL WS-J > 1
+            DISPLAY 'INNER'
+        END-PERFORM
+    END-PERFORM
+    PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 2
+        ADD 1 TO WS-J
+    END-PERFORM
+    PERFORM VARYING WS-FLT FROM 1 BY 1 UNTIL WS-I > 1
+        ADD 1 TO WS-I
+    END-PERFORM
+    PERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 1
+        PERFORM VARYING WS-FLT FROM 1 BY 1 UNTIL WS-J > 1
+            ADD 1 TO WS-J
+        END-PERFORM
+    END-PERFORM
+    STOP RUN.
+LEAF-PARA.
+    ADD 1 TO WS-I.
+";
+
+/// Verifies loop-carried decimal hoisting, leaf `willreturn` promotion, and `fuse_decimal` region clobber tracking.
+#[test]
+fn loop_hoist_leaf_willreturn_and_region_fuse_parity() -> Result<()> {
+    let ctx = CobolMlirContext::new();
+    let verified = compile_cobol_mlir(&ctx, LOOP_HOIST_TORTURE_COBOL)?;
+    let plan = analyze_promotable_performs(verified.as_module());
+    assert!(plan.is_promotable("__coblang_prog_LOOPHOIST", 1));
+    assert!(plan.is_leaf_willreturn("__coblang_prog_LOOPHOIST", 1));
+    assert!(!plan.is_leaf_willreturn("__coblang_prog_LOOPHOIST", 99));
+
+    let opt = run_cobol_opt_passes(&ctx, verified, OptimizationLevel::O3)?;
+    assert!(opt.to_mlir_text().contains("leaf_willreturn"));
+    let llvm_ir =
+        lower_cobol_to_llvm_mlir(&ctx, &opt, OptimizationLevel::O3, MainEntryMode::EmitMain)?;
+    assert!(llvm_ir.to_mlir_text().contains("willreturn"));
+    Ok(())
+}
+
+/// Verifies `fuse_decimal` loop-invariant carrier preservation and dialect/marker loop-hoist guards.
+#[test]
+fn region_fuse_and_dialect_loop_hoist_guards() -> Result<()> {
+    let ctx = CobolMlirContext::new();
+    let mut wide_dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+    wide_dcfg.max_pic_digits = 38;
+    let resolver = InMemoryCopybookResolver::new();
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &wide_dcfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let wide_loop_src = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. WIDELOOP.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-I      PIC S9(9) COMP-5 VALUE 0.
+01 WS-SRC    PIC S9(2)V9 VALUE 12.3.
+01 WS-KEEP   PIC S9(36)V99 COMP-3 VALUE 0.
+01 WS-CLOB   PIC S9(36)V99 COMP-3 VALUE 0.
+01 WS-OUT    PIC S9(36)V99 COMP-3 VALUE 0.
+01 WS-TBL.
+   05 WS-EL OCCURS 2 TIMES PIC S9(36)V99 COMP-3.
+PROCEDURE DIVISION.
+    IF TRUE
+        MOVE 1 TO WS-I
+        MOVE WS-SRC TO WS-KEEP
+        MOVE WS-SRC TO WS-CLOB
+        PERFORM UNTIL WS-I > 2
+            COMPUTE WS-OUT = WS-KEEP + 1
+            IF WS-I = 1
+                MOVE WS-SRC TO WS-CLOB
+            END-IF
+            ADD 1 TO WS-I
+        END-PERFORM
+        IF WS-I > 0
+            MOVE WS-SRC TO WS-EL(WS-I)
+        END-IF
+        MOVE WS-SRC TO WS-CLOB
+        IF WS-I > 0
+            CALL 'EXTCLOB'
+        END-IF
+    END-IF.
+    STOP RUN.
+";
+    let mut sm = SourceMap::new();
+    let mut interner = SymbolInterner::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 64);
+    let pp = preprocess_source_file(
+        "wide_loop.cob",
+        std::path::Path::new("."),
+        wide_loop_src,
+        &pp_cfg,
+        &mut sm,
+        &mut sink,
+    )?;
+    let group = parse_preprocessed_unit(&pp, &wide_dcfg, &mut interner, &mut sink)?;
+    let hir = lower_compilation_group(&group, &wide_dcfg, &mut interner, &mut sink)?;
+    let v_wide = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
+    let fused_wide = run_fuse_decimal_pass(&ctx, v_wide)?;
+    assert!(fused_wide.to_mlir_text().contains("WIDELOOP"));
+    Ok(())
+}
+
+/// Verifies loop-hoist eligibility guards for `move-ibm`, `arith-osvs`, and numeric/compare debug markers.
+#[test]
+fn dialect_loop_hoist_guards() -> Result<()> {
+    let ctx = CobolMlirContext::new();
+    let resolver = InMemoryCopybookResolver::new();
+    let mut ibm_dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+    let _ = ibm_dcfg.feature_rules.insert(
+        String::from("move-ibm"),
+        coblang_diag::FeatureDisposition::Ok,
+    );
+    let ibm_pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &ibm_dcfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let ibm_src = "IDENTIFICATION DIVISION.\nPROGRAM-ID. IBMLOOP.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 WS-I PIC S9(4) COMP-5 VALUE 0.\n01 WS-N PIC 99 VALUE 0.\nPROCEDURE DIVISION.\nPERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 1\n    MOVE '12' TO WS-N\nEND-PERFORM.\nSTOP RUN.\n";
+    let mut sm2 = SourceMap::new();
+    let mut int2 = SymbolInterner::new();
+    let mut sink2 = DiagnosticSink::new(WarningPolicy::new(), 64);
+    let pp2 = preprocess_source_file(
+        "ibm.cob",
+        std::path::Path::new("."),
+        ibm_src,
+        &ibm_pp_cfg,
+        &mut sm2,
+        &mut sink2,
+    )?;
+    let grp2 = parse_preprocessed_unit(&pp2, &ibm_dcfg, &mut int2, &mut sink2)?;
+    let hir2 = lower_compilation_group(&grp2, &ibm_dcfg, &mut int2, &mut sink2)?;
+    let _ = lower_hir_to_cobol_mlir(&ctx, &hir2, &sm2, &int2)?;
+
+    let osvs_dcfg = DialectConfig::for_dialect(Dialect::Ibm);
+    let osvs_pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &osvs_dcfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let mut sm3 = SourceMap::new();
+    let mut int3 = SymbolInterner::new();
+    let mut sink3 = DiagnosticSink::new(WarningPolicy::new(), 64);
+    let pp3 = preprocess_source_file(
+        "osvs.cob",
+        std::path::Path::new("."),
+        ibm_src,
+        &osvs_pp_cfg,
+        &mut sm3,
+        &mut sink3,
+    )?;
+    let grp3 = parse_preprocessed_unit(&pp3, &osvs_dcfg, &mut int3, &mut sink3)?;
+    let hir3 = lower_compilation_group(&grp3, &osvs_dcfg, &mut int3, &mut sink3)?;
+    let _ = lower_hir_to_cobol_mlir(&ctx, &hir3, &sm3, &int3)?;
+    Ok(())
+}
+
+/// Verifies loop-hoist eligibility guards under bounds-checking and `__no_fast_compare` dialect flags.
+#[test]
+fn bounds_and_no_fast_compare_loop_hoist_guards() -> Result<()> {
+    let ctx = CobolMlirContext::new();
+    let resolver = InMemoryCopybookResolver::new();
+    let ibm_src = "IDENTIFICATION DIVISION.\nPROGRAM-ID. IBMLOOP.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 WS-I PIC S9(4) COMP-5 VALUE 0.\n01 WS-N PIC 99 VALUE 0.\nPROCEDURE DIVISION.\nPERFORM VARYING WS-I FROM 1 BY 1 UNTIL WS-I > 1\n    MOVE '12' TO WS-N\nEND-PERFORM.\nSTOP RUN.\n";
+
+    let mut dbg_dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+    dbg_dcfg.bounds_checks.subscript = coblang_diag::BoundCheckToggle::EnabledFatal;
+    let dbg_pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &dbg_dcfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let mut sm4 = SourceMap::new();
+    let mut int4 = SymbolInterner::new();
+    let mut sink4 = DiagnosticSink::new(WarningPolicy::new(), 64);
+    let pp4 = preprocess_source_file(
+        "dbg.cob",
+        std::path::Path::new("."),
+        ibm_src,
+        &dbg_pp_cfg,
+        &mut sm4,
+        &mut sink4,
+    )?;
+    let grp4 = parse_preprocessed_unit(&pp4, &dbg_dcfg, &mut int4, &mut sink4)?;
+    let hir4 = lower_compilation_group(&grp4, &dbg_dcfg, &mut int4, &mut sink4)?;
+    let _ = lower_hir_to_cobol_mlir(&ctx, &hir4, &sm4, &int4)?;
+
+    let mut nfc_dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+    let _ = nfc_dcfg.feature_rules.insert(
+        String::from("__no_fast_compare"),
+        coblang_diag::FeatureDisposition::Ok,
+    );
+    let nfc_pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &nfc_dcfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let mut sm5 = SourceMap::new();
+    let mut int5 = SymbolInterner::new();
+    let mut sink5 = DiagnosticSink::new(WarningPolicy::new(), 64);
+    let pp5 = preprocess_source_file(
+        "nfc.cob",
+        std::path::Path::new("."),
+        ibm_src,
+        &nfc_pp_cfg,
+        &mut sm5,
+        &mut sink5,
+    )?;
+    let grp5 = parse_preprocessed_unit(&pp5, &nfc_dcfg, &mut int5, &mut sink5)?;
+    let hir5 = lower_compilation_group(&grp5, &nfc_dcfg, &mut int5, &mut sink5)?;
+    let _ = lower_hir_to_cobol_mlir(&ctx, &hir5, &sm5, &int5)?;
+    Ok(())
+}

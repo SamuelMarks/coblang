@@ -1343,3 +1343,82 @@ fn m11_heap_based_entry_and_external_abi_coverage() {
         cob_tidy();
     }
 }
+
+/// Verifies Windows `FILETIME` conversion, `st_mode` synthesis, `VirtualQuery` `MBI` readability predicates,
+/// zero-filled `coblang_rt_alloc` fast path, and `libcob.h` C17/C++20 `-Wall -Wextra -Werror` cleanliness.
+#[test]
+fn windows_ucrt_mbi_helpers_and_libcob_header_conformance() {
+    use coblang_rt::{
+        coblang_rt_alloc, coblang_rt_free, is_win32_mbi_readable, synthesize_windows_stat_mode,
+        windows_filetime_to_unix_secs,
+    };
+
+    assert_eq!(windows_filetime_to_unix_secs(0), 0);
+    assert_eq!(windows_filetime_to_unix_secs(116_444_735_999_999_999), 0);
+    assert_eq!(windows_filetime_to_unix_secs(116_444_736_000_000_000), 0);
+    assert_eq!(windows_filetime_to_unix_secs(116_444_736_050_000_000), 5);
+
+    assert_eq!(synthesize_windows_stat_mode(0, true), 0o040_755);
+    assert_eq!(synthesize_windows_stat_mode(1, true), 0o040_555);
+    assert_eq!(synthesize_windows_stat_mode(0, false), 0o100_644);
+    assert_eq!(synthesize_windows_stat_mode(1, false), 0o100_444);
+
+    assert!(!is_win32_mbi_readable(0x2000, 0x04));
+    assert!(!is_win32_mbi_readable(0x1000, 0x01));
+    assert!(!is_win32_mbi_readable(0x1000, 0x104));
+    assert!(!is_win32_mbi_readable(0x1000, 0x10));
+    assert!(is_win32_mbi_readable(0x1000, 0x02));
+    assert!(is_win32_mbi_readable(0x1000, 0x04));
+
+    let _guard = ABI_STATE_LOCK.lock();
+    #[expect(
+        unsafe_code,
+        reason = "Verifies zero-filled `coblang_rt_alloc` fast path returns zeroed 16B-aligned storage."
+    )]
+    // SAFETY: `zptr` is checked non-null, read over its exact 64-byte allocation, and freed once.
+    unsafe {
+        let zptr = coblang_rt_alloc(64, 0);
+        assert!(!zptr.is_null());
+        assert_eq!((zptr as usize) % 16, 0);
+        assert_eq!(core::slice::from_raw_parts(zptr, 64), &[0_u8; 64]);
+        assert_eq!(coblang_rt_free(zptr), 0);
+    }
+
+    let inc_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
+    let tmp_dir = std::env::temp_dir().join(format!("coblang_hdr_chk_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp_dir);
+    let c_src = tmp_dir.join("hdr_c17.c");
+    let cxx_src = tmp_dir.join("hdr_cxx20.cpp");
+    let snippet = "#include <libcob.h>\nint check_hdr(void) { return COB_TYPE_ALPHANUMERIC; }\n";
+    let _ = fs::write(&c_src, snippet);
+    let _ = fs::write(&cxx_src, snippet);
+
+    #[cfg(not(target_env = "msvc"))]
+    {
+        let st_c = Command::new("cc")
+            .args(["-std=c17", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"])
+            .arg("-I")
+            .arg(&inc_dir)
+            .arg(&c_src)
+            .status();
+        assert!(st_c.is_ok_and(|s| s.success()));
+
+        let st_cxx = Command::new("c++")
+            .args(["-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"])
+            .arg("-I")
+            .arg(&inc_dir)
+            .arg(&cxx_src)
+            .status();
+        assert!(st_cxx.is_ok_and(|s| s.success()));
+    }
+    #[cfg(target_env = "msvc")]
+    {
+        let st_cl = Command::new("cl.exe")
+            .args(["/nologo", "/Zs", "/W4", "/WX", "/std:c17"])
+            .arg(format!("/I{}", inc_dir.display()))
+            .arg(&c_src)
+            .status();
+        assert!(st_cl.is_ok_and(|s| s.success()));
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

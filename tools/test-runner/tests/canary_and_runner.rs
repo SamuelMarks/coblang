@@ -1,7 +1,6 @@
 //! Phase 1.3 canary self-tests and full unit/integration coverage for `coblang-test-runner`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -478,7 +477,7 @@ fn capabilities_and_subprocess_coverage() -> Result<()> {
 
     let slow_cc = tmp.join("slow_cc.sh");
     std::fs::write(&slow_cc, "#!/bin/sh\u{000a}sleep 5\u{000a}")?;
-    std::fs::set_permissions(&slow_cc, std::fs::Permissions::from_mode(0o755))?;
+    mark_exec_permissions(&slow_cc)?;
     assert!(compile_c_companion(&cc_obj, &tmp, &slow_cc, 40, "c4")?.is_some());
 
     std::fs::remove_dir_all(&tmp)?;
@@ -527,15 +526,31 @@ chmod +x "$OUT"
 exit 0
 "#;
     std::fs::write(&comp, script)?;
-    std::fs::set_permissions(&comp, std::fs::Permissions::from_mode(0o755))?;
+    mark_exec_permissions(&comp)?;
 
     let cobcrun = dir.join("mock-cobcrun.sh");
     let cr_script = r#"#!/bin/sh
 echo "MOD:$1:$2"
 "#;
     std::fs::write(&cobcrun, cr_script)?;
-    std::fs::set_permissions(&cobcrun, std::fs::Permissions::from_mode(0o755))?;
+    mark_exec_permissions(&cobcrun)?;
     Ok((comp, cobcrun))
+}
+
+/// Marks `path` executable (`0o755`) on Unix hosts (no-op on Windows).
+///
+/// # Arguments
+///
+/// * `path` - Script or binary path.
+fn mark_exec_permissions(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// Exercises all Phase 1.3 canary scenarios against the mock compiler and real `cobc` oracle.
@@ -1619,7 +1634,7 @@ fn exercise_cli_dispatch_and_binary() -> Result<()> {
 fn write_exec_script(dir: &Path, name: &str, body: &str) -> Result<PathBuf> {
     let path = dir.join(name);
     std::fs::write(&path, body)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+    mark_exec_permissions(&path)?;
     Ok(path)
 }
 
@@ -2154,14 +2169,14 @@ fn coblang_test_benchmark_subcommand_coverage() -> Result<()> {
         &fake_compiler,
         "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'fake 1.0.0'; exit 0; fi\nout=''\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi; shift; done\nprintf '#!/bin/sh\\necho OK\\n' > \"$out\"\nchmod +x \"$out\"\n",
     )?;
-    std::fs::set_permissions(&fake_compiler, std::fs::Permissions::from_mode(0o755))?;
+    mark_exec_permissions(&fake_compiler)?;
 
     let fake_hf = tmp.join("fake_hyperfine.sh");
     std::fs::write(
         &fake_hf,
         "#!/bin/sh\njf=''\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"--export-json\" ]; then shift; jf=\"$1\"; fi; shift; done\nprintf '{\"results\":[{\"median\":0.005,\"stddev\":0.001,\"memory_bytes\":1048576}]}' > \"$jf\"\n",
     )?;
-    std::fs::set_permissions(&fake_hf, std::fs::Permissions::from_mode(0o755))?;
+    mark_exec_permissions(&fake_hf)?;
 
     let mut out = Vec::new();
     let mut err = Vec::new();
@@ -2221,6 +2236,198 @@ fn coblang_test_benchmark_subcommand_coverage() -> Result<()> {
     ];
     assert_eq!(run_cli(&ok_args, &tmp, &mut out, &mut err), 0);
     assert!(String::from_utf8_lossy(&out).contains("coblang-test benchmark: completed 1 workload"));
+
+    std::fs::remove_dir_all(&tmp)?;
+    Ok(())
+}
+
+/// Exercises Windows MSVC NTSTATUS crash classification and `cl.exe` / `clang-cl.exe` companion C argument generation.
+#[test]
+fn windows_msvc_crash_and_c_companion_helpers() {
+    use coblang_common::{CCompilerFlavor, TargetOsFamily};
+    use coblang_test_runner::process::{
+        build_c_companion_args, classify_process_crash_signal, detect_test_c_compiler_flavor,
+    };
+
+    assert_eq!(classify_process_crash_signal(Some(0), Some(9)), Some(9));
+    assert_eq!(classify_process_crash_signal(None, None), None);
+    assert_eq!(classify_process_crash_signal(Some(0), None), None);
+    for (nt, sig) in [
+        (0xC000_0005_u32, 11),
+        (0xC000_00FD_u32, 11),
+        (0xC000_0409_u32, 6),
+        (0xC000_0135_u32, 6),
+        (0xC000_001D_u32, 4),
+        (0xC000_0094_u32, 8),
+    ] {
+        assert_eq!(
+            classify_process_crash_signal(Some(i32::from_ne_bytes(nt.to_ne_bytes())), None),
+            Some(sig)
+        );
+    }
+
+    assert_eq!(
+        detect_test_c_compiler_flavor(Path::new("C:\\VC\\cl.exe")),
+        CCompilerFlavor::MsvcCl
+    );
+    assert_eq!(
+        detect_test_c_compiler_flavor(Path::new("clang-cl.exe")),
+        CCompilerFlavor::ClangCl
+    );
+    assert_eq!(
+        detect_test_c_compiler_flavor(Path::new("clang")),
+        CCompilerFlavor::PosixCc
+    );
+    assert_eq!(
+        detect_test_c_compiler_flavor(Path::new("")),
+        CCompilerFlavor::PosixCc
+    );
+
+    let dll_spec = CompileCSpec {
+        sources: vec![String::from("helper.c")],
+        shared: true,
+        output: String::from("helper.dll"),
+    };
+    let obj_spec = CompileCSpec {
+        sources: vec![String::from("helper.c")],
+        shared: false,
+        output: String::from("helper.obj"),
+    };
+    let cl_dll = build_c_companion_args(
+        &dll_spec,
+        CCompilerFlavor::MsvcCl,
+        Path::new("C:\\inc"),
+        Some(Path::new("C:\\rt")),
+        TargetOsFamily::Windows,
+    );
+    assert!(cl_dll.iter().any(|a| a == "/LD") && cl_dll.iter().any(|a| a == "coblang_rt.dll.lib"));
+    let cl_dll_no_rt = build_c_companion_args(
+        &dll_spec,
+        CCompilerFlavor::ClangCl,
+        Path::new("C:\\inc"),
+        None,
+        TargetOsFamily::Windows,
+    );
+    assert!(!cl_dll_no_rt.iter().any(|a| a == "/link"));
+    let cl_obj = build_c_companion_args(
+        &obj_spec,
+        CCompilerFlavor::MsvcCl,
+        Path::new("C:\\inc"),
+        None,
+        TargetOsFamily::Windows,
+    );
+    assert!(cl_obj.iter().any(|a| a == "/c") && cl_obj.iter().any(|a| a == "/Fohelper.obj"));
+    let cc_linux = build_c_companion_args(
+        &dll_spec,
+        CCompilerFlavor::PosixCc,
+        Path::new("/inc"),
+        None,
+        TargetOsFamily::Linux,
+    );
+    assert!(!cc_linux.iter().any(|a| a.contains("dynamic_lookup")));
+}
+
+/// Exercises Windows POSIX shell discovery, DLL runtime staging, `.exe` shim lookup, and `.at` preamble/env generation.
+#[test]
+fn windows_shell_driver_staging_and_env_helpers() -> Result<()> {
+    use coblang_common::TargetOsFamily;
+    use coblang_test_runner::shell_driver::{
+        build_sandbox_env_for_os, build_shell_preamble_for_os, detect_runtime_lib_dir_from,
+        resolve_embedded_shims_from, resolve_posix_shell_from, resolve_shim_exec_lines,
+        stage_file_link_or_copy, stage_hardlink_or_copy, stage_runtime_aliases,
+    };
+
+    assert_eq!(
+        resolve_posix_shell_from(Some("/custom/sh"), None, TargetOsFamily::Windows, &|p| {
+            p == Path::new("/custom/sh")
+        }),
+        PathBuf::from("/custom/sh")
+    );
+    assert_eq!(
+        resolve_posix_shell_from(Some(""), None, TargetOsFamily::Windows, &|p| {
+            p == Path::new(r"C:\msys64\usr\bin\sh.exe")
+        }),
+        PathBuf::from(r"C:\msys64\usr\bin\sh.exe")
+    );
+    assert_eq!(
+        resolve_posix_shell_from(
+            Some("/missing"),
+            Some(std::ffi::OsStr::new("/pbin")),
+            TargetOsFamily::Windows,
+            &|p| p == Path::new("/pbin").join("sh.exe"),
+        ),
+        Path::new("/pbin").join("sh.exe")
+    );
+    assert_eq!(
+        resolve_posix_shell_from(
+            None,
+            Some(std::ffi::OsStr::new("/empty")),
+            TargetOsFamily::Windows,
+            &|_| false,
+        ),
+        PathBuf::from("sh.exe")
+    );
+    assert_eq!(
+        resolve_posix_shell_from(None, None, TargetOsFamily::Windows, &|_| false),
+        PathBuf::from("sh.exe")
+    );
+
+    let tmp = std::env::temp_dir().join(format!("coblang-win-tr-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let rt_dir = tmp.join("rt");
+    let sb_dir = tmp.join("sb");
+    std::fs::create_dir_all(&rt_dir)?;
+    std::fs::create_dir_all(&sb_dir)?;
+    std::fs::write(rt_dir.join("coblang_rt.dll"), b"MZ")?;
+    stage_runtime_aliases(&rt_dir, &sb_dir);
+    assert!(sb_dir.join("coblang_rt.dll").is_file() && sb_dir.join("libcob.dll").is_file());
+    stage_hardlink_or_copy(&rt_dir.join("coblang_rt.dll"), &sb_dir.join("hl_copy.dll"));
+    assert!(sb_dir.join("hl_copy.dll").is_file());
+    stage_file_link_or_copy(&tmp.join("nonexistent_src"), &sb_dir.join("sub/fail"));
+    stage_hardlink_or_copy(&tmp.join("nonexistent_src"), &sb_dir.join("sub/fail2"));
+    assert_eq!(
+        detect_runtime_lib_dir_from(None, Some(&rt_dir.join("bin/app.exe")), &tmp),
+        Some(rt_dir.clone())
+    );
+    let rt2 = tmp.join("rt_imp");
+    std::fs::create_dir_all(&rt2)?;
+    std::fs::write(rt2.join("coblang_rt.dll.lib"), b"LIB")?;
+    assert_eq!(
+        detect_runtime_lib_dir_from(None, Some(&rt2.join("bin/app.exe")), &tmp),
+        Some(rt2)
+    );
+
+    std::fs::write(rt_dir.join("cobc-shim.exe"), b"MZ")?;
+    std::fs::write(rt_dir.join("cobcrun-shim.exe"), b"MZ")?;
+    let (c_sh, r_sh) = resolve_shim_exec_lines(&CompilerBackend::CoblangCompiled {
+        compiler_bin: rt_dir.join("coblang.exe"),
+        cobcrun_bin: rt_dir.join("cobcrun-shim.exe"),
+        compile_timeout_ms: 1000,
+    });
+    assert!(c_sh.contains("cobc-shim.exe") && r_sh.contains("cobcrun-shim.exe"));
+    let (ec_sh, _) = resolve_embedded_shims_from(Some(&rt_dir.join("deps/t.exe")));
+    assert!(ec_sh.contains("cobc-shim.exe"));
+
+    let win_env_rt = build_sandbox_env_for_os(
+        &sb_dir,
+        Some(&rt_dir),
+        "C:\\Windows",
+        TargetOsFamily::Windows,
+    );
+    let win_env_no_rt =
+        build_sandbox_env_for_os(&sb_dir, None, "C:\\Windows", TargetOsFamily::Windows);
+    assert!(
+        win_env_rt
+            .iter()
+            .any(|(k, v)| k == "COB_EXE_EXT" && v == ".exe")
+    );
+    assert!(
+        win_env_no_rt
+            .iter()
+            .any(|(k, v)| k == "PATH" && v.contains(';'))
+    );
+    let win_pre = build_shell_preamble_for_os(Path::new("cl.exe"), TargetOsFamily::Windows);
+    assert!(win_pre.contains("COB_ON_WINDOWS='yes'") && win_pre.contains("COB_EXE_EXT='.exe'"));
 
     std::fs::remove_dir_all(&tmp)?;
     Ok(())

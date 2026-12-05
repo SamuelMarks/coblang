@@ -17,6 +17,19 @@ pub mod ratchet;
 /// Clean-room shell-step interpreter for multi-command Autotest bundles.
 pub mod shell_driver;
 
+/// Compile-time [`coblang_common::TargetOsFamily`] of the active test runner host.
+#[cfg(windows)]
+pub(crate) const HOST_OS_FAMILY: coblang_common::TargetOsFamily =
+    coblang_common::TargetOsFamily::Windows;
+/// Compile-time [`coblang_common::TargetOsFamily`] of the active test runner host.
+#[cfg(target_os = "macos")]
+pub(crate) const HOST_OS_FAMILY: coblang_common::TargetOsFamily =
+    coblang_common::TargetOsFamily::MacOs;
+/// Compile-time [`coblang_common::TargetOsFamily`] of the active test runner host.
+#[cfg(all(not(windows), not(target_os = "macos")))]
+pub(crate) const HOST_OS_FAMILY: coblang_common::TargetOsFamily =
+    coblang_common::TargetOsFamily::Linux;
+
 /// Validates that the test runner crate links cleanly with [`coblang_scaffold_driver`].
 ///
 /// # Errors

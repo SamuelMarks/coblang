@@ -47,7 +47,31 @@ export LLVM_SYS_231_PREFIX=/usr/lib/llvm-23
 export TABLEGEN_230_PREFIX=/usr/lib/llvm-23
 ```
 
-> **Note**: `./scripts/check-quality.sh` and `crates/coblang-mlir-ffi/build.rs` automatically detect `/opt/homebrew/opt/llvm@20`, `/opt/homebrew/opt/llvm@23`, `/opt/homebrew/opt/llvm`, `/usr/local/opt/llvm@{20,23}`, and `/usr/lib/llvm-{20,23}` when environment variables are unset. You can also pin a version via Cargo features (`--features llvm-20` or `--features llvm-23`).
+> **Note**: `./scripts/check-quality.sh` (`python scripts/check_quality.py`) and `crates/coblang-mlir-ffi/build.rs` automatically detect `/opt/homebrew/opt/llvm@20`, `/opt/homebrew/opt/llvm@23`, `/opt/homebrew/opt/llvm`, `/usr/local/opt/llvm@{20,23}`, `/usr/lib/llvm-{20,23}`, and Windows `C:\llvm-mlir-{20,23}*` / `C:\Program Files\LLVM` prefixes when environment variables are unset. You can also pin a version via Cargo features (`--features llvm-20` or `--features llvm-23`).
+
+### Windows 10 / 11 MSVC (`x86_64-pc-windows-msvc` & `aarch64-pc-windows-msvc`)
+Prerequisites:
+- **Visual Studio 2022 Build Tools** (or Community/Professional/Enterprise) with **Desktop development with C++** (`cl.exe`, `link.exe` / `lld-link.exe`, and the Windows 10/11 SDK `ucrt` + `um` libraries).
+- **LLVM 20 + MLIR 20** or **LLVM 23 + MLIR 23** compiled with MSVC dynamic CRT (`/MD`, `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL`). `coblang-mlir-ffi` validates `/MD` vs `/MT` CRT linkage automatically before linking.
+
+```powershell
+# Inside "x64 Native Tools Command Prompt / Developer PowerShell for VS 2022" (or ARM64 on Windows 11 ARM):
+python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version 20 --arch x64
+$env:COBLANG_LLVM_VERSION = "20"
+$env:MLIR_SYS_200_PREFIX  = "C:\llvm-mlir-20-x64"
+$env:LLVM_SYS_201_PREFIX  = "C:\llvm-mlir-20-x64"
+$env:TABLEGEN_200_PREFIX  = "C:\llvm-mlir-20-x64"
+
+# Build workspace binaries & coblang_rt.{dll,dll.lib,lib}
+cargo build --workspace --bins --release
+cargo build -p coblang-rt-abi --lib --release
+```
+
+#### Windows MSVC Release SDK Layout (`coblang-<tag>-<target>.zip` & `-pdb.zip`)
+- `bin\coblang.exe`, `bin\cobc-shim.exe`, `bin\cobcrun-shim.exe`, `bin\gcobol-shim.exe`, `bin\coblang-test.exe`, `bin\coblang-bench.exe`, and `bin\coblang_rt.dll`
+- `lib\coblang_rt.dll.lib` (default shared-runtime import library so `.exe` and dynamically loaded `-m` `.dll`s share one unified run-unit state) and `lib\coblang_rt.lib` (standalone `-static` archive)
+- `include\libcob.h`, `include\cblproto.cpy`, `include\cbltypes.cpy`, `include\posix-errno.cpy`, and `share\coblang\copy\xfhfcd*.cpy`
+- Companion `coblang-<tag>-<target>-pdb.zip` containing CodeView `.pdb` debug symbols (`coblang.pdb`, `coblang_rt.pdb`, shim `.pdb`s) for Visual Studio / WinDbg crash-dump symbolication.
 
 ### Building All Compiler, Shim, Runtime, & Test Binaries
 ```bash
@@ -96,8 +120,14 @@ coblang -S -O2 payroll.cbl -o payroll.s
 
 ### Compile Dynamically Loadable Module (`-m`) & Execute via `cobcrun-shim`
 ```bash
+# Linux / macOS (.so / .dylib)
 coblang -m subprog.cob -o subprog.so
 cobcrun-shim -M . SUBPROG arg1 arg2
+```
+```powershell
+# Windows MSVC (PE/COFF .dll + CodeView .pdb)
+coblang.exe -m -O2 -g subprog.cob -o subprog.dll
+cobcrun-shim.exe -M . SUBPROG arg1 arg2
 ```
 
 ### Generate Narrow (`-t`) or Wide (`-T`) Compiler Source & Symbol Listings
@@ -162,8 +192,11 @@ coblang -fsyntax-only -t report_narrow.lst -T report_wide.lst --tlines=60 ledger
 | `-debug`, `-fdebugging-line` | Compile column-7 `'D'` debugging lines and enable runtime bounds/debug checks |
 | `-fcobol-exceptions`, `-fec=<ec>`, `-fno-ec=<ec>` | Enable/disable ISO `EC-*` runtime exception checking globally or per category |
 | `-finternal-ebcdic`, `-fexec-charset=<cs>` | Configure internal EBCDIC (`CP1140`/`CP037`) or execution character set |
-| `-O0`, `-O`, `-O1`, `-O2`, `-O3`, `-Ofast`, `-Os`, `-Oz` | Select MLIR PassManager & LLVM 20 `TargetMachine` optimization pipeline |
-| `-g` | Emit source location / DWARF debug metadata |
+| `-O0`, `-O`, `-O1`, `-O2`, `-O3`, `-Ofast`, `-Os`, `-Oz` | Select MLIR PassManager & LLVM 20/23 `TargetMachine` optimization pipeline |
+| `--target=<triple>` | Target an explicit triple (e.g. `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`) including `LLP64` vs `LP64` layout |
+| `-march=<cpu>`, `-mcpu=<cpu>`, `-mtune=<cpu>` | Select target microarchitecture (`native`, `x86-64`, `x86-64-v2`, `x86-64-v3`, `x86-64-v4`, `apple-m1`, `armv8.2-a`) |
+| `-flto`, `-flto=thin`, `-flto=full`, `-static` | Enable Cross-Language ThinLTO/FatLTO bitcode emission and/or standalone static `coblang_rt` linkage |
+| `-g`, `-gdwarf`, `-gcodeview` | Emit debug info (defaults to CodeView/`.pdb` on `*-windows-msvc` COFF and DWARF v4 on ELF/Mach-O) |
 | `-L <dir>`, `-l <lib>`, `-M <dir>` | Add native linker search directory, link C/system library, or add dynamic module directory |
 
 ---
@@ -174,11 +207,11 @@ Compiled executables and `cobcrun-shim` honor standard clean-room runtime enviro
 
 | Variable | Subsystem | Behavior |
 | :--- | :--- | :--- |
-| `COB_LIBRARY_PATH` | `coblang-dynload` | Colon-separated directory search list for dynamic `CALL` and `cobcrun-shim` module resolution |
-| `COB_PRE_LOAD` | `coblang-dynload` | Pre-load shared library modules at runtime startup (`cob_init`) |
+| `COB_LIBRARY_PATH` | `coblang-dynload` | Platform-aware (`;` on Windows, `:` on Unix, drive-letter-safe `C:\...`) directory search list for dynamic `CALL` and `cobcrun-shim` |
+| `COB_PRE_LOAD` | `coblang-dynload` | Pre-load shared library modules (`.dll`, `.so`, `.dylib`) at runtime startup (`cob_init`) |
 | `COB_CURRENT_DATE` | `coblang-rt-core` | Deterministic date/time override (`YYYY/MM/DD HH:MM:SS` or `YYYYMMDDHHMMSS`) for `ACCEPT ... FROM DATE/TIME` & `FUNCTION CURRENT-DATE` |
-| `COB_COPY_DIR` | `coblang-pp` | Fallback copybook search directory at compile time |
-| `COB_FILE_PATH` | `coblang-fileio` | Base directory prepended to relative `ASSIGN TO` filenames |
+| `COB_COPY_DIR` | `coblang-pp` | Fallback copybook search directory list at compile time (drive-letter-safe `;` / `:`) |
+| `COB_FILE_PATH` | `coblang-fileio` | Drive-letter-safe directory search path prepended to relative `ASSIGN TO` filenames |
 | `DD_<NAME>` / `dd_<name>` / `<NAME>` | `coblang-fileio` | Mainframe JCL-style external file path mapping for `SELECT ... ASSIGN TO <NAME>` |
 | `COB_LS_FIXED` / `COB_LS_NULLS` | `coblang-fileio` | Preserve trailing spaces (`COB_LS_FIXED=1`) or escape binary bytes (`COB_LS_NULLS=1`) in `LINE SEQUENTIAL` files |
 | `COB_SORT_MEMORY` | `coblang-sort` | Maximum in-memory buffer size in bytes before spilling sorted runs to temporary merge files |
@@ -223,6 +256,10 @@ cargo run -p coblang-test-runner --bin coblang-test -- emit-lit --bundle-dir tes
 
 ### Execute All 7 Mandatory Repository Quality Gates
 ```bash
+# Unix (Linux / macOS)
 ./scripts/check-quality.sh
+
+# Windows PowerShell / cross-platform Python
+python scripts/check_quality.py
 ```
-`check-quality.sh` enforces: (1) `cargo fmt --check`, (2) strict workspace `cargo clippy --all-targets -- -D warnings`, (3) `RUSTDOCFLAGS="-D warnings ..."` private-item Rustdoc build, (4) `100%` 5-way documentation coverage verification (`scripts/update-readme-shields.py --metric doc --verify-strict-100 --check`), (5) GPLv3 clean-room & forbidden-crate audit, (6) `100.00%` function, line, and branch coverage via `cargo +nightly llvm-cov --workspace --branch`, and (7) zero-regression `coblang-test --ratchet` across all 2,527 tests.
+`check_quality.py` (invoked by `check-quality.sh`) enforces: (1) `cargo fmt --check`, (2) strict workspace `cargo clippy --all-targets -- -D warnings`, (3) `RUSTDOCFLAGS="-D warnings ..."` private-item Rustdoc build, (4) `100%` 5-way documentation coverage verification (`scripts/update-readme-shields.py --metric doc --verify-strict-100`), (5) workspace member, unified `CoblangError` (`derive_more`), no-upload, & GPLv3 clean-room audit, (6) `100.00%` function, line, and branch coverage via `cargo +nightly llvm-cov --workspace --branch`, and (7) zero-regression `coblang-test --ratchet` across all 2,527 tests.

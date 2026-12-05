@@ -18,12 +18,14 @@ pub mod span;
 
 pub use bounds::{
     CobolExitCode, DigitCount, FileStatusCode, FileStatusKind, IoSlabCapacity, LevelNumber,
-    PackedByteLen, ResourceLimitKind, ScaleFactor, SpeedupRatioCeiling,
+    PackedByteLen, ResourceLimitKind, ScaleFactor, SpeedupRatioCeiling, StackReserveBytes,
 };
 pub use domain::{
-    Capability, CompilationMode, DiagnosticSeverity, Dialect, DriverFlavor, FeatureTag,
-    LlvmPassPipelinePreset, LlvmToolchainVersion, NistModule, OptimizationLevel, SourceFormat,
-    StorageLinkageScope, SuiteId, TestOutcome, TextEncoding,
+    CCompilerFlavor, Capability, CompilationMode, DebugInfoFormat, DiagnosticSeverity, Dialect,
+    DriverFlavor, FeatureTag, LinkerFlavor, LlvmPassPipelinePreset, LlvmToolchainVersion, LtoMode,
+    MsvcCrtLinkage, NistModule, OptimizationLevel, RuntimeLinkStrategy, SourceFormat,
+    StorageLinkageScope, SuiteId, TargetArch, TargetCpuSpec, TargetDataModel, TargetObjectFormat,
+    TargetOsFamily, TestOutcome, TextEncoding,
 };
 pub use error::{CoblangError, Result};
 pub use ids::{

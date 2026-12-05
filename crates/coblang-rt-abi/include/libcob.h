@@ -17,11 +17,19 @@ extern "C" {
 #if defined(_WIN32)
 #define COB_EXT_EXPORT __declspec(dllexport)
 #define COB_EXT_IMPORT __declspec(dllimport)
+#if defined(COBLANG_RT_STATIC)
+#define COB_API
+#elif defined(COBLANG_RT_BUILDING)
+#define COB_API COB_EXT_EXPORT
+#else
+#define COB_API COB_EXT_IMPORT
+#endif
 #define CB_FMT_LLD "%I64d"
 #define CB_FMT_LLU "%I64u"
 #else
 #define COB_EXT_EXPORT
 #define COB_EXT_IMPORT extern
+#define COB_API
 #define CB_FMT_LLD "%lld"
 #define CB_FMT_LLU "%llu"
 #endif
@@ -266,17 +274,27 @@ int cob_call_checked_inner(const char *name, int argc, void *const *argv);
 int cob_finish_exception_check(int call_rc);
 int cob_leave_exception_check(int jmp_code);
 
+#if defined(_WIN32)
+typedef jmp_buf __cob_jmp_buf_t;
+#define __COB_SETJMP(env) setjmp(env)
+#define __COB_LONGJMP(env, code) longjmp((env), (code))
+#else
+typedef sigjmp_buf __cob_jmp_buf_t;
+#define __COB_SETJMP(env) sigsetjmp((env), 1)
+#define __COB_LONGJMP(env, code) siglongjmp((env), (code))
+#endif
+
 __COB_INLINE_API void
 __cob_siglongjmp_bridge(void *env_ptr, int code)
 {
-    siglongjmp(*(sigjmp_buf *)env_ptr, code);
+    __COB_LONGJMP(*(__cob_jmp_buf_t *)env_ptr, code);
 }
 
 __COB_INLINE_API int
 cob_call_with_exception_check(const char *name, const int argc, void **argv)
 {
-    sigjmp_buf env;
-    int jmp_code = sigsetjmp(env, 1);
+    __cob_jmp_buf_t env;
+    int jmp_code = __COB_SETJMP(env);
     if (jmp_code != 0) {
         return cob_leave_exception_check(jmp_code);
     }

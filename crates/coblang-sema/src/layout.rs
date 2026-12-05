@@ -4978,8 +4978,12 @@ fn eval_const_length_of(
     }
     if let Ok(target_canon) = ctx.interner.resolve_canonical(target_sym) {
         let builtin_len = match target_canon {
-            "POINTER" | "PROGRAM-POINTER" | "FUNCTION-POINTER" | "BINARY-DOUBLE"
-            | "SIGNED-LONG" | "UNSIGNED-LONG" | "FLOAT-LONG" => Some(8_i128),
+            "POINTER" | "PROGRAM-POINTER" | "FUNCTION-POINTER" | "BINARY-DOUBLE" | "FLOAT-LONG" => {
+                Some(8_i128)
+            }
+            "SIGNED-LONG" | "UNSIGNED-LONG" | "BINARY-C-LONG" => {
+                Some(i128::from(ctx.dialect.data_model.c_long_byte_width()))
+            }
             "BINARY-LONG" | "SIGNED-INT" | "UNSIGNED-INT" | "FLOAT-SHORT" => Some(4_i128),
             "BINARY-SHORT" | "SIGNED-SHORT" | "UNSIGNED-SHORT" => Some(2_i128),
             "BINARY-CHAR" => Some(1_i128),

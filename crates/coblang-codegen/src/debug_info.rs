@@ -10,7 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::ptr;
 
-use coblang_common::{OptimizationLevel, ProgramUnitId, Result, SourceSpan};
+use coblang_common::{
+    CoblangError, DebugInfoFormat, OptimizationLevel, ProgramUnitId, Result, SourceSpan,
+    TargetObjectFormat,
+};
 use coblang_diag::{SourceMap, SymbolInterner};
 use coblang_dynload::{SymbolMangleStyle, mangle_program_symbol};
 use coblang_hir::{HirDataItem, HirModule, HirProgram, HirStorageSection, HirType, Signedness};
@@ -143,6 +146,46 @@ pub struct DwarfCompileUnitSpec {
     pub global_variables: Vec<DwarfGlobalVarSpec>,
 }
 
+/// Configuration selecting DWARF v4 vs Microsoft `CodeView`/PDB debug metadata emission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugInfoEmissionConfig {
+    /// Requested [`DebugInfoFormat`] (`None`, `DwarfV4`, or `CodeViewPdb`).
+    pub format: DebugInfoFormat,
+    /// Active target triple string used for diagnostics and default format selection.
+    pub target_triple: String,
+}
+
+impl DebugInfoEmissionConfig {
+    /// Constructs a [`DebugInfoEmissionConfig`] choosing `CodeViewPdb` for COFF triples and `DwarfV4` for ELF/Mach-O.
+    ///
+    /// # Arguments
+    ///
+    /// * `target_triple` - Target triple string (e.g. `"x86_64-pc-windows-msvc"`).
+    #[must_use]
+    pub fn for_target_triple(target_triple: &str) -> Self {
+        let obj_fmt = TargetObjectFormat::from_target_triple(target_triple);
+        Self {
+            format: DebugInfoFormat::default_for_object_format(obj_fmt),
+            target_triple: String::from(target_triple),
+        }
+    }
+}
+
+/// Normalizes debug `DIFile` path separators (`'/'` -> `'\\'` under `CodeViewPdb` when slashes are present).
+///
+/// # Arguments
+///
+/// * `raw_path` - Source directory or filename string.
+/// * `format` - Active [`DebugInfoFormat`].
+#[must_use]
+pub fn normalize_debug_path_for_format(raw_path: &str, format: DebugInfoFormat) -> String {
+    if format == DebugInfoFormat::CodeViewPdb && raw_path.contains('/') {
+        raw_path.replace('/', "\\")
+    } else {
+        String::from(raw_path)
+    }
+}
+
 /// RAII wrapper ensuring `LLVMDisposeDIBuilder` always executes even on early return.
 struct OwnedDiBuilder {
     /// Non-null `LLVMDIBuilderRef` tied to an `LLVMModuleRef`.
@@ -269,25 +312,110 @@ pub fn emit_dwarf_debug_info(
     spec: &DwarfCompileUnitSpec,
 ) -> Result<()> {
     let (ctx, raw_mod) = llvm_mod.raw_parts();
-
     #[expect(
         unsafe_code,
-        reason = "Audited LLVM 20 `LLVMDIBuilder` DWARF metadata emission and `LLVMVerifyModule` verification."
+        reason = "Audited LLVM 20/23 `LLVMDIBuilder` DWARF metadata emission and `LLVMVerifyModule` verification."
     )]
-    // SAFETY: `ctx` and `raw_mod` are live non-null handles owned exclusively by `llvm_mod`;
-    // `OwnedDiBuilder` disposes the `LLVMDIBuilderRef` after `LLVMDIBuilderFinalize`, and all byte slices
-    // passed with explicit `(ptr, len)` outlive their immediate FFI builder calls.
+    // SAFETY: `ctx` and `raw_mod` are live non-null handles owned exclusively by `llvm_mod`.
     unsafe {
-        ensure_dwarf_module_flags(ctx, raw_mod);
+        populate_di_builder_metadata(ctx, raw_mod, spec, DebugInfoFormat::DwarfV4);
+        if let Some(detail) = verify_llvm_module_raw(raw_mod) {
+            return Err(CoblangError::CodegenTarget {
+                triple: String::from("<dwarf-verify>"),
+                message: detail,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Emits format-aware debug metadata (`DwarfV4` or `CodeViewPdb`, or no-op for `None`) into `llvm_mod`.
+///
+/// When `config.format == DebugInfoFormat::CodeViewPdb`, attaches `"CodeView" = 1` module flags so
+/// `LLVMTargetMachineEmitToMemoryBuffer` lowers `DICompileUnit`, `DISubprogram`, `DILocalVariable`,
+/// and `DIGlobalVariableExpression` records into `.debug$S` and `.debug$T` COFF subsections for PDB linking.
+///
+/// # Arguments
+///
+/// * `llvm_mod` - Translated [`OwnedLlvmModule`] to instrument in place.
+/// * `spec` - Complete [`DwarfCompileUnitSpec`] describing programs and data items.
+/// * `config` - Target [`DebugInfoEmissionConfig`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::DebugInfoEmission`] if `LLVMVerifyModule` detects malformed debug metadata.
+pub fn emit_debug_info_for_format(
+    llvm_mod: &OwnedLlvmModule,
+    spec: &DwarfCompileUnitSpec,
+    config: &DebugInfoEmissionConfig,
+) -> Result<()> {
+    if config.format == DebugInfoFormat::None {
+        return Ok(());
+    }
+    let (ctx, raw_mod) = llvm_mod.raw_parts();
+    #[expect(
+        unsafe_code,
+        reason = "Audited format-aware DWARF v4 / `CodeView` metadata synthesis and `LLVMVerifyModule` check."
+    )]
+    // SAFETY: `ctx` and `raw_mod` are live non-null handles owned exclusively by `llvm_mod`.
+    unsafe {
+        populate_di_builder_metadata(ctx, raw_mod, spec, config.format);
+        if let Some(detail) = verify_llvm_module_raw(raw_mod) {
+            let label = if config.format == DebugInfoFormat::CodeViewPdb {
+                "CodeView-PDB"
+            } else {
+                "DWARF-v4"
+            };
+            return Err(CoblangError::DebugInfoEmission {
+                format: label,
+                target_triple: config.target_triple.clone(),
+                message: detail,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Populates `DICompileUnit`, `DIGlobalVariableExpression`, `DISubprogram`, and `DILocalVariable` records.
+///
+/// # Arguments
+///
+/// * `ctx` - Owning `LLVMContextRef`.
+/// * `raw_mod` - Target `LLVMModuleRef`.
+/// * `spec` - [`DwarfCompileUnitSpec`] descriptor.
+/// * `format` - Active [`DebugInfoFormat`] (`DwarfV4` or `CodeViewPdb`).
+///
+/// # Safety
+///
+/// `ctx` and `raw_mod` must be valid, non-null handles belonging to the same live LLVM context.
+#[expect(
+    unsafe_code,
+    reason = "Audited `LLVMDIBuilder` metadata population shared across DWARF v4 and `CodeView`/PDB."
+)]
+unsafe fn populate_di_builder_metadata(
+    ctx: LLVMContextRef,
+    raw_mod: LLVMModuleRef,
+    spec: &DwarfCompileUnitSpec,
+    format: DebugInfoFormat,
+) {
+    let norm_file = normalize_debug_path_for_format(&spec.source_filename, format);
+    let norm_dir = normalize_debug_path_for_format(&spec.source_directory, format);
+    // SAFETY: `ctx` and `raw_mod` are valid handles; `OwnedDiBuilder` disposes `dib` after `LLVMDIBuilderFinalize`.
+    unsafe {
+        if format == DebugInfoFormat::CodeViewPdb {
+            ensure_codeview_module_flags(ctx, raw_mod);
+        } else {
+            ensure_dwarf_module_flags(ctx, raw_mod);
+        }
         let dib = OwnedDiBuilder {
             raw: LLVMCreateDIBuilder(raw_mod),
         };
         let di_file = LLVMDIBuilderCreateFile(
             dib.raw,
-            spec.source_filename.as_ptr().cast(),
-            spec.source_filename.len(),
-            spec.source_directory.as_ptr().cast(),
-            spec.source_directory.len(),
+            norm_file.as_ptr().cast(),
+            norm_file.len(),
+            norm_dir.as_ptr().cast(),
+            norm_dir.len(),
         );
         let cu_md = LLVMDIBuilderCreateCompileUnit(
             dib.raw,
@@ -339,7 +467,39 @@ pub fn emit_dwarf_debug_info(
         }
 
         LLVMDIBuilderFinalize(dib.raw);
-        verify_llvm_module_after_debug(raw_mod)
+    }
+}
+
+/// Ensures `"CodeView"` (`1`) and `"Debug Info Version"` (`3`) module flags exist on `raw_mod` for PDB generation.
+///
+/// # Arguments
+///
+/// * `ctx` - Owning `LLVMContextRef`.
+/// * `raw_mod` - Target `LLVMModuleRef`.
+///
+/// # Safety
+///
+/// `ctx` and `raw_mod` must be valid, non-null handles belonging to the same live LLVM context.
+#[expect(
+    unsafe_code,
+    reason = "Audited `LLVMAddModuleFlag` setup for Microsoft `CodeView`/PDB metadata."
+)]
+unsafe fn ensure_codeview_module_flags(ctx: LLVMContextRef, raw_mod: LLVMModuleRef) {
+    // SAFETY: Caller guarantees `ctx` and `raw_mod` are valid and belong to the same LLVM context.
+    unsafe {
+        let i32_ty = LLVMInt32TypeInContext(ctx);
+        let cv_key = "CodeView";
+        if LLVMGetModuleFlag(raw_mod, cv_key.as_ptr().cast(), cv_key.len()).is_null() {
+            let cv_enabled = LLVMValueAsMetadata(LLVMConstInt(i32_ty, 1, 0));
+            LLVMAddModuleFlag(
+                raw_mod,
+                LLVMModuleFlagBehavior::LLVMModuleFlagBehaviorWarning,
+                cv_key.as_ptr().cast(),
+                cv_key.len(),
+                cv_enabled,
+            );
+        }
+        ensure_debug_info_version_flag(ctx, raw_mod);
     }
 }
 
@@ -373,7 +533,29 @@ unsafe fn ensure_dwarf_module_flags(ctx: LLVMContextRef, raw_mod: LLVMModuleRef)
             );
         }
 
+        ensure_debug_info_version_flag(ctx, raw_mod);
+    }
+}
+
+/// Ensures `"Debug Info Version"` (`LLVMDebugMetadataVersion()`) exists on `raw_mod`.
+///
+/// # Arguments
+///
+/// * `ctx` - Owning `LLVMContextRef`.
+/// * `raw_mod` - Target `LLVMModuleRef`.
+///
+/// # Safety
+///
+/// `ctx` and `raw_mod` must be valid, non-null handles belonging to the same live LLVM context.
+#[expect(
+    unsafe_code,
+    reason = "Audited `LLVMAddModuleFlag` setup for `Debug Info Version`."
+)]
+unsafe fn ensure_debug_info_version_flag(ctx: LLVMContextRef, raw_mod: LLVMModuleRef) {
+    // SAFETY: Caller guarantees `ctx` and `raw_mod` are valid and belong to the same LLVM context.
+    unsafe {
         if LLVMGetModuleDebugMetadataVersion(raw_mod) == 0 {
+            let i32_ty = LLVMInt32TypeInContext(ctx);
             let dbg_ver = u64::from(LLVMDebugMetadataVersion());
             let dbg_md = LLVMValueAsMetadata(LLVMConstInt(i32_ty, dbg_ver, 0));
             let ver_key = "Debug Info Version";
@@ -764,24 +946,20 @@ unsafe fn build_dwarf_type(
     }
 }
 
-/// Runs `LLVMVerifyModule` after DWARF finalization to guarantee structural IR validity.
+/// Runs `LLVMVerifyModule` after debug metadata finalization, returning `Some(detail)` on malformed IR.
 ///
 /// # Arguments
 ///
 /// * `raw_mod` - Finalized `LLVMModuleRef`.
-///
-/// # Errors
-///
-/// Returns [`coblang_common::CoblangError::CodegenTarget`] if `LLVMVerifyModule` reports broken IR/DWARF metadata.
 ///
 /// # Safety
 ///
 /// `raw_mod` must be a valid, non-null `LLVMModuleRef`.
 #[expect(
     unsafe_code,
-    reason = "Audited `LLVMVerifyModule` post-DWARF validation."
+    reason = "Audited `LLVMVerifyModule` post-debug validation."
 )]
-unsafe fn verify_llvm_module_after_debug(raw_mod: LLVMModuleRef) -> Result<()> {
+unsafe fn verify_llvm_module_raw(raw_mod: LLVMModuleRef) -> Option<String> {
     // SAFETY: `raw_mod` is a valid `LLVMModuleRef`; `err_ptr` is consumed and disposed by `consume_llvm_error_message`.
     unsafe {
         let mut err_ptr: *mut core::ffi::c_char = ptr::null_mut();
@@ -792,12 +970,9 @@ unsafe fn verify_llvm_module_after_debug(raw_mod: LLVMModuleRef) -> Result<()> {
         );
         let detail = crate::llvm_bridge::consume_llvm_error_message(err_ptr);
         if failed != 0 {
-            return Err(coblang_common::CoblangError::CodegenTarget {
-                triple: String::from("<dwarf-verify>"),
-                message: detail,
-            });
+            return Some(detail);
         }
-        Ok(())
+        None
     }
 }
 

@@ -61,8 +61,8 @@ static int __cob_stacktrace_enabled(void) {
     if ((e[0] == '0' && e[1] == '\0') ||
         ((e[0] == 'n' || e[0] == 'N') && e[1] == '\0') ||
         ((e[0] == 'n' || e[0] == 'N') && (e[1] == 'o' || e[1] == 'O') && e[2] == '\0') ||
-        (strcasecmp(e, "false") == 0) ||
-        (strcasecmp(e, "off") == 0)) {
+        (__COB_STRCASECMP(e, "false") == 0) ||
+        (__COB_STRCASECMP(e, "off") == 0)) {
         return 0;
     }
     return 1;
@@ -124,13 +124,32 @@ static void __coblang_sigterm_handler(int sig) {
             pos = __cob_buf_puts(out, sizeof(out), pos, "\n");
         }
     }
-    ssize_t wr = write(2, out, pos);
-    (void)wr;
+    __COB_STDERR_WRITE(out, pos);
     _exit(128 + sig);
 }
 
+#ifdef _WIN32
+static BOOL WINAPI __coblang_console_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT ||
+        ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+        __coblang_sigterm_handler(SIGTERM);
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
+
 static void __coblang_sigterm_init(void) {
-#ifdef __APPLE__
+#if defined(_WIN32)
+    int c = __argc < 16 ? __argc : 16;
+    if (__argv) {
+        for (int i = 0; i < c; ++i) {
+            const char *s = __argv[i] ? __argv[i] : "";
+            __cob_copy_slice(__cob_sig_argv[i], sizeof(__cob_sig_argv[i]), s, strlen(s));
+        }
+        __cob_sig_argc = c;
+    }
+#elif defined(__APPLE__)
     int *p_argc = _NSGetArgc();
     char ***p_argv = _NSGetArgv();
     if (p_argc && p_argv && *p_argv) {
@@ -163,6 +182,9 @@ static void __coblang_sigterm_init(void) {
     const char *reg = getenv("COB_SIGNAL_REGIME");
     if (!reg || strcmp(reg, "2") != 0) {
         signal(SIGTERM, __coblang_sigterm_handler);
+#ifdef _WIN32
+        SetConsoleCtrlHandler(__coblang_console_ctrl_handler, TRUE);
+#endif
     }
 }
 
@@ -258,7 +280,14 @@ int32_t coblang_rt_m13_debug_prepare(
     }
     static __cob_real_dbg_prep_t real_fn = 0;
     if (!real_fn) {
+#ifdef _WIN32
+        HMODULE rt_mod = GetModuleHandleW(L"coblang_rt.dll");
+        if (rt_mod) {
+            real_fn = (__cob_real_dbg_prep_t)(void *)GetProcAddress(rt_mod, "coblang_rt_m13_debug_prepare");
+        }
+#else
         real_fn = (__cob_real_dbg_prep_t)dlsym(RTLD_NEXT, "coblang_rt_m13_debug_prepare");
+#endif
     }
     return real_fn ? real_fn(di, dil, ln, nm, nml, op, s1, s2, s3, ct, ctl) : 0;
 }

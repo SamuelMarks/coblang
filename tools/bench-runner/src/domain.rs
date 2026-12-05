@@ -1,6 +1,6 @@
 //! Strongly-typed domain newtypes, compiler slot enums, and telemetry records for `coblang-bench`.
 
-use coblang_common::{CoblangError, Result, SpeedupRatioCeiling};
+use coblang_common::{CoblangError, Result, SpeedupRatioCeiling, TargetOsFamily};
 
 /// Maximum permitted `--warmup` count to keep benchmark runs bounded.
 pub const MAX_WARMUP_RUNS: u32 = 1_000;
@@ -476,12 +476,24 @@ impl GnuOracleKind {
         }
     }
 
-    /// Returns the sandbox output executable filename for this GNU compiler.
+    /// Returns the sandbox output executable filename for this GNU compiler on the active host OS.
     #[must_use]
     pub const fn exe_name(self) -> &'static str {
-        match self {
-            Self::Cobc => "cobc_o2_bin",
-            Self::Gcobol => "gcobol_o2_bin",
+        self.exe_name_for_os(crate::HOST_OS_FAMILY)
+    }
+
+    /// Returns the sandbox output executable filename for `host_os` (`.exe` suffix on Windows).
+    ///
+    /// # Arguments
+    ///
+    /// * `host_os` - Target [`TargetOsFamily`].
+    #[must_use]
+    pub const fn exe_name_for_os(self, host_os: TargetOsFamily) -> &'static str {
+        match (self, host_os) {
+            (Self::Cobc, TargetOsFamily::Windows) => "cobc_o2_bin.exe",
+            (Self::Cobc, _) => "cobc_o2_bin",
+            (Self::Gcobol, TargetOsFamily::Windows) => "gcobol_o2_bin.exe",
+            (Self::Gcobol, _) => "gcobol_o2_bin",
         }
     }
 
@@ -549,12 +561,24 @@ impl CoblangOptSlot {
         }
     }
 
-    /// Returns the sandbox output executable filename for this `coblang` slot.
+    /// Returns the sandbox output executable filename for this `coblang` slot on the active host OS.
     #[must_use]
     pub const fn exe_name(self) -> &'static str {
-        match self {
-            Self::O2 => "coblang_o2_bin",
-            Self::O3 => "coblang_o3_bin",
+        self.exe_name_for_os(crate::HOST_OS_FAMILY)
+    }
+
+    /// Returns the sandbox output executable filename for `host_os` (`.exe` suffix on Windows).
+    ///
+    /// # Arguments
+    ///
+    /// * `host_os` - Target [`TargetOsFamily`].
+    #[must_use]
+    pub const fn exe_name_for_os(self, host_os: TargetOsFamily) -> &'static str {
+        match (self, host_os) {
+            (Self::O2, TargetOsFamily::Windows) => "coblang_o2_bin.exe",
+            (Self::O2, _) => "coblang_o2_bin",
+            (Self::O3, TargetOsFamily::Windows) => "coblang_o3_bin.exe",
+            (Self::O3, _) => "coblang_o3_bin",
         }
     }
 

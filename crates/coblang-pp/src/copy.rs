@@ -849,7 +849,34 @@ fn apply_rules_preserving_nested_replacing(
     out
 }
 
-/// Appends `COB_COPY_DIR` entries onto `bases`, treating empty `:` segments as `caller_dir`.
+/// Splits `COB_COPY_DIR` on `;` and non-drive-letter `:`, preserving empty segments (`caller_dir`).
+///
+/// # Arguments
+///
+/// * `raw` - Non-empty raw `COB_COPY_DIR` string.
+#[must_use]
+pub fn split_cob_copy_dir_segments(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let is_drive_colon = ch == ':'
+            && cur.len() == 1
+            && cur.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && chars
+                .peek()
+                .is_some_and(|&next_ch| next_ch == '/' || next_ch == '\\');
+        if ch == ';' || (ch == ':' && !is_drive_colon) {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// Appends `COB_COPY_DIR` entries onto `bases`, treating empty `:` / `;` segments as `caller_dir`.
 ///
 /// # Arguments
 ///
@@ -869,11 +896,11 @@ fn push_cob_copy_dir_bases(
     if env_dirs.is_empty() {
         return;
     }
-    for entry in env_dirs.split(':') {
+    for entry in split_cob_copy_dir_segments(env_dirs) {
         let root = if entry.is_empty() {
             caller_dir.to_path_buf()
         } else {
-            let p = Path::new(entry);
+            let p = Path::new(&entry);
             if p.is_relative() {
                 caller_dir.join(p)
             } else {

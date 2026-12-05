@@ -177,6 +177,42 @@ impl RandomAccessStream for File {
     }
 }
 
+/// Selects Win32 NTFS kernel cache flags (`FILE_FLAG_SEQUENTIAL_SCAN` vs `FILE_FLAG_RANDOM_ACCESS`) for `request`.
+///
+/// # Arguments
+///
+/// * `request` - Low-level [`StorageOpenRequest`] disposition.
+#[must_use]
+pub const fn ntfs_cache_flags_for_request(request: StorageOpenRequest) -> u32 {
+    /// `FILE_FLAG_SEQUENTIAL_SCAN` (`0x0800_0000`).
+    const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+    /// `FILE_FLAG_RANDOM_ACCESS` (`0x1000_0000`).
+    const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+    match request {
+        StorageOpenRequest::ReadOnly
+        | StorageOpenRequest::CreateTruncateWrite
+        | StorageOpenRequest::AppendExisting
+        | StorageOpenRequest::AppendCreate => FILE_FLAG_SEQUENTIAL_SCAN,
+        StorageOpenRequest::CreateTruncateReadWrite
+        | StorageOpenRequest::ReadWriteExisting
+        | StorageOpenRequest::ReadWriteCreate => FILE_FLAG_RANDOM_ACCESS,
+    }
+}
+
+/// Selects Win32 `dwShareMode` flags (`0` exclusive, `0x05` read+delete, `0x07` read+write+delete) for `sharing`.
+///
+/// # Arguments
+///
+/// * `sharing` - COBOL [`crate::types::LockSharingMode`] policy.
+#[must_use]
+pub const fn win32_share_mode_for_sharing(sharing: crate::types::LockSharingMode) -> u32 {
+    match sharing {
+        crate::types::LockSharingMode::NoOther => 0,
+        crate::types::LockSharingMode::ReadOnly => 0x05,
+        crate::types::LockSharingMode::AllOther => 0x07,
+    }
+}
+
 /// Native POSIX / host OS filesystem backend backed by [`std::fs::File`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OsFileSystem;
@@ -237,6 +273,11 @@ impl StorageBackend for OsFileSystem {
             StorageOpenRequest::AppendCreate => {
                 opts.write(true).create(true).append(true);
             }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            opts.custom_flags(ntfs_cache_flags_for_request(request));
         }
         let file = opts.open(path).map_err(CoblangError::Io)?;
         Ok(Box::new(file))

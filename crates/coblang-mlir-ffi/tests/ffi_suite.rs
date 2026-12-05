@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::ptr;
 
-use coblang_common::{CoblangError, LlvmToolchainVersion, Result};
+use coblang_common::{CoblangError, LlvmToolchainVersion, MsvcCrtLinkage, Result, TargetOsFamily};
 use coblang_mlir_ffi::dialect::arith::CmpiPredicate;
 use coblang_mlir_ffi::dialect::llvm::attributes::{Linkage, linkage};
 use coblang_mlir_ffi::dialect::llvm::{AllocaOptions, LoadStoreOptions};
@@ -22,9 +22,11 @@ use coblang_mlir_ffi::ir::{
 use coblang_mlir_ffi::mlir_c::{MlirLogicalResult, MlirStringRef};
 use coblang_mlir_ffi::pass::{PassManager, conversion, transform};
 use coblang_mlir_ffi::toolchain_config::{
-    LlvmLinkMode, ToolchainEnvInputs, candidate_llvm_config_paths, cxx_stdlib_link_name,
-    parse_shared_library_stem, parse_static_archive_stem, parse_system_lib_tokens,
-    resolve_requested_version, validate_probed_version,
+    LlvmLinkMode, ToolchainEnvInputs, candidate_llvm_config_paths,
+    candidate_llvm_config_paths_for_os, classify_llvm_link_mode, cxx_stdlib_link_name,
+    parse_shared_library_stem, parse_static_archive_stem, parse_system_lib_directives,
+    parse_system_lib_tokens, resolve_requested_version, split_cross_platform_path,
+    tokenize_llvm_config_words, validate_probed_version, verify_msvc_crt_compatibility,
 };
 use coblang_mlir_ffi::utility::{
     register_all_dialects, register_all_llvm_translations, register_all_passes,
@@ -1030,6 +1032,198 @@ fn llvm_pass_builder_and_error_handling_c_api_coverage() {
         LLVMDisposeErrorMessage(bad_msg);
 
         LLVMDisposePassBuilderOptions(opts);
+        LLVMDisposeModule(module);
+        LLVMContextDispose(ctx);
+    }
+}
+
+/// Covers MSVC `toolchain_config` helpers (`candidate_llvm_config_paths_for_os` and `classify_llvm_link_mode`).
+#[test]
+fn toolchain_config_msvc_and_quoted_paths_coverage() {
+    let win_inputs = ToolchainEnvInputs {
+        mlir_200_prefix: Some(PathBuf::from("C:/custom-llvm-20")),
+        mlir_230_prefix: Some(PathBuf::from("C:/custom-llvm-23")),
+        ..ToolchainEnvInputs::default()
+    };
+    let win_all = candidate_llvm_config_paths_for_os(&win_inputs, None, TargetOsFamily::Windows);
+    assert!(win_all.iter().any(|p| p.ends_with("llvm-config.exe")));
+    let unix_all = candidate_llvm_config_paths_for_os(&win_inputs, None, TargetOsFamily::Linux);
+    assert!(unix_all.iter().any(|p| p.ends_with("llvm-config")));
+
+    assert_eq!(
+        classify_llvm_link_mode(true, false, "debug", "macos", &["MLIRIR.lib"]),
+        LlvmLinkMode::Shared
+    );
+    assert_eq!(
+        classify_llvm_link_mode(
+            false,
+            false,
+            "debug",
+            "macos",
+            &["libMLIR.dylib", "libLLVM.dylib", "libMLIRCAPIIR.a"],
+        ),
+        LlvmLinkMode::CapiStaticPlusShared
+    );
+    assert_eq!(
+        classify_llvm_link_mode(false, false, "debug", "linux", &["libMLIR.a"]),
+        LlvmLinkMode::Static
+    );
+    assert_eq!(
+        classify_llvm_link_mode(false, false, "debug", "macos", &["libMLIR.a"]),
+        LlvmLinkMode::Static
+    );
+    assert_eq!(
+        classify_llvm_link_mode(false, false, "debug", "macos", &["libMLIR.dylib"]),
+        LlvmLinkMode::Shared
+    );
+    assert_eq!(
+        classify_llvm_link_mode(
+            false,
+            false,
+            "debug",
+            "macos",
+            &["libMLIR.dylib", "libLLVM.dylib"],
+        ),
+        LlvmLinkMode::Shared
+    );
+    assert_eq!(
+        classify_llvm_link_mode(
+            false,
+            true,
+            "debug",
+            "macos",
+            &["libMLIR.dylib", "libLLVM.dylib", "libMLIRCAPIIR.a"],
+        ),
+        LlvmLinkMode::Static
+    );
+    assert_eq!(
+        classify_llvm_link_mode(false, false, "release", "windows", &["MLIRIR.lib"]),
+        LlvmLinkMode::Static
+    );
+    assert_eq!(
+        classify_llvm_link_mode(false, false, "release", "windows", &["LLVM-C.dll"]),
+        LlvmLinkMode::Shared
+    );
+}
+
+/// Covers quote-aware Windows `--system-libs` parsing and `/MD` vs `/MT` CRT validation.
+#[test]
+fn toolchain_config_quoted_paths_and_crt_coverage() -> Result<()> {
+    assert_eq!(split_cross_platform_path("psapi.lib"), (None, "psapi.lib"));
+    assert_eq!(split_cross_platform_path("/libfoo.a"), (None, "libfoo.a"));
+    assert_eq!(
+        split_cross_platform_path(r"C:\DIA SDK\lib\amd64\diaguids.lib"),
+        (Some(r"C:\DIA SDK\lib\amd64"), "diaguids.lib")
+    );
+
+    let win_sys = r#"-Wl,-unused -L -L/opt/z /LIBPATH:C:\vcpkg\lib -LIBPATH:C:\vcpkg\lib -LIBPATH:D:\sdk\lib "C:\Program Files (x86)\DIA SDK\lib\amd64\diaguids.lib" "C:\Program Files (x86)\DIA SDK\lib\amd64\ole32.lib" psapi.lib -ladvapi32"#;
+    let parsed = parse_system_lib_directives(win_sys);
+    assert_eq!(
+        parsed.link_libs,
+        vec!["diaguids", "ole32", "psapi", "advapi32"]
+    );
+    assert_eq!(parsed.search_dirs.len(), 4);
+    assert_eq!(tokenize_llvm_config_words("   ").len(), 0);
+
+    assert_eq!(
+        verify_msvc_crt_compatibility("gnu", false, "-std=c++17", "/usr/lib")?,
+        MsvcCrtLinkage::DynamicMd
+    );
+    assert_eq!(
+        verify_msvc_crt_compatibility("gnu", true, "-std=c++17", "/usr/lib")?,
+        MsvcCrtLinkage::StaticMt
+    );
+    assert_eq!(
+        verify_msvc_crt_compatibility("msvc", false, "/EHsc /MD /O2", r"C:\llvm\lib")?,
+        MsvcCrtLinkage::DynamicMd
+    );
+    assert_eq!(
+        verify_msvc_crt_compatibility("msvc", true, "/EHsc -MTd /Od", r"C:\llvm\lib")?,
+        MsvcCrtLinkage::StaticMt
+    );
+    assert!(matches!(
+        verify_msvc_crt_compatibility("msvc", false, "/EHsc /MT", r"C:\llvm\lib"),
+        Err(CoblangError::CrtLinkageMismatch { .. })
+    ));
+    assert!(matches!(
+        verify_msvc_crt_compatibility("msvc", true, "/EHsc -MDd", r"C:\llvm\lib"),
+        Err(CoblangError::CrtLinkageMismatch { .. })
+    ));
+    Ok(())
+}
+
+/// Exercises PE/COFF `DLLStorageClass`, `dso_local`, `Comdat`, host CPU queries, and `BitWriter` C-API bindings.
+#[test]
+fn llvm_coff_comdat_cpu_and_bitwriter_c_api_coverage() {
+    use std::ffi::CStr;
+
+    use coblang_mlir_ffi::llvm_c::bit_writer::LLVMWriteBitcodeToMemoryBuffer;
+    use coblang_mlir_ffi::llvm_c::comdat::{
+        LLVMComdatSelectionKind, LLVMGetComdat, LLVMGetComdatSelectionKind, LLVMGetOrInsertComdat,
+        LLVMSetComdat, LLVMSetComdatSelectionKind,
+    };
+    use coblang_mlir_ffi::llvm_c::core::{
+        LLVMAddGlobal, LLVMContextCreate, LLVMContextDispose, LLVMDisposeMemoryBuffer,
+        LLVMDisposeMessage, LLVMDisposeModule, LLVMGetBufferSize, LLVMGetBufferStart,
+        LLVMGetDLLStorageClass, LLVMGetUnnamedAddress, LLVMInt32TypeInContext,
+        LLVMIsGlobalConstant, LLVMModuleCreateWithNameInContext, LLVMSetDLLStorageClass,
+        LLVMSetGlobalConstant, LLVMSetUnnamedAddress, coblang_llvm_is_dso_local,
+        coblang_llvm_set_dso_local,
+    };
+    use coblang_mlir_ffi::llvm_c::target_machine::{LLVMGetHostCPUFeatures, LLVMGetHostCPUName};
+    use coblang_mlir_ffi::llvm_c::{LLVMDLLStorageClass, LLVMUnnamedAddr};
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited FFI test exercising `<llvm-c/Comdat.h>`, `<llvm-c/BitWriter.h>`, and COFF storage classes."
+    )]
+    // SAFETY: Isolated LLVMContext/LLVMModule handles and LLVM-allocated strings/buffers are disposed before return.
+    unsafe {
+        let cpu_raw = LLVMGetHostCPUName();
+        assert_ne!(CStr::from_ptr(cpu_raw).to_bytes(), b"");
+        LLVMDisposeMessage(cpu_raw);
+
+        let feat_raw = LLVMGetHostCPUFeatures();
+        let _ = CStr::from_ptr(feat_raw).to_bytes();
+        LLVMDisposeMessage(feat_raw);
+
+        let ctx = LLVMContextCreate();
+        let module = LLVMModuleCreateWithNameInContext(c"coff_test".as_ptr(), ctx);
+        let i32_ty = LLVMInt32TypeInContext(ctx);
+        let g = LLVMAddGlobal(module, i32_ty, c"__cobol_const_0".as_ptr());
+
+        LLVMSetDLLStorageClass(g, LLVMDLLStorageClass::LLVMDLLExportStorageClass);
+        assert_eq!(
+            LLVMGetDLLStorageClass(g),
+            LLVMDLLStorageClass::LLVMDLLExportStorageClass
+        );
+        coblang_llvm_set_dso_local(g, 1);
+        assert_ne!(coblang_llvm_is_dso_local(g), 0);
+        coblang_llvm_set_dso_local(g, 0);
+        assert_eq!(coblang_llvm_is_dso_local(g), 0);
+        LLVMSetGlobalConstant(g, 1);
+        assert_ne!(LLVMIsGlobalConstant(g), 0);
+        LLVMSetUnnamedAddress(g, LLVMUnnamedAddr::LLVMGlobalUnnamedAddr);
+        assert_eq!(
+            LLVMGetUnnamedAddress(g),
+            LLVMUnnamedAddr::LLVMGlobalUnnamedAddr
+        );
+
+        let comdat = LLVMGetOrInsertComdat(module, c"__cobol_const_0".as_ptr());
+        LLVMSetComdatSelectionKind(comdat, LLVMComdatSelectionKind::LLVMComdatSelectionKindAny);
+        assert_eq!(
+            LLVMGetComdatSelectionKind(comdat),
+            LLVMComdatSelectionKind::LLVMComdatSelectionKindAny
+        );
+        LLVMSetComdat(g, comdat);
+        assert_eq!(LLVMGetComdat(g), comdat);
+
+        let bc_buf = LLVMWriteBitcodeToMemoryBuffer(module);
+        assert!(!bc_buf.is_null());
+        assert!(LLVMGetBufferSize(bc_buf) >= 4);
+        assert!(!LLVMGetBufferStart(bc_buf).is_null());
+        LLVMDisposeMemoryBuffer(bc_buf);
+
         LLVMDisposeModule(module);
         LLVMContextDispose(ctx);
     }

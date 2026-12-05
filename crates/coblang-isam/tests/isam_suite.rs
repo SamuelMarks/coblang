@@ -705,7 +705,14 @@ fn disk_page_io_and_factory_cover_all_filesystem_paths() -> Result<()> {
     let mut bad_align_io = DiskPageIo::open_existing(&bad_align_path, DiskAccessPerm::ReadOnly)?;
     assert!(bad_align_io.page_count().is_err());
 
-    // Pipe-backed File fails seek(SeekFrom::End(0)) in page_count with ESPIPE
+    assert_pipe_backed_page_count_fails()?;
+
+    fs::remove_dir_all(&base)?;
+    Ok(())
+}
+
+/// Verifies pipe-backed `File` fails `seek(SeekFrom::End(0))` inside `DiskPageIo::page_count`.
+fn assert_pipe_backed_page_count_fails() -> Result<()> {
     #[cfg(unix)]
     {
         let mut child = Command::new("true").stdout(Stdio::piped()).spawn()?;
@@ -717,8 +724,20 @@ fn disk_page_io_and_factory_cover_all_filesystem_paths() -> Result<()> {
         }
         let _ = child.wait();
     }
-
-    fs::remove_dir_all(&base)?;
+    #[cfg(windows)]
+    {
+        let mut child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        if let Some(pipe_out) = child.stdout.take() {
+            let owned_handle = std::os::windows::io::OwnedHandle::from(pipe_out);
+            let pipe_file = fs::File::from(owned_handle);
+            let mut pipe_io = DiskPageIo::from_file(String::from("pipe"), pipe_file);
+            assert!(pipe_io.page_count().is_err());
+        }
+        let _ = child.wait();
+    }
     Ok(())
 }
 

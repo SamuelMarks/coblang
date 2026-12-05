@@ -8,7 +8,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use coblang_common::{
-    CoblangError, CompilationMode, Dialect, OptimizationLevel, Result, SourceFormat, TextEncoding,
+    CoblangError, CompilationMode, DebugInfoFormat, Dialect, LtoMode, OptimizationLevel, Result,
+    SourceFormat, TargetCpuSpec, TargetObjectFormat, TextEncoding,
 };
 pub use coblang_common::{CobolExitCode, DriverFlavor};
 
@@ -20,7 +21,10 @@ pub mod pipeline;
 pub mod runtime_conf;
 
 pub use coblang_codegen::active_llvm_toolchain_version;
+#[cfg(unix)]
 pub use coblang_dynload::open_raw_pty_pair;
+#[cfg(windows)]
+pub use coblang_dynload::{WinConPtySession, open_conpty_session};
 pub use pipeline::{
     execute_cobcrun_driver, execute_compiler_driver, execute_compiler_driver_typed,
     execute_compiler_driver_with_stdin,
@@ -186,21 +190,84 @@ pub struct ParsedDriverInvocation {
 }
 
 impl ParsedDriverInvocation {
-    /// Returns `true` when DWARF source-level debug info (`-g`) is enabled and not overridden by `-g0`.
+    /// Returns `true` when DWARF/`CodeView` source-level debug info (`-g`) is enabled and not overridden by `-g0`.
     #[must_use]
     pub fn debug_info_enabled(&self) -> bool {
-        let mut enabled = false;
+        self.resolve_debug_info_format(TargetObjectFormat::Elf) != DebugInfoFormat::None
+    }
+
+    /// Resolves the active [`DebugInfoFormat`] (`None`, `DwarfV4`, or `CodeViewPdb`) for `obj_format`.
+    ///
+    /// # Arguments
+    ///
+    /// * `obj_format` - Active [`TargetObjectFormat`] used when generic `-g` / `-debug` is passed.
+    #[must_use]
+    pub fn resolve_debug_info_format(&self, obj_format: TargetObjectFormat) -> DebugInfoFormat {
+        let mut fmt = DebugInfoFormat::None;
         for flag in &self.extra_flags {
-            if flag == "-g0" {
-                enabled = false;
-            } else if matches!(
-                flag.as_str(),
-                "-g" | "-g1" | "-g2" | "-g3" | "-ggdb" | "-debug" | "--debug" | "-d"
-            ) {
-                enabled = true;
+            match flag.as_str() {
+                "-g0" => fmt = DebugInfoFormat::None,
+                "-gdwarf" => fmt = DebugInfoFormat::DwarfV4,
+                "-gcodeview" => fmt = DebugInfoFormat::CodeViewPdb,
+                "-g" | "-g1" | "-g2" | "-g3" | "-ggdb" | "-debug" | "--debug" | "-d" => {
+                    fmt = DebugInfoFormat::default_for_object_format(obj_format);
+                }
+                _ => {}
             }
         }
-        enabled
+        fmt
+    }
+
+    /// Returns the explicit `--target=<triple>` override if provided on the command line.
+    #[must_use]
+    pub fn target_triple_override(&self) -> Option<&str> {
+        self.extra_flags
+            .iter()
+            .rev()
+            .find_map(|f| f.strip_prefix("--target="))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Resolves `-march=<cpu>` / `-mcpu=<cpu>` into a [`TargetCpuSpec`].
+    #[must_use]
+    pub fn resolve_target_cpu_spec(&self) -> TargetCpuSpec {
+        let explicit = self.extra_flags.iter().rev().find_map(|f| {
+            f.strip_prefix("-march=")
+                .or_else(|| f.strip_prefix("-mcpu="))
+        });
+        match explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            None => TargetCpuSpec::BaselineForTriple,
+            Some("native") => TargetCpuSpec::NativeHost,
+            Some(cpu) => TargetCpuSpec::ExplicitCpu(String::from(cpu)),
+        }
+    }
+
+    /// Resolves `-flto` / `-flto=thin` / `-flto=full` / `-fno-lto` into an [`LtoMode`].
+    #[must_use]
+    pub fn resolve_lto_mode(&self) -> LtoMode {
+        let mut mode = LtoMode::Disabled;
+        for flag in &self.extra_flags {
+            match flag.as_str() {
+                "-fno-lto" => mode = LtoMode::Disabled,
+                "-flto=thin" => mode = LtoMode::Thin,
+                "-flto" | "-flto=full" => mode = LtoMode::Fat,
+                _ => {}
+            }
+        }
+        mode
+    }
+
+    /// Returns `true` when `lld-link` is preferred over `link.exe` (default unless `-fuse-ld=link` or `-fuse-ld=msvc`).
+    #[must_use]
+    pub fn prefer_lld_linker(&self) -> bool {
+        let mut prefer = true;
+        for flag in &self.extra_flags {
+            if let Some(ld) = flag.strip_prefix("-fuse-ld=") {
+                prefer = !matches!(ld.trim(), "link" | "msvc");
+            }
+        }
+        prefer
     }
 }
 
@@ -868,6 +935,9 @@ fn is_passthrough_driver_flag(arg: &str) -> bool {
         )
         || arg.starts_with("--save-temps=")
         || arg.starts_with("-save-temps=")
+        || arg.starts_with("--target=")
+        || arg.starts_with("-march=")
+        || arg.starts_with("-mcpu=")
         || arg.starts_with("-conf=")
         || arg.starts_with("--conf=")
         || arg.starts_with("-cb_conf=")

@@ -129,8 +129,9 @@ pub fn insert_endian_capability(enabled: &mut BTreeSet<Capability>, endianness: 
 /// * `codepage` - Target character encoding name (e.g., `"CP1140"`).
 #[must_use]
 pub fn probe_iconv_with_binary(iconv_bin: &Path, codepage: &str) -> bool {
+    let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
     Command::new(iconv_bin)
-        .args(["-f", "ASCII", "-t", codepage, "/dev/null"])
+        .args(["-f", "ASCII", "-t", codepage, null_dev])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()

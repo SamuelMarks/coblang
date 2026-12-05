@@ -1003,3 +1003,105 @@ fn assert_ls_flush_delete_and_seek_faults(
     );
     Ok(())
 }
+
+/// Verifies Windows `COB_FILE_PATH` drive-letter splitting, `NUL` device paths, NTFS flags, share modes,
+/// and `LINE SEQUENTIAL` `64 KiB` slab CRLF boundary splitting (`\r` at byte `65535`, `\n` at byte `65536`).
+#[test]
+fn windows_file_paths_ntfs_flags_and_64kib_crlf_slab_boundary() -> Result<()> {
+    use coblang_common::IoSlabCapacity;
+    use coblang_fileio::{
+        LockSharingMode, RecordByteLen, is_null_device_path, ntfs_cache_flags_for_request,
+        split_cob_file_path_entries, win32_share_mode_for_sharing,
+    };
+
+    assert_eq!(
+        split_cob_file_path_entries(r"C:\data;D:/arch:E:\more${PATHSEP}rel:1:/x:ab:C:$PATHSEP"),
+        vec![
+            String::from(r"C:\data"),
+            String::from("D:/arch"),
+            String::from(r"E:\more"),
+            String::from("rel"),
+            String::from("1"),
+            String::from("/x"),
+            String::from("ab"),
+            String::from("C"),
+        ]
+    );
+    assert_eq!(split_cob_file_path_entries("  ; :  "), Vec::<String>::new());
+
+    assert!(is_null_device_path("/dev/null"));
+    assert!(is_null_device_path("NUL"));
+    assert!(is_null_device_path("nul"));
+    assert!(is_null_device_path(r"\\.\NUL"));
+    assert!(!is_null_device_path("normal.dat"));
+
+    let mut env_nul = MapEnv::new();
+    env_nul.insert("COB_FILE_PATH", r"C:\data;D:\backup");
+    let nul_res = resolve_assign_target(
+        "FNUL",
+        &AssignSource::Literal(String::from("NUL")),
+        AssignResolutionConfig::default(),
+        &env_nul,
+    )?;
+    assert_eq!(
+        nul_res.target,
+        ResolvedAssignTarget::FilesystemPath(PathBuf::from("NUL"))
+    );
+
+    assert_eq!(
+        ntfs_cache_flags_for_request(StorageOpenRequest::ReadOnly),
+        0x0800_0000
+    );
+    assert_eq!(
+        ntfs_cache_flags_for_request(StorageOpenRequest::ReadWriteExisting),
+        0x1000_0000
+    );
+    assert_eq!(win32_share_mode_for_sharing(LockSharingMode::NoOther), 0);
+    assert_eq!(
+        win32_share_mode_for_sharing(LockSharingMode::ReadOnly),
+        0x05
+    );
+    assert_eq!(
+        win32_share_mode_for_sharing(LockSharingMode::AllOther),
+        0x07
+    );
+
+    let max_rec = RecordByteLen::try_new(70_000)?;
+    let min_rec = RecordByteLen::try_new(1)?;
+    let cfg = LineSequentialConfig::new(
+        "EDGE",
+        FileConnectorId::new(901),
+        RecordLayout::Varying {
+            min_len: min_rec,
+            max_len: max_rec,
+            header_format: VaryingHeaderFormat::FourByteBigEndian,
+        },
+    )
+    .with_slab_capacity(IoSlabCapacity::DEFAULT_64_KIB);
+
+    let mut mem = InMemoryFileSystem::new();
+    let p_edge = Path::new("/crlf_64kib_edge.txt");
+    {
+        let mut raw = vec![b'A'; 65_535];
+        raw.extend_from_slice(b"\r\nSECOND\r\n");
+        let mut s = mem.open_stream(p_edge, StorageOpenRequest::CreateTruncateWrite)?;
+        s.write_bytes(&raw)?;
+    }
+
+    let mut eng =
+        LineSequentialFileEngine::with_backend(cfg, Box::new(mem), FileLockRegistry::new());
+    assert_eq!(
+        eng.open(p_edge, OpenMode::Input),
+        FileStatusKind::Success00.code()
+    );
+    let r1 = eng.read_next();
+    assert_eq!(r1.status, FileStatusKind::Success00.code());
+    assert_eq!(r1.actual_len, Some(65_535));
+    let r2 = eng.read_next();
+    assert_eq!(r2.status, FileStatusKind::Success00.code());
+    assert_eq!(r2.record.as_deref(), Some(b"SECOND".as_slice()));
+    let r3 = eng.read_next();
+    assert_eq!(r3.status, FileStatusKind::AtEnd10.code());
+    let _ = eng.close(CloseDisposition::Normal);
+    Ok(())
+}

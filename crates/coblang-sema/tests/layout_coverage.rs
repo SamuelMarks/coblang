@@ -1038,3 +1038,70 @@ fn m11_ibm_pointer_redefines_based_and_external_layout_coverage() -> Result<()> 
     assert_eq!(bad_sink.error_count(), 3);
     Ok(())
 }
+
+/// Verifies `LP64` (8-byte) vs Windows `LLP64` (4-byte) layout and `LENGTH OF` folding for `SIGNED-LONG` / `BINARY-C-LONG`.
+#[test]
+fn llp64_vs_lp64_c_long_and_signed_long_layout_coverage() -> Result<()> {
+    let src = concat!(
+        "IDENTIFICATION DIVISION.\n",
+        "PROGRAM-ID. DATA-MODEL-TEST.\n",
+        "DATA DIVISION.\n",
+        "WORKING-STORAGE SECTION.\n",
+        "78 K-SL VALUE LENGTH OF SIGNED-LONG.\n",
+        "78 K-UL VALUE LENGTH OF UNSIGNED-LONG.\n",
+        "78 K-CL VALUE LENGTH OF BINARY-C-LONG.\n",
+        "01 ITEM-SL SIGNED-LONG.\n",
+        "01 ITEM-UL UNSIGNED-LONG.\n",
+        "01 ITEM-CL BINARY-C-LONG SIGNED.\n",
+        "01 ITEM-CU BINARY-C-LONG UNSIGNED.\n",
+        "01 CHECK-SL PIC X(K-SL).\n",
+        "01 CHECK-UL PIC X(K-UL).\n",
+        "01 CHECK-CL PIC X(K-CL).\n",
+        "PROCEDURE DIVISION.\n",
+        "    STOP RUN.\n",
+    );
+
+    let mut unix_gnu = DialectConfig::for_dialect(Dialect::Gnu);
+    unix_gnu.apply_target_triple("x86_64-unknown-linux-gnu");
+    let (unix_mod, unix_sink) = compile_with_cfg(src, &unix_gnu)?;
+    assert!(!unix_sink.has_errors());
+    assert!(unix_mod.is_some());
+    let unix_eight_cnt = unix_mod
+        .iter()
+        .flat_map(|m| &m.0.programs)
+        .flat_map(|p| &p.data_items)
+        .filter(|d| d.ty.static_byte_size() == 8)
+        .count();
+    assert_eq!(unix_eight_cnt, 7);
+
+    let mut msvc_cfg = DialectConfig::for_dialect(Dialect::Gnu);
+    msvc_cfg.apply_target_triple("x86_64-pc-windows-msvc");
+    let (msvc_mod, msvc_sink) = compile_with_cfg(src, &msvc_cfg)?;
+    assert!(!msvc_sink.has_errors());
+    assert!(msvc_mod.is_some());
+    let msvc_eight_cnt = msvc_mod
+        .iter()
+        .flat_map(|m| &m.0.programs)
+        .flat_map(|p| &p.data_items)
+        .filter(|d| d.ty.static_byte_size() == 8)
+        .count();
+    assert_eq!(msvc_eight_cnt, 0);
+
+    let mut lp64_iso = DialectConfig::for_dialect(Dialect::Cobol2023);
+    lp64_iso.apply_target_triple("x86_64-unknown-linux-gnu");
+    let iso_src = concat!(
+        "IDENTIFICATION DIVISION.\n",
+        "PROGRAM-ID. ISO-CLONG.\n",
+        "DATA DIVISION.\n",
+        "WORKING-STORAGE SECTION.\n",
+        "01 C1 BINARY-C-LONG SIGNED.\n",
+        "01 C2 BINARY-C-LONG UNSIGNED.\n",
+        "01 D1 BINARY-DOUBLE SIGNED.\n",
+        "01 D2 BINARY-DOUBLE UNSIGNED.\n",
+        "PROCEDURE DIVISION.\n",
+        "    STOP RUN.\n",
+    );
+    let (_, iso_sink) = compile_with_cfg(iso_src, &lp64_iso)?;
+    assert!(!iso_sink.has_errors());
+    Ok(())
+}

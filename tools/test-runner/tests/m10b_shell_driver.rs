@@ -14,6 +14,7 @@ use coblang_test_runner::capabilities::HostCapabilities;
 use coblang_test_runner::cli::try_run_embedded_shim;
 use coblang_test_runner::engine::{
     CompilerBackend, RawStepDisposition, RunnerConfig, SandboxRetention, execute_single_test,
+    execute_single_test_with_at_cache,
 };
 use coblang_test_runner::process::ProcessOutput;
 use coblang_test_runner::shell_driver::{
@@ -351,9 +352,9 @@ fn output_classification_shim_resolution_and_setup_lookup_branches() -> Result<(
     assert!(cs.contains("cobc-shim") && rs.contains("cobcrun-shim"));
 
     let dup_at = format!(
-        "AT_SETUP([dup title]){LF}echo first{LF}AT_CLEANUP{LF}{LF}AT_SETUP([dup title]){LF}echo second{LF}AT_CLEANUP{LF}"
+        "dnl header{LF}AT_SETUP([dup title]){LF}echo first{LF}AT_CLEANUP{LF}{LF}AT_SETUP([dup title]){LF}echo second{LF}AT_CLEANUP{LF}"
     );
-    let picked = extract_at_setup_body(&dup_at, "dup title", 6);
+    let picked = extract_at_setup_body(&dup_at, "dup title", 7);
     assert!(picked.is_some_and(|b| b.contains("second")));
 
     std::fs::remove_dir_all(&tmp)?;
@@ -430,6 +431,10 @@ fn shell_driver_end_to_end_execution_pass_skip_and_fail_paths() -> Result<()> {
         try_execute_shell_driver(&pass_m, &cfg, &sbx1, Some(&tmp.join("cache")))?,
         ShellDriverOutcome::Completed(RawStepDisposition::Passed)
     );
+    assert_eq!(
+        execute_single_test_with_at_cache(&pass_m, &cfg, 11, Some(&tmp.join("cache")))?.outcome,
+        TestOutcome::Pass
+    );
 
     let skip_m = make_manifest(
         "gnucobol/used_binaries/0001_s",
@@ -445,6 +450,10 @@ fn shell_driver_end_to_end_execution_pass_skip_and_fail_paths() -> Result<()> {
         try_execute_shell_driver(&skip_m, &cfg, &sbx2, Some(&tmp.join("cache")))?,
         ShellDriverOutcome::Skipped(_)
     ));
+    assert_eq!(
+        execute_single_test_with_at_cache(&skip_m, &cfg, 12, Some(&tmp.join("cache")))?.outcome,
+        TestOutcome::Skip
+    );
 
     let fail_m = make_manifest(
         "gnucobol/used_binaries/0001_f",

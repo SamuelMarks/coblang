@@ -23,6 +23,7 @@ path = "src/bin/coblang_bench.rs"
 
 [dependencies]
 coblang-common.workspace = true
+coblang-dynload.workspace = true
 coblang-xml-json.workspace = true
 
 [lints]

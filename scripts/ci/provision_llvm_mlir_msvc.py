@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""Provisions cached MSVC-compatible (`/MD` `MultiThreadedDLL`) LLVM + MLIR 20 / 23 SDKs.
+
+Designed for GitHub Actions Windows runners (`windows-latest` `x64` and `windows-11-arm`
+`arm64`) as well as local Windows MSVC workstations:
+1. Checks whether `<prefix>` (default `C:/llvm-mlir-<ver>-<arch>`) already contains a
+   verified SDK (`bin/llvm-config.exe`, `include/mlir-c/IR.h`, and `lib/MLIRIR.lib` or
+   `lib/LLVM-C.lib`) restored via `actions/cache`.
+2. On cache miss, downloads a prebuilt archive when `COBLANG_MSVC_LLVM_SDK_URL` is set,
+   or builds a minimal `llvm-project` CMake + Ninja configuration (`LLVM_ENABLE_PROJECTS=mlir;lld`,
+   `LLVM_TARGETS_TO_BUILD=X86;AArch64`, `CMAKE_BUILD_TYPE=Release`,
+   `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL`, `LLVM_ENABLE_DIA_SDK=OFF`,
+   `LLVM_ENABLE_ZLIB=OFF`, `LLVM_ENABLE_ZSTD=OFF`, tests/examples/benchmarks disabled)
+   and stages only `bin/`, `include/{llvm,llvm-c,mlir,mlir-c}`, and `lib/{LLVM*,MLIR*}.lib`.
+3. Exports `COBLANG_LLVM_VERSION`, `MLIR_SYS_<VER>0_PREFIX`, `LLVM_SYS_<VER>1_PREFIX`,
+   `TABLEGEN_<VER>0_PREFIX`, and `PATH` into `$GITHUB_ENV` and `$GITHUB_PATH`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import hashlib
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import urllib.request
+import zipfile
+from collections.abc import Sequence
+
+LLVM_GIT_REFS: dict[str, str] = {
+    "20": "llvmorg-20.1.8",
+    "23": "main",
+}
+
+STAGED_TOOL_NAMES: tuple[str, ...] = (
+    "llvm-config.exe",
+    "mlir-tblgen.exe",
+    "llvm-tblgen.exe",
+    "lld-link.exe",
+    "llvm-pdbutil.exe",
+    "llvm-profdata.exe",
+)
+
+STAGED_HEADER_SUBDIRS: tuple[str, ...] = (
+    "llvm",
+    "llvm-c",
+    "mlir",
+    "mlir-c",
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class ProvisionSpec:
+    """Strongly-typed specification for an MSVC LLVM + MLIR SDK provisioning run.
+
+    Attributes:
+        llvm_version: Major LLVM/MLIR version (`"20"` or `"23"`).
+        arch: Target Windows architecture (`"x64"` or `"arm64"`).
+        prefix: Destination installation prefix directory.
+        sdk_url: Optional HTTPS URL to a prebuilt `.zip` or `.tar.gz` SDK archive.
+        sdk_sha256: Optional expected SHA-256 hex digest for `sdk_url`.
+        dry_run: When `True`, prints planned actions without cloning or building.
+    """
+
+    llvm_version: str
+    arch: str
+    prefix: pathlib.Path
+    sdk_url: str | None
+    sdk_sha256: str | None
+    dry_run: bool
+
+
+def default_prefix_for(llvm_version: str, arch: str) -> pathlib.Path:
+    """Computes the canonical installation prefix for `(llvm_version, arch)`.
+
+    Args:
+        llvm_version: Major LLVM version (`"20"` or `"23"`).
+        arch: Architecture token (`"x64"` or `"arm64"`).
+
+    Returns:
+        `C:/llvm-mlir-<ver>-<arch>` on Windows or `<temp>/llvm-mlir-<ver>-<arch>` on POSIX.
+    """
+    if os.name == "nt":
+        return pathlib.Path(f"C:/llvm-mlir-{llvm_version}-{arch}")
+    return pathlib.Path(tempfile.gettempdir()) / f"llvm-mlir-{llvm_version}-{arch}"
+
+
+def is_valid_staged_sdk(prefix: pathlib.Path) -> bool:
+    """Checks whether `prefix` already holds a complete staged LLVM + MLIR SDK.
+
+    Args:
+        prefix: Installation prefix directory to inspect.
+
+    Returns:
+        `True` if `llvm-config.exe`, `mlir-c/IR.h`, and MLIR/LLVM `.lib` files exist.
+    """
+    llvm_cfg = prefix / "bin" / "llvm-config.exe"
+    mlir_hdr = prefix / "include" / "mlir-c" / "IR.h"
+    llvm_hdr = prefix / "include" / "llvm-c" / "Core.h"
+    lib_dir = prefix / "lib"
+    if not (
+        llvm_cfg.is_file()
+        and mlir_hdr.is_file()
+        and llvm_hdr.is_file()
+        and lib_dir.is_dir()
+    ):
+        return False
+    has_mlir_lib = (lib_dir / "MLIRIR.lib").is_file() or (
+        lib_dir / "MLIRPublicAPI.lib"
+    ).is_file()
+    has_llvm_lib = (lib_dir / "LLVMCore.lib").is_file() or (
+        lib_dir / "LLVM-C.lib"
+    ).is_file()
+    return has_mlir_lib and has_llvm_lib
+
+
+def build_cmake_configure_args(
+    source_llvm_dir: pathlib.Path,
+    build_dir: pathlib.Path,
+    install_dir: pathlib.Path,
+) -> list[str]:
+    """Constructs minimal Release `/MD` CMake configuration arguments for `llvm-project/llvm`.
+
+    Args:
+        source_llvm_dir: Path to `llvm-project/llvm`.
+        build_dir: CMake Ninja build directory.
+        install_dir: Staging install directory (`CMAKE_INSTALL_PREFIX`).
+
+    Returns:
+        Complete `cmake` CLI argument list.
+    """
+    args = [
+        "cmake",
+        "-G",
+        "Ninja",
+        "-S",
+        str(source_llvm_dir),
+        "-B",
+        str(build_dir),
+        f"-DCMAKE_INSTALL_PREFIX={install_dir}",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL",
+        "-DLLVM_USE_CRT_RELEASE=MD",
+        "-DLLVM_ENABLE_PROJECTS=mlir;lld",
+        "-DLLVM_TARGETS_TO_BUILD=X86;AArch64",
+        "-DLLVM_ENABLE_DIA_SDK=OFF",
+        "-DLLVM_ENABLE_ZLIB=OFF",
+        "-DLLVM_ENABLE_ZSTD=OFF",
+        "-DLLVM_ENABLE_TERMINFO=OFF",
+        "-DLLVM_ENABLE_LIBXML2=OFF",
+        "-DLLVM_ENABLE_ASSERTIONS=OFF",
+        "-DLLVM_OPTIMIZED_TABLEGEN=ON",
+        "-DLLVM_INCLUDE_TESTS=OFF",
+        "-DLLVM_INCLUDE_EXAMPLES=OFF",
+        "-DLLVM_INCLUDE_BENCHMARKS=OFF",
+        "-DLLVM_INCLUDE_DOCS=OFF",
+        "-DMLIR_INCLUDE_TESTS=OFF",
+        "-DMLIR_INCLUDE_INTEGRATION_TESTS=OFF",
+        "-DMLIR_INCLUDE_DOCS=OFF",
+        "-DLLVM_BUILD_TOOLS=ON",
+    ]
+    clang_cl = shutil.which("clang-cl")
+    if clang_cl:
+        args.append(f"-DCMAKE_C_COMPILER={clang_cl}")
+        args.append(f"-DCMAKE_CXX_COMPILER={clang_cl}")
+    return args
+
+
+def compute_env_exports(spec: ProvisionSpec) -> dict[str, str]:
+    """Builds the environment variable map required by `coblang-mlir-ffi` and Cargo.
+
+    Args:
+        spec: Active `ProvisionSpec`.
+
+    Returns:
+        Dictionary of exported environment key-value pairs.
+    """
+    ver = spec.llvm_version
+    prefix_str = str(spec.prefix)
+    return {
+        "COBLANG_LLVM_VERSION": ver,
+        f"MLIR_SYS_{ver}0_PREFIX": prefix_str,
+        f"LLVM_SYS_{ver}1_PREFIX": prefix_str,
+        f"TABLEGEN_{ver}0_PREFIX": prefix_str,
+    }
+
+
+def write_github_actions_exports(spec: ProvisionSpec) -> None:
+    """Appends toolchain environment variables and `bin` path to `$GITHUB_ENV` / `$GITHUB_PATH`.
+
+    Args:
+        spec: Completed `ProvisionSpec`.
+    """
+    exports = compute_env_exports(spec)
+    bin_dir = str(spec.prefix / "bin")
+    gh_env = os.environ.get("GITHUB_ENV")
+    if gh_env:
+        with pathlib.Path(gh_env).open("a", encoding="utf-8") as handle:
+            for key, val in exports.items():
+                handle.write(f"{key}={val}\n")
+    gh_path = os.environ.get("GITHUB_PATH")
+    if gh_path:
+        with pathlib.Path(gh_path).open("a", encoding="utf-8") as handle:
+            handle.write(f"{bin_dir}\n")
+    for key, val in exports.items():
+        print(f"  export {key}={val}")
+    print(f"  prepend PATH += {bin_dir}")
+
+
+def download_and_extract_sdk(
+    url: str,
+    expected_sha256: str | None,
+    prefix: pathlib.Path,
+) -> None:
+    """Downloads a prebuilt `.zip` or `.tar.gz` MSVC LLVM+MLIR archive into `prefix`.
+
+    Args:
+        url: HTTPS URL to the SDK archive.
+        expected_sha256: Optional SHA-256 hex digest to verify before extraction.
+        prefix: Destination SDK directory.
+
+    Raises:
+        RuntimeError: On download error, SHA-256 mismatch, or unsupported archive extension.
+    """
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp_dir = pathlib.Path(tmp_str)
+        archive_name = url.rsplit("/", 1)[-1] or "llvm-sdk.zip"
+        archive_path = tmp_dir / archive_name
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "coblang-msvc-llvm-provisioner/0.1"}
+        )
+        with (
+            urllib.request.urlopen(req, timeout=300) as resp,
+            archive_path.open("wb") as out,
+        ):
+            shutil.copyfileobj(resp, out)
+
+        if expected_sha256:
+            digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+            if digest.lower() != expected_sha256.lower():
+                raise RuntimeError(
+                    f"SDK SHA-256 mismatch: expected {expected_sha256}, got {digest}"
+                )
+
+        if prefix.exists():
+            shutil.rmtree(prefix)
+        prefix.mkdir(parents=True, exist_ok=True)
+        lower_name = archive_name.lower()
+        if lower_name.endswith(".zip"):
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                zf.extractall(prefix)
+        elif lower_name.endswith((".tar.gz", ".tgz")):
+            with tarfile.open(archive_path, "r:gz") as tf:
+                tf.extractall(prefix, filter="data")
+        else:
+            raise RuntimeError(f"unsupported SDK archive format: {archive_name}")
+
+
+def build_and_stage_from_source(spec: ProvisionSpec) -> None:
+    """Clones `llvm-project`, builds minimal LLVM + MLIR with Ninja, and stages compact artifacts.
+
+    Args:
+        spec: Provisioning specification (`llvm_version`, `arch`, `prefix`).
+
+    Raises:
+        RuntimeError: If `git`, `cmake`, or `ninja` fails or staged SDK validation fails.
+    """
+    git_ref = os.environ.get(
+        f"COBLANG_LLVM_{spec.llvm_version}_GIT_REF",
+        LLVM_GIT_REFS[spec.llvm_version],
+    )
+    work_root = spec.prefix.parent / f"_build_llvm_{spec.llvm_version}_{spec.arch}"
+    if work_root.exists():
+        shutil.rmtree(work_root)
+    work_root.mkdir(parents=True, exist_ok=True)
+
+    src_dir = work_root / "llvm-project"
+    build_dir = work_root / "build"
+    raw_install_dir = work_root / "raw-install"
+
+    try:
+        print(f"==> Cloning llvm-project ({git_ref}, depth=1)...")
+        subprocess.run(
+            [
+                "git",
+                "clone",
+                "--depth",
+                "1",
+                "--branch",
+                git_ref,
+                "https://github.com/llvm/llvm-project.git",
+                str(src_dir),
+            ],
+            check=True,
+        )
+
+        cmake_cmd = build_cmake_configure_args(
+            src_dir / "llvm", build_dir, raw_install_dir
+        )
+        print(
+            "==> Configuring minimal MSVC Release (/MD) LLVM + MLIR via CMake + Ninja..."
+        )
+        subprocess.run(cmake_cmd, check=True)
+
+        print("==> Building & installing LLVM + MLIR libraries, headers, and tools...")
+        subprocess.run(
+            ["cmake", "--build", str(build_dir), "--target", "install"], check=True
+        )
+
+        stage_compact_sdk(raw_install_dir, build_dir, spec.prefix)
+    finally:
+        shutil.rmtree(work_root, ignore_errors=True)
+
+    if not is_valid_staged_sdk(spec.prefix):
+        raise RuntimeError(
+            f"staged MSVC LLVM/MLIR SDK at {spec.prefix} failed post-build validation"
+        )
+
+
+def stage_compact_sdk(
+    raw_install_dir: pathlib.Path,
+    build_dir: pathlib.Path,
+    prefix: pathlib.Path,
+) -> None:
+    """Copies only required `bin/`, `include/`, and `lib/` artifacts into `prefix`.
+
+    Args:
+        raw_install_dir: Full CMake install tree.
+        build_dir: CMake build tree (probed for `llvm-config.exe` if not installed by default).
+        prefix: Compact cached destination directory.
+    """
+    if prefix.exists():
+        shutil.rmtree(prefix)
+    (prefix / "bin").mkdir(parents=True, exist_ok=True)
+    (prefix / "include").mkdir(parents=True, exist_ok=True)
+    (prefix / "lib").mkdir(parents=True, exist_ok=True)
+
+    for tool_name in STAGED_TOOL_NAMES:
+        for cand in (
+            raw_install_dir / "bin" / tool_name,
+            build_dir / "bin" / tool_name,
+        ):
+            if cand.is_file():
+                shutil.copy2(cand, prefix / "bin" / tool_name)
+                break
+
+    for hdr_sub in STAGED_HEADER_SUBDIRS:
+        src_hdr = raw_install_dir / "include" / hdr_sub
+        if src_hdr.is_dir():
+            shutil.copytree(src_hdr, prefix / "include" / hdr_sub)
+
+    raw_lib = raw_install_dir / "lib"
+    if raw_lib.is_dir():
+        for lib_file in sorted(raw_lib.glob("*.lib")):
+            if lib_file.name.startswith(("LLVM", "MLIR", "Remarks", "LTO")):
+                shutil.copy2(lib_file, prefix / "lib" / lib_file.name)
+
+
+def run_self_test() -> int:
+    """Executes offline unit tests covering prefix validation, CMake flags, and GitHub env exports.
+
+    Returns:
+        Exit code `0` on success.
+    """
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = pathlib.Path(tmp_str)
+        fake_prefix = tmp / "llvm-mlir-20-x64"
+        assert not is_valid_staged_sdk(fake_prefix)
+
+        (fake_prefix / "bin").mkdir(parents=True)
+        (fake_prefix / "include" / "mlir-c").mkdir(parents=True)
+        (fake_prefix / "include" / "llvm-c").mkdir(parents=True)
+        (fake_prefix / "lib").mkdir(parents=True)
+        (fake_prefix / "bin" / "llvm-config.exe").write_bytes(b"MZ")
+        (fake_prefix / "include" / "mlir-c" / "IR.h").write_text(
+            "/* ir */\n", encoding="utf-8"
+        )
+        (fake_prefix / "include" / "llvm-c" / "Core.h").write_text(
+            "/* core */\n", encoding="utf-8"
+        )
+        (fake_prefix / "lib" / "MLIRIR.lib").write_bytes(b"LIB")
+        (fake_prefix / "lib" / "LLVMCore.lib").write_bytes(b"LIB")
+        assert is_valid_staged_sdk(fake_prefix)
+
+        spec = ProvisionSpec(
+            llvm_version="20",
+            arch="x64",
+            prefix=fake_prefix,
+            sdk_url=None,
+            sdk_sha256=None,
+            dry_run=True,
+        )
+        exports = compute_env_exports(spec)
+        assert exports["MLIR_SYS_200_PREFIX"] == str(fake_prefix)
+        assert exports["LLVM_SYS_201_PREFIX"] == str(fake_prefix)
+        assert exports["TABLEGEN_200_PREFIX"] == str(fake_prefix)
+
+        cmake_args = build_cmake_configure_args(tmp / "src", tmp / "build", fake_prefix)
+        assert "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL" in cmake_args
+        assert "-DLLVM_TARGETS_TO_BUILD=X86;AArch64" in cmake_args
+
+    print("provision_llvm_mlir_msvc.py: self-test passed.")
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point for provisioning MSVC LLVM + MLIR 20 / 23 SDKs.
+
+    Args:
+        argv: Optional CLI argument sequence excluding `sys.argv[0]`.
+
+    Returns:
+        Exit code (`0` on success, `1` on failure).
+    """
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--llvm-version",
+        choices=("20", "23"),
+        default="20",
+        help="Major LLVM/MLIR toolchain version to provision.",
+    )
+    parser.add_argument(
+        "--arch",
+        choices=("x64", "arm64"),
+        default="x64",
+        help="Target Windows MSVC architecture.",
+    )
+    parser.add_argument(
+        "--prefix",
+        default=None,
+        help="Explicit SDK installation prefix (defaults to C:/llvm-mlir-<ver>-<arch>).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print planned actions and exports without cloning or building.",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run deterministic offline unit tests and exit.",
+    )
+    args = parser.parse_args(argv)
+
+    if args.self_test:
+        return run_self_test()
+
+    prefix = (
+        pathlib.Path(args.prefix).resolve()
+        if args.prefix
+        else default_prefix_for(args.llvm_version, args.arch)
+    )
+    ver_url_var = f"COBLANG_MSVC_LLVM_{args.llvm_version}_{args.arch.upper()}_URL"
+    ver_sha_var = f"COBLANG_MSVC_LLVM_{args.llvm_version}_{args.arch.upper()}_SHA256"
+    sdk_url = os.environ.get(ver_url_var) or os.environ.get("COBLANG_MSVC_LLVM_SDK_URL")
+    sdk_sha256 = os.environ.get(ver_sha_var) or os.environ.get(
+        "COBLANG_MSVC_LLVM_SDK_SHA256"
+    )
+
+    spec = ProvisionSpec(
+        llvm_version=args.llvm_version,
+        arch=args.arch,
+        prefix=prefix,
+        sdk_url=sdk_url,
+        sdk_sha256=sdk_sha256,
+        dry_run=args.dry_run,
+    )
+
+    if is_valid_staged_sdk(spec.prefix):
+        print(
+            f"==> Cache hit: verified MSVC LLVM/MLIR {spec.llvm_version} SDK at {spec.prefix}"
+        )
+        write_github_actions_exports(spec)
+        return 0
+
+    if spec.dry_run:
+        print(
+            f"[dry-run] Would provision MSVC LLVM/MLIR {spec.llvm_version} ({spec.arch}) -> {spec.prefix}"
+        )
+        write_github_actions_exports(spec)
+        return 0
+
+    try:
+        if spec.sdk_url:
+            print(f"==> Downloading prebuilt MSVC LLVM/MLIR SDK from {spec.sdk_url}...")
+            download_and_extract_sdk(spec.sdk_url, spec.sdk_sha256, spec.prefix)
+            if not is_valid_staged_sdk(spec.prefix):
+                raise RuntimeError(
+                    f"downloaded SDK archive did not populate {spec.prefix} with expected layout"
+                )
+        else:
+            build_and_stage_from_source(spec)
+    except (RuntimeError, subprocess.CalledProcessError, OSError) as exc:
+        print(f"provision_llvm_mlir_msvc.py: error: {exc}", file=sys.stderr)
+        return 1
+
+    write_github_actions_exports(spec)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

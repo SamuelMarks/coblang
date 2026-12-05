@@ -1,5 +1,7 @@
-//! Audited POSIX `dlopen`/`dlsym` dynamic COBOL module loader for `CALL` and `cobcrun`.
+//! Audited POSIX `dlopen`/`dlsym` and Win32 `LoadLibraryExW`/`GetProcAddress` dynamic COBOL module loader, PTY, and process-tree sandbox.
 
+/// Audited cross-platform subprocess tree isolation (`process_group` on Unix, Win32 `JobObject` on Windows).
+pub mod process_sandbox;
 /// Audited in-binary and shared-library dynamic `CALL` / `CANCEL` module registry.
 pub mod registry;
 
@@ -8,7 +10,10 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 
-use coblang_common::{CoblangError, Result};
+use coblang_common::{CoblangError, Result, TargetOsFamily};
+pub use process_sandbox::{
+    ProcessTreeGuard, configure_isolated_command, send_group_sigkill_for_pid,
+};
 pub use registry::{
     CancelOutcome, ContainedVisibility, DynamicModuleRegistry, apply_env_preloads,
     cancel_dynamic_module, canonical_owner_for_target, clear_dynamic_module_registry,
@@ -44,14 +49,15 @@ const RTLD_OPEN_FLAGS: c_int = 6;
 /// `RTLD_NOW | RTLD_GLOBAL` flags on macOS (`2 | 8`).
 const RTLD_GLOBAL_OPEN_FLAGS: c_int = 10;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 /// `RTLD_NOW | RTLD_LOCAL` flags on Linux/ELF (`2 | 0`).
 const RTLD_OPEN_FLAGS: c_int = 2;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 /// `RTLD_NOW | RTLD_GLOBAL` flags on Linux/ELF (`2 | 256`).
 const RTLD_GLOBAL_OPEN_FLAGS: c_int = 258;
 
+#[cfg(unix)]
 #[expect(
     unsafe_code,
     reason = "POSIX dynamic linker C-ABI declarations (`dlopen`, `dlsym`, `dlclose`, `dlerror`)."
@@ -79,6 +85,156 @@ unsafe extern "C" {
     fn dlclose(handle: *mut c_void) -> c_int;
     /// Returns the most recent human-readable dynamic linker diagnostic string, or null.
     fn dlerror() -> *const c_char;
+}
+
+#[cfg(windows)]
+/// Audited Win32 `kernel32` declarations for PE/COFF `.dll` loading and `ConPTY` headless consoles.
+mod win32_dl {
+    use core::ffi::{c_char, c_void};
+
+    /// `LOAD_WITH_ALTERED_SEARCH_PATH` (`0x0000_0008`).
+    pub const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+    /// `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS` (`0x0000_0004`).
+    pub const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+    /// `FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS` (`0x1000 | 0x0200`).
+    pub const FORMAT_MESSAGE_FLAGS: u32 = 0x0000_1200;
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited `kernel32` declarations (`LoadLibraryExW`, `GetProcAddress`, `FreeLibrary`, `K32EnumProcessModules`, `CreatePseudoConsole`)."
+    )]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// Loads a PE `.dll` file into the calling process address space.
+        ///
+        /// # Arguments
+        ///
+        /// * `lpLibFileName` - NUL-terminated UTF-16 module path.
+        /// * `hFile` - Reserved (`null`).
+        /// * `dwFlags` - `LOAD_LIBRARY_*` bitmask.
+        pub fn LoadLibraryExW(
+            lpLibFileName: *const u16,
+            hFile: *mut c_void,
+            dwFlags: u32,
+        ) -> *mut c_void;
+        /// Obtains a reference-counted `HMODULE` for the main `.exe` (`null`) or module address.
+        ///
+        /// # Arguments
+        ///
+        /// * `dwFlags` - `GET_MODULE_HANDLE_EX_FLAG_*` bitmask.
+        /// * `lpModuleName` - Module name or symbol address.
+        /// * `phModule` - Output `HMODULE` slot.
+        pub fn GetModuleHandleExW(
+            dwFlags: u32,
+            lpModuleName: *const u16,
+            phModule: *mut *mut c_void,
+        ) -> i32;
+        /// Resolves an exported symbol or ordinal inside `hModule`.
+        ///
+        /// # Arguments
+        ///
+        /// * `hModule` - Loaded `HMODULE` handle.
+        /// * `lpProcName` - NUL-terminated ASCII export name.
+        pub fn GetProcAddress(hModule: *mut c_void, lpProcName: *const c_char) -> *mut c_void;
+        /// Decrements the reference count on `hLibModule` and unmaps it when zero.
+        ///
+        /// # Arguments
+        ///
+        /// * `hLibModule` - Loaded `HMODULE` handle.
+        pub fn FreeLibrary(hLibModule: *mut c_void) -> i32;
+        /// Returns the calling thread's last Win32 error code.
+        pub fn GetLastError() -> u32;
+        /// Formats a Win32 error code into UTF-16 message characters.
+        ///
+        /// # Arguments
+        ///
+        /// * `dwFlags` - `FORMAT_MESSAGE_*` flags.
+        /// * `lpSource` - Message table pointer (`null` for system).
+        /// * `dwMessageId` - Win32 error code.
+        /// * `dwLanguageId` - Language identifier (`0` for default).
+        /// * `lpBuffer` - Destination UTF-16 buffer.
+        /// * `nSize` - Capacity of `lpBuffer` in `u16` code units.
+        /// * `Arguments` - Optional insert array (`null`).
+        pub fn FormatMessageW(
+            dwFlags: u32,
+            lpSource: *const c_void,
+            dwMessageId: u32,
+            dwLanguageId: u32,
+            lpBuffer: *mut u16,
+            nSize: u32,
+            Arguments: *const c_void,
+        ) -> u32;
+        /// Returns the pseudo-handle for the current process (`-1`).
+        pub fn GetCurrentProcess() -> *mut c_void;
+        /// Enumerates loaded `HMODULE` handles in `hProcess`.
+        ///
+        /// # Arguments
+        ///
+        /// * `hProcess` - Process handle (`GetCurrentProcess()`).
+        /// * `lphModule` - Output array of `HMODULE` pointers.
+        /// * `cb` - Byte capacity of `lphModule`.
+        /// * `lpcbNeeded` - Output byte count required for all modules.
+        pub fn K32EnumProcessModules(
+            hProcess: *mut c_void,
+            lphModule: *mut *mut c_void,
+            cb: u32,
+            lpcbNeeded: *mut u32,
+        ) -> i32;
+        /// Creates an anonymous Win32 pipe pair.
+        ///
+        /// # Arguments
+        ///
+        /// * `hReadPipe` - Output read pipe handle slot.
+        /// * `hWritePipe` - Output write pipe handle slot.
+        /// * `lpPipeAttributes` - Optional `SECURITY_ATTRIBUTES` (`null`).
+        /// * `nSize` - Suggested buffer size (`0` for system default).
+        pub fn CreatePipe(
+            hReadPipe: *mut *mut c_void,
+            hWritePipe: *mut *mut c_void,
+            lpPipeAttributes: *const c_void,
+            nSize: u32,
+        ) -> i32;
+        /// Allocates a Windows 10/11 `ConPTY` pseudo-console (`HPCON`).
+        ///
+        /// # Arguments
+        ///
+        /// * `size` - Packed `COORD` (`cols | (rows << 16)`).
+        /// * `hInput` - Pseudo-console input pipe read handle.
+        /// * `hOutput` - Pseudo-console output pipe write handle.
+        /// * `dwFlags` - `PSEUDOCONSOLE_*` flags (`0`).
+        /// * `phPC` - Output `HPCON` handle slot.
+        pub fn CreatePseudoConsole(
+            size: u32,
+            hInput: *mut c_void,
+            hOutput: *mut c_void,
+            dwFlags: u32,
+            phPC: *mut *mut c_void,
+        ) -> i32;
+        /// Closes an open `HPCON` pseudo-console handle.
+        ///
+        /// # Arguments
+        ///
+        /// * `hPC` - Pseudo-console handle created by `CreatePseudoConsole`.
+        pub fn ClosePseudoConsole(hPC: *mut c_void);
+        /// Queries queued byte count on an anonymous or named Win32 pipe without blocking (`PeekNamedPipe`).
+        ///
+        /// # Arguments
+        ///
+        /// * `hNamedPipe` - Pipe read handle.
+        /// * `lpBuffer` - Optional peek buffer (`null`).
+        /// * `nBufferSize` - Peek buffer capacity (`0`).
+        /// * `lpBytesRead` - Optional bytes-peeked output (`null`).
+        /// * `lpTotalBytesAvail` - Output total queued bytes available to read without blocking.
+        /// * `lpBytesLeftThisMessage` - Optional message bytes output (`null`).
+        pub fn PeekNamedPipe(
+            hNamedPipe: *mut c_void,
+            lpBuffer: *mut c_void,
+            nBufferSize: u32,
+            lpBytesRead: *mut u32,
+            lpTotalBytesAvail: *mut u32,
+            lpBytesLeftThisMessage: *mut u32,
+        ) -> i32;
+    }
 }
 
 /// Symbol mangling convention for COBOL `PROGRAM-ID`, uniform thunks, `CANCEL` hooks, and C companions.
@@ -166,8 +322,9 @@ pub struct LoadedModuleHandle {
 unsafe impl Send for LoadedModuleHandle {}
 
 impl Drop for LoadedModuleHandle {
-    /// Releases the underlying POSIX dynamic library handle via `dlclose`.
+    /// Releases the underlying dynamic library handle (`dlclose` on Unix, `FreeLibrary` on Windows).
     fn drop(&mut self) {
+        #[cfg(unix)]
         #[expect(
             unsafe_code,
             reason = "Audited RAII release of valid non-null `dlopen` handle."
@@ -175,6 +332,15 @@ impl Drop for LoadedModuleHandle {
         // SAFETY: `self.raw` was returned by a successful `dlopen` call and is closed once in `Drop`.
         unsafe {
             let _ = dlclose(self.raw.as_ptr());
+        }
+        #[cfg(windows)]
+        #[expect(
+            unsafe_code,
+            reason = "Audited RAII `FreeLibrary` release of valid reference-counted `HMODULE`."
+        )]
+        // SAFETY: `self.raw` was returned by `LoadLibraryExW` or `GetModuleHandleExW` (incremented refcount) and released once here.
+        unsafe {
+            let _ = win32_dl::FreeLibrary(self.raw.as_ptr());
         }
     }
 }
@@ -524,9 +690,10 @@ pub unsafe fn format_dlerror_ptr(ptr: *const c_char) -> String {
     }
 }
 
-/// Reads the most recent `dlerror()` string if non-null.
+/// Reads the most recent dynamic linker error (`dlerror()` on Unix, `GetLastError()`/`FormatMessageW` on Windows).
 #[must_use]
 fn last_dlerror_message() -> String {
+    #[cfg(unix)]
     #[expect(
         unsafe_code,
         reason = "Audited inspection of thread-local `dlerror()` C string."
@@ -535,16 +702,43 @@ fn last_dlerror_message() -> String {
     unsafe {
         format_dlerror_ptr(dlerror())
     }
+    #[cfg(windows)]
+    #[expect(
+        unsafe_code,
+        reason = "Audited `GetLastError` + `FormatMessageW` stack-buffer error formatting."
+    )]
+    // SAFETY: `buf` is a stack-allocated 512-`u16` buffer passed with its exact element capacity.
+    unsafe {
+        let code = win32_dl::GetLastError();
+        let mut buf = [0_u16; 512];
+        let len = win32_dl::FormatMessageW(
+            win32_dl::FORMAT_MESSAGE_FLAGS,
+            core::ptr::null(),
+            code,
+            0,
+            buf.as_mut_ptr(),
+            512,
+            core::ptr::null(),
+        ) as usize;
+        if len == 0 {
+            format!("Win32 error {code}")
+        } else {
+            String::from_utf16_lossy(buf.get(..len).unwrap_or(&[]))
+                .trim()
+                .to_owned()
+        }
+    }
 }
 
 /// Looks up a single mangled ASCII symbol inside `raw_handle`.
 ///
 /// # Arguments
 ///
-/// * `raw_handle` - Valid open `dlopen` handle.
+/// * `raw_handle` - Valid open `dlopen` / `HMODULE` handle.
 /// * `mangled` - Mangled ASCII symbol string without interior NUL bytes.
 fn dlsym_mangled_ptr(raw_handle: NonNull<c_void>, mangled: &str) -> Option<NonNull<c_void>> {
     let c_bytes = nul_terminated_mangled_bytes(mangled);
+    #[cfg(unix)]
     #[expect(
         unsafe_code,
         reason = "Audited `dlsym` lookup on validated `dlopen` handle and NUL-terminated buffer."
@@ -553,6 +747,18 @@ fn dlsym_mangled_ptr(raw_handle: NonNull<c_void>, mangled: &str) -> Option<NonNu
     unsafe {
         let _ = dlerror();
         NonNull::new(dlsym(
+            raw_handle.as_ptr(),
+            c_bytes.as_ptr().cast::<c_char>(),
+        ))
+    }
+    #[cfg(windows)]
+    #[expect(
+        unsafe_code,
+        reason = "Audited `GetProcAddress` lookup on validated `HMODULE` and NUL-terminated symbol."
+    )]
+    // SAFETY: `raw_handle` is a valid open `HMODULE` and `c_bytes` ends with a trailing `0` byte.
+    unsafe {
+        NonNull::new(win32_dl::GetProcAddress(
             raw_handle.as_ptr(),
             c_bytes.as_ptr().cast::<c_char>(),
         ))
@@ -708,31 +914,8 @@ pub fn load_module_from_file(
     module_name: &str,
 ) -> Result<(LoadedModuleHandle, ResolvedEntrySymbol)> {
     let path_str = lib_path.to_string_lossy().into_owned();
-    let c_path = CString::new(path_str.clone()).map_err(|_| CoblangError::DynamicModuleLoad {
-        module_name: String::from(module_name),
-        searched_paths: path_str.clone(),
-        message: String::from("library path contains interior NUL byte"),
-    })?;
+    let handle = open_shared_object_named(lib_path, module_name, SymbolVisibilityScope::Local)?;
 
-    #[expect(
-        unsafe_code,
-        reason = "Audited `dlopen` call with NUL-terminated filesystem path."
-    )]
-    // SAFETY: `c_path` is a valid NUL-terminated string.
-    let raw_opt = unsafe {
-        let _ = dlerror();
-        NonNull::new(dlopen(c_path.as_ptr(), RTLD_OPEN_FLAGS))
-    };
-
-    let Some(raw) = raw_opt else {
-        return Err(CoblangError::DynamicModuleLoad {
-            module_name: String::from(module_name),
-            searched_paths: path_str,
-            message: last_dlerror_message(),
-        });
-    };
-
-    let handle = LoadedModuleHandle { raw };
     let Some(entry) = lookup_symbol_in_raw_handle(handle.raw, module_name) else {
         return Err(CoblangError::DynamicModuleLoad {
             module_name: String::from(module_name),
@@ -743,7 +926,7 @@ pub fn load_module_from_file(
     Ok((handle, entry))
 }
 
-/// Searches the current process image (`dlopen(NULL, ...)`) for `module_name`.
+/// Searches the current process image (`dlopen(NULL)` on Unix, `.exe` + `K32EnumProcessModules` on Windows) for `module_name`.
 ///
 /// # Arguments
 ///
@@ -752,38 +935,151 @@ pub fn load_module_from_file(
 pub fn resolve_in_current_process(
     module_name: &str,
 ) -> Option<(LoadedModuleHandle, ResolvedEntrySymbol)> {
-    let flags = if module_name.contains('\0') {
-        -1
-    } else {
-        RTLD_OPEN_FLAGS
-    };
-    #[expect(
-        unsafe_code,
-        reason = "Audited `dlopen(NULL, flags)` query against current process image."
-    )]
-    // SAFETY: Passing null filename to `dlopen` is standard POSIX behavior returning the global process handle (or null on invalid flags).
-    let raw = unsafe { NonNull::new(dlopen(core::ptr::null(), flags)) }?;
-    let handle = LoadedModuleHandle { raw };
-    let entry = lookup_symbol_in_raw_handle(handle.raw, module_name)?;
-    Some((handle, entry))
+    #[cfg(unix)]
+    {
+        let flags = if module_name.contains('\0') {
+            -1
+        } else {
+            RTLD_OPEN_FLAGS
+        };
+        #[expect(
+            unsafe_code,
+            reason = "Audited `dlopen(NULL, flags)` query against current process image."
+        )]
+        // SAFETY: Passing null filename to `dlopen` is standard POSIX behavior returning the global process handle.
+        let raw = unsafe { NonNull::new(dlopen(core::ptr::null(), flags)) }?;
+        let handle = LoadedModuleHandle { raw };
+        let entry = lookup_symbol_in_raw_handle(handle.raw, module_name)?;
+        Some((handle, entry))
+    }
+    #[cfg(windows)]
+    {
+        if module_name.contains('\0') {
+            return None;
+        }
+        #[expect(
+            unsafe_code,
+            reason = "Audited `GetModuleHandleExW` + `K32EnumProcessModules` export scan across loaded process modules."
+        )]
+        // SAFETY: All output slots and module pointer arrays are stack-initialized and bounds-checked.
+        unsafe {
+            let mut main_mod: *mut c_void = core::ptr::null_mut();
+            if win32_dl::GetModuleHandleExW(0, core::ptr::null(), &raw mut main_mod) != 0
+                && let Some(raw) = NonNull::new(main_mod)
+            {
+                let handle = LoadedModuleHandle { raw };
+                if let Some(entry) = lookup_symbol_in_raw_handle(handle.raw, module_name) {
+                    return Some((handle, entry));
+                }
+            }
+            let mut mods: [*mut c_void; 256] = [core::ptr::null_mut(); 256];
+            let mut needed: u32 = 0;
+            let cap_bytes = u32::try_from(core::mem::size_of_val(&mods)).unwrap_or(0);
+            if win32_dl::K32EnumProcessModules(
+                win32_dl::GetCurrentProcess(),
+                mods.as_mut_ptr(),
+                cap_bytes,
+                &raw mut needed,
+            ) != 0
+            {
+                let count = (needed as usize / core::mem::size_of::<*mut c_void>()).min(mods.len());
+                for &m in mods.get(..count).unwrap_or(&[]) {
+                    if let Some(raw) = NonNull::new(m)
+                        && let Some(entry) = lookup_symbol_in_raw_handle(raw, module_name)
+                    {
+                        let mut pinned: *mut c_void = core::ptr::null_mut();
+                        if win32_dl::GetModuleHandleExW(
+                            win32_dl::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            m.cast::<u16>(),
+                            &raw mut pinned,
+                        ) != 0
+                            && let Some(pinned_nn) = NonNull::new(pinned)
+                        {
+                            return Some((LoadedModuleHandle { raw: pinned_nn }, entry));
+                        }
+                    }
+                }
+            }
+            None
+        }
+    }
 }
 
-/// Builds candidate shared-object filenames for `module_name` across `.dylib` and `.so`.
+/// Splits a `COB_LIBRARY_PATH` / `COB_FILE_PATH` / `COB_PRE_LOAD` path list on `;`, `:`, and `${PATHSEP}`,
+/// preserving Windows drive-letter prefixes (`C:\...` and `C:/...`).
+///
+/// # Arguments
+///
+/// * `raw` - Raw environment path list string.
+#[must_use]
+pub fn split_cobol_search_path_list(raw: &str) -> Vec<PathBuf> {
+    let norm = raw.replace("${PATHSEP}", ";").replace("$PATHSEP", ";");
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = norm.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let is_drive_colon = ch == ':'
+            && cur.len() == 1
+            && cur.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && chars
+                .peek()
+                .is_some_and(|&next_ch| next_ch == '/' || next_ch == '\\');
+        if ch == ';' || (ch == ':' && !is_drive_colon) {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                out.push(PathBuf::from(trimmed));
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        out.push(PathBuf::from(trimmed));
+    }
+    out
+}
+
+/// Builds candidate shared-object filenames for `module_name` across `.dll`, `.dylib`, and `.so`.
 ///
 /// # Arguments
 ///
 /// * `module_name` - Trimmed COBOL module identifier.
 #[must_use]
 pub fn candidate_library_filenames(module_name: &str) -> Vec<String> {
+    #[cfg(windows)]
+    let os = TargetOsFamily::Windows;
+    #[cfg(not(windows))]
+    let os = TargetOsFamily::Linux;
+    candidate_library_filenames_for_os(module_name, os)
+}
+
+/// Builds candidate shared-object filenames for `(module_name, os_family)`, ordering `.dll` first on Windows.
+///
+/// # Arguments
+///
+/// * `module_name` - Trimmed COBOL module identifier.
+/// * `os_family` - Target OS family governing extension search order.
+#[must_use]
+pub fn candidate_library_filenames_for_os(
+    module_name: &str,
+    os_family: TargetOsFamily,
+) -> Vec<String> {
     let trimmed = module_name.trim();
     let lower = trimmed.to_ascii_lowercase();
     let mut stems = vec![String::from(trimmed)];
     if lower != trimmed {
         stems.push(lower);
     }
+    let exts: &[&str] = if os_family == TargetOsFamily::Windows {
+        &["dll", "so"]
+    } else {
+        &["dylib", "so"]
+    };
     let mut out = Vec::with_capacity(stems.len().saturating_mul(4));
     for stem in stems {
-        for ext in ["dylib", "so"] {
+        for ext in exts {
             out.push(format!("{stem}.{ext}"));
             out.push(format!("lib{stem}.{ext}"));
         }
@@ -857,6 +1153,7 @@ fn is_macho_or_elf_file(path: &Path) -> bool {
     matches!(
         magic,
         [0x7F, b'E', b'L', b'F']
+            | [b'M', b'Z', ..]
             | [0xCF | 0xCE, 0xFA, 0xED, 0xFE]
             | [0xFE, 0xED, 0xFA, 0xCF | 0xCE]
             | [0xCA, 0xFE, 0xBA, 0xBE]
@@ -1012,7 +1309,9 @@ fn scan_sibling_dsos_for_primary_program(
         for dent in rd.flatten() {
             let p = dent.path();
             let is_dso = p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("so") || ext.eq_ignore_ascii_case("dylib")
+                ext.eq_ignore_ascii_case("so")
+                    || ext.eq_ignore_ascii_case("dylib")
+                    || ext.eq_ignore_ascii_case("dll")
             });
             if !is_dso {
                 continue;
@@ -1068,34 +1367,97 @@ pub fn open_shared_object_with_scope(
     scope: SymbolVisibilityScope,
 ) -> Result<LoadedModuleHandle> {
     let path_str = lib_path.to_string_lossy().into_owned();
-    let c_path = CString::new(path_str.clone()).map_err(|_| CoblangError::DynamicModuleLoad {
-        module_name: path_str.clone(),
-        searched_paths: path_str.clone(),
-        message: String::from("library path contains interior NUL byte"),
-    })?;
-    let flags = match scope {
-        SymbolVisibilityScope::Local => RTLD_OPEN_FLAGS,
-        SymbolVisibilityScope::Global => RTLD_GLOBAL_OPEN_FLAGS,
-    };
+    open_shared_object_named(lib_path, &path_str, scope)
+}
 
-    #[expect(
-        unsafe_code,
-        reason = "Audited `dlopen` with explicit visibility flags on validated NUL-terminated path."
-    )]
-    // SAFETY: `c_path` is a valid NUL-terminated path string.
-    let raw_opt = unsafe {
-        let _ = dlerror();
-        NonNull::new(dlopen(c_path.as_ptr(), flags))
-    };
+/// Opens `lib_path` with `scope`, tagging any [`CoblangError::DynamicModuleLoad`] with `diag_module_name`.
+///
+/// # Arguments
+///
+/// * `lib_path` - Path to `.dll`, `.dylib`, or `.so` shared library.
+/// * `diag_module_name` - Module identifier attached to load error diagnostics.
+/// * `scope` - Symbol visibility scope (`Local` vs `Global`).
+///
+/// # Errors
+///
+/// Returns [`CoblangError::DynamicModuleLoad`] if `lib_path` contains interior NUL bytes or opening fails.
+fn open_shared_object_named(
+    lib_path: &Path,
+    diag_module_name: &str,
+    scope: SymbolVisibilityScope,
+) -> Result<LoadedModuleHandle> {
+    let path_str = lib_path.to_string_lossy().into_owned();
+    #[cfg(unix)]
+    {
+        let c_path =
+            CString::new(path_str.clone()).map_err(|_| CoblangError::DynamicModuleLoad {
+                module_name: String::from(diag_module_name),
+                searched_paths: path_str.clone(),
+                message: String::from("library path contains interior NUL byte"),
+            })?;
+        let flags = match scope {
+            SymbolVisibilityScope::Local => RTLD_OPEN_FLAGS,
+            SymbolVisibilityScope::Global => RTLD_GLOBAL_OPEN_FLAGS,
+        };
 
-    let Some(raw) = raw_opt else {
-        return Err(CoblangError::DynamicModuleLoad {
-            module_name: path_str.clone(),
-            searched_paths: path_str,
-            message: last_dlerror_message(),
-        });
-    };
-    Ok(LoadedModuleHandle { raw })
+        #[expect(
+            unsafe_code,
+            reason = "Audited `dlopen` with explicit visibility flags on validated NUL-terminated path."
+        )]
+        // SAFETY: `c_path` is a valid NUL-terminated path string.
+        let raw_opt = unsafe {
+            let _ = dlerror();
+            NonNull::new(dlopen(c_path.as_ptr(), flags))
+        };
+
+        let Some(raw) = raw_opt else {
+            return Err(CoblangError::DynamicModuleLoad {
+                module_name: String::from(diag_module_name),
+                searched_paths: path_str,
+                message: last_dlerror_message(),
+            });
+        };
+        Ok(LoadedModuleHandle { raw })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        let _ = scope;
+        if path_str.contains('\0') {
+            return Err(CoblangError::DynamicModuleLoad {
+                module_name: String::from(diag_module_name),
+                searched_paths: path_str,
+                message: String::from("library path contains interior NUL byte"),
+            });
+        }
+        let mut wide: Vec<u16> = lib_path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let flags = if lib_path.is_absolute() {
+            win32_dl::LOAD_WITH_ALTERED_SEARCH_PATH
+        } else {
+            0
+        };
+        #[expect(
+            unsafe_code,
+            reason = "Audited `LoadLibraryExW` call on NUL-terminated UTF-16 path."
+        )]
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 string.
+        let raw_opt = unsafe {
+            NonNull::new(win32_dl::LoadLibraryExW(
+                wide.as_ptr(),
+                core::ptr::null_mut(),
+                flags,
+            ))
+        };
+        let Some(raw) = raw_opt else {
+            return Err(CoblangError::DynamicModuleLoad {
+                module_name: String::from(diag_module_name),
+                searched_paths: path_str,
+                message: last_dlerror_message(),
+            });
+        };
+        Ok(LoadedModuleHandle { raw })
+    }
 }
 
 /// Opens `lib_path` with `RTLD_NOW | RTLD_GLOBAL` so its exported symbols participate in
@@ -1122,7 +1484,9 @@ pub fn open_shared_object_global(lib_path: &Path) -> Result<LoadedModuleHandle> 
 fn expand_preload_placeholders(raw_spec: &str) -> String {
     #[cfg(target_os = "macos")]
     let host_ext = "dylib";
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    let host_ext = "dll";
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let host_ext = "so";
 
     let mut out = raw_spec
@@ -1228,6 +1592,7 @@ pub fn preload_module_by_name(spec: &str, search_dirs: &[PathBuf]) -> Result<Loa
 ///
 /// Returns [`CoblangError::DynamicModuleLoad`] if `sym_cstr` is absent from `handle`.
 fn lookup_raw_symbol(handle: &LoadedModuleHandle, sym_cstr: &CStr) -> Result<NonNull<c_void>> {
+    #[cfg(unix)]
     #[expect(
         unsafe_code,
         reason = "Audited `dlsym` lookup on open `LoadedModuleHandle` and `CStr`."
@@ -1236,6 +1601,18 @@ fn lookup_raw_symbol(handle: &LoadedModuleHandle, sym_cstr: &CStr) -> Result<Non
     let raw_opt = unsafe {
         let _ = dlerror();
         NonNull::new(dlsym(handle.raw.as_ptr(), sym_cstr.as_ptr()))
+    };
+    #[cfg(windows)]
+    #[expect(
+        unsafe_code,
+        reason = "Audited `GetProcAddress` lookup on open `LoadedModuleHandle` and `CStr`."
+    )]
+    // SAFETY: `handle.raw` is a valid open `HMODULE` and `sym_cstr` is NUL-terminated.
+    let raw_opt = unsafe {
+        NonNull::new(win32_dl::GetProcAddress(
+            handle.raw.as_ptr(),
+            sym_cstr.as_ptr(),
+        ))
     };
     raw_opt.ok_or_else(|| CoblangError::DynamicModuleLoad {
         module_name: sym_cstr.to_string_lossy().into_owned(),
@@ -1345,7 +1722,7 @@ fn resolve_cobcrun_target<'a>(
     spec: &'a CobcrunExecSpec<'a>,
     kept_handles: &mut Vec<LoadedModuleHandle>,
 ) -> Result<(ResolvedEntrySymbol, String, &'a [String])> {
-    if spec.target.contains('/')
+    if spec.target.contains(['/', '\\'])
         && let Some((first_arg, rest_args)) = spec.args.split_first()
         && let Ok(dso_handle) = preload_module_by_name(spec.target, spec.search_dirs)
     {
@@ -1377,7 +1754,7 @@ fn resolve_cobcrun_target<'a>(
 /// `O_RDWR | O_NOCTTY` flags on macOS (`0x0002 | 0x20000`).
 const PTY_OPEN_FLAGS: c_int = 0x0002_0002;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 /// `O_RDWR | O_NOCTTY` flags on Linux (`0x0002 | 0x0100`).
 const PTY_OPEN_FLAGS: c_int = 0x0102;
 
@@ -1385,7 +1762,7 @@ const PTY_OPEN_FLAGS: c_int = 0x0102;
 /// `O_NONBLOCK` flag on macOS (`0x0004`).
 const PTY_NONBLOCK_FLAG: c_int = 0x0004;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 /// `O_NONBLOCK` flag on Linux (`0x0800`).
 const PTY_NONBLOCK_FLAG: c_int = 0x0800;
 
@@ -1393,10 +1770,11 @@ const PTY_NONBLOCK_FLAG: c_int = 0x0800;
 /// `TIOCSWINSZ` ioctl request number on macOS.
 const PTY_TIOCSWINSZ: std::ffi::c_ulong = 0x8008_7467;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 /// `TIOCSWINSZ` ioctl request number on Linux.
 const PTY_TIOCSWINSZ: std::ffi::c_ulong = 0x5414;
 
+#[cfg(unix)]
 /// POSIX `struct winsize` passed to `ioctl(TIOCSWINSZ)`.
 #[repr(C)]
 struct RawPtyWinsize {
@@ -1410,10 +1788,12 @@ struct RawPtyWinsize {
     ypixel: u16,
 }
 
+#[cfg(unix)]
 /// Opaque aligned buffer large enough to hold `struct termios` on macOS and Linux.
 #[repr(C, align(8))]
 struct RawPtyTermios([u8; 128]);
 
+#[cfg(unix)]
 #[expect(
     unsafe_code,
     reason = "POSIX pseudo-terminal C-ABI declarations (`posix_openpt`, `grantpt`, `unlockpt`, `ptsname`, `open`, `close`, `ioctl`, `fcntl`, `tcgetattr`, `cfmakeraw`, `tcsetattr`)."
@@ -1493,6 +1873,7 @@ unsafe extern "C" {
     fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const RawPtyTermios) -> c_int;
 }
 
+#[cfg(unix)]
 /// Internal POSIX pseudo-terminal backend abstraction enabling deterministic branch testing.
 trait PtyBackend {
     /// Allocates a new POSIX pseudo-terminal master file descriptor (`< 0` on error).
@@ -1542,9 +1923,11 @@ trait PtyBackend {
     fn set_master_nonblocking(&self, master_fd: c_int);
 }
 
+#[cfg(unix)]
 /// Production [`PtyBackend`] backed by libc POSIX PTY functions.
 struct PosixPtyBackend;
 
+#[cfg(unix)]
 impl PtyBackend for PosixPtyBackend {
     /// Invokes `posix_openpt(O_RDWR | O_NOCTTY)`.
     fn openpt(&self) -> c_int {
@@ -1674,6 +2057,7 @@ impl PtyBackend for PosixPtyBackend {
 /// # Errors
 ///
 /// Returns [`CoblangError::RunnerExecution`] if dimensions are zero or PTY allocation/setup fails.
+#[cfg(unix)]
 fn open_raw_pty_pair_with_backend(
     rows: u16,
     cols: u16,
@@ -1749,6 +2133,7 @@ fn open_raw_pty_pair_with_backend(
 /// # Errors
 ///
 /// Returns [`CoblangError::RunnerExecution`] if POSIX PTY allocation fails.
+#[cfg(unix)]
 #[expect(
     unsafe_code,
     reason = "Audited POSIX PTY setup wrapping raw file descriptors into `OwnedFd` immediately."
@@ -1767,6 +2152,140 @@ pub fn open_raw_pty_pair(
     // SAFETY: Same as above for `slave_raw`.
     let slave_fd = unsafe { OwnedFd::from_raw_fd(slave_raw) };
     Ok((std::fs::File::from(master_fd), slave_fd))
+}
+
+#[cfg(windows)]
+/// RAII Windows 10/11 `ConPTY` (`HPCON`) session owning master write/read pipes and child stdio pipes.
+#[derive(Debug)]
+pub struct WinConPtySession {
+    /// Raw `HPCON` pseudo-console handle (`ClosePseudoConsole` on drop).
+    hpcon: usize,
+    /// Host pipe writing keystrokes into the pseudo-console.
+    pub host_input: std::fs::File,
+    /// Host pipe reading VT100 output rendered by the pseudo-console.
+    pub host_output: std::fs::File,
+    /// Child `stdin` pipe handle passed to `Stdio::from`.
+    pub child_stdin: std::os::windows::io::OwnedHandle,
+    /// Child `stdout`/`stderr` pipe handle passed to `Stdio::from`.
+    pub child_stdout: std::os::windows::io::OwnedHandle,
+}
+
+#[cfg(windows)]
+impl Drop for WinConPtySession {
+    /// Closes the owned `HPCON` pseudo-console handle via `ClosePseudoConsole`.
+    fn drop(&mut self) {
+        if self.hpcon != 0 {
+            #[expect(
+                unsafe_code,
+                reason = "Audited RAII `ClosePseudoConsole` release of `HPCON`."
+            )]
+            // SAFETY: `self.hpcon` was created by `CreatePseudoConsole` and is closed once in `Drop`.
+            unsafe {
+                win32_dl::ClosePseudoConsole(self.hpcon as *mut c_void);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+/// Allocates a Windows 10/11 `ConPTY` session (`CreatePseudoConsole`) sized to `(rows, cols)`.
+///
+/// # Arguments
+///
+/// * `rows` - Terminal row height (`>= 1`).
+/// * `cols` - Terminal column width (`>= 1`).
+/// * `test_id` - Test identifier attached to [`CoblangError::RunnerExecution`] on failure.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::RunnerExecution`] if dimensions are zero or pipe/`ConPTY` creation fails.
+pub fn open_conpty_session(rows: u16, cols: u16, test_id: &str) -> Result<WinConPtySession> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+
+    if rows == 0 || cols == 0 {
+        return Err(CoblangError::RunnerExecution {
+            test_id: String::from(test_id),
+            message: String::from("invalid zero ConPTY dimensions"),
+        });
+    }
+    let coord: u32 = u32::from(cols) | (u32::from(rows) << 16);
+    #[expect(
+        unsafe_code,
+        reason = "Audited `CreatePipe` + `CreatePseudoConsole` setup wrapping raw handles into `OwnedHandle`."
+    )]
+    // SAFETY: All pipe handles are checked and wrapped in `OwnedHandle` immediately so early returns never leak.
+    unsafe {
+        let (mut pty_in_r, mut host_in_w) = (core::ptr::null_mut(), core::ptr::null_mut());
+        if win32_dl::CreatePipe(&raw mut pty_in_r, &raw mut host_in_w, core::ptr::null(), 0) == 0 {
+            return Err(CoblangError::RunnerExecution {
+                test_id: String::from(test_id),
+                message: String::from("CreatePipe(input) failed"),
+            });
+        }
+        let pty_in_guard = OwnedHandle::from_raw_handle(pty_in_r);
+        let host_in_guard = OwnedHandle::from_raw_handle(host_in_w);
+
+        let (mut host_out_r, mut pty_out_w) = (core::ptr::null_mut(), core::ptr::null_mut());
+        if win32_dl::CreatePipe(
+            &raw mut host_out_r,
+            &raw mut pty_out_w,
+            core::ptr::null(),
+            0,
+        ) == 0
+        {
+            return Err(CoblangError::RunnerExecution {
+                test_id: String::from(test_id),
+                message: String::from("CreatePipe(output) failed"),
+            });
+        }
+        let host_out_guard = OwnedHandle::from_raw_handle(host_out_r);
+        let pty_out_guard = OwnedHandle::from_raw_handle(pty_out_w);
+
+        let mut hpcon: *mut c_void = core::ptr::null_mut();
+        let hr = win32_dl::CreatePseudoConsole(coord, pty_in_r, pty_out_w, 0, &raw mut hpcon);
+        if hr != 0 || hpcon.is_null() {
+            return Err(CoblangError::RunnerExecution {
+                test_id: String::from(test_id),
+                message: format!("CreatePseudoConsole failed (HRESULT 0x{hr:08X})"),
+            });
+        }
+        Ok(WinConPtySession {
+            hpcon: hpcon.expose_provenance(),
+            host_input: std::fs::File::from(host_in_guard),
+            host_output: std::fs::File::from(host_out_guard),
+            child_stdin: pty_in_guard,
+            child_stdout: pty_out_guard,
+        })
+    }
+}
+
+#[cfg(windows)]
+/// Returns the number of queued bytes readable from `pipe` without blocking (`PeekNamedPipe`).
+///
+/// # Arguments
+///
+/// * `pipe` - Open Win32 read pipe [`std::fs::File`] (`ConPTY` `host_output`).
+#[must_use]
+pub fn win32_pipe_available_bytes(pipe: &std::fs::File) -> usize {
+    use std::os::windows::io::AsRawHandle as _;
+
+    let mut avail: u32 = 0;
+    #[expect(
+        unsafe_code,
+        reason = "Audited `PeekNamedPipe` query on borrowed `File` handle with null buffer."
+    )]
+    // SAFETY: `pipe` owns a valid Win32 handle; `avail` is stack-allocated and all optional pointers are null.
+    let ok = unsafe {
+        win32_dl::PeekNamedPipe(
+            pipe.as_raw_handle(),
+            core::ptr::null_mut(),
+            0,
+            core::ptr::null_mut(),
+            &raw mut avail,
+            core::ptr::null_mut(),
+        )
+    };
+    if ok == 0 { 0 } else { avail as usize }
 }
 
 #[cfg(test)]
@@ -1954,6 +2473,9 @@ mod pty_tests {
         assert!(is_macho_or_elf_file(&macho_p));
         assert!(resolve_and_load_module("ELFBIN", std::slice::from_ref(&dir)).is_err());
         assert!(resolve_and_load_module("MACHObin", std::slice::from_ref(&dir)).is_err());
+        let mz_p = dir.join("pebin");
+        let _ = std::fs::write(&mz_p, [b'M', b'Z', 0x90, 0x00]);
+        assert!(is_macho_or_elf_file(&mz_p));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -6,12 +6,15 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use coblang_codegen::{
-    LinkArtifactKind, LinkerInvocationSpec, build_dwarf_compile_unit_spec, emit_dwarf_debug_info,
-    emit_llvm_ir_text, emit_target_assembly, emit_target_object, host_default_target_triple,
-    invoke_system_linker, locate_runtime_lib_dir, resolve_output_path, translate_to_llvm_module,
+    CodegenEmissionOptions, DebugInfoEmissionConfig, LinkArtifactKind, LinkerInvocationSpec,
+    build_dwarf_compile_unit_spec, emit_debug_info_for_format, emit_llvm_ir_text,
+    emit_target_assembly, emit_target_object_with_options, format_combined_command_error,
+    host_default_target_triple, invoke_system_linker, locate_runtime_lib_dir, resolve_output_path,
+    translate_to_llvm_module,
 };
 use coblang_common::{
-    CoblangError, CobolExitCode, CompilationMode, DriverFlavor, FeatureTag, Result, TextEncoding,
+    CoblangError, CobolExitCode, CompilationMode, DebugInfoFormat, DriverFlavor, FeatureTag,
+    LtoMode, OptimizationLevel, Result, RuntimeLinkStrategy, TargetObjectFormat, TextEncoding,
 };
 use coblang_diag::{
     Diagnostic, DiagnosticCode, DiagnosticSink, DialectConfig, SourceMap, SymbolInterner,
@@ -785,6 +788,16 @@ fn apply_single_extra_driver_flag(
         if !apply_ebcdic_table_cli_flag(accum.dialect_cfg, tbl_spec, cwd, ebcdic_lbl, stderr) {
             return Ok(false);
         }
+    } else if let Some(triple) = flag.strip_prefix("--target=") {
+        accum.dialect_cfg.apply_target_triple(triple.trim());
+    } else if matches!(
+        flag,
+        "-flto" | "-flto=thin" | "-flto=full" | "-fno-lto" | "-gdwarf" | "-gcodeview"
+    ) || flag.starts_with("-march=")
+        || flag.starts_with("-mcpu=")
+        || flag.starts_with("-fuse-ld=")
+    {
+        // Handled by codegen/linker emission options.
     } else {
         apply_extra_dialect_flag(accum.dialect_cfg, flag, cwd)?;
     }
@@ -2261,17 +2274,22 @@ fn run_syntax_only_mode(
     })
 }
 
-/// Checks whether an input file extension represents a precompiled `.o` / `.a` / `.so` / `.dylib` link input.
+/// Checks whether an input file extension represents a precompiled `.o`/`.obj`/`.a`/`.lib`/`.so`/`.dylib`/`.dll` link input.
 ///
 /// # Arguments
 ///
 /// * `input` - Input path string.
 #[must_use]
-fn is_prebuilt_link_input(input: &str) -> bool {
+pub fn is_prebuilt_link_input(input: &str) -> bool {
     Path::new(input)
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|ext| matches!(ext, "o" | "a" | "so" | "dylib"))
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "o" | "obj" | "a" | "lib" | "so" | "dylib" | "dll"
+            )
+        })
 }
 
 /// Explicit `-x <lang>` and C-standard policy for `cc` companion compilation.
@@ -2362,6 +2380,7 @@ fn is_c_or_asm_companion_input(input: &str, cwd: &Path) -> bool {
 /// # Errors
 ///
 /// Returns [`CoblangError::Io`] or [`CoblangError::LinkerInvocation`] when `cc` fails.
+#[cfg(not(windows))]
 fn compile_c_companion_object(
     c_path: &Path,
     obj_out: &Path,
@@ -2404,10 +2423,124 @@ fn compile_c_companion_object(
         return Err(CoblangError::LinkerInvocation {
             linker_bin: String::from("cc"),
             exit_code: output.status.code(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            stderr: format_combined_command_error(&output.stdout, &output.stderr),
         });
     }
     Ok(())
+}
+
+/// Compiles a companion `.c` source file into a COFF `.obj` on Windows using `cl.exe` or `clang-cl.exe`.
+///
+/// # Arguments
+///
+/// * `c_path` - Full path to the `.c` source file.
+/// * `obj_out` - Destination `.obj` file path.
+/// * `parsed` - Parsed CLI invocation.
+/// * `cwd` - Working directory.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if MSVC discovery fails or `cl.exe` / `clang-cl.exe` exits non-zero.
+#[cfg(windows)]
+fn compile_c_companion_object(
+    c_path: &Path,
+    obj_out: &Path,
+    parsed: &ParsedDriverInvocation,
+    cwd: &Path,
+) -> Result<()> {
+    use coblang_codegen::{HostMsvcFsProbe, discover_msvc_environment};
+    use coblang_common::TargetArch;
+
+    ensure_parent_dir(obj_out);
+    let triple = parsed
+        .target_triple_override()
+        .map_or_else(host_default_target_triple, String::from);
+    let arch = TargetArch::from_target_triple(&triple);
+    let msvc = discover_msvc_environment(
+        arch,
+        parsed.prefer_lld_linker(),
+        &|k| std::env::var(k).ok(),
+        &HostMsvcFsProbe::default(),
+    )?;
+    let args = build_msvc_cl_companion_args(c_path, obj_out, parsed, cwd, &msvc.include_dirs);
+    let output = std::process::Command::new(&msvc.c_compiler_path)
+        .args(&args)
+        .output()?;
+    if !output.status.success() {
+        return Err(CoblangError::LinkerInvocation {
+            linker_bin: msvc.c_compiler_path.display().to_string(),
+            exit_code: output.status.code(),
+            stderr: format_combined_command_error(&output.stdout, &output.stderr),
+        });
+    }
+    Ok(())
+}
+
+/// Builds MSVC `cl.exe` / `clang-cl.exe` command-line flags for compiling a companion `.c` source into `obj_out`.
+///
+/// # Arguments
+///
+/// * `c_path` - Full path to the companion `.c` source file.
+/// * `obj_out` - Destination `.obj` path.
+/// * `parsed` - Parsed CLI invocation (`include_dirs`, `c_compiler_flags`, `optimization`).
+/// * `cwd` - Working directory.
+/// * `msvc_includes` - Discovered VC and Windows SDK header directories.
+#[must_use]
+pub fn build_msvc_cl_companion_args(
+    c_path: &Path,
+    obj_out: &Path,
+    parsed: &ParsedDriverInvocation,
+    cwd: &Path,
+    msvc_includes: &[PathBuf],
+) -> Vec<String> {
+    let mut args = vec![
+        String::from("/nologo"),
+        String::from("/c"),
+        String::from("/std:c17"),
+        String::from("/MD"),
+        String::from("/Gy"),
+        String::from("/Gw"),
+        String::from("/Brepro"),
+        String::from("/EHs-c-"),
+    ];
+    if parsed.optimization == OptimizationLevel::O0 {
+        args.push(String::from("/Od"));
+    } else {
+        args.push(String::from("/O2"));
+    }
+    if parsed.debug_info_enabled() {
+        args.push(String::from("/Z7"));
+    }
+    args.push(format!(
+        "/I{}",
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/coblang-rt-abi/include"
+        )
+    ));
+    for dir in &parsed.include_dirs {
+        args.push(format!(
+            "/I{}",
+            cwd.join(dir.trim_end_matches(['/', BS])).display()
+        ));
+    }
+    for sys_inc in msvc_includes {
+        args.push(format!("/I{}", sys_inc.display()));
+    }
+    for cflag in &parsed.c_compiler_flags {
+        for tok in cflag.split_whitespace() {
+            if let Some(def) = tok.strip_prefix("-D") {
+                args.push(format!("/D{def}"));
+            } else if let Some(inc) = tok.strip_prefix("-I") {
+                args.push(format!("/I{inc}"));
+            } else if tok.starts_with('/') {
+                args.push(String::from(tok));
+            }
+        }
+    }
+    args.push(format!("/Fo{}", obj_out.display()));
+    args.push(c_path.to_string_lossy().into_owned());
+    args
 }
 
 /// Resolves output `.o` path, compiles a companion `.c`/`.s` source file, and appends it to `link_objects`.
@@ -2722,6 +2855,41 @@ fn stage_runtime_ctor_shim_if_needed(
     if !need_sigterm && custom_callfh.is_none() && !implicit_init {
         return Ok(());
     }
+    let c_code = format_portable_ctor_shim_c_source(
+        need_sigterm,
+        continue_after_lines,
+        custom_callfh,
+        implicit_init,
+    );
+
+    let pid = std::process::id();
+    let seq = CTOR_SHIM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_c = cwd.join(format!("__coblang_ctor_{pid}_{seq}.c"));
+    let tmp_o = cwd.join(format!("__coblang_ctor_{pid}_{seq}.o"));
+    std::fs::write(&tmp_c, c_code.as_bytes())?;
+    let compile_res = compile_c_companion_object(&tmp_c, &tmp_o, parsed, cwd);
+    let _ = std::fs::remove_file(&tmp_c);
+    compile_res?;
+    link_objects.push(tmp_o.clone());
+    scratch_objects.push(tmp_o);
+    Ok(())
+}
+
+/// Renders portable C17 source registering `__coblang_ctor_shim` via `.CRT$XCU` on MSVC and `__attribute__((constructor))` on GCC/Clang.
+///
+/// # Arguments
+///
+/// * `need_sigterm` - Whether to include the `SIGTERM` / `SetConsoleCtrlHandler` stacktrace shim.
+/// * `continue_after_lines` - `(file_basename, line)` pairs for `CONTINUE AFTER` statements.
+/// * `custom_callfh` - Optional validated `-fcallfh=<sym>` identifier.
+/// * `implicit_init` - Whether `-fimplicit-init` is active.
+#[must_use]
+pub fn format_portable_ctor_shim_c_source(
+    need_sigterm: bool,
+    continue_after_lines: &[(String, u32)],
+    custom_callfh: Option<&str>,
+    implicit_init: bool,
+) -> String {
     let mut c_code = String::new();
     if need_sigterm {
         c_code.push_str(SIGTERM_SHIM_C_PREFIX);
@@ -2739,7 +2907,7 @@ fn stage_runtime_ctor_shim_if_needed(
     if implicit_init {
         c_code.push_str("extern void coblang_rt_set_implicit_init(int);\n");
     }
-    c_code.push_str("__attribute__((constructor)) static void __coblang_ctor_shim(void) {\n");
+    c_code.push_str("#ifdef _MSC_VER\nstatic void __cdecl __coblang_ctor_shim(void);\n#pragma section(\".CRT$XCU\", read)\n__declspec(allocate(\".CRT$XCU\")) static void (__cdecl *__coblang_ctor_ptr)(void) = __coblang_ctor_shim;\nstatic void __cdecl __coblang_ctor_shim(void) {\n#else\n__attribute__((constructor)) static void __coblang_ctor_shim(void) {\n#endif\n");
     if need_sigterm {
         c_code.push_str("    __coblang_sigterm_init();\n");
     }
@@ -2752,18 +2920,7 @@ fn stage_runtime_ctor_shim_if_needed(
         c_code.push_str("    coblang_rt_set_implicit_init(1);\n");
     }
     c_code.push_str("}\n");
-
-    let pid = std::process::id();
-    let seq = CTOR_SHIM_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_c = cwd.join(format!("__coblang_ctor_{pid}_{seq}.c"));
-    let tmp_o = cwd.join(format!("__coblang_ctor_{pid}_{seq}.o"));
-    std::fs::write(&tmp_c, c_code.as_bytes())?;
-    let compile_res = compile_c_companion_object(&tmp_c, &tmp_o, parsed, cwd);
-    let _ = std::fs::remove_file(&tmp_c);
-    compile_res?;
-    link_objects.push(tmp_o.clone());
-    scratch_objects.push(tmp_o);
-    Ok(())
+    c_code
 }
 
 /// Resolves single-file stage outputs (`.c`, `.s`, `.o`, `.ll`), mapping `"-"` to stem `"a"`.
@@ -3311,6 +3468,14 @@ fn run_compiled_job(
         let rt_s = rt_dir.to_string_lossy().into_owned();
         cmd.env("DYLD_LIBRARY_PATH", &rt_s);
         cmd.env("LD_LIBRARY_PATH", &rt_s);
+        #[cfg(windows)]
+        {
+            let cur_path = std::env::var("PATH").ok();
+            cmd.env(
+                "PATH",
+                prepend_dir_to_search_path(&rt_dir, cur_path.as_deref(), ';'),
+            );
+        }
         for (k, v) in env_vars {
             cmd.env(k, v);
         }
@@ -3369,7 +3534,12 @@ fn translate_and_stage_llvm_unit(
     let (stdout, link_objects, scratch_objects) = outputs;
     let (hir_mod, source_map, interner) = hir_meta;
     let llvm_mod = translate_to_llvm_module(lowered_llvm)?;
-    if parsed.debug_info_enabled() {
+    let triple = parsed
+        .target_triple_override()
+        .map_or_else(host_default_target_triple, String::from);
+    let obj_fmt = TargetObjectFormat::from_target_triple(&triple);
+    let dbg_fmt = parsed.resolve_debug_info_format(obj_fmt);
+    if dbg_fmt != DebugInfoFormat::None {
         let src_path = cwd.join(input);
         let cu_spec = build_dwarf_compile_unit_spec(
             hir_mod,
@@ -3378,9 +3548,15 @@ fn translate_and_stage_llvm_unit(
             &src_path,
             parsed.optimization,
         );
-        emit_dwarf_debug_info(&llvm_mod, &cu_spec)?;
+        emit_debug_info_for_format(
+            &llvm_mod,
+            &cu_spec,
+            &DebugInfoEmissionConfig {
+                format: dbg_fmt,
+                target_triple: triple.clone(),
+            },
+        )?;
     }
-    let triple = host_default_target_triple();
     emit_or_stage_llvm_artifact(
         parsed,
         cwd,
@@ -3392,6 +3568,39 @@ fn translate_and_stage_llvm_unit(
         link_objects,
         scratch_objects,
     )
+}
+
+/// Prepends `dir` ahead of `existing` using `sep` (`';'` on Windows, `':'` on Unix).
+///
+/// # Arguments
+///
+/// * `dir` - Directory path to prepend.
+/// * `existing` - Optional existing `PATH` / `LD_LIBRARY_PATH` value.
+/// * `sep` - Platform path-list delimiter (`';'` or `':'`).
+#[must_use]
+pub fn prepend_dir_to_search_path(dir: &Path, existing: Option<&str>, sep: char) -> String {
+    match existing.filter(|s| !s.is_empty()) {
+        Some(rest) => format!("{}{sep}{rest}", dir.display()),
+        None => dir.display().to_string(),
+    }
+}
+
+/// Resolves [`RuntimeLinkStrategy`] from `parsed` (`CrossLangThinLto` under `-flto=thin`, `StaticRuntime` under `-static`, else `DynamicRuntime`).
+///
+/// # Arguments
+///
+/// * `parsed` - Parsed driver CLI options.
+#[must_use]
+pub fn resolve_runtime_link_strategy(parsed: &ParsedDriverInvocation) -> RuntimeLinkStrategy {
+    if parsed.resolve_lto_mode() == LtoMode::Thin
+        && parsed.link_binding == crate::LinkBindingMode::ForceStaticAll
+    {
+        RuntimeLinkStrategy::CrossLangThinLto
+    } else if parsed.link_binding == crate::LinkBindingMode::ForceStaticAll {
+        RuntimeLinkStrategy::StaticRuntime
+    } else {
+        RuntimeLinkStrategy::DynamicRuntime
+    }
 }
 
 /// Invokes the system linker for module/executable modes and cleans up temporary `.o` files.
@@ -3483,8 +3692,20 @@ fn emit_or_stage_llvm_artifact(
             std::fs::write(out_path, asm_text.as_bytes())?;
         }
         CompilationMode::CompileObject => {
-            let obj = emit_target_object(llvm_mod, triple, parsed.optimization)?;
-            let out_path = resolve_stage_output_path(cwd, input, cleaned_out.as_deref(), "o");
+            let emit_opts = CodegenEmissionOptions {
+                cpu_spec: parsed.resolve_target_cpu_spec(),
+                runtime_link: resolve_runtime_link_strategy(parsed),
+                lto_mode: parsed.resolve_lto_mode(),
+            };
+            let obj =
+                emit_target_object_with_options(llvm_mod, triple, parsed.optimization, &emit_opts)?;
+            let def_ext =
+                if TargetObjectFormat::from_target_triple(triple) == TargetObjectFormat::Coff {
+                    "obj"
+                } else {
+                    "o"
+                };
+            let out_path = resolve_stage_output_path(cwd, input, cleaned_out.as_deref(), def_ext);
             ensure_parent_dir(&out_path);
             std::fs::write(out_path, obj.as_bytes())?;
         }
@@ -3492,7 +3713,13 @@ fn emit_or_stage_llvm_artifact(
         | CompilationMode::BuildExecutable
         | CompilationMode::PreprocessOnly
         | CompilationMode::SyntaxOnly => {
-            let obj = emit_target_object(llvm_mod, triple, parsed.optimization)?;
+            let emit_opts = CodegenEmissionOptions {
+                cpu_spec: parsed.resolve_target_cpu_spec(),
+                runtime_link: resolve_runtime_link_strategy(parsed),
+                lto_mode: parsed.resolve_lto_mode(),
+            };
+            let obj =
+                emit_target_object_with_options(llvm_mod, triple, parsed.optimization, &emit_opts)?;
             if let Some(st_dir) = extract_save_temps_dir(parsed, cwd) {
                 std::fs::create_dir_all(&st_dir)?;
                 let stem = if input == "-" {
@@ -3560,6 +3787,7 @@ fn resolve_runtime_lib_dir(env_vars: &[(String, String)]) -> Result<PathBuf> {
 /// # Errors
 ///
 /// Propagates runtime library lookup or native system linker invocation errors.
+#[cfg(not(windows))]
 fn link_compiled_objects(
     parsed: &ParsedDriverInvocation,
     env_vars: &[(String, String)],
@@ -3628,6 +3856,101 @@ fn link_compiled_objects(
     {
         let _ = std::fs::copy(&output_path, output_path.with_extension(""));
     }
+    Ok(output_path)
+}
+
+/// Invokes `lld-link.exe` or `link.exe` on Windows MSVC for `-m` (`.dll`) and `-x` (`.exe`) targets.
+///
+/// # Arguments
+///
+/// * `parsed` - Parsed driver CLI options.
+/// * `env_vars` - Environment overrides (`COBLANG_RT_LIB_DIR`).
+/// * `cwd` - Working directory.
+/// * `link_objects` - COFF `.obj` / `.lib` files to link.
+///
+/// # Errors
+///
+/// Propagates runtime locator, MSVC SDK discovery, or `link.exe`/`lld-link.exe` invocation errors.
+#[cfg(windows)]
+fn link_compiled_objects(
+    parsed: &ParsedDriverInvocation,
+    env_vars: &[(String, String)],
+    cwd: &Path,
+    link_objects: &[PathBuf],
+) -> Result<PathBuf> {
+    use coblang_codegen::{
+        HostMsvcFsProbe, MsvcLinkerSpec, discover_msvc_environment, invoke_msvc_linker,
+    };
+    use coblang_common::{StackReserveBytes, TargetArch};
+
+    let rt_dir = resolve_runtime_lib_dir(env_vars)?;
+    let (kind, default_ext) = if parsed.mode == CompilationMode::CompileModule {
+        (LinkArtifactKind::SharedModule, "dll")
+    } else {
+        (LinkArtifactKind::Executable, "exe")
+    };
+    let primary_in = parsed.inputs.first().map_or("a", String::as_str);
+    let stem_path = if primary_in == "-" {
+        Path::new("a.cob")
+    } else {
+        Path::new(primary_in)
+    };
+    let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
+    if let Some(out_s) = cleaned_out.as_deref()
+        && out_s.ends_with(['/', BS])
+    {
+        let dir = cwd.join(out_s.trim_end_matches(['/', BS]));
+        let _ = std::fs::create_dir_all(&dir);
+    }
+    let mut output_path = resolve_output_path(cwd, stem_path, cleaned_out.as_deref(), default_ext);
+    if output_path.extension().is_none() {
+        let _ = output_path.set_extension(default_ext);
+    }
+    ensure_parent_dir(&output_path);
+
+    let triple = parsed
+        .target_triple_override()
+        .map_or_else(host_default_target_triple, String::from);
+    let arch = TargetArch::from_target_triple(&triple);
+    let msvc = discover_msvc_environment(
+        arch,
+        parsed.prefer_lld_linker(),
+        &|k| {
+            env_vars
+                .iter()
+                .rfind(|(ek, _)| ek == k)
+                .map(|(_, ev)| ev.clone())
+                .or_else(|| std::env::var(k).ok())
+        },
+        &HostMsvcFsProbe::default(),
+    )?;
+    let mut extra_lib_dirs: Vec<PathBuf> = parsed
+        .library_dirs
+        .iter()
+        .map(|d| cwd.join(d.trim_end_matches(['/', '\\'])))
+        .collect();
+    extra_lib_dirs.extend(msvc.all_lib_dirs());
+
+    let debug_pdb_path = parsed
+        .debug_info_enabled()
+        .then(|| output_path.with_extension("pdb"));
+    let spec = MsvcLinkerSpec {
+        flavor: msvc.linker_flavor,
+        linker_bin: msvc.linker_path.display().to_string(),
+        arch,
+        kind,
+        object_inputs: link_objects.to_vec(),
+        output_path: output_path.clone(),
+        runtime_lib_dir: rt_dir,
+        extra_lib_dirs,
+        extra_libs: parsed.libraries.clone(),
+        runtime_strategy: resolve_runtime_link_strategy(parsed),
+        debug_pdb_path,
+        opt_level: parsed.optimization,
+        stack_reserve: StackReserveBytes::DEFAULT_8_MIB,
+        exported_symbols: Vec::new(),
+    };
+    invoke_msvc_linker(&spec)?;
     Ok(output_path)
 }
 

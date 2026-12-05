@@ -6,16 +6,18 @@
 use std::error::Error as StdError;
 
 use coblang_common::{
-    ByteLength, ByteOffset, Capability, CoblangError, CobolExitCode, ColumnNumber, CompilationMode,
-    CompileCSpec, CompileCobolSpec, DataItemId, DiagnosticSeverity, Dialect, DigitCount,
-    ExpansionId, ExpectedDiagnostic, FeatureTag, FileConnectorId, FileId, FileStatusCode,
-    FileStatusKind, IoSlabCapacity, LevelNumber, LineNumber, LlvmPassPipelinePreset,
-    LlvmToolchainVersion, NistModule, OptimizationLevel, OutputMatcher, PackedByteLen, ProcedureId,
+    ByteLength, ByteOffset, CCompilerFlavor, Capability, CoblangError, CobolExitCode, ColumnNumber,
+    CompilationMode, CompileCSpec, CompileCobolSpec, DataItemId, DebugInfoFormat,
+    DiagnosticSeverity, Dialect, DigitCount, ExpansionId, ExpectedDiagnostic, FeatureTag,
+    FileConnectorId, FileId, FileStatusCode, FileStatusKind, IoSlabCapacity, LevelNumber,
+    LineNumber, LinkerFlavor, LlvmPassPipelinePreset, LlvmToolchainVersion, LtoMode,
+    MsvcCrtLinkage, NistModule, OptimizationLevel, OutputMatcher, PackedByteLen, ProcedureId,
     ProgramUnitId, Provenance, ReportId, ResolvedLocation, ResourceLimitKind, Result,
-    RunBinarySpec, ScaleFactor, ScopeId, SourceFormat, SourceSpan, SpeedupRatioCeiling,
-    StorageLinkageScope, SuiteId, SymbolId, TestManifest, TestOutcome, TestStep, TextEncoding,
-    WorkspaceFile, decode_manifest_bundle, encode_manifest_bundle, hex_decode, hex_decode_utf8,
-    hex_encode,
+    RunBinarySpec, RuntimeLinkStrategy, ScaleFactor, ScopeId, SourceFormat, SourceSpan,
+    SpeedupRatioCeiling, StackReserveBytes, StorageLinkageScope, SuiteId, SymbolId, TargetArch,
+    TargetCpuSpec, TargetDataModel, TargetObjectFormat, TargetOsFamily, TestManifest, TestOutcome,
+    TestStep, TextEncoding, WorkspaceFile, decode_manifest_bundle, encode_manifest_bundle,
+    hex_decode, hex_decode_utf8, hex_encode,
 };
 
 /// Exercises harness/frontend `Display` and `Error` implementations of [`CoblangError`].
@@ -220,6 +222,25 @@ fn benchmark_and_passbuilder_error_variants_format_cleanly() {
             workload: String::from("06_table_search_subscript"),
             observed_ratio: String::from("1.25x"),
             ceiling_ratio: String::from("1.00x"),
+        },
+        CoblangError::MsvcToolchainDiscovery {
+            component: "vswhere",
+            reason: String::from("Visual Studio Build Tools not found"),
+        },
+        CoblangError::CrtLinkageMismatch {
+            expected_crt: "/MD",
+            detected_crt: String::from("/MT"),
+            library_path: String::from("C:\\llvm-mlir-20\\lib"),
+        },
+        CoblangError::DebugInfoEmission {
+            format: "CodeView-PDB",
+            target_triple: String::from("x86_64-pc-windows-msvc"),
+            message: String::from("invalid subprogram scope"),
+        },
+        CoblangError::LtoPipeline {
+            mode: "ThinLTO",
+            stage: "bitcode-write",
+            message: String::from("summary index failure"),
         },
     ];
     for err in &bench_errors {
@@ -1042,5 +1063,167 @@ fn optimization_and_benchmark_domain_types_roundtrip() -> Result<()> {
 
     assert!(StorageLinkageScope::ModuleInternalSingleImage.is_module_internal());
     assert!(!StorageLinkageScope::ExternallyVisibleShared.is_module_internal());
+    Ok(())
+}
+
+/// Exercises MSVC, target-triple, data-model, linker/compiler, debug-info, CPU, LTO, and stack-reserve types.
+#[test]
+fn msvc_target_and_lto_domain_types_roundtrip() {
+    assert_eq!(
+        TargetOsFamily::from_target_triple("x86_64-pc-windows-msvc"),
+        TargetOsFamily::Windows
+    );
+    assert_eq!(
+        TargetOsFamily::from_target_triple("aarch64-apple-darwin"),
+        TargetOsFamily::MacOs
+    );
+    assert_eq!(
+        TargetOsFamily::from_target_triple("arm64-apple-macosx15.0.0"),
+        TargetOsFamily::MacOs
+    );
+    assert_eq!(
+        TargetOsFamily::from_target_triple("x86_64-unknown-linux-gnu"),
+        TargetOsFamily::Linux
+    );
+    assert_eq!(
+        TargetOsFamily::from_target_triple("x86_64-unknown-freebsd"),
+        TargetOsFamily::OtherUnix
+    );
+
+    assert_eq!(TargetOsFamily::Windows.default_exe_extension(), "exe");
+    assert_eq!(TargetOsFamily::Linux.default_exe_extension(), "");
+    assert_eq!(TargetOsFamily::Windows.default_module_extension(), "dll");
+    assert_eq!(TargetOsFamily::MacOs.default_module_extension(), "dylib");
+    assert_eq!(TargetOsFamily::Linux.default_module_extension(), "so");
+    assert_eq!(TargetOsFamily::Windows.default_object_extension(), "obj");
+    assert_eq!(TargetOsFamily::MacOs.default_object_extension(), "o");
+
+    assert_eq!(
+        TargetObjectFormat::from_target_triple("x86_64-pc-windows-msvc"),
+        TargetObjectFormat::Coff
+    );
+    assert_eq!(
+        TargetObjectFormat::from_target_triple("aarch64-apple-darwin"),
+        TargetObjectFormat::MachO
+    );
+    assert_eq!(
+        TargetObjectFormat::from_target_triple("x86_64-unknown-linux-gnu"),
+        TargetObjectFormat::Elf
+    );
+    assert!(TargetObjectFormat::Coff.is_coff());
+    assert!(!TargetObjectFormat::Elf.is_coff());
+
+    assert_eq!(
+        TargetArch::from_target_triple("x86_64-pc-windows-msvc"),
+        TargetArch::X86_64
+    );
+    assert_eq!(
+        TargetArch::from_target_triple("amd64-unknown-freebsd"),
+        TargetArch::X86_64
+    );
+    assert_eq!(
+        TargetArch::from_target_triple("aarch64-pc-windows-msvc"),
+        TargetArch::Aarch64
+    );
+    assert_eq!(
+        TargetArch::from_target_triple("arm64-apple-darwin"),
+        TargetArch::Aarch64
+    );
+    assert_eq!(
+        TargetArch::from_target_triple("riscv64gc-unknown-linux-gnu"),
+        TargetArch::Other
+    );
+    assert_eq!(TargetArch::X86_64.msvc_machine_flag(), "/MACHINE:X64");
+    assert_eq!(TargetArch::Other.msvc_machine_flag(), "/MACHINE:X64");
+    assert_eq!(TargetArch::Aarch64.msvc_machine_flag(), "/MACHINE:ARM64");
+
+    assert_eq!(
+        TargetDataModel::from_target_triple("x86_64-pc-windows-msvc"),
+        TargetDataModel::Llp64
+    );
+    assert_eq!(
+        TargetDataModel::from_target_triple("x86_64-unknown-linux-gnu"),
+        TargetDataModel::Lp64
+    );
+    assert_eq!(TargetDataModel::Llp64.c_long_byte_width(), 4);
+    assert_eq!(TargetDataModel::Lp64.c_long_byte_width(), 8);
+
+    assert!(!LinkerFlavor::UnixCc.is_msvc_style());
+    assert!(LinkerFlavor::MsvcLink.is_msvc_style());
+    assert!(LinkerFlavor::LldLink.is_msvc_style());
+
+    assert!(!CCompilerFlavor::PosixCc.is_msvc_style());
+    assert!(CCompilerFlavor::MsvcCl.is_msvc_style());
+    assert!(CCompilerFlavor::ClangCl.is_msvc_style());
+}
+
+/// Exercises runtime link strategy, CRT linkage, debug-info format, CPU target, LTO, and stack-reserve types.
+#[test]
+fn msvc_crt_debug_cpu_lto_and_stack_roundtrip() -> Result<()> {
+    assert_ne!(
+        RuntimeLinkStrategy::DynamicRuntime,
+        RuntimeLinkStrategy::StaticRuntime
+    );
+    assert_ne!(
+        RuntimeLinkStrategy::StaticRuntime,
+        RuntimeLinkStrategy::CrossLangThinLto
+    );
+
+    assert_eq!(MsvcCrtLinkage::DynamicMd.cl_flag(), "/MD");
+    assert_eq!(MsvcCrtLinkage::StaticMt.cl_flag(), "/MT");
+
+    assert_eq!(
+        DebugInfoFormat::default_for_object_format(TargetObjectFormat::Coff),
+        DebugInfoFormat::CodeViewPdb
+    );
+    assert_eq!(
+        DebugInfoFormat::default_for_object_format(TargetObjectFormat::Elf),
+        DebugInfoFormat::DwarfV4
+    );
+    assert_eq!(DebugInfoFormat::None.label(), "None");
+    assert_eq!(DebugInfoFormat::DwarfV4.label(), "DWARF-v4");
+    assert_eq!(DebugInfoFormat::CodeViewPdb.label(), "CodeView-PDB");
+
+    assert_eq!(
+        TargetCpuSpec::parse_cli_value("native")?,
+        TargetCpuSpec::NativeHost
+    );
+    assert_eq!(
+        TargetCpuSpec::parse_cli_value("baseline")?,
+        TargetCpuSpec::BaselineForTriple
+    );
+    assert_eq!(
+        TargetCpuSpec::parse_cli_value("default")?,
+        TargetCpuSpec::BaselineForTriple
+    );
+    assert_eq!(
+        TargetCpuSpec::parse_cli_value(" x86-64-v3 ")?,
+        TargetCpuSpec::ExplicitCpu(String::from("x86-64-v3"))
+    );
+    assert!(TargetCpuSpec::parse_cli_value("   ").is_err());
+    assert!(TargetCpuSpec::parse_cli_value("bad\0cpu").is_err());
+
+    assert_eq!(LtoMode::parse_cli_flag("-fno-lto")?, LtoMode::Disabled);
+    assert_eq!(LtoMode::parse_cli_flag("-flto=thin")?, LtoMode::Thin);
+    assert_eq!(LtoMode::parse_cli_flag("-flto")?, LtoMode::Fat);
+    assert_eq!(LtoMode::parse_cli_flag("-flto=full")?, LtoMode::Fat);
+    assert_eq!(LtoMode::parse_cli_flag("-flto=fat")?, LtoMode::Fat);
+    assert!(LtoMode::parse_cli_flag("-flto=bogus").is_err());
+    assert_eq!(LtoMode::Disabled.label(), "NoLTO");
+    assert_eq!(LtoMode::Thin.label(), "ThinLTO");
+    assert_eq!(LtoMode::Fat.label(), "FatLTO");
+
+    assert_eq!(StackReserveBytes::DEFAULT_8_MIB.get(), 8_388_608);
+    assert_eq!(
+        StackReserveBytes::DEFAULT_8_MIB.to_msvc_link_arg(),
+        "/STACK:8388608"
+    );
+    assert_eq!(StackReserveBytes::try_new(65_536)?.get(), 65_536);
+    assert_eq!(
+        StackReserveBytes::try_new(1_073_741_824)?.get(),
+        1_073_741_824
+    );
+    assert!(StackReserveBytes::try_new(65_535).is_err());
+    assert!(StackReserveBytes::try_new(1_073_741_825).is_err());
     Ok(())
 }

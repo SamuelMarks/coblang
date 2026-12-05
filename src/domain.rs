@@ -1174,3 +1174,358 @@ impl StorageLinkageScope {
         matches!(self, Self::ModuleInternalSingleImage)
     }
 }
+
+/// Operating-system family of a compilation or execution target triple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TargetOsFamily {
+    /// Linux ELF targets (`*-linux-*`).
+    Linux,
+    /// Apple Darwin Mach-O targets (`*-apple-darwin*` / `*-apple-macosx*`).
+    MacOs,
+    /// Microsoft Windows PE/COFF targets (`*-windows-*`).
+    Windows,
+    /// Other POSIX/Unix-like targets (`freebsd`, `openbsd`, `netbsd`, etc.).
+    OtherUnix,
+}
+
+impl TargetOsFamily {
+    /// Classifies the operating-system family of a target triple string.
+    ///
+    /// # Arguments
+    ///
+    /// * `triple` - LLVM/Rust target triple string (e.g. `"x86_64-pc-windows-msvc"`).
+    #[must_use]
+    pub fn from_target_triple(triple: &str) -> Self {
+        let lower = triple.to_ascii_lowercase();
+        if lower.contains("windows") {
+            Self::Windows
+        } else if lower.contains("apple-darwin") || lower.contains("apple-macosx") {
+            Self::MacOs
+        } else if lower.contains("linux") {
+            Self::Linux
+        } else {
+            Self::OtherUnix
+        }
+    }
+
+    /// Returns the default executable file extension (without leading dot) for this OS family.
+    #[must_use]
+    pub const fn default_exe_extension(self) -> &'static str {
+        match self {
+            Self::Windows => "exe",
+            Self::Linux | Self::MacOs | Self::OtherUnix => "",
+        }
+    }
+
+    /// Returns the default dynamically loadable COBOL module extension (without leading dot).
+    #[must_use]
+    pub const fn default_module_extension(self) -> &'static str {
+        match self {
+            Self::Windows => "dll",
+            Self::MacOs => "dylib",
+            Self::Linux | Self::OtherUnix => "so",
+        }
+    }
+
+    /// Returns the default relocatable native object extension (without leading dot).
+    #[must_use]
+    pub const fn default_object_extension(self) -> &'static str {
+        match self {
+            Self::Windows => "obj",
+            Self::Linux | Self::MacOs | Self::OtherUnix => "o",
+        }
+    }
+}
+
+/// Binary object container format of a target triple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TargetObjectFormat {
+    /// Executable and Linkable Format (`ELF`, Linux/BSD).
+    Elf,
+    /// Mach Object format (`Mach-O`, macOS/iOS).
+    MachO,
+    /// Portable Executable / Common Object File Format (`PE/COFF`, Windows).
+    Coff,
+}
+
+impl TargetObjectFormat {
+    /// Derives the native object container format from a target triple string.
+    ///
+    /// # Arguments
+    ///
+    /// * `triple` - LLVM/Rust target triple string.
+    #[must_use]
+    pub fn from_target_triple(triple: &str) -> Self {
+        match TargetOsFamily::from_target_triple(triple) {
+            TargetOsFamily::Windows => Self::Coff,
+            TargetOsFamily::MacOs => Self::MachO,
+            TargetOsFamily::Linux | TargetOsFamily::OtherUnix => Self::Elf,
+        }
+    }
+
+    /// Returns `true` when this object format is Windows PE/COFF (`Coff`).
+    #[must_use]
+    pub const fn is_coff(self) -> bool {
+        matches!(self, Self::Coff)
+    }
+}
+
+/// CPU instruction-set architecture of a target triple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TargetArch {
+    /// 64-bit x86 (`x86_64` / `amd64`).
+    X86_64,
+    /// 64-bit ARM (`aarch64` / `arm64`).
+    Aarch64,
+    /// Any other target architecture.
+    Other,
+}
+
+impl TargetArch {
+    /// Classifies the CPU architecture prefix of `triple`.
+    ///
+    /// # Arguments
+    ///
+    /// * `triple` - LLVM/Rust target triple string.
+    #[must_use]
+    pub fn from_target_triple(triple: &str) -> Self {
+        let lower = triple.to_ascii_lowercase();
+        if lower.starts_with("x86_64") || lower.starts_with("amd64") {
+            Self::X86_64
+        } else if lower.starts_with("aarch64") || lower.starts_with("arm64") {
+            Self::Aarch64
+        } else {
+            Self::Other
+        }
+    }
+
+    /// Returns the MSVC `link.exe` / `lld-link.exe` `/MACHINE:` flag for this architecture.
+    #[must_use]
+    pub const fn msvc_machine_flag(self) -> &'static str {
+        match self {
+            Self::X86_64 | Self::Other => "/MACHINE:X64",
+            Self::Aarch64 => "/MACHINE:ARM64",
+        }
+    }
+}
+
+/// C integer/pointer data model (`LP64` vs Windows `LLP64`) governing `SIGNED-LONG` / `UNSIGNED-LONG`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TargetDataModel {
+    /// 64-bit `long` and 64-bit pointers (`8` bytes for `SIGNED-LONG`, standard on 64-bit Unix).
+    Lp64,
+    /// 32-bit `long` and 64-bit `long long`/pointers (`4` bytes for `SIGNED-LONG`, standard on 64-bit Windows MSVC).
+    Llp64,
+}
+
+impl TargetDataModel {
+    /// Selects the C data model corresponding to `triple`.
+    ///
+    /// # Arguments
+    ///
+    /// * `triple` - LLVM/Rust target triple string.
+    #[must_use]
+    pub fn from_target_triple(triple: &str) -> Self {
+        match TargetOsFamily::from_target_triple(triple) {
+            TargetOsFamily::Windows => Self::Llp64,
+            TargetOsFamily::Linux | TargetOsFamily::MacOs | TargetOsFamily::OtherUnix => Self::Lp64,
+        }
+    }
+
+    /// Returns the compile-time byte width of C `long` (`SIGNED-LONG` / `UNSIGNED-LONG` in COBOL).
+    #[must_use]
+    pub const fn c_long_byte_width(self) -> u8 {
+        match self {
+            Self::Lp64 => 8,
+            Self::Llp64 => 4,
+        }
+    }
+}
+
+/// System linker command-line flavor used to produce executables and shared modules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LinkerFlavor {
+    /// POSIX/Unix C compiler driver (`cc`, `clang`, `gcc`).
+    UnixCc,
+    /// Microsoft Visual C++ linker (`link.exe`).
+    MsvcLink,
+    /// LLVM COFF linker (`lld-link.exe` / `lld-link`).
+    LldLink,
+}
+
+impl LinkerFlavor {
+    /// Returns `true` when this linker uses MSVC `/FLAG` command-line syntax (`MsvcLink` or `LldLink`).
+    #[must_use]
+    pub const fn is_msvc_style(self) -> bool {
+        matches!(self, Self::MsvcLink | Self::LldLink)
+    }
+}
+
+/// Host C compiler command-line flavor used for companion `.c` sources and runtime shims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CCompilerFlavor {
+    /// POSIX/GNU-style C compiler (`cc`, `clang`, `gcc`).
+    PosixCc,
+    /// Microsoft Visual C++ compiler (`cl.exe`).
+    MsvcCl,
+    /// LLVM MSVC-compatible C compiler driver (`clang-cl.exe` / `clang-cl`).
+    ClangCl,
+}
+
+impl CCompilerFlavor {
+    /// Returns `true` when this compiler accepts MSVC `/c`, `/MD`, `/Fo` flags (`MsvcCl` or `ClangCl`).
+    #[must_use]
+    pub const fn is_msvc_style(self) -> bool {
+        matches!(self, Self::MsvcCl | Self::ClangCl)
+    }
+}
+
+/// Runtime library linking strategy for `libcoblang_rt` / `coblang_rt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RuntimeLinkStrategy {
+    /// Link against shared runtime (`coblang_rt.dll.lib` / `libcoblang_rt.{so,dylib}`) so `.exe` and `.dll` modules share run-unit state.
+    DynamicRuntime,
+    /// Link against static archive (`coblang_rt.lib` / `libcoblang_rt.a`) for standalone single-file executables (`-static`).
+    StaticRuntime,
+    /// Emit LLVM `ThinLTO` bitcode objects and link against bitcode runtime via `lld` / `lld-link` (`-flto=thin`).
+    CrossLangThinLto,
+}
+
+/// MSVC C/C++ runtime library linkage mode (`/MD` vs `/MT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MsvcCrtLinkage {
+    /// Multi-threaded dynamic UCRT DLL (`/MD`, Rust default `-C target-feature=-crt-static`).
+    DynamicMd,
+    /// Multi-threaded static CRT (`/MT`, `-C target-feature=+crt-static`).
+    StaticMt,
+}
+
+impl MsvcCrtLinkage {
+    /// Returns the MSVC `cl.exe` / `clang-cl.exe` flag string (`"/MD"` or `"/MT"`).
+    #[must_use]
+    pub const fn cl_flag(self) -> &'static str {
+        match self {
+            Self::DynamicMd => "/MD",
+            Self::StaticMt => "/MT",
+        }
+    }
+}
+
+/// Debug metadata format emitted into compiled LLVM modules and object files when `-g` is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DebugInfoFormat {
+    /// Debug metadata emission disabled.
+    None,
+    /// Standard DWARF v4 debug info (`.debug_info`, default on ELF and Mach-O).
+    DwarfV4,
+    /// Microsoft `CodeView` debug info (`.debug$S` / `.debug$T` + `.pdb`, default on Windows PE/COFF).
+    CodeViewPdb,
+}
+
+impl DebugInfoFormat {
+    /// Returns the default active [`DebugInfoFormat`] when `-g` is passed for `object_format`.
+    ///
+    /// # Arguments
+    ///
+    /// * `object_format` - Target container format (`Elf`, `MachO`, or `Coff`).
+    #[must_use]
+    pub const fn default_for_object_format(object_format: TargetObjectFormat) -> Self {
+        match object_format {
+            TargetObjectFormat::Coff => Self::CodeViewPdb,
+            TargetObjectFormat::Elf | TargetObjectFormat::MachO => Self::DwarfV4,
+        }
+    }
+
+    /// Returns the human-readable format label used in [`CoblangError::DebugInfoEmission`].
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::DwarfV4 => "DWARF-v4",
+            Self::CodeViewPdb => "CodeView-PDB",
+        }
+    }
+}
+
+/// Target CPU microarchitecture selector passed via `-march=` / `-mcpu=`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum TargetCpuSpec {
+    /// Use the curated target-triple baseline (`apple-m1` on macOS ARM64, `x86-64-v2` on Windows x64, `generic` elsewhere).
+    BaselineForTriple,
+    /// Probe the host CPU name and ISA feature bits via LLVM (`-march=native` / `-mcpu=native`).
+    NativeHost,
+    /// Explicit LLVM CPU model name (e.g. `"x86-64-v3"`, `"znver4"`, `"neoverse-n1"`).
+    ExplicitCpu(String),
+}
+
+impl TargetCpuSpec {
+    /// Parses a `-march=<val>` or `-mcpu=<val>` argument string into a [`TargetCpuSpec`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Trimmed CPU/architecture name supplied on the CLI.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] if `raw` is empty or contains interior NUL bytes.
+    pub fn parse_cli_value(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(CoblangError::InvalidCli {
+                message: format!("invalid empty or NUL-containing CPU target `{raw}`"),
+            });
+        }
+        if trimmed == "native" {
+            Ok(Self::NativeHost)
+        } else if trimmed == "baseline" || trimmed == "default" {
+            Ok(Self::BaselineForTriple)
+        } else {
+            Ok(Self::ExplicitCpu(String::from(trimmed)))
+        }
+    }
+}
+
+/// Link-Time Optimization (`LTO`) mode requested on the compiler CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LtoMode {
+    /// Standard per-unit native object emission without LTO.
+    Disabled,
+    /// Scalable parallel summary-driven `ThinLTO` (`-flto=thin`).
+    Thin,
+    /// Monolithic whole-program LTO (`-flto` / `-flto=full`).
+    Fat,
+}
+
+impl LtoMode {
+    /// Parses `-flto`, `-flto=thin`, `-flto=full`, or `-fno-lto` into an [`LtoMode`].
+    ///
+    /// # Arguments
+    ///
+    /// * `flag` - Raw CLI flag token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] if `flag` specifies an unsupported `-flto=` value.
+    pub fn parse_cli_flag(flag: &str) -> Result<Self> {
+        match flag {
+            "-fno-lto" => Ok(Self::Disabled),
+            "-flto=thin" => Ok(Self::Thin),
+            "-flto" | "-flto=full" | "-flto=fat" => Ok(Self::Fat),
+            other => Err(CoblangError::InvalidCli {
+                message: format!(
+                    "unsupported LTO flag `{other}` (expected `-flto`, `-flto=thin`, `-flto=full`, or `-fno-lto`)"
+                ),
+            }),
+        }
+    }
+
+    /// Returns the human-readable label used in [`CoblangError::LtoPipeline`].
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Disabled => "NoLTO",
+            Self::Thin => "ThinLTO",
+            Self::Fat => "FatLTO",
+        }
+    }
+}

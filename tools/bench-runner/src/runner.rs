@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use coblang_common::{CoblangError, Result, SpeedupRatioCeiling};
+use coblang_common::{CoblangError, Result, SpeedupRatioCeiling, TargetOsFamily};
 
 use crate::domain::{
     BenchmarkSuiteReport, BenchmarkTimeoutMs, BenchmarkWorkloadRow, ByteSize, CoblangOptSlot,
@@ -349,6 +349,36 @@ fn build_subprocess_env(
     coblang_bin: &Path,
     env: &ToolSearchEnv,
 ) -> Vec<(String, String)> {
+    build_subprocess_env_for_os(args, coblang_bin, env, crate::HOST_OS_FAMILY)
+}
+
+/// Builds a deterministic subprocess environment forwarding Unix/Windows/MSVC toolchain variables
+/// and `COBLANG_RT_LIB_DIR` (prepending `rt_dir` to `PATH` on Windows so `coblang_rt.dll` resolves).
+///
+/// # Arguments
+///
+/// * `args` - Benchmark CLI configuration.
+/// * `coblang_bin` - Resolved `coblang` executable path.
+/// * `env` - Ambient [`ToolSearchEnv`].
+/// * `host_os` - Target [`TargetOsFamily`].
+#[must_use]
+pub fn build_subprocess_env_for_os(
+    args: &BenchmarkCliArgs,
+    coblang_bin: &Path,
+    env: &ToolSearchEnv,
+    host_os: TargetOsFamily,
+) -> Vec<(String, String)> {
+    let rt_dir = if let Some(explicit_rt) = &args.rt_lib_dir {
+        Some(explicit_rt.display().to_string())
+    } else if let Some(ambient_rt) = env.get_env_for_os("COBLANG_RT_LIB_DIR", host_os) {
+        Some(ambient_rt.to_owned())
+    } else {
+        coblang_bin
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| dir.display().to_string())
+    };
+
     let mut pairs = Vec::new();
     for key in [
         "PATH",
@@ -361,26 +391,59 @@ fn build_subprocess_env(
         "DYLD_LIBRARY_PATH",
         "CC",
         "CFLAGS",
+        "SystemRoot",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "LIB",
+        "LIBPATH",
+        "INCLUDE",
+        "VCINSTALLDIR",
+        "VCToolsInstallDir",
+        "WindowsSdkDir",
+        "WindowsSdkVersion",
+        "UniversalCRTSdkDir",
+        "UCRTVersion",
     ] {
-        if let Some(val) = env.get_env(key) {
-            pairs.push((String::from(key), val.to_owned()));
+        if let Some(val) = env.get_env_for_os(key, host_os) {
+            if key == "PATH"
+                && host_os == TargetOsFamily::Windows
+                && let Some(rt_val) = &rt_dir
+            {
+                pairs.push((String::from("PATH"), format!("{rt_val};{val}")));
+            } else {
+                pairs.push((String::from(key), val.to_owned()));
+            }
         }
     }
 
-    let rt_dir = if let Some(explicit_rt) = &args.rt_lib_dir {
-        Some(explicit_rt.display().to_string())
-    } else if let Some(ambient_rt) = env.get_env("COBLANG_RT_LIB_DIR") {
-        Some(ambient_rt.to_owned())
-    } else {
-        coblang_bin
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .map(|dir| dir.display().to_string())
-    };
     if let Some(dir_val) = rt_dir {
+        if host_os == TargetOsFamily::Windows && !pairs.iter().any(|(k, _)| k == "PATH") {
+            pairs.push((String::from("PATH"), dir_val.clone()));
+        }
         pairs.push((String::from("COBLANG_RT_LIB_DIR"), dir_val));
     }
     pairs
+}
+
+/// Formats the relative sandbox execution command passed to `hyperfine --shell=none` for `host_os`.
+///
+/// # Arguments
+///
+/// * `exe_name` - Compiled binary filename inside `sandbox`.
+/// * `host_os` - Target [`TargetOsFamily`].
+#[must_use]
+pub fn format_sandbox_run_command(exe_name: &str, host_os: TargetOsFamily) -> String {
+    if host_os == TargetOsFamily::Windows {
+        format!(".\\{exe_name}")
+    } else {
+        format!("./{exe_name}")
+    }
 }
 
 /// Discovers and filters `.cob` / `.cbl` workloads in `suite_dir`.
@@ -488,6 +551,7 @@ fn measure_with_hyperfine(
     let spec = BenchCommandSpec {
         program: ctx.hyperfine_bin.clone(),
         args: vec![
+            String::from("--shell=none"),
             String::from("--warmup"),
             ctx.args.warmup_runs.get().to_string(),
             String::from("--runs"),
@@ -534,7 +598,7 @@ fn measure_compiler_slot(
 ) -> Result<CompilerModeMetrics> {
     let compile_cmd = format_hyperfine_command(compiler_bin, compile_args);
     let compile_stats = measure_with_hyperfine(compile_json, &compile_cmd, sandbox, ctx)?;
-    let run_cmd = format!("./{exe_name}");
+    let run_cmd = format_sandbox_run_command(exe_name, crate::HOST_OS_FAMILY);
     let run_stats = measure_with_hyperfine(run_json, &run_cmd, sandbox, ctx)?;
     Ok(CompilerModeMetrics {
         compile: compile_stats,

@@ -6,18 +6,29 @@ pub mod debug_info;
 pub mod linker;
 /// Audited `coblang-mlir-ffi` MLIR 20/23 -> LLVM 20/23 translation and `TargetMachine` emission bridge.
 pub mod llvm_bridge;
+/// Pure-safe Visual Studio Build Tools and Windows 10/11 SDK discovery (`cl.exe`, `link.exe`, `lld-link.exe`, `ucrt`, `um`).
+pub mod msvc_sdk;
 
 pub use coblang_mlir_ffi::active_llvm_toolchain_version;
 pub use debug_info::{
-    DwarfCompileUnitSpec, DwarfDataTypeKind, DwarfGlobalVarSpec, DwarfLocalVarSpec,
-    DwarfSubprogramSpec, build_dwarf_compile_unit_spec, emit_dwarf_debug_info,
+    DebugInfoEmissionConfig, DwarfCompileUnitSpec, DwarfDataTypeKind, DwarfGlobalVarSpec,
+    DwarfLocalVarSpec, DwarfSubprogramSpec, build_dwarf_compile_unit_spec,
+    emit_debug_info_for_format, emit_dwarf_debug_info, normalize_debug_path_for_format,
 };
 pub use linker::{
-    LinkArtifactKind, LinkerInvocationSpec, invoke_system_linker, locate_runtime_lib_dir,
-    resolve_output_path,
+    LinkArtifactKind, LinkerInvocationSpec, MsvcLinkerSpec, format_combined_command_error,
+    invoke_msvc_linker, invoke_system_linker, locate_runtime_lib_dir, resolve_output_path,
 };
 pub use llvm_bridge::{
-    CompiledObjectArtifact, OwnedLlvmModule, emit_llvm_ir_text, emit_target_assembly,
-    emit_target_object, host_default_target_triple, normalize_target_assembly_for_gnu_as,
-    optimize_llvm_module, run_llvm_pass_pipeline, translate_to_llvm_module,
+    CodegenEmissionOptions, CoffSymbolBinding, CompiledObjectArtifact, OwnedLlvmModule,
+    apply_coff_module_attributes, classify_coff_symbol_visibility, emit_llvm_ir_text,
+    emit_target_assembly, emit_target_object, emit_target_object_with_options,
+    host_default_target_triple, is_runtime_abi_symbol, normalize_target_assembly_for_gnu_as,
+    optimize_llvm_module, resolve_target_cpu_and_features, run_llvm_pass_pipeline,
+    run_lto_pre_link_passes, select_baseline_cpu_for_triple, select_baseline_features_for_triple,
+    select_lto_pre_link_pipeline, translate_to_llvm_module,
+};
+pub use msvc_sdk::{
+    HostMsvcFsProbe, MsvcEnvironmentSpec, MsvcFsProbe, discover_msvc_environment,
+    run_vswhere_install_query, split_semicolon_paths,
 };

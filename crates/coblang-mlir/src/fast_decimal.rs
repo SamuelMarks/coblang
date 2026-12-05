@@ -423,6 +423,19 @@ pub struct FastDecimalCmpPlan<'a> {
     pub eval_width: FastNumericWidth,
 }
 
+/// Entry-block `alloca` slot hoisting a non-aliased scalar `COMP-3` / `ZonedDecimal` item across a pure `PERFORM` loop.
+#[derive(Clone, Copy)]
+pub(crate) struct HoistedLoopDecimalSlot<'ctx, 'b> {
+    /// Entry-block `!llvm.ptr` (`alloca i64` or `alloca i128`) holding the unpacked signed integer value.
+    pub(crate) val_slot: Value<'ctx, 'b>,
+    /// Entry-block `!llvm.ptr` (`alloca i1`) tracking whether at least one store executed inside the loop.
+    pub(crate) dirty_slot: Value<'ctx, 'b>,
+    /// Width of `val_slot` (`Bits64` or `Bits128`).
+    pub(crate) width: FastNumericWidth,
+    /// Declared decimal scale of the hoisted item.
+    pub(crate) scale: i16,
+}
+
 /// Cached signed unpacked SSA integer for a non-aliased scalar `DataItemId` within a single basic block.
 #[derive(Clone, Copy)]
 pub(crate) struct CachedFastDecimal<'ctx, 'b> {
@@ -1223,6 +1236,44 @@ fn emit_apply_packed_sign_nibble<'ctx, 'b, 'e: 'b>(
     )
 }
 
+/// Reduces big-endian decimal limbs `(value, digit_span)` in `O(log2 D)` parallel pairwise rounds
+/// so LLVM's SLP vectorizer lowers wide `COMP-3` and `ZonedDecimal` unpacks into SIMD multiply-add trees.
+///
+/// # Arguments
+///
+/// * `limbs` - Non-empty most-significant-first `(limb_val, decimal_digits)` slice.
+/// * `out_w` - Target [`FastNumericWidth`].
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_decimal_radix_tree_reduce<'ctx, 'b, 'e: 'b>(
+    mut limbs: Vec<(Value<'ctx, 'b>, u8)>,
+    out_w: FastNumericWidth,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'b> {
+    while limbs.len() > 1 {
+        let mut next_round = Vec::with_capacity(limbs.len().div_ceil(2));
+        let (pairs, rem) = limbs.as_chunks::<2>();
+        for &[(hi_v, hi_d), (lo_v, lo_d)] in pairs {
+            let scale_f = emit_pow10_const(lo_d, out_w, block, prog_ctx, state, loc);
+            let scaled = append_val(
+                block,
+                arith::muli(hi_v, scale_f, loc),
+                prog_ctx.fallback_val,
+            );
+            let merged = append_val(block, arith::addi(scaled, lo_v, loc), prog_ctx.fallback_val);
+            next_round.push((merged, hi_d.saturating_add(lo_d)));
+        }
+        next_round.extend_from_slice(rem);
+        limbs = next_round;
+    }
+    limbs.first().map_or(prog_ctx.fallback_val, |&(val, _)| val)
+}
+
 /// Unpacks an unsigned `COMP-6` (no trailing sign nibble) byte array into an integer at `out_w`.
 ///
 /// # Arguments
@@ -1249,21 +1300,15 @@ fn emit_unpack_comp6_unsigned<'ctx, 'b, 'e: 'b>(
     state: &ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Value<'ctx, 'b> {
-    let radix_hundred = emit_uint256_const(
-        Uint256::from_limbs([100, 0, 0, 0]),
-        out_w,
-        block,
-        prog_ctx,
-        state,
-        loc,
-    );
     let first_mode = if (d_cnt & 1) == 1 {
         LeadNibbleMode::MaskHighNibble
     } else {
         LeadNibbleMode::KeepBothNibbles
     };
-    let mut acc =
+    let mut limbs = Vec::with_capacity(n_bytes);
+    let first_p =
         emit_load_and_decode_bcd_pair(ptr, 0, first_mode, out_w, block, prog_ctx, state, loc);
+    limbs.push((first_p, if (d_cnt & 1) == 1 { 1 } else { 2 }));
     for idx in 1..n_bytes {
         let p = emit_load_and_decode_bcd_pair(
             ptr,
@@ -1275,14 +1320,9 @@ fn emit_unpack_comp6_unsigned<'ctx, 'b, 'e: 'b>(
             state,
             loc,
         );
-        let scaled = append_val(
-            block,
-            arith::muli(acc, radix_hundred, loc),
-            prog_ctx.fallback_val,
-        );
-        acc = append_val(block, arith::addi(scaled, p, loc), prog_ctx.fallback_val);
+        limbs.push((p, 2));
     }
-    acc
+    emit_decimal_radix_tree_reduce(limbs, out_w, block, prog_ctx, state, loc)
 }
 
 /// Loads byte `idx` from `ptr` and decodes its BCD digit nibble pair into `out_w`.
@@ -1444,24 +1484,7 @@ pub(crate) fn emit_unpack_comp3_to_int<'ctx, 'b, 'e: 'b>(
 
     let out_ty: Type<'ctx> = IntegerType::new(raw, out_w.bit_width()).into();
     let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
-    let radix_ten = emit_uint256_const(
-        Uint256::from_limbs([10, 0, 0, 0]),
-        out_w,
-        block,
-        prog_ctx,
-        state,
-        loc,
-    );
-    let radix_hundred = emit_uint256_const(
-        Uint256::from_limbs([100, 0, 0, 0]),
-        out_w,
-        block,
-        prog_ctx,
-        state,
-        loc,
-    );
-
-    let mut acc_opt: Option<Value<'ctx, 'b>> = None;
+    let mut limbs = Vec::with_capacity(n_bytes);
     for idx in 0..n_bytes.saturating_sub(1) {
         let mode = if idx == 0 && (d_cnt & 1) == 0 {
             LeadNibbleMode::MaskHighNibble
@@ -1469,17 +1492,7 @@ pub(crate) fn emit_unpack_comp3_to_int<'ctx, 'b, 'e: 'b>(
             LeadNibbleMode::KeepBothNibbles
         };
         let p = emit_load_and_decode_bcd_pair(ptr, idx, mode, out_w, block, prog_ctx, state, loc);
-        acc_opt = Some(match acc_opt {
-            None => p,
-            Some(prev) => {
-                let scaled = append_val(
-                    block,
-                    arith::muli(prev, radix_hundred, loc),
-                    prog_ctx.fallback_val,
-                );
-                append_val(block, arith::addi(scaled, p, loc), prog_ctx.fallback_val)
-            }
-        });
+        limbs.push((p, 2));
     }
     let last_b = emit_load_packed_byte(ptr, n_bytes.saturating_sub(1), block, prog_ctx, state, loc);
     let c4_i8 = append_val(
@@ -1497,21 +1510,8 @@ pub(crate) fn emit_unpack_comp3_to_int<'ctx, 'b, 'e: 'b>(
         arith::extui(last_hi8, out_ty, loc),
         prog_ctx.fallback_val,
     );
-    let mag = match acc_opt {
-        None => last_d,
-        Some(prev) => {
-            let scaled = append_val(
-                block,
-                arith::muli(prev, radix_ten, loc),
-                prog_ctx.fallback_val,
-            );
-            append_val(
-                block,
-                arith::addi(scaled, last_d, loc),
-                prog_ctx.fallback_val,
-            )
-        }
-    };
+    limbs.push((last_d, 1));
+    let mag = emit_decimal_radix_tree_reduce(limbs, out_w, block, prog_ctx, state, loc);
     if !sign_rule.is_signed() {
         return (mag, out_w);
     }
@@ -1556,14 +1556,6 @@ pub(crate) fn emit_unpack_unsigned_zoned_ascii<'ctx, 'b, 'e: 'b>(
         arith::constant(raw, IntegerAttribute::new(i8_ty, 10).into(), loc),
         prog_ctx.fallback_val,
     );
-    let c10_w = emit_uint256_const(
-        Uint256::from_limbs([10, 0, 0, 0]),
-        out_w,
-        block,
-        prog_ctx,
-        state,
-        loc,
-    );
 
     let decode_zoned_at = |idx: usize| -> Value<'ctx, 'b> {
         let b_ptr = if idx == 0 {
@@ -1599,16 +1591,10 @@ pub(crate) fn emit_unpack_unsigned_zoned_ascii<'ctx, 'b, 'e: 'b>(
             prog_ctx.fallback_val,
         )
     };
-    let mut acc = decode_zoned_at(0);
-    for idx in 1..usize::from(byte_len) {
-        let dig_w = decode_zoned_at(idx);
-        let scaled = append_val(block, arith::muli(acc, c10_w, loc), prog_ctx.fallback_val);
-        acc = append_val(
-            block,
-            arith::addi(scaled, dig_w, loc),
-            prog_ctx.fallback_val,
-        );
-    }
+    let limbs: Vec<(Value<'ctx, 'b>, u8)> = (0..usize::from(byte_len))
+        .map(|idx| (decode_zoned_at(idx), 1))
+        .collect();
+    let acc = emit_decimal_radix_tree_reduce(limbs, out_w, block, prog_ctx, state, loc);
     (acc, out_w)
 }
 
@@ -1916,18 +1902,48 @@ pub(crate) fn eval_fast_decimal_expr<'ctx, 'b, 'e: 'b>(
         FastDecimalExpr::Load {
             place, kind, scale, ..
         } => {
-            if place.subscripts.is_empty()
-                && let Some(cached) = bb_cache.get_matching(place.item, *scale)
-            {
-                return Ok(coerce_signed_width(
-                    cached.signed_val,
-                    cached.width,
-                    target_width,
-                    block,
-                    prog_ctx,
-                    state,
-                    loc,
-                ));
+            if place.subscripts.is_empty() {
+                if let Some(cached) = bb_cache.get_matching(place.item, *scale) {
+                    return Ok(coerce_signed_width(
+                        cached.signed_val,
+                        cached.width,
+                        target_width,
+                        block,
+                        prog_ctx,
+                        state,
+                        loc,
+                    ));
+                }
+                if let Some(hoisted) = prog_ctx
+                    .hoisted_loop_decimals
+                    .borrow()
+                    .get(&place.item)
+                    .copied()
+                    .filter(|h| h.scale == *scale)
+                {
+                    let slot_ty: Type<'ctx> =
+                        IntegerType::new(raw, hoisted.width.bit_width()).into();
+                    let slot_val = append_val(
+                        block,
+                        llvm::load(
+                            raw,
+                            hoisted.val_slot,
+                            slot_ty,
+                            loc,
+                            llvm::LoadStoreOptions::new(),
+                        ),
+                        prog_ctx.fallback_val,
+                    );
+                    return Ok(coerce_signed_width(
+                        slot_val,
+                        hoisted.width,
+                        target_width,
+                        block,
+                        prog_ctx,
+                        state,
+                        loc,
+                    ));
+                }
             }
             let pv = lower_place_view(place, block, prog_ctx, state)?;
             match kind {
@@ -2839,6 +2855,205 @@ fn emit_store_fast_decimal_value<'ctx, 'b, 'e: 'b>(
     }
 }
 
+/// Stores `(mag_store, final_neg, signed_store)` into a hoisted loop `alloca` slot if `dst_place` is active in
+/// `prog_ctx.hoisted_loop_decimals`, or packs directly into `dst_ptr` otherwise.
+///
+/// # Arguments
+///
+/// * `vals` - `(mag_store, final_neg, signed_store)` tuple at `dst_kind.stored_width()`.
+/// * `dst_place` - Destination [`HirPlace`].
+/// * `dst_kind` - Destination [`FastDecimalStoreKind`].
+/// * `dst_ptr` - Destination byte pointer (`!llvm.ptr`).
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Forwards store triple, destination place/kind/ptr, and MLIR emission context."
+)]
+fn emit_store_or_hoist_fast_decimal_value<'ctx, 'b, 'e: 'b>(
+    vals: (Value<'ctx, 'b>, Value<'ctx, 'b>, Value<'ctx, 'b>),
+    dst_place: &HirPlace,
+    dst_kind: FastDecimalStoreKind,
+    dst_ptr: Value<'ctx, 'b>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) {
+    if dst_place.subscripts.is_empty()
+        && let Some(hoisted) = prog_ctx
+            .hoisted_loop_decimals
+            .borrow()
+            .get(&dst_place.item)
+            .copied()
+    {
+        let raw = state.ctx.raw();
+        let _ = block.append_operation(llvm::store(
+            raw,
+            vals.2,
+            hoisted.val_slot,
+            loc,
+            llvm::LoadStoreOptions::new(),
+        ));
+        let i1_ty: Type<'ctx> = IntegerType::new(raw, 1).into();
+        let one = append_val(
+            block,
+            arith::constant(raw, IntegerAttribute::new(i1_ty, 1).into(), loc),
+            prog_ctx.fallback_val,
+        );
+        let _ = block.append_operation(llvm::store(
+            raw,
+            one,
+            hoisted.dirty_slot,
+            loc,
+            llvm::LoadStoreOptions::new(),
+        ));
+        return;
+    }
+    emit_store_fast_decimal_value(vals, dst_kind, dst_ptr, block, prog_ctx, state, loc);
+}
+
+/// Packs a signed unpacked integer `signed_val` (`Bits64` or `Bits128`) back into `dst_ptr` on loop exit.
+///
+/// # Arguments
+///
+/// * `signed_val` - Signed integer value (`i64` or `i128`) loaded from a hoisted loop `alloca`.
+/// * `dst_kind` - Destination [`FastDecimalStoreKind`].
+/// * `dst_ptr` - Destination byte pointer (`!llvm.ptr`).
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+pub(crate) fn emit_pack_signed_fast_decimal_value<'ctx, 'b, 'e: 'b>(
+    signed_val: Value<'ctx, 'b>,
+    dst_kind: FastDecimalStoreKind,
+    dst_ptr: Value<'ctx, 'b>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) {
+    let raw = state.ctx.raw();
+    let store_w = dst_kind.stored_width();
+    let zero = emit_uint256_const(Uint256::ZERO, store_w, block, prog_ctx, state, loc);
+    let final_neg = append_val(
+        block,
+        arith::cmpi(raw, CmpiPredicate::Slt, signed_val, zero, loc),
+        prog_ctx.fallback_val,
+    );
+    let neg_mag = append_val(
+        block,
+        arith::subi(zero, signed_val, loc),
+        prog_ctx.fallback_val,
+    );
+    let mag_store = append_val(
+        block,
+        arith::select(final_neg, neg_mag, signed_val, loc),
+        prog_ctx.fallback_val,
+    );
+    emit_store_fast_decimal_value(
+        (mag_store, final_neg, signed_val),
+        dst_kind,
+        dst_ptr,
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
+}
+
+/// Recursively collects non-aliased scalar `PackedBcd` and `UnsignedAsciiZoned` loads inside `expr`.
+///
+/// # Arguments
+///
+/// * `expr` - Verified [`FastDecimalExpr`] tree.
+/// * `non_aliased` - Eligible standalone scalar [`DataItemId`] set.
+/// * `loads` - Map populated with `(DataItemId -> (HirPlace, FastDecimalLoadKind, scale, max_digits))`.
+pub(crate) fn collect_fast_decimal_expr_loads<'a>(
+    expr: &FastDecimalExpr<'a>,
+    non_aliased: &BTreeSet<DataItemId>,
+    loads: &mut BTreeMap<DataItemId, (&'a HirPlace, FastDecimalLoadKind, i16, u8)>,
+) {
+    match expr {
+        FastDecimalExpr::Const { .. } => {}
+        FastDecimalExpr::Load {
+            place,
+            kind,
+            scale,
+            max_digits,
+        } => {
+            if place.subscripts.is_empty()
+                && non_aliased.contains(&place.item)
+                && matches!(
+                    kind,
+                    FastDecimalLoadKind::PackedBcd { .. }
+                        | FastDecimalLoadKind::UnsignedAsciiZoned { .. }
+                )
+            {
+                let _ = loads
+                    .entry(place.item)
+                    .or_insert((*place, *kind, *scale, *max_digits));
+            }
+        }
+        FastDecimalExpr::Neg { inner, .. } => {
+            collect_fast_decimal_expr_loads(inner, non_aliased, loads);
+        }
+        FastDecimalExpr::AddSub { lhs, rhs, .. } | FastDecimalExpr::Mul { lhs, rhs, .. } => {
+            collect_fast_decimal_expr_loads(lhs, non_aliased, loads);
+            collect_fast_decimal_expr_loads(rhs, non_aliased, loads);
+        }
+        FastDecimalExpr::IntModRem {
+            dividend, divisor, ..
+        } => {
+            collect_fast_decimal_expr_loads(dividend, non_aliased, loads);
+            collect_fast_decimal_expr_loads(divisor, non_aliased, loads);
+        }
+    }
+}
+
+/// Collects non-aliased scalar `PackedBcd` and `UnsignedAsciiZoned` loads and stores in `plan`.
+///
+/// # Arguments
+///
+/// * `plan` - Verified [`FastDecimalArithPlan`].
+/// * `non_aliased` - Eligible standalone scalar [`DataItemId`] set.
+/// * `loads` - Map populated with scalar decimal loads.
+/// * `stores` - Map populated with `(DataItemId -> (HirPlace, FastDecimalStoreKind, scale))`.
+pub(crate) fn collect_fast_decimal_plan_accesses<'a>(
+    plan: &FastDecimalArithPlan<'a>,
+    non_aliased: &BTreeSet<DataItemId>,
+    loads: &mut BTreeMap<DataItemId, (&'a HirPlace, FastDecimalLoadKind, i16, u8)>,
+    stores: &mut BTreeMap<DataItemId, (&'a HirPlace, FastDecimalStoreKind, i16)>,
+) {
+    match &plan.rhs {
+        FastDecimalRhs::Expr { expr: e, .. } => {
+            collect_fast_decimal_expr_loads(e, non_aliased, loads);
+        }
+        FastDecimalRhs::TopDiv {
+            dividend, divisor, ..
+        } => {
+            collect_fast_decimal_expr_loads(dividend, non_aliased, loads);
+            collect_fast_decimal_expr_loads(divisor, non_aliased, loads);
+        }
+    }
+    if plan.dst_place.subscripts.is_empty()
+        && non_aliased.contains(&plan.dst_place.item)
+        && matches!(
+            plan.dst_kind,
+            FastDecimalStoreKind::PackedBcd { .. }
+                | FastDecimalStoreKind::UnsignedAsciiZoned { .. }
+        )
+    {
+        let _ = stores.entry(plan.dst_place.item).or_insert((
+            plan.dst_place,
+            plan.dst_kind,
+            plan.dst_scale,
+        ));
+    }
+}
+
 /// Emits inline MLIR for a [`FastDecimalArithPlan`] (including `ROUNDED`, `ON SIZE ERROR`, and basic-block SSA register caching).
 ///
 /// # Arguments
@@ -2946,8 +3161,9 @@ pub(crate) fn emit_fast_decimal_arith<'ctx, 'b, 'e: 'b>(
 
             let else_reg = Region::new();
             let else_blk = else_reg.append_block(Block::new(&[]));
-            emit_store_fast_decimal_value(
+            emit_store_or_hoist_fast_decimal_value(
                 (mag_store, final_neg, signed_store),
+                plan.dst_place,
                 plan.dst_kind,
                 dst_view.ptr,
                 &else_blk,
@@ -2987,8 +3203,9 @@ pub(crate) fn emit_fast_decimal_arith<'ctx, 'b, 'e: 'b>(
 
             let else_reg = Region::new();
             let else_blk = else_reg.append_block(Block::new(&[]));
-            emit_store_fast_decimal_value(
+            emit_store_or_hoist_fast_decimal_value(
                 (mag_store, final_neg, signed_store),
+                plan.dst_place,
                 plan.dst_kind,
                 dst_view.ptr,
                 &else_blk,
@@ -3004,8 +3221,9 @@ pub(crate) fn emit_fast_decimal_arith<'ctx, 'b, 'e: 'b>(
         return Ok(());
     }
 
-    emit_store_fast_decimal_value(
+    emit_store_or_hoist_fast_decimal_value(
         (mag_store, final_neg, signed_store),
+        plan.dst_place,
         plan.dst_kind,
         dst_view.ptr,
         block,

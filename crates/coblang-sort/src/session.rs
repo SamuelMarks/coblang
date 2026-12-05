@@ -3,7 +3,7 @@
 
 use core::cmp::Ordering;
 use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -1341,6 +1341,26 @@ fn read_next_from_slot(
         .map_or(Ok(None), |reader| read_run_record(reader, bounds))
 }
 
+/// Writes `buf` to a transient external `SORT` spill file at `path` (hinting `FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_TEMPORARY` on NTFS).
+///
+/// # Arguments
+///
+/// * `path` - Spill run file path.
+/// * `buf` - Framed spill byte buffer.
+fn write_spill_run_bytes(path: &Path, buf: &[u8]) -> Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        /// `FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_TEMPORARY` (`0x0800_0100`).
+        const NTFS_SPILL_FLAGS: u32 = 0x0800_0100;
+        opts.custom_flags(NTFS_SPILL_FLAGS);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(buf).map_err(CoblangError::from)
+}
+
 /// Encodes `arena`'s sorted records with `SPILL_MAGIC` header, length-prefixed frames, and `0_u32` EOF sentinel,
 /// writing the buffer to `path`.
 ///
@@ -1356,7 +1376,7 @@ fn write_arena_run_file(path: &Path, arena: &RecordArena) -> Result<()> {
         append_framed_record(&mut buf, arena.record_slice(entry));
     }
     buf.extend_from_slice(&0_u32.to_le_bytes());
-    fs::write(path, buf).map_err(CoblangError::from)
+    write_spill_run_bytes(path, &buf)
 }
 
 /// Appends one `u32` little-endian length prefix + record bytes onto `buf`.
@@ -1393,7 +1413,7 @@ fn merge_chunk_to_file(
     }
     out_bytes.extend_from_slice(&0_u32.to_le_bytes());
     cursor.remove_backing_files();
-    fs::write(dest_path, out_bytes).map_err(CoblangError::from)
+    write_spill_run_bytes(dest_path, &out_bytes)
 }
 
 /// Opens a spill run file and verifies its 8-byte `SPILL_MAGIC` header.
@@ -1402,7 +1422,16 @@ fn merge_chunk_to_file(
 ///
 /// * `path` - Spill run file path.
 fn open_spill_run(path: &Path) -> Result<BufReader<File>> {
-    let file = File::open(path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        /// `FILE_FLAG_SEQUENTIAL_SCAN` (`0x0800_0000`) for k-way sequential spill merge.
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        opts.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
+    }
+    let file = opts.open(path)?;
     let mut reader = BufReader::new(file);
     let mut magic = [0_u8; 8];
     reader.read_exact(&mut magic)?;

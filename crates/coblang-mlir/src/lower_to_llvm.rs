@@ -80,10 +80,31 @@ pub(crate) enum BlockTermination {
     Terminated,
 }
 
+/// Logical role of a coalesced entry-block scratch `llvm.alloca` slot inside [`FnCursor`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ScratchSlotRole {
+    /// Output pointer slot for `coblang_rt_trim`.
+    TrimOutPtr,
+    /// Output byte-length slot for `coblang_rt_trim`.
+    TrimOutLen,
+    /// Operand pointer array for `coblang_rt_display`.
+    DisplayPtrs,
+    /// Operand byte-length array for `coblang_rt_display`.
+    DisplayLens,
+    /// Operand kind-tag array for `coblang_rt_display`.
+    DisplayKinds,
+    /// Operand scale array for `coblang_rt_display`.
+    DisplayScales,
+}
+
 /// Active per-function rewrite cursor tracking SSA value remapping and control-flow blocks.
 pub struct FnCursor<'a, 'ctx> {
     /// Function body region owning all basic blocks.
     pub(crate) region: &'a Region<'ctx>,
+    /// Function entry block hosting coalesced static `llvm.alloca` slots (avoiding dynamic `__chkstk`).
+    entry_block: BlockRef<'ctx, 'a>,
+    /// Chronological insertion cursor inside `entry_block` preserving SSA dominance for hoisted constants/allocas.
+    last_entry_insert: OperationRef<'ctx, 'a>,
     /// Dedicated function exit block (`load @rc_slot` + `func.return`).
     pub(crate) exit_block: BlockRef<'ctx, 'a>,
     /// Current insertion block.
@@ -94,6 +115,10 @@ pub struct FnCursor<'a, 'ctx> {
     rc_slot_sym: String,
     /// Remapped `MlirValue.ptr -> lowered_ssa_val` table (`O(1)` lookup on large programs).
     ssa_values: std::collections::HashMap<usize, Value<'ctx, 'a>>,
+    /// Coalesced entry-block scratch `llvm.alloca` pool keyed by `(role, element_count)`.
+    reusable_allocas: std::collections::BTreeMap<(ScratchSlotRole, i64), Value<'ctx, 'a>>,
+    /// Set of lowered SSA value pointers emitted as `arith.constant` inside `entry_block`.
+    entry_constants: std::collections::BTreeSet<usize>,
     /// Fallback `i32` zero value in the entry block for infallible result unwrapping.
     pub(crate) zero_i32: Value<'ctx, 'a>,
     /// Fallback `!llvm.ptr` null value in the entry block for infallible result unwrapping.
@@ -1397,11 +1422,15 @@ fn lower_program_func<'ctx>(
 
         let mut fn_cursor = FnCursor {
             region: &fn_region,
+            entry_block,
+            last_entry_insert: appended_zero,
             exit_block,
             current_block: entry_block,
             termination: BlockTermination::Open,
             rc_slot_sym: rc_slot_sym.clone(),
             ssa_values: std::collections::HashMap::new(),
+            reusable_allocas: std::collections::BTreeMap::new(),
+            entry_constants: std::collections::BTreeSet::new(),
             zero_i32,
             null_ptr,
             prog_base_sym,
@@ -1428,21 +1457,13 @@ fn lower_program_func<'ctx>(
         }
     }
 
-    let priv_attr = [(
-        Identifier::new(raw, "sym_visibility"),
-        StringAttribute::new(raw, "private").into(),
-    )];
-    let fn_attrs: &[(Identifier<'_>, Attribute<'_>)] = if sym_name.starts_with("__cobol_proc_") {
-        &priv_attr
-    } else {
-        &[]
-    };
+    let fn_attrs = build_program_func_attrs(raw, &sym_name, prog_op);
     let fn_op = func::func(
         raw,
         StringAttribute::new(raw, &sym_name),
         TypeAttribute::new(fn_ty.into()),
         fn_region,
-        fn_attrs,
+        &fn_attrs,
         loc,
     );
     let _ = rw.out_module.body().append_operation(fn_op);
@@ -1461,6 +1482,33 @@ fn lower_program_func<'ctx>(
     }
 
     sym_name
+}
+
+/// Builds `func.func` visibility and LLVM passthrough attributes for a lowered `cobol.program`.
+///
+/// # Arguments
+///
+/// * `raw` - Raw `melior::Context` reference.
+/// * `sym_name` - Mangled function symbol name.
+/// * `prog_op` - Source `cobol.program` operation.
+fn build_program_func_attrs<'ctx>(
+    raw: &'ctx melior::Context,
+    sym_name: &str,
+    prog_op: OperationRef<'ctx, '_>,
+) -> Vec<(Identifier<'ctx>, Attribute<'ctx>)> {
+    let mut fn_attrs = Vec::new();
+    if sym_name.starts_with("__cobol_proc_") {
+        fn_attrs.push((
+            Identifier::new(raw, "sym_visibility"),
+            StringAttribute::new(raw, "private").into(),
+        ));
+    }
+    if read_str_attr(prog_op, "leaf_willreturn") == "true" {
+        let fallback_attr: Attribute<'ctx> = StringAttribute::new(raw, "willreturn").into();
+        let passthrough_arr = Attribute::parse(raw, "[\"willreturn\"]").unwrap_or(fallback_attr);
+        fn_attrs.push((Identifier::new(raw, "passthrough"), passthrough_arr));
+    }
+    fn_attrs
 }
 
 /// Emits `@__coblang_cancel_<encoded>()` marking `@__cobol_cancel_pending_<sym_name> = 1` (and
@@ -2246,6 +2294,21 @@ fn clone_standard_op<'a, 'ctx>(
     );
     if res_tys.is_empty() {
         let _ = cursor.current_block.append_operation(cloned);
+    } else if op_name == "arith.constant"
+        || (op_name == "llvm.alloca"
+            && mapped_ops
+                .first()
+                .is_some_and(|v| cursor.entry_constants.contains(&(v.to_raw().ptr as usize))))
+    {
+        let inserted = cursor
+            .entry_block
+            .insert_operation_after(cursor.last_entry_insert, cloned);
+        cursor.last_entry_insert = inserted;
+        let new_val = inserted.result(0).map_or(cursor.zero_i32, Value::from);
+        if op_name == "arith.constant" {
+            let _ = cursor.entry_constants.insert(new_val.to_raw().ptr as usize);
+        }
+        record_ssa_results(op, &[new_val], cursor);
     } else {
         let new_val = append_res0(cursor.current_block, cloned, cursor.zero_i32);
         record_ssa_results(op, &[new_val], cursor);
@@ -2676,11 +2739,6 @@ fn lower_trim_op<'a, 'ctx>(
     let src_len = op_in(op, 1, cursor, cursor.zero_i32);
     let dir = i32::try_from(read_i64_attr(op, "direction")).unwrap_or(0);
 
-    let one_i64 = append_res0(
-        cursor.current_block,
-        arith::constant(raw, IntegerAttribute::new(i64_ty, 1).into(), loc),
-        cursor.zero_i32,
-    );
     let mode_val = append_res0(
         cursor.current_block,
         arith::constant(
@@ -2691,28 +2749,10 @@ fn lower_trim_op<'a, 'ctx>(
         cursor.zero_i32,
     );
 
-    let out_ptr_slot = append_res0(
-        cursor.current_block,
-        llvm::alloca(
-            raw,
-            one_i64,
-            ptr_ty,
-            loc,
-            AllocaOptions::new().elem_type(Some(TypeAttribute::new(ptr_ty))),
-        ),
-        cursor.null_ptr,
-    );
-    let out_len_slot = append_res0(
-        cursor.current_block,
-        llvm::alloca(
-            raw,
-            one_i64,
-            ptr_ty,
-            loc,
-            AllocaOptions::new().elem_type(Some(TypeAttribute::new(i64_ty))),
-        ),
-        cursor.null_ptr,
-    );
+    let out_ptr_slot =
+        emit_reusable_entry_alloca(rw, cursor, ScratchSlotRole::TrimOutPtr, 1, ptr_ty, loc);
+    let out_len_slot =
+        emit_reusable_entry_alloca(rw, cursor, ScratchSlotRole::TrimOutLen, 1, i64_ty, loc);
 
     let _ = cursor.current_block.append_operation(func::call(
         raw,
@@ -2735,34 +2775,52 @@ fn lower_trim_op<'a, 'ctx>(
     record_ssa_results(op, &[trimmed_ptr, trimmed_len], cursor);
 }
 
-/// Allocates a typed stack array `llvm.alloca` of `elem_ty[count_val]`.
+/// Emits (or reuses) a coalesced static `llvm.alloca` of `elem_ty[count]` in `cursor.entry_block`.
 ///
 /// # Arguments
 ///
 /// * `rw` - Module rewrite state.
-/// * `cursor` - Function cursor.
-/// * `count_val` - Element count SSA `i64`.
+/// * `cursor` - Mutable function cursor owning `entry_block` and `reusable_allocas`.
+/// * `role` - Logical [`ScratchSlotRole`].
+/// * `count` - Positive static element count (`>= 1`).
 /// * `elem_ty` - Element MLIR [`Type`].
 /// * `loc` - Source location.
-fn emit_stack_array<'a, 'ctx>(
+fn emit_reusable_entry_alloca<'a, 'ctx>(
     rw: &LlvmRewriteState<'ctx>,
-    cursor: &FnCursor<'a, 'ctx>,
-    count_val: Value<'ctx, 'a>,
+    cursor: &mut FnCursor<'a, 'ctx>,
+    role: ScratchSlotRole,
+    count: i64,
     elem_ty: Type<'ctx>,
     loc: Location<'ctx>,
 ) -> Value<'ctx, 'a> {
-    let ptr_ty = llvm_ptr_type(rw.ctx);
-    append_res0(
-        cursor.current_block,
-        llvm::alloca(
-            rw.ctx.raw(),
-            count_val,
-            ptr_ty,
-            loc,
-            AllocaOptions::new().elem_type(Some(TypeAttribute::new(elem_ty))),
-        ),
-        cursor.null_ptr,
-    )
+    let entry_blk = cursor.entry_block;
+    let fallback = cursor.null_ptr;
+    *cursor
+        .reusable_allocas
+        .entry((role, count))
+        .or_insert_with(|| {
+            let raw = rw.ctx.raw();
+            let ptr_ty = llvm_ptr_type(rw.ctx);
+            let i64_ty: Type<'_> = IntegerType::new(raw, 64).into();
+            entry_blk.first_operation().map_or(fallback, |anchor| {
+                let cnt_ref = entry_blk.insert_operation_after(
+                    anchor,
+                    arith::constant(raw, IntegerAttribute::new(i64_ty, count).into(), loc),
+                );
+                let cnt_val = cnt_ref.result(0).map_or(fallback, Value::from);
+                let alloca_ref = entry_blk.insert_operation_after(
+                    cnt_ref,
+                    llvm::alloca(
+                        raw,
+                        cnt_val,
+                        ptr_ty,
+                        loc,
+                        AllocaOptions::new().elem_type(Some(TypeAttribute::new(elem_ty))),
+                    ),
+                );
+                alloca_ref.result(0).map_or(fallback, Value::from)
+            })
+        })
 }
 
 /// Stores `val` at `arr_base[idx]` with element type `elem_ty`.
@@ -2884,17 +2942,39 @@ fn lower_display_op<'a, 'ctx>(
     let count = op.operand_count() / 2;
     let alloc_count = i64::try_from(count.max(1)).unwrap_or(1);
 
-    let alloc_n = append_res0(
-        cursor.current_block,
-        arith::constant(raw, IntegerAttribute::new(i64_ty, alloc_count).into(), loc),
-        cursor.zero_i32,
-    );
-
     let arrays = DisplayStackArrays {
-        ptrs: emit_stack_array(rw, cursor, alloc_n, ptr_ty, loc),
-        lens: emit_stack_array(rw, cursor, alloc_n, i64_ty, loc),
-        kinds: emit_stack_array(rw, cursor, alloc_n, i8_ty, loc),
-        scales: emit_stack_array(rw, cursor, alloc_n, i16_ty, loc),
+        ptrs: emit_reusable_entry_alloca(
+            rw,
+            cursor,
+            ScratchSlotRole::DisplayPtrs,
+            alloc_count,
+            ptr_ty,
+            loc,
+        ),
+        lens: emit_reusable_entry_alloca(
+            rw,
+            cursor,
+            ScratchSlotRole::DisplayLens,
+            alloc_count,
+            i64_ty,
+            loc,
+        ),
+        kinds: emit_reusable_entry_alloca(
+            rw,
+            cursor,
+            ScratchSlotRole::DisplayKinds,
+            alloc_count,
+            i8_ty,
+            loc,
+        ),
+        scales: emit_reusable_entry_alloca(
+            rw,
+            cursor,
+            ScratchSlotRole::DisplayScales,
+            alloc_count,
+            i16_ty,
+            loc,
+        ),
     };
 
     for idx in 0..count {

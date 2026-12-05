@@ -59,6 +59,7 @@ pub use cob_gcobol_posix_abi::{
     __gg__subtract, COB_POSIX_O_ACCMODE, COB_POSIX_O_APPEND, COB_POSIX_O_CREAT, COB_POSIX_O_RDONLY,
     COB_POSIX_O_RDWR, COB_POSIX_O_TRUNC, COB_POSIX_O_WRONLY, CobPosixStatBuf, gg_display_to_writer,
     posix_close, posix_errno, posix_exit, posix_open, posix_read, posix_stat, posix_write,
+    synthesize_windows_stat_mode, windows_filetime_to_unix_secs,
 };
 pub use cob_io_string_abi::{
     cob_accept, cob_accept_arg_number, cob_accept_arg_value, cob_accept_command_line,
@@ -135,6 +136,7 @@ pub use m13_abi::{
     coblang_rt_m13_raise, coblang_rt_m13_rec_frame_begin, coblang_rt_m13_rec_frame_restore,
     coblang_rt_m13_rec_frame_save, coblang_rt_m13_set_resume, coblang_rt_m13_set_stmt_loc,
     coblang_rt_m13_set_turn, coblang_rt_m13_take_pending_ec, coblang_rt_m13_unhandled_ec,
+    is_win32_mbi_readable,
 };
 pub use report_abi::{
     coblang_rt_report_add_sum_ascii, coblang_rt_report_after_hook,

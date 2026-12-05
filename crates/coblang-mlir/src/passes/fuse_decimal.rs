@@ -210,21 +210,44 @@ fn fuse_block_decimals<'a, 'ctx>(
     remap: &mut SsaRemap<'a, 'ctx>,
 ) -> usize {
     let mut live = LivePackMap::new();
+    fuse_block_decimals_with_live(ctx, src_blk, dst_blk, pool, origins, remap, &mut live)
+}
+
+/// Fuses redundant decimal pack/unpack operations across `src_blk` seeded with loop-invariant `live` carriers.
+///
+/// # Arguments
+///
+/// * `ctx` - Owning [`CobolMlirContext`].
+/// * `src_blk` - Source [`BlockRef`].
+/// * `dst_blk` - Destination [`BlockRef`].
+/// * `pool` - Read-only constant storage pool.
+/// * `origins` - Dominance-ordered [`SsaOriginMap`].
+/// * `remap` - Active [`SsaRemap`].
+/// * `live` - Mutable [`LivePackMap`] preserving loop-invariant decimal carriers across `cobol.loop` / `scf.if`.
+fn fuse_block_decimals_with_live<'a, 'ctx>(
+    ctx: &'ctx CobolMlirContext,
+    src_blk: BlockRef<'ctx, '_>,
+    dst_blk: BlockRef<'ctx, 'a>,
+    pool: &ReadOnlyConstPool,
+    origins: &mut SsaOriginMap,
+    remap: &mut SsaRemap<'a, 'ctx>,
+    live: &mut LivePackMap<'a, 'ctx>,
+) -> usize {
     let mut count = 0_usize;
     let mut cur = src_blk.first_operation();
 
     while let Some(op) = cur {
         record_ssa_origin(op, origins);
-        if try_fuse_dec_push_field(ctx, op, dst_blk, pool, origins, remap, &live) {
+        if try_fuse_dec_push_field(ctx, op, dst_blk, pool, origins, remap, live) {
             count = count.saturating_add(1);
         } else if let Some(did_fuse) =
-            try_fuse_or_record_move_desc(ctx, op, dst_blk, pool, origins, remap, &mut live)
+            try_fuse_or_record_move_desc(ctx, op, dst_blk, pool, origins, remap, live)
         {
             if did_fuse {
                 count = count.saturating_add(1);
             }
         } else if op.region_count() > 0 {
-            live.clear();
+            invalidate_region_clobbers(op, pool, origins, live);
             let mut regions = Vec::with_capacity(op.region_count());
             for r_idx in 0..op.region_count() {
                 let sub_reg = Region::new();
@@ -236,20 +259,22 @@ fn fuse_block_decimals<'a, 'ctx>(
                         remap,
                     );
                     let mut scoped_origins = origins.clone();
-                    count = count.saturating_add(fuse_block_decimals(
+                    let mut child_live = live.clone();
+                    count = count.saturating_add(fuse_block_decimals_with_live(
                         ctx,
                         s_b,
                         d_b,
                         pool,
                         &mut scoped_origins,
                         &mut child_remap,
+                        &mut child_live,
                     ));
                 }
                 regions.push(sub_reg);
             }
             emit_cloned_op_shell(op, dst_blk, remap, &[], regions);
         } else {
-            invalidate_live_on_op(op, pool, origins, &mut live);
+            invalidate_live_on_op(op, pool, origins, live);
             clone_op_into_block(op, dst_blk, remap, &[]);
         }
         cur = op.next_in_block();
@@ -816,6 +841,44 @@ fn invalidate_overlapping(written: &StaticSliceKey, live: &mut LivePackMap<'_, '
     });
 }
 
+/// Invalidates only those entries in `live` that may be modified inside `op`'s nested regions (`cobol.loop` / `scf.if`),
+/// keeping loop-invariant decimal carriers live across and inside `PERFORM VARYING` loops!
+///
+/// # Arguments
+///
+/// * `op` - Region-bearing operation (`cobol.loop`, `scf.if`, `cobol.sentence`, `cobol.div_rem`).
+/// * `pool` - Module [`ReadOnlyConstPool`].
+/// * `origins` - Enclosing [`SsaOriginMap`].
+/// * `live` - Mutable [`LivePackMap`].
+fn invalidate_region_clobbers(
+    op: OperationRef<'_, '_>,
+    pool: &ReadOnlyConstPool,
+    origins: &SsaOriginMap,
+    live: &mut LivePackMap<'_, '_>,
+) {
+    if live.is_empty() {
+        return;
+    }
+    for r_idx in 0..op.region_count() {
+        for blk in region_blocks(op, r_idx) {
+            let mut local_origins = origins.clone();
+            let mut child_cur = blk.first_operation();
+            while let Some(child) = child_cur {
+                record_ssa_origin(child, &mut local_origins);
+                if child.region_count() > 0 {
+                    invalidate_region_clobbers(child, pool, &local_origins, live);
+                } else {
+                    invalidate_live_on_op(child, pool, &local_origins, live);
+                }
+                if live.is_empty() {
+                    return;
+                }
+                child_cur = child.next_in_block();
+            }
+        }
+    }
+}
+
 /// Conservatively invalidates `live` entries when `op` may mutate Working/Local-Storage memory.
 ///
 /// # Arguments
@@ -839,7 +902,7 @@ fn invalidate_live_on_op(
         return;
     }
 
-    if op_name == CobolOpKind::Move.op_name() {
+    if op_name == CobolOpKind::Move.op_name() || op_name == "llvm.store" {
         if let Some(SsaValueOrigin::FieldSlice {
             storage_sym,
             byte_offset,
@@ -866,7 +929,17 @@ fn invalidate_live_on_op(
         if is_readonly_rt_callee(&callee) {
             return;
         }
-        if callee == RtDispatchTarget::DecStore.symbol_name()
+        if callee == RtDispatchTarget::MoveDesc.symbol_name() {
+            if let Some(d_slice) = op
+                .operand(5)
+                .ok()
+                .zip(op.operand(6).ok())
+                .and_then(|(dp, dl)| resolve_local_static_slice(dp, dl, pool, origins))
+            {
+                invalidate_overlapping(&d_slice, live);
+                return;
+            }
+        } else if callee == RtDispatchTarget::DecStore.symbol_name()
             && let Some(slice) = op
                 .operand(0)
                 .ok()
@@ -887,22 +960,20 @@ fn invalidate_live_on_op(
 ///
 /// * `op_name` - MLIR operation name.
 fn is_memory_readonly_op_name(op_name: &str) -> bool {
-    matches!(
-        op_name,
-        "arith.constant"
-            | "arith.addi"
-            | "arith.subi"
-            | "arith.muli"
-            | "arith.cmpi"
-            | "arith.extsi"
-            | "arith.trunci"
-            | "arith.select"
-            | "cobol.field_view"
-            | "cobol.cmp"
-            | "cobol.class_check"
-            | "cobol.sign_check"
-            | "cobol.display"
-    )
+    op_name.starts_with("arith.")
+        || matches!(
+            op_name,
+            "cobol.field_view"
+                | "cobol.subscript"
+                | "cobol.cmp"
+                | "cobol.class_check"
+                | "cobol.sign_check"
+                | "cobol.display"
+                | "cobol.yield"
+                | "scf.yield"
+                | "llvm.load"
+                | "llvm.getelementptr"
+        )
 }
 
 /// Returns `true` for runtime dispatch callees that only stage or inspect values without mutating user fields.

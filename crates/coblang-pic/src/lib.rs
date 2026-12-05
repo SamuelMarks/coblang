@@ -39,11 +39,12 @@ pub use initialize::{
 };
 pub use inspect::{
     InspectConvertSpec, InspectDirection, InspectMatchKind, InspectOperand, InspectReplaceClause,
-    InspectTallyClause, InspectWindowSpec, execute_inspect_converting,
+    InspectTallyClause, InspectWindowSpec, count_byte_chunked_32, execute_inspect_converting,
     execute_inspect_converting_with_direction, execute_inspect_replacing,
     execute_inspect_replacing_with_direction, execute_inspect_tallying,
     execute_inspect_tallying_and_replacing, execute_inspect_tallying_and_replacing_with_direction,
-    execute_inspect_tallying_with_direction, execute_transform, resolve_inspect_window,
+    execute_inspect_tallying_with_direction, execute_transform, replace_byte_chunked_32,
+    resolve_inspect_window,
 };
 pub use move_engine::{
     MoveFieldDesc, MoveSource, OverlapMoveMode, check_field_is_numeric, decode_numeric_field,

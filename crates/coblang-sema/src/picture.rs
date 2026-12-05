@@ -1,6 +1,6 @@
 //! Clean-room COBOL `PICTURE` parser, validator, and `PicEditOp` bytecode compiler.
 
-use coblang_common::{Dialect, DigitCount, ScaleFactor, SourceSpan};
+use coblang_common::{Dialect, DigitCount, ScaleFactor, SourceSpan, TargetDataModel};
 use coblang_diag::{
     BinaryByteOrder, BinarySizePolicy, Diagnostic, DiagnosticCode, DiagnosticSink, DialectConfig,
     DisplayFormatMode, SymbolInterner, TruncationMode, WarningGroup,
@@ -351,22 +351,20 @@ fn resolve_pictureless_usage(
         UsageKind::BinaryLongUnsigned => {
             fixed_bin_int(4, 10, Signedness::Unsigned, BinaryEndianness::Native)
         }
-        UsageKind::BinaryDoubleSigned | UsageKind::BinaryCLongSigned => {
-            let d = if dialect.pretty_display == DisplayFormatMode::IsoStandard {
-                19
-            } else {
-                20
-            };
-            fixed_bin_int(8, d, Signedness::Signed, BinaryEndianness::Native)
-        }
-        UsageKind::BinaryDoubleUnsigned | UsageKind::BinaryCLongUnsigned => {
-            let d = if dialect.pretty_display == DisplayFormatMode::IsoStandard {
-                19
-            } else {
-                20
-            };
-            fixed_bin_int(8, d, Signedness::Unsigned, BinaryEndianness::Native)
-        }
+        UsageKind::BinaryDoubleSigned => fixed_bin_int(
+            8,
+            fixed_64bit_digits(dialect),
+            Signedness::Signed,
+            BinaryEndianness::Native,
+        ),
+        UsageKind::BinaryDoubleUnsigned => fixed_bin_int(
+            8,
+            fixed_64bit_digits(dialect),
+            Signedness::Unsigned,
+            BinaryEndianness::Native,
+        ),
+        UsageKind::BinaryCLongSigned => fixed_c_long_int(Signedness::Signed, dialect),
+        UsageKind::BinaryCLongUnsigned => fixed_c_long_int(Signedness::Unsigned, dialect),
         _ => {
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0007InvalidLayout,
@@ -378,6 +376,39 @@ fn resolve_pictureless_usage(
                 justified: JustifiedSpec::Left,
             }
         }
+    }
+}
+
+/// Returns the decimal digit display capacity (`19` vs `20`) for a 64-bit pictureless integer.
+///
+/// # Arguments
+///
+/// * `dialect` - Active [`DialectConfig`].
+#[must_use]
+const fn fixed_64bit_digits(dialect: &DialectConfig) -> u8 {
+    if matches!(dialect.pretty_display, DisplayFormatMode::IsoStandard) {
+        19
+    } else {
+        20
+    }
+}
+
+/// Constructs a pictureless platform C `long` [`HirType`] (`4` bytes under `Llp64`, `8` bytes under `Lp64`).
+///
+/// # Arguments
+///
+/// * `signed` - Signed vs unsigned C `long`.
+/// * `dialect` - Active [`DialectConfig`] supplying `data_model` and `pretty_display`.
+#[must_use]
+fn fixed_c_long_int(signed: Signedness, dialect: &DialectConfig) -> HirType {
+    match dialect.data_model {
+        TargetDataModel::Llp64 => fixed_bin_int(4, 10, signed, BinaryEndianness::Native),
+        TargetDataModel::Lp64 => fixed_bin_int(
+            8,
+            fixed_64bit_digits(dialect),
+            signed,
+            BinaryEndianness::Native,
+        ),
     }
 }
 

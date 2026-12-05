@@ -26,16 +26,41 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 1. Formatting, Clippy, Rustdoc, Doc-Argument & Clean-Room Lints
+  # 1. Formatting, Clippy, Rustdoc, Doc-Argument & Clean-Room Lints (Linux + MSVC)
   # ---------------------------------------------------------------------------
   lint:
-    name: Lint (fmt, clippy, rustdoc, clean-room)
-    runs-on: ubuntu-latest
+    name: Lint (${{ matrix.os }}, fmt, clippy, rustdoc, clean-room)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install LLVM 20 & MLIR 20 development libraries
+      - name: Configure Visual Studio 2022 x64 environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache MSVC LLVM 20 + MLIR 20 SDK (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v6
+        with:
+          path: C:/llvm-mlir-20-x64
+          key: msvc-llvm-mlir-20-x64-v1-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+
+      - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version 20 --arch x64
+
+      - name: Install LLVM 20 & MLIR 20 development libraries (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           if ! apt-cache show llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev >/dev/null 2>&1; then
@@ -64,13 +89,24 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run Clippy, Rustdoc, 5-way Doc Coverage & Clean-Room Lints
-        run: ./scripts/precommit-lint.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY_BIN="$(command -v python3 || command -v python)"
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          RUSTDOCFLAGS="-D warnings -D missing_docs -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links" \
+            cargo doc --workspace --no-deps --document-private-items --quiet
+          "${PY_BIN}" scripts/update-readme-shields.py --metric doc --verify-strict-100
+          "${PY_BIN}" scripts/check_quality.py --policy-only
 
       - name: Verify README.md '% doc coverage' shield
-        run: python3 scripts/update-readme-shields.py --metric doc --readme README.md --check
+        shell: bash
+        run: |
+          PY_BIN="$(command -v python3 || command -v python)"
+          "${PY_BIN}" scripts/update-readme-shields.py --metric doc --readme README.md --check
 
   # ---------------------------------------------------------------------------
-  # 2. Cross-Platform Workspace Tests & Ported Conformance Suite Ratchet
+  # 2. Cross-Platform Workspace Tests, 2,527-Test Ratchet & Benchmark Parity
   # ---------------------------------------------------------------------------
   test:
     name: Test (${{ matrix.os }}, LLVM/MLIR ${{ matrix.llvm_version }})
@@ -78,15 +114,53 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
-        llvm_version:
-          - "20"
-          - "23"
+        include:
+          - os: ubuntu-latest
+            llvm_version: "20"
+            msvc_arch: ""
+          - os: ubuntu-latest
+            llvm_version: "23"
+            msvc_arch: ""
+          - os: macos-latest
+            llvm_version: "20"
+            msvc_arch: ""
+          - os: macos-latest
+            llvm_version: "23"
+            msvc_arch: ""
+          - os: windows-latest
+            llvm_version: "20"
+            msvc_arch: "x64"
+          - os: windows-latest
+            llvm_version: "23"
+            msvc_arch: "x64"
+          - os: windows-11-arm
+            llvm_version: "20"
+            msvc_arch: "arm64"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Configure Visual Studio 2022 ${{ matrix.msvc_arch }} environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Cache MSVC LLVM ${{ matrix.llvm_version }} + MLIR ${{ matrix.llvm_version }} SDK (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v6
+        with:
+          path: C:/llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}
+          key: msvc-llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}-v1-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+
+      - name: Provision MSVC LLVM ${{ matrix.llvm_version }} + MLIR ${{ matrix.llvm_version }} SDK (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version "${{ matrix.llvm_version }}" --arch "${{ matrix.msvc_arch }}"
+
+      - name: Install hyperfine benchmark harness (Windows)
+        if: runner.os == 'Windows'
+        uses: taiki-e/install-action@hyperfine
 
       - name: Install host oracle, LLVM ${{ matrix.llvm_version }}, MLIR ${{ matrix.llvm_version }} & C companion dependencies (Linux)
         if: runner.os == 'Linux'
@@ -141,12 +215,15 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .upstream-cache
-          key: upstream-tests-v1-${{ hashFiles('scripts/fetch-upstream-tests.sh') }}
+          key: upstream-tests-v2-${{ hashFiles('scripts/fetch_upstream_tests.py', 'scripts/fetch-upstream-tests.sh') }}
 
       - name: Fetch & cryptographically verify upstream test suites
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./scripts/fetch-upstream-tests.sh
+        shell: bash
+        run: |
+          PY_BIN="$(command -v python3 || command -v python)"
+          "${PY_BIN}" scripts/fetch_upstream_tests.py
 
       - name: Run workspace unit & integration tests
         run: cargo test --workspace --all-targets --features "llvm-${{ matrix.llvm_version }}" --locked
@@ -172,17 +249,67 @@ jobs:
             --gcobol-mode auto \
             --update-mode print-only
 
+      - name: Validate benchmark parity & hyperfine --shell=none execution (Windows MSVC)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p coblang-rt-abi --lib
+          cargo build --release --locked -p coblang-scaffold-driver --features "llvm-${{ matrix.llvm_version }}" --bin coblang
+          cargo build --release --locked -p coblang-bench-runner --bin coblang-bench
+          if command -v cobc >/dev/null 2>&1 || command -v gcobol >/dev/null 2>&1; then
+            COBC_MODE="auto"
+            GCOBOL_MODE="auto"
+          else
+            COBC_MODE="disabled"
+            GCOBOL_MODE="disabled"
+          fi
+          ./target/release/coblang-bench.exe \
+            --coblang-bin target/release/coblang.exe \
+            --rt-lib-dir target/release \
+            --warmup 1 \
+            --runs 3 \
+            --cobc-mode "${COBC_MODE}" \
+            --gcobol-mode "${GCOBOL_MODE}" \
+            --require-o3-not-slower-than-o2-pct 20 \
+            --update-mode print-only
+
   # ---------------------------------------------------------------------------
   # 3. Full 7-Gate Quality Script & 100% Function/Line/Branch Coverage Gate
   # ---------------------------------------------------------------------------
   coverage:
-    name: Quality Gate & 100% Coverage
-    runs-on: ubuntu-latest
+    name: Quality Gate & 100% Coverage (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install host oracle, LLVM 20, MLIR 20 & C companion dependencies
+      - name: Configure Visual Studio 2022 x64 environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache MSVC LLVM 20 + MLIR 20 SDK (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v6
+        with:
+          path: C:/llvm-mlir-20-x64
+          key: msvc-llvm-mlir-20-x64-v1-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+
+      - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version 20 --arch x64
+
+      - name: Install host oracle, LLVM 20, MLIR 20 & C companion dependencies (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           if ! apt-cache show llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev >/dev/null 2>&1; then
@@ -219,25 +346,35 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .upstream-cache
-          key: upstream-tests-v1-${{ hashFiles('scripts/fetch-upstream-tests.sh') }}
+          key: upstream-tests-v2-${{ hashFiles('scripts/fetch_upstream_tests.py', 'scripts/fetch-upstream-tests.sh') }}
 
       - name: Fetch & cryptographically verify upstream test suites
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./scripts/fetch-upstream-tests.sh
+        shell: bash
+        run: |
+          PY_BIN="$(command -v python3 || command -v python)"
+          "${PY_BIN}" scripts/fetch_upstream_tests.py
 
       - name: Execute full 7-step quality & 100% coverage gate
-        run: ./scripts/check-quality.sh
+        shell: bash
+        run: |
+          PY_BIN="$(command -v python3 || command -v python)"
+          "${PY_BIN}" scripts/check_quality.py
 
       - name: Verify README.md '% test coverage' shield
-        run: python3 scripts/update-readme-shields.py --metric test --readme README.md --check
+        shell: bash
+        run: |
+          PY_BIN="$(command -v python3 || command -v python)"
+          "${PY_BIN}" scripts/update-readme-shields.py --metric test --readme README.md --check
 
       - name: Clean transient llvm-cov build artifacts before cache save
         if: always()
+        shell: bash
         run: rm -rf target/llvm-cov-coblang
 
   # ---------------------------------------------------------------------------
-  # 4. Build Release Binaries (runs on v* tags after lint, test & coverage pass)
+  # 4. Build PGO-Optimized Release SDKs & PDB Archives (runs on v* tags)
   # ---------------------------------------------------------------------------
   build-release:
     name: Build Release (${{ matrix.target }})
@@ -251,17 +388,51 @@ jobs:
       fail-fast: true
       matrix:
         include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            msvc_arch: x64
+            archive_fmt: zip
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            msvc_arch: arm64
+            archive_fmt: zip
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
+            msvc_arch: ""
+            archive_fmt: tar.gz
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+            msvc_arch: ""
+            archive_fmt: tar.gz
           - target: aarch64-apple-darwin
             os: macos-latest
+            msvc_arch: ""
+            archive_fmt: tar.gz
           - target: x86_64-apple-darwin
             os: macos-15-intel
+            msvc_arch: ""
+            archive_fmt: tar.gz
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Configure Visual Studio 2022 ${{ matrix.msvc_arch }} environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Cache MSVC LLVM 20 + MLIR 20 SDK (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v6
+        with:
+          path: C:/llvm-mlir-20-${{ matrix.msvc_arch }}
+          key: msvc-llvm-mlir-20-${{ matrix.msvc_arch }}-v1-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+
+      - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version 20 --arch "${{ matrix.msvc_arch }}"
 
       - name: Install LLVM 20 & MLIR 20 development libraries (Linux)
         if: runner.os == 'Linux'
@@ -299,56 +470,41 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: llvm-tools-preview
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
 
-      - name: Build workspace binaries & runtime ABI (--release --locked)
-        run: |
-          cargo build --workspace --bins --release --locked --target "${{ matrix.target }}"
-          cargo build -p coblang-rt-abi --lib --release --locked --target "${{ matrix.target }}"
-
-      - name: Package release archive & SHA-256 checksum
+      - name: Build PGO-optimized compiler & workspace release binaries (--release --locked)
         shell: bash
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          TARGET="${{ matrix.target }}"
-          PKG_NAME="coblang-${TAG}-${TARGET}"
-          STAGE_DIR="dist/${PKG_NAME}"
+          PY_BIN="$(command -v python3 || command -v python)"
+          cargo build --workspace --bins --release --locked --target "${{ matrix.target }}"
+          "${PY_BIN}" scripts/build_pgo.py --target "${{ matrix.target }}" --locked
 
-          mkdir -p "${STAGE_DIR}/bin" "${STAGE_DIR}/lib"
-          for bin in coblang cobc-shim cobcrun-shim gcobol-shim coblang-test; do
-            cp "target/${TARGET}/release/${bin}" "${STAGE_DIR}/bin/"
-            chmod 0755 "${STAGE_DIR}/bin/${bin}"
-          done
-          for rtlib in target/"${TARGET}"/release/libcoblang_rt.*; do
-            if [[ -f "${rtlib}" ]]; then
-              cp "${rtlib}" "${STAGE_DIR}/lib/"
-            fi
-          done
+      - name: Package SDK archive, CodeView PDB symbols & run isolated smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY_BIN="$(command -v python3 || command -v python)"
+          "${PY_BIN}" scripts/ci/package_release_sdk.py \
+            --tag "${GITHUB_REF_NAME}" \
+            --target "${{ matrix.target }}" \
+            --archive-format "${{ matrix.archive_fmt }}" \
+            --smoke-test
 
-          for doc in LICENSE LICENSE-APACHE README.md tests/LICENSE_MANIFEST.md; do
-            if [[ -f "${doc}" ]]; then
-              cp "${doc}" "${STAGE_DIR}/"
-            fi
-          done
-
-          tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
-          (
-            cd dist
-            shasum -a 256 "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
-          )
-
-      - name: Upload release artifact (${{ matrix.target }})
+      - name: Upload release artifacts (${{ matrix.target }})
         uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
+            dist/*.zip
+            dist/*.zip.sha256
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
@@ -369,10 +525,12 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate combined SHA256SUMS.txt
+      - name: Generate combined SHA256SUMS.txt across .tar.gz & .zip archives
         run: |
+          set -euo pipefail
           cd release-assets
-          shasum -a 256 *.tar.gz | sort -k2 > SHA256SUMS.txt
+          shopt -s nullglob
+          shasum -a 256 *.tar.gz *.zip | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
@@ -386,4 +544,6 @@ jobs:
           files: |
             release-assets/*.tar.gz
             release-assets/*.tar.gz.sha256
+            release-assets/*.zip
+            release-assets/*.zip.sha256
             release-assets/SHA256SUMS.txt

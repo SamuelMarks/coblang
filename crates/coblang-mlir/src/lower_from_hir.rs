@@ -39,9 +39,11 @@ use melior::ir::{
 use crate::cfg_perform::PERFORM_STACK_STORAGE_BYTES;
 use crate::context::CobolMlirContext;
 use crate::fast_decimal::{
-    CachedFastDecimal, FastDecimalBlockCache, FastDecimalExpr, FastNumericWidth,
-    classify_fast_decimal_expr, compute_non_aliased_fast_items, emit_fast_decimal_arith,
-    emit_fast_decimal_cmp, eval_fast_decimal_expr, try_classify_fast_decimal_arith,
+    CachedFastDecimal, FastDecimalBlockCache, FastDecimalExpr, FastDecimalLoadKind,
+    FastDecimalStoreKind, FastNumericWidth, HoistedLoopDecimalSlot, classify_fast_decimal_expr,
+    collect_fast_decimal_expr_loads, collect_fast_decimal_plan_accesses,
+    compute_non_aliased_fast_items, emit_fast_decimal_arith, emit_fast_decimal_cmp,
+    emit_pack_signed_fast_decimal_value, eval_fast_decimal_expr, try_classify_fast_decimal_arith,
     try_classify_fast_decimal_cmp,
 };
 use crate::ops::{
@@ -200,6 +202,9 @@ pub(crate) struct ProgramLowerCtx<'p, 'ctx, 'b> {
     cond_stmt_span: std::cell::Cell<Option<SourceSpan>>,
     /// Standalone `01`/`77` non-aliased static scalar items eligible for basic-block SSA register forwarding.
     pub(crate) non_aliased_fast_items: BTreeSet<DataItemId>,
+    /// Active entry-block `alloca` slots hoisting scalar `COMP-3` / `ZonedDecimal` items across a pure `PERFORM` loop.
+    pub(crate) hoisted_loop_decimals:
+        RefCell<BTreeMap<DataItemId, HoistedLoopDecimalSlot<'ctx, 'b>>>,
 }
 
 /// Lowered SSA view `(ptr, byte_len, spec, root_id)` for an addressable [`HirPlace`].
@@ -1308,6 +1313,7 @@ fn emit_program_or_para_body(
             entry_pool: RefCell::new(init_pool),
             cond_stmt_span: std::cell::Cell::new(None),
             non_aliased_fast_items: compute_non_aliased_fast_items(env.prog),
+            hoisted_loop_decimals: RefCell::new(BTreeMap::new()),
         };
         emit_body_startup_prologues(spec, env, &entry_block, &prog_ctx, state, loc)?;
         state.last_emitted_stmt_trace = None;
@@ -3658,6 +3664,8 @@ fn lower_loop_stmt<'ctx, 'b, 'e: 'b>(
     let (kind, test_before, span) = modes;
     let (body, cycle_step) = slices;
     let loc = state.loc(span)?;
+    let hoisted_stores =
+        setup_hoisted_loop_decimals(until, body, cycle_step, block, prog_ctx, state, loc);
 
     let cond_region = Region::new();
     let cond_blk = cond_region.append_block(Block::new(&[]));
@@ -3700,7 +3708,376 @@ fn lower_loop_stmt<'ctx, 'b, 'e: 'b>(
     }
     .build(state.ctx, loc)?;
     let _ = block.append_operation(op);
+    flush_hoisted_loop_decimals(&hoisted_stores, block, prog_ctx, state, loc);
     Ok(())
+}
+
+/// Captured write-back metadata for a loop-hoisted scalar `COMP-3` / `ZonedDecimal` item.
+struct PendingLoopDecimalWriteback<'a, 'ctx, 'e> {
+    /// Destination [`HirPlace`] packed on loop exit.
+    dst_place: &'a HirPlace,
+    /// Destination [`FastDecimalStoreKind`].
+    dst_kind: FastDecimalStoreKind,
+    /// Entry-block `alloca` holding the unpacked signed integer value.
+    val_slot: Value<'ctx, 'e>,
+    /// Entry-block `alloca` (`i1`) set to `1` whenever at least one write executed in the loop.
+    dirty_slot: Value<'ctx, 'e>,
+}
+
+/// Unpacks eligible non-aliased scalar `COMP-3` / `UnsignedAsciiZoned` items into entry-block `alloca`s
+/// before a pure `PERFORM` loop so LLVM `SROA` promotes loop accumulators into SSA registers.
+///
+/// # Arguments
+///
+/// * `until` - Loop termination condition.
+/// * `body` - Loop body statement slice.
+/// * `cycle_step` - Loop step statement slice.
+/// * `block` - Enclosing pre-loop block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Loop source location.
+fn setup_hoisted_loop_decimals<'a, 'ctx, 'b, 'e: 'b>(
+    until: &'a HirCondition,
+    body: &'a [HirStmt],
+    cycle_step: &'a [HirStmt],
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Vec<PendingLoopDecimalWriteback<'a, 'ctx, 'e>> {
+    let eligible = prog_ctx.hoisted_loop_decimals.borrow().is_empty()
+        && !prog_ctx.has_ec_tracking
+        && !prog_has_arith_osvs(prog_ctx.prog, state.interner)
+        && !prog_has_marker_item(prog_ctx.prog, state.interner, "__COBLANG_GNU_DEBUG_NUMERIC")
+        && !prog_has_marker_item(prog_ctx.prog, state.interner, "__COBLANG_NO_FAST_COMPARE");
+    if !eligible {
+        return Vec::new();
+    }
+    let mut loads = BTreeMap::new();
+    let mut stores = BTreeMap::new();
+    let is_pure = collect_cond_fast_decimals(until, prog_ctx, state.interner, &mut loads)
+        && collect_slice_fast_decimals(body, prog_ctx, state.interner, &mut loads, &mut stores)
+        && collect_slice_fast_decimals(
+            cycle_step,
+            prog_ctx,
+            state.interner,
+            &mut loads,
+            &mut stores,
+        );
+    for (&id, &(pl, st_kind, sc)) in &stores {
+        let (lk, md) = st_kind.to_load_kind_and_digits();
+        let _ = loads.entry(id).or_insert((pl, lk, sc, md));
+    }
+    if !is_pure || loads.is_empty() {
+        return Vec::new();
+    }
+
+    let raw = state.ctx.raw();
+    let i1_ty: Type<'ctx> = IntegerType::new(raw, 1).into();
+    let mut writebacks = Vec::new();
+    for (&id, &(place, lk, scale, max_digits)) in &loads {
+        let width = if max_digits <= 18 {
+            FastNumericWidth::Bits64
+        } else {
+            FastNumericWidth::Bits128
+        };
+        let slot_ty: Type<'ctx> = IntegerType::new(raw, width.bit_width()).into();
+        let val_slot = crate::lower_m11::emit_entry_seed_alloca(1, slot_ty, prog_ctx, state, loc);
+        let load_expr = FastDecimalExpr::Load {
+            place,
+            kind: lk,
+            scale,
+            max_digits,
+        };
+        let init_val = eval_fast_decimal_expr(
+            &load_expr,
+            width,
+            &FastDecimalBlockCache::new(),
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )
+        .unwrap_or(prog_ctx.fallback_val);
+        let _ = block.append_operation(llvm::store(
+            raw,
+            init_val,
+            val_slot,
+            loc,
+            llvm::LoadStoreOptions::new(),
+        ));
+        let d_slot = crate::lower_m11::emit_entry_seed_alloca(1, i1_ty, prog_ctx, state, loc);
+        let zero_i1 = append_val(
+            block,
+            arith::constant(raw, IntegerAttribute::new(i1_ty, 0).into(), loc),
+            prog_ctx.fallback_val,
+        );
+        let _ = block.append_operation(llvm::store(
+            raw,
+            zero_i1,
+            d_slot,
+            loc,
+            llvm::LoadStoreOptions::new(),
+        ));
+        if let Some(&(dst_place, dst_kind, _)) = stores.get(&id) {
+            writebacks.push(PendingLoopDecimalWriteback {
+                dst_place,
+                dst_kind,
+                val_slot,
+                dirty_slot: d_slot,
+            });
+        }
+        let _ = prog_ctx.hoisted_loop_decimals.borrow_mut().insert(
+            id,
+            HoistedLoopDecimalSlot {
+                val_slot,
+                dirty_slot: d_slot,
+                width,
+                scale,
+            },
+        );
+    }
+    writebacks
+}
+
+/// Clears active loop-hoisted decimal slots and packs dirty modified scalars back to storage on loop exit.
+///
+/// # Arguments
+///
+/// * `writebacks` - Dirty-tracked scalar writebacks prepared before the loop.
+/// * `block` - Post-loop insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Loop source location.
+fn flush_hoisted_loop_decimals<'ctx, 'b, 'e: 'b>(
+    writebacks: &[PendingLoopDecimalWriteback<'_, 'ctx, 'e>],
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) {
+    prog_ctx.hoisted_loop_decimals.borrow_mut().clear();
+    let raw = state.ctx.raw();
+    let i1_ty: Type<'ctx> = IntegerType::new(raw, 1).into();
+    for wb in writebacks {
+        let is_dirty = append_val(
+            block,
+            llvm::load(
+                raw,
+                wb.dirty_slot,
+                i1_ty,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ),
+            prog_ctx.fallback_val,
+        );
+        let store_ty: Type<'ctx> =
+            IntegerType::new(raw, wb.dst_kind.stored_width().bit_width()).into();
+        let then_reg = Region::new();
+        let then_blk = then_reg.append_block(Block::new(&[]));
+        let final_val = append_val(
+            &then_blk,
+            llvm::load(
+                raw,
+                wb.val_slot,
+                store_ty,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ),
+            prog_ctx.fallback_val,
+        );
+        let dst_ptr = lower_place_view(wb.dst_place, &then_blk, prog_ctx, state)
+            .map_or(prog_ctx.fallback_val, |v| v.ptr);
+        emit_pack_signed_fast_decimal_value(
+            final_val,
+            wb.dst_kind,
+            dst_ptr,
+            &then_blk,
+            prog_ctx,
+            state,
+            loc,
+        );
+        let _ = then_blk.append_operation(scf::r#yield(&[], loc));
+        let else_reg = Region::new();
+        let else_blk = else_reg.append_block(Block::new(&[]));
+        let _ = else_blk.append_operation(scf::r#yield(&[], loc));
+        let _ = block.append_operation(scf::r#if(is_dirty, &[], then_reg, else_reg, loc));
+    }
+}
+
+/// Verifies `cond` lowers purely via inline `fast_int` or `fast_decimal` comparisons, collecting scalar decimal loads.
+///
+/// # Arguments
+///
+/// * `cond` - Candidate [`HirCondition`].
+/// * `prog_ctx` - Program lowering context.
+/// * `interner` - Symbol interner.
+/// * `loads` - Map populated with scalar decimal loads.
+fn collect_cond_fast_decimals<'a>(
+    cond: &'a HirCondition,
+    prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
+    interner: &SymbolInterner,
+    loads: &mut BTreeMap<DataItemId, (&'a HirPlace, FastDecimalLoadKind, i16, u8)>,
+) -> bool {
+    match cond {
+        HirCondition::BoolConst(_) => true,
+        HirCondition::Compare { lhs, rhs, .. } => {
+            if !is_numeric_cmp_pair(lhs, rhs) {
+                return false;
+            }
+            if try_classify_fast_int_cmp(lhs, rhs, interner).is_some() {
+                return true;
+            }
+            let Some(plan) = try_classify_fast_decimal_cmp(lhs, rhs, prog_ctx.prog, interner)
+            else {
+                return false;
+            };
+            collect_fast_decimal_expr_loads(&plan.lhs, &prog_ctx.non_aliased_fast_items, loads);
+            collect_fast_decimal_expr_loads(&plan.rhs, &prog_ctx.non_aliased_fast_items, loads);
+            true
+        }
+        HirCondition::Not(inner) => collect_cond_fast_decimals(inner, prog_ctx, interner, loads),
+        HirCondition::And(a, b) | HirCondition::Or(a, b) => {
+            collect_cond_fast_decimals(a, prog_ctx, interner, loads)
+                && collect_cond_fast_decimals(b, prog_ctx, interner, loads)
+        }
+        _ => false,
+    }
+}
+
+/// Verifies every statement in `stmts` lowers purely via inline `fast_int`/`fast_decimal` arithmetic or structured control flow.
+///
+/// # Arguments
+///
+/// * `stmts` - Statement slice to inspect.
+/// * `prog_ctx` - Program lowering context.
+/// * `interner` - Symbol interner.
+/// * `loads` - Map populated with scalar decimal loads.
+/// * `stores` - Map populated with scalar decimal stores.
+fn collect_slice_fast_decimals<'a>(
+    stmts: &'a [HirStmt],
+    prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
+    interner: &SymbolInterner,
+    loads: &mut BTreeMap<DataItemId, (&'a HirPlace, FastDecimalLoadKind, i16, u8)>,
+    stores: &mut BTreeMap<DataItemId, (&'a HirPlace, FastDecimalStoreKind, i16)>,
+) -> bool {
+    stmts
+        .iter()
+        .all(|st| collect_stmt_fast_decimals(st, prog_ctx, interner, loads, stores))
+}
+
+/// Verifies a single [`HirStmt`] is pure for loop decimal hoisting, recording scalar decimal reads and writes.
+///
+/// # Arguments
+///
+/// * `stmt` - Candidate [`HirStmt`].
+/// * `prog_ctx` - Program lowering context.
+/// * `interner` - Symbol interner.
+/// * `loads` - Map populated with scalar decimal loads.
+/// * `stores` - Map populated with scalar decimal stores.
+fn collect_stmt_fast_decimals<'a>(
+    stmt: &'a HirStmt,
+    prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
+    interner: &SymbolInterner,
+    loads: &mut BTreeMap<DataItemId, (&'a HirPlace, FastDecimalLoadKind, i16, u8)>,
+    stores: &mut BTreeMap<DataItemId, (&'a HirPlace, FastDecimalStoreKind, i16)>,
+) -> bool {
+    match stmt {
+        HirStmt::FlowExit {
+            kind: HirFlowExitKind::ExitPerformBreak | HirFlowExitKind::ExitPerformCycle,
+            ..
+        } => true,
+        HirStmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            collect_cond_fast_decimals(cond, prog_ctx, interner, loads)
+                && collect_slice_fast_decimals(then_body, prog_ctx, interner, loads, stores)
+                && collect_slice_fast_decimals(else_body, prog_ctx, interner, loads, stores)
+        }
+        HirStmt::Loop {
+            until,
+            body,
+            cycle_step,
+            ..
+        } => {
+            collect_cond_fast_decimals(until, prog_ctx, interner, loads)
+                && collect_slice_fast_decimals(body, prog_ctx, interner, loads, stores)
+                && collect_slice_fast_decimals(cycle_step, prog_ctx, interner, loads, stores)
+        }
+        HirStmt::Move { src, dst, .. } => {
+            if dst.check_mask.contains(ExceptionCheckMask::MOVE_IBM) {
+                return false;
+            }
+            if try_classify_fast_int_move(dst, src, interner).is_some() {
+                return true;
+            }
+            let Some(plan) = try_classify_fast_decimal_arith(
+                dst,
+                HirRounding::Truncate,
+                src,
+                prog_ctx.prog,
+                interner,
+            ) else {
+                return false;
+            };
+            collect_fast_decimal_plan_accesses(
+                &plan,
+                &prog_ctx.non_aliased_fast_items,
+                loads,
+                stores,
+            );
+            true
+        }
+        HirStmt::AssignArith {
+            targets,
+            expr,
+            on_size_error,
+            not_on_size_error,
+            ..
+        } => {
+            if try_classify_fast_int_arith(targets, expr, interner).is_some() {
+                return collect_slice_fast_decimals(
+                    on_size_error,
+                    prog_ctx,
+                    interner,
+                    loads,
+                    stores,
+                ) && collect_slice_fast_decimals(
+                    not_on_size_error,
+                    prog_ctx,
+                    interner,
+                    loads,
+                    stores,
+                );
+            }
+            let has_se = !on_size_error.is_empty() || !not_on_size_error.is_empty();
+            let [(dst_pl, rnd)] = targets.as_slice() else {
+                return false;
+            };
+            if classify_inplace_add_sub_policy(dst_pl, *rnd, has_se, expr)
+                != NegZeroPolicy::NormalizePositiveZero
+            {
+                return false;
+            }
+            let Some(plan) =
+                try_classify_fast_decimal_arith(dst_pl, *rnd, expr, prog_ctx.prog, interner)
+            else {
+                return false;
+            };
+            collect_fast_decimal_plan_accesses(
+                &plan,
+                &prog_ctx.non_aliased_fast_items,
+                loads,
+                stores,
+            );
+            collect_slice_fast_decimals(on_size_error, prog_ctx, interner, loads, stores)
+                && collect_slice_fast_decimals(not_on_size_error, prog_ctx, interner, loads, stores)
+        }
+        _ => false,
+    }
 }
 
 /// Lowers `HirStmt::Sentence` into a `CobolSentenceOp` anchoring `NEXT SENTENCE` jumps.
@@ -8626,31 +9003,39 @@ fn try_lower_fast_numeric_edited_move<'ctx, 'b, 'e: 'b>(
     Ok(FastMoveOutcome::Emitted)
 }
 
+/// Maximum static ASCII byte length lowered inline via wide `i64`/`i32`/`i16`/`i8` loads (`64` bytes).
+const MAX_FAST_ALPHA_EQ_BYTES: usize = 64;
+
 /// Compile-time slice classification for [`try_lower_fast_alpha_cmp`].
 enum FastAlphaCmpOperand<'a> {
-    /// Compile-time literal or `SPACE` bytes (`1..=16` bytes).
-    ConstBytes(Vec<u8>),
-    /// Addressable single-byte-character [`HirPlace`] with static byte length in `1..=16`.
+    /// Compile-time literal or single-byte figurative (`1..=64` bytes, right-extended with `pad_byte`).
+    ConstBytes {
+        /// Literal prefix bytes (`1..=64`).
+        bytes: Vec<u8>,
+        /// Extension byte (`0x20` for string literals/`SPACE`, or repeated figurative byte).
+        pad_byte: u8,
+    },
+    /// Addressable single-byte-character [`HirPlace`] with static byte length in `1..=64`.
     StaticPlace {
         /// Underlying [`HirPlace`].
         place: &'a HirPlace,
-        /// Exact static byte length (`1..=16`).
+        /// Exact static byte length (`1..=64`).
         static_len: usize,
     },
 }
 
 impl FastAlphaCmpOperand<'_> {
-    /// Returns the static byte length (`1..=16`) of this operand before space-padding.
+    /// Returns the static byte length (`1..=64`) of this operand before extension.
     #[must_use]
     fn byte_len(&self) -> usize {
         match self {
-            Self::ConstBytes(b) => b.len(),
+            Self::ConstBytes { bytes, .. } => bytes.len(),
             Self::StaticPlace { static_len, .. } => *static_len,
         }
     }
 }
 
-/// Classifies `expr` into a [`FastAlphaCmpOperand`] when its ASCII byte length is a compile-time constant in `1..=16`.
+/// Classifies `expr` into a [`FastAlphaCmpOperand`] when its ASCII byte length is a compile-time constant in `1..=64`.
 ///
 /// # Arguments
 ///
@@ -8664,11 +9049,28 @@ fn classify_fast_alpha_cmp_operand<'a>(
 ) -> Option<FastAlphaCmpOperand<'a>> {
     match expr {
         HirExpr::Const { value, .. } => match value {
-            HirConstValue::Bytes(b) if (1..=16).contains(&b.len()) => {
-                Some(FastAlphaCmpOperand::ConstBytes(b.clone()))
+            HirConstValue::Bytes(b) if (1..=MAX_FAST_ALPHA_EQ_BYTES).contains(&b.len()) => {
+                Some(FastAlphaCmpOperand::ConstBytes {
+                    bytes: b.clone(),
+                    pad_byte: b' ',
+                })
             }
-            HirConstValue::Figurative(HirFigurative::Space) => {
-                Some(FastAlphaCmpOperand::ConstBytes(vec![b' ']))
+            HirConstValue::Figurative(fig) => {
+                let rep_b = match fig {
+                    HirFigurative::Space => Some(b' '),
+                    HirFigurative::LowValue | HirFigurative::Null => Some(0x00),
+                    HirFigurative::HighValue => Some(0xFF),
+                    HirFigurative::Quote => Some(b'"'),
+                    HirFigurative::Zero => Some(b'0'),
+                    HirFigurative::All(pat) => match pat.as_slice() {
+                        [single] => Some(*single),
+                        _ => None,
+                    },
+                }?;
+                Some(FastAlphaCmpOperand::ConstBytes {
+                    bytes: vec![rep_b],
+                    pad_byte: rep_b,
+                })
             }
             _ => None,
         },
@@ -8686,7 +9088,7 @@ fn classify_fast_alpha_cmp_operand<'a>(
                 let (_, const_len) =
                     try_const_in_bounds_sbcs_refmod(pl, rm, base_ty, prog, interner)?;
                 let len_usz = usize::try_from(const_len).ok()?;
-                if !(1..=16).contains(&len_usz) {
+                if !(1..=MAX_FAST_ALPHA_EQ_BYTES).contains(&len_usz) {
                     return None;
                 }
                 return Some(FastAlphaCmpOperand::StaticPlace {
@@ -8708,7 +9110,7 @@ fn classify_fast_alpha_cmp_operand<'a>(
                 return None;
             }
             let len_usz = usize::try_from(pl.effective_ty.static_byte_size()).ok()?;
-            if !(1..=16).contains(&len_usz) {
+            if !(1..=MAX_FAST_ALPHA_EQ_BYTES).contains(&len_usz) {
                 return None;
             }
             Some(FastAlphaCmpOperand::StaticPlace {
@@ -8726,11 +9128,16 @@ enum LoweredAlphaCmpOperand<'a, 'ctx, 'b> {
     StaticSlice {
         /// Base pointer (`!llvm.ptr`) of the slice.
         base_ptr: Value<'ctx, 'b>,
-        /// Compile-time byte length (`1..=16`).
+        /// Compile-time byte length (`1..=64`).
         static_len: usize,
     },
-    /// Compile-time ASCII literal bytes (`0..=16`).
-    ConstBytes(&'a [u8]),
+    /// Compile-time ASCII literal bytes (`1..=64`) with right-extension byte `pad_byte`.
+    ConstBytes {
+        /// Literal prefix slice.
+        bytes: &'a [u8],
+        /// Extension byte (`0x20` or figurative fill byte).
+        pad_byte: u8,
+    },
 }
 
 impl LoweredAlphaCmpOperand<'_, '_, '_> {
@@ -8746,7 +9153,7 @@ impl LoweredAlphaCmpOperand<'_, '_, '_> {
             Self::StaticSlice { static_len, .. } => {
                 offset >= *static_len || offset + chunk_sz <= *static_len
             }
-            Self::ConstBytes(_) => true,
+            Self::ConstBytes { .. } => true,
         }
     }
 }
@@ -8777,8 +9184,11 @@ fn lower_fast_alpha_operand<'a, 'ctx, 'b, 'e: 'b>(
                 static_len: *static_len,
             })
         }
-        FastAlphaCmpOperand::ConstBytes(bytes) => {
-            Ok(LoweredAlphaCmpOperand::ConstBytes(bytes.as_slice()))
+        FastAlphaCmpOperand::ConstBytes { bytes, pad_byte } => {
+            Ok(LoweredAlphaCmpOperand::ConstBytes {
+                bytes: bytes.as_slice(),
+                pad_byte: *pad_byte,
+            })
         }
     }
 }
@@ -8840,9 +9250,10 @@ fn emit_alpha_eq_chunk_val<'ctx, 'b, 'e: 'b>(
         );
     }
     let mut word_bytes = [b' '; 8];
-    if let LoweredAlphaCmpOperand::ConstBytes(lit) = opnd {
+    if let LoweredAlphaCmpOperand::ConstBytes { bytes, pad_byte } = opnd {
+        word_bytes.fill(*pad_byte);
         for (idx, dst_b) in word_bytes.iter_mut().take(chunk_sz).enumerate() {
-            *dst_b = lit.get(offset + idx).copied().unwrap_or(b' ');
+            *dst_b = bytes.get(offset + idx).copied().unwrap_or(*pad_byte);
         }
     }
     let [b0, b1, b2, b3, _, _, _, _] = word_bytes;
@@ -8964,10 +9375,10 @@ fn emit_alpha_be_word<'ctx, 'b, 'e: 'b>(
             }
             acc
         }
-        LoweredAlphaCmpOperand::ConstBytes(bytes_ref) => {
+        LoweredAlphaCmpOperand::ConstBytes { bytes, pad_byte } => {
             let mut be_val = 0_u64;
             for idx in 0..word_bytes {
-                let b = bytes_ref.get(idx).copied().unwrap_or(b' ');
+                let b = bytes.get(idx).copied().unwrap_or(*pad_byte);
                 be_val = (be_val << 8) | u64::from(b);
             }
             let imm_i64 = i64::from_ne_bytes(be_val.to_ne_bytes());

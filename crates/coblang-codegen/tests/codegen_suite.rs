@@ -815,3 +815,803 @@ fn llvm_middle_end_pass_builder_presets_and_errors() -> Result<()> {
     assert!(consumed.contains("pb-err"));
     Ok(())
 }
+
+/// Verifies PE/COFF `classify_coff_symbol_visibility` and `is_runtime_abi_symbol` permutations.
+#[test]
+fn coff_symbol_visibility_classifier_coverage() {
+    use coblang_codegen::{
+        CoffSymbolBinding, classify_coff_symbol_visibility, is_runtime_abi_symbol,
+    };
+    use coblang_common::RuntimeLinkStrategy;
+    use coblang_mlir_ffi::llvm_c::LLVMDLLStorageClass;
+
+    for sym in [
+        &b"coblang_rt_init"[..],
+        b"cob_init",
+        b"CBL_OPEN_FILE",
+        b"C$SLEEP",
+        b"__gg__clock",
+        b"EXTFH",
+    ] {
+        assert!(is_runtime_abi_symbol(sym));
+    }
+    assert!(!is_runtime_abi_symbol(b"user_c_helper"));
+
+    assert_eq!(
+        classify_coff_symbol_visibility(b"", false, RuntimeLinkStrategy::DynamicRuntime),
+        None
+    );
+    assert_eq!(
+        classify_coff_symbol_visibility(
+            b"llvm.memcpy.p0.p0.i64",
+            true,
+            RuntimeLinkStrategy::DynamicRuntime,
+        ),
+        None
+    );
+    assert_eq!(
+        classify_coff_symbol_visibility(
+            b"coblang_rt_display",
+            true,
+            RuntimeLinkStrategy::DynamicRuntime,
+        ),
+        Some(CoffSymbolBinding {
+            storage_class: LLVMDLLStorageClass::LLVMDLLImportStorageClass,
+            dso_local: false,
+        })
+    );
+    for stat_mode in [
+        RuntimeLinkStrategy::StaticRuntime,
+        RuntimeLinkStrategy::CrossLangThinLto,
+    ] {
+        assert_eq!(
+            classify_coff_symbol_visibility(b"coblang_rt_display", true, stat_mode),
+            Some(CoffSymbolBinding {
+                storage_class: LLVMDLLStorageClass::LLVMDefaultStorageClass,
+                dso_local: true,
+            })
+        );
+    }
+    assert_eq!(
+        classify_coff_symbol_visibility(b"ext_user_fn", true, RuntimeLinkStrategy::DynamicRuntime),
+        Some(CoffSymbolBinding {
+            storage_class: LLVMDLLStorageClass::LLVMDefaultStorageClass,
+            dso_local: false,
+        })
+    );
+    assert_eq!(
+        classify_coff_symbol_visibility(b"main", false, RuntimeLinkStrategy::DynamicRuntime),
+        Some(CoffSymbolBinding {
+            storage_class: LLVMDLLStorageClass::LLVMDefaultStorageClass,
+            dso_local: true,
+        })
+    );
+    assert_eq!(
+        classify_coff_symbol_visibility(
+            b"__coblang_prog_SUB1",
+            false,
+            RuntimeLinkStrategy::DynamicRuntime,
+        ),
+        Some(CoffSymbolBinding {
+            storage_class: LLVMDLLStorageClass::LLVMDLLExportStorageClass,
+            dso_local: true,
+        })
+    );
+}
+
+/// Verifies Windows CPU/feature baseline selectors and `resolve_target_cpu_and_features` modes.
+#[test]
+fn target_cpu_and_feature_resolution_coverage() -> Result<()> {
+    use coblang_codegen::{
+        CodegenEmissionOptions, resolve_target_cpu_and_features,
+        select_baseline_features_for_triple,
+    };
+    use coblang_common::TargetCpuSpec;
+
+    assert_eq!(
+        select_baseline_cpu_for_triple("x86_64-pc-windows-msvc"),
+        c"x86-64-v2"
+    );
+    assert_eq!(
+        select_baseline_cpu_for_triple("x86_64-w64-windows-gnu"),
+        c"x86-64-v2"
+    );
+    assert_eq!(
+        select_baseline_features_for_triple("aarch64-pc-windows-msvc"),
+        c"+neon,+crc,+lse"
+    );
+    assert_eq!(
+        select_baseline_features_for_triple("arm64-pc-windows-msvc"),
+        c"+neon,+crc,+lse"
+    );
+    assert_eq!(
+        select_baseline_features_for_triple("x86_64-pc-windows-msvc"),
+        c""
+    );
+    let _ = resolve_target_cpu_and_features("x86_64-pc-windows-msvc", &TargetCpuSpec::NativeHost)?;
+    let (exp_cpu, _) = resolve_target_cpu_and_features(
+        "x86_64-pc-windows-msvc",
+        &TargetCpuSpec::ExplicitCpu(String::from("x86-64-v3")),
+    )?;
+    assert_eq!(exp_cpu.as_c_str(), c"x86-64-v3");
+    assert!(matches!(
+        resolve_target_cpu_and_features(
+            "x86_64-pc-windows-msvc",
+            &TargetCpuSpec::ExplicitCpu(String::from("bad\0cpu")),
+        ),
+        Err(CoblangError::CodegenTarget { .. })
+    ));
+    assert_eq!(
+        CodegenEmissionOptions::default().cpu_spec,
+        TargetCpuSpec::BaselineForTriple
+    );
+    Ok(())
+}
+
+/// Emits Windows x64 and ARM64 COFF `.obj`, `.s`, external constant COMDATs, and LTO bitcode artifacts.
+#[test]
+fn coff_object_and_lto_bitcode_emission_coverage() -> Result<()> {
+    use coblang_codegen::{
+        CodegenEmissionOptions, OwnedLlvmModule, apply_coff_module_attributes,
+        emit_target_object_with_options, run_lto_pre_link_passes, select_lto_pre_link_pipeline,
+    };
+    use coblang_common::{LtoMode, RuntimeLinkStrategy, TargetCpuSpec};
+
+    let src = "IDENTIFICATION DIVISION.\nPROGRAM-ID. WINMOD.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 WS-BIG PIC S9(35) COMP-5 VALUE 12345.\nPROCEDURE DIVISION.\nDISPLAY 'WIN-COFF'.\nSTOP RUN 0.\n";
+    let x64_mod = compile_cobol_to_llvm_mod(src, MainEntryMode::EmitMain)?;
+    let x64_asm = emit_target_assembly(&x64_mod, "x86_64-pc-windows-msvc", OptimizationLevel::O2)?;
+    assert_ne!(x64_asm, "");
+    let x64_ir = emit_llvm_ir_text(&x64_mod);
+    assert!(x64_ir.contains("dllexport"));
+    assert!(x64_ir.contains("dllimport"));
+    assert!(x64_ir.contains("uwtable"));
+
+    let x64_obj = emit_target_object(&x64_mod, "x86_64-pc-windows-msvc", OptimizationLevel::O2)?;
+    assert_eq!(x64_obj.as_bytes().get(..2), Some(&[0x64, 0x86][..]));
+    let arm64_mod = compile_cobol_to_llvm_mod(src, MainEntryMode::OmitMain)?;
+    let arm64_obj =
+        emit_target_object(&arm64_mod, "aarch64-pc-windows-msvc", OptimizationLevel::O2)?;
+    assert_eq!(arm64_obj.as_bytes().get(..2), Some(&[0x64, 0xAA][..]));
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited synthetic LLVM globals/functions exercising anonymous & external-constant COMDAT branches."
+    )]
+    // SAFETY: Isolated `LLVMContext` and `LLVMModule` transferred immediately to RAII `OwnedLlvmModule`.
+    let synth_coff = unsafe {
+        let ctx = coblang_mlir_ffi::llvm_c::core::LLVMContextCreate();
+        let raw_m = coblang_mlir_ffi::llvm_c::core::LLVMModuleCreateWithNameInContext(
+            c"coff_comdat".as_ptr(),
+            ctx,
+        );
+        let i32_ty = coblang_mlir_ffi::llvm_c::core::LLVMInt32TypeInContext(ctx);
+        let anon_g = coblang_mlir_ffi::llvm_c::core::LLVMAddGlobal(raw_m, i32_ty, c"".as_ptr());
+        let _ext_rt_g = coblang_mlir_ffi::llvm_c::core::LLVMAddGlobal(
+            raw_m,
+            i32_ty,
+            c"cob_call_params".as_ptr(),
+        );
+        let pub_const =
+            coblang_mlir_ffi::llvm_c::core::LLVMAddGlobal(raw_m, i32_ty, c"SHARED_CONST".as_ptr());
+        let zero = coblang_mlir_ffi::llvm_c::core::LLVMConstInt(i32_ty, 7, 0);
+        coblang_mlir_ffi::llvm_c::core::LLVMSetInitializer(anon_g, zero);
+        coblang_mlir_ffi::llvm_c::core::LLVMSetGlobalConstant(anon_g, 1);
+        coblang_mlir_ffi::llvm_c::core::LLVMSetInitializer(pub_const, zero);
+        coblang_mlir_ffi::llvm_c::core::LLVMSetGlobalConstant(pub_const, 1);
+        let fn_ty =
+            coblang_mlir_ffi::llvm_c::core::LLVMFunctionType(i32_ty, core::ptr::null_mut(), 0, 0);
+        let _ = coblang_mlir_ffi::llvm_c::core::LLVMAddFunction(raw_m, c"".as_ptr(), fn_ty);
+        OwnedLlvmModule::from_raw_parts(ctx, raw_m)
+    };
+    apply_coff_module_attributes(&synth_coff, RuntimeLinkStrategy::StaticRuntime);
+    assert!(emit_llvm_ir_text(&synth_coff).contains("comdat"));
+
+    assert_eq!(
+        select_lto_pre_link_pipeline(LtoMode::Disabled, OptimizationLevel::O2),
+        None
+    );
+    for mode in [LtoMode::Thin, LtoMode::Fat] {
+        for opt in [
+            OptimizationLevel::O0,
+            OptimizationLevel::O1,
+            OptimizationLevel::O2,
+            OptimizationLevel::O3,
+            OptimizationLevel::Os,
+        ] {
+            let _ = select_lto_pre_link_pipeline(mode, opt);
+        }
+    }
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let lto_mod = compile_cobol_to_llvm_mod(src, MainEntryMode::EmitMain)?;
+        let bc = emit_target_object_with_options(
+            &lto_mod,
+            "x86_64-pc-windows-msvc",
+            opt,
+            &CodegenEmissionOptions {
+                cpu_spec: TargetCpuSpec::BaselineForTriple,
+                runtime_link: RuntimeLinkStrategy::CrossLangThinLto,
+                lto_mode: LtoMode::Thin,
+            },
+        )?;
+        assert_eq!(bc.as_bytes().get(..2), Some(&b"BC"[..]));
+    }
+    let err_mod = compile_cobol_to_llvm_mod(src, MainEntryMode::EmitMain)?;
+    for mode in [LtoMode::Thin, LtoMode::Fat] {
+        assert!(matches!(
+            run_lto_pre_link_passes(
+                &err_mod,
+                "x86_64-pc-windows-msvc",
+                mode,
+                "bad-lto-pass-xyz",
+                OptimizationLevel::O2,
+                &TargetCpuSpec::BaselineForTriple,
+            ),
+            Err(CoblangError::LtoPipeline { .. })
+        ));
+    }
+    Ok(())
+}
+
+/// Verifies `CodeView`/PDB debug info synthesis (`.debug$S`/`.debug$T`), path normalization, and error guards.
+#[test]
+fn codeview_pdb_debug_sections_and_error_coverage() -> Result<()> {
+    use coblang_codegen::debug_info::new_synthetic_dwarf_test_module;
+    use coblang_codegen::{
+        DebugInfoEmissionConfig, build_dwarf_compile_unit_spec, emit_debug_info_for_format,
+        normalize_debug_path_for_format,
+    };
+    use coblang_common::DebugInfoFormat;
+
+    assert_eq!(
+        normalize_debug_path_for_format("C:/repos/coblang", DebugInfoFormat::CodeViewPdb),
+        r"C:\repos\coblang"
+    );
+    assert_eq!(
+        normalize_debug_path_for_format("prog.cob", DebugInfoFormat::CodeViewPdb),
+        "prog.cob"
+    );
+    assert_eq!(
+        normalize_debug_path_for_format("/repos/coblang", DebugInfoFormat::DwarfV4),
+        "/repos/coblang"
+    );
+
+    let cv_cfg = DebugInfoEmissionConfig::for_target_triple("x86_64-pc-windows-msvc");
+    assert_eq!(cv_cfg.format, DebugInfoFormat::CodeViewPdb);
+    let dwarf_cfg = DebugInfoEmissionConfig::for_target_triple("x86_64-unknown-linux-gnu");
+    assert_eq!(dwarf_cfg.format, DebugInfoFormat::DwarfV4);
+
+    let src = "IDENTIFICATION DIVISION.\nPROGRAM-ID. CVDBG.\nDATA DIVISION.\nWORKING-STORAGE SECTION.\n01 WS-I128 PIC S9(35) COMP-5 VALUE 99.\n01 WS-TXT PIC X(12) VALUE 'CODEVIEW'.\nLOCAL-STORAGE SECTION.\n01 LS-CNT PIC 9(4) COMP-5 VALUE 1.\nPROCEDURE DIVISION.\nMAIN-PARA.\n    ADD 1 TO WS-I128.\n    STOP RUN 0.\n";
+    let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+    let resolver = InMemoryCopybookResolver::new();
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &dcfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let mut sm = SourceMap::new();
+    let mut interner = SymbolInterner::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+    let unit = preprocess_source_file(
+        "C:/src/cvdbg.cob",
+        std::path::Path::new("."),
+        src,
+        &pp_cfg,
+        &mut sm,
+        &mut sink,
+    )?;
+    let grp = parse_preprocessed_unit(&unit, &dcfg, &mut interner, &mut sink)?;
+    let hir = lower_compilation_group(&grp, &dcfg, &mut interner, &mut sink)?;
+    let spec = build_dwarf_compile_unit_spec(
+        &hir.0,
+        &sm,
+        &interner,
+        std::path::Path::new("C:/src/cvdbg.cob"),
+        OptimizationLevel::O0,
+    );
+
+    let ctx = CobolMlirContext::new();
+    let verified = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
+    let lowered = lower_cobol_to_llvm_mlir(
+        &ctx,
+        &verified,
+        OptimizationLevel::O0,
+        MainEntryMode::EmitMain,
+    )?;
+    let cv_mod = translate_to_llvm_module(&lowered)?;
+
+    emit_debug_info_for_format(
+        &cv_mod,
+        &spec,
+        &DebugInfoEmissionConfig {
+            format: DebugInfoFormat::None,
+            target_triple: String::from("x86_64-pc-windows-msvc"),
+        },
+    )?;
+    emit_debug_info_for_format(&cv_mod, &spec, &cv_cfg)?;
+    emit_debug_info_for_format(&cv_mod, &spec, &cv_cfg)?;
+    assert!(emit_llvm_ir_text(&cv_mod).contains("!\"CodeView\""));
+
+    for win_triple in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+        let obj = emit_target_object(&cv_mod, win_triple, OptimizationLevel::O0)?;
+        let raw = obj.as_bytes();
+        assert!(raw.windows(8).any(|w| w == b".debug$S"));
+        assert!(raw.windows(8).any(|w| w == b".debug$T"));
+    }
+
+    let synth_ok = new_synthetic_dwarf_test_module(false);
+    emit_debug_info_for_format(&synth_ok, &spec, &cv_cfg)?;
+    let synth_ok_dw = new_synthetic_dwarf_test_module(false);
+    emit_debug_info_for_format(&synth_ok_dw, &spec, &dwarf_cfg)?;
+
+    for cfg in [&cv_cfg, &dwarf_cfg] {
+        let bad = new_synthetic_dwarf_test_module(true);
+        assert!(matches!(
+            emit_debug_info_for_format(&bad, &spec, cfg),
+            Err(CoblangError::DebugInfoEmission { .. })
+        ));
+    }
+    Ok(())
+}
+
+/// Mock [`coblang_codegen::MsvcFsProbe`] backed by deterministic file/directory sets for cross-platform SDK tests.
+struct MockMsvcProbe {
+    /// Simulated existing file paths.
+    files: std::collections::BTreeSet<PathBuf>,
+    /// Simulated existing directory paths.
+    dirs: std::collections::BTreeSet<PathBuf>,
+    /// Simulated directory child listings.
+    listings: std::collections::BTreeMap<PathBuf, Vec<String>>,
+    /// Simulated `vswhere.exe` installation path.
+    vswhere_root: Option<PathBuf>,
+}
+
+impl coblang_codegen::MsvcFsProbe for MockMsvcProbe {
+    /// Checks simulated file existence.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Candidate file path.
+    fn is_file(&self, path: &std::path::Path) -> bool {
+        self.files.contains(path)
+    }
+
+    /// Checks simulated directory existence.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Candidate directory path.
+    fn is_dir(&self, path: &std::path::Path) -> bool {
+        self.dirs.contains(path)
+    }
+
+    /// Returns simulated directory entries.
+    ///
+    /// # Arguments
+    ///
+    /// * `dir` - Directory path to list.
+    fn list_dir_names(&self, dir: &std::path::Path) -> Vec<String> {
+        self.listings.get(dir).cloned().unwrap_or_default()
+    }
+
+    /// Returns simulated `vswhere` installation root.
+    fn query_vswhere_install_path(&self) -> Option<PathBuf> {
+        self.vswhere_root.clone()
+    }
+}
+
+/// Covers `MsvcLinkerSpec::build_args`, `invoke_msvc_linker`, and `format_combined_command_error` across all branches.
+#[test]
+fn msvc_linker_spec_and_combined_diagnostics_coverage() -> Result<()> {
+    use coblang_codegen::{MsvcLinkerSpec, format_combined_command_error, invoke_msvc_linker};
+    use coblang_common::{LinkerFlavor, RuntimeLinkStrategy, StackReserveBytes, TargetArch};
+
+    assert_eq!(format_combined_command_error(b"", b"err-only"), "err-only");
+    assert_eq!(
+        format_combined_command_error(b"out-only", b"  "),
+        "out-only"
+    );
+    assert_eq!(
+        format_combined_command_error(b"LNK2019\n", b"fatal\n"),
+        "LNK2019\nfatal"
+    );
+
+    let dir = make_temp_dir()?;
+    let exe_spec = MsvcLinkerSpec {
+        flavor: LinkerFlavor::LldLink,
+        linker_bin: String::from("/usr/bin/true"),
+        arch: TargetArch::X86_64,
+        kind: LinkArtifactKind::Executable,
+        object_inputs: vec![dir.join("a.obj")],
+        output_path: dir.join("app.exe"),
+        runtime_lib_dir: dir.clone(),
+        extra_lib_dirs: vec![dir.join("vc")],
+        extra_libs: vec![String::from("user32"), String::from("gdi32.lib")],
+        runtime_strategy: RuntimeLinkStrategy::DynamicRuntime,
+        debug_pdb_path: Some(dir.join("app.pdb")),
+        opt_level: OptimizationLevel::O2,
+        stack_reserve: StackReserveBytes::DEFAULT_8_MIB,
+        exported_symbols: vec![String::from("__coblang_prog_APP")],
+    };
+    let exe_args = exe_spec.build_args();
+    assert!(exe_args.iter().any(|a| a == "/MACHINE:X64"));
+    assert!(exe_args.iter().any(|a| a == "/CETCOMPAT"));
+    assert!(exe_args.iter().any(|a| a == "/DEBUG:FULL"));
+    assert!(exe_args.iter().any(|a| a == "coblang_rt.dll.lib"));
+    assert!(exe_args.iter().any(|a| a == "user32.lib"));
+    assert!(exe_args.iter().any(|a| a == "gdi32.lib"));
+    invoke_msvc_linker(&exe_spec)?;
+
+    let dll_lto_spec = MsvcLinkerSpec {
+        flavor: LinkerFlavor::LldLink,
+        linker_bin: String::from("/usr/bin/false"),
+        arch: TargetArch::Aarch64,
+        kind: LinkArtifactKind::SharedModule,
+        object_inputs: vec![dir.join("m.obj")],
+        output_path: dir.join("mod.dll"),
+        runtime_lib_dir: dir.clone(),
+        extra_lib_dirs: Vec::new(),
+        extra_libs: Vec::new(),
+        runtime_strategy: RuntimeLinkStrategy::CrossLangThinLto,
+        debug_pdb_path: None,
+        opt_level: OptimizationLevel::O3,
+        stack_reserve: StackReserveBytes::DEFAULT_8_MIB,
+        exported_symbols: Vec::new(),
+    };
+    let dll_args = dll_lto_spec.build_args();
+    assert!(dll_args.iter().any(|a| a == "/DLL"));
+    assert!(dll_args.iter().any(|a| a == "/opt:lldlto=3"));
+    assert!(dll_args.iter().any(|a| a == "coblang_rt_lto.lib"));
+    assert!(matches!(
+        invoke_msvc_linker(&dll_lto_spec),
+        Err(CoblangError::LinkerInvocation { .. })
+    ));
+
+    let stat_spec = MsvcLinkerSpec {
+        flavor: LinkerFlavor::MsvcLink,
+        linker_bin: String::from("/definitely-missing-msvc-linker-bin"),
+        arch: TargetArch::Other,
+        runtime_strategy: RuntimeLinkStrategy::StaticRuntime,
+        opt_level: OptimizationLevel::O0,
+        exported_symbols: Vec::new(),
+        ..exe_spec
+    };
+    let stat_args = stat_spec.build_args();
+    assert!(stat_args.iter().any(|a| a == "coblang_rt.lib"));
+    assert!(matches!(
+        invoke_msvc_linker(&stat_spec),
+        Err(CoblangError::LinkerInvocation {
+            exit_code: None,
+            ..
+        })
+    ));
+    let lto_o2 = MsvcLinkerSpec {
+        flavor: LinkerFlavor::LldLink,
+        runtime_strategy: RuntimeLinkStrategy::CrossLangThinLto,
+        opt_level: OptimizationLevel::O2,
+        ..stat_spec.clone()
+    };
+    assert!(lto_o2.build_args().iter().any(|a| a == "/opt:lldlto=2"));
+    let lto_msvc_link = MsvcLinkerSpec {
+        flavor: LinkerFlavor::MsvcLink,
+        runtime_strategy: RuntimeLinkStrategy::CrossLangThinLto,
+        opt_level: OptimizationLevel::O2,
+        ..stat_spec
+    };
+    assert!(
+        !lto_msvc_link
+            .build_args()
+            .iter()
+            .any(|a| a.starts_with("/opt:lldlto"))
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Covers `HostMsvcFsProbe`, `run_vswhere_install_query`, and `discover_msvc_environment` positive & error tiers.
+#[test]
+fn msvc_sdk_discovery_tiers_and_host_probe_coverage() -> Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use coblang_codegen::{
+        HostMsvcFsProbe, MsvcFsProbe, discover_msvc_environment, run_vswhere_install_query,
+    };
+    use coblang_common::{CCompilerFlavor, LinkerFlavor, TargetArch};
+
+    let dir = make_temp_dir()?;
+    let dummy_file = dir.join("f.txt");
+    fs::write(&dummy_file, b"ok")?;
+    let host_probe = HostMsvcFsProbe::default();
+    assert!(host_probe.is_dir(&dir));
+    assert!(host_probe.is_file(&dummy_file));
+    assert_eq!(host_probe.list_dir_names(&dir), vec!["f.txt"]);
+    assert_eq!(
+        host_probe.list_dir_names(&dir.join("missing")),
+        Vec::<String>::new()
+    );
+    assert_eq!(host_probe.query_vswhere_install_path(), None);
+    assert_eq!(
+        run_vswhere_install_query(std::path::Path::new("/usr/bin/false")),
+        None
+    );
+    assert_eq!(
+        run_vswhere_install_query(std::path::Path::new("/usr/bin/true")),
+        None
+    );
+    assert!(run_vswhere_install_query(std::path::Path::new("/bin/echo")).is_some());
+    let _ = fs::remove_dir_all(&dir);
+
+    let empty_probe = MockMsvcProbe {
+        files: BTreeSet::new(),
+        dirs: BTreeSet::new(),
+        listings: BTreeMap::new(),
+        vswhere_root: None,
+    };
+    assert!(matches!(
+        discover_msvc_environment(TargetArch::Other, true, &|_| None, &empty_probe),
+        Err(CoblangError::MsvcToolchainDiscovery {
+            component: "arch",
+            ..
+        })
+    ));
+    assert!(matches!(
+        discover_msvc_environment(TargetArch::X86_64, true, &|_| None, &empty_probe),
+        Err(CoblangError::MsvcToolchainDiscovery {
+            component: "windows-sdk-ucrt",
+            ..
+        })
+    ));
+
+    // Tier 1: Ambient `LIB` + `INCLUDE` + `PATH` (`lld-link.exe` + `clang-cl.exe`).
+    let mut t1_files = BTreeSet::new();
+    let _ = t1_files.insert(PathBuf::from("C:/llvm/bin/lld-link.exe"));
+    let _ = t1_files.insert(PathBuf::from("C:/llvm/bin/clang-cl.exe"));
+    let t1_probe = MockMsvcProbe {
+        files: t1_files,
+        dirs: BTreeSet::new(),
+        listings: BTreeMap::new(),
+        vswhere_root: None,
+    };
+    let t1 = discover_msvc_environment(
+        TargetArch::X86_64,
+        true,
+        &|k| match k {
+            "LIB" => Some(String::from("C:/vc/lib/x64;C:/sdk/um/x64;C:/sdk/ucrt/x64")),
+            "INCLUDE" => Some(String::from("C:/vc/include;C:/sdk/include/ucrt")),
+            "PATH" => Some(String::from("C:/llvm/bin")),
+            _ => None,
+        },
+        &t1_probe,
+    )?;
+    assert_eq!(t1.linker_flavor, LinkerFlavor::LldLink);
+    assert_eq!(t1.c_compiler_flavor, CCompilerFlavor::ClangCl);
+    assert_eq!(t1.all_lib_dirs().len(), 3);
+    let mut dup_env = t1;
+    dup_env.vc_lib_dirs = dup_env.all_lib_dirs();
+    assert_eq!(dup_env.all_lib_dirs().len(), 3);
+    dup_env.sdk_um_lib_dir = None;
+    dup_env.sdk_ucrt_lib_dir = None;
+    assert_eq!(dup_env.all_lib_dirs().len(), 3);
+    Ok(())
+}
+
+/// Covers `vswhere`/VS2022 manual SDK scanning, `VCToolsInstallDir`, linker/cl fallback, and missing-tool errors.
+#[test]
+fn msvc_sdk_vswhere_manual_scan_and_missing_tool_errors() -> Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use coblang_codegen::discover_msvc_environment;
+    use coblang_common::{CCompilerFlavor, LinkerFlavor, TargetArch};
+
+    let vs_root = PathBuf::from("C:/Program Files/Microsoft Visual Studio/2022/BuildTools");
+    let msvc_parent = vs_root.join("VC/Tools/MSVC");
+    let vc_dir = msvc_parent.join("14.42.34433");
+    let sdk_root = PathBuf::from("C:/Program Files (x86)/Windows Kits/10");
+
+    let mut dirs = BTreeSet::new();
+    for d in [
+        vc_dir.clone(),
+        vc_dir.join("lib/arm64"),
+        vc_dir.join("include"),
+        sdk_root.join("Lib/10.0.22621.0/um/arm64"),
+        sdk_root.join("Lib/10.0.22621.0/ucrt/arm64"),
+        sdk_root.join("Include/10.0.22621.0/ucrt"),
+        sdk_root.join("Include/10.0.22621.0/um"),
+        sdk_root.join("Include/10.0.22621.0/shared"),
+    ] {
+        let _ = dirs.insert(d);
+    }
+    let mut listings = BTreeMap::new();
+    let _ = listings.insert(msvc_parent.clone(), vec![String::from("14.42.34433")]);
+    let _ = listings.insert(
+        sdk_root.join("Lib"),
+        vec![String::from("10.0.22621.0"), String::from("other")],
+    );
+
+    // Missing linker error when VC + SDK libs exist but no `link.exe`/`lld-link.exe`.
+    let no_linker_probe = MockMsvcProbe {
+        files: BTreeSet::new(),
+        dirs: dirs.clone(),
+        listings: listings.clone(),
+        vswhere_root: Some(PathBuf::from("C:/stale-vswhere")),
+    };
+    assert!(matches!(
+        discover_msvc_environment(TargetArch::Aarch64, false, &|_| None, &no_linker_probe),
+        Err(CoblangError::MsvcToolchainDiscovery {
+            component: "linker",
+            ..
+        })
+    ));
+
+    // Linker in `C:/llvm-mlir-20/bin/lld-link.exe` (fallback when `prefer_lld == false`), missing `cl.exe`.
+    let mut lld_only_files = BTreeSet::new();
+    let _ = lld_only_files.insert(PathBuf::from("C:/llvm-mlir-20/bin/lld-link.exe"));
+    let no_cl_probe = MockMsvcProbe {
+        files: lld_only_files.clone(),
+        dirs: dirs.clone(),
+        listings: listings.clone(),
+        vswhere_root: None,
+    };
+    assert!(matches!(
+        discover_msvc_environment(
+            TargetArch::Aarch64,
+            false,
+            &|k| match k {
+                "VCToolsInstallDir" => Some(vc_dir.to_string_lossy().into_owned()),
+                "WindowsSdkDir" => Some(sdk_root.to_string_lossy().into_owned()),
+                "WindowsSdkVersion" => Some(String::from("10.0.22621.0\\")),
+                "LIB" | "INCLUDE" => Some(String::new()),
+                _ => None,
+            },
+            &no_cl_probe,
+        ),
+        Err(CoblangError::MsvcToolchainDiscovery {
+            component: "cl",
+            ..
+        })
+    ));
+
+    // Full VC `link.exe` + `cl.exe` in `Hostx64/arm64` AND `PATH` fallback for `link.exe` + `cl.exe`.
+    let mut full_files = lld_only_files;
+    let _ = full_files.insert(vc_dir.join("bin/Hostx64/arm64/link.exe"));
+    let _ = full_files.insert(vc_dir.join("bin/Hostx64/arm64/cl.exe"));
+    let full_probe = MockMsvcProbe {
+        files: full_files,
+        dirs,
+        listings,
+        vswhere_root: Some(vs_root),
+    };
+    let resolved = discover_msvc_environment(TargetArch::Aarch64, false, &|_| None, &full_probe)?;
+    assert_eq!(resolved.linker_flavor, LinkerFlavor::MsvcLink);
+    assert_eq!(resolved.c_compiler_flavor, CCompilerFlavor::MsvcCl);
+    assert_eq!(resolved.include_dirs.len(), 4);
+    Ok(())
+}
+
+/// Covers partial VC/SDK directory probes (`missing_vc_lib`, `missing_ucrt`) and `PATH`-based tool fallback.
+#[test]
+fn msvc_sdk_partial_dirs_and_path_fallback_coverage() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use coblang_codegen::discover_msvc_environment;
+    use coblang_common::TargetArch;
+
+    let vs_root = PathBuf::from("C:/Program Files/Microsoft Visual Studio/2022/BuildTools");
+    let msvc_parent = vs_root.join("VC/Tools/MSVC");
+    let vc_dir = msvc_parent.join("14.42.34433");
+    let sdk_root = PathBuf::from("C:/Program Files (x86)/Windows Kits/10");
+
+    // Partial VC/SDK probe: stale `14.99` non-dir entry, `vc_dir` missing `lib/x64` vs missing `ucrt/x64`.
+    let mut partial_dirs = BTreeSet::new();
+    let _ = partial_dirs.insert(vc_dir.clone());
+    let mut partial_listings = BTreeMap::new();
+    let _ = partial_listings.insert(msvc_parent.clone(), vec![String::from("14.99.not_a_dir")]);
+    let _ = partial_listings.insert(sdk_root.join("Lib"), vec![String::from("10.0.22621.0")]);
+    let missing_vc_lib_probe = MockMsvcProbe {
+        files: BTreeSet::new(),
+        dirs: partial_dirs.clone(),
+        listings: partial_listings.clone(),
+        vswhere_root: Some(vs_root.clone()),
+    };
+    assert!(
+        discover_msvc_environment(
+            TargetArch::X86_64,
+            false,
+            &|k| match k {
+                "VCToolsInstallDir" => Some(vc_dir.to_string_lossy().into_owned()),
+                "WindowsSdkVersion" => Some(String::from("\\")),
+                _ => None,
+            },
+            &missing_vc_lib_probe,
+        )
+        .is_err()
+    );
+
+    let _ = partial_dirs.insert(vc_dir.join("lib/x64"));
+    let missing_ucrt_probe = MockMsvcProbe {
+        files: BTreeSet::new(),
+        dirs: partial_dirs,
+        listings: partial_listings,
+        vswhere_root: None,
+    };
+    assert!(
+        discover_msvc_environment(
+            TargetArch::X86_64,
+            false,
+            &|k| (k == "VCToolsInstallDir").then(|| vc_dir.to_string_lossy().into_owned()),
+            &missing_ucrt_probe,
+        )
+        .is_err()
+    );
+}
+
+/// Covers `PATH`-based `link.exe`/`cl.exe` fallback and stale `vswhere` MSVC listing handling.
+#[test]
+fn msvc_sdk_path_tool_fallback_and_stale_vs_listing_coverage() -> Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use coblang_codegen::discover_msvc_environment;
+    use coblang_common::{CCompilerFlavor, LinkerFlavor, TargetArch};
+
+    let vs_root = PathBuf::from("C:/Program Files/Microsoft Visual Studio/2022/BuildTools");
+    let msvc_parent = vs_root.join("VC/Tools/MSVC");
+    let vc_dir = msvc_parent.join("14.42.34433");
+    let sdk_root = PathBuf::from("C:/Program Files (x86)/Windows Kits/10");
+    let mut listings = BTreeMap::new();
+    let _ = listings.insert(sdk_root.join("Lib"), vec![String::from("10.0.22621.0")]);
+
+    // `PATH`-based `link.exe` + `cl.exe` with leading empty dir and partial VC/SDK include dirs.
+    let mut path_files = BTreeSet::new();
+    let _ = path_files.insert(PathBuf::from("C:/bin/link.exe"));
+    let _ = path_files.insert(PathBuf::from("C:/bin/cl.exe"));
+    let mut path_dirs_set = BTreeSet::new();
+    let _ = path_dirs_set.insert(vc_dir.clone());
+    let path_probe = MockMsvcProbe {
+        files: path_files,
+        dirs: path_dirs_set,
+        listings,
+        vswhere_root: None,
+    };
+    let path_env = discover_msvc_environment(
+        TargetArch::X86_64,
+        false,
+        &|k| match k {
+            "VCToolsInstallDir" => Some(vc_dir.to_string_lossy().into_owned()),
+            "LIB" => Some(String::from("C:/vc/lib/x64")),
+            "PATH" => Some(String::from("C:/empty;C:/bin")),
+            _ => None,
+        },
+        &path_probe,
+    )?;
+    assert_eq!(path_env.linker_flavor, LinkerFlavor::MsvcLink);
+    assert_eq!(path_env.c_compiler_flavor, CCompilerFlavor::MsvcCl);
+    let _ = discover_msvc_environment(
+        TargetArch::X86_64,
+        true,
+        &|k| match k {
+            "VCToolsInstallDir" => Some(String::from("C:/missing-vc")),
+            "LIB" => Some(String::from("C:/vc/lib/x64")),
+            "PATH" => Some(String::from("C:/bin")),
+            _ => None,
+        },
+        &path_probe,
+    )?;
+    let stale_vs_probe = MockMsvcProbe {
+        files: path_probe.files,
+        dirs: BTreeSet::new(),
+        listings: BTreeMap::from([(msvc_parent, vec![String::from("14.99.not_a_dir")])]),
+        vswhere_root: Some(vs_root),
+    };
+    let _ = discover_msvc_environment(
+        TargetArch::X86_64,
+        false,
+        &|k| match k {
+            "LIB" => Some(String::from("C:/vc/lib/x64")),
+            "PATH" => Some(String::from("C:/bin")),
+            _ => None,
+        },
+        &stale_vs_probe,
+    )?;
+    Ok(())
+}

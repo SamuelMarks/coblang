@@ -998,3 +998,70 @@ fn verify_global_registry_wrappers(dir_str: &str) {
     clear_dynamic_module_registry();
     with_module_registry(DynamicModuleRegistry::clear_all);
 }
+
+/// Exercises Windows drive-letter path splitting, `.dll` candidate ordering, and `ProcessTreeGuard`.
+#[test]
+fn windows_drive_path_splitting_dll_candidates_and_sandbox() -> Result<()> {
+    use coblang_common::TargetOsFamily;
+    use coblang_dynload::{
+        ProcessTreeGuard, candidate_library_filenames_for_os, configure_isolated_command,
+        send_group_sigkill_for_pid, split_cobol_search_path_list,
+    };
+
+    let split = split_cobol_search_path_list(
+        r"C:\cob\mods;D:/cob/libs:E:\more${PATHSEP}/unix/dir:$PATHSEP",
+    );
+    assert_eq!(
+        split,
+        vec![
+            PathBuf::from(r"C:\cob\mods"),
+            PathBuf::from("D:/cob/libs"),
+            PathBuf::from(r"E:\more"),
+            PathBuf::from("/unix/dir"),
+        ]
+    );
+    assert_eq!(
+        split_cobol_search_path_list("   ; : "),
+        Vec::<PathBuf>::new()
+    );
+    assert_eq!(
+        split_cobol_search_path_list("ab:1:/x:C:rel:D:"),
+        vec![
+            PathBuf::from("ab"),
+            PathBuf::from("1"),
+            PathBuf::from("/x"),
+            PathBuf::from("C"),
+            PathBuf::from("rel"),
+            PathBuf::from("D"),
+        ]
+    );
+
+    let win_cands = candidate_library_filenames_for_os("MOD1", TargetOsFamily::Windows);
+    assert_eq!(win_cands.first().map(String::as_str), Some("MOD1.dll"));
+    let unix_cands = candidate_library_filenames_for_os("mod1", TargetOsFamily::Linux);
+    assert_eq!(unix_cands.first().map(String::as_str), Some("mod1.dylib"));
+
+    send_group_sigkill_for_pid(0);
+    send_group_sigkill_for_pid(1);
+    send_group_sigkill_for_pid(u32::MAX);
+
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = Command::new("/bin/sleep");
+        c.arg("10");
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "ping", "-n", "5", "127.0.0.1"]);
+        c
+    };
+    configure_isolated_command(&mut cmd);
+    let mut child = cmd.spawn()?;
+    let guard = ProcessTreeGuard::attach(&child);
+    assert_ne!(guard.child_pid(), 0);
+    guard.kill_tree(&mut child);
+    let _ = child.wait();
+    Ok(())
+}

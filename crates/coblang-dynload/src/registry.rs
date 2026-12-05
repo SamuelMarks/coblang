@@ -9,6 +9,7 @@ use coblang_common::{CoblangError, Result};
 use crate::{
     LoadedModuleHandle, ResolvedEntrySymbol, SymbolVisibilityScope, preload_module_with_scope,
     resolve_and_load_module, resolve_and_load_module_external_only, resolve_in_current_process,
+    split_cobol_search_path_list,
 };
 
 /// Outcome of a COBOL `CANCEL` operation against [`DynamicModuleRegistry`].
@@ -264,9 +265,7 @@ impl DynamicModuleRegistry {
     pub fn build_search_dirs(&self, env_lib_path: Option<&str>) -> Vec<PathBuf> {
         let mut dirs = self.extra_search_dirs.clone();
         if let Some(raw) = env_lib_path {
-            for seg in raw.split(':').filter(|s| !s.is_empty()) {
-                dirs.push(PathBuf::from(seg));
-            }
+            dirs.extend(split_cobol_search_path_list(raw));
         }
         dirs.push(PathBuf::from("."));
         dirs
@@ -290,21 +289,17 @@ impl DynamicModuleRegistry {
         let Some(raw) = preload_spec else {
             return Vec::new();
         };
-        let normalized = raw.replace("${PATHSEP}", ":").replace("$PATHSEP", ":");
         let dirs = self.build_search_dirs(env_lib_path);
         let mut failed = Vec::new();
-        for seg in normalized
-            .split([':', ';'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        for seg_pb in split_cobol_search_path_list(raw) {
+            let seg = seg_pb.to_string_lossy();
             let key = seg.to_ascii_uppercase();
             if self.preloaded_dsos.iter().any(|(k, _)| k == &key) {
                 continue;
             }
-            match preload_module_with_scope(seg, &dirs, scope) {
+            match preload_module_with_scope(&seg, &dirs, scope) {
                 Ok(handle) => self.preloaded_dsos.push((key, handle)),
-                Err(_) => failed.push(String::from(seg)),
+                Err(_) => failed.push(seg.into_owned()),
             }
         }
         failed

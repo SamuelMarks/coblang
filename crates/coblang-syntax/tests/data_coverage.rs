@@ -207,6 +207,8 @@ fn data_entry_sized_binary_pointer_and_object_usages_coverage() -> Result<()> {
         "01 U30D UNSIGNED-SHORT.\n",
         "01 U30E SIGNED-INT.\n",
         "01 U30F UNSIGNED-LONG.\n",
+        "01 U30G UNSIGNED-INT.\n",
+        "01 U30H SIGNED-LONG.\n",
         "01 U31 BIT.\n",
         "01 U32 INDEX.\n",
         "01 U33 POINTER.\n",
@@ -225,7 +227,7 @@ fn data_entry_sized_binary_pointer_and_object_usages_coverage() -> Result<()> {
         return Ok(());
     };
     let ws = &p.data.working_storage;
-    assert_eq!(ws.len(), 28);
+    assert_eq!(ws.len(), 30);
     assert!(
         ws.iter()
             .any(|e| e.usage == Some(UsageKind::BinaryCLongUnsigned))

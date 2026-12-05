@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -48,6 +49,7 @@ pub const COB_SET_RUNTIME_STDERR_FILE: i32 = 5;
 /// POSIX `SIGSEGV` signal number (`11`).
 const POSIX_SIGSEGV: c_int = 11;
 /// POSIX `SIGPIPE` signal number (`13`).
+#[cfg(unix)]
 const POSIX_SIGPIPE: c_int = 13;
 
 /// Bit `63` in `packed_meta` word indicating explicit COBOL parameter attribute encoding.
@@ -98,26 +100,30 @@ unsafe extern "C" {
     ///
     /// # Arguments
     ///
-    /// * `oldfd` - Source POSIX file descriptor.
+    /// * `oldfd` - Source POSIX/UCRT file descriptor.
+    #[cfg_attr(windows, link_name = "_dup")]
     fn dup(oldfd: c_int) -> c_int;
     /// Duplicates `oldfd` onto target descriptor `newfd`.
     ///
     /// # Arguments
     ///
-    /// * `oldfd` - Source POSIX file descriptor.
-    /// * `newfd` - Target POSIX file descriptor.
+    /// * `oldfd` - Source POSIX/UCRT file descriptor.
+    /// * `newfd` - Target POSIX/UCRT file descriptor.
+    #[cfg_attr(windows, link_name = "_dup2")]
     fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
-    /// Closes open POSIX file descriptor `fd`.
+    /// Closes open POSIX/UCRT file descriptor `fd`.
     ///
     /// # Arguments
     ///
     /// * `fd` - File descriptor to close.
+    #[cfg_attr(windows, link_name = "_close")]
     fn close(fd: c_int) -> c_int;
     /// Extracts the underlying file descriptor from `FILE *` `stream`.
     ///
     /// # Arguments
     ///
     /// * `stream` - Standard C `FILE *` pointer.
+    #[cfg_attr(windows, link_name = "_fileno")]
     fn fileno(stream: *mut c_void) -> c_int;
     /// Flushes buffered C output on `stream` (or all streams when null).
     ///
@@ -125,14 +131,32 @@ unsafe extern "C" {
     ///
     /// * `stream` - Standard C `FILE *` pointer, or null.
     fn fflush(stream: *mut c_void) -> c_int;
-    /// Writes `count` bytes from `buf` to file descriptor `fd` (async-signal-safe).
+    /// Writes `count` bytes from `buf` to file descriptor `fd` on Unix.
     ///
     /// # Arguments
     ///
     /// * `fd` - Target POSIX file descriptor.
     /// * `buf` - Source byte buffer pointer.
     /// * `count` - Number of bytes to write.
+    #[cfg(unix)]
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+    /// Writes `count` bytes from `buf` to file descriptor `fd` on Windows UCRT.
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Target UCRT file descriptor.
+    /// * `buf` - Source byte buffer pointer.
+    /// * `count` - Number of bytes to write.
+    #[cfg(windows)]
+    fn _write(fd: c_int, buf: *const c_void, count: core::ffi::c_uint) -> c_int;
+    /// Associates a UCRT descriptor with a raw Win32 OS `HANDLE`.
+    ///
+    /// # Arguments
+    ///
+    /// * `osfhandle` - Raw Win32 handle.
+    /// * `flags` - UCRT open flags (`0`).
+    #[cfg(windows)]
+    fn _open_osfhandle(osfhandle: isize, flags: c_int) -> c_int;
     /// Terminates the calling process immediately without flushing C/Rust stdio buffers (async-signal-safe).
     ///
     /// # Arguments
@@ -647,7 +671,37 @@ impl CAbiRuntimeState {
                 .truncate(true)
                 .open(err_path)
         {
-            self.redirect_std_fd(2, f.as_raw_fd());
+            self.redirect_std_fd_from_file(2, f);
+        }
+    }
+
+    /// Redirects standard descriptor `target_fd` (`0..=2`) onto owned [`File`] `f` across Unix and Windows UCRT.
+    ///
+    /// # Arguments
+    ///
+    /// * `target_fd` - Target standard descriptor (`0`, `1`, or `2`).
+    /// * `f` - Newly opened [`File`] whose descriptor should replace `target_fd`.
+    fn redirect_std_fd_from_file(&mut self, target_fd: c_int, f: File) {
+        #[cfg(unix)]
+        {
+            self.redirect_std_fd(target_fd, f.as_raw_fd());
+            drop(f);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::IntoRawHandle as _;
+            #[expect(
+                unsafe_code,
+                reason = "Transfers owned Win32 `HANDLE` to UCRT `_open_osfhandle`, duplicates onto `target_fd`, and closes temporary slot."
+            )]
+            // SAFETY: `f.into_raw_handle()` transfers exclusive ownership to `_open_osfhandle`, which is closed after `dup2`.
+            unsafe {
+                let crt_fd = _open_osfhandle(f.into_raw_handle() as isize, 0);
+                if crt_fd >= 0 {
+                    self.redirect_std_fd(target_fd, crt_fd);
+                    let _ = close(crt_fd);
+                }
+            }
         }
     }
 
@@ -723,7 +777,7 @@ impl CAbiRuntimeState {
             {
                 let [s0, ..] = &mut self.applied_stdio_env;
                 *s0 = Some(trimmed);
-                self.redirect_std_fd(0, f.as_raw_fd());
+                self.redirect_std_fd_from_file(0, f);
             }
         }
         for (fd_no, is_err, env_key) in
@@ -757,7 +811,7 @@ impl CAbiRuntimeState {
                     } else {
                         *s1 = Some(spec);
                     }
-                    self.redirect_std_fd(fd_no, f.as_raw_fd());
+                    self.redirect_std_fd_from_file(fd_no, f);
                 }
             }
         }
@@ -776,6 +830,7 @@ impl CAbiRuntimeState {
             _ => 0_u8,
         };
         let handler_addr = cob_sig_handler as *const () as usize;
+        #[cfg(unix)]
         self.install_one_signal(POSIX_SIGPIPE, handler_addr, mode);
         if include_sigsegv || regime.is_some() {
             self.install_one_signal(POSIX_SIGSEGV, handler_addr, mode);
@@ -1222,7 +1277,14 @@ pub extern "C" fn cob_sig_handler(signum: i32) {
     push_slice(&mut buf, &mut pos, &[10_u8, 10_u8]);
     // SAFETY: `buf[..pos]` is stack-resident and fd `2` is standard error.
     unsafe {
+        #[cfg(unix)]
         let _ = write(2, buf.as_ptr().cast::<c_void>(), pos);
+        #[cfg(windows)]
+        let _ = _write(
+            2,
+            buf.as_ptr().cast::<c_void>(),
+            core::ffi::c_uint::try_from(pos).unwrap_or(0),
+        );
     }
 
     let jmp_env = ACTIVE_JMP_ENV.swap(0, Ordering::SeqCst);
@@ -1465,7 +1527,19 @@ pub fn open_stderr_tee_pipe_with(
             let _ = close(saved);
             return None;
         };
-        let _ = dup2(writer.as_raw_fd(), target_fd);
+        #[cfg(unix)]
+        {
+            let _ = dup2(writer.as_raw_fd(), target_fd);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::IntoRawHandle as _;
+            let w_fd = _open_osfhandle(writer.into_raw_handle() as isize, 0);
+            if w_fd >= 0 {
+                let _ = dup2(w_fd, target_fd);
+                let _ = close(w_fd);
+            }
+        }
         Some((reader, saved))
     }
 }
@@ -1496,7 +1570,14 @@ pub fn start_exception_check_stderr_tee_with(
             #[expect(unsafe_code, reason = "Forwards teed stderr bytes to saved real fd 2.")]
             // SAFETY: `saved_fd` remains open until after `handle.join()` completes.
             unsafe {
+                #[cfg(unix)]
                 let _ = write(saved_fd, slice.as_ptr().cast::<c_void>(), slice.len());
+                #[cfg(windows)]
+                let _ = _write(
+                    saved_fd,
+                    slice.as_ptr().cast::<c_void>(),
+                    core::ffi::c_uint::try_from(slice.len()).unwrap_or(0),
+                );
             }
         }
         let text = String::from_utf8_lossy(&captured);

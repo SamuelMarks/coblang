@@ -552,6 +552,48 @@ const fn single_byte_inspect_operand(op: InspectOperand<'_>) -> Option<u8> {
     }
 }
 
+/// Counts occurrences of `needle` in `buf` using 32-byte (`AVX2` / `2xNEON`) exact chunks.
+///
+/// # Arguments
+///
+/// * `buf` - Input byte slice.
+/// * `needle` - Target byte value.
+#[must_use]
+pub fn count_byte_chunked_32(buf: &[u8], needle: u8) -> i64 {
+    let mut hits = 0_i64;
+    let (chunks, rem) = buf.as_chunks::<32>();
+    for chunk in chunks {
+        let mut lane_hits = 0_i64;
+        for &b in chunk {
+            lane_hits += i64::from(b == needle);
+        }
+        hits += lane_hits;
+    }
+    for &b in rem {
+        hits += i64::from(b == needle);
+    }
+    hits
+}
+
+/// Replaces every byte equal to `from_b` with `to_b` in `buf` using branchless 32-byte (`AVX2` / `2xNEON`) chunks.
+///
+/// # Arguments
+///
+/// * `buf` - Mutable byte slice.
+/// * `from_b` - Source byte to match.
+/// * `to_b` - Replacement byte.
+pub fn replace_byte_chunked_32(buf: &mut [u8], from_b: u8, to_b: u8) {
+    let (chunks, rem) = buf.as_chunks_mut::<32>();
+    for chunk in chunks {
+        for slot in chunk {
+            *slot = if *slot == from_b { to_b } else { *slot };
+        }
+    }
+    for slot in rem {
+        *slot = if *slot == from_b { to_b } else { *slot };
+    }
+}
+
 /// Attempts a zero-allocation forward single-clause `TALLYING` scan (`CHARACTERS` or `ALL` without `BEFORE`/`AFTER`).
 ///
 /// # Arguments
@@ -600,12 +642,7 @@ fn try_execute_single_tally_fast(
             }
             other => {
                 let b0 = single_byte_inspect_operand(other).unwrap_or(b' ');
-                let mut hits = 0_i64;
-                for &ch in buf {
-                    if ch == b0 {
-                        hits += 1;
-                    }
-                }
+                let hits = count_byte_chunked_32(buf, b0);
                 let _ = deltas.get_mut(c.counter_slot).map(|acc| *acc += hits);
                 true
             }
@@ -651,11 +688,7 @@ fn try_execute_single_replace_fast(
             ) else {
                 return false;
             };
-            for ch in target.iter_mut() {
-                if *ch == from_b {
-                    *ch = to_b;
-                }
-            }
+            replace_byte_chunked_32(target, from_b, to_b);
             true
         }
         InspectMatchKind::Leading | InspectMatchKind::First | InspectMatchKind::Trailing => false,

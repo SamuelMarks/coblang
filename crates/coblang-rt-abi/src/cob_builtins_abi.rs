@@ -88,8 +88,18 @@ pub unsafe extern "C" fn SYSTEM(cmd: *const u8) -> i32 {
     let Some(command_str) = (unsafe { extract_trimmed_text(cmd, hint) }) else {
         return -1;
     };
-    let mut child = Command::new("sh");
-    child.arg("-c").arg(&command_str);
+    #[cfg(windows)]
+    let mut child = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", &command_str]);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut child = {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(&command_str);
+        c
+    };
     if let Ok(raw_path) = std::env::var("PATH")
         && raw_path.contains("$PATH")
     {
@@ -3890,6 +3900,7 @@ pub fn is_x91_target_name(name: &str) -> bool {
 /// # Arguments
 ///
 /// * `target_path` - Canonical or resolved filesystem path of the open file.
+#[cfg(unix)]
 #[must_use]
 #[expect(
     unsafe_code,
@@ -3970,6 +3981,17 @@ fn inspect_open_fd_for_path(target_path: &Path) -> Option<(i32, i32, i64)> {
         1
     };
     Some((fd, mode_code, max_off))
+}
+
+#[cfg(windows)]
+/// Stub returning `None` on Windows where integer POSIX file-descriptor table scanning does not apply.
+///
+/// # Arguments
+///
+/// * `_target_path` - Ignored target path.
+#[must_use]
+const fn inspect_open_fd_for_path(_target_path: &Path) -> Option<(i32, i32, i64)> {
+    None
 }
 
 /// Returns `true` when `bytes` begins with a logical line containing an unescaped control byte (`0x01..=0x1F`
@@ -4217,9 +4239,10 @@ pub fn refresh_open_x91_line_seq_file(
         ///
         /// # Arguments
         ///
-        /// * `fd` - Open POSIX file descriptor.
+        /// * `fd` - Open POSIX/UCRT file descriptor.
         /// * `offset` - Byte offset.
         /// * `whence` - Origin (`0` for `SEEK_SET`).
+        #[cfg_attr(windows, link_name = "_lseeki64")]
         fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
     }
 

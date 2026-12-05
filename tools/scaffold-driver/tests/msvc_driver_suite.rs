@@ -1,0 +1,259 @@
+//! Unit and end-to-end coverage suite for MSVC driver CLI flags, `cl.exe` argument builders, `.CRT$XCU` constructor shims, and cross-target COFF `.obj` emission.
+
+#![forbid(unsafe_code)]
+#![deny(clippy::indexing_slicing)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use coblang_common::{
+    CobolExitCode, DebugInfoFormat, DriverFlavor, LtoMode, Result, RuntimeLinkStrategy,
+    TargetCpuSpec, TargetObjectFormat,
+};
+use coblang_scaffold_driver::parse_driver_args;
+use coblang_scaffold_driver::pipeline::{
+    build_msvc_cl_companion_args, format_portable_ctor_shim_c_source, is_prebuilt_link_input,
+    prepend_dir_to_search_path, resolve_runtime_link_strategy,
+};
+use coblang_scaffold_driver::{LinkBindingMode, execute_compiler_driver_typed};
+
+/// Monotonic counter for isolated temporary test directories.
+static DRV_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Creates a unique temporary directory for driver tests.
+fn make_temp_dir() -> Result<PathBuf> {
+    let id = DRV_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("coblang-msvc-drv-{}-{id}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Converts string slices into `Vec<String>` CLI arguments.
+///
+/// # Arguments
+///
+/// * `raw` - Borrowed CLI flag slice.
+fn svec(raw: &[&str]) -> Vec<String> {
+    raw.iter().map(|s| String::from(*s)).collect()
+}
+
+/// Covers `--target=`, `-gdwarf`/`-gcodeview`/`-g0`, `-march=`/`-mcpu=`, `-flto*`, and `-fuse-ld=*` parsing.
+#[test]
+fn parsed_driver_invocation_msvc_target_debug_cpu_and_lto_flags() -> Result<()> {
+    let p1 = parse_driver_args(
+        DriverFlavor::Coblang,
+        &svec(&[
+            "-c",
+            "--target=x86_64-pc-windows-msvc",
+            "-g",
+            "-march=native",
+            "-flto=thin",
+            "-static",
+            "-fuse-ld=lld",
+            "prog.cob",
+        ]),
+    )?;
+    assert_eq!(p1.target_triple_override(), Some("x86_64-pc-windows-msvc"));
+    assert_eq!(
+        p1.resolve_debug_info_format(TargetObjectFormat::Coff),
+        DebugInfoFormat::CodeViewPdb
+    );
+    assert_eq!(p1.resolve_target_cpu_spec(), TargetCpuSpec::NativeHost);
+    assert_eq!(p1.resolve_lto_mode(), LtoMode::Thin);
+    assert!(p1.prefer_lld_linker());
+    assert_eq!(
+        resolve_runtime_link_strategy(&p1),
+        RuntimeLinkStrategy::CrossLangThinLto
+    );
+
+    let p2 = parse_driver_args(
+        DriverFlavor::Cobc,
+        &svec(&[
+            "-c",
+            "-gcodeview",
+            "-gdwarf",
+            "-g0",
+            "-gdwarf",
+            "-mcpu=x86-64-v3",
+            "-flto",
+            "-fno-lto",
+            "-flto=full",
+            "-static",
+            "-fuse-ld=link",
+            "prog.cob",
+        ]),
+    )?;
+    assert_eq!(p2.target_triple_override(), None);
+    assert_eq!(
+        p2.resolve_debug_info_format(TargetObjectFormat::Coff),
+        DebugInfoFormat::DwarfV4
+    );
+    assert_eq!(
+        p2.resolve_target_cpu_spec(),
+        TargetCpuSpec::ExplicitCpu(String::from("x86-64-v3"))
+    );
+    assert_eq!(p2.resolve_lto_mode(), LtoMode::Fat);
+    assert!(!p2.prefer_lld_linker());
+    assert_eq!(p2.link_binding, LinkBindingMode::ForceStaticAll);
+    assert_eq!(
+        resolve_runtime_link_strategy(&p2),
+        RuntimeLinkStrategy::StaticRuntime
+    );
+
+    let p3 = parse_driver_args(
+        DriverFlavor::Coblang,
+        &svec(&["-c", "-gcodeview", "prog.cob"]),
+    )?;
+    assert_eq!(
+        p3.resolve_debug_info_format(TargetObjectFormat::Elf),
+        DebugInfoFormat::CodeViewPdb
+    );
+    assert_eq!(
+        p3.resolve_target_cpu_spec(),
+        TargetCpuSpec::BaselineForTriple
+    );
+    assert_eq!(
+        resolve_runtime_link_strategy(&p3),
+        RuntimeLinkStrategy::DynamicRuntime
+    );
+    Ok(())
+}
+
+/// Covers `is_prebuilt_link_input`, `build_msvc_cl_companion_args`, `format_portable_ctor_shim_c_source`, and `prepend_dir_to_search_path`.
+#[test]
+fn msvc_cl_companion_args_ctor_shim_and_path_helpers() -> Result<()> {
+    for ext_in in ["a.o", "a.OBJ", "a.a", "a.lib", "a.so", "a.dylib", "a.DLL"] {
+        assert!(is_prebuilt_link_input(ext_in));
+    }
+    assert!(!is_prebuilt_link_input("a.cob"));
+    assert!(!is_prebuilt_link_input("noext"));
+
+    assert_eq!(
+        prepend_dir_to_search_path(Path::new("C:/rt"), Some("C:/win"), ';'),
+        "C:/rt;C:/win"
+    );
+    assert_eq!(
+        prepend_dir_to_search_path(Path::new("C:/rt"), Some(""), ';'),
+        "C:/rt"
+    );
+    assert_eq!(
+        prepend_dir_to_search_path(Path::new("/rt"), None, ':'),
+        "/rt"
+    );
+
+    let p_dbg = parse_driver_args(
+        DriverFlavor::Cobc,
+        &svec(&[
+            "-c",
+            "-g",
+            "-Iinc",
+            "-A",
+            "-DFOO=1 -Iextra /W3 -Wall",
+            "comp.c",
+        ]),
+    )?;
+    let cl_dbg = build_msvc_cl_companion_args(
+        Path::new("comp.c"),
+        Path::new("comp.obj"),
+        &p_dbg,
+        Path::new("C:/work"),
+        &[PathBuf::from("C:/sdk/ucrt")],
+    );
+    assert!(cl_dbg.iter().any(|a| a == "/Od"));
+    assert!(cl_dbg.iter().any(|a| a == "/Z7"));
+    assert!(cl_dbg.iter().any(|a| a == "/DFOO=1"));
+    assert!(cl_dbg.iter().any(|a| a == "/Iextra"));
+    assert!(cl_dbg.iter().any(|a| a == "/W3"));
+    assert!(cl_dbg.iter().any(|a| a == "/IC:/sdk/ucrt"));
+
+    let p_opt = parse_driver_args(DriverFlavor::Cobc, &svec(&["-c", "-O2", "comp.c"]))?;
+    let cl_opt = build_msvc_cl_companion_args(
+        Path::new("comp.c"),
+        Path::new("comp.obj"),
+        &p_opt,
+        Path::new("C:/work"),
+        &[],
+    );
+    assert!(cl_opt.iter().any(|a| a == "/O2"));
+    assert!(!cl_opt.iter().any(|a| a == "/Z7"));
+
+    let shim_c = format_portable_ctor_shim_c_source(
+        true,
+        &[(String::from("p.cob"), 12)],
+        Some("my_fh"),
+        true,
+    );
+    assert!(shim_c.contains(".CRT$XCU"));
+    assert!(shim_c.contains("SetConsoleCtrlHandler"));
+    assert!(shim_c.contains("my_fh"));
+    assert!(shim_c.contains("coblang_rt_set_implicit_init(1)"));
+    Ok(())
+}
+
+/// Cross-compiles a COBOL source to a Windows x64 COFF `.obj` (and `ThinLTO` bitcode `.obj`) via `--target=x86_64-pc-windows-msvc`.
+#[test]
+fn cross_target_windows_msvc_coff_and_thinlto_driver_e2e() -> Result<()> {
+    let dir = make_temp_dir()?;
+    let cob_path = dir.join("winprog.cob");
+    fs::write(
+        &cob_path,
+        concat!(
+            "IDENTIFICATION DIVISION.\n",
+            "PROGRAM-ID. WINPROG.\n",
+            "DATA DIVISION.\n",
+            "WORKING-STORAGE SECTION.\n",
+            "01 WS-LONG SIGNED-LONG VALUE 42.\n",
+            "PROCEDURE DIVISION.\n",
+            "    ADD 1 TO WS-LONG.\n",
+            "    STOP RUN 0.\n",
+        ),
+    )?;
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = execute_compiler_driver_typed(
+        DriverFlavor::Coblang,
+        &svec(&[
+            "-c",
+            "--target=x86_64-pc-windows-msvc",
+            "-g",
+            "-O2",
+            "-march=x86-64-v3",
+            "winprog.cob",
+        ]),
+        &[],
+        &dir,
+        &mut out,
+        &mut err,
+    )?;
+    assert_eq!(code, CobolExitCode::SUCCESS);
+    let obj_bytes = fs::read(dir.join("winprog.obj"))?;
+    assert_eq!(obj_bytes.get(..2), Some(&[0x64, 0x86][..]));
+    assert!(obj_bytes.windows(8).any(|w| w == b".debug$S"));
+
+    let lto_code = execute_compiler_driver_typed(
+        DriverFlavor::Coblang,
+        &svec(&[
+            "-c",
+            "--target=aarch64-pc-windows-msvc",
+            "-flto=thin",
+            "-mcpu=generic",
+            "-fuse-ld=lld",
+            "-O2",
+            "-o",
+            "winprog_lto.obj",
+            "winprog.cob",
+        ]),
+        &[],
+        &dir,
+        &mut out,
+        &mut err,
+    )?;
+    assert_eq!(lto_code, CobolExitCode::SUCCESS);
+    let lto_bytes = fs::read(dir.join("winprog_lto.obj"))?;
+    assert_eq!(lto_bytes.get(..2), Some(&b"BC"[..]));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

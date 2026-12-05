@@ -41,6 +41,8 @@ const ALTER_GLOBAL_PREFIX: &str = "__cobol_alter_";
 pub struct PromotablePerformPlan {
     /// Set of `(prog_sym, pid)` pairs verified to be cycle-free and static single-exit.
     promotable: BTreeSet<(String, u32)>,
+    /// Subset of `promotable` paragraphs verified to be loop-free inline-SSA leaf functions (`willreturn`).
+    leaf_willreturn: BTreeSet<(String, u32)>,
 }
 
 impl PromotablePerformPlan {
@@ -53,6 +55,18 @@ impl PromotablePerformPlan {
     #[must_use]
     pub fn is_promotable(&self, prog_sym: &str, pid: u32) -> bool {
         self.promotable.contains(&(String::from(prog_sym), pid))
+    }
+
+    /// Returns `true` if paragraph `pid` in `prog_sym` is a loop-free inline-SSA leaf (`willreturn`).
+    ///
+    /// # Arguments
+    ///
+    /// * `prog_sym` - Canonical mangled owning program symbol.
+    /// * `pid` - Zero-based `ProcedureId` ordinal.
+    #[must_use]
+    pub fn is_leaf_willreturn(&self, prog_sym: &str, pid: u32) -> bool {
+        self.leaf_willreturn
+            .contains(&(String::from(prog_sym), pid))
     }
 
     /// Returns the number of static single-exit paragraphs discovered in the module.
@@ -73,6 +87,8 @@ impl PromotablePerformPlan {
 struct LocalParaSummary {
     /// `true` when the paragraph contains `GO TO`, `ALTER`, `EXIT SECTION`, or non-single `PERFORM`.
     locally_disqualified: bool,
+    /// `true` when the paragraph contains loops, external/runtime calls, or `STOP RUN` preventing leaf `willreturn`.
+    has_non_leaf_op: bool,
     /// Intra-program single-paragraph `PERFORM` callees referenced inside this paragraph.
     callees: BTreeSet<u32>,
 }
@@ -104,14 +120,25 @@ pub fn analyze_promotable_performs(module: &Module<'_>) -> PromotablePerformPlan
     }
 
     let mut promotable = BTreeSet::new();
+    let mut leaf_willreturn = BTreeSet::new();
     for (prog_sym, pid) in local_paras.keys() {
         let mut visiting = BTreeSet::new();
         if is_para_transitively_safe(prog_sym, *pid, &local_paras, &altered_slots, &mut visiting) {
-            let _ = promotable.insert((prog_sym.clone(), *pid));
+            let key = (prog_sym.clone(), *pid);
+            if local_paras
+                .get(&key)
+                .is_some_and(|s| !s.has_non_leaf_op && s.callees.is_empty())
+            {
+                let _ = leaf_willreturn.insert(key.clone());
+            }
+            let _ = promotable.insert(key);
         }
     }
 
-    PromotablePerformPlan { promotable }
+    PromotablePerformPlan {
+        promotable,
+        leaf_willreturn,
+    }
 }
 
 /// Annotates static single-exit `cobol.perform_range` operations in `verified` with `promoted_callee`.
@@ -244,7 +271,16 @@ fn rewrite_program_performs<'ctx>(
     plan: &PromotablePerformPlan,
 ) -> melior::ir::Operation<'ctx> {
     let loc = prog_op.location();
-    let attrs: Vec<_> = prog_op.attributes().collect();
+    let sym = read_op_str_attr(prog_op, "sym_name");
+    let mut attrs: Vec<_> = prog_op.attributes().collect();
+    if parse_prog_and_pid(&sym, PROC_HELPER_PREFIX)
+        .is_some_and(|(p, pid)| plan.is_leaf_willreturn(&p, pid))
+    {
+        attrs.push((
+            Identifier::new(ctx.raw(), "leaf_willreturn"),
+            StringAttribute::new(ctx.raw(), "true").into(),
+        ));
+    }
     let new_reg = Region::new();
     let mut remap = SsaRemap::new();
     for src_blk in region_blocks(prog_op, 0) {
@@ -392,8 +428,15 @@ fn inspect_op_regions_for_hazards(op: OperationRef<'_, '_>, summary: &mut LocalP
                         && read_op_str_attr(child, "exit_kind") == "section")
                 {
                     summary.locally_disqualified = true;
+                    summary.has_non_leaf_op = true;
                 } else if cname == CobolOpKind::PerformRange.op_name() {
                     record_nested_perform(child, summary);
+                } else if cname == CobolOpKind::Loop.op_name()
+                    || cname == CobolOpKind::Call.op_name()
+                    || cname == CobolOpKind::RtDispatch.op_name()
+                    || cname == CobolOpKind::StopRun.op_name()
+                {
+                    summary.has_non_leaf_op = true;
                 }
                 if child.region_count() > 0 {
                     inspect_op_regions_for_hazards(child, summary);

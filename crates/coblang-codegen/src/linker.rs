@@ -5,7 +5,20 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use coblang_common::{CoblangError, Result};
+use coblang_common::{
+    CoblangError, LinkerFlavor, OptimizationLevel, Result, RuntimeLinkStrategy, StackReserveBytes,
+    TargetArch,
+};
+
+/// Candidate filenames identifying a built `coblang_rt` runtime directory on Unix and Windows MSVC.
+const RUNTIME_LIB_FILENAMES: [&str; 6] = [
+    "libcoblang_rt.dylib",
+    "libcoblang_rt.so",
+    "libcoblang_rt.a",
+    "coblang_rt.dll.lib",
+    "coblang_rt.dll",
+    "coblang_rt.lib",
+];
 
 /// Output binary kind produced by the system linker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,6 +77,173 @@ impl LinkerInvocationSpec {
     }
 }
 
+/// Strongly-typed PE/COFF linker specification for MSVC `link.exe` and `lld-link.exe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MsvcLinkerSpec {
+    /// Linker flavor (`LldLink` or `MsvcLink`).
+    pub flavor: LinkerFlavor,
+    /// Linker executable path (`lld-link.exe` or `link.exe`).
+    pub linker_bin: String,
+    /// Target PE architecture (`X86_64` or `Aarch64`).
+    pub arch: TargetArch,
+    /// Executable (`-x` `.exe`) vs shared module (`-m` `.dll`).
+    pub kind: LinkArtifactKind,
+    /// Input `.obj` or `.lib` files.
+    pub object_inputs: Vec<PathBuf>,
+    /// Final `.exe` or `.dll` output path.
+    pub output_path: PathBuf,
+    /// Directory containing `coblang_rt.dll.lib` / `coblang_rt.lib`.
+    pub runtime_lib_dir: PathBuf,
+    /// Additional `/LIBPATH:` directories (VC `lib`, Windows SDK `um` + `ucrt`, `-L` dirs).
+    pub extra_lib_dirs: Vec<PathBuf>,
+    /// Additional library stems (`-l` flags).
+    pub extra_libs: Vec<String>,
+    /// Runtime linkage strategy (`DynamicRuntime`, `StaticRuntime`, `CrossLangThinLto`).
+    pub runtime_strategy: RuntimeLinkStrategy,
+    /// Optional `.pdb` output path when `-g` / `CodeViewPdb` debug info is active.
+    pub debug_pdb_path: Option<PathBuf>,
+    /// Optimization level (`-O1..Os` enables `/OPT:REF`, `/OPT:ICF`, `/INCREMENTAL:NO`).
+    pub opt_level: OptimizationLevel,
+    /// Validated PE stack reserve bytes (`/STACK:<bytes>`).
+    pub stack_reserve: StackReserveBytes,
+    /// Explicit `/EXPORT:<sym>` symbol names.
+    pub exported_symbols: Vec<String>,
+}
+
+impl MsvcLinkerSpec {
+    /// Builds the complete MSVC `link.exe` / `lld-link.exe` argument vector.
+    #[must_use]
+    pub fn build_args(&self) -> Vec<String> {
+        let mut args = vec![
+            String::from("/NOLOGO"),
+            String::from("/BREPRO"),
+            String::from(self.arch.msvc_machine_flag()),
+        ];
+        match self.kind {
+            LinkArtifactKind::Executable => {
+                args.push(String::from("/SUBSYSTEM:CONSOLE"));
+                args.push(self.stack_reserve.to_msvc_link_arg());
+                args.push(format!("/OUT:{}", self.output_path.display()));
+                if !self.exported_symbols.is_empty() {
+                    args.push(format!("/IMPLIB:{}.lib", self.output_path.display()));
+                }
+            }
+            LinkArtifactKind::SharedModule => {
+                args.push(String::from("/DLL"));
+                args.push(format!("/OUT:{}", self.output_path.display()));
+                args.push(format!("/IMPLIB:{}.lib", self.output_path.display()));
+            }
+        }
+        for sym in &self.exported_symbols {
+            args.push(format!("/EXPORT:{sym}"));
+        }
+        if self.opt_level != OptimizationLevel::O0 {
+            args.extend([
+                String::from("/OPT:REF"),
+                String::from("/OPT:ICF"),
+                String::from("/INCREMENTAL:NO"),
+            ]);
+        }
+        args.extend([
+            String::from("/DYNAMICBASE"),
+            String::from("/HIGHENTROPYVA"),
+            String::from("/NXCOMPAT"),
+        ]);
+        if self.arch == TargetArch::X86_64 {
+            args.push(String::from("/CETCOMPAT"));
+        }
+        if let Some(pdb) = &self.debug_pdb_path {
+            args.push(String::from("/DEBUG:FULL"));
+            args.push(format!("/PDB:{}", pdb.display()));
+        }
+        args.push(format!("/LIBPATH:{}", self.runtime_lib_dir.display()));
+        for dir in &self.extra_lib_dirs {
+            args.push(format!("/LIBPATH:{}", dir.display()));
+        }
+        for obj in &self.object_inputs {
+            args.push(obj.to_string_lossy().into_owned());
+        }
+        append_msvc_runtime_libs(
+            &mut args,
+            self.flavor,
+            self.runtime_strategy,
+            self.opt_level,
+        );
+        for lib in &self.extra_libs {
+            if lib.to_ascii_lowercase().ends_with(".lib") {
+                args.push(lib.clone());
+            } else {
+                args.push(format!("{lib}.lib"));
+            }
+        }
+        args
+    }
+}
+
+/// Appends `coblang_rt`, CRT, Win32 import libraries, and `lld-link` LTO flags to `args`.
+///
+/// # Arguments
+///
+/// * `args` - Mutable linker argument list.
+/// * `flavor` - Active [`LinkerFlavor`].
+/// * `strategy` - Active [`RuntimeLinkStrategy`].
+/// * `opt_level` - Active [`OptimizationLevel`].
+fn append_msvc_runtime_libs(
+    args: &mut Vec<String>,
+    flavor: LinkerFlavor,
+    strategy: RuntimeLinkStrategy,
+    opt_level: OptimizationLevel,
+) {
+    match strategy {
+        RuntimeLinkStrategy::DynamicRuntime => {
+            for lib in [
+                "coblang_rt.dll.lib",
+                "msvcrt.lib",
+                "vcruntime.lib",
+                "ucrt.lib",
+                "kernel32.lib",
+                "legacy_stdio_definitions.lib",
+            ] {
+                args.push(String::from(lib));
+            }
+        }
+        RuntimeLinkStrategy::StaticRuntime | RuntimeLinkStrategy::CrossLangThinLto => {
+            let rt_archive = if strategy == RuntimeLinkStrategy::CrossLangThinLto {
+                if flavor == LinkerFlavor::LldLink {
+                    let lto_lvl = if opt_level == OptimizationLevel::O3 {
+                        "/opt:lldlto=3"
+                    } else {
+                        "/opt:lldlto=2"
+                    };
+                    args.push(String::from(lto_lvl));
+                    args.push(String::from("/opt:lldltojobs=all"));
+                }
+                "coblang_rt_lto.lib"
+            } else {
+                "coblang_rt.lib"
+            };
+            args.push(String::from(rt_archive));
+            for lib in [
+                "ws2_32.lib",
+                "userenv.lib",
+                "bcrypt.lib",
+                "ntdll.lib",
+                "advapi32.lib",
+                "synchronization.lib",
+                "shell32.lib",
+                "ole32.lib",
+                "msvcrt.lib",
+                "vcruntime.lib",
+                "ucrt.lib",
+                "kernel32.lib",
+                "legacy_stdio_definitions.lib",
+            ] {
+                args.push(String::from(lib));
+            }
+        }
+    }
+}
+
 /// Checks whether `dir` contains a built `libcoblang_rt` dynamic or static library.
 ///
 /// # Arguments
@@ -71,7 +251,7 @@ impl LinkerInvocationSpec {
 /// * `dir` - Candidate directory path.
 #[must_use]
 pub fn has_runtime_lib(dir: &Path) -> bool {
-    ["libcoblang_rt.dylib", "libcoblang_rt.so", "libcoblang_rt.a"]
+    RUNTIME_LIB_FILENAMES
         .iter()
         .any(|name| dir.join(name).is_file())
 }
@@ -121,7 +301,7 @@ pub fn locate_runtime_lib_dir(
 
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     for dir in &candidates {
-        for name in ["libcoblang_rt.dylib", "libcoblang_rt.so", "libcoblang_rt.a"] {
+        for name in RUNTIME_LIB_FILENAMES {
             let p = dir.join(name);
             if let Ok(meta) = std::fs::metadata(&p)
                 && meta.is_file()
@@ -214,7 +394,7 @@ pub fn invoke_system_linker(spec: &LinkerInvocationSpec) -> Result<()> {
         return Err(CoblangError::LinkerInvocation {
             linker_bin: spec.linker_bin.clone(),
             exit_code: output.status.code(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            stderr: format_combined_command_error(&output.stdout, &output.stderr),
         });
     }
     #[cfg(target_os = "macos")]
@@ -225,4 +405,55 @@ pub fn invoke_system_linker(spec: &LinkerInvocationSpec) -> Result<()> {
             .output();
     }
     Ok(())
+}
+
+/// Executes an [`MsvcLinkerSpec`] (`lld-link.exe` or `link.exe`), preserving combined `stdout + stderr` on failure.
+///
+/// # Arguments
+///
+/// * `spec` - Complete [`MsvcLinkerSpec`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::LinkerInvocation`] if spawning `spec.linker_bin` fails or exits non-zero.
+pub fn invoke_msvc_linker(spec: &MsvcLinkerSpec) -> Result<()> {
+    let _ = std::fs::remove_file(&spec.output_path);
+    let args = spec.build_args();
+    let output = Command::new(&spec.linker_bin)
+        .args(&args)
+        .output()
+        .map_err(|err| CoblangError::LinkerInvocation {
+            linker_bin: spec.linker_bin.clone(),
+            exit_code: None,
+            stderr: err.to_string(),
+        })?;
+    if !output.status.success() {
+        return Err(CoblangError::LinkerInvocation {
+            linker_bin: spec.linker_bin.clone(),
+            exit_code: output.status.code(),
+            stderr: format_combined_command_error(&output.stdout, &output.stderr),
+        });
+    }
+    Ok(())
+}
+
+/// Combines non-empty `stdout` and `stderr` command streams so `link.exe` / `cl.exe` `stdout` diagnostics are never lost.
+///
+/// # Arguments
+///
+/// * `stdout` - Raw process standard output bytes.
+/// * `stderr` - Raw process standard error bytes.
+#[must_use]
+pub fn format_combined_command_error(stdout: &[u8], stderr: &[u8]) -> String {
+    let out_s = String::from_utf8_lossy(stdout);
+    let err_s = String::from_utf8_lossy(stderr);
+    let out_t = out_s.trim();
+    let err_t = err_s.trim();
+    if out_t.is_empty() {
+        err_s.into_owned()
+    } else if err_t.is_empty() {
+        out_s.into_owned()
+    } else {
+        format!("{out_t}\n{err_t}")
+    }
 }

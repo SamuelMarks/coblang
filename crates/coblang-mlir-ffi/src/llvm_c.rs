@@ -146,6 +146,30 @@ pub enum LLVMLinkage {
     LLVMLinkerPrivateWeakLinkage = 16,
 }
 
+/// PE/COFF DLL symbol import/export storage class (`LLVMDLLStorageClass`, identical across LLVM 20 and LLVM 23).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LLVMDLLStorageClass {
+    /// Default storage class (no `__declspec(dllimport)` or `__declspec(dllexport)`).
+    LLVMDefaultStorageClass = 0,
+    /// Imported across a PE/COFF DLL boundary (`__declspec(dllimport)` / `__imp_`).
+    LLVMDLLImportStorageClass = 1,
+    /// Exported in the PE/COFF Export Address Table (`__declspec(dllexport)`).
+    LLVMDLLExportStorageClass = 2,
+}
+
+/// Global-value address-significance mode (`LLVMUnnamedAddr`, identical across LLVM 20 and LLVM 23).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LLVMUnnamedAddr {
+    /// Address of the global value is significant.
+    LLVMNoUnnamedAddr = 0,
+    /// Address of the global value is locally insignificant (`local_unnamed_addr`).
+    LLVMLocalUnnamedAddr = 1,
+    /// Address of the global value is globally insignificant (`unnamed_addr`).
+    LLVMGlobalUnnamedAddr = 2,
+}
+
 /// Module-flag merge behaviors (`LLVMModuleFlagBehavior`, identical across LLVM 20 and LLVM 23).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,7 +236,9 @@ pub mod core {
         LLVMAttributeRef, LLVMBasicBlockRef, LLVMContextRef, LLVMMemoryBufferRef, LLVMMetadataRef,
         LLVMModuleRef, LLVMTypeRef, LLVMValueRef,
     };
-    use super::{LLVMBool, LLVMLinkage, LLVMModuleFlagBehavior};
+    use super::{
+        LLVMBool, LLVMDLLStorageClass, LLVMLinkage, LLVMModuleFlagBehavior, LLVMUnnamedAddr,
+    };
 
     /// Attribute slot index targeting the function itself (`LLVMAttributeFunctionIndex = ~0U`).
     pub const LLVMAttributeFunctionIndex: c_uint = c_uint::MAX;
@@ -472,6 +498,66 @@ pub mod core {
         /// * `Global` - Global or function `LLVMValueRef`.
         /// * `Linkage` - New [`LLVMLinkage`].
         pub fn LLVMSetLinkage(Global: LLVMValueRef, Linkage: LLVMLinkage);
+
+        /// Queries the PE/COFF DLL storage class of `Global` (`LLVMGetDLLStorageClass`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Global` - Global or function `LLVMValueRef`.
+        pub fn LLVMGetDLLStorageClass(Global: LLVMValueRef) -> LLVMDLLStorageClass;
+
+        /// Sets the PE/COFF DLL storage class of `Global` (`LLVMSetDLLStorageClass`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Global` - Global or function `LLVMValueRef`.
+        /// * `Class` - Desired [`LLVMDLLStorageClass`].
+        pub fn LLVMSetDLLStorageClass(Global: LLVMValueRef, Class: LLVMDLLStorageClass);
+
+        /// Returns non-zero when `Global` is marked `dso_local` (`coblang_llvm_is_dso_local`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Global` - Global or function `LLVMValueRef`.
+        pub fn coblang_llvm_is_dso_local(Global: LLVMValueRef) -> LLVMBool;
+
+        /// Marks `Global` as `dso_local` (`1`) or non-`dso_local` (`0`) (`coblang_llvm_set_dso_local`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Global` - Global or function `LLVMValueRef`.
+        /// * `Local` - Non-zero to attach `dso_local`.
+        pub fn coblang_llvm_set_dso_local(Global: LLVMValueRef, Local: LLVMBool);
+
+        /// Queries the address-significance mode of `Global` (`LLVMGetUnnamedAddress`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Global` - Global or function `LLVMValueRef`.
+        pub fn LLVMGetUnnamedAddress(Global: LLVMValueRef) -> LLVMUnnamedAddr;
+
+        /// Sets the address-significance mode of `Global` (`LLVMSetUnnamedAddress`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Global` - Global or function `LLVMValueRef`.
+        /// * `UnnamedAddr` - Desired [`LLVMUnnamedAddr`].
+        pub fn LLVMSetUnnamedAddress(Global: LLVMValueRef, UnnamedAddr: LLVMUnnamedAddr);
+
+        /// Returns non-zero if `GlobalVar` is an immutable `constant` global (`LLVMIsGlobalConstant`).
+        ///
+        /// # Arguments
+        ///
+        /// * `GlobalVar` - Global variable `LLVMValueRef`.
+        pub fn LLVMIsGlobalConstant(GlobalVar: LLVMValueRef) -> LLVMBool;
+
+        /// Marks `GlobalVar` as an immutable `constant` (`1`) or mutable `global` (`0`) (`LLVMSetGlobalConstant`).
+        ///
+        /// # Arguments
+        ///
+        /// * `GlobalVar` - Global variable `LLVMValueRef`.
+        /// * `IsConstant` - Non-zero for read-only constant globals.
+        pub fn LLVMSetGlobalConstant(GlobalVar: LLVMValueRef, IsConstant: LLVMBool);
 
         /// Attaches metadata `MD` under `Kind` on `Global` (`LLVMGlobalSetMetadata`).
         ///
@@ -817,6 +903,109 @@ pub mod target_machine {
 
         /// Returns an LLVM-allocated string containing the host default target triple (`LLVMGetDefaultTargetTriple`).
         pub fn LLVMGetDefaultTargetTriple() -> *mut c_char;
+
+        /// Returns an LLVM-allocated string containing the detected host CPU model name (`LLVMGetHostCPUName`).
+        pub fn LLVMGetHostCPUName() -> *mut c_char;
+
+        /// Returns an LLVM-allocated comma-separated target-feature string for the host CPU (`LLVMGetHostCPUFeatures`).
+        pub fn LLVMGetHostCPUFeatures() -> *mut c_char;
+    }
+}
+
+/// COFF/ELF COMDAT group selection and attachment (`<llvm-c/Comdat.h>`).
+pub mod comdat {
+    use std::ffi::c_char;
+
+    use super::prelude::{LLVMModuleRef, LLVMValueRef};
+
+    /// Opaque LLVM COMDAT group handle (`LLVMComdat`).
+    #[repr(C)]
+    pub struct LLVMComdat {
+        /// Private zero-sized marker field.
+        _private: [u8; 0],
+    }
+
+    /// Raw pointer to an [`LLVMComdat`].
+    pub type LLVMComdatRef = *mut LLVMComdat;
+
+    /// COFF/ELF linker deduplication rule for a COMDAT group (`LLVMComdatSelectionKind`).
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum LLVMComdatSelectionKind {
+        /// Linker may select any definition (`IMAGE_COMDAT_SELECT_ANY`).
+        LLVMComdatSelectionKindAny = 0,
+        /// All definitions must have identical contents (`IMAGE_COMDAT_SELECT_EXACT_MATCH`).
+        LLVMComdatSelectionKindExactMatch = 1,
+        /// Linker selects the largest definition (`IMAGE_COMDAT_SELECT_LARGEST`).
+        LLVMComdatSelectionKindLargest = 2,
+        /// Linker rejects duplicate definitions (`IMAGE_COMDAT_SELECT_NODUPLICATES`).
+        LLVMComdatSelectionKindNoDuplicates = 3,
+        /// All definitions must have identical byte size (`IMAGE_COMDAT_SELECT_SAME_SIZE`).
+        LLVMComdatSelectionKindSameSize = 4,
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited `extern 'C'` declarations for `<llvm-c/Comdat.h>`."
+    )]
+    // SAFETY: Matches `<llvm-c/Comdat.h>` identically across LLVM 20 and LLVM 23.
+    unsafe extern "C" {
+        /// Returns or inserts the named `LLVMComdatRef` inside `M` (`LLVMGetOrInsertComdat`).
+        ///
+        /// # Arguments
+        ///
+        /// * `M` - Owning `LLVMModuleRef`.
+        /// * `Name` - NUL-terminated COMDAT symbol name.
+        pub fn LLVMGetOrInsertComdat(M: LLVMModuleRef, Name: *const c_char) -> LLVMComdatRef;
+
+        /// Returns the `LLVMComdatRef` attached to `V`, or null (`LLVMGetComdat`).
+        ///
+        /// # Arguments
+        ///
+        /// * `V` - Global or function `LLVMValueRef`.
+        pub fn LLVMGetComdat(V: LLVMValueRef) -> LLVMComdatRef;
+
+        /// Attaches `C` as the COMDAT group of global or function `V` (`LLVMSetComdat`).
+        ///
+        /// # Arguments
+        ///
+        /// * `V` - Global or function `LLVMValueRef`.
+        /// * `C` - Non-null `LLVMComdatRef`.
+        pub fn LLVMSetComdat(V: LLVMValueRef, C: LLVMComdatRef);
+
+        /// Queries the selection kind of COMDAT `C` (`LLVMGetComdatSelectionKind`).
+        ///
+        /// # Arguments
+        ///
+        /// * `C` - Target `LLVMComdatRef`.
+        pub fn LLVMGetComdatSelectionKind(C: LLVMComdatRef) -> LLVMComdatSelectionKind;
+
+        /// Sets the selection kind of COMDAT `C` (`LLVMSetComdatSelectionKind`).
+        ///
+        /// # Arguments
+        ///
+        /// * `C` - Target `LLVMComdatRef`.
+        /// * `Kind` - Desired [`LLVMComdatSelectionKind`].
+        pub fn LLVMSetComdatSelectionKind(C: LLVMComdatRef, Kind: LLVMComdatSelectionKind);
+    }
+}
+
+/// LLVM bitcode serialization for `ThinLTO` / `FatLTO` object emission (`<llvm-c/BitWriter.h>`).
+pub mod bit_writer {
+    use super::prelude::{LLVMMemoryBufferRef, LLVMModuleRef};
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited `extern 'C'` declaration for `LLVMWriteBitcodeToMemoryBuffer`."
+    )]
+    // SAFETY: Matches `<llvm-c/BitWriter.h>` identically across LLVM 20 and LLVM 23.
+    unsafe extern "C" {
+        /// Serializes `M` as LLVM bitcode into a newly allocated `LLVMMemoryBufferRef` (`LLVMWriteBitcodeToMemoryBuffer`).
+        ///
+        /// # Arguments
+        ///
+        /// * `M` - Source `LLVMModuleRef`.
+        pub fn LLVMWriteBitcodeToMemoryBuffer(M: LLVMModuleRef) -> LLVMMemoryBufferRef;
     }
 }
 

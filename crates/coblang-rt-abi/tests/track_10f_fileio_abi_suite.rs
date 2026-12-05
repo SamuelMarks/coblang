@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::io::Read as _;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -46,6 +47,27 @@ use coblang_rt_core::with_global_runtime;
 
 /// Process-wide mutex serializing tests that mutate thread-local connectors and runtime environment state.
 static FILEIO_ABI_LOCK: Mutex<()> = Mutex::new(());
+
+/// Sets or restores restrictive test permissions on `path` across Unix (`chmod`) and Windows (`readonly`).
+///
+/// # Arguments
+///
+/// * `path` - Target file or directory path.
+/// * `unix_mode` - Octal POSIX permission bits (`0o000`, `0o500`, `0o600`, `0o700`).
+fn set_test_path_mode(path: &Path, unix_mode: u32) {
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(unix_mode));
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(meta) = fs::metadata(path) {
+            let mut perms = meta.permissions();
+            perms.set_readonly((unix_mode & 0o200) == 0);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
 
 /// Acquires [`FILEIO_ABI_LOCK`] and resets runtime file state and environment overrides.
 fn lock_clean() -> MutexGuard<'static, ()> {
@@ -2438,7 +2460,7 @@ fn exercise_indexed_permissions_and_flock(dir: &Path) {
 
     let ro_dir = dir.join("ro_isam_dir");
     let _ = fs::create_dir_all(&ro_dir);
-    let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500));
+    set_test_path_mode(&ro_dir, 0o500);
     let sp_ro_ix = base_spec(
         (5, 14),
         "FROIX",
@@ -2454,7 +2476,7 @@ fn exercise_indexed_permissions_and_flock(dir: &Path) {
         Some(&mut st),
         0,
     );
-    let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700));
+    set_test_path_mode(&ro_dir, 0o700);
     exercise_os_perm_and_advisory_flock(dir);
 }
 
@@ -2467,7 +2489,7 @@ fn exercise_os_perm_and_advisory_flock(dir: &Path) {
     let mut st = [0_u8; 2];
     let p_perm = dir.join("noperm.idx");
     let _ = fs::write(&p_perm, b"x");
-    let _ = fs::set_permissions(&p_perm, fs::Permissions::from_mode(0o000));
+    set_test_path_mode(&p_perm, 0o000);
     let sp_pm = base_spec(
         (5, 7),
         "FPRM",
@@ -2498,7 +2520,7 @@ fn exercise_os_perm_and_advisory_flock(dir: &Path) {
         Some(&mut st),
         0,
     );
-    let _ = fs::set_permissions(&p_perm, fs::Permissions::from_mode(0o600));
+    set_test_path_mode(&p_perm, 0o600);
 
     let p_flk = dir.join("flock.dat");
     let _ = fs::write(&p_flk, b"1234");
@@ -3788,7 +3810,7 @@ fn exercise_extfh_edge_cases(dir: &Path) {
 
     let ext_np = dir.join("ext_noperm.idx");
     let _ = fs::write(&ext_np, b"x");
-    let _ = fs::set_permissions(&ext_np, fs::Permissions::from_mode(0o000));
+    set_test_path_mode(&ext_np, 0o000);
     let perm_path_str = ext_np.to_string_lossy().into_owned();
     put_be16(
         &mut fcd,
@@ -3797,12 +3819,13 @@ fn exercise_extfh_edge_cases(dir: &Path) {
     );
     put_ptr64(&mut fcd, 160, perm_path_str.as_ptr().expose_provenance());
     let _ = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(&mut fcd));
+    #[cfg(unix)]
     assert_eq!(fcd.get(..2), Some(b"30".as_slice()));
     let _ = extfh_call(
         Some(&ExtfhOp::Open(OpenMode::Input).encode()),
         Some(&mut fcd),
     );
-    let _ = fs::set_permissions(&ext_np, fs::Permissions::from_mode(0o600));
+    set_test_path_mode(&ext_np, 0o600);
 
     for special_nm in ["< echo x", ":CE:"] {
         put_be16(&mut fcd, 54, u16::try_from(special_nm.len()).unwrap_or(0));

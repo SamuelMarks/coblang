@@ -17,7 +17,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsStr;
 use std::fmt::Debug;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -39,13 +38,15 @@ use coblang_bench_runner::markdown::{
 use coblang_bench_runner::ports::{
     BenchCommandOutput, BenchCommandSpec, BenchmarkFsPort, BenchmarkProcessPort,
     ExecutablePresence, ProcessTimeoutState, StdBenchmarkFs, StdBenchmarkProcessRunner,
-    ToolSearchEnv, drain_bounded_pipe, is_cobol_source_extension,
+    ToolSearchEnv, candidate_tool_filenames, drain_bounded_pipe, is_cobol_source_extension,
+    is_windows_executable_extension,
 };
 use coblang_bench_runner::runner::{
-    BenchmarkCliArgs, format_hyperfine_command, run_benchmark_suite, shell_quote_posix,
-    summarize_version_banner, verify_regression_ratchets,
+    BenchmarkCliArgs, build_subprocess_env_for_os, format_hyperfine_command,
+    format_sandbox_run_command, run_benchmark_suite, shell_quote_posix, summarize_version_banner,
+    verify_regression_ratchets,
 };
-use coblang_common::{CoblangError, Result, SpeedupRatioCeiling};
+use coblang_common::{CoblangError, Result, SpeedupRatioCeiling, TargetOsFamily};
 
 /// Sample `hyperfine` v2 JSON payload used by virtual filesystem seeds.
 const SAMPLE_HF_V2_JSON: &[u8] = br#"{"results":[{"summary":{"time_wall_clock":{"median":0.020,"stddev":0.001},"memory_peak_resident":{"median":3145728.0}}}]}"#;
@@ -1449,8 +1450,8 @@ fn real_os_ports_and_binary_entrypoint_cover_all_branches() -> Result<()> {
         "StdBenchmarkFs read/write/mkdir success and error branches",
     )?;
 
-    std::fs::set_permissions(&txt_f, std::fs::Permissions::from_mode(0o644))?;
-    std::fs::set_permissions(&cob_b, std::fs::Permissions::from_mode(0o755))?;
+    set_unix_mode(&txt_f, 0o644)?;
+    set_unix_mode(&cob_b, 0o755)?;
     check(
         std_fs.check_executable(&tmp.join("missing")) == ExecutablePresence::MissingOrNonExecutable
             && std_fs.check_executable(&tmp) == ExecutablePresence::MissingOrNonExecutable
@@ -1705,11 +1706,11 @@ printf '{\"results\":[{\"summary\":{\"time_wall_clock\":{\"median\":0.010,\"stdd
     for name in ["coblang", "cobc", "gcobol"] {
         let p = bin_dir.join(name);
         std::fs::write(&p, compiler_script)?;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
+        set_unix_mode(&p, 0o755)?;
     }
     let hf_p = bin_dir.join("hyperfine");
     std::fs::write(&hf_p, hf_script)?;
-    std::fs::set_permissions(&hf_p, std::fs::Permissions::from_mode(0o755))?;
+    set_unix_mode(&hf_p, 0o755)?;
 
     let env = ToolSearchEnv::from_raw_parts(
         None,
@@ -1775,5 +1776,148 @@ printf '{\"results\":[{\"summary\":{\"time_wall_clock\":{\"median\":0.010,\"stdd
     check(
         rep_auto.rendered_table.contains("N/A (not installed)"),
         "--gcobol-mode auto renders N/A when gcobol is absent",
+    )
+}
+
+/// Sets Unix permission mode `mode` on `path` (no-op on Windows).
+///
+/// # Arguments
+///
+/// * `path` - File path to update.
+/// * `mode` - Octal permission mask.
+///
+/// # Errors
+///
+/// Propagates `std::fs::set_permissions` errors on Unix.
+fn set_unix_mode(path: &Path, mode: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
+/// Exercises Windows MSVC `PATHEXT` binary resolution, `.exe` slot naming, and MSVC SDK environment forwarding.
+#[test]
+fn windows_msvc_ports_domain_and_env_forwarding_branches() -> Result<()> {
+    check(
+        is_windows_executable_extension(Path::new("coblang.EXE"))
+            && is_windows_executable_extension(Path::new("wrap.cmd"))
+            && is_windows_executable_extension(Path::new("wrap.bat"))
+            && is_windows_executable_extension(Path::new("wrap.com"))
+            && !is_windows_executable_extension(Path::new("readme.txt"))
+            && !is_windows_executable_extension(Path::new("noext")),
+        "is_windows_executable_extension classification",
+    )?;
+    check(
+        candidate_tool_filenames("coblang", TargetOsFamily::Windows).len() == 4
+            && candidate_tool_filenames("coblang.exe", TargetOsFamily::Windows)
+                == vec![String::from("coblang.exe")]
+            && candidate_tool_filenames("coblang", TargetOsFamily::Linux)
+                == vec![String::from("coblang")],
+        "candidate_tool_filenames Windows vs Unix",
+    )?;
+    check(
+        GnuOracleKind::Cobc.exe_name_for_os(TargetOsFamily::Windows) == "cobc_o2_bin.exe"
+            && GnuOracleKind::Gcobol.exe_name_for_os(TargetOsFamily::Windows)
+                == "gcobol_o2_bin.exe"
+            && CoblangOptSlot::O2.exe_name_for_os(TargetOsFamily::Windows) == "coblang_o2_bin.exe"
+            && CoblangOptSlot::O3.exe_name_for_os(TargetOsFamily::Windows) == "coblang_o3_bin.exe"
+            && format_sandbox_run_command("a.exe", TargetOsFamily::Windows) == ".\\a.exe"
+            && format_sandbox_run_command("a", TargetOsFamily::Linux) == "./a",
+        "exe_name_for_os and format_sandbox_run_command",
+    )?;
+    exercise_windows_resolve_and_env()
+}
+
+/// Exercises `resolve_binary_for_os` and `build_subprocess_env_for_os` across Windows `PATHEXT` and `PATH` states.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if any Windows binary resolution or env assertion fails.
+fn exercise_windows_resolve_and_env() -> Result<()> {
+    let vfs = InMemoryBenchmarkFs::default();
+    vfs.add_executable("/sib/hyperfine.cmd");
+    vfs.add_executable("/pdir/cobc.bat");
+    let tenv = ToolSearchEnv {
+        sibling_bin_dir: Some(PathBuf::from("/sib")),
+        path_dirs: vec![PathBuf::from("/pdir")],
+        ambient_env: vec![
+            (String::from("Path"), String::from("C:\\Windows\\System32")),
+            (String::from("SystemRoot"), String::from("C:\\Windows")),
+            (String::from("LIB"), String::from("C:\\VC\\lib")),
+        ],
+    };
+    check(
+        tenv.resolve_binary_for_os("hf", "hyperfine", None, &vfs, TargetOsFamily::Windows)?
+            == Path::new("/sib/hyperfine.cmd")
+            && tenv.resolve_binary_for_os("cobc", "cobc", None, &vfs, TargetOsFamily::Windows)?
+                == Path::new("/pdir/cobc.bat")
+            && tenv
+                .resolve_binary_for_os("miss", "nope", None, &vfs, TargetOsFamily::Windows)
+                .is_err()
+            && tenv.resolve_binary_for_os(
+                "exp",
+                "nope",
+                Some(Path::new("/sib/hyperfine.cmd")),
+                &vfs,
+                TargetOsFamily::Windows,
+            )? == Path::new("/sib/hyperfine.cmd")
+            && tenv
+                .resolve_binary_for_os(
+                    "exp",
+                    "nope",
+                    Some(Path::new("/missing.exe")),
+                    &vfs,
+                    TargetOsFamily::Windows,
+                )
+                .is_err(),
+        "resolve_binary_for_os Windows PATHEXT probing",
+    )?;
+    let dummy_args = sample_bench_args()?;
+    let win_env = build_subprocess_env_for_os(
+        &dummy_args,
+        Path::new("C:/sdk/bin/coblang.exe"),
+        &tenv,
+        TargetOsFamily::Windows,
+    );
+    let no_path_tenv = ToolSearchEnv {
+        sibling_bin_dir: None,
+        path_dirs: Vec::new(),
+        ambient_env: vec![
+            (String::from("COBLANG_RT_LIB_DIR"), String::from("C:\\rt")),
+            (String::from("SystemRoot"), String::from("C:\\Windows")),
+        ],
+    };
+    let win_env_no_path = build_subprocess_env_for_os(
+        &BenchmarkCliArgs {
+            rt_lib_dir: None,
+            ..dummy_args.clone()
+        },
+        Path::new("C:/sdk/bin/coblang.exe"),
+        &no_path_tenv,
+        TargetOsFamily::Windows,
+    );
+    let win_env_no_rt = build_subprocess_env_for_os(
+        &BenchmarkCliArgs {
+            rt_lib_dir: None,
+            ..dummy_args
+        },
+        Path::new("coblang.exe"),
+        &tenv,
+        TargetOsFamily::Windows,
+    );
+    check(
+        win_env
+            .iter()
+            .any(|(k, v)| k == "PATH" && v.contains("C:\\Windows\\System32"))
+            && win_env.iter().any(|(k, _)| k == "SystemRoot")
+            && win_env.iter().any(|(k, _)| k == "LIB")
+            && win_env_no_path.iter().any(|(k, _)| k == "PATH")
+            && win_env_no_rt.iter().any(|(k, _)| k == "PATH"),
+        "build_subprocess_env_for_os Windows PATH prepending and MSVC forwarding",
     )
 }

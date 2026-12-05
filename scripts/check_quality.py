@@ -1,0 +1,639 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""Cross-platform 7-gate workspace quality, policy, coverage, and conformance suite.
+
+Executes identically across Windows PowerShell / MSVC (`x86_64-pc-windows-msvc` &
+`aarch64-pc-windows-msvc`), Linux, and macOS without requiring POSIX `bash` or `fcntl`:
+1. `cargo fmt --all -- --check`
+2. `cargo clippy --workspace --all-targets -- -D warnings`
+3. `cargo doc --workspace --no-deps --document-private-items` with `-D warnings -D missing_docs`
+4. `scripts/update-readme-shields.py --metric doc --verify-strict-100` (5-way 100% docs)
+5. Workspace member parity, unified `CoblangError` (`derive_more`) policy, remote-upload ban,
+   and GPLv3 clean-room boundary checks
+6. `cargo +nightly llvm-cov --workspace --branch` enforcing `100.00%` functions, lines, & branches
+7. Full 2,527-test conformance ratchet (`coblang-test run ... --ratchet`)
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import glob
+import json
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+from collections.abc import Iterator, Sequence
+
+
+def configure_quality_env(repo_root: pathlib.Path) -> dict[str, str]:
+    """Builds a cross-platform Cargo/LLVM/MLIR subprocess environment.
+
+    Args:
+        repo_root: Repository root directory.
+
+    Returns:
+        Configured environment dictionary for all Cargo, Clippy, Rustdoc, and `llvm-cov` steps.
+    """
+    env = dict(os.environ)
+    cargo_bin = str(pathlib.Path.home() / ".cargo" / "bin")
+    path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    if pathlib.Path(cargo_bin).is_dir() and cargo_bin not in path_parts:
+        path_parts.insert(0, cargo_bin)
+        env["PATH"] = os.pathsep.join(path_parts)
+
+    rustup_dir = pathlib.Path.home() / ".rustup"
+    if not env.get("RUSTUP_HOME") and rustup_dir.exists():
+        env["RUSTUP_HOME"] = str(rustup_dir.resolve())
+
+    want_ver = env.get("COBLANG_LLVM_VERSION", "").strip().lower()
+    cand_23 = (
+        "C:/llvm-mlir-23",
+        "C:/llvm-mlir-23-x64",
+        "C:/llvm-mlir-23-arm64",
+        "C:/Program Files/LLVM",
+        "/opt/homebrew/opt/llvm@23",
+        "/opt/homebrew/opt/llvm",
+        "/usr/local/opt/llvm@23",
+        "/usr/local/opt/llvm",
+        "/usr/lib/llvm-23",
+    )
+    cand_20 = (
+        "C:/llvm-mlir-20",
+        "C:/llvm-mlir-20-x64",
+        "C:/llvm-mlir-20-arm64",
+        "C:/Program Files/LLVM",
+        "/opt/homebrew/opt/llvm@20",
+        "/usr/local/opt/llvm@20",
+        "/usr/lib/llvm-20",
+    )
+    if (
+        want_ver in ("23", "llvm-23", "mlir-23")
+        or env.get("MLIR_SYS_230_PREFIX")
+        or env.get("LLVM_SYS_231_PREFIX")
+    ):
+        if not env.get("MLIR_SYS_230_PREFIX"):
+            for cand in cand_23:
+                if _prefix_matches_llvm_major(pathlib.Path(cand), "23"):
+                    env["MLIR_SYS_230_PREFIX"] = cand
+                    break
+        if env.get("MLIR_SYS_230_PREFIX"):
+            env.setdefault("LLVM_SYS_231_PREFIX", env["MLIR_SYS_230_PREFIX"])
+            env.setdefault("TABLEGEN_230_PREFIX", env["MLIR_SYS_230_PREFIX"])
+    else:
+        if not env.get("MLIR_SYS_200_PREFIX"):
+            for cand in cand_20:
+                if _prefix_matches_llvm_major(pathlib.Path(cand), "20"):
+                    env["MLIR_SYS_200_PREFIX"] = cand
+                    break
+        if env.get("MLIR_SYS_200_PREFIX"):
+            env.setdefault("LLVM_SYS_201_PREFIX", env["MLIR_SYS_200_PREFIX"])
+            env.setdefault("TABLEGEN_200_PREFIX", env["MLIR_SYS_200_PREFIX"])
+        elif not want_ver:
+            for cand in cand_23:
+                if _prefix_matches_llvm_major(pathlib.Path(cand), "23"):
+                    env["MLIR_SYS_230_PREFIX"] = cand
+                    env.setdefault("LLVM_SYS_231_PREFIX", cand)
+                    env.setdefault("TABLEGEN_230_PREFIX", cand)
+                    break
+
+    if os.name != "nt":
+        lib_parts = [p for p in env.get("LIBRARY_PATH", "").split(os.pathsep) if p]
+        for brew_lib in ("/opt/homebrew/lib", "/usr/local/lib"):
+            if pathlib.Path(brew_lib).is_dir() and brew_lib not in lib_parts:
+                lib_parts.insert(0, brew_lib)
+        if lib_parts:
+            env["LIBRARY_PATH"] = os.pathsep.join(lib_parts)
+
+    _configure_target_disk_fallbacks(repo_root, env)
+    return env
+
+
+def _prefix_matches_llvm_major(prefix: pathlib.Path, major: str) -> bool:
+    """Checks whether `prefix` contains an LLVM installation matching `major`.
+
+    Args:
+        prefix: Candidate installation directory.
+        major: Expected LLVM major version string (`"20"` or `"23"`).
+
+    Returns:
+        `True` if `prefix` exists and its `llvm-config` (when runnable) matches `major`.
+    """
+    if not prefix.is_dir():
+        return False
+    exe_name = "llvm-config.exe" if os.name == "nt" else "llvm-config"
+    cfg_bin = prefix / "bin" / exe_name
+    if not cfg_bin.is_file():
+        return f"@{major}" in str(prefix) or f"-{major}" in str(prefix)
+    proc = subprocess.run(
+        [str(cfg_bin), "--version"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0 and proc.stdout.strip().startswith(f"{major}.")
+
+
+def _configure_target_disk_fallbacks(
+    repo_root: pathlib.Path, env: dict[str, str]
+) -> None:
+    """Checks free disk space on the default Cargo target directory and adjusts `CARGO_TARGET_DIR`/`TMPDIR`.
+
+    Args:
+        repo_root: Repository root directory.
+        env: Mutable environment dictionary.
+    """
+    if env.get("CARGO_TARGET_DIR"):
+        return
+    meta = subprocess.run(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if meta.returncode != 0:
+        return
+    try:
+        default_tgt_str = str(json.loads(meta.stdout).get("target_directory", ""))
+    except json.JSONDecodeError:
+        return
+    if not default_tgt_str:
+        return
+    default_tgt = pathlib.Path(default_tgt_str)
+    probe_dir = default_tgt if default_tgt.is_dir() else default_tgt.parent
+    if not probe_dir.is_dir():
+        return
+    try:
+        avail_bytes = shutil.disk_usage(probe_dir).free
+    except OSError:
+        return
+    if avail_bytes < 1024 * 1024 * 1024:
+        env["CARGO_TARGET_DIR"] = str(repo_root / "target")
+    elif (
+        os.name != "nt"
+        and avail_bytes > 10 * 1024 * 1024 * 1024
+        and default_tgt.is_dir()
+    ):
+        tmp_probe = pathlib.Path(env.get("TMPDIR", "/tmp"))
+        if (
+            tmp_probe.is_dir()
+            and shutil.disk_usage(tmp_probe).free < 4 * 1024 * 1024 * 1024
+        ):
+            alt_tmp = default_tgt / "tmp"
+            alt_tmp.mkdir(parents=True, exist_ok=True)
+            env["TMPDIR"] = str(alt_tmp)
+
+
+@contextlib.contextmanager
+def cross_platform_file_lock(lock_path: pathlib.Path) -> Iterator[None]:
+    """Acquires an exclusive advisory lock using `msvcrt` on Windows or `fcntl` on POSIX.
+
+    Args:
+        lock_path: Path to the lockfile to open and lock exclusively.
+
+    Yields:
+        Control while the exclusive lock is held.
+    """
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            if handle.tell() == 0:
+                handle.write(b"L")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def verify_workspace_and_cleanroom_policies(repo_root: pathlib.Path) -> list[str]:
+    """Validates workspace membership, unified `CoblangError` policy, remote-upload ban, and GPLv3 boundary.
+
+    Args:
+        repo_root: Repository root directory.
+
+    Returns:
+        List of human-readable policy violation strings (`[]` when 100% compliant).
+    """
+    violations: list[str] = []
+    cargo_text = (repo_root / "Cargo.toml").read_text(encoding="utf-8")
+    members_match = re.search(
+        r"(?ms)^\[workspace\]\s.*?^members\s*=\s*\[(.*?)\]", cargo_text
+    )
+    configured_members = (
+        set(re.findall(r'"([^"]+)"', members_match.group(1)))
+        if members_match
+        else set()
+    )
+    discovered_members = {"."}
+    for container_name in ("crates", "tools"):
+        container = repo_root / container_name
+        if container.is_dir():
+            for child in sorted(container.iterdir()):
+                if child.is_dir() and (child / "Cargo.toml").is_file():
+                    discovered_members.add(f"{container_name}/{child.name}")
+    if configured_members != discovered_members:
+        missing = sorted(discovered_members - configured_members)
+        stale = sorted(configured_members - discovered_members)
+        violations.append(
+            f"Workspace member mismatch in Cargo.toml: missing={missing}, stale={stale}"
+        )
+
+    forbidden_deps_re = re.compile(
+        r"^\s*(?:anyhow|thiserror|eyre|miette|snafu)\b", re.M
+    )
+    toml_paths = [
+        repo_root / "Cargo.toml",
+        *sorted((repo_root / "crates").glob("*/Cargo.toml")),
+        *sorted((repo_root / "tools").glob("*/Cargo.toml")),
+    ]
+    for toml_path in toml_paths:
+        if toml_path.is_file() and forbidden_deps_re.search(
+            toml_path.read_text(encoding="utf-8")
+        ):
+            violations.append(
+                f"Policy violation in {toml_path.relative_to(repo_root)}: "
+                "forbidden error crate detected (use unified CoblangError with derive_more)"
+            )
+
+    forbidden_upload_re = re.compile(r"\bgit" + r"\s+" + r"push\b")
+    script_candidates = [
+        p
+        for p in sorted((repo_root / "scripts").rglob("*"))
+        if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"
+    ]
+    workflow_candidates = sorted((repo_root / ".github" / "workflows").glob("*.yml"))
+    for wf_path in [*script_candidates, *workflow_candidates]:
+        if wf_path.is_file():
+            text = wf_path.read_text(encoding="utf-8", errors="replace")
+            if forbidden_upload_re.search(text):
+                violations.append(
+                    f"Policy violation in {wf_path.relative_to(repo_root)}: "
+                    "forbidden remote upload command detected"
+                )
+
+    forbidden_embed_re = re.compile(r"include_(?:str|bytes)!\s*\([^)]*ported/")
+    dyn_err_re = re.compile(r"Box<\s*dyn\s+(?:std::error::|core::error::)?Error\b")
+    res_str_re = re.compile(r"\bResult\s*<\s*[^<>]+,\s*String\s*>")
+    for base_name in ("src", "tools", "crates"):
+        base = repo_root / base_name
+        if not base.exists():
+            continue
+        for rs_path in sorted(base.rglob("*.rs")):
+            content = rs_path.read_text(encoding="utf-8")
+            rel = rs_path.relative_to(repo_root)
+            if forbidden_embed_re.search(content):
+                violations.append(
+                    f"Clean-room violation in {rel}: compiler/tooling embeds ported GPLv3 test data"
+                )
+            for line_no, raw_ln in enumerate(content.splitlines(), 1):
+                if raw_ln.lstrip().startswith("//"):
+                    continue
+                if dyn_err_re.search(raw_ln) or res_str_re.search(raw_ln):
+                    violations.append(
+                        f"Error-policy violation in {rel}:{line_no}: "
+                        "use CoblangError instead of Box<dyn Error> or Result<T, String>"
+                    )
+    return violations
+
+
+def resolve_llvm_cov_dir(repo_root: pathlib.Path, env: dict[str, str]) -> pathlib.Path:
+    """Resolves `CARGO_LLVM_COV_TARGET_DIR` and marks it with `CACHEDIR.TAG`.
+
+    Args:
+        repo_root: Repository root directory.
+        env: Subprocess environment dictionary.
+
+    Returns:
+        Initialized `llvm-cov` target directory path.
+
+    Raises:
+        RuntimeError: If `cargo metadata` fails when probing the base target directory.
+    """
+    existing = env.get("CARGO_LLVM_COV_TARGET_DIR")
+    if existing:
+        cov_dir = pathlib.Path(existing)
+    elif env.get("CARGO_TARGET_DIR"):
+        cov_dir = pathlib.Path(env["CARGO_TARGET_DIR"]) / "llvm-cov-coblang"
+    else:
+        proc = subprocess.run(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"cargo metadata failed: {proc.stderr.strip()}")
+        target_dir = pathlib.Path(str(json.loads(proc.stdout)["target_directory"]))
+        cov_dir = target_dir / "llvm-cov-coblang"
+
+    cov_dir.mkdir(parents=True, exist_ok=True)
+    (cov_dir / "CACHEDIR.TAG").write_text(
+        "Signature: 8a477f597d28d172789f06886806bc55\n", encoding="utf-8"
+    )
+    return cov_dir
+
+
+def run_coverage_gate(repo_root: pathlib.Path, env: dict[str, str]) -> None:
+    """Executes Gate 6 (`cargo +nightly llvm-cov --workspace --branch`) verifying 100.00% coverage.
+
+    Args:
+        repo_root: Repository root directory.
+        env: Subprocess environment dictionary.
+
+    Raises:
+        RuntimeError: If `llvm-cov` fails or any function, line, or branch is uncovered.
+    """
+    cov_dir = resolve_llvm_cov_dir(repo_root, env)
+    cov_env = dict(env)
+    cov_env["CARGO_LLVM_COV_TARGET_DIR"] = str(cov_dir)
+    lock_path = cov_dir / ".check-quality.lock"
+
+    cleanup_patterns = (
+        "debug/build/coblang-*",
+        "debug/deps/libcoblang*",
+        "debug/deps/coblang*",
+        "debug/libcoblang_rt*",
+        "debug/coblang_rt*",
+        "debug/coblang*",
+        "debug/cobc*",
+        "debug/gcobol*",
+    )
+    with cross_platform_file_lock(lock_path):
+        for pattern in cleanup_patterns:
+            for entry in glob.glob(str(cov_dir / pattern)):
+                entry_path = pathlib.Path(entry)
+                if entry_path.is_dir() and not entry_path.is_symlink():
+                    shutil.rmtree(entry_path, ignore_errors=True)
+                else:
+                    try:
+                        entry_path.unlink()
+                    except OSError:
+                        pass
+
+        subprocess.run(
+            ["cargo", "+nightly", "llvm-cov", "clean", "--workspace"],
+            cwd=repo_root,
+            env=cov_env,
+            check=True,
+        )
+        proc = subprocess.run(
+            [
+                "cargo",
+                "+nightly",
+                "llvm-cov",
+                "--workspace",
+                "--branch",
+                "--json",
+                "--summary-only",
+            ],
+            cwd=repo_root,
+            env=cov_env,
+            stdout=subprocess.PIPE,
+            text=True,
+            check=True,
+        )
+        report = json.loads(proc.stdout)
+
+    totals = report["data"][0]["totals"]
+    for metric in ("functions", "lines", "branches"):
+        info = totals[metric]
+        count = int(info["count"])
+        covered = int(info["covered"])
+        pct = float(info["percent"])
+        print(f"  {metric:10s}: {covered}/{count} ({pct:.2f}%)")
+        if count > 0 and covered != count:
+            print(
+                f"Coverage gate failed: {metric} covered {covered}/{count}",
+                file=sys.stderr,
+            )
+            for file_entry in report["data"][0].get("files", []):
+                sm = file_entry["summary"][metric]
+                if int(sm["count"]) > 0 and int(sm["covered"]) != int(sm["count"]):
+                    print(
+                        f"  uncovered in {file_entry['filename']}: {sm['covered']}/{sm['count']}",
+                        file=sys.stderr,
+                    )
+            raise RuntimeError(f"{metric} coverage below 100%: {covered}/{count}")
+
+
+def run_checked_step(
+    cmd: Sequence[str],
+    repo_root: pathlib.Path,
+    env: dict[str, str],
+) -> None:
+    """Runs a subprocess command and raises `RuntimeError` on non-zero exit.
+
+    Args:
+        cmd: Command argv sequence.
+        repo_root: Working directory.
+        env: Subprocess environment dictionary.
+
+    Raises:
+        RuntimeError: When `cmd` exits with a non-zero status code.
+    """
+    proc = subprocess.run(list(cmd), cwd=repo_root, env=env, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"command failed (exit {proc.returncode}): {' '.join(cmd)}")
+
+
+def run_self_test(repo_root: pathlib.Path) -> int:
+    """Runs fast cross-platform lock and policy verification self-tests.
+
+    Args:
+        repo_root: Repository root directory.
+
+    Returns:
+        Exit code `0` on success, `1` on policy failure.
+    """
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        lock_file = pathlib.Path(tmp) / "lock.test"
+        with cross_platform_file_lock(lock_file):
+            assert lock_file.exists()
+    violations = verify_workspace_and_cleanroom_policies(repo_root)
+    if violations:
+        for violation in violations:
+            print(violation, file=sys.stderr)
+        return 1
+    print("check_quality.py: self-test and policy verification passed.")
+    return 0
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point executing all 7 quality gates across Unix and Windows MSVC.
+
+    Args:
+        argv: Optional CLI argument sequence excluding `sys.argv[0]`.
+
+    Returns:
+        Process exit status (`0` when all gates pass, `1` on failure).
+    """
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--policy-only",
+        action="store_true",
+        help="Run only Gate 5 (workspace member, error enum, remote-upload ban, & clean-room checks).",
+    )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        default=16 if os.name != "nt" else 8,
+        help="Worker concurrency passed to `coblang-test run -j`.",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run lock and policy self-tests without invoking Cargo builds.",
+    )
+    args = parser.parse_args(argv)
+
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    if args.self_test:
+        return run_self_test(repo_root)
+
+    if args.policy_only:
+        violations = verify_workspace_and_cleanroom_policies(repo_root)
+        if violations:
+            for violation in violations:
+                print(violation, file=sys.stderr)
+            return 1
+        return 0
+
+    env = configure_quality_env(repo_root)
+    try:
+        print("==> [1/7] Checking rustfmt...")
+        run_checked_step(["cargo", "fmt", "--all", "--", "--check"], repo_root, env)
+
+        print("==> [2/7] Checking strictest Clippy lints (workspace, all targets)...")
+        run_checked_step(
+            ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
+            repo_root,
+            env,
+        )
+
+        print("==> [3/7] Checking Rustdoc (including private items)...")
+        doc_env = dict(env)
+        doc_env["RUSTDOCFLAGS"] = (
+            "-D warnings -D missing_docs "
+            "-D rustdoc::broken_intra_doc_links "
+            "-D rustdoc::private_intra_doc_links"
+        )
+        run_checked_step(
+            [
+                "cargo",
+                "doc",
+                "--workspace",
+                "--no-deps",
+                "--document-private-items",
+                "--quiet",
+            ],
+            repo_root,
+            doc_env,
+        )
+
+        print(
+            "==> [4/7] Checking 5-way doc coverage (file, module, struct/enum/trait, fn, & # Arguments)..."
+        )
+        run_checked_step(
+            [
+                sys.executable,
+                str(repo_root / "scripts" / "update-readme-shields.py"),
+                "--metric",
+                "doc",
+                "--verify-strict-100",
+            ],
+            repo_root,
+            env,
+        )
+
+        print(
+            "==> [5/7] Checking workspace members, error policy, no-push policy & GPLv3 clean-room boundary..."
+        )
+        violations = verify_workspace_and_cleanroom_policies(repo_root)
+        if violations:
+            for violation in violations:
+                print(violation, file=sys.stderr)
+            return 1
+
+        print("==> [6/7] Running 100% function, line & branch coverage gate...")
+        run_coverage_gate(repo_root, env)
+
+        print(
+            "==> [7/7] Running full ported test suite (gcobol + gnucobol + nist85 + canary) with ratchet..."
+        )
+        run_checked_step(
+            ["cargo", "build", "--quiet", "-p", "coblang-rt-abi", "--lib"],
+            repo_root,
+            env,
+        )
+        run_checked_step(
+            [
+                "cargo",
+                "build",
+                "--quiet",
+                "-p",
+                "coblang-scaffold-driver",
+                "--bin",
+                "cobcrun-shim",
+            ],
+            repo_root,
+            env,
+        )
+        run_checked_step(
+            [
+                "cargo",
+                "run",
+                "--quiet",
+                "-p",
+                "coblang-test-runner",
+                "--bin",
+                "coblang-test",
+                "--",
+                "run",
+                "--bundle-dir",
+                "tests",
+                "--baseline",
+                "tests/expectations/baseline.toml",
+                "--ratchet",
+                "-j",
+                str(args.jobs),
+            ],
+            repo_root,
+            env,
+        )
+    except (RuntimeError, subprocess.CalledProcessError) as exc:
+        print(f"check_quality.py: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        "All 7 quality gates passed "
+        "(100% docs, strict lints, clean-room, 100% fn/line/branch coverage, full-suite ratchet)."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

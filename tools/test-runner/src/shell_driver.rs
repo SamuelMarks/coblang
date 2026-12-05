@@ -3,11 +3,11 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use coblang_common::{Result, SuiteId, TestManifest};
+use coblang_common::{Result, SuiteId, TargetOsFamily, TestManifest};
 
 use crate::engine::{CompilerBackend, RawStepDisposition, RunnerConfig};
 use crate::process::{CommandSpec, run_command_with_timeout};
@@ -175,7 +175,8 @@ pub fn try_execute_shell_driver_with_rt(
         sandbox,
         next_id: 0,
     };
-    let mut script = build_shell_preamble(&config.c_compiler);
+    let host_os = current_host_os_family();
+    let mut script = build_shell_preamble_for_os(&config.c_compiler, host_os);
     transpile_at_fragment(&group_body, &mut state, &mut script)?;
     let _ = write!(script, "{LF}exit 0{LF}");
 
@@ -183,10 +184,11 @@ pub fn try_execute_shell_driver_with_rt(
     std::fs::write(&script_path, script.as_bytes())?;
 
     let env_vars = build_sandbox_env(sandbox, rt_lib_dir);
+    let sh_prog = resolve_host_posix_shell();
     let sh_args = vec![String::from("_coblang_at_driver.sh")];
     let out = run_command_with_timeout(
         &CommandSpec {
-            program: Path::new("/bin/sh"),
+            program: &sh_prog,
             args: &sh_args,
             cwd: sandbox,
             env: &env_vars,
@@ -198,6 +200,70 @@ pub fn try_execute_shell_driver_with_rt(
     )?;
 
     Ok(classify_shell_driver_output(&out))
+}
+
+/// Returns the compile-time [`TargetOsFamily`] of the host platform.
+#[must_use]
+const fn current_host_os_family() -> TargetOsFamily {
+    crate::HOST_OS_FAMILY
+}
+
+/// Resolves the host POSIX shell binary (`/bin/sh` on Unix, Git for Windows / MSYS2 `sh.exe` on Windows).
+#[must_use]
+fn resolve_host_posix_shell() -> PathBuf {
+    let ov = std::env::var("COBLANG_SH_BIN").ok();
+    let path_os = std::env::var_os("PATH");
+    resolve_posix_shell_from(
+        ov.as_deref(),
+        path_os.as_deref(),
+        current_host_os_family(),
+        &Path::is_file,
+    )
+}
+
+/// Pure cross-platform POSIX shell discovery helper (`COBLANG_SH_BIN`, Git Bash / MSYS2 `sh.exe`, `PATH`, or `/bin/sh`).
+///
+/// # Arguments
+///
+/// * `env_override` - Optional `COBLANG_SH_BIN` override string.
+/// * `path_var` - Optional `PATH` environment string.
+/// * `host_os` - Target [`TargetOsFamily`].
+/// * `is_file_fn` - Predicate checking regular file existence.
+#[must_use]
+pub fn resolve_posix_shell_from(
+    env_override: Option<&str>,
+    path_var: Option<&OsStr>,
+    host_os: TargetOsFamily,
+    is_file_fn: &dyn Fn(&Path) -> bool,
+) -> PathBuf {
+    if let Some(ov) = env_override.filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(ov);
+        if is_file_fn(&p) {
+            return p;
+        }
+    }
+    if host_os == TargetOsFamily::Windows {
+        for cand in [
+            r"C:\Program Files\Git\usr\bin\sh.exe",
+            r"C:\Program Files\Git\bin\sh.exe",
+            r"C:\msys64\usr\bin\sh.exe",
+        ] {
+            let p = PathBuf::from(cand);
+            if is_file_fn(&p) {
+                return p;
+            }
+        }
+        if let Some(raw_p) = path_var {
+            for dir in std::env::split_paths(raw_p) {
+                let cand = dir.join("sh.exe");
+                if is_file_fn(&cand) {
+                    return cand;
+                }
+            }
+        }
+        return PathBuf::from("sh.exe");
+    }
+    PathBuf::from("/bin/sh")
 }
 
 /// Maps the `/bin/sh` subprocess [`crate::process::ProcessOutput`] into [`ShellDriverOutcome`].
@@ -297,21 +363,59 @@ fn prepare_sandbox_shims_and_configs(
         &format!("#!/bin/sh{LF}exec {cobcrun_exec} {DQ}$@{DQ}{LF}"),
     )?;
     if let Some(rt_dir) = rt_lib_dir {
-        for (src_name, dst_name) in [
-            ("libcoblang_rt.so", "libcob.so"),
-            ("libcoblang_rt.dylib", "libcob.dylib"),
-        ] {
-            let src = rt_dir.join(src_name);
-            let dst = sandbox.join(dst_name);
-            if src.is_file() && !dst.exists() {
-                let _ = std::os::unix::fs::symlink(src, dst);
-            }
-        }
+        stage_runtime_aliases(rt_dir, sandbox);
     }
     Ok(())
 }
 
-/// Writes `content` to `path` and marks it executable (`0o755`).
+/// Stages `libcob.{so,dylib}` / `coblang_rt.dll` aliases inside `sandbox` without requiring privileged Windows symlinks.
+///
+/// # Arguments
+///
+/// * `rt_dir` - Directory containing the built `coblang_rt` shared library.
+/// * `sandbox` - Per-test sandbox directory.
+pub fn stage_runtime_aliases(rt_dir: &Path, sandbox: &Path) {
+    for (src_name, dst_name) in [
+        ("libcoblang_rt.so", "libcob.so"),
+        ("libcoblang_rt.dylib", "libcob.dylib"),
+        ("coblang_rt.dll", "coblang_rt.dll"),
+        ("coblang_rt.dll", "libcob.dll"),
+    ] {
+        let src = rt_dir.join(src_name);
+        let dst = sandbox.join(dst_name);
+        if src.is_file() && !dst.exists() {
+            stage_file_link_or_copy(&src, &dst);
+        }
+    }
+}
+
+/// Links `src` to `dst` (`symlink` on Unix, unprivileged `hard_link` with `copy` fallback on Windows / cross-device).
+///
+/// # Arguments
+///
+/// * `src` - Existing source file path.
+/// * `dst` - Destination alias path.
+pub fn stage_file_link_or_copy(src: &Path, dst: &Path) {
+    #[cfg(unix)]
+    if std::os::unix::fs::symlink(src, dst).is_ok() {
+        return;
+    }
+    stage_hardlink_or_copy(src, dst);
+}
+
+/// Stages `src` to `dst` via unprivileged `hard_link` with `copy` fallback.
+///
+/// # Arguments
+///
+/// * `src` - Existing source file path.
+/// * `dst` - Destination alias path.
+pub fn stage_hardlink_or_copy(src: &Path, dst: &Path) {
+    if std::fs::hard_link(src, dst).is_err() {
+        let _ = std::fs::copy(src, dst);
+    }
+}
+
+/// Writes `content` to `path` and marks it executable (`0o755` on Unix).
 ///
 /// # Arguments
 ///
@@ -323,9 +427,13 @@ fn prepare_sandbox_shims_and_configs(
 /// Propagates filesystem write or permission errors.
 fn write_executable_script(path: &Path, content: &str) -> Result<()> {
     std::fs::write(path, content.as_bytes())?;
-    let mut perms = std::fs::metadata(path)?.permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(path, perms)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = std::fs::metadata(path)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms)?;
+    }
     Ok(())
 }
 
@@ -351,13 +459,15 @@ pub fn resolve_shim_exec_lines(backend: &CompilerBackend) -> (String, String) {
         }
         CompilerBackend::CoblangCompiled { compiler_bin, .. } => {
             if let Some(dir) = compiler_bin.parent() {
-                let cobc_s = dir.join("cobc-shim");
-                let cobcrun_s = dir.join("cobcrun-shim");
-                if cobc_s.is_file() && cobcrun_s.is_file() {
-                    return (
-                        shell_single_quote(&cobc_s.to_string_lossy()),
-                        shell_single_quote(&cobcrun_s.to_string_lossy()),
-                    );
+                for ext in ["", ".exe"] {
+                    let cobc_s = dir.join(format!("cobc-shim{ext}"));
+                    let cobcrun_s = dir.join(format!("cobcrun-shim{ext}"));
+                    if cobc_s.is_file() && cobcrun_s.is_file() {
+                        return (
+                            shell_single_quote(&cobc_s.to_string_lossy()),
+                            shell_single_quote(&cobcrun_s.to_string_lossy()),
+                        );
+                    }
                 }
             }
             embedded_current_exe_shims()
@@ -388,21 +498,23 @@ pub fn resolve_embedded_shims_from(exe: Option<&Path>) -> (String, String) {
     };
     for anc in exe.ancestors().skip(1).take(7) {
         for d in [anc.to_path_buf(), anc.join("debug")] {
-            let cobc_s = d.join("cobc-shim");
-            let cobcrun_s = d.join("cobcrun-shim");
-            if cobc_s.is_file() && cobcrun_s.is_file() {
-                return (
-                    shell_single_quote(&cobc_s.to_string_lossy()),
-                    shell_single_quote(&cobcrun_s.to_string_lossy()),
-                );
-            }
-            let runner_bin = d.join("coblang-test");
-            if runner_bin.is_file() {
-                let quoted = shell_single_quote(&runner_bin.to_string_lossy());
-                return (
-                    format!("{quoted} __cobc-shim"),
-                    format!("{quoted} __cobcrun-shim"),
-                );
+            for ext in ["", ".exe"] {
+                let cobc_s = d.join(format!("cobc-shim{ext}"));
+                let cobcrun_s = d.join(format!("cobcrun-shim{ext}"));
+                if cobc_s.is_file() && cobcrun_s.is_file() {
+                    return (
+                        shell_single_quote(&cobc_s.to_string_lossy()),
+                        shell_single_quote(&cobcrun_s.to_string_lossy()),
+                    );
+                }
+                let runner_bin = d.join(format!("coblang-test{ext}"));
+                if runner_bin.is_file() {
+                    let quoted = shell_single_quote(&runner_bin.to_string_lossy());
+                    return (
+                        format!("{quoted} __cobc-shim"),
+                        format!("{quoted} __cobcrun-shim"),
+                    );
+                }
             }
         }
     }
@@ -421,14 +533,52 @@ pub fn resolve_embedded_shims_from(exe: Option<&Path>) -> (String, String) {
 /// * `rt_lib_dir` - Optional directory containing `libcoblang_rt.{dylib,so}`.
 #[must_use]
 fn build_sandbox_env(sandbox: &Path, rt_lib_dir: Option<&Path>) -> Vec<(String, String)> {
+    let ambient_path = std::env::var("PATH").unwrap_or(String::from("/usr/bin:/bin"));
+    build_sandbox_env_for_os(sandbox, rt_lib_dir, &ambient_path, current_host_os_family())
+}
+
+/// Pure cross-platform environment builder for `.at` shell-driver sandboxes.
+///
+/// # Arguments
+///
+/// * `sandbox` - Sandbox root directory.
+/// * `rt_lib_dir` - Optional directory containing `libcoblang_rt.{dylib,so}` or `coblang_rt.dll`.
+/// * `ambient_path` - Ambient `PATH` string.
+/// * `host_os` - Target [`TargetOsFamily`].
+#[must_use]
+pub fn build_sandbox_env_for_os(
+    sandbox: &Path,
+    rt_lib_dir: Option<&Path>,
+    ambient_path: &str,
+    host_os: TargetOsFamily,
+) -> Vec<(String, String)> {
     let bin_dir = sandbox.join("_coblang_bin");
     let cfg_dir = sandbox.join("_coblang_cfg");
-    let ambient_path = std::env::var("PATH").unwrap_or(String::from("/usr/bin:/bin"));
+    let path_sep = if host_os == TargetOsFamily::Windows {
+        ';'
+    } else {
+        ':'
+    };
+    let path_val = if host_os == TargetOsFamily::Windows {
+        if let Some(rt_dir) = rt_lib_dir {
+            format!(
+                "{}{path_sep}{}{path_sep}{}{path_sep}{ambient_path}",
+                bin_dir.display(),
+                sandbox.display(),
+                rt_dir.display()
+            )
+        } else {
+            format!(
+                "{}{path_sep}{}{path_sep}{ambient_path}",
+                bin_dir.display(),
+                sandbox.display()
+            )
+        }
+    } else {
+        format!("{}{path_sep}{ambient_path}", bin_dir.display())
+    };
     let mut env_vars = vec![
-        (
-            String::from("PATH"),
-            format!("{}:{ambient_path}", bin_dir.display()),
-        ),
+        (String::from("PATH"), path_val),
         (
             String::from("COB_CONFIG_DIR"),
             cfg_dir.to_string_lossy().into_owned(),
@@ -442,9 +592,14 @@ fn build_sandbox_env(sandbox: &Path, rt_lib_dir: Option<&Path>) -> Vec<(String, 
         ),
         (String::from("LC_ALL"), String::from("C")),
     ];
+    if host_os == TargetOsFamily::Windows {
+        env_vars.push((String::from("COB_EXE_EXT"), String::from(".exe")));
+        env_vars.push((String::from("COB_MODULE_EXT"), String::from("dll")));
+        env_vars.push((String::from("COB_OBJECT_EXT"), String::from("obj")));
+    }
     if let Some(rt_dir) = rt_lib_dir {
         let rt_s = rt_dir.to_string_lossy().into_owned();
-        let lib_search = format!("{}:{rt_s}", sandbox.display());
+        let lib_search = format!("{}{path_sep}{rt_s}", sandbox.display());
         env_vars.push((String::from("COBLANG_RT_LIB_DIR"), rt_s));
         env_vars.push((String::from("DYLD_LIBRARY_PATH"), lib_search.clone()));
         env_vars.push((String::from("LD_LIBRARY_PATH"), lib_search));
@@ -499,9 +654,12 @@ pub fn detect_runtime_lib_dir_from(
     candidates.push(root.join("target/debug"));
     candidates.push(root.join("target/release"));
     candidates.push(root.join("target/llvm-cov-target/debug"));
-    candidates
-        .into_iter()
-        .find(|d| d.join("libcoblang_rt.dylib").is_file() || d.join("libcoblang_rt.so").is_file())
+    candidates.into_iter().find(|d| {
+        d.join("libcoblang_rt.dylib").is_file()
+            || d.join("libcoblang_rt.so").is_file()
+            || d.join("coblang_rt.dll").is_file()
+            || d.join("coblang_rt.dll.lib").is_file()
+    })
 }
 
 /// Emits the Autotest-compatible POSIX shell preamble defining `$COBC`, `$COBCRUN`, `$COMPILE*`, etc.
@@ -509,9 +667,15 @@ pub fn detect_runtime_lib_dir_from(
 /// # Arguments
 ///
 /// * `c_compiler` - Host C compiler path.
+/// * `host_os` - Target [`TargetOsFamily`].
 #[must_use]
-fn build_shell_preamble(c_compiler: &Path) -> String {
+pub fn build_shell_preamble_for_os(c_compiler: &Path, host_os: TargetOsFamily) -> String {
     let cc_quoted = shell_single_quote(&c_compiler.to_string_lossy());
+    let (obj_ext, mod_ext, exe_ext, pathsep, on_win) = if host_os == TargetOsFamily::Windows {
+        ("obj", "dll", ".exe", ";", "yes")
+    } else {
+        ("o", "so", "", ":", "no")
+    };
     let mut pre = String::with_capacity(1280);
     let _ = writeln!(pre, "#!/bin/sh");
     let _ = writeln!(pre, "cd {DQ}$(pwd -P){DQ}");
@@ -535,12 +699,12 @@ fn build_shell_preamble(c_compiler: &Path) -> String {
         "COMPILE_MODULE={SQ}cobc -m -Wall -debug -fdiagnostics-plain-output -fno-diagnostics-show-option{SQ}"
     );
     let _ = writeln!(pre, "CC={cc_quoted}");
-    let _ = writeln!(pre, "CMPILE={DQ}{cc_quoted} -o caller{DQ}");
-    let _ = writeln!(pre, "COB_OBJECT_EXT={SQ}o{SQ}");
-    let _ = writeln!(pre, "COB_MODULE_EXT={SQ}so{SQ}");
-    let _ = writeln!(pre, "COB_EXE_EXT={SQ}{SQ}");
-    let _ = writeln!(pre, "PATHSEP={SQ}:{SQ}");
-    let _ = writeln!(pre, "COB_ON_WINDOWS={SQ}no{SQ}");
+    let _ = writeln!(pre, "CMPILE={DQ}{cc_quoted} -o caller{exe_ext}{DQ}");
+    let _ = writeln!(pre, "COB_OBJECT_EXT={SQ}{obj_ext}{SQ}");
+    let _ = writeln!(pre, "COB_MODULE_EXT={SQ}{mod_ext}{SQ}");
+    let _ = writeln!(pre, "COB_EXE_EXT={SQ}{exe_ext}{SQ}");
+    let _ = writeln!(pre, "PATHSEP={SQ}{pathsep}{SQ}");
+    let _ = writeln!(pre, "COB_ON_WINDOWS={SQ}{on_win}{SQ}");
     let _ = writeln!(pre, "COB_HAS_64_BIT_POINTER={SQ}yes{SQ}");
     let _ = writeln!(
         pre,

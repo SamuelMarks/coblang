@@ -315,9 +315,25 @@ fn check_based_x91_status_offset_branches() {
     let _ = fs::write(&tmp_path, b"ABCD\n");
     for cand in [std::path::Path::new(""), tmp_path.as_path()] {
         if let Ok(mut f) = fs::File::open(cand) {
+            #[cfg(unix)]
             let raw_fd = {
                 use std::os::fd::AsRawFd;
                 f.as_raw_fd()
+            };
+            #[cfg(windows)]
+            let raw_fd = {
+                use std::os::windows::io::AsRawHandle as _;
+                unsafe extern "C" {
+                    /// Associates a UCRT descriptor with a Win32 OS `HANDLE`.
+                    ///
+                    /// # Arguments
+                    ///
+                    /// * `osfhandle` - Raw Win32 handle.
+                    /// * `flags` - UCRT open flags (`0`).
+                    fn _open_osfhandle(osfhandle: isize, flags: i32) -> i32;
+                }
+                // SAFETY: `f` owns a valid Win32 file handle for the duration of this loop body.
+                unsafe { _open_osfhandle(f.as_raw_handle() as isize, 0) }
             };
             arm_x91_bad_char_fstat((&raw mut st_buf) as usize, raw_fd, 0);
             // SAFETY: Valid non-null `other_buf` pointer and zeroed slice lengths.

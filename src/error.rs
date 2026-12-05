@@ -241,7 +241,7 @@ pub enum CoblangError {
         linker_bin: String,
         /// Optional linker exit status code.
         exit_code: Option<i32>,
-        /// Captured linker standard error output.
+        /// Captured combined linker diagnostic output (`stdout` + `stderr`).
         stderr: String,
     },
 
@@ -448,5 +448,53 @@ pub enum CoblangError {
         observed_ratio: String,
         /// Formatted maximum allowed ratio or tolerance ceiling.
         ceiling_ratio: String,
+    },
+
+    /// MSVC or Windows SDK toolchain discovery failure (`cl.exe`, `link.exe`, `lld-link.exe`, `ucrt`, `um`).
+    #[display("MSVC toolchain discovery failed for `{component}`: {reason}")]
+    #[from(ignore)]
+    MsvcToolchainDiscovery {
+        /// Toolchain component being probed (`"vswhere"`, `"vc-tools"`, `"windows-sdk-ucrt"`, `"linker"`, `"cl"`).
+        component: &'static str,
+        /// Detailed human-readable discovery failure reason.
+        reason: String,
+    },
+
+    /// Host C/C++ runtime library linkage mismatch (`/MD` vs `/MT`) between Cargo and LLVM/MLIR archives.
+    #[display(
+        "CRT linkage mismatch in `{library_path}`: expected `{expected_crt}`, detected `{detected_crt}`"
+    )]
+    #[from(ignore)]
+    CrtLinkageMismatch {
+        /// Expected MSVC runtime flag (`"/MD"` or `"/MT"`).
+        expected_crt: &'static str,
+        /// Detected LLVM/MLIR runtime setting.
+        detected_crt: String,
+        /// Probed library directory or archive path.
+        library_path: String,
+    },
+
+    /// DWARF v4 or `CodeView`/PDB debug metadata synthesis or verification failure.
+    #[display("{format} debug info emission failed for `{target_triple}`: {message}")]
+    #[from(ignore)]
+    DebugInfoEmission {
+        /// Debug format label (`"DWARF-v4"` or `"CodeView-PDB"`).
+        format: &'static str,
+        /// Active target triple string.
+        target_triple: String,
+        /// Underlying LLVM verifier or builder diagnostic.
+        message: String,
+    },
+
+    /// LLVM bitcode serialization or cross-language `ThinLTO`/`FatLTO` pipeline failure.
+    #[display("{mode} LTO failure in stage `{stage}`: {message}")]
+    #[from(ignore)]
+    LtoPipeline {
+        /// LTO flavor (`"ThinLTO"` or `"FatLTO"`).
+        mode: &'static str,
+        /// Pipeline stage (`"pre-link-passes"`, `"bitcode-write"`, or `"lld-link"`).
+        stage: &'static str,
+        /// Detailed diagnostic message.
+        message: String,
     },
 }

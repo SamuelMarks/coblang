@@ -2,13 +2,12 @@
 
 use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use coblang_common::{CoblangError, CompileCSpec, Result};
-use coblang_scaffold_driver::open_raw_pty_pair;
+use coblang_common::{CCompilerFlavor, CoblangError, CompileCSpec, Result, TargetOsFamily};
+use coblang_dynload::{ProcessTreeGuard, configure_isolated_command};
 
 /// Captured result of running a child subprocess inside an isolated process group.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,8 +67,8 @@ pub fn run_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
         .current_dir(spec.cwd)
         .stdin(stdin_cfg)
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
+        .stderr(Stdio::piped());
+    configure_isolated_command(&mut cmd);
     for (k, v) in spec.env {
         cmd.env(k, v);
     }
@@ -79,7 +78,7 @@ pub fn run_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
         message: format!("failed to spawn `{}`: {err}", spec.program.display()),
     })?;
 
-    let pgid = child.id();
+    let tree_guard = ProcessTreeGuard::attach(&child);
     if let Some(mut stdin_pipe) = child.stdin.take() {
         let _ = stdin_pipe.write_all(spec.stdin_bytes);
     }
@@ -105,8 +104,7 @@ pub fn run_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
                 break (done, false);
             }
             if Instant::now() >= deadline {
-                kill_process_group(pgid);
-                let _ = child.kill();
+                tree_guard.kill_tree(&mut child);
                 let done = child.wait()?;
                 break (done, true);
             }
@@ -115,14 +113,67 @@ pub fn run_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
         Ok(res)
     });
     let (status, timed_out) = waited?;
+    let raw_code = status.code();
+    let signal = classify_process_crash_signal(raw_code, extract_unix_signal(status));
 
     Ok(ProcessOutput {
-        exit_code: status.code(),
-        signal: status.signal(),
+        exit_code: raw_code,
+        signal,
         timed_out,
         stdout,
         stderr,
     })
+}
+
+/// Extracts the terminating Unix signal number from `status` (always `None` on non-Unix hosts).
+///
+/// # Arguments
+///
+/// * `status` - Completed subprocess [`ExitStatus`].
+#[must_use]
+fn extract_unix_signal(status: ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        status.signal()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
+}
+
+/// Normalizes Unix termination signals and Windows NTSTATUS hardware/loader exception exit codes
+/// into unified signal numbers (`11` `SIGSEGV`, `6` `SIGABRT`, `4` `SIGILL`, `8` `SIGFPE`).
+///
+/// # Arguments
+///
+/// * `raw_exit_code` - Numeric exit status returned by `ExitStatus::code()`.
+/// * `unix_signal` - Terminating Unix signal returned by `ExitStatusExt::signal()`.
+#[must_use]
+pub const fn classify_process_crash_signal(
+    raw_exit_code: Option<i32>,
+    unix_signal: Option<i32>,
+) -> Option<i32> {
+    if unix_signal.is_some() {
+        return unix_signal;
+    }
+    let Some(code) = raw_exit_code else {
+        return None;
+    };
+    let ntstatus = u32::from_ne_bytes(code.to_ne_bytes());
+    match ntstatus {
+        // STATUS_ACCESS_VIOLATION | STATUS_STACK_OVERFLOW
+        0xC000_0005 | 0xC000_00FD => Some(11),
+        // STATUS_STACK_BUFFER_OVERRUN | STATUS_DLL_NOT_FOUND
+        0xC000_0409 | 0xC000_0135 => Some(6),
+        // STATUS_ILLEGAL_INSTRUCTION
+        0xC000_001D => Some(4),
+        // STATUS_INTEGER_DIVIDE_BY_ZERO
+        0xC000_0094 => Some(8),
+        _ => None,
+    }
 }
 
 /// Default hard ceiling on captured `stdout` or `stderr` bytes per subprocess (`4 MiB`).
@@ -164,27 +215,98 @@ pub fn read_optional_pipe_bounded<R: Read>(pipe: Option<R>, max_bytes: usize) ->
     (buf, true)
 }
 
-/// Sends `SIGKILL` to the entire Unix process group `-pgid` using `/bin/kill`.
+/// Detects [`CCompilerFlavor`] (`MsvcCl`, `ClangCl`, or `PosixCc`) from `c_compiler`'s file stem.
 ///
 /// # Arguments
 ///
-/// * `pgid` - Process group leader PID created via `process_group(0)`.
-fn kill_process_group(pgid: u32) {
-    let target = format!("-{pgid}");
-    let _ = Command::new("/bin/kill")
-        .args(["-KILL", &target])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+/// * `c_compiler` - C compiler executable path or name.
+#[must_use]
+pub fn detect_test_c_compiler_flavor(c_compiler: &Path) -> CCompilerFlavor {
+    let raw = c_compiler.to_string_lossy();
+    let fname = raw.rsplit(['/', '\\']).next().unwrap_or(&raw);
+    let lower = fname.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if stem == "cl" {
+        CCompilerFlavor::MsvcCl
+    } else if stem == "clang-cl" {
+        CCompilerFlavor::ClangCl
+    } else {
+        CCompilerFlavor::PosixCc
+    }
 }
 
-/// Compiles companion C source files inside `sandbox` using the configured C compiler (`clang`/`cc`).
+/// Builds command-line arguments for compiling a companion C test source or shared library.
+///
+/// # Arguments
+///
+/// * `spec` - Companion C compilation specification.
+/// * `flavor` - Detected [`CCompilerFlavor`].
+/// * `include_dir` - Directory containing `libcob.h`.
+/// * `rt_lib_dir` - Optional directory containing `coblang_rt.dll.lib` for MSVC `/LD` DLL links.
+/// * `host_os` - Target [`TargetOsFamily`].
+#[must_use]
+pub fn build_c_companion_args(
+    spec: &CompileCSpec,
+    flavor: CCompilerFlavor,
+    include_dir: &Path,
+    rt_lib_dir: Option<&Path>,
+    host_os: TargetOsFamily,
+) -> Vec<String> {
+    match flavor {
+        CCompilerFlavor::MsvcCl | CCompilerFlavor::ClangCl => {
+            let mut args = vec![
+                String::from("/nologo"),
+                String::from("/std:c17"),
+                String::from("/MD"),
+                format!("/I{}", include_dir.display()),
+            ];
+            for src in &spec.sources {
+                args.push(src.clone());
+            }
+            if spec.shared {
+                args.push(String::from("/LD"));
+                args.push(format!("/Fe{}", spec.output));
+                if let Some(rt_dir) = rt_lib_dir {
+                    args.push(String::from("/link"));
+                    args.push(format!("/LIBPATH:{}", rt_dir.display()));
+                    args.push(String::from("coblang_rt.dll.lib"));
+                }
+            } else {
+                args.push(String::from("/c"));
+                args.push(format!("/Fo{}", spec.output));
+            }
+            args
+        }
+        CCompilerFlavor::PosixCc => {
+            let mut args = vec![String::from("-std=gnu17")];
+            if spec.shared {
+                args.push(String::from("-shared"));
+                args.push(String::from("-fPIC"));
+                if host_os == TargetOsFamily::MacOs {
+                    args.push(String::from("-Wl,-undefined,dynamic_lookup"));
+                }
+            } else {
+                args.push(String::from("-c"));
+            }
+            args.push(String::from("-I"));
+            args.push(include_dir.display().to_string());
+            for src in &spec.sources {
+                args.push(src.clone());
+            }
+            args.push(String::from("-o"));
+            args.push(spec.output.clone());
+            args
+        }
+    }
+}
+
+/// Compiles companion C source files inside `sandbox` using the configured C compiler (`clang`/`cc`/`cl.exe`).
 ///
 /// # Arguments
 ///
 /// * `spec` - C compilation step specification.
 /// * `sandbox` - Sandbox directory containing the `.c` sources.
-/// * `c_compiler` - C compiler executable path or name (e.g., `"clang"`).
+/// * `c_compiler` - C compiler executable path or name (e.g., `"clang"` or `"cl.exe"`).
 /// * `timeout_ms` - Timeout in milliseconds.
 /// * `test_id` - Test identifier used for error reporting.
 ///
@@ -198,25 +320,19 @@ pub fn compile_c_companion(
     timeout_ms: u64,
     test_id: &str,
 ) -> Result<Option<String>> {
-    let mut args = vec![String::from("-std=gnu17")];
-    if spec.shared {
-        args.push(String::from("-shared"));
-        args.push(String::from("-fPIC"));
-        #[cfg(target_os = "macos")]
-        args.push(String::from("-Wl,-undefined,dynamic_lookup"));
-    } else {
-        args.push(String::from("-c"));
-    }
-    args.push(String::from("-I"));
-    args.push(String::from(concat!(
+    let inc_dir = Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../crates/coblang-rt-abi/include"
-    )));
-    for src in &spec.sources {
-        args.push(src.clone());
-    }
-    args.push(String::from("-o"));
-    args.push(spec.output.clone());
+    ));
+    let flavor = detect_test_c_compiler_flavor(c_compiler);
+    let rt_dir = std::env::var_os("COBLANG_RT_LIB_DIR").map(std::path::PathBuf::from);
+    let args = build_c_companion_args(
+        spec,
+        flavor,
+        inc_dir,
+        rt_dir.as_deref(),
+        crate::HOST_OS_FAMILY,
+    );
 
     let out = run_command_with_timeout(
         &CommandSpec {
@@ -235,11 +351,13 @@ pub fn compile_c_companion(
         return Ok(Some(String::from("companion C compilation timed out")));
     }
     if out.exit_code != Some(0) {
+        let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
+        let combined = format!("{} {}", stdout.trim(), stderr.trim());
         return Ok(Some(format!(
             "companion C compilation failed (exit {:?}): {}",
             out.exit_code,
-            stderr.trim()
+            combined.trim()
         )));
     }
     Ok(None)
@@ -455,7 +573,18 @@ impl Vt100Screen {
 pub fn drain_nonblocking_pty(master: &mut File, vt: &mut Vt100Screen) -> bool {
     let mut buf = [0_u8; 4096];
     let mut read_any = false;
+    #[cfg(not(windows))]
     while let Ok(n) = master.read(&mut buf) {
+        let Some(slice) = buf.get(..n).filter(|s| !s.is_empty()) else {
+            break;
+        };
+        vt.feed(slice);
+        read_any = true;
+    }
+    #[cfg(windows)]
+    while coblang_dynload::win32_pipe_available_bytes(master) > 0
+        && let Ok(n) = master.read(&mut buf)
+    {
         let Some(slice) = buf.get(..n).filter(|s| !s.is_empty()) else {
             break;
         };
@@ -465,8 +594,8 @@ pub fn drain_nonblocking_pty(master: &mut File, vt: &mut Vt100Screen) -> bool {
     read_any
 }
 
-/// Spawns `spec` attached to a POSIX PTY (`25x80`) and drives interactive VT100 prompts until exit
-/// or wall-clock timeout.
+/// Spawns `spec` attached to a headless PTY (`25x80`, POSIX PTY on Unix or `ConPTY` on Windows)
+/// and drives interactive VT100 prompts until exit or wall-clock timeout.
 ///
 /// # Arguments
 ///
@@ -477,18 +606,38 @@ pub fn drain_nonblocking_pty(master: &mut File, vt: &mut Vt100Screen) -> bool {
 ///
 /// Returns [`CoblangError::RunnerExecution`] if PTY allocation or child spawning fails.
 fn run_pty_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result<ProcessOutput> {
-    let (mut master, slave_in) = open_raw_pty_pair(25, 80, test_id)?;
-    let slave_out = slave_in.try_clone()?;
+    #[cfg(unix)]
+    let (mut pty_in, mut pty_out, child_in, child_out, _conpty_guard) = {
+        let (master, slave_in) = coblang_scaffold_driver::open_raw_pty_pair(25, 80, test_id)?;
+        let master_out = master.try_clone()?;
+        let slave_out = slave_in.try_clone()?;
+        (
+            master,
+            master_out,
+            Stdio::from(slave_in),
+            Stdio::from(slave_out),
+            (),
+        )
+    };
+    #[cfg(windows)]
+    let (mut pty_in, mut pty_out, child_in, child_out, _conpty_guard) = {
+        let mut session = coblang_dynload::open_conpty_session(25, 80, test_id)?;
+        let host_in = session.host_input.try_clone()?;
+        let host_out = session.host_output.try_clone()?;
+        let c_in = Stdio::from(session.child_stdin.try_clone()?);
+        let c_out = Stdio::from(session.child_stdout.try_clone()?);
+        (host_in, host_out, c_in, c_out, session)
+    };
 
     let mut cmd = Command::new(spec.program);
     cmd.args(spec.args)
         .current_dir(spec.cwd)
-        .stdin(Stdio::from(slave_in))
-        .stdout(Stdio::from(slave_out))
+        .stdin(child_in)
+        .stdout(child_out)
         .stderr(Stdio::piped())
         .env("TERM", "xterm-256color")
-        .env("COBLANG_FAST_SLEEP", "1")
-        .process_group(0);
+        .env("COBLANG_FAST_SLEEP", "1");
+    configure_isolated_command(&mut cmd);
     for (k, v) in spec.env {
         cmd.env(k, v);
     }
@@ -501,9 +650,9 @@ fn run_pty_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
         ),
     })?;
 
-    let pgid = child.id();
+    let tree_guard = ProcessTreeGuard::attach(&child);
     if !spec.stdin_bytes.is_empty() {
-        let _ = master.write_all(spec.stdin_bytes);
+        let _ = pty_in.write_all(spec.stdin_bytes);
     }
 
     let child_stderr = child.stderr.take();
@@ -513,26 +662,35 @@ fn run_pty_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
         scope.spawn(move || {
             *err_ref = read_optional_pipe(child_stderr);
         });
-        poll_pty_child_until_done(&mut child, &mut master, pgid, spec.timeout_ms)
+        poll_pty_child_until_done(
+            &mut child,
+            &mut pty_in,
+            &mut pty_out,
+            &tree_guard,
+            spec.timeout_ms,
+        )
     });
     let (status, timed_out) = waited?;
+    let raw_code = status.code();
+    let signal = classify_process_crash_signal(raw_code, extract_unix_signal(status));
 
     Ok(ProcessOutput {
-        exit_code: status.code(),
-        signal: status.signal(),
+        exit_code: raw_code,
+        signal,
         timed_out,
         stdout: Vec::new(),
         stderr,
     })
 }
 
-/// Polls `child` and `master` until exit or `timeout_ms`, driving `Vt100Screen` operator replies.
+/// Polls `child` and PTY host handles until exit or `timeout_ms`, driving `Vt100Screen` operator replies.
 ///
 /// # Arguments
 ///
 /// * `child` - Spawned child process handle.
-/// * `master` - Non-blocking master PTY file.
-/// * `pgid` - Child process-group ID for timeout cleanup.
+/// * `pty_in` - Host PTY write handle delivering operator keystrokes.
+/// * `pty_out` - Non-blocking host PTY read handle capturing VT100 output.
+/// * `tree_guard` - [`ProcessTreeGuard`] for timeout process-tree termination.
 /// * `timeout_ms` - Maximum wall-clock runtime in milliseconds.
 ///
 /// # Errors
@@ -540,10 +698,11 @@ fn run_pty_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
 /// Propagates OS child process wait errors.
 fn poll_pty_child_until_done(
     child: &mut std::process::Child,
-    master: &mut File,
-    pgid: u32,
+    pty_in: &mut File,
+    pty_out: &mut File,
+    tree_guard: &ProcessTreeGuard,
     timeout_ms: u64,
-) -> Result<(std::process::ExitStatus, bool)> {
+) -> Result<(ExitStatus, bool)> {
     let mut vt = Vt100Screen::new();
     let mut did_timeout_pause = false;
     let mut idle_wait = Duration::from_millis(1500);
@@ -551,24 +710,23 @@ fn poll_pty_child_until_done(
     let deadline = last_activity + Duration::from_millis(timeout_ms);
 
     loop {
-        if drain_nonblocking_pty(master, &mut vt) {
+        if drain_nonblocking_pty(pty_out, &mut vt) {
             idle_wait = Duration::from_millis(25);
             last_activity = Instant::now();
         }
         if let Some(done) = child.try_wait()? {
-            let _ = drain_nonblocking_pty(master, &mut vt);
+            let _ = drain_nonblocking_pty(pty_out, &mut vt);
             return Ok((done, false));
         }
         let now = Instant::now();
         if now >= deadline {
-            kill_process_group(pgid);
-            let _ = child.kill();
+            tree_guard.kill_tree(child);
             let done = child.wait()?;
             return Ok((done, true));
         }
         if now.duration_since(last_activity) >= idle_wait {
             if let Some(reply) = vt.next_operator_input(&mut did_timeout_pause) {
-                let _ = master.write_all(reply);
+                let _ = pty_in.write_all(reply);
                 idle_wait = Duration::from_millis(25);
             } else {
                 idle_wait = Duration::from_millis(1100);

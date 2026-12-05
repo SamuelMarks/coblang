@@ -1334,11 +1334,27 @@ unsafe fn handle_m13_mem_canary_check(src_file: &str, line_num: i32) -> i32 {
     0
 }
 
-/// Probes whether `[addr, addr + len)` is mapped and readable in the current process address space
-/// without risking a nested `SIGSEGV` (`0152`).
+/// Checks whether Win32 `MEMORY_BASIC_INFORMATION` `(state, protect)` flags allow safe byte reads.
 ///
-/// Uses a non-blocking POSIX pipe so the kernel's `write(2)` `copyin` validates each touched memory
-/// page and returns `-1` (`EFAULT`) cleanly on unmapped addresses.
+/// # Arguments
+///
+/// * `state` - `MEMORY_BASIC_INFORMATION::State` (`MEM_COMMIT = 0x1000`).
+/// * `protect` - `MEMORY_BASIC_INFORMATION::Protect` (`PAGE_*` bitmask).
+#[must_use]
+pub const fn is_win32_mbi_readable(state: u32, protect: u32) -> bool {
+    /// `MEM_COMMIT` (`0x1000`).
+    const MEM_COMMIT: u32 = 0x1000;
+    /// `PAGE_NOACCESS | PAGE_GUARD` (`0x01 | 0x100`).
+    const UNREADABLE_FLAGS: u32 = 0x0101;
+    /// `PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY`.
+    const READABLE_FLAGS: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
+    state == MEM_COMMIT && (protect & UNREADABLE_FLAGS) == 0 && (protect & READABLE_FLAGS) != 0
+}
+
+/// Probes whether `[addr, addr + len)` is mapped and readable in the current process address space
+/// without risking a nested `SIGSEGV` / SEH fault (`0152`).
+///
+/// Uses a non-blocking POSIX pipe on Unix (`EFAULT`) and `VirtualQuery` region walking on Windows.
 ///
 /// # Arguments
 ///
@@ -1346,6 +1362,30 @@ unsafe fn handle_m13_mem_canary_check(src_file: &str, line_num: i32) -> i32 {
 /// * `len` - Byte span to validate.
 #[must_use]
 pub fn is_readable_memory_range(addr: usize, len: usize) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    if len == 0 {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        is_readable_memory_range_unix(addr, len)
+    }
+    #[cfg(windows)]
+    {
+        is_readable_memory_range_windows(addr, len)
+    }
+}
+
+#[cfg(unix)]
+/// Kernel-assisted `pipe` + `write` (`EFAULT`) memory probe on Unix.
+///
+/// # Arguments
+///
+/// * `addr` - Non-zero starting virtual address.
+/// * `len` - Positive byte length.
+fn is_readable_memory_range_unix(addr: usize, len: usize) -> bool {
     /// Cached `(read_fd, write_fd)` pipe pair used for safe kernel-assisted `EFAULT` page probes.
     static PROBE_PIPE: OnceLock<Mutex<(i32, i32)>> = OnceLock::new();
 
@@ -1378,12 +1418,6 @@ pub fn is_readable_memory_range(addr: usize, len: usize) -> bool {
         fn write(fd: i32, buf: *const core::ffi::c_void, count: usize) -> isize;
     }
 
-    if addr == 0 {
-        return false;
-    }
-    if len == 0 {
-        return true;
-    }
     let mtx = PROBE_PIPE.get_or_init(|| {
         let mut fds = [-1_i32; 2];
         #[expect(unsafe_code, reason = "Creates process-lifetime 2-fd probe pipe.")]
@@ -1424,6 +1458,96 @@ pub fn is_readable_memory_range(addr: usize, len: usize) -> bool {
         }
         let next_page = (cur | 4095).saturating_add(1);
         cur = if next_page > last { last } else { next_page };
+    }
+    true
+}
+
+#[cfg(windows)]
+/// Non-faulting `VirtualQuery` region-walking memory probe on Windows.
+///
+/// # Arguments
+///
+/// * `addr` - Non-zero starting virtual address.
+/// * `len` - Positive byte length.
+fn is_readable_memory_range_windows(addr: usize, len: usize) -> bool {
+    /// Win32 64-bit `MEMORY_BASIC_INFORMATION` layout (`48` bytes on `x64` and `ARM64`).
+    #[repr(C)]
+    struct Win32MemoryBasicInfo {
+        /// Page-aligned region base address.
+        base_address: usize,
+        /// Original `VirtualAlloc` base address.
+        allocation_base: usize,
+        /// Initial protection flags.
+        allocation_protect: u32,
+        /// Partition ID.
+        partition_id: u16,
+        /// Region byte size.
+        region_size: usize,
+        /// `MEM_COMMIT` / `MEM_RESERVE` / `MEM_FREE`.
+        state: u32,
+        /// Current `PAGE_*` protection flags.
+        protect: u32,
+        /// `MEM_IMAGE` / `MEM_MAPPED` / `MEM_PRIVATE`.
+        mem_type: u32,
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited `kernel32!VirtualQuery` declaration for non-faulting virtual memory inspection."
+    )]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// Queries page-state and protection metadata for the region containing `lpAddress`.
+        ///
+        /// # Arguments
+        ///
+        /// * `lpAddress` - Virtual address to query.
+        /// * `lpBuffer` - Output `MEMORY_BASIC_INFORMATION` buffer.
+        /// * `dwLength` - Byte size of `lpBuffer`.
+        fn VirtualQuery(
+            lpAddress: *const core::ffi::c_void,
+            lpBuffer: *mut Win32MemoryBasicInfo,
+            dwLength: usize,
+        ) -> usize;
+    }
+
+    let Some(end_excl) = addr.checked_add(len) else {
+        return false;
+    };
+    let mut cur = addr;
+    while cur < end_excl {
+        let mut mbi = Win32MemoryBasicInfo {
+            base_address: 0,
+            allocation_base: 0,
+            allocation_protect: 0,
+            partition_id: 0,
+            region_size: 0,
+            state: 0,
+            protect: 0,
+            mem_type: 0,
+        };
+        #[expect(
+            unsafe_code,
+            reason = "Audited `VirtualQuery` call into stack-allocated `Win32MemoryBasicInfo`."
+        )]
+        // SAFETY: `mbi` is a valid aligned stack buffer passed with its exact `size_of` byte length.
+        let queried = unsafe {
+            VirtualQuery(
+                std::ptr::with_exposed_provenance(cur),
+                &raw mut mbi,
+                core::mem::size_of::<Win32MemoryBasicInfo>(),
+            )
+        };
+        if queried == 0 || !is_win32_mbi_readable(mbi.state, mbi.protect) {
+            return false;
+        }
+        let Some(region_end) = mbi.base_address.checked_add(mbi.region_size) else {
+            return true;
+        };
+        if region_end <= cur {
+            return false;
+        }
+        cur = region_end;
     }
     true
 }

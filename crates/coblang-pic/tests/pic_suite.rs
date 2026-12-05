@@ -2117,3 +2117,48 @@ fn ebcdic_numeric_edited_and_national_literal_targets_coverage() -> Result<()> {
     assert_eq!(format_field_for_display(b"12-", &sep_trail_desc)?, b"12-");
     Ok(())
 }
+
+/// Verifies 32-byte chunked SIMD-friendly `count_byte_chunked_32` and `replace_byte_chunked_32` across chunks and remainders.
+#[test]
+fn chunked_32_byte_inspect_count_and_replace_coverage() {
+    use coblang_pic::{count_byte_chunked_32, replace_byte_chunked_32};
+
+    let mut data = vec![b'.'; 70];
+    for idx in [0_usize, 15, 31, 32, 63, 64, 69] {
+        if let Some(slot) = data.get_mut(idx) {
+            *slot = b'X';
+        }
+    }
+    assert_eq!(count_byte_chunked_32(&data, b'X'), 7);
+    assert_eq!(count_byte_chunked_32(&data, b'Z'), 0);
+
+    replace_byte_chunked_32(&mut data, b'X', b'!');
+    assert_eq!(count_byte_chunked_32(&data, b'X'), 0);
+    assert_eq!(count_byte_chunked_32(&data, b'!'), 7);
+
+    let mut lead_delta = [0_i64; 1];
+    coblang_pic::execute_inspect_tallying(
+        &data,
+        None,
+        &[coblang_pic::InspectTallyClause {
+            counter_slot: 0,
+            kind: coblang_pic::InspectMatchKind::Leading,
+            pattern: coblang_pic::InspectOperand::FigurativeByte(b'!'),
+            window: coblang_pic::InspectWindowSpec::default(),
+        }],
+        &mut lead_delta,
+    );
+    assert_eq!(lead_delta, [1]);
+
+    coblang_pic::execute_inspect_replacing(
+        &mut data,
+        None,
+        &[coblang_pic::InspectReplaceClause {
+            kind: coblang_pic::InspectMatchKind::Leading,
+            pattern: coblang_pic::InspectOperand::FigurativeByte(b'!'),
+            by: coblang_pic::InspectOperand::FigurativeByte(b'*'),
+            window: coblang_pic::InspectWindowSpec::default(),
+        }],
+    );
+    assert_eq!(data.first().copied(), Some(b'*'));
+}

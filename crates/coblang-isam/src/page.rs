@@ -2119,6 +2119,13 @@ impl DiskPageIo {
         if writable == DiskAccessPerm::ReadWrite {
             opts.write(true);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            /// `FILE_FLAG_RANDOM_ACCESS` (`0x1000_0000`) for B+Tree page I/O.
+            const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+            opts.custom_flags(FILE_FLAG_RANDOM_ACCESS);
+        }
         let file = opts.open(path)?;
         Ok(Self {
             path_label: path.display().to_string(),
@@ -2136,12 +2143,16 @@ impl DiskPageIo {
     ///
     /// Returns [`CoblangError::Io`] if creating or truncating `path` fails.
     pub fn create_truncated(path: &Path) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            /// `FILE_FLAG_RANDOM_ACCESS` (`0x1000_0000`) for B+Tree page I/O.
+            const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+            opts.custom_flags(FILE_FLAG_RANDOM_ACCESS);
+        }
+        let file = opts.open(path)?;
         Ok(Self {
             path_label: path.display().to_string(),
             file,

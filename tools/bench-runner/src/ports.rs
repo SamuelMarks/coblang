@@ -1,13 +1,12 @@
 //! Hexagonal filesystem, subprocess, and binary-discovery ports for `coblang-bench`.
 
 use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use coblang_common::{CoblangError, Result};
+use coblang_common::{CoblangError, Result, TargetOsFamily};
+use coblang_dynload::{ProcessTreeGuard, configure_isolated_command};
 
 use crate::domain::BenchmarkTimeoutMs;
 
@@ -218,10 +217,25 @@ impl BenchmarkFsPort for StdBenchmarkFs {
         let Ok(meta) = std::fs::metadata(path) else {
             return ExecutablePresence::MissingOrNonExecutable;
         };
-        if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
-            ExecutablePresence::Executable
-        } else {
-            ExecutablePresence::MissingOrNonExecutable
+        if !meta.is_file() {
+            return ExecutablePresence::MissingOrNonExecutable;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if (meta.permissions().mode() & 0o111) != 0 {
+                ExecutablePresence::Executable
+            } else {
+                ExecutablePresence::MissingOrNonExecutable
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if is_windows_executable_extension(path) {
+                ExecutablePresence::Executable
+            } else {
+                ExecutablePresence::MissingOrNonExecutable
+            }
         }
     }
 
@@ -256,6 +270,42 @@ pub fn is_cobol_source_extension(path: &Path) -> bool {
     )
 }
 
+/// Returns `true` when `path` carries a standard Windows executable extension (`.exe`, `.cmd`, `.bat`, `.com`).
+///
+/// # Arguments
+///
+/// * `path` - Candidate filesystem path.
+#[must_use]
+pub fn is_windows_executable_extension(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("exe")
+        || ext.eq_ignore_ascii_case("cmd")
+        || ext.eq_ignore_ascii_case("bat")
+        || ext.eq_ignore_ascii_case("com")
+}
+
+/// Returns the ordered list of candidate executable filenames to probe for `default_name` on `host_os`.
+///
+/// # Arguments
+///
+/// * `default_name` - Logical executable name (e.g. `"coblang"` or `"hyperfine"`).
+/// * `host_os` - Target [`TargetOsFamily`].
+#[must_use]
+pub fn candidate_tool_filenames(default_name: &str, host_os: TargetOsFamily) -> Vec<String> {
+    if host_os == TargetOsFamily::Windows && Path::new(default_name).extension().is_none() {
+        vec![
+            format!("{default_name}.exe"),
+            format!("{default_name}.cmd"),
+            format!("{default_name}.bat"),
+            default_name.to_owned(),
+        ]
+    } else {
+        vec![default_name.to_owned()]
+    }
+}
+
 /// Production [`BenchmarkProcessPort`] backed by `std::process::Command` with Unix PGID isolation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StdBenchmarkProcessRunner;
@@ -273,8 +323,8 @@ impl BenchmarkProcessPort for StdBenchmarkProcessRunner {
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
+            .stderr(Stdio::piped());
+        configure_isolated_command(&mut cmd);
         for (key, val) in &spec.env {
             cmd.env(key, val);
         }
@@ -286,7 +336,7 @@ impl BenchmarkProcessPort for StdBenchmarkProcessRunner {
             });
         };
 
-        let pgid = child.id();
+        let tree_guard = ProcessTreeGuard::attach(&child);
         let child_out = child.stdout.take();
         let child_err = child.stderr.take();
         let mut stdout = Vec::new();
@@ -308,13 +358,7 @@ impl BenchmarkProcessPort for StdBenchmarkProcessRunner {
                     return (done.code(), ProcessTimeoutState::CompletedWithinLimit);
                 }
                 if Instant::now() >= deadline {
-                    let target = format!("-{pgid}");
-                    let _ = Command::new("/bin/kill")
-                        .args(["-KILL", &target])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                    let _ = child.kill();
+                    tree_guard.kill_tree(&mut child);
                     let code = child.wait().ok().and_then(|s| s.code());
                     return (code, ProcessTimeoutState::TimedOut);
                 }
@@ -412,6 +456,24 @@ impl ToolSearchEnv {
             .map(|(_, v)| v.as_str())
     }
 
+    /// Looks up `key` in `self.ambient_env` (exact match on Unix, ASCII case-insensitive on Windows).
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - Environment variable name.
+    /// * `host_os` - Target [`TargetOsFamily`].
+    #[must_use]
+    pub fn get_env_for_os(&self, key: &str, host_os: TargetOsFamily) -> Option<&str> {
+        if host_os == TargetOsFamily::Windows {
+            self.ambient_env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                .map(|(_, v)| v.as_str())
+        } else {
+            self.get_env(key)
+        }
+    }
+
     /// Resolves a required tool binary from an explicit override, `sibling_bin_dir`, or `path_dirs`.
     ///
     /// # Arguments
@@ -431,6 +493,30 @@ impl ToolSearchEnv {
         explicit: Option<&Path>,
         fs: &dyn BenchmarkFsPort,
     ) -> Result<PathBuf> {
+        self.resolve_binary_for_os(role, default_name, explicit, fs, crate::HOST_OS_FAMILY)
+    }
+
+    /// Resolves a required tool binary parameterized by `host_os` (`PATHEXT` `.exe`/`.cmd`/`.bat` probing on Windows).
+    ///
+    /// # Arguments
+    ///
+    /// * `role` - Logical tool name reported in [`CoblangError::BenchmarkToolMissing`].
+    /// * `default_name` - Default executable filename searched when `explicit` is `None`.
+    /// * `explicit` - Optional user-supplied path override.
+    /// * `fs` - [`BenchmarkFsPort`] used to verify executable file presence.
+    /// * `host_os` - Target [`TargetOsFamily`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::BenchmarkToolMissing`] if no executable matching the request exists.
+    pub fn resolve_binary_for_os(
+        &self,
+        role: &str,
+        default_name: &str,
+        explicit: Option<&Path>,
+        fs: &dyn BenchmarkFsPort,
+        host_os: TargetOsFamily,
+    ) -> Result<PathBuf> {
         if let Some(ov) = explicit {
             if fs.check_executable(ov) == ExecutablePresence::Executable {
                 return Ok(ov.to_path_buf());
@@ -444,17 +530,22 @@ impl ToolSearchEnv {
             });
         }
 
+        let names = candidate_tool_filenames(default_name, host_os);
         if let Some(sib) = &self.sibling_bin_dir {
-            let direct = sib.join(default_name);
-            if fs.check_executable(&direct) == ExecutablePresence::Executable {
-                return Ok(direct);
+            for cand_name in &names {
+                let direct = sib.join(cand_name);
+                if fs.check_executable(&direct) == ExecutablePresence::Executable {
+                    return Ok(direct);
+                }
             }
         }
 
         for dir in &self.path_dirs {
-            let candidate = dir.join(default_name);
-            if fs.check_executable(&candidate) == ExecutablePresence::Executable {
-                return Ok(candidate);
+            for cand_name in &names {
+                let candidate = dir.join(cand_name);
+                if fs.check_executable(&candidate) == ExecutablePresence::Executable {
+                    return Ok(candidate);
+                }
             }
         }
 

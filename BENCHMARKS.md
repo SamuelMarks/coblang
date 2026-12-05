@@ -14,9 +14,12 @@ This document tracks reproducible compile-time, run-time, resident memory (Peak 
 Re-running the benchmark suite requires [`hyperfine`](https://github.com/sharkdp/hyperfine) (`>= 1.18`, `2.0+` recommended for kernel Peak RSS telemetry) and at least one GNU COBOL compiler (`cobc` and/or `gcobol`) on `PATH`:
 
 ```sh
-# Build release-optimized `coblang`, `libcoblang_rt`, and `coblang-bench`, verify exact stdout
-# parity against installed GNU COBOL compilers, measure compile/run metrics, and update ONLY the table below:
+# Unix (Linux / macOS): build release-optimized `coblang`, `libcoblang_rt`, and `coblang-bench`,
+# verify exact stdout parity against installed GNU COBOL compilers, and update ONLY the table below:
 ./benchmarks/run_benchmarks.sh
+
+# Windows PowerShell / cross-platform Python (MSVC x64 & ARM64):
+python benchmarks/run_benchmarks.py --cobc-mode auto --gcobol-mode auto
 
 # Customize warmup/sample counts or filter to a single workload substring:
 ./benchmarks/run_benchmarks.sh --warmup 3 --runs 10
@@ -24,6 +27,9 @@ Re-running the benchmark suite requires [`hyperfine`](https://github.com/sharkdp
 
 # Require BOTH `cobc` and `gcobol` (e.g. on Linux CI hosts with GCC 15/16 `gcobol` + GnuCOBOL `cobc`):
 ./benchmarks/run_benchmarks.sh --cobc-mode required --gcobol-mode required
+
+# Build a PGO-optimized compiler + runtime before benchmarking (`llvm-profdata` 3-stage pipeline):
+python3 scripts/build_pgo.py --locked
 
 # Or invoke via `coblang-test benchmark`:
 cargo run --release -p coblang-test-runner --bin coblang-test -- benchmark --warmup 1 --runs 5
@@ -34,13 +40,14 @@ cargo run --release -p coblang-test-runner --bin coblang-test -- benchmark --war
 
 ### Measurement Methodology
 
-1. **Release-Profile Compiler & Runtime**: Both `coblang` (`coblang-scaffold-driver`) and the pure-Rust runtime (`libcoblang_rt` from `coblang-rt-abi`) are compiled with `cargo build --release --locked` and linked via `COBLANG_RT_LIB_DIR` before timing begins.
-2. **Differential Behavioral Gate**: Inside an isolated per-benchmark sandbox (`target/benchmarks-work/<stem>/`), every `.cob` workload is compiled and executed once under `coblang -x -free -O2`, `coblang -x -free -O3`, and every active GNU COBOL compiler (`cobc -x -free -O2`, `gcobol -ffree-form -O2`). Any non-zero exit code or byte-level `stdout` divergence aborts the benchmark run immediately with `CoblangError::BenchmarkParityMismatch`.
-3. **Metrics Reported**:
+1. **Release-Profile Compiler & Runtime (`ThinLTO` / `PGO`)**: Both `coblang` (`coblang-scaffold-driver`) and the pure-Rust runtime (`libcoblang_rt` / `coblang_rt.dll` from `coblang-rt-abi`) are compiled with `cargo build --release --locked` (`lto = "thin"`, `codegen-units = 1`, optionally PGO-trained via `scripts/build_pgo.py`) and linked via `COBLANG_RT_LIB_DIR` (with `rt_dir` prepended to `PATH` and MSVC SDK environment variables forwarded on Windows).
+2. **Zero-Shell-Jitter `hyperfine --shell=none` Timing**: `coblang-bench` invokes `hyperfine --shell=none` directly on compiled `.exe` / Mach-O / ELF binaries inside Win32 `JobObject` / POSIX process-group sandboxes, eliminating `cmd.exe` and `/bin/sh` process-spawn jitter across Windows MSVC, Linux, and macOS.
+3. **Differential Behavioral Gate**: Inside an isolated per-benchmark sandbox (`target/benchmarks-work/<stem>/`), every `.cob` workload is compiled and executed once under `coblang -x -free -O2`, `coblang -x -free -O3`, and every active GNU COBOL compiler (`cobc -x -free -O2`, `gcobol -ffree-form -O2`). Any non-zero exit code or byte-level `stdout` divergence aborts the benchmark run immediately with `CoblangError::BenchmarkParityMismatch`.
+4. **Metrics Reported**:
    - **Run**: Native executable wall-clock `median ± σ` in milliseconds, plus relative speed ratios `coblang / cobc` and `coblang / gcobol` (`< 1.00x` = **`coblang` is faster**; `> 1.00x` = `coblang` is slower).
    - **Compile Warm**: Single-unit compile + link wall-clock median (`cobc / gcobol / -O2 / -O3`).
-   - **Peak RSS**: Median kernel maximum resident set size during execution (`MiB`).
-   - **Binary Size**: Linked Mach-O/ELF native executable size (`KiB`).
+   - **Peak RSS**: Median kernel maximum resident set / Windows Peak Working Set size during execution (`MiB`).
+   - **Binary Size**: Linked PE/COFF (`.exe`), Mach-O, or ELF native executable size (`KiB`).
 
 ---
 

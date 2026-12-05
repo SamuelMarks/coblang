@@ -171,6 +171,27 @@ pub fn execute_single_test(
     config: &RunnerConfig,
     slot: usize,
 ) -> Result<TestExecutionRecord> {
+    execute_single_test_with_at_cache(manifest, config, slot, None)
+}
+
+/// Executes a single [`TestManifest`] inside its own isolated sandbox directory with an optional `.at` cache root override.
+///
+/// # Arguments
+///
+/// * `manifest` - Declarative test manifest to execute.
+/// * `config` - Runner configuration.
+/// * `slot` - Unique numeric index disambiguating sandbox folder names.
+/// * `at_cache_override` - Optional explicit `.upstream-cache/gnucobol` directory for testing.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if filesystem sandbox operations or process spawning fail.
+pub fn execute_single_test_with_at_cache(
+    manifest: &TestManifest,
+    config: &RunnerConfig,
+    slot: usize,
+    at_cache_override: Option<&Path>,
+) -> Result<TestExecutionRecord> {
     if let Some(reason) = &manifest.skip_reason {
         return Ok(TestExecutionRecord {
             id: manifest.id.clone(),
@@ -212,21 +233,25 @@ pub fn execute_single_test(
     }
     std::fs::create_dir_all(&sandbox)?;
 
-    let (outcome, detail) =
-        match crate::shell_driver::try_execute_shell_driver(manifest, config, &sandbox, None)? {
-            crate::shell_driver::ShellDriverOutcome::Skipped(reason) => (TestOutcome::Skip, reason),
-            crate::shell_driver::ShellDriverOutcome::Completed(disp) => {
-                classify_disposition(disp, manifest.xfail_reason.as_deref(), &config.backend)
-            }
-            crate::shell_driver::ShellDriverOutcome::NotApplicable => {
-                let disposition = run_torture_iterations(manifest, config, &sandbox)?;
-                classify_disposition(
-                    disposition,
-                    manifest.xfail_reason.as_deref(),
-                    &config.backend,
-                )
-            }
-        };
+    let (outcome, detail) = match crate::shell_driver::try_execute_shell_driver(
+        manifest,
+        config,
+        &sandbox,
+        at_cache_override,
+    )? {
+        crate::shell_driver::ShellDriverOutcome::Skipped(reason) => (TestOutcome::Skip, reason),
+        crate::shell_driver::ShellDriverOutcome::Completed(disp) => {
+            classify_disposition(disp, manifest.xfail_reason.as_deref(), &config.backend)
+        }
+        crate::shell_driver::ShellDriverOutcome::NotApplicable => {
+            let disposition = run_torture_iterations(manifest, config, &sandbox)?;
+            classify_disposition(
+                disposition,
+                manifest.xfail_reason.as_deref(),
+                &config.backend,
+            )
+        }
+    };
 
     if !(outcome == TestOutcome::Fail
         && config.sandbox_retention == SandboxRetention::PreserveOnFailure)

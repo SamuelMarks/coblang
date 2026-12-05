@@ -38,6 +38,15 @@ pub mod ports;
 /// Differential behavioral parity gate and `hyperfine` orchestration engine.
 pub mod runner;
 
+/// Compile-time [`coblang_common::TargetOsFamily`] of the active benchmark runner host.
+#[cfg(windows)]
+pub(crate) const HOST_OS_FAMILY: coblang_common::TargetOsFamily =
+    coblang_common::TargetOsFamily::Windows;
+/// Compile-time [`coblang_common::TargetOsFamily`] of the active benchmark runner host.
+#[cfg(not(windows))]
+pub(crate) const HOST_OS_FAMILY: coblang_common::TargetOsFamily =
+    coblang_common::TargetOsFamily::Linux;
+
 /// Process entry point invoked by the `coblang-bench` CLI binary.
 pub fn cli_main_env() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

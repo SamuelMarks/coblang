@@ -631,3 +631,55 @@ impl SpeedupRatioCeiling {
         !observed_ratio.is_finite() || observed_ratio > self.0
     }
 }
+
+/// Validated thread stack reserve size (`65_536..=1_073_741_824` bytes) for PE/COFF executables.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StackReserveBytes(
+    /// Validated stack reserve byte count in `64 KiB ..= 1 GiB`.
+    u64,
+);
+
+impl StackReserveBytes {
+    /// Minimum allowed PE stack reserve (`64 KiB` = `65_536` bytes).
+    pub const MIN_BYTES: u64 = 65_536;
+
+    /// Maximum allowed PE stack reserve (`1 GiB` = `1_073_741_824` bytes).
+    pub const MAX_BYTES: u64 = 1_073_741_824;
+
+    /// Default `8 MiB` (`8_388_608` bytes) PE stack reserve matching Unix default main-thread stack size.
+    pub const DEFAULT_8_MIB: Self = Self(8_388_608);
+
+    /// Validates and constructs a [`StackReserveBytes`] value in `64 KiB ..= 1 GiB`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Requested main-thread stack reserve size in bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `bytes` lies outside `65_536..=1_073_741_824`.
+    pub fn try_new(bytes: u64) -> Result<Self> {
+        if (Self::MIN_BYTES..=Self::MAX_BYTES).contains(&bytes) {
+            Ok(Self(bytes))
+        } else {
+            Err(CoblangError::InvalidDomainValue {
+                domain_type: "StackReserveBytes",
+                value: bytes.to_string(),
+                reason: String::from("PE stack reserve must be in 65536..=1073741824 bytes"),
+            })
+        }
+    }
+
+    /// Returns the validated stack reserve byte count.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Formats the MSVC `/STACK:<bytes>` linker argument string.
+    #[must_use]
+    pub fn to_msvc_link_arg(self) -> String {
+        format!("/STACK:{}", self.0)
+    }
+}
