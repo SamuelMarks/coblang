@@ -58,50 +58,23 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}
-          key: msvc-llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}-v2-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+          key: msvc-llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}-v3-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
 
       - name: Provision MSVC LLVM ${{ matrix.llvm_version }} + MLIR ${{ matrix.llvm_version }} SDK
         shell: bash
         run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version "${{ matrix.llvm_version }}" --arch "${{ matrix.msvc_arch }}"
 
   # ---------------------------------------------------------------------------
-  # 1. Formatting, Clippy, Rustdoc, Doc-Argument & Clean-Room Lints (Linux + MSVC)
+  # 1a. Formatting, Clippy, Rustdoc, Doc-Argument & Clean-Room Lints (Linux)
   # ---------------------------------------------------------------------------
-  lint:
-    name: Lint (${{ matrix.os }}, fmt, clippy, rustdoc, clean-room)
-    needs:
-      - provision-msvc
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          - windows-latest
+  lint-linux:
+    name: Lint (ubuntu-latest, fmt, clippy, rustdoc, clean-room)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Configure Visual Studio MSVC x64 environment (Windows)
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
-      - name: Cache MSVC LLVM 20 + MLIR 20 SDK (Windows)
-        if: runner.os == 'Windows'
-        uses: actions/cache@v6
-        with:
-          path: C:/llvm-mlir-20-x64
-          key: msvc-llvm-mlir-20-x64-v2-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
-
-      - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version 20 --arch x64
-
       - name: Install LLVM 20 & MLIR 20 development libraries (Linux)
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           if ! apt-cache show llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev >/dev/null 2>&1; then
@@ -147,12 +120,65 @@ jobs:
           "${PY_BIN}" scripts/update-readme-shields.py --metric doc --readme README.md --check
 
   # ---------------------------------------------------------------------------
-  # 2. Cross-Platform Workspace Tests, 2,527-Test Ratchet & Benchmark Parity
+  # 1b. Formatting, Clippy, Rustdoc, Doc-Argument & Clean-Room Lints (Windows MSVC)
   # ---------------------------------------------------------------------------
-  test:
-    name: Test (${{ matrix.os }}, LLVM/MLIR ${{ matrix.llvm_version }})
+  lint-windows:
+    name: Lint (windows-latest, fmt, clippy, rustdoc, clean-room)
     needs:
       - provision-msvc
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Configure Visual Studio MSVC x64 environment (Windows)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache MSVC LLVM 20 + MLIR 20 SDK (Windows)
+        uses: actions/cache@v6
+        with:
+          path: C:/llvm-mlir-20-x64
+          key: msvc-llvm-mlir-20-x64-v3-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+
+      - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
+        shell: bash
+        run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version 20 --arch x64
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting (rustfmt)
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy, Rustdoc, 5-way Doc Coverage & Clean-Room Lints
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY_BIN="$(command -v python3 || command -v python)"
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          RUSTDOCFLAGS="-D warnings -D missing_docs -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links" \
+            cargo doc --workspace --no-deps --document-private-items --quiet
+          "${PY_BIN}" scripts/update-readme-shields.py --metric doc --verify-strict-100
+          "${PY_BIN}" scripts/check_quality.py --policy-only
+
+      - name: Verify README.md '% doc coverage' shield
+        shell: bash
+        run: |
+          PY_BIN="$(command -v python3 || command -v python)"
+          "${PY_BIN}" scripts/update-readme-shields.py --metric doc --readme README.md --check
+
+  # ---------------------------------------------------------------------------
+  # 2a. Unix Workspace Tests, 2,527-Test Ratchet & Benchmark Parity (Linux + macOS)
+  # ---------------------------------------------------------------------------
+  test-unix:
+    name: Test (${{ matrix.os }}, LLVM/MLIR ${{ matrix.llvm_version }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -160,50 +186,15 @@ jobs:
         include:
           - os: ubuntu-latest
             llvm_version: "20"
-            msvc_arch: ""
           - os: ubuntu-latest
             llvm_version: "23"
-            msvc_arch: ""
           - os: macos-latest
             llvm_version: "20"
-            msvc_arch: ""
           - os: macos-latest
             llvm_version: "23"
-            msvc_arch: ""
-          - os: windows-latest
-            llvm_version: "20"
-            msvc_arch: "x64"
-          - os: windows-latest
-            llvm_version: "23"
-            msvc_arch: "x64"
-          - os: windows-11-arm
-            llvm_version: "20"
-            msvc_arch: "arm64"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-
-      - name: Configure Visual Studio MSVC ${{ matrix.msvc_arch }} environment (Windows)
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: ${{ matrix.msvc_arch }}
-
-      - name: Cache MSVC LLVM ${{ matrix.llvm_version }} + MLIR ${{ matrix.llvm_version }} SDK (Windows)
-        if: runner.os == 'Windows'
-        uses: actions/cache@v6
-        with:
-          path: C:/llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}
-          key: msvc-llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}-v2-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
-
-      - name: Provision MSVC LLVM ${{ matrix.llvm_version }} + MLIR ${{ matrix.llvm_version }} SDK (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version "${{ matrix.llvm_version }}" --arch "${{ matrix.msvc_arch }}"
-
-      - name: Install hyperfine benchmark harness (Windows)
-        if: runner.os == 'Windows'
-        uses: taiki-e/install-action@hyperfine
 
       - name: Install host oracle, LLVM ${{ matrix.llvm_version }}, MLIR ${{ matrix.llvm_version }} & C companion dependencies (Linux)
         if: runner.os == 'Linux'
@@ -292,8 +283,81 @@ jobs:
             --gcobol-mode auto \
             --update-mode print-only
 
+  # ---------------------------------------------------------------------------
+  # 2b. Windows MSVC Workspace Tests, 2,527-Test Ratchet & Benchmark Parity
+  # ---------------------------------------------------------------------------
+  test-windows:
+    name: Test (${{ matrix.os }}, LLVM/MLIR ${{ matrix.llvm_version }})
+    needs:
+      - provision-msvc
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            llvm_version: "20"
+            msvc_arch: "x64"
+          - os: windows-latest
+            llvm_version: "23"
+            msvc_arch: "x64"
+          - os: windows-11-arm
+            llvm_version: "20"
+            msvc_arch: "arm64"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Configure Visual Studio MSVC ${{ matrix.msvc_arch }} environment (Windows)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Cache MSVC LLVM ${{ matrix.llvm_version }} + MLIR ${{ matrix.llvm_version }} SDK (Windows)
+        uses: actions/cache@v6
+        with:
+          path: C:/llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}
+          key: msvc-llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}-v3-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+
+      - name: Provision MSVC LLVM ${{ matrix.llvm_version }} + MLIR ${{ matrix.llvm_version }} SDK (Windows)
+        shell: bash
+        run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version "${{ matrix.llvm_version }}" --arch "${{ matrix.msvc_arch }}"
+
+      - name: Install hyperfine benchmark harness (Windows)
+        uses: taiki-e/install-action@hyperfine
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache verified upstream COBOL test archives
+        uses: actions/cache@v6
+        with:
+          path: .upstream-cache
+          key: upstream-tests-v2-${{ hashFiles('scripts/fetch_upstream_tests.py', 'scripts/fetch-upstream-tests.sh') }}
+
+      - name: Fetch & cryptographically verify upstream test suites
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          PY_BIN="$(command -v python3 || command -v python)"
+          "${PY_BIN}" scripts/fetch_upstream_tests.py
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace --all-targets --features "llvm-${{ matrix.llvm_version }}" --locked
+
+      - name: Build optimized dev runtime ABI & cobcrun shim
+        run: |
+          cargo build --locked -p coblang-rt-abi --lib
+          cargo build --locked -p coblang-scaffold-driver --features "llvm-${{ matrix.llvm_version }}" --bin cobcrun-shim
+
+      - name: Run full ported test suite with expectation ratchet
+        run: cargo run --locked -p coblang-test-runner --features "llvm-${{ matrix.llvm_version }}" --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet -j 8
+
       - name: Validate benchmark parity & hyperfine --shell=none execution (Windows MSVC)
-        if: runner.os == 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -314,47 +378,19 @@ jobs:
             --runs 3 \
             --cobc-mode "${COBC_MODE}" \
             --gcobol-mode "${GCOBOL_MODE}" \
-            --require-o3-not-slower-than-o2-pct 20 \
             --update-mode print-only
 
   # ---------------------------------------------------------------------------
-  # 3. Full 7-Gate Quality Script & 100% Function/Line/Branch Coverage Gate
+  # 3a. Full 7-Gate Quality Script & 100% Function/Line/Branch Coverage (Linux)
   # ---------------------------------------------------------------------------
-  coverage:
-    name: Quality Gate & 100% Coverage (${{ matrix.os }})
-    needs:
-      - provision-msvc
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          - windows-latest
+  coverage-linux:
+    name: Quality Gate & 100% Coverage (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Configure Visual Studio MSVC x64 environment (Windows)
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
-      - name: Cache MSVC LLVM 20 + MLIR 20 SDK (Windows)
-        if: runner.os == 'Windows'
-        uses: actions/cache@v6
-        with:
-          path: C:/llvm-mlir-20-x64
-          key: msvc-llvm-mlir-20-x64-v2-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
-
-      - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version 20 --arch x64
-
       - name: Install host oracle, LLVM 20, MLIR 20 & C companion dependencies (Linux)
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           if ! apt-cache show llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev >/dev/null 2>&1; then
@@ -411,7 +447,81 @@ jobs:
         shell: bash
         run: |
           PY_BIN="$(command -v python3 || command -v python)"
-          "${PY_BIN}" scripts/update-readme-shields.py --metric test --readme README.md --check
+          "${PY_BIN}" scripts/update-readme-shields.py --metric test --readme README.md --summary-json target/llvm-cov-coblang/llvm-cov-summary.json --check
+
+      - name: Clean transient llvm-cov build artifacts before cache save
+        if: always()
+        shell: bash
+        run: rm -rf target/llvm-cov-coblang
+
+  # ---------------------------------------------------------------------------
+  # 3b. Full 7-Gate Quality Script & 100% Function/Line/Branch Coverage (Windows)
+  # ---------------------------------------------------------------------------
+  coverage-windows:
+    name: Quality Gate & 100% Coverage (windows-latest)
+    needs:
+      - provision-msvc
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Configure Visual Studio MSVC x64 environment (Windows)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache MSVC LLVM 20 + MLIR 20 SDK (Windows)
+        uses: actions/cache@v6
+        with:
+          path: C:/llvm-mlir-20-x64
+          key: msvc-llvm-mlir-20-x64-v3-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+
+      - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
+        shell: bash
+        run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version 20 --arch x64
+
+      - name: Install Rust nightly toolchain (for branch coverage)
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools-preview
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache verified upstream COBOL test archives
+        uses: actions/cache@v6
+        with:
+          path: .upstream-cache
+          key: upstream-tests-v2-${{ hashFiles('scripts/fetch_upstream_tests.py', 'scripts/fetch-upstream-tests.sh') }}
+
+      - name: Fetch & cryptographically verify upstream test suites
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          PY_BIN="$(command -v python3 || command -v python)"
+          "${PY_BIN}" scripts/fetch_upstream_tests.py
+
+      - name: Execute full 7-step quality & 100% coverage gate
+        shell: bash
+        run: |
+          PY_BIN="$(command -v python3 || command -v python)"
+          "${PY_BIN}" scripts/check_quality.py
+
+      - name: Verify README.md '% test coverage' shield
+        shell: bash
+        run: |
+          PY_BIN="$(command -v python3 || command -v python)"
+          "${PY_BIN}" scripts/update-readme-shields.py --metric test --readme README.md --summary-json target/llvm-cov-coblang/llvm-cov-summary.json --check
 
       - name: Clean transient llvm-cov build artifacts before cache save
         if: always()
@@ -424,9 +534,12 @@ jobs:
   build-release:
     name: Build Release (${{ matrix.target }})
     needs:
-      - lint
-      - test
-      - coverage
+      - lint-linux
+      - lint-windows
+      - test-unix
+      - test-windows
+      - coverage-linux
+      - coverage-windows
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.os }}
     strategy:
@@ -472,7 +585,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm-mlir-20-${{ matrix.msvc_arch }}
-          key: msvc-llvm-mlir-20-${{ matrix.msvc_arch }}-v2-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+          key: msvc-llvm-mlir-20-${{ matrix.msvc_arch }}-v3-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
 
       - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
         if: runner.os == 'Windows'

@@ -664,6 +664,72 @@ pub fn flush_all_open_connector_buffers() {
     });
 }
 
+/// Inspects [`FILEIO_STATE`] on Windows for an active `LINE SEQUENTIAL` connector matching `target_path`,
+/// returning `(encoded_connector_token, reopen_mode, stream_offset)`.
+///
+/// # Arguments
+///
+/// * `target_path` - Resolved filesystem path of the target connector.
+#[cfg(windows)]
+#[must_use]
+pub(crate) fn inspect_open_x91_connector(target_path: &Path) -> Option<(i32, i32, i64)> {
+    let want_canon = fs::canonicalize(target_path).ok()?;
+    with_fileio_state_mut(|st| {
+        for conn in st.connectors.values_mut() {
+            let ConnectorEngine::LineSequential(ls) = &mut conn.engine else {
+                continue;
+            };
+            let Some((mode, ap)) = conn.active_mode.zip(conn.active_path.as_deref()) else {
+                continue;
+            };
+            if fs::canonicalize(ap).ok().as_ref() != Some(&want_canon) {
+                continue;
+            }
+            let cur_off = i64::try_from(ls.current_stream_offset()).unwrap_or(0);
+            let mode_code = if mode == OpenMode::Input {
+                0
+            } else if cur_off > 0 {
+                3
+            } else {
+                1
+            };
+            let token = i32::try_from(conn.lock_id.as_u32())
+                .unwrap_or(1)
+                .saturating_neg()
+                .saturating_sub(1);
+            return Some((token, mode_code, cur_off));
+        }
+        None
+    })
+}
+
+/// Queries (and optionally repositions) the open `LINE SEQUENTIAL` connector identified by `token` on Windows.
+///
+/// # Arguments
+///
+/// * `token` - Negative connector token (`<= -2`) returned by [`inspect_open_x91_connector`].
+/// * `seek_to` - Optional byte offset from start of file to seek to before returning the offset.
+#[cfg(windows)]
+#[must_use]
+pub(crate) fn access_open_x91_connector(token: i32, seek_to: Option<u64>) -> i64 {
+    let want_id = u32::try_from(token.saturating_neg().saturating_sub(1)).unwrap_or(0);
+    with_fileio_state_mut(|st| {
+        for conn in st.connectors.values_mut() {
+            let ConnectorEngine::LineSequential(ls) = &mut conn.engine else {
+                continue;
+            };
+            if conn.active_mode.is_none() || conn.lock_id.as_u32() != want_id {
+                continue;
+            }
+            if let Some(off) = seek_to {
+                ls.seek_stream_offset(off);
+            }
+            return i64::try_from(ls.current_stream_offset()).unwrap_or(0);
+        }
+        -1
+    })
+}
+
 /// Flushes, closes, and clears all open file connectors on `STOP RUN` or `cob_tidy`.
 pub fn close_all_open_connectors() {
     bump_fileio_env_epoch();
@@ -3665,7 +3731,7 @@ fn execute_open_on_connector(
         return FileStatusKind::OpenPermissionDenied37.code();
     }
 
-    let existed_before = pipe_opt.is_none() && resolved_path.exists();
+    let existed_before = pipe_opt.is_none() && resolved_path.is_file();
     let already_open_in_proc = pipe_opt.is_none() && locks.has_open_connectors(&resolved_path);
     let pre_locks = if existed_before && !already_open_in_proc {
         match acquire_os_locks_for_path(&resolved_path, wants_exclusive, gate_mode) {
@@ -4464,23 +4530,35 @@ fn open_isam_adapter(
         }
         Err(err) => {
             locks.unregister_close(path, lock_id);
-            let kind = match err {
-                coblang_common::CoblangError::Io(ref io_err)
-                    if io_err.kind() == io::ErrorKind::NotFound =>
-                {
-                    FileStatusKind::FileNotFound35
-                }
-                coblang_common::CoblangError::Io(ref io_err)
-                    if io_err.kind() == io::ErrorKind::PermissionDenied =>
-                {
-                    FileStatusKind::OpenPermissionDenied37
-                }
-                _ => FileStatusKind::PermanentError30,
-            };
+            let kind = classify_isam_open_error(&err, path.is_dir());
             let code = kind.code();
             isam.last_status = code;
             code
         }
+    }
+}
+
+/// Maps an ISAM connector open failure into its COBOL `FILE STATUS` category.
+///
+/// # Arguments
+///
+/// * `err` - Underlying open error.
+/// * `is_dir` - Whether the target path is an existing directory (`"30"` on both Unix and Windows).
+#[must_use]
+fn classify_isam_open_error(err: &coblang_common::CoblangError, is_dir: bool) -> FileStatusKind {
+    if is_dir {
+        return FileStatusKind::PermanentError30;
+    }
+    match err {
+        coblang_common::CoblangError::Io(io_err) if io_err.kind() == io::ErrorKind::NotFound => {
+            FileStatusKind::FileNotFound35
+        }
+        coblang_common::CoblangError::Io(io_err)
+            if io_err.kind() == io::ErrorKind::PermissionDenied =>
+        {
+            FileStatusKind::OpenPermissionDenied37
+        }
+        _ => FileStatusKind::PermanentError30,
     }
 }
 
@@ -5233,11 +5311,13 @@ fn execute_delete_physical(
             ),
         };
     }
-    let Ok(lf) = acquire_os_flock(&path, true) else {
-        let code = FileStatusKind::FileSharingConflict61.code();
-        return (*code.as_bytes(), code);
-    };
-    release_os_flock(lf);
+    if !path.is_dir() {
+        let Ok(lf) = acquire_os_flock(&path, true) else {
+            let code = FileStatusKind::FileSharingConflict61.code();
+            return (*code.as_bytes(), code);
+        };
+        release_os_flock(lf);
+    }
     let code = if fs::remove_file(&path).is_ok() {
         FileStatusKind::Success00.code()
     } else {
@@ -7983,7 +8063,9 @@ pub mod test_support {
     use std::fs::File;
     use std::io;
     use std::path::Path;
-    use std::process::{Command, Stdio};
+    #[cfg(windows)]
+    use std::process::Command;
+    use std::process::Stdio;
 
     use coblang_common::{FileStatusCode, FileStatusKind};
     use coblang_rt_core::exceptions::{ExceptionCode, ExceptionRecord};
@@ -8904,13 +8986,15 @@ pub mod test_support {
         let mut short_fcd = [0_u8; 8];
         // SAFETY: `short_fcd` has no embedded non-zero pointers; tests `DecodedFcd::decode` `Err` path.
         let _ = unsafe { super::dispatch_raw_extfh_slice([0xFA, 0x00], &mut short_fcd) };
-        let _ = Command::new("sh")
-            .args(["-c", "true"])
+        let _ = super::classify_isam_open_error(
+            &coblang_common::CoblangError::Io(io::Error::other("x")),
+            false,
+        );
+        let _ = super::build_pipe_shell_command("exit 0")
             .stdout(Stdio::null())
             .spawn()
             .map(super::finish_bidi_pipe_open);
-        let _ = Command::new("sh")
-            .args(["-c", "true"])
+        let _ = super::build_pipe_shell_command("exit 0")
             .stdin(Stdio::null())
             .spawn()
             .map(|child| {

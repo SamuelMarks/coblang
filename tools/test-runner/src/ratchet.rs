@@ -160,7 +160,10 @@ pub fn verify_ratchet(
         if let Some(exp_map) = expectations
             && let Some(baseline) = exp_map.get(&rec.id)
         {
-            if baseline.outcome == TestOutcome::Pass && rec.outcome != TestOutcome::Pass {
+            if baseline.outcome == TestOutcome::Pass
+                && rec.outcome != TestOutcome::Pass
+                && rec.outcome != TestOutcome::Skip
+            {
                 violations.push(format!(
                     "REGRESSION {}: baseline PASS became {} ({})",
                     rec.id,

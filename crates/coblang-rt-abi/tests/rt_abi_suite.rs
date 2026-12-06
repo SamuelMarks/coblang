@@ -1415,6 +1415,15 @@ fn windows_ucrt_mbi_helpers_and_libcob_header_conformance() {
     }
 
     let inc_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
+    verify_libcob_header_syntax_cleanliness(&inc_dir);
+}
+
+/// Compiles C17, pre-included C17, and C++20 translation units including `<libcob.h>` with strictest warning-as-error flags.
+///
+/// # Arguments
+///
+/// * `inc_dir` - Directory containing `libcob.h`.
+fn verify_libcob_header_syntax_cleanliness(inc_dir: &std::path::Path) {
     let tmp_dir = std::env::temp_dir().join(format!("coblang_hdr_chk_{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp_dir);
     let c_src = tmp_dir.join("hdr_c17.c");
@@ -1428,38 +1437,39 @@ fn windows_ucrt_mbi_helpers_and_libcob_header_conformance() {
 
     #[cfg(not(target_env = "msvc"))]
     {
-        let st_c = Command::new("cc")
-            .args(["-std=c17", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"])
-            .arg("-I")
-            .arg(&inc_dir)
-            .arg(&c_src)
-            .status();
-        assert!(st_c.is_ok_and(|s| s.success()));
-
-        let st_c_preinc = Command::new("cc")
-            .args(["-std=c17", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"])
-            .arg("-I")
-            .arg(&inc_dir)
-            .arg(&c_preinc_src)
-            .status();
-        assert!(st_c_preinc.is_ok_and(|s| s.success()));
-
+        for src in [&c_src, &c_preinc_src] {
+            let st_c = Command::new("cc")
+                .args(["-std=c17", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"])
+                .arg("-I")
+                .arg(inc_dir)
+                .arg(src)
+                .status();
+            assert!(st_c.is_ok_and(|s| s.success()));
+        }
         let st_cxx = Command::new("c++")
             .args(["-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsyntax-only"])
             .arg("-I")
-            .arg(&inc_dir)
+            .arg(inc_dir)
             .arg(&cxx_src)
             .status();
         assert!(st_cxx.is_ok_and(|s| s.success()));
     }
     #[cfg(target_env = "msvc")]
     {
-        let st_cl = Command::new("cl.exe")
-            .args(["/nologo", "/Zs", "/W4", "/WX", "/std:c17"])
+        for src in [&c_src, &c_preinc_src] {
+            let st_cl = Command::new("cl.exe")
+                .args(["/nologo", "/Zs", "/W4", "/WX", "/std:c17"])
+                .arg(format!("/I{}", inc_dir.display()))
+                .arg(src)
+                .status();
+            assert!(st_cl.is_ok_and(|s| s.success()));
+        }
+        let st_cl_cxx = Command::new("cl.exe")
+            .args(["/nologo", "/Zs", "/W4", "/WX", "/TP", "/std:c++20"])
             .arg(format!("/I{}", inc_dir.display()))
-            .arg(&c_src)
+            .arg(&cxx_src)
             .status();
-        assert!(st_cl.is_ok_and(|s| s.success()));
+        assert!(st_cl_cxx.is_ok_and(|s| s.success()));
     }
     let _ = fs::remove_dir_all(&tmp_dir);
 }

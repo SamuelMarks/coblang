@@ -1,6 +1,8 @@
 //! Unit, full-tree import, and live `cobc` oracle tests for Phase 3 (`GnuCOBOL` importer).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 use coblang_common::{
     Capability, CoblangError, DiagnosticSeverity, Result, TestOutcome, encode_manifest_bundle,
@@ -242,7 +244,7 @@ fn import_full_gnucobol_suite_and_verify_oracle() -> Result<()> {
         backend: CompilerBackend::InProcessScaffold,
         sandbox_root: std::env::temp_dir().join("coblang-gnu-dryrun"),
         sandbox_retention: SandboxRetention::CleanAlways,
-        c_compiler: PathBuf::from("clang"),
+        c_compiler: coblang_test_runner::process::default_host_c_compiler(),
         capabilities: HostCapabilities::detect_host(),
         jobs: 8,
     };

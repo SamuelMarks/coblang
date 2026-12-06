@@ -859,6 +859,11 @@ impl CAbiRuntimeState {
         )]
         // SAFETY: `handler_addr` is the valid `extern "C" fn(c_int)` `cob_sig_handler`.
         unsafe {
+            #[cfg(windows)]
+            let prev = crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| {
+                signal(signum, handler_addr)
+            });
+            #[cfg(not(windows))]
             let prev = signal(signum, handler_addr);
             // `SIG_ERR` is `usize::MAX` (`(void(*)(int))-1`).
             if prev == usize::MAX {

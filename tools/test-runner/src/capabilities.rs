@@ -88,7 +88,7 @@ impl HostCapabilities {
         if let Capability::IconvCodepage(codepage) = cap
             && self.iconv_policy == IconvProbePolicy::ProbeSystemIconv
         {
-            return probe_iconv_with_binary(Path::new("iconv"), codepage);
+            return probe_system_iconv_candidates(codepage);
         }
         false
     }
@@ -121,6 +121,38 @@ pub fn insert_endian_capability(enabled: &mut BTreeSet<Capability>, endianness: 
     }
 }
 
+/// Probes system `iconv` binaries (`PATH` plus Git/MSYS2 locations on Windows) for `codepage`.
+///
+/// # Arguments
+///
+/// * `codepage` - Target character encoding name (e.g., `"CP1140"`).
+#[cfg(not(windows))]
+#[must_use]
+fn probe_system_iconv_candidates(codepage: &str) -> bool {
+    probe_iconv_with_binary(Path::new("iconv"), codepage)
+}
+
+/// Probes system `iconv` binaries (`PATH` plus Git/MSYS2 locations on Windows) for `codepage`.
+///
+/// # Arguments
+///
+/// * `codepage` - Target character encoding name (e.g., `"CP1140"`).
+#[cfg(windows)]
+#[must_use]
+fn probe_system_iconv_candidates(codepage: &str) -> bool {
+    for cand in [
+        "iconv",
+        r"C:\Program Files\Git\usr\bin\iconv.exe",
+        r"C:\Program Files (x86)\Git\usr\bin\iconv.exe",
+        r"C:\msys64\usr\bin\iconv.exe",
+    ] {
+        if probe_iconv_with_binary(Path::new(cand), codepage) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Probes whether `iconv_bin` supports converting from `ASCII` to `codepage`.
 ///
 /// # Arguments
@@ -129,9 +161,9 @@ pub fn insert_endian_capability(enabled: &mut BTreeSet<Capability>, endianness: 
 /// * `codepage` - Target character encoding name (e.g., `"CP1140"`).
 #[must_use]
 pub fn probe_iconv_with_binary(iconv_bin: &Path, codepage: &str) -> bool {
-    let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
     Command::new(iconv_bin)
-        .args(["-f", "ASCII", "-t", codepage, null_dev])
+        .args(["-f", "ASCII", "-t", codepage])
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()

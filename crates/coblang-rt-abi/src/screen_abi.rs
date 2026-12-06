@@ -161,7 +161,7 @@ mod win32_console {
     }
 
     /// Syscall seam for Win32 Console VT mode, pipe peeking, and UCRT `stdin` reads.
-    pub(super) trait Win32ScreenIoBackend {
+    pub trait Win32ScreenIoBackend {
         /// Returns `(stdout_handle_addr, get_console_mode_ok, mode)` for `STD_OUTPUT_HANDLE`.
         fn query_stdout_console(&self) -> (usize, c_int, u32);
         /// Returns `(stdin_handle_addr, get_console_mode_ok, mode)` for `STD_INPUT_HANDLE`.
@@ -207,7 +207,7 @@ mod win32_console {
     }
 
     /// Production [`Win32ScreenIoBackend`] backed by `kernel32` and UCRT.
-    pub(super) struct Kernel32ScreenIoBackend;
+    pub struct Kernel32ScreenIoBackend;
 
     impl Win32ScreenIoBackend for Kernel32ScreenIoBackend {
         /// Queries `GetStdHandle(STD_OUTPUT_HANDLE)` + `GetConsoleMode`.
@@ -342,7 +342,7 @@ mod win32_console {
     /// # Arguments
     ///
     /// * `backend` - Win32 console/pipe I/O backend.
-    pub(super) fn ensure_vt_output_with(backend: &dyn Win32ScreenIoBackend) {
+    pub fn ensure_vt_output_with(backend: &dyn Win32ScreenIoBackend) {
         let (h_out, ok, mode) = backend.query_stdout_console();
         if ok != 0 {
             backend.set_console_mode(h_out, mode | ENABLE_VT_OUTPUT);
@@ -356,7 +356,7 @@ mod win32_console {
     /// * `stdin_fd` - UCRT input file descriptor.
     /// * `timeout_ms` - Timeout in milliseconds (`-1` = infinite).
     /// * `backend` - Win32 console/pipe I/O backend.
-    pub(super) fn poll_stdin_byte_with(
+    pub fn poll_stdin_byte_with(
         stdin_fd: c_int,
         timeout_ms: i32,
         backend: &dyn Win32ScreenIoBackend,
@@ -965,11 +965,12 @@ pub fn fd_is_tty(fd: i32) -> bool {
 /// * `stdin_fd` - Input file descriptor to poll.
 /// * `lookahead` - Buffered lookahead bytes from prior CRLF/escape probes.
 /// * `timeout_ms` - Timeout in milliseconds (`-1` = infinite).
+#[doc(hidden)]
 #[cfg_attr(
     unix,
     expect(unsafe_code, reason = "Audited POSIX `poll` + `read` on `stdin_fd`.")
 )]
-fn poll_stdin_byte(
+pub fn poll_stdin_byte(
     stdin_fd: core::ffi::c_int,
     lookahead: &mut VecDeque<u8>,
     timeout_ms: i32,
@@ -2993,320 +2994,12 @@ pub unsafe extern "C" fn CBL_GC_WINDOW(mode_ptr: *const u8, parms_ptr: *mut u8) 
     })
 }
 
-#[cfg(all(test, windows))]
-/// Unit tests covering all [`win32_console::Win32ScreenIoBackend`] console, pipe, and timeout branches.
-mod win32_screen_tests {
-    use super::win32_console::{
+#[cfg(windows)]
+#[doc(hidden)]
+/// Hidden Windows screen-I/O test seam re-exporting console/pipe backend traits and helpers.
+pub mod win32_test_support {
+    pub use super::poll_stdin_byte;
+    pub use super::win32_console::{
         Kernel32ScreenIoBackend, Win32ScreenIoBackend, ensure_vt_output_with, poll_stdin_byte_with,
     };
-    use core::ffi::c_int;
-    use std::cell::Cell;
-
-    /// Configurable mock [`Win32ScreenIoBackend`] for headless CI branch coverage.
-    struct MockScreenBackend {
-        /// Simulated stdout console mode.
-        out_con: Option<u32>,
-        /// Simulated stdin console mode.
-        in_con: Option<u32>,
-        /// Simulated `_get_osfhandle` return value.
-        raw_h: isize,
-        /// Simulated `is_pipe_handle` result.
-        is_pipe: bool,
-        /// Sequence of `(ok, avail)` values returned by `peek_pipe`.
-        peek_empty_calls: Cell<u8>,
-        /// Whether `peek_pipe` reports broken pipe (`false`) vs ready byte (`true`) once `peek_empty_calls == 0`.
-        peek_ok: bool,
-        /// Simulated `wait_handle` result.
-        wait_ok: bool,
-        /// Simulated `read_one_byte` result.
-        read_res: (c_int, u8),
-    }
-
-    impl Win32ScreenIoBackend for MockScreenBackend {
-        /// Returns `(1, ok, mode)` from `self.out_con`.
-        fn query_stdout_console(&self) -> (usize, c_int, u32) {
-            match self.out_con {
-                Some(m) => (1, 1, m),
-                None => (1, 0, 0),
-            }
-        }
-
-        /// Returns `(2, ok, mode)` from `self.in_con`.
-        fn query_stdin_console(&self) -> (usize, c_int, u32) {
-            match self.in_con {
-                Some(m) => (2, 1, m),
-                None => (2, 0, 0),
-            }
-        }
-
-        /// No-op console mode setter (`Kernel32ScreenIoBackend::set_console_mode` is also exercised with `0`).
-        ///
-        /// # Arguments
-        ///
-        /// * `_handle_addr` - Ignored handle.
-        /// * `_mode` - Ignored mode.
-        fn set_console_mode(&self, _handle_addr: usize, _mode: u32) {}
-
-        /// Returns `self.raw_h`.
-        ///
-        /// # Arguments
-        ///
-        /// * `_fd` - Ignored descriptor.
-        fn osfhandle(&self, _fd: c_int) -> isize {
-            self.raw_h
-        }
-
-        /// Returns `self.is_pipe`.
-        ///
-        /// # Arguments
-        ///
-        /// * `_raw_h` - Ignored handle.
-        fn is_pipe_handle(&self, _raw_h: isize) -> bool {
-            self.is_pipe
-        }
-
-        /// Decrements `peek_empty_calls` before returning `(self.peek_ok, 1)`.
-        ///
-        /// # Arguments
-        ///
-        /// * `_raw_h` - Ignored handle.
-        fn peek_pipe(&self, _raw_h: isize) -> (bool, u32) {
-            let rem = self.peek_empty_calls.get();
-            if rem > 0 {
-                self.peek_empty_calls.set(rem - 1);
-                (true, 0)
-            } else {
-                (self.peek_ok, u32::from(self.peek_ok))
-            }
-        }
-
-        /// Returns `self.wait_ok`.
-        ///
-        /// # Arguments
-        ///
-        /// * `_raw_h` - Ignored handle.
-        /// * `_wait_ms` - Ignored timeout.
-        fn wait_handle(&self, _raw_h: isize, _wait_ms: u32) -> bool {
-            self.wait_ok
-        }
-
-        /// Returns `self.read_res`.
-        ///
-        /// # Arguments
-        ///
-        /// * `_fd` - Ignored descriptor.
-        fn read_one_byte(&self, _fd: c_int) -> (c_int, u8) {
-            self.read_res
-        }
-    }
-
-    /// Exercises every console, pipe, non-pipe, timeout, EOF, and invalid-fd branch on Windows.
-    #[test]
-    #[allow(
-        clippy::too_many_lines,
-        reason = "Table-driven mock + live Win32 pipe/console branch suite."
-    )]
-    fn win32_screen_console_and_pipe_branches() {
-        Kernel32ScreenIoBackend.set_console_mode(0, 0);
-        let _ = super::fd_is_tty(-1);
-        let _ = super::fd_is_tty(0);
-
-        ensure_vt_output_with(&MockScreenBackend {
-            out_con: Some(1),
-            in_con: None,
-            raw_h: -1,
-            is_pipe: false,
-            peek_empty_calls: Cell::new(0),
-            peek_ok: true,
-            wait_ok: true,
-            read_res: (1, b'A'),
-        });
-        ensure_vt_output_with(&MockScreenBackend {
-            out_con: None,
-            in_con: None,
-            raw_h: -1,
-            is_pipe: false,
-            peek_empty_calls: Cell::new(0),
-            peek_ok: true,
-            wait_ok: true,
-            read_res: (1, b'A'),
-        });
-
-        // 1. Invalid handle (`raw_h == -1`) + console mode present + EOF (`n <= 0`).
-        let eof_res = poll_stdin_byte_with(
-            -1,
-            0,
-            &MockScreenBackend {
-                out_con: None,
-                in_con: Some(3),
-                raw_h: -1,
-                is_pipe: false,
-                peek_empty_calls: Cell::new(0),
-                peek_ok: true,
-                wait_ok: true,
-                read_res: (0, 0),
-            },
-        );
-        assert!(matches!(eof_res, Some(Err(_))));
-
-        // 2. Non-pipe handle (`WaitForSingleObject`) timeout (`wait_ok == false`) & infinite ready (`timeout_ms < 0`).
-        assert!(
-            poll_stdin_byte_with(
-                0,
-                5,
-                &MockScreenBackend {
-                    out_con: None,
-                    in_con: Some(3),
-                    raw_h: 10,
-                    is_pipe: false,
-                    peek_empty_calls: Cell::new(0),
-                    peek_ok: true,
-                    wait_ok: false,
-                    read_res: (1, b'X'),
-                },
-            )
-            .is_none()
-        );
-        assert_eq!(
-            poll_stdin_byte_with(
-                0,
-                -1,
-                &MockScreenBackend {
-                    out_con: None,
-                    in_con: None,
-                    raw_h: 10,
-                    is_pipe: false,
-                    peek_empty_calls: Cell::new(0),
-                    peek_ok: true,
-                    wait_ok: true,
-                    read_res: (1, b'Q'),
-                },
-            )
-            .and_then(Result::ok),
-            Some(b'Q')
-        );
-
-        // 3. Pipe handle: 1 empty sleep tick then ready (`timeout_ms < 0`), timeout (`timeout_ms == 0`), and broken pipe (`!ok`).
-        assert_eq!(
-            poll_stdin_byte_with(
-                0,
-                -1,
-                &MockScreenBackend {
-                    out_con: None,
-                    in_con: None,
-                    raw_h: 20,
-                    is_pipe: true,
-                    peek_empty_calls: Cell::new(1),
-                    peek_ok: true,
-                    wait_ok: false,
-                    read_res: (1, b'P'),
-                },
-            )
-            .and_then(Result::ok),
-            Some(b'P')
-        );
-        assert!(
-            poll_stdin_byte_with(
-                0,
-                0,
-                &MockScreenBackend {
-                    out_con: None,
-                    in_con: None,
-                    raw_h: 20,
-                    is_pipe: true,
-                    peek_empty_calls: Cell::new(2),
-                    peek_ok: true,
-                    wait_ok: false,
-                    read_res: (1, b'P'),
-                },
-            )
-            .is_none()
-        );
-        assert!(matches!(
-            poll_stdin_byte_with(
-                0,
-                5,
-                &MockScreenBackend {
-                    out_con: None,
-                    in_con: None,
-                    raw_h: 20,
-                    is_pipe: true,
-                    peek_empty_calls: Cell::new(0),
-                    peek_ok: false,
-                    wait_ok: false,
-                    read_res: (0, 0),
-                },
-            ),
-            Some(Err(_))
-        ));
-
-        // 4. Exercise real `Kernel32ScreenIoBackend` methods (`osfhandle`, `is_pipe_handle`, `peek_pipe`, `wait_handle`, `read_one_byte`).
-        let mut la = std::collections::VecDeque::new();
-        let _ = super::poll_stdin_byte(-1, &mut la, 0);
-        {
-            #[expect(
-                unsafe_code,
-                reason = "Audited UCRT `_pipe`, `_write`, and `_close` test declarations."
-            )]
-            unsafe extern "C" {
-                /// Creates an anonymous UCRT `(read_fd, write_fd)` pipe pair.
-                ///
-                /// # Arguments
-                ///
-                /// * `pfds` - Two-element `[read_fd, write_fd]` output array.
-                /// * `psize` - Pipe buffer size in bytes.
-                /// * `textmode` - UCRT translation mode (`_O_BINARY = 0x8000`).
-                fn _pipe(pfds: *mut c_int, psize: u32, textmode: c_int) -> c_int;
-                /// Writes `count` bytes from `buf` to UCRT descriptor `fd`.
-                ///
-                /// # Arguments
-                ///
-                /// * `fd` - Destination UCRT descriptor.
-                /// * `buf` - Source byte buffer.
-                /// * `count` - Byte count.
-                fn _write(fd: c_int, buf: *const core::ffi::c_void, count: u32) -> c_int;
-                /// Closes UCRT descriptor `fd`.
-                ///
-                /// # Arguments
-                ///
-                /// * `fd` - Descriptor to close.
-                fn _close(fd: c_int) -> c_int;
-            }
-            #[expect(
-                unsafe_code,
-                reason = "Exercises real Win32 pipe fd with `poll_stdin_byte`."
-            )]
-            crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| {
-                // SAFETY: `fds` is a 2-element stack array closed cleanly before returning.
-                unsafe {
-                    let mut fds = [-1_i32; 2];
-                    let _ = _pipe(fds.as_mut_ptr(), 4096, 0x8000);
-                    let [rfd, wfd] = fds;
-                    assert!(super::poll_stdin_byte(rfd, &mut la, 0).is_none());
-                    let k = b'K';
-                    let _ = _write(wfd, (&raw const k).cast(), 1);
-                    assert_eq!(
-                        super::poll_stdin_byte(rfd, &mut la, 10).and_then(Result::ok),
-                        Some(b'K')
-                    );
-                    let _ = _close(wfd);
-                    assert!(matches!(
-                        super::poll_stdin_byte(rfd, &mut la, 10),
-                        Some(Err(_))
-                    ));
-                    let _ = _close(rfd);
-                }
-            });
-        }
-        let tmp = std::env::temp_dir().join(format!("coblang-scr-wait-{}", std::process::id()));
-        let miss = tmp.with_extension("missing");
-        let _ = std::fs::write(&tmp, b"W");
-        for p in [&miss, &tmp] {
-            if let Ok(f) = std::fs::File::open(p) {
-                use std::os::windows::io::AsRawHandle as _;
-                assert!(Kernel32ScreenIoBackend.wait_handle(f.as_raw_handle() as isize, 0));
-            }
-        }
-        let _ = std::fs::remove_file(&tmp);
-    }
 }

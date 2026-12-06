@@ -530,3 +530,64 @@ pub fn cxx_stdlib_link_name(target_os: &str, target_env: &str) -> Option<&'stati
         Some("stdc++")
     }
 }
+
+/// Ordered `llvm-config` component names required by `coblang-mlir-ffi` and `coblang-codegen`.
+///
+/// Explicitly listing these components avoids expanding `llvm-config`'s default `all` meta-component
+/// (which demands unused `OrcJIT`, `DWARFLinker`, `ObjCopy`, `Interpreter`, and `XRay` archives on
+/// compact cached Windows MSVC SDKs).
+pub const REQUIRED_LLVM_COMPONENTS: [&str; 31] = [
+    "all-targets",
+    "core",
+    "target",
+    "targetparser",
+    "analysis",
+    "bitreader",
+    "bitwriter",
+    "irreader",
+    "irprinter",
+    "linker",
+    "ipo",
+    "instrumentation",
+    "passes",
+    "lto",
+    "mc",
+    "mcparser",
+    "mcdisassembler",
+    "asmprinter",
+    "codegen",
+    "selectiondag",
+    "globalisel",
+    "debuginfodwarf",
+    "debuginfocodeview",
+    "debuginfopdb",
+    "object",
+    "option",
+    "remarks",
+    "support",
+    "demangle",
+    "binaryformat",
+    "profiledata",
+];
+
+/// Returns `true` when static archive `stem` (e.g. `"MLIRIR"`) should be linked into `coblang-mlir-ffi`.
+///
+/// Excludes umbrella registration/CLI-driver archives (`MLIRCAPIRegisterEverything`,
+/// `MLIRRegisterAll*`, `MLIRCAPIConversion`, `MLIRMlirOptMain`) that reference unused GPU/ML dialects.
+///
+/// # Arguments
+///
+/// * `stem` - Parsed static library stem without `lib` prefix or `.a`/`.lib` suffix.
+#[must_use]
+pub fn should_link_mlir_static_stem(stem: &str) -> bool {
+    !matches!(
+        stem,
+        "MLIRCAPIRegisterEverything"
+            | "MLIRCAPIConversion"
+            | "MLIRRegisterAllDialects"
+            | "MLIRRegisterAllExtensions"
+            | "MLIRRegisterAllPasses"
+            | "MLIRMlirOptMain"
+            | "MLIRMain"
+    )
+}

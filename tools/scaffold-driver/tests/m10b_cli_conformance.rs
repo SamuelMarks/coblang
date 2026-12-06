@@ -301,14 +301,12 @@ fn cobc_dependencies_output_routing_save_temps_and_job_run() -> Result<()> {
         0
     );
     assert!(tmp.join("deps/out.d").is_file());
-    assert!(
-        tmp.join(if cfg!(windows) {
-            "sub/prog.exe"
-        } else {
-            "sub/prog"
-        })
-        .is_file()
-    );
+    let sub_exe = if cfg!(windows) {
+        "sub/prog.exe"
+    } else {
+        "sub/prog"
+    };
+    assert!(tmp.join(sub_exe).is_file());
 
     std::fs::write(
         tmp.join("mg.cob"),
@@ -350,7 +348,12 @@ fn cobc_dependencies_output_routing_save_temps_and_job_run() -> Result<()> {
     );
     assert!(tmp.join("st/prog.c").is_file());
     assert!(tmp.join("st/prog.i").is_file());
-    assert!(tmp.join("st/prog.o").is_file());
+    let st_obj = if cfg!(windows) {
+        "st/prog.obj"
+    } else {
+        "st/prog.o"
+    };
+    assert!(tmp.join(st_obj).is_file());
 
     std::fs::remove_dir_all(&tmp)?;
     Ok(())

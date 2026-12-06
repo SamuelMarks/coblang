@@ -712,13 +712,9 @@ pub fn drain_nonblocking_pty(master: &mut File, vt: &mut Vt100Screen) -> bool {
         read_any = true;
     }
     #[cfg(windows)]
-    while coblang_dynload::win32_pipe_available_bytes(master) > 0
-        && let Ok(n) = master.read(&mut buf)
-    {
-        let Some(slice) = buf.get(..n).filter(|s| !s.is_empty()) else {
-            break;
-        };
-        vt.feed(slice);
+    while coblang_dynload::win32_pipe_available_bytes(master) > 0 {
+        let n = master.read(&mut buf).unwrap_or(0);
+        vt.feed(buf.get(..n).unwrap_or_default());
         read_any = true;
     }
     read_any
@@ -751,12 +747,16 @@ fn run_pty_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
     };
     #[cfg(windows)]
     let (mut pty_in, mut pty_out, child_in, child_out, _conpty_guard) = {
-        let session = coblang_dynload::open_conpty_session(25, 80, test_id)?;
-        let host_in = session.host_input.try_clone()?;
-        let host_out = session.host_output.try_clone()?;
-        let c_in = Stdio::from(session.child_stdin.try_clone()?);
-        let c_out = Stdio::from(session.child_stdout.try_clone()?);
-        (host_in, host_out, c_in, c_out, session)
+        use std::os::windows::io::OwnedHandle;
+
+        let (c_in_r, p_in_w) = std::io::pipe()?;
+        let (p_out_r, c_out_w) = std::io::pipe()?;
+        let host_in = File::from(OwnedHandle::from(p_in_w));
+        let host_out = File::from(OwnedHandle::from(p_out_r));
+        let c_in = Stdio::from(OwnedHandle::from(c_in_r));
+        let c_out = Stdio::from(OwnedHandle::from(c_out_w));
+        let _ = test_id;
+        (host_in, host_out, c_in, c_out, ())
     };
 
     #[cfg(windows)]

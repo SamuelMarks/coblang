@@ -1485,6 +1485,13 @@ fn ratchet_cli_lit_and_binary_coverage() -> Result<()> {
         detail: String::new(),
         feature_tags: Vec::new(),
     });
+    with_new.push(TestExecutionRecord {
+        id: String::from("t/pass"),
+        suite: SuiteId::Canary,
+        outcome: TestOutcome::Skip,
+        detail: String::from("platform skip"),
+        feature_tags: Vec::new(),
+    });
     verify_ratchet(&with_new, Some(&snap))?;
     let md = render_summary_markdown(&recs);
     assert!(md.contains("`canary`"));
@@ -2129,15 +2136,29 @@ fn vt100_screen_and_drain_nonblocking_pty_coverage() -> Result<()> {
         Some(&b"Y\r"[..])
     );
 
-    // Exercise `drain_nonblocking_pty` on a non-empty file followed by EOF.
-    let tmp = std::env::temp_dir().join(format!("coblang-vt-drain-{}", std::process::id()));
-    std::fs::create_dir_all(&tmp)?;
-    let log_path = tmp.join("pty.bin");
-    std::fs::write(&log_path, b"HELLO")?;
-    let mut f = std::fs::File::open(&log_path)?;
-    assert!(drain_nonblocking_pty(&mut f, &mut vt));
-    assert!(!drain_nonblocking_pty(&mut f, &mut vt));
-    std::fs::remove_dir_all(&tmp)?;
+    // Exercise `drain_nonblocking_pty` on a non-empty stream followed by empty/EOF.
+    #[cfg(not(windows))]
+    {
+        let tmp = std::env::temp_dir().join(format!("coblang-vt-drain-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp)?;
+        let log_path = tmp.join("pty.bin");
+        std::fs::write(&log_path, b"HELLO")?;
+        let mut f = std::fs::File::open(&log_path)?;
+        assert!(drain_nonblocking_pty(&mut f, &mut vt));
+        assert!(!drain_nonblocking_pty(&mut f, &mut vt));
+        std::fs::remove_dir_all(&tmp)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Write as _;
+        use std::os::windows::io::OwnedHandle;
+
+        let (rd, mut wr) = std::io::pipe()?;
+        wr.write_all(b"HELLO")?;
+        let mut f = std::fs::File::from(OwnedHandle::from(rd));
+        assert!(drain_nonblocking_pty(&mut f, &mut vt));
+        assert!(!drain_nonblocking_pty(&mut f, &mut vt));
+    }
     Ok(())
 }
 
@@ -2330,6 +2351,62 @@ fn engine_shell_redirection_branches_coverage() -> Result<()> {
     Ok(())
 }
 
+/// Writes mock `fake_compiler` and `fake_hyperfine` executables inside `tmp` for `coblang-test benchmark`.
+///
+/// # Arguments
+///
+/// * `tmp` - Temporary directory.
+fn write_mock_bench_subcommand_tools(tmp: &Path) -> Result<(PathBuf, PathBuf)> {
+    #[cfg(not(windows))]
+    {
+        let fc = tmp.join("fake_compiler.sh");
+        std::fs::write(
+            &fc,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'fake 1.0.0'; exit 0; fi\nout=''\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi; shift; done\nprintf '#!/bin/sh\\necho OK\\n' > \"$out\"\nchmod +x \"$out\"\n",
+        )?;
+        mark_exec_permissions(&fc)?;
+
+        let fh = tmp.join("fake_hyperfine.sh");
+        std::fs::write(
+            &fh,
+            "#!/bin/sh\njf=''\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"--export-json\" ]; then shift; jf=\"$1\"; fi; shift; done\nprintf '{\"results\":[{\"median\":0.005,\"stddev\":0.001,\"memory_bytes\":1048576}]}' > \"$jf\"\n",
+        )?;
+        mark_exec_permissions(&fh)?;
+        Ok((fc, fh))
+    }
+    #[cfg(windows)]
+    {
+        let stub_c = tmp.join("bench_stub.c");
+        let stub_exe = tmp.join("bench_stub.exe");
+        std::fs::write(
+            &stub_c,
+            "#include <stdio.h>\nint main(void) { puts(\"OK\"); return 0; }\n",
+        )?;
+        let st = std::process::Command::new("cl.exe")
+            .current_dir(tmp)
+            .args(["/nologo", "/MD"])
+            .arg(&stub_c)
+            .arg(format!("/Fe:{}", stub_exe.display()))
+            .status()?;
+        assert!(st.success());
+
+        let fc = tmp.join("fake_compiler.cmd");
+        std::fs::write(
+            &fc,
+            format!(
+                "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo fake 1.0.0\r\n  exit /b 0\r\n)\r\nset \"OUT=\"\r\n:loop\r\nif \"%~1\"==\"\" goto done\r\nif \"%~1\"==\"-o\" (\r\n  shift\r\n  set \"OUT=%~1\"\r\n)\r\nshift\r\ngoto loop\r\n:done\r\ncopy /Y \"{}\" \"%OUT%\" >NUL\r\n",
+                stub_exe.display()
+            ),
+        )?;
+        let fh = tmp.join("fake_hyperfine.cmd");
+        std::fs::write(
+            &fh,
+            "@echo off\r\nset \"JF=\"\r\n:hloop\r\nif \"%~1\"==\"\" goto hdone\r\nif \"%~1\"==\"--export-json\" (\r\n  shift\r\n  set \"JF=%~1\"\r\n)\r\nshift\r\ngoto hloop\r\n:hdone\r\n>\"%JF%\" echo {\"results\":[{\"median\":0.005,\"stddev\":0.001,\"memory_bytes\":1048576}]}\r\n",
+        )?;
+        Ok((fc, fh))
+    }
+}
+
 /// Exercises `coblang-test benchmark` (`Help`, CLI error, execution error, and mock `PrintOnly` run).
 #[test]
 fn coblang_test_benchmark_subcommand_coverage() -> Result<()> {
@@ -2337,20 +2414,7 @@ fn coblang_test_benchmark_subcommand_coverage() -> Result<()> {
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("suite"))?;
     std::fs::write(tmp.join("suite/bench_01.cob"), "IDENTIFICATION DIVISION.\n")?;
-
-    let fake_compiler = tmp.join("fake_compiler.sh");
-    std::fs::write(
-        &fake_compiler,
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'fake 1.0.0'; exit 0; fi\nout=''\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi; shift; done\nprintf '#!/bin/sh\\necho OK\\n' > \"$out\"\nchmod +x \"$out\"\n",
-    )?;
-    mark_exec_permissions(&fake_compiler)?;
-
-    let fake_hf = tmp.join("fake_hyperfine.sh");
-    std::fs::write(
-        &fake_hf,
-        "#!/bin/sh\njf=''\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"--export-json\" ]; then shift; jf=\"$1\"; fi; shift; done\nprintf '{\"results\":[{\"median\":0.005,\"stddev\":0.001,\"memory_bytes\":1048576}]}' > \"$jf\"\n",
-    )?;
-    mark_exec_permissions(&fake_hf)?;
+    let (fake_compiler, fake_hf) = write_mock_bench_subcommand_tools(&tmp)?;
 
     let mut out = Vec::new();
     let mut err = Vec::new();
@@ -2510,8 +2574,21 @@ fn windows_msvc_crash_and_c_companion_helpers() {
         TargetOsFamily::Windows,
     );
     assert!(cl_obj.iter().any(|a| a == "/c") && cl_obj.iter().any(|a| a == "/Fohelper.obj"));
+    verify_posix_c_companion_args(&dll_spec, &obj_spec);
+}
+
+/// Verifies `build_c_companion_args` for `PosixCc` across Linux, macOS, and object-only modes.
+///
+/// # Arguments
+///
+/// * `dll_spec` - Shared library [`CompileCSpec`].
+/// * `obj_spec` - Object file [`CompileCSpec`].
+fn verify_posix_c_companion_args(dll_spec: &CompileCSpec, obj_spec: &CompileCSpec) {
+    use coblang_common::{CCompilerFlavor, TargetOsFamily};
+    use coblang_test_runner::process::build_c_companion_args;
+
     let cc_linux = build_c_companion_args(
-        &dll_spec,
+        dll_spec,
         CCompilerFlavor::PosixCc,
         Path::new("/inc"),
         None,
@@ -2519,6 +2596,24 @@ fn windows_msvc_crash_and_c_companion_helpers() {
         TargetOsFamily::Linux,
     );
     assert!(!cc_linux.iter().any(|a| a.contains("dynamic_lookup")));
+    let cc_macos = build_c_companion_args(
+        dll_spec,
+        CCompilerFlavor::PosixCc,
+        Path::new("/inc"),
+        None,
+        &[],
+        TargetOsFamily::MacOs,
+    );
+    assert!(cc_macos.iter().any(|a| a.contains("dynamic_lookup")));
+    let cc_posix_obj = build_c_companion_args(
+        obj_spec,
+        CCompilerFlavor::PosixCc,
+        Path::new("/inc"),
+        None,
+        &[],
+        TargetOsFamily::Linux,
+    );
+    assert!(cc_posix_obj.iter().any(|a| a == "-c"));
 }
 
 /// Verifies `extract_c_top_level_function_names` across prototypes, function pointers, `DllMain`, and nested parens.
@@ -2634,7 +2729,50 @@ fn windows_shell_driver_staging_and_env_helpers() -> Result<()> {
     );
     let win_pre = build_shell_preamble_for_os(Path::new("cl.exe"), TargetOsFamily::Windows);
     assert!(win_pre.contains("COB_ON_WINDOWS='yes'") && win_pre.contains("COB_EXE_EXT='.exe'"));
+    verify_cross_os_shell_and_run_env_helpers(&sb_dir, &rt_dir);
 
     std::fs::remove_dir_all(&tmp)?;
     Ok(())
+}
+
+/// Verifies Linux `shell_driver` branches and `build_windows_run_env_from` `PATH` merging.
+///
+/// # Arguments
+///
+/// * `sb_dir` - Sandbox directory.
+/// * `rt_dir` - Runtime library directory.
+fn verify_cross_os_shell_and_run_env_helpers(sb_dir: &Path, rt_dir: &Path) {
+    use coblang_common::TargetOsFamily;
+    use coblang_test_runner::shell_driver::{
+        build_sandbox_env_for_os, build_shell_preamble_for_os, resolve_posix_shell_from,
+    };
+
+    assert_eq!(
+        resolve_posix_shell_from(None, None, TargetOsFamily::Linux, &|_| false),
+        PathBuf::from("/bin/sh")
+    );
+    let linux_env =
+        build_sandbox_env_for_os(sb_dir, Some(rt_dir), "/usr/bin", TargetOsFamily::Linux);
+    assert!(
+        linux_env
+            .iter()
+            .any(|(k, v)| k == "PATH" && v.contains(':'))
+    );
+    let linux_pre = build_shell_preamble_for_os(Path::new("cc"), TargetOsFamily::Linux);
+    assert!(linux_pre.contains("COB_ON_WINDOWS='no'"));
+    let merged_win_env = coblang_test_runner::engine::build_windows_run_env_from(
+        sb_dir,
+        Some(rt_dir),
+        Some("C:\\Windows"),
+        &[
+            (String::from("Path"), String::from("C:\\Extra")),
+            (String::from("MY_VAR"), String::from("1")),
+        ],
+    );
+    assert_eq!(merged_win_env.len(), 2);
+    assert!(
+        merged_win_env
+            .iter()
+            .any(|(k, v)| k == "PATH" && v.contains("C:\\Extra"))
+    );
 }

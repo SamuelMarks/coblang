@@ -844,13 +844,44 @@ fn execute_run_binary(
 #[cfg(windows)]
 #[must_use]
 fn build_windows_run_env(sandbox: &Path, spec_env: &[(String, String)]) -> Vec<(String, String)> {
+    let rt_dir = crate::shell_driver::detect_workspace_runtime_lib_dir();
+    let ambient_path = std::env::var("PATH").ok();
+    build_windows_run_env_from(
+        sandbox,
+        rt_dir.as_deref(),
+        ambient_path.as_deref(),
+        spec_env,
+    )
+}
+
+/// Pure helper merging `sandbox`, `rt_dir`, any `PATH` overrides in `spec_env`, and `ambient_path`
+/// into a semicolon-delimited Windows `PATH` without letting `spec_env` clobber `rt_dir`.
+///
+/// # Arguments
+///
+/// * `sandbox` - Sandbox directory containing compiled `.dll`/`.exe` artifacts.
+/// * `rt_dir` - Optional directory containing `coblang_rt.dll`.
+/// * `ambient_path` - Optional ambient `PATH` value.
+/// * `spec_env` - Explicit environment overrides from [`RunBinarySpec`].
+#[must_use]
+pub fn build_windows_run_env_from(
+    sandbox: &Path,
+    rt_dir: Option<&Path>,
+    ambient_path: Option<&str>,
+    spec_env: &[(String, String)],
+) -> Vec<(String, String)> {
     let mut parts = vec![sandbox.display().to_string()];
-    parts.extend(
-        crate::shell_driver::detect_workspace_runtime_lib_dir().map(|d| d.display().to_string()),
-    );
-    parts.extend(std::env::var("PATH").ok());
-    let mut merged = vec![(String::from("PATH"), parts.join(";"))];
-    merged.extend_from_slice(spec_env);
+    parts.extend(rt_dir.map(|d| d.display().to_string()));
+    let mut merged = Vec::with_capacity(spec_env.len() + 1);
+    for (k, v) in spec_env {
+        if k.eq_ignore_ascii_case("PATH") {
+            parts.push(v.clone());
+        } else {
+            merged.push((k.clone(), v.clone()));
+        }
+    }
+    parts.extend(ambient_path.map(String::from));
+    merged.insert(0, (String::from("PATH"), parts.join(";")));
     merged
 }
 

@@ -41,14 +41,88 @@ LLVM_GIT_REFS: dict[str, str] = {
 CMAKE_BUILD_TARGETS: tuple[str, ...] = (
     "install-llvm-headers",
     "install-mlir-headers",
-    "install-llvm-libraries",
-    "install-mlir-libraries",
     "llvm-config",
-    "mlir-tblgen",
-    "llvm-tblgen",
     "lld",
-    "llvm-pdbutil",
-    "llvm-profdata",
+    # Required MLIR C-API, dialects, extensions, passes, and LLVM IR translation targets:
+    "MLIRCAPIIR",
+    "MLIRCAPIArith",
+    "MLIRCAPIControlFlow",
+    "MLIRCAPIFunc",
+    "MLIRCAPILLVM",
+    "MLIRCAPIMemRef",
+    "MLIRCAPISCF",
+    "MLIRCAPITransforms",
+    "MLIRUBDialect",
+    "MLIRIndexDialect",
+    "MLIRDLTIDialect",
+    "MLIRFuncAllExtensions",
+    "MLIRSCFToControlFlow",
+    "MLIRArithToLLVM",
+    "MLIRControlFlowToLLVM",
+    "MLIRFuncToLLVM",
+    "MLIRMemRefToLLVM",
+    "MLIRUBToLLVM",
+    "MLIRIndexToLLVM",
+    "MLIRReconcileUnrealizedCasts",
+    "MLIRTargetLLVMIRExport",
+    "MLIRBuiltinToLLVMIRTranslation",
+    "MLIRLLVMToLLVMIRTranslation",
+    # Required LLVM middle-end, LTO, debug-info, and X86/AArch64 backend targets:
+    "LLVMPasses",
+    "LLVMLTO",
+    "LLVMDebugInfoPDB",
+    "LLVMDebugInfoDWARF",
+    "LLVMDebugInfoCodeView",
+    "LLVMSymbolize",
+    "LLVMOption",
+    "LLVMWindowsManifest",
+    "LLVMX86CodeGen",
+    "LLVMX86AsmParser",
+    "LLVMX86Desc",
+    "LLVMX86Disassembler",
+    "LLVMX86Info",
+    "LLVMX86TargetMCA",
+    "LLVMAArch64CodeGen",
+    "LLVMAArch64AsmParser",
+    "LLVMAArch64Desc",
+    "LLVMAArch64Disassembler",
+    "LLVMAArch64Info",
+    "LLVMAArch64Utils",
+    "LLVMMCA",
+)
+
+REQUIRED_LLVM_COMPONENTS: tuple[str, ...] = (
+    "all-targets",
+    "core",
+    "target",
+    "targetparser",
+    "analysis",
+    "bitreader",
+    "bitwriter",
+    "irreader",
+    "irprinter",
+    "linker",
+    "ipo",
+    "instrumentation",
+    "passes",
+    "lto",
+    "mc",
+    "mcparser",
+    "mcdisassembler",
+    "asmprinter",
+    "codegen",
+    "selectiondag",
+    "globalisel",
+    "debuginfodwarf",
+    "debuginfocodeview",
+    "debuginfopdb",
+    "object",
+    "option",
+    "remarks",
+    "support",
+    "demangle",
+    "binaryformat",
+    "profiledata",
 )
 
 STAGED_TOOL_NAMES: tuple[str, ...] = (
@@ -56,8 +130,6 @@ STAGED_TOOL_NAMES: tuple[str, ...] = (
     "mlir-tblgen.exe",
     "llvm-tblgen.exe",
     "lld-link.exe",
-    "llvm-pdbutil.exe",
-    "llvm-profdata.exe",
 )
 
 STAGED_HEADER_SUBDIRS: tuple[str, ...] = (
@@ -141,9 +213,10 @@ def build_cmake_configure_args(
 ) -> list[str]:
     """Constructs minimal Release `/MD` CMake configuration arguments for `llvm-project/llvm`.
 
-    Prefers Visual Studio's native `cl.exe` (matching the active MSVC STL headers initialized by
-    `ilammy/msvc-dev-cmd`) so runner STL upgrades never trigger `STL1000` Clang version mismatches.
-    Falls back to `clang-cl` with `/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH` only when `cl` is absent.
+    Prefers `clang-cl.exe` (passing `/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH` for VS 18 STL
+    compatibility and avoiding MSVC `HostARM64\\ARM64\\cl.exe` `C1001` backend ICEs on
+    `OpDefinitionsGen.cpp` while compiling LLVM/MLIR templates ~2.5x faster than `cl.exe`).
+    Falls back to `cl.exe` only when `clang-cl` is absent.
 
     Args:
         source_llvm_dir: Path to `llvm-project/llvm`.
@@ -175,7 +248,7 @@ def build_cmake_configure_args(
         "-DLLVM_ENABLE_TERMINFO=OFF",
         "-DLLVM_ENABLE_LIBXML2=OFF",
         "-DLLVM_ENABLE_ASSERTIONS=OFF",
-        "-DLLVM_OPTIMIZED_TABLEGEN=ON",
+        "-DLLVM_OPTIMIZED_TABLEGEN=OFF",
         "-DLLVM_INCLUDE_TESTS=OFF",
         "-DLLVM_INCLUDE_EXAMPLES=OFF",
         "-DLLVM_INCLUDE_BENCHMARKS=OFF",
@@ -189,16 +262,26 @@ def build_cmake_configure_args(
         "-DMLIR_ENABLE_EXECUTION_ENGINE=OFF",
         "-DMLIR_ENABLE_BINDINGS_PYTHON=OFF",
     ]
-    cl_bin = lookup("cl")  # type: ignore[operator]
-    if cl_bin:
-        args.append(f"-DCMAKE_C_COMPILER={cl_bin}")
-        args.append(f"-DCMAKE_CXX_COMPILER={cl_bin}")
+    clang_cl = lookup("clang-cl")  # type: ignore[operator]
+    if clang_cl:
+        args.append(f"-DCMAKE_C_COMPILER={clang_cl}")
+        args.append(f"-DCMAKE_CXX_COMPILER={clang_cl}")
+        args.append("-DCMAKE_C_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH")
+        args.append(
+            "-DCMAKE_CXX_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH "
+            "/D_SILENCE_NONFLOATING_COMPLEX_DEPRECATION_WARNING"
+        )
+        lld_link = lookup("lld-link")  # type: ignore[operator]
+        if lld_link:
+            args.append(f"-DCMAKE_LINKER={lld_link}")
     else:
-        clang_cl = lookup("clang-cl")  # type: ignore[operator]
-        if clang_cl:
-            args.append(f"-DCMAKE_C_COMPILER={clang_cl}")
-            args.append(f"-DCMAKE_CXX_COMPILER={clang_cl}")
-            args.append("-DCMAKE_CXX_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH")
+        cl_bin = lookup("cl")  # type: ignore[operator]
+        if cl_bin:
+            args.append(f"-DCMAKE_C_COMPILER={cl_bin}")
+            args.append(f"-DCMAKE_CXX_COMPILER={cl_bin}")
+            args.append(
+                "-DCMAKE_CXX_FLAGS=/D_SILENCE_NONFLOATING_COMPLEX_DEPRECATION_WARNING"
+            )
     return args
 
 
@@ -362,7 +445,7 @@ def build_and_stage_from_source(spec: ProvisionSpec) -> None:
                 f"staged llvm-config reported `{ver_out}`, expected `{spec.llvm_version}.x`"
             )
         subprocess.run(
-            [llvm_cfg_exe, "--link-static", "--libnames"],
+            [llvm_cfg_exe, "--link-static", "--libnames", *REQUIRED_LLVM_COMPONENTS],
             stdout=subprocess.DEVNULL,
             check=True,
         )
@@ -376,8 +459,8 @@ def stage_compact_sdk(
     """Copies only required `bin/`, `include/`, and `lib/` artifacts into `prefix`.
 
     Args:
-        raw_install_dir: Full CMake install tree.
-        build_dir: CMake build tree (probed for `llvm-config.exe` if not installed by default).
+        raw_install_dir: CMake header install tree (`install-llvm-headers` + `install-mlir-headers`).
+        build_dir: CMake Ninja build tree containing `bin/*.exe` and `lib/*.lib`.
         prefix: Compact cached destination directory.
     """
     if prefix.exists():
@@ -408,11 +491,11 @@ def stage_compact_sdk(
         if src_hdr.is_dir():
             shutil.copytree(src_hdr, prefix / "include" / hdr_sub)
 
-    raw_lib = raw_install_dir / "lib"
-    if raw_lib.is_dir():
-        for lib_file in sorted(raw_lib.glob("*.lib")):
-            if lib_file.name.startswith(("LLVM", "MLIR", "Remarks", "LTO")):
-                shutil.copy2(lib_file, prefix / "lib" / lib_file.name)
+    for lib_source_dir in (build_dir / "lib", raw_install_dir / "lib"):
+        if lib_source_dir.is_dir():
+            for lib_file in sorted(lib_source_dir.glob("*.lib")):
+                if lib_file.name.startswith(("LLVM", "MLIR", "Remarks", "LTO")):
+                    shutil.copy2(lib_file, prefix / "lib" / lib_file.name)
 
 
 def run_self_test() -> int:
@@ -454,49 +537,61 @@ def run_self_test() -> int:
         assert exports["LLVM_SYS_201_PREFIX"] == str(fake_prefix)
         assert exports["TABLEGEN_200_PREFIX"] == str(fake_prefix)
 
-        cmake_cl = build_cmake_configure_args(
+        cmake_both = build_cmake_configure_args(
             tmp / "src",
             tmp / "build",
             fake_prefix,
-            which_fn=lambda name: "C:/VC/cl.exe" if name == "cl" else "C:/LLVM/clang-cl.exe",
+            which_fn=lambda name: {
+                "cl": "C:/VC/cl.exe",
+                "clang-cl": "C:/LLVM/clang-cl.exe",
+                "lld-link": "C:/LLVM/lld-link.exe",
+            }.get(name),
         )
-        assert "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL" in cmake_cl
-        assert "-DLLVM_TARGETS_TO_BUILD=X86;AArch64" in cmake_cl
-        assert "-DLLVM_BUILD_TOOLS=OFF" in cmake_cl
-        assert "-DCMAKE_CXX_COMPILER=C:/VC/cl.exe" in cmake_cl
+        assert "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL" in cmake_both
+        assert "-DLLVM_TARGETS_TO_BUILD=X86;AArch64" in cmake_both
+        assert "-DLLVM_BUILD_TOOLS=OFF" in cmake_both
+        assert "-DLLVM_OPTIMIZED_TABLEGEN=OFF" in cmake_both
+        assert "-DCMAKE_CXX_COMPILER=C:/LLVM/clang-cl.exe" in cmake_both
+        assert "-DCMAKE_LINKER=C:/LLVM/lld-link.exe" in cmake_both
         assert (
-            "-DCMAKE_CXX_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
-            not in cmake_cl
+            "-DCMAKE_C_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" in cmake_both
         )
 
-        cmake_clang = build_cmake_configure_args(
+        cmake_cl_only = build_cmake_configure_args(
             tmp / "src",
             tmp / "build",
             fake_prefix,
-            which_fn=lambda name: (
-                "C:/LLVM/clang-cl.exe" if name == "clang-cl" else None
-            ),
+            which_fn=lambda name: "C:/VC/cl.exe" if name == "cl" else None,
         )
-        assert "-DCMAKE_CXX_COMPILER=C:/LLVM/clang-cl.exe" in cmake_clang
+        assert "-DCMAKE_CXX_COMPILER=C:/VC/cl.exe" in cmake_cl_only
         assert (
-            "-DCMAKE_CXX_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
-            in cmake_clang
+            "-DCMAKE_C_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+            not in cmake_cl_only
         )
         assert LLVM_GIT_REFS["20"] == "llvmorg-20.1.8"
         assert LLVM_GIT_REFS["23"] == "llvmorg-23.1.7"
+        assert "install-mlir-libraries" not in CMAKE_BUILD_TARGETS
+        assert "install-llvm-libraries" not in CMAKE_BUILD_TARGETS
+        assert "MLIRArithToLLVM" in CMAKE_BUILD_TARGETS
+        assert "LLVMPasses" in CMAKE_BUILD_TARGETS
+        assert "all-targets" in REQUIRED_LLVM_COMPONENTS
 
         raw_inst = tmp / "raw-inst"
         bld_dir = tmp / "bld-dir"
         (bld_dir / "bin").mkdir(parents=True)
+        (bld_dir / "lib").mkdir(parents=True)
         (bld_dir / "bin" / "lld.exe").write_bytes(b"MZ")
         (bld_dir / "bin" / "llvm-config.exe").write_bytes(b"MZ")
+        (bld_dir / "lib" / "MLIRIR.lib").write_bytes(b"LIB")
+        (bld_dir / "lib" / "LLVMCore.lib").write_bytes(b"LIB")
         (raw_inst / "include" / "mlir-c").mkdir(parents=True)
         (raw_inst / "include" / "llvm-c").mkdir(parents=True)
-        (raw_inst / "include" / "mlir-c" / "IR.h").write_text("/* ir */\n", encoding="utf-8")
-        (raw_inst / "include" / "llvm-c" / "Core.h").write_text("/* core */\n", encoding="utf-8")
-        (raw_inst / "lib").mkdir(parents=True)
-        (raw_inst / "lib" / "MLIRIR.lib").write_bytes(b"LIB")
-        (raw_inst / "lib" / "LLVMCore.lib").write_bytes(b"LIB")
+        (raw_inst / "include" / "mlir-c" / "IR.h").write_text(
+            "/* ir */\n", encoding="utf-8"
+        )
+        (raw_inst / "include" / "llvm-c" / "Core.h").write_text(
+            "/* core */\n", encoding="utf-8"
+        )
         staged_out = tmp / "staged-out"
         stage_compact_sdk(raw_inst, bld_dir, staged_out)
         assert is_valid_staged_sdk(staged_out)

@@ -292,6 +292,17 @@ fn cob_file_path_probe_and_literal_only_resolution() -> Result<()> {
             non_utf8.to_path_buf()
         );
     }
+    #[cfg(windows)]
+    {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt as _;
+        let non_utf8_os = OsString::from_wide(&[0xD800]);
+        let non_utf8 = Path::new(&non_utf8_os);
+        assert_eq!(
+            resolve_cob_file_path_with_probe(non_utf8, &env_fp, true, |_| true),
+            non_utf8.to_path_buf()
+        );
+    }
     Ok(())
 }
 
@@ -1090,6 +1101,8 @@ fn windows_file_paths_ntfs_flags_and_64kib_crlf_slab_boundary() -> Result<()> {
 
     let mut eng =
         LineSequentialFileEngine::with_backend(cfg, Box::new(mem), FileLockRegistry::new());
+    assert_eq!(eng.current_stream_offset(), 0);
+    eng.seek_stream_offset(0);
     assert_eq!(
         eng.open(p_edge, OpenMode::Input),
         FileStatusKind::Success00.code()
@@ -1102,6 +1115,9 @@ fn windows_file_paths_ntfs_flags_and_64kib_crlf_slab_boundary() -> Result<()> {
     assert_eq!(r2.record.as_deref(), Some(b"SECOND".as_slice()));
     let r3 = eng.read_next();
     assert_eq!(r3.status, FileStatusKind::AtEnd10.code());
+    assert!(eng.current_stream_offset() > 0);
+    eng.seek_stream_offset(0);
+    assert_eq!(eng.current_stream_offset(), 0);
     let _ = eng.close(CloseDisposition::Normal);
     Ok(())
 }

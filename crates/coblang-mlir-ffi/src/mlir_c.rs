@@ -277,22 +277,22 @@ unsafe extern "C" {
     /// * `registry` - Owned `MlirDialectRegistry` to destroy.
     pub fn mlirDialectRegistryDestroy(registry: MlirDialectRegistry);
 
-    /// Registers all upstream MLIR dialects into `registry` (`mlirRegisterAllDialects`).
+    /// Registers all required COBOL/LLVM MLIR dialects and conversion extensions into `registry` (`coblang_mlir_register_dialects`).
     ///
     /// # Arguments
     ///
     /// * `registry` - Target `MlirDialectRegistry`.
-    pub fn mlirRegisterAllDialects(registry: MlirDialectRegistry);
+    pub fn coblang_mlir_register_dialects(registry: MlirDialectRegistry);
 
-    /// Registers all LLVM IR translation interfaces on `context` (`mlirRegisterAllLLVMTranslations`).
+    /// Registers `builtin` and `llvm` dialect LLVM IR translation interfaces on `context` (`coblang_mlir_register_llvm_translations`).
     ///
     /// # Arguments
     ///
     /// * `context` - Target `MlirContext`.
-    pub fn mlirRegisterAllLLVMTranslations(context: MlirContext);
+    pub fn coblang_mlir_register_llvm_translations(context: MlirContext);
 
-    /// Registers all upstream MLIR passes globally (`mlirRegisterAllPasses`).
-    pub fn mlirRegisterAllPasses();
+    /// Performs one-time MLIR pass-subsystem initialization (`coblang_mlir_register_passes`).
+    pub fn coblang_mlir_register_passes();
 
     /// Creates a file/line/column `MlirLocation` (`mlirLocationFileLineColGet`).
     ///

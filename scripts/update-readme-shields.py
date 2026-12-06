@@ -150,6 +150,7 @@ def configure_llvm_mlir_env(env: dict[str, str]) -> None:
         "/usr/local/opt/llvm@20",
         "/usr/lib/llvm-20",
     )
+
     def _has_mlir_headers(candidate: str) -> bool:
         p = pathlib.Path(candidate)
         return p.is_dir() and (p / "include" / "mlir-c" / "IR.h").is_file()

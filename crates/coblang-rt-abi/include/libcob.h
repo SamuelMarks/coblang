@@ -15,6 +15,11 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4127 4255 4611)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -555,6 +560,10 @@ void coblang_rt_register_callfh(int (*handler)(unsigned char *, FCD3 *));
 
 #ifdef __cplusplus
 }
+#endif
+
+#if defined(_MSC_VER)
+#pragma warning(pop)
 #endif
 
 #endif /* COBLANG_RT_LIBCOB_H */

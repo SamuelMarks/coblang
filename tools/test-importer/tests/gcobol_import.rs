@@ -1,6 +1,6 @@
 //! Unit and full-tree integration tests for Phase 2 (`gcobol` `DejaGnu` importer & taxonomy).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use coblang_common::{
     Capability, CompilationMode, CompileCobolSpec, Dialect, FeatureTag, OptimizationLevel,
@@ -339,7 +339,7 @@ fn import_full_gcobol_cache_and_synthetic_modes() -> Result<()> {
         backend: CompilerBackend::InProcessScaffold,
         sandbox_root: tmp_out.join("dryrun-sbx"),
         sandbox_retention: SandboxRetention::CleanAlways,
-        c_compiler: PathBuf::from("clang"),
+        c_compiler: coblang_test_runner::process::default_host_c_compiler(),
         capabilities: HostCapabilities::from_explicit(
             &[Capability::PosixTools],
             IconvProbePolicy::ProbeSystemIconv,

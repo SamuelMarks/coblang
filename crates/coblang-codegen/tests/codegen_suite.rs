@@ -531,16 +531,26 @@ STOP RUN.
 /// * `rt_dir` - Runtime library directory.
 #[cfg(windows)]
 fn verify_system_linker_on_windows(dir: &std::path::Path, rt_dir: &std::path::Path) -> Result<()> {
+    let sys_ok = dir.join("sys_ok.cmd");
+    let sys_fail = dir.join("sys_fail.cmd");
+    fs::write(&sys_ok, b"@exit /b 0\r\n")?;
+    fs::write(&sys_fail, b"@exit /b 1\r\n")?;
     let sys_base = LinkerInvocationSpec {
-        linker_bin: String::from("cmd.exe"),
+        linker_bin: sys_ok.display().to_string(),
         kind: LinkArtifactKind::SharedModule,
-        object_inputs: vec![PathBuf::from("/C"), PathBuf::from("rem")],
+        object_inputs: vec![dir.join("in.obj")],
         output_path: dir.join("sys_ok.tmp"),
         runtime_lib_dir: rt_dir.to_path_buf(),
         extra_lib_dirs: vec![dir.to_path_buf()],
         extra_libs: vec![String::from("m")],
     };
     invoke_system_linker(&sys_base)?;
+    invoke_system_linker(&LinkerInvocationSpec {
+        kind: LinkArtifactKind::Executable,
+        extra_lib_dirs: Vec::new(),
+        extra_libs: Vec::new(),
+        ..sys_base.clone()
+    })?;
     assert!(matches!(
         invoke_system_linker(&LinkerInvocationSpec {
             linker_bin: String::from("C:/definitely/missing/linker-xyz.exe"),
@@ -553,7 +563,7 @@ fn verify_system_linker_on_windows(dir: &std::path::Path, rt_dir: &std::path::Pa
     ));
     assert!(matches!(
         invoke_system_linker(&LinkerInvocationSpec {
-            object_inputs: vec![PathBuf::from("/C"), PathBuf::from("exit 1")],
+            linker_bin: sys_fail.display().to_string(),
             ..sys_base
         }),
         Err(CoblangError::LinkerInvocation {
@@ -1333,11 +1343,37 @@ impl coblang_codegen::MsvcFsProbe for MockMsvcProbe {
     }
 }
 
-/// Covers `MsvcLinkerSpec::build_args`, `invoke_msvc_linker`, and `format_combined_command_error` across all branches.
-#[test]
-fn msvc_linker_spec_and_combined_diagnostics_coverage() -> Result<()> {
-    use coblang_codegen::{MsvcLinkerSpec, format_combined_command_error, invoke_msvc_linker};
-    use coblang_common::{LinkerFlavor, RuntimeLinkStrategy, StackReserveBytes, TargetArch};
+/// Returns `(ok_linker_bin, fail_linker_bin)` commands for `invoke_msvc_linker` tests on the active host OS.
+///
+/// # Arguments
+///
+/// * `dir` - Temporary directory for Windows `.cmd` scripts.
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "Writes .cmd scripts on Windows; returns static paths on Unix."
+)]
+fn prepare_mock_msvc_linker_bins(dir: &std::path::Path) -> Result<(String, String)> {
+    #[cfg(windows)]
+    {
+        let ok_cmd = dir.join("ok_link.cmd");
+        let fail_cmd = dir.join("fail_link.cmd");
+        fs::write(&ok_cmd, b"@exit /b 0\r\n")?;
+        fs::write(&fail_cmd, b"@echo LNK2019>&2\r\n@exit /b 1\r\n")?;
+        Ok((ok_cmd.display().to_string(), fail_cmd.display().to_string()))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        Ok((
+            String::from("/usr/bin/true"),
+            String::from("/usr/bin/false"),
+        ))
+    }
+}
+
+/// Verifies `format_combined_command_error` across stderr-only, stdout-only, and combined outputs.
+fn verify_combined_command_error_cases() {
+    use coblang_codegen::format_combined_command_error;
 
     assert_eq!(format_combined_command_error(b"", b"err-only"), "err-only");
     assert_eq!(
@@ -1348,11 +1384,20 @@ fn msvc_linker_spec_and_combined_diagnostics_coverage() -> Result<()> {
         format_combined_command_error(b"LNK2019\n", b"fatal\n"),
         "LNK2019\nfatal"
     );
+}
 
+/// Covers `MsvcLinkerSpec::build_args`, `invoke_msvc_linker`, and `format_combined_command_error` across all branches.
+#[test]
+fn msvc_linker_spec_and_combined_diagnostics_coverage() -> Result<()> {
+    use coblang_codegen::{MsvcLinkerSpec, invoke_msvc_linker};
+    use coblang_common::{LinkerFlavor, RuntimeLinkStrategy, StackReserveBytes, TargetArch};
+
+    verify_combined_command_error_cases();
     let dir = make_temp_dir()?;
+    let (ok_linker_bin, fail_linker_bin) = prepare_mock_msvc_linker_bins(&dir)?;
     let exe_spec = MsvcLinkerSpec {
         flavor: LinkerFlavor::LldLink,
-        linker_bin: String::from("/usr/bin/true"),
+        linker_bin: ok_linker_bin,
         arch: TargetArch::X86_64,
         kind: LinkArtifactKind::Executable,
         object_inputs: vec![dir.join("a.obj")],
@@ -1377,7 +1422,7 @@ fn msvc_linker_spec_and_combined_diagnostics_coverage() -> Result<()> {
 
     let dll_lto_spec = MsvcLinkerSpec {
         flavor: LinkerFlavor::LldLink,
-        linker_bin: String::from("/usr/bin/false"),
+        linker_bin: fail_linker_bin,
         arch: TargetArch::Aarch64,
         kind: LinkArtifactKind::SharedModule,
         object_inputs: vec![dir.join("m.obj")],
@@ -1397,7 +1442,10 @@ fn msvc_linker_spec_and_combined_diagnostics_coverage() -> Result<()> {
     assert!(dll_args.iter().any(|a| a == "coblang_rt_lto.lib"));
     assert!(matches!(
         invoke_msvc_linker(&dll_lto_spec),
-        Err(CoblangError::LinkerInvocation { .. })
+        Err(CoblangError::LinkerInvocation {
+            exit_code: Some(_),
+            ..
+        })
     ));
 
     let stat_spec = MsvcLinkerSpec {
@@ -1462,16 +1510,34 @@ fn msvc_sdk_discovery_tiers_and_host_probe_coverage() -> Result<()> {
         host_probe.list_dir_names(&dir.join("missing")),
         Vec::<String>::new()
     );
-    assert_eq!(host_probe.query_vswhere_install_path(), None);
+    let host_vswhere = host_probe.query_vswhere_install_path();
+    #[cfg(not(windows))]
+    assert_eq!(host_vswhere, None);
+    #[cfg(windows)]
+    let _ = host_vswhere;
     assert_eq!(
-        run_vswhere_install_query(std::path::Path::new("/usr/bin/false")),
+        run_vswhere_install_query(std::path::Path::new("/definitely-missing-vswhere-xyz")),
         None
     );
-    assert_eq!(
-        run_vswhere_install_query(std::path::Path::new("/usr/bin/true")),
-        None
+    #[cfg(windows)]
+    let (vsw_fail, vsw_empty, vsw_ok) = {
+        let f_cmd = dir.join("vsw_fail.cmd");
+        let e_cmd = dir.join("vsw_empty.cmd");
+        let o_cmd = dir.join("vsw_ok.cmd");
+        fs::write(&f_cmd, b"@exit /b 1\r\n")?;
+        fs::write(&e_cmd, b"@exit /b 0\r\n")?;
+        fs::write(&o_cmd, b"@echo C:\\VS2022\r\n")?;
+        (f_cmd, e_cmd, o_cmd)
+    };
+    #[cfg(not(windows))]
+    let (vsw_fail, vsw_empty, vsw_ok) = (
+        PathBuf::from("/usr/bin/false"),
+        PathBuf::from("/usr/bin/true"),
+        PathBuf::from("/bin/echo"),
     );
-    assert!(run_vswhere_install_query(std::path::Path::new("/bin/echo")).is_some());
+    assert_eq!(run_vswhere_install_query(&vsw_fail), None);
+    assert_eq!(run_vswhere_install_query(&vsw_empty), None);
+    assert!(run_vswhere_install_query(&vsw_ok).is_some());
     let _ = fs::remove_dir_all(&dir);
 
     let empty_probe = MockMsvcProbe {

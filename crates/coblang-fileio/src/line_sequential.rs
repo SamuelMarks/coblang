@@ -397,6 +397,36 @@ impl LineSequentialFileEngine {
         self.state.last_status_code()
     }
 
+    /// Returns the current physical byte offset of the open underlying stream (`0` when closed or virtual-absent).
+    #[must_use]
+    pub fn current_stream_offset(&mut self) -> u64 {
+        match &mut self.session {
+            Some(LineSession {
+                handle: ActiveLineHandle::Stream { stream, .. },
+                ..
+            }) => stream.seek_pos(SeekFrom::Current(0)).unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// Repositions the open underlying stream and read buffer to `offset` (`no-op` when closed).
+    ///
+    /// # Arguments
+    ///
+    /// * `offset` - Target physical byte offset from start of file.
+    pub fn seek_stream_offset(&mut self, offset: u64) {
+        if let Some(LineSession {
+            handle: ActiveLineHandle::Stream {
+                stream, read_buf, ..
+            },
+            ..
+        }) = &mut self.session
+        {
+            let _ = stream.seek_pos(SeekFrom::Start(offset));
+            read_buf.reset_at_offset(offset);
+        }
+    }
+
     /// Executes `OPEN {INPUT | OUTPUT | I-O | EXTEND}` honoring `config.io_policy`.
     ///
     /// # Arguments

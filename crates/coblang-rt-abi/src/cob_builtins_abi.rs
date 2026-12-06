@@ -3984,14 +3984,15 @@ fn inspect_open_fd_for_path(target_path: &Path) -> Option<(i32, i32, i64)> {
 }
 
 #[cfg(windows)]
-/// Stub returning `None` on Windows where integer POSIX file-descriptor table scanning does not apply.
+/// Inspects open `FILEIO_STATE` connectors on Windows to locate the active `LINE SEQUENTIAL`
+/// handle, reopen mode, and physical byte offset for `target_path`.
 ///
 /// # Arguments
 ///
-/// * `_target_path` - Ignored target path.
+/// * `target_path` - Canonical or resolved filesystem path of the open file.
 #[must_use]
-const fn inspect_open_fd_for_path(_target_path: &Path) -> Option<(i32, i32, i64)> {
-    None
+fn inspect_open_fd_for_path(target_path: &Path) -> Option<(i32, i32, i64)> {
+    crate::fileio_abi::inspect_open_x91_connector(target_path)
 }
 
 /// Returns `true` when `bytes` begins with a logical line containing an unescaped control byte (`0x01..=0x1F`
@@ -4234,15 +4235,15 @@ pub fn refresh_open_x91_line_seq_file(
     bridge: &CobX91FileBridge,
     record_preview: Option<&[u8]>,
 ) {
+    #[cfg(unix)]
     unsafe extern "C" {
         /// Repositions open file descriptor `fd` to `offset` from `whence` (`0` = `SEEK_SET`).
         ///
         /// # Arguments
         ///
-        /// * `fd` - Open POSIX/UCRT file descriptor.
+        /// * `fd` - Open POSIX file descriptor.
         /// * `offset` - Byte offset.
         /// * `whence` - Origin (`0` for `SEEK_SET`).
-        #[cfg_attr(windows, link_name = "_lseeki64")]
         fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
     }
 
@@ -4308,9 +4309,16 @@ pub fn refresh_open_x91_line_seq_file(
         }
         if let Some((reopened_fd, _, _)) = inspect_open_fd_for_path(target_path) {
             if reopen_mode != 1 && reopen_mode != 3 && cur_off > 0 {
+                #[cfg(unix)]
                 // SAFETY: `reopened_fd` is a valid open `INPUT`/`I-O` file descriptor.
                 unsafe {
                     let _ = lseek(reopened_fd, cur_off, 0);
+                }
+                #[cfg(windows)]
+                {
+                    let seek_u64 = u64::try_from(cur_off).unwrap_or(0);
+                    let _ =
+                        crate::fileio_abi::access_open_x91_connector(reopened_fd, Some(seek_u64));
                 }
             }
             let off_usize = usize::try_from(cur_off.max(0)).unwrap_or(0);

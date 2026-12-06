@@ -429,6 +429,9 @@ fn line_sequential_pipes_abi() -> Result<()> {
     ls_spec.max_record_bytes = 32;
     let lsb = encode_file_connector_spec(&ls_spec);
     let mut st = *b"00";
+    #[cfg(windows)]
+    let out_cmd = format!(r#"> findstr "^" > "{}""#, pipe_target.display());
+    #[cfg(not(windows))]
     let out_cmd = format!("> cat > '{}'", pipe_target.display());
 
     // SAFETY: All slice/buffer pointers and lengths passed to `coblang_rt_file_*` are valid in-bounds locals.
@@ -465,6 +468,9 @@ fn line_sequential_pipes_abi() -> Result<()> {
     }
     assert_eq!(fs::read_to_string(&pipe_target)?.trim(), "HELLO PIPE");
 
+    #[cfg(windows)]
+    let in_cmd = String::from("< echo FROM_PIPE");
+    #[cfg(not(windows))]
     let in_cmd = String::from(
         "< printf 'FROM_PIPE
 '",

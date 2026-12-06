@@ -189,9 +189,18 @@ fn msvc_cl_companion_args_ctor_shim_and_path_helpers() -> Result<()> {
         true,
     );
     assert!(shim_c.contains(".CRT$XCU"));
+    assert!(shim_c.contains("/include:__coblang_ctor_ptr"));
     assert!(shim_c.contains("SetConsoleCtrlHandler"));
     assert!(shim_c.contains("my_fh"));
     assert!(shim_c.contains("coblang_rt_set_implicit_init(1)"));
+    assert_eq!(
+        coblang_scaffold_driver::cli_features::strip_win32_verbatim_prefix("//?/C:/work/p.cob"),
+        "C:/work/p.cob"
+    );
+    assert_eq!(
+        coblang_scaffold_driver::cli_features::strip_win32_verbatim_prefix("/work/p.cob"),
+        "/work/p.cob"
+    );
     Ok(())
 }
 
@@ -257,6 +266,17 @@ fn cross_target_windows_msvc_coff_and_thinlto_driver_e2e() -> Result<()> {
     assert_eq!(lto_code, CobolExitCode::SUCCESS);
     let lto_bytes = fs::read(dir.join("winprog_lto.obj"))?;
     assert_eq!(lto_bytes.get(..2), Some(&b"BC"[..]));
+
+    let elf_code = execute_compiler_driver_typed(
+        DriverFlavor::Coblang,
+        &svec(&["-c", "--target=x86_64-unknown-linux-gnu", "winprog.cob"]),
+        &[],
+        &dir,
+        &mut out,
+        &mut err,
+    )?;
+    assert_eq!(elf_code, CobolExitCode::SUCCESS);
+    assert!(dir.join("winprog.o").is_file());
 
     #[cfg(windows)]
     {

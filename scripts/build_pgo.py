@@ -61,7 +61,11 @@ def exe_suffix_for_target(target_triple: str | None) -> str:
 
 
 def discover_llvm_profdata(env: dict[str, str]) -> pathlib.Path:
-    """Locates `llvm-profdata` across LLVM/MLIR prefixes, `rustup` `llvm-tools`, and `PATH`.
+    """Locates `llvm-profdata` matching `rustc` across `rustup` `llvm-tools`, LLVM prefixes, and `PATH`.
+
+    Prefers `rustc --print sysroot`'s bundled `llvm-tools-preview` `llvm-profdata` ahead of system
+    LLVM 20/23 installations so `.profraw` format versions emitted by `-Cprofile-generate` always
+    match the profile merger.
 
     Args:
         env: Process environment dictionary to inspect.
@@ -77,31 +81,6 @@ def discover_llvm_profdata(env: dict[str, str]) -> pathlib.Path:
     if override and pathlib.Path(override).is_file():
         return pathlib.Path(override)
 
-    for prefix_var in (
-        "MLIR_SYS_230_PREFIX",
-        "LLVM_SYS_231_PREFIX",
-        "MLIR_SYS_200_PREFIX",
-        "LLVM_SYS_201_PREFIX",
-    ):
-        raw_prefix = env.get(prefix_var)
-        if raw_prefix:
-            cand = pathlib.Path(raw_prefix) / "bin" / exe_name
-            if cand.is_file():
-                return cand
-
-    for std_prefix in (
-        pathlib.Path("C:/llvm-mlir-23"),
-        pathlib.Path("C:/llvm-mlir-20"),
-        pathlib.Path("C:/Program Files/LLVM"),
-        pathlib.Path("/opt/homebrew/opt/llvm@23"),
-        pathlib.Path("/opt/homebrew/opt/llvm@20"),
-        pathlib.Path("/usr/lib/llvm-23"),
-        pathlib.Path("/usr/lib/llvm-20"),
-    ):
-        cand = std_prefix / "bin" / exe_name
-        if cand.is_file():
-            return cand
-
     sysroot_proc = subprocess.run(
         ["rustc", "--print", "sysroot"],
         env=env,
@@ -116,6 +95,35 @@ def discover_llvm_profdata(env: dict[str, str]) -> pathlib.Path:
             for match in sorted(rustlib.glob(f"*/bin/{exe_name}")):
                 if match.is_file():
                     return match
+
+    for prefix_var in (
+        "MLIR_SYS_230_PREFIX",
+        "LLVM_SYS_231_PREFIX",
+        "MLIR_SYS_200_PREFIX",
+        "LLVM_SYS_201_PREFIX",
+    ):
+        raw_prefix = env.get(prefix_var)
+        if raw_prefix:
+            cand = pathlib.Path(raw_prefix) / "bin" / exe_name
+            if cand.is_file():
+                return cand
+
+    for std_prefix in (
+        pathlib.Path("C:/llvm-mlir-23"),
+        pathlib.Path("C:/llvm-mlir-23-x64"),
+        pathlib.Path("C:/llvm-mlir-23-arm64"),
+        pathlib.Path("C:/llvm-mlir-20"),
+        pathlib.Path("C:/llvm-mlir-20-x64"),
+        pathlib.Path("C:/llvm-mlir-20-arm64"),
+        pathlib.Path("C:/Program Files/LLVM"),
+        pathlib.Path("/opt/homebrew/opt/llvm@23"),
+        pathlib.Path("/opt/homebrew/opt/llvm@20"),
+        pathlib.Path("/usr/lib/llvm-23"),
+        pathlib.Path("/usr/lib/llvm-20"),
+    ):
+        cand = std_prefix / "bin" / exe_name
+        if cand.is_file():
+            return cand
 
     which_hit = shutil.which(exe_name, path=env.get("PATH"))
     if which_hit:
@@ -247,6 +255,12 @@ def execute_training_workloads(
     train_env["PATH"] = (
         f"{release_dir}{os.pathsep}{prev_path}" if prev_path else str(release_dir)
     )
+    if os.name != "nt":
+        for dyn_var in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
+            prev_dyn = train_env.get(dyn_var, "")
+            train_env[dyn_var] = (
+                f"{release_dir}{os.pathsep}{prev_dyn}" if prev_dyn else str(release_dir)
+            )
 
     suite_files = sorted((cfg.repo_root / "benchmarks" / "suite").glob("*.cob"))
     for cob_file in suite_files:
@@ -364,6 +378,12 @@ def run_self_test() -> int:
         assert "llvm-20" in cmd
         rc = run_pgo_pipeline(cfg, dict(os.environ))
         assert rc == 0
+    ns_locked = parse_args(
+        ["--target", "x86_64-unknown-linux-gnu", "--locked", "--dry-run"]
+    )
+    assert ns_locked.locked is True and ns_locked.unlocked is False
+    ns_unlocked = parse_args(["--unlocked", "--dry-run"])
+    assert ns_unlocked.unlocked is True
     print("build_pgo.py self-test passed.")
     return 0
 
@@ -391,7 +411,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=None,
         help="Directory for intermediate PGO profiles",
     )
-    parser.add_argument(
+    lock_group = parser.add_mutually_exclusive_group()
+    lock_group.add_argument(
+        "--locked",
+        action="store_true",
+        help="Pass `--locked` when invoking Cargo (default)",
+    )
+    lock_group.add_argument(
         "--unlocked",
         action="store_true",
         help="Omit `--locked` when invoking Cargo",

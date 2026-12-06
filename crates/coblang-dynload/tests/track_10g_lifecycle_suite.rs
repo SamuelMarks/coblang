@@ -654,7 +654,7 @@ fn lifecycle_init_tidy_stdio_signals_and_env_coverage() {
 
     // SAFETY: Serialized under `serial_lock`.
     unsafe {
-        let prev_pipe = signal(13, custom_noop_sig_handler as *const () as usize);
+        let prev_segv = signal(11, custom_noop_sig_handler as *const () as usize);
         std::env::set_var("COB_SIGNAL_REGIME", "1");
         with_c_abi_state(|st| {
             st.install_signal_regime_handlers(true);
@@ -669,7 +669,7 @@ fn lifecycle_init_tidy_stdio_signals_and_env_coverage() {
             st.restore_signal_handlers();
         });
         std::env::remove_var("COB_SIGNAL_REGIME");
-        let _ = signal(13, prev_pipe);
+        let _ = signal(11, prev_segv);
         custom_noop_sig_handler(0);
 
         with_c_abi_state(|st| {
@@ -2508,12 +2508,13 @@ fn run_strict_100_branch_closure_part1(tmp_dir: &std::path::Path) {
             st.install_one_signal(-1, 0, 0);
         });
         std::env::set_var("COB_SIGNAL_REGIME", "1");
-        let _ = signal(13, 0);
+        let prev_dfl = signal(11, 0);
         with_c_abi_state(|st| {
             st.install_signal_regime_handlers(false);
-            st.install_one_signal(13, cob_sig_handler as *const () as usize, 1);
+            st.install_one_signal(11, cob_sig_handler as *const () as usize, 1);
             st.restore_signal_handlers();
         });
+        let _ = signal(11, prev_dfl);
         std::env::remove_var("COB_SIGNAL_REGIME");
 
         // `should_exit_on_unhandled_call_error` short-circuit arms.

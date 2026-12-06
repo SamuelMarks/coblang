@@ -15,10 +15,11 @@ use std::process::{Command, ExitCode};
 
 use coblang_common::{CoblangError, LlvmToolchainVersion, MsvcCrtLinkage, Result};
 use toolchain_config::{
-    LlvmLinkMode, ToolchainEnvInputs, candidate_llvm_config_paths, classify_llvm_link_mode,
-    cxx_stdlib_link_name, parse_shared_library_stem, parse_static_archive_stem,
-    parse_system_lib_directives, resolve_requested_version, tokenize_llvm_config_words,
-    validate_probed_version, verify_msvc_crt_compatibility,
+    LlvmLinkMode, REQUIRED_LLVM_COMPONENTS, ToolchainEnvInputs, candidate_llvm_config_paths,
+    classify_llvm_link_mode, cxx_stdlib_link_name, parse_shared_library_stem,
+    parse_static_archive_stem, parse_system_lib_directives, resolve_requested_version,
+    should_link_mlir_static_stem, tokenize_llvm_config_words, validate_probed_version,
+    verify_msvc_crt_compatibility,
 };
 
 /// Entrypoint invoked by Cargo prior to compiling `coblang-mlir-ffi`.
@@ -235,6 +236,7 @@ fn emit_mlir_and_llvm_libs(
                 if let Some(name) = entry.path().file_name().and_then(OsStr::to_str)
                     && (name.starts_with("libMLIR") || name.starts_with("MLIR"))
                     && let Some(stem) = parse_static_archive_stem(name)
+                    && should_link_mlir_static_stem(stem)
                 {
                     mlir_stems.push(String::from(stem));
                 }
@@ -251,6 +253,7 @@ fn emit_mlir_and_llvm_libs(
                 if let Some(name) = entry.path().file_name().and_then(OsStr::to_str)
                     && name.starts_with("libMLIRCAPI")
                     && let Some(stem) = parse_static_archive_stem(name)
+                    && should_link_mlir_static_stem(stem)
                 {
                     capi_stems.push(String::from(stem));
                 }
@@ -268,7 +271,11 @@ fn emit_mlir_and_llvm_libs(
     }
 
     let mode_flag = link_mode.llvm_config_flag();
-    let libnames = run_llvm_config(llvm_config, &[mode_flag, "--libnames"])?;
+    let mut libname_args = Vec::with_capacity(2 + REQUIRED_LLVM_COMPONENTS.len());
+    libname_args.push(mode_flag);
+    libname_args.push("--libnames");
+    libname_args.extend_from_slice(&REQUIRED_LLVM_COMPONENTS);
+    let libnames = run_llvm_config(llvm_config, &libname_args)?;
     for token in tokenize_llvm_config_words(&libnames) {
         match link_mode {
             LlvmLinkMode::Static => {
@@ -285,7 +292,11 @@ fn emit_mlir_and_llvm_libs(
     }
 
     if link_mode == LlvmLinkMode::Static {
-        let sys_libs = run_llvm_config(llvm_config, &[mode_flag, "--system-libs"])?;
+        let mut syslib_args = Vec::with_capacity(2 + REQUIRED_LLVM_COMPONENTS.len());
+        syslib_args.push(mode_flag);
+        syslib_args.push("--system-libs");
+        syslib_args.extend_from_slice(&REQUIRED_LLVM_COMPONENTS);
+        let sys_libs = run_llvm_config(llvm_config, &syslib_args)?;
         let parsed_sys = parse_system_lib_directives(&sys_libs);
         for search_dir in parsed_sys.search_dirs {
             println!("cargo:rustc-link-search=native={}", search_dir.display());

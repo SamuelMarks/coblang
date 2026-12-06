@@ -392,13 +392,14 @@ def run_coverage_gate(repo_root: pathlib.Path, env: dict[str, str]) -> None:
                     except OSError:
                         pass
 
+        summary_json = cov_dir / "llvm-cov-summary.json"
         subprocess.run(
             ["cargo", "+nightly", "llvm-cov", "clean", "--workspace"],
             cwd=repo_root,
             env=cov_env,
             check=True,
         )
-        proc = subprocess.run(
+        subprocess.run(
             [
                 "cargo",
                 "+nightly",
@@ -407,14 +408,14 @@ def run_coverage_gate(repo_root: pathlib.Path, env: dict[str, str]) -> None:
                 "--branch",
                 "--json",
                 "--summary-only",
+                "--output-path",
+                str(summary_json),
             ],
             cwd=repo_root,
             env=cov_env,
-            stdout=subprocess.PIPE,
-            text=True,
             check=True,
         )
-        report = json.loads(proc.stdout)
+        report = json.loads(summary_json.read_text(encoding="utf-8"))
 
     totals = report["data"][0]["totals"]
     for metric in ("functions", "lines", "branches"):

@@ -1334,9 +1334,13 @@ fn exercise_shell_pipes(w_dyn: &[u8]) {
         0,
     );
     assert_eq!(&st, b"37");
+    #[cfg(windows)]
+    let in_pipe_cmd: &[u8] = b"< echo P1";
+    #[cfg(not(windows))]
+    let in_pipe_cmd: &[u8] = b"< printf 'P1\\n'";
     let _ = file_open(
         Some(w_dyn),
-        Some(b"< printf 'P1\\n'"),
+        Some(in_pipe_cmd),
         (0, 0),
         (0, 0, 0, 0),
         Some(&mut st),
@@ -1354,9 +1358,13 @@ fn exercise_shell_pipes(w_dyn: &[u8]) {
     );
     let _ = file_close(Some(w_dyn), 0, Some(&mut st), 0);
 
+    #[cfg(windows)]
+    let out_pipe_cmd: &[u8] = b"> more >NUL";
+    #[cfg(not(windows))]
+    let out_pipe_cmd: &[u8] = b"> cat >/dev/null";
     let _ = file_open(
         Some(w_dyn),
-        Some(b"> cat >/dev/null"),
+        Some(out_pipe_cmd),
         (0, 0),
         (0, 0, 0, 0),
         Some(&mut st),
@@ -1383,7 +1391,7 @@ fn exercise_shell_pipes(w_dyn: &[u8]) {
     assert_eq!(&st, b"37");
     let _ = file_open(
         Some(w_dyn),
-        Some(b"> cat >/dev/null"),
+        Some(out_pipe_cmd),
         (1, 0),
         (0, 0, 0, 0),
         Some(&mut st),
@@ -1421,9 +1429,13 @@ fn exercise_bidirectional_shell_pipes(w_dyn: &[u8]) {
     assert_eq!(&st, b"00");
     let _ = file_close(Some(w_dyn), 0, Some(&mut st), 0);
 
+    #[cfg(windows)]
+    let bidi_out_cmd: &[u8] = b"| more >NUL";
+    #[cfg(not(windows))]
+    let bidi_out_cmd: &[u8] = b"| cat >/dev/null";
     let _ = file_open(
         Some(w_dyn),
-        Some(b"| cat >/dev/null"),
+        Some(bidi_out_cmd),
         (1, 0),
         (0, 0, 0, 0),
         Some(&mut st),
@@ -1432,9 +1444,13 @@ fn exercise_bidirectional_shell_pipes(w_dyn: &[u8]) {
     assert_eq!(&st, b"00");
     let _ = file_close(Some(w_dyn), 0, Some(&mut st), 0);
 
+    #[cfg(windows)]
+    let bidi_io_cmd: &[u8] = b"| findstr .";
+    #[cfg(not(windows))]
+    let bidi_io_cmd: &[u8] = b"| cat";
     let _ = file_open(
         Some(w_dyn),
-        Some(b"| cat"),
+        Some(bidi_io_cmd),
         (2, 0),
         (0, 0, 0, 0),
         Some(&mut st),
@@ -1497,86 +1513,91 @@ fn exercise_bidirectional_shell_pipes(w_dyn: &[u8]) {
 /// * `w_dyn` - Dynamic `LineSequential` wire spec.
 /// * `cat_ok` - Existing `a+b` concatenated path string.
 fn exercise_pipe_fault_injection(w_dyn: &[u8], cat_ok: &str) {
+    let bad_tmp = "/nonexistent_coblang_tmpdir_xyz";
     with_os_env_override("__COBLANG_TEST_UNSET_ENV", "1", &mut || {});
-    with_os_env_override("TMPDIR", "/nonexistent_coblang_tmpdir_xyz", &mut || {
-        let mut s = [0_u8; 2];
-        let _ = file_open(
-            Some(w_dyn),
-            Some(b"< true"),
-            (0, 0),
-            (0, 0, 0, 0),
-            Some(&mut s),
-            0,
-        );
-        let _ = file_open(
-            Some(w_dyn),
-            Some(b"> true"),
-            (1, 0),
-            (0, 0, 0, 0),
-            Some(&mut s),
-            0,
-        );
-        let _ = file_open(
-            Some(w_dyn),
-            Some(b"| true"),
-            (0, 0),
-            (0, 0, 0, 0),
-            Some(&mut s),
-            0,
-        );
-        let _ = file_open(
-            Some(w_dyn),
-            Some(b"| true"),
-            (2, 0),
-            (0, 0, 0, 0),
-            Some(&mut s),
-            0,
-        );
-        let sp_d = base_spec(
-            (3, 8),
-            "FD1",
-            HirFileOrganization::LineSequential,
-            WireAssignKind::DisplayDevice,
-            4,
-        );
-        let _ = file_open(
-            Some(&enc_default(&sp_d)),
-            None,
-            (1, 0),
-            (0, 0, 0, 0),
-            Some(&mut s),
-            0,
-        );
-        let sp_k = base_spec(
-            (3, 9),
-            "FK1",
-            HirFileOrganization::LineSequential,
-            WireAssignKind::KeyboardDevice,
-            4,
-        );
-        let _ = file_open(
-            Some(&enc_default(&sp_k)),
-            None,
-            (0, 0),
-            (0, 0, 0, 0),
-            Some(&mut s),
-            0,
-        );
-        set_rt_env("COB_SEQ_CONCAT_NAME", "1");
-        let _ = file_open(
-            Some(w_dyn),
-            Some(cat_ok.as_bytes()),
-            (0, 0),
-            (0, 0, 0, 0),
-            Some(&mut s),
-            0,
-        );
-        unset_rt_env("COB_SEQ_CONCAT_NAME");
+    with_os_env_override("TMPDIR", bad_tmp, &mut || {
+        with_os_env_override("TMP", bad_tmp, &mut || {
+            with_os_env_override("TEMP", bad_tmp, &mut || {
+                let mut s = [0_u8; 2];
+                let _ = file_open(
+                    Some(w_dyn),
+                    Some(b"< exit 0"),
+                    (0, 0),
+                    (0, 0, 0, 0),
+                    Some(&mut s),
+                    0,
+                );
+                let _ = file_open(
+                    Some(w_dyn),
+                    Some(b"> exit 0"),
+                    (1, 0),
+                    (0, 0, 0, 0),
+                    Some(&mut s),
+                    0,
+                );
+                let _ = file_open(
+                    Some(w_dyn),
+                    Some(b"| exit 0"),
+                    (0, 0),
+                    (0, 0, 0, 0),
+                    Some(&mut s),
+                    0,
+                );
+                let _ = file_open(
+                    Some(w_dyn),
+                    Some(b"| exit 0"),
+                    (2, 0),
+                    (0, 0, 0, 0),
+                    Some(&mut s),
+                    0,
+                );
+                let sp_d = base_spec(
+                    (3, 8),
+                    "FD1",
+                    HirFileOrganization::LineSequential,
+                    WireAssignKind::DisplayDevice,
+                    4,
+                );
+                let _ = file_open(
+                    Some(&enc_default(&sp_d)),
+                    None,
+                    (1, 0),
+                    (0, 0, 0, 0),
+                    Some(&mut s),
+                    0,
+                );
+                let sp_k = base_spec(
+                    (3, 9),
+                    "FK1",
+                    HirFileOrganization::LineSequential,
+                    WireAssignKind::KeyboardDevice,
+                    4,
+                );
+                let _ = file_open(
+                    Some(&enc_default(&sp_k)),
+                    None,
+                    (0, 0),
+                    (0, 0, 0, 0),
+                    Some(&mut s),
+                    0,
+                );
+                set_rt_env("COB_SEQ_CONCAT_NAME", "1");
+                let _ = file_open(
+                    Some(w_dyn),
+                    Some(cat_ok.as_bytes()),
+                    (0, 0),
+                    (0, 0, 0, 0),
+                    Some(&mut s),
+                    0,
+                );
+                unset_rt_env("COB_SEQ_CONCAT_NAME");
+            });
+        });
     });
     exercise_pipe_empty_path_faults(w_dyn);
 }
 
-/// Exercises pipe spawn failures when `PATH` is empty (`""`).
+/// Exercises pipe spawn failures when `PATH` is empty (`""`) or command exceeds Win32 `CreateProcessW` limit.
 ///
 /// # Arguments
 ///
@@ -1617,6 +1638,23 @@ fn exercise_pipe_empty_path_faults(w_dyn: &[u8]) {
             0,
         );
     });
+    #[cfg(windows)]
+    {
+        let overlong = "a".repeat(40_000);
+        for (prefix, mode_opt) in [("<", (0, 0)), (">", (1, 0)), ("|", (0, 0)), ("|", (2, 0))] {
+            let cmd = format!("{prefix} {overlong}");
+            let mut s = [0_u8; 2];
+            let _ = file_open(
+                Some(w_dyn),
+                Some(cmd.as_bytes()),
+                mode_opt,
+                (0, 0, 0, 0),
+                Some(&mut s),
+                0,
+            );
+            assert_eq!(&s, b"37");
+        }
+    }
 }
 
 /// Exercises `Relative` and `Indexed` verbs, collations, sparse keys, locks, and disk corruption.
@@ -2505,6 +2543,14 @@ fn exercise_os_perm_and_advisory_flock(dir: &Path) {
         Some(&mut st),
         0,
     );
+    let _ = file_open(
+        Some(&enc_default(&sp_pm)),
+        None,
+        (1, 0),
+        (0, 0, 0, 0),
+        Some(&mut st),
+        0,
+    );
     let sp_seq_pm = base_spec(
         (5, 8),
         "FSPRM",
@@ -2521,6 +2567,27 @@ fn exercise_os_perm_and_advisory_flock(dir: &Path) {
         0,
     );
     set_test_path_mode(&p_perm, 0o600);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        if let Ok(excl_lock) = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&p_perm)
+        {
+            let _ = file_open(
+                Some(&enc_default(&sp_seq_pm)),
+                None,
+                (0, 0),
+                (0, 0, 0, 0),
+                Some(&mut st),
+                0,
+            );
+            assert_eq!(&st, b"37");
+            drop(excl_lock);
+        }
+    }
 
     let p_flk = dir.join("flock.dat");
     let _ = fs::write(&p_flk, b"1234");
@@ -3819,6 +3886,17 @@ fn exercise_extfh_edge_cases(dir: &Path) {
 
     let ext_np = dir.join("ext_noperm.idx");
     let _ = fs::write(&ext_np, b"x");
+    #[cfg(windows)]
+    let ext_excl_lock = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&ext_np)
+            .ok()
+    };
+    #[cfg(not(windows))]
     set_test_path_mode(&ext_np, 0o000);
     let perm_path_str = ext_np.to_string_lossy().into_owned();
     put_be16(
@@ -3828,12 +3906,13 @@ fn exercise_extfh_edge_cases(dir: &Path) {
     );
     put_ptr64(&mut fcd, 160, perm_path_str.as_ptr().expose_provenance());
     let _ = extfh_call(Some(&ExtfhOp::GetInfo.encode()), Some(&mut fcd));
-    #[cfg(unix)]
     assert_eq!(fcd.get(..2), Some(b"30".as_slice()));
     let _ = extfh_call(
         Some(&ExtfhOp::Open(OpenMode::Input).encode()),
         Some(&mut fcd),
     );
+    #[cfg(windows)]
+    drop(ext_excl_lock);
     set_test_path_mode(&ext_np, 0o600);
 
     for special_nm in ["< echo x", ":CE:"] {

@@ -2040,11 +2040,172 @@ fn remaining_10g_x91_reopen_and_instab_branches() {
     run_x91_seek_and_dyn_reopen_branches(
         &tmp_p, &tmp_s, &lit_spec, &dyn_spec, &br_lit, &br_empty, &mut fstat,
     );
-    let _ = (dev_null, other_open);
+    run_x91_connector_table_and_armed_poll_branches(
+        &tmp_p, &other_tmp, &lit_spec, &br_lit, &mut fstat,
+    );
+    drop(other_open);
+    drop(dev_null);
+    coblang_rt::fileio_abi::close_all_open_connectors();
     let _ = fs::remove_file(&other_tmp);
     let _ = fs::remove_file(&tmp_p);
-    coblang_rt::fileio_abi::close_all_open_connectors();
     arm_x91_bad_char_fstat(0, -1, 0);
+}
+
+/// Opens `(96, 1)` `Sequential`, `(97, 1)` closed `LineSequential`, and `(97, 2)` open `LineSequential`
+/// sibling connectors on `other_s` so `X'91'` connector-table scans exercise every skip arm.
+///
+/// # Arguments
+///
+/// * `other_s` - Sibling file path string.
+#[expect(
+    unsafe_code,
+    reason = "Opens and closes sibling connectors through `coblang_rt_file_open` / `coblang_rt_file_close`."
+)]
+fn open_sibling_x91_test_connectors(other_s: &str) {
+    let seq_other_spec = encode_file_connector_spec(&FileConnectorWireSpec {
+        identity: WireConnectorIdentity::UnitOwned {
+            owner_unit: 96,
+            owner_fc: 1,
+        },
+        file_name: String::from("FS1"),
+        organization: HirFileOrganization::Sequential,
+        access_mode: HirFileAccessMode::Sequential,
+        optionality: HirFileOptionality::Required,
+        assign: WireAssignKind::Literal(String::from(other_s)),
+        record_format: HirRecordFormat::Fixed,
+        min_record_bytes: 2,
+        max_record_bytes: 2,
+        relative_key_digits: 0,
+        lock_mode: HirFileLockMode::Automatic,
+        sharing_mode: None,
+        padding_byte: b' ',
+        print_mode: HirPrintAdvancingMode::RawBinary,
+        collating_ranks: None,
+        primary_key_segments: Vec::new(),
+        alternate_keys: Vec::new(),
+    });
+    let ls_closed_spec =
+        make_x91_ls_spec(97, 1, "FC", WireAssignKind::Literal(String::from(other_s)));
+    let ls_other_spec =
+        make_x91_ls_spec(97, 2, "FO", WireAssignKind::Literal(String::from(other_s)));
+    let mut st = *b"00";
+    // SAFETY: Validated stack wire specs and 2-byte `st` buffer.
+    unsafe {
+        for sp in [&seq_other_spec, &ls_closed_spec, &ls_other_spec] {
+            let _ = coblang_rt::fileio_abi::coblang_rt_file_open(
+                sp.as_ptr(),
+                sp.len(),
+                core::ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                st.as_mut_ptr(),
+                0,
+            );
+        }
+        let _ = coblang_rt::fileio_abi::coblang_rt_file_close(
+            ls_closed_spec.as_ptr(),
+            ls_closed_spec.len(),
+            0,
+            st.as_mut_ptr(),
+            0,
+        );
+    }
+}
+
+/// Exercises multi-connector `X'91'` lookup skips and armed `FILE STATUS` `"71"` polling across `READ`.
+///
+/// # Arguments
+///
+/// * `tmp_p` - Target `LINE SEQUENTIAL` file path.
+/// * `other_tmp` - Sibling non-matching file path.
+/// * `lit_spec` - Encoded `LINE SEQUENTIAL` wire spec for `tmp_p`.
+/// * `br_lit` - Bridge descriptor referencing `lit_spec`.
+/// * `fstat` - Mutable 2-byte `FILE STATUS` buffer.
+#[expect(
+    unsafe_code,
+    reason = "Exercises `coblang_rt_file_*` and `coblang_rt_check_based` across armed `X'91'` `46` connectors."
+)]
+fn run_x91_connector_table_and_armed_poll_branches(
+    tmp_p: &std::path::Path,
+    other_tmp: &std::path::Path,
+    lit_spec: &[u8],
+    br_lit: &CobX91FileBridge,
+    fstat: &mut [u8; 2],
+) {
+    let other_s = other_tmp.to_string_lossy().into_owned();
+    let _ = fs::write(tmp_p, b"\x1F\n\x1E\n");
+    *fstat = *b"00";
+    open_sibling_x91_test_connectors(&other_s);
+
+    // SAFETY: Validated stack wire specs, record buffer, and 2-byte `fstat` buffer.
+    unsafe {
+        let _ = coblang_rt::fileio_abi::coblang_rt_file_open(
+            lit_spec.as_ptr(),
+            lit_spec.len(),
+            core::ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            fstat.as_mut_ptr(),
+            0,
+        );
+        *fstat = *b"00";
+        refresh_open_x91_line_seq_file(46, br_lit, None);
+        open_sibling_x91_test_connectors(&other_s);
+
+        let _ = coblang_rt_check_based(
+            fstat.as_ptr(),
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+            0,
+        );
+        assert_eq!(fstat, b"00");
+
+        let mut rbuf = [0_u8; 18];
+        let _ = coblang_rt::fileio_abi::coblang_rt_file_read(
+            lit_spec.as_ptr(),
+            lit_spec.len(),
+            rbuf.as_mut_ptr(),
+            18,
+            0,
+            0,
+            core::ptr::null(),
+            0,
+            0,
+            0,
+            0,
+            fstat.as_mut_ptr(),
+            0,
+        );
+        let _ = coblang_rt_check_based(
+            fstat.as_ptr(),
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+            0,
+        );
+        assert_eq!(fstat, b"71");
+    }
+
+    coblang_rt::fileio_abi::close_all_open_connectors();
+    *fstat = *b"00";
+    arm_x91_bad_char_fstat(fstat.as_mut_ptr() as usize, -9999, 0);
+    poll_armed_x91_bad_char_fstat();
+    assert_eq!(fstat, b"71");
 }
 
 /// Runs all Track 10G `coblang-rt-abi` builtin, POSIX, `CobFieldAttr`, and `m11_abi` scenarios sequentially.

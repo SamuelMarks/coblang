@@ -707,6 +707,9 @@ fn disk_page_io_and_factory_cover_all_filesystem_paths() -> Result<()> {
 
     assert_pipe_backed_page_count_fails()?;
 
+    drop(rw_io);
+    drop(readonly_handle);
+    drop(bad_align_io);
     fs::remove_dir_all(&base)?;
     Ok(())
 }

@@ -22,11 +22,12 @@ use coblang_mlir_ffi::ir::{
 use coblang_mlir_ffi::mlir_c::{MlirLogicalResult, MlirStringRef};
 use coblang_mlir_ffi::pass::{PassManager, conversion, transform};
 use coblang_mlir_ffi::toolchain_config::{
-    LlvmLinkMode, ToolchainEnvInputs, candidate_llvm_config_paths,
+    LlvmLinkMode, REQUIRED_LLVM_COMPONENTS, ToolchainEnvInputs, candidate_llvm_config_paths,
     candidate_llvm_config_paths_for_os, classify_llvm_link_mode, cxx_stdlib_link_name,
     parse_shared_library_stem, parse_static_archive_stem, parse_system_lib_directives,
-    parse_system_lib_tokens, resolve_requested_version, split_cross_platform_path,
-    tokenize_llvm_config_words, validate_probed_version, verify_msvc_crt_compatibility,
+    parse_system_lib_tokens, resolve_requested_version, should_link_mlir_static_stem,
+    split_cross_platform_path, tokenize_llvm_config_words, validate_probed_version,
+    verify_msvc_crt_compatibility,
 };
 use coblang_mlir_ffi::utility::{
     register_all_dialects, register_all_llvm_translations, register_all_passes,
@@ -1149,6 +1150,18 @@ fn toolchain_config_quoted_paths_and_crt_coverage() -> Result<()> {
         verify_msvc_crt_compatibility("msvc", true, "/EHsc -MDd", r"C:\llvm\lib"),
         Err(CoblangError::CrtLinkageMismatch { .. })
     ));
+    assert!(REQUIRED_LLVM_COMPONENTS.contains(&"all-targets"));
+    assert!(REQUIRED_LLVM_COMPONENTS.contains(&"passes"));
+    assert!(REQUIRED_LLVM_COMPONENTS.contains(&"lto"));
+    assert!(should_link_mlir_static_stem("MLIRIR"));
+    assert!(should_link_mlir_static_stem("MLIRArithToLLVM"));
+    assert!(!should_link_mlir_static_stem("MLIRCAPIRegisterEverything"));
+    assert!(!should_link_mlir_static_stem("MLIRCAPIConversion"));
+    assert!(!should_link_mlir_static_stem("MLIRRegisterAllDialects"));
+    assert!(!should_link_mlir_static_stem("MLIRRegisterAllExtensions"));
+    assert!(!should_link_mlir_static_stem("MLIRRegisterAllPasses"));
+    assert!(!should_link_mlir_static_stem("MLIRMlirOptMain"));
+    assert!(!should_link_mlir_static_stem("MLIRMain"));
     Ok(())
 }
 

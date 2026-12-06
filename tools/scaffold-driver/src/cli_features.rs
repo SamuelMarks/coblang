@@ -346,6 +346,13 @@ pub fn collect_ordered_copybooks(
     ordered
 }
 
+/// Host-default object extension emitted in Makefile dependency rules when no `-MT`/`-MQ` is specified.
+#[cfg(windows)]
+const DEFAULT_MAKEFILE_OBJ_EXT: &str = "obj";
+/// Host-default object extension emitted in Makefile dependency rules when no `-MT`/`-MQ` is specified.
+#[cfg(not(windows))]
+const DEFAULT_MAKEFILE_OBJ_EXT: &str = "o";
+
 /// Formats a single Makefile dependency rule (`<targets>:` + prerequisites + optional `-MP` phonies).
 ///
 /// # Arguments
@@ -364,7 +371,7 @@ pub fn format_makefile_rule(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("a");
-        format!("{stem}.o")
+        format!("{stem}.{DEFAULT_MAKEFILE_OBJ_EXT}")
     } else {
         spec.targets
             .iter()
@@ -1219,6 +1226,16 @@ fn extract_copy_in_library(src_line: &str) -> Option<String> {
     None
 }
 
+/// Strips a Win32 verbatim extended-length prefix (`//?/` after forward-slash normalization) from `path`.
+///
+/// # Arguments
+///
+/// * `path` - Forward-slash normalized path string.
+#[must_use]
+pub fn strip_win32_verbatim_prefix(path: &str) -> &str {
+    path.strip_prefix("//?/").unwrap_or(path)
+}
+
 /// Formats `raw_path` as an absolute forward-slash path when `abs_paths` is enabled.
 ///
 /// # Arguments
@@ -1238,7 +1255,8 @@ fn resolve_display_file_path(raw_path: &str, abs_paths: bool, cwd: &Path) -> Str
         let base = cwd.canonicalize().unwrap_or(cwd.to_path_buf());
         base.join(p)
     };
-    full.to_string_lossy().replace(BS, "/")
+    let normalized = full.to_string_lossy().replace(BS, "/");
+    String::from(strip_win32_verbatim_prefix(&normalized))
 }
 
 /// Rewrites `<file>:1:...` or spanless `coblang: error: ...` to `<file>:<eof>: error: PROGRAM-ID header missing`

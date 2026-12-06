@@ -54,6 +54,13 @@ pub fn poll_armed_x91_bad_char_fstat() {
             #[cfg_attr(windows, link_name = "_lseeki64")]
             fn lseek(fd: i32, offset: i64, whence: i32) -> i64;
         }
+        #[cfg(windows)]
+        let cur_off = if fd <= -2 {
+            crate::fileio_abi::access_open_x91_connector(fd, None)
+        } else {
+            crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| lseek(fd, 0, 1))
+        };
+        #[cfg(not(windows))]
         let cur_off = lseek(fd, 0, 1);
         if cur_off > init_off || cur_off < 0 {
             PENDING_X91_FSTAT_ADDR.store(0, Ordering::SeqCst);

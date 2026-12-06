@@ -955,8 +955,8 @@ fn cbl_bitwise_case_justify_and_system_abi() {
     unsafe {
         assert_eq!(SYSTEM(core::ptr::null()), -1);
         assert_eq!(SYSTEM(c"   ".as_ptr().cast::<u8>()), -1);
-        assert_eq!(SYSTEM(c"true".as_ptr().cast::<u8>()), 0);
-        let cmd_argv: [*mut c_void; 1] = [c"true".as_ptr().cast_mut().cast::<c_void>()];
+        assert_eq!(SYSTEM(c"exit 0".as_ptr().cast::<u8>()), 0);
+        let cmd_argv: [*mut c_void; 1] = [c"exit 0".as_ptr().cast_mut().cast::<c_void>()];
         assert_eq!(cob_call(c"SYSTEM".as_ptr(), 1, cmd_argv.as_ptr()), 0);
 
         let src = [0x0F_u8, 0xAA_u8];
@@ -1516,6 +1516,7 @@ fn gcobol_compat_and_posix_shims_abi() -> Result<()> {
         assert_eq!(posix_write(write_fd, b"POSIX".as_ptr(), 5), 5);
         assert_eq!(posix_close(write_fd), 0);
         assert_eq!(posix_close(-1), -1);
+        assert_eq!(posix_close(9999), -1);
 
         let reopen_fd = posix_open(
             pfile.as_ptr().cast::<c_char>(),

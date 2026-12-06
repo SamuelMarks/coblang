@@ -2945,7 +2945,7 @@ pub fn format_portable_ctor_shim_c_source(
     if implicit_init {
         c_code.push_str("extern void coblang_rt_set_implicit_init(int);\n");
     }
-    c_code.push_str("#ifdef _MSC_VER\nstatic void __cdecl __coblang_ctor_shim(void);\n#pragma section(\".CRT$XCU\", read)\n__declspec(allocate(\".CRT$XCU\")) static void (__cdecl *__coblang_ctor_ptr)(void) = __coblang_ctor_shim;\nstatic void __cdecl __coblang_ctor_shim(void) {\n#else\n__attribute__((constructor)) static void __coblang_ctor_shim(void) {\n#endif\n");
+    c_code.push_str("#ifdef _MSC_VER\nstatic void __cdecl __coblang_ctor_shim(void);\n#pragma section(\".CRT$XCU\", read)\n#ifdef _M_IX86\n__pragma(comment(linker, \"/include:___coblang_ctor_ptr\"))\n#else\n__pragma(comment(linker, \"/include:__coblang_ctor_ptr\"))\n#endif\n__declspec(allocate(\".CRT$XCU\")) void (__cdecl *__coblang_ctor_ptr)(void) = __coblang_ctor_shim;\nstatic void __cdecl __coblang_ctor_shim(void) {\n#else\n__attribute__((constructor)) static void __coblang_ctor_shim(void) {\n#endif\n");
     if need_sigterm {
         c_code.push_str("    __coblang_sigterm_init();\n");
     }
@@ -3506,16 +3506,20 @@ fn run_compiled_job(
         let rt_s = rt_dir.to_string_lossy().into_owned();
         cmd.env("DYLD_LIBRARY_PATH", &rt_s);
         cmd.env("LD_LIBRARY_PATH", &rt_s);
+        for (k, v) in env_vars {
+            cmd.env(k, v);
+        }
         #[cfg(windows)]
         {
-            let cur_path = std::env::var("PATH").ok();
+            let cur_path = env_vars
+                .iter()
+                .rfind(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                .map(|(_, v)| v.clone())
+                .or_else(|| std::env::var("PATH").ok());
             cmd.env(
                 "PATH",
                 prepend_dir_to_search_path(&rt_dir, cur_path.as_deref(), ';'),
             );
-        }
-        for (k, v) in env_vars {
-            cmd.env(k, v);
         }
         let out = cmd.output()?;
         let _ = stdout.write_all(&out.stdout);
@@ -3737,12 +3741,7 @@ fn emit_or_stage_llvm_artifact(
             };
             let obj =
                 emit_target_object_with_options(llvm_mod, triple, parsed.optimization, &emit_opts)?;
-            let def_ext =
-                if TargetObjectFormat::from_target_triple(triple) == TargetObjectFormat::Coff {
-                    "obj"
-                } else {
-                    "o"
-                };
+            let def_ext = default_object_extension(triple);
             let out_path = resolve_stage_output_path(cwd, input, cleaned_out.as_deref(), def_ext);
             ensure_parent_dir(&out_path);
             std::fs::write(out_path, obj.as_bytes())?;
@@ -3768,7 +3767,8 @@ fn emit_or_stage_llvm_artifact(
                         .and_then(|s| s.to_str())
                         .unwrap_or("a")
                 };
-                let kept_obj = st_dir.join(format!("{stem}.o"));
+                let obj_ext = default_object_extension(triple);
+                let kept_obj = st_dir.join(format!("{stem}.{obj_ext}"));
                 std::fs::write(&kept_obj, obj.as_bytes())?;
                 link_objects.push(kept_obj);
             } else {
@@ -3989,12 +3989,27 @@ fn link_compiled_objects(
         exported_symbols: Vec::new(),
     };
     invoke_msvc_linker(&spec)?;
-    if kind == LinkArtifactKind::Executable
-        && output_path.extension().and_then(|e| e.to_str()) == Some("c")
-    {
-        let _ = std::fs::copy(&output_path, output_path.with_extension(""));
+    if kind == LinkArtifactKind::Executable {
+        if cleaned_out.is_none() && primary_in == "-" {
+            let _ = std::fs::copy(&output_path, cwd.join("a.out"));
+        } else if output_path.extension().and_then(|e| e.to_str()) == Some("c") {
+            let _ = std::fs::copy(&output_path, output_path.with_extension(""));
+        }
     }
     Ok(output_path)
+}
+
+/// Returns the default relocatable object file extension (`"obj"` for COFF, `"o"` otherwise) for `triple`.
+///
+/// # Arguments
+///
+/// * `triple` - LLVM target triple string.
+#[must_use]
+fn default_object_extension(triple: &str) -> &'static str {
+    match TargetObjectFormat::from_target_triple(triple) {
+        TargetObjectFormat::Coff => "obj",
+        TargetObjectFormat::Elf | TargetObjectFormat::MachO => "o",
+    }
 }
 
 /// Resolves `-o <file_or_dir>` for `-E` mode (supporting `-o .` -> `<dir>/<stem>.i`).

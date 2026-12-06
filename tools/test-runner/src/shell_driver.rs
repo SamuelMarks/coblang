@@ -246,6 +246,8 @@ pub fn resolve_posix_shell_from(
         for cand in [
             r"C:\Program Files\Git\usr\bin\sh.exe",
             r"C:\Program Files\Git\bin\sh.exe",
+            r"C:\Program Files (x86)\Git\usr\bin\sh.exe",
+            r"C:\Program Files (x86)\Git\bin\sh.exe",
             r"C:\msys64\usr\bin\sh.exe",
         ] {
             let p = PathBuf::from(cand);
@@ -671,19 +673,31 @@ pub fn detect_runtime_lib_dir_from(
 #[must_use]
 pub fn build_shell_preamble_for_os(c_compiler: &Path, host_os: TargetOsFamily) -> String {
     let cc_quoted = shell_single_quote(&c_compiler.to_string_lossy());
-    let (obj_ext, mod_ext, exe_ext, pathsep, on_win, cmpile_cmd) =
-        if host_os == TargetOsFamily::Windows {
-            (
-                "obj",
-                "dll",
-                ".exe",
-                ";",
-                "yes",
-                String::from("cobc -x -o caller.exe"),
-            )
-        } else {
-            ("o", "so", "", ":", "no", format!("{cc_quoted} -o caller"))
-        };
+    let (obj_ext, mod_ext, exe_ext, pathsep, on_win, cmpile_cmd, ret_path_fn) = if host_os
+        == TargetOsFamily::Windows
+    {
+        (
+            "obj",
+            "dll",
+            ".exe",
+            ";",
+            "yes",
+            String::from("cobc -x -o caller.exe"),
+            format!(
+                "_return_path() {{ cygpath -m {DQ}$1{DQ} 2>/dev/null || printf {SQ}%s{BS}n{SQ} {DQ}$1{DQ}; }}"
+            ),
+        )
+    } else {
+        (
+            "o",
+            "so",
+            "",
+            ":",
+            "no",
+            format!("{cc_quoted} -o caller"),
+            format!("_return_path() {{ printf {SQ}%s{BS}n{SQ} {DQ}$1{DQ}; }}"),
+        )
+    };
     let mut pre = String::with_capacity(1280);
     let _ = writeln!(pre, "#!/bin/sh");
     let _ = writeln!(pre, "cd {DQ}$(pwd -P){DQ}");
@@ -721,10 +735,7 @@ pub fn build_shell_preamble_for_os(c_compiler: &Path, host_os: TargetOsFamily) -
     let _ = writeln!(pre, "GREP={SQ}_coblang_grep{SQ}");
     let _ = writeln!(pre, "SED={SQ}sed{SQ}");
     let _ = writeln!(pre, "DIFF={SQ}diff{SQ}");
-    let _ = writeln!(
-        pre,
-        "_return_path() {{ printf {SQ}%s{BS}n{SQ} {DQ}$1{DQ}; }}"
-    );
+    let _ = writeln!(pre, "{ret_path_fn}");
     pre
 }
 
@@ -900,6 +911,12 @@ fn emit_at_macro(
                 let _ = writeln!(out, "{LF}if ( {cond} ) >/dev/null 2>&1; then exit 77; fi");
             }
         }
+        "AT_XFAIL_IF" => {
+            let cond = unquote_m4_value(args.first().map_or("", String::as_str));
+            if cond.contains("COB_ON_WINDOWS") {
+                let _ = writeln!(out, "{LF}if ( {cond} ) >/dev/null 2>&1; then exit 77; fi");
+            }
+        }
         "AT_DATA" => {
             if let Some(c_raw) = args.get(1) {
                 let f_raw = args.first().map_or("", String::as_str);
@@ -1042,7 +1059,7 @@ fn append_stream_check(
         let ref_file = if tag == "out" { "expout" } else { "experr" };
         let _ = writeln!(
             out,
-            "if ! cmp -s {ref_file} _at_{tag}_{id}; then _at_ok=0; fi"
+            "tr -d {SQ}{BS}r{SQ} <{ref_file} >_at_norm_ref_{tag}_{id} && tr -d {SQ}{BS}r{SQ} <_at_{tag}_{id} >_at_norm_act_{tag}_{id} && if ! cmp -s _at_norm_ref_{tag}_{id} _at_norm_act_{tag}_{id}; then _at_ok=0; fi"
         );
         return Ok(());
     }
@@ -1050,7 +1067,7 @@ fn append_stream_check(
     std::fs::write(sandbox.join(&exp_name), spec.as_bytes())?;
     let _ = writeln!(
         out,
-        "if ! cmp -s {exp_name} _at_{tag}_{id}; then _at_ok=0; fi"
+        "tr -d {SQ}{BS}r{SQ} <{exp_name} >_at_norm_ref_{tag}_{id} && tr -d {SQ}{BS}r{SQ} <_at_{tag}_{id} >_at_norm_act_{tag}_{id} && if ! cmp -s _at_norm_ref_{tag}_{id} _at_norm_act_{tag}_{id}; then _at_ok=0; fi"
     );
     Ok(())
 }

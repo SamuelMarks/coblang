@@ -750,7 +750,10 @@ fn pipeline_intermediate_c_save_temps_and_cobcrun_modes() -> Result<()> {
     assert!(tmp.join("p10b.c").is_file());
     let (code_obj, _, diag_obj) = run_drv(DriverFlavor::Cobc, &["-c", "p10b.c"], &[], &tmp);
     assert_eq!(code_obj, 0, "err={diag_obj}");
-    assert!(tmp.join("p10b.o").is_file());
+    assert!(
+        tmp.join(if cfg!(windows) { "p10b.obj" } else { "p10b.o" })
+            .is_file()
+    );
 
     let (code_lst, _, diag_lst) = run_drv(
         DriverFlavor::Cobc,

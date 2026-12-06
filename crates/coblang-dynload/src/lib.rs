@@ -2391,7 +2391,7 @@ pub fn win32_pipe_available_bytes(pipe: &std::fs::File) -> usize {
 }
 
 #[cfg(test)]
-/// Unit tests covering [`open_raw_pty_pair`], [`open_conpty_session`], and binary magic probing.
+/// Unit tests covering `open_raw_pty_pair`, `open_conpty_session`, and binary magic probing.
 mod pty_tests {
     use super::*;
     #[cfg(unix)]

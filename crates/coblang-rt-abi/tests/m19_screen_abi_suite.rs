@@ -1548,3 +1548,319 @@ fn m19_same_row_cursor_bounds_and_escape() {
     }
     set_test_stdio_fds(0, 1);
 }
+
+#[cfg(windows)]
+/// Configurable mock [`coblang_rt::screen_abi::win32_test_support::Win32ScreenIoBackend`] for headless CI branch coverage.
+struct MockScreenBackend {
+    /// Simulated stdout console mode.
+    out_con: Option<u32>,
+    /// Simulated stdin console mode.
+    in_con: Option<u32>,
+    /// Simulated `_get_osfhandle` return value.
+    raw_h: isize,
+    /// Simulated `is_pipe_handle` result.
+    is_pipe: bool,
+    /// Remaining empty `peek_pipe` polls before reporting ready or broken pipe.
+    peek_empty_calls: std::cell::Cell<u8>,
+    /// Whether `peek_pipe` reports broken pipe (`false`) vs ready byte (`true`) once `peek_empty_calls == 0`.
+    peek_ok: bool,
+    /// Simulated `wait_handle` result.
+    wait_ok: bool,
+    /// Simulated `read_one_byte` result.
+    read_res: (c_int, u8),
+}
+
+#[cfg(windows)]
+impl coblang_rt::screen_abi::win32_test_support::Win32ScreenIoBackend for MockScreenBackend {
+    /// Returns `(1, ok, mode)` from `self.out_con`.
+    fn query_stdout_console(&self) -> (usize, c_int, u32) {
+        match self.out_con {
+            Some(m) => (1, 1, m),
+            None => (1, 0, 0),
+        }
+    }
+
+    /// Returns `(2, ok, mode)` from `self.in_con`.
+    fn query_stdin_console(&self) -> (usize, c_int, u32) {
+        match self.in_con {
+            Some(m) => (2, 1, m),
+            None => (2, 0, 0),
+        }
+    }
+
+    /// No-op console mode setter.
+    ///
+    /// # Arguments
+    ///
+    /// * `_handle_addr` - Ignored console handle provenance address.
+    /// * `_mode` - Ignored console mode bitmask.
+    fn set_console_mode(&self, _handle_addr: usize, _mode: u32) {}
+
+    /// Returns `self.raw_h`.
+    ///
+    /// # Arguments
+    ///
+    /// * `_fd` - Ignored UCRT descriptor.
+    fn osfhandle(&self, _fd: c_int) -> isize {
+        self.raw_h
+    }
+
+    /// Returns `self.is_pipe`.
+    ///
+    /// # Arguments
+    ///
+    /// * `_raw_h` - Ignored Win32 handle.
+    fn is_pipe_handle(&self, _raw_h: isize) -> bool {
+        self.is_pipe
+    }
+
+    /// Decrements `peek_empty_calls` before returning `(self.peek_ok, u32::from(self.peek_ok))`.
+    ///
+    /// # Arguments
+    ///
+    /// * `_raw_h` - Ignored Win32 pipe handle.
+    fn peek_pipe(&self, _raw_h: isize) -> (bool, u32) {
+        let rem = self.peek_empty_calls.get();
+        if rem > 0 {
+            self.peek_empty_calls.set(rem - 1);
+            (true, 0)
+        } else {
+            (self.peek_ok, u32::from(self.peek_ok))
+        }
+    }
+
+    /// Returns `self.wait_ok`.
+    ///
+    /// # Arguments
+    ///
+    /// * `_raw_h` - Ignored Win32 handle.
+    /// * `_wait_ms` - Ignored timeout.
+    fn wait_handle(&self, _raw_h: isize, _wait_ms: u32) -> bool {
+        self.wait_ok
+    }
+
+    /// Returns `self.read_res`.
+    ///
+    /// # Arguments
+    ///
+    /// * `_fd` - Ignored UCRT descriptor.
+    fn read_one_byte(&self, _fd: c_int) -> (c_int, u8) {
+        self.read_res
+    }
+}
+
+#[cfg(windows)]
+/// Exercises [`MockScreenBackend`] console VT output, invalid-fd EOF, and non-pipe wait branches.
+fn exercise_mock_console_and_nonpipe_branches() {
+    use coblang_rt::screen_abi::win32_test_support::{ensure_vt_output_with, poll_stdin_byte_with};
+    use std::cell::Cell;
+
+    for out_con in [Some(1_u32), None] {
+        ensure_vt_output_with(&MockScreenBackend {
+            out_con,
+            in_con: None,
+            raw_h: -1,
+            is_pipe: false,
+            peek_empty_calls: Cell::new(0),
+            peek_ok: true,
+            wait_ok: true,
+            read_res: (1, b'A'),
+        });
+    }
+
+    assert!(matches!(
+        poll_stdin_byte_with(
+            -1,
+            0,
+            &MockScreenBackend {
+                out_con: None,
+                in_con: Some(3),
+                raw_h: -1,
+                is_pipe: false,
+                peek_empty_calls: Cell::new(0),
+                peek_ok: true,
+                wait_ok: true,
+                read_res: (0, 0),
+            },
+        ),
+        Some(Err(_))
+    ));
+
+    assert!(
+        poll_stdin_byte_with(
+            0,
+            5,
+            &MockScreenBackend {
+                out_con: None,
+                in_con: Some(3),
+                raw_h: 10,
+                is_pipe: false,
+                peek_empty_calls: Cell::new(0),
+                peek_ok: true,
+                wait_ok: false,
+                read_res: (1, b'X'),
+            },
+        )
+        .is_none()
+    );
+    assert_eq!(
+        poll_stdin_byte_with(
+            0,
+            -1,
+            &MockScreenBackend {
+                out_con: None,
+                in_con: None,
+                raw_h: 10,
+                is_pipe: false,
+                peek_empty_calls: Cell::new(0),
+                peek_ok: true,
+                wait_ok: true,
+                read_res: (1, b'Q'),
+            },
+        )
+        .and_then(Result::ok),
+        Some(b'Q')
+    );
+}
+
+#[cfg(windows)]
+/// Exercises [`MockScreenBackend`] pipe polling, timeout, and broken-pipe branches.
+fn exercise_mock_pipe_branches() {
+    use coblang_rt::screen_abi::win32_test_support::poll_stdin_byte_with;
+    use std::cell::Cell;
+
+    assert_eq!(
+        poll_stdin_byte_with(
+            0,
+            -1,
+            &MockScreenBackend {
+                out_con: None,
+                in_con: None,
+                raw_h: 20,
+                is_pipe: true,
+                peek_empty_calls: Cell::new(1),
+                peek_ok: true,
+                wait_ok: false,
+                read_res: (1, b'P'),
+            },
+        )
+        .and_then(Result::ok),
+        Some(b'P')
+    );
+    assert!(
+        poll_stdin_byte_with(
+            0,
+            0,
+            &MockScreenBackend {
+                out_con: None,
+                in_con: None,
+                raw_h: 20,
+                is_pipe: true,
+                peek_empty_calls: Cell::new(2),
+                peek_ok: true,
+                wait_ok: false,
+                read_res: (1, b'P'),
+            },
+        )
+        .is_none()
+    );
+    assert!(matches!(
+        poll_stdin_byte_with(
+            0,
+            5,
+            &MockScreenBackend {
+                out_con: None,
+                in_con: None,
+                raw_h: 20,
+                is_pipe: true,
+                peek_empty_calls: Cell::new(0),
+                peek_ok: false,
+                wait_ok: false,
+                read_res: (0, 0),
+            },
+        ),
+        Some(Err(_))
+    ));
+}
+
+#[cfg(windows)]
+/// Exercises every `Kernel32ScreenIoBackend`, console, pipe, wait-handle, timeout, and EOF branch on Windows.
+#[test]
+fn win32_screen_console_and_pipe_branches() {
+    use coblang_rt::screen_abi::win32_test_support::{
+        Kernel32ScreenIoBackend, Win32ScreenIoBackend as _, poll_stdin_byte,
+    };
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited `kernel32` `CreateEventW` and `CloseHandle` declarations for waitable-handle branch tests."
+    )]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// Creates an unnamed manual-reset or auto-reset Win32 event object.
+        ///
+        /// # Arguments
+        ///
+        /// * `lpEventAttributes` - Optional security attributes (`null`).
+        /// * `bManualReset` - Non-zero for manual-reset event.
+        /// * `bInitialState` - Non-zero if initially signaled.
+        /// * `lpName` - Optional event name (`null`).
+        fn CreateEventW(
+            lpEventAttributes: *mut core::ffi::c_void,
+            bManualReset: i32,
+            bInitialState: i32,
+            lpName: *const u16,
+        ) -> *mut core::ffi::c_void;
+        /// Closes an open Win32 object handle.
+        ///
+        /// # Arguments
+        ///
+        /// * `hObject` - Open Win32 handle.
+        fn CloseHandle(hObject: *mut core::ffi::c_void) -> i32;
+    }
+
+    let _g = lock_m19();
+    Kernel32ScreenIoBackend.set_console_mode(0, 0);
+    assert!(!Kernel32ScreenIoBackend.is_pipe_handle(0));
+    assert!(!Kernel32ScreenIoBackend.wait_handle(0, 0));
+    let _ = fd_is_tty(-1);
+    let _ = fd_is_tty(0);
+
+    #[expect(
+        unsafe_code,
+        reason = "Creates signaled and unsignaled anonymous Win32 events and closes them immediately."
+    )]
+    // SAFETY: Anonymous unnamed Win32 event handles are closed before scope exit.
+    unsafe {
+        let ev_sig = CreateEventW(ptr::null_mut(), 1, 1, ptr::null());
+        let ev_unsig = CreateEventW(ptr::null_mut(), 1, 0, ptr::null());
+        assert!(!ev_sig.is_null());
+        assert!(!ev_unsig.is_null());
+        assert!(Kernel32ScreenIoBackend.wait_handle(ev_sig as isize, 0));
+        assert!(!Kernel32ScreenIoBackend.wait_handle(ev_unsig as isize, 0));
+        let _ = CloseHandle(ev_sig);
+        let _ = CloseHandle(ev_unsig);
+    }
+
+    exercise_mock_console_and_nonpipe_branches();
+    exercise_mock_pipe_branches();
+
+    let mut la = std::collections::VecDeque::new();
+    la.push_back(b'Z');
+    assert_eq!(
+        poll_stdin_byte(-1, &mut la, 0).and_then(Result::ok),
+        Some(b'Z')
+    );
+    let _ = poll_stdin_byte(-1, &mut la, 0);
+
+    let (rfd, wfd) = open_test_pipe_fds();
+    assert!(poll_stdin_byte(rfd, &mut la, 0).is_none());
+    write_test_fd(wfd, b"K");
+    assert_eq!(
+        poll_stdin_byte(rfd, &mut la, 10).and_then(Result::ok),
+        Some(b'K')
+    );
+    close_test_fd(wfd);
+    assert!(matches!(poll_stdin_byte(rfd, &mut la, 10), Some(Err(_))));
+    close_test_fd(rfd);
+}

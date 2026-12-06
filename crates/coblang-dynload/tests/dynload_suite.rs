@@ -34,7 +34,31 @@ fn make_scratch_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Extracts top-level C function identifiers preceding `'('` at brace depth `0` for MSVC `.def` export generation.
+/// Scans backwards from `pos` past ASCII whitespace and returns `(start, end)` of the preceding C identifier.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw C source bytes.
+/// * `pos` - Exclusive upper byte index.
+#[cfg(target_env = "msvc")]
+fn scan_prev_c_ident(bytes: &[u8], pos: usize) -> (usize, usize) {
+    let mut end = pos;
+    while end > 0 && bytes.get(end - 1).is_some_and(u8::is_ascii_whitespace) {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0
+        && bytes
+            .get(start - 1)
+            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    {
+        start -= 1;
+    }
+    (start, end)
+}
+
+/// Extracts top-level C function identifiers and non-`static` `char` data symbols at brace depth `0`
+/// for MSVC `.def` `EXPORTS` generation (`<ident>` for functions, `<ident> DATA` for `char` globals).
 ///
 /// # Arguments
 ///
@@ -51,20 +75,19 @@ fn extract_c_function_exports(c_src: &str) -> Vec<String> {
         } else if b == b'}' {
             depth = depth.saturating_sub(1);
         } else if b == b'(' && depth == 0 {
-            let mut end = i;
-            while end > 0 && bytes.get(end - 1).is_some_and(u8::is_ascii_whitespace) {
-                end -= 1;
-            }
-            let mut start = end;
-            while start > 0
-                && bytes
-                    .get(start - 1)
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_')
-            {
-                start -= 1;
-            }
+            let (start, end) = scan_prev_c_ident(bytes, i);
             if let Some(ident) = c_src.get(start..end).filter(|s| !s.is_empty()) {
                 exports.push(String::from(ident));
+            }
+        } else if b == b'=' && depth == 0 {
+            let (start, end) = scan_prev_c_ident(bytes, i);
+            let (kw_start, kw_end) = scan_prev_c_ident(bytes, start);
+            let (pre_start, pre_end) = scan_prev_c_ident(bytes, kw_start);
+            if c_src.get(kw_start..kw_end) == Some("char")
+                && c_src.get(pre_start..pre_end) != Some("static")
+                && let Some(ident) = c_src.get(start..end).filter(|s| !s.is_empty())
+            {
+                exports.push(format!("{ident} DATA"));
             }
         }
         i += 1;

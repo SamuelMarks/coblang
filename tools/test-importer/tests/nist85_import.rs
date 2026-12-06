@@ -1,7 +1,9 @@
 //! Unit, full 12-module NIST CCVS-85 import, and live `cobc` conformance verification tests.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 use coblang_common::{CoblangError, NistModule, Result, TestOutcome, encode_manifest_bundle};
 use coblang_test_importer::nist85::{
@@ -228,7 +230,7 @@ fn import_all_12_nist_modules_and_verify_cobc_oracle() -> Result<()> {
         backend: CompilerBackend::InProcessScaffold,
         sandbox_root: std::env::temp_dir().join("coblang-nist-dryrun"),
         sandbox_retention: SandboxRetention::CleanAlways,
-        c_compiler: PathBuf::from("clang"),
+        c_compiler: coblang_test_runner::process::default_host_c_compiler(),
         capabilities: HostCapabilities::detect_host(),
         jobs: 8,
     };

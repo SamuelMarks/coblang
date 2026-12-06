@@ -790,10 +790,10 @@ fn seed_four_way_vfs(vfs: &InMemoryBenchmarkFs) {
 
     let sb = Path::new("/work/bench_01");
     for exe in [
-        "coblang_o2_bin",
-        "coblang_o3_bin",
-        "cobc_o2_bin",
-        "gcobol_o2_bin",
+        CoblangOptSlot::O2.exe_name(),
+        CoblangOptSlot::O3.exe_name(),
+        GnuOracleKind::Cobc.exe_name(),
+        GnuOracleKind::Gcobol.exe_name(),
     ] {
         vfs.put_file(&sb.join(exe), &[0_u8; 4_096]);
     }
@@ -1106,7 +1106,7 @@ fn runner_workload_faults_parity_and_modes_cover_all_branches() -> Result<()> {
 
     let miss_exe_fs = InMemoryBenchmarkFs::new();
     seed_four_way_vfs(&miss_exe_fs);
-    miss_exe_fs.inject_fault(Path::new("/work/bench_01/coblang_o2_bin"));
+    miss_exe_fs.inject_fault(&Path::new("/work/bench_01").join(CoblangOptSlot::O2.exe_name()));
     runner.push_ok(b"coblang 0.0.1\n");
     runner.push_ok(b"cobc 3.2.0\n");
     runner.push_ok(b"gcobol 16.0.0\n");
@@ -1329,7 +1329,7 @@ fn exercise_print_only_and_cli_runner(runner: &RecordedProcessRunner) -> Result<
     single_fs.add_executable("/bin/hyperfine");
     single_fs.put_file(Path::new("/repo/suite/bench_01.cob"), b"ID.\n");
     let sb = Path::new("/work/bench_01");
-    for exe in ["coblang_o2_bin", "coblang_o3_bin"] {
+    for exe in [CoblangOptSlot::O2.exe_name(), CoblangOptSlot::O3.exe_name()] {
         single_fs.put_file(&sb.join(exe), &[0_u8; 2_048]);
     }
     for jf in [
@@ -1535,11 +1535,17 @@ fn exercise_real_process_runner_and_binary(
         "StdBenchmarkProcessRunner spawn failure",
     )?;
 
+    let mut slow_env = Vec::new();
+    for key in ["PATH", "SystemRoot", "COMSPEC"] {
+        if let Ok(val) = std::env::var(key) {
+            slow_env.push((String::from(key), val));
+        }
+    }
     let slow_spec = BenchCommandSpec {
         program: shell_prog,
         args: slow_args,
         cwd: tmp.to_path_buf(),
-        env: Vec::new(),
+        env: slow_env,
         timeout: BenchmarkTimeoutMs::new(60)?,
     };
     let timed_out = std_proc.run_command(&slow_spec)?;
@@ -1793,11 +1799,13 @@ goto hloop\r\n\
     let sys_path = std::env::var("PATH").unwrap_or_default();
     let sep = if cfg!(windows) { ";" } else { ":" };
     let combined_path = format!("{}{sep}{sys_path}", bin_dir.display());
-    let env = ToolSearchEnv::from_raw_parts(
-        None,
-        Some(bin_dir.as_os_str()),
-        vec![(String::from("PATH"), combined_path)],
-    );
+    let mut mock_ambient = vec![(String::from("PATH"), combined_path)];
+    for key in ["SystemRoot", "COMSPEC"] {
+        if let Ok(val) = std::env::var(key) {
+            mock_ambient.push((String::from(key), val));
+        }
+    }
+    let env = ToolSearchEnv::from_raw_parts(None, Some(bin_dir.as_os_str()), mock_ambient);
     let fs = StdBenchmarkFs;
     let proc_runner = StdBenchmarkProcessRunner;
 
@@ -1911,6 +1919,10 @@ fn windows_msvc_ports_domain_and_env_forwarding_branches() -> Result<()> {
                 == "gcobol_o2_bin.exe"
             && CoblangOptSlot::O2.exe_name_for_os(TargetOsFamily::Windows) == "coblang_o2_bin.exe"
             && CoblangOptSlot::O3.exe_name_for_os(TargetOsFamily::Windows) == "coblang_o3_bin.exe"
+            && GnuOracleKind::Cobc.exe_name_for_os(TargetOsFamily::Linux) == "cobc_o2_bin"
+            && GnuOracleKind::Gcobol.exe_name_for_os(TargetOsFamily::Linux) == "gcobol_o2_bin"
+            && CoblangOptSlot::O2.exe_name_for_os(TargetOsFamily::Linux) == "coblang_o2_bin"
+            && CoblangOptSlot::O3.exe_name_for_os(TargetOsFamily::Linux) == "coblang_o3_bin"
             && format_sandbox_run_command("a.exe", TargetOsFamily::Windows) == ".\\a.exe"
             && format_sandbox_run_command("a", TargetOsFamily::Linux) == "./a",
         "exe_name_for_os and format_sandbox_run_command",
@@ -1989,11 +2001,22 @@ fn exercise_windows_resolve_and_env() -> Result<()> {
     let win_env_no_rt = build_subprocess_env_for_os(
         &BenchmarkCliArgs {
             rt_lib_dir: None,
-            ..dummy_args
+            ..dummy_args.clone()
         },
         Path::new("coblang.exe"),
         &tenv,
         TargetOsFamily::Windows,
+    );
+    let posix_search = ToolSearchEnv {
+        sibling_bin_dir: None,
+        path_dirs: Vec::new(),
+        ambient_env: vec![(String::from("PATH"), String::from("/usr/bin"))],
+    };
+    let posix_sub_env = build_subprocess_env_for_os(
+        &dummy_args,
+        Path::new("/sdk/bin/coblang"),
+        &posix_search,
+        TargetOsFamily::Linux,
     );
     check(
         win_env
@@ -2002,7 +2025,11 @@ fn exercise_windows_resolve_and_env() -> Result<()> {
             && win_env.iter().any(|(k, _)| k == "SystemRoot")
             && win_env.iter().any(|(k, _)| k == "LIB")
             && win_env_no_path.iter().any(|(k, _)| k == "PATH")
-            && win_env_no_rt.iter().any(|(k, _)| k == "PATH"),
+            && win_env_no_rt.iter().any(|(k, _)| k == "PATH")
+            && posix_search.get_env_for_os("PATH", TargetOsFamily::Linux) == Some("/usr/bin")
+            && posix_sub_env
+                .iter()
+                .any(|(k, v)| k == "PATH" && v == "/usr/bin"),
         "build_subprocess_env_for_os Windows PATH prepending and MSVC forwarding",
     )
 }
