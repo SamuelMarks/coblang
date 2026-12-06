@@ -2519,7 +2519,6 @@ fn phase4_fast_decimal_planner_domain_and_rejection_matrix() -> Result<()> {
             trunc: TruncationPolicy::FullBinaryRange,
         },
         c3_38_ty,
-        z_signed_ty,
         z_bwz_ty,
         z_38_ty,
         HirType::Pointer,
@@ -2544,16 +2543,22 @@ fn phase4_fast_decimal_planner_domain_and_rejection_matrix() -> Result<()> {
     assert!(classify_fast_decimal_load(&bin_38_pl, &prog).is_some());
     assert!(classify_fast_decimal_store(&bin_38_pl, &prog).is_none());
 
-    for good_ty in [c3_ty.clone(), c3_u_ty, c6_ty.clone(), z0_ty.clone()] {
+    for good_ty in [
+        c3_ty.clone(),
+        c3_u_ty,
+        c6_ty.clone(),
+        z0_ty.clone(),
+        z_signed_ty,
+    ] {
         let pl = mk_place(1, 0, good_ty, sp);
         assert!(classify_fast_decimal_load(&pl, &prog).is_some());
         assert!(classify_fast_decimal_store(&pl, &prog).is_some());
     }
     let mut ebcdic_prog = prog.clone();
     ebcdic_prog.formatting.internal_charset = HirInternalCharset::Ebcdic;
-    assert!(classify_fast_decimal_load(&mk_place(1, 0, z0_ty.clone(), sp), &ebcdic_prog).is_none());
+    assert!(classify_fast_decimal_load(&mk_place(1, 0, z0_ty.clone(), sp), &ebcdic_prog).is_some());
     assert!(
-        classify_fast_decimal_store(&mk_place(1, 0, z0_ty.clone(), sp), &ebcdic_prog).is_none()
+        classify_fast_decimal_store(&mk_place(1, 0, z0_ty.clone(), sp), &ebcdic_prog).is_some()
     );
 
     // Expression & ModRem & Arith & Cmp classification matrix.
@@ -3679,6 +3684,8 @@ WORKING-STORAGE SECTION.
 01 WS-SCNT      PIC S9(9) COMP-5 VALUE 0.
 01 WS-UCNT      USAGE BINARY-LONG UNSIGNED VALUE 0.
 01 WS-ICNT      USAGE INDEX.
+01 WS-WCNT      PIC S9(18) COMP-5 VALUE 0.
+01 WS-TCNT      PIC S9(4) BINARY VALUE 0.
 01 WS-ZCNT      PIC 9(4) VALUE 0.
 01 WS-FCNT      PIC S9(4)V99 COMP-5 VALUE 0.
 01 WS-NAT       PIC N(4) USAGE NATIONAL.
@@ -3767,6 +3774,12 @@ PROCEDURE DIVISION USING LK-ANY.
     UNSTRING WS-REC DELIMITED BY WS-C1 INTO WS-T1.
     UNSTRING WS-REC DELIMITED BY '|' INTO WS-T1 DELIMITER IN WS-D1.
     UNSTRING WS-REC DELIMITED BY '|' INTO WS-T1 COUNT IN WS-SCNT.
+    UNSTRING WS-REC DELIMITED BY '||'
+        INTO WS-T1 COUNT IN WS-WCNT
+             WS-T2 COUNT IN WS-TCNT
+        WITH POINTER WS-ICNT
+        TALLYING IN WS-ZCNT.
+    UNSTRING WS-REC DELIMITED BY '||' INTO WS-T1 WITH POINTER WS-ZCNT.
     UNSTRING WS-REC DELIMITED BY '|' INTO WS-REC.
     UNSTRING WS-REC DELIMITED BY '|' INTO WS-RJ.
     GOBACK.
@@ -3833,5 +3846,260 @@ PROCEDURE DIVISION.
     STOP RUN.
 ";
     let _ = compile_and_lower_llvm("p6ec.cob", SourceFormat::Free, ec_src, &cfg)?;
+    Ok(())
+}
+
+/// Covers `ZonedDisplay` domain accessors and `overpunch_dialect_for_formatting`.
+#[test]
+fn phase5_signed_zoned_display_domain_accessors() -> Result<()> {
+    use coblang_decimal::OverpunchDialect;
+    use coblang_hir::HirSignConvention;
+    use coblang_mlir::fast_decimal::{
+        FastDecimalLoadKind, FastDecimalStoreKind, FastNumericWidth,
+        overpunch_dialect_for_formatting,
+    };
+
+    let d3 = DigitCount::try_new(3)?;
+    let d25 = DigitCount::try_new(25)?;
+    for (sk, exp_sign, exp_w, exp_d) in [
+        (
+            FastDecimalStoreKind::ZonedDisplay {
+                digits: d3,
+                sign: NumericSignSpec::Unsigned,
+                dialect: OverpunchDialect::EbcdicIbm,
+            },
+            Signedness::Unsigned,
+            FastNumericWidth::Bits64,
+            3_u8,
+        ),
+        (
+            FastDecimalStoreKind::ZonedDisplay {
+                digits: d3,
+                sign: NumericSignSpec::EmbeddedTrailing,
+                dialect: OverpunchDialect::AsciiGnu,
+            },
+            Signedness::Signed,
+            FastNumericWidth::Bits64,
+            3,
+        ),
+        (
+            FastDecimalStoreKind::ZonedDisplay {
+                digits: d25,
+                sign: NumericSignSpec::SeparateTrailing,
+                dialect: OverpunchDialect::Cobol85Standard,
+            },
+            Signedness::Signed,
+            FastNumericWidth::Bits128,
+            25,
+        ),
+    ] {
+        assert_eq!(sk.signedness(), exp_sign);
+        assert_eq!(sk.stored_width(), exp_w);
+        let (lk, md) = sk.to_load_kind_and_digits();
+        assert_eq!(md, exp_d);
+        assert!(matches!(lk, FastDecimalLoadKind::ZonedDisplay { .. }));
+    }
+
+    for (conv, exp_dialect) in [
+        (HirSignConvention::AsciiGnu, OverpunchDialect::AsciiGnu),
+        (
+            HirSignConvention::EbcdicOverpunch,
+            OverpunchDialect::Cobol85Standard,
+        ),
+        (
+            HirSignConvention::IbmMainframe,
+            OverpunchDialect::Cobol85Standard,
+        ),
+        (HirSignConvention::MicroFocus, OverpunchDialect::MicroFocus),
+        (HirSignConvention::EbcdicNative, OverpunchDialect::EbcdicIbm),
+    ] {
+        let fmt = HirProgramFormatting {
+            sign_convention: conv,
+            ..HirProgramFormatting::default()
+        };
+        assert_eq!(overpunch_dialect_for_formatting(fmt), exp_dialect);
+    }
+    Ok(())
+}
+
+/// Covers `ZonedZeroSignPolicy` builder and explicit `-0` literal rejection in `classify_fast_decimal_expr`.
+#[test]
+fn phase5_signed_zoned_display_zero_sign_policies() -> Result<()> {
+    use coblang_mlir::fast_decimal::{
+        ZonedZeroSignPolicy, classify_fast_decimal_expr, try_classify_fast_decimal_arith,
+    };
+
+    let d3 = DigitCount::try_new(3)?;
+    let mut interner = SymbolInterner::new();
+    let psym = interner.intern("P5ZD")?;
+    let neg_zero_sym = interner.intern("-0")?;
+    let pos_one_sym = interner.intern("1")?;
+    let sp = mk_span(FileId::new(0));
+    let prog = empty_prog(
+        psym,
+        HirProgramFormatting::default(),
+        HirPerformStyle::IsoStack,
+        Vec::new(),
+        sp,
+    );
+    let neg_zero_e = HirExpr::Const {
+        value: HirConstValue::Decimal {
+            text: neg_zero_sym,
+            scale: ScaleFactor::ZERO,
+            sign: HirDecimalSign::Negative,
+        },
+        span: sp,
+    };
+    assert!(classify_fast_decimal_expr(&neg_zero_e, &prog, &interner).is_none());
+
+    let pos_one_e = HirExpr::Const {
+        value: HirConstValue::Decimal {
+            text: pos_one_sym,
+            scale: ScaleFactor::ZERO,
+            sign: HirDecimalSign::Positive,
+        },
+        span: sp,
+    };
+    let zd_pl = mk_place(
+        0,
+        0,
+        HirType::ZonedDecimal {
+            digits: d3,
+            scale: ScaleFactor::ZERO,
+            sign: NumericSignSpec::EmbeddedTrailing,
+            blank_zero: BlankZeroSpec::RetainZero,
+        },
+        sp,
+    );
+    let plan = try_classify_fast_decimal_arith(
+        &zd_pl,
+        HirRounding::Truncate,
+        &pos_one_e,
+        &prog,
+        &interner,
+    )
+    .ok_or_else(|| coblang_common::CoblangError::InvalidDomainValue {
+        domain_type: "FastDecimalArithPlan",
+        value: String::from("None"),
+        reason: String::from("expected ZonedDisplay plan"),
+    })?;
+    assert_eq!(plan.zero_sign_policy, ZonedZeroSignPolicy::MovePositiveZero);
+    assert_eq!(
+        plan.with_zero_sign_policy(ZonedZeroSignPolicy::ArithPreserveExistingNegZero)
+            .zero_sign_policy,
+        ZonedZeroSignPolicy::ArithPreserveExistingNegZero
+    );
+    Ok(())
+}
+
+/// Covers inline MLIR lowering of signed and EBCDIC `ZonedDisplay` codecs across all sign conventions and hoisted loops.
+#[test]
+fn phase5_signed_zoned_display_mlir_lowering_dialects() -> Result<()> {
+    use coblang_hir::HirSignConvention;
+
+    let zd_src = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. P5ZDLOW.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-U        PIC 9(4) VALUE 12.
+01 WS-ET       PIC S9(4)V99 VALUE -12.34.
+01 WS-EL       PIC S9(4)V99 SIGN IS LEADING VALUE -5.25.
+01 WS-ST       PIC S9(19)V9(6) SIGN IS TRAILING SEPARATE VALUE -10.500000.
+01 WS-SL       PIC S9(4)V99 SIGN IS LEADING SEPARATE VALUE 3.75.
+01 WS-SUB      PIC 9(4) COMP-5 VALUE 1.
+01 WS-GRP.
+   05 WS-TBL   PIC S9(3) OCCURS 2.
+PROCEDURE DIVISION.
+    MOVE 0 TO WS-TBL(1).
+    ADD 0 TO WS-TBL(1).
+    ADD 0 TO WS-ET.
+    COMPUTE WS-EL = WS-EL + WS-SL - WS-U.
+    MOVE 1.25 TO WS-SL.
+    PERFORM VARYING WS-SUB FROM 1 BY 1 UNTIL WS-SUB > 3
+        ADD 0 TO WS-ET
+        COMPUTE WS-ST ROUNDED = WS-ST + WS-EL
+    END-PERFORM.
+    STOP RUN.
+";
+    for (sign_conv, ebcdic) in [
+        (HirSignConvention::AsciiGnu, false),
+        (HirSignConvention::IbmMainframe, false),
+        (HirSignConvention::MicroFocus, false),
+        (HirSignConvention::EbcdicNative, true),
+    ] {
+        let cfg = DialectConfig::for_dialect(Dialect::Gnu);
+        let res_cfg = PreprocessConfig {
+            initial_format: SourceFormat::Free,
+            dialect_config: &cfg,
+            debug_policy: DebugLinePolicy::StripDebugLines,
+            initial_defines: &[],
+            copybook_resolver: &InMemoryCopybookResolver::default(),
+        };
+        let mut sm = SourceMap::new();
+        let mut intr = SymbolInterner::new();
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 64);
+        let unit = preprocess_source_file(
+            "p5zd.cob",
+            Path::new("."),
+            zd_src,
+            &res_cfg,
+            &mut sm,
+            &mut sink,
+        )?;
+        let grp = parse_preprocessed_unit(&unit, &cfg, &mut intr, &mut sink)?;
+        let mut hir = lower_compilation_group(&grp, &cfg, &mut intr, &mut sink)?;
+        if let Some(p0) = hir.0.programs.first_mut() {
+            p0.formatting.sign_convention = sign_conv;
+            if ebcdic {
+                p0.formatting.internal_charset = HirInternalCharset::Ebcdic;
+            }
+        }
+        let ctx = CobolMlirContext::new();
+        let verified = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &intr)?;
+        let llvm_ir = lower_cobol_to_llvm_mlir(
+            &ctx,
+            &verified,
+            OptimizationLevel::O2,
+            MainEntryMode::OmitMain,
+        )?;
+        assert!(
+            !llvm_ir
+                .to_mlir_text()
+                .contains("llvm.call @coblang_rt_dec_begin")
+        );
+    }
+    Ok(())
+}
+
+/// Covers `map_hir_rounding` ISO 2023 rounding modes when `AssignArith` lowers via `DecimalEvalStack` (`BLANK WHEN ZERO`).
+#[test]
+fn phase5_iso2023_runtime_rounding_modes_on_blank_when_zero() -> Result<()> {
+    let cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    let rnd_src = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. P5RND.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-BWZ      PIC 9(4)V99 BLANK WHEN ZERO.
+01 WS-SRC      PIC 9(4)V999 VALUE 12.345.
+01 WS-EVEN-P   PIC S9(4) COMP-3 VALUE 10.
+01 WS-SUB      PIC 9(4) COMP-5 VALUE 1.
+LINKAGE SECTION.
+01 LK-ANY      PIC X ANY LENGTH.
+PROCEDURE DIVISION USING LK-ANY.
+    MOVE LENGTH OF LK-ANY TO WS-BWZ.
+    PERFORM VARYING WS-SUB FROM 1 BY 1 UNTIL WS-SUB > 2
+        ADD 1 TO WS-EVEN-P
+    END-PERFORM.
+    COMPUTE WS-BWZ ROUNDED MODE IS NEAREST-EVEN = WS-SRC + 0.001.
+    COMPUTE WS-BWZ ROUNDED MODE IS NEAREST-TOWARD-ZERO = WS-SRC + 0.001.
+    COMPUTE WS-BWZ ROUNDED MODE IS PROHIBITED = WS-SRC + 0.005.
+    COMPUTE WS-BWZ ROUNDED MODE IS TOWARD-GREATER = WS-SRC + 0.001.
+    COMPUTE WS-BWZ ROUNDED MODE IS TOWARD-LESSER = WS-SRC + 0.001.
+    COMPUTE WS-BWZ ROUNDED MODE IS AWAY-FROM-ZERO = WS-SRC + 0.001.
+    STOP RUN.
+";
+    let _ = compile_and_lower_llvm("p5rnd.cob", SourceFormat::Free, rnd_src, &cfg)?;
     Ok(())
 }

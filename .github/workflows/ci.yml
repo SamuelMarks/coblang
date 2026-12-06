@@ -273,12 +273,12 @@ jobs:
       - name: Validate benchmark parity against GNU COBOL (Linux)
         if: runner.os == 'Linux'
         run: |
-          cargo build --locked -p coblang-scaffold-driver --features "llvm-${{ matrix.llvm_version }}" --bin coblang
-          cargo run --locked -p coblang-bench-runner --bin coblang-bench -- \
-            --coblang-bin target/debug/coblang \
-            --rt-lib-dir target/debug \
+          cargo build --release --locked -p coblang-scaffold-driver -p coblang-rt-abi -p coblang-bench-runner --features "llvm-${{ matrix.llvm_version }}"
+          cargo run --release --locked -p coblang-bench-runner --features "llvm-${{ matrix.llvm_version }}" --bin coblang-bench -- \
+            --coblang-bin target/release/coblang \
+            --rt-lib-dir target/release \
             --warmup 1 \
-            --runs 3 \
+            --runs 2 \
             --cobc-mode required \
             --gcobol-mode auto \
             --update-mode print-only
@@ -529,7 +529,256 @@ jobs:
         run: rm -rf target/llvm-cov-coblang
 
   # ---------------------------------------------------------------------------
-  # 4. Build PGO-Optimized Release SDKs & PDB Archives (runs on v* tags)
+  # 4a. 5-Platform Differential Benchmarks (`cobc`, `gcobol`, `coblang -O2/-O3`)
+  # ---------------------------------------------------------------------------
+  benchmark-matrix:
+    name: Benchmark (${{ matrix.display_name }})
+    needs:
+      - lint-linux
+      - lint-windows
+      - provision-msvc
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - display_name: "macOS (aarch64)"
+            platform_slug: macos-aarch64
+            target: aarch64-apple-darwin
+            os: macos-15
+            msvc_arch: ""
+            linux_arch: ""
+            cobc_mode: required
+            gcobol_mode: auto
+          - display_name: "Windows (x86_64)"
+            platform_slug: windows-x86_64
+            target: x86_64-pc-windows-msvc
+            os: windows-latest
+            msvc_arch: x64
+            linux_arch: ""
+            cobc_mode: required
+            gcobol_mode: auto
+          - display_name: "Windows (ARM64)"
+            platform_slug: windows-arm64
+            target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            msvc_arch: arm64
+            linux_arch: ""
+            cobc_mode: required
+            gcobol_mode: auto
+          - display_name: "Linux (x86_64)"
+            platform_slug: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            msvc_arch: ""
+            linux_arch: x86_64
+            cobc_mode: required
+            gcobol_mode: required
+          - display_name: "Linux (aarch64)"
+            platform_slug: linux-aarch64
+            target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            msvc_arch: ""
+            linux_arch: aarch64
+            cobc_mode: required
+            gcobol_mode: required
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Configure Visual Studio MSVC ${{ matrix.msvc_arch }} environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Cache MSVC LLVM 20 + MLIR 20 SDK (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v6
+        with:
+          path: C:/llvm-mlir-20-${{ matrix.msvc_arch }}
+          key: msvc-llvm-mlir-20-${{ matrix.msvc_arch }}-v3-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+
+      - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version 20 --arch "${{ matrix.msvc_arch }}"
+
+      - name: Cache MSYS2 GnuCOBOL (`cobc.exe`) bundle (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v6
+        with:
+          path: C:/gnucobol-msys2-${{ matrix.msvc_arch }}
+          key: win-gnucobol-${{ matrix.msvc_arch }}-v1-${{ hashFiles('scripts/ci/provision_gnucobol_windows.py') }}
+
+      - name: Provision isolated GnuCOBOL (`cobc.exe`) bundle (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: python scripts/ci/provision_gnucobol_windows.py --arch "${{ matrix.msvc_arch }}" --cache-dir "C:/gnucobol-msys2-${{ matrix.msvc_arch }}"
+
+      - name: Install LLVM 20, MLIR 20 & GnuCOBOL (`cobc`) (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          if ! apt-cache show llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+            CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME}")"
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
+            sudo apt-get update
+          fi
+          sudo apt-get install -y --no-install-recommends \
+            clang llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev \
+            gnucobol zlib1g-dev libzstd-dev
+          echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
+          echo "TABLEGEN_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-20/lib" >> "$GITHUB_ENV"
+
+      - name: Cache GCC COBOL (`gcobol`) prefix (Linux ${{ matrix.linux_arch }})
+        if: runner.os == 'Linux'
+        uses: actions/cache@v6
+        with:
+          path: /opt/gcobol-15-${{ matrix.linux_arch }}
+          key: linux-gcobol-15-${{ matrix.linux_arch }}-v1-${{ hashFiles('scripts/ci/provision_gcobol_linux.py') }}
+
+      - name: Provision GCC COBOL (`gcobol`) toolchain (Linux ${{ matrix.linux_arch }})
+        if: runner.os == 'Linux'
+        run: |
+          sudo mkdir -p "/opt/gcobol-15-${{ matrix.linux_arch }}"
+          sudo chown -R "$(id -u):$(id -g)" "/opt/gcobol-15-${{ matrix.linux_arch }}"
+          python3 scripts/ci/provision_gcobol_linux.py \
+            --arch "${{ matrix.linux_arch }}" \
+            --prefix "/opt/gcobol-15-${{ matrix.linux_arch }}"
+
+      - name: Install LLVM 20, MLIR 20 & GnuCOBOL (`cobc`) (macOS aarch64)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install llvm@20 gnucobol zstd
+          LLVM_PREFIX="$(brew --prefix llvm@20)"
+          BREW_LIB="$(brew --prefix)/lib"
+          echo "MLIR_SYS_200_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_201_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
+          echo "TABLEGEN_200_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=${BREW_LIB}" >> "$GITHUB_ENV"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=${BREW_LIB}" >> "$GITHUB_ENV"
+
+      - name: Install hyperfine 2.0+ benchmark harness
+        uses: taiki-e/install-action@hyperfine
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-${{ matrix.platform_slug }}
+
+      - name: Build release compiler, runtime & benchmark runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY_BIN="$(command -v python3 || command -v python)"
+          cargo build --release --locked -p coblang-scaffold-driver -p coblang-rt-abi -p coblang-bench-runner
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            "${PY_BIN}" scripts/build_pgo.py --locked
+          fi
+
+      - name: Run 12-workload differential benchmark suite (${{ matrix.display_name }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY_BIN="$(command -v python3 || command -v python)"
+          mkdir -p dist/bench
+          "${PY_BIN}" benchmarks/run_benchmarks.py \
+            --skip-build \
+            --platform "${{ matrix.platform_slug }}" \
+            --cobc-mode "${{ matrix.cobc_mode }}" \
+            --gcobol-mode "${{ matrix.gcobol_mode }}" \
+            --warmup 2 \
+            --runs 7 \
+            --update-mode print-only \
+            --json-out "dist/bench/bench-${{ matrix.platform_slug }}.json" \
+            | tee "dist/bench/bench-${{ matrix.platform_slug }}.log"
+          cat "dist/bench/bench-${{ matrix.platform_slug }}.log" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark JSON report (${{ matrix.platform_slug }})
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-report-${{ matrix.platform_slug }}
+          path: dist/bench/bench-${{ matrix.platform_slug }}.json
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 4b. Aggregate All 5 Platform Benchmark Reports into Release Markdown
+  # ---------------------------------------------------------------------------
+  aggregate-benchmarks:
+    name: Aggregate 5-Platform Benchmarks
+    needs:
+      - benchmark-matrix
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download per-platform benchmark JSON artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: bench-report-*
+          path: bench-reports
+          merge-multiple: true
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-merge-reports
+
+      - name: Merge 5-platform benchmark reports into GitHub Release Markdown
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          TAG_LABEL="${GITHUB_REF_NAME:-ci-snapshot}"
+          cargo run --release --locked -p coblang-bench-runner --bin coblang-bench -- \
+            merge-reports \
+            --report bench-reports/bench-macos-aarch64.json \
+            --report bench-reports/bench-windows-x86_64.json \
+            --report bench-reports/bench-windows-arm64.json \
+            --report bench-reports/bench-linux-x86_64.json \
+            --report bench-reports/bench-linux-aarch64.json \
+            --require-platforms macos-aarch64,windows-x86_64,windows-arm64,linux-x86_64,linux-aarch64 \
+            --tag "${TAG_LABEL}" \
+            --release-markdown-out dist/RELEASE_BENCHMARKS.md \
+            --step-summary-out "$GITHUB_STEP_SUMMARY" \
+            --combined-json-out dist/BENCHMARKS_MATRIX.json
+
+      - name: Upload merged benchmark release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-release-bundle
+          path: |
+            dist/RELEASE_BENCHMARKS.md
+            dist/BENCHMARKS_MATRIX.json
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 4c. Build PGO-Optimized Release SDKs & PDB Archives (runs on v* tags)
   # ---------------------------------------------------------------------------
   build-release:
     name: Build Release (${{ matrix.target }})
@@ -666,36 +915,57 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
-  # 5. Publish GitHub Release (runs on v* tags after all targets build cleanly)
+  # 5. Publish GitHub Release with Embedded 5-Platform Benchmark Tables (v* tags)
   # ---------------------------------------------------------------------------
   release:
     name: Publish GitHub Release
     needs:
       - build-release
+      - aggregate-benchmarks
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download all target release artifacts
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download target release SDK & PDB archives
         uses: actions/download-artifact@v8
         with:
+          pattern: release-*
           path: release-assets
           merge-multiple: true
 
-      - name: Generate combined SHA256SUMS.txt across .tar.gz & .zip archives
+      - name: Download merged 5-platform benchmark release bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: benchmark-release-bundle
+          path: release-assets
+
+      - name: Generate combined SHA256SUMS.txt & compose RELEASE_NOTES.md
         run: |
           set -euo pipefail
-          cd release-assets
-          shopt -s nullglob
-          shasum -a 256 *.tar.gz *.zip | sort -k2 > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          (
+            cd release-assets
+            shopt -s nullglob
+            shasum -a 256 *.tar.gz *.zip BENCHMARKS_MATRIX.json | sort -k2 > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+          python3 scripts/ci/render_github_release_body.py \
+            --tag "${GITHUB_REF_NAME}" \
+            --assets-dir release-assets \
+            --benchmarks-md release-assets/RELEASE_BENCHMARKS.md \
+            --scoreboard tests/expectations/SCOREBOARD.json \
+            --out release-assets/RELEASE_NOTES.md
+          cat release-assets/RELEASE_NOTES.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
           name: coblang ${{ github.ref_name }}
+          body_path: release-assets/RELEASE_NOTES.md
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           fail_on_unmatched_files: true
@@ -704,4 +974,5 @@ jobs:
             release-assets/*.tar.gz.sha256
             release-assets/*.zip
             release-assets/*.zip.sha256
+            release-assets/BENCHMARKS_MATRIX.json
             release-assets/SHA256SUMS.txt

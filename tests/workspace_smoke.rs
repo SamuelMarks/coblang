@@ -242,6 +242,20 @@ fn benchmark_and_passbuilder_error_variants_format_cleanly() {
             stage: "bitcode-write",
             message: String::from("summary index failure"),
         },
+        CoblangError::BenchmarkReportSchema {
+            path: String::from("bench-linux-x86_64.json"),
+            field: "workloads",
+            message: String::from("expected array"),
+        },
+        CoblangError::BenchmarkMatrixIncomplete {
+            missing_platforms: String::from("windows-arm64"),
+            provided_platforms: String::from("macos-aarch64, linux-x86_64"),
+        },
+        CoblangError::BenchmarkWorkloadSetMismatch {
+            platform: String::from("windows-x86_64"),
+            expected_stems: String::from("bench_01, bench_02"),
+            actual_stems: String::from("bench_01"),
+        },
     ];
     for err in &bench_errors {
         assert_ne!(err.to_string(), "");
@@ -945,11 +959,11 @@ fn llvm_toolchain_version_domain_roundtrip() -> Result<()> {
     );
     assert_eq!(
         LlvmToolchainVersion::V20.dwarf_producer(),
-        "coblang 0.0.1 [MLIR/LLVM 20]"
+        "coblang 0.0.2 [MLIR/LLVM 20]"
     );
     assert_eq!(
         LlvmToolchainVersion::V23.dwarf_producer(),
-        "coblang 0.0.1 [MLIR/LLVM 23]"
+        "coblang 0.0.2 [MLIR/LLVM 23]"
     );
     assert_eq!(
         LlvmToolchainVersion::V20.info_compiler_label(),

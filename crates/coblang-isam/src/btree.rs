@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use coblang_common::{CoblangError, FileStatusKind, Result};
 
 use crate::page::{
-    DiskAccessPerm, DiskPageIo, DuplicateKeyPolicy, IsamSchema, KeyIndexId, MAX_ALTERNATE_KEYS,
-    MAX_KEY_BYTES, MemoryDisk, MemoryPageIo, PAGE_PAYLOAD_BYTES, PAGE_SIZE, PageId, PageIo,
-    PageKind, Pager, PayloadReader, SlotIndex, build_framed_page,
+    CleanPageCacheCapacity, DiskAccessPerm, DiskPageIo, DuplicateKeyPolicy, IsamSchema, KeyIndexId,
+    MAX_ALTERNATE_KEYS, MAX_KEY_BYTES, MemoryDisk, MemoryPageIo, PAGE_PAYLOAD_BYTES, PAGE_SIZE,
+    PageId, PageIo, PageKind, Pager, PayloadReader, SlotIndex, build_framed_page,
 };
 
 /// Maximum payload byte length stored inline inside a [`BTreeLeafNode`] entry (`768` bytes).
@@ -452,19 +452,19 @@ enum BoundInclusion {
 /// * `page_id` - Target B+Tree node page identifier.
 fn read_btree_node(pager: &mut Pager, page_id: PageId) -> Result<AnyBTreeNode> {
     let (kind, raw) = pager.read_any_verified_page(page_id)?;
-    let path = String::from(pager.path_label());
+    let path_ref = pager.path_label();
     match kind {
         PageKind::BTreeInternal => {
-            let node = BTreeInternalNode::decode_body(&raw, page_id, &path)?;
+            let node = BTreeInternalNode::decode_body(&raw, page_id, path_ref)?;
             Ok(AnyBTreeNode::Internal(node))
         }
         PageKind::BTreeLeaf => {
-            let node = BTreeLeafNode::decode_body(&raw, page_id, &path)?;
+            let node = BTreeLeafNode::decode_body(&raw, page_id, path_ref)?;
             Ok(AnyBTreeNode::Leaf(node))
         }
         PageKind::FileHeader | PageKind::Free | PageKind::RecordPayload => {
             Err(CoblangError::IsamStorage {
-                path,
+                path: String::from(path_ref),
                 page_id: page_id.as_u64(),
                 message: format!("expected B+Tree node page, found {kind:?}"),
             })
@@ -480,8 +480,7 @@ fn read_btree_node(pager: &mut Pager, page_id: PageId) -> Result<AnyBTreeNode> {
 /// * `page_id` - Target leaf [`PageId`].
 fn read_leaf_node(pager: &mut Pager, page_id: PageId) -> Result<BTreeLeafNode> {
     let raw = pager.read_verified_page(page_id, PageKind::BTreeLeaf)?;
-    let path = String::from(pager.path_label());
-    BTreeLeafNode::decode_body(&raw, page_id, &path)
+    BTreeLeafNode::decode_body(&raw, page_id, pager.path_label())
 }
 
 /// Reads and decodes a [`BTreeInternalNode`] at `page_id`.
@@ -492,8 +491,7 @@ fn read_leaf_node(pager: &mut Pager, page_id: PageId) -> Result<BTreeLeafNode> {
 /// * `page_id` - Target internal [`PageId`].
 fn read_internal_node(pager: &mut Pager, page_id: PageId) -> Result<BTreeInternalNode> {
     let raw = pager.read_verified_page(page_id, PageKind::BTreeInternal)?;
-    let path = String::from(pager.path_label());
-    BTreeInternalNode::decode_body(&raw, page_id, &path)
+    BTreeInternalNode::decode_body(&raw, page_id, pager.path_label())
 }
 
 /// Result of a root-to-leaf B+Tree search traversal.
@@ -1499,6 +1497,8 @@ pub struct IsamFile {
     strict_keycheck: bool,
     /// Dialect duplicate-key `"02"` reporting policy (`Iso85` vs `GnuBdb`).
     duplicate_status_policy: DuplicateStatusPolicy,
+    /// Configured clean-page LRU buffer pool capacity applied on `OPEN`.
+    clean_page_cache_capacity: CleanPageCacheCapacity,
     /// Set to `true` after `CLOSE WITH LOCK`, causing subsequent `OPEN` to return `"38"`.
     closed_with_lock: bool,
     /// Active open session (`None` when closed).
@@ -1577,8 +1577,21 @@ impl IsamFile {
             optionality,
             strict_keycheck: true,
             duplicate_status_policy: DuplicateStatusPolicy::Iso85,
+            clean_page_cache_capacity: CleanPageCacheCapacity::DEFAULT,
             closed_with_lock: false,
             session: None,
+        }
+    }
+
+    /// Configures the bounded [`CleanPageCacheCapacity`] applied to sessions opened on `self`.
+    ///
+    /// # Arguments
+    ///
+    /// * `capacity` - Target [`CleanPageCacheCapacity`].
+    pub fn set_clean_page_cache_capacity(&mut self, capacity: CleanPageCacheCapacity) {
+        self.clean_page_cache_capacity = capacity;
+        if let Some(SessionState::Active(sess)) = self.session.as_mut() {
+            sess.pager.set_clean_page_cache_capacity(capacity);
         }
     }
 
@@ -1704,7 +1717,8 @@ impl IsamFile {
                 self.schema = self.declared_schema.clone();
                 self.key_id_remap = None;
                 let io = self.factory.create_truncated()?;
-                let pager = Pager::create_new(io, self.schema.clone())?;
+                let mut pager = Pager::create_new(io, self.schema.clone())?;
+                pager.set_clean_page_cache_capacity(self.clean_page_cache_capacity);
                 self.session = Some(SessionState::Active(Box::new(ActiveSession {
                     mode,
                     pager,
@@ -1737,7 +1751,8 @@ impl IsamFile {
             return Ok(FileStatusKind::FileNotFound35);
         }
         let io = self.factory.open_existing(DiskAccessPerm::ReadOnly)?;
-        let pager = Pager::open_existing(io)?;
+        let mut pager = Pager::open_existing(io)?;
+        pager.set_clean_page_cache_capacity(self.clean_page_cache_capacity);
         if !self.apply_opened_schema_validation(&pager.header().schema) {
             return Ok(FileStatusKind::AttributeConflict39);
         }
@@ -1779,6 +1794,7 @@ impl IsamFile {
         } else {
             return Ok(FileStatusKind::FileNotFound35);
         };
+        pager.set_clean_page_cache_capacity(self.clean_page_cache_capacity);
 
         let last_seq_written_primary_key = if mode == IsamOpenMode::Extend {
             let max_bound = vec![0xFF_u8; MAX_KEY_BYTES];
@@ -1827,6 +1843,7 @@ impl IsamFile {
         }
         let io = self.factory.open_existing(DiskAccessPerm::ReadWrite)?;
         let mut pager = Pager::open_existing(io)?;
+        pager.set_clean_page_cache_capacity(self.clean_page_cache_capacity);
         if !self.apply_opened_schema_validation(&pager.header().schema) {
             return Ok(FileStatusKind::AttributeConflict39);
         }

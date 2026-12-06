@@ -13,10 +13,11 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import platform
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 
 def configure_benchmark_env() -> dict[str, str]:
@@ -76,16 +77,70 @@ def configure_benchmark_env() -> dict[str, str]:
     return env
 
 
-def oracles_explicitly_optional_or_disabled(argv: Sequence[str]) -> bool:
-    """Checks whether CLI flags allow running without an installed GNU oracle (`auto` or `disabled`).
+def is_non_suite_subcommand(argv: Sequence[str]) -> bool:
+    """Checks whether `argv` invokes `merge-reports` or `--help` rather than `run-suite`.
 
     Args:
         argv: Forwarded CLI arguments passed to `run_benchmarks.py`.
 
     Returns:
-        `True` when `--cobc-mode` or `--gcobol-mode` is explicitly supplied by the caller.
+        `True` when `argv` requests `merge-reports` or CLI help.
     """
-    return any(tok in ("--cobc-mode", "--gcobol-mode") for tok in argv)
+    if not argv:
+        return False
+    return argv[0] == "merge-reports" or any(
+        tok in ("-h", "--help", "help") for tok in argv
+    )
+
+
+def oracles_explicitly_optional_or_disabled(
+    argv: Sequence[str], env: Mapping[str, str]
+) -> bool:
+    """Checks whether CLI flags or `COBC_BIN`/`GCOBOL_BIN` env vars satisfy GNU oracle resolution.
+
+    Args:
+        argv: Forwarded CLI arguments passed to `run_benchmarks.py`.
+        env: Process environment mapping inspected for `COBC_BIN` and `GCOBOL_BIN`.
+
+    Returns:
+        `True` when oracle mode/path flags or isolated `COBC_BIN`/`GCOBOL_BIN` env vars are set.
+    """
+    if is_non_suite_subcommand(argv):
+        return True
+    if env.get("COBC_BIN", "").strip() or env.get("GCOBOL_BIN", "").strip():
+        return True
+    return any(
+        tok in ("--cobc-mode", "--gcobol-mode", "--cobc-bin", "--gcobol-bin")
+        for tok in argv
+    )
+
+
+def populate_hardware_telemetry_env(env: dict[str, str], hf_bin: str | None) -> None:
+    """Populates `COBLANG_BENCH_*` host metadata variables for `RunnerHardwareMetadata`.
+
+    Args:
+        env: Mutable subprocess environment dictionary updated in place.
+        hf_bin: Optional resolved `hyperfine` binary path queried for `--version`.
+    """
+    os_ver = f"{platform.system()} {platform.release()}".strip() or "unknown"
+    cpu_desc = (
+        platform.processor() or platform.machine() or "unknown"
+    ).strip() or "unknown"
+    env.setdefault("COBLANG_BENCH_OS_VERSION", os_ver)
+    env.setdefault("COBLANG_BENCH_CPU_MODEL", cpu_desc)
+    env.setdefault("COBLANG_BENCH_LOGICAL_CORES", str(max(1, os.cpu_count() or 1)))
+    if hf_bin and "COBLANG_BENCH_HYPERFINE_VERSION" not in env:
+        hf_proc = subprocess.run(
+            [hf_bin, "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        first_line = next(
+            (ln.strip() for ln in hf_proc.stdout.splitlines() if ln.strip()),
+            "hyperfine",
+        )
+        env["COBLANG_BENCH_HYPERFINE_VERSION"] = first_line
 
 
 def resolve_cargo_target_dir(
@@ -119,6 +174,60 @@ def resolve_cargo_target_dir(
     return pathlib.Path(str(payload["target_directory"])).resolve()
 
 
+def strip_launcher_flags(argv: Sequence[str]) -> tuple[bool, list[str]]:
+    """Extracts launcher-only flags (`--skip-build`) before forwarding arguments to `coblang-bench`.
+
+    Args:
+        argv: Raw CLI argument sequence excluding `sys.argv[0]`.
+
+    Returns:
+        Tuple of `(skip_build, forwarded_args)`.
+    """
+    skip_build = False
+    forwarded: list[str] = []
+    for tok in argv:
+        if tok == "--skip-build":
+            skip_build = True
+        else:
+            forwarded.append(tok)
+    return skip_build, forwarded
+
+
+def build_default_bench_flags(
+    repo_root: pathlib.Path,
+    work_dir: pathlib.Path,
+    coblang_bin: pathlib.Path,
+    release_dir: pathlib.Path,
+    forwarded_args: Sequence[str],
+) -> list[str]:
+    """Supplies default `coblang-bench` path flags only when not explicitly overridden in `forwarded_args`.
+
+    Args:
+        repo_root: Repository root directory.
+        work_dir: Clean scratch directory for benchmark sandboxes.
+        coblang_bin: Built `coblang` compiler binary path.
+        release_dir: Directory containing `libcoblang_rt` / `coblang_rt.dll`.
+        forwarded_args: Caller-supplied CLI flags forwarded to `coblang-bench`.
+
+    Returns:
+        Combined argument list ready to pass after `coblang-bench`.
+    """
+    if is_non_suite_subcommand(forwarded_args):
+        return list(forwarded_args)
+    defaults = (
+        ("--suite-dir", str(repo_root / "benchmarks" / "suite")),
+        ("--markdown-out", str(repo_root / "BENCHMARKS.md")),
+        ("--work-dir", str(work_dir)),
+        ("--coblang-bin", str(coblang_bin)),
+        ("--rt-lib-dir", str(release_dir)),
+    )
+    prefix: list[str] = []
+    for flag, default_val in defaults:
+        if flag not in forwarded_args:
+            prefix.extend([flag, default_val])
+    return [*prefix, *forwarded_args]
+
+
 def run_self_test() -> int:
     """Executes deterministic unit checks on environment and argument helpers.
 
@@ -127,8 +236,39 @@ def run_self_test() -> int:
     """
     env = configure_benchmark_env()
     assert "PATH" in env
-    assert not oracles_explicitly_optional_or_disabled(["--warmup", "1"])
-    assert oracles_explicitly_optional_or_disabled(["--cobc-mode", "auto"])
+    assert not oracles_explicitly_optional_or_disabled(["--warmup", "1"], {})
+    assert oracles_explicitly_optional_or_disabled(["--cobc-mode", "auto"], {})
+    assert oracles_explicitly_optional_or_disabled(
+        ["--warmup", "1"], {"COBC_BIN": "/opt/cobc"}
+    )
+    assert oracles_explicitly_optional_or_disabled(
+        ["merge-reports", "--report", "a.json"], {}
+    )
+    t_env: dict[str, str] = {}
+    populate_hardware_telemetry_env(t_env, None)
+    assert (
+        t_env["COBLANG_BENCH_OS_VERSION"]
+        and int(t_env["COBLANG_BENCH_LOGICAL_CORES"]) >= 1
+    )
+    skip, rest = strip_launcher_flags(["--skip-build", "--warmup", "1"])
+    assert skip and rest == ["--warmup", "1"]
+    merged = build_default_bench_flags(
+        pathlib.Path("/repo"),
+        pathlib.Path("/work"),
+        pathlib.Path("/bin/coblang"),
+        pathlib.Path("/lib"),
+        ["--markdown-out", "/custom/OUT.md"],
+    )
+    assert merged.count("--markdown-out") == 1
+    assert "/custom/OUT.md" in merged
+    passthrough = build_default_bench_flags(
+        pathlib.Path("/repo"),
+        pathlib.Path("/work"),
+        pathlib.Path("/bin/coblang"),
+        pathlib.Path("/lib"),
+        ["merge-reports", "--report", "r.json"],
+    )
+    assert passthrough == ["merge-reports", "--report", "r.json"]
     print("run_benchmarks.py: self-test passed.")
     return 0
 
@@ -146,11 +286,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if "--self-test" in raw_args:
         return run_self_test()
 
+    skip_build, forwarded_args = strip_launcher_flags(raw_args)
+
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     env = configure_benchmark_env()
     search_path = env.get("PATH")
 
-    if not oracles_explicitly_optional_or_disabled(raw_args):
+    if not oracles_explicitly_optional_or_disabled(forwarded_args, env):
         has_cobc = shutil.which("cobc", path=search_path) is not None
         has_gcobol = shutil.which("gcobol", path=search_path) is not None
         if not has_cobc and not has_gcobol:
@@ -161,34 +303,39 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 1
 
-    if shutil.which("hyperfine", path=search_path) is None:
+    hf_bin = shutil.which("hyperfine", path=search_path)
+    if not is_non_suite_subcommand(forwarded_args) and hf_bin is None:
         print(
             "error: 'hyperfine' is required on PATH (e.g. 'cargo install hyperfine', "
             "'choco install hyperfine', or 'brew install hyperfine').",
             file=sys.stderr,
         )
         return 1
+    populate_hardware_telemetry_env(env, hf_bin)
 
-    print("==> Building release-optimized coblang, coblang_rt, and coblang-bench...")
-    build_proc = subprocess.run(
-        [
-            "cargo",
-            "build",
-            "--release",
-            "--locked",
-            "-p",
-            "coblang-scaffold-driver",
-            "-p",
-            "coblang-rt-abi",
-            "-p",
-            "coblang-bench-runner",
-        ],
-        cwd=repo_root,
-        env=env,
-        check=False,
-    )
-    if build_proc.returncode != 0:
-        return build_proc.returncode
+    if not skip_build:
+        print(
+            "==> Building release-optimized coblang, coblang_rt, and coblang-bench..."
+        )
+        build_proc = subprocess.run(
+            [
+                "cargo",
+                "build",
+                "--release",
+                "--locked",
+                "-p",
+                "coblang-scaffold-driver",
+                "-p",
+                "coblang-rt-abi",
+                "-p",
+                "coblang-bench-runner",
+            ],
+            cwd=repo_root,
+            env=env,
+            check=False,
+        )
+        if build_proc.returncode != 0:
+            return build_proc.returncode
 
     target_dir = resolve_cargo_target_dir(repo_root, env)
     release_dir = target_dir / "release"
@@ -198,27 +345,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         env["PATH"] = f"{release_dir}{os.pathsep}{env.get('PATH', '')}"
 
     work_dir = target_dir / "benchmarks-work"
+    if work_dir.exists():
+        shutil.rmtree(work_dir, ignore_errors=True)
     work_dir.mkdir(parents=True, exist_ok=True)
     (work_dir / ".metadata_never_index").write_bytes(b"")
 
     bench_bin = release_dir / f"coblang-bench{exe_ext}"
     coblang_bin = release_dir / f"coblang{exe_ext}"
+    bench_flags = build_default_bench_flags(
+        repo_root, work_dir, coblang_bin, release_dir, forwarded_args
+    )
     print("==> Running benchmark suite and updating table in BENCHMARKS.md...")
     run_proc = subprocess.run(
-        [
-            str(bench_bin),
-            "--suite-dir",
-            str(repo_root / "benchmarks" / "suite"),
-            "--markdown-out",
-            str(repo_root / "BENCHMARKS.md"),
-            "--work-dir",
-            str(work_dir),
-            "--coblang-bin",
-            str(coblang_bin),
-            "--rt-lib-dir",
-            str(release_dir),
-            *raw_args,
-        ],
+        [str(bench_bin), *bench_flags],
         cwd=repo_root,
         env=env,
         check=False,

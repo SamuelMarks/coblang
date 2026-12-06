@@ -1229,3 +1229,420 @@ fn exercise_fast_prefix_zoned_unsupported_and_ties() -> Result<()> {
     assert!(m_err.add_merge_run(&[b"X".to_vec()]).is_err());
     Ok(())
 }
+
+/// Covers `try_decode_packed_i64` and `try_decode_binary_ord_u64` across all layouts and malformed inputs.
+#[test]
+fn phase5_fast_packed_and_binary_decoders_cover_all_branches() -> Result<()> {
+    use coblang_sort::{PackedPrefixWidth, try_decode_binary_ord_u64, try_decode_packed_i64};
+
+    assert_eq!(PackedPrefixWidth::FourBytes.byte_len(), 4);
+    assert_eq!(PackedPrefixWidth::EightBytes.byte_len(), 8);
+
+    // COMP-6 odd (3 digits -> 2 bytes, skip_first_hi=true) & even (4 digits -> 2 bytes, skip_first_hi=false).
+    let c6_odd = PackedLayout {
+        digits: DigitCount::try_new(3)?,
+        scale: ScaleFactor::ZERO,
+        kind: PackedKind::Comp6Unsigned,
+    };
+    let c6_even = PackedLayout {
+        digits: DigitCount::try_new(4)?,
+        scale: ScaleFactor::ZERO,
+        kind: PackedKind::Comp6Unsigned,
+    };
+    assert_eq!(try_decode_packed_i64(&[0x01], c6_odd), None);
+    assert_eq!(try_decode_packed_i64(&[0xA1, 0x23], c6_odd), None);
+    assert_eq!(try_decode_packed_i64(&[0x1A, 0x23], c6_odd), None);
+    assert_eq!(try_decode_packed_i64(&[0x91, 0x23], c6_odd), Some(123));
+    assert_eq!(try_decode_packed_i64(&[0x12, 0x34], c6_even), Some(1234));
+
+    // COMP-3 1-digit (`idx == last_idx == 0`), even-digit (`skip_first_hi`), signed `-0` & negative, unsigned, and invalid nibbles.
+    let c3_d1 = PackedLayout {
+        digits: DigitCount::try_new(1)?,
+        scale: ScaleFactor::ZERO,
+        kind: PackedKind::Comp3Signed,
+    };
+    let c3_d2_even = PackedLayout {
+        digits: DigitCount::try_new(2)?,
+        scale: ScaleFactor::ZERO,
+        kind: PackedKind::Comp3Signed,
+    };
+    let c3_d3_odd = PackedLayout {
+        digits: DigitCount::try_new(3)?,
+        scale: ScaleFactor::ZERO,
+        kind: PackedKind::Comp3Unsigned,
+    };
+    assert_eq!(try_decode_packed_i64(&[0x5D], c3_d1), Some(-5));
+    assert_eq!(try_decode_packed_i64(&[0x0D], c3_d1), Some(0));
+    assert_eq!(try_decode_packed_i64(&[0xAD], c3_d1), None);
+    assert_eq!(try_decode_packed_i64(&[0x59], c3_d1), None);
+    assert_eq!(try_decode_packed_i64(&[0x94, 0x2B], c3_d2_even), Some(-42));
+    assert_eq!(try_decode_packed_i64(&[0xA4, 0x2C], c3_d2_even), None);
+    assert_eq!(try_decode_packed_i64(&[0x0A, 0x2C], c3_d2_even), None);
+    assert_eq!(try_decode_packed_i64(&[0x12, 0x3D], c3_d3_odd), Some(123));
+
+    // Binary LE/BE, Signed/Unsigned, negative/positive, and wrong length.
+    for (order, sign) in [
+        (BinaryByteOrder::NativeEndian, BinarySignMode::Signed),
+        (BinaryByteOrder::BigEndian, BinarySignMode::Signed),
+        (BinaryByteOrder::BigEndian, BinarySignMode::Unsigned),
+    ] {
+        let bl = BinaryLayout {
+            byte_width: 2,
+            digits: DigitCount::try_new(4)?,
+            scale: ScaleFactor::ZERO,
+            sign,
+            byte_order: order,
+            trunc: BinaryTruncMode::FullBinaryRange,
+        };
+        assert_eq!(try_decode_binary_ord_u64(&[0x01], bl), None);
+        let neg = try_decode_binary_ord_u64(&[0xFF, 0xFE], bl);
+        let pos = try_decode_binary_ord_u64(&[0x00, 0x05], bl);
+        assert!(neg.is_some() && pos.is_some());
+    }
+    Ok(())
+}
+
+/// Covers 128-bit `CompositeKeyFastPrefix` compilation, extraction, `secondary_prefixes` growth, and fallback paths.
+#[test]
+fn phase5_composite_multikey_prefix_and_arena_sorting() -> Result<()> {
+    use coblang_sort::CompositeKeyFastPrefix;
+
+    let empty_cp = CompositeKeyFastPrefix::compile(&[], &AlphabetTable::native_ascii());
+    assert!(!empty_cp.is_enabled());
+    assert!(!empty_cp.is_exhaustive());
+    assert_eq!(
+        empty_cp.extract(b"ABCD", &AlphabetTable::native_ascii()),
+        (FastPrefixValidity::Fallback, 0, 0)
+    );
+
+    // Unsupported primary (`FloatLong`), truncated Alphanumeric (`>16` bytes), and `rem` overflow on Packed/Binary/Zoned.
+    let fl_key = SortKeySpec::try_new(0, 8, KeyDirection::Ascending, SortKeyType::FloatLong)?;
+    assert!(
+        !CompositeKeyFastPrefix::compile(&[fl_key], &AlphabetTable::native_ascii()).is_enabled()
+    );
+    let a20_key = SortKeySpec::try_new(
+        0,
+        20,
+        KeyDirection::Descending,
+        SortKeyType::alphanumeric_ascii(),
+    )?;
+    let a14_key = SortKeySpec::try_new(
+        0,
+        14,
+        KeyDirection::Ascending,
+        SortKeyType::alphanumeric_ascii(),
+    )?;
+    let p4_layout = PackedLayout {
+        digits: DigitCount::try_new(5)?,
+        scale: ScaleFactor::ZERO,
+        kind: PackedKind::Comp3Signed,
+    };
+    let p11_layout = PackedLayout {
+        digits: DigitCount::try_new(11)?,
+        scale: ScaleFactor::try_new(2)?,
+        kind: PackedKind::Comp3Signed,
+    };
+    let b4_layout = BinaryLayout {
+        byte_width: 4,
+        digits: DigitCount::try_new(8)?,
+        scale: ScaleFactor::ZERO,
+        sign: BinarySignMode::Unsigned,
+        byte_order: BinaryByteOrder::BigEndian,
+        trunc: BinaryTruncMode::FullBinaryRange,
+    };
+    let z4_layout = ZonedLayout {
+        digits: DigitCount::try_new(4)?,
+        scale: ScaleFactor::ZERO,
+        sign: SignPlacement::Unsigned,
+        dialect: OverpunchDialect::AsciiGnu,
+        blank_zero: BlankZeroMode::RetainZero,
+    };
+    let z12_layout = ZonedLayout {
+        digits: DigitCount::try_new(12)?,
+        ..z4_layout
+    };
+    let p4_key = SortKeySpec::try_new(
+        14,
+        3,
+        KeyDirection::Ascending,
+        SortKeyType::Packed(p4_layout),
+    )?;
+    let b4_key = SortKeySpec::try_new(
+        14,
+        4,
+        KeyDirection::Descending,
+        SortKeyType::Binary(b4_layout),
+    )?;
+    let z4_key = SortKeySpec::try_new(
+        14,
+        4,
+        KeyDirection::Descending,
+        SortKeyType::Zoned(z4_layout),
+    )?;
+    let z12_key = SortKeySpec::try_new(
+        0,
+        12,
+        KeyDirection::Ascending,
+        SortKeyType::Zoned(z12_layout),
+    )?;
+
+    for tail_k in [p4_key, b4_key, z4_key] {
+        let cp =
+            CompositeKeyFastPrefix::compile(&[a14_key, tail_k], &AlphabetTable::ebcdic_cp037());
+        assert!(!cp.is_exhaustive());
+        assert_eq!(cp.first_uncovered_key(), 1);
+    }
+    let cp_trunc = CompositeKeyFastPrefix::compile(&[a20_key], &AlphabetTable::ebcdic_cp037());
+    assert!(cp_trunc.uses_low_word() && !cp_trunc.is_exhaustive());
+    assert_eq!(
+        cp_trunc.extract(b"ABCD", &AlphabetTable::ebcdic_cp037()).0,
+        FastPrefixValidity::Valid
+    );
+    let _ = CompositeKeyFastPrefix::compile(&[z12_key, a14_key], &AlphabetTable::native_ascii());
+    exercise_uncompiled_wide_and_signed_keys(z4_layout)?;
+    exercise_composite_3key_sort_and_growth(p4_layout, p11_layout, b4_layout, z4_layout)
+}
+
+/// Covers `>18`-digit `Packed`, `>8`-byte `Binary`, signed `Zoned`, and `rem == 0` 4th-key stop in `CompositeKeyFastPrefix::compile`.
+///
+/// # Arguments
+///
+/// * `z4_layout` - Base unsigned zoned layout cloned for signed test.
+fn exercise_uncompiled_wide_and_signed_keys(z4_layout: ZonedLayout) -> Result<()> {
+    use coblang_sort::CompositeKeyFastPrefix;
+
+    let p20 = SortKeySpec::try_new(
+        0,
+        11,
+        KeyDirection::Ascending,
+        SortKeyType::Packed(PackedLayout {
+            digits: DigitCount::try_new(20)?,
+            scale: ScaleFactor::ZERO,
+            kind: PackedKind::Comp3Signed,
+        }),
+    )?;
+    let b16 = SortKeySpec::try_new(
+        0,
+        16,
+        KeyDirection::Ascending,
+        SortKeyType::Binary(BinaryLayout {
+            byte_width: 16,
+            digits: DigitCount::try_new(30)?,
+            scale: ScaleFactor::ZERO,
+            sign: BinarySignMode::Signed,
+            byte_order: BinaryByteOrder::NativeEndian,
+            trunc: BinaryTruncMode::FullBinaryRange,
+        }),
+    )?;
+    let zs = SortKeySpec::try_new(
+        0,
+        4,
+        KeyDirection::Ascending,
+        SortKeyType::Zoned(ZonedLayout {
+            sign: SignPlacement::EmbeddedTrailing,
+            ..z4_layout
+        }),
+    )?;
+    let z20 = SortKeySpec::try_new(
+        0,
+        20,
+        KeyDirection::Ascending,
+        SortKeyType::Zoned(ZonedLayout {
+            digits: DigitCount::try_new(20)?,
+            ..z4_layout
+        }),
+    )?;
+    for k in [p20, b16, zs, z20] {
+        assert!(
+            !CompositeKeyFastPrefix::compile(&[k], &AlphabetTable::native_ascii()).is_enabled()
+        );
+        let wide_cmp = SortComparator::try_new(
+            vec![k],
+            AlphabetTable::native_ascii(),
+            DuplicatesOrder::Arbitrary,
+        )?;
+        assert_eq!(
+            wide_cmp.compare_records(&[0xFF; 20], &[0xFF; 20]),
+            Ordering::Equal
+        );
+    }
+    let a16 = SortKeySpec::try_new(
+        0,
+        16,
+        KeyDirection::Ascending,
+        SortKeyType::alphanumeric_ascii(),
+    )?;
+    let a4 = SortKeySpec::try_new(
+        16,
+        4,
+        KeyDirection::Ascending,
+        SortKeyType::alphanumeric_ascii(),
+    )?;
+    let cp_full = CompositeKeyFastPrefix::compile(&[a16, a4], &AlphabetTable::native_ascii());
+    assert!(!cp_full.is_exhaustive());
+    assert_eq!(cp_full.first_uncovered_key(), 1);
+    Ok(())
+}
+
+/// Exercises 3-key exhaustive `bench_12`-style sorting, `>2048`-entry `secondary_prefixes` growth, and non-exhaustive fallback.
+///
+/// # Arguments
+///
+/// * `p4_layout` - 5-digit `COMP-3` layout (`4`-byte normalized prefix).
+/// * `p11_layout` - 11-digit `COMP-3` layout (`8`-byte normalized prefix).
+/// * `b4_layout` - 4-byte unsigned binary layout.
+/// * `z4_layout` - 4-digit unsigned ASCII zoned layout.
+fn exercise_composite_3key_sort_and_growth(
+    p4_layout: PackedLayout,
+    p11_layout: PackedLayout,
+    b4_layout: BinaryLayout,
+    z4_layout: ZonedLayout,
+) -> Result<()> {
+    let k_reg = SortKeySpec::try_new(
+        0,
+        4,
+        KeyDirection::Ascending,
+        SortKeyType::alphanumeric_ascii(),
+    )?;
+    let k_amt = SortKeySpec::try_new(
+        4,
+        6,
+        KeyDirection::Descending,
+        SortKeyType::Packed(p11_layout),
+    )?;
+    let k_seq = SortKeySpec::try_new(
+        10,
+        4,
+        KeyDirection::Ascending,
+        SortKeyType::Binary(b4_layout),
+    )?;
+    let cmp3 = SortComparator::try_new(
+        vec![k_reg, k_amt, k_seq],
+        AlphabetTable::native_ascii(),
+        DuplicatesOrder::InOrder,
+    )?;
+    assert!(cmp3.composite_fast_prefix().is_exhaustive());
+    assert!(cmp3.composite_fast_prefix().uses_low_word());
+    let r_hi = *b"APAC\x00\x00\x00\x00\x02\x0C\x00\x00\x00\x01";
+    let r_lo = *b"APAC\x00\x00\x00\x00\x01\x0C\x00\x00\x00\x02";
+    let r_tie = *b"APAC\x00\x00\x00\x00\x01\x0C\x00\x00\x00\x09";
+    let r_bad_p = *b"APAC\xFF\xFF\xFF\xFF\xFF\xFF\x00\x00\x00\x02";
+    let r_short_b = *b"APAC\x00\x00\x00\x00\x01\x0C\x01";
+    assert_eq!(cmp3.compare_records(&r_hi, &r_lo), Ordering::Less);
+    assert_eq!(cmp3.compare_records(&r_lo, &r_tie), Ordering::Less);
+    assert_eq!(cmp3.compare_records(&r_lo, &r_bad_p), Ordering::Greater);
+    assert_eq!(cmp3.compare_records(&r_bad_p, &r_lo), Ordering::Less);
+    assert_eq!(cmp3.compare_records(&r_lo, &r_short_b), Ordering::Less);
+    assert_eq!(cmp3.compare_records(&r_short_b, &r_lo), Ordering::Greater);
+
+    // Short / invalid BCD / non-digit zoned segment fallback checks.
+    let key_packed = SortKeySpec::try_new(
+        0,
+        3,
+        KeyDirection::Ascending,
+        SortKeyType::Packed(p4_layout),
+    )?;
+    let key_zoned = SortKeySpec::try_new(
+        3,
+        4,
+        KeyDirection::Descending,
+        SortKeyType::Zoned(z4_layout),
+    )?;
+    let key_binary = SortKeySpec::try_new(
+        7,
+        4,
+        KeyDirection::Ascending,
+        SortKeyType::Binary(b4_layout),
+    )?;
+    let k_tail = SortKeySpec::try_new(
+        11,
+        6,
+        KeyDirection::Ascending,
+        SortKeyType::alphanumeric_ascii(),
+    )?;
+    let cmp4 = SortComparator::try_new(
+        vec![key_packed, key_zoned, key_binary, k_tail],
+        AlphabetTable::native_ascii(),
+        DuplicatesOrder::Arbitrary,
+    )?;
+    let prefix_plan = cmp4.composite_fast_prefix();
+    assert_eq!(
+        prefix_plan
+            .extract(b"\xFF", &AlphabetTable::native_ascii())
+            .0,
+        FastPrefixValidity::Fallback
+    );
+    assert_eq!(
+        prefix_plan
+            .extract(
+                b"\x00\x12\x3C12X4\x00\x00\x00\x01ABCDEF",
+                &AlphabetTable::native_ascii()
+            )
+            .0,
+        FastPrefixValidity::Fallback
+    );
+    assert_eq!(
+        prefix_plan
+            .extract(b"\x00\x12\x3C1234\x01", &AlphabetTable::native_ascii())
+            .0,
+        FastPrefixValidity::Fallback
+    );
+    assert_eq!(
+        prefix_plan
+            .extract(
+                b"\x00\x12\x3C1234\x00\x00\x00\x01ABCDEF",
+                &AlphabetTable::native_ascii()
+            )
+            .0,
+        FastPrefixValidity::Valid
+    );
+
+    // >2048 entries exercising secondary_prefixes step growth AND low_word + non-exhaustive tail comparison!
+    exercise_composite_arena_growth_and_primary_ties(&cmp4)
+}
+
+/// Exercises `>2048`-entry `secondary_prefixes` growth and `!used_composite_prefix` non-exhaustive tie handling.
+///
+/// # Arguments
+///
+/// * `cmp4` - 4-key comparator whose first 3 keys occupy 12 prefix bytes and 4th key spills to payload comparison.
+fn exercise_composite_arena_growth_and_primary_ties(cmp4: &SortComparator) -> Result<()> {
+    let prefix_plan = cmp4.composite_fast_prefix();
+    let mut arena = RecordArena::new();
+    let rec_a = *b"\x00\x12\x3C1234\x00\x00\x00\x02ZZZZZZ";
+    let rec_b = *b"\x00\x12\x3C1234\x00\x00\x00\x01ZZZZZZ";
+    let rec_c = *b"\x00\x12\x3C1234\x00\x00\x00\x01AAAAAA";
+    arena.push_record_composite(&rec_a, prefix_plan, cmp4.alphabet());
+    arena.push_record_composite(&rec_b, prefix_plan, cmp4.alphabet());
+    for _ in 0..2048 {
+        arena.push_record_composite(&rec_c, prefix_plan, cmp4.alphabet());
+    }
+    arena.sort_entries(cmp4);
+    assert_eq!(arena.get_record(0), Some(&rec_c[..]));
+    assert_eq!(arena.get_record(2049), Some(&rec_a[..]));
+
+    // Also cover `!used_composite_prefix` + `!exhaustive` equal-prefix tie in `RecordArena::push_record`.
+    let mut prim_arena = RecordArena::new();
+    let non_ex_fp = PrimaryKeyFastPrefix::NativeAlphanumeric {
+        offset: 0,
+        length: 10,
+        space_byte: b' ',
+        direction: KeyDirection::Descending,
+        exhaustive: false,
+    };
+    let cmp10 = SortComparator::try_new(
+        vec![SortKeySpec::try_new(
+            0,
+            10,
+            KeyDirection::Ascending,
+            SortKeyType::alphanumeric_ascii(),
+        )?],
+        AlphabetTable::native_ascii(),
+        DuplicatesOrder::InOrder,
+    )?;
+    prim_arena.push_record(b"ABCDEFGHZZ", non_ex_fp);
+    prim_arena.push_record(b"ABCDEFGHAA", non_ex_fp);
+    prim_arena.sort_entries(&cmp10);
+    assert_eq!(prim_arena.get_record(0), Some(&b"ABCDEFGHAA"[..]));
+    Ok(())
+}

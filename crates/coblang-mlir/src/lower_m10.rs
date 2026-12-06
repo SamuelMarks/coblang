@@ -948,6 +948,9 @@ pub(crate) fn store_i64_to_place<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<()> {
+    if !prog_ctx.has_ec_tracking && can_emit_fast_counter_add(place) {
+        return emit_fast_counter_store(val_i64, place, block, prog_ctx, state, loc);
+    }
     let pv = lower_place_view(place, block, prog_ctx, state)?;
     let (dst_sp_p, dst_sp_l) = emit_spec_slice(&pv.spec, block, prog_ctx, state, loc)?;
     let (scr_ptr, eight, scr_sp_p, scr_sp_l) =
@@ -973,7 +976,7 @@ pub(crate) fn store_i64_to_place<'ctx, 'b, 'e: 'b>(
     Ok(())
 }
 
-/// Adds a signed `i64` delta onto `place` (`place = place + delta`) via `DecimalEvalStack`.
+/// Adds a signed `i64` delta onto `place` (`place = place + delta`) inline or via `DecimalEvalStack`.
 ///
 /// # Arguments
 ///
@@ -991,6 +994,9 @@ fn add_i64_delta_to_place<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<()> {
+    if !prog_ctx.has_ec_tracking && can_emit_fast_counter_add(place) {
+        return emit_fast_counter_add(delta_i64, place, block, prog_ctx, state, loc);
+    }
     let pv = lower_place_view(place, block, prog_ctx, state)?;
     let (dst_sp_p, dst_sp_l) = emit_spec_slice(&pv.spec, block, prog_ctx, state, loc)?;
     let (scr_ptr, eight, scr_sp_p, scr_sp_l) =
@@ -1594,6 +1600,72 @@ const fn pow10_i64(digits: u8) -> i64 {
         i += 1;
     }
     acc
+}
+
+/// Stores `val_i64` into fast native counter `place` inline without `DecimalEvalStack` FFI calls.
+///
+/// # Arguments
+///
+/// * `val_i64` - `i64` pointer or count value.
+/// * `place` - Destination [`HirPlace`] verified via [`can_emit_fast_counter_add`].
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_fast_counter_store<'ctx, 'b, 'e: 'b>(
+    val_i64: Value<'ctx, 'b>,
+    place: &HirPlace,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    let raw = state.ctx.raw();
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let pv = lower_place_view(place, block, prog_ctx, state)?;
+    let (byte_width, sign, trunc, digits) = match &place.effective_ty {
+        HirType::BinaryInt {
+            byte_width,
+            sign,
+            trunc,
+            digits,
+            ..
+        } => (*byte_width, *sign, *trunc, digits.get()),
+        _ => (8, Signedness::Signed, TruncationPolicy::FullBinaryRange, 18),
+    };
+    let mut v = if sign == Signedness::Unsigned {
+        let z64 = emit_i64(0, block, prog_ctx, state, loc);
+        let is_neg = append_val(
+            block,
+            arith::cmpi(raw, CmpiPredicate::Slt, val_i64, z64, loc),
+            prog_ctx.fallback_val,
+        );
+        let neg_v = append_val(block, arith::subi(z64, val_i64, loc), prog_ctx.fallback_val);
+        append_val(
+            block,
+            arith::select(is_neg, neg_v, val_i64, loc),
+            prog_ctx.fallback_val,
+        )
+    } else {
+        val_i64
+    };
+    if trunc == TruncationPolicy::TruncateToPic {
+        let mod_v = emit_i64(pow10_i64(digits), block, prog_ctx, state, loc);
+        v = append_val(block, arith::remsi(v, mod_v, loc), prog_ctx.fallback_val);
+    }
+    let narrow_ty: Type<'ctx> = IntegerType::new(raw, u32::from(byte_width) * 8).into();
+    let stored = if byte_width < 8 {
+        append_val(
+            block,
+            arith::trunci(v, narrow_ty, loc),
+            prog_ctx.fallback_val,
+        )
+    } else {
+        v
+    };
+    let align_opts = llvm::LoadStoreOptions::new().align(Some(IntegerAttribute::new(i64_ty, 1)));
+    let _ = block.append_operation(llvm::store(raw, stored, pv.ptr, loc, align_opts));
+    Ok(())
 }
 
 /// Adds non-negative `delta_i64` onto fast native counter `place` inline without FFI calls.

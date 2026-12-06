@@ -474,6 +474,30 @@ impl ToolSearchEnv {
         }
     }
 
+    /// Resolves an optional explicit path override, falling back to `env_var` (`COBC_BIN` / `GCOBOL_BIN`)
+    /// when `explicit` is `None` and `env_var` is non-blank in `self.ambient_env`.
+    ///
+    /// # Arguments
+    ///
+    /// * `env_var` - Ambient environment variable name (`"COBC_BIN"` or `"GCOBOL_BIN"`).
+    /// * `explicit` - Optional CLI `--*-bin` override path.
+    /// * `host_os` - Target [`TargetOsFamily`].
+    #[must_use]
+    pub fn resolve_oracle_override_for_os(
+        &self,
+        env_var: &str,
+        explicit: Option<&Path>,
+        host_os: TargetOsFamily,
+    ) -> Option<PathBuf> {
+        if let Some(cli_path) = explicit {
+            return Some(cli_path.to_path_buf());
+        }
+        self.get_env_for_os(env_var, host_os)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+
     /// Resolves a required tool binary from an explicit override, `sibling_bin_dir`, or `path_dirs`.
     ///
     /// # Arguments

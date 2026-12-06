@@ -1087,7 +1087,7 @@ pub fn execute_driver<W1: Write, W2: Write>(
         } else {
             let _ = write!(
                 stdout,
-                "{label} (coblang scaffold driver) 0.0.1 [zero-compiler mode]{LF}"
+                "{label} (coblang scaffold driver) 0.0.2 [zero-compiler mode]{LF}"
             );
         }
         return 0;
@@ -1146,7 +1146,7 @@ pub fn execute_cobcrun<W1: Write, W2: Write>(
         } else {
             let _ = write!(
                 stdout,
-                "cobcrun (coblang scaffold runtime) 0.0.1 [zero-compiler mode]{LF}"
+                "cobcrun (coblang scaffold runtime) 0.0.2 [zero-compiler mode]{LF}"
             );
         }
         return 0;

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use coblang_bench_runner::cli::{BenchmarkCliCommand, bench_usage_text, parse_benchmark_cli};
 use coblang_bench_runner::ports::{StdBenchmarkFs, StdBenchmarkProcessRunner, ToolSearchEnv};
+use coblang_bench_runner::report_io::execute_merge_reports;
 use coblang_bench_runner::runner::run_benchmark_suite;
 use coblang_common::{
     CoblangError, DriverFlavor, FeatureTag, Result, TestManifest, decode_manifest_bundle,
@@ -746,6 +747,17 @@ fn dispatch_benchmark_subcommand<W: Write>(
                 "coblang-test benchmark: completed {} workload(s){LF}{LF}{}",
                 report.rows.len(),
                 report.rendered_table
+            );
+            Ok(())
+        }
+        BenchmarkCliCommand::MergeReports(merge_args) => {
+            let fs = StdBenchmarkFs;
+            let merged = execute_merge_reports(&merge_args, &fs)?;
+            let _ = write!(
+                stdout,
+                "coblang-test benchmark: merged {} platform report(s){LF}{LF}{}",
+                merged.reports.len(),
+                merged.release_markdown
             );
             Ok(())
         }

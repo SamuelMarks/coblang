@@ -2814,6 +2814,158 @@ fn m10_staging_string_and_unstring_coverage() -> Result<()> {
     Ok(())
 }
 
+/// Covers zero-allocation `M10StringInspectStaging` `STRING` arenas, `string_set_delim_raw`,
+/// and `> 16` piece heap-spill fallbacks.
+#[test]
+fn phase5_zero_alloc_string_arena_and_heap_fallbacks() -> Result<()> {
+    use coblang_common::{DigitCount, ScaleFactor};
+    use coblang_decimal::PackedSignPolicy;
+    use coblang_hir::{BlankZeroSpec, HirType, JustifiedSpec, NumericSignSpec};
+    use coblang_pic::MoveFieldDesc;
+    use coblang_rt_core::desc_codec::{RuntimeFieldSpec, encode_field_spec};
+    use coblang_rt_core::m10_staging::{
+        M10StringInspectStaging, StagedInspectOperand, StringFlowOutcome,
+    };
+    use coblang_rt_core::with_thread_m10_staging;
+
+    let def_st = M10StringInspectStaging::default();
+    assert_eq!(def_st.last_pointer(), 1);
+    assert_eq!(
+        StagedInspectOperand::default(),
+        StagedInspectOperand::Bytes(Vec::new())
+    );
+
+    let a2_spec = encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+            byte_len: 2,
+            justified: JustifiedSpec::Left,
+        }),
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+    let z2_spec = encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
+            digits: DigitCount::try_new(2)?,
+            scale: ScaleFactor::ZERO,
+            sign: NumericSignSpec::EmbeddedTrailing,
+            blank_zero: BlankZeroSpec::RetainZero,
+        }),
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+    let uz2_spec = encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
+            digits: DigitCount::try_new(2)?,
+            scale: ScaleFactor::ZERO,
+            sign: NumericSignSpec::Unsigned,
+            blank_zero: BlankZeroSpec::RetainZero,
+        }),
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+
+    with_thread_m10_staging(|st| -> Result<()> {
+        st.string_begin();
+        st.string_set_dst_spec(Some(&a2_spec))?;
+        st.string_set_dst_spec(None)?;
+        assert!(st.string_set_delim_raw(1, b"|", Some(&[0xFF])).is_err());
+        st.string_set_delim_raw(1, b"::", None)?;
+        st.string_push_src(b"A::Z", None)?;
+        st.string_set_delim_raw(2, b"", None)?;
+        st.string_push_src(b"B C", None)?;
+        st.string_set_delim_raw(0, b"", None)?;
+        st.string_push_src(b"99", Some(&uz2_spec))?;
+        st.string_push_src(b"1p", Some(&z2_spec))?;
+        for _ in 0..16 {
+            st.string_push_src(b"x", None)?;
+        }
+        let mut s_dst = [b'.'; 24];
+        assert_eq!(st.string_exec(&mut s_dst, 1), StringFlowOutcome::Completed);
+        assert_eq!(&s_dst[..8], b"AB9910xx");
+        Ok(())
+    })
+}
+
+/// Covers `M10StringInspectStaging` undelimited ASCII `UNSTRING`, `> 16` delimiter heap-spill
+/// fallbacks, and mixed numeric / right-justified `DELIMITER IN` paths.
+#[test]
+fn phase5_zero_alloc_unstring_arena_and_heap_fallbacks() -> Result<()> {
+    use coblang_common::{DigitCount, ScaleFactor};
+    use coblang_decimal::PackedSignPolicy;
+    use coblang_hir::{BlankZeroSpec, HirType, JustifiedSpec, NumericSignSpec};
+    use coblang_pic::MoveFieldDesc;
+    use coblang_rt_core::desc_codec::{RuntimeFieldSpec, encode_field_spec};
+    use coblang_rt_core::m10_staging::UnstringMatchMode;
+    use coblang_rt_core::with_thread_m10_staging;
+
+    let a2_spec = encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+            byte_len: 2,
+            justified: JustifiedSpec::Left,
+        }),
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+    let r2_spec = encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc::standard_gnu(HirType::Alphanumeric {
+            byte_len: 2,
+            justified: JustifiedSpec::Right,
+        }),
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+    let z2_spec = encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc::standard_gnu(HirType::ZonedDecimal {
+            digits: DigitCount::try_new(2)?,
+            scale: ScaleFactor::ZERO,
+            sign: NumericSignSpec::EmbeddedTrailing,
+            blank_zero: BlankZeroSpec::RetainZero,
+        }),
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+
+    with_thread_m10_staging(|st| -> Result<()> {
+        st.unstring_begin(b"ABCD", Some(&a2_spec), 1)?;
+        let mut chunk = *b"  ";
+        assert_eq!(st.unstring_step_into(&mut chunk, &a2_spec, None)?, Some(2));
+        assert_eq!(&chunk, b"AB");
+        let _ = st.unstring_finish();
+
+        st.unstring_begin(b"42::XY|9", None, 1)?;
+        for pat in [
+            &b"@"[..],
+            b"#",
+            b"$",
+            b"%",
+            b"^",
+            b"&",
+            b"*",
+            b"(",
+            b")",
+            b"+",
+            b"=",
+            b"?",
+            b"~",
+            b"`",
+            b";",
+            b"::",
+            b"|",
+        ] {
+            st.unstring_push_delim(UnstringMatchMode::Single, pat, None)?;
+        }
+        let (mut z_into, mut d_left, mut a_into, mut d_right) = (*b"00", *b"  ", *b"  ", *b"  ");
+        st.unstring_set_delim_in_spec(&a2_spec);
+        assert_eq!(
+            st.unstring_step_into(&mut z_into, &z2_spec, Some(&mut d_left))?,
+            Some(2)
+        );
+        assert_eq!((&z_into, &d_left), (b"42", b"::"));
+        st.unstring_set_delim_in_spec(&r2_spec);
+        assert_eq!(
+            st.unstring_step_into(&mut a_into, &a2_spec, Some(&mut d_right))?,
+            Some(2)
+        );
+        assert_eq!((&a_into, &d_right), (b"XY", b" |"));
+        let _ = st.unstring_finish();
+        Ok(())
+    })
+}
+
 /// Exercises `M10StringInspectStaging` `INSPECT` (`TALLYING`, `REPLACING`, `CONVERTING`) methods directly.
 #[test]
 fn m10_staging_inspect_coverage() -> Result<()> {

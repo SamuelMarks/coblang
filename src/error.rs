@@ -497,4 +497,42 @@ pub enum CoblangError {
         /// Detailed diagnostic message.
         message: String,
     },
+
+    /// Malformed or schema-invalid serialized benchmark JSON report encountered during aggregation.
+    #[display("invalid benchmark report JSON `{path}` at field `{field}`: {message}")]
+    #[from(ignore)]
+    BenchmarkReportSchema {
+        /// Path or identifier of the benchmark JSON input.
+        path: String,
+        /// JSON property name or structural locus that failed validation.
+        field: &'static str,
+        /// Detailed validation failure reason.
+        message: String,
+    },
+
+    /// Multi-platform benchmark matrix is missing required OS/architecture reports or contains duplicates.
+    #[display(
+        "incomplete benchmark platform matrix: missing [{missing_platforms}], provided [{provided_platforms}]"
+    )]
+    #[from(ignore)]
+    BenchmarkMatrixIncomplete {
+        /// Comma-separated canonical platform slugs missing or duplicated.
+        missing_platforms: String,
+        /// Comma-separated canonical platform slugs supplied on the CLI.
+        provided_platforms: String,
+    },
+
+    /// Two platform benchmark reports do not contain the exact same ordered `.cob` workload stems.
+    #[display(
+        "benchmark workload set mismatch on `{platform}`: expected [{expected_stems}], found [{actual_stems}]"
+    )]
+    #[from(ignore)]
+    BenchmarkWorkloadSetMismatch {
+        /// Platform slug whose workload stems diverged from the baseline report.
+        platform: String,
+        /// Comma-separated ordered workload stems from the reference report.
+        expected_stems: String,
+        /// Comma-separated ordered workload stems observed on `platform`.
+        actual_stems: String,
+    },
 }

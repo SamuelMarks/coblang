@@ -17,6 +17,7 @@ Executes identically across Windows PowerShell / MSVC (`x86_64-pc-windows-msvc` 
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import glob
 import json
@@ -201,7 +202,7 @@ def cross_platform_file_lock(lock_path: pathlib.Path) -> Iterator[None]:
     """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+b") as handle:
-        if os.name == "nt":
+        if sys.platform == "win32":
             import msvcrt
 
             handle.seek(0)
@@ -259,7 +260,7 @@ def verify_workspace_and_cleanroom_policies(repo_root: pathlib.Path) -> list[str
         )
 
     forbidden_deps_re = re.compile(
-        r"^\s*(?:anyhow|thiserror|eyre|miette|snafu)\b", re.M
+        r"^\s*(?:anyhow|thiserror|eyre|miette|snafu)\b", re.MULTILINE
     )
     toml_paths = [
         repo_root / "Cargo.toml",
@@ -313,6 +314,125 @@ def verify_workspace_and_cleanroom_policies(repo_root: pathlib.Path) -> list[str
                         f"Error-policy violation in {rel}:{line_no}: "
                         "use CoblangError instead of Box<dyn Error> or Result<T, String>"
                     )
+
+    violations.extend(audit_python_doc_coverage(repo_root))
+    violations.extend(verify_python_self_tests(repo_root))
+    return violations
+
+
+def _check_function_docstring_args(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef, rel_label: str
+) -> list[str]:
+    """Verifies that `fn_node` has a docstring documenting every non-`self`/`cls` parameter.
+
+    Args:
+        fn_node: AST function or method definition node.
+        rel_label: Repository-relative path label for violation messages.
+
+    Returns:
+        List of docstring/argument coverage violations for `fn_node`.
+    """
+    errs: list[str] = []
+    doc = ast.get_docstring(fn_node)
+    if not doc or not doc.strip():
+        return [
+            f"Python doc violation in {rel_label}:{fn_node.lineno}: `{fn_node.name}` lacks docstring"
+        ]
+
+    params: list[str] = []
+    for arg in [
+        *fn_node.args.posonlyargs,
+        *fn_node.args.args,
+        *fn_node.args.kwonlyargs,
+    ]:
+        if arg.arg not in ("self", "cls"):
+            params.append(arg.arg)
+    if fn_node.args.vararg is not None:
+        params.append(fn_node.args.vararg.arg)
+    if fn_node.args.kwarg is not None:
+        params.append(fn_node.args.kwarg.arg)
+
+    for pname in params:
+        if not re.search(rf"(?m)^\s*\**{re.escape(pname)}\s*:", doc):
+            errs.append(
+                f"Python doc violation in {rel_label}:{fn_node.lineno}: "
+                f"`{fn_node.name}` does not document parameter `{pname}`"
+            )
+    return errs
+
+
+def audit_python_doc_coverage(repo_root: pathlib.Path) -> list[str]:
+    """AST-audits all repository Python scripts for 100% module, class, function, and `Args:` coverage.
+
+    Args:
+        repo_root: Repository root directory.
+
+    Returns:
+        List of docstring coverage violations (`[]` when 100% covered).
+    """
+    violations: list[str] = []
+    py_files = [
+        *sorted((repo_root / "benchmarks").glob("*.py")),
+        *sorted((repo_root / "scripts").glob("*.py")),
+        *sorted((repo_root / "scripts" / "ci").glob("*.py")),
+    ]
+    for py_path in py_files:
+        if not py_path.is_file():
+            continue
+        rel = str(py_path.relative_to(repo_root))
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=rel)
+        mod_doc = ast.get_docstring(tree)
+        if not mod_doc or not mod_doc.strip():
+            violations.append(
+                f"Python doc violation in {rel}:1: missing module docstring"
+            )
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                cls_doc = ast.get_docstring(node)
+                if not cls_doc or not cls_doc.strip():
+                    violations.append(
+                        f"Python doc violation in {rel}:{node.lineno}: class `{node.name}` lacks docstring"
+                    )
+                for item in node.body:
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        violations.extend(_check_function_docstring_args(item, rel))
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                violations.extend(_check_function_docstring_args(node, rel))
+    return violations
+
+
+def verify_python_self_tests(repo_root: pathlib.Path) -> list[str]:
+    """Runs `--self-test` across benchmark and CI Python scripts to verify branch-complete unit suites.
+
+    Args:
+        repo_root: Repository root directory.
+
+    Returns:
+        List of failed `--self-test` invocations (`[]` when all pass).
+    """
+    violations: list[str] = []
+    scripts_with_self_tests = (
+        repo_root / "benchmarks" / "run_benchmarks.py",
+        repo_root / "scripts" / "ci" / "provision_gcobol_linux.py",
+        repo_root / "scripts" / "ci" / "provision_gnucobol_windows.py",
+        repo_root / "scripts" / "ci" / "render_github_release_body.py",
+        repo_root / "scripts" / "ci" / "package_release_sdk.py",
+    )
+    for script_path in scripts_with_self_tests:
+        if not script_path.is_file():
+            continue
+        proc = subprocess.run(
+            [sys.executable, str(script_path), "--self-test"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            rel = script_path.relative_to(repo_root)
+            violations.append(
+                f"Python self-test failed in {rel}: {proc.stderr.strip()}"
+            )
     return violations
 
 
@@ -597,6 +717,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "--quiet",
                 "-p",
                 "coblang-scaffold-driver",
+                "--bin",
+                "coblang",
                 "--bin",
                 "cobcrun-shim",
             ],

@@ -339,7 +339,7 @@ def run_post_package_smoke_test(
 
         env = dict(os.environ)
         env["PATH"] = f"{sdk_bin}{os.pathsep}{env.get('PATH', '')}"
-        env["COBLANG_RT_LIB_DIR"] = str(sdk_lib if not win_tgt else sdk_lib)
+        env["COBLANG_RT_LIB_DIR"] = str(sdk_lib)
         if win_tgt:
             # Copy coblang_rt.dll.lib next to coblang_rt.dll or keep COBLANG_RT_LIB_DIR=sdk_lib while sdk_bin is on PATH.
             env["COBLANG_RT_LIB_DIR"] = str(sdk_lib)
@@ -511,7 +511,7 @@ def run_self_test(repo_root: pathlib.Path) -> int:
             repo_root=repo_root,
             release_dir=win_rel,
             dist_dir=dist_dir,
-            tag="v0.0.1-test",
+            tag="v0.0.2-test",
             target_triple="x86_64-pc-windows-msvc",
             archive_format="zip",
             run_smoke_test=False,
@@ -532,7 +532,7 @@ def run_self_test(repo_root: pathlib.Path) -> int:
             repo_root=repo_root,
             release_dir=unix_rel,
             dist_dir=dist_dir,
-            tag="v0.0.1-test",
+            tag="v0.0.2-test",
             target_triple="x86_64-unknown-linux-gnu",
             archive_format="tar.gz",
             run_smoke_test=False,
@@ -556,7 +556,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--tag", default="v0.0.1", help="Release tag name (e.g. v0.1.0)."
+        "--tag", default="v0.0.2", help="Release tag name (e.g. v0.1.0)."
     )
     parser.add_argument(
         "--target",

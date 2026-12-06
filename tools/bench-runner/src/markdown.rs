@@ -6,8 +6,9 @@ use coblang_common::{CoblangError, Result};
 use coblang_xml_json::escape_json_string_into;
 
 use crate::domain::{
-    BenchmarkSuiteReport, BenchmarkWorkloadRow, ByteSize, CompilerModeMetrics, Microseconds,
-    OracleSlotState, SampleStats,
+    BenchmarkHostPlatform, BenchmarkSuiteReport, BenchmarkWorkloadRow, ByteSize,
+    CompilerModeMetrics, GeometricMeanStats, Microseconds, OracleSlotState, ReleaseTagName,
+    RunnerHardwareMetadata, SampleStats,
 };
 
 /// Opening standalone HTML comment marker delimiting the auto-generated table in `BENCHMARKS.md`.
@@ -219,23 +220,117 @@ fn format_aggregate_ratio(cand_total: Microseconds, agg: &OracleAggregate) -> St
     }
 }
 
-/// Renders a GitHub-Flavored Markdown comparison table comparing `coblang` (`-O2`, `-O3`) against `cobc` and `gcobol`.
+/// Provenance headers attached to a rendered single-host benchmark comparison table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BenchmarkTableMeta<'a> {
+    /// Host OS and CPU architecture where measurements were collected.
+    pub platform: BenchmarkHostPlatform,
+    /// Calibrated `coblang --version` banner.
+    pub coblang_version: &'a str,
+    /// Calibrated `GnuCOBOL` (`cobc`) header label.
+    pub cobc_header: &'a str,
+    /// Calibrated `GCC COBOL` (`gcobol`) header label.
+    pub gcobol_header: &'a str,
+}
+
+/// Paired execution and compilation geometric-mean accumulators across a workload slice.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SuiteGeomeanBundle {
+    /// `coblang -O2` vs. `cobc` native execution ratios.
+    run_o2_cobc: GeometricMeanStats,
+    /// `coblang -O2` vs. `gcobol` native execution ratios.
+    run_o2_gcob: GeometricMeanStats,
+    /// `coblang -O3` vs. `cobc` native execution ratios.
+    run_o3_cobc: GeometricMeanStats,
+    /// `coblang -O3` vs. `gcobol` native execution ratios.
+    run_o3_gcob: GeometricMeanStats,
+    /// `coblang -O2` vs. `cobc` warm compile ratios.
+    cmp_o2_cobc: GeometricMeanStats,
+    /// `coblang -O3` vs. `cobc` warm compile ratios.
+    cmp_o3_cobc: GeometricMeanStats,
+    /// `coblang -O2` vs. `gcobol` warm compile ratios.
+    cmp_o2_gcob: GeometricMeanStats,
+    /// `coblang -O3` vs. `gcobol` warm compile ratios.
+    cmp_o3_gcob: GeometricMeanStats,
+}
+
+impl SuiteGeomeanBundle {
+    /// Accumulates execution and warm-compile geometric means across `rows`.
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - Ordered slice of workload measurement rows.
+    fn compute(rows: &[BenchmarkWorkloadRow]) -> Self {
+        let mut bundle = Self {
+            run_o2_cobc: GeometricMeanStats::ZERO,
+            run_o2_gcob: GeometricMeanStats::ZERO,
+            run_o3_cobc: GeometricMeanStats::ZERO,
+            run_o3_gcob: GeometricMeanStats::ZERO,
+            cmp_o2_cobc: GeometricMeanStats::ZERO,
+            cmp_o3_cobc: GeometricMeanStats::ZERO,
+            cmp_o2_gcob: GeometricMeanStats::ZERO,
+            cmp_o3_gcob: GeometricMeanStats::ZERO,
+        };
+        for row in rows {
+            if let OracleSlotState::Measured(m) = &row.cobc {
+                bundle
+                    .run_o2_cobc
+                    .record_pair(row.coblang_o2.execution.median, m.execution.median);
+                bundle
+                    .run_o3_cobc
+                    .record_pair(row.coblang_o3.execution.median, m.execution.median);
+                bundle
+                    .cmp_o2_cobc
+                    .record_pair(row.coblang_o2.compile.median, m.compile.median);
+                bundle
+                    .cmp_o3_cobc
+                    .record_pair(row.coblang_o3.compile.median, m.compile.median);
+            }
+            if let OracleSlotState::Measured(m) = &row.gcobol {
+                bundle
+                    .run_o2_gcob
+                    .record_pair(row.coblang_o2.execution.median, m.execution.median);
+                bundle
+                    .run_o3_gcob
+                    .record_pair(row.coblang_o3.execution.median, m.execution.median);
+                bundle
+                    .cmp_o2_gcob
+                    .record_pair(row.coblang_o2.compile.median, m.compile.median);
+                bundle
+                    .cmp_o3_gcob
+                    .record_pair(row.coblang_o3.compile.median, m.compile.median);
+            }
+        }
+        bundle
+    }
+}
+
+/// Renders a GitHub-Flavored Markdown comparison table with host provenance, geometric means, and win counts.
 ///
 /// # Arguments
 ///
 /// * `rows` - Ordered slice of workload measurement rows.
-/// * `cobc_header` - Calibrated `cobc` header label (e.g. `"cobc 3.2.0"` or `"cobc N/A"`).
-/// * `gcobol_header` - Calibrated `gcobol` header label (e.g. `"gcobol 16.0"` or `"gcobol N/A"`).
+/// * `meta` - Host platform and calibrated compiler header metadata.
 #[must_use]
-pub fn render_benchmark_table(
+pub fn render_benchmark_table_with_meta(
     rows: &[BenchmarkWorkloadRow],
-    cobc_header: &str,
-    gcobol_header: &str,
+    meta: &BenchmarkTableMeta<'_>,
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "| Benchmark | GnuCOBOL (`{cobc_header}`) Run | GCC (`{gcobol_header}`) Run | `coblang -O2` Run (vs `cobc` / `gcobol`) | `coblang -O3` Run (vs `cobc` / `gcobol`) | Compile Warm (`cobc` / `gcobol` / `-O2` / `-O3`) | Peak RSS (`cobc` / `gcobol` / `-O2` / `-O3`) | Binary Size (`cobc` / `gcobol` / `-O2` / `-O3`) |"
+        "> **Host Platform**: `{}` (`{}`) | **Compilers**: `{}` (`-O2`, `-O3`), `{}`, `{}`",
+        meta.platform.display_name(),
+        meta.platform.target_triple(),
+        meta.coblang_version,
+        meta.cobc_header,
+        meta.gcobol_header,
+    );
+    out.push('\n');
+    let _ = writeln!(
+        out,
+        "| Benchmark | GnuCOBOL (`{}`) Run | GCC (`{}`) Run | `coblang -O2` Run (vs `cobc` / `gcobol`) | `coblang -O3` Run (vs `cobc` / `gcobol`) | Compile Warm (`cobc` / `gcobol` / `-O2` / `-O3`) | Peak RSS (`cobc` / `gcobol` / `-O2` / `-O3`) | Binary Size (`cobc` / `gcobol` / `-O2` / `-O3`) |",
+        meta.cobc_header, meta.gcobol_header,
     );
     let _ = writeln!(
         out,
@@ -267,6 +362,20 @@ pub fn render_benchmark_table(
         sum_o3_bin = sum_o3_bin.saturating_add(row.coblang_o3.binary_size);
     }
 
+    let gm = SuiteGeomeanBundle::compute(rows);
+    let _ = writeln!(
+        out,
+        "| **GEOMEAN / WINS (<1.00x)** | **baseline** | **baseline** | **{} / {}** | **{} / {}** | **vs `cobc`: {} / {} · vs `gcobol`: {} / {}** | **—** | **—** |",
+        gm.run_o2_cobc.format_geomean_with_wins(),
+        gm.run_o2_gcob.format_geomean_with_wins(),
+        gm.run_o3_cobc.format_geomean_with_wins(),
+        gm.run_o3_gcob.format_geomean_with_wins(),
+        gm.cmp_o2_cobc.format_geomean_only(),
+        gm.cmp_o3_cobc.format_geomean_only(),
+        gm.cmp_o2_gcob.format_geomean_only(),
+        gm.cmp_o3_gcob.format_geomean_only(),
+    );
+
     let row_count = u64::try_from(rows.len()).unwrap_or(1).max(1);
     let (cobc_tot_run, cobc_tot_cmp, cobc_max_rss, cobc_avg_bin) = cobc_agg.summary_cells();
     let (gcob_tot_run, gcob_tot_cmp, gcob_max_rss, gcob_avg_bin) = gcob_agg.summary_cells();
@@ -294,6 +403,120 @@ pub fn render_benchmark_table(
         sum_o2_bin.average_over(row_count).format_kib(),
         sum_o3_bin.average_over(row_count).format_kib(),
     );
+    out
+}
+
+/// Renders a GitHub-Flavored Markdown comparison table using the active host platform and `"coblang"` label.
+///
+/// # Arguments
+///
+/// * `rows` - Ordered slice of workload measurement rows.
+/// * `cobc_header` - Calibrated `cobc` header label (e.g. `"cobc 3.2.0"` or `"cobc N/A"`).
+/// * `gcobol_header` - Calibrated `gcobol` header label (e.g. `"gcobol 16.0"` or `"gcobol N/A"`).
+#[must_use]
+pub fn render_benchmark_table(
+    rows: &[BenchmarkWorkloadRow],
+    cobc_header: &str,
+    gcobol_header: &str,
+) -> String {
+    let meta = BenchmarkTableMeta {
+        platform: BenchmarkHostPlatform::current_host(),
+        coblang_version: "coblang",
+        cobc_header,
+        gcobol_header,
+    };
+    render_benchmark_table_with_meta(rows, &meta)
+}
+
+/// Renders a multi-platform GitHub Release Markdown summary table across one or more [`BenchmarkSuiteReport`]s.
+///
+/// # Arguments
+///
+/// * `reports` - Per-platform benchmark suite reports collected across CI runners.
+#[must_use]
+pub fn render_multi_platform_summary_table(reports: &[BenchmarkSuiteReport]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "| Platform | Target Triple | GNU Oracles (`cobc` / `gcobol`) | Workloads | `coblang -O2` Geomean [Wins] (`cobc` / `gcobol`) | `coblang -O3` Geomean [Wins] (`cobc` / `gcobol`) | Max Peak RSS (`-O2` / `-O3`) | Avg Binary Size (`-O2` / `-O3`) |"
+    );
+    let _ = writeln!(
+        out,
+        "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |"
+    );
+
+    for rep in reports {
+        let gm = SuiteGeomeanBundle::compute(&rep.rows);
+        let row_count = u64::try_from(rep.rows.len()).unwrap_or(1).max(1);
+        let mut max_o2_rss = ByteSize::ZERO;
+        let mut max_o3_rss = ByteSize::ZERO;
+        let mut sum_o2_bin = ByteSize::ZERO;
+        let mut sum_o3_bin = ByteSize::ZERO;
+        for row in &rep.rows {
+            max_o2_rss = max_o2_rss.max_with(row.coblang_o2.execution.peak_rss);
+            max_o3_rss = max_o3_rss.max_with(row.coblang_o3.execution.peak_rss);
+            sum_o2_bin = sum_o2_bin.saturating_add(row.coblang_o2.binary_size);
+            sum_o3_bin = sum_o3_bin.saturating_add(row.coblang_o3.binary_size);
+        }
+        let _ = writeln!(
+            out,
+            "| **{}** | `{}` | `{}` / `{}` | {} | **{} / {}** | **{} / {}** | {} / {} | {} / {} |",
+            rep.platform.display_name(),
+            rep.platform.target_triple(),
+            rep.cobc_header,
+            rep.gcobol_header,
+            rep.rows.len(),
+            gm.run_o2_cobc.format_geomean_with_wins(),
+            gm.run_o2_gcob.format_geomean_with_wins(),
+            gm.run_o3_cobc.format_geomean_with_wins(),
+            gm.run_o3_gcob.format_geomean_with_wins(),
+            max_o2_rss.format_mib(),
+            max_o3_rss.format_mib(),
+            sum_o2_bin.average_over(row_count).format_kib(),
+            sum_o3_bin.average_over(row_count).format_kib(),
+        );
+    }
+    out
+}
+
+/// Renders a complete GitHub Release & CI `$GITHUB_STEP_SUMMARY` Markdown section embedding
+/// the cross-platform executive summary table and expandable per-platform full workload tables.
+///
+/// # Arguments
+///
+/// * `tag` - Validated [`ReleaseTagName`] rendered in the section title.
+/// * `reports` - Canonicalized per-platform [`BenchmarkSuiteReport`] slice.
+#[must_use]
+pub fn render_release_benchmark_section(
+    tag: &ReleaseTagName,
+    reports: &[BenchmarkSuiteReport],
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "## Multi-Platform Compiler & Runtime Benchmarks (`{}`)\n",
+        tag.as_str()
+    );
+    let _ = writeln!(
+        out,
+        "All workloads were compiled and timed natively via `hyperfine --shell=none` inside isolated per-compiler sandboxes after verifying exact byte-for-byte `stdout` parity across `coblang -O2`, `coblang -O3`, and every active GNU COBOL compiler (`cobc -O2`, `gcobol -O2`). Ratios `< 1.00x` indicate `coblang` ran faster than the reference compiler; `GEOMEAN [W/N]` reports the unweighted geometric mean across all `N` workloads alongside the count `W` where `coblang < 1.00x`.\n"
+    );
+    let _ = writeln!(out, "### Cross-Platform Executive Summary\n");
+    out.push_str(&render_multi_platform_summary_table(reports));
+    out.push('\n');
+    let _ = writeln!(out, "### Per-Platform Full Workload Tables\n");
+    for rep in reports {
+        let _ = writeln!(
+            out,
+            "<details>\n<summary><strong>Full {}-Workload Table — {} (<code>{}</code>)</strong></summary>\n",
+            rep.rows.len(),
+            rep.platform.display_name(),
+            rep.platform.target_triple(),
+        );
+        out.push_str(rep.rendered_table.trim_end());
+        out.push('\n');
+        let _ = writeln!(out, "</details>\n");
+    }
     out
 }
 
@@ -387,9 +610,7 @@ pub fn upsert_benchmark_table_in_markdown(
 /// * `out` - Destination JSON buffer.
 /// * `raw` - Unescaped string value.
 fn push_json_str(out: &mut String, raw: &str) {
-    out.push('"');
     escape_json_string_into(out, raw);
-    out.push('"');
 }
 
 /// Appends a serialized [`CompilerModeMetrics`] JSON object onto `out`.
@@ -412,7 +633,7 @@ fn push_mode_metrics_json(out: &mut String, metrics: &CompilerModeMetrics) {
     );
 }
 
-/// Appends a serialized [`OracleSlotState`] JSON value (`{...}` or `null`) onto `out`.
+/// Appends a serialized [`OracleSlotState`] JSON value (`{...}`, `{"unavailable_reason":...}`, or `null`) onto `out`.
 ///
 /// # Arguments
 ///
@@ -421,7 +642,53 @@ fn push_mode_metrics_json(out: &mut String, metrics: &CompilerModeMetrics) {
 fn push_oracle_slot_json(out: &mut String, slot: &OracleSlotState) {
     match slot {
         OracleSlotState::Measured(m) => push_mode_metrics_json(out, m),
-        OracleSlotState::Unavailable { .. } => out.push_str("null"),
+        OracleSlotState::Unavailable { reason } if reason == "not installed" => {
+            out.push_str("null");
+        }
+        OracleSlotState::Unavailable { reason } => {
+            out.push_str("{\"unavailable_reason\":");
+            push_json_str(out, reason);
+            out.push('}');
+        }
+    }
+}
+
+/// Appends serialized optional [`RunnerHardwareMetadata`] (`{...}` or `null`) onto `out`.
+///
+/// # Arguments
+///
+/// * `out` - Destination JSON buffer.
+/// * `hardware` - Optional hardware metadata record.
+fn push_hardware_json(out: &mut String, hardware: Option<&RunnerHardwareMetadata>) {
+    match hardware {
+        None => out.push_str("null"),
+        Some(hw) => {
+            out.push_str("{\"os_version\":");
+            push_json_str(out, &hw.os_version);
+            out.push_str(",\"cpu_model\":");
+            push_json_str(out, &hw.cpu_model);
+            let _ = write!(out, ",\"logical_cores\":{}", hw.logical_cores.get());
+            out.push_str(",\"llvm_version\":");
+            push_json_str(out, &hw.llvm_version);
+            out.push_str(",\"hyperfine_version\":");
+            push_json_str(out, &hw.hyperfine_version);
+            out.push('}');
+        }
+    }
+}
+
+/// Appends a JSON number (`0.1234`) or `null` for a [`GeometricMeanStats`] accumulator onto `out`.
+///
+/// # Arguments
+///
+/// * `out` - Destination JSON buffer.
+/// * `stats` - Geometric-mean accumulator.
+fn push_optional_geomean_json(out: &mut String, stats: &GeometricMeanStats) {
+    match stats.geomean_ratio() {
+        Some(ratio) => {
+            let _ = write!(out, "{ratio:.4}");
+        }
+        None => out.push_str("null"),
     }
 }
 
@@ -432,12 +699,50 @@ fn push_oracle_slot_json(out: &mut String, slot: &OracleSlotState) {
 /// * `report` - Completed [`BenchmarkSuiteReport`].
 #[must_use]
 pub fn render_benchmark_json(report: &BenchmarkSuiteReport) -> String {
-    let mut out = String::from("{\n  \"coblang_version\": ");
+    let gm = SuiteGeomeanBundle::compute(&report.rows);
+    let mut out = String::from("{\n  \"platform_slug\": ");
+    push_json_str(&mut out, report.platform.slug());
+    out.push_str(",\n  \"platform_name\": ");
+    push_json_str(&mut out, report.platform.display_name());
+    out.push_str(",\n  \"target_triple\": ");
+    push_json_str(&mut out, report.platform.target_triple());
+    out.push_str(",\n  \"hardware\": ");
+    push_hardware_json(&mut out, report.hardware.as_ref());
+    out.push_str(",\n  \"coblang_version\": ");
     push_json_str(&mut out, &report.coblang_version);
     out.push_str(",\n  \"cobc_header\": ");
     push_json_str(&mut out, &report.cobc_header);
     out.push_str(",\n  \"gcobol_header\": ");
     push_json_str(&mut out, &report.gcobol_header);
+    let _ = write!(
+        out,
+        ",\n  \"summary\": {{\"workload_count\":{},\"geomean_o2_vs_cobc\":",
+        report.rows.len()
+    );
+    push_optional_geomean_json(&mut out, &gm.run_o2_cobc);
+    let _ = write!(
+        out,
+        ",\"wins_o2_vs_cobc\":{},\"geomean_o3_vs_cobc\":",
+        gm.run_o2_cobc.faster_count()
+    );
+    push_optional_geomean_json(&mut out, &gm.run_o3_cobc);
+    let _ = write!(
+        out,
+        ",\"wins_o3_vs_cobc\":{},\"geomean_o2_vs_gcobol\":",
+        gm.run_o3_cobc.faster_count()
+    );
+    push_optional_geomean_json(&mut out, &gm.run_o2_gcob);
+    let _ = write!(
+        out,
+        ",\"wins_o2_vs_gcobol\":{},\"geomean_o3_vs_gcobol\":",
+        gm.run_o2_gcob.faster_count()
+    );
+    push_optional_geomean_json(&mut out, &gm.run_o3_gcob);
+    let _ = write!(
+        out,
+        ",\"wins_o3_vs_gcobol\":{}}}",
+        gm.run_o3_gcob.faster_count()
+    );
     out.push_str(",\n  \"workloads\": [");
     for (idx, row) in report.rows.iter().enumerate() {
         if idx > 0 {

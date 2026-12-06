@@ -10,8 +10,9 @@ pub mod session;
 
 pub use alphabet::{AlphabetSpecEntry, AlphabetTable};
 pub use comparator::{
-    DuplicatesOrder, FastPrefixValidity, KeyDirection, PrimaryKeyFastPrefix, SortComparator,
-    SortKeySpec, SortKeyType,
+    CompositeKeyFastPrefix, DuplicatesOrder, FastPrefixValidity, KeyDirection, PackedPrefixWidth,
+    PrimaryKeyFastPrefix, SortComparator, SortKeySpec, SortKeyType, try_decode_binary_ord_u64,
+    try_decode_packed_i64,
 };
 pub use session::{
     ArenaRecordEntry, RecordArena, RecordLengthBounds, SortMemoryLimit, SortReturnStatus,

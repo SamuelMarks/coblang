@@ -47,6 +47,7 @@ fn compile_cobol_mlir<'c>(
 ) -> Result<VerifiedCobolMlirModule<'c>> {
     let mut dcfg = DialectConfig::for_dialect(Dialect::Gnu);
     dcfg.screen_conflict_policy = coblang_diag::ScreenConflictPolicy::RelaxedWarning;
+    dcfg.max_pic_digits = 38;
     let resolver = InMemoryCopybookResolver::new();
     let pp_cfg = PreprocessConfig {
         initial_format: SourceFormat::Free,
@@ -626,7 +627,7 @@ WORKING-STORAGE SECTION.
 01 WS-USRC-Z PIC 9(4)V99 VALUE 12.34.
 01 WS-P-NARROW PIC S9(4)V99 COMP-3 VALUE 11.22.
 01 WS-TMP-P PIC S9(6)V99 COMP-3.
-01 WS-DST-Z PIC S9(6)V99.
+01 WS-DST-Z PIC S9(36)V99.
 01 WS-OUT PIC S9(7)V99 COMP-3.
 01 WS-NARROW PIC 9(2)V9 COMP-3.
 01 WS-USGN PIC 9(6)V99 COMP-3.
@@ -722,16 +723,16 @@ fn fuse_decimal_pack_unpack_forwarding_and_invalidation() -> Result<()> {
         .replace("PIC S9(4)V99 COMP-3", "PIC S9(36)V99 COMP-3")
         .replace("PIC S9(7)V99 COMP-3", "PIC S9(36)V99 COMP-3")
         .replace("PIC 9(6)V99 COMP-3", "PIC 9(36)V99 COMP-3")
-        .replace("PIC 9(2)V9 COMP-3", "PIC S9(2)V9")
+        .replace("PIC 9(2)V9 COMP-3", "PIC S9(37)V9")
         .replace("PIC 99P COMP-3", "PIC 9(38)P COMP-3")
         .replace("PIC VP999 COMP-3", "PIC VP9(38) COMP-3")
         .replace(
             "01 WS-P-NARROW PIC S9(36)V99 COMP-3 VALUE 11.22.",
-            "01 WS-P-NARROW PIC S9(36)V99 COMP-3 VALUE 11.22.\n01 WS-P-REDEF REDEFINES WS-P-NARROW PIC 9(36)V99 COMP-3.",
+            "01 WS-P-NARROW PIC S9(36)V99 COMP-3 VALUE 11.22.\n01 WS-P-REDEF REDEFINES WS-P-NARROW PIC 9(36)V99 COMP-3.\n01 WS-P-NARROW-INT PIC S9(35)V999 COMP-3.",
         )
         .replace(
             "MOVE WS-TMP-P TO WS-P-NARROW.",
-            "MOVE WS-TMP-P TO WS-P-NARROW.\n    MOVE WS-P-NARROW TO WS-TMP-P.\n    MOVE WS-TMP-P TO WS-OUT.\n    MOVE WS-P-NARROW TO WS-TMP-P.\n    MOVE WS-TMP-P TO WS-P-REDEF.",
+            "MOVE WS-TMP-P TO WS-P-NARROW.\n    MOVE WS-P-NARROW TO WS-TMP-P.\n    MOVE WS-TMP-P TO WS-OUT.\n    MOVE WS-P-NARROW TO WS-TMP-P.\n    MOVE WS-TMP-P TO WS-P-REDEF.\n    MOVE WS-P-NARROW TO WS-P-NARROW-INT.\n    MOVE WS-P-NARROW-INT TO WS-OUT.",
         );
     let mut wide_dcfg = DialectConfig::for_dialect(Dialect::Gnu);
     wide_dcfg.screen_conflict_policy = coblang_diag::ScreenConflictPolicy::RelaxedWarning;
@@ -796,7 +797,7 @@ WORKING-STORAGE SECTION.
 01 WS-ALPHA-DST  PIC X(8).
 01 WS-EDITED     PIC $$$,$$9.99CR.
 01 WS-PACKED     PIC S9(6)V99 COMP-3.
-01 WS-ZONED      PIC S9(4)V99 VALUE -12.50.
+01 WS-ZONED      PIC S9(36)V99 VALUE -12.50.
 01 WS-DEC-OUT    PIC S9(7)V99 COMP-3.
 01 WS-LEN        PIC 9(9) COMP-5.
 01 WS-SZ         PIC 9(9) COMP-5.

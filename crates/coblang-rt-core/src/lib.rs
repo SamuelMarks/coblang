@@ -17,6 +17,7 @@ pub mod m10_staging;
 /// Character-indexed `INSPECT`, `STRING`, and `UNSTRING` execution over `NATIONAL` (`UTF-16LE`) and `UTF-8` (`PIC U`).
 pub mod m17_unicode_ops;
 
+use std::cell::RefCell;
 use std::io::{BufRead, Write};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -333,6 +334,7 @@ impl CobolRuntimeContext {
         self.init_staging.clear();
         self.accept_env.reset();
         self.m10_staging.clear();
+        with_thread_m10_staging(M10StringInspectStaging::clear);
         self.exceptions.reset();
         self.debug_item.clear();
         field_ops::reset_float_dec_register();
@@ -352,6 +354,7 @@ impl CobolRuntimeContext {
         self.init_staging.clear();
         self.accept_env.reset();
         self.m10_staging.clear();
+        with_thread_m10_staging(M10StringInspectStaging::clear);
         self.exceptions.reset();
         self.debug_item.clear();
         field_ops::reset_float_dec_register();
@@ -575,6 +578,23 @@ where
 {
     let mut guard = lock_global_runtime();
     op(&mut guard)
+}
+
+/// Executes `op` against the current thread's lock-free [`M10StringInspectStaging`] scratchpad.
+///
+/// # Arguments
+///
+/// * `op` - Closure receiving `&mut M10StringInspectStaging`.
+pub fn with_thread_m10_staging<R, F>(op: F) -> R
+where
+    F: FnOnce(&mut M10StringInspectStaging) -> R,
+{
+    thread_local! {
+        /// Per-thread lock-free M10 `STRING` / `UNSTRING` / `INSPECT` staging state.
+        static THREAD_M10_STAGING: RefCell<M10StringInspectStaging> =
+            const { RefCell::new(M10StringInspectStaging::new()) };
+    }
+    THREAD_M10_STAGING.with(|cell| op(&mut cell.borrow_mut()))
 }
 
 /// Trims ASCII space (`0x20`) bytes from `bytes` according to `direction`.

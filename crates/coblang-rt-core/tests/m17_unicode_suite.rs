@@ -618,6 +618,8 @@ fn m17_unicode_string_and_decode_edge_branches() {
     let mut p_ok = 1_i64;
     let pieces = vec![
         (b"ab".to_vec(), StagedStringDelim::Pattern(Vec::new())),
+        (Vec::new(), StagedStringDelim::Size),
+        (b"!".to_vec(), StagedStringDelim::FigurativeByte(b'!')),
         (
             b"cd".to_vec(),
             StagedStringDelim::Pattern(b"longer".to_vec()),

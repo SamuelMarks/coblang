@@ -13,9 +13,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.11.2"
+version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33ef9e3e8154a45c7a95cff4c1299702106ad94062d7bb85fdc5d3a5afd91d45"
+checksum = "53b4e5299ae8fd0d9e848f3efafd5b4feed729b8c731df9d62375cb1efdc3f4e"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-bench-runner"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-dynload",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-codegen"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-diag",
@@ -49,7 +49,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-common"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-scaffold-driver",
  "coblang-test-importer",
@@ -59,21 +59,21 @@ dependencies = [
 
 [[package]]
 name = "coblang-decimal"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
 ]
 
 [[package]]
 name = "coblang-diag"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
 ]
 
 [[package]]
 name = "coblang-dynload"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-fileio"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-hir",
@@ -95,14 +95,14 @@ dependencies = [
 
 [[package]]
 name = "coblang-hir"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
 ]
 
 [[package]]
 name = "coblang-intrinsics"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -111,14 +111,14 @@ dependencies = [
 
 [[package]]
 name = "coblang-isam"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
 ]
 
 [[package]]
 name = "coblang-mlir"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-mlir-ffi"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "cc",
  "coblang-common",
@@ -144,7 +144,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-pic"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-pp"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-diag",
@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-report"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-rt-abi"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-rt-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-scaffold-driver"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-codegen",
  "coblang-common",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-screen"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-sema"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-sort"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-syntax"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-diag",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-test-importer"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-test-runner",
@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-test-runner"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-bench-runner",
  "coblang-common",
@@ -279,7 +279,7 @@ dependencies = [
 
 [[package]]
 name = "coblang-xml-json"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
@@ -323,15 +323,15 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.15"
+version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
+checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "memchr"
-version = "2.8.3"
+version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "proc-macro2"
@@ -353,9 +353,9 @@ dependencies = [
 
 [[package]]
 name = "regex"
-version = "1.13.1"
+version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -365,9 +365,9 @@ dependencies = [
 
 [[package]]
 name = "regex-automata"
-version = "0.4.18"
+version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad8553b9b26413251cbf30e620595c7a41b3887f03da04579c0e6b0d6a06b4b2"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -376,9 +376,9 @@ dependencies = [
 
 [[package]]
 name = "regex-syntax"
-version = "0.8.11"
+version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rustc_version"

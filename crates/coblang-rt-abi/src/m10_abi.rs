@@ -5,10 +5,10 @@ use std::io;
 use coblang_rt_core::{
     accept_env::{AcceptFlowOutcome, AcceptTargetDest, EnvDisplayTarget, RuntimeAcceptSource},
     m10_staging::{
-        InspectRegSlot, InspectWindowEdge, StagedInspectOperand, StagedStringDelim,
+        InspectRegSlot, InspectWindowEdge, M10StringInspectStaging, StagedInspectOperand,
         StringFlowOutcome, UnstringMatchMode, decode_inspect_match_kind,
     },
-    with_global_runtime,
+    with_global_runtime, with_thread_m10_staging,
 };
 
 use crate::field_abi::{read_raw_slice, write_raw_slice};
@@ -194,7 +194,7 @@ pub fn execute_console_field_accept(
 #[expect(unsafe_code, reason = "Audited M10 `STRING` begin C-ABI entrypoint.")]
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_str_begin() {
-    with_global_runtime(|rt| rt.m10_staging_mut().string_begin());
+    with_thread_m10_staging(M10StringInspectStaging::string_begin);
 }
 
 /// Sets the active `STRING` delimiter (`0` = `Size`, `1` = `Pattern`, `2` = `FigurativeByte`).
@@ -234,11 +234,8 @@ pub unsafe extern "C" fn coblang_rt_str_set_delim(
     else {
         return -1;
     };
-    let Ok(delim) = StagedStringDelim::from_raw(delim_kind, pat, Some(spec)) else {
-        return -1;
-    };
-    with_global_runtime(|rt| rt.m10_staging_mut().string_set_delim(delim));
-    0
+    with_thread_m10_staging(|st| st.string_set_delim_raw(delim_kind, pat, Some(spec)))
+        .map_or(-1, |()| 0)
 }
 
 /// Appends one source operand to the active `STRING` statement under the active delimiter.
@@ -273,8 +270,7 @@ pub unsafe extern "C" fn coblang_rt_str_push_src(
     else {
         return -1;
     };
-    with_global_runtime(|rt| rt.m10_staging_mut().string_push_src(src, Some(spec)))
-        .map_or(-1, |()| 0)
+    with_thread_m10_staging(|st| st.string_push_src(src, Some(spec))).map_or(-1, |()| 0)
 }
 
 /// Executes the staged `STRING` into `(dst_ptr, dst_len)` starting at 1-based `initial_ptr`.
@@ -302,7 +298,7 @@ pub unsafe extern "C" fn coblang_rt_str_exec(
     else {
         return -1;
     };
-    let outcome = with_global_runtime(|rt| rt.m10_staging_mut().string_exec(dst, initial_ptr));
+    let outcome = with_thread_m10_staging(|st| st.string_exec(dst, initial_ptr));
     match outcome {
         StringFlowOutcome::Completed => 0,
         StringFlowOutcome::Overflowed => 1,
@@ -316,7 +312,7 @@ pub unsafe extern "C" fn coblang_rt_str_exec(
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_str_last_ptr() -> i64 {
-    with_global_runtime(|rt| rt.m10_staging_mut().last_pointer())
+    with_thread_m10_staging(|st| st.last_pointer())
 }
 
 /// Initializes an `UNSTRING` statement with `(src_ptr, src_len)` and 1-based `initial_ptr`.
@@ -353,11 +349,7 @@ pub unsafe extern "C" fn coblang_rt_unstr_begin(
     else {
         return -1;
     };
-    with_global_runtime(|rt| {
-        rt.m10_staging_mut()
-            .unstring_begin(src, Some(spec), initial_ptr)
-    })
-    .map_or(-1, |()| 0)
+    with_thread_m10_staging(|st| st.unstring_begin(src, Some(spec), initial_ptr)).map_or(-1, |()| 0)
 }
 
 /// Appends one delimiter pattern to the active `UNSTRING` statement.
@@ -407,11 +399,7 @@ pub unsafe extern "C" fn coblang_rt_unstr_push_delim(
     } else {
         UnstringMatchMode::AllRepeated
     };
-    with_global_runtime(|rt| {
-        rt.m10_staging_mut()
-            .unstring_push_delim(mode, pat, Some(spec))
-    })
-    .map_or(-1, |()| 0)
+    with_thread_m10_staging(|st| st.unstring_push_delim(mode, pat, Some(spec))).map_or(-1, |()| 0)
 }
 
 /// Stages serialized field spec metadata for the next `UNSTRING` `DELIMITER IN` slot.
@@ -444,7 +432,7 @@ pub unsafe extern "C" fn coblang_rt_unstr_set_delim_spec(
     }) else {
         return -1;
     };
-    with_global_runtime(|rt| rt.m10_staging_mut().unstring_set_delim_in_spec(spec));
+    with_thread_m10_staging(|st| st.unstring_set_delim_in_spec(spec));
     0
 }
 
@@ -504,10 +492,7 @@ pub unsafe extern "C" fn coblang_rt_unstr_step(
         };
         Some(dbuf)
     };
-    match with_global_runtime(|rt| {
-        rt.m10_staging_mut()
-            .unstring_step_into(into_buf, into_spec, delim_opt)
-    }) {
+    match with_thread_m10_staging(|st| st.unstring_step_into(into_buf, into_spec, delim_opt)) {
         Ok(Some(cnt)) => cnt,
         Ok(None) => -1,
         Err(_) => -2,
@@ -521,7 +506,7 @@ pub unsafe extern "C" fn coblang_rt_unstr_step(
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_unstr_finish() -> i32 {
-    match with_global_runtime(|rt| rt.m10_staging_mut().unstring_finish()) {
+    match with_thread_m10_staging(M10StringInspectStaging::unstring_finish) {
         StringFlowOutcome::Completed => 0,
         StringFlowOutcome::Overflowed => 1,
     }
@@ -534,7 +519,7 @@ pub extern "C" fn coblang_rt_unstr_finish() -> i32 {
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_unstr_tally_delta() -> i64 {
-    with_global_runtime(|rt| rt.m10_staging_mut().last_unstring_tally_delta())
+    with_thread_m10_staging(|st| st.last_unstring_tally_delta())
 }
 
 /// Resets `INSPECT` staging state for `counter_count` `TALLYING` counter slots.
@@ -546,7 +531,7 @@ pub extern "C" fn coblang_rt_unstr_tally_delta() -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_insp_begin(counter_count: i64) {
     let n = usize::try_from(counter_count).unwrap_or(0);
-    with_global_runtime(|rt| rt.m10_staging_mut().inspect_begin(n));
+    with_thread_m10_staging(|st| st.inspect_begin(n));
 }
 
 /// Clears staged `AFTER` / `BEFORE` window bounds on `INSPECT`.
@@ -556,7 +541,7 @@ pub extern "C" fn coblang_rt_insp_begin(counter_count: i64) {
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_insp_clear_win() {
-    with_global_runtime(|rt| rt.m10_staging_mut().inspect_clear_window());
+    with_thread_m10_staging(M10StringInspectStaging::inspect_clear_window);
 }
 
 /// Stages an `AFTER INITIAL` (`is_before == 0`), `BEFORE INITIAL` (`is_before == 1`), or
@@ -589,7 +574,7 @@ pub unsafe extern "C" fn coblang_rt_insp_set_win(
 ) -> i32 {
     if is_before == 2 {
         let dir = coblang_pic::InspectDirection::from_abi_code(op_kind);
-        with_global_runtime(|rt| rt.m10_staging_mut().inspect_set_direction(dir));
+        with_thread_m10_staging(|st| st.inspect_set_direction(dir));
         return 0;
     }
     // SAFETY: Validated via `read_raw_slice`.
@@ -610,7 +595,7 @@ pub unsafe extern "C" fn coblang_rt_insp_set_win(
     } else {
         InspectWindowEdge::Before
     };
-    with_global_runtime(|rt| rt.m10_staging_mut().inspect_set_window(edge, op));
+    with_thread_m10_staging(|st| st.inspect_set_window(edge, op));
     0
 }
 
@@ -659,7 +644,7 @@ pub unsafe extern "C" fn coblang_rt_insp_set_op(
     } else {
         InspectRegSlot::ByOrTo
     };
-    with_global_runtime(|rt| rt.m10_staging_mut().inspect_set_operand(reg, op));
+    with_thread_m10_staging(|st| st.inspect_set_operand(reg, op));
     0
 }
 
@@ -677,9 +662,8 @@ pub unsafe extern "C" fn coblang_rt_insp_set_op(
 pub extern "C" fn coblang_rt_insp_push_tally(counter_slot: i64, match_kind: i32) {
     let slot = usize::try_from(counter_slot).unwrap_or(0);
     let kind = decode_inspect_match_kind(match_kind);
-    with_global_runtime(|rt| {
-        rt.m10_staging_mut()
-            .inspect_push_tally_from_regs(slot, kind);
+    with_thread_m10_staging(|st| {
+        st.inspect_push_tally_from_regs(slot, kind);
     });
 }
 
@@ -695,8 +679,8 @@ pub extern "C" fn coblang_rt_insp_push_tally(counter_slot: i64, match_kind: i32)
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_insp_push_replace(match_kind: i32) {
     let kind = decode_inspect_match_kind(match_kind);
-    with_global_runtime(|rt| {
-        rt.m10_staging_mut().inspect_push_replace_from_regs(kind);
+    with_thread_m10_staging(|st| {
+        st.inspect_push_replace_from_regs(kind);
     });
 }
 
@@ -735,11 +719,8 @@ pub unsafe extern "C" fn coblang_rt_insp_exec(
     else {
         return -1;
     };
-    with_global_runtime(|rt| {
-        rt.m10_staging_mut()
-            .inspect_exec_tally_replace(target, Some(spec))
-    })
-    .map_or(-1, |()| 0)
+    with_thread_m10_staging(|st| st.inspect_exec_tally_replace(target, Some(spec)))
+        .map_or(-1, |()| 0)
 }
 
 /// Reads the `TALLYING` increment accumulated for `counter_slot` during `coblang_rt_insp_exec`.
@@ -754,7 +735,7 @@ pub unsafe extern "C" fn coblang_rt_insp_exec(
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_insp_get_delta(counter_slot: i64) -> i64 {
     let slot = usize::try_from(counter_slot).unwrap_or(0);
-    with_global_runtime(|rt| rt.m10_staging_mut().inspect_tally_delta(slot))
+    with_thread_m10_staging(|st| st.inspect_tally_delta(slot))
 }
 
 /// Executes `INSPECT ... CONVERTING ...` or `TRANSFORM` on `(target_ptr, target_len)` using staged registers.
@@ -797,11 +778,8 @@ pub unsafe extern "C" fn coblang_rt_insp_convert(
     else {
         return -1;
     };
-    with_global_runtime(|rt| {
-        rt.m10_staging_mut()
-            .inspect_exec_converting_from_regs(target, Some(spec))
-    })
-    .map_or(-1, |()| 0)
+    with_thread_m10_staging(|st| st.inspect_exec_converting_from_regs(target, Some(spec)))
+        .map_or(-1, |()| 0)
 }
 
 /// Stages the `INTO` destination field spec for `STRING` (`NATIONAL` / `UTF-8` character-unit mode).
@@ -831,8 +809,7 @@ pub unsafe extern "C" fn coblang_rt_str_set_dst_spec(spec_ptr: *const u8, spec_l
     }) else {
         return -1;
     };
-    with_global_runtime(|rt| rt.m10_staging_mut().string_set_dst_spec(Some(spec)))
-        .map_or(-1, |()| 0)
+    with_thread_m10_staging(|st| st.string_set_dst_spec(Some(spec))).map_or(-1, |()| 0)
 }
 
 /// Computes the 0-based byte offset of 1-based UTF-8 character position `one_based_char` in `(ptr, len)`.

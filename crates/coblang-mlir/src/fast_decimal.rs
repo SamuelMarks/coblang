@@ -6,13 +6,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use coblang_common::{DataItemId, DigitCount, LevelNumber, PackedByteLen, Result, SourceSpan};
-use coblang_decimal::Uint256;
+use coblang_decimal::{OverpunchDialect, Uint256};
 use coblang_diag::SymbolInterner;
 use coblang_hir::{
     BinaryEndianness, BlankZeroSpec, Comp6Mode, HirBinOp, HirConstValue, HirDecimalSign, HirExpr,
     HirFigurative, HirInternalCharset, HirM12Arg, HirM12Callee, HirM12FunctionCall,
-    HirParamLengthMode, HirPlace, HirProgram, HirRelOp, HirRounding, HirStmt, HirStorageSection,
-    HirType, NumericSignSpec, Signedness, TruncationPolicy,
+    HirParamLengthMode, HirPlace, HirProgram, HirProgramFormatting, HirRelOp, HirRounding,
+    HirSignConvention, HirStmt, HirStorageSection, HirType, NumericSignSpec, Signedness,
+    TruncationPolicy,
 };
 use coblang_intrinsics::IntrinsicId;
 use melior::dialect::arith::CmpiPredicate;
@@ -120,6 +121,16 @@ pub enum FastDecimalLoadKind {
         /// Storage byte length (`1..=37`, equal to `digits`).
         byte_len: u8,
     },
+    /// Signed or EBCDIC unedited `USAGE DISPLAY` (`1..=37` digits without `BLANK WHEN ZERO`),
+    /// covering leading/trailing overpunch and `SIGN IS LEADING/TRAILING SEPARATE CHARACTER`.
+    ZonedDisplay {
+        /// Declared `PICTURE` decimal digit count (`1..=37`).
+        digits: DigitCount,
+        /// Sign representation (`Unsigned`, `EmbeddedLeading`, `EmbeddedTrailing`, `SeparateLeading`, `SeparateTrailing`).
+        sign: NumericSignSpec,
+        /// Active overpunch and character-set dialect (`AsciiGnu`, `Cobol85Standard`, `MicroFocus`, `EbcdicIbm`).
+        dialect: OverpunchDialect,
+    },
 }
 
 /// Storage codec classification for inline fixed-point destinations.
@@ -152,6 +163,16 @@ pub enum FastDecimalStoreKind {
         /// Declared `PICTURE` decimal digit count (`1..=37`).
         digits: DigitCount,
     },
+    /// Signed or EBCDIC unedited `USAGE DISPLAY` (`1..=37` digits without `BLANK WHEN ZERO`),
+    /// covering leading/trailing overpunch and `SIGN IS LEADING/TRAILING SEPARATE CHARACTER`.
+    ZonedDisplay {
+        /// Declared `PICTURE` decimal digit count (`1..=37`).
+        digits: DigitCount,
+        /// Sign representation (`Unsigned`, `EmbeddedLeading`, `EmbeddedTrailing`, `SeparateLeading`, `SeparateTrailing`).
+        sign: NumericSignSpec,
+        /// Active overpunch and character-set dialect (`AsciiGnu`, `Cobol85Standard`, `MicroFocus`, `EbcdicIbm`).
+        dialect: OverpunchDialect,
+    },
 }
 
 impl FastDecimalStoreKind {
@@ -167,7 +188,12 @@ impl FastDecimalStoreKind {
                     Signedness::Unsigned
                 }
             }
-            Self::UnsignedAsciiZoned { .. } => Signedness::Unsigned,
+            Self::UnsignedAsciiZoned { .. }
+            | Self::ZonedDisplay {
+                sign: NumericSignSpec::Unsigned,
+                ..
+            } => Signedness::Unsigned,
+            Self::ZonedDisplay { .. } => Signedness::Signed,
         }
     }
 
@@ -181,7 +207,9 @@ impl FastDecimalStoreKind {
                 ..
             } => FastNumericWidth::Bits128,
             Self::BinaryNative { .. } => FastNumericWidth::Bits64,
-            Self::PackedBcd { digits, .. } | Self::UnsignedAsciiZoned { digits, .. } => {
+            Self::PackedBcd { digits, .. }
+            | Self::UnsignedAsciiZoned { digits, .. }
+            | Self::ZonedDisplay { digits, .. } => {
                 if digits.get() <= 18 {
                     FastNumericWidth::Bits64
                 } else {
@@ -224,6 +252,18 @@ impl FastDecimalStoreKind {
             ),
             Self::UnsignedAsciiZoned { byte_len, digits } => (
                 FastDecimalLoadKind::UnsignedAsciiZoned { byte_len },
+                digits.get(),
+            ),
+            Self::ZonedDisplay {
+                digits,
+                sign,
+                dialect,
+            } => (
+                FastDecimalLoadKind::ZonedDisplay {
+                    digits,
+                    sign,
+                    dialect,
+                },
                 digits.get(),
             ),
         }
@@ -395,6 +435,17 @@ pub enum FastDecimalRhs<'a> {
     },
 }
 
+/// Operational sign rule when storing a zero magnitude into a signed `USAGE DISPLAY` (`ZonedDisplay`) field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ZonedZeroSignPolicy {
+    /// `MOVE`: any zero stored magnitude (`mag_store == 0`) encodes positive zero (`+0`).
+    MovePositiveZero,
+    /// `AssignArith`: high-order modulo truncation of a negative rescaled value encodes negative zero (`-0`).
+    ArithModuloNegZero,
+    /// Unrounded in-place `ADD`/`SUBTRACT`: applies [`Self::ArithModuloNegZero`] and preserves `-0` when `dst` already held `-0`.
+    ArithPreserveExistingNegZero,
+}
+
 /// Complete inline fixed-point arithmetic or `MOVE` plan.
 #[derive(Debug, Clone)]
 pub struct FastDecimalArithPlan<'a> {
@@ -406,8 +457,23 @@ pub struct FastDecimalArithPlan<'a> {
     pub dst_scale: i16,
     /// Target rounding mode (all 8 ISO 2023 [`HirRounding`] modes supported).
     pub rounding: HirRounding,
+    /// Operational sign policy when a signed `ZonedDisplay` store yields zero magnitude.
+    pub zero_sign_policy: ZonedZeroSignPolicy,
     /// Right-hand expression or top-level division plan.
     pub rhs: FastDecimalRhs<'a>,
+}
+
+impl FastDecimalArithPlan<'_> {
+    /// Overrides [`Self::zero_sign_policy`] for `AssignArith` vs `MOVE` lowering.
+    ///
+    /// # Arguments
+    ///
+    /// * `policy` - Operational sign policy for zero stored magnitudes on signed `ZonedDisplay` targets.
+    #[must_use]
+    pub const fn with_zero_sign_policy(mut self, policy: ZonedZeroSignPolicy) -> Self {
+        self.zero_sign_policy = policy;
+        self
+    }
 }
 
 /// Complete inline fixed-point relational comparison plan.
@@ -428,6 +494,8 @@ pub struct FastDecimalCmpPlan<'a> {
 pub(crate) struct HoistedLoopDecimalSlot<'ctx, 'b> {
     /// Entry-block `!llvm.ptr` (`alloca i64` or `alloca i128`) holding the unpacked signed integer value.
     pub(crate) val_slot: Value<'ctx, 'b>,
+    /// Entry-block `!llvm.ptr` (`alloca i1`) holding the physical negative sign bit (preserving `-0` on signed `ZonedDisplay`).
+    pub(crate) neg_slot: Value<'ctx, 'b>,
     /// Entry-block `!llvm.ptr` (`alloca i1`) tracking whether at least one store executed inside the loop.
     pub(crate) dirty_slot: Value<'ctx, 'b>,
     /// Width of `val_slot` (`Bits64` or `Bits128`).
@@ -517,6 +585,11 @@ pub(crate) fn compute_non_aliased_fast_items(prog: &HirProgram) -> BTreeSet<Data
     for it in &prog.data_items {
         if let Some(target_id) = it.redefines {
             let _ = redefined.insert(target_id);
+        }
+        for dim in &it.dimensions {
+            if let Some(odo_id) = dim.depending_on {
+                let _ = redefined.insert(odo_id);
+            }
         }
     }
     let mut out = BTreeSet::new();
@@ -632,20 +705,42 @@ pub fn classify_fast_decimal_load(
         HirType::ZonedDecimal {
             digits,
             scale,
-            sign: NumericSignSpec::Unsigned,
+            sign,
             blank_zero: BlankZeroSpec::RetainZero,
-        } if prog.formatting.internal_charset == HirInternalCharset::Ascii
-            && digits.get() <= 37 =>
-        {
-            Some((
+        } if digits.get() <= 37 => {
+            let kind = if *sign == NumericSignSpec::Unsigned
+                && prog.formatting.internal_charset == HirInternalCharset::Ascii
+            {
                 FastDecimalLoadKind::UnsignedAsciiZoned {
                     byte_len: digits.get(),
-                },
-                scale.get(),
-                digits.get(),
-            ))
+                }
+            } else {
+                FastDecimalLoadKind::ZonedDisplay {
+                    digits: *digits,
+                    sign: *sign,
+                    dialect: overpunch_dialect_for_formatting(prog.formatting),
+                }
+            };
+            Some((kind, scale.get(), digits.get()))
         }
         _ => None,
+    }
+}
+
+/// Maps [`HirProgramFormatting`] to the active [`OverpunchDialect`] matching `make_runtime_field_spec`.
+///
+/// # Arguments
+///
+/// * `fmt` - Program-level formatting conventions.
+#[must_use]
+pub const fn overpunch_dialect_for_formatting(fmt: HirProgramFormatting) -> OverpunchDialect {
+    match fmt.sign_convention {
+        HirSignConvention::AsciiGnu => OverpunchDialect::AsciiGnu,
+        HirSignConvention::EbcdicOverpunch | HirSignConvention::IbmMainframe => {
+            OverpunchDialect::Cobol85Standard
+        }
+        HirSignConvention::MicroFocus => OverpunchDialect::MicroFocus,
+        HirSignConvention::EbcdicNative => OverpunchDialect::EbcdicIbm,
     }
 }
 
@@ -712,19 +807,24 @@ pub fn classify_fast_decimal_store(
         HirType::ZonedDecimal {
             digits,
             scale,
-            sign: NumericSignSpec::Unsigned,
+            sign,
             blank_zero: BlankZeroSpec::RetainZero,
-        } if prog.formatting.internal_charset == HirInternalCharset::Ascii
-            && digits.get() <= 37 =>
-        {
-            Some((
+        } if digits.get() <= 37 => {
+            let kind = if *sign == NumericSignSpec::Unsigned
+                && prog.formatting.internal_charset == HirInternalCharset::Ascii
+            {
                 FastDecimalStoreKind::UnsignedAsciiZoned {
                     byte_len: digits.get(),
                     digits: *digits,
-                },
-                scale.get(),
-                digits.get(),
-            ))
+                }
+            } else {
+                FastDecimalStoreKind::ZonedDisplay {
+                    digits: *digits,
+                    sign: *sign,
+                    dialect: overpunch_dialect_for_formatting(prog.formatting),
+                }
+            };
+            Some((kind, scale.get(), digits.get()))
         }
         _ => None,
     }
@@ -777,6 +877,9 @@ pub fn classify_fast_decimal_expr<'a>(
                 let raw_txt = interner.resolve_original(*text).unwrap_or("").trim();
                 let is_neg = *sign == HirDecimalSign::Negative || raw_txt.starts_with('-');
                 let mag: u128 = raw_txt.trim_start_matches(['+', '-']).parse().ok()?;
+                if is_neg && mag == 0 {
+                    return None;
+                }
                 let signed = i128::try_from(mag).ok()?;
                 let max_digits = count_digits_u128(mag);
                 let mantissa = if is_neg { -signed } else { signed };
@@ -938,6 +1041,7 @@ pub fn try_classify_fast_decimal_arith<'a>(
             dst_kind,
             dst_scale,
             rounding,
+            zero_sign_policy: ZonedZeroSignPolicy::MovePositiveZero,
             rhs: FastDecimalRhs::TopDiv {
                 dividend,
                 divisor,
@@ -967,6 +1071,7 @@ pub fn try_classify_fast_decimal_arith<'a>(
         dst_kind,
         dst_scale,
         rounding,
+        zero_sign_policy: ZonedZeroSignPolicy::MovePositiveZero,
         rhs: FastDecimalRhs::Expr {
             expr: fast_expr,
             eval_width,
@@ -1844,6 +1949,657 @@ fn emit_pack_nibbles_to_unsigned_zoned_ascii<'ctx, 'b, 'e: 'b>(
     }
 }
 
+/// Loads one byte at `ptr + byte_idx`.
+///
+/// # Arguments
+///
+/// * `ptr` - Base storage pointer (`!llvm.ptr`).
+/// * `byte_idx` - Zero-based byte offset.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_load_byte_at<'ctx, 'b, 'e: 'b>(
+    ptr: Value<'ctx, 'b>,
+    byte_idx: usize,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'b> {
+    let raw = state.ctx.raw();
+    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
+    let ptr_ty = llvm_ptr_type(state.ctx);
+    let b_ptr = if byte_idx == 0 {
+        ptr
+    } else {
+        let off = emit_i64(
+            i64::try_from(byte_idx).unwrap_or(0),
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+        append_val(
+            block,
+            llvm::get_element_ptr_dynamic(raw, ptr, &[off], i8_ty, ptr_ty, loc),
+            prog_ctx.fallback_val,
+        )
+    };
+    append_val(
+        block,
+        llvm::load(raw, b_ptr, i8_ty, loc, llvm::LoadStoreOptions::new()),
+        prog_ctx.fallback_val,
+    )
+}
+
+/// Clamps the low nibble (`b & 0x0F`) of `b` into `0..=9` (`nib >= 10 ? nib - 10 : nib`).
+///
+/// # Arguments
+///
+/// * `b` - Raw `i8` byte.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_clamp_low_nibble_i8<'ctx, 'b, 'e: 'b>(
+    b: Value<'ctx, 'b>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'b> {
+    let raw = state.ctx.raw();
+    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
+    let c15_i8 = append_val(
+        block,
+        arith::constant(raw, IntegerAttribute::new(i8_ty, 0x0F).into(), loc),
+        prog_ctx.fallback_val,
+    );
+    let c10_i8 = append_val(
+        block,
+        arith::constant(raw, IntegerAttribute::new(i8_ty, 10).into(), loc),
+        prog_ctx.fallback_val,
+    );
+    let nib = append_val(block, arith::andi(b, c15_i8, loc), prog_ctx.fallback_val);
+    let ge10 = append_val(
+        block,
+        arith::cmpi(raw, CmpiPredicate::Uge, nib, c10_i8, loc),
+        prog_ctx.fallback_val,
+    );
+    let sub10 = append_val(block, arith::subi(nib, c10_i8, loc), prog_ctx.fallback_val);
+    append_val(
+        block,
+        arith::select(ge10, sub10, nib, loc),
+        prog_ctx.fallback_val,
+    )
+}
+
+/// Loads a plain ASCII (`'0'..'9'`/`' '`) or EBCDIC (`0xF0..0xF9`/`0x40`) digit byte at `ptr + byte_idx` and zero-extends to `out_w`.
+///
+/// # Arguments
+///
+/// * `ptr` - Base storage pointer (`!llvm.ptr`).
+/// * `byte_idx` - Zero-based byte offset.
+/// * `out_w` - Target [`FastNumericWidth`].
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_load_plain_zoned_limb<'ctx, 'b, 'e: 'b>(
+    ptr: Value<'ctx, 'b>,
+    byte_idx: usize,
+    out_w: FastNumericWidth,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'b> {
+    let raw = state.ctx.raw();
+    let out_ty: Type<'ctx> = IntegerType::new(raw, out_w.bit_width()).into();
+    let b = emit_load_byte_at(ptr, byte_idx, block, prog_ctx, state, loc);
+    let dig8 = emit_clamp_low_nibble_i8(b, block, prog_ctx, state, loc);
+    append_val(
+        block,
+        arith::extui(dig8, out_ty, loc),
+        prog_ctx.fallback_val,
+    )
+}
+
+/// Branchlessly decodes an EBCDIC (`0xC0..0xC9`, `0xD0..0xD9`, `0xB0..0xB9`, `0xF0..0xF9`) overpunch byte.
+///
+/// # Arguments
+///
+/// * `b` - Loaded `i8` byte.
+/// * `base_nib` - Clamped `0..=9` low nibble (`i8`).
+/// * `out_ty` - Target integer SSA type.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_decode_ebcdic_overpunch<'ctx, 'b, 'e: 'b>(
+    b: Value<'ctx, 'b>,
+    base_nib: Value<'ctx, 'b>,
+    out_ty: Type<'ctx>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> (Value<'ctx, 'b>, Value<'ctx, 'b>) {
+    let raw = state.ctx.raw();
+    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
+    let mask_f0 = append_val(
+        block,
+        arith::constant(raw, IntegerAttribute::new(i8_ty, -16).into(), loc),
+        prog_ctx.fallback_val,
+    );
+    let ebcdic_neg_std = append_val(
+        block,
+        arith::constant(raw, IntegerAttribute::new(i8_ty, -48).into(), loc),
+        prog_ctx.fallback_val,
+    );
+    let ebcdic_neg_alt = append_val(
+        block,
+        arith::constant(raw, IntegerAttribute::new(i8_ty, -80).into(), loc),
+        prog_ctx.fallback_val,
+    );
+    let hi_zone = append_val(block, arith::andi(b, mask_f0, loc), prog_ctx.fallback_val);
+    let match_std = append_val(
+        block,
+        arith::cmpi(raw, CmpiPredicate::Eq, hi_zone, ebcdic_neg_std, loc),
+        prog_ctx.fallback_val,
+    );
+    let match_alt = append_val(
+        block,
+        arith::cmpi(raw, CmpiPredicate::Eq, hi_zone, ebcdic_neg_alt, loc),
+        prog_ctx.fallback_val,
+    );
+    let is_neg = append_val(
+        block,
+        arith::ori(match_std, match_alt, loc),
+        prog_ctx.fallback_val,
+    );
+    let limb = append_val(
+        block,
+        arith::extui(base_nib, out_ty, loc),
+        prog_ctx.fallback_val,
+    );
+    (limb, is_neg)
+}
+
+/// Branchlessly decodes an ASCII (`'0'..'9'`, `'p'..'y'`, `'{'`/`'A'..'I'`, `'}'`/`'J'..'R'`) overpunch byte.
+///
+/// # Arguments
+///
+/// * `b` - Loaded `i8` byte.
+/// * `base_nib` - Clamped `0..=9` low nibble (`i8`).
+/// * `out_ty` - Target integer SSA type.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_decode_ascii_overpunch<'ctx, 'b, 'e: 'b>(
+    b: Value<'ctx, 'b>,
+    base_nib: Value<'ctx, 'b>,
+    out_ty: Type<'ctx>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> (Value<'ctx, 'b>, Value<'ctx, 'b>) {
+    let raw = state.ctx.raw();
+    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
+    let i8_const = |byte_val: u8| -> Value<'ctx, 'b> {
+        append_val(
+            block,
+            arith::constant(
+                raw,
+                IntegerAttribute::new(i8_ty, i64::from(byte_val)).into(),
+                loc,
+            ),
+            prog_ctx.fallback_val,
+        )
+    };
+    let ch_j = i8_const(b'J');
+    let ch_p = i8_const(b'p');
+    let open_curly = i8_const(b'{');
+    let close_curly = i8_const(b'}');
+    let c0_i8 = i8_const(0);
+    let c1_i8 = i8_const(1);
+    let c8_i8 = i8_const(8);
+    let c9_i8 = i8_const(9);
+
+    let sub_j = append_val(block, arith::subi(b, ch_j, loc), prog_ctx.fallback_val);
+    let in_jr = append_val(
+        block,
+        arith::cmpi(raw, CmpiPredicate::Ule, sub_j, c8_i8, loc),
+        prog_ctx.fallback_val,
+    );
+    let jr_dig = append_val(block, arith::addi(sub_j, c1_i8, loc), prog_ctx.fallback_val);
+
+    let sub_p = append_val(block, arith::subi(b, ch_p, loc), prog_ctx.fallback_val);
+    let in_py = append_val(
+        block,
+        arith::cmpi(raw, CmpiPredicate::Ule, sub_p, c9_i8, loc),
+        prog_ctx.fallback_val,
+    );
+    let hit_open = append_val(
+        block,
+        arith::cmpi(raw, CmpiPredicate::Eq, b, open_curly, loc),
+        prog_ctx.fallback_val,
+    );
+    let hit_close = append_val(
+        block,
+        arith::cmpi(raw, CmpiPredicate::Eq, b, close_curly, loc),
+        prog_ctx.fallback_val,
+    );
+    let any_curly = append_val(
+        block,
+        arith::ori(hit_open, hit_close, loc),
+        prog_ctx.fallback_val,
+    );
+
+    let d1 = append_val(
+        block,
+        arith::select(in_jr, jr_dig, base_nib, loc),
+        prog_ctx.fallback_val,
+    );
+    let dig8 = append_val(
+        block,
+        arith::select(any_curly, c0_i8, d1, loc),
+        prog_ctx.fallback_val,
+    );
+    let neg_jp = append_val(block, arith::ori(in_jr, in_py, loc), prog_ctx.fallback_val);
+    let is_neg = append_val(
+        block,
+        arith::ori(neg_jp, hit_close, loc),
+        prog_ctx.fallback_val,
+    );
+    let limb = append_val(
+        block,
+        arith::extui(dig8, out_ty, loc),
+        prog_ctx.fallback_val,
+    );
+    (limb, is_neg)
+}
+
+/// Branchlessly decodes an ASCII or EBCDIC overpunch byte at `ptr + byte_idx` into `(digit_limb, raw_is_neg)`.
+///
+/// # Arguments
+///
+/// * `ptr` - Base storage pointer (`!llvm.ptr`).
+/// * `byte_idx` - Zero-based byte offset of the sign-bearing digit.
+/// * `dialect` - Active [`OverpunchDialect`].
+/// * `out_w` - Target [`FastNumericWidth`].
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes base pointer, byte offset, overpunch dialect, target width, and MLIR context."
+)]
+fn emit_decode_overpunch_limb<'ctx, 'b, 'e: 'b>(
+    ptr: Value<'ctx, 'b>,
+    byte_idx: usize,
+    dialect: OverpunchDialect,
+    out_w: FastNumericWidth,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> (Value<'ctx, 'b>, Value<'ctx, 'b>) {
+    let out_ty: Type<'ctx> = IntegerType::new(state.ctx.raw(), out_w.bit_width()).into();
+    let b = emit_load_byte_at(ptr, byte_idx, block, prog_ctx, state, loc);
+    let base_nib = emit_clamp_low_nibble_i8(b, block, prog_ctx, state, loc);
+    if dialect == OverpunchDialect::EbcdicIbm {
+        emit_decode_ebcdic_overpunch(b, base_nib, out_ty, block, prog_ctx, state, loc)
+    } else {
+        emit_decode_ascii_overpunch(b, base_nib, out_ty, block, prog_ctx, state, loc)
+    }
+}
+
+/// Decodes a `SIGN IS SEPARATE` sign byte (`'-'` `0x2D` ASCII or `0x60` EBCDIC) into an `i1` negative flag.
+///
+/// # Arguments
+///
+/// * `ptr` - Base storage pointer (`!llvm.ptr`).
+/// * `sign_idx` - Zero-based byte offset of the separate sign character.
+/// * `dialect` - Active [`OverpunchDialect`].
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_decode_separate_sign_bit<'ctx, 'b, 'e: 'b>(
+    ptr: Value<'ctx, 'b>,
+    sign_idx: usize,
+    dialect: OverpunchDialect,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'b> {
+    let raw = state.ctx.raw();
+    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
+    let (_, minus_u8) = dialect.separate_sign_bytes();
+    let sign_b = emit_load_byte_at(ptr, sign_idx, block, prog_ctx, state, loc);
+    let minus_c = append_val(
+        block,
+        arith::constant(
+            raw,
+            IntegerAttribute::new(i8_ty, i64::from(minus_u8)).into(),
+            loc,
+        ),
+        prog_ctx.fallback_val,
+    );
+    append_val(
+        block,
+        arith::cmpi(raw, CmpiPredicate::Eq, sign_b, minus_c, loc),
+        prog_ctx.fallback_val,
+    )
+}
+
+/// Unpacks a signed or EBCDIC `USAGE DISPLAY` (`ZonedDisplay`) field into `(signed_val, raw_is_neg, out_w)`.
+///
+/// # Arguments
+///
+/// * `ptr` - Source storage pointer (`!llvm.ptr`).
+/// * `digits` - Declared decimal digit count (`1..=37`).
+/// * `sign` - Sign placement and mode.
+/// * `dialect` - Active [`OverpunchDialect`].
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes base pointer, zoned layout triple, and MLIR emission context."
+)]
+pub(crate) fn emit_unpack_zoned_display<'ctx, 'b, 'e: 'b>(
+    ptr: Value<'ctx, 'b>,
+    digits: DigitCount,
+    sign: NumericSignSpec,
+    dialect: OverpunchDialect,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> (Value<'ctx, 'b>, Value<'ctx, 'b>, FastNumericWidth) {
+    let raw = state.ctx.raw();
+    let d_cnt = usize::from(digits.get());
+    let out_w = if d_cnt <= 18 {
+        FastNumericWidth::Bits64
+    } else {
+        FastNumericWidth::Bits128
+    };
+    let i1_ty: Type<'ctx> = IntegerType::new(raw, 1).into();
+    let mut raw_is_neg = append_val(
+        block,
+        arith::constant(raw, IntegerAttribute::new(i1_ty, 0).into(), loc),
+        prog_ctx.fallback_val,
+    );
+    let last_idx = d_cnt - 1;
+    let digit_base = usize::from(sign == NumericSignSpec::SeparateLeading);
+    let mut limbs = Vec::with_capacity(d_cnt);
+    for d_pos in 0..d_cnt {
+        let byte_idx = digit_base + d_pos;
+        let limb = match sign {
+            NumericSignSpec::EmbeddedLeading if d_pos == 0 => {
+                let (dig, neg) = emit_decode_overpunch_limb(
+                    ptr, byte_idx, dialect, out_w, block, prog_ctx, state, loc,
+                );
+                raw_is_neg = neg;
+                dig
+            }
+            NumericSignSpec::EmbeddedTrailing if d_pos == last_idx => {
+                let (dig, neg) = emit_decode_overpunch_limb(
+                    ptr, byte_idx, dialect, out_w, block, prog_ctx, state, loc,
+                );
+                raw_is_neg = neg;
+                dig
+            }
+            _ => emit_load_plain_zoned_limb(ptr, byte_idx, out_w, block, prog_ctx, state, loc),
+        };
+        limbs.push((limb, 1));
+    }
+    if matches!(
+        sign,
+        NumericSignSpec::SeparateLeading | NumericSignSpec::SeparateTrailing
+    ) {
+        let sign_idx = if sign == NumericSignSpec::SeparateLeading {
+            0
+        } else {
+            d_cnt
+        };
+        raw_is_neg =
+            emit_decode_separate_sign_bit(ptr, sign_idx, dialect, block, prog_ctx, state, loc);
+    }
+    let mag = emit_decimal_radix_tree_reduce(limbs, out_w, block, prog_ctx, state, loc);
+    let zero_w = emit_uint256_const(Uint256::ZERO, out_w, block, prog_ctx, state, loc);
+    let neg_mag = append_val(block, arith::subi(zero_w, mag, loc), prog_ctx.fallback_val);
+    let signed_val = append_val(
+        block,
+        arith::select(raw_is_neg, neg_mag, mag, loc),
+        prog_ctx.fallback_val,
+    );
+    (signed_val, raw_is_neg, out_w)
+}
+
+/// Branchlessly encodes one digit nibble `nib` (`0..=9`) plus `pack_neg` (`i1`) into an overpunched `i8` byte.
+///
+/// # Arguments
+///
+/// * `nib` - Extracted `0..=9` `i8` nibble.
+/// * `pack_neg` - `i1` negative sign flag (`true` encodes negative overpunch including `-0`).
+/// * `dialect` - Active [`OverpunchDialect`].
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_encode_overpunch_byte<'ctx, 'b, 'e: 'b>(
+    nib: Value<'ctx, 'b>,
+    pack_neg: Value<'ctx, 'b>,
+    dialect: OverpunchDialect,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'b> {
+    let raw = state.ctx.raw();
+    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
+    let i8_c = |v: i64| -> Value<'ctx, 'b> {
+        append_val(
+            block,
+            arith::constant(raw, IntegerAttribute::new(i8_ty, v).into(), loc),
+            prog_ctx.fallback_val,
+        )
+    };
+    match dialect {
+        OverpunchDialect::AsciiGnu | OverpunchDialect::MicroFocus => {
+            let pos_b = append_val(
+                block,
+                arith::addi(nib, i8_c(i64::from(b'0')), loc),
+                prog_ctx.fallback_val,
+            );
+            let neg_b = append_val(
+                block,
+                arith::addi(nib, i8_c(i64::from(b'p')), loc),
+                prog_ctx.fallback_val,
+            );
+            append_val(
+                block,
+                arith::select(pack_neg, neg_b, pos_b, loc),
+                prog_ctx.fallback_val,
+            )
+        }
+        OverpunchDialect::Cobol85Standard => {
+            let is_z = append_val(
+                block,
+                arith::cmpi(raw, CmpiPredicate::Eq, nib, i8_c(0), loc),
+                prog_ctx.fallback_val,
+            );
+            let pos_nz = append_val(
+                block,
+                arith::addi(nib, i8_c(i64::from(b'A' - 1)), loc),
+                prog_ctx.fallback_val,
+            );
+            let neg_nz = append_val(
+                block,
+                arith::addi(nib, i8_c(i64::from(b'J' - 1)), loc),
+                prog_ctx.fallback_val,
+            );
+            let pos_b = append_val(
+                block,
+                arith::select(is_z, i8_c(i64::from(b'{')), pos_nz, loc),
+                prog_ctx.fallback_val,
+            );
+            let neg_b = append_val(
+                block,
+                arith::select(is_z, i8_c(i64::from(b'}')), neg_nz, loc),
+                prog_ctx.fallback_val,
+            );
+            append_val(
+                block,
+                arith::select(pack_neg, neg_b, pos_b, loc),
+                prog_ctx.fallback_val,
+            )
+        }
+        OverpunchDialect::EbcdicIbm => {
+            let pos_b = append_val(
+                block,
+                arith::ori(nib, i8_c(-64), loc),
+                prog_ctx.fallback_val,
+            );
+            let neg_b = append_val(
+                block,
+                arith::ori(nib, i8_c(-48), loc),
+                prog_ctx.fallback_val,
+            );
+            append_val(
+                block,
+                arith::select(pack_neg, neg_b, pos_b, loc),
+                prog_ctx.fallback_val,
+            )
+        }
+    }
+}
+
+/// Packs `digits` `i8` nibbles (`0..=9`) plus `pack_neg` into a signed or EBCDIC `USAGE DISPLAY` (`ZonedDisplay`) buffer.
+///
+/// # Arguments
+///
+/// * `nibbles_msb` - Extracted `0..=9` `i8` nibbles from most-significant to least-significant (`len >= 1`).
+/// * `pack_neg` - `i1` physical negative sign flag.
+/// * `sign` - Sign placement and mode.
+/// * `dialect` - Active [`OverpunchDialect`].
+/// * `dst_ptr` - Destination storage pointer.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes extracted nibble slice, physical sign flag, zoned layout, destination pointer, and MLIR context."
+)]
+fn emit_pack_nibbles_to_zoned_display<'ctx, 'b, 'e: 'b>(
+    nibbles_msb: &[Value<'ctx, 'b>],
+    pack_neg: Value<'ctx, 'b>,
+    sign: NumericSignSpec,
+    dialect: OverpunchDialect,
+    dst_ptr: Value<'ctx, 'b>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) {
+    let raw = state.ctx.raw();
+    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
+    let ptr_ty = llvm_ptr_type(state.ctx);
+    let zero_u8 = dialect.zero_digit_byte();
+    let zero_ch = append_val(
+        block,
+        arith::constant(
+            raw,
+            IntegerAttribute::new(i8_ty, i64::from(zero_u8)).into(),
+            loc,
+        ),
+        prog_ctx.fallback_val,
+    );
+    let make_sep_sign = || -> Value<'ctx, 'b> {
+        let (plus_u8, minus_u8) = dialect.separate_sign_bytes();
+        let plus_c = append_val(
+            block,
+            arith::constant(
+                raw,
+                IntegerAttribute::new(i8_ty, i64::from(plus_u8)).into(),
+                loc,
+            ),
+            prog_ctx.fallback_val,
+        );
+        let minus_c = append_val(
+            block,
+            arith::constant(
+                raw,
+                IntegerAttribute::new(i8_ty, i64::from(minus_u8)).into(),
+                loc,
+            ),
+            prog_ctx.fallback_val,
+        );
+        append_val(
+            block,
+            arith::select(pack_neg, minus_c, plus_c, loc),
+            prog_ctx.fallback_val,
+        )
+    };
+
+    let last_idx = nibbles_msb.len() - 1;
+    let mut out_bytes = Vec::with_capacity(nibbles_msb.len() + 1);
+    if sign == NumericSignSpec::SeparateLeading {
+        out_bytes.push(make_sep_sign());
+    }
+    for (idx, &nib) in nibbles_msb.iter().enumerate() {
+        let byte_val = match sign {
+            NumericSignSpec::EmbeddedLeading if idx == 0 => {
+                emit_encode_overpunch_byte(nib, pack_neg, dialect, block, prog_ctx, state, loc)
+            }
+            NumericSignSpec::EmbeddedTrailing if idx == last_idx => {
+                emit_encode_overpunch_byte(nib, pack_neg, dialect, block, prog_ctx, state, loc)
+            }
+            _ => append_val(block, arith::addi(nib, zero_ch, loc), prog_ctx.fallback_val),
+        };
+        out_bytes.push(byte_val);
+    }
+    if sign == NumericSignSpec::SeparateTrailing {
+        out_bytes.push(make_sep_sign());
+    }
+
+    for (byte_idx, &b_val) in out_bytes.iter().enumerate() {
+        let b_ptr = if byte_idx == 0 {
+            dst_ptr
+        } else {
+            let off = emit_i64(
+                i64::try_from(byte_idx).unwrap_or(0),
+                block,
+                prog_ctx,
+                state,
+                loc,
+            );
+            append_val(
+                block,
+                llvm::get_element_ptr_dynamic(raw, dst_ptr, &[off], i8_ty, ptr_ty, loc),
+                prog_ctx.fallback_val,
+            )
+        };
+        let _ = block.append_operation(llvm::store(
+            raw,
+            b_val,
+            b_ptr,
+            loc,
+            llvm::LoadStoreOptions::new(),
+        ));
+    }
+}
+
 /// Evaluates a [`FastDecimalExpr`] into a signed SSA integer at `target_width` (`i64`, `i128`, or `i256`).
 ///
 /// # Arguments
@@ -1873,7 +2629,6 @@ pub(crate) fn eval_fast_decimal_expr<'ctx, 'b, 'e: 'b>(
     loc: Location<'ctx>,
 ) -> Result<Value<'ctx, 'b>> {
     let raw = state.ctx.raw();
-    let target_ty: Type<'ctx> = IntegerType::new(raw, target_width.bit_width()).into();
     match expr {
         FastDecimalExpr::Const { mantissa, .. } => {
             let mag = mantissa.unsigned_abs();
@@ -1946,54 +2701,16 @@ pub(crate) fn eval_fast_decimal_expr<'ctx, 'b, 'e: 'b>(
                 }
             }
             let pv = lower_place_view(place, block, prog_ctx, state)?;
-            match kind {
-                FastDecimalLoadKind::BinaryNative { byte_width, sign } => {
-                    let mem_ty: Type<'ctx> =
-                        IntegerType::new(raw, u32::from(*byte_width) * 8).into();
-                    let loaded = append_val(
-                        block,
-                        llvm::load(raw, pv.ptr, mem_ty, loc, llvm::LoadStoreOptions::new()),
-                        prog_ctx.fallback_val,
-                    );
-                    let ext = match sign {
-                        Signedness::Signed => arith::extsi(loaded, target_ty, loc),
-                        Signedness::Unsigned => arith::extui(loaded, target_ty, loc),
-                    };
-                    Ok(append_val(block, ext, prog_ctx.fallback_val))
-                }
-                FastDecimalLoadKind::PackedBcd {
-                    byte_len,
-                    digits,
-                    sign_rule,
-                } => {
-                    let (v, w) = emit_unpack_comp3_to_int(
-                        pv.ptr, *byte_len, *digits, *sign_rule, block, prog_ctx, state, loc,
-                    );
-                    Ok(coerce_signed_width(
-                        v,
-                        w,
-                        target_width,
-                        block,
-                        prog_ctx,
-                        state,
-                        loc,
-                    ))
-                }
-                FastDecimalLoadKind::UnsignedAsciiZoned { byte_len } => {
-                    let (v, w) = emit_unpack_unsigned_zoned_ascii(
-                        pv.ptr, *byte_len, block, prog_ctx, state, loc,
-                    );
-                    Ok(coerce_signed_width(
-                        v,
-                        w,
-                        target_width,
-                        block,
-                        prog_ctx,
-                        state,
-                        loc,
-                    ))
-                }
-            }
+            let (val, _) = emit_load_fast_decimal_from_ptr(
+                pv.ptr,
+                *kind,
+                target_width,
+                block,
+                prog_ctx,
+                state,
+                loc,
+            );
+            Ok(val)
         }
         FastDecimalExpr::Neg { inner, .. } => {
             let v =
@@ -2733,7 +3450,8 @@ fn check_and_wrap_store_value<'ctx, 'b, 'e: 'b>(
     let dst_digits = match dst_kind {
         FastDecimalStoreKind::BinaryNative { digits, .. }
         | FastDecimalStoreKind::PackedBcd { digits, .. }
-        | FastDecimalStoreKind::UnsignedAsciiZoned { digits, .. } => digits.get(),
+        | FastDecimalStoreKind::UnsignedAsciiZoned { digits, .. }
+        | FastDecimalStoreKind::ZonedDisplay { digits, .. } => digits.get(),
     };
     let cap_eval = emit_pow10_const(dst_digits, eval_w, block, prog_ctx, state, loc);
     let ov = append_val(
@@ -2780,11 +3498,294 @@ fn check_and_wrap_store_value<'ctx, 'b, 'e: 'b>(
     (mag_store, final_neg, ov, signed_store)
 }
 
-/// Emits physical memory store of `(mag_store, final_neg, signed_store)` into `dst_ptr` according to `dst_kind`.
+/// Unpacks any [`FastDecimalLoadKind`] at `ptr` into `(signed_val_at_target_width, raw_is_neg_i1)`.
 ///
 /// # Arguments
 ///
-/// * `vals` - `(mag_store, final_neg, signed_store)` at `dst_kind.stored_width()`.
+/// * `ptr` - Source storage pointer (`!llvm.ptr`).
+/// * `kind` - Leaf storage codec.
+/// * `target_width` - Target SSA width (`Bits64`, `Bits128`, or `Bits256`).
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_load_fast_decimal_from_ptr<'ctx, 'b, 'e: 'b>(
+    ptr: Value<'ctx, 'b>,
+    kind: FastDecimalLoadKind,
+    target_width: FastNumericWidth,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> (Value<'ctx, 'b>, Value<'ctx, 'b>) {
+    let raw = state.ctx.raw();
+    let target_ty: Type<'ctx> = IntegerType::new(raw, target_width.bit_width()).into();
+    let i1_ty: Type<'ctx> = IntegerType::new(raw, 1).into();
+    let false_i1 = append_val(
+        block,
+        arith::constant(raw, IntegerAttribute::new(i1_ty, 0).into(), loc),
+        prog_ctx.fallback_val,
+    );
+    match kind {
+        FastDecimalLoadKind::BinaryNative { byte_width, sign } => {
+            let mem_ty: Type<'ctx> = IntegerType::new(raw, u32::from(byte_width) * 8).into();
+            let loaded = append_val(
+                block,
+                llvm::load(raw, ptr, mem_ty, loc, llvm::LoadStoreOptions::new()),
+                prog_ctx.fallback_val,
+            );
+            let ext = match sign {
+                Signedness::Signed => arith::extsi(loaded, target_ty, loc),
+                Signedness::Unsigned => arith::extui(loaded, target_ty, loc),
+            };
+            let v = append_val(block, ext, prog_ctx.fallback_val);
+            let z = emit_uint256_const(Uint256::ZERO, target_width, block, prog_ctx, state, loc);
+            let neg = append_val(
+                block,
+                arith::cmpi(raw, CmpiPredicate::Slt, v, z, loc),
+                prog_ctx.fallback_val,
+            );
+            (v, neg)
+        }
+        FastDecimalLoadKind::PackedBcd {
+            byte_len,
+            digits,
+            sign_rule,
+        } => {
+            let (v, w) = emit_unpack_comp3_to_int(
+                ptr, byte_len, digits, sign_rule, block, prog_ctx, state, loc,
+            );
+            let coerced = coerce_signed_width(v, w, target_width, block, prog_ctx, state, loc);
+            let z = emit_uint256_const(Uint256::ZERO, target_width, block, prog_ctx, state, loc);
+            let neg = append_val(
+                block,
+                arith::cmpi(raw, CmpiPredicate::Slt, coerced, z, loc),
+                prog_ctx.fallback_val,
+            );
+            (coerced, neg)
+        }
+        FastDecimalLoadKind::UnsignedAsciiZoned { byte_len } => {
+            let (v, w) =
+                emit_unpack_unsigned_zoned_ascii(ptr, byte_len, block, prog_ctx, state, loc);
+            let coerced = coerce_signed_width(v, w, target_width, block, prog_ctx, state, loc);
+            (coerced, false_i1)
+        }
+        FastDecimalLoadKind::ZonedDisplay {
+            digits,
+            sign,
+            dialect,
+        } => {
+            let (v, raw_neg, w) =
+                emit_unpack_zoned_display(ptr, digits, sign, dialect, block, prog_ctx, state, loc);
+            let coerced = coerce_signed_width(v, w, target_width, block, prog_ctx, state, loc);
+            (coerced, raw_neg)
+        }
+    }
+}
+
+/// Unpacks `place` at `target_width` returning `(signed_val, raw_is_neg)` to seed a [`HoistedLoopDecimalSlot`].
+///
+/// # Arguments
+///
+/// * `place` - Scalar [`HirPlace`] being hoisted.
+/// * `kind` - Leaf storage codec.
+/// * `target_width` - Hoisted slot width (`Bits64` or `Bits128`).
+/// * `block` - Loop preheader insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if place view lowering fails.
+pub(crate) fn eval_fast_decimal_load_with_sign<'ctx, 'b, 'e: 'b>(
+    place: &HirPlace,
+    kind: FastDecimalLoadKind,
+    target_width: FastNumericWidth,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<(Value<'ctx, 'b>, Value<'ctx, 'b>)> {
+    let pv = lower_place_view(place, block, prog_ctx, state)?;
+    Ok(emit_load_fast_decimal_from_ptr(
+        pv.ptr,
+        kind,
+        target_width,
+        block,
+        prog_ctx,
+        state,
+        loc,
+    ))
+}
+
+/// Loads `i1` indicating whether a signed `ZonedDisplay` destination currently holds negative zero (`-0`).
+///
+/// # Arguments
+///
+/// * `dst_place` - Destination [`HirPlace`].
+/// * `zoned_layout` - `(digits, sign, dialect)` of the destination field.
+/// * `dst_ptr` - Destination byte pointer (`!llvm.ptr`).
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_load_zoned_dst_was_neg_zero<'ctx, 'b, 'e: 'b>(
+    dst_place: &HirPlace,
+    zoned_layout: (DigitCount, NumericSignSpec, OverpunchDialect),
+    dst_ptr: Value<'ctx, 'b>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'b> {
+    let raw = state.ctx.raw();
+    if dst_place.subscripts.is_empty()
+        && let Some(hoisted) = prog_ctx
+            .hoisted_loop_decimals
+            .borrow()
+            .get(&dst_place.item)
+            .copied()
+    {
+        let slot_ty: Type<'ctx> = IntegerType::new(raw, hoisted.width.bit_width()).into();
+        let i1_ty: Type<'ctx> = IntegerType::new(raw, 1).into();
+        let cur_v = append_val(
+            block,
+            llvm::load(
+                raw,
+                hoisted.val_slot,
+                slot_ty,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ),
+            prog_ctx.fallback_val,
+        );
+        let cur_neg = append_val(
+            block,
+            llvm::load(
+                raw,
+                hoisted.neg_slot,
+                i1_ty,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ),
+            prog_ctx.fallback_val,
+        );
+        let z_h = emit_uint256_const(Uint256::ZERO, hoisted.width, block, prog_ctx, state, loc);
+        let cur_is_z = append_val(
+            block,
+            arith::cmpi(raw, CmpiPredicate::Eq, cur_v, z_h, loc),
+            prog_ctx.fallback_val,
+        );
+        return append_val(
+            block,
+            arith::andi(cur_is_z, cur_neg, loc),
+            prog_ctx.fallback_val,
+        );
+    }
+    let (digits, sign, dialect) = zoned_layout;
+    let (cur_v, raw_neg, w) =
+        emit_unpack_zoned_display(dst_ptr, digits, sign, dialect, block, prog_ctx, state, loc);
+    let z_w = emit_uint256_const(Uint256::ZERO, w, block, prog_ctx, state, loc);
+    let cur_is_z = append_val(
+        block,
+        arith::cmpi(raw, CmpiPredicate::Eq, cur_v, z_w, loc),
+        prog_ctx.fallback_val,
+    );
+    append_val(
+        block,
+        arith::andi(cur_is_z, raw_neg, loc),
+        prog_ctx.fallback_val,
+    )
+}
+
+/// Resolves the physical sign bit (`pack_neg`) for a destination store, honoring [`ZonedZeroSignPolicy`]
+/// on signed `ZonedDisplay` targets (`-0` on high-order modulo truncation and in-place `-0` preservation).
+///
+/// # Arguments
+///
+/// * `plan` - Active [`FastDecimalArithPlan`].
+/// * `rounded_info` - `(rounded_mag, true_neg, eval_w)` prior to high-order modulo wrapping.
+/// * `alg_neg` - Algebraic negative flag (`true_neg && mag_store != 0`).
+/// * `dst_ptr` - Destination byte pointer (`!llvm.ptr`).
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Combines arithmetic plan, pre-wrap rounded value, algebraic sign, destination pointer, and MLIR context."
+)]
+fn emit_resolve_store_pack_neg<'ctx, 'b, 'e: 'b>(
+    plan: &FastDecimalArithPlan<'_>,
+    rounded_info: (Value<'ctx, 'b>, Value<'ctx, 'b>, FastNumericWidth),
+    alg_neg: Value<'ctx, 'b>,
+    dst_ptr: Value<'ctx, 'b>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'b> {
+    let FastDecimalStoreKind::ZonedDisplay {
+        digits,
+        sign,
+        dialect,
+    } = plan.dst_kind
+    else {
+        return alg_neg;
+    };
+    if sign == NumericSignSpec::Unsigned
+        || plan.zero_sign_policy == ZonedZeroSignPolicy::MovePositiveZero
+    {
+        return alg_neg;
+    }
+    let (rounded_mag, true_neg, eval_w) = rounded_info;
+    let raw = state.ctx.raw();
+    let z_eval = emit_uint256_const(Uint256::ZERO, eval_w, block, prog_ctx, state, loc);
+    let rounded_nz = append_val(
+        block,
+        arith::cmpi(raw, CmpiPredicate::Ne, rounded_mag, z_eval, loc),
+        prog_ctx.fallback_val,
+    );
+    let mod_neg = append_val(
+        block,
+        arith::andi(true_neg, rounded_nz, loc),
+        prog_ctx.fallback_val,
+    );
+    if plan.zero_sign_policy != ZonedZeroSignPolicy::ArithPreserveExistingNegZero {
+        return mod_neg;
+    }
+    let rounded_is_z = append_val(
+        block,
+        arith::cmpi(raw, CmpiPredicate::Eq, rounded_mag, z_eval, loc),
+        prog_ctx.fallback_val,
+    );
+    let was_nz = emit_load_zoned_dst_was_neg_zero(
+        plan.dst_place,
+        (digits, sign, dialect),
+        dst_ptr,
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
+    let pres_neg = append_val(
+        block,
+        arith::andi(rounded_is_z, was_nz, loc),
+        prog_ctx.fallback_val,
+    );
+    append_val(
+        block,
+        arith::ori(mod_neg, pres_neg, loc),
+        prog_ctx.fallback_val,
+    )
+}
+
+/// Emits physical memory store of `(mag_store, pack_neg, signed_store)` into `dst_ptr` according to `dst_kind`.
+///
+/// # Arguments
+///
+/// * `vals` - `(mag_store, pack_neg, signed_store)` at `dst_kind.stored_width()`.
 /// * `dst_kind` - Destination [`FastDecimalStoreKind`].
 /// * `dst_ptr` - Destination memory pointer.
 /// * `block` - Target insertion block.
@@ -2800,7 +3801,7 @@ fn emit_store_fast_decimal_value<'ctx, 'b, 'e: 'b>(
     state: &ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) {
-    let (mag_store, final_neg, signed_store) = vals;
+    let (mag_store, pack_neg, signed_store) = vals;
     let raw = state.ctx.raw();
     let store_w = dst_kind.stored_width();
     match dst_kind {
@@ -2837,7 +3838,7 @@ fn emit_store_fast_decimal_value<'ctx, 'b, 'e: 'b>(
                 loc,
             );
             emit_pack_nibbles_to_comp3(
-                &nibs, final_neg, sign_rule, dst_ptr, block, prog_ctx, state, loc,
+                &nibs, pack_neg, sign_rule, dst_ptr, block, prog_ctx, state, loc,
             );
         }
         FastDecimalStoreKind::UnsignedAsciiZoned { digits, .. } => {
@@ -2852,15 +3853,33 @@ fn emit_store_fast_decimal_value<'ctx, 'b, 'e: 'b>(
             );
             emit_pack_nibbles_to_unsigned_zoned_ascii(&nibs, dst_ptr, block, prog_ctx, state, loc);
         }
+        FastDecimalStoreKind::ZonedDisplay {
+            digits,
+            sign,
+            dialect,
+        } => {
+            let nibs = emit_extract_decimal_digits_i8(
+                mag_store,
+                store_w,
+                digits.get(),
+                block,
+                prog_ctx,
+                state,
+                loc,
+            );
+            emit_pack_nibbles_to_zoned_display(
+                &nibs, pack_neg, sign, dialect, dst_ptr, block, prog_ctx, state, loc,
+            );
+        }
     }
 }
 
-/// Stores `(mag_store, final_neg, signed_store)` into a hoisted loop `alloca` slot if `dst_place` is active in
+/// Stores `(mag_store, pack_neg, signed_store)` into a hoisted loop `alloca` slot if `dst_place` is active in
 /// `prog_ctx.hoisted_loop_decimals`, or packs directly into `dst_ptr` otherwise.
 ///
 /// # Arguments
 ///
-/// * `vals` - `(mag_store, final_neg, signed_store)` tuple at `dst_kind.stored_width()`.
+/// * `vals` - `(mag_store, pack_neg, signed_store)` tuple at `dst_kind.stored_width()`.
 /// * `dst_place` - Destination [`HirPlace`].
 /// * `dst_kind` - Destination [`FastDecimalStoreKind`].
 /// * `dst_ptr` - Destination byte pointer (`!llvm.ptr`).
@@ -2897,6 +3916,13 @@ fn emit_store_or_hoist_fast_decimal_value<'ctx, 'b, 'e: 'b>(
             loc,
             llvm::LoadStoreOptions::new(),
         ));
+        let _ = block.append_operation(llvm::store(
+            raw,
+            vals.1,
+            hoisted.neg_slot,
+            loc,
+            llvm::LoadStoreOptions::new(),
+        ));
         let i1_ty: Type<'ctx> = IntegerType::new(raw, 1).into();
         let one = append_val(
             block,
@@ -2915,11 +3941,11 @@ fn emit_store_or_hoist_fast_decimal_value<'ctx, 'b, 'e: 'b>(
     emit_store_fast_decimal_value(vals, dst_kind, dst_ptr, block, prog_ctx, state, loc);
 }
 
-/// Packs a signed unpacked integer `signed_val` (`Bits64` or `Bits128`) back into `dst_ptr` on loop exit.
+/// Packs `(signed_val, pack_neg)` (`Bits64` or `Bits128`) back into `dst_ptr` on loop exit.
 ///
 /// # Arguments
 ///
-/// * `signed_val` - Signed integer value (`i64` or `i128`) loaded from a hoisted loop `alloca`.
+/// * `hoisted_vals` - `(signed_val, pack_neg)` loaded from hoisted loop `alloca`s.
 /// * `dst_kind` - Destination [`FastDecimalStoreKind`].
 /// * `dst_ptr` - Destination byte pointer (`!llvm.ptr`).
 /// * `block` - Target insertion block.
@@ -2927,7 +3953,7 @@ fn emit_store_or_hoist_fast_decimal_value<'ctx, 'b, 'e: 'b>(
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
 pub(crate) fn emit_pack_signed_fast_decimal_value<'ctx, 'b, 'e: 'b>(
-    signed_val: Value<'ctx, 'b>,
+    hoisted_vals: (Value<'ctx, 'b>, Value<'ctx, 'b>),
     dst_kind: FastDecimalStoreKind,
     dst_ptr: Value<'ctx, 'b>,
     block: &'b Block<'ctx>,
@@ -2935,10 +3961,11 @@ pub(crate) fn emit_pack_signed_fast_decimal_value<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) {
+    let (signed_val, pack_neg) = hoisted_vals;
     let raw = state.ctx.raw();
     let store_w = dst_kind.stored_width();
     let zero = emit_uint256_const(Uint256::ZERO, store_w, block, prog_ctx, state, loc);
-    let final_neg = append_val(
+    let alg_neg = append_val(
         block,
         arith::cmpi(raw, CmpiPredicate::Slt, signed_val, zero, loc),
         prog_ctx.fallback_val,
@@ -2950,11 +3977,11 @@ pub(crate) fn emit_pack_signed_fast_decimal_value<'ctx, 'b, 'e: 'b>(
     );
     let mag_store = append_val(
         block,
-        arith::select(final_neg, neg_mag, signed_val, loc),
+        arith::select(alg_neg, neg_mag, signed_val, loc),
         prog_ctx.fallback_val,
     );
     emit_store_fast_decimal_value(
-        (mag_store, final_neg, signed_val),
+        (mag_store, pack_neg, signed_val),
         dst_kind,
         dst_ptr,
         block,
@@ -2964,7 +3991,7 @@ pub(crate) fn emit_pack_signed_fast_decimal_value<'ctx, 'b, 'e: 'b>(
     );
 }
 
-/// Recursively collects non-aliased scalar `PackedBcd` and `UnsignedAsciiZoned` loads inside `expr`.
+/// Recursively collects non-aliased scalar `PackedBcd`, `UnsignedAsciiZoned`, and `ZonedDisplay` loads inside `expr`.
 ///
 /// # Arguments
 ///
@@ -2990,6 +4017,7 @@ pub(crate) fn collect_fast_decimal_expr_loads<'a>(
                     kind,
                     FastDecimalLoadKind::PackedBcd { .. }
                         | FastDecimalLoadKind::UnsignedAsciiZoned { .. }
+                        | FastDecimalLoadKind::ZonedDisplay { .. }
                 )
             {
                 let _ = loads
@@ -3013,7 +4041,7 @@ pub(crate) fn collect_fast_decimal_expr_loads<'a>(
     }
 }
 
-/// Collects non-aliased scalar `PackedBcd` and `UnsignedAsciiZoned` loads and stores in `plan`.
+/// Collects non-aliased scalar `PackedBcd`, `UnsignedAsciiZoned`, and `ZonedDisplay` loads and stores in `plan`.
 ///
 /// # Arguments
 ///
@@ -3044,6 +4072,7 @@ pub(crate) fn collect_fast_decimal_plan_accesses<'a>(
             plan.dst_kind,
             FastDecimalStoreKind::PackedBcd { .. }
                 | FastDecimalStoreKind::UnsignedAsciiZoned { .. }
+                | FastDecimalStoreKind::ZonedDisplay { .. }
         )
     {
         let _ = stores.entry(plan.dst_place.item).or_insert((
@@ -3095,7 +4124,7 @@ pub(crate) fn emit_fast_decimal_arith<'ctx, 'b, 'e: 'b>(
 
     let (rounded_mag, true_neg, div_zero, proh_err, eval_w) =
         eval_and_round_plan_rhs(plan, bb_cache, block, prog_ctx, state, loc)?;
-    let (mag_store, final_neg, cap_ov, signed_store) = check_and_wrap_store_value(
+    let (mag_store, alg_neg, cap_ov, signed_store) = check_and_wrap_store_value(
         rounded_mag,
         true_neg,
         eval_w,
@@ -3106,6 +4135,16 @@ pub(crate) fn emit_fast_decimal_arith<'ctx, 'b, 'e: 'b>(
         loc,
     );
     let dst_view = lower_place_view(plan.dst_place, block, prog_ctx, state)?;
+    let final_neg = emit_resolve_store_pack_neg(
+        plan,
+        (rounded_mag, true_neg, eval_w),
+        alg_neg,
+        dst_view.ptr,
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
     let store_w = plan.dst_kind.stored_width();
     let can_cache_dst = plan.dst_place.subscripts.is_empty()
         && non_aliased.contains(&plan.dst_place.item)

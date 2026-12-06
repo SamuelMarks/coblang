@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 use coblang_common::{CoblangError, Result};
 
 use crate::domain::{
-    BenchmarkTimeoutMs, CompilerAvailabilityMode, MeasuredRunCount, O3SlowdownTolerancePct,
+    BenchmarkHostPlatform, BenchmarkTimeoutMs, CompilerAvailabilityMode, MeasuredRunCount,
+    MergeReportsCliArgs, O3SlowdownTolerancePct, ReleaseTagName, RequiredPlatformSet,
     TableUpdateMode, WarmupCount, parse_ratio_ceiling_str,
 };
 use crate::ports::{BenchmarkFsPort, BenchmarkProcessPort, ToolSearchEnv};
+use crate::report_io::execute_merge_reports;
 use crate::runner::{BenchmarkCliArgs, run_benchmark_suite};
 
 /// Parsed action requested from the `coblang-bench` CLI.
@@ -17,18 +19,23 @@ use crate::runner::{BenchmarkCliArgs, run_benchmark_suite};
 pub enum BenchmarkCliCommand {
     /// Display usage summary and exit `0`.
     Help,
-    /// Execute the benchmark suite with validated options.
+    /// Execute the benchmark suite (`run-suite` or default flags) with validated options.
     Execute(Box<BenchmarkCliArgs>),
+    /// Merge per-platform JSON benchmark reports into GitHub Release & CI summary Markdown (`merge-reports`).
+    MergeReports(Box<MergeReportsCliArgs>),
 }
 
 /// Returns the static `--help` usage banner for `coblang-bench`.
 #[must_use]
 pub const fn bench_usage_text() -> &'static str {
-    "Usage: coblang-bench [options]\n\
+    "Usage:\n\
+       coblang-bench [run-suite] [options]\n\
+       coblang-bench merge-reports --report <file>... [merge-options]\n\
      \n\
-     Compares coblang (-O2, -O3) against GnuCOBOL (cobc -O2) and GCC COBOL (gcobol -O2).\n\
+     Compares coblang (-O2, -O3) against GnuCOBOL (cobc -O2) and GCC COBOL (gcobol -O2),\n\
+     or aggregates multi-platform JSON reports into GitHub Release Markdown.\n\
      \n\
-     Options:\n\
+     Suite Options:\n\
        --suite-dir <dir>         Directory of .cob/.cbl workloads (default: benchmarks/suite)\n\
        --markdown-out <file>     BENCHMARKS.md path to update/check (default: BENCHMARKS.md)\n\
        --json-out <file>         Optional JSON summary output path\n\
@@ -44,11 +51,21 @@ pub const fn bench_usage_text() -> &'static str {
        --rt-lib-dir <dir>        Explicit COBLANG_RT_LIB_DIR path\n\
        --cobc-mode <mode>        cobc availability: auto|required|disabled (default: auto)\n\
        --gcobol-mode <mode>      gcobol availability: auto|required|disabled (default: auto)\n\
+       --platform <slug>         Override host platform slug (macos-aarch64|linux-x86_64|...)\n\
        --update-mode <mode>      Markdown mode: in-place|print-only|check (default: in-place)\n\
        --max-workload-ratio <R>  Fail if any active coblang/oracle workload ratio exceeds <R>\n\
+       --max-geomean-ratio <R>   Fail if suite geometric-mean coblang/oracle ratio exceeds <R>\n\
        --max-total-ratio <R>     Fail if total suite coblang/oracle ratio exceeds <R>\n\
        --require-o3-not-slower-than-o2-pct <P>\n\
                                  Fail if coblang -O3 exceeds coblang -O2 by more than <P>%\n\
+     \n\
+     Merge-Reports Options:\n\
+       --report <file>           Per-platform JSON report (repeatable, >= 1 required)\n\
+       --require-platforms <csv> Required platform slugs or `all-five`\n\
+       --tag <tag>               Release tag header (default: v0.0.2)\n\
+       --release-markdown-out <f> Write GitHub Release benchmark Markdown section\n\
+       --step-summary-out <file> Write CI $GITHUB_STEP_SUMMARY Markdown section\n\
+       --combined-json-out <f>   Write combined multi-platform JSON matrix bundle\n\
        -h, --help                Print this help text\n"
 }
 
@@ -130,10 +147,14 @@ enum ValuedBenchFlag {
     CobcMode,
     /// `--gcobol-mode <mode>`
     GcobolMode,
+    /// `--platform <slug>`
+    Platform,
     /// `--update-mode <mode>`
     UpdateMode,
     /// `--max-workload-ratio <f64>`
     MaxWorkloadRatio,
+    /// `--max-geomean-ratio <f64>`
+    MaxGeomeanRatio,
     /// `--max-total-ratio <f64>`
     MaxTotalRatio,
     /// `--require-o3-not-slower-than-o2-pct <f64>`
@@ -163,8 +184,10 @@ impl ValuedBenchFlag {
             "--rt-lib-dir" => Some(Self::RtLibDir),
             "--cobc-mode" => Some(Self::CobcMode),
             "--gcobol-mode" => Some(Self::GcobolMode),
+            "--platform" => Some(Self::Platform),
             "--update-mode" => Some(Self::UpdateMode),
             "--max-workload-ratio" => Some(Self::MaxWorkloadRatio),
+            "--max-geomean-ratio" => Some(Self::MaxGeomeanRatio),
             "--max-total-ratio" => Some(Self::MaxTotalRatio),
             "--require-o3-not-slower-than-o2-pct" => Some(Self::RequireO3NotSlowerThanO2Pct),
             _ => None,
@@ -221,9 +244,15 @@ fn apply_valued_flag(
         ValuedBenchFlag::GcobolMode => {
             cfg.gcobol_mode = CompilerAvailabilityMode::parse_token(val)?;
         }
+        ValuedBenchFlag::Platform => {
+            cfg.platform_override = Some(BenchmarkHostPlatform::parse_token(val)?);
+        }
         ValuedBenchFlag::UpdateMode => cfg.update_mode = TableUpdateMode::parse_token(val)?,
         ValuedBenchFlag::MaxWorkloadRatio => {
             cfg.max_workload_ratio = Some(parse_ratio_ceiling_str(val, raw_flag)?);
+        }
+        ValuedBenchFlag::MaxGeomeanRatio => {
+            cfg.max_geomean_ratio = Some(parse_ratio_ceiling_str(val, raw_flag)?);
         }
         ValuedBenchFlag::MaxTotalRatio => {
             cfg.max_total_ratio = Some(parse_ratio_ceiling_str(val, raw_flag)?);
@@ -233,6 +262,105 @@ fn apply_valued_flag(
         }
     }
     Ok(())
+}
+
+/// Known CLI option flags for `coblang-bench merge-reports` that require a following value argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValuedMergeFlag {
+    /// `--report <file>`
+    Report,
+    /// `--require-platforms <csv>`
+    RequirePlatforms,
+    /// `--tag <tag>`
+    Tag,
+    /// `--release-markdown-out <file>`
+    ReleaseMarkdownOut,
+    /// `--step-summary-out <file>`
+    StepSummaryOut,
+    /// `--combined-json-out <file>`
+    CombinedJsonOut,
+}
+
+impl ValuedMergeFlag {
+    /// Parses a `merge-reports` option flag token into a [`ValuedMergeFlag`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Candidate option flag string.
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "--report" => Some(Self::Report),
+            "--require-platforms" => Some(Self::RequirePlatforms),
+            "--tag" => Some(Self::Tag),
+            "--release-markdown-out" => Some(Self::ReleaseMarkdownOut),
+            "--step-summary-out" => Some(Self::StepSummaryOut),
+            "--combined-json-out" => Some(Self::CombinedJsonOut),
+            _ => None,
+        }
+    }
+}
+
+/// Parses `coblang-bench merge-reports` arguments after the `merge-reports` keyword.
+///
+/// # Arguments
+///
+/// * `args` - Arguments following `merge-reports`.
+/// * `cwd` - Working directory used to resolve relative paths.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidCli`] or [`CoblangError::InvalidDomainValue`] on invalid flags/values.
+fn parse_merge_reports_cli(args: &[String], cwd: &Path) -> Result<BenchmarkCliCommand> {
+    let mut cfg = MergeReportsCliArgs {
+        report_paths: Vec::new(),
+        required_platforms: RequiredPlatformSet::empty(),
+        tag: ReleaseTagName::new("v0.0.2")?,
+        release_markdown_out: None,
+        step_summary_out: None,
+        combined_json_out: None,
+    };
+
+    let mut idx: usize = 0;
+    while let Some(arg) = args.get(idx).map(String::as_str) {
+        if matches!(arg, "-h" | "--help" | "help") {
+            return Ok(BenchmarkCliCommand::Help);
+        }
+        let Some(flag) = ValuedMergeFlag::parse(arg) else {
+            return Err(CoblangError::InvalidCli {
+                message: format!("unknown merge-reports option `{arg}`"),
+            });
+        };
+        idx = idx.saturating_add(1);
+        let val = require_flag_value(args, idx, arg)?;
+        match flag {
+            ValuedMergeFlag::Report => {
+                cfg.report_paths.push(resolve_cli_path(cwd, val, arg)?);
+            }
+            ValuedMergeFlag::RequirePlatforms => {
+                cfg.required_platforms = RequiredPlatformSet::parse_csv(val)?;
+            }
+            ValuedMergeFlag::Tag => {
+                cfg.tag = ReleaseTagName::new(val)?;
+            }
+            ValuedMergeFlag::ReleaseMarkdownOut => {
+                cfg.release_markdown_out = Some(resolve_cli_path(cwd, val, arg)?);
+            }
+            ValuedMergeFlag::StepSummaryOut => {
+                cfg.step_summary_out = Some(resolve_cli_path(cwd, val, arg)?);
+            }
+            ValuedMergeFlag::CombinedJsonOut => {
+                cfg.combined_json_out = Some(resolve_cli_path(cwd, val, arg)?);
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+
+    if cfg.report_paths.is_empty() {
+        return Err(CoblangError::InvalidCli {
+            message: String::from("merge-reports requires at least one `--report <file>`"),
+        });
+    }
+    Ok(BenchmarkCliCommand::MergeReports(Box::new(cfg)))
 }
 
 /// Parses `coblang-bench` command-line arguments (excluding `argv[0]`).
@@ -246,6 +374,10 @@ fn apply_valued_flag(
 ///
 /// Returns [`CoblangError::InvalidCli`] or [`CoblangError::InvalidDomainValue`] on invalid flags/values.
 pub fn parse_benchmark_cli(args: &[String], cwd: &Path) -> Result<BenchmarkCliCommand> {
+    if args.first().map(String::as_str) == Some("merge-reports") {
+        return parse_merge_reports_cli(args.get(1..).unwrap_or(&[]), cwd);
+    }
+
     let mut cfg = BenchmarkCliArgs {
         suite_dir: cwd.join("benchmarks/suite"),
         markdown_out: cwd.join("BENCHMARKS.md"),
@@ -262,13 +394,15 @@ pub fn parse_benchmark_cli(args: &[String], cwd: &Path) -> Result<BenchmarkCliCo
         rt_lib_dir: None,
         cobc_mode: CompilerAvailabilityMode::AutoDetect,
         gcobol_mode: CompilerAvailabilityMode::AutoDetect,
+        platform_override: None,
         update_mode: TableUpdateMode::UpdateInPlace,
         max_workload_ratio: None,
+        max_geomean_ratio: None,
         max_total_ratio: None,
         o3_vs_o2_tolerance: None,
     };
 
-    let mut idx: usize = 0;
+    let mut idx: usize = usize::from(args.first().map(String::as_str) == Some("run-suite"));
     while let Some(arg) = args.get(idx).map(String::as_str) {
         if matches!(arg, "-h" | "--help" | "help") {
             return Ok(BenchmarkCliCommand::Help);
@@ -329,12 +463,31 @@ pub fn run_bench_cli<W1: Write, W2: Write>(
                 Ok(report) => {
                     let _ = writeln!(
                         stdout,
-                        "coblang-bench: completed {} workload(s) ({} vs {} & {})\n\n{}",
+                        "coblang-bench: completed {} workload(s) on {} ({} vs {} & {})\n\n{}",
                         report.rows.len(),
+                        report.platform.display_name(),
                         report.coblang_version,
                         report.cobc_header,
                         report.gcobol_header,
                         report.rendered_table
+                    );
+                    0
+                }
+                Err(err) => {
+                    let _ = writeln!(stderr, "coblang-bench: {err}");
+                    1
+                }
+            }
+        }
+        BenchmarkCliCommand::MergeReports(merge_args) => {
+            match execute_merge_reports(&merge_args, fs) {
+                Ok(merged) => {
+                    let _ = writeln!(
+                        stdout,
+                        "coblang-bench: merged {} platform report(s) for {}\n\n{}",
+                        merged.reports.len(),
+                        merged.tag.as_str(),
+                        merged.release_markdown
                     );
                     0
                 }

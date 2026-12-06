@@ -1,0 +1,105 @@
+*> SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+*> Clean-room benchmark 12: Procedural SORT (INPUT/OUTPUT PROCEDURE) on 3 composite keys.
+IDENTIFICATION DIVISION.
+PROGRAM-ID. BENCH12.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT WORK-FILE ASSIGN TO "bench12_sort.tmp".
+DATA DIVISION.
+FILE SECTION.
+SD WORK-FILE.
+01 SRT-REC.
+    05 SRT-REGION     PIC X(4).
+    05 SRT-AMT        PIC S9(9)V99 COMP-3.
+    05 SRT-SEQ        PIC 9(8) COMP-5.
+    05 SRT-TAG        PIC X(6).
+WORKING-STORAGE SECTION.
+01 WS-ITER            PIC 9(8) COMP-5 VALUE 0.
+01 WS-LIMIT           PIC 9(8) COMP-5 VALUE 25000.
+01 WS-REG-IDX         PIC 9(4) COMP-5 VALUE 0.
+01 WS-EOF             PIC 9 VALUE 0.
+01 WS-FIRST           PIC 9 VALUE 1.
+01 WS-PREV-REGION     PIC X(4) VALUE LOW-VALUES.
+01 WS-PREV-AMT        PIC S9(9)V99 COMP-3 VALUE 0.
+01 WS-PREV-SEQ        PIC 9(8) COMP-5 VALUE 0.
+01 WS-RET-COUNT       PIC 9(8) COMP-5 VALUE 0.
+01 WS-ORDER-ERRS      PIC 9(8) COMP-5 VALUE 0.
+01 WS-NET-SUM         PIC S9(13)V99 COMP-3 VALUE 0.
+01 WS-OUT-COUNT       PIC 9(8) VALUE 0.
+01 WS-OUT-SUM         PIC +9(13).99.
+01 WS-OUT-ERRS        PIC 9(6) VALUE 0.
+PROCEDURE DIVISION.
+MAIN-PARA.
+    SORT WORK-FILE
+        ON ASCENDING KEY SRT-REGION
+        ON DESCENDING KEY SRT-AMT
+        ON ASCENDING KEY SRT-SEQ
+        INPUT PROCEDURE IS GEN-RECORDS
+        OUTPUT PROCEDURE IS CHECK-RECORDS
+
+    MOVE WS-RET-COUNT TO WS-OUT-COUNT
+    MOVE WS-NET-SUM TO WS-OUT-SUM
+    MOVE WS-ORDER-ERRS TO WS-OUT-ERRS
+    DISPLAY "BENCH12=" WS-OUT-COUNT "/" WS-OUT-SUM "/" WS-OUT-ERRS
+    STOP RUN.
+
+GEN-RECORDS SECTION.
+GEN-LOOP.
+    PERFORM VARYING WS-ITER FROM 1 BY 1 UNTIL WS-ITER > WS-LIMIT
+        COMPUTE WS-REG-IDX = FUNCTION MOD(WS-ITER * 13, 8)
+        EVALUATE WS-REG-IDX
+            WHEN 0 MOVE "APAC" TO SRT-REGION
+            WHEN 1 MOVE "EMEA" TO SRT-REGION
+            WHEN 2 MOVE "LATM" TO SRT-REGION
+            WHEN 3 MOVE "NA01" TO SRT-REGION
+            WHEN 4 MOVE "NA02" TO SRT-REGION
+            WHEN 5 MOVE "NORD" TO SRT-REGION
+            WHEN 6 MOVE "UKIE" TO SRT-REGION
+            WHEN OTHER MOVE "ZAF1" TO SRT-REGION
+        END-EVALUATE
+        COMPUTE SRT-AMT =
+            (FUNCTION MOD(WS-ITER * 7919, 5000) - 2000) * 1.25
+        COMPUTE SRT-SEQ = WS-LIMIT + 1 - WS-ITER
+        MOVE "BATCH9" TO SRT-TAG
+        RELEASE SRT-REC
+    END-PERFORM.
+GEN-EXIT.
+    EXIT.
+
+CHECK-RECORDS SECTION.
+CHECK-LOOP.
+    MOVE 0 TO WS-EOF
+    MOVE 1 TO WS-FIRST
+    PERFORM UNTIL WS-EOF = 1
+        RETURN WORK-FILE RECORD
+            AT END
+                MOVE 1 TO WS-EOF
+            NOT AT END
+                ADD 1 TO WS-RET-COUNT
+                ADD SRT-AMT TO WS-NET-SUM
+                IF WS-FIRST = 1
+                    MOVE 0 TO WS-FIRST
+                ELSE
+                    IF SRT-REGION < WS-PREV-REGION
+                        ADD 1 TO WS-ORDER-ERRS
+                    ELSE
+                        IF SRT-REGION = WS-PREV-REGION
+                            IF SRT-AMT > WS-PREV-AMT
+                                ADD 1 TO WS-ORDER-ERRS
+                            ELSE
+                                IF SRT-AMT = WS-PREV-AMT
+                                    AND SRT-SEQ < WS-PREV-SEQ
+                                    ADD 1 TO WS-ORDER-ERRS
+                                END-IF
+                            END-IF
+                        END-IF
+                    END-IF
+                END-IF
+                MOVE SRT-REGION TO WS-PREV-REGION
+                MOVE SRT-AMT TO WS-PREV-AMT
+                MOVE SRT-SEQ TO WS-PREV-SEQ
+        END-RETURN
+    END-PERFORM.
+CHECK-EXIT.
+    EXIT.

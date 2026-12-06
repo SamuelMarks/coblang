@@ -5,14 +5,15 @@ use std::path::{Path, PathBuf};
 use coblang_common::{CoblangError, Result, SpeedupRatioCeiling, TargetOsFamily};
 
 use crate::domain::{
-    BenchmarkSuiteReport, BenchmarkTimeoutMs, BenchmarkWorkloadRow, ByteSize, CoblangOptSlot,
-    CompilerAvailabilityMode, CompilerModeMetrics, GnuOracleKind, MeasuredRunCount, Microseconds,
-    O3SlowdownTolerancePct, OracleSlotState, SampleStats, TableUpdateMode, WarmupCount,
-    WorkloadStem,
+    BenchmarkHostPlatform, BenchmarkSuiteReport, BenchmarkTimeoutMs, BenchmarkWorkloadRow,
+    ByteSize, CoblangOptSlot, CompilerAvailabilityMode, CompilerModeMetrics, GeometricMeanStats,
+    GnuOracleKind, MeasuredRunCount, Microseconds, O3SlowdownTolerancePct, OracleSlotState,
+    RunnerHardwareMetadata, SampleStats, TableUpdateMode, WarmupCount, WorkloadStem,
 };
 use crate::hyperfine_json::parse_hyperfine_json;
 use crate::markdown::{
-    render_benchmark_json, render_benchmark_table, upsert_benchmark_table_in_markdown,
+    BenchmarkTableMeta, render_benchmark_json, render_benchmark_table_with_meta,
+    upsert_benchmark_table_in_markdown,
 };
 use crate::ports::{
     BenchCommandSpec, BenchmarkFsPort, BenchmarkProcessPort, ProcessTimeoutState, ToolSearchEnv,
@@ -51,10 +52,14 @@ pub struct BenchmarkCliArgs {
     pub cobc_mode: CompilerAvailabilityMode,
     /// Availability policy for `GCC COBOL` (`gcobol`).
     pub gcobol_mode: CompilerAvailabilityMode,
+    /// Optional explicit host platform override (`--platform`).
+    pub platform_override: Option<BenchmarkHostPlatform>,
     /// Policy governing how `markdown_out` is updated or checked.
     pub update_mode: TableUpdateMode,
     /// Optional per-workload `coblang / oracle` execution ratio ceiling (`--max-workload-ratio`).
     pub max_workload_ratio: Option<SpeedupRatioCeiling>,
+    /// Optional suite-wide geometric-mean `coblang / oracle` execution ratio ceiling (`--max-geomean-ratio`).
+    pub max_geomean_ratio: Option<SpeedupRatioCeiling>,
     /// Optional suite-wide total `coblang / oracle` execution ratio ceiling (`--max-total-ratio`).
     pub max_total_ratio: Option<SpeedupRatioCeiling>,
     /// Optional tolerance ceiling for `coblang -O3` vs `coblang -O2` (`--require-o3-not-slower-than-o2-pct`).
@@ -96,6 +101,8 @@ enum ProbedOracleSlot<'a> {
     Active {
         /// Verified compiler binary path.
         bin_path: &'a Path,
+        /// Isolated per-compiler slot sandbox directory.
+        slot_dir: PathBuf,
         /// Compiler CLI arguments used for `hyperfine` warm compile timing.
         compile_args: Vec<String>,
         /// Measured compiled binary size in bytes.
@@ -120,12 +127,30 @@ struct SuiteExecContext<'a> {
     cobc: ResolvedOracle,
     /// Resolved `GCC COBOL` (`gcobol`) state.
     gcobol: ResolvedOracle,
-    /// Sanitized subprocess environment variables.
+    /// Sanitized subprocess environment variables for `coblang` (`-O2` / `-O3`).
     subproc_env: Vec<(String, String)>,
+    /// Isolated subprocess environment variables for `GnuCOBOL` (`cobc`).
+    cobc_env: Vec<(String, String)>,
+    /// Isolated subprocess environment variables for `GCC COBOL` (`gcobol`).
+    gcobol_env: Vec<(String, String)>,
     /// Filesystem boundary port.
     fs: &'a dyn BenchmarkFsPort,
     /// Process execution boundary port.
     runner: &'a dyn BenchmarkProcessPort,
+}
+
+impl SuiteExecContext<'_> {
+    /// Returns the isolated subprocess environment vector corresponding to `kind`.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - Target [`GnuOracleKind`].
+    fn oracle_env(&self, kind: GnuOracleKind) -> &[(String, String)] {
+        match kind {
+            GnuOracleKind::Cobc => &self.cobc_env,
+            GnuOracleKind::Gcobol => &self.gcobol_env,
+        }
+    }
 }
 
 /// Quotes `token` for safe single-word interpolation inside a POSIX shell command string.
@@ -269,53 +294,63 @@ fn calibrate_compiler_version(
     Ok(summarize_version_banner(role, &stdout))
 }
 
-/// Resolves and calibrates one GNU COBOL compiler (`cobc` or `gcobol`) according to `mode`.
+/// Request bundle for resolving and calibrating a single GNU COBOL oracle binary.
+struct OracleResolveRequest<'a> {
+    /// Which GNU COBOL compiler (`cobc` or `gcobol`) is being resolved.
+    kind: GnuOracleKind,
+    /// Availability policy (`AutoDetect`, `Required`, or `Disabled`).
+    mode: CompilerAvailabilityMode,
+    /// Optional explicit CLI binary override (`--cobc-bin` / `--gcobol-bin`).
+    explicit: Option<&'a Path>,
+    /// Working directory used during `--version` calibration.
+    cwd: &'a Path,
+    /// Isolated subprocess environment for `kind`.
+    oracle_env: &'a [(String, String)],
+}
+
+/// Resolves and calibrates one GNU COBOL oracle compiler (`cobc` or `gcobol`) according to `req`.
 ///
 /// # Arguments
 ///
-/// * `kind` - Which GNU COBOL compiler to resolve.
-/// * `mode` - Availability policy (`AutoDetect`, `Required`, or `Disabled`).
-/// * `explicit` - Optional user-supplied binary override path.
-/// * `cwd` - Working directory for `--version` calibration.
-/// * `subproc_env` - Sanitized subprocess environment.
-/// * `env` - [`ToolSearchEnv`] search paths.
+/// * `req` - [`OracleResolveRequest`] specifying `kind`, `mode`, `explicit`, `cwd`, and `oracle_env`.
+/// * `env` - [`ToolSearchEnv`] binary search context.
 /// * `fs` - [`BenchmarkFsPort`] implementation.
 /// * `runner` - [`BenchmarkProcessPort`] implementation.
 ///
 /// # Errors
 ///
-/// Returns [`CoblangError::BenchmarkToolMissing`] if `Required` (or `explicit` is given) and lookup/calibration fails.
-#[allow(clippy::too_many_arguments)]
+/// Returns [`CoblangError::BenchmarkToolMissing`] if `Required` (or an explicit/env override is given) and lookup/calibration fails.
 fn resolve_gnu_oracle(
-    kind: GnuOracleKind,
-    mode: CompilerAvailabilityMode,
-    explicit: Option<&Path>,
-    cwd: &Path,
-    subproc_env: &[(String, String)],
+    req: &OracleResolveRequest<'_>,
     env: &ToolSearchEnv,
     fs: &dyn BenchmarkFsPort,
     runner: &dyn BenchmarkProcessPort,
 ) -> Result<ResolvedOracle> {
-    let name = kind.binary_name();
-    match mode {
+    let name = req.kind.binary_name();
+    let effective_override = env.resolve_oracle_override_for_os(
+        req.kind.override_env_var(),
+        req.explicit,
+        crate::HOST_OS_FAMILY,
+    );
+    match req.mode {
         CompilerAvailabilityMode::Disabled => Ok(ResolvedOracle::Inactive {
             reason: String::from("disabled"),
             header_label: format!("{name} disabled"),
         }),
         CompilerAvailabilityMode::Required => {
-            let bin_path = env.resolve_binary(name, name, explicit, fs)?;
+            let bin_path = env.resolve_binary(name, name, effective_override.as_deref(), fs)?;
             let header_label =
-                calibrate_compiler_version(name, &bin_path, cwd, subproc_env, runner)?;
+                calibrate_compiler_version(name, &bin_path, req.cwd, req.oracle_env, runner)?;
             Ok(ResolvedOracle::Active {
                 bin_path,
                 header_label,
             })
         }
         CompilerAvailabilityMode::AutoDetect => {
-            if explicit.is_some() {
-                let bin_path = env.resolve_binary(name, name, explicit, fs)?;
+            if effective_override.is_some() {
+                let bin_path = env.resolve_binary(name, name, effective_override.as_deref(), fs)?;
                 let header_label =
-                    calibrate_compiler_version(name, &bin_path, cwd, subproc_env, runner)?;
+                    calibrate_compiler_version(name, &bin_path, req.cwd, req.oracle_env, runner)?;
                 return Ok(ResolvedOracle::Active {
                     bin_path,
                     header_label,
@@ -328,7 +363,7 @@ fn resolve_gnu_oracle(
                 });
             };
             let header_label =
-                calibrate_compiler_version(name, &bin_path, cwd, subproc_env, runner)?;
+                calibrate_compiler_version(name, &bin_path, req.cwd, req.oracle_env, runner)?;
             Ok(ResolvedOracle::Active {
                 bin_path,
                 header_label,
@@ -389,6 +424,7 @@ pub fn build_subprocess_env_for_os(
         "LIBRARY_PATH",
         "LD_LIBRARY_PATH",
         "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
         "CC",
         "CFLAGS",
         "SystemRoot",
@@ -431,7 +467,92 @@ pub fn build_subprocess_env_for_os(
     pairs
 }
 
+/// Prepends `prefix` onto a separator-delimited environment entry `key` inside `pairs` (or inserts it if absent).
+///
+/// # Arguments
+///
+/// * `pairs` - Mutable `(KEY, VALUE)` environment vector.
+/// * `key` - Environment variable name (`"PATH"` or `"LD_LIBRARY_PATH"`).
+/// * `prefix` - Directory list to prepend.
+/// * `sep` - OS path list separator (`';'` on Windows, `':'` on Unix).
+fn prepend_env_list_var(pairs: &mut Vec<(String, String)>, key: &str, prefix: &str, sep: char) {
+    if let Some((_, val)) = pairs.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+        *val = format!("{prefix}{sep}{val}");
+    } else {
+        pairs.push((key.to_owned(), prefix.to_owned()));
+    }
+}
+
+/// Builds an isolated per-oracle subprocess environment extending `base_env` with `cobc` or `gcobol`
+/// compiler/runtime paths without polluting `coblang`'s MSVC `link.exe` or LLVM toolchain environment.
+///
+/// # Arguments
+///
+/// * `base_env` - Sanitized base environment created by [`build_subprocess_env_for_os`].
+/// * `kind` - Target [`GnuOracleKind`] (`Cobc` or `Gcobol`).
+/// * `env` - Ambient [`ToolSearchEnv`].
+/// * `host_os` - Target [`TargetOsFamily`].
+#[must_use]
+pub fn build_oracle_subprocess_env_for_os(
+    base_env: &[(String, String)],
+    kind: GnuOracleKind,
+    env: &ToolSearchEnv,
+    host_os: TargetOsFamily,
+) -> Vec<(String, String)> {
+    let mut pairs = base_env.to_vec();
+    let path_sep = if host_os == TargetOsFamily::Windows {
+        ';'
+    } else {
+        ':'
+    };
+
+    match kind {
+        GnuOracleKind::Cobc => {
+            if let Some(extra_path) = env
+                .get_env_for_os("COBC_EXTRA_PATH", host_os)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                prepend_env_list_var(&mut pairs, "PATH", extra_path, path_sep);
+            }
+            for cob_key in [
+                "COB_CONFIG_DIR",
+                "COB_COPY_DIR",
+                "COB_LIBRARY_PATH",
+                "COB_CFLAGS",
+                "COB_LDFLAGS",
+                "COB_CC",
+            ] {
+                if let Some(val) = env.get_env_for_os(cob_key, host_os) {
+                    pairs.push((String::from(cob_key), val.to_owned()));
+                }
+            }
+        }
+        GnuOracleKind::Gcobol => {
+            if let Some(extra_path) = env
+                .get_env_for_os("GCOBOL_EXTRA_PATH", host_os)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                prepend_env_list_var(&mut pairs, "PATH", extra_path, path_sep);
+            }
+            if let Some(extra_ld) = env
+                .get_env_for_os("GCOBOL_LD_LIBRARY_PATH", host_os)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                prepend_env_list_var(&mut pairs, "LD_LIBRARY_PATH", extra_ld, ':');
+            }
+        }
+    }
+    pairs
+}
+
 /// Formats the relative sandbox execution command passed to `hyperfine --shell=none` for `host_os`.
+///
+/// `hyperfine --shell=none` splits command strings via POSIX `shell_words::split` on both Unix and
+/// Windows, so Windows `.\<exe>` relative paths must be single-quoted via [`shell_quote_posix`] to
+/// preserve the literal backslash separator.
 ///
 /// # Arguments
 ///
@@ -440,9 +561,9 @@ pub fn build_subprocess_env_for_os(
 #[must_use]
 pub fn format_sandbox_run_command(exe_name: &str, host_os: TargetOsFamily) -> String {
     if host_os == TargetOsFamily::Windows {
-        format!(".\\{exe_name}")
+        shell_quote_posix(&format!(".\\{exe_name}"))
     } else {
-        format!("./{exe_name}")
+        shell_quote_posix(&format!("./{exe_name}"))
     }
 }
 
@@ -493,6 +614,7 @@ fn collect_suite_workloads(
 /// * `compile_args` - Compiler CLI arguments producing `exe_name`.
 /// * `exe_name` - Output binary filename inside `sandbox`.
 /// * `sandbox` - Per-workload scratch directory.
+/// * `slot_env` - Isolated environment vector exported to compile and probe subprocesses.
 /// * `ctx` - Suite execution context.
 ///
 /// # Errors
@@ -503,13 +625,14 @@ fn compile_and_probe_once(
     compile_args: Vec<String>,
     exe_name: &str,
     sandbox: &Path,
+    slot_env: &[(String, String)],
     ctx: &SuiteExecContext<'_>,
 ) -> Result<(String, ByteSize)> {
     let compile_spec = BenchCommandSpec {
         program: compiler_bin.to_path_buf(),
         args: compile_args,
         cwd: sandbox.to_path_buf(),
-        env: ctx.subproc_env.clone(),
+        env: slot_env.to_vec(),
         timeout: ctx.args.timeout,
     };
     let _ = run_checked_stdout(&compile_spec, exe_name, ctx.runner)?;
@@ -522,7 +645,7 @@ fn compile_and_probe_once(
         program: exe_path,
         args: Vec::new(),
         cwd: sandbox.to_path_buf(),
-        env: ctx.subproc_env.clone(),
+        env: slot_env.to_vec(),
         timeout: ctx.args.timeout,
     };
     let stdout = run_checked_stdout(&run_spec, exe_name, ctx.runner)?;
@@ -536,6 +659,7 @@ fn compile_and_probe_once(
 /// * `json_name` - Output JSON filename inside `sandbox`.
 /// * `command_str` - Shell command string timed by `hyperfine`.
 /// * `sandbox` - Per-workload scratch directory.
+/// * `slot_env` - Isolated environment vector exported to `hyperfine`.
 /// * `ctx` - Suite execution context.
 ///
 /// # Errors
@@ -545,6 +669,7 @@ fn measure_with_hyperfine(
     json_name: &str,
     command_str: &str,
     sandbox: &Path,
+    slot_env: &[(String, String)],
     ctx: &SuiteExecContext<'_>,
 ) -> Result<SampleStats> {
     let json_path = sandbox.join(json_name);
@@ -561,7 +686,7 @@ fn measure_with_hyperfine(
             command_str.to_owned(),
         ],
         cwd: sandbox.to_path_buf(),
-        env: ctx.subproc_env.clone(),
+        env: slot_env.to_vec(),
         timeout: ctx.args.timeout,
     };
     let _ = run_checked_stdout(&spec, json_name, ctx.runner)?;
@@ -569,42 +694,100 @@ fn measure_with_hyperfine(
     parse_hyperfine_json(&json_path.display().to_string(), &raw_json)
 }
 
-/// Measures warm compilation and native execution via `hyperfine` for a compiler slot.
+/// Specification for timing warm compilation and native execution of one compiler slot.
+struct SlotMeasureSpec<'a> {
+    /// Compiler executable path.
+    compiler_bin: &'a Path,
+    /// Compiler arguments used for warm compilation timing.
+    compile_args: &'a [String],
+    /// Compiled executable filename inside `sandbox`.
+    exe_name: &'a str,
+    /// JSON export filename for compilation timing.
+    compile_json: &'a str,
+    /// JSON export filename for execution timing.
+    run_json: &'a str,
+    /// Previously recorded native executable size.
+    binary_size: ByteSize,
+    /// Isolated per-slot scratch directory.
+    sandbox: &'a Path,
+    /// Isolated environment vector exported to `hyperfine`.
+    slot_env: &'a [(String, String)],
+}
+
+/// Measures warm compilation and native execution via `hyperfine` for `spec`.
 ///
 /// # Arguments
 ///
-/// * `compiler_bin` - Compiler executable path.
-/// * `compile_args` - Compiler arguments used for warm compilation timing.
-/// * `exe_name` - Compiled executable filename inside `sandbox`.
-/// * `compile_json` - JSON export filename for compilation timing.
-/// * `run_json` - JSON export filename for execution timing.
-/// * `binary_size` - Previously recorded native executable size.
-/// * `sandbox` - Per-workload scratch directory.
+/// * `spec` - [`SlotMeasureSpec`] describing compiler arguments, artifact names, and sandbox.
 /// * `ctx` - Suite execution context.
 ///
 /// # Errors
 ///
 /// Propagates `hyperfine` execution or JSON telemetry errors.
-#[allow(clippy::too_many_arguments)]
 fn measure_compiler_slot(
-    compiler_bin: &Path,
-    compile_args: &[String],
-    exe_name: &str,
-    compile_json: &str,
-    run_json: &str,
-    binary_size: ByteSize,
-    sandbox: &Path,
+    spec: &SlotMeasureSpec<'_>,
     ctx: &SuiteExecContext<'_>,
 ) -> Result<CompilerModeMetrics> {
-    let compile_cmd = format_hyperfine_command(compiler_bin, compile_args);
-    let compile_stats = measure_with_hyperfine(compile_json, &compile_cmd, sandbox, ctx)?;
-    let run_cmd = format_sandbox_run_command(exe_name, crate::HOST_OS_FAMILY);
-    let run_stats = measure_with_hyperfine(run_json, &run_cmd, sandbox, ctx)?;
+    let compile_cmd = format_hyperfine_command(spec.compiler_bin, spec.compile_args);
+    let compile_stats = measure_with_hyperfine(
+        spec.compile_json,
+        &compile_cmd,
+        spec.sandbox,
+        spec.slot_env,
+        ctx,
+    )?;
+    let run_cmd = format_sandbox_run_command(spec.exe_name, crate::HOST_OS_FAMILY);
+    let run_stats =
+        measure_with_hyperfine(spec.run_json, &run_cmd, spec.sandbox, spec.slot_env, ctx)?;
     Ok(CompilerModeMetrics {
         compile: compile_stats,
         execution: run_stats,
-        binary_size,
+        binary_size: spec.binary_size,
     })
+}
+
+/// Creates an isolated per-compiler slot directory under `sandbox` and stages `staged_cob`.
+///
+/// Isolating each compiler slot prevents binary-incompatible runtime sidecar files (such as
+/// `COBLISAM` vs. Berkeley DB / LMDB / `libgcobol` `ORGANIZATION IS INDEXED` tables) from
+/// colliding across compilers during differential parity probing and `hyperfine` runs.
+///
+/// # Arguments
+///
+/// * `sandbox` - Per-workload root scratch directory.
+/// * `subdir_name` - Slot subdirectory name (`"slot_coblang_o2"`, `"slot_cobc"`, etc.).
+/// * `staged_cob` - Staged COBOL source filename (`"workload.cob"`).
+/// * `src_bytes` - Raw workload source bytes.
+/// * `fs` - [`BenchmarkFsPort`] implementation.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if directory creation or source staging fails.
+fn stage_slot_sandbox(
+    sandbox: &Path,
+    subdir_name: &str,
+    staged_cob: &str,
+    src_bytes: &[u8],
+    fs: &dyn BenchmarkFsPort,
+) -> Result<PathBuf> {
+    let slot_dir = sandbox.join(subdir_name);
+    fs.create_dir_all(&slot_dir)?;
+    fs.write_bytes(&slot_dir.join(staged_cob), src_bytes)?;
+    Ok(slot_dir)
+}
+
+/// Workload source and reference output bundle passed to [`probe_gnu_oracle_slot`].
+struct OracleProbeInput<'a> {
+    /// Staged `.cob` filename inside each slot sandbox.
+    staged_cob: &'a str,
+    /// Raw workload source bytes staged when `resolved` is active.
+    src_bytes: &'a [u8],
+    /// Reference `stdout` produced by `coblang -O2`.
+    expected_stdout: &'a str,
+    /// Workload stem for parity-error reporting.
+    stem: &'a WorkloadStem,
+    /// Per-workload root scratch directory.
+    sandbox: &'a Path,
 }
 
 /// Runs a single-shot compile + stdout parity probe for one GNU COBOL oracle slot.
@@ -613,10 +796,7 @@ fn measure_compiler_slot(
 ///
 /// * `kind` - Which GNU COBOL compiler (`cobc` or `gcobol`) is being probed.
 /// * `resolved` - Calibrated active or inactive state for `kind`.
-/// * `staged_cob` - Staged `.cob` filename inside `sandbox`.
-/// * `expected_stdout` - Reference `stdout` produced by `coblang -O2`.
-/// * `stem` - Workload stem for parity-error reporting.
-/// * `sandbox` - Per-workload scratch directory.
+/// * `input` - Staged source bytes, reference stdout, and root sandbox directory.
 /// * `ctx` - Suite execution context.
 ///
 /// # Errors
@@ -625,35 +805,41 @@ fn measure_compiler_slot(
 fn probe_gnu_oracle_slot<'a>(
     kind: GnuOracleKind,
     resolved: &'a ResolvedOracle,
-    staged_cob: &str,
-    expected_stdout: &str,
-    stem: &WorkloadStem,
-    sandbox: &Path,
+    input: &OracleProbeInput<'_>,
     ctx: &SuiteExecContext<'_>,
 ) -> Result<ProbedOracleSlot<'a>> {
     match resolved {
         ResolvedOracle::Active { bin_path, .. } => {
-            let compile_args = kind.compile_args(staged_cob);
+            let slot_dir = stage_slot_sandbox(
+                input.sandbox,
+                kind.sandbox_subdir_name(),
+                input.staged_cob,
+                input.src_bytes,
+                ctx.fs,
+            )?;
+            let compile_args = kind.compile_args(input.staged_cob);
             let (out, binary_size) = compile_and_probe_once(
                 bin_path,
                 compile_args.clone(),
                 kind.exe_name(),
-                sandbox,
+                &slot_dir,
+                ctx.oracle_env(kind),
                 ctx,
             )?;
-            if out != expected_stdout {
+            if out != input.expected_stdout {
                 return Err(CoblangError::BenchmarkParityMismatch {
-                    workload: stem.as_str().to_owned(),
+                    workload: input.stem.as_str().to_owned(),
                     details: format!(
                         "{} stdout `{}` != coblang stdout `{}`",
                         kind.binary_name(),
                         out.trim(),
-                        expected_stdout.trim()
+                        input.expected_stdout.trim()
                     ),
                 });
             }
             Ok(ProbedOracleSlot::Active {
                 bin_path,
+                slot_dir,
                 compile_args,
                 binary_size,
             })
@@ -668,7 +854,6 @@ fn probe_gnu_oracle_slot<'a>(
 ///
 /// * `kind` - Which GNU COBOL compiler is being measured.
 /// * `probed` - Previously parity-verified [`ProbedOracleSlot`].
-/// * `sandbox` - Per-workload scratch directory.
 /// * `ctx` - Suite execution context.
 ///
 /// # Errors
@@ -677,22 +862,25 @@ fn probe_gnu_oracle_slot<'a>(
 fn finish_gnu_oracle_slot(
     kind: GnuOracleKind,
     probed: &ProbedOracleSlot<'_>,
-    sandbox: &Path,
     ctx: &SuiteExecContext<'_>,
 ) -> Result<OracleSlotState> {
     match probed {
         ProbedOracleSlot::Active {
             bin_path,
+            slot_dir,
             compile_args,
             binary_size,
         } => Ok(OracleSlotState::Measured(measure_compiler_slot(
-            bin_path,
-            compile_args,
-            kind.exe_name(),
-            kind.compile_json_name(),
-            kind.run_json_name(),
-            *binary_size,
-            sandbox,
+            &SlotMeasureSpec {
+                compiler_bin: bin_path,
+                compile_args,
+                exe_name: kind.exe_name(),
+                compile_json: kind.compile_json_name(),
+                run_json: kind.run_json_name(),
+                binary_size: *binary_size,
+                sandbox: slot_dir,
+                slot_env: ctx.oracle_env(kind),
+            },
             ctx,
         )?)),
         ProbedOracleSlot::Inactive { reason } => Ok(OracleSlotState::Unavailable {
@@ -722,23 +910,38 @@ fn benchmark_single_workload(
 
     let staged_cob = String::from("workload.cob");
     let src_bytes = ctx.fs.read_bytes(source_path)?;
-    ctx.fs.write_bytes(&sandbox.join(&staged_cob), &src_bytes)?;
 
+    let o2_dir = stage_slot_sandbox(
+        &sandbox,
+        CoblangOptSlot::O2.sandbox_subdir_name(),
+        &staged_cob,
+        &src_bytes,
+        ctx.fs,
+    )?;
     let o2_args = CoblangOptSlot::O2.compile_args(&staged_cob);
     let (o2_out, o2_size) = compile_and_probe_once(
         &ctx.coblang_bin,
         o2_args.clone(),
         CoblangOptSlot::O2.exe_name(),
-        &sandbox,
+        &o2_dir,
+        &ctx.subproc_env,
         ctx,
     )?;
 
+    let o3_dir = stage_slot_sandbox(
+        &sandbox,
+        CoblangOptSlot::O3.sandbox_subdir_name(),
+        &staged_cob,
+        &src_bytes,
+        ctx.fs,
+    )?;
     let o3_args = CoblangOptSlot::O3.compile_args(&staged_cob);
     let (o3_out, o3_size) = compile_and_probe_once(
         &ctx.coblang_bin,
         o3_args.clone(),
         CoblangOptSlot::O3.exe_name(),
-        &sandbox,
+        &o3_dir,
+        &ctx.subproc_env,
         ctx,
     )?;
 
@@ -753,46 +956,43 @@ fn benchmark_single_workload(
         });
     }
 
-    let cobc_probe = probe_gnu_oracle_slot(
-        GnuOracleKind::Cobc,
-        &ctx.cobc,
-        &staged_cob,
-        &o2_out,
+    let probe_input = OracleProbeInput {
+        staged_cob: &staged_cob,
+        src_bytes: &src_bytes,
+        expected_stdout: &o2_out,
         stem,
-        &sandbox,
-        ctx,
-    )?;
-    let gcob_probe = probe_gnu_oracle_slot(
-        GnuOracleKind::Gcobol,
-        &ctx.gcobol,
-        &staged_cob,
-        &o2_out,
-        stem,
-        &sandbox,
-        ctx,
-    )?;
+        sandbox: &sandbox,
+    };
+    let cobc_probe = probe_gnu_oracle_slot(GnuOracleKind::Cobc, &ctx.cobc, &probe_input, ctx)?;
+    let gcob_probe = probe_gnu_oracle_slot(GnuOracleKind::Gcobol, &ctx.gcobol, &probe_input, ctx)?;
 
-    let cobc_state = finish_gnu_oracle_slot(GnuOracleKind::Cobc, &cobc_probe, &sandbox, ctx)?;
-    let gcobol_state = finish_gnu_oracle_slot(GnuOracleKind::Gcobol, &gcob_probe, &sandbox, ctx)?;
+    let cobc_state = finish_gnu_oracle_slot(GnuOracleKind::Cobc, &cobc_probe, ctx)?;
+    let gcobol_state = finish_gnu_oracle_slot(GnuOracleKind::Gcobol, &gcob_probe, ctx)?;
 
     let coblang_o2 = measure_compiler_slot(
-        &ctx.coblang_bin,
-        &o2_args,
-        CoblangOptSlot::O2.exe_name(),
-        CoblangOptSlot::O2.compile_json_name(),
-        CoblangOptSlot::O2.run_json_name(),
-        o2_size,
-        &sandbox,
+        &SlotMeasureSpec {
+            compiler_bin: &ctx.coblang_bin,
+            compile_args: &o2_args,
+            exe_name: CoblangOptSlot::O2.exe_name(),
+            compile_json: CoblangOptSlot::O2.compile_json_name(),
+            run_json: CoblangOptSlot::O2.run_json_name(),
+            binary_size: o2_size,
+            sandbox: &o2_dir,
+            slot_env: &ctx.subproc_env,
+        },
         ctx,
     )?;
     let coblang_o3 = measure_compiler_slot(
-        &ctx.coblang_bin,
-        &o3_args,
-        CoblangOptSlot::O3.exe_name(),
-        CoblangOptSlot::O3.compile_json_name(),
-        CoblangOptSlot::O3.run_json_name(),
-        o3_size,
-        &sandbox,
+        &SlotMeasureSpec {
+            compiler_bin: &ctx.coblang_bin,
+            compile_args: &o3_args,
+            exe_name: CoblangOptSlot::O3.exe_name(),
+            compile_json: CoblangOptSlot::O3.compile_json_name(),
+            run_json: CoblangOptSlot::O3.run_json_name(),
+            binary_size: o3_size,
+            sandbox: &o3_dir,
+            slot_env: &ctx.subproc_env,
+        },
         ctx,
     )?;
 
@@ -896,7 +1096,37 @@ fn persist_benchmark_outputs(
     Ok(())
 }
 
-/// Checks a single `(candidate / baseline)` latency pair against `ceiling`, returning
+/// Checks one observed `f64` ratio against `ceiling`, returning
+/// [`CoblangError::BenchmarkRegressionExceeded`] when violated.
+///
+/// # Arguments
+///
+/// * `metric` - Ratchet category (`"workload-ratio"`, `"geomean-ratio"`, `"total-ratio"`, or `"o3-vs-o2"`).
+/// * `workload` - Workload stem or aggregate label.
+/// * `observed` - Measured speed ratio (`candidate / baseline`).
+/// * `ceiling` - Configured [`SpeedupRatioCeiling`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::BenchmarkRegressionExceeded`] if `observed` exceeds `ceiling`.
+fn check_observed_ratio_ceiling(
+    metric: &'static str,
+    workload: &str,
+    observed: f64,
+    ceiling: SpeedupRatioCeiling,
+) -> Result<()> {
+    if ceiling.is_exceeded_by(observed) {
+        return Err(CoblangError::BenchmarkRegressionExceeded {
+            metric,
+            workload: workload.to_owned(),
+            observed_ratio: format!("{observed:.3}x"),
+            ceiling_ratio: format!("{:.3}x", ceiling.get()),
+        });
+    }
+    Ok(())
+}
+
+/// Checks one `(candidate, baseline)` duration ratio against `ceiling`, returning
 /// [`CoblangError::BenchmarkRegressionExceeded`] when violated.
 ///
 /// # Arguments
@@ -917,16 +1147,38 @@ fn check_ratio_ceiling(
     baseline: Microseconds,
     ceiling: SpeedupRatioCeiling,
 ) -> Result<()> {
-    let observed = candidate.ratio_over(baseline);
-    if ceiling.is_exceeded_by(observed) {
-        return Err(CoblangError::BenchmarkRegressionExceeded {
-            metric,
-            workload: workload.to_owned(),
-            observed_ratio: format!("{observed:.3}x"),
-            ceiling_ratio: format!("{:.3}x", ceiling.get()),
-        });
+    check_observed_ratio_ceiling(metric, workload, candidate.ratio_over(baseline), ceiling)
+}
+
+/// Computes the execution geometric mean across `rows` for `(opt, oracle)` when every row is [`OracleSlotState::Measured`].
+///
+/// # Arguments
+///
+/// * `rows` - Measured workload rows.
+/// * `opt` - Target [`CoblangOptSlot`].
+/// * `oracle` - Target [`GnuOracleKind`].
+#[must_use]
+fn geomean_oracle_execution_if_complete(
+    rows: &[BenchmarkWorkloadRow],
+    opt: CoblangOptSlot,
+    oracle: GnuOracleKind,
+) -> Option<f64> {
+    let mut gm = GeometricMeanStats::ZERO;
+    for row in rows {
+        let slot = match oracle {
+            GnuOracleKind::Cobc => &row.cobc,
+            GnuOracleKind::Gcobol => &row.gcobol,
+        };
+        let cand = match opt {
+            CoblangOptSlot::O2 => row.coblang_o2.execution.median,
+            CoblangOptSlot::O3 => row.coblang_o3.execution.median,
+        };
+        match slot {
+            OracleSlotState::Measured(m) => gm.record_pair(cand, m.execution.median),
+            OracleSlotState::Unavailable { .. } => return None,
+        }
     }
-    Ok(())
+    gm.geomean_ratio()
 }
 
 /// Sums the execution median across `rows` for a single GNU oracle when every row is [`OracleSlotState::Measured`].
@@ -956,8 +1208,8 @@ fn sum_oracle_execution_if_complete(
     Some(total)
 }
 
-/// Evaluates all configured regression ratchets (`--max-workload-ratio`, `--max-total-ratio`,
-/// and `--require-o3-not-slower-than-o2-pct`) against `rows`.
+/// Evaluates all configured regression ratchets (`--max-workload-ratio`, `--max-geomean-ratio`,
+/// `--max-total-ratio`, and `--require-o3-not-slower-than-o2-pct`) against `rows`.
 ///
 /// # Arguments
 ///
@@ -997,6 +1249,17 @@ pub fn verify_regression_ratchets(
         }
     }
 
+    if let Some(gm_ceiling) = args.max_geomean_ratio {
+        for oracle in [GnuOracleKind::Cobc, GnuOracleKind::Gcobol] {
+            for opt in [CoblangOptSlot::O2, CoblangOptSlot::O3] {
+                if let Some(observed_gm) = geomean_oracle_execution_if_complete(rows, opt, oracle) {
+                    let label = format!("GEOMEAN ({} vs {})", opt.opt_flag(), oracle.binary_name());
+                    check_observed_ratio_ceiling("geomean-ratio", &label, observed_gm, gm_ceiling)?;
+                }
+            }
+        }
+    }
+
     if let Some(tot_ceiling) = args.max_total_ratio {
         let mut tot_o2 = Microseconds::ZERO;
         let mut tot_o3 = Microseconds::ZERO;
@@ -1029,6 +1292,154 @@ pub fn verify_regression_ratchets(
     Ok(())
 }
 
+/// Resolves and calibrates `coblang`, `hyperfine`, `cobc`, and `gcobol`, returning `(SuiteExecContext, coblang_version)`.
+///
+/// # Arguments
+///
+/// * `args` - Validated [`BenchmarkCliArgs`].
+/// * `env` - [`ToolSearchEnv`] search paths and ambient environment.
+/// * `fs` - [`BenchmarkFsPort`] implementation.
+/// * `runner` - [`BenchmarkProcessPort`] implementation.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if required tools are missing or `--version` calibration fails.
+fn prepare_suite_exec_context<'a>(
+    args: &'a BenchmarkCliArgs,
+    env: &ToolSearchEnv,
+    fs: &'a dyn BenchmarkFsPort,
+    runner: &'a dyn BenchmarkProcessPort,
+) -> Result<(SuiteExecContext<'a>, String)> {
+    let coblang_bin = env.resolve_binary("coblang", "coblang", args.coblang_bin.as_deref(), fs)?;
+    let hyperfine_bin =
+        env.resolve_binary("hyperfine", "hyperfine", args.hyperfine_bin.as_deref(), fs)?;
+    let subproc_env = build_subprocess_env(args, &coblang_bin, env);
+    let cobc_env = build_oracle_subprocess_env_for_os(
+        &subproc_env,
+        GnuOracleKind::Cobc,
+        env,
+        crate::HOST_OS_FAMILY,
+    );
+    let gcobol_env = build_oracle_subprocess_env_for_os(
+        &subproc_env,
+        GnuOracleKind::Gcobol,
+        env,
+        crate::HOST_OS_FAMILY,
+    );
+
+    let coblang_version = calibrate_compiler_version(
+        "coblang",
+        &coblang_bin,
+        &args.work_dir,
+        &subproc_env,
+        runner,
+    )?;
+
+    let cobc = resolve_gnu_oracle(
+        &OracleResolveRequest {
+            kind: GnuOracleKind::Cobc,
+            mode: args.cobc_mode,
+            explicit: args.cobc_bin.as_deref(),
+            cwd: &args.work_dir,
+            oracle_env: &cobc_env,
+        },
+        env,
+        fs,
+        runner,
+    )?;
+    let gcobol = resolve_gnu_oracle(
+        &OracleResolveRequest {
+            kind: GnuOracleKind::Gcobol,
+            mode: args.gcobol_mode,
+            explicit: args.gcobol_bin.as_deref(),
+            cwd: &args.work_dir,
+            oracle_env: &gcobol_env,
+        },
+        env,
+        fs,
+        runner,
+    )?;
+
+    if args.cobc_mode == CompilerAvailabilityMode::AutoDetect
+        && args.gcobol_mode == CompilerAvailabilityMode::AutoDetect
+        && matches!(cobc, ResolvedOracle::Inactive { .. })
+        && matches!(gcobol, ResolvedOracle::Inactive { .. })
+    {
+        return Err(CoblangError::BenchmarkToolMissing {
+            tool: String::from("cobc|gcobol"),
+            reason: String::from(
+                "neither GnuCOBOL (`cobc`) nor GCC COBOL (`gcobol`) was found on PATH",
+            ),
+        });
+    }
+
+    Ok((
+        SuiteExecContext {
+            args,
+            coblang_bin,
+            hyperfine_bin,
+            cobc,
+            gcobol,
+            subproc_env,
+            cobc_env,
+            gcobol_env,
+            fs,
+            runner,
+        },
+        coblang_version,
+    ))
+}
+
+/// Extracts the LLVM/MLIR major version token from a `coblang --version` banner, or `"unknown"`.
+///
+/// # Arguments
+///
+/// * `coblang_version` - Calibrated `coblang --version` line (e.g. `"... [MLIR/LLVM 20]"`).
+#[must_use]
+pub fn extract_llvm_version_from_banner(coblang_version: &str) -> &str {
+    coblang_version
+        .split_once("[MLIR/LLVM ")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(ver, _)| ver.trim())
+        .filter(|ver| !ver.is_empty())
+        .unwrap_or("unknown")
+}
+
+/// Builds [`RunnerHardwareMetadata`] when ambient host or CI telemetry variables are present.
+///
+/// Recognizes `COBLANG_BENCH_OS_VERSION` (or GitHub Actions `ImageOS` / `RUNNER_OS`),
+/// `COBLANG_BENCH_CPU_MODEL`, `COBLANG_BENCH_LOGICAL_CORES`, and `COBLANG_BENCH_HYPERFINE_VERSION`.
+/// Returns `None` when none of the OS-identifying ambient variables are set.
+///
+/// # Arguments
+///
+/// * `platform` - Resolved [`BenchmarkHostPlatform`].
+/// * `coblang_version` - Calibrated `coblang --version` banner.
+/// * `env` - [`ToolSearchEnv`] holding ambient `(KEY, VALUE)` pairs.
+#[must_use]
+pub fn detect_ambient_hardware_metadata(
+    platform: BenchmarkHostPlatform,
+    coblang_version: &str,
+    env: &ToolSearchEnv,
+) -> Option<RunnerHardwareMetadata> {
+    let os_raw = env
+        .get_env("COBLANG_BENCH_OS_VERSION")
+        .or_else(|| env.get_env("ImageOS"))
+        .or_else(|| env.get_env("RUNNER_OS"))?;
+    let cpu_raw = env
+        .get_env("COBLANG_BENCH_CPU_MODEL")
+        .unwrap_or(platform.target_triple());
+    let cores = env
+        .get_env("COBLANG_BENCH_LOGICAL_CORES")
+        .and_then(|raw| raw.trim().parse::<u32>().ok())
+        .unwrap_or(1);
+    let hf_raw = env
+        .get_env("COBLANG_BENCH_HYPERFINE_VERSION")
+        .unwrap_or("hyperfine");
+    let llvm_ver = extract_llvm_version_from_banner(coblang_version);
+    RunnerHardwareMetadata::try_new(os_raw, cpu_raw, cores, llvm_ver, hf_raw).ok()
+}
+
 /// Executes the complete `coblang-bench` suite and updates/checks `BENCHMARKS.md` + optional JSON output.
 ///
 /// # Arguments
@@ -1052,67 +1463,10 @@ pub fn run_benchmark_suite(
 
     fs.create_dir_all(&args.work_dir)?;
 
-    let coblang_bin = env.resolve_binary("coblang", "coblang", args.coblang_bin.as_deref(), fs)?;
-    let hyperfine_bin =
-        env.resolve_binary("hyperfine", "hyperfine", args.hyperfine_bin.as_deref(), fs)?;
-    let subproc_env = build_subprocess_env(args, &coblang_bin, env);
-
-    let coblang_version = calibrate_compiler_version(
-        "coblang",
-        &coblang_bin,
-        &args.work_dir,
-        &subproc_env,
-        runner,
-    )?;
-
-    let cobc = resolve_gnu_oracle(
-        GnuOracleKind::Cobc,
-        args.cobc_mode,
-        args.cobc_bin.as_deref(),
-        &args.work_dir,
-        &subproc_env,
-        env,
-        fs,
-        runner,
-    )?;
-    let gcobol = resolve_gnu_oracle(
-        GnuOracleKind::Gcobol,
-        args.gcobol_mode,
-        args.gcobol_bin.as_deref(),
-        &args.work_dir,
-        &subproc_env,
-        env,
-        fs,
-        runner,
-    )?;
-
-    if args.cobc_mode == CompilerAvailabilityMode::AutoDetect
-        && args.gcobol_mode == CompilerAvailabilityMode::AutoDetect
-        && matches!(cobc, ResolvedOracle::Inactive { .. })
-        && matches!(gcobol, ResolvedOracle::Inactive { .. })
-    {
-        return Err(CoblangError::BenchmarkToolMissing {
-            tool: String::from("cobc|gcobol"),
-            reason: String::from(
-                "neither GnuCOBOL (`cobc`) nor GCC COBOL (`gcobol`) was found on PATH",
-            ),
-        });
-    }
-
+    let (ctx, coblang_version) = prepare_suite_exec_context(args, env, fs, runner)?;
     let workloads = collect_suite_workloads(&args.suite_dir, args.suite_filter.as_deref(), fs)?;
-    let cobc_header = oracle_header_label(&cobc).to_owned();
-    let gcobol_header = oracle_header_label(&gcobol).to_owned();
-
-    let ctx = SuiteExecContext {
-        args,
-        coblang_bin,
-        hyperfine_bin,
-        cobc,
-        gcobol,
-        subproc_env,
-        fs,
-        runner,
-    };
+    let cobc_header = oracle_header_label(&ctx.cobc).to_owned();
+    let gcobol_header = oracle_header_label(&ctx.gcobol).to_owned();
 
     let mut rows = Vec::with_capacity(workloads.len());
     for (source_path, stem) in &workloads {
@@ -1121,8 +1475,20 @@ pub fn run_benchmark_suite(
 
     verify_regression_ratchets(args, &rows)?;
 
-    let rendered_table = render_benchmark_table(&rows, &cobc_header, &gcobol_header);
+    let platform = args
+        .platform_override
+        .unwrap_or_else(BenchmarkHostPlatform::current_host);
+    let hardware = detect_ambient_hardware_metadata(platform, &coblang_version, env);
+    let table_meta = BenchmarkTableMeta {
+        platform,
+        coblang_version: &coblang_version,
+        cobc_header: &cobc_header,
+        gcobol_header: &gcobol_header,
+    };
+    let rendered_table = render_benchmark_table_with_meta(&rows, &table_meta);
     let report = BenchmarkSuiteReport {
+        platform,
+        hardware,
         coblang_version,
         cobc_header,
         gcobol_header,

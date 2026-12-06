@@ -5,9 +5,9 @@ use core::cmp::Ordering;
 
 use coblang_common::{CoblangError, Result};
 use coblang_decimal::{
-    BinaryLayout, Decimal64Bid, Decimal128Bid, FixedDecimal, FloatBinary128, PackedLayout,
-    RoundingMode, SignPlacement, ZonedLayout, decode_binary, decode_comp1_ne, decode_comp2_ne,
-    decode_packed, decode_zoned,
+    BinaryLayout, BinarySignMode, Decimal64Bid, Decimal128Bid, FixedDecimal, FloatBinary128,
+    PackedKind, PackedLayout, RoundingMode, SignPlacement, ZonedLayout, decode_binary,
+    decode_comp1_ne, decode_comp2_ne, decode_packed, decode_zoned,
 };
 
 use crate::alphabet::AlphabetTable;
@@ -328,6 +328,498 @@ impl PrimaryKeyFastPrefix {
     }
 }
 
+/// Maximum number of leading sort keys compiled into [`CompositeKeyFastPrefix`].
+const MAX_COMPOSITE_PREFIX_SEGMENTS: usize = 4;
+
+/// Normalized byte width emitted by a `COMP-3` / unsigned zoned decimal prefix segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PackedPrefixWidth {
+    /// 4-byte unsigned order-preserving word (`1..=9` decimal digits; `|v| < 10^9 < 2^31`).
+    FourBytes,
+    /// 8-byte unsigned order-preserving word (`10..=18` decimal digits; `|v| < 10^18 < 2^63`).
+    EightBytes,
+}
+
+impl PackedPrefixWidth {
+    /// Returns the encoded byte width (`4` or `8`).
+    #[must_use]
+    pub const fn byte_len(self) -> usize {
+        match self {
+            Self::FourBytes => 4,
+            Self::EightBytes => 8,
+        }
+    }
+}
+
+/// Decodes a valid `<= 18`-digit `COMP-3` / `COMP-6` slice directly into a signed `i64` (`-0` normalized to `0`).
+///
+/// # Arguments
+///
+/// * `bytes` - Raw `COMP-3` / `COMP-6` storage bytes.
+/// * `layout` - [`PackedLayout`] (`digits <= 18`).
+#[must_use]
+pub fn try_decode_packed_i64(bytes: &[u8], layout: PackedLayout) -> Option<i64> {
+    let expected = layout.byte_len();
+    if bytes.len() != expected {
+        return None;
+    }
+    let digits = layout.digits.get();
+    let mut mag = 0_i64;
+    let is_neg = match layout.kind {
+        PackedKind::Comp6Unsigned => {
+            let skip_first_hi = (digits & 1) == 1;
+            for (idx, &b) in bytes.iter().enumerate() {
+                let hi = b >> 4;
+                let lo = b & 0x0F;
+                if hi > 9 || lo > 9 {
+                    return None;
+                }
+                if !(idx == 0 && skip_first_hi) {
+                    mag = mag * 10 + i64::from(hi);
+                }
+                mag = mag * 10 + i64::from(lo);
+            }
+            false
+        }
+        PackedKind::Comp3Signed | PackedKind::Comp3Unsigned => {
+            let skip_first_hi = (digits & 1) == 0;
+            let last_idx = expected - 1;
+            let mut neg_flag = false;
+            for (idx, &b) in bytes.iter().enumerate() {
+                let hi = b >> 4;
+                let lo = b & 0x0F;
+                if idx < last_idx {
+                    if hi > 9 || lo > 9 {
+                        return None;
+                    }
+                    if !(idx == 0 && skip_first_hi) {
+                        mag = mag * 10 + i64::from(hi);
+                    }
+                    mag = mag * 10 + i64::from(lo);
+                } else {
+                    if hi > 9 || lo < 0x0A {
+                        return None;
+                    }
+                    mag = mag * 10 + i64::from(hi);
+                    neg_flag = layout.kind.is_signed() && matches!(lo, 0x0B | 0x0D);
+                }
+            }
+            neg_flag
+        }
+    };
+    Some(if is_neg && mag != 0 { -mag } else { mag })
+}
+
+/// Decodes a `1..=8`-byte `BINARY` / `COMP` / `COMP-5` slice into `(compact_ordered_u64, full_64bit_ordered_u64)`.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw binary storage slice.
+/// * `layout` - [`BinaryLayout`] (`byte_width` in `1..=8`).
+#[must_use]
+pub fn try_decode_binary_ord_u64(bytes: &[u8], layout: BinaryLayout) -> Option<(u64, u64)> {
+    let width = usize::from(layout.byte_width);
+    if bytes.len() != width {
+        return None;
+    }
+    let is_le = layout.byte_order.is_little_endian();
+    let msb = if is_le {
+        bytes.last().copied().unwrap_or(0)
+    } else {
+        bytes.first().copied().unwrap_or(0)
+    };
+    let neg_ext = layout.sign == BinarySignMode::Signed && (msb & 0x80) != 0;
+    let fill = if neg_ext { 0xFF_u8 } else { 0x00_u8 };
+    let mut raw8 = [fill; 8];
+    if is_le {
+        raw8.get_mut(..width)
+            .unwrap_or(&mut [])
+            .copy_from_slice(bytes);
+    } else {
+        raw8.get_mut(8 - width..)
+            .unwrap_or(&mut [])
+            .copy_from_slice(bytes);
+    }
+    let raw_u64 = if is_le {
+        u64::from_le_bytes(raw8)
+    } else {
+        u64::from_be_bytes(raw8)
+    };
+    let full_ord = if layout.sign == BinarySignMode::Signed {
+        raw_u64 ^ (1_u64 << 63)
+    } else {
+        raw_u64
+    };
+    let compact_ord = if layout.sign == BinarySignMode::Signed {
+        let sign_bit = 1_u64 << (width * 8 - 1);
+        raw_u64 ^ sign_bit
+    } else {
+        raw_u64
+    };
+    Some((compact_ord, full_ord))
+}
+
+/// Single compiled segment inside a [`CompositeKeyFastPrefix`] (`1..=16` bytes total).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompositePrefixSegment {
+    /// Native or `ALPHABET`-ranked single-byte alphanumeric prefix (`emit_len` in `1..=16`).
+    Alphanumeric {
+        /// Zero-based record byte offset.
+        offset: usize,
+        /// Emitted normalized byte count (`1..=16`).
+        emit_len: u8,
+        /// Space pad byte (`0x20` or `0x40`) for short variable-length records.
+        space_byte: u8,
+        /// Key ordering direction.
+        direction: KeyDirection,
+        /// `true` when `alphabet` is the native identity table (`0..=255`).
+        native_identity: bool,
+    },
+    /// Signed or unsigned `COMP-3` / `COMP-6` key (`digits <= 18`) normalized into `4` or `8` bytes.
+    PackedComp3 {
+        /// Zero-based record byte offset.
+        offset: usize,
+        /// Physical BCD layout (`digits <= 18`).
+        layout: PackedLayout,
+        /// Normalized byte width (`4` or `8`).
+        width: PackedPrefixWidth,
+        /// Key ordering direction.
+        direction: KeyDirection,
+    },
+    /// Signed or unsigned `BINARY` / `COMP` / `COMP-5` key (`byte_width` in `1..=8`) normalized into `byte_width` bytes.
+    BinaryInt {
+        /// Zero-based record byte offset.
+        offset: usize,
+        /// Physical binary layout (`1..=8` bytes).
+        layout: BinaryLayout,
+        /// Key ordering direction.
+        direction: KeyDirection,
+    },
+    /// Unsigned ASCII zoned decimal (`PIC 9(1..18)`) normalized into `4` or `8` bytes.
+    UnsignedAsciiZoned {
+        /// Zero-based record byte offset.
+        offset: usize,
+        /// Declared byte length (`1..=18`).
+        length: usize,
+        /// Normalized byte width (`4` or `8`).
+        width: PackedPrefixWidth,
+        /// Key ordering direction.
+        direction: KeyDirection,
+    },
+}
+
+/// Writes `src_bytes` into `out[cursor..cursor + src_bytes.len()]`, inverting bits when `Descending`.
+///
+/// # Arguments
+///
+/// * `out` - 16-byte composite prefix buffer.
+/// * `cursor` - Current write offset (`0..16`).
+/// * `src_bytes` - Normalized ascending big-endian bytes.
+/// * `direction` - Key direction (`Descending` applies bitwise `!`).
+fn write_directed_prefix_bytes(
+    out: &mut [u8; 16],
+    cursor: &mut usize,
+    src_bytes: &[u8],
+    direction: KeyDirection,
+) {
+    let dst = out
+        .get_mut(*cursor..*cursor + src_bytes.len())
+        .unwrap_or(&mut []);
+    for (slot, &b) in dst.iter_mut().zip(src_bytes.iter()) {
+        *slot = match direction {
+            KeyDirection::Ascending => b,
+            KeyDirection::Descending => !b,
+        };
+    }
+    *cursor += src_bytes.len();
+}
+
+/// Encodes a signed `i64` (`|val| < 10^18`) into `out` as a `4`- or `8`-byte unsigned order-preserving integer.
+///
+/// # Arguments
+///
+/// * `out` - 16-byte composite prefix buffer.
+/// * `cursor` - Current write offset.
+/// * `val` - Decoded signed integer (`|val| < 10^9` when `FourBytes`).
+/// * `width` - [`PackedPrefixWidth`].
+/// * `direction` - Key direction.
+fn write_signed_i64_prefix(
+    out: &mut [u8; 16],
+    cursor: &mut usize,
+    val: i64,
+    width: PackedPrefixWidth,
+    direction: KeyDirection,
+) {
+    match width {
+        PackedPrefixWidth::FourBytes => {
+            let v32 = i32::try_from(val).unwrap_or(0).cast_unsigned() ^ 0x8000_0000;
+            write_directed_prefix_bytes(out, cursor, &v32.to_be_bytes(), direction);
+        }
+        PackedPrefixWidth::EightBytes => {
+            let v64 = val.cast_unsigned() ^ (1_u64 << 63);
+            write_directed_prefix_bytes(out, cursor, &v64.to_be_bytes(), direction);
+        }
+    }
+}
+
+/// Compiled 128-bit (`(u64, u64)`) composite sort-key prefix extractor covering `1..=4` leading keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompositeKeyFastPrefix {
+    /// Ordered normalized prefix segments packing up to 16 big-endian bytes.
+    segments: Vec<CompositePrefixSegment>,
+    /// `true` when encoded prefix bytes spill into the lower 64-bit word (`bytes 8..16`).
+    uses_low_word: bool,
+    /// `true` when all `SortKeySpec` keys are losslessly decided by the 16-byte prefix.
+    exhaustive: bool,
+    /// Index of the first `SortKeySpec` not completely encoded into the 16-byte prefix.
+    first_uncovered_key: usize,
+}
+
+impl CompositeKeyFastPrefix {
+    /// Compiles up to 4 leading `Alphanumeric`, `COMP-3`, `COMP-5`/`BINARY`, and unsigned zoned keys
+    /// into a 128-bit order-preserving prefix plan.
+    ///
+    /// # Arguments
+    ///
+    /// * `keys` - Ordered major-to-minor [`SortKeySpec`] slice.
+    /// * `alphabet` - Active [`AlphabetTable`].
+    #[must_use]
+    pub fn compile(keys: &[SortKeySpec], alphabet: &AlphabetTable) -> Self {
+        let mut segments = Vec::with_capacity(keys.len().min(MAX_COMPOSITE_PREFIX_SEGMENTS));
+        let mut cursor = 0_usize;
+        let mut covered_keys = 0_usize;
+        let native_id = alphabet.is_native_identity();
+        for (idx, key) in keys.iter().enumerate().take(MAX_COMPOSITE_PREFIX_SEGMENTS) {
+            let rem = 16_usize.saturating_sub(cursor);
+            if rem == 0 {
+                break;
+            }
+            match key.key_type {
+                SortKeyType::Alphanumeric { space_byte } => {
+                    let take_n = key.length.min(rem);
+                    segments.push(CompositePrefixSegment::Alphanumeric {
+                        offset: key.offset,
+                        emit_len: u8::try_from(take_n).unwrap_or(16),
+                        space_byte,
+                        direction: key.direction,
+                        native_identity: native_id,
+                    });
+                    cursor += take_n;
+                    if take_n < key.length {
+                        break;
+                    }
+                    covered_keys = idx + 1;
+                }
+                SortKeyType::Packed(layout) if layout.digits.get() <= 18 => {
+                    let width = if layout.digits.get() <= 9 {
+                        PackedPrefixWidth::FourBytes
+                    } else {
+                        PackedPrefixWidth::EightBytes
+                    };
+                    if rem < width.byte_len() {
+                        break;
+                    }
+                    segments.push(CompositePrefixSegment::PackedComp3 {
+                        offset: key.offset,
+                        layout,
+                        width,
+                        direction: key.direction,
+                    });
+                    cursor += width.byte_len();
+                    covered_keys = idx + 1;
+                }
+                SortKeyType::Binary(layout) if layout.byte_width <= 8 => {
+                    let bw = usize::from(layout.byte_width);
+                    if rem < bw {
+                        break;
+                    }
+                    segments.push(CompositePrefixSegment::BinaryInt {
+                        offset: key.offset,
+                        layout,
+                        direction: key.direction,
+                    });
+                    cursor += bw;
+                    covered_keys = idx + 1;
+                }
+                SortKeyType::Zoned(layout)
+                    if layout.sign == SignPlacement::Unsigned && layout.digits.get() <= 18 =>
+                {
+                    let width = if layout.digits.get() <= 9 {
+                        PackedPrefixWidth::FourBytes
+                    } else {
+                        PackedPrefixWidth::EightBytes
+                    };
+                    if rem < width.byte_len() {
+                        break;
+                    }
+                    segments.push(CompositePrefixSegment::UnsignedAsciiZoned {
+                        offset: key.offset,
+                        length: layout.byte_len(),
+                        width,
+                        direction: key.direction,
+                    });
+                    cursor += width.byte_len();
+                    covered_keys = idx + 1;
+                }
+                _ => break,
+            }
+        }
+        Self {
+            exhaustive: !keys.is_empty() && covered_keys == keys.len(),
+            uses_low_word: cursor > 8,
+            first_uncovered_key: covered_keys,
+            segments,
+        }
+    }
+
+    /// Returns `true` when at least one prefix segment was compiled.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        !self.segments.is_empty()
+    }
+
+    /// Returns `true` when normalized bytes occupy bits `64..128` (`low_word`).
+    #[must_use]
+    pub const fn uses_low_word(&self) -> bool {
+        self.uses_low_word
+    }
+
+    /// Returns `true` when an equal `(Valid, Valid)` 128-bit prefix guarantees full key equality.
+    #[must_use]
+    pub const fn is_exhaustive(&self) -> bool {
+        self.exhaustive
+    }
+
+    /// Returns the index of the first `SortKeySpec` not completely encoded into the 128-bit prefix.
+    #[must_use]
+    pub const fn first_uncovered_key(&self) -> usize {
+        self.first_uncovered_key
+    }
+
+    /// Extracts `(FastPrefixValidity, hi_u64, lo_u64)` from `record` under `alphabet`.
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - Raw `SD` record payload.
+    /// * `alphabet` - Active [`AlphabetTable`].
+    #[must_use]
+    pub fn extract(
+        &self,
+        record: &[u8],
+        alphabet: &AlphabetTable,
+    ) -> (FastPrefixValidity, u64, u64) {
+        if self.segments.is_empty() {
+            return (FastPrefixValidity::Fallback, 0, 0);
+        }
+        let mut bytes = [0_u8; 16];
+        let mut cursor = 0_usize;
+        for &seg in &self.segments {
+            if !extract_composite_segment(seg, record, alphabet, &mut bytes, &mut cursor) {
+                return (FastPrefixValidity::Fallback, 0, 0);
+            }
+        }
+        let mut hi_arr = [0_u8; 8];
+        let mut lo_arr = [0_u8; 8];
+        hi_arr.copy_from_slice(bytes.get(..8).unwrap_or(&[0; 8]));
+        lo_arr.copy_from_slice(bytes.get(8..16).unwrap_or(&[0; 8]));
+        (
+            FastPrefixValidity::Valid,
+            u64::from_be_bytes(hi_arr),
+            u64::from_be_bytes(lo_arr),
+        )
+    }
+}
+
+/// Encodes one [`CompositePrefixSegment`] from `record` into `out[cursor..]`, returning `false` on malformed/short numeric slices.
+///
+/// # Arguments
+///
+/// * `seg` - Compiled segment descriptor.
+/// * `record` - Raw record payload.
+/// * `alphabet` - Active [`AlphabetTable`].
+/// * `out` - 16-byte composite prefix buffer.
+/// * `cursor` - Current write cursor inside `out`.
+fn extract_composite_segment(
+    seg: CompositePrefixSegment,
+    record: &[u8],
+    alphabet: &AlphabetTable,
+    out: &mut [u8; 16],
+    cursor: &mut usize,
+) -> bool {
+    match seg {
+        CompositePrefixSegment::Alphanumeric {
+            offset,
+            emit_len,
+            space_byte,
+            direction,
+            native_identity,
+        } => {
+            let take_n = usize::from(emit_len);
+            let dst = out.get_mut(*cursor..*cursor + take_n).unwrap_or(&mut []);
+            for (pos, slot) in dst.iter_mut().enumerate() {
+                let raw_b = record.get(offset + pos).copied().unwrap_or(space_byte);
+                let rank = if native_identity {
+                    raw_b
+                } else {
+                    alphabet.rank_of(raw_b)
+                };
+                *slot = match direction {
+                    KeyDirection::Ascending => rank,
+                    KeyDirection::Descending => !rank,
+                };
+            }
+            *cursor += take_n;
+            true
+        }
+        CompositePrefixSegment::PackedComp3 {
+            offset,
+            layout,
+            width,
+            direction,
+        } => {
+            let slice = slice_bounded(record, offset, layout.byte_len());
+            let Some(val) = try_decode_packed_i64(slice, layout) else {
+                return false;
+            };
+            write_signed_i64_prefix(out, cursor, val, width, direction);
+            true
+        }
+        CompositePrefixSegment::BinaryInt {
+            offset,
+            layout,
+            direction,
+        } => {
+            let bw = usize::from(layout.byte_width);
+            let slice = slice_bounded(record, offset, bw);
+            let Some((compact_ord, _)) = try_decode_binary_ord_u64(slice, layout) else {
+                return false;
+            };
+            let be = compact_ord.to_be_bytes();
+            write_directed_prefix_bytes(out, cursor, be.get(8 - bw..).unwrap_or(&[]), direction);
+            true
+        }
+        CompositePrefixSegment::UnsignedAsciiZoned {
+            offset,
+            length,
+            width,
+            direction,
+        } => {
+            let Some(slice) = record.get(offset..offset.saturating_add(length)) else {
+                return false;
+            };
+            let mut mag = 0_i64;
+            for &b in slice {
+                if !b.is_ascii_digit() {
+                    return false;
+                }
+                mag = mag * 10 + i64::from(b - b'0');
+            }
+            write_signed_i64_prefix(out, cursor, mag, width, direction);
+            true
+        }
+    }
+}
+
 /// Multi-key record comparator for COBOL file `SORT`, `MERGE`, and table `SORT`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SortComparator {
@@ -337,8 +829,10 @@ pub struct SortComparator {
     alphabet: AlphabetTable,
     /// Duplicate-key stability policy (`WITH DUPLICATES IN ORDER`).
     duplicates: DuplicatesOrder,
-    /// Precomputed primary-key 64-bit prefix plan for [`crate::session::RecordArena`].
+    /// Precomputed primary-key 64-bit prefix plan for single-key [`crate::session::RecordArena`] callers.
     fast_prefix: PrimaryKeyFastPrefix,
+    /// Precomputed 128-bit composite multi-key prefix plan for [`crate::session::SortSession`].
+    composite_prefix: CompositeKeyFastPrefix,
 }
 
 impl SortComparator {
@@ -364,11 +858,13 @@ impl SortComparator {
             });
         };
         let fast_prefix = PrimaryKeyFastPrefix::compile(primary, rest.is_empty(), &alphabet);
+        let composite_prefix = CompositeKeyFastPrefix::compile(&keys, &alphabet);
         Ok(Self {
             keys,
             alphabet,
             duplicates,
             fast_prefix,
+            composite_prefix,
         })
     }
 
@@ -376,6 +872,12 @@ impl SortComparator {
     #[must_use]
     pub const fn primary_fast_prefix(&self) -> PrimaryKeyFastPrefix {
         self.fast_prefix
+    }
+
+    /// Returns the precomputed 128-bit [`CompositeKeyFastPrefix`] extractor for this comparator.
+    #[must_use]
+    pub const fn composite_fast_prefix(&self) -> &CompositeKeyFastPrefix {
+        &self.composite_prefix
     }
 
     /// Returns the ordered major-to-minor [`SortKeySpec`] slice.
@@ -429,7 +931,19 @@ impl SortComparator {
     /// * `rhs` - Right record byte slice.
     #[must_use]
     pub fn compare_records(&self, lhs: &[u8], rhs: &[u8]) -> Ordering {
-        for key in &self.keys {
+        self.compare_records_from(lhs, rhs, 0)
+    }
+
+    /// Compares `lhs` and `rhs` starting at key index `start_key` (skipping leading keys already proven equal by prefix).
+    ///
+    /// # Arguments
+    ///
+    /// * `lhs` - Left record byte slice.
+    /// * `rhs` - Right record byte slice.
+    /// * `start_key` - Zero-based index of the first [`SortKeySpec`] to evaluate.
+    #[must_use]
+    pub fn compare_records_from(&self, lhs: &[u8], rhs: &[u8], start_key: usize) -> Ordering {
+        for key in self.keys.get(start_key..).unwrap_or(&[]) {
             let raw_ord = compare_single_key_total(lhs, rhs, key, &self.alphabet);
             let directed = key.direction.apply(raw_ord);
             if directed != Ordering::Equal {
@@ -728,6 +1242,24 @@ fn compare_single_key_total(
         KeyDispatchKind::Numeric(codec) => {
             let lhs_slice = slice_bounded(lhs, key.offset, key.length);
             let rhs_slice = slice_bounded(rhs, key.offset, key.length);
+            if let NumericKeyCodec::Packed(layout) = codec
+                && layout.digits.get() <= 18
+                && let (Some(lv), Some(rv)) = (
+                    try_decode_packed_i64(lhs_slice, layout),
+                    try_decode_packed_i64(rhs_slice, layout),
+                )
+            {
+                return lv.cmp(&rv);
+            }
+            if let NumericKeyCodec::Binary(layout) = codec
+                && layout.byte_width <= 8
+                && let (Some((_, lu)), Some((_, ru))) = (
+                    try_decode_binary_ord_u64(lhs_slice, layout),
+                    try_decode_binary_ord_u64(rhs_slice, layout),
+                )
+            {
+                return lu.cmp(&ru);
+            }
             match (
                 decode_numeric_key_exact(lhs_slice, codec),
                 decode_numeric_key_exact(rhs_slice, codec),

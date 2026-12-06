@@ -1,6 +1,6 @@
 //! Audited clean-room C-ABI entrypoints for Milestone M16 (`SORT`, `MERGE`, `RELEASE`, `RETURN`, and `SORT-RETURN`).
 
-use std::sync::Mutex;
+use std::cell::RefCell;
 
 use coblang_common::{DigitCount, Result, ScaleFactor};
 use coblang_decimal::{
@@ -33,19 +33,18 @@ pub const SORT_RETURN_AT_END: i64 = -1;
 /// Return sentinel from `coblang_rt_sort_return` indicating `SORT-RETURN = 16` abort/failure.
 pub const SORT_RETURN_ABORTED: i64 = -2;
 
-/// Global stack of active `SORT` / `MERGE` sessions for the COBOL run unit.
-static ACTIVE_SORT_SESSIONS: Mutex<Vec<SortSession>> = Mutex::new(Vec::new());
-
-/// Executes `f` with exclusive access to [`ACTIVE_SORT_SESSIONS`].
+/// Executes `f` with exclusive access to the thread's active `SORT` / `MERGE` session stack.
 ///
 /// # Arguments
 ///
 /// * `f` - Closure mutating the active `SORT` / `MERGE` session stack.
 fn with_sort_sessions_mut<R>(f: impl FnOnce(&mut Vec<SortSession>) -> R) -> R {
-    let mut guard = ACTIVE_SORT_SESSIONS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    f(&mut guard)
+    thread_local! {
+        /// Per-thread stack of active `SORT` / `MERGE` sessions for the COBOL run unit.
+        static ACTIVE_SORT_SESSIONS: RefCell<Vec<SortSession>> =
+            const { RefCell::new(Vec::new()) };
+    }
+    ACTIVE_SORT_SESSIONS.with(|cell| f(&mut cell.borrow_mut()))
 }
 
 /// Aborts and drops all active `SORT` / `MERGE` sessions on `STOP RUN` or `cob_tidy`.

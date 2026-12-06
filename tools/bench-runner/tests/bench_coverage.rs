@@ -24,16 +24,18 @@ use coblang_bench_runner::cli::{
     BenchmarkCliCommand, bench_usage_text, parse_benchmark_cli, run_bench_cli,
 };
 use coblang_bench_runner::domain::{
-    BenchmarkSuiteReport, BenchmarkTimeoutMs, BenchmarkWorkloadRow, ByteSize, CoblangOptSlot,
-    CompilerAvailabilityMode, CompilerModeMetrics, GnuOracleKind, MAX_MEASURED_RUNS,
-    MAX_TIMEOUT_MS, MAX_WARMUP_RUNS, MIN_TIMEOUT_MS, MeasuredRunCount, Microseconds,
-    O3SlowdownTolerancePct, OracleSlotState, SampleStats, TableUpdateMode, WarmupCount,
-    WorkloadStem, parse_ratio_ceiling_str,
+    BenchmarkHostPlatform, BenchmarkSuiteReport, BenchmarkTimeoutMs, BenchmarkWorkloadRow,
+    ByteSize, CoblangOptSlot, CompilerAvailabilityMode, CompilerModeMetrics, GeometricMeanStats,
+    GnuOracleKind, MAX_MEASURED_RUNS, MAX_TIMEOUT_MS, MAX_WARMUP_RUNS, MIN_TIMEOUT_MS,
+    MeasuredRunCount, MergeReportsCliArgs, Microseconds, O3SlowdownTolerancePct, OracleSlotState,
+    ReleaseTagName, RequiredPlatformSet, RunnerHardwareMetadata, SampleStats, TableUpdateMode,
+    WarmupCount, WorkloadStem, parse_ratio_ceiling_str,
 };
 use coblang_bench_runner::hyperfine_json::{parse_hyperfine_json, parse_scaled_u64};
 use coblang_bench_runner::markdown::{
-    BENCHMARK_TABLE_END, BENCHMARK_TABLE_START, render_benchmark_json, render_benchmark_table,
-    upsert_benchmark_table_in_markdown,
+    BENCHMARK_TABLE_END, BENCHMARK_TABLE_START, BenchmarkTableMeta, render_benchmark_json,
+    render_benchmark_table, render_benchmark_table_with_meta, render_multi_platform_summary_table,
+    render_release_benchmark_section, upsert_benchmark_table_in_markdown,
 };
 use coblang_bench_runner::ports::{
     BenchCommandOutput, BenchCommandSpec, BenchmarkFsPort, BenchmarkProcessPort,
@@ -41,8 +43,13 @@ use coblang_bench_runner::ports::{
     ToolSearchEnv, candidate_tool_filenames, drain_bounded_pipe, is_cobol_source_extension,
     is_windows_executable_extension,
 };
+use coblang_bench_runner::report_io::{
+    MergedBenchmarkOutput, execute_merge_reports, parse_benchmark_report_json,
+    render_combined_matrix_json, validate_aligned_platform_reports,
+};
 use coblang_bench_runner::runner::{
-    BenchmarkCliArgs, build_subprocess_env_for_os, format_hyperfine_command,
+    BenchmarkCliArgs, build_oracle_subprocess_env_for_os, build_subprocess_env_for_os,
+    detect_ambient_hardware_metadata, extract_llvm_version_from_banner, format_hyperfine_command,
     format_sandbox_run_command, run_benchmark_suite, shell_quote_posix, summarize_version_banner,
     verify_regression_ratchets,
 };
@@ -443,11 +450,17 @@ fn exercise_units_and_enums() -> Result<()> {
             && CoblangOptSlot::O3.opt_flag() == "-O3"
             && CoblangOptSlot::O2.compile_json_name() == "compile_coblang_o2.json"
             && CoblangOptSlot::O3.run_json_name() == "run_coblang_o3.json"
+            && CoblangOptSlot::O2.sandbox_subdir_name() == "slot_coblang_o2"
+            && CoblangOptSlot::O3.sandbox_subdir_name() == "slot_coblang_o3"
+            && GnuOracleKind::Cobc.sandbox_subdir_name() == "slot_cobc"
+            && GnuOracleKind::Gcobol.sandbox_subdir_name() == "slot_gcobol"
             && CoblangOptSlot::O3
                 .compile_args("a.cob")
                 .contains(&String::from("-O3")),
         "coblang opt slots",
     )?;
+
+    exercise_platform_and_geomean_domain()?;
 
     for mode in [
         CompilerAvailabilityMode::AutoDetect,
@@ -482,6 +495,68 @@ fn exercise_units_and_enums() -> Result<()> {
     check(
         TableUpdateMode::parse_token("nope").is_err(),
         "invalid update mode",
+    )
+}
+
+/// Exercises all variants and methods of [`BenchmarkHostPlatform`] and [`GeometricMeanStats`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if any platform or geometric-mean assertion fails.
+fn exercise_platform_and_geomean_domain() -> Result<()> {
+    let cases = [
+        ("macos", "aarch64", BenchmarkHostPlatform::MacOsAarch64),
+        ("macos", "x86_64", BenchmarkHostPlatform::MacOsX86_64),
+        ("linux", "x86_64", BenchmarkHostPlatform::LinuxX86_64),
+        ("linux", "aarch64", BenchmarkHostPlatform::LinuxAarch64),
+        ("windows", "x86_64", BenchmarkHostPlatform::WindowsX86_64),
+        ("windows", "aarch64", BenchmarkHostPlatform::WindowsArm64),
+        ("freebsd", "riscv64", BenchmarkHostPlatform::Other),
+    ];
+    let mut seen_set = BTreeSet::new();
+    for (os_name, arch, expected) in cases {
+        let detected = BenchmarkHostPlatform::detect(os_name, arch);
+        let parsed = BenchmarkHostPlatform::parse_token(expected.slug())?;
+        seen_set.insert(detected);
+        check(
+            detected == expected
+                && parsed == expected
+                && !expected.display_name().is_empty()
+                && !expected.target_triple().is_empty(),
+            "platform detect/slug/display/triple roundtrip",
+        )?;
+    }
+    assert_value_traits(
+        &BenchmarkHostPlatform::MacOsAarch64,
+        &BenchmarkHostPlatform::WindowsX86_64,
+    )?;
+    check(
+        seen_set.len() == 7
+            && !BenchmarkHostPlatform::current_host().slug().is_empty()
+            && BenchmarkHostPlatform::parse_token("unknown-platform").is_err(),
+        "platform current_host and invalid token",
+    )?;
+
+    let mut gm = GeometricMeanStats::ZERO;
+    check(
+        gm.sample_count() == 0
+            && gm.faster_count() == 0
+            && gm.geomean_ratio().is_none()
+            && gm.format_geomean_with_wins() == "N/A"
+            && gm.format_geomean_only() == "N/A",
+        "empty GeometricMeanStats",
+    )?;
+    gm.record_pair(Microseconds::from_raw(50), Microseconds::from_raw(100));
+    gm.record_pair(Microseconds::from_raw(200), Microseconds::from_raw(100));
+    let gm_copy = gm;
+    check(
+        gm == gm_copy
+            && !format!("{gm:?}").is_empty()
+            && gm.sample_count() == 2
+            && gm.faster_count() == 1
+            && gm.format_geomean_with_wins() == "1.00x [1/2]"
+            && gm.format_geomean_only() == "1.00x",
+        "populated GeometricMeanStats",
     )
 }
 
@@ -635,23 +710,75 @@ fn markdown_and_json_renderers_cover_all_branches() -> Result<()> {
         "surgical marker replacement",
     )?;
 
+    exercise_meta_multi_platform_and_json_export(row_both, row_none, full_tbl)
+}
+
+/// Exercises [`BenchmarkTableMeta`], [`render_multi_platform_summary_table`], and [`render_benchmark_json`].
+///
+/// # Arguments
+///
+/// * `row_both` - Workload row with measured `cobc` and `gcobol` slots.
+/// * `row_none` - Workload row with unavailable `cobc` and `gcobol` slots.
+/// * `full_tbl` - Rendered Markdown table string.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if any table or JSON export assertion fails.
+fn exercise_meta_multi_platform_and_json_export(
+    row_both: BenchmarkWorkloadRow,
+    row_none: BenchmarkWorkloadRow,
+    full_tbl: String,
+) -> Result<()> {
+    let meta_a = BenchmarkTableMeta {
+        platform: BenchmarkHostPlatform::LinuxX86_64,
+        coblang_version: "coblang 0.0.2",
+        cobc_header: "cobc 3.2.0",
+        gcobol_header: "gcobol 16.0",
+    };
+    let meta_b = BenchmarkTableMeta {
+        platform: BenchmarkHostPlatform::WindowsArm64,
+        coblang_version: "coblang 0.0.2",
+        cobc_header: "cobc N/A",
+        gcobol_header: "gcobol N/A",
+    };
+    assert_value_traits(&meta_a, &meta_b)?;
+    let meta_tbl = render_benchmark_table_with_meta(core::slice::from_ref(&row_both), &meta_a);
+    check(
+        meta_tbl.contains("Linux (x86_64)") && meta_tbl.contains("GEOMEAN / WINS"),
+        "render_benchmark_table_with_meta provenance and geomean",
+    )?;
+
+    let hw = RunnerHardwareMetadata::try_new("Ubuntu 24.04", "AMD EPYC", 4, "20", "2.0.0")?;
     let rep_a = BenchmarkSuiteReport {
-        coblang_version: String::from("coblang \"0.0.1\""),
+        platform: BenchmarkHostPlatform::LinuxX86_64,
+        hardware: Some(hw),
+        coblang_version: String::from("coblang \"0.0.2\""),
         cobc_header: String::from("cobc 3.2.0"),
         gcobol_header: String::from("gcobol N/A"),
         rows: vec![row_both, row_none],
         rendered_table: full_tbl,
     };
     let mut rep_b = rep_a.clone();
+    rep_b.platform = BenchmarkHostPlatform::WindowsX86_64;
+    rep_b.hardware = None;
     rep_b.rows.clear();
     assert_value_traits(&rep_a, &rep_b)?;
+    let multi_empty = render_multi_platform_summary_table(&[]);
+    let multi_tbl = render_multi_platform_summary_table(&[rep_a.clone(), rep_b.clone()]);
     let json_a = render_benchmark_json(&rep_a);
     let json_b = render_benchmark_json(&rep_b);
+    let _parsed_a = coblang_xml_json::parse_json_document(&json_a)?;
+    let _parsed_b = coblang_xml_json::parse_json_document(&json_b)?;
     check(
-        json_a.contains("\"bench_01_both\"")
+        multi_empty.contains("| Platform |")
+            && multi_tbl.contains("**Linux (x86_64)**")
+            && multi_tbl.contains("**Windows (x86_64)**")
+            && json_a.contains("\"bench_01_both\"")
+            && json_a.contains("\"platform_slug\": \"linux-x86_64\"")
             && json_a.contains("null")
+            && json_b.contains("\"geomean_o2_vs_cobc\":null")
             && json_b.contains("\"workloads\": [\n  ]"),
-        "json report export",
+        "multi-platform table and json report export",
     )
 }
 
@@ -699,10 +826,14 @@ fn cli_parser_and_quoting_helpers_cover_all_branches() -> Result<()> {
             "required",
             "--gcobol-mode",
             "disabled",
+            "--platform",
+            "linux-x86_64",
             "--update-mode",
             "print-only",
             "--max-workload-ratio",
             "1.0",
+            "--max-geomean-ratio",
+            "0.98",
             "--max-total-ratio",
             "0.95",
             "--require-o3-not-slower-than-o2-pct",
@@ -713,7 +844,9 @@ fn cli_parser_and_quoting_helpers_cover_all_branches() -> Result<()> {
     assert_value_traits(&def_cmd, &full_cmd)?;
     assert_value_traits(&BenchmarkCliCommand::Help, &def_cmd)?;
     check(
-        bench_usage_text().contains("--gcobol-mode"),
+        bench_usage_text().contains("--gcobol-mode")
+            && bench_usage_text().contains("--platform")
+            && bench_usage_text().contains("--max-geomean-ratio"),
         "usage banner text",
     )?;
 
@@ -735,9 +868,12 @@ fn cli_parser_and_quoting_helpers_cover_all_branches() -> Result<()> {
         &["--rt-lib-dir", ""],
         &["--cobc-mode", "bad"],
         &["--gcobol-mode", "bad"],
+        &["--platform", "bad"],
         &["--update-mode", "bad"],
         &["--max-workload-ratio", "bad"],
         &["--max-workload-ratio", "0.0"],
+        &["--max-geomean-ratio", "bad"],
+        &["--max-geomean-ratio", "0.0"],
         &["--max-total-ratio", "bad"],
         &["--max-total-ratio", "-1.0"],
         &["--require-o3-not-slower-than-o2-pct", "bad"],
@@ -765,8 +901,8 @@ fn exercise_quoting_and_version_banners() -> Result<()> {
             && format_hyperfine_command(Path::new("/my dir/cobc"), &[String::from("-O2")])
                 == "'/my dir/cobc' -O2"
             && summarize_version_banner("cobc", "") == "cobc"
-            && summarize_version_banner("coblang", "coblang 0.0.1 [MLIR/LLVM 20]\n")
-                == "coblang 0.0.1 [MLIR/LLVM 20]"
+            && summarize_version_banner("coblang", "coblang 0.0.2 [MLIR/LLVM 20]\n")
+                == "coblang 0.0.2 [MLIR/LLVM 20]"
             && summarize_version_banner("cobc", "cobc (GnuCOBOL) 3.2.0\nCopyright") == "cobc 3.2.0"
             && summarize_version_banner("cobc", "cobc custom-dev") == "cobc custom-dev",
         "shell quoting and version banner summaries",
@@ -789,25 +925,36 @@ fn seed_four_way_vfs(vfs: &InMemoryBenchmarkFs) {
     vfs.put_file(Path::new("/repo/suite/bench_02.cbl"), b"IDENTIFICATION.\n");
 
     let sb = Path::new("/work/bench_01");
-    for exe in [
-        CoblangOptSlot::O2.exe_name(),
-        CoblangOptSlot::O3.exe_name(),
-        GnuOracleKind::Cobc.exe_name(),
-        GnuOracleKind::Gcobol.exe_name(),
+    for (sub, exe, cmp_json, run_json) in [
+        (
+            CoblangOptSlot::O2.sandbox_subdir_name(),
+            CoblangOptSlot::O2.exe_name(),
+            CoblangOptSlot::O2.compile_json_name(),
+            CoblangOptSlot::O2.run_json_name(),
+        ),
+        (
+            CoblangOptSlot::O3.sandbox_subdir_name(),
+            CoblangOptSlot::O3.exe_name(),
+            CoblangOptSlot::O3.compile_json_name(),
+            CoblangOptSlot::O3.run_json_name(),
+        ),
+        (
+            GnuOracleKind::Cobc.sandbox_subdir_name(),
+            GnuOracleKind::Cobc.exe_name(),
+            GnuOracleKind::Cobc.compile_json_name(),
+            GnuOracleKind::Cobc.run_json_name(),
+        ),
+        (
+            GnuOracleKind::Gcobol.sandbox_subdir_name(),
+            GnuOracleKind::Gcobol.exe_name(),
+            GnuOracleKind::Gcobol.compile_json_name(),
+            GnuOracleKind::Gcobol.run_json_name(),
+        ),
     ] {
-        vfs.put_file(&sb.join(exe), &[0_u8; 4_096]);
-    }
-    for jf in [
-        "compile_coblang_o2.json",
-        "run_coblang_o2.json",
-        "compile_coblang_o3.json",
-        "run_coblang_o3.json",
-        "compile_cobc_o2.json",
-        "run_cobc_o2.json",
-        "compile_gcobol_o2.json",
-        "run_gcobol_o2.json",
-    ] {
-        vfs.put_file(&sb.join(jf), SAMPLE_HF_V2_JSON);
+        let slot_dir = sb.join(sub);
+        vfs.put_file(&slot_dir.join(exe), &[0_u8; 4_096]);
+        vfs.put_file(&slot_dir.join(cmp_json), SAMPLE_HF_V2_JSON);
+        vfs.put_file(&slot_dir.join(run_json), SAMPLE_HF_V2_JSON);
     }
 }
 
@@ -833,8 +980,10 @@ fn sample_bench_args() -> Result<BenchmarkCliArgs> {
         rt_lib_dir: None,
         cobc_mode: CompilerAvailabilityMode::AutoDetect,
         gcobol_mode: CompilerAvailabilityMode::AutoDetect,
+        platform_override: None,
         update_mode: TableUpdateMode::UpdateInPlace,
         max_workload_ratio: None,
+        max_geomean_ratio: None,
         max_total_ratio: None,
         o3_vs_o2_tolerance: None,
     })
@@ -859,7 +1008,7 @@ fn push_four_way_responses(
     hf_ok_count: usize,
 ) {
     runner.clear();
-    runner.push_ok(b"coblang 0.0.1 [MLIR/LLVM 20]\n");
+    runner.push_ok(b"coblang 0.0.2 [MLIR/LLVM 20]\n");
     runner.push_ok(b"cobc (GnuCOBOL) 3.2.0\n");
     runner.push_ok(b"gcobol (GCC) 16.0.0\n");
     for probe_out in [o2_out, o3_out, cobc_out, gcob_out] {
@@ -972,7 +1121,7 @@ fn exercise_version_and_oracle_mode_branches(
     )?;
 
     // Both AutoDetect and neither cobc nor gcobol installed -> BenchmarkToolMissing
-    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"coblang 0.0.2\n");
     check(
         run_benchmark_suite(base_args, env, &fs, &runner).is_err(),
         "both gnu compilers missing in AutoDetect",
@@ -981,13 +1130,13 @@ fn exercise_version_and_oracle_mode_branches(
     // Required mode missing binary & Required mode --version failure
     let mut req_args = base_args.clone();
     req_args.cobc_mode = CompilerAvailabilityMode::Required;
-    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"coblang 0.0.2\n");
     check(
         run_benchmark_suite(&req_args, env, &fs, &runner).is_err(),
         "required cobc missing",
     )?;
     fs.add_executable("/bin/cobc");
-    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"coblang 0.0.2\n");
     check(
         run_benchmark_suite(&req_args, env, &fs, &runner).is_err(),
         "required cobc --version fail",
@@ -997,18 +1146,18 @@ fn exercise_version_and_oracle_mode_branches(
     let mut exp_gcob = base_args.clone();
     exp_gcob.cobc_mode = CompilerAvailabilityMode::Disabled;
     exp_gcob.gcobol_bin = Some(PathBuf::from("/bin/gcobol"));
-    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"coblang 0.0.2\n");
     check(
         run_benchmark_suite(&exp_gcob, env, &fs, &runner).is_err(),
         "explicit --gcobol-bin missing",
     )?;
     fs.add_executable("/bin/gcobol");
-    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"coblang 0.0.2\n");
     check(
         run_benchmark_suite(&exp_gcob, env, &fs, &runner).is_err(),
         "explicit --gcobol-bin version fail",
     )?;
-    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"coblang 0.0.2\n");
     runner.push_ok(b"gcobol 16.0.0\n");
     check(
         run_benchmark_suite(&exp_gcob, env, &fs, &runner).is_err(),
@@ -1016,7 +1165,7 @@ fn exercise_version_and_oracle_mode_branches(
     )?;
 
     // AutoDetect without explicit where cobc exists but cobc --version fails
-    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"coblang 0.0.2\n");
     check(
         run_benchmark_suite(base_args, env, &fs, &runner).is_err(),
         "autodetect cobc --version failure",
@@ -1027,7 +1176,7 @@ fn exercise_version_and_oracle_mode_branches(
     auto_cobc_only.cobc_mode = CompilerAvailabilityMode::AutoDetect;
     auto_cobc_only.gcobol_mode = CompilerAvailabilityMode::Disabled;
     runner.clear();
-    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"coblang 0.0.2\n");
     runner.push_ok(b"cobc 3.2.0\n");
     check(
         run_benchmark_suite(&auto_cobc_only, env, &fs, &runner).is_err(),
@@ -1041,7 +1190,7 @@ fn exercise_version_and_oracle_mode_branches(
     req_ok.coblang_bin = Some(PathBuf::from("coblang"));
     req_ok.gcobol_mode = CompilerAvailabilityMode::Disabled;
     runner.clear();
-    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"coblang 0.0.2\n");
     runner.push_ok(b"cobc 3.2.0\n");
     check(
         run_benchmark_suite(&req_ok, &empty_rt_env, &fs, &runner).is_err(),
@@ -1067,7 +1216,7 @@ fn runner_workload_faults_parity_and_modes_cover_all_branches() -> Result<()> {
     let bad_suite_fs = InMemoryBenchmarkFs::new();
     seed_four_way_vfs(&bad_suite_fs);
     bad_suite_fs.inject_fault(Path::new("/repo/suite"));
-    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"coblang 0.0.2\n");
     runner.push_ok(b"cobc 3.2.0\n");
     runner.push_ok(b"gcobol 16.0.0\n");
     check(
@@ -1078,7 +1227,7 @@ fn runner_workload_faults_parity_and_modes_cover_all_branches() -> Result<()> {
     let bad_stem_fs = InMemoryBenchmarkFs::new();
     seed_four_way_vfs(&bad_stem_fs);
     bad_stem_fs.put_file(Path::new("/repo/suite/bad stem.cob"), b"X");
-    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"coblang 0.0.2\n");
     runner.push_ok(b"cobc 3.2.0\n");
     runner.push_ok(b"gcobol 16.0.0\n");
     check(
@@ -1086,18 +1235,25 @@ fn runner_workload_faults_parity_and_modes_cover_all_branches() -> Result<()> {
         "invalid stem filename rejected",
     )?;
 
-    // Staging faults: sandbox mkdir, source read, staged write, missing compiled binary
-    for fault_target in [
-        "/work/bench_01",
-        "/repo/suite/bench_01.cob",
-        "/work/bench_01/workload.cob",
+    // Staging faults: sandbox mkdir, source read, o2/o3/cobc/gcobol slot staging, missing compiled binary
+    for (fault_target, pre_oks) in [
+        ("/work/bench_01", 3_usize),
+        ("/repo/suite/bench_01.cob", 3),
+        ("/work/bench_01/slot_coblang_o2", 3),
+        ("/work/bench_01/slot_coblang_o2/workload.cob", 3),
+        ("/work/bench_01/slot_coblang_o3", 5),
+        ("/work/bench_01/slot_cobc", 7),
+        ("/work/bench_01/slot_gcobol", 9),
     ] {
         let ffs = InMemoryBenchmarkFs::new();
         seed_four_way_vfs(&ffs);
         ffs.inject_fault(Path::new(fault_target));
-        runner.push_ok(b"coblang 0.0.1\n");
+        runner.push_ok(b"coblang 0.0.2\n");
         runner.push_ok(b"cobc 3.2.0\n");
         runner.push_ok(b"gcobol 16.0.0\n");
+        for _ in 3..pre_oks {
+            runner.push_ok(b"OK\n");
+        }
         check(
             run_benchmark_suite(&base, &env, &ffs, &runner).is_err(),
             "staging fault",
@@ -1106,8 +1262,10 @@ fn runner_workload_faults_parity_and_modes_cover_all_branches() -> Result<()> {
 
     let miss_exe_fs = InMemoryBenchmarkFs::new();
     seed_four_way_vfs(&miss_exe_fs);
-    miss_exe_fs.inject_fault(&Path::new("/work/bench_01").join(CoblangOptSlot::O2.exe_name()));
-    runner.push_ok(b"coblang 0.0.1\n");
+    miss_exe_fs.inject_fault(
+        &Path::new("/work/bench_01/slot_coblang_o2").join(CoblangOptSlot::O2.exe_name()),
+    );
+    runner.push_ok(b"coblang 0.0.2\n");
     runner.push_ok(b"cobc 3.2.0\n");
     runner.push_ok(b"gcobol 16.0.0\n");
     runner.push_ok(b"");
@@ -1159,7 +1317,7 @@ fn exercise_probe_and_hyperfine_failures(
             timeout_state: ProcessTimeoutState::CompletedWithinLimit,
         },
     ] {
-        runner.push_ok(b"coblang 0.0.1\n");
+        runner.push_ok(b"coblang 0.0.2\n");
         runner.push_ok(b"cobc 3.2.0\n");
         runner.push_ok(b"gcobol 16.0.0\n");
         runner.push_raw(Ok(bad_out));
@@ -1218,7 +1376,10 @@ fn exercise_probe_and_hyperfine_failures(
 
     let bad_json_fs = InMemoryBenchmarkFs::new();
     seed_four_way_vfs(&bad_json_fs);
-    bad_json_fs.put_file(Path::new("/work/bench_01/compile_cobc_o2.json"), b"{bad");
+    bad_json_fs.put_file(
+        Path::new("/work/bench_01/slot_cobc/compile_cobc_o2.json"),
+        b"{bad",
+    );
     push_four_way_responses(&runner, b"42\n", b"42\n", b"42\n", b"42\n", 1);
     check(
         run_benchmark_suite(base, env, &bad_json_fs, &runner).is_err(),
@@ -1329,16 +1490,11 @@ fn exercise_print_only_and_cli_runner(runner: &RecordedProcessRunner) -> Result<
     single_fs.add_executable("/bin/hyperfine");
     single_fs.put_file(Path::new("/repo/suite/bench_01.cob"), b"ID.\n");
     let sb = Path::new("/work/bench_01");
-    for exe in [CoblangOptSlot::O2.exe_name(), CoblangOptSlot::O3.exe_name()] {
-        single_fs.put_file(&sb.join(exe), &[0_u8; 2_048]);
-    }
-    for jf in [
-        "compile_coblang_o2.json",
-        "run_coblang_o2.json",
-        "compile_coblang_o3.json",
-        "run_coblang_o3.json",
-    ] {
-        single_fs.put_file(&sb.join(jf), SAMPLE_HF_V2_JSON);
+    for slot in [CoblangOptSlot::O2, CoblangOptSlot::O3] {
+        let sdir = sb.join(slot.sandbox_subdir_name());
+        single_fs.put_file(&sdir.join(slot.exe_name()), &[0_u8; 2_048]);
+        single_fs.put_file(&sdir.join(slot.compile_json_name()), SAMPLE_HF_V2_JSON);
+        single_fs.put_file(&sdir.join(slot.run_json_name()), SAMPLE_HF_V2_JSON);
     }
     let mut out_buf = Vec::new();
     let mut err_buf = Vec::new();
@@ -1373,7 +1529,7 @@ fn exercise_print_only_and_cli_runner(runner: &RecordedProcessRunner) -> Result<
         "run_bench_cli help, invalid flag, and error exit codes",
     )?;
 
-    runner.push_ok(b"coblang 0.0.1\n");
+    runner.push_ok(b"coblang 0.0.2\n");
     runner.push_ok(b"");
     runner.push_ok(b"OK\n");
     runner.push_ok(b"");
@@ -1645,6 +1801,7 @@ fn exercise_ratchet_ceiling_matrix(tol5: O3SlowdownTolerancePct) -> Result<()> {
 
     let mut args = sample_bench_args()?;
     args.max_workload_ratio = Some(SpeedupRatioCeiling::try_new(1.0)?);
+    args.max_geomean_ratio = Some(SpeedupRatioCeiling::try_new(1.0)?);
     args.max_total_ratio = Some(SpeedupRatioCeiling::try_new(1.0)?);
     args.o3_vs_o2_tolerance = Some(tol5);
     verify_regression_ratchets(&args, core::slice::from_ref(&row_measured))?;
@@ -1674,6 +1831,18 @@ fn exercise_ratchet_ceiling_matrix(tol5: O3SlowdownTolerancePct) -> Result<()> {
         "workload-ratio O3 ceiling exceeded",
     )?;
     args.max_workload_ratio = None;
+    args.max_geomean_ratio = Some(SpeedupRatioCeiling::try_new(0.81)?);
+    check(
+        matches!(
+            verify_regression_ratchets(&args, core::slice::from_ref(&row_measured)),
+            Err(CoblangError::BenchmarkRegressionExceeded {
+                metric: "geomean-ratio",
+                ..
+            })
+        ),
+        "geomean-ratio ceiling exceeded",
+    )?;
+    args.max_geomean_ratio = None;
     args.max_total_ratio = Some(SpeedupRatioCeiling::try_new(0.81)?);
     check(
         matches!(
@@ -1826,8 +1995,10 @@ goto hloop\r\n\
         rt_lib_dir: None,
         cobc_mode: CompilerAvailabilityMode::Required,
         gcobol_mode: CompilerAvailabilityMode::Required,
+        platform_override: Some(BenchmarkHostPlatform::LinuxX86_64),
         update_mode: TableUpdateMode::UpdateInPlace,
         max_workload_ratio: Some(SpeedupRatioCeiling::try_new(1.5)?),
+        max_geomean_ratio: Some(SpeedupRatioCeiling::try_new(1.5)?),
         max_total_ratio: Some(SpeedupRatioCeiling::try_new(1.5)?),
         o3_vs_o2_tolerance: Some(O3SlowdownTolerancePct::try_new(10.0)?),
     };
@@ -1923,11 +2094,109 @@ fn windows_msvc_ports_domain_and_env_forwarding_branches() -> Result<()> {
             && GnuOracleKind::Gcobol.exe_name_for_os(TargetOsFamily::Linux) == "gcobol_o2_bin"
             && CoblangOptSlot::O2.exe_name_for_os(TargetOsFamily::Linux) == "coblang_o2_bin"
             && CoblangOptSlot::O3.exe_name_for_os(TargetOsFamily::Linux) == "coblang_o3_bin"
-            && format_sandbox_run_command("a.exe", TargetOsFamily::Windows) == ".\\a.exe"
+            && format_sandbox_run_command("a.exe", TargetOsFamily::Windows) == "'.\\a.exe'"
             && format_sandbox_run_command("a", TargetOsFamily::Linux) == "./a",
         "exe_name_for_os and format_sandbox_run_command",
     )?;
+    exercise_ambient_hardware_metadata()?;
     exercise_windows_resolve_and_env()
+}
+
+/// Exercises every branch of `extract_llvm_version_from_banner` and `detect_ambient_hardware_metadata`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if any hardware metadata extraction branch fails.
+fn exercise_ambient_hardware_metadata() -> Result<()> {
+    check(
+        extract_llvm_version_from_banner("coblang 0.0.2 [MLIR/LLVM 20]") == "20"
+            && extract_llvm_version_from_banner("coblang 0.0.2 [MLIR/LLVM ]") == "unknown"
+            && extract_llvm_version_from_banner("coblang 0.0.2 [MLIR/LLVM 20") == "unknown"
+            && extract_llvm_version_from_banner("coblang 0.0.2") == "unknown",
+        "extract_llvm_version_from_banner branches",
+    )?;
+
+    let empty_env = ToolSearchEnv::from_raw_parts(None, None, Vec::new());
+    check(
+        detect_ambient_hardware_metadata(
+            BenchmarkHostPlatform::LinuxX86_64,
+            "coblang 0.0.2 [MLIR/LLVM 20]",
+            &empty_env,
+        )
+        .is_none(),
+        "empty ambient env yields None hardware metadata",
+    )?;
+
+    let full_env = ToolSearchEnv::from_raw_parts(
+        None,
+        None,
+        vec![
+            (
+                String::from("COBLANG_BENCH_OS_VERSION"),
+                String::from("macOS 15.4"),
+            ),
+            (
+                String::from("COBLANG_BENCH_CPU_MODEL"),
+                String::from("Apple M3 Max"),
+            ),
+            (
+                String::from("COBLANG_BENCH_LOGICAL_CORES"),
+                String::from("16"),
+            ),
+            (
+                String::from("COBLANG_BENCH_HYPERFINE_VERSION"),
+                String::from("hyperfine 2.0.0"),
+            ),
+        ],
+    );
+    let hw_full = detect_ambient_hardware_metadata(
+        BenchmarkHostPlatform::MacOsAarch64,
+        "coblang 0.0.2 [MLIR/LLVM 20]",
+        &full_env,
+    );
+    check(
+        hw_full.as_ref().map(|h| h.logical_cores.get()) == Some(16)
+            && hw_full.as_ref().map(|h| h.llvm_version.as_str()) == Some("20"),
+        "full ambient env populates RunnerHardwareMetadata",
+    )?;
+
+    let fallback_env = ToolSearchEnv::from_raw_parts(
+        None,
+        None,
+        vec![
+            (String::from("ImageOS"), String::from("ubuntu24")),
+            (
+                String::from("COBLANG_BENCH_LOGICAL_CORES"),
+                String::from("invalid"),
+            ),
+        ],
+    );
+    let hw_fb = detect_ambient_hardware_metadata(
+        BenchmarkHostPlatform::LinuxAarch64,
+        "coblang 0.0.2",
+        &fallback_env,
+    );
+    check(
+        hw_fb.as_ref().map(|h| h.logical_cores.get()) == Some(1)
+            && hw_fb.as_ref().map(|h| h.cpu_model.as_str()) == Some("aarch64-unknown-linux-gnu")
+            && hw_fb.as_ref().map(|h| h.hyperfine_version.as_str()) == Some("hyperfine"),
+        "ImageOS fallback populates defaults",
+    )?;
+
+    let blank_runner_env = ToolSearchEnv::from_raw_parts(
+        None,
+        None,
+        vec![(String::from("RUNNER_OS"), String::from("   "))],
+    );
+    check(
+        detect_ambient_hardware_metadata(
+            BenchmarkHostPlatform::WindowsX86_64,
+            "coblang 0.0.2",
+            &blank_runner_env,
+        )
+        .is_none(),
+        "blank RUNNER_OS rejected by RunnerHardwareMetadata::try_new",
+    )
 }
 
 /// Exercises `resolve_binary_for_os` and `build_subprocess_env_for_os` across Windows `PATHEXT` and `PATH` states.
@@ -2031,5 +2300,627 @@ fn exercise_windows_resolve_and_env() -> Result<()> {
                 .iter()
                 .any(|(k, v)| k == "PATH" && v == "/usr/bin"),
         "build_subprocess_env_for_os Windows PATH prepending and MSVC forwarding",
+    )?;
+    exercise_oracle_env_isolation_and_overrides()
+}
+
+/// Exercises `resolve_oracle_override_for_os`, `override_env_var`, and `build_oracle_subprocess_env_for_os`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if any oracle env isolation assertion fails.
+fn exercise_oracle_env_isolation_and_overrides() -> Result<()> {
+    check(
+        GnuOracleKind::Cobc.override_env_var() == "COBC_BIN"
+            && GnuOracleKind::Gcobol.override_env_var() == "GCOBOL_BIN",
+        "override_env_var names",
+    )?;
+
+    let env_full = ToolSearchEnv {
+        sibling_bin_dir: None,
+        path_dirs: Vec::new(),
+        ambient_env: vec![
+            (String::from("COBC_BIN"), String::from(" C:/msys/cobc.exe ")),
+            (String::from("GCOBOL_BIN"), String::from("   ")),
+            (
+                String::from("COBC_EXTRA_PATH"),
+                String::from("C:\\msys\\bin"),
+            ),
+            (
+                String::from("COB_CONFIG_DIR"),
+                String::from("C:\\msys\\cfg"),
+            ),
+            (
+                String::from("GCOBOL_EXTRA_PATH"),
+                String::from("/opt/gcobol/bin"),
+            ),
+            (
+                String::from("GCOBOL_LD_LIBRARY_PATH"),
+                String::from("/opt/gcobol/lib64"),
+            ),
+        ],
+    };
+    check(
+        env_full.resolve_oracle_override_for_os(
+            "COBC_BIN",
+            Some(Path::new("/cli/cobc")),
+            TargetOsFamily::Windows,
+        ) == Some(PathBuf::from("/cli/cobc"))
+            && env_full.resolve_oracle_override_for_os("COBC_BIN", None, TargetOsFamily::Windows)
+                == Some(PathBuf::from("C:/msys/cobc.exe"))
+            && env_full
+                .resolve_oracle_override_for_os("GCOBOL_BIN", None, TargetOsFamily::Linux)
+                .is_none()
+            && env_full
+                .resolve_oracle_override_for_os("ABSENT", None, TargetOsFamily::Linux)
+                .is_none(),
+        "resolve_oracle_override_for_os branches",
+    )?;
+    exercise_oracle_subprocess_env_matrix(&env_full)
+}
+
+/// Exercises `build_oracle_subprocess_env_for_os` across Windows, Linux, populated, and bare environments.
+///
+/// # Arguments
+///
+/// * `env_full` - Populated [`ToolSearchEnv`] containing `COBC_*` and `GCOBOL_*` overrides.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if any environment vector check fails.
+fn exercise_oracle_subprocess_env_matrix(env_full: &ToolSearchEnv) -> Result<()> {
+    let base_with_vars = vec![
+        (String::from("PATH"), String::from("C:\\VC\\bin")),
+        (String::from("LD_LIBRARY_PATH"), String::from("/usr/lib")),
+    ];
+    let cobc_win = build_oracle_subprocess_env_for_os(
+        &base_with_vars,
+        GnuOracleKind::Cobc,
+        env_full,
+        TargetOsFamily::Windows,
+    );
+    let cobc_empty = build_oracle_subprocess_env_for_os(
+        &[],
+        GnuOracleKind::Cobc,
+        env_full,
+        TargetOsFamily::Linux,
+    );
+    let gcob_linux = build_oracle_subprocess_env_for_os(
+        &base_with_vars,
+        GnuOracleKind::Gcobol,
+        env_full,
+        TargetOsFamily::Linux,
+    );
+    let gcob_empty = build_oracle_subprocess_env_for_os(
+        &[],
+        GnuOracleKind::Gcobol,
+        env_full,
+        TargetOsFamily::Windows,
+    );
+    let bare_env = ToolSearchEnv::from_raw_parts(None, None, Vec::new());
+    let cobc_bare = build_oracle_subprocess_env_for_os(
+        &[],
+        GnuOracleKind::Cobc,
+        &bare_env,
+        TargetOsFamily::Linux,
+    );
+    let gcob_bare = build_oracle_subprocess_env_for_os(
+        &[],
+        GnuOracleKind::Gcobol,
+        &bare_env,
+        TargetOsFamily::Linux,
+    );
+    check(
+        cobc_win
+            .iter()
+            .any(|(k, v)| k == "PATH" && v == "C:\\msys\\bin;C:\\VC\\bin")
+            && cobc_win.iter().any(|(k, _)| k == "COB_CONFIG_DIR")
+            && cobc_empty
+                .iter()
+                .any(|(k, v)| k == "PATH" && v == "C:\\msys\\bin")
+            && gcob_linux
+                .iter()
+                .any(|(k, v)| k == "LD_LIBRARY_PATH" && v == "/opt/gcobol/lib64:/usr/lib")
+            && gcob_empty
+                .iter()
+                .any(|(k, v)| k == "LD_LIBRARY_PATH" && v == "/opt/gcobol/lib64")
+            && cobc_bare.is_empty()
+            && gcob_bare.is_empty(),
+        "build_oracle_subprocess_env_for_os isolation",
     )
+}
+
+/// Tests [`RunnerHardwareMetadata`], [`ReleaseTagName`], [`RequiredPlatformSet`], and `merge-reports` CLI parsing.
+#[test]
+fn merge_reports_domain_and_cli_cover_all_branches() -> Result<()> {
+    let hw_a = RunnerHardwareMetadata::try_new("macOS 15", "Apple M3", 8, "20", "2.0.0")?;
+    let hw_b = RunnerHardwareMetadata::try_new("Ubuntu 24.04", "ARM Neoverse", 4, "20", "2.0.0")?;
+    assert_value_traits(&hw_a, &hw_b)?;
+    check(
+        RunnerHardwareMetadata::try_new("os", "cpu", 0, "20", "2.0").is_err()
+            && RunnerHardwareMetadata::try_new("  ", "cpu", 2, "20", "2.0").is_err()
+            && RunnerHardwareMetadata::try_new("os", "", 2, "20", "2.0").is_err()
+            && RunnerHardwareMetadata::try_new("os", "cpu", 2, "", "2.0").is_err()
+            && RunnerHardwareMetadata::try_new("os", "cpu", 2, "20", "").is_err(),
+        "RunnerHardwareMetadata validation",
+    )?;
+
+    let tag_a = ReleaseTagName::new("v0.1.0")?;
+    let tag_b = ReleaseTagName::new("v0.2.0-rc1")?;
+    assert_value_traits(&tag_a, &tag_b)?;
+    let mut tag_set = BTreeSet::new();
+    tag_set.insert(tag_a.clone());
+    check(
+        tag_a.as_str() == "v0.1.0"
+            && tag_set.contains(&tag_a)
+            && ReleaseTagName::new("").is_err()
+            && ReleaseTagName::new("v1 0").is_err()
+            && ReleaseTagName::new("v1\x07").is_err(),
+        "ReleaseTagName validation",
+    )?;
+
+    let empty_req = RequiredPlatformSet::empty();
+    let five_req = RequiredPlatformSet::parse_csv("all-five")?;
+    let csv_req = RequiredPlatformSet::parse_csv("macos-aarch64, linux-x86_64")?;
+    assert_value_traits(&empty_req, &five_req)?;
+    check(
+        empty_req.is_empty()
+            && !five_req.is_empty()
+            && five_req.platforms().len() == 5
+            && csv_req.platforms().len() == 2
+            && RequiredPlatformSet::parse_csv("   ").is_err()
+            && RequiredPlatformSet::parse_csv("macos-aarch64,nope").is_err(),
+        "RequiredPlatformSet validation",
+    )?;
+
+    exercise_merge_reports_cli_parsing()
+}
+
+/// Exercises `parse_benchmark_cli` for `run-suite` and `merge-reports` subcommands.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if any CLI parse assertion fails.
+fn exercise_merge_reports_cli_parsing() -> Result<()> {
+    let cwd = Path::new("/repo");
+    let explicit_run = parse_benchmark_cli(&cli_vec(&["run-suite", "--warmup", "1"]), cwd)?;
+    let merge_help = parse_benchmark_cli(&cli_vec(&["merge-reports", "--help"]), cwd)?;
+    let merge_cmd = parse_benchmark_cli(
+        &cli_vec(&[
+            "merge-reports",
+            "--report",
+            "a.json",
+            "--report",
+            "/abs/b.json",
+            "--require-platforms",
+            "all-five",
+            "--tag",
+            "v1.0.0",
+            "--release-markdown-out",
+            "REL.md",
+            "--step-summary-out",
+            "/tmp/sum.md",
+            "--combined-json-out",
+            "matrix.json",
+        ]),
+        cwd,
+    )?;
+    assert_value_traits(&explicit_run, &merge_cmd)?;
+    check(
+        merge_help == BenchmarkCliCommand::Help,
+        "merge-reports help",
+    )?;
+    if let BenchmarkCliCommand::MergeReports(margs) = &merge_cmd {
+        let mut margs_b = (**margs).clone();
+        margs_b.tag = ReleaseTagName::new("v2.0.0")?;
+        assert_value_traits(&**margs, &margs_b)?;
+    }
+
+    for bad in [
+        &["merge-reports"][..],
+        &["merge-reports", "--unknown"],
+        &["merge-reports", "--report"],
+        &["merge-reports", "--report", ""],
+        &["merge-reports", "--require-platforms", "bad"],
+        &["merge-reports", "--tag", "bad tag"],
+        &["merge-reports", "--release-markdown-out", ""],
+        &["merge-reports", "--step-summary-out", ""],
+        &["merge-reports", "--combined-json-out", ""],
+    ] {
+        check(
+            parse_benchmark_cli(&cli_vec(bad), cwd).is_err(),
+            "invalid merge-reports flags rejected",
+        )?;
+    }
+    Ok(())
+}
+
+/// Builds a synthetic [`BenchmarkSuiteReport`] for `platform` and `stems`.
+///
+/// # Arguments
+///
+/// * `platform` - Target [`BenchmarkHostPlatform`].
+/// * `hardware` - Optional [`RunnerHardwareMetadata`].
+/// * `stems` - Workload stem strings.
+/// * `custom_unavail` - Optional custom unavailability string for `gcobol`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if workload stem construction fails.
+fn make_synthetic_report(
+    platform: BenchmarkHostPlatform,
+    hardware: Option<RunnerHardwareMetadata>,
+    stems: &[&str],
+    custom_unavail: Option<&str>,
+) -> Result<BenchmarkSuiteReport> {
+    let sample = SampleStats {
+        median: Microseconds::from_raw(50_000),
+        stddev: Microseconds::from_raw(1_000),
+        peak_rss: ByteSize::from_raw(3_145_728),
+    };
+    let metrics = CompilerModeMetrics {
+        compile: sample,
+        execution: sample,
+        binary_size: ByteSize::from_raw(51_200),
+    };
+    let mut rows = Vec::with_capacity(stems.len());
+    for raw in stems {
+        let gcobol = match custom_unavail {
+            Some(reason) => OracleSlotState::Unavailable {
+                reason: reason.to_owned(),
+            },
+            None => OracleSlotState::Measured(metrics),
+        };
+        rows.push(BenchmarkWorkloadRow {
+            stem: WorkloadStem::new(raw)?,
+            cobc: OracleSlotState::Measured(metrics),
+            gcobol,
+            coblang_o2: metrics,
+            coblang_o3: metrics,
+        });
+    }
+    let meta = BenchmarkTableMeta {
+        platform,
+        coblang_version: "coblang 0.0.2",
+        cobc_header: "cobc 3.2.0",
+        gcobol_header: "gcobol 16.0",
+    };
+    let rendered_table = render_benchmark_table_with_meta(&rows, &meta);
+    Ok(BenchmarkSuiteReport {
+        platform,
+        hardware,
+        coblang_version: String::from("coblang 0.0.2"),
+        cobc_header: String::from("cobc 3.2.0"),
+        gcobol_header: String::from("gcobol 16.0"),
+        rows,
+        rendered_table,
+    })
+}
+
+/// Tests lossless JSON round-trip, schema error paths, 5-platform alignment, and `execute_merge_reports`.
+#[test]
+fn report_io_roundtrip_schema_and_merge_cover_all_branches() -> Result<()> {
+    let hw = RunnerHardwareMetadata::try_new("Ubuntu 24.04", "AMD EPYC", 4, "20", "2.0.0")?;
+    let rep_full = make_synthetic_report(
+        BenchmarkHostPlatform::LinuxX86_64,
+        Some(hw),
+        &["bench_01", "bench_02"],
+        None,
+    )?;
+    let rep_custom_unavail = make_synthetic_report(
+        BenchmarkHostPlatform::WindowsX86_64,
+        None,
+        &["bench_01", "bench_02"],
+        Some("Linux ELF upstream"),
+    )?;
+    let rep_null_unavail = make_synthetic_report(
+        BenchmarkHostPlatform::MacOsAarch64,
+        None,
+        &["bench_01", "bench_02"],
+        Some("not installed"),
+    )?;
+    let rep_empty = make_synthetic_report(BenchmarkHostPlatform::Other, None, &[], None)?;
+
+    for rep in [
+        &rep_full,
+        &rep_custom_unavail,
+        &rep_null_unavail,
+        &rep_empty,
+    ] {
+        let json = render_benchmark_json(rep);
+        let parsed = parse_benchmark_report_json("rt.json", &json)?;
+        check(
+            &parsed == rep,
+            "lossless BenchmarkSuiteReport JSON roundtrip",
+        )?;
+    }
+
+    exercise_report_json_schema_errors()?;
+    exercise_alignment_and_merge_execution()
+}
+
+/// Exercises every `CoblangError::BenchmarkReportSchema` rejection branch in `parse_benchmark_report_json`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if a malformed JSON input unexpectedly succeeds.
+fn exercise_report_json_schema_errors() -> Result<()> {
+    let valid_metrics = "{\"compile_median_us\":1,\"compile_stddev_us\":1,\"compile_peak_rss_bytes\":1,\"run_median_us\":1,\"run_stddev_us\":1,\"run_peak_rss_bytes\":1,\"binary_bytes\":1}";
+    let cases = [
+        "{bad",
+        "[]",
+        "{}",
+        "{\"platform_slug\":1}",
+        "{\"platform_slug\":\"nope\"}",
+        "{\"platform_slug\":\"linux-x86_64\",\"hardware\":true}",
+        "{\"platform_slug\":\"linux-x86_64\",\"hardware\":{}}",
+        "{\"platform_slug\":\"linux-x86_64\",\"hardware\":{\"os_version\":\"x\",\"cpu_model\":\"c\",\"logical_cores\":\"bad\"}}",
+        "{\"platform_slug\":\"linux-x86_64\",\"hardware\":{\"os_version\":\"x\",\"cpu_model\":\"c\",\"logical_cores\":-1}}",
+        "{\"platform_slug\":\"linux-x86_64\",\"hardware\":{\"os_version\":\"x\",\"cpu_model\":\"c\",\"logical_cores\":5000000000}}",
+        "{\"platform_slug\":\"linux-x86_64\",\"hardware\":{\"os_version\":\"x\",\"cpu_model\":\"c\",\"logical_cores\":0,\"llvm_version\":\"20\",\"hyperfine_version\":\"2.0\"}}",
+        "{\"platform_slug\":\"linux-x86_64\",\"coblang_version\":\"c\",\"cobc_header\":\"h\",\"gcobol_header\":\"g\",\"workloads\":true}",
+        "{\"platform_slug\":\"linux-x86_64\",\"coblang_version\":\"c\",\"cobc_header\":\"h\",\"gcobol_header\":\"g\",\"workloads\":[1]}",
+        "{\"platform_slug\":\"linux-x86_64\",\"coblang_version\":\"c\",\"cobc_header\":\"h\",\"gcobol_header\":\"g\",\"workloads\":[{\"workload\":\"bad stem\"}]}",
+        "{\"platform_slug\":\"linux-x86_64\",\"coblang_version\":\"c\",\"cobc_header\":\"h\",\"gcobol_header\":\"g\",\"workloads\":[{\"workload\":\"b1\"}]}",
+        "{\"platform_slug\":\"linux-x86_64\",\"coblang_version\":\"c\",\"cobc_header\":\"h\",\"gcobol_header\":\"g\",\"workloads\":[{\"workload\":\"b1\",\"cobc\":true}]}",
+        "{\"platform_slug\":\"linux-x86_64\",\"coblang_version\":\"c\",\"cobc_header\":\"h\",\"gcobol_header\":\"g\",\"workloads\":[{\"workload\":\"b1\",\"cobc\":{\"unavailable_reason\":1}}]}",
+        "{\"platform_slug\":\"linux-x86_64\",\"coblang_version\":\"c\",\"cobc_header\":\"h\",\"gcobol_header\":\"g\",\"workloads\":[{\"workload\":\"b1\",\"cobc\":null,\"gcobol\":null}]}",
+        "{\"platform_slug\":\"linux-x86_64\",\"coblang_version\":\"c\",\"cobc_header\":\"h\",\"gcobol_header\":\"g\",\"workloads\":[{\"workload\":\"b1\",\"cobc\":null,\"gcobol\":null,\"coblang_o2\":1,\"coblang_o3\":1}]}",
+        "{\"platform_slug\":\"linux-x86_64\",\"coblang_version\":\"c\",\"cobc_header\":\"h\",\"gcobol_header\":\"g\",\"workloads\":[{\"workload\":\"b1\",\"cobc\":null,\"gcobol\":null,\"coblang_o2\":{}}]}",
+    ];
+    for bad in cases {
+        check(
+            matches!(
+                parse_benchmark_report_json("bad.json", bad),
+                Err(CoblangError::BenchmarkReportSchema { .. })
+            ),
+            "malformed report json rejected",
+        )?;
+    }
+
+    for miss_metric in [
+        "compile_median_us",
+        "compile_stddev_us",
+        "compile_peak_rss_bytes",
+        "run_median_us",
+        "run_stddev_us",
+        "run_peak_rss_bytes",
+        "binary_bytes",
+    ] {
+        let broken = valid_metrics.replace(&format!("\"{miss_metric}\":1"), "\"x\":1");
+        let doc = format!(
+            "{{\"platform_slug\":\"linux-x86_64\",\"coblang_version\":\"c\",\"cobc_header\":\"h\",\"gcobol_header\":\"g\",\"workloads\":[{{\"workload\":\"b1\",\"cobc\":null,\"gcobol\":null,\"coblang_o2\":{broken},\"coblang_o3\":{valid_metrics}}}]}}"
+        );
+        check(
+            parse_benchmark_report_json("m.json", &doc).is_err(),
+            "missing metric field rejected",
+        )?;
+    }
+    for miss_hw in ["cpu_model", "llvm_version", "hyperfine_version"] {
+        let hw_ok = "{\"os_version\":\"u\",\"cpu_model\":\"c\",\"logical_cores\":2,\"llvm_version\":\"20\",\"hyperfine_version\":\"2.0\"}";
+        let broken_hw = hw_ok.replace(&format!("\"{miss_hw}\":"), "\"other\":");
+        let doc = format!(
+            "{{\"platform_slug\":\"linux-x86_64\",\"hardware\":{broken_hw},\"coblang_version\":\"c\",\"cobc_header\":\"h\",\"gcobol_header\":\"g\",\"workloads\":[]}}"
+        );
+        check(
+            parse_benchmark_report_json("hw.json", &doc).is_err(),
+            "missing hardware field rejected",
+        )?;
+    }
+    for miss_root in ["coblang_version", "cobc_header", "gcobol_header"] {
+        let base = "{\"platform_slug\":\"linux-x86_64\",\"coblang_version\":\"c\",\"cobc_header\":\"h\",\"gcobol_header\":\"g\",\"workloads\":[]}";
+        let broken = base.replace(&format!("\"{miss_root}\":"), "\"other\":");
+        check(
+            parse_benchmark_report_json("r.json", &broken).is_err(),
+            "missing root string field rejected",
+        )?;
+    }
+    Ok(())
+}
+
+/// Exercises `validate_aligned_platform_reports`, `execute_merge_reports`, and `run_bench_cli` `merge-reports`.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if any alignment or merge test fails.
+fn exercise_alignment_and_merge_execution() -> Result<()> {
+    check(
+        matches!(
+            validate_aligned_platform_reports(&[], &RequiredPlatformSet::empty()),
+            Err(CoblangError::BenchmarkMatrixIncomplete { .. })
+        ),
+        "empty report list rejected",
+    )?;
+
+    let mut five_reports = Vec::new();
+    for plat in BenchmarkHostPlatform::FIVE_CI_TARGETS.into_iter().rev() {
+        five_reports.push(make_synthetic_report(
+            plat,
+            None,
+            &["bench_01", "bench_02"],
+            None,
+        )?);
+    }
+
+    let sample_one = make_synthetic_report(
+        BenchmarkHostPlatform::MacOsAarch64,
+        None,
+        &["bench_01", "bench_02"],
+        None,
+    )?;
+    let dup = vec![sample_one.clone(), sample_one.clone()];
+    check(
+        matches!(
+            validate_aligned_platform_reports(&dup, &RequiredPlatformSet::empty()),
+            Err(CoblangError::BenchmarkMatrixIncomplete { .. })
+        ),
+        "duplicate platform rejected",
+    )?;
+    check(
+        matches!(
+            validate_aligned_platform_reports(
+                five_reports.get(..2).unwrap_or(&[]),
+                &RequiredPlatformSet::five_ci_targets()
+            ),
+            Err(CoblangError::BenchmarkMatrixIncomplete { .. })
+        ),
+        "missing required platform rejected",
+    )?;
+
+    let mismatch_rep = make_synthetic_report(
+        BenchmarkHostPlatform::LinuxAarch64,
+        None,
+        &["bench_01"],
+        None,
+    )?;
+    check(
+        matches!(
+            validate_aligned_platform_reports(
+                &[sample_one, mismatch_rep],
+                &RequiredPlatformSet::empty()
+            ),
+            Err(CoblangError::BenchmarkWorkloadSetMismatch { .. })
+        ),
+        "workload set mismatch rejected",
+    )?;
+
+    let aligned =
+        validate_aligned_platform_reports(&five_reports, &RequiredPlatformSet::five_ci_targets())?;
+    check(
+        aligned.first().map(|r| r.platform) == Some(BenchmarkHostPlatform::MacOsAarch64)
+            && aligned.last().map(|r| r.platform) == Some(BenchmarkHostPlatform::LinuxAarch64),
+        "canonical 5-platform ordering",
+    )?;
+
+    exercise_merge_vfs_and_cli(&aligned)
+}
+
+/// Exercises `execute_merge_reports` VFS output files, write faults, and `run_bench_cli` exit codes.
+///
+/// # Arguments
+///
+/// * `aligned` - Canonical 5-platform report slice.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if any merge VFS or CLI check fails.
+fn exercise_merge_vfs_and_cli(aligned: &[BenchmarkSuiteReport]) -> Result<()> {
+    let vfs = InMemoryBenchmarkFs::new();
+    let mut report_paths = Vec::new();
+    for rep in aligned {
+        let p = PathBuf::from(format!("/in/{}.json", rep.platform.slug()));
+        vfs.put_file(&p, render_benchmark_json(rep).as_bytes());
+        report_paths.push(p);
+    }
+
+    let tag = ReleaseTagName::new("v0.1.0")?;
+    let minimal_args = MergeReportsCliArgs {
+        report_paths: report_paths.clone(),
+        required_platforms: RequiredPlatformSet::five_ci_targets(),
+        tag: tag.clone(),
+        release_markdown_out: None,
+        step_summary_out: None,
+        combined_json_out: None,
+    };
+    let out_min: MergedBenchmarkOutput = execute_merge_reports(&minimal_args, &vfs)?;
+
+    let full_args = MergeReportsCliArgs {
+        report_paths,
+        required_platforms: RequiredPlatformSet::five_ci_targets(),
+        tag: ReleaseTagName::new("v0.2.0")?,
+        release_markdown_out: Some(PathBuf::from("/out/REL.md")),
+        step_summary_out: Some(PathBuf::from("/out/SUM.md")),
+        combined_json_out: Some(PathBuf::from("/out/MATRIX.json")),
+    };
+    let out_full = execute_merge_reports(&full_args, &vfs)?;
+    assert_value_traits(&out_min, &out_full)?;
+
+    let matrix_raw = vfs.read_to_string(Path::new("/out/MATRIX.json"))?;
+    let _parsed_matrix = coblang_xml_json::parse_json_document(&matrix_raw)?;
+    let empty_matrix = render_combined_matrix_json(&tag, &[]);
+    let _parsed_empty_matrix = coblang_xml_json::parse_json_document(&empty_matrix)?;
+    let empty_sec = render_release_benchmark_section(&tag, &[]);
+    check(
+        out_full
+            .release_markdown
+            .contains("## Multi-Platform Compiler & Runtime Benchmarks (`v0.2.0`)")
+            && out_full.release_markdown.contains("<details>")
+            && empty_sec.contains("### Cross-Platform Executive Summary"),
+        "release benchmark section contents",
+    )?;
+
+    for fault_path in [
+        "/in/macos-aarch64.json",
+        "/out/REL.md",
+        "/out/SUM.md",
+        "/out/MATRIX.json",
+    ] {
+        let ffs = InMemoryBenchmarkFs::new();
+        for rep in aligned {
+            let p = PathBuf::from(format!("/in/{}.json", rep.platform.slug()));
+            ffs.put_file(&p, render_benchmark_json(rep).as_bytes());
+        }
+        ffs.inject_fault(Path::new(fault_path));
+        check(
+            execute_merge_reports(&full_args, &ffs).is_err(),
+            "execute_merge_reports I/O fault",
+        )?;
+    }
+
+    let env = ToolSearchEnv::from_raw_parts(None, None, Vec::new());
+    let runner = RecordedProcessRunner::new();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let ok_code = run_bench_cli(
+        &cli_vec(&[
+            "merge-reports",
+            "--report",
+            "/in/macos-aarch64.json",
+            "--tag",
+            "v0.1.0",
+        ]),
+        Path::new("/"),
+        &env,
+        &vfs,
+        &runner,
+        &mut stdout,
+        &mut stderr,
+    );
+    let err_code = run_bench_cli(
+        &cli_vec(&["merge-reports", "--report", "/missing.json"]),
+        Path::new("/"),
+        &env,
+        &vfs,
+        &runner,
+        &mut stdout,
+        &mut stderr,
+    );
+    check(
+        ok_code == 0 && err_code == 1,
+        "run_bench_cli merge-reports exit codes",
+    )
+}
+
+/// Audits all `.cob` files in `benchmarks/suite/` for clean-room SPDX headers and GCC `gcobol` (`<= 37`-digit) portability.
+#[test]
+fn benchmark_suite_dialect_portability_audit() -> Result<()> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let suite_dir = manifest_dir.join("../../benchmarks/suite");
+    let fs = StdBenchmarkFs;
+    let files = fs.list_cob_files_sorted(&suite_dir)?;
+    check(files.len() == 12, "benchmarks/suite contains 12 workloads")?;
+
+    for path in &files {
+        let src = fs.read_to_string(path)?;
+        check(
+            src.contains("SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception")
+                && src.contains("IDENTIFICATION DIVISION.")
+                && src.contains("PROGRAM-ID.")
+                && src.contains("STOP RUN.")
+                && !src.contains("9(38)")
+                && !src.contains("S9(30)V9(8)"),
+            "workload clean-room header and <= 37-digit gcobol compatibility",
+        )?;
+    }
+    Ok(())
 }

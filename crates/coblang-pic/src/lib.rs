@@ -62,5 +62,6 @@ pub use move_matrix::{
 pub use string_verbs::{
     StringDelimiter, StringFlowOutcome, StringSourcePiece, UnstringByteScanner, UnstringDelimSpec,
     UnstringFastOutcome, UnstringIntoSlot, UnstringMatchMode, execute_string, execute_unstring,
-    normalize_display_operand_bytes, unstring_single_delim_alpha_fast,
+    normalize_display_operand_bytes, normalize_display_operand_in_place, scan_next_unstring_token,
+    unstring_single_delim_alpha_fast,
 };

@@ -40,10 +40,11 @@ use crate::cfg_perform::PERFORM_STACK_STORAGE_BYTES;
 use crate::context::CobolMlirContext;
 use crate::fast_decimal::{
     CachedFastDecimal, FastDecimalBlockCache, FastDecimalExpr, FastDecimalLoadKind,
-    FastDecimalStoreKind, FastNumericWidth, HoistedLoopDecimalSlot, classify_fast_decimal_expr,
-    collect_fast_decimal_expr_loads, collect_fast_decimal_plan_accesses,
-    compute_non_aliased_fast_items, emit_fast_decimal_arith, emit_fast_decimal_cmp,
-    emit_pack_signed_fast_decimal_value, eval_fast_decimal_expr, try_classify_fast_decimal_arith,
+    FastDecimalStoreKind, FastNumericWidth, HoistedLoopDecimalSlot, ZonedZeroSignPolicy,
+    classify_fast_decimal_expr, collect_fast_decimal_expr_loads,
+    collect_fast_decimal_plan_accesses, compute_non_aliased_fast_items, emit_fast_decimal_arith,
+    emit_fast_decimal_cmp, emit_pack_signed_fast_decimal_value, eval_fast_decimal_expr,
+    eval_fast_decimal_load_with_sign, try_classify_fast_decimal_arith,
     try_classify_fast_decimal_cmp,
 };
 use crate::ops::{
@@ -3664,7 +3665,7 @@ fn lower_loop_stmt<'ctx, 'b, 'e: 'b>(
     let (kind, test_before, span) = modes;
     let (body, cycle_step) = slices;
     let loc = state.loc(span)?;
-    let hoisted_stores =
+    let hoisted_owner =
         setup_hoisted_loop_decimals(until, body, cycle_step, block, prog_ctx, state, loc);
 
     let cond_region = Region::new();
@@ -3708,7 +3709,9 @@ fn lower_loop_stmt<'ctx, 'b, 'e: 'b>(
     }
     .build(state.ctx, loc)?;
     let _ = block.append_operation(op);
-    flush_hoisted_loop_decimals(&hoisted_stores, block, prog_ctx, state, loc);
+    if let Some(hoisted_stores) = hoisted_owner.as_deref() {
+        flush_hoisted_loop_decimals(hoisted_stores, block, prog_ctx, state, loc);
+    }
     Ok(())
 }
 
@@ -3720,11 +3723,13 @@ struct PendingLoopDecimalWriteback<'a, 'ctx, 'e> {
     dst_kind: FastDecimalStoreKind,
     /// Entry-block `alloca` holding the unpacked signed integer value.
     val_slot: Value<'ctx, 'e>,
+    /// Entry-block `alloca` (`i1`) holding the physical negative sign bit (preserving `-0` on signed `ZonedDisplay`).
+    neg_slot: Value<'ctx, 'e>,
     /// Entry-block `alloca` (`i1`) set to `1` whenever at least one write executed in the loop.
     dirty_slot: Value<'ctx, 'e>,
 }
 
-/// Unpacks eligible non-aliased scalar `COMP-3` / `UnsignedAsciiZoned` items into entry-block `alloca`s
+/// Unpacks eligible non-aliased scalar `COMP-3` / `ZonedDecimal` items into entry-block `alloca`s
 /// before a pure `PERFORM` loop so LLVM `SROA` promotes loop accumulators into SSA registers.
 ///
 /// # Arguments
@@ -3744,38 +3749,40 @@ fn setup_hoisted_loop_decimals<'a, 'ctx, 'b, 'e: 'b>(
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
-) -> Vec<PendingLoopDecimalWriteback<'a, 'ctx, 'e>> {
+) -> Option<Vec<PendingLoopDecimalWriteback<'a, 'ctx, 'e>>> {
     let eligible = prog_ctx.hoisted_loop_decimals.borrow().is_empty()
         && !prog_ctx.has_ec_tracking
         && !prog_has_arith_osvs(prog_ctx.prog, state.interner)
         && !prog_has_marker_item(prog_ctx.prog, state.interner, "__COBLANG_GNU_DEBUG_NUMERIC")
         && !prog_has_marker_item(prog_ctx.prog, state.interner, "__COBLANG_NO_FAST_COMPARE");
     if !eligible {
-        return Vec::new();
+        return None;
     }
-    let mut loads = BTreeMap::new();
-    let mut stores = BTreeMap::new();
-    let is_pure = collect_cond_fast_decimals(until, prog_ctx, state.interner, &mut loads)
-        && collect_slice_fast_decimals(body, prog_ctx, state.interner, &mut loads, &mut stores)
-        && collect_slice_fast_decimals(
-            cycle_step,
-            prog_ctx,
-            state.interner,
-            &mut loads,
-            &mut stores,
-        );
-    for (&id, &(pl, st_kind, sc)) in &stores {
+    let mut collector = LoopDecimalHoistCollector::default();
+    let is_pure = collect_cond_fast_decimals(until, prog_ctx, state.interner, &mut collector)
+        && collect_slice_fast_decimals(body, prog_ctx, state.interner, &mut collector)
+        && collect_slice_fast_decimals(cycle_step, prog_ctx, state.interner, &mut collector);
+    for (&id, &(pl, st_kind, sc)) in &collector.stores {
         let (lk, md) = st_kind.to_load_kind_and_digits();
-        let _ = loads.entry(id).or_insert((pl, lk, sc, md));
+        let _ = collector.loads.entry(id).or_insert((pl, lk, sc, md));
     }
-    if !is_pure || loads.is_empty() {
-        return Vec::new();
+    for pinned_id in &collector.subscript_items {
+        let _ = collector.loads.remove(pinned_id);
+        let _ = collector.stores.remove(pinned_id);
+    }
+    if !is_pure || collector.has_opaque_subscript || collector.loads.is_empty() {
+        return None;
     }
 
     let raw = state.ctx.raw();
     let i1_ty: Type<'ctx> = IntegerType::new(raw, 1).into();
+    let zero_i1 = append_val(
+        block,
+        arith::constant(raw, IntegerAttribute::new(i1_ty, 0).into(), loc),
+        prog_ctx.fallback_val,
+    );
     let mut writebacks = Vec::new();
-    for (&id, &(place, lk, scale, max_digits)) in &loads {
+    for (&id, &(place, lk, scale, max_digits)) in &collector.loads {
         let width = if max_digits <= 18 {
             FastNumericWidth::Bits64
         } else {
@@ -3783,22 +3790,10 @@ fn setup_hoisted_loop_decimals<'a, 'ctx, 'b, 'e: 'b>(
         };
         let slot_ty: Type<'ctx> = IntegerType::new(raw, width.bit_width()).into();
         let val_slot = crate::lower_m11::emit_entry_seed_alloca(1, slot_ty, prog_ctx, state, loc);
-        let load_expr = FastDecimalExpr::Load {
-            place,
-            kind: lk,
-            scale,
-            max_digits,
-        };
-        let init_val = eval_fast_decimal_expr(
-            &load_expr,
-            width,
-            &FastDecimalBlockCache::new(),
-            block,
-            prog_ctx,
-            state,
-            loc,
-        )
-        .unwrap_or(prog_ctx.fallback_val);
+        let neg_slot = crate::lower_m11::emit_entry_seed_alloca(1, i1_ty, prog_ctx, state, loc);
+        let (init_val, init_neg) =
+            eval_fast_decimal_load_with_sign(place, lk, width, block, prog_ctx, state, loc)
+                .unwrap_or((prog_ctx.fallback_val, zero_i1));
         let _ = block.append_operation(llvm::store(
             raw,
             init_val,
@@ -3806,12 +3801,14 @@ fn setup_hoisted_loop_decimals<'a, 'ctx, 'b, 'e: 'b>(
             loc,
             llvm::LoadStoreOptions::new(),
         ));
+        let _ = block.append_operation(llvm::store(
+            raw,
+            init_neg,
+            neg_slot,
+            loc,
+            llvm::LoadStoreOptions::new(),
+        ));
         let d_slot = crate::lower_m11::emit_entry_seed_alloca(1, i1_ty, prog_ctx, state, loc);
-        let zero_i1 = append_val(
-            block,
-            arith::constant(raw, IntegerAttribute::new(i1_ty, 0).into(), loc),
-            prog_ctx.fallback_val,
-        );
         let _ = block.append_operation(llvm::store(
             raw,
             zero_i1,
@@ -3819,11 +3816,12 @@ fn setup_hoisted_loop_decimals<'a, 'ctx, 'b, 'e: 'b>(
             loc,
             llvm::LoadStoreOptions::new(),
         ));
-        if let Some(&(dst_place, dst_kind, _)) = stores.get(&id) {
+        if let Some(&(dst_place, dst_kind, _)) = collector.stores.get(&id) {
             writebacks.push(PendingLoopDecimalWriteback {
                 dst_place,
                 dst_kind,
                 val_slot,
+                neg_slot,
                 dirty_slot: d_slot,
             });
         }
@@ -3831,13 +3829,14 @@ fn setup_hoisted_loop_decimals<'a, 'ctx, 'b, 'e: 'b>(
             id,
             HoistedLoopDecimalSlot {
                 val_slot,
+                neg_slot,
                 dirty_slot: d_slot,
                 width,
                 scale,
             },
         );
     }
-    writebacks
+    Some(writebacks)
 }
 
 /// Clears active loop-hoisted decimal slots and packs dirty modified scalars back to storage on loop exit.
@@ -3886,10 +3885,15 @@ fn flush_hoisted_loop_decimals<'ctx, 'b, 'e: 'b>(
             ),
             prog_ctx.fallback_val,
         );
+        let final_neg = append_val(
+            &then_blk,
+            llvm::load(raw, wb.neg_slot, i1_ty, loc, llvm::LoadStoreOptions::new()),
+            prog_ctx.fallback_val,
+        );
         let dst_ptr = lower_place_view(wb.dst_place, &then_blk, prog_ctx, state)
             .map_or(prog_ctx.fallback_val, |v| v.ptr);
         emit_pack_signed_fast_decimal_value(
-            final_val,
+            (final_val, final_neg),
             wb.dst_kind,
             dst_ptr,
             &then_blk,
@@ -3905,6 +3909,60 @@ fn flush_hoisted_loop_decimals<'ctx, 'b, 'e: 'b>(
     }
 }
 
+/// Candidate loop scalar reads, writes, and memory-pinned subscript items collected before hoisting.
+#[derive(Default)]
+struct LoopDecimalHoistCollector<'a> {
+    /// Candidate scalar decimal loads `(DataItemId -> (HirPlace, FastDecimalLoadKind, scale, max_digits))`.
+    loads: BTreeMap<DataItemId, (&'a HirPlace, FastDecimalLoadKind, i16, u8)>,
+    /// Candidate scalar decimal stores `(DataItemId -> (HirPlace, FastDecimalStoreKind, scale))`.
+    stores: BTreeMap<DataItemId, (&'a HirPlace, FastDecimalStoreKind, i16)>,
+    /// Items referenced inside any [`HirPlace::subscripts`] (read from memory by `lower_place_view`).
+    subscript_items: BTreeSet<DataItemId>,
+    /// Set to `true` when any subscript contains a function/intrinsic call (`M12Call` / `CallFunction`).
+    has_opaque_subscript: bool,
+}
+
+impl LoopDecimalHoistCollector<'_> {
+    /// Records every [`DataItemId`] read inside `place.subscripts`.
+    ///
+    /// # Arguments
+    ///
+    /// * `place` - Inspected [`HirPlace`].
+    fn record_place(&mut self, place: &HirPlace) {
+        for (sub, _) in &place.subscripts {
+            self.record_expr(sub, true);
+        }
+    }
+
+    /// Walks `expr`, pinning [`HirPlace`] items when `in_subscript` is `true` and flagging opaque calls.
+    ///
+    /// # Arguments
+    ///
+    /// * `expr` - Inspected [`HirExpr`].
+    /// * `in_subscript` - `true` when `expr` occurs inside a `HirPlace::subscripts` expression.
+    fn record_expr(&mut self, expr: &HirExpr, in_subscript: bool) {
+        match expr {
+            HirExpr::Place(pl) => {
+                if in_subscript {
+                    let _ = self.subscript_items.insert(pl.item);
+                }
+                self.record_place(pl);
+            }
+            HirExpr::Const { .. } => {}
+            HirExpr::Neg(inner) => self.record_expr(inner, in_subscript),
+            HirExpr::Binary { lhs, rhs, .. } => {
+                self.record_expr(lhs, in_subscript);
+                self.record_expr(rhs, in_subscript);
+            }
+            _ => {
+                if in_subscript {
+                    self.has_opaque_subscript = true;
+                }
+            }
+        }
+    }
+}
+
 /// Verifies `cond` lowers purely via inline `fast_int` or `fast_decimal` comparisons, collecting scalar decimal loads.
 ///
 /// # Arguments
@@ -3912,12 +3970,12 @@ fn flush_hoisted_loop_decimals<'ctx, 'b, 'e: 'b>(
 /// * `cond` - Candidate [`HirCondition`].
 /// * `prog_ctx` - Program lowering context.
 /// * `interner` - Symbol interner.
-/// * `loads` - Map populated with scalar decimal loads.
+/// * `collector` - Loop scalar and subscript access collector.
 fn collect_cond_fast_decimals<'a>(
     cond: &'a HirCondition,
     prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
     interner: &SymbolInterner,
-    loads: &mut BTreeMap<DataItemId, (&'a HirPlace, FastDecimalLoadKind, i16, u8)>,
+    collector: &mut LoopDecimalHoistCollector<'a>,
 ) -> bool {
     match cond {
         HirCondition::BoolConst(_) => true,
@@ -3925,6 +3983,8 @@ fn collect_cond_fast_decimals<'a>(
             if !is_numeric_cmp_pair(lhs, rhs) {
                 return false;
             }
+            collector.record_expr(lhs, false);
+            collector.record_expr(rhs, false);
             if try_classify_fast_int_cmp(lhs, rhs, interner).is_some() {
                 return true;
             }
@@ -3932,14 +3992,24 @@ fn collect_cond_fast_decimals<'a>(
             else {
                 return false;
             };
-            collect_fast_decimal_expr_loads(&plan.lhs, &prog_ctx.non_aliased_fast_items, loads);
-            collect_fast_decimal_expr_loads(&plan.rhs, &prog_ctx.non_aliased_fast_items, loads);
+            collect_fast_decimal_expr_loads(
+                &plan.lhs,
+                &prog_ctx.non_aliased_fast_items,
+                &mut collector.loads,
+            );
+            collect_fast_decimal_expr_loads(
+                &plan.rhs,
+                &prog_ctx.non_aliased_fast_items,
+                &mut collector.loads,
+            );
             true
         }
-        HirCondition::Not(inner) => collect_cond_fast_decimals(inner, prog_ctx, interner, loads),
+        HirCondition::Not(inner) => {
+            collect_cond_fast_decimals(inner, prog_ctx, interner, collector)
+        }
         HirCondition::And(a, b) | HirCondition::Or(a, b) => {
-            collect_cond_fast_decimals(a, prog_ctx, interner, loads)
-                && collect_cond_fast_decimals(b, prog_ctx, interner, loads)
+            collect_cond_fast_decimals(a, prog_ctx, interner, collector)
+                && collect_cond_fast_decimals(b, prog_ctx, interner, collector)
         }
         _ => false,
     }
@@ -3952,18 +4022,16 @@ fn collect_cond_fast_decimals<'a>(
 /// * `stmts` - Statement slice to inspect.
 /// * `prog_ctx` - Program lowering context.
 /// * `interner` - Symbol interner.
-/// * `loads` - Map populated with scalar decimal loads.
-/// * `stores` - Map populated with scalar decimal stores.
+/// * `collector` - Loop scalar and subscript access collector.
 fn collect_slice_fast_decimals<'a>(
     stmts: &'a [HirStmt],
     prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
     interner: &SymbolInterner,
-    loads: &mut BTreeMap<DataItemId, (&'a HirPlace, FastDecimalLoadKind, i16, u8)>,
-    stores: &mut BTreeMap<DataItemId, (&'a HirPlace, FastDecimalStoreKind, i16)>,
+    collector: &mut LoopDecimalHoistCollector<'a>,
 ) -> bool {
     stmts
         .iter()
-        .all(|st| collect_stmt_fast_decimals(st, prog_ctx, interner, loads, stores))
+        .all(|st| collect_stmt_fast_decimals(st, prog_ctx, interner, collector))
 }
 
 /// Verifies a single [`HirStmt`] is pure for loop decimal hoisting, recording scalar decimal reads and writes.
@@ -3973,14 +4041,12 @@ fn collect_slice_fast_decimals<'a>(
 /// * `stmt` - Candidate [`HirStmt`].
 /// * `prog_ctx` - Program lowering context.
 /// * `interner` - Symbol interner.
-/// * `loads` - Map populated with scalar decimal loads.
-/// * `stores` - Map populated with scalar decimal stores.
+/// * `collector` - Loop scalar and subscript access collector.
 fn collect_stmt_fast_decimals<'a>(
     stmt: &'a HirStmt,
     prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
     interner: &SymbolInterner,
-    loads: &mut BTreeMap<DataItemId, (&'a HirPlace, FastDecimalLoadKind, i16, u8)>,
-    stores: &mut BTreeMap<DataItemId, (&'a HirPlace, FastDecimalStoreKind, i16)>,
+    collector: &mut LoopDecimalHoistCollector<'a>,
 ) -> bool {
     match stmt {
         HirStmt::FlowExit {
@@ -3993,9 +4059,9 @@ fn collect_stmt_fast_decimals<'a>(
             else_body,
             ..
         } => {
-            collect_cond_fast_decimals(cond, prog_ctx, interner, loads)
-                && collect_slice_fast_decimals(then_body, prog_ctx, interner, loads, stores)
-                && collect_slice_fast_decimals(else_body, prog_ctx, interner, loads, stores)
+            collect_cond_fast_decimals(cond, prog_ctx, interner, collector)
+                && collect_slice_fast_decimals(then_body, prog_ctx, interner, collector)
+                && collect_slice_fast_decimals(else_body, prog_ctx, interner, collector)
         }
         HirStmt::Loop {
             until,
@@ -4003,14 +4069,16 @@ fn collect_stmt_fast_decimals<'a>(
             cycle_step,
             ..
         } => {
-            collect_cond_fast_decimals(until, prog_ctx, interner, loads)
-                && collect_slice_fast_decimals(body, prog_ctx, interner, loads, stores)
-                && collect_slice_fast_decimals(cycle_step, prog_ctx, interner, loads, stores)
+            collect_cond_fast_decimals(until, prog_ctx, interner, collector)
+                && collect_slice_fast_decimals(body, prog_ctx, interner, collector)
+                && collect_slice_fast_decimals(cycle_step, prog_ctx, interner, collector)
         }
         HirStmt::Move { src, dst, .. } => {
             if dst.check_mask.contains(ExceptionCheckMask::MOVE_IBM) {
                 return false;
             }
+            collector.record_place(dst);
+            collector.record_expr(src, false);
             if try_classify_fast_int_move(dst, src, interner).is_some() {
                 return true;
             }
@@ -4026,8 +4094,8 @@ fn collect_stmt_fast_decimals<'a>(
             collect_fast_decimal_plan_accesses(
                 &plan,
                 &prog_ctx.non_aliased_fast_items,
-                loads,
-                stores,
+                &mut collector.loads,
+                &mut collector.stores,
             );
             true
         }
@@ -4038,27 +4106,25 @@ fn collect_stmt_fast_decimals<'a>(
             not_on_size_error,
             ..
         } => {
+            collector.record_expr(expr, false);
+            for (pl, _) in targets {
+                collector.record_place(pl);
+            }
             if try_classify_fast_int_arith(targets, expr, interner).is_some() {
-                return collect_slice_fast_decimals(
-                    on_size_error,
-                    prog_ctx,
-                    interner,
-                    loads,
-                    stores,
-                ) && collect_slice_fast_decimals(
-                    not_on_size_error,
-                    prog_ctx,
-                    interner,
-                    loads,
-                    stores,
-                );
+                return collect_slice_fast_decimals(on_size_error, prog_ctx, interner, collector)
+                    && collect_slice_fast_decimals(
+                        not_on_size_error,
+                        prog_ctx,
+                        interner,
+                        collector,
+                    );
             }
             let has_se = !on_size_error.is_empty() || !not_on_size_error.is_empty();
             let [(dst_pl, rnd)] = targets.as_slice() else {
                 return false;
             };
             if classify_inplace_add_sub_policy(dst_pl, *rnd, has_se, expr)
-                != NegZeroPolicy::NormalizePositiveZero
+                == NegZeroPolicy::PackedIntByteCapacity
             {
                 return false;
             }
@@ -4070,11 +4136,11 @@ fn collect_stmt_fast_decimals<'a>(
             collect_fast_decimal_plan_accesses(
                 &plan,
                 &prog_ctx.non_aliased_fast_items,
-                loads,
-                stores,
+                &mut collector.loads,
+                &mut collector.stores,
             );
-            collect_slice_fast_decimals(on_size_error, prog_ctx, interner, loads, stores)
-                && collect_slice_fast_decimals(not_on_size_error, prog_ctx, interner, loads, stores)
+            collect_slice_fast_decimals(on_size_error, prog_ctx, interner, collector)
+                && collect_slice_fast_decimals(not_on_size_error, prog_ctx, interner, collector)
         }
         _ => false,
     }
@@ -5204,6 +5270,38 @@ fn parse_trim_dir(arg: Option<&HirExpr>, interner: &SymbolInterner) -> TrimDirec
     }
 }
 
+/// Builds a [`crate::fast_decimal::FastDecimalArithPlan`] with [`ZonedZeroSignPolicy`] for a single-target `AssignArith`.
+///
+/// # Arguments
+///
+/// * `targets` - Destination `(place, rounding)` slice.
+/// * `has_se` - `true` when `ON SIZE ERROR` or `NOT ON SIZE ERROR` is attached.
+/// * `expr` - Right-hand arithmetic expression.
+/// * `prog` - Enclosing [`HirProgram`].
+/// * `interner` - Symbol interner.
+fn try_build_assign_fast_decimal_plan<'a>(
+    targets: &'a [(HirPlace, HirRounding)],
+    has_se: bool,
+    expr: &'a HirExpr,
+    prog: &'a HirProgram,
+    interner: &SymbolInterner,
+) -> Option<crate::fast_decimal::FastDecimalArithPlan<'a>> {
+    let [(dst_pl, rnd)] = targets else {
+        return None;
+    };
+    let neg_pol = classify_inplace_add_sub_policy(dst_pl, *rnd, has_se, expr);
+    if neg_pol == NegZeroPolicy::PackedIntByteCapacity {
+        return None;
+    }
+    let dec_plan = try_classify_fast_decimal_arith(dst_pl, *rnd, expr, prog, interner)?;
+    let zero_pol = if neg_pol == NegZeroPolicy::PreserveExistingNegZero {
+        ZonedZeroSignPolicy::ArithPreserveExistingNegZero
+    } else {
+        ZonedZeroSignPolicy::ArithModuloNegZero
+    };
+    Some(dec_plan.with_zero_sign_policy(zero_pol))
+}
+
 /// Lowers `HirStmt::AssignArith` via `opt_fastpath` (inline `i128`) or `DecimalEvalStack` (38/76-digit exact).
 ///
 /// # Arguments
@@ -5247,11 +5345,8 @@ fn lower_assign_arith<'ctx, 'b, 'e: 'b>(
     if !prog_ctx.has_ec_tracking
         && !is_osvs_div
         && !check_gnu_num
-        && let [(dst_pl, rnd)] = targets
-        && classify_inplace_add_sub_policy(dst_pl, *rnd, has_se, expr)
-            == NegZeroPolicy::NormalizePositiveZero
         && let Some(dec_plan) =
-            try_classify_fast_decimal_arith(dst_pl, *rnd, expr, prog_ctx.prog, state.interner)
+            try_build_assign_fast_decimal_plan(targets, has_se, expr, prog_ctx.prog, state.interner)
     {
         return emit_fast_decimal_arith(
             &dec_plan,

@@ -720,3 +720,111 @@ PROCEDURE DIVISION.
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+/// Verifies Phase 5 inline signed `USAGE DISPLAY` (`EmbeddedTrailing`, `EmbeddedLeading`,
+/// `SeparateTrailing`, `SeparateLeading`), 25-digit hoisted loops, and `-0` preservation semantics.
+#[test]
+fn e2e_phase5_signed_zoned_display_and_negative_zero_semantics() -> Result<()> {
+    let dir = make_e2e_dir()?;
+    let rt_dir = find_rt_dir()?;
+    let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+
+    let p5_src = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. P5ZDE2E.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-ET        PIC S9(4)V99 VALUE -125.50.
+01 WS-EL        PIC S9(4)V99 SIGN IS LEADING VALUE -24.25.
+01 WS-ST        PIC S9(19)V9(6) SIGN IS TRAILING SEPARATE VALUE -1000.125000.
+01 WS-SL        PIC S9(4)V99 SIGN IS LEADING SEPARATE VALUE +10.75.
+01 WS-NZ-BOX.
+   05 WS-NZ     PIC S9(2) VALUE 0.
+01 WS-NZ-RAW REDEFINES WS-NZ-BOX PIC X(2).
+01 WS-H-NZ      PIC S9(2) VALUE 0.
+01 WS-H-GRP.
+   05 WS-H-RAW  PIC X(2) VALUE SPACES.
+01 WS-ITER      PIC 9(4) COMP-5 VALUE 0.
+01 WS-ZERO      PIC S9(2) COMP-5 VALUE 0.
+01 WS-OUT-ET    PIC -9(4).99.
+01 WS-OUT-EL    PIC -9(4).99.
+01 WS-OUT-ST    PIC -9(6).9(6).
+01 WS-OUT-SL    PIC +9(4).99.
+PROCEDURE DIVISION.
+    PERFORM VARYING WS-ITER FROM 1 BY 1 UNTIL WS-ITER > 10
+        ADD WS-SL TO WS-ET
+        SUBTRACT 1.50 FROM WS-EL
+        COMPUTE WS-ST ROUNDED = WS-ST + (WS-ET * 0.5) - WS-EL
+    END-PERFORM.
+    *> High-order modulo truncation of -100 in PIC S9(2) produces negative zero ('0p' in GnuCOBOL).
+    SUBTRACT 100 FROM WS-NZ.
+    SUBTRACT 100 FROM WS-H-NZ.
+    *> Unrounded in-place ADD 0 preserves '-0' both directly and inside a hoisted loop!
+    ADD WS-ZERO TO WS-NZ.
+    PERFORM VARYING WS-ITER FROM 1 BY 1 UNTIL WS-ITER > 3
+        ADD WS-ZERO TO WS-H-NZ
+    END-PERFORM.
+    MOVE WS-H-NZ TO WS-H-GRP.
+    MOVE WS-ET TO WS-OUT-ET.
+    MOVE WS-EL TO WS-OUT-EL.
+    MOVE WS-ST TO WS-OUT-ST.
+    MOVE WS-SL TO WS-OUT-SL.
+    DISPLAY WS-OUT-ET '|' WS-OUT-EL '|' WS-OUT-ST '|' WS-OUT-SL '|' WS-NZ-RAW '|' WS-H-RAW.
+    ADD WS-ZERO TO WS-NZ ROUNDED.
+    DISPLAY WS-NZ-RAW.
+    STOP RUN.
+";
+    let exe = build_native_exe(&dir, "p5zde2e.cob", p5_src, &dcfg, &rt_dir, "p5zde2e")?;
+    let out = run_bin(&exe, &dir, &[])?;
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim_end(),
+        "-0018.00|-0039.25|-001007.000000|+0010.75|0p|0p\n00"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Verifies zoned `PIC 99` loop counters used as table subscripts (`TBL(K)` and `TBL(FUNCTION MOD(K, 2) + 1)`)
+/// remain synchronized in memory while independent scalar accumulators (`WS-SUM`) hoist cleanly.
+#[test]
+fn e2e_phase5_zoned_subscript_loop_pinning_and_odo_exclusion() -> Result<()> {
+    let dir = make_e2e_dir()?;
+    let rt_dir = find_rt_dir()?;
+    let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+
+    let src = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. P5SUBPIN.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-K         PIC 99 VALUE 0.
+01 WS-ODO       PIC 99 VALUE 4.
+01 WS-SUM       PIC S9(4) VALUE 0.
+01 WS-OUT-SUM   PIC +9(4).
+01 WS-TBL-BOX.
+   05 WS-EL     PIC 99 OCCURS 1 TO 4 TIMES DEPENDING ON WS-ODO.
+PROCEDURE DIVISION.
+    PERFORM VARYING WS-K FROM 1 BY 1 UNTIL WS-K > 4
+        MOVE WS-K TO WS-EL(WS-K)
+        COMPUTE WS-SUM = WS-SUM + (- WS-K) + WS-EL(WS-K)
+    END-PERFORM.
+    PERFORM VARYING WS-K FROM 1 BY 1 UNTIL WS-K > 2
+        COMPUTE WS-EL(FUNCTION MOD(WS-K, 2) + 1) = FUNCTION MOD(WS-K, 2) + 10
+    END-PERFORM.
+    MOVE WS-SUM TO WS-OUT-SUM.
+    DISPLAY WS-TBL-BOX '|' WS-OUT-SUM.
+    STOP RUN.
+";
+    let exe = build_native_exe(&dir, "p5subpin.cob", src, &dcfg, &rt_dir, "p5subpin")?;
+    let out = run_bin(&exe, &dir, &[])?;
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim_end(),
+        "10110304|+0000"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

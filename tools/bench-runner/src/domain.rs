@@ -1,5 +1,9 @@
 //! Strongly-typed domain newtypes, compiler slot enums, and telemetry records for `coblang-bench`.
 
+use std::collections::BTreeSet;
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+
 use coblang_common::{CoblangError, Result, SpeedupRatioCeiling, TargetOsFamily};
 
 /// Maximum permitted `--warmup` count to keep benchmark runs bounded.
@@ -515,6 +519,24 @@ impl GnuOracleKind {
         }
     }
 
+    /// Returns the isolated per-compiler subdirectory name inside a workload sandbox.
+    #[must_use]
+    pub const fn sandbox_subdir_name(self) -> &'static str {
+        match self {
+            Self::Cobc => "slot_cobc",
+            Self::Gcobol => "slot_gcobol",
+        }
+    }
+
+    /// Returns the ambient environment variable checked when no explicit CLI `--*-bin` flag was passed.
+    #[must_use]
+    pub const fn override_env_var(self) -> &'static str {
+        match self {
+            Self::Cobc => "COBC_BIN",
+            Self::Gcobol => "GCOBOL_BIN",
+        }
+    }
+
     /// Builds the Free-Format `-O2` executable compilation arguments for `staged_cob`.
     ///
     /// # Arguments
@@ -597,6 +619,15 @@ impl CoblangOptSlot {
         match self {
             Self::O2 => "run_coblang_o2.json",
             Self::O3 => "run_coblang_o3.json",
+        }
+    }
+
+    /// Returns the isolated per-slot subdirectory name inside a workload sandbox.
+    #[must_use]
+    pub const fn sandbox_subdir_name(self) -> &'static str {
+        match self {
+            Self::O2 => "slot_coblang_o2",
+            Self::O3 => "slot_coblang_o3",
         }
     }
 
@@ -742,6 +773,208 @@ pub enum OracleSlotState {
     },
 }
 
+/// Canonical OS and CPU architecture target recorded in benchmark reports and release tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BenchmarkHostPlatform {
+    /// Apple Silicon macOS (`aarch64-apple-darwin`).
+    MacOsAarch64,
+    /// Intel macOS (`x86_64-apple-darwin`).
+    MacOsX86_64,
+    /// x86-64 Windows MSVC (`x86_64-pc-windows-msvc`).
+    WindowsX86_64,
+    /// ARM64 Windows MSVC (`aarch64-pc-windows-msvc`).
+    WindowsArm64,
+    /// x86-64 GNU/Linux (`x86_64-unknown-linux-gnu`).
+    LinuxX86_64,
+    /// ARM64 GNU/Linux (`aarch64-unknown-linux-gnu`).
+    LinuxAarch64,
+    /// Other host OS or architecture combination.
+    Other,
+}
+
+impl BenchmarkHostPlatform {
+    /// Canonical 5-platform GitHub Actions benchmark matrix order.
+    pub const FIVE_CI_TARGETS: [Self; 5] = [
+        Self::MacOsAarch64,
+        Self::WindowsX86_64,
+        Self::WindowsArm64,
+        Self::LinuxX86_64,
+        Self::LinuxAarch64,
+    ];
+
+    /// Maps `(os_name, arch)` (`std::env::consts::OS` + `std::env::consts::ARCH`) to a [`BenchmarkHostPlatform`].
+    ///
+    /// # Arguments
+    ///
+    /// * `os_name` - Rust `std::env::consts::OS` identifier (`"macos"`, `"linux"`, `"windows"`, etc.).
+    /// * `arch` - Rust `std::env::consts::ARCH` identifier (`"aarch64"`, `"x86_64"`, etc.).
+    #[must_use]
+    pub fn detect(os_name: &str, arch: &str) -> Self {
+        match (os_name, arch) {
+            ("macos", "aarch64") => Self::MacOsAarch64,
+            ("macos", "x86_64") => Self::MacOsX86_64,
+            ("windows", "x86_64") => Self::WindowsX86_64,
+            ("windows", "aarch64") => Self::WindowsArm64,
+            ("linux", "x86_64") => Self::LinuxX86_64,
+            ("linux", "aarch64") => Self::LinuxAarch64,
+            _ => Self::Other,
+        }
+    }
+
+    /// Detects the active host platform from compile-time OS and architecture constants.
+    #[must_use]
+    pub fn current_host() -> Self {
+        Self::detect(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    /// Returns the canonical CLI / artifact slug for this platform.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::MacOsAarch64 => "macos-aarch64",
+            Self::MacOsX86_64 => "macos-x86_64",
+            Self::LinuxX86_64 => "linux-x86_64",
+            Self::LinuxAarch64 => "linux-aarch64",
+            Self::WindowsX86_64 => "windows-x86_64",
+            Self::WindowsArm64 => "windows-arm64",
+            Self::Other => "other",
+        }
+    }
+
+    /// Returns the human-readable platform label used in Markdown tables and release notes.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::MacOsAarch64 => "macOS (aarch64)",
+            Self::MacOsX86_64 => "macOS (x86_64)",
+            Self::LinuxX86_64 => "Linux (x86_64)",
+            Self::LinuxAarch64 => "Linux (aarch64)",
+            Self::WindowsX86_64 => "Windows (x86_64)",
+            Self::WindowsArm64 => "Windows (ARM64)",
+            Self::Other => "Other Host",
+        }
+    }
+
+    /// Returns the canonical Rust target triple associated with this platform.
+    #[must_use]
+    pub const fn target_triple(self) -> &'static str {
+        match self {
+            Self::MacOsAarch64 => "aarch64-apple-darwin",
+            Self::MacOsX86_64 => "x86_64-apple-darwin",
+            Self::LinuxX86_64 => "x86_64-unknown-linux-gnu",
+            Self::LinuxAarch64 => "aarch64-unknown-linux-gnu",
+            Self::WindowsX86_64 => "x86_64-pc-windows-msvc",
+            Self::WindowsArm64 => "aarch64-pc-windows-msvc",
+            Self::Other => "unknown-target",
+        }
+    }
+
+    /// Parses a [`BenchmarkHostPlatform`] from its canonical CLI slug.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - CLI `--platform` token (e.g. `"macos-aarch64"` or `"windows-x86_64"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] if `raw` is not a recognized platform slug.
+    pub fn parse_token(raw: &str) -> Result<Self> {
+        match raw {
+            "macos-aarch64" => Ok(Self::MacOsAarch64),
+            "macos-x86_64" => Ok(Self::MacOsX86_64),
+            "linux-x86_64" => Ok(Self::LinuxX86_64),
+            "linux-aarch64" => Ok(Self::LinuxAarch64),
+            "windows-x86_64" => Ok(Self::WindowsX86_64),
+            "windows-arm64" => Ok(Self::WindowsArm64),
+            "other" => Ok(Self::Other),
+            _ => Err(CoblangError::InvalidCli {
+                message: format!(
+                    "invalid --platform `{raw}` (expected macos-aarch64|macos-x86_64|linux-x86_64|linux-aarch64|windows-x86_64|windows-arm64|other)"
+                ),
+            }),
+        }
+    }
+}
+
+/// Accumulates geometric-mean speed ratios (`candidate / baseline`) and win counts (`< 1.00x`).
+///
+/// Unlike summed wall-clock totals—where a single long-running workload can dominate the suite
+/// ratio—the geometric mean assigns equal multiplicative weight to every measured workload.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GeometricMeanStats {
+    /// Number of paired `(candidate, baseline)` workloads recorded.
+    sample_count: u64,
+    /// Number of workloads where `candidate < baseline` (`< 1.00x`).
+    faster_count: u64,
+    /// Sum of `ln(max(candidate / baseline, 1e-9))` across recorded pairs.
+    sum_ln_ratio: f64,
+}
+
+impl GeometricMeanStats {
+    /// Empty zero-initialized [`GeometricMeanStats`] accumulator.
+    pub const ZERO: Self = Self {
+        sample_count: 0,
+        faster_count: 0,
+        sum_ln_ratio: 0.0,
+    };
+
+    /// Incorporates one `(candidate, baseline)` duration pair into the accumulator.
+    ///
+    /// # Arguments
+    ///
+    /// * `candidate` - `coblang` (`-O2` or `-O3`) median duration.
+    /// * `baseline` - GNU COBOL reference (`cobc` or `gcobol`) median duration.
+    pub fn record_pair(&mut self, candidate: Microseconds, baseline: Microseconds) {
+        self.sample_count = self.sample_count.saturating_add(1);
+        if candidate.as_u64() < baseline.as_u64() {
+            self.faster_count = self.faster_count.saturating_add(1);
+        }
+        let clamped_ratio = candidate.ratio_over(baseline).max(1e-9);
+        self.sum_ln_ratio += clamped_ratio.ln();
+    }
+
+    /// Returns the number of paired workloads recorded.
+    #[must_use]
+    pub const fn sample_count(&self) -> u64 {
+        self.sample_count
+    }
+
+    /// Returns the number of workloads where `candidate` ran strictly faster than `baseline`.
+    #[must_use]
+    pub const fn faster_count(&self) -> u64 {
+        self.faster_count
+    }
+
+    /// Computes the geometric mean of recorded `candidate / baseline` ratios, or `None` when empty.
+    #[must_use]
+    pub fn geomean_ratio(&self) -> Option<f64> {
+        if self.sample_count == 0 {
+            None
+        } else {
+            let denom = u64_to_f64_lossless_hi_lo(self.sample_count);
+            Some((self.sum_ln_ratio / denom).exp())
+        }
+    }
+
+    /// Formats `"0.42x [9/12]"` when measured or `"N/A"` when `sample_count == 0`.
+    #[must_use]
+    pub fn format_geomean_with_wins(&self) -> String {
+        match self.geomean_ratio() {
+            Some(ratio) => format!("{ratio:.2}x [{}/{}]", self.faster_count, self.sample_count),
+            None => String::from("N/A"),
+        }
+    }
+
+    /// Formats `"0.42x"` when measured or `"N/A"` when `sample_count == 0`.
+    #[must_use]
+    pub fn format_geomean_only(&self) -> String {
+        match self.geomean_ratio() {
+            Some(ratio) => format!("{ratio:.2}x"),
+            None => String::from("N/A"),
+        }
+    }
+}
+
 /// Complete comparison row for a single `.cob` workload across `cobc`, `gcobol`, `coblang -O2`, and `coblang -O3`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BenchmarkWorkloadRow {
@@ -757,9 +990,187 @@ pub struct BenchmarkWorkloadRow {
     pub coblang_o3: CompilerModeMetrics,
 }
 
-/// Final structured report returned by `run_benchmark_suite`.
+/// Validated hardware and toolchain provenance recorded alongside a [`BenchmarkSuiteReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunnerHardwareMetadata {
+    /// Host operating system or CI image version string (e.g. `"Ubuntu 24.04"`).
+    pub os_version: String,
+    /// Host CPU model description (e.g. `"Apple M-series"` or `"AMD EPYC"`).
+    pub cpu_model: String,
+    /// Logical CPU core count (`>= 1`).
+    pub logical_cores: NonZeroU32,
+    /// Active LLVM/MLIR major version string (e.g. `"20"`).
+    pub llvm_version: String,
+    /// Calibrated `hyperfine --version` banner.
+    pub hyperfine_version: String,
+}
+
+impl RunnerHardwareMetadata {
+    /// Validates and constructs [`RunnerHardwareMetadata`].
+    ///
+    /// # Arguments
+    ///
+    /// * `os_version` - Non-empty OS or runner image description.
+    /// * `cpu_model` - Non-empty CPU model description.
+    /// * `logical_cores` - Positive logical CPU count (`>= 1`).
+    /// * `llvm_version` - Non-empty LLVM/MLIR version identifier.
+    /// * `hyperfine_version` - Non-empty `hyperfine` version identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if any string is blank or `logical_cores == 0`.
+    pub fn try_new(
+        os_version: &str,
+        cpu_model: &str,
+        logical_cores: u32,
+        llvm_version: &str,
+        hyperfine_version: &str,
+    ) -> Result<Self> {
+        let Some(cores) = NonZeroU32::new(logical_cores) else {
+            return Err(CoblangError::InvalidDomainValue {
+                domain_type: "RunnerHardwareMetadata",
+                value: String::from("0"),
+                reason: String::from("logical_cores must be >= 1"),
+            });
+        };
+        for (field, raw) in [
+            ("os_version", os_version),
+            ("cpu_model", cpu_model),
+            ("llvm_version", llvm_version),
+            ("hyperfine_version", hyperfine_version),
+        ] {
+            if raw.trim().is_empty() {
+                return Err(CoblangError::InvalidDomainValue {
+                    domain_type: "RunnerHardwareMetadata",
+                    value: raw.to_owned(),
+                    reason: format!("{field} must not be empty"),
+                });
+            }
+        }
+        Ok(Self {
+            os_version: os_version.trim().to_owned(),
+            cpu_model: cpu_model.trim().to_owned(),
+            logical_cores: cores,
+            llvm_version: llvm_version.trim().to_owned(),
+            hyperfine_version: hyperfine_version.trim().to_owned(),
+        })
+    }
+}
+
+/// Validated non-empty release tag identifier (e.g. `"v0.0.2"`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReleaseTagName(String);
+
+impl ReleaseTagName {
+    /// Validates that `raw` is non-empty and free of whitespace or ASCII control characters.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Candidate release tag string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `raw` is empty or contains whitespace/control chars.
+    pub fn new(raw: &str) -> Result<Self> {
+        if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(CoblangError::InvalidDomainValue {
+                domain_type: "ReleaseTagName",
+                value: raw.to_owned(),
+                reason: String::from(
+                    "release tag must be non-empty and free of whitespace or control characters",
+                ),
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    /// Borrows the validated release tag string.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Deduplicated set of [`BenchmarkHostPlatform`] targets required during report aggregation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequiredPlatformSet(BTreeSet<BenchmarkHostPlatform>);
+
+impl RequiredPlatformSet {
+    /// Returns an empty [`RequiredPlatformSet`] imposing no platform-presence constraint.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(BTreeSet::new())
+    }
+
+    /// Returns the canonical 5-platform CI target set (`macos-aarch64`, `windows-x86_64`, `windows-arm64`, `linux-x86_64`, `linux-aarch64`).
+    #[must_use]
+    pub fn five_ci_targets() -> Self {
+        Self(BenchmarkHostPlatform::FIVE_CI_TARGETS.into_iter().collect())
+    }
+
+    /// Parses a comma-separated list of platform slugs (or `"all-five"` shorthand) into a [`RequiredPlatformSet`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Comma-separated platform slug string (e.g. `"macos-aarch64,linux-x86_64"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] if `raw` is empty or any token is unrecognized.
+    pub fn parse_csv(raw: &str) -> Result<Self> {
+        if raw == "all-five" {
+            return Ok(Self::five_ci_targets());
+        }
+        if raw.trim().is_empty() {
+            return Err(CoblangError::InvalidCli {
+                message: String::from("--require-platforms value must not be empty"),
+            });
+        }
+        let mut set = BTreeSet::new();
+        for tok in raw.split(',') {
+            let platform = BenchmarkHostPlatform::parse_token(tok.trim())?;
+            set.insert(platform);
+        }
+        Ok(Self(set))
+    }
+
+    /// Returns `true` when no required platforms were specified.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Borrows the ordered [`BTreeSet`] of required [`BenchmarkHostPlatform`] targets.
+    #[must_use]
+    pub const fn platforms(&self) -> &BTreeSet<BenchmarkHostPlatform> {
+        &self.0
+    }
+}
+
+/// Strongly-typed configuration for the `coblang-bench merge-reports` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeReportsCliArgs {
+    /// Input per-platform RFC 8259 JSON report file paths (`>= 1`).
+    pub report_paths: Vec<PathBuf>,
+    /// Required set of [`BenchmarkHostPlatform`] slugs that must be present without duplicates.
+    pub required_platforms: RequiredPlatformSet,
+    /// Release tag rendered in the Markdown section header.
+    pub tag: ReleaseTagName,
+    /// Optional destination path for the rendered GitHub Release Markdown section.
+    pub release_markdown_out: Option<PathBuf>,
+    /// Optional destination path for `$GITHUB_STEP_SUMMARY` Markdown output.
+    pub step_summary_out: Option<PathBuf>,
+    /// Optional destination path for the combined multi-platform JSON matrix bundle.
+    pub combined_json_out: Option<PathBuf>,
+}
+
+/// Final structured report returned by `run_benchmark_suite` or parsed from JSON.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BenchmarkSuiteReport {
+    /// Host OS and CPU architecture target for this benchmark run.
+    pub platform: BenchmarkHostPlatform,
+    /// Optional runner hardware and toolchain metadata.
+    pub hardware: Option<RunnerHardwareMetadata>,
     /// Calibrated `coblang --version` summary banner.
     pub coblang_version: String,
     /// Header label describing the calibrated `cobc` version (or `"N/A"`).

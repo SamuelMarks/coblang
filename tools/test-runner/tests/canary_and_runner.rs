@@ -2465,6 +2465,8 @@ fn coblang_test_benchmark_subcommand_coverage() -> Result<()> {
         String::from("disabled"),
         String::from("--hyperfine-bin"),
         fake_hf.display().to_string(),
+        String::from("--json-out"),
+        tmp.join("rep.json").display().to_string(),
         String::from("--update-mode"),
         String::from("print-only"),
         String::from("--warmup"),
@@ -2474,6 +2476,26 @@ fn coblang_test_benchmark_subcommand_coverage() -> Result<()> {
     ];
     assert_eq!(run_cli(&ok_args, &tmp, &mut out, &mut err), 0);
     assert!(String::from_utf8_lossy(&out).contains("coblang-test benchmark: completed 1 workload"));
+
+    out.clear();
+    let merge_ok = vec![
+        String::from("benchmark"),
+        String::from("merge-reports"),
+        String::from("--report"),
+        tmp.join("rep.json").display().to_string(),
+    ];
+    assert_eq!(run_cli(&merge_ok, &tmp, &mut out, &mut err), 0);
+    assert!(
+        String::from_utf8_lossy(&out).contains("coblang-test benchmark: merged 1 platform report")
+    );
+
+    let merge_err = vec![
+        String::from("benchmark"),
+        String::from("merge-reports"),
+        String::from("--report"),
+        tmp.join("absent.json").display().to_string(),
+    ];
+    assert_eq!(run_cli(&merge_err, &tmp, &mut out, &mut err), 1);
 
     std::fs::remove_dir_all(&tmp)?;
     Ok(())

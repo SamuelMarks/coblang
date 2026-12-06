@@ -84,6 +84,35 @@ impl<'a> UnstringIntoSlot<'a> {
     }
 }
 
+/// Strips an embedded overpunched sign nibble in-place inside `buf` if `desc` describes a
+/// `ZonedDecimal` with `EmbeddedLeading` or `EmbeddedTrailing` sign.
+///
+/// # Arguments
+///
+/// * `buf` - Mutable byte buffer initialized from raw operand bytes.
+/// * `desc` - Optional [`MoveFieldDesc`] when the operand is a typed field.
+pub fn normalize_display_operand_in_place(buf: &mut [u8], desc: Option<&MoveFieldDesc>) {
+    if let Some(d) = desc
+        && let HirType::ZonedDecimal { sign, .. } = d.ty
+    {
+        match sign {
+            NumericSignSpec::EmbeddedLeading => {
+                let _ = buf
+                    .first_mut()
+                    .map(|first| *first = strip_overpunch_digit(*first, d.overpunch).0);
+            }
+            NumericSignSpec::EmbeddedTrailing => {
+                let _ = buf
+                    .last_mut()
+                    .map(|last| *last = strip_overpunch_digit(*last, d.overpunch).0);
+            }
+            NumericSignSpec::Unsigned
+            | NumericSignSpec::SeparateLeading
+            | NumericSignSpec::SeparateTrailing => {}
+        }
+    }
+}
+
 /// Strips an embedded overpunched sign nibble from `raw` into plain digit characters if `desc`
 /// describes a `ZonedDecimal` with `EmbeddedLeading` or `EmbeddedTrailing` sign.
 ///
@@ -94,25 +123,7 @@ impl<'a> UnstringIntoSlot<'a> {
 #[must_use]
 pub fn normalize_display_operand_bytes(raw: &[u8], desc: Option<&MoveFieldDesc>) -> Vec<u8> {
     let mut out = raw.to_vec();
-    if let Some(d) = desc
-        && let HirType::ZonedDecimal { sign, .. } = d.ty
-    {
-        match sign {
-            NumericSignSpec::EmbeddedLeading => {
-                let _ = out
-                    .first_mut()
-                    .map(|first| *first = strip_overpunch_digit(*first, d.overpunch).0);
-            }
-            NumericSignSpec::EmbeddedTrailing => {
-                let _ = out
-                    .last_mut()
-                    .map(|last| *last = strip_overpunch_digit(*last, d.overpunch).0);
-            }
-            NumericSignSpec::Unsigned
-            | NumericSignSpec::SeparateLeading
-            | NumericSignSpec::SeparateTrailing => {}
-        }
-    }
+    normalize_display_operand_in_place(&mut out, desc);
     out
 }
 
@@ -226,13 +237,19 @@ pub fn execute_string(
 
     for piece in pieces {
         let prefix = slice_before_delimiter(piece.bytes, piece.delimiter);
-        for &ch in prefix {
-            if *pointer_one_based > dst_len {
-                return StringFlowOutcome::Overflowed;
-            }
-            let zero_idx = usize::try_from(*pointer_one_based - 1).unwrap_or(usize::MAX);
-            let _ = dst.get_mut(zero_idx).map(|slot| *slot = ch);
-            *pointer_one_based += 1;
+        if prefix.is_empty() {
+            continue;
+        }
+        let zero_idx = usize::try_from(*pointer_one_based - 1).unwrap_or(dst.len());
+        let rem_dst = dst.get_mut(zero_idx..).unwrap_or(&mut []);
+        let copy_n = rem_dst.len().min(prefix.len());
+        rem_dst
+            .get_mut(..copy_n)
+            .unwrap_or(&mut [])
+            .copy_from_slice(prefix.get(..copy_n).unwrap_or(&[]));
+        *pointer_one_based += i64::try_from(copy_n).unwrap_or(0);
+        if copy_n < prefix.len() {
+            return StringFlowOutcome::Overflowed;
         }
     }
     StringFlowOutcome::Completed
@@ -273,10 +290,30 @@ fn slice_before_delimiter<'a>(bytes: &'a [u8], delim: StringDelimiter<'_>) -> &'
 /// * `needle` - Non-empty pattern slice.
 #[must_use]
 pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
+    let [b0, tail @ ..] = needle else {
+        return None;
+    };
+    if tail.is_empty() {
+        return haystack.iter().position(|&b| b == *b0);
+    }
+    if haystack.len() < needle.len() {
         return None;
     }
-    haystack.windows(needle.len()).position(|win| win == needle)
+    let last_start = haystack.len() - needle.len();
+    let mut offset = 0;
+    while offset <= last_start {
+        let search_heads = haystack.get(offset..=last_start).unwrap_or(&[]);
+        let rel = search_heads.iter().position(|&b| b == *b0)?;
+        let cand = offset + rel;
+        if haystack
+            .get(cand + 1..cand + 1 + tail.len())
+            .is_some_and(|s| s == tail)
+        {
+            return Some(cand);
+        }
+        offset = cand + 1;
+    }
+    None
 }
 
 /// Executes an ISO COBOL `UNSTRING` statement from `src` into `targets`.
@@ -348,7 +385,7 @@ pub fn execute_unstring(
 /// * `start` - 0-based start offset (`start < src.len()`).
 /// * `delimiters` - Non-empty slice of [`UnstringDelimSpec`].
 #[must_use]
-fn scan_next_unstring_token<'a>(
+pub fn scan_next_unstring_token<'a>(
     src: &'a [u8],
     start: usize,
     delimiters: &[UnstringDelimSpec<'_>],
@@ -359,14 +396,18 @@ fn scan_next_unstring_token<'a>(
         if spec.pattern.is_empty() {
             continue;
         }
-        if let Some(rel_idx) = find_subslice(rem, spec.pattern) {
-            let replace = match best {
-                None => true,
-                Some((best_idx, _, _)) => rel_idx < best_idx,
-            };
-            if replace {
-                best = Some((rel_idx, spec.pattern.len(), spec.mode));
+        let search_space = match best {
+            None => rem,
+            Some((0, _, _)) => break,
+            Some((best_idx, _, _)) => {
+                let limit = (best_idx - 1)
+                    .saturating_add(spec.pattern.len())
+                    .min(rem.len());
+                rem.get(..limit).unwrap_or(rem)
             }
+        };
+        if let Some(rel_idx) = find_subslice(search_space, spec.pattern) {
+            best = Some((rel_idx, spec.pattern.len(), spec.mode));
         }
     }
 

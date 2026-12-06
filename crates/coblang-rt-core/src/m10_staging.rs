@@ -7,10 +7,36 @@ use coblang_pic::{
     UnstringIntoSlot, execute_inspect_converting_with_direction,
     execute_inspect_replacing_with_direction, execute_inspect_tallying_with_direction,
     execute_string, execute_unstring, normalize_display_operand_bytes,
+    normalize_display_operand_in_place, scan_next_unstring_token,
 };
 pub use coblang_pic::{InspectMatchKind, StringFlowOutcome, UnstringMatchMode};
 
-use crate::desc_codec::decode_field_spec;
+use crate::desc_codec::{
+    decode_field_spec, is_ascii_alpha_or_group_spec, is_ascii_left_alphanumeric_spec,
+    is_ascii_unsigned_int_zoned_spec,
+};
+
+/// Stack-allocated descriptor capacity for `STRING` source pieces before falling back to heap `Vec`.
+const STACK_STRING_PIECE_CAP: usize = 16;
+
+/// Stack-allocated descriptor capacity for `UNSTRING` delimiters before falling back to heap `Vec`.
+const STACK_UNSTRING_DELIM_CAP: usize = 16;
+
+/// Copyable arena-backed delimiter descriptor for zero-allocation `STRING` staging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompactStringDelim {
+    /// `DELIMITED BY SIZE` (`0`).
+    Size,
+    /// `DELIMITED BY <pattern>` slice inside `string_arena[start..start + len]` (`1`).
+    ArenaPattern {
+        /// Byte offset inside `string_arena`.
+        start: usize,
+        /// Byte length of the normalized pattern.
+        len: usize,
+    },
+    /// `DELIMITED BY <figurative-byte>` (`2`).
+    FigurativeByte(u8),
+}
 
 /// Owned delimiter specification for a staged `STRING` source piece.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,26 +235,138 @@ pub enum InspectRegSlot {
     ByOrTo,
 }
 
+/// Appends `raw` to `arena`, stripping any embedded overpunch sign in-place when `spec_opt`
+/// is a non-alphanumeric zoned decimal descriptor, and returns `(start, len)`.
+///
+/// # Arguments
+///
+/// * `arena` - Reusable byte arena receiving normalized bytes.
+/// * `raw` - Raw operand bytes.
+/// * `spec_opt` - Optional serialized [`crate::desc_codec::RuntimeFieldSpec`].
+fn append_normalized_to_arena(
+    arena: &mut Vec<u8>,
+    raw: &[u8],
+    spec_opt: Option<&[u8]>,
+) -> Result<(usize, usize)> {
+    let start = arena.len();
+    arena.extend_from_slice(raw);
+    let len = raw.len();
+    if let Some(sb) = spec_opt.filter(|s| !s.is_empty())
+        && !is_ascii_alpha_or_group_spec(sb)
+        && is_ascii_unsigned_int_zoned_spec(sb).is_none()
+    {
+        let spec = decode_field_spec(sb)?;
+        normalize_display_operand_in_place(
+            arena.get_mut(start..start + len).unwrap_or(&mut []),
+            Some(&spec.desc),
+        );
+    }
+    Ok((start, len))
+}
+
+/// Borrows a stack-allocated `[UnstringDelimSpec<'_>; 16]` slice when `spans.len() <= 16`,
+/// populating `heap_fallback` only when `spans.len() > 16`.
+///
+/// # Arguments
+///
+/// * `arena` - Contiguous byte arena backing pattern spans.
+/// * `spans` - Ordered `(mode, start, len)` delimiter span descriptors.
+/// * `stack_buf` - Caller-owned stack array for `<= 16` delimiters.
+/// * `heap_fallback` - Caller-owned `Vec` populated only when `spans.len() > 16`.
+fn materialize_borrowed_unstring_delims<'a, 's>(
+    arena: &'a [u8],
+    spans: &[(UnstringMatchMode, usize, usize)],
+    stack_buf: &'s mut [UnstringDelimSpec<'a>; STACK_UNSTRING_DELIM_CAP],
+    heap_fallback: &'s mut Vec<UnstringDelimSpec<'a>>,
+) -> &'s [UnstringDelimSpec<'a>] {
+    let make_spec = |&(mode, start, len): &(UnstringMatchMode, usize, usize)| UnstringDelimSpec {
+        mode,
+        pattern: arena.get(start..start + len).unwrap_or(&[]),
+    };
+    if spans.len() <= STACK_UNSTRING_DELIM_CAP {
+        for (dst_slot, span) in stack_buf.iter_mut().zip(spans.iter()) {
+            *dst_slot = make_spec(span);
+        }
+        stack_buf.get(..spans.len()).unwrap_or(&[])
+    } else {
+        heap_fallback.extend(spans.iter().map(make_spec));
+        heap_fallback.as_slice()
+    }
+}
+
+/// Copies `src` left-justified into `dst` and pads any remaining trailing bytes with ASCII `' '`.
+///
+/// # Arguments
+///
+/// * `dst` - Destination ASCII `Alphanumeric` / `Group` byte buffer.
+/// * `src` - Source substring bytes.
+fn copy_ascii_left_padded(dst: &mut [u8], src: &[u8]) {
+    let copy_n = dst.len().min(src.len());
+    dst.get_mut(..copy_n)
+        .unwrap_or(&mut [])
+        .copy_from_slice(src.get(..copy_n).unwrap_or(&[]));
+    dst.get_mut(copy_n..).unwrap_or(&mut []).fill(b' ');
+}
+
+/// Executes one zero-allocation `UNSTRING` receiving step when `INTO` (and optional `DELIMITER IN`)
+/// are plain left-justified ASCII `Alphanumeric` / `Group` fields.
+///
+/// # Arguments
+///
+/// * `src` - Normalized single-byte source buffer.
+/// * `delims` - Borrowed delimiter slice.
+/// * `ptr_one_based` - In/out 1-based cursor (`1 <= *ptr_one_based <= src.len()`).
+/// * `into_buf` - Receiving `INTO` byte buffer.
+/// * `delim_buf_opt` - Optional receiving `DELIMITER IN` byte buffer.
+fn step_ascii_left_unstring_slot(
+    src: &[u8],
+    delims: &[UnstringDelimSpec<'_>],
+    ptr_one_based: &mut i64,
+    into_buf: &mut [u8],
+    delim_buf_opt: Option<&mut [u8]>,
+) -> i64 {
+    let pos = usize::try_from(*ptr_one_based - 1).unwrap_or(0);
+    let (token, matched_delim, next_pos) = if delims.is_empty() {
+        let recv_cap = into_buf.len().max(1);
+        let end = pos.saturating_add(recv_cap).min(src.len());
+        (src.get(pos..end).unwrap_or(&[]), &[][..], end)
+    } else {
+        scan_next_unstring_token(src, pos, delims)
+    };
+    copy_ascii_left_padded(into_buf, token);
+    if let Some(dbuf) = delim_buf_opt {
+        copy_ascii_left_padded(dbuf, matched_delim);
+    }
+    *ptr_one_based = i64::try_from(next_pos).unwrap_or(0).saturating_add(1);
+    i64::try_from(token.len()).unwrap_or(0)
+}
+
 /// Per-run-unit staging buffers for `STRING`, `UNSTRING`, and `INSPECT`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct M10StringInspectStaging {
+    /// Reusable flat byte arena holding normalized `STRING` source pieces and delimiter patterns.
+    string_arena: Vec<u8>,
     /// Active delimiter applied to subsequent `string_push_src` calls.
-    active_str_delim: Option<StagedStringDelim>,
-    /// Staged `(normalized_bytes, delimiter)` pieces for the active `STRING` statement.
-    string_pieces: Vec<(Vec<u8>, StagedStringDelim)>,
+    active_str_delim: CompactStringDelim,
+    /// Staged `(start, len, delimiter)` spans inside `string_arena` for the active `STRING`.
+    string_piece_spans: Vec<(usize, usize, CompactStringDelim)>,
     /// Final 1-based `POINTER` produced by the most recent `STRING` or `UNSTRING`.
     last_pointer_one_based: i64,
-    /// Normalized source snapshot for the active `UNSTRING` statement.
+    /// Normalized source snapshot for the active `UNSTRING` statement (capacity reused across calls).
     unstring_src: Vec<u8>,
+    /// Reusable flat byte arena holding normalized `UNSTRING` delimiter patterns.
+    unstring_arena: Vec<u8>,
     /// Active [`crate::m17_unicode_ops::CharUnitMode`] of `unstring_src`.
     unstring_mode: crate::m17_unicode_ops::CharUnitMode,
     /// Decoded Unicode scalar vector when `unstring_mode != SingleByte`.
     unstring_chars: Vec<char>,
-    /// Staged `(mode, pattern)` delimiters for the active `UNSTRING` statement.
-    unstring_delims: Vec<(UnstringMatchMode, Vec<u8>)>,
+    /// Staged `(mode, start, len)` delimiter spans inside `unstring_arena`.
+    unstring_delim_spans: Vec<(UnstringMatchMode, usize, usize)>,
     /// Optional destination field spec staged for `STRING ... INTO` when target is `NATIONAL`/`UTF-8`.
     pending_str_dst_mode: crate::m17_unicode_ops::CharUnitMode,
-    /// Serialized field spec staged for the next `UNSTRING` `DELIMITER IN` target.
+    /// Fast flag set when `pending_delim_in_spec` is a plain left-justified ASCII `Alphanumeric` / `Group`.
+    pending_delim_in_ascii_left: bool,
+    /// Serialized field spec staged for the next `UNSTRING` `DELIMITER IN` target when non-ASCII-left.
     pending_delim_in_spec: Vec<u8>,
     /// Current 1-based cursor inside `unstring_src`.
     unstring_ptr_one_based: i64,
@@ -254,19 +392,29 @@ pub struct M10StringInspectStaging {
     insp_direction: InspectDirection,
 }
 
+impl Default for M10StringInspectStaging {
+    /// Returns an empty [`M10StringInspectStaging`].
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl M10StringInspectStaging {
     /// Creates an empty [`M10StringInspectStaging`].
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            active_str_delim: None,
-            string_pieces: Vec::new(),
+            string_arena: Vec::new(),
+            active_str_delim: CompactStringDelim::Size,
+            string_piece_spans: Vec::new(),
             last_pointer_one_based: 1,
             unstring_src: Vec::new(),
+            unstring_arena: Vec::new(),
             unstring_mode: crate::m17_unicode_ops::CharUnitMode::SingleByte,
             unstring_chars: Vec::new(),
-            unstring_delims: Vec::new(),
+            unstring_delim_spans: Vec::new(),
             pending_str_dst_mode: crate::m17_unicode_ops::CharUnitMode::SingleByte,
+            pending_delim_in_ascii_left: false,
             pending_delim_in_spec: Vec::new(),
             unstring_ptr_one_based: 1,
             unstring_initial_overflow: false,
@@ -282,16 +430,19 @@ impl M10StringInspectStaging {
         }
     }
 
-    /// Clears all staged M10 buffers.
+    /// Clears all staged M10 buffers while retaining arena capacities.
     pub fn clear(&mut self) {
-        self.active_str_delim = None;
-        self.string_pieces.clear();
+        self.string_arena.clear();
+        self.active_str_delim = CompactStringDelim::Size;
+        self.string_piece_spans.clear();
         self.last_pointer_one_based = 1;
         self.unstring_src.clear();
+        self.unstring_arena.clear();
         self.unstring_mode = crate::m17_unicode_ops::CharUnitMode::SingleByte;
         self.unstring_chars.clear();
-        self.unstring_delims.clear();
+        self.unstring_delim_spans.clear();
         self.pending_str_dst_mode = crate::m17_unicode_ops::CharUnitMode::SingleByte;
+        self.pending_delim_in_ascii_left = false;
         self.pending_delim_in_spec.clear();
         self.unstring_ptr_one_based = 1;
         self.unstring_initial_overflow = false;
@@ -318,9 +469,10 @@ impl M10StringInspectStaging {
 
     /// Resets `STRING` piece staging before a new `STRING` statement.
     pub fn string_begin(&mut self) {
-        self.active_str_delim = Some(StagedStringDelim::Size);
+        self.string_arena.clear();
+        self.active_str_delim = CompactStringDelim::Size;
         self.pending_str_dst_mode = crate::m17_unicode_ops::CharUnitMode::SingleByte;
-        self.string_pieces.clear();
+        self.string_piece_spans.clear();
     }
 
     /// Configures the `INTO` destination field descriptor for `STRING` (selecting character-indexed
@@ -334,9 +486,15 @@ impl M10StringInspectStaging {
     ///
     /// Returns an error if `dst_spec` is non-empty and malformed.
     pub fn string_set_dst_spec(&mut self, dst_spec: Option<&[u8]>) -> Result<()> {
-        let desc_opt = decode_optional_move_desc(dst_spec)?;
-        self.pending_str_dst_mode =
-            crate::m17_unicode_ops::CharUnitMode::from_desc(desc_opt.as_ref());
+        if let Some(sb) = dst_spec.filter(|s| !s.is_empty())
+            && !is_ascii_alpha_or_group_spec(sb)
+        {
+            let spec = decode_field_spec(sb)?;
+            self.pending_str_dst_mode =
+                crate::m17_unicode_ops::CharUnitMode::from_desc(Some(&spec.desc));
+        } else {
+            self.pending_str_dst_mode = crate::m17_unicode_ops::CharUnitMode::SingleByte;
+        }
         Ok(())
     }
 
@@ -346,7 +504,45 @@ impl M10StringInspectStaging {
     ///
     /// * `delim` - Active delimiter specification.
     pub fn string_set_delim(&mut self, delim: StagedStringDelim) {
-        self.active_str_delim = Some(delim);
+        self.active_str_delim = match delim {
+            StagedStringDelim::Size => CompactStringDelim::Size,
+            StagedStringDelim::FigurativeByte(ch) => CompactStringDelim::FigurativeByte(ch),
+            StagedStringDelim::Pattern(pat) => {
+                let start = self.string_arena.len();
+                let len = pat.len();
+                self.string_arena.extend_from_slice(&pat);
+                CompactStringDelim::ArenaPattern { start, len }
+            }
+        };
+    }
+
+    /// Stages the active `STRING` delimiter directly into `string_arena` without heap allocation.
+    ///
+    /// # Arguments
+    ///
+    /// * `delim_kind` - `0` `Size`, `1` `Pattern`, `2` `FigurativeByte`.
+    /// * `raw` - Raw pattern bytes.
+    /// * `spec_opt` - Optional serialized field spec.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `spec_opt` is non-empty and malformed.
+    pub fn string_set_delim_raw(
+        &mut self,
+        delim_kind: i32,
+        raw: &[u8],
+        spec_opt: Option<&[u8]>,
+    ) -> Result<()> {
+        self.active_str_delim = match delim_kind {
+            1 => {
+                let (start, len) =
+                    append_normalized_to_arena(&mut self.string_arena, raw, spec_opt)?;
+                CompactStringDelim::ArenaPattern { start, len }
+            }
+            2 => CompactStringDelim::FigurativeByte(raw.first().copied().unwrap_or(b' ')),
+            _ => CompactStringDelim::Size,
+        };
+        Ok(())
     }
 
     /// Appends one source operand to the active `STRING` statement using the active delimiter.
@@ -360,12 +556,9 @@ impl M10StringInspectStaging {
     ///
     /// Returns an error if `src_spec` is malformed.
     pub fn string_push_src(&mut self, src_bytes: &[u8], src_spec: Option<&[u8]>) -> Result<()> {
-        let norm = normalize_with_spec(src_bytes, src_spec)?;
-        let delim = self
-            .active_str_delim
-            .clone()
-            .unwrap_or(StagedStringDelim::Size);
-        self.string_pieces.push((norm, delim));
+        let (start, len) = append_normalized_to_arena(&mut self.string_arena, src_bytes, src_spec)?;
+        self.string_piece_spans
+            .push((start, len, self.active_str_delim));
         Ok(())
     }
 
@@ -382,32 +575,46 @@ impl M10StringInspectStaging {
         let mut ptr = initial_ptr_one_based;
         let mode = self.pending_str_dst_mode;
         self.pending_str_dst_mode = crate::m17_unicode_ops::CharUnitMode::SingleByte;
-        if mode != crate::m17_unicode_ops::CharUnitMode::SingleByte {
-            let outcome = crate::m17_unicode_ops::execute_unicode_string(
-                &self.string_pieces,
-                dst,
-                mode,
-                &mut ptr,
-            );
-            self.last_pointer_one_based = ptr;
-            self.string_pieces.clear();
-            return outcome;
-        }
-        let borrowed: Vec<StringSourcePiece<'_>> = self
-            .string_pieces
-            .iter()
-            .map(|(b, d)| StringSourcePiece {
-                bytes: b,
-                delimiter: match d {
-                    StagedStringDelim::Size => StringDelimiter::Size,
-                    StagedStringDelim::Pattern(p) => StringDelimiter::Pattern(p),
-                    StagedStringDelim::FigurativeByte(ch) => StringDelimiter::FigurativeByte(*ch),
+        let arena = self.string_arena.as_slice();
+        let make_piece =
+            |&(start, len, delim): &(usize, usize, CompactStringDelim)| StringSourcePiece {
+                bytes: arena.get(start..start + len).unwrap_or(&[]),
+                delimiter: match delim {
+                    CompactStringDelim::Size => StringDelimiter::Size,
+                    CompactStringDelim::FigurativeByte(ch) => StringDelimiter::FigurativeByte(ch),
+                    CompactStringDelim::ArenaPattern {
+                        start: pat_start,
+                        len: pat_len,
+                    } => StringDelimiter::Pattern(
+                        arena.get(pat_start..pat_start + pat_len).unwrap_or(&[]),
+                    ),
                 },
-            })
-            .collect();
-        let outcome = execute_string(&borrowed, dst, &mut ptr);
+            };
+        let mut run_slice = |pieces: &[StringSourcePiece<'_>]| -> StringFlowOutcome {
+            if mode == crate::m17_unicode_ops::CharUnitMode::SingleByte {
+                execute_string(pieces, dst, &mut ptr)
+            } else {
+                crate::m17_unicode_ops::execute_unicode_string_borrowed(pieces, dst, mode, &mut ptr)
+            }
+        };
+        let outcome = if self.string_piece_spans.len() <= STACK_STRING_PIECE_CAP {
+            let mut stack_pieces = [StringSourcePiece {
+                bytes: &[],
+                delimiter: StringDelimiter::Size,
+            }; STACK_STRING_PIECE_CAP];
+            let n = self.string_piece_spans.len();
+            for (dst_slot, span) in stack_pieces.iter_mut().zip(self.string_piece_spans.iter()) {
+                *dst_slot = make_piece(span);
+            }
+            run_slice(stack_pieces.get(..n).unwrap_or(&[]))
+        } else {
+            let heap_pieces: Vec<StringSourcePiece<'_>> =
+                self.string_piece_spans.iter().map(make_piece).collect();
+            run_slice(&heap_pieces)
+        };
         self.last_pointer_one_based = ptr;
-        self.string_pieces.clear();
+        self.string_piece_spans.clear();
+        self.string_arena.clear();
         outcome
     }
 
@@ -428,10 +635,20 @@ impl M10StringInspectStaging {
         src_spec: Option<&[u8]>,
         ptr_one_based: i64,
     ) -> Result<()> {
-        let desc_opt = decode_optional_move_desc(src_spec)?;
-        self.unstring_mode = crate::m17_unicode_ops::CharUnitMode::from_desc(desc_opt.as_ref());
-        self.unstring_src = normalize_display_operand_bytes(src_bytes, desc_opt.as_ref());
-        self.unstring_delims.clear();
+        self.unstring_src.clear();
+        self.unstring_src.extend_from_slice(src_bytes);
+        if let Some(sb) = src_spec.filter(|s| !s.is_empty())
+            && !is_ascii_alpha_or_group_spec(sb)
+        {
+            let spec = decode_field_spec(sb)?;
+            self.unstring_mode = crate::m17_unicode_ops::CharUnitMode::from_desc(Some(&spec.desc));
+            normalize_display_operand_in_place(&mut self.unstring_src, Some(&spec.desc));
+        } else {
+            self.unstring_mode = crate::m17_unicode_ops::CharUnitMode::SingleByte;
+        }
+        self.unstring_arena.clear();
+        self.unstring_delim_spans.clear();
+        self.pending_delim_in_ascii_left = false;
         self.pending_delim_in_spec.clear();
         self.unstring_tally_delta = 0;
         self.unstring_ptr_one_based = ptr_one_based;
@@ -465,8 +682,9 @@ impl M10StringInspectStaging {
         pat_bytes: &[u8],
         pat_spec: Option<&[u8]>,
     ) -> Result<()> {
-        let norm = normalize_with_spec(pat_bytes, pat_spec)?;
-        self.unstring_delims.push((mode, norm));
+        let (start, len) =
+            append_normalized_to_arena(&mut self.unstring_arena, pat_bytes, pat_spec)?;
+        self.unstring_delim_spans.push((mode, start, len));
         Ok(())
     }
 
@@ -476,8 +694,11 @@ impl M10StringInspectStaging {
     ///
     /// * `spec_bytes` - Serialized [`crate::desc_codec::RuntimeFieldSpec`] bytes.
     pub fn unstring_set_delim_in_spec(&mut self, spec_bytes: &[u8]) {
+        self.pending_delim_in_ascii_left = is_ascii_left_alphanumeric_spec(spec_bytes);
         self.pending_delim_in_spec.clear();
-        self.pending_delim_in_spec.extend_from_slice(spec_bytes);
+        if !self.pending_delim_in_ascii_left {
+            self.pending_delim_in_spec.extend_from_slice(spec_bytes);
+        }
     }
 
     /// Advances the active `UNSTRING` into one receiving slot, returning `Ok(Some(char_count))` if acted upon,
@@ -504,22 +725,79 @@ impl M10StringInspectStaging {
             i64::try_from(self.unstring_chars.len()).unwrap_or(i64::MAX)
         };
         if self.unstring_initial_overflow || self.unstring_ptr_one_based > src_len {
+            self.pending_delim_in_ascii_left = false;
             self.pending_delim_in_spec.clear();
             return Ok(None);
         }
+        if self.unstring_mode == crate::m17_unicode_ops::CharUnitMode::SingleByte
+            && is_ascii_left_alphanumeric_spec(into_spec_bytes)
+            && (delim_buf_opt.is_none() || self.pending_delim_in_ascii_left)
+        {
+            self.pending_delim_in_ascii_left = false;
+            self.pending_delim_in_spec.clear();
+            let mut stack_buf = [UnstringDelimSpec {
+                mode: UnstringMatchMode::Single,
+                pattern: &[],
+            }; STACK_UNSTRING_DELIM_CAP];
+            let mut heap_fb = Vec::new();
+            let delims = materialize_borrowed_unstring_delims(
+                self.unstring_arena.as_slice(),
+                self.unstring_delim_spans.as_slice(),
+                &mut stack_buf,
+                &mut heap_fb,
+            );
+            let count_val = step_ascii_left_unstring_slot(
+                self.unstring_src.as_slice(),
+                delims,
+                &mut self.unstring_ptr_one_based,
+                into_buf,
+                delim_buf_opt,
+            );
+            self.unstring_tally_delta += 1;
+            return Ok(Some(count_val));
+        }
+        self.unstring_step_into_general(into_buf, into_spec_bytes, delim_buf_opt)
+    }
+
+    /// Executes general `UNSTRING` receiving conversion (numeric, right-justified, EBCDIC, or Unicode targets).
+    ///
+    /// # Arguments
+    ///
+    /// * `into_buf` - Mutable target storage slice.
+    /// * `into_spec_bytes` - Serialized [`crate::desc_codec::RuntimeFieldSpec`] of `into_buf`.
+    /// * `delim_buf_opt` - Optional `DELIMITER IN` storage buffer.
+    fn unstring_step_into_general(
+        &mut self,
+        into_buf: &mut [u8],
+        into_spec_bytes: &[u8],
+        delim_buf_opt: Option<&mut [u8]>,
+    ) -> Result<Option<i64>> {
         let into_spec = decode_field_spec(into_spec_bytes)?;
         let mut decoded_delim = match delim_buf_opt {
-            Some(dbuf) => Some((dbuf, decode_field_spec(&self.pending_delim_in_spec)?.desc)),
+            Some(dbuf) => {
+                let ddesc = if self.pending_delim_in_ascii_left {
+                    MoveFieldDesc::standard_gnu(coblang_hir::HirType::Alphanumeric {
+                        byte_len: u32::try_from(dbuf.len().max(1)).unwrap_or(u32::MAX),
+                        justified: coblang_hir::JustifiedSpec::Left,
+                    })
+                } else {
+                    decode_field_spec(&self.pending_delim_in_spec)?.desc
+                };
+                Some((dbuf, ddesc))
+            }
             None => None,
         };
+        self.pending_delim_in_ascii_left = false;
         self.pending_delim_in_spec.clear();
         if self.unstring_mode != crate::m17_unicode_ops::CharUnitMode::SingleByte {
+            let arena_ref = self.unstring_arena.as_slice();
             let char_delims: Vec<(UnstringMatchMode, Vec<char>)> = self
-                .unstring_delims
+                .unstring_delim_spans
                 .iter()
-                .map(|(m, pat)| {
+                .map(|&(m, start, len)| {
+                    let pat = arena_ref.get(start..start + len).unwrap_or(&[]);
                     (
-                        *m,
+                        m,
                         crate::m17_unicode_ops::decode_operand_auto_chars(pat, self.unstring_mode),
                     )
                 })
@@ -537,14 +815,6 @@ impl M10StringInspectStaging {
             self.unstring_tally_delta += 1;
             return Ok(Some(cnt));
         }
-        let borrowed_delims: Vec<UnstringDelimSpec<'_>> = self
-            .unstring_delims
-            .iter()
-            .map(|(mode, pat)| UnstringDelimSpec {
-                mode: *mode,
-                pattern: pat,
-            })
-            .collect();
         let mut count_val = 0_i64;
         let mut step_tally = 0_i64;
         let delim_pair = decoded_delim
@@ -556,9 +826,20 @@ impl M10StringInspectStaging {
             delim_in: delim_pair,
             count_out: Some(&mut count_val),
         }];
+        let mut stack_buf = [UnstringDelimSpec {
+            mode: UnstringMatchMode::Single,
+            pattern: &[],
+        }; STACK_UNSTRING_DELIM_CAP];
+        let mut heap_fb = Vec::new();
+        let delims = materialize_borrowed_unstring_delims(
+            self.unstring_arena.as_slice(),
+            self.unstring_delim_spans.as_slice(),
+            &mut stack_buf,
+            &mut heap_fb,
+        );
         let _ = execute_unstring(
-            &self.unstring_src,
-            &borrowed_delims,
+            self.unstring_src.as_slice(),
+            delims,
             &mut slots,
             &mut self.unstring_ptr_one_based,
             &mut step_tally,
@@ -582,9 +863,10 @@ impl M10StringInspectStaging {
         };
         self.last_pointer_one_based = self.unstring_ptr_one_based;
         self.unstring_src.clear();
+        self.unstring_arena.clear();
         self.unstring_chars.clear();
         self.unstring_mode = crate::m17_unicode_ops::CharUnitMode::SingleByte;
-        self.unstring_delims.clear();
+        self.unstring_delim_spans.clear();
         outcome
     }
 

@@ -8,8 +8,9 @@ use core::cmp::Ordering;
 use coblang_common::{CoblangError, Result};
 use coblang_hir::HirType;
 use coblang_pic::{
-    InspectDirection, InspectMatchKind, Justification, MoveFieldDesc, MoveSource,
-    StringFlowOutcome, UnstringMatchMode, execute_move, pad_or_truncate_utf8_bytes_lossless,
+    InspectDirection, InspectMatchKind, Justification, MoveFieldDesc, MoveSource, StringDelimiter,
+    StringFlowOutcome, StringSourcePiece, UnstringMatchMode, execute_move,
+    pad_or_truncate_utf8_bytes_lossless,
 };
 
 use crate::m10_staging::{
@@ -732,15 +733,17 @@ fn write_back_unicode_chars(target: &mut [u8], chars: &[char], mode: CharUnitMod
 ///
 /// Updates `*ptr_one_based` in character positions (`1..=capacity+1`).
 ///
+/// Executes a character-indexed `STRING` over borrowed [`StringSourcePiece`] slices (`NATIONAL` or `UTF-8`).
+///
 /// # Arguments
 ///
-/// * `pieces` - Staged `(raw_bytes, StagedStringDelim)` slice.
+/// * `pieces` - Borrowed source pieces and delimiters.
 /// * `dst` - Mutable destination byte slice.
 /// * `mode` - `NationalUtf16Le` or `Utf8Scalars`.
 /// * `ptr_one_based` - In/out 1-based character pointer.
 #[must_use]
-pub fn execute_unicode_string(
-    pieces: &[(Vec<u8>, StagedStringDelim)],
+pub fn execute_unicode_string_borrowed(
+    pieces: &[StringSourcePiece<'_>],
     dst: &mut [u8],
     mode: CharUnitMode,
     ptr_one_based: &mut i64,
@@ -751,16 +754,16 @@ pub fn execute_unicode_string(
         return StringFlowOutcome::Overflowed;
     }
     let mut overflow = StringFlowOutcome::Completed;
-    'outer: for (src_raw, delim) in pieces {
-        let src_c = decode_operand_auto_chars(src_raw, mode);
-        let eff: &[char] = match delim {
-            StagedStringDelim::Size => &src_c,
-            StagedStringDelim::FigurativeByte(b) => {
-                let dch = char::from(*b);
+    'outer: for piece in pieces {
+        let src_c = decode_operand_auto_chars(piece.bytes, mode);
+        let eff: &[char] = match piece.delimiter {
+            StringDelimiter::Size => &src_c,
+            StringDelimiter::FigurativeByte(b) => {
+                let dch = char::from(b);
                 let stop = src_c.iter().position(|&c| c == dch).unwrap_or(src_c.len());
                 src_c.get(..stop).unwrap_or(&[])
             }
-            StagedStringDelim::Pattern(pat_raw) => {
+            StringDelimiter::Pattern(pat_raw) => {
                 let pat_c = decode_operand_auto_chars(pat_raw, mode);
                 let stop = find_char_subslice(&src_c, &pat_c).unwrap_or(src_c.len());
                 src_c.get(..stop).unwrap_or(&[])
@@ -780,6 +783,35 @@ pub fn execute_unicode_string(
     }
     write_back_unicode_chars(dst, &dst_chars, mode);
     overflow
+}
+
+/// Executes a character-indexed `STRING` over `pieces` into `dst` (`NATIONAL` or `UTF-8`).
+///
+/// # Arguments
+///
+/// * `pieces` - Staged `(raw_bytes, StagedStringDelim)` slice.
+/// * `dst` - Mutable destination byte slice.
+/// * `mode` - `NationalUtf16Le` or `Utf8Scalars`.
+/// * `ptr_one_based` - In/out 1-based character pointer.
+#[must_use]
+pub fn execute_unicode_string(
+    pieces: &[(Vec<u8>, StagedStringDelim)],
+    dst: &mut [u8],
+    mode: CharUnitMode,
+    ptr_one_based: &mut i64,
+) -> StringFlowOutcome {
+    let borrowed: Vec<StringSourcePiece<'_>> = pieces
+        .iter()
+        .map(|(src_raw, delim)| StringSourcePiece {
+            bytes: src_raw,
+            delimiter: match delim {
+                StagedStringDelim::Size => StringDelimiter::Size,
+                StagedStringDelim::FigurativeByte(b) => StringDelimiter::FigurativeByte(*b),
+                StagedStringDelim::Pattern(pat) => StringDelimiter::Pattern(pat),
+            },
+        })
+        .collect();
+    execute_unicode_string_borrowed(&borrowed, dst, mode, ptr_one_based)
 }
 
 /// Advances one character-indexed `UNSTRING` step over `src_chars` (`NATIONAL` or `UTF-8`),

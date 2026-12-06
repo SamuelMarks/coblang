@@ -1972,6 +1972,7 @@ fn step_counting_fault_injection_covers_all_io_error_rollbacks() -> Result<()> {
             IsamAccessMode::Dynamic,
             FileOptionality::Optional,
         );
+        f.set_clean_page_cache_capacity(coblang_isam::CleanPageCacheCapacity::DISABLED);
         let _ = f.open(IsamOpenMode::Io)?;
         for i in 0..14_u8 {
             let mut rec = vec![b'A' + i; 380];
@@ -2007,6 +2008,7 @@ fn step_counting_fault_injection_covers_all_io_error_rollbacks() -> Result<()> {
             IsamAccessMode::Sequential,
             FileOptionality::Required,
         );
+        seq_ext.set_clean_page_cache_capacity(coblang_isam::CleanPageCacheCapacity::DISABLED);
         let _ = seq_ext.open(IsamOpenMode::Input)?;
         let _ = seq_ext.close(CloseDisposition::Normal);
         let _ = seq_ext.open(IsamOpenMode::Extend)?;
@@ -2024,5 +2026,116 @@ fn step_counting_fault_injection_covers_all_io_error_rollbacks() -> Result<()> {
         }
     }
     assert!(completed);
+    Ok(())
+}
+
+/// Covers `CleanPageCacheCapacity`, `CleanPageLruCache` LRU hits/promotions/evictions/invalidation,
+/// and `Pager` `commit_tx` update and free-page eviction paths.
+#[test]
+fn phase5_clean_page_lru_buffer_pool_hits_evictions_and_commit_tx() -> Result<()> {
+    use coblang_isam::{CleanPageCacheCapacity, CleanPageLruCache, build_framed_page};
+
+    let cap2 = CleanPageCacheCapacity::new(2);
+    assert_eq!(cap2.max_pages(), 2);
+    let mut lru = CleanPageLruCache::new(CleanPageCacheCapacity::DISABLED);
+    assert_eq!(lru.capacity(), CleanPageCacheCapacity::DISABLED);
+    assert!(lru.is_empty());
+    let p1 = PageId::new(1);
+    let p2 = PageId::new(2);
+    let p3 = PageId::new(3);
+    let leaf1 = build_framed_page(PageKind::BTreeLeaf, p1, &[1, 2, 3]);
+    let leaf1_v2 = build_framed_page(PageKind::BTreeLeaf, p1, &[9, 9, 9]);
+    let int2 = build_framed_page(PageKind::BTreeInternal, p2, &[4, 5]);
+    let leaf3 = build_framed_page(PageKind::BTreeLeaf, p3, &[6, 7]);
+    let free1 = encode_free_page(p1, None);
+
+    // Disabled capacity is a no-op; absent invalidate is a no-op.
+    lru.put(p1, PageKind::BTreeLeaf, leaf1);
+    assert!(lru.is_empty());
+    lru.invalidate(p1);
+
+    // Capacity 2: insert p1 & p2, update p1 in-place, promote p1 via get, insert p3 evicting p2!
+    lru.reset_with_capacity(cap2);
+    lru.put(p1, PageKind::BTreeLeaf, leaf1);
+    lru.put(p2, PageKind::BTreeInternal, int2);
+    lru.put(p1, PageKind::BTreeLeaf, leaf1_v2);
+    assert_eq!(lru.len(), 2);
+    assert_eq!(
+        lru.get(p1).map(|(k, b)| (k, b[24])),
+        Some((PageKind::BTreeLeaf, 9))
+    );
+    lru.put(p3, PageKind::BTreeLeaf, leaf3);
+    assert!(lru.get(p2).is_none());
+    assert!(lru.get(p1).is_some() && lru.get(p3).is_some());
+    // Non-B+Tree page kind (`Free`) invalidates cached p1!
+    lru.put(p1, PageKind::Free, free1);
+    assert!(lru.get(p1).is_none());
+    assert_eq!(lru.len(), 1);
+
+    // Live Pager & IsamFile cache hit + commit_tx update + active-session set_clean_page_cache_capacity!
+    let schema = IsamSchema::try_new(
+        RecordBounds::fixed(16)?,
+        KeySpec::try_new(
+            vec![KeySegmentSpec::try_new(0, 4)?],
+            DuplicateKeyPolicy::Unique,
+        )?,
+        Vec::new(),
+        CollatingSequence::native(),
+    )?;
+    let disk = MemoryDisk::uncreated("lru.isam");
+    let mut f = IsamFile::new_memory(
+        disk.clone(),
+        schema,
+        IsamAccessMode::Dynamic,
+        FileOptionality::Optional,
+    );
+    let _ = f.open(IsamOpenMode::Io)?;
+    f.set_clean_page_cache_capacity(CleanPageCacheCapacity::new(4));
+    let _ = f.write(b"0001PAYLOAD_AAAA")?;
+    let _ = f.read_by_key(KeyIndexId::PRIMARY, b"0001")?;
+    let _ = f.read_by_key(KeyIndexId::PRIMARY, b"0001")?;
+    let _ = f.close(CloseDisposition::Normal);
+
+    let mut pager = Pager::open_existing(Box::new(MemoryPageIo::from_disk(disk)))?;
+    assert_eq!(
+        pager.clean_page_cache().capacity(),
+        CleanPageCacheCapacity::DEFAULT
+    );
+    let _ = pager.read_any_verified_page(p1)?;
+    assert_eq!(pager.clean_page_cache().len(), 1);
+    let _ = pager.read_any_verified_page(p1)?;
+    Ok(())
+}
+
+/// Covers `PageIo::page_count` error propagation on a `CleanPageLruCache` hit.
+#[test]
+fn phase5_clean_page_lru_hit_propagates_page_count_fault() -> Result<()> {
+    let mut hit_faulted = false;
+    for fail_step in 1..20 {
+        let fdisk = MemoryDisk::uncreated("lru_fault.isam");
+        let ffactory = FaultIoFactory::new(fdisk, fail_step);
+        let mut ff = IsamFile::new_with_factory(
+            Box::new(ffactory),
+            IsamSchema::try_new(
+                RecordBounds::fixed(16)?,
+                KeySpec::try_new(
+                    vec![KeySegmentSpec::try_new(0, 4)?],
+                    DuplicateKeyPolicy::Unique,
+                )?,
+                Vec::new(),
+                CollatingSequence::native(),
+            )?,
+            IsamAccessMode::Dynamic,
+            FileOptionality::Optional,
+        );
+        if ff.open(IsamOpenMode::Io).is_ok()
+            && ff.write(b"0001PAYLOAD_AAAA").is_ok()
+            && ff.read_by_key(KeyIndexId::PRIMARY, b"0001").is_err()
+        {
+            hit_faulted = true;
+            break;
+        }
+    }
+    assert!(hit_faulted);
     Ok(())
 }

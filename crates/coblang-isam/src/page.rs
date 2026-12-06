@@ -2445,7 +2445,181 @@ impl PageIo for MemoryPageIo {
     }
 }
 
-/// Transactional 4096-byte page manager handling CRC32 verification, freelist reuse, and overflow chains.
+/// Bounded clean-page capacity (`0` disables caching; `256` = `1 MiB` default) for [`CleanPageLruCache`].
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CleanPageCacheCapacity(
+    /// Maximum number of verified 4 KiB B+Tree node pages retained in userspace memory.
+    usize,
+);
+
+impl CleanPageCacheCapacity {
+    /// Disables userspace clean-page caching (`0` retained pages).
+    pub const DISABLED: Self = Self(0);
+
+    /// Default bounded buffer pool capacity (`256` 4 KiB pages = `1 MiB`).
+    pub const DEFAULT: Self = Self(256);
+
+    /// Constructs a [`CleanPageCacheCapacity`] retaining up to `max_pages` verified 4 KiB B+Tree pages.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_pages` - Maximum retained clean B+Tree pages (`0` disables caching).
+    #[must_use]
+    pub const fn new(max_pages: usize) -> Self {
+        Self(max_pages)
+    }
+
+    /// Returns the maximum number of retained clean B+Tree pages.
+    #[must_use]
+    pub const fn max_pages(self) -> usize {
+        self.0
+    }
+}
+
+/// Verified 4096-byte B+Tree clean-page frame and last-access tick stored inside [`CleanPageLruCache`].
+#[derive(Debug)]
+struct CachedCleanPage {
+    /// Verified [`PageKind`] (`BTreeInternal` or `BTreeLeaf`).
+    kind: PageKind,
+    /// Heap-boxed CRC32-verified 4096-byte page frame.
+    raw: Box<[u8; PAGE_SIZE]>,
+    /// Monotonic access tick indexing into `CleanPageLruCache::order`.
+    last_tick: u64,
+}
+
+/// Safe (`#![forbid(unsafe_code)]`), bounded userspace LRU buffer pool caching verified 4 KiB
+/// [`PageKind::BTreeInternal`] and [`PageKind::BTreeLeaf`] pages across `READ` and `START` probes.
+#[derive(Debug)]
+pub struct CleanPageLruCache {
+    /// Configured maximum page count (`0` disables retention).
+    capacity: CleanPageCacheCapacity,
+    /// Monotonic access counter establishing strict total LRU ordering without raw pointers.
+    clock: u64,
+    /// Cached clean pages keyed by [`PageId`].
+    entries: BTreeMap<PageId, CachedCleanPage>,
+    /// Access-ordered `(tick -> PageId)` index evicting the oldest entry in `O(log C)`.
+    order: BTreeMap<u64, PageId>,
+}
+
+impl CleanPageLruCache {
+    /// Constructs an empty [`CleanPageLruCache`] bounded by `capacity`.
+    ///
+    /// # Arguments
+    ///
+    /// * `capacity` - Maximum retained clean B+Tree pages.
+    #[must_use]
+    pub const fn new(capacity: CleanPageCacheCapacity) -> Self {
+        Self {
+            capacity,
+            clock: 0,
+            entries: BTreeMap::new(),
+            order: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the configured [`CleanPageCacheCapacity`].
+    #[must_use]
+    pub const fn capacity(&self) -> CleanPageCacheCapacity {
+        self.capacity
+    }
+
+    /// Returns the number of clean B+Tree pages currently resident in cache.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when no clean B+Tree pages are currently cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Reconfigures `self` with `capacity`, clearing any previously cached pages.
+    ///
+    /// # Arguments
+    ///
+    /// * `capacity` - New [`CleanPageCacheCapacity`].
+    pub fn reset_with_capacity(&mut self, capacity: CleanPageCacheCapacity) {
+        self.capacity = capacity;
+        self.clock = 0;
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    /// Looks up `page_id`, promoting it to most-recently-used on hit.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_id` - Target B+Tree [`PageId`].
+    #[must_use]
+    pub fn get(&mut self, page_id: PageId) -> Option<(PageKind, &[u8; PAGE_SIZE])> {
+        let entry = self.entries.get_mut(&page_id)?;
+        self.clock = self.clock.wrapping_add(1);
+        let _ = self.order.remove(&entry.last_tick);
+        entry.last_tick = self.clock;
+        let _ = self.order.insert(self.clock, page_id);
+        Some((entry.kind, &entry.raw))
+    }
+
+    /// Evicts `page_id` from the cache if present.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_id` - [`PageId`] to invalidate.
+    pub fn invalidate(&mut self, page_id: PageId) {
+        if let Some(removed) = self.entries.remove(&page_id) {
+            let _ = self.order.remove(&removed.last_tick);
+        }
+    }
+
+    /// Inserts or updates a verified 4 KiB B+Tree node page, evicting the least-recently-used entry if full.
+    ///
+    /// Non-B+Tree pages (`Free`, `RecordPayload`, `FileHeader`) invalidate any existing entry for `page_id`.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_id` - Target [`PageId`].
+    /// * `kind` - Frame-verified [`PageKind`].
+    /// * `raw` - Verified 4096-byte page frame.
+    pub fn put(&mut self, page_id: PageId, kind: PageKind, raw: [u8; PAGE_SIZE]) {
+        if !matches!(kind, PageKind::BTreeInternal | PageKind::BTreeLeaf) {
+            self.invalidate(page_id);
+            return;
+        }
+        let cap = self.capacity.max_pages();
+        if cap == 0 {
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        if let Some(existing) = self.entries.get_mut(&page_id) {
+            let _ = self.order.remove(&existing.last_tick);
+            existing.kind = kind;
+            *existing.raw = raw;
+            existing.last_tick = self.clock;
+            let _ = self.order.insert(self.clock, page_id);
+            return;
+        }
+        if self.entries.len() >= cap {
+            let _ = self
+                .order
+                .pop_first()
+                .and_then(|(_, victim_pid)| self.entries.remove(&victim_pid));
+        }
+        let _ = self.entries.insert(
+            page_id,
+            CachedCleanPage {
+                kind,
+                raw: Box::new(raw),
+                last_tick: self.clock,
+            },
+        );
+        let _ = self.order.insert(self.clock, page_id);
+    }
+}
+
+/// Transactional 4096-byte page manager handling CRC32 verification, clean-page LRU caching, freelist reuse, and overflow chains.
 pub struct Pager {
     /// Dynamic block device (`DiskPageIo`, `MemoryPageIo`, or test fault-injector).
     io: Box<dyn PageIo>,
@@ -2455,6 +2629,8 @@ pub struct Pager {
     saved_header: Option<FileHeaderState>,
     /// Dirty non-header pages staged during the active operation and flushed atomically in `commit_tx`.
     staged_pages: BTreeMap<PageId, [u8; PAGE_SIZE]>,
+    /// Bounded userspace LRU cache of verified clean `BTreeInternal` and `BTreeLeaf` pages.
+    clean_cache: CleanPageLruCache,
 }
 
 impl Pager {
@@ -2477,6 +2653,7 @@ impl Pager {
             header,
             saved_header: None,
             staged_pages: BTreeMap::new(),
+            clean_cache: CleanPageLruCache::new(CleanPageCacheCapacity::DEFAULT),
         })
     }
 
@@ -2516,7 +2693,23 @@ impl Pager {
             header,
             saved_header: None,
             staged_pages: BTreeMap::new(),
+            clean_cache: CleanPageLruCache::new(CleanPageCacheCapacity::DEFAULT),
         })
+    }
+
+    /// Reconfigures the bounded [`CleanPageLruCache`] capacity on this pager.
+    ///
+    /// # Arguments
+    ///
+    /// * `capacity` - Target [`CleanPageCacheCapacity`].
+    pub fn set_clean_page_cache_capacity(&mut self, capacity: CleanPageCacheCapacity) {
+        self.clean_cache.reset_with_capacity(capacity);
+    }
+
+    /// Returns an immutable reference to the active [`CleanPageLruCache`].
+    #[must_use]
+    pub const fn clean_page_cache(&self) -> &CleanPageLruCache {
+        &self.clean_cache
     }
 
     /// Returns the storage path label for error reporting.
@@ -2550,9 +2743,10 @@ impl Pager {
         self.staged_pages.clear();
     }
 
-    /// Flushes all staged pages in ascending `PageId` order followed by `PageId::HEADER`.
+    /// Flushes all staged pages in ascending `PageId` order followed by `PageId::HEADER`, updating
+    /// or invalidating committed entries in `self.clean_cache`.
     ///
-    /// If an I/O write error occurs, `self.header` is rolled back to `saved_header`.
+    /// If an I/O write error occurs, `self.header` is rolled back to `saved_header` without mutating `clean_cache`.
     ///
     /// # Errors
     ///
@@ -2574,12 +2768,20 @@ impl Pager {
             self.rollback_tx();
             return Err(err);
         }
+        for (pid, raw) in &pending {
+            let tag = raw.get(10).copied().unwrap_or(0);
+            match tag {
+                3 => self.clean_cache.put(*pid, PageKind::BTreeInternal, *raw),
+                4 => self.clean_cache.put(*pid, PageKind::BTreeLeaf, *raw),
+                _ => self.clean_cache.invalidate(*pid),
+            }
+        }
         self.saved_header = None;
         self.staged_pages.clear();
         Ok(())
     }
 
-    /// Reads and frame/CRC32-verifies `page_id`, returning its [`PageKind`] and raw 4096-byte buffer.
+    /// Reads and frame/CRC32-verifies `page_id` (consulting `staged_pages`, then `clean_cache`), returning its [`PageKind`] and raw 4096-byte buffer.
     ///
     /// # Arguments
     ///
@@ -2603,15 +2805,19 @@ impl Pager {
                 ),
             });
         }
-        let raw = if let Some(&staged) = self.staged_pages.get(&page_id) {
-            staged
-        } else {
-            let mut buf = [0_u8; PAGE_SIZE];
-            self.io.read_raw_page(page_id, &mut buf)?;
-            buf
-        };
-        let kind = verify_any_page_frame(&raw, page_id, self.io.path_label())?;
-        Ok((kind, raw))
+        if let Some(&staged) = self.staged_pages.get(&page_id) {
+            let kind = verify_any_page_frame(&staged, page_id, self.io.path_label())?;
+            return Ok((kind, staged));
+        }
+        if let Some((kind, cached_raw)) = self.clean_cache.get(page_id) {
+            let _ = self.io.page_count()?;
+            return Ok((kind, *cached_raw));
+        }
+        let mut buf = [0_u8; PAGE_SIZE];
+        self.io.read_raw_page(page_id, &mut buf)?;
+        let kind = verify_any_page_frame(&buf, page_id, self.io.path_label())?;
+        self.clean_cache.put(page_id, kind, buf);
+        Ok((kind, buf))
     }
 
     /// Reads and frame/CRC32-verifies `page_id` against `expected_kind` (consulting `staged_pages` first).

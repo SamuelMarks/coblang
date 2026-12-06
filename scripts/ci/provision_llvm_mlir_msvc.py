@@ -315,8 +315,7 @@ def write_github_actions_exports(spec: ProvisionSpec) -> None:
     gh_env = os.environ.get("GITHUB_ENV")
     if gh_env:
         with pathlib.Path(gh_env).open("a", encoding="utf-8") as handle:
-            for key, val in exports.items():
-                handle.write(f"{key}={val}\n")
+            handle.writelines(f"{key}={val}\n" for key, val in exports.items())
     gh_path = os.environ.get("GITHUB_PATH")
     if gh_path:
         with pathlib.Path(gh_path).open("a", encoding="utf-8") as handle:

@@ -1437,3 +1437,46 @@ fn pic_remaining_move_engine_closure() -> Result<()> {
     assert_ne!(disp16, [] as [u8; 0]);
     Ok(())
 }
+
+/// Covers empty-prefix skipping in `execute_string`, multi-byte partial-head mismatch in `find_subslice`,
+/// and `Some((0, ..))` immediate break in `scan_next_unstring_token`.
+#[test]
+fn phase5_string_verbs_empty_prefix_partial_head_and_zero_offset_delim() {
+    use coblang_pic::{
+        StringDelimiter, StringFlowOutcome, StringSourcePiece, UnstringDelimSpec,
+        UnstringMatchMode, execute_string, scan_next_unstring_token,
+    };
+
+    let mut dst = *b"....";
+    let mut ptr = 1_i64;
+    let pieces = [
+        StringSourcePiece {
+            bytes: b"::SKIP",
+            delimiter: StringDelimiter::Pattern(b"::"),
+        },
+        StringSourcePiece {
+            bytes: b"A:B:C",
+            delimiter: StringDelimiter::Pattern(b"::"),
+        },
+    ];
+    assert_eq!(
+        execute_string(&pieces, &mut dst, &mut ptr),
+        StringFlowOutcome::Overflowed
+    );
+    assert_eq!(&dst, b"A:B:");
+
+    let delims = [
+        UnstringDelimSpec {
+            mode: UnstringMatchMode::Single,
+            pattern: b"::",
+        },
+        UnstringDelimSpec {
+            mode: UnstringMatchMode::Single,
+            pattern: b"|",
+        },
+    ];
+    assert_eq!(
+        scan_next_unstring_token(b"::TAIL", 0, &delims),
+        (&b""[..], &b"::"[..], 2)
+    );
+}

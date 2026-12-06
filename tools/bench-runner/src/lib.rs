@@ -35,6 +35,8 @@ pub mod hyperfine_json;
 pub mod markdown;
 /// Hexagonal filesystem, subprocess, and binary-discovery ports.
 pub mod ports;
+/// Lossless RFC 8259 JSON report deserializer and multi-platform release aggregation engine.
+pub mod report_io;
 /// Differential behavioral parity gate and `hyperfine` orchestration engine.
 pub mod runner;
 

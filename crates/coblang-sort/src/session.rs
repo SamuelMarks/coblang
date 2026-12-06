@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use coblang_common::{CoblangError, Result};
 
-use crate::comparator::{FastPrefixValidity, PrimaryKeyFastPrefix, SortComparator};
+use crate::alphabet::AlphabetTable;
+use crate::comparator::{
+    CompositeKeyFastPrefix, FastPrefixValidity, PrimaryKeyFastPrefix, SortComparator,
+};
 
 /// Initial contiguous byte capacity (`64 KiB`) reserved when a [`RecordArena`] receives its first record.
 const INITIAL_ARENA_CAPACITY_BYTES: usize = 64 * 1024;
@@ -103,8 +106,12 @@ impl ArenaRecordEntry {
 pub struct RecordArena {
     /// Single contiguous backing slab holding concatenated record payloads.
     payload_bytes: Vec<u8>,
-    /// Per-record offset, length, arrival sequence, and key-prefix metadata entries.
+    /// Per-record offset, length, arrival sequence, and upper 64-bit key-prefix metadata entries.
     entries: Vec<ArenaRecordEntry>,
+    /// Optional lower 64-bit composite key-prefix words indexed by `ArenaRecordEntry::seq_order`.
+    secondary_prefixes: Vec<u64>,
+    /// `true` when records were ingested via [`Self::push_record_composite`].
+    used_composite_prefix: bool,
 }
 
 impl RecordArena {
@@ -114,6 +121,8 @@ impl RecordArena {
         Self {
             payload_bytes: Vec::new(),
             entries: Vec::new(),
+            secondary_prefixes: Vec::new(),
+            used_composite_prefix: false,
         }
     }
 
@@ -139,6 +148,8 @@ impl RecordArena {
     pub fn clear(&mut self) {
         self.payload_bytes.clear();
         self.entries.clear();
+        self.secondary_prefixes.clear();
+        self.used_composite_prefix = false;
     }
 
     /// Pre-reserves exact payload byte and entry capacities on an empty arena to avoid `Vec` growth reallocations.
@@ -157,6 +168,26 @@ impl RecordArena {
         }
     }
 
+    /// Reserves bounded growth chunks on `payload_bytes` and `entries` prior to appending a `rec_len`-byte record.
+    ///
+    /// # Arguments
+    ///
+    /// * `rec_len` - Incoming record byte length.
+    fn ensure_append_capacity(&mut self, rec_len: usize) {
+        if self.payload_bytes.capacity() == 0 {
+            self.payload_bytes
+                .reserve_exact(INITIAL_ARENA_CAPACITY_BYTES.max(rec_len));
+        } else if self.payload_bytes.len().saturating_add(rec_len) > self.payload_bytes.capacity() {
+            self.payload_bytes
+                .reserve_exact(ARENA_PAYLOAD_STEP_BYTES.max(rec_len));
+        }
+        if self.entries.capacity() == 0 {
+            self.entries.reserve_exact(INITIAL_ARENA_ENTRIES);
+        } else if self.entries.len() == self.entries.capacity() {
+            self.entries.reserve_exact(ARENA_ENTRIES_STEP);
+        }
+    }
+
     /// Appends `record` into the contiguous `payload_bytes` slab and records its [`ArenaRecordEntry`] with precomputed `fast_prefix`.
     ///
     /// # Arguments
@@ -164,20 +195,8 @@ impl RecordArena {
     /// * `record` - Validated `SD` record payload bytes.
     /// * `fast_prefix` - Precomputed [`PrimaryKeyFastPrefix`] extractor from [`SortComparator`].
     pub fn push_record(&mut self, record: &[u8], fast_prefix: PrimaryKeyFastPrefix) {
-        if self.payload_bytes.capacity() == 0 {
-            self.payload_bytes
-                .reserve_exact(INITIAL_ARENA_CAPACITY_BYTES.max(record.len()));
-        } else if self.payload_bytes.len().saturating_add(record.len())
-            > self.payload_bytes.capacity()
-        {
-            self.payload_bytes
-                .reserve_exact(ARENA_PAYLOAD_STEP_BYTES.max(record.len()));
-        }
-        if self.entries.capacity() == 0 {
-            self.entries.reserve_exact(INITIAL_ARENA_ENTRIES);
-        } else if self.entries.len() == self.entries.capacity() {
-            self.entries.reserve_exact(ARENA_ENTRIES_STEP);
-        }
+        self.ensure_append_capacity(record.len());
+        self.used_composite_prefix = false;
         let byte_offset = u32::try_from(self.payload_bytes.len()).unwrap_or(u32::MAX);
         let byte_len = u32::try_from(record.len()).unwrap_or(ENTRY_BYTE_LEN_MASK);
         let seq_order = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
@@ -189,6 +208,43 @@ impl RecordArena {
             seq_order,
             prefix_validity,
             key_prefix_be,
+        ));
+    }
+
+    /// Appends `record` using the 128-bit [`CompositeKeyFastPrefix`] plan (populating `secondary_prefixes` when `uses_low_word()`).
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - Validated `SD` record payload bytes.
+    /// * `composite` - Precomputed 128-bit [`CompositeKeyFastPrefix`] extractor.
+    /// * `alphabet` - Active [`AlphabetTable`].
+    pub fn push_record_composite(
+        &mut self,
+        record: &[u8],
+        composite: &CompositeKeyFastPrefix,
+        alphabet: &AlphabetTable,
+    ) {
+        self.ensure_append_capacity(record.len());
+        self.used_composite_prefix = true;
+        let byte_offset = u32::try_from(self.payload_bytes.len()).unwrap_or(u32::MAX);
+        let byte_len = u32::try_from(record.len()).unwrap_or(ENTRY_BYTE_LEN_MASK);
+        let seq_order = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
+        let (prefix_validity, hi_word, lo_word) = composite.extract(record, alphabet);
+        if composite.uses_low_word() {
+            if self.secondary_prefixes.capacity() == 0 {
+                self.secondary_prefixes.reserve_exact(INITIAL_ARENA_ENTRIES);
+            } else if self.secondary_prefixes.len() == self.secondary_prefixes.capacity() {
+                self.secondary_prefixes.reserve_exact(ARENA_ENTRIES_STEP);
+            }
+            self.secondary_prefixes.push(lo_word);
+        }
+        self.payload_bytes.extend_from_slice(record);
+        self.entries.push(ArenaRecordEntry::new(
+            byte_offset,
+            byte_len,
+            seq_order,
+            prefix_validity,
+            hi_word,
         ));
     }
 
@@ -234,33 +290,70 @@ impl RecordArena {
         comparator: &SortComparator,
         order: crate::comparator::DuplicatesOrder,
     ) {
-        let exhaustive = comparator.primary_fast_prefix().is_exhaustive();
+        let (exhaustive, skip_keys) = if self.used_composite_prefix {
+            let cp = comparator.composite_fast_prefix();
+            (cp.is_exhaustive(), cp.first_uncovered_key())
+        } else {
+            (comparator.primary_fast_prefix().is_exhaustive(), 0)
+        };
+        let low_words = if self.used_composite_prefix {
+            self.secondary_prefixes.as_slice()
+        } else {
+            &[]
+        };
         let in_order = order.is_in_order();
         let payload = self.payload_bytes.as_slice();
         self.entries.sort_unstable_by(|a, b| {
-            compare_arena_entries(*a, *b, payload, comparator, exhaustive, in_order)
+            compare_arena_entries(
+                *a,
+                *b,
+                payload,
+                low_words,
+                comparator,
+                (exhaustive, skip_keys, in_order),
+            )
         });
     }
 }
 
-/// Compares two [`ArenaRecordEntry`] items using 64-bit `key_prefix_be` fast-path before touching `payload`.
+/// Resolves tie-breaking order on `key_ord` according to `in_order` (`WITH DUPLICATES IN ORDER`).
+///
+/// # Arguments
+///
+/// * `key_ord` - Evaluated key comparison result.
+/// * `a_seq` - Arrival sequence of `a`.
+/// * `b_seq` - Arrival sequence of `b`.
+/// * `in_order` - `true` when `WITH DUPLICATES IN ORDER` is active.
+fn tie_break_seq(key_ord: Ordering, a_seq: u32, b_seq: u32, in_order: bool) -> Ordering {
+    if key_ord != Ordering::Equal {
+        key_ord
+    } else if in_order {
+        a_seq.cmp(&b_seq)
+    } else {
+        Ordering::Equal
+    }
+}
+
+/// Compares two [`ArenaRecordEntry`] items using 64/128-bit normalized prefix words before touching `payload`.
 ///
 /// # Arguments
 ///
 /// * `a` - Left record metadata entry.
 /// * `b` - Right record metadata entry.
 /// * `payload` - Backing `RecordArena` byte slab.
+/// * `low_words` - Optional lower 64-bit composite prefix array indexed by `seq_order`.
 /// * `comparator` - Multi-key [`SortComparator`].
-/// * `exhaustive` - Whether equal 8-byte prefixes guarantee full key equality.
-/// * `in_order` - Whether `WITH DUPLICATES IN ORDER` breaks ties via `seq_order`.
+/// * `flags` - `(exhaustive, skip_keys, in_order)` tuple.
 fn compare_arena_entries(
     a: ArenaRecordEntry,
     b: ArenaRecordEntry,
     payload: &[u8],
+    low_words: &[u64],
     comparator: &SortComparator,
-    exhaustive: bool,
-    in_order: bool,
+    flags: (bool, usize, bool),
 ) -> Ordering {
+    let (exhaustive, skip_keys, in_order) = flags;
+    let mut start_key = 0_usize;
     if a.prefix_validity() == FastPrefixValidity::Valid
         && b.prefix_validity() == FastPrefixValidity::Valid
     {
@@ -268,13 +361,18 @@ fn compare_arena_entries(
         if ord != Ordering::Equal {
             return ord;
         }
-        if exhaustive {
-            return if in_order {
-                a.seq_order.cmp(&b.seq_order)
-            } else {
-                Ordering::Equal
-            };
+        if !low_words.is_empty() {
+            let a_lo = low_words.get(a.seq_order as usize).copied().unwrap_or(0);
+            let b_lo = low_words.get(b.seq_order as usize).copied().unwrap_or(0);
+            let lo_ord = a_lo.cmp(&b_lo);
+            if lo_ord != Ordering::Equal {
+                return lo_ord;
+            }
         }
+        if exhaustive {
+            return tie_break_seq(Ordering::Equal, a.seq_order, b.seq_order, in_order);
+        }
+        start_key = skip_keys;
     }
     let a_start = a.byte_offset as usize;
     let a_slice = payload
@@ -284,14 +382,8 @@ fn compare_arena_entries(
     let b_slice = payload
         .get(b_start..b_start.saturating_add(b.byte_len() as usize))
         .unwrap_or(&[]);
-    let key_ord = comparator.compare_records(a_slice, b_slice);
-    if key_ord != Ordering::Equal {
-        key_ord
-    } else if in_order {
-        a.seq_order.cmp(&b.seq_order)
-    } else {
-        Ordering::Equal
-    }
+    let key_ord = comparator.compare_records_from(a_slice, b_slice, start_key);
+    tie_break_seq(key_ord, a.seq_order, b.seq_order, in_order)
 }
 
 /// 8-byte magic header prefixing every temporary `coblang-sort` spill run file.
@@ -878,8 +970,11 @@ impl SortSession {
             self.spill_in_memory_run()?;
         }
 
-        self.in_memory_arena
-            .push_record(record, self.comparator.primary_fast_prefix());
+        self.in_memory_arena.push_record_composite(
+            record,
+            self.comparator.composite_fast_prefix(),
+            self.comparator.alphabet(),
+        );
         Ok(())
     }
 
