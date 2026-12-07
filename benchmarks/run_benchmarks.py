@@ -20,6 +20,35 @@ import sys
 from collections.abc import Mapping, Sequence
 
 
+def prioritize_windows_msvc_path(
+    env: dict[str, str], sep: str = os.pathsep, is_windows: bool = os.name == "nt"
+) -> None:
+    """Places MSVC `VC\\Tools\\MSVC\\*\\bin\\Host*` ahead of Git/MSYS2 `/usr/bin` on Windows.
+
+    Args:
+        env: Mutable subprocess environment dictionary updated in place.
+        sep: Path list separator (`';'` on Windows).
+        is_windows: Whether Windows `PATH` sanitization is active.
+    """
+    if not is_windows:
+        return
+    parts = [p for p in env.get("PATH", "").split(sep) if p]
+    msvc_bins: list[str] = []
+    normal_bins: list[str] = []
+    coreutils_bins: list[str] = []
+    for entry in parts:
+        norm = entry.replace("\\", "/").rstrip("/").lower()
+        if "/vc/tools/msvc/" in norm and "/bin/host" in norm:
+            msvc_bins.append(entry)
+        elif norm == "/usr/bin" or norm.endswith(
+            ("/git/usr/bin", "/msys64/usr/bin", "/msys32/usr/bin")
+        ):
+            coreutils_bins.append(entry)
+        else:
+            normal_bins.append(entry)
+    env["PATH"] = sep.join([*msvc_bins, *normal_bins, *coreutils_bins])
+
+
 def configure_benchmark_env() -> dict[str, str]:
     """Builds a cross-platform Cargo/LLVM environment dictionary using `os.pathsep`.
 
@@ -32,6 +61,7 @@ def configure_benchmark_env() -> dict[str, str]:
     if pathlib.Path(cargo_bin).is_dir() and cargo_bin not in path_parts:
         path_parts.insert(0, cargo_bin)
         env["PATH"] = os.pathsep.join(path_parts)
+    prioritize_windows_msvc_path(env)
 
     if not env.get("MLIR_SYS_200_PREFIX") and not env.get("MLIR_SYS_230_PREFIX"):
         for cand20 in (
@@ -236,6 +266,11 @@ def run_self_test() -> int:
     """
     env = configure_benchmark_env()
     assert "PATH" in env
+    w_env = {
+        "PATH": r"C:\Program Files\Git\usr\bin;C:\VS\VC\Tools\MSVC\14.52\bin\HostX64\x64"
+    }
+    prioritize_windows_msvc_path(w_env, sep=";", is_windows=True)
+    assert w_env["PATH"].startswith(r"C:\VS\VC\Tools\MSVC")
     assert not oracles_explicitly_optional_or_disabled(["--warmup", "1"], {})
     assert oracles_explicitly_optional_or_disabled(["--cobc-mode", "auto"], {})
     assert oracles_explicitly_optional_or_disabled(

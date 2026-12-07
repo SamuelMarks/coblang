@@ -420,6 +420,22 @@ fn resolve_msvc_include_dirs(
     inc
 }
 
+/// Returns `true` when `dir` is a Git-for-Windows or MSYS2 `/usr/bin` directory whose `link.exe`
+/// is the POSIX coreutils file-link utility rather than Microsoft's PE/COFF `link.exe`.
+///
+/// # Arguments
+///
+/// * `dir` - Candidate `PATH` directory being probed for `link.exe`.
+#[must_use]
+pub fn is_posix_coreutils_usr_bin(dir: &Path) -> bool {
+    let norm = dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    norm == "/usr/bin" || norm.ends_with("/git/usr/bin") || norm.ends_with("/msys64/usr/bin")
+}
+
 /// Locates `lld-link.exe` or `link.exe` across `PATH`, LLVM roots, and `VCToolsInstallDir\bin\Hostx64\<arch>`.
 ///
 /// # Arguments
@@ -477,6 +493,9 @@ fn resolve_msvc_linker(
             }
         }
         for dir in path_dirs {
+            if is_posix_coreutils_usr_bin(dir) {
+                continue;
+            }
             let cand = dir.join("link.exe");
             if fs_probe.is_file(&cand) {
                 return Some(cand);

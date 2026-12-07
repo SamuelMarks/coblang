@@ -188,6 +188,31 @@ def configure_llvm_mlir_env(env: dict[str, str]) -> None:
                 break
 
 
+def prioritize_windows_msvc_path(env: dict[str, str]) -> None:
+    """Places MSVC `VC\\Tools\\MSVC\\*\\bin\\Host*` ahead of Git/MSYS2 `/usr/bin` on Windows.
+
+    Args:
+        env: Mutable subprocess environment dictionary updated in place.
+    """
+    if os.name != "nt":
+        return
+    parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    msvc_bins: list[str] = []
+    normal_bins: list[str] = []
+    coreutils_bins: list[str] = []
+    for entry in parts:
+        norm = entry.replace("\\", "/").rstrip("/").lower()
+        if "/vc/tools/msvc/" in norm and "/bin/host" in norm:
+            msvc_bins.append(entry)
+        elif norm == "/usr/bin" or norm.endswith(
+            ("/git/usr/bin", "/msys64/usr/bin", "/msys32/usr/bin")
+        ):
+            coreutils_bins.append(entry)
+        else:
+            normal_bins.append(entry)
+    env["PATH"] = os.pathsep.join([*msvc_bins, *normal_bins, *coreutils_bins])
+
+
 def build_cargo_env() -> dict[str, str]:
     """Builds a subprocess environment with auto-detected LLVM 20/23, rustup, and library paths.
 
@@ -200,6 +225,7 @@ def build_cargo_env() -> dict[str, str]:
     if pathlib.Path(cargo_bin).is_dir() and cargo_bin not in path_entries:
         path_entries.insert(0, cargo_bin)
         env["PATH"] = os.pathsep.join(path_entries)
+    prioritize_windows_msvc_path(env)
     rustup_default = pathlib.Path.home() / ".rustup"
     if not env.get("RUSTUP_HOME") and rustup_default.exists():
         env["RUSTUP_HOME"] = str(rustup_default.resolve())

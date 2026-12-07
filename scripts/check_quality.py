@@ -30,6 +30,50 @@ import sys
 from collections.abc import Iterator, Sequence
 
 
+def prioritize_windows_msvc_path(
+    env: dict[str, str], sep: str = os.pathsep, is_windows: bool = os.name == "nt"
+) -> None:
+    """Places MSVC `VC\\Tools\\MSVC\\*\\bin\\Host*` ahead of Git/MSYS2 `/usr/bin` on Windows.
+
+    Git for Windows (`C:\\Program Files\\Git\\bin\\bash.exe`) prepends `/usr/bin` (`C:\\Program Files\\Git\\usr\\bin`)
+    to `PATH`, shadowing Microsoft's PE/COFF `link.exe` with GNU coreutils `/usr/bin/link.exe`.
+    Reordering `PATH` ensures `rustc` and `cc` always invoke MSVC `link.exe`.
+
+    Args:
+        env: Mutable subprocess environment dictionary updated in place.
+        sep: Path list separator (`';'` on Windows).
+        is_windows: Whether Windows `PATH` sanitization is active.
+    """
+    if not is_windows:
+        return
+    parts = [p for p in env.get("PATH", "").split(sep) if p]
+    vc_tools = env.get("VCToolsInstallDir", "").strip().rstrip("/\\")
+    if vc_tools:
+        host_arch = env.get("VSCMD_ARG_HOST_ARCH", "x64").strip() or "x64"
+        tgt_arch = env.get("VSCMD_ARG_TGT_ARCH", host_arch).strip() or host_arch
+        synthesized = f"{vc_tools}\\bin\\Host{host_arch}\\{tgt_arch}"
+        norm_existing = {p.replace("/", "\\").rstrip("\\").lower() for p in parts}
+        if synthesized.replace("/", "\\").lower() not in norm_existing and (
+            pathlib.Path(synthesized).is_dir() or sep == ";"
+        ):
+            parts.insert(0, synthesized)
+
+    msvc_bins: list[str] = []
+    normal_bins: list[str] = []
+    coreutils_bins: list[str] = []
+    for entry in parts:
+        norm = entry.replace("\\", "/").rstrip("/").lower()
+        if "/vc/tools/msvc/" in norm and "/bin/host" in norm:
+            msvc_bins.append(entry)
+        elif norm == "/usr/bin" or norm.endswith(
+            ("/git/usr/bin", "/msys64/usr/bin", "/msys32/usr/bin")
+        ):
+            coreutils_bins.append(entry)
+        else:
+            normal_bins.append(entry)
+    env["PATH"] = sep.join([*msvc_bins, *normal_bins, *coreutils_bins])
+
+
 def configure_quality_env(repo_root: pathlib.Path) -> dict[str, str]:
     """Builds a cross-platform Cargo/LLVM/MLIR subprocess environment.
 
@@ -45,6 +89,7 @@ def configure_quality_env(repo_root: pathlib.Path) -> dict[str, str]:
     if pathlib.Path(cargo_bin).is_dir() and cargo_bin not in path_parts:
         path_parts.insert(0, cargo_bin)
         env["PATH"] = os.pathsep.join(path_parts)
+    prioritize_windows_msvc_path(env)
 
     rustup_dir = pathlib.Path.home() / ".rustup"
     if not env.get("RUSTUP_HOME") and rustup_dir.exists():
@@ -413,8 +458,10 @@ def verify_python_self_tests(repo_root: pathlib.Path) -> list[str]:
     violations: list[str] = []
     scripts_with_self_tests = (
         repo_root / "benchmarks" / "run_benchmarks.py",
+        repo_root / "scripts" / "build_pgo.py",
         repo_root / "scripts" / "ci" / "provision_gcobol_linux.py",
         repo_root / "scripts" / "ci" / "provision_gnucobol_windows.py",
+        repo_root / "scripts" / "ci" / "provision_llvm_mlir_msvc.py",
         repo_root / "scripts" / "ci" / "render_github_release_body.py",
         repo_root / "scripts" / "ci" / "package_release_sdk.py",
     )
@@ -594,6 +641,16 @@ def run_self_test(repo_root: pathlib.Path) -> int:
         lock_file = pathlib.Path(tmp) / "lock.test"
         with cross_platform_file_lock(lock_file):
             assert lock_file.exists()
+    win_env = {
+        "PATH": r"C:\Program Files\Git\usr\bin;C:\Windows\system32;C:\VS\VC\Tools\MSVC\14.52\bin\HostX64\x64",
+        "VCToolsInstallDir": r"C:\VS\VC\Tools\MSVC\14.52\\",
+        "VSCMD_ARG_HOST_ARCH": "X64",
+        "VSCMD_ARG_TGT_ARCH": "x64",
+    }
+    prioritize_windows_msvc_path(win_env, sep=";", is_windows=True)
+    ordered = win_env["PATH"].split(";")
+    assert ordered[0].endswith(r"HostX64\x64")
+    assert ordered[-1] == r"C:\Program Files\Git\usr\bin"
     violations = verify_workspace_and_cleanroom_policies(repo_root)
     if violations:
         for violation in violations:

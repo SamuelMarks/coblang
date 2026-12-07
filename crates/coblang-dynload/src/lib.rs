@@ -14,7 +14,8 @@ use std::ptr::NonNull;
 
 use coblang_common::{CoblangError, Result, TargetOsFamily};
 pub use process_sandbox::{
-    ProcessTreeGuard, configure_isolated_command, send_group_sigkill_for_pid,
+    ETXTBSY_BACKOFF_MS, ETXTBSY_MAX_RETRIES, ProcessTreeGuard, configure_isolated_command,
+    retry_spawn_on_executable_busy, send_group_sigkill_for_pid, spawn_command_retrying_busy,
 };
 pub use registry::{
     CancelOutcome, ContainedVisibility, DynamicModuleRegistry, apply_env_preloads,

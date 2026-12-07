@@ -22,9 +22,16 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 
+MSYS2_SFX_URL: str = (
+    "https://github.com/msys2/msys2-installer/releases/latest/download/"
+    "msys2-base-x86_64-latest.sfx.exe"
+)
+
 CommandRunner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
+Downloader = Callable[[str, pathlib.Path], None]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -134,6 +141,68 @@ def default_subprocess_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess
         Completed subprocess result.
     """
     return subprocess.run(list(cmd), capture_output=True, text=True, check=False)
+
+
+def default_file_downloader(url: str, dest: pathlib.Path) -> None:
+    """Downloads an HTTPS `url` to `dest` with a 300-second timeout.
+
+    Args:
+        url: HTTPS archive URL to fetch.
+        dest: Destination file path on disk.
+    """
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "coblang-win-gnucobol-provisioner/0.1"}
+    )
+    with urllib.request.urlopen(req, timeout=300) as resp, dest.open("wb") as out:
+        shutil.copyfileobj(resp, out)
+
+
+def bootstrap_msys2_root(
+    msys2_root: pathlib.Path,
+    runner: CommandRunner,
+    downloader: Downloader = default_file_downloader,
+) -> bool:
+    """Ensures `msys2_root` contains `usr/bin/pacman.exe`, bootstrapping MSYS2 SFX if absent.
+
+    Windows Server 2025 (`windows-latest`) and Windows 11 ARM64 (`windows-11-arm`) runners may
+    not ship a pre-populated `C:/msys64`. Downloading and extracting `msys2-base-x86_64-latest.sfx.exe`
+    privately avoids mutating global `$GITHUB_PATH` so GNU `/usr/bin/link.exe` never shadows MSVC.
+
+    Args:
+        msys2_root: Desired MSYS2 root directory (typically `C:/msys64`).
+        runner: Subprocess execution callback.
+        downloader: File download callback `(url, dest)`.
+
+    Returns:
+        `True` if `usr/bin/pacman.exe` is present and ready under `msys2_root`.
+    """
+    pacman_exe = msys2_root / "usr" / "bin" / "pacman.exe"
+    if pacman_exe.is_file():
+        return True
+    with tempfile.TemporaryDirectory(prefix="msys2_bootstrap_") as tmp_str:
+        sfx_exe = pathlib.Path(tmp_str) / "msys2-base-x86_64-latest.sfx.exe"
+        downloader(MSYS2_SFX_URL, sfx_exe)
+        msys2_root.parent.mkdir(parents=True, exist_ok=True)
+        extract = runner([str(sfx_exe), "-y", f"-o{msys2_root.parent}"])
+        if extract.returncode != 0:
+            return False
+        default_extracted = msys2_root.parent / "msys64"
+        if (
+            msys2_root.name.lower() != "msys64"
+            and default_extracted.is_dir()
+            and not msys2_root.exists()
+        ):
+            shutil.move(str(default_extracted), str(msys2_root))
+        bash_exe = msys2_root / "usr" / "bin" / "bash.exe"
+        if bash_exe.is_file():
+            runner(
+                [
+                    str(bash_exe),
+                    "-lc",
+                    "pacman-key --init && pacman-key --populate msys2",
+                ]
+            )
+    return pacman_exe.is_file()
 
 
 def inspect_cobc_tree(tree_root: pathlib.Path) -> ResolvedWindowsCobc | None:
@@ -267,13 +336,16 @@ def export_isolated_cobc_env(
 
 
 def provision_windows_gnucobol(
-    spec: WindowsGnucobolSpec, runner: CommandRunner
+    spec: WindowsGnucobolSpec,
+    runner: CommandRunner,
+    downloader: Downloader = default_file_downloader,
 ) -> ResolvedWindowsCobc:
     """Provisions Windows `cobc.exe` via cache or MSYS2 and exports isolated `COBC_*` env vars.
 
     Args:
         spec: Validated `WindowsGnucobolSpec`.
         runner: Subprocess execution callback.
+        downloader: Archive download callback used when `spec.msys2_root` needs bootstrapping.
 
     Returns:
         Verified `ResolvedWindowsCobc`.
@@ -292,11 +364,15 @@ def provision_windows_gnucobol(
     if spec.arch == "arm64" and spec.allow_x64_emulation_on_arm64:
         candidates.append(MSYS2_PROFILES["x64"])
 
+    bootstrapped = False
     for prof in candidates:
         sub_root = spec.msys2_root / prof.subsystem_subdir
         existing = inspect_cobc_tree(sub_root)
-        if existing is None and install_msys2_profile(spec.msys2_root, prof, runner):
-            existing = inspect_cobc_tree(sub_root)
+        if existing is None:
+            if not bootstrapped:
+                bootstrapped = bootstrap_msys2_root(spec.msys2_root, runner, downloader)
+            if bootstrapped and install_msys2_profile(spec.msys2_root, prof, runner):
+                existing = inspect_cobc_tree(sub_root)
         if existing is not None:
             final_res = (
                 sync_bundle_cache(sub_root, spec.cache_bundle_dir)
@@ -440,11 +516,36 @@ def run_self_test() -> int:
             spec_direct, default_subprocess_runner
         ).cobc_bin.is_file()
 
-        # 4. Missing pacman / failed install raises RuntimeError; broken sync raises RuntimeError.
+        # 4. Bootstrap MSYS2 SFX when C:/msys64 is absent, plus failed bootstrap / broken sync errors.
+        boot_parent = tmp / "fresh_host"
+        custom_msys = boot_parent / "custom_msys"
+
+        def mock_sfx_dl(_url: str, dest: pathlib.Path) -> None:
+            dest.write_bytes(b"SFX")
+
+        def mock_sfx_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+            if any(tok.startswith("-o") for tok in cmd):
+                extracted = boot_parent / "msys64"
+                (extracted / "usr" / "bin").mkdir(parents=True, exist_ok=True)
+                (extracted / "usr" / "bin" / "pacman.exe").write_bytes(b"MZ")
+                (extracted / "usr" / "bin" / "bash.exe").write_bytes(b"MZ")
+                return subprocess.CompletedProcess(list(cmd), 0, "", "")
+            if cmd[0].endswith("pacman.exe"):
+                _seed_fake_cobc_tree(custom_msys / "ucrt64", with_copy=True)
+            return subprocess.CompletedProcess(list(cmd), 0, "", "")
+
+        boot_res = provision_windows_gnucobol(
+            WindowsGnucobolSpec("x64", custom_msys, None, False, None),
+            mock_sfx_runner,
+            mock_sfx_dl,
+        )
+        assert boot_res.cobc_bin.is_file()
+
         try:
             provision_windows_gnucobol(
                 WindowsGnucobolSpec("arm64", tmp / "no_msys", None, False, None),
-                default_subprocess_runner,
+                lambda c: subprocess.CompletedProcess(list(c), 1, "", "sfx fail"),
+                mock_sfx_dl,
             )
             raise AssertionError("expected RuntimeError")
         except RuntimeError:

@@ -1165,10 +1165,48 @@ fn windows_drive_path_splitting_dll_candidates_and_sandbox() -> Result<()> {
         c
     };
     configure_isolated_command(&mut cmd);
-    let mut child = cmd.spawn()?;
+    let mut child = coblang_dynload::spawn_command_retrying_busy(&mut cmd)?;
     let guard = ProcessTreeGuard::attach(&child);
     assert_ne!(guard.child_pid(), 0);
     guard.kill_tree(&mut child);
     let _ = child.wait();
+
+    let mut missing_cmd = Command::new("/nonexistent/coblang_dynload_missing_bin_xyz");
+    assert!(coblang_dynload::spawn_command_retrying_busy(&mut missing_cmd).is_err());
+
+    let mut transient_calls = 0_u32;
+    let mut recovered_child =
+        coblang_dynload::retry_spawn_on_executable_busy(3, std::time::Duration::ZERO, &mut || {
+            transient_calls += 1;
+            if transient_calls < 3 {
+                Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+            } else {
+                #[cfg(unix)]
+                let mut ok_cmd = Command::new("true");
+                #[cfg(windows)]
+                let mut ok_cmd = {
+                    let mut c = Command::new("cmd");
+                    c.args(["/C", "exit", "0"]);
+                    c
+                };
+                ok_cmd.spawn()
+            }
+        })?;
+    let _ = recovered_child.wait();
+    assert_eq!(transient_calls, 3);
+
+    let mut exhausted_calls = 0_u32;
+    let exhausted =
+        coblang_dynload::retry_spawn_on_executable_busy(2, std::time::Duration::ZERO, &mut || {
+            exhausted_calls += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+        });
+    assert_eq!(
+        exhausted.err().map(|e| e.kind()),
+        Some(std::io::ErrorKind::ExecutableFileBusy)
+    );
+    assert_eq!(exhausted_calls, 3);
+    assert_eq!(coblang_dynload::ETXTBSY_MAX_RETRIES, 50);
+    assert_eq!(coblang_dynload::ETXTBSY_BACKOFF_MS, 2);
     Ok(())
 }

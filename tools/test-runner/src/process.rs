@@ -7,7 +7,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use coblang_common::{CCompilerFlavor, CoblangError, CompileCSpec, Result, TargetOsFamily};
-use coblang_dynload::{ProcessTreeGuard, configure_isolated_command};
+use coblang_dynload::{ProcessTreeGuard, configure_isolated_command, spawn_command_retrying_busy};
 
 /// Captured result of running a child subprocess inside an isolated process group.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,10 +122,11 @@ pub fn run_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
         cmd.env(k, v);
     }
 
-    let mut child = cmd.spawn().map_err(|err| CoblangError::RunnerExecution {
-        test_id: String::from(test_id),
-        message: format!("failed to spawn `{}`: {err}", spec.program.display()),
-    })?;
+    let mut child =
+        spawn_command_retrying_busy(&mut cmd).map_err(|err| CoblangError::RunnerExecution {
+            test_id: String::from(test_id),
+            message: format!("failed to spawn `{}`: {err}", spec.program.display()),
+        })?;
 
     let tree_guard = ProcessTreeGuard::attach(&child);
     if let Some(mut stdin_pipe) = child.stdin.take() {
@@ -779,13 +780,14 @@ fn run_pty_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
         cmd.env(k, v);
     }
 
-    let mut child = cmd.spawn().map_err(|err| CoblangError::RunnerExecution {
-        test_id: String::from(test_id),
-        message: format!(
-            "failed to spawn PTY child `{}`: {err}",
-            spec.program.display()
-        ),
-    })?;
+    let mut child =
+        spawn_command_retrying_busy(&mut cmd).map_err(|err| CoblangError::RunnerExecution {
+            test_id: String::from(test_id),
+            message: format!(
+                "failed to spawn PTY child `{}`: {err}",
+                spec.program.display()
+            ),
+        })?;
 
     let tree_guard = ProcessTreeGuard::attach(&child);
     if !spec.stdin_bytes.is_empty() {

@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use coblang_common::{CoblangError, Result, TargetOsFamily};
-use coblang_dynload::{ProcessTreeGuard, configure_isolated_command};
+use coblang_dynload::{ProcessTreeGuard, configure_isolated_command, spawn_command_retrying_busy};
 
 use crate::domain::BenchmarkTimeoutMs;
 
@@ -329,7 +329,7 @@ impl BenchmarkProcessPort for StdBenchmarkProcessRunner {
             cmd.env(key, val);
         }
 
-        let Ok(mut child) = cmd.spawn() else {
+        let Ok(mut child) = spawn_command_retrying_busy(&mut cmd) else {
             return Err(CoblangError::RunnerExecution {
                 test_id: spec.program.display().to_string(),
                 message: format!("failed to spawn subprocess `{}`", spec.program.display()),

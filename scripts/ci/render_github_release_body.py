@@ -167,12 +167,20 @@ def render_sdk_assets_table(tag: str, digests: dict[str, str]) -> str:
     matched: set[str] = set()
     for meta in KNOWN_RELEASE_TARGETS:
         ext = "zip" if meta.is_windows else "tar.gz"
-        sdk_name = f"coblang-{ver}-{meta.target_triple}.{ext}"
-        if sdk_name not in digests:
+        sdk_candidates = (
+            f"coblang-{tag}-{meta.target_triple}.{ext}",
+            f"coblang-{ver}-{meta.target_triple}.{ext}",
+        )
+        sdk_name = next((cand for cand in sdk_candidates if cand in digests), None)
+        if sdk_name is None:
             continue
         matched.add(sdk_name)
-        pdb_name = f"coblang-{ver}-{meta.target_triple}-pdb.zip"
-        if meta.is_windows and pdb_name in digests:
+        pdb_candidates = (
+            f"coblang-{tag}-{meta.target_triple}-pdb.zip",
+            f"coblang-{ver}-{meta.target_triple}-pdb.zip",
+        )
+        pdb_name = next((cand for cand in pdb_candidates if cand in digests), None)
+        if meta.is_windows and pdb_name is not None:
             matched.add(pdb_name)
             pdb_cell = f"`{pdb_name}`"
         else:
@@ -304,8 +312,8 @@ def run_self_test() -> int:
         digest_hex = "a" * 64
         for fname in (
             "coblang-0.1.0-aarch64-apple-darwin.tar.gz",
-            "coblang-0.1.0-x86_64-pc-windows-msvc.zip",
-            "coblang-0.1.0-x86_64-pc-windows-msvc-pdb.zip",
+            "coblang-v0.1.0-x86_64-pc-windows-msvc.zip",
+            "coblang-v0.1.0-x86_64-pc-windows-msvc-pdb.zip",
             "coblang-0.1.0-aarch64-pc-windows-msvc.zip",
             "BENCHMARKS_MATRIX.json",
         ):
@@ -317,8 +325,8 @@ def run_self_test() -> int:
                 f"{digest_hex}  {fn}"
                 for fn in (
                     "coblang-0.1.0-aarch64-apple-darwin.tar.gz",
-                    "coblang-0.1.0-x86_64-pc-windows-msvc.zip",
-                    "coblang-0.1.0-x86_64-pc-windows-msvc-pdb.zip",
+                    "coblang-v0.1.0-x86_64-pc-windows-msvc.zip",
+                    "coblang-v0.1.0-x86_64-pc-windows-msvc-pdb.zip",
                     "coblang-0.1.0-aarch64-pc-windows-msvc.zip",
                     "BENCHMARKS_MATRIX.json",
                 )
@@ -340,7 +348,8 @@ def run_self_test() -> int:
         )
         assert "2477 / 2527" in rendered
         assert "BENCHMARKS_MATRIX.json" in rendered
-        assert "coblang-0.1.0-x86_64-pc-windows-msvc-pdb.zip" in rendered
+        assert "coblang-v0.1.0-x86_64-pc-windows-msvc-pdb.zip" in rendered
+        assert "**Windows MSVC (x86_64)**" in rendered
 
         # Error branches: blank tag, bad bench_md, empty/malformed/missing SHA256SUMS, bad scoreboard.
         for bad_tag, bad_bmd in (("  ", bmd), ("0.1.0", sb)):

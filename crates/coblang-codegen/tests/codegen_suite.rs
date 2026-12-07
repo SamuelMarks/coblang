@@ -1748,6 +1748,7 @@ fn msvc_sdk_partial_dirs_and_path_fallback_coverage() {
 #[test]
 fn msvc_sdk_path_tool_fallback_and_stale_vs_listing_coverage() -> Result<()> {
     use std::collections::{BTreeMap, BTreeSet};
+    use std::path::Path;
 
     use coblang_codegen::discover_msvc_environment;
     use coblang_common::{CCompilerFlavor, LinkerFlavor, TargetArch};
@@ -1759,8 +1760,21 @@ fn msvc_sdk_path_tool_fallback_and_stale_vs_listing_coverage() -> Result<()> {
     let mut listings = BTreeMap::new();
     let _ = listings.insert(sdk_root.join("Lib"), vec![String::from("10.0.22621.0")]);
 
-    // `PATH`-based `link.exe` + `cl.exe` with leading empty dir and partial VC/SDK include dirs.
+    // `PATH`-based `link.exe` + `cl.exe` with leading empty dir, Git/MSYS2 `/usr/bin/link.exe` shadow, and partial VC/SDK include dirs.
+    assert!(coblang_codegen::is_posix_coreutils_usr_bin(Path::new(
+        "/usr/bin"
+    )));
+    assert!(coblang_codegen::is_posix_coreutils_usr_bin(Path::new(
+        r"C:\Program Files\Git\usr\bin\"
+    )));
+    assert!(coblang_codegen::is_posix_coreutils_usr_bin(Path::new(
+        "C:/msys64/usr/bin"
+    )));
+    assert!(!coblang_codegen::is_posix_coreutils_usr_bin(Path::new(
+        "C:/bin"
+    )));
     let mut path_files = BTreeSet::new();
+    let _ = path_files.insert(PathBuf::from("C:/Program Files/Git/usr/bin/link.exe"));
     let _ = path_files.insert(PathBuf::from("C:/bin/link.exe"));
     let _ = path_files.insert(PathBuf::from("C:/bin/cl.exe"));
     let mut path_dirs_set = BTreeSet::new();
@@ -1777,12 +1791,13 @@ fn msvc_sdk_path_tool_fallback_and_stale_vs_listing_coverage() -> Result<()> {
         &|k| match k {
             "VCToolsInstallDir" => Some(vc_dir.to_string_lossy().into_owned()),
             "LIB" => Some(String::from("C:/vc/lib/x64")),
-            "PATH" => Some(String::from("C:/empty;C:/bin")),
+            "PATH" => Some(String::from("C:/Program Files/Git/usr/bin;C:/empty;C:/bin")),
             _ => None,
         },
         &path_probe,
     )?;
     assert_eq!(path_env.linker_flavor, LinkerFlavor::MsvcLink);
+    assert_eq!(path_env.linker_path, PathBuf::from("C:/bin/link.exe"));
     assert_eq!(path_env.c_compiler_flavor, CCompilerFlavor::MsvcCl);
     let _ = discover_msvc_environment(
         TargetArch::X86_64,

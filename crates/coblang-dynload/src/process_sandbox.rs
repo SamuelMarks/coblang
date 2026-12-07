@@ -1,6 +1,68 @@
 //! Audited cross-platform subprocess tree isolation (`process_group` + `kill(-pgid)` on Unix, Win32 `JobObject` on Windows).
 
+use std::io::ErrorKind;
 use std::process::{Child, Command};
+use std::time::Duration;
+
+/// Maximum retry attempts when `execve` transiently reports `ErrorKind::ExecutableFileBusy` (`ETXTBSY`).
+pub const ETXTBSY_MAX_RETRIES: u32 = 50;
+
+/// Backoff sleep duration in milliseconds between `ErrorKind::ExecutableFileBusy` (`ETXTBSY`) spawn retries.
+pub const ETXTBSY_BACKOFF_MS: u64 = 2;
+
+/// Invokes `spawn_fn`, retrying boundedly on [`ErrorKind::ExecutableFileBusy`] (`ETXTBSY`, errno 26).
+///
+/// On Linux, when one thread closes a newly written executable file at the exact instant a sibling thread
+/// invokes `fork()` or `clone(CLONE_VFORK)`, the child momentarily inherits a duplicated `O_CLOEXEC`
+/// file descriptor until its own `execve()` (or `_exit()` on failed `execve()`) releases `files_struct`.
+/// Retrying after a brief backoff allows `inode->i_writecount` to drop back to zero deterministically.
+///
+/// # Arguments
+///
+/// * `max_retries` - Maximum retry attempts after the initial call (`0` disables retries).
+/// * `backoff` - Sleep duration between retries.
+/// * `spawn_fn` - Dynamic callback performing the underlying `Command::spawn` operation.
+///
+/// # Errors
+///
+/// Propagates the [`std::io::Error`] immediately if its kind is not [`ErrorKind::ExecutableFileBusy`],
+/// or once `max_retries` retry attempts have been exhausted.
+pub fn retry_spawn_on_executable_busy(
+    max_retries: u32,
+    backoff: Duration,
+    spawn_fn: &mut dyn FnMut() -> std::io::Result<Child>,
+) -> std::io::Result<Child> {
+    let mut attempts_remaining = max_retries;
+    loop {
+        match spawn_fn() {
+            Ok(child) => break Ok(child),
+            Err(err) => {
+                if err.kind() != ErrorKind::ExecutableFileBusy || attempts_remaining == 0 {
+                    break Err(err);
+                }
+                attempts_remaining -= 1;
+                std::thread::sleep(backoff);
+            }
+        }
+    }
+}
+
+/// Spawns `cmd` while boundedly retrying transient Linux [`ErrorKind::ExecutableFileBusy`] (`ETXTBSY`) races.
+///
+/// # Arguments
+///
+/// * `cmd` - Configured `std::process::Command` ready to spawn.
+///
+/// # Errors
+///
+/// Returns [`std::io::Error`] if spawning fails with a non-busy error or after [`ETXTBSY_MAX_RETRIES`] retries.
+pub fn spawn_command_retrying_busy(cmd: &mut Command) -> std::io::Result<Child> {
+    retry_spawn_on_executable_busy(
+        ETXTBSY_MAX_RETRIES,
+        Duration::from_millis(ETXTBSY_BACKOFF_MS),
+        &mut || cmd.spawn(),
+    )
+}
 
 /// Configures `cmd` before spawning so the child and its descendants form an isolated killable group.
 ///

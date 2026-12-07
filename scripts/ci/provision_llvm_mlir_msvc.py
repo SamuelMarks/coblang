@@ -51,6 +51,7 @@ CMAKE_BUILD_TARGETS: tuple[str, ...] = (
     "MLIRCAPILLVM",
     "MLIRCAPIMemRef",
     "MLIRCAPISCF",
+    "MLIRCAPITarget",
     "MLIRCAPITransforms",
     "MLIRUBDialect",
     "MLIRIndexDialect",
@@ -65,6 +66,7 @@ CMAKE_BUILD_TARGETS: tuple[str, ...] = (
     "MLIRIndexToLLVM",
     "MLIRReconcileUnrealizedCasts",
     "MLIRTargetLLVMIRExport",
+    "MLIRTargetLLVMIRImport",
     "MLIRBuiltinToLLVMIRTranslation",
     "MLIRLLVMToLLVMIRTranslation",
     # Required LLVM middle-end, LTO, debug-info, and X86/AArch64 backend targets:
@@ -196,9 +198,10 @@ def is_valid_staged_sdk(prefix: pathlib.Path) -> bool:
         and lib_dir.is_dir()
     ):
         return False
-    has_mlir_lib = (lib_dir / "MLIRIR.lib").is_file() or (
-        lib_dir / "MLIRPublicAPI.lib"
-    ).is_file()
+    has_mlir_lib = (
+        (lib_dir / "MLIRIR.lib").is_file()
+        and (lib_dir / "MLIRCAPITarget.lib").is_file()
+    ) or (lib_dir / "MLIRPublicAPI.lib").is_file()
     has_llvm_lib = (lib_dir / "LLVMCore.lib").is_file() or (
         lib_dir / "LLVM-C.lib"
     ).is_file()
@@ -521,6 +524,8 @@ def run_self_test() -> int:
         )
         (fake_prefix / "lib" / "MLIRIR.lib").write_bytes(b"LIB")
         (fake_prefix / "lib" / "LLVMCore.lib").write_bytes(b"LIB")
+        assert not is_valid_staged_sdk(fake_prefix)
+        (fake_prefix / "lib" / "MLIRCAPITarget.lib").write_bytes(b"LIB")
         assert is_valid_staged_sdk(fake_prefix)
 
         spec = ProvisionSpec(
@@ -572,6 +577,8 @@ def run_self_test() -> int:
         assert "install-mlir-libraries" not in CMAKE_BUILD_TARGETS
         assert "install-llvm-libraries" not in CMAKE_BUILD_TARGETS
         assert "MLIRArithToLLVM" in CMAKE_BUILD_TARGETS
+        assert "MLIRCAPITarget" in CMAKE_BUILD_TARGETS
+        assert "MLIRTargetLLVMIRImport" in CMAKE_BUILD_TARGETS
         assert "LLVMPasses" in CMAKE_BUILD_TARGETS
         assert "all-targets" in REQUIRED_LLVM_COMPONENTS
 
@@ -582,6 +589,7 @@ def run_self_test() -> int:
         (bld_dir / "bin" / "lld.exe").write_bytes(b"MZ")
         (bld_dir / "bin" / "llvm-config.exe").write_bytes(b"MZ")
         (bld_dir / "lib" / "MLIRIR.lib").write_bytes(b"LIB")
+        (bld_dir / "lib" / "MLIRCAPITarget.lib").write_bytes(b"LIB")
         (bld_dir / "lib" / "LLVMCore.lib").write_bytes(b"LIB")
         (raw_inst / "include" / "mlir-c").mkdir(parents=True)
         (raw_inst / "include" / "llvm-c").mkdir(parents=True)

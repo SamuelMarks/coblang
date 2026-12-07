@@ -278,6 +278,35 @@ def execute_training_workloads(
             run_step([str(exe_out)], cfg.work_dir, train_env, cfg.dry_run)
 
 
+def prioritize_windows_msvc_path(
+    env: dict[str, str], sep: str = os.pathsep, is_windows: bool = os.name == "nt"
+) -> None:
+    """Places MSVC `VC\\Tools\\MSVC\\*\\bin\\Host*` ahead of Git/MSYS2 `/usr/bin` on Windows.
+
+    Args:
+        env: Mutable subprocess environment dictionary updated in place.
+        sep: Path list separator (`';'` on Windows).
+        is_windows: Whether Windows `PATH` sanitization is active.
+    """
+    if not is_windows:
+        return
+    parts = [p for p in env.get("PATH", "").split(sep) if p]
+    msvc_bins: list[str] = []
+    normal_bins: list[str] = []
+    coreutils_bins: list[str] = []
+    for entry in parts:
+        norm = entry.replace("\\", "/").rstrip("/").lower()
+        if "/vc/tools/msvc/" in norm and "/bin/host" in norm:
+            msvc_bins.append(entry)
+        elif norm == "/usr/bin" or norm.endswith(
+            ("/git/usr/bin", "/msys64/usr/bin", "/msys32/usr/bin")
+        ):
+            coreutils_bins.append(entry)
+        else:
+            normal_bins.append(entry)
+    env["PATH"] = sep.join([*msvc_bins, *normal_bins, *coreutils_bins])
+
+
 def run_pgo_pipeline(cfg: PgoBuildConfig, base_env: dict[str, str]) -> int:
     """Runs all 3 stages of the PGO build pipeline.
 
@@ -288,6 +317,8 @@ def run_pgo_pipeline(cfg: PgoBuildConfig, base_env: dict[str, str]) -> int:
     Returns:
         Zero exit status on completion.
     """
+    base_env = dict(base_env)
+    prioritize_windows_msvc_path(base_env)
     profraw_dir = cfg.work_dir / "profraw"
     profraw_dir.mkdir(parents=True, exist_ok=True)
     merged_profdata = cfg.work_dir / "merged.profdata"
@@ -356,6 +387,11 @@ def run_self_test() -> int:
     assert exe_suffix_for_target("x86_64-pc-windows-msvc") == ".exe"
     assert exe_suffix_for_target("aarch64-pc-windows-msvc") == ".exe"
     assert exe_suffix_for_target("x86_64-unknown-linux-gnu") == ""
+    w_env = {
+        "PATH": r"C:\Program Files\Git\usr\bin;C:\VS\VC\Tools\MSVC\14.52\bin\HostX64\x64"
+    }
+    prioritize_windows_msvc_path(w_env, sep=";", is_windows=True)
+    assert w_env["PATH"].startswith(r"C:\VS\VC\Tools\MSVC")
     flags = compose_pgo_rustflags(
         "-C target-feature=-crt-static",
         ["-Cprofile-use=C:/pgo/merged.profdata"],

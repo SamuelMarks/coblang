@@ -292,6 +292,35 @@ def create_windows_pdb_archive(spec: ReleasePackageSpec) -> pathlib.Path:
     return pdb_zip_path
 
 
+def prioritize_windows_msvc_path(
+    env: dict[str, str], sep: str = os.pathsep, is_windows: bool = os.name == "nt"
+) -> None:
+    """Places MSVC `VC\\Tools\\MSVC\\*\\bin\\Host*` ahead of Git/MSYS2 `/usr/bin` on Windows.
+
+    Args:
+        env: Mutable subprocess environment dictionary updated in place.
+        sep: Path list separator (`';'` on Windows).
+        is_windows: Whether Windows `PATH` sanitization is active.
+    """
+    if not is_windows:
+        return
+    parts = [p for p in env.get("PATH", "").split(sep) if p]
+    msvc_bins: list[str] = []
+    normal_bins: list[str] = []
+    coreutils_bins: list[str] = []
+    for entry in parts:
+        norm = entry.replace("\\", "/").rstrip("/").lower()
+        if "/vc/tools/msvc/" in norm and "/bin/host" in norm:
+            msvc_bins.append(entry)
+        elif norm == "/usr/bin" or norm.endswith(
+            ("/git/usr/bin", "/msys64/usr/bin", "/msys32/usr/bin")
+        ):
+            coreutils_bins.append(entry)
+        else:
+            normal_bins.append(entry)
+    env["PATH"] = sep.join([*msvc_bins, *normal_bins, *coreutils_bins])
+
+
 def run_post_package_smoke_test(
     archive_path: pathlib.Path,
     target_triple: str,
@@ -338,6 +367,7 @@ def run_post_package_smoke_test(
         work_dir.mkdir(parents=True, exist_ok=True)
 
         env = dict(os.environ)
+        prioritize_windows_msvc_path(env)
         env["PATH"] = f"{sdk_bin}{os.pathsep}{env.get('PATH', '')}"
         env["COBLANG_RT_LIB_DIR"] = str(sdk_lib)
         if win_tgt:
@@ -488,6 +518,11 @@ def run_self_test(repo_root: pathlib.Path) -> int:
         Exit code `0` on success.
     """
     with tempfile.TemporaryDirectory() as tmp_str:
+        w_env = {
+            "PATH": r"C:\Program Files\Git\usr\bin;C:\VS\VC\Tools\MSVC\14.52\bin\HostX64\x64"
+        }
+        prioritize_windows_msvc_path(w_env, sep=";", is_windows=True)
+        assert w_env["PATH"].startswith(r"C:\VS\VC\Tools\MSVC")
         tmp = pathlib.Path(tmp_str)
         win_rel = tmp / "win_rel"
         unix_rel = tmp / "unix_rel"

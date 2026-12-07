@@ -31,5 +31,5 @@ pub use llvm_bridge::{
 };
 pub use msvc_sdk::{
     HostMsvcFsProbe, MsvcEnvironmentSpec, MsvcFsProbe, discover_msvc_environment,
-    run_vswhere_install_query, split_semicolon_paths,
+    is_posix_coreutils_usr_bin, run_vswhere_install_query, split_semicolon_paths,
 };
