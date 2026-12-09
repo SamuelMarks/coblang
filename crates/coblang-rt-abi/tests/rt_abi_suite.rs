@@ -1421,6 +1421,16 @@ fn windows_ucrt_mbi_helpers_and_libcob_header_conformance() {
 
     let inc_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
     verify_libcob_header_syntax_cleanliness(&inc_dir);
+
+    #[cfg(windows)]
+    {
+        let wide_u = 123_456_789_012_345_678_901_234_567_890_u128;
+        assert_eq!(coblang_rt::__udivti3(wide_u, 1_000_000), wide_u / 1_000_000);
+        assert_eq!(coblang_rt::__umodti3(wide_u, 1_000_000), wide_u % 1_000_000);
+        let wide_s = -123_456_789_012_345_678_901_234_567_890_i128;
+        assert_eq!(coblang_rt::__divti3(wide_s, 1_000_000), wide_s / 1_000_000);
+        assert_eq!(coblang_rt::__modti3(wide_s, 1_000_000), wide_s % 1_000_000);
+    }
 }
 
 /// Compiles C17, pre-included C17, and C++20 translation units including `<libcob.h>` with strictest warning-as-error flags.

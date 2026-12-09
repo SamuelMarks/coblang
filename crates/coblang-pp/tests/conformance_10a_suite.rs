@@ -56,7 +56,17 @@ fn lib_pre_copybooks_and_replace_edge_cases() -> Result<()> {
         "           STOP RUN.\u{000a}",
     );
 
-    for p in ["", "/abs/prog.cob", "SUB/NEST/prog.cob"] {
+    let host_abs_prog = std::env::temp_dir()
+        .join("abs")
+        .join("prog.cob")
+        .to_string_lossy()
+        .into_owned();
+    for p in [
+        "",
+        "/abs/prog.cob",
+        host_abs_prog.as_str(),
+        "SUB/NEST/prog.cob",
+    ] {
         let mut sm = SourceMap::new();
         let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
         let unit = preprocess_source_file(

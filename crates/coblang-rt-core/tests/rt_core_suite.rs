@@ -3354,3 +3354,70 @@ fn exceptions_dump_raw_bytes_and_profiler_section_line_closure() {
     assert_eq!(prof.section_decl_line("MOD-B", "SEC-1"), None);
     assert_eq!(prof.section_decl_line("MOD-A", "SEC-1"), Some(42));
 }
+
+/// Verifies 100% function, line, and branch coverage of non-recursive 128-bit division/remainder helpers.
+#[test]
+fn int128_soft_div_and_rem_all_branches_and_extremes() {
+    use coblang_rt_core::{
+        sdiv_i128_soft, srem_i128_soft, udiv_u128_soft, udivmod_u128_soft, urem_u128_soft,
+    };
+
+    // Zero-divisor total fallbacks (`denominator == 0`).
+    assert_eq!(udivmod_u128_soft(123, 0), (0, 0));
+    assert_eq!(udiv_u128_soft(1_u128 << 96, 0), 0);
+    assert_eq!(urem_u128_soft(1_u128 << 96, 0), 0);
+    assert_eq!(sdiv_i128_soft(-99, 0), 0);
+    assert_eq!(srem_i128_soft(-99, 0), 0);
+
+    // 64-bit hardware fast path (`(numerator | denominator) >> 64 == 0`).
+    assert_eq!(udivmod_u128_soft(0, 7), (0, 0));
+    assert_eq!(
+        udivmod_u128_soft(u128::from(u64::MAX), 10),
+        (u128::from(u64::MAX / 10), u128::from(u64::MAX % 10))
+    );
+    assert_eq!(udiv_u128_soft(1_000_003, 97), 1_000_003 / 97);
+    assert_eq!(urem_u128_soft(1_000_003, 97), 1_000_003 % 97);
+
+    // Wide 128-bit `numerator < denominator` early return.
+    let small_wide = (1_u128 << 72) + 19;
+    let large_wide = (1_u128 << 88) + 3;
+    assert_eq!(udivmod_u128_soft(small_wide, large_wide), (0, small_wide));
+    assert_eq!(udivmod_u128_soft(42, large_wide), (0, 42));
+
+    // Wide 128-bit binary shift-subtract loop (exercising both `rem >= shifted_den` true & false, and `shift == 0`).
+    let wide_num = 123_456_789_012_345_678_901_234_567_890_123_456_u128;
+    for wide_den in [
+        1_u128,
+        10_u128,
+        1_000_000_000_000_000_000_u128,
+        (1_u128 << 70) + 12_345,
+        wide_num,
+        u128::MAX,
+    ] {
+        assert_eq!(udiv_u128_soft(wide_num, wide_den), wide_num / wide_den);
+        assert_eq!(urem_u128_soft(wide_num, wide_den), wide_num % wide_den);
+    }
+    assert_eq!(
+        udivmod_u128_soft(u128::MAX, 3),
+        (u128::MAX / 3, u128::MAX % 3)
+    );
+    assert_eq!(udivmod_u128_soft(u128::MAX, u128::MAX), (1, 0));
+
+    // Signed 128-bit division and remainder across all 4 sign quadrants plus `i128::MIN / -1` wrapping.
+    let mag_a = 98_765_432_109_876_543_210_987_654_321_i128;
+    let mag_b = 123_456_789_012_345_i128;
+    for (n, d) in [
+        (mag_a, mag_b),
+        (mag_a, -mag_b),
+        (-mag_a, mag_b),
+        (-mag_a, -mag_b),
+        (i128::MIN, 7),
+        (i128::MIN, -7),
+        (i128::MAX, -13),
+    ] {
+        assert_eq!(sdiv_i128_soft(n, d), n / d);
+        assert_eq!(srem_i128_soft(n, d), n % d);
+    }
+    assert_eq!(sdiv_i128_soft(i128::MIN, -1), i128::MIN);
+    assert_eq!(srem_i128_soft(i128::MIN, -1), 0);
+}

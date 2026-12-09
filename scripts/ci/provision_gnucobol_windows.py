@@ -224,7 +224,9 @@ def inspect_cobc_tree(tree_root: pathlib.Path) -> ResolvedWindowsCobc | None:
         cobc_exe.is_file() and (cfg_dir / "default.conf").is_file() and lib_dir.is_dir()
     ):
         return None
-    if (bin_dir / "gcc.exe").is_file() and not (tree_root / "libexec").is_dir():
+    if (bin_dir / "gcc.exe").is_file() and not (
+        (tree_root / "libexec").is_dir() or (lib_dir / "gcc").is_dir()
+    ):
         return None
     cc_bin: pathlib.Path | None = None
     for cc_name in ("gcc.exe", "clang.exe"):
@@ -290,7 +292,7 @@ def sync_bundle_cache(
 ) -> ResolvedWindowsCobc:
     """Copies the full MSYS2 subsystem (`bin`, `lib`, `libexec`, `<triple>`, `include`, `share`, `etc`) into `bundle_dir`.
 
-    Preserving `libexec/` (`cc1.exe`, `collect2.exe`) and `<triple>/` (`ld.exe`, `lib/ldscripts`)
+    Preserving `lib/gcc/` or `libexec/` (`cc1.exe`, `collect2.exe`) and `<triple>/` (`ld.exe`, `lib/ldscripts`)
     ensures `cobc.exe`'s companion `gcc.exe`/`clang.exe` driver works identically after relocation.
 
     Args:
@@ -326,7 +328,7 @@ def sync_bundle_cache(
     verified = inspect_cobc_tree(bundle_dir)
     if verified is None:
         raise RuntimeError(
-            f"synced bundle `{bundle_dir}` is missing cobc.exe, libexec/, or default.conf"
+            f"synced bundle `{bundle_dir}` is missing cobc.exe, lib/gcc (or libexec/), or default.conf"
         )
     return verified
 
@@ -518,11 +520,23 @@ def run_self_test() -> int:
         assert "COB_CFLAGS=-I" in env_text and "COB_LDFLAGS=-L" in env_text
         assert "COB_LIBS=-L" in env_text
 
-        # Incomplete `gcc.exe` tree lacking `libexec/` is rejected by `inspect_cobc_tree`.
+        # Incomplete `gcc.exe` tree lacking both `lib/gcc/` and `libexec/` is rejected; MSYS2 UCRT64 `lib/gcc/` layout is accepted.
         incomplete_gcc = tmp / "incomplete_gcc"
         _seed_fake_cobc_tree(incomplete_gcc, with_copy=False)
         (incomplete_gcc / "bin" / "gcc.exe").write_bytes(b"MZ")
         assert inspect_cobc_tree(incomplete_gcc) is None
+        (incomplete_gcc / "lib" / "gcc" / "x86_64-w64-mingw32" / "15.2.0").mkdir(
+            parents=True
+        )
+        (
+            incomplete_gcc
+            / "lib"
+            / "gcc"
+            / "x86_64-w64-mingw32"
+            / "15.2.0"
+            / "cc1.exe"
+        ).write_bytes(b"MZ")
+        assert inspect_cobc_tree(incomplete_gcc) is not None
 
         # 2. Pacman install on ARM64 falling back to UCRT64 x64 + syncing full bundle cache.
         msys = tmp / "msys64"

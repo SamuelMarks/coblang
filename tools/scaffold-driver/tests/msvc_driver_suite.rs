@@ -204,24 +204,72 @@ fn msvc_cl_companion_args_ctor_shim_and_path_helpers() -> Result<()> {
     Ok(())
 }
 
+/// Clean-room COBOL source fixture exercising `SIGNED-LONG` (`LLP64`) and 15-digit `COMP-3` (`i128` fast-decimal) emission.
+const WINPROG_COBOL_SRC: &str = concat!(
+    "IDENTIFICATION DIVISION.\n",
+    "PROGRAM-ID. WINPROG.\n",
+    "DATA DIVISION.\n",
+    "WORKING-STORAGE SECTION.\n",
+    "01 WS-LONG SIGNED-LONG VALUE 42.\n",
+    "01 WS-BAL  PIC S9(13)V99 COMP-3 VALUE 100000.00.\n",
+    "01 WS-FEE  PIC S9(13)V99 COMP-3 VALUE 0.\n",
+    "PROCEDURE DIVISION.\n",
+    "    ADD 1 TO WS-LONG.\n",
+    "    COMPUTE WS-FEE ROUNDED = WS-BAL * 0.0005.\n",
+    "    DISPLAY \"MSVC_DRIVER_OK\".\n",
+    "    STOP RUN 0.\n",
+);
+
+/// Links and executes `winprog.cob` natively on Windows MSVC (`-x -g` `.pdb` and `-x -free -j`).
+///
+/// # Arguments
+///
+/// * `dir` - Temporary sandbox directory containing `winprog.cob`.
+///
+/// # Errors
+///
+/// Propagates driver compilation or I/O errors.
+#[cfg(windows)]
+fn verify_native_windows_msvc_link_and_job_exec(dir: &Path) -> Result<()> {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let host_env = [
+        (
+            String::from("PATH"),
+            std::env::var("PATH").unwrap_or_default(),
+        ),
+        (String::from("COBLANG_TEST_MARKER"), String::from("1")),
+    ];
+    let dbg_exe_code = execute_compiler_driver_typed(
+        DriverFlavor::Coblang,
+        &svec(&["-x", "-g", "-o", "winprog_dbg.exe", "winprog.cob"]),
+        &host_env,
+        dir,
+        &mut out,
+        &mut err,
+    )?;
+    assert_eq!(dbg_exe_code, CobolExitCode::SUCCESS);
+    assert!(dir.join("winprog_dbg.pdb").is_file());
+
+    out.clear();
+    let job_exe_code = execute_compiler_driver_typed(
+        DriverFlavor::Cobc,
+        &svec(&["-x", "-free", "-j", "-o", "winprog_job.exe", "winprog.cob"]),
+        &host_env,
+        dir,
+        &mut out,
+        &mut err,
+    )?;
+    assert_eq!(job_exe_code, CobolExitCode::SUCCESS);
+    assert!(String::from_utf8_lossy(&out).contains("MSVC_DRIVER_OK"));
+    Ok(())
+}
+
 /// Cross-compiles a COBOL source to a Windows x64 COFF `.obj` (and `ThinLTO` bitcode `.obj`) via `--target=x86_64-pc-windows-msvc`.
 #[test]
 fn cross_target_windows_msvc_coff_and_thinlto_driver_e2e() -> Result<()> {
     let dir = make_temp_dir()?;
-    let cob_path = dir.join("winprog.cob");
-    fs::write(
-        &cob_path,
-        concat!(
-            "IDENTIFICATION DIVISION.\n",
-            "PROGRAM-ID. WINPROG.\n",
-            "DATA DIVISION.\n",
-            "WORKING-STORAGE SECTION.\n",
-            "01 WS-LONG SIGNED-LONG VALUE 42.\n",
-            "PROCEDURE DIVISION.\n",
-            "    ADD 1 TO WS-LONG.\n",
-            "    STOP RUN 0.\n",
-        ),
-    )?;
+    fs::write(dir.join("winprog.cob"), WINPROG_COBOL_SRC)?;
 
     let mut out = Vec::new();
     let mut err = Vec::new();
@@ -279,34 +327,7 @@ fn cross_target_windows_msvc_coff_and_thinlto_driver_e2e() -> Result<()> {
     assert!(dir.join("winprog.o").is_file());
 
     #[cfg(windows)]
-    {
-        let host_env = [(
-            String::from("PATH"),
-            std::env::var("PATH").unwrap_or_default(),
-        )];
-        let dbg_exe_code = execute_compiler_driver_typed(
-            DriverFlavor::Coblang,
-            &svec(&["-x", "-g", "-o", "winprog_dbg.exe", "winprog.cob"]),
-            &host_env,
-            &dir,
-            &mut out,
-            &mut err,
-        )?;
-        assert_eq!(dbg_exe_code, CobolExitCode::SUCCESS);
-        assert!(dir.join("winprog_dbg.pdb").is_file());
-
-        out.clear();
-        let job_exe_code = execute_compiler_driver_typed(
-            DriverFlavor::Cobc,
-            &svec(&["-x", "-j", "-o", "winprog_job.exe", "winprog.cob"]),
-            &host_env,
-            &dir,
-            &mut out,
-            &mut err,
-        )?;
-        assert_eq!(job_exe_code, CobolExitCode::SUCCESS);
-        assert!(String::from_utf8_lossy(&out).contains("MSVC_DRIVER_OK"));
-    }
+    verify_native_windows_msvc_link_and_job_exec(&dir)?;
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

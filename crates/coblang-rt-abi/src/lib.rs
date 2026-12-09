@@ -646,3 +646,67 @@ pub unsafe extern "C" fn coblang_rt_call_dynamic(
     }
     0
 }
+
+/// Windows MSVC PE/COFF `compiler-rt` 128-bit unsigned integer division builtin (`numerator / denominator`).
+///
+/// # Arguments
+///
+/// * `numerator` - Unsigned 128-bit dividend.
+/// * `denominator` - Unsigned 128-bit divisor.
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "Exported Windows MSVC PE/COFF `__udivti3` compiler-rt builtin for LLVM `i128` `udiv`."
+)]
+#[unsafe(no_mangle)]
+pub extern "C" fn __udivti3(numerator: u128, denominator: u128) -> u128 {
+    coblang_rt_core::udiv_u128_soft(numerator, denominator)
+}
+
+/// Windows MSVC PE/COFF `compiler-rt` 128-bit unsigned integer remainder builtin (`numerator % denominator`).
+///
+/// # Arguments
+///
+/// * `numerator` - Unsigned 128-bit dividend.
+/// * `denominator` - Unsigned 128-bit divisor.
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "Exported Windows MSVC PE/COFF `__umodti3` compiler-rt builtin for LLVM `i128` `urem`."
+)]
+#[unsafe(no_mangle)]
+pub extern "C" fn __umodti3(numerator: u128, denominator: u128) -> u128 {
+    coblang_rt_core::urem_u128_soft(numerator, denominator)
+}
+
+/// Windows MSVC PE/COFF `compiler-rt` 128-bit signed integer division builtin (`numerator / denominator`).
+///
+/// # Arguments
+///
+/// * `numerator` - Signed 128-bit dividend.
+/// * `denominator` - Signed 128-bit divisor.
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "Exported Windows MSVC PE/COFF `__divti3` compiler-rt builtin for LLVM `i128` `sdiv`."
+)]
+#[unsafe(no_mangle)]
+pub extern "C" fn __divti3(numerator: i128, denominator: i128) -> i128 {
+    coblang_rt_core::sdiv_i128_soft(numerator, denominator)
+}
+
+/// Windows MSVC PE/COFF `compiler-rt` 128-bit signed integer remainder builtin (`numerator % denominator`).
+///
+/// # Arguments
+///
+/// * `numerator` - Signed 128-bit dividend.
+/// * `denominator` - Signed 128-bit divisor.
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "Exported Windows MSVC PE/COFF `__modti3` compiler-rt builtin for LLVM `i128` `srem`."
+)]
+#[unsafe(no_mangle)]
+pub extern "C" fn __modti3(numerator: i128, denominator: i128) -> i128 {
+    coblang_rt_core::srem_i128_soft(numerator, denominator)
+}

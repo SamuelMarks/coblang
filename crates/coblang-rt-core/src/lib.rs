@@ -12,6 +12,8 @@ pub mod field_ops;
 pub mod fileio_wire;
 /// Pure-Rust heap allocation ledger for `ALLOCATE`, `FREE`, `cob_malloc`, and `cob_free`.
 pub mod heap;
+/// Pure-safe, non-recursive 128-bit integer division and remainder helpers for PE/COFF compiler-rt builtins.
+pub mod int128_soft;
 /// Safe runtime staging state for multi-clause `STRING`, `UNSTRING`, and `INSPECT` statements.
 pub mod m10_staging;
 /// Character-indexed `INSPECT`, `STRING`, and `UNSTRING` execution over `NATIONAL` (`UTF-16LE`) and `UTF-8` (`PIC U`).
@@ -29,6 +31,9 @@ use coblang_common::{CoblangError, Result};
 use exceptions::{DebugItemState, ExceptionCode, ExceptionRuntimeState, parse_cob_set_debug};
 use field_ops::{DecimalEvalStack, DisplayStagingBuffer, InitStagingState};
 use heap::HeapTracker;
+pub use int128_soft::{
+    sdiv_i128_soft, srem_i128_soft, udiv_u128_soft, udivmod_u128_soft, urem_u128_soft,
+};
 use m10_staging::M10StringInspectStaging;
 
 /// Target output stream for `DISPLAY` operations.
