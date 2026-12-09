@@ -3990,7 +3990,7 @@ fn link_compiled_objects(
     };
     invoke_msvc_linker(&spec)?;
     if kind == LinkArtifactKind::Executable {
-        if cleaned_out.is_none() && primary_in == "-" {
+        if primary_in == "-" && cleaned_out.is_none() {
             let _ = std::fs::copy(&output_path, cwd.join("a.out"));
         } else if output_path.extension().and_then(|e| e.to_str()) == Some("c") {
             let _ = std::fs::copy(&output_path, output_path.with_extension(""));

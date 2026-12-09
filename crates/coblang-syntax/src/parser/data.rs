@@ -2485,10 +2485,11 @@ impl Parser<'_> {
             | UsageKind::FloatShort
             | UsageKind::FloatDecimal16
             | UsageKind::Index => Some(4),
+            UsageKind::BinaryCLongSigned | UsageKind::BinaryCLongUnsigned => {
+                Some(u32::from(self.dialect.data_model.c_long_byte_width()))
+            }
             UsageKind::BinaryDoubleSigned
             | UsageKind::BinaryDoubleUnsigned
-            | UsageKind::BinaryCLongSigned
-            | UsageKind::BinaryCLongUnsigned
             | UsageKind::FloatLong
             | UsageKind::FloatDecimal34
             | UsageKind::Pointer

@@ -76,15 +76,16 @@ jobs:
 
       - name: Install LLVM 20 & MLIR 20 development libraries (Linux)
         run: |
-          sudo apt-get update
+          APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${APT_OPTS[@]}" update
           if ! apt-cache show llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev >/dev/null 2>&1; then
-            sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+            sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends ca-certificates curl gnupg
             CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME}")"
             curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
             echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
-            sudo apt-get update
+            sudo apt-get "${APT_OPTS[@]}" update
           fi
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
             clang llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
           echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
@@ -203,18 +204,19 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           VER="${{ matrix.llvm_version }}"
-          sudo apt-get update
+          APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${APT_OPTS[@]}" update
           if ! apt-cache show "llvm-${VER}-dev" "libmlir-${VER}-dev" "mlir-${VER}-tools" "libpolly-${VER}-dev" >/dev/null 2>&1; then
-            sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+            sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends ca-certificates curl gnupg
             CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME}")"
             curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
             echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-${VER} main" | sudo tee "/etc/apt/sources.list.d/llvm-${VER}.list"
-            if ! sudo apt-get update || ! apt-cache show "llvm-${VER}-dev" >/dev/null 2>&1; then
+            if ! sudo apt-get "${APT_OPTS[@]}" update || ! apt-cache show "llvm-${VER}-dev" >/dev/null 2>&1; then
               echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME} main" | sudo tee "/etc/apt/sources.list.d/llvm-${VER}.list"
-              sudo apt-get update
+              sudo apt-get "${APT_OPTS[@]}" update
             fi
           fi
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
             clang gnucobol hyperfine "llvm-${VER}-dev" "libclang-${VER}-dev" "libmlir-${VER}-dev" "mlir-${VER}-tools" "libpolly-${VER}-dev" zlib1g-dev libzstd-dev
           echo "COBLANG_LLVM_VERSION=${VER}" >> "$GITHUB_ENV"
           echo "MLIR_SYS_${VER}0_PREFIX=/usr/lib/llvm-${VER}" >> "$GITHUB_ENV"
@@ -265,10 +267,10 @@ jobs:
       - name: Run workspace unit & integration tests
         run: cargo test --workspace --all-targets --features "llvm-${{ matrix.llvm_version }}" --locked
 
-      - name: Build optimized dev runtime ABI & cobcrun shim
+      - name: Build optimized dev runtime ABI & driver shims
         run: |
           cargo build --locked -p coblang-rt-abi --lib
-          cargo build --locked -p coblang-scaffold-driver --features "llvm-${{ matrix.llvm_version }}" --bin cobcrun-shim
+          cargo build --locked -p coblang-scaffold-driver --features "llvm-${{ matrix.llvm_version }}" --bin coblang --bin cobc-shim --bin cobcrun-shim
 
       - name: Run full ported test suite with expectation ratchet
         run: cargo run --locked -p coblang-test-runner --features "llvm-${{ matrix.llvm_version }}" --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --ratchet -j 8
@@ -326,8 +328,9 @@ jobs:
         shell: pwsh
         run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version "${{ matrix.llvm_version }}" --arch "${{ matrix.msvc_arch }}"
 
-      - name: Install hyperfine benchmark harness (Windows)
-        uses: taiki-e/install-action@hyperfine
+      - name: Provision SHA-256-verified hyperfine 2.0.0 harness (Windows)
+        shell: pwsh
+        run: python scripts/ci/provision_hyperfine_windows.py --arch "${{ matrix.msvc_arch }}"
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -350,12 +353,12 @@ jobs:
       - name: Run workspace unit & integration tests
         run: cargo test --workspace --all-targets --features "llvm-${{ matrix.llvm_version }}" --locked
 
-      - name: Build optimized dev runtime ABI & cobcrun shim
+      - name: Build optimized dev runtime ABI & driver shims
         shell: pwsh
         run: |
           cargo build --locked -p coblang-rt-abi --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --locked -p coblang-scaffold-driver --features "llvm-${{ matrix.llvm_version }}" --bin cobcrun-shim
+          cargo build --locked -p coblang-scaffold-driver --features "llvm-${{ matrix.llvm_version }}" --bin coblang --bin cobc-shim --bin cobcrun-shim
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run full ported test suite with expectation ratchet
@@ -399,15 +402,16 @@ jobs:
 
       - name: Install host oracle, LLVM 20, MLIR 20 & C companion dependencies (Linux)
         run: |
-          sudo apt-get update
+          APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${APT_OPTS[@]}" update
           if ! apt-cache show llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev >/dev/null 2>&1; then
-            sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+            sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends ca-certificates curl gnupg
             CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME}")"
             curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
             echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
-            sudo apt-get update
+            sudo apt-get "${APT_OPTS[@]}" update
           fi
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
             clang gnucobol llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
           echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
@@ -625,15 +629,16 @@ jobs:
       - name: Install LLVM 20, MLIR 20 & GnuCOBOL (`cobc`) (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
+          APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${APT_OPTS[@]}" update
           if ! apt-cache show llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev >/dev/null 2>&1; then
-            sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+            sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends ca-certificates curl gnupg
             CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME}")"
             curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
             echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
-            sudo apt-get update
+            sudo apt-get "${APT_OPTS[@]}" update
           fi
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
             clang llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev \
             gnucobol zlib1g-dev libzstd-dev
           echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
@@ -672,8 +677,14 @@ jobs:
           echo "LIBRARY_PATH=${BREW_LIB}" >> "$GITHUB_ENV"
           echo "DYLD_FALLBACK_LIBRARY_PATH=${BREW_LIB}" >> "$GITHUB_ENV"
 
-      - name: Install hyperfine 2.0+ benchmark harness
+      - name: Install hyperfine 2.0+ benchmark harness (Unix)
+        if: runner.os != 'Windows'
         uses: taiki-e/install-action@hyperfine
+
+      - name: Provision SHA-256-verified hyperfine 2.0.0 harness (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python scripts/ci/provision_hyperfine_windows.py --arch "${{ matrix.msvc_arch }}"
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -878,15 +889,16 @@ jobs:
       - name: Install LLVM 20 & MLIR 20 development libraries (Linux)
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
+          APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${APT_OPTS[@]}" update
           if ! apt-cache show llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev >/dev/null 2>&1; then
-            sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+            sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends ca-certificates curl gnupg
             CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME}")"
             curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
             echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
-            sudo apt-get update
+            sudo apt-get "${APT_OPTS[@]}" update
           fi
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
             clang llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
           echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"

@@ -262,6 +262,47 @@ fn verify_native_windows_msvc_link_and_job_exec(dir: &Path) -> Result<()> {
     )?;
     assert_eq!(job_exe_code, CobolExitCode::SUCCESS);
     assert!(String::from_utf8_lossy(&out).contains("MSVC_DRIVER_OK"));
+
+    // Default `-x` executable output without `-o` (`cleaned_out.is_none() && primary_in != "-"`).
+    let default_exe_code = execute_compiler_driver_typed(
+        DriverFlavor::Coblang,
+        &svec(&["-x", "-free", "winprog.cob"]),
+        &host_env,
+        dir,
+        &mut out,
+        &mut err,
+    )?;
+    assert_eq!(default_exe_code, CobolExitCode::SUCCESS);
+    assert!(dir.join("winprog.exe").is_file());
+
+    // Companion `.s` read error, unsupported target arch errors, and Win32 `CreateProcessW` overlong `cl.exe` command error.
+    fs::write(
+        dir.join("tiny_helper.c"),
+        "int tiny_fn(void) { return 0; }\n",
+    )?;
+    let overlong_define = format!("-DOVERLONG={}", "a".repeat(40_000));
+    for failing_args in [
+        svec(&["-c", "nonexistent_missing_asm.s"]),
+        svec(&["-c", "--target=i686-pc-windows-msvc", "tiny_helper.c"]),
+        svec(&["-c", "-A", &overlong_define, "tiny_helper.c"]),
+        svec(&[
+            "-x",
+            "--target=i686-pc-windows-msvc",
+            "winprog.obj",
+            "-o",
+            "bad_arch.exe",
+        ]),
+    ] {
+        let fail_code = execute_compiler_driver_typed(
+            DriverFlavor::Coblang,
+            &failing_args,
+            &host_env,
+            dir,
+            &mut out,
+            &mut err,
+        )?;
+        assert_ne!(fail_code, CobolExitCode::SUCCESS);
+    }
     Ok(())
 }
 

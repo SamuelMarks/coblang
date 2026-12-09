@@ -1597,46 +1597,31 @@ fn exercise_pipe_fault_injection(w_dyn: &[u8], cat_ok: &str) {
     exercise_pipe_empty_path_faults(w_dyn);
 }
 
-/// Exercises pipe spawn failures when `PATH` is empty (`""`) or command exceeds Win32 `CreateProcessW` limit.
+/// Exercises pipe spawn failures when `PATH` is empty (`""` on Unix) or command exceeds Win32 `CreateProcessW` limit.
 ///
 /// # Arguments
 ///
 /// * `w_dyn` - Test `&[u8]` w dyn argument.
 fn exercise_pipe_empty_path_faults(w_dyn: &[u8]) {
+    #[cfg(not(windows))]
     with_os_env_override("PATH", "", &mut || {
-        let mut s = [0_u8; 2];
-        let _ = file_open(
-            Some(w_dyn),
-            Some(b"< sh"),
-            (0, 0),
-            (0, 0, 0, 0),
-            Some(&mut s),
-            0,
-        );
-        let _ = file_open(
-            Some(w_dyn),
-            Some(b"> sh"),
-            (1, 0),
-            (0, 0, 0, 0),
-            Some(&mut s),
-            0,
-        );
-        let _ = file_open(
-            Some(w_dyn),
-            Some(b"| sh"),
-            (0, 0),
-            (0, 0, 0, 0),
-            Some(&mut s),
-            0,
-        );
-        let _ = file_open(
-            Some(w_dyn),
-            Some(b"| sh"),
-            (2, 0),
-            (0, 0, 0, 0),
-            Some(&mut s),
-            0,
-        );
+        for (cmd, mode_opt) in [
+            (&b"< sh"[..], (0, 0)),
+            (&b"> sh"[..], (1, 0)),
+            (&b"| sh"[..], (0, 0)),
+            (&b"| sh"[..], (2, 0)),
+        ] {
+            let mut s = [0_u8; 2];
+            let _ = file_open(
+                Some(w_dyn),
+                Some(cmd),
+                mode_opt,
+                (0, 0, 0, 0),
+                Some(&mut s),
+                0,
+            );
+            assert_eq!(&s, b"37");
+        }
     });
     #[cfg(windows)]
     {
@@ -2506,14 +2491,9 @@ fn exercise_indexed_permissions_and_flock(dir: &Path) {
         WireAssignKind::Literal(ro_dir.join("new.idx").to_string_lossy().into_owned()),
         8,
     );
-    let _ = file_open(
-        Some(&enc_default(&sp_ro_ix)),
-        None,
-        (1, 0),
-        (0, 0, 0, 0),
-        Some(&mut st),
-        0,
-    );
+    let w_ro_ix = enc_default(&sp_ro_ix);
+    let _ = file_open(Some(&w_ro_ix), None, (1, 0), (0, 0, 0, 0), Some(&mut st), 0);
+    let _ = file_close(Some(&w_ro_ix), 0, Some(&mut st), 0);
     set_test_path_mode(&ro_dir, 0o700);
     exercise_os_perm_and_advisory_flock(dir);
 }
@@ -2558,35 +2538,47 @@ fn exercise_os_perm_and_advisory_flock(dir: &Path) {
         WireAssignKind::Literal(p_perm.to_string_lossy().into_owned()),
         4,
     );
-    let _ = file_open(
-        Some(&enc_default(&sp_seq_pm)),
-        None,
-        (0, 0),
-        (0, 0, 0, 0),
-        Some(&mut st),
-        0,
-    );
+    #[cfg(not(windows))]
+    {
+        let _ = file_open(
+            Some(&enc_default(&sp_seq_pm)),
+            None,
+            (0, 0),
+            (0, 0, 0, 0),
+            Some(&mut st),
+            0,
+        );
+        assert_eq!(&st, b"37");
+    }
     set_test_path_mode(&p_perm, 0o600);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        if let Ok(excl_lock) = fs::OpenOptions::new()
+        let excl_res = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .share_mode(0)
-            .open(&p_perm)
-        {
-            let _ = file_open(
-                Some(&enc_default(&sp_seq_pm)),
-                None,
-                (0, 0),
-                (0, 0, 0, 0),
-                Some(&mut st),
-                0,
-            );
-            assert_eq!(&st, b"37");
-            drop(excl_lock);
-        }
+            .open(&p_perm);
+        assert!(excl_res.is_ok());
+        let _ = file_open(
+            Some(&enc_default(&sp_seq_pm)),
+            None,
+            (0, 0),
+            (0, 0, 0, 0),
+            Some(&mut st),
+            0,
+        );
+        assert_eq!(&st, b"37");
+        let _ = file_open(
+            Some(&enc_default(&sp_pm)),
+            None,
+            (0, 0),
+            (0, 0, 0, 0),
+            Some(&mut st),
+            0,
+        );
+        assert_eq!(&st, b"37");
+        drop(excl_res);
     }
 
     let p_flk = dir.join("flock.dat");

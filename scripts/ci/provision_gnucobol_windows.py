@@ -529,12 +529,7 @@ def run_self_test() -> int:
             parents=True
         )
         (
-            incomplete_gcc
-            / "lib"
-            / "gcc"
-            / "x86_64-w64-mingw32"
-            / "15.2.0"
-            / "cc1.exe"
+            incomplete_gcc / "lib" / "gcc" / "x86_64-w64-mingw32" / "15.2.0" / "cc1.exe"
         ).write_bytes(b"MZ")
         assert inspect_cobc_tree(incomplete_gcc) is not None
 

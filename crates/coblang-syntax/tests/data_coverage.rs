@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use coblang_common::{Dialect, Result, SourceFormat};
+use coblang_common::{Dialect, Result, SourceFormat, TargetDataModel};
 use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap, SymbolInterner, WarningPolicy};
 use coblang_pp::{
     DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, preprocess_source_file,
@@ -524,5 +524,49 @@ fn data_division_section_and_unit_boundary_exits() -> Result<()> {
     );
     let (g4, _, _) = parse_data_src(oo_boundaries)?;
     assert_ne!(g4.units.len(), 0);
+
+    // 5. `BINARY-C-LONG` (`SIGNED-LONG`) parse-time `LENGTH OF` folding respects `TargetDataModel::Llp64` (`4`) vs `Lp64` (`8`).
+    let clong_src = concat!(
+        "PROGRAM-ID. CLONG-MODEL.\n",
+        "DATA DIVISION.\n",
+        "WORKING-STORAGE SECTION.\n",
+        "01 U-CLONG BINARY-C-LONG SIGNED.\n",
+        "01 K-LEN CONSTANT AS LENGTH OF U-CLONG.\n",
+        "01 GRP-TBL.\n",
+        "   05 ITEM-TBL PIC X OCCURS K-LEN.\n",
+    );
+    for (model, expected_bound) in [(TargetDataModel::Llp64, 4_u32), (TargetDataModel::Lp64, 8)] {
+        let mut dialect = DialectConfig::for_dialect(Dialect::Gnu);
+        dialect.data_model = model;
+        let mem = InMemoryCopybookResolver::new();
+        let pp_cfg = PreprocessConfig {
+            initial_format: SourceFormat::Free,
+            dialect_config: &dialect,
+            debug_policy: DebugLinePolicy::StripDebugLines,
+            initial_defines: &[],
+            copybook_resolver: &mem,
+        };
+        let mut sm = SourceMap::new();
+        let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+        let unit = preprocess_source_file(
+            "clong.cob",
+            Path::new("."),
+            clong_src,
+            &pp_cfg,
+            &mut sm,
+            &mut sink,
+        )?;
+        let mut interner = SymbolInterner::new();
+        let grp = parse_preprocessed_unit(&unit, &dialect, &mut interner, &mut sink)?;
+        let Some(CompilationUnit::Program(prog)) = grp.units.first() else {
+            return Ok(());
+        };
+        let tbl_bound = prog
+            .data
+            .working_storage
+            .iter()
+            .find_map(|entry| entry.occurs.as_ref().map(|occ| occ.max));
+        assert_eq!(tbl_bound, Some(OccursUpperBound::Bounded(expected_bound)));
+    }
     Ok(())
 }

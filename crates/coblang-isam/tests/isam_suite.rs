@@ -616,7 +616,15 @@ fn disk_page_io_and_factory_cover_all_filesystem_paths() -> Result<()> {
     assert_eq!(factory.path(), file_path.as_path());
     assert!(!factory.exists());
 
-    // Directory path errors on open_existing and create_truncated
+    // Directory and missing-file path errors on open_existing and create_truncated (both DiskPageIo and DiskIoFactory)
+    let dir_factory = DiskIoFactory::new(&base);
+    assert!(factory.open_existing(DiskAccessPerm::ReadOnly).is_err());
+    assert!(
+        dir_factory
+            .open_existing(DiskAccessPerm::ReadWrite)
+            .is_err()
+    );
+    assert!(dir_factory.create_truncated().is_err());
     assert!(DiskPageIo::open_existing(&base, DiskAccessPerm::ReadWrite).is_err());
     assert!(DiskPageIo::create_truncated(&base).is_err());
     assert!(DiskPageIo::open_existing(&file_path, DiskAccessPerm::ReadOnly).is_err());
