@@ -268,6 +268,42 @@ pub fn resolve_posix_shell_from(
     PathBuf::from("/bin/sh")
 }
 
+/// Appends `shell_prog`'s parent directory to a Windows `';'`-delimited `base_path` when
+/// `shell_prog` is a POSIX shell (`sh.exe`, `bash.exe`, `sh`, or `bash`) with a non-empty directory.
+///
+/// Appending `/usr/bin` (`C:\Program Files\Git\usr\bin`) at the **end** of `PATH` ensures POSIX
+/// utilities (`sleep`, `dd`, `sed`, `grep`, `cygpath`) resolve under Windows PowerShell CI
+/// without shadowing Visual Studio's PE/COFF `link.exe` earlier in `PATH`.
+///
+/// # Arguments
+///
+/// * `shell_prog` - Executable path passed to `Command::new`.
+/// * `base_path` - Existing Windows `PATH` string.
+#[must_use]
+pub fn append_windows_posix_shell_dir_to_path(shell_prog: &Path, base_path: &str) -> String {
+    let raw = shell_prog.to_string_lossy();
+    let sep_idx = raw.rfind(['/', BS]);
+    let file_part = match sep_idx {
+        Some(idx) => raw.get(idx + 1..).unwrap_or(""),
+        None => raw.as_ref(),
+    };
+    let is_posix_sh = file_part.eq_ignore_ascii_case("sh.exe")
+        || file_part.eq_ignore_ascii_case("bash.exe")
+        || file_part.eq_ignore_ascii_case("sh")
+        || file_part.eq_ignore_ascii_case("bash");
+    let Some(dir_part) = sep_idx
+        .and_then(|idx| raw.get(..idx))
+        .filter(|dir| is_posix_sh && !dir.is_empty())
+    else {
+        return String::from(base_path);
+    };
+    if base_path.is_empty() {
+        String::from(dir_part)
+    } else {
+        format!("{base_path};{dir_part}")
+    }
+}
+
 /// Maps the `/bin/sh` subprocess [`crate::process::ProcessOutput`] into [`ShellDriverOutcome`].
 ///
 /// # Arguments
@@ -684,7 +720,7 @@ pub fn build_shell_preamble_for_os(c_compiler: &Path, host_os: TargetOsFamily) -
             "yes",
             String::from("cobc -x -o caller.exe"),
             format!(
-                "_return_path() {{ cygpath -m {DQ}$1{DQ} 2>/dev/null || printf {SQ}%s{BS}n{SQ} {DQ}$1{DQ}; }}"
+                "_return_path() {{ cygpath -m -l {DQ}$1{DQ} 2>/dev/null || cygpath -m {DQ}$1{DQ} 2>/dev/null || printf {SQ}%s{BS}n{SQ} {DQ}$1{DQ}; }}"
             ),
         )
     } else {
@@ -698,8 +734,11 @@ pub fn build_shell_preamble_for_os(c_compiler: &Path, host_os: TargetOsFamily) -
             format!("_return_path() {{ printf {SQ}%s{BS}n{SQ} {DQ}$1{DQ}; }}"),
         )
     };
-    let mut pre = String::with_capacity(1280);
+    let mut pre = String::with_capacity(1344);
     let _ = writeln!(pre, "#!/bin/sh");
+    if host_os == TargetOsFamily::Windows {
+        let _ = writeln!(pre, "export PATH={DQ}$PATH:/usr/bin:/bin{DQ}");
+    }
     let _ = writeln!(pre, "cd {DQ}$(pwd -P){DQ}");
     let _ = writeln!(pre, "COBC={SQ}cobc{SQ}");
     let _ = writeln!(pre, "COBCRUN={SQ}cobcrun{SQ}");

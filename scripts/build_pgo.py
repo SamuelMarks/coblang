@@ -249,6 +249,16 @@ def execute_training_workloads(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     train_env = dict(env)
+    for gnu_key in (
+        "COB_CONFIG_DIR",
+        "COB_COPY_DIR",
+        "COB_LIBRARY_PATH",
+        "COB_CFLAGS",
+        "COB_LDFLAGS",
+        "COB_LIBS",
+        "COB_CC",
+    ):
+        train_env.pop(gnu_key, None)
     train_env["LLVM_PROFILE_FILE"] = str(profraw_dir / "coblang-%p-%m.profraw")
     train_env["COBLANG_RT_LIB_DIR"] = str(release_dir)
     prev_path = train_env.get("PATH", "")

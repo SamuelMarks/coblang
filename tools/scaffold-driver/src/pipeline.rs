@@ -4305,7 +4305,7 @@ fn normalize_cobcrun_positional_target(plan: &mut CobcrunReadyPlan, cwd: &Path) 
     let Some(tgt) = plan.target.clone() else {
         return;
     };
-    if (tgt.ends_with('/') || cwd.join(&tgt).is_dir())
+    if (tgt.ends_with(['/', BS]) || cwd.join(&tgt).is_dir())
         && let Some((first, rest)) = plan.trailing_args.split_first()
     {
         plan.search_dirs.push(cwd.join(&tgt));
@@ -4384,7 +4384,7 @@ pub fn execute_cobcrun_driver(
 
     merge_evaluated_runtime_cfg(eval_cfg, &mut plan);
 
-    if !target_name.contains('/') && !target_name.contains('.') && target_name.len() > 31 {
+    if !target_name.contains(['/', BS]) && !target_name.contains('.') && target_name.len() > 31 {
         if let Some((first, rest)) = plan.trailing_args.split_first() {
             let next_target = first.clone();
             let next_args = rest.to_vec();
@@ -4408,7 +4408,7 @@ pub fn execute_cobcrun_driver(
     };
 
     target_name = strip_return_path_wrapper(&target_name);
-    let exec_target = if target_name.contains('/') && !Path::new(&target_name).is_absolute() {
+    let exec_target = if target_name.contains(['/', BS]) && !Path::new(&target_name).is_absolute() {
         cwd.join(&target_name).to_string_lossy().into_owned()
     } else {
         target_name.clone()

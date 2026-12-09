@@ -1167,7 +1167,7 @@ fn exercise_m13_probe_dump_prof_and_trace() {
 
         // Register dump module (`0x109`) + unmapped item (`0x10B`) and dump to file + stderr stacktrace:
         let dump_file =
-            PathBuf::from("/tmp").join(format!("cob-gap-dump-{}.txt", std::process::id()));
+            std::env::temp_dir().join(format!("cob-gap-dump-{}.txt", std::process::id()));
         let dump_str = dump_file.to_string_lossy().into_owned();
         init_runtime_with_env_overrides(
             &["./prog"],
@@ -1218,7 +1218,7 @@ fn exercise_m13_probe_dump_prof_and_trace() {
 )]
 fn exercise_m13_prof_and_trace_subcases() {
     reset_m13_state();
-    let prof_file = PathBuf::from("/tmp").join(format!("cob-gap-prof-{}.csv", std::process::id()));
+    let prof_file = std::env::temp_dir().join(format!("cob-gap-prof-{}.csv", std::process::id()));
     let prof_str = prof_file.to_string_lossy().into_owned();
     init_runtime_with_env_overrides(
         &["./prog"],
@@ -3351,7 +3351,7 @@ fn exercise_final_m12_and_m13_prof_edges() {
     // 2. `m13_abi`: `handle_m13_prof_control_op` `0x104` (`PROF_LEAVE`) `s3 == 1 | 3` module-leave guards:
     reset_m13_state();
     let prof_tmp =
-        PathBuf::from("/tmp").join(format!("cob-gap-prof-leave-{}.csv", std::process::id()));
+        std::env::temp_dir().join(format!("cob-gap-prof-leave-{}.csv", std::process::id()));
     let prof_tmp_s = prof_tmp.to_string_lossy().into_owned();
     init_runtime_with_env_overrides(
         &["prog"],

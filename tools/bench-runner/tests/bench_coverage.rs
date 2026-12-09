@@ -1367,7 +1367,7 @@ fn exercise_probe_and_hyperfine_failures(
     // Missing and corrupt hyperfine JSON export
     let miss_json_fs = InMemoryBenchmarkFs::new();
     seed_four_way_vfs(&miss_json_fs);
-    miss_json_fs.inject_fault(Path::new("/work/bench_01/compile_cobc_o2.json"));
+    miss_json_fs.inject_fault(Path::new("/work/bench_01/slot_cobc/compile_cobc_o2.json"));
     push_four_way_responses(&runner, b"42\n", b"42\n", b"42\n", b"42\n", 1);
     check(
         run_benchmark_suite(base, env, &miss_json_fs, &runner).is_err(),
@@ -1857,6 +1857,37 @@ fn exercise_ratchet_ceiling_matrix(tol5: O3SlowdownTolerancePct) -> Result<()> {
 }
 
 /// Exercises real mock `coblang`, `cobc`, `gcobol`, and `hyperfine` shell executables across `--gcobol-mode required` and `auto`.
+/// Compiles a small C source string into `out_exe` using `cl.exe` on Windows MSVC.
+///
+/// # Arguments
+///
+/// * `work_dir` - Temporary working directory for `.c`/`.obj` scratch files.
+/// * `c_name` - Scratch C filename inside `work_dir`.
+/// * `out_exe` - Destination `.exe` path.
+/// * `c_source` - ANSI C source code.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if writing the C source or invoking `cl.exe` fails.
+#[cfg(windows)]
+fn compile_c_mock_with_msvc(
+    work_dir: &Path,
+    c_name: &str,
+    out_exe: &Path,
+    c_source: &str,
+) -> Result<()> {
+    let c_path = work_dir.join(c_name);
+    std::fs::write(&c_path, c_source)?;
+    let status = Command::new("cl.exe")
+        .current_dir(work_dir)
+        .args(["/nologo", "/MD"])
+        .arg(&c_path)
+        .arg(format!("/Fe:{}", out_exe.display()))
+        .status()?;
+    check(status.success(), "compiled mock binary with cl.exe")
+}
+
+/// Exercises real `StdBenchmarkProcessRunner` + `StdBenchmarkFs` with mock GNU binaries across `auto` and `required` modes.
 ///
 /// # Errors
 ///
@@ -1914,55 +1945,68 @@ printf '{\"results\":[{\"summary\":{\"time_wall_clock\":{\"median\":0.010,\"stdd
     };
     #[cfg(windows)]
     let gcobol_bin_path = {
-        let stub_c = tmp.join("mock_ok.c");
         let stub_exe = tmp.join("mock_ok.exe");
-        std::fs::write(
-            &stub_c,
+        compile_c_mock_with_msvc(
+            &tmp,
+            "mock_ok.c",
+            &stub_exe,
             "#include <stdio.h>\nint main(void) { puts(\"MOCK_OK\"); return 0; }\n",
         )?;
-        let st = Command::new("cl.exe")
-            .current_dir(&tmp)
-            .args(["/nologo", "/MD"])
-            .arg(&stub_c)
-            .arg(format!("/Fe:{}", stub_exe.display()))
-            .status()?;
-        check(st.success(), "compiled mock_ok.exe with cl.exe")?;
-        let compiler_cmd = format!(
-            "@echo off\r\n\
-if \"%~1\"==\"--version\" (\r\n\
-  echo %~n0 1.2.3\r\n\
-  exit /b 0\r\n\
-)\r\n\
-set \"OUT=\"\r\n\
-:loop\r\n\
-if \"%~1\"==\"\" goto done\r\n\
-if \"%~1\"==\"-o\" (\r\n\
-  shift\r\n\
-  set \"OUT=%~1\"\r\n\
-)\r\n\
-shift\r\n\
-goto loop\r\n\
-:done\r\n\
-copy /Y \"{}\" \"%OUT%\" >NUL\r\n",
-            stub_exe.display()
-        );
-        let hf_cmd = "@echo off\r\n\
-set \"JSON=\"\r\n\
-:hloop\r\n\
-if \"%~1\"==\"\" goto hdone\r\n\
-if \"%~1\"==\"--export-json\" (\r\n\
-  shift\r\n\
-  set \"JSON=%~1\"\r\n\
-)\r\n\
-shift\r\n\
-goto hloop\r\n\
-:hdone\r\n\
->\"%JSON%\" echo {\"results\":[{\"summary\":{\"time_wall_clock\":{\"median\":0.010,\"stddev\":0.001},\"memory_peak_resident\":{\"median\":2097152.0}}}]}\r\n";
-        for name in ["coblang.cmd", "cobc.cmd", "gcobol.cmd"] {
-            std::fs::write(bin_dir.join(name), &compiler_cmd)?;
-        }
-        std::fs::write(bin_dir.join("hyperfine.cmd"), hf_cmd)?;
-        bin_dir.join("gcobol.cmd")
+        let stub_posix = stub_exe.to_string_lossy().replace('\\', "/");
+        let comp_exe = bin_dir.join("coblang.exe");
+        compile_c_mock_with_msvc(
+            &tmp,
+            "mock_compiler.c",
+            &comp_exe,
+            &format!(
+                "#include <stdio.h>\n\
+                 #include <string.h>\n\
+                 int main(int argc, char **argv) {{\n\
+                     char *out_path = NULL;\n\
+                     int i;\n\
+                     for (i = 1; i < argc; ++i) {{\n\
+                         if (strcmp(argv[i], \"--version\") == 0) {{ puts(\"mock_compiler 1.2.3\"); return 0; }}\n\
+                         if (strcmp(argv[i], \"-o\") == 0 && i + 1 < argc) {{ out_path = argv[++i]; }}\n\
+                     }}\n\
+                     if (out_path != NULL) {{\n\
+                         FILE *src = fopen(\"{stub_posix}\", \"rb\");\n\
+                         FILE *dst = fopen(out_path, \"wb\");\n\
+                         char buf[4096];\n\
+                         size_t n;\n\
+                         if (src == NULL || dst == NULL) return 1;\n\
+                         while ((n = fread(buf, 1, sizeof(buf), src)) > 0) {{ fwrite(buf, 1, n, dst); }}\n\
+                         fclose(src);\n\
+                         fclose(dst);\n\
+                     }}\n\
+                     return 0;\n\
+                 }}\n"
+            ),
+        )?;
+        std::fs::copy(&comp_exe, bin_dir.join("cobc.exe"))?;
+        std::fs::copy(&comp_exe, bin_dir.join("gcobol.exe"))?;
+
+        compile_c_mock_with_msvc(
+            &tmp,
+            "mock_hyperfine.c",
+            &bin_dir.join("hyperfine.exe"),
+            "#include <stdio.h>\n\
+             #include <string.h>\n\
+             int main(int argc, char **argv) {\n\
+                 char *jf = NULL;\n\
+                 int i;\n\
+                 for (i = 1; i + 1 < argc; ++i) {\n\
+                     if (strcmp(argv[i], \"--export-json\") == 0) { jf = argv[++i]; }\n\
+                 }\n\
+                 if (jf != NULL) {\n\
+                     FILE *f = fopen(jf, \"wb\");\n\
+                     if (f == NULL) return 1;\n\
+                     fputs(\"{\\\"results\\\":[{\\\"summary\\\":{\\\"time_wall_clock\\\":{\\\"median\\\":0.010,\\\"stddev\\\":0.001},\\\"memory_peak_resident\\\":{\\\"median\\\":2097152.0}}}]}\\n\", f);\n\
+                     fclose(f);\n\
+                 }\n\
+                 return 0;\n\
+             }\n",
+        )?;
+        bin_dir.join("gcobol.exe")
     };
 
     let sys_path = std::env::var("PATH").unwrap_or_default();
@@ -2331,6 +2375,10 @@ fn exercise_oracle_env_isolation_and_overrides() -> Result<()> {
                 String::from("C:\\msys\\cfg"),
             ),
             (
+                String::from("COB_LIBS"),
+                String::from("-LC:/msys/lib -lcob"),
+            ),
+            (
                 String::from("GCOBOL_EXTRA_PATH"),
                 String::from("/opt/gcobol/bin"),
             ),
@@ -2415,6 +2463,7 @@ fn exercise_oracle_subprocess_env_matrix(env_full: &ToolSearchEnv) -> Result<()>
             .iter()
             .any(|(k, v)| k == "PATH" && v == "C:\\msys\\bin;C:\\VC\\bin")
             && cobc_win.iter().any(|(k, _)| k == "COB_CONFIG_DIR")
+            && cobc_win.iter().any(|(k, _)| k == "COB_LIBS")
             && cobc_empty
                 .iter()
                 .any(|(k, v)| k == "PATH" && v == "C:\\msys\\bin")

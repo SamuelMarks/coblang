@@ -72,6 +72,32 @@ fn resolve_windows_command_target(spec: &CommandSpec<'_>) -> (std::path::PathBuf
     }
 }
 
+/// Applies `spec_env` to `cmd` on Windows while appending any resolved POSIX shell directory
+/// (`C:\Program Files\Git\usr\bin`) to the end of `PATH` so `/usr/bin` utilities resolve under
+/// PowerShell CI without shadowing Visual Studio's PE/COFF `link.exe`.
+///
+/// # Arguments
+///
+/// * `cmd` - Target `Command` builder.
+/// * `eff_prog` - Effective executable resolved by [`resolve_windows_command_target`].
+/// * `spec_env` - Explicit `(KEY, VALUE)` environment overrides from [`CommandSpec`].
+#[cfg(windows)]
+fn apply_windows_command_env(cmd: &mut Command, eff_prog: &Path, spec_env: &[(String, String)]) {
+    let mut explicit_path: Option<&str> = None;
+    for (k, v) in spec_env {
+        cmd.env(k, v);
+        if k.eq_ignore_ascii_case("PATH") {
+            explicit_path = Some(v.as_str());
+        }
+    }
+    let ambient = std::env::var("PATH").unwrap_or_default();
+    let base_path = explicit_path.unwrap_or(ambient.as_str());
+    cmd.env(
+        "PATH",
+        crate::shell_driver::append_windows_posix_shell_dir_to_path(eff_prog, base_path),
+    );
+}
+
 /// Returns the default host C compiler executable name (`"cl.exe"` on Windows MSVC, `"clang"` on Unix).
 #[must_use]
 pub fn default_host_c_compiler() -> std::path::PathBuf {
@@ -118,6 +144,9 @@ pub fn run_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure_isolated_command(&mut cmd);
+    #[cfg(windows)]
+    apply_windows_command_env(&mut cmd, &eff_prog, spec.env);
+    #[cfg(not(windows))]
     for (k, v) in spec.env {
         cmd.env(k, v);
     }
@@ -776,6 +805,9 @@ fn run_pty_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
         .env("TERM", "xterm-256color")
         .env("COBLANG_FAST_SLEEP", "1");
     configure_isolated_command(&mut cmd);
+    #[cfg(windows)]
+    apply_windows_command_env(&mut cmd, &eff_prog, spec.env);
+    #[cfg(not(windows))]
     for (k, v) in spec.env {
         cmd.env(k, v);
     }

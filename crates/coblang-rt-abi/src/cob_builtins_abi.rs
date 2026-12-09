@@ -90,8 +90,11 @@ pub unsafe extern "C" fn SYSTEM(cmd: *const u8) -> i32 {
     };
     #[cfg(windows)]
     let mut child = {
+        use std::os::windows::process::CommandExt as _;
+
         let mut c = Command::new("cmd");
-        c.args(["/C", &command_str]);
+        c.args(["/D", "/S", "/C"])
+            .raw_arg(format!("\"{command_str}\""));
         c
     };
     #[cfg(not(windows))]

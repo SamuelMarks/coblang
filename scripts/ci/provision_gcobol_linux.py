@@ -304,6 +304,8 @@ def build_gcc_cobol_from_source(prefix: pathlib.Path, runner: CommandRunner) -> 
         ex = runner(["tar", "-xf", str(tar_path), "-C", str(tmp_dir)])
         if ex.returncode != 0:
             raise RuntimeError(f"extracting GCC tarball failed: {ex.stderr.strip()}")
+        if tar_path.is_file():
+            tar_path.unlink()
 
         src_dir = tmp_dir / f"gcc-{GCC_RELEASE_VERSION}"
         bld_dir = tmp_dir / "build"
@@ -315,7 +317,7 @@ def build_gcc_cobol_from_source(prefix: pathlib.Path, runner: CommandRunner) -> 
                 "sh",
                 "-c",
                 (
-                    f'cd "{bld_dir}" && "{src_dir}/configure" '
+                    f'cd "{bld_dir}" && CFLAGS="-O2 -g0" CXXFLAGS="-O2 -g0" "{src_dir}/configure" '
                     f'--prefix="{prefix}" '
                     "--enable-languages=c,c++,cobol "
                     "--disable-multilib "

@@ -294,6 +294,18 @@ fn cross_target_windows_msvc_coff_and_thinlto_driver_e2e() -> Result<()> {
         )?;
         assert_eq!(dbg_exe_code, CobolExitCode::SUCCESS);
         assert!(dir.join("winprog_dbg.pdb").is_file());
+
+        out.clear();
+        let job_exe_code = execute_compiler_driver_typed(
+            DriverFlavor::Cobc,
+            &svec(&["-x", "-j", "-o", "winprog_job.exe", "winprog.cob"]),
+            &host_env,
+            &dir,
+            &mut out,
+            &mut err,
+        )?;
+        assert_eq!(job_exe_code, CobolExitCode::SUCCESS);
+        assert!(String::from_utf8_lossy(&out).contains("MSVC_DRIVER_OK"));
     }
 
     let _ = fs::remove_dir_all(&dir);

@@ -615,7 +615,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/gnucobol-msys2-${{ matrix.msvc_arch }}
-          key: win-gnucobol-${{ matrix.msvc_arch }}-v2-${{ hashFiles('scripts/ci/provision_gnucobol_windows.py') }}
+          key: win-gnucobol-${{ matrix.msvc_arch }}-v3-${{ hashFiles('scripts/ci/provision_gnucobol_windows.py') }}
 
       - name: Provision isolated GnuCOBOL (`cobc.exe`) bundle (Windows)
         if: runner.os == 'Windows'

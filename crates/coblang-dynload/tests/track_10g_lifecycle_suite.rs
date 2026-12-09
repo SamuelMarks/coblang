@@ -2609,7 +2609,10 @@ fn run_strict_100_branch_closure_part1(tmp_dir: &std::path::Path) {
         std::env::remove_var("COB_PROF_ENABLE");
         assert_eq!(cob_tidy_c_abi(), 0);
         std::env::set_var("COB_PROF_ENABLE", "1");
-        std::env::set_var("COB_PROF_FILE", "/");
+        let missing_prof_csv = std::env::temp_dir()
+            .join("coblang_10g_nonexistent_prof_dir")
+            .join("unwritable_prof.csv");
+        std::env::set_var("COB_PROF_FILE", &missing_prof_csv);
         assert_eq!(cob_tidy_c_abi(), 0);
         std::env::remove_var("COB_PROF_ENABLE");
         std::env::remove_var("COB_PROF_FILE");

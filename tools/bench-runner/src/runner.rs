@@ -521,6 +521,7 @@ pub fn build_oracle_subprocess_env_for_os(
                 "COB_LIBRARY_PATH",
                 "COB_CFLAGS",
                 "COB_LDFLAGS",
+                "COB_LIBS",
                 "COB_CC",
             ] {
                 if let Some(val) = env.get_env_for_os(cob_key, host_os) {

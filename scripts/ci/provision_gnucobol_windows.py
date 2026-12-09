@@ -224,6 +224,8 @@ def inspect_cobc_tree(tree_root: pathlib.Path) -> ResolvedWindowsCobc | None:
         cobc_exe.is_file() and (cfg_dir / "default.conf").is_file() and lib_dir.is_dir()
     ):
         return None
+    if (bin_dir / "gcc.exe").is_file() and not (tree_root / "libexec").is_dir():
+        return None
     cc_bin: pathlib.Path | None = None
     for cc_name in ("gcc.exe", "clang.exe"):
         cand_cc = bin_dir / cc_name
@@ -247,6 +249,9 @@ def install_msys2_profile(
 ) -> bool:
     """Installs `profile.gnucobol_pkg` and `profile.toolchain_pkg` via MSYS2 `pacman.exe -Sy`.
 
+    Refreshes `msys2-keyring` first on pre-installed Windows runner images so rotated package
+    signing keys never abort `pacman`.
+
     Args:
         msys2_root: Root directory of MSYS2 (`C:/msys64`).
         profile: Target `Msys2SubsystemProfile`.
@@ -258,6 +263,7 @@ def install_msys2_profile(
     pacman_exe = msys2_root / "usr" / "bin" / "pacman.exe"
     if not pacman_exe.is_file():
         return False
+    runner([str(pacman_exe), "-Sy", "--needed", "--noconfirm", "msys2-keyring"])
     proc = runner(
         [
             str(pacman_exe),
@@ -269,6 +275,12 @@ def install_msys2_profile(
         ]
     )
     if proc.returncode != 0:
+        err_msg = (proc.stderr or proc.stdout).strip()
+        if err_msg:
+            print(
+                f"provision_gnucobol_windows.py: pacman ({profile.arch}) failed: {err_msg}",
+                file=sys.stderr,
+            )
         return False
     return inspect_cobc_tree(msys2_root / profile.subsystem_subdir) is not None
 
@@ -276,7 +288,10 @@ def install_msys2_profile(
 def sync_bundle_cache(
     src_tree: pathlib.Path, bundle_dir: pathlib.Path
 ) -> ResolvedWindowsCobc:
-    """Copies `bin/`, `lib/`, `include/`, and `share/` from `src_tree` into `bundle_dir` for CI caching.
+    """Copies the full MSYS2 subsystem (`bin`, `lib`, `libexec`, `<triple>`, `include`, `share`, `etc`) into `bundle_dir`.
+
+    Preserving `libexec/` (`cc1.exe`, `collect2.exe`) and `<triple>/` (`ld.exe`, `lib/ldscripts`)
+    ensures `cobc.exe`'s companion `gcc.exe`/`clang.exe` driver works identically after relocation.
 
     Args:
         src_tree: Source MSYS2 subsystem directory (e.g. `C:/msys64/ucrt64`).
@@ -289,17 +304,29 @@ def sync_bundle_cache(
         RuntimeError: If the synced `bundle_dir` fails `inspect_cobc_tree` validation.
     """
     bundle_dir.mkdir(parents=True, exist_ok=True)
-    for sub in ("bin", "lib", "include", "share"):
-        s_sub = src_tree / sub
-        if s_sub.is_dir():
-            d_sub = bundle_dir / sub
-            if d_sub.exists():
+    src_entries = sorted(src_tree.iterdir()) if src_tree.is_dir() else []
+    src_names = {entry.name for entry in src_entries}
+    for stale in sorted(bundle_dir.iterdir()):
+        if stale.name not in src_names:
+            if stale.is_dir() and not stale.is_symlink():
+                shutil.rmtree(stale)
+            else:
+                stale.unlink()
+    for s_sub in src_entries:
+        d_sub = bundle_dir / s_sub.name
+        if d_sub.exists():
+            if d_sub.is_dir() and not d_sub.is_symlink():
                 shutil.rmtree(d_sub)
+            else:
+                d_sub.unlink()
+        if s_sub.is_dir():
             shutil.copytree(s_sub, d_sub, symlinks=False)
+        elif s_sub.is_file():
+            shutil.copy2(s_sub, d_sub)
     verified = inspect_cobc_tree(bundle_dir)
     if verified is None:
         raise RuntimeError(
-            f"synced bundle `{bundle_dir}` is missing cobc.exe or default.conf"
+            f"synced bundle `{bundle_dir}` is missing cobc.exe, libexec/, or default.conf"
         )
     return verified
 
@@ -324,6 +351,7 @@ def export_isolated_cobc_env(
         f"COB_LIBRARY_PATH={resolved.lib_dir}",
         f"COB_CFLAGS=-I{resolved.include_dir.as_posix()}",
         f"COB_LDFLAGS=-L{resolved.lib_dir.as_posix()}",
+        f"COB_LIBS=-L{resolved.lib_dir.as_posix()} -lcob",
     ]
     if resolved.c_compiler_bin is not None:
         lines.append(f"COB_CC={resolved.c_compiler_bin.as_posix()}")
@@ -448,7 +476,10 @@ def _seed_fake_cobc_tree(tree: pathlib.Path, with_copy: bool = True) -> None:
     (tree / "share" / "gnucobol" / "config").mkdir(parents=True, exist_ok=True)
     if with_copy:
         (tree / "include").mkdir(parents=True, exist_ok=True)
+        (tree / "libexec").mkdir(parents=True, exist_ok=True)
+        (tree / "x86_64-w64-mingw32" / "bin").mkdir(parents=True, exist_ok=True)
         (tree / "bin" / "gcc.exe").write_bytes(b"MZ")
+        (tree / "libexec" / "cc1.exe").write_bytes(b"MZ")
         (tree / "share" / "gnucobol" / "copy").mkdir(parents=True, exist_ok=True)
     (tree / "bin" / "cobc.exe").write_bytes(b"MZ")
     (tree / "share" / "gnucobol" / "config" / "default.conf").write_text(
@@ -485,20 +516,32 @@ def run_self_test() -> int:
         env_text = gh_env.read_text(encoding="utf-8")
         assert "COBC_EXTRA_PATH=" in env_text
         assert "COB_CFLAGS=-I" in env_text and "COB_LDFLAGS=-L" in env_text
+        assert "COB_LIBS=-L" in env_text
 
-        # 2. Pacman install on ARM64 falling back to UCRT64 x64 + syncing bundle cache.
+        # Incomplete `gcc.exe` tree lacking `libexec/` is rejected by `inspect_cobc_tree`.
+        incomplete_gcc = tmp / "incomplete_gcc"
+        _seed_fake_cobc_tree(incomplete_gcc, with_copy=False)
+        (incomplete_gcc / "bin" / "gcc.exe").write_bytes(b"MZ")
+        assert inspect_cobc_tree(incomplete_gcc) is None
+
+        # 2. Pacman install on ARM64 falling back to UCRT64 x64 + syncing full bundle cache.
         msys = tmp / "msys64"
         (msys / "usr" / "bin").mkdir(parents=True)
         (msys / "usr" / "bin" / "pacman.exe").write_bytes(b"MZ")
         synced_cache = tmp / "synced_cache"
         (synced_cache / "bin").mkdir(parents=True)
+        (synced_cache / "stale_dir").mkdir(parents=True)
+        (synced_cache / "stale_root.txt").write_text("old", encoding="utf-8")
         (synced_cache / "bin" / "stale.txt").write_text("old", encoding="utf-8")
 
         def pacman_x64_only(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
             assert "-Sy" in cmd
+            if cmd[-1] == "msys2-keyring":
+                return subprocess.CompletedProcess(list(cmd), 0, "keyring ok", "")
             if any("clang-aarch64" in tok for tok in cmd):
                 return subprocess.CompletedProcess(list(cmd), 1, "", "mirror 404")
             _seed_fake_cobc_tree(msys / "ucrt64", with_copy=True)
+            (msys / "ucrt64" / "root_marker.txt").write_text("ok", encoding="utf-8")
             return subprocess.CompletedProcess(list(cmd), 0, "installed", "")
 
         gh_env_arm = tmp / "github_arm.env"
@@ -506,6 +549,11 @@ def run_self_test() -> int:
         res_arm = provision_windows_gnucobol(spec_arm, pacman_x64_only)
         assert (
             res_arm.cobc_bin.is_file()
+            and (synced_cache / "libexec" / "cc1.exe").is_file()
+            and (synced_cache / "x86_64-w64-mingw32" / "bin").is_dir()
+            and (synced_cache / "root_marker.txt").is_file()
+            and not (synced_cache / "stale_dir").exists()
+            and not (synced_cache / "stale_root.txt").exists()
             and not (synced_cache / "bin" / "stale.txt").exists()
         )
         assert "COB_CC=" in gh_env_arm.read_text(encoding="utf-8")
@@ -530,7 +578,7 @@ def run_self_test() -> int:
                 (extracted / "usr" / "bin" / "pacman.exe").write_bytes(b"MZ")
                 (extracted / "usr" / "bin" / "bash.exe").write_bytes(b"MZ")
                 return subprocess.CompletedProcess(list(cmd), 0, "", "")
-            if cmd[0].endswith("pacman.exe"):
+            if cmd[0].endswith("pacman.exe") and cmd[-1] != "msys2-keyring":
                 _seed_fake_cobc_tree(custom_msys / "ucrt64", with_copy=True)
             return subprocess.CompletedProcess(list(cmd), 0, "", "")
 

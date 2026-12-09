@@ -1305,7 +1305,19 @@ fn exercise_cobcrun_path_fallback(ext_cfg: &RunnerConfig) -> Result<()> {
     let cr_env = {
         let cr_dir = ext_cfg.sandbox_root.join("mock_cr_path_bin");
         std::fs::create_dir_all(&cr_dir)?;
-        std::fs::write(cr_dir.join("cobcrun.cmd"), "@echo cobcrun mock 1.0\r\n")?;
+        let cr_c = cr_dir.join("cobcrun_mock.c");
+        let cr_exe = cr_dir.join("cobcrun.exe");
+        std::fs::write(
+            &cr_c,
+            "#include <stdio.h>\nint main(void) { puts(\"cobcrun mock 1.0\"); return 0; }\n",
+        )?;
+        let st = Command::new("cl.exe")
+            .current_dir(&cr_dir)
+            .args(["/nologo", "/MD"])
+            .arg(&cr_c)
+            .arg(format!("/Fe:{}", cr_exe.display()))
+            .status()?;
+        assert!(st.success());
         let base_path = std::env::var("PATH").unwrap_or_default();
         vec![(
             String::from("PATH"),
@@ -1549,6 +1561,10 @@ fn ratchet_cli_lit_and_binary_coverage() -> Result<()> {
 fn exercise_cli_parser_errors() -> Result<()> {
     let s = |xs: &[&str]| -> Vec<String> { xs.iter().map(|x| String::from(*x)).collect() };
     assert_eq!(parse_runner_cli(&s(&["--help"]))?, RunnerCommand::Help);
+    assert!(matches!(
+        resolve_oracle_backend(Some("cobc"))?,
+        CompilerBackend::External { .. }
+    ));
     assert!(matches!(
         resolve_oracle_backend(Some("gcobol"))?,
         CompilerBackend::External { .. }
@@ -2351,6 +2367,28 @@ fn engine_shell_redirection_branches_coverage() -> Result<()> {
     Ok(())
 }
 
+/// Compiles a small C mock source into `<dir>/<stem>.exe` via `cl.exe` on Windows MSVC.
+///
+/// # Arguments
+///
+/// * `dir` - Temporary working directory.
+/// * `stem` - Executable filename stem without extension.
+/// * `c_source` - ANSI C source code.
+#[cfg(windows)]
+fn compile_windows_mock_exe(dir: &Path, stem: &str, c_source: &str) -> Result<PathBuf> {
+    let c_path = dir.join(format!("{stem}.c"));
+    let exe_path = dir.join(format!("{stem}.exe"));
+    std::fs::write(&c_path, c_source)?;
+    let status = Command::new("cl.exe")
+        .current_dir(dir)
+        .args(["/nologo", "/MD"])
+        .arg(&c_path)
+        .arg(format!("/Fe:{}", exe_path.display()))
+        .status()?;
+    assert!(status.success());
+    Ok(exe_path)
+}
+
 /// Writes mock `fake_compiler` and `fake_hyperfine` executables inside `tmp` for `coblang-test benchmark`.
 ///
 /// # Arguments
@@ -2376,34 +2414,60 @@ fn write_mock_bench_subcommand_tools(tmp: &Path) -> Result<(PathBuf, PathBuf)> {
     }
     #[cfg(windows)]
     {
-        let stub_c = tmp.join("bench_stub.c");
-        let stub_exe = tmp.join("bench_stub.exe");
-        std::fs::write(
-            &stub_c,
+        let stub_exe = compile_windows_mock_exe(
+            tmp,
+            "bench_stub",
             "#include <stdio.h>\nint main(void) { puts(\"OK\"); return 0; }\n",
         )?;
-        let st = std::process::Command::new("cl.exe")
-            .current_dir(tmp)
-            .args(["/nologo", "/MD"])
-            .arg(&stub_c)
-            .arg(format!("/Fe:{}", stub_exe.display()))
-            .status()?;
-        assert!(st.success());
-
-        let fc = tmp.join("fake_compiler.cmd");
-        std::fs::write(
-            &fc,
-            format!(
-                "@echo off\r\nif \"%~1\"==\"--version\" (\r\n  echo fake 1.0.0\r\n  exit /b 0\r\n)\r\nset \"OUT=\"\r\n:loop\r\nif \"%~1\"==\"\" goto done\r\nif \"%~1\"==\"-o\" (\r\n  shift\r\n  set \"OUT=%~1\"\r\n)\r\nshift\r\ngoto loop\r\n:done\r\ncopy /Y \"{}\" \"%OUT%\" >NUL\r\n",
-                stub_exe.display()
+        let stub_posix = stub_exe.to_string_lossy().replace('\\', "/");
+        let fake_compiler_exe = compile_windows_mock_exe(
+            tmp,
+            "fake_compiler",
+            &format!(
+                "#include <stdio.h>\n\
+                 #include <string.h>\n\
+                 int main(int argc, char **argv) {{\n\
+                     char *out_path = NULL;\n\
+                     int i;\n\
+                     for (i = 1; i < argc; ++i) {{\n\
+                         if (strcmp(argv[i], \"--version\") == 0) {{ puts(\"fake 1.0.0\"); return 0; }}\n\
+                         if (strcmp(argv[i], \"-o\") == 0 && i + 1 < argc) {{ out_path = argv[++i]; }}\n\
+                     }}\n\
+                     if (out_path != NULL) {{\n\
+                         FILE *src = fopen(\"{stub_posix}\", \"rb\");\n\
+                         FILE *dst = fopen(out_path, \"wb\");\n\
+                         char buf[4096];\n\
+                         size_t n;\n\
+                         if (src == NULL || dst == NULL) return 1;\n\
+                         while ((n = fread(buf, 1, sizeof(buf), src)) > 0) {{ fwrite(buf, 1, n, dst); }}\n\
+                         fclose(src);\n\
+                         fclose(dst);\n\
+                     }}\n\
+                     return 0;\n\
+                 }}\n"
             ),
         )?;
-        let fh = tmp.join("fake_hyperfine.cmd");
-        std::fs::write(
-            &fh,
-            "@echo off\r\nset \"JF=\"\r\n:hloop\r\nif \"%~1\"==\"\" goto hdone\r\nif \"%~1\"==\"--export-json\" (\r\n  shift\r\n  set \"JF=%~1\"\r\n)\r\nshift\r\ngoto hloop\r\n:hdone\r\n>\"%JF%\" echo {\"results\":[{\"median\":0.005,\"stddev\":0.001,\"memory_bytes\":1048576}]}\r\n",
+        let fake_hyperfine_exe = compile_windows_mock_exe(
+            tmp,
+            "fake_hyperfine",
+            "#include <stdio.h>\n\
+             #include <string.h>\n\
+             int main(int argc, char **argv) {\n\
+                 char *jf = NULL;\n\
+                 int i;\n\
+                 for (i = 1; i + 1 < argc; ++i) {\n\
+                     if (strcmp(argv[i], \"--export-json\") == 0) { jf = argv[++i]; }\n\
+                 }\n\
+                 if (jf != NULL) {\n\
+                     FILE *f = fopen(jf, \"wb\");\n\
+                     if (f == NULL) return 1;\n\
+                     fputs(\"{\\\"results\\\":[{\\\"median\\\":0.005,\\\"stddev\\\":0.001,\\\"memory_bytes\\\":1048576}]}\\n\", f);\n\
+                     fclose(f);\n\
+                 }\n\
+                 return 0;\n\
+             }\n",
         )?;
-        Ok((fc, fh))
+        Ok((fake_compiler_exe, fake_hyperfine_exe))
     }
 }
 
@@ -2766,8 +2830,51 @@ fn windows_shell_driver_staging_and_env_helpers() -> Result<()> {
 fn verify_cross_os_shell_and_run_env_helpers(sb_dir: &Path, rt_dir: &Path) {
     use coblang_common::TargetOsFamily;
     use coblang_test_runner::shell_driver::{
-        build_sandbox_env_for_os, build_shell_preamble_for_os, resolve_posix_shell_from,
+        append_windows_posix_shell_dir_to_path, build_sandbox_env_for_os,
+        build_shell_preamble_for_os, resolve_posix_shell_from,
     };
+
+    assert_eq!(
+        append_windows_posix_shell_dir_to_path(
+            Path::new(r"C:\Program Files\Git\usr\bin\sh.exe"),
+            "C:\\VC"
+        ),
+        r"C:\VC;C:\Program Files\Git\usr\bin"
+    );
+    assert_eq!(
+        append_windows_posix_shell_dir_to_path(
+            Path::new(r"C:\Program Files\Git\usr\bin\sh.exe"),
+            ""
+        ),
+        r"C:\Program Files\Git\usr\bin"
+    );
+    assert_eq!(
+        append_windows_posix_shell_dir_to_path(
+            Path::new(r"C:\Program Files\Git\usr\bin\bash.exe"),
+            "C:\\VC"
+        ),
+        r"C:\VC;C:\Program Files\Git\usr\bin"
+    );
+    assert_eq!(
+        append_windows_posix_shell_dir_to_path(Path::new("/usr/bin/sh"), "C:\\VC"),
+        "C:\\VC;/usr/bin"
+    );
+    assert_eq!(
+        append_windows_posix_shell_dir_to_path(Path::new("/usr/bin/bash"), "C:\\VC"),
+        "C:\\VC;/usr/bin"
+    );
+    assert_eq!(
+        append_windows_posix_shell_dir_to_path(Path::new("/sh"), "C:\\VC"),
+        "C:\\VC"
+    );
+    assert_eq!(
+        append_windows_posix_shell_dir_to_path(Path::new(r"C:\VC\cl.exe"), "C:\\VC"),
+        "C:\\VC"
+    );
+    assert_eq!(
+        append_windows_posix_shell_dir_to_path(Path::new("sh.exe"), "C:\\VC"),
+        "C:\\VC"
+    );
 
     assert_eq!(
         resolve_posix_shell_from(None, None, TargetOsFamily::Linux, &|_| false),

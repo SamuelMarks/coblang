@@ -288,8 +288,13 @@ fn cli_features_expansion_and_copybook_msg_branches() -> Result<()> {
     std::fs::create_dir_all(&tmp)?;
 
     let mut sm = SourceMap::new();
+    let abs_main_path = tmp
+        .join("abs_virtual")
+        .join("main.cob")
+        .to_string_lossy()
+        .into_owned();
     let f_main = sm.add_file(
-        String::from("/abs_virtual/main.cob"),
+        abs_main_path,
         format!(
             "       COPY 'A.CPY'.{LF}       COPY 'B.CPY' OF {DQ}{DQ}.{LF}       COPY 'C.CPY' IN{LF}"
         ),
@@ -715,10 +720,9 @@ fn runtime_conf_and_cli_features_final_micro_branches() -> Result<()> {
         mk("A", PpTokenKind::Word),
         mk("B", PpTokenKind::Word),
     ];
-    let p_miss_abs = parse_driver_args(
-        DriverFlavor::Cobc,
-        &svec(&["--include=/no_such_abs_10b.h", "a.cob"]),
-    )?;
+    let miss_abs_inc = format!("--include={}", tmp.join("no_such_abs_10b.h").display());
+    let p_miss_abs =
+        parse_driver_args(DriverFlavor::Cobc, &svec(&[miss_abs_inc.as_str(), "a.cob"]))?;
     assert!(!validate_c_include_headers(
         &p_miss_abs,
         &toks,

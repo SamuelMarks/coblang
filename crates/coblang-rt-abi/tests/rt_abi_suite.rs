@@ -1345,7 +1345,12 @@ fn m11_heap_based_entry_and_external_abi_coverage() {
 
         assert!(coblang_rt_resolve_entry(np, 1).is_null());
         assert!(coblang_rt_resolve_entry(b"no_such_entry_xyz".as_ptr(), 17).is_null());
-        assert!(!coblang_rt_resolve_entry(b"getpid".as_ptr(), 6).is_null());
+        let host_proc_sym: &[u8] = if cfg!(windows) {
+            b"GetCurrentProcessId"
+        } else {
+            b"getpid"
+        };
+        assert!(!coblang_rt_resolve_entry(host_proc_sym.as_ptr(), host_proc_sym.len()).is_null());
 
         assert!(coblang_rt_resolve_external(np, 1, 8, np, 0).is_null());
         assert!(coblang_rt_resolve_external(b"E1".as_ptr(), 2, 8, np, 1).is_null());

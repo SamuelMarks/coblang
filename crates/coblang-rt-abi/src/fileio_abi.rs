@@ -4148,7 +4148,7 @@ fn open_standard_stream_target(
     }
 }
 
-/// Builds a cross-platform shell `Command` (`cmd.exe /C` on Windows, `sh -c` on Unix) for pipe `ASSIGN`s.
+/// Builds a cross-platform shell `Command` (`cmd.exe /D /S /C "<command>"` on Windows, `sh -c` on Unix) for pipe `ASSIGN`s.
 ///
 /// # Arguments
 ///
@@ -4156,8 +4156,11 @@ fn open_standard_stream_target(
 fn build_pipe_shell_command(command: &str) -> Command {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt as _;
+
         let mut cmd = Command::new("cmd");
-        cmd.args(["/C", command]);
+        cmd.args(["/D", "/S", "/C"])
+            .raw_arg(format!("\"{command}\""));
         cmd
     }
     #[cfg(not(windows))]
