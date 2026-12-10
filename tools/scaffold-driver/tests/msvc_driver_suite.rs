@@ -231,6 +231,8 @@ const WINPROG_COBOL_SRC: &str = concat!(
 /// Propagates driver compilation or I/O errors.
 #[cfg(windows)]
 fn verify_native_windows_msvc_link_and_job_exec(dir: &Path) -> Result<()> {
+    use coblang_scaffold_driver::execute_compiler_driver;
+
     let mut out = Vec::new();
     let mut err = Vec::new();
     let host_env = [
@@ -275,14 +277,54 @@ fn verify_native_windows_msvc_link_and_job_exec(dir: &Path) -> Result<()> {
     assert_eq!(default_exe_code, CobolExitCode::SUCCESS);
     assert!(dir.join("winprog.exe").is_file());
 
-    // Companion `.s` read error, unsupported target arch errors, and Win32 `CreateProcessW` overlong `cl.exe` command error.
+    // Un-annotated companion C function linked into `.exe` at `-O2` (`/OPT:REF`) resolved via `CALL` (`GetProcAddress`).
     fs::write(
         dir.join("tiny_helper.c"),
-        "int tiny_fn(void) { return 0; }\n",
+        "int tiny_fn(void) { return 7; }\n",
     )?;
+    fs::write(
+        dir.join("call_c.cob"),
+        concat!(
+            "IDENTIFICATION DIVISION.\n",
+            "PROGRAM-ID. CALLC.\n",
+            "DATA DIVISION.\n",
+            "WORKING-STORAGE SECTION.\n",
+            "01 WS-RC  PIC S9(4) COMP-5 VALUE 0.\n",
+            "01 WS-OUT PIC 9(4) VALUE 0.\n",
+            "PROCEDURE DIVISION.\n",
+            "    CALL STATIC \"tiny_fn\" RETURNING WS-RC.\n",
+            "    MOVE WS-RC TO WS-OUT.\n",
+            "    DISPLAY \"C_RC=\" WS-OUT.\n",
+            "    STOP RUN 0.\n",
+        ),
+    )?;
+    out.clear();
+    let call_c_code = execute_compiler_driver_typed(
+        DriverFlavor::Cobc,
+        &svec(&[
+            "-x",
+            "-free",
+            "-O2",
+            "-j",
+            "-o",
+            "call_c.exe",
+            "call_c.cob",
+            "tiny_helper.c",
+        ]),
+        &host_env,
+        dir,
+        &mut out,
+        &mut err,
+    )?;
+    assert_eq!(call_c_code, CobolExitCode::SUCCESS);
+    assert!(String::from_utf8_lossy(&out).contains("C_RC=0007"));
+
+    // Companion `.s` UTF-8 read error, missing input error, unsupported target arch errors, and Win32 `CreateProcessW` overlong `cl.exe` command error.
+    fs::write(dir.join("invalid_utf8_asm.s"), [0xFF_u8, 0xFE_u8])?;
     let overlong_define = format!("-DOVERLONG={}", "a".repeat(40_000));
     for failing_args in [
         svec(&["-c", "nonexistent_missing_asm.s"]),
+        svec(&["-c", "invalid_utf8_asm.s"]),
         svec(&["-c", "--target=i686-pc-windows-msvc", "tiny_helper.c"]),
         svec(&["-c", "-A", &overlong_define, "tiny_helper.c"]),
         svec(&[
@@ -293,15 +335,15 @@ fn verify_native_windows_msvc_link_and_job_exec(dir: &Path) -> Result<()> {
             "bad_arch.exe",
         ]),
     ] {
-        let fail_code = execute_compiler_driver_typed(
+        let fail_status = execute_compiler_driver(
             DriverFlavor::Coblang,
             &failing_args,
             &host_env,
             dir,
             &mut out,
             &mut err,
-        )?;
-        assert_ne!(fail_code, CobolExitCode::SUCCESS);
+        );
+        assert_ne!(fail_status, 0);
     }
     Ok(())
 }

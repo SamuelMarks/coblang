@@ -20,12 +20,13 @@ use crate::mlir_c::{
     MlirBlock, MlirNamedAttribute, MlirOperation, MlirOperationState, MlirRegion, MlirStringRef,
     MlirType, MlirValue, mlirOperationClone, mlirOperationCreate, mlirOperationDestroy,
     mlirOperationEqual, mlirOperationGetAttribute, mlirOperationGetAttributeByName,
-    mlirOperationGetLocation, mlirOperationGetName, mlirOperationGetNextInBlock,
-    mlirOperationGetNumAttributes, mlirOperationGetNumOperands, mlirOperationGetNumRegions,
-    mlirOperationGetNumResults, mlirOperationGetOperand, mlirOperationGetRegion,
-    mlirOperationGetResult, mlirOperationPrint, mlirOperationRemoveFromParent,
-    mlirOperationSetAttributeByName, mlirOperationStateAddAttributes,
-    mlirOperationStateAddOperands, mlirOperationStateAddOwnedRegions, mlirOperationStateAddResults,
+    mlirOperationGetBlock, mlirOperationGetLocation, mlirOperationGetName,
+    mlirOperationGetNextInBlock, mlirOperationGetNumAttributes, mlirOperationGetNumOperands,
+    mlirOperationGetNumRegions, mlirOperationGetNumResults, mlirOperationGetOperand,
+    mlirOperationGetRegion, mlirOperationGetResult, mlirOperationPrint,
+    mlirOperationRemoveFromParent, mlirOperationSetAttributeByName,
+    mlirOperationStateAddAttributes, mlirOperationStateAddOperands,
+    mlirOperationStateAddOwnedRegions, mlirOperationStateAddResults,
     mlirOperationStateAddSuccessors, mlirOperationStateEnableResultTypeInference,
     mlirOperationStateGet, mlirOperationVerify,
 };
@@ -195,10 +196,14 @@ pub trait OperationLike<'c, 'a> {
     /// Returns the next sibling operation in the enclosing block, if any.
     #[must_use]
     fn next_in_block(&self) -> Option<OperationRef<'c, 'a>> {
-        #[expect(unsafe_code, reason = "Reads `mlirOperationGetNextInBlock`.")]
-        // SAFETY: `self.to_raw()` is a valid `MlirOperation`.
+        let next_raw = raw_next_operation_in_block(self.to_raw());
+        #[expect(
+            unsafe_code,
+            reason = "Wraps nullable `MlirOperation` returned by `raw_next_operation_in_block`."
+        )]
+        // SAFETY: `next_raw` is either null or a valid sibling `MlirOperation` in the same `'a` block.
         unsafe {
-            OperationRef::from_option_raw(mlirOperationGetNextInBlock(self.to_raw()))
+            OperationRef::from_option_raw(next_raw)
         }
     }
 
@@ -617,13 +622,37 @@ impl OperationRefMut<'_, '_> {
     /// Returns the next sibling operation in the enclosing block as a mutable reference, if any.
     #[must_use]
     pub fn next_in_block_mut(&mut self) -> Option<Self> {
+        let next_raw = raw_next_operation_in_block(self.raw);
         #[expect(
             unsafe_code,
-            reason = "Reads `mlirOperationGetNextInBlock` for mutable cursor."
+            reason = "Wraps nullable `MlirOperation` returned by `raw_next_operation_in_block`."
         )]
-        // SAFETY: `self.raw` is a valid `MlirOperation` in `'a`.
+        // SAFETY: `self.raw` is uniquely borrowed in `'a`, so its sibling in `'a` is valid.
         unsafe {
-            Self::from_option_raw(mlirOperationGetNextInBlock(self.raw))
+            Self::from_option_raw(next_raw)
+        }
+    }
+}
+
+/// Returns the next sibling `MlirOperation` in `raw_op`'s parent block, or a null `MlirOperation`
+/// when `raw_op` is unparented or is the final operation in its block.
+///
+/// # Arguments
+///
+/// * `raw_op` - Valid `MlirOperation` handle.
+fn raw_next_operation_in_block(raw_op: MlirOperation) -> MlirOperation {
+    #[expect(
+        unsafe_code,
+        reason = "Queries `mlirOperationGetBlock` before `mlirOperationGetNextInBlock`."
+    )]
+    // SAFETY: `raw_op` is a valid `MlirOperation`; `mlirOperationGetBlock` returns null when unparented.
+    unsafe {
+        if mlirOperationGetBlock(raw_op).ptr.is_null() {
+            MlirOperation {
+                ptr: std::ptr::null_mut(),
+            }
+        } else {
+            mlirOperationGetNextInBlock(raw_op)
         }
     }
 }

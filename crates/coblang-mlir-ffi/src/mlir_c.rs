@@ -527,6 +527,13 @@ unsafe extern "C" {
     /// * `pos` - Zero-based region index.
     pub fn mlirOperationGetRegion(op: MlirOperation, pos: isize) -> MlirRegion;
 
+    /// Returns the parent `MlirBlock` owning `op`, or a null `MlirBlock` when `op` is unparented (`mlirOperationGetBlock`).
+    ///
+    /// # Arguments
+    ///
+    /// * `op` - Target `MlirOperation`.
+    pub fn mlirOperationGetBlock(op: MlirOperation) -> MlirBlock;
+
     /// Returns the next operation after `op` in its parent block (`mlirOperationGetNextInBlock`).
     ///
     /// # Arguments
@@ -673,6 +680,13 @@ unsafe extern "C" {
     /// * `block` - Left-hand block.
     /// * `other` - Right-hand block.
     pub fn mlirBlockEqual(block: MlirBlock, other: MlirBlock) -> bool;
+
+    /// Returns the parent `MlirRegion` enclosing `block`, or a null `MlirRegion` when `block` is unattached (`mlirBlockGetParentRegion`).
+    ///
+    /// # Arguments
+    ///
+    /// * `block` - Target `MlirBlock`.
+    pub fn mlirBlockGetParentRegion(block: MlirBlock) -> MlirRegion;
 
     /// Returns the next block after `block` in its enclosing region (`mlirBlockGetNextInRegion`).
     ///

@@ -16,9 +16,9 @@ pub use debug_info::{
     emit_debug_info_for_format, emit_dwarf_debug_info, normalize_debug_path_for_format,
 };
 pub use linker::{
-    LinkArtifactKind, LinkerInvocationSpec, MsvcLinkerSpec, format_combined_command_error,
-    has_runtime_lib, invoke_msvc_linker, invoke_system_linker, locate_runtime_lib_dir,
-    resolve_output_path,
+    LinkArtifactKind, LinkerInvocationSpec, MsvcLinkerSpec, collect_coff_object_c_exports,
+    extract_coff_defined_c_exports, format_combined_command_error, has_runtime_lib,
+    invoke_msvc_linker, invoke_system_linker, locate_runtime_lib_dir, resolve_output_path,
 };
 pub use llvm_bridge::{
     CodegenEmissionOptions, CoffSymbolBinding, CompiledObjectArtifact, OwnedLlvmModule,

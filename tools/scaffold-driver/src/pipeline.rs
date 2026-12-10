@@ -3917,7 +3917,8 @@ fn link_compiled_objects(
     link_objects: &[PathBuf],
 ) -> Result<PathBuf> {
     use coblang_codegen::{
-        HostMsvcFsProbe, MsvcLinkerSpec, discover_msvc_environment, invoke_msvc_linker,
+        HostMsvcFsProbe, MsvcLinkerSpec, collect_coff_object_c_exports, discover_msvc_environment,
+        invoke_msvc_linker,
     };
     use coblang_common::{StackReserveBytes, TargetArch};
 
@@ -3986,7 +3987,7 @@ fn link_compiled_objects(
         debug_pdb_path,
         opt_level: parsed.optimization,
         stack_reserve: StackReserveBytes::DEFAULT_8_MIB,
-        exported_symbols: Vec::new(),
+        exported_symbols: collect_coff_object_c_exports(link_objects),
     };
     invoke_msvc_linker(&spec)?;
     if kind == LinkArtifactKind::Executable {

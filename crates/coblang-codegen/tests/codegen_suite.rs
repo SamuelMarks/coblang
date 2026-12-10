@@ -1851,3 +1851,152 @@ fn msvc_sdk_path_tool_fallback_and_stale_vs_listing_coverage() -> Result<()> {
     );
     Ok(())
 }
+
+/// Appends one 18-byte COFF symbol record to `buf`.
+///
+/// # Arguments
+///
+/// * `buf` - Mutable COFF buffer receiving the 18-byte symbol entry.
+/// * `name` - Raw 8-byte COFF symbol name or `[0, 0, 0, 0, off..]` string-table pointer.
+/// * `section` - 1-based COFF section index (`0` = undefined).
+/// * `sym_type` - COFF symbol `Type` (`0x0020` = function).
+/// * `storage_class` - COFF `StorageClass` (`2` = external).
+/// * `num_aux` - Number of trailing 18-byte auxiliary records.
+fn push_coff_sym(
+    buf: &mut Vec<u8>,
+    name: [u8; 8],
+    section: i16,
+    sym_type: u16,
+    storage_class: u8,
+    num_aux: u8,
+) {
+    buf.extend_from_slice(&name);
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&section.to_le_bytes());
+    buf.extend_from_slice(&sym_type.to_le_bytes());
+    buf.push(storage_class);
+    buf.push(num_aux);
+}
+
+/// Covers `extract_coff_defined_c_exports` and `collect_coff_object_c_exports` across all COFF header, symbol, and filter branches.
+#[test]
+fn coff_defined_c_exports_scanner_all_branches() -> Result<()> {
+    use coblang_codegen::{collect_coff_object_c_exports, extract_coff_defined_c_exports};
+
+    // Short (<20-byte), non-COFF bitcode, out-of-bounds `symtab_off`, and truncated `symtab` headers.
+    let empty: Vec<String> = Vec::new();
+    assert_eq!(extract_coff_defined_c_exports(b"short"), empty);
+    assert_eq!(
+        extract_coff_defined_c_exports(b"BC\xc0\xde0123456789abcdef"),
+        empty
+    );
+
+    let make_hdr = |machine: u16, sym_off: u32, num_syms: u32| -> Vec<u8> {
+        let mut h = Vec::with_capacity(20);
+        h.extend_from_slice(&machine.to_le_bytes());
+        h.extend_from_slice(&1u16.to_le_bytes());
+        h.extend_from_slice(&0u32.to_le_bytes());
+        h.extend_from_slice(&sym_off.to_le_bytes());
+        h.extend_from_slice(&num_syms.to_le_bytes());
+        h.extend_from_slice(&0u32.to_le_bytes());
+        h
+    };
+    assert_eq!(
+        extract_coff_defined_c_exports(&make_hdr(0x8664, 999, 1)),
+        empty
+    );
+    assert_eq!(
+        extract_coff_defined_c_exports(&make_hdr(0xAA64, 20, 2)),
+        empty
+    );
+
+    // ARM64 COFF with `< 4`-byte tail (no string table) and pure-COBOL `main` + `__coblang_prog_P` symbols.
+    let mut arm_obj = make_hdr(0xAA64, 20, 2);
+    push_coff_sym(&mut arm_obj, *b"main\0\0\0\0", 1, 0x0020, 2, 0);
+    push_coff_sym(&mut arm_obj, [0, 0, 0, 0, 4, 0, 0, 0], 1, 0x0020, 2, 0);
+    arm_obj.extend_from_slice(&[1, 2]);
+    assert_eq!(extract_coff_defined_c_exports(&arm_obj), empty);
+
+    // x64 COFF exercising aux skipping, undefined/static/non-fn skips, invalid UTF-8, C++/internal/main filters,
+    // inline 8-byte names, string-table names, OOB string-table offset, and oversized string-table length header.
+    let mut strtab_payload = Vec::new();
+    let off_long_fn = 4u32;
+    strtab_payload.extend_from_slice(b"long_c_companion_fn\0");
+    let off_internal = 4 + u32::try_from(strtab_payload.len()).unwrap_or(0);
+    strtab_payload.extend_from_slice(b"__coblang_prog_WINPROG\0");
+    let off_cpp = 4 + u32::try_from(strtab_payload.len()).unwrap_or(0);
+    strtab_payload.extend_from_slice(b"?cpp_fn@@YAHXZ\0");
+
+    let mut x64_obj = make_hdr(0x8664, 20, 11);
+    // 1. Defined inline C function `"dump"` with 1 auxiliary record (record 2 is skipped aux garbage).
+    push_coff_sym(&mut x64_obj, *b"dump\0\0\0\0", 1, 0x0020, 2, 1);
+    push_coff_sym(&mut x64_obj, *b"AUX_SKIP", 1, 0x0020, 2, 0);
+    // 3. Undefined external function (`section == 0`).
+    push_coff_sym(&mut x64_obj, *b"ext_und\0", 0, 0x0020, 2, 0);
+    // 4. Static internal function (`storage_class == 3`).
+    push_coff_sym(&mut x64_obj, *b"stat_fn\0", 1, 0x0020, 3, 0);
+    // 5. External data variable (`sym_type == 0x0000`).
+    push_coff_sym(&mut x64_obj, *b"glob_v\0\0", 1, 0x0000, 2, 0);
+    // 6. Invalid UTF-8 symbol name.
+    push_coff_sym(
+        &mut x64_obj,
+        [0xFF, 0xFE, 0, 0, 0, 0, 0, 0],
+        1,
+        0x0020,
+        2,
+        0,
+    );
+    // 7. OOB string-table offset -> empty `""` name.
+    push_coff_sym(&mut x64_obj, [0, 0, 0, 0, 250, 0, 0, 0], 1, 0x0020, 2, 0);
+    // 8. C++ `?`-mangled function in string table.
+    let [c0, c1, c2, c3] = off_cpp.to_le_bytes();
+    push_coff_sym(&mut x64_obj, [0, 0, 0, 0, c0, c1, c2, c3], 1, 0x0020, 2, 0);
+    // 9. `__coblang_prog_*` symbol in string table.
+    let [i0, i1, i2, i3] = off_internal.to_le_bytes();
+    push_coff_sym(&mut x64_obj, [0, 0, 0, 0, i0, i1, i2, i3], 1, 0x0020, 2, 0);
+    // 10. Full 8-char inline C function `"callee88"`.
+    push_coff_sym(&mut x64_obj, *b"callee88", 1, 0x0020, 2, 0);
+    // 11. Long C function `"long_c_companion_fn"` in string table.
+    let [l0, l1, l2, l3] = off_long_fn.to_le_bytes();
+    push_coff_sym(&mut x64_obj, [0, 0, 0, 0, l0, l1, l2, l3], 1, 0x0020, 2, 0);
+
+    // Oversized string-table size header (`9999 > actual`) exercises `.unwrap_or(tail)`.
+    x64_obj.extend_from_slice(&9999u32.to_le_bytes());
+    x64_obj.extend_from_slice(&strtab_payload);
+
+    assert_eq!(
+        extract_coff_defined_c_exports(&x64_obj),
+        vec![
+            String::from("callee88"),
+            String::from("dump"),
+            String::from("long_c_companion_fn"),
+        ]
+    );
+
+    // Also exercise exact-size string table (`tail.get(..sz)` `Some` arm) and `collect_coff_object_c_exports` disk I/O.
+    let mut exact_obj = make_hdr(0x8664, 20, 1);
+    push_coff_sym(&mut exact_obj, *b"_my_fh1\0", 1, 0x0020, 2, 0);
+    exact_obj.extend_from_slice(&4u32.to_le_bytes());
+
+    let dir = std::env::temp_dir().join(format!("coblang-coff-exp-{}", std::process::id()));
+    fs::create_dir_all(&dir)?;
+    let p_arm = dir.join("pure_cobol.obj");
+    let p_x64 = dir.join("c_comp.obj");
+    let p_fh = dir.join("fh.obj");
+    let p_missing = dir.join("nonexistent.obj");
+    fs::write(&p_arm, &arm_obj)?;
+    fs::write(&p_x64, &x64_obj)?;
+    fs::write(&p_fh, &exact_obj)?;
+
+    assert_eq!(
+        collect_coff_object_c_exports(&[p_arm, p_x64, p_fh, p_missing]),
+        vec![
+            String::from("_my_fh1"),
+            String::from("callee88"),
+            String::from("dump"),
+            String::from("long_c_companion_fn"),
+        ]
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

@@ -4,25 +4,33 @@
 
 Downloads and cryptographically verifies NIST CCVS-85 (`newcob.val`), GnuCOBOL
 Autotest (`.at`), and GCC COBOL (`cobol.dg` + `libgcobol`) using only Python's
-standard library (`urllib.request`, `hashlib`, `tarfile`) so Windows PowerShell,
-Linux, and macOS behave identically without requiring BSD `shasum` or GNU `tar`.
+standard library (`urllib.request`, `hashlib`, `tarfile`) with bounded retries
+and exponential backoff across transient CDN/HTTP 5xx/429 timeouts so Windows
+PowerShell, Linux, and macOS behave identically without BSD `shasum` or GNU `tar`.
 """
 
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import contextlib
+import email.message
 import hashlib
+import http.client
+import io
 import json
 import os
 import pathlib
 import shutil
 import sys
 import tarfile
+import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Callable, Sequence
+from typing import Any, final
 
 GNUCOBOL_COMMIT = "02294c68b67eef1e407f3567b50173593dd160af"
 GNUCOBOL_SHA256 = "fa1d5aaa042f29f631259ac4e79a7d64c24c9b77a797ec34e0f17568097af03c"
@@ -35,9 +43,16 @@ EXPECTED_GCC_MANIFEST_SHA256 = (
 NIST_URL = "https://gnucobol.sourceforge.io/files/newcob.val.tar.gz"
 NIST_FALLBACK_URL = (
     "https://web.archive.org/web/20240322143655if_/"
-    "https://www.itl.nist.gov/div897/ctg/suites/newcob.val.Z"
+    "https://gnucobol.sourceforge.io/files/newcob.val.tar.gz"
 )
 NIST_TAR_SHA256 = "e4513f26a9b38911f7bf882fe3d3339a80b45cabc2caf85eb3055b0f5ce87ee0"
+
+TRANSIENT_HTTP_STATUS_CODES: frozenset[int] = frozenset(
+    {408, 425, 429, 500, 502, 503, 504}
+)
+DEFAULT_HTTP_MAX_ATTEMPTS = 6
+DEFAULT_GCC_FETCH_WORKERS = 8
+USER_AGENT = "coblang-test-fetcher/0.3"
 
 
 def compute_file_sha256(path: pathlib.Path) -> str:
@@ -76,32 +91,137 @@ def verify_sha256(path: pathlib.Path, expected: str) -> None:
         )
 
 
-def download_file(url: str, dest: pathlib.Path) -> None:
-    """Downloads `url` atomically into `dest`.
+def compute_retry_delay_seconds(
+    attempt: int,
+    retry_after_header: str | None = None,
+    base_delay: float = 0.75,
+    max_delay: float = 15.0,
+) -> float:
+    """Computes exponential backoff delay in seconds, honoring numeric `Retry-After` headers.
+
+    Args:
+        attempt: 1-based failed attempt counter (`1`, `2`, ...).
+        retry_after_header: Optional HTTP `Retry-After` header value.
+        base_delay: Initial backoff multiplier in seconds.
+        max_delay: Upper bound on a single retry sleep duration in seconds.
+
+    Returns:
+        Bounded non-negative retry delay in seconds.
+    """
+    if retry_after_header is not None:
+        try:
+            parsed = float(retry_after_header.strip())
+            if parsed > 0.0:
+                return min(max_delay, parsed)
+        except ValueError:
+            pass
+    exponent = max(0, attempt - 1)
+    return min(max_delay, base_delay * (2.0**exponent))
+
+
+def http_get_bytes_with_retry(
+    url: str,
+    headers: dict[str, str],
+    timeout: float = 45.0,
+    max_attempts: int = DEFAULT_HTTP_MAX_ATTEMPTS,
+    opener: Callable[..., Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bytes:
+    """Fetches `url` into memory with bounded retries across transient HTTP/CDN/socket failures.
+
+    Args:
+        url: HTTPS source URL to retrieve.
+        headers: Request HTTP headers dictionary.
+        timeout: Per-attempt socket timeout in seconds.
+        max_attempts: Maximum number of attempts (`>= 1`).
+        opener: Optional `urllib.request.urlopen`-compatible callable for deterministic testing.
+        sleep_fn: Sleep callable invoked between retry attempts.
+
+    Returns:
+        Complete response body bytes.
+
+    Raises:
+        RuntimeError: On non-retryable HTTP status or after exhausting `max_attempts`.
+    """
+    open_fn = urllib.request.urlopen if opener is None else opener
+    attempts = max(1, max_attempts)
+    for attempt in range(1, attempts + 1):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with open_fn(req, timeout=timeout) as resp:
+                return bytes(resp.read())
+        except urllib.error.HTTPError as exc:
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            with contextlib.suppress(Exception):
+                exc.close()
+            if exc.code in TRANSIENT_HTTP_STATUS_CODES and attempt < attempts:
+                sleep_fn(compute_retry_delay_seconds(attempt, retry_after))
+                continue
+            raise RuntimeError(
+                f"HTTP {exc.code} fetching {url} (attempt {attempt}/{attempts}): {exc.reason}"
+            ) from exc
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            http.client.HTTPException,
+            OSError,
+        ) as exc:
+            if attempt < attempts:
+                sleep_fn(compute_retry_delay_seconds(attempt))
+                continue
+            raise RuntimeError(
+                f"failed to fetch {url} after {attempts} attempts: {exc}"
+            ) from exc
+    raise RuntimeError(f"exhausted retries fetching {url}")  # pragma: no cover
+
+
+def atomic_write_bytes(dest: pathlib.Path, data: bytes) -> None:
+    """Writes `data` atomically to `dest` via a thread-unique `.part` sibling file.
+
+    Args:
+        dest: Target file path.
+        data: Raw bytes to persist.
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tid = threading.get_ident()
+    tmp_dest = dest.with_name(f"{dest.name}.{os.getpid()}.{tid}.part")
+    try:
+        tmp_dest.write_bytes(data)
+        tmp_dest.replace(dest)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp_dest.unlink()
+        raise
+
+
+def download_file(
+    url: str,
+    dest: pathlib.Path,
+    opener: Callable[..., Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
+    """Downloads `url` atomically into `dest` with retry/backoff resilience.
 
     Args:
         url: HTTPS source URL.
         dest: Target file path.
+        opener: Optional `urllib.request.urlopen`-compatible callable for deterministic testing.
+        sleep_fn: Sleep callable invoked between retry attempts.
 
     Raises:
-        RuntimeError: On HTTP or network failure.
+        RuntimeError: On HTTP, network, or filesystem failure.
     """
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dest = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(
-        url, headers={"User-Agent": "coblang-test-fetcher/0.2"}
+    payload = http_get_bytes_with_retry(
+        url,
+        headers={"User-Agent": USER_AGENT},
+        timeout=60.0,
+        opener=opener,
+        sleep_fn=sleep_fn,
     )
     try:
-        with (
-            urllib.request.urlopen(req, timeout=60) as resp,
-            tmp_dest.open("wb") as out,
-        ):
-            shutil.copyfileobj(resp, out)
-    except (urllib.error.URLError, OSError) as exc:
-        if tmp_dest.exists():
-            tmp_dest.unlink()
-        raise RuntimeError(f"failed to download {url}: {exc}") from exc
-    tmp_dest.replace(dest)
+        atomic_write_bytes(dest, payload)
+    except OSError as exc:
+        raise RuntimeError(f"failed writing {dest} from {url}: {exc}") from exc
 
 
 def safe_extract_tar_gz(
@@ -170,56 +290,96 @@ def git_blob_sha1(data: bytes) -> str:
     return digest.hexdigest()
 
 
-def github_api_get(url: str) -> Any:
-    """Performs an authenticated (when `GITHUB_TOKEN`/`GH_TOKEN` is set) GitHub JSON API GET.
+def github_api_get(
+    url: str,
+    opener: Callable[..., Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Any:
+    """Performs an authenticated (when `GITHUB_TOKEN`/`GH_TOKEN` is set) GitHub JSON API GET with retries.
 
     Args:
         url: GitHub REST API URL.
+        opener: Optional `urllib.request.urlopen`-compatible callable for deterministic testing.
+        sleep_fn: Sleep callable invoked between retry attempts.
 
     Returns:
         Decoded JSON response object.
+
+    Raises:
+        RuntimeError: On HTTP/network error or invalid JSON response payload.
     """
-    headers = {"User-Agent": "coblang-test-fetcher/0.2"}
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/vnd.github+json",
+    }
     token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    raw = http_get_bytes_with_retry(
+        url,
+        headers=headers,
+        timeout=30.0,
+        opener=opener,
+        sleep_fn=sleep_fn,
+    )
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"invalid JSON from {url}: {exc}") from exc
 
 
-def fetch_nist_suite(cache_dir: pathlib.Path) -> None:
+def fetch_nist_suite(
+    cache_dir: pathlib.Path,
+    opener: Callable[..., Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
     """Downloads, SHA-256 verifies, and extracts NIST CCVS-85 (`newcob.val`).
+
+    Falls back to `NIST_FALLBACK_URL` (`newcob.val.tar.gz` mirror) if `NIST_URL` fails.
 
     Args:
         cache_dir: Root `.upstream-cache` directory.
+        opener: Optional `urllib.request.urlopen`-compatible callable for deterministic testing.
+        sleep_fn: Sleep callable invoked between retry attempts.
 
     Raises:
-        RuntimeError: On download failure or SHA-256 mismatch.
+        RuntimeError: On primary + fallback download failure or SHA-256 mismatch.
     """
     print("==> [1/3] Fetching & verifying NIST CCVS-85 (newcob.val)...")
     nist_archive = cache_dir / "newcob.val.tar.gz"
     if not nist_archive.is_file():
         try:
-            download_file(NIST_URL, nist_archive)
-        except RuntimeError as exc:
-            raise RuntimeError(
-                f"Primary NIST mirror unavailable ({exc}); fallback {NIST_FALLBACK_URL}"
-            ) from exc
+            download_file(NIST_URL, nist_archive, opener=opener, sleep_fn=sleep_fn)
+        except RuntimeError as primary_exc:
+            try:
+                download_file(
+                    NIST_FALLBACK_URL, nist_archive, opener=opener, sleep_fn=sleep_fn
+                )
+            except RuntimeError as fallback_exc:
+                raise RuntimeError(
+                    f"Primary NIST mirror failed ({primary_exc}) and fallback failed ({fallback_exc})"
+                ) from fallback_exc
     verify_sha256(nist_archive, NIST_TAR_SHA256)
     nist_dir = cache_dir / "nist85"
     val_file = nist_dir / "newcob.val"
     if not val_file.is_file():
         safe_extract_tar_gz(nist_archive, nist_dir)
-    line_count = sum(1 for _ in val_file.open("rb"))
+    with val_file.open("rb") as val_handle:
+        line_count = sum(1 for _ in val_handle)
     print(f"  Verified newcob.val ({line_count} lines)")
 
 
-def fetch_gnucobol_suite(cache_dir: pathlib.Path) -> None:
+def fetch_gnucobol_suite(
+    cache_dir: pathlib.Path,
+    opener: Callable[..., Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
     """Downloads, SHA-256 verifies, and extracts GnuCOBOL `.at` test sources.
 
     Args:
         cache_dir: Root `.upstream-cache` directory.
+        opener: Optional `urllib.request.urlopen`-compatible callable for deterministic testing.
+        sleep_fn: Sleep callable invoked between retry attempts.
     """
     print(f"==> [2/3] Fetching & verifying GnuCOBOL tests ({GNUCOBOL_COMMIT})...")
     gnucobol_archive = cache_dir / "gnucobol-02294c68.tar.gz"
@@ -227,6 +387,8 @@ def fetch_gnucobol_suite(cache_dir: pathlib.Path) -> None:
         download_file(
             f"https://codeload.github.com/OCamlPro/gnucobol/tar.gz/{GNUCOBOL_COMMIT}",
             gnucobol_archive,
+            opener=opener,
+            sleep_fn=sleep_fn,
         )
     verify_sha256(gnucobol_archive, GNUCOBOL_SHA256)
     gnu_dir = cache_dir / "gnucobol"
@@ -260,14 +422,22 @@ def fetch_gnucobol_suite(cache_dir: pathlib.Path) -> None:
     print(f"  Verified GnuCOBOL tests/ ({at_count} .at files)")
 
 
-def fetch_gcc_cobol_suite(cache_dir: pathlib.Path) -> None:
+def fetch_gcc_cobol_suite(
+    cache_dir: pathlib.Path,
+    max_workers: int = DEFAULT_GCC_FETCH_WORKERS,
+    opener: Callable[..., Any] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> None:
     """Fetches and Git-blob-verifies GCC COBOL `cobol.dg` and `libgcobol` test files.
 
     Args:
         cache_dir: Root `.upstream-cache` directory.
+        max_workers: Bounded thread-pool concurrency for `raw.githubusercontent.com` blob fetches.
+        opener: Optional `urllib.request.urlopen`-compatible callable for deterministic testing.
+        sleep_fn: Sleep callable invoked between retry attempts.
 
     Raises:
-        RuntimeError: On truncated tree, blob SHA-1 mismatch, or manifest SHA-256 mismatch.
+        RuntimeError: On HTTP failure, truncated tree, blob SHA-1 mismatch, or manifest SHA-256 mismatch.
     """
     print(f"==> [3/3] Fetching & blob-verifying GCC COBOL testsuite ({GCC_COMMIT})...")
     gcc_dir = cache_dir / "gcobol"
@@ -284,19 +454,25 @@ def fetch_gcc_cobol_suite(cache_dir: pathlib.Path) -> None:
 
     targets: list[tuple[str, str]] = []
     lib_item = github_api_get(
-        f"https://api.github.com/repos/gcc-mirror/gcc/contents/gcc/testsuite/lib/cobol-dg.exp?ref={GCC_COMMIT}"
+        f"https://api.github.com/repos/gcc-mirror/gcc/contents/gcc/testsuite/lib/cobol-dg.exp?ref={GCC_COMMIT}",
+        opener=opener,
+        sleep_fn=sleep_fn,
     )
     targets.append(("gcc/testsuite/lib/cobol-dg.exp", str(lib_item["sha"])))
 
     dg_items = github_api_get(
-        f"https://api.github.com/repos/gcc-mirror/gcc/contents/gcc/testsuite/cobol.dg?ref={GCC_COMMIT}"
+        f"https://api.github.com/repos/gcc-mirror/gcc/contents/gcc/testsuite/cobol.dg?ref={GCC_COMMIT}",
+        opener=opener,
+        sleep_fn=sleep_fn,
     )
     for item in dg_items:
         if item["type"] == "file":
             targets.append((f"gcc/testsuite/cobol.dg/{item['name']}", str(item["sha"])))
         elif item["type"] == "dir":
             sub_name = str(item["name"])
-            tree_data = github_api_get(str(item["git_url"]))
+            tree_data = github_api_get(
+                str(item["git_url"]), opener=opener, sleep_fn=sleep_fn
+            )
             if tree_data.get("truncated"):
                 raise RuntimeError(f"Tree truncated for {sub_name}")
             for entry in tree_data["tree"]:
@@ -310,14 +486,16 @@ def fetch_gcc_cobol_suite(cache_dir: pathlib.Path) -> None:
 
     for sub in ("compat/t", "compat/gnu/cpy", "posix/t", "posix/cpy", "posix/udf"):
         sub_items = github_api_get(
-            f"https://api.github.com/repos/gcc-mirror/gcc/contents/libgcobol/{sub}?ref={GCC_COMMIT}"
+            f"https://api.github.com/repos/gcc-mirror/gcc/contents/libgcobol/{sub}?ref={GCC_COMMIT}",
+            opener=opener,
+            sleep_fn=sleep_fn,
         )
         for item in sub_items:
             if item["type"] == "file":
                 targets.append((f"libgcobol/{sub}/{item['name']}", str(item["sha"])))
 
     def fetch_one(entry: tuple[str, str]) -> tuple[str, str]:
-        """Downloads and SHA-1-verifies one GCC blob entry.
+        """Downloads and SHA-1-verifies one GCC blob entry with retry/backoff resilience.
 
         Args:
             entry: `(relative_path, expected_git_blob_sha1)` tuple.
@@ -326,7 +504,7 @@ def fetch_gcc_cobol_suite(cache_dir: pathlib.Path) -> None:
             Verified `(relative_path, actual_sha1)` tuple.
 
         Raises:
-            RuntimeError: If downloaded blob SHA-1 mismatches `expected_git_blob_sha1`.
+            RuntimeError: If HTTP fetch fails or downloaded blob SHA-1 mismatches `expected_git_blob_sha1`.
         """
         rel_path, expected_sha = entry
         dest = gcc_dir / rel_path
@@ -337,21 +515,23 @@ def fetch_gcc_cobol_suite(cache_dir: pathlib.Path) -> None:
         raw_url = (
             f"https://raw.githubusercontent.com/gcc-mirror/gcc/{GCC_COMMIT}/{rel_path}"
         )
-        req = urllib.request.Request(
-            raw_url, headers={"User-Agent": "coblang-test-fetcher/0.2"}
+        data = http_get_bytes_with_retry(
+            raw_url,
+            headers={"User-Agent": USER_AGENT},
+            timeout=30.0,
+            opener=opener,
+            sleep_fn=sleep_fn,
         )
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = resp.read()
         actual_sha = git_blob_sha1(data)
         if actual_sha != expected_sha:
             raise RuntimeError(
                 f"Git blob SHA-1 mismatch for {rel_path}: expected {expected_sha}, got {actual_sha}"
             )
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
+        atomic_write_bytes(dest, data)
         return rel_path, actual_sha
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=20) as pool:
+    workers = max(1, max_workers)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(fetch_one, targets))
 
     manifest_lines = [f"{sha}  {path}" for path, sha in sorted(results)]
@@ -362,20 +542,167 @@ def fetch_gcc_cobol_suite(cache_dir: pathlib.Path) -> None:
             f"GCC manifest SHA-256 mismatch: expected {EXPECTED_GCC_MANIFEST_SHA256}, got {manifest_sha256}"
         )
     gcc_dir.mkdir(parents=True, exist_ok=True)
-    (gcc_dir / "MANIFEST.sha1").write_bytes(manifest_bytes)
-    stamp_file.write_text(GCC_COMMIT + "\n", encoding="utf-8")
+    atomic_write_bytes(gcc_dir / "MANIFEST.sha1", manifest_bytes)
+    atomic_write_bytes(stamp_file, (GCC_COMMIT + "\n").encode("utf-8"))
     print(
         f"  Verified {len(results)} GCC COBOL files (tree manifest SHA-256: {manifest_sha256})"
     )
 
 
+@final
+class _MockHttpResponse:
+    """Minimal context-manager HTTP response stub for offline `run_self_test` checks."""
+
+    def __init__(self, body: bytes) -> None:
+        """Initializes the mock response with `body`.
+
+        Args:
+            body: Raw response payload bytes.
+        """
+        self._body = body
+
+    def read(self) -> bytes:
+        """Returns the buffered response payload."""
+        return self._body
+
+    def __enter__(self) -> _MockHttpResponse:
+        """Enters response `with` context."""
+        return self
+
+    def __exit__(
+        self,
+        exc_type: object,
+        exc_val: object,
+        exc_tb: object,
+    ) -> None:
+        """Exits response `with` context.
+
+        Args:
+            exc_type: Optional exception class raised inside the `with` block.
+            exc_val: Optional exception instance raised inside the `with` block.
+            exc_tb: Optional traceback object raised inside the `with` block.
+        """
+        _ = (exc_type, exc_val, exc_tb)
+
+
 def run_self_test() -> int:
-    """Runs offline unit checks on SHA-1/SHA-256 hashing and tar extraction safety.
+    """Runs offline unit checks covering hashing, HTTP 503/429/IncompleteRead retries, and tar safety.
 
     Returns:
         Exit code `0` on success.
     """
     assert git_blob_sha1(b"hello\n") == "ce013625030ba8dba906f756967f9e9ca394464a"
+    assert compute_retry_delay_seconds(1) == 0.75
+    assert compute_retry_delay_seconds(3) == 3.0
+    assert compute_retry_delay_seconds(2, "4.5") == 4.5
+    assert compute_retry_delay_seconds(2, "999", max_delay=10.0) == 10.0
+    assert compute_retry_delay_seconds(2, "not-a-number") == 1.5
+
+    sleeps: list[float] = []
+    hdrs_429 = email.message.Message()
+    hdrs_429["Retry-After"] = "2.25"
+    events: list[Any] = [
+        urllib.error.HTTPError(
+            "https://example.test/blob",
+            503,
+            "first byte timeout",
+            email.message.Message(),
+            None,
+        ),
+        urllib.error.HTTPError(
+            "https://example.test/blob",
+            429,
+            "rate limit",
+            hdrs_429,
+            None,
+        ),
+        http.client.IncompleteRead(b"par", 10),
+        urllib.error.URLError("connection reset"),
+        _MockHttpResponse(b'{"ok": true}'),
+    ]
+
+    def flaky_opener(req: urllib.request.Request, timeout: float = 30.0) -> Any:
+        """Pops the next synthetic failure or mock response for `req`.
+
+        Args:
+            req: Outbound `urllib.request.Request`.
+            timeout: Per-attempt socket timeout.
+
+        Returns:
+            `_MockHttpResponse` once transient failures are consumed.
+        """
+        assert req.full_url.startswith("https://")
+        assert timeout > 0
+        item = events.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    parsed = github_api_get(
+        "https://example.test/api",
+        opener=flaky_opener,
+        sleep_fn=sleeps.append,
+    )
+    assert parsed == {"ok": True}
+    assert sleeps == [0.75, 2.25, 3.0, 6.0]
+
+    # Non-retryable 404 fails on attempt 1 without sleeping.
+    sleeps_404: list[float] = []
+    try:
+        http_get_bytes_with_retry(
+            "https://example.test/missing",
+            headers={"User-Agent": USER_AGENT},
+            max_attempts=4,
+            opener=lambda req, timeout=30.0: (_ for _ in ()).throw(
+                urllib.error.HTTPError(
+                    req.full_url, 404, "Not Found", email.message.Message(), None
+                )
+            ),
+            sleep_fn=sleeps_404.append,
+        )
+        raise AssertionError("expected 404 RuntimeError")
+    except RuntimeError as exc:
+        assert "HTTP 404" in str(exc)
+        assert not sleeps_404
+
+    with tempfile.TemporaryDirectory() as tmp_str:
+        tmp = pathlib.Path(tmp_str)
+        dl_target = tmp / "sample.bin"
+        download_file(
+            "https://example.test/sample.bin",
+            dl_target,
+            opener=lambda req, timeout=60.0: _MockHttpResponse(b"abc123"),
+            sleep_fn=lambda _: None,
+        )
+        expected_sha = hashlib.sha256(b"abc123").hexdigest()
+        verify_sha256(dl_target, expected_sha)
+        try:
+            verify_sha256(dl_target, "0" * 64)
+            raise AssertionError("expected SHA-256 mismatch")
+        except RuntimeError as exc:
+            assert "SHA-256 mismatch" in str(exc)
+
+        good_tar = tmp / "good.tar.gz"
+        with tarfile.open(good_tar, mode="w:gz") as tf:
+            info = tarfile.TarInfo(name="pkg-1.0/sub/hello.txt")
+            payload = b"clean-tar"
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+        out_dir = tmp / "extracted"
+        safe_extract_tar_gz(good_tar, out_dir, strip_prefix="pkg-1.0/")
+        assert (out_dir / "sub" / "hello.txt").read_bytes() == b"clean-tar"
+
+        bad_tar = tmp / "bad.tar.gz"
+        with tarfile.open(bad_tar, mode="w:gz") as tf:
+            bad_info = tarfile.TarInfo(name="../escape.txt")
+            bad_info.size = 1
+            tf.addfile(bad_info, io.BytesIO(b"x"))
+        try:
+            safe_extract_tar_gz(bad_tar, tmp / "bad_out")
+            raise AssertionError("expected path traversal rejection")
+        except RuntimeError as exc:
+            assert "unsafe tar path traversal" in str(exc)
+
     print("fetch_upstream_tests.py: self-test passed.")
     return 0
 
@@ -398,7 +725,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--self-test",
         action="store_true",
-        help="Run offline cryptographic helper self-tests and exit.",
+        help="Run offline cryptographic and HTTP-retry self-tests and exit.",
     )
     args = parser.parse_args(argv)
     if args.self_test:

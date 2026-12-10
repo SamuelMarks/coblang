@@ -363,6 +363,7 @@ fn region_block_operation_and_module_guards_coverage() -> Result<()> {
         )])
         .add_results(&[i32_ty])
         .build()?;
+    assert!(one_const_op.next_in_block().is_none());
     let one_const_val: Value<'_, '_> = one_const_op.result(0)?.into();
     let _alloca_no_elem = llvm::alloca(
         &ctx,
@@ -604,7 +605,8 @@ fn dialects_and_pass_manager_pipeline_coverage() -> Result<()> {
     assert!(hsum_op.operand(9).is_err());
     assert!(hsum_op.result(9).is_err());
     assert!(hsum_op.region(0).is_err());
-    let _ = hblk.append_operation(func::r#return(&[hsum], loc));
+    let ret_op = hblk.append_operation(func::r#return(&[hsum], loc));
+    assert!(ret_op.next_in_block().is_none());
     let appended_helper = module.body().append_operation(func::func(
         &ctx,
         StringAttribute::new(&ctx, "helper"),
@@ -627,6 +629,7 @@ fn dialects_and_pass_manager_pipeline_coverage() -> Result<()> {
     assert_eq!(entry, entry);
     assert_ne!(entry, target_a);
     assert_eq!(entry.next_in_region(), Some(target_a));
+    assert_eq!(unreach_blk.next_in_region(), None);
 
     let swapped = build_arith_chain(&ctx, &entry, loc)?;
     let (one, if_res) = build_llvm_and_scf_ops(&ctx, &entry, helper_ty, swapped, loc)?;

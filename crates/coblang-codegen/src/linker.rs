@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -456,4 +457,173 @@ pub fn format_combined_command_error(stdout: &[u8], stderr: &[u8]) -> String {
     } else {
         format!("{out_t}\n{err_t}")
     }
+}
+
+/// PE/COFF `x86_64` object machine identifier (`IMAGE_FILE_MACHINE_AMD64`).
+const COFF_MACHINE_AMD64: u16 = 0x8664;
+/// PE/COFF `aarch64` object machine identifier (`IMAGE_FILE_MACHINE_ARM64`).
+const COFF_MACHINE_ARM64: u16 = 0xAA64;
+/// COFF external symbol storage class (`IMAGE_SYM_CLASS_EXTERNAL`).
+const COFF_STORAGE_CLASS_EXTERNAL: u8 = 2;
+/// COFF symbol derived-type bitmask (`N_TMASK` = `0x0030`).
+const COFF_DTYPE_MASK: u16 = 0x0030;
+/// COFF function symbol derived-type bits (`IMAGE_SYM_DTYPE_FUNCTION << 4` = `0x0020`).
+const COFF_DTYPE_FUNCTION: u16 = 0x0020;
+
+/// Decodes an 8-byte COFF symbol name field against the trailing COFF string table.
+///
+/// # Arguments
+///
+/// * `name_field` - Raw 8-byte `Name` / `Zeroes+Offset` field from an 18-byte COFF symbol entry.
+/// * `strtab` - Trailing COFF string table slice beginning with its 4-byte byte-length prefix.
+fn decode_coff_symbol_name<'a>(name_field: &'a [u8; 8], strtab: &'a [u8]) -> Option<&'a str> {
+    let [z0, z1, z2, z3, o0, o1, o2, o3] = *name_field;
+    let raw_bytes = if [z0, z1, z2, z3] == [0, 0, 0, 0] {
+        let off = u32::from_le_bytes([o0, o1, o2, o3]) as usize;
+        let tail = strtab.get(off..).unwrap_or(&[]);
+        tail.split(|&b| b == 0).next().unwrap_or(&[])
+    } else {
+        name_field.split(|&b| b == 0).next().unwrap_or(&[])
+    };
+    std::str::from_utf8(raw_bytes).ok()
+}
+
+/// Returns `true` when a defined external COFF function `name` is a user C symbol eligible for `/EXPORT:`
+/// so COBOL dynamic/static `CALL` (`GetProcAddress`) resolves companion C functions without `__declspec(dllexport)`.
+///
+/// # Arguments
+///
+/// * `name` - Decoded UTF-8 COFF symbol name.
+#[must_use]
+fn is_auto_exportable_coff_c_function(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['?', '@', '.'])
+        && !name.starts_with("__")
+        && !matches!(
+            name,
+            "main" | "wmain" | "WinMain" | "wWinMain" | "DllMain" | "_DllMainCRTStartup"
+        )
+}
+
+/// Extracts sorted, deduplicated user C function names defined in an `x86_64` or `aarch64` COFF `.obj` buffer.
+///
+/// Pure-COBOL COFF objects already carry `dllexport` directives on `__coblang_prog_*` symbols and have their
+/// `__*` / `main` symbols excluded here, whereas companion `.c` objects compiled without `__declspec(dllexport)`
+/// have their defined external function symbols surfaced for `/EXPORT:<sym>` linker forwarding (matching ELF
+/// `-Wl,--export-dynamic` in-process `CALL` visibility and preventing `/OPT:REF` dead-stripping at `-O1..-Os`).
+///
+/// # Arguments
+///
+/// * `obj_bytes` - Raw `.obj` / `.o` file contents (non-COFF, archive, or bitcode buffers return an empty `Vec`).
+#[must_use]
+pub fn extract_coff_defined_c_exports(obj_bytes: &[u8]) -> Vec<String> {
+    let Some((hdr, _)) = obj_bytes.split_first_chunk::<20>() else {
+        return Vec::new();
+    };
+    let [
+        m0,
+        m1,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        p0,
+        p1,
+        p2,
+        p3,
+        n0,
+        n1,
+        n2,
+        n3,
+        _,
+        _,
+        _,
+        _,
+    ] = *hdr;
+    let machine = u16::from_le_bytes([m0, m1]);
+    if !matches!(machine, COFF_MACHINE_AMD64 | COFF_MACHINE_ARM64) {
+        return Vec::new();
+    }
+    let symtab_off = u32::from_le_bytes([p0, p1, p2, p3]) as usize;
+    let num_syms = u32::from_le_bytes([n0, n1, n2, n3]) as usize;
+    let symtab_bytes_len = num_syms.saturating_mul(18);
+    let Some(symtab_and_tail) = obj_bytes.get(symtab_off..) else {
+        return Vec::new();
+    };
+    let Some((symtab_slice, tail)) = symtab_and_tail.split_at_checked(symtab_bytes_len) else {
+        return Vec::new();
+    };
+    let strtab_slice = if let Some((sz_bytes, _)) = tail.split_first_chunk::<4>() {
+        let sz = u32::from_le_bytes(*sz_bytes) as usize;
+        tail.get(..sz).unwrap_or(tail)
+    } else {
+        &[]
+    };
+
+    let mut rest = symtab_slice;
+    let mut skip_aux = 0usize;
+    let mut exports = BTreeSet::new();
+    while let Some((rec, next)) = rest.split_first_chunk::<18>() {
+        rest = next;
+        if skip_aux > 0 {
+            skip_aux -= 1;
+            continue;
+        }
+        let [
+            s0,
+            s1,
+            s2,
+            s3,
+            s4,
+            s5,
+            s6,
+            s7,
+            _,
+            _,
+            _,
+            _,
+            sec0,
+            sec1,
+            ty0,
+            ty1,
+            storage_class,
+            num_aux,
+        ] = *rec;
+        skip_aux = usize::from(num_aux);
+        let section_number = i16::from_le_bytes([sec0, sec1]);
+        let sym_type = u16::from_le_bytes([ty0, ty1]);
+        if section_number <= 0
+            || storage_class != COFF_STORAGE_CLASS_EXTERNAL
+            || (sym_type & COFF_DTYPE_MASK) != COFF_DTYPE_FUNCTION
+        {
+            continue;
+        }
+        let name_bytes = [s0, s1, s2, s3, s4, s5, s6, s7];
+        if let Some(sym_name) = decode_coff_symbol_name(&name_bytes, strtab_slice)
+            && is_auto_exportable_coff_c_function(sym_name)
+        {
+            let _ = exports.insert(String::from(sym_name));
+        }
+    }
+    exports.into_iter().collect()
+}
+
+/// Scans `object_paths` on disk and collects deduplicated user C function symbols from any COFF `.obj`/`.o` inputs.
+///
+/// # Arguments
+///
+/// * `object_paths` - Candidate object or library input paths passed to the Windows PE/COFF linker.
+#[must_use]
+pub fn collect_coff_object_c_exports(object_paths: &[PathBuf]) -> Vec<String> {
+    let mut merged = BTreeSet::new();
+    for path in object_paths {
+        if let Ok(bytes) = std::fs::read(path) {
+            for sym in extract_coff_defined_c_exports(&bytes) {
+                let _ = merged.insert(sym);
+            }
+        }
+    }
+    merged.into_iter().collect()
 }

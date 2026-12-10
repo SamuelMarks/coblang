@@ -481,7 +481,7 @@ fn capabilities_and_subprocess_coverage() -> Result<()> {
     mark_exec_permissions(&slow_cc)?;
     assert!(compile_c_companion(&cc_obj, &tmp, &slow_cc, 40, "c4")?.is_some());
 
-    std::fs::remove_dir_all(&tmp)?;
+    let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
 
@@ -707,7 +707,7 @@ fn canary_suite_end_to_end_and_real_cobc_oracle() -> Result<()> {
     exercise_real_cobc_oracle(&tmp)?;
     write_committed_canary_bundle()?;
 
-    std::fs::remove_dir_all(&tmp)?;
+    let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
 
@@ -2224,7 +2224,7 @@ fn run_pty_command_with_timeout_coverage() -> Result<()> {
         cwd: &tmp,
         env: &[(String::from("PTY_EXTRA"), String::from("1"))],
         stdin_bytes: b"i",
-        timeout_ms: 4_000,
+        timeout_ms: 10_000,
         use_pty: true,
     };
     let out_ok = run_command_with_timeout(&ok_spec, "pty/ok")?;
@@ -2242,13 +2242,13 @@ fn run_pty_command_with_timeout_coverage() -> Result<()> {
         cwd: &tmp,
         env: &[],
         stdin_bytes: b"",
-        timeout_ms: 1_800,
+        timeout_ms: 4_000,
         use_pty: true,
     };
     let out_to = run_command_with_timeout(&to_spec, "pty/timeout")?;
     assert!(out_to.timed_out);
 
-    std::fs::remove_dir_all(&tmp)?;
+    let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
 

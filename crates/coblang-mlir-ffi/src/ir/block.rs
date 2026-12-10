@@ -14,8 +14,8 @@ use crate::ir::value::{Value, ValueLike};
 use crate::mlir_c::{
     MlirBlock, MlirLocation, MlirType, MlirValue, mlirBlockAppendOwnedOperation, mlirBlockCreate,
     mlirBlockDestroy, mlirBlockEqual, mlirBlockGetArgument, mlirBlockGetFirstOperation,
-    mlirBlockGetNextInRegion, mlirBlockGetNumArguments, mlirBlockInsertOwnedOperationAfter,
-    mlirBlockInsertOwnedOperationBefore,
+    mlirBlockGetNextInRegion, mlirBlockGetNumArguments, mlirBlockGetParentRegion,
+    mlirBlockInsertOwnedOperationAfter, mlirBlockInsertOwnedOperationBefore,
 };
 
 /// SSA block argument handle (`MlirValue`) tied to `'c` and parent block `'a`.
@@ -107,10 +107,14 @@ pub trait BlockLike<'c, 'a> {
     /// Returns the next sibling block in the enclosing region, if any.
     #[must_use]
     fn next_in_region(&self) -> Option<BlockRef<'c, 'a>> {
-        #[expect(unsafe_code, reason = "Reads `mlirBlockGetNextInRegion`.")]
-        // SAFETY: `self.to_raw()` is a valid `MlirBlock`.
+        let next_raw = raw_next_block_in_region(self.to_raw());
+        #[expect(
+            unsafe_code,
+            reason = "Wraps nullable `MlirBlock` returned by `raw_next_block_in_region`."
+        )]
+        // SAFETY: `next_raw` is either null or a valid sibling `MlirBlock` in the same `'a` region.
         unsafe {
-            BlockRef::from_option_raw(mlirBlockGetNextInRegion(self.to_raw()))
+            BlockRef::from_option_raw(next_raw)
         }
     }
 
@@ -367,6 +371,32 @@ impl PartialEq for BlockRef<'_, '_> {
 }
 
 impl Eq for BlockRef<'_, '_> {}
+
+/// Returns the next sibling `MlirBlock` in `raw_blk`'s parent region, or a null `MlirBlock` when
+/// `raw_blk` is unattached or is the final block in its region.
+///
+/// Checking `mlirBlockGetParentRegion` first avoids C++ undefined behavior inside MLIR's
+/// `llvm::ilist_node_with_parent<mlir::Block, mlir::Region>::getNextNode()` when `getParent()` is null.
+///
+/// # Arguments
+///
+/// * `raw_blk` - Valid `MlirBlock` handle.
+fn raw_next_block_in_region(raw_blk: MlirBlock) -> MlirBlock {
+    #[expect(
+        unsafe_code,
+        reason = "Queries `mlirBlockGetParentRegion` before `mlirBlockGetNextInRegion`."
+    )]
+    // SAFETY: `raw_blk` is a valid `MlirBlock`; `mlirBlockGetParentRegion` returns null when unattached.
+    unsafe {
+        if mlirBlockGetParentRegion(raw_blk).ptr.is_null() {
+            MlirBlock {
+                ptr: std::ptr::null_mut(),
+            }
+        } else {
+            mlirBlockGetNextInRegion(raw_blk)
+        }
+    }
+}
 
 /// Reads block argument `index` from `raw_blk` after bounds validation.
 ///

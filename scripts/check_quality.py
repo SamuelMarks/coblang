@@ -459,6 +459,7 @@ def verify_python_self_tests(repo_root: pathlib.Path) -> list[str]:
     scripts_with_self_tests = (
         repo_root / "benchmarks" / "run_benchmarks.py",
         repo_root / "scripts" / "build_pgo.py",
+        repo_root / "scripts" / "fetch_upstream_tests.py",
         repo_root / "scripts" / "ci" / "provision_gcobol_linux.py",
         repo_root / "scripts" / "ci" / "provision_gnucobol_windows.py",
         repo_root / "scripts" / "ci" / "provision_hyperfine_windows.py",
@@ -777,6 +778,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "coblang-scaffold-driver",
                 "--bin",
                 "coblang",
+                "--bin",
+                "cobc-shim",
                 "--bin",
                 "cobcrun-shim",
             ],
