@@ -3421,3 +3421,46 @@ fn int128_soft_div_and_rem_all_branches_and_extremes() {
     assert_eq!(sdiv_i128_soft(i128::MIN, -1), i128::MIN);
     assert_eq!(srem_i128_soft(i128::MIN, -1), 0);
 }
+
+/// Verifies `AcceptEnvState::lookup_env_with` overlay priority and Windows `USER` -> `USERNAME` fallback.
+#[test]
+fn accept_env_lookup_user_to_username_fallback() {
+    use coblang_rt_core::accept_env::{AcceptEnvState, EnvDisplayTarget};
+
+    let mut state = AcceptEnvState::new();
+    let mut args = Vec::new();
+
+    // 1. Neither `USER` nor `USERNAME` present -> `None`; non-`USER` miss -> `None`.
+    assert_eq!(state.lookup_env_with("USER", &mut |_| None), None);
+    assert_eq!(state.lookup_env_with("OTHER_VAR", &mut |_| None), None);
+
+    // 2. `USER` unset, `USERNAME` set -> falls back to `USERNAME`.
+    assert_eq!(
+        state.lookup_env_with("USER", &mut |k| {
+            (k == "USERNAME").then(|| String::from("win_runner"))
+        }),
+        Some(String::from("win_runner"))
+    );
+
+    // 3. `USER` set directly in host env -> returns `USER` without consulting `USERNAME`.
+    assert_eq!(
+        state.lookup_env_with("USER", &mut |k| match k {
+            "USER" => Some(String::from("posix_user")),
+            "USERNAME" => Some(String::from("win_runner")),
+            _ => None,
+        }),
+        Some(String::from("posix_user"))
+    );
+
+    // 4. Explicit in-process `DISPLAY UPON ENVIRONMENT-NAME/VALUE` override wins.
+    state.apply_env_display(EnvDisplayTarget::EnvironmentName, b"USER", &mut args);
+    state.apply_env_display(
+        EnvDisplayTarget::EnvironmentValue,
+        b"override_user",
+        &mut args,
+    );
+    assert_eq!(
+        state.lookup_env_with("USER", &mut |_| Some(String::from("ignored"))),
+        Some(String::from("override_user"))
+    );
+}

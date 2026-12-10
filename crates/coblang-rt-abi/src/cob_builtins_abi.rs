@@ -720,28 +720,33 @@ pub unsafe extern "C" fn CBL_OPEN_FILE(
     let Some(path_str) = (unsafe { extract_trimmed_text(file_name, hint) }) else {
         return 35;
     };
-    let mapped_path = map_cbl_filename(&path_str);
-    let mut opts = OpenOptions::new();
-    match mode {
-        1 => {
-            opts.read(true);
+    let entry = if let Some(reads_zero_bytes) = virtual_char_device_reads_zero(&path_str) {
+        OpenByteStreamFile::VirtualDevice { reads_zero_bytes }
+    } else {
+        let mapped_path = map_cbl_filename(&path_str);
+        let mut opts = OpenOptions::new();
+        match mode {
+            1 => {
+                opts.read(true);
+            }
+            2 => {
+                opts.write(true);
+            }
+            _ => {
+                opts.read(true).write(true);
+            }
         }
-        2 => {
-            opts.write(true);
-        }
-        _ => {
-            opts.read(true).write(true);
-        }
-    }
-    let file = match opts.open(&mapped_path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && hint > 0 => return 0x0d39,
-        Err(_) => return 35,
+        let file = match opts.open(&mapped_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && hint > 0 => return 0x0d39,
+            Err(_) => return 35,
+        };
+        OpenByteStreamFile::OsFile(file)
     };
     let handle_id = with_c_abi_state(|st| {
         let id = st.next_file_handle;
         st.next_file_handle = st.next_file_handle.wrapping_add(1).max(1);
-        st.byte_files.insert(id, OpenByteStreamFile { file });
+        st.byte_files.insert(id, entry);
         id
     });
     // SAFETY: Validated non-null `file_handle`.
@@ -827,7 +832,7 @@ pub unsafe extern "C" fn CBL_CREATE_FILE(
     let handle_id = with_c_abi_state(|st| {
         let id = st.next_file_handle;
         st.next_file_handle = st.next_file_handle.wrapping_add(1).max(1);
-        st.byte_files.insert(id, OpenByteStreamFile { file });
+        st.byte_files.insert(id, OpenByteStreamFile::OsFile(file));
         id
     });
     // SAFETY: Validated non-null `file_handle`.
@@ -880,9 +885,10 @@ pub unsafe extern "C" fn CBL_READ_FILE(
             return -1;
         }
         let size_opt = with_c_abi_state(|st| {
-            st.byte_files
-                .get(&hid)
-                .and_then(|entry| entry.file.metadata().ok().map(|m| m.len()))
+            st.byte_files.get(&hid).and_then(|entry| match entry {
+                OpenByteStreamFile::OsFile(file) => file.metadata().ok().map(|m| m.len()),
+                OpenByteStreamFile::VirtualDevice { .. } => Some(0),
+            })
         });
         let Some(fsize) = size_opt else {
             return -1;
@@ -929,11 +935,23 @@ pub unsafe extern "C" fn CBL_READ_FILE(
         let Some(entry) = st.byte_files.get_mut(&hid) else {
             return -1;
         };
-        let _ = entry.file.seek(SeekFrom::Start(offset));
-        match entry.file.read(dst) {
-            Ok(0) => 10,
-            Ok(_) => 0,
-            Err(_) => 30,
+        match entry {
+            OpenByteStreamFile::OsFile(file) => {
+                let _ = file.seek(SeekFrom::Start(offset));
+                match file.read(dst) {
+                    Ok(0) => 10,
+                    Ok(_) => 0,
+                    Err(_) => 30,
+                }
+            }
+            OpenByteStreamFile::VirtualDevice { reads_zero_bytes } => {
+                if *reads_zero_bytes {
+                    dst.fill(0);
+                    0
+                } else {
+                    10
+                }
+            }
         }
     })
 }
@@ -1004,24 +1022,19 @@ pub unsafe extern "C" fn CBL_WRITE_FILE(
         let Some(entry) = st.byte_files.get_mut(&hid) else {
             return -1;
         };
+        let OpenByteStreamFile::OsFile(file) = entry else {
+            return 0;
+        };
         let target_pos = if flag_val == 128 {
             SeekFrom::End(0)
         } else {
             SeekFrom::Start(offset)
         };
-        let _ = entry.file.seek(target_pos);
+        let _ = file.seek(target_pos);
         if write_len == 0 {
-            return if entry.file.set_len(offset).is_ok() {
-                0
-            } else {
-                30
-            };
+            return if file.set_len(offset).is_ok() { 0 } else { 30 };
         }
-        if entry.file.write_all(src).is_ok() {
-            0
-        } else {
-            30
-        }
+        if file.write_all(src).is_ok() { 0 } else { 30 }
     })
 }
 
@@ -1076,7 +1089,9 @@ pub unsafe extern "C" fn CBL_FLUSH_FILE(file_handle: *const u8) -> i32 {
         let Some(entry) = st.byte_files.get_mut(&hid) else {
             return -1;
         };
-        let _ = entry.file.flush();
+        if let OpenByteStreamFile::OsFile(file) = entry {
+            let _ = file.flush();
+        }
         0
     })
 }
@@ -1145,6 +1160,24 @@ pub unsafe extern "C" fn CBL_COPY_FILE(src_name: *const u8, dst_name: *const u8)
     }
 }
 
+/// Classifies POSIX/Windows pseudo-character device paths (`"/dev/null"`, `"NUL"`, `"\\\\.\\NUL"`, `"/dev/zero"`).
+///
+/// Returns `Some(false)` for null sink devices and `Some(true)` for `"/dev/zero"`.
+///
+/// # Arguments
+///
+/// * `raw_path` - Trimmed path candidate.
+#[must_use]
+fn virtual_char_device_reads_zero(raw_path: &str) -> Option<bool> {
+    if coblang_fileio::is_null_device_path(raw_path) {
+        Some(false)
+    } else if raw_path == "/dev/zero" {
+        Some(true)
+    } else {
+        None
+    }
+}
+
 /// Checks whether `file_name` exists and populates optional 24-byte `file_details` (`CBL_CHECK_FILE_EXIST`).
 ///
 /// # Arguments
@@ -1166,21 +1199,26 @@ pub unsafe extern "C" fn CBL_CHECK_FILE_EXIST(file_name: *const u8, file_details
     let Some(path_str) = (unsafe { extract_trimmed_text(file_name, hint) }) else {
         return 35;
     };
-    let mapped_path = map_cbl_filename(&path_str);
-    let Ok(meta) = fs::metadata(&mapped_path) else {
-        return 35;
-    };
-    if !file_details.is_null() {
-        let mtime = meta
+    let (file_len, mtime) = if virtual_char_device_reads_zero(&path_str).is_some() {
+        (0_u64, Duration::ZERO)
+    } else {
+        let mapped_path = map_cbl_filename(&path_str);
+        let Ok(meta) = fs::metadata(&mapped_path) else {
+            return 35;
+        };
+        let mt = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .unwrap_or_default();
+        (meta.len(), mt)
+    };
+    if !file_details.is_null() {
         let dt = CobolDateTime::from_unix_timestamp(
             i64::try_from(mtime.as_secs()).unwrap_or(0),
             mtime.subsec_micros(),
         );
-        let [sz0, sz1, sz2, sz3, sz4, sz5, sz6, sz7] = meta.len().to_be_bytes();
+        let [sz0, sz1, sz2, sz3, sz4, sz5, sz6, sz7] = file_len.to_be_bytes();
         let [yr0, yr1] = dt.year.to_be_bytes();
         let packet: [u8; 24] = [
             sz0, sz1, sz2, sz3, sz4, sz5, sz6, sz7, dt.day, dt.month, yr0, yr1, dt.hour, dt.minute,
@@ -2433,6 +2471,24 @@ unsafe fn dispatch_posix_udf_prototype(
     }
 }
 
+/// Creates directory `path` for `CALL "mkdir"`, latching portable POSIX `errno` (`EEXIST = 17`, `ENOENT = 2`) on failure.
+///
+/// # Arguments
+///
+/// * `path` - Target directory path.
+fn posix_mkdir_with_errno(path: &Path) -> i32 {
+    if path.exists() {
+        crate::cob_gcobol_posix_abi::set_posix_errno_override(Some(17));
+        return -1;
+    }
+    if fs::create_dir(path).is_ok() {
+        0
+    } else {
+        crate::cob_gcobol_posix_abi::set_posix_errno_override(Some(2));
+        -1
+    }
+}
+
 /// Dispatches `POSIX-*`, `POSIX_*`, `STRERROR`, and `EXTFH` built-in subroutines.
 ///
 /// # Arguments
@@ -2507,6 +2563,13 @@ unsafe fn dispatch_posix_or_extfh_builtin(
                 Some(0)
             }
             "STRERROR" => Some(0),
+            "MKDIR" => {
+                let Some(path_str) = extract_trimmed_text(a0 as *const u8, sz0) else {
+                    crate::cob_gcobol_posix_abi::set_posix_errno_override(Some(2));
+                    return Some(-1);
+                };
+                Some(posix_mkdir_with_errno(Path::new(&path_str)))
+            }
             "EXTFH" => {
                 let sz1 = sizes.get(1).copied().unwrap_or(2);
                 if a0 != 0 && a1 != 0 && sz0 >= 2 && sz1 >= coblang_fileio::FCD2_BYTE_LEN {

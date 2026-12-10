@@ -803,7 +803,8 @@ fn run_pty_command_with_timeout(spec: &CommandSpec<'_>, test_id: &str) -> Result
         .stdout(child_out)
         .stderr(Stdio::piped())
         .env("TERM", "xterm-256color")
-        .env("COBLANG_FAST_SLEEP", "1");
+        .env("COBLANG_FAST_SLEEP", "1")
+        .env("COBLANG_HEADLESS_PTY", "1");
     configure_isolated_command(&mut cmd);
     #[cfg(windows)]
     apply_windows_command_env(&mut cmd, &eff_prog, spec.env);

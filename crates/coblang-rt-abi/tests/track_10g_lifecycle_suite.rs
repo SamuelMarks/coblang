@@ -3939,6 +3939,78 @@ fn verify_prof_flush_on_run_unit_exit(dir: &std::path::Path) {
     }
 }
 
+#[cfg(windows)]
+/// In-binary test callee invoking `cob_stop_run(7)` inside `cob_call_with_exception_check_win32`.
+extern "C" fn win32_fiber_stop_run_callee() -> i32 {
+    cob_stop_run(7);
+    0
+}
+
+#[cfg(windows)]
+/// In-binary test callee invoking `cob_sig_handler(11)` (`SIGSEGV`) inside `cob_call_with_exception_check_win32`.
+extern "C" fn win32_fiber_sigsegv_callee() -> i32 {
+    cob_sig_handler(11);
+    0
+}
+
+#[cfg(windows)]
+/// Exercises `cob_call_with_exception_check_win32` across normal return, missing module, `STOP RUN`, and `SIGSEGV` fiber recovery.
+#[expect(
+    unsafe_code,
+    reason = "Exercises `cob_call_with_exception_check_win32` FFI entrypoint on Windows."
+)]
+fn verify_win32_fiber_exception_check_coverage() {
+    let _serial = serial_lock();
+    with_c_abi_state(CAbiRuntimeState::reset);
+    register_in_binary_module(
+        "WIN_FIBER_OK_10G",
+        ResolvedEntrySymbol::from_fn(target_ret77),
+    );
+    register_in_binary_module(
+        "WIN_FIBER_STOP_10G",
+        ResolvedEntrySymbol::from_fn(win32_fiber_stop_run_callee),
+    );
+    register_in_binary_module(
+        "WIN_FIBER_SIG_10G",
+        ResolvedEntrySymbol::from_fn(win32_fiber_sigsegv_callee),
+    );
+    // SAFETY: NUL-terminated C literals and null 0-arg vectors satisfy `cob_call_with_exception_check_win32`.
+    unsafe {
+        assert_eq!(
+            coblang_rt::cob_call_with_exception_check_win32(
+                c"WIN_FIBER_OK_10G".as_ptr(),
+                0,
+                core::ptr::null(),
+            ),
+            0
+        );
+        assert_eq!(
+            coblang_rt::cob_call_with_exception_check_win32(
+                c"WIN_FIBER_MISSING_10G".as_ptr(),
+                0,
+                core::ptr::null(),
+            ),
+            -1
+        );
+        assert_eq!(
+            coblang_rt::cob_call_with_exception_check_win32(
+                c"WIN_FIBER_STOP_10G".as_ptr(),
+                0,
+                core::ptr::null(),
+            ),
+            1
+        );
+        assert_eq!(
+            coblang_rt::cob_call_with_exception_check_win32(
+                c"WIN_FIBER_SIG_10G".as_ptr(),
+                0,
+                core::ptr::null(),
+            ),
+            -3
+        );
+    }
+}
+
 /// Runs all Track 10G `cob_lifecycle_abi` scenario groups sequentially on a single thread.
 #[test]
 fn track_10g_lifecycle_all_scenarios() {
@@ -3948,4 +4020,6 @@ fn track_10g_lifecycle_all_scenarios() {
     lifecycle_param_field_accessors_symbols_watch_and_gpi_coverage();
     lifecycle_remaining_edge_branches_coverage();
     verify_c_entry_init_cancel_policy_and_prof_tidy();
+    #[cfg(windows)]
+    verify_win32_fiber_exception_check_coverage();
 }

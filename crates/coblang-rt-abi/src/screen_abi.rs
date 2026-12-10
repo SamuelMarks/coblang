@@ -73,6 +73,8 @@ mod win32_console {
     pub(super) const INFINITE: u32 = 0xFFFF_FFFF;
     /// `FILE_TYPE_PIPE` (`0x0003`).
     pub(super) const FILE_TYPE_PIPE: u32 = 0x0003;
+    /// UCRT `_O_BINARY` (`0x8000`) translation mode preventing `\r`-lookahead blocking on `stdin` pipes.
+    pub(super) const O_BINARY: c_int = 0x8000;
 
     #[expect(
         unsafe_code,
@@ -135,7 +137,7 @@ mod win32_console {
 
     #[expect(
         unsafe_code,
-        reason = "Audited UCRT `_isatty`, `_read`, and `_get_osfhandle` declarations."
+        reason = "Audited UCRT `_isatty`, `_setmode`, `_read`, and `_get_osfhandle` declarations."
     )]
     unsafe extern "C" {
         /// Returns non-zero if UCRT `fd` refers to a character/console device.
@@ -144,6 +146,13 @@ mod win32_console {
         ///
         /// * `fd` - UCRT file descriptor.
         pub(super) fn _isatty(fd: c_int) -> c_int;
+        /// Sets the UCRT translation mode (`_O_BINARY` / `_O_TEXT`) on `fd`.
+        ///
+        /// # Arguments
+        ///
+        /// * `fd` - UCRT file descriptor.
+        /// * `mode` - Desired translation mode constant.
+        pub(super) fn _setmode(fd: c_int, mode: c_int) -> c_int;
         /// Reads up to `cnt` bytes from UCRT `fd`.
         ///
         /// # Arguments
@@ -321,17 +330,20 @@ mod win32_console {
             }
         }
 
-        /// Calls UCRT `_read(fd, &mut byte, 1)` with fastfail suppressed.
+        /// Calls UCRT `_setmode(fd, _O_BINARY)` + `_read(fd, &mut byte, 1)` with fastfail suppressed.
         ///
         /// # Arguments
         ///
         /// * `fd` - UCRT file descriptor.
         fn read_one_byte(&self, fd: c_int) -> (c_int, u8) {
             let mut byte = 0_u8;
-            #[expect(unsafe_code, reason = "Audited 1-byte UCRT `_read` call.")]
+            #[expect(unsafe_code, reason = "Audited UCRT `_setmode` + 1-byte `_read` call.")]
             let n = crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| {
                 // SAFETY: `byte` is a 1-byte stack slot and UCRT invalid-parameter fastfail is suppressed.
-                unsafe { _read(fd, (&raw mut byte).cast(), 1) }
+                unsafe {
+                    let _ = _setmode(fd, O_BINARY);
+                    _read(fd, (&raw mut byte).cast(), 1)
+                }
             });
             (n, byte)
         }
@@ -373,17 +385,18 @@ mod win32_console {
         let raw_h = backend.osfhandle(stdin_fd);
         if raw_h != -1 {
             let ready = if backend.is_pipe_handle(raw_h) {
-                let mut waited_ms = 0_i32;
+                let start = std::time::Instant::now();
+                let limit =
+                    std::time::Duration::from_millis(u64::try_from(timeout_ms).unwrap_or(0));
                 loop {
                     let (ok, avail) = backend.peek_pipe(raw_h);
                     if !ok || avail > 0 {
                         break true;
                     }
-                    if timeout_ms >= 0 && waited_ms >= timeout_ms {
+                    if timeout_ms >= 0 && start.elapsed() >= limit {
                         break false;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(1));
-                    waited_ms = waited_ms.saturating_add(1);
                 }
             } else {
                 let wait_ms = if timeout_ms < 0 {
@@ -956,6 +969,20 @@ pub fn fd_is_tty(fd: i32) -> bool {
         let _ = fd;
         false
     }
+}
+
+/// Returns `true` when live VT100 escape sequences and ASCII `BEL` bytes should be written to `stdout`
+/// (either `stdout_fd` or `stdin_fd` is an OS TTY, or `COBLANG_HEADLESS_PTY` is active).
+///
+/// # Arguments
+///
+/// * `stdout_fd` - Output file descriptor (`1` by default).
+/// * `stdin_fd` - Input file descriptor (`0` by default).
+#[must_use]
+pub fn should_write_live_tty(stdout_fd: i32, stdin_fd: i32) -> bool {
+    fd_is_tty(stdout_fd)
+        || fd_is_tty(stdin_fd)
+        || std::env::var_os("COBLANG_HEADLESS_PTY").is_some()
 }
 
 /// Polls `stdin_fd` (`0` by default) for up to `timeout_ms` (`-1` = block indefinitely) and reads 1 byte.
@@ -1595,7 +1622,7 @@ pub unsafe extern "C" fn coblang_rt_screen_execute_display(
 ) -> i32 {
     let mut raised = Vec::new();
     let rc = with_screen_state_mut(|st| {
-        let write_tty = fd_is_tty(st.stdout_fd) || fd_is_tty(st.stdin_fd);
+        let write_tty = should_write_live_tty(st.stdout_fd, st.stdin_fd);
         let items = std::mem::take(&mut st.staged);
         let overrides = st.attr_overrides.clone();
         let dims = st.dims;
@@ -1758,7 +1785,7 @@ pub unsafe extern "C" fn coblang_rt_screen_execute_accept(
     let eff_timeout = u32::try_from(timeout_ms).ok().filter(|&ms| ms > 0);
 
     with_screen_state_mut(|st| {
-        let write_tty = fd_is_tty(st.stdout_fd) || fd_is_tty(st.stdin_fd);
+        let write_tty = should_write_live_tty(st.stdout_fd, st.stdin_fd);
         let items = std::mem::take(&mut st.staged);
         let overrides = st.attr_overrides.clone();
         let dims = st.dims;

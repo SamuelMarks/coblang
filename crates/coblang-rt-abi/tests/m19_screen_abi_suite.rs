@@ -1189,6 +1189,13 @@ fn m19_color_codes_and_tty_fd_branches() {
     reset_screen_runtime_state();
 
     let pty_fd = open_test_tty_fd();
+    assert!(!coblang_rt::screen_abi::should_write_live_tty(-1, -1));
+    // SAFETY: Serialized under `lock_m19()`; `COBLANG_HEADLESS_PTY` is restored immediately.
+    unsafe {
+        std::env::set_var("COBLANG_HEADLESS_PTY", "1");
+        assert!(coblang_rt::screen_abi::should_write_live_tty(-1, -1));
+        std::env::remove_var("COBLANG_HEADLESS_PTY");
+    }
     // SAFETY: Valid pointers and character-device/PTY descriptor.
     unsafe {
         for &(in_fd, out_fd) in &[(-1, -1), (pty_fd, -1), (-1, pty_fd)] {
@@ -1763,6 +1770,24 @@ fn exercise_mock_pipe_branches() {
             },
         )
         .is_none()
+    );
+    assert_eq!(
+        poll_stdin_byte_with(
+            0,
+            5_000,
+            &MockScreenBackend {
+                out_con: None,
+                in_con: None,
+                raw_h: 20,
+                is_pipe: true,
+                peek_empty_calls: Cell::new(1),
+                peek_ok: true,
+                wait_ok: false,
+                read_res: (1, b'Q'),
+            },
+        )
+        .and_then(Result::ok),
+        Some(b'Q')
     );
     assert!(matches!(
         poll_stdin_byte_with(

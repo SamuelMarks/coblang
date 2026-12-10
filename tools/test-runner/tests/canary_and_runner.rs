@@ -2905,3 +2905,76 @@ fn verify_cross_os_shell_and_run_env_helpers(sb_dir: &Path, rt_dir: &Path) {
             .any(|(k, v)| k == "PATH" && v.contains("C:\\Extra"))
     );
 }
+
+/// Verifies GNU Autotest runtime skip exit status `77` (`RawStepDisposition::Skipped` -> `TestOutcome::Skip`)
+/// when `expected_exit_code != 77`, and normal `TestOutcome::Pass` when `expected_exit_code == 77`.
+#[test]
+fn autotest_exit_77_runtime_skip_disposition_coverage() -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("coblang-tr-exit77-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+    let (shim_bin, flag_arg) = if cfg!(windows) {
+        (PathBuf::from("cmd"), "/C")
+    } else {
+        (PathBuf::from("sh"), "-c")
+    };
+    let cfg = RunnerConfig {
+        backend: CompilerBackend::CoblangCompiled {
+            compiler_bin: shim_bin.clone(),
+            cobcrun_bin: shim_bin,
+            compile_timeout_ms: 5_000,
+        },
+        sandbox_root: tmp.join("sbx"),
+        sandbox_retention: SandboxRetention::CleanAlways,
+        c_compiler: coblang_test_runner::process::default_host_c_compiler(),
+        capabilities: HostCapabilities::detect_host(),
+        jobs: 1,
+    };
+
+    let skip_manifest = simple_canary(
+        "canary/autotest-skip-77",
+        "OK",
+        None,
+        Vec::new(),
+        None,
+        vec![TestStep::RunBinary(RunBinarySpec {
+            target: String::from(flag_arg),
+            via_cobcrun: true,
+            args: vec![String::from("exit 77")],
+            stdin: Vec::new(),
+            env: Vec::new(),
+            expected_exit_code: 0,
+            stdout: OutputMatcher::Ignore,
+            stderr: OutputMatcher::Ignore,
+            expected_files: Vec::new(),
+            timeout_ms: 5_000,
+        })],
+    );
+    let rec_skip = execute_single_test(&skip_manifest, &cfg, 0)?;
+    assert_eq!(rec_skip.outcome, TestOutcome::Skip);
+    assert!(rec_skip.detail.contains("77"));
+
+    let pass_77_manifest = simple_canary(
+        "canary/explicit-exit-77",
+        "OK",
+        None,
+        Vec::new(),
+        None,
+        vec![TestStep::RunBinary(RunBinarySpec {
+            target: String::from(flag_arg),
+            via_cobcrun: true,
+            args: vec![String::from("exit 77")],
+            stdin: Vec::new(),
+            env: Vec::new(),
+            expected_exit_code: 77,
+            stdout: OutputMatcher::Ignore,
+            stderr: OutputMatcher::Ignore,
+            expected_files: Vec::new(),
+            timeout_ms: 5_000,
+        })],
+    );
+    let rec_pass = execute_single_test(&pass_77_manifest, &cfg, 1)?;
+    assert_eq!(rec_pass.outcome, TestOutcome::Pass);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

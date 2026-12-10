@@ -1210,3 +1210,74 @@ fn windows_drive_path_splitting_dll_candidates_and_sandbox() -> Result<()> {
     assert_eq!(coblang_dynload::ETXTBSY_BACKOFF_MS, 2);
     Ok(())
 }
+
+/// Verifies [`coblang_dynload::ModuleVisibilityTracker`] state transitions and `Local` vs `Global` DSO symbol isolation.
+#[test]
+fn module_visibility_tracker_and_local_vs_global_dso_isolation() -> Result<()> {
+    use coblang_dynload::{
+        ModuleVisibilityTracker, SymbolVisibilityScope, open_shared_object_with_scope,
+    };
+
+    let mut tracker = ModuleVisibilityTracker::new();
+    // Already-loaded modules (e.g. `.exe` or startup DLL) opened as `Local` remain globally visible.
+    tracker.record_open(0x1000, true, SymbolVisibilityScope::Local);
+    assert!(tracker.is_globally_visible(0x1000));
+
+    // Freshly loaded `Local` module is excluded from global scans until promoted or closed.
+    tracker.record_open(0x2000, false, SymbolVisibilityScope::Local);
+    assert!(!tracker.is_globally_visible(0x2000));
+    tracker.record_close(0x2000, true);
+    assert!(!tracker.is_globally_visible(0x2000));
+    tracker.record_close(0x2000, false);
+    assert!(tracker.is_globally_visible(0x2000));
+
+    // Promotion from `Local` -> `Global` keeps the module globally visible even after subsequent `Local` opens.
+    tracker.record_open(0x3000, false, SymbolVisibilityScope::Local);
+    assert!(!tracker.is_globally_visible(0x3000));
+    tracker.record_open(0x3000, true, SymbolVisibilityScope::Global);
+    assert!(tracker.is_globally_visible(0x3000));
+    tracker.record_open(0x3000, false, SymbolVisibilityScope::Local);
+    assert!(tracker.is_globally_visible(0x3000));
+    tracker.record_close(0x3000, false);
+
+    // End-to-end native DSO check: `Local` C-alias symbol does not leak into `resolve_in_current_process`,
+    // whereas `preload_global_library` (`Global`) does.
+    let dir = make_scratch_dir()?;
+    let ext = if cfg!(windows) {
+        "dll"
+    } else if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    };
+    let local_lib = dir.join(format!("vis_local.{ext}"));
+    compile_c_shared(
+        &dir,
+        "vis_local",
+        "int __coblang_prog_VIS_40_LOCAL(void) { return 31; }\nint vis_local_c_alias(void) { return 31; }\n",
+        &local_lib,
+    )?;
+    let (h_loc1, sym_loc) = load_module_from_file(&local_lib, "VIS@LOCAL")?;
+    assert_eq!(sym_loc.call(), 31);
+    assert!(resolve_in_current_process("vis_local_c_alias").is_none());
+    let (h_loc2, _) = load_module_from_file(&local_lib, "VIS@LOCAL")?;
+    drop(h_loc2);
+    assert!(resolve_in_current_process("vis_local_c_alias").is_none());
+    drop(h_loc1);
+
+    let global_lib = dir.join(format!("vis_global.{ext}"));
+    compile_c_shared(
+        &dir,
+        "vis_global",
+        "int vis_global_c_sym_77(void) { return 77; }\n",
+        &global_lib,
+    )?;
+    let _h_glob = open_shared_object_with_scope(&global_lib, SymbolVisibilityScope::Global)?;
+    let resolved_glob = resolve_in_current_process("vis_global_c_sym_77");
+    assert!(resolved_glob.is_some());
+    if let Some((_hg, entry)) = resolved_glob {
+        assert_eq!(entry.call(), 77);
+    }
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

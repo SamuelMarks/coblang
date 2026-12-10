@@ -1437,7 +1437,9 @@ fn msvc_linker_spec_and_combined_diagnostics_coverage() -> Result<()> {
         exported_symbols: Vec::new(),
     };
     let dll_args = dll_lto_spec.build_args();
+    let exp_dll_implib = format!("/IMPLIB:{}", dir.join("mod.lib").display());
     assert!(dll_args.iter().any(|a| a == "/DLL"));
+    assert!(dll_args.iter().any(|a| a == &exp_dll_implib));
     assert!(dll_args.iter().any(|a| a == "/opt:lldlto=3"));
     assert!(dll_args.iter().any(|a| a == "coblang_rt_lto.lib"));
     assert!(matches!(
@@ -1998,5 +2000,50 @@ fn coff_defined_c_exports_scanner_all_branches() -> Result<()> {
         ]
     );
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// Verifies [`coblang_codegen::strip_coff_feat00_directives`] and COFF `.s` -> `.obj` MC round-trip assembly
+/// across `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` (LLVM 20 `.set @feat.00` and LLVM 23 `@feat.00 = 0`).
+#[test]
+fn coff_feat00_strip_and_cross_target_asm_roundtrip() -> Result<()> {
+    use coblang_codegen::{
+        assemble_inline_asm_to_object, emit_target_assembly, strip_coff_feat00_directives,
+    };
+
+    let unix_asm = "\t.text\n\t.globl\tfoo\nfoo:\n\tret\n";
+    assert_eq!(strip_coff_feat00_directives(unix_asm), unix_asm);
+
+    let coff_fixture = concat!(
+        "\t.def\t@feat.00;\n",
+        "\t.scl\t3;\n",
+        "\t.type\t0;\n",
+        "\t.endef\n",
+        "\t.globl\t@feat.00\n",
+        "@feat.00 = 0\n",
+        ".set @feat.00, 0\n",
+        "\t.text\n",
+        "\t.globl\tmain\n",
+        "main:\n",
+        "\txorl\t%eax, %eax\n",
+        "\tretq\n",
+    );
+    let stripped = strip_coff_feat00_directives(coff_fixture);
+    assert!(!stripped.contains("@feat.00"));
+    assert!(stripped.contains("main:"));
+    let obj_from_fixture = assemble_inline_asm_to_object(
+        coff_fixture,
+        "x86_64-pc-windows-msvc",
+        OptimizationLevel::O0,
+    )?;
+    assert_ne!(obj_from_fixture.as_bytes(), []);
+
+    let src = "IDENTIFICATION DIVISION.\nPROGRAM-ID. CGF.\nPROCEDURE DIVISION.\nSTOP RUN 0.\n";
+    for triple in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+        let llvm_mod = compile_cobol_to_llvm_mod(src, MainEntryMode::EmitMain)?;
+        let asm = emit_target_assembly(&llvm_mod, triple, OptimizationLevel::O2)?;
+        let obj = assemble_inline_asm_to_object(&asm, triple, OptimizationLevel::O2)?;
+        assert_ne!(obj.as_bytes(), []);
+    }
     Ok(())
 }

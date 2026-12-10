@@ -536,6 +536,15 @@ pub struct EvaluatedRuntimeConfig {
     pub effective_env: BTreeMap<String, String>,
 }
 
+#[cfg(windows)]
+/// Host [`coblang_common::TargetOsFamily`] selector for runtime `.cfg` validation on Windows.
+const HOST_RUNTIME_OS_FAMILY: coblang_common::TargetOsFamily =
+    coblang_common::TargetOsFamily::Windows;
+#[cfg(not(windows))]
+/// Host [`coblang_common::TargetOsFamily`] selector for runtime `.cfg` validation on Unix.
+const HOST_RUNTIME_OS_FAMILY: coblang_common::TargetOsFamily =
+    coblang_common::TargetOsFamily::Linux;
+
 /// Loads, validates, and merges environment variables and `.cfg` files for `cobcrun`.
 ///
 /// # Arguments
@@ -548,6 +557,25 @@ pub fn evaluate_runtime_config(
     explicit_cfg: Option<&str>,
     env_vars: &[(String, String)],
     cwd: &Path,
+    stderr: &mut dyn Write,
+) -> Option<EvaluatedRuntimeConfig> {
+    evaluate_runtime_config_for_os(explicit_cfg, env_vars, cwd, HOST_RUNTIME_OS_FAMILY, stderr)
+}
+
+/// Loads, validates, and merges environment variables and `.cfg` files for `cobcrun` under `host_os`.
+///
+/// # Arguments
+///
+/// * `explicit_cfg` - Optional `-c <file>` / `--config=<file>` path.
+/// * `env_vars` - Ambient `(KEY, VALUE)` environment slice.
+/// * `cwd` - Working directory.
+/// * `host_os` - Target OS family controlling `PATHSEP` (`';'` on Windows, `':'` on Unix) in `trace_file` checks.
+/// * `stderr` - Error stream receiving `configuration error:` diagnostics.
+pub fn evaluate_runtime_config_for_os(
+    explicit_cfg: Option<&str>,
+    env_vars: &[(String, String)],
+    cwd: &Path,
+    host_os: coblang_common::TargetOsFamily,
     stderr: &mut dyn Write,
 ) -> Option<EvaluatedRuntimeConfig> {
     let env_map: BTreeMap<String, String> = env_vars.iter().cloned().collect();
@@ -589,6 +617,11 @@ pub fn evaluate_runtime_config(
         (String::from("runtime.cfg"), false)
     };
 
+    let path_list_sep = if host_os == coblang_common::TargetOsFamily::Windows {
+        ';'
+    } else {
+        ':'
+    };
     let mut load_ctx = RuntimeCfgLoadCtx {
         cwd,
         config_dir: config_dir.as_deref(),
@@ -598,6 +631,7 @@ pub fn evaluate_runtime_config(
         preloads,
         search_dirs,
         phys_cancel: (false, String::from("default")),
+        path_list_sep,
         diag_errors: Vec::new(),
     };
 
@@ -653,6 +687,8 @@ struct RuntimeCfgLoadCtx<'a> {
     search_dirs: Vec<PathBuf>,
     /// `(enabled, source)` state for `physical_cancel`.
     phys_cancel: (bool, String),
+    /// Platform path-list separator (`';'` on Windows, `':'` on Unix) forbidden in `trace_file`.
+    path_list_sep: char,
     /// Accumulated tag validation errors.
     diag_errors: Vec<String>,
 }
@@ -875,9 +911,10 @@ fn validate_known_runtime_tag(
                 "{file_label}:{line_no}: invalid value '{val}' for configuration tag 'sort_memory';{LF}{TAB}maximum value: 4294967294"
             )),
         },
-        "trace_file" if val.contains(':') => {
+        "trace_file" if val.contains(ctx.path_list_sep) => {
+            let sep = ctx.path_list_sep;
             ctx.diag_errors.push(format!(
-                "{file_label}:{line_no}: invalid value '{val}' for configuration tag 'trace_file';{LF}{TAB}should not contain ':'"
+                "{file_label}:{line_no}: invalid value '{val}' for configuration tag 'trace_file';{LF}{TAB}should not contain '{sep}'"
             ));
         }
         _ => {}

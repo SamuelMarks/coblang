@@ -708,6 +708,40 @@ unsafe extern "C" fn capture_llvm_context_diagnostic(
     }
 }
 
+/// Strips COFF `@feat.00` / `"@feat.00"` symbol definitions from standalone `.s` assembly
+/// before feeding it into `LLVMSetModuleInlineAsm2`, preventing `@feat.00` redefinition errors
+/// when `AsmPrinter::emitStartOfAsmFile` emits its own `@feat.00` symbol on LLVM 23+.
+///
+/// # Arguments
+///
+/// * `asm_source` - Standalone assembly text (`.s` or `.asm`).
+#[must_use]
+pub fn strip_coff_feat00_directives(asm_source: &str) -> String {
+    if !asm_source.contains("@feat.00") {
+        return String::from(asm_source);
+    }
+    let mut out = String::with_capacity(asm_source.len());
+    let mut in_feat_def = false;
+    for line in asm_source.lines() {
+        let trimmed = line.trim();
+        if in_feat_def {
+            if trimmed.starts_with(".endef") {
+                in_feat_def = false;
+            }
+            continue;
+        }
+        if trimmed.contains("@feat.00") {
+            if trimmed.starts_with(".def") {
+                in_feat_def = true;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 /// Assembles standalone `.s` / `.asm` text into a native relocatable object file via LLVM's integrated MC assembler.
 ///
 /// # Arguments
@@ -725,6 +759,7 @@ pub fn assemble_inline_asm_to_object(
     opt: OptimizationLevel,
 ) -> Result<CompiledObjectArtifact> {
     ensure_llvm_targets_initialized();
+    let sanitized_asm = strip_coff_feat00_directives(asm_source);
     let mut diag_slot: Option<String> = None;
     #[expect(
         unsafe_code,
@@ -741,8 +776,8 @@ pub fn assemble_inline_asm_to_object(
         let llvm_mod = LLVMModuleCreateWithNameInContext(c"coblang_asm".as_ptr(), llvm_ctx);
         LLVMSetModuleInlineAsm2(
             llvm_mod,
-            asm_source.as_ptr().cast::<c_char>(),
-            asm_source.len(),
+            sanitized_asm.as_ptr().cast::<c_char>(),
+            sanitized_asm.len(),
         );
         let module = OwnedLlvmModule { llvm_ctx, llvm_mod };
         let emitted = emit_target_object(&module, triple, opt);

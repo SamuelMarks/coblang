@@ -371,7 +371,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked -p coblang-scaffold-driver --features "llvm-${{ matrix.llvm_version }}" --bin coblang
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release --locked -p coblang-bench-runner --bin coblang-bench
+          cargo build --release --locked -p coblang-bench-runner --features "llvm-${{ matrix.llvm_version }}" --bin coblang-bench
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ((Get-Command cobc -ErrorAction SilentlyContinue) -or (Get-Command gcobol -ErrorAction SilentlyContinue)) {
             $cobcMode = "auto"

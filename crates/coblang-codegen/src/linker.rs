@@ -132,7 +132,10 @@ impl MsvcLinkerSpec {
             LinkArtifactKind::SharedModule => {
                 args.push(String::from("/DLL"));
                 args.push(format!("/OUT:{}", self.output_path.display()));
-                args.push(format!("/IMPLIB:{}.lib", self.output_path.display()));
+                args.push(format!(
+                    "/IMPLIB:{}",
+                    self.output_path.with_extension("lib").display()
+                ));
             }
         }
         for sym in &self.exported_symbols {

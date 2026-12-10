@@ -2805,3 +2805,143 @@ fn cbl_alloc_and_free_mem_coverage() {
         cob_tidy();
     }
 }
+
+/// Verifies portable `/dev/null` and `/dev/zero` virtual character devices in `CBL_*_FILE`.
+#[test]
+fn cbl_virtual_char_devices_abi() {
+    let _g = serial_guard();
+    #[expect(
+        unsafe_code,
+        reason = "Testing `CBL_*_FILE` virtual character devices."
+    )]
+    // SAFETY: Stack buffers and NUL-terminated path strings remain valid for every call.
+    unsafe {
+        let mut details = [0xAA_u8; 24];
+        assert_eq!(
+            CBL_CHECK_FILE_EXIST(c"/dev/null".as_ptr().cast(), details.as_mut_ptr()),
+            0
+        );
+        assert_eq!(&details[..8], &[0_u8; 8]);
+        assert_eq!(
+            CBL_CHECK_FILE_EXIST(c"/dev/zero".as_ptr().cast(), core::ptr::null_mut()),
+            0
+        );
+
+        let mode_rw = 3_u8;
+        let off0 = 0_u64.to_ne_bytes();
+        let cnt4 = 4_u32.to_ne_bytes();
+        let flag0 = 0_u8;
+        let flag128 = 128_u8;
+        for (dev_cstr, exp_read_rc, exp_byte) in
+            [(c"/dev/null", 10_i32, 0x7F_u8), (c"/dev/zero", 0_i32, 0_u8)]
+        {
+            let mut h = [0_u8; 4];
+            assert_eq!(
+                CBL_OPEN_FILE(
+                    dev_cstr.as_ptr().cast(),
+                    &raw const mode_rw,
+                    core::ptr::null(),
+                    core::ptr::null(),
+                    h.as_mut_ptr(),
+                ),
+                0
+            );
+            let mut sz_out = 99_u64.to_ne_bytes();
+            let mut zcnt = 0_u32.to_ne_bytes();
+            assert_eq!(
+                CBL_READ_FILE(
+                    h.as_ptr(),
+                    sz_out.as_mut_ptr(),
+                    zcnt.as_mut_ptr(),
+                    &raw const flag128,
+                    core::ptr::null_mut(),
+                ),
+                0
+            );
+            assert_eq!(u64::from_ne_bytes(sz_out), 0);
+
+            let mut rbuf = [0x7F_u8; 4];
+            let mut rcnt = cnt4;
+            assert_eq!(
+                CBL_READ_FILE(
+                    h.as_ptr(),
+                    off0.as_ptr(),
+                    rcnt.as_mut_ptr(),
+                    &raw const flag0,
+                    rbuf.as_mut_ptr(),
+                ),
+                exp_read_rc
+            );
+            assert_eq!(rbuf, [exp_byte; 4]);
+            assert_eq!(
+                CBL_WRITE_FILE(
+                    h.as_ptr(),
+                    off0.as_ptr(),
+                    cnt4.as_ptr(),
+                    &raw const flag0,
+                    b"DATA".as_ptr(),
+                ),
+                0
+            );
+            assert_eq!(CBL_FLUSH_FILE(h.as_ptr()), 0);
+            assert_eq!(CBL_CLOSE_FILE(h.as_ptr()), 0);
+        }
+        cob_tidy();
+    }
+}
+
+/// Verifies `CALL "mkdir"` builtin directory creation and POSIX `errno` (`EEXIST = 17`, `ENOENT = 2`) latching.
+#[test]
+fn cbl_posix_mkdir_builtin_errno_abi() -> Result<()> {
+    let _g = serial_guard();
+    let dir = make_temp_dir()?;
+    let new_sub = format!("{}/mk_ok\0", dir.display());
+    let missing_parent_sub = format!("{}/no_parent_999/mk_fail\0", dir.display());
+
+    #[expect(unsafe_code, reason = "Testing `MKDIR` builtin dispatch.")]
+    // SAFETY: Stack buffers and NUL-terminated path strings remain valid for every call.
+    unsafe {
+        assert_eq!(
+            coblang_rt::cob_builtins_abi::try_dispatch_builtin_with_meta(
+                "mkdir",
+                &[0, 0o755],
+                &[0, 4],
+                &[0, 1],
+            ),
+            Some(-1)
+        );
+        assert_eq!(posix_errno(core::ptr::null_mut(), 0), 2);
+        assert_eq!(
+            coblang_rt::cob_builtins_abi::try_dispatch_builtin_with_meta(
+                "mkdir",
+                &[new_sub.as_ptr() as usize, 0o755],
+                &[new_sub.len(), 4],
+                &[0, 1],
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            coblang_rt::cob_builtins_abi::try_dispatch_builtin_with_meta(
+                "mkdir",
+                &[new_sub.as_ptr() as usize, 0o755],
+                &[new_sub.len(), 4],
+                &[0, 1],
+            ),
+            Some(-1)
+        );
+        assert_eq!(posix_errno(core::ptr::null_mut(), 0), 17);
+        assert_eq!(
+            coblang_rt::cob_builtins_abi::try_dispatch_builtin_with_meta(
+                "mkdir",
+                &[missing_parent_sub.as_ptr() as usize, 0o755],
+                &[missing_parent_sub.len(), 4],
+                &[0, 1],
+            ),
+            Some(-1)
+        );
+        assert_eq!(posix_errno(core::ptr::null_mut(), 0), 2);
+        cob_tidy();
+    }
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

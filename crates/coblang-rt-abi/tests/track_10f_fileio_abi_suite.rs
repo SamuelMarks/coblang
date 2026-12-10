@@ -4216,3 +4216,81 @@ fn exercise_extfh_fcd2_orgs(dir: &Path) {
         );
     }
 }
+
+/// Verifies Windows `cmd.exe` pipe command normalization, `.exe` local-command probing, and ISAM regular-file ancestor status `"30"`.
+#[test]
+fn windows_pipe_normalization_and_isam_file_ancestor_coverage() -> Result<()> {
+    use coblang_rt::fileio_abi::{
+        has_file_ancestor, is_missing_local_command_with_probe,
+        normalize_windows_pipe_command_with_probe,
+    };
+
+    let _g = lock_clean();
+    assert_eq!(
+        normalize_windows_pipe_command_with_probe("  sh ./provider ./in", &|_| false),
+        "sh ./provider ./in"
+    );
+    assert_eq!(
+        normalize_windows_pipe_command_with_probe("./prog    HELLO", &|p| {
+            p == Path::new(r".\prog")
+        }),
+        r".\prog    HELLO"
+    );
+    assert_eq!(
+        normalize_windows_pipe_command_with_probe("./prog    HELLO", &|p| {
+            p == Path::new(r".\prog.exe")
+        }),
+        r".\prog.exe    HELLO"
+    );
+    assert_eq!(
+        normalize_windows_pipe_command_with_probe("./missing", &|_| false),
+        r".\missing"
+    );
+
+    assert!(is_missing_local_command_with_probe("   ", &|_| true));
+    assert!(!is_missing_local_command_with_probe("sh ./p", &|_| false));
+    assert!(!is_missing_local_command_with_probe("./prog ECHO", &|p| {
+        p == Path::new("./prog")
+    }));
+    assert!(!is_missing_local_command_with_probe("./prog ECHO", &|p| {
+        p == Path::new("./prog.exe")
+    }));
+    assert!(is_missing_local_command_with_probe(
+        "./missing ECHO",
+        &|_| false
+    ));
+
+    let dir = std::env::temp_dir().join(format!("coblang-10f-fanc-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir)?;
+    let regular_parent = dir.join("nosubhere");
+    let nested_isam = regular_parent.join("MYFILE0");
+    assert!(!has_file_ancestor(&nested_isam));
+    fs::write(&regular_parent, b"Test\n")?;
+    assert!(has_file_ancestor(&nested_isam));
+
+    let mut sp_ix = base_spec(
+        (91, 0),
+        "FILE0",
+        HirFileOrganization::Indexed,
+        WireAssignKind::Literal(nested_isam.to_string_lossy().into_owned()),
+        10,
+    );
+    sp_ix.primary_key_segments = vec![HirKeySegment {
+        offset: 0,
+        length: 10,
+    }];
+    let mut st = [0_u8; 2];
+    let _ = file_open(
+        Some(&enc_default(&sp_ix)),
+        None,
+        (1, 0),
+        (0, 0, 0, 0),
+        Some(&mut st),
+        INLINE_FLAG_HAS_ON,
+    );
+    assert_eq!(&st, b"30");
+    close_all_open_connectors();
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

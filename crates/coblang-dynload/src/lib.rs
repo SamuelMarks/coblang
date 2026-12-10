@@ -5,12 +5,15 @@ pub mod process_sandbox;
 /// Audited in-binary and shared-library dynamic `CALL` / `CANCEL` module registry.
 pub mod registry;
 
+use std::collections::BTreeSet;
 #[cfg(unix)]
 use std::ffi::CString;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+#[cfg(windows)]
+use std::sync::{Mutex, OnceLock};
 
 use coblang_common::{CoblangError, Result, TargetOsFamily};
 pub use process_sandbox::{
@@ -33,6 +36,116 @@ pub enum SymbolVisibilityScope {
     Local,
     /// Export symbols into the global process namespace (`COB_LOAD_GLOBAL=true`).
     Global,
+}
+
+/// Tracks dynamic-module visibility (`RTLD_LOCAL` vs `RTLD_GLOBAL` parity) for loaded module base addresses.
+///
+/// On Windows, `K32EnumProcessModules` enumerates every `HMODULE` mapped into the process regardless of how
+/// it was loaded. Tracking handles freshly loaded under [`SymbolVisibilityScope::Local`] prevents C-ABI alias
+/// symbols (such as `A_B` inside `A@B.dll`) from colliding with unrelated `CALL "A-B"` / `CALL "A_B"` lookups
+/// in [`resolve_in_current_process`], matching POSIX `RTLD_LOCAL` semantics.
+#[derive(Debug, Default)]
+pub struct ModuleVisibilityTracker {
+    /// Module base addresses opened with [`SymbolVisibilityScope::Local`] that were not already resident.
+    local_only: BTreeSet<usize>,
+    /// Module base addresses explicitly opened or promoted with [`SymbolVisibilityScope::Global`].
+    promoted_global: BTreeSet<usize>,
+}
+
+impl ModuleVisibilityTracker {
+    /// Creates an empty [`ModuleVisibilityTracker`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            local_only: BTreeSet::new(),
+            promoted_global: BTreeSet::new(),
+        }
+    }
+
+    /// Records a successful dynamic library open for module base address `addr`.
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - Loaded module base provenance address (`HMODULE`).
+    /// * `was_already_loaded` - `true` if `addr` was already mapped in the process prior to this open call.
+    /// * `scope` - Requested [`SymbolVisibilityScope`].
+    pub fn record_open(
+        &mut self,
+        addr: usize,
+        was_already_loaded: bool,
+        scope: SymbolVisibilityScope,
+    ) {
+        match scope {
+            SymbolVisibilityScope::Global => {
+                let _ = self.local_only.remove(&addr);
+                let _ = self.promoted_global.insert(addr);
+            }
+            SymbolVisibilityScope::Local => {
+                if !was_already_loaded && !self.promoted_global.contains(&addr) {
+                    let _ = self.local_only.insert(addr);
+                }
+            }
+        }
+    }
+
+    /// Updates visibility tracking after releasing a handle for `addr`.
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - Module base provenance address (`HMODULE`).
+    /// * `still_loaded` - `true` if `addr` remains mapped in the process (non-zero OS refcount).
+    pub fn record_close(&mut self, addr: usize, still_loaded: bool) {
+        if !still_loaded {
+            let _ = self.local_only.remove(&addr);
+            let _ = self.promoted_global.remove(&addr);
+        }
+    }
+
+    /// Returns `true` if `addr` participates in global [`resolve_in_current_process`] scans.
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - Candidate module base provenance address (`HMODULE`).
+    #[must_use]
+    pub fn is_globally_visible(&self, addr: usize) -> bool {
+        !self.local_only.contains(&addr)
+    }
+}
+
+#[cfg(windows)]
+/// Returns the process-wide [`ModuleVisibilityTracker`] mutex on Windows.
+fn windows_visibility_tracker() -> &'static Mutex<ModuleVisibilityTracker> {
+    /// Process-wide Windows dynamic-module visibility tracker singleton.
+    static TRACKER: OnceLock<Mutex<ModuleVisibilityTracker>> = OnceLock::new();
+    TRACKER.get_or_init(|| Mutex::new(ModuleVisibilityTracker::new()))
+}
+
+#[cfg(windows)]
+/// Enumerates all `HMODULE` handles currently mapped in the calling Windows process.
+fn enumerate_process_hmodules() -> Vec<NonNull<c_void>> {
+    #[expect(
+        unsafe_code,
+        reason = "Audited `K32EnumProcessModules` snapshot of loaded process `HMODULE` handles."
+    )]
+    // SAFETY: `mods` and `needed` are stack-initialized and bounds-checked (`mods[0]` is the main `.exe`).
+    unsafe {
+        let mut mods: [*mut c_void; 256] = [core::ptr::null_mut(); 256];
+        let mut needed: u32 = 0;
+        let cap_bytes = u32::try_from(size_of_val(&mods)).unwrap_or(0);
+        let _ = win32_dl::K32EnumProcessModules(
+            win32_dl::GetCurrentProcess(),
+            mods.as_mut_ptr(),
+            cap_bytes,
+            &raw mut needed,
+        );
+        let count = (needed as usize / size_of::<*mut c_void>()).min(mods.len());
+        mods.get(..count)
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .filter_map(NonNull::new)
+            .collect()
+    }
 }
 
 /// Distinguishes compiled COBOL program entrypoints from companion C functions.
@@ -340,13 +453,21 @@ impl Drop for LoadedModuleHandle {
             let _ = dlclose(self.raw.as_ptr());
         }
         #[cfg(windows)]
-        #[expect(
-            unsafe_code,
-            reason = "Audited RAII `FreeLibrary` release of valid reference-counted `HMODULE`."
-        )]
-        // SAFETY: `self.raw` was returned by `LoadLibraryExW` or `GetModuleHandleExW` (incremented refcount) and released once here.
-        unsafe {
-            let _ = win32_dl::FreeLibrary(self.raw.as_ptr());
+        {
+            let addr = self.raw.as_ptr().expose_provenance();
+            #[expect(
+                unsafe_code,
+                reason = "Audited RAII `FreeLibrary` release of valid reference-counted `HMODULE`."
+            )]
+            // SAFETY: `self.raw` was returned by `LoadLibraryExW` or `GetModuleHandleExW` (incremented refcount) and released once here.
+            unsafe {
+                let _ = win32_dl::FreeLibrary(self.raw.as_ptr());
+            }
+            let still_loaded = enumerate_process_hmodules().contains(&self.raw);
+            windows_visibility_tracker()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_close(addr, still_loaded);
         }
     }
 }
@@ -973,41 +1094,29 @@ pub fn resolve_in_current_process(
         if module_name.contains('\0') {
             return None;
         }
-        #[expect(
-            unsafe_code,
-            reason = "Audited `K32EnumProcessModules` + `GetModuleHandleExW` export scan across loaded process modules."
-        )]
-        // SAFETY: `mods` and `needed` are stack-initialized and bounds-checked (`mods[0]` is the main `.exe`).
-        unsafe {
-            let mut mods: [*mut c_void; 256] = [core::ptr::null_mut(); 256];
-            let mut needed: u32 = 0;
-            let cap_bytes = u32::try_from(size_of_val(&mods)).unwrap_or(0);
-            let _ = win32_dl::K32EnumProcessModules(
-                win32_dl::GetCurrentProcess(),
-                mods.as_mut_ptr(),
-                cap_bytes,
-                &raw mut needed,
-            );
-            let count = (needed as usize / size_of::<*mut c_void>()).min(mods.len());
-            for raw in mods
-                .get(..count)
-                .unwrap_or(&[])
-                .iter()
-                .copied()
-                .filter_map(NonNull::new)
-            {
-                if let Some(entry) = lookup_symbol_in_raw_handle(raw, module_name) {
-                    let mut pinned: *mut c_void = core::ptr::null_mut();
+        for raw in enumerate_process_hmodules() {
+            let visible = windows_visibility_tracker()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_globally_visible(raw.as_ptr().expose_provenance());
+            if visible && let Some(entry) = lookup_symbol_in_raw_handle(raw, module_name) {
+                let mut pinned: *mut c_void = core::ptr::null_mut();
+                #[expect(
+                    unsafe_code,
+                    reason = "Audited `GetModuleHandleExW` refcount pin on resolved process `HMODULE`."
+                )]
+                // SAFETY: `raw` is a live `HMODULE` base address enumerated in the current process.
+                unsafe {
                     let _ = win32_dl::GetModuleHandleExW(
                         win32_dl::GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                         raw.as_ptr().cast::<u16>(),
                         &raw mut pinned,
                     );
-                    return NonNull::new(pinned).map(|nn| (LoadedModuleHandle { raw: nn }, entry));
                 }
+                return NonNull::new(pinned).map(|nn| (LoadedModuleHandle { raw: nn }, entry));
             }
-            None
         }
+        None
     }
 }
 
@@ -1428,7 +1537,6 @@ fn open_shared_object_named(
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt as _;
-        let _ = scope;
         if path_str.contains('\0') {
             return Err(CoblangError::DynamicModuleLoad {
                 module_name: String::from(diag_module_name),
@@ -1446,6 +1554,7 @@ fn open_shared_object_named(
         } else {
             0
         };
+        let pre_open = enumerate_process_hmodules();
         #[expect(
             unsafe_code,
             reason = "Audited `LoadLibraryExW` call on NUL-terminated UTF-16 path."
@@ -1465,6 +1574,11 @@ fn open_shared_object_named(
                 message: last_dlerror_message(),
             });
         };
+        let was_already_loaded = pre_open.contains(&raw);
+        windows_visibility_tracker()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_open(raw.as_ptr().expose_provenance(), was_already_loaded, scope);
         Ok(LoadedModuleHandle { raw })
     }
 }

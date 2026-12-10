@@ -231,8 +231,6 @@ const WINPROG_COBOL_SRC: &str = concat!(
 /// Propagates driver compilation or I/O errors.
 #[cfg(windows)]
 fn verify_native_windows_msvc_link_and_job_exec(dir: &Path) -> Result<()> {
-    use coblang_scaffold_driver::execute_compiler_driver;
-
     let mut out = Vec::new();
     let mut err = Vec::new();
     let host_env = [
@@ -277,6 +275,28 @@ fn verify_native_windows_msvc_link_and_job_exec(dir: &Path) -> Result<()> {
     assert_eq!(default_exe_code, CobolExitCode::SUCCESS);
     assert!(dir.join("winprog.exe").is_file());
 
+    verify_native_windows_msvc_c_call_and_errors(dir, &host_env)
+}
+
+/// Verifies companion C `CALL STATIC` auto-exports (`/OPT:REF`) and negative assembly/target/command errors on Windows MSVC.
+///
+/// # Arguments
+///
+/// * `dir` - Temporary sandbox directory containing `winprog.obj`.
+/// * `host_env` - Ambient `(KEY, VALUE)` environment passed to the compiler driver.
+///
+/// # Errors
+///
+/// Propagates driver compilation or I/O errors.
+#[cfg(windows)]
+fn verify_native_windows_msvc_c_call_and_errors(
+    dir: &Path,
+    host_env: &[(String, String)],
+) -> Result<()> {
+    use coblang_scaffold_driver::execute_compiler_driver;
+
+    let mut out = Vec::new();
+    let mut err = Vec::new();
     // Un-annotated companion C function linked into `.exe` at `-O2` (`/OPT:REF`) resolved via `CALL` (`GetProcAddress`).
     fs::write(
         dir.join("tiny_helper.c"),
@@ -298,7 +318,6 @@ fn verify_native_windows_msvc_link_and_job_exec(dir: &Path) -> Result<()> {
             "    STOP RUN 0.\n",
         ),
     )?;
-    out.clear();
     let call_c_code = execute_compiler_driver_typed(
         DriverFlavor::Cobc,
         &svec(&[
@@ -311,7 +330,7 @@ fn verify_native_windows_msvc_link_and_job_exec(dir: &Path) -> Result<()> {
             "call_c.cob",
             "tiny_helper.c",
         ]),
-        &host_env,
+        host_env,
         dir,
         &mut out,
         &mut err,
@@ -338,7 +357,7 @@ fn verify_native_windows_msvc_link_and_job_exec(dir: &Path) -> Result<()> {
         let fail_status = execute_compiler_driver(
             DriverFlavor::Coblang,
             &failing_args,
-            &host_env,
+            host_env,
             dir,
             &mut out,
             &mut err,

@@ -512,7 +512,8 @@ impl AcceptEnvState {
         self.warned_invalid_date = None;
     }
 
-    /// Looks up `name` in the safe in-process overlay first, falling back to `env_lookup`.
+    /// Looks up `name` in the safe in-process overlay first, falling back to `env_lookup`
+    /// (and `USERNAME` on Windows hosts when `name == "USER"` is unset).
     ///
     /// # Arguments
     ///
@@ -526,7 +527,13 @@ impl AcceptEnvState {
         if let Some(v) = self.env_overrides.get(name) {
             return Some(v.clone());
         }
-        env_lookup(name)
+        if let Some(v) = env_lookup(name) {
+            return Some(v);
+        }
+        if name == "USER" {
+            return env_lookup("USERNAME");
+        }
+        None
     }
 
     /// Executes `DISPLAY text UPON <target>` (`ENVIRONMENT-NAME`, `ENVIRONMENT-VALUE`, `ARGUMENT-NUMBER`, `COMMAND-LINE`).

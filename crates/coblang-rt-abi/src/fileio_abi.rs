@@ -4148,6 +4148,52 @@ fn open_standard_stream_target(
     }
 }
 
+/// Normalizes a leading path-qualified program token (`./prog    HELLO` -> `.\prog.exe    HELLO`)
+/// for Windows `cmd.exe /D /S /C` pipe execution while leaving arguments and bare commands (`sh ./p`) untouched.
+///
+/// # Arguments
+///
+/// * `command` - Pipe shell command string following `<`, `>`, or `|`.
+/// * `is_file_fn` - Predicate testing whether a candidate path exists as a regular file.
+#[must_use]
+pub fn normalize_windows_pipe_command_with_probe(
+    command: &str,
+    is_file_fn: &dyn Fn(&Path) -> bool,
+) -> String {
+    let trimmed = command.trim_start();
+    let split_idx = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+    let (first, rest) = trimmed.split_at(split_idx);
+    if !first.contains(['/', '\\']) {
+        return String::from(trimmed);
+    }
+    let mut win_prog = first.replace('/', "\\");
+    if !is_file_fn(Path::new(&win_prog)) {
+        let exe_cand = format!("{win_prog}.exe");
+        if is_file_fn(Path::new(&exe_cand)) {
+            win_prog = exe_cand;
+        }
+    }
+    format!("{win_prog}{rest}")
+}
+
+/// Checks whether the leading program token in `cmd` specifies an explicit relative/absolute path
+/// where neither `<first>` nor `<first>.exe` exists.
+///
+/// # Arguments
+///
+/// * `cmd` - Trimmed command string.
+/// * `exists_fn` - Predicate testing whether a candidate path exists.
+#[must_use]
+pub fn is_missing_local_command_with_probe(cmd: &str, exists_fn: &dyn Fn(&Path) -> bool) -> bool {
+    let Some(first) = cmd.split_whitespace().next() else {
+        return true;
+    };
+    if !first.contains(['/', '\\']) {
+        return false;
+    }
+    !exists_fn(Path::new(first)) && !exists_fn(Path::new(&format!("{first}.exe")))
+}
+
 /// Builds a cross-platform shell `Command` (`cmd.exe /D /S /C "<command>"` on Windows, `sh -c` on Unix) for pipe `ASSIGN`s.
 ///
 /// # Arguments
@@ -4158,9 +4204,9 @@ fn build_pipe_shell_command(command: &str) -> Command {
     {
         use std::os::windows::process::CommandExt as _;
 
+        let norm = normalize_windows_pipe_command_with_probe(command, &Path::is_file);
         let mut cmd = Command::new("cmd");
-        cmd.args(["/D", "/S", "/C"])
-            .raw_arg(format!("\"{command}\""));
+        cmd.args(["/D", "/S", "/C"]).raw_arg(format!("\"{norm}\""));
         cmd
     }
     #[cfg(not(windows))]
@@ -4308,10 +4354,7 @@ fn spawn_output_pipe_attachment(
 ///
 /// * `cmd` - Trimmed command string.
 fn is_missing_local_command(cmd: &str) -> bool {
-    let Some(first) = cmd.split_whitespace().next() else {
-        return true;
-    };
-    first.contains(['/', '\\']) && !Path::new(first).exists()
+    is_missing_local_command_with_probe(cmd, &Path::exists)
 }
 
 /// Generates a unique temporary file path for shell-pipe staging.
@@ -4533,12 +4576,22 @@ fn open_isam_adapter(
         }
         Err(err) => {
             locks.unregister_close(path, lock_id);
-            let kind = classify_isam_open_error(&err, path.is_dir());
+            let kind = classify_isam_open_error(&err, path.is_dir() || has_file_ancestor(path));
             let code = kind.code();
             isam.last_status = code;
             code
         }
     }
+}
+
+/// Returns `true` if any parent/ancestor component of `path` is an existing regular file (`ENOTDIR`).
+///
+/// # Arguments
+///
+/// * `path` - Target ISAM file path.
+#[must_use]
+pub fn has_file_ancestor(path: &Path) -> bool {
+    path.ancestors().skip(1).any(Path::is_file)
 }
 
 /// Maps an ISAM connector open failure into its COBOL `FILE STATUS` category.

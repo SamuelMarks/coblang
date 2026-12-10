@@ -373,9 +373,15 @@ pub struct CobInspectAbiSession {
 
 /// Open byte-stream file entry managed by `CBL_OPEN_FILE` / `CBL_CREATE_FILE`.
 #[derive(Debug)]
-pub struct OpenByteStreamFile {
+pub enum OpenByteStreamFile {
     /// Underlying OS [`File`] handle.
-    pub file: File,
+    OsFile(File),
+    /// Portable POSIX pseudo-character device (`false` = `/dev/null` / `NUL`; `true` = `/dev/zero`).
+    VirtualDevice {
+        /// When `true` (`/dev/zero`), reads fill the buffer with `0x00` and return `0`;
+        /// when `false` (`/dev/null` / `NUL`), reads return `10` (EOF).
+        reads_zero_bytes: bool,
+    },
 }
 
 /// Captured call-stack snapshot allocated by `CBL_GET_PROGRAM_INFO` function `0` (`flags & 1 != 0`).
@@ -627,6 +633,7 @@ impl CAbiRuntimeState {
         self.active_exit_proc = None;
         self.error_procs.clear();
         self.gpi_handles.clear();
+        crate::cob_gcobol_posix_abi::set_posix_errno_override(None);
         self.next_gpi_handle = 1;
         self.free_pinned_param_fields();
         self.pinned_c_strings.clear();
@@ -1850,6 +1857,165 @@ pub fn try_intercept_stop_run_or_fatal(explicit_status: Option<i32>) {
     unsafe {
         let bridge: SiglongjmpBridgeFn = core::mem::transmute(jmp_fn);
         bridge(jmp_env as *mut c_void, jmp_code);
+    }
+}
+
+#[cfg(windows)]
+/// Audited Win32 Fiber bridge implementing SEH-free non-local exit recovery for `cob_call_with_exception_check`.
+mod win32_fiber_exception {
+    use core::ffi::{c_char, c_int, c_void};
+
+    /// Fiber starter callback signature (`LPFIBER_START_ROUTINE`).
+    type FiberStartRoutine = unsafe extern "system" fn(*mut c_void);
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited `kernel32` Win32 Fiber FFI declarations (`ConvertThreadToFiber`, `ConvertFiberToThread`, `CreateFiber`, `SwitchToFiber`, `DeleteFiber`)."
+    )]
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// Converts the current OS thread into a fiber and returns its fiber context address.
+        ///
+        /// # Arguments
+        ///
+        /// * `lpParameter` - Optional user context pointer (`null`).
+        pub(super) fn ConvertThreadToFiber(lpParameter: *mut c_void) -> *mut c_void;
+        /// Converts the current fiber back into a normal OS thread.
+        pub(super) fn ConvertFiberToThread() -> i32;
+        /// Allocates a new Win32 fiber stack (`dwStackSize == 0` uses PE header default reserve) bound to `lpStartAddress`.
+        ///
+        /// # Arguments
+        ///
+        /// * `dwStackSize` - Initial stack commit size (`0` = executable default).
+        /// * `lpStartAddress` - Fiber entry routine.
+        /// * `lpParameter` - Opaque parameter passed to `lpStartAddress`.
+        pub(super) fn CreateFiber(
+            dwStackSize: usize,
+            lpStartAddress: FiberStartRoutine,
+            lpParameter: *mut c_void,
+        ) -> *mut c_void;
+        /// Cooperatively switches execution on the current OS thread to `lpFiber`.
+        ///
+        /// # Arguments
+        ///
+        /// * `lpFiber` - Target Win32 fiber handle.
+        pub(super) fn SwitchToFiber(lpFiber: *mut c_void);
+        /// Releases an inactive Win32 fiber stack allocated by [`CreateFiber`].
+        ///
+        /// # Arguments
+        ///
+        /// * `lpFiber` - Inactive Win32 fiber handle to free.
+        pub(super) fn DeleteFiber(lpFiber: *mut c_void);
+    }
+
+    /// Shared stack-allocated state passed between [`super::cob_call_with_exception_check_win32`] and its worker fiber.
+    #[repr(C)]
+    pub(super) struct WinExceptionFiberCtx {
+        /// Caller fiber handle returned by [`ConvertThreadToFiber`].
+        pub(super) caller_fiber: *mut c_void,
+        /// Target COBOL/C module name C string.
+        pub(super) name: *const c_char,
+        /// Argument count forwarded to [`super::cob_call_checked_inner`].
+        pub(super) argc: i32,
+        /// Argument pointer vector forwarded to [`super::cob_call_checked_inner`].
+        pub(super) argv: *const *mut c_void,
+        /// Normal completion return code from [`super::cob_call_checked_inner`].
+        pub(super) call_rc: i32,
+        /// Non-local exit code (`1` = `STOP RUN`, `2` = fatal error, `4` = signal), or `0` on normal return.
+        pub(super) jmp_code: c_int,
+    }
+
+    /// Worker fiber entrypoint executing [`super::cob_call_checked_inner`] and switching back to `caller_fiber`.
+    ///
+    /// # Arguments
+    ///
+    /// * `param` - Pointer to the caller's [`WinExceptionFiberCtx`].
+    #[expect(
+        unsafe_code,
+        reason = "Audited `LPFIBER_START_ROUTINE` callback invoking `cob_call_checked_inner` and returning via `SwitchToFiber`."
+    )]
+    pub(super) unsafe extern "system" fn fiber_entry(param: *mut c_void) {
+        let ctx_ptr = param.cast::<WinExceptionFiberCtx>();
+        // SAFETY: `ctx_ptr` points to the live stack-allocated `WinExceptionFiberCtx` on `caller_fiber`; raw field reads avoid `&mut` aliasing across non-local jumps.
+        unsafe {
+            let rc =
+                super::cob_call_checked_inner((*ctx_ptr).name, (*ctx_ptr).argc, (*ctx_ptr).argv);
+            (*ctx_ptr).call_rc = rc;
+            SwitchToFiber((*ctx_ptr).caller_fiber);
+        }
+    }
+
+    /// Registered exception-recovery bridge storing `code` and switching directly back to `caller_fiber`
+    /// without triggering `RtlUnwindEx` across nounwind Rust `extern "C"` frames.
+    ///
+    /// # Arguments
+    ///
+    /// * `env_ptr` - Pointer to the active [`WinExceptionFiberCtx`].
+    /// * `code` - Non-zero jump status (`1` = `STOP RUN`, `2` = fatal exception, `4` = signal).
+    #[expect(
+        unsafe_code,
+        reason = "Audited non-unwinding fiber switch back to `caller_fiber` after all runtime mutexes are unlocked."
+    )]
+    pub(super) unsafe extern "C" fn fiber_jump_bridge(env_ptr: *mut c_void, code: c_int) {
+        let ctx_ptr = env_ptr.cast::<WinExceptionFiberCtx>();
+        // SAFETY: All runtime mutexes are unlocked prior to `bridge(...)`; stores `code` via raw pointer and switches directly back to `caller_fiber`.
+        unsafe {
+            (*ctx_ptr).jmp_code = code;
+            SwitchToFiber((*ctx_ptr).caller_fiber);
+        }
+    }
+}
+
+/// Executes `cob_call_with_exception_check` on Windows using a same-thread Win32 fiber so
+/// `STOP RUN`, fatal COBOL runtime errors, and `SIGSEGV` signal handlers return to the C host
+/// without `RtlUnwindEx` unwinding across nounwind Rust `extern "C"` frames.
+///
+/// # Arguments
+///
+/// * `name` - NUL-terminated target COBOL/C module name.
+/// * `arg_count` - Number of arguments in `arg_ptrs`.
+/// * `arg_ptrs` - Pointer to `arg_count` argument pointers.
+///
+/// # Safety
+///
+/// Must uphold the pointer validity contract of [`cob_call`].
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+#[expect(
+    unsafe_code,
+    reason = "Exported Windows `cob_call_with_exception_check_win32` C-ABI entrypoint."
+)]
+pub unsafe extern "C" fn cob_call_with_exception_check_win32(
+    name: *const c_char,
+    arg_count: i32,
+    arg_ptrs: *const *mut c_void,
+) -> i32 {
+    // SAFETY: Converts current OS thread to a fiber for cooperative worker switch and restores it before return.
+    let mut ctx = unsafe {
+        let caller_fiber = win32_fiber_exception::ConvertThreadToFiber(core::ptr::null_mut());
+        win32_fiber_exception::WinExceptionFiberCtx {
+            caller_fiber,
+            name,
+            argc: arg_count,
+            argv: arg_ptrs,
+            call_rc: 0,
+            jmp_code: 0,
+        }
+    };
+    // SAFETY: `ctx` lives on `caller_fiber`'s stack until `SwitchToFiber` returns and `worker` is deleted.
+    unsafe {
+        let ctx_ptr = (&raw mut ctx).cast::<c_void>();
+        let worker =
+            win32_fiber_exception::CreateFiber(0, win32_fiber_exception::fiber_entry, ctx_ptr);
+        cob_enter_exception_check(ctx_ptr, Some(win32_fiber_exception::fiber_jump_bridge));
+        win32_fiber_exception::SwitchToFiber(worker);
+        win32_fiber_exception::DeleteFiber(worker);
+        let _ = win32_fiber_exception::ConvertFiberToThread();
+    }
+    if ctx.jmp_code != 0 {
+        cob_leave_exception_check(ctx.jmp_code)
+    } else {
+        cob_finish_exception_check(ctx.call_rc)
     }
 }
 

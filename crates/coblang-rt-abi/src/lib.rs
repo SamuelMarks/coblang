@@ -72,6 +72,8 @@ pub use cob_io_string_abi::{
     cob_string_init, cob_unstring_delimited, cob_unstring_finish, cob_unstring_init,
     cob_unstring_into, cob_unstring_tallying,
 };
+#[cfg(windows)]
+pub use cob_lifecycle_abi::cob_call_with_exception_check_win32;
 pub use cob_lifecycle_abi::{
     ActiveModuleFrame, CAbiRuntimeState, c_abi_runtime_state, cob_alloc_base, cob_call,
     cob_call_error, cob_call_error_to_writer, cob_cancel, cob_func, cob_init_nomain,

@@ -284,7 +284,16 @@ int cob_call_checked_inner(const char *name, int argc, void *const *argv);
 int cob_finish_exception_check(int call_rc);
 int cob_leave_exception_check(int jmp_code);
 
-#if defined(_WIN32) || defined(_ANSI_SOURCE) || \
+#if defined(_WIN32)
+int cob_call_with_exception_check_win32(const char *name, int argc, void *const *argv);
+
+__COB_INLINE_API int
+cob_call_with_exception_check(const char *name, const int argc, void **argv)
+{
+    return cob_call_with_exception_check_win32(name, argc, (void *const *)argv);
+}
+#else
+#if defined(_ANSI_SOURCE) || \
     (defined(__GLIBC__) && !defined(__USE_POSIX)) || \
     (defined(__STRICT_ANSI__) && !defined(_POSIX_C_SOURCE) && !defined(_XOPEN_SOURCE) && \
      !defined(_GNU_SOURCE) && !defined(_DEFAULT_SOURCE) && !defined(__APPLE__))
@@ -316,6 +325,7 @@ cob_call_with_exception_check(const char *name, const int argc, void **argv)
         cob_call_checked_inner(name, argc, (void *const *)argv)
     );
 }
+#endif
 
 __COB_INLINE_API int
 cob_call_cobol(const char *name, const int argc, ...)

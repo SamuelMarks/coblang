@@ -95,6 +95,8 @@ pub struct TestExecutionRecord {
 pub enum RawStepDisposition {
     /// All compile and runtime steps satisfied their assertions.
     Passed,
+    /// Step signaled GNU Autotest runtime skip (`exit 77`).
+    Skipped(String),
     /// Driver returned deterministic `EXIT_UNIMPLEMENTED` (`78`).
     Unimplemented(String),
     /// Normal compile or runtime assertion mismatch (eligible for `XFAIL` if marked).
@@ -287,6 +289,7 @@ fn classify_disposition(
     );
     match disp {
         RawStepDisposition::HardCrashOrTimeout(msg) => (TestOutcome::Fail, msg),
+        RawStepDisposition::Skipped(msg) => (TestOutcome::Skip, msg),
         RawStepDisposition::Unimplemented(msg) => (TestOutcome::XFail, msg),
         RawStepDisposition::Passed => {
             if incremental {
@@ -789,10 +792,42 @@ fn execute_run_binary(
             "program crashed with signal {sig}"
         )));
     }
-    if let Some(out_rel) = &stdout_redir {
+    evaluate_run_binary_output(
+        spec,
+        backend,
+        sandbox,
+        &proc_out,
+        stdout_redir.as_deref(),
+        stderr_redir.as_deref(),
+    )
+}
+
+/// Evaluates exit status, Autotest `77` skip, redirections, stream matchers, and expected files for a finished [`RunBinarySpec`].
+///
+/// # Arguments
+///
+/// * `spec` - Runtime execution specification.
+/// * `backend` - Active [`CompilerBackend`].
+/// * `sandbox` - Sandbox directory.
+/// * `proc_out` - Completed subprocess output.
+/// * `stdout_redir` - Optional sandbox-relative stdout redirection target.
+/// * `stderr_redir` - Optional sandbox-relative stderr redirection target.
+///
+/// # Errors
+///
+/// Propagates redirection write or regex compilation errors.
+fn evaluate_run_binary_output(
+    spec: &RunBinarySpec,
+    backend: &CompilerBackend,
+    sandbox: &Path,
+    proc_out: &ProcessOutput,
+    stdout_redir: Option<&str>,
+    stderr_redir: Option<&str>,
+) -> Result<RawStepDisposition> {
+    if let Some(out_rel) = stdout_redir {
         std::fs::write(sandbox.join(out_rel), &proc_out.stdout)?;
     }
-    if let Some(err_rel) = &stderr_redir {
+    if let Some(err_rel) = stderr_redir {
         std::fs::write(sandbox.join(err_rel), &proc_out.stderr)?;
     }
     if spec.via_cobcrun
@@ -805,6 +840,11 @@ fn execute_run_binary(
         return Ok(RawStepDisposition::Unimplemented(
             String::from_utf8_lossy(&proc_out.stderr).trim().to_string(),
         ));
+    }
+    if spec.expected_exit_code != 77 && proc_out.exit_code == Some(77) {
+        return Ok(RawStepDisposition::Skipped(String::from(
+            "Autotest runtime skip (exit 77)",
+        )));
     }
     if proc_out.exit_code != Some(spec.expected_exit_code) {
         return Ok(RawStepDisposition::AssertionFailed(format!(

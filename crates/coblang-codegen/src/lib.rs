@@ -27,7 +27,7 @@ pub use llvm_bridge::{
     host_default_target_triple, is_runtime_abi_symbol, normalize_target_assembly_for_gnu_as,
     optimize_llvm_module, resolve_target_cpu_and_features, run_llvm_pass_pipeline,
     run_lto_pre_link_passes, select_baseline_cpu_for_triple, select_baseline_features_for_triple,
-    select_lto_pre_link_pipeline, translate_to_llvm_module,
+    select_lto_pre_link_pipeline, strip_coff_feat00_directives, translate_to_llvm_module,
 };
 pub use msvc_sdk::{
     HostMsvcFsProbe, MsvcEnvironmentSpec, MsvcFsProbe, discover_msvc_environment,

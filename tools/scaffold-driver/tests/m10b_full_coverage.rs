@@ -331,7 +331,7 @@ fn runtime_conf_cfg_evaluation_and_template_branches() -> Result<()> {
     std::fs::write(
         tmp.join("bad_tags.cfg"),
         format!(
-            "setenv{LF}unsetenv{LF}unknown_tag 1{LF}physical_cancel{LF}physical_cancel maybe{LF}load_case bad{LF}varseq_format bad{LF}sort_chunk 4K{LF}sort_memory 999G{LF}trace_file a:b{LF}"
+            "setenv{LF}unsetenv{LF}unknown_tag 1{LF}physical_cancel{LF}physical_cancel maybe{LF}load_case bad{LF}varseq_format bad{LF}sort_chunk 4K{LF}sort_memory 999G{LF}trace_file a:b;c{LF}"
         ),
     )?;
     assert!(evaluate_runtime_config(Some("bad_tags.cfg"), &[], &tmp, &mut err).is_none());
@@ -837,6 +837,69 @@ fn pipeline_intermediate_c_save_temps_and_cobcrun_modes() -> Result<()> {
         &mut cr_err,
     );
     assert_ne!(rc_missing_mod, 0);
+
+    std::fs::remove_dir_all(&tmp)?;
+    Ok(())
+}
+
+/// Verifies OS-specific `PATHSEP` (`':'` on Unix, `';'` on Windows) validation on `trace_file` in `evaluate_runtime_config_for_os`.
+#[test]
+fn runtime_conf_os_pathsep_trace_file_coverage() -> Result<()> {
+    use coblang_common::TargetOsFamily;
+    use coblang_scaffold_driver::runtime_conf::evaluate_runtime_config_for_os;
+
+    let tmp = std::env::temp_dir().join(format!("coblang-10b-rtsep-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    let mut err = Vec::new();
+
+    std::fs::write(
+        tmp.join("unix_bad_trace.cfg"),
+        format!("trace_file /tmp:/temp{LF}"),
+    )?;
+    assert!(
+        evaluate_runtime_config_for_os(
+            Some("unix_bad_trace.cfg"),
+            &[],
+            &tmp,
+            TargetOsFamily::Linux,
+            &mut err,
+        )
+        .is_none()
+    );
+    assert!(String::from_utf8_lossy(&err).contains("should not contain ':'"));
+
+    std::fs::write(
+        tmp.join("win_bad_trace.cfg"),
+        format!("trace_file C:\\tmp;C:\\temp{LF}"),
+    )?;
+    err.clear();
+    assert!(
+        evaluate_runtime_config_for_os(
+            Some("win_bad_trace.cfg"),
+            &[],
+            &tmp,
+            TargetOsFamily::Windows,
+            &mut err,
+        )
+        .is_none()
+    );
+    assert!(String::from_utf8_lossy(&err).contains("should not contain ';'"));
+
+    std::fs::write(
+        tmp.join("win_ok_trace.cfg"),
+        format!("trace_file C:\\tmp\\trace.log{LF}"),
+    )?;
+    assert!(
+        evaluate_runtime_config_for_os(
+            Some("win_ok_trace.cfg"),
+            &[],
+            &tmp,
+            TargetOsFamily::Windows,
+            &mut err,
+        )
+        .is_some()
+    );
 
     std::fs::remove_dir_all(&tmp)?;
     Ok(())
