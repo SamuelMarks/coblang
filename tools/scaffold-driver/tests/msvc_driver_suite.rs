@@ -353,6 +353,13 @@ fn verify_native_windows_msvc_c_call_and_errors(
             "-o",
             "bad_arch.exe",
         ]),
+        svec(&[
+            "-x",
+            "-lnonexistent_missing_lib_xyz",
+            "winprog.obj",
+            "-o",
+            "bad_link.exe",
+        ]),
     ] {
         let fail_status = execute_compiler_driver(
             DriverFlavor::Coblang,

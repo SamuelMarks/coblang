@@ -534,7 +534,7 @@ pub unsafe extern "C" fn posix_errno(msg_buf: *mut u8, msg_len: usize) -> i32 {
 pub extern "C" fn posix_exit(status: i32) {
     let should_exit = with_c_abi_state(|st| st.stop_run_exit_enabled);
     if should_exit {
-        std::process::exit(status);
+        crate::exit_process_flushing_coverage(status);
     }
 }
 

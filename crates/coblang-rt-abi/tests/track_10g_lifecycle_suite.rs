@@ -3940,6 +3940,22 @@ fn verify_prof_flush_on_run_unit_exit(dir: &std::path::Path) {
 }
 
 #[cfg(windows)]
+/// Tracks whether [`win32_custom_sigsegv_wrapper`] intercepted a real UCRT `raise(SIGSEGV)` inside a worker fiber.
+static WIN32_CUSTOM_SIG_HIT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+/// Custom C-host `SIGSEGV` wrapper mimicking `GnuCOBOL` `0227` (`COB_SIGNAL_REGIME` `1`/`2`) before delegating to [`cob_sig_handler`].
+///
+/// # Arguments
+///
+/// * `signum` - Delivered UCRT signal number (`11` for `SIGSEGV`).
+extern "C" fn win32_custom_sigsegv_wrapper(signum: c_int) {
+    WIN32_CUSTOM_SIG_HIT.store(true, Ordering::SeqCst);
+    cob_sig_handler(signum);
+}
+
+#[cfg(windows)]
 /// In-binary test callee invoking `cob_stop_run(7)` inside `cob_call_with_exception_check_win32`.
 extern "C" fn win32_fiber_stop_run_callee() -> i32 {
     cob_stop_run(7);
@@ -3954,10 +3970,49 @@ extern "C" fn win32_fiber_sigsegv_callee() -> i32 {
 }
 
 #[cfg(windows)]
-/// Exercises `cob_call_with_exception_check_win32` across normal return, missing module, `STOP RUN`, and `SIGSEGV` fiber recovery.
+/// In-binary test callee invoking UCRT `raise(11)` (`SIGSEGV`) inside `cob_call_with_exception_check_win32`
+/// to verify fiber-local `__acrt_ptd` (`FlsAlloc`) signal propagation onto the worker fiber.
 #[expect(
     unsafe_code,
-    reason = "Exercises `cob_call_with_exception_check_win32` FFI entrypoint on Windows."
+    reason = "Calls UCRT `raise(11)` inside a Win32 worker fiber to test FLS `SIGSEGV` propagation."
+)]
+extern "C" fn win32_fiber_raise_sigsegv_callee() -> i32 {
+    unsafe extern "C" {
+        /// Delivers signal `sig` to the calling thread/fiber in UCRT.
+        ///
+        /// # Arguments
+        ///
+        /// * `sig` - Signal number (`11` for `SIGSEGV`).
+        fn raise(sig: c_int) -> c_int;
+    }
+    // SAFETY: `raise(11)` dispatches through the worker fiber's UCRT `__acrt_ptd` `SIGSEGV` handler.
+    let _ = unsafe { raise(11) };
+    0
+}
+
+#[cfg(windows)]
+/// In-binary test callee invoking a nested `cob_call_with_exception_check_win32` from inside an active worker fiber.
+#[expect(
+    unsafe_code,
+    reason = "Exercises nested `cob_call_with_exception_check_win32` re-entrancy while already running on a worker fiber."
+)]
+extern "C" fn win32_fiber_nested_callee() -> i32 {
+    // SAFETY: NUL-terminated literal and null 0-arg vector satisfy `cob_call_with_exception_check_win32`.
+    unsafe {
+        coblang_rt::cob_call_with_exception_check_win32(
+            c"WIN_FIBER_OK_10G".as_ptr(),
+            0,
+            core::ptr::null(),
+        )
+    }
+}
+
+#[cfg(windows)]
+/// Exercises `cob_call_with_exception_check_win32` across normal return, missing module, `STOP RUN`,
+/// direct `cob_sig_handler`, UCRT `raise(SIGSEGV)` FLS propagation (`0226` & `0227`), and nested fiber calls.
+#[expect(
+    unsafe_code,
+    reason = "Exercises `cob_call_with_exception_check_win32` and UCRT `signal` FFI on Windows."
 )]
 fn verify_win32_fiber_exception_check_coverage() {
     let _serial = serial_lock();
@@ -3974,11 +4029,27 @@ fn verify_win32_fiber_exception_check_coverage() {
         "WIN_FIBER_SIG_10G",
         ResolvedEntrySymbol::from_fn(win32_fiber_sigsegv_callee),
     );
-    // SAFETY: NUL-terminated C literals and null 0-arg vectors satisfy `cob_call_with_exception_check_win32`.
+    register_in_binary_module(
+        "WIN_FIBER_RAISE_SIG_10G",
+        ResolvedEntrySymbol::from_fn(win32_fiber_raise_sigsegv_callee),
+    );
+    register_in_binary_module(
+        "WIN_FIBER_NESTED_10G",
+        ResolvedEntrySymbol::from_fn(win32_fiber_nested_callee),
+    );
+    // SAFETY: NUL-terminated C literals, valid `extern "C"` signal handlers, and null 0-arg vectors.
     unsafe {
         assert_eq!(
             coblang_rt::cob_call_with_exception_check_win32(
                 c"WIN_FIBER_OK_10G".as_ptr(),
+                0,
+                core::ptr::null(),
+            ),
+            0
+        );
+        assert_eq!(
+            coblang_rt::cob_call_with_exception_check_win32(
+                c"WIN_FIBER_NESTED_10G".as_ptr(),
                 0,
                 core::ptr::null(),
             ),
@@ -4008,6 +4079,29 @@ fn verify_win32_fiber_exception_check_coverage() {
             ),
             -3
         );
+
+        // Verify UCRT FLS `SIGSEGV` propagation for runtime handler (`0226`) and C-host custom handler (`0227`).
+        let prev_sig = signal(11, cob_sig_handler as *const () as usize);
+        assert_eq!(
+            coblang_rt::cob_call_with_exception_check_win32(
+                c"WIN_FIBER_RAISE_SIG_10G".as_ptr(),
+                0,
+                core::ptr::null(),
+            ),
+            -3
+        );
+        WIN32_CUSTOM_SIG_HIT.store(false, Ordering::SeqCst);
+        let _ = signal(11, win32_custom_sigsegv_wrapper as *const () as usize);
+        assert_eq!(
+            coblang_rt::cob_call_with_exception_check_win32(
+                c"WIN_FIBER_RAISE_SIG_10G".as_ptr(),
+                0,
+                core::ptr::null(),
+            ),
+            -3
+        );
+        assert!(WIN32_CUSTOM_SIG_HIT.load(Ordering::SeqCst));
+        let _ = signal(11, prev_sig);
     }
 }
 

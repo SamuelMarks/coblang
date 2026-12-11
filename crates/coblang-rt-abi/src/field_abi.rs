@@ -268,7 +268,7 @@ pub unsafe extern "C" fn coblang_rt_move_desc(
             });
             crate::m11_abi::free_all_tracked_heap_blocks();
             if crate::cob_lifecycle_abi::with_c_abi_state(|st| st.stop_run_exit_enabled) {
-                std::process::exit(1);
+                crate::exit_process_flushing_coverage(1);
             }
             return 1;
         }

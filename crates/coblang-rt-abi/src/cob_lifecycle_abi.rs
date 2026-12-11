@@ -1153,7 +1153,7 @@ pub unsafe extern "C" fn cob_check_version(
         st.stop_run_exit_enabled
     });
     if should_exit {
-        std::process::exit(1);
+        crate::exit_process_flushing_coverage(1);
     }
     1
 }
@@ -1861,12 +1861,24 @@ pub fn try_intercept_stop_run_or_fatal(explicit_status: Option<i32>) {
 }
 
 #[cfg(windows)]
-/// Audited Win32 Fiber bridge implementing SEH-free non-local exit recovery for `cob_call_with_exception_check`.
+/// Audited Win32 Fiber bridge implementing SEH-free non-local exit recovery and UCRT
+/// fiber-local (`__acrt_ptd` FLS) signal propagation for `cob_call_with_exception_check`.
 mod win32_fiber_exception {
     use core::ffi::{c_char, c_int, c_void};
+    use std::cell::Cell;
+
+    /// Windows UCRT `SIGILL` signal number (`4`), stored per-fiber in `__acrt_ptd`.
+    const WIN32_UCRT_SIGILL: c_int = 4;
+    /// Windows UCRT `SIGFPE` signal number (`8`), stored per-fiber in `__acrt_ptd`.
+    const WIN32_UCRT_SIGFPE: c_int = 8;
 
     /// Fiber starter callback signature (`LPFIBER_START_ROUTINE`).
     type FiberStartRoutine = unsafe extern "system" fn(*mut c_void);
+
+    thread_local! {
+        /// Active Win32 worker fiber address (`0` when the thread is not inside a worker fiber).
+        static ACTIVE_WORKER_FIBER: Cell<usize> = const { Cell::new(0) };
+    }
 
     #[expect(
         unsafe_code,
@@ -1908,10 +1920,57 @@ mod win32_fiber_exception {
         pub(super) fn DeleteFiber(lpFiber: *mut c_void);
     }
 
+    /// Returns the currently executing Win32 worker fiber address on this thread (`0` if top-level).
+    pub(super) fn active_worker_fiber_addr() -> usize {
+        ACTIVE_WORKER_FIBER.with(Cell::get)
+    }
+
+    /// Updates the currently executing Win32 worker fiber address on this thread.
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - Active worker fiber address (`0` when leaving the outermost worker fiber).
+    pub(super) fn set_active_worker_fiber_addr(addr: usize) {
+        ACTIVE_WORKER_FIBER.with(|slot| slot.set(addr));
+    }
+
+    /// Snapshots a single UCRT fiber-local (`__acrt_ptd` FLS) signal handler on the calling fiber without altering it.
+    ///
+    /// # Arguments
+    ///
+    /// * `signum` - UCRT fiber-local exception signal (`4` = `SIGILL`, `8` = `SIGFPE`, `11` = `SIGSEGV`).
+    fn snapshot_one_ucrt_fiber_signal(signum: c_int) -> usize {
+        crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| {
+            #[expect(
+                unsafe_code,
+                reason = "Audited UCRT `signal` probe-and-restore on the calling fiber's `__acrt_ptd`."
+            )]
+            // SAFETY: Temporarily swapping to `SIG_DFL` (`0`) and restoring `prev` on the current fiber is single-thread atomic.
+            unsafe {
+                let prev = super::signal(signum, 0);
+                let _ = super::signal(signum, prev);
+                prev
+            }
+        })
+    }
+
+    /// Captures the calling thread/fiber's active UCRT fiber-local `(SIGILL, SIGFPE, SIGSEGV)` dispositions.
+    ///
+    /// Microsoft's Universal CRT (`ucrtbase.dll`) stores `_pxcptacttab` (`SIGILL`, `SIGFPE`, `SIGSEGV`)
+    /// in Fiber-Local Storage (`FlsAlloc`), so a freshly created Win32 fiber starts with `SIG_DFL` (`0`)
+    /// unless the caller's dispositions are explicitly propagated onto the worker fiber.
+    pub(super) fn snapshot_caller_ucrt_fiber_signals() -> (usize, usize, usize) {
+        (
+            snapshot_one_ucrt_fiber_signal(WIN32_UCRT_SIGILL),
+            snapshot_one_ucrt_fiber_signal(WIN32_UCRT_SIGFPE),
+            snapshot_one_ucrt_fiber_signal(super::POSIX_SIGSEGV),
+        )
+    }
+
     /// Shared stack-allocated state passed between [`super::cob_call_with_exception_check_win32`] and its worker fiber.
     #[repr(C)]
     pub(super) struct WinExceptionFiberCtx {
-        /// Caller fiber handle returned by [`ConvertThreadToFiber`].
+        /// Caller fiber handle (`ConvertThreadToFiber` or outer active worker fiber).
         pub(super) caller_fiber: *mut c_void,
         /// Target COBOL/C module name C string.
         pub(super) name: *const c_char,
@@ -1919,25 +1978,37 @@ mod win32_fiber_exception {
         pub(super) argc: i32,
         /// Argument pointer vector forwarded to [`super::cob_call_checked_inner`].
         pub(super) argv: *const *mut c_void,
+        /// Caller fiber's UCRT `SIGILL` (`4`) disposition propagated onto the worker fiber's FLS `__acrt_ptd`.
+        pub(super) caller_sigill: usize,
+        /// Caller fiber's UCRT `SIGFPE` (`8`) disposition propagated onto the worker fiber's FLS `__acrt_ptd`.
+        pub(super) caller_sigfpe: usize,
+        /// Caller fiber's UCRT `SIGSEGV` (`11`) disposition propagated onto the worker fiber's FLS `__acrt_ptd`.
+        pub(super) caller_sigsegv: usize,
         /// Normal completion return code from [`super::cob_call_checked_inner`].
         pub(super) call_rc: i32,
         /// Non-local exit code (`1` = `STOP RUN`, `2` = fatal error, `4` = signal), or `0` on normal return.
         pub(super) jmp_code: c_int,
     }
 
-    /// Worker fiber entrypoint executing [`super::cob_call_checked_inner`] and switching back to `caller_fiber`.
+    /// Worker fiber entrypoint propagating UCRT fiber-local signal handlers, executing
+    /// [`super::cob_call_checked_inner`], and switching back to `caller_fiber`.
     ///
     /// # Arguments
     ///
     /// * `param` - Pointer to the caller's [`WinExceptionFiberCtx`].
     #[expect(
         unsafe_code,
-        reason = "Audited `LPFIBER_START_ROUTINE` callback invoking `cob_call_checked_inner` and returning via `SwitchToFiber`."
+        reason = "Audited `LPFIBER_START_ROUTINE` callback propagating UCRT FLS signal dispositions, invoking `cob_call_checked_inner`, and returning via `SwitchToFiber`."
     )]
     pub(super) unsafe extern "system" fn fiber_entry(param: *mut c_void) {
         let ctx_ptr = param.cast::<WinExceptionFiberCtx>();
         // SAFETY: `ctx_ptr` points to the live stack-allocated `WinExceptionFiberCtx` on `caller_fiber`; raw field reads avoid `&mut` aliasing across non-local jumps.
         unsafe {
+            crate::cob_gcobol_posix_abi::with_suppressed_ucrt_invalid_param(|| {
+                let _ = super::signal(WIN32_UCRT_SIGILL, (*ctx_ptr).caller_sigill);
+                let _ = super::signal(WIN32_UCRT_SIGFPE, (*ctx_ptr).caller_sigfpe);
+                let _ = super::signal(super::POSIX_SIGSEGV, (*ctx_ptr).caller_sigsegv);
+            });
             let rc =
                 super::cob_call_checked_inner((*ctx_ptr).name, (*ctx_ptr).argc, (*ctx_ptr).argv);
             (*ctx_ptr).call_rc = rc;
@@ -1970,6 +2041,10 @@ mod win32_fiber_exception {
 /// `STOP RUN`, fatal COBOL runtime errors, and `SIGSEGV` signal handlers return to the C host
 /// without `RtlUnwindEx` unwinding across nounwind Rust `extern "C"` frames.
 ///
+/// Propagates UCRT fiber-local (`__acrt_ptd` FLS) `SIGILL`, `SIGFPE`, and `SIGSEGV` signal
+/// dispositions onto the worker fiber so `raise(SIGSEGV)` invokes C-host and `COB_SIGNAL_REGIME`
+/// handlers rather than falling back to UCRT default `_exit(3)`.
+///
 /// # Arguments
 ///
 /// * `name` - NUL-terminated target COBOL/C module name.
@@ -1990,17 +2065,30 @@ pub unsafe extern "C" fn cob_call_with_exception_check_win32(
     arg_count: i32,
     arg_ptrs: *const *mut c_void,
 ) -> i32 {
-    // SAFETY: Converts current OS thread to a fiber for cooperative worker switch and restores it before return.
-    let mut ctx = unsafe {
-        let caller_fiber = win32_fiber_exception::ConvertThreadToFiber(core::ptr::null_mut());
-        win32_fiber_exception::WinExceptionFiberCtx {
-            caller_fiber,
-            name,
-            argc: arg_count,
-            argv: arg_ptrs,
-            call_rc: 0,
-            jmp_code: 0,
-        }
+    let (caller_sigill, caller_sigfpe, caller_sigsegv) =
+        win32_fiber_exception::snapshot_caller_ucrt_fiber_signals();
+    let prev_worker_addr = win32_fiber_exception::active_worker_fiber_addr();
+    let (caller_fiber, converted_thread) = if prev_worker_addr == 0 {
+        // SAFETY: Current thread is not inside an active worker fiber; converts OS thread to fiber.
+        (
+            unsafe { win32_fiber_exception::ConvertThreadToFiber(core::ptr::null_mut()) },
+            true,
+        )
+    } else {
+        (prev_worker_addr as *mut c_void, false)
+    };
+    let prev_jmp_env = ACTIVE_JMP_ENV.load(Ordering::SeqCst);
+    let prev_jmp_fn = ACTIVE_JMP_FN.load(Ordering::SeqCst);
+    let mut ctx = win32_fiber_exception::WinExceptionFiberCtx {
+        caller_fiber,
+        name,
+        argc: arg_count,
+        argv: arg_ptrs,
+        caller_sigill,
+        caller_sigfpe,
+        caller_sigsegv,
+        call_rc: 0,
+        jmp_code: 0,
     };
     // SAFETY: `ctx` lives on `caller_fiber`'s stack until `SwitchToFiber` returns and `worker` is deleted.
     unsafe {
@@ -2008,15 +2096,22 @@ pub unsafe extern "C" fn cob_call_with_exception_check_win32(
         let worker =
             win32_fiber_exception::CreateFiber(0, win32_fiber_exception::fiber_entry, ctx_ptr);
         cob_enter_exception_check(ctx_ptr, Some(win32_fiber_exception::fiber_jump_bridge));
+        win32_fiber_exception::set_active_worker_fiber_addr(worker as usize);
         win32_fiber_exception::SwitchToFiber(worker);
+        win32_fiber_exception::set_active_worker_fiber_addr(prev_worker_addr);
         win32_fiber_exception::DeleteFiber(worker);
-        let _ = win32_fiber_exception::ConvertFiberToThread();
+        if converted_thread {
+            let _ = win32_fiber_exception::ConvertFiberToThread();
+        }
     }
-    if ctx.jmp_code != 0 {
+    let out_rc = if ctx.jmp_code != 0 {
         cob_leave_exception_check(ctx.jmp_code)
     } else {
         cob_finish_exception_check(ctx.call_rc)
-    }
+    };
+    ACTIVE_JMP_ENV.store(prev_jmp_env, Ordering::SeqCst);
+    ACTIVE_JMP_FN.store(prev_jmp_fn, Ordering::SeqCst);
+    out_rc
 }
 
 /// Runs all registered `CBL_EXIT_PROC` procedures in LIFO order once per run unit.
@@ -2169,7 +2264,7 @@ pub extern "C" fn cob_stop_run(status: i32) {
         flag
     });
     if should_exit {
-        std::process::exit(code);
+        crate::exit_process_flushing_coverage(code);
     }
 }
 
@@ -2616,7 +2711,7 @@ pub unsafe extern "C" fn cob_call_c_host(
             st.stop_run_exit_enabled
         });
         if should_exit {
-            std::process::exit(1);
+            crate::exit_process_flushing_coverage(1);
         }
         return -1;
     }
@@ -3430,7 +3525,7 @@ pub unsafe extern "C" fn coblang_rt_copy_cli_arg(
         }
         let _ = io::stderr().flush();
         if should_exit_on_unhandled_call_error() {
-            std::process::exit(1);
+            crate::exit_process_flushing_coverage(1);
         }
         return -1;
     }
@@ -3510,7 +3605,7 @@ fn report_unhandled_fatal_ec(ec: ExceptionCode) {
     try_intercept_stop_run_or_fatal(Some(1));
     run_registered_exit_procs_once();
     if should_exit_on_unhandled_call_error() {
-        std::process::exit(1);
+        crate::exit_process_flushing_coverage(1);
     }
 }
 
@@ -3874,7 +3969,7 @@ fn handle_unresolved_call_invoke(
         try_intercept_stop_run_or_fatal(Some(1));
         run_registered_exit_procs_once();
         if should_exit_on_unhandled_call_error() {
-            std::process::exit(1);
+            crate::exit_process_flushing_coverage(1);
         }
     }
     -1
@@ -3904,7 +3999,7 @@ fn handle_chaining_call_invoke(pushed_caller: bool) -> i32 {
     }
     let _ = io::stderr().flush();
     if should_exit_on_unhandled_call_error() {
-        std::process::exit(1);
+        crate::exit_process_flushing_coverage(1);
     }
     -1
 }
@@ -4505,7 +4600,7 @@ fn verify_or_implicitly_init_for_c_entry() {
             "libcob: error: cob_init() has not been called"
         );
         let _ = io::stderr().flush();
-        std::process::exit(1);
+        crate::exit_process_flushing_coverage(1);
     }
 }
 

@@ -523,7 +523,7 @@ pub unsafe extern "C" fn coblang_rt_resolve_external(
                 );
                 let _ = io::stderr().flush();
                 if crate::cob_lifecycle_abi::should_exit_on_unhandled_call_error() {
-                    std::process::exit(1);
+                    crate::exit_process_flushing_coverage(1);
                 }
                 return core::ptr::null_mut();
             }

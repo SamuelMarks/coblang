@@ -1270,7 +1270,7 @@ pub unsafe extern "C" fn coblang_rt_file_fatal_abort(spec_ptr: *const u8, spec_l
     let _ = io::stderr().flush();
     crate::coblang_rt_prepare_stop_run(1);
     if !suppress {
-        std::process::exit(1);
+        crate::exit_process_flushing_coverage(1);
     }
     1
 }

@@ -185,6 +185,41 @@ pub fn set_run_unit_initialized(initialized: bool) {
     RUN_UNIT_INITIALIZED.store(initialized, AtomicOrdering::SeqCst);
 }
 
+/// Flushes in-memory LLVM `instrprof` counters on Windows under `cargo llvm-cov` before
+/// terminating the current process via [`std::process::exit`].
+///
+/// On `*-pc-windows-msvc`, [`std::process::exit`] invokes `Kernel32::ExitProcess` directly without
+/// draining the executable's CRT `_atexit_table` where `compiler-rt` registers
+/// `__llvm_profile_write_file` (`.CRT$XCU`). Explicitly flushing prior to termination preserves
+/// `.profraw` hits recorded in isolated child-process exit workers.
+///
+/// # Arguments
+///
+/// * `code` - Process termination exit status code.
+#[allow(unexpected_cfgs)]
+pub(crate) fn exit_process_flushing_coverage(code: i32) -> ! {
+    #[cfg(all(coverage, windows))]
+    {
+        #[expect(
+            unsafe_code,
+            reason = "Audited `compiler-rt` `__llvm_profile_write_file` FFI declaration under `cfg(coverage)`."
+        )]
+        unsafe extern "C" {
+            /// Writes accumulated LLVM coverage instrumentation counters to `LLVM_PROFILE_FILE`.
+            fn __llvm_profile_write_file() -> core::ffi::c_int;
+        }
+        #[expect(
+            unsafe_code,
+            reason = "Flushes `.profraw` coverage counters before `ExitProcess` terminates the worker."
+        )]
+        // SAFETY: Provided by `profiler_builtins` whenever `rustc` compiles with `-C instrument-coverage`.
+        unsafe {
+            let _ = __llvm_profile_write_file();
+        }
+    }
+    std::process::exit(code)
+}
+
 /// Returns `true` when `-fimplicit-init` automatic initialization on C-to-COBOL entry is enabled.
 #[must_use]
 pub fn is_implicit_init_enabled() -> bool {

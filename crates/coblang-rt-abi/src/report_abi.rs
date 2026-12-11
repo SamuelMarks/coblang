@@ -907,7 +907,7 @@ pub unsafe extern "C" fn coblang_rt_report_begin_generate(
         );
         let _ = std::io::stderr().flush();
         if implicit_close_open_files_with_warning(&site) {
-            std::process::exit(1);
+            crate::exit_process_flushing_coverage(1);
         }
         return 1;
     }
@@ -981,7 +981,7 @@ pub unsafe extern "C" fn coblang_rt_report_begin_terminate(
         );
         let _ = std::io::stderr().flush();
         if implicit_close_open_files_with_warning(&site) {
-            std::process::exit(1);
+            crate::exit_process_flushing_coverage(1);
         }
         return 1;
     }

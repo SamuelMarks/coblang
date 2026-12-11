@@ -587,6 +587,7 @@ def run_coverage_gate(repo_root: pathlib.Path, env: dict[str, str]) -> None:
         report = json.loads(summary_json.read_text(encoding="utf-8"))
 
     totals = report["data"][0]["totals"]
+    failed_metrics: list[str] = []
     for metric in ("functions", "lines", "branches"):
         info = totals[metric]
         count = int(info["count"])
@@ -594,6 +595,7 @@ def run_coverage_gate(repo_root: pathlib.Path, env: dict[str, str]) -> None:
         pct = float(info["percent"])
         print(f"  {metric:10s}: {covered}/{count} ({pct:.2f}%)")
         if count > 0 and covered != count:
+            failed_metrics.append(f"{metric} ({covered}/{count})")
             print(
                 f"Coverage gate failed: {metric} covered {covered}/{count}",
                 file=sys.stderr,
@@ -602,10 +604,11 @@ def run_coverage_gate(repo_root: pathlib.Path, env: dict[str, str]) -> None:
                 sm = file_entry["summary"][metric]
                 if int(sm["count"]) > 0 and int(sm["covered"]) != int(sm["count"]):
                     print(
-                        f"  uncovered in {file_entry['filename']}: {sm['covered']}/{sm['count']}",
+                        f"  uncovered {metric} in {file_entry['filename']}: {sm['covered']}/{sm['count']}",
                         file=sys.stderr,
                     )
-            raise RuntimeError(f"{metric} coverage below 100%: {covered}/{count}")
+    if failed_metrics:
+        raise RuntimeError(f"coverage below 100%: {', '.join(failed_metrics)}")
 
 
 def run_checked_step(
