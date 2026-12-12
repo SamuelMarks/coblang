@@ -76,6 +76,8 @@ pub struct CdfEnv {
     external_params: BTreeMap<String, CdfValue>,
     /// Saved variable snapshots pushed by `>>PUSH`.
     saved_stack: Vec<(BTreeMap<String, CdfValue>, BTreeMap<String, String>)>,
+    /// Uppercase variable names explicitly supplied via CLI `-D` definitions (preserved across target switches).
+    user_defined_keys: std::collections::BTreeSet<String>,
     /// Active dialect disposition for `>>DEFINE CONSTANT` (`define-constant-directive`).
     define_constant_disp: FeatureDisposition,
     /// Active dialect disposition for `CONTROL DIVISION` (`control-division`).
@@ -98,6 +100,7 @@ impl Default for CdfEnv {
             raw_tokens: BTreeMap::new(),
             external_params: BTreeMap::new(),
             saved_stack: Vec::new(),
+            user_defined_keys: std::collections::BTreeSet::new(),
             define_constant_disp: FeatureDisposition::Ok,
             control_division_disp: FeatureDisposition::Ok,
             dialect_label: String::from("GnuCOBOL"),
@@ -137,10 +140,7 @@ impl CdfEnv {
         env_vars: &[(String, String)],
     ) -> Self {
         let mut env = Self::new();
-        #[cfg(target_pointer_width = "64")]
-        {
-            env.vars.insert(String::from("P64"), CdfValue::DefinedUnit);
-        }
+        env.vars.insert(String::from("P64"), CdfValue::DefinedUnit);
         for (k, v) in env_vars {
             if !k.is_empty() {
                 env.external_params
@@ -156,17 +156,68 @@ impl CdfEnv {
                 env.raw_tokens.insert(up.clone(), raw);
             }
             env.vars.insert(up.clone(), v.clone());
-            env.external_params.insert(up, v.clone());
+            env.external_params.insert(up.clone(), v.clone());
+            env.user_defined_keys.insert(up);
         }
         env
     }
 
-    /// Applies [`DialectConfig`] feature dispositions (`define-constant-directive`, `control-division`).
+    /// Synchronizes target-architecture and pointer-width CDF compilation variables (`P64`, `P32`, `ILP32`,
+    /// `WASM`, `WASM32`, `WASM64`, `WASI`) without overwriting explicit CLI `-D` definitions.
+    ///
+    /// # Arguments
+    ///
+    /// * `arch` - Target [`coblang_common::TargetArch`].
+    /// * `os` - Target [`coblang_common::TargetOsFamily`].
+    /// * `data_model` - Target [`coblang_common::TargetDataModel`].
+    pub fn configure_target(
+        &mut self,
+        arch: coblang_common::TargetArch,
+        os: coblang_common::TargetOsFamily,
+        data_model: coblang_common::TargetDataModel,
+    ) {
+        for auto_key in ["P64", "P32", "ILP32", "WASM", "WASM32", "WASM64", "WASI"] {
+            if !self.user_defined_keys.contains(auto_key) {
+                self.vars.remove(auto_key);
+            }
+        }
+        let mut set_auto = |key: &str| {
+            if !self.user_defined_keys.contains(key) {
+                self.vars.insert(String::from(key), CdfValue::DefinedUnit);
+            }
+        };
+        match data_model.pointer_byte_width() {
+            coblang_common::PointerByteWidth::Bytes8 => set_auto("P64"),
+            coblang_common::PointerByteWidth::Bytes4 => set_auto("P32"),
+        }
+        if data_model == coblang_common::TargetDataModel::Ilp32 {
+            set_auto("ILP32");
+        }
+        if arch.is_wasm() {
+            set_auto("WASM");
+            if arch == coblang_common::TargetArch::Wasm32 {
+                set_auto("WASM32");
+            } else {
+                set_auto("WASM64");
+            }
+        }
+        if os == coblang_common::TargetOsFamily::Wasi {
+            set_auto("WASI");
+        }
+    }
+
+    /// Applies [`DialectConfig`] feature dispositions (`define-constant-directive`, `control-division`)
+    /// and target-triple CDF compilation symbols (`P64` vs `P32`/`ILP32`/`WASM`/`WASI`).
     ///
     /// # Arguments
     ///
     /// * `dialect_cfg` - Active [`DialectConfig`].
     pub fn configure_dialect(&mut self, dialect_cfg: &DialectConfig) {
+        self.configure_target(
+            dialect_cfg.target_arch,
+            dialect_cfg.target_os,
+            dialect_cfg.data_model,
+        );
         self.define_constant_disp = dialect_cfg
             .feature_rules
             .get("define-constant-directive")

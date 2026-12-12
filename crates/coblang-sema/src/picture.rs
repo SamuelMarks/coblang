@@ -393,7 +393,7 @@ const fn fixed_64bit_digits(dialect: &DialectConfig) -> u8 {
     }
 }
 
-/// Constructs a pictureless platform C `long` [`HirType`] (`4` bytes under `Llp64`, `8` bytes under `Lp64`).
+/// Constructs a pictureless platform C `long` [`HirType`] (`4` bytes under `Ilp32`/`Llp64`, `8` bytes under `Lp64`).
 ///
 /// # Arguments
 ///
@@ -402,7 +402,9 @@ const fn fixed_64bit_digits(dialect: &DialectConfig) -> u8 {
 #[must_use]
 fn fixed_c_long_int(signed: Signedness, dialect: &DialectConfig) -> HirType {
     match dialect.data_model {
-        TargetDataModel::Llp64 => fixed_bin_int(4, 10, signed, BinaryEndianness::Native),
+        TargetDataModel::Ilp32 | TargetDataModel::Llp64 => {
+            fixed_bin_int(4, 10, signed, BinaryEndianness::Native)
+        }
         TargetDataModel::Lp64 => fixed_bin_int(
             8,
             fixed_64bit_digits(dialect),

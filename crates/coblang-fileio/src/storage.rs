@@ -11,6 +11,10 @@ use std::rc::Rc;
 use coblang_common::{CoblangError, FileConnectorId, FileStatusKind, IoSlabCapacity, Result};
 
 use crate::types::{LockMode, OpenMode, ReelMediumKind, WriteSlabPolicy};
+pub use crate::vfs::{
+    MemoryVfs, MemoryVfsStream, VFS_PAGE_BYTES, VirtualFsBackend, global_memory_vfs,
+    normalize_vfs_path,
+};
 
 /// Physical file existence indicator returned by [`StorageBackend::path_exists`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

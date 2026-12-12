@@ -1,13 +1,18 @@
 //! Clean-room `libgcobol` (`__gg__*`) compatibility entrypoints and portable POSIX C-ABI shims
 //! (`posix_errno`, `posix_exit`, `posix_open`, `posix_read`, `posix_write`, `posix_close`, `posix_stat`).
 
-use std::ffi::{CStr, c_char, c_int, c_void};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::collections::BTreeMap;
+#[cfg(any(unix, windows))]
+use std::ffi::c_int;
+use std::ffi::{CStr, c_char, c_void};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::fd::IntoRawFd;
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use crate::cob_field_decimal_abi::{
     cob_cmp, cob_decimal_add, cob_decimal_div, cob_decimal_get_field, cob_decimal_mul,
@@ -524,6 +529,212 @@ pub unsafe extern "C" fn posix_errno(msg_buf: *mut u8, msg_len: usize) -> i32 {
     code
 }
 
+/// Backing stream for a virtual POSIX file descriptor on WebAssembly targets.
+#[derive(Debug)]
+enum VirtualPosixEntry {
+    /// OS / WASI [`File`] handle.
+    OsFile(File),
+    /// Virtual file cursor inside [`coblang_fileio::MemoryVfs`].
+    Vfs {
+        /// Target virtual file path.
+        path: PathBuf,
+        /// Current byte cursor.
+        cursor: u64,
+        /// Whether reads are allowed.
+        readable: bool,
+        /// Whether writes are allowed.
+        writable: bool,
+        /// Whether writes always append at EOF.
+        append: bool,
+    },
+}
+
+/// Pure-Rust virtual POSIX file-descriptor table (`fd >= 1000`) used on WebAssembly targets.
+#[derive(Debug)]
+pub struct VirtualPosixFdTable {
+    /// Monotonically increasing virtual descriptor counter (`>= 1000`).
+    next_fd: i32,
+    /// Open virtual descriptors.
+    entries: BTreeMap<i32, VirtualPosixEntry>,
+}
+
+impl Default for VirtualPosixFdTable {
+    /// Constructs an empty [`VirtualPosixFdTable`] starting at descriptor `1000`.
+    fn default() -> Self {
+        Self {
+            next_fd: 1000,
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+impl VirtualPosixFdTable {
+    /// Allocates the next virtual descriptor and inserts `entry`.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Newly opened [`VirtualPosixEntry`] to bind to the allocated descriptor.
+    fn insert_entry(&mut self, entry: VirtualPosixEntry) -> i32 {
+        let fd = self.next_fd;
+        self.next_fd = self.next_fd.saturating_add(1).max(1000);
+        self.entries.insert(fd, entry);
+        fd
+    }
+
+    /// Opens `path_str` inside [`coblang_fileio::global_memory_vfs`] with `COB_POSIX_O_*` `flags`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path_str` - Virtual file path string.
+    /// * `flags` - Bitmask of `COB_POSIX_O_*` flags.
+    pub fn open_vfs(&mut self, path_str: &str, flags: i32) -> i32 {
+        use coblang_fileio::VirtualFsBackend as _;
+
+        let vfs = coblang_fileio::global_memory_vfs();
+        let path = Path::new(path_str);
+        let acc = flags & COB_POSIX_O_ACCMODE;
+        let (readable, writable) = match acc {
+            COB_POSIX_O_WRONLY => (false, true),
+            COB_POSIX_O_RDWR => (true, true),
+            _ => (true, false),
+        };
+        let create = (flags & COB_POSIX_O_CREAT) != 0;
+        let trunc = (flags & COB_POSIX_O_TRUNC) != 0;
+        let append = (flags & COB_POSIX_O_APPEND) != 0;
+        if !vfs.file_exists(path) {
+            if !create || !writable {
+                return -1;
+            }
+            vfs.mount_file(path, &[]);
+        } else if trunc && writable {
+            let _ = vfs.truncate_file(path, 0);
+        }
+        let cursor = if append {
+            vfs.file_len(path).unwrap_or(0)
+        } else {
+            0
+        };
+        self.insert_entry(VirtualPosixEntry::Vfs {
+            path: path.to_path_buf(),
+            cursor,
+            readable,
+            writable,
+            append,
+        })
+    }
+
+    /// Wraps an opened OS/WASI [`File`] in a virtual file descriptor.
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - Newly opened [`File`].
+    pub fn register_os_file(&mut self, file: File) -> i32 {
+        self.insert_entry(VirtualPosixEntry::OsFile(file))
+    }
+
+    /// Reads up to `dst.len()` bytes from virtual `fd` (`-1` on unknown or write-only descriptor).
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Virtual file descriptor.
+    /// * `dst` - Destination buffer.
+    pub fn read_fd(&mut self, fd: i32, dst: &mut [u8]) -> isize {
+        use coblang_fileio::VirtualFsBackend as _;
+
+        let Some(entry) = self.entries.get_mut(&fd) else {
+            return -1;
+        };
+        match entry {
+            VirtualPosixEntry::OsFile(f) => f
+                .read(dst)
+                .ok()
+                .and_then(|n| isize::try_from(n).ok())
+                .unwrap_or(-1),
+            VirtualPosixEntry::Vfs {
+                path,
+                cursor,
+                readable,
+                ..
+            } => {
+                if !*readable {
+                    return -1;
+                }
+                let Ok(n) = coblang_fileio::global_memory_vfs().read_at(path, *cursor, dst) else {
+                    return -1;
+                };
+                *cursor = cursor.saturating_add(n as u64);
+                isize::try_from(n).unwrap_or(-1)
+            }
+        }
+    }
+
+    /// Writes `src` to virtual `fd` (`-1` on unknown or read-only descriptor).
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Virtual file descriptor.
+    /// * `src` - Source bytes.
+    pub fn write_fd(&mut self, fd: i32, src: &[u8]) -> isize {
+        use coblang_fileio::VirtualFsBackend as _;
+
+        let Some(entry) = self.entries.get_mut(&fd) else {
+            return -1;
+        };
+        match entry {
+            VirtualPosixEntry::OsFile(f) => f
+                .write_all(src)
+                .ok()
+                .and_then(|()| isize::try_from(src.len()).ok())
+                .unwrap_or(-1),
+            VirtualPosixEntry::Vfs {
+                path,
+                cursor,
+                writable,
+                append,
+                ..
+            } => {
+                if !*writable {
+                    return -1;
+                }
+                let vfs = coblang_fileio::global_memory_vfs();
+                let res = if *append {
+                    vfs.append_bytes(path, src)
+                } else {
+                    vfs.write_at(path, *cursor, src)
+                        .map(|()| cursor.saturating_add(src.len() as u64))
+                };
+                res.ok()
+                    .and_then(|end| {
+                        *cursor = end;
+                        isize::try_from(src.len()).ok()
+                    })
+                    .unwrap_or(-1)
+            }
+        }
+    }
+
+    /// Closes virtual `fd`, returning `0` on success or `-1` if `fd` was not open.
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Virtual file descriptor to close.
+    pub fn close_fd(&mut self, fd: i32) -> i32 {
+        if self.entries.remove(&fd).is_some() {
+            0
+        } else {
+            -1
+        }
+    }
+}
+
+/// Returns the process-wide [`VirtualPosixFdTable`] mutex.
+#[must_use]
+pub fn virtual_posix_fd_table() -> &'static Mutex<VirtualPosixFdTable> {
+    /// Lazily initialized virtual POSIX file-descriptor table.
+    static TABLE: OnceLock<Mutex<VirtualPosixFdTable>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(VirtualPosixFdTable::default()))
+}
+
 /// Terminates the process with `status` when `stop_run_exit_enabled` is active (`posix_exit`).
 ///
 /// # Arguments
@@ -557,6 +768,13 @@ pub unsafe extern "C" fn posix_open(path: *const c_char, flags: i32, mode: u32) 
     }
     // SAFETY: Validated non-null `path`.
     let path_str = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+    if crate::wasm_host_abi::is_memory_vfs_mode_active() {
+        let _ = mode;
+        let mut guard = virtual_posix_fd_table()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        return guard.open_vfs(path_str.as_ref(), flags);
+    }
     let acc = flags & COB_POSIX_O_ACCMODE;
     let mut opts = OpenOptions::new();
     match acc {
@@ -595,6 +813,11 @@ pub unsafe extern "C" fn posix_open(path: *const c_char, flags: i32, mode: u32) 
             // SAFETY: `raw_h` is a newly opened Win32 `HANDLE` transferred exclusively to UCRT `_open_osfhandle`.
             unsafe { _open_osfhandle(raw_h, 0) }
         }
+        #[cfg(target_family = "wasm")]
+        Ok(file) => virtual_posix_fd_table()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register_os_file(file),
         Err(_) => -1,
     }
 }
@@ -619,6 +842,14 @@ pub unsafe extern "C" fn posix_read(fd: i32, buf: *mut u8, count: usize) -> isiz
     if fd < 0 || buf.is_null() {
         return -1;
     }
+    if fd >= 1000 && crate::wasm_host_abi::is_memory_vfs_mode_active() {
+        // SAFETY: Validated non-null `buf` and `count > 0`.
+        let dst = unsafe { core::slice::from_raw_parts_mut(buf, count) };
+        return virtual_posix_fd_table()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .read_fd(fd, dst);
+    }
     #[cfg(unix)]
     // SAFETY: Validated `fd >= 0`, non-null `buf`, and `count > 0`.
     unsafe {
@@ -632,6 +863,32 @@ pub unsafe extern "C" fn posix_read(fd: i32, buf: *mut u8, count: usize) -> isiz
             let n = unsafe { _read(fd, buf.cast::<c_void>(), clamped) };
             isize::try_from(n).unwrap_or(-1)
         })
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        // SAFETY: Validated non-null `buf` and `count > 0`.
+        let dst = unsafe { core::slice::from_raw_parts_mut(buf, count) };
+        if fd == 0 {
+            if crate::wasm_host_abi::is_virtual_stdio_enabled() {
+                let mut reader = crate::wasm_host_abi::VirtualStdinReader::default();
+                reader
+                    .read(dst)
+                    .ok()
+                    .and_then(|n| isize::try_from(n).ok())
+                    .unwrap_or(-1)
+            } else {
+                io::stdin()
+                    .read(dst)
+                    .ok()
+                    .and_then(|n| isize::try_from(n).ok())
+                    .unwrap_or(-1)
+            }
+        } else {
+            virtual_posix_fd_table()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .read_fd(fd, dst)
+        }
     }
 }
 
@@ -658,6 +915,14 @@ pub unsafe extern "C" fn posix_write(fd: i32, buf: *const u8, count: usize) -> i
     if fd < 0 || buf.is_null() {
         return -1;
     }
+    if fd >= 1000 && crate::wasm_host_abi::is_memory_vfs_mode_active() {
+        // SAFETY: Validated non-null `buf` and `count > 0`.
+        let src = unsafe { core::slice::from_raw_parts(buf, count) };
+        return virtual_posix_fd_table()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .write_fd(fd, src);
+    }
     #[cfg(unix)]
     // SAFETY: Validated `fd >= 0`, non-null `buf`, and `count > 0`.
     unsafe {
@@ -671,6 +936,39 @@ pub unsafe extern "C" fn posix_write(fd: i32, buf: *const u8, count: usize) -> i
             let n = unsafe { _write(fd, buf.cast::<c_void>(), clamped) };
             isize::try_from(n).unwrap_or(-1)
         })
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        // SAFETY: Validated non-null `buf` and `count > 0`.
+        let src = unsafe { core::slice::from_raw_parts(buf, count) };
+        if fd == 1 {
+            let res = if crate::wasm_host_abi::is_virtual_stdio_enabled() {
+                crate::wasm_host_abi::VirtualStdoutWriter.write_all(src)
+            } else {
+                io::stdout().write_all(src)
+            };
+            if res.is_ok() {
+                isize::try_from(count).unwrap_or(-1)
+            } else {
+                -1
+            }
+        } else if fd == 2 {
+            let res = if crate::wasm_host_abi::is_virtual_stdio_enabled() {
+                crate::wasm_host_abi::VirtualStderrWriter.write_all(src)
+            } else {
+                io::stderr().write_all(src)
+            };
+            if res.is_ok() {
+                isize::try_from(count).unwrap_or(-1)
+            } else {
+                -1
+            }
+        } else {
+            virtual_posix_fd_table()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .write_fd(fd, src)
+        }
     }
 }
 
@@ -688,6 +986,12 @@ pub extern "C" fn posix_close(fd: i32) -> i32 {
     if fd < 0 {
         return -1;
     }
+    if fd >= 1000 && crate::wasm_host_abi::is_memory_vfs_mode_active() {
+        return virtual_posix_fd_table()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close_fd(fd);
+    }
     #[cfg(unix)]
     // SAFETY: Validated `fd >= 0`; OS `close` handles invalid descriptors by returning `-1`.
     unsafe {
@@ -699,6 +1003,13 @@ pub extern "C" fn posix_close(fd: i32) -> i32 {
             // SAFETY: Validated `fd >= 0`; UCRT `_close` returns `-1` cleanly with invalid-param handler suppressed.
             unsafe { _close(fd) }
         })
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        virtual_posix_fd_table()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close_fd(fd)
     }
 }
 
@@ -735,6 +1046,34 @@ pub const fn synthesize_windows_stat_mode(file_attrs: u32, is_dir: bool) -> u64 
     }
 }
 
+/// Synthesizes a [`CobPosixStatBuf`] for a virtual file inside [`coblang_fileio::global_memory_vfs`].
+///
+/// # Arguments
+///
+/// * `path` - Virtual file path.
+#[must_use]
+fn stat_buf_from_memory_vfs(path: &Path) -> Option<CobPosixStatBuf> {
+    use coblang_fileio::VirtualFsBackend as _;
+    let len = coblang_fileio::global_memory_vfs().file_len(path)?;
+    let fsize = i64::try_from(len).unwrap_or(i64::MAX);
+    let (ts, _) = coblang_common::current_unix_timestamp_utc();
+    Some(CobPosixStatBuf {
+        st_dev: 0,
+        st_ino: 0,
+        st_mode: 0o100_644,
+        st_nlink: 1,
+        st_uid: 0,
+        st_gid: 0,
+        st_rdev: 0,
+        st_size: fsize,
+        st_blksize: 4096,
+        st_blocks: (fsize.saturating_add(511)) / 512,
+        st_atime: ts,
+        st_mtime: ts,
+        st_ctime: ts,
+    })
+}
+
 /// Queries filesystem metadata of `path` into portable [`CobPosixStatBuf`] (`posix_stat`).
 ///
 /// # Arguments
@@ -759,6 +1098,16 @@ pub unsafe extern "C" fn posix_stat(
     }
     // SAFETY: Validated non-null `path`.
     let path_str = unsafe { CStr::from_ptr(path) }.to_string_lossy();
+    if crate::wasm_host_abi::is_memory_vfs_mode_active() {
+        let Some(vfs_stat) = stat_buf_from_memory_vfs(Path::new(path_str.as_ref())) else {
+            return -1;
+        };
+        // SAFETY: Validated non-null `stat_out` and `buf_size >= size_of::<CobPosixStatBuf>()`.
+        unsafe {
+            *stat_out = vfs_stat;
+        }
+        return 0;
+    }
     let Ok(meta) = fs::metadata(path_str.as_ref()) else {
         return -1;
     };
@@ -796,6 +1145,32 @@ pub unsafe extern "C" fn posix_stat(
             st_atime: windows_filetime_to_unix_secs(meta.last_access_time()),
             st_mtime: windows_filetime_to_unix_secs(meta.last_write_time()),
             st_ctime: windows_filetime_to_unix_secs(meta.creation_time()),
+        }
+    };
+    #[cfg(target_family = "wasm")]
+    let populated = {
+        let fsize = i64::try_from(meta.len()).unwrap_or(i64::MAX);
+        let ro_bit = u32::from(meta.permissions().readonly());
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or(0);
+        CobPosixStatBuf {
+            st_dev: 0,
+            st_ino: 0,
+            st_mode: synthesize_windows_stat_mode(ro_bit, meta.is_dir()),
+            st_nlink: 1,
+            st_uid: 0,
+            st_gid: 0,
+            st_rdev: 0,
+            st_size: fsize,
+            st_blksize: 4096,
+            st_blocks: (fsize.saturating_add(511)) / 512,
+            st_atime: mtime,
+            st_mtime: mtime,
+            st_ctime: mtime,
         }
     };
     // SAFETY: Validated non-null `stat_out` and `buf_size >= size_of::<CobPosixStatBuf>()`.
@@ -865,14 +1240,21 @@ unsafe extern "C" {
     fn waitpid(pid: c_int, stat_loc: *mut c_int, options: c_int) -> c_int;
 }
 
+#[cfg(target_family = "wasm")]
+thread_local! {
+    /// Thread-local virtual `errno` slot used on WebAssembly targets.
+    static WASM_THREAD_ERRNO: core::cell::UnsafeCell<i32> = const { core::cell::UnsafeCell::new(0) };
+}
+
 /// Returns the current thread's C runtime `errno` pointer (`int *`).
 #[must_use]
 pub fn hosted_errno_ptr() -> *mut i32 {
+    #[cfg(any(unix, windows))]
     #[expect(
         unsafe_code,
         reason = "Queries thread-local `errno` slot from system `libc`."
     )]
-    // SAFETY: `__error` / `__errno_location` always returns the calling thread's valid `int *` `errno` slot.
+    // SAFETY: `__error` / `__errno_location` / `_errno` always returns the calling thread's valid `int *` `errno` slot.
     unsafe {
         #[cfg(target_os = "macos")]
         {
@@ -886,6 +1268,10 @@ pub fn hosted_errno_ptr() -> *mut i32 {
         {
             _errno()
         }
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        WASM_THREAD_ERRNO.with(core::cell::UnsafeCell::get)
     }
 }
 
@@ -907,6 +1293,7 @@ pub enum HostedStdioKind {
 /// * `kind` - Which standard stream to query.
 #[must_use]
 pub fn hosted_stdio_ptr(kind: HostedStdioKind) -> *mut c_void {
+    #[cfg(any(unix, windows))]
     #[expect(
         unsafe_code,
         reason = "Reads standard C runtime `FILE *` stream globals."
@@ -939,6 +1326,21 @@ pub fn hosted_stdio_ptr(kind: HostedStdioKind) -> *mut c_void {
             __acrt_iob_func(ix)
         }
     }
+    #[cfg(target_family = "wasm")]
+    {
+        /// Static sentinel tokens representing `stdin`, `stdout`, and `stderr` handles on WASM.
+        static WASM_STDIO_TOKENS: [u8; 3] = [0, 1, 2];
+        let idx: usize = match kind {
+            HostedStdioKind::Stdin => 0,
+            HostedStdioKind::Stdout => 1,
+            HostedStdioKind::Stderr => 2,
+        };
+        WASM_STDIO_TOKENS
+            .get(idx)
+            .map_or(core::ptr::null_mut(), |p| {
+                core::ptr::from_ref(p).cast_mut().cast::<c_void>()
+            })
+    }
 }
 
 /// Initializes C timezone globals via `tzset()` and returns `(tzname_ptr, timezone_secs, daylight_flag)`.
@@ -966,9 +1368,21 @@ pub fn hosted_tz_globals() -> (*mut *mut c_char, isize, i32) {
         let dst = *__daylight();
         (__tzname(), tz_sec, dst)
     }
+    #[cfg(target_family = "wasm")]
+    {
+        thread_local! {
+            /// Thread-local 2-element `tzname` pointer pair (`["UTC", "UTC"]`) on WebAssembly.
+            static WASM_TZNAME: core::cell::UnsafeCell<[*mut c_char; 2]> = const {
+                let utc = c"UTC".as_ptr().cast_mut();
+                core::cell::UnsafeCell::new([utc, utc])
+            };
+        }
+        let ptr = WASM_TZNAME.with(|slot| slot.get().cast::<*mut c_char>());
+        (ptr, 0, 0)
+    }
 }
 
-/// Flushes Rust and C standard streams and invokes POSIX `fork()` (returns `-1` with `ENOSYS` on Windows).
+/// Flushes Rust and C standard streams and invokes POSIX `fork()` (returns `-1` with `ENOSYS` on Windows/WASM).
 #[must_use]
 pub fn posix_fork_flushed() -> i32 {
     let _ = io::stdout().flush();
@@ -992,6 +1406,18 @@ pub fn posix_fork_flushed() -> i32 {
     unsafe {
         let _ = fflush(core::ptr::null_mut());
         *_errno() = 40;
+        -1
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        #[expect(
+            unsafe_code,
+            reason = "Sets thread-local WASM `errno = ENOSYS` (`52` in WASI) when `fork` is unsupported."
+        )]
+        // SAFETY: `hosted_errno_ptr()` returns the active thread's valid `i32` slot.
+        unsafe {
+            *hosted_errno_ptr() = 52;
+        }
         -1
     }
 }
@@ -1026,6 +1452,18 @@ pub fn posix_waitpid_status(pid: i32) -> i32 {
         // SAFETY: `_errno()` returns the calling thread's writable `errno` slot.
         unsafe {
             *_errno() = 40;
+        }
+        -1
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        #[expect(
+            unsafe_code,
+            reason = "Sets thread-local WASM `errno = ENOSYS` (`52` in WASI) when `waitpid` is unsupported."
+        )]
+        // SAFETY: `hosted_errno_ptr()` returns the active thread's valid `i32` slot.
+        unsafe {
+            *hosted_errno_ptr() = 52;
         }
         -1
     }

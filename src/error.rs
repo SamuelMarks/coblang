@@ -535,4 +535,94 @@ pub enum CoblangError {
         /// Comma-separated ordered workload stems observed on `platform`.
         actual_stems: String,
     },
+
+    /// Required WebAssembly runtime sysroot or `libcoblang_rt.a` archive could not be located.
+    #[display("WebAssembly sysroot missing for `{triple}` (searched {searched_paths}): {reason}")]
+    #[from(ignore)]
+    WasmSysrootMissing {
+        /// Target WebAssembly triple string (e.g. `"wasm32-wasip1"`).
+        triple: String,
+        /// Formatted list of candidate directories probed during sysroot discovery.
+        searched_paths: String,
+        /// Human-readable explanation and remediation guidance.
+        reason: String,
+    },
+
+    /// Malformed or structurally invalid WebAssembly binary module or component header/section.
+    #[display("invalid WebAssembly binary `{path}` at byte {offset:#x}: {message}")]
+    #[from(ignore)]
+    WasmBinaryValidation {
+        /// Display path or label of the `.wasm` artifact.
+        path: String,
+        /// Zero-based byte offset where validation failed.
+        offset: usize,
+        /// Detailed validation diagnostic message.
+        message: String,
+    },
+
+    /// C-ABI parameter or return-type mismatch between MLIR/LLVM IR declarations and `libcoblang_rt` WASM exports.
+    #[display(
+        "WebAssembly C-ABI signature mismatch on `{symbol}`: expected `{expected_sig}`, found `{found_sig}`"
+    )]
+    #[from(ignore)]
+    WasmAbiSignatureMismatch {
+        /// Exported or imported C-ABI symbol identifier.
+        symbol: String,
+        /// Expected WebAssembly/LLVM function type signature.
+        expected_sig: String,
+        /// Observed WebAssembly/LLVM function type signature.
+        found_sig: String,
+    },
+
+    /// Post-link WebAssembly optimizer (`wasm-opt`) or binary transformer invocation failure.
+    #[display("WebAssembly optimizer `{tool_bin}` failed (exit {exit_code:?}): {stderr}")]
+    #[from(ignore)]
+    WasmOptimizerInvocation {
+        /// Invoked optimizer executable path or name.
+        tool_bin: String,
+        /// Optional subprocess exit code (`None` on signal/spawn failure).
+        exit_code: Option<i32>,
+        /// Captured combined diagnostic output (`stdout` + `stderr`).
+        stderr: String,
+    },
+
+    /// WASI Preview 2 component embedding or adapter packaging failure.
+    #[display("WASI component packaging failed for `{target}` in stage `{stage}`: {message}")]
+    #[from(ignore)]
+    WasmComponentPackaging {
+        /// Target triple or output artifact identifier.
+        target: String,
+        /// Component pipeline stage (`"wit-embed"`, `"adapter-locate"`, or `"component-new"`).
+        stage: &'static str,
+        /// Detailed failure explanation.
+        message: String,
+    },
+
+    /// WebAssembly Interface Types (`.wit`) synthesis failure for a COBOL compilation unit.
+    #[display("WIT interface generation error in `{program_id}` ({construct}): {reason}")]
+    #[from(ignore)]
+    WitGeneration {
+        /// COBOL `PROGRAM-ID` or `FUNCTION-ID` being exported to WIT.
+        program_id: String,
+        /// Specific COBOL construct (`"LINKAGE SECTION"`, `"PROCEDURE USING"`, etc.).
+        construct: &'static str,
+        /// Detailed reason why WIT generation failed.
+        reason: String,
+    },
+
+    /// Guest execution failure when running a `.wasm` binary inside an external WebAssembly runtime (`wasmtime`).
+    #[display(
+        "WebAssembly runtime `{runtime_bin}` failed on `{module_path}` (exit {exit_code:?}): {stderr}"
+    )]
+    #[from(ignore)]
+    WasmRuntimeExecution {
+        /// Invoked WebAssembly runtime executable path or name.
+        runtime_bin: String,
+        /// Path of the `.wasm` or `.cwasm` artifact executed.
+        module_path: String,
+        /// Optional guest/runtime exit code.
+        exit_code: Option<i32>,
+        /// Captured runtime diagnostic output.
+        stderr: String,
+    },
 }

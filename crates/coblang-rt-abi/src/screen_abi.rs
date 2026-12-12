@@ -17,7 +17,7 @@ use coblang_rt_core::{
 use coblang_screen::{
     AtCompactSpec, CellStyle, ColSpec, CrtStatusCode, CursorFormat, CursorPosition,
     CursorVisibility, KeyEvent, LineSpec, ScreenAttrFlags, ScreenCol, ScreenColor,
-    ScreenDimensions, ScreenRow, TerminalBackend,
+    ScreenDimensions, ScreenRow, TerminalBackend, VirtualGridBackend,
 };
 
 #[cfg(unix)]
@@ -601,6 +601,8 @@ struct ScreenRuntimeState {
     injected_keys: VecDeque<KeyEvent>,
     /// Captured output buffer for headless unit tests when `capture_headless` is enabled.
     captured_ansi: Vec<u8>,
+    /// Deterministic virtual screen framebuffer (`24x80` default) inspectable on WebAssembly and headless hosts.
+    virtual_grid: VirtualGridBackend,
     /// Managed `CBL_GC_WINDOW` z-ordered stack (index `0` = bottom, `last` = top).
     windows: Vec<ManagedGcWindow>,
     /// Next monotonic window number (`1..`).
@@ -620,6 +622,7 @@ impl ScreenRuntimeState {
             stdin_lookahead: VecDeque::new(),
             injected_keys: VecDeque::new(),
             captured_ansi: Vec::new(),
+            virtual_grid: VirtualGridBackend::new_24x80(),
             windows: Vec::new(),
             next_win_num: 1,
         }
@@ -694,7 +697,13 @@ pub fn set_test_stdio_fds(stdin_fd: core::ffi::c_int, stdout_fd: core::ffi::c_in
     });
 }
 
-/// Live ANSI VT100 terminal backend writing directly to stdout (plus test capture buffer).
+/// Returns the active UTF-8 text framebuffer snapshot (`24x80` newline-delimited rows) of the screen engine.
+#[must_use]
+pub fn current_screen_snapshot_utf8() -> String {
+    with_screen_state(|st| st.virtual_grid.snapshot())
+}
+
+/// Live ANSI VT100 terminal backend writing directly to stdout (plus test capture buffer and virtual grid).
 pub struct LiveAnsiBackend<'a> {
     /// Screen dimensions.
     pub dims: ScreenDimensions,
@@ -704,6 +713,8 @@ pub struct LiveAnsiBackend<'a> {
     pub visibility: CursorVisibility,
     /// Reference to test capture buffer.
     pub capture: &'a mut Vec<u8>,
+    /// Mirrored deterministic virtual character grid.
+    pub grid: &'a mut VirtualGridBackend,
     /// Whether stdout is connected to a real TTY (suppresses stdout noise when non-TTY in unit tests).
     pub write_stdout: bool,
 }
@@ -747,6 +758,7 @@ impl LiveAnsiBackend<'_> {
         }
         out.push_str("\x1b[0m");
         self.emit_bytes(out.as_bytes());
+        let _ = self.grid.write_span(clamped, text, style);
         let advance = u16::try_from(written).unwrap_or(self.dims.cols.get());
         let next_col = clamped.col.advance_clamped(advance, self.dims.cols);
         let next_pos = CursorPosition::new(clamped.row, next_col);
@@ -780,6 +792,7 @@ impl TerminalBackend for LiveAnsiBackend<'_> {
         let clamped = pos.clamp_to(self.dims);
         let seq = format!("\x1b[{};{}H", clamped.row.get(), clamped.col.get());
         self.emit_bytes(seq.as_bytes());
+        let _ = self.grid.set_cursor(clamped);
         self.cursor = clamped;
         Ok(())
     }
@@ -791,6 +804,7 @@ impl TerminalBackend for LiveAnsiBackend<'_> {
     /// * `visibility` - Desired [`CursorVisibility`].
     fn set_cursor_visibility(&mut self, visibility: CursorVisibility) -> Result<()> {
         self.visibility = visibility;
+        let _ = self.grid.set_cursor_visibility(visibility);
         let seq = match visibility {
             CursorVisibility::Hidden => "\x1b[?25l",
             CursorVisibility::Normal | CursorVisibility::High => "\x1b[?25h",
@@ -808,6 +822,7 @@ impl TerminalBackend for LiveAnsiBackend<'_> {
         let sgr = format_sgr(style);
         let seq = format!("{sgr}\x1b[2J\x1b[1;1H");
         self.emit_bytes(seq.as_bytes());
+        let _ = self.grid.clear_screen(style);
         self.cursor = CursorPosition::HOME;
         Ok(())
     }
@@ -823,6 +838,7 @@ impl TerminalBackend for LiveAnsiBackend<'_> {
         let sgr = format_sgr(style);
         let seq = format!("{sgr}\x1b[{};1H\x1b[2K", clamped_row.get());
         self.emit_bytes(seq.as_bytes());
+        let _ = self.grid.clear_line(clamped_row, style);
         self.cursor = CursorPosition::new(clamped_row, ScreenCol::ONE);
         Ok(())
     }
@@ -842,6 +858,7 @@ impl TerminalBackend for LiveAnsiBackend<'_> {
             clamped.col.get()
         );
         self.emit_bytes(seq.as_bytes());
+        let _ = self.grid.erase_to_end_of_line(clamped, style);
         self.cursor = clamped;
         Ok(())
     }
@@ -861,6 +878,7 @@ impl TerminalBackend for LiveAnsiBackend<'_> {
             clamped.col.get()
         );
         self.emit_bytes(seq.as_bytes());
+        let _ = self.grid.erase_to_end_of_screen(clamped, style);
         self.cursor = clamped;
         Ok(())
     }
@@ -945,9 +963,12 @@ fn format_sgr(style: CellStyle) -> String {
 ///
 /// * `fd` - File descriptor (`0` stdin, `1` stdout).
 #[must_use]
-#[expect(
-    unsafe_code,
-    reason = "Audited `isatty` call on standard file descriptor."
+#[cfg_attr(
+    any(unix, windows),
+    expect(
+        unsafe_code,
+        reason = "Audited `isatty` call on standard file descriptor."
+    )
 )]
 pub fn fd_is_tty(fd: i32) -> bool {
     #[cfg(unix)]
@@ -980,9 +1001,16 @@ pub fn fd_is_tty(fd: i32) -> bool {
 /// * `stdin_fd` - Input file descriptor (`0` by default).
 #[must_use]
 pub fn should_write_live_tty(stdout_fd: i32, stdin_fd: i32) -> bool {
+    #[cfg(target_os = "wasi")]
+    let wasi_term_active = std::env::var("TERM")
+        .is_ok_and(|t| !t.trim().is_empty() && !t.trim().eq_ignore_ascii_case("dumb"));
+    #[cfg(not(target_os = "wasi"))]
+    let wasi_term_active = false;
+
     fd_is_tty(stdout_fd)
         || fd_is_tty(stdin_fd)
         || std::env::var_os("COBLANG_HEADLESS_PTY").is_some()
+        || wasi_term_active
 }
 
 /// Polls `stdin_fd` (`0` by default) for up to `timeout_ms` (`-1` = block indefinitely) and reads 1 byte.
@@ -1003,6 +1031,11 @@ pub fn poll_stdin_byte(
     timeout_ms: i32,
 ) -> Option<Result<u8>> {
     if let Some(b) = lookahead.pop_front() {
+        return Some(Ok(b));
+    }
+    if crate::wasm_host_abi::is_virtual_stdio_enabled()
+        && let Some(b) = crate::wasm_host_abi::pop_virtual_stdin_byte()
+    {
         return Some(Ok(b));
     }
     #[cfg(unix)]
@@ -1037,7 +1070,22 @@ pub fn poll_stdin_byte(
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (stdin_fd, timeout_ms);
+        let _ = stdin_fd;
+        if let Some(b) = crate::wasm_host_abi::pop_virtual_stdin_byte() {
+            return Some(Ok(b));
+        }
+        #[cfg(target_os = "wasi")]
+        if timeout_ms != 0 {
+            use std::io::Read as _;
+            let mut byte = [0_u8; 1];
+            return match std::io::stdin().read(&mut byte) {
+                Ok(1) => Some(Ok(byte[0])),
+                _ => Some(Err(coblang_common::CoblangError::ScreenBackend {
+                    message: String::from("read(stdin) EOF"),
+                })),
+            };
+        }
+        let _ = timeout_ms;
         None
     }
 }
@@ -1633,6 +1681,7 @@ pub unsafe extern "C" fn coblang_rt_screen_execute_display(
             cursor: cur,
             visibility: CursorVisibility::Normal,
             capture: &mut st.captured_ansi,
+            grid: &mut st.virtual_grid,
             write_stdout: write_tty,
         };
 
@@ -1797,6 +1846,7 @@ pub unsafe extern "C" fn coblang_rt_screen_execute_accept(
                 cursor: cur,
                 visibility: CursorVisibility::Normal,
                 capture: &mut st.captured_ansi,
+                grid: &mut st.virtual_grid,
                 write_stdout: write_tty,
             };
             stage_accept_editors(&items, &overrides, dims, &mut cur, &mut backend)
@@ -1894,6 +1944,7 @@ fn run_live_accept_loop(
                 cursor: cur_ed_pos,
                 visibility: CursorVisibility::Normal,
                 capture: &mut st.captured_ansi,
+                grid: &mut st.virtual_grid,
                 write_stdout: write_tty,
             };
             let _ = backend.set_cursor(cur_ed_pos);
@@ -1911,6 +1962,7 @@ fn run_live_accept_loop(
             cursor: cur_ed_pos,
             visibility: CursorVisibility::Normal,
             capture: &mut st.captured_ansi,
+            grid: &mut st.virtual_grid,
             write_stdout: write_tty,
         };
         if let Some(done_status) = step_live_editor_key(
@@ -2813,7 +2865,11 @@ pub extern "C" fn CBL_GC_SET_SCR_SIZE(lines: i32, cols: i32) -> i32 {
     let c = u16::try_from(cols).unwrap_or(80).clamp(1, 999);
     let sr = ScreenRow::try_new(r).unwrap_or(ScreenRow::ONE);
     let sc = ScreenCol::try_new(c).unwrap_or(ScreenCol::ONE);
-    with_screen_state_mut(|st| st.dims = ScreenDimensions::new(sr, sc));
+    with_screen_state_mut(|st| {
+        let new_dims = ScreenDimensions::new(sr, sc);
+        st.dims = new_dims;
+        st.virtual_grid = VirtualGridBackend::new(new_dims);
+    });
     0
 }
 

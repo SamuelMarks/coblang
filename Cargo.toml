@@ -21,6 +21,7 @@ members = [
     "crates/coblang-rt-abi",
     "crates/coblang-screen",
     "crates/coblang-sort",
+    "crates/coblang-wasm",
     "crates/coblang-xml-json",
     "tools/scaffold-driver",
     "tools/test-runner",
@@ -55,6 +56,7 @@ coblang-dynload = { path = "crates/coblang-dynload" }
 coblang-rt-abi = { path = "crates/coblang-rt-abi" }
 coblang-screen = { path = "crates/coblang-screen" }
 coblang-sort = { path = "crates/coblang-sort" }
+coblang-wasm = { path = "crates/coblang-wasm" }
 coblang-xml-json = { path = "crates/coblang-xml-json" }
 coblang-scaffold-driver = { path = "tools/scaffold-driver" }
 coblang-test-runner = { path = "tools/test-runner" }

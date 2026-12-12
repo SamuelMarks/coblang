@@ -57,30 +57,81 @@ pub unsafe extern "C" fn coblang_rt_accept(
     spec_len: usize,
 ) -> i32 {
     let source = RuntimeAcceptSource::from_abi_code(src_code);
+    if crate::wasm_host_abi::is_virtual_stdio_enabled() {
+        let mut v_in = crate::wasm_host_abi::VirtualStdinReader::default();
+        let mut v_err = crate::wasm_host_abi::VirtualStderrWriter;
+        // SAFETY: Forwarded directly from `coblang_rt_accept` caller preconditions.
+        return unsafe {
+            execute_accept_with_streams(
+                source,
+                is_omitted,
+                (dst_ptr, dst_len),
+                (spec_ptr, spec_len),
+                &mut v_in,
+                &mut v_err,
+            )
+        };
+    }
     let stdin = io::stdin();
     let mut stdin_lock = stdin.lock();
     let mut stderr = io::stderr();
+    // SAFETY: Forwarded directly from `coblang_rt_accept` caller preconditions.
+    unsafe {
+        execute_accept_with_streams(
+            source,
+            is_omitted,
+            (dst_ptr, dst_len),
+            (spec_ptr, spec_len),
+            &mut stdin_lock,
+            &mut stderr,
+        )
+    }
+}
+
+/// Executes `coblang_rt_accept` against the active `stdin` and `stderr` stream implementations.
+///
+/// # Arguments
+///
+/// * `source` - Decoded [`RuntimeAcceptSource`].
+/// * `is_omitted` - Non-zero when destination is `OMITTED`.
+/// * `dst_raw` - `(dst_ptr, dst_len)` destination slice pair.
+/// * `spec_raw` - `(spec_ptr, spec_len)` serialized `RuntimeFieldSpec` pair.
+/// * `stdin_reader` - Buffered input stream (`VirtualStdinReader` or locked `io::Stdin`).
+/// * `stderr_writer` - Error output stream (`VirtualStderrWriter` or `io::Stderr`).
+#[expect(
+    unsafe_code,
+    reason = "Validates caller-supplied `(dst_ptr, dst_len)` and `(spec_ptr, spec_len)` raw slices."
+)]
+unsafe fn execute_accept_with_streams(
+    source: RuntimeAcceptSource,
+    is_omitted: i32,
+    dst_raw: (*mut u8, usize),
+    spec_raw: (*const u8, usize),
+    stdin_reader: &mut dyn io::BufRead,
+    stderr_writer: &mut dyn io::Write,
+) -> i32 {
     let mut host_env = |k: &str| std::env::var(k).ok();
     if is_omitted != 0 {
         return with_global_runtime(|rt| {
             rt.execute_accept(
                 source,
                 AcceptTargetDest::Omitted,
-                &mut stdin_lock,
-                &mut stderr,
+                stdin_reader,
+                stderr_writer,
                 &mut host_env,
             )
         })
         .map_or(-1, AcceptFlowOutcome::to_abi_code);
     }
-    // SAFETY: Caller guarantees `(dst_ptr, dst_len)` and `(spec_ptr, spec_len)` when `is_omitted == 0`.
-    let Ok(buf) = (unsafe { write_raw_slice(dst_ptr, dst_len, "coblang_rt_accept", "dst_ptr") })
+    // SAFETY: Caller guarantees `(dst_ptr, dst_len)` when `is_omitted == 0`.
+    let Ok(buf) =
+        (unsafe { write_raw_slice(dst_raw.0, dst_raw.1, "coblang_rt_accept", "dst_ptr") })
     else {
         return -1;
     };
     // SAFETY: Caller guarantees `(spec_ptr, spec_len)` is readable.
     let Ok(spec_bytes) =
-        (unsafe { read_raw_slice(spec_ptr, spec_len, "coblang_rt_accept", "spec_ptr") })
+        (unsafe { read_raw_slice(spec_raw.0, spec_raw.1, "coblang_rt_accept", "spec_ptr") })
     else {
         return -1;
     };
@@ -88,8 +139,8 @@ pub unsafe extern "C" fn coblang_rt_accept(
         return execute_console_field_accept(
             buf,
             spec_bytes,
-            &mut stdin_lock,
-            &mut stderr,
+            stdin_reader,
+            stderr_writer,
             &mut host_env,
         );
     }
@@ -97,8 +148,8 @@ pub unsafe extern "C" fn coblang_rt_accept(
         rt.execute_accept(
             source,
             AcceptTargetDest::Field { buf, spec_bytes },
-            &mut stdin_lock,
-            &mut stderr,
+            stdin_reader,
+            stderr_writer,
             &mut host_env,
         )
     })
@@ -1010,7 +1061,7 @@ pub unsafe extern "C" fn coblang_rt_unstring_byte_fast(
     src_len: usize,
     delim_and_flags: u32,
     dst_ptrs: *const *mut u8,
-    dst_lens: *const usize,
+    dst_lens: *const u64,
     dst_count: usize,
 ) -> i32 {
     // SAFETY: Validated via `read_raw_slice`.
@@ -1022,7 +1073,7 @@ pub unsafe extern "C" fn coblang_rt_unstring_byte_fast(
     if dst_count > 0 && (dst_ptrs.is_null() || dst_lens.is_null()) {
         return -1;
     }
-    let (ptrs_slice, lens_slice): (&[*mut u8], &[usize]) = if dst_count == 0 {
+    let (ptrs_slice, lens_slice): (&[*mut u8], &[u64]) = if dst_count == 0 {
         (&[], &[])
     } else {
         // SAFETY: `dst_count > 0` and caller guarantees non-null `dst_ptrs` and `dst_lens` (checked above).
@@ -1046,7 +1097,8 @@ pub unsafe extern "C" fn coblang_rt_unstring_byte_fast(
         UnstringMatchMode::Single
     };
     let mut scanner = coblang_pic::UnstringByteScanner::new(src, delim_byte, mode, pad_byte);
-    for (&p, &l) in ptrs_slice.iter().zip(lens_slice.iter()) {
+    for (&p, &l_u64) in ptrs_slice.iter().zip(lens_slice.iter()) {
+        let l = usize::try_from(l_u64).unwrap_or(0);
         // SAFETY: Validated non-null when `l > 0` above; `write_raw_slice` handles `l == 0` safely.
         let _ = unsafe { write_raw_slice(p, l, "coblang_rt_unstring_byte_fast", "dst_ptrs[i]") }
             .map(|dst_buf| scanner.next_into(dst_buf));
@@ -1078,10 +1130,10 @@ pub fn unstring_byte_fast_checked(
         None => (core::ptr::null(), 1),
     };
     let mut ptrs: Vec<*mut u8> = Vec::with_capacity(targets.len());
-    let mut lens: Vec<usize> = Vec::with_capacity(targets.len());
+    let mut lens: Vec<u64> = Vec::with_capacity(targets.len());
     for slot in targets.iter_mut() {
         ptrs.push(slot.as_mut_ptr());
-        lens.push(slot.len());
+        lens.push(slot.len() as u64);
     }
     // SAFETY: `ptrs` and `lens` come from disjoint mutable slices in `targets`, and `s_ptr` is either valid or `(null, 1)`.
     unsafe {

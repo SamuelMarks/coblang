@@ -3,11 +3,11 @@
 ![doc coverage](https://img.shields.io/badge/doc%20coverage-100%25-brightgreen) ![test coverage](https://img.shields.io/badge/test%20coverage-100%25-brightgreen) ![license](https://img.shields.io/badge/license-Apache--2.0%20WITH%20LLVM--exception-blue)
 [![CI & Release](https://github.com/SamuelMarks/coblang/actions/workflows/ci.yml/badge.svg)](https://github.com/SamuelMarks/coblang/actions/workflows/ci.yml)
 
-`coblang` is a clean-room, memory-safe **MLIR 20 / MLIR 23 -> LLVM 20 / LLVM 23** native COBOL compiler and **pure-Rust `libcob` / `libgcobol` ABI-compatible runtime** (`libcoblang_rt` / `coblang_rt.dll`), engineered to compile six decades of COBOL directly to optimized native machine code without an intermediate C transpilation step.
+`coblang` is a clean-room, memory-safe **MLIR 20 / MLIR 23 -> LLVM 20 / LLVM 23** native & WebAssembly COBOL compiler and **pure-Rust `libcob` / `libgcobol` ABI-compatible runtime** (`libcoblang_rt` / `coblang_rt.dll` / `coblang_rt.wasm`), engineered to compile six decades of COBOL directly to optimized native machine code and **WebAssembly (`wasm32-wasip1`, `wasm32-wasip1-threads`, `wasm32-wasip2`, `wasm32-unknown-unknown`, `wasm64-unknown-unknown`)** without an intermediate C transpilation step.
 
 - **Every Formal COBOL Standard (`1960`–`2023`)**: First-class compilation and dialect enforcement across **COBOL-60**, **COBOL-61**, **COBOL-61 Extended**, **COBOL-65**, **COBOL-68**, **COBOL-74**, **COBOL-85**, **COBOL-2002**, **COBOL-2014**, and **COBOL-2023**, alongside major enterprise vendor dialects (`IBM`, `Micro Focus`, `GnuCOBOL`, `ACUCOBOL-GT`, `BS2000`, `X/Open`).
-- **Faster Than Other Open-Source COBOL Compilers**: Outperforms both **`GnuCOBOL` (`cobc`)** (by **~4x–7.7x** geometric mean across Linux, macOS, and Windows) and **`GCC COBOL` (`gcobol`)** (by **~16.7x–20x** geometric mean on Linux `x86_64` and `aarch64`) under `hyperfine --shell=none` differential benchmarks verified for byte-for-byte `stdout` parity — see **[`BENCHMARKS.md`](BENCHMARKS.md)** for full methodology, per-workload data, and trade-off analysis.
-- **Memory-Safe & Monotonically Verified**: `21/25` workspace crates enforce `#![forbid(unsafe_code)]`, backed by **100% documentation coverage**, **100% function, line, and branch test coverage**, and a monotonic **2,527-test** conformance ratchet across **56 `.bundle` manifests** (`nist85`, `gnucobol`, `gcobol`, `canary`).
+- **Faster Than Other Open-Source COBOL Compilers (Native & WebAssembly)**: Outperforms both **`GnuCOBOL` (`cobc`)** (by **~4x–7.7x** geometric mean across Linux, macOS, and Windows) and **`GCC COBOL` (`gcobol`)** (by **~16.7x–20x** geometric mean on Linux `x86_64` and `aarch64`), while emitting `simd128` + `tail-call` + cross-language `ThinLTO` + Binaryen `wasm-opt` WebAssembly binaries benchmarked under both Wasmtime JIT and Cranelift `.cwasm` AOT — see **[`BENCHMARKS.md`](BENCHMARKS.md)** for full methodology, per-workload data, and trade-off analysis.
+- **Memory-Safe & Monotonically Verified**: `22/26` workspace crates enforce `#![forbid(unsafe_code)]`, backed by **100% documentation coverage**, **100% function, line, and branch test coverage**, and dual monotonic **2,527-test** native (`baseline.toml`) and WebAssembly (`baseline-wasm32-wasip1.toml`) conformance ratchets across **56 `.bundle` manifests** (`nist85`, `gnucobol`, `gcobol`, `canary`).
 
 ---
 
@@ -38,23 +38,24 @@ In addition to the 10 formal standards above, `coblang` ships drop-in enterprise
 
 > Full per-workload tables, Peak RSS & binary-size measurements, architectural trade-offs (including where `cobc`'s mature C `Berkeley DB`/`LMDB` backend retains an edge on heavy `ISAM` random I/O), and one-command reproduction scripts are documented in **[`BENCHMARKS.md`](BENCHMARKS.md)**.
 
-### 5-Platform Differential Summary (`hyperfine --shell=none`, Exact `stdout` Parity)
+### 6-Platform Differential Summary (`hyperfine --shell=none`, Exact `stdout` Parity)
 
 Ratios `< 1.00x` mean `coblang` executes in a fraction of the reference compiler's wall-clock time (`0.20x` = **5.0x faster**; `0.13x` = **7.7x faster**; `0.05x` = **20.0x faster**):
 
-| Platform | Target Triple | `coblang -O2` vs `GnuCOBOL` (`cobc -O2`) | `coblang -O2` vs `GCC COBOL` (`gcobol -O2`) | Total 12-Workload Suite Time (`coblang` vs `cobc` / `gcobol`) |
+| Platform | Target Triple | `coblang` vs `GnuCOBOL` (`cobc -O2`) | `coblang` vs `GCC COBOL` (`gcobol -O2`) | Total 12-Workload Suite Time (`coblang` vs `cobc` / `gcobol`) |
 | :--- | :--- | ---: | ---: | ---: |
 | **Linux (`x86_64`)** | `x86_64-unknown-linux-gnu` | **0.13x geomean** (~**7.7x faster**) | **0.05x geomean** (~**20.0x faster**) | **228 ms** vs `2,596 ms` / `10,469 ms` |
 | **Linux (`aarch64`)** | `aarch64-unknown-linux-gnu` | **0.13x geomean** (~**7.7x faster**) | **0.05x geomean** (~**20.0x faster**) | **260 ms** vs `3,281 ms` / `14,043 ms` |
 | **macOS (`aarch64`)** | `aarch64-apple-darwin` | **0.20x–0.25x geomean** (~**4.0x–5.0x faster**) | *N/A (upstream Linux ELF only)* | **311–342 ms** vs `2,241–2,722 ms` |
 | **Windows (`x86_64`)** | `x86_64-pc-windows-msvc` | **0.20x geomean** (~**5.0x faster**) | *N/A (upstream Linux ELF only)* | **417 ms** vs `3,841 ms` |
 | **Windows (`ARM64`)** | `aarch64-pc-windows-msvc` | **0.19x geomean** (~**5.3x faster**) | *N/A (upstream Linux ELF only)* | **439 ms** vs `4,480 ms` |
+| **WebAssembly (WASI / Wasmtime)** | `wasm32-wasip1` | **0.57x AOT / 0.66x JIT geomean** (~**1.5x–1.8x faster** than native `cobc`) | *N/A (sandboxed WASI)* | **688 ms** (`.cwasm` AOT) / **829 ms** (JIT) vs `2,080 ms` (`457 KiB` avg `-Oz` `.wasm.gz`) |
 
 ### Why `coblang` Runs Faster
 
-1. **Inline `FastDecimal` (`i64` / `i128` / `i256`) SSA Lowering**: `<= 37`-digit `COMP-5`, `COMP-3` (`PACKED-DECIMAL`), signed zoned overpunch (`USAGE DISPLAY`), and separate-sign (`'+'`/`'-'`) arithmetic lowers directly to branchless MLIR/LLVM integer operations instead of heap/multiprecision `libgmp` (`mpz_t`) or per-operation runtime FFI calls.
-2. **Internalized `WORKING-STORAGE` & `PERFORM ... THRU` Promotion**: Non-`EXTERNAL` `WORKING-STORAGE` items receive `LLVMInternalLinkage` and non-overlapping `PERFORM ... THRU` ranges promote to internal functions, allowing LLVM `GlobalOpt`, `Inliner`, and `IndVarSimplify` to keep loop counters and accumulators in CPU registers.
-3. **Zero-Allocation `PICTURE` Editing, `STRING`/`UNSTRING`, & 128-Bit `SORT` Prefixes**: Precompiled `FastNumericEditTemplate` masks, vectorized `scf.for` `INSPECT` scans, stack-descriptor `STRING`/`UNSTRING` staging, and 128-bit order-preserving `CompositeKeyFastPrefix` extraction in `coblang-sort` eliminate per-record allocations.
+1. **Inline `FastDecimal` (`i64` / `i128` / `i256`) & Split-64 `10^k` SSA Lowering**: `<= 37`-digit `COMP-5`, `COMP-3` (`PACKED-DECIMAL`), signed zoned overpunch (`USAGE DISPLAY`), and separate-sign (`'+'`/`'-'`) arithmetic lowers directly to branchless MLIR/LLVM integer operations (with chained 64-bit magic-multiply `10^k` division and `simd128` BCD/Zoned codecs on WebAssembly) instead of heap/multiprecision `libgmp` (`mpz_t`) or per-operation runtime FFI calls.
+2. **Internalized `WORKING-STORAGE`, `.bss` Zero-Tail Splitting, & `PERFORM ... THRU` Promotion**: Non-`EXTERNAL` `WORKING-STORAGE` items receive `LLVMInternalLinkage`, large uniform buffers split into `.bss` `UniformFillBss` (`memory.fill`), and non-overlapping `PERFORM ... THRU` ranges promote to internal functions (`+tail-call` `return_call` on WASM), allowing LLVM `GlobalOpt`, `Inliner`, and `IndVarSimplify` to keep loop counters and accumulators in registers.
+3. **Zero-Allocation `PICTURE` Editing, `STRING`/`UNSTRING`, 128-Bit `SORT` Prefixes, & Cross-Language ThinLTO**: Precompiled `FastNumericEditTemplate` masks, SIMD-vectorized `INSPECT` scans, stack-descriptor `STRING`/`UNSTRING` staging, 128-bit order-preserving `CompositeKeyFastPrefix` extraction in `coblang-sort`, and bitcode-inlined `libcoblang_rt_lto.a` + Binaryen `wasm-opt` eliminate per-record allocations and dead-strip unused runtime subsystems.
 
 See **[`BENCHMARKS.md`](BENCHMARKS.md)** for complete details and reproduction instructions.
 
@@ -98,19 +99,52 @@ python benchmarks/run_benchmarks.py --cobc-mode auto --gcobol-mode auto
 python scripts/check_quality.py
 ```
 
+### WebAssembly (`wasm32-wasip1`, `wasm32-wasip2`, `wasm32-unknown-unknown`, `wasm64-unknown-unknown`)
+```bash
+# Provision SHA-256-verified WASI SDK, Wasmtime, Binaryen wasm-opt, wasm-tools, and build WASM sysroots
+python3 scripts/ci/provision_wasm_toolchain.py
+python3 scripts/build_wasm_sysroot.py --locked
+
+# 1. WASI Preview 1 CLI / Server Module (-O3 + simd128 + tail-call + cross-language ThinLTO + wasm-opt)
+cargo run -p coblang-scaffold-driver --bin coblang -- \
+  -x --target=wasm32-wasip1 -std=cobol2023 -free -O3 -msimd128 -mtail-call -flto=thin -fwasm-opt \
+  hello.cob -o hello.wasm
+wasmtime run -W tail-call=y -W simd=y hello.wasm
+
+# 2. WASI Preview 2 Component Model (.wasm Component + auto-synthesized LINKAGE SECTION .wit interface)
+cargo run -p coblang-scaffold-driver --bin coblang -- \
+  -x --target=wasm32-wasip2 --wasm-component --emit-wit=hello.wit -O3 hello.cob -o hello.component.wasm
+
+# 3. Freestanding Browser / Edge / Node.js Bundle (-Oz size-superoptimized .wasm + ESM .mjs + .d.ts + MemoryVfs)
+cargo run -p coblang-scaffold-driver --bin coblang -- \
+  -m --target=wasm32-unknown-unknown -Oz -flto -fwasm-opt --emit-js-glue=dist/ ledger.cob -o dist/ledger.wasm
+
+# 4. Execute a compiled WASI reactor module (-m) directly via cobcrun-shim (auto-detects \0asm -> wasmtime)
+cargo run -p coblang-scaffold-driver --bin coblang -- -m --target=wasm32-wasip1 -O3 taxcalc.cob -o TAXCALC.wasm
+cargo run -p coblang-scaffold-driver --bin cobcrun-shim -- -M . TAXCALC
+
+# 5. Run the full 2,527-test COBOL conformance ratchet & scoreboard compiled to wasm32-wasip1 under Wasmtime (2,236 PASS / 153 XFAIL / 138 SKIP / 0 FAIL)
+cargo run -p coblang-test-runner --bin coblang-test -- run \
+  --target wasm32-wasip1 --wasm-runner wasmtime --bundle-dir tests \
+  --baseline tests/expectations/baseline-wasm32-wasip1.toml --ratchet -j 8
+cargo run -p coblang-test-runner --bin coblang-test -- summary \
+  --target wasm32-wasip1 --wasm-runner wasmtime --bundle-dir tests \
+  --output tests/expectations/SCOREBOARD_WASM.md --json tests/expectations/SCOREBOARD_WASM.json -j 8
+```
+
 ---
 
 ## Root Documentation & Academic Paper Artifacts
 
-- **[`BENCHMARKS.md`](BENCHMARKS.md)** — Reproducible differential performance, Peak RSS, warm compile, and binary-size benchmarks (`coblang` `-O2`/`-O3` vs. `GnuCOBOL` `cobc` & `GCC COBOL` `gcobol`).
-- **[`ARCHITECTURE.md`](ARCHITECTURE.md)** — End-to-end compiler & runtime architecture, 25-crate safety matrix (`21/25` `#![forbid(unsafe_code)]`), PE/COFF & MSVC codegen/CodeView/ThinLTO/PGO design, custom `cobol.*` MLIR 20/23 dialect, and lowering passes.
-- **[`USAGE.md`](USAGE.md)** — Complete CLI reference (`coblang`, `cobc-shim`, `gcobol-shim`, `cobcrun-shim`), macOS/Linux/Windows MSVC setup & SDK layout, all 17 dialect profiles (`COBOL-60`–`COBOL-2023` & vendor dialects), runtime environment variables, and `coblang-test` harness guide.
+- **[`BENCHMARKS.md`](BENCHMARKS.md)** — Reproducible differential performance, Peak RSS, warm compile, WebAssembly JIT / Cranelift `.cwasm` AOT, and `.wasm`/`.wasm.gz` binary-size benchmarks (`coblang` `-O2`/`-O3`/`-Oz` vs. `GnuCOBOL` `cobc` & `GCC COBOL` `gcobol`).
+- **[`ARCHITECTURE.md`](ARCHITECTURE.md)** — End-to-end compiler & runtime architecture, 26-crate safety matrix (`22/26` `#![forbid(unsafe_code)]`), PE/COFF & MSVC codegen, WebAssembly (`ILP32`/`WASM64`, `simd128`, `+tail-call`, `.bss` zero-tail splitting, WASI P2 WIT, `MemoryVfs`), custom `cobol.*` MLIR 20/23 dialect, and lowering passes.
+- **[`USAGE.md`](USAGE.md)** — Complete CLI reference (`coblang`, `cobc-shim`, `gcobol-shim`, `cobcrun-shim`), macOS/Linux/Windows MSVC & WebAssembly setup, all 17 dialect profiles (`COBOL-60`–`COBOL-2023` & vendor dialects), runtime environment variables, and `coblang-test` harness guide.
 - **[`FORMAL_SEMANTICS.md`](FORMAL_SEMANTICS.md)** — Mathematical models for Data Division `REDEFINES`/`ODO` byte layout, `SignedInt256` 38/76-digit decimal rounding, and `PERFORM ... THRU` / `ALTER` CFG semantics.
 - **[`EVALUATION_METHODOLOGY.md`](EVALUATION_METHODOLOGY.md)** — Reproducible experimental design, MLIR fast-path ablation benchmarks, TCB safety audit, and ACM Artifact Evaluation guide.
 
 ---
 
-## Active Workspace Crates (`25` Crates)
+## Active Workspace Crates (`26` Crates)
 
 | Crate | Path | Responsibility |
 | :--- | :--- | :--- |
@@ -123,27 +157,30 @@ python scripts/check_quality.py
 | `coblang-decimal` | `crates/coblang-decimal` | Zero-alloc `SignedInt256` (76-digit intermediate), 8 ISO 2023 rounding modes, Zoned/Packed/Binary/Float codecs |
 | `coblang-pic` | `crates/coblang-pic` | `PictureProgram` edit/de-edit VM, category `MOVE` matrix, `INITIALIZE`, `STRING`, `UNSTRING`, `INSPECT` |
 | `coblang-intrinsics` | `crates/coblang-intrinsics` | Pure-Rust ISO 2023 / GnuCOBOL / `gcobol` math, financial, statistical, calendar, string, & Unicode intrinsics |
-| `coblang-fileio` | `crates/coblang-fileio` | `DD_*` path resolution, `FileStatusCode` state machine, `SEQUENTIAL`, `LINAGE`, `LINE SEQUENTIAL`, & `RELATIVE` engines |
+| `coblang-fileio` | `crates/coblang-fileio` | `DD_*` path resolution, `FileStatusCode` state machine, `SEQUENTIAL`, `LINAGE`, `LINE SEQUENTIAL`, `RELATIVE`, & freestanding `MemoryVfs` engines |
 | `coblang-isam` | `crates/coblang-isam` | Pure-Rust 4096-byte CRC32 paged Order-$B$ B+Tree `INDEXED` engine with primary & duplicate alternate/split keys |
 | `coblang-sort` | `crates/coblang-sort` | Multi-key algebraic/collating `SortComparator` and bounded-memory k-way external spill-merge `SortSession` |
 | `coblang-report` | `crates/coblang-report` | Declarative `REPORT SECTION` (`RD`) page-zone layout, hierarchical control breaks, `SUM ... RESET ON`, `GROUP INDICATE` |
 | `coblang-screen` | `crates/coblang-screen` | `SCREEN SECTION` field model, `AnsiVt100Backend` interactive TUI, and deterministic 24x80 `VirtualGridBackend` |
 | `coblang-xml-json` | `crates/coblang-xml-json` | Streaming event-driven `XML PARSE`, `XML GENERATE`, `JSON PARSE`, and `JSON GENERATE` engines |
 | `coblang-mlir-ffi` | `crates/coblang-mlir-ffi` | Audited dual-version LLVM 20/23 & MLIR 20/23 C-API bindings, toolchain discovery, and safe IR builders |
-| `coblang-mlir` | `crates/coblang-mlir` | Custom `cobol.*` MLIR 20/23 dialect, verifier, `opt_fastpath` (`i64`/`i128`), `cfg_perform`, `M21` passes, `llvm` lowering |
-| `coblang-codegen` | `crates/coblang-codegen` | Audited LLVM 20/23 `TargetMachine` bridge (`.ll`, `.s`, `.o`/`.obj`, ThinLTO bitcode), DWARF & CodeView/PDB `-g`, MSVC SDK discovery, and `cc`/`lld-link`/`link.exe` driver |
+| `coblang-mlir` | `crates/coblang-mlir` | Custom `cobol.*` MLIR 20/23 dialect, verifier, `fast_decimal` (`i64`/`i128`/`i256` + `simd128`), `opt_fastpath`, `cfg_perform`/`promote_perform` (`+tail-call`), `.bss` `UniformFillBss`, `llvm` lowering |
+| `coblang-codegen` | `crates/coblang-codegen` | Audited LLVM 20/23 `TargetMachine` bridge (`.ll`, `.s`, `.o`/`.obj`, ThinLTO bitcode), DWARF & CodeView/PDB `-g`, MSVC SDK discovery, native `cc`/`lld-link`/`link.exe`, and `wasm-ld` (`WasmLinkerSpec`) + Binaryen `wasm-opt` drivers |
 | `coblang-rt-core` | `crates/coblang-rt-core` | Pure-Rust runtime context, field descriptors, `DISPLAY`, extended `ACCEPT`, heap & `EC-*` exception/profiler state |
-| `coblang-dynload` | `crates/coblang-dynload` | Audited POSIX `dlopen`/`dlsym` & Win32 `LoadLibraryExW` module resolver, headless PTY/`ConPTY`, and PGID/`JobObject` sandbox |
-| `coblang-rt-abi` | `crates/coblang-rt-abi` | Audited clean-room C-ABI library (`libcoblang_rt` / `coblang_rt.dll`: internal, `libcob`, `CBL_*`/`C$*`, EXTFH, UCRT, and `libgcobol` shims) |
+| `coblang-wasm` | `crates/coblang-wasm` | Pure-Rust WebAssembly Core/Component validator & section profiler, COBOL `LINKAGE` -> `.wit` generator, ESM `.mjs`/`.d.ts` bindgen, WASI P2 component packager, and self-hosted WASM frontend SDK |
+| `coblang-dynload` | `crates/coblang-dynload` | Audited POSIX `dlopen`/`dlsym`, Win32 `LoadLibraryExW`, & WASM `__indirect_function_table` module resolver, headless PTY/`ConPTY`, and PGID/`JobObject` sandbox |
+| `coblang-rt-abi` | `crates/coblang-rt-abi` | Audited clean-room C-ABI library (`libcoblang_rt` / `coblang_rt.{dll,wasm}`: internal, `libcob`, `CBL_*`/`C$*`, EXTFH, UCRT, `libgcobol`, and WASM host VFS/stdio shims) |
 | `coblang-scaffold-driver` | `tools/scaffold-driver` | Multi-personality compiler & module runner CLIs (`coblang`, `cobc-shim`, `gcobol-shim`, `cobcrun-shim`) |
 | `coblang-test-importer` | `tools/test-importer` | Clean-room importers for NIST CCVS-85 (`newcob.val`), GnuCOBOL (`.at`), and GCC COBOL (`cobol.dg`) |
-| `coblang-test-runner` | `tools/test-runner` | Parallel `coblang-test` runner, diagnostic matcher, capability detector, and `baseline.toml` ratchet |
-| `coblang-bench-runner` | `tools/bench-runner` | Differential Rust benchmark runner (`coblang-bench` / `coblang-test benchmark`) comparing `coblang` to `cobc` & `gcobol` |
+| `coblang-test-runner` | `tools/test-runner` | Parallel `coblang-test` runner (`--target` / `--wasm-runner wasmtime`), diagnostic matcher, capability detector, and `baseline.toml` / `baseline-wasm32-wasip1.toml` ratchets |
+| `coblang-bench-runner` | `tools/bench-runner` | Differential Rust benchmark runner (`coblang-bench` / `coblang-test benchmark`) comparing native & `wasm32-wasip1` JIT/AOT `coblang` (with `.wasm`/`.wasm.gz` size telemetry) against `cobc` & `gcobol` |
 
 ---
 
 ## Release SDK Archives & Clean-Room Licensing
 
-Tagged `v*` builds publish PGO-optimized SDK archives for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows MSVC (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`), including self-contained `.zip` / `.tar.gz` SDK bundles (`bin\*.exe`, `bin\coblang_rt.dll`, `lib\coblang_rt.dll.lib`, `lib\coblang_rt.lib`, `include\libcob.h`, copybooks), companion `-pdb.zip` CodeView symbol archives, and embedded 5-platform benchmark reports.
+Tagged `v*` builds publish **9 release SDK archives** onto GitHub Releases:
+- **6 PGO-optimized Native Host SDKs** for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows MSVC (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` + companion `-pdb.zip` CodeView symbol archives), each embedding `bin/wasm-ld[.exe]`, `bin/coblang-wasm[.exe]`, and prebuilt `lib/coblang/wasm32-{wasip1,wasip2,unknown-unknown}` cross-compilation sysroots (`libcoblang_rt.a`, `libcoblang_rt_lto.a`, `coblang_rt.wasm`, WASI headers/CRT, and WASI P2 adapters) for zero-setup WebAssembly cross-compilation out of the box.
+- **3 Standalone WebAssembly SDK Archives** (`coblang-<tag>-wasm32-wasip1.tar.gz`, `coblang-<tag>-wasm32-wasip2.tar.gz` WASI Preview 2 Component + `wit/coblang.wit`, and `coblang-<tag>-wasm32-unknown-unknown.tar.gz` Browser/Edge ESM `.mjs` + `.d.ts` + `MemoryVfs` SDK), accompanied by 6-platform (`5` native + `wasm32-wasip1` Wasmtime JIT & Cranelift `.cwasm` AOT) benchmark reports and `SHA256SUMS.txt`.
 
 All compiler, runtime, and harness code in `src/`, `crates/`, and `tools/` is licensed under `Apache-2.0 WITH LLVM-exception`. See [`tests/LICENSE_MANIFEST.md`](tests/LICENSE_MANIFEST.md) for the SPDX licenses and strict clean-room isolation rules governing ported external test suites under `tests/ported/`.

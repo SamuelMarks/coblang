@@ -1,6 +1,6 @@
 # Formal Semantics & Core Lowering Invariants of `coblang`
 
-This document specifies the formal mathematical models, memory-layout equations, fixed-point rounding operators, and control-flow lowering invariants implemented in `coblang`. It serves both as an authoritative specification for compiler contributors (`crates/coblang-*`) and as the formal foundation for the systems paper outlined in [`PAPER_OUTLINE.md`](PAPER_OUTLINE.md).
+This document specifies the formal mathematical models, memory-layout equations, fixed-point rounding operators, and control-flow lowering invariants implemented in `coblang`. It serves both as an authoritative specification for compiler contributors (`crates/coblang-*`) and as the formal companion to [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`EVALUATION_METHODOLOGY.md`](EVALUATION_METHODOLOGY.md).
 
 ---
 
@@ -26,11 +26,13 @@ $$\mathcal{S}_{\mathrm{expanded}} = \Phi_{\mathrm{REPLACE}}(\Phi_{\mathrm{CDF}}(
 
 A COBOL record hierarchy (`01` root with children at normalized levels `02..49`, plus `66 RENAMES` and `88` conditions) is a tree of storage descriptors.
 
-### 2.1 Static Alignment & Zero-Copy Aliasing
-For an elementary item $x$ with byte width $w(x)$ and alignment requirement $a(x) \in \{1, 2, 4, 8\}$ (induced by `SYNCHRONIZED` and `DialectConfig::binary_size_policy`), its aligned offset relative to current cursor $c$ is:
+### 2.1 Static Alignment, Target-Parameterized Pointer Widths, `.bss` Splitting, & Zero-Copy Aliasing
+For an elementary item $x$ with byte width $w(x)$ and alignment requirement $a(x) \in \{1, 2, 4, 8, 16\}$ (`required_type_alignment`, induced by `SYNCHRONIZED`, `DialectConfig::binary_size_policy`, and 128-bit `FloatBinary`/`FloatDecimal`/wide `BinaryInt` items), its aligned offset relative to current cursor $c$ is:
 
 $$\mathrm{align}(c, a) = \mathrm{ceil}(c / a) \cdot a, \qquad \mathrm{slack}(c, a) = \mathrm{align}(c, a) - c$$
 
+- **Target Data-Model Parameterization (`TargetDataModel`)**: For target $\tau \in \{\mathsf{Ilp32}, \mathsf{Lp64}, \mathsf{Llp64}\}$, pointer-backed elementary items (`USAGE POINTER`, `PROGRAM-POINTER`, `USAGE INDEX`) have width $w_{\mathrm{ptr}}(\tau) = 4$ under `TargetDataModel::Ilp32` (`wasm32-*`) and $w_{\mathrm{ptr}}(\tau) = 8$ under `Lp64` / `Llp64` (including `wasm64-unknown-unknown`), while C `SIGNED-LONG` / `UNSIGNED-LONG` items have width $w_{\mathrm{long}}(\tau) = 4$ on `Ilp32 | Llp64` and $8$ on `Lp64`.
+- **Uniform `.bss` Decomposition (`RootInitStrategy::UniformFillBss`)**: For any root `01`/`77` storage image $B_R \in \{0,\dots,255\}^{w(R)}$, if $w(R) > 1024$ (`MIN_UNIFORM_FILL_BSS_BYTES`) and $\exists b_0 \in \{0,\dots,255\}$ such that $\forall i \in [0, w(R)),\; B_R[i] = b_0$, `storage_init.rs` replaces the static `.data` payload with a `zeroinitializer` `.bss` symbol paired with an entry `llvm.intr.memset(R, b_0, w(R))` (lowering to a single WebAssembly `memory.fill` instruction when $b_0 \neq 0$, and a zero-cost no-op when $b_0 = 0$ on linear memory).
 - **`REDEFINES` Invariant**: If entry $y$ specifies `REDEFINES` $x$, then $\mathrm{offset}(y) = \mathrm{offset}(x)$, and the parent cursor advances to $\max(\mathrm{end}(x), \mathrm{end}(y))$ under permissive `Dialect::Gnu` (or rejects $w(y) > w(x)$ on `01`/subordinate levels according to `DialectConfig`). Neither `REDEFINES` nor `66 RENAMES a THRU b` allocates backing bytes; both compile to zero-copy `cobol.field_view` slices $[\mathrm{offset}(a), \mathrm{end}(b))$ over the enclosing record buffer.
 
 ### 2.2 Complex `OCCURS DEPENDING ON` (`ODO`) Address & Length Equations
@@ -55,8 +57,10 @@ $$\mathrm{val}(m, s) = m \cdot 10^{-s}, \qquad m \in \mathrm{SignedInt256} \;(|m
 
 Because $10^{76} < 2^{256}$, the product of any two 38-digit COBOL operands ($|m_1|, |m_2| < 10^{38} \implies |m_1 \cdot m_2| < 10^{76}$) and power-of-10 scale alignment ($|m_1 \cdot 10^{\Delta s}| < 10^{76}$ for $\Delta s \le 38$) execute **exact, overflow-free, zero-heap-allocation arithmetic** in 4 limb words (`[u64; 4]`).
 
-### 3.2 Soundness of the `i128` MLIR Fast-Path (`opt_fastpath.rs`)
-Since $2^{127} - 1 \approx 1.7014 \cdot 10^{38} > 10^{38} - 1$, any signed decimal intermediate requiring $P \le 38$ decimal digits fits strictly inside a signed `i128` (`P <= 18` fits inside `i64`). `opt_fastpath.rs` statically proves when scale-aligned `ADD`/`SUBTRACT`/`MULTIPLY`/`DIVIDE` intermediates satisfy $P_{\mathrm{int}} \le 37$, lowering directly to LLVM `i64`/`i128` instructions with `@llvm.s{add,sub,mul}.with.overflow` hardware flag checks.
+### 3.2 Soundness of the `Bits64` / `Bits128` / `Bits256` MLIR Fast-Paths (`fast_decimal.rs` & `opt_fastpath.rs`)
+Since $2^{63} - 1 \approx 9.2233 \cdot 10^{18} > 10^{18} - 1$, $2^{127} - 1 \approx 1.7014 \cdot 10^{38} > 10^{37} - 1$, and $2^{255} - 1 \approx 5.7896 \cdot 10^{76} > 10^{75} - 1$, `FastNumericWidth::from_max_digits` partitions statically bounded signed decimal intermediates into three exact SSA integer domains: `Bits64` ($0 \le P \le 18$), `Bits128` ($19 \le P \le 37$), and `Bits256` ($38 \le P \le 75$).
+- On `wasm32-*` and native 64-bit targets alike, keeping $P \le 18$ intermediates in `Bits64` executes arithmetic directly in single hardware / WASM `i64` registers with `@llvm.s{add,sub,mul}.with.overflow` checks.
+- For unsigned `i128` rescaling by $D = 10^k$ ($1 \le k \le 38$), `emit_udiv_rem_u128_by_pow10` decomposes $k = \sum_j s_j$ ($1 \le s_j \le 9$) into chained 64-bit constant-divisor short-division stages over 32-bit limbs, computing exact $(Q, R) = (\lfloor x / 10^k \rfloor,\; x \bmod 10^k)$ via native 64-bit magic-multiply reciprocals without emitting `__udivti3` / `__umodti3` software division libcalls on `wasm32`.
 
 ### 3.3 Formal Definition of All 8 ISO/IEC 1989:2023 Rounding Modes
 When rescaling exact signed value $x = \mathrm{sgn}(x) \cdot ((Q \cdot D + R) / D)$ by positive divisor $D = 10^k$ ($Q \ge 0$, $0 \le R < D$), the rounded magnitude $Q'$ under `RoundingMode` $\mu$ is:
@@ -90,3 +94,10 @@ Let a `PROCEDURE DIVISION` consist of an ordered sequence of paragraphs $P_0, P_
   - Under **`PerformReturnStyle::OsVsContinuation`** (IBM OS/VS semantics): read $c \leftarrow \sigma_b$; if $c > 0$, reset $\sigma_b \leftarrow 0$ and `cf.switch` to return label $L_c$; else fall through to $P_{b+1}$.
   - Under **`PerformReturnStyle::IsoStack`** (ISO 2023 / recursive stack semantics): push frame $(b, k)$ onto a stack-allocated `PerformStack` $\Sigma$; at the epilogue of $P_i$, inspect $\mathrm{top}(\Sigma)$ — iff $\mathrm{top}(\Sigma).\mathrm{end\_para} = i$, pop $\Sigma$ and dispatch to $L_k$; else fall through to $P_{i+1}$.
 - **`ALTER P_x TO PROCEED TO P_y`**: Paragraph $P_x$ (an alterable unconditional `GO TO` paragraph) holds a mutable target index $\alpha_x$ initialized to its syntactic target; `ALTER` assigns $\alpha_x \leftarrow y$, and $P_x$ dispatches via `cf.switch(%alpha_x)` in $O(1)$ time without indirect code modification.
+
+### 4.2 Static Single-Exit Paragraph Promotion & Constant-Stack Tail Calls (`promote_perform.rs`)
+Let $G_{\mathrm{proc}} = (V, E_{\mathrm{perf}})$ be a program's intra-unit paragraph `PERFORM` call graph. A single-paragraph target $P_i \in V$ (`PERFORM P_i`, with $a = b = i$) belongs to `PromotablePerformPlan::promotable` iff:
+1. $P_i$'s body contains no `GO TO`, `ALTER`, `EXIT SECTION`, `EXIT PROGRAM` / `GOBACK`, or cross-paragraph `PERFORM P_a THRU P_b` ($a \neq b$), and $P_i$ is never the subject or target of `ALTER`; and
+2. $P_i$ lies on no directed cycle in $G_{\mathrm{proc}}$ (preventing unbounded recursion without `PerformStack`).
+
+Every verified $P_i$ promotes to an internal helper `@__cobol_proc_<prog>_<i>() -> i32`, bypassing continuation-slot writes and dispatcher switches. Furthermore, when a promoted `func.call @__cobol_proc_<prog>_<j>()` occurs in tail position immediately preceding `return` inside `@__cobol_proc_<prog>_<i>` (with matching signature `() -> i32` and zero escaping local `alloca`s), `lower_to_llvm.rs` annotates the call `musttail` / `tail`, which LLVM lowers to WebAssembly `return_call` under `+tail-call` — guaranteeing $O(1)$ VM call-frame depth across arbitrarily deep promoted `PERFORM` chains.

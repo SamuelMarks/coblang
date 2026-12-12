@@ -1609,6 +1609,25 @@ fn eval_object_handle_expr<'ctx, 'b, 'e: 'b>(
         HirExpr::Place(pl) => {
             let pv = lower_place_view(pl, block, prog_ctx, state)?;
             let i64_ty: Type<'ctx> = IntegerType::new(state.ctx.raw(), 64).into();
+            if state.pointer_width == coblang_common::PointerByteWidth::Bytes4 {
+                let i32_ty: Type<'ctx> = IntegerType::new(state.ctx.raw(), 32).into();
+                let loaded32 = append_val(
+                    block,
+                    llvm::load(
+                        state.ctx.raw(),
+                        pv.ptr,
+                        i32_ty,
+                        loc,
+                        llvm::LoadStoreOptions::new(),
+                    ),
+                    prog_ctx.fallback_val,
+                );
+                return Ok(append_val(
+                    block,
+                    arith::extui(loaded32, i64_ty, loc),
+                    prog_ctx.fallback_val,
+                ));
+            }
             Ok(append_val(
                 block,
                 llvm::load(
@@ -1633,6 +1652,25 @@ fn eval_object_handle_expr<'ctx, 'b, 'e: 'b>(
             HirM20Expr::OoInlineInvoke(inv) => {
                 let (buf_ptr, _, _) = eval_inline_invoke_to_buf(inv, block, prog_ctx, state, loc)?;
                 let i64_ty: Type<'ctx> = IntegerType::new(state.ctx.raw(), 64).into();
+                if state.pointer_width == coblang_common::PointerByteWidth::Bytes4 {
+                    let i32_ty: Type<'ctx> = IntegerType::new(state.ctx.raw(), 32).into();
+                    let loaded32 = append_val(
+                        block,
+                        llvm::load(
+                            state.ctx.raw(),
+                            buf_ptr,
+                            i32_ty,
+                            loc,
+                            llvm::LoadStoreOptions::new(),
+                        ),
+                        prog_ctx.fallback_val,
+                    );
+                    return Ok(append_val(
+                        block,
+                        arith::extui(loaded32, i64_ty, loc),
+                        prog_ctx.fallback_val,
+                    ));
+                }
                 Ok(append_val(
                     block,
                     llvm::load(
@@ -1782,7 +1820,10 @@ pub(crate) fn eval_inline_invoke_to_buf<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<(Value<'ctx, 'b>, Value<'ctx, 'b>, HirType)> {
-    let exact_sz = inv.return_ty.static_byte_size().max(1);
+    let exact_sz = inv
+        .return_ty
+        .static_byte_size_for_target(state.pointer_width)
+        .max(1);
     let alloc_sz = exact_sz.max(8);
     let sym = state.alloc_m20_scratch_global(alloc_sz, loc)?;
     let buf_ptr = emit_storage_ptr(&sym, 0, alloc_sz, block, prog_ctx, state, loc)?;
@@ -1828,6 +1869,7 @@ pub(crate) fn lower_m20_move_source<'ctx, 'b, 'e: 'b>(
                 state,
                 loc,
             )?;
+            let ptr_sz = state.pointer_width.as_u32();
             let sym = state.alloc_m20_scratch_global(8, loc)?;
             let bp = emit_storage_ptr(&sym, 0, 8, block, prog_ctx, state, loc)?;
             let _ = block.append_operation(llvm::store(
@@ -1837,8 +1879,8 @@ pub(crate) fn lower_m20_move_source<'ctx, 'b, 'e: 'b>(
                 loc,
                 llvm::LoadStoreOptions::new(),
             ));
-            let eight = emit_i64(8, block, prog_ctx, state, loc);
-            (bp, eight, HirType::ObjectRef { class_sym: None })
+            let len_v = emit_i64(i64::from(ptr_sz), block, prog_ctx, state, loc);
+            (bp, len_v, HirType::ObjectRef { class_sym: None })
         }
         HirM20Expr::OoInlineInvoke(inv) => {
             eval_inline_invoke_to_buf(inv, block, prog_ctx, state, loc)?
@@ -2054,9 +2096,22 @@ fn compute_oo_template_bytes(
                     && it.name.and_then(|s| interner.resolve_canonical(s).ok())
                         == Some("__OO_INSTANCE_TEMPLATE")
             });
-        if is_tmpl && let RootInitStrategy::StaticImage(mut bytes) = root.init {
-            bytes.resize(size.max(bytes.len()), b' ');
-            return Ok(bytes);
+        if is_tmpl {
+            match root.init {
+                RootInitStrategy::StaticImage(mut bytes) => {
+                    bytes.resize(size.max(bytes.len()), b' ');
+                    return Ok(bytes);
+                }
+                RootInitStrategy::UniformFillBss {
+                    byte_size,
+                    fill_byte,
+                } => {
+                    let mut bytes = vec![fill_byte; byte_size as usize];
+                    bytes.resize(size.max(bytes.len()), b' ');
+                    return Ok(bytes);
+                }
+                RootInitStrategy::DeferredBss { .. } => {}
+            }
         }
     }
     Ok(vec![b' '; size])
@@ -3319,6 +3374,9 @@ XP-P.
                     .is_ok(),
                 );
             });
+            let mut hir_w32 = hir.clone();
+            hir_w32.0.pointer_width = coblang_common::PointerByteWidth::Bytes4;
+            must(lower_hir_to_cobol_mlir(&ctx, &hir_w32, &sm, &ext_interner).is_ok());
             exercise_synthetic_m20_stmt_guards(&ctx, &hir, &sm, &ext_interner);
             exercise_non_m20_call_fallbacks(&ctx, &hir, &sm, &ext_interner, unknown_sym);
         });

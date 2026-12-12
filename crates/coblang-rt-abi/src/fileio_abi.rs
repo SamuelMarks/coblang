@@ -670,10 +670,11 @@ pub fn flush_all_open_connector_buffers() {
 /// # Arguments
 ///
 /// * `target_path` - Resolved filesystem path of the target connector.
-#[cfg(windows)]
+#[cfg(not(unix))]
 #[must_use]
 pub(crate) fn inspect_open_x91_connector(target_path: &Path) -> Option<(i32, i32, i64)> {
-    let want_canon = fs::canonicalize(target_path).ok()?;
+    let want_canon = fs::canonicalize(target_path)
+        .unwrap_or_else(|_| coblang_fileio::normalize_vfs_path(target_path));
     with_fileio_state_mut(|st| {
         for conn in st.connectors.values_mut() {
             let ConnectorEngine::LineSequential(ls) = &mut conn.engine else {
@@ -682,7 +683,9 @@ pub(crate) fn inspect_open_x91_connector(target_path: &Path) -> Option<(i32, i32
             let Some((mode, ap)) = conn.active_mode.zip(conn.active_path.as_deref()) else {
                 continue;
             };
-            if fs::canonicalize(ap).ok().as_ref() != Some(&want_canon) {
+            let have_canon =
+                fs::canonicalize(ap).unwrap_or_else(|_| coblang_fileio::normalize_vfs_path(ap));
+            if have_canon != want_canon {
                 continue;
             }
             let cur_off = i64::try_from(ls.current_stream_offset()).unwrap_or(0);
@@ -709,7 +712,7 @@ pub(crate) fn inspect_open_x91_connector(target_path: &Path) -> Option<(i32, i32
 ///
 /// * `token` - Negative connector token (`<= -2`) returned by [`inspect_open_x91_connector`].
 /// * `seek_to` - Optional byte offset from start of file to seek to before returning the offset.
-#[cfg(windows)]
+#[cfg(not(unix))]
 #[must_use]
 pub(crate) fn access_open_x91_connector(token: i32, seek_to: Option<u64>) -> i64 {
     let want_id = u32::try_from(token.saturating_neg().saturating_sub(1)).unwrap_or(0);
@@ -3282,12 +3285,14 @@ fn build_connector_engine(
                 cfg.advancing_mode = io_ovr
                     .resolve_advancing_mode(ext.dialect == FileDialectProfile::MicroFocus, false);
             }
+            let backend: Box<dyn coblang_fileio::StorageBackend> =
+                if crate::wasm_host_abi::is_memory_vfs_mode_active() {
+                    Box::new(coblang_fileio::global_memory_vfs().clone())
+                } else {
+                    Box::new(coblang_fileio::OsFileSystem)
+                };
             Ok(ConnectorEngine::Sequential(
-                SequentialFileEngine::with_backend(
-                    cfg,
-                    Box::new(coblang_fileio::OsFileSystem),
-                    locks,
-                ),
+                SequentialFileEngine::with_backend(cfg, backend, locks),
             ))
         }
         HirFileOrganization::LineSequential => Ok(ConnectorEngine::LineSequential(
@@ -3305,10 +3310,14 @@ fn build_connector_engine(
             if spec.relative_key_digits > 0 {
                 cfg.key_digits = DigitCount::try_new(spec.relative_key_digits).ok();
             }
+            let backend: Box<dyn coblang_fileio::StorageBackend> =
+                if crate::wasm_host_abi::is_memory_vfs_mode_active() {
+                    Box::new(coblang_fileio::global_memory_vfs().clone())
+                } else {
+                    Box::new(coblang_fileio::OsFileSystem)
+                };
             Ok(ConnectorEngine::Relative(RelativeFileEngine::with_backend(
-                cfg,
-                Box::new(coblang_fileio::OsFileSystem),
-                locks,
+                cfg, backend, locks,
             )))
         }
         HirFileOrganization::Indexed => build_indexed_adapter(spec, ext),
@@ -3369,7 +3378,13 @@ fn build_line_seq_engine(
     cfg.control_validation = env_opts.control_validation;
     cfg.mf_line_advancing = is_mf && spec.print_mode == HirPrintAdvancingMode::LineAdvancing;
     cfg.lock_mode = lmode;
-    LineSequentialFileEngine::with_backend(cfg, Box::new(coblang_fileio::OsFileSystem), locks)
+    let backend: Box<dyn coblang_fileio::StorageBackend> =
+        if crate::wasm_host_abi::is_memory_vfs_mode_active() {
+            Box::new(coblang_fileio::global_memory_vfs().clone())
+        } else {
+            Box::new(coblang_fileio::OsFileSystem)
+        };
+    LineSequentialFileEngine::with_backend(cfg, backend, locks)
 }
 
 /// Builds a boxed [`IsamRuntimeAdapter`] for an `ORGANIZATION IS INDEXED` connector.
@@ -3488,7 +3503,17 @@ fn build_indexed_adapter_with_key_col(
         DuplicateStatusPolicy::Iso85
     };
     let placeholder_path = PathBuf::from(&spec.file_name);
-    let mut file = IsamFile::new_disk(&placeholder_path, schema.clone(), isam_acc, isam_opt);
+    let mut file = if crate::wasm_host_abi::is_memory_vfs_mode_active() {
+        IsamFile::new_vfs(
+            coblang_fileio::global_memory_vfs().clone(),
+            &placeholder_path,
+            schema.clone(),
+            isam_acc,
+            isam_opt,
+        )
+    } else {
+        IsamFile::new_disk(&placeholder_path, schema.clone(), isam_acc, isam_opt)
+    };
     file.set_duplicate_status_policy(dup_policy);
     Ok(ConnectorEngine::Indexed(Box::new(IsamRuntimeAdapter {
         file_name: spec.file_name.clone(),
@@ -3731,9 +3756,16 @@ fn execute_open_on_connector(
         return FileStatusKind::OpenPermissionDenied37.code();
     }
 
-    let existed_before = pipe_opt.is_none() && resolved_path.is_file();
+    let vfs_active = crate::wasm_host_abi::is_memory_vfs_mode_active();
+    let existed_before = pipe_opt.is_none()
+        && if vfs_active {
+            use coblang_fileio::VirtualFsBackend as _;
+            coblang_fileio::global_memory_vfs().file_exists(&resolved_path)
+        } else {
+            resolved_path.is_file()
+        };
     let already_open_in_proc = pipe_opt.is_none() && locks.has_open_connectors(&resolved_path);
-    let pre_locks = if existed_before && !already_open_in_proc {
+    let pre_locks = if !vfs_active && existed_before && !already_open_in_proc {
         match acquire_os_locks_for_path(&resolved_path, wants_exclusive, gate_mode) {
             Ok(hl) => Some(hl),
             Err(code) => return code,
@@ -3817,7 +3849,11 @@ fn finalize_open_attempt(
         }
         let held_locks = if pre_locks.is_some() {
             pre_locks
-        } else if pipe_opt.is_none() && !already_open_in_proc && resolved_path.exists() {
+        } else if !crate::wasm_host_abi::is_memory_vfs_mode_active()
+            && pipe_opt.is_none()
+            && !already_open_in_proc
+            && resolved_path.exists()
+        {
             match acquire_os_locks_for_path(&resolved_path, lock_req.0, lock_req.1) {
                 Ok(hl) => Some(hl),
                 Err(conflict) => {
@@ -4364,7 +4400,10 @@ fn is_missing_local_command(cmd: &str) -> bool {
 /// * `tag` - Direction tag (`"in"`, `"out"`, `"bidi"`, `"std"`, or `"concat"`).
 fn make_temp_pipe_path(tag: &str) -> PathBuf {
     let n = NEXT_PIPE_NONCE.fetch_add(1, AtomicOrdering::Relaxed);
-    std::env::temp_dir().join(format!("coblang-pipe-{tag}-{}-{n}.tmp", std::process::id()))
+    coblang_common::temp_dir_or_wasi_fallback().join(format!(
+        "coblang-pipe-{tag}-{}-{n}.tmp",
+        coblang_common::current_process_id_or_sandbox()
+    ))
 }
 
 /// Acquires both primary and optional companion write-gate POSIX advisory `flock`s for `path`.
@@ -4383,12 +4422,24 @@ fn acquire_os_locks_for_path(
     let write_gate = match gate_mode {
         WriteGateMode::Bypass => None,
         WriteGateMode::Shared | WriteGateMode::Exclusive => {
-            let gate_excl = gate_mode == WriteGateMode::Exclusive;
-            match acquire_write_gate_flock_in(&std::env::temp_dir(), path, gate_excl) {
-                Ok(gf) => Some(gf),
-                Err(conflict) => {
-                    release_os_flock(primary);
-                    return Err(conflict);
+            #[cfg(target_family = "wasm")]
+            {
+                let _ = gate_mode;
+                None
+            }
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let gate_excl = gate_mode == WriteGateMode::Exclusive;
+                match acquire_write_gate_flock_in(
+                    &coblang_common::temp_dir_or_wasi_fallback(),
+                    path,
+                    gate_excl,
+                ) {
+                    Ok(gf) => Some(gf),
+                    Err(conflict) => {
+                        release_os_flock(primary);
+                        return Err(conflict);
+                    }
                 }
             }
         }
@@ -4446,6 +4497,8 @@ fn acquire_write_gate_flock_in(
             return Err(FileStatusKind::FileSharingConflict61.code());
         }
     }
+    #[cfg(not(any(unix, windows)))]
+    let _ = exclusive;
     Ok(gf)
 }
 
@@ -4490,6 +4543,8 @@ fn acquire_os_flock(path: &Path, exclusive: bool) -> core::result::Result<File, 
             return Err(FileStatusKind::FileSharingConflict61.code());
         }
     }
+    #[cfg(not(any(unix, windows)))]
+    let _ = exclusive;
     Ok(f)
 }
 
@@ -4512,7 +4567,10 @@ fn release_os_flock(file: File) {
     {
         win32_flock::unlock_file(&file);
     }
+    #[cfg(any(unix, windows))]
     drop(file);
+    #[cfg(not(any(unix, windows)))]
+    drop(Box::new(file));
 }
 
 /// Opens an [`IsamRuntimeAdapter`], rebinding its target path if closed and registering intra-process locks.
@@ -4534,12 +4592,22 @@ fn open_isam_adapter(
     exclusive: bool,
 ) -> FileStatusCode {
     isam.bound_path.clone_from(path);
-    isam.file = IsamFile::new_disk(
-        &isam.bound_path,
-        isam.schema.clone(),
-        isam.access_mode,
-        isam.optionality,
-    );
+    isam.file = if crate::wasm_host_abi::is_memory_vfs_mode_active() {
+        IsamFile::new_vfs(
+            coblang_fileio::global_memory_vfs().clone(),
+            &isam.bound_path,
+            isam.schema.clone(),
+            isam.access_mode,
+            isam.optionality,
+        )
+    } else {
+        IsamFile::new_disk(
+            &isam.bound_path,
+            isam.schema.clone(),
+            isam.access_mode,
+            isam.optionality,
+        )
+    };
     isam.file.set_duplicate_status_policy(isam.dup_policy);
     let io_ovr = resolve_effective_io_override(&isam.file_name, Some(path));
     let strict_kc = io_ovr
@@ -4842,7 +4910,7 @@ fn finish_pipe_attachment(mut pipe: PipeAttachment) {
             mut child,
             ..
         } => {
-            drop(child.stdin.take());
+            child.stdin = None;
             let _ = child.wait();
             let _ = fs::remove_file(temp_path);
         }
@@ -4956,7 +5024,7 @@ fn try_read_special_pipe(
 ) -> Option<FileStatusCode> {
     match &mut conn.pipe {
         Some(PipeAttachment::BidirectionalCommand { child, reader, .. }) => {
-            drop(child.stdin.take());
+            child.stdin = None;
             Some(read_pipe_line_into_fd(
                 reader, rec_buf, pad, read_kind, out_len,
             ))
@@ -5348,7 +5416,14 @@ fn execute_delete_physical(
     } else {
         DeleteFileMissingPolicy::Status05
     };
-    if !path.exists() {
+    let vfs_active = crate::wasm_host_abi::is_memory_vfs_mode_active();
+    let target_exists = if vfs_active {
+        use coblang_fileio::VirtualFsBackend as _;
+        coblang_fileio::global_memory_vfs().file_exists(&path)
+    } else {
+        path.exists()
+    };
+    if !target_exists {
         if !is_mf
             && conn.ext.dialect == FileDialectProfile::IsoStandard
             && conn.spec.optionality == HirFileOptionality::Required
@@ -5366,6 +5441,12 @@ fn execute_delete_physical(
                 FileStatusKind::FileNotFound35.code(),
             ),
         };
+    }
+    if vfs_active {
+        use coblang_fileio::VirtualFsBackend as _;
+        let _ = coblang_fileio::global_memory_vfs().unlink_file(&path);
+        let code = FileStatusKind::Success00.code();
+        return (*code.as_bytes(), code);
     }
     if !path.is_dir() {
         let Ok(lf) = acquire_os_flock(&path, true) else {
@@ -6464,17 +6545,17 @@ fn maybe_trace_start(
 /// # Arguments
 ///
 /// * `param_count` - Argument count.
-/// * `param_words` - Unpacked `usize` argument word buffer.
+/// * `param_words` - Unpacked `u64` argument word buffer.
 /// * `idx` - 0-based argument slot.
 ///
 /// # Safety
 ///
-/// When `param_words` is non-null and `param_count > 0`, `param_words` must be readable for `param_count` `usize` words.
+/// When `param_words` is non-null and `param_count > 0`, `param_words` must be readable for `param_count` `u64` words.
 #[expect(
     unsafe_code,
-    reason = "Reads bounds-checked `usize` argument word from `CobolThunkFn` frame."
+    reason = "Reads bounds-checked `u64` argument word from `CobolThunkFn` frame."
 )]
-unsafe fn thunk_arg_word(param_count: i32, param_words: *const usize, idx: usize) -> usize {
+unsafe fn thunk_arg_word(param_count: i32, param_words: *const u64, idx: usize) -> u64 {
     let count = usize::try_from(param_count).unwrap_or(0);
     if param_words.is_null() || idx >= count {
         0
@@ -6482,6 +6563,16 @@ unsafe fn thunk_arg_word(param_count: i32, param_words: *const usize, idx: usize
         // SAFETY: `idx < count` and caller guarantees `param_words` spans `count` words.
         unsafe { *param_words.add(idx) }
     }
+}
+
+/// Converts a 64-bit thunk word into a target-width `usize` address (`0` on out-of-range overflow).
+///
+/// # Arguments
+///
+/// * `word` - 64-bit `CobolThunkFn` argument word.
+#[must_use]
+fn thunk_word_to_addr(word: u64) -> usize {
+    usize::try_from(word).unwrap_or(0)
 }
 
 /// Zero-arg fallback C function pointer for [`coblang_dynload::ResolvedEntrySymbol::from_thunk`].
@@ -6495,7 +6586,7 @@ extern "C" fn zero_arg_noop() -> i32 {
 ///
 /// * `_param_count` - Unused parameter count.
 /// * `_param_words` - Unused parameter array.
-extern "C" fn thunk_cbl_oc_commit(_param_count: i32, _param_words: *const usize) -> i64 {
+extern "C" fn thunk_cbl_oc_commit(_param_count: i32, _param_words: *const u64) -> i64 {
     i64::from(CBL_OC_COMMIT())
 }
 
@@ -6505,7 +6596,7 @@ extern "C" fn thunk_cbl_oc_commit(_param_count: i32, _param_words: *const usize)
 ///
 /// * `_param_count` - Unused parameter count.
 /// * `_param_words` - Unused parameter array.
-extern "C" fn thunk_cbl_oc_rollback(_param_count: i32, _param_words: *const usize) -> i64 {
+extern "C" fn thunk_cbl_oc_rollback(_param_count: i32, _param_words: *const u64) -> i64 {
     i64::from(CBL_OC_ROLLBACK())
 }
 
@@ -6519,15 +6610,16 @@ extern "C" fn thunk_cbl_oc_rollback(_param_count: i32, _param_words: *const usiz
     unsafe_code,
     reason = "Forwards dynamic `CALL \"EXTFH\"` pointers to `EXTFH`."
 )]
-extern "C" fn thunk_extfh(param_count: i32, param_words: *const usize) -> i64 {
+extern "C" fn thunk_extfh(param_count: i32, param_words: *const u64) -> i64 {
     // SAFETY: `param_words` is unpacked by `coblang_rt_call_invoke` from caller `USING` descriptors.
     unsafe {
-        let op_ptr =
-            core::ptr::with_exposed_provenance::<u8>(thunk_arg_word(param_count, param_words, 0));
-        let fcd_ptr = core::ptr::with_exposed_provenance_mut::<u8>(thunk_arg_word(
+        let op_ptr = core::ptr::with_exposed_provenance::<u8>(thunk_word_to_addr(thunk_arg_word(
             param_count,
             param_words,
-            1,
+            0,
+        )));
+        let fcd_ptr = core::ptr::with_exposed_provenance_mut::<u8>(thunk_word_to_addr(
+            thunk_arg_word(param_count, param_words, 1),
         ));
         i64::from(EXTFH(op_ptr, fcd_ptr))
     }
@@ -6543,18 +6635,14 @@ extern "C" fn thunk_extfh(param_count: i32, param_words: *const usize) -> i64 {
     unsafe_code,
     reason = "Forwards dynamic `CALL \"CBL_OPEN_VFILE\"` pointers."
 )]
-extern "C" fn thunk_cbl_open_vfile(param_count: i32, param_words: *const usize) -> i64 {
+extern "C" fn thunk_cbl_open_vfile(param_count: i32, param_words: *const u64) -> i64 {
     // SAFETY: `param_words` holds caller `BY REFERENCE` pointers.
     unsafe {
-        let hid_ptr = core::ptr::with_exposed_provenance_mut::<u16>(thunk_arg_word(
-            param_count,
-            param_words,
-            0,
+        let hid_ptr = core::ptr::with_exposed_provenance_mut::<u16>(thunk_word_to_addr(
+            thunk_arg_word(param_count, param_words, 0),
         ));
-        let st_ptr = core::ptr::with_exposed_provenance_mut::<u8>(thunk_arg_word(
-            param_count,
-            param_words,
-            1,
+        let st_ptr = core::ptr::with_exposed_provenance_mut::<u8>(thunk_word_to_addr(
+            thunk_arg_word(param_count, param_words, 1),
         ));
         i64::from(CBL_OPEN_VFILE(hid_ptr, st_ptr))
     }
@@ -6570,7 +6658,7 @@ extern "C" fn thunk_cbl_open_vfile(param_count: i32, param_words: *const usize) 
     unsafe_code,
     reason = "Forwards dynamic `CALL \"CBL_WRITE_VFILE\"` arguments."
 )]
-extern "C" fn thunk_cbl_write_vfile(param_count: i32, param_words: *const usize) -> i64 {
+extern "C" fn thunk_cbl_write_vfile(param_count: i32, param_words: *const u64) -> i64 {
     // SAFETY: `param_words` holds `BY VALUE` scalars and `BY REFERENCE` buffer pointer.
     unsafe {
         #[expect(
@@ -6588,8 +6676,11 @@ extern "C" fn thunk_cbl_write_vfile(param_count: i32, param_words: *const usize)
             reason = "32-bit VFILE ABI length parameter."
         )]
         let len = thunk_arg_word(param_count, param_words, 2) as u32;
-        let buf =
-            core::ptr::with_exposed_provenance::<u8>(thunk_arg_word(param_count, param_words, 3));
+        let buf = core::ptr::with_exposed_provenance::<u8>(thunk_word_to_addr(thunk_arg_word(
+            param_count,
+            param_words,
+            3,
+        )));
         i64::from(CBL_WRITE_VFILE(hid, rel, len, buf))
     }
 }
@@ -6604,7 +6695,7 @@ extern "C" fn thunk_cbl_write_vfile(param_count: i32, param_words: *const usize)
     unsafe_code,
     reason = "Forwards dynamic `CALL \"CBL_READ_VFILE\"` arguments."
 )]
-extern "C" fn thunk_cbl_read_vfile(param_count: i32, param_words: *const usize) -> i64 {
+extern "C" fn thunk_cbl_read_vfile(param_count: i32, param_words: *const u64) -> i64 {
     // SAFETY: `param_words` holds `BY VALUE` scalars and `BY REFERENCE` buffer pointer.
     unsafe {
         #[expect(
@@ -6622,11 +6713,11 @@ extern "C" fn thunk_cbl_read_vfile(param_count: i32, param_words: *const usize) 
             reason = "32-bit VFILE ABI length parameter."
         )]
         let len = thunk_arg_word(param_count, param_words, 2) as u32;
-        let buf = core::ptr::with_exposed_provenance_mut::<u8>(thunk_arg_word(
+        let buf = core::ptr::with_exposed_provenance_mut::<u8>(thunk_word_to_addr(thunk_arg_word(
             param_count,
             param_words,
             3,
-        ));
+        )));
         i64::from(CBL_READ_VFILE(hid, rel, len, buf))
     }
 }
@@ -6641,7 +6732,7 @@ extern "C" fn thunk_cbl_read_vfile(param_count: i32, param_words: *const usize) 
     unsafe_code,
     reason = "Reads `heap_id` word for `CALL \"CBL_CLOSE_VFILE\"`."
 )]
-extern "C" fn thunk_cbl_close_vfile(param_count: i32, param_words: *const usize) -> i64 {
+extern "C" fn thunk_cbl_close_vfile(param_count: i32, param_words: *const u64) -> i64 {
     // SAFETY: `param_words` holds `BY VALUE` scalar `heap_id`.
     let word = unsafe { thunk_arg_word(param_count, param_words, 0) };
     #[expect(
@@ -6662,7 +6753,7 @@ extern "C" fn thunk_cbl_close_vfile(param_count: i32, param_words: *const usize)
     unsafe_code,
     reason = "Forwards dynamic `CALL \"CBL_GC_WRITE_VFILE64\"` arguments."
 )]
-extern "C" fn thunk_cbl_gc_write_vfile64(param_count: i32, param_words: *const usize) -> i64 {
+extern "C" fn thunk_cbl_gc_write_vfile64(param_count: i32, param_words: *const u64) -> i64 {
     // SAFETY: `param_words` holds `BY VALUE` scalars and `BY REFERENCE` buffer pointer.
     unsafe {
         #[expect(
@@ -6670,14 +6761,17 @@ extern "C" fn thunk_cbl_gc_write_vfile64(param_count: i32, param_words: *const u
             reason = "32-bit VFILE ABI scalar parameter."
         )]
         let hid = thunk_arg_word(param_count, param_words, 0) as u32;
-        let rel = thunk_arg_word(param_count, param_words, 1) as u64;
+        let rel = thunk_arg_word(param_count, param_words, 1);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "32-bit VFILE ABI length parameter."
         )]
         let len = thunk_arg_word(param_count, param_words, 2) as u32;
-        let buf =
-            core::ptr::with_exposed_provenance::<u8>(thunk_arg_word(param_count, param_words, 3));
+        let buf = core::ptr::with_exposed_provenance::<u8>(thunk_word_to_addr(thunk_arg_word(
+            param_count,
+            param_words,
+            3,
+        )));
         i64::from(CBL_GC_WRITE_VFILE64(hid, rel, len, buf))
     }
 }
@@ -6692,7 +6786,7 @@ extern "C" fn thunk_cbl_gc_write_vfile64(param_count: i32, param_words: *const u
     unsafe_code,
     reason = "Forwards dynamic `CALL \"CBL_GC_READ_VFILE64\"` arguments."
 )]
-extern "C" fn thunk_cbl_gc_read_vfile64(param_count: i32, param_words: *const usize) -> i64 {
+extern "C" fn thunk_cbl_gc_read_vfile64(param_count: i32, param_words: *const u64) -> i64 {
     // SAFETY: `param_words` holds `BY VALUE` scalars and `BY REFERENCE` buffer pointer.
     unsafe {
         #[expect(
@@ -6700,17 +6794,17 @@ extern "C" fn thunk_cbl_gc_read_vfile64(param_count: i32, param_words: *const us
             reason = "32-bit VFILE ABI scalar parameter."
         )]
         let hid = thunk_arg_word(param_count, param_words, 0) as u32;
-        let rel = thunk_arg_word(param_count, param_words, 1) as u64;
+        let rel = thunk_arg_word(param_count, param_words, 1);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "32-bit VFILE ABI length parameter."
         )]
         let len = thunk_arg_word(param_count, param_words, 2) as u32;
-        let buf = core::ptr::with_exposed_provenance_mut::<u8>(thunk_arg_word(
+        let buf = core::ptr::with_exposed_provenance_mut::<u8>(thunk_word_to_addr(thunk_arg_word(
             param_count,
             param_words,
             3,
-        ));
+        )));
         i64::from(CBL_GC_READ_VFILE64(hid, rel, len, buf))
     }
 }
@@ -6753,11 +6847,14 @@ extern "C" fn init_fileio_builtin_symbols() {
 /// Linker-retained constructor pointer ensuring [`init_fileio_builtin_symbols`] runs before `main()`.
 #[used]
 #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
-#[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+#[cfg_attr(
+    any(target_os = "linux", target_family = "wasm"),
+    unsafe(link_section = ".init_array")
+)]
 #[cfg_attr(windows, unsafe(link_section = ".CRT$XCU"))]
 #[expect(
     unsafe_code,
-    reason = "Standard Mach-O `__DATA,__mod_init_func` / ELF `.init_array` / PE `.CRT$XCU` initializer pointer."
+    reason = "Standard Mach-O `__DATA,__mod_init_func` / ELF & WASM `.init_array` / PE `.CRT$XCU` initializer pointer."
 )]
 static FILEIO_BUILTIN_INIT: extern "C" fn() = init_fileio_builtin_symbols;
 
@@ -8112,6 +8209,7 @@ pub(crate) unsafe fn drain_sort_into_open_connector(
 /// Safe test-only wrappers for integration testing `fileio_abi` from crates with `unsafe_code = "forbid"`.
 #[doc(hidden)]
 pub mod test_support {
+    #[cfg(unix)]
     use core::ffi::c_int;
     #[cfg(unix)]
     use core::ffi::c_void;
@@ -8910,24 +9008,29 @@ pub mod test_support {
         let mut hid: u16 = 0;
         let mut vst = [0_u8; 2];
         let open_w = [
-            (&raw mut hid).expose_provenance(),
-            vst.as_mut_ptr().expose_provenance(),
+            (&raw mut hid).expose_provenance() as u64,
+            vst.as_mut_ptr().expose_provenance() as u64,
         ];
         let _ = super::thunk_cbl_open_vfile(2, open_w.as_ptr());
         let payload = *b"THUNK64!";
-        let write_w = [usize::from(hid), 8, 8, payload.as_ptr().expose_provenance()];
+        let write_w = [
+            u64::from(hid),
+            8,
+            8,
+            payload.as_ptr().expose_provenance() as u64,
+        ];
         let _ = super::thunk_cbl_write_vfile(4, write_w.as_ptr());
         let _ = super::thunk_cbl_gc_write_vfile64(4, write_w.as_ptr());
         let mut rbuf = [0_u8; 8];
         let read_w = [
-            usize::from(hid),
+            u64::from(hid),
             8,
             8,
-            rbuf.as_mut_ptr().expose_provenance(),
+            rbuf.as_mut_ptr().expose_provenance() as u64,
         ];
         let _ = super::thunk_cbl_read_vfile(4, read_w.as_ptr());
         let _ = super::thunk_cbl_gc_read_vfile64(4, read_w.as_ptr());
-        let close_w = [usize::from(hid)];
+        let close_w = [u64::from(hid)];
         let _ = super::thunk_cbl_close_vfile(1, close_w.as_ptr());
         let _ = super::thunk_cbl_close_vfile(0, close_w.as_ptr());
     }

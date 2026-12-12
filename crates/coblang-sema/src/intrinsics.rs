@@ -356,8 +356,11 @@ fn estimate_entry_hir_type(
                     coblang_syntax::ast::OccursUpperBound::Bounded(n) => n,
                     coblang_syntax::ast::OccursUpperBound::Unbounded => 1,
                 });
-                group_len =
-                    group_len.saturating_add(sub_ty.static_byte_size().saturating_mul(mult));
+                group_len = group_len.saturating_add(
+                    sub_ty
+                        .static_byte_size_for_target(dialect.pointer_width)
+                        .saturating_mul(mult),
+                );
             }
         }
     }
@@ -1827,7 +1830,9 @@ fn lower_all_table_slice(
             .as_ref()
             .map(|l| Box::new(lower_expr_with_cat(l, ctx).0));
         effective_ty = HirType::Alphanumeric {
-            byte_len: item.ty.static_byte_size(),
+            byte_len: item
+                .ty
+                .static_byte_size_for_target(ctx.dialect.pointer_width),
             justified: JustifiedSpec::Left,
         };
         HirRefMod {

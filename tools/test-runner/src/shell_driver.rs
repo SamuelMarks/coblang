@@ -7,7 +7,7 @@ use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use coblang_common::{Result, SuiteId, TargetOsFamily, TestManifest};
+use coblang_common::{Result, SuiteId, TargetOsFamily, TestManifest, WasmTargetTripleKind};
 
 use crate::engine::{CompilerBackend, RawStepDisposition, RunnerConfig};
 use crate::process::{CommandSpec, run_command_with_timeout};
@@ -156,6 +156,22 @@ pub fn try_execute_shell_driver_with_rt(
         || !is_shell_driver_candidate(manifest)
     {
         return Ok(ShellDriverOutcome::NotApplicable);
+    }
+    if let CompilerBackend::InProcessCrossTarget { target_triple, .. } = &config.backend
+        && WasmTargetTripleKind::parse_triple(target_triple).is_ok()
+    {
+        let is_host_shell_only = manifest
+            .files
+            .iter()
+            .any(|f| f.relative_path == "_driver_stub.cob")
+            || manifest.provenance.source_file == "tests/testsuite.src/used_binaries.at";
+        return if is_host_shell_only {
+            Ok(ShellDriverOutcome::Skipped(format!(
+                "host POSIX Autotest shell driver skipped on WebAssembly target `{target_triple}`"
+            )))
+        } else {
+            Ok(ShellDriverOutcome::NotApplicable)
+        };
     }
     let Some(at_path) = resolve_upstream_at_path(manifest, cache_root_override) else {
         return Ok(ShellDriverOutcome::NotApplicable);
@@ -510,9 +526,9 @@ pub fn resolve_shim_exec_lines(backend: &CompilerBackend) -> (String, String) {
             }
             embedded_current_exe_shims()
         }
-        CompilerBackend::InProcessCompiler | CompilerBackend::InProcessScaffold => {
-            embedded_current_exe_shims()
-        }
+        CompilerBackend::InProcessCompiler
+        | CompilerBackend::InProcessCrossTarget { .. }
+        | CompilerBackend::InProcessScaffold => embedded_current_exe_shims(),
     }
 }
 

@@ -9,7 +9,9 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#if !defined(__wasm__)
 #include <setjmp.h>
+#endif
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -291,6 +293,15 @@ __COB_INLINE_API int
 cob_call_with_exception_check(const char *name, const int argc, void **argv)
 {
     return cob_call_with_exception_check_win32(name, argc, (void *const *)argv);
+}
+#elif defined(__wasm__)
+__COB_INLINE_API int
+cob_call_with_exception_check(const char *name, const int argc, void **argv)
+{
+    cob_enter_exception_check((void *)0, (void (*)(void *, int))0);
+    return cob_finish_exception_check(
+        cob_call_checked_inner(name, argc, (void *const *)argv)
+    );
 }
 #else
 #if defined(_ANSI_SOURCE) || \

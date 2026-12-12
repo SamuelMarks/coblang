@@ -2198,3 +2198,38 @@ fn m10e_float_binary128_to_f64_and_wide_int_closure() -> Result<()> {
     assert!(write!(&mut AlwaysFailFmtWriter, "{}", SignedInt256::from_i64(-9)).is_err());
     Ok(())
 }
+
+/// Verifies 16-byte (`WASM simd128`) chunked BCD and plain zoned-digit validators across chunk and remainder boundaries.
+#[test]
+fn simd128_16_byte_packed_and_zoned_digit_validation_coverage() {
+    use coblang_decimal::{
+        OverpunchDialect, all_bcd_digit_pairs_valid_16, all_plain_zoned_digits_valid_16,
+    };
+
+    assert!(all_bcd_digit_pairs_valid_16(&[]));
+    let valid_bcd_35 = vec![0x19_u8; 35];
+    assert!(all_bcd_digit_pairs_valid_16(&valid_bcd_35));
+    for (idx, bad_byte) in [(0_usize, 0xA0_u8), (15, 0x0A), (16, 0xF1), (34, 0x1E)] {
+        let mut bad = valid_bcd_35.clone();
+        if let Some(slot) = bad.get_mut(idx) {
+            *slot = bad_byte;
+        }
+        assert!(!all_bcd_digit_pairs_valid_16(&bad));
+    }
+
+    for (dialect, zero_b, bad_b) in [
+        (OverpunchDialect::AsciiGnu, b'0', b'A'),
+        (OverpunchDialect::EbcdicIbm, 0xF0, 0xC1),
+    ] {
+        assert!(all_plain_zoned_digits_valid_16(&[], dialect));
+        let valid_zoned: Vec<u8> = (0..35_u8).map(|i| zero_b + (i % 10)).collect();
+        assert!(all_plain_zoned_digits_valid_16(&valid_zoned, dialect));
+        for idx in [0_usize, 15, 16, 31, 32, 34] {
+            let mut bad = valid_zoned.clone();
+            if let Some(slot) = bad.get_mut(idx) {
+                *slot = bad_b;
+            }
+            assert!(!all_plain_zoned_digits_valid_16(&bad, dialect));
+        }
+    }
+}

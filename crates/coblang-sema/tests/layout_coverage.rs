@@ -1105,3 +1105,74 @@ fn llp64_vs_lp64_c_long_and_signed_long_layout_coverage() -> Result<()> {
     assert!(!iso_sink.has_errors());
     Ok(())
 }
+
+/// Verifies `ILP32` (`wasm32-wasip1`) 4-byte `USAGE POINTER`, `PROGRAM-POINTER`, `INDEX`, `SIGNED-LONG`, `SYNCHRONIZED`, and `LENGTH OF`.
+#[test]
+fn wasm32_ilp32_pointer_and_signed_long_layout_coverage() -> Result<()> {
+    let wasm_ptr_src = concat!(
+        "IDENTIFICATION DIVISION.\n",
+        "PROGRAM-ID. WASM32-PTR-LAYOUT.\n",
+        "DATA DIVISION.\n",
+        "FILE SECTION.\n",
+        "WORKING-STORAGE SECTION.\n",
+        "01 GRP-SYNC.\n",
+        "   05 B1 PIC X.\n",
+        "   05 P1 USAGE POINTER SYNCHRONIZED.\n",
+        "   05 PP1 USAGE PROGRAM-POINTER SYNCHRONIZED.\n",
+        "   05 CL1 SIGNED-LONG.\n",
+        "01 TBL-GRP.\n",
+        "   05 ROW OCCURS 3 TIMES INDEXED BY IDX-W PIC X(2).\n",
+        "01 REDEF-BASE PIC 9(9) COMP.\n",
+        "01 REDEF-PTR REDEFINES REDEF-BASE USAGE POINTER.\n",
+        "01 LEN-OUT PIC 9(4) COMP-5.\n",
+        "LINKAGE SECTION.\n",
+        "01 LNK-P USAGE POINTER.\n",
+        "78 LNK-NEXT VALUE NEXT.\n",
+        "78 LNK-LEN VALUE LENGTH OF LNK-P.\n",
+        "78 LNK-TY-LEN VALUE LENGTH OF POINTER.\n",
+        "78 LNK-DBL-LEN VALUE LENGTH OF BINARY-DOUBLE.\n",
+        "PROCEDURE DIVISION USING LNK-P.\n",
+        "    MOVE LENGTH OF P1 TO LEN-OUT.\n",
+        "    STOP RUN.\n",
+    );
+    for (dialect, expected_p1_off) in [
+        (Dialect::Gnu, 4_u32),
+        (Dialect::Ibm, 4_u32),
+        (Dialect::MicroFocus, 4_u32),
+    ] {
+        let mut wasm_cfg = DialectConfig::for_dialect(dialect);
+        wasm_cfg.apply_target_triple("wasm32-wasip1");
+        let (wasm_mod, wasm_sink) = compile_with_cfg(wasm_ptr_src, &wasm_cfg)?;
+        assert!(!wasm_sink.has_errors());
+        let resolved =
+            wasm_mod
+                .as_ref()
+                .ok_or_else(|| coblang_common::CoblangError::InvalidCli {
+                    message: String::from("missing wasm32 module"),
+                })?;
+        let prog = resolved.0.programs.first().ok_or_else(|| {
+            coblang_common::CoblangError::InvalidCli {
+                message: String::from("missing wasm32 program"),
+            }
+        })?;
+        for item in &prog.data_items {
+            if matches!(
+                item.ty,
+                coblang_hir::HirType::Pointer
+                    | coblang_hir::HirType::ProgramPointer
+                    | coblang_hir::HirType::Index
+            ) {
+                assert_eq!(item.total_byte_size, 4);
+            }
+        }
+        let p1_item = prog
+            .data_items
+            .iter()
+            .find(|d| matches!(d.ty, coblang_hir::HirType::Pointer) && d.parent.is_some())
+            .ok_or_else(|| coblang_common::CoblangError::InvalidCli {
+                message: String::from("missing P1 pointer item"),
+            })?;
+        assert_eq!(p1_item.byte_offset.as_u32(), expected_p1_off);
+    }
+    Ok(())
+}

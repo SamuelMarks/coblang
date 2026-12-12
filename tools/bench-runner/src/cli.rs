@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use coblang_common::{CoblangError, Result};
 
 use crate::domain::{
-    BenchmarkHostPlatform, BenchmarkTimeoutMs, CompilerAvailabilityMode, MeasuredRunCount,
-    MergeReportsCliArgs, O3SlowdownTolerancePct, ReleaseTagName, RequiredPlatformSet,
-    TableUpdateMode, WarmupCount, parse_ratio_ceiling_str,
+    BenchmarkHostPlatform, BenchmarkTimeoutMs, ByteSize, CompilerAvailabilityMode,
+    MeasuredRunCount, MergeReportsCliArgs, O3SlowdownTolerancePct, ReleaseTagName,
+    RequiredPlatformSet, TableUpdateMode, WarmupCount, parse_ratio_ceiling_str,
 };
 use crate::ports::{BenchmarkFsPort, BenchmarkProcessPort, ToolSearchEnv};
 use crate::report_io::execute_merge_reports;
@@ -51,17 +51,22 @@ pub const fn bench_usage_text() -> &'static str {
        --rt-lib-dir <dir>        Explicit COBLANG_RT_LIB_DIR path\n\
        --cobc-mode <mode>        cobc availability: auto|required|disabled (default: auto)\n\
        --gcobol-mode <mode>      gcobol availability: auto|required|disabled (default: auto)\n\
-       --platform <slug>         Override host platform slug (macos-aarch64|linux-x86_64|...)\n\
+       --wasm-mode <mode>        WASM benchmark mode: auto|required|disabled (default: disabled)\n\
+       --wasmtime-bin <path>     Explicit wasmtime CLI executable\n\
+       --platform <slug>         Override host platform slug (macos-aarch64|linux-x86_64|wasm32-wasip1|...)\n\
        --update-mode <mode>      Markdown mode: in-place|print-only|check (default: in-place)\n\
        --max-workload-ratio <R>  Fail if any active coblang/oracle workload ratio exceeds <R>\n\
        --max-geomean-ratio <R>   Fail if suite geometric-mean coblang/oracle ratio exceeds <R>\n\
        --max-total-ratio <R>     Fail if total suite coblang/oracle ratio exceeds <R>\n\
        --require-o3-not-slower-than-o2-pct <P>\n\
                                  Fail if coblang -O3 exceeds coblang -O2 by more than <P>%\n\
+       --require-wasm-o3-not-slower-than-o2-pct <P>\n\
+                                 Fail if WASM -O3 JIT/AOT exceeds WASM -O2 JIT by more than <P>%\n\
+       --max-wasm-oz-bytes <B>   Fail if any WASM -Oz raw .wasm exceeds <B> bytes\n\
      \n\
      Merge-Reports Options:\n\
        --report <file>           Per-platform JSON report (repeatable, >= 1 required)\n\
-       --require-platforms <csv> Required platform slugs or `all-five`\n\
+       --require-platforms <csv> Required platform slugs or `all-five` / `all-six`\n\
        --tag <tag>               Release tag header (default: v0.0.2)\n\
        --release-markdown-out <f> Write GitHub Release benchmark Markdown section\n\
        --step-summary-out <file> Write CI $GITHUB_STEP_SUMMARY Markdown section\n\
@@ -147,6 +152,10 @@ enum ValuedBenchFlag {
     CobcMode,
     /// `--gcobol-mode <mode>`
     GcobolMode,
+    /// `--wasm-mode <mode>`
+    WasmMode,
+    /// `--wasmtime-bin <path>`
+    WasmtimeBin,
     /// `--platform <slug>`
     Platform,
     /// `--update-mode <mode>`
@@ -159,6 +168,10 @@ enum ValuedBenchFlag {
     MaxTotalRatio,
     /// `--require-o3-not-slower-than-o2-pct <f64>`
     RequireO3NotSlowerThanO2Pct,
+    /// `--require-wasm-o3-not-slower-than-o2-pct <f64>`
+    RequireWasmO3NotSlowerThanO2Pct,
+    /// `--max-wasm-oz-bytes <u64>`
+    MaxWasmOzBytes,
 }
 
 impl ValuedBenchFlag {
@@ -184,12 +197,18 @@ impl ValuedBenchFlag {
             "--rt-lib-dir" => Some(Self::RtLibDir),
             "--cobc-mode" => Some(Self::CobcMode),
             "--gcobol-mode" => Some(Self::GcobolMode),
+            "--wasm-mode" => Some(Self::WasmMode),
+            "--wasmtime-bin" => Some(Self::WasmtimeBin),
             "--platform" => Some(Self::Platform),
             "--update-mode" => Some(Self::UpdateMode),
             "--max-workload-ratio" => Some(Self::MaxWorkloadRatio),
             "--max-geomean-ratio" => Some(Self::MaxGeomeanRatio),
             "--max-total-ratio" => Some(Self::MaxTotalRatio),
             "--require-o3-not-slower-than-o2-pct" => Some(Self::RequireO3NotSlowerThanO2Pct),
+            "--require-wasm-o3-not-slower-than-o2-pct" => {
+                Some(Self::RequireWasmO3NotSlowerThanO2Pct)
+            }
+            "--max-wasm-oz-bytes" => Some(Self::MaxWasmOzBytes),
             _ => None,
         }
     }
@@ -244,6 +263,12 @@ fn apply_valued_flag(
         ValuedBenchFlag::GcobolMode => {
             cfg.gcobol_mode = CompilerAvailabilityMode::parse_token(val)?;
         }
+        ValuedBenchFlag::WasmMode => {
+            cfg.wasm_mode = CompilerAvailabilityMode::parse_token(val)?;
+        }
+        ValuedBenchFlag::WasmtimeBin => {
+            cfg.wasmtime_bin = Some(resolve_cli_path(cwd, val, raw_flag)?);
+        }
         ValuedBenchFlag::Platform => {
             cfg.platform_override = Some(BenchmarkHostPlatform::parse_token(val)?);
         }
@@ -259,6 +284,12 @@ fn apply_valued_flag(
         }
         ValuedBenchFlag::RequireO3NotSlowerThanO2Pct => {
             cfg.o3_vs_o2_tolerance = Some(O3SlowdownTolerancePct::parse_str(val)?);
+        }
+        ValuedBenchFlag::RequireWasmO3NotSlowerThanO2Pct => {
+            cfg.wasm_o3_vs_o2_tolerance = Some(O3SlowdownTolerancePct::parse_str(val)?);
+        }
+        ValuedBenchFlag::MaxWasmOzBytes => {
+            cfg.max_wasm_oz_bytes = Some(ByteSize::parse_positive_str(val, raw_flag)?);
         }
     }
     Ok(())
@@ -394,12 +425,16 @@ pub fn parse_benchmark_cli(args: &[String], cwd: &Path) -> Result<BenchmarkCliCo
         rt_lib_dir: None,
         cobc_mode: CompilerAvailabilityMode::AutoDetect,
         gcobol_mode: CompilerAvailabilityMode::AutoDetect,
+        wasm_mode: CompilerAvailabilityMode::Disabled,
+        wasmtime_bin: None,
         platform_override: None,
         update_mode: TableUpdateMode::UpdateInPlace,
         max_workload_ratio: None,
         max_geomean_ratio: None,
         max_total_ratio: None,
         o3_vs_o2_tolerance: None,
+        wasm_o3_vs_o2_tolerance: None,
+        max_wasm_oz_bytes: None,
     };
 
     let mut idx: usize = usize::from(args.first().map(String::as_str) == Some("run-suite"));

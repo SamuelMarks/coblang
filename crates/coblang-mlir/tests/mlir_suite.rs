@@ -1068,12 +1068,7 @@ fn synthetic_hir_and_llvm_lowering_edge_branches() -> Result<()> {
     let mut interner = SymbolInterner::new();
 
     // 1. Empty `HirModule` -> `CoblangError::HirLowering`.
-    let empty_hir = ResolvedHirModule(coblang_hir::HirModule {
-        programs: Vec::new(),
-        functions: Vec::new(),
-        classes: Vec::new(),
-        m13_units: Vec::new(),
-    });
+    let empty_hir = ResolvedHirModule(coblang_hir::HirModule::default());
     assert!(matches!(
         lower_hir_to_cobol_mlir(&ctx, &empty_hir, &sm, &interner),
         Err(CoblangError::HirLowering { .. })
@@ -1194,9 +1189,7 @@ fn llvm_lowering_pipeline_pass_failure_coverage() -> Result<()> {
 fn single_prog_mod(prog: coblang_hir::HirProgram) -> ResolvedHirModule {
     ResolvedHirModule(coblang_hir::HirModule {
         programs: vec![prog],
-        functions: Vec::new(),
-        classes: Vec::new(),
-        m13_units: Vec::new(),
+        ..coblang_hir::HirModule::default()
     })
 }
 

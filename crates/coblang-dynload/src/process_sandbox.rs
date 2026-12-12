@@ -82,6 +82,8 @@ pub fn configure_isolated_command(cmd: &mut Command) {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         let _ = cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
     }
+    #[cfg(target_family = "wasm")]
+    let _ = cmd;
 }
 
 #[cfg(unix)]

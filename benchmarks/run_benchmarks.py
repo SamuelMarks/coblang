@@ -50,17 +50,25 @@ def prioritize_windows_msvc_path(
 
 
 def configure_benchmark_env() -> dict[str, str]:
-    """Builds a cross-platform Cargo/LLVM environment dictionary using `os.pathsep`.
+    """Builds a cross-platform Cargo/LLVM/WASM environment dictionary using `os.pathsep`.
 
     Returns:
         Environment dictionary ready for `cargo` and `coblang-bench`.
     """
     env = dict(os.environ)
-    cargo_bin = str(pathlib.Path.home() / ".cargo" / "bin")
+    repo_root = pathlib.Path(__file__).resolve().parent.parent
+    extra_bins = (
+        pathlib.Path.home() / ".cargo" / "bin",
+        pathlib.Path.home() / ".wasmtime" / "bin",
+        repo_root / ".wasm-cache" / "bin",
+        repo_root / "target" / "wasm-cache" / "bin",
+    )
     path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-    if pathlib.Path(cargo_bin).is_dir() and cargo_bin not in path_parts:
-        path_parts.insert(0, cargo_bin)
-        env["PATH"] = os.pathsep.join(path_parts)
+    for cand_bin in reversed(extra_bins):
+        cand_s = str(cand_bin)
+        if cand_bin.is_dir() and cand_s not in path_parts:
+            path_parts.insert(0, cand_s)
+    env["PATH"] = os.pathsep.join(path_parts)
     prioritize_windows_msvc_path(env)
 
     if not env.get("MLIR_SYS_200_PREFIX") and not env.get("MLIR_SYS_230_PREFIX"):
@@ -204,6 +212,70 @@ def resolve_cargo_target_dir(
     return pathlib.Path(str(payload["target_directory"])).resolve()
 
 
+def resolve_effective_wasm_mode(argv: Sequence[str]) -> str:
+    """Resolves the requested `--wasm-mode` (`auto`, `required`, or `disabled`) from `argv`.
+
+    Promotes `--platform wasm32-wasip1` to `"required"` unless `--wasm-mode` was explicitly set.
+
+    Args:
+        argv: Forwarded CLI arguments passed to `run_benchmarks.py`.
+
+    Returns:
+        Effective WASM availability mode token (`"auto"`, `"required"`, or `"disabled"`).
+
+    Raises:
+        ValueError: If `--wasm-mode` is missing its operand or specifies an invalid mode.
+    """
+    explicit_mode: str | None = None
+    platform_slug: str | None = None
+    idx = 0
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok == "--wasm-mode":
+            if idx + 1 >= len(argv):
+                raise ValueError("missing value after `--wasm-mode`")
+            explicit_mode = argv[idx + 1]
+            idx += 2
+            continue
+        if tok.startswith("--wasm-mode="):
+            explicit_mode = tok.split("=", 1)[1]
+        elif tok == "--platform" and idx + 1 < len(argv):
+            platform_slug = argv[idx + 1]
+            idx += 2
+            continue
+        elif tok.startswith("--platform="):
+            platform_slug = tok.split("=", 1)[1]
+        idx += 1
+
+    if explicit_mode is not None:
+        if explicit_mode not in ("auto", "required", "disabled"):
+            raise ValueError(
+                f"invalid --wasm-mode `{explicit_mode}` (expected auto|required|disabled)"
+            )
+        return explicit_mode
+    if platform_slug == "wasm32-wasip1":
+        return "required"
+    return "disabled"
+
+
+def normalize_wasm_mode_args(argv: Sequence[str]) -> list[str]:
+    """Normalizes `--wasm-mode=<val>` into two-token `['--wasm-mode', '<val>']` for `coblang-bench`.
+
+    Args:
+        argv: Forwarded CLI arguments passed to `run_benchmarks.py`.
+
+    Returns:
+        Normalized argument list ready for `coblang-bench`.
+    """
+    out: list[str] = []
+    for tok in argv:
+        if tok.startswith("--wasm-mode="):
+            out.extend(["--wasm-mode", tok.split("=", 1)[1]])
+        else:
+            out.append(tok)
+    return out
+
+
 def strip_launcher_flags(argv: Sequence[str]) -> tuple[bool, list[str]]:
     """Extracts launcher-only flags (`--skip-build`) before forwarding arguments to `coblang-bench`.
 
@@ -304,6 +376,22 @@ def run_self_test() -> int:
         ["merge-reports", "--report", "r.json"],
     )
     assert passthrough == ["merge-reports", "--report", "r.json"]
+    assert resolve_effective_wasm_mode(["--warmup", "1"]) == "disabled"
+    assert resolve_effective_wasm_mode(["--platform", "wasm32-wasip1"]) == "required"
+    assert resolve_effective_wasm_mode(["--wasm-mode", "auto"]) == "auto"
+    assert resolve_effective_wasm_mode(["--wasm-mode=required"]) == "required"
+    assert normalize_wasm_mode_args(["--wasm-mode=auto", "--runs", "1"]) == [
+        "--wasm-mode",
+        "auto",
+        "--runs",
+        "1",
+    ]
+    for bad_wasm in (["--wasm-mode"], ["--wasm-mode", "bogus"]):
+        try:
+            resolve_effective_wasm_mode(bad_wasm)
+            raise AssertionError("expected ValueError on invalid --wasm-mode")
+        except ValueError:
+            pass
     print("run_benchmarks.py: self-test passed.")
     return 0
 
@@ -321,11 +409,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     if "--self-test" in raw_args:
         return run_self_test()
 
-    skip_build, forwarded_args = strip_launcher_flags(raw_args)
+    skip_build, raw_forwarded = strip_launcher_flags(raw_args)
+    try:
+        wasm_mode = resolve_effective_wasm_mode(raw_forwarded)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    forwarded_args = normalize_wasm_mode_args(raw_forwarded)
 
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     env = configure_benchmark_env()
     search_path = env.get("PATH")
+
+    if (
+        not is_non_suite_subcommand(forwarded_args)
+        and wasm_mode == "required"
+        and "--wasmtime-bin" not in forwarded_args
+        and not env.get("COBLANG_WASMTIME", "").strip()
+        and shutil.which("wasmtime", path=search_path) is None
+    ):
+        print(
+            "error: 'wasmtime' is required on PATH when '--wasm-mode required' or "
+            "'--platform wasm32-wasip1' is active.",
+            file=sys.stderr,
+        )
+        return 1
 
     if not oracles_explicitly_optional_or_disabled(forwarded_args, env):
         has_cobc = shutil.which("cobc", path=search_path) is not None

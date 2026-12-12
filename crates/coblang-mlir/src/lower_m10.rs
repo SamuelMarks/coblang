@@ -1623,6 +1623,8 @@ fn emit_fast_counter_store<'ctx, 'b, 'e: 'b>(
     let raw = state.ctx.raw();
     let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
     let pv = lower_place_view(place, block, prog_ctx, state)?;
+    let idx_bw = state.pointer_width.as_u8();
+    let idx_digits: u8 = if idx_bw == 4 { 9 } else { 18 };
     let (byte_width, sign, trunc, digits) = match &place.effective_ty {
         HirType::BinaryInt {
             byte_width,
@@ -1631,7 +1633,12 @@ fn emit_fast_counter_store<'ctx, 'b, 'e: 'b>(
             digits,
             ..
         } => (*byte_width, *sign, *trunc, digits.get()),
-        _ => (8, Signedness::Signed, TruncationPolicy::FullBinaryRange, 18),
+        _ => (
+            idx_bw,
+            Signedness::Signed,
+            TruncationPolicy::FullBinaryRange,
+            idx_digits,
+        ),
     };
     let mut v = if sign == Signedness::Unsigned {
         let z64 = emit_i64(0, block, prog_ctx, state, loc);
@@ -1689,6 +1696,8 @@ fn emit_fast_counter_add<'ctx, 'b, 'e: 'b>(
     let raw = state.ctx.raw();
     let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
     let pv = lower_place_view(place, block, prog_ctx, state)?;
+    let idx_bw = state.pointer_width.as_u8();
+    let idx_digits: u8 = if idx_bw == 4 { 9 } else { 18 };
     let (byte_width, sign, trunc, digits) = match &place.effective_ty {
         HirType::BinaryInt {
             byte_width,
@@ -1697,7 +1706,12 @@ fn emit_fast_counter_add<'ctx, 'b, 'e: 'b>(
             digits,
             ..
         } => (*byte_width, *sign, *trunc, digits.get()),
-        _ => (8, Signedness::Signed, TruncationPolicy::FullBinaryRange, 18),
+        _ => (
+            idx_bw,
+            Signedness::Signed,
+            TruncationPolicy::FullBinaryRange,
+            idx_digits,
+        ),
     };
     let narrow_ty: Type<'ctx> = IntegerType::new(raw, u32::from(byte_width) * 8).into();
     let align_opts = llvm::LoadStoreOptions::new().align(Some(IntegerAttribute::new(i64_ty, 1)));

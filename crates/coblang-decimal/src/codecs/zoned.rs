@@ -231,6 +231,30 @@ pub fn decode_zoned(bytes: &[u8], layout: ZonedLayout) -> Result<FixedDecimal> {
     FixedDecimal::try_new(SignedInt256::from_parts(mag, sign), layout.scale.get())
 }
 
+/// Validates that every byte in `slice` is a plain zoned digit (`'0'..='9'` in ASCII, `0xF0..=0xF9` in EBCDIC)
+/// using branchless 16-byte (`simd128`) chunks.
+///
+/// # Arguments
+///
+/// * `slice` - Plain zoned digit byte slice.
+/// * `dialect` - Active [`OverpunchDialect`].
+#[must_use]
+pub fn all_plain_zoned_digits_valid_16(slice: &[u8], dialect: OverpunchDialect) -> bool {
+    let zero_b = dialect.zero_digit_byte();
+    let (chunks, rem) = slice.as_chunks::<16>();
+    for chunk in chunks {
+        let mut chunk_ok = true;
+        for &b in chunk {
+            chunk_ok &= b.wrapping_sub(zero_b) <= 9;
+        }
+        if !chunk_ok {
+            return false;
+        }
+    }
+    rem.iter()
+        .all(|&b| decode_plain_digit(b, dialect).is_some())
+}
+
 /// Evaluates COBOL `IS NUMERIC` class condition on a zoned decimal `bytes` slice.
 ///
 /// # Arguments
@@ -243,36 +267,26 @@ pub fn is_valid_zoned_numeric(bytes: &[u8], layout: ZonedLayout) -> bool {
         return false;
     }
     match layout.sign {
-        SignPlacement::Unsigned => bytes
-            .iter()
-            .all(|&b| decode_plain_digit(b, layout.dialect).is_some()),
+        SignPlacement::Unsigned => all_plain_zoned_digits_valid_16(bytes, layout.dialect),
         SignPlacement::SeparateLeading => {
             let (&sign_b, rest) = bytes.split_first().unwrap_or((&0, &[]));
             is_valid_separate_sign(sign_b, layout.dialect)
-                && rest
-                    .iter()
-                    .all(|&b| decode_plain_digit(b, layout.dialect).is_some())
+                && all_plain_zoned_digits_valid_16(rest, layout.dialect)
         }
         SignPlacement::SeparateTrailing => {
             let (&sign_b, rest) = bytes.split_last().unwrap_or((&0, &[]));
             is_valid_separate_sign(sign_b, layout.dialect)
-                && rest
-                    .iter()
-                    .all(|&b| decode_plain_digit(b, layout.dialect).is_some())
+                && all_plain_zoned_digits_valid_16(rest, layout.dialect)
         }
         SignPlacement::EmbeddedLeading => {
             let (&sign_b, rest) = bytes.split_first().unwrap_or((&0, &[]));
             decode_overpunch_byte(sign_b, layout.dialect).is_some()
-                && rest
-                    .iter()
-                    .all(|&b| decode_plain_digit(b, layout.dialect).is_some())
+                && all_plain_zoned_digits_valid_16(rest, layout.dialect)
         }
         SignPlacement::EmbeddedTrailing => {
             let (&sign_b, rest) = bytes.split_last().unwrap_or((&0, &[]));
             decode_overpunch_byte(sign_b, layout.dialect).is_some()
-                && rest
-                    .iter()
-                    .all(|&b| decode_plain_digit(b, layout.dialect).is_some())
+                && all_plain_zoned_digits_valid_16(rest, layout.dialect)
         }
     }
 }

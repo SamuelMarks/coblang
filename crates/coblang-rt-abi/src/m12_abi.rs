@@ -632,10 +632,34 @@ pub extern "C" fn coblang_rt_m12_pop_dec_arg() -> i32 {
 }
 
 /// Appends a byte-slice (or 8-byte `USAGE POINTER` slot when `cat_code == 3`) argument to the active M12 frame.
+/// Decodes a native pointer address (`4`-byte ILP32 or `8`-byte LP64/LLP64) from `raw`.
 ///
 /// # Arguments
 ///
-/// * `ptr` - Source byte slice pointer (or 8-byte pointer variable address when `cat_code == 3`).
+/// * `raw` - Raw pointer-slot bytes.
+/// * `ptr_bytes` - Target pointer byte width (`4` or `8`).
+#[must_use]
+pub fn decode_pointer_slot_bytes(raw: &[u8], ptr_bytes: usize) -> usize {
+    if ptr_bytes == 4 {
+        raw.get(..4)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map_or(0_usize, |arr| {
+                usize::try_from(u32::from_ne_bytes(arr)).unwrap_or(0)
+            })
+    } else {
+        raw.get(..8)
+            .and_then(|b| <[u8; 8]>::try_from(b).ok())
+            .map_or(0_usize, |arr| {
+                usize::try_from(u64::from_ne_bytes(arr)).unwrap_or(0)
+            })
+    }
+}
+
+/// Pushes a byte-slice or pointer-slot argument onto the active M12 intrinsic evaluation frame.
+///
+/// # Arguments
+///
+/// * `ptr` - Source byte slice pointer (or pointer variable address when `cat_code == 3`).
 /// * `len` - Byte length of `ptr`.
 /// * `cat_code` - `0` = Alphanumeric, `1` = `NationalUtf16`, `2` = Utf8, `3` = `PointerSlot`.
 ///
@@ -661,10 +685,7 @@ pub unsafe extern "C" fn coblang_rt_m12_push_bytes_arg(
     with_m12_tls(|tls| {
         if let Some(frame) = tls.frames.last_mut() {
             if tag == BytesArgTag::PointerSlot {
-                let addr = raw
-                    .get(..8)
-                    .and_then(|b| <[u8; 8]>::try_from(b).ok())
-                    .map_or(0_usize, usize::from_ne_bytes);
+                let addr = decode_pointer_slot_bytes(raw, size_of::<usize>());
                 frame.args.push(StagedM12Arg::RawPointer(addr));
             } else if cat_code == 4 {
                 let mut swapped = frame

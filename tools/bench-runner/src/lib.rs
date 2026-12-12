@@ -29,6 +29,8 @@ use std::process::ExitCode;
 pub mod cli;
 /// Strongly-typed benchmark domain newtypes, compiler slot enums, and telemetry records.
 pub mod domain;
+/// Pure-Rust RFC 1952 `gzip` (`DEFLATE` fixed-Huffman LZ77) `.wasm.gz` size measurement engine.
+pub mod gzip_size;
 /// Exact-integer `hyperfine --export-json` v1/v2 parser built atop `coblang-xml-json`.
 pub mod hyperfine_json;
 /// GitHub-Flavored Markdown comparison table renderer, surgical marker splicer, and JSON exporter.
@@ -39,6 +41,8 @@ pub mod ports;
 pub mod report_io;
 /// Differential behavioral parity gate and `hyperfine` orchestration engine.
 pub mod runner;
+/// WebAssembly (`wasm32-wasip1`) JIT, Cranelift `.cwasm` AOT, and `.wasm`/`.wasm.gz` size benchmark engine.
+pub mod wasm_bench;
 
 /// Compile-time [`coblang_common::TargetOsFamily`] of the active benchmark runner host.
 #[cfg(windows)]

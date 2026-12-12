@@ -2975,7 +2975,7 @@ fn phase4_fast_decimal_planner_domain_and_rejection_matrix() -> Result<()> {
     );
     assert!(
         try_classify_fast_decimal_arith(
-            &c6_pl,
+            &c3_pl,
             HirRounding::Truncate,
             &mk_bin_e(HirBinOp::Div, d37_neg38_e.clone(), dec12_e.clone()),
             &prog,
@@ -4101,5 +4101,89 @@ PROCEDURE DIVISION USING LK-ANY.
     STOP RUN.
 ";
     let _ = compile_and_lower_llvm("p5rnd.cob", SourceFormat::Free, rnd_src, &cfg)?;
+    Ok(())
+}
+
+/// Covers 32-bit ILP32 `USAGE INDEX`, 38-digit zoned SIMD/i256 paths, `AS` program aliases, tail `scf.if` promotion, and `> 64 KiB` `.bss` guards.
+#[test]
+fn wasm32_ilp32_index_zoned38_tail_if_and_bss_guards_coverage() -> Result<()> {
+    assert_eq!(
+        coblang_mlir::storage_init::required_type_alignment(&HirType::Pointer),
+        8
+    );
+    assert!(coblang_mlir::lower_to_llvm::decode_mangled_cobol_prog_suffix("BAD$CHAR").is_none());
+
+    let mut wasm_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    wasm_cfg.apply_target_triple("wasm32-wasip1");
+    let src = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. W32TEST AS 'W32-ALT'.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 IDX-A USAGE INDEX.
+01 Z37 PIC 9(37) VALUE 1.
+01 Z37-SC2 PIC 9(35)V99 VALUE 2.50.
+01 S-BUF PIC X(16) VALUE 'A,B'.
+01 S-OUT PIC X(8).
+01 TBL-INIT.
+   05 TI OCCURS 20000 TIMES PIC X(4) VALUE 'AAAA' 'BBBB'.
+01 NAT-BIG PIC N(40000).
+01 MIX-BIG.
+   05 M1 PIC X(10) VALUE ZEROES.
+   05 M2 PIC X(70000) VALUE SPACES.
+PROCEDURE DIVISION.
+    SET IDX-A TO 1.
+    COMPUTE Z37 = Z37 + IDX-A.
+    COMPUTE Z37 = Z37 + Z37-SC2.
+    STRING 'HI' DELIMITED BY SIZE INTO S-OUT WITH POINTER IDX-A.
+    UNSTRING S-BUF DELIMITED BY ',' INTO S-OUT WITH POINTER IDX-A TALLYING IN IDX-A.
+    PERFORM P-TAIL-IF.
+    GOBACK.
+P-TAIL-IF.
+    IF Z37 = 0
+        NEXT SENTENCE
+    ELSE
+        PERFORM P-LEAF
+    END-IF.
+P-LEAF.
+    ADD 1 TO Z37.
+";
+    let resolver = InMemoryCopybookResolver::new();
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &wasm_cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let mut sm = SourceMap::new();
+    let mut intr = SymbolInterner::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 64);
+    let unit = preprocess_source_file(
+        "w32test.cob",
+        Path::new("."),
+        src,
+        &pp_cfg,
+        &mut sm,
+        &mut sink,
+    )?;
+    let grp = parse_preprocessed_unit(&unit, &wasm_cfg, &mut intr, &mut sink)?;
+    let hir = lower_compilation_group(&grp, &wasm_cfg, &mut intr, &mut sink)?;
+    assert_eq!(
+        sink.error_count(),
+        0,
+        "unexpected errors: {:?}",
+        sink.diagnostics()
+    );
+    let ctx = CobolMlirContext::new();
+    let verified = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &intr)?;
+    let llvm_ir = coblang_mlir::lower_cobol_to_llvm_mlir_for_target(
+        &ctx,
+        &verified,
+        OptimizationLevel::O3,
+        MainEntryMode::OmitMain,
+        Some("wasm32-wasip1"),
+    )?;
+    assert!(llvm_ir.to_mlir_text().contains("__coblang_prog_W32_2D_ALT"));
     Ok(())
 }

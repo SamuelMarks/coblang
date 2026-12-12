@@ -1351,10 +1351,36 @@ pub const fn is_win32_mbi_readable(state: u32, protect: u32) -> bool {
     state == MEM_COMMIT && (protect & UNREADABLE_FLAGS) == 0 && (protect & READABLE_FLAGS) != 0
 }
 
+/// Checks whether `[addr, addr + len)` lies within `[1, linear_memory_pages * 65536]` on WebAssembly.
+///
+/// # Arguments
+///
+/// * `addr` - Candidate linear-memory byte address (`0` is rejected as null).
+/// * `len` - Byte span to validate.
+/// * `linear_memory_pages` - Active 64-KiB WASM linear-memory page count (`memory.size`).
+#[must_use]
+pub const fn is_readable_wasm_linear_range(
+    addr: usize,
+    len: usize,
+    linear_memory_pages: usize,
+) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    if len == 0 {
+        return true;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    end <= linear_memory_pages.saturating_mul(65_536)
+}
+
 /// Probes whether `[addr, addr + len)` is mapped and readable in the current process address space
 /// without risking a nested `SIGSEGV` / SEH fault (`0152`).
 ///
-/// Uses a non-blocking POSIX pipe on Unix (`EFAULT`) and `VirtualQuery` region walking on Windows.
+/// Uses a non-blocking POSIX pipe on Unix (`EFAULT`), `VirtualQuery` region walking on Windows,
+/// and exact linear-memory `memory.size` bounds checking on WebAssembly.
 ///
 /// # Arguments
 ///
@@ -1375,6 +1401,14 @@ pub fn is_readable_memory_range(addr: usize, len: usize) -> bool {
     #[cfg(windows)]
     {
         is_readable_memory_range_windows(addr, len)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        is_readable_wasm_linear_range(addr, len, core::arch::wasm32::memory_size::<0>())
+    }
+    #[cfg(target_arch = "wasm64")]
+    {
+        is_readable_wasm_linear_range(addr, len, core::arch::wasm64::memory_size::<0>())
     }
 }
 

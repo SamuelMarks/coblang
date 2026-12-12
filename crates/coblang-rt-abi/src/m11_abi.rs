@@ -37,6 +37,7 @@ pub fn poll_armed_x91_bad_char_fstat() {
     }
     let fd = PENDING_X91_FD.load(Ordering::SeqCst);
     let init_off = PENDING_X91_INIT_OFF.load(Ordering::SeqCst);
+    #[cfg(any(unix, windows))]
     #[expect(
         unsafe_code,
         reason = "Queries `lseek(fd, 0, SEEK_CUR)` and updates armed 2-byte `FILE STATUS` buffer."
@@ -65,6 +66,20 @@ pub fn poll_armed_x91_bad_char_fstat() {
         if cur_off > init_off || cur_off < 0 {
             PENDING_X91_FSTAT_ADDR.store(0, Ordering::SeqCst);
             let dst = core::slice::from_raw_parts_mut(pending_addr as *mut u8, 2);
+            dst.copy_from_slice(b"71");
+        }
+    }
+    #[cfg(target_family = "wasm")]
+    #[expect(
+        unsafe_code,
+        reason = "Updates armed 2-byte `FILE STATUS` buffer from pure-Rust X91 connector offset on WASM."
+    )]
+    {
+        let cur_off = crate::fileio_abi::access_open_x91_connector(fd, None);
+        if cur_off > init_off || cur_off < 0 {
+            PENDING_X91_FSTAT_ADDR.store(0, Ordering::SeqCst);
+            // SAFETY: `pending_addr` is a registered 2-byte `FILE STATUS` buffer in linear memory.
+            let dst = unsafe { core::slice::from_raw_parts_mut(pending_addr as *mut u8, 2) };
             dst.copy_from_slice(b"71");
         }
     }
@@ -345,6 +360,7 @@ pub unsafe extern "C" fn coblang_rt_check_based(
     let _ = io::stdout().flush();
 
     if std::env::var_os("COB_SIGNAL_REGIME").is_some() {
+        #[cfg(any(unix, windows))]
         #[expect(
             unsafe_code,
             reason = "Raises POSIX `SIGSEGV` (`11`) when `COB_SIGNAL_REGIME` governs null `LINKAGE` dereference."
@@ -360,6 +376,10 @@ pub unsafe extern "C" fn coblang_rt_check_based(
             }
             // SAFETY: `raise(SIGSEGV)` delivers signal `11` to the current thread.
             let _ = unsafe { raise(11) };
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            crate::cob_lifecycle_abi::cob_sig_handler(11);
         }
     }
 

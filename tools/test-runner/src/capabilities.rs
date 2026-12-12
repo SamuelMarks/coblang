@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use coblang_common::Capability;
+use coblang_common::{Capability, WasmTargetTripleKind};
 
 /// Policy controlling whether unknown `iconv` codepages may probe the host `iconv` CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +55,39 @@ impl HostCapabilities {
         enabled.insert(Capability::Xml);
         enabled.insert(Capability::Json);
         insert_endian_capability(&mut enabled, HOST_ENDIANNESS);
+        Self {
+            enabled,
+            iconv_policy: IconvProbePolicy::ProbeSystemIconv,
+        }
+    }
+
+    /// Detects target-aware capabilities, omitting native-OS-only features (`SharedLibraries`,
+    /// `PosixTools`, `CursesPty`) when cross-executing on a WebAssembly target triple.
+    ///
+    /// # Arguments
+    ///
+    /// * `target_triple` - Optional cross-target triple (e.g. `Some("wasm32-wasip1")`).
+    #[must_use]
+    pub fn detect_for_target(target_triple: Option<&str>) -> Self {
+        let Some(wasm_kind) =
+            target_triple.and_then(|t| WasmTargetTripleKind::parse_triple(t).ok())
+        else {
+            return Self::detect_host();
+        };
+        let mut enabled = BTreeSet::new();
+        enabled.insert(Capability::Int128);
+        enabled.insert(Capability::Isam);
+        enabled.insert(Capability::Xml);
+        enabled.insert(Capability::Json);
+        insert_endian_capability(&mut enabled, TargetEndianness::LittleEndian);
+        if matches!(
+            wasm_kind,
+            WasmTargetTripleKind::Wasm32Wasip1
+                | WasmTargetTripleKind::Wasm32Wasip1Threads
+                | WasmTargetTripleKind::Wasm32Wasip2
+        ) {
+            enabled.insert(Capability::CCompiler);
+        }
         Self {
             enabled,
             iconv_policy: IconvProbePolicy::ProbeSystemIconv,

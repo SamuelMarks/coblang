@@ -2,7 +2,7 @@
 
 # `coblang` vs. GnuCOBOL (`cobc`) & GCC COBOL (`gcobol`) — Benchmarks & Trade-Off Analysis
 
-This document tracks reproducible compile-time, run-time, resident memory (Peak RSS), and binary-size benchmarks comparing **`coblang` `0.0.2`** (`-O2` and `-O3`, built atop **MLIR 20/23** and **LLVM 20/23**) against the two open-source GNU COBOL compilers:
+This document tracks reproducible compile-time, run-time, resident memory (Peak RSS), and binary-size benchmarks comparing **`coblang` `0.0.2`** (`-O2`, `-O3`, and `-Oz` WebAssembly code-size optimization, built atop **MLIR 20/23** and **LLVM 20/23**) against the two open-source GNU COBOL compilers:
 
 1. **`GnuCOBOL` (`cobc`)** — The GNU project COBOL compiler (`cobc -x -free -O2`), transpiling COBOL into C and linking against `libcob` (with GMP/MPIR decimal routines and Berkeley DB / LMDB / VBISAM indexed file handlers).
 2. **`GCC COBOL` (`gcobol`)** — The GNU Compiler Collection (`gcc/cobol`, GCC 15/16+) native COBOL frontend (`gcobol -ffree-form -O2`), lowering COBOL into GCC GENERIC/GIMPLE SSA and linking against `libgcobol`.
@@ -36,6 +36,9 @@ python benchmarks/run_benchmarks.py --cobc-mode auto --gcobol-mode auto
 # Require BOTH `cobc` and `gcobol` (e.g. on Linux x86_64 / aarch64 CI hosts with GCC 15/16+):
 ./benchmarks/run_benchmarks.sh --cobc-mode required --gcobol-mode required --max-geomean-ratio 1.00
 
+# Benchmark WebAssembly (`wasm32-wasip1` Wasmtime JIT, Cranelift `.cwasm` AOT, and `-Oz` `.wasm`/`.wasm.gz` size):
+python3 benchmarks/run_benchmarks.py --skip-build --platform wasm32-wasip1 --wasm-mode required --cobc-mode auto --gcobol-mode auto --update-mode print-only --json-out target/benchmarks-wasm.json
+
 # Build a PGO-optimized compiler + runtime before benchmarking (`llvm-profdata` 3-stage pipeline):
 python3 scripts/build_pgo.py --locked
 
@@ -51,7 +54,7 @@ cargo run --release -p coblang-test-runner --bin coblang-test -- benchmark --war
 1. **Release-Profile Compiler & Runtime (`ThinLTO` / Optional `PGO`)**: Both `coblang` (`coblang-scaffold-driver`) and the pure-Rust runtime (`libcoblang_rt` / `coblang_rt.dll` from `coblang-rt-abi`) are compiled with `cargo build --release --locked` (`lto = "thin"`, `codegen-units = 1`).
 2. **Isolated Per-Compiler Sandboxes (`slot_coblang_o2`, `slot_coblang_o3`, `slot_cobc`, `slot_gcobol`)**: Every compiler slot compiles and executes inside its own dedicated subdirectory under `target/benchmarks-work/<stem>/`. Binary-incompatible runtime artifacts—such as `coblang-isam` (`COBLISAM`) vs. `GnuCOBOL` Berkeley DB (`libdb`) or `libgcobol` `INDEXED` files—never collide across compilers.
 3. **Differential Behavioral Gate**: Every `.cob` workload is compiled and executed once per active compiler before timing begins. Any non-zero exit code or byte-level `stdout` divergence aborts the run immediately with `CoblangError::BenchmarkParityMismatch`.
-4. **Zero-Shell-Jitter `hyperfine --shell=none` Timing**: `coblang-bench` invokes `hyperfine --shell=none` directly on native PE/COFF (`.exe`), Mach-O, or ELF binaries inside process-group / Win32 `JobObject` sandboxes.
+4. **Zero-Shell-Jitter `hyperfine --shell=none` Timing**: `coblang-bench` invokes `hyperfine --shell=none` directly on native PE/COFF (`.exe`), Mach-O, or ELF binaries as well as `wasmtime run` JIT and `--allow-precompiled` Cranelift `.cwasm` AOT invocations for `wasm32-wasip1` inside process-group / Win32 `JobObject` sandboxes.
 5. **Geometric Mean (`GEOMEAN / WINS`) vs. Summed Runtime (`TOTAL`)**:
    - **Why both rows matter**: Arithmetic `TOTAL` wall-clock sums are heavily skewed by whichever single benchmark runs longest (for example, `01_comp5_scalar_loop` accounts for over half of `cobc`'s summed runtime because `COMPUTE` over 18-digit `COMP-5` triggers `libgmp` decimal intermediates in `cobc`).
    - **`GEOMEAN / WINS (<1.00x)`** computes the unweighted geometric mean of per-workload `coblang / oracle` speed ratios (`< 1.00x` = `coblang` is faster; `> 1.00x` = `coblang` is slower) alongside the exact count of workloads `[wins/total]` where `coblang` beat the reference compiler.
@@ -109,8 +112,8 @@ cargo run --release -p coblang-test-runner --bin coblang-test -- benchmark --war
 | Dimension | `coblang` (MLIR 20/23 + LLVM 20/23) | `GnuCOBOL` (`cobc` + `libcob`) | `GCC COBOL` (`gcobol` + `libgcobol`) |
 | :--- | :--- | :--- | :--- |
 | **Compilation Pipeline** | COBOL -> HIR -> `cobol.*` MLIR -> `llvm.*` MLIR -> `LLVMRunPasses` (`PassBuilder`) -> in-process LLVM `TargetMachine` `.o` + linker | COBOL -> generated `.c` translation unit -> external C compiler (`clang`/`gcc`) -> `libcob` | COBOL -> `cobol1` parser -> GCC GENERIC / GIMPLE SSA -> RTL -> `as` + `libgcobol` |
-| **Host Target Support** | Native Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), and Windows MSVC (`x86_64`, `ARM64`) without an external C compiler | Linux, macOS, Windows (MinGW / MSVC via C compiler), BSD, proprietary Unix | Currently `x86_64-linux-gnu` and `aarch64-linux-gnu` ELF (GCC 15/16+) |
-| **Memory-Safety TCB** | **Safe Rust** across frontend, decimal/PIC/ISAM/SORT engines (`21/25` workspace crates `#![forbid(unsafe_code)]`) | 100% C (`cobc` + `libcob` + `libgmp` + `libdb`/LMDB/VBISAM + `libxml2`) | 100% C++ (`gcc/cobol` frontend + `libgcobol` runtime) |
+| **Host & WebAssembly Target Support** | Native Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), Windows MSVC (`x86_64`, `ARM64`), **and 5 WebAssembly targets** (`wasm32-wasip1`, `wasm32-wasip1-threads`, `wasm32-wasip2`, `wasm32-unknown-unknown`, `wasm64-unknown-unknown`) without an external C compiler | Linux, macOS, Windows (MinGW / MSVC via C compiler), BSD, proprietary Unix (Emscripten only via C transpilation) | Currently `x86_64-linux-gnu` and `aarch64-linux-gnu` ELF (GCC 15/16+) |
+| **Memory-Safety TCB** | **Safe Rust** across frontend, decimal/PIC/ISAM/SORT/WASM/WIT engines (`22/26` workspace crates `#![forbid(unsafe_code)]`) | 100% C (`cobc` + `libcob` + `libgmp` + `libdb`/LMDB/VBISAM + `libxml2`) | 100% C++ (`gcc/cobol` frontend + `libgcobol` runtime) |
 | **Fixed-Point Decimal Precision** | `1..=38` digits (`FastDecimal` inline `i64`/`i128`/`i256` for `<= 37`-digit `COMP-5`, `COMP-3`, and signed/unsigned/separate-sign `USAGE DISPLAY`; runtime `SignedInt256` stack for 38-digit & `EC-*`-checked items) | `1..=38` digits (`libcob` BCD + `libgmp` `mpz_t` multiprecision intermediates) | `1..=37` digits (`__int128`-backed fixed-point trees & `libgcobol` decimal helpers) |
 | **Indexed File (`ISAM`) Backend** | Self-contained pure-Rust 4 KiB CRC32 paged B+Tree (`coblang-isam`, `#![forbid(unsafe_code)]`, bounded `1 MiB` `CleanPageLruCache` across `READ`/`START` probes) | Pluggable mature C engines: Berkeley DB (`libdb`), LMDB, VBISAM, or DISAM with shared-memory page pools and multi-process record locks | `libgcobol` runtime I/O descriptors |
 
@@ -132,7 +135,31 @@ Across the 12-workload suite on `macOS (aarch64)`, `coblang` achieves a **`0.25x
 - **Zero-Allocation `STRING`/`UNSTRING`, `PICTURE` Editing, & `INSPECT` (`05`, `07`, `11` — `0.15x` to `0.50x`)**: Precompiled `FastNumericEditTemplate` masks (`05`), vectorized byte-loop `INSPECT` (`07`), and arena-backed stack-descriptor general `STRING`/`UNSTRING` with lock-free thread-local staging and inline native `POINTER`/`COUNT IN`/`TALLYING` updates (`11` — `21.7–24.9 ms` vs. `50.4 ms`) run `2.0x–6.6x` faster than `cobc`.
 - **128-Bit Composite-Prefix `SORT` & Clean-Page Cached `ISAM` (`08`, `09`, `12` — `0.32x` to `0.49x`)**: `CompositeKeyFastPrefix` pre-extracts 128-bit order-preserving normalized prefixes across 1–4 `Alphanumeric`, `COMP-3`, `COMP-5`, and unsigned `Zoned` keys in `RecordArena` (`08` at `0.32x–0.37x` and procedural 3-key `12` at `0.48x–0.49x`), while `Pager`'s bounded `CleanPageLruCache` eliminates redundant 4 KiB OS reads and CRC32 checks across B+Tree traversals (`09` at `124.0–128.9 ms ± 3.6–4.0 ms` vs. `cobc`'s `310.1 ms ± 460.8 ms`).
 
-### 3. Remaining Threats to Validity & Unmeasured Workloads
+### 3. WebAssembly (`wasm32-wasip1` / Wasmtime) JIT, Cranelift AOT, & `-Oz` Binary-Size Profile
 
-- **Host & `gcobol` Coverage**: Single-host tables recorded on macOS (`aarch64`) or Windows (`x86_64` / `ARM64`) cannot execute upstream `gcobol` directly because `gcc/cobol` currently targets Linux ELF (`x86_64-linux-gnu` and `aarch64-linux-gnu`). Automated 4-way (`cobc`, `gcobol`, `coblang -O2`, `coblang -O3`) and 5-platform CI matrix benchmarking + GitHub Release Markdown publication runs in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`benchmark-matrix`, `aggregate-benchmarks`, and `release`).
+Cross-compiling all 12 workloads to `wasm32-wasip1` (`ILP32`, `--stack-first`) and executing inside `wasmtime` on `macOS (aarch64)` (with byte-for-byte `stdout` parity verified against native `cobc 3.2.0 -O2`) yields:
+
+| Workload | Native `cobc -O2` | WASM `-O2` (JIT) | WASM `-O3 +simd128 +lto` (JIT) | WASM `-O3` Cranelift AOT (`.cwasm`) | `-O3` AOT vs `cobc` / vs WASM `-O2` | Raw `.wasm` (`-O2` / `-O3` / `-Oz`) | Gzip `.wasm.gz` (`-Oz`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `01_comp5_scalar_loop` | 1380.03 ms | 49.39 ms | 78.87 ms | 49.39 ms | **0.04x** / **1.00x** | 1308 / 758 / 734 KiB | **424 KiB** |
+| `02_packed_comp3_financial` | 122.98 ms | 27.15 ms | 41.95 ms | 36.62 ms | **0.30x** / **1.35x** | 1317 / 788 / 764 KiB | **443 KiB** |
+| `03_wide_31digit_decimal` | 48.29 ms | 41.09 ms | 36.84 ms | 32.80 ms | **0.68x** / **0.80x** | 1322 / 772 / 747 KiB | **430 KiB** |
+| `04_perform_thru_cfg` | 33.86 ms | 47.54 ms | 53.66 ms | 49.64 ms | **1.47x** / **1.04x** | 1309 / 774 / 750 KiB | **435 KiB** |
+| `05_picture_move_editing` | 86.89 ms | 209.26 ms | 173.38 ms | 161.65 ms | **1.86x** / **0.77x** | 1315 / 787 / 762 KiB | **442 KiB** |
+| `06_table_search_subscript` | 42.96 ms | 21.82 ms | 19.88 ms | 16.22 ms | **0.38x** / **0.74x** | 1309 / 783 / 758 KiB | **439 KiB** |
+| `07_string_inspect_tokens` | 115.37 ms | 32.63 ms | 33.86 ms | 29.25 ms | **0.25x** / **0.90x** | 1310 / 761 / 735 KiB | **425 KiB** |
+| `08_sequential_sort_io` | 52.60 ms | 45.67 ms | 37.95 ms | 34.64 ms | **0.66x** / **0.76x** | 1376 / 840 / 815 KiB | **474 KiB** |
+| `09_indexed_isam_crud` | 42.03 ms | 201.66 ms | 193.15 ms | 186.63 ms | **4.44x** / **0.93x** | 1383 / 1005 / 978 KiB | **568 KiB** |
+| `10_signed_zoned_display` | 58.43 ms | 23.38 ms | 39.72 ms | 27.89 ms | **0.48x** / **1.19x** | 1372 / 799 / 773 KiB | **446 KiB** |
+| `11_general_unstring_delim` | 52.77 ms | 102.37 ms | 45.21 ms | 37.26 ms | **0.71x** / **0.36x** | 1335 / 856 / 831 KiB | **482 KiB** |
+| `12_sort_procedures_multikey` | 44.27 ms | 26.86 ms | 39.76 ms | 26.14 ms | **0.59x** / **0.97x** | 1371 / 835 / 810 KiB | **471 KiB** |
+| **GEOMEAN / TOTAL / AVG** | **2080.47 ms** | **828.81 ms (`0.66x` [8/12])** | **794.21 ms** | **688.13 ms (`0.57x` [9/12])** | **`0.57x` vs `cobc` / `0.83x` vs `-O2`** | **1336 / 813 / 788 KiB** | **avg `457 KiB`** |
+
+- **Compute, Decimal, `INSPECT`, & `SORT` Inside Wasmtime Beat Native `cobc -O2` (`0.57x` Geomean, `9/12` Wins)**: `coblang --target=wasm32-wasip1` under Cranelift `.cwasm` AOT (`688.13 ms` total, `15.7–17.5 MiB` Peak RSS) and even un-precompiled `-O2` Wasmtime JIT (`828.81 ms` total, `0.92x` faster warm compile time than `cobc`) outperform native `cobc -O2` (`2080.47 ms`) on `9/12` workloads, led by `i64`-first `FastDecimal` + reciprocal `10^k` scaling (`03` at `32.8 ms` vs `48.3 ms`), `simd128` byte-chunk `INSPECT` (`07` at `29.3 ms` vs `115.4 ms`), cross-language ThinLTO inlining on `UNSTRING` (`11` dropping from `102.4 ms` `-O2` JIT to `37.3 ms` `-O3 +lto` AOT), and `64 KiB`-buffered `SORT` (`08` at `34.6 ms`, `12` at `26.1 ms`).
+- **Cross-Language ThinLTO (`libcoblang_rt_lto.a`) + `-Oz` + `wasm-opt` Cuts `.wasm` Size by `41%`**: Linking bitcode-embedded `libcoblang_rt_lto.a` via `wasm-ld --gc-sections --lto-O3` and Binaryen `wasm-opt -Oz --converge` dead-strips unused runtime subsystems (`ISAM`, `XML`, `JSON`, `REPORT`, `SCREEN`), reducing self-contained `.wasm` binaries from `1,336 KiB` avg (`-O2` non-LTO) to **`788 KiB` raw `.wasm`** and **`457 KiB` gzip (`.wasm.gz`)**, at the cost of `5.3–9.7 s` whole-program LTO + Binaryen convergence compile time (vs. `142–315 ms` for non-LTO `-O2` `.wasm`).
+- **WASI Sandboxing Overhead on Fine-Grained Random I/O (`09_indexed_isam_crud`, `05_picture_move_editing`)**: Sandboxed WASI capability checks across thousands of random 4 KiB B+Tree page writes (`09` at `186.6 ms` WASM vs `124.0 ms` native `coblang` and `42.0–310.1 ms` native `cobc`) and bounds-checked 32-bit linear-memory mask loops (`05` at `161.7 ms` WASM vs `38.2 ms` native `coblang`) account for the 3 workloads where native `cobc` remains faster than sandboxed WASI execution.
+
+### 4. Remaining Threats to Validity & Unmeasured Workloads
+
+- **Host & `gcobol` Coverage**: Single-host tables recorded on macOS (`aarch64`) or Windows (`x86_64` / `ARM64`) cannot execute upstream `gcobol` directly because `gcc/cobol` currently targets Linux ELF (`x86_64-linux-gnu` and `aarch64-linux-gnu`). Automated 4-way (`cobc`, `gcobol`, `coblang -O2`, `coblang -O3`) and 6-platform (`5` native + `wasm32-wasip1`) CI matrix benchmarking + GitHub Release Markdown publication runs in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`benchmark-matrix`, `aggregate-benchmarks`, and `release`).
 - **Enterprise Scale & External C Ecosystem**: All 12 suite programs are compact single-unit benchmarks (`< 150` LOC) whose working sets fit in RAM (`<= 5 MiB` RSS). Multi-hundred-thousand-LOC `COPY`-heavy compilation throughput, multi-gigabyte external `SORT` merge spills, multi-process POSIX/Win32 `ISAM` record locking contention, and `XML PARSE` / `JSON PARSE` throughput against C `libxml2` remain open evaluation dimensions.

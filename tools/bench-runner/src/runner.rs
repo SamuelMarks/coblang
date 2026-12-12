@@ -18,6 +18,9 @@ use crate::markdown::{
 use crate::ports::{
     BenchCommandSpec, BenchmarkFsPort, BenchmarkProcessPort, ProcessTimeoutState, ToolSearchEnv,
 };
+use crate::wasm_bench::{
+    ResolvedWasmToolchain, WasmBenchContext, measure_wasm_workload, resolve_wasm_toolchain,
+};
 
 /// Complete strongly-typed configuration for a `coblang-bench` execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +55,10 @@ pub struct BenchmarkCliArgs {
     pub cobc_mode: CompilerAvailabilityMode,
     /// Availability policy for `GCC COBOL` (`gcobol`).
     pub gcobol_mode: CompilerAvailabilityMode,
+    /// Availability policy for WebAssembly (`wasm32-wasip1` / `wasmtime`) benchmarking.
+    pub wasm_mode: CompilerAvailabilityMode,
+    /// Optional explicit `wasmtime` CLI executable path.
+    pub wasmtime_bin: Option<PathBuf>,
     /// Optional explicit host platform override (`--platform`).
     pub platform_override: Option<BenchmarkHostPlatform>,
     /// Policy governing how `markdown_out` is updated or checked.
@@ -64,6 +71,10 @@ pub struct BenchmarkCliArgs {
     pub max_total_ratio: Option<SpeedupRatioCeiling>,
     /// Optional tolerance ceiling for `coblang -O3` vs `coblang -O2` (`--require-o3-not-slower-than-o2-pct`).
     pub o3_vs_o2_tolerance: Option<O3SlowdownTolerancePct>,
+    /// Optional tolerance ceiling for WASM `-O3` JIT/AOT vs WASM `-O2` JIT (`--require-wasm-o3-not-slower-than-o2-pct`).
+    pub wasm_o3_vs_o2_tolerance: Option<O3SlowdownTolerancePct>,
+    /// Optional byte-size ceiling for WASM `-Oz -flto` raw `.wasm` artifacts (`--max-wasm-oz-bytes`).
+    pub max_wasm_oz_bytes: Option<ByteSize>,
 }
 
 /// Calibrated active or inactive state of one GNU COBOL oracle compiler.
@@ -127,6 +138,10 @@ struct SuiteExecContext<'a> {
     cobc: ResolvedOracle,
     /// Resolved `GCC COBOL` (`gcobol`) state.
     gcobol: ResolvedOracle,
+    /// Resolved WebAssembly (`wasmtime` + optional `wasm-opt`) state.
+    wasm: ResolvedWasmToolchain,
+    /// Active target platform for this suite run.
+    platform: BenchmarkHostPlatform,
     /// Sanitized subprocess environment variables for `coblang` (`-O2` / `-O3`).
     subproc_env: Vec<(String, String)>,
     /// Isolated subprocess environment variables for `GnuCOBOL` (`cobc`).
@@ -198,7 +213,7 @@ pub fn format_hyperfine_command(program: &Path, args: &[String]) -> String {
 /// # Errors
 ///
 /// Returns [`CoblangError::RunnerExecution`] on spawn failure, timeout, invalid UTF-8, or non-zero exit.
-fn run_checked_stdout(
+pub(crate) fn run_checked_stdout(
     spec: &BenchCommandSpec,
     context: &str,
     runner: &dyn BenchmarkProcessPort,
@@ -445,6 +460,11 @@ pub fn build_subprocess_env_for_os(
         "WindowsSdkVersion",
         "UniversalCRTSdkDir",
         "UCRTVersion",
+        "COBLANG_WASM_SYSROOT",
+        "COBLANG_WASMTIME",
+        "COBLANG_WASM_OPT",
+        "COBLANG_WASM_TOOLS",
+        "WASI_SDK_PATH",
     ] {
         if let Some(val) = env.get_env_for_os(key, host_os) {
             if key == "PATH"
@@ -912,6 +932,10 @@ fn benchmark_single_workload(
     let staged_cob = String::from("workload.cob");
     let src_bytes = ctx.fs.read_bytes(source_path)?;
 
+    if ctx.platform == BenchmarkHostPlatform::Wasm32Wasip1 {
+        return benchmark_wasm_primary_workload(stem, &staged_cob, &src_bytes, &sandbox, ctx);
+    }
+
     let o2_dir = stage_slot_sandbox(
         &sandbox,
         CoblangOptSlot::O2.sandbox_subdir_name(),
@@ -997,12 +1021,137 @@ fn benchmark_single_workload(
         ctx,
     )?;
 
+    let wasm = maybe_measure_companion_wasm(stem, &staged_cob, &src_bytes, &o2_out, &sandbox, ctx)?;
+
     Ok(BenchmarkWorkloadRow {
         stem: stem.clone(),
         cobc: cobc_state,
         gcobol: gcobol_state,
         coblang_o2,
         coblang_o3,
+        wasm,
+    })
+}
+
+/// Runs companion WebAssembly JIT/AOT/size measurements when `--wasm-mode` is active on a native host run.
+///
+/// # Arguments
+///
+/// * `stem` - Validated [`WorkloadStem`].
+/// * `staged_cob` - Staged COBOL source filename.
+/// * `src_bytes` - Raw workload source bytes.
+/// * `native_o2_stdout` - Reference `stdout` produced by native `coblang -O2`.
+/// * `sandbox` - Per-workload scratch directory.
+/// * `ctx` - Suite execution context.
+///
+/// # Errors
+///
+/// Propagates compile, `wasmtime`, parity, or `hyperfine` errors.
+fn maybe_measure_companion_wasm(
+    stem: &WorkloadStem,
+    staged_cob: &str,
+    src_bytes: &[u8],
+    native_o2_stdout: &str,
+    sandbox: &Path,
+    ctx: &SuiteExecContext<'_>,
+) -> Result<Option<crate::domain::WasmWorkloadMetrics>> {
+    match &ctx.wasm {
+        ResolvedWasmToolchain::Inactive => Ok(None),
+        ResolvedWasmToolchain::Active {
+            wasmtime_bin,
+            has_wasm_opt,
+        } => {
+            let wctx = WasmBenchContext {
+                args: ctx.args,
+                coblang_bin: &ctx.coblang_bin,
+                wasmtime_bin,
+                has_wasm_opt: *has_wasm_opt,
+                hyperfine_bin: &ctx.hyperfine_bin,
+                subproc_env: &ctx.subproc_env,
+                fs: ctx.fs,
+                runner: ctx.runner,
+            };
+            let (_, wmetrics) = measure_wasm_workload(
+                stem,
+                staged_cob,
+                src_bytes,
+                Some(native_o2_stdout),
+                sandbox,
+                &wctx,
+            )?;
+            Ok(Some(wmetrics))
+        }
+    }
+}
+
+/// Benchmarks one `.cob` workload when `--platform wasm32-wasip1` is the primary target leg.
+///
+/// # Arguments
+///
+/// * `stem` - Validated [`WorkloadStem`].
+/// * `staged_cob` - Staged COBOL source filename.
+/// * `src_bytes` - Raw workload source bytes.
+/// * `sandbox` - Per-workload scratch directory.
+/// * `ctx` - Suite execution context.
+///
+/// # Errors
+///
+/// Propagates compile, `wasmtime`, parity, or `hyperfine` errors.
+fn benchmark_wasm_primary_workload(
+    stem: &WorkloadStem,
+    staged_cob: &str,
+    src_bytes: &[u8],
+    sandbox: &Path,
+    ctx: &SuiteExecContext<'_>,
+) -> Result<BenchmarkWorkloadRow> {
+    let ResolvedWasmToolchain::Active {
+        wasmtime_bin,
+        has_wasm_opt,
+    } = &ctx.wasm
+    else {
+        return Err(CoblangError::BenchmarkToolMissing {
+            tool: String::from("wasmtime"),
+            reason: String::from(
+                "`--platform wasm32-wasip1` requires WebAssembly execution enabled",
+            ),
+        });
+    };
+    let wctx = WasmBenchContext {
+        args: ctx.args,
+        coblang_bin: &ctx.coblang_bin,
+        wasmtime_bin,
+        has_wasm_opt: *has_wasm_opt,
+        hyperfine_bin: &ctx.hyperfine_bin,
+        subproc_env: &ctx.subproc_env,
+        fs: ctx.fs,
+        runner: ctx.runner,
+    };
+    let (wasm_out, wmetrics) =
+        measure_wasm_workload(stem, staged_cob, src_bytes, None, sandbox, &wctx)?;
+    let probe_input = OracleProbeInput {
+        staged_cob,
+        src_bytes,
+        expected_stdout: &wasm_out,
+        stem,
+        sandbox,
+    };
+    let cobc_probe = probe_gnu_oracle_slot(GnuOracleKind::Cobc, &ctx.cobc, &probe_input, ctx)?;
+    let gcob_probe = probe_gnu_oracle_slot(GnuOracleKind::Gcobol, &ctx.gcobol, &probe_input, ctx)?;
+    let cobc_state = finish_gnu_oracle_slot(GnuOracleKind::Cobc, &cobc_probe, ctx)?;
+    let gcobol_state = finish_gnu_oracle_slot(GnuOracleKind::Gcobol, &gcob_probe, ctx)?;
+
+    let coblang_o3 = CompilerModeMetrics {
+        compile: wmetrics.o3_jit.compile,
+        execution: wmetrics.o3_aot_execution,
+        binary_size: wmetrics.oz_raw_bytes,
+    };
+    Ok(BenchmarkWorkloadRow {
+        stem: stem.clone(),
+        cobc: cobc_state,
+        gcobol: gcobol_state,
+        coblang_o2: wmetrics.o2_jit,
+        coblang_o3,
+        wasm: Some(wmetrics),
     })
 }
 
@@ -1290,6 +1439,59 @@ pub fn verify_regression_ratchets(
             )?;
         }
     }
+    verify_wasm_regression_ratchets(args, rows)
+}
+
+/// Evaluates WebAssembly-specific regression ratchets (`--require-wasm-o3-not-slower-than-o2-pct`
+/// and `--max-wasm-oz-bytes`) across `rows`.
+///
+/// # Arguments
+///
+/// * `args` - Benchmark CLI configuration.
+/// * `rows` - Measured workload rows.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::BenchmarkRegressionExceeded`] when a WASM speed or size ceiling is exceeded.
+fn verify_wasm_regression_ratchets(
+    args: &BenchmarkCliArgs,
+    rows: &[BenchmarkWorkloadRow],
+) -> Result<()> {
+    if let Some(wasm_tol) = args.wasm_o3_vs_o2_tolerance {
+        let ceiling = wasm_tol.ceiling();
+        for row in rows {
+            if let Some(w) = &row.wasm {
+                check_ratio_ceiling(
+                    "wasm-o3-jit-vs-o2",
+                    row.stem.as_str(),
+                    w.o3_jit.execution.median,
+                    w.o2_jit.execution.median,
+                    ceiling,
+                )?;
+                check_ratio_ceiling(
+                    "wasm-o3-aot-vs-o2",
+                    row.stem.as_str(),
+                    w.o3_aot_execution.median,
+                    w.o2_jit.execution.median,
+                    ceiling,
+                )?;
+            }
+        }
+    }
+    if let Some(max_oz) = args.max_wasm_oz_bytes {
+        for row in rows {
+            if let Some(w) = &row.wasm
+                && w.oz_raw_bytes.as_u64() > max_oz.as_u64()
+            {
+                return Err(CoblangError::BenchmarkRegressionExceeded {
+                    metric: "wasm-oz-bytes",
+                    workload: row.stem.as_str().to_owned(),
+                    observed_ratio: format!("{} B", w.oz_raw_bytes.as_u64()),
+                    ceiling_ratio: format!("{} B", max_oz.as_u64()),
+                });
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1374,6 +1576,11 @@ fn prepare_suite_exec_context<'a>(
         });
     }
 
+    let platform = args
+        .platform_override
+        .unwrap_or_else(BenchmarkHostPlatform::current_host);
+    let wasm = resolve_wasm_toolchain(args, platform, &subproc_env, env, fs, runner)?;
+
     Ok((
         SuiteExecContext {
             args,
@@ -1381,6 +1588,8 @@ fn prepare_suite_exec_context<'a>(
             hyperfine_bin,
             cobc,
             gcobol,
+            wasm,
+            platform,
             subproc_env,
             cobc_env,
             gcobol_env,
@@ -1476,9 +1685,7 @@ pub fn run_benchmark_suite(
 
     verify_regression_ratchets(args, &rows)?;
 
-    let platform = args
-        .platform_override
-        .unwrap_or_else(BenchmarkHostPlatform::current_host);
+    let platform = ctx.platform;
     let hardware = detect_ambient_hardware_metadata(platform, &coblang_version, env);
     let table_meta = BenchmarkTableMeta {
         platform,

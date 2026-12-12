@@ -1,0 +1,165 @@
+const UTF8_ENCODER = new TextEncoder();
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: false });
+
+class WasiProcExit extends Error {
+  constructor(code) {
+    super(`WASI proc_exit(${code})`);
+    this.code = code | 0;
+  }
+}
+
+export class MemoryVfs {
+  constructor() {
+    this._files = new Map();
+  }
+  mountFile(path, data) {
+    const bytes = typeof data === "string" ? UTF8_ENCODER.encode(data) : new Uint8Array(data);
+    this._files.set(String(path), new Uint8Array(bytes));
+  }
+  readFile(path) {
+    const hit = this._files.get(String(path));
+    return hit ? new Uint8Array(hit) : null;
+  }
+  unlinkFile(path) {
+    return this._files.delete(String(path));
+  }
+  reset() {
+    this._files.clear();
+  }
+  entries() {
+    return this._files.entries();
+  }
+}
+
+function createWasiPreview1Imports(state) {
+  const view = () => new DataView(state.memory.buffer);
+  const u8 = () => new Uint8Array(state.memory.buffer);
+  return {
+    args_sizes_get(argcPtr, argvBufSizePtr) {
+      let total = 0;
+      for (const a of state.args) total += UTF8_ENCODER.encode(a).length + 1;
+      view().setUint32(argcPtr, state.args.length, true);
+      view().setUint32(argvBufSizePtr, total, true);
+      return 0;
+    },
+    args_get(argvPtr, argvBufPtr) {
+      let p = argvPtr;
+      let b = argvBufPtr;
+      const mem = u8();
+      const dv = view();
+      for (const a of state.args) {
+        const enc = UTF8_ENCODER.encode(a);
+        dv.setUint32(p, b, true);
+        mem.set(enc, b);
+        mem[b + enc.length] = 0;
+        p += 4;
+        b += enc.length + 1;
+      }
+      return 0;
+    },
+    environ_sizes_get(countPtr, bufSizePtr) {
+      const entries = Object.entries(state.env);
+      let total = 0;
+      for (const [k, v] of entries) total += UTF8_ENCODER.encode(`${k}=${v}`).length + 1;
+      view().setUint32(countPtr, entries.length, true);
+      view().setUint32(bufSizePtr, total, true);
+      return 0;
+    },
+    environ_get(environPtr, environBufPtr) {
+      let p = environPtr;
+      let b = environBufPtr;
+      const mem = u8();
+      const dv = view();
+      for (const [k, v] of Object.entries(state.env)) {
+        const enc = UTF8_ENCODER.encode(`${k}=${v}`);
+        dv.setUint32(p, b, true);
+        mem.set(enc, b);
+        mem[b + enc.length] = 0;
+        p += 4;
+        b += enc.length + 1;
+      }
+      return 0;
+    },
+    clock_time_get(_id, _precision, outPtr) {
+      const ns = state.fixedClockNs !== null ? state.fixedClockNs : BigInt(Date.now()) * 1000000n;
+      view().setBigUint64(outPtr, ns, true);
+      return 0;
+    },
+    random_get(bufPtr, bufLen) {
+      const slice = u8().subarray(bufPtr, bufPtr + bufLen);
+      if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
+        globalThis.crypto.getRandomValues(slice);
+      } else {
+        for (let i = 0; i < slice.length; i += 1) slice[i] = (i * 31 + 17) & 0xff;
+      }
+      return 0;
+    },
+    fd_write(fd, iovsPtr, iovsLen, nwrittenPtr) {
+      const dv = view();
+      const mem = u8();
+      let total = 0;
+      for (let i = 0; i < iovsLen; i += 1) {
+        const base = dv.getUint32(iovsPtr + i * 8, true);
+        const len = dv.getUint32(iovsPtr + i * 8 + 4, true);
+        const chunk = mem.slice(base, base + len);
+        if (fd === 1) state.stdoutChunks.push(chunk);
+        else if (fd === 2) state.stderrChunks.push(chunk);
+        total += len;
+      }
+      dv.setUint32(nwrittenPtr, total, true);
+      return 0;
+    },
+    fd_read(fd, iovsPtr, iovsLen, nreadPtr) {
+      if (fd !== 0) return 8;
+      const dv = view();
+      const mem = u8();
+      let total = 0;
+      for (let i = 0; i < iovsLen && state.stdinOffset < state.stdinBuf.length; i += 1) {
+        const base = dv.getUint32(iovsPtr + i * 8, true);
+        const len = dv.getUint32(iovsPtr + i * 8 + 4, true);
+        const avail = Math.min(len, state.stdinBuf.length - state.stdinOffset);
+        mem.set(state.stdinBuf.subarray(state.stdinOffset, state.stdinOffset + avail), base);
+        state.stdinOffset += avail;
+        total += avail;
+      }
+      dv.setUint32(nreadPtr, total, true);
+      return 0;
+    },
+    fd_close() { return 0; },
+    fd_fdstat_get(_fd, statPtr) {
+      const mem = u8();
+      mem.fill(0, statPtr, statPtr + 24);
+      return 0;
+    },
+    fd_fdstat_set_flags() { return 0; },
+    fd_prestat_get() { return 8; },
+    fd_prestat_dir_name() { return 8; },
+    fd_seek() { return 70; },
+    fd_sync() { return 0; },
+    fd_tell() { return 70; },
+    fd_filestat_get() { return 8; },
+    fd_filestat_set_size() { return 8; },
+    path_open() { return 44; },
+    path_filestat_get() { return 44; },
+    path_unlink_file() { return 44; },
+    path_rename() { return 44; },
+    path_create_directory() { return 44; },
+    path_remove_directory() { return 44; },
+    sched_yield() { return 0; },
+    poll_oneoff() { return 52; },
+    proc_exit(code) { throw new WasiProcExit(code); },
+  };
+}
+
+function concatChunks(chunks) {
+  let len = 0;
+  for (const c of chunks) len += c.length;
+  const out = new Uint8Array(len);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.length;
+  }
+  chunks.length = 0;
+  return out;
+}

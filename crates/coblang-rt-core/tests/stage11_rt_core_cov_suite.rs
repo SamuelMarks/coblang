@@ -1938,6 +1938,7 @@ fn exercise_gnu_dump_typed_values_and_rich_sections() {
             signed: true,
             big_endian: true,
         },
+        DumpValueSpec::Pointer,
     ];
     for sp in specs {
         let bits = sp.to_packed_bits(5);
@@ -1947,6 +1948,7 @@ fn exercise_gnu_dump_typed_values_and_rich_sections() {
     assert!(!DumpValueSpec::LegacyRaw { is_group: false }.is_group());
     assert!(DumpValueSpec::Group.is_group());
     assert!(!DumpValueSpec::Alphanumeric.is_group());
+    assert!(!DumpValueSpec::Pointer.is_group());
     assert!(!specs[3].is_group());
     assert!(!specs[4].is_group());
     assert!(!specs[5].is_group());
@@ -1955,6 +1957,22 @@ fn exercise_gnu_dump_typed_values_and_rich_sections() {
     assert_eq!(
         format_dump_typed_bytes(b"AB", specs[0]).as_deref(),
         Some("'AB'")
+    );
+    assert_eq!(
+        format_dump_typed_bytes(&0x1234_5678_u32.to_ne_bytes(), DumpValueSpec::Pointer).as_deref(),
+        Some("0x12345678")
+    );
+    assert_eq!(
+        format_dump_typed_bytes(
+            &0x0102_0304_0506_0708_u64.to_ne_bytes(),
+            DumpValueSpec::Pointer
+        )
+        .as_deref(),
+        Some("0x0102030405060708")
+    );
+    assert_eq!(
+        format_dump_typed_bytes(b"XY", DumpValueSpec::Pointer).as_deref(),
+        Some("'XY'")
     );
 
     exercise_gnu_dump_alphanumeric_variants();

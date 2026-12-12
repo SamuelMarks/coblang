@@ -4,7 +4,7 @@
 //! and lowers `HirType::Index` (`INDEXED BY`), `FUNCTION MOD` / `FUNCTION REM`, and native `COMP-5` / `<= 37`-digit
 //! fixed-scale `BINARY` arithmetic & comparisons to inline `i64` / `i128` `arith.*` operations.
 
-use coblang_common::{DataItemId, SourceSpan, SymbolId};
+use coblang_common::{DataItemId, PointerByteWidth, SourceSpan, SymbolId};
 use coblang_diag::SymbolInterner;
 use coblang_hir::{
     BinaryEndianness, DynamicOdoPresence, HirBinOp, HirConstValue, HirDecimalSign, HirExpr,
@@ -277,11 +277,35 @@ pub fn try_classify_fast_int_arith<'a>(
     expr: &'a HirExpr,
     interner: &SymbolInterner,
 ) -> Option<FastIntArithPlan<'a>> {
+    try_classify_fast_int_arith_for_target(targets, expr, interner, PointerByteWidth::Bytes8)
+}
+
+/// Attempts to classify a single-target unrounded `AssignArith` parameterized by target `ptr_width`.
+///
+/// # Arguments
+///
+/// * `targets` - Target `(HirPlace, HirRounding)` list.
+/// * `expr` - Right-hand arithmetic expression.
+/// * `interner` - Symbol interner for literal text decoding.
+/// * `ptr_width` - Target pointer and `INDEX` storage byte width (`Bytes4` on `wasm32-*`, `Bytes8` on 64-bit).
+#[must_use]
+pub fn try_classify_fast_int_arith_for_target<'a>(
+    targets: &'a [(HirPlace, HirRounding)],
+    expr: &'a HirExpr,
+    interner: &SymbolInterner,
+    ptr_width: PointerByteWidth,
+) -> Option<FastIntArithPlan<'a>> {
     let [(dst_place, HirRounding::Truncate)] = targets else {
         return None;
     };
-    try_classify_fast_int_move(dst_place, expr, interner)
+    try_classify_fast_int_move_for_target(dst_place, expr, interner, ptr_width)
 }
+
+/// Minimum signed 32-bit value widened to `i128` for `ILP32` `USAGE INDEX` bound checks.
+const I32_MIN_128: i128 = i32::MIN as i128;
+
+/// Maximum signed 32-bit value widened to `i128` for `ILP32` `USAGE INDEX` bound checks.
+const I32_MAX_128: i128 = i32::MAX as i128;
 
 /// Minimum signed 64-bit value widened to `i128` for interval bound checks.
 const I64_MIN_128: i128 = i64::MIN as i128;
@@ -302,17 +326,41 @@ pub fn try_classify_fast_int_move<'a>(
     expr: &'a HirExpr,
     interner: &SymbolInterner,
 ) -> Option<FastIntArithPlan<'a>> {
+    try_classify_fast_int_move_for_target(dst_place, expr, interner, PointerByteWidth::Bytes8)
+}
+
+/// Attempts to classify `MOVE src TO dst` parameterized by target `ptr_width` (`4`-byte vs `8`-byte `HirType::Index`).
+///
+/// # Arguments
+///
+/// * `dst_place` - Destination [`HirPlace`] (`HirType::Index` or native `HirType::BinaryInt`).
+/// * `expr` - Source or right-hand expression.
+/// * `interner` - Symbol interner for literal text decoding.
+/// * `ptr_width` - Target pointer and `INDEX` byte width.
+#[must_use]
+pub fn try_classify_fast_int_move_for_target<'a>(
+    dst_place: &'a HirPlace,
+    expr: &'a HirExpr,
+    interner: &SymbolInterner,
+    ptr_width: PointerByteWidth,
+) -> Option<FastIntArithPlan<'a>> {
     if dst_place.refmod.is_some() {
         return None;
     }
+    let idx_bw = ptr_width.as_u8();
+    let (idx_min, idx_max) = if ptr_width == PointerByteWidth::Bytes4 {
+        (I32_MIN_128, I32_MAX_128)
+    } else {
+        (I64_MIN_128, I64_MAX_128)
+    };
     let (dst_byte_width, dst_sign, target_scale, bound_rule) = match &dst_place.effective_ty {
         HirType::Index => (
-            8_u8,
+            idx_bw,
             Signedness::Signed,
             0_i16,
             FastIntBoundRule::FullBinary {
-                min_val: I64_MIN_128,
-                max_val: I64_MAX_128,
+                min_val: idx_min,
+                max_val: idx_max,
             },
         ),
         HirType::BinaryInt {
@@ -340,7 +388,7 @@ pub fn try_classify_fast_int_move<'a>(
         }
         _ => return None,
     };
-    let fast_expr = lower_fast_int_expr(expr, target_scale, interner)?;
+    let fast_expr = lower_fast_int_expr(expr, target_scale, interner, ptr_width)?;
     let width = select_fast_plan_width(&fast_expr, dst_sign, bound_rule);
     Some(FastIntArithPlan {
         dst_place,
@@ -367,8 +415,26 @@ pub fn try_classify_fast_int_cmp<'a>(
     rhs: &'a HirExpr,
     interner: &SymbolInterner,
 ) -> Option<(FastIntExpr<'a>, FastIntExpr<'a>)> {
-    let fl = lower_fast_int_expr(lhs, 0, interner)?;
-    let fr = lower_fast_int_expr(rhs, 0, interner)?;
+    try_classify_fast_int_cmp_for_target(lhs, rhs, interner, PointerByteWidth::Bytes8)
+}
+
+/// Attempts to classify a numeric or index relational comparison `lhs <op> rhs` parameterized by target `ptr_width`.
+///
+/// # Arguments
+///
+/// * `lhs` - Left numeric or index expression.
+/// * `rhs` - Right numeric or index expression.
+/// * `interner` - Symbol interner.
+/// * `ptr_width` - Target pointer and `INDEX` byte width.
+#[must_use]
+pub fn try_classify_fast_int_cmp_for_target<'a>(
+    lhs: &'a HirExpr,
+    rhs: &'a HirExpr,
+    interner: &SymbolInterner,
+    ptr_width: PointerByteWidth,
+) -> Option<(FastIntExpr<'a>, FastIntExpr<'a>)> {
+    let fl = lower_fast_int_expr(lhs, 0, interner, ptr_width)?;
+    let fr = lower_fast_int_expr(rhs, 0, interner, ptr_width)?;
     if fast_expr_has_div(&fl) || fast_expr_has_div(&fr) {
         return None;
     }
@@ -414,10 +480,12 @@ fn fast_expr_has_div(expr: &FastIntExpr<'_>) -> bool {
 /// * `expr` - Candidate [`HirExpr`].
 /// * `expected_scale` - Required fixed decimal scale (`0` for unscaled integers).
 /// * `interner` - Symbol interner.
+/// * `ptr_width` - Target pointer and `INDEX` byte width.
 fn lower_fast_int_expr<'a>(
     expr: &'a HirExpr,
     expected_scale: i16,
     interner: &SymbolInterner,
+    ptr_width: PointerByteWidth,
 ) -> Option<FastIntExpr<'a>> {
     match expr {
         HirExpr::Place(pl) => {
@@ -427,7 +495,7 @@ fn lower_fast_int_expr<'a>(
             match &pl.effective_ty {
                 HirType::Index if expected_scale == 0 => Some(FastIntExpr::LoadBinary {
                     place: pl,
-                    byte_width: 8,
+                    byte_width: ptr_width.as_u8(),
                     sign: Signedness::Signed,
                 }),
                 HirType::BinaryInt {
@@ -454,7 +522,7 @@ fn lower_fast_int_expr<'a>(
             Some(FastIntExpr::Const(scaled))
         }
         HirExpr::Neg(operand) => {
-            let inner = lower_fast_int_expr(operand, expected_scale, interner)?;
+            let inner = lower_fast_int_expr(operand, expected_scale, interner, ptr_width)?;
             Some(FastIntExpr::Neg(Box::new(inner)))
         }
         HirExpr::Binary { op, lhs, rhs, .. } => {
@@ -465,8 +533,8 @@ fn lower_fast_int_expr<'a>(
                 HirBinOp::Div if expected_scale == 0 => FastIntBinOp::Div,
                 _ => return None,
             };
-            let l = lower_fast_int_expr(lhs, expected_scale, interner)?;
-            let r = lower_fast_int_expr(rhs, expected_scale, interner)?;
+            let l = lower_fast_int_expr(lhs, expected_scale, interner, ptr_width)?;
+            let r = lower_fast_int_expr(rhs, expected_scale, interner, ptr_width)?;
             if matches!(bin_op, FastIntBinOp::Mul | FastIntBinOp::Div)
                 && (!is_63bit_bounded(&l, 0) || !is_63bit_bounded(&r, 0))
             {
@@ -479,7 +547,7 @@ fn lower_fast_int_expr<'a>(
             })
         }
         HirExpr::M12Call(call) if expected_scale == 0 && call.refmod.is_none() => {
-            lower_fast_mod_rem_call(call, interner)
+            lower_fast_mod_rem_call(call, interner, ptr_width)
         }
         _ => None,
     }
@@ -491,9 +559,11 @@ fn lower_fast_int_expr<'a>(
 ///
 /// * `call` - Resolved [`HirM12FunctionCall`].
 /// * `interner` - Symbol interner for constant arguments.
+/// * `ptr_width` - Target pointer and `INDEX` byte width.
 fn lower_fast_mod_rem_call<'a>(
     call: &'a HirM12FunctionCall,
     interner: &SymbolInterner,
+    ptr_width: PointerByteWidth,
 ) -> Option<FastIntExpr<'a>> {
     let HirM12Callee::Intrinsic { abi_code } = call.callee else {
         return None;
@@ -508,8 +578,8 @@ fn lower_fast_mod_rem_call<'a>(
     let [HirM12Arg::Expr(lhs), HirM12Arg::Expr(rhs)] = call.args.as_slice() else {
         return None;
     };
-    let dividend = lower_fast_int_expr(lhs, 0, interner)?;
-    let divisor = lower_fast_int_expr(rhs, 0, interner)?;
+    let dividend = lower_fast_int_expr(lhs, 0, interner, ptr_width)?;
+    let divisor = lower_fast_int_expr(rhs, 0, interner, ptr_width)?;
     if fast_expr_has_div(&dividend)
         || fast_expr_has_div(&divisor)
         || !is_63bit_bounded(&dividend, 0)

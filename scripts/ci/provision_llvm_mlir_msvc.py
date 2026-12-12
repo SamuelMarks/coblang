@@ -9,7 +9,7 @@ Designed for GitHub Actions Windows runners (`windows-latest` `x64` and `windows
    `lib/LLVM-C.lib`) restored via `actions/cache`.
 2. On cache miss, downloads a prebuilt archive when `COBLANG_MSVC_LLVM_SDK_URL` is set,
    or builds a minimal `llvm-project` CMake + Ninja configuration (`LLVM_ENABLE_PROJECTS=mlir;lld`,
-   `LLVM_TARGETS_TO_BUILD=X86;AArch64`, `CMAKE_BUILD_TYPE=Release`,
+   `LLVM_TARGETS_TO_BUILD=X86;AArch64;WebAssembly`, `CMAKE_BUILD_TYPE=Release`,
    `CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL`, `LLVM_ENABLE_DIA_SDK=OFF`,
    `LLVM_ENABLE_ZLIB=OFF`, `LLVM_ENABLE_ZSTD=OFF`, tests/examples/benchmarks disabled)
    and stages only `bin/`, `include/{llvm,llvm-c,mlir,mlir-c}`, and `lib/{LLVM*,MLIR*}.lib`.
@@ -42,6 +42,7 @@ CMAKE_BUILD_TARGETS: tuple[str, ...] = (
     "install-llvm-headers",
     "install-mlir-headers",
     "llvm-config",
+    "llvm-ar",
     "lld",
     # Required MLIR C-API, dialects, extensions, passes, and LLVM IR translation targets:
     "MLIRCAPIIR",
@@ -90,6 +91,12 @@ CMAKE_BUILD_TARGETS: tuple[str, ...] = (
     "LLVMAArch64Disassembler",
     "LLVMAArch64Info",
     "LLVMAArch64Utils",
+    "LLVMWebAssemblyCodeGen",
+    "LLVMWebAssemblyAsmParser",
+    "LLVMWebAssemblyDesc",
+    "LLVMWebAssemblyDisassembler",
+    "LLVMWebAssemblyInfo",
+    "LLVMWebAssemblyUtils",
     "LLVMMCA",
 )
 
@@ -129,9 +136,11 @@ REQUIRED_LLVM_COMPONENTS: tuple[str, ...] = (
 
 STAGED_TOOL_NAMES: tuple[str, ...] = (
     "llvm-config.exe",
+    "llvm-ar.exe",
     "mlir-tblgen.exe",
     "llvm-tblgen.exe",
     "lld-link.exe",
+    "wasm-ld.exe",
 )
 
 STAGED_HEADER_SUBDIRS: tuple[str, ...] = (
@@ -188,11 +197,13 @@ def is_valid_staged_sdk(prefix: pathlib.Path) -> bool:
         `True` if `llvm-config.exe`, `mlir-c/IR.h`, and MLIR/LLVM `.lib` files exist.
     """
     llvm_cfg = prefix / "bin" / "llvm-config.exe"
+    wasm_ld = prefix / "bin" / "wasm-ld.exe"
     mlir_hdr = prefix / "include" / "mlir-c" / "IR.h"
     llvm_hdr = prefix / "include" / "llvm-c" / "Core.h"
     lib_dir = prefix / "lib"
     if not (
         llvm_cfg.is_file()
+        and wasm_ld.is_file()
         and mlir_hdr.is_file()
         and llvm_hdr.is_file()
         and lib_dir.is_dir()
@@ -202,9 +213,10 @@ def is_valid_staged_sdk(prefix: pathlib.Path) -> bool:
         (lib_dir / "MLIRIR.lib").is_file()
         and (lib_dir / "MLIRCAPITarget.lib").is_file()
     ) or (lib_dir / "MLIRPublicAPI.lib").is_file()
-    has_llvm_lib = (lib_dir / "LLVMCore.lib").is_file() or (
-        lib_dir / "LLVM-C.lib"
-    ).is_file()
+    has_llvm_lib = (
+        (lib_dir / "LLVMCore.lib").is_file()
+        and (lib_dir / "LLVMWebAssemblyCodeGen.lib").is_file()
+    ) or (lib_dir / "LLVM-C.lib").is_file()
     return has_mlir_lib and has_llvm_lib
 
 
@@ -244,7 +256,7 @@ def build_cmake_configure_args(
         "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL",
         "-DLLVM_USE_CRT_RELEASE=MD",
         "-DLLVM_ENABLE_PROJECTS=mlir;lld",
-        "-DLLVM_TARGETS_TO_BUILD=X86;AArch64",
+        "-DLLVM_TARGETS_TO_BUILD=X86;AArch64;WebAssembly",
         "-DLLVM_ENABLE_DIA_SDK=OFF",
         "-DLLVM_ENABLE_ZLIB=OFF",
         "-DLLVM_ENABLE_ZSTD=OFF",
@@ -476,7 +488,7 @@ def stage_compact_sdk(
             raw_install_dir / "bin" / tool_name,
             build_dir / "bin" / tool_name,
         ]
-        if tool_name == "lld-link.exe":
+        if tool_name in ("lld-link.exe", "wasm-ld.exe"):
             candidates.extend(
                 (
                     raw_install_dir / "bin" / "lld.exe",
@@ -516,6 +528,7 @@ def run_self_test() -> int:
         (fake_prefix / "include" / "llvm-c").mkdir(parents=True)
         (fake_prefix / "lib").mkdir(parents=True)
         (fake_prefix / "bin" / "llvm-config.exe").write_bytes(b"MZ")
+        (fake_prefix / "bin" / "wasm-ld.exe").write_bytes(b"MZ")
         (fake_prefix / "include" / "mlir-c" / "IR.h").write_text(
             "/* ir */\n", encoding="utf-8"
         )
@@ -524,6 +537,7 @@ def run_self_test() -> int:
         )
         (fake_prefix / "lib" / "MLIRIR.lib").write_bytes(b"LIB")
         (fake_prefix / "lib" / "LLVMCore.lib").write_bytes(b"LIB")
+        (fake_prefix / "lib" / "LLVMWebAssemblyCodeGen.lib").write_bytes(b"LIB")
         assert not is_valid_staged_sdk(fake_prefix)
         (fake_prefix / "lib" / "MLIRCAPITarget.lib").write_bytes(b"LIB")
         assert is_valid_staged_sdk(fake_prefix)
@@ -552,7 +566,7 @@ def run_self_test() -> int:
             }.get(name),
         )
         assert "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL" in cmake_both
-        assert "-DLLVM_TARGETS_TO_BUILD=X86;AArch64" in cmake_both
+        assert "-DLLVM_TARGETS_TO_BUILD=X86;AArch64;WebAssembly" in cmake_both
         assert "-DLLVM_BUILD_TOOLS=OFF" in cmake_both
         assert "-DLLVM_OPTIMIZED_TABLEGEN=OFF" in cmake_both
         assert "-DCMAKE_CXX_COMPILER=C:/LLVM/clang-cl.exe" in cmake_both
@@ -587,10 +601,12 @@ def run_self_test() -> int:
         (bld_dir / "bin").mkdir(parents=True)
         (bld_dir / "lib").mkdir(parents=True)
         (bld_dir / "bin" / "lld.exe").write_bytes(b"MZ")
+        (bld_dir / "bin" / "llvm-ar.exe").write_bytes(b"MZ")
         (bld_dir / "bin" / "llvm-config.exe").write_bytes(b"MZ")
         (bld_dir / "lib" / "MLIRIR.lib").write_bytes(b"LIB")
         (bld_dir / "lib" / "MLIRCAPITarget.lib").write_bytes(b"LIB")
         (bld_dir / "lib" / "LLVMCore.lib").write_bytes(b"LIB")
+        (bld_dir / "lib" / "LLVMWebAssemblyCodeGen.lib").write_bytes(b"LIB")
         (raw_inst / "include" / "mlir-c").mkdir(parents=True)
         (raw_inst / "include" / "llvm-c").mkdir(parents=True)
         (raw_inst / "include" / "mlir-c" / "IR.h").write_text(
@@ -603,6 +619,8 @@ def run_self_test() -> int:
         stage_compact_sdk(raw_inst, bld_dir, staged_out)
         assert is_valid_staged_sdk(staged_out)
         assert (staged_out / "bin" / "lld-link.exe").is_file()
+        assert (staged_out / "bin" / "wasm-ld.exe").is_file()
+        assert (staged_out / "bin" / "llvm-ar.exe").is_file()
 
     print("provision_llvm_mlir_msvc.py: self-test passed.")
     return 0

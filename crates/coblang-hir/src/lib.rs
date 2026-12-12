@@ -9,8 +9,8 @@ pub use m18_m19_hir::*;
 pub use m20_hir::*;
 
 use coblang_common::{
-    ByteOffset, DataItemId, DigitCount, FileConnectorId, LevelNumber, ProcedureId, ProgramUnitId,
-    ReportId, ScaleFactor, ScopeId, SourceSpan, SymbolId,
+    ByteOffset, DataItemId, DigitCount, FileConnectorId, LevelNumber, PointerByteWidth,
+    ProcedureId, ProgramUnitId, ReportId, ScaleFactor, ScopeId, SourceSpan, SymbolId,
 };
 
 /// Elementary bytecode instruction for `PICTURE` formatting and de-editing.
@@ -307,7 +307,7 @@ pub enum HirType {
         /// Number of bits.
         bit_len: u32,
     },
-    /// `USAGE POINTER` (8-byte machine pointer on 64-bit targets).
+    /// `USAGE POINTER` (`4`-byte machine pointer on `ILP32` / `wasm32-*`; `8`-byte pointer on `LP64` / `LLP64` 64-bit targets).
     Pointer,
     /// `USAGE PROGRAM-POINTER` / `FUNCTION-POINTER`.
     ProgramPointer,
@@ -352,9 +352,20 @@ impl HirType {
         }
     }
 
-    /// Computes the single-element storage size in bytes for this [`HirType`].
+    /// Computes the single-element storage size in bytes for this [`HirType`] on 64-bit targets (`8`-byte pointers).
     #[must_use]
     pub const fn static_byte_size(&self) -> u32 {
+        self.static_byte_size_for_target(PointerByteWidth::Bytes8)
+    }
+
+    /// Computes the single-element storage size in bytes for this [`HirType`] parameterized by target `ptr_width`
+    /// (`4` bytes for `Pointer`, `ProgramPointer`, `Index`, and `ObjectRef` on `wasm32-*` `ILP32`; `8` bytes on 64-bit targets).
+    ///
+    /// # Arguments
+    ///
+    /// * `ptr_width` - Active target [`PointerByteWidth`].
+    #[must_use]
+    pub const fn static_byte_size_for_target(&self, ptr_width: PointerByteWidth) -> u32 {
         match self {
             Self::Alphabetic { byte_len, .. }
             | Self::Alphanumeric { byte_len, .. }
@@ -395,7 +406,9 @@ impl HirType {
                 char_len.saturating_mul(2)
             }
             Self::Bit { bit_len } => bit_len.div_ceil(8),
-            Self::Pointer | Self::ProgramPointer | Self::Index | Self::ObjectRef { .. } => 8,
+            Self::Pointer | Self::ProgramPointer | Self::Index | Self::ObjectRef { .. } => {
+                ptr_width.as_u32()
+            }
             Self::Group {
                 static_byte_len, ..
             } => *static_byte_len,
@@ -2975,6 +2988,8 @@ pub struct HirClass {
 /// Complete lowered High-Level IR module for a compilation group.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HirModule {
+    /// Target pointer, `INDEX`, and `OBJECT REFERENCE` byte width (`Bytes4` on `wasm32-*`, `Bytes8` on 64-bit targets).
+    pub pointer_width: PointerByteWidth,
     /// Top-level `PROGRAM-ID` units.
     pub programs: Vec<HirProgram>,
     /// Top-level `FUNCTION-ID` units.

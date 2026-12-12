@@ -1580,11 +1580,11 @@ fn remaining_10g_builtins_edge_and_getopt_branches() {
             i32::from(b'a')
         );
 
-        let loc_ptr = core::ptr::with_exposed_provenance_mut::<usize>(
+        let loc_ptr = core::ptr::with_exposed_provenance_mut::<u64>(
             c"gopt.cob:12".as_ptr().expose_provenance(),
         );
         let _ = coblang_rt::cob_lifecycle_abi::coblang_rt_get_call_param(
-            (-4_isize).cast_unsigned(),
+            (-4_i64).cast_unsigned(),
             loc_ptr,
         );
         with_c_abi_state(|st| st.stop_run_exit_enabled = false);

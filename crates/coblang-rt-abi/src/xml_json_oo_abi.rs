@@ -1720,12 +1720,13 @@ fn resolve_oo_dispatch(
                     storage: tmpl.into_boxed_slice(),
                 },
             );
-            if let Some((rp, rl)) = ret_opt
-                && rl >= 8
-            {
-                // SAFETY: Validated non-null `rp` with `rl >= 8` bytes.
-                let out = unsafe { core::slice::from_raw_parts_mut(rp as *mut u8, 8) };
-                out.copy_from_slice(&h.to_ne_bytes());
+            if let Some((rp, rl)) = ret_opt {
+                let copy_len = rl.min(8);
+                // SAFETY: Validated non-null `rp` with `copy_len <= rl` writable bytes.
+                let out = unsafe { core::slice::from_raw_parts_mut(rp as *mut u8, copy_len) };
+                for (dst, &src) in out.iter_mut().zip(&h.to_le_bytes()) {
+                    *dst = src;
+                }
             }
             return Some((0, h, 0));
         }

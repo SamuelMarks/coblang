@@ -243,7 +243,7 @@ pub mod analysis {
 
 /// Core LLVM IR context, module, global, function, instruction, and buffer routines (`<llvm-c/Core.h>`).
 pub mod core {
-    use std::ffi::{c_char, c_uint, c_ulonglong};
+    use std::ffi::{c_char, c_int, c_uint, c_ulonglong};
 
     use super::prelude::{
         LLVMAttributeRef, LLVMBasicBlockRef, LLVMContextRef, LLVMDiagnosticHandler,
@@ -706,6 +706,57 @@ pub mod core {
         ///
         /// * `Inst` - Current instruction `LLVMValueRef`.
         pub fn LLVMGetNextInstruction(Inst: LLVMValueRef) -> LLVMValueRef;
+
+        /// Dynamic cast returning `Val` if it is an `llvm::CallInst`, or null otherwise (`LLVMIsACallInst`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Val` - Candidate `LLVMValueRef`.
+        pub fn LLVMIsACallInst(Val: LLVMValueRef) -> LLVMValueRef;
+
+        /// Dynamic cast returning `Val` if it is an `llvm::ReturnInst`, or null otherwise (`LLVMIsAReturnInst`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Val` - Candidate `LLVMValueRef`.
+        pub fn LLVMIsAReturnInst(Val: LLVMValueRef) -> LLVMValueRef;
+
+        /// Returns the number of `User` operands on `Val` (`LLVMGetNumOperands`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Val` - `llvm::User` `LLVMValueRef`.
+        pub fn LLVMGetNumOperands(Val: LLVMValueRef) -> c_int;
+
+        /// Returns operand `Index` of `Val` (`LLVMGetOperand`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Val` - `llvm::User` `LLVMValueRef`.
+        /// * `Index` - Zero-based operand index.
+        pub fn LLVMGetOperand(Val: LLVMValueRef, Index: c_uint) -> LLVMValueRef;
+
+        /// Returns the number of call argument operands on `Instr` (`LLVMGetNumArgOperands`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Instr` - `CallBase` instruction `LLVMValueRef`.
+        pub fn LLVMGetNumArgOperands(Instr: LLVMValueRef) -> c_uint;
+
+        /// Queries whether `CallInst` carries the LLVM `tail` call flag (`LLVMIsTailCall`).
+        ///
+        /// # Arguments
+        ///
+        /// * `CallInst` - `llvm::CallInst` `LLVMValueRef`.
+        pub fn LLVMIsTailCall(CallInst: LLVMValueRef) -> LLVMBool;
+
+        /// Marks or clears the LLVM `tail` call flag on `CallInst` (`LLVMSetTailCall`).
+        ///
+        /// # Arguments
+        ///
+        /// * `CallInst` - `llvm::CallInst` `LLVMValueRef`.
+        /// * `IsTailCall` - Non-zero (`1`) to mark as a `tail` call (`return_call` on WASM `+tail-call`).
+        pub fn LLVMSetTailCall(CallInst: LLVMValueRef, IsTailCall: LLVMBool);
 
         /// Copies `InputData` into a new `LLVMMemoryBufferRef` (`LLVMCreateMemoryBufferWithMemoryRangeCopy`).
         ///

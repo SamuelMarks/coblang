@@ -6,7 +6,7 @@ use std::{ptr, slice};
 
 use coblang_common::{
     CoblangError, LlvmPassPipelinePreset, LtoMode, OptimizationLevel, Result, RuntimeLinkStrategy,
-    TargetCpuSpec, TargetObjectFormat,
+    TargetCpuSpec, TargetObjectFormat, WasmFeatureProfile, WasmFeatureSet, WasmTargetTripleKind,
 };
 use coblang_mlir::LoweredLlvmMlirModule;
 use coblang_mlir_ffi::llvm_c::bit_writer::LLVMWriteBitcodeToMemoryBuffer;
@@ -46,7 +46,7 @@ use coblang_mlir_ffi::llvm_c::transforms::{
 use coblang_mlir_ffi::llvm_c::{self, LLVMDLLStorageClass, LLVMLinkage, LLVMUnnamedAddr};
 use coblang_mlir_ffi::mlir_c::{self, mlirTranslateModuleToLLVMIR};
 
-/// Target CPU, runtime DLL linkage, and LTO bitcode emission options for `llvm_bridge`.
+/// Target CPU, runtime DLL linkage, LTO bitcode emission, and WebAssembly ISA feature options for `llvm_bridge`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodegenEmissionOptions {
     /// Target CPU selection policy (`BaselineForTriple`, `NativeHost`, or `ExplicitCpu`).
@@ -55,15 +55,18 @@ pub struct CodegenEmissionOptions {
     pub runtime_link: RuntimeLinkStrategy,
     /// LTO bitcode serialization mode (`Disabled`, `Thin`, `Fat`).
     pub lto_mode: LtoMode,
+    /// Optional explicit WebAssembly ISA subtarget feature set (`None` selects the curated target/opt-level profile).
+    pub wasm_features: Option<WasmFeatureSet>,
 }
 
 impl Default for CodegenEmissionOptions {
-    /// Returns baseline CPU, dynamic runtime linkage, and native non-LTO object emission.
+    /// Returns baseline CPU, dynamic runtime linkage, native non-LTO object emission, and auto WebAssembly features.
     fn default() -> Self {
         Self {
             cpu_spec: TargetCpuSpec::BaselineForTriple,
             runtime_link: RuntimeLinkStrategy::DynamicRuntime,
             lto_mode: LtoMode::Disabled,
+            wasm_features: None,
         }
     }
 }
@@ -488,12 +491,58 @@ unsafe fn apply_coff_global_attrs(
 #[must_use]
 pub fn is_module_private_helper_symbol(sym_bytes: &[u8]) -> bool {
     sym_bytes.starts_with(b"__cobol_")
+        || sym_bytes == b"__coblang_register_tu"
         || sym_bytes == b"__coblang_idx_scratch"
         || sym_bytes == b"__coblang_m20_oo_guard"
         || sym_bytes.starts_with(b"__coblang_rc_")
         || sym_bytes.starts_with(b"__coblang_const_")
         || sym_bytes.starts_with(b"__coblang_call_name_")
         || sym_bytes.starts_with(b"__coblang_m20_scratch_")
+}
+
+/// Returns `true` when `sym_bytes` names a user-facing C-ABI function eligible for WebAssembly reactor `--export`.
+///
+/// # Arguments
+///
+/// * `sym_bytes` - Raw ASCII/UTF-8 LLVM IR symbol name bytes.
+#[must_use]
+pub fn is_auto_exportable_wasm_c_function(sym_bytes: &[u8]) -> bool {
+    !sym_bytes.is_empty()
+        && !sym_bytes.starts_with(b"llvm.")
+        && !sym_bytes.starts_with(b"__")
+        && !is_runtime_abi_symbol(sym_bytes)
+        && !matches!(
+            sym_bytes,
+            b"main" | b"_start" | b"_initialize" | b"wizer.initialize"
+        )
+}
+
+/// Collects sorted, deduplicated user-facing C-ABI function names defined in `module` for WebAssembly reactor `--export`.
+///
+/// # Arguments
+///
+/// * `module` - Translated [`OwnedLlvmModule`] to inspect.
+#[must_use]
+pub fn collect_llvm_module_wasm_exports(module: &OwnedLlvmModule) -> Vec<String> {
+    let mut exports = std::collections::BTreeSet::new();
+    #[expect(
+        unsafe_code,
+        reason = "Audited read-only walk over `LLVMGetFirstFunction`/`LLVMGetNextFunction`."
+    )]
+    // SAFETY: `module.llvm_mod` is a live handle owned exclusively by `module`.
+    unsafe {
+        let mut f = LLVMGetFirstFunction(module.llvm_mod);
+        while !f.is_null() {
+            if LLVMIsDeclaration(f) == 0 {
+                let (_name_ptr, sym_bytes) = borrow_llvm_value_name(f);
+                if is_auto_exportable_wasm_c_function(sym_bytes) {
+                    let _ = exports.insert(String::from_utf8_lossy(sym_bytes).into_owned());
+                }
+            }
+            f = LLVMGetNextFunction(f);
+        }
+    }
+    exports.into_iter().collect()
 }
 
 /// Marks defined module-private helper functions and globals in `llvm_mod` with `LLVMInternalLinkage`,
@@ -528,7 +577,64 @@ unsafe fn internalize_module_private_symbols(llvm_ctx: LLVMContextRef, llvm_mod:
             if sym_bytes.starts_with(b"__cobol_proc_") || is_runtime_abi_symbol(sym_bytes) {
                 LLVMAddAttributeAtIndex(f, LLVMAttributeFunctionIndex, nounwind_attr);
             }
+            if LLVMIsDeclaration(f) == 0 {
+                if sym_bytes == b"wizer.initialize" {
+                    LLVMSetLinkage(f, LLVMLinkage::LLVMWeakAnyLinkage);
+                }
+                mark_zero_arg_tail_calls_in_function(f);
+            }
             f = LLVMGetNextFunction(f);
+        }
+    }
+}
+
+/// Annotates zero-argument `call` instructions immediately followed by `ret` (`ret void` or
+/// `ret <ty> %call_res`) with `LLVMSetTailCall(inst, 1)` so LLVM's WebAssembly `+tail-call`
+/// backend lowers tail-position `__cobol_proc_*` `PERFORM` chains and C-ABI wrappers to `return_call`.
+///
+/// # Arguments
+///
+/// * `func_val` - Defined function `LLVMValueRef` in an `LLVMModule`.
+///
+/// # Safety
+///
+/// `func_val` must be a valid, non-null defined function `LLVMValueRef`.
+#[expect(
+    unsafe_code,
+    reason = "Audited basic-block walk marking zero-argument tail-position CallInsts with `LLVMSetTailCall`."
+)]
+unsafe fn mark_zero_arg_tail_calls_in_function(func_val: LLVMValueRef) {
+    use coblang_mlir_ffi::llvm_c::core::{
+        LLVMGetFirstBasicBlock, LLVMGetFirstInstruction, LLVMGetNextBasicBlock,
+        LLVMGetNextInstruction, LLVMGetNumArgOperands, LLVMGetNumOperands, LLVMGetOperand,
+        LLVMIsACallInst, LLVMIsAReturnInst, LLVMSetTailCall,
+    };
+
+    // SAFETY: `func_val` is a valid defined function; block and instruction iterators terminate on null.
+    unsafe {
+        let mut bb = LLVMGetFirstBasicBlock(func_val);
+        while !bb.is_null() {
+            let mut inst = LLVMGetFirstInstruction(bb);
+            while !inst.is_null() {
+                let next = LLVMGetNextInstruction(inst);
+                if !next.is_null()
+                    && !LLVMIsACallInst(inst).is_null()
+                    && LLVMGetNumArgOperands(inst) == 0
+                    && !LLVMIsAReturnInst(next).is_null()
+                {
+                    let ret_ops = LLVMGetNumOperands(next);
+                    let is_tail = if ret_ops == 0 {
+                        true
+                    } else {
+                        LLVMGetOperand(next, 0) == inst
+                    };
+                    if is_tail {
+                        LLVMSetTailCall(inst, 1);
+                    }
+                }
+                inst = next;
+            }
+            bb = LLVMGetNextBasicBlock(bb);
         }
     }
 }
@@ -596,7 +702,7 @@ pub const fn map_codegen_opt_level(opt: OptimizationLevel) -> LLVMCodeGenOptLeve
     match opt {
         OptimizationLevel::O0 => LLVMCodeGenOptLevel::LLVMCodeGenLevelNone,
         OptimizationLevel::O1 => LLVMCodeGenOptLevel::LLVMCodeGenLevelLess,
-        OptimizationLevel::O2 | OptimizationLevel::Os => {
+        OptimizationLevel::O2 | OptimizationLevel::Os | OptimizationLevel::Oz => {
             LLVMCodeGenOptLevel::LLVMCodeGenLevelDefault
         }
         OptimizationLevel::O3 => LLVMCodeGenOptLevel::LLVMCodeGenLevelAggressive,
@@ -819,11 +925,12 @@ pub fn emit_target_object_with_options(
     }
     match options.lto_mode {
         LtoMode::Disabled => {
-            let bytes = emit_machine_buffer_with_cpu(
+            let bytes = emit_machine_buffer_with_options(
                 module,
                 triple,
                 opt,
                 &options.cpu_spec,
+                options.wasm_features,
                 LLVMCodeGenFileType::LLVMObjectFile,
             )?;
             Ok(CompiledObjectArtifact {
@@ -849,11 +956,13 @@ pub const fn select_lto_pre_link_pipeline(
     match (lto_mode, opt) {
         (LtoMode::Disabled, _) | (_, OptimizationLevel::O0) => None,
         (LtoMode::Thin, OptimizationLevel::O1) => Some("thinlto-pre-link<O1>"),
-        (LtoMode::Thin, OptimizationLevel::O2) => Some("thinlto-pre-link<O2>"),
+        (LtoMode::Thin, OptimizationLevel::O2 | OptimizationLevel::Oz) => {
+            Some("thinlto-pre-link<O2>")
+        }
         (LtoMode::Thin, OptimizationLevel::O3) => Some("thinlto-pre-link<O3>"),
         (LtoMode::Thin, OptimizationLevel::Os) => Some("thinlto-pre-link<Os>"),
         (LtoMode::Fat, OptimizationLevel::O1) => Some("lto-pre-link<O1>"),
-        (LtoMode::Fat, OptimizationLevel::O2) => Some("lto-pre-link<O2>"),
+        (LtoMode::Fat, OptimizationLevel::O2 | OptimizationLevel::Oz) => Some("lto-pre-link<O2>"),
         (LtoMode::Fat, OptimizationLevel::O3) => Some("lto-pre-link<O3>"),
         (LtoMode::Fat, OptimizationLevel::Os) => Some("lto-pre-link<Os>"),
     }
@@ -881,7 +990,40 @@ pub fn run_lto_pre_link_passes(
     opt: OptimizationLevel,
     cpu_spec: &TargetCpuSpec,
 ) -> Result<()> {
-    let (_c_triple, tm) = create_configured_target_machine_with_cpu(module, triple, opt, cpu_spec)?;
+    run_lto_pre_link_passes_with_wasm(module, triple, lto_mode, pipeline, opt, cpu_spec, None)
+}
+
+/// Runs pre-link LTO passes on `module` using an optional explicit [`WasmFeatureSet`] override.
+///
+/// # Arguments
+///
+/// * `module` - Target [`OwnedLlvmModule`].
+/// * `triple` - Target triple string.
+/// * `lto_mode` - Active [`LtoMode`] (`Thin` or `Fat`) for diagnostic tagging.
+/// * `pipeline` - LLVM pass pipeline string.
+/// * `opt` - Optimization level.
+/// * `cpu_spec` - Requested [`TargetCpuSpec`].
+/// * `wasm_features` - Optional WebAssembly ISA feature override.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::CodegenTarget`] on invalid target/CPU or [`CoblangError::LtoPipeline`] on pass failure.
+fn run_lto_pre_link_passes_with_wasm(
+    module: &OwnedLlvmModule,
+    triple: &str,
+    lto_mode: LtoMode,
+    pipeline: &str,
+    opt: OptimizationLevel,
+    cpu_spec: &TargetCpuSpec,
+    wasm_features: Option<WasmFeatureSet>,
+) -> Result<()> {
+    let (_c_triple, tm) = create_configured_target_machine_with_options(
+        module,
+        triple,
+        opt,
+        cpu_spec,
+        wasm_features,
+    )?;
     run_passes_on_configured_tm(module.llvm_mod, tm.raw, triple, pipeline, opt).map_err(|err| {
         CoblangError::LtoPipeline {
             mode: if lto_mode == LtoMode::Thin {
@@ -914,16 +1056,23 @@ fn emit_lto_bitcode_object(
     options: &CodegenEmissionOptions,
 ) -> Result<CompiledObjectArtifact> {
     if let Some(pre_link_passes) = select_lto_pre_link_pipeline(options.lto_mode, opt) {
-        run_lto_pre_link_passes(
+        run_lto_pre_link_passes_with_wasm(
             module,
             triple,
             options.lto_mode,
             pre_link_passes,
             opt,
             &options.cpu_spec,
+            options.wasm_features,
         )?;
     } else {
-        let _ = create_configured_target_machine_with_cpu(module, triple, opt, &options.cpu_spec)?;
+        let _ = create_configured_target_machine_with_options(
+            module,
+            triple,
+            opt,
+            &options.cpu_spec,
+            options.wasm_features,
+        )?;
     }
     let bytes = serialize_llvm_bitcode_to_vec(module.llvm_mod);
     Ok(CompiledObjectArtifact {
@@ -1039,7 +1188,22 @@ pub fn select_baseline_cpu_for_triple(triple: &str) -> &'static CStr {
     }
 }
 
-/// Selects baseline target subtarget features for `triple` (`"+neon,+crc,+lse"` on Windows ARM64, `""` otherwise).
+/// Normalizes Rust WASI Preview 1/2 triple variants (`wasm32-wasip1*`, `wasm32-wasip2`) into
+/// `"wasm32-wasi"` so both LLVM 20 and LLVM 23 `TargetMachine` registries resolve identically.
+///
+/// # Arguments
+///
+/// * `triple` - User-requested target triple string.
+#[must_use]
+pub fn normalize_llvm_target_triple(triple: &str) -> &str {
+    match WasmTargetTripleKind::parse_triple(triple) {
+        Ok(kind) => kind.llvm_target_triple_str(),
+        Err(_) => triple,
+    }
+}
+
+/// Selects baseline target subtarget features for `triple` (`"+neon,+crc,+lse"` on Windows ARM64,
+/// modern post-MVP WebAssembly features on `wasm32-*`/`wasm64-*`, and `""` otherwise).
 ///
 /// # Arguments
 ///
@@ -1048,6 +1212,10 @@ pub fn select_baseline_cpu_for_triple(triple: &str) -> &'static CStr {
 pub fn select_baseline_features_for_triple(triple: &str) -> &'static CStr {
     if triple.starts_with("aarch64-pc-windows-") || triple.starts_with("arm64-pc-windows-") {
         c"+neon,+crc,+lse"
+    } else if triple.starts_with("wasm64") {
+        c"+bulk-memory,+sign-ext,+mutable-globals,+nontrapping-fptoint,+multivalue,+extended-const,+reference-types,+memory64"
+    } else if triple.starts_with("wasm32") {
+        c"+bulk-memory,+sign-ext,+mutable-globals,+nontrapping-fptoint,+multivalue,+extended-const,+reference-types"
     } else {
         c""
     }
@@ -1067,10 +1235,45 @@ pub fn resolve_target_cpu_and_features(
     triple: &str,
     cpu_spec: &TargetCpuSpec,
 ) -> Result<(CString, CString)> {
+    resolve_target_cpu_and_features_for_opt(triple, cpu_spec, OptimizationLevel::O0, None)
+}
+
+/// Resolves `(cpu, features)` `CString` pairs for `LLVMCreateTargetMachine`, automatically activating
+/// `+simd128` and `+tail-call` at `-O2`/`-O3` on WebAssembly targets unless `wasm_override` is supplied.
+///
+/// # Arguments
+///
+/// * `triple` - Target triple string.
+/// * `cpu_spec` - Requested [`TargetCpuSpec`].
+/// * `opt` - Active [`OptimizationLevel`].
+/// * `wasm_override` - Optional explicit [`WasmFeatureSet`] override.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::CodegenTarget`] if an explicit CPU name contains an interior NUL byte.
+pub fn resolve_target_cpu_and_features_for_opt(
+    triple: &str,
+    cpu_spec: &TargetCpuSpec,
+    opt: OptimizationLevel,
+    wasm_override: Option<WasmFeatureSet>,
+) -> Result<(CString, CString)> {
+    let wasm_feat_cstr: Option<CString> = if let Some(mut explicit_ws) = wasm_override {
+        explicit_ws.disable(coblang_common::WasmSubtargetFeature::Memory64);
+        CString::new(explicit_ws.to_llvm_feature_csv()).ok()
+    } else if let Ok(kind) = WasmTargetTripleKind::parse_triple(triple) {
+        let prof = WasmFeatureProfile::default_for_target(kind, opt);
+        let mut ws = WasmFeatureSet::from_profile(prof);
+        ws.disable(coblang_common::WasmSubtargetFeature::Memory64);
+        CString::new(ws.to_llvm_feature_csv()).ok()
+    } else {
+        None
+    };
+
     match cpu_spec {
         TargetCpuSpec::BaselineForTriple => Ok((
             CString::from(select_baseline_cpu_for_triple(triple)),
-            CString::from(select_baseline_features_for_triple(triple)),
+            wasm_feat_cstr
+                .unwrap_or_else(|| CString::from(select_baseline_features_for_triple(triple))),
         )),
         TargetCpuSpec::NativeHost => {
             #[expect(
@@ -1096,7 +1299,8 @@ pub fn resolve_target_cpu_and_features(
             })?;
             Ok((
                 cpu,
-                CString::from(select_baseline_features_for_triple(triple)),
+                wasm_feat_cstr
+                    .unwrap_or_else(|| CString::from(select_baseline_features_for_triple(triple))),
             ))
         }
     }
@@ -1144,12 +1348,48 @@ fn create_configured_target_machine_with_cpu(
     opt: OptimizationLevel,
     cpu_spec: &TargetCpuSpec,
 ) -> Result<(CString, OwnedTargetMachine)> {
+    create_configured_target_machine_with_options(module, triple, opt, cpu_spec, None)
+}
+
+/// Looks up `triple`, resolves `(cpu_spec, wasm_override)`, creates an [`OwnedTargetMachine`], and sets `DataLayout`.
+///
+/// # Arguments
+///
+/// * `module` - Target [`OwnedLlvmModule`].
+/// * `triple` - Target triple string.
+/// * `opt` - Optimization level.
+/// * `cpu_spec` - Requested [`TargetCpuSpec`].
+/// * `wasm_override` - Optional explicit [`WasmFeatureSet`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::CodegenTarget`] if `triple` or `cpu_spec` contains NUL or is unsupported by LLVM.
+fn create_configured_target_machine_with_options(
+    module: &OwnedLlvmModule,
+    triple: &str,
+    opt: OptimizationLevel,
+    cpu_spec: &TargetCpuSpec,
+    wasm_override: Option<WasmFeatureSet>,
+) -> Result<(CString, OwnedTargetMachine)> {
     ensure_llvm_targets_initialized();
-    let c_triple = CString::new(triple).map_err(|_| CoblangError::CodegenTarget {
+    let llvm_triple = normalize_llvm_target_triple(triple);
+    let c_triple = CString::new(llvm_triple).map_err(|_| CoblangError::CodegenTarget {
         triple: String::from(triple),
         message: String::from("target triple contains interior NUL byte"),
     })?;
-    let (c_cpu, c_features) = resolve_target_cpu_and_features(triple, cpu_spec)?;
+    let (c_cpu, c_features) =
+        resolve_target_cpu_and_features_for_opt(triple, cpu_spec, opt, wasm_override)?;
+    let is_wasm = TargetObjectFormat::from_target_triple(triple).is_wasm();
+    let reloc_mode = if is_wasm {
+        LLVMRelocMode::LLVMRelocStatic
+    } else {
+        LLVMRelocMode::LLVMRelocPIC
+    };
+    let cg_opt = if is_wasm && opt == OptimizationLevel::O0 {
+        LLVMCodeGenOptLevel::LLVMCodeGenLevelLess
+    } else {
+        map_codegen_opt_level(opt)
+    };
 
     #[expect(
         unsafe_code,
@@ -1171,8 +1411,8 @@ fn create_configured_target_machine_with_cpu(
             c_triple.as_ptr(),
             c_cpu.as_ptr(),
             c_features.as_ptr(),
-            map_codegen_opt_level(opt),
-            LLVMRelocMode::LLVMRelocPIC,
+            cg_opt,
+            reloc_mode,
             LLVMCodeModel::LLVMCodeModelDefault,
         );
         let tm = OwnedTargetMachine { raw: tm_raw };
@@ -1220,8 +1460,9 @@ fn run_passes_on_configured_tm(
     )]
     // SAFETY: `llvm_mod`, `tm_raw`, and `c_passes` are valid; `OwnedPassBuilderOptions` disposes options on exit.
     unsafe {
-        if LlvmPassPipelinePreset::from_opt_level(opt).requires_optsize_attr() {
-            mark_defined_functions_optsize(llvm_mod);
+        let preset = LlvmPassPipelinePreset::from_opt_level(opt);
+        if preset.requires_optsize_attr() {
+            mark_defined_functions_size_attrs(llvm_mod, preset.requires_minsize_attr());
         }
         let opts = OwnedPassBuilderOptions {
             raw: LLVMCreatePassBuilderOptions(),
@@ -1242,29 +1483,36 @@ fn run_passes_on_configured_tm(
     }
 }
 
-/// Annotates all defined (non-declaration) functions in `llvm_mod` with LLVM's `optsize` attribute (`-Os`).
+/// Annotates all defined (non-declaration) functions in `llvm_mod` with LLVM's `optsize` (`-Os`/`-Oz`)
+/// and optionally `minsize` (`-Oz`) attributes.
 ///
 /// # Arguments
 ///
-/// * `llvm_mod` - Target `LLVMModuleRef` whose defined functions receive `optsize`.
+/// * `llvm_mod` - Target `LLVMModuleRef` whose defined functions receive size-optimization attributes.
+/// * `include_minsize` - `true` when `-Oz` (`DefaultOz`) also requires LLVM's `minsize` attribute.
 ///
 /// # Safety
 ///
 /// `llvm_mod` must be a valid non-null `LLVMModuleRef`.
 #[expect(
     unsafe_code,
-    reason = "Audited `optsize` function attribute attachment on defined functions for `-Os`."
+    reason = "Audited `optsize` and `minsize` function attribute attachment on defined functions for `-Os` / `-Oz`."
 )]
-unsafe fn mark_defined_functions_optsize(llvm_mod: LLVMModuleRef) {
-    // SAFETY: Caller guarantees `llvm_mod` is valid; `"optsize"` is a built-in enum attribute in LLVM 20 and 23.
+unsafe fn mark_defined_functions_size_attrs(llvm_mod: LLVMModuleRef, include_minsize: bool) {
+    // SAFETY: Caller guarantees `llvm_mod` is valid; `"optsize"` and `"minsize"` are built-in enum attributes in LLVM 20 and 23.
     unsafe {
         let ctx = LLVMGetModuleContext(llvm_mod);
-        let kind_id = LLVMGetEnumAttributeKindForName(c"optsize".as_ptr(), 7);
-        let attr = LLVMCreateEnumAttribute(ctx, kind_id, 0);
+        let optsize_id = LLVMGetEnumAttributeKindForName(c"optsize".as_ptr(), 7);
+        let optsize_attr = LLVMCreateEnumAttribute(ctx, optsize_id, 0);
+        let minsize_id = LLVMGetEnumAttributeKindForName(c"minsize".as_ptr(), 7);
+        let minsize_attr = LLVMCreateEnumAttribute(ctx, minsize_id, 0);
         let mut cur_fn = LLVMGetFirstFunction(llvm_mod);
         while !cur_fn.is_null() {
             if LLVMIsDeclaration(cur_fn) == 0 {
-                LLVMAddAttributeAtIndex(cur_fn, LLVMAttributeFunctionIndex, attr);
+                LLVMAddAttributeAtIndex(cur_fn, LLVMAttributeFunctionIndex, optsize_attr);
+                if include_minsize {
+                    LLVMAddAttributeAtIndex(cur_fn, LLVMAttributeFunctionIndex, minsize_attr);
+                }
             }
             cur_fn = LLVMGetNextFunction(cur_fn);
         }
@@ -1292,16 +1540,17 @@ fn emit_machine_buffer(
     if TargetObjectFormat::from_target_triple(triple) == TargetObjectFormat::Coff {
         apply_coff_module_attributes(module, RuntimeLinkStrategy::DynamicRuntime);
     }
-    emit_machine_buffer_with_cpu(
+    emit_machine_buffer_with_options(
         module,
         triple,
         opt,
         &TargetCpuSpec::BaselineForTriple,
+        None,
         file_type,
     )
 }
 
-/// Configures an `LLVMTargetMachineRef` with `cpu_spec`, runs middle-end LLVM passes, and emits `file_type`.
+/// Configures an `LLVMTargetMachineRef` with `(cpu_spec, wasm_override)`, runs middle-end LLVM passes, and emits `file_type`.
 ///
 /// # Arguments
 ///
@@ -1309,19 +1558,27 @@ fn emit_machine_buffer(
 /// * `triple` - Target triple string.
 /// * `opt` - Optimization level.
 /// * `cpu_spec` - Requested [`TargetCpuSpec`].
+/// * `wasm_override` - Optional explicit [`WasmFeatureSet`].
 /// * `file_type` - `LLVMAssemblyFile` or `LLVMObjectFile`.
 ///
 /// # Errors
 ///
 /// Returns [`CoblangError`] if `triple`/`cpu_spec` is invalid, middle-end optimization fails, or target emission fails.
-fn emit_machine_buffer_with_cpu(
+fn emit_machine_buffer_with_options(
     module: &OwnedLlvmModule,
     triple: &str,
     opt: OptimizationLevel,
     cpu_spec: &TargetCpuSpec,
+    wasm_override: Option<WasmFeatureSet>,
     file_type: LLVMCodeGenFileType,
 ) -> Result<Vec<u8>> {
-    let (_c_triple, tm) = create_configured_target_machine_with_cpu(module, triple, opt, cpu_spec)?;
+    let (_c_triple, tm) = create_configured_target_machine_with_options(
+        module,
+        triple,
+        opt,
+        cpu_spec,
+        wasm_override,
+    )?;
     if let Some(passes) = LlvmPassPipelinePreset::from_opt_level(opt).pipeline_str() {
         run_passes_on_configured_tm(module.llvm_mod, tm.raw, triple, passes, opt)?;
     }

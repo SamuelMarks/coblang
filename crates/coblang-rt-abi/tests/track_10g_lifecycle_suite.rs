@@ -156,7 +156,7 @@ extern "C" fn target_ret77() -> i32 {
 ///
 /// * `_argc` - Argument count.
 /// * `_argv` - Argument word vector.
-extern "C" fn thunk_ret77(_argc: i32, _argv: *const usize) -> i64 {
+extern "C" fn thunk_ret77(_argc: i32, _argv: *const u64) -> i64 {
     77
 }
 
@@ -884,21 +884,21 @@ fn run_negative_call_param_selectors_checks() {
     unsafe {
         assert!(coblang_rt_get_call_param(0, core::ptr::null_mut()).is_null());
         assert!(
-            coblang_rt_get_call_param((-2_isize).cast_unsigned(), core::ptr::null_mut()).is_null()
+            coblang_rt_get_call_param((-2_i64).cast_unsigned(), core::ptr::null_mut()).is_null()
         );
-        let mut z4 = [0_usize; 4];
-        assert!(coblang_rt_get_call_param((-2_isize).cast_unsigned(), z4.as_mut_ptr()).is_null());
+        let mut z4 = [0_u64; 4];
+        assert!(coblang_rt_get_call_param((-2_i64).cast_unsigned(), z4.as_mut_ptr()).is_null());
         let ret_val4 = 55_i32.to_ne_bytes();
-        let mut latch_raw = [ret_val4.as_ptr() as usize, 4, 0, 0];
-        let _ = coblang_rt_get_call_param((-2_isize).cast_unsigned(), latch_raw.as_mut_ptr());
+        let mut latch_raw = [ret_val4.as_ptr() as u64, 4, 0, 0];
+        let _ = coblang_rt_get_call_param((-2_i64).cast_unsigned(), latch_raw.as_mut_ptr());
         assert!(
-            coblang_rt_get_call_param((-3_isize).cast_unsigned(), core::ptr::null_mut()).is_null()
+            coblang_rt_get_call_param((-3_i64).cast_unsigned(), core::ptr::null_mut()).is_null()
         );
-        let mut z5 = [0_usize; 5];
-        assert!(coblang_rt_get_call_param((-3_isize).cast_unsigned(), z5.as_mut_ptr()).is_null());
+        let mut z5 = [0_u64; 5];
+        assert!(coblang_rt_get_call_param((-3_i64).cast_unsigned(), z5.as_mut_ptr()).is_null());
         let mut out_raw = [0_u8; 8];
-        let mut wb_raw = [out_raw.as_mut_ptr() as usize, 8, 0, 0, 0];
-        let _ = coblang_rt_get_call_param((-3_isize).cast_unsigned(), wb_raw.as_mut_ptr());
+        let mut wb_raw = [out_raw.as_mut_ptr() as u64, 8, 0, 0, 0];
+        let _ = coblang_rt_get_call_param((-3_i64).cast_unsigned(), wb_raw.as_mut_ptr());
 
         let s32_spec = {
             let desc = coblang_rt::cob_types::cob_attr_to_move_desc(
@@ -919,50 +919,50 @@ fn run_negative_call_param_selectors_checks() {
             )
         };
         let mut latch_typed = [
-            ret_val4.as_ptr() as usize,
+            ret_val4.as_ptr() as u64,
             4,
-            s32_spec.as_ptr() as usize,
-            s32_spec.len(),
+            s32_spec.as_ptr() as u64,
+            s32_spec.len() as u64,
         ];
-        let _ = coblang_rt_get_call_param((-2_isize).cast_unsigned(), latch_typed.as_mut_ptr());
+        let _ = coblang_rt_get_call_param((-2_i64).cast_unsigned(), latch_typed.as_mut_ptr());
         let mut dst_s32 = [0_u8; 4];
         let mut wb_typed = [
-            dst_s32.as_mut_ptr() as usize,
+            dst_s32.as_mut_ptr() as u64,
             4,
-            s32_spec.as_ptr() as usize,
-            s32_spec.len(),
+            s32_spec.as_ptr() as u64,
+            s32_spec.len() as u64,
             0,
         ];
-        let _ = coblang_rt_get_call_param((-3_isize).cast_unsigned(), wb_typed.as_mut_ptr());
+        let _ = coblang_rt_get_call_param((-3_i64).cast_unsigned(), wb_typed.as_mut_ptr());
         assert_eq!(i32::from_ne_bytes(dst_s32), 55);
 
         let mut ptr_slot = [0_u8; 8];
-        let mut wb_ptr = [ptr_slot.as_mut_ptr() as usize, 8, 0, 0, 0x1234];
-        let _ = coblang_rt_get_call_param((-3_isize).cast_unsigned(), wb_ptr.as_mut_ptr());
+        let mut wb_ptr = [ptr_slot.as_mut_ptr() as u64, 8, 0, 0, 0x1234];
+        let _ = coblang_rt_get_call_param((-3_i64).cast_unsigned(), wb_ptr.as_mut_ptr());
         with_c_abi_state(|st| st.last_raw_ret64 = 0x5678);
-        let _ = coblang_rt_get_call_param((-3_isize).cast_unsigned(), wb_ptr.as_mut_ptr());
+        let _ = coblang_rt_get_call_param((-3_i64).cast_unsigned(), wb_ptr.as_mut_ptr());
         let mut wb_rc_s32 = [
-            dst_s32.as_mut_ptr() as usize,
+            dst_s32.as_mut_ptr() as u64,
             4,
-            s32_spec.as_ptr() as usize,
-            s32_spec.len(),
+            s32_spec.as_ptr() as u64,
+            s32_spec.len() as u64,
             99,
         ];
-        let _ = coblang_rt_get_call_param((-3_isize).cast_unsigned(), wb_rc_s32.as_mut_ptr());
+        let _ = coblang_rt_get_call_param((-3_i64).cast_unsigned(), wb_rc_s32.as_mut_ptr());
         assert_eq!(i32::from_ne_bytes(dst_s32), 99);
 
         let empty_loc_ptr =
-            core::ptr::with_exposed_provenance_mut::<usize>(c"".as_ptr().expose_provenance());
-        let _ = coblang_rt_get_call_param((-4_isize).cast_unsigned(), core::ptr::null_mut());
-        let _ = coblang_rt_get_call_param((-4_isize).cast_unsigned(), empty_loc_ptr);
-        let _ = coblang_rt_get_call_param((-5_isize).cast_unsigned(), core::ptr::null_mut());
-        let _ = coblang_rt_get_call_param((-6_isize).cast_unsigned(), core::ptr::null_mut());
-        let _ = coblang_rt_get_call_param((-7_isize).cast_unsigned(), core::ptr::null_mut());
+            core::ptr::with_exposed_provenance_mut::<u64>(c"".as_ptr().expose_provenance());
+        let _ = coblang_rt_get_call_param((-4_i64).cast_unsigned(), core::ptr::null_mut());
+        let _ = coblang_rt_get_call_param((-4_i64).cast_unsigned(), empty_loc_ptr);
+        let _ = coblang_rt_get_call_param((-5_i64).cast_unsigned(), core::ptr::null_mut());
+        let _ = coblang_rt_get_call_param((-6_i64).cast_unsigned(), core::ptr::null_mut());
+        let _ = coblang_rt_get_call_param((-7_i64).cast_unsigned(), core::ptr::null_mut());
         let _ = coblang_rt_get_call_param(
-            (-9_isize).cast_unsigned(),
+            (-9_i64).cast_unsigned(),
             core::ptr::without_provenance_mut(33),
         );
-        let _ = coblang_rt_get_call_param((-99_isize).cast_unsigned(), core::ptr::null_mut());
+        let _ = coblang_rt_get_call_param((-99_i64).cast_unsigned(), core::ptr::null_mut());
     }
     run_active_frame_any_numeric_selectors();
 }
@@ -1004,19 +1004,19 @@ fn run_active_frame_any_numeric_selectors() {
             8,
             meta.as_ptr(),
         );
-        let callee_loc_ptr = core::ptr::with_exposed_provenance_mut::<usize>(
+        let callee_loc_ptr = core::ptr::with_exposed_provenance_mut::<u64>(
             c"callee.cob:25".as_ptr().expose_provenance(),
         );
-        let _ = coblang_rt_get_call_param((-4_isize).cast_unsigned(), callee_loc_ptr);
-        for idx in 0..9_usize {
+        let _ = coblang_rt_get_call_param((-4_i64).cast_unsigned(), callee_loc_ptr);
+        for idx in 0..9_u64 {
             let mut s6 = [idx, 0];
-            let _ = coblang_rt_get_call_param((-6_isize).cast_unsigned(), s6.as_mut_ptr());
+            let _ = coblang_rt_get_call_param((-6_i64).cast_unsigned(), s6.as_mut_ptr());
             let mut s7 = [idx, 0];
-            let _ = coblang_rt_get_call_param((-7_isize).cast_unsigned(), s7.as_mut_ptr());
+            let _ = coblang_rt_get_call_param((-7_i64).cast_unsigned(), s7.as_mut_ptr());
         }
-        let mut out_sz = 0_usize;
+        let mut out_sz = 0_u64;
         let _ = coblang_rt_get_call_param(0, &raw mut out_sz);
-        out_sz = usize::MAX;
+        out_sz = u64::MAX;
         let _ = coblang_rt_get_call_param(5, &raw mut out_sz);
         assert_eq!(out_sz, 5);
         let _ = coblang_rt_pop_call_frame(saved, 1);
@@ -1658,11 +1658,11 @@ fn run_symbol_wire_and_watchpoint_checks() {
     }
     let mut lnk_target = *b"LINKDATA";
     let lnk_slot: usize = lnk_target.as_mut_ptr() as usize;
-    let anylen_val: usize = 6;
+    let anylen_val: u64 = 6;
     let addr_table = [
-        ws_area.as_mut_ptr() as usize,
-        (&raw const lnk_slot) as usize,
-        (&raw const anylen_val) as usize,
+        ws_area.as_mut_ptr() as u64,
+        (&raw const lnk_slot) as u64,
+        (&raw const anylen_val) as u64,
     ];
     let wire_text = concat!(
         "SYMMOD10G\n",
@@ -1673,14 +1673,14 @@ fn run_symbol_wire_and_watchpoint_checks() {
         "LNKFLD\t\t1\t1\t0\t8\t2\t\t33\t0\t0\t0\n",
     );
     let mut reg_pkt = [
-        wire_text.as_ptr() as usize,
-        wire_text.len(),
-        addr_table.as_ptr() as usize,
-        addr_table.len(),
+        wire_text.as_ptr() as u64,
+        wire_text.len() as u64,
+        addr_table.as_ptr() as u64,
+        addr_table.len() as u64,
     ];
     // SAFETY: Validated `reg_pkt`, output character buffers, and watchpoint buffers.
     unsafe {
-        let _ = coblang_rt_get_call_param((-8_isize).cast_unsigned(), reg_pkt.as_mut_ptr());
+        let _ = coblang_rt_get_call_param((-8_i64).cast_unsigned(), reg_pkt.as_mut_ptr());
         let sv_sym = coblang_rt_push_call_frame(
             c"SYMMOD10G\tsym.cob:8".as_ptr(),
             c"CSUB".as_ptr(),
@@ -2087,10 +2087,10 @@ fn run_edge_bcd_recursive_and_bridge_skip_checks() {
     let bad_bcd = [0xFF_u8, 0xFF];
     // SAFETY: Valid stack buffers.
     unsafe {
-        let mut s6 = [0_usize, 0];
-        let mut s7 = [0_usize, 0];
-        let _ = coblang_rt_get_call_param((-6_isize).cast_unsigned(), s6.as_mut_ptr());
-        let _ = coblang_rt_get_call_param((-7_isize).cast_unsigned(), s7.as_mut_ptr());
+        let mut s6 = [0_u64, 0];
+        let mut s7 = [0_u64, 0];
+        let _ = coblang_rt_get_call_param((-6_i64).cast_unsigned(), s6.as_mut_ptr());
+        let _ = coblang_rt_get_call_param((-7_i64).cast_unsigned(), s7.as_mut_ptr());
 
         let meta_bcd = [
             bad_bcd.as_ptr() as u64,
@@ -2104,8 +2104,8 @@ fn run_edge_bcd_recursive_and_bridge_skip_checks() {
             2,
             meta_bcd.as_ptr(),
         );
-        let _ = coblang_rt_get_call_param((-6_isize).cast_unsigned(), s6.as_mut_ptr());
-        let _ = coblang_rt_get_call_param((-7_isize).cast_unsigned(), s7.as_mut_ptr());
+        let _ = coblang_rt_get_call_param((-6_i64).cast_unsigned(), s6.as_mut_ptr());
+        let _ = coblang_rt_get_call_param((-7_i64).cast_unsigned(), s7.as_mut_ptr());
         let _ = coblang_rt_pop_call_frame(sv_bcd, 0);
 
         with_c_abi_state(|st| {
@@ -2117,8 +2117,8 @@ fn run_edge_bcd_recursive_and_bridge_skip_checks() {
                     ..Default::default()
                 });
         });
-        let _ = coblang_rt_get_call_param((-6_isize).cast_unsigned(), s6.as_mut_ptr());
-        let _ = coblang_rt_get_call_param((-7_isize).cast_unsigned(), s7.as_mut_ptr());
+        let _ = coblang_rt_get_call_param((-6_i64).cast_unsigned(), s6.as_mut_ptr());
+        let _ = coblang_rt_get_call_param((-7_i64).cast_unsigned(), s7.as_mut_ptr());
         assert!(cob_get_picx_param(1, core::ptr::null_mut(), 0).is_null());
         assert!(cob_get_grp_param(1, core::ptr::null_mut(), 0).is_null());
         assert!(cob_get_grp_param(2, core::ptr::null_mut(), 0).is_null());
@@ -2453,8 +2453,8 @@ fn lifecycle_remaining_edge_branches_coverage() {
             1
         );
         cob_get_field_value(core::ptr::null(), c"X".as_ptr(), 0, core::ptr::null_mut());
-        let mut empty_hdr = ["\n".as_ptr() as usize, 1, 0, 0];
-        let _ = coblang_rt_get_call_param((-8_isize).cast_unsigned(), empty_hdr.as_mut_ptr());
+        let mut empty_hdr = ["\n".as_ptr() as u64, 1, 0, 0];
+        let _ = coblang_rt_get_call_param((-8_i64).cast_unsigned(), empty_hdr.as_mut_ptr());
     }
     run_strict_100_branch_closure_part1(&tmp_dir);
     run_strict_100_branch_closure_part2();
@@ -2706,37 +2706,29 @@ fn run_strict_100_branch_closure_part2() {
         // Selector `-2` (`latch_cobol_returning_packet`) & `-3` (`apply_returning_packet_writeback`) edge arms.
         let mut v4 = 7_i32.to_ne_bytes();
         let bad_spec = [0xFF_u8, 0xFF];
-        let mut latch_empty_value = [v4.as_mut_ptr() as usize, 0, 0, 0];
-        let _ =
-            coblang_rt_get_call_param((-2_isize).cast_unsigned(), latch_empty_value.as_mut_ptr());
-        let mut latch_empty_spec = [v4.as_mut_ptr() as usize, 4, bad_spec.as_ptr() as usize, 0];
-        let _ =
-            coblang_rt_get_call_param((-2_isize).cast_unsigned(), latch_empty_spec.as_mut_ptr());
-        let mut p2_bad = [v4.as_mut_ptr() as usize, 4, bad_spec.as_ptr() as usize, 2];
-        let _ = coblang_rt_get_call_param((-2_isize).cast_unsigned(), p2_bad.as_mut_ptr());
+        let mut latch_empty_value = [v4.as_mut_ptr() as u64, 0, 0, 0];
+        let _ = coblang_rt_get_call_param((-2_i64).cast_unsigned(), latch_empty_value.as_mut_ptr());
+        let mut latch_empty_spec = [v4.as_mut_ptr() as u64, 4, bad_spec.as_ptr() as u64, 0];
+        let _ = coblang_rt_get_call_param((-2_i64).cast_unsigned(), latch_empty_spec.as_mut_ptr());
+        let mut p2_bad = [v4.as_mut_ptr() as u64, 4, bad_spec.as_ptr() as u64, 2];
+        let _ = coblang_rt_get_call_param((-2_i64).cast_unsigned(), p2_bad.as_mut_ptr());
 
         let mut dst8 = [0_u8; 8];
-        let mut wb_dlen_zero = [dst8.as_mut_ptr() as usize, 0, 0, 0, 0];
-        let _ = coblang_rt_get_call_param((-3_isize).cast_unsigned(), wb_dlen_zero.as_mut_ptr());
+        let mut wb_dlen_zero = [dst8.as_mut_ptr() as u64, 0, 0, 0, 0];
+        let _ = coblang_rt_get_call_param((-3_i64).cast_unsigned(), wb_dlen_zero.as_mut_ptr());
         with_c_abi_state(|st| st.last_cobol_return = Some((vec![1, 2], Vec::new())));
-        let mut p3_nospec = [
-            dst8.as_mut_ptr() as usize,
-            8,
-            bad_spec.as_ptr() as usize,
-            2,
-            0,
-        ];
-        let _ = coblang_rt_get_call_param((-3_isize).cast_unsigned(), p3_nospec.as_mut_ptr());
+        let mut p3_nospec = [dst8.as_mut_ptr() as u64, 8, bad_spec.as_ptr() as u64, 2, 0];
+        let _ = coblang_rt_get_call_param((-3_i64).cast_unsigned(), p3_nospec.as_mut_ptr());
         with_c_abi_state(|st| {
             st.last_cobol_return = None;
             st.last_raw_ret64 = 0;
         });
-        let mut p3_ptr_rc = [dst8.as_mut_ptr() as usize, 8, 0, 0, 55];
-        let _ = coblang_rt_get_call_param((-3_isize).cast_unsigned(), p3_ptr_rc.as_mut_ptr());
-        let mut p3_fall1 = [dst8.as_mut_ptr() as usize, 4, 0, 0, 55];
-        let _ = coblang_rt_get_call_param((-3_isize).cast_unsigned(), p3_fall1.as_mut_ptr());
-        let mut p3_fall2 = [dst8.as_mut_ptr() as usize, 4, 0, 4, 55];
-        let _ = coblang_rt_get_call_param((-3_isize).cast_unsigned(), p3_fall2.as_mut_ptr());
+        let mut p3_ptr_rc = [dst8.as_mut_ptr() as u64, 8, 0, 0, 55];
+        let _ = coblang_rt_get_call_param((-3_i64).cast_unsigned(), p3_ptr_rc.as_mut_ptr());
+        let mut p3_fall1 = [dst8.as_mut_ptr() as u64, 4, 0, 0, 55];
+        let _ = coblang_rt_get_call_param((-3_i64).cast_unsigned(), p3_fall1.as_mut_ptr());
+        let mut p3_fall2 = [dst8.as_mut_ptr() as u64, 4, 0, 4, 55];
+        let _ = coblang_rt_get_call_param((-3_i64).cast_unsigned(), p3_fall2.as_mut_ptr());
 
         // Selector `-4` & `-8` edge arms.
         let sv_loc = coblang_rt_push_call_frame(
@@ -2750,22 +2742,22 @@ fn run_strict_100_branch_closure_part2() {
             c"f.cob:abc".as_ptr(),
             c"f.cob:0".as_ptr(),
         ] {
-            let _ = coblang_rt_get_call_param((-4_isize).cast_unsigned(), s.cast_mut().cast());
+            let _ = coblang_rt_get_call_param((-4_i64).cast_unsigned(), s.cast_mut().cast());
         }
         let _ = coblang_rt_pop_call_frame(sv_loc, 0);
-        let _ = coblang_rt_get_call_param((-8_isize).cast_unsigned(), core::ptr::null_mut());
-        let mut wire_ptr_zero = [0_usize, 4, 0, 0];
-        let _ = coblang_rt_get_call_param((-8_isize).cast_unsigned(), wire_ptr_zero.as_mut_ptr());
-        let mut wire_len_zero = [1_usize, 0, 0, 0];
-        let _ = coblang_rt_get_call_param((-8_isize).cast_unsigned(), wire_len_zero.as_mut_ptr());
-        let mut dummy_addr = 0_usize;
+        let _ = coblang_rt_get_call_param((-8_i64).cast_unsigned(), core::ptr::null_mut());
+        let mut wire_ptr_zero = [0_u64, 4, 0, 0];
+        let _ = coblang_rt_get_call_param((-8_i64).cast_unsigned(), wire_ptr_zero.as_mut_ptr());
+        let mut wire_len_zero = [1_u64, 0, 0, 0];
+        let _ = coblang_rt_get_call_param((-8_i64).cast_unsigned(), wire_len_zero.as_mut_ptr());
+        let mut dummy_addr = 0_u64;
         let mut p8_ac0 = [
-            "MODONLY\n".as_ptr() as usize,
+            "MODONLY\n".as_ptr() as u64,
             8,
-            (&raw mut dummy_addr) as usize,
+            (&raw mut dummy_addr) as u64,
             0,
         ];
-        let _ = coblang_rt_get_call_param((-8_isize).cast_unsigned(), p8_ac0.as_mut_ptr());
+        let _ = coblang_rt_get_call_param((-8_i64).cast_unsigned(), p8_ac0.as_mut_ptr());
 
         // Selectors `-6`, `-7`, and `coblang_rt_get_call_param` `want_c_strlen` edge arms.
         let sample = *b"12345678";
@@ -2812,15 +2804,15 @@ fn run_strict_100_branch_closure_part2() {
                     ..Default::default()
                 });
         });
-        for idx in 0..5 {
+        for idx in 0..5_u64 {
             let mut s6 = [idx, 0];
             let mut s7 = [idx, 0];
-            let _ = coblang_rt_get_call_param((-6_isize).cast_unsigned(), s6.as_mut_ptr());
-            let _ = coblang_rt_get_call_param((-7_isize).cast_unsigned(), s7.as_mut_ptr());
+            let _ = coblang_rt_get_call_param((-6_i64).cast_unsigned(), s6.as_mut_ptr());
+            let _ = coblang_rt_get_call_param((-7_i64).cast_unsigned(), s7.as_mut_ptr());
         }
-        let mut out_sz = usize::MAX;
+        let mut out_sz = u64::MAX;
         let _ = coblang_rt_get_call_param(0, &raw mut out_sz);
-        out_sz = usize::MAX;
+        out_sz = u64::MAX;
         let _ = coblang_rt_get_call_param(5, &raw mut out_sz);
         with_c_abi_state(|st| {
             let _ = st.module_stack.pop();
@@ -3607,14 +3599,14 @@ unsafe fn run_field_symbol_and_gpi_edge_arms() {
             "WIREBAD\n",
             "B1\t\t0\t0\t0\t4\t-1\tbadocc,x:2,2:x\t33\t0\t0\t0\n",
         );
-        let w_addrs = [int_disp.as_mut_ptr() as usize];
+        let w_addrs = [int_disp.as_mut_ptr() as u64];
         let mut p8_bad_occ = [
-            bad_wire_occ.as_ptr() as usize,
-            bad_wire_occ.len(),
-            w_addrs.as_ptr() as usize,
+            bad_wire_occ.as_ptr() as u64,
+            bad_wire_occ.len() as u64,
+            w_addrs.as_ptr() as u64,
             1,
         ];
-        let _ = coblang_rt_get_call_param((-8_isize).cast_unsigned(), p8_bad_occ.as_mut_ptr());
+        let _ = coblang_rt_get_call_param((-8_i64).cast_unsigned(), p8_bad_occ.as_mut_ptr());
         cob_get_field_value(c"SYMEDGE".as_ptr(), c"INT42".as_ptr(), 0, vbuf.as_mut_ptr());
         assert_eq!(
             cob_put_field_value(c"SYMEDGE".as_ptr(), c"INT42".as_ptr(), 0, core::ptr::null()),

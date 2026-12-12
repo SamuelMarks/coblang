@@ -417,6 +417,32 @@ impl ByteSize {
         let kib = self.0.saturating_add(512) / 1_024;
         format!("{kib} KiB")
     }
+
+    /// Parses a positive decimal byte ceiling (`>= 1`) from `raw` for CLI flags such as `--max-wasm-oz-bytes`.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Decimal byte count string.
+    /// * `flag` - CLI flag name for diagnostic reporting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] on non-numeric input or [`CoblangError::InvalidDomainValue`] if `0`.
+    pub fn parse_positive_str(raw: &str, flag: &str) -> Result<Self> {
+        let Ok(parsed) = raw.parse::<u64>() else {
+            return Err(CoblangError::InvalidCli {
+                message: format!("invalid `{flag}` byte size `{raw}`"),
+            });
+        };
+        if parsed == 0 {
+            return Err(CoblangError::InvalidDomainValue {
+                domain_type: "ByteSize",
+                value: String::from("0"),
+                reason: String::from("byte size ceiling must be >= 1"),
+            });
+        }
+        Ok(Self(parsed))
+    }
 }
 
 /// Validated non-empty ASCII filename stem (`[A-Za-z0-9_-]+`) identifying a `.cob` benchmark workload.
@@ -788,12 +814,14 @@ pub enum BenchmarkHostPlatform {
     LinuxX86_64,
     /// ARM64 GNU/Linux (`aarch64-unknown-linux-gnu`).
     LinuxAarch64,
+    /// WebAssembly WASI Preview 1 under Wasmtime (`wasm32-wasip1`).
+    Wasm32Wasip1,
     /// Other host OS or architecture combination.
     Other,
 }
 
 impl BenchmarkHostPlatform {
-    /// Canonical 5-platform GitHub Actions benchmark matrix order.
+    /// Canonical 5-platform native GitHub Actions benchmark matrix order.
     pub const FIVE_CI_TARGETS: [Self; 5] = [
         Self::MacOsAarch64,
         Self::WindowsX86_64,
@@ -802,12 +830,22 @@ impl BenchmarkHostPlatform {
         Self::LinuxAarch64,
     ];
 
+    /// Canonical 6-platform (5 native + WebAssembly WASI / Wasmtime) GitHub Actions benchmark matrix order.
+    pub const SIX_CI_TARGETS: [Self; 6] = [
+        Self::MacOsAarch64,
+        Self::WindowsX86_64,
+        Self::WindowsArm64,
+        Self::LinuxX86_64,
+        Self::LinuxAarch64,
+        Self::Wasm32Wasip1,
+    ];
+
     /// Maps `(os_name, arch)` (`std::env::consts::OS` + `std::env::consts::ARCH`) to a [`BenchmarkHostPlatform`].
     ///
     /// # Arguments
     ///
-    /// * `os_name` - Rust `std::env::consts::OS` identifier (`"macos"`, `"linux"`, `"windows"`, etc.).
-    /// * `arch` - Rust `std::env::consts::ARCH` identifier (`"aarch64"`, `"x86_64"`, etc.).
+    /// * `os_name` - Rust `std::env::consts::OS` identifier (`"macos"`, `"linux"`, `"windows"`, `"wasi"`, etc.).
+    /// * `arch` - Rust `std::env::consts::ARCH` identifier (`"aarch64"`, `"x86_64"`, `"wasm32"`, etc.).
     #[must_use]
     pub fn detect(os_name: &str, arch: &str) -> Self {
         match (os_name, arch) {
@@ -817,6 +855,7 @@ impl BenchmarkHostPlatform {
             ("windows", "aarch64") => Self::WindowsArm64,
             ("linux", "x86_64") => Self::LinuxX86_64,
             ("linux", "aarch64") => Self::LinuxAarch64,
+            ("wasi" | "wasm", "wasm32") => Self::Wasm32Wasip1,
             _ => Self::Other,
         }
     }
@@ -837,6 +876,7 @@ impl BenchmarkHostPlatform {
             Self::LinuxAarch64 => "linux-aarch64",
             Self::WindowsX86_64 => "windows-x86_64",
             Self::WindowsArm64 => "windows-arm64",
+            Self::Wasm32Wasip1 => "wasm32-wasip1",
             Self::Other => "other",
         }
     }
@@ -851,6 +891,7 @@ impl BenchmarkHostPlatform {
             Self::LinuxAarch64 => "Linux (aarch64)",
             Self::WindowsX86_64 => "Windows (x86_64)",
             Self::WindowsArm64 => "Windows (ARM64)",
+            Self::Wasm32Wasip1 => "WebAssembly (WASI / Wasmtime)",
             Self::Other => "Other Host",
         }
     }
@@ -865,6 +906,7 @@ impl BenchmarkHostPlatform {
             Self::LinuxAarch64 => "aarch64-unknown-linux-gnu",
             Self::WindowsX86_64 => "x86_64-pc-windows-msvc",
             Self::WindowsArm64 => "aarch64-pc-windows-msvc",
+            Self::Wasm32Wasip1 => "wasm32-wasip1",
             Self::Other => "unknown-target",
         }
     }
@@ -873,7 +915,7 @@ impl BenchmarkHostPlatform {
     ///
     /// # Arguments
     ///
-    /// * `raw` - CLI `--platform` token (e.g. `"macos-aarch64"` or `"windows-x86_64"`).
+    /// * `raw` - CLI `--platform` token (e.g. `"macos-aarch64"`, `"windows-x86_64"`, or `"wasm32-wasip1"`).
     ///
     /// # Errors
     ///
@@ -886,10 +928,11 @@ impl BenchmarkHostPlatform {
             "linux-aarch64" => Ok(Self::LinuxAarch64),
             "windows-x86_64" => Ok(Self::WindowsX86_64),
             "windows-arm64" => Ok(Self::WindowsArm64),
+            "wasm32-wasip1" => Ok(Self::Wasm32Wasip1),
             "other" => Ok(Self::Other),
             _ => Err(CoblangError::InvalidCli {
                 message: format!(
-                    "invalid --platform `{raw}` (expected macos-aarch64|macos-x86_64|linux-x86_64|linux-aarch64|windows-x86_64|windows-arm64|other)"
+                    "invalid --platform `{raw}` (expected macos-aarch64|macos-x86_64|linux-x86_64|linux-aarch64|windows-x86_64|windows-arm64|wasm32-wasip1|other)"
                 ),
             }),
         }
@@ -975,7 +1018,24 @@ impl GeometricMeanStats {
     }
 }
 
-/// Complete comparison row for a single `.cob` workload across `cobc`, `gcobol`, `coblang -O2`, and `coblang -O3`.
+/// Complete WebAssembly (`wasm32-wasip1`) JIT, Cranelift `.cwasm` AOT, and `-Oz` `.wasm`/`.wasm.gz` size telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WasmWorkloadMetrics {
+    /// `coblang --target=wasm32-wasip1 -O2` compile + `wasmtime run` JIT execution + `-O2` `.wasm` size.
+    pub o2_jit: CompilerModeMetrics,
+    /// `coblang --target=wasm32-wasip1 -O3 -msimd128 -mtail-call -flto=thin` compile + `wasmtime run` JIT execution + `-O3` `.wasm` size.
+    pub o3_jit: CompilerModeMetrics,
+    /// `wasmtime compile` precompiled `.cwasm` Cranelift AOT execution (`wasmtime run --allow-precompiled`).
+    pub o3_aot_execution: SampleStats,
+    /// Precompiled `.cwasm` Cranelift AOT artifact byte size.
+    pub cwasm_aot_bytes: ByteSize,
+    /// Minimal `coblang --target=wasm32-wasip1 -Oz -flto` raw `.wasm` binary size.
+    pub oz_raw_bytes: ByteSize,
+    /// Minimal `coblang --target=wasm32-wasip1 -Oz -flto` RFC 1952 gzip-compressed `.wasm.gz` binary size.
+    pub oz_gzip_bytes: ByteSize,
+}
+
+/// Complete comparison row for a single `.cob` workload across `cobc`, `gcobol`, `coblang -O2`, `coblang -O3`, and optional WebAssembly telemetry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BenchmarkWorkloadRow {
     /// Validated workload filename stem.
@@ -988,6 +1048,8 @@ pub struct BenchmarkWorkloadRow {
     pub coblang_o2: CompilerModeMetrics,
     /// `coblang -x -free -O3` measurement.
     pub coblang_o3: CompilerModeMetrics,
+    /// Optional WebAssembly (`wasm32-wasip1` / Wasmtime) JIT, Cranelift AOT, and `.wasm`/`.wasm.gz` size telemetry.
+    pub wasm: Option<WasmWorkloadMetrics>,
 }
 
 /// Validated hardware and toolchain provenance recorded alongside a [`BenchmarkSuiteReport`].
@@ -1102,17 +1164,23 @@ impl RequiredPlatformSet {
         Self(BTreeSet::new())
     }
 
-    /// Returns the canonical 5-platform CI target set (`macos-aarch64`, `windows-x86_64`, `windows-arm64`, `linux-x86_64`, `linux-aarch64`).
+    /// Returns the canonical 5-platform native CI target set (`macos-aarch64`, `windows-x86_64`, `windows-arm64`, `linux-x86_64`, `linux-aarch64`).
     #[must_use]
     pub fn five_ci_targets() -> Self {
         Self(BenchmarkHostPlatform::FIVE_CI_TARGETS.into_iter().collect())
     }
 
-    /// Parses a comma-separated list of platform slugs (or `"all-five"` shorthand) into a [`RequiredPlatformSet`].
+    /// Returns the canonical 6-platform CI target set (`all-six`: 5 native targets + `wasm32-wasip1`).
+    #[must_use]
+    pub fn six_ci_targets() -> Self {
+        Self(BenchmarkHostPlatform::SIX_CI_TARGETS.into_iter().collect())
+    }
+
+    /// Parses a comma-separated list of platform slugs (or `"all-five"` / `"all-six"` shorthands) into a [`RequiredPlatformSet`].
     ///
     /// # Arguments
     ///
-    /// * `raw` - Comma-separated platform slug string (e.g. `"macos-aarch64,linux-x86_64"`).
+    /// * `raw` - Comma-separated platform slug string (e.g. `"macos-aarch64,linux-x86_64"` or `"all-six"`).
     ///
     /// # Errors
     ///
@@ -1120,6 +1188,9 @@ impl RequiredPlatformSet {
     pub fn parse_csv(raw: &str) -> Result<Self> {
         if raw == "all-five" {
             return Ok(Self::five_ci_targets());
+        }
+        if raw == "all-six" {
+            return Ok(Self::six_ci_targets());
         }
         if raw.trim().is_empty() {
             return Err(CoblangError::InvalidCli {

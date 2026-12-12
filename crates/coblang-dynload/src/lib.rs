@@ -12,7 +12,6 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-#[cfg(windows)]
 use std::sync::{Mutex, OnceLock};
 
 use coblang_common::{CoblangError, Result, TargetOsFamily};
@@ -361,7 +360,7 @@ mod win32_dl {
 pub enum SymbolMangleStyle {
     /// Canonical collision-free COBOL entrypoint (`__coblang_prog_<ENCODED>`).
     CobolCanonical,
-    /// Uniform `(argc: i32, argv: *const usize) -> i64` COBOL entry thunk (`__coblang_thunk_<ENCODED>`).
+    /// Uniform `(argc: i32, argv: *const u64) -> i64` COBOL entry thunk (`__coblang_thunk_<ENCODED>`).
     CobolThunk,
     /// Zero-argument `CANCEL` state-reset hook (`__coblang_cancel_<ENCODED>`).
     CobolCancel,
@@ -421,16 +420,71 @@ pub fn mangle_program_symbol(raw_name: &str, style: SymbolMangleStyle) -> String
 }
 
 /// Uniform C-ABI thunk signature `(argc, argv_words) -> return_word` emitted for COBOL entrypoints.
-pub type CobolThunkFn = extern "C" fn(i32, *const usize) -> i64;
+///
+/// Every argument slot in `argv_words` is an explicit 64-bit word (`u64`) on both 32-bit (`wasm32`)
+/// and 64-bit (`x86_64`, `aarch64`, `wasm64`) targets so 64-bit `BY VALUE` scalars and pointers
+/// share an unambiguous 8-byte stride.
+pub type CobolThunkFn = extern "C" fn(i32, *const u64) -> i64;
+
+/// Host-provided dynamic module resolver callback hook for WebAssembly or embedded hosts.
+pub type WasmHostModuleLoaderFn = fn(&str) -> Option<ResolvedEntrySymbol>;
+
+/// Registers or clears an optional host-provided dynamic module resolver callback.
+///
+/// # Arguments
+///
+/// * `loader` - Optional host callback invoked when resolving external module names.
+pub fn register_wasm_host_module_loader(loader: Option<WasmHostModuleLoaderFn>) {
+    *wasm_host_module_loader_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = loader;
+}
+
+/// Queries any registered [`WasmHostModuleLoaderFn`] for `module_name`.
+///
+/// # Arguments
+///
+/// * `module_name` - Trimmed COBOL module identifier.
+#[must_use]
+pub fn query_wasm_host_module_loader(module_name: &str) -> Option<ResolvedEntrySymbol> {
+    let loader = *wasm_host_module_loader_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loader.and_then(|cb| cb(module_name))
+}
+
+/// Returns the process-wide [`WasmHostModuleLoaderFn`] mutex.
+fn wasm_host_module_loader_slot() -> &'static Mutex<Option<WasmHostModuleLoaderFn>> {
+    /// Singleton mutex storing an optional host-supplied WebAssembly module loader callback.
+    static SLOT: OnceLock<Mutex<Option<WasmHostModuleLoaderFn>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Returns `true` when `addr` is a plausible non-null function address for the target platform.
+///
+/// On native virtual-memory OSes (`is_wasm == false`), addresses `< 4096` reside in the unmapped
+/// zero page and are rejected. On WebAssembly (`is_wasm == true`), function pointers are 1-based
+/// indices into `__indirect_function_table` (`0` is null, `>= 1` is valid).
+///
+/// # Arguments
+///
+/// * `addr` - Raw integer code pointer address.
+/// * `is_wasm` - `true` when targeting WebAssembly (`target_family = "wasm"`).
+#[must_use]
+pub const fn is_plausible_code_address(addr: usize, is_wasm: bool) -> bool {
+    if is_wasm { addr >= 1 } else { addr >= 4096 }
+}
 
 /// Zero-argument C-ABI hook resetting static `WORKING-STORAGE` and `ALTER` state upon `CANCEL`.
 pub type CancelResetFn = extern "C" fn();
 
-/// RAII handle owning an opened POSIX shared object (`dlclose` on drop).
+/// RAII handle owning an opened POSIX/Win32 shared object (`dlclose` / `FreeLibrary` on drop).
 #[derive(Debug)]
 pub struct LoadedModuleHandle {
-    /// Non-null opaque `dlopen` handle.
+    /// Non-null opaque `dlopen` / `HMODULE` handle (or dangling sentinel when `owns_os_handle == false`).
     raw: NonNull<c_void>,
+    /// `true` when `raw` owns a live OS dynamic-library reference requiring `dlclose` / `FreeLibrary`.
+    owns_os_handle: bool,
 }
 
 #[expect(
@@ -443,31 +497,33 @@ unsafe impl Send for LoadedModuleHandle {}
 impl Drop for LoadedModuleHandle {
     /// Releases the underlying dynamic library handle (`dlclose` on Unix, `FreeLibrary` on Windows).
     fn drop(&mut self) {
-        #[cfg(unix)]
-        #[expect(
-            unsafe_code,
-            reason = "Audited RAII release of valid non-null `dlopen` handle."
-        )]
-        // SAFETY: `self.raw` was returned by a successful `dlopen` call and is closed once in `Drop`.
-        unsafe {
-            let _ = dlclose(self.raw.as_ptr());
-        }
-        #[cfg(windows)]
-        {
-            let addr = self.raw.as_ptr().expose_provenance();
+        if self.owns_os_handle {
+            #[cfg(unix)]
             #[expect(
                 unsafe_code,
-                reason = "Audited RAII `FreeLibrary` release of valid reference-counted `HMODULE`."
+                reason = "Audited RAII release of valid non-null `dlopen` handle."
             )]
-            // SAFETY: `self.raw` was returned by `LoadLibraryExW` or `GetModuleHandleExW` (incremented refcount) and released once here.
+            // SAFETY: `self.raw` was returned by a successful `dlopen` call and is closed once in `Drop`.
             unsafe {
-                let _ = win32_dl::FreeLibrary(self.raw.as_ptr());
+                let _ = dlclose(self.raw.as_ptr());
             }
-            let still_loaded = enumerate_process_hmodules().contains(&self.raw);
-            windows_visibility_tracker()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .record_close(addr, still_loaded);
+            #[cfg(windows)]
+            {
+                let addr = self.raw.as_ptr().expose_provenance();
+                #[expect(
+                    unsafe_code,
+                    reason = "Audited RAII `FreeLibrary` release of valid reference-counted `HMODULE`."
+                )]
+                // SAFETY: `self.raw` was returned by `LoadLibraryExW` or `GetModuleHandleExW` (incremented refcount) and released once here.
+                unsafe {
+                    let _ = win32_dl::FreeLibrary(self.raw.as_ptr());
+                }
+                let still_loaded = enumerate_process_hmodules().contains(&self.raw);
+                windows_visibility_tracker()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .record_close(addr, still_loaded);
+            }
         }
     }
 }
@@ -600,7 +656,7 @@ impl ResolvedEntrySymbol {
     }
 
     /// Constructs a [`ResolvedEntrySymbol`] from a raw function pointer (`CALL prog-ptr`), returning
-    /// `None` if `code_ptr` is null or resides in the unmapped zero page (`< 4096`).
+    /// `None` if `code_ptr` fails [`is_plausible_code_address`].
     ///
     /// # Arguments
     ///
@@ -608,18 +664,18 @@ impl ResolvedEntrySymbol {
     ///
     /// # Safety
     ///
-    /// When `code_ptr.addr() >= 4096`, `code_ptr` must point to a valid C-ABI function whose module
-    /// remains loaded for the duration of any call.
+    /// When [`is_plausible_code_address`] holds, `code_ptr` must point to a valid C-ABI function
+    /// whose module remains loaded for the duration of any call.
     #[must_use]
     #[expect(
         unsafe_code,
         reason = "Audited C function-pointer reconstruction for `PROGRAM-POINTER` indirect `CALL`."
     )]
     pub unsafe fn from_raw_code_ptr(code_ptr: *const u8) -> Option<Self> {
-        if code_ptr.addr() < 4096 {
+        if !is_plausible_code_address(code_ptr.addr(), cfg!(target_family = "wasm")) {
             return None;
         }
-        // SAFETY: Caller guarantees non-zero-page `code_ptr` is a valid C-ABI code entrypoint.
+        // SAFETY: Caller guarantees plausible `code_ptr` is a valid C-ABI code entrypoint.
         let func: extern "C" fn() -> i32 = unsafe { core::mem::transmute(code_ptr) };
         Some(Self::from_fn(func))
     }
@@ -691,8 +747,9 @@ impl ResolvedEntrySymbol {
     )]
     pub unsafe fn call_with_args(self, args: &[usize]) -> Result<i64> {
         if let Some(thunk_fn) = self.thunk {
-            let word_count = i32::try_from(args.len()).unwrap_or(i32::MAX);
-            return Ok(thunk_fn(word_count, args.as_ptr()));
+            let widened: Vec<u64> = args.iter().map(|&w| w as u64).collect();
+            let word_count = i32::try_from(widened.len()).unwrap_or(i32::MAX);
+            return Ok(thunk_fn(word_count, widened.as_ptr()));
         }
         let code = self.func as *const ();
         let ret: isize = match *args {
@@ -865,6 +922,10 @@ fn last_dlerror_message() -> String {
         ) as usize;
         format_win32_error_slice(code, buf.get(..len).unwrap_or(&[]))
     }
+    #[cfg(target_family = "wasm")]
+    {
+        String::from("external shared-object dlopen is unsupported inside WebAssembly guest")
+    }
 }
 
 /// Looks up a single mangled ASCII symbol inside `raw_handle`.
@@ -899,6 +960,11 @@ fn dlsym_mangled_ptr(raw_handle: NonNull<c_void>, mangled: &str) -> Option<NonNu
             raw_handle.as_ptr(),
             c_bytes.as_ptr().cast::<c_char>(),
         ))
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (raw_handle, c_bytes);
+        None
     }
 }
 
@@ -1063,7 +1129,48 @@ pub fn load_module_from_file(
     Ok((handle, entry))
 }
 
-/// Searches the current process image (`dlopen(NULL)` on Unix, `.exe` + `K32EnumProcessModules` on Windows) for `module_name`.
+/// Global mutex-protected map of statically linked translation-unit COBOL entrypoints registered via `@llvm.global_ctors`.
+fn static_tu_entry_table() -> &'static Mutex<std::collections::BTreeMap<String, ResolvedEntrySymbol>>
+{
+    /// Static constructor registration table for WebAssembly and static executables.
+    static TABLE: OnceLock<Mutex<std::collections::BTreeMap<String, ResolvedEntrySymbol>>> =
+        OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// Registers a statically compiled COBOL `PROGRAM-ID` or `ENTRY` point in the current-process static TU table.
+///
+/// # Arguments
+///
+/// * `module_name` - Logical COBOL program or `ENTRY` name (case-insensitively indexed).
+/// * `symbol` - Resolved in-binary COBOL entrypoint and metadata flags.
+pub fn register_static_tu_entry(module_name: &str, symbol: ResolvedEntrySymbol) {
+    let key = module_name.trim().to_ascii_uppercase();
+    if key.is_empty() {
+        return;
+    }
+    static_tu_entry_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key, symbol);
+}
+
+/// Looks up a statically compiled COBOL `PROGRAM-ID` or `ENTRY` point in the current-process static TU table.
+///
+/// # Arguments
+///
+/// * `module_name` - Logical COBOL program or `ENTRY` name.
+#[must_use]
+pub fn lookup_static_tu_entry(module_name: &str) -> Option<ResolvedEntrySymbol> {
+    let key = module_name.trim().to_ascii_uppercase();
+    static_tu_entry_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+        .copied()
+}
+
+/// Searches the current process image (`dlopen(NULL)` on Unix, `.exe` + `K32EnumProcessModules` on Windows, or `@llvm.global_ctors` static TU table on WebAssembly) for `module_name`.
 ///
 /// # Arguments
 ///
@@ -1072,6 +1179,15 @@ pub fn load_module_from_file(
 pub fn resolve_in_current_process(
     module_name: &str,
 ) -> Option<(LoadedModuleHandle, ResolvedEntrySymbol)> {
+    if let Some(host_entry) = query_wasm_host_module_loader(module_name) {
+        return Some((
+            LoadedModuleHandle {
+                raw: NonNull::dangling(),
+                owns_os_handle: false,
+            },
+            host_entry,
+        ));
+    }
     #[cfg(unix)]
     {
         let flags = if module_name.contains('\0') {
@@ -1085,7 +1201,10 @@ pub fn resolve_in_current_process(
         )]
         // SAFETY: Passing null filename to `dlopen` is standard POSIX behavior returning the global process handle.
         let raw = unsafe { NonNull::new(dlopen(core::ptr::null(), flags)) }?;
-        let handle = LoadedModuleHandle { raw };
+        let handle = LoadedModuleHandle {
+            raw,
+            owns_os_handle: true,
+        };
         let entry = lookup_symbol_in_raw_handle(handle.raw, module_name)?;
         Some((handle, entry))
     }
@@ -1113,10 +1232,30 @@ pub fn resolve_in_current_process(
                         &raw mut pinned,
                     );
                 }
-                return NonNull::new(pinned).map(|nn| (LoadedModuleHandle { raw: nn }, entry));
+                return NonNull::new(pinned).map(|nn| {
+                    (
+                        LoadedModuleHandle {
+                            raw: nn,
+                            owns_os_handle: true,
+                        },
+                        entry,
+                    )
+                });
             }
         }
         None
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        lookup_static_tu_entry(module_name).map(|entry| {
+            (
+                LoadedModuleHandle {
+                    raw: NonNull::dangling(),
+                    owns_os_handle: false,
+                },
+                entry,
+            )
+        })
     }
 }
 
@@ -1189,6 +1328,8 @@ pub fn candidate_library_filenames_for_os(
     }
     let exts: &[&str] = if os_family == TargetOsFamily::Windows {
         &["dll", "so"]
+    } else if os_family.is_wasm_family() {
+        &["wasm"]
     } else {
         &["dylib", "so"]
     };
@@ -1532,7 +1673,10 @@ fn open_shared_object_named(
                 message: last_dlerror_message(),
             });
         };
-        Ok(LoadedModuleHandle { raw })
+        Ok(LoadedModuleHandle {
+            raw,
+            owns_os_handle: true,
+        })
     }
     #[cfg(windows)]
     {
@@ -1579,7 +1723,19 @@ fn open_shared_object_named(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .record_open(raw.as_ptr().expose_provenance(), was_already_loaded, scope);
-        Ok(LoadedModuleHandle { raw })
+        Ok(LoadedModuleHandle {
+            raw,
+            owns_os_handle: true,
+        })
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = scope;
+        Err(CoblangError::DynamicModuleLoad {
+            module_name: String::from(diag_module_name),
+            searched_paths: path_str,
+            message: last_dlerror_message(),
+        })
     }
 }
 
@@ -1609,7 +1765,9 @@ fn expand_preload_placeholders(raw_spec: &str) -> String {
     let host_ext = "dylib";
     #[cfg(target_os = "windows")]
     let host_ext = "dll";
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_family = "wasm")]
+    let host_ext = "wasm";
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_family = "wasm")))]
     let host_ext = "so";
 
     let mut out = raw_spec
@@ -1736,6 +1894,11 @@ fn lookup_raw_symbol(handle: &LoadedModuleHandle, sym_cstr: &CStr) -> Result<Non
             handle.raw.as_ptr(),
             sym_cstr.as_ptr(),
         ))
+    };
+    #[cfg(target_family = "wasm")]
+    let raw_opt: Option<NonNull<c_void>> = {
+        let _ = handle;
+        None
     };
     raw_opt.ok_or_else(|| CoblangError::DynamicModuleLoad {
         module_name: sym_cstr.to_string_lossy().into_owned(),
@@ -2805,5 +2968,20 @@ mod pty_tests {
         let _ = std::fs::write(&mz_p, [b'M', b'Z', 0x90, 0x00]);
         assert!(is_macho_or_elf_file(&mz_p));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Covers empty-key guard on [`register_static_tu_entry`] and round-trip [`lookup_static_tu_entry`].
+    #[test]
+    fn static_tu_entry_registration_and_lookup_coverage() {
+        /// Sample static TU entrypoint returning `17`.
+        extern "C" fn sample_tu_fn() -> i32 {
+            17
+        }
+        let sym = ResolvedEntrySymbol::from_cobol_in_binary(sample_tu_fn, None, None);
+        register_static_tu_entry("   ", sym);
+        assert!(lookup_static_tu_entry("   ").is_none());
+        register_static_tu_entry("WASM_STATIC_TU_PROG", sym);
+        let found = lookup_static_tu_entry(" wasm_static_tu_prog ");
+        assert_eq!(found.map(ResolvedEntrySymbol::call), Some(17));
     }
 }

@@ -122,13 +122,19 @@ pub fn cmpi<'c>(
 ) -> Operation<'c> {
     let i64_ty: Type<'c> = IntegerType::new(context, 64).into();
     let i1_ty: Type<'c> = IntegerType::new(context, 1).into();
+    let lhs_ty_str = lhs.r#type().to_string();
+    let res_ty = lhs_ty_str
+        .strip_prefix("vector<")
+        .and_then(|s| s.rsplit_once('x'))
+        .and_then(|(dims, _)| Type::parse(context, &format!("vector<{dims}xi1>")))
+        .unwrap_or(i1_ty);
     OperationBuilder::new("arith.cmpi", location)
         .add_attributes(&[(
             Identifier::new(context, "predicate"),
             IntegerAttribute::new(i64_ty, predicate.code()).into(),
         )])
         .add_operands(&[lhs, rhs])
-        .add_results(&[i1_ty])
+        .add_results(&[res_ty])
         .build_fixed()
 }
 

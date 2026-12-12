@@ -8,6 +8,10 @@ pub mod linker;
 pub mod llvm_bridge;
 /// Pure-safe Visual Studio Build Tools and Windows 10/11 SDK discovery (`cl.exe`, `link.exe`, `lld-link.exe`, `ucrt`, `um`).
 pub mod msvc_sdk;
+/// Pure-safe WebAssembly (`wasm-ld` / `rust-lld -flavor wasm`) linker and sysroot discovery & invocation builder.
+pub mod wasm_linker;
+/// Pure-safe Binaryen `wasm-opt` post-link WebAssembly binary optimizer discovery and invocation builder.
+pub mod wasm_opt;
 
 pub use coblang_mlir_ffi::active_llvm_toolchain_version;
 pub use debug_info::{
@@ -23,13 +27,21 @@ pub use linker::{
 pub use llvm_bridge::{
     CodegenEmissionOptions, CoffSymbolBinding, CompiledObjectArtifact, OwnedLlvmModule,
     apply_coff_module_attributes, assemble_inline_asm_to_object, classify_coff_symbol_visibility,
-    emit_llvm_ir_text, emit_target_assembly, emit_target_object, emit_target_object_with_options,
-    host_default_target_triple, is_runtime_abi_symbol, normalize_target_assembly_for_gnu_as,
-    optimize_llvm_module, resolve_target_cpu_and_features, run_llvm_pass_pipeline,
-    run_lto_pre_link_passes, select_baseline_cpu_for_triple, select_baseline_features_for_triple,
+    collect_llvm_module_wasm_exports, emit_llvm_ir_text, emit_target_assembly, emit_target_object,
+    emit_target_object_with_options, host_default_target_triple,
+    is_auto_exportable_wasm_c_function, is_runtime_abi_symbol, normalize_llvm_target_triple,
+    normalize_target_assembly_for_gnu_as, optimize_llvm_module, resolve_target_cpu_and_features,
+    resolve_target_cpu_and_features_for_opt, run_llvm_pass_pipeline, run_lto_pre_link_passes,
+    select_baseline_cpu_for_triple, select_baseline_features_for_triple,
     select_lto_pre_link_pipeline, strip_coff_feat00_directives, translate_to_llvm_module,
 };
 pub use msvc_sdk::{
     HostMsvcFsProbe, MsvcEnvironmentSpec, MsvcFsProbe, discover_msvc_environment,
     is_posix_coreutils_usr_bin, run_vswhere_install_query, split_semicolon_paths,
 };
+pub use wasm_linker::{
+    DiscoveredWasmLd, DiscoveredWasmSysroot, HostWasmFsProbe, WasmFsProbe, WasmLdDriverKind,
+    WasmLinkerSpec, classify_wasm_ld_driver_kind, discover_wasm_ld, discover_wasm_sysroot,
+    invoke_wasm_linker, query_rustc_sysroot_from_bin, split_host_path_list,
+};
+pub use wasm_opt::{WasmOptSpec, discover_wasm_opt, invoke_wasm_opt, maybe_run_wasm_opt};

@@ -4,7 +4,9 @@ use std::ffi::{CStr, c_char};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
+#[cfg(not(target_family = "wasm"))]
 use std::process::Command;
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -88,37 +90,49 @@ pub unsafe extern "C" fn SYSTEM(cmd: *const u8) -> i32 {
     let Some(command_str) = (unsafe { extract_trimmed_text(cmd, hint) }) else {
         return -1;
     };
-    #[cfg(windows)]
-    let mut child = {
-        use std::os::windows::process::CommandExt as _;
+    if let Some(hook_rc) = crate::wasm_host_abi::invoke_wasm_system_command(&command_str) {
+        return hook_rc;
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = command_str;
+        -1
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        #[cfg(windows)]
+        let mut child = {
+            use std::os::windows::process::CommandExt as _;
 
-        let mut c = Command::new("cmd");
-        c.args(["/D", "/S", "/C"])
-            .raw_arg(format!("\"{command_str}\""));
-        c
-    };
-    #[cfg(not(windows))]
-    let mut child = {
-        let mut c = Command::new("sh");
-        c.arg("-c").arg(&command_str);
-        c
-    };
-    if let Ok(raw_path) = std::env::var("PATH")
-        && raw_path.contains("$PATH")
-    {
-        let sanitized = raw_path.replace("$PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
-        child.env("PATH", sanitized);
+            let mut c = Command::new("cmd");
+            c.args(["/D", "/S", "/C"])
+                .raw_arg(format!("\"{command_str}\""));
+            c
+        };
+        #[cfg(not(windows))]
+        let mut child = {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(&command_str);
+            c
+        };
+        if let Ok(raw_path) = std::env::var("PATH")
+            && raw_path.contains("$PATH")
+        {
+            let sanitized =
+                raw_path.replace("$PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+            child.env("PATH", sanitized);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            let _ = child.process_group(0);
+        }
+        child
+            .status()
+            .ok()
+            .and_then(|status| status.code())
+            .unwrap_or(1)
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        let _ = child.process_group(0);
-    }
-    child
-        .status()
-        .ok()
-        .and_then(|status| status.code())
-        .unwrap_or(1)
 }
 
 /// Applies binary bitwise operator `op(src_byte, dst_byte)` across `length` bytes (`CBL_AND`, `CBL_OR`, etc.).
@@ -1576,6 +1590,22 @@ pub fn decode_sleep_u64(raw: &[u8], big_endian: bool, min_bin_bytes: usize) -> u
     }
 }
 
+/// Sleeps for `dur` on OS/WASI targets and no-ops cleanly on freestanding `wasm*-unknown-unknown`.
+///
+/// # Arguments
+///
+/// * `dur` - Requested sleep [`Duration`].
+fn sleep_duration_portable(dur: Duration) {
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    {
+        thread::sleep(dur);
+    }
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    {
+        let _ = dur;
+    }
+}
+
 /// Sleeps for `nanos` nanoseconds parsed from `nanos_ptr` with explicit `(sz, big_endian)` metadata.
 ///
 /// # Arguments
@@ -1598,7 +1628,7 @@ pub unsafe fn nanosleep_with_meta(nanos_ptr: *const u8, sz: usize, big_endian: b
     // SAFETY: Validated non-null `nanos_ptr` with `len` readable bytes.
     let raw = unsafe { core::slice::from_raw_parts(nanos_ptr, len) };
     let nanos = decode_sleep_u64(raw, big_endian, 8);
-    thread::sleep(Duration::from_nanos(nanos));
+    sleep_duration_portable(Duration::from_nanos(nanos));
     0
 }
 
@@ -1625,9 +1655,9 @@ pub unsafe fn sleep_with_meta(seconds_ptr: *const u8, sz: usize, big_endian: boo
     let raw = unsafe { core::slice::from_raw_parts(seconds_ptr, len) };
     let secs = decode_sleep_u64(raw, big_endian, 4);
     if std::env::var_os("COBLANG_FAST_SLEEP").is_some() {
-        thread::sleep(Duration::from_millis(secs.min(1)));
+        sleep_duration_portable(Duration::from_millis(secs.min(1)));
     } else {
-        thread::sleep(Duration::from_secs(secs));
+        sleep_duration_portable(Duration::from_secs(secs));
     }
     0
 }
@@ -1799,7 +1829,7 @@ pub unsafe extern "C" fn C_CALLEDBY(out_buf: *mut u8, buf_len: usize) -> i32 {
     reason = "Exported clean-room `C_GETPID` (`C$GETPID`) C-ABI symbol."
 )]
 pub extern "C" fn C_GETPID() -> i32 {
-    std::process::id().cast_signed()
+    coblang_common::current_process_id_or_sandbox().cast_signed()
 }
 
 /// Replaces non-printable bytes outside `0x20..=0x7E` in `buf` with `*repl_ptr` (or `b'.'`) (`C$PRINTABLE` / `C_PRINTABLE`).
@@ -4049,9 +4079,9 @@ fn inspect_open_fd_for_path(target_path: &Path) -> Option<(i32, i32, i64)> {
     Some((fd, mode_code, max_off))
 }
 
-#[cfg(windows)]
-/// Inspects open `FILEIO_STATE` connectors on Windows to locate the active `LINE SEQUENTIAL`
-/// handle, reopen mode, and physical byte offset for `target_path`.
+#[cfg(not(unix))]
+/// Inspects open `FILEIO_STATE` connectors on non-Unix targets (Windows and WebAssembly) to locate
+/// the active `LINE SEQUENTIAL` handle, reopen mode, and physical byte offset for `target_path`.
 ///
 /// # Arguments
 ///
@@ -4380,7 +4410,7 @@ pub fn refresh_open_x91_line_seq_file(
                 unsafe {
                     let _ = lseek(reopened_fd, cur_off, 0);
                 }
-                #[cfg(windows)]
+                #[cfg(not(unix))]
                 {
                     let seek_u64 = u64::try_from(cur_off).unwrap_or(0);
                     let _ =
@@ -4405,3 +4435,161 @@ pub fn refresh_open_x91_line_seq_file(
         }
     }
 }
+
+/// Zero-argument placeholder entrypoint paired with uniform `CobolThunkFn` registrations.
+#[doc(hidden)]
+#[must_use]
+pub extern "C" fn builtin_zero_arg_entry() -> i32 {
+    0
+}
+
+/// Invokes [`try_dispatch_builtin_c_abi`] for `builtin_name` from a uniform `CobolThunkFn` frame.
+///
+/// # Arguments
+///
+/// * `builtin_name` - Canonical uppercase subroutine name.
+/// * `param_count` - Number of `u64` argument words supplied in `param_words`.
+/// * `param_words` - Pointer to `param_count` 64-bit argument words (or null when `param_count <= 0`).
+///
+/// # Safety
+///
+/// When `param_count > 0` and `!param_words.is_null()`, `param_words` must reference at least
+/// `param_count` (clamped to `8`) readable `u64` words compatible with `builtin_name`'s C-ABI contract.
+#[doc(hidden)]
+#[must_use]
+#[expect(
+    unsafe_code,
+    reason = "Reads `param_count` validated `u64` words supplied by `CobolThunkFn` caller."
+)]
+pub unsafe fn invoke_builtin_via_thunk(
+    builtin_name: &str,
+    param_count: i32,
+    param_words: *const u64,
+) -> i64 {
+    let mut words = [0_usize; 8];
+    let n = usize::try_from(param_count).unwrap_or(0).min(words.len());
+    if n > 0 && !param_words.is_null() {
+        // SAFETY: `CobolThunkFn` caller guarantees `param_words` points to `param_count` `u64` slots.
+        let raw = unsafe { core::slice::from_raw_parts(param_words, n) };
+        for (dst, &src) in words.iter_mut().zip(raw.iter()) {
+            *dst = usize::try_from(src).unwrap_or(0);
+        }
+    }
+    let slice = words.get(..n).unwrap_or(&[]);
+    i64::from(try_dispatch_builtin_c_abi(builtin_name, slice).unwrap_or(-1))
+}
+
+/// Generates uniform `CobolThunkFn` (`extern "C" fn(i32, *const u64) -> i64`) adapters for built-in subroutines.
+macro_rules! define_builtin_cbl_thunks {
+    ($(($fn_name:ident, $primary:literal $(, $alias:literal)*)),* $(,)?) => {
+        $(
+            /// Uniform `CobolThunkFn` adapter forwarding to [`invoke_builtin_via_thunk`].
+            #[expect(
+                unsafe_code,
+                reason = "Forwards `CobolThunkFn` frame words directly to `invoke_builtin_via_thunk`."
+            )]
+            extern "C" fn $fn_name(param_count: i32, param_words: *const u64) -> i64 {
+                // SAFETY: `CobolThunkFn` caller guarantees `(param_count, param_words)` frame validity.
+                unsafe { invoke_builtin_via_thunk($primary, param_count, param_words) }
+            }
+        )*
+
+        /// Registers all built-in `SYSTEM`, `CBL_*`, and `C$*` (`C_*`) runtime subroutines in
+        /// [`coblang_dynload::register_in_binary_module`] with exact-signature `CobolThunkFn` adapters
+        /// (preventing WebAssembly `call_indirect` arity traps and `dlopen(NULL)` dependencies).
+        pub fn register_all_builtin_cbl_subroutines() {
+            use coblang_dynload::{ResolvedEntrySymbol, register_in_binary_module};
+            $(
+                let sym = ResolvedEntrySymbol::from_thunk(builtin_zero_arg_entry, $fn_name, None);
+                register_in_binary_module($primary, sym);
+                $(
+                    register_in_binary_module($alias, sym);
+                )*
+            )*
+        }
+    };
+}
+
+define_builtin_cbl_thunks!(
+    (thunk_builtin_system, "SYSTEM"),
+    (thunk_builtin_cbl_and, "CBL_AND"),
+    (thunk_builtin_cbl_or, "CBL_OR"),
+    (thunk_builtin_cbl_xor, "CBL_XOR"),
+    (thunk_builtin_cbl_eq, "CBL_EQ"),
+    (thunk_builtin_cbl_not, "CBL_NOT"),
+    (thunk_builtin_cbl_imp, "CBL_IMP"),
+    (thunk_builtin_cbl_nimp, "CBL_NIMP"),
+    (thunk_builtin_cbl_nor, "CBL_NOR"),
+    (
+        thunk_builtin_cbl_toupper,
+        "CBL_TOUPPER",
+        "C$TOUPPER",
+        "C_TOUPPER"
+    ),
+    (
+        thunk_builtin_cbl_tolower,
+        "CBL_TOLOWER",
+        "C$TOLOWER",
+        "C_TOLOWER"
+    ),
+    (thunk_builtin_cbl_alloc_mem, "CBL_ALLOC_MEM"),
+    (thunk_builtin_cbl_free_mem, "CBL_FREE_MEM"),
+    (thunk_builtin_cbl_open_file, "CBL_OPEN_FILE"),
+    (thunk_builtin_cbl_create_file, "CBL_CREATE_FILE"),
+    (thunk_builtin_cbl_read_file, "CBL_READ_FILE"),
+    (thunk_builtin_cbl_write_file, "CBL_WRITE_FILE"),
+    (thunk_builtin_cbl_close_file, "CBL_CLOSE_FILE"),
+    (thunk_builtin_cbl_flush_file, "CBL_FLUSH_FILE"),
+    (thunk_builtin_cbl_delete_file, "CBL_DELETE_FILE"),
+    (thunk_builtin_cbl_copy_file, "CBL_COPY_FILE"),
+    (thunk_builtin_cbl_rename_file, "CBL_RENAME_FILE"),
+    (thunk_builtin_cbl_check_file_exist, "CBL_CHECK_FILE_EXIST"),
+    (thunk_builtin_cbl_change_dir, "CBL_CHANGE_DIR"),
+    (thunk_builtin_cbl_create_dir, "CBL_CREATE_DIR"),
+    (thunk_builtin_cbl_delete_dir, "CBL_DELETE_DIR"),
+    (thunk_builtin_cbl_get_current_dir, "CBL_GET_CURRENT_DIR"),
+    (thunk_builtin_cbl_oc_nanosleep, "CBL_OC_NANOSLEEP"),
+    (thunk_builtin_cbl_oc_dump, "CBL_OC_DUMP"),
+    (thunk_builtin_cbl_gc_window, "CBL_GC_WINDOW"),
+    (thunk_builtin_cbl_gc_set_scr_size, "CBL_GC_SET_SCR_SIZE"),
+    (thunk_builtin_cbl_get_csr_pos, "CBL_GET_CSR_POS"),
+    (thunk_builtin_cbl_get_prog_info, "CBL_GET_PROGRAM_INFO"),
+    (thunk_builtin_c_narg, "C$NARG", "C_NARG"),
+    (thunk_builtin_c_paramsize, "C$PARAMSIZE", "C_PARAMSIZE"),
+    (thunk_builtin_c_calledby, "C$CALLEDBY", "C_CALLEDBY"),
+    (thunk_builtin_c_justify, "C$JUSTIFY", "C_JUSTIFY"),
+    (thunk_builtin_c_printable, "C$PRINTABLE", "C_PRINTABLE"),
+    (thunk_builtin_c_makedir, "C$MAKEDIR", "C_MAKEDIR"),
+    (thunk_builtin_c_copy, "C$COPY", "C_COPY"),
+    (thunk_builtin_c_delete, "C$DELETE", "C_DELETE"),
+    (thunk_builtin_c_fileinfo, "C$FILEINFO", "C_FILEINFO"),
+    (thunk_builtin_c_getpid, "C$GETPID", "C_GETPID"),
+    (thunk_builtin_c_sleep, "C$SLEEP", "C_SLEEP"),
+);
+
+/// Ensures all built-in `CBL_*`, `C$*`, `SYSTEM`, `EXTFH`, `VFILE`, and static TU entries are
+/// present in the active [`coblang_dynload`] in-binary registry (safe across `cob_tidy` cycles).
+pub fn ensure_all_runtime_builtins_registered() {
+    register_all_builtin_cbl_subroutines();
+    crate::fileio_abi::register_fileio_builtin_symbols();
+    crate::cob_lifecycle_abi::restore_static_tu_entries();
+}
+
+/// Process-startup initializer invoked automatically via `__DATA,__mod_init_func` / `.init_array` / `.CRT$XCU`.
+extern "C" fn init_builtin_cbl_subroutines() {
+    ensure_all_runtime_builtins_registered();
+}
+
+/// Linker-retained constructor pointer ensuring [`init_builtin_cbl_subroutines`] runs before `main()`.
+#[used]
+#[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+#[cfg_attr(
+    any(target_os = "linux", target_family = "wasm"),
+    unsafe(link_section = ".init_array")
+)]
+#[cfg_attr(windows, unsafe(link_section = ".CRT$XCU"))]
+#[expect(
+    unsafe_code,
+    reason = "Standard Mach-O `__DATA,__mod_init_func` / ELF & WASM `.init_array` / PE `.CRT$XCU` initializer pointer."
+)]
+static BUILTIN_CBL_INIT: extern "C" fn() = init_builtin_cbl_subroutines;

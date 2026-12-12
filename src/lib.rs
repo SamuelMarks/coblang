@@ -9,6 +9,8 @@ pub mod bounds;
 pub mod domain;
 /// Single unified `derive_more` error enumeration (`CoblangError`) and `Result<T>` alias.
 pub mod error;
+/// Configurable host wall-clock hook and panic-free freestanding WebAssembly epoch fallback.
+pub mod host_clock;
 /// Strongly-typed arena, file, scope, and symbol handles.
 pub mod ids;
 /// Deterministic line-oriented test manifest bundle encoder and decoder.
@@ -19,15 +21,23 @@ pub mod span;
 pub use bounds::{
     CobolExitCode, DigitCount, FileStatusCode, FileStatusKind, IoSlabCapacity, LevelNumber,
     PackedByteLen, ResourceLimitKind, ScaleFactor, SpeedupRatioCeiling, StackReserveBytes,
+    WasmMemoryPages,
 };
 pub use domain::{
     CCompilerFlavor, Capability, CompilationMode, DebugInfoFormat, DiagnosticSeverity, Dialect,
     DriverFlavor, FeatureTag, LinkerFlavor, LlvmPassPipelinePreset, LlvmToolchainVersion, LtoMode,
-    MsvcCrtLinkage, NistModule, OptimizationLevel, RuntimeLinkStrategy, SourceFormat,
-    StorageLinkageScope, SuiteId, TargetArch, TargetCpuSpec, TargetDataModel, TargetObjectFormat,
-    TargetOsFamily, TestOutcome, TextEncoding,
+    MsvcCrtLinkage, NistModule, OptimizationLevel, PointerByteWidth, RuntimeLinkStrategy,
+    SourceFormat, StorageLinkageScope, SuiteId, TargetArch, TargetCpuSpec, TargetDataModel,
+    TargetObjectFormat, TargetOsFamily, TestOutcome, TextEncoding, WasmExecutionModel,
+    WasmFeatureProfile, WasmFeatureSet, WasmOptMode, WasmSubtargetFeature, WasmTargetTripleKind,
 };
 pub use error::{CoblangError, Result};
+pub use host_clock::{
+    DEFAULT_FREESTANDING_UNIX_SECS, HostUnixClockFn, current_process_id_or_sandbox,
+    current_unix_timestamp_utc, next_freestanding_fallback_timestamp, register_host_unix_clock,
+    reset_freestanding_fallback_counter, resolve_wasm_temp_dir_with,
+    set_static_unix_clock_override, temp_dir_or_wasi_fallback,
+};
 pub use ids::{
     DataItemId, ExpansionId, FileConnectorId, FileId, ProcedureId, ProgramUnitId, ReportId,
     ScopeId, SymbolId,

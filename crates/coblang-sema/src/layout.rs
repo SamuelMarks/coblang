@@ -86,7 +86,7 @@ impl SyncDialectRule {
         Self::IbmDefault
     }
 
-    /// Computes natural byte alignment (`1`, `2`, `4`, or `8`) for `ty` under `sync` and `usage`.
+    /// Computes natural byte alignment (`1`, `2`, `4`, or `8`) for `ty` under `sync` and `usage` on 64-bit targets.
     ///
     /// # Arguments
     ///
@@ -99,6 +99,31 @@ impl SyncDialectRule {
         sync: SyncAlignment,
         usage: Option<&UsageKind>,
         ty: &HirType,
+    ) -> u32 {
+        self.alignment_for_item_with_ptr_width(
+            sync,
+            usage,
+            ty,
+            coblang_common::PointerByteWidth::Bytes8,
+        )
+    }
+
+    /// Computes natural byte alignment (`1`, `2`, `4`, or `8`) for `ty` parameterized by target `ptr_width`
+    /// (`4`-byte alignment for pointers/indices on `wasm32-*` `ILP32`, `8`-byte alignment on 64-bit targets).
+    ///
+    /// # Arguments
+    ///
+    /// * `sync` - Effective `SYNCHRONIZED` alignment mode.
+    /// * `usage` - Effective `USAGE` kind on the item, if any.
+    /// * `ty` - Compiled [`HirType`].
+    /// * `ptr_width` - Active target [`coblang_common::PointerByteWidth`].
+    #[must_use]
+    pub const fn alignment_for_item_with_ptr_width(
+        self,
+        sync: SyncAlignment,
+        usage: Option<&UsageKind>,
+        ty: &HirType,
+        ptr_width: coblang_common::PointerByteWidth,
     ) -> u32 {
         if matches!(sync, SyncAlignment::Unsynchronized) {
             return 1;
@@ -128,7 +153,7 @@ impl SyncDialectRule {
                 HirType::Pointer
                 | HirType::ProgramPointer
                 | HirType::Index
-                | HirType::ObjectRef { .. } => 8,
+                | HirType::ObjectRef { .. } => ptr_width.as_u32(),
                 HirType::National { .. } | HirType::NationalEdited { .. } => 2,
                 _ => 1,
             },
@@ -144,7 +169,7 @@ impl SyncDialectRule {
                 | HirType::ProgramPointer
                 | HirType::Index
                 | HirType::ObjectRef { .. } => {
-                    let sz = ty.static_byte_size();
+                    let sz = ty.static_byte_size_for_target(ptr_width);
                     if sz > 8 { 8 } else { sz }
                 }
                 HirType::National { .. } | HirType::NationalEdited { .. } => 2,
@@ -163,7 +188,7 @@ impl SyncDialectRule {
                 | HirType::ProgramPointer
                 | HirType::Index
                 | HirType::ObjectRef { .. } => {
-                    let sz = ty.static_byte_size();
+                    let sz = ty.static_byte_size_for_target(ptr_width);
                     if sz > 8 { 8 } else { sz }
                 }
                 HirType::National { .. } | HirType::NationalEdited { .. } => 2,
@@ -1634,7 +1659,8 @@ fn handle_like_entry(
         ctx,
     );
     if let Some(top) = stack.last_mut() {
-        let end_off = base_off.saturating_add(like_ty.static_byte_size());
+        let end_off =
+            base_off.saturating_add(like_ty.static_byte_size_for_target(ctx.dialect.pointer_width));
         if redef_target.is_none() || end_off > top.cursor_offset {
             top.cursor_offset = top.cursor_offset.max(end_off);
         }
@@ -1882,7 +1908,8 @@ fn handle_same_as_entry(
     );
     clone_same_as_descendants(id, tid, child_root_quals, vis, out, ctx);
     if let Some(top) = stack.last_mut() {
-        let end_off = base_off.saturating_add(target_ty.static_byte_size());
+        let end_off = base_off
+            .saturating_add(target_ty.static_byte_size_for_target(ctx.dialect.pointer_width));
         if redef_target.is_none() || end_off > top.cursor_offset {
             top.cursor_offset = top.cursor_offset.max(end_off);
         }
@@ -2471,8 +2498,11 @@ fn instantiate_hierarchy_or_77(
         )
     };
     let qualifiers = build_qualifiers(stack, ctx.file_qual);
-    let (mut dims, occurs_mult) =
-        compute_entry_dims(entry, ty.static_byte_size(), parent_frame.as_ref());
+    let (mut dims, occurs_mult) = compute_entry_dims(
+        entry,
+        ty.static_byte_size_for_target(ctx.dialect.pointer_width),
+        parent_frame.as_ref(),
+    );
 
     let item_id = record_data_item(
         entry,
@@ -2676,13 +2706,17 @@ fn finalize_elementary_entry_in_stack(
 ) {
     let (redef_target, lvl, span, odo_anchor) = redef_meta;
     let (ty, aligned_offset, occurs_mult, own_odo) = sizing;
-    maybe_upgrade_ibm_comp_redefined_by_pointer(
-        redef_target,
-        ty,
-        &mut out.items,
-        ctx.dialect.base_dialect,
-    );
-    let total_sz = ty.static_byte_size().saturating_mul(occurs_mult);
+    if ctx.dialect.pointer_width == coblang_common::PointerByteWidth::Bytes8 {
+        maybe_upgrade_ibm_comp_redefined_by_pointer(
+            redef_target,
+            ty,
+            &mut out.items,
+            ctx.dialect.base_dialect,
+        );
+    }
+    let total_sz = ty
+        .static_byte_size_for_target(ctx.dialect.pointer_width)
+        .saturating_mul(occurs_mult);
     check_redefines_size(redef_target, lvl, total_sz, span, &out.items, ctx);
     if let Some(top) = stack.last_mut() {
         let end_off = aligned_offset.saturating_add(total_sz);
@@ -3286,7 +3320,9 @@ fn record_data_item(
         section: eff_section,
         ty: ty.clone(),
         byte_offset: ByteOffset::new(aligned_offset),
-        total_byte_size: ty.static_byte_size().saturating_mul(occurs_mult),
+        total_byte_size: ty
+            .static_byte_size_for_target(ctx.dialect.pointer_width)
+            .saturating_mul(occurs_mult),
         dimensions: dims,
         redefines: redef_target,
         initial_value,
@@ -4760,10 +4796,12 @@ fn is_layout_descendant(
 /// * `target_id` - Target [`DataItemId`].
 /// * `stack` - Currently open [`AncestorFrame`] stack.
 /// * `out` - Partial [`SolvedDataLayout`].
+/// * `ptr_width` - Active target [`coblang_common::PointerByteWidth`].
 fn inspect_const_length_target(
     target_id: DataItemId,
     stack: &[AncestorFrame],
     out: &SolvedDataLayout,
+    ptr_width: coblang_common::PointerByteWidth,
 ) -> (u32, bool) {
     let has_pending_odo = out.pending_occurs.iter().any(|(oid, _, occ)| {
         occ.depending_on.is_some()
@@ -4805,7 +4843,7 @@ fn inspect_const_length_target(
         let base_start = open_slice.first().map_or(0, |f| f.start_offset);
         end_off.saturating_sub(base_start).max(1)
     } else if let Some(it) = out.items.get(target_id.as_u32() as usize) {
-        it.ty.static_byte_size().max(1)
+        it.ty.static_byte_size_for_target(ptr_width).max(1)
     } else {
         1
     };
@@ -4873,9 +4911,10 @@ fn eval_const_next_offset(
         return None;
     }
     Some(
-        prev.byte_offset
-            .as_u32()
-            .saturating_add(prev.ty.static_byte_size()),
+        prev.byte_offset.as_u32().saturating_add(
+            prev.ty
+                .static_byte_size_for_target(ctx.dialect.pointer_width),
+        ),
     )
 }
 
@@ -4978,9 +5017,10 @@ fn eval_const_length_of(
     }
     if let Ok(target_canon) = ctx.interner.resolve_canonical(target_sym) {
         let builtin_len = match target_canon {
-            "POINTER" | "PROGRAM-POINTER" | "FUNCTION-POINTER" | "BINARY-DOUBLE" | "FLOAT-LONG" => {
-                Some(8_i128)
+            "POINTER" | "PROGRAM-POINTER" | "FUNCTION-POINTER" => {
+                Some(i128::from(ctx.dialect.pointer_width.as_u8()))
             }
+            "BINARY-DOUBLE" | "FLOAT-LONG" => Some(8_i128),
             "SIGNED-LONG" | "UNSIGNED-LONG" | "BINARY-C-LONG" => {
                 Some(i128::from(ctx.dialect.data_model.c_long_byte_width()))
             }
@@ -4999,7 +5039,8 @@ fn eval_const_length_of(
     else {
         return None;
     };
-    let (byte_len, is_var) = inspect_const_length_target(tid, stack, out);
+    let (byte_len, is_var) =
+        inspect_const_length_target(tid, stack, out, ctx.dialect.pointer_width);
     if is_var {
         ctx.sink.emit(Diagnostic::error(
             DiagnosticCode::E0007InvalidLayout,
@@ -6864,7 +6905,7 @@ fn register_indexed_by(
             section: idx_sec,
             ty: HirType::Index,
             byte_offset: ByteOffset::ZERO,
-            total_byte_size: 8,
+            total_byte_size: ctx.dialect.pointer_width.as_u32(),
             dimensions: Vec::new(),
             redefines: None,
             initial_value: init_val,
@@ -7041,7 +7082,7 @@ fn apply_sync_alignment(
     dialect: &DialectConfig,
 ) -> u32 {
     let rule = SyncDialectRule::from_dialect_config(dialect);
-    let align = rule.alignment_for_item(sync, usage, ty);
+    let align = rule.alignment_for_item_with_ptr_width(sync, usage, ty, dialect.pointer_width);
     align_offset_up(offset, align)
 }
 

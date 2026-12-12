@@ -537,12 +537,12 @@ pub struct EvaluatedRuntimeConfig {
 }
 
 #[cfg(windows)]
-/// Host [`coblang_common::TargetOsFamily`] selector for runtime `.cfg` validation on Windows.
-const HOST_RUNTIME_OS_FAMILY: coblang_common::TargetOsFamily =
+/// Host [`coblang_common::TargetOsFamily`] selector for runtime `.cfg` and tool discovery on Windows.
+pub(crate) const HOST_RUNTIME_OS_FAMILY: coblang_common::TargetOsFamily =
     coblang_common::TargetOsFamily::Windows;
 #[cfg(not(windows))]
-/// Host [`coblang_common::TargetOsFamily`] selector for runtime `.cfg` validation on Unix.
-const HOST_RUNTIME_OS_FAMILY: coblang_common::TargetOsFamily =
+/// Host [`coblang_common::TargetOsFamily`] selector for runtime `.cfg` and tool discovery on Unix.
+pub(crate) const HOST_RUNTIME_OS_FAMILY: coblang_common::TargetOsFamily =
     coblang_common::TargetOsFamily::Linux;
 
 /// Loads, validates, and merges environment variables and `.cfg` files for `cobcrun`.

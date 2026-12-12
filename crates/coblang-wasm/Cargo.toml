@@ -1,0 +1,26 @@
+[package]
+name = "coblang-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure-safe WebAssembly binary validator/profiler, COBOL LINKAGE-to-WIT & ESM/TypeScript bindgen, WASI P2 component packager, and self-hosted WASM compiler frontend SDK."
+
+[lib]
+name = "coblang_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "coblang-wasm"
+path = "src/bin/coblang-wasm.rs"
+
+[dependencies]
+coblang-common.workspace = true
+coblang-diag.workspace = true
+coblang-hir.workspace = true
+coblang-pp.workspace = true
+coblang-sema.workspace = true
+coblang-syntax.workspace = true
+
+[lints]
+workspace = true

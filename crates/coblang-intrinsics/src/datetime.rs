@@ -87,12 +87,8 @@ impl ClockSnapshot {
     /// Captures the current system UTC clock as a [`ClockSnapshot`].
     #[must_use]
     pub fn now_system_utc() -> Self {
-        let now = std::time::SystemTime::now();
-        let dur = now
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or(std::time::Duration::ZERO);
-        let secs = i64::try_from(dur.as_secs()).unwrap_or(0);
-        Self::from_unix_utc(secs, dur.subsec_nanos())
+        let (secs, subsec_nanos) = coblang_common::current_unix_timestamp_utc();
+        Self::from_unix_utc(secs, subsec_nanos)
     }
 }
 

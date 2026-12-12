@@ -202,6 +202,26 @@ pub fn decode_packed(bytes: &[u8], layout: PackedLayout) -> Result<FixedDecimal>
     FixedDecimal::try_new(SignedInt256::from_parts(mag, sign), layout.scale.get())
 }
 
+/// Validates that every byte in `slice` contains two valid BCD nibbles (`0..=9`) using branchless 16-byte (`simd128`) chunks.
+///
+/// # Arguments
+///
+/// * `slice` - Packed BCD digit-pair byte slice.
+#[must_use]
+pub fn all_bcd_digit_pairs_valid_16(slice: &[u8]) -> bool {
+    let (chunks, rem) = slice.as_chunks::<16>();
+    for chunk in chunks {
+        let mut chunk_ok = true;
+        for &b in chunk {
+            chunk_ok &= (b >> 4) <= 9 && (b & 0x0F) <= 9;
+        }
+        if !chunk_ok {
+            return false;
+        }
+    }
+    rem.iter().all(|&b| (b >> 4) <= 9 && (b & 0x0F) <= 9)
+}
+
 /// Evaluates COBOL `IS NUMERIC` on a `COMP-3` / `COMP-6` byte slice under `policy`.
 ///
 /// # Arguments
@@ -216,13 +236,13 @@ pub fn is_valid_packed_bcd(bytes: &[u8], layout: PackedLayout, policy: PackedSig
     }
     let digits = layout.digits.get();
     match layout.kind {
-        PackedKind::Comp6Unsigned => bytes.iter().all(|&b| (b >> 4) <= 9 && (b & 0x0F) <= 9),
+        PackedKind::Comp6Unsigned => all_bcd_digit_pairs_valid_16(bytes),
         PackedKind::Comp3Unsigned | PackedKind::Comp3Signed => {
             if (digits & 1) == 0 && (bytes.first().copied().unwrap_or(0) >> 4) != 0 {
                 return false;
             }
             let (&last_b, prefix) = bytes.split_last().unwrap_or((&0, &[]));
-            if !prefix.iter().all(|&b| (b >> 4) <= 9 && (b & 0x0F) <= 9) {
+            if !all_bcd_digit_pairs_valid_16(prefix) {
                 return false;
             }
             if (last_b >> 4) > 9 {

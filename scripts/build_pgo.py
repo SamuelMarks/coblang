@@ -170,6 +170,8 @@ def build_cargo_release_cmd(cfg: PgoBuildConfig) -> list[str]:
         "coblang-test-runner",
         "-p",
         "coblang-bench-runner",
+        "-p",
+        "coblang-wasm",
     ]
     if cfg.locked:
         cmd.append("--locked")
@@ -286,6 +288,21 @@ def execute_training_workloads(
             ]
             run_step(compile_cmd, cfg.work_dir, train_env, cfg.dry_run)
             run_step([str(exe_out)], cfg.work_dir, train_env, cfg.dry_run)
+        wasm_obj = out_dir / f"{cob_file.stem}_wasm32.o"
+        wasm_train_cmd = [
+            str(coblang_bin),
+            "-c",
+            "--target=wasm32-wasip1",
+            "-O3",
+            "-msimd128",
+            "-mtail-call",
+            "--emit-wit",
+            "--emit-js-glue",
+            str(cob_file),
+            "-o",
+            str(wasm_obj),
+        ]
+        run_step(wasm_train_cmd, cfg.work_dir, train_env, cfg.dry_run)
 
 
 def prioritize_windows_msvc_path(

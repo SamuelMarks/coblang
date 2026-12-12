@@ -4,9 +4,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use coblang_common::{
-    CompilationMode, CompileCobolSpec, Dialect, DriverFlavor, FeatureTag, OptimizationLevel,
-    OutputMatcher, Result, RunBinarySpec, SourceFormat, SuiteId, TestManifest, TestOutcome,
-    TestStep, TextEncoding,
+    CoblangError, CompilationMode, CompileCSpec, CompileCobolSpec, Dialect, DriverFlavor,
+    FeatureTag, OptimizationLevel, OutputMatcher, Result, RunBinarySpec, SourceFormat, SuiteId,
+    TestManifest, TestOutcome, TestStep, TextEncoding, WasmTargetTripleKind,
+};
+use coblang_scaffold_driver::wasm_runtime::{
+    WasmtimeInvocationPlan, build_wasmtime_run_args, find_wasm_module_for_cobcrun,
+    has_wasm_magic_header, resolve_wasm_reactor_invoke_export, resolve_wasmtime_binary,
+    strip_wasmtime_invoke_return_line,
 };
 use coblang_scaffold_driver::{
     EXIT_UNIMPLEMENTED, execute_cobcrun, execute_compiler_driver, execute_driver,
@@ -27,6 +32,37 @@ pub enum SandboxRetention {
     PreserveOnFailure,
 }
 
+/// Runtime selector for executing WebAssembly artifacts during cross-target conformance runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WasmRunnerMode {
+    /// Automatically detect `\0asm` binaries and execute them via `wasmtime`.
+    #[default]
+    Auto,
+    /// Explicitly execute compiled WebAssembly artifacts via `wasmtime`.
+    Wasmtime,
+}
+
+impl WasmRunnerMode {
+    /// Parses `--wasm-runner <auto|wasmtime>` from a CLI string.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw `--wasm-runner` option value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] if `raw` is not `"auto"` or `"wasmtime"`.
+    pub fn parse_cli_value(raw: &str) -> Result<Self> {
+        match raw.trim() {
+            "auto" => Ok(Self::Auto),
+            "wasmtime" => Ok(Self::Wasmtime),
+            other => Err(CoblangError::InvalidCli {
+                message: format!("unsupported --wasm-runner `{other}` (expected auto or wasmtime)"),
+            }),
+        }
+    }
+}
+
 /// Compiler backend used to execute COBOL compilation and `cobcrun` steps.
 #[derive(Debug, Clone)]
 pub enum CompilerBackend {
@@ -34,6 +70,15 @@ pub enum CompilerBackend {
     InProcessScaffold,
     /// In-process incremental `coblang` compiler pipeline (`execute_compiler_driver`).
     InProcessCompiler,
+    /// In-process cross-target `coblang` compilation paired with target-dispatched execution (`wasmtime`).
+    InProcessCrossTarget {
+        /// Cross-compilation target triple (e.g. `"wasm32-wasip1"`).
+        target_triple: String,
+        /// WebAssembly runtime execution mode (`auto` or `wasmtime`).
+        wasm_runner: WasmRunnerMode,
+        /// Optional explicit `--wasm-sysroot` directory forwarded to the compiler driver.
+        wasm_sysroot: Option<PathBuf>,
+    },
     /// Out-of-process compiled `coblang` + `cobcrun-shim` binaries supporting incremental `XFAIL`s (`78`).
     CoblangCompiled {
         /// Path to the compiled `coblang` binary.
@@ -285,7 +330,9 @@ fn classify_disposition(
 ) -> (TestOutcome, String) {
     let incremental = matches!(
         backend,
-        CompilerBackend::InProcessCompiler | CompilerBackend::CoblangCompiled { .. }
+        CompilerBackend::InProcessCompiler
+            | CompilerBackend::InProcessCrossTarget { .. }
+            | CompilerBackend::CoblangCompiled { .. }
     );
     match disp {
         RawStepDisposition::HardCrashOrTimeout(msg) => (TestOutcome::Fail, msg),
@@ -340,6 +387,7 @@ fn run_torture_iterations(
     };
 
     for opt_override in levels {
+        let _ = std::fs::remove_dir_all(sandbox.join(".wasm_objs"));
         materialize_files(&manifest.files, sandbox)?;
         for step in &manifest.steps {
             let disp = execute_step(step, opt_override, manifest, config, sandbox)?;
@@ -397,6 +445,20 @@ fn execute_step(
             Ok(RawStepDisposition::Passed)
         }
         TestStep::CompileC(cc) => {
+            if let CompilerBackend::InProcessCrossTarget {
+                target_triple,
+                wasm_sysroot,
+                ..
+            } = &config.backend
+                && WasmTargetTripleKind::parse_triple(target_triple).is_ok()
+            {
+                return execute_wasm_cross_c_companion(
+                    cc,
+                    target_triple,
+                    wasm_sysroot.as_deref(),
+                    sandbox,
+                );
+            }
             if let Some(err) =
                 compile_c_companion(cc, sandbox, &config.c_compiler, 15_000, &manifest.id)?
             {
@@ -405,7 +467,7 @@ fn execute_step(
             Ok(RawStepDisposition::Passed)
         }
         TestStep::CompileCobol(cb) => {
-            execute_cobol_compile(cb, opt_override, &manifest.id, &config.backend, sandbox)
+            execute_cobol_compile(cb, opt_override, manifest, &config.backend, sandbox)
         }
         TestStep::RunBinary(rb) => execute_run_binary(
             rb,
@@ -419,13 +481,72 @@ fn execute_step(
     }
 }
 
+/// Cross-compiles a [`CompileCSpec`] step to a WebAssembly relocatable `.o` via the in-process driver.
+///
+/// # Arguments
+///
+/// * `cc` - Companion C compilation specification.
+/// * `target_triple` - Target WebAssembly triple string.
+/// * `wasm_sysroot` - Optional explicit `--wasm-sysroot` directory.
+/// * `sandbox` - Per-test sandbox directory.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::Io`] if `.wasm_objs` directory creation or artifact staging fails.
+fn execute_wasm_cross_c_companion(
+    cc: &CompileCSpec,
+    target_triple: &str,
+    wasm_sysroot: Option<&Path>,
+    sandbox: &Path,
+) -> Result<RawStepDisposition> {
+    let mut args = vec![format!("--target={target_triple}"), String::from("-c")];
+    if let Some(sysroot) = wasm_sysroot {
+        args.push(format!("--wasm-sysroot={}", sysroot.display()));
+    }
+    args.extend(cc.sources.iter().cloned());
+    let shared_staged_rel = if cc.shared {
+        std::fs::create_dir_all(sandbox.join(".wasm_objs"))?;
+        let clean = cc.output.replace(['/', '\\', '.'], "_");
+        let rel = format!(".wasm_objs/c_sh_{clean}.o");
+        args.push(String::from("-o"));
+        args.push(rel.clone());
+        Some(rel)
+    } else {
+        if !cc.output.is_empty() {
+            args.push(String::from("-o"));
+            args.push(cc.output.clone());
+        }
+        None
+    };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = execute_compiler_driver(
+        DriverFlavor::Coblang,
+        &args,
+        &[],
+        sandbox,
+        &mut out,
+        &mut err,
+    );
+    if code != 0 {
+        return Ok(RawStepDisposition::AssertionFailed(format!(
+            "cross-target companion C compile failed (exit {code}): {}",
+            String::from_utf8_lossy(&err).trim()
+        )));
+    }
+    if let Some(staged_rel) = shared_staged_rel {
+        std::fs::copy(sandbox.join(staged_rel), sandbox.join(&cc.output))?;
+    }
+    Ok(RawStepDisposition::Passed)
+}
+
 /// Invokes the COBOL compiler backend and checks exit status and diagnostics.
 ///
 /// # Arguments
 ///
 /// * `spec` - COBOL compilation specification.
 /// * `opt_override` - Optional torture optimization level override.
-/// * `test_id` - Test identifier.
+/// * `manifest` - Owning test manifest.
 /// * `backend` - Selected compiler backend.
 /// * `sandbox` - Sandbox directory.
 ///
@@ -435,10 +556,11 @@ fn execute_step(
 fn execute_cobol_compile(
     spec: &CompileCobolSpec,
     opt_override: Option<OptimizationLevel>,
-    test_id: &str,
+    manifest: &TestManifest,
     backend: &CompilerBackend,
     sandbox: &Path,
 ) -> Result<RawStepDisposition> {
+    let test_id = manifest.id.as_str();
     let opt = opt_override.unwrap_or(spec.optimization);
     match backend {
         CompilerBackend::InProcessScaffold => {
@@ -457,28 +579,26 @@ fn execute_cobol_compile(
             )))
         }
         CompilerBackend::InProcessCompiler => {
-            let flavor = if test_id.starts_with("gcobol/") {
-                DriverFlavor::Gcobol
-            } else {
-                DriverFlavor::Coblang
-            };
+            let flavor = inprocess_flavor_for_test(test_id);
             let args = build_driver_cli_args(flavor, spec, opt);
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let code =
-                execute_compiler_driver(flavor, &args, &spec.env, sandbox, &mut out, &mut err);
-            let proc_out = ProcessOutput {
-                exit_code: Some(i32::from(code)),
-                signal: None,
-                timed_out: false,
-                stdout: out,
-                stderr: err,
-            };
-            evaluate_external_compile(
+            run_inprocess_driver_compile(flavor, &args, spec, sandbox)
+        }
+        CompilerBackend::InProcessCrossTarget {
+            target_triple,
+            wasm_sysroot,
+            ..
+        } => {
+            let flavor = inprocess_flavor_for_test(test_id);
+            let args = build_cross_target_driver_cli_args(
+                flavor,
                 spec,
-                &proc_out,
-                DiagnosticMessagePolicy::IgnoreMessagePattern,
-            )
+                opt,
+                manifest,
+                target_triple,
+                wasm_sysroot.as_deref(),
+                sandbox,
+            );
+            run_inprocess_driver_compile(flavor, &args, spec, sandbox)
         }
         CompilerBackend::CoblangCompiled {
             compiler_bin,
@@ -527,6 +647,55 @@ fn execute_cobol_compile(
             evaluate_external_compile(spec, &proc_out, *diagnostic_policy)
         }
     }
+}
+
+/// Selects `Gcobol` CLI flavor for `gcobol/*` tests and `Coblang` flavor for all other suites.
+///
+/// # Arguments
+///
+/// * `test_id` - Canonical test identifier.
+#[must_use]
+fn inprocess_flavor_for_test(test_id: &str) -> DriverFlavor {
+    if test_id.starts_with("gcobol/") {
+        DriverFlavor::Gcobol
+    } else {
+        DriverFlavor::Coblang
+    }
+}
+
+/// Invokes `execute_compiler_driver` in-process and evaluates its diagnostics against `spec`.
+///
+/// # Arguments
+///
+/// * `flavor` - Driver personality (`Coblang` or `Gcobol`).
+/// * `args` - Constructed CLI flag list.
+/// * `spec` - Expected compilation outcome and diagnostics.
+/// * `sandbox` - Sandbox working directory.
+///
+/// # Errors
+///
+/// Propagates diagnostic regex errors from [`evaluate_external_compile`].
+fn run_inprocess_driver_compile(
+    flavor: DriverFlavor,
+    args: &[String],
+    spec: &CompileCobolSpec,
+    sandbox: &Path,
+) -> Result<RawStepDisposition> {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let code = execute_compiler_driver(flavor, args, &spec.env, sandbox, &mut out, &mut err);
+    let proc_out = ProcessOutput {
+        exit_code: Some(i32::from(code)),
+        signal: None,
+        timed_out: false,
+        stdout: out,
+        stderr: err,
+    };
+    evaluate_external_compile(
+        spec,
+        &proc_out,
+        DiagnosticMessagePolicy::IgnoreMessagePattern,
+    )
 }
 
 /// Evaluates [`ProcessOutput`] from an external COBOL compiler against [`CompileCobolSpec`].
@@ -677,6 +846,108 @@ pub fn build_driver_cli_args(
     args
 }
 
+/// Builds cross-target driver CLI flags, injecting `--target=<triple>`, optional `--wasm-sysroot`,
+/// and multi-step WebAssembly `.o` subprogram linking across `CompileModule` -> `BuildExecutable` / `via_cobcrun` steps.
+///
+/// # Arguments
+///
+/// * `flavor` - Driver CLI personality.
+/// * `spec` - Compilation step specification.
+/// * `opt` - Effective optimization level.
+/// * `manifest` - Owning [`TestManifest`] inspected for `via_cobcrun` targets.
+/// * `target_triple` - Cross-compilation target triple.
+/// * `wasm_sysroot` - Optional `--wasm-sysroot` path.
+/// * `sandbox` - Per-test sandbox directory containing `.wasm_objs/`.
+#[must_use]
+pub fn build_cross_target_driver_cli_args(
+    flavor: DriverFlavor,
+    spec: &CompileCobolSpec,
+    opt: OptimizationLevel,
+    manifest: &TestManifest,
+    target_triple: &str,
+    wasm_sysroot: Option<&Path>,
+    sandbox: &Path,
+) -> Vec<String> {
+    let mut prefix = vec![format!("--target={target_triple}")];
+    if let Some(sys) = wasm_sysroot {
+        prefix.push(format!("--wasm-sysroot={}", sys.display()));
+    }
+    let is_wasm = WasmTargetTripleKind::parse_triple(target_triple).is_ok();
+    if is_wasm && !spec.raw_flags.iter().any(|f| f == "-fwasm-opt") {
+        prefix.push(String::from("-fno-wasm-opt"));
+    }
+
+    let mut base = build_driver_cli_args(flavor, spec, opt);
+    if is_wasm {
+        let mut current_stems: Vec<String> = spec
+            .sources
+            .iter()
+            .filter_map(|s| Path::new(s).file_stem().and_then(|st| st.to_str()))
+            .map(str::to_ascii_lowercase)
+            .collect();
+        if !spec.output.is_empty() {
+            current_stems.extend(
+                Path::new(&spec.output)
+                    .file_stem()
+                    .and_then(|st| st.to_str())
+                    .map(str::to_ascii_lowercase),
+            );
+        }
+        let prior_objs = collect_prior_wasm_subprogram_objects(sandbox, &current_stems);
+        if spec.mode == CompilationMode::CompileModule {
+            let cobcrun_targets: Vec<String> = manifest
+                .steps
+                .iter()
+                .filter_map(|st| match st {
+                    TestStep::RunBinary(rb) if rb.via_cobcrun => Path::new(&rb.target)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(str::to_ascii_lowercase),
+                    _ => None,
+                })
+                .collect();
+            if current_stems.iter().any(|s| cobcrun_targets.contains(s)) {
+                prefix.push(String::from("-main"));
+                base.extend(prior_objs);
+            } else {
+                prefix.push(String::from("-save-temps=.wasm_objs"));
+            }
+        } else if spec.mode == CompilationMode::BuildExecutable {
+            base.extend(prior_objs);
+        }
+    }
+
+    prefix.extend(base);
+    prefix
+}
+
+/// Collects sorted relocatable `.o` subprogram objects staged by earlier `CompileModule` steps
+/// inside `<sandbox>/.wasm_objs/`, excluding any stem in `excluded_stems`.
+///
+/// # Arguments
+///
+/// * `sandbox` - Per-test sandbox directory.
+/// * `excluded_stems` - Lowercase file stems currently being compiled.
+#[must_use]
+fn collect_prior_wasm_subprogram_objects(sandbox: &Path, excluded_stems: &[String]) -> Vec<String> {
+    let objs_dir = sandbox.join(".wasm_objs");
+    let Ok(entries) = std::fs::read_dir(&objs_dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(std::result::Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().is_some_and(|ext| ext == "o")
+                && p.file_stem()
+                    .and_then(|st| st.to_str())
+                    .is_some_and(|st| !excluded_stems.contains(&st.to_ascii_lowercase()))
+        })
+        .collect();
+    paths.sort();
+    paths.into_iter().map(|p| p.display().to_string()).collect()
+}
+
 /// Appends dialect and character-encoding flags appropriate for `flavor`.
 ///
 /// # Arguments
@@ -769,10 +1040,27 @@ fn execute_run_binary(
     #[cfg(not(windows))]
     let eff_env: &[(String, String)] = &spec.env;
 
-    let proc_out = run_command_with_timeout(
+    let wasm_override =
+        resolve_wasm_command_override(spec, backend, sandbox, &program, &full_args, eff_env)?;
+    let (exec_prog, exec_args, strip_invoke_ret) = match &wasm_override {
+        WasmCommandResolution::MissingCobcrunModule => {
+            return Ok(RawStepDisposition::AssertionFailed(format!(
+                "WebAssembly module `{}` not found for cobcrun",
+                spec.target
+            )));
+        }
+        WasmCommandResolution::InvokeWasmtime {
+            wasmtime_bin,
+            cli_args,
+            strip_ret,
+        } => (wasmtime_bin.as_path(), cli_args.as_slice(), *strip_ret),
+        WasmCommandResolution::NotWasm => (program.as_path(), full_args.as_slice(), false),
+    };
+
+    let mut proc_out = run_command_with_timeout(
         &CommandSpec {
-            program: &program,
-            args: &full_args,
+            program: exec_prog,
+            args: exec_args,
             cwd: sandbox,
             env: eff_env,
             stdin_bytes: &spec.stdin,
@@ -781,6 +1069,12 @@ fn execute_run_binary(
         },
         test_id,
     )?;
+    if strip_invoke_ret && proc_out.exit_code == Some(0) {
+        let (clean_out, ret_code) = strip_wasmtime_invoke_return_line(&proc_out.stdout);
+        let clean_vec = clean_out.to_vec();
+        proc_out.stdout = clean_vec;
+        proc_out.exit_code = Some(i32::from(ret_code.unwrap_or(0)));
+    }
 
     if proc_out.timed_out {
         return Ok(RawStepDisposition::HardCrashOrTimeout(format!(
@@ -833,7 +1127,9 @@ fn evaluate_run_binary_output(
     if spec.via_cobcrun
         && matches!(
             backend,
-            CompilerBackend::CoblangCompiled { .. } | CompilerBackend::InProcessCompiler
+            CompilerBackend::CoblangCompiled { .. }
+                | CompilerBackend::InProcessCompiler
+                | CompilerBackend::InProcessCrossTarget { .. }
         )
         && proc_out.exit_code == Some(i32::from(EXIT_UNIMPLEMENTED))
     {
@@ -873,6 +1169,113 @@ fn evaluate_run_binary_output(
         )));
     }
     verify_expected_files(&spec.expected_files, sandbox)
+}
+
+/// Resolution outcome of [`resolve_wasm_command_override`] for a [`RunBinarySpec`].
+enum WasmCommandResolution {
+    /// Step targets a native host binary or native `cobcrun` invocation.
+    NotWasm,
+    /// `via_cobcrun` under a WebAssembly cross-target backend could not locate the target `.wasm` module.
+    MissingCobcrunModule,
+    /// Target `.wasm` binary resolved to a concrete `wasmtime run` invocation.
+    InvokeWasmtime {
+        /// Resolved `wasmtime` executable path.
+        wasmtime_bin: PathBuf,
+        /// Full `wasmtime run` argument vector.
+        cli_args: Vec<String>,
+        /// Whether to strip `wasmtime --invoke` trailing integer return line.
+        strip_ret: bool,
+    },
+}
+
+/// Returns `true` when `backend` is an `InProcessCrossTarget` targeting a WebAssembly triple.
+///
+/// # Arguments
+///
+/// * `backend` - Active [`CompilerBackend`].
+#[must_use]
+fn is_wasm_cross_backend(backend: &CompilerBackend) -> bool {
+    match backend {
+        CompilerBackend::InProcessCrossTarget { target_triple, .. } => {
+            WasmTargetTripleKind::parse_triple(target_triple).is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// Wraps `\0asm` WebAssembly binaries (direct `./prog` or `via_cobcrun` modules) in `wasmtime run`
+/// arguments so `run_command_with_timeout` streams `stdin` and enforces wall-clock timeouts directly.
+///
+/// # Arguments
+///
+/// * `spec` - Runtime step specification.
+/// * `backend` - Active [`CompilerBackend`].
+/// * `sandbox` - Per-test sandbox directory.
+/// * `resolved_prog` - Executable path returned by [`resolve_run_command`].
+/// * `filtered_args` - Guest CLI arguments with shell redirections stripped.
+/// * `eff_env` - Effective environment `(KEY, VALUE)` pairs.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::WasmRuntimeExecution`] when `wasmtime` cannot be found, or
+/// [`CoblangError::WasmBinaryValidation`] if the target `.wasm` file is malformed.
+fn resolve_wasm_command_override(
+    spec: &RunBinarySpec,
+    backend: &CompilerBackend,
+    sandbox: &Path,
+    resolved_prog: &Path,
+    filtered_args: &[String],
+    eff_env: &[(String, String)],
+) -> Result<WasmCommandResolution> {
+    let wasm_file = if spec.via_cobcrun {
+        if !is_wasm_cross_backend(backend) {
+            return Ok(WasmCommandResolution::NotWasm);
+        }
+        let mut search_dirs = Vec::new();
+        for (k, v) in eff_env {
+            if k == "COB_LIBRARY_PATH" {
+                for seg in v.split([':', ';']).filter(|s| !s.is_empty()) {
+                    search_dirs.push(sandbox.join(seg));
+                }
+            }
+        }
+        search_dirs.push(sandbox.to_path_buf());
+        let Some(found) = find_wasm_module_for_cobcrun(&spec.target, &search_dirs, sandbox) else {
+            return Ok(WasmCommandResolution::MissingCobcrunModule);
+        };
+        found
+    } else if has_wasm_magic_header(resolved_prog) {
+        resolved_prog.to_path_buf()
+    } else {
+        return Ok(WasmCommandResolution::NotWasm);
+    };
+
+    let wasmtime_bin =
+        resolve_wasmtime_binary(eff_env).ok_or_else(|| CoblangError::WasmRuntimeExecution {
+            runtime_bin: String::from("wasmtime"),
+            module_path: wasm_file.display().to_string(),
+            exit_code: None,
+            stderr: String::from(
+                "`wasmtime` executable not found in COBLANG_WASMTIME, .wasm-cache/bin, target/wasm-cache/bin, ~/.wasmtime/bin, or PATH",
+            ),
+        })?;
+    let summary = coblang_wasm::validate_and_profile_wasm_file(&wasm_file)?;
+    let auto_invoke = resolve_wasm_reactor_invoke_export(&summary, Some(&spec.target));
+    let plan = WasmtimeInvocationPlan {
+        wasm_path: &wasm_file,
+        argv0: Some(&spec.target),
+        guest_args: filtered_args,
+        env_vars: eff_env,
+        cwd: sandbox,
+        invoke_export: auto_invoke.as_ref().map(|(name, _)| name.as_str()),
+    };
+    let cli_args = build_wasmtime_run_args(&plan);
+    let strip_ret = auto_invoke.is_some_and(|(_, has_ret)| has_ret);
+    Ok(WasmCommandResolution::InvokeWasmtime {
+        wasmtime_bin,
+        cli_args,
+        strip_ret,
+    })
 }
 
 /// Builds the Windows runtime environment prepending `sandbox` and `coblang_rt` to `PATH`.
@@ -1008,7 +1411,7 @@ fn resolve_run_command(
     if spec.via_cobcrun {
         let bin = match backend {
             CompilerBackend::CoblangCompiled { cobcrun_bin, .. } => cobcrun_bin.clone(),
-            CompilerBackend::InProcessCompiler => {
+            CompilerBackend::InProcessCompiler | CompilerBackend::InProcessCrossTarget { .. } => {
                 locate_cobcrun_shim(std::env::current_exe().ok().as_deref())
             }
             CompilerBackend::External {

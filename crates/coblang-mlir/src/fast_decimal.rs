@@ -18,10 +18,11 @@ use coblang_hir::{
 use coblang_intrinsics::IntrinsicId;
 use melior::dialect::arith::CmpiPredicate;
 use melior::dialect::{arith, llvm, scf};
-use melior::ir::attribute::IntegerAttribute;
+use melior::ir::attribute::{DenseI32ArrayAttribute, IntegerAttribute};
 use melior::ir::block::BlockLike;
+use melior::ir::operation::OperationBuilder;
 use melior::ir::r#type::IntegerType;
-use melior::ir::{Block, Location, Region, RegionLike, Type, Value};
+use melior::ir::{Attribute, Block, Identifier, Location, Region, RegionLike, Type, Value};
 
 use crate::lower_from_hir::{
     ModuleLowerState, ProgramLowerCtx, append_val, emit_fast_int_mod_rem, emit_i64,
@@ -643,14 +644,21 @@ pub fn classify_fast_decimal_load(
         return None;
     }
     match &place.effective_ty {
-        HirType::Index => Some((
-            FastDecimalLoadKind::BinaryNative {
-                byte_width: 8,
-                sign: Signedness::Signed,
-            },
-            0,
-            19,
-        )),
+        HirType::Index => {
+            let is_4b = prog
+                .data_items
+                .get(place.item.as_u32() as usize)
+                .is_some_and(|it| crate::storage_init::resolved_item_elem_byte_size(it) == 4);
+            let (bw, max_d) = if is_4b { (4, 10) } else { (8, 19) };
+            Some((
+                FastDecimalLoadKind::BinaryNative {
+                    byte_width: bw,
+                    sign: Signedness::Signed,
+                },
+                0,
+                max_d,
+            ))
+        }
         HirType::BinaryInt {
             byte_width,
             scale,
@@ -1008,7 +1016,7 @@ pub fn try_classify_fast_decimal_arith<'a>(
             ..
         } => 20,
         FastDecimalStoreKind::BinaryNative { byte_width: 8, .. } => 19,
-        _ => dst_digits.saturating_add(1),
+        _ => dst_digits,
     };
 
     if let HirExpr::Binary {
@@ -1034,7 +1042,7 @@ pub fn try_classify_fast_decimal_arith<'a>(
             let down = u8::try_from(-scale_shift).unwrap_or(0);
             (ld, rd.saturating_add(down))
         };
-        let req_digits = num_d.max(den_d).saturating_add(1).max(dst_cap_digits);
+        let req_digits = num_d.max(den_d).max(dst_cap_digits);
         let eval_width = FastNumericWidth::from_max_digits(req_digits)?;
         return Some(FastDecimalArithPlan {
             dst_place,
@@ -1059,10 +1067,10 @@ pub fn try_classify_fast_decimal_arith<'a>(
     }
     let scaled_d = if diff >= 0 {
         let up = u8::try_from(diff).unwrap_or(0);
-        ed.saturating_add(up).saturating_add(1)
+        ed.saturating_add(up)
     } else {
         let drop = u8::try_from(-diff).unwrap_or(0);
-        ed.max(drop.saturating_add(1)).saturating_add(1)
+        ed.max(drop)
     };
     let req_digits = scaled_d.max(dst_cap_digits);
     let eval_width = FastNumericWidth::from_max_digits(req_digits)?;
@@ -1332,11 +1340,20 @@ fn emit_apply_packed_sign_nibble<'ctx, 'b, 'e: 'b>(
         prog_ctx.fallback_val,
     );
     let is_neg = append_val(block, arith::ori(is_d, is_b, loc), prog_ctx.fallback_val);
-    let zero_w = emit_uint256_const(Uint256::ZERO, out_w, block, prog_ctx, state, loc);
-    let neg_mag = append_val(block, arith::subi(zero_w, mag, loc), prog_ctx.fallback_val);
+    let out_ty: Type<'ctx> = IntegerType::new(raw, out_w.bit_width()).into();
+    let sign_mask = append_val(
+        block,
+        arith::extsi(is_neg, out_ty, loc),
+        prog_ctx.fallback_val,
+    );
+    let xored = append_val(
+        block,
+        arith::xori(mag, sign_mask, loc),
+        prog_ctx.fallback_val,
+    );
     append_val(
         block,
-        arith::select(is_neg, neg_mag, mag, loc),
+        arith::subi(xored, sign_mask, loc),
         prog_ctx.fallback_val,
     )
 }
@@ -1624,7 +1641,502 @@ pub(crate) fn emit_unpack_comp3_to_int<'ctx, 'b, 'e: 'b>(
     (signed_res, out_w)
 }
 
-/// Emits unrolled inline unsigned ASCII `ZonedDecimal` (`PIC 9(1..37)`) unpacking (`(b & 0x0F) % 10`).
+/// Emits a 1D integer vector splat `arith.constant dense<val> : vector<lanes x i{bits}>`.
+///
+/// # Arguments
+///
+/// * `val` - Signed integer splat value.
+/// * `lanes` - Number of vector lanes (`2`, `4`, `8`, or `16`).
+/// * `bits` - Lane integer bit width (`8`, `16`, `32`, or `64`).
+/// * `vec_ty` - Parsed MLIR vector [`Type`].
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes scalar constant, vector lane/bit geometry, parsed vector type, and MLIR context."
+)]
+fn emit_vec_splat_const<'ctx, 'b, 'e: 'b>(
+    val: i64,
+    lanes: u8,
+    bits: u8,
+    vec_ty: Type<'ctx>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'b> {
+    let raw = state.ctx.raw();
+    let spec = format!("dense<{val}> : vector<{lanes}xi{bits}>");
+    let attr = Attribute::parse(raw, &spec)
+        .unwrap_or(IntegerAttribute::new(IntegerType::new(raw, 64).into(), 0).into());
+    let op = OperationBuilder::new("arith.constant", loc)
+        .add_attributes(&[(Identifier::new(raw, "value"), attr)])
+        .add_results(&[vec_ty])
+        .build()
+        .unwrap_or(llvm::unreachable(loc));
+    append_val(block, op, prog_ctx.fallback_val)
+}
+
+/// Emits `llvm.shufflevector %vec, %vec [mask]` producing `out_vec_ty`.
+///
+/// # Arguments
+///
+/// * `vec` - Source 1D SIMD vector SSA value.
+/// * `mask` - Lane selection indices.
+/// * `out_vec_ty` - Resulting 1D SIMD vector [`Type`].
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_vec_self_shuffle<'ctx, 'b, 'e: 'b>(
+    vec: Value<'ctx, 'b>,
+    mask: &[i32],
+    out_vec_ty: Type<'ctx>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'b> {
+    let raw = state.ctx.raw();
+    let mask_attr: Attribute<'ctx> = DenseI32ArrayAttribute::new(raw, mask).into();
+    let op = OperationBuilder::new("llvm.shufflevector", loc)
+        .add_operands(&[vec, vec])
+        .add_attributes(&[(Identifier::new(raw, "mask"), mask_attr)])
+        .add_results(&[out_vec_ty])
+        .build()
+        .unwrap_or(llvm::unreachable(loc));
+    append_val(block, op, prog_ctx.fallback_val)
+}
+
+/// Emits `llvm.extractelement %vec[%lane_idx : i32] -> elem_ty`.
+///
+/// # Arguments
+///
+/// * `vec` - Source 1D SIMD vector SSA value.
+/// * `lane_idx` - Zero-based lane ordinal.
+/// * `elem_ty` - Extracted scalar element [`Type`].
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_vec_extract_lane<'ctx, 'b, 'e: 'b>(
+    vec: Value<'ctx, 'b>,
+    lane_idx: i32,
+    elem_ty: Type<'ctx>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'b> {
+    let raw = state.ctx.raw();
+    let i32_ty: Type<'ctx> = IntegerType::new(raw, 32).into();
+    let idx_v = append_val(
+        block,
+        arith::constant(
+            raw,
+            IntegerAttribute::new(i32_ty, i64::from(lane_idx)).into(),
+            loc,
+        ),
+        prog_ctx.fallback_val,
+    );
+    let op = OperationBuilder::new("llvm.extractelement", loc)
+        .add_operands(&[vec, idx_v])
+        .add_results(&[elem_ty])
+        .build()
+        .unwrap_or(llvm::unreachable(loc));
+    append_val(block, op, prog_ctx.fallback_val)
+}
+
+/// Loads `8` plain zoned digit bytes (`ptr + byte_off`) as `vector<8xi8>` and reduces them via
+/// SIMD pairwise `10*hi+lo` -> `100*hi+lo` -> `10000*hi+lo` dot-products into `out_w`.
+///
+/// # Arguments
+///
+/// * `ptr` - Base storage pointer (`!llvm.ptr`).
+/// * `byte_off` - Zero-based starting byte offset.
+/// * `out_w` - Target [`FastNumericWidth`].
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_unpack_zoned_8_simd<'ctx, 'b, 'e: 'b>(
+    ptr: Value<'ctx, 'b>,
+    byte_off: usize,
+    out_w: FastNumericWidth,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'b> {
+    let raw = state.ctx.raw();
+    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let out_ty: Type<'ctx> = IntegerType::new(raw, out_w.bit_width()).into();
+    let ptr_ty = llvm_ptr_type(state.ctx);
+    let v8i8 = Type::parse(raw, "vector<8xi8>").unwrap_or(i64_ty);
+
+    let load_ptr = if byte_off == 0 {
+        ptr
+    } else {
+        let off = emit_i64(
+            i64::try_from(byte_off).unwrap_or(0),
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+        append_val(
+            block,
+            llvm::get_element_ptr_dynamic(raw, ptr, &[off], i8_ty, ptr_ty, loc),
+            prog_ctx.fallback_val,
+        )
+    };
+    let opts = llvm::LoadStoreOptions::new().align(Some(IntegerAttribute::new(i64_ty, 1)));
+    let raw_vec = append_val(
+        block,
+        llvm::load(raw, load_ptr, v8i8, loc, opts),
+        prog_ctx.fallback_val,
+    );
+    let mask_0f = emit_vec_splat_const(0x0F, 8, 8, v8i8, block, prog_ctx, state, loc);
+    let splat_10 = emit_vec_splat_const(10, 8, 8, v8i8, block, prog_ctx, state, loc);
+    let nib_vec = append_val(
+        block,
+        arith::andi(raw_vec, mask_0f, loc),
+        prog_ctx.fallback_val,
+    );
+    let ge10 = append_val(
+        block,
+        arith::cmpi(raw, CmpiPredicate::Uge, nib_vec, splat_10, loc),
+        prog_ctx.fallback_val,
+    );
+    let sub10 = append_val(
+        block,
+        arith::subi(nib_vec, splat_10, loc),
+        prog_ctx.fallback_val,
+    );
+    let dig8 = append_val(
+        block,
+        arith::select(ge10, sub10, nib_vec, loc),
+        prog_ctx.fallback_val,
+    );
+    let total_32 = reduce_digit_vec8_to_u32(dig8, block, prog_ctx, state, loc);
+    append_val(
+        block,
+        arith::extui(total_32, out_ty, loc),
+        prog_ctx.fallback_val,
+    )
+}
+
+/// Reduces an 8-lane decimal digit `vector<8xi8>` (`0..=9` per lane) into a big-endian `i32` (`0..=99_999_999`).
+///
+/// # Arguments
+///
+/// * `dig8` - `vector<8xi8>` digit vector (`d0..d7`).
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn reduce_digit_vec8_to_u32<'ctx, 'b, 'e: 'b>(
+    dig8: Value<'ctx, 'b>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'b> {
+    let raw = state.ctx.raw();
+    let i32_ty: Type<'ctx> = IntegerType::new(raw, 32).into();
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let v8i16 = Type::parse(raw, "vector<8xi16>").unwrap_or(i64_ty);
+    let v4i16 = Type::parse(raw, "vector<4xi16>").unwrap_or(i64_ty);
+    let v4i32 = Type::parse(raw, "vector<4xi32>").unwrap_or(i64_ty);
+    let v2i32 = Type::parse(raw, "vector<2xi32>").unwrap_or(i64_ty);
+
+    let w16 = append_val(block, arith::extui(dig8, v8i16, loc), prog_ctx.fallback_val);
+    let ev16 = emit_vec_self_shuffle(w16, &[0, 2, 4, 6], v4i16, block, prog_ctx, state, loc);
+    let od16 = emit_vec_self_shuffle(w16, &[1, 3, 5, 7], v4i16, block, prog_ctx, state, loc);
+    let c10_16 = emit_vec_splat_const(10, 4, 16, v4i16, block, prog_ctx, state, loc);
+    let ev16_mul = append_val(block, arith::muli(ev16, c10_16, loc), prog_ctx.fallback_val);
+    let p4 = append_val(
+        block,
+        arith::addi(ev16_mul, od16, loc),
+        prog_ctx.fallback_val,
+    );
+
+    let w32 = append_val(block, arith::extui(p4, v4i32, loc), prog_ctx.fallback_val);
+    let ev32 = emit_vec_self_shuffle(w32, &[0, 2], v2i32, block, prog_ctx, state, loc);
+    let od32 = emit_vec_self_shuffle(w32, &[1, 3], v2i32, block, prog_ctx, state, loc);
+    let c100_32 = emit_vec_splat_const(100, 2, 32, v2i32, block, prog_ctx, state, loc);
+    let ev32_mul = append_val(
+        block,
+        arith::muli(ev32, c100_32, loc),
+        prog_ctx.fallback_val,
+    );
+    let p2 = append_val(
+        block,
+        arith::addi(ev32_mul, od32, loc),
+        prog_ctx.fallback_val,
+    );
+
+    let hi32 = emit_vec_extract_lane(p2, 0, i32_ty, block, prog_ctx, state, loc);
+    let lo32 = emit_vec_extract_lane(p2, 1, i32_ty, block, prog_ctx, state, loc);
+    let c10000_32 = append_val(
+        block,
+        arith::constant(raw, IntegerAttribute::new(i32_ty, 10_000).into(), loc),
+        prog_ctx.fallback_val,
+    );
+    let hi_scaled = append_val(
+        block,
+        arith::muli(hi32, c10000_32, loc),
+        prog_ctx.fallback_val,
+    );
+    append_val(
+        block,
+        arith::addi(hi_scaled, lo32, loc),
+        prog_ctx.fallback_val,
+    )
+}
+
+/// Loads `16` zoned bytes from `ptr + byte_off` as `vector<16xi8>` and clamps each lane to `0..=9`.
+///
+/// # Arguments
+///
+/// * `ptr` - Base storage pointer (`!llvm.ptr`).
+/// * `byte_off` - Zero-based starting byte offset.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_load_clamped_zoned_16_vec<'ctx, 'b, 'e: 'b>(
+    ptr: Value<'ctx, 'b>,
+    byte_off: usize,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'b> {
+    let raw = state.ctx.raw();
+    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let ptr_ty = llvm_ptr_type(state.ctx);
+    let v16i8 = Type::parse(raw, "vector<16xi8>").unwrap_or(i64_ty);
+    let load_ptr = if byte_off == 0 {
+        ptr
+    } else {
+        let off = emit_i64(
+            i64::try_from(byte_off).unwrap_or(0),
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+        append_val(
+            block,
+            llvm::get_element_ptr_dynamic(raw, ptr, &[off], i8_ty, ptr_ty, loc),
+            prog_ctx.fallback_val,
+        )
+    };
+    let opts = llvm::LoadStoreOptions::new().align(Some(IntegerAttribute::new(i64_ty, 1)));
+    let raw_vec = append_val(
+        block,
+        llvm::load(raw, load_ptr, v16i8, loc, opts),
+        prog_ctx.fallback_val,
+    );
+    let mask_0f = emit_vec_splat_const(0x0F, 16, 8, v16i8, block, prog_ctx, state, loc);
+    let splat_10 = emit_vec_splat_const(10, 16, 8, v16i8, block, prog_ctx, state, loc);
+    let nib_vec = append_val(
+        block,
+        arith::andi(raw_vec, mask_0f, loc),
+        prog_ctx.fallback_val,
+    );
+    let ge10 = append_val(
+        block,
+        arith::cmpi(raw, CmpiPredicate::Uge, nib_vec, splat_10, loc),
+        prog_ctx.fallback_val,
+    );
+    let sub10 = append_val(
+        block,
+        arith::subi(nib_vec, splat_10, loc),
+        prog_ctx.fallback_val,
+    );
+    append_val(
+        block,
+        arith::select(ge10, sub10, nib_vec, loc),
+        prog_ctx.fallback_val,
+    )
+}
+
+/// Loads `16` plain zoned digit bytes (`ptr + byte_off`) as `vector<16xi8>` (`v128.load` on WASM `simd128`)
+/// and reduces all 16 digits in parallel SIMD lanes into `out_w`.
+///
+/// # Arguments
+///
+/// * `ptr` - Base storage pointer (`!llvm.ptr`).
+/// * `byte_off` - Zero-based starting byte offset.
+/// * `out_w` - Target [`FastNumericWidth`].
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_unpack_zoned_16_simd<'ctx, 'b, 'e: 'b>(
+    ptr: Value<'ctx, 'b>,
+    byte_off: usize,
+    out_w: FastNumericWidth,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'b> {
+    let raw = state.ctx.raw();
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let v16i16 = Type::parse(raw, "vector<16xi16>").unwrap_or(i64_ty);
+    let v8i16 = Type::parse(raw, "vector<8xi16>").unwrap_or(i64_ty);
+    let v8i32 = Type::parse(raw, "vector<8xi32>").unwrap_or(i64_ty);
+    let v4i32 = Type::parse(raw, "vector<4xi32>").unwrap_or(i64_ty);
+    let v4i64 = Type::parse(raw, "vector<4xi64>").unwrap_or(i64_ty);
+    let v2i64 = Type::parse(raw, "vector<2xi64>").unwrap_or(i64_ty);
+
+    let dig16 = emit_load_clamped_zoned_16_vec(ptr, byte_off, block, prog_ctx, state, loc);
+
+    let w16 = append_val(
+        block,
+        arith::extui(dig16, v16i16, loc),
+        prog_ctx.fallback_val,
+    );
+    let ev16 = emit_vec_self_shuffle(
+        w16,
+        &[0, 2, 4, 6, 8, 10, 12, 14],
+        v8i16,
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
+    let od16 = emit_vec_self_shuffle(
+        w16,
+        &[1, 3, 5, 7, 9, 11, 13, 15],
+        v8i16,
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
+    let c10_16 = emit_vec_splat_const(10, 8, 16, v8i16, block, prog_ctx, state, loc);
+    let p8 = append_val(
+        block,
+        arith::addi(
+            append_val(block, arith::muli(ev16, c10_16, loc), prog_ctx.fallback_val),
+            od16,
+            loc,
+        ),
+        prog_ctx.fallback_val,
+    );
+
+    let w32 = append_val(block, arith::extui(p8, v8i32, loc), prog_ctx.fallback_val);
+    let ev32 = emit_vec_self_shuffle(w32, &[0, 2, 4, 6], v4i32, block, prog_ctx, state, loc);
+    let od32 = emit_vec_self_shuffle(w32, &[1, 3, 5, 7], v4i32, block, prog_ctx, state, loc);
+    let c100_32 = emit_vec_splat_const(100, 4, 32, v4i32, block, prog_ctx, state, loc);
+    let p4 = append_val(
+        block,
+        arith::addi(
+            append_val(
+                block,
+                arith::muli(ev32, c100_32, loc),
+                prog_ctx.fallback_val,
+            ),
+            od32,
+            loc,
+        ),
+        prog_ctx.fallback_val,
+    );
+
+    let w64 = append_val(block, arith::extui(p4, v4i64, loc), prog_ctx.fallback_val);
+    let ev64 = emit_vec_self_shuffle(w64, &[0, 2], v2i64, block, prog_ctx, state, loc);
+    let od64 = emit_vec_self_shuffle(w64, &[1, 3], v2i64, block, prog_ctx, state, loc);
+    let c10000_64 = emit_vec_splat_const(10_000, 2, 64, v2i64, block, prog_ctx, state, loc);
+    let p2 = append_val(
+        block,
+        arith::addi(
+            append_val(
+                block,
+                arith::muli(ev64, c10000_64, loc),
+                prog_ctx.fallback_val,
+            ),
+            od64,
+            loc,
+        ),
+        prog_ctx.fallback_val,
+    );
+
+    let hi64 = emit_vec_extract_lane(p2, 0, i64_ty, block, prog_ctx, state, loc);
+    let lo64 = emit_vec_extract_lane(p2, 1, i64_ty, block, prog_ctx, state, loc);
+    let c1e8 = emit_i64(100_000_000, block, prog_ctx, state, loc);
+    let hi_scaled = append_val(block, arith::muli(hi64, c1e8, loc), prog_ctx.fallback_val);
+    let total_64 = append_val(
+        block,
+        arith::addi(hi_scaled, lo64, loc),
+        prog_ctx.fallback_val,
+    );
+    coerce_signed_width(
+        total_64,
+        FastNumericWidth::Bits64,
+        out_w,
+        block,
+        prog_ctx,
+        state,
+        loc,
+    )
+}
+
+/// Appends plain zoned digit limbs from `ptr[start_off .. start_off + count]` into `limbs`,
+/// using 16-byte (`vector<16xi8>`) and 8-byte (`vector<8xi8>`) SIMD blocks whenever `count >= 8`.
+///
+/// # Arguments
+///
+/// * `ptr` - Base storage pointer (`!llvm.ptr`).
+/// * `range` - `(start_off, count)` contiguous plain-digit byte window.
+/// * `out_w` - Target [`FastNumericWidth`].
+/// * `limbs` - Mutable `(limb_val, digit_span)` accumulator list.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes base pointer, plain-digit window, width, limb list, and MLIR emission context."
+)]
+fn append_plain_zoned_limbs_simd<'ctx, 'b, 'e: 'b>(
+    ptr: Value<'ctx, 'b>,
+    range: (usize, usize),
+    out_w: FastNumericWidth,
+    limbs: &mut Vec<(Value<'ctx, 'b>, u8)>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) {
+    let (mut cur_off, mut rem) = range;
+    while rem >= 16 {
+        let v16 = emit_unpack_zoned_16_simd(ptr, cur_off, out_w, block, prog_ctx, state, loc);
+        limbs.push((v16, 16));
+        cur_off += 16;
+        rem -= 16;
+    }
+    if rem >= 8 {
+        let v8 = emit_unpack_zoned_8_simd(ptr, cur_off, out_w, block, prog_ctx, state, loc);
+        limbs.push((v8, 8));
+        cur_off += 8;
+        rem -= 8;
+    }
+    for idx in 0..rem {
+        let limb =
+            emit_load_plain_zoned_limb(ptr, cur_off + idx, out_w, block, prog_ctx, state, loc);
+        limbs.push((limb, 1));
+    }
+}
+
+/// Emits unrolled / `simd128`-vectorized inline unsigned ASCII `ZonedDecimal` (`PIC 9(1..37)`) unpacking (`(b & 0x0F) % 10`).
 ///
 /// # Arguments
 ///
@@ -1642,65 +2154,257 @@ pub(crate) fn emit_unpack_unsigned_zoned_ascii<'ctx, 'b, 'e: 'b>(
     state: &ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> (Value<'ctx, 'b>, FastNumericWidth) {
-    let raw = state.ctx.raw();
     let out_w = if byte_len <= 18 {
         FastNumericWidth::Bits64
     } else {
         FastNumericWidth::Bits128
     };
-    let out_ty: Type<'ctx> = IntegerType::new(raw, out_w.bit_width()).into();
-    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
-    let ptr_ty = llvm_ptr_type(state.ctx);
-    let c15_i8 = append_val(
+    let mut limbs = Vec::with_capacity(usize::from(byte_len));
+    append_plain_zoned_limbs_simd(
+        ptr,
+        (0, usize::from(byte_len)),
+        out_w,
+        &mut limbs,
         block,
-        arith::constant(raw, IntegerAttribute::new(i8_ty, 0x0F).into(), loc),
-        prog_ctx.fallback_val,
+        prog_ctx,
+        state,
+        loc,
     );
-    let c10_i8 = append_val(
-        block,
-        arith::constant(raw, IntegerAttribute::new(i8_ty, 10).into(), loc),
-        prog_ctx.fallback_val,
-    );
-
-    let decode_zoned_at = |idx: usize| -> Value<'ctx, 'b> {
-        let b_ptr = if idx == 0 {
-            ptr
-        } else {
-            let off = emit_i64(i64::try_from(idx).unwrap_or(0), block, prog_ctx, state, loc);
-            append_val(
-                block,
-                llvm::get_element_ptr_dynamic(raw, ptr, &[off], i8_ty, ptr_ty, loc),
-                prog_ctx.fallback_val,
-            )
-        };
-        let b = append_val(
-            block,
-            llvm::load(raw, b_ptr, i8_ty, loc, llvm::LoadStoreOptions::new()),
-            prog_ctx.fallback_val,
-        );
-        let nib = append_val(block, arith::andi(b, c15_i8, loc), prog_ctx.fallback_val);
-        let ge10 = append_val(
-            block,
-            arith::cmpi(raw, CmpiPredicate::Uge, nib, c10_i8, loc),
-            prog_ctx.fallback_val,
-        );
-        let sub10 = append_val(block, arith::subi(nib, c10_i8, loc), prog_ctx.fallback_val);
-        let dig8 = append_val(
-            block,
-            arith::select(ge10, sub10, nib, loc),
-            prog_ctx.fallback_val,
-        );
-        append_val(
-            block,
-            arith::extui(dig8, out_ty, loc),
-            prog_ctx.fallback_val,
-        )
-    };
-    let limbs: Vec<(Value<'ctx, 'b>, u8)> = (0..usize::from(byte_len))
-        .map(|idx| (decode_zoned_at(idx), 1))
-        .collect();
     let acc = emit_decimal_radix_tree_reduce(limbs, out_w, block, prog_ctx, state, loc);
     (acc, out_w)
+}
+
+/// Divides unsigned 128-bit `num` by `10^exp` (`0 <= exp <= 38`) using chained base-`2^32`
+/// 64-bit constant-divisor short-division stages (`<= 10^9`), returning `(quotient, remainder)`
+/// with zero 128-bit software `__udivti3` / `__umodti3` helper calls.
+///
+/// # Arguments
+///
+/// * `num` - Unsigned 128-bit dividend (`0..=u128::MAX`).
+/// * `exp` - Compile-time power-of-10 exponent (`0..=38`).
+#[must_use]
+pub const fn udiv_rem_u128_by_pow10_split64(num: u128, exp: u8) -> (u128, u128) {
+    if exp == 0 {
+        return (num, 0);
+    }
+    let mut hi = (num >> 64) as u64;
+    let mut lo = (num & 0xFFFF_FFFF_FFFF_FFFF) as u64;
+    let mut rem_exp = exp;
+    while rem_exp > 0 {
+        let step = if rem_exp > 9 { 9 } else { rem_exp };
+        rem_exp -= step;
+        let mut d = 1_u64;
+        let mut k = 0_u8;
+        while k < step {
+            d *= 10;
+            k += 1;
+        }
+        let q_hi = hi / d;
+        let r_hi = hi % d;
+        let mid = (r_hi << 32) | (lo >> 32);
+        let q_mid = mid / d;
+        let r_mid = mid % d;
+        let bot = (r_mid << 32) | (lo & 0xFFFF_FFFF);
+        let q_bot = bot / d;
+        hi = q_hi;
+        lo = (q_mid << 32) | q_bot;
+    }
+    let q = ((hi as u128) << 64) | (lo as u128);
+    let mut p10 = 1_u128;
+    let mut idx = 0_u8;
+    while idx < exp {
+        p10 = p10.wrapping_mul(10);
+        idx += 1;
+    }
+    let r = num.wrapping_sub(q.wrapping_mul(p10));
+    (q, r)
+}
+
+/// Performs one base-`2^32` 64-bit short-division stage dividing `(hi_64, lo_64)` by `10^step` (`1 <= step <= 9`).
+///
+/// # Arguments
+///
+/// * `limbs` - `(hi_64, lo_64)` unsigned 64-bit halves.
+/// * `step` - Current decimal exponent step (`1..=9`).
+/// * `consts` - `(c32_64, mask_lo32)` shift/mask constants.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_split64_div_pow10_step<'ctx, 'b, 'e: 'b>(
+    limbs: (Value<'ctx, 'b>, Value<'ctx, 'b>),
+    step: u8,
+    consts: (Value<'ctx, 'b>, Value<'ctx, 'b>),
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> (Value<'ctx, 'b>, Value<'ctx, 'b>) {
+    let (hi_64, lo_64) = limbs;
+    let (c32_64, mask_lo32) = consts;
+    let pow_step = 10_u64.pow(u32::from(step));
+    let divisor_val = emit_i64(
+        i64::try_from(pow_step).unwrap_or(1),
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
+    let q_hi = append_val(
+        block,
+        arith::divui(hi_64, divisor_val, loc),
+        prog_ctx.fallback_val,
+    );
+    let r_hi = append_val(
+        block,
+        arith::remui(hi_64, divisor_val, loc),
+        prog_ctx.fallback_val,
+    );
+    let r_hi_sh = append_val(block, arith::shli(r_hi, c32_64, loc), prog_ctx.fallback_val);
+    let lo_hi32 = append_val(
+        block,
+        arith::shrui(lo_64, c32_64, loc),
+        prog_ctx.fallback_val,
+    );
+    let mid = append_val(
+        block,
+        arith::ori(r_hi_sh, lo_hi32, loc),
+        prog_ctx.fallback_val,
+    );
+    let q_mid = append_val(
+        block,
+        arith::divui(mid, divisor_val, loc),
+        prog_ctx.fallback_val,
+    );
+    let r_mid = append_val(
+        block,
+        arith::remui(mid, divisor_val, loc),
+        prog_ctx.fallback_val,
+    );
+    let r_mid_sh = append_val(
+        block,
+        arith::shli(r_mid, c32_64, loc),
+        prog_ctx.fallback_val,
+    );
+    let lo_lo32 = append_val(
+        block,
+        arith::andi(lo_64, mask_lo32, loc),
+        prog_ctx.fallback_val,
+    );
+    let bot = append_val(
+        block,
+        arith::ori(r_mid_sh, lo_lo32, loc),
+        prog_ctx.fallback_val,
+    );
+    let q_bot = append_val(
+        block,
+        arith::divui(bot, divisor_val, loc),
+        prog_ctx.fallback_val,
+    );
+    let q_mid_sh = append_val(
+        block,
+        arith::shli(q_mid, c32_64, loc),
+        prog_ctx.fallback_val,
+    );
+    let next_lo = append_val(
+        block,
+        arith::ori(q_mid_sh, q_bot, loc),
+        prog_ctx.fallback_val,
+    );
+    (q_hi, next_lo)
+}
+
+/// Emits `(num_128 / 10^exp, num_128 % 10^exp)` for unsigned `i128` `num_128` (`1 <= exp <= 38`)
+/// using chained 64-bit constant-divisor short-division stages so WebAssembly lowers every step
+/// to native `i64` magic-multiply arithmetic with zero `__udivti3` / `__umodti3` libcalls.
+///
+/// # Arguments
+///
+/// * `num_128` - Unsigned `i128` dividend SSA value.
+/// * `exp` - Compile-time power-of-10 exponent (`1..=38`).
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_udiv_rem_u128_by_pow10<'ctx, 'b, 'e: 'b>(
+    num_128: Value<'ctx, 'b>,
+    exp: u8,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> (Value<'ctx, 'b>, Value<'ctx, 'b>) {
+    let raw = state.ctx.raw();
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let i128_ty: Type<'ctx> = IntegerType::new(raw, 128).into();
+    let c64_128 = emit_uint256_const(
+        Uint256::from_u64(64),
+        FastNumericWidth::Bits128,
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
+    let hi_shifted = append_val(
+        block,
+        arith::shrui(num_128, c64_128, loc),
+        prog_ctx.fallback_val,
+    );
+    let mut hi_64 = append_val(
+        block,
+        arith::trunci(hi_shifted, i64_ty, loc),
+        prog_ctx.fallback_val,
+    );
+    let mut lo_64 = append_val(
+        block,
+        arith::trunci(num_128, i64_ty, loc),
+        prog_ctx.fallback_val,
+    );
+    let consts = (
+        emit_i64(32, block, prog_ctx, state, loc),
+        emit_i64(0xFFFF_FFFF, block, prog_ctx, state, loc),
+    );
+
+    let mut rem_exp = exp;
+    while rem_exp > 0 {
+        let step = rem_exp.min(9);
+        rem_exp -= step;
+        (hi_64, lo_64) =
+            emit_split64_div_pow10_step((hi_64, lo_64), step, consts, block, prog_ctx, state, loc);
+    }
+
+    let hi_128 = append_val(
+        block,
+        arith::extui(hi_64, i128_ty, loc),
+        prog_ctx.fallback_val,
+    );
+    let lo_128 = append_val(
+        block,
+        arith::extui(lo_64, i128_ty, loc),
+        prog_ctx.fallback_val,
+    );
+    let hi_pos = append_val(
+        block,
+        arith::shli(hi_128, c64_128, loc),
+        prog_ctx.fallback_val,
+    );
+    let q_128 = append_val(
+        block,
+        arith::ori(hi_pos, lo_128, loc),
+        prog_ctx.fallback_val,
+    );
+    let den_128 = emit_pow10_const(exp, FastNumericWidth::Bits128, block, prog_ctx, state, loc);
+    let prod_128 = append_val(
+        block,
+        arith::muli(q_128, den_128, loc),
+        prog_ctx.fallback_val,
+    );
+    let r_128 = append_val(
+        block,
+        arith::subi(num_128, prod_128, loc),
+        prog_ctx.fallback_val,
+    );
+    (q_128, r_128)
 }
 
 /// Extracts `digits` (`1..=37`) decimal `i8` nibbles (`0..=9`, ordered most-significant to least-significant)
@@ -1747,9 +2451,8 @@ fn emit_extract_decimal_digits_i8<'ctx, 'b, 'e: 'b>(
             }
         } else {
             rem_count -= 18;
-            let p18 = emit_pow10_const(18, mag_width, block, prog_ctx, state, loc);
-            let lo = append_val(block, arith::remui(cur, p18, loc), prog_ctx.fallback_val);
-            cur = append_val(block, arith::divui(cur, p18, loc), prog_ctx.fallback_val);
+            let (q_next, lo) = emit_udiv_rem_u128_by_pow10(cur, 18, block, prog_ctx, state, loc);
+            cur = q_next;
             append_val(block, arith::trunci(lo, i64_ty, loc), prog_ctx.fallback_val)
         };
         for idx in 0..chunk_len {
@@ -1773,6 +2476,112 @@ fn emit_extract_decimal_digits_i8<'ctx, 'b, 'e: 'b>(
     rev_digits
 }
 
+/// Stores a slice of `i8` SSA byte values to `dst_ptr`, coalescing `16`-byte (`vector<16xi8>`)
+/// and `8`-byte (`vector<8xi8>`) runs into single unaligned SIMD stores (`v128.store` on WASM `simd128`).
+///
+/// # Arguments
+///
+/// * `bytes` - Ordered `i8` SSA byte values to write starting at `dst_ptr`.
+/// * `dst_ptr` - Base destination pointer (`!llvm.ptr`).
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_store_bytes_simd<'ctx, 'b, 'e: 'b>(
+    bytes: &[Value<'ctx, 'b>],
+    dst_ptr: Value<'ctx, 'b>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) {
+    let raw = state.ctx.raw();
+    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
+    let i32_ty: Type<'ctx> = IntegerType::new(raw, 32).into();
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let ptr_ty = llvm_ptr_type(state.ctx);
+    let mut cur_off = 0_usize;
+
+    let store_vec_chunk = |chunk: &[Value<'ctx, 'b>], off_bytes: usize, vec_spec: &str| {
+        let vec_ty = Type::parse(raw, vec_spec).unwrap_or(i64_ty);
+        let undef_op = OperationBuilder::new("llvm.mlir.undef", loc)
+            .add_results(&[vec_ty])
+            .build()
+            .unwrap_or(llvm::unreachable(loc));
+        let mut acc_vec = append_val(block, undef_op, prog_ctx.fallback_val);
+        for (lane, &b_val) in chunk.iter().enumerate() {
+            let idx_v = append_val(
+                block,
+                arith::constant(
+                    raw,
+                    IntegerAttribute::new(i32_ty, i64::try_from(lane).unwrap_or(0)).into(),
+                    loc,
+                ),
+                prog_ctx.fallback_val,
+            );
+            let ins_op = OperationBuilder::new("llvm.insertelement", loc)
+                .add_operands(&[acc_vec, b_val, idx_v])
+                .add_results(&[vec_ty])
+                .build()
+                .unwrap_or(llvm::unreachable(loc));
+            acc_vec = append_val(block, ins_op, prog_ctx.fallback_val);
+        }
+        let c_ptr = if off_bytes == 0 {
+            dst_ptr
+        } else {
+            let off_v = emit_i64(
+                i64::try_from(off_bytes).unwrap_or(0),
+                block,
+                prog_ctx,
+                state,
+                loc,
+            );
+            append_val(
+                block,
+                llvm::get_element_ptr_dynamic(raw, dst_ptr, &[off_v], i8_ty, ptr_ty, loc),
+                prog_ctx.fallback_val,
+            )
+        };
+        let opts = llvm::LoadStoreOptions::new().align(Some(IntegerAttribute::new(i64_ty, 1)));
+        let _ = block.append_operation(llvm::store(raw, acc_vec, c_ptr, loc, opts));
+    };
+
+    while let Some(chunk16) = bytes.get(cur_off..cur_off + 16) {
+        store_vec_chunk(chunk16, cur_off, "vector<16xi8>");
+        cur_off += 16;
+    }
+    if let Some(chunk8) = bytes.get(cur_off..cur_off + 8) {
+        store_vec_chunk(chunk8, cur_off, "vector<8xi8>");
+        cur_off += 8;
+    }
+    for (rel_idx, &b_val) in bytes.get(cur_off..).unwrap_or(&[]).iter().enumerate() {
+        let byte_idx = cur_off + rel_idx;
+        let b_ptr = if byte_idx == 0 {
+            dst_ptr
+        } else {
+            let off = emit_i64(
+                i64::try_from(byte_idx).unwrap_or(0),
+                block,
+                prog_ctx,
+                state,
+                loc,
+            );
+            append_val(
+                block,
+                llvm::get_element_ptr_dynamic(raw, dst_ptr, &[off], i8_ty, ptr_ty, loc),
+                prog_ctx.fallback_val,
+            )
+        };
+        let _ = block.append_operation(llvm::store(
+            raw,
+            b_val,
+            b_ptr,
+            loc,
+            llvm::LoadStoreOptions::new(),
+        ));
+    }
+}
+///
 /// Packs `digits` `i8` nibbles + `is_neg` into `COMP-3` / `PACKED-DECIMAL` / `COMP-6` destination bytes at `dst_ptr`.
 ///
 /// # Arguments
@@ -1801,7 +2610,6 @@ fn emit_pack_nibbles_to_comp3<'ctx, 'b, 'e: 'b>(
 ) {
     let raw = state.ctx.raw();
     let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
-    let ptr_ty = llvm_ptr_type(state.ctx);
     let z8 = append_val(
         block,
         arith::constant(raw, IntegerAttribute::new(i8_ty, 0).into(), loc),
@@ -1857,33 +2665,14 @@ fn emit_pack_nibbles_to_comp3<'ctx, 'b, 'e: 'b>(
         }
     }
 
-    for (byte_idx, &[hi, lo]) in all_nibbles.as_chunks::<2>().0.iter().enumerate() {
+    let pairs = all_nibbles.as_chunks::<2>().0;
+    let mut packed_bytes = Vec::with_capacity(pairs.len());
+    for &[hi, lo] in pairs {
         let hi_sh = append_val(block, arith::shli(hi, c4_8, loc), prog_ctx.fallback_val);
         let packed_b = append_val(block, arith::ori(hi_sh, lo, loc), prog_ctx.fallback_val);
-        let b_ptr = if byte_idx == 0 {
-            dst_ptr
-        } else {
-            let off = emit_i64(
-                i64::try_from(byte_idx).unwrap_or(0),
-                block,
-                prog_ctx,
-                state,
-                loc,
-            );
-            append_val(
-                block,
-                llvm::get_element_ptr_dynamic(raw, dst_ptr, &[off], i8_ty, ptr_ty, loc),
-                prog_ctx.fallback_val,
-            )
-        };
-        let _ = block.append_operation(llvm::store(
-            raw,
-            packed_b,
-            b_ptr,
-            loc,
-            llvm::LoadStoreOptions::new(),
-        ));
+        packed_bytes.push(packed_b);
     }
+    emit_store_bytes_simd(&packed_bytes, dst_ptr, block, prog_ctx, state, loc);
 }
 
 /// Packs `digits` `i8` nibbles (`0..=9`) as ASCII `'0'..'9'` bytes into `dst_ptr`.
@@ -1906,7 +2695,6 @@ fn emit_pack_nibbles_to_unsigned_zoned_ascii<'ctx, 'b, 'e: 'b>(
 ) {
     let raw = state.ctx.raw();
     let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
-    let ptr_ty = llvm_ptr_type(state.ctx);
     let zero_asc = append_val(
         block,
         arith::constant(
@@ -1916,37 +2704,17 @@ fn emit_pack_nibbles_to_unsigned_zoned_ascii<'ctx, 'b, 'e: 'b>(
         ),
         prog_ctx.fallback_val,
     );
-
-    for (byte_idx, &nib) in nibbles_msb.iter().enumerate() {
-        let asc_b = append_val(
-            block,
-            arith::addi(nib, zero_asc, loc),
-            prog_ctx.fallback_val,
-        );
-        let b_ptr = if byte_idx == 0 {
-            dst_ptr
-        } else {
-            let off = emit_i64(
-                i64::try_from(byte_idx).unwrap_or(0),
-                block,
-                prog_ctx,
-                state,
-                loc,
-            );
+    let asc_bytes: Vec<Value<'ctx, 'b>> = nibbles_msb
+        .iter()
+        .map(|&nib| {
             append_val(
                 block,
-                llvm::get_element_ptr_dynamic(raw, dst_ptr, &[off], i8_ty, ptr_ty, loc),
+                arith::addi(nib, zero_asc, loc),
                 prog_ctx.fallback_val,
             )
-        };
-        let _ = block.append_operation(llvm::store(
-            raw,
-            asc_b,
-            b_ptr,
-            loc,
-            llvm::LoadStoreOptions::new(),
-        ));
-    }
+        })
+        .collect();
+    emit_store_bytes_simd(&asc_bytes, dst_ptr, block, prog_ctx, state, loc);
 }
 
 /// Loads one byte at `ptr + byte_idx`.
@@ -2341,26 +3109,62 @@ pub(crate) fn emit_unpack_zoned_display<'ctx, 'b, 'e: 'b>(
     let last_idx = d_cnt - 1;
     let digit_base = usize::from(sign == NumericSignSpec::SeparateLeading);
     let mut limbs = Vec::with_capacity(d_cnt);
-    for d_pos in 0..d_cnt {
-        let byte_idx = digit_base + d_pos;
-        let limb = match sign {
-            NumericSignSpec::EmbeddedLeading if d_pos == 0 => {
-                let (dig, neg) = emit_decode_overpunch_limb(
-                    ptr, byte_idx, dialect, out_w, block, prog_ctx, state, loc,
-                );
-                raw_is_neg = neg;
-                dig
-            }
-            NumericSignSpec::EmbeddedTrailing if d_pos == last_idx => {
-                let (dig, neg) = emit_decode_overpunch_limb(
-                    ptr, byte_idx, dialect, out_w, block, prog_ctx, state, loc,
-                );
-                raw_is_neg = neg;
-                dig
-            }
-            _ => emit_load_plain_zoned_limb(ptr, byte_idx, out_w, block, prog_ctx, state, loc),
-        };
-        limbs.push((limb, 1));
+    match sign {
+        NumericSignSpec::EmbeddedLeading => {
+            let (dig, neg) = emit_decode_overpunch_limb(
+                ptr, digit_base, dialect, out_w, block, prog_ctx, state, loc,
+            );
+            raw_is_neg = neg;
+            limbs.push((dig, 1));
+            append_plain_zoned_limbs_simd(
+                ptr,
+                (digit_base + 1, d_cnt.saturating_sub(1)),
+                out_w,
+                &mut limbs,
+                block,
+                prog_ctx,
+                state,
+                loc,
+            );
+        }
+        NumericSignSpec::EmbeddedTrailing => {
+            append_plain_zoned_limbs_simd(
+                ptr,
+                (digit_base, d_cnt.saturating_sub(1)),
+                out_w,
+                &mut limbs,
+                block,
+                prog_ctx,
+                state,
+                loc,
+            );
+            let (dig, neg) = emit_decode_overpunch_limb(
+                ptr,
+                digit_base + last_idx,
+                dialect,
+                out_w,
+                block,
+                prog_ctx,
+                state,
+                loc,
+            );
+            raw_is_neg = neg;
+            limbs.push((dig, 1));
+        }
+        NumericSignSpec::Unsigned
+        | NumericSignSpec::SeparateLeading
+        | NumericSignSpec::SeparateTrailing => {
+            append_plain_zoned_limbs_simd(
+                ptr,
+                (digit_base, d_cnt),
+                out_w,
+                &mut limbs,
+                block,
+                prog_ctx,
+                state,
+                loc,
+            );
+        }
     }
     if matches!(
         sign,
@@ -2375,14 +3179,47 @@ pub(crate) fn emit_unpack_zoned_display<'ctx, 'b, 'e: 'b>(
             emit_decode_separate_sign_bit(ptr, sign_idx, dialect, block, prog_ctx, state, loc);
     }
     let mag = emit_decimal_radix_tree_reduce(limbs, out_w, block, prog_ctx, state, loc);
-    let zero_w = emit_uint256_const(Uint256::ZERO, out_w, block, prog_ctx, state, loc);
-    let neg_mag = append_val(block, arith::subi(zero_w, mag, loc), prog_ctx.fallback_val);
-    let signed_val = append_val(
+    let signed_val =
+        emit_branchless_xor_sub_negate(mag, raw_is_neg, out_w, block, prog_ctx, state, loc);
+    (signed_val, raw_is_neg, out_w)
+}
+
+/// Negates `mag` when `is_neg` (`i1`) is `1` via branchless `(mag ^ sign_mask) - sign_mask`.
+///
+/// # Arguments
+///
+/// * `mag` - Unsigned magnitude SSA value.
+/// * `is_neg` - `i1` negative sign indicator.
+/// * `width` - Integer width of `mag`.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_branchless_xor_sub_negate<'ctx, 'b, 'e: 'b>(
+    mag: Value<'ctx, 'b>,
+    is_neg: Value<'ctx, 'b>,
+    width: FastNumericWidth,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'b> {
+    let out_ty: Type<'ctx> = IntegerType::new(state.ctx.raw(), width.bit_width()).into();
+    let sign_mask = append_val(
         block,
-        arith::select(raw_is_neg, neg_mag, mag, loc),
+        arith::extsi(is_neg, out_ty, loc),
         prog_ctx.fallback_val,
     );
-    (signed_val, raw_is_neg, out_w)
+    let xored = append_val(
+        block,
+        arith::xori(mag, sign_mask, loc),
+        prog_ctx.fallback_val,
+    );
+    append_val(
+        block,
+        arith::subi(xored, sign_mask, loc),
+        prog_ctx.fallback_val,
+    )
 }
 
 /// Branchlessly encodes one digit nibble `nib` (`0..=9`) plus `pack_neg` (`i1`) into an overpunched `i8` byte.
@@ -2514,7 +3351,6 @@ fn emit_pack_nibbles_to_zoned_display<'ctx, 'b, 'e: 'b>(
 ) {
     let raw = state.ctx.raw();
     let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
-    let ptr_ty = llvm_ptr_type(state.ctx);
     let zero_u8 = dialect.zero_digit_byte();
     let zero_ch = append_val(
         block,
@@ -2572,32 +3408,7 @@ fn emit_pack_nibbles_to_zoned_display<'ctx, 'b, 'e: 'b>(
     if sign == NumericSignSpec::SeparateTrailing {
         out_bytes.push(make_sep_sign());
     }
-
-    for (byte_idx, &b_val) in out_bytes.iter().enumerate() {
-        let b_ptr = if byte_idx == 0 {
-            dst_ptr
-        } else {
-            let off = emit_i64(
-                i64::try_from(byte_idx).unwrap_or(0),
-                block,
-                prog_ctx,
-                state,
-                loc,
-            );
-            append_val(
-                block,
-                llvm::get_element_ptr_dynamic(raw, dst_ptr, &[off], i8_ty, ptr_ty, loc),
-                prog_ctx.fallback_val,
-            )
-        };
-        let _ = block.append_operation(llvm::store(
-            raw,
-            b_val,
-            b_ptr,
-            loc,
-            llvm::LoadStoreOptions::new(),
-        ));
-    }
+    emit_store_bytes_simd(&out_bytes, dst_ptr, block, prog_ctx, state, loc);
 }
 
 /// Evaluates a [`FastDecimalExpr`] into a signed SSA integer at `target_width` (`i64`, `i128`, or `i256`).
@@ -3169,8 +3980,11 @@ fn eval_and_round_plan_rhs<'ctx, 'b, 'e: 'b>(
                 core::cmp::Ordering::Less => {
                     let drop = u8::try_from(-diff).unwrap_or(0);
                     let den = emit_pow10_const(drop, w, block, prog_ctx, state, loc);
-                    let (q_mag, r_mag) =
-                        emit_unsigned_div_rem(mag, den, w, block, prog_ctx, state, loc);
+                    let (q_mag, r_mag) = if w == FastNumericWidth::Bits128 {
+                        emit_udiv_rem_u128_by_pow10(mag, drop, block, prog_ctx, state, loc)
+                    } else {
+                        emit_unsigned_div_rem(mag, den, w, block, prog_ctx, state, loc)
+                    };
                     let (rounded, proh) = emit_apply_iso_rounding(
                         (q_mag, r_mag, den),
                         is_neg,
@@ -3459,11 +4273,15 @@ fn check_and_wrap_store_value<'ctx, 'b, 'e: 'b>(
         arith::cmpi(raw, CmpiPredicate::Uge, rounded_mag, cap_eval, loc),
         prog_ctx.fallback_val,
     );
-    let wrapped_eval = append_val(
-        block,
-        arith::remui(rounded_mag, cap_eval, loc),
-        prog_ctx.fallback_val,
-    );
+    let wrapped_eval = if eval_w == FastNumericWidth::Bits128 {
+        emit_udiv_rem_u128_by_pow10(rounded_mag, dst_digits, block, prog_ctx, state, loc).1
+    } else {
+        append_val(
+            block,
+            arith::remui(rounded_mag, cap_eval, loc),
+            prog_ctx.fallback_val,
+        )
+    };
     let mag_store = if eval_w == store_w {
         wrapped_eval
     } else {

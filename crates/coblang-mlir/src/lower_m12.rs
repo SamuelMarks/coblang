@@ -1150,7 +1150,10 @@ fn eval_udf_call_raw<'ctx, 'b, 'e: 'b>(
     let i32_ty: Type<'ctx> = IntegerType::new(raw, 32).into();
     let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
 
-    let ret_bytes_u32 = call.return_ty.static_byte_size().max(1);
+    let ret_bytes_u32 = call
+        .return_ty
+        .static_byte_size_for_target(state.pointer_width)
+        .max(1);
     let ret_len_v = emit_i64(i64::from(ret_bytes_u32), block, prog_ctx, state, loc);
     let ret_buf = append_val(
         prog_ctx.entry_block,
@@ -1259,7 +1262,11 @@ fn eval_udf_call_raw<'ctx, 'b, 'e: 'b>(
             (m12_arg, formal_ty_opt)
             && !matches!(e, HirExpr::Place(_))
         {
-            let f_bytes = i64::from(formal_ty.static_byte_size().max(1));
+            let f_bytes = i64::from(
+                formal_ty
+                    .static_byte_size_for_target(state.pointer_width)
+                    .max(1),
+            );
             let f_len_v = emit_i64(f_bytes, block, prog_ctx, state, loc);
             let tmp_buf = append_val(
                 prog_ctx.entry_block,

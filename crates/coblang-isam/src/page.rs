@@ -2445,6 +2445,160 @@ impl PageIo for MemoryPageIo {
     }
 }
 
+/// [`PageIo`] implementation backed by a virtual file path inside [`coblang_fileio::MemoryVfs`].
+#[derive(Debug, Clone)]
+pub struct VfsPageIo {
+    /// Shared virtual file system store.
+    vfs: coblang_fileio::MemoryVfs,
+    /// Target virtual file path.
+    path: std::path::PathBuf,
+    /// Diagnostic path label.
+    path_label: String,
+    /// Whether write operations are permitted on this handle.
+    writable: DiskAccessPerm,
+}
+
+impl VfsPageIo {
+    /// Opens an existing `COBLISAM` virtual file in `vfs` with `writable` permissions.
+    ///
+    /// # Arguments
+    ///
+    /// * `vfs` - Shared [`coblang_fileio::MemoryVfs`].
+    /// * `path` - Virtual file path.
+    /// * `writable` - Read-only vs read-write permission selector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::Io`] (`NotFound`) if `path` does not exist in `vfs`.
+    pub fn open_existing(
+        vfs: coblang_fileio::MemoryVfs,
+        path: &Path,
+        writable: DiskAccessPerm,
+    ) -> Result<Self> {
+        use coblang_fileio::VirtualFsBackend as _;
+
+        if !vfs.file_exists(path) {
+            return Err(CoblangError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("virtual ISAM file not found: `{}`", path.display()),
+            )));
+        }
+        Ok(Self {
+            vfs,
+            path: path.to_path_buf(),
+            path_label: path.display().to_string(),
+            writable,
+        })
+    }
+
+    /// Creates or truncates a `COBLISAM` virtual file in `vfs` to zero pages with read-write permissions.
+    ///
+    /// # Arguments
+    ///
+    /// * `vfs` - Shared [`coblang_fileio::MemoryVfs`].
+    /// * `path` - Virtual file path.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`CoblangError`] from [`coblang_fileio::VirtualFsBackend::truncate_file`].
+    pub fn create_truncated(vfs: coblang_fileio::MemoryVfs, path: &Path) -> Result<Self> {
+        use coblang_fileio::VirtualFsBackend as _;
+
+        vfs.truncate_file(path, 0)?;
+        Ok(Self {
+            vfs,
+            path: path.to_path_buf(),
+            path_label: path.display().to_string(),
+            writable: DiskAccessPerm::ReadWrite,
+        })
+    }
+
+    /// Computes the byte offset `page_id * 4096` with overflow protection.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_id` - Target page identifier.
+    fn byte_offset(&self, page_id: PageId) -> Result<u64> {
+        page_id
+            .as_u64()
+            .checked_mul(PAGE_SIZE as u64)
+            .ok_or_else(|| CoblangError::IsamStorage {
+                path: self.path_label.clone(),
+                page_id: page_id.as_u64(),
+                message: String::from("VFS page byte offset overflows u64"),
+            })
+    }
+}
+
+impl PageIo for VfsPageIo {
+    /// Returns the virtual path label.
+    fn path_label(&self) -> &str {
+        &self.path_label
+    }
+
+    /// Computes the number of 4096-byte pages stored at `self.path` in [`coblang_fileio::MemoryVfs`].
+    fn page_count(&mut self) -> Result<u64> {
+        use coblang_fileio::VirtualFsBackend as _;
+
+        let byte_len = self.vfs.file_len(&self.path).ok_or_else(|| {
+            CoblangError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("virtual ISAM file missing: `{}`", self.path_label),
+            ))
+        })?;
+        if byte_len % (PAGE_SIZE as u64) != 0 {
+            return Err(CoblangError::IsamStorage {
+                path: self.path_label.clone(),
+                page_id: byte_len / (PAGE_SIZE as u64),
+                message: format!(
+                    "VFS file byte length {byte_len} is not a multiple of {PAGE_SIZE}"
+                ),
+            });
+        }
+        Ok(byte_len / (PAGE_SIZE as u64))
+    }
+
+    /// Reads an exact 4096-byte page at `page_id` from [`coblang_fileio::MemoryVfs`].
+    ///
+    /// # Arguments
+    ///
+    /// * `page_id` - Zero-based target page identifier.
+    /// * `buf` - Destination 4096-byte buffer.
+    fn read_raw_page(&mut self, page_id: PageId, buf: &mut [u8; PAGE_SIZE]) -> Result<()> {
+        use coblang_fileio::VirtualFsBackend as _;
+
+        let offset = self.byte_offset(page_id)?;
+        let n = self.vfs.read_at(&self.path, offset, buf)?;
+        if n != PAGE_SIZE {
+            return Err(CoblangError::IsamStorage {
+                path: self.path_label.clone(),
+                page_id: page_id.as_u64(),
+                message: format!("short VFS page read ({n} of {PAGE_SIZE} bytes)"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Writes an exact 4096-byte page `buf` at `page_id` into [`coblang_fileio::MemoryVfs`].
+    ///
+    /// # Arguments
+    ///
+    /// * `page_id` - Zero-based target page identifier.
+    /// * `buf` - Source 4096-byte buffer.
+    fn write_raw_page(&mut self, page_id: PageId, buf: &[u8; PAGE_SIZE]) -> Result<()> {
+        use coblang_fileio::VirtualFsBackend as _;
+
+        if self.writable == DiskAccessPerm::ReadOnly {
+            return Err(CoblangError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "VFS ISAM handle opened read-only",
+            )));
+        }
+        let offset = self.byte_offset(page_id)?;
+        self.vfs.write_at(&self.path, offset, buf)
+    }
+}
+
 /// Bounded clean-page capacity (`0` disables caching; `256` = `1 MiB` default) for [`CleanPageLruCache`].
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

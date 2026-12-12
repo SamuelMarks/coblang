@@ -40,11 +40,21 @@ pub struct ResolvedItemStorage {
 /// Threshold (`64 KiB`) above which root `01`/`77` buffers use `.bss` `zeroinitializer` + startup `InitExec`.
 const MAX_INLINE_INIT_IMAGE_BYTES: u32 = 65_536;
 
+/// Threshold (`1 KiB`) above which uniform-byte direct `01`/`77` buffers use `.bss` `zeroinitializer` + `llvm.intr.memset` (`memory.fill` on WASM).
+pub const MIN_UNIFORM_FILL_BSS_BYTES: u32 = 1_024;
+
 /// Compile-time vs startup-`.bss` initialization strategy for a [`RootStorageRecord`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RootInitStrategy {
-    /// Inline `.data` byte image (`<= 64 KiB`).
+    /// Inline `.data` byte image (`<= 64 KiB`, or `<= 1 KiB` when uniform).
     StaticImage(Vec<u8>),
+    /// Zero-initialized `.bss` array (`byte_size > 1 KiB`) filled with a single uniform `fill_byte` via `llvm.intr.memset`.
+    UniformFillBss {
+        /// Full root storage byte size.
+        byte_size: u32,
+        /// Uniform initialization byte (`0x00`, `0x20` `SPACES`, `0x30` `'0'`, etc.).
+        fill_byte: u8,
+    },
     /// Zero-initialized `.bss` array (`byte_size > 64 KiB`) initialized once at program entry via `plan_bytes`.
     DeferredBss {
         /// Full root storage byte size.
@@ -55,12 +65,12 @@ pub enum RootInitStrategy {
 }
 
 impl RootInitStrategy {
-    /// Returns the inline byte slice for [`Self::StaticImage`], or `&[]` for [`Self::DeferredBss`].
+    /// Returns the inline byte slice for [`Self::StaticImage`], or `&[]` for `.bss`-backed strategies.
     #[must_use]
     pub fn static_image_slice(&self) -> &[u8] {
         match self {
             Self::StaticImage(bytes) => bytes.as_slice(),
-            Self::DeferredBss { .. } => &[],
+            Self::UniformFillBss { .. } | Self::DeferredBss { .. } => &[],
         }
     }
 }
@@ -137,6 +147,43 @@ pub const fn make_runtime_field_spec(ty: HirType, fmt: HirProgramFormatting) -> 
         },
         packed_sign_rule,
     }
+}
+
+/// Resolves the single-element storage byte size of `item`, honoring `4`-byte `ILP32` (`wasm32-*`)
+/// vs `8`-byte `LP64`/`LLP64` sizing on `Pointer`, `ProgramPointer`, `Index`, and `ObjectRef` items.
+///
+/// # Arguments
+///
+/// * `item` - Resolved [`HirDataItem`].
+#[must_use]
+pub fn resolved_item_elem_byte_size(item: &HirDataItem) -> u32 {
+    if matches!(
+        item.ty,
+        HirType::Pointer | HirType::ProgramPointer | HirType::Index | HirType::ObjectRef { .. }
+    ) {
+        let stride = item
+            .dimensions
+            .last()
+            .map_or(item.total_byte_size, |d| d.element_byte_stride);
+        return if stride == 4 { 4 } else { 8 };
+    }
+    item.ty.static_byte_size().max(1)
+}
+
+/// Returns the required ABI byte alignment (`1..=16`) for a resolved [`HirDataItem`].
+///
+/// # Arguments
+///
+/// * `item` - Resolved [`HirDataItem`].
+#[must_use]
+fn required_item_alignment(item: &HirDataItem) -> u32 {
+    if matches!(
+        item.ty,
+        HirType::Pointer | HirType::ProgramPointer | HirType::Index | HirType::ObjectRef { .. }
+    ) {
+        return resolved_item_elem_byte_size(item);
+    }
+    required_type_alignment(&item.ty)
 }
 
 /// Returns the required ABI byte alignment (`1..=16`) for any [`HirType`].
@@ -257,7 +304,7 @@ pub fn build_program_storage_plan_with_owners(
         {
             continue;
         }
-        let align = required_type_alignment(&item.ty);
+        let align = required_item_alignment(item);
 
         let root_id = resolve_primary_root_id(item, &prog.data_items);
         let root_sec = prog
@@ -276,7 +323,7 @@ pub fn build_program_storage_plan_with_owners(
             }
             _ => format!("__cobol_ws_{prog_sym}_{}", root_id.as_u32()),
         };
-        let elem_len = item.ty.static_byte_size().max(1);
+        let elem_len = resolved_item_elem_byte_size(item);
         let item_off = item.byte_offset.as_u32();
         let fd_min_root_len = match root_sec {
             HirStorageSection::FileSection(fc_id) => prog
@@ -573,6 +620,20 @@ fn allocate_blank_root_images(
             RootBackingKind::DirectBuffer | RootBackingKind::IndirectBasePointer
         ) && root.byte_size > MAX_INLINE_INIT_IMAGE_BYTES
         {
+            if root.backing == RootBackingKind::DirectBuffer
+                && let Some(fill_byte) = try_classify_large_uniform_root_fill(
+                    root.root_id,
+                    root.byte_size,
+                    prog,
+                    interner,
+                )?
+            {
+                root.init = RootInitStrategy::UniformFillBss {
+                    byte_size: root.byte_size,
+                    fill_byte,
+                };
+                continue;
+            }
             let plan_bytes =
                 build_root_startup_init_plan(root.root_id, root.backing, prog, interner)?;
             root.init = RootInitStrategy::DeferredBss {
@@ -662,7 +723,129 @@ fn populate_initial_root_images(
             |slice| encode_const_for_program(val, slice, &loc.field_spec.desc, prog, interner),
         )?;
     }
+    promote_uniform_static_images_to_bss(plan);
     Ok(())
+}
+
+/// Converts any [`RootBackingKind::DirectBuffer`] [`RootInitStrategy::StaticImage`] exceeding
+/// [`MIN_UNIFORM_FILL_BSS_BYTES`] whose bytes are 100% identical into [`RootInitStrategy::UniformFillBss`].
+///
+/// # Arguments
+///
+/// * `plan` - Mutable [`ProgramStoragePlan`] updated in place.
+fn promote_uniform_static_images_to_bss(plan: &mut ProgramStoragePlan) {
+    let min_len = MIN_UNIFORM_FILL_BSS_BYTES as usize;
+    for root in &mut plan.roots {
+        if root.backing != RootBackingKind::DirectBuffer {
+            continue;
+        }
+        let uniform_opt = match &root.init {
+            RootInitStrategy::StaticImage(bytes) if bytes.len() > min_len => bytes
+                .first()
+                .copied()
+                .filter(|&b0| coblang_pic::is_all_byte_16(bytes, b0)),
+            _ => None,
+        };
+        if let Some(fill_byte) = uniform_opt {
+            root.init = RootInitStrategy::UniformFillBss {
+                byte_size: root.byte_size,
+                fill_byte,
+            };
+        }
+    }
+}
+
+/// Checks in $O(\text{items})$ time whether a `> 64 KiB` direct root (`root_id`) initializes every byte
+/// in `0..root_byte_size` to a single uniform byte (e.g., `01 WS-TBL. 05 R OCCURS 50000 PIC X(80) VALUE SPACES.`),
+/// avoiding materializing tens of thousands of `RuntimeInitEntry` descriptors in `.rodata`.
+///
+/// # Arguments
+///
+/// * `root_id` - Primary root `DataItemId`.
+/// * `root_byte_size` - Total byte size of the root allocation.
+/// * `prog` - Source [`HirProgram`].
+/// * `interner` - Symbol interner.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if encoding an item's `VALUE` clause fails.
+fn try_classify_large_uniform_root_fill(
+    root_id: DataItemId,
+    root_byte_size: u32,
+    prog: &HirProgram,
+    interner: &SymbolInterner,
+) -> Result<Option<u8>> {
+    let ws_fill = prog.formatting.default_byte.unwrap_or(0);
+    let mut uniform_byte: Option<u8> = None;
+    let mut covered_bytes: u64 = 0;
+
+    for item in &prog.data_items {
+        if matches!(
+            item.level,
+            LevelNumber::Condition88 | LevelNumber::Constant78 | LevelNumber::Renames66
+        ) || resolve_primary_root_id(item, &prog.data_items) != root_id
+        {
+            continue;
+        }
+        if item.redefines.is_some() || prog.table_init_values.contains_key(&item.id) {
+            return Ok(None);
+        }
+        if matches!(item.ty, HirType::Group { .. }) {
+            if item.initial_value.is_some() {
+                return Ok(None);
+            }
+            continue;
+        }
+        let elem_len = resolved_item_elem_byte_size(item);
+        if elem_len > MAX_INLINE_INIT_IMAGE_BYTES {
+            if item.initial_value.is_some()
+                && !matches!(
+                    item.initial_value,
+                    Some(HirConstValue::Figurative(coblang_hir::HirFigurative::Space))
+                )
+            {
+                return Ok(None);
+            }
+            let spec = make_runtime_field_spec(item.ty.clone(), prog.formatting);
+            if !matches!(
+                spec.desc.category(),
+                DataCategory::Alphabetic | DataCategory::Alphanumeric
+            ) {
+                return Ok(None);
+            }
+            let b = spec.desc.overpunch.space_byte();
+            if uniform_byte.is_some_and(|prev| prev != b) {
+                return Ok(None);
+            }
+            uniform_byte = Some(b);
+        } else {
+            let spec = make_runtime_field_spec(item.ty.clone(), prog.formatting);
+            let mut sample = vec![ws_fill; elem_len as usize];
+            if prog.formatting.default_byte.is_none()
+                || matches!(
+                    item.ty,
+                    HirType::Pointer | HirType::ProgramPointer | HirType::Index
+                )
+            {
+                encode_default_category_bytes(&mut sample, &spec.desc);
+            }
+            if let Some(val) = &item.initial_value {
+                encode_const_for_program(val, &mut sample, &spec.desc, prog, interner)?;
+            }
+            let b0 = sample.first().copied().unwrap_or(ws_fill);
+            if !sample.iter().all(|&b| b == b0) || uniform_byte.is_some_and(|prev| prev != b0) {
+                return Ok(None);
+            }
+            uniform_byte = Some(b0);
+        }
+        let occ_count = item
+            .dimensions
+            .iter()
+            .fold(1_u64, |acc, d| acc.saturating_mul(u64::from(d.max.max(1))));
+        covered_bytes = covered_bytes.saturating_add(u64::from(elem_len).saturating_mul(occ_count));
+    }
+
+    Ok(uniform_byte.filter(|&b| b == ws_fill || covered_bytes == u64::from(root_byte_size)))
 }
 
 /// Applies default category byte initialization to primary elementary items on `StaticImage` roots.
@@ -1523,7 +1706,7 @@ fn append_elementary_init_entries(
     entries: &mut Vec<RuntimeInitEntry>,
 ) -> Result<()> {
     let (filler, redefines) = membership;
-    let elem_len = cand.ty.static_byte_size().max(1);
+    let elem_len = resolved_item_elem_byte_size(cand);
     let desc = make_runtime_field_spec(cand.ty.clone(), prog.formatting).desc;
     let inner_dims = cand.dimensions.get(outer_coords.len()..).unwrap_or(&[]);
     if let Some(multi) = prog.table_init_values.get(&cand.id) {

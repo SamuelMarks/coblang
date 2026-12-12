@@ -29,12 +29,12 @@ pub use codecs::{
         format_f64_ibm_hfp, pack_dpd_declet, unpack_dpd_declet,
     },
     packed::{
-        PackedKind, PackedLayout, PackedSignPolicy, decode_packed, encode_packed,
-        is_valid_packed_bcd,
+        PackedKind, PackedLayout, PackedSignPolicy, all_bcd_digit_pairs_valid_16, decode_packed,
+        encode_packed, is_valid_packed_bcd,
     },
     zoned::{
-        BlankZeroMode, OverpunchDialect, SignPlacement, ZonedLayout, decode_zoned, encode_zoned,
-        is_valid_zoned_numeric,
+        BlankZeroMode, OverpunchDialect, SignPlacement, ZonedLayout,
+        all_plain_zoned_digits_valid_16, decode_zoned, encode_zoned, is_valid_zoned_numeric,
     },
 };
 pub use fixed_decimal::{FixedDecimal, HighOrderPolicy, SignednessPolicy};

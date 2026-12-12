@@ -4,8 +4,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use coblang_common::{
-    CoblangError, DataItemId, DigitCount, FeatureTag, LevelNumber, ProgramUnitId, Result,
-    ScaleFactor, SourceSpan,
+    CoblangError, DataItemId, DigitCount, FeatureTag, LevelNumber, PointerByteWidth, ProgramUnitId,
+    Result, ScaleFactor, SourceSpan,
 };
 use coblang_diag::{SourceMap, SymbolInterner};
 use coblang_dynload::{SymbolMangleStyle, mangle_program_symbol};
@@ -57,8 +57,9 @@ use crate::ops::{
 };
 use crate::opt_fastpath::{
     FastAlphaSource, FastIntArithPlan, FastIntBinOp, FastIntBoundRule, FastIntExpr, FastIntWidth,
-    FastMovePlan, ModuloSemantics, select_fast_cmp_width, try_classify_fast_int_arith,
-    try_classify_fast_int_cmp, try_classify_fast_int_move, try_classify_fast_move,
+    FastMovePlan, ModuloSemantics, select_fast_cmp_width, try_classify_fast_int_arith_for_target,
+    try_classify_fast_int_cmp_for_target, try_classify_fast_int_move_for_target,
+    try_classify_fast_move,
 };
 use crate::storage_init::{
     ProgramStoragePlan, RootBackingKind, RootInitStrategy, SubscriptedInitPlan,
@@ -102,6 +103,8 @@ const RESERVED_C_SYMBOLS: &[&str] = &[
 pub(crate) struct ModuleLowerState<'a, 'ctx> {
     /// Owning MLIR context.
     pub(crate) ctx: &'ctx CobolMlirContext,
+    /// Target pointer, `INDEX`, and `OBJECT REFERENCE` byte width (`Bytes4` on `wasm32-*`, `Bytes8` on 64-bit).
+    pub(crate) pointer_width: PointerByteWidth,
     /// Source map for exact file/line/column locations.
     pub(crate) source_map: &'a SourceMap,
     /// Symbol interner.
@@ -167,6 +170,8 @@ pub(crate) enum BodyExecContext {
 pub(crate) struct ProgramLowerCtx<'p, 'ctx, 'b> {
     /// Source HIR program.
     pub(crate) prog: &'p HirProgram,
+    /// Target pointer, `INDEX`, and `OBJECT REFERENCE` byte width.
+    pub(crate) pointer_width: PointerByteWidth,
     /// Owning `RETURN-CODE` storage symbol (`__coblang_rc_<root_idx>`).
     rc_slot_sym: String,
     /// Shared 8-byte native `i64` subscript scratch slot (`__coblang_idx_scratch`).
@@ -375,6 +380,7 @@ pub fn lower_hir_to_cobol_mlir<'ctx>(
     let has_oo = !oo_regs.is_empty();
     let mut state = ModuleLowerState {
         ctx,
+        pointer_width: hir.0.pointer_width,
         source_map,
         interner,
         module: Module::new(ctx.unknown_location()),
@@ -670,14 +676,22 @@ fn compute_raw_c_alias(orig_name: &str) -> String {
     }
 }
 
-/// Deferred `.bss` startup initialization descriptor for Working-Storage roots exceeding 64 KiB.
+/// Deferred `.bss` startup initialization payload kind.
+enum DeferredBssAction {
+    /// Execute a serialized `INITIALIZE TO VALUE` binary plan via `InitBegin` + `InitExec`.
+    InitPlan(Vec<u8>),
+    /// Fill the root buffer with a single uniform byte via `CobolInitOp` (`llvm.intr.memset` / WASM `memory.fill`).
+    UniformMemset(u8),
+}
+
+/// Deferred `.bss` startup initialization descriptor for `.bss`-backed Working-Storage roots.
 struct DeferredBssRoot {
     /// Global storage symbol name.
     sym_name: String,
     /// Declared root byte size.
     byte_size: u32,
-    /// Pre-serialized `INITIALIZE TO VALUE` binary plan.
-    plan_bytes: Vec<u8>,
+    /// Startup initialization action (`InitPlan` or `UniformMemset`).
+    action: DeferredBssAction,
 }
 
 /// Emits `CobolStorageOp` globals for `storage` and returns `(optional_guard_sym, deferred_roots)`.
@@ -729,6 +743,19 @@ fn emit_program_storage_globals(
         }
         let init_slice: &[u8] = match &root.init {
             RootInitStrategy::StaticImage(bytes) => bytes.as_slice(),
+            RootInitStrategy::UniformFillBss {
+                byte_size,
+                fill_byte,
+            } => {
+                if *fill_byte != 0 {
+                    deferred_roots.push(DeferredBssRoot {
+                        sym_name: root.sym_name.clone(),
+                        byte_size: *byte_size,
+                        action: DeferredBssAction::UniformMemset(*fill_byte),
+                    });
+                }
+                &[0]
+            }
             RootInitStrategy::DeferredBss {
                 byte_size,
                 plan_bytes,
@@ -736,7 +763,7 @@ fn emit_program_storage_globals(
                 deferred_roots.push(DeferredBssRoot {
                     sym_name: root.sym_name.clone(),
                     byte_size: *byte_size,
-                    plan_bytes: plan_bytes.clone(),
+                    action: DeferredBssAction::InitPlan(plan_bytes.clone()),
                 });
                 &[0]
             }
@@ -1296,6 +1323,7 @@ fn emit_program_or_para_body(
         let active_proc_label = resolve_active_proc_label(spec.body_ctx, env.prog, state.interner);
         let prog_ctx = ProgramLowerCtx {
             prog: env.prog,
+            pointer_width: state.pointer_width,
             rc_slot_sym: String::from(rc_slot_sym),
             idx_scratch_sym: String::from("__coblang_idx_scratch"),
             return_code_item_id: env.return_code_item_id,
@@ -1513,25 +1541,39 @@ fn emit_deferred_bss_startup<'ctx, 'b, 'e: 'b>(
             state,
             loc,
         )?;
-        let len_64 = emit_i64(i64::from(root.byte_size), &then_blk, prog_ctx, state, loc);
-        let (plan_ptr, plan_len) =
-            emit_const_slice(&root.plan_bytes, &then_blk, prog_ctx, state, loc)?;
-        let _ = emit_rt_call(
-            RtDispatchTarget::InitBegin,
-            &[],
-            &then_blk,
-            prog_ctx,
-            state,
-            loc,
-        )?;
-        let _ = emit_rt_call(
-            RtDispatchTarget::InitExec,
-            &[root_ptr, len_64, plan_ptr, plan_len],
-            &then_blk,
-            prog_ctx,
-            state,
-            loc,
-        )?;
+        match &root.action {
+            DeferredBssAction::UniformMemset(fill_byte) => {
+                let init_op = CobolInitOp {
+                    dst_view: root_ptr,
+                    policy: InitPolicy::DefinedValue,
+                    byte_len: root.byte_size.max(1),
+                    fill_byte: *fill_byte,
+                }
+                .build(state.ctx, loc)?;
+                let _ = then_blk.append_operation(init_op);
+            }
+            DeferredBssAction::InitPlan(plan_bytes) => {
+                let len_64 = emit_i64(i64::from(root.byte_size), &then_blk, prog_ctx, state, loc);
+                let (plan_ptr, plan_len) =
+                    emit_const_slice(plan_bytes, &then_blk, prog_ctx, state, loc)?;
+                let _ = emit_rt_call(
+                    RtDispatchTarget::InitBegin,
+                    &[],
+                    &then_blk,
+                    prog_ctx,
+                    state,
+                    loc,
+                )?;
+                let _ = emit_rt_call(
+                    RtDispatchTarget::InitExec,
+                    &[root_ptr, len_64, plan_ptr, plan_len],
+                    &then_blk,
+                    prog_ctx,
+                    state,
+                    loc,
+                )?;
+            }
+        }
     }
     let _ = then_blk.append_operation(scf::r#yield(&[], loc));
 
@@ -2956,7 +2998,11 @@ fn compute_dynamic_elem_len<'ctx, 'b, 'e: 'b>(
         }
     ) {
         return Ok(emit_i64(
-            i64::from(item.ty.static_byte_size().max(1)),
+            i64::from(
+                item.ty
+                    .static_byte_size_for_target(state.pointer_width)
+                    .max(1),
+            ),
             block,
             prog_ctx,
             state,
@@ -2966,7 +3012,11 @@ fn compute_dynamic_elem_len<'ctx, 'b, 'e: 'b>(
     let children = direct_primary_children(item.id, &prog_ctx.prog.data_items);
     let Some(last_child) = children.last().copied() else {
         return Ok(emit_i64(
-            i64::from(item.ty.static_byte_size().max(1)),
+            i64::from(
+                item.ty
+                    .static_byte_size_for_target(state.pointer_width)
+                    .max(1),
+            ),
             block,
             prog_ctx,
             state,
@@ -3985,7 +4035,9 @@ fn collect_cond_fast_decimals<'a>(
             }
             collector.record_expr(lhs, false);
             collector.record_expr(rhs, false);
-            if try_classify_fast_int_cmp(lhs, rhs, interner).is_some() {
+            if try_classify_fast_int_cmp_for_target(lhs, rhs, interner, prog_ctx.pointer_width)
+                .is_some()
+            {
                 return true;
             }
             let Some(plan) = try_classify_fast_decimal_cmp(lhs, rhs, prog_ctx.prog, interner)
@@ -4079,7 +4131,9 @@ fn collect_stmt_fast_decimals<'a>(
             }
             collector.record_place(dst);
             collector.record_expr(src, false);
-            if try_classify_fast_int_move(dst, src, interner).is_some() {
+            if try_classify_fast_int_move_for_target(dst, src, interner, prog_ctx.pointer_width)
+                .is_some()
+            {
                 return true;
             }
             let Some(plan) = try_classify_fast_decimal_arith(
@@ -4105,45 +4159,70 @@ fn collect_stmt_fast_decimals<'a>(
             on_size_error,
             not_on_size_error,
             ..
-        } => {
-            collector.record_expr(expr, false);
-            for (pl, _) in targets {
-                collector.record_place(pl);
-            }
-            if try_classify_fast_int_arith(targets, expr, interner).is_some() {
-                return collect_slice_fast_decimals(on_size_error, prog_ctx, interner, collector)
-                    && collect_slice_fast_decimals(
-                        not_on_size_error,
-                        prog_ctx,
-                        interner,
-                        collector,
-                    );
-            }
-            let has_se = !on_size_error.is_empty() || !not_on_size_error.is_empty();
-            let [(dst_pl, rnd)] = targets.as_slice() else {
-                return false;
-            };
-            if classify_inplace_add_sub_policy(dst_pl, *rnd, has_se, expr)
-                == NegZeroPolicy::PackedIntByteCapacity
-            {
-                return false;
-            }
-            let Some(plan) =
-                try_classify_fast_decimal_arith(dst_pl, *rnd, expr, prog_ctx.prog, interner)
-            else {
-                return false;
-            };
-            collect_fast_decimal_plan_accesses(
-                &plan,
-                &prog_ctx.non_aliased_fast_items,
-                &mut collector.loads,
-                &mut collector.stores,
-            );
-            collect_slice_fast_decimals(on_size_error, prog_ctx, interner, collector)
-                && collect_slice_fast_decimals(not_on_size_error, prog_ctx, interner, collector)
-        }
+        } => collect_assign_arith_fast_decimals(
+            targets,
+            expr,
+            on_size_error,
+            not_on_size_error,
+            prog_ctx,
+            interner,
+            collector,
+        ),
         _ => false,
     }
+}
+
+/// Verifies a `HirStmt::AssignArith` node is pure for loop decimal hoisting and records accesses.
+///
+/// # Arguments
+///
+/// * `targets` - Target `(HirPlace, HirRounding)` pairs.
+/// * `expr` - Right-hand arithmetic [`HirExpr`].
+/// * `on_size_error` - `ON SIZE ERROR` handler statements.
+/// * `not_on_size_error` - `NOT ON SIZE ERROR` handler statements.
+/// * `prog_ctx` - Program lowering context.
+/// * `interner` - Symbol interner.
+/// * `collector` - Loop scalar and subscript access collector.
+fn collect_assign_arith_fast_decimals<'a>(
+    targets: &'a [(HirPlace, HirRounding)],
+    expr: &'a HirExpr,
+    on_size_error: &'a [HirStmt],
+    not_on_size_error: &'a [HirStmt],
+    prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
+    interner: &SymbolInterner,
+    collector: &mut LoopDecimalHoistCollector<'a>,
+) -> bool {
+    collector.record_expr(expr, false);
+    for (pl, _) in targets {
+        collector.record_place(pl);
+    }
+    if try_classify_fast_int_arith_for_target(targets, expr, interner, prog_ctx.pointer_width)
+        .is_some()
+    {
+        return collect_slice_fast_decimals(on_size_error, prog_ctx, interner, collector)
+            && collect_slice_fast_decimals(not_on_size_error, prog_ctx, interner, collector);
+    }
+    let has_se = !on_size_error.is_empty() || !not_on_size_error.is_empty();
+    let [(dst_pl, rnd)] = targets else {
+        return false;
+    };
+    if classify_inplace_add_sub_policy(dst_pl, *rnd, has_se, expr)
+        == NegZeroPolicy::PackedIntByteCapacity
+    {
+        return false;
+    }
+    let Some(plan) = try_classify_fast_decimal_arith(dst_pl, *rnd, expr, prog_ctx.prog, interner)
+    else {
+        return false;
+    };
+    collect_fast_decimal_plan_accesses(
+        &plan,
+        &prog_ctx.non_aliased_fast_items,
+        &mut collector.loads,
+        &mut collector.stores,
+    );
+    collect_slice_fast_decimals(on_size_error, prog_ctx, interner, collector)
+        && collect_slice_fast_decimals(not_on_size_error, prog_ctx, interner, collector)
 }
 
 /// Lowers `HirStmt::Sentence` into a `CobolSentenceOp` anchoring `NEXT SENTENCE` jumps.
@@ -4620,7 +4699,8 @@ fn lower_move<'ctx, 'b, 'e: 'b>(
 ) -> Result<()> {
     let check_gnu_num_move = should_check_gnu_numeric_move(src, dst, prog_ctx.prog, state.interner);
     if !check_gnu_num_move
-        && let Some(int_plan) = try_classify_fast_int_move(dst, src, state.interner)
+        && let Some(int_plan) =
+            try_classify_fast_int_move_for_target(dst, src, state.interner, state.pointer_width)
     {
         bb_cache.remove(dst.item);
         return emit_fast_int_arith(&int_plan, (&[], &[]), span, block, prog_ctx, state);
@@ -5074,7 +5154,13 @@ pub(crate) fn lower_move_source_args<'ctx, 'b, 'e: 'b>(
             let raw = state.ctx.raw();
             let ptr_ty = llvm_ptr_type(state.ctx);
             let one64 = emit_i64(1, block, prog_ctx, state, loc);
-            let eight64 = emit_i64(8, block, prog_ctx, state, loc);
+            let ptr_bytes = emit_i64(
+                i64::from(state.pointer_width.as_u32()),
+                block,
+                prog_ctx,
+                state,
+                loc,
+            );
             let slot = append_val(
                 prog_ctx.entry_block,
                 llvm::alloca(
@@ -5102,7 +5188,7 @@ pub(crate) fn lower_move_source_args<'ctx, 'b, 'e: 'b>(
                 state,
                 loc,
             );
-            Ok((k, slot, eight64, sp_ptr, sp_len))
+            Ok((k, slot, ptr_bytes, sp_ptr, sp_len))
         }
         HirExpr::LengthOf(_) | HirExpr::Neg(_) | HirExpr::Binary { .. } => {
             lower_decimal_expr_move_source(src, block, prog_ctx, state, loc)
@@ -5328,7 +5414,12 @@ fn lower_assign_arith<'ctx, 'b, 'e: 'b>(
     let is_osvs_div = prog_has_arith_osvs(prog_ctx.prog, state.interner) && expr_contains_div(expr);
     if !prog_ctx.has_ec_tracking
         && !is_osvs_div
-        && let Some(fast_plan) = try_classify_fast_int_arith(targets, expr, state.interner)
+        && let Some(fast_plan) = try_classify_fast_int_arith_for_target(
+            targets,
+            expr,
+            state.interner,
+            state.pointer_width,
+        )
     {
         if !se_handlers.0.is_empty() || !se_handlers.1.is_empty() {
             bb_cache.clear();
@@ -6374,7 +6465,10 @@ fn emit_bitwise_decimal<'ctx, 'b, 'e: 'b>(
         }
         _ => {
             let byte_w = match lhs {
-                HirExpr::Place(pl) => pl.effective_ty.static_byte_size().clamp(1, 8),
+                HirExpr::Place(pl) => pl
+                    .effective_ty
+                    .static_byte_size_for_target(state.pointer_width)
+                    .clamp(1, 8),
                 _ => 8,
             };
             let w_bits = i64::from(byte_w) * 8;
@@ -6964,6 +7058,31 @@ fn try_eval_unscaled_place_as_i64<'ctx, 'b, 'e: 'b>(
     }
     if pl.effective_ty == HirType::Index {
         let pv = lower_place_view(pl, block, prog_ctx, state)?;
+        let elem_bytes = prog_ctx
+            .storage
+            .items
+            .get(pl.item.as_u32() as usize)
+            .and_then(Option::as_ref)
+            .map_or(state.pointer_width.as_u32(), |it| it.elem_byte_len);
+        if elem_bytes == 4 {
+            let i32_ty: Type<'ctx> = IntegerType::new(state.ctx.raw(), 32).into();
+            let loaded32 = append_val(
+                block,
+                llvm::load(
+                    state.ctx.raw(),
+                    pv.ptr,
+                    i32_ty,
+                    loc,
+                    llvm::LoadStoreOptions::new(),
+                ),
+                prog_ctx.fallback_val,
+            );
+            return Ok(Some(append_val(
+                block,
+                arith::extsi(loaded32, i64_ty, loc),
+                prog_ctx.fallback_val,
+            )));
+        }
         return Ok(Some(append_val(
             block,
             llvm::load(
@@ -7399,7 +7518,12 @@ fn emit_deferred_remainder_divrem<'ctx, 'b, 'e: 'b>(
 ) -> Result<Value<'ctx, 'b>> {
     let i8_ty: Type<'ctx> = IntegerType::new(state.ctx.raw(), 8).into();
     let ptr_ty = llvm_ptr_type(state.ctx);
-    let r_cap_bytes = i64::from(spec.remainder.effective_ty.static_byte_size().max(1));
+    let r_cap_bytes = i64::from(
+        spec.remainder
+            .effective_ty
+            .static_byte_size_for_target(state.pointer_width)
+            .max(1),
+    );
     let r_cap_v = emit_i64(r_cap_bytes, block, prog_ctx, state, loc);
     let tmp_r_ptr = append_val(
         block,
@@ -7491,16 +7615,17 @@ fn lower_initialize<'ctx, 'b, 'e: 'b>(
             && target.refmod.is_none()
             && !has_unbounded
         {
+            let elem_cap = target
+                .effective_ty
+                .static_byte_size_for_target(state.pointer_width);
             let cap = if target.subscripts.is_empty() {
                 prog_ctx
                     .prog
                     .data_items
                     .get(target.item.as_u32() as usize)
-                    .map_or(target.effective_ty.static_byte_size(), |it| {
-                        it.total_byte_size
-                    })
+                    .map_or(elem_cap, |it| it.total_byte_size)
             } else {
-                target.effective_ty.static_byte_size()
+                elem_cap
             };
             emit_i64(i64::from(cap.max(1)), block, prog_ctx, state, loc)
         } else {
@@ -8353,10 +8478,16 @@ fn emit_display_address_of<'ctx, 'b, 'e: 'b>(
     ));
     let spec = make_runtime_field_spec(HirType::Pointer, prog_ctx.prog.formatting);
     let (sp_p, sp_l) = emit_spec_slice(&spec, block, prog_ctx, state, loc)?;
-    let eight = emit_i64(8, block, prog_ctx, state, loc);
+    let ptr_bytes = emit_i64(
+        i64::from(state.pointer_width.as_u32()),
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
     let _ = emit_rt_call(
         RtDispatchTarget::DispPushField,
-        &[scratch_ptr, eight, sp_p, sp_l],
+        &[scratch_ptr, ptr_bytes, sp_p, sp_l],
         block,
         prog_ctx,
         state,
@@ -8863,7 +8994,8 @@ fn lower_compare_cond<'ctx, 'b, 'e: 'b>(
             prog_has_marker_item(prog_ctx.prog, state.interner, "__COBLANG_NO_FAST_COMPARE");
         if !no_fast_cmp
             && !is_osvs_div
-            && let Some((fl, fr)) = try_classify_fast_int_cmp(lhs, rhs, state.interner)
+            && let Some((fl, fr)) =
+                try_classify_fast_int_cmp_for_target(lhs, rhs, state.interner, state.pointer_width)
         {
             let cmp_width = select_fast_cmp_width(&fl, &fr);
             let cmp_bits = match cmp_width {
@@ -9370,128 +9502,98 @@ fn emit_alpha_eq_chunk_val<'ctx, 'b, 'e: 'b>(
     }
 }
 
-/// Packs `opnd` (`len <= word_bytes` where `word_bytes` is `1`, `2`, `4`, or `8`) into a big-endian
-/// unsigned SSA integer padded on the right with ASCII spaces (`0x20`).
+/// Partitions `0..max_len` into non-straddling `(offset, chunk_sz)` power-of-two windows (`8`, `4`, `2`, `1`)
+/// for [`try_lower_fast_alpha_cmp`].
+///
+/// # Arguments
+///
+/// * `l_low` - Lowered left operand.
+/// * `r_low` - Lowered right operand.
+/// * `max_len` - Padded comparison byte length (`1..=64`).
+fn collect_alpha_cmp_chunks(
+    l_low: &LoweredAlphaCmpOperand<'_, '_, '_>,
+    r_low: &LoweredAlphaCmpOperand<'_, '_, '_>,
+    max_len: usize,
+) -> Vec<(usize, usize)> {
+    let mut chunks = Vec::with_capacity(max_len.div_ceil(8).max(1));
+    let mut offset = 0_usize;
+    while offset < max_len {
+        let rem = max_len - offset;
+        let chunk_sz = [8_usize, 4, 2, 1]
+            .into_iter()
+            .find(|&csz| {
+                csz <= rem && l_low.chunk_fits(offset, csz) && r_low.chunk_fits(offset, csz)
+            })
+            .unwrap_or(1);
+        chunks.push((offset, chunk_sz));
+        offset += chunk_sz;
+    }
+    chunks
+}
+
+/// Emits a big-endian unsigned integer (`i8`, `i16`, `i32`, or `i64`) for the `(offset, chunk_sz)`
+/// window of `opnd`, using unaligned `llvm.load` + `llvm.intr.bswap` for in-bounds memory slices and
+/// compile-time big-endian constants for literals / trailing space padding.
 ///
 /// # Arguments
 ///
 /// * `opnd` - Lowered fast alphanumeric comparison operand.
-/// * `word_bytes` - Target power-of-two byte width (`1`, `2`, `4`, or `8`).
+/// * `offset` - Zero-based byte offset within the comparison window.
+/// * `chunk_sz` - Power-of-two chunk byte count (`1`, `2`, `4`, or `8`).
 /// * `block` - Target insertion block.
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
-fn emit_alpha_be_word<'ctx, 'b, 'e: 'b>(
+fn emit_alpha_be_chunk_val<'ctx, 'b, 'e: 'b>(
     opnd: &LoweredAlphaCmpOperand<'_, 'ctx, 'b>,
-    word_bytes: usize,
+    offset: usize,
+    chunk_sz: usize,
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Value<'ctx, 'b> {
     let raw = state.ctx.raw();
-    let bits = u32::try_from(word_bytes * 8).unwrap_or(8);
+    let bits = u32::try_from(chunk_sz * 8).unwrap_or(8);
     let word_ty: Type<'ctx> = IntegerType::new(raw, bits).into();
-    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
-    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
-    let ptr_ty = llvm_ptr_type(state.ctx);
-
-    match opnd {
-        LoweredAlphaCmpOperand::StaticSlice {
-            base_ptr,
-            static_len,
-        } => {
-            if *static_len == word_bytes {
-                let opts =
-                    llvm::LoadStoreOptions::new().align(Some(IntegerAttribute::new(i64_ty, 1)));
-                let loaded = append_val(
-                    block,
-                    llvm::load(raw, *base_ptr, word_ty, loc, opts),
-                    prog_ctx.fallback_val,
-                );
-                if word_bytes == 1 || cfg!(target_endian = "big") {
-                    return loaded;
-                }
-                return append_val(
-                    block,
-                    llvm::intr_bswap(loaded, word_ty, loc),
-                    prog_ctx.fallback_val,
-                );
-            }
-            let mut pad_be = 0_u64;
-            for idx in *static_len..word_bytes {
-                let shift = (word_bytes - 1 - idx) * 8;
-                pad_be |= u64::from(b' ') << shift;
-            }
-            let pad_i64 = i64::from_ne_bytes(pad_be.to_ne_bytes());
-            let mut acc = if word_bytes == 8 {
-                emit_i64(pad_i64, block, prog_ctx, state, loc)
-            } else {
-                append_val(
-                    block,
-                    arith::constant(raw, IntegerAttribute::new(word_ty, pad_i64).into(), loc),
-                    prog_ctx.fallback_val,
-                )
-            };
-            for idx in 0..*static_len {
-                let b_ptr = if idx == 0 {
-                    *base_ptr
-                } else {
-                    let off_v =
-                        emit_i64(i64::try_from(idx).unwrap_or(0), block, prog_ctx, state, loc);
-                    append_val(
-                        block,
-                        llvm::get_element_ptr_dynamic(raw, *base_ptr, &[off_v], i8_ty, ptr_ty, loc),
-                        *base_ptr,
-                    )
-                };
-                let b = append_val(
-                    block,
-                    llvm::load(raw, b_ptr, i8_ty, loc, llvm::LoadStoreOptions::new()),
-                    prog_ctx.fallback_val,
-                );
-                let ext = append_val(block, arith::extui(b, word_ty, loc), prog_ctx.fallback_val);
-                let shift_bits = i64::try_from((word_bytes - 1 - idx) * 8).unwrap_or(0);
-                let sh_c = if word_bytes == 8 {
-                    emit_i64(shift_bits, block, prog_ctx, state, loc)
-                } else {
-                    append_val(
-                        block,
-                        arith::constant(
-                            raw,
-                            IntegerAttribute::new(word_ty, shift_bits).into(),
-                            loc,
-                        ),
-                        prog_ctx.fallback_val,
-                    )
-                };
-                let shifted = append_val(block, arith::shli(ext, sh_c, loc), prog_ctx.fallback_val);
-                acc = append_val(block, arith::ori(acc, shifted, loc), prog_ctx.fallback_val);
-            }
-            acc
+    if let LoweredAlphaCmpOperand::StaticSlice { static_len, .. } = opnd
+        && offset < *static_len
+    {
+        let loaded = emit_alpha_eq_chunk_val(opnd, offset, chunk_sz, block, prog_ctx, state, loc);
+        if chunk_sz == 1 || cfg!(target_endian = "big") {
+            return loaded;
         }
-        LoweredAlphaCmpOperand::ConstBytes { bytes, pad_byte } => {
-            let mut be_val = 0_u64;
-            for idx in 0..word_bytes {
-                let b = bytes.get(idx).copied().unwrap_or(*pad_byte);
-                be_val = (be_val << 8) | u64::from(b);
+        return append_val(
+            block,
+            llvm::intr_bswap(loaded, word_ty, loc),
+            prog_ctx.fallback_val,
+        );
+    }
+    let mut be_val = 0_u64;
+    for idx in 0..chunk_sz {
+        let b = match opnd {
+            LoweredAlphaCmpOperand::ConstBytes { bytes, pad_byte } => {
+                bytes.get(offset + idx).copied().unwrap_or(*pad_byte)
             }
-            let imm_i64 = i64::from_ne_bytes(be_val.to_ne_bytes());
-            if word_bytes == 8 {
-                emit_i64(imm_i64, block, prog_ctx, state, loc)
-            } else {
-                append_val(
-                    block,
-                    arith::constant(raw, IntegerAttribute::new(word_ty, imm_i64).into(), loc),
-                    prog_ctx.fallback_val,
-                )
-            }
-        }
+            LoweredAlphaCmpOperand::StaticSlice { .. } => b' ',
+        };
+        be_val = (be_val << 8) | u64::from(b);
+    }
+    let imm_i64 = i64::from_ne_bytes(be_val.to_ne_bytes());
+    if chunk_sz == 8 {
+        emit_i64(imm_i64, block, prog_ctx, state, loc)
+    } else {
+        append_val(
+            block,
+            arith::constant(raw, IntegerAttribute::new(word_ty, imm_i64).into(), loc),
+            prog_ctx.fallback_val,
+        )
     }
 }
 
-/// Lowers short fixed-length ASCII alphanumeric comparisons (`1..=16` bytes for `Eq`/`Ne`, `1..=8` bytes for `Lt`/`Le`/`Gt`/`Ge`)
-/// directly to inline unaligned integer loads + `arith.cmpi` (`0` FFI calls).
+/// Lowers fixed-length ASCII alphanumeric equality and relational comparisons (`1..=64` bytes,
+/// including `8`, `16`, `32`, and `64` bytes) directly to inline unaligned integer loads (`i64.load`
+/// + `llvm.intr.bswap` + branchless `arith.select` on WASM/x86-64/ARM64) with `0` FFI calls.
 ///
 /// # Arguments
 ///
@@ -9528,24 +9630,20 @@ fn try_lower_fast_alpha_cmp<'ctx, 'b, 'e: 'b>(
         return Ok(None);
     };
     let max_len = l_op.byte_len().max(r_op.byte_len());
-    let is_eq_ne = matches!(op, HirRelOp::Eq | HirRelOp::Ne);
-    if !is_eq_ne && max_len > 8 {
-        return Ok(None);
-    }
     let l_low = lower_fast_alpha_operand(&l_op, block, prog_ctx, state)?;
     let r_low = lower_fast_alpha_operand(&r_op, block, prog_ctx, state)?;
+    let chunks = collect_alpha_cmp_chunks(&l_low, &r_low, max_len);
     let raw = state.ctx.raw();
-    if is_eq_ne {
-        let mut offset = 0_usize;
+    let i1_ty: Type<'ctx> = IntegerType::new(raw, 1).into();
+    let true_i1 = append_val(
+        block,
+        arith::constant(raw, IntegerAttribute::new(i1_ty, 1).into(), loc),
+        prog_ctx.fallback_val,
+    );
+
+    if matches!(op, HirRelOp::Eq | HirRelOp::Ne) {
         let mut all_eq_opt: Option<Value<'ctx, 'b>> = None;
-        while offset < max_len {
-            let rem = max_len - offset;
-            let chunk_sz = [8_usize, 4, 2, 1]
-                .into_iter()
-                .find(|&csz| {
-                    csz <= rem && l_low.chunk_fits(offset, csz) && r_low.chunk_fits(offset, csz)
-                })
-                .unwrap_or(1);
+        for &(offset, chunk_sz) in &chunks {
             let lv = emit_alpha_eq_chunk_val(&l_low, offset, chunk_sz, block, prog_ctx, state, loc);
             let rv = emit_alpha_eq_chunk_val(&r_low, offset, chunk_sz, block, prog_ctx, state, loc);
             let eq_i1 = append_val(
@@ -9559,14 +9657,7 @@ fn try_lower_fast_alpha_cmp<'ctx, 'b, 'e: 'b>(
                     append_val(block, arith::andi(prev, eq_i1, loc), prog_ctx.fallback_val)
                 }
             });
-            offset += chunk_sz;
         }
-        let i1_ty: Type<'ctx> = IntegerType::new(raw, 1).into();
-        let true_i1 = append_val(
-            block,
-            arith::constant(raw, IntegerAttribute::new(i1_ty, 1).into(), loc),
-            prog_ctx.fallback_val,
-        );
         let all_eq = all_eq_opt.unwrap_or(true_i1);
         let out = if op == HirRelOp::Ne {
             append_val(
@@ -9580,20 +9671,42 @@ fn try_lower_fast_alpha_cmp<'ctx, 'b, 'e: 'b>(
         return Ok(Some(out));
     }
 
-    let word_bytes = max_len.next_power_of_two();
-    let lv = emit_alpha_be_word(&l_low, word_bytes, block, prog_ctx, state, loc);
-    let rv = emit_alpha_be_word(&r_low, word_bytes, block, prog_ctx, state, loc);
-    let pred = match op {
-        HirRelOp::Lt => CmpiPredicate::Ult,
-        HirRelOp::Le => CmpiPredicate::Ule,
-        HirRelOp::Gt => CmpiPredicate::Ugt,
-        _ => CmpiPredicate::Uge,
+    let (strict_pred, last_pred) = match op {
+        HirRelOp::Lt => (CmpiPredicate::Ult, CmpiPredicate::Ult),
+        HirRelOp::Le => (CmpiPredicate::Ult, CmpiPredicate::Ule),
+        HirRelOp::Gt => (CmpiPredicate::Ugt, CmpiPredicate::Ugt),
+        _ => (CmpiPredicate::Ugt, CmpiPredicate::Uge),
     };
-    Ok(Some(append_val(
-        block,
-        arith::cmpi(raw, pred, lv, rv, loc),
-        prog_ctx.fallback_val,
-    )))
+    let mut rel_acc_opt: Option<Value<'ctx, 'b>> = None;
+    for &(offset, chunk_sz) in chunks.iter().rev() {
+        let lv = emit_alpha_be_chunk_val(&l_low, offset, chunk_sz, block, prog_ctx, state, loc);
+        let rv = emit_alpha_be_chunk_val(&r_low, offset, chunk_sz, block, prog_ctx, state, loc);
+        rel_acc_opt = Some(match rel_acc_opt {
+            None => append_val(
+                block,
+                arith::cmpi(raw, last_pred, lv, rv, loc),
+                prog_ctx.fallback_val,
+            ),
+            Some(tail_cmp) => {
+                let word_eq = append_val(
+                    block,
+                    arith::cmpi(raw, CmpiPredicate::Eq, lv, rv, loc),
+                    prog_ctx.fallback_val,
+                );
+                let word_strict = append_val(
+                    block,
+                    arith::cmpi(raw, strict_pred, lv, rv, loc),
+                    prog_ctx.fallback_val,
+                );
+                append_val(
+                    block,
+                    arith::select(word_eq, tail_cmp, word_strict, loc),
+                    prog_ctx.fallback_val,
+                )
+            }
+        });
+    }
+    Ok(Some(rel_acc_opt.unwrap_or(true_i1)))
 }
 
 /// Lowers an alphanumeric/group relational comparison (`CmpAlphaEx`) to an `i1` `Value`.
@@ -9756,7 +9869,8 @@ fn lower_if<'ctx, 'b, 'e: 'b>(
         && !prog_ctx.has_ec_tracking
         && !prog_has_marker_item(prog_ctx.prog, state.interner, "__COBLANG_NO_FAST_COMPARE")
         && !prog_has_marker_item(prog_ctx.prog, state.interner, "__COBLANG_GNU_DEBUG_NUMERIC")
-        && try_classify_fast_int_cmp(lhs, rhs, state.interner).is_none()
+        && try_classify_fast_int_cmp_for_target(lhs, rhs, state.interner, state.pointer_width)
+            .is_none()
         && let Some(dec_cmp) =
             try_classify_fast_decimal_cmp(lhs, rhs, prog_ctx.prog, state.interner)
     {
@@ -10048,7 +10162,12 @@ fn compute_place_item_lengths<'ctx, 'b, 'e: 'b>(
         base_item_len_val
     } else {
         emit_i64(
-            i64::from(place.effective_ty.static_byte_size().max(1)),
+            i64::from(
+                place
+                    .effective_ty
+                    .static_byte_size_for_target(state.pointer_width)
+                    .max(1),
+            ),
             block,
             prog_ctx,
             state,

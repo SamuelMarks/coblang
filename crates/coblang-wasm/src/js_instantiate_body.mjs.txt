@@ -1,0 +1,176 @@
+export async function instantiateCoblangModule(wasmSource, options = {}) {
+  const vfs = options.vfs instanceof MemoryVfs ? options.vfs : new MemoryVfs();
+  const state = {
+    memory: null,
+    args: Array.isArray(options.args) ? options.args.map(String) : ["coblang.wasm"],
+    env: options.env && typeof options.env === "object" ? { ...options.env } : {},
+    stdinBuf: new Uint8Array(0),
+    stdinOffset: 0,
+    stdoutChunks: [],
+    stderrChunks: [],
+    fixedClockNs: null,
+  };
+  const imports = {
+    wasi_snapshot_preview1: createWasiPreview1Imports(state),
+    ...(options.imports || {}),
+  };
+
+  let instantiated;
+  if (typeof Response !== "undefined" && (wasmSource instanceof Response || (wasmSource && typeof wasmSource.then === "function"))) {
+    instantiated = await WebAssembly.instantiateStreaming(wasmSource, imports);
+  } else if (wasmSource instanceof WebAssembly.Module) {
+    const instance = await WebAssembly.instantiate(wasmSource, imports);
+    instantiated = { module: wasmSource, instance };
+  } else {
+    instantiated = await WebAssembly.instantiate(wasmSource, imports);
+  }
+
+  const instance = instantiated.instance || instantiated;
+  const exports = instance.exports;
+  state.memory = exports.memory;
+
+  const alloc = (len) => {
+    if (typeof exports.coblang_wasm_alloc !== "function") {
+      throw new Error("WASM module does not export coblang_wasm_alloc");
+    }
+    return exports.coblang_wasm_alloc(len >>> 0) >>> 0;
+  };
+  const dealloc = (ptr, len) => {
+    if (typeof exports.coblang_wasm_dealloc === "function" && ptr !== 0) {
+      exports.coblang_wasm_dealloc(ptr >>> 0, len >>> 0);
+    }
+  };
+  const withGuestBytes = (bytes, fn) => {
+    const ptr = alloc(bytes.length || 1);
+    try {
+      new Uint8Array(state.memory.buffer, ptr, bytes.length).set(bytes);
+      return fn(ptr, bytes.length);
+    } finally {
+      dealloc(ptr, bytes.length || 1);
+    }
+  };
+
+  const api = {
+    instance,
+    exports,
+    memory: state.memory,
+    vfs,
+    alloc,
+    dealloc,
+    mountFile(path, data) {
+      const bytes = typeof data === "string" ? UTF8_ENCODER.encode(data) : new Uint8Array(data);
+      vfs.mountFile(path, bytes);
+      if (typeof exports.coblang_wasm_vfs_mount === "function") {
+        const pathBytes = UTF8_ENCODER.encode(String(path));
+        withGuestBytes(pathBytes, (pPtr, pLen) =>
+          withGuestBytes(bytes, (dPtr, dLen) => exports.coblang_wasm_vfs_mount(pPtr, pLen, dPtr, dLen))
+        );
+      }
+    },
+    readFile(path) {
+      if (typeof exports.coblang_wasm_vfs_read_len === "function" && typeof exports.coblang_wasm_vfs_read_copy === "function") {
+        const pathBytes = UTF8_ENCODER.encode(String(path));
+        const len = withGuestBytes(pathBytes, (pPtr, pLen) => exports.coblang_wasm_vfs_read_len(pPtr, pLen));
+        if (len < 0) return null;
+        if (len === 0) return new Uint8Array(0);
+        const outPtr = alloc(len);
+        try {
+          withGuestBytes(pathBytes, (pPtr, pLen) => exports.coblang_wasm_vfs_read_copy(pPtr, pLen, outPtr, len));
+          return new Uint8Array(state.memory.buffer.slice(outPtr, outPtr + len));
+        } finally {
+          dealloc(outPtr, len);
+        }
+      }
+      return vfs.readFile(path);
+    },
+    unlinkFile(path) {
+      const removed = vfs.unlinkFile(path);
+      if (typeof exports.coblang_wasm_vfs_unlink === "function") {
+        const pathBytes = UTF8_ENCODER.encode(String(path));
+        return withGuestBytes(pathBytes, (pPtr, pLen) => exports.coblang_wasm_vfs_unlink(pPtr, pLen) === 0) || removed;
+      }
+      return removed;
+    },
+    resetVfs() {
+      vfs.reset();
+      if (typeof exports.coblang_wasm_vfs_reset === "function") exports.coblang_wasm_vfs_reset();
+    },
+    feedStdin(data) {
+      const bytes = typeof data === "string" ? UTF8_ENCODER.encode(data) : new Uint8Array(data);
+      if (typeof exports.coblang_wasm_stdin_feed === "function") {
+        withGuestBytes(bytes, (ptr, len) => exports.coblang_wasm_stdin_feed(ptr, len));
+      } else {
+        const rem = state.stdinBuf.subarray(state.stdinOffset);
+        const merged = new Uint8Array(rem.length + bytes.length);
+        merged.set(rem, 0);
+        merged.set(bytes, rem.length);
+        state.stdinBuf = merged;
+        state.stdinOffset = 0;
+      }
+    },
+    takeStdout() {
+      if (typeof exports.coblang_wasm_stdout_len === "function" && typeof exports.coblang_wasm_stdout_drain === "function") {
+        const len = exports.coblang_wasm_stdout_len() >>> 0;
+        if (len === 0) return "";
+        const ptr = alloc(len);
+        try {
+          const n = exports.coblang_wasm_stdout_drain(ptr, len) >>> 0;
+          return UTF8_DECODER.decode(new Uint8Array(state.memory.buffer, ptr, n));
+        } finally {
+          dealloc(ptr, len);
+        }
+      }
+      return UTF8_DECODER.decode(concatChunks(state.stdoutChunks));
+    },
+    takeStderr() {
+      if (typeof exports.coblang_wasm_stderr_len === "function" && typeof exports.coblang_wasm_stderr_drain === "function") {
+        const len = exports.coblang_wasm_stderr_len() >>> 0;
+        if (len === 0) return "";
+        const ptr = alloc(len);
+        try {
+          const n = exports.coblang_wasm_stderr_drain(ptr, len) >>> 0;
+          return UTF8_DECODER.decode(new Uint8Array(state.memory.buffer, ptr, n));
+        } finally {
+          dealloc(ptr, len);
+        }
+      }
+      return UTF8_DECODER.decode(concatChunks(state.stderrChunks));
+    },
+    setUnixClock(epochSecs, subsecNanos = 0) {
+      const secs = BigInt(epochSecs);
+      state.fixedClockNs = secs * 1000000000n + BigInt(subsecNanos >>> 0);
+      if (typeof exports.coblang_wasm_set_unix_epoch_secs === "function") {
+        exports.coblang_wasm_set_unix_epoch_secs(secs, subsecNanos >>> 0);
+      }
+    },
+    getScreenSnapshot() {
+      if (typeof exports.coblang_wasm_screen_snapshot !== "function") {
+        return Array.from({ length: 24 }, () => " ".repeat(80)).join("\n");
+      }
+      const cap = 24 * 81;
+      const ptr = alloc(cap);
+      try {
+        const n = exports.coblang_wasm_screen_snapshot(ptr, cap) >>> 0;
+        return UTF8_DECODER.decode(new Uint8Array(state.memory.buffer, ptr, n));
+      } finally {
+        dealloc(ptr, cap);
+      }
+    },
+    runMain() {
+      try {
+        if (typeof exports._start === "function") {
+          exports._start();
+          return 0;
+        }
+        if (typeof exports._initialize === "function") {
+          exports._initialize();
+        }
+        if (typeof exports.main === "function") {
+          return exports.main(0, 0) | 0;
+        }
+        return 0;
+      } catch (err) {
+        if (err instanceof WasiProcExit) return err.code;
+        throw err;
+      }
+    },

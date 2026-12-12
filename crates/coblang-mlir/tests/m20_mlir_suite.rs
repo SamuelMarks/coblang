@@ -6,7 +6,8 @@ use coblang_common::{Dialect, OptimizationLevel, Result, SourceFormat};
 use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap, SymbolInterner, WarningPolicy};
 use coblang_hir::ResolvedHirModule;
 use coblang_mlir::{
-    CobolMlirContext, MainEntryMode, lower_cobol_to_llvm_mlir, lower_hir_to_cobol_mlir,
+    CobolMlirContext, MainEntryMode, lower_cobol_to_llvm_mlir, lower_cobol_to_llvm_mlir_for_target,
+    lower_hir_to_cobol_mlir,
 };
 use coblang_pp::{
     DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, preprocess_source_file,
@@ -25,10 +26,23 @@ fn compile_free_to_hir(
     dialect: Dialect,
 ) -> Result<(SourceMap, SymbolInterner, ResolvedHirModule)> {
     let dialect_cfg = DialectConfig::for_dialect(dialect);
+    compile_free_to_hir_with_cfg(src, &dialect_cfg)
+}
+
+/// Compiles inline free-format COBOL source under an explicit [`DialectConfig`].
+///
+/// # Arguments
+///
+/// * `src` - Free-format COBOL source string.
+/// * `dialect_cfg` - Target-configured [`DialectConfig`].
+fn compile_free_to_hir_with_cfg(
+    src: &str,
+    dialect_cfg: &DialectConfig,
+) -> Result<(SourceMap, SymbolInterner, ResolvedHirModule)> {
     let resolver = InMemoryCopybookResolver::new();
     let pp_cfg = PreprocessConfig {
         initial_format: SourceFormat::Free,
-        dialect_config: &dialect_cfg,
+        dialect_config: dialect_cfg,
         debug_policy: DebugLinePolicy::StripDebugLines,
         initial_defines: &[],
         copybook_resolver: &resolver,
@@ -44,8 +58,8 @@ fn compile_free_to_hir(
         &mut sm,
         &mut sink,
     )?;
-    let parsed = parse_preprocessed_unit(&unit, &dialect_cfg, &mut interner, &mut sink)?;
-    let hir = lower_compilation_group(&parsed, &dialect_cfg, &mut interner, &mut sink)?;
+    let parsed = parse_preprocessed_unit(&unit, dialect_cfg, &mut interner, &mut sink)?;
+    let hir = lower_compilation_group(&parsed, dialect_cfg, &mut interner, &mut sink)?;
     assert_eq!(
         sink.error_count(),
         0,
@@ -202,5 +216,18 @@ END PROGRAM OO-DRIVER.
     let ir = llvm_mod.to_mlir_text();
     assert!(ir.contains("coblang_rt_m20_oo_reg_class"));
     assert!(ir.contains("coblang_rt_m20_oo_invoke"));
+
+    let mut wasm_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    wasm_cfg.apply_target_triple("wasm32-wasip1");
+    let (w_sm, w_int, w_hir) = compile_free_to_hir_with_cfg(src, &wasm_cfg)?;
+    let w_cobol = lower_hir_to_cobol_mlir(&ctx, &w_hir, &w_sm, &w_int)?;
+    let w_llvm = lower_cobol_to_llvm_mlir_for_target(
+        &ctx,
+        &w_cobol,
+        OptimizationLevel::O1,
+        MainEntryMode::OmitMain,
+        Some("wasm32-wasip1"),
+    )?;
+    assert!(w_llvm.to_mlir_text().contains("coblang_rt_m20_oo_invoke"));
     Ok(())
 }

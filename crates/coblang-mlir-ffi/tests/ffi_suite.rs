@@ -1244,3 +1244,96 @@ fn llvm_coff_comdat_cpu_and_bitwriter_c_api_coverage() {
         LLVMContextDispose(ctx);
     }
 }
+
+/// Covers `LLVMIsACallInst`, `LLVMIsAReturnInst`, `LLVMGetNumOperands`, `LLVMGetOperand`,
+/// `LLVMGetNumArgOperands`, `LLVMSetTailCall`, and `LLVMIsTailCall` on a translated tail-call module.
+#[test]
+fn llvm_tail_call_inspection_and_mutation_c_api_coverage() -> Result<()> {
+    use coblang_mlir_ffi::llvm_c::core::{
+        LLVMContextCreate, LLVMContextDispose, LLVMDisposeModule, LLVMGetFirstBasicBlock,
+        LLVMGetFirstFunction, LLVMGetFirstInstruction, LLVMGetNextFunction, LLVMGetNextInstruction,
+        LLVMGetNumArgOperands, LLVMGetNumOperands, LLVMGetOperand, LLVMIsACallInst,
+        LLVMIsAReturnInst, LLVMIsTailCall, LLVMSetTailCall,
+    };
+    use coblang_mlir_ffi::llvm_c::prelude::LLVMModuleRef;
+    use coblang_mlir_ffi::mlir_c::{LLVMOpaqueContext, mlirTranslateModuleToLLVMIR};
+
+    let m_ctx = make_loaded_context();
+    let Some(mut parsed) = Module::parse(
+        &m_ctx,
+        "module {
+           llvm.func @callee() -> i32 {
+             %0 = llvm.mlir.constant(7 : i32) : i32
+             llvm.return %0 : i32
+           }
+           llvm.func @caller() -> i32 {
+             %1 = llvm.call @callee() : () -> i32
+             llvm.return %1 : i32
+           }
+         }",
+    ) else {
+        return Err(CoblangError::MlirIrBuild {
+            construct: "Module::parse",
+            message: String::from("tail call test module"),
+        });
+    };
+    let _ = &mut parsed;
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited FFI test exercising `LLVMIsACallInst`, `LLVMIsAReturnInst`, and `LLVMSetTailCall`."
+    )]
+    // SAFETY: Isolated `LLVMContext` and translated `LLVMModule` disposed before returning.
+    unsafe {
+        let ll_ctx = LLVMContextCreate();
+        let ll_mod: LLVMModuleRef = mlirTranslateModuleToLLVMIR(
+            parsed.as_operation().to_raw(),
+            ll_ctx.cast::<LLVMOpaqueContext>(),
+        )
+        .cast();
+        assert!(!ll_mod.is_null());
+        let mut saw_tail_marked = false;
+        let mut f = LLVMGetFirstFunction(ll_mod);
+        while !f.is_null() {
+            let bb = LLVMGetFirstBasicBlock(f);
+            if !bb.is_null() {
+                let mut inst = LLVMGetFirstInstruction(bb);
+                while !inst.is_null() {
+                    let next = LLVMGetNextInstruction(inst);
+                    if !LLVMIsACallInst(inst).is_null()
+                        && LLVMGetNumArgOperands(inst) == 0
+                        && !next.is_null()
+                        && !LLVMIsAReturnInst(next).is_null()
+                        && LLVMGetNumOperands(next) == 1
+                        && LLVMGetOperand(next, 0) == inst
+                    {
+                        assert_eq!(LLVMIsTailCall(inst), 0);
+                        LLVMSetTailCall(inst, 1);
+                        assert_ne!(LLVMIsTailCall(inst), 0);
+                        saw_tail_marked = true;
+                    }
+                    inst = next;
+                }
+            }
+            f = LLVMGetNextFunction(f);
+        }
+        assert!(saw_tail_marked);
+        LLVMDisposeModule(ll_mod);
+        LLVMContextDispose(ll_ctx);
+    }
+    let v_loc = Location::unknown(&m_ctx);
+    let v_blk = Block::new(&[]);
+    if let (Some(v4i8), Some(c_attr)) = (
+        Type::parse(&m_ctx, "vector<4xi8>"),
+        Attribute::parse(&m_ctx, "dense<1> : vector<4xi8>"),
+    ) {
+        let vc: Value<'_, '_> = v_blk
+            .append_operation(arith::constant(&m_ctx, c_attr, v_loc))
+            .result(0)?
+            .into();
+        let vcmp = v_blk.append_operation(arith::cmpi(&m_ctx, CmpiPredicate::Eq, vc, vc, v_loc));
+        assert_eq!(vcmp.result(0)?.r#type().to_string(), "vector<4xi1>");
+        let _ = v4i8;
+    }
+    Ok(())
+}

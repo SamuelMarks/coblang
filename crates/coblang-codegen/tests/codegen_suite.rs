@@ -1173,6 +1173,7 @@ fn coff_object_and_lto_bitcode_emission_coverage() -> Result<()> {
                 cpu_spec: TargetCpuSpec::BaselineForTriple,
                 runtime_link: RuntimeLinkStrategy::CrossLangThinLto,
                 lto_mode: LtoMode::Thin,
+                wasm_features: None,
             },
         )?;
         assert_eq!(bc.as_bytes().get(..2), Some(&b"BC"[..]));

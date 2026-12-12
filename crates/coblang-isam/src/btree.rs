@@ -1386,6 +1386,61 @@ impl PageIoFactory for MemoryIoFactory {
     }
 }
 
+/// [`PageIoFactory`] backed by a virtual file path inside [`coblang_fileio::MemoryVfs`].
+#[derive(Debug, Clone)]
+pub struct VfsIoFactory {
+    /// Shared virtual file system store.
+    vfs: coblang_fileio::MemoryVfs,
+    /// Target virtual file path.
+    path: PathBuf,
+}
+
+impl VfsIoFactory {
+    /// Constructs a [`VfsIoFactory`] binding `path` inside `vfs`.
+    ///
+    /// # Arguments
+    ///
+    /// * `vfs` - Shared [`coblang_fileio::MemoryVfs`].
+    /// * `path` - Virtual file path.
+    #[must_use]
+    pub fn new(vfs: coblang_fileio::MemoryVfs, path: &Path) -> Self {
+        Self {
+            vfs,
+            path: path.to_path_buf(),
+        }
+    }
+}
+
+impl PageIoFactory for VfsIoFactory {
+    /// Checks whether `self.path` exists in `self.vfs`.
+    fn exists(&self) -> bool {
+        use coblang_fileio::VirtualFsBackend as _;
+
+        self.vfs.file_exists(&self.path)
+    }
+
+    /// Opens an existing [`crate::page::VfsPageIo`] with `perm` permissions.
+    ///
+    /// # Arguments
+    ///
+    /// * `perm` - Read-only vs read-write access selector.
+    fn open_existing(&self, perm: DiskAccessPerm) -> Result<Box<dyn PageIo>> {
+        Ok(Box::new(crate::page::VfsPageIo::open_existing(
+            self.vfs.clone(),
+            &self.path,
+            perm,
+        )?))
+    }
+
+    /// Creates or truncates `self.path` inside `self.vfs` to zero pages.
+    fn create_truncated(&self) -> Result<Box<dyn PageIo>> {
+        Ok(Box::new(crate::page::VfsPageIo::create_truncated(
+            self.vfs.clone(),
+            &self.path,
+        )?))
+    }
+}
+
 /// Logical state of the ISO COBOL File Position Indicator (FPI).
 #[derive(Debug, Clone)]
 enum FpiPosition {
@@ -1546,6 +1601,31 @@ impl IsamFile {
     ) -> Self {
         Self::new_with_factory(
             Box::new(MemoryIoFactory::new(disk)),
+            schema,
+            access_mode,
+            optionality,
+        )
+    }
+
+    /// Creates a closed [`IsamFile`] backed by a virtual path inside [`coblang_fileio::MemoryVfs`].
+    ///
+    /// # Arguments
+    ///
+    /// * `vfs` - Shared [`coblang_fileio::MemoryVfs`].
+    /// * `path` - Virtual file path.
+    /// * `schema` - Validated `FD`/`SELECT` [`IsamSchema`].
+    /// * `access_mode` - Declared [`IsamAccessMode`].
+    /// * `optionality` - Declared [`FileOptionality`].
+    #[must_use]
+    pub fn new_vfs(
+        vfs: coblang_fileio::MemoryVfs,
+        path: &Path,
+        schema: IsamSchema,
+        access_mode: IsamAccessMode,
+        optionality: FileOptionality,
+    ) -> Self {
+        Self::new_with_factory(
+            Box::new(VfsIoFactory::new(vfs, path)),
             schema,
             access_mode,
             optionality,

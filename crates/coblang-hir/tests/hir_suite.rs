@@ -239,6 +239,22 @@ fn hir_type_non_decimal_categories_and_static_sizes() {
         assert_eq!(ty.category(), expected_cat);
         assert_eq!(ty.static_byte_size(), expected_bytes);
     }
+
+    for ptr_ty in [
+        HirType::Pointer,
+        HirType::ProgramPointer,
+        HirType::Index,
+        HirType::ObjectRef { class_sym: None },
+    ] {
+        assert_eq!(
+            ptr_ty.static_byte_size_for_target(coblang_common::PointerByteWidth::Bytes4),
+            4
+        );
+        assert_eq!(
+            ptr_ty.static_byte_size_for_target(coblang_common::PointerByteWidth::Bytes8),
+            8
+        );
+    }
 }
 
 /// Exercises [`ExceptionCheckMask`] bit constructors, union, and flag queries.

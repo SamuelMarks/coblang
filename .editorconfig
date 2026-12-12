@@ -182,9 +182,9 @@ trim_trailing_whitespace = false
 indent_style = tab
 trim_trailing_whitespace = false
 
-[tests/expectations/baseline.toml]
+[tests/expectations/baseline*.toml]
 indent_style = tab
 trim_trailing_whitespace = false
 
-[tests/expectations/SCOREBOARD.json]
+[tests/expectations/SCOREBOARD*.json]
 insert_final_newline = false

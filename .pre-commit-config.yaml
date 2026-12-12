@@ -20,7 +20,7 @@ repos:
       - id: check-case-conflict
       - id: check-yaml
       - id: check-toml
-        exclude: ^tests/expectations/baseline\.toml$
+        exclude: ^tests/expectations/baseline(-[A-Za-z0-9_.-]+)?\.toml$
       - id: check-json
       - id: check-executables-have-shebangs
       - id: check-shebang-scripts-are-executable
@@ -28,9 +28,9 @@ repos:
         args: ["--fix=lf"]
         exclude: (\.(bat|cmd|ps1)$|\.crlf\.)
       - id: end-of-file-fixer
-        exclude: (^tests/expectations/SCOREBOARD\.json$|\.bundle$)
+        exclude: (^tests/expectations/SCOREBOARD(_[A-Za-z0-9_.-]+)?\.json$|\.bundle$)
       - id: trailing-whitespace
-        exclude: (\.bundle$|^tests/expectations/baseline\.toml$|\.md$|\.(cob|COB|cbl|CBL|cpy|CPY|pco)$)
+        exclude: (\.bundle$|^tests/expectations/baseline(-[A-Za-z0-9_.-]+)?\.toml$|\.md$|\.(cob|COB|cbl|CBL|cpy|CPY|pco)$)
 
   # ---------------------------------------------------------------------------
   # Rust & coblang workspace gates + README '% doc coverage' & '% test coverage' shields

@@ -8,7 +8,7 @@ use coblang_xml_json::{JsonValue, escape_json_string_into, parse_json_document};
 use crate::domain::{
     BenchmarkHostPlatform, BenchmarkSuiteReport, BenchmarkWorkloadRow, ByteSize,
     CompilerModeMetrics, MergeReportsCliArgs, Microseconds, OracleSlotState, ReleaseTagName,
-    RequiredPlatformSet, RunnerHardwareMetadata, SampleStats, WorkloadStem,
+    RequiredPlatformSet, RunnerHardwareMetadata, SampleStats, WasmWorkloadMetrics, WorkloadStem,
 };
 use crate::markdown::{
     BenchmarkTableMeta, render_benchmark_json, render_benchmark_table_with_meta,
@@ -278,13 +278,77 @@ fn parse_workload_row(item: &JsonValue, path_label: &str) -> Result<BenchmarkWor
     };
     let coblang_o2 = parse_mode_metrics(o2_val, "coblang_o2", path_label)?;
     let coblang_o3 = parse_mode_metrics(o3_val, "coblang_o3", path_label)?;
+    let wasm = parse_optional_wasm_metrics(item, path_label)?;
     Ok(BenchmarkWorkloadRow {
         stem,
         cobc,
         gcobol,
         coblang_o2,
         coblang_o3,
+        wasm,
     })
+}
+
+/// Parses optional `"wasm"` WebAssembly JIT/AOT/size telemetry (`null`, omitted, or object) from a workload JSON item.
+///
+/// # Arguments
+///
+/// * `item` - Workload JSON object.
+/// * `path_label` - Source file path label for [`CoblangError::BenchmarkReportSchema`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::BenchmarkReportSchema`] if `"wasm"` is malformed.
+fn parse_optional_wasm_metrics(
+    item: &JsonValue,
+    path_label: &str,
+) -> Result<Option<WasmWorkloadMetrics>> {
+    match get_field(item, "wasm") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(w_obj @ JsonValue::Object(_)) => {
+            let Some(o2_val) = get_field(w_obj, "o2_jit") else {
+                return Err(CoblangError::BenchmarkReportSchema {
+                    path: path_label.to_owned(),
+                    field: "wasm",
+                    message: String::from("missing `o2_jit` inside `wasm`"),
+                });
+            };
+            let Some(o3_val) = get_field(w_obj, "o3_jit") else {
+                return Err(CoblangError::BenchmarkReportSchema {
+                    path: path_label.to_owned(),
+                    field: "wasm",
+                    message: String::from("missing `o3_jit` inside `wasm`"),
+                });
+            };
+            let o2_jit = parse_mode_metrics(o2_val, "o2_jit", path_label)?;
+            let o3_jit = parse_mode_metrics(o3_val, "o3_jit", path_label)?;
+            let aot_med = require_u64(w_obj, "o3_aot_median_us", path_label)?;
+            let aot_std = require_u64(w_obj, "o3_aot_stddev_us", path_label)?;
+            let aot_rss = require_u64(w_obj, "o3_aot_peak_rss_bytes", path_label)?;
+            let cwasm_bytes = require_u64(w_obj, "cwasm_bytes", path_label)?;
+            let oz_raw_bytes = require_u64(w_obj, "oz_raw_bytes", path_label)?;
+            let oz_gzip_bytes = require_u64(w_obj, "oz_gzip_bytes", path_label)?;
+            Ok(Some(WasmWorkloadMetrics {
+                o2_jit,
+                o3_jit,
+                o3_aot_execution: SampleStats {
+                    median: Microseconds::from_raw(aot_med),
+                    stddev: Microseconds::from_raw(aot_std),
+                    peak_rss: ByteSize::from_raw(aot_rss),
+                },
+                cwasm_aot_bytes: ByteSize::from_raw(cwasm_bytes),
+                oz_raw_bytes: ByteSize::from_raw(oz_raw_bytes),
+                oz_gzip_bytes: ByteSize::from_raw(oz_gzip_bytes),
+            }))
+        }
+        Some(
+            JsonValue::Bool(_) | JsonValue::Number(_) | JsonValue::Str(_) | JsonValue::Array(_),
+        ) => Err(CoblangError::BenchmarkReportSchema {
+            path: path_label.to_owned(),
+            field: "wasm",
+            message: String::from("expected object or null for `wasm`"),
+        }),
+    }
 }
 
 /// Deserializes a [`BenchmarkSuiteReport`] from RFC 8259 JSON produced by [`render_benchmark_json`].

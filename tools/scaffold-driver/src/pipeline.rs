@@ -6,17 +6,19 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use coblang_codegen::{
-    CodegenEmissionOptions, DebugInfoEmissionConfig, LinkArtifactKind,
-    build_dwarf_compile_unit_spec, emit_debug_info_for_format, emit_llvm_ir_text,
+    CodegenEmissionOptions, DebugInfoEmissionConfig, HostWasmFsProbe, LinkArtifactKind,
+    WasmLinkerSpec, build_dwarf_compile_unit_spec, collect_llvm_module_wasm_exports,
+    discover_wasm_ld, discover_wasm_sysroot, emit_debug_info_for_format, emit_llvm_ir_text,
     emit_target_assembly, emit_target_object_with_options, format_combined_command_error,
-    host_default_target_triple, locate_runtime_lib_dir, resolve_output_path,
-    translate_to_llvm_module,
+    host_default_target_triple, invoke_wasm_linker, locate_runtime_lib_dir, maybe_run_wasm_opt,
+    resolve_output_path, translate_to_llvm_module,
 };
 #[cfg(not(windows))]
 use coblang_codegen::{LinkerInvocationSpec, invoke_system_linker};
 use coblang_common::{
     CoblangError, CobolExitCode, CompilationMode, DebugInfoFormat, DriverFlavor, FeatureTag,
     LtoMode, OptimizationLevel, Result, RuntimeLinkStrategy, TargetObjectFormat, TextEncoding,
+    WasmExecutionModel, WasmFeatureProfile, WasmFeatureSet, WasmTargetTripleKind,
 };
 use coblang_diag::{
     Diagnostic, DiagnosticCode, DiagnosticSink, DialectConfig, SourceMap, SymbolInterner,
@@ -25,7 +27,7 @@ use coblang_diag::{
 use coblang_dynload::{CobcrunExecSpec, execute_cobcrun_session};
 use coblang_hir::ResolvedHirModule;
 use coblang_mlir::{
-    CobolMlirContext, MainEntryMode, lower_cobol_to_llvm_mlir, lower_hir_to_cobol_mlir,
+    CobolMlirContext, MainEntryMode, lower_cobol_to_llvm_mlir_for_target, lower_hir_to_cobol_mlir,
     run_cobol_opt_passes,
 };
 use coblang_pp::{
@@ -45,6 +47,10 @@ use crate::cli_features::{
 use crate::runtime_conf::{
     EvaluatedRuntimeConfig, evaluate_runtime_config, is_known_compiler_conf_key,
     prevalidate_compiler_conf, write_runtime_conf_report,
+};
+use crate::wasm_runtime::{
+    WasmtimeInvocationPlan, emit_wasm_interface_sidecars_if_requested, execute_wasm_via_wasmtime,
+    find_wasm_module_for_cobcrun, has_wasm_magic_header, maybe_package_wasm_component,
 };
 use crate::{
     DependencyEmissionMode, DependencyOutputSpec, EXIT_CLI_USAGE, EXIT_INPUT_ERROR, JobRunSpec,
@@ -790,20 +796,74 @@ fn apply_single_extra_driver_flag(
         if !apply_ebcdic_table_cli_flag(accum.dialect_cfg, tbl_spec, cwd, ebcdic_lbl, stderr) {
             return Ok(false);
         }
-    } else if let Some(triple) = flag.strip_prefix("--target=") {
-        accum.dialect_cfg.apply_target_triple(triple.trim());
-    } else if matches!(
-        flag,
-        "-flto" | "-flto=thin" | "-flto=full" | "-fno-lto" | "-gdwarf" | "-gcodeview"
-    ) || flag.starts_with("-march=")
-        || flag.starts_with("-mcpu=")
-        || flag.starts_with("-fuse-ld=")
-    {
-        // Handled by codegen/linker emission options.
+    } else if try_apply_wasm_or_codegen_extra_flag(flag, parsed, accum.dialect_cfg)? {
+        // Handled by WASM/codegen/linker emission options.
     } else {
         apply_extra_dialect_flag(accum.dialect_cfg, flag, cwd)?;
     }
     Ok(true)
+}
+
+/// Validates and applies codegen, LTO, and WebAssembly CLI flags in `apply_single_extra_flag`.
+///
+/// # Arguments
+///
+/// * `flag` - Normalized extra CLI flag token.
+/// * `parsed` - Full [`ParsedDriverInvocation`].
+/// * `cfg` - Mutable [`DialectConfig`] updated when `--target=` is present.
+///
+/// # Errors
+///
+/// Propagates validation errors from `-mwasm-profile=`, `--wasm-stack-size=`, or `--wasm-*-memory=`.
+fn try_apply_wasm_or_codegen_extra_flag(
+    flag: &str,
+    parsed: &ParsedDriverInvocation,
+    cfg: &mut DialectConfig,
+) -> Result<bool> {
+    if let Some(triple) = flag.strip_prefix("--target=") {
+        cfg.apply_target_triple(triple.trim());
+        return Ok(true);
+    }
+    if let Some(raw_prof) = flag.strip_prefix("-mwasm-profile=") {
+        let _ = WasmFeatureProfile::parse_cli_value(raw_prof)?;
+        return Ok(true);
+    }
+    if flag.starts_with("--wasm-stack-size=") {
+        let _ = parsed.resolve_wasm_stack_reserve()?;
+        return Ok(true);
+    }
+    if flag.starts_with("--wasm-initial-memory=") || flag.starts_with("--wasm-max-memory=") {
+        let is_mem64 = parsed
+            .target_triple_override()
+            .and_then(|t| WasmTargetTripleKind::parse_triple(t).ok())
+            .is_some_and(WasmTargetTripleKind::is_memory64);
+        let _ = parsed.resolve_wasm_memory_pages(is_mem64)?;
+        return Ok(true);
+    }
+    Ok(matches!(
+        flag,
+        "-flto"
+            | "-flto=thin"
+            | "-flto=full"
+            | "-fno-lto"
+            | "-fwasm-opt"
+            | "-fno-wasm-opt"
+            | "-fwasm-preinit"
+            | "-fno-wasm-preinit"
+            | "--wasm-component"
+            | "-fno-wasm-component"
+            | "--emit-wit"
+            | "--emit-js-glue"
+            | "-gdwarf"
+            | "-gcodeview"
+    ) || flag.starts_with("-march=")
+        || flag.starts_with("-mcpu=")
+        || flag.starts_with("-fuse-ld=")
+        || flag.starts_with("--wasm-sysroot=")
+        || flag.starts_with("--wasm-ld=")
+        || flag.starts_with("--emit-wit=")
+        || flag.starts_with("--emit-js-glue=")
+        || WasmFeatureSet::empty().apply_cli_toggle(flag))
 }
 
 /// Updates `ec-size-*` entries in `cfg.feature_rules` for CLI `-fec=<spec>` and `-fno-ec=<spec>`.
@@ -2208,7 +2268,7 @@ fn run_syntax_only_mode(
     let mut sink = DiagnosticSink::new(configs.warning_policy.clone(), 100);
     let mut empty_eof: Option<(String, u32)> = None;
 
-    for input in &parsed.inputs {
+    for (unit_idx, input) in parsed.inputs.iter().enumerate() {
         let (disp_name, caller_dir, src_text) = load_cobol_unit_source(input, cwd, stdin_buf)?;
         let unit_res = preprocess_source_file_with_env(
             &disp_name,
@@ -2246,9 +2306,21 @@ fn run_syntax_only_mode(
             return Ok(EXIT_INPUT_ERROR);
         }
         let group = parse_preprocessed_unit(&unit, &configs.dialect_cfg, &mut interner, &mut sink)?;
-        let hir_result: Result<ResolvedHirModule> =
+        let hir_result =
             lower_compilation_group(&group, &configs.dialect_cfg, &mut interner, &mut sink);
-        let _ = hir_result;
+        if let Ok(hir) = &hir_result
+            && unit_idx == 0
+        {
+            let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
+            emit_wasm_interface_sidecars_if_requested(
+                parsed,
+                hir,
+                &interner,
+                input,
+                cleaned_out.as_deref(),
+                cwd,
+            )?;
+        }
 
         if let Some(req) = &configs.listing_req {
             let rendered_lst = render_compiler_listing_with_sources(
@@ -2371,6 +2443,193 @@ fn is_c_or_asm_companion_input(input: &str, cwd: &Path) -> bool {
     false
 }
 
+/// Resolves a `clang` executable capable of `--target=wasm32-*` cross-compilation.
+///
+/// # Arguments
+///
+/// * `env_lookup` - Environment variable lookup callback.
+/// * `is_windows_host` - `true` when running on a Windows host (`clang.exe`).
+#[must_use]
+pub fn resolve_wasm_companion_clang_bin(
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    is_windows_host: bool,
+) -> PathBuf {
+    if let Some(explicit) = env_lookup("COBLANG_CLANG").filter(|v| !v.trim().is_empty()) {
+        return PathBuf::from(explicit.trim());
+    }
+    let clang_name = if is_windows_host {
+        "clang.exe"
+    } else {
+        "clang"
+    };
+    for var in [
+        "WASI_SDK_PATH",
+        "MLIR_SYS_200_PREFIX",
+        "LLVM_SYS_201_PREFIX",
+        "MLIR_SYS_230_PREFIX",
+        "LLVM_SYS_231_PREFIX",
+    ] {
+        if let Some(prefix) = env_lookup(var).filter(|v| !v.trim().is_empty()) {
+            let cand = Path::new(prefix.trim()).join("bin").join(clang_name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    PathBuf::from(clang_name)
+}
+
+/// Returns `true` when `dir` contains WASI C headers under either `include/signal.h` or
+/// multiarch `include/wasm32-wasip1/signal.h`.
+///
+/// # Arguments
+///
+/// * `dir` - Candidate WASI sysroot directory.
+#[must_use]
+fn has_wasi_c_sysroot_headers(dir: &Path) -> bool {
+    dir.join("include").join("signal.h").is_file()
+        || dir
+            .join("include")
+            .join("wasm32-wasip1")
+            .join("signal.h")
+            .is_file()
+}
+
+/// Locates an optional WASI C sysroot directory containing `include/[wasm32-wasip1/]signal.h` for `clang --sysroot=...`.
+///
+/// # Arguments
+///
+/// * `parsed` - Parsed driver CLI options.
+/// * `cwd` - Working directory.
+/// * `env_lookup` - Environment variable lookup callback.
+#[must_use]
+pub fn resolve_wasi_c_sysroot_with_headers(
+    parsed: &ParsedDriverInvocation,
+    cwd: &Path,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    let mut cands = Vec::new();
+    let push_sysroot_layouts = |cands: &mut Vec<PathBuf>, p: PathBuf| {
+        cands.push(
+            p.join("lib")
+                .join("coblang")
+                .join("wasm32-wasip1")
+                .join("sysroot"),
+        );
+        cands.push(p.join("sysroot"));
+        cands.push(p.join("share").join("wasi-sysroot"));
+        cands.push(p);
+    };
+    if let Some(exp) = parsed.wasm_sysroot_override() {
+        push_sysroot_layouts(&mut cands, cwd.join(exp));
+    }
+    for var in ["COBLANG_WASM_SYSROOT", "WASI_SDK_PATH"] {
+        if let Some(val) = env_lookup(var).filter(|v| !v.trim().is_empty()) {
+            push_sysroot_layouts(&mut cands, PathBuf::from(val.trim()));
+        }
+    }
+    cands
+        .into_iter()
+        .find(|dir| has_wasi_c_sysroot_headers(dir))
+}
+
+/// Cross-compiles a companion `.c` or `.s` input to a WebAssembly relocatable `.o` object file.
+///
+/// # Arguments
+///
+/// * `c_path` - Source `.c` or `.s` file path.
+/// * `obj_out` - Destination WebAssembly `.o` path.
+/// * `wasm_kind` - Target [`WasmTargetTripleKind`].
+/// * `parsed` - Parsed driver CLI options.
+/// * `env_vars` - Explicit `(KEY, VALUE)` environment overrides.
+/// * `cwd` - Working directory.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if MC assembly or `clang --target=<wasm_triple>` fails.
+fn compile_wasm_c_companion_object(
+    c_path: &Path,
+    obj_out: &Path,
+    wasm_kind: WasmTargetTripleKind,
+    parsed: &ParsedDriverInvocation,
+    env_vars: &[(String, String)],
+    cwd: &Path,
+) -> Result<()> {
+    ensure_parent_dir(obj_out);
+    let llvm_triple = wasm_kind.llvm_target_triple_str();
+    if CompanionCcLanguage::from_source_path(c_path) != CompanionCcLanguage::CSource {
+        let asm_src = std::fs::read_to_string(c_path)?;
+        let obj = coblang_codegen::assemble_inline_asm_to_object(
+            &asm_src,
+            llvm_triple,
+            parsed.optimization,
+        )?;
+        std::fs::write(obj_out, obj.as_bytes())?;
+        return Ok(());
+    }
+    let env_lookup = |k: &str| {
+        env_vars
+            .iter()
+            .rfind(|(ek, _)| ek == k)
+            .map(|(_, ev)| ev.clone())
+            .or_else(|| std::env::var(k).ok())
+    };
+    let clang_bin = resolve_wasm_companion_clang_bin(&env_lookup, cfg!(windows));
+    let mut cmd = std::process::Command::new(&clang_bin);
+    cmd.arg(format!("--target={llvm_triple}"))
+        .arg("-O2")
+        .arg("-c")
+        .arg("-I")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../crates/coblang-rt-abi/include"
+        ));
+    if matches!(
+        wasm_kind,
+        WasmTargetTripleKind::Wasm32Wasip1
+            | WasmTargetTripleKind::Wasm32Wasip1Threads
+            | WasmTargetTripleKind::Wasm32Wasip2
+    ) && let Some(sysroot_dir) = resolve_wasi_c_sysroot_with_headers(parsed, cwd, &env_lookup)
+    {
+        cmd.arg(format!("--sysroot={}", sysroot_dir.display()))
+            .arg("-D_WASI_EMULATED_SIGNAL");
+        let triple_inc = sysroot_dir
+            .join("include")
+            .join(wasm_kind.canonical_triple_str());
+        let wasip1_inc = sysroot_dir.join("include").join("wasm32-wasip1");
+        if triple_inc.is_dir() {
+            cmd.arg("-isystem").arg(triple_inc);
+        } else if wasip1_inc.is_dir() {
+            cmd.arg("-isystem").arg(wasip1_inc);
+        }
+    }
+    for dir in &parsed.include_dirs {
+        cmd.arg("-I").arg(cwd.join(dir.trim_end_matches(['/', BS])));
+    }
+    if !has_explicit_c_std_flag(&parsed.c_compiler_flags) {
+        cmd.arg("-std=gnu17");
+    }
+    for cflag in &parsed.c_compiler_flags {
+        for tok in cflag.split_whitespace() {
+            cmd.arg(tok);
+        }
+    }
+    cmd.arg(c_path).arg("-o").arg(obj_out);
+    let output = cmd.output().map_err(|err| CoblangError::LinkerInvocation {
+        linker_bin: clang_bin.display().to_string(),
+        exit_code: None,
+        stderr: err.to_string(),
+    })?;
+    if !output.status.success() {
+        return Err(CoblangError::LinkerInvocation {
+            linker_bin: clang_bin.display().to_string(),
+            exit_code: output.status.code(),
+            stderr: format_combined_command_error(&output.stdout, &output.stderr),
+        });
+    }
+    Ok(())
+}
+
 /// Compiles a companion `.c`, `.s`, `.S`, or `.asm` source file into a native PIC `.o` object file using `cc`.
 ///
 /// # Arguments
@@ -2378,6 +2637,7 @@ fn is_c_or_asm_companion_input(input: &str, cwd: &Path) -> bool {
 /// * `c_path` - Full path to the `.c`, `.s`, `.S`, or `.asm` source file.
 /// * `obj_out` - Destination `.o` object file path.
 /// * `parsed` - Parsed CLI invocation (`include_dirs`, `c_compiler_flags`).
+/// * `env_vars` - Explicit `(KEY, VALUE)` environment overrides.
 /// * `cwd` - Working directory.
 ///
 /// # Errors
@@ -2388,8 +2648,15 @@ fn compile_c_companion_object(
     c_path: &Path,
     obj_out: &Path,
     parsed: &ParsedDriverInvocation,
+    env_vars: &[(String, String)],
     cwd: &Path,
 ) -> Result<()> {
+    if let Some(wasm_kind) = parsed
+        .target_triple_override()
+        .and_then(|t| WasmTargetTripleKind::parse_triple(t).ok())
+    {
+        return compile_wasm_c_companion_object(c_path, obj_out, wasm_kind, parsed, env_vars, cwd);
+    }
     ensure_parent_dir(obj_out);
     let mut cmd = std::process::Command::new("cc");
     cmd.arg("-c").arg("-fPIC").arg("-I").arg(concat!(
@@ -2440,6 +2707,7 @@ fn compile_c_companion_object(
 /// * `c_path` - Full path to the `.c`, `.s`, or `.asm` source file.
 /// * `obj_out` - Destination `.obj` / `.o` file path.
 /// * `parsed` - Parsed CLI invocation.
+/// * `env_vars` - Explicit `(KEY, VALUE)` environment overrides.
 /// * `cwd` - Working directory.
 ///
 /// # Errors
@@ -2450,6 +2718,7 @@ fn compile_c_companion_object(
     c_path: &Path,
     obj_out: &Path,
     parsed: &ParsedDriverInvocation,
+    env_vars: &[(String, String)],
     cwd: &Path,
 ) -> Result<()> {
     use coblang_codegen::{
@@ -2457,6 +2726,12 @@ fn compile_c_companion_object(
     };
     use coblang_common::TargetArch;
 
+    if let Some(wasm_kind) = parsed
+        .target_triple_override()
+        .and_then(|t| WasmTargetTripleKind::parse_triple(t).ok())
+    {
+        return compile_wasm_c_companion_object(c_path, obj_out, wasm_kind, parsed, env_vars, cwd);
+    }
     ensure_parent_dir(obj_out);
     let triple = parsed
         .target_triple_override()
@@ -2588,6 +2863,7 @@ pub fn build_msvc_cl_companion_args(
 /// * `parsed` - Parsed driver CLI options.
 /// * `input` - `.c` or `.s` input path string.
 /// * `input_idx` - 0-based input ordinal.
+/// * `env_vars` - Explicit `(KEY, VALUE)` environment overrides.
 /// * `cwd` - Working directory.
 /// * `link_objects` - Accumulated linker object inputs.
 /// * `scratch_objects` - Accumulated temporary `.o` files to remove after linking.
@@ -2599,6 +2875,7 @@ fn stage_c_companion_input(
     parsed: &ParsedDriverInvocation,
     input: &str,
     input_idx: usize,
+    env_vars: &[(String, String)],
     cwd: &Path,
     link_objects: &mut Vec<PathBuf>,
     scratch_objects: &mut Vec<PathBuf>,
@@ -2619,7 +2896,7 @@ fn stage_c_companion_input(
     } else {
         cwd.join(input)
     };
-    compile_c_companion_object(&full_in, &out_obj, parsed, cwd)?;
+    compile_c_companion_object(&full_in, &out_obj, parsed, env_vars, cwd)?;
     link_objects.push(out_obj);
     Ok(())
 }
@@ -2843,6 +3120,7 @@ static CTOR_SHIM_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// # Arguments
 ///
 /// * `parsed` - Parsed driver CLI options.
+/// * `env_vars` - Explicit `(KEY, VALUE)` environment overrides.
 /// * `cwd` - Working directory.
 /// * `continue_after_lines` - `(file_basename, line)` pairs for `CONTINUE AFTER` statements.
 /// * `link_objects` - Accumulated linker object inputs.
@@ -2853,6 +3131,7 @@ static CTOR_SHIM_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// Propagates temporary `.c` write or `cc` object compilation errors.
 fn stage_runtime_ctor_shim_if_needed(
     parsed: &ParsedDriverInvocation,
+    env_vars: &[(String, String)],
     cwd: &Path,
     continue_after_lines: &[(String, u32)],
     link_objects: &mut Vec<PathBuf>,
@@ -2864,8 +3143,12 @@ fn stage_runtime_ctor_shim_if_needed(
     ) {
         return Ok(());
     }
-    let need_sigterm =
-        parsed.flavor == DriverFlavor::Cobc && parsed.mode == CompilationMode::BuildExecutable;
+    let wasm_kind_opt = parsed
+        .target_triple_override()
+        .and_then(|t| WasmTargetTripleKind::parse_triple(t).ok());
+    let need_sigterm = parsed.flavor == DriverFlavor::Cobc
+        && parsed.mode == CompilationMode::BuildExecutable
+        && wasm_kind_opt.is_none();
     let mut callfh_sym: Option<&str> = None;
     let mut implicit_init = false;
     for flag in &parsed.extra_flags {
@@ -2905,7 +3188,7 @@ fn stage_runtime_ctor_shim_if_needed(
     let tmp_c = cwd.join(format!("__coblang_ctor_{pid}_{seq}.c"));
     let tmp_o = cwd.join(format!("__coblang_ctor_{pid}_{seq}.o"));
     std::fs::write(&tmp_c, c_code.as_bytes())?;
-    let compile_res = compile_c_companion_object(&tmp_c, &tmp_o, parsed, cwd);
+    let compile_res = compile_c_companion_object(&tmp_c, &tmp_o, parsed, env_vars, cwd);
     let _ = std::fs::remove_file(&tmp_c);
     compile_res?;
     link_objects.push(tmp_o.clone());
@@ -3212,6 +3495,17 @@ fn disambiguate_multi_unit_entries(
     Ok(())
 }
 
+/// Staged object files, temporary scratch `.o` paths, and exported WASM C-ABI symbols accumulated across [`run_codegen_mode`].
+#[derive(Default)]
+struct LinkStagingState {
+    /// Ordered linker object/archive inputs.
+    link_objects: Vec<PathBuf>,
+    /// Temporary `.o` paths removed after linking unless `-save-temps` is active.
+    scratch_objects: Vec<PathBuf>,
+    /// Defined user-facing C-ABI function symbols collected from translated LLVM modules for WASM reactor `--export`.
+    wasm_c_exports: Vec<String>,
+}
+
 /// Executes MLIR 20 -> LLVM 20 compilation and optional native linking (`-emit-llvm`, `-S`, `-c`, `-m`, `-x`).
 ///
 /// # Arguments
@@ -3245,8 +3539,7 @@ fn run_codegen_mode(
         copybook_resolver: &resolver,
     };
 
-    let mut link_objects: Vec<PathBuf> = Vec::new();
-    let mut scratch_objects: Vec<PathBuf> = Vec::new();
+    let mut staging = LinkStagingState::default();
     let mut continue_after_lines: Vec<(String, u32)> = Vec::new();
     let mut seen_entries: BTreeSet<String> = BTreeSet::new();
     let mut md_rules = String::new();
@@ -3262,7 +3555,7 @@ fn run_codegen_mode(
             } else {
                 cwd.join(input)
             };
-            link_objects.push(p);
+            staging.link_objects.push(p);
             continue;
         }
         if is_c_or_asm_companion_input(input, cwd) {
@@ -3270,9 +3563,10 @@ fn run_codegen_mode(
                 parsed,
                 input,
                 input_idx,
+                env_vars,
                 cwd,
-                &mut link_objects,
-                &mut scratch_objects,
+                &mut staging.link_objects,
+                &mut staging.scratch_objects,
             )?;
             continue;
         }
@@ -3311,14 +3605,14 @@ fn run_codegen_mode(
             input,
             &mut cobol_idx,
             &mut seen_entries,
-            (stdout, &mut link_objects, &mut scratch_objects),
+            (stdout, &mut staging),
         )? {
             return Ok(0);
         }
     }
 
     if had_frontend_error {
-        for tmp_o in &scratch_objects {
+        for tmp_o in &staging.scratch_objects {
             let _ = std::fs::remove_file(tmp_o);
         }
         return Ok(EXIT_INPUT_ERROR);
@@ -3327,14 +3621,14 @@ fn run_codegen_mode(
     emit_codegen_dependency_rules_if_needed(parsed, &md_rules, cwd, stdout)?;
     stage_runtime_ctor_shim_if_needed(
         parsed,
+        env_vars,
         cwd,
         &continue_after_lines,
-        &mut link_objects,
-        &mut scratch_objects,
+        &mut staging.link_objects,
+        &mut staging.scratch_objects,
     )?;
 
-    let linked_artifact =
-        finalize_link_if_needed(parsed, env_vars, cwd, &link_objects, &scratch_objects)?;
+    let linked_artifact = finalize_link_if_needed(parsed, env_vars, cwd, &staging)?;
     if let (Some(job), Some(artifact_path)) = (&parsed.job_run, linked_artifact.as_deref()) {
         return run_compiled_job(parsed, job, artifact_path, env_vars, cwd, stdout, stderr);
     }
@@ -3384,7 +3678,7 @@ fn emit_codegen_dependency_rules_if_needed(
 /// * `input` - Input source path.
 /// * `cobol_idx` - Mutable 0-based COBOL unit counter.
 /// * `seen_entries` - Seen `PROGRAM-ID` names across multi-file units.
-/// * `stage_io` - `(stdout, link_objects, scratch_objects)` tuple.
+/// * `stage_io` - `(stdout, staging)` output sinks.
 ///
 /// # Errors
 ///
@@ -3396,9 +3690,9 @@ fn lower_and_stage_unit(
     input: &str,
     cobol_idx: &mut usize,
     seen_entries: &mut BTreeSet<String>,
-    stage_io: (&mut dyn Write, &mut Vec<PathBuf>, &mut Vec<PathBuf>),
+    stage_io: (&mut dyn Write, &mut LinkStagingState),
 ) -> Result<bool> {
-    let (stdout, link_objects, scratch_objects) = stage_io;
+    let (stdout, staging) = stage_io;
     let emit_cobol_mlir = parsed.extra_flags.iter().any(|f| f == "--emit-mlir");
     let emit_llvm_mlir = parsed.extra_flags.iter().any(|f| f == "--emit-mlir-llvm");
     let force_main = parsed.extra_flags.iter().any(|f| f == "-main");
@@ -3406,6 +3700,17 @@ fn lower_and_stage_unit(
 
     let (hir, syms) = (&mut bundle.resolved_hir, &mut bundle.interner);
     disambiguate_multi_unit_entries(hir, syms, seen_entries, *cobol_idx)?;
+    if *cobol_idx == 0 {
+        let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
+        emit_wasm_interface_sidecars_if_requested(
+            parsed,
+            &bundle.resolved_hir,
+            &bundle.interner,
+            input,
+            cleaned_out.as_deref(),
+            cwd,
+        )?;
+    }
 
     let mlir_ctx = CobolMlirContext::new();
     let cobol_mlir_res = lower_hir_to_cobol_mlir(
@@ -3430,8 +3735,20 @@ fn lower_and_stage_unit(
         return Ok(true);
     }
 
+    let target_uses_c_main = parsed
+        .target_triple_override()
+        .and_then(|t| WasmTargetTripleKind::parse_triple(t).ok())
+        .is_none_or(|wk| {
+            WasmExecutionModel::default_for_target(
+                wk,
+                parsed.mode == CompilationMode::CompileModule,
+            )
+            .requires_command_main()
+        });
+
     let main_mode = if ((parsed.mode == CompilationMode::BuildExecutable
         || parsed.executable_requested)
+        && target_uses_c_main
         && !has_c_main
         && *cobol_idx == 0)
         || force_main
@@ -3442,8 +3759,13 @@ fn lower_and_stage_unit(
     };
     *cobol_idx = cobol_idx.saturating_add(1);
 
-    let lowered_llvm =
-        lower_cobol_to_llvm_mlir(&mlir_ctx, &verified_cobol, parsed.optimization, main_mode)?;
+    let lowered_llvm = lower_cobol_to_llvm_mlir_for_target(
+        &mlir_ctx,
+        &verified_cobol,
+        parsed.optimization,
+        main_mode,
+        parsed.target_triple_override(),
+    )?;
 
     if emit_llvm_mlir {
         let out_res = write_textual_ir_output(
@@ -3465,7 +3787,7 @@ fn lower_and_stage_unit(
         cwd,
         input,
         *cobol_idx,
-        (stdout, link_objects, scratch_objects),
+        (stdout, staging),
     );
     stage_res?;
     Ok(false)
@@ -3498,6 +3820,20 @@ fn run_compiled_job(
     let split_args: Vec<String> = job.raw_args.as_deref().map_or_else(Vec::new, |s| {
         s.split_whitespace().map(String::from).collect()
     });
+
+    if has_wasm_magic_header(artifact_path) {
+        let argv0_str = artifact_path.display().to_string();
+        let plan = WasmtimeInvocationPlan {
+            wasm_path: artifact_path,
+            argv0: Some(&argv0_str),
+            guest_args: &split_args,
+            env_vars,
+            cwd,
+            invoke_export: None,
+        };
+        let req_entry = artifact_path.file_stem().and_then(std::ffi::OsStr::to_str);
+        return execute_wasm_via_wasmtime(&plan, req_entry, stdout, stderr);
+    }
 
     if parsed.mode == CompilationMode::BuildExecutable {
         let mut cmd = std::process::Command::new(artifact_path);
@@ -3559,7 +3895,7 @@ fn run_compiled_job(
 /// * `cwd` - Working directory.
 /// * `input` - Input source path.
 /// * `cobol_idx` - 1-based COBOL unit ordinal.
-/// * `outputs` - `(stdout, link_objects, scratch_objects)` output sinks.
+/// * `outputs` - `(stdout, staging)` output sinks.
 ///
 /// # Errors
 ///
@@ -3571,11 +3907,14 @@ fn translate_and_stage_llvm_unit(
     cwd: &Path,
     input: &str,
     cobol_idx: usize,
-    outputs: (&mut dyn Write, &mut Vec<PathBuf>, &mut Vec<PathBuf>),
+    outputs: (&mut dyn Write, &mut LinkStagingState),
 ) -> Result<()> {
-    let (stdout, link_objects, scratch_objects) = outputs;
+    let (stdout, staging) = outputs;
     let (hir_mod, source_map, interner) = hir_meta;
     let llvm_mod = translate_to_llvm_module(lowered_llvm)?;
+    staging
+        .wasm_c_exports
+        .extend(collect_llvm_module_wasm_exports(&llvm_mod));
     let triple = parsed
         .target_triple_override()
         .map_or_else(host_default_target_triple, String::from);
@@ -3607,8 +3946,8 @@ fn translate_and_stage_llvm_unit(
         &llvm_mod,
         &triple,
         stdout,
-        link_objects,
-        scratch_objects,
+        &mut staging.link_objects,
+        &mut staging.scratch_objects,
     )
 }
 
@@ -3652,8 +3991,7 @@ pub fn resolve_runtime_link_strategy(parsed: &ParsedDriverInvocation) -> Runtime
 /// * `parsed` - Parsed driver CLI options.
 /// * `env_vars` - Ambient environment pairs.
 /// * `cwd` - Working directory.
-/// * `link_objects` - Accumulated linker object inputs.
-/// * `scratch_objects` - Temporary `.o` files to remove unless `-save-temps` is active.
+/// * `staging` - Accumulated linker objects, scratch `.o` paths, and WASM C-ABI export names.
 ///
 /// # Errors
 ///
@@ -3662,17 +4000,30 @@ fn finalize_link_if_needed(
     parsed: &ParsedDriverInvocation,
     env_vars: &[(String, String)],
     cwd: &Path,
-    link_objects: &[PathBuf],
-    scratch_objects: &[PathBuf],
+    staging: &LinkStagingState,
 ) -> Result<Option<PathBuf>> {
     if matches!(
         parsed.mode,
         CompilationMode::CompileModule | CompilationMode::BuildExecutable
     ) {
         let save_temps = extract_save_temps_dir(parsed, cwd).is_some();
-        let link_res = link_compiled_objects(parsed, env_vars, cwd, link_objects);
+        let link_res = if let Some(wasm_kind) = parsed
+            .target_triple_override()
+            .and_then(|t| WasmTargetTripleKind::parse_triple(t).ok())
+        {
+            link_wasm_objects(
+                parsed,
+                wasm_kind,
+                env_vars,
+                cwd,
+                &staging.link_objects,
+                &staging.wasm_c_exports,
+            )
+        } else {
+            link_compiled_objects(parsed, env_vars, cwd, &staging.link_objects)
+        };
         if !save_temps {
-            for tmp_o in scratch_objects {
+            for tmp_o in &staging.scratch_objects {
                 let _ = std::fs::remove_file(tmp_o);
             }
         }
@@ -3734,10 +4085,14 @@ fn emit_or_stage_llvm_artifact(
             std::fs::write(out_path, asm_text.as_bytes())?;
         }
         CompilationMode::CompileObject => {
+            let wasm_features = WasmTargetTripleKind::parse_triple(triple)
+                .ok()
+                .and_then(|wk| parsed.resolve_wasm_features(wk).ok());
             let emit_opts = CodegenEmissionOptions {
                 cpu_spec: parsed.resolve_target_cpu_spec(),
                 runtime_link: resolve_runtime_link_strategy(parsed),
                 lto_mode: parsed.resolve_lto_mode(),
+                wasm_features,
             };
             let obj =
                 emit_target_object_with_options(llvm_mod, triple, parsed.optimization, &emit_opts)?;
@@ -3750,10 +4105,14 @@ fn emit_or_stage_llvm_artifact(
         | CompilationMode::BuildExecutable
         | CompilationMode::PreprocessOnly
         | CompilationMode::SyntaxOnly => {
+            let wasm_features = WasmTargetTripleKind::parse_triple(triple)
+                .ok()
+                .and_then(|wk| parsed.resolve_wasm_features(wk).ok());
             let emit_opts = CodegenEmissionOptions {
                 cpu_spec: parsed.resolve_target_cpu_spec(),
                 runtime_link: resolve_runtime_link_strategy(parsed),
                 lto_mode: parsed.resolve_lto_mode(),
+                wasm_features,
             };
             let obj =
                 emit_target_object_with_options(llvm_mod, triple, parsed.optimization, &emit_opts)?;
@@ -4000,6 +4359,163 @@ fn link_compiled_objects(
     Ok(output_path)
 }
 
+/// Builds the `wasm-ld` `--export=<sym>` symbol list for `parsed`, preserving explicit `-K` entries,
+/// auto-exporting compiled COBOL C-ABI wrapper symbols on reactor models (`WasiReactor`, `FreestandingReactor`),
+/// and appending `wizer.initialize` when `-fwasm-preinit` is active.
+///
+/// # Arguments
+///
+/// * `parsed` - Parsed driver CLI options.
+/// * `exec_model` - Active [`WasmExecutionModel`].
+/// * `wasm_c_exports` - Defined user-facing C-ABI function symbols collected from lowered LLVM units.
+#[must_use]
+pub fn build_wasm_exported_symbols(
+    parsed: &ParsedDriverInvocation,
+    exec_model: WasmExecutionModel,
+    wasm_c_exports: &[String],
+) -> Vec<String> {
+    let mut exported_symbols = parsed.static_entries.clone();
+    if !exec_model.requires_command_main() {
+        for sym in wasm_c_exports {
+            if !exported_symbols.contains(sym) {
+                exported_symbols.push(sym.clone());
+            }
+        }
+    }
+    if parsed.is_wasm_preinit_enabled() && !exported_symbols.iter().any(|s| s == "wizer.initialize")
+    {
+        exported_symbols.push(String::from("wizer.initialize"));
+    }
+    exported_symbols
+}
+
+/// Links WebAssembly relocatable `.o` / bitcode inputs into a `.wasm` binary via `wasm-ld` and optional `wasm-opt`.
+///
+/// Executes identically across Linux, macOS, and Windows MSVC hosts whenever `--target=wasm32-*` or `wasm64-*` is active.
+///
+/// # Arguments
+///
+/// * `parsed` - Parsed driver CLI options.
+/// * `target_kind` - Target [`WasmTargetTripleKind`].
+/// * `env_vars` - Explicit `(KEY, VALUE)` environment overrides.
+/// * `cwd` - Working directory.
+/// * `link_objects` - Accumulated WASM `.o` object inputs.
+/// * `wasm_c_exports` - Defined user-facing C-ABI function symbols collected from lowered LLVM units.
+///
+/// # Errors
+///
+/// Propagates `wasm-ld` discovery, WASM sysroot lookup, `wasm-ld` link, or `wasm-opt` optimizer errors.
+fn link_wasm_objects(
+    parsed: &ParsedDriverInvocation,
+    target_kind: WasmTargetTripleKind,
+    env_vars: &[(String, String)],
+    cwd: &Path,
+    link_objects: &[PathBuf],
+    wasm_c_exports: &[String],
+) -> Result<PathBuf> {
+    let host_os = crate::runtime_conf::HOST_RUNTIME_OS_FAMILY;
+    let env_lookup = |key: &str| {
+        env_vars
+            .iter()
+            .rfind(|(ek, _)| ek == key)
+            .map(|(_, ev)| ev.clone())
+            .or_else(|| std::env::var(key).ok())
+    };
+    let fs_probe = HostWasmFsProbe;
+    let exe_path = std::env::current_exe().ok();
+    let explicit_ld = parsed.wasm_ld_override().map(|p| cwd.join(p));
+    let explicit_sysroot = parsed.wasm_sysroot_override().map(|p| cwd.join(p));
+
+    let linker = discover_wasm_ld(
+        explicit_ld.as_deref(),
+        exe_path.as_deref(),
+        host_os,
+        &env_lookup,
+        &fs_probe,
+    )?;
+    let lto_mode = parsed.resolve_lto_mode();
+    let sysroot = discover_wasm_sysroot(
+        target_kind,
+        lto_mode,
+        explicit_sysroot.as_deref(),
+        exe_path.as_deref(),
+        &env_lookup,
+        &fs_probe,
+    )?;
+
+    let primary_in = parsed.inputs.first().map_or("a", String::as_str);
+    let stem_path = if primary_in == "-" {
+        Path::new("a.cob")
+    } else {
+        Path::new(primary_in)
+    };
+    let cleaned_out = parsed.output_path.as_deref().map(clean_test_output_arg);
+    let output_path = resolve_output_path(cwd, stem_path, cleaned_out.as_deref(), "wasm");
+    ensure_parent_dir(&output_path);
+
+    let extra_lib_dirs = parsed
+        .library_dirs
+        .iter()
+        .map(|d| cwd.join(d.trim_end_matches(['/', '\\'])))
+        .collect();
+    let force_main = parsed.extra_flags.iter().any(|f| f == "-main");
+    let exec_model = WasmExecutionModel::default_for_target(
+        target_kind,
+        parsed.mode == CompilationMode::CompileModule && !force_main,
+    );
+    let memory_pages = parsed.resolve_wasm_memory_pages(target_kind.is_memory64())?;
+    let preserve_debug_info =
+        parsed.resolve_debug_info_format(TargetObjectFormat::Wasm) != DebugInfoFormat::None;
+    let stack_reserve = parsed.resolve_wasm_stack_reserve()?;
+    let exported_symbols = build_wasm_exported_symbols(parsed, exec_model, wasm_c_exports);
+
+    let spec = WasmLinkerSpec {
+        linker,
+        target_kind,
+        exec_model,
+        object_inputs: link_objects.to_vec(),
+        output_path: output_path.clone(),
+        sysroot,
+        extra_lib_dirs,
+        extra_libs: parsed.libraries.clone(),
+        opt_level: parsed.optimization,
+        lto_mode,
+        preserve_debug_info,
+        stack_reserve,
+        memory_pages,
+        exported_symbols,
+    };
+    invoke_wasm_linker(&spec)?;
+
+    let wasm_features = parsed.resolve_wasm_features(target_kind)?;
+    let _ = maybe_run_wasm_opt(
+        parsed.resolve_wasm_opt_mode(),
+        &output_path,
+        parsed.optimization,
+        wasm_features,
+        preserve_debug_info,
+        exe_path.as_deref(),
+        host_os,
+        &env_lookup,
+        &fs_probe,
+    )?;
+    let sysroot_root = explicit_sysroot.or_else(|| {
+        spec.sysroot
+            .runtime_archive
+            .ancestors()
+            .nth(4)
+            .map(Path::to_path_buf)
+    });
+    maybe_package_wasm_component(
+        parsed,
+        target_kind,
+        &output_path,
+        sysroot_root.as_deref(),
+        &env_lookup,
+    )?;
+    Ok(output_path)
+}
+
 /// Returns the default relocatable object file extension (`"obj"` for COFF, `"o"` otherwise) for `triple`.
 ///
 /// # Arguments
@@ -4009,7 +4525,7 @@ fn link_compiled_objects(
 fn default_object_extension(triple: &str) -> &'static str {
     match TargetObjectFormat::from_target_triple(triple) {
         TargetObjectFormat::Coff => "obj",
-        TargetObjectFormat::Elf | TargetObjectFormat::MachO => "o",
+        TargetObjectFormat::Elf | TargetObjectFormat::MachO | TargetObjectFormat::Wasm => "o",
     }
 }
 
@@ -4402,17 +4918,35 @@ pub fn execute_cobcrun_driver(
     }
 
     plan.search_dirs.push(cwd.to_path_buf());
-
-    let Ok(rt_dir) = resolve_runtime_lib_dir(env_vars) else {
-        let _ = write!(stderr, "libcob: error: runtime library not found{LF}");
-        return 1;
-    };
-
     target_name = strip_return_path_wrapper(&target_name);
     let exec_target = if target_name.contains(['/', BS]) && !Path::new(&target_name).is_absolute() {
         cwd.join(&target_name).to_string_lossy().into_owned()
     } else {
         target_name.clone()
+    };
+
+    if let Some(wasm_mod_path) = find_wasm_module_for_cobcrun(&exec_target, &plan.search_dirs, cwd)
+    {
+        let wasm_plan = WasmtimeInvocationPlan {
+            wasm_path: &wasm_mod_path,
+            argv0: Some(&target_name),
+            guest_args: &plan.trailing_args,
+            env_vars,
+            cwd,
+            invoke_export: None,
+        };
+        return match execute_wasm_via_wasmtime(&wasm_plan, Some(&target_name), stdout, stderr) {
+            Ok(code) => code,
+            Err(err) => {
+                let _ = write!(stderr, "libcob: error: {err}{LF}");
+                1
+            }
+        };
+    }
+
+    let Ok(rt_dir) = resolve_runtime_lib_dir(env_vars) else {
+        let _ = write!(stderr, "libcob: error: runtime library not found{LF}");
+        return 1;
     };
 
     if let Ok((code, failed_preloads)) = execute_cobcrun_session(&CobcrunExecSpec {

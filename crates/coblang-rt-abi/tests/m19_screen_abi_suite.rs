@@ -265,11 +265,13 @@ fn run_omitted_with_bytes(seq: &[u8]) -> i32 {
 #[test]
 fn m19_live_ansi_backend_and_fd_is_tty() -> Result<()> {
     let mut cap = Vec::new();
+    let mut grid = coblang_screen::VirtualGridBackend::new_24x80();
     let mut b = LiveAnsiBackend {
         dims: ScreenDimensions::STANDARD_24X80,
         cursor: CursorPosition::HOME,
         visibility: CursorVisibility::Normal,
         capture: &mut cap,
+        grid: &mut grid,
         write_stdout: false,
     };
     assert_eq!(b.dimensions(), ScreenDimensions::STANDARD_24X80);

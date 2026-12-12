@@ -1355,3 +1355,92 @@ fn cob_copy_dir_drive_letter_and_semicolon_splitting() {
         ]
     );
 }
+
+/// Verifies target-derived CDF symbols (`P64` vs `P32`/`ILP32`/`WASM`/`WASM32`/`WASM64`/`WASI`) and `-D` overrides.
+#[test]
+fn cdf_target_wasm32_wasm64_and_user_override_parity() -> Result<()> {
+    let fs_res = FilesystemCopybookResolver::default();
+    let probe_src = concat!(
+        ">>IF P64 DEFINED\n",
+        "DISPLAY 'HAS_P64'.\n",
+        ">>END-IF\n",
+        ">>IF P32 DEFINED\n",
+        "DISPLAY 'HAS_P32'.\n",
+        ">>END-IF\n",
+        ">>IF ILP32 DEFINED\n",
+        "DISPLAY 'HAS_ILP32'.\n",
+        ">>END-IF\n",
+        ">>IF WASM DEFINED\n",
+        "DISPLAY 'HAS_WASM'.\n",
+        ">>END-IF\n",
+        ">>IF WASM32 DEFINED\n",
+        "DISPLAY 'HAS_WASM32'.\n",
+        ">>END-IF\n",
+        ">>IF WASM64 DEFINED\n",
+        "DISPLAY 'HAS_WASM64'.\n",
+        ">>END-IF\n",
+        ">>IF WASI DEFINED\n",
+        "DISPLAY 'HAS_WASI'.\n",
+        ">>END-IF\n",
+    );
+
+    let mut wasi_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    wasi_cfg.apply_target_triple("wasm32-wasip1");
+    let wasi_pp = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &wasi_cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &fs_res,
+    };
+    let mut sm = SourceMap::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 20);
+    let wasi_unit = preprocess_source_file(
+        "wasi.cob",
+        Path::new("."),
+        probe_src,
+        &wasi_pp,
+        &mut sm,
+        &mut sink,
+    )?;
+    assert!(!sink.has_errors());
+    let wasi_text: Vec<&str> = wasi_unit.tokens.iter().map(|t| t.text.as_str()).collect();
+    assert!(!wasi_text.contains(&"'HAS_P64'"));
+    assert!(wasi_text.contains(&"'HAS_P32'"));
+    assert!(wasi_text.contains(&"'HAS_ILP32'"));
+    assert!(wasi_text.contains(&"'HAS_WASM'"));
+    assert!(wasi_text.contains(&"'HAS_WASM32'"));
+    assert!(!wasi_text.contains(&"'HAS_WASM64'"));
+    assert!(wasi_text.contains(&"'HAS_WASI'"));
+
+    let mut wasm64_cfg = DialectConfig::for_dialect(Dialect::Cobol2023);
+    wasm64_cfg.apply_target_triple("wasm64-unknown-unknown");
+    let user_defs = [
+        (String::from("P32"), CdfValue::Integer(1)),
+        (String::from("P64"), CdfValue::Integer(99)),
+    ];
+    let wasm64_pp = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &wasm64_cfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &user_defs,
+        copybook_resolver: &fs_res,
+    };
+    let wasm64_unit = preprocess_source_file(
+        "wasm64.cob",
+        Path::new("."),
+        probe_src,
+        &wasm64_pp,
+        &mut sm,
+        &mut sink,
+    )?;
+    assert!(!sink.has_errors());
+    let wasm64_text: Vec<&str> = wasm64_unit.tokens.iter().map(|t| t.text.as_str()).collect();
+    assert!(wasm64_text.contains(&"'HAS_P64'"));
+    assert!(wasm64_text.contains(&"'HAS_P32'"));
+    assert!(wasm64_text.contains(&"'HAS_WASM'"));
+    assert!(wasm64_text.contains(&"'HAS_WASM64'"));
+    assert!(!wasm64_text.contains(&"'HAS_WASM32'"));
+    assert!(!wasm64_text.contains(&"'HAS_WASI'"));
+    Ok(())
+}

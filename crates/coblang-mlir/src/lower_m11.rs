@@ -528,7 +528,6 @@ fn eval_ptr_expr_as_i64<'ctx, 'b, 'e: 'b>(
     loc: Location<'ctx>,
 ) -> Result<Value<'ctx, 'b>> {
     let raw = state.ctx.raw();
-    let i64_ty = IntegerType::new(raw, 64).into();
     match expr {
         HirExpr::AddressOf(pl) => {
             let p = eval_address_of_place(pl, block, prog_ctx, state)?;
@@ -538,11 +537,13 @@ fn eval_ptr_expr_as_i64<'ctx, 'b, 'e: 'b>(
             if matches!(pl.effective_ty, HirType::Pointer | HirType::ProgramPointer) =>
         {
             let pv = lower_place_view(pl, block, prog_ctx, state)?;
-            Ok(append_val(
+            let ptr_ty = llvm_ptr_type(state.ctx);
+            let loaded_ptr = append_val(
                 block,
-                llvm::load(raw, pv.ptr, i64_ty, loc, llvm::LoadStoreOptions::new()),
+                llvm::load(raw, pv.ptr, ptr_ty, loc, llvm::LoadStoreOptions::new()),
                 prog_ctx.fallback_val,
-            ))
+            );
+            Ok(emit_ptr_to_i64(loaded_ptr, block, prog_ctx, state, loc))
         }
         HirExpr::Const {
             value:
@@ -964,6 +965,20 @@ pub(crate) fn apply_based_root_value_image<'ctx, 'b, 'e: 'b>(
             let _ = block.append_operation(mv_op);
             Ok(())
         }
+        RootInitStrategy::UniformFillBss {
+            byte_size,
+            fill_byte,
+        } => {
+            let init_op = crate::ops::CobolInitOp {
+                dst_view: raw_ptr,
+                policy: crate::ops::InitPolicy::DefinedValue,
+                byte_len: (*byte_size).max(1),
+                fill_byte: *fill_byte,
+            }
+            .build(state.ctx, loc)?;
+            let _ = block.append_operation(init_op);
+            Ok(())
+        }
         RootInitStrategy::DeferredBss {
             byte_size,
             plan_bytes,
@@ -1012,7 +1027,7 @@ fn zero_pointer_leaves<'ctx, 'b, 'e: 'b>(
     let raw = state.ctx.raw();
     let i8_ty = IntegerType::new(raw, 8).into();
     let ptr_ty = llvm_ptr_type(state.ctx);
-    let z64 = emit_i64(0, block, prog_ctx, state, loc);
+    let null_ptr = append_val(block, llvm::zero(ptr_ty, loc), prog_ctx.fallback_val);
     for &off in offsets {
         let leaf_ptr = if off == 0 {
             raw_ptr
@@ -1026,7 +1041,7 @@ fn zero_pointer_leaves<'ctx, 'b, 'e: 'b>(
         };
         let _ = block.append_operation(llvm::store(
             raw,
-            z64,
+            null_ptr,
             leaf_ptr,
             loc,
             llvm::LoadStoreOptions::new(),
@@ -5186,7 +5201,13 @@ fn lower_by_content_call_arg<'ctx, 'b, 'e: 'b>(
         HirExpr::AddressOf(place) => {
             let v = lower_place_view_allow_null(place, block, prog_ctx, state)?;
             let one64 = emit_i64(1, block, prog_ctx, state, loc);
-            let eight64 = emit_i64(8, block, prog_ctx, state, loc);
+            let ptr_bytes = emit_i64(
+                i64::from(state.pointer_width.as_u32()),
+                block,
+                prog_ctx,
+                state,
+                loc,
+            );
             let tmp = append_val(
                 prog_ctx.entry_block,
                 llvm::alloca(
@@ -5206,7 +5227,7 @@ fn lower_by_content_call_arg<'ctx, 'b, 'e: 'b>(
                 llvm::LoadStoreOptions::new(),
             ));
             let hi = pack_explicit_attr_hi_bits(&HirType::Pointer, false, 1 | 4, false);
-            let mw = combine_meta_len_and_hi(eight64, hi, block, prog_ctx, state, loc);
+            let mw = combine_meta_len_and_hi(ptr_bytes, hi, block, prog_ctx, state, loc);
             Ok((emit_ptr_to_i64(tmp, block, prog_ctx, state, loc), mw))
         }
         other => {

@@ -11,13 +11,14 @@ use coblang_common::{
     DiagnosticSeverity, Dialect, DigitCount, ExpansionId, ExpectedDiagnostic, FeatureTag,
     FileConnectorId, FileId, FileStatusCode, FileStatusKind, IoSlabCapacity, LevelNumber,
     LineNumber, LinkerFlavor, LlvmPassPipelinePreset, LlvmToolchainVersion, LtoMode,
-    MsvcCrtLinkage, NistModule, OptimizationLevel, OutputMatcher, PackedByteLen, ProcedureId,
-    ProgramUnitId, Provenance, ReportId, ResolvedLocation, ResourceLimitKind, Result,
+    MsvcCrtLinkage, NistModule, OptimizationLevel, OutputMatcher, PackedByteLen, PointerByteWidth,
+    ProcedureId, ProgramUnitId, Provenance, ReportId, ResolvedLocation, ResourceLimitKind, Result,
     RunBinarySpec, RuntimeLinkStrategy, ScaleFactor, ScopeId, SourceFormat, SourceSpan,
     SpeedupRatioCeiling, StackReserveBytes, StorageLinkageScope, SuiteId, SymbolId, TargetArch,
     TargetCpuSpec, TargetDataModel, TargetObjectFormat, TargetOsFamily, TestManifest, TestOutcome,
-    TestStep, TextEncoding, WorkspaceFile, decode_manifest_bundle, encode_manifest_bundle,
-    hex_decode, hex_decode_utf8, hex_encode,
+    TestStep, TextEncoding, WasmExecutionModel, WasmFeatureProfile, WasmFeatureSet,
+    WasmMemoryPages, WasmOptMode, WasmSubtargetFeature, WasmTargetTripleKind, WorkspaceFile,
+    decode_manifest_bundle, encode_manifest_bundle, hex_decode, hex_decode_utf8, hex_encode,
 };
 
 /// Exercises harness/frontend `Display` and `Error` implementations of [`CoblangError`].
@@ -264,6 +265,54 @@ fn benchmark_and_passbuilder_error_variants_format_cleanly() {
     }
 }
 
+/// Exercises `Display` and `Error` formatting on all WebAssembly `CoblangError` variants.
+#[test]
+fn wasm_error_variants_format_cleanly() {
+    let wasm_errors = [
+        CoblangError::WasmSysrootMissing {
+            triple: String::from("wasm32-wasip1"),
+            searched_paths: String::from("/opt/coblang/lib/coblang/wasm32-wasip1"),
+            reason: String::from("libcoblang_rt.a not found"),
+        },
+        CoblangError::WasmBinaryValidation {
+            path: String::from("app.wasm"),
+            offset: 4,
+            message: String::from("invalid WASM version word"),
+        },
+        CoblangError::WasmAbiSignatureMismatch {
+            symbol: String::from("coblang_rt_alloc_fill_pattern"),
+            expected_sig: String::from("(i64, ptr, i64, i32) -> ptr"),
+            found_sig: String::from("(i64, ptr, i32, i32) -> ptr"),
+        },
+        CoblangError::WasmOptimizerInvocation {
+            tool_bin: String::from("wasm-opt"),
+            exit_code: Some(1),
+            stderr: String::from("unexpected opcode"),
+        },
+        CoblangError::WasmComponentPackaging {
+            target: String::from("wasm32-wasip2"),
+            stage: "component-new",
+            message: String::from("missing preview1 adapter"),
+        },
+        CoblangError::WitGeneration {
+            program_id: String::from("CALC-TAX"),
+            construct: "LINKAGE SECTION",
+            reason: String::from("unmapped pointer parameter"),
+        },
+        CoblangError::WasmRuntimeExecution {
+            runtime_bin: String::from("wasmtime"),
+            module_path: String::from("app.wasm"),
+            exit_code: Some(134),
+            stderr: String::from("wasm trap: unreachable"),
+        },
+    ];
+    for err in &wasm_errors {
+        assert_ne!(err.to_string(), "");
+        assert_ne!(format!("{err:?}"), "");
+        assert!(err.source().is_none());
+    }
+}
+
 /// Exercises round-trip parsing and invalid-token branches for compiler domain enums.
 #[test]
 fn compiler_domain_enum_roundtrips() -> Result<()> {
@@ -337,6 +386,7 @@ fn compiler_domain_enum_roundtrips() -> Result<()> {
         OptimizationLevel::O2,
         OptimizationLevel::O3,
         OptimizationLevel::Os,
+        OptimizationLevel::Oz,
     ] {
         assert_eq!(OptimizationLevel::parse_flag(o.as_flag(), 1)?, o);
     }
@@ -350,7 +400,7 @@ fn compiler_domain_enum_roundtrips() -> Result<()> {
     );
     assert_eq!(
         OptimizationLevel::parse_flag("-Oz", 1)?,
-        OptimizationLevel::Os
+        OptimizationLevel::Oz
     );
     assert!(OptimizationLevel::parse_flag("-O99", 1).is_err());
 
@@ -1244,6 +1294,18 @@ fn msvc_crt_debug_cpu_lto_and_stack_roundtrip() -> Result<()> {
         StackReserveBytes::DEFAULT_8_MIB.to_msvc_link_arg(),
         "/STACK:8388608"
     );
+    assert_eq!(
+        StackReserveBytes::DEFAULT_8_MIB.to_wasm_page_aligned_bytes(),
+        8_388_608
+    );
+    assert_eq!(
+        StackReserveBytes::DEFAULT_8_MIB.to_wasm_ld_z_arg(),
+        "stack-size=8388608"
+    );
+    assert_eq!(
+        StackReserveBytes::try_new(65_537)?.to_wasm_page_aligned_bytes(),
+        131_072
+    );
     assert_eq!(StackReserveBytes::try_new(65_536)?.get(), 65_536);
     assert_eq!(
         StackReserveBytes::try_new(1_073_741_824)?.get(),
@@ -1252,4 +1314,346 @@ fn msvc_crt_debug_cpu_lto_and_stack_roundtrip() -> Result<()> {
     assert!(StackReserveBytes::try_new(65_535).is_err());
     assert!(StackReserveBytes::try_new(1_073_741_825).is_err());
     Ok(())
+}
+
+/// Exercises WebAssembly target classification, `PointerByteWidth`, `Ilp32` data model, and `-Oz` pass presets.
+#[test]
+fn wasm_target_classification_and_oz_roundtrip() {
+    let oz_preset = LlvmPassPipelinePreset::from_opt_level(OptimizationLevel::Oz);
+    assert_eq!(oz_preset, LlvmPassPipelinePreset::DefaultOz);
+    assert_eq!(oz_preset.pipeline_str(), Some("default<O2>"));
+    assert!(oz_preset.requires_optsize_attr());
+    assert!(oz_preset.requires_minsize_attr());
+    assert!(!LlvmPassPipelinePreset::DefaultOs.requires_minsize_attr());
+
+    assert_eq!(
+        PointerByteWidth::from_target_triple("wasm32-wasip1"),
+        PointerByteWidth::Bytes4
+    );
+    assert_eq!(
+        PointerByteWidth::from_target_triple("wasm64-unknown-unknown"),
+        PointerByteWidth::Bytes8
+    );
+    assert_eq!(
+        (
+            PointerByteWidth::Bytes4.as_u8(),
+            PointerByteWidth::Bytes4.as_u32(),
+            PointerByteWidth::Bytes4.as_usize(),
+            PointerByteWidth::Bytes4.bit_width()
+        ),
+        (4, 4, 4, 32)
+    );
+    assert_eq!(
+        (
+            PointerByteWidth::Bytes8.as_u8(),
+            PointerByteWidth::Bytes8.as_u32(),
+            PointerByteWidth::Bytes8.as_usize(),
+            PointerByteWidth::Bytes8.bit_width()
+        ),
+        (8, 8, 8, 64)
+    );
+
+    assert_eq!(
+        TargetOsFamily::from_target_triple("wasm32-wasip1"),
+        TargetOsFamily::Wasi
+    );
+    assert_eq!(
+        TargetOsFamily::from_target_triple("wasm32-wasip2"),
+        TargetOsFamily::Wasi
+    );
+    assert_eq!(
+        TargetOsFamily::from_target_triple("wasm32-unknown-unknown"),
+        TargetOsFamily::WasmFreestanding
+    );
+    assert_eq!(
+        TargetOsFamily::from_target_triple("wasm64-unknown-unknown"),
+        TargetOsFamily::WasmFreestanding
+    );
+    for os in [TargetOsFamily::Wasi, TargetOsFamily::WasmFreestanding] {
+        assert!(os.is_wasm_family());
+        assert_eq!(os.default_exe_extension(), "wasm");
+        assert_eq!(os.default_module_extension(), "wasm");
+        assert_eq!(os.default_object_extension(), "o");
+    }
+    assert!(!TargetOsFamily::Linux.is_wasm_family());
+    assert_eq!(
+        TargetObjectFormat::from_target_triple("wasm32-wasip1"),
+        TargetObjectFormat::Wasm
+    );
+    assert_eq!(
+        TargetObjectFormat::from_target_triple("wasm32-unknown-unknown"),
+        TargetObjectFormat::Wasm
+    );
+    assert!(TargetObjectFormat::Wasm.is_wasm());
+    assert!(!TargetObjectFormat::Elf.is_wasm());
+    assert_eq!(
+        DebugInfoFormat::default_for_object_format(TargetObjectFormat::Wasm),
+        DebugInfoFormat::DwarfV4
+    );
+}
+
+/// Exercises `TargetArch`, `TargetDataModel::Ilp32`, `LinkerFlavor::WasmLd`, `WasmTargetTripleKind`, and `WasmExecutionModel`.
+#[test]
+fn wasm_arch_data_model_and_execution_model_roundtrip() -> Result<()> {
+    assert_eq!(
+        TargetArch::from_target_triple("wasm32-wasip1"),
+        TargetArch::Wasm32
+    );
+    assert_eq!(
+        TargetArch::from_target_triple("wasm64-unknown-unknown"),
+        TargetArch::Wasm64
+    );
+    assert!(TargetArch::Wasm32.is_wasm());
+    assert!(TargetArch::Wasm64.is_wasm());
+    assert!(!TargetArch::X86_64.is_wasm());
+    assert_eq!(TargetArch::Wasm32.msvc_machine_flag(), "/MACHINE:X64");
+    assert_eq!(TargetArch::Wasm64.msvc_machine_flag(), "/MACHINE:X64");
+
+    assert_eq!(
+        TargetDataModel::from_target_triple("wasm32-wasip1"),
+        TargetDataModel::Ilp32
+    );
+    assert_eq!(
+        TargetDataModel::from_target_triple("wasm64-unknown-unknown"),
+        TargetDataModel::Lp64
+    );
+    assert_eq!(TargetDataModel::Ilp32.c_long_byte_width(), 4);
+    assert_eq!(
+        TargetDataModel::Ilp32.pointer_byte_width(),
+        PointerByteWidth::Bytes4
+    );
+    assert_eq!(TargetDataModel::Ilp32.usize_bit_width(), 32);
+    assert_eq!(
+        TargetDataModel::Lp64.pointer_byte_width(),
+        PointerByteWidth::Bytes8
+    );
+    assert_eq!(TargetDataModel::Llp64.usize_bit_width(), 64);
+    assert!(LinkerFlavor::WasmLd.is_wasm_ld());
+    assert!(!LinkerFlavor::WasmLd.is_msvc_style());
+    assert!(!LinkerFlavor::UnixCc.is_wasm_ld());
+
+    for &kind in WasmTargetTripleKind::ALL {
+        assert_eq!(
+            WasmTargetTripleKind::parse_triple(kind.canonical_triple_str())?,
+            kind
+        );
+        assert_ne!(kind.llvm_target_triple_str(), "");
+    }
+    assert_eq!(
+        WasmTargetTripleKind::parse_triple("wasm32-wasi")?,
+        WasmTargetTripleKind::Wasm32Wasip1
+    );
+    assert_eq!(
+        WasmTargetTripleKind::parse_triple("wasm32-wasi-threads")?,
+        WasmTargetTripleKind::Wasm32Wasip1Threads
+    );
+    assert!(WasmTargetTripleKind::Wasm64UnknownUnknown.is_memory64());
+    assert!(!WasmTargetTripleKind::Wasm32Wasip1.is_memory64());
+    assert!(WasmTargetTripleKind::Wasm32Wasip1Threads.is_threaded());
+    assert!(!WasmTargetTripleKind::Wasm32Wasip1.is_threaded());
+    assert!(WasmTargetTripleKind::parse_triple("x86_64-unknown-linux-gnu").is_err());
+
+    assert_eq!(
+        WasmExecutionModel::default_for_target(WasmTargetTripleKind::Wasm32Wasip1, false),
+        WasmExecutionModel::WasiCommand
+    );
+    assert_eq!(
+        WasmExecutionModel::default_for_target(WasmTargetTripleKind::Wasm32Wasip1, true),
+        WasmExecutionModel::WasiReactor
+    );
+    assert_eq!(
+        WasmExecutionModel::default_for_target(WasmTargetTripleKind::Wasm32Wasip2, false),
+        WasmExecutionModel::WasiP2Component
+    );
+    assert_eq!(
+        WasmExecutionModel::default_for_target(WasmTargetTripleKind::Wasm32UnknownUnknown, false),
+        WasmExecutionModel::FreestandingReactor
+    );
+    assert!(WasmExecutionModel::WasiCommand.requires_command_main());
+    assert!(WasmExecutionModel::WasiP2Component.requires_command_main());
+    assert!(!WasmExecutionModel::WasiReactor.requires_command_main());
+    assert!(!WasmExecutionModel::FreestandingReactor.requires_command_main());
+    Ok(())
+}
+
+/// Exercises `WasmFeatureProfile`, `WasmFeatureSet`, `WasmOptMode`, and `WasmMemoryPages` bounds.
+#[test]
+fn wasm_feature_profiles_and_memory_pages_roundtrip() -> Result<()> {
+    for (cli, expected) in [
+        ("mvp", WasmFeatureProfile::Mvp),
+        ("modern", WasmFeatureProfile::ModernBaseline),
+        ("max-perf", WasmFeatureProfile::HighPerfSimdTailCall),
+        ("threads", WasmFeatureProfile::ThreadsSharedMem),
+        ("memory64", WasmFeatureProfile::Memory64Simd),
+    ] {
+        assert_eq!(WasmFeatureProfile::parse_cli_value(cli)?, expected);
+    }
+    assert!(WasmFeatureProfile::parse_cli_value("invalid-profile").is_err());
+
+    for (triple_kind, opt, expected) in [
+        (
+            WasmTargetTripleKind::Wasm64UnknownUnknown,
+            OptimizationLevel::O0,
+            WasmFeatureProfile::Memory64Simd,
+        ),
+        (
+            WasmTargetTripleKind::Wasm32Wasip1Threads,
+            OptimizationLevel::O0,
+            WasmFeatureProfile::ThreadsSharedMem,
+        ),
+        (
+            WasmTargetTripleKind::Wasm32Wasip1,
+            OptimizationLevel::O3,
+            WasmFeatureProfile::HighPerfSimdTailCall,
+        ),
+        (
+            WasmTargetTripleKind::Wasm32Wasip1,
+            OptimizationLevel::Oz,
+            WasmFeatureProfile::ModernBaseline,
+        ),
+    ] {
+        assert_eq!(
+            WasmFeatureProfile::default_for_target(triple_kind, opt),
+            expected
+        );
+    }
+
+    let mvp_set = WasmFeatureSet::from_profile(WasmFeatureProfile::Mvp);
+    assert_eq!(mvp_set.to_llvm_feature_csv(), "");
+    assert_eq!(mvp_set.to_wasm_opt_flags(), Vec::<&str>::new());
+
+    let mut set = WasmFeatureSet::from_profile(WasmFeatureProfile::ThreadsSharedMem);
+    assert!(set.contains(WasmSubtargetFeature::Atomics));
+    assert!(
+        WasmFeatureSet::from_profile(WasmFeatureProfile::Memory64Simd)
+            .contains(WasmSubtargetFeature::Memory64)
+    );
+    for flag in [
+        "-mbulk-memory",
+        "-mno-bulk-memory",
+        "-msign-ext",
+        "-mno-sign-ext",
+        "-mmutable-globals",
+        "-mno-mutable-globals",
+        "-mnontrapping-fptoint",
+        "-mno-nontrapping-fptoint",
+        "-mmultivalue",
+        "-mno-multivalue",
+        "-mextended-const",
+        "-mno-extended-const",
+        "-mreference-types",
+        "-mno-reference-types",
+        "-msimd128",
+        "-mno-simd128",
+        "-mrelaxed-simd",
+        "-mno-relaxed-simd",
+        "-mtail-call",
+        "-mno-tail-call",
+        "-matomics",
+        "-mno-atomics",
+        "-mexception-handling",
+        "-mno-exception-handling",
+        "-mmemory64",
+        "-mno-memory64",
+    ] {
+        assert!(set.apply_cli_toggle(flag));
+    }
+    assert!(!set.apply_cli_toggle("-mavx512f"));
+    for &feat in WasmSubtargetFeature::ALL {
+        set.enable(feat);
+    }
+    assert_eq!(
+        set.to_wasm_opt_flags().len(),
+        WasmSubtargetFeature::ALL.len()
+    );
+    assert!(set.to_llvm_feature_csv().contains("+relaxed-simd"));
+    assert_ne!(WasmOptMode::Auto, WasmOptMode::Required);
+    assert_ne!(WasmOptMode::Required, WasmOptMode::Disabled);
+    Ok(())
+}
+
+/// Exercises `WasmMemoryPages` validation and byte calculations across `Wasm32` and `Wasm64`.
+#[test]
+fn wasm_memory_pages_bounds_roundtrip() -> Result<()> {
+    assert_eq!(WasmMemoryPages::DEFAULT_WASM32.initial_pages(), 256);
+    assert_eq!(WasmMemoryPages::DEFAULT_WASM32.max_pages(), 16_384);
+    assert_eq!(
+        WasmMemoryPages::DEFAULT_WASM32.initial_bytes(),
+        256 * 65_536
+    );
+    assert_eq!(WasmMemoryPages::DEFAULT_WASM32.max_bytes(), 16_384 * 65_536);
+    assert!(!WasmMemoryPages::DEFAULT_WASM32.is_memory64());
+    assert!(WasmMemoryPages::DEFAULT_WASM64.is_memory64());
+    assert_eq!(
+        WasmMemoryPages::try_new(1, 65_536, false)?.max_pages(),
+        65_536
+    );
+    assert_eq!(
+        WasmMemoryPages::try_new(1, 131_072, true)?.max_pages(),
+        131_072
+    );
+    assert!(WasmMemoryPages::try_new(0, 16, false).is_err());
+    assert!(WasmMemoryPages::try_new(32, 16, false).is_err());
+    assert!(WasmMemoryPages::try_new(1, 65_537, false).is_err());
+    assert!(WasmMemoryPages::try_new(1, 262_145, true).is_err());
+    Ok(())
+}
+
+/// Custom deterministic host clock callback used in [`host_clock_and_sandbox_pid_roundtrip`].
+const fn sample_host_clock() -> (i64, u32) {
+    (1_750_000_000, 1_500_000_000)
+}
+
+/// Exercises `host_clock` overrides, clamping, monotonic freestanding fallback, and sandbox PID.
+#[test]
+fn host_clock_and_sandbox_pid_roundtrip() {
+    use coblang_common::{
+        DEFAULT_FREESTANDING_UNIX_SECS, current_process_id_or_sandbox, current_unix_timestamp_utc,
+        next_freestanding_fallback_timestamp, register_host_unix_clock,
+        reset_freestanding_fallback_counter, set_static_unix_clock_override,
+    };
+
+    reset_freestanding_fallback_counter();
+    let (f0_s, f0_n) = next_freestanding_fallback_timestamp();
+    let (f1_s, f1_n) = next_freestanding_fallback_timestamp();
+    assert_eq!(f0_s, DEFAULT_FREESTANDING_UNIX_SECS);
+    assert_eq!(f0_n, 0);
+    assert_eq!(f1_s, DEFAULT_FREESTANDING_UNIX_SECS);
+    assert_eq!(f1_n, 1_000);
+
+    set_static_unix_clock_override(Some((1_720_000_000, 2_000_000_000)));
+    assert_eq!(current_unix_timestamp_utc(), (1_720_000_000, 999_999_999));
+
+    register_host_unix_clock(Some(sample_host_clock));
+    assert_eq!(current_unix_timestamp_utc(), (1_750_000_000, 999_999_999));
+
+    register_host_unix_clock(None);
+    assert_eq!(current_unix_timestamp_utc(), (1_720_000_000, 999_999_999));
+
+    set_static_unix_clock_override(None);
+    let (live_secs, live_nanos) = current_unix_timestamp_utc();
+    assert!(live_secs >= DEFAULT_FREESTANDING_UNIX_SECS);
+    assert!(live_nanos < 1_000_000_000);
+    assert!(current_process_id_or_sandbox() >= 1);
+
+    assert_eq!(
+        coblang_common::resolve_wasm_temp_dir_with(
+            Some(std::ffi::OsStr::new("/sandbox/tmp")),
+            false,
+        ),
+        std::path::PathBuf::from("/sandbox/tmp"),
+    );
+    assert_eq!(
+        coblang_common::resolve_wasm_temp_dir_with(Some(std::ffi::OsStr::new("")), true),
+        std::path::PathBuf::from("/tmp"),
+    );
+    assert_eq!(
+        coblang_common::resolve_wasm_temp_dir_with(None, false),
+        std::path::PathBuf::from("."),
+    );
+    assert!(
+        !coblang_common::temp_dir_or_wasi_fallback()
+            .as_os_str()
+            .is_empty()
+    );
 }

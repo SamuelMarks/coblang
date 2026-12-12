@@ -58,7 +58,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}
-          key: msvc-llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}-v4-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+          key: msvc-llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}-v5-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
 
       - name: Provision MSVC LLVM ${{ matrix.llvm_version }} + MLIR ${{ matrix.llvm_version }} SDK
         shell: pwsh
@@ -86,7 +86,7 @@ jobs:
             sudo apt-get "${APT_OPTS[@]}" update
           fi
           sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
-            clang llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
+            clang lld-20 llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
           echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "TABLEGEN_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
@@ -96,6 +96,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-wasip1, wasm32-wasip2, wasm32-unknown-unknown
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -103,12 +104,14 @@ jobs:
       - name: Check formatting (rustfmt)
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy, Rustdoc, 5-way Doc Coverage & Clean-Room Lints
+      - name: Run Clippy, Cross-Target WASM Clippy, Rustdoc, 5-way Doc Coverage & Clean-Room Lints
         shell: bash
         run: |
           set -euo pipefail
           PY_BIN="$(command -v python3 || command -v python)"
           cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --target wasm32-wasip1 --locked -p coblang-rt-abi -p coblang-wasm -- -D warnings
+          cargo clippy --target wasm32-unknown-unknown --locked -p coblang-rt-abi -p coblang-wasm -- -D warnings
           RUSTDOCFLAGS="-D warnings -D missing_docs -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links" \
             cargo doc --workspace --no-deps --document-private-items --quiet
           "${PY_BIN}" scripts/update-readme-shields.py --metric doc --verify-strict-100
@@ -141,7 +144,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm-mlir-20-x64
-          key: msvc-llvm-mlir-20-x64-v4-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+          key: msvc-llvm-mlir-20-x64-v5-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
 
       - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
         shell: pwsh
@@ -151,6 +154,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-wasip1, wasm32-wasip2, wasm32-unknown-unknown
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -158,10 +162,14 @@ jobs:
       - name: Check formatting (rustfmt)
         run: cargo fmt --all -- --check
 
-      - name: Run Clippy, Rustdoc, 5-way Doc Coverage & Clean-Room Lints
+      - name: Run Clippy, Cross-Target WASM Clippy, Rustdoc, 5-way Doc Coverage & Clean-Room Lints
         shell: pwsh
         run: |
           cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --target wasm32-wasip1 --locked -p coblang-rt-abi -p coblang-wasm -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --target wasm32-unknown-unknown --locked -p coblang-rt-abi -p coblang-wasm -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $prevRustdoc = $env:RUSTDOCFLAGS
           $env:RUSTDOCFLAGS = "-D warnings -D missing_docs -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links"
@@ -322,7 +330,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}
-          key: msvc-llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}-v4-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+          key: msvc-llvm-mlir-${{ matrix.llvm_version }}-${{ matrix.msvc_arch }}-v5-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
 
       - name: Provision MSVC LLVM ${{ matrix.llvm_version }} + MLIR ${{ matrix.llvm_version }} SDK (Windows)
         shell: pwsh
@@ -486,7 +494,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm-mlir-20-x64
-          key: msvc-llvm-mlir-20-x64-v4-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+          key: msvc-llvm-mlir-20-x64-v5-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
 
       - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
         shell: pwsh
@@ -532,6 +540,160 @@ jobs:
         if: always()
         shell: pwsh
         run: if (Test-Path target/llvm-cov-coblang) { Remove-Item -Recurse -Force target/llvm-cov-coblang }
+
+  # ---------------------------------------------------------------------------
+  # 2c. Cross-Target WebAssembly Conformance (2,527 Tests), WASI P2 & Node.js Matrix
+  # ---------------------------------------------------------------------------
+  test-wasm:
+    name: Test WASM (${{ matrix.os }}, wasm32-wasip1/wasip2/unknown-unknown)
+    needs:
+      - provision-msvc
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+          - os: macos-latest
+          - os: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Configure Visual Studio MSVC x64 environment (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache MSVC LLVM 20 + MLIR 20 SDK (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v6
+        with:
+          path: C:/llvm-mlir-20-x64
+          key: msvc-llvm-mlir-20-x64-v5-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+
+      - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: python scripts/ci/provision_llvm_mlir_msvc.py --llvm-version 20 --arch x64
+
+      - name: Install LLVM 20 & MLIR 20 development libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          APT_OPTS=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          sudo apt-get "${APT_OPTS[@]}" update
+          if ! apt-cache show llvm-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev >/dev/null 2>&1; then
+            sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends ca-certificates curl gnupg
+            CODENAME="$(. /etc/os-release && echo "${UBUNTU_CODENAME}")"
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+            echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-20 main" | sudo tee /etc/apt/sources.list.d/llvm-20.list
+            sudo apt-get "${APT_OPTS[@]}" update
+          fi
+          sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
+            clang lld-20 llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
+          echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
+          echo "TABLEGEN_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-20/lib" >> "$GITHUB_ENV"
+
+      - name: Install LLVM 20 & lld 20 dependencies (macOS)
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew install llvm@20 lld@20 zstd
+          LLVM_PREFIX="$(brew --prefix llvm@20)"
+          echo "MLIR_SYS_200_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
+          echo "LLVM_SYS_201_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
+          echo "TABLEGEN_200_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=$(brew --prefix)/lib" >> "$GITHUB_ENV"
+
+      - name: Install Rust stable toolchain with WebAssembly targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1, wasm32-wasip1-threads, wasm32-wasip2, wasm32-unknown-unknown
+
+      - name: Cache WebAssembly toolchain (wasi-sdk, wasmtime, binaryen, wasm-tools)
+        uses: actions/cache@v6
+        with:
+          path: .wasm-cache
+          key: wasm-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/provision_wasm_toolchain.py') }}
+
+      - name: Provision WebAssembly toolchain & build 4-target WASM sysroots
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+            PY_BIN="python"
+          else
+            PY_BIN="$(command -v python3 || command -v python)"
+          fi
+          "${PY_BIN}" scripts/ci/provision_wasm_toolchain.py --skip-rustup
+          "${PY_BIN}" scripts/build_wasm_sysroot.py --locked
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test-wasm-${{ runner.os }}
+
+      - name: Cache verified upstream COBOL test archives
+        uses: actions/cache@v6
+        with:
+          path: .upstream-cache
+          key: upstream-tests-v2-${{ hashFiles('scripts/fetch_upstream_tests.py', 'scripts/fetch-upstream-tests.sh') }}
+
+      - name: Fetch & cryptographically verify upstream test suites
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+            PY_BIN="python"
+          else
+            PY_BIN="$(command -v python3 || command -v python)"
+          fi
+          "${PY_BIN}" scripts/fetch_upstream_tests.py
+
+      - name: Verify self-hosted coblang-wasm frontend, WASI P2 component, and Node.js ESM glue
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target wasm32-wasip1 -p coblang-wasm
+          cargo build --release --locked --target wasm32-unknown-unknown -p coblang-wasm --lib
+          cargo build --release --locked -p coblang-scaffold-driver -p coblang-test-runner
+          wasmtime run --dir=. target/wasm32-wasip1/release/coblang-wasm.wasm check benchmarks/suite/bench_01_comp5_scalar_loop.cob
+          mkdir -p target/wasm-verify
+          for FLAGS in "-O0 -fno-wasm-opt" "-O2" "-O3 -msimd128 -mtail-call -flto=thin -fwasm-opt" "-Os" "-Oz -flto -fwasm-opt"; do
+            # shellcheck disable=SC2086
+            target/release/coblang -x -free --target=wasm32-wasip1 ${FLAGS} benchmarks/suite/bench_01_comp5_scalar_loop.cob -o target/wasm-verify/b01.wasm
+            wasmtime run -W tail-call=y -W simd=y -W relaxed-simd=y target/wasm-verify/b01.wasm >/dev/null
+          done
+          target/release/coblang -x -free --target=wasm32-wasip2 --wasm-component --emit-wit=target/wasm-verify/b01.wit benchmarks/suite/bench_01_comp5_scalar_loop.cob -o target/wasm-verify/b01.component.wasm
+          wasm-tools validate target/wasm-verify/b01.component.wasm
+          target/release/coblang -m -free --target=wasm32-unknown-unknown --emit-js-glue=target/wasm-verify benchmarks/suite/bench_01_comp5_scalar_loop.cob -o target/wasm-verify/b01_browser.wasm
+          node -e '
+            import("./target/wasm-verify/b01_browser.mjs").then(async (m) => {
+              const fs = await import("node:fs");
+              const inst = await m.instantiateCoblangModule(fs.readFileSync("target/wasm-verify/b01_browser.wasm"));
+              if (typeof inst.getScreenSnapshot() !== "string") process.exit(1);
+            });
+          '
+
+      - name: Run full 2,527-test COBOL conformance suite on wasm32-wasip1 under wasmtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/release/coblang-test run \
+            --target wasm32-wasip1 \
+            --wasm-runner wasmtime \
+            --bundle-dir tests \
+            --baseline tests/expectations/baseline-wasm32-wasip1.toml \
+            --ratchet \
+            -j 8
 
   # ---------------------------------------------------------------------------
   # 4a. 5-Platform Differential Benchmarks (`cobc`, `gcobol`, `coblang -O2/-O3`)
@@ -592,6 +754,14 @@ jobs:
             linux_arch: aarch64
             cobc_mode: required
             gcobol_mode: required
+          - display_name: "WebAssembly (WASI / Wasmtime)"
+            platform_slug: wasm32-wasip1
+            target: wasm32-wasip1
+            os: ubuntu-24.04
+            msvc_arch: ""
+            linux_arch: x86_64
+            cobc_mode: required
+            gcobol_mode: required
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -607,7 +777,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm-mlir-20-${{ matrix.msvc_arch }}
-          key: msvc-llvm-mlir-20-${{ matrix.msvc_arch }}-v4-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+          key: msvc-llvm-mlir-20-${{ matrix.msvc_arch }}-v5-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
 
       - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
         if: runner.os == 'Windows'
@@ -690,6 +860,22 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
+          targets: wasm32-wasip1, wasm32-wasip1-threads, wasm32-wasip2, wasm32-unknown-unknown
+
+      - name: Cache WebAssembly toolchain (WASM benchmark leg)
+        if: matrix.platform_slug == 'wasm32-wasip1'
+        uses: actions/cache@v6
+        with:
+          path: .wasm-cache
+          key: wasm-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/provision_wasm_toolchain.py') }}
+
+      - name: Provision WebAssembly toolchain & sysroots (WASM benchmark leg)
+        if: matrix.platform_slug == 'wasm32-wasip1'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends lld-20
+          python3 scripts/ci/provision_wasm_toolchain.py --skip-rustup
+          python3 scripts/build_wasm_sysroot.py --locked
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -765,10 +951,10 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
-  # 4b. Aggregate All 5 Platform Benchmark Reports into Release Markdown
+  # 4b. Aggregate All 6 Platform Benchmark Reports into Release Markdown
   # ---------------------------------------------------------------------------
   aggregate-benchmarks:
-    name: Aggregate 5-Platform Benchmarks
+    name: Aggregate 6-Platform Benchmarks
     needs:
       - benchmark-matrix
     if: >-
@@ -795,7 +981,7 @@ jobs:
         with:
           key: bench-merge-reports
 
-      - name: Merge 5-platform benchmark reports into GitHub Release Markdown
+      - name: Merge 6-platform benchmark reports into GitHub Release Markdown
         run: |
           set -euo pipefail
           mkdir -p dist
@@ -807,7 +993,8 @@ jobs:
             --report bench-reports/bench-windows-arm64.json \
             --report bench-reports/bench-linux-x86_64.json \
             --report bench-reports/bench-linux-aarch64.json \
-            --require-platforms macos-aarch64,windows-x86_64,windows-arm64,linux-x86_64,linux-aarch64 \
+            --report bench-reports/bench-wasm32-wasip1.json \
+            --require-platforms macos-aarch64,windows-x86_64,windows-arm64,linux-x86_64,linux-aarch64,wasm32-wasip1 \
             --tag "${TAG_LABEL}" \
             --release-markdown-out dist/RELEASE_BENCHMARKS.md \
             --step-summary-out "$GITHUB_STEP_SUMMARY" \
@@ -832,6 +1019,7 @@ jobs:
       - lint-windows
       - test-unix
       - test-windows
+      - test-wasm
       - coverage-linux
       - coverage-windows
     if: startsWith(github.ref, 'refs/tags/v')
@@ -879,7 +1067,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm-mlir-20-${{ matrix.msvc_arch }}
-          key: msvc-llvm-mlir-20-${{ matrix.msvc_arch }}-v4-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
+          key: msvc-llvm-mlir-20-${{ matrix.msvc_arch }}-v5-${{ hashFiles('scripts/ci/provision_llvm_mlir_msvc.py') }}
 
       - name: Provision MSVC LLVM 20 + MLIR 20 SDK (Windows)
         if: runner.os == 'Windows'
@@ -899,7 +1087,7 @@ jobs:
             sudo apt-get "${APT_OPTS[@]}" update
           fi
           sudo apt-get "${APT_OPTS[@]}" install -y --no-install-recommends \
-            clang llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
+            clang lld-20 llvm-20-dev libclang-20-dev libmlir-20-dev mlir-20-tools libpolly-20-dev zlib1g-dev libzstd-dev
           echo "MLIR_SYS_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
           echo "TABLEGEN_200_PREFIX=/usr/lib/llvm-20" >> "$GITHUB_ENV"
@@ -911,7 +1099,7 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          brew install llvm@20 zstd
+          brew install llvm@20 lld@20 zstd
           LLVM_PREFIX="$(brew --prefix llvm@20)"
           BREW_LIB="$(brew --prefix)/lib"
           echo "MLIR_SYS_200_PREFIX=${LLVM_PREFIX}" >> "$GITHUB_ENV"
@@ -922,8 +1110,26 @@ jobs:
       - name: Install Rust stable toolchain for ${{ matrix.target }}
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.target }}, wasm32-wasip1, wasm32-wasip1-threads, wasm32-wasip2, wasm32-unknown-unknown
           components: llvm-tools-preview
+
+      - name: Cache WebAssembly toolchain for embedded release sysroots
+        uses: actions/cache@v6
+        with:
+          path: .wasm-cache
+          key: wasm-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/provision_wasm_toolchain.py') }}
+
+      - name: Provision WebAssembly toolchain & stage embedded WASM sysroots
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+            PY_BIN="python"
+          else
+            PY_BIN="$(command -v python3 || command -v python)"
+          fi
+          "${PY_BIN}" scripts/ci/provision_wasm_toolchain.py --skip-rustup
+          "${PY_BIN}" scripts/build_wasm_sysroot.py --locked
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
@@ -983,12 +1189,65 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
-  # 5. Publish GitHub Release with Embedded 5-Platform Benchmark Tables (v* tags)
+  # 4d. Build Standalone WebAssembly Release SDKs (wasip1, wasip2, unknown-unknown)
+  # ---------------------------------------------------------------------------
+  build-release-wasm:
+    name: Build Standalone WASM Release SDKs
+    needs:
+      - lint-linux
+      - lint-windows
+      - test-unix
+      - test-windows
+      - test-wasm
+      - coverage-linux
+      - coverage-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable toolchain with WebAssembly targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1, wasm32-wasip1-threads, wasm32-wasip2, wasm32-unknown-unknown
+
+      - name: Cache WebAssembly toolchain
+        uses: actions/cache@v6
+        with:
+          path: .wasm-cache
+          key: wasm-toolchain-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci/provision_wasm_toolchain.py') }}
+
+      - name: Build 4-target WASM sysroots & standalone WASI / Component / Browser SDK archives
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/provision_wasm_toolchain.py --skip-rustup
+          python3 scripts/build_wasm_sysroot.py --locked
+          cargo build --release --locked -p coblang-wasm
+          cargo build --release --locked --target wasm32-wasip1 -p coblang-wasm
+          cargo build --release --locked --target wasm32-unknown-unknown -p coblang-wasm --lib
+          python3 scripts/ci/package_release_sdk.py \
+            --tag "${GITHUB_REF_NAME}" \
+            --wasm-standalone \
+            --smoke-test
+
+      - name: Upload standalone WebAssembly release SDK archives
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-wasm-standalone
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 5. Publish GitHub Release with Embedded 6-Platform Benchmark Tables (v* tags)
   # ---------------------------------------------------------------------------
   release:
     name: Publish GitHub Release
     needs:
       - build-release
+      - build-release-wasm
       - aggregate-benchmarks
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -1025,6 +1284,7 @@ jobs:
             --assets-dir release-assets \
             --benchmarks-md release-assets/RELEASE_BENCHMARKS.md \
             --scoreboard tests/expectations/SCOREBOARD.json \
+            --wasm-scoreboard tests/expectations/SCOREBOARD_WASM.json \
             --out release-assets/RELEASE_NOTES.md
           cat release-assets/RELEASE_NOTES.md >> "$GITHUB_STEP_SUMMARY"
 

@@ -8,7 +8,7 @@ use coblang_xml_json::escape_json_string_into;
 use crate::domain::{
     BenchmarkHostPlatform, BenchmarkSuiteReport, BenchmarkWorkloadRow, ByteSize,
     CompilerModeMetrics, GeometricMeanStats, Microseconds, OracleSlotState, ReleaseTagName,
-    RunnerHardwareMetadata, SampleStats,
+    RunnerHardwareMetadata, SampleStats, WasmWorkloadMetrics,
 };
 
 /// Opening standalone HTML comment marker delimiting the auto-generated table in `BENCHMARKS.md`.
@@ -403,7 +403,75 @@ pub fn render_benchmark_table_with_meta(
         sum_o2_bin.average_over(row_count).format_kib(),
         sum_o3_bin.average_over(row_count).format_kib(),
     );
+    append_wasm_subtable_if_present(&mut out, rows);
     out
+}
+
+/// Appends the WebAssembly JIT, Cranelift `.cwasm` AOT, and `-Oz` `.wasm`/`.wasm.gz` size sub-table
+/// onto `out` whenever at least one row carries [`WasmWorkloadMetrics`].
+///
+/// # Arguments
+///
+/// * `out` - Destination Markdown buffer.
+/// * `rows` - Ordered workload rows.
+fn append_wasm_subtable_if_present(out: &mut String, rows: &[BenchmarkWorkloadRow]) {
+    if !rows.iter().any(|r| r.wasm.is_some()) {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "\n#### WebAssembly (`wasm32-wasip1` / Wasmtime) JIT, Cranelift AOT & Binary-Size Telemetry\n"
+    );
+    let _ = writeln!(
+        out,
+        "| Workload | WASM `-O2` (JIT) | WASM `-O3 +simd128 +lto` (JIT) | WASM `-O3` Cranelift AOT (`.cwasm`) | `-O3` AOT vs `-O2` JIT | Raw `.wasm` (`-O2` / `-O3` / `-Oz`) | Gzip `.wasm.gz` (`-Oz`) |"
+    );
+    let _ = writeln!(out, "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
+    let mut count = 0_u64;
+    let mut sum_o2 = Microseconds::ZERO;
+    let mut sum_o3_jit = Microseconds::ZERO;
+    let mut sum_o3_aot = Microseconds::ZERO;
+    let mut sum_oz_raw = ByteSize::ZERO;
+    let mut sum_oz_gz = ByteSize::ZERO;
+
+    for row in rows {
+        if let Some(w) = &row.wasm {
+            count = count.saturating_add(1);
+            sum_o2 = sum_o2.saturating_add(w.o2_jit.execution.median);
+            sum_o3_jit = sum_o3_jit.saturating_add(w.o3_jit.execution.median);
+            sum_o3_aot = sum_o3_aot.saturating_add(w.o3_aot_execution.median);
+            sum_oz_raw = sum_oz_raw.saturating_add(w.oz_raw_bytes);
+            sum_oz_gz = sum_oz_gz.saturating_add(w.oz_gzip_bytes);
+            let _ = writeln!(
+                out,
+                "| `{}` | {} ± {} | {} ± {} | {} ± {} | **{}** | {} / {} / {} | **{}** |",
+                row.stem.display_label(),
+                w.o2_jit.execution.median.format_ms(),
+                w.o2_jit.execution.stddev.format_ms(),
+                w.o3_jit.execution.median.format_ms(),
+                w.o3_jit.execution.stddev.format_ms(),
+                w.o3_aot_execution.median.format_ms(),
+                w.o3_aot_execution.stddev.format_ms(),
+                w.o3_aot_execution
+                    .median
+                    .format_speed_ratio(w.o2_jit.execution.median),
+                w.o2_jit.binary_size.format_kib(),
+                w.o3_jit.binary_size.format_kib(),
+                w.oz_raw_bytes.format_kib(),
+                w.oz_gzip_bytes.format_kib(),
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "| **TOTAL / AVG-SIZE** | **{}** | **{}** | **{}** | **{}** | **avg `-Oz`: {}** | **avg `.wasm.gz`: {}** |",
+        sum_o2.format_ms(),
+        sum_o3_jit.format_ms(),
+        sum_o3_aot.format_ms(),
+        sum_o3_aot.format_speed_ratio(sum_o2),
+        sum_oz_raw.average_over(count).format_kib(),
+        sum_oz_gz.average_over(count).format_kib(),
+    );
 }
 
 /// Renders a GitHub-Flavored Markdown comparison table using the active host platform and `"coblang"` label.
@@ -633,6 +701,29 @@ fn push_mode_metrics_json(out: &mut String, metrics: &CompilerModeMetrics) {
     );
 }
 
+/// Appends serialized [`WasmWorkloadMetrics`] JSON fields onto `out`.
+///
+/// # Arguments
+///
+/// * `out` - Destination JSON buffer.
+/// * `wasm` - WebAssembly JIT/AOT/size telemetry record.
+fn push_wasm_metrics_json(out: &mut String, wasm: &WasmWorkloadMetrics) {
+    out.push_str("{\"o2_jit\":");
+    push_mode_metrics_json(out, &wasm.o2_jit);
+    out.push_str(",\"o3_jit\":");
+    push_mode_metrics_json(out, &wasm.o3_jit);
+    let _ = write!(
+        out,
+        ",\"o3_aot_median_us\":{},\"o3_aot_stddev_us\":{},\"o3_aot_peak_rss_bytes\":{},\"cwasm_bytes\":{},\"oz_raw_bytes\":{},\"oz_gzip_bytes\":{}}}",
+        wasm.o3_aot_execution.median.as_u64(),
+        wasm.o3_aot_execution.stddev.as_u64(),
+        wasm.o3_aot_execution.peak_rss.as_u64(),
+        wasm.cwasm_aot_bytes.as_u64(),
+        wasm.oz_raw_bytes.as_u64(),
+        wasm.oz_gzip_bytes.as_u64(),
+    );
+}
+
 /// Appends a serialized [`OracleSlotState`] JSON value (`{...}`, `{"unavailable_reason":...}`, or `null`) onto `out`.
 ///
 /// # Arguments
@@ -758,6 +849,10 @@ pub fn render_benchmark_json(report: &BenchmarkSuiteReport) -> String {
         push_mode_metrics_json(&mut out, &row.coblang_o2);
         out.push_str(", \"coblang_o3\": ");
         push_mode_metrics_json(&mut out, &row.coblang_o3);
+        if let Some(wasm_metrics) = &row.wasm {
+            out.push_str(", \"wasm\": ");
+            push_wasm_metrics_json(&mut out, wasm_metrics);
+        }
         out.push('}');
     }
     out.push_str("\n  ]\n}\n");

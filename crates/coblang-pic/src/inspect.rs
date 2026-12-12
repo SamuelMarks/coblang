@@ -552,6 +552,107 @@ const fn single_byte_inspect_operand(op: InspectOperand<'_>) -> Option<u8> {
     }
 }
 
+/// Counts occurrences of `needle` in `buf` using 16-byte (`WASM simd128` / `SSE2` / `NEON`) exact chunks.
+///
+/// # Arguments
+///
+/// * `buf` - Input byte slice.
+/// * `needle` - Target byte value.
+#[must_use]
+pub fn count_byte_chunked_16(buf: &[u8], needle: u8) -> i64 {
+    let mut hits = 0_i64;
+    let (chunks, rem) = buf.as_chunks::<16>();
+    for chunk in chunks {
+        let mut lane_hits = 0_i64;
+        for &b in chunk {
+            lane_hits += i64::from(b == needle);
+        }
+        hits += lane_hits;
+    }
+    for &b in rem {
+        hits += i64::from(b == needle);
+    }
+    hits
+}
+
+/// Replaces every byte equal to `from_b` with `to_b` in `buf` using branchless 16-byte (`WASM simd128` / `SSE2` / `NEON`) chunks.
+///
+/// # Arguments
+///
+/// * `buf` - Mutable byte slice.
+/// * `from_b` - Source byte to match.
+/// * `to_b` - Replacement byte.
+pub fn replace_byte_chunked_16(buf: &mut [u8], from_b: u8, to_b: u8) {
+    let (chunks, rem) = buf.as_chunks_mut::<16>();
+    for chunk in chunks {
+        for slot in chunk {
+            *slot = if *slot == from_b { to_b } else { *slot };
+        }
+    }
+    for slot in rem {
+        *slot = if *slot == from_b { to_b } else { *slot };
+    }
+}
+
+/// Converts ASCII lowercase (`'a'..='z'`) bytes in `buf` to uppercase in-place using branchless 16-byte (`simd128`) chunks.
+///
+/// # Arguments
+///
+/// * `buf` - Mutable ASCII/UTF-8 byte slice.
+pub fn uppercase_ascii_in_place_16(buf: &mut [u8]) {
+    let (chunks, rem) = buf.as_chunks_mut::<16>();
+    for chunk in chunks {
+        for slot in chunk {
+            let is_low = slot.wrapping_sub(b'a') <= 25;
+            *slot = if is_low { *slot - 32 } else { *slot };
+        }
+    }
+    for slot in rem {
+        let is_low = slot.wrapping_sub(b'a') <= 25;
+        *slot = if is_low { *slot - 32 } else { *slot };
+    }
+}
+
+/// Converts ASCII uppercase (`'A'..='Z'`) bytes in `buf` to lowercase in-place using branchless 16-byte (`simd128`) chunks.
+///
+/// # Arguments
+///
+/// * `buf` - Mutable ASCII/UTF-8 byte slice.
+pub fn lowercase_ascii_in_place_16(buf: &mut [u8]) {
+    let (chunks, rem) = buf.as_chunks_mut::<16>();
+    for chunk in chunks {
+        for slot in chunk {
+            let is_up = slot.wrapping_sub(b'A') <= 25;
+            *slot = if is_up { *slot + 32 } else { *slot };
+        }
+    }
+    for slot in rem {
+        let is_up = slot.wrapping_sub(b'A') <= 25;
+        *slot = if is_up { *slot + 32 } else { *slot };
+    }
+}
+
+/// Returns `true` when every byte in `buf` equals `expected` using branchless 16-byte (`simd128`) chunks.
+///
+/// # Arguments
+///
+/// * `buf` - Input byte slice.
+/// * `expected` - Expected uniform fill/padding byte (e.g. `b' '`).
+#[must_use]
+pub fn is_all_byte_16(buf: &[u8], expected: u8) -> bool {
+    let (chunks, rem) = buf.as_chunks::<16>();
+    for chunk in chunks {
+        let mut diff_or = 0_u8;
+        for &b in chunk {
+            diff_or |= b ^ expected;
+        }
+        if diff_or != 0 {
+            return false;
+        }
+    }
+    rem.iter().all(|&b| b == expected)
+}
+
 /// Counts occurrences of `needle` in `buf` using 32-byte (`AVX2` / `2xNEON`) exact chunks.
 ///
 /// # Arguments
@@ -642,7 +743,7 @@ fn try_execute_single_tally_fast(
             }
             other => {
                 let b0 = single_byte_inspect_operand(other).unwrap_or(b' ');
-                let hits = count_byte_chunked_32(buf, b0);
+                let hits = count_byte_chunked_16(buf, b0);
                 let _ = deltas.get_mut(c.counter_slot).map(|acc| *acc += hits);
                 true
             }
@@ -688,7 +789,7 @@ fn try_execute_single_replace_fast(
             ) else {
                 return false;
             };
-            replace_byte_chunked_32(target, from_b, to_b);
+            replace_byte_chunked_16(target, from_b, to_b);
             true
         }
         InspectMatchKind::Leading | InspectMatchKind::First | InspectMatchKind::Trailing => false,

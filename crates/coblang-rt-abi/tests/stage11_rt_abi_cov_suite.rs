@@ -331,12 +331,12 @@ fn cob_lifecycle_any_numeric_cache_and_writeback_guards() {
         });
     });
 
-    let neg7 = (-7_isize).cast_unsigned();
-    let mut pkt = [0_usize, 0_usize];
-    // SAFETY: `pkt` is a valid `[usize; 2]` control packet for `-7`.
+    let neg7 = (-7_i64).cast_unsigned();
+    let mut pkt = [0_u64, 0_u64];
+    // SAFETY: `pkt` is a valid `[u64; 2]` control packet for `-7`.
     let p1 = unsafe { coblang_rt_get_call_param(neg7, pkt.as_mut_ptr()) };
-    let mut pkt2 = [0_usize, 0_usize];
-    // SAFETY: `pkt2` is a valid `[usize; 2]` control packet for `-7`.
+    let mut pkt2 = [0_u64, 0_u64];
+    // SAFETY: `pkt2` is a valid `[u64; 2]` control packet for `-7`.
     let p2 = unsafe { coblang_rt_get_call_param(neg7, pkt2.as_mut_ptr()) };
     assert_eq!(p1, p2);
     assert!(!p1.is_null());
@@ -354,8 +354,8 @@ fn cob_lifecycle_any_numeric_cache_and_writeback_guards() {
             }];
         }
     });
-    let mut pkt3 = [0_usize, 0_usize];
-    // SAFETY: `pkt3` is a valid `[usize; 2]` control packet for `-7`.
+    let mut pkt3 = [0_u64, 0_u64];
+    // SAFETY: `pkt3` is a valid `[u64; 2]` control packet for `-7`.
     let p3 = unsafe { coblang_rt_get_call_param(neg7, pkt3.as_mut_ptr()) };
     assert!(!p3.is_null());
     with_c_abi_state(|st| {
@@ -1983,8 +1983,8 @@ fn phase6_unstring_byte_fast_abi_surface_and_guards() {
     let src = b"X|Y";
     let mut zero_slot = [0_u8; 0];
     let bad_ptrs: [*mut u8; 2] = [zero_slot.as_mut_ptr(), ptr::null_mut()];
-    let lens_zero_ok: [usize; 2] = [0, 0];
-    let lens_null_bad: [usize; 2] = [0, 4];
+    let lens_zero_ok: [u64; 2] = [0, 0];
+    let lens_null_bad: [u64; 2] = [0, 4];
     // SAFETY: Validated pointer/length combinations testing `dst_count == 0`, null `dst_ptrs`/`dst_lens`, zero-len slot, and null non-zero slot.
     unsafe {
         assert_eq!(

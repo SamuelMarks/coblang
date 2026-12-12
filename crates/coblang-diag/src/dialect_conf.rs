@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use coblang_common::{CoblangError, Dialect, Result, SourceFormat, TargetDataModel};
+use coblang_common::{
+    CoblangError, Dialect, PointerByteWidth, Result, SourceFormat, TargetArch, TargetDataModel,
+    TargetOsFamily,
+};
 
 /// Returns the host compile-time default [`TargetDataModel`] (`Llp64` on Windows, `Lp64` on Unix).
 #[must_use]
@@ -14,6 +17,36 @@ const fn default_host_data_model() -> TargetDataModel {
     #[cfg(not(windows))]
     {
         TargetDataModel::Lp64
+    }
+}
+
+/// Returns the host compile-time default [`TargetArch`].
+#[must_use]
+const fn default_host_target_arch() -> TargetArch {
+    #[cfg(target_arch = "aarch64")]
+    {
+        TargetArch::Aarch64
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        TargetArch::X86_64
+    }
+}
+
+/// Returns the host compile-time default [`TargetOsFamily`].
+#[must_use]
+const fn default_host_target_os() -> TargetOsFamily {
+    #[cfg(windows)]
+    {
+        TargetOsFamily::Windows
+    }
+    #[cfg(target_os = "macos")]
+    {
+        TargetOsFamily::MacOs
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        TargetOsFamily::Linux
     }
 }
 
@@ -515,8 +548,14 @@ pub struct DialectConfig {
     pub max_pic_digits: u8,
     /// `USAGE BINARY` byte order.
     pub binary_byteorder: BinaryByteOrder,
-    /// Target C-interoperability data model (`Lp64` on Unix vs `Llp64` on Windows MSVC).
+    /// Target architecture (`X86_64`, `Aarch64`, `Wasm32`, `Wasm64`, or `Other`).
+    pub target_arch: TargetArch,
+    /// Target operating-system family (`Linux`, `MacOs`, `Windows`, `Wasi`, `WasmFreestanding`, or `OtherUnix`).
+    pub target_os: TargetOsFamily,
+    /// Target C-interoperability data model (`Ilp32` on `wasm32`, `Lp64` on 64-bit Unix/`wasm64`, `Llp64` on Windows MSVC).
     pub data_model: TargetDataModel,
+    /// Target pointer, `PROGRAM-POINTER`, `INDEX`, and `OBJECT REFERENCE` byte width (`4` on `wasm32`, `8` on 64-bit).
+    pub pointer_width: PointerByteWidth,
     /// `USAGE BINARY` storage width policy.
     pub binary_size: BinarySizePolicy,
     /// `USAGE BINARY` decimal truncation mode.
@@ -642,7 +681,10 @@ impl DialectConfig {
             max_literal_length: 8191,
             max_pic_digits: 38,
             binary_byteorder: BinaryByteOrder::BigEndian,
+            target_arch: default_host_target_arch(),
+            target_os: default_host_target_os(),
             data_model: default_host_data_model(),
+            pointer_width: default_host_data_model().pointer_byte_width(),
             binary_size: BinarySizePolicy::OneTwoFourEight,
             binary_truncate: TruncationMode::TruncateToPic,
             pretty_display: DisplayFormatMode::GnuPretty,
@@ -681,13 +723,17 @@ impl DialectConfig {
         cfg
     }
 
-    /// Updates `self.data_model` to match `triple` (`Llp64` for `*-windows-*`, `Lp64` otherwise).
+    /// Updates `target_arch`, `target_os`, `data_model`, and `pointer_width` to match `triple`
+    /// (`Ilp32` / `4`-byte pointers on `wasm32-*`, `Llp64` on `*-windows-*`, `Lp64` otherwise).
     ///
     /// # Arguments
     ///
-    /// * `triple` - Target triple string (e.g. `"x86_64-pc-windows-msvc"`).
+    /// * `triple` - Target triple string (e.g. `"wasm32-wasip1"` or `"x86_64-pc-windows-msvc"`).
     pub fn apply_target_triple(&mut self, triple: &str) {
+        self.target_arch = TargetArch::from_target_triple(triple);
+        self.target_os = TargetOsFamily::from_target_triple(triple);
         self.data_model = TargetDataModel::from_target_triple(triple);
+        self.pointer_width = self.data_model.pointer_byte_width();
     }
 
     /// Loads and applies a `.conf` configuration text buffer, resolving `include "..."` directives.

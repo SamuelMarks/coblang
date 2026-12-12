@@ -114,6 +114,7 @@ name = "coblang-isam"
 version = "0.0.2"
 dependencies = [
  "coblang-common",
+ "coblang-fileio",
 ]
 
 [[package]]
@@ -214,6 +215,7 @@ dependencies = [
  "coblang-rt-abi",
  "coblang-sema",
  "coblang-syntax",
+ "coblang-wasm",
 ]
 
 [[package]]
@@ -247,6 +249,7 @@ version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
+ "coblang-fileio",
 ]
 
 [[package]]
@@ -274,7 +277,20 @@ dependencies = [
  "coblang-common",
  "coblang-dynload",
  "coblang-scaffold-driver",
+ "coblang-wasm",
  "regex",
+]
+
+[[package]]
+name = "coblang-wasm"
+version = "0.0.2"
+dependencies = [
+ "coblang-common",
+ "coblang-diag",
+ "coblang-hir",
+ "coblang-pp",
+ "coblang-sema",
+ "coblang-syntax",
 ]
 
 [[package]]

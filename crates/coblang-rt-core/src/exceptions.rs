@@ -2852,6 +2852,8 @@ pub enum DumpValueSpec {
         /// `true` when stored big-endian (`COMP` / `COMP-4` / `COMP-X`).
         big_endian: bool,
     },
+    /// Native pointer / `PROGRAM-POINTER` / `INDEX` slot (`4` bytes = `0x00000000` on `wasm32`, `8` bytes = `0x0000000000000000` on 64-bit).
+    Pointer,
 }
 
 impl DumpValueSpec {
@@ -2864,7 +2866,8 @@ impl DumpValueSpec {
             Self::Alphanumeric
             | Self::ZonedDecimal { .. }
             | Self::PackedDecimal { .. }
-            | Self::BinaryInt { .. } => false,
+            | Self::BinaryInt { .. }
+            | Self::Pointer => false,
         }
     }
 
@@ -2918,6 +2921,7 @@ impl DumpValueSpec {
                     | ((signed as i64) << 28)
                     | ((big_endian as i64) << 29)
             }
+            Self::Pointer => base | (6 << 9),
         }
     }
 
@@ -2958,6 +2962,7 @@ impl DumpValueSpec {
                 signed,
                 big_endian: flag_a,
             },
+            6 => Self::Pointer,
             _ => Self::LegacyRaw { is_group: is_grp },
         };
         (level, spec)
@@ -3040,6 +3045,23 @@ pub fn format_dump_typed_bytes(bytes: &[u8], spec: DumpValueSpec) -> Option<Stri
             signed,
             big_endian,
         } => Some(format_dump_binary(bytes, digits, scale, signed, big_endian)),
+        DumpValueSpec::Pointer => Some(format_dump_pointer_bytes(bytes)),
+    }
+}
+
+/// Formats a `4`-byte (`wasm32` `ILP32`) or `8`-byte (`64`-bit) little/big-endian pointer buffer as `0x...` hex.
+///
+/// # Arguments
+///
+/// * `bytes` - Live `4`-byte or `8`-byte pointer storage slice.
+#[must_use]
+fn format_dump_pointer_bytes(bytes: &[u8]) -> String {
+    if let Ok(arr4) = <[u8; 4]>::try_from(bytes) {
+        format!("0x{:08x}", u32::from_ne_bytes(arr4))
+    } else if let Ok(arr8) = <[u8; 8]>::try_from(bytes) {
+        format!("0x{:016x}", u64::from_ne_bytes(arr8))
+    } else {
+        format_dump_raw_bytes(bytes)
     }
 }
 

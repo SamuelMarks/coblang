@@ -43,6 +43,7 @@ coblang-mlir.workspace = true
 coblang-pp.workspace = true
 coblang-sema.workspace = true
 coblang-syntax.workspace = true
+coblang-wasm.workspace = true
 
 [dev-dependencies]
 coblang-rt-abi.workspace = true

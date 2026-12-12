@@ -1,6 +1,6 @@
 # `coblang` Compiler & Clean-Room Runtime Architecture
 
-`coblang` is a memory-safe, multi-dialect **COBOL -> MLIR 20 / MLIR 23 -> LLVM 20 / LLVM 23** native compiler and **100% clean-room pure-Rust runtime** (`libcoblang_rt`) licensed under `Apache-2.0 WITH LLVM-exception`. It is engineered to compile legacy ANSI X3.23-1985 (`COBOL-85`), ISO/IEC 1989:2002/2014/2023, IBM Enterprise, Micro Focus, and GnuCOBOL source programs directly to native object files, shared modules, and standalone executables while maintaining binary C-ABI compatibility with both `libcob` (`GnuCOBOL`) and `libgcobol` (`GCC COBOL`) companion ecosystems.
+`coblang` is a memory-safe, multi-dialect **COBOL -> MLIR 20 / MLIR 23 -> LLVM 20 / LLVM 23** native & WebAssembly compiler and **100% clean-room pure-Rust runtime** (`libcoblang_rt` / `coblang_rt.dll` / `coblang_rt.wasm`) licensed under `Apache-2.0 WITH LLVM-exception`. It is engineered to compile all ten formal COBOL standards (**COBOL-60** through **COBOL-2023**) alongside IBM Enterprise, Micro Focus, GnuCOBOL, ACUCOBOL-GT, BS2000, and X/Open dialects directly to native object files (`.o`/`.obj`), shared modules (`.so`/`.dylib`/`.dll`), standalone executables (`.exe`), and five WebAssembly targets (`wasm32-wasip1`, `wasm32-wasip1-threads`, `wasm32-wasip2`, `wasm32-unknown-unknown`, `wasm64-unknown-unknown`) while maintaining binary C-ABI compatibility with both `libcob` (`GnuCOBOL`) and `libgcobol` (`GCC COBOL`) companion ecosystems.
 
 ---
 
@@ -11,7 +11,7 @@
    - **`coblang-hir`**: A symbol-resolved, storage-layout-solved, desugared High-Level IR (`HirModule`).
    - **`cobol.*` MLIR 20/23 Dialect (`coblang-mlir`)**: A domain-specific MLIR dialect preserving high-level COBOL storage views (`cobol.field_view`, `cobol.subscript`, `cobol.refmod`), fixed-point arithmetic (`cobol.arith`, `cobol.div_rem`), data movement (`cobol.move`, `cobol.init`), and non-structured paragraph control flow (`cobol.perform_range`, `cobol.alter`) prior to progressive lowering into `scf`, `arith`, `cf`, `func`, and `llvm` dialects across both MLIR 20 and MLIR 23.
 2. **Pervasive Memory Safety & Minimal Trusted Computing Base (TCB)**:
-   Out of **25 active workspace crates**, **21 crates enforce `#![forbid(unsafe_code)]`**, including the entire lexer, parser, preprocessor, semantic analyzer, MLIR dialect builders (`coblang-mlir`), MSVC SDK & linker drivers (`msvc_sdk.rs`, `linker.rs`), 256-bit decimal engine, `PICTURE` bytecode VM, file I/O, B+Tree ISAM engine, sort/merge engine, report writer, TUI screen engine, XML/JSON processors, test runner, and benchmark runner. `unsafe` is confined to **4 thin, audited FFI boundary crates** (`coblang-mlir-ffi`, `coblang-codegen`, `coblang-dynload`, `coblang-rt-abi`) under `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`.
+   Out of **26 active workspace crates**, **22 crates enforce `#![forbid(unsafe_code)]`**, including the entire lexer, parser, preprocessor, semantic analyzer, MLIR dialect builders (`coblang-mlir`), MSVC SDK & native/WASM linker drivers (`msvc_sdk.rs`, `linker.rs`, `wasm_linker.rs`, `wasm_opt.rs`), WebAssembly binary validator/WIT/TypeScript/Component SDK (`coblang-wasm`), 256-bit decimal engine, `PICTURE` bytecode VM, file I/O + `MemoryVfs`, B+Tree ISAM engine, sort/merge engine, report writer, TUI screen engine, XML/JSON processors, test runner, and benchmark runner. `unsafe` is confined to **4 thin, audited FFI boundary crates** (`coblang-mlir-ffi`, `coblang-codegen`, `coblang-dynload`, `coblang-rt-abi`) under `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`.
 3. **Compile-Time Typestate & Invariant-Preserving Domain Types**:
    Raw primitive obsession (`usize`, `u32`, `&str`, `bool` flags) is forbidden across module boundaries (`fn_params_excessive_bools = "deny"`). Domain bounds (`LevelNumber`, `DigitCount`, `ScaleFactor`, `LineNumber`, `FileStatusCode`) are validated once at smart-constructor boundaries, and compilation stages (`VerifiedCobolMlirModule<'ctx>` -> `LoweredLlvmMlirModule<'ctx>` -> `OwnedLlvmModule`) are distinct Rust typestates.
 4. **Total Functions & Unified Error Algebra**:
@@ -48,33 +48,34 @@
  │ 3. coblang-sema -> coblang-hir (Symbols, Layout, & HIR Desugaring)      │
  │  • Nested scopes (GLOBAL / IS COMMON) & OF/IN qualification resolver    │
  │  • PICTURE parser -> PicEditOp bytecode compiler                        │
- │  • Byte-exact 01..49/66/77/78/88 layout, SYNCHRONIZED, REDEFINES, ODO   │
+ │  • Byte-exact 01..49/66/77/78/88 layout, ILP32/LP64/LLP64 ptrs, ODO     │
  │  • Desugars CORRESPONDING, 88 conditions, & 78 constants -> HirModule   │
  └──────────────────────────────────┬──────────────────────────────────────┘
                                     │
                                     ▼
  ┌─────────────────────────────────────────────────────────────────────────┐
- │ 4. coblang-mlir (Custom `cobol.*` MLIR 20 Dialect & Lowering Passes)    │
+ │ 4. coblang-mlir (Custom `cobol.*` MLIR 20/23 Dialect & Lowering Passes) │
  │  • HIR -> VerifiedCobolMlirModule<'ctx> (strict custom op verifier)     │
- │  • opt_fastpath: inline i64/i128 + overflow intrinsics & llvm.memcpy    │
- │  • cfg_perform: zero-heap continuation slots & hybrid stack for PERFORM │
- │  • PassManager (-O0..-Os) -> LoweredLlvmMlirModule<'ctx>                │
+ │  • fast_decimal & opt_fastpath: inline i64/i128/i256, simd128, memcpy   │
+ │  • cfg_perform & promote_perform (+tail-call) + UniformFillBss (.bss)   │
+ │  • PassManager (-O0..-Oz) -> LoweredLlvmMlirModule<'ctx>                │
  └──────────────────────────────────┬──────────────────────────────────────┘
                                     │
                                     ▼
  ┌─────────────────────────────────────────────────────────────────────────┐
- │ 5. coblang-codegen (Audited LLVM 20 TargetMachine & System Linker)      │
- │  • mlirTranslateModuleToLLVMIR -> OwnedLlvmModule                       │
- │  • Emits .ll (-emit-llvm), .s (-S), .o (-c), .so/.dylib (-m), exe (-x)  │
+ │ 5. coblang-codegen & coblang-wasm (LLVM 20/23, Native & WASM Linkers)   │
+ │  • mlirTranslateModuleToLLVMIR -> OwnedLlvmModule (.ll, .s, .o/.obj)    │
+ │  • Native: cc / lld-link / link.exe -> .so/.dylib/.dll (-m), exe (-x)   │
+ │  • WASM: wasm-ld --stack-first + wasm-opt -> .wasm / P2 .wit/.mjs/.d.ts │
  └──────────────────────────────────┬──────────────────────────────────────┘
                                     │
                                     ▼
  ┌─────────────────────────────────────────────────────────────────────────┐
- │ 6. Pure-Rust Runtime & Dual C-ABI Surface (libcoblang_rt.{a,so,dylib})  │
- │  • Safe Core: coblang-{decimal, pic, rt-core, intrinsics, fileio,       │
- │               isam, sort, report, screen, xml-json}                     │
- │  • Audited FFI: coblang-dynload (dlopen/cobcrun) + coblang-rt-abi       │
- │                 (cob_*, CBL_*, C$*, and libgcobol __gg__* symbols)      │
+ │ 6. Pure-Rust Runtime & Dual C-ABI (libcoblang_rt / coblang_rt.{dll,wasm})│
+ │  • Safe Core: coblang-{decimal, pic, rt-core, wasm, intrinsics, fileio  │
+ │               (+MemoryVfs), isam, sort, report, screen, xml-json}       │
+ │  • Audited FFI: coblang-dynload (dlopen / LoadLibraryExW / WASM table)  │
+ │                 + coblang-rt-abi (cob_*, CBL_*, __gg__*, wasm_host_abi) │
  └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -84,31 +85,32 @@
 
 | Crate | Path | Safety Policy | Layer & Primary Responsibility | Status |
 | :--- | :--- | :--- | :--- | :--- |
-| `coblang-common` | `.` (`src/`) | `forbid(unsafe_code)` | Arena IDs (`ids.rs`), `SourceSpan` (`span.rs`), validated bounds (`bounds.rs`), `CoblangError`, bundle manifest schema | Active (`M0`) |
-| `coblang-diag` | `crates/coblang-diag` | `forbid(unsafe_code)` | Case-folding `SymbolInterner`, `SourceMap` expansion unwinding, `WarningPolicy`, `DiagnosticSink`, 11-dialect `.conf` loader | Active (`M1`) |
-| `coblang-pp` | `crates/coblang-pp` | `forbid(unsafe_code)` | Fixed/Free/Auto scanner, literal continuations, `COPY ... REPLACING`, `REPLACE`, ISO CDF (`>>IF`, `>>DEFINE`, `>>TURN`), `-t`/`-T` listings | Active (`M2`) |
-| `coblang-syntax` | `crates/coblang-syntax` | `forbid(unsafe_code)` | Multi-mode lexer (`LexerMode::Picture`), typed 4-division AST (`Program`, `Function`, `Class`, `Interface`), resilient parser | Active (`M3`) |
-| `coblang-hir` | `crates/coblang-hir` | `forbid(unsafe_code)` | Canonical `HirModule`, `HirType` (28 usages), `HirPlace` (static offset + ODO strides + refmod), `HirStmt`, `HirExpr` | Active (`M3`) |
-| `coblang-sema` | `crates/coblang-sema` | `forbid(unsafe_code)` | Lexical/nested `SymbolTable`, `PicEditOp` compiler, byte-exact `REDEFINES`/`RENAMES`/`ODO` layout solver, category typechecker, HIR lowerer | Active (`M3`) |
-| `coblang-mlir-ffi` | `crates/coblang-mlir-ffi` | **Audited `deny`** | Dual-version LLVM 20/23 & MLIR 20/23 C-API bindings, normalized pass C shim, safe `Context`/IR/dialect builders | Active (`M4–M21`) |
-| `coblang-mlir` | `crates/coblang-mlir` | `forbid(unsafe_code)` | Safe `cobol.*` MLIR 20/23 dialect ops, custom IR verifier, `opt_fastpath`, `cfg_perform` CFG builder, `llvm` dialect lowering | Active (`M4–M11`) |
-| `coblang-codegen` | `crates/coblang-codegen` | **Audited `deny`** | RAII `OwnedLlvmModule`, LLVM 20/23 `TargetMachine` `.ll`/`.s`/`.o`/`.obj`/ThinLTO, DWARF & CodeView/PDB `-g`, safe `msvc_sdk.rs` & `linker.rs` | Active (`M4–M22`) |
-| `coblang-decimal` | `crates/coblang-decimal` | `forbid(unsafe_code)` | Stack-allocated `SignedInt256` (76-digit intermediate), `FixedDecimal`, 8 ISO 2023 `RoundingMode`s, Zoned/Packed/Binary/Float/BID128 codecs | Active (`M5–M6`) |
-| `coblang-pic` | `crates/coblang-pic` | `forbid(unsafe_code)` | `PictureProgram` VM (numeric/alpha edit & de-edit), category `MOVE` matrix, `INITIALIZE`, `STRING`, `UNSTRING`, `INSPECT` | Active (`M5–M10`) |
-| `coblang-rt-core` | `crates/coblang-rt-core` | `forbid(unsafe_code)` | Process/thread runtime state, field descriptor codecs, `DISPLAY`/`ACCEPT` environment/date/args, heap registry, `EC-*` exceptions | Active (`M4–M13`) |
-| `coblang-dynload` | `crates/coblang-dynload` | **Audited `deny`** | POSIX `dlopen`/`dlsym` & Win32 `LoadLibraryExW` loader, `ConPTY`/POSIX PTY, `JobObject`/PGID sandbox, `CANCEL` lifecycle | Active (`M11–M22`) |
-| `coblang-rt-abi` | `crates/coblang-rt-abi` | **Audited `deny`** | `#[repr(C)]` `libcoblang_rt` / `coblang_rt.dll` exporting `coblang_rt_*`, `libcob` `cob_*`, `CBL_*`/`C$*`, UCRT, & `libgcobol` `__gg__*` ABIs | Active (`M4–M22`) |
-| `coblang-intrinsics` | `crates/coblang-intrinsics` | `forbid(unsafe_code)` | All ~120 ISO 2023 / GnuCOBOL / `gcobol` math, financial, statistical, Lilian/ISO-8601 datetime, string, & Unicode intrinsics | Active (`M12`) |
-| `coblang-fileio` | `crates/coblang-fileio` | `forbid(unsafe_code)` | `DD_*` path resolution, `FileStatusCode` state machine, `SEQUENTIAL`, `LINAGE`, `LINE SEQUENTIAL`, and `RELATIVE` file engines | Active (`M14`) |
-| `coblang-isam` | `crates/coblang-isam` | `forbid(unsafe_code)` | Pure-Rust 4096-byte CRC32 paged Order-$B$ B+Tree `INDEXED` engine with primary + FIFO duplicate alternate/split keys | Active (`M15`) |
-| `coblang-sort` | `crates/coblang-sort` | `forbid(unsafe_code)` | Multi-key algebraic/collating `SortComparator` and bounded-memory k-way external spill-merge `SortSession` | Active (`M16`) |
-| `coblang-report` | `crates/coblang-report` | `forbid(unsafe_code)` | Declarative `REPORT SECTION` (`RD`) page-zone layout, hierarchical control breaks, `SUM ... RESET ON`, `GROUP INDICATE` | Active (`M18`) |
-| `coblang-screen` | `crates/coblang-screen` | `forbid(unsafe_code)` | `SCREEN SECTION` field model, `AnsiVt100Backend` interactive TUI, and deterministic 24x80 `VirtualGridBackend` | Active (`M19`) |
-| `coblang-xml-json` | `crates/coblang-xml-json` | `forbid(unsafe_code)` | Event-driven `XML PARSE`, `XML GENERATE`, `JSON PARSE`, and `JSON GENERATE` | Active (`M20`) |
-| `coblang-scaffold-driver` | `tools/scaffold-driver` | `forbid(unsafe_code)` | Multi-personality CLI drivers (`coblang`, `cobc-shim`, `gcobol-shim`, `cobcrun-shim`) orchestrating pipeline stages | Active (`M0–M21`) |
-| `coblang-test-importer` | `tools/test-importer` | `forbid(unsafe_code)` | Clean-room parsers converting NIST CCVS-85 (`newcob.val`), GnuCOBOL (`.at`), and GCC (`cobol.dg`) into `.bundle` manifests | Active (`M0`) |
-| `coblang-test-runner` | `tools/test-runner` | `forbid(unsafe_code)` | Parallel `coblang-test` execution engine, GCC/cobc diagnostic matcher, capability detector, and `baseline.toml` ratchet | Active (`M0–M22`) |
-| `coblang-bench-runner` | `tools/bench-runner` | `forbid(unsafe_code)` | Differential `hyperfine --shell=none` benchmark runner (`coblang-bench`) with parity & regression ratchets | Active (`M21–M22`) |
+| `coblang-common` | `.` (`src/`) | `forbid(unsafe_code)` | Arena IDs (`ids.rs`), `SourceSpan` (`span.rs`), validated bounds (`bounds.rs`), `CoblangError`, bundle manifest schema | Active |
+| `coblang-diag` | `crates/coblang-diag` | `forbid(unsafe_code)` | Case-folding `SymbolInterner`, `SourceMap` expansion unwinding, `WarningPolicy`, `DiagnosticSink`, 17-dialect `.conf` loader | Active |
+| `coblang-pp` | `crates/coblang-pp` | `forbid(unsafe_code)` | Fixed/Free/Auto scanner, literal continuations, `COPY ... REPLACING`, `REPLACE`, ISO CDF (`>>IF`, `>>DEFINE`, `>>TURN`), `-t`/`-T` listings | Active |
+| `coblang-syntax` | `crates/coblang-syntax` | `forbid(unsafe_code)` | Multi-mode lexer (`LexerMode::Picture`), typed 4-division AST (`Program`, `Function`, `Class`, `Interface`), resilient parser | Active |
+| `coblang-hir` | `crates/coblang-hir` | `forbid(unsafe_code)` | Canonical `HirModule`, `HirType` (28 usages), `HirPlace` (static offset + ODO strides + refmod), `HirStmt`, `HirExpr` | Active |
+| `coblang-sema` | `crates/coblang-sema` | `forbid(unsafe_code)` | Lexical/nested `SymbolTable`, `PicEditOp` compiler, byte-exact `REDEFINES`/`RENAMES`/`ODO` layout solver, category typechecker, HIR lowerer | Active |
+| `coblang-mlir-ffi` | `crates/coblang-mlir-ffi` | **Audited `deny`** | Dual-version LLVM 20/23 & MLIR 20/23 C-API bindings, normalized pass C shim, safe `Context`/IR/dialect builders | Active |
+| `coblang-mlir` | `crates/coblang-mlir` | `forbid(unsafe_code)` | Safe `cobol.*` MLIR 20/23 dialect ops, custom IR verifier, `fast_decimal` (`i64`/`i128`/`i256` + `simd128`), `opt_fastpath`, `cfg_perform`/`promote_perform` (`+tail-call`), `.bss` `UniformFillBss`, `llvm` lowering | Active |
+| `coblang-codegen` | `crates/coblang-codegen` | **Audited `deny`** | RAII `OwnedLlvmModule`, LLVM 20/23 `TargetMachine` `.ll`/`.s`/`.o`/`.obj`/ThinLTO, DWARF & CodeView/PDB `-g`, safe `msvc_sdk.rs`, `linker.rs`, `wasm_linker.rs`, & `wasm_opt.rs` | Active |
+| `coblang-decimal` | `crates/coblang-decimal` | `forbid(unsafe_code)` | Stack-allocated `SignedInt256` (76-digit intermediate), `FixedDecimal`, 8 ISO 2023 `RoundingMode`s, Zoned/Packed/Binary/Float/BID128 codecs | Active |
+| `coblang-pic` | `crates/coblang-pic` | `forbid(unsafe_code)` | `PictureProgram` VM (numeric/alpha edit & de-edit), category `MOVE` matrix, `INITIALIZE`, `STRING`, `UNSTRING`, `INSPECT` | Active |
+| `coblang-rt-core` | `crates/coblang-rt-core` | `forbid(unsafe_code)` | Process/thread runtime state, field descriptor codecs, `DISPLAY`/`ACCEPT` environment/date/args, heap registry, `EC-*` exceptions | Active |
+| `coblang-wasm` | `crates/coblang-wasm` | `forbid(unsafe_code)` | Pure-Rust WASM Core/Component binary validator & section profiler, COBOL `LINKAGE` -> `.wit` synthesis, ESM `.mjs`/`.d.ts` bindgen, WASI P2 component packager, self-hosted WASM frontend SDK | Active |
+| `coblang-dynload` | `crates/coblang-dynload` | **Audited `deny`** | POSIX `dlopen`/`dlsym`, Win32 `LoadLibraryExW`, & WASM `__indirect_function_table` loader, `ConPTY`/POSIX PTY, `JobObject`/PGID sandbox, `CANCEL` lifecycle | Active |
+| `coblang-rt-abi` | `crates/coblang-rt-abi` | **Audited `deny`** | `#[repr(C)]` `libcoblang_rt` / `coblang_rt.{dll,wasm}` exporting `coblang_rt_*`, `libcob` `cob_*`, `CBL_*`/`C$*`, UCRT, `libgcobol` `__gg__*`, & `wasm_host_abi.rs` VFS/stdio ABIs | Active |
+| `coblang-intrinsics` | `crates/coblang-intrinsics` | `forbid(unsafe_code)` | All ~120 ISO 2023 / GnuCOBOL / `gcobol` math, financial, statistical, Lilian/ISO-8601 datetime, string, & Unicode intrinsics | Active |
+| `coblang-fileio` | `crates/coblang-fileio` | `forbid(unsafe_code)` | `DD_*` path resolution, `FileStatusCode` state machine, `SEQUENTIAL`, `LINAGE`, `LINE SEQUENTIAL`, `RELATIVE`, and in-memory `MemoryVfs` file engines | Active |
+| `coblang-isam` | `crates/coblang-isam` | `forbid(unsafe_code)` | Pure-Rust 4096-byte CRC32 paged Order-$B$ B+Tree `INDEXED` engine with primary + FIFO duplicate alternate/split keys | Active |
+| `coblang-sort` | `crates/coblang-sort` | `forbid(unsafe_code)` | Multi-key algebraic/collating `SortComparator` and bounded-memory k-way external spill-merge `SortSession` | Active |
+| `coblang-report` | `crates/coblang-report` | `forbid(unsafe_code)` | Declarative `REPORT SECTION` (`RD`) page-zone layout, hierarchical control breaks, `SUM ... RESET ON`, `GROUP INDICATE` | Active |
+| `coblang-screen` | `crates/coblang-screen` | `forbid(unsafe_code)` | `SCREEN SECTION` field model, `AnsiVt100Backend` interactive TUI, and deterministic 24x80 `VirtualGridBackend` | Active |
+| `coblang-xml-json` | `crates/coblang-xml-json` | `forbid(unsafe_code)` | Event-driven `XML PARSE`, `XML GENERATE`, `JSON PARSE`, and `JSON GENERATE` | Active |
+| `coblang-scaffold-driver` | `tools/scaffold-driver` | `forbid(unsafe_code)` | Multi-personality CLI drivers (`coblang`, `cobc-shim`, `gcobol-shim`, `cobcrun-shim`) orchestrating native & WebAssembly pipeline stages | Active |
+| `coblang-test-importer` | `tools/test-importer` | `forbid(unsafe_code)` | Clean-room parsers converting NIST CCVS-85 (`newcob.val`), GnuCOBOL (`.at`), and GCC (`cobol.dg`) into `.bundle` manifests | Active |
+| `coblang-test-runner` | `tools/test-runner` | `forbid(unsafe_code)` | Parallel `coblang-test` execution engine (`--target` / `--wasm-runner wasmtime`), GCC/cobc diagnostic matcher, capability detector, and `baseline.toml` / `baseline-wasm32-wasip1.toml` ratchets | Active |
+| `coblang-bench-runner` | `tools/bench-runner` | `forbid(unsafe_code)` | Differential `hyperfine --shell=none` benchmark runner (`coblang-bench`) for native & WebAssembly (Wasmtime JIT / `.cwasm` AOT & `.wasm`/`.wasm.gz` size telemetry) | Active |
 
 ---
 
@@ -147,6 +149,24 @@ COBOL's Source Text Manipulation facility mandates two distinct rewrite phases w
   - `-flto=thin` emits ThinLTO bitcode objects (`LLVMWriteBitcodeToMemoryBuffer`) linked via `lld-link` / `ld.lld` for cross-language inlining, and `scripts/build_pgo.py` drives 3-stage `llvm-profdata` Profile-Guided Optimization across Linux, macOS, and Windows MSVC.
 
 ### 4.5 Monotonic Ratchet Verification Architecture (`coblang-test`)
-All 2,527 conformance tests across 56 `.bundle` archives (`canary`, `nist85`, `gcobol`, `gnucobol`) execute continuously on every commit:
+All 2,527 conformance tests across 56 `.bundle` archives (`canary`, `nist85`, `gcobol`, `gnucobol`) execute continuously on every commit across both native host targets (`tests/expectations/baseline.toml`) and WebAssembly (`--target wasm32-wasip1 --wasm-runner wasmtime` against `tests/expectations/baseline-wasm32-wasip1.toml`):
 - Unimplemented compiler constructs return `CoblangError::UnimplementedFeature`, which maps deterministically to process exit code `78` (`CobolExitCode::UNIMPLEMENTED`) and harness outcome `XFAIL`.
-- Passing `--ratchet` to `coblang-test` enforces strict monotonicity: any `PASS -> FAIL` or `PASS -> XFAIL` regression fails CI immediately, while newly implemented features (`XFAIL -> PASS`, reported as `XPASS`) atomically advance `tests/expectations/baseline.toml` and `SCOREBOARD.md`.
+- Passing `--ratchet` to `coblang-test` enforces strict monotonicity: any `PASS -> FAIL` or `PASS -> XFAIL` regression fails CI immediately, while newly implemented features (`XFAIL -> PASS`, reported as `XPASS`) atomically advance `baseline.toml` / `baseline-wasm32-wasip1.toml` and `SCOREBOARD.md` / `SCOREBOARD_WASM.md`.
+
+### 4.6 WebAssembly Compilation, Optimization, Component Model, & `MemoryVfs` Architecture
+`coblang` compiles COBOL directly to five WebAssembly target triples — `wasm32-wasip1`, `wasm32-wasip1-threads`, `wasm32-wasip2`, `wasm32-unknown-unknown`, and `wasm64-unknown-unknown` — without C transpilation or Emscripten:
+- **`ILP32` vs `WASM64` Data Model & Fixed-Width Runtime C-ABI**:
+  - `TargetDataModel::Ilp32` (`wasm32-*`) sizes `USAGE POINTER`, `PROGRAM-POINTER`, `USAGE INDEX`, `SIGNED-LONG`, and `UNSIGNED-LONG` at `4` bytes (`PointerByteWidth::Bytes4`), while `wasm64-unknown-unknown` (`Memory64`) uses `8`-byte `Lp64` pointers (`PointerByteWidth::Bytes8`). Target-aware CDF evaluation sets `P32=1`, `WASM=1`, and `WASI=1` (with `P64` unset) on `wasm32-*`.
+  - All internal `coblang_rt_*` FFI boundaries use explicit target-independent `u64`/`i64` lengths/offsets and `(lo: u64, hi: i64)` split-integer pairs for 128-bit decimals, eliminating `usize` truncation or WebAssembly `call_indirect` signature traps (`unreachable` on arity/valtype mismatch!).
+- **`__indirect_function_table` Thunk Safety & Static `@llvm.global_ctors` Registration**:
+  - Because WebAssembly traps on any `call_indirect` signature mismatch, every dynamic `CALL`, `CBL_*` / `C$*` system routine, and OO `INVOKE` target dispatches through a uniform `CobolThunkFn` (`extern "C" fn(i32, *const u64) -> i64`) validated to hold a non-zero `__indirect_function_table` slot (`addr >= 1`).
+  - Compiled WebAssembly units register their entrypoints via `@llvm.global_ctors` (`__wasm_call_ctors`) plus idempotent `cob_init` guards so multi-program `.wasm` binaries resolve dynamic `CALL WS-PROG-NAME` in-memory with zero `dlopen` dependency.
+- **`--stack-first` Linear Memory Layout & `.bss` Zero-Tail `WORKING-STORAGE` Splitting**:
+  - `WasmLinkerSpec` (`crates/coblang-codegen/src/wasm_linker.rs`) always passes `--stack-first` to `wasm-ld` (with configurable `--wasm-stack-size`, default `8 MiB`), placing the downward-growing shadow stack at address `0` so stack overflow traps deterministically at page `0` instead of silently corrupting `WORKING-STORAGE` or `ISAM` page buffers!
+  - `RootInitStrategy::UniformFillBss` (`MIN_UNIFORM_FILL_BSS_BYTES = 1_024` bytes via `promote_uniform_static_images_to_bss`, plus `> 64 KiB` direct roots via `try_classify_large_uniform_root_fill`) lowers uniform space/zero-initialized `WORKING-STORAGE` tables (e.g. `01 TBL PIC X(80) OCCURS 50000 VALUE SPACES`) to `.bss` `zeroinitializer` globals populated once via `@__coblang_wasm_init_storage` (`llvm.intr.memset` -> WASM `memory.fill` under `+bulk-memory`), shrinking multi-megabyte `.wasm` data segments to a few bytes.
+- **`simd128` BCD/PIC Vectorization, `i64`-First `FastDecimal`, `+tail-call`, & Cross-Language ThinLTO + `wasm-opt`**:
+  - `FastDecimal` keeps `<= 18`-digit intermediates in native WASM `i64` locals and lowers `19..=37`-digit `10^k` `ROUNDED` scale divisions via chained 64-bit constant-divisor short-division stages (`emit_udiv_rem_u128_by_pow10`) that compile to native `i64` magic-multiply arithmetic with zero `__udivti3`/`__umodti3` software libcalls; 16-byte `BCD` / `ZonedDecimal` codecs and `INSPECT TALLYING`/`REPLACING` loops lower to WebAssembly `v128` (`+simd128`) vector operations; and promoted `PERFORM` helpers emit `musttail` / `tail` calls lowered to WASM `return_call` (`+tail-call`).
+  - `-flto=thin` / `-Oz -flto` links LLVM-bitcode-embedded `libcoblang_rt_lto.a` through `wasm-ld --lto-O3 --gc-sections` followed by Binaryen `wasm-opt` (`-O3` / `-Oz --converge`), dead-stripping unused subsystems (`XML`/`JSON`/`REPORT`/`ISAM`) per binary.
+- **WASI Preview 2 Component Model (`.wit`) & Freestanding `MemoryVfs` (`crates/coblang-wasm` & `coblang-fileio`)**:
+  - `coblang-wasm` (`100%` `#![forbid(unsafe_code)]`) validates Core (`0x01`) and Component (`0x0d`) binaries, synthesizes kebab-case WASI P2 `.wit` interfaces (`record`s, `s32`/`s64`, `record fixed-decimal` / `int128` / `uint128`, `string`) directly from `ResolvedHirModule` `LINKAGE SECTION` trees (`--emit-wit`), packages WASI P2 components via `wasm-tools component new` (`--target=wasm32-wasip2` / `--wasm-component`), generates zero-dependency ESM `.mjs` + `.d.ts` bindings (`--emit-js-glue`), and compiles itself to `wasm32-wasip1` & `wasm32-unknown-unknown` as a self-hosted browser/WASI compiler frontend.
+  - On freestanding `wasm32-unknown-unknown` and `wasm64-unknown-unknown` (and as a `/tmp` spill fallback on sandboxed WASI), `MemoryVfs` provides an in-memory paged virtual filesystem backing `SEQUENTIAL`, `LINE SEQUENTIAL`, `RELATIVE`, `coblang-isam` 4096-byte CRC32 B+Trees, and `coblang-sort` k-way external spill-merge with zero OS syscalls.

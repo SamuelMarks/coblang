@@ -652,6 +652,18 @@ pub enum SortSessionState {
     Aborted,
 }
 
+/// Backing medium selection for external `SORT` / `MERGE` temporary spill run files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpillStoragePolicy {
+    /// Persist temporary spill runs strictly on the host OS filesystem (`std::fs`).
+    OsDiskOnly,
+    /// Persist temporary spill runs strictly inside the provided [`coblang_fileio::MemoryVfs`].
+    MemoryVfs(coblang_fileio::MemoryVfs),
+    /// Prefer the host/WASI OS filesystem, falling back automatically to [`coblang_fileio::MemoryVfs`]
+    /// when `spill_dir` is unavailable (for example WASI guests without a preopened `/tmp`).
+    OsDiskWithMemoryVfsFallback(coblang_fileio::MemoryVfs),
+}
+
 /// Runtime tuning and storage parameters for a [`SortSession`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SortSessionConfig {
@@ -663,6 +675,8 @@ pub struct SortSessionConfig {
     spill_dir: PathBuf,
     /// Maximum number of spill files merged per k-way compaction pass (`>= 2`).
     max_merge_fan_in: usize,
+    /// Spill medium policy (`OsDiskOnly`, `MemoryVfs`, or `OsDiskWithMemoryVfsFallback`).
+    spill_policy: SpillStoragePolicy,
 }
 
 impl SortSessionConfig {
@@ -673,11 +687,22 @@ impl SortSessionConfig {
     /// * `record_bounds` - Validated `SD` record length bounds.
     #[must_use]
     pub fn new(record_bounds: RecordLengthBounds) -> Self {
+        #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+        let default_policy =
+            SpillStoragePolicy::MemoryVfs(coblang_fileio::global_memory_vfs().clone());
+        #[cfg(target_os = "wasi")]
+        let default_policy = SpillStoragePolicy::OsDiskWithMemoryVfsFallback(
+            coblang_fileio::global_memory_vfs().clone(),
+        );
+        #[cfg(not(target_family = "wasm"))]
+        let default_policy = SpillStoragePolicy::OsDiskOnly;
+
         Self {
             record_bounds,
             memory_limit: SortMemoryLimit::DEFAULT,
-            spill_dir: std::env::temp_dir(),
+            spill_dir: coblang_common::temp_dir_or_wasi_fallback(),
             max_merge_fan_in: DEFAULT_MAX_MERGE_FAN_IN,
+            spill_policy: default_policy,
         }
     }
 
@@ -745,6 +770,34 @@ impl SortSessionConfig {
     pub const fn max_merge_fan_in(&self) -> usize {
         self.max_merge_fan_in
     }
+
+    /// Configures this session to store all external spill runs inside `vfs`.
+    ///
+    /// # Arguments
+    ///
+    /// * `vfs` - Shared [`coblang_fileio::MemoryVfs`].
+    #[must_use]
+    pub fn with_memory_vfs(mut self, vfs: coblang_fileio::MemoryVfs) -> Self {
+        self.spill_policy = SpillStoragePolicy::MemoryVfs(vfs);
+        self
+    }
+
+    /// Configures this session to fall back automatically to `vfs` when `spill_dir` cannot be created on disk.
+    ///
+    /// # Arguments
+    ///
+    /// * `vfs` - Shared fallback [`coblang_fileio::MemoryVfs`].
+    #[must_use]
+    pub fn with_vfs_spill_fallback(mut self, vfs: coblang_fileio::MemoryVfs) -> Self {
+        self.spill_policy = SpillStoragePolicy::OsDiskWithMemoryVfsFallback(vfs);
+        self
+    }
+
+    /// Returns the configured [`SpillStoragePolicy`].
+    #[must_use]
+    pub const fn spill_policy(&self) -> &SpillStoragePolicy {
+        &self.spill_policy
+    }
 }
 
 /// Stateful COBOL `SORT` and `MERGE` execution session with external k-way spill-merge.
@@ -776,6 +829,8 @@ pub struct SortSession {
     spill_files: Vec<PathBuf>,
     /// Active k-way external merge cursor during spilled `ReturningOutput`.
     merge_cursor: Option<KWayMergeCursor>,
+    /// Active in-memory VFS when spilling to [`coblang_fileio::MemoryVfs`] (either directly or after fallback).
+    active_vfs: Option<coblang_fileio::MemoryVfs>,
 }
 
 impl Drop for SortSession {
@@ -821,9 +876,16 @@ impl SortSession {
         initial_state: SortSessionState,
     ) -> Self {
         let nonce = NEXT_SESSION_NONCE.fetch_add(1, AtomicOrdering::Relaxed);
-        let session_dir = config
-            .spill_dir
-            .join(format!("coblang-sort-{}-{nonce}", std::process::id()));
+        let session_dir = config.spill_dir.join(format!(
+            "coblang-sort-{}-{nonce}",
+            coblang_common::current_process_id_or_sandbox()
+        ));
+        let active_vfs = match &config.spill_policy {
+            SpillStoragePolicy::MemoryVfs(vfs) => Some(vfs.clone()),
+            SpillStoragePolicy::OsDiskOnly | SpillStoragePolicy::OsDiskWithMemoryVfsFallback(_) => {
+                None
+            }
+        };
         Self {
             comparator,
             config,
@@ -838,6 +900,7 @@ impl SortSession {
             total_spilled_runs: 0,
             spill_files: Vec::new(),
             merge_cursor: None,
+            active_vfs,
         }
     }
 
@@ -1154,7 +1217,7 @@ impl SortSession {
         self.sort_in_memory_buffer();
         self.ensure_session_dir()?;
         let path = self.allocate_spill_path();
-        write_arena_run_file(&path, &self.in_memory_arena)?;
+        write_arena_run_file(&path, &self.in_memory_arena, self.active_vfs.as_ref())?;
         self.in_memory_arena.clear();
         self.spill_files.push(path);
         self.total_spilled_runs += 1;
@@ -1170,18 +1233,35 @@ impl SortSession {
             );
             self.ensure_session_dir()?;
             let path = self.allocate_spill_path();
-            write_arena_run_file(&path, &arena)?;
+            write_arena_run_file(&path, &arena, self.active_vfs.as_ref())?;
             self.spill_files.push(path);
             self.total_spilled_runs += 1;
         }
         Ok(())
     }
 
-    /// Lazily creates `self.session_dir` on disk before the first spill file write.
+    /// Lazily creates `self.session_dir` on disk (or activates [`coblang_fileio::MemoryVfs`] fallback) before the first spill file write.
     fn ensure_session_dir(&mut self) -> Result<()> {
-        if !self.dir_created {
-            fs::create_dir_all(&self.session_dir)?;
+        if self.active_vfs.is_some() {
             self.dir_created = true;
+            return Ok(());
+        }
+        if !self.dir_created {
+            match fs::create_dir_all(&self.session_dir) {
+                Ok(()) => {
+                    self.dir_created = true;
+                }
+                Err(err) => {
+                    if let SpillStoragePolicy::OsDiskWithMemoryVfsFallback(vfs) =
+                        &self.config.spill_policy
+                    {
+                        self.active_vfs = Some(vfs.clone());
+                        self.dir_created = true;
+                    } else {
+                        return Err(CoblangError::Io(err));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1209,6 +1289,7 @@ impl SortSession {
                         &merged_path,
                         self.config.record_bounds,
                         &self.comparator,
+                        self.active_vfs.as_ref(),
                     )?;
                     compacted.push(merged_path);
                 }
@@ -1217,8 +1298,12 @@ impl SortSession {
         }
 
         let final_paths = core::mem::take(&mut self.spill_files);
-        let cursor =
-            KWayMergeCursor::open(final_paths, self.config.record_bounds, &self.comparator)?;
+        let cursor = KWayMergeCursor::open(
+            final_paths,
+            self.config.record_bounds,
+            &self.comparator,
+            self.active_vfs.clone(),
+        )?;
         self.merge_cursor = Some(cursor);
         Ok(())
     }
@@ -1228,12 +1313,20 @@ impl SortSession {
         if let Some(mut cursor) = self.merge_cursor.take() {
             cursor.remove_backing_files();
         }
-        for path in self.spill_files.drain(..) {
-            let _ = fs::remove_file(path);
-        }
-        if self.dir_created {
-            let _ = fs::remove_dir_all(&self.session_dir);
+        if let Some(vfs) = &self.active_vfs {
+            use coblang_fileio::VirtualFsBackend as _;
+            for path in self.spill_files.drain(..) {
+                let _ = vfs.unlink_file(&path);
+            }
             self.dir_created = false;
+        } else {
+            for path in self.spill_files.drain(..) {
+                let _ = fs::remove_file(path);
+            }
+            if self.dir_created {
+                let _ = fs::remove_dir_all(&self.session_dir);
+                self.dir_created = false;
+            }
         }
     }
 }
@@ -1336,17 +1429,42 @@ impl MergeHeap {
     }
 }
 
+/// Backing stream reader for an external `SORT` / `MERGE` spill run.
+#[derive(Debug)]
+enum SpillRunReader {
+    /// OS filesystem buffered spill reader.
+    Disk(BufReader<File>),
+    /// In-memory VFS spill byte cursor.
+    Memory(std::io::Cursor<Vec<u8>>),
+}
+
+impl Read for SpillRunReader {
+    /// Reads bytes from the active OS file or in-memory VFS cursor into `buf`.
+    ///
+    /// # Arguments
+    ///
+    /// * `buf` - Destination byte buffer receiving spill-run bytes.
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Disk(r) => r.read(buf),
+            Self::Memory(c) => c.read(buf),
+        }
+    }
+}
+
 /// Streaming k-way merge cursor over open temporary spill run files.
 #[derive(Debug)]
 struct KWayMergeCursor {
     /// Buffered readers for each run in `0..paths.len()`.
-    readers: Vec<BufReader<File>>,
+    readers: Vec<SpillRunReader>,
     /// Backing spill file paths to delete once exhausted or aborted.
     paths: Vec<PathBuf>,
     /// Validated `SD` record bounds enforced on every read frame.
     bounds: RecordLengthBounds,
     /// Min-heap of current head records across active runs.
     heap: MergeHeap,
+    /// Optional in-memory VFS backing store when spilling to virtual memory.
+    active_vfs: Option<coblang_fileio::MemoryVfs>,
 }
 
 impl KWayMergeCursor {
@@ -1357,16 +1475,18 @@ impl KWayMergeCursor {
     /// * `paths` - Ordered spill run file paths.
     /// * `bounds` - Validated `SD` record length bounds.
     /// * `comparator` - Active [`SortComparator`].
+    /// * `active_vfs` - Optional [`coblang_fileio::MemoryVfs`] backing store.
     fn open(
         paths: Vec<PathBuf>,
         bounds: RecordLengthBounds,
         comparator: &SortComparator,
+        active_vfs: Option<coblang_fileio::MemoryVfs>,
     ) -> Result<Self> {
         let mut readers = Vec::with_capacity(paths.len());
         let mut heap = MergeHeap::default();
 
         for (run_index, path) in paths.iter().enumerate() {
-            let mut reader = open_spill_run(path)?;
+            let mut reader = open_spill_run(path, active_vfs.as_ref())?;
             if let Some(first_record) = read_run_record(&mut reader, bounds)? {
                 heap.push(
                     HeapNode {
@@ -1384,6 +1504,7 @@ impl KWayMergeCursor {
             paths,
             bounds,
             heap,
+            active_vfs,
         })
     }
 
@@ -1410,11 +1531,18 @@ impl KWayMergeCursor {
         Ok(Some(min_node.record))
     }
 
-    /// Closes all open file handles and removes backing spill files from disk.
+    /// Closes all open file handles and removes backing spill files from disk or VFS.
     fn remove_backing_files(&mut self) {
         self.readers.clear();
-        for path in self.paths.drain(..) {
-            let _ = fs::remove_file(path);
+        if let Some(vfs) = &self.active_vfs {
+            use coblang_fileio::VirtualFsBackend as _;
+            for path in self.paths.drain(..) {
+                let _ = vfs.unlink_file(&path);
+            }
+        } else {
+            for path in self.paths.drain(..) {
+                let _ = fs::remove_file(path);
+            }
         }
     }
 }
@@ -1427,7 +1555,7 @@ impl KWayMergeCursor {
 /// * `run_index` - Target run slot index.
 /// * `bounds` - Validated `SD` record length bounds.
 fn read_next_from_slot(
-    readers: &mut [BufReader<File>],
+    readers: &mut [SpillRunReader],
     run_index: usize,
     bounds: RecordLengthBounds,
 ) -> Result<Option<Vec<u8>>> {
@@ -1436,13 +1564,23 @@ fn read_next_from_slot(
         .map_or(Ok(None), |reader| read_run_record(reader, bounds))
 }
 
-/// Writes `buf` to a transient external `SORT` spill file at `path` (hinting `FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_TEMPORARY` on NTFS).
+/// Writes `buf` to a transient external `SORT` spill file at `path` (or into `active_vfs` when present).
 ///
 /// # Arguments
 ///
 /// * `path` - Spill run file path.
 /// * `buf` - Framed spill byte buffer.
-fn write_spill_run_bytes(path: &Path, buf: &[u8]) -> Result<()> {
+/// * `active_vfs` - Optional [`coblang_fileio::MemoryVfs`] store.
+fn write_spill_run_bytes(
+    path: &Path,
+    buf: &[u8],
+    active_vfs: Option<&coblang_fileio::MemoryVfs>,
+) -> Result<()> {
+    if let Some(vfs) = active_vfs {
+        use coblang_fileio::VirtualFsBackend as _;
+        vfs.mount_file(path, buf);
+        return Ok(());
+    }
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(windows)]
@@ -1463,7 +1601,12 @@ fn write_spill_run_bytes(path: &Path, buf: &[u8]) -> Result<()> {
 ///
 /// * `path` - Destination spill file path.
 /// * `arena` - Sorted [`RecordArena`] to persist.
-fn write_arena_run_file(path: &Path, arena: &RecordArena) -> Result<()> {
+/// * `active_vfs` - Optional [`coblang_fileio::MemoryVfs`] store.
+fn write_arena_run_file(
+    path: &Path,
+    arena: &RecordArena,
+    active_vfs: Option<&coblang_fileio::MemoryVfs>,
+) -> Result<()> {
     let total_payload = arena.payload_len().saturating_add(arena.len() * 4);
     let mut buf = Vec::with_capacity(SPILL_MAGIC.len() + total_payload + 4);
     buf.extend_from_slice(SPILL_MAGIC);
@@ -1471,7 +1614,7 @@ fn write_arena_run_file(path: &Path, arena: &RecordArena) -> Result<()> {
         append_framed_record(&mut buf, arena.record_slice(entry));
     }
     buf.extend_from_slice(&0_u32.to_le_bytes());
-    write_spill_run_bytes(path, &buf)
+    write_spill_run_bytes(path, &buf, active_vfs)
 }
 
 /// Appends one `u32` little-endian length prefix + record bytes onto `buf`.
@@ -1495,39 +1638,56 @@ fn append_framed_record(buf: &mut Vec<u8>, record: &[u8]) {
 /// * `dest_path` - Output compacted spill run path.
 /// * `bounds` - Validated `SD` record bounds.
 /// * `comparator` - Active [`SortComparator`].
+/// * `active_vfs` - Optional [`coblang_fileio::MemoryVfs`] store.
 fn merge_chunk_to_file(
     chunk_paths: Vec<PathBuf>,
     dest_path: &Path,
     bounds: RecordLengthBounds,
     comparator: &SortComparator,
+    active_vfs: Option<&coblang_fileio::MemoryVfs>,
 ) -> Result<()> {
-    let mut cursor = KWayMergeCursor::open(chunk_paths, bounds, comparator)?;
+    let mut cursor = KWayMergeCursor::open(chunk_paths, bounds, comparator, active_vfs.cloned())?;
     let mut out_bytes = Vec::from(SPILL_MAGIC);
     while let Some(rec) = cursor.next_record(comparator)? {
         append_framed_record(&mut out_bytes, &rec);
     }
     out_bytes.extend_from_slice(&0_u32.to_le_bytes());
     cursor.remove_backing_files();
-    write_spill_run_bytes(dest_path, &out_bytes)
+    write_spill_run_bytes(dest_path, &out_bytes, active_vfs)
 }
 
-/// Opens a spill run file and verifies its 8-byte `SPILL_MAGIC` header.
+/// Opens a spill run file (from disk or `active_vfs`) and verifies its 8-byte `SPILL_MAGIC` header.
 ///
 /// # Arguments
 ///
 /// * `path` - Spill run file path.
-fn open_spill_run(path: &Path) -> Result<BufReader<File>> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt as _;
-        /// `FILE_FLAG_SEQUENTIAL_SCAN` (`0x0800_0000`) for k-way sequential spill merge.
-        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
-        opts.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
-    }
-    let file = opts.open(path)?;
-    let mut reader = BufReader::new(file);
+/// * `active_vfs` - Optional [`coblang_fileio::MemoryVfs`] store.
+fn open_spill_run(
+    path: &Path,
+    active_vfs: Option<&coblang_fileio::MemoryVfs>,
+) -> Result<SpillRunReader> {
+    let mut reader = if let Some(vfs) = active_vfs {
+        use coblang_fileio::VirtualFsBackend as _;
+        let bytes = vfs.read_file(path).ok_or_else(|| {
+            CoblangError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("virtual spill run not found: `{}`", path.display()),
+            ))
+        })?;
+        SpillRunReader::Memory(std::io::Cursor::new(bytes))
+    } else {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            /// `FILE_FLAG_SEQUENTIAL_SCAN` (`0x0800_0000`) for k-way sequential spill merge.
+            const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+            opts.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
+        }
+        let file = opts.open(path)?;
+        SpillRunReader::Disk(BufReader::new(file))
+    };
     let mut magic = [0_u8; 8];
     reader.read_exact(&mut magic)?;
     if &magic != SPILL_MAGIC {

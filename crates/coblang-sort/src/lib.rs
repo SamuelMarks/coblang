@@ -16,5 +16,5 @@ pub use comparator::{
 };
 pub use session::{
     ArenaRecordEntry, RecordArena, RecordLengthBounds, SortMemoryLimit, SortReturnStatus,
-    SortSession, SortSessionConfig, SortSessionState,
+    SortSession, SortSessionConfig, SortSessionState, SpillStoragePolicy,
 };

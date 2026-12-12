@@ -463,13 +463,13 @@ extern "C" fn inbin_cancel_hook() {
     let _ = INBIN_CANCEL_COUNT.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Sample arity-generic COBOL thunk summing `word_count` `usize` words.
+/// Sample arity-generic COBOL thunk summing `word_count` `u64` words.
 ///
 /// # Arguments
 ///
 /// * `word_count` - Word count.
-/// * `words_ptr` - Pointer to `word_count` `usize` words (or null when `word_count <= 0`).
-extern "C" fn inbin_sum_thunk(word_count: i32, words_ptr: *const usize) -> i64 {
+/// * `words_ptr` - Pointer to `word_count` `u64` words (or null when `word_count <= 0`).
+extern "C" fn inbin_sum_thunk(word_count: i32, words_ptr: *const u64) -> i64 {
     let Ok(n) = usize::try_from(word_count) else {
         return -1;
     };
@@ -482,7 +482,7 @@ extern "C" fn inbin_sum_thunk(word_count: i32, words_ptr: *const usize) -> i64 {
     )]
     // SAFETY: Unit test passes valid `words_ptr` slice of length `n`.
     let words = unsafe { core::slice::from_raw_parts(words_ptr, n) };
-    let total: usize = words.iter().copied().sum();
+    let total: u64 = words.iter().copied().sum();
     i64::try_from(total).unwrap_or(i64::MAX)
 }
 
@@ -660,10 +660,10 @@ fn registry_resolution_and_cancel_state_reset() -> Result<()> {
         &dir,
         "stateful",
         concat!(
-            "#include <stddef.h>\n",
+            "#include <stdint.h>\n",
             "static int counter = 10;\n",
             "int __coblang_prog_STATEFUL(void) { counter += 1; return counter; }\n",
-            "long long __coblang_thunk_STATEFUL(int wc, const size_t *wp) {\n",
+            "long long __coblang_thunk_STATEFUL(int wc, const uint64_t *wp) {\n",
             "  (void)wc; (void)wp; counter += 1; return counter;\n",
             "}\n",
             "void __coblang_cancel_STATEFUL(void) { counter = 10; }\n"
@@ -1280,4 +1280,54 @@ fn module_visibility_tracker_and_local_vs_global_dso_isolation() -> Result<()> {
     }
     let _ = fs::remove_dir_all(&dir);
     Ok(())
+}
+
+/// Host module loader callback used by [`wasm_table_pointer_and_host_loader_hooks`].
+///
+/// # Arguments
+///
+/// * `name` - Requested COBOL module name.
+fn sample_wasm_host_loader(name: &str) -> Option<coblang_dynload::ResolvedEntrySymbol> {
+    (name.eq_ignore_ascii_case("WASM_HOST_MOD"))
+        .then(|| coblang_dynload::ResolvedEntrySymbol::from_fn(inbin_zero_fn))
+}
+
+/// Verifies WebAssembly `__indirect_function_table` code-address bounds (`>= 1`), `.wasm` candidate filenames, and host module loader hooks.
+#[test]
+fn wasm_table_pointer_and_host_loader_hooks() {
+    use coblang_common::TargetOsFamily;
+    use coblang_dynload::{
+        candidate_library_filenames_for_os, is_plausible_code_address,
+        query_wasm_host_module_loader, register_wasm_host_module_loader,
+        resolve_in_current_process,
+    };
+
+    assert!(!is_plausible_code_address(0, true));
+    assert!(is_plausible_code_address(1, true));
+    assert!(is_plausible_code_address(2, true));
+    assert!(!is_plausible_code_address(0, false));
+    assert!(!is_plausible_code_address(4095, false));
+    assert!(is_plausible_code_address(4096, false));
+
+    let wasm_cands = candidate_library_filenames_for_os("SUB1", TargetOsFamily::Wasi);
+    assert_eq!(
+        wasm_cands,
+        vec![
+            String::from("SUB1.wasm"),
+            String::from("libSUB1.wasm"),
+            String::from("sub1.wasm"),
+            String::from("libsub1.wasm"),
+        ]
+    );
+
+    register_wasm_host_module_loader(Some(sample_wasm_host_loader));
+    assert!(query_wasm_host_module_loader("OTHER_MOD").is_none());
+    let loaded = resolve_in_current_process("WASM_HOST_MOD");
+    assert!(loaded.is_some());
+    if let Some((handle, entry)) = loaded {
+        assert_eq!(entry.call(), 41);
+        drop(handle);
+    }
+    register_wasm_host_module_loader(None);
+    assert!(query_wasm_host_module_loader("WASM_HOST_MOD").is_none());
 }

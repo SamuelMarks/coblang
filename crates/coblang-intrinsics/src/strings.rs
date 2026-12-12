@@ -336,10 +336,14 @@ pub fn str_reverse(input: &[u8]) -> Vec<u8> {
 /// * `input` - Source character bytes.
 #[must_use]
 pub fn str_upper_case(input: &[u8]) -> Vec<u8> {
-    if let Ok(s) = core::str::from_utf8(input) {
+    if !input.is_ascii()
+        && let Ok(s) = core::str::from_utf8(input)
+    {
         return s.to_uppercase().into_bytes();
     }
-    input.to_ascii_uppercase()
+    let mut out = input.to_vec();
+    coblang_pic::uppercase_ascii_in_place_16(&mut out);
+    out
 }
 
 /// Evaluates `FUNCTION LOWER-CASE(input)` (Unicode lowercase when valid UTF-8, else ASCII lowercase).
@@ -349,10 +353,14 @@ pub fn str_upper_case(input: &[u8]) -> Vec<u8> {
 /// * `input` - Source character bytes.
 #[must_use]
 pub fn str_lower_case(input: &[u8]) -> Vec<u8> {
-    if let Ok(s) = core::str::from_utf8(input) {
+    if !input.is_ascii()
+        && let Ok(s) = core::str::from_utf8(input)
+    {
         return s.to_lowercase().into_bytes();
     }
-    input.to_ascii_lowercase()
+    let mut out = input.to_vec();
+    coblang_pic::lowercase_ascii_in_place_16(&mut out);
+    out
 }
 
 /// Evaluates `FUNCTION TRIM(input, direction, pad_byte)`.

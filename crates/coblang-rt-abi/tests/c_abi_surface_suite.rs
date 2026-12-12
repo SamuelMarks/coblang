@@ -2264,7 +2264,7 @@ fn c_abi_m11_params_chaining_and_cancel() {
         assert_eq!(coblang_rt_copy_cli_arg(1, ch_buf.as_mut_ptr(), 3), 3);
         assert_eq!(&ch_buf, b"HEL");
 
-        let mut out_sz = 99_usize;
+        let mut out_sz = 99_u64;
         assert!(coblang_rt_get_call_param(0, &raw mut out_sz).is_null());
         assert_eq!(out_sz, 0);
         assert!(coblang_rt_get_call_param(0, core::ptr::null_mut()).is_null());

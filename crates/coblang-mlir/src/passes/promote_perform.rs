@@ -189,17 +189,30 @@ pub(crate) fn promoted_callee_attr(op: OperationRef<'_, '_>) -> Option<String> {
     if sym.is_empty() { None } else { Some(sym) }
 }
 
+/// Returns `true` if `op` was marked as a tail-position paragraph `PERFORM` by [`run_promote_perform_pass`].
+///
+/// # Arguments
+///
+/// * `op` - `cobol.perform_range` [`OperationRef`].
+#[must_use]
+pub(crate) fn is_tail_perform_attr(op: OperationRef<'_, '_>) -> bool {
+    read_op_str_attr(op, "tail_perform") == "true"
+}
+
 /// Emits a structured `func.call @__cobol_proc_<prog>_<pid>() : () -> i32` + `GOBACK` propagation
-/// for a promoted `cobol.perform_range` operation.
+/// (or direct `func.return %ret : i32` when `is_tail` inside a `__cobol_proc_*` helper so LLVM's
+/// WebAssembly `+tail-call` backend emits `return_call`) for a promoted `cobol.perform_range`.
 ///
 /// # Arguments
 ///
 /// * `callee_sym` - Promoted paragraph helper symbol (`"__cobol_proc_<prog>_<pid>"`).
+/// * `is_tail` - Whether this call is in tail position of an enclosing `__cobol_proc_*` helper.
 /// * `cursor` - Active [`FnCursor`].
 /// * `rw` - Module [`LlvmRewriteState`].
 /// * `loc` - Source [`Location`].
 pub(crate) fn emit_promoted_perform_func_call<'a, 'ctx>(
     callee_sym: &str,
+    is_tail: bool,
     cursor: &mut FnCursor<'a, 'ctx>,
     rw: &LlvmRewriteState<'ctx>,
     loc: Location<'ctx>,
@@ -214,6 +227,13 @@ pub(crate) fn emit_promoted_perform_func_call<'a, 'ctx>(
         loc,
     );
     let ret_code = append_res0(cursor.current_block, call_op, cursor.zero_i32);
+    if is_tail {
+        let _ = cursor
+            .current_block
+            .append_operation(func::r#return(&[ret_code], loc));
+        cursor.termination = BlockTermination::Terminated;
+        return;
+    }
     let did_terminate = append_res0(
         cursor.current_block,
         arith::cmpi(raw, CmpiPredicate::Ne, ret_code, cursor.zero_i32, loc),
@@ -273,6 +293,7 @@ fn rewrite_program_performs<'ctx>(
     let loc = prog_op.location();
     let sym = read_op_str_attr(prog_op, "sym_name");
     let mut attrs: Vec<_> = prog_op.attributes().collect();
+    let is_proc_helper = parse_prog_and_pid(&sym, PROC_HELPER_PREFIX).is_some();
     if parse_prog_and_pid(&sym, PROC_HELPER_PREFIX)
         .is_some_and(|(p, pid)| plan.is_leaf_willreturn(&p, pid))
     {
@@ -285,7 +306,14 @@ fn rewrite_program_performs<'ctx>(
     let mut remap = SsaRemap::new();
     for src_blk in region_blocks(prog_op, 0) {
         let dst_blk = new_reg.append_block(Block::new(&[]));
-        rewrite_block_performs(ctx, src_blk, dst_blk, owning_prog, plan, &mut remap);
+        rewrite_block_performs(
+            ctx,
+            src_blk,
+            dst_blk,
+            (owning_prog, is_proc_helper),
+            plan,
+            &mut remap,
+        );
     }
     build_safe_op(
         OperationBuilder::new(CobolOpKind::Program.op_name(), loc)
@@ -295,6 +323,26 @@ fn rewrite_program_performs<'ctx>(
     )
 }
 
+/// Returns `true` when `op` is the final real operation in its block before paragraph fallthrough
+/// (`cobol.goback { mode = "para_fallthrough" }`, `cobol.yield`, `scf.yield`, or end-of-block).
+///
+/// # Arguments
+///
+/// * `op` - Candidate operation inside a paragraph helper region.
+fn is_at_block_fallthrough_tail(op: OperationRef<'_, '_>) -> bool {
+    let Some(next) = op.next_in_block() else {
+        return true;
+    };
+    if next.next_in_block().is_some() {
+        return false;
+    }
+    let nid = next.name();
+    let next_name = nid.as_string_ref().as_str().unwrap_or("");
+    (next_name == "cobol.goback" && read_op_str_attr(next, "mode") == "para_fallthrough")
+        || next_name == "cobol.yield"
+        || (next_name == "scf.yield" && next.operand_count() == 0)
+}
+
 /// Recursively clones operations from `src_blk` into `dst_blk`, tagging promotable `cobol.perform_range` ops.
 ///
 /// # Arguments
@@ -302,30 +350,40 @@ fn rewrite_program_performs<'ctx>(
 /// * `ctx` - Owning [`CobolMlirContext`].
 /// * `src_blk` - Source [`BlockRef`].
 /// * `dst_blk` - Destination [`BlockRef`].
-/// * `owning_prog` - Canonical owning program symbol.
+/// * `prog_tail` - `(owning_prog, block_in_tail)` pair.
 /// * `plan` - Verified [`PromotablePerformPlan`].
 /// * `remap` - Active [`SsaRemap`].
 fn rewrite_block_performs<'a, 'ctx>(
     ctx: &'ctx CobolMlirContext,
     src_blk: BlockRef<'ctx, '_>,
     dst_blk: BlockRef<'ctx, 'a>,
-    owning_prog: &str,
+    prog_tail: (&str, bool),
     plan: &PromotablePerformPlan,
     remap: &mut SsaRemap<'a, 'ctx>,
 ) {
+    let (owning_prog, block_in_tail) = prog_tail;
     let mut cur = src_blk.first_operation();
     while let Some(op) = cur {
         let name_id = op.name();
         let op_name = name_id.as_string_ref().as_str().unwrap_or("");
+        let op_is_tail = block_in_tail && is_at_block_fallthrough_tail(op);
         if op_name == CobolOpKind::PerformRange.op_name()
             && let Some(callee) = promotable_callee_for_op(op, owning_prog, plan)
         {
-            let extra = [(
+            let mut extra = vec![(
                 Identifier::new(ctx.raw(), "promoted_callee"),
                 StringAttribute::new(ctx.raw(), &callee).into(),
             )];
+            if op_is_tail {
+                extra.push((
+                    Identifier::new(ctx.raw(), "tail_perform"),
+                    StringAttribute::new(ctx.raw(), "true").into(),
+                ));
+            }
             clone_op_into_block(op, dst_blk, remap, &extra);
         } else if op.region_count() > 0 {
+            let child_tail =
+                op_is_tail && (op_name == CobolOpKind::Sentence.op_name() || op_name == "scf.if");
             let mut regions = Vec::with_capacity(op.region_count());
             for r_idx in 0..op.region_count() {
                 let sub_reg = Region::new();
@@ -336,7 +394,14 @@ fn rewrite_block_performs<'a, 'ctx>(
                         op.location(),
                         remap,
                     );
-                    rewrite_block_performs(ctx, s_b, d_b, owning_prog, plan, &mut child_remap);
+                    rewrite_block_performs(
+                        ctx,
+                        s_b,
+                        d_b,
+                        (owning_prog, child_tail),
+                        plan,
+                        &mut child_remap,
+                    );
                 }
                 regions.push(sub_reg);
             }

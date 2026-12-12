@@ -124,10 +124,10 @@ impl Uuid4Generator {
     /// Constructs a [`Uuid4Generator`] seeded from system wall-clock nanoseconds and stack address entropy.
     #[must_use]
     pub fn from_system_clock() -> Self {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or(std::time::Duration::ZERO)
-            .as_nanos();
+        let (secs, subsec_nanos) = coblang_common::current_unix_timestamp_utc();
+        let nanos = u128::from(secs.max(0).cast_unsigned())
+            .saturating_mul(1_000_000_000)
+            .saturating_add(u128::from(subsec_nanos));
         let lo = u64::try_from(nanos & u128::from(u64::MAX)).unwrap_or(1);
         let hi = u64::try_from(nanos >> 64).unwrap_or(0) ^ 0x517C_C1B7_2722_0A95;
         Self::from_seeds(lo, hi)

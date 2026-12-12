@@ -271,7 +271,10 @@ pub fn lower_compilation_group(
         interner,
         sink,
     };
-    let mut module = HirModule::default();
+    let mut module = HirModule {
+        pointer_width: dialect.pointer_width,
+        ..HirModule::default()
+    };
 
     for unit in &group.units {
         lower_top_unit(unit, &mut module, &mut env)?;
@@ -5150,7 +5153,9 @@ fn lower_length_of_place_expr(
             }
         )
     {
-        let byte_sz = pl.effective_ty.static_byte_size();
+        let byte_sz = pl
+            .effective_ty
+            .static_byte_size_for_target(ctx.dialect.pointer_width);
         let sym = ctx
             .interner
             .intern(&byte_sz.to_string())

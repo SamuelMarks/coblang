@@ -682,4 +682,137 @@ impl StackReserveBytes {
     pub fn to_msvc_link_arg(self) -> String {
         format!("/STACK:{}", self.0)
     }
+
+    /// Rounds the stack reserve upward to a 64 KiB WebAssembly page multiple (`65_536`-byte alignment,
+    /// inherently satisfying the 16-byte WebAssembly shadow-stack ABI alignment).
+    #[must_use]
+    pub const fn to_wasm_page_aligned_bytes(self) -> u64 {
+        let rem = self.0 % WasmMemoryPages::PAGE_SIZE_BYTES;
+        if rem == 0 {
+            self.0
+        } else {
+            self.0 + (WasmMemoryPages::PAGE_SIZE_BYTES - rem)
+        }
+    }
+
+    /// Formats the `wasm-ld` `-z` argument payload (`"stack-size=<page_aligned_bytes>"`).
+    #[must_use]
+    pub fn to_wasm_ld_z_arg(self) -> String {
+        format!("stack-size={}", self.to_wasm_page_aligned_bytes())
+    }
+}
+
+/// Validated WebAssembly linear-memory initial and maximum page bounds (`64 KiB` per page).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WasmMemoryPages {
+    /// Initial linear-memory allocation in `64 KiB` WebAssembly pages (`>= 1`).
+    initial_pages: u32,
+    /// Maximum linear-memory growth ceiling in `64 KiB` WebAssembly pages (`>= initial_pages`).
+    max_pages: u32,
+    /// Whether `Memory64` (`wasm64-*`) page ceilings (`> 65_536` pages = `> 4 GiB`) are permitted.
+    memory64: bool,
+}
+
+impl WasmMemoryPages {
+    /// Standard WebAssembly linear-memory page size in bytes (`64 KiB` = `65_536` bytes).
+    pub const PAGE_SIZE_BYTES: u64 = 65_536;
+
+    /// Maximum addressable `64 KiB` pages in 32-bit WebAssembly (`65_536` pages = `4 GiB`).
+    pub const MAX_WASM32_PAGES: u32 = 65_536;
+
+    /// Curated default ceiling for 64-bit `Memory64` WebAssembly (`262_144` pages = `16 GiB`).
+    pub const MAX_WASM64_PAGES: u32 = 262_144;
+
+    /// Default `wasm32` linear-memory bounds (`256` initial pages = `16 MiB`, `16_384` max pages = `1 GiB`),
+    /// accommodating an `8 MiB` `--stack-first` shadow stack plus `.data`/`.bss` and dynamic heap.
+    pub const DEFAULT_WASM32: Self = Self {
+        initial_pages: 256,
+        max_pages: 16_384,
+        memory64: false,
+    };
+
+    /// Default `wasm64` (`Memory64`) linear-memory bounds (`256` initial pages = `16 MiB`, `131_072` max pages = `8 GiB`).
+    pub const DEFAULT_WASM64: Self = Self {
+        initial_pages: 256,
+        max_pages: 131_072,
+        memory64: true,
+    };
+
+    /// Validates and constructs [`WasmMemoryPages`] for `32`-bit or `64`-bit (`memory64`) WebAssembly.
+    ///
+    /// # Arguments
+    ///
+    /// * `initial_pages` - Initial `64 KiB` page count (`>= 1`).
+    /// * `max_pages` - Maximum `64 KiB` page count (`initial_pages..=ceiling`).
+    /// * `memory64` - `true` when targeting `wasm64-*` (`MAX_WASM64_PAGES`), `false` for `wasm32-*` (`MAX_WASM32_PAGES`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `initial_pages == 0`, `initial_pages > max_pages`,
+    /// or `max_pages` exceeds the address-space page ceiling.
+    pub fn try_new(initial_pages: u32, max_pages: u32, memory64: bool) -> Result<Self> {
+        let ceiling = if memory64 {
+            Self::MAX_WASM64_PAGES
+        } else {
+            Self::MAX_WASM32_PAGES
+        };
+        if initial_pages == 0 {
+            return Err(CoblangError::InvalidDomainValue {
+                domain_type: "WasmMemoryPages",
+                value: format!("{initial_pages}..={max_pages}"),
+                reason: String::from("initial WebAssembly memory pages must be at least 1"),
+            });
+        }
+        if initial_pages > max_pages {
+            return Err(CoblangError::InvalidDomainValue {
+                domain_type: "WasmMemoryPages",
+                value: format!("{initial_pages}..={max_pages}"),
+                reason: String::from("initial WebAssembly memory pages must not exceed max_pages"),
+            });
+        }
+        if max_pages > ceiling {
+            return Err(CoblangError::InvalidDomainValue {
+                domain_type: "WasmMemoryPages",
+                value: max_pages.to_string(),
+                reason: format!(
+                    "max WebAssembly memory pages must not exceed {ceiling} for active address width"
+                ),
+            });
+        }
+        Ok(Self {
+            initial_pages,
+            max_pages,
+            memory64,
+        })
+    }
+
+    /// Returns the validated initial `64 KiB` page count.
+    #[must_use]
+    pub const fn initial_pages(self) -> u32 {
+        self.initial_pages
+    }
+
+    /// Returns the validated maximum `64 KiB` page count.
+    #[must_use]
+    pub const fn max_pages(self) -> u32 {
+        self.max_pages
+    }
+
+    /// Returns the initial linear-memory byte size (`initial_pages * 65_536`).
+    #[must_use]
+    pub const fn initial_bytes(self) -> u64 {
+        (self.initial_pages as u64) * Self::PAGE_SIZE_BYTES
+    }
+
+    /// Returns the maximum linear-memory byte size (`max_pages * 65_536`).
+    #[must_use]
+    pub const fn max_bytes(self) -> u64 {
+        (self.max_pages as u64) * Self::PAGE_SIZE_BYTES
+    }
+
+    /// Returns `true` when configured for 64-bit `Memory64` (`wasm64-*`) addressing.
+    #[must_use]
+    pub const fn is_memory64(self) -> bool {
+        self.memory64
+    }
 }

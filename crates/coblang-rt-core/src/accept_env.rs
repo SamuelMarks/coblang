@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use coblang_common::Result;
 use coblang_decimal::{
@@ -273,13 +272,8 @@ impl CobolDateTime {
     /// Queries the current host clock as [`CobolDateTime`].
     #[must_use]
     pub fn now_system() -> Self {
-        let dur = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        Self::from_unix_timestamp(
-            i64::try_from(dur.as_secs()).unwrap_or(0),
-            dur.subsec_micros(),
-        )
+        let (secs, subsec_nanos) = coblang_common::current_unix_timestamp_utc();
+        Self::from_unix_timestamp(secs, subsec_nanos / 1_000)
     }
 
     /// Formats `self` into the ASCII digit string requested by `src`.

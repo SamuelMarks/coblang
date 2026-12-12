@@ -295,10 +295,12 @@ pub enum OptimizationLevel {
     O3,
     /// Optimize for code size (`-Os`).
     Os,
+    /// Aggressively optimize for minimum binary size (`-Oz`, ideal for WebAssembly bundles).
+    Oz,
 }
 
 impl OptimizationLevel {
-    /// Returns the CLI flag string (`-O0`, `-O1`, `-O2`, `-O3`, `-Os`) for this level.
+    /// Returns the CLI flag string (`-O0`, `-O1`, `-O2`, `-O3`, `-Os`, `-Oz`) for this level.
     #[must_use]
     pub const fn as_flag(self) -> &'static str {
         match self {
@@ -307,6 +309,7 @@ impl OptimizationLevel {
             Self::O2 => "-O2",
             Self::O3 => "-O3",
             Self::Os => "-Os",
+            Self::Oz => "-Oz",
         }
     }
 
@@ -314,7 +317,7 @@ impl OptimizationLevel {
     ///
     /// # Arguments
     ///
-    /// * `flag` - Optimization flag string such as `"-O0"` or `"-Os"`.
+    /// * `flag` - Optimization flag string such as `"-O0"`, `"-Os"`, or `"-Oz"`.
     /// * `line` - Manifest line number used for error reporting (`0` for CLI parsing).
     ///
     /// # Errors
@@ -326,7 +329,8 @@ impl OptimizationLevel {
             "-O" | "-O1" => Ok(Self::O1),
             "-O2" => Ok(Self::O2),
             "-O3" | "-Ofast" => Ok(Self::O3),
-            "-Os" | "-Oz" => Ok(Self::Os),
+            "-Os" => Ok(Self::Os),
+            "-Oz" => Ok(Self::Oz),
             _ => Err(CoblangError::ManifestFormat {
                 line,
                 message: format!("unknown optimization flag `{flag}`"),
@@ -1128,6 +1132,8 @@ pub enum LlvmPassPipelinePreset {
     DefaultO3,
     /// LLVM size-optimized preset (`"default<O2>"` paired with `optsize` function attributes across LLVM 20 & 23).
     DefaultOs,
+    /// LLVM minimum-size preset (`"default<O2>"` paired with `minsize` + `optsize` function attributes across LLVM 20 & 23).
+    DefaultOz,
 }
 
 impl LlvmPassPipelinePreset {
@@ -1144,27 +1150,34 @@ impl LlvmPassPipelinePreset {
             OptimizationLevel::O2 => Self::DefaultO2,
             OptimizationLevel::O3 => Self::DefaultO3,
             OptimizationLevel::Os => Self::DefaultOs,
+            OptimizationLevel::Oz => Self::DefaultOz,
         }
     }
 
     /// Returns the textual `PassBuilder` pipeline specification passed to `LLVMRunPasses`, or `None` at `-O0`.
     ///
-    /// Upstream LLVM 23 removed `"default<Os>"` in favor of `"default<O2>"` paired with the `optsize`
-    /// function attribute, which both LLVM 20 and LLVM 23 honor natively.
+    /// Upstream LLVM 23 removed `"default<Os>"` and `"default<Oz>"` in favor of `"default<O2>"` paired with
+    /// `optsize` / `minsize` function attributes, which both LLVM 20 and LLVM 23 honor natively.
     #[must_use]
     pub const fn pipeline_str(self) -> Option<&'static str> {
         match self {
             Self::NoneO0 => None,
             Self::DefaultO1 => Some("default<O1>"),
-            Self::DefaultO2 | Self::DefaultOs => Some("default<O2>"),
+            Self::DefaultO2 | Self::DefaultOs | Self::DefaultOz => Some("default<O2>"),
             Self::DefaultO3 => Some("default<O3>"),
         }
     }
 
-    /// Returns `true` when defined functions in the module should receive LLVM's `optsize` attribute (`DefaultOs`).
+    /// Returns `true` when defined functions in the module should receive LLVM's `optsize` attribute (`DefaultOs` or `DefaultOz`).
     #[must_use]
     pub const fn requires_optsize_attr(self) -> bool {
-        matches!(self, Self::DefaultOs)
+        matches!(self, Self::DefaultOs | Self::DefaultOz)
+    }
+
+    /// Returns `true` when defined functions in the module should receive LLVM's `minsize` attribute (`DefaultOz`).
+    #[must_use]
+    pub const fn requires_minsize_attr(self) -> bool {
+        matches!(self, Self::DefaultOz)
     }
 }
 
@@ -1185,6 +1198,65 @@ impl StorageLinkageScope {
     }
 }
 
+/// Target machine pointer and `usize` / `size_t` storage byte width (`4` bytes on `wasm32`, `8` bytes on 64-bit targets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum PointerByteWidth {
+    /// 32-bit linear addressing (`4` bytes, `wasm32-*` `ILP32`).
+    #[cfg_attr(target_pointer_width = "32", default)]
+    Bytes4,
+    /// 64-bit addressing (`8` bytes, `x86_64`, `aarch64`, and `wasm64-*` `Memory64`).
+    #[cfg_attr(not(target_pointer_width = "32"), default)]
+    Bytes8,
+}
+
+impl PointerByteWidth {
+    /// Derives the pointer byte width of a target triple string.
+    ///
+    /// # Arguments
+    ///
+    /// * `triple` - LLVM/Rust target triple string.
+    #[must_use]
+    pub fn from_target_triple(triple: &str) -> Self {
+        TargetArch::from_target_triple(triple).pointer_byte_width()
+    }
+
+    /// Returns the byte count as a `u8` (`4` or `8`).
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Bytes4 => 4,
+            Self::Bytes8 => 8,
+        }
+    }
+
+    /// Returns the byte count as a `u32` (`4` or `8`).
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::Bytes4 => 4,
+            Self::Bytes8 => 8,
+        }
+    }
+
+    /// Returns the byte count as a `usize` (`4` or `8`).
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        match self {
+            Self::Bytes4 => 4,
+            Self::Bytes8 => 8,
+        }
+    }
+
+    /// Returns the bit width (`32` or `64`).
+    #[must_use]
+    pub const fn bit_width(self) -> u32 {
+        match self {
+            Self::Bytes4 => 32,
+            Self::Bytes8 => 64,
+        }
+    }
+}
+
 /// Operating-system family of a compilation or execution target triple.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetOsFamily {
@@ -1194,6 +1266,10 @@ pub enum TargetOsFamily {
     MacOs,
     /// Microsoft Windows PE/COFF targets (`*-windows-*`).
     Windows,
+    /// WebAssembly System Interface targets (`wasm32-wasip1`, `wasm32-wasip1-threads`, `wasm32-wasip2`, `*-wasi*`).
+    Wasi,
+    /// Freestanding / browser / JS-hosted WebAssembly targets (`wasm32-unknown-unknown`, `wasm64-unknown-unknown`, `*-emscripten`).
+    WasmFreestanding,
     /// Other POSIX/Unix-like targets (`freebsd`, `openbsd`, `netbsd`, etc.).
     OtherUnix,
 }
@@ -1203,7 +1279,7 @@ impl TargetOsFamily {
     ///
     /// # Arguments
     ///
-    /// * `triple` - LLVM/Rust target triple string (e.g. `"x86_64-pc-windows-msvc"`).
+    /// * `triple` - LLVM/Rust target triple string (e.g. `"x86_64-pc-windows-msvc"` or `"wasm32-wasip1"`).
     #[must_use]
     pub fn from_target_triple(triple: &str) -> Self {
         let lower = triple.to_ascii_lowercase();
@@ -1213,9 +1289,19 @@ impl TargetOsFamily {
             Self::MacOs
         } else if lower.contains("linux") {
             Self::Linux
+        } else if lower.contains("wasi") {
+            Self::Wasi
+        } else if lower.starts_with("wasm32") || lower.starts_with("wasm64") {
+            Self::WasmFreestanding
         } else {
             Self::OtherUnix
         }
+    }
+
+    /// Returns `true` when this OS family targets WebAssembly (`Wasi` or `WasmFreestanding`).
+    #[must_use]
+    pub const fn is_wasm_family(self) -> bool {
+        matches!(self, Self::Wasi | Self::WasmFreestanding)
     }
 
     /// Returns the default executable file extension (without leading dot) for this OS family.
@@ -1223,6 +1309,7 @@ impl TargetOsFamily {
     pub const fn default_exe_extension(self) -> &'static str {
         match self {
             Self::Windows => "exe",
+            Self::Wasi | Self::WasmFreestanding => "wasm",
             Self::Linux | Self::MacOs | Self::OtherUnix => "",
         }
     }
@@ -1233,6 +1320,7 @@ impl TargetOsFamily {
         match self {
             Self::Windows => "dll",
             Self::MacOs => "dylib",
+            Self::Wasi | Self::WasmFreestanding => "wasm",
             Self::Linux | Self::OtherUnix => "so",
         }
     }
@@ -1242,7 +1330,9 @@ impl TargetOsFamily {
     pub const fn default_object_extension(self) -> &'static str {
         match self {
             Self::Windows => "obj",
-            Self::Linux | Self::MacOs | Self::OtherUnix => "o",
+            Self::Linux | Self::MacOs | Self::Wasi | Self::WasmFreestanding | Self::OtherUnix => {
+                "o"
+            }
         }
     }
 }
@@ -1256,6 +1346,8 @@ pub enum TargetObjectFormat {
     MachO,
     /// Portable Executable / Common Object File Format (`PE/COFF`, Windows).
     Coff,
+    /// WebAssembly binary module / relocatable object format (`Wasm`, `\0asm`).
+    Wasm,
 }
 
 impl TargetObjectFormat {
@@ -1269,6 +1361,7 @@ impl TargetObjectFormat {
         match TargetOsFamily::from_target_triple(triple) {
             TargetOsFamily::Windows => Self::Coff,
             TargetOsFamily::MacOs => Self::MachO,
+            TargetOsFamily::Wasi | TargetOsFamily::WasmFreestanding => Self::Wasm,
             TargetOsFamily::Linux | TargetOsFamily::OtherUnix => Self::Elf,
         }
     }
@@ -1278,21 +1371,31 @@ impl TargetObjectFormat {
     pub const fn is_coff(self) -> bool {
         matches!(self, Self::Coff)
     }
+
+    /// Returns `true` when this object format is WebAssembly (`Wasm`).
+    #[must_use]
+    pub const fn is_wasm(self) -> bool {
+        matches!(self, Self::Wasm)
+    }
 }
 
-/// CPU instruction-set architecture of a target triple.
+/// CPU or virtual-ISA instruction-set architecture of a target triple.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetArch {
     /// 64-bit x86 (`x86_64` / `amd64`).
     X86_64,
     /// 64-bit ARM (`aarch64` / `arm64`).
     Aarch64,
+    /// 32-bit WebAssembly (`wasm32`).
+    Wasm32,
+    /// 64-bit `Memory64` WebAssembly (`wasm64`).
+    Wasm64,
     /// Any other target architecture.
     Other,
 }
 
 impl TargetArch {
-    /// Classifies the CPU architecture prefix of `triple`.
+    /// Classifies the architecture prefix of `triple`.
     ///
     /// # Arguments
     ///
@@ -1304,8 +1407,27 @@ impl TargetArch {
             Self::X86_64
         } else if lower.starts_with("aarch64") || lower.starts_with("arm64") {
             Self::Aarch64
+        } else if lower.starts_with("wasm32") {
+            Self::Wasm32
+        } else if lower.starts_with("wasm64") {
+            Self::Wasm64
         } else {
             Self::Other
+        }
+    }
+
+    /// Returns `true` when this architecture is 32-bit or 64-bit WebAssembly (`Wasm32` or `Wasm64`).
+    #[must_use]
+    pub const fn is_wasm(self) -> bool {
+        matches!(self, Self::Wasm32 | Self::Wasm64)
+    }
+
+    /// Returns the native pointer and `usize` storage byte width for this architecture.
+    #[must_use]
+    pub const fn pointer_byte_width(self) -> PointerByteWidth {
+        match self {
+            Self::Wasm32 => PointerByteWidth::Bytes4,
+            Self::X86_64 | Self::Aarch64 | Self::Wasm64 | Self::Other => PointerByteWidth::Bytes8,
         }
     }
 
@@ -1313,18 +1435,20 @@ impl TargetArch {
     #[must_use]
     pub const fn msvc_machine_flag(self) -> &'static str {
         match self {
-            Self::X86_64 | Self::Other => "/MACHINE:X64",
+            Self::X86_64 | Self::Wasm32 | Self::Wasm64 | Self::Other => "/MACHINE:X64",
             Self::Aarch64 => "/MACHINE:ARM64",
         }
     }
 }
 
-/// C integer/pointer data model (`LP64` vs Windows `LLP64`) governing `SIGNED-LONG` / `UNSIGNED-LONG`.
+/// C integer/pointer data model (`ILP32`, `LP64`, or Windows `LLP64`) governing `SIGNED-LONG` and pointer widths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetDataModel {
-    /// 64-bit `long` and 64-bit pointers (`8` bytes for `SIGNED-LONG`, standard on 64-bit Unix).
+    /// 32-bit `int`, 32-bit `long`, and 32-bit pointers/`size_t` (`4` bytes each, standard on `wasm32-*`).
+    Ilp32,
+    /// 64-bit `long` and 64-bit pointers (`8` bytes for `SIGNED-LONG` and pointers, standard on 64-bit Unix and `wasm64-*`).
     Lp64,
-    /// 32-bit `long` and 64-bit `long long`/pointers (`4` bytes for `SIGNED-LONG`, standard on 64-bit Windows MSVC).
+    /// 32-bit `long` and 64-bit `long long`/pointers (`4` bytes for `SIGNED-LONG`, `8` bytes for pointers, standard on 64-bit Windows MSVC).
     Llp64,
 }
 
@@ -1336,9 +1460,16 @@ impl TargetDataModel {
     /// * `triple` - LLVM/Rust target triple string.
     #[must_use]
     pub fn from_target_triple(triple: &str) -> Self {
+        if TargetArch::from_target_triple(triple) == TargetArch::Wasm32 {
+            return Self::Ilp32;
+        }
         match TargetOsFamily::from_target_triple(triple) {
             TargetOsFamily::Windows => Self::Llp64,
-            TargetOsFamily::Linux | TargetOsFamily::MacOs | TargetOsFamily::OtherUnix => Self::Lp64,
+            TargetOsFamily::Linux
+            | TargetOsFamily::MacOs
+            | TargetOsFamily::Wasi
+            | TargetOsFamily::WasmFreestanding
+            | TargetOsFamily::OtherUnix => Self::Lp64,
         }
     }
 
@@ -1347,12 +1478,27 @@ impl TargetDataModel {
     pub const fn c_long_byte_width(self) -> u8 {
         match self {
             Self::Lp64 => 8,
-            Self::Llp64 => 4,
+            Self::Ilp32 | Self::Llp64 => 4,
         }
+    }
+
+    /// Returns the compile-time pointer / `USAGE INDEX` / `usize` byte width (`4` on `Ilp32`, `8` on `Lp64`/`Llp64`).
+    #[must_use]
+    pub const fn pointer_byte_width(self) -> PointerByteWidth {
+        match self {
+            Self::Ilp32 => PointerByteWidth::Bytes4,
+            Self::Lp64 | Self::Llp64 => PointerByteWidth::Bytes8,
+        }
+    }
+
+    /// Returns the bit width of `usize` / `size_t` (`32` on `Ilp32`, `64` on `Lp64`/`Llp64`).
+    #[must_use]
+    pub const fn usize_bit_width(self) -> u32 {
+        self.pointer_byte_width().bit_width()
     }
 }
 
-/// System linker command-line flavor used to produce executables and shared modules.
+/// System linker command-line flavor used to produce executables, shared modules, and `.wasm` binaries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LinkerFlavor {
     /// POSIX/Unix C compiler driver (`cc`, `clang`, `gcc`).
@@ -1361,6 +1507,8 @@ pub enum LinkerFlavor {
     MsvcLink,
     /// LLVM COFF linker (`lld-link.exe` / `lld-link`).
     LldLink,
+    /// LLVM WebAssembly linker (`wasm-ld` / `wasm-ld.exe` / `rust-lld -flavor wasm`).
+    WasmLd,
 }
 
 impl LinkerFlavor {
@@ -1368,6 +1516,12 @@ impl LinkerFlavor {
     #[must_use]
     pub const fn is_msvc_style(self) -> bool {
         matches!(self, Self::MsvcLink | Self::LldLink)
+    }
+
+    /// Returns `true` when this linker is LLVM's WebAssembly linker (`WasmLd`).
+    #[must_use]
+    pub const fn is_wasm_ld(self) -> bool {
+        matches!(self, Self::WasmLd)
     }
 }
 
@@ -1437,12 +1591,14 @@ impl DebugInfoFormat {
     ///
     /// # Arguments
     ///
-    /// * `object_format` - Target container format (`Elf`, `MachO`, or `Coff`).
+    /// * `object_format` - Target container format (`Elf`, `MachO`, `Coff`, or `Wasm`).
     #[must_use]
     pub const fn default_for_object_format(object_format: TargetObjectFormat) -> Self {
         match object_format {
             TargetObjectFormat::Coff => Self::CodeViewPdb,
-            TargetObjectFormat::Elf | TargetObjectFormat::MachO => Self::DwarfV4,
+            TargetObjectFormat::Elf | TargetObjectFormat::MachO | TargetObjectFormat::Wasm => {
+                Self::DwarfV4
+            }
         }
     }
 
@@ -1538,4 +1694,455 @@ impl LtoMode {
             Self::Fat => "FatLTO",
         }
     }
+}
+
+/// First-class WebAssembly target triple classification supported by `coblang`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WasmTargetTripleKind {
+    /// WASI Preview 1 (`wasm32-wasip1` / legacy alias `wasm32-wasi`).
+    Wasm32Wasip1,
+    /// WASI Preview 1 with shared linear memory and atomic threads (`wasm32-wasip1-threads`).
+    Wasm32Wasip1Threads,
+    /// WASI Preview 2 Component Model (`wasm32-wasip2`).
+    Wasm32Wasip2,
+    /// Freestanding 32-bit WebAssembly for browsers, Node.js, and edge runtimes (`wasm32-unknown-unknown`).
+    Wasm32UnknownUnknown,
+    /// Freestanding 64-bit `Memory64` WebAssembly (`wasm64-unknown-unknown`).
+    Wasm64UnknownUnknown,
+}
+
+impl WasmTargetTripleKind {
+    /// Ordered slice of all supported [`WasmTargetTripleKind`] variants.
+    pub const ALL: &'static [Self] = &[
+        Self::Wasm32Wasip1,
+        Self::Wasm32Wasip1Threads,
+        Self::Wasm32Wasip2,
+        Self::Wasm32UnknownUnknown,
+        Self::Wasm64UnknownUnknown,
+    ];
+
+    /// Parses a WebAssembly target triple string into a [`WasmTargetTripleKind`].
+    ///
+    /// # Arguments
+    ///
+    /// * `triple` - Candidate Rust or LLVM target triple string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] if `triple` is not a recognized WebAssembly target triple.
+    pub fn parse_triple(triple: &str) -> Result<Self> {
+        let lower = triple.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "wasm32-wasip1" | "wasm32-wasi" | "wasm32-unknown-wasi" => Ok(Self::Wasm32Wasip1),
+            "wasm32-wasip1-threads" | "wasm32-wasi-threads" => Ok(Self::Wasm32Wasip1Threads),
+            "wasm32-wasip2" => Ok(Self::Wasm32Wasip2),
+            "wasm32-unknown-unknown" => Ok(Self::Wasm32UnknownUnknown),
+            "wasm64-unknown-unknown" => Ok(Self::Wasm64UnknownUnknown),
+            _ => Err(CoblangError::InvalidCli {
+                message: format!(
+                    "unsupported WebAssembly target triple `{triple}` (expected `wasm32-wasip1`, `wasm32-wasip1-threads`, `wasm32-wasip2`, `wasm32-unknown-unknown`, or `wasm64-unknown-unknown`)"
+                ),
+            }),
+        }
+    }
+
+    /// Returns the canonical Rust target triple string for this WebAssembly target.
+    #[must_use]
+    pub const fn canonical_triple_str(self) -> &'static str {
+        match self {
+            Self::Wasm32Wasip1 => "wasm32-wasip1",
+            Self::Wasm32Wasip1Threads => "wasm32-wasip1-threads",
+            Self::Wasm32Wasip2 => "wasm32-wasip2",
+            Self::Wasm32UnknownUnknown => "wasm32-unknown-unknown",
+            Self::Wasm64UnknownUnknown => "wasm64-unknown-unknown",
+        }
+    }
+
+    /// Returns the LLVM 20/23 `TargetMachine` triple string corresponding to `self`
+    /// (`wasm32-wasi` is accepted universally across both LLVM 20 and LLVM 23 for WASI Preview 1/2).
+    #[must_use]
+    pub const fn llvm_target_triple_str(self) -> &'static str {
+        match self {
+            Self::Wasm32Wasip1 | Self::Wasm32Wasip1Threads | Self::Wasm32Wasip2 => "wasm32-wasi",
+            Self::Wasm32UnknownUnknown => "wasm32-unknown-unknown",
+            Self::Wasm64UnknownUnknown => "wasm64-unknown-unknown",
+        }
+    }
+
+    /// Returns `true` when this target uses 64-bit `Memory64` linear addressing (`Wasm64UnknownUnknown`).
+    #[must_use]
+    pub const fn is_memory64(self) -> bool {
+        matches!(self, Self::Wasm64UnknownUnknown)
+    }
+
+    /// Returns `true` when this target uses shared linear memory and WebAssembly atomic threads.
+    #[must_use]
+    pub const fn is_threaded(self) -> bool {
+        matches!(self, Self::Wasm32Wasip1Threads)
+    }
+}
+
+/// WebAssembly guest module entry and lifecycle execution model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WasmExecutionModel {
+    /// WASI Preview 1 command binary (`_start` via `crt1-command.o` + `@main`, default for `-x` on `wasip1`).
+    WasiCommand,
+    /// WASI Preview 1 reactor module (`_initialize` / `--no-entry`, default for `-m` on `wasip1`).
+    WasiReactor,
+    /// WASI Preview 2 Component Model binary (`.wasm` component + WIT interface, default on `wasip2`).
+    WasiP2Component,
+    /// Freestanding zero-OS library module (`--no-entry`, default on `wasm32-unknown-unknown` and `wasm64-unknown-unknown`).
+    FreestandingReactor,
+}
+
+impl WasmExecutionModel {
+    /// Selects the default [`WasmExecutionModel`] for `(kind, is_shared_module)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - Target [`WasmTargetTripleKind`].
+    /// * `is_shared_module` - `true` when `-m` / `-shared` (`CompileModule`) was requested, `false` for `-x`.
+    #[must_use]
+    pub const fn default_for_target(kind: WasmTargetTripleKind, is_shared_module: bool) -> Self {
+        match kind {
+            WasmTargetTripleKind::Wasm32Wasip1 | WasmTargetTripleKind::Wasm32Wasip1Threads => {
+                if is_shared_module {
+                    Self::WasiReactor
+                } else {
+                    Self::WasiCommand
+                }
+            }
+            WasmTargetTripleKind::Wasm32Wasip2 => Self::WasiP2Component,
+            WasmTargetTripleKind::Wasm32UnknownUnknown
+            | WasmTargetTripleKind::Wasm64UnknownUnknown => Self::FreestandingReactor,
+        }
+    }
+
+    /// Returns `true` when `wasm-ld` should link a `_start` C `@main` entrypoint (`WasiCommand` or command-wrapped `WasiP2Component`).
+    #[must_use]
+    pub const fn requires_command_main(self) -> bool {
+        matches!(self, Self::WasiCommand | Self::WasiP2Component)
+    }
+}
+
+/// Standardized WebAssembly ISA subtarget extension toggled in LLVM `TargetMachine` and Binaryen `wasm-opt`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WasmSubtargetFeature {
+    /// Bulk memory operations (`memory.copy`, `memory.fill`, `memory.init`, `data.drop`).
+    BulkMemory,
+    /// Sign-extension operators (`i32.extend8_s`, `i64.extend32_s`, etc.).
+    SignExt,
+    /// Imported and exported mutable globals.
+    MutableGlobals,
+    /// Non-trapping saturating float-to-integer conversions (`i32.trunc_sat_f64_s`, etc.).
+    NontrappingFpToInt,
+    /// Multi-value function and block results.
+    MultiValue,
+    /// Extended constant expressions in global/data initializers.
+    ExtendedConst,
+    /// `funcref` / `externref` reference types and multiple tables.
+    ReferenceTypes,
+    /// Fixed-width 128-bit SIMD vector instructions (`v128`).
+    Simd128,
+    /// Relaxed 128-bit SIMD instructions (`relaxed-simd`).
+    RelaxedSimd,
+    /// Tail-call instructions (`return_call`, `return_call_indirect`).
+    TailCall,
+    /// Shared-memory atomic instructions (`atomics`).
+    Atomics,
+    /// Native WebAssembly structured exception handling (`exception-handling`).
+    ExceptionHandling,
+    /// 64-bit linear memory addressing (`memory64`).
+    Memory64,
+}
+
+impl WasmSubtargetFeature {
+    /// Complete ordered slice of all [`WasmSubtargetFeature`] variants.
+    pub const ALL: &'static [Self] = &[
+        Self::BulkMemory,
+        Self::SignExt,
+        Self::MutableGlobals,
+        Self::NontrappingFpToInt,
+        Self::MultiValue,
+        Self::ExtendedConst,
+        Self::ReferenceTypes,
+        Self::Simd128,
+        Self::RelaxedSimd,
+        Self::TailCall,
+        Self::Atomics,
+        Self::ExceptionHandling,
+        Self::Memory64,
+    ];
+
+    /// Returns the LLVM `+feature` token (e.g. `"+simd128"`) passed to `LLVMCreateTargetMachine`.
+    #[must_use]
+    pub const fn llvm_enable_token(self) -> &'static str {
+        match self {
+            Self::BulkMemory => "+bulk-memory",
+            Self::SignExt => "+sign-ext",
+            Self::MutableGlobals => "+mutable-globals",
+            Self::NontrappingFpToInt => "+nontrapping-fptoint",
+            Self::MultiValue => "+multivalue",
+            Self::ExtendedConst => "+extended-const",
+            Self::ReferenceTypes => "+reference-types",
+            Self::Simd128 => "+simd128",
+            Self::RelaxedSimd => "+relaxed-simd",
+            Self::TailCall => "+tail-call",
+            Self::Atomics => "+atomics",
+            Self::ExceptionHandling => "+exception-handling",
+            Self::Memory64 => "+memory64",
+        }
+    }
+
+    /// Returns the Binaryen `wasm-opt` `--enable-*` flag corresponding to `self`.
+    #[must_use]
+    pub const fn wasm_opt_enable_flag(self) -> &'static str {
+        match self {
+            Self::BulkMemory => "--enable-bulk-memory",
+            Self::SignExt => "--enable-sign-ext",
+            Self::MutableGlobals => "--enable-mutable-globals",
+            Self::NontrappingFpToInt => "--enable-nontrapping-float-to-int",
+            Self::MultiValue => "--enable-multivalue",
+            Self::ExtendedConst => "--enable-extended-const",
+            Self::ReferenceTypes => "--enable-reference-types",
+            Self::Simd128 => "--enable-simd",
+            Self::RelaxedSimd => "--enable-relaxed-simd",
+            Self::TailCall => "--enable-tail-call",
+            Self::Atomics => "--enable-threads",
+            Self::ExceptionHandling => "--enable-exception-handling",
+            Self::Memory64 => "--enable-memory64",
+        }
+    }
+}
+
+/// Curated WebAssembly ISA feature preset selectable via `-mwasm-profile=`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WasmFeatureProfile {
+    /// Original 2017 WebAssembly 1.0 MVP with zero post-MVP extensions.
+    Mvp,
+    /// Universal modern WebAssembly baseline (`bulk-memory`, `sign-ext`, `mutable-globals`, `nontrapping-fptoint`, `multivalue`, `extended-const`, `reference-types`).
+    ModernBaseline,
+    /// High-throughput COBOL execution preset (`ModernBaseline` + `simd128` + `tail-call`, default at `-O2`/`-O3`).
+    HighPerfSimdTailCall,
+    /// Shared-memory threaded WASI preset (`HighPerfSimdTailCall` + `atomics`).
+    ThreadsSharedMem,
+    /// 64-bit `Memory64` preset (`HighPerfSimdTailCall` + `memory64`).
+    Memory64Simd,
+}
+
+impl WasmFeatureProfile {
+    /// Parses a `-mwasm-profile=<name>` CLI token into a [`WasmFeatureProfile`].
+    ///
+    /// # Arguments
+    ///
+    /// * `token` - Profile name (`"mvp"`, `"modern"`, `"max-perf"`, `"threads"`, or `"memory64"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] if `token` is unrecognized.
+    pub fn parse_cli_value(token: &str) -> Result<Self> {
+        match token.trim() {
+            "mvp" => Ok(Self::Mvp),
+            "modern" | "baseline" => Ok(Self::ModernBaseline),
+            "max-perf" | "simd" => Ok(Self::HighPerfSimdTailCall),
+            "threads" => Ok(Self::ThreadsSharedMem),
+            "memory64" | "wasm64" => Ok(Self::Memory64Simd),
+            other => Err(CoblangError::InvalidCli {
+                message: format!(
+                    "unsupported `-mwasm-profile` value `{other}` (expected `mvp`, `modern`, `max-perf`, `threads`, or `memory64`)"
+                ),
+            }),
+        }
+    }
+
+    /// Selects the default [`WasmFeatureProfile`] for `(kind, opt_level)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - Target [`WasmTargetTripleKind`].
+    /// * `opt_level` - Requested [`OptimizationLevel`].
+    #[must_use]
+    pub const fn default_for_target(
+        kind: WasmTargetTripleKind,
+        opt_level: OptimizationLevel,
+    ) -> Self {
+        if kind.is_memory64() {
+            Self::Memory64Simd
+        } else if kind.is_threaded() {
+            Self::ThreadsSharedMem
+        } else if matches!(opt_level, OptimizationLevel::O2 | OptimizationLevel::O3) {
+            Self::HighPerfSimdTailCall
+        } else {
+            Self::ModernBaseline
+        }
+    }
+}
+
+/// Deterministic bitmask set of enabled [`WasmSubtargetFeature`] extensions for a compilation job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct WasmFeatureSet {
+    /// Bit `i` indicates whether `WasmSubtargetFeature` ordinal `i` is enabled.
+    bits: u32,
+}
+
+impl WasmFeatureSet {
+    /// Constructs an empty [`WasmFeatureSet`] (`Mvp`).
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self { bits: 0 }
+    }
+
+    /// Constructs the [`WasmFeatureSet`] corresponding to `profile`.
+    ///
+    /// # Arguments
+    ///
+    /// * `profile` - Preset [`WasmFeatureProfile`].
+    #[must_use]
+    pub fn from_profile(profile: WasmFeatureProfile) -> Self {
+        let mut set = Self::empty();
+        if profile == WasmFeatureProfile::Mvp {
+            return set;
+        }
+        for feat in [
+            WasmSubtargetFeature::BulkMemory,
+            WasmSubtargetFeature::SignExt,
+            WasmSubtargetFeature::MutableGlobals,
+            WasmSubtargetFeature::NontrappingFpToInt,
+            WasmSubtargetFeature::MultiValue,
+            WasmSubtargetFeature::ExtendedConst,
+            WasmSubtargetFeature::ReferenceTypes,
+        ] {
+            set.enable(feat);
+        }
+        if matches!(
+            profile,
+            WasmFeatureProfile::HighPerfSimdTailCall
+                | WasmFeatureProfile::ThreadsSharedMem
+                | WasmFeatureProfile::Memory64Simd
+        ) {
+            set.enable(WasmSubtargetFeature::Simd128);
+            set.enable(WasmSubtargetFeature::TailCall);
+        }
+        if profile == WasmFeatureProfile::ThreadsSharedMem {
+            set.enable(WasmSubtargetFeature::Atomics);
+        }
+        if profile == WasmFeatureProfile::Memory64Simd {
+            set.enable(WasmSubtargetFeature::Memory64);
+        }
+        set
+    }
+
+    /// Returns the bitmask `1 << ordinal` for `feature`.
+    ///
+    /// # Arguments
+    ///
+    /// * `feature` - Target [`WasmSubtargetFeature`].
+    #[must_use]
+    const fn mask_of(feature: WasmSubtargetFeature) -> u32 {
+        1_u32 << (feature as u32)
+    }
+
+    /// Enables `feature` in this set.
+    ///
+    /// # Arguments
+    ///
+    /// * `feature` - [`WasmSubtargetFeature`] to enable.
+    pub const fn enable(&mut self, feature: WasmSubtargetFeature) {
+        self.bits |= Self::mask_of(feature);
+    }
+
+    /// Disables `feature` in this set.
+    ///
+    /// # Arguments
+    ///
+    /// * `feature` - [`WasmSubtargetFeature`] to disable.
+    pub const fn disable(&mut self, feature: WasmSubtargetFeature) {
+        self.bits &= !Self::mask_of(feature);
+    }
+
+    /// Returns `true` if `feature` is enabled in this set.
+    ///
+    /// # Arguments
+    ///
+    /// * `feature` - [`WasmSubtargetFeature`] to query.
+    #[must_use]
+    pub const fn contains(self, feature: WasmSubtargetFeature) -> bool {
+        (self.bits & Self::mask_of(feature)) != 0
+    }
+
+    /// Applies a `-m<feat>` or `-mno-<feat>` WebAssembly CLI flag if recognized, returning `true` when matched.
+    ///
+    /// # Arguments
+    ///
+    /// * `flag` - Candidate CLI flag string (e.g. `"-msimd128"`, `"-mno-tail-call"`).
+    pub fn apply_cli_toggle(&mut self, flag: &str) -> bool {
+        match flag {
+            "-mbulk-memory" => self.enable(WasmSubtargetFeature::BulkMemory),
+            "-mno-bulk-memory" => self.disable(WasmSubtargetFeature::BulkMemory),
+            "-msign-ext" => self.enable(WasmSubtargetFeature::SignExt),
+            "-mno-sign-ext" => self.disable(WasmSubtargetFeature::SignExt),
+            "-mmutable-globals" => self.enable(WasmSubtargetFeature::MutableGlobals),
+            "-mno-mutable-globals" => self.disable(WasmSubtargetFeature::MutableGlobals),
+            "-mnontrapping-fptoint" => self.enable(WasmSubtargetFeature::NontrappingFpToInt),
+            "-mno-nontrapping-fptoint" => self.disable(WasmSubtargetFeature::NontrappingFpToInt),
+            "-mmultivalue" => self.enable(WasmSubtargetFeature::MultiValue),
+            "-mno-multivalue" => self.disable(WasmSubtargetFeature::MultiValue),
+            "-mextended-const" => self.enable(WasmSubtargetFeature::ExtendedConst),
+            "-mno-extended-const" => self.disable(WasmSubtargetFeature::ExtendedConst),
+            "-mreference-types" => self.enable(WasmSubtargetFeature::ReferenceTypes),
+            "-mno-reference-types" => self.disable(WasmSubtargetFeature::ReferenceTypes),
+            "-msimd128" => self.enable(WasmSubtargetFeature::Simd128),
+            "-mno-simd128" => self.disable(WasmSubtargetFeature::Simd128),
+            "-mrelaxed-simd" => {
+                self.enable(WasmSubtargetFeature::Simd128);
+                self.enable(WasmSubtargetFeature::RelaxedSimd);
+            }
+            "-mno-relaxed-simd" => self.disable(WasmSubtargetFeature::RelaxedSimd),
+            "-mtail-call" => self.enable(WasmSubtargetFeature::TailCall),
+            "-mno-tail-call" => self.disable(WasmSubtargetFeature::TailCall),
+            "-matomics" | "-pthread" => self.enable(WasmSubtargetFeature::Atomics),
+            "-mno-atomics" => self.disable(WasmSubtargetFeature::Atomics),
+            "-mexception-handling" => self.enable(WasmSubtargetFeature::ExceptionHandling),
+            "-mno-exception-handling" => self.disable(WasmSubtargetFeature::ExceptionHandling),
+            "-mmemory64" => self.enable(WasmSubtargetFeature::Memory64),
+            "-mno-memory64" => self.disable(WasmSubtargetFeature::Memory64),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Formats the comma-separated LLVM target feature string (e.g. `"+bulk-memory,+simd128"`).
+    #[must_use]
+    pub fn to_llvm_feature_csv(self) -> String {
+        let mut out = Vec::new();
+        for &feat in WasmSubtargetFeature::ALL {
+            if self.contains(feat) {
+                out.push(feat.llvm_enable_token());
+            }
+        }
+        out.join(",")
+    }
+
+    /// Returns the ordered Binaryen `wasm-opt` `--enable-*` flag vector for all enabled features.
+    #[must_use]
+    pub fn to_wasm_opt_flags(self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for &feat in WasmSubtargetFeature::ALL {
+            if self.contains(feat) {
+                out.push(feat.wasm_opt_enable_flag());
+            }
+        }
+        out
+    }
+}
+
+/// Post-link Binaryen `wasm-opt` execution policy (`-fwasm-opt` vs `-fno-wasm-opt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WasmOptMode {
+    /// Run `wasm-opt` automatically at `-O1`..`-Oz` whenever the `wasm-opt` binary is available.
+    Auto,
+    /// Require `wasm-opt` to run (`-fwasm-opt`), failing compilation if `wasm-opt` cannot be found.
+    Required,
+    /// Skip post-link `wasm-opt` passes (`-fno-wasm-opt` or `-O0`).
+    Disabled,
 }

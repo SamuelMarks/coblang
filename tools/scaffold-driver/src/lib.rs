@@ -9,7 +9,8 @@ use std::process::ExitCode;
 
 use coblang_common::{
     CoblangError, CompilationMode, DebugInfoFormat, Dialect, LtoMode, OptimizationLevel, Result,
-    SourceFormat, TargetCpuSpec, TargetObjectFormat, TextEncoding,
+    SourceFormat, StackReserveBytes, TargetCpuSpec, TargetObjectFormat, TextEncoding,
+    WasmFeatureProfile, WasmFeatureSet, WasmMemoryPages, WasmOptMode, WasmTargetTripleKind,
 };
 pub use coblang_common::{CobolExitCode, DriverFlavor};
 
@@ -19,6 +20,8 @@ pub mod cli_features;
 pub mod pipeline;
 /// `cobcrun` runtime `.cfg` and `cobc` `.conf` configuration validation and `--runtime-conf` reporter.
 pub mod runtime_conf;
+/// WebAssembly WIT/ESM sidecar emission, WASI P2 component wrapping, and `wasmtime` runner support.
+pub mod wasm_runtime;
 
 pub use coblang_codegen::active_llvm_toolchain_version;
 #[cfg(unix)]
@@ -269,6 +272,206 @@ impl ParsedDriverInvocation {
         }
         prefer
     }
+
+    /// Resolves the active [`WasmFeatureSet`] for `target_kind`, applying any `-mwasm-profile=`
+    /// and `-m<feat>` / `-mno-<feat>` toggles in command-line order.
+    ///
+    /// # Arguments
+    ///
+    /// * `target_kind` - Active [`WasmTargetTripleKind`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] if `-mwasm-profile=` specifies an unrecognized profile name.
+    pub fn resolve_wasm_features(
+        &self,
+        target_kind: WasmTargetTripleKind,
+    ) -> Result<WasmFeatureSet> {
+        let default_prof = WasmFeatureProfile::default_for_target(target_kind, self.optimization);
+        let mut features = WasmFeatureSet::from_profile(default_prof);
+        for flag in &self.extra_flags {
+            if let Some(raw_prof) = flag.strip_prefix("-mwasm-profile=") {
+                let parsed_prof = WasmFeatureProfile::parse_cli_value(raw_prof)?;
+                features = WasmFeatureSet::from_profile(parsed_prof);
+            } else {
+                let _ = features.apply_cli_toggle(flag);
+            }
+        }
+        Ok(features)
+    }
+
+    /// Resolves `-fwasm-opt` / `-fno-wasm-opt` into a [`WasmOptMode`] (`Auto` by default).
+    #[must_use]
+    pub fn resolve_wasm_opt_mode(&self) -> WasmOptMode {
+        let mut mode = WasmOptMode::Auto;
+        for flag in &self.extra_flags {
+            match flag.as_str() {
+                "-fwasm-opt" => mode = WasmOptMode::Required,
+                "-fno-wasm-opt" => mode = WasmOptMode::Disabled,
+                _ => {}
+            }
+        }
+        mode
+    }
+
+    /// Returns the explicit `--wasm-sysroot=<dir>` override if provided on the command line.
+    #[must_use]
+    pub fn wasm_sysroot_override(&self) -> Option<&str> {
+        self.extra_flags
+            .iter()
+            .rev()
+            .find_map(|f| f.strip_prefix("--wasm-sysroot="))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns the explicit `--wasm-ld=<path>` override if provided on the command line.
+    #[must_use]
+    pub fn wasm_ld_override(&self) -> Option<&str> {
+        self.extra_flags
+            .iter()
+            .rev()
+            .find_map(|f| f.strip_prefix("--wasm-ld="))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Resolves `--wasm-stack-size=<bytes>` into a validated [`StackReserveBytes`] (`DEFAULT_8_MIB` when omitted).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] on non-numeric input or [`CoblangError::InvalidDomainValue`] if out of range.
+    pub fn resolve_wasm_stack_reserve(&self) -> Result<StackReserveBytes> {
+        let Some(raw) = self
+            .extra_flags
+            .iter()
+            .rev()
+            .find_map(|f| f.strip_prefix("--wasm-stack-size="))
+        else {
+            return Ok(StackReserveBytes::DEFAULT_8_MIB);
+        };
+        let bytes = raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| CoblangError::InvalidCli {
+                message: format!("invalid `--wasm-stack-size` integer `{raw}`"),
+            })?;
+        StackReserveBytes::try_new(bytes)
+    }
+
+    /// Resolves `-fwasm-preinit` / `-fno-wasm-preinit` (`false` by default).
+    #[must_use]
+    pub fn is_wasm_preinit_enabled(&self) -> bool {
+        let mut enabled = false;
+        for flag in &self.extra_flags {
+            match flag.as_str() {
+                "-fwasm-preinit" => enabled = true,
+                "-fno-wasm-preinit" => enabled = false,
+                _ => {}
+            }
+        }
+        enabled
+    }
+
+    /// Returns `true` when `--wasm-component` is active on the CLI.
+    #[must_use]
+    pub fn is_wasm_component_requested(&self) -> bool {
+        self.extra_flags.iter().any(|f| f == "--wasm-component")
+    }
+
+    /// Resolves `--emit-wit` (`Some(None)`) or `--emit-wit=<path>` (`Some(Some(path))`).
+    #[must_use]
+    pub fn emit_wit_request(&self) -> Option<Option<&str>> {
+        self.extra_flags.iter().rev().find_map(|f| {
+            if f == "--emit-wit" {
+                Some(None)
+            } else {
+                f.strip_prefix("--emit-wit=")
+                    .map(str::trim)
+                    .map(|s| (!s.is_empty()).then_some(s))
+            }
+        })
+    }
+
+    /// Resolves `--emit-js-glue` (`Some(None)`) or `--emit-js-glue=<dir>` (`Some(Some(dir))`).
+    #[must_use]
+    pub fn emit_js_glue_request(&self) -> Option<Option<&str>> {
+        self.extra_flags.iter().rev().find_map(|f| {
+            if f == "--emit-js-glue" {
+                Some(None)
+            } else {
+                f.strip_prefix("--emit-js-glue=")
+                    .map(str::trim)
+                    .map(|s| (!s.is_empty()).then_some(s))
+            }
+        })
+    }
+
+    /// Resolves `--wasm-initial-memory=<bytes>` and `--wasm-max-memory=<bytes>` into validated [`WasmMemoryPages`].
+    ///
+    /// # Arguments
+    ///
+    /// * `memory64` - `true` when targeting `wasm64-*`, `false` for `wasm32-*`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] if a memory byte value is non-numeric or not a multiple of `65_536`,
+    /// or [`CoblangError::InvalidDomainValue`] if page bounds violate `initial <= max <= ceiling`.
+    pub fn resolve_wasm_memory_pages(&self, memory64: bool) -> Result<WasmMemoryPages> {
+        let defaults = if memory64 {
+            WasmMemoryPages::DEFAULT_WASM64
+        } else {
+            WasmMemoryPages::DEFAULT_WASM32
+        };
+        let init_pages = match self
+            .extra_flags
+            .iter()
+            .rev()
+            .find_map(|f| f.strip_prefix("--wasm-initial-memory="))
+        {
+            Some(raw) => parse_wasm_memory_bytes_to_pages(raw, "--wasm-initial-memory")?,
+            None => defaults.initial_pages(),
+        };
+        let max_pages = match self
+            .extra_flags
+            .iter()
+            .rev()
+            .find_map(|f| f.strip_prefix("--wasm-max-memory="))
+        {
+            Some(raw) => parse_wasm_memory_bytes_to_pages(raw, "--wasm-max-memory")?,
+            None => defaults.max_pages(),
+        };
+        WasmMemoryPages::try_new(init_pages, max_pages, memory64)
+    }
+}
+
+/// Parses a CLI byte-size string into `64 KiB` WebAssembly page units.
+///
+/// # Arguments
+///
+/// * `raw` - Raw integer byte count string.
+/// * `flag_name` - CLI flag name for error diagnostics.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidCli`] if `raw` is not a valid `u64` multiple of `65_536`.
+fn parse_wasm_memory_bytes_to_pages(raw: &str, flag_name: &str) -> Result<u32> {
+    let bytes = raw
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| CoblangError::InvalidCli {
+            message: format!("invalid `{flag_name}` integer `{raw}`"),
+        })?;
+    if !bytes.is_multiple_of(WasmMemoryPages::PAGE_SIZE_BYTES) {
+        return Err(CoblangError::InvalidCli {
+            message: format!(
+                "`{flag_name}={bytes}` must be an exact multiple of 65536 (64 KiB WebAssembly page size)"
+            ),
+        });
+    }
+    u32::try_from(bytes / WasmMemoryPages::PAGE_SIZE_BYTES).map_err(|_| CoblangError::InvalidCli {
+        message: format!("`{flag_name}={bytes}` exceeds u32 WebAssembly page count"),
+    })
 }
 
 /// Strongly-typed representation of a parsed `cobcrun` dynamic runner invocation.
@@ -547,7 +750,7 @@ fn apply_driver_token(
             };
             inv.extra_flags.push(String::from(arg));
         }
-        "-j" | "--job" => {
+        "-j" | "--job" | "--run" => {
             inv.job_run = Some(JobRunSpec { raw_args: None });
         }
         _ => idx = apply_two_token_or_attached(inv, arg, args, idx)?,
@@ -629,6 +832,16 @@ fn apply_two_token_or_attached(
             idx += 1;
             let val = next_value(args, idx, arg)?;
             inv.extra_flags.push(format!("-conf={val}"));
+        }
+        "--target"
+        | "--wasm-sysroot"
+        | "--wasm-ld"
+        | "--wasm-stack-size"
+        | "--wasm-initial-memory"
+        | "--wasm-max-memory" => {
+            idx += 1;
+            let val = next_value(args, idx, arg)?;
+            inv.extra_flags.push(format!("{arg}={val}"));
         }
         "-t" | "-T" => {
             idx += 1;
@@ -767,6 +980,7 @@ fn parse_attached_or_positional(inv: &mut ParsedDriverInvocation, arg: &str) -> 
         inv.extra_flags.push(format!("--copy={book}"));
     } else if let Some(j_args) = arg
         .strip_prefix("--job=")
+        .or_else(|| arg.strip_prefix("--run="))
         .or_else(|| arg.strip_prefix("-j="))
     {
         inv.job_run = Some(JobRunSpec {
@@ -932,10 +1146,22 @@ fn is_passthrough_driver_flag(arg: &str) -> bool {
                 | "-rdynamic"
                 | "-main"
                 | "--save-temps"
+                | "--wasm-component"
+                | "--emit-wit"
+                | "--emit-js-glue"
         )
         || arg.starts_with("--save-temps=")
         || arg.starts_with("-save-temps=")
         || arg.starts_with("--target=")
+        || arg.starts_with("--wasm-sysroot=")
+        || arg.starts_with("--wasm-ld=")
+        || arg.starts_with("--wasm-stack-size=")
+        || arg.starts_with("--wasm-initial-memory=")
+        || arg.starts_with("--wasm-max-memory=")
+        || arg.starts_with("--emit-wit=")
+        || arg.starts_with("--emit-js-glue=")
+        || arg.starts_with("-mwasm-profile=")
+        || WasmFeatureSet::empty().apply_cli_toggle(arg)
         || arg.starts_with("-march=")
         || arg.starts_with("-mcpu=")
         || arg.starts_with("-conf=")

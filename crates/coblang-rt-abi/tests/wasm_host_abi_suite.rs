@@ -1,0 +1,780 @@
+//! Unit and integration tests for WebAssembly host staging C-ABI hooks (`coblang_rt_vfs_*`,
+//! `coblang_rt_wasm_*`), [`VirtualPosixFdTable`], 32-bit/64-bit pointer slot decoding,
+//! and WASM linear-memory readability bounds.
+
+#![deny(clippy::indexing_slicing)]
+
+use std::ffi::CString;
+use std::io::{BufRead, Read, Write};
+use std::ptr;
+use std::sync::{Mutex, MutexGuard};
+
+use coblang_common::Result;
+use coblang_decimal::{OverpunchDialect, PackedSignPolicy};
+use coblang_hir::{HirDisplayStyle, HirType, JustifiedSpec};
+use coblang_pic::MoveFieldDesc;
+use coblang_rt::{
+    SYSTEM, VirtualStderrWriter, VirtualStdinReader, VirtualStdoutWriter, coblang_rt_accept,
+    coblang_rt_display, coblang_rt_vfs_mount_file, coblang_rt_vfs_read_file, coblang_rt_vfs_reset,
+    coblang_rt_vfs_unlink, coblang_rt_wasm_feed_stdin, coblang_rt_wasm_screen_snapshot_utf8,
+    coblang_rt_wasm_set_unix_clock, coblang_rt_wasm_take_stderr, coblang_rt_wasm_take_stdout,
+    invoke_wasm_system_command, is_memory_vfs_mode_active, is_virtual_stdio_enabled,
+    pop_virtual_stdin_byte, register_wasm_system_command_hook, reset_virtual_stdio_buffers,
+    set_force_memory_vfs_mode, set_virtual_stdio_enabled,
+};
+use coblang_rt_core::desc_codec::{RuntimeFieldSpec, encode_field_spec};
+
+/// Serializes tests in this binary that mutate process-wide `global_memory_vfs` and virtual stdio buffers.
+static WASM_HOST_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Acquires [`WASM_HOST_TEST_LOCK`], recovering cleanly if poisoned.
+fn lock_wasm_host_test() -> MutexGuard<'static, ()> {
+    WASM_HOST_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Deterministic `SYSTEM` command callback used by [`wasm_pointer_helpers_system_hook_and_clock_preinit`].
+///
+/// # Arguments
+///
+/// * `cmd` - UTF-8 shell command string passed by `SYSTEM`.
+fn mock_system_hook(cmd: &str) -> i32 {
+    if cmd == "echo wasm" { 42 } else { 7 }
+}
+
+/// Exercises `coblang_rt_vfs_mount_file` and `coblang_rt_vfs_read_file` null/empty error guards.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Exercises C-ABI `coblang_rt_vfs_*` guard paths directly."
+)]
+fn wasm_vfs_c_abi_guard_checks() {
+    let _guard = lock_wasm_host_test();
+    coblang_rt_vfs_reset();
+    let path = b"datasets/input.dat";
+    let payload = b"WASM-PAYLOAD-123";
+
+    // SAFETY: Tests null-path guard with `path_ptr == null`.
+    let rc_null_path = unsafe { coblang_rt_vfs_mount_file(ptr::null(), 4, payload.as_ptr(), 4) };
+    assert_eq!(rc_null_path, -1);
+
+    // SAFETY: `path` and `payload` point to valid byte slices; `path_len == 0` tests empty guard.
+    let rc_zero_len = unsafe { coblang_rt_vfs_mount_file(path.as_ptr(), 0, payload.as_ptr(), 4) };
+    assert_eq!(rc_zero_len, -1);
+
+    // SAFETY: `b"   "` and `payload` are valid slices; tests whitespace-only path rejection.
+    let rc_blank = unsafe { coblang_rt_vfs_mount_file(b"   ".as_ptr(), 3, payload.as_ptr(), 4) };
+    assert_eq!(rc_blank, -1);
+
+    // SAFETY: Tests null `data_ptr` guard when `data_len > 0`.
+    let rc_null_data =
+        unsafe { coblang_rt_vfs_mount_file(path.as_ptr(), path.len() as u64, ptr::null(), 5) };
+    assert_eq!(rc_null_data, -1);
+
+    // SAFETY: Tests oversized `data_len > 0x7FFF_FFFF` guard.
+    let rc_huge_data = unsafe {
+        coblang_rt_vfs_mount_file(path.as_ptr(), path.len() as u64, payload.as_ptr(), u64::MAX)
+    };
+    assert_eq!(rc_huge_data, -1);
+
+    // SAFETY: `b"empty.dat"` is 9 bytes and `data_len == 0` permits null `data_ptr`.
+    let rc_empty = unsafe { coblang_rt_vfs_mount_file(b"empty.dat".as_ptr(), 9, ptr::null(), 0) };
+    assert_eq!(rc_empty, 0);
+
+    let mut out_len = 99_u64;
+    // SAFETY: Null `path_ptr` with valid `out_len` exercises invalid-path guard in `coblang_rt_vfs_read_file`.
+    let rc_read_bad_path =
+        unsafe { coblang_rt_vfs_read_file(ptr::null(), 0, ptr::null_mut(), 0, &raw mut out_len) };
+    assert_eq!(rc_read_bad_path, -1);
+    // SAFETY: `b"empty.dat"` is 9 bytes and `&raw mut out_len` is valid; zero-byte file needs no `dst_ptr` write.
+    let rc_read_empty = unsafe {
+        coblang_rt_vfs_read_file(
+            b"empty.dat".as_ptr(),
+            9,
+            ptr::null_mut(),
+            1,
+            &raw mut out_len,
+        )
+    };
+    assert_eq!(rc_read_empty, 0);
+    assert_eq!(out_len, 0);
+    coblang_rt_vfs_reset();
+}
+
+/// Exercises `coblang_rt_vfs_*` payload staging, size probing, capacity errors, and unlink.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Exercises C-ABI `coblang_rt_vfs_*` staging lifecycle directly."
+)]
+fn wasm_vfs_c_abi_staging_and_unlink() {
+    let _guard = lock_wasm_host_test();
+    coblang_rt_vfs_reset();
+    let path = b"datasets/input.dat";
+    let payload = b"WASM-PAYLOAD-123";
+    let mut out_len = 0_u64;
+
+    // SAFETY: Both `path` and `payload` point to valid byte arrays of the specified lengths.
+    let rc_mount = unsafe {
+        coblang_rt_vfs_mount_file(
+            path.as_ptr(),
+            path.len() as u64,
+            payload.as_ptr(),
+            payload.len() as u64,
+        )
+    };
+    assert_eq!(rc_mount, 0);
+
+    // SAFETY: Tests null `out_len` rejection with valid `path`.
+    let rc_null_out = unsafe {
+        coblang_rt_vfs_read_file(
+            path.as_ptr(),
+            path.len() as u64,
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(rc_null_out, -1);
+
+    // SAFETY: Size probe (`dst_ptr == null`, `dst_cap == 0`) writes only to valid `out_len`.
+    let rc_probe = unsafe {
+        coblang_rt_vfs_read_file(
+            path.as_ptr(),
+            path.len() as u64,
+            ptr::null_mut(),
+            0,
+            &raw mut out_len,
+        )
+    };
+    assert_eq!(rc_probe, 0);
+    assert_eq!(out_len, payload.len() as u64);
+
+    let mut small = [0_u8; 4];
+    // SAFETY: `small` has capacity 4; returns `-2` because payload is 16 bytes.
+    let rc_small = unsafe {
+        coblang_rt_vfs_read_file(
+            path.as_ptr(),
+            path.len() as u64,
+            small.as_mut_ptr(),
+            small.len() as u64,
+            &raw mut out_len,
+        )
+    };
+    assert_eq!(rc_small, -2);
+
+    // SAFETY: Tests null `dst_ptr` rejection when `dst_cap >= file_len > 0`.
+    let rc_null_dst = unsafe {
+        coblang_rt_vfs_read_file(
+            path.as_ptr(),
+            path.len() as u64,
+            ptr::null_mut(),
+            32,
+            &raw mut out_len,
+        )
+    };
+    assert_eq!(rc_null_dst, -1);
+
+    let mut full = vec![0_u8; payload.len()];
+    // SAFETY: `full` is a mutable buffer of `payload.len()` bytes and `out_len` is valid.
+    let rc_full = unsafe {
+        coblang_rt_vfs_read_file(
+            path.as_ptr(),
+            path.len() as u64,
+            full.as_mut_ptr(),
+            full.len() as u64,
+            &raw mut out_len,
+        )
+    };
+    assert_eq!(rc_full, 0);
+    assert_eq!(full, payload);
+
+    // SAFETY: Tests null path guard on `coblang_rt_vfs_unlink`.
+    let rc_unlink_null = unsafe { coblang_rt_vfs_unlink(ptr::null(), 0) };
+    assert_eq!(rc_unlink_null, -1);
+    // SAFETY: `path` is a valid slice of `path.len()` bytes.
+    let rc_unlink_ok = unsafe { coblang_rt_vfs_unlink(path.as_ptr(), path.len() as u64) };
+    assert_eq!(rc_unlink_ok, 0);
+    // SAFETY: Second unlink on already-deleted file returns `-1`.
+    let rc_unlink_again = unsafe { coblang_rt_vfs_unlink(path.as_ptr(), path.len() as u64) };
+    assert_eq!(rc_unlink_again, -1);
+    // SAFETY: Reading deleted file returns `-1` without writing to `full`.
+    let rc_after_unlink = unsafe {
+        coblang_rt_vfs_read_file(
+            path.as_ptr(),
+            path.len() as u64,
+            full.as_mut_ptr(),
+            full.len() as u64,
+            &raw mut out_len,
+        )
+    };
+    assert_eq!(rc_after_unlink, -1);
+    coblang_rt_vfs_reset();
+}
+
+/// Exercises virtual `stdin`/`stdout`/`stderr` ring buffers and `DISPLAY`.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Exercises C-ABI `coblang_rt_wasm_*` virtual stdio and `coblang_rt_display` exports."
+)]
+fn wasm_virtual_stdio_and_display_buffers() {
+    let _guard = lock_wasm_host_test();
+    reset_virtual_stdio_buffers();
+    set_virtual_stdio_enabled(true);
+    assert!(is_virtual_stdio_enabled());
+
+    // SAFETY: Zero-length stdin feed permits null pointer.
+    let rc_feed_empty = unsafe { coblang_rt_wasm_feed_stdin(ptr::null(), 0) };
+    assert_eq!(rc_feed_empty, 0);
+    // SAFETY: Non-zero length with null pointer is rejected cleanly with `-1`.
+    let rc_feed_null = unsafe { coblang_rt_wasm_feed_stdin(ptr::null(), 4) };
+    assert_eq!(rc_feed_null, -1);
+    // SAFETY: Oversized `src_len > 0x7FFF_FFFF` is rejected before dereferencing `src_ptr`.
+    let rc_feed_huge = unsafe { coblang_rt_wasm_feed_stdin(b"X".as_ptr(), u64::MAX) };
+    assert_eq!(rc_feed_huge, -1);
+    let input = b"HELLO-FROM-JS\nREST";
+    // SAFETY: `input` points to `input.len()` valid bytes.
+    let rc_feed_ok = unsafe { coblang_rt_wasm_feed_stdin(input.as_ptr(), input.len() as u64) };
+    assert_eq!(rc_feed_ok, 0);
+
+    {
+        let mut rdr = VirtualStdinReader::default();
+        let mut line = String::new();
+        assert!(rdr.read_line(&mut line).is_ok());
+        assert_eq!(line, "HELLO-FROM-JS\n");
+    }
+    assert_eq!(pop_virtual_stdin_byte(), Some(b'R'));
+    {
+        let mut rdr2 = VirtualStdinReader::default();
+        let mut first = [0_u8; 1];
+        let mut rest = [0_u8; 2];
+        assert_eq!(rdr2.read(&mut first).unwrap_or(0), 1);
+        assert_eq!(rdr2.read(&mut rest).unwrap_or(0), 2);
+        assert_eq!(&first, b"E");
+        assert_eq!(&rest, b"ST");
+    }
+    assert!(VirtualStdoutWriter.flush().is_ok());
+    assert!(VirtualStderrWriter.flush().is_ok());
+
+    let msg = b"HI";
+    let ptrs = [msg.as_ptr()];
+    let lens = [msg.len()];
+    let kinds = [0_u8];
+    let scales = [0_i16];
+    // SAFETY: Parallel 1-element arrays `ptrs`, `lens`, `kinds`, and `scales` are valid for `count = 1`.
+    let rc_disp = unsafe {
+        coblang_rt_display(
+            0,
+            1,
+            ptrs.as_ptr(),
+            lens.as_ptr(),
+            kinds.as_ptr(),
+            scales.as_ptr(),
+            1,
+        )
+    };
+    assert_eq!(rc_disp, 0);
+    let _ = VirtualStderrWriter.write_all(b"ERR!");
+
+    let mut out_len = 0_u64;
+    // SAFETY: Tests null `out_len` guard.
+    let rc_take_null_out =
+        unsafe { coblang_rt_wasm_take_stdout(ptr::null_mut(), 0, ptr::null_mut()) };
+    assert_eq!(rc_take_null_out, -1);
+    // SAFETY: Tests null `dst_ptr` guard when `dst_cap > 0`.
+    let rc_take_null_dst =
+        unsafe { coblang_rt_wasm_take_stdout(ptr::null_mut(), 8, &raw mut out_len) };
+    assert_eq!(rc_take_null_dst, -1);
+    // SAFETY: Probe mode (`dst_ptr == null`, `dst_cap == 0`) writes pending length into `out_len`.
+    let rc_take_probe =
+        unsafe { coblang_rt_wasm_take_stdout(ptr::null_mut(), 0, &raw mut out_len) };
+    assert_eq!(rc_take_probe, 0);
+    assert_eq!(out_len, 3);
+    let mut non_null_zero = [0_u8; 1];
+    // SAFETY: `non_null_zero` is non-null with `dst_cap == 0`, testing 0-byte drain.
+    let rc_take_zero =
+        unsafe { coblang_rt_wasm_take_stdout(non_null_zero.as_mut_ptr(), 0, &raw mut out_len) };
+    assert_eq!(rc_take_zero, 0);
+    assert_eq!(out_len, 0);
+
+    let mut out_buf = [0_u8; 8];
+    // SAFETY: `out_buf` has 8 writable bytes and `out_len` is valid.
+    let rc_take_out =
+        unsafe { coblang_rt_wasm_take_stdout(out_buf.as_mut_ptr(), 8, &raw mut out_len) };
+    assert_eq!(rc_take_out, 0);
+    assert_eq!(out_buf.get(..3), Some(&b"HI\n"[..]));
+
+    // SAFETY: `out_buf` has 8 writable bytes and `out_len` is valid.
+    let rc_take_err =
+        unsafe { coblang_rt_wasm_take_stderr(out_buf.as_mut_ptr(), 8, &raw mut out_len) };
+    assert_eq!(rc_take_err, 0);
+    assert_eq!(out_buf.get(..4), Some(&b"ERR!"[..]));
+
+    set_virtual_stdio_enabled(false);
+    reset_virtual_stdio_buffers();
+}
+
+/// Exercises virtual `ACCEPT` and `coblang_rt_wasm_screen_snapshot_utf8` exports.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Exercises C-ABI `coblang_rt_accept` and `coblang_rt_wasm_screen_snapshot_utf8` exports."
+)]
+fn wasm_virtual_accept_and_screen_snapshot() {
+    let _guard = lock_wasm_host_test();
+    reset_virtual_stdio_buffers();
+    set_virtual_stdio_enabled(true);
+
+    let line2 = b"ABCD\n";
+    // SAFETY: `line2` is a valid 5-byte slice.
+    let _ = unsafe { coblang_rt_wasm_feed_stdin(line2.as_ptr(), line2.len() as u64) };
+    let spec = encode_field_spec(&RuntimeFieldSpec {
+        desc: MoveFieldDesc {
+            ty: HirType::Alphanumeric {
+                byte_len: 4,
+                justified: JustifiedSpec::Left,
+            },
+            decimal_char: b'.',
+            currency_symbol: '$',
+            overpunch: OverpunchDialect::AsciiGnu,
+            display_style: HirDisplayStyle::IsoPicWidth,
+        },
+        packed_sign_rule: PackedSignPolicy::Gnu,
+    });
+    let mut dst = [b' '; 4];
+    // SAFETY: `dst` (4 bytes) and `spec` (`spec.len()` bytes) are valid buffers.
+    let rc_acc = unsafe { coblang_rt_accept(0, 0, dst.as_mut_ptr(), 4, spec.as_ptr(), spec.len()) };
+    assert_eq!(rc_acc, 0);
+    assert_eq!(&dst, b"ABCD");
+    // SAFETY: Omitted destination (`is_omitted == 1`) does not dereference `dst_ptr` or `spec_ptr`.
+    let rc_omit = unsafe { coblang_rt_accept(2, 1, ptr::null_mut(), 0, ptr::null(), 0) };
+    assert_eq!(rc_omit, 0);
+
+    let mut out_buf = [0_u8; 8];
+    let mut snap_len = 0_u64;
+    // SAFETY: Tests null `out_len` guard on screen snapshot.
+    let rc_snap_null =
+        unsafe { coblang_rt_wasm_screen_snapshot_utf8(ptr::null_mut(), 0, ptr::null_mut()) };
+    assert_eq!(rc_snap_null, -1);
+    // SAFETY: Size probe (`dst_ptr == null`, `dst_cap == 0`) writes required byte count to `snap_len`.
+    let rc_snap_probe =
+        unsafe { coblang_rt_wasm_screen_snapshot_utf8(ptr::null_mut(), 0, &raw mut snap_len) };
+    assert_eq!(rc_snap_probe, 0);
+    assert!(snap_len >= 24 * 80);
+    // SAFETY: `out_buf` is 4 bytes, testing `-2` insufficient-capacity response.
+    let rc_snap_small =
+        unsafe { coblang_rt_wasm_screen_snapshot_utf8(out_buf.as_mut_ptr(), 4, &raw mut snap_len) };
+    assert_eq!(rc_snap_small, -2);
+    // SAFETY: Null `dst_ptr` with non-zero `dst_cap` returns `-1`.
+    let rc_snap_null_dst = unsafe {
+        coblang_rt_wasm_screen_snapshot_utf8(ptr::null_mut(), snap_len, &raw mut snap_len)
+    };
+    assert_eq!(rc_snap_null_dst, -1);
+    let mut snap_buf = vec![0_u8; usize::try_from(snap_len).unwrap_or(0)];
+    // SAFETY: `snap_buf` has `snap_buf.len()` writable bytes and `snap_len` is valid.
+    let rc_snap_ok = unsafe {
+        coblang_rt_wasm_screen_snapshot_utf8(
+            snap_buf.as_mut_ptr(),
+            snap_buf.len() as u64,
+            &raw mut snap_len,
+        )
+    };
+    assert_eq!(rc_snap_ok, 0);
+
+    set_virtual_stdio_enabled(false);
+    reset_virtual_stdio_buffers();
+}
+
+/// Exercises pointer-slot decoding, WASM linear-memory range checks, `SYSTEM` callback hook, and clock preinit.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Exercises C-ABI `SYSTEM` callback hook with NUL-terminated string."
+)]
+fn wasm_pointer_helpers_system_hook_and_clock_preinit() -> Result<()> {
+    use coblang_rt::m12_abi::decode_pointer_slot_bytes;
+    use coblang_rt::m13_abi::is_readable_wasm_linear_range;
+
+    let _guard = lock_wasm_host_test();
+
+    assert_eq!(
+        decode_pointer_slot_bytes(&0x1234_5678_u32.to_ne_bytes(), 4),
+        0x1234_5678
+    );
+    assert_eq!(decode_pointer_slot_bytes(&[1, 2], 4), 0);
+    assert_eq!(
+        decode_pointer_slot_bytes(&0x1122_3344_u64.to_ne_bytes(), 8),
+        0x1122_3344
+    );
+    assert_eq!(decode_pointer_slot_bytes(&[1, 2, 3], 8), 0);
+
+    assert!(!is_readable_wasm_linear_range(0, 4, 2));
+    assert!(is_readable_wasm_linear_range(16, 0, 2));
+    assert!(is_readable_wasm_linear_range(65_536, 65_536, 2));
+    assert!(!is_readable_wasm_linear_range(65_537, 65_536, 2));
+    assert!(!is_readable_wasm_linear_range(usize::MAX, 4, 2));
+
+    assert_eq!(invoke_wasm_system_command("echo wasm"), None);
+    register_wasm_system_command_hook(Some(mock_system_hook));
+    let cmd_c = CString::new("echo wasm")
+        .map_err(|e| coblang_common::CoblangError::Io(std::io::Error::other(e)))?;
+    // SAFETY: `cmd_c` is a valid NUL-terminated C string.
+    let rc_sys = unsafe { SYSTEM(cmd_c.as_ptr().cast::<u8>()) };
+    assert_eq!(rc_sys, 42);
+    register_wasm_system_command_hook(None);
+
+    coblang_rt_wasm_set_unix_clock(1_735_689_600, 123_000);
+    coblang_common::set_static_unix_clock_override(None);
+    coblang_rt::coblang_rt_wasm_preinit();
+    Ok(())
+}
+
+/// Exercises virtual POSIX descriptor table (`posix_open`/`posix_read`/`posix_write`/`posix_stat`/`posix_close`) over `MemoryVfs`.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Exercises C-ABI `posix_*` functions in virtual VFS mode."
+)]
+fn wasm_posix_vfs_descriptor_table_lifecycle() -> Result<()> {
+    use coblang_rt::cob_gcobol_posix_abi::{
+        COB_POSIX_O_APPEND, COB_POSIX_O_CREAT, COB_POSIX_O_RDONLY, COB_POSIX_O_RDWR,
+        COB_POSIX_O_TRUNC, COB_POSIX_O_WRONLY, CobPosixStatBuf, VirtualPosixFdTable, posix_close,
+        posix_open, posix_read, posix_stat, posix_write,
+    };
+
+    let _guard = lock_wasm_host_test();
+    coblang_rt_vfs_reset();
+    set_force_memory_vfs_mode(true);
+    assert!(is_memory_vfs_mode_active());
+
+    let mut tbl = VirtualPosixFdTable::default();
+    assert_eq!(tbl.open_vfs("missing.bin", COB_POSIX_O_RDONLY), -1);
+    assert_eq!(
+        tbl.open_vfs("missing.bin", COB_POSIX_O_RDONLY | COB_POSIX_O_CREAT),
+        -1
+    );
+    assert_eq!(tbl.read_fd(9999, &mut [0; 4]), -1);
+    assert_eq!(tbl.write_fd(9999, b"X"), -1);
+    assert_eq!(tbl.close_fd(9999), -1);
+
+    let c_path = CString::new("vfs_posix.txt")
+        .map_err(|e| coblang_common::CoblangError::Io(std::io::Error::other(e)))?;
+    // SAFETY: `c_path` is a valid NUL-terminated C string.
+    let wfd = unsafe {
+        posix_open(
+            c_path.as_ptr(),
+            COB_POSIX_O_WRONLY | COB_POSIX_O_CREAT,
+            0o644,
+        )
+    };
+    assert!(wfd >= 1000);
+    let mut tmp = [0_u8; 4];
+    // SAFETY: `tmp` has 4 writable bytes; reading write-only descriptor returns `-1`.
+    let rc_bad_rd = unsafe { posix_read(wfd, tmp.as_mut_ptr(), 4) };
+    assert_eq!(rc_bad_rd, -1);
+    // SAFETY: `b"PING"` is a valid 4-byte slice.
+    let rc_wr = unsafe { posix_write(wfd, b"PING".as_ptr(), 4) };
+    assert_eq!(rc_wr, 4);
+    assert_eq!(posix_close(wfd), 0);
+
+    // SAFETY: `c_path` is a valid NUL-terminated C string.
+    let afd = unsafe { posix_open(c_path.as_ptr(), COB_POSIX_O_RDWR | COB_POSIX_O_APPEND, 0) };
+    // SAFETY: `b"!"` is a valid 1-byte slice.
+    let rc_app = unsafe { posix_write(afd, b"!".as_ptr(), 1) };
+    assert_eq!(rc_app, 1);
+    assert_eq!(posix_close(afd), 0);
+
+    // SAFETY: `c_path` is a valid NUL-terminated C string.
+    let rfd = unsafe { posix_open(c_path.as_ptr(), COB_POSIX_O_RDONLY, 0) };
+    // SAFETY: Writing to read-only `rfd` returns `-1` cleanly.
+    let rc_bad_wr = unsafe { posix_write(rfd, b"X".as_ptr(), 1) };
+    assert_eq!(rc_bad_wr, -1);
+    let mut rbuf = [0_u8; 5];
+    // SAFETY: `rbuf` has 5 writable bytes.
+    let rc_rd = unsafe { posix_read(rfd, rbuf.as_mut_ptr(), 5) };
+    assert_eq!(rc_rd, 5);
+    assert_eq!(&rbuf, b"PING!");
+    assert_eq!(posix_close(rfd), 0);
+
+    // SAFETY: `c_path` is a valid NUL-terminated C string.
+    let tfd = unsafe { posix_open(c_path.as_ptr(), COB_POSIX_O_RDWR | COB_POSIX_O_TRUNC, 0) };
+    assert_eq!(posix_close(tfd), 0);
+
+    let mut st = CobPosixStatBuf::default();
+    // SAFETY: `c_path` and `&raw mut st` are valid for `size_of::<CobPosixStatBuf>()`.
+    let rc_stat_ok =
+        unsafe { posix_stat(c_path.as_ptr(), &raw mut st, size_of::<CobPosixStatBuf>()) };
+    assert_eq!(rc_stat_ok, 0);
+    assert_eq!(st.st_size, 0);
+    let c_miss = CString::new("no_such_vfs.txt")
+        .map_err(|e| coblang_common::CoblangError::Io(std::io::Error::other(e)))?;
+    // SAFETY: `c_miss` and `&raw mut st` are valid pointers.
+    let rc_stat_miss =
+        unsafe { posix_stat(c_miss.as_ptr(), &raw mut st, size_of::<CobPosixStatBuf>()) };
+    assert_eq!(rc_stat_miss, -1);
+
+    let ntfd = tbl.open_vfs("vfs_posix.txt", COB_POSIX_O_RDONLY | COB_POSIX_O_TRUNC);
+    assert!(ntfd >= 1000);
+    // SAFETY: `"vfs_posix.txt"` is 13 valid ASCII bytes.
+    let rc_unlink_vfs = unsafe { coblang_rt_vfs_unlink(b"vfs_posix.txt".as_ptr(), 13) };
+    assert_eq!(rc_unlink_vfs, 0);
+    assert_eq!(tbl.read_fd(ntfd, &mut [0; 4]), -1);
+    assert_eq!(tbl.close_fd(ntfd), 0);
+
+    set_force_memory_vfs_mode(false);
+    // SAFETY: `tmp` (4 bytes) and `b"X"` (1 byte) are valid; unallocated fd `9999` returns `-1` when VFS mode is inactive.
+    unsafe {
+        assert_eq!(posix_read(9999, tmp.as_mut_ptr(), 1), -1);
+        assert_eq!(posix_write(9999, b"X".as_ptr(), 1), -1);
+    }
+    coblang_rt_vfs_reset();
+    Ok(())
+}
+
+/// Dummy zero-argument COBOL entrypoint used for `coblang_rt_register_static_entry` tests.
+extern "C" fn dummy_static_entry() -> i32 {
+    0
+}
+
+/// Dummy uniform `CobolThunkFn` used for `coblang_rt_register_static_entry` tests.
+///
+/// # Arguments
+///
+/// * `_argc` - Argument count.
+/// * `_argv` - Argument words pointer.
+extern "C" fn dummy_static_thunk(_argc: i32, _argv: *const u64) -> i64 {
+    0
+}
+
+/// Exercises virtual `poll_stdin_byte`, built-in `CBL_*` thunk adapters, static entry registration, 32-bit `-3` pointer writeback, and `OsFile` virtual fds.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Exercises C-ABI registration, `-3` returning writeback, and built-in thunk entrypoints."
+)]
+fn wasm_screen_poll_builtin_thunks_static_entry_and_posix_os_file() -> Result<()> {
+    use coblang_rt::cob_gcobol_posix_abi::VirtualPosixFdTable;
+    use coblang_rt::{
+        coblang_rt_get_call_param, coblang_rt_register_static_entry,
+        register_all_builtin_cbl_subroutines, with_c_abi_state,
+    };
+    use std::collections::VecDeque;
+
+    let _guard = lock_wasm_host_test();
+    reset_virtual_stdio_buffers();
+    set_virtual_stdio_enabled(true);
+    // SAFETY: `b"K"` is a valid 1-byte slice.
+    let rc_feed_k = unsafe { coblang_rt_wasm_feed_stdin(b"K".as_ptr(), 1) };
+    assert_eq!(rc_feed_k, 0);
+    let mut look = VecDeque::new();
+    assert_eq!(
+        coblang_rt::screen_abi::poll_stdin_byte(-1, &mut look, 0).and_then(Result::ok),
+        Some(b'K')
+    );
+    let _ = coblang_rt::screen_abi::poll_stdin_byte(-1, &mut look, 0);
+    set_virtual_stdio_enabled(false);
+    reset_virtual_stdio_buffers();
+
+    register_all_builtin_cbl_subroutines();
+    assert_eq!(coblang_rt::cob_builtins_abi::builtin_zero_arg_entry(), 0);
+    // SAFETY: Null `param_words` with `param_count == 2` is explicitly handled without dereferencing `param_words`.
+    let rc_null_thunk = unsafe {
+        coblang_rt::cob_builtins_abi::invoke_builtin_via_thunk("CBL_TOUPPER", 2, ptr::null())
+    };
+    assert_eq!(rc_null_thunk, 0);
+    let sym = coblang_dynload::resolve_dynamic_module("CBL_TOUPPER", None)?;
+    assert!(sym.has_thunk());
+    assert_eq!(sym.call(), 0);
+    let mut ab = *b"ab";
+    // SAFETY: `CBL_TOUPPER` carries a uniform `CobolThunkFn`; `ab` is a valid 2-byte writable slice.
+    let rc_up = unsafe { sym.call_with_args(&[ab.as_mut_ptr() as usize, 2]) }?;
+    assert_eq!(rc_up, 0);
+    assert_eq!(&ab, b"AB");
+
+    // SAFETY: Exercises all null/empty/whitespace/thunk/duplicate branches of `coblang_rt_register_static_entry`.
+    unsafe {
+        coblang_rt_register_static_entry(ptr::null(), 4, Some(dummy_static_entry), None, None);
+        coblang_rt_register_static_entry(b"X".as_ptr(), 0, Some(dummy_static_entry), None, None);
+        coblang_rt_register_static_entry(b"X".as_ptr(), 1, None, None, None);
+        coblang_rt_register_static_entry(b"   ".as_ptr(), 3, Some(dummy_static_entry), None, None);
+        coblang_rt_register_static_entry(
+            b"WASM_NO_TAB".as_ptr(),
+            11,
+            Some(dummy_static_entry),
+            Some(dummy_static_thunk),
+            None,
+        );
+        coblang_rt_register_static_entry(
+            b"WASM_NO_TAB".as_ptr(),
+            11,
+            Some(dummy_static_entry),
+            None,
+            None,
+        );
+    }
+
+    let mut ptr4 = [0_u8; 4];
+    let mut pkt4 = [ptr4.as_mut_ptr() as usize as u64, 4, 0, 0, 0x1122_3344];
+    with_c_abi_state(|st| {
+        st.last_cobol_return = None;
+        st.last_raw_ret64 = 0;
+    });
+    // SAFETY: `pkt4` is a valid 5-word `-3` returning packet pointing to 4-byte `ptr4`.
+    let _ = unsafe { coblang_rt_get_call_param((-3_i64).cast_unsigned(), pkt4.as_mut_ptr()) };
+    assert_eq!(u32::from_ne_bytes(ptr4), 0x1122_3344);
+    let mut raw2 = [0_u8; 2];
+    let mut pkt2 = [raw2.as_mut_ptr() as usize as u64, 2, 0, 0, 9];
+    // SAFETY: `pkt2` is a valid 5-word `-3` returning packet with `dl = 2, dsl = 0`.
+    let _ = unsafe { coblang_rt_get_call_param((-3_i64).cast_unsigned(), pkt2.as_mut_ptr()) };
+
+    let tmp_os = std::env::temp_dir().join(format!("coblang-wasm-osfd-{}.tmp", std::process::id()));
+    let mut tbl = VirtualPosixFdTable::default();
+    let wf = std::fs::File::create(&tmp_os)?;
+    let wfd = tbl.register_os_file(wf);
+    assert_eq!(tbl.write_fd(wfd, b"OS"), 2);
+    assert_eq!(tbl.close_fd(wfd), 0);
+    let rf = std::fs::File::open(&tmp_os)?;
+    let rfd = tbl.register_os_file(rf);
+    let mut ob = [0_u8; 2];
+    assert_eq!(tbl.read_fd(rfd, &mut ob), 2);
+    assert_eq!(&ob, b"OS");
+    assert_eq!(tbl.write_fd(rfd, b"NO"), -1);
+    assert_eq!(tbl.close_fd(rfd), 0);
+    let _ = std::fs::remove_file(&tmp_os);
+    Ok(())
+}
+
+/// Builds an encoded [`coblang_rt_core::fileio_wire::FileConnectorWireSpec`] for `MemoryVfs` `fileio_abi` tests.
+///
+/// # Arguments
+///
+/// * `fc` - Connector index within unit `910`.
+/// * `org` - File organization under test.
+/// * `path` - Virtual file path inside `MemoryVfs`.
+fn encode_vfs_connector_spec(
+    fc: u32,
+    org: coblang_hir::HirFileOrganization,
+    path: &str,
+) -> Vec<u8> {
+    use coblang_hir::{
+        HirFileAccessMode, HirFileLockMode, HirFileOptionality, HirFileOrganization, HirKeySegment,
+        HirPrintAdvancingMode, HirRecordFormat,
+    };
+    use coblang_rt_core::fileio_wire::{
+        FileConnectorWireSpec, WireAssignKind, WireConnectorIdentity, encode_file_connector_spec,
+    };
+
+    let pks = if org == HirFileOrganization::Indexed {
+        vec![HirKeySegment {
+            offset: 0,
+            length: 4,
+        }]
+    } else {
+        Vec::new()
+    };
+    encode_file_connector_spec(&FileConnectorWireSpec {
+        identity: WireConnectorIdentity::UnitOwned {
+            owner_unit: 910,
+            owner_fc: fc,
+        },
+        file_name: format!("VFS-F-{fc}"),
+        organization: org,
+        access_mode: HirFileAccessMode::Sequential,
+        optionality: HirFileOptionality::Required,
+        assign: WireAssignKind::Literal(String::from(path)),
+        record_format: HirRecordFormat::Fixed,
+        min_record_bytes: 8,
+        max_record_bytes: 8,
+        relative_key_digits: 0,
+        lock_mode: HirFileLockMode::Default,
+        sharing_mode: None,
+        padding_byte: b' ',
+        print_mode: HirPrintAdvancingMode::RawBinary,
+        collating_ranks: None,
+        primary_key_segments: pks,
+        alternate_keys: Vec::new(),
+    })
+}
+
+/// Exercises `Sequential`, `LineSequential`, `Relative`, and `Indexed` `fileio_abi` connectors and `DELETE FILE` backed by `MemoryVfs`.
+#[test]
+#[expect(
+    unsafe_code,
+    reason = "Exercises `coblang_rt_file_open`, `coblang_rt_file_close`, and `coblang_rt_file_delete_physical` over `MemoryVfs`."
+)]
+fn wasm_memory_vfs_fileio_abi_connectors_and_delete() {
+    use coblang_hir::HirFileOrganization;
+    use coblang_rt::fileio_abi::{
+        coblang_rt_file_close, coblang_rt_file_delete_physical, coblang_rt_file_open,
+    };
+
+    let _guard = lock_wasm_host_test();
+    coblang_rt_vfs_reset();
+    set_force_memory_vfs_mode(true);
+
+    let specs = [
+        encode_vfs_connector_spec(1, HirFileOrganization::Sequential, "vfs_m14_seq.dat"),
+        encode_vfs_connector_spec(2, HirFileOrganization::LineSequential, "vfs_m14_ls.txt"),
+        encode_vfs_connector_spec(3, HirFileOrganization::Relative, "vfs_m14_rel.dat"),
+        encode_vfs_connector_spec(4, HirFileOrganization::Indexed, "vfs_m15_idx.dat"),
+    ];
+    let mut st = *b"00";
+    for sb in &specs {
+        // SAFETY: `sb` and 2-byte `st` are valid local buffers.
+        unsafe {
+            let _ = coblang_rt_file_open(
+                sb.as_ptr(),
+                sb.len(),
+                ptr::null(),
+                0,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                st.as_mut_ptr(),
+                0,
+            );
+            assert_eq!(&st, b"00");
+            let _ = coblang_rt_file_close(sb.as_ptr(), sb.len(), 0, st.as_mut_ptr(), 0);
+            assert_eq!(&st, b"00");
+        }
+    }
+    if let Some(seq_sb) = specs.first() {
+        // SAFETY: Re-opens existing VFS sequential file in `Input` mode (`existed_before == true`), closes, and deletes it.
+        unsafe {
+            let _ = coblang_rt_file_open(
+                seq_sb.as_ptr(),
+                seq_sb.len(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                st.as_mut_ptr(),
+                0,
+            );
+            assert_eq!(&st, b"00");
+            let _ = coblang_rt_file_close(seq_sb.as_ptr(), seq_sb.len(), 0, st.as_mut_ptr(), 0);
+            let _ = coblang_rt_file_delete_physical(
+                seq_sb.as_ptr(),
+                seq_sb.len(),
+                ptr::null(),
+                0,
+                0,
+                st.as_mut_ptr(),
+                0,
+            );
+            assert_eq!(&st, b"00");
+        }
+    }
+
+    set_force_memory_vfs_mode(false);
+    coblang_rt_vfs_reset();
+}

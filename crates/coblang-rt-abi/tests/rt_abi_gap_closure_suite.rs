@@ -690,9 +690,9 @@ fn check_numeric_enabled_ec_branches(z3: &[u8], loc_tab: &[u8], loc_plain: &[u8]
 
 /// In-binary subprogram exercising `ANY NUMERIC` coercion caching (`-7`) and `sync_any_numeric_writebacks`.
 extern "C" fn any_numeric_callee() -> i32 {
-    let mut pkt0: [usize; 2] = [0, 0];
-    let mut pkt1: [usize; 2] = [1, 0];
-    let neg7 = (-7_isize).cast_unsigned();
+    let mut pkt0: [u64; 2] = [0, 0];
+    let mut pkt1: [u64; 2] = [1, 0];
+    let neg7 = (-7_i64).cast_unsigned();
     #[expect(
         unsafe_code,
         reason = "Invokes `-7` (`ANY NUMERIC`) control selector on `coblang_rt_get_call_param`."
@@ -761,16 +761,16 @@ extern "C" fn any_numeric_callee() -> i32 {
                 f.param_attrs.push(ScalarParamAttr::default());
             }
         });
-        let mut sz_plain: usize = 0;
+        let mut sz_plain: u64 = 0;
         let _ = coblang_rt_get_call_param(0, &raw mut sz_plain);
-        let mut sz_c_nonnull: usize = usize::MAX;
+        let mut sz_c_nonnull: u64 = u64::MAX;
         let _ = coblang_rt_get_call_param(0, &raw mut sz_c_nonnull);
-        let mut sz_c_oob: usize = usize::MAX;
+        let mut sz_c_oob: u64 = u64::MAX;
         let _ = coblang_rt_get_call_param(99, &raw mut sz_c_oob);
-        let mut sz_c_omit1: usize = usize::MAX;
+        let mut sz_c_omit1: u64 = u64::MAX;
         let p_omit1 = coblang_rt_get_call_param(2, &raw mut sz_c_omit1);
         assert!(p_omit1.is_null() && sz_c_omit1 == 1);
-        let mut sz_c_omit2: usize = usize::MAX;
+        let mut sz_c_omit2: u64 = u64::MAX;
         let p_omit2 = coblang_rt_get_call_param(2, &raw mut sz_c_omit2);
         assert!(p_omit2.is_null() && sz_c_omit2 == 1);
     }
@@ -789,19 +789,19 @@ fn lifecycle_live_symbols_any_numeric_and_signal_paths() {
     assert_eq!(lookup_live_symbol_name_by_addr(0, 4), None);
     assert_eq!(lookup_live_symbol_name_by_addr(0x1000, 0), None);
     // Root-frame `coblang_rt_get_call_param` with and without `want_c_strlen`:
-    // SAFETY: Stack `usize` slots are valid writable out-parameters.
+    // SAFETY: Stack `u64` slots are valid writable out-parameters.
     unsafe {
-        let mut root_sz_plain: usize = 0;
+        let mut root_sz_plain: u64 = 0;
         assert!(coblang_rt_get_call_param(0, &raw mut root_sz_plain).is_null());
         assert_eq!(root_sz_plain, 0);
-        let mut root_sz_any: usize = usize::MAX;
+        let mut root_sz_any: u64 = u64::MAX;
         assert!(!coblang_rt_get_call_param(0, &raw mut root_sz_any).is_null());
         assert_eq!(root_sz_any, 0);
     }
 
     let var_a = [b'1'; 4];
     let var_b = [b'2'; 4];
-    let addrs = [var_a.as_ptr().addr(), var_b.as_ptr().addr()];
+    let addrs = [var_a.as_ptr().addr() as u64, var_b.as_ptr().addr() as u64];
     let wire_b = concat!(
         "MOD_B\n",
         "FILLER\t\t0\t1\t0\t4\t-1\t\t16\t0\t0\t0\n",
@@ -810,21 +810,21 @@ fn lifecycle_live_symbols_any_numeric_and_signal_paths() {
         "B_FIELD\t\t0\t1\t0\t4\t-1\t\t16\t0\t0\t0\n",
     );
     let wire_a = "MOD_A\nA_FIELD\t\t0\t0\t0\t4\t-1\t\t16\t0\t0\t0\n";
-    let neg8 = (-8_isize).cast_unsigned();
+    let neg8 = (-8_i64).cast_unsigned();
     // SAFETY: `[wire_ptr, wire_len, addr_ptr, addr_cnt]` matches selector `-8`.
     unsafe {
-        let mut pkt_b = [
-            wire_b.as_ptr().addr(),
-            wire_b.len(),
-            addrs.as_ptr().addr(),
-            addrs.len(),
+        let mut pkt_b: [u64; 4] = [
+            wire_b.as_ptr().addr() as u64,
+            wire_b.len() as u64,
+            addrs.as_ptr().addr() as u64,
+            addrs.len() as u64,
         ];
         let _ = coblang_rt_get_call_param(neg8, pkt_b.as_mut_ptr());
-        let mut pkt_a = [
-            wire_a.as_ptr().addr(),
-            wire_a.len(),
-            addrs.as_ptr().addr(),
-            addrs.len(),
+        let mut pkt_a: [u64; 4] = [
+            wire_a.as_ptr().addr() as u64,
+            wire_a.len() as u64,
+            addrs.as_ptr().addr() as u64,
+            addrs.len() as u64,
         ];
         let _ = coblang_rt_get_call_param(neg8, pkt_a.as_mut_ptr());
     }
@@ -3054,13 +3054,13 @@ fn exercise_final_any_numeric_writeback_edges() {
     });
 
     // First `-7` call materializes `AnyNumericWriteback` at `buf_idx = 0`; second `-7` call hits cached `existing_buf`:
-    let mut pkt = [0_usize, 0_usize];
-    // SAFETY: `pkt` is a valid 2-`usize` control packet for selector `-7`.
+    let mut pkt = [0_u64, 0_u64];
+    // SAFETY: `pkt` is a valid 2-`u64` control packet for selector `-7`.
     unsafe {
-        let p1 = coblang_rt_get_call_param((-7_isize).cast_unsigned(), pkt.as_mut_ptr());
+        let p1 = coblang_rt_get_call_param((-7_i64).cast_unsigned(), pkt.as_mut_ptr());
         assert!(!p1.is_null());
         pkt = [0, 0];
-        let p2 = coblang_rt_get_call_param((-7_isize).cast_unsigned(), pkt.as_mut_ptr());
+        let p2 = coblang_rt_get_call_param((-7_i64).cast_unsigned(), pkt.as_mut_ptr());
         assert_eq!(p1, p2);
     }
 
@@ -3086,9 +3086,9 @@ fn exercise_final_any_numeric_writeback_edges() {
         }
     });
     pkt = [0, 0];
-    // SAFETY: `pkt` is a valid 2-`usize` control packet for selector `-7`.
+    // SAFETY: `pkt` is a valid 2-`u64` control packet for selector `-7`.
     unsafe {
-        let _ = coblang_rt_get_call_param((-7_isize).cast_unsigned(), pkt.as_mut_ptr());
+        let _ = coblang_rt_get_call_param((-7_i64).cast_unsigned(), pkt.as_mut_ptr());
     }
 
     with_c_abi_state(|st| {

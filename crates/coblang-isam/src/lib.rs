@@ -10,7 +10,7 @@ pub use btree::{
     FileOptionality, INTERNAL_PAYLOAD_CAPACITY, INTERNAL_UNDERFLOW_BYTES, IsamAccessMode, IsamFile,
     IsamOpenMode, LEAF_PAYLOAD_CAPACITY, LEAF_UNDERFLOW_BYTES, LeafEntry, LeafValue,
     MAX_INLINE_VALUE_BYTES, MemoryIoFactory, PageIoFactory, SeparatorKey, StartRelation,
-    cmp_key_seq,
+    VfsIoFactory, cmp_key_seq,
 };
 pub use page::{
     CleanPageCacheCapacity, CleanPageLruCache, CollatingId, CollatingSequence, DiskAccessPerm,
@@ -18,7 +18,7 @@ pub use page::{
     IsamSchema, KeyIndexId, KeyNumericOrdering, KeySegmentSpec, KeySpec, KeySuppression,
     MAGIC_BYTES, MAX_ALTERNATE_KEYS, MAX_KEY_BYTES, MAX_KEY_SEGMENTS, MAX_RECORD_BYTES, MemoryDisk,
     MemoryPageIo, OVERFLOW_CHUNK_CAPACITY, PAGE_PAYLOAD_BYTES, PAGE_SIZE, PageId, PageIo, PageKind,
-    Pager, RecordBounds, SlotIndex, build_framed_page, compute_page_crc32, crc32_bytes,
+    Pager, RecordBounds, SlotIndex, VfsPageIo, build_framed_page, compute_page_crc32, crc32_bytes,
     crc32_update, decode_free_page, decode_overflow_page, encode_free_page, encode_overflow_page,
     verify_any_page_frame, verify_page_frame,
 };

@@ -30,6 +30,8 @@ pub mod report_abi;
 pub mod screen_abi;
 /// Audited C-ABI entrypoints for Milestone M16 (`SORT`, `MERGE`, `RELEASE`, `RETURN`, and `SORT-RETURN`).
 pub mod sort_abi;
+/// WebAssembly and embedded host C-ABI staging hooks for `MemoryVfs`, virtual stdio, clock, and screen snapshots.
+pub mod wasm_host_abi;
 /// Audited C-ABI entrypoints for Milestone M20 (`XML`, `JSON`, special registers, and OO COBOL `INVOKE`).
 pub mod xml_json_oo_abi;
 
@@ -46,6 +48,7 @@ pub use cob_builtins_abi::{
     CBL_DELETE_DIR, CBL_DELETE_FILE, CBL_EQ, CBL_FLUSH_FILE, CBL_FREE_MEM, CBL_GET_CURRENT_DIR,
     CBL_IMP, CBL_NIMP, CBL_NOR, CBL_NOT, CBL_OC_NANOSLEEP, CBL_OPEN_FILE, CBL_OR, CBL_READ_FILE,
     CBL_RENAME_FILE, CBL_TOLOWER, CBL_TOUPPER, CBL_WRITE_FILE, CBL_XOR, SYSTEM,
+    ensure_all_runtime_builtins_registered, register_all_builtin_cbl_subroutines,
 };
 pub use cob_field_decimal_abi::{
     cob_add_int, cob_cmp, cob_cmp_int, cob_cmp_uint, cob_decimal_add, cob_decimal_clear,
@@ -80,7 +83,8 @@ pub use cob_lifecycle_abi::{
     cob_module_enter, cob_module_leave, cob_resolve, cob_set_location, cob_stop_run,
     coblang_rt_call_invoke, coblang_rt_cancel_by_slice, coblang_rt_copy_cli_arg,
     coblang_rt_current_narg, coblang_rt_get_call_param, coblang_rt_pop_call_frame,
-    coblang_rt_push_call_frame, coblang_rt_raw_copy, with_c_abi_state,
+    coblang_rt_push_call_frame, coblang_rt_raw_copy, coblang_rt_register_static_entry,
+    restore_static_tu_entries, with_c_abi_state,
 };
 pub use cob_types::{
     COB_DECIMAL_NAN, COB_FLAG_BINARY_SWAP, COB_FLAG_BLANK_ZERO, COB_FLAG_HAVE_SIGN,
@@ -163,6 +167,16 @@ pub use sort_abi::{
     coblang_rt_sort_drain_giving_connector, coblang_rt_sort_end, coblang_rt_sort_finish_input,
     coblang_rt_sort_pump_using_connector, coblang_rt_sort_release, coblang_rt_sort_return,
 };
+pub use wasm_host_abi::{
+    VirtualStderrWriter, VirtualStdinReader, VirtualStdoutWriter, WasmSystemCommandHookFn,
+    coblang_rt_vfs_mount_file, coblang_rt_vfs_read_file, coblang_rt_vfs_reset,
+    coblang_rt_vfs_unlink, coblang_rt_wasm_feed_stdin, coblang_rt_wasm_preinit,
+    coblang_rt_wasm_screen_snapshot_utf8, coblang_rt_wasm_set_unix_clock,
+    coblang_rt_wasm_take_stderr, coblang_rt_wasm_take_stdout, feed_virtual_stdin_bytes,
+    invoke_wasm_system_command, is_memory_vfs_mode_active, is_virtual_stdio_enabled,
+    pop_virtual_stdin_byte, register_wasm_system_command_hook, reset_virtual_stdio_buffers,
+    set_force_memory_vfs_mode, set_virtual_stdio_enabled,
+};
 
 /// Tracks whether [`cob_init`] is currently active for the running OS process (`false` before `cob_init` and after `cob_tidy`).
 static RUN_UNIT_INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -217,7 +231,15 @@ pub(crate) fn exit_process_flushing_coverage(code: i32) -> ! {
             let _ = __llvm_profile_write_file();
         }
     }
-    std::process::exit(code)
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    {
+        with_c_abi_state(|st| st.last_exit_code = code);
+        std::process::abort()
+    }
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    {
+        std::process::exit(code)
+    }
 }
 
 /// Returns `true` when `-fimplicit-init` automatic initialization on C-to-COBOL entry is enabled.
@@ -314,6 +336,7 @@ pub unsafe extern "C" fn cob_init(arg_count: i32, arg_values: *const *const c_ch
             let _ = signal(13, 0);
         }
     }
+    ensure_all_runtime_builtins_registered();
     with_c_abi_state(CAbiRuntimeState::reset);
     with_global_runtime(|rt| rt.initialize(parsed_args));
     set_run_unit_initialized(true);
@@ -550,17 +573,32 @@ pub unsafe extern "C" fn coblang_rt_display(
     scales: *const i16,
     count: usize,
 ) -> i32 {
-    let mut out = io::stdout();
-    let mut err = io::stderr();
-    // SAFETY: Forwarded directly from caller's `coblang_rt_display` preconditions.
-    let res = unsafe {
-        validate_and_write_display(
-            device,
-            advancing,
-            (ptrs, lens, kinds, scales, count),
-            &mut out,
-            &mut err,
-        )
+    let res = if is_virtual_stdio_enabled() {
+        let mut v_out = VirtualStdoutWriter;
+        let mut v_err = VirtualStderrWriter;
+        // SAFETY: Forwarded directly from caller's `coblang_rt_display` preconditions.
+        unsafe {
+            validate_and_write_display(
+                device,
+                advancing,
+                (ptrs, lens, kinds, scales, count),
+                &mut v_out,
+                &mut v_err,
+            )
+        }
+    } else {
+        let mut out = io::stdout();
+        let mut err = io::stderr();
+        // SAFETY: Forwarded directly from caller's `coblang_rt_display` preconditions.
+        unsafe {
+            validate_and_write_display(
+                device,
+                advancing,
+                (ptrs, lens, kinds, scales, count),
+                &mut out,
+                &mut err,
+            )
+        }
     };
     if res.is_ok() { 0 } else { -1 }
 }
@@ -657,6 +695,7 @@ pub unsafe extern "C" fn coblang_rt_call_dynamic(
     if out_rc.is_null() {
         return -1;
     }
+    ensure_all_runtime_builtins_registered();
     let raw_bytes: &[u8] = if name_len == 0 {
         &[]
     } else if name_ptr.is_null() {

@@ -195,7 +195,7 @@ pub fn discover_msvc_environment(
     let arch_sub = match arch {
         TargetArch::X86_64 => "x64",
         TargetArch::Aarch64 => "arm64",
-        TargetArch::Other => {
+        TargetArch::Wasm32 | TargetArch::Wasm64 | TargetArch::Other => {
             return Err(CoblangError::MsvcToolchainDiscovery {
                 component: "arch",
                 reason: String::from(

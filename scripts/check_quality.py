@@ -226,10 +226,7 @@ def _configure_target_disk_fallbacks(
         and default_tgt.is_dir()
     ):
         tmp_probe = pathlib.Path(env.get("TMPDIR", "/tmp"))
-        if (
-            tmp_probe.is_dir()
-            and shutil.disk_usage(tmp_probe).free < 4 * 1024 * 1024 * 1024
-        ):
+        if tmp_probe.is_dir() and shutil.disk_usage(tmp_probe).free < 512 * 1024 * 1024:
             alt_tmp = default_tgt / "tmp"
             alt_tmp.mkdir(parents=True, exist_ok=True)
             env["TMPDIR"] = str(alt_tmp)
@@ -459,11 +456,13 @@ def verify_python_self_tests(repo_root: pathlib.Path) -> list[str]:
     scripts_with_self_tests = (
         repo_root / "benchmarks" / "run_benchmarks.py",
         repo_root / "scripts" / "build_pgo.py",
+        repo_root / "scripts" / "build_wasm_sysroot.py",
         repo_root / "scripts" / "fetch_upstream_tests.py",
         repo_root / "scripts" / "ci" / "provision_gcobol_linux.py",
         repo_root / "scripts" / "ci" / "provision_gnucobol_windows.py",
         repo_root / "scripts" / "ci" / "provision_hyperfine_windows.py",
         repo_root / "scripts" / "ci" / "provision_llvm_mlir_msvc.py",
+        repo_root / "scripts" / "ci" / "provision_wasm_toolchain.py",
         repo_root / "scripts" / "ci" / "render_github_release_body.py",
         repo_root / "scripts" / "ci" / "package_release_sdk.py",
     )

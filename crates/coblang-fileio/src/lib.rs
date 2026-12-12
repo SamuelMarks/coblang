@@ -22,6 +22,8 @@ pub mod storage;
 pub mod types;
 /// Pure-Rust virtual-memory heap file engine (`CBL_OPEN_VFILE`, `CBL_WRITE_VFILE`, `CBL_READ_VFILE`, `CBL_CLOSE_VFILE`).
 pub mod vfile;
+/// Thread-safe 4096-byte paged in-memory virtual file system (`VirtualFsBackend`, `MemoryVfs`) for WebAssembly.
+pub mod vfs;
 
 pub use assign::{
     AssignPrefixPolicy, AssignResolutionConfig, AssignResolutionOrigin, AssignSource, EnvLookup,
@@ -75,4 +77,8 @@ pub use types::{
 pub use vfile::{
     MAX_VFILE_BYTES, MAX_VFILE_HEAPS, VFILE_HEAP_OUT_OF_BOUNDS, VFILE_MAX_HEAPS_EXCEEDED, VFILE_OK,
     VFILE_OUT_OF_DATA_RANGE, VfileOpenResult, VirtualFileRegistry,
+};
+pub use vfs::{
+    MemoryVfs, MemoryVfsStream, VFS_PAGE_BYTES, VirtualFsBackend, global_memory_vfs,
+    normalize_vfs_path,
 };

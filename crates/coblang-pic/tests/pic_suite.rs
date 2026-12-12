@@ -2162,3 +2162,37 @@ fn chunked_32_byte_inspect_count_and_replace_coverage() {
     );
     assert_eq!(data.first().copied(), Some(b'*'));
 }
+
+/// Verifies 16-byte (`WASM simd128`) chunked `INSPECT`, ASCII case-folding, and uniform-byte helpers
+/// across sub-chunk, exact-chunk, and multi-chunk-plus-remainder buffers.
+#[test]
+fn chunked_16_byte_simd128_inspect_case_and_uniform_helpers() {
+    use coblang_pic::{
+        count_byte_chunked_16, is_all_byte_16, lowercase_ascii_in_place_16,
+        replace_byte_chunked_16, uppercase_ascii_in_place_16,
+    };
+
+    let mut sample = b"abCD12!@efGH34#$ijKL56%^mnOP78&*qrST9".to_vec();
+    assert_eq!(sample.len(), 37);
+    uppercase_ascii_in_place_16(&mut sample);
+    assert_eq!(&sample, b"ABCD12!@EFGH34#$IJKL56%^MNOP78&*QRST9");
+    lowercase_ascii_in_place_16(&mut sample);
+    assert_eq!(&sample, b"abcd12!@efgh34#$ijkl56%^mnop78&*qrst9");
+
+    replace_byte_chunked_16(&mut sample, b'a', b'Z');
+    replace_byte_chunked_16(&mut sample, b'9', b'Z');
+    assert_eq!(count_byte_chunked_16(&sample, b'Z'), 2);
+    assert_eq!(count_byte_chunked_16(&sample, b'?'), 0);
+
+    let spaces_37 = vec![b' '; 37];
+    assert!(is_all_byte_16(&[], b' '));
+    assert!(is_all_byte_16(b"     ", b' '));
+    assert!(is_all_byte_16(&spaces_37, b' '));
+    for bad_idx in [0_usize, 15, 16, 31, 32, 36] {
+        let mut mutated = spaces_37.clone();
+        if let Some(slot) = mutated.get_mut(bad_idx) {
+            *slot = b'X';
+        }
+        assert!(!is_all_byte_16(&mutated, b' '));
+    }
+}

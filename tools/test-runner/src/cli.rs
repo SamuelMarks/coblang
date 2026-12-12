@@ -12,7 +12,9 @@ use coblang_common::{
 };
 
 use crate::capabilities::HostCapabilities;
-use crate::engine::{CompilerBackend, RunnerConfig, SandboxRetention, execute_suite_parallel};
+use crate::engine::{
+    CompilerBackend, RunnerConfig, SandboxRetention, WasmRunnerMode, execute_suite_parallel,
+};
 use crate::matcher::DiagnosticMessagePolicy;
 use crate::ratchet::{
     decode_expectations, emit_lit_wrappers, encode_expectations, render_summary_json,
@@ -84,6 +86,12 @@ pub enum RunnerCommand {
         jobs: usize,
         /// Optional test ID and feature-tag filter.
         filter: ManifestFilter,
+        /// Optional cross-compilation target triple (`--target <triple>`).
+        target_triple: Option<String>,
+        /// WebAssembly execution runtime mode (`--wasm-runner <auto|wasmtime>`).
+        wasm_runner: WasmRunnerMode,
+        /// Optional explicit `--wasm-sysroot` directory forwarded to the compiler driver.
+        wasm_sysroot: Option<PathBuf>,
     },
     /// Execute a single test by ID from a bundle (used by `llvm-lit`).
     RunOne {
@@ -91,6 +99,12 @@ pub enum RunnerCommand {
         bundle: PathBuf,
         /// Canonical test identifier to execute.
         test_id: String,
+        /// Optional cross-compilation target triple (`--target <triple>`).
+        target_triple: Option<String>,
+        /// WebAssembly execution runtime mode (`--wasm-runner <auto|wasmtime>`).
+        wasm_runner: WasmRunnerMode,
+        /// Optional explicit `--wasm-sysroot` directory forwarded to the compiler driver.
+        wasm_sysroot: Option<PathBuf>,
     },
     /// Execute bounds-checked or full-tree bundles and print the Markdown/JSON conformance scoreboard.
     Summary {
@@ -100,10 +114,18 @@ pub enum RunnerCommand {
         output: Option<PathBuf>,
         /// Optional output JSON file path.
         json_output: Option<PathBuf>,
+        /// Optional path where a fresh baseline snapshot should also be written.
+        write_baseline: Option<PathBuf>,
         /// Worker thread count.
         jobs: usize,
         /// Optional test ID and feature-tag filter.
         filter: ManifestFilter,
+        /// Optional cross-compilation target triple (`--target <triple>`).
+        target_triple: Option<String>,
+        /// WebAssembly execution runtime mode (`--wasm-runner <auto|wasmtime>`).
+        wasm_runner: WasmRunnerMode,
+        /// Optional explicit `--wasm-sysroot` directory forwarded to the compiler driver.
+        wasm_sysroot: Option<PathBuf>,
     },
     /// Emit `llvm-lit` `.lit.test` wrapper files for a bundle.
     EmitLit {
@@ -167,6 +189,9 @@ fn parse_run_subcommand(args: &[String]) -> Result<RunnerCommand> {
     let mut oracle = None;
     let mut jobs = 8_usize;
     let mut filter = ManifestFilter::default();
+    let mut target_triple = None;
+    let mut wasm_runner = WasmRunnerMode::Auto;
+    let mut wasm_sysroot = None;
 
     let mut i = 0;
     while let Some(arg) = args.get(i).map(String::as_str) {
@@ -209,10 +234,29 @@ fn parse_run_subcommand(args: &[String]) -> Result<RunnerCommand> {
                     message: format!("invalid --jobs count `{raw}`"),
                 })?;
             }
+            "--target" => {
+                i += 1;
+                target_triple = Some(req_arg(args, i, "--target")?);
+            }
+            "--wasm-runner" => {
+                i += 1;
+                wasm_runner = WasmRunnerMode::parse_cli_value(&req_arg(args, i, "--wasm-runner")?)?;
+            }
+            "--wasm-sysroot" => {
+                i += 1;
+                wasm_sysroot = Some(PathBuf::from(req_arg(args, i, "--wasm-sysroot")?));
+            }
             flag => {
-                return Err(CoblangError::InvalidCli {
-                    message: format!("unknown run option `{flag}`"),
-                });
+                if !try_parse_attached_target_flag(
+                    flag,
+                    &mut target_triple,
+                    &mut wasm_runner,
+                    &mut wasm_sysroot,
+                )? {
+                    return Err(CoblangError::InvalidCli {
+                        message: format!("unknown run option `{flag}`"),
+                    });
+                }
             }
         }
         i += 1;
@@ -230,7 +274,55 @@ fn parse_run_subcommand(args: &[String]) -> Result<RunnerCommand> {
         oracle,
         jobs,
         filter,
+        target_triple,
+        wasm_runner,
+        wasm_sysroot,
     })
+}
+
+/// Parses attached `--target=<v>`, `--wasm-runner=<v>`, and `--wasm-sysroot=<v>` CLI tokens.
+///
+/// # Arguments
+///
+/// * `flag` - Raw CLI flag token.
+/// * `target_triple` - Destination cross-target triple slot.
+/// * `wasm_runner` - Destination [`WasmRunnerMode`] slot.
+/// * `wasm_sysroot` - Destination `--wasm-sysroot` path slot.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidCli`] if an attached value is empty or invalid.
+fn try_parse_attached_target_flag(
+    flag: &str,
+    target_triple: &mut Option<String>,
+    wasm_runner: &mut WasmRunnerMode,
+    wasm_sysroot: &mut Option<PathBuf>,
+) -> Result<bool> {
+    if let Some(val) = flag.strip_prefix("--target=") {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return Err(CoblangError::InvalidCli {
+                message: String::from("empty value in `--target=`"),
+            });
+        }
+        *target_triple = Some(String::from(trimmed));
+        return Ok(true);
+    }
+    if let Some(val) = flag.strip_prefix("--wasm-runner=") {
+        *wasm_runner = WasmRunnerMode::parse_cli_value(val)?;
+        return Ok(true);
+    }
+    if let Some(val) = flag.strip_prefix("--wasm-sysroot=") {
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return Err(CoblangError::InvalidCli {
+                message: String::from("empty value in `--wasm-sysroot=`"),
+            });
+        }
+        *wasm_sysroot = Some(PathBuf::from(trimmed));
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Parses `coblang-test run-one --bundle <path> --id <id>`.
@@ -245,6 +337,9 @@ fn parse_run_subcommand(args: &[String]) -> Result<RunnerCommand> {
 fn parse_run_one_subcommand(args: &[String]) -> Result<RunnerCommand> {
     let mut bundle = None;
     let mut test_id = None;
+    let mut target_triple = None;
+    let mut wasm_runner = WasmRunnerMode::Auto;
+    let mut wasm_sysroot = None;
     let mut i = 0;
     while let Some(arg) = args.get(i).map(String::as_str) {
         match arg {
@@ -256,10 +351,29 @@ fn parse_run_one_subcommand(args: &[String]) -> Result<RunnerCommand> {
                 i += 1;
                 test_id = Some(req_arg(args, i, "--id")?);
             }
+            "--target" => {
+                i += 1;
+                target_triple = Some(req_arg(args, i, "--target")?);
+            }
+            "--wasm-runner" => {
+                i += 1;
+                wasm_runner = WasmRunnerMode::parse_cli_value(&req_arg(args, i, "--wasm-runner")?)?;
+            }
+            "--wasm-sysroot" => {
+                i += 1;
+                wasm_sysroot = Some(PathBuf::from(req_arg(args, i, "--wasm-sysroot")?));
+            }
             flag => {
-                return Err(CoblangError::InvalidCli {
-                    message: format!("unknown run-one option `{flag}`"),
-                });
+                if !try_parse_attached_target_flag(
+                    flag,
+                    &mut target_triple,
+                    &mut wasm_runner,
+                    &mut wasm_sysroot,
+                )? {
+                    return Err(CoblangError::InvalidCli {
+                        message: format!("unknown run-one option `{flag}`"),
+                    });
+                }
             }
         }
         i += 1;
@@ -269,7 +383,13 @@ fn parse_run_one_subcommand(args: &[String]) -> Result<RunnerCommand> {
             message: String::from("run-one requires both --bundle and --id"),
         });
     };
-    Ok(RunnerCommand::RunOne { bundle, test_id })
+    Ok(RunnerCommand::RunOne {
+        bundle,
+        test_id,
+        target_triple,
+        wasm_runner,
+        wasm_sysroot,
+    })
 }
 
 /// Parses `coblang-test summary --bundle <path>... [--output <md>] [--jobs <n>]`.
@@ -285,8 +405,12 @@ fn parse_summary_subcommand(args: &[String]) -> Result<RunnerCommand> {
     let mut bundles = Vec::new();
     let mut output = None;
     let mut json_output = None;
+    let mut write_baseline = None;
     let mut jobs = 8_usize;
     let mut filter = ManifestFilter::default();
+    let mut target_triple = None;
+    let mut wasm_runner = WasmRunnerMode::Auto;
+    let mut wasm_sysroot = None;
     let mut i = 0;
     while let Some(arg) = args.get(i).map(String::as_str) {
         match arg {
@@ -307,6 +431,10 @@ fn parse_summary_subcommand(args: &[String]) -> Result<RunnerCommand> {
                 i += 1;
                 json_output = Some(PathBuf::from(req_arg(args, i, "--json")?));
             }
+            "--write-baseline" => {
+                i += 1;
+                write_baseline = Some(PathBuf::from(req_arg(args, i, "--write-baseline")?));
+            }
             "--filter" => {
                 i += 1;
                 filter.id_substring = Some(req_arg(args, i, "--filter")?);
@@ -323,10 +451,29 @@ fn parse_summary_subcommand(args: &[String]) -> Result<RunnerCommand> {
                     message: format!("invalid --jobs count `{raw}`"),
                 })?;
             }
+            "--target" => {
+                i += 1;
+                target_triple = Some(req_arg(args, i, "--target")?);
+            }
+            "--wasm-runner" => {
+                i += 1;
+                wasm_runner = WasmRunnerMode::parse_cli_value(&req_arg(args, i, "--wasm-runner")?)?;
+            }
+            "--wasm-sysroot" => {
+                i += 1;
+                wasm_sysroot = Some(PathBuf::from(req_arg(args, i, "--wasm-sysroot")?));
+            }
             flag => {
-                return Err(CoblangError::InvalidCli {
-                    message: format!("unknown summary option `{flag}`"),
-                });
+                if !try_parse_attached_target_flag(
+                    flag,
+                    &mut target_triple,
+                    &mut wasm_runner,
+                    &mut wasm_sysroot,
+                )? {
+                    return Err(CoblangError::InvalidCli {
+                        message: format!("unknown summary option `{flag}`"),
+                    });
+                }
             }
         }
         i += 1;
@@ -340,8 +487,12 @@ fn parse_summary_subcommand(args: &[String]) -> Result<RunnerCommand> {
         bundles,
         output,
         json_output,
+        write_baseline,
         jobs,
         filter,
+        target_triple,
+        wasm_runner,
+        wasm_sysroot,
     })
 }
 
@@ -637,15 +788,18 @@ fn dispatch_command<W: Write>(
             oracle,
             jobs,
             filter,
+            target_triple,
+            wasm_runner,
+            wasm_sysroot,
         } => {
-            let cfg = RunnerConfig {
-                backend: resolve_oracle_backend(oracle.as_deref())?,
-                sandbox_root: sandbox_root.to_path_buf(),
-                sandbox_retention: SandboxRetention::CleanAlways,
-                c_compiler: crate::process::default_host_c_compiler(),
-                capabilities: HostCapabilities::detect_host(),
+            let cfg = build_cli_runner_config(
+                sandbox_root,
+                oracle.as_deref(),
+                target_triple.as_deref(),
+                wasm_runner,
+                wasm_sysroot,
                 jobs,
-            };
+            )?;
             let records = execute_bundles_streaming(&bundles, &filter, &cfg)?;
             if let Some(base_path) = &write_baseline {
                 let snap = snapshot_expectations(&records);
@@ -661,52 +815,50 @@ fn dispatch_command<W: Write>(
             let _ = write!(stdout, "Executed {} test(s).{LF}", records.len());
             Ok(())
         }
-        RunnerCommand::RunOne { bundle, test_id } => {
-            let manifests = load_single_bundle(&bundle)?;
-            let selected: Vec<TestManifest> =
-                manifests.into_iter().filter(|m| m.id == test_id).collect();
-            if selected.is_empty() {
-                return Err(CoblangError::RunnerExecution {
-                    test_id,
-                    message: String::from("test ID not found in bundle"),
-                });
-            }
-            let cfg = RunnerConfig {
-                backend: CompilerBackend::InProcessCompiler,
-                sandbox_root: sandbox_root.to_path_buf(),
-                sandbox_retention: SandboxRetention::CleanAlways,
-                c_compiler: crate::process::default_host_c_compiler(),
-                capabilities: HostCapabilities::detect_host(),
-                jobs: 1,
-            };
-            let records = execute_suite_parallel(&selected, &cfg)?;
-            verify_ratchet(&records, None)
+        RunnerCommand::RunOne {
+            bundle,
+            test_id,
+            target_triple,
+            wasm_runner,
+            wasm_sysroot,
+        } => {
+            let cfg = build_cli_runner_config(
+                sandbox_root,
+                None,
+                target_triple.as_deref(),
+                wasm_runner,
+                wasm_sysroot,
+                1,
+            )?;
+            dispatch_run_one(&bundle, test_id, &cfg)
         }
         RunnerCommand::Summary {
             bundles,
             output,
             json_output,
+            write_baseline,
             jobs,
             filter,
+            target_triple,
+            wasm_runner,
+            wasm_sysroot,
         } => {
-            let cfg = RunnerConfig {
-                backend: CompilerBackend::InProcessCompiler,
-                sandbox_root: sandbox_root.to_path_buf(),
-                sandbox_retention: SandboxRetention::CleanAlways,
-                c_compiler: crate::process::default_host_c_compiler(),
-                capabilities: HostCapabilities::detect_host(),
+            let cfg = build_cli_runner_config(
+                sandbox_root,
+                None,
+                target_triple.as_deref(),
+                wasm_runner,
+                wasm_sysroot,
                 jobs,
-            };
+            )?;
             let records = execute_bundles_streaming(&bundles, &filter, &cfg)?;
-            let md = render_summary_markdown(&records);
-            if let Some(path) = output {
-                std::fs::write(path, &md)?;
-            }
-            if let Some(jpath) = json_output {
-                std::fs::write(jpath, render_summary_json(&records))?;
-            }
-            let _ = write!(stdout, "{md}");
-            Ok(())
+            persist_summary_outputs(
+                &records,
+                output.as_deref(),
+                json_output.as_deref(),
+                write_baseline.as_deref(),
+                stdout,
+            )
         }
         RunnerCommand::EmitLit { bundle, out_dir } => {
             let manifests = load_single_bundle(&bundle)?;
@@ -716,6 +868,131 @@ fn dispatch_command<W: Write>(
         }
         RunnerCommand::Benchmark(bench_cmd) => dispatch_benchmark_subcommand(bench_cmd, stdout),
     }
+}
+
+/// Writes Markdown, JSON, and optional baseline TOML outputs for `RunnerCommand::Summary`.
+///
+/// # Arguments
+///
+/// * `records` - Executed test records.
+/// * `output` - Optional Markdown output path.
+/// * `json_output` - Optional JSON output path.
+/// * `write_baseline` - Optional baseline `.toml` snapshot path.
+/// * `stdout` - Output stream receiving the rendered Markdown scoreboard.
+///
+/// # Errors
+///
+/// Propagates file write errors.
+fn persist_summary_outputs<W: Write>(
+    records: &[crate::engine::TestExecutionRecord],
+    output: Option<&Path>,
+    json_output: Option<&Path>,
+    write_baseline: Option<&Path>,
+    stdout: &mut W,
+) -> Result<()> {
+    if let Some(base_path) = write_baseline {
+        let snap = snapshot_expectations(records);
+        std::fs::write(base_path, encode_expectations(&snap))?;
+    }
+    let md = render_summary_markdown(records);
+    if let Some(path) = output {
+        std::fs::write(path, &md)?;
+    }
+    if let Some(jpath) = json_output {
+        std::fs::write(jpath, render_summary_json(records))?;
+    }
+    let _ = write!(stdout, "{md}");
+    Ok(())
+}
+
+/// Executes a single test ID from `bundle` under `cfg` and verifies its ratchet status.
+///
+/// # Arguments
+///
+/// * `bundle` - Manifest bundle file path.
+/// * `test_id` - Canonical test identifier.
+/// * `cfg` - Active [`RunnerConfig`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::RunnerExecution`] if `test_id` is absent or ratchet verification fails.
+fn dispatch_run_one(bundle: &Path, test_id: String, cfg: &RunnerConfig) -> Result<()> {
+    let manifests = load_single_bundle(bundle)?;
+    let selected: Vec<TestManifest> = manifests.into_iter().filter(|m| m.id == test_id).collect();
+    if selected.is_empty() {
+        return Err(CoblangError::RunnerExecution {
+            test_id,
+            message: String::from("test ID not found in bundle"),
+        });
+    }
+    let records = execute_suite_parallel(&selected, cfg)?;
+    verify_ratchet(&records, None)
+}
+
+/// Builds a [`RunnerConfig`] from CLI subcommand target/oracle/parallelism options.
+///
+/// # Arguments
+///
+/// * `sandbox_root` - Sandbox base directory.
+/// * `oracle` - Optional external oracle (`"cobc"` or `"gcobol"`).
+/// * `target_triple` - Optional cross-compilation target triple.
+/// * `wasm_runner` - Selected [`WasmRunnerMode`].
+/// * `wasm_sysroot` - Optional `--wasm-sysroot` directory.
+/// * `jobs` - Worker thread count.
+///
+/// # Errors
+///
+/// Propagates backend resolution errors from [`resolve_runner_backend`].
+fn build_cli_runner_config(
+    sandbox_root: &Path,
+    oracle: Option<&str>,
+    target_triple: Option<&str>,
+    wasm_runner: WasmRunnerMode,
+    wasm_sysroot: Option<PathBuf>,
+    jobs: usize,
+) -> Result<RunnerConfig> {
+    let backend = resolve_runner_backend(oracle, target_triple, wasm_runner, wasm_sysroot)?;
+    Ok(RunnerConfig {
+        backend,
+        sandbox_root: sandbox_root.to_path_buf(),
+        sandbox_retention: SandboxRetention::CleanAlways,
+        c_compiler: crate::process::default_host_c_compiler(),
+        capabilities: HostCapabilities::detect_for_target(target_triple),
+        jobs,
+    })
+}
+
+/// Resolves `--oracle` or `--target` into the active [`CompilerBackend`].
+///
+/// # Arguments
+///
+/// * `oracle` - Optional external oracle (`"cobc"` or `"gcobol"`).
+/// * `target_triple` - Optional cross-target triple (`"wasm32-wasip1"`, etc.).
+/// * `wasm_runner` - Selected [`WasmRunnerMode`].
+/// * `wasm_sysroot` - Optional `--wasm-sysroot` path.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::InvalidCli`] if `--oracle` and `--target` are both specified or `oracle` is unknown.
+pub fn resolve_runner_backend(
+    oracle: Option<&str>,
+    target_triple: Option<&str>,
+    wasm_runner: WasmRunnerMode,
+    wasm_sysroot: Option<PathBuf>,
+) -> Result<CompilerBackend> {
+    if oracle.is_some() && target_triple.is_some() {
+        return Err(CoblangError::InvalidCli {
+            message: String::from("cannot combine `--oracle` with `--target`"),
+        });
+    }
+    if let Some(triple) = target_triple {
+        return Ok(CompilerBackend::InProcessCrossTarget {
+            target_triple: String::from(triple),
+            wasm_runner,
+            wasm_sysroot,
+        });
+    }
+    resolve_oracle_backend(oracle)
 }
 
 /// Dispatches `coblang-test benchmark` to [`coblang_bench_runner`].

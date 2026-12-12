@@ -96,9 +96,9 @@ Containerfile    text eol=lf
 # and vendored so GitHub Linguist reports compiler/tooling language accurately.
 *.bundle                            text eol=lf linguist-generated=true
 tests/ported/**                     linguist-vendored=true
-tests/expectations/baseline.toml    text eol=lf linguist-generated=true
-tests/expectations/SCOREBOARD.json  text eol=lf linguist-generated=true
-tests/expectations/SCOREBOARD.md    text eol=lf linguist-generated=true
+tests/expectations/baseline*.toml    text eol=lf linguist-generated=true
+tests/expectations/SCOREBOARD*.json  text eol=lf linguist-generated=true
+tests/expectations/SCOREBOARD*.md    text eol=lf linguist-generated=true
 *_TODO_PLAN.md                      text eol=lf diff=markdown linguist-documentation=true
 TODO_PLAN.md                        text eol=lf diff=markdown linguist-documentation=true
 PLAN.md                             text eol=lf diff=markdown linguist-documentation=true
