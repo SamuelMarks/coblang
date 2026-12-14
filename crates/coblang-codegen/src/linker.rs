@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use coblang_common::{
-    CoblangError, LinkerFlavor, OptimizationLevel, Result, RuntimeLinkStrategy, StackReserveBytes,
-    TargetArch,
+    CoblangError, LinkerFlavor, LtoMode, OptimizationLevel, Result, RuntimeLinkStrategy,
+    SanitizerSet, StackReserveBytes, TargetArch,
 };
 
 /// Candidate filenames identifying a built `coblang_rt` runtime directory on Unix and Windows MSVC.
@@ -74,6 +74,59 @@ impl LinkerInvocationSpec {
         }
         args.push(String::from("-o"));
         args.push(self.output_path.to_string_lossy().into_owned());
+        args
+    }
+}
+
+/// Cross-compilation, LTO, and sanitizer extension wrapper around [`LinkerInvocationSpec`] for Unix/ELF/Mach-O targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnixLinkerSpec {
+    /// Core Unix linker inputs, runtime paths, and output specification.
+    pub base: LinkerInvocationSpec,
+    /// Optional explicit target triple (`--target=s390x-unknown-linux-gnu`, `--target=riscv64gc-unknown-linux-gnu`, etc.).
+    pub target_triple: Option<String>,
+    /// Optional cross-compilation sysroot directory (`--sysroot=<dir>`).
+    pub sysroot: Option<PathBuf>,
+    /// Optional explicit linker driver (`-fuse-ld=lld`).
+    pub fuse_ld: Option<String>,
+    /// Active runtime sanitizer set (`-fsanitize=address,undefined`).
+    pub sanitizers: SanitizerSet,
+    /// Active link-time optimization mode (`-flto=thin` / `-flto`).
+    pub lto_mode: LtoMode,
+}
+
+impl UnixLinkerSpec {
+    /// Builds the complete command-line argument vector for cross-target / LTO / sanitized Unix linking.
+    #[must_use]
+    pub fn build_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if let Some(triple) = &self.target_triple {
+            args.push(format!("--target={triple}"));
+        }
+        if let Some(sysroot) = &self.sysroot {
+            args.push(format!("--sysroot={}", sysroot.display()));
+        }
+        if let Some(ld) = &self.fuse_ld {
+            args.push(format!("-fuse-ld={ld}"));
+        }
+        match self.lto_mode {
+            LtoMode::Disabled => {}
+            LtoMode::Thin => args.push(String::from("-flto=thin")),
+            LtoMode::Fat => args.push(String::from("-flto")),
+        }
+        let has_asan = self
+            .sanitizers
+            .contains(coblang_common::SanitizerKind::Address);
+        let has_ubsan = self
+            .sanitizers
+            .contains(coblang_common::SanitizerKind::Undefined);
+        match (has_asan, has_ubsan) {
+            (true, true) => args.push(String::from("-fsanitize=address,undefined")),
+            (true, false) => args.push(String::from("-fsanitize=address")),
+            (false, true) => args.push(String::from("-fsanitize=undefined")),
+            (false, false) => {}
+        }
+        args.extend(self.base.build_args());
         args
     }
 }
@@ -382,21 +435,31 @@ pub fn resolve_output_path(
 /// # Errors
 ///
 /// Returns [`CoblangError::LinkerInvocation`] if spawning `spec.linker_bin` fails or exits non-zero.
-pub fn invoke_system_linker(spec: &LinkerInvocationSpec) -> Result<()> {
-    let _ = std::fs::remove_file(&spec.output_path);
-    let args = spec.build_args();
-    let output = Command::new(&spec.linker_bin)
-        .args(&args)
+/// Spawns `linker_bin` with `args` producing `output_path` (ad-hoc codesigning on macOS).
+///
+/// # Arguments
+///
+/// * `linker_bin` - Linker driver executable (`"cc"` or `"clang"`).
+/// * `args` - Complete linker command-line arguments.
+/// * `output_path` - Linked binary or shared module path.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::LinkerInvocation`] if spawning `linker_bin` fails or exits non-zero.
+fn run_unix_cc_driver(linker_bin: &str, args: &[String], output_path: &Path) -> Result<()> {
+    let _ = std::fs::remove_file(output_path);
+    let output = Command::new(linker_bin)
+        .args(args)
         .output()
         .map_err(|err| CoblangError::LinkerInvocation {
-            linker_bin: spec.linker_bin.clone(),
+            linker_bin: String::from(linker_bin),
             exit_code: None,
             stderr: err.to_string(),
         })?;
 
     if !output.status.success() {
         return Err(CoblangError::LinkerInvocation {
-            linker_bin: spec.linker_bin.clone(),
+            linker_bin: String::from(linker_bin),
             exit_code: output.status.code(),
             stderr: format_combined_command_error(&output.stdout, &output.stderr),
         });
@@ -405,10 +468,40 @@ pub fn invoke_system_linker(spec: &LinkerInvocationSpec) -> Result<()> {
     {
         let _ = Command::new("codesign")
             .args(["-f", "-s", "-"])
-            .arg(&spec.output_path)
+            .arg(output_path)
             .output();
     }
     Ok(())
+}
+
+/// Executes a [`LinkerInvocationSpec`], mapping spawn or non-zero exit errors to [`CoblangError::LinkerInvocation`].
+///
+/// # Arguments
+///
+/// * `spec` - Complete [`LinkerInvocationSpec`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::LinkerInvocation`] if spawning `spec.linker_bin` fails or exits non-zero.
+pub fn invoke_system_linker(spec: &LinkerInvocationSpec) -> Result<()> {
+    run_unix_cc_driver(&spec.linker_bin, &spec.build_args(), &spec.output_path)
+}
+
+/// Executes a cross-target / LTO / sanitized [`UnixLinkerSpec`], mapping errors to [`CoblangError::LinkerInvocation`].
+///
+/// # Arguments
+///
+/// * `spec` - Complete [`UnixLinkerSpec`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError::LinkerInvocation`] if spawning `spec.base.linker_bin` fails or exits non-zero.
+pub fn invoke_unix_linker(spec: &UnixLinkerSpec) -> Result<()> {
+    run_unix_cc_driver(
+        &spec.base.linker_bin,
+        &spec.build_args(),
+        &spec.base.output_path,
+    )
 }
 
 /// Executes an [`MsvcLinkerSpec`] (`lld-link.exe` or `link.exe`), preserving combined `stdout + stderr` on failure.

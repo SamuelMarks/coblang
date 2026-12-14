@@ -2269,9 +2269,9 @@ fn m10_datetime_and_override_parser_coverage() {
 
     assert_eq!(AcceptFlowOutcome::Succeeded.to_abi_code(), 0);
     assert_eq!(AcceptFlowOutcome::Exception.to_abi_code(), 1);
-    for code in 0..=14 {
+    for code in 0..=15 {
         let src = RuntimeAcceptSource::from_abi_code(code);
-        let expected = if code <= 13 { code } else { 0 };
+        let expected = if code <= 14 { code } else { 0 };
         assert_eq!(src.to_abi_code(), expected);
     }
     for code in 0..=4 {
@@ -3463,4 +3463,43 @@ fn accept_env_lookup_user_to_username_fallback() {
         state.lookup_env_with("USER", &mut |_| Some(String::from("ignored"))),
         Some(String::from("override_user"))
     );
+}
+
+/// Verifies `RuntimeAcceptSource::OperatorStopPrompt` for both `"KILL"` and continuation responses.
+#[test]
+fn m10_accept_operator_stop_prompt_coverage() -> Result<()> {
+    use coblang_rt_core::accept_env::{
+        AcceptEnvState, AcceptFlowOutcome, AcceptTargetDest, RuntimeAcceptSource,
+        execute_runtime_accept,
+    };
+    use std::io::Cursor;
+
+    let mut state = AcceptEnvState::new();
+    let args = vec![String::from("prog")];
+    let mut stderr_buf = Vec::new();
+
+    let mut kill_in = Cursor::new(b"  KiLl \r\n".to_vec());
+    let out_kill = execute_runtime_accept(
+        RuntimeAcceptSource::OperatorStopPrompt,
+        AcceptTargetDest::Omitted,
+        &mut state,
+        &args,
+        &mut kill_in,
+        &mut stderr_buf,
+        &mut |_| None,
+    )?;
+    assert_eq!(out_kill, AcceptFlowOutcome::Exception);
+
+    let mut cont_in = Cursor::new(b"continue\n".to_vec());
+    let out_cont = execute_runtime_accept(
+        RuntimeAcceptSource::OperatorStopPrompt,
+        AcceptTargetDest::Omitted,
+        &mut state,
+        &args,
+        &mut cont_in,
+        &mut stderr_buf,
+        &mut |_| None,
+    )?;
+    assert_eq!(out_cont, AcceptFlowOutcome::Succeeded);
+    Ok(())
 }

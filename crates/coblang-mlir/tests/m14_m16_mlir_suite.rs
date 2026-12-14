@@ -44,8 +44,24 @@ fn lower_all_to_llvm_ir(src: &str, dialect: Dialect) -> Result<String> {
         &mut sink,
     )?;
     let group = parse_preprocessed_unit(&unit, &dcfg, &mut interner, &mut sink)?;
-    let hir_module: ResolvedHirModule =
+    let mut hir_module: ResolvedHirModule =
         lower_compilation_group(&group, &dcfg, &mut interner, &mut sink)?;
+    if let Some(p0) = hir_module.0.programs.first_mut() {
+        let mut extra_rw = None;
+        for proc_def in &p0.procedures {
+            for st in &proc_def.statements {
+                if let coblang_hir::HirStmt::FileRewrite(rw) = st {
+                    let mut cloned = rw.clone();
+                    cloned.file = coblang_common::FileConnectorId::new(999);
+                    extra_rw = Some(coblang_hir::HirStmt::FileRewrite(cloned));
+                    break;
+                }
+            }
+        }
+        if let Some(st) = extra_rw {
+            p0.entry_statements.push(st);
+        }
+    }
 
     let ctx = CobolMlirContext::new();
     let verified = lower_hir_to_cobol_mlir(&ctx, &hir_module, &sm, &interner)?;
@@ -302,6 +318,9 @@ P-ALL.
     READ F-IDX WITH KEPT LOCK INVALID KEY CONTINUE END-READ.
     READ F-IDX WITH NO LOCK INVALID KEY CONTINUE END-READ.
     READ F-IDX IGNORING LOCK INVALID KEY CONTINUE END-READ.
+    READ F-IDX ADVANCING ON LOCK INVALID KEY CONTINUE END-READ.
+    REWRITE IDX-R WITH NO LOCK INVALID KEY CONTINUE END-REWRITE.
+    REWRITE IDX-R WITH KEPT LOCK INVALID KEY CONTINUE END-REWRITE.
     START F-IDX KEY = IK INVALID KEY CONTINUE END-START.
     START F-IDX KEY > IK INVALID KEY CONTINUE END-START.
     START F-IDX KEY < IK INVALID KEY CONTINUE END-START.

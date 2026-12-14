@@ -384,6 +384,7 @@ fn llvm_wasm_targets_object_assembly_oz_and_lto_emission() -> Result<()> {
                 runtime_link: RuntimeLinkStrategy::CrossLangThinLto,
                 lto_mode,
                 wasm_features: Some(custom_ws),
+                sanitizers: coblang_common::SanitizerSet::NONE,
             },
         )?;
         assert_ne!(bc.as_bytes(), []);
@@ -1090,5 +1091,36 @@ fn wasm_llvm_module_c_export_collection_coverage() -> Result<()> {
     )?;
     let exports = collect_llvm_module_wasm_exports(&llvm_mod);
     assert_eq!(exports, vec![String::from("REACTMOD")]);
+    Ok(())
+}
+
+/// Covers [`discover_wasm_sysroot`] on WASI when `COBLANG_WASM_SYSROOT` is present but whitespace-only.
+#[test]
+fn wasm_sysroot_whitespace_coblang_env_coverage() -> Result<()> {
+    let mut fake = FakeWasmFsProbe::default();
+    let wasi_sdk = PathBuf::from("/opt/wasi-sdk");
+    let wasi_rt_dir = PathBuf::from("/sdk/lib/coblang/wasm32-wasip1");
+    fake.files.insert(wasi_rt_dir.join("libcoblang_rt.a"));
+    let wasi_lib = wasi_sdk
+        .join("share")
+        .join("wasi-sysroot")
+        .join("lib")
+        .join("wasm32-wasi");
+    for f in ["libc.a", "crt1-command.o", "crt1-reactor.o"] {
+        fake.files.insert(wasi_lib.join(f));
+    }
+    let resolved = discover_wasm_sysroot(
+        WasmTargetTripleKind::Wasm32Wasip1,
+        LtoMode::Disabled,
+        None,
+        Some(Path::new("/sdk/bin/coblang")),
+        &|k| match k {
+            "COBLANG_WASM_SYSROOT" => Some(String::from("   ")),
+            "WASI_SDK_PATH" => Some(wasi_sdk.display().to_string()),
+            _ => None,
+        },
+        &fake,
+    )?;
+    assert_eq!(resolved.wasi_lib_dir, Some(wasi_lib));
     Ok(())
 }

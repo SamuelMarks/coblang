@@ -1263,6 +1263,19 @@ fn try_consume_source_directive(
         return true;
     }
     let opt = rest.split_whitespace().next().unwrap_or("");
+    if opt.eq_ignore_ascii_case("FREE")
+        && dialect_cfg.feature_rules.get("free-format").copied()
+            == Some(FeatureDisposition::Unconformable)
+    {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0009DialectUnconformable,
+            Some(loc.1),
+            format!(
+                "FREE reference format does not conform to {}",
+                dialect_cfg.base_dialect.display_label()
+            ),
+        ));
+    }
     if let Some((switched, area_override)) =
         map_format_keyword(&opt.to_ascii_uppercase(), fixed_col, dialect_cfg)
     {

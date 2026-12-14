@@ -11,9 +11,13 @@ use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use coblang_common::{DigitCount, FileConnectorId, FileStatusCode, FileStatusKind, Result};
+use coblang_common::{
+    CleanPagePoolCapacity, CoblangError, DigitCount, FileConnectorId, FileLockBatchHint,
+    FileStatusCode, FileStatusKind, RecordLockSlotOffset, Result,
+};
 use coblang_fileio::{
     AccessMode, AdvancingPhase, AdvancingSpec, AssignResolutionConfig, AssignResolutionOrigin,
     AssignSource, CloseDisposition, DeclarativePresence, DecodedFcd, DeleteFileMissingPolicy,
@@ -21,8 +25,9 @@ use coblang_fileio::{
     IoFileFormatOverride, IoTraceEvent, IoTraceKeyInfo, KdbComponent, KdbKeyEntry, LinageParams,
     LineSequentialConfig, LineSequentialEnvOptions, LineSequentialFileEngine,
     LineSequentialIoPolicy, LineSplitPolicy, LiteralEnvPolicy, LockMode, LockSharingMode,
-    MAX_VFILE_HEAPS, OpenMode, PageOverflowOutcome, PipeDirection, PostIoDispatch, ReadDirection,
-    ReadLockPolicy, RecordByteLen, RecordLayout, RelativeFileConfig, RelativeFileEngine,
+    MAX_VFILE_HEAPS, OpenMode, OsRecordLockPort, PageOverflowOutcome, PipeDirection,
+    PostIoDispatch, ReadDirection, ReadLockPolicy, RecordByteLen, RecordLayout, RecordLockAttempt,
+    RecordLockKind, RelativeFileConfig, RelativeFileEngine, RelativeSlotJournal,
     ResolvedAssignTarget, SequentialAdvancingMode, SequentialFileConfig, SequentialFileEngine,
     StandardDevice, StartRelation, StatusClausePresence, VFILE_HEAP_OUT_OF_BOUNDS,
     VaryingHeaderFormat, VerbHandlerConfig, VirtualFileRegistry, encode_kdb_block,
@@ -37,11 +42,12 @@ use coblang_hir::{
     HirPrintAdvancingMode, HirRecordFormat,
 };
 use coblang_isam::{
-    CloseDisposition as IsamCloseDisposition, CollatingId, CollatingSequence, DiskAccessPerm,
-    DiskPageIo, DuplicateKeyPolicy, DuplicateStatusPolicy, FileOptionality as IsamFileOptionality,
-    IsamAccessMode, IsamFile, IsamOpenMode, IsamSchema, KeyIndexId, KeyNumericOrdering,
-    KeySegmentSpec, KeySpec, KeySuppression, Pager, RecordBounds,
-    StartRelation as IsamStartRelation,
+    CleanPageCacheCapacity, CloseDisposition as IsamCloseDisposition, CollatingId,
+    CollatingSequence, DiskAccessPerm, DiskPageIo, DuplicateKeyPolicy, DuplicateStatusPolicy,
+    FileOptionality as IsamFileOptionality, InMemoryWalStorage, IsamAccessMode, IsamFile,
+    IsamOpenMode, IsamSchema, KeyIndexId, KeyNumericOrdering, KeySegmentSpec, KeySpec,
+    KeySuppression, OsWalStorage, PageWritePolicy, Pager, RecordBounds, SharedCacheCoherency,
+    StartRelation as IsamStartRelation, WalAttachMode, WalJournal, WalStoragePort,
 };
 use coblang_rt_core::{
     fileio_wire::{
@@ -53,6 +59,7 @@ use coblang_rt_core::{
         POST_IO_INVOKE_DECL_INPUT, POST_IO_INVOKE_DECL_IO, POST_IO_INVOKE_DECL_OUTPUT,
         WireAssignKind, WireConnectorIdentity, WireKeyCollationOverride,
         decode_file_connector_spec, decode_file_connector_spec_with_key_col,
+        decode_wire_lock_batch_hint,
     },
     with_global_runtime,
 };
@@ -300,6 +307,495 @@ mod win32_flock {
             let _ = UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &raw mut ov);
         }
     }
+
+    /// Acquires a non-blocking 1-byte Win32 record lock at 64-bit `offset` on `file`.
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - Open sidecar lock [`File`].
+    /// * `offset` - 64-bit [`coblang_common::RecordLockSlotOffset`] byte position.
+    /// * `exclusive` - `true` for `LOCKFILE_EXCLUSIVE_LOCK`, `false` for shared lock.
+    pub(super) fn try_lock_byte_slot(
+        file: &File,
+        offset: u64,
+        exclusive: bool,
+    ) -> std::io::Result<bool> {
+        let flags = if exclusive {
+            LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK
+        } else {
+            LOCKFILE_FAIL_IMMEDIATELY
+        };
+        let mut ov = Win32Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: u32::try_from(offset & 0xFFFF_FFFF).unwrap_or(0),
+            offset_high: u32::try_from(offset >> 32).unwrap_or(0),
+            h_event: core::ptr::null_mut(),
+        };
+        #[expect(
+            unsafe_code,
+            reason = "Audited `LockFileEx` 1-byte slot lock on valid `file.as_raw_handle()`."
+        )]
+        // SAFETY: `file` owns a valid Win32 `HANDLE` and `ov` is stack-allocated.
+        let ok = unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &raw mut ov) != 0 };
+        if ok {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(33 | 5))
+            || err.kind() == std::io::ErrorKind::WouldBlock
+        {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+
+    /// Releases a 1-byte Win32 record lock at 64-bit `offset` on `file`.
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - Open sidecar lock [`File`].
+    /// * `offset` - 64-bit [`coblang_common::RecordLockSlotOffset`] byte position.
+    pub(super) fn unlock_byte_slot(file: &File, offset: u64) -> std::io::Result<()> {
+        let mut ov = Win32Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: u32::try_from(offset & 0xFFFF_FFFF).unwrap_or(0),
+            offset_high: u32::try_from(offset >> 32).unwrap_or(0),
+            h_event: core::ptr::null_mut(),
+        };
+        #[expect(
+            unsafe_code,
+            reason = "Audited `UnlockFileEx` 1-byte slot unlock on valid `file.as_raw_handle()`."
+        )]
+        // SAFETY: `file` owns a valid Win32 `HANDLE` and `ov` is stack-allocated.
+        let ok = unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &raw mut ov) != 0 };
+        if ok {
+            Ok(())
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(158) {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+/// Audited Darwin/BSD `fcntl(F_SETLK)` 1-byte advisory record-lock bindings (`Phase G2`).
+mod posix_byte_lock {
+    use std::fs::File;
+    use std::os::fd::AsRawFd as _;
+
+    /// BSD/macOS `struct flock` (`l_start`, `l_len`, `l_pid`, `l_type`, `l_whence`).
+    #[repr(C)]
+    struct PosixFlock {
+        /// Starting byte offset.
+        start: i64,
+        /// Locked byte length (`1`).
+        len: i64,
+        /// Owner PID (`0` on input).
+        pid: i32,
+        /// Lock type (`F_RDLCK = 1`, `F_UNLCK = 2`, `F_WRLCK = 3`).
+        kind: i16,
+        /// Offset base (`SEEK_SET = 0`).
+        whence: i16,
+    }
+
+    /// BSD/macOS `F_SETLK` (`8`).
+    const F_SETLK: core::ffi::c_int = 8;
+    /// BSD/macOS `F_RDLCK` (`1`).
+    const F_RDLCK: i16 = 1;
+    /// BSD/macOS `F_UNLCK` (`2`).
+    const F_UNLCK: i16 = 2;
+    /// BSD/macOS `F_WRLCK` (`3`).
+    const F_WRLCK: i16 = 3;
+
+    #[expect(
+        unsafe_code,
+        reason = "Audited variadic POSIX `fcntl` declaration matching Darwin/BSD ARM64/x86_64 C ABI."
+    )]
+    unsafe extern "C" {
+        /// Variadic POSIX `fcntl` system call.
+        ///
+        /// # Arguments
+        ///
+        /// * `fd` - Open file descriptor.
+        /// * `cmd` - Control command (`F_SETLK`).
+        fn fcntl(fd: core::ffi::c_int, cmd: core::ffi::c_int, ...) -> core::ffi::c_int;
+    }
+
+    /// Attempts to acquire a non-blocking 1-byte `F_SETLK` lock at `off` (`Ok(false)` on `EAGAIN`/`EACCES`).
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - Open sidecar lock [`File`].
+    /// * `off` - Non-negative `off_t` byte offset.
+    /// * `exclusive` - `true` for `F_WRLCK`, `false` for `F_RDLCK`.
+    pub(super) fn try_lock(file: &File, off: i64, exclusive: bool) -> std::io::Result<bool> {
+        let fl = PosixFlock {
+            start: off,
+            len: 1,
+            pid: 0,
+            kind: if exclusive { F_WRLCK } else { F_RDLCK },
+            whence: 0,
+        };
+        #[expect(
+            unsafe_code,
+            reason = "Audited `fcntl(fd, F_SETLK, &fl)` call on owned `File` and stack `PosixFlock`."
+        )]
+        // SAFETY: `file.as_raw_fd()` is a live open descriptor and `&raw const fl` points to a valid `struct flock`.
+        let rc = unsafe { fcntl(file.as_raw_fd(), F_SETLK, &raw const fl) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::PermissionDenied
+        ) {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+
+    /// Releases a 1-byte `F_SETLK` (`F_UNLCK`) lock at `off`.
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - Open sidecar lock [`File`].
+    /// * `off` - Non-negative `off_t` byte offset.
+    pub(super) fn unlock(file: &File, off: i64) -> std::io::Result<()> {
+        let fl = PosixFlock {
+            start: off,
+            len: 1,
+            pid: 0,
+            kind: F_UNLCK,
+            whence: 0,
+        };
+        #[expect(
+            unsafe_code,
+            reason = "Audited `fcntl(fd, F_SETLK, &fl)` unlock call on owned `File`."
+        )]
+        // SAFETY: `file.as_raw_fd()` is a live open descriptor and `&raw const fl` points to a valid `struct flock`.
+        let rc = unsafe { fcntl(file.as_raw_fd(), F_SETLK, &raw const fl) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+/// Audited Linux `fcntl(F_SETLK)` 64-bit 1-byte advisory record-lock bindings (`Phase G2`).
+mod posix_byte_lock {
+    use std::fs::File;
+    use std::os::fd::AsRawFd as _;
+
+    /// Linux 64-bit `struct flock` / `struct flock64` (`l_type`, `l_whence`, `l_start`, `l_len`, `l_pid`).
+    #[repr(C)]
+    struct PosixFlock {
+        /// Lock type (`F_RDLCK = 0`, `F_WRLCK = 1`, `F_UNLCK = 2`).
+        kind: i16,
+        /// Offset base (`SEEK_SET = 0`).
+        whence: i16,
+        /// Starting 64-bit byte offset.
+        start: i64,
+        /// Locked byte length (`1`).
+        len: i64,
+        /// Owner PID (`0` on input).
+        pid: i32,
+    }
+
+    /// Linux `F_SETLK` (`6` on 64-bit, `F_SETLK64 = 13` on 32-bit).
+    #[cfg(target_pointer_width = "64")]
+    const F_SETLK_CMD: core::ffi::c_int = 6;
+    /// Linux 32-bit `F_SETLK64` (`13`).
+    #[cfg(target_pointer_width = "32")]
+    const F_SETLK_CMD: core::ffi::c_int = 13;
+    /// Linux `F_RDLCK` (`0`).
+    const F_RDLCK: i16 = 0;
+    /// Linux `F_WRLCK` (`1`).
+    const F_WRLCK: i16 = 1;
+    /// Linux `F_UNLCK` (`2`).
+    const F_UNLCK: i16 = 2;
+
+    #[expect(unsafe_code, reason = "Audited variadic Linux `fcntl` declaration.")]
+    unsafe extern "C" {
+        /// Variadic POSIX `fcntl` system call.
+        ///
+        /// # Arguments
+        ///
+        /// * `fd` - Open file descriptor.
+        /// * `cmd` - Control command (`F_SETLK` / `F_SETLK64`).
+        fn fcntl(fd: core::ffi::c_int, cmd: core::ffi::c_int, ...) -> core::ffi::c_int;
+    }
+
+    /// Attempts to acquire a non-blocking 1-byte `F_SETLK` lock at `off`.
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - Open sidecar lock [`File`].
+    /// * `off` - Non-negative `off64_t` byte offset.
+    /// * `exclusive` - `true` for `F_WRLCK`, `false` for `F_RDLCK`.
+    pub(super) fn try_lock(file: &File, off: i64, exclusive: bool) -> std::io::Result<bool> {
+        let fl = PosixFlock {
+            kind: if exclusive { F_WRLCK } else { F_RDLCK },
+            whence: 0,
+            start: off,
+            len: 1,
+            pid: 0,
+        };
+        #[expect(
+            unsafe_code,
+            reason = "Audited `fcntl(fd, F_SETLK, &fl)` call on owned `File`."
+        )]
+        // SAFETY: `file.as_raw_fd()` is a live open descriptor and `&raw const fl` is valid.
+        let rc = unsafe { fcntl(file.as_raw_fd(), F_SETLK_CMD, &raw const fl) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::PermissionDenied
+        ) {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+
+    /// Releases a 1-byte `F_SETLK` (`F_UNLCK`) lock at `off`.
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - Open sidecar lock [`File`].
+    /// * `off` - Non-negative `off64_t` byte offset.
+    pub(super) fn unlock(file: &File, off: i64) -> std::io::Result<()> {
+        let fl = PosixFlock {
+            kind: F_UNLCK,
+            whence: 0,
+            start: off,
+            len: 1,
+            pid: 0,
+        };
+        #[expect(
+            unsafe_code,
+            reason = "Audited `fcntl(fd, F_SETLK, &fl)` unlock call on owned `File`."
+        )]
+        // SAFETY: `file.as_raw_fd()` is a live open descriptor and `&raw const fl` is valid.
+        let rc = unsafe { fcntl(file.as_raw_fd(), F_SETLK_CMD, &raw const fl) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+}
+
+/// Cross-process OS byte-range record-lock adapter (`fcntl(F_SETLK)` on Unix, `LockFileEx` on Windows).
+///
+/// Retains one persistent sidecar `.rlck` file descriptor per canonical data path so closing unrelated
+/// data descriptors in the same process never drops POSIX `F_SETLK` `(pid, inode)` record locks.
+#[derive(Debug)]
+pub struct OsByteRangeLockAdapter {
+    /// Directory housing `coblang-rlock-<hash>.lck` companion files.
+    lock_dir: PathBuf,
+    /// Persistent open sidecar descriptors keyed by canonicalized data path.
+    sidecars: Mutex<BTreeMap<PathBuf, Arc<File>>>,
+}
+
+impl OsByteRangeLockAdapter {
+    /// Constructs a new [`OsByteRangeLockAdapter`] placing sidecar `.lck` files in `lock_dir`.
+    ///
+    /// # Arguments
+    ///
+    /// * `lock_dir` - Writable temporary directory shared by concurrent processes on this host.
+    #[must_use]
+    pub const fn new(lock_dir: PathBuf) -> Self {
+        Self {
+            lock_dir,
+            sidecars: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Opens or retrieves the persistent sidecar lock [`File`] for `path`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Target COBOL data file path.
+    /// * `slot` - Active slot for diagnostic reporting on error.
+    fn sidecar_for(&self, path: &Path, slot: RecordLockSlotOffset) -> Result<Arc<File>> {
+        let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut guard = self
+            .sidecars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = guard.get(&canon) {
+            return Ok(Arc::clone(existing));
+        }
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in canon.as_os_str().as_encoded_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        let sidecar_path = self.lock_dir.join(format!("coblang-rlock-{hash:016x}.lck"));
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&sidecar_path)
+            .map_err(|e| CoblangError::OsRecordLock {
+                path: path.display().to_string(),
+                offset: slot.get(),
+                reason: e.to_string(),
+            })?;
+        let arc = Arc::new(file);
+        guard.insert(canon, Arc::clone(&arc));
+        Ok(arc)
+    }
+}
+
+impl OsRecordLockPort for OsByteRangeLockAdapter {
+    /// Acquires a non-blocking 1-byte OS record lock at `slot` for `path`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Target COBOL data file path.
+    /// * `slot` - High-offset [`RecordLockSlotOffset`].
+    /// * `kind` - Shared vs exclusive [`RecordLockKind`].
+    fn try_acquire_record_lock(
+        &self,
+        path: &Path,
+        slot: RecordLockSlotOffset,
+        kind: RecordLockKind,
+    ) -> Result<RecordLockAttempt> {
+        let sidecar = self.sidecar_for(path, slot)?;
+        let excl = kind == RecordLockKind::Exclusive;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "linux"
+        ))]
+        {
+            let granted = posix_byte_lock::try_lock(&sidecar, slot.as_posix_off_t(), excl)
+                .map_err(|e| CoblangError::OsRecordLock {
+                    path: path.display().to_string(),
+                    offset: slot.get(),
+                    reason: e.to_string(),
+                })?;
+            Ok(if granted {
+                RecordLockAttempt::Granted
+            } else {
+                RecordLockAttempt::Contended51
+            })
+        }
+        #[cfg(windows)]
+        {
+            let granted =
+                win32_flock::try_lock_byte_slot(&sidecar, slot.get(), excl).map_err(|e| {
+                    CoblangError::OsRecordLock {
+                        path: path.display().to_string(),
+                        offset: slot.get(),
+                        reason: e.to_string(),
+                    }
+                })?;
+            Ok(if granted {
+                RecordLockAttempt::Granted
+            } else {
+                RecordLockAttempt::Contended51
+            })
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "linux",
+            windows
+        )))]
+        {
+            let _ = (sidecar, excl);
+            Ok(RecordLockAttempt::Granted)
+        }
+    }
+
+    /// Releases a 1-byte OS record lock at `slot` for `path`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Target COBOL data file path.
+    /// * `slot` - High-offset [`RecordLockSlotOffset`].
+    fn release_record_lock(&self, path: &Path, slot: RecordLockSlotOffset) -> Result<()> {
+        let sidecar = self.sidecar_for(path, slot)?;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "linux"
+        ))]
+        {
+            posix_byte_lock::unlock(&sidecar, slot.as_posix_off_t()).map_err(|e| {
+                CoblangError::OsRecordLock {
+                    path: path.display().to_string(),
+                    offset: slot.get(),
+                    reason: e.to_string(),
+                }
+            })
+        }
+        #[cfg(windows)]
+        {
+            win32_flock::unlock_byte_slot(&sidecar, slot.get()).map_err(|e| {
+                CoblangError::OsRecordLock {
+                    path: path.display().to_string(),
+                    offset: slot.get(),
+                    reason: e.to_string(),
+                }
+            })
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "linux",
+            windows
+        )))]
+        {
+            let _ = sidecar;
+            Ok(())
+        }
+    }
+}
+
+/// Constructs a [`FileLockRegistry`] backed by [`OsByteRangeLockAdapter`] in `lock_dir`.
+///
+/// # Arguments
+///
+/// * `lock_dir` - Directory storing sidecar `.lck` files.
+#[must_use]
+pub fn new_os_byte_range_lock_registry(lock_dir: PathBuf) -> FileLockRegistry {
+    FileLockRegistry::with_os_port(Arc::new(OsByteRangeLockAdapter::new(lock_dir)))
 }
 
 /// Environment lookup adapter consulting `coblang-rt-core` `SET ENVIRONMENT` overrides before `std::env`.
@@ -448,6 +944,8 @@ struct ManagedConnector {
     env_cache: Cell<CachedConnectorEnv>,
     /// Fast latch avoiding repeated `tx_checkpoints` `PathBuf` lookups once marked dirty for the current open session.
     tx_marked_dirty: Cell<bool>,
+    /// Optional `LOCK MODE ... WITH MASS-UPDATE` or `WITH BULK-ADDITION` hint.
+    batch_hint: FileLockBatchHint,
 }
 
 impl ManagedConnector {
@@ -494,10 +992,29 @@ struct FatalFileError {
     has_source_location: bool,
 }
 
-/// Committed on-disk byte checkpoint for a transactional file path (`COMMIT` / `ROLLBACK`).
+/// Strongly-typed `O(dirty)` transactional rollback baseline (`Phase G2`).
+enum TxBaselineKind {
+    /// File did not exist before `OPEN OUTPUT` (`ROLLBACK` unlinks the file in `O(1)`).
+    AbsentBeforeOpen,
+    /// `COBLISAM` indexed file backed by page-level `<path>.wal` (`COBLWAL1`, `O(dirty_pages)`).
+    IsamWal {
+        /// Shared OS advisory lock held on `<path>.wal.own` while this process owns the active transaction.
+        owner_lock: Option<File>,
+        /// Shared in-memory `.wal` journal used when `MemoryVfs` mode is active.
+        mem_wal: Option<InMemoryWalStorage>,
+    },
+    /// `ORGANIZATION IS RELATIVE` file backed by a slot-level delta undo log (`O(dirty_slots)`).
+    RelativeSlotDelta(Arc<Mutex<RelativeSlotJournal>>),
+    /// Append-only `Sequential` / `LineSequential` file (`EXTEND` or committed `OUTPUT`, `O(1)` `set_len`).
+    TruncateToByteLen(u64),
+    /// Pre-truncation byte snapshot (used when `OPEN OUTPUT` truncates an already-existing file).
+    FullSnapshot(Vec<u8>),
+}
+
+/// Committed transactional checkpoint for `COMMIT` / `ROLLBACK`.
 struct TxCheckpoint {
-    /// Committed file contents (`None` if the file did not exist at the checkpoint).
-    committed_bytes: Option<Vec<u8>>,
+    /// Strongly-typed rollback baseline (`IsamWal`, `RelativeSlotDelta`, `TruncateToByteLen`, `AbsentBeforeOpen`, or `FullSnapshot`).
+    baseline: TxBaselineKind,
     /// Whether uncommitted mutations have occurred on this path since the last `COMMIT`/`ROLLBACK`.
     dirty: bool,
     /// Logical connector `file_name` that most recently dirtied this path.
@@ -605,18 +1122,33 @@ impl FileIoThreadState {
     }
 }
 
+/// Process-wide `FileLockRegistry` shared across OS threads and `EXTFH` sessions.
+static PROCESS_FILE_LOCKS: OnceLock<FileLockRegistry> = OnceLock::new();
+
+/// Process-wide monotonic `FileConnectorId` allocator preventing cross-thread ID collisions.
+static NEXT_PROCESS_CONNECTOR_ID: AtomicU32 = AtomicU32::new(1);
+
 thread_local! {
-    /// Shared per-thread [`FileLockRegistry`] cloned into both [`FILEIO_STATE`] and [`EXTFH_STATE`].
-    static SHARED_FILE_LOCKS: RefCell<Option<FileLockRegistry>> = const { RefCell::new(None) };
     /// Thread-local COBOL File I/O connector registry.
     static FILEIO_STATE: RefCell<Option<FileIoThreadState>> = const { RefCell::new(None) };
     /// Thread-local `EXTFH` session registry (disjoint borrow from [`FILEIO_STATE`]).
     static EXTFH_STATE: RefCell<Option<ExtfhThreadState>> = const { RefCell::new(None) };
 }
 
-/// Returns the thread-shared [`FileLockRegistry`].
+/// Returns the process-shared [`FileLockRegistry`] backed by [`OsByteRangeLockAdapter`] on native OS targets.
 fn shared_thread_file_locks() -> FileLockRegistry {
-    SHARED_FILE_LOCKS.with_borrow_mut(|opt| opt.get_or_insert_with(FileLockRegistry::new).clone())
+    PROCESS_FILE_LOCKS
+        .get_or_init(|| {
+            #[cfg(target_family = "wasm")]
+            {
+                FileLockRegistry::new()
+            }
+            #[cfg(not(target_family = "wasm"))]
+            {
+                new_os_byte_range_lock_registry(coblang_common::temp_dir_or_wasi_fallback())
+            }
+        })
+        .clone()
 }
 
 /// Executes `f` with shared access to [`EXTFH_STATE`].
@@ -733,6 +1265,89 @@ pub(crate) fn access_open_x91_connector(token: i32, seek_to: Option<u64>) -> i64
     })
 }
 
+/// Computes the companion `<path>.wal.own` advisory lock path used to distinguish live WAL writers from crashed orphans.
+///
+/// # Arguments
+///
+/// * `data_path` - Physical `COBLISAM` data file path.
+#[must_use]
+fn wal_owner_lock_path(data_path: &Path) -> PathBuf {
+    let mut os = data_path.as_os_str().to_os_string();
+    os.push(".wal.own");
+    PathBuf::from(os)
+}
+
+/// Acquires a shared OS advisory lock on `<data_path>.wal.own` marking this process as a live WAL owner.
+///
+/// # Arguments
+///
+/// * `data_path` - Physical `COBLISAM` data file path.
+fn acquire_wal_owner_lock(data_path: &Path) -> Option<File> {
+    if crate::wasm_host_abi::is_memory_vfs_mode_active() {
+        return None;
+    }
+    let own_path = wal_owner_lock_path(data_path);
+    let _ = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&own_path);
+    acquire_os_flock(&own_path, false).ok()
+}
+
+/// Releases a live WAL owner lock and unlinks any checkpointed `.wal` / `.wal.own` sidecars on normal run-unit exit.
+///
+/// # Arguments
+///
+/// * `tx_checkpoints` - Checkpoints drained on `STOP RUN` / `cob_tidy`.
+fn cleanup_tx_checkpoints_on_exit(tx_checkpoints: &mut BTreeMap<PathBuf, TxCheckpoint>) {
+    for (p, cp) in std::mem::take(tx_checkpoints) {
+        if let TxBaselineKind::IsamWal {
+            owner_lock,
+            mem_wal,
+        } = cp.baseline
+        {
+            if let Some(mw) = mem_wal {
+                let _ = mw.clear();
+            } else {
+                let _ = OsWalStorage::for_data_path(&p).clear();
+            }
+            if let Some(lf) = owner_lock {
+                release_os_flock(lf);
+            }
+            let own_p = wal_owner_lock_path(&p);
+            if let Ok(excl) = acquire_os_flock(&own_p, true) {
+                let _ = fs::remove_file(&own_p);
+                release_os_flock(excl);
+            }
+        }
+    }
+}
+
+/// Probes `<data_path>.wal` before `OPEN` and performs automatic crash recovery if an unowned `.wal` was left by a dead process.
+///
+/// # Arguments
+///
+/// * `data_path` - Physical `COBLISAM` data file path.
+fn maybe_recover_orphaned_isam_wal(data_path: &Path) {
+    let wal_store = OsWalStorage::for_data_path(data_path);
+    if !wal_store.exists().unwrap_or(false) {
+        return;
+    }
+    let own_path = wal_owner_lock_path(data_path);
+    if own_path.exists() {
+        let Ok(excl_guard) = acquire_os_flock(&own_path, true) else {
+            return;
+        };
+        let _ = replay_closed_isam_wal(data_path);
+        let _ = fs::remove_file(&own_path);
+        release_os_flock(excl_guard);
+    } else {
+        let _ = replay_closed_isam_wal(data_path);
+    }
+}
+
 /// Flushes, closes, and clears all open file connectors on `STOP RUN` or `cob_tidy`.
 pub fn close_all_open_connectors() {
     bump_fileio_env_epoch();
@@ -745,7 +1360,7 @@ pub fn close_all_open_connectors() {
         st.connectors.clear();
         st.fh_regs.clear();
         st.vfiles = VirtualFileRegistry::new();
-        st.tx_checkpoints.clear();
+        cleanup_tx_checkpoints_on_exit(&mut st.tx_checkpoints);
         st.active_declaratives.clear();
         st.clear_staging();
     });
@@ -754,24 +1369,30 @@ pub fn close_all_open_connectors() {
             let _ = close_managed_connector(conn, CloseDisposition::Normal, &est.locks);
         }
         est.extfh_sessions.clear();
-        est.tx_checkpoints.clear();
+        cleanup_tx_checkpoints_on_exit(&mut est.tx_checkpoints);
     });
     register_fileio_builtin_symbols();
 }
 
-/// Records an initial transactional baseline on `OPEN` when rollback is enabled for `(file_name, path)`.
+/// Records an initial transactional baseline on `OPEN` and binds `WalJournal` / `RelativeSlotJournal` to `engine`.
 ///
 /// # Arguments
 ///
 /// * `tx_checkpoints` - Thread checkpoint map.
+/// * `engine` - Newly opened [`ConnectorEngine`].
 /// * `file_name` - Logical connector name.
+/// * `org` - Connector [`HirFileOrganization`].
 /// * `path` - Physical file path.
 /// * `mode` - Opened [`OpenMode`].
+/// * `existed_before` - Whether `path` existed on disk before `OPEN`.
 fn record_tx_open_baseline(
     tx_checkpoints: &mut BTreeMap<PathBuf, TxCheckpoint>,
+    engine: &mut ConnectorEngine,
     file_name: &str,
+    org: HirFileOrganization,
     path: &Path,
     mode: OpenMode,
+    existed_before: bool,
 ) {
     if mode == OpenMode::Input {
         return;
@@ -779,23 +1400,132 @@ fn record_tx_open_baseline(
     if resolve_effective_io_override(file_name, Some(path)).with_rollback == Some(false) {
         return;
     }
+    let vfs_active = crate::wasm_host_abi::is_memory_vfs_mode_active();
     if let Some(existing) = tx_checkpoints.get_mut(path) {
         if mode == OpenMode::Output {
             existing.dirty = true;
             existing.dirty_file_name = Some(String::from(file_name));
             existing.dirty_mode = mode;
+        } else if mode == OpenMode::Io
+            && matches!(existing.baseline, TxBaselineKind::TruncateToByteLen(_))
+        {
+            existing.baseline = fs::read(path).ok().map_or(
+                TxBaselineKind::AbsentBeforeOpen,
+                TxBaselineKind::FullSnapshot,
+            );
         }
+        bind_active_engine_tx_journal(engine, &existing.baseline, path);
         return;
     }
+    let baseline = if !existed_before {
+        TxBaselineKind::AbsentBeforeOpen
+    } else if org == HirFileOrganization::Indexed && mode != OpenMode::Output {
+        TxBaselineKind::IsamWal {
+            owner_lock: acquire_wal_owner_lock(path),
+            mem_wal: vfs_active.then(|| InMemoryWalStorage::new(format!("{}.wal", path.display()))),
+        }
+    } else if org == HirFileOrganization::Relative && mode != OpenMode::Output && !vfs_active {
+        TxBaselineKind::RelativeSlotDelta(RelativeSlotJournal::shared())
+    } else if matches!(
+        org,
+        HirFileOrganization::Sequential | HirFileOrganization::LineSequential
+    ) && mode == OpenMode::Extend
+    {
+        fs::metadata(path)
+            .ok()
+            .map_or(TxBaselineKind::AbsentBeforeOpen, |m| {
+                TxBaselineKind::TruncateToByteLen(m.len())
+            })
+    } else {
+        fs::read(path).ok().map_or(
+            TxBaselineKind::AbsentBeforeOpen,
+            TxBaselineKind::FullSnapshot,
+        )
+    };
+    bind_active_engine_tx_journal(engine, &baseline, path);
     tx_checkpoints.insert(
         path.to_path_buf(),
         TxCheckpoint {
-            committed_bytes: fs::read(path).ok(),
-            dirty: false,
-            dirty_file_name: None,
+            baseline,
+            dirty: !existed_before && mode == OpenMode::Output,
+            dirty_file_name: (!existed_before && mode == OpenMode::Output)
+                .then(|| String::from(file_name)),
             dirty_mode: mode,
         },
     );
+}
+
+/// Attaches the active transactional journal (`WalJournal` or `RelativeSlotJournal`) to an opened `engine`.
+///
+/// # Arguments
+///
+/// * `engine` - Newly opened [`ConnectorEngine`].
+/// * `baseline` - Active [`TxBaselineKind`] for `path`.
+/// * `path` - Physical file path.
+/// * `vfs_active` - Whether `MemoryVfs` mode is active.
+fn bind_active_engine_tx_journal(
+    engine: &mut ConnectorEngine,
+    baseline: &TxBaselineKind,
+    path: &Path,
+) {
+    match (engine, baseline) {
+        (ConnectorEngine::Indexed(isam), TxBaselineKind::IsamWal { mem_wal, .. }) => {
+            let port: Box<dyn WalStoragePort> = if let Some(mw) = mem_wal {
+                Box::new(mw.clone())
+            } else {
+                Box::new(OsWalStorage::for_data_path(path))
+            };
+            let _ = isam
+                .file
+                .attach_wal_with_mode(port, WalAttachMode::ResumeLiveTransaction);
+        }
+        (ConnectorEngine::Relative(rel), TxBaselineKind::RelativeSlotDelta(journal)) => {
+            rel.set_undo_journal(Some(Arc::clone(journal)));
+        }
+        (ConnectorEngine::Relative(rel), _) => {
+            rel.set_undo_journal(None);
+        }
+        _ => {}
+    }
+}
+
+/// Preserves pre-truncation bytes when `OPEN OUTPUT` overwrites an already-committed delta/WAL/len checkpoint.
+///
+/// # Arguments
+///
+/// * `tx_checkpoints` - Thread checkpoint map.
+/// * `path` - Physical file path about to be truncated by `OPEN OUTPUT`.
+fn capture_pre_truncate_checkpoint(
+    tx_checkpoints: &mut BTreeMap<PathBuf, TxCheckpoint>,
+    path: &Path,
+) {
+    if let Some(cp) = tx_checkpoints.get_mut(path)
+        && matches!(
+            cp.baseline,
+            TxBaselineKind::IsamWal { .. }
+                | TxBaselineKind::RelativeSlotDelta(_)
+                | TxBaselineKind::TruncateToByteLen(_)
+        )
+    {
+        if let TxBaselineKind::IsamWal {
+            owner_lock,
+            mem_wal,
+        } = std::mem::replace(&mut cp.baseline, TxBaselineKind::AbsentBeforeOpen)
+        {
+            if let Some(mw) = mem_wal {
+                let _ = mw.clear();
+            } else {
+                let _ = OsWalStorage::for_data_path(path).clear();
+            }
+            if let Some(lf) = owner_lock {
+                release_os_flock(lf);
+            }
+        }
+        cp.baseline = fs::read(path).ok().map_or(
+            TxBaselineKind::AbsentBeforeOpen,
+            TxBaselineKind::FullSnapshot,
+        );
+    }
 }
 
 /// Marks `conn.active_path` dirty in `tx_checkpoints` following a successful mutating verb.
@@ -827,24 +1557,105 @@ fn mark_tx_connector_dirty(
     }
 }
 
-/// Flushes open buffers, snapshots committed disk state, and releases all active record locks.
+/// Checkpoints a single [`TxCheckpoint`] entry during `COMMIT` without whole-file `fs::read` on WAL/Relative/append files.
+///
+/// # Arguments
+///
+/// * `path` - Physical file path.
+/// * `cp` - Mutable [`TxCheckpoint`] to advance to the newly committed state.
+/// * `org_hint` - Optional [`HirFileOrganization`] observed from active/registered connectors on `path`.
+/// * `vfs_active` - Whether `MemoryVfs` mode is active.
+fn advance_checkpoint_on_commit(
+    path: &Path,
+    cp: &mut TxCheckpoint,
+    org_hint: Option<(HirFileOrganization, Option<OpenMode>)>,
+    vfs_active: bool,
+) {
+    let org = org_hint.map(|(o, _)| o);
+    let mode = org_hint.and_then(|(_, m)| m);
+    match &mut cp.baseline {
+        TxBaselineKind::IsamWal { mem_wal, .. } => {
+            if let Some(mw) = mem_wal {
+                let _ = WalJournal::new(mw.clone()).commit_checkpoint();
+            } else {
+                let _ = WalJournal::new(OsWalStorage::for_data_path(path)).commit_checkpoint();
+            }
+        }
+        TxBaselineKind::RelativeSlotDelta(journal) => {
+            journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .commit_checkpoint();
+        }
+        TxBaselineKind::TruncateToByteLen(len_slot) => {
+            if mode == Some(OpenMode::Io) {
+                cp.baseline = fs::read(path).ok().map_or(
+                    TxBaselineKind::AbsentBeforeOpen,
+                    TxBaselineKind::FullSnapshot,
+                );
+            } else if let Ok(meta) = fs::metadata(path) {
+                *len_slot = meta.len();
+            }
+        }
+        TxBaselineKind::AbsentBeforeOpen | TxBaselineKind::FullSnapshot(_) => {
+            if org == Some(HirFileOrganization::Indexed) && (vfs_active || path.is_file()) {
+                if !vfs_active {
+                    let _ = WalJournal::new(OsWalStorage::for_data_path(path)).commit_checkpoint();
+                }
+                cp.baseline = TxBaselineKind::IsamWal {
+                    owner_lock: acquire_wal_owner_lock(path),
+                    mem_wal: vfs_active
+                        .then(|| InMemoryWalStorage::new(format!("{}.wal", path.display()))),
+                };
+            } else if !vfs_active && org == Some(HirFileOrganization::Relative) && path.is_file() {
+                cp.baseline = TxBaselineKind::RelativeSlotDelta(RelativeSlotJournal::shared());
+            } else if matches!(
+                org,
+                Some(HirFileOrganization::Sequential | HirFileOrganization::LineSequential)
+            ) && matches!(mode, Some(OpenMode::Extend | OpenMode::Output))
+            {
+                cp.baseline = fs::metadata(path)
+                    .ok()
+                    .map_or(TxBaselineKind::AbsentBeforeOpen, |m| {
+                        TxBaselineKind::TruncateToByteLen(m.len())
+                    });
+            } else {
+                cp.baseline = fs::read(path).ok().map_or(
+                    TxBaselineKind::AbsentBeforeOpen,
+                    TxBaselineKind::FullSnapshot,
+                );
+            }
+        }
+    }
+    cp.dirty = false;
+    cp.dirty_file_name = None;
+}
+
+/// Flushes open buffers, checkpoints `COBLWAL1` & `RelativeSlotJournal` logs (`O(dirty)`), and releases all active record locks.
 fn commit_all_active_connectors() {
     with_fileio_state_mut(|st| {
+        let vfs_active = crate::wasm_host_abi::is_memory_vfs_mode_active();
         let locks = st.locks.clone();
+        let mut path_orgs: BTreeMap<PathBuf, (HirFileOrganization, Option<OpenMode>)> =
+            BTreeMap::new();
         for conn in st.connectors.values_mut() {
             conn.tx_marked_dirty.set(false);
             flush_connector_buffers(&mut conn.engine);
+            if let ConnectorEngine::Indexed(isam) = &mut conn.engine {
+                let _ = isam.file.commit_wal_transaction();
+            }
             if conn.pipe.is_none()
                 && let Some(p) = &conn.active_path
             {
                 locks.release_all_record_locks(p, conn.lock_id);
+                path_orgs.insert(p.clone(), (conn.spec.organization, conn.active_mode));
                 if resolve_effective_io_override(&conn.spec.file_name, Some(p)).with_rollback
                     != Some(false)
                 {
                     st.tx_checkpoints
                         .entry(p.clone())
                         .or_insert_with(|| TxCheckpoint {
-                            committed_bytes: None,
+                            baseline: TxBaselineKind::AbsentBeforeOpen,
                             dirty: false,
                             dirty_file_name: None,
                             dirty_mode: OpenMode::Io,
@@ -856,17 +1667,203 @@ fn commit_all_active_connectors() {
             }
         }
         for (p, cp) in &mut st.tx_checkpoints {
-            cp.committed_bytes = fs::read(p).ok();
-            cp.dirty = false;
-            cp.dirty_file_name = None;
+            let org_hint = path_orgs.get(p).copied();
+            advance_checkpoint_on_commit(p, cp, org_hint, vfs_active);
+        }
+        for conn in st.connectors.values_mut() {
+            if conn.pipe.is_none()
+                && conn.active_mode != Some(OpenMode::Input)
+                && let Some(p) = conn.active_path.as_deref()
+                && let Some(cp) = st.tx_checkpoints.get(p)
+            {
+                bind_active_engine_tx_journal(&mut conn.engine, &cp.baseline, p);
+            }
         }
     });
 }
 
-/// Dirty transactional checkpoint entry queued for `ROLLBACK` restoration.
-type DirtyRollbackEntry = (PathBuf, Option<Vec<u8>>, String, OpenMode);
+/// Replays `<path>.wal` directly onto a closed `COBLISAM` file in `O(dirty_pages)`.
+///
+/// # Arguments
+///
+/// * `path` - Physical path of the closed `COBLISAM` file.
+fn replay_closed_isam_wal(path: &Path) -> bool {
+    let Ok(io) = DiskPageIo::open_existing(path, DiskAccessPerm::ReadWrite) else {
+        return false;
+    };
+    let Ok(mut pager) = Pager::open_existing(Box::new(io)) else {
+        return false;
+    };
+    let mut wal = WalJournal::new(OsWalStorage::for_data_path(path));
+    wal.rollback(&mut pager).ok().flatten().is_some()
+}
 
-/// Restores dirty transactional files to their last committed snapshot and releases all record locks.
+/// Snapshot of a dirty checkpoint's rollback action extracted before mutating `connectors`.
+enum RollbackAction {
+    /// Unlink newly created file (`OPEN OUTPUT`).
+    RemoveNewFile,
+    /// Replay `COBLWAL1` undo frames (`O(dirty_pages)`).
+    ReplayIsamWal,
+    /// Replay `RelativeSlotJournal` slot deltas (`O(dirty_slots)`).
+    ReplayRelativeDelta(Arc<Mutex<RelativeSlotJournal>>),
+    /// Truncate append-only file back to `len` (`O(1)`).
+    TruncateToLen(u64),
+    /// Restore pre-truncation full-file byte snapshot.
+    RestoreBytes(Vec<u8>),
+}
+
+/// Dirty transactional checkpoint entry queued for `ROLLBACK` restoration.
+type DirtyRollbackEntry = (PathBuf, RollbackAction, String, OpenMode);
+
+/// Restores a single dirty checkpoint entry (`COBLWAL1` WAL, `RelativeSlotJournal`, `set_len`, or snapshot).
+///
+/// # Arguments
+///
+/// * `connectors` - Thread connector registry.
+/// * `entry` - Dirty checkpoint entry to roll back.
+fn apply_single_dirty_rollback(
+    connectors: &mut BTreeMap<ConnectorRegistryKey, ManagedConnector>,
+    entry: DirtyRollbackEntry,
+) {
+    let (path, action, dirty_fname, dirty_mode) = entry;
+    let close_active_on_path = |conns: &mut BTreeMap<ConnectorRegistryKey, ManagedConnector>| {
+        let mut open_keys: Vec<(ConnectorRegistryKey, OpenMode)> = Vec::new();
+        for (k, conn) in conns {
+            if let Some(m) = conn.active_mode
+                && conn.pipe.is_none()
+                && conn.active_path.as_deref() == Some(path.as_path())
+            {
+                let _ = close_engine_only(&mut conn.engine, CloseDisposition::Normal);
+                open_keys.push((k.clone(), m));
+            }
+        }
+        open_keys
+    };
+    let (open_keys, has_restored_file) = match action {
+        RollbackAction::ReplayIsamWal => {
+            let mut rolled_in_place = false;
+            for conn in connectors.values_mut() {
+                if conn.active_mode.is_some()
+                    && conn.pipe.is_none()
+                    && conn.active_path.as_deref() == Some(path.as_path())
+                    && let ConnectorEngine::Indexed(isam) = &mut conn.engine
+                {
+                    let _ = isam.file.rollback_wal_transaction();
+                    rolled_in_place = true;
+                }
+            }
+            if !rolled_in_place {
+                let _ = replay_closed_isam_wal(&path);
+                if let Some((_, conn)) = connectors
+                    .iter_mut()
+                    .find(|(_, c)| c.pipe.is_none() && c.spec.file_name == dirty_fname)
+                {
+                    reopen_engine_after_rollback(&mut conn.engine, &path, dirty_mode);
+                    isam_reattach_after_rollback(&mut conn.engine, &path);
+                    conn.active_mode = Some(dirty_mode);
+                    conn.active_path = Some(path);
+                }
+            }
+            return;
+        }
+        RollbackAction::RemoveNewFile => {
+            let keys = close_active_on_path(connectors);
+            let _ = fs::remove_file(&path);
+            let _ = OsWalStorage::for_data_path(&path).clear();
+            (keys, false)
+        }
+        RollbackAction::ReplayRelativeDelta(journal) => {
+            let keys = close_active_on_path(connectors);
+            let _ = journal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .rollback_on_path(&path);
+            (keys, path.is_file())
+        }
+        RollbackAction::TruncateToLen(len) => {
+            let keys = close_active_on_path(connectors);
+            let _ = OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .and_then(|f| f.set_len(len));
+            (keys, true)
+        }
+        RollbackAction::RestoreBytes(bytes) => {
+            let keys = close_active_on_path(connectors);
+            let _ = fs::write(&path, &bytes);
+            (keys, true)
+        }
+    };
+    reopen_connectors_after_non_wal_rollback(
+        connectors,
+        &path,
+        &open_keys,
+        has_restored_file,
+        &dirty_fname,
+        dirty_mode,
+    );
+}
+
+/// Re-attaches live `OsWalStorage` when a closed `Indexed` connector is automatically reopened by `ROLLBACK`.
+///
+/// # Arguments
+///
+/// * `engine` - Reopened [`ConnectorEngine`].
+/// * `path` - Physical `COBLISAM` path.
+fn isam_reattach_after_rollback(engine: &mut ConnectorEngine, path: &Path) {
+    if let ConnectorEngine::Indexed(isam) = engine
+        && !crate::wasm_host_abi::is_memory_vfs_mode_active()
+    {
+        let _ = isam.file.attach_wal_with_mode(
+            Box::new(OsWalStorage::for_data_path(path)),
+            WalAttachMode::ResumeLiveTransaction,
+        );
+    }
+}
+
+/// Reopens active or dirty-closed non-WAL connectors following `ROLLBACK` restoration.
+///
+/// # Arguments
+///
+/// * `connectors` - Thread connector registry.
+/// * `path` - Restored file path.
+/// * `open_keys` - Connectors that were actively open on `path` prior to rollback.
+/// * `has_restored_file` - Whether `path` still exists after rollback.
+/// * `dirty_fname` - Logical `file_name` of the connector that dirtied `path`.
+/// * `dirty_mode` - [`OpenMode`] under which `path` was dirtied.
+fn reopen_connectors_after_non_wal_rollback(
+    connectors: &mut BTreeMap<ConnectorRegistryKey, ManagedConnector>,
+    path: &Path,
+    open_keys: &[(ConnectorRegistryKey, OpenMode)],
+    has_restored_file: bool,
+    dirty_fname: &str,
+    dirty_mode: OpenMode,
+) {
+    if open_keys.is_empty() {
+        if has_restored_file
+            && let Some((_, conn)) = connectors
+                .iter_mut()
+                .find(|(_, c)| c.pipe.is_none() && c.spec.file_name == dirty_fname)
+        {
+            reopen_engine_after_rollback(&mut conn.engine, path, dirty_mode);
+            let reopened_m = if dirty_mode == OpenMode::Output {
+                OpenMode::Extend
+            } else {
+                dirty_mode
+            };
+            conn.active_mode = Some(reopened_m);
+            conn.active_path = Some(path.to_path_buf());
+        }
+    } else {
+        for (k, m) in open_keys {
+            let _ = connectors
+                .get_mut(k)
+                .map(|conn| reopen_engine_after_rollback(&mut conn.engine, path, *m));
+        }
+    }
+}
+
+/// Restores dirty transactional files via `COBLWAL1` (`O(dirty_pages)`), `RelativeSlotJournal` (`O(dirty_slots)`), `set_len`, or snapshot.
 fn rollback_all_active_connectors() {
     with_fileio_state_mut(|st| {
         for conn in st.connectors.values() {
@@ -879,63 +1876,44 @@ fn rollback_all_active_connectors() {
             .map(|(p, cp)| {
                 cp.dirty = false;
                 let df = cp.dirty_file_name.take().unwrap_or_default();
-                (p.clone(), cp.committed_bytes.clone(), df, cp.dirty_mode)
+                let action = match &cp.baseline {
+                    TxBaselineKind::AbsentBeforeOpen => RollbackAction::RemoveNewFile,
+                    TxBaselineKind::IsamWal { .. } => RollbackAction::ReplayIsamWal,
+                    TxBaselineKind::RelativeSlotDelta(j) => {
+                        RollbackAction::ReplayRelativeDelta(Arc::clone(j))
+                    }
+                    TxBaselineKind::TruncateToByteLen(len) => RollbackAction::TruncateToLen(*len),
+                    TxBaselineKind::FullSnapshot(bytes) => {
+                        RollbackAction::RestoreBytes(bytes.clone())
+                    }
+                };
+                (p.clone(), action, df, cp.dirty_mode)
             })
             .collect();
 
-        for (path, committed, dirty_fname, dirty_mode) in dirty_paths {
-            let mut open_keys: Vec<(ConnectorRegistryKey, OpenMode)> = Vec::new();
-            for (k, conn) in &mut st.connectors {
-                if let Some(m) = conn.active_mode
-                    && conn.pipe.is_none()
-                    && conn.active_path.as_deref() == Some(path.as_path())
-                {
-                    let _ = close_engine_only(&mut conn.engine, CloseDisposition::Normal);
-                    open_keys.push((k.clone(), m));
-                }
-            }
-            let has_restored_file = committed.is_some();
-            match committed {
-                Some(bytes) => {
-                    let _ = fs::write(&path, &bytes);
-                }
-                None => {
-                    let _ = fs::remove_file(&path);
-                }
-            }
-            if open_keys.is_empty() {
-                if has_restored_file
-                    && let Some((_, conn)) = st
-                        .connectors
-                        .iter_mut()
-                        .find(|(_, c)| c.pipe.is_none() && c.spec.file_name == dirty_fname)
-                {
-                    reopen_engine_after_rollback(&mut conn.engine, &path, dirty_mode);
-                    let reopened_m = if dirty_mode == OpenMode::Output {
-                        OpenMode::Extend
-                    } else {
-                        dirty_mode
-                    };
-                    conn.active_mode = Some(reopened_m);
-                    conn.active_path = Some(path.clone());
-                }
-            } else {
-                for (k, m) in open_keys {
-                    let _ = st
-                        .connectors
-                        .get_mut(&k)
-                        .map(|conn| reopen_engine_after_rollback(&mut conn.engine, &path, m));
-                }
-            }
+        for entry in dirty_paths {
+            apply_single_dirty_rollback(&mut st.connectors, entry);
         }
 
         let locks = st.locks.clone();
         for conn in st.connectors.values_mut() {
             if let Some(p) = &conn.active_path {
                 locks.release_all_record_locks(p, conn.lock_id);
+                if conn.active_mode != Some(OpenMode::Input)
+                    && conn.pipe.is_none()
+                    && let Some(cp) = st.tx_checkpoints.get(p)
+                {
+                    bind_active_engine_tx_journal(&mut conn.engine, &cp.baseline, p);
+                }
             }
-            if let ConnectorEngine::Relative(rel) = &mut conn.engine {
-                let _ = rel.unlock_records();
+            match &mut conn.engine {
+                ConnectorEngine::Relative(rel) => {
+                    let _ = rel.unlock_records();
+                }
+                ConnectorEngine::Indexed(isam) => {
+                    isam.file.unlock_records();
+                }
+                ConnectorEngine::Sequential(_) | ConnectorEngine::LineSequential(_) => {}
             }
         }
     });
@@ -957,7 +1935,9 @@ fn flush_connector_buffers(engine: &mut ConnectorEngine) {
         ConnectorEngine::Relative(rel) => {
             let _ = rel.sync_flush();
         }
-        ConnectorEngine::Indexed(_) => {}
+        ConnectorEngine::Indexed(isam) => {
+            let _ = isam.file.sync_flush();
+        }
     }
 }
 
@@ -1437,11 +2417,13 @@ pub unsafe extern "C" fn coblang_rt_file_open(
     };
 
     let mode = decode_open_mode(mode_code);
+    let base_opt = opt_code & 0xFF;
+    let retry = coblang_hir::HirFileRetrySpec::decode_abi_bits(opt_code);
     with_fileio_state_mut(|st| {
         st.clear_staging();
         let locks = st.locks.clone();
         let mut out_lc: Option<i64> = None;
-        let (key, fname, opened_path, raw_mf_status, status_code) = {
+        let (key, raw_mf_status, status_code) = {
             let Ok((key, conn)) = ensure_connector_registered(
                 &mut st.connectors,
                 &mut st.next_id,
@@ -1454,25 +2436,28 @@ pub unsafe extern "C" fn coblang_rt_file_open(
                 let fh_reg = ensure_connector_fh_reg(&mut st.fh_regs, &key, conn, 0);
                 // SAFETY: `fh_reg.fcd_buf` is a pinned 216-byte `FCD3` block and `dyn_opt` spans valid caller bytes.
                 let code =
-                    unsafe { dispatch_callfh_open(callfh, conn, fh_reg, dyn_opt, mode, opt_code) };
+                    unsafe { dispatch_callfh_open(callfh, conn, fh_reg, dyn_opt, mode, base_opt) };
                 conn.tx_marked_dirty.set(false);
                 conn.last_code = code;
                 maybe_trace_open(conn, mode, code);
-                (key, conn.spec.file_name.clone(), None, None, code)
+                (key, None, code)
             } else {
                 if let Some(fh_reg) = st.fh_regs.get(&key) {
                     // SAFETY: `fh_reg` holds valid `FCD3` and `KDB` buffers; any modified `FCD-FILENAME-ADDRESS` was set by COBOL `SET ... TO ADDRESS OF ...`.
                     unsafe { sync_fh_reg_before_open(conn, fh_reg) };
                 }
-                let code = execute_open_on_connector(
-                    conn,
-                    dyn_opt,
-                    mode,
-                    opt_code,
-                    (lin_body, lin_footing, lin_top, lin_bottom),
-                    &locks,
-                    &mut out_lc,
-                );
+                let code = run_with_lock_retry(retry, || {
+                    execute_open_on_connector(
+                        conn,
+                        dyn_opt,
+                        mode,
+                        base_opt,
+                        (lin_body, lin_footing, lin_top, lin_bottom),
+                        &locks,
+                        &mut st.tx_checkpoints,
+                        &mut out_lc,
+                    )
+                });
                 conn.tx_marked_dirty.set(false);
                 conn.last_code = code;
                 maybe_trace_open(conn, mode, code);
@@ -1484,15 +2469,9 @@ pub unsafe extern "C" fn coblang_rt_file_open(
                 } else {
                     None
                 };
-                let op_path = (conn.pipe.is_none() && is_status_success(code))
-                    .then(|| conn.active_path.clone())
-                    .flatten();
-                (key, conn.spec.file_name.clone(), op_path, raw_mf, code)
+                (key, raw_mf, code)
             }
         };
-        if let Some(ref p) = opened_path {
-            record_tx_open_baseline(&mut st.tx_checkpoints, &fname, p, mode);
-        }
         if let Some(lc) = out_lc {
             st.last_linage_counter = lc;
         }
@@ -1506,8 +2485,12 @@ pub unsafe extern "C" fn coblang_rt_file_open(
             // SAFETY: Caller guarantees non-null `status_ptr` points to 2 writable bytes.
             unsafe { store_status_if_present(status_ptr, status_code) };
         }
-        if opt_code == 7 && !is_status_success(status_code) {
-            crate::m13_abi::note_io_exception(*status_code.as_bytes(), &fname);
+        if base_opt == 7 && !is_status_success(status_code) {
+            let fname = st
+                .connectors
+                .get(&key)
+                .map_or("", |c| c.spec.file_name.as_str());
+            crate::m13_abi::note_io_exception(*status_code.as_bytes(), fname);
             return select_matching_declarative_rc(decl_mask, Some(mode))
                 .unwrap_or(POST_IO_FIRE_AT_END);
         }
@@ -1665,15 +2648,18 @@ pub unsafe extern "C" fn coblang_rt_file_read(
         &mut []
     };
 
+    let raw_lock = lock_code & 0xFF;
+    let retry = coblang_hir::HirFileRetrySpec::decode_abi_bits(lock_code);
     with_fileio_state_mut(|st| {
         st.clear_staging();
+        let locks = st.locks.clone();
         let mut staged_len = -1_i64;
         let mut staged_rel = -1_i64;
         let (key, cur_mode, status_code) = {
             let Ok((key, conn)) = ensure_connector_registered(
                 &mut st.connectors,
                 &mut st.next_id,
-                &st.locks,
+                &locks,
                 spec_bytes,
             ) else {
                 return POST_IO_FATAL_ABORT;
@@ -1702,16 +2688,13 @@ pub unsafe extern "C" fn coblang_rt_file_read(
                     )
                 }
             } else {
-                execute_read_on_connector(
+                dispatch_native_connector_read(
                     conn,
+                    &locks,
                     rec_buf,
-                    read_kind,
-                    resolved_kidx,
-                    explicit_key.as_deref(),
-                    rel_key_in,
-                    decode_read_lock(lock_code),
-                    &mut staged_len,
-                    &mut staged_rel,
+                    (read_kind, resolved_kidx, raw_lock, retry),
+                    (explicit_key.as_deref(), rel_key_in),
+                    (&mut staged_len, &mut staged_rel),
                 )
             };
             conn.last_code = code;
@@ -1741,6 +2724,55 @@ pub unsafe extern "C" fn coblang_rt_file_read(
             !status_ptr.is_null(),
             decl_mask,
             false,
+        )
+    })
+}
+
+/// Dispatches a non-EXTFH `READ` (including `ADVANCING ON LOCK` and `RETRY`) on `conn`.
+///
+/// # Arguments
+///
+/// * `conn` - Active [`ManagedConnector`].
+/// * `locks` - Shared [`FileLockRegistry`].
+/// * `rec_buf` - Destination record buffer.
+/// * `mode_args` - Tuple `(read_kind, resolved_kidx, raw_lock, retry)`.
+/// * `key_args` - Tuple `(explicit_key, rel_key_in)`.
+/// * `staged_outs` - Mutable output pair `(staged_len, staged_rel)`.
+fn dispatch_native_connector_read(
+    conn: &mut ManagedConnector,
+    locks: &FileLockRegistry,
+    rec_buf: &mut [u8],
+    mode_args: (i32, u16, i32, coblang_hir::HirFileRetrySpec),
+    key_args: (Option<&[u8]>, i64),
+    staged_outs: (&mut i64, &mut i64),
+) -> FileStatusCode {
+    let (read_kind, resolved_kidx, raw_lock, retry) = mode_args;
+    let (explicit_key, rel_key_in) = key_args;
+    let (staged_len, staged_rel) = staged_outs;
+    if raw_lock == 5 && read_kind != 2 {
+        return execute_advancing_on_lock_read(
+            conn, locks, rec_buf, read_kind, staged_len, staged_rel,
+        );
+    }
+    let eff_lock = if raw_lock == 0
+        && matches!(conn.engine, ConnectorEngine::Relative(_))
+        && conn.spec.lock_mode != HirFileLockMode::Automatic
+    {
+        ReadLockPolicy::WithNoLock
+    } else {
+        decode_read_lock(raw_lock)
+    };
+    run_with_lock_retry(retry, || {
+        execute_read_on_connector(
+            conn,
+            rec_buf,
+            read_kind,
+            resolved_kidx,
+            explicit_key,
+            rel_key_in,
+            eff_lock,
+            staged_len,
+            staged_rel,
         )
     })
 }
@@ -1909,13 +2941,17 @@ pub unsafe extern "C" fn coblang_rt_file_rewrite(
         return POST_IO_FATAL_ABORT;
     };
 
+    let base_inl = inline_flags & 0x3;
+    let rw_with_no_lock = (inline_flags & 0x4) != 0;
+    let retry = coblang_hir::HirFileRetrySpec::decode_abi_bits(inline_flags);
     with_fileio_state_mut(|st| {
         st.clear_staging();
+        let locks = st.locks.clone();
         let (key, cur_mode, status_code) = {
             let Ok((key, conn)) = ensure_connector_registered(
                 &mut st.connectors,
                 &mut st.next_id,
-                &st.locks,
+                &locks,
                 spec_bytes,
             ) else {
                 return POST_IO_FATAL_ABORT;
@@ -1930,7 +2966,13 @@ pub unsafe extern "C" fn coblang_rt_file_rewrite(
                 // SAFETY: `fh_reg.fcd_buf` is a pinned `FCD3` block and `rec_slice` is valid.
                 unsafe { dispatch_callfh_rewrite(callfh, fh_reg, rec_slice, rel_key_in) }
             } else {
-                execute_rewrite_on_connector(conn, rec_slice, rel_key_in)
+                let c = run_with_lock_retry(retry, || {
+                    execute_rewrite_on_connector(conn, rec_slice, rel_key_in)
+                });
+                if rw_with_no_lock && is_status_success(c) {
+                    release_rewrite_record_lock(conn, &locks, rec_slice, rel_key_in);
+                }
+                c
             };
             conn.last_code = code;
             maybe_trace_rewrite(conn, rec_slice, rel_key_in, code);
@@ -1947,7 +2989,7 @@ pub unsafe extern "C" fn coblang_rt_file_rewrite(
             status_code,
             cur_mode,
             2,
-            inline_flags,
+            base_inl,
             !status_ptr.is_null(),
             decl_mask,
             false,
@@ -2320,6 +3362,10 @@ pub unsafe extern "C" fn coblang_rt_file_unlock(
                 locks.release_all_record_locks(p, conn.lock_id);
                 match &mut conn.engine {
                     ConnectorEngine::Relative(rel) => rel.unlock_records(),
+                    ConnectorEngine::Indexed(isam) => {
+                        isam.file.unlock_records();
+                        FileStatusKind::Success00.code()
+                    }
                     _ => FileStatusKind::Success00.code(),
                 }
             };
@@ -2349,13 +3395,13 @@ pub unsafe extern "C" fn coblang_rt_file_unlock(
 /// * `spec_bytes` - Raw `FileConnectorWireSpec` byte slice.
 fn peek_wire_registry_key(spec_bytes: &[u8]) -> Result<ConnectorRegistryKey> {
     if spec_bytes.get(..4) != Some(b"CBFC") {
-        return Err(coblang_common::CoblangError::InvalidDomainValue {
+        return Err(CoblangError::InvalidDomainValue {
             domain_type: "FileConnectorWireSpec",
             value: spec_bytes.len().to_string(),
             reason: String::from("missing CBFC wire header"),
         });
     }
-    let invalid = || coblang_common::CoblangError::InvalidDomainValue {
+    let invalid = || CoblangError::InvalidDomainValue {
         domain_type: "FileConnectorWireSpec",
         value: spec_bytes.len().to_string(),
         reason: String::from("truncated or invalid connector identity header"),
@@ -2412,8 +3458,10 @@ fn ensure_connector_registered<'a>(
         std::collections::btree_map::Entry::Vacant(v) => {
             let (spec, ext, pk_ovr, alt_ovrs) =
                 decode_file_connector_spec_with_key_col(spec_bytes)?;
-            let lock_id = FileConnectorId::new(*next_id);
+            let batch_hint = decode_wire_lock_batch_hint(spec_bytes);
+            let proc_id = NEXT_PROCESS_CONNECTOR_ID.fetch_add(1, AtomicOrdering::Relaxed);
             *next_id = next_id.saturating_add(1);
+            let lock_id = FileConnectorId::new(proc_id);
             let engine = if spec.organization == HirFileOrganization::Indexed {
                 build_indexed_adapter_with_key_col(&spec, &ext, &pk_ovr, &alt_ovrs)?
             } else {
@@ -2435,6 +3483,7 @@ fn ensure_connector_registered<'a>(
                 last_code: FileStatusKind::Success00.code(),
                 env_cache: Cell::new(CachedConnectorEnv::default()),
                 tx_marked_dirty: Cell::new(false),
+                batch_hint,
             })
         }
     };
@@ -3712,7 +4761,7 @@ fn prepare_sequential_and_linage_open(
     Ok(())
 }
 
-/// Executes `OPEN` against `conn`, handling path resolution, pipes, OS `flock`, and `LINAGE`.
+/// Executes `OPEN` against `conn`, handling path resolution, pipes, OS `flock`, WAL baseline, and `LINAGE`.
 ///
 /// # Arguments
 ///
@@ -3722,7 +4771,12 @@ fn prepare_sequential_and_linage_open(
 /// * `opt_code` - `HirOpenOption` integer code.
 /// * `lin_vals` - `(body, footing, top, bottom)` `LINAGE` values.
 /// * `locks` - Shared [`FileLockRegistry`].
+/// * `tx_checkpoints` - Thread transactional checkpoint map.
 /// * `out_lc` - Output `LINAGE-COUNTER` value when `LINAGE` is active.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Coordinates full OPEN path resolution, advisory locks, WAL baseline, and LINAGE."
+)]
 fn execute_open_on_connector(
     conn: &mut ManagedConnector,
     dyn_opt: Option<&[u8]>,
@@ -3730,6 +4784,7 @@ fn execute_open_on_connector(
     opt_code: i32,
     lin_vals: (i64, i64, i64, i64),
     locks: &FileLockRegistry,
+    tx_checkpoints: &mut BTreeMap<PathBuf, TxCheckpoint>,
     out_lc: &mut Option<i64>,
 ) -> FileStatusCode {
     if conn.active_mode.is_some() {
@@ -3748,6 +4803,7 @@ fn execute_open_on_connector(
 
     let eff_sharing = map_sharing_mode(conn.spec.sharing_mode, opt_code);
     let wants_exclusive = conn.spec.lock_mode == HirFileLockMode::Exclusive
+        || conn.batch_hint == FileLockBatchHint::MassUpdate
         || opt_code == 3
         || eff_sharing.is_some_and(LockSharingMode::is_exclusive);
     let gate_mode = resolve_write_gate_mode(mode, conn.spec.lock_mode, eff_sharing);
@@ -3764,6 +4820,17 @@ fn execute_open_on_connector(
         } else {
             resolved_path.is_file()
         };
+    if mode == OpenMode::Output && existed_before {
+        capture_pre_truncate_checkpoint(tx_checkpoints, &resolved_path);
+    } else if !vfs_active
+        && existed_before
+        && conn.spec.organization == HirFileOrganization::Indexed
+        && !tx_checkpoints.contains_key(&resolved_path)
+        && resolve_effective_io_override(&conn.spec.file_name, Some(&resolved_path)).with_rollback
+            != Some(false)
+    {
+        maybe_recover_orphaned_isam_wal(&resolved_path);
+    }
     let already_open_in_proc = pipe_opt.is_none() && locks.has_open_connectors(&resolved_path);
     let pre_locks = if !vfs_active && existed_before && !already_open_in_proc {
         match acquire_os_locks_for_path(&resolved_path, wants_exclusive, gate_mode) {
@@ -3774,6 +4841,12 @@ fn execute_open_on_connector(
         None
     };
 
+    let isam_opts = IsamOpenPolicy {
+        lock_mode: conn.spec.lock_mode,
+        sharing_mode: conn.spec.sharing_mode,
+        batch_hint: conn.batch_hint,
+        exclusive: wants_exclusive,
+    };
     let code = match &mut conn.engine {
         ConnectorEngine::Sequential(seq) => seq.open(&resolved_path, mode),
         ConnectorEngine::LineSequential(ls) => ls.open(&resolved_path, mode),
@@ -3784,11 +4857,11 @@ fn execute_open_on_connector(
             mode,
             locks,
             conn.lock_id,
-            wants_exclusive,
+            isam_opts,
         ),
     };
 
-    finalize_open_attempt(
+    let final_code = finalize_open_attempt(
         conn,
         code,
         mode,
@@ -3800,7 +4873,20 @@ fn execute_open_on_connector(
         pipe_opt,
         pre_locks,
         out_lc,
-    )
+    );
+    if conn.pipe.is_none() && is_status_success(final_code) {
+        let p = conn.active_path.as_deref().unwrap_or(Path::new(""));
+        record_tx_open_baseline(
+            tx_checkpoints,
+            &mut conn.engine,
+            &conn.spec.file_name,
+            conn.spec.organization,
+            p,
+            mode,
+            existed_before,
+        );
+    }
+    final_code
 }
 
 /// Finalizes connector state and OS advisory locks following an engine `open` attempt.
@@ -4573,26 +5659,115 @@ fn release_os_flock(file: File) {
     drop(Box::new(file));
 }
 
-/// Opens an [`IsamRuntimeAdapter`], rebinding its target path if closed and registering intra-process locks.
+/// Bundled lock, sharing, and batching hints passed to [`open_isam_adapter`].
+#[derive(Debug, Clone, Copy)]
+struct IsamOpenPolicy {
+    /// Declared connector [`HirFileLockMode`].
+    lock_mode: HirFileLockMode,
+    /// Optional declared [`HirFileSharingMode`].
+    sharing_mode: Option<HirFileSharingMode>,
+    /// Declared [`FileLockBatchHint`] (`MassUpdate` / `BulkAddition`).
+    batch_hint: FileLockBatchHint,
+    /// Whether an exclusive OS file lock is active on this open.
+    exclusive: bool,
+}
+
+/// Computes `(CleanPageCacheCapacity, SharedCacheCoherency, PageWritePolicy)` from [`IsamOpenPolicy`].
+///
+/// # Arguments
+///
+/// * `pol` - Bundled [`IsamOpenPolicy`].
+fn resolve_isam_tuning_policies(
+    pol: IsamOpenPolicy,
+) -> (
+    CleanPageCacheCapacity,
+    SharedCacheCoherency,
+    PageWritePolicy,
+) {
+    #[cfg(target_family = "wasm")]
+    {
+        let wasm_coalesce = pol.lock_mode != HirFileLockMode::Manual;
+        let pool_cap = if wasm_coalesce
+            || matches!(
+                pol.batch_hint,
+                FileLockBatchHint::MassUpdate | FileLockBatchHint::BulkAddition
+            ) {
+            CleanPageCacheCapacity::from_pool_capacity(CleanPagePoolCapacity::DEFAULT_MASS_UPDATE)
+        } else {
+            CleanPageCacheCapacity::COMPACT
+        };
+        let is_shared = !wasm_coalesce
+            && !pol.exclusive
+            && pol.batch_hint == FileLockBatchHint::None
+            && (pol.sharing_mode == Some(HirFileSharingMode::AllOther)
+                || matches!(
+                    pol.lock_mode,
+                    HirFileLockMode::Automatic | HirFileLockMode::Manual
+                ));
+        let coherency = if is_shared {
+            SharedCacheCoherency::CrossProcessGeneration
+        } else {
+            SharedCacheCoherency::LocalConnectorOnly
+        };
+        let write_policy = if pol.batch_hint == FileLockBatchHint::BulkAddition || wasm_coalesce {
+            PageWritePolicy::CoalesceDirtyPages
+        } else {
+            PageWritePolicy::WriteThrough
+        };
+        (pool_cap, coherency, write_policy)
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let pool_cap = if matches!(
+            pol.batch_hint,
+            FileLockBatchHint::MassUpdate | FileLockBatchHint::BulkAddition
+        ) {
+            CleanPageCacheCapacity::from_pool_capacity(CleanPagePoolCapacity::DEFAULT_MASS_UPDATE)
+        } else {
+            CleanPageCacheCapacity::COMPACT
+        };
+        let is_shared = !pol.exclusive
+            && pol.batch_hint == FileLockBatchHint::None
+            && (pol.sharing_mode == Some(HirFileSharingMode::AllOther)
+                || matches!(
+                    pol.lock_mode,
+                    HirFileLockMode::Automatic | HirFileLockMode::Manual
+                ));
+        let coherency = if is_shared {
+            SharedCacheCoherency::CrossProcessGeneration
+        } else {
+            SharedCacheCoherency::LocalConnectorOnly
+        };
+        let write_policy = if pol.batch_hint == FileLockBatchHint::BulkAddition {
+            PageWritePolicy::CoalesceDirtyPages
+        } else {
+            PageWritePolicy::WriteThrough
+        };
+        (pool_cap, coherency, write_policy)
+    }
+}
+
+/// Opens an [`IsamRuntimeAdapter`], configuring cache capacity, cross-process coherency, record locks, and `WalJournal`.
 ///
 /// # Arguments
 ///
 /// * `isam` - Mutable ISAM adapter.
 /// * `path` - Resolved target path.
 /// * `mode` - Requested [`OpenMode`].
-/// * `locks` - Intra-process [`FileLockRegistry`].
+/// * `locks` - Process-shared [`FileLockRegistry`].
 /// * `lock_id` - Connector handle.
-/// * `exclusive` - Whether exclusive lock mode is active.
+/// * `pol` - Bundled [`IsamOpenPolicy`].
 fn open_isam_adapter(
     isam: &mut IsamRuntimeAdapter,
     path: &mut PathBuf,
     mode: OpenMode,
     locks: &FileLockRegistry,
     lock_id: FileConnectorId,
-    exclusive: bool,
+    pol: IsamOpenPolicy,
 ) -> FileStatusCode {
+    let vfs_active = crate::wasm_host_abi::is_memory_vfs_mode_active();
     isam.bound_path.clone_from(path);
-    isam.file = if crate::wasm_host_abi::is_memory_vfs_mode_active() {
+    isam.file = if vfs_active {
         IsamFile::new_vfs(
             coblang_fileio::global_memory_vfs().clone(),
             &isam.bound_path,
@@ -4609,15 +5784,22 @@ fn open_isam_adapter(
         )
     };
     isam.file.set_duplicate_status_policy(isam.dup_policy);
+    let (pool_cap, coherency, write_policy) = resolve_isam_tuning_policies(pol);
+    isam.file.set_clean_page_cache_capacity(pool_cap);
+    isam.file.set_shared_coherency(coherency);
+    isam.file.set_write_policy(write_policy);
     let io_ovr = resolve_effective_io_override(&isam.file_name, Some(path));
     let strict_kc = io_ovr
         .keycheck
         .unwrap_or_else(|| !env_flag_disabled(&RuntimeEnvLookup, "COB_KEYCHECK"));
     isam.file.set_strict_keycheck(strict_kc);
-    let reg_mode = if exclusive {
+    let mapped_lmode = map_lock_mode(pol.lock_mode, pol.sharing_mode);
+    isam.file
+        .bind_record_locks(locks.clone(), path.as_path(), lock_id, mapped_lmode);
+    let reg_mode = if pol.exclusive {
         LockMode::Exclusive
     } else {
-        LockMode::Automatic
+        mapped_lmode
     };
     if let coblang_fileio::LockOutcome::Denied(kind) = locks.register_open(path, lock_id, reg_mode)
     {
@@ -4669,17 +5851,15 @@ pub fn has_file_ancestor(path: &Path) -> bool {
 /// * `err` - Underlying open error.
 /// * `is_dir` - Whether the target path is an existing directory (`"30"` on both Unix and Windows).
 #[must_use]
-fn classify_isam_open_error(err: &coblang_common::CoblangError, is_dir: bool) -> FileStatusKind {
+fn classify_isam_open_error(err: &CoblangError, is_dir: bool) -> FileStatusKind {
     if is_dir {
         return FileStatusKind::PermanentError30;
     }
     match err {
-        coblang_common::CoblangError::Io(io_err) if io_err.kind() == io::ErrorKind::NotFound => {
+        CoblangError::Io(io_err) if io_err.kind() == io::ErrorKind::NotFound => {
             FileStatusKind::FileNotFound35
         }
-        coblang_common::CoblangError::Io(io_err)
-            if io_err.kind() == io::ErrorKind::PermissionDenied =>
-        {
+        CoblangError::Io(io_err) if io_err.kind() == io::ErrorKind::PermissionDenied => {
             FileStatusKind::OpenPermissionDenied37
         }
         _ => FileStatusKind::PermanentError30,
@@ -5001,6 +6181,7 @@ fn execute_read_on_connector(
             read_kind,
             key_idx,
             explicit_key,
+            lock_pol,
             out_len,
         ),
     }
@@ -5085,7 +6266,7 @@ fn strip_line_ending(raw: &[u8]) -> &[u8] {
     s.strip_suffix(b"\r").unwrap_or(s)
 }
 
-/// Executes sequential or keyed `READ` on an [`IsamRuntimeAdapter`].
+/// Executes sequential or keyed `READ` on an [`IsamRuntimeAdapter`] honoring `lock_pol`.
 ///
 /// # Arguments
 ///
@@ -5095,7 +6276,12 @@ fn strip_line_ending(raw: &[u8]) -> &[u8] {
 /// * `read_kind` - `0 = Next`, `1 = Previous`, `2 = Random`.
 /// * `key_idx` - Key index (`0 = primary`, `1.. = alternate`).
 /// * `explicit_key` - Optional explicit `KEY IS` slice.
+/// * `lock_pol` - Per-statement [`ReadLockPolicy`].
 /// * `out_len` - Output actual record length.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes keyed/sequential ISAM read parameters and per-statement ReadLockPolicy."
+)]
 fn execute_isam_read(
     isam: &mut IsamRuntimeAdapter,
     rec_buf: &mut [u8],
@@ -5103,6 +6289,7 @@ fn execute_isam_read(
     read_kind: i32,
     key_idx: u16,
     explicit_key: Option<&[u8]>,
+    lock_pol: ReadLockPolicy,
     out_len: &mut i64,
 ) -> FileStatusCode {
     if read_kind == 2 {
@@ -5112,7 +6299,10 @@ fn execute_isam_read(
         };
         let full_len = kspec.total_byte_len();
         let raw_key = build_full_isam_key(kspec, rec_buf, explicit_key, full_len);
-        match isam.file.read_by_key(key_handle, &raw_key) {
+        match isam
+            .file
+            .read_by_key_with_lock(key_handle, &raw_key, lock_pol)
+        {
             Ok((kind, rec_opt)) => {
                 if kind.code().is_success() {
                     isam.active_kor = key_idx;
@@ -5127,9 +6317,9 @@ fn execute_isam_read(
         }
     } else {
         let step = if read_kind == 1 {
-            isam.file.read_previous()
+            isam.file.read_previous_with_lock(lock_pol)
         } else {
-            isam.file.read_next()
+            isam.file.read_next_with_lock(lock_pol)
         };
         match step {
             Ok((kind, Some(bytes))) => {
@@ -5905,6 +7095,201 @@ const fn decode_close_disp(code: i32) -> CloseDisposition {
         2 => CloseDisposition::NoRewind,
         3 | 4 => CloseDisposition::ReelUnit,
         _ => CloseDisposition::Normal,
+    }
+}
+
+/// Polls `op` on `"51"` (`RecordLocked51`) or `"61"` (`FileSharingConflict61`) according to `retry`.
+///
+/// # Arguments
+///
+/// * `retry` - Decoded [`coblang_hir::HirFileRetrySpec`].
+/// * `op` - File operation closure returning [`FileStatusCode`].
+fn run_with_lock_retry<F: FnMut() -> FileStatusCode>(
+    retry: coblang_hir::HirFileRetrySpec,
+    mut op: F,
+) -> FileStatusCode {
+    let mut code = op();
+    let is_contended = |c: FileStatusCode| {
+        c == FileStatusKind::FileSharingConflict61.code()
+            || c == FileStatusKind::RecordLocked51.code()
+    };
+    if !is_contended(code) {
+        return code;
+    }
+    let sec_unit = crate::cob_builtins_abi::cobol_sleep_second_duration();
+    let poll_step = std::time::Duration::from_millis(
+        u64::try_from((sec_unit.as_millis() / 12).clamp(2, 20)).unwrap_or(10),
+    );
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    let _ = (sec_unit, poll_step);
+    match retry {
+        coblang_hir::HirFileRetrySpec::None
+        | coblang_hir::HirFileRetrySpec::Seconds(0)
+        | coblang_hir::HirFileRetrySpec::Times(0) => code,
+        coblang_hir::HirFileRetrySpec::Times(times) => {
+            for _ in 0..times {
+                #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+                std::thread::sleep(poll_step);
+                code = op();
+                if !is_contended(code) {
+                    break;
+                }
+            }
+            code
+        }
+        coblang_hir::HirFileRetrySpec::Seconds(secs) => {
+            #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+            let _ = secs;
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+            {
+                let deadline = std::time::Instant::now() + sec_unit.saturating_mul(u32::from(secs));
+                while is_contended(code) {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(poll_step.min(deadline.saturating_duration_since(now)));
+                    code = op();
+                }
+            }
+            code
+        }
+        coblang_hir::HirFileRetrySpec::Forever => {
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+            {
+                let safety_deadline = std::time::Instant::now() + sec_unit.saturating_mul(30);
+                while is_contended(code) && std::time::Instant::now() < safety_deadline {
+                    std::thread::sleep(poll_step);
+                    code = op();
+                }
+            }
+            code
+        }
+    }
+}
+
+/// Executes sequential `READ NEXT/PREVIOUS ... ADVANCING ON LOCK`, skipping records locked by other connectors/processes.
+///
+/// # Arguments
+///
+/// * `conn` - Target connector.
+/// * `locks` - Shared [`FileLockRegistry`].
+/// * `rec_buf` - Destination `FD` record buffer.
+/// * `read_kind` - `0 = Next`, `1 = Previous`.
+/// * `out_len` - Output actual record byte length.
+/// * `out_rel` - Output 1-based `RELATIVE KEY`.
+fn execute_advancing_on_lock_read(
+    conn: &mut ManagedConnector,
+    locks: &FileLockRegistry,
+    rec_buf: &mut [u8],
+    read_kind: i32,
+    out_len: &mut i64,
+    out_rel: &mut i64,
+) -> FileStatusCode {
+    let pad = conn.spec.padding_byte;
+    let active_path = conn.active_path.clone();
+    match &mut conn.engine {
+        ConnectorEngine::Relative(rel) => {
+            let dir = if read_kind == 1 {
+                ReadDirection::Previous
+            } else {
+                ReadDirection::Next
+            };
+            let p = active_path.as_deref().unwrap_or(Path::new(""));
+            loop {
+                let res = rel.read_sequential(dir, ReadLockPolicy::WithNoLock);
+                if let Some(sk) = res.slot_key
+                    && matches!(
+                        locks.check_not_locked_by_other(p, conn.lock_id, sk.get()),
+                        coblang_fileio::LockOutcome::Denied(_)
+                    )
+                {
+                    continue;
+                }
+                if let Some(bytes) = &res.record {
+                    copy_record_into_fd(rec_buf, bytes, pad);
+                    *out_len = i64::try_from(res.actual_len.unwrap_or(bytes.len())).unwrap_or(0);
+                }
+                if let Some(sk) = res.slot_key {
+                    *out_rel = i64::try_from(sk.get()).unwrap_or(-1);
+                }
+                return res.status;
+            }
+        }
+        ConnectorEngine::Indexed(isam) => {
+            let p = active_path.as_deref().unwrap_or(Path::new(""));
+            loop {
+                let step = if read_kind == 1 {
+                    isam.file
+                        .read_previous_with_lock(ReadLockPolicy::WithNoLock)
+                } else {
+                    isam.file.read_next_with_lock(ReadLockPolicy::WithNoLock)
+                };
+                match step {
+                    Ok((kind, Some(bytes))) => {
+                        let pk_spec = isam.schema.primary_key();
+                        let pk_raw =
+                            build_full_isam_key(pk_spec, &bytes, None, pk_spec.total_byte_len());
+                        let slot = RecordLockSlotOffset::from_key_bytes(&pk_raw);
+                        if matches!(
+                            locks.check_slot_not_locked_by_other(p, conn.lock_id, slot),
+                            coblang_fileio::LockOutcome::Denied(_)
+                        ) {
+                            continue;
+                        }
+                        copy_record_into_fd(rec_buf, &bytes, pad);
+                        *out_len = i64::try_from(bytes.len()).unwrap_or(0);
+                        return kind.code();
+                    }
+                    Ok((kind, None)) => return kind.code(),
+                    Err(_) => return FileStatusKind::PermanentError30.code(),
+                }
+            }
+        }
+        _ => execute_read_on_connector(
+            conn,
+            rec_buf,
+            read_kind,
+            0,
+            None,
+            -1,
+            ReadLockPolicy::WithNoLock,
+            out_len,
+            out_rel,
+        ),
+    }
+}
+
+/// Releases any held single-record lock on the record rewritten by `REWRITE ... WITH NO LOCK`.
+///
+/// # Arguments
+///
+/// * `conn` - Target connector.
+/// * `locks` - Shared [`FileLockRegistry`].
+/// * `rec_slice` - Rewritten record bytes.
+/// * `rel_key_in` - 1-based `RELATIVE KEY`.
+fn release_rewrite_record_lock(
+    conn: &mut ManagedConnector,
+    locks: &FileLockRegistry,
+    rec_slice: &[u8],
+    rel_key_in: i64,
+) {
+    let path = conn.active_path.as_deref().unwrap_or(Path::new(""));
+    match &conn.engine {
+        ConnectorEngine::Relative(_) => {
+            if let Ok(slot_num) = u64::try_from(rel_key_in)
+                && slot_num > 0
+            {
+                locks.release_single_lock(path, conn.lock_id, slot_num);
+            }
+        }
+        ConnectorEngine::Indexed(isam) => {
+            let pk_spec = isam.schema.primary_key();
+            let pk_raw = build_full_isam_key(pk_spec, rec_slice, None, pk_spec.total_byte_len());
+            let slot = RecordLockSlotOffset::from_key_bytes(&pk_raw);
+            locks.release_single_lock_slot(path, conn.lock_id, slot);
+        }
+        _ => {}
     }
 }
 
@@ -6997,8 +8382,14 @@ unsafe fn dispatch_extfh_op(op: ExtfhOp, fcd: &mut DecodedFcd) {
                 if op == ExtfhOp::Unlock {
                     let p = conn.active_path.as_deref().unwrap_or("".as_ref());
                     locks.release_all_record_locks(p, conn.lock_id);
-                    if let ConnectorEngine::Relative(rel) = &mut conn.engine {
-                        let _ = rel.unlock_records();
+                    match &mut conn.engine {
+                        ConnectorEngine::Relative(rel) => {
+                            let _ = rel.unlock_records();
+                        }
+                        ConnectorEngine::Indexed(isam) => {
+                            isam.file.unlock_records();
+                        }
+                        ConnectorEngine::Sequential(_) | ConnectorEngine::LineSequential(_) => {}
                     }
                 }
                 fcd.status = *b"00";
@@ -7589,6 +8980,7 @@ fn finish_extfh_open_session(
             last_code: FileStatusKind::Success00.code(),
             env_cache: Cell::new(CachedConnectorEnv::default()),
             tx_marked_dirty: Cell::new(false),
+            batch_hint: FileLockBatchHint::None,
         };
         let mut dummy_lc = None;
         let code = execute_open_on_connector(
@@ -7598,12 +8990,11 @@ fn finish_extfh_open_session(
             0,
             (0, 0, 0, 0),
             &st.locks,
+            &mut st.tx_checkpoints,
             &mut dummy_lc,
         );
         fcd.status = *code.as_bytes();
         if is_status_success(code) {
-            let p = conn.active_path.as_deref().unwrap_or("".as_ref());
-            record_tx_open_baseline(&mut st.tx_checkpoints, &conn.spec.file_name, p, mode);
             let handle = st.next_extfh_handle;
             st.next_extfh_handle = st.next_extfh_handle.saturating_add(1);
             fcd.open_mode = Some(mode);
@@ -9142,6 +10533,8 @@ pub mod test_support {
         reason = "Exercises short-slice guard of `dispatch_raw_extfh_slice`."
     )]
     fn exercise_pipe_and_reader_fallbacks() {
+        #[cfg(unix)]
+        with_stdin_bytes(b"", || {});
         let mut short_fcd = [0_u8; 8];
         // SAFETY: `short_fcd` has no embedded non-zero pointers; tests `DecodedFcd::decode` `Err` path.
         let _ = unsafe { super::dispatch_raw_extfh_slice([0xFA, 0x00], &mut short_fcd) };
@@ -9223,19 +10616,33 @@ pub mod test_support {
     /// Exercises orphan transaction-checkpoint rollback cleanup.
     fn exercise_orphan_tx_rollback_fallback() {
         let orphan_tx = super::make_temp_pipe_path("orphan-tx");
+        let orphan_wal = super::make_temp_pipe_path("orphan-wal");
         super::with_fileio_state_mut(|st| {
             st.tx_checkpoints.insert(
                 orphan_tx.clone(),
                 super::TxCheckpoint {
-                    committed_bytes: Some(b"restored".to_vec()),
+                    baseline: super::TxBaselineKind::FullSnapshot(b"restored".to_vec()),
                     dirty: true,
                     dirty_file_name: Some(String::from("__ORPHAN_TX_FILE__")),
+                    dirty_mode: super::OpenMode::Io,
+                },
+            );
+            st.tx_checkpoints.insert(
+                orphan_wal.clone(),
+                super::TxCheckpoint {
+                    baseline: super::TxBaselineKind::IsamWal {
+                        owner_lock: None,
+                        mem_wal: None,
+                    },
+                    dirty: true,
+                    dirty_file_name: Some(String::from("__ORPHAN_ISAM_WAL_FILE__")),
                     dirty_mode: super::OpenMode::Io,
                 },
             );
         });
         super::rollback_all_active_connectors();
         let _ = std::fs::remove_file(&orphan_tx);
+        let _ = std::fs::remove_file(&orphan_wal);
     }
 
     /// Exercises internal pipe/reader/fatal-note fallback paths that require synthetic fault injection.
@@ -9361,5 +10768,36 @@ pub mod test_support {
     /// * `file` - Held lock [`File`].
     pub fn release_flock_for_test(file: File) {
         super::release_os_flock(file);
+    }
+
+    /// Registers an caller-supplied non-lockable `sidecar` descriptor for `path`
+    /// on `adapter` so tests can verify `fcntl(F_SETLK)` / `LockFileEx` kernel error propagation.
+    ///
+    /// # Arguments
+    ///
+    /// * `adapter` - Target [`super::OsByteRangeLockAdapter`].
+    /// * `path` - Logical data path to map to `sidecar`.
+    /// * `sidecar` - Non-lockable [`File`] (such as an anonymous pipe endpoint).
+    pub fn inject_pipe_sidecar_for_lock_error_test(
+        adapter: &super::OsByteRangeLockAdapter,
+        path: &Path,
+        sidecar: File,
+    ) {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut guard = adapter
+            .sidecars
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(canon, std::sync::Arc::new(sidecar));
+    }
+
+    /// Exposes `replay_closed_isam_wal` for missing/corrupt file error-branch testing.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Candidate `COBLISAM` data file path.
+    #[must_use]
+    pub fn replay_closed_isam_wal_for_test(path: &Path) -> bool {
+        super::replay_closed_isam_wal(path)
     }
 }

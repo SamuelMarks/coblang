@@ -1286,7 +1286,7 @@ fn driver_extra_flag_error_paths_and_shim_binaries() -> Result<()> {
     )?;
 
     for flag in [
-        "-fexec-charset=shift-jis",
+        "-fexec-charset=unknown-bogus-cp99999",
         "-fdefaultbyte=9999",
         "-fdpc-in-data=bogus",
     ] {
@@ -1301,6 +1301,32 @@ fn driver_extra_flag_error_paths_and_shim_binaries() -> Result<()> {
             &mut err,
         );
         assert_eq!(rc, EXIT_INPUT_ERROR);
+    }
+
+    for ok_flag in [
+        "-fexec-charset=shift-jis",
+        "-fexec-charset=gb18030",
+        "-finput-charset=utf-8",
+        "-fexec-national-charset=utf-16be",
+        "-fexec-sql=ocsql",
+        "-fexec-cics=dfhei1",
+    ] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let rc = execute_compiler_driver(
+            DriverFlavor::Coblang,
+            &svec(&["-fsyntax-only", ok_flag, "p.cob"]),
+            &[],
+            &tmp,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(
+            rc,
+            0,
+            "expected {ok_flag} to succeed: {}",
+            String::from_utf8_lossy(&err)
+        );
     }
 
     for bin in [

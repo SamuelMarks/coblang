@@ -710,8 +710,7 @@ fn ts_bindgen_generation_and_io_branches() -> Result<()> {
         pointer_width: PointerByteWidth::Bytes4,
         programs: vec![p1.clone(), p1],
         functions: vec![udf.clone(), udf],
-        classes: Vec::new(),
-        m13_units: Vec::new(),
+        ..HirModule::default()
     });
 
     let glue = generate_js_ts_glue_for_hir(&hir, &interner, "ledger", true)?;

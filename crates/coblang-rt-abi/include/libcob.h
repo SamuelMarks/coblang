@@ -242,7 +242,12 @@ int cob_cmp_int(const cob_field *f1, int n);
 int cob_cmp_uint(const cob_field *f1, unsigned int n);
 int cob_get_int(const cob_field *f);
 void cob_set_int(cob_field *f, int n);
+int64_t cob_get_llint(const cob_field *f);
+void cob_set_llint(cob_field *f, int64_t n);
 int cob_add_int(cob_field *f, int n, int opt);
+int cob_sub_int(cob_field *f, int n, int opt);
+int cob_get_switch(int index);
+void cob_set_switch(int index, int status);
 
 /* 256-bit exact decimal arithmetic. */
 void cob_decimal_init(cob_decimal *d);
@@ -255,7 +260,7 @@ void cob_decimal_add(cob_decimal *d1, const cob_decimal *d2);
 void cob_decimal_sub(cob_decimal *d1, const cob_decimal *d2);
 void cob_decimal_mul(cob_decimal *d1, const cob_decimal *d2);
 void cob_decimal_div(cob_decimal *d1, const cob_decimal *d2);
-int cob_decimal_pow(cob_decimal *d1, const cob_decimal *d2);
+void cob_decimal_pow(cob_decimal *d1, const cob_decimal *d2);
 int cob_decimal_cmp(const cob_decimal *d1, const cob_decimal *d2);
 
 /* Display, accept, and environment. */
@@ -277,7 +282,9 @@ void cob_set_environment(const cob_field *name, const cob_field *value);
 void *cob_resolve(const char *name);
 int cob_call_error(void);
 void cob_cancel(const char *name);
+void cob_cancel_field(const cob_field *f);
 int cob_call(const char *name, int argc, void *const *argv);
+int cob_call_field(const cob_field *f, const void *call_handle, int argc, void *const *argv);
 int cob_call_c_host(const char *name, int argc, void *const *argv);
 int cob_func(const char *name, int argc, void *const *argv);
 int cob_call_entry_vec(const void *func, int argc, const uintptr_t *argv);
@@ -412,7 +419,17 @@ int cob_watch_field_value(const char *mod_name, const char *expr);
 int cob_watch_check(char *mod_out, char *fld_out);
 
 /* Exported built-in system routines callable from C. */
+int CBL_AND(const uint8_t *src, uint8_t *dst, size_t length);
+int CBL_OR(const uint8_t *src, uint8_t *dst, size_t length);
 int CBL_NOR(const uint8_t *src, uint8_t *dst, size_t length);
+int CBL_XOR(const uint8_t *src, uint8_t *dst, size_t length);
+int CBL_IMP(const uint8_t *src, uint8_t *dst, size_t length);
+int CBL_NIMP(const uint8_t *src, uint8_t *dst, size_t length);
+int CBL_EQ(const uint8_t *src, uint8_t *dst, size_t length);
+int CBL_NOT(uint8_t *dst, size_t length);
+int CBL_TOUPPER(uint8_t *buf, size_t length);
+int CBL_TOLOWER(uint8_t *buf, size_t length);
+int CBL_OC_NANOSLEEP(const uint8_t *nanos_ptr);
 int CBL_GC_FORK(void);
 int CBL_GC_WAITPID(const uint8_t *pid_ptr);
 int CBL_GC_HOSTED(void *out_ptr, const char *name);
@@ -430,6 +447,26 @@ int CBL_ERROR_PROC(const uint8_t *flag, void *proc_param);
 int CBL_GET_PROGRAM_INFO(uint32_t func, void *param_block, char *name_buf, uint32_t *name_len);
 int C_GETPID(void);
 int C_PRINTABLE(uint8_t *buf, const uint8_t *repl_ptr);
+int SYSTEM(const uint8_t *cmd);
+
+/* Clean-room `cob_sys_*` C-ABI aliases for built-in `CBL_*` system routines. */
+#define cob_sys_and          CBL_AND
+#define cob_sys_or           CBL_OR
+#define cob_sys_nor          CBL_NOR
+#define cob_sys_xor          CBL_XOR
+#define cob_sys_imp          CBL_IMP
+#define cob_sys_nimp         CBL_NIMP
+#define cob_sys_eq           CBL_EQ
+#define cob_sys_not          CBL_NOT
+#define cob_sys_toupper      CBL_TOUPPER
+#define cob_sys_tolower      CBL_TOLOWER
+#define cob_sys_oc_nanosleep CBL_OC_NANOSLEEP
+#define cob_sys_hosted       CBL_GC_HOSTED
+#define cob_sys_exit_proc    CBL_EXIT_PROC
+#define cob_sys_error_proc   CBL_ERROR_PROC
+#define cob_sys_getpid       C_GETPID
+#define cob_sys_printable    C_PRINTABLE
+#define cob_sys_system       SYSTEM
 
 /* External File Handler (`EXTFH` / `-fcallfh`) 216-byte 64-bit `FCD3` control block & opcodes. */
 #define LDCOMPX2(a) \

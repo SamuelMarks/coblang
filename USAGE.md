@@ -70,8 +70,8 @@ cargo build -p coblang-rt-abi --lib --release
 #### Windows MSVC Release SDK Layout (`coblang-<tag>-<target>.zip` & `-pdb.zip`)
 - `bin\coblang.exe`, `bin\cobc-shim.exe`, `bin\cobcrun-shim.exe`, `bin\gcobol-shim.exe`, `bin\coblang-test.exe`, `bin\coblang-bench.exe`, `bin\coblang-wasm.exe`, `bin\wasm-ld.exe`, and `bin\coblang_rt.dll`
 - `lib\coblang_rt.dll.lib` (default shared-runtime import library so `.exe` and dynamically loaded `-m` `.dll`s share one unified run-unit state), `lib\coblang_rt.lib` (standalone `-static` archive), and prebuilt `lib\coblang\wasm32-{wasip1,wasip2,unknown-unknown}\` WebAssembly cross-compilation sysroots (`libcoblang_rt.a`, `libcoblang_rt_lto.a`, `coblang_rt.wasm`, WASI CRT/headers, and WASI P2 adapters; Linux and macOS native release SDKs embed the corresponding `bin/wasm-ld`, `bin/coblang-wasm`, and `lib/coblang/wasm32-*` sysroots)
-- `include\libcob.h`, `include\cblproto.cpy`, `include\cbltypes.cpy`, `include\posix-errno.cpy`, and `share\coblang\copy\xfhfcd*.cpy`
-- Companion `coblang-<tag>-<target>-pdb.zip` containing CodeView `.pdb` debug symbols (`coblang.pdb`, `coblang_rt.pdb`, shim `.pdb`s) for Visual Studio / WinDbg crash-dump symbolication.
+- `include\libcob.h` (expanded thread-safe foreign-thread C-ABI), `include\cblproto.cpy`, `include\cbltypes.cpy`, `include\posix-errno.cpy`, `share\coblang\copy\xfhfcd*.cpy`, and `share\coblang\gdb\{coblang_gdb.py,coblang_lldb.py}`
+- Companion `coblang-<tag>-<target>-pdb.zip` containing CodeView `.pdb` debug symbols (`coblang.pdb`, `coblang_rt.pdb`, shim `.pdb`s) for Visual Studio / WinDbg crash-dump symbolication, plus reproducible distro recipes under `packaging/{homebrew,debian,rpm,arch,nix,winget}/`.
 
 ### Building All Compiler, Shim, Runtime, & Test Binaries
 ```bash
@@ -87,7 +87,7 @@ cargo build -p coblang-rt-abi
 
 | Binary | Default Mode | Primary Use Case |
 | :--- | :--- | :--- |
-| `coblang` | `-m` (shared module unless `-x`/`-c`/`-S`/`-E` given) | Primary native & WebAssembly COBOL compiler CLI with MLIR/LLVM/WIT/JS inspection flags |
+| `coblang` | `-x` (executable unless `-m`/`-c`/`-S`/`-E` or `.so`/`.dylib`/`.dll`/`.o` `-o` given) | Primary native & WebAssembly COBOL compiler CLI with MLIR/LLVM/WIT/JS inspection flags |
 | `cobc-shim` | `-m` (shared module) | Drop-in `GnuCOBOL` `cobc` CLI compatibility for build scripts & Autotest suites |
 | `gcobol-shim` | `-x` (executable) | Drop-in GCC `gcobol` CLI compatibility for `gcc/testsuite/cobol.dg` & DejaGnu workflows |
 | `cobcrun-shim` | Dynamic module runner | Loads and executes compiled `-m` / `-shared` native modules (`.so`/`.dylib`/`.dll`) or `\0asm` WebAssembly modules via `wasmtime` (`cobcrun [-M <dir>] PROG [args...]`) |
@@ -147,7 +147,7 @@ coblang -fsyntax-only -t report_narrow.lst -T report_wide.lst --tlines=60 ledger
 | `--emit-mlir` | `EmitLlvmIr` (`MlirCobol`) | Emit verified custom `cobol.*` MLIR 20/23 module text |
 | `--emit-mlir-llvm` | `EmitLlvmIr` (`MlirLlvm`) | Emit lowered `llvm.*` MLIR 20/23 module text |
 | `-emit-llvm` | `EmitLlvmIr` (`LlvmIr`) | Emit LLVM 20/23 IR (`.ll`) |
-| `-S` | `EmitAssembly` | Emit target assembly (`.s`, including native x86_64/AArch64 and WebAssembly `.s`) |
+| `-S` | `EmitAssembly` | Emit target assembly (`.s`, across all 7 native ISAs and WebAssembly `.s`) |
 | `-c` | `CompileObject` | Emit relocatable object file (`.o` / `.obj` / WebAssembly `.o`) without linking |
 | `-m`, `-b`, `-shared` | `CompileModule` | Build dynamically loadable COBOL shared module (`.so` / `.dylib` / `.dll`) or WebAssembly reactor module (`.wasm`) |
 | `-x` | `BuildExecutable` | Build standalone native executable (`.exe`) or WASI command / P2 Component (`.wasm`) |
@@ -187,16 +187,20 @@ coblang -fsyntax-only -t report_narrow.lst -T report_wide.lst --tlines=60 ledger
 | `-D<name>[=<val>]`, `-D <name>[=<val>]` | Define CDF compilation variable for `>>IF` / `>>EVALUATE` |
 | `-t <file>`, `-T <file>`, `--tlines=<n>` | Write 80-column (`-t`) or 120-column (`-T`) compiler listing with `<n>` lines/page |
 | `-w`, `-Wall`, `-Wextra`, `-Werror` | Suppress all warnings, enable standard/extra warning groups, or promote warnings to hard errors |
-| `-W<group>`, `-Wno-<group>`, `-Werror=<group>` | Configure individual `WarningGroup` (`archaic`, `obsolete`, `redefinition`, `truncate`, `strict-typing`, `implicit-define`, `parentheses`, `terminator`, `sequence`, `column-overflow`, `call-params`, `dialect`, `unreachable`, `unused`) |
+| `-W<group>`, `-Wno-<group>`, `-Werror=<group>` | Configure individual `WarningGroup` (`archaic`, `obsolete`, `redefinition`, `overlap`, `possible-overlap`, `truncate`, `possible-truncate`, `typing`, `strict-typing`, `constant-expression`, `implicit-define`, `parentheses`, `terminator`, `sequence`, `column-overflow`, `call-params`, `dialect`, `additional`, `unfinished`/`pending`, `unreachable`, `unused`, `missing-period`, `missing-statement`, `ignored-error`, `others`, `ibm-cdf`, `goto-section`, `goto-different-section`, `suspicious-perform-thru`) |
 | `-fmax-errors=<n>` | Abort diagnostic emission after `<n>` hard errors |
 | `-debug`, `-fdebugging-line` | Compile column-7 `'D'` debugging lines and enable runtime bounds/debug checks |
 | `-fcobol-exceptions`, `-fec=<ec>`, `-fno-ec=<ec>` | Enable/disable ISO `EC-*` runtime exception checking globally or per category |
-| `-finternal-ebcdic`, `-fexec-charset=<cs>` | Configure internal EBCDIC (`CP1140`/`CP037`) or execution character set |
-| `-O0`, `-O`, `-O1`, `-O2`, `-O3`, `-Ofast`, `-Os`, `-Oz` | Select MLIR PassManager & LLVM 20/23 `TargetMachine` optimization pipeline (`-Oz` aggressively minimizes native & `.wasm` code size) |
-| `--target=<triple>`, `--target <triple>` | Target an explicit native or WebAssembly triple (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `wasm32-wasip1`, `wasm32-wasip1-threads`, `wasm32-wasip2`, `wasm32-unknown-unknown`, `wasm64-unknown-unknown`) |
-| `-march=<cpu>`, `-mcpu=<cpu>`, `-mtune=<cpu>` | Select target microarchitecture (`native`, `x86-64`, `x86-64-v2`, `x86-64-v3`, `x86-64-v4`, `apple-m1`, `armv8.2-a`) |
+| `-fref-mod-zero-length`, `-fref-mod-group-bounds`, `-fhp-octal-literals` | Configure zero-length / group-bound `EC-BOUND-REF-MOD` policy or HP `%777` octal literal lexing |
+| `-finternal-ebcdic`, `-finput-charset=<cp>`, `-fexec-charset=<cp>`, `-fexec-national-charset=<cp>` | Transcode source/execution/national encodings via `CodepageId` (`IBM037`..`IBM1140` EBCDIC, `ISO-8859-1/2/15`, `CP437/850/858`, `Windows-1252`, `Shift_JIS`/`CP932`, `EUC-JP`, `GB18030`, `UTF-8/16/32`) |
+| `-fexec-sql=<ocsql\|gixsql\|external:prog>`, `-fexec-cics=<dfhei1\|external:prog>` | Lower `EXEC SQL` / `EXEC CICS` blocks to `SQLCA` + `CALL` statements with `ExpansionId` source-map provenance |
+| `-O0`, `-O`, `-O1`, `-O2`, `-O3`, `-Ofast`, `-Os`, `-Oz` | Select MLIR PassManager & LLVM 20/23 `TargetMachine` optimization pipeline (`-O1`/`-O2` outlines `19..=37`-digit decimal helpers; `-Oz` minimizes native & `.wasm` size) |
+| `--target=<triple>`, `--target <triple>` | Target an explicit native or WebAssembly triple (`x86_64-*`, `aarch64-*`, `s390x-unknown-linux-gnu`, `powerpc64le-*`/`powerpc64-*`, `riscv64gc-*`, `i686-*`, `armv7-*`, `wasm32-wasip1`, `wasm32-wasip1-threads`, `wasm32-wasip2`, `wasm32-unknown-unknown`, `wasm64-unknown-unknown`) |
+| `--sysroot=<dir>`, `-fuse-ld=<ld>`, `-pthread` | Override cross-compilation C/runtime sysroot, select linker driver (`lld`, `lld-link`, `bfd`, `gold`, `mold`), or link POSIX pthreads |
+| `-march=<cpu>`, `-mcpu=<cpu>`, `-mtune=<cpu>` | Select target microarchitecture (`native`, `x86-64`, `x86-64-v2`..`v4`, `apple-m1`, `armv8.2-a`, `z13`..`z16`, `pwr8`..`pwr10`, `generic-rv64`) |
 | `-flto`, `-flto=thin`, `-flto=full`, `-static` | Enable Cross-Language ThinLTO/FatLTO bitcode emission (including `libcoblang_rt_lto.a` on WebAssembly) and/or standalone static `coblang_rt` linkage |
-| `-g`, `-gdwarf`, `-gcodeview` | Emit debug info (CodeView/`.pdb` on `*-windows-msvc` COFF, DWARF v4 on ELF/Mach-O, and embedded DWARF `.debug_*` custom sections on WebAssembly) |
+| `-fsanitize=address`, `-fsanitize=undefined`, `-fno-sanitize=...` | Enable LLVM AddressSanitizer (`asan`) and/or UndefinedBehaviorSanitizer (`bounds-checking`) instrumentation (`SanitizerSet`) |
+| `-g`, `-gdwarf`, `-gdwarf-4`, `-gdwarf-5`, `-gcodeview` | Emit hierarchical `DebugTypeTree` debug info (DWARF v4/v5 `01..49` structs, `REDEFINES` unions, scaled decimals on ELF/Mach-O/WASM; CodeView/`.pdb` on `*-windows-msvc` COFF; inspectable via `scripts/coblang_gdb.py` & `scripts/coblang_lldb.py`) |
 | `-j[=<args>]`, `--job[=<args>]`, `--run[=<args>]` | Immediately execute the compiled native binary or WebAssembly `.wasm` module (via `wasmtime run`) after linking |
 | `-L <dir>`, `-l <lib>`, `-M <dir>` | Add native/WASM linker search directory, link C/system library, or add dynamic module directory |
 
@@ -259,6 +263,8 @@ Compiled executables and `cobcrun-shim` honor standard clean-room runtime enviro
 | `DD_<NAME>` / `dd_<name>` / `<NAME>` | `coblang-fileio` | Mainframe JCL-style external file path mapping for `SELECT ... ASSIGN TO <NAME>` |
 | `COB_LS_FIXED` / `COB_LS_NULLS` | `coblang-fileio` | Preserve trailing spaces (`COB_LS_FIXED=1`) or escape binary bytes (`COB_LS_NULLS=1`) in `LINE SEQUENTIAL` files |
 | `COB_SORT_MEMORY` | `coblang-sort` | Maximum in-memory buffer size in bytes before spilling sorted runs to temporary merge files |
+| `COB_MOUSE_FLAGS` | `coblang-screen` | Enable SGR-1006 / X10 terminal mouse tracking and `CRT STATUS` (`2041`..`2099`) / `CURSOR` writebacks |
+| `TERMINFO` / `TERM` | `coblang-screen` | Binary `terminfo` (`0x011A` / `0x021E`) capability database search override and terminal type |
 | `COB_SWITCH_0` .. `COB_SWITCH_36` | `coblang-rt-core` | Initialize `SPECIAL-NAMES` external `SWITCH-n` (`ON`/`1` vs `OFF`/`0`) |
 
 ---
@@ -274,18 +280,21 @@ cargo run -p coblang-test-runner --bin coblang-test -- run --bundle tests/ported
 cargo run -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --tag feature:arith --filter multiply -j 8
 
 # Debug a single test ID with verbose step stdout/stderr
-cargo run -p coblang-test-runner --bin coblang-test -- run-one --bundle tests/ported/gnucobol/data_packed.bundle --id gnucobol/data_packed/0001
+cargo run -p coblang-test-runner --bin coblang-test -- run-one --bundle tests/ported/gnucobol/data_packed.bundle --id gnucobol/data_packed/0001_packed_decimal_dump
 ```
 
 ### Ratchet Baseline Expectations & Regenerate Scoreboard (Native & WebAssembly)
 ```bash
-# Native host conformance ratchet & scoreboard
+# Native host conformance ratchet & scoreboard (2,516 PASS / 0 XFAIL / 11 SKIP / 0 FAIL)
 cargo run -p coblang-test-runner --bin coblang-test -- run --bundle-dir tests --baseline tests/expectations/baseline.toml --write-baseline tests/expectations/baseline.toml --ratchet -j 8
 cargo run -p coblang-test-runner --bin coblang-test -- summary --bundle-dir tests --output tests/expectations/SCOREBOARD.md --json tests/expectations/SCOREBOARD.json -j 8
 
-# WebAssembly (wasm32-wasip1 under Wasmtime) conformance ratchet & scoreboard
+# WebAssembly (wasm32-wasip1 under Wasmtime) conformance ratchet & scoreboard (2,328 PASS / 63 XFAIL / 136 SKIP / 0 FAIL)
 cargo run -p coblang-test-runner --bin coblang-test -- run --target wasm32-wasip1 --wasm-runner wasmtime --bundle-dir tests --baseline tests/expectations/baseline-wasm32-wasip1.toml --ratchet -j 8
 cargo run -p coblang-test-runner --bin coblang-test -- summary --target wasm32-wasip1 --wasm-runner wasmtime --bundle-dir tests --output tests/expectations/SCOREBOARD_WASM.md --json tests/expectations/SCOREBOARD_WASM.json -j 8
+
+# Enterprise stress suite (250k-LOC COPY batch, 4-process ISAM WAL contention, external SORT spill)
+cargo run --release -p coblang-bench-runner --bin coblang-bench -- run-suite --tier=enterprise
 ```
 
 ### Export LLVM `lit` Suite

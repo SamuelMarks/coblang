@@ -1,6 +1,6 @@
 //! Binary wire codec and ABI dispatch constants shared between `coblang-mlir::lower_m14` and `coblang-rt-abi::fileio_abi`.
 
-use coblang_common::{CoblangError, Result};
+use coblang_common::{CoblangError, FileLockBatchHint, Result};
 use coblang_hir::{
     HirAltKeySuppression, HirDuplicateKeyPolicy, HirFileAccessMode, HirFileLockMode,
     HirFileOptionality, HirFileOrganization, HirFileSharingMode, HirKeySegment,
@@ -879,6 +879,45 @@ pub fn decode_file_connector_spec_with_key_col(
     Ok((spec, ext, pk_ovr, alt_ovrs))
 }
 
+/// 4-byte magic suffix identifying an optional [`FileLockBatchHint`] trailer (`b"LBHT"`).
+const FILE_WIRE_BATCH_HINT_MAGIC: &[u8; 4] = b"LBHT";
+
+/// Appends a 5-byte [`FileLockBatchHint`] trailer (`b"LBHT"` + tag) when `hint` is non-default.
+///
+/// # Arguments
+///
+/// * `wire_bytes` - Mutable serialized connector wire payload.
+/// * `hint` - Connector [`FileLockBatchHint`] (`MassUpdate` or `BulkAddition`).
+pub fn append_wire_lock_batch_hint(wire_bytes: &mut Vec<u8>, hint: FileLockBatchHint) {
+    let tag = match hint {
+        FileLockBatchHint::None => return,
+        FileLockBatchHint::MassUpdate => 1_u8,
+        FileLockBatchHint::BulkAddition => 2_u8,
+    };
+    wire_bytes.extend_from_slice(FILE_WIRE_BATCH_HINT_MAGIC);
+    wire_bytes.push(tag);
+}
+
+/// Extracts any trailing [`FileLockBatchHint`] appended by [`append_wire_lock_batch_hint`].
+///
+/// # Arguments
+///
+/// * `wire_bytes` - Serialized connector wire payload.
+#[must_use]
+pub fn decode_wire_lock_batch_hint(wire_bytes: &[u8]) -> FileLockBatchHint {
+    let Some(tail_start) = wire_bytes.len().checked_sub(5) else {
+        return FileLockBatchHint::None;
+    };
+    if wire_bytes.get(tail_start..tail_start + 4) != Some(FILE_WIRE_BATCH_HINT_MAGIC) {
+        return FileLockBatchHint::None;
+    }
+    match wire_bytes.last().copied().unwrap_or(0) {
+        1 => FileLockBatchHint::MassUpdate,
+        2 => FileLockBatchHint::BulkAddition,
+        _ => FileLockBatchHint::None,
+    }
+}
+
 /// Unit tests for [`FileConnectorWireExt`] trailer encoding and decoding.
 #[cfg(test)]
 mod tests {
@@ -999,5 +1038,37 @@ mod tests {
             assert!(decode_file_connector_spec_with_ext(&corrupted).is_err());
         }
         Ok(())
+    }
+
+    /// Exercises `append_wire_lock_batch_hint` and `decode_wire_lock_batch_hint` trailer roundtrips.
+    #[test]
+    fn wire_lock_batch_hint_roundtrip_and_invalid_tag() {
+        let spec = fixture_spec();
+        let full = encode_file_connector_spec(&spec);
+        assert_eq!(
+            decode_wire_lock_batch_hint(b"tiny"),
+            FileLockBatchHint::None
+        );
+        assert_eq!(decode_wire_lock_batch_hint(&full), FileLockBatchHint::None);
+        let mut with_mass = full.clone();
+        append_wire_lock_batch_hint(&mut with_mass, FileLockBatchHint::None);
+        assert_eq!(with_mass.len(), full.len());
+        append_wire_lock_batch_hint(&mut with_mass, FileLockBatchHint::MassUpdate);
+        assert_eq!(
+            decode_wire_lock_batch_hint(&with_mass),
+            FileLockBatchHint::MassUpdate
+        );
+        let mut with_bulk = full;
+        append_wire_lock_batch_hint(&mut with_bulk, FileLockBatchHint::BulkAddition);
+        assert_eq!(
+            decode_wire_lock_batch_hint(&with_bulk),
+            FileLockBatchHint::BulkAddition
+        );
+        let mut bad_hint = b"0123LBHT\x09".to_vec();
+        assert_eq!(
+            decode_wire_lock_batch_hint(&bad_hint),
+            FileLockBatchHint::None
+        );
+        bad_hint.clear();
     }
 }

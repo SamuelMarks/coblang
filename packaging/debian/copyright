@@ -1,0 +1,7 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: coblang
+Source: https://github.com/SamuelMarks/coblang
+
+Files: *
+Copyright: 2026 Samuel Marks
+License: Apache-2.0 WITH LLVM-exception

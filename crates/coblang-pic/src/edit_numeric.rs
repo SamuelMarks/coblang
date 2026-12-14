@@ -740,6 +740,30 @@ const fn next_float_slot(seen_anchor: &mut bool) -> FastEditSlotOp {
     }
 }
 
+/// Precomputed `10^0 ..= 10^19` powers in native 64-bit `u64` (eliminating 128-bit `__umodti3` / `__udivti3` on `wasm32`).
+const POW10_U64: [u64; 20] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+];
+
 /// Computes `10^exp` in `u128` (`0 <= exp <= 38`).
 ///
 /// # Arguments
@@ -799,6 +823,15 @@ fn extract_u128_digits_pairs(mut fitted_mag: u128, digits: u8, buf: &mut [u8; 38
     /// 18-digit decimal chunk radix (`10^18`) for 64-bit fast division.
     const POW10_18: u128 = 1_000_000_000_000_000_000;
     let mut end = usize::from(digits);
+    if end <= 19 {
+        let mag64 = u64::try_from(fitted_mag).unwrap_or(0);
+        if mag64 > 0 {
+            let _ = buf
+                .get_mut(..end)
+                .map(|sub| write_u64_digits_backward(mag64, sub));
+        }
+        return;
+    }
     while end > 18 && fitted_mag > 0 {
         let lo = u64::try_from(fitted_mag % POW10_18).unwrap_or(0);
         fitted_mag /= POW10_18;
@@ -815,7 +848,8 @@ fn extract_u128_digits_pairs(mut fitted_mag: u128, digits: u8, buf: &mut [u8; 38
     }
 }
 
-/// Rescales `raw_signed` by `scale_diff` (`dst_scale - src_scale`) with ISO `MOVE` truncation and modulo-`10^digits` wrapping.
+/// Rescales `raw_signed` by `scale_diff` (`dst_scale - src_scale`) with ISO `MOVE` truncation and modulo-`10^digits` wrapping,
+/// using hardware 64-bit integer division whenever `digits <= 19` and `|raw_signed| <= u64::MAX`.
 ///
 /// # Arguments
 ///
@@ -825,6 +859,33 @@ fn extract_u128_digits_pairs(mut fitted_mag: u128, digits: u8, buf: &mut [u8; 38
 #[must_use]
 fn rescale_and_fit_i128(raw_signed: i128, scale_diff: i32, digits: u8) -> u128 {
     let mag = raw_signed.unsigned_abs();
+    if let (Ok(mag64), Some(&cap64)) = (u64::try_from(mag), POW10_U64.get(usize::from(digits))) {
+        let res64 = match scale_diff.cmp(&0) {
+            core::cmp::Ordering::Equal => mag64 % cap64,
+            core::cmp::Ordering::Greater => {
+                let up = usize::try_from(scale_diff).unwrap_or(0);
+                if up >= usize::from(digits) {
+                    0
+                } else {
+                    let rem_cap = POW10_U64
+                        .get(usize::from(digits) - up)
+                        .copied()
+                        .unwrap_or(1);
+                    let mul = POW10_U64.get(up).copied().unwrap_or(1);
+                    (mag64 % rem_cap) * mul
+                }
+            }
+            core::cmp::Ordering::Less => {
+                let drop = usize::try_from(-scale_diff).unwrap_or(20);
+                if let Some(&div64) = POW10_U64.get(drop) {
+                    (mag64 / div64) % cap64
+                } else {
+                    0
+                }
+            }
+        };
+        return u128::from(res64);
+    }
     let cap = pow10_u128(digits);
     match scale_diff.cmp(&0) {
         core::cmp::Ordering::Equal => mag % cap,

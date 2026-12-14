@@ -15,25 +15,28 @@ pub mod wasm_opt;
 
 pub use coblang_mlir_ffi::active_llvm_toolchain_version;
 pub use debug_info::{
-    DebugInfoEmissionConfig, DwarfCompileUnitSpec, DwarfDataTypeKind, DwarfGlobalVarSpec,
+    DebugInfoEmissionConfig, DebugLevel88Spec, DebugMemberSpec, DebugTypeTree,
+    DwarfCompileUnitSpec, DwarfDataTypeKind, DwarfDecimalEncoding, DwarfGlobalVarSpec,
     DwarfLocalVarSpec, DwarfSubprogramSpec, build_dwarf_compile_unit_spec,
     emit_debug_info_for_format, emit_dwarf_debug_info, normalize_debug_path_for_format,
 };
 pub use linker::{
-    LinkArtifactKind, LinkerInvocationSpec, MsvcLinkerSpec, collect_coff_object_c_exports,
-    extract_coff_defined_c_exports, format_combined_command_error, has_runtime_lib,
-    invoke_msvc_linker, invoke_system_linker, locate_runtime_lib_dir, resolve_output_path,
+    LinkArtifactKind, LinkerInvocationSpec, MsvcLinkerSpec, UnixLinkerSpec,
+    collect_coff_object_c_exports, extract_coff_defined_c_exports, format_combined_command_error,
+    has_runtime_lib, invoke_msvc_linker, invoke_system_linker, invoke_unix_linker,
+    locate_runtime_lib_dir, resolve_output_path,
 };
 pub use llvm_bridge::{
     CodegenEmissionOptions, CoffSymbolBinding, CompiledObjectArtifact, OwnedLlvmModule,
-    apply_coff_module_attributes, assemble_inline_asm_to_object, classify_coff_symbol_visibility,
-    collect_llvm_module_wasm_exports, emit_llvm_ir_text, emit_target_assembly, emit_target_object,
-    emit_target_object_with_options, host_default_target_triple,
-    is_auto_exportable_wasm_c_function, is_runtime_abi_symbol, normalize_llvm_target_triple,
-    normalize_target_assembly_for_gnu_as, optimize_llvm_module, resolve_target_cpu_and_features,
-    resolve_target_cpu_and_features_for_opt, run_llvm_pass_pipeline, run_lto_pre_link_passes,
-    select_baseline_cpu_for_triple, select_baseline_features_for_triple,
-    select_lto_pre_link_pipeline, strip_coff_feat00_directives, translate_to_llvm_module,
+    apply_coff_module_attributes, apply_sanitizer_passes_to_module, assemble_inline_asm_to_object,
+    classify_coff_symbol_visibility, collect_llvm_module_wasm_exports, emit_llvm_ir_text,
+    emit_target_assembly, emit_target_object, emit_target_object_with_options,
+    host_default_target_triple, is_auto_exportable_wasm_c_function, is_runtime_abi_symbol,
+    normalize_llvm_target_triple, normalize_target_assembly_for_gnu_as, optimize_llvm_module,
+    resolve_target_cpu_and_features, resolve_target_cpu_and_features_for_opt,
+    run_llvm_pass_pipeline, run_lto_pre_link_passes, select_baseline_cpu_for_triple,
+    select_baseline_features_for_triple, select_lto_pre_link_pipeline,
+    select_sanitizer_pass_pipeline, strip_coff_feat00_directives, translate_to_llvm_module,
 };
 pub use msvc_sdk::{
     HostMsvcFsProbe, MsvcEnvironmentSpec, MsvcFsProbe, discover_msvc_environment,

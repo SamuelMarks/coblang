@@ -110,6 +110,8 @@ pub(crate) enum ElementaryRefModPolicy {
 pub(crate) enum ItemLengthBounds {
     /// Fixed compile-time upper bound (`1..=max_units`).
     Static,
+    /// Group-remaining byte bound (`1..=group_rem_bytes`) enabled by `-fref-mod-group-bounds` (`run_refmod/0012`).
+    StaticGroupRemaining(u32),
     /// Dynamic runtime length (`ANY LENGTH` / `DYNAMIC LENGTH`).
     DynamicAnyLength,
 }
@@ -301,8 +303,9 @@ fn validate_refmod_slice(
         ));
     }
 
-    let max_units = match &item.ty {
-        HirType::National { char_len, .. } | HirType::NationalEdited { char_len, .. } => {
+    let max_units = match (&item.ty, opts.length_bounds) {
+        (_, ItemLengthBounds::StaticGroupRemaining(rem)) => i128::from(rem),
+        (HirType::National { char_len, .. } | HirType::NationalEdited { char_len, .. }, _) => {
             i128::from(*char_len)
         }
         _ => i128::from(item.ty.static_byte_size()),
@@ -314,7 +317,10 @@ fn validate_refmod_slice(
         .as_ref()
         .and_then(|le| extract_static_int_in_scope(le, opts.const_env, interner, opts.folding));
 
-    let check_upper = opts.length_bounds == ItemLengthBounds::Static;
+    let check_upper = matches!(
+        opts.length_bounds,
+        ItemLengthBounds::Static | ItemLengthBounds::StaticGroupRemaining(_)
+    );
     if let Some(len_val) = len_opt
         && len_val < 1
     {
@@ -574,6 +580,18 @@ pub(crate) fn validate_dialect_move_semantics_with_dst(
     sink: &mut DiagnosticSink,
 ) {
     let (src_cat, dst_cat) = cats;
+    if matches!(
+        src_expr,
+        Expr::Literal {
+            atom: ValueAtom::String {
+                prefix: coblang_syntax::StringPrefix::HpOctal,
+                ..
+            },
+            ..
+        }
+    ) {
+        return;
+    }
     if let Expr::Literal {
         atom: ValueAtom::Integer(sym),
         ..
@@ -1711,7 +1729,7 @@ pub fn intrinsic_arity_bounds(name: &str) -> Option<(usize, usize)> {
         "LOCALE-COMPARE" => Some((2, 3)),
         "STANDARD-COMPARE" | "FORMATTED-TIME" => Some((2, 4)),
         "FORMATTED-DATETIME" => Some((4, 5)),
-        "FIND-STRING" => Some((2, 5)),
+        "FIND-STRING" => Some((2, 6)),
         "PRESENT-VALUE" => Some((2, usize::MAX)),
         "MAX" | "MIN" | "ORD-MAX" | "ORD-MIN" | "SUM" | "MEAN" | "MEDIAN" | "MIDRANGE"
         | "RANGE" | "VARIANCE" | "STANDARD-DEVIATION" | "CONCAT" | "CONCATENATE" => {

@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# Maintainer: Samuel Marks <samuel@offscale.io>
+pkgname=coblang
+pkgver=0.0.2
+pkgrel=1
+pkgdesc="Memory-safe MLIR/LLVM native & WebAssembly COBOL-60..COBOL-2023 compiler"
+arch=('x86_64' 'aarch64' 'riscv64')
+url="https://github.com/SamuelMarks/coblang"
+license=('Apache-2.0 WITH LLVM-exception')
+depends=('gcc-libs' 'zlib' 'zstd')
+makedepends=('cargo' 'llvm' 'mlir' 'lld' 'clang')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+  cd "$pkgname-$pkgver"
+  cargo build --release --locked --workspace --bins
+  cargo build --release --locked -p coblang-rt-abi --lib
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/coblang "$pkgdir/usr/bin/coblang"
+  install -Dm755 target/release/cobc-shim "$pkgdir/usr/bin/cobc-shim"
+  install -Dm755 target/release/cobcrun-shim "$pkgdir/usr/bin/cobcrun-shim"
+  install -Dm755 target/release/gcobol-shim "$pkgdir/usr/bin/gcobol-shim"
+  install -Dm644 target/release/libcoblang_rt.so "$pkgdir/usr/lib/libcoblang_rt.so"
+  install -Dm644 target/release/libcoblang_rt.a "$pkgdir/usr/lib/libcoblang_rt.a"
+  install -Dm644 crates/coblang-rt-abi/include/libcob.h "$pkgdir/usr/include/libcob.h"
+  install -Dm644 scripts/coblang_gdb.py "$pkgdir/usr/share/coblang/gdb/coblang_gdb.py"
+  install -Dm644 scripts/coblang_lldb.py "$pkgdir/usr/share/coblang/gdb/coblang_lldb.py"
+}

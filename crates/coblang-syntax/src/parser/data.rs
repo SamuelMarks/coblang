@@ -802,7 +802,10 @@ impl Parser<'_> {
             entry.clause_counts.redefines_count =
                 entry.clause_counts.redefines_count.saturating_add(1);
             entry.redefines = self.eat_word().map(|t| t.0);
-        } else if self.consume_word("RENAMES") {
+        } else if self.at_word("RENAMES") {
+            let r_kw_span = self.current_span();
+            self.advance();
+            self.check_era_feature("renames-clause", "RENAMES clause", r_kw_span);
             let r_span = self.current_span();
             let from = self.parse_simple_qualified_syms();
             let thru = if self.consume_any_word(&["THRU", "THROUGH"]) {
@@ -1370,8 +1373,14 @@ impl Parser<'_> {
         let u = match kw.as_str() {
             "DISPLAY" => UsageKind::Display,
             "DISPLAY-1" => UsageKind::Display1,
-            "NATIONAL" => UsageKind::National,
-            "UTF-8" => UsageKind::Utf8,
+            "NATIONAL" => {
+                self.check_era_feature("national-usage", "USAGE NATIONAL", sp);
+                UsageKind::National
+            }
+            "UTF-8" => {
+                self.check_era_feature("utf8-usage", "USAGE UTF-8", sp);
+                UsageKind::Utf8
+            }
             "BINARY" | "COMP" | "COMPUTATIONAL" | "COMP-4" | "COMPUTATIONAL-4" => UsageKind::Binary,
             "COMP-5" | "COMPUTATIONAL-5" => UsageKind::Comp5,
             "PACKED-DECIMAL" | "COMP-3" | "COMPUTATIONAL-3" => {
@@ -1411,8 +1420,14 @@ impl Parser<'_> {
             "COMP-2" | "COMPUTATIONAL-2" | "FLOAT-LONG" | "DOUBLE" | "COMP-10"
             | "COMPUTATIONAL-10" => UsageKind::FloatLong,
             "FLOAT-EXTENDED" | "COMP-15" | "COMPUTATIONAL-15" => UsageKind::FloatExtended,
-            "FLOAT-DECIMAL-16" => UsageKind::FloatDecimal16,
-            "FLOAT-DECIMAL-34" => UsageKind::FloatDecimal34,
+            "FLOAT-DECIMAL-16" => {
+                self.check_era_feature("float-decimal-usage", "FLOAT-DECIMAL-16", sp);
+                UsageKind::FloatDecimal16
+            }
+            "FLOAT-DECIMAL-34" => {
+                self.check_era_feature("float-decimal-usage", "FLOAT-DECIMAL-34", sp);
+                UsageKind::FloatDecimal34
+            }
             "BINARY-CHAR" => {
                 if self.consume_word("UNSIGNED") {
                     UsageKind::BinaryCharUnsigned
@@ -1654,7 +1669,10 @@ impl Parser<'_> {
                     order,
                     keys: key_paths,
                 });
-            } else if self.consume_word("INDEXED") {
+            } else if self.at_word("INDEXED") {
+                let idx_sp = self.current_span();
+                self.advance();
+                self.check_era_feature("indexed-by-clause", "INDEXED BY clause", idx_sp);
                 self.parse_occurs_indexed_by_list(&mut indexed_by);
             } else if self.consume_word("VARYING") {
                 self.parse_occurs_varying_list(&mut indexed_by);
@@ -2272,7 +2290,9 @@ impl Parser<'_> {
             ValueAtom::String { bytes, prefix }
                 if matches!(
                     prefix,
-                    crate::token::StringPrefix::HexH | crate::token::StringPrefix::HexX
+                    crate::token::StringPrefix::HexH
+                        | crate::token::StringPrefix::HexX
+                        | crate::token::StringPrefix::HpOctal
                 ) && !bytes.is_empty()
                     && bytes.len() <= 8 =>
             {

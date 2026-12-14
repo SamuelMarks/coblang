@@ -1352,6 +1352,8 @@ pub enum Stmt {
         entries: Vec<(OpenMode, SymbolId)>,
         /// Per-entry open options parallel to `entries`.
         options: Vec<OpenOptionSpec>,
+        /// Per-entry `RETRY` lock-wait specifications parallel to `entries`.
+        retries: Vec<FileRetryPhrase>,
         /// Source span.
         span: SourceSpan,
     },
@@ -1394,6 +1396,8 @@ pub enum Stmt {
         key: Option<DataRef>,
         /// Explicit record lock modifier (`WITH LOCK`, `WITH NO LOCK`, etc.).
         lock_mode: ReadLockSpec,
+        /// Optional `RETRY` lock-wait phrase (`RETRY n SECONDS` / `RETRY FOREVER`).
+        retry: FileRetryPhrase,
         /// `AT END` / `INVALID KEY` handlers.
         handlers: EventHandlers,
         /// Source span.
@@ -1436,6 +1440,10 @@ pub enum Stmt {
         target_mode: WriteTargetMode,
         /// Optional `FROM` source expression.
         from: Option<Expr>,
+        /// Explicit post-rewrite record lock release/hold modifier (`WITH NO LOCK` / `WITH KEPT LOCK`).
+        lock_mode: RewriteLockSpec,
+        /// Optional `RETRY` lock-wait phrase (`RETRY n SECONDS` / `RETRY FOREVER`).
+        retry: FileRetryPhrase,
         /// `INVALID KEY` handlers.
         handlers: EventHandlers,
         /// Source span.
@@ -1666,6 +1674,8 @@ pub enum Stmt {
         returning_national: XmlNationalReturn,
         /// Optional `VALIDATING [WITH] [FILE] expr` schema target.
         validating: Option<Expr>,
+        /// Whether `FILE` was explicitly specified in `VALIDATING [WITH] [FILE]`.
+        validating_kind: XmlValidatingTargetKind,
         /// Processing procedure `(start, optional_thru)`.
         processing_proc: (QualifiedName, Option<QualifiedName>),
         /// Exception handlers.
@@ -1771,6 +1781,16 @@ pub enum XmlNationalReturn {
     Alphanumeric,
     /// `RETURNING NATIONAL` specified.
     National,
+}
+
+/// Target mode of `VALIDATING [WITH] [FILE] ...` on `XML PARSE` (`Phase G5`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum XmlValidatingTargetKind {
+    /// Default `VALIDATING [WITH] identifier/literal/mnemonic` (in-memory schema or `SPECIAL-NAMES. XML-SCHEMA`).
+    #[default]
+    BufferOrMnemonic,
+    /// Explicit `VALIDATING [WITH] FILE expr` external schema path or `DDname`.
+    ExplicitFile,
 }
 
 /// `[WITH] DETAIL` presence on `JSON PARSE`.
@@ -1943,6 +1963,34 @@ pub enum ReadLockSpec {
     WithNoLock,
     /// `READ ... IGNORING LOCK`.
     IgnoreLock,
+    /// `READ ... NEXT/PREVIOUS ADVANCING ON LOCK` (skips locked records without blocking or locking).
+    AdvancingOnLock,
+}
+
+/// Per-statement lock release modifier on `REWRITE` / `WRITE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RewriteLockSpec {
+    /// Governed by the connector's `LOCK MODE`.
+    #[default]
+    Default,
+    /// `REWRITE ... WITH NO LOCK` (releases any held lock on the rewritten record).
+    WithNoLock,
+    /// `REWRITE ... WITH [KEPT] LOCK` (retains record lock after rewrite).
+    WithKeptLock,
+}
+
+/// ISO COBOL-2002/2023 & Micro Focus / `GnuCOBOL` `RETRY` lock-contention wait phrase.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FileRetryPhrase {
+    /// No `RETRY` phrase specified (fail immediately with `"51"` / `"61"`).
+    #[default]
+    None,
+    /// `RETRY FOREVER` (poll until lock contention clears).
+    Forever,
+    /// `RETRY [FOR] <expr> SECOND[S]`.
+    Seconds(Expr),
+    /// `RETRY [FOR] <expr> TIMES`.
+    Times(Expr),
 }
 
 /// Per-entry option on `OPEN`.

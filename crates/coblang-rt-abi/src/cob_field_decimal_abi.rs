@@ -234,6 +234,32 @@ pub unsafe extern "C" fn cob_cmp_uint(f: *const CobField, val: u32) -> i32 {
     ordering_to_c_int(d.cmp_numeric(&FixedDecimal::from_i64(i64::from(val))))
 }
 
+/// Extracts a truncated signed 64-bit integer from `f` (`cob_get_llint`).
+///
+/// # Arguments
+///
+/// * `f` - Readable [`CobField`] pointer.
+///
+/// # Safety
+///
+/// Non-null `f` must point to a valid readable [`CobField`] descriptor.
+#[unsafe(no_mangle)]
+#[expect(
+    unsafe_code,
+    reason = "Exported clean-room `cob_get_llint` C-ABI symbol with null guards."
+)]
+pub unsafe extern "C" fn cob_get_llint(f: *const CobField) -> i64 {
+    // SAFETY: Validated via `decode_cob_field_decimal`.
+    let Ok(d) = (unsafe { decode_cob_field_decimal(f, "cob_get_llint", "f") }) else {
+        return 0;
+    };
+    let (unscaled, _) = d
+        .rescale(0, RoundingMode::Truncation)
+        .unwrap_or((FixedDecimal::ZERO, SizeErrorStatus::Exact));
+    let v128 = unscaled.mantissa().to_i128().unwrap_or(i128::MAX);
+    i64::try_from(v128.clamp(i128::from(i64::MIN), i128::from(i64::MAX))).unwrap_or(0)
+}
+
 /// Extracts a truncated signed 32-bit integer from `f` (`cob_get_int`).
 ///
 /// # Arguments
@@ -249,15 +275,50 @@ pub unsafe extern "C" fn cob_cmp_uint(f: *const CobField, val: u32) -> i32 {
     reason = "Exported clean-room `cob_get_int` C-ABI symbol with null guards."
 )]
 pub unsafe extern "C" fn cob_get_int(f: *const CobField) -> i32 {
-    // SAFETY: Validated via `decode_cob_field_decimal`.
-    let Ok(d) = (unsafe { decode_cob_field_decimal(f, "cob_get_int", "f") }) else {
-        return 0;
+    // SAFETY: Forwarded to null-guarded `cob_get_llint`.
+    let v64 = unsafe { cob_get_llint(f) };
+    i32::try_from(v64.clamp(i64::from(i32::MIN), i64::from(i32::MAX))).unwrap_or(0)
+}
+
+/// Stores signed 64-bit integer `val` into `f` (`cob_set_llint`).
+///
+/// # Arguments
+///
+/// * `f` - Writable [`CobField`] pointer.
+/// * `val` - Signed 64-bit integer value to store.
+///
+/// # Safety
+///
+/// Non-null `f` must point to a valid writable [`CobField`] descriptor.
+#[unsafe(no_mangle)]
+#[expect(
+    unsafe_code,
+    reason = "Exported clean-room `cob_set_llint` C-ABI symbol with null guards."
+)]
+pub unsafe extern "C" fn cob_set_llint(f: *mut CobField, val: i64) {
+    // SAFETY: Validated via `validate_cob_field_write`.
+    let Ok((dst_bytes, dst_desc, dst_attr)) =
+        (unsafe { validate_cob_field_write(f, "cob_set_llint", "f") })
+    else {
+        return;
     };
-    let (unscaled, _) = d
-        .rescale(0, RoundingMode::Truncation)
-        .unwrap_or((FixedDecimal::ZERO, SizeErrorStatus::Exact));
-    let v128 = unscaled.mantissa().to_i128().unwrap_or(i128::MAX);
-    i32::try_from(v128.clamp(i128::from(i32::MIN), i128::from(i32::MAX))).unwrap_or(0)
+    let dec = FixedDecimal::from_i64(val);
+    if is_numeric_cob_type(dst_attr.field_type) {
+        let _ = store_decimal_to_field(
+            &dec,
+            dst_bytes,
+            &dst_desc,
+            RoundingMode::Truncation,
+            HighOrderPolicy::ModuloTruncate,
+        );
+    } else {
+        let formatted = dec.to_string();
+        let _ = execute_move(
+            MoveSource::AlphanumericLiteral(formatted.as_bytes()),
+            dst_bytes,
+            &dst_desc,
+        );
+    }
 }
 
 /// Stores signed 32-bit integer `val` into `f` (`cob_set_int`).
@@ -276,28 +337,9 @@ pub unsafe extern "C" fn cob_get_int(f: *const CobField) -> i32 {
     reason = "Exported clean-room `cob_set_int` C-ABI symbol with null guards."
 )]
 pub unsafe extern "C" fn cob_set_int(f: *mut CobField, val: i32) {
-    // SAFETY: Validated via `validate_cob_field_write`.
-    let Ok((dst_bytes, dst_desc, dst_attr)) =
-        (unsafe { validate_cob_field_write(f, "cob_set_int", "f") })
-    else {
-        return;
-    };
-    let dec = FixedDecimal::from_i64(i64::from(val));
-    if is_numeric_cob_type(dst_attr.field_type) {
-        let _ = store_decimal_to_field(
-            &dec,
-            dst_bytes,
-            &dst_desc,
-            RoundingMode::Truncation,
-            HighOrderPolicy::ModuloTruncate,
-        );
-    } else {
-        let formatted = dec.to_string();
-        let _ = execute_move(
-            MoveSource::AlphanumericLiteral(formatted.as_bytes()),
-            dst_bytes,
-            &dst_desc,
-        );
+    // SAFETY: Forwarded to null-guarded `cob_set_llint`.
+    unsafe {
+        cob_set_llint(f, i64::from(val));
     }
 }
 

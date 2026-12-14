@@ -1,0 +1,23 @@
+#!/usr/bin/make -f
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+export COBLANG_LLVM_VERSION = 20
+export MLIR_SYS_200_PREFIX = /usr/lib/llvm-20
+export LLVM_SYS_201_PREFIX = /usr/lib/llvm-20
+export TABLEGEN_200_PREFIX = /usr/lib/llvm-20
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	cargo build --release --locked --offline --workspace --bins
+	cargo build --release --locked --offline -p coblang-rt-abi --lib
+
+override_dh_auto_install:
+	install -d debian/coblang/usr/bin debian/coblang/usr/lib debian/coblang/usr/include
+	install -d debian/coblang/usr/share/coblang/copy debian/coblang/usr/share/coblang/gdb
+	install -m 0755 target/release/coblang target/release/cobc-shim target/release/cobcrun-shim target/release/gcobol-shim debian/coblang/usr/bin/
+	install -m 0644 target/release/libcoblang_rt.so target/release/libcoblang_rt.a debian/coblang/usr/lib/
+	install -m 0644 crates/coblang-rt-abi/include/* debian/coblang/usr/include/
+	install -m 0644 crates/coblang-fileio/copy/*.cpy debian/coblang/usr/share/coblang/copy/
+	install -m 0644 scripts/coblang_gdb.py scripts/coblang_lldb.py debian/coblang/usr/share/coblang/gdb/

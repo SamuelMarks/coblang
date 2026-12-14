@@ -199,7 +199,7 @@ impl ParsedDriverInvocation {
         self.resolve_debug_info_format(TargetObjectFormat::Elf) != DebugInfoFormat::None
     }
 
-    /// Resolves the active [`DebugInfoFormat`] (`None`, `DwarfV4`, or `CodeViewPdb`) for `obj_format`.
+    /// Resolves the active [`DebugInfoFormat`] (`None`, `DwarfV4`, `DwarfV5`, or `CodeViewPdb`) for `obj_format`.
     ///
     /// # Arguments
     ///
@@ -210,7 +210,8 @@ impl ParsedDriverInvocation {
         for flag in &self.extra_flags {
             match flag.as_str() {
                 "-g0" => fmt = DebugInfoFormat::None,
-                "-gdwarf" => fmt = DebugInfoFormat::DwarfV4,
+                "-gdwarf" | "-gdwarf-4" => fmt = DebugInfoFormat::DwarfV4,
+                "-gdwarf-5" => fmt = DebugInfoFormat::DwarfV5,
                 "-gcodeview" => fmt = DebugInfoFormat::CodeViewPdb,
                 "-g" | "-g1" | "-g2" | "-g3" | "-ggdb" | "-debug" | "--debug" | "-d" => {
                     fmt = DebugInfoFormat::default_for_object_format(obj_format);
@@ -230,6 +231,41 @@ impl ParsedDriverInvocation {
             .find_map(|f| f.strip_prefix("--target="))
             .map(str::trim)
             .filter(|s| !s.is_empty())
+    }
+
+    /// Returns the explicit `--sysroot=<dir>` override if provided on the command line.
+    #[must_use]
+    pub fn sysroot_override(&self) -> Option<&str> {
+        self.extra_flags
+            .iter()
+            .rev()
+            .find_map(|f| f.strip_prefix("--sysroot="))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns the explicit `-fuse-ld=<ld>` override if provided on the command line.
+    #[must_use]
+    pub fn fuse_ld_override(&self) -> Option<&str> {
+        self.extra_flags
+            .iter()
+            .rev()
+            .find_map(|f| f.strip_prefix("-fuse-ld="))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Resolves `-fsanitize=<list>` and `-fno-sanitize=<list>` in command-line order into a [`coblang_common::SanitizerSet`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] if an unknown sanitizer name is requested.
+    pub fn resolve_sanitizers(&self) -> Result<coblang_common::SanitizerSet> {
+        let mut set = coblang_common::SanitizerSet::NONE;
+        for flag in &self.extra_flags {
+            let _ = set.apply_cli_flag(flag)?;
+        }
+        Ok(set)
     }
 
     /// Resolves `-march=<cpu>` / `-mcpu=<cpu>` into a [`TargetCpuSpec`].
@@ -834,6 +870,7 @@ fn apply_two_token_or_attached(
             inv.extra_flags.push(format!("-conf={val}"));
         }
         "--target"
+        | "--sysroot"
         | "--wasm-sysroot"
         | "--wasm-ld"
         | "--wasm-stack-size"
@@ -1144,6 +1181,7 @@ fn is_passthrough_driver_flag(arg: &str) -> bool {
                 | "-q"
                 | "-save-temps"
                 | "-rdynamic"
+                | "-pthread"
                 | "-main"
                 | "--save-temps"
                 | "--wasm-component"
@@ -1153,6 +1191,7 @@ fn is_passthrough_driver_flag(arg: &str) -> bool {
         || arg.starts_with("--save-temps=")
         || arg.starts_with("-save-temps=")
         || arg.starts_with("--target=")
+        || arg.starts_with("--sysroot=")
         || arg.starts_with("--wasm-sysroot=")
         || arg.starts_with("--wasm-ld=")
         || arg.starts_with("--wasm-stack-size=")

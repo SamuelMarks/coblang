@@ -66,13 +66,13 @@ gcobol/group2/CDF2_-_DEFINE_FOO_AS_literal-1	PASS
 gcobol/group2/CDF2_Trouble_with___IF__1_	PASS	
 gcobol/group2/CDF2_Trouble_with___IF__2_	XFAIL	stdout: exact output mismatch: expected 23 bytes, got 8 bytes
 gcobol/group2/CDF4_	PASS	
-gcobol/group2/CDF_Feature_	SKIP	missing capability `iconv:ibm1140`
+gcobol/group2/CDF_Feature_	XFAIL	stdout: exact output mismatch: expected 38 bytes, got 15 bytes
 gcobol/group2/CDF_IS_NOT_DEFINED	PASS	
 gcobol/group2/CDF__1__IF____text_	PASS	
 gcobol/group2/CDF__2__IF____number_	PASS	
 gcobol/group2/CDF__3__ALL_NUMERIC_COMPARISONS	PASS	
 gcobol/group2/CHAR_and_ORD_with_COLLATING_sequence_-_ASCII	PASS	
-gcobol/group2/CHAR_and_ORD_with_COLLATING_sequence_-_EBCDIC	SKIP	missing capability `iconv:ibm1140`
+gcobol/group2/CHAR_and_ORD_with_COLLATING_sequence_-_EBCDIC	PASS	
 gcobol/group2/COMP-3_to_COMP-3__IN-PHASE__MOVES	PASS	
 gcobol/group2/COMP-3_to_COMP-3__OUT-OF-PHASE__MOVES	PASS	
 gcobol/group2/COMP-3_to_COMP-3_size_error	PASS	
@@ -128,7 +128,7 @@ gcobol/group2/DIVIDE_binary-long_giving_remainder	PASS
 gcobol/group2/DIVIDE_numeric-display_giving_remainder	PASS	
 gcobol/group2/Default_Arithmetic__1_	PASS	
 gcobol/group2/Dynamic_reference_modification	PASS	
-gcobol/group2/EC-BOUND-REF-MOD_checking_process_termination	XFAIL	dg-xfail-run-if: expected exit code 0, got Some(1)
+gcobol/group2/EC-BOUND-REF-MOD_checking_process_termination	PASS	
 gcobol/group2/EC-SIZE-TRUNCATION_EC-SIZE-OVERFLOW	PASS	
 gcobol/group2/EC-SIZE-ZERO-DIVIDE__fixed_and_float	PASS	
 gcobol/group2/ENTRY_statement	PASS	
@@ -143,8 +143,8 @@ gcobol/group2/EXIT_PERFORM	PASS
 gcobol/group2/EXIT_PERFORM__times__CYCLE	PASS	
 gcobol/group2/EXIT_PERFORM__until__CYCLE	PASS	
 gcobol/group2/EXIT_SECTION	PASS	
-gcobol/group2/FIND-STRING__forward_	SKIP	missing capability `iconv:ibm1140`
-gcobol/group2/FIND-STRING__reverse_	SKIP	missing capability `iconv:ibm1140`
+gcobol/group2/FIND-STRING__forward_	PASS	
+gcobol/group2/FIND-STRING__reverse_	PASS	
 gcobol/group2/FIXED_FORMAT_data_in_cols_73_and_beyond	PASS	
 gcobol/group2/FIXED_FORMAT_data_misplaced_asterisk	PASS	
 gcobol/group2/FLOAT-LONG_with_SIZE_ERROR	PASS	
@@ -329,11 +329,11 @@ gcobol/group2/LENGTH_OF_omnibus	PASS
 gcobol/group2/LOCAL-STORAGE__3__with_recursive_PROGRAM-ID	PASS	
 gcobol/group2/LOCAL-STORAGE__4__with_recursive_PROGRAM-ID_..._USING	PASS	
 gcobol/group2/Large_PIC_10000000_	PASS	
-gcobol/group2/Length_overflow__1_	XFAIL	dg-xfail-run-if: expected exit code 0, got Some(1)
-gcobol/group2/Length_overflow__2_	XFAIL	dg-xfail-run-if: expected exit code 0, got Some(1)
-gcobol/group2/Length_overflow_with_offset__1_	XFAIL	dg-xfail-run-if: expected exit code 0, got Some(1)
-gcobol/group2/Length_overflow_with_offset__2_	XFAIL	dg-xfail-run-if: expected exit code 0, got Some(1)
-gcobol/group2/Length_overflow_with_offset__3_	XFAIL	dg-xfail-run-if: expected exit code 0, got Some(1)
+gcobol/group2/Length_overflow__1_	PASS	
+gcobol/group2/Length_overflow__2_	PASS	
+gcobol/group2/Length_overflow_with_offset__1_	PASS	
+gcobol/group2/Length_overflow_with_offset__2_	PASS	
+gcobol/group2/Length_overflow_with_offset__3_	PASS	
 gcobol/group2/Long_Division	PASS	
 gcobol/group2/MF__identifier_as_PIC_X_ANY_LENGTH	PASS	
 gcobol/group2/MOVE_LEVEL_78	PASS	
@@ -374,8 +374,8 @@ gcobol/group2/Numeric_operations__8_	PASS
 gcobol/group2/OCCURS_clause_with_1_entry	PASS	
 gcobol/group2/OSVS_Arithmetic_Test__2_	PASS	
 gcobol/group2/Occurs_DEPENDING_ON__source_and_dest	PASS	
-gcobol/group2/Offset_overflow	XFAIL	dg-xfail-run-if: expected exit code 0, got Some(1)
-gcobol/group2/Offset_underflow	XFAIL	dg-xfail-run-if: expected exit code 0, got Some(1)
+gcobol/group2/Offset_overflow	PASS	
+gcobol/group2/Offset_underflow	PASS	
 gcobol/group2/Overlapping_MOVE	PASS	
 gcobol/group2/PACKED-DECIMAL_arithmetic	PASS	
 gcobol/group2/PACKED-DECIMAL_basic_comp-3_comp-6__1_	PASS	
@@ -407,7 +407,7 @@ gcobol/group2/Quick_check_of_PIC_XX_COMP-5	PASS
 gcobol/group2/Quote_marks_in_comment_paragraphs	PASS	
 gcobol/group2/REDEFINES__chained	PASS	
 gcobol/group2/REDEFINES_values_on_FILLER_and_INITIALIZE	PASS	
-gcobol/group2/RETURN-CODE_moving	XFAIL	dg-xfail-run-if: expected exit code 0, got Some(1)
+gcobol/group2/RETURN-CODE_moving	PASS	
 gcobol/group2/RETURN-CODE_nested	PASS	
 gcobol/group2/RETURN-CODE_with_INITIAL_and_RECURSIVE	PASS	
 gcobol/group2/ROUNDED_AWAY-FROM-ZERO	PASS	
@@ -444,7 +444,7 @@ gcobol/group2/SORT__table_sort__2___EBCDIC_	PASS
 gcobol/group2/SORT__table_sort__3A_	PASS	
 gcobol/group2/SORT__table_sort__3B_	PASS	
 gcobol/group2/SOURCE_FIXED_FREE_directives	PASS	
-gcobol/group2/STOP_RUN_WITH_ERROR_STATUS	XFAIL	dg-xfail-run-if: expected exit code 0, got Some(1)
+gcobol/group2/STOP_RUN_WITH_ERROR_STATUS	PASS	
 gcobol/group2/STOP_RUN_WITH_NORMAL_STATUS	PASS	
 gcobol/group2/STRING___UNSTRING__NOT__ON_OVERFLOW	PASS	
 gcobol/group2/STRING_with_subscript_reference	PASS	
@@ -461,8 +461,8 @@ gcobol/group2/Simple_p-scaling	PASS
 gcobol/group2/Static_CALL_with_ON_EXCEPTION__with_-fno-static-call_	PASS	
 gcobol/group2/Static_reference_modification	PASS	
 gcobol/group2/Subscript_by_arithmetic_expression	PASS	
-gcobol/group2/Subscript_out_of_bounds__1_	XFAIL	dg-xfail-run-if: expected exit code 0, got Some(1)
-gcobol/group2/Subscript_out_of_bounds__2_	XFAIL	dg-xfail-run-if: expected exit code 0, got Some(1)
+gcobol/group2/Subscript_out_of_bounds__1_	PASS	
+gcobol/group2/Subscript_out_of_bounds__2_	PASS	
 gcobol/group2/Subscripted_refmods	PASS	
 gcobol/group2/Test_refmod_against_named-conditional	PASS	
 gcobol/group2/UDF_RETURNING_group_and_PIC_9_5_	PASS	
@@ -538,7 +538,7 @@ gcobol/libgcobol/posix/t/localtime	SKIP	missing capability `posix`
 gcobol/libgcobol/posix/t/stat	SKIP	missing capability `posix`
 gcobol/top/data1	PASS	
 gcobol/top/error-1	PASS	
-gcobol/top/fail	XFAIL	dg-do xfail selector: expected exit code 0, got Some(1)
+gcobol/top/fail	PASS	
 gcobol/top/literal1	PASS	
 gcobol/top/output1	PASS	
 gcobol/top/pass	PASS	
@@ -569,12 +569,12 @@ gnucobol/configuration/0022_validation_of_cob_config_dir	PASS
 gnucobol/configuration/0023_cobc_configuration_source_format	PASS	
 gnucobol/configuration/0024_cobc_configuration_ebcdic_table	PASS	
 gnucobol/configuration/0025_tabstop_tab_width	PASS	
-gnucobol/data_binary/0001_binary_2_4_8_big_endian	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
-gnucobol/data_binary/0002_binary_2_4_8_native	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
-gnucobol/data_binary/0003_binary_1_2_4_8_big_endian	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
-gnucobol/data_binary/0004_binary_1_2_4_8_native	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
-gnucobol/data_binary/0005_binary_1_8_big_endian	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
-gnucobol/data_binary/0006_binary_1_8_native	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/data_binary/0001_binary_2_4_8_big_endian	PASS	
+gnucobol/data_binary/0002_binary_2_4_8_native	PASS	
+gnucobol/data_binary/0003_binary_1_2_4_8_big_endian	PASS	
+gnucobol/data_binary/0004_binary_1_2_4_8_native	PASS	
+gnucobol/data_binary/0005_binary_1_8_big_endian	PASS	
+gnucobol/data_binary/0006_binary_1_8_native	PASS	
 gnucobol/data_binary/0007_binary_full_print	PASS	
 gnucobol/data_binary/0008_binary_64bit_unsigned_compare	XFAIL	driver CLI or dynamic shell source check: target binary `./progalt` was not created
 gnucobol/data_binary/0009_binary_64bit_unsigned_arithmetic_notrunc	PASS	
@@ -597,7 +597,7 @@ gnucobol/data_display/0007_arithmetic_truncation_with_usage_display	PASS
 gnucobol/data_display/0008_display_add_and_subtract_w_o_size_error	PASS	
 gnucobol/data_display/0009_display_add_and_subtract_all_rounded_modes	PASS	
 gnucobol/data_display/0010_display_add_and_subtract_with_negative_numbers	PASS	
-gnucobol/data_packed/0001_packed_decimal_dump	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/data_packed/0001_packed_decimal_dump	PASS	
 gnucobol/data_packed/0002_packed_decimal_used_with_display	PASS	
 gnucobol/data_packed/0003_packed_decimal_used_with_move	PASS	
 gnucobol/data_packed/0004_move_packed_decimal_to_packed_decimal	PASS	
@@ -666,10 +666,10 @@ gnucobol/run_accept/0003_accept_from_time_date_day_day_of_week_2	PASS
 gnucobol/run_accept/0004_accept_date_day_and_intrinsic_functions_1	PASS	
 gnucobol/run_accept/0005_accept_date_day_and_intrinsic_functions_2	PASS	
 gnucobol/run_accept/0006_accept_omitted_screen	PASS	
-gnucobol/run_extensions/0001_call_by_content_binary_and_literal	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/run_extensions/0001_call_by_content_binary_and_literal	PASS	
 gnucobol/run_extensions/0002_numeric_boolean_literals	PASS	
 gnucobol/run_extensions/0003_acucobol_literals	PASS	
-gnucobol/run_extensions/0004_hp_cobol_octal_literals	XFAIL	AT_XFAIL_IF([true]): expected exit code 0, got Some(1)
+gnucobol/run_extensions/0004_hp_cobol_octal_literals	PASS	
 gnucobol/run_extensions/0005_hexadecimal_numeric_literals	PASS	
 gnucobol/run_extensions/0006_call_using_numeric_literal	PASS	
 gnucobol/run_extensions/0007_semi_parenthesized_condition	PASS	
@@ -695,23 +695,23 @@ gnucobol/run_extensions/0026_depending_on_without_odoslide	PASS
 gnucobol/run_extensions/0027_depending_on_with_odoslide	PASS	
 gnucobol/run_extensions/0028_initialize_level_01_occurs	PASS	
 gnucobol/run_extensions/0029_move_of_non_integer_to_alphanumeric	PASS	
-gnucobol/run_extensions/0030_call_using_file_name	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
-gnucobol/run_extensions/0031_call_unusual_program_id	XFAIL	unexpected excess error at coblang:None: linker `/Volumes/Rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/wasm-ld` failed (exit Some(1)): rust-lld: error: duplicate symbol: A_B
-gnucobol/run_extensions/0032_call_goback_with_local_storage	XFAIL	expected exit code 0, got Some(1)
+gnucobol/run_extensions/0030_call_using_file_name	PASS	
+gnucobol/run_extensions/0031_call_unusual_program_id	PASS	
+gnucobol/run_extensions/0032_call_goback_with_local_storage	PASS	
 gnucobol/run_extensions/0033_call_by_value_alphanumeric_item	PASS	
 gnucobol/run_extensions/0034_call_by_value_numeric_literal_with_size_is	PASS	
-gnucobol/run_extensions/0035_call_by_value_to_c	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/run_extensions/0035_call_by_value_to_c	PASS	
 gnucobol/run_extensions/0036_case_sensitive_program_id	PASS	
 gnucobol/run_extensions/0037_quoted_program_id	PASS	
 gnucobol/run_extensions/0038_program_id_as_clause	PASS	
-gnucobol/run_extensions/0039_number_of_call_parameters	XFAIL	expected exit code 0, got Some(1)
+gnucobol/run_extensions/0039_number_of_call_parameters	PASS	
 gnucobol/run_extensions/0040_tally_register	PASS	
 gnucobol/run_extensions/0041_redefining_tally	PASS	
-gnucobol/run_extensions/0042_procedure_division_using_by	XFAIL	expected exit code 0, got Some(1)
+gnucobol/run_extensions/0042_procedure_division_using_by	PASS	
 gnucobol/run_extensions/0043_procedure_division_chaining	XFAIL	stdout: exact output mismatch: expected 0 bytes, got 18 bytes
 gnucobol/run_extensions/0044_stop_run_returning_giving	PASS	
 gnucobol/run_extensions/0045_goback_exit_program_returning_giving	PASS	
-gnucobol/run_extensions/0046_entry	XFAIL	expected exit code 0, got Some(1)
+gnucobol/run_extensions/0046_entry	PASS	
 gnucobol/run_extensions/0047_assign_to_keyboard_display	PASS	
 gnucobol/run_extensions/0048_sort_assign_keyboard_to_assign_display	PASS	
 gnucobol/run_extensions/0049_environment_argument_variable	PASS	
@@ -723,9 +723,9 @@ gnucobol/run_extensions/0054_larger_redefines_lengths	PASS
 gnucobol/run_extensions/0055_redefines_non_referenced_ambiguous_item	PASS	
 gnucobol/run_extensions/0056_obsolete_2002_keywords_with_cobol2014	PASS	
 gnucobol/run_extensions/0057_system_routine_with_wrong_number_of_parameters	PASS	
-gnucobol/run_extensions/0058_system_routine_c_narg	XFAIL	expected exit code 0, got Some(1)
-gnucobol/run_extensions/0059_system_routine_c_paramsize	XFAIL	expected exit code 0, got Some(1)
-gnucobol/run_extensions/0060_system_routine_c_calledby	XFAIL	stdout: exact output mismatch: expected 4 bytes, got 2 bytes
+gnucobol/run_extensions/0058_system_routine_c_narg	PASS	
+gnucobol/run_extensions/0059_system_routine_c_paramsize	PASS	
+gnucobol/run_extensions/0060_system_routine_c_calledby	PASS	
 gnucobol/run_extensions/0061_system_routine_c_justify	PASS	
 gnucobol/run_extensions/0062_system_routine_c_printable	PASS	
 gnucobol/run_extensions/0063_system_routine_c_makedir	PASS	
@@ -743,13 +743,13 @@ gnucobol/run_extensions/0074_system_routine_cbl_eq	PASS
 gnucobol/run_extensions/0075_system_routine_cbl_gc_getopt	XFAIL	stdout: exact output mismatch: expected 0 bytes, got 28 bytes
 gnucobol/run_extensions/0076_system_routine_cbl_gc_fork	SKIP	Autotest runtime skip (exit 77)
 gnucobol/run_extensions/0077_system_routine_cbl_gc_waitpid	SKIP	Autotest runtime skip (exit 77)
-gnucobol/run_extensions/0078_system_routine_cbl_gc_hosted	XFAIL	uses internal libcob.h C API: expected exit code 3, got Some(1)
+gnucobol/run_extensions/0078_system_routine_cbl_gc_hosted	XFAIL	uses internal libcob.h C API: stdout: exact output mismatch: expected 3 bytes, got 75 bytes
 gnucobol/run_extensions/0079_system_routine_system_parameter_handling	XFAIL	expected exit code 0, got Some(1)
 gnucobol/run_extensions/0080_system_routine_cbl_exit_proc	PASS	
 gnucobol/run_extensions/0081_system_routine_cbl_error_proc_1	PASS	
 gnucobol/run_extensions/0082_system_routine_cbl_error_proc_2	PASS	
-gnucobol/run_extensions/0083_system_routine_x_91_functions_46_47	XFAIL	stdout: exact output mismatch: expected 35 bytes, got 32 bytes
-gnucobol/run_extensions/0084_system_routine_x_91_functions_48_49	XFAIL	stdout: exact output mismatch: expected 100 bytes, got 100 bytes
+gnucobol/run_extensions/0083_system_routine_x_91_functions_46_47	PASS	
+gnucobol/run_extensions/0084_system_routine_x_91_functions_48_49	PASS	
 gnucobol/run_extensions/0085_display_directive_and_display	PASS	
 gnucobol/run_extensions/0086_conditional_define_directives_1	PASS	
 gnucobol/run_extensions/0087_conditional_define_directives_2	PASS	
@@ -779,7 +779,7 @@ gnucobol/run_extensions/0110_examine_replacing	PASS
 gnucobol/run_extensions/0111_gcos_literals_with_ebcdic_symbols_run	PASS	
 gnucobol/run_file/0001_open_extend_and_close_sequential	PASS	
 gnucobol/run_file/0002_close_with_lock	PASS	
-gnucobol/run_file/0003_close_with_lock_external_file	XFAIL	expected exit code 0, got Some(1)
+gnucobol/run_file/0003_close_with_lock_external_file	PASS	
 gnucobol/run_file/0004_delete_file_sequential	PASS	
 gnucobol/run_file/0005_output_on_sequential_file_to_missing_directory	PASS	
 gnucobol/run_file/0006_open_extend_and_close_indexed	PASS	
@@ -816,7 +816,7 @@ gnucobol/run_file/0036_start_relative_2	PASS
 gnucobol/run_file/0037_start_relative_3	PASS	
 gnucobol/run_file/0038_read_on_optional_missing_relative_sequential	PASS	
 gnucobol/run_file/0039_read_on_optional_missing_indexed_file	PASS	
-gnucobol/run_file/0040_external_relative_file	XFAIL	expected exit code 0, got Some(1)
+gnucobol/run_file/0040_external_relative_file	PASS	
 gnucobol/run_file/0041_declaratives_procedure_referencing	PASS	
 gnucobol/run_file/0042_declaratives_procedure_referencing_multiple	PASS	
 gnucobol/run_file/0043_system_routines_for_directories_1	PASS	
@@ -827,7 +827,7 @@ gnucobol/run_file/0047_vfile_system_routines	PASS
 gnucobol/run_file/0048_vfile_system_routines_gc_extension	PASS	
 gnucobol/run_file/0049_vfile_system_routines_error_handling	PASS	
 gnucobol/run_file/0050_system_routine_cbl_copy_file	PASS	
-gnucobol/run_file/0051_default_file_external_name	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/run_file/0051_default_file_external_name	PASS	
 gnucobol/run_file/0052_sequential_basic_i_o	PASS	
 gnucobol/run_file/0053_line_sequential_basic_i_o	PASS	
 gnucobol/run_file/0054_line_sequential_write_after	PASS	
@@ -855,7 +855,7 @@ gnucobol/run_file/0075_indexed_file_with_open_with_lock	XFAIL	expected exit code
 gnucobol/run_file/0076_indexed_file_with_sharing_no	XFAIL	expected exit code 0, got Some(1)
 gnucobol/run_file/0077_indexed_file_with_sharing_read_only	XFAIL	expected exit code 0, got Some(1)
 gnucobol/run_file/0078_indexed_file_with_blocked_lock	XFAIL	expected exit code 0, got Some(1)
-gnucobol/run_file/0079_indexed_file_with_lock_automatic_1	XFAIL	AT_XFAIL_IF([true]): expected exit code 0, got Some(1)
+gnucobol/run_file/0079_indexed_file_with_lock_automatic_1	SKIP	missing capability `posix`
 gnucobol/run_file/0080_indexed_file_with_lock_automatic_2	XFAIL	expected exit code 0, got Some(1)
 gnucobol/run_file/0081_indexed_file_with_lock_manual	XFAIL	expected exit code 0, got Some(1)
 gnucobol/run_file/0082_start_indexed	PASS	
@@ -882,10 +882,10 @@ gnucobol/run_file/0102_trace_feature	PASS
 gnucobol/run_file/0103_trace_feature_with_subroutine	PASS	
 gnucobol/run_file/0104_trace_feature_with_indexed_extfh	PASS	
 gnucobol/run_file/0105_over_use_fcd	XFAIL	stdout: exact output mismatch: expected 2235 bytes, got 2235 bytes
-gnucobol/run_file/0106_relative_file_locking	SKIP	AT_SKIP_IF([true])
+gnucobol/run_file/0106_relative_file_locking	SKIP	missing capability `posix`
 gnucobol/run_file/0107_write_and_rewrite_file_name	PASS	
-gnucobol/run_file/0108_indexed_file_locking	SKIP	AT_SKIP_IF([true])
-gnucobol/run_file/0109_relative_file_locking	SKIP	AT_SKIP_IF([true])
+gnucobol/run_file/0108_indexed_file_locking	SKIP	missing capability `posix`
+gnucobol/run_file/0109_relative_file_locking	SKIP	missing capability `posix`
 gnucobol/run_file/0110_read_on_optional_missing_file	PASS	
 gnucobol/run_file/0111_gc_line_sequential_long_record_no_spilt	PASS	
 gnucobol/run_file/0112_gc_line_sequential_long_record_split	PASS	
@@ -914,7 +914,7 @@ gnucobol/run_file/0134_line_sequential	PASS
 gnucobol/run_file/0135_sequential_advancing_record	PASS	
 gnucobol/run_file/0136_mf_isam_file_dups	PASS	
 gnucobol/run_file/0137_gc_isam_file_dups	PASS	
-gnucobol/run_file/0138_turn_ec_i_o	XFAIL	AT_XFAIL_IF([true]): stdout: exact output mismatch: expected 18 bytes, got 44 bytes
+gnucobol/run_file/0138_turn_ec_i_o	PASS	
 gnucobol/run_file/0139_file_sort_sequential	PASS	
 gnucobol/run_file/0140_file_sort_sequential_variable_records	PASS	
 gnucobol/run_file/0141_file_sort_line_sequential	PASS	
@@ -993,7 +993,7 @@ gnucobol/run_functions/0059_function_midrange	PASS
 gnucobol/run_functions/0060_function_min	PASS	
 gnucobol/run_functions/0061_function_mod_valid	PASS	
 gnucobol/run_functions/0062_function_mod_invalid	PASS	
-gnucobol/run_functions/0063_function_module_caller_id	XFAIL	expected exit code 0, got Some(1)
+gnucobol/run_functions/0063_function_module_caller_id	PASS	
 gnucobol/run_functions/0064_function_module_date	PASS	
 gnucobol/run_functions/0065_function_module_formatted_date	PASS	
 gnucobol/run_functions/0066_function_module_id	PASS	
@@ -1060,7 +1060,7 @@ gnucobol/run_functions/0126_udf_with_recursion_1	SKIP	AT_SKIP_IF([true])
 gnucobol/run_functions/0127_udf_with_recursion_2	PASS	
 gnucobol/run_fundamental/0001_display_literals	PASS	
 gnucobol/run_fundamental/0002_display_literals_decimal_point_is_comma	PASS	
-gnucobol/run_fundamental/0003_hexadecimal_literal	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/run_fundamental/0003_hexadecimal_literal	PASS	
 gnucobol/run_fundamental/0004_display_data_items_with_value_clause	PASS	
 gnucobol/run_fundamental/0005_display_data_items_with_move_statement	PASS	
 gnucobol/run_fundamental/0006_move_to_edited_item_1	PASS	
@@ -1077,8 +1077,8 @@ gnucobol/run_fundamental/0016_exponentiation_expression_order	PASS
 gnucobol/run_fundamental/0017_compare_float_long_with_floating_point_literal	PASS	
 gnucobol/run_fundamental/0018_equality_of_float_short_float_long	PASS	
 gnucobol/run_fundamental/0019_equality_of_float_short_float_extended	PASS	
-gnucobol/run_fundamental/0020_overlapping_move_gnucobol	XFAIL	expected exit code 0, got Some(1)
-gnucobol/run_fundamental/0021_overlapping_move_ibm	XFAIL	expected exit code 0, got Some(1)
+gnucobol/run_fundamental/0020_overlapping_move_gnucobol	PASS	
+gnucobol/run_fundamental/0021_overlapping_move_ibm	PASS	
 gnucobol/run_fundamental/0022_alphabetic_test	PASS	
 gnucobol/run_fundamental/0023_alphabetic_upper_test	PASS	
 gnucobol/run_fundamental/0024_alphabetic_lower_test	PASS	
@@ -1087,9 +1087,9 @@ gnucobol/run_fundamental/0026_global_at_lower_level	PASS
 gnucobol/run_fundamental/0027_global_constant	PASS	
 gnucobol/run_fundamental/0028_global_identifiers_from_environment_division	PASS	
 gnucobol/run_fundamental/0029_global_redefines	PASS	
-gnucobol/run_fundamental/0030_function_with_variable_length_returning_item	XFAIL	AT_XFAIL_IF([true]): stdout: exact output mismatch: expected 0 bytes, got 5152 bytes
-gnucobol/run_fundamental/0031_entry_point_visibility_1	XFAIL	expected exit code 0, got Some(1)
-gnucobol/run_fundamental/0032_entry_point_visibility_2	XFAIL	uses internal libcob.h C API: stderr: exact output mismatch: expected 58 bytes, got 53 bytes
+gnucobol/run_fundamental/0030_function_with_variable_length_returning_item	PASS	
+gnucobol/run_fundamental/0031_entry_point_visibility_1	PASS	
+gnucobol/run_fundamental/0032_entry_point_visibility_2	PASS	
 gnucobol/run_fundamental/0033_contained_program_visibility_1	PASS	
 gnucobol/run_fundamental/0034_contained_program_visibility_2	PASS	
 gnucobol/run_fundamental/0035_contained_program_visibility_3	PASS	
@@ -1102,8 +1102,8 @@ gnucobol/run_fundamental/0041_global_fd_indexed_1	PASS
 gnucobol/run_fundamental/0042_global_fd_relative_2	PASS	
 gnucobol/run_fundamental/0043_global_fd_indexed_2	PASS	
 gnucobol/run_fundamental/0044_cancel_test_1	PASS	
-gnucobol/run_fundamental/0045_cancel_test_2	XFAIL	stderr: exact output mismatch: expected 85 bytes, got 52 bytes
-gnucobol/run_fundamental/0046_cancel_test_3	XFAIL	expected exit code 0, got Some(1)
+gnucobol/run_fundamental/0045_cancel_test_2	PASS	
+gnucobol/run_fundamental/0046_cancel_test_3	PASS	
 gnucobol/run_fundamental/0047_separate_sign_positions_1	PASS	
 gnucobol/run_fundamental/0048_separate_sign_positions_2	PASS	
 gnucobol/run_fundamental/0049_context_sensitive_words_1	PASS	
@@ -1126,7 +1126,7 @@ gnucobol/run_fundamental/0065_numeric_operations_2_display	PASS
 gnucobol/run_fundamental/0066_numeric_operations_3_packed_decimal	PASS	
 gnucobol/run_fundamental/0067_numeric_operations_4_binary	PASS	
 gnucobol/run_fundamental/0068_numeric_operations_5_comp_5	PASS	
-gnucobol/run_fundamental/0069_numeric_operations_6	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/run_fundamental/0069_numeric_operations_6	PASS	
 gnucobol/run_fundamental/0070_numeric_operations_7	PASS	
 gnucobol/run_fundamental/0071_numeric_operations_8	PASS	
 gnucobol/run_fundamental/0072_add_corresponding	PASS	
@@ -1170,7 +1170,7 @@ gnucobol/run_fundamental/0109_simple_expressions_with_figurative_constants	PASS
 gnucobol/run_fundamental/0110_expression_numeric_vs_display	PASS	
 gnucobol/run_fundamental/0111_abbreviated_expressions	PASS	
 gnucobol/run_fundamental/0112_integer_arithmetic_on_floating_point_var	PASS	
-gnucobol/run_fundamental/0113_typedef_application	XFAIL	expected exit code 0, got Some(1)
+gnucobol/run_fundamental/0113_typedef_application	PASS	
 gnucobol/run_fundamental/0114_test_typedef	PASS	
 gnucobol/run_fundamental/0115_alphanumeric_value_longer_than_pic	PASS	
 gnucobol/run_fundamental/0116_display_with_p_fields	PASS	
@@ -1262,9 +1262,9 @@ gnucobol/run_manual_screen/0056_delete_key	SKIP	missing capability `curses-pty`
 gnucobol/run_manual_screen/0057_alt_delete_key	SKIP	missing capability `curses-pty`
 gnucobol/run_manual_screen/0058_alt_left_arrow_key	SKIP	missing capability `curses-pty`
 gnucobol/run_manual_screen/0059_alt_right_arrow_key	SKIP	missing capability `curses-pty`
-gnucobol/run_manual_screen/0060_cursor_clause	SKIP	AT_SKIP_IF([true])
-gnucobol/run_manual_screen/0061_crt_status_clause	SKIP	AT_SKIP_IF([true])
-gnucobol/run_manual_screen/0062_crt_status_clause	SKIP	AT_SKIP_IF([true])
+gnucobol/run_manual_screen/0060_cursor_clause	SKIP	missing capability `curses-pty`
+gnucobol/run_manual_screen/0061_crt_status_clause	SKIP	missing capability `curses-pty`
+gnucobol/run_manual_screen/0062_crt_status_clause	SKIP	missing capability `curses-pty`
 gnucobol/run_manual_screen/0063_crt_status_clause	SKIP	missing capability `curses-pty`
 gnucobol/run_manual_screen/0064_x_open_crt_status_clause	SKIP	missing capability `curses-pty`
 gnucobol/run_manual_screen/0065_simple_accept_field_with_update	SKIP	missing capability `curses-pty`
@@ -1279,19 +1279,19 @@ gnucobol/run_misc/0004_decimal_point_is_comma_3	PASS
 gnucobol/run_misc/0005_decimal_point_is_comma_4	PASS	
 gnucobol/run_misc/0006_decimal_point_is_comma_5	PASS	
 gnucobol/run_misc/0007_currency_sign	PASS	
-gnucobol/run_misc/0008_currency_sign_with_picture_symbol	XFAIL	AT_XFAIL_IF([true]): unexpected excess error at prog.cob:Some(8): invalid character 'U' in currency symbol
+gnucobol/run_misc/0008_currency_sign_with_picture_symbol	PASS	
 gnucobol/run_misc/0009_local_storage_1	PASS	
 gnucobol/run_misc/0010_local_storage_2	PASS	
-gnucobol/run_misc/0011_local_storage_3	XFAIL	stdout: exact output mismatch: expected 15 bytes, got 15 bytes
+gnucobol/run_misc/0011_local_storage_3	PASS	
 gnucobol/run_misc/0012_external_data_item	PASS	
 gnucobol/run_misc/0013_external_as_data_item	PASS	
-gnucobol/run_misc/0014_external_data_item_size_mismatch	XFAIL	AT_XFAIL_IF([true]): stderr: exact output mismatch: expected 330 bytes, got 330 bytes
+gnucobol/run_misc/0014_external_data_item_size_mismatch	PASS	
 gnucobol/run_misc/0015_move_to_itself	PASS	
 gnucobol/run_misc/0016_move_with_refmod	PASS	
 gnucobol/run_misc/0017_move_with_refmod_variable	PASS	
 gnucobol/run_misc/0018_move_with_group_refmod	PASS	
 gnucobol/run_misc/0019_move_indexes	PASS	
-gnucobol/run_misc/0020_move_x_00	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/run_misc/0020_move_x_00	PASS	
 gnucobol/run_misc/0021_move_z_literal	PASS	
 gnucobol/run_misc/0022_floating_continuation_indicator	PASS	
 gnucobol/run_misc/0023_fixed_continuation_indicator	PASS	
@@ -1305,15 +1305,15 @@ gnucobol/run_misc/0030_non_numeric_data_in_numeric_items	PASS
 gnucobol/run_misc/0031_move_of_inv_numeric_data_to_alphanumeric_item	PASS	
 gnucobol/run_misc/0032_dynamic_call_with_static_linking	XFAIL	driver CLI or dynamic shell source check: target binary `./prog` was not created
 gnucobol/run_misc/0033_static_call_with_static_linking	XFAIL	driver CLI or dynamic shell source check: target binary `./prog` was not created
-gnucobol/run_misc/0034_dynamic_call_with_on_exception	XFAIL	stdout: exact output mismatch: expected 15 bytes, got 33 bytes
+gnucobol/run_misc/0034_dynamic_call_with_on_exception	PASS	
 gnucobol/run_misc/0035_static_call_with_on_exception	XFAIL	driver CLI or dynamic shell source check: target binary `./prog` was not created
 gnucobol/run_misc/0036_call_m1_call_m2_call_m1	PASS	
-gnucobol/run_misc/0037_recursive_call_of_recursive_program	XFAIL	expected exit code 0, got Some(1)
-gnucobol/run_misc/0038_recursive_call_of_initial_program	XFAIL	stderr: exact output mismatch: expected 88 bytes, got 55 bytes
-gnucobol/run_misc/0039_recursive_call_with_recursive_assumed	XFAIL	expected exit code 0, got Some(1)
-gnucobol/run_misc/0040_recursive_call_with_on_exception	XFAIL	stderr: exact output mismatch: expected 43 bytes, got 55 bytes
-gnucobol/run_misc/0041_multiple_calls_of_initial_program	XFAIL	expected exit code 0, got Some(1)
-gnucobol/run_misc/0042_call_binary_literal_parameter_length_of	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/run_misc/0037_recursive_call_of_recursive_program	PASS	
+gnucobol/run_misc/0038_recursive_call_of_initial_program	PASS	
+gnucobol/run_misc/0039_recursive_call_with_recursive_assumed	PASS	
+gnucobol/run_misc/0040_recursive_call_with_on_exception	PASS	
+gnucobol/run_misc/0041_multiple_calls_of_initial_program	PASS	
+gnucobol/run_misc/0042_call_binary_literal_parameter_length_of	PASS	
 gnucobol/run_misc/0043_call_binary_literal	PASS	
 gnucobol/run_misc/0044_inspect_replacing_leading_zeros_by_spaces	PASS	
 gnucobol/run_misc/0045_inspect_no_repeat_conversion	PASS	
@@ -1357,7 +1357,7 @@ gnucobol/run_misc/0082_unstring_combined	PASS
 gnucobol/run_misc/0083_unstring_with_function_literal	PASS	
 gnucobol/run_misc/0084_picture_comp_x	PASS	
 gnucobol/run_misc/0085_picture_comp_x_2	PASS	
-gnucobol/run_misc/0086_large_binary_comp_x	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/run_misc/0086_large_binary_comp_x	PASS	
 gnucobol/run_misc/0087_sort_table	PASS	
 gnucobol/run_misc/0088_sort_table_2	PASS	
 gnucobol/run_misc/0089_sort_table_3	PASS	
@@ -1373,7 +1373,7 @@ gnucobol/run_misc/0098_perform_type_osvs	PASS
 gnucobol/run_misc/0099_sticky_linkage	PASS	
 gnucobol/run_misc/0100_pre_loading_via_cob_pre_load	PASS	
 gnucobol/run_misc/0101_resolve_execution_in_parallel_threads	XFAIL	target binary `./caller` was not created
-gnucobol/run_misc/0102_cob_pre_load_with_entry_points	XFAIL	unexpected excess error at coblang:None: linker `/Volumes/Rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/wasm-ld` failed (exit Some(1)): rust-lld: error: duplicate symbol: __coblang_prog_ENT2
+gnucobol/run_misc/0102_cob_pre_load_with_entry_points	PASS	
 gnucobol/run_misc/0103_lookup_entry_from_main_executable	PASS	
 gnucobol/run_misc/0104_cob_load_case_upper	PASS	
 gnucobol/run_misc/0105_call_cancel_with_cob_load_global	PASS	
@@ -1382,22 +1382,22 @@ gnucobol/run_misc/0107_allocate_free_with_based_item_2	PASS
 gnucobol/run_misc/0108_allocate_characters_initialized_to	PASS	
 gnucobol/run_misc/0109_initialized_value_with_defaultbyte	PASS	
 gnucobol/run_misc/0110_call_with_omitted_parameter	PASS	
-gnucobol/run_misc/0111_direct_call_in_from_c_w_wo_error	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
-gnucobol/run_misc/0112_direct_call_in_from_c_w_wo_error_no_exit	XFAIL	uses internal libcob.h C API: stdout: exact output mismatch: expected 5 bytes, got 0 bytes
-gnucobol/run_misc/0113_can_reinitialize_cleaned_up_runtime_in_c	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/run_misc/0111_direct_call_in_from_c_w_wo_error	PASS	
+gnucobol/run_misc/0112_direct_call_in_from_c_w_wo_error_no_exit	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(2)
+gnucobol/run_misc/0113_can_reinitialize_cleaned_up_runtime_in_c	PASS	
 gnucobol/run_misc/0114_call_in_from_c_cob_call_params_explicitly_set	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(134)
 gnucobol/run_misc/0115_call_in_from_c_number_of_parameters_unknown	PASS	
-gnucobol/run_misc/0116_call_c_with_callback_procedure_division_extern	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
-gnucobol/run_misc/0117_call_c_with_callback_entry_convention_extern	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/run_misc/0116_call_c_with_callback_procedure_division_extern	PASS	
+gnucobol/run_misc/0117_call_c_with_callback_entry_convention_extern	PASS	
 gnucobol/run_misc/0118_call_in_from_c_with_init_missing_implicit	PASS	
-gnucobol/run_misc/0119_call_static_c_from_cobol	XFAIL	expected exit code 0, got Some(1)
+gnucobol/run_misc/0119_call_static_c_from_cobol	PASS	
 gnucobol/run_misc/0120_any_length_1	PASS	
 gnucobol/run_misc/0121_any_length_2	PASS	
 gnucobol/run_misc/0122_any_length_3	PASS	
 gnucobol/run_misc/0123_any_length_4	PASS	
 gnucobol/run_misc/0124_any_length_5	PASS	
 gnucobol/run_misc/0125_access_to_based_item_without_allocation	PASS	
-gnucobol/run_misc/0126_access_to_optional_linkage_item_not_passed	XFAIL	stderr: exact output mismatch: expected 85 bytes, got 55 bytes
+gnucobol/run_misc/0126_access_to_optional_linkage_item_not_passed	PASS	
 gnucobol/run_misc/0127_stop_run_with_normal_status	PASS	
 gnucobol/run_misc/0128_stop_run_with_error_status	PASS	
 gnucobol/run_misc/0129_stop_error	PASS	
@@ -1409,28 +1409,28 @@ gnucobol/run_misc/0134_compilation_group_with_decimal	PASS
 gnucobol/run_misc/0135_c_c_reserved_words_predefined_identifiers	PASS	
 gnucobol/run_misc/0136_picture_with_edit_mask	PASS	
 gnucobol/run_misc/0137_pointer	PASS	
-gnucobol/run_misc/0138_call_returning_pointer	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/run_misc/0138_call_returning_pointer	PASS	
 gnucobol/run_misc/0139_on_exception_clause_of_display	PASS	
 gnucobol/run_misc/0140_ec_screen_line_number_and_starting_column	PASS	
 gnucobol/run_misc/0141_line_column_0_exceptions	PASS	
 gnucobol/run_misc/0142_set_last_exception_to_off	PASS	
 gnucobol/run_misc/0143_void_procedure	PASS	
 gnucobol/run_misc/0144_figurative_constants_to_numeric_field	PASS	
-gnucobol/run_misc/0145_mf_figurative_to_numeric	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/run_misc/0145_mf_figurative_to_numeric	PASS	
 gnucobol/run_misc/0146_call_returning	PASS	
 gnucobol/run_misc/0147_void_procedure_nothing_return	PASS	
 gnucobol/run_misc/0148_ready_trace_reset_trace	PASS	
-gnucobol/run_misc/0149_stack_and_dump_feature	XFAIL	unexpected excess error at coblang:None: linker `/Volumes/Rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/wasm-ld` failed (exit Some(1)): rust-lld: error: duplicate symbol: main
+gnucobol/run_misc/0149_stack_and_dump_feature	SKIP	host POSIX Autotest shell driver skipped on WebAssembly target `wasm32-wasip1`
 gnucobol/run_misc/0150_dump_feature_with_null_address	PASS	
 gnucobol/run_misc/0151_test_dump_feature_3	SKIP	AT_SKIP_IF([true])
 gnucobol/run_misc/0152_test_dump_feature_4	XFAIL	expected exit code 11, got Some(134)
 gnucobol/run_misc/0153_test_dump_feature_5	PASS	
 gnucobol/run_misc/0154_program_id_call_with_hyphen_and_underscore	PASS	
 gnucobol/run_misc/0155_call_with_directory	XFAIL	expected exit code 0, got Some(1)
-gnucobol/run_misc/0156_c_api_param_based	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
-gnucobol/run_misc/0157_c_api_field_based	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
-gnucobol/run_misc/0158_c_api_3	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
-gnucobol/run_misc/0159_c_api_test_just	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/run_misc/0156_c_api_param_based	PASS	
+gnucobol/run_misc/0157_c_api_field_based	PASS	
+gnucobol/run_misc/0158_c_api_3	PASS	
+gnucobol/run_misc/0159_c_api_test_just	PASS	
 gnucobol/run_misc/0160_call_with_program_prototypes	XFAIL	expected exit code 0, got Some(1)
 gnucobol/run_misc/0161_redefines_values_on_filler_and_initialize	PASS	
 gnucobol/run_misc/0162_picture_with_constant_name	PASS	
@@ -1464,8 +1464,8 @@ gnucobol/run_misc/0189_test_picture_with_edit_mask	PASS
 gnucobol/run_misc/0190_test_picture_edit_mask_2	PASS	
 gnucobol/run_misc/0191_comp_3_index	PASS	
 gnucobol/run_misc/0192_pointer	PASS	
-gnucobol/run_misc/0193_test_cobol_c_interface	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
-gnucobol/run_misc/0194_test_cobol_c_interface_2	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/run_misc/0193_test_cobol_c_interface	PASS	
+gnucobol/run_misc/0194_test_cobol_c_interface_2	PASS	
 gnucobol/run_misc/0195_cobol2002_sync	XFAIL	stdout: exact output mismatch: expected 21 bytes, got 781 bytes
 gnucobol/run_misc/0196_no_subscript	PASS	
 gnucobol/run_misc/0197_no_subscript_acu	SKIP	AT_SKIP_IF([true])
@@ -1481,7 +1481,7 @@ gnucobol/run_misc/0206_test_hex_string	PASS
 gnucobol/run_misc/0207_assorted_math	PASS	
 gnucobol/run_misc/0208_compare_numeric_display_space_with_zero	PASS	
 gnucobol/run_misc/0209_runtime_checks_within_conditions	PASS	
-gnucobol/run_misc/0210_runtime_check_write_to_internal_storage_1	XFAIL	stderr: exact output mismatch: expected 67 bytes, got 56 bytes
+gnucobol/run_misc/0210_runtime_check_write_to_internal_storage_1	PASS	
 gnucobol/run_misc/0211_runtime_check_write_to_internal_storage_2	SKIP	AT_SKIP_IF([true])
 gnucobol/run_misc/0212_libcob_version_check	PASS	
 gnucobol/run_misc/0213_decimal_constants_and_programs_in_same_source	PASS	
@@ -1490,19 +1490,19 @@ gnucobol/run_misc/0215_run_profiling_with_no_paragraph_section_names	PASS
 gnucobol/run_misc/0216_run_profiling_with_no_section_names	PASS	
 gnucobol/run_misc/0217_profiling_depth_overflow	PASS	
 gnucobol/run_misc/0218_run_profiling_with_recursion_entries_and_call	PASS	
-gnucobol/run_misc/0219_profiling_two_modules_with_call	XFAIL	expected exit code 0, got Some(1)
+gnucobol/run_misc/0219_profiling_two_modules_with_call	PASS	
 gnucobol/run_misc/0220_profiling_multiple_programs	XFAIL	expected exit code 0, got Some(1)
-gnucobol/run_misc/0221_profiling_out_of_test_mode	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/run_misc/0221_profiling_out_of_test_mode	PASS	
 gnucobol/run_misc/0222_move_to_numeric_edited_safety	PASS	
 gnucobol/run_misc/0223_display_float	PASS	
 gnucobol/run_misc/0224_low_high_value_when_using_non_native_program_col	PASS	
 gnucobol/run_misc/0225_char_ord_ord_min_ord_max_when_using_non_native_p	PASS	
-gnucobol/run_misc/0226_cob_signal_regime_0_1_register_runtime_signal_ha	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
-gnucobol/run_misc/0227_cob_signal_regime_1_2_don_t_register_runtime_sig	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/run_misc/0226_cob_signal_regime_0_1_register_runtime_signal_ha	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(11)
+gnucobol/run_misc/0227_cob_signal_regime_1_2_don_t_register_runtime_sig	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(11)
 gnucobol/run_misc/0228_profiling_evaluate	PASS	
 gnucobol/run_misc/0229_profiling_recursive_call	PASS	
 gnucobol/run_misc/0230_indexed_by_in_linkage	PASS	
-gnucobol/run_misc/0231_stdin_stdout_stderr_redirection	XFAIL	uses internal libcob.h C API: expected exit code 0, got Some(1)
+gnucobol/run_misc/0231_stdin_stdout_stderr_redirection	PASS	
 gnucobol/run_ml/0001_xml_generate_general	PASS	
 gnucobol/run_ml/0002_xml_generate_with_attributes	PASS	
 gnucobol/run_ml/0003_xml_generate_suppress	PASS	
@@ -1542,7 +1542,7 @@ gnucobol/run_refmod/0008_length_overflow_with_offset_2	PASS
 gnucobol/run_refmod/0009_length_overflow_with_offset_3	PASS	
 gnucobol/run_refmod/0010_enable_disable_ref_mod_check	PASS	
 gnucobol/run_refmod/0011_mf_ssrange_and_nossrange_directives	SKIP	AT_SKIP_IF([true])
-gnucobol/run_refmod/0012_reference_modification_checks_in_group	XFAIL	AT_XFAIL_IF([true]): unexpected excess error at prog.cob:Some(20): offset of 'TSTTAIL3' out of bounds: 2
+gnucobol/run_refmod/0012_reference_modification_checks_in_group	PASS	
 gnucobol/run_reportwriter/0001_report_line_order	PASS	
 gnucobol/run_reportwriter/0002_report_col_plus	PASS	
 gnucobol/run_reportwriter/0003_report_overlapping_fields	PASS	
@@ -1593,7 +1593,7 @@ gnucobol/run_subscripts/0012_ssrange_and_nossrange_directives	PASS
 gnucobol/run_subscripts/0013_call_with_occurs_depending_on	PASS	
 gnucobol/run_subscripts/0014_check_subscripts	PASS	
 gnucobol/standalone/numeric-display	PASS	
-gnucobol/standalone/numeric-dump	XFAIL	expected exit code 0, got Some(1)
+gnucobol/standalone/numeric-dump	PASS	
 gnucobol/standalone/tutorial	PASS	
 gnucobol/syn_copy/0001_copy_in_of_i	PASS	
 gnucobol/syn_copy/0002_copy_relative_copybooks	PASS	
@@ -1654,7 +1654,7 @@ gnucobol/syn_definition/0031_synchronized_clause	PASS
 gnucobol/syn_definition/0032_undefined_procedure_name	PASS	
 gnucobol/syn_definition/0033_redefinition_of_section_names	PASS	
 gnucobol/syn_definition/0034_redefinition_of_section_and_paragraph_names	PASS	
-gnucobol/syn_definition/0035_redefinition_of_label_and_variable_names	XFAIL	AT_XFAIL_IF([true]): missing expected error at prog.cob:Some(17) (`redefinition of 'word' as label-name`)
+gnucobol/syn_definition/0035_redefinition_of_label_and_variable_names	PASS	
 gnucobol/syn_definition/0036_redefinition_of_paragraph_names	PASS	
 gnucobol/syn_definition/0037_ambiguous_reference_to_paragraph_name	PASS	
 gnucobol/syn_definition/0038_non_matching_level_numbers_extension	PASS	
@@ -1680,7 +1680,7 @@ gnucobol/syn_definition/0057_renames_item	PASS
 gnucobol/syn_definition/0058_renames_of_01_66_and_77_level_items	PASS	
 gnucobol/syn_definition/0059_same_as_clause	PASS	
 gnucobol/syn_definition/0060_typedef_clause	PASS	
-gnucobol/syn_definition/0061_like_clause	XFAIL	AT_XFAIL_IF([true]): unexpected excess error at prog.cob:Some(26): offset of 'Z-MESSAGE-T2' out of bounds: 55
+gnucobol/syn_definition/0061_like_clause	PASS	
 gnucobol/syn_definition/0062_apply_commit_clause	PASS	
 gnucobol/syn_definition/0063_global_record_names	PASS	
 gnucobol/syn_definition/0064_invalid_use_before	PASS	
@@ -1732,8 +1732,8 @@ gnucobol/syn_file/0042_delete_with_sequential	PASS
 gnucobol/syn_file/0043_access_random_with_org_sequential	PASS	
 gnucobol/syn_file/0044_alternate_record_key_suppress_when	PASS	
 gnucobol/syn_file/0045_record_definition_with_source_is	PASS	
-gnucobol/syn_file/0046_alternate_record_definition_with_no_duplicates	XFAIL	AT_XFAIL_IF([true]): unexpected excess error at prog.cob:Some(7): missing file description for FILE TEST-FILE
-gnucobol/syn_file/0047_alternate_record_definition_omitting_record	XFAIL	AT_XFAIL_IF([true]): unexpected excess error at prog.cob:Some(7): missing file description for FILE TEST-FILE
+gnucobol/syn_file/0046_alternate_record_definition_with_no_duplicates	PASS	
+gnucobol/syn_file/0047_alternate_record_definition_omitting_record	PASS	
 gnucobol/syn_file/0048_select_open_syntax_extensions	PASS	
 gnucobol/syn_file/0049_osvs_i_o_extensions	PASS	
 gnucobol/syn_file/0050_global_fd_nested_progam	PASS	
@@ -1868,7 +1868,7 @@ gnucobol/syn_misc/0091_use_for_debugging_invalid_ref_mod_subscripts	PASS
 gnucobol/syn_misc/0092_use_for_debugging_duplicate_targets	PASS	
 gnucobol/syn_misc/0093_use_for_debugging_implicit_statements	PASS	
 gnucobol/syn_misc/0094_use_for_debugging_syntax_checks_1	PASS	
-gnucobol/syn_misc/0095_use_for_debugging_syntax_checks_2	XFAIL	AT_XFAIL_IF([true]): missing expected error at prog.cob:Some(24) (`duplicate DEBUGGING target: 'i'`)
+gnucobol/syn_misc/0095_use_for_debugging_syntax_checks_2	PASS	
 gnucobol/syn_misc/0096_empty_perform_with_debugging_mode	PASS	
 gnucobol/syn_misc/0097_whitespace_handling	PASS	
 gnucobol/syn_misc/0098_stop_identifier	PASS	
@@ -1882,7 +1882,7 @@ gnucobol/syn_misc/0105_constant_expressions_3	PASS
 gnucobol/syn_misc/0106_constant_expressions_4	PASS	
 gnucobol/syn_misc/0107_constant_expressions_5	PASS	
 gnucobol/syn_misc/0108_missing_imperative_statements	PASS	
-gnucobol/syn_misc/0109_fall_through_to_when_other	XFAIL	AT_XFAIL_IF([true]): expected compile success=false, got exit Some(0): prog.cob:12:5: warning: fall-through to WHEN OTHER
+gnucobol/syn_misc/0109_fall_through_to_when_other	PASS	
 gnucobol/syn_misc/0110_constant_length_byte_length	PASS	
 gnucobol/syn_misc/0111_any_length_numeric_with_incorrect_pic	PASS	
 gnucobol/syn_misc/0112_volatile_clause	PASS	
@@ -2324,7 +2324,7 @@ nist85/NC/NC302M	PASS
 nist85/NC/NC303M	PASS	
 nist85/NC/NC401M	PASS	
 nist85/OB/OBIC1A	PASS	
-nist85/OB/OBNC1M	XFAIL	STOP literal interactive operator kill: file `OBNC1M.log`: CCVS-85 report contained 1 *FAIL* subtest(s)
+nist85/OB/OBNC1M	PASS	
 nist85/OB/OBNC2M	PASS	
 nist85/OB/OBSQ1A	PASS	
 nist85/OB/OBSQ3A	PASS	

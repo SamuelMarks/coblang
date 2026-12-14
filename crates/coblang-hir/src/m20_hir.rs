@@ -1,6 +1,6 @@
 //! Strongly-typed Milestone M20 HIR nodes for `XML`, `JSON`, and Object-Oriented COBOL (`CLASS-ID` / `INVOKE`).
 
-use coblang_common::{DataItemId, ProcedureId, SourceSpan};
+use coblang_common::{DataItemId, ProcedureId, SourceSpan, SymbolId};
 
 use crate::{HirCallArg, HirDataItem, HirExpr, HirPlace, HirStmt, HirType};
 
@@ -106,11 +106,26 @@ pub enum HirXmlStreamMode {
     Compat,
 }
 
+/// Resolved `VALIDATING WITH` schema source on [`HirXmlParseStmt`] (`Phase G5`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HirXmlValidationSource {
+    /// In-memory XSD/DTD schema text buffer expression (`VALIDATING WITH identifier/literal`).
+    InMemoryBuffer(Box<HirExpr>),
+    /// Static external schema path or `SPECIAL-NAMES. XML-SCHEMA` mnemonic symbol (`VALIDATING WITH [FILE] sym`).
+    ExternalFile(SymbolId),
+    /// Dynamic external schema filename expression (`VALIDATING WITH FILE expr`).
+    ExternalFilePath(Box<HirExpr>),
+}
+
 /// Payload of `XML PARSE` in [`HirM20Stmt::XmlParse`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HirXmlParseStmt {
     /// Input XML document or segment expression (re-evaluated on `END-OF-INPUT` + `XML-CODE = 1`).
     pub source: HirExpr,
+    /// Optional `WITH ENCODING <ccsid>` numeric CCSID expression (`1208` UTF-8, `1140` IBM1140, etc.).
+    pub encoding_ccsid: Option<Box<HirExpr>>,
+    /// Optional `VALIDATING WITH [FILE] ...` DTD/XSD schema specification.
+    pub validating_schema: Option<HirXmlValidationSource>,
     /// `XMLSS` vs `COMPAT` mode.
     pub stream_mode: HirXmlStreamMode,
     /// Entry [`ProcedureId`] of `PROCESSING PROCEDURE`.

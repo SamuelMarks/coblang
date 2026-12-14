@@ -11,6 +11,8 @@ coblang-common.workspace = true
 
 [dev-dependencies]
 coblang-decimal.workspace = true
+coblang-diag.workspace = true
+coblang-fileio.workspace = true
 coblang-hir.workspace = true
 coblang-pic.workspace = true
 coblang-rt-abi.workspace = true

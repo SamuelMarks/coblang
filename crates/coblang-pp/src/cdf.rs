@@ -176,7 +176,27 @@ impl CdfEnv {
         os: coblang_common::TargetOsFamily,
         data_model: coblang_common::TargetDataModel,
     ) {
-        for auto_key in ["P64", "P32", "ILP32", "WASM", "WASM32", "WASM64", "WASI"] {
+        for auto_key in [
+            "P64",
+            "%64-BIT-POINTER",
+            "P32",
+            "ILP32",
+            "BIG-ENDIAN",
+            "%BIG-ENDIAN",
+            "LITTLE-ENDIAN",
+            "%LITTLE-ENDIAN",
+            "X86_64",
+            "AARCH64",
+            "S390X",
+            "PPC64",
+            "RISCV64",
+            "I686",
+            "ARMV7",
+            "WASM",
+            "WASM32",
+            "WASM64",
+            "WASI",
+        ] {
             if !self.user_defined_keys.contains(auto_key) {
                 self.vars.remove(auto_key);
             }
@@ -187,19 +207,44 @@ impl CdfEnv {
             }
         };
         match data_model.pointer_byte_width() {
-            coblang_common::PointerByteWidth::Bytes8 => set_auto("P64"),
+            coblang_common::PointerByteWidth::Bytes8 => {
+                set_auto("P64");
+                set_auto("%64-BIT-POINTER");
+            }
             coblang_common::PointerByteWidth::Bytes4 => set_auto("P32"),
         }
         if data_model == coblang_common::TargetDataModel::Ilp32 {
             set_auto("ILP32");
         }
-        if arch.is_wasm() {
-            set_auto("WASM");
-            if arch == coblang_common::TargetArch::Wasm32 {
+        match arch.endianness() {
+            coblang_common::TargetEndianness::Big => {
+                set_auto("BIG-ENDIAN");
+                set_auto("%BIG-ENDIAN");
+            }
+            coblang_common::TargetEndianness::Little => {
+                set_auto("LITTLE-ENDIAN");
+                set_auto("%LITTLE-ENDIAN");
+            }
+        }
+        match arch {
+            coblang_common::TargetArch::X86_64 => set_auto("X86_64"),
+            coblang_common::TargetArch::Aarch64 => set_auto("AARCH64"),
+            coblang_common::TargetArch::S390x => set_auto("S390X"),
+            coblang_common::TargetArch::PowerPc64Le | coblang_common::TargetArch::PowerPc64 => {
+                set_auto("PPC64");
+            }
+            coblang_common::TargetArch::Riscv64 => set_auto("RISCV64"),
+            coblang_common::TargetArch::X86 => set_auto("I686"),
+            coblang_common::TargetArch::Arm32 => set_auto("ARMV7"),
+            coblang_common::TargetArch::Wasm32 => {
+                set_auto("WASM");
                 set_auto("WASM32");
-            } else {
+            }
+            coblang_common::TargetArch::Wasm64 => {
+                set_auto("WASM");
                 set_auto("WASM64");
             }
+            coblang_common::TargetArch::Other => {}
         }
         if os == coblang_common::TargetOsFamily::Wasi {
             set_auto("WASI");
@@ -218,6 +263,16 @@ impl CdfEnv {
             dialect_cfg.target_os,
             dialect_cfg.data_model,
         );
+        if !self.user_defined_keys.contains("%EBCDIC-MODE") {
+            if dialect_cfg.internal_charset == coblang_diag::InternalCharsetMode::Ebcdic
+                || dialect_cfg.exec_codepage.is_ebcdic()
+            {
+                self.vars
+                    .insert(String::from("%EBCDIC-MODE"), CdfValue::DefinedUnit);
+            } else {
+                self.vars.remove("%EBCDIC-MODE");
+            }
+        }
         self.define_constant_disp = dialect_cfg
             .feature_rules
             .get("define-constant-directive")
@@ -1340,6 +1395,11 @@ fn handle_define(rest: &str, span: SourceSpan, env: &mut CdfEnv, sink: &mut Diag
         return;
     }
 
+    if val_tok.is_some_and(|w| w.eq_ignore_ascii_case("OFF")) {
+        env.set(name, CdfValue::Unset);
+        return;
+    }
+
     if env.get(name).is_some() && override_mode == DefineOverrideMode::PreserveExisting {
         sink.emit(Diagnostic::error(
             DiagnosticCode::E0001Preprocessor,
@@ -1352,7 +1412,6 @@ fn handle_define(rest: &str, span: SourceSpan, env: &mut CdfEnv, sink: &mut Diag
     match val_tok {
         None => env.set(name, CdfValue::DefinedUnit),
         Some(w) if w.eq_ignore_ascii_case("OVERRIDE") => env.set(name, CdfValue::DefinedUnit),
-        Some(w) if w.eq_ignore_ascii_case("OFF") => env.set(name, CdfValue::Unset),
         Some(w) => bind_literal_token_to_env(name, w, env),
     }
 }

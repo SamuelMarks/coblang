@@ -1123,6 +1123,7 @@ const fn map_accept_source(src: HirAcceptSourceKind) -> RuntimeAcceptSource {
         HirAcceptSourceKind::CommandLine => RuntimeAcceptSource::CommandLine,
         HirAcceptSourceKind::EnvironmentName => RuntimeAcceptSource::EnvironmentName,
         HirAcceptSourceKind::EnvironmentValue => RuntimeAcceptSource::EnvironmentValue,
+        HirAcceptSourceKind::OperatorStopPrompt => RuntimeAcceptSource::OperatorStopPrompt,
     }
 }
 
@@ -2353,6 +2354,7 @@ mod tests {
             HirAcceptSourceKind::CommandLine,
             HirAcceptSourceKind::EnvironmentName,
             HirAcceptSourceKind::EnvironmentValue,
+            HirAcceptSourceKind::OperatorStopPrompt,
         ] {
             let _ = map_accept_source(s);
         }

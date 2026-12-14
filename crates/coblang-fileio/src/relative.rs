@@ -2,8 +2,11 @@
 //! flags, `SEQUENTIAL` / `RANDOM` / `DYNAMIC` access modes, `START` (`=`, `>`, `>=`, `<`, `<=`),
 //! `READ NEXT` / `READ PREVIOUS` / keyed `READ`, `WRITE`, `REWRITE`, `DELETE`, and record locking.
 
-use std::io::SeekFrom;
+use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use coblang_common::{CoblangError, DigitCount, FileConnectorId, FileStatusCode, FileStatusKind};
 
@@ -189,6 +192,71 @@ impl SlotOpError {
     }
 }
 
+/// Slot-level delta undo log for `O(dirty_slots)` `COMMIT` and `ROLLBACK` on `ORGANIZATION IS RELATIVE` (`Phase G2`).
+#[derive(Debug, Default)]
+pub struct RelativeSlotJournal {
+    /// Committed file byte length prior to the first mutation in the active transaction (`None` when clean).
+    original_byte_len: Option<u64>,
+    /// Fixed slot stride (`5 + max_bytes`) captured when the transaction became dirty.
+    slot_stride: usize,
+    /// Pre-mutation raw `slot_stride`-byte images keyed by 1-based slot index.
+    slot_before_images: BTreeMap<u64, Vec<u8>>,
+}
+
+impl RelativeSlotJournal {
+    /// Creates a new shared empty [`RelativeSlotJournal`].
+    #[must_use]
+    pub fn shared() -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self::default()))
+    }
+
+    /// Returns `true` when uncommitted slot mutations have been recorded since the last `COMMIT`/`ROLLBACK`.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.original_byte_len.is_some()
+    }
+
+    /// Returns the number of distinct pre-existing slots whose before-images are stored in this delta log.
+    #[must_use]
+    pub fn logged_slot_count(&self) -> usize {
+        self.slot_before_images.len()
+    }
+
+    /// Clears all logged slot deltas on `COMMIT` (`O(1)`).
+    pub fn commit_checkpoint(&mut self) {
+        self.original_byte_len = None;
+        self.slot_stride = 0;
+        self.slot_before_images.clear();
+    }
+
+    /// Replays all logged slot before-images onto `path` and truncates newly appended slots (`O(dirty_slots)` `ROLLBACK`).
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Physical path of the `RELATIVE` file on disk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::Io`] if opening, seeking, writing, or truncating `path` fails.
+    pub fn rollback_on_path(&mut self, path: &Path) -> coblang_common::Result<bool> {
+        let Some(orig_len) = self.original_byte_len.take() else {
+            return Ok(false);
+        };
+        let stride = self.slot_stride as u64;
+        let images = std::mem::take(&mut self.slot_before_images);
+        self.slot_stride = 0;
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        for (slot_num, raw_bytes) in images.into_iter().rev() {
+            let offset = slot_num.saturating_sub(1).saturating_mul(stride);
+            file.seek(SeekFrom::Start(offset))?;
+            file.write_all(&raw_bytes)?;
+        }
+        file.set_len(orig_len)?;
+        file.flush()?;
+        Ok(true)
+    }
+}
+
 /// Pure-Rust `ORGANIZATION IS RELATIVE` slot-addressed file engine (`Milestone M14`).
 #[derive(Debug)]
 pub struct RelativeFileEngine {
@@ -208,6 +276,8 @@ pub struct RelativeFileEngine {
     next_sequential_write_slot: u64,
     /// Single-record automatic lock held by this connector (`LockMode::Automatic`).
     auto_locked_slot: Option<u64>,
+    /// Optional slot-level delta undo journal for `O(dirty_slots)` `COMMIT` / `ROLLBACK`.
+    undo_journal: Option<Arc<Mutex<RelativeSlotJournal>>>,
 }
 
 impl RelativeFileEngine {
@@ -248,7 +318,17 @@ impl RelativeFileEngine {
             fpi: RelativeFpi::BeforeFirst,
             next_sequential_write_slot: 1,
             auto_locked_slot: None,
+            undo_journal: None,
         }
+    }
+
+    /// Attaches or detaches a shared [`RelativeSlotJournal`] for `O(dirty_slots)` transactional `ROLLBACK`.
+    ///
+    /// # Arguments
+    ///
+    /// * `journal` - Optional shared [`RelativeSlotJournal`].
+    pub fn set_undo_journal(&mut self, journal: Option<Arc<Mutex<RelativeSlotJournal>>>) {
+        self.undo_journal = journal;
     }
 
     /// Returns the most recently recorded [`FileStatusCode`] on this connector.
@@ -448,7 +528,7 @@ impl RelativeFileEngine {
             }
         };
 
-        let (slot_key, stored_len, raw_payload) = candidate;
+        let (slot_key, init_len, init_payload) = candidate;
         if let Some(digits) = key_digits
             && !slot_key.fits_digit_count(digits)
         {
@@ -472,6 +552,14 @@ impl RelativeFileEngine {
         {
             return empty_read_outcome(self.state.record_status(kind));
         }
+        let (stored_len, raw_payload) = if lock_policy == ReadLockPolicy::WithNoLock {
+            (init_len, init_payload)
+        } else {
+            read_occupied_slot_or_not_found(stream, stride, slot_num)
+                .ok()
+                .flatten()
+                .unwrap_or((init_len, init_payload))
+        };
 
         self.fpi = RelativeFpi::AfterSlot(slot_num);
         let (delivered, actual_len, status_kind) =
@@ -532,20 +620,19 @@ impl RelativeFileEngine {
             ActiveRelativeHandle::Stream(s) => s.as_mut(),
         };
 
-        let (stored_len, raw_payload) =
-            match read_occupied_slot_or_not_found(stream, stride, raw_key) {
-                Ok(Some(pair)) => pair,
-                Ok(None) => {
-                    return empty_read_outcome(
-                        self.state
-                            .mark_unpositioned(FileStatusKind::RecordNotFound23),
-                    );
-                }
-                Err(err) => {
-                    let kind = err.into_status(IoErrorContext::GeneralIo);
-                    return empty_read_outcome(self.state.record_status(kind));
-                }
-            };
+        let initial_pair = match read_occupied_slot_or_not_found(stream, stride, raw_key) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                return empty_read_outcome(
+                    self.state
+                        .mark_unpositioned(FileStatusKind::RecordNotFound23),
+                );
+            }
+            Err(err) => {
+                let kind = err.into_status(IoErrorContext::GeneralIo);
+                return empty_read_outcome(self.state.record_status(kind));
+            }
+        };
 
         let lock_req = ReadLockRequest {
             path: &session.path,
@@ -560,6 +647,14 @@ impl RelativeFileEngine {
         {
             return empty_read_outcome(self.state.record_status(kind));
         }
+        let (stored_len, raw_payload) = if lock_policy == ReadLockPolicy::WithNoLock {
+            initial_pair
+        } else {
+            read_occupied_slot_or_not_found(stream, stride, raw_key)
+                .ok()
+                .flatten()
+                .unwrap_or(initial_pair)
+        };
 
         self.fpi = RelativeFpi::AfterSlot(raw_key);
         let (delivered, actual_len, status_kind) =
@@ -635,7 +730,14 @@ impl RelativeFileEngine {
             };
         };
 
-        match write_occupied_slot(stream.as_mut(), stride, max_bytes, target_raw, record) {
+        match write_occupied_slot(
+            stream.as_mut(),
+            stride,
+            max_bytes,
+            target_raw,
+            record,
+            self.undo_journal.as_ref(),
+        ) {
             Ok(()) => {
                 self.next_sequential_write_slot = target_raw.saturating_add(1);
                 RelativeWriteOutcome {
@@ -716,7 +818,14 @@ impl RelativeFileEngine {
             };
         }
 
-        match write_new_keyed_slot(stream.as_mut(), stride, max_bytes, raw_key, record) {
+        match write_new_keyed_slot(
+            stream.as_mut(),
+            stride,
+            max_bytes,
+            raw_key,
+            record,
+            self.undo_journal.as_ref(),
+        ) {
             Ok(()) => RelativeWriteOutcome {
                 status: self.state.record_status(FileStatusKind::Success00),
                 slot_key: Some(slot_key),
@@ -770,7 +879,14 @@ impl RelativeFileEngine {
             return self.state.record_status(kind);
         }
 
-        match overwrite_existing_slot(stream.as_mut(), stride, max_bytes, target_slot, record) {
+        match overwrite_existing_slot(
+            stream.as_mut(),
+            stride,
+            max_bytes,
+            target_slot,
+            record,
+            self.undo_journal.as_ref(),
+        ) {
             Ok(()) => {
                 if self.auto_locked_slot == Some(target_slot) {
                     self.locks
@@ -817,7 +933,12 @@ impl RelativeFileEngine {
             return self.state.record_status(kind);
         }
 
-        match delete_existing_slot(stream.as_mut(), stride, target_slot) {
+        match delete_existing_slot(
+            stream.as_mut(),
+            stride,
+            target_slot,
+            self.undo_journal.as_ref(),
+        ) {
             Ok(()) => {
                 self.locks
                     .release_single_lock(path, connector_id, target_slot);
@@ -1302,9 +1423,19 @@ fn apply_read_locks(
         return LockOutcome::Granted;
     }
 
-    if let LockOutcome::Denied(kind) =
+    let in_io_mode = req.lifecycle == ConnectorLifecycle::Open(OpenMode::Io);
+    let explicit_lock = matches!(
+        req.policy,
+        ReadLockPolicy::WithLock | ReadLockPolicy::WithKeptLock
+    );
+    let should_acquire = in_io_mode && (explicit_lock || req.lock_mode == LockMode::Automatic);
+
+    let outcome = if should_acquire {
+        locks.acquire_record_lock(req.path, req.connector, req.slot_num)
+    } else {
         locks.check_not_locked_by_other(req.path, req.connector, req.slot_num)
-    {
+    };
+    if let LockOutcome::Denied(kind) = outcome {
         return LockOutcome::Denied(kind);
     }
 
@@ -1315,18 +1446,8 @@ fn apply_read_locks(
         locks.release_single_lock(req.path, req.connector, prev);
     }
 
-    let in_io_mode = req.lifecycle == ConnectorLifecycle::Open(OpenMode::Io);
-    let explicit_lock = matches!(
-        req.policy,
-        ReadLockPolicy::WithLock | ReadLockPolicy::WithKeptLock
-    );
-    let should_acquire = in_io_mode && (explicit_lock || req.lock_mode == LockMode::Automatic);
-
-    if should_acquire {
-        let _ = locks.acquire_record_lock(req.path, req.connector, req.slot_num);
-        if req.policy != ReadLockPolicy::WithKeptLock {
-            *auto_locked_slot = Some(req.slot_num);
-        }
+    if should_acquire && req.policy != ReadLockPolicy::WithKeptLock {
+        *auto_locked_slot = Some(req.slot_num);
     }
     LockOutcome::Granted
 }
@@ -1357,6 +1478,47 @@ fn materialize_slot_payload(
     (raw_payload, clamped, status)
 }
 
+/// Records the pre-mutation `stride`-byte image of `slot_num` into `journal` at most once per transaction.
+///
+/// # Arguments
+///
+/// * `stream` - Open slot stream.
+/// * `stride` - Fixed slot stride in bytes.
+/// * `slot_num` - One-based slot index about to be modified.
+/// * `journal` - Optional shared [`RelativeSlotJournal`].
+fn record_slot_before_image_if_needed(
+    stream: &mut dyn RandomAccessStream,
+    stride: usize,
+    slot_num: u64,
+    journal: Option<&Arc<Mutex<RelativeSlotJournal>>>,
+) -> Result<(), SlotOpError> {
+    let Some(j_arc) = journal else {
+        return Ok(());
+    };
+    let mut guard = j_arc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let orig_len = if let Some(len) = guard.original_byte_len {
+        len
+    } else {
+        let len = stream.seek_pos(SeekFrom::End(0))?;
+        guard.original_byte_len = Some(len);
+        guard.slot_stride = stride;
+        len
+    };
+    let Some(offset) = slot_num.saturating_sub(1).checked_mul(stride as u64) else {
+        return Ok(());
+    };
+    if offset < orig_len && !guard.slot_before_images.contains_key(&slot_num) {
+        stream.seek_pos(SeekFrom::Start(offset))?;
+        let mut buf = vec![0_u8; stride];
+        let got = read_up_to_full(stream, &mut buf)?;
+        buf.truncate(got);
+        guard.slot_before_images.insert(slot_num, buf);
+    }
+    Ok(())
+}
+
 /// Verifies `raw_key` is unoccupied (else `"22"`) and writes `record` at `raw_key`.
 ///
 /// # Arguments
@@ -1366,12 +1528,14 @@ fn materialize_slot_payload(
 /// * `max_bytes` - Maximum record payload capacity.
 /// * `raw_key` - Target 1-based slot.
 /// * `record` - Record payload bytes.
+/// * `journal` - Optional shared [`RelativeSlotJournal`].
 fn write_new_keyed_slot(
     stream: &mut dyn RandomAccessStream,
     stride: usize,
     max_bytes: usize,
     raw_key: u64,
     record: &[u8],
+    journal: Option<&Arc<Mutex<RelativeSlotJournal>>>,
 ) -> Result<(), SlotOpError> {
     let total = total_slot_count(stream, stride)?;
     if raw_key <= total
@@ -1379,7 +1543,7 @@ fn write_new_keyed_slot(
     {
         return Err(SlotOpError::Status(FileStatusKind::DuplicateKey22));
     }
-    write_occupied_slot(stream, stride, max_bytes, raw_key, record)
+    write_occupied_slot(stream, stride, max_bytes, raw_key, record, journal)
 }
 
 /// Verifies `target_slot` is occupied (else `"23"`) and overwrites it with `record`.
@@ -1391,17 +1555,19 @@ fn write_new_keyed_slot(
 /// * `max_bytes` - Maximum record payload capacity.
 /// * `target_slot` - Target 1-based slot.
 /// * `record` - Replacement record payload bytes.
+/// * `journal` - Optional shared [`RelativeSlotJournal`].
 fn overwrite_existing_slot(
     stream: &mut dyn RandomAccessStream,
     stride: usize,
     max_bytes: usize,
     target_slot: u64,
     record: &[u8],
+    journal: Option<&Arc<Mutex<RelativeSlotJournal>>>,
 ) -> Result<(), SlotOpError> {
     if read_occupied_slot_or_not_found(stream, stride, target_slot)?.is_none() {
         return Err(SlotOpError::Status(FileStatusKind::RecordNotFound23));
     }
-    write_occupied_slot(stream, stride, max_bytes, target_slot, record)
+    write_occupied_slot(stream, stride, max_bytes, target_slot, record, journal)
 }
 
 /// Verifies `target_slot` is occupied (else `"23"`) and clears it to `SLOT_EMPTY`.
@@ -1411,15 +1577,17 @@ fn overwrite_existing_slot(
 /// * `stream` - Open slot stream.
 /// * `stride` - Fixed slot stride in bytes.
 /// * `target_slot` - Target 1-based slot.
+/// * `journal` - Optional shared [`RelativeSlotJournal`].
 fn delete_existing_slot(
     stream: &mut dyn RandomAccessStream,
     stride: usize,
     target_slot: u64,
+    journal: Option<&Arc<Mutex<RelativeSlotJournal>>>,
 ) -> Result<(), SlotOpError> {
     if read_occupied_slot_or_not_found(stream, stride, target_slot)?.is_none() {
         return Err(SlotOpError::Status(FileStatusKind::RecordNotFound23));
     }
-    clear_slot(stream, stride, target_slot)
+    clear_slot(stream, stride, target_slot, journal)
 }
 
 /// Writes an occupied slot at 1-based `slot_num`, zero-filling any sparse intermediate empty slots.
@@ -1431,13 +1599,16 @@ fn delete_existing_slot(
 /// * `max_bytes` - Maximum record payload capacity.
 /// * `slot_num` - One-based slot index (`>= 1`).
 /// * `record` - Validated record payload bytes (`<= max_bytes`).
+/// * `journal` - Optional shared [`RelativeSlotJournal`].
 fn write_occupied_slot(
     stream: &mut dyn RandomAccessStream,
     stride: usize,
     max_bytes: usize,
     slot_num: u64,
     record: &[u8],
+    journal: Option<&Arc<Mutex<RelativeSlotJournal>>>,
 ) -> Result<(), SlotOpError> {
+    record_slot_before_image_if_needed(stream, stride, slot_num, journal)?;
     let total = total_slot_count(stream, stride)?;
     if slot_num > total + 1 {
         let end_opt = total.checked_mul(stride as u64);
@@ -1473,11 +1644,14 @@ fn write_occupied_slot(
 /// * `stream` - Open slot stream.
 /// * `stride` - Fixed slot stride in bytes.
 /// * `slot_num` - One-based slot index (`>= 1`).
+/// * `journal` - Optional shared [`RelativeSlotJournal`].
 fn clear_slot(
     stream: &mut dyn RandomAccessStream,
     stride: usize,
     slot_num: u64,
+    journal: Option<&Arc<Mutex<RelativeSlotJournal>>>,
 ) -> Result<(), SlotOpError> {
+    record_slot_before_image_if_needed(stream, stride, slot_num, journal)?;
     let off_opt = (slot_num - 1).checked_mul(stride as u64);
     let offset = off_opt.ok_or(SlotOpError::Status(FileStatusKind::PermanentError30))?;
     stream.seek_pos(SeekFrom::Start(offset))?;

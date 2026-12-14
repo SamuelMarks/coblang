@@ -360,6 +360,21 @@ impl Parser<'_> {
         }
     }
 
+    /// Consumes an explicit `END-*` scope terminator `kw` and enforces `"scope-terminators"` era conformance (`COBOL-85+`).
+    ///
+    /// # Arguments
+    ///
+    /// * `kw` - Uppercase scope-terminator keyword (e.g. `"END-IF"`, `"END-PERFORM"`).
+    pub(crate) fn consume_scope_terminator(&mut self, kw: &str) -> bool {
+        let sp = self.current_span();
+        if self.consume_word(kw) {
+            self.check_era_feature("scope-terminators", kw, sp);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Returns `true` when the CODASYL `NOTE` comment verb is active in `self.dialect`.
     #[must_use]
     pub(crate) fn is_note_verb_enabled(&self) -> bool {

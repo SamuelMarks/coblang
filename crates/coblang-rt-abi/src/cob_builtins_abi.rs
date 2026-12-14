@@ -1606,6 +1606,23 @@ fn sleep_duration_portable(dur: Duration) {
     }
 }
 
+/// Returns the wall-clock [`Duration`] corresponding to 1 COBOL sleep/retry second,
+/// honoring `COBLANG_SLEEP_SCALE_MS` (and `COBLANG_FAST_SLEEP` fallback).
+#[must_use]
+pub fn cobol_sleep_second_duration() -> Duration {
+    if let Some(ms) = std::env::var("COBLANG_SLEEP_SCALE_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+    {
+        return Duration::from_millis(ms);
+    }
+    if std::env::var_os("COBLANG_FAST_SLEEP").is_some() {
+        return Duration::from_millis(1);
+    }
+    Duration::from_secs(1)
+}
+
 /// Sleeps for `nanos` nanoseconds parsed from `nanos_ptr` with explicit `(sz, big_endian)` metadata.
 ///
 /// # Arguments
@@ -1628,7 +1645,18 @@ pub unsafe fn nanosleep_with_meta(nanos_ptr: *const u8, sz: usize, big_endian: b
     // SAFETY: Validated non-null `nanos_ptr` with `len` readable bytes.
     let raw = unsafe { core::slice::from_raw_parts(nanos_ptr, len) };
     let nanos = decode_sleep_u64(raw, big_endian, 8);
-    sleep_duration_portable(Duration::from_nanos(nanos));
+    let scaled_nanos = if let Some(ms) = std::env::var("COBLANG_SLEEP_SCALE_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0 && ms < 1000)
+    {
+        (u128::from(nanos).saturating_mul(u128::from(ms)) / 1000)
+            .try_into()
+            .unwrap_or(u64::MAX)
+    } else {
+        nanos
+    };
+    sleep_duration_portable(Duration::from_nanos(scaled_nanos));
     0
 }
 
@@ -1654,10 +1682,16 @@ pub unsafe fn sleep_with_meta(seconds_ptr: *const u8, sz: usize, big_endian: boo
     // SAFETY: Validated non-null `seconds_ptr` with `len` readable bytes.
     let raw = unsafe { core::slice::from_raw_parts(seconds_ptr, len) };
     let secs = decode_sleep_u64(raw, big_endian, 4);
-    if std::env::var_os("COBLANG_FAST_SLEEP").is_some() {
+    let unit = cobol_sleep_second_duration();
+    if std::env::var_os("COBLANG_FAST_SLEEP").is_some()
+        && std::env::var_os("COBLANG_SLEEP_SCALE_MS").is_none()
+    {
         sleep_duration_portable(Duration::from_millis(secs.min(1)));
     } else {
-        sleep_duration_portable(Duration::from_secs(secs));
+        let total_ms = u128::from(secs).saturating_mul(unit.as_millis());
+        sleep_duration_portable(Duration::from_millis(
+            u64::try_from(total_ms).unwrap_or(u64::MAX),
+        ));
     }
     0
 }
@@ -1677,6 +1711,25 @@ pub unsafe fn sleep_with_meta(seconds_ptr: *const u8, sz: usize, big_endian: boo
     reason = "Exported clean-room `CBL_OC_NANOSLEEP` C-ABI symbol."
 )]
 pub unsafe extern "C" fn CBL_OC_NANOSLEEP(nanos_ptr: *const u8) -> i32 {
+    // SAFETY: Forwarded from caller preconditions.
+    unsafe { nanosleep_with_meta(nanos_ptr, 0, false) }
+}
+
+/// Alias for [`CBL_OC_NANOSLEEP`] (`CBL_GC_NANOSLEEP`).
+///
+/// # Arguments
+///
+/// * `nanos_ptr` - Pointer to ASCII nanoseconds or 8-byte native `u64`.
+///
+/// # Safety
+///
+/// Non-null `nanos_ptr` must reference either an active COBOL parameter or 8 readable bytes.
+#[unsafe(no_mangle)]
+#[expect(
+    unsafe_code,
+    reason = "Exported clean-room `CBL_GC_NANOSLEEP` C-ABI symbol."
+)]
+pub unsafe extern "C" fn CBL_GC_NANOSLEEP(nanos_ptr: *const u8) -> i32 {
     // SAFETY: Forwarded from caller preconditions.
     unsafe { nanosleep_with_meta(nanos_ptr, 0, false) }
 }
@@ -2229,7 +2282,9 @@ pub unsafe fn try_dispatch_builtin_with_meta(
             "C$COPY" | "C_COPY" => Some(C_COPY(a0 as *const u8, a1 as *const u8, a2 as *const u8)),
             "C$FILEINFO" | "C_FILEINFO" => Some(C_FILEINFO(a0 as *const u8, a1 as *mut u8)),
             "C$SLEEP" | "C_SLEEP" => Some(sleep_with_meta(a0 as *const u8, sz0, be0)),
-            "CBL_OC_NANOSLEEP" => Some(nanosleep_with_meta(a0 as *const u8, sz0, be0)),
+            "CBL_OC_NANOSLEEP" | "CBL_GC_NANOSLEEP" => {
+                Some(nanosleep_with_meta(a0 as *const u8, sz0, be0))
+            }
             "CBL_ALLOC_MEM" => Some(CBL_ALLOC_MEM(a0 as *mut *mut u8, a1, a2)),
             "CBL_FREE_MEM" => Some(CBL_FREE_MEM(a0 as *mut u8)),
             other => dispatch_extended_builtin_with_meta(other, args, sizes, be_flags),
@@ -4479,6 +4534,34 @@ pub unsafe fn invoke_builtin_via_thunk(
     i64::from(try_dispatch_builtin_c_abi(builtin_name, slice).unwrap_or(-1))
 }
 
+/// Uniform `CobolThunkFn` adapter forwarding `"cob_getenv"` to [`crate::cob_lifecycle_abi::cob_getenv`].
+///
+/// # Arguments
+///
+/// * `param_count` - Number of `u64` argument words supplied in `param_words`.
+/// * `param_words` - Pointer to `param_count` 64-bit argument words (or null when `param_count <= 0`).
+#[doc(hidden)]
+#[must_use]
+#[expect(
+    clippy::not_unsafe_ptr_arg_deref,
+    reason = "Conforms to uniform `CobolThunkFn` (`extern \"C\" fn(i32, *const u64) -> i64`) function-pointer signature."
+)]
+#[expect(
+    unsafe_code,
+    reason = "Reads validated `CobolThunkFn` pointer argument and invokes `cob_getenv`."
+)]
+pub extern "C" fn thunk_builtin_cob_getenv(param_count: i32, param_words: *const u64) -> i64 {
+    let arg0 = if param_count > 0 && !param_words.is_null() {
+        // SAFETY: `CobolThunkFn` caller guarantees `param_words` points to at least 1 `u64` word.
+        unsafe { usize::try_from(*param_words).unwrap_or(0) }
+    } else {
+        0
+    };
+    // SAFETY: `cob_getenv` accepts null or NUL-terminated / space-padded C name pointers.
+    let ptr = unsafe { crate::cob_lifecycle_abi::cob_getenv(arg0 as *const core::ffi::c_void) };
+    (ptr as usize as u64).cast_signed()
+}
+
 /// Generates uniform `CobolThunkFn` (`extern "C" fn(i32, *const u64) -> i64`) adapters for built-in subroutines.
 macro_rules! define_builtin_cbl_thunks {
     ($(($fn_name:ident, $primary:literal $(, $alias:literal)*)),* $(,)?) => {
@@ -4498,7 +4581,7 @@ macro_rules! define_builtin_cbl_thunks {
         /// [`coblang_dynload::register_in_binary_module`] with exact-signature `CobolThunkFn` adapters
         /// (preventing WebAssembly `call_indirect` arity traps and `dlopen(NULL)` dependencies).
         pub fn register_all_builtin_cbl_subroutines() {
-            use coblang_dynload::{ResolvedEntrySymbol, register_in_binary_module};
+            use coblang_dynload::{ResolvedEntrySymbol, ResolvedTargetKind, register_in_binary_module};
             $(
                 let sym = ResolvedEntrySymbol::from_thunk(builtin_zero_arg_entry, $fn_name, None);
                 register_in_binary_module($primary, sym);
@@ -4506,6 +4589,13 @@ macro_rules! define_builtin_cbl_thunks {
                     register_in_binary_module($alias, sym);
                 )*
             )*
+            let getenv_sym = ResolvedEntrySymbol::from_thunk(
+                builtin_zero_arg_entry,
+                thunk_builtin_cob_getenv,
+                None,
+            )
+            .with_target_kind(ResolvedTargetKind::CompanionC);
+            register_in_binary_module("cob_getenv", getenv_sym);
         }
     };
 }
@@ -4548,7 +4638,11 @@ define_builtin_cbl_thunks!(
     (thunk_builtin_cbl_create_dir, "CBL_CREATE_DIR"),
     (thunk_builtin_cbl_delete_dir, "CBL_DELETE_DIR"),
     (thunk_builtin_cbl_get_current_dir, "CBL_GET_CURRENT_DIR"),
-    (thunk_builtin_cbl_oc_nanosleep, "CBL_OC_NANOSLEEP"),
+    (
+        thunk_builtin_cbl_oc_nanosleep,
+        "CBL_OC_NANOSLEEP",
+        "CBL_GC_NANOSLEEP"
+    ),
     (thunk_builtin_cbl_oc_dump, "CBL_OC_DUMP"),
     (thunk_builtin_cbl_gc_window, "CBL_GC_WINDOW"),
     (thunk_builtin_cbl_gc_set_scr_size, "CBL_GC_SET_SCR_SIZE"),

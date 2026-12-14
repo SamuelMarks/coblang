@@ -273,6 +273,7 @@ pub fn lower_compilation_group(
     };
     let mut module = HirModule {
         pointer_width: dialect.pointer_width,
+        target_endianness: dialect.target_arch.endianness(),
         ..HirModule::default()
     };
 
@@ -918,6 +919,10 @@ fn apply_post_layout_unit_hooks(
         let dbg_num_sym = env.interner.intern("__COBLANG_GNU_DEBUG_NUMERIC")?;
         push_unit_marker_item(&mut layout.items, scope, dbg_num_sym, parts.span);
     }
+    if eff_dialect.ref_mod_group_bounds() {
+        let rmgb_sym = env.interner.intern("__COBLANG_REFMOD_GROUP_BOUNDS")?;
+        push_unit_marker_item(&mut layout.items, scope, rmgb_sym, parts.span);
+    }
     Ok(())
 }
 
@@ -1193,6 +1198,8 @@ fn lower_unit_body_with_ctx(
             prog_collating_seq: sn_tables.collating_sequence,
             switches: &sn_tables.switches,
             device_map: &parts.env.configuration.special_names.devices,
+            xml_schemas: &parts.env.configuration.special_names.xml_schemas,
+            multi_record_lock_files: collect_multi_record_lock_files(parts.env),
             section_ends,
             normal_proc_cnt,
             decl_region: crate::m13_exceptions::DeclarativeRegion::NormalBody,
@@ -1239,6 +1246,24 @@ fn lower_unit_body_with_ctx(
     env.report_cat_by_unit.insert(unit_id, report_catalog);
     env.m13_units.push(spec);
     Ok((r_plans, s_plans, s_regs, es, ps))
+}
+
+/// Collects file symbols declared with `WITH LOCK ON MULTIPLE RECORDS` in `env`.
+///
+/// # Arguments
+///
+/// * `env` - Unit [`EnvironmentDivision`].
+#[must_use]
+fn collect_multi_record_lock_files(env: &EnvironmentDivision) -> BTreeSet<SymbolId> {
+    env.input_output
+        .file_control
+        .iter()
+        .filter(|fc| {
+            fc.syntax_meta.lock_cardinality
+                == coblang_syntax::ast::LockRecordCardinality::MultipleRecords
+        })
+        .map(|fc| fc.file_name)
+        .collect()
 }
 
 /// Determines whether post-statement `HirStmt::CheckException` nodes are required for a unit.
@@ -1926,6 +1951,10 @@ pub(crate) struct UnitLowerCtx<'a> {
     pub(crate) switches: &'a [HirSwitchSpec],
     /// Declared `SPECIAL-NAMES` device mnemonic aliases.
     pub(crate) device_map: &'a [DeviceMnemonicDecl],
+    /// Declared `SPECIAL-NAMES. XML-SCHEMA` mnemonic mappings (`Phase G5`).
+    pub(crate) xml_schemas: &'a [coblang_syntax::ast::XmlSchemaDecl],
+    /// File connector symbols declared with `WITH LOCK ON MULTIPLE RECORDS`.
+    pub(crate) multi_record_lock_files: BTreeSet<SymbolId>,
     /// `PERFORM`-expanded end `ProcedureId` per registered procedure.
     pub(crate) section_ends: &'a [ProcedureId],
     /// Exclusive upper bound of non-declarative `ProcedureId`s (`Milestone M13`).
@@ -2561,6 +2590,7 @@ fn lower_checked_high_partition_b(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut
             into,
             key,
             lock_mode,
+            retry,
             handlers,
             span,
         } => crate::m14_fileio::lower_read_stmt(
@@ -2570,6 +2600,7 @@ fn lower_checked_high_partition_b(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut
                 into: into.as_ref(),
                 key: key.as_ref(),
                 lock_mode: *lock_mode,
+                retry: Some(retry),
                 handlers,
                 span: *span,
             },
@@ -2580,14 +2611,20 @@ fn lower_checked_high_partition_b(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut
             record,
             target_mode,
             from,
+            lock_mode,
+            retry,
             handlers,
             span,
         } => crate::m14_fileio::lower_rewrite_stmt(
-            record,
-            *target_mode,
-            from.as_ref(),
-            handlers,
-            *span,
+            &crate::m14_fileio::RewriteStmtParts {
+                record,
+                target_mode: *target_mode,
+                from: from.as_ref(),
+                lock_mode: *lock_mode,
+                retry: Some(retry),
+                handlers,
+                span: *span,
+            },
             out,
             ctx,
         ),
@@ -2876,8 +2913,9 @@ fn lower_pure_high_partition_b(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut Un
         Stmt::Open {
             entries,
             options,
+            retries,
             span,
-        } => crate::m14_fileio::lower_open_stmt(entries, options, *span, out, ctx),
+        } => crate::m14_fileio::lower_open_stmt(entries, options, retries, *span, out, ctx),
         Stmt::Raise { target, span } => {
             crate::m13_exceptions::lower_raise_stmt(target.as_ref(), *span, out, ctx);
         }
@@ -3106,6 +3144,7 @@ fn lower_pure_high_partition_d(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut Un
             source,
             encoding,
             validating,
+            validating_kind,
             processing_proc,
             handlers,
             span,
@@ -3115,6 +3154,7 @@ fn lower_pure_high_partition_d(stmt: &Stmt, out: &mut Vec<HirStmt>, ctx: &mut Un
                 source,
                 encoding: encoding.as_ref(),
                 validating: validating.as_ref(),
+                validating_kind: *validating_kind,
                 processing_proc,
                 handlers,
                 span: *span,
@@ -3376,8 +3416,75 @@ fn adapt_dialect_figurative_move(
             _ => {}
         }
     }
-    let _ = source;
+    if let Some(hp_octal) = try_adapt_hp_octal_move(source, dst_place, span, ctx) {
+        return hp_octal;
+    }
     emit_src.clone()
+}
+
+/// Coerces an HP COBOL `%octal` literal `MOVE` source to a decimal integer or NUL-padded byte buffer.
+///
+/// # Arguments
+///
+/// * `source` - Original AST source expression.
+/// * `dst_place` - Destination [`HirPlace`].
+/// * `span` - Statement span.
+/// * `ctx` - Unit lowering context.
+fn try_adapt_hp_octal_move(
+    source: &Expr,
+    dst_place: &HirPlace,
+    span: SourceSpan,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> Option<HirExpr> {
+    let Expr::Literal {
+        atom:
+            ValueAtom::String {
+                bytes,
+                prefix: coblang_syntax::StringPrefix::HpOctal,
+            },
+        ..
+    } = source
+    else {
+        return None;
+    };
+    if matches!(
+        dst_place.effective_ty,
+        coblang_hir::HirType::BinaryInt { .. }
+            | coblang_hir::HirType::PackedDecimal { .. }
+            | coblang_hir::HirType::FloatBinary { .. }
+            | coblang_hir::HirType::FloatDecimal { .. }
+    ) {
+        let num = crate::m17_charset::hp_octal_bytes_to_u128(bytes);
+        let sym = ctx
+            .interner
+            .intern(&num.to_string())
+            .unwrap_or(ctx.builtins.zero);
+        return Some(HirExpr::Const {
+            value: HirConstValue::Decimal {
+                text: sym,
+                scale: ScaleFactor::ZERO,
+                sign: HirDecimalSign::UnsignedOrEmbedded,
+            },
+            span,
+        });
+    }
+    if matches!(
+        dst_place.effective_ty,
+        coblang_hir::HirType::Alphanumeric { .. } | coblang_hir::HirType::Group { .. }
+    ) {
+        let cap = dst_place
+            .effective_ty
+            .static_byte_size_for_target(ctx.dialect.pointer_width) as usize;
+        let mut padded = bytes.clone();
+        if padded.len() < cap {
+            padded.resize(cap, 0x00);
+        }
+        return Some(HirExpr::Const {
+            value: HirConstValue::Bytes(padded),
+            span,
+        });
+    }
+    None
 }
 
 /// Lowers `DISPLAY` statements.
@@ -3954,7 +4061,7 @@ fn lower_compute_stmt(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
-    let (e_hir, _) = lower_expr_with_cat(expr, ctx);
+    let (e_hir, _) = lower_arith_operand_expr(expr, ctx);
     maybe_warn_osvs_arith_expr(&e_hir, span, ctx);
     let tlist = resolve_giving_targets(targets, ctx);
     let (on_se, not_se) = lower_size_error(size_error, ctx);
@@ -4018,7 +4125,7 @@ fn lower_add_stmt(parts: &AddParts<'_>, out: &mut Vec<HirStmt>, ctx: &mut UnitLo
         );
     } else {
         let total = if let Some(mid) = parts.to_giving_mid {
-            let (m_hir, m_cat) = lower_expr_with_cat(mid, ctx);
+            let (m_hir, m_cat) = lower_arith_operand_expr(mid, ctx);
             validate_arith_category(
                 m_cat,
                 EditedTargetPolicy::StrictNumeric,
@@ -4152,7 +4259,7 @@ fn lower_subtract_stmt(
             ctx,
         );
     } else if let Some(minuend) = parts.from_giving_minuend {
-        let (m_hir, m_cat) = lower_expr_with_cat(minuend, ctx);
+        let (m_hir, m_cat) = lower_arith_operand_expr(minuend, ctx);
         validate_arith_category(
             m_cat,
             EditedTargetPolicy::StrictNumeric,
@@ -4190,7 +4297,7 @@ fn lower_multiply_stmt(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
-    let (l_hir, l_cat) = lower_expr_with_cat(parts.lhs, ctx);
+    let (l_hir, l_cat) = lower_arith_operand_expr(parts.lhs, ctx);
     validate_arith_category(
         l_cat,
         EditedTargetPolicy::StrictNumeric,
@@ -4208,7 +4315,7 @@ fn lower_multiply_stmt(
             ctx,
         );
     } else if let Some(r_ast) = parts.rhs {
-        let (r_hir, r_cat) = lower_expr_with_cat(r_ast, ctx);
+        let (r_hir, r_cat) = lower_arith_operand_expr(r_ast, ctx);
         validate_arith_category(
             r_cat,
             EditedTargetPolicy::StrictNumeric,
@@ -4240,7 +4347,7 @@ fn lower_multiply_stmt(
 /// * `out` - Output [`HirStmt`] accumulator.
 /// * `ctx` - Unit lowering context.
 fn lower_divide_stmt(parts: &DivideParts<'_>, out: &mut Vec<HirStmt>, ctx: &mut UnitLowerCtx<'_>) {
-    let (l_hir, l_cat) = lower_expr_with_cat(parts.lhs, ctx);
+    let (l_hir, l_cat) = lower_arith_operand_expr(parts.lhs, ctx);
     validate_arith_category(
         l_cat,
         EditedTargetPolicy::StrictNumeric,
@@ -4294,7 +4401,7 @@ fn lower_divide_stmt(parts: &DivideParts<'_>, out: &mut Vec<HirStmt>, ctx: &mut 
             ctx,
         );
     } else if let Some(r_ast) = parts.rhs {
-        let (r_hir, r_cat) = lower_expr_with_cat(r_ast, ctx);
+        let (r_hir, r_cat) = lower_arith_operand_expr(r_ast, ctx);
         validate_arith_category(
             r_cat,
             EditedTargetPolicy::StrictNumeric,
@@ -4926,7 +5033,7 @@ pub(crate) fn lower_expr_with_cat(
         Expr::Literal { atom, span } => lower_literal_expr(atom, *span, ctx),
         Expr::Data(dref) => lower_data_expr(dref, ctx),
         Expr::Unary { op, operand, span } => {
-            let (inner, cat) = lower_expr_with_cat(operand, ctx);
+            let (inner, cat) = lower_arith_operand_expr(operand, ctx);
             validate_arith_category(
                 cat,
                 EditedTargetPolicy::StrictNumeric,
@@ -5216,23 +5323,17 @@ fn lower_binary_expr(
             ctx.sink,
         );
     }
-    let (l_hir, l_cat) = lower_expr_with_cat(lhs, ctx);
-    let (r_hir, r_cat) = lower_expr_with_cat(rhs, ctx);
-    let hir_op = match op {
-        BinaryOp::Add => HirBinOp::Add,
-        BinaryOp::Sub => HirBinOp::Sub,
-        BinaryOp::Mul => HirBinOp::Mul,
-        BinaryOp::Div => HirBinOp::Div,
-        BinaryOp::Pow => HirBinOp::Pow,
-        BinaryOp::Concat => HirBinOp::Concat,
-        BinaryOp::BitAnd => HirBinOp::BitAnd,
-        BinaryOp::BitOr => HirBinOp::BitOr,
-        BinaryOp::BitXor => HirBinOp::BitXor,
-        BinaryOp::BitShiftLeft => HirBinOp::BitShiftLeft,
-        BinaryOp::BitShiftRight => HirBinOp::BitShiftRight,
-        BinaryOp::BitRotateLeft => HirBinOp::BitRotateLeft,
-        BinaryOp::BitRotateRight => HirBinOp::BitRotateRight,
+    let (l_hir, l_cat) = if op == BinaryOp::Concat {
+        lower_expr_with_cat(lhs, ctx)
+    } else {
+        lower_arith_operand_expr(lhs, ctx)
     };
+    let (r_hir, r_cat) = if op == BinaryOp::Concat {
+        lower_expr_with_cat(rhs, ctx)
+    } else {
+        lower_arith_operand_expr(rhs, ctx)
+    };
+    let hir_op = map_ast_bin_op(op);
     if hir_op == HirBinOp::Concat {
         if let (
             HirExpr::Const {
@@ -5291,6 +5392,30 @@ fn lower_binary_expr(
         },
         DataCategory::Numeric,
     )
+}
+
+/// Maps a syntax [`BinaryOp`] directly to its [`HirBinOp`] counterpart.
+///
+/// # Arguments
+///
+/// * `op` - AST binary operator.
+#[must_use]
+const fn map_ast_bin_op(op: BinaryOp) -> HirBinOp {
+    match op {
+        BinaryOp::Add => HirBinOp::Add,
+        BinaryOp::Sub => HirBinOp::Sub,
+        BinaryOp::Mul => HirBinOp::Mul,
+        BinaryOp::Div => HirBinOp::Div,
+        BinaryOp::Pow => HirBinOp::Pow,
+        BinaryOp::Concat => HirBinOp::Concat,
+        BinaryOp::BitAnd => HirBinOp::BitAnd,
+        BinaryOp::BitOr => HirBinOp::BitOr,
+        BinaryOp::BitXor => HirBinOp::BitXor,
+        BinaryOp::BitShiftLeft => HirBinOp::BitShiftLeft,
+        BinaryOp::BitShiftRight => HirBinOp::BitShiftRight,
+        BinaryOp::BitRotateLeft => HirBinOp::BitRotateLeft,
+        BinaryOp::BitRotateRight => HirBinOp::BitRotateRight,
+    }
 }
 
 /// Resolves an AST [`DataRef`] into a [`HirPlace`], validating subscripts & reference modification.
@@ -5393,6 +5518,17 @@ fn build_resolved_item_place(
     };
     let length_bounds = if ctx.layout.dynamic_length_items.contains(&item.id) {
         ItemLengthBounds::DynamicAnyLength
+    } else if ctx.dialect.ref_mod_group_bounds()
+        && item.parent.is_some()
+        && !matches!(
+            item.ty,
+            coblang_hir::HirType::National { .. } | coblang_hir::HirType::NationalEdited { .. }
+        )
+    {
+        ItemLengthBounds::StaticGroupRemaining(compute_group_remaining_bytes(
+            item,
+            &ctx.layout.items,
+        ))
     } else {
         ItemLengthBounds::Static
     };
@@ -5847,14 +5983,70 @@ pub(crate) fn is_condition_symbol_silent(dref: &DataRef, ctx: &UnitLowerCtx<'_>)
     false
 }
 
-/// Folds 1+ arithmetic operand expressions with `op`.
+/// Computes remaining byte length from `item.byte_offset` to the end of its enclosing `01` root record (`run_refmod/0012`).
 ///
 /// # Arguments
 ///
-/// * `operands` - AST operand slice.
-/// * `op` - Binary operator.
-/// * `span` - Statement span.
+/// * `item` - Subordinate [`HirDataItem`].
+/// * `items` - Unit [`HirDataItem`] layout slice.
+#[must_use]
+fn compute_group_remaining_bytes(item: &HirDataItem, items: &[HirDataItem]) -> u32 {
+    let mut root = item;
+    for _ in 0..items.len() {
+        let Some(p) = root.parent.and_then(|pid| items.get(pid.as_u32() as usize)) else {
+            break;
+        };
+        root = p;
+    }
+    root.total_byte_size
+        .saturating_sub(item.byte_offset.as_u32())
+        .max(item.ty.static_byte_size())
+}
+
+/// Lowers an arithmetic operand expression, coercing HP3000 `%octal` literals to unsigned integer decimals (`run_extensions/0004`).
+///
+/// # Arguments
+///
+/// * `expr` - AST arithmetic operand expression.
 /// * `ctx` - Unit lowering context.
+fn lower_arith_operand_expr(expr: &Expr, ctx: &mut UnitLowerCtx<'_>) -> (HirExpr, DataCategory) {
+    if let Expr::Literal {
+        atom:
+            ValueAtom::String {
+                bytes,
+                prefix: coblang_syntax::StringPrefix::HpOctal,
+            },
+        span,
+    } = expr
+    {
+        let num = crate::m17_charset::hp_octal_bytes_to_u128(bytes);
+        let sym = ctx
+            .interner
+            .intern(&num.to_string())
+            .unwrap_or(ctx.builtins.zero);
+        return (
+            HirExpr::Const {
+                value: HirConstValue::Decimal {
+                    text: sym,
+                    scale: ScaleFactor::ZERO,
+                    sign: HirDecimalSign::UnsignedOrEmbedded,
+                },
+                span: *span,
+            },
+            DataCategory::Numeric,
+        );
+    }
+    lower_expr_with_cat(expr, ctx)
+}
+
+/// Left-folds a slice of arithmetic source expressions with `op` after validating numeric categories.
+///
+/// # Arguments
+///
+/// * `operands` - Slice of AST arithmetic source operand expressions.
+/// * `op` - Binary HIR arithmetic operator used to combine adjacent operands.
+/// * `span` - Enclosing statement [`SourceSpan`] attached to synthesized binary/fallback nodes.
+/// * `ctx` - Active compilation-unit HIR lowering context.
 fn fold_arith_operands(
     operands: &[Expr],
     op: HirBinOp,
@@ -5863,7 +6055,7 @@ fn fold_arith_operands(
 ) -> HirExpr {
     let mut acc: Option<HirExpr> = None;
     for e in operands {
-        let (h, cat) = lower_expr_with_cat(e, ctx);
+        let (h, cat) = lower_arith_operand_expr(e, ctx);
         validate_arith_category(cat, EditedTargetPolicy::StrictNumeric, e.span(), ctx.sink);
         acc = Some(match acc {
             None => h,

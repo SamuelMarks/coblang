@@ -119,6 +119,12 @@ struct M13ProcessState {
     prof_default_src: String,
     /// `(module_id, line_num)` of an immediately preceding `PROF:LEAVE:3:0` paragraph-end hook (`0219`/`0220`).
     prof_last_para_leave: Option<(String, i32)>,
+    /// File names staged immediately prior to file-scoped `>>TURN EC-I-O <file...>` calls.
+    staged_turn_files: Vec<String>,
+    /// Whether an explicit `>>TURN` directive has modified `EC-ALL` or `EC-I-O*` checking in this run unit.
+    io_turn_explicit: bool,
+    /// Per-file `EC-I-O*` override flags (`UPPERCASE_FILE_NAME -> enabled`) set by `>>TURN EC-I-O <file>`.
+    io_turn_file_overrides: std::collections::BTreeMap<String, bool>,
 }
 
 /// Returns the singleton [`M13ProcessState`] mutex.
@@ -343,21 +349,29 @@ pub fn record_io_exception_status(io_status: [u8; 2], file_name: &str, allow_pen
     let Some(code) = ExceptionCode::from_io_status_bytes(io_status) else {
         return;
     };
-    let (armed_loc, armed_verb) = {
+    let (armed_loc, armed_verb, io_explicit, file_ovr) = {
         let m13 = lock_m13();
-        (m13.armed_stmt_location.clone(), m13.armed_stmt_verb.clone())
+        let fkey = file_name.trim().to_ascii_uppercase();
+        (
+            m13.armed_stmt_location.clone(),
+            m13.armed_stmt_verb.clone(),
+            m13.io_turn_explicit,
+            m13.io_turn_file_overrides.get(&fkey).copied(),
+        )
     };
     let enabled = with_global_runtime(|rt| {
-        let is_en = rt.exceptions().is_enabled(code);
-        rt.exceptions_mut().raise_io_verbatim(
-            io_status,
-            ExceptionRecord {
-                code,
-                statement: armed_verb,
-                location: armed_loc,
-                file_name: String::from(file_name),
-            },
-        );
+        let is_en = file_ovr.unwrap_or_else(|| rt.exceptions().is_enabled(code));
+        if !io_explicit || is_en {
+            rt.exceptions_mut().raise_io_verbatim(
+                io_status,
+                ExceptionRecord {
+                    code,
+                    statement: armed_verb,
+                    location: armed_loc,
+                    file_name: String::from(file_name),
+                },
+            );
+        }
         is_en
     });
     if allow_pending && enabled {
@@ -372,6 +386,25 @@ pub fn record_io_exception_status(io_status: [u8; 2], file_name: &str, allow_pen
 #[must_use]
 pub fn is_gnu_debug_numeric_check_enabled() -> bool {
     lock_m13().gnu_debug_numeric_check
+}
+
+/// Stages or clears a `\t`-separated list of uppercase COBOL file names for subsequent
+/// `coblang_rt_m13_set_turn` file-scoped `>>TURN EC-I-O <file...>` calls (`run_file/0138`).
+///
+/// # Arguments
+///
+/// * `raw_tab_separated` - `Some("F1\tF2")` to stage file names, or `None` to clear.
+pub fn stage_turn_file_scope(raw_tab_separated: Option<&str>) {
+    let mut m13 = lock_m13();
+    m13.staged_turn_files.clear();
+    if let Some(raw) = raw_tab_separated {
+        for part in raw.split('\t') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                m13.staged_turn_files.push(trimmed.to_ascii_uppercase());
+            }
+        }
+    }
 }
 
 /// Applies `>>TURN selector CHECKING {ON [WITH LOCATION] | OFF}` at runtime.
@@ -404,6 +437,24 @@ pub extern "C" fn coblang_rt_m13_set_turn(ec_abi_id: i32, mode_code: i32) -> i32
             .unwrap_or(ExceptionCode::EcAll)
     };
     let mode = TurnCheckingMode::from_abi_code(mode_code);
+    let is_io_selector =
+        selector == ExceptionCode::EcAll || selector.cobol_name().starts_with("EC-I-O");
+    {
+        let mut m13 = lock_m13();
+        if !m13.staged_turn_files.is_empty() {
+            m13.io_turn_explicit = true;
+            let en = mode_code != 0;
+            let targets = m13.staged_turn_files.clone();
+            for fname in targets {
+                let _ = m13.io_turn_file_overrides.insert(fname, en);
+            }
+            return 0;
+        }
+        if is_io_selector {
+            m13.io_turn_explicit = true;
+            m13.io_turn_file_overrides.clear();
+        }
+    }
     with_global_runtime(|rt| rt.exceptions_mut().apply_turn(selector, mode));
     0
 }

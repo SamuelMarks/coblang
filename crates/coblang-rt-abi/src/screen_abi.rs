@@ -16,8 +16,9 @@ use coblang_rt_core::{
 };
 use coblang_screen::{
     AtCompactSpec, CellStyle, ColSpec, CrtStatusCode, CursorFormat, CursorPosition,
-    CursorVisibility, KeyEvent, LineSpec, ScreenAttrFlags, ScreenCol, ScreenColor,
-    ScreenDimensions, ScreenRow, TerminalBackend, VirtualGridBackend,
+    CursorVisibility, KeyEvent, LineSpec, MouseButtonMask, ScreenAttrFlags, ScreenCol, ScreenColor,
+    ScreenDimensions, ScreenRow, TerminalBackend, VirtualGridBackend, decode_mouse_escape_packet,
+    unpack_combined_color_bitmask,
 };
 
 #[cfg(unix)]
@@ -1185,6 +1186,8 @@ fn decode_live_csi(stdin_fd: core::ffi::c_int, lookahead: &mut VecDeque<u8>) -> 
         b'H' => KeyEvent::Home,
         b'F' => KeyEvent::End,
         b'Z' => KeyEvent::BackTab,
+        b'<' => decode_live_sgr1006_mouse(stdin_fd, lookahead),
+        b'M' => decode_live_x10_mouse(stdin_fd, lookahead),
         b'[' => {
             let Some(Ok(f)) = poll_stdin_byte(stdin_fd, lookahead, 25) else {
                 return KeyEvent::Escape;
@@ -1237,6 +1240,59 @@ fn decode_live_csi(stdin_fd: core::ffi::c_int, lookahead: &mut VecDeque<u8>) -> 
         }
         _ => KeyEvent::Escape,
     }
+}
+
+/// Queries `COB_MOUSE_FLAGS` from the active process environment (`DISABLED` when unset).
+fn active_live_mouse_mask() -> MouseButtonMask {
+    std::env::var("COB_MOUSE_FLAGS")
+        .ok()
+        .map_or(MouseButtonMask::DISABLED, |raw| {
+            MouseButtonMask::from_env_str(&raw)
+        })
+}
+
+/// Decodes an SGR-1006 `\x1b[<btn;col;rowM`/`m` mouse packet from `stdin_fd` when `COB_MOUSE_FLAGS` is active.
+///
+/// # Arguments
+///
+/// * `stdin_fd` - Input file descriptor.
+/// * `lookahead` - Buffered raw stdin lookahead bytes.
+fn decode_live_sgr1006_mouse(stdin_fd: core::ffi::c_int, lookahead: &mut VecDeque<u8>) -> KeyEvent {
+    let mut pkt = vec![0x1B, b'[', b'<'];
+    for _ in 0..32 {
+        let Some(Ok(b)) = poll_stdin_byte(stdin_fd, lookahead, 25) else {
+            break;
+        };
+        pkt.push(b);
+        if b == b'M' || b == b'm' {
+            break;
+        }
+    }
+    let mask = active_live_mouse_mask();
+    decode_mouse_escape_packet(&pkt, mask).map_or(KeyEvent::Escape, |ev| KeyEvent::Mouse {
+        position: ev.position,
+        status: ev.action.crt_status_code(),
+    })
+}
+
+/// Decodes an X10 `\x1b[M<cb><cx><cy>` mouse packet from `stdin_fd` when `COB_MOUSE_FLAGS` is active.
+///
+/// # Arguments
+///
+/// * `stdin_fd` - Input file descriptor.
+/// * `lookahead` - Buffered raw stdin lookahead bytes.
+fn decode_live_x10_mouse(stdin_fd: core::ffi::c_int, lookahead: &mut VecDeque<u8>) -> KeyEvent {
+    let mut pkt = vec![0x1B, b'[', b'M'];
+    for _ in 0..3 {
+        if let Some(Ok(b)) = poll_stdin_byte(stdin_fd, lookahead, 25) {
+            pkt.push(b);
+        }
+    }
+    let mask = active_live_mouse_mask();
+    decode_mouse_escape_packet(&pkt, mask).map_or(KeyEvent::Escape, |ev| KeyEvent::Mouse {
+        position: ev.position,
+        status: ev.action.crt_status_code(),
+    })
 }
 
 // ============================================================================
@@ -1860,6 +1916,10 @@ pub unsafe extern "C" fn coblang_rt_screen_execute_accept(
                 &mut st.stdin_lookahead,
                 eff_timeout,
             );
+            if let KeyEvent::Mouse { position, .. } = key {
+                cur = position.clamp_to(dims);
+                st.cursor = cur;
+            }
             let status = map_key_to_gnucobol_crt_status(key);
             // SAFETY: Validated register pointers.
             unsafe {
@@ -1883,7 +1943,7 @@ pub unsafe extern "C" fn coblang_rt_screen_execute_accept(
             cursor_reg_ptr,
             cursor_reg_len,
         );
-        let final_status = run_live_accept_loop(
+        let (final_status, mouse_pos) = run_live_accept_loop(
             st,
             &mut editors,
             &mut field_idx,
@@ -1892,7 +1952,10 @@ pub unsafe extern "C" fn coblang_rt_screen_execute_accept(
             write_tty,
         );
 
-        let final_pos = editor_cursor_pos(&editors, field_idx, char_offset, dims);
+        let final_pos = mouse_pos.map_or_else(
+            || editor_cursor_pos(&editors, field_idx, char_offset, dims),
+            |p| p.clamp_to(dims),
+        );
         st.cursor = final_pos;
         if !out_field_cursor.is_null() {
             // SAFETY: Validated `i64` output slot.
@@ -1933,7 +1996,7 @@ fn run_live_accept_loop(
     char_offset: &mut usize,
     eff_timeout: Option<u32>,
     write_tty: bool,
-) -> CrtStatusCode {
+) -> (CrtStatusCode, Option<CursorPosition>) {
     let dims = st.dims;
     let mut insert_on = false;
     loop {
@@ -1957,6 +2020,10 @@ fn run_live_accept_loop(
             &mut st.stdin_lookahead,
             eff_timeout,
         );
+        let mouse_pos = match key {
+            KeyEvent::Mouse { position, .. } => Some(position),
+            _ => None,
+        };
         let mut backend = LiveAnsiBackend {
             dims,
             cursor: cur_ed_pos,
@@ -1975,7 +2042,7 @@ fn run_live_accept_loop(
         ) {
             let _ = backend.set_cursor_visibility(CursorVisibility::Normal);
             let _ = backend.flush();
-            return done_status;
+            return (done_status, mouse_pos);
         }
         let _ = backend.flush();
     }
@@ -2413,28 +2480,13 @@ fn step_live_editor_key(
             step_editor_horizontal_nav(HorizNav::AltRight, editors, field_idx, char_offset);
             None
         }
-        KeyEvent::Backspace => {
-            step_editor_delete_key(
-                DeleteNav::Backspace,
-                editors,
-                *field_idx,
-                char_offset,
-                backend,
-            );
-            None
-        }
-        KeyEvent::Delete => {
-            step_editor_delete_key(DeleteNav::Delete, editors, *field_idx, char_offset, backend);
-            None
-        }
-        KeyEvent::AltDelete => {
-            step_editor_delete_key(
-                DeleteNav::AltDelete,
-                editors,
-                *field_idx,
-                char_offset,
-                backend,
-            );
+        KeyEvent::Backspace | KeyEvent::Delete | KeyEvent::AltDelete => {
+            let nav = match key {
+                KeyEvent::Backspace => DeleteNav::Backspace,
+                KeyEvent::Delete => DeleteNav::Delete,
+                _ => DeleteNav::AltDelete,
+            };
+            step_editor_delete_key(nav, editors, *field_idx, char_offset, backend);
             None
         }
         KeyEvent::Char(ch) => {
@@ -2463,7 +2515,11 @@ fn step_live_editor_key(
             char_offset,
             backend,
         ),
-        KeyEvent::PageUp | KeyEvent::PageDown | KeyEvent::Function(_) | KeyEvent::Timeout => {
+        KeyEvent::PageUp
+        | KeyEvent::PageDown
+        | KeyEvent::Function(_)
+        | KeyEvent::Mouse { .. }
+        | KeyEvent::Timeout => {
             for ed in editors.iter() {
                 ed.commit_to_cobol();
             }
@@ -2644,6 +2700,9 @@ fn decode_opt_color(code: i32) -> Option<ScreenColor> {
     })
 }
 
+/// Tag bit marking an ACUCOBOL / `GnuCOBOL` combined `COLOR` bitmask packed in `fg_color`/`bg_color`.
+const COMBINED_COLOR_TAG: i32 = 0x4000_0000;
+
 /// Resolves `(CursorPosition, CellStyle, ScreenAttrFlags)` for one [`StagedScreenItem`].
 ///
 /// # Arguments
@@ -2723,12 +2782,26 @@ fn resolve_item_geometry_and_style(
     {
         bits = (bits | on_b) & !off_b;
     }
-    if item.fg_color >= 8 {
-        bits |= ScreenAttrFlags::HIGHLIGHT.bits();
-    }
+    let fg = if item.fg_color >= 0 && (item.fg_color & COMBINED_COLOR_TAG) != 0 {
+        let raw = u32::from_ne_bytes(item.fg_color.to_ne_bytes()) & 0x00FF_FFFF;
+        let (comb_fg, _, comb_flags) = unpack_combined_color_bitmask(raw);
+        bits |= comb_flags.bits();
+        comb_fg
+    } else {
+        if item.fg_color >= 8 {
+            bits |= ScreenAttrFlags::HIGHLIGHT.bits();
+        }
+        decode_opt_color(item.fg_color)
+    };
+    let bg = if item.bg_color >= 0 && (item.bg_color & COMBINED_COLOR_TAG) != 0 {
+        let raw = u32::from_ne_bytes(item.bg_color.to_ne_bytes()) & 0x00FF_FFFF;
+        let (_, comb_bg, comb_flags) = unpack_combined_color_bitmask(raw);
+        bits |= comb_flags.bits();
+        comb_bg
+    } else {
+        decode_opt_color(item.bg_color)
+    };
     let flags = ScreenAttrFlags::from_bits_retain(bits);
-    let fg = decode_opt_color(item.fg_color);
-    let bg = decode_opt_color(item.bg_color);
     let style = CellStyle {
         fg,
         bg,
@@ -2833,10 +2906,18 @@ unsafe fn write_special_registers(
         };
         let _ = fmt.encode(pos, slice);
     }
-    if !crt_status_ptr.is_null() && (crt_status_len == 3 || crt_status_len == 4) {
-        // SAFETY: Validated non-null `crt_status_ptr` with length 3 or 4.
+    if !crt_status_ptr.is_null() && crt_status_len >= 3 {
+        // SAFETY: Validated non-null `crt_status_ptr` with length >= 3.
         let slice = unsafe { core::slice::from_raw_parts_mut(crt_status_ptr, crt_status_len) };
-        let _ = status.write_to_register(slice);
+        if slice.len() > 4 && slice.iter().all(u8::is_ascii_digit) {
+            let digits = status.to_four_ascii_digits();
+            slice.fill(b'0');
+            for (dst, src) in slice.iter_mut().rev().zip(digits.into_iter().rev()) {
+                *dst = src;
+            }
+        } else {
+            let _ = status.write_to_register(slice);
+        }
     }
     if !cob_crt_ptr.is_null() {
         // SAFETY: `COB-CRT-STATUS` is always a 4-byte `PIC 9(4)` special register.

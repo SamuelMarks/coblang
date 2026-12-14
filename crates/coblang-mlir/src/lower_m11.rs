@@ -3158,6 +3158,84 @@ pub(crate) fn emit_returning_item_sync<'ctx, 'b, 'e: 'b>(
     Ok(())
 }
 
+/// Latches the runtime active byte length of a `FUNCTION-ID` `RETURNING` item when it contains
+/// a dynamic `OCCURS DEPENDING ON` table (`run_fundamental/0030`).
+///
+/// # Arguments
+///
+/// * `block` - Target insertion block prior to `CobolGobackOp`.
+/// * `prog_ctx` - Active UDF program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Propagates [`coblang_common::CoblangError`] if resolving the `RETURNING` view fails.
+pub(crate) fn emit_udf_returning_len_sync<'ctx, 'b, 'e: 'b>(
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    if let Some(ret_id) = prog_ctx.prog.returning_item
+        && let Some(ret_place) = make_direct_item_place(ret_id, prog_ctx.prog.span, prog_ctx.prog)
+        && (matches!(
+            ret_place.effective_ty,
+            HirType::Group {
+                odo_presence: coblang_hir::DynamicOdoPresence::HasDynamicOdo,
+                ..
+            }
+        ) || ret_place
+            .effective_ty
+            .static_byte_size_for_target(state.pointer_width)
+            == 0)
+    {
+        let raw = state.ctx.raw();
+        let ptr_ty = llvm_ptr_type(state.ctx);
+        let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+        let v = lower_place_view(&ret_place, block, prog_ctx, state)?;
+        let four64 = emit_i64(4, block, prog_ctx, state, loc);
+        let pkt_ptr = append_val(
+            prog_ctx.entry_block,
+            llvm::alloca(
+                raw,
+                four64,
+                ptr_ty,
+                loc,
+                llvm::AllocaOptions::new().elem_type(Some(TypeAttribute::new(i64_ty))),
+            ),
+            prog_ctx.fallback_val,
+        );
+        let vp_i64 = emit_ptr_to_i64(v.ptr, block, prog_ctx, state, loc);
+        let z64 = emit_i64(0, block, prog_ctx, state, loc);
+        for (idx, word) in [vp_i64, v.len_i64, z64, z64].into_iter().enumerate() {
+            let idx_v = emit_i64(i64::try_from(idx).unwrap_or(0), block, prog_ctx, state, loc);
+            let slot = append_val(
+                block,
+                llvm::get_element_ptr_dynamic(raw, pkt_ptr, &[idx_v], i64_ty, ptr_ty, loc),
+                prog_ctx.fallback_val,
+            );
+            let _ = block.append_operation(llvm::store(
+                raw,
+                word,
+                slot,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ));
+        }
+        let sel_save = emit_i64(-2, block, prog_ctx, state, loc);
+        let _ = emit_rt_call(
+            RtDispatchTarget::GetCallParam,
+            &[sel_save, pkt_ptr],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )?;
+    }
+    Ok(())
+}
+
 /// Inserts `op` right after `anchor` inside `blk`, updating `anchor` and returning result `0` (or `fallback`).
 ///
 /// # Arguments
@@ -4719,7 +4797,7 @@ fn parse_decimal_const_mantissa(
     (signed_val, mag_digits, is_neg)
 }
 
-/// Materializes a 24-byte `CobField` (`{ size, data, attr }`) on the entry stack frame.
+/// Materializes a target-sized `CobField` (`12` bytes on `ILP32`, `24` bytes on `LP64`) on the entry stack frame.
 ///
 /// # Arguments
 ///
@@ -4741,14 +4819,39 @@ fn emit_stack_cob_field<'ctx, 'b, 'e: 'b>(
 ) -> Value<'ctx, 'e> {
     let raw = state.ctx.raw();
     let ptr_ty = llvm_ptr_type(state.ctx);
-    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
-    let fld_ptr = emit_entry_seed_alloca(3, i64_ty, prog_ctx, state, loc);
-    let words = [
+    let words64 = [
         size_v,
         emit_ptr_to_i64(data_ptr, block, prog_ctx, state, loc),
         emit_ptr_to_i64(attr_ptr, block, prog_ctx, state, loc),
     ];
-    for (idx, w) in words.into_iter().enumerate() {
+    if state.pointer_width == coblang_common::PointerByteWidth::Bytes4 {
+        let i32_ty: Type<'ctx> = IntegerType::new(raw, 32).into();
+        let fld_ptr = emit_entry_seed_alloca(3, i32_ty, prog_ctx, state, loc);
+        for (idx, w64) in words64.into_iter().enumerate() {
+            let idx_v = emit_i64(i64::try_from(idx).unwrap_or(0), block, prog_ctx, state, loc);
+            let w32 = append_val(
+                block,
+                arith::trunci(w64, i32_ty, loc),
+                prog_ctx.fallback_val,
+            );
+            let slot = append_val(
+                block,
+                llvm::get_element_ptr_dynamic(raw, fld_ptr, &[idx_v], i32_ty, ptr_ty, loc),
+                prog_ctx.fallback_val,
+            );
+            let _ = block.append_operation(llvm::store(
+                raw,
+                w32,
+                slot,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ));
+        }
+        return fld_ptr;
+    }
+    let i64_ty: Type<'ctx> = IntegerType::new(raw, 64).into();
+    let fld_ptr = emit_entry_seed_alloca(3, i64_ty, prog_ctx, state, loc);
+    for (idx, w) in words64.into_iter().enumerate() {
         let idx_v = emit_i64(i64::try_from(idx).unwrap_or(0), block, prog_ctx, state, loc);
         let slot = append_val(
             block,
@@ -4766,9 +4869,9 @@ fn emit_stack_cob_field<'ctx, 'b, 'e: 'b>(
     fld_ptr
 }
 
-/// Materializes a 128-byte `CobFile` (`0..72`) + `CobX91FileBridge` (`72..128`) descriptor on stack
-/// so `CALL ... USING file-name` satisfies both C `cob_file *` routines (`0030_call_using_file_name`)
-/// and `X"91"` functions `46`–`49` (`0083`, `0084`).
+/// Materializes a target-ABI `CobFile` + `CobX91FileBridge` (`80` bytes on `ILP32`, `128` bytes on `LP64`)
+/// descriptor on stack so `CALL ... USING file-name` satisfies both C `cob_file *` routines
+/// (`0030_call_using_file_name`) and `X"91"` functions `46`–`49` (`0083`, `0084`).
 ///
 /// # Arguments
 ///
@@ -4780,7 +4883,7 @@ fn emit_stack_cob_field<'ctx, 'b, 'e: 'b>(
 /// * `loc` - Source location.
 #[expect(
     clippy::too_many_lines,
-    reason = "Populates all 16 qwords of combined `CobFile` + `CobX91FileBridge` and companion `CobField`s."
+    reason = "Populates all `ILP32`/`LP64` words of combined `CobFile` + `CobX91FileBridge` and companion `CobField`s."
 )]
 fn lower_fd_x91_bridge_arg<'ctx, 'b, 'e: 'b>(
     fid_idx: usize,
@@ -4864,9 +4967,67 @@ fn lower_fd_x91_bridge_arg<'ctx, 'b, 'e: 'b>(
         coblang_hir::HirFileAccessMode::Random => 2,
         coblang_hir::HirFileAccessMode::Dynamic => 3,
     };
-    let fd_and_flags: u64 = 0xFFFF_FFFF_u64 | (org_code << 32) | (acc_code << 40);
     let opt_word: u64 = u64::from(fc.optionality == coblang_hir::HirFileOptionality::Optional);
 
+    if state.pointer_width == coblang_common::PointerByteWidth::Bytes4 {
+        let i32_ty: Type<'ctx> = IntegerType::new(raw, 32).into();
+        let bridge_ptr = emit_entry_seed_alloca(10, i64_ty, prog_ctx, state, loc);
+        let flags32: u64 = org_code | (acc_code << 8);
+        let is_ls_i64 =
+            i64::from(fc.organization == coblang_hir::HirFileOrganization::LineSequential);
+        let words64_for_32 = [
+            emit_ptr_to_i64(sel_ptr, block, prog_ctx, state, loc),
+            emit_ptr_to_i64(h.status_ptr, block, prog_ctx, state, loc),
+            emit_ptr_to_i64(assign_fld_ptr, block, prog_ctx, state, loc),
+            emit_ptr_to_i64(rec_fld_ptr, block, prog_ctx, state, loc),
+            z64,
+            rec_min_v,
+            rec_max_v,
+            emit_i64(-1, block, prog_ctx, state, loc),
+            emit_i64(flags32.cast_signed(), block, prog_ctx, state, loc),
+            emit_i64(opt_word.cast_signed(), block, prog_ctx, state, loc),
+            emit_i64(0x4252_4447, block, prog_ctx, state, loc),
+            emit_i64(0x5839_3146, block, prog_ctx, state, loc),
+            emit_i64(is_ls_i64, block, prog_ctx, state, loc),
+            z64,
+            emit_ptr_to_i64(h.spec_ptr, block, prog_ctx, state, loc),
+            h.spec_len,
+            emit_ptr_to_i64(dyn_ptr, block, prog_ctx, state, loc),
+            dyn_len,
+            emit_ptr_to_i64(h.status_ptr, block, prog_ctx, state, loc),
+            z64,
+        ];
+        for (idx, w64) in words64_for_32.into_iter().enumerate() {
+            let idx_v = emit_i64(i64::try_from(idx).unwrap_or(0), block, prog_ctx, state, loc);
+            let w32 = append_val(
+                block,
+                arith::trunci(w64, i32_ty, loc),
+                prog_ctx.fallback_val,
+            );
+            let slot = append_val(
+                block,
+                llvm::get_element_ptr_dynamic(raw, bridge_ptr, &[idx_v], i32_ty, ptr_ty, loc),
+                prog_ctx.fallback_val,
+            );
+            let _ = block.append_operation(llvm::store(
+                raw,
+                w32,
+                slot,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ));
+        }
+        let bridge_bytes = emit_i64(80, block, prog_ctx, state, loc);
+        let alpha_ty = HirType::Alphanumeric {
+            byte_len: 80,
+            justified: coblang_hir::JustifiedSpec::Left,
+        };
+        let hi = pack_explicit_attr_hi_bits(&alpha_ty, true, 0, false);
+        let mw = combine_meta_len_and_hi(bridge_bytes, hi, block, prog_ctx, state, loc);
+        return Ok((emit_ptr_to_i64(bridge_ptr, block, prog_ctx, state, loc), mw));
+    }
+
+    let fd_and_flags: u64 = 0xFFFF_FFFF_u64 | (org_code << 32) | (acc_code << 40);
     let bridge_ptr = emit_entry_seed_alloca(16, i64_ty, prog_ctx, state, loc);
     let magic = emit_i64(
         0x5839_3146_4252_4447_u64.cast_signed(),
@@ -5231,7 +5392,8 @@ fn lower_by_content_call_arg<'ctx, 'b, 'e: 'b>(
             Ok((emit_ptr_to_i64(tmp, block, prog_ctx, state, loc), mw))
         }
         other => {
-            let use_be = prog_uses_big_endian_binary(prog_ctx);
+            let use_be =
+                prog_uses_big_endian_binary(prog_ctx) && !state.target_endianness.is_big_endian();
             let (val32, is_unsigned_len) = if let HirExpr::Const {
                 value: HirConstValue::Decimal { text, .. },
                 ..
@@ -5243,11 +5405,7 @@ fn lower_by_content_call_arg<'ctx, 'b, 'e: 'b>(
                     reason = "Intentional 32-bit modular binary literal representation (`0006` / `0043`)."
                 )]
                 let raw32 = mant as i32;
-                let encoded = if use_be {
-                    i32::from_ne_bytes(raw32.to_be_bytes())
-                } else {
-                    raw32
-                };
+                let encoded = if use_be { raw32.swap_bytes() } else { raw32 };
                 (emit_i32(encoded, block, prog_ctx, state, loc), false)
             } else {
                 let val64 = eval_expr_as_i64(other, block, prog_ctx, state)?;

@@ -106,6 +106,7 @@ version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
+ "coblang-diag",
  "coblang-pic",
 ]
 
@@ -178,6 +179,7 @@ version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
+ "coblang-diag",
  "coblang-dynload",
  "coblang-fileio",
  "coblang-hir",
@@ -299,6 +301,8 @@ version = "0.0.2"
 dependencies = [
  "coblang-common",
  "coblang-decimal",
+ "coblang-diag",
+ "coblang-fileio",
  "coblang-hir",
  "coblang-pic",
  "coblang-rt-abi",

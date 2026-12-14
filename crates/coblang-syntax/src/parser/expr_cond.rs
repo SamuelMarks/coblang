@@ -279,6 +279,7 @@ impl Parser<'_> {
     /// Propagates parser step/recursion budget and symbol interning errors.
     pub(crate) fn parse_explicit_refmod(&mut self) -> Result<RefModSpec> {
         let start = self.current_span();
+        self.check_era_feature("reference-modification", "reference modification", start);
         self.enter_paren();
         let offset = match self.parse_expr() {
             Ok(e) => e,
@@ -808,6 +809,11 @@ impl Parser<'_> {
             self.enter_paren();
             self.in_fn_arg_list = self.in_fn_arg_list.saturating_add(1);
             while !self.at_eof() && !self.at_period() && self.peek().kind != TokenKind::RParen {
+                if self.sym_str(name).eq_ignore_ascii_case("FIND-STRING")
+                    && self.at_word_pair("START", "AFTER")
+                {
+                    self.advance();
+                }
                 if self.at_word("ALL") {
                     let sp = self.current_span();
                     self.advance();

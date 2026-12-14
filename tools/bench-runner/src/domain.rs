@@ -1253,3 +1253,46 @@ pub struct BenchmarkSuiteReport {
     /// Rendered GitHub-Flavored Markdown comparison table.
     pub rendered_table: String,
 }
+
+/// Workload scale tier selected via `--tier <standard|enterprise>` (`--tier=enterprise`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BenchmarkSuiteTier {
+    /// Default differential micro/meso benchmark suite (`benchmarks/suite/*.cob`).
+    #[default]
+    Standard,
+    /// Opt-in enterprise macro-stress suite (`250k`-LOC copybook batch, 4-process `ISAM` WAL, external `SORT` spill).
+    Enterprise,
+}
+
+impl BenchmarkSuiteTier {
+    /// Parses a CLI `--tier` token (`"standard"` or `"enterprise"`, ASCII case-insensitive).
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Candidate CLI token.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] if `raw` is neither `"standard"` nor `"enterprise"`.
+    pub fn parse_token(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("standard") {
+            Ok(Self::Standard)
+        } else if trimmed.eq_ignore_ascii_case("enterprise") {
+            Ok(Self::Enterprise)
+        } else {
+            Err(CoblangError::InvalidCli {
+                message: format!("invalid --tier `{raw}` (expected `standard` or `enterprise`)"),
+            })
+        }
+    }
+
+    /// Returns the canonical lowercase CLI token for this tier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Enterprise => "enterprise",
+        }
+    }
+}

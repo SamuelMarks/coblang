@@ -19,22 +19,23 @@ use coblang_hir::{
     HirExpr, HirFileAccessMode, HirFileCloseEntry, HirFileCloseStmt, HirFileConnector,
     HirFileDeclSet, HirFileDeletePhysicalStmt, HirFileDeleteStmt, HirFileLockMode,
     HirFileOpenEntry, HirFileOpenStmt, HirFileOptionality, HirFileOrganization, HirFileReadStmt,
-    HirFileRewriteStmt, HirFileSharingMode, HirFileStartStmt, HirFileUnlockStmt, HirFileWriteStmt,
-    HirGlobalFlag, HirInlineClausePresence, HirKeySegment, HirLinageClause, HirLinageParam,
-    HirMergeFileStmt, HirOpenMode, HirOpenOption, HirPlace, HirPrintAdvancingMode,
-    HirReadLockPolicy, HirReadMode, HirRecordFormat, HirReleaseStmt, HirReturnStmt, HirSeqReadDir,
-    HirSortDirection, HirSortDuplicates, HirSortFileStmt, HirSortInput, HirSortKeyDesc,
-    HirSortOutput, HirSortTransferFile, HirStartMode, HirStartRelation, HirStmt, HirStorageSection,
-    HirType, HirWriteAdvancing, HirWriteHandlerKind,
+    HirFileRetrySpec, HirFileRewriteStmt, HirFileSharingMode, HirFileStartStmt, HirFileUnlockStmt,
+    HirFileWriteStmt, HirGlobalFlag, HirInlineClausePresence, HirKeySegment, HirLinageClause,
+    HirLinageParam, HirMergeFileStmt, HirOpenMode, HirOpenOption, HirPlace, HirPrintAdvancingMode,
+    HirReadLockPolicy, HirReadMode, HirRecordFormat, HirReleaseStmt, HirReturnStmt,
+    HirRewriteLockPolicy, HirSeqReadDir, HirSortDirection, HirSortDuplicates, HirSortFileStmt,
+    HirSortInput, HirSortKeyDesc, HirSortOutput, HirSortTransferFile, HirStartMode,
+    HirStartRelation, HirStmt, HirStorageSection, HirType, HirWriteAdvancing, HirWriteHandlerKind,
 };
 use coblang_syntax::ast::{
     AccessMode, AltKeySuppression, AssignClauseFlavor, AssignModifier, AssignTarget, BoundSide,
     CloseDispositionSpec, CorrespondingMode, DataDivision, DataRef, DataRefModifier,
     DeclarativeSection, DeleteKind, DuplicatePolicy, EnvironmentDivision, EventHandlers, Expr,
-    ExternalLinkage, FdOrSd, FdSdEntry, FileControlEntry, FileOrganization, GlobalVisibility,
-    KeyOrder, LinageSpec, LockModeSpec, OpenMode, OpenOptionSpec, QualifiedName, ReadDirection,
-    ReadLockSpec, RecordSizeClause, RelOp, SameAreaKind, SelectOptionality, SharingModeSpec,
-    StartPositionSpec, Stmt, TruthValue, UseClause, ValueAtom, WriteHandlerKind, WriteTargetMode,
+    ExternalLinkage, FdOrSd, FdSdEntry, FileControlEntry, FileOrganization, FileRetryPhrase,
+    GlobalVisibility, KeyOrder, LinageSpec, LockModeSpec, OpenMode, OpenOptionSpec, QualifiedName,
+    ReadDirection, ReadLockSpec, RecordSizeClause, RelOp, RewriteLockSpec, SameAreaKind,
+    SelectOptionality, SharingModeSpec, StartPositionSpec, Stmt, TruthValue, UseClause, ValueAtom,
+    WriteHandlerKind, WriteTargetMode,
 };
 
 use crate::layout::SolvedDataLayout;
@@ -137,6 +138,13 @@ pub fn synthesize_implicit_file_vars(
                 push_implicit_assign_item(*sym, orig, scope, items, symtab);
             }
         }
+        if dialect.base_dialect == Dialect::MicroFocus
+            && allow_implicit
+            && let Some([rk_sym]) = sel.relative_key.as_deref()
+            && symtab.resolve_symbol_silent(scope, *rk_sym, &[]).is_none()
+        {
+            push_implicit_relative_key_item(*rk_sym, scope, items, symtab);
+        }
     }
 
     for fd in &data_div.file_section {
@@ -215,6 +223,67 @@ fn push_implicit_assign_item(
         dimensions: Vec::new(),
         redefines: None,
         initial_value: Some(HirConstValue::Bytes(init_bytes)),
+        span: synth_span,
+    });
+    symtab.insert_symbol(
+        scope,
+        sym,
+        SymbolCandidate {
+            target: ResolvedSymbol::DataItem(new_id),
+            qualifiers: Vec::new(),
+            visibility: GlobalVisibility::Local,
+        },
+    );
+}
+
+/// Appends a synthesized 9-digit integer `WORKING-STORAGE` [`HirDataItem`] (`PIC 9(9) VALUE 1`) for an undeclared
+/// Micro Focus `RELATIVE KEY` (`run_file/0106`).
+///
+/// # Arguments
+///
+/// * `sym` - Relative key variable symbol.
+/// * `scope` - Owning lexical [`ScopeId`].
+/// * `items` - Mutable [`HirDataItem`] arena.
+/// * `symtab` - Mutable [`SymbolTable`].
+fn push_implicit_relative_key_item(
+    sym: SymbolId,
+    scope: ScopeId,
+    items: &mut Vec<HirDataItem>,
+    symtab: &mut SymbolTable,
+) {
+    let synth_span = SourceSpan::new(
+        FileId::new(0),
+        ByteOffset::ZERO,
+        ByteLength::ZERO,
+        ExpansionId::ROOT,
+    );
+    let next_off = items
+        .iter()
+        .filter(|it| it.parent.is_none() && it.section == HirStorageSection::WorkingStorage)
+        .map(|it| it.byte_offset.as_u32().saturating_add(it.total_byte_size))
+        .max()
+        .unwrap_or(0);
+    let new_id = DataItemId::new(u32::try_from(items.len()).unwrap_or(0));
+    let digits = coblang_common::DigitCount::try_new(9).unwrap_or(coblang_common::DigitCount::ONE);
+    items.push(HirDataItem {
+        id: new_id,
+        scope,
+        name: Some(sym),
+        level: LevelNumber::Independent77,
+        parent: None,
+        children: Vec::new(),
+        section: HirStorageSection::WorkingStorage,
+        ty: HirType::ZonedDecimal {
+            digits,
+            scale: ScaleFactor::ZERO,
+            sign: coblang_hir::NumericSignSpec::Unsigned,
+            blank_zero: coblang_hir::BlankZeroSpec::RetainZero,
+        },
+        byte_offset: ByteOffset::new(next_off),
+        total_byte_size: 9,
+        dimensions: Vec::new(),
+        redefines: None,
+        initial_value: Some(HirConstValue::Bytes(b"000000001".to_vec())),
         span: synth_span,
     });
     symtab.insert_symbol(
@@ -625,9 +694,19 @@ fn resolve_single_connector(
     };
     let relative_key_item = resolve_and_validate_relative_key(sel, fc_id, fenv, sink);
 
-    let (primary_split_name, primary_key_items, primary_key_segments) =
-        resolve_primary_key(sel, fc_id, &records, fenv, sink);
-    let alternate_keys = resolve_alternate_keys(sel, fc_id, &records, fenv, sink);
+    let skip_relaxed_unbound_keys = ast_fd.is_none()
+        && fenv.dialect.explicit_relax_syntax == ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
+    let (primary_split_name, primary_key_items, primary_key_segments) = if skip_relaxed_unbound_keys
+    {
+        (None, Vec::new(), Vec::new())
+    } else {
+        resolve_primary_key(sel, fc_id, &records, fenv, sink)
+    };
+    let alternate_keys = if skip_relaxed_unbound_keys {
+        Vec::new()
+    } else {
+        resolve_alternate_keys(sel, fc_id, &records, fenv, sink)
+    };
     validate_indexed_key_bounds_and_collation(
         sel,
         organization,
@@ -683,6 +762,7 @@ fn resolve_single_connector(
             Some(LockModeSpec::Automatic) => HirFileLockMode::Automatic,
             Some(LockModeSpec::Exclusive) => HirFileLockMode::Exclusive,
         },
+        lock_batch_hint: sel.lock_batch_hint,
         sharing_mode: sel.sharing_mode.map(|s| match s {
             SharingModeSpec::AllOther => HirFileSharingMode::AllOther,
             SharingModeSpec::NoOther => HirFileSharingMode::NoOther,
@@ -758,11 +838,22 @@ fn resolve_select_fd_binding(
             .interner
             .resolve_original(sel.file_name)
             .unwrap_or("file");
-        sink.emit(Diagnostic::error(
-            DiagnosticCode::E0007InvalidLayout,
-            Some(sel.span),
-            format!("missing file description for FILE {lbl}"),
-        ));
+        if !is_dup_select
+            && fenv.dialect.explicit_relax_syntax == ExplicitSyntaxRelaxation::ExplicitlyRelaxed
+        {
+            sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::DialectExtension,
+                Some(sel.span),
+                format!("missing file description for FILE {lbl}"),
+            ));
+        } else {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(sel.span),
+                format!("missing file description for FILE {lbl}"),
+            ));
+        }
         (FileConnectorId::new(fallback_idx), Vec::new(), 0)
     }
 }
@@ -3280,6 +3371,7 @@ pub fn remap_inherited_file_connector(
             })
             .collect(),
         lock_mode: fc.lock_mode,
+        lock_batch_hint: fc.lock_batch_hint,
         sharing_mode: fc.sharing_mode,
         padding_byte: fc.padding_byte,
         print_mode: fc.print_mode,
@@ -3300,24 +3392,65 @@ pub fn remap_inherited_file_connector(
     }
 }
 
+/// Evaluates an AST [`FileRetryPhrase`] into a [`HirFileRetrySpec`].
+///
+/// # Arguments
+///
+/// * `phrase` - Optional AST [`FileRetryPhrase`].
+/// * `ctx` - Unit lowering context.
+fn lower_file_retry_phrase(
+    phrase: Option<&FileRetryPhrase>,
+    ctx: &mut UnitLowerCtx<'_>,
+) -> HirFileRetrySpec {
+    let Some(ph) = phrase else {
+        return HirFileRetrySpec::None;
+    };
+    let eval_u16 = |expr: &Expr, c: &mut UnitLowerCtx<'_>| -> u16 {
+        let (h, _) = lower_expr_with_cat(expr, c);
+        if let HirExpr::Const {
+            value: HirConstValue::Decimal { text, scale, .. },
+            ..
+        } = h
+            && scale == ScaleFactor::ZERO
+            && let Some(n) = c
+                .interner
+                .resolve_original(text)
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+        {
+            return u16::try_from(n.min(u32::from(u16::MAX))).unwrap_or(u16::MAX);
+        }
+        1
+    };
+    match ph {
+        FileRetryPhrase::None => HirFileRetrySpec::None,
+        FileRetryPhrase::Forever => HirFileRetrySpec::Forever,
+        FileRetryPhrase::Seconds(e) => HirFileRetrySpec::Seconds(eval_u16(e, ctx)),
+        FileRetryPhrase::Times(e) => HirFileRetrySpec::Times(eval_u16(e, ctx)),
+    }
+}
+
 /// Lowers `OPEN` into [`HirStmt::FileOpen`].
 ///
 /// # Arguments
 ///
 /// * `entries` - `(OpenMode, file_sym)` pairs.
 /// * `options` - Per-entry [`OpenOptionSpec`]s.
+/// * `retries` - Per-entry [`FileRetryPhrase`]s.
 /// * `span` - Statement span.
 /// * `out` - Output [`HirStmt`] accumulator.
 /// * `ctx` - Unit lowering context.
 pub(crate) fn lower_open_stmt(
     entries: &[(OpenMode, SymbolId)],
     options: &[OpenOptionSpec],
+    retries: &[FileRetryPhrase],
     span: SourceSpan,
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
     let mut hir_entries = Vec::with_capacity(entries.len());
     for (idx, &(mode, fsym)) in entries.iter().enumerate() {
+        let retry = lower_file_retry_phrase(retries.get(idx), ctx);
         let Some(fc_id) = resolve_file_sym(fsym, span, ctx) else {
             continue;
         };
@@ -3370,6 +3503,7 @@ pub(crate) fn lower_open_stmt(
                 OpenOptionSpec::SharingNoOther => HirOpenOption::SharingNoOther,
                 OpenOptionSpec::SharingReadOnly => HirOpenOption::SharingReadOnly,
             },
+            retry,
             decls: resolve_decl_set_for_file(fc_id, ctx),
         });
     }
@@ -3438,6 +3572,8 @@ pub(crate) struct ReadStmtParts<'a> {
     pub(crate) key: Option<&'a DataRef>,
     /// Record lock modifier.
     pub(crate) lock_mode: ReadLockSpec,
+    /// Optional lock-contention `RETRY` phrase.
+    pub(crate) retry: Option<&'a FileRetryPhrase>,
     /// Conditional handlers.
     pub(crate) handlers: &'a EventHandlers,
     /// Statement span.
@@ -3456,6 +3592,7 @@ pub(crate) fn lower_read_stmt(
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
+    let retry = lower_file_retry_phrase(parts.retry, ctx);
     let Some(fc_id) = resolve_file_sym(parts.file, parts.span, ctx) else {
         if let Some(k_ref) = parts.key {
             let _ = resolve_place(k_ref, ctx);
@@ -3496,16 +3633,25 @@ pub(crate) fn lower_read_stmt(
     let (on_condition, not_on_condition) = lower_event_handlers(parts.handlers, ctx);
     let decls = resolve_decl_set_for_file(fc_id, ctx);
 
+    let is_multi_lock = ctx.multi_record_lock_files.contains(&parts.file);
+    let is_auto_lock =
+        find_connector(ctx.files, fc_id).is_some_and(|f| f.lock_mode == HirFileLockMode::Automatic);
     out.push(HirStmt::FileRead(Box::new(HirFileReadStmt {
         file: fc_id,
         mode,
         lock_policy: match parts.lock_mode {
+            ReadLockSpec::Default if is_multi_lock && is_auto_lock => {
+                HirReadLockPolicy::WithKeptLock
+            }
             ReadLockSpec::Default => HirReadLockPolicy::Default,
+            ReadLockSpec::WithLock if is_multi_lock => HirReadLockPolicy::WithKeptLock,
             ReadLockSpec::WithLock => HirReadLockPolicy::WithLock,
             ReadLockSpec::WithKeptLock => HirReadLockPolicy::WithKeptLock,
             ReadLockSpec::WithNoLock => HirReadLockPolicy::WithNoLock,
             ReadLockSpec::IgnoreLock => HirReadLockPolicy::IgnoreLock,
+            ReadLockSpec::AdvancingOnLock => HirReadLockPolicy::AdvancingOnLock,
         },
+        retry,
         into_moves,
         inline_presence,
         on_condition,
@@ -3761,26 +3907,42 @@ fn lower_write_advancing(
     }
 }
 
+/// Borrowed AST parts of a `REWRITE` statement.
+pub(crate) struct RewriteStmtParts<'a> {
+    /// Record or file reference.
+    pub(crate) record: &'a DataRef,
+    /// Record-name vs `REWRITE FILE file-name` mode.
+    pub(crate) target_mode: WriteTargetMode,
+    /// Optional `FROM` source expression.
+    pub(crate) from: Option<&'a Expr>,
+    /// Record lock modifier (`WITH NO LOCK` / `WITH LOCK`).
+    pub(crate) lock_mode: RewriteLockSpec,
+    /// Optional lock-contention `RETRY` phrase.
+    pub(crate) retry: Option<&'a FileRetryPhrase>,
+    /// `INVALID KEY` handlers.
+    pub(crate) handlers: &'a EventHandlers,
+    /// Statement span.
+    pub(crate) span: SourceSpan,
+}
+
 /// Lowers `REWRITE` into [`HirStmt::FileRewrite`].
 ///
 /// # Arguments
 ///
-/// * `record` - Record or file reference.
-/// * `target_mode` - Record-name vs `REWRITE FILE file-name` mode.
-/// * `from` - Optional `FROM` source expression.
-/// * `handlers` - `INVALID KEY` handlers.
-/// * `span` - Statement span.
+/// * `parts` - Borrowed `REWRITE` AST parts.
 /// * `out` - Output [`HirStmt`] accumulator.
 /// * `ctx` - Unit lowering context.
 pub(crate) fn lower_rewrite_stmt(
-    record: &DataRef,
-    target_mode: WriteTargetMode,
-    from: Option<&Expr>,
-    handlers: &EventHandlers,
-    span: SourceSpan,
+    parts: &RewriteStmtParts<'_>,
     out: &mut Vec<HirStmt>,
     ctx: &mut UnitLowerCtx<'_>,
 ) {
+    let record = parts.record;
+    let target_mode = parts.target_mode;
+    let from = parts.from;
+    let handlers = parts.handlers;
+    let span = parts.span;
+    let retry = lower_file_retry_phrase(parts.retry, ctx);
     let Some((fc_id, rec_place, rec_dref_opt)) =
         resolve_write_target(record, target_mode, Some("REWRITE"), span, ctx)
     else {
@@ -3823,6 +3985,12 @@ pub(crate) fn lower_rewrite_stmt(
         file: fc_id,
         record_place: rec_place,
         pre_from_moves,
+        lock_policy: match parts.lock_mode {
+            RewriteLockSpec::Default => HirRewriteLockPolicy::Default,
+            RewriteLockSpec::WithNoLock => HirRewriteLockPolicy::WithNoLock,
+            RewriteLockSpec::WithKeptLock => HirRewriteLockPolicy::WithKeptLock,
+        },
+        retry,
         inline_presence,
         on_invalid_key,
         not_on_invalid_key,
@@ -6290,6 +6458,7 @@ PROCEDURE DIVISION.
             file_status: None,
             secondary_status: None,
             lock_mode: None,
+            lock_batch_hint: coblang_common::FileLockBatchHint::None,
             sharing_mode: None,
             padding_char: None,
             collating_sequence: None,

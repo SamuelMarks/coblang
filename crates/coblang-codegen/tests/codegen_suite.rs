@@ -689,6 +689,13 @@ fn augment_spec_with_guard_entries(cu_spec: &mut coblang_codegen::DwarfCompileUn
     };
     if let Some(first_g) = cu_spec.global_variables.first().cloned() {
         cu_spec.global_variables.push(DwarfGlobalVarSpec {
+            name: String::from("RAW-GROUP-FALLBACK"),
+            byte_offset: 0,
+            type_kind: DwarfDataTypeKind::Group,
+            type_tree: None,
+            ..first_g.clone()
+        });
+        cu_spec.global_variables.push(DwarfGlobalVarSpec {
             name: String::from("DUP-ROOT"),
             byte_offset: 0,
             ..first_g
@@ -701,6 +708,7 @@ fn augment_spec_with_guard_entries(cu_spec: &mut coblang_codegen::DwarfCompileUn
         byte_offset: 0,
         byte_size: 4,
         type_kind: DwarfDataTypeKind::UnsignedInteger,
+        type_tree: None,
     });
     for (nm, lnk) in [
         ("MISSING-FN", "__definitely_missing_fn"),
@@ -722,6 +730,7 @@ fn augment_spec_with_guard_entries(cu_spec: &mut coblang_codegen::DwarfCompileUn
             byte_offset: 0,
             byte_size: 4,
             type_kind: DwarfDataTypeKind::SignedInteger,
+            type_tree: None,
         });
     }
 }
@@ -867,6 +876,7 @@ fn dwarf_debug_info_synthetic_module_and_verifier_guards() -> Result<()> {
         byte_offset: 0,
         byte_size: 4,
         type_kind: DwarfDataTypeKind::SignedInteger,
+        type_tree: None,
     });
     synth_spec
         .subprograms
@@ -1174,6 +1184,7 @@ fn coff_object_and_lto_bitcode_emission_coverage() -> Result<()> {
                 runtime_link: RuntimeLinkStrategy::CrossLangThinLto,
                 lto_mode: LtoMode::Thin,
                 wasm_features: None,
+                sanitizers: coblang_common::SanitizerSet::NONE,
             },
         )?;
         assert_eq!(bc.as_bytes().get(..2), Some(&b"BC"[..]));
@@ -2046,5 +2057,336 @@ fn coff_feat00_strip_and_cross_target_asm_roundtrip() -> Result<()> {
         let obj = assemble_inline_asm_to_object(&asm, triple, OptimizationLevel::O2)?;
         assert_ne!(obj.as_bytes(), []);
     }
+    Ok(())
+}
+
+/// COBOL source exercising hierarchical `01..49` structs, `REDEFINES` unions, `66 RENAMES`,
+/// 1-based `OCCURS` / `ODO` arrays, Level-88 conditions, and every scaled decimal & string flavor (`Phase G3`).
+const HIERARCHICAL_PHASE_G3_COBOL: &str = "
+IDENTIFICATION DIVISION.
+PROGRAM-ID. G3-DBG.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-CNT PIC 9(4) COMP-5 VALUE 2.
+01 CUST-RECORD.
+   88 REC-BLANK VALUE SPACES.
+   05 CUST-ID PIC X(6) VALUE 'C00001'.
+      88 CUST-ACTIVE VALUE 'C00001' THRU 'C99999'.
+   05 CUST-RAW PIC X(4) VALUE '1234'.
+   05 CUST-NUM REDEFINES CUST-RAW PIC 9(4).
+   05 CUST-ADDR.
+      10 CITY-NAME PIC A(8) VALUE 'WELLINGT'.
+      10 POST-EDIT PIC XX/XX.
+   05 ACCT-BALANCE PIC S9(9)V99 COMP-3 VALUE -123.45.
+      88 BAL-ZERO VALUE 0.
+   05 ACCT-COMP6 PIC 9(5) COMP-6 VALUE 42.
+   05 ACCT-P-SCALE PIC S9(4)PP COMP-3 VALUE 100.
+   05 Z-LEAD PIC S9(4)V9 SIGN IS LEADING.
+   05 Z-SEP-TRAIL PIC S9(4)V9 SIGN IS TRAILING SEPARATE.
+   05 Z-SEP-LEAD PIC S9(4)V9 SIGN IS LEADING SEPARATE.
+   05 NUM-ED PIC $$$,$$9.99CR.
+   05 FIXED-TAGS PIC X(3) OCCURS 3 TIMES.
+   05 ODO-ITEMS PIC X(2) OCCURS 1 TO 4 TIMES DEPENDING ON WS-CNT.
+66 CUST-HEADER RENAMES CUST-ID THRU CUST-RAW.
+01 OTHER-GROUP.
+   05 OTHER-FLD PIC X(4) VALUE 'OTHR'.
+01 ROOT-ANCHOR PIC X(8) VALUE 'ROOTVIEW'.
+01 ROOT-ALT REDEFINES ROOT-ANCHOR PIC 9(8).
+01 WS-NAT PIC N(4) USAGE NATIONAL.
+   88 NAT-A VALUE N'ABCD'.
+01 WS-NAT-ED PIC NN/NN USAGE NATIONAL.
+01 WS-UTF8 PIC U(6) VALUE U'UTF8OK'.
+   88 UTF8-OK VALUE U'UTF8OK'.
+01 WS-DFP USAGE FLOAT-DECIMAL-16.
+   88 DFP-ONE VALUE 1.5E0.
+LOCAL-STORAGE SECTION.
+01 LS-REC.
+   05 LS-ITEM PIC S9(5)V99 COMP-3 VALUE 1.25.
+PROCEDURE DIVISION.
+    DISPLAY CUST-ID.
+    STOP RUN 0.
+";
+
+/// Verifies [`coblang_codegen::debug_info::DwarfDecimalEncoding::typedef_tag`] formatting across all encodings.
+#[test]
+fn dwarf_decimal_encoding_typedef_tags() {
+    use coblang_codegen::debug_info::DwarfDecimalEncoding;
+
+    for (enc, digits, signed, scale, bytes, expected) in [
+        (
+            DwarfDecimalEncoding::Comp3,
+            13,
+            true,
+            2,
+            7,
+            "__cobol_comp3_s13v2",
+        ),
+        (
+            DwarfDecimalEncoding::Comp3,
+            5,
+            false,
+            -2,
+            3,
+            "__cobol_comp3_u5p2",
+        ),
+        (
+            DwarfDecimalEncoding::Comp6,
+            9,
+            true,
+            0,
+            5,
+            "__cobol_comp6_u9v0",
+        ),
+        (
+            DwarfDecimalEncoding::ZonedTrailing,
+            9,
+            true,
+            2,
+            9,
+            "__cobol_zoned_trail_s9v2",
+        ),
+        (
+            DwarfDecimalEncoding::ZonedLeading,
+            4,
+            true,
+            1,
+            4,
+            "__cobol_zoned_lead_s4v1",
+        ),
+        (
+            DwarfDecimalEncoding::ZonedSeparateTrailing,
+            4,
+            true,
+            1,
+            5,
+            "__cobol_zoned_sep_trail_s4v1",
+        ),
+        (
+            DwarfDecimalEncoding::ZonedSeparateLeading,
+            19,
+            true,
+            6,
+            20,
+            "__cobol_zoned_sep_lead_s19v6",
+        ),
+        (
+            DwarfDecimalEncoding::PicEdited,
+            8,
+            true,
+            2,
+            12,
+            "__cobol_pic_edited_12",
+        ),
+    ] {
+        assert_eq!(enc.typedef_tag(digits, signed, scale, bytes), expected);
+    }
+}
+
+/// Constructs the Phase G3 [`coblang_codegen::DwarfCompileUnitSpec`] fixture.
+fn build_g3_hierarchical_cu_spec() -> Result<coblang_codegen::DwarfCompileUnitSpec> {
+    use coblang_codegen::debug_info::{DebugTypeTree, build_dwarf_compile_unit_spec};
+    use coblang_common::{ByteLength, ByteOffset, DataItemId, SourceSpan};
+    use coblang_hir::{HirCondition88, HirConstValue, HirOccursDim};
+
+    let (sm, mut interner, mut resolved) = lower_cobol_hir(HIERARCHICAL_PHASE_G3_COBOL)?;
+    let flt_sym = interner.intern("1.5")?;
+    let c88_utf = interner.intern("COND-UTF8-BYTES")?;
+    let c88_flt = interner.intern("COND-FLOAT-LIT")?;
+    if let Some(prog) = resolved.0.programs.first_mut() {
+        let sp = SourceSpan::new(
+            coblang_common::FileId::new(1),
+            ByteOffset::ZERO,
+            ByteLength::new(1),
+            coblang_common::ExpansionId::ROOT,
+        );
+        if let Some(other_it) = prog.data_items.iter_mut().find(|it| {
+            it.name
+                .and_then(|s| interner.resolve_original(s).ok())
+                .is_some_and(|n| n == "OTHER-FLD")
+        }) {
+            let oid = other_it.id;
+            other_it.dimensions.push(HirOccursDim {
+                min: 0,
+                max: u32::MAX,
+                element_byte_stride: 4,
+                depending_on: None,
+                keys: Vec::new(),
+                indexed_by: Vec::new(),
+            });
+            for (nm, val) in [
+                (c88_utf, HirConstValue::Utf8Bytes(b"UTF8".to_vec())),
+                (c88_flt, HirConstValue::Float(flt_sym)),
+            ] {
+                prog.conditions_88.push(HirCondition88 {
+                    name: nm,
+                    parent_item: oid,
+                    ranges: vec![(val, None)],
+                    false_value: None,
+                    span: sp,
+                });
+            }
+        }
+        if let Some(sample) = prog.data_items.first().cloned() {
+            let mut extra = sample;
+            extra.id = DataItemId::new(88_888);
+            extra.parent = Some(DataItemId::new(1));
+            prog.data_items.push(extra);
+        }
+    }
+
+    let cu_spec = build_dwarf_compile_unit_spec(
+        &resolved.0,
+        &sm,
+        &interner,
+        std::path::Path::new("/workspace/g3_dbg.cob"),
+        OptimizationLevel::O1,
+    );
+    assert!(cu_spec.global_variables.iter().any(|g| {
+        g.name == "CUST-RECORD" && matches!(g.type_tree, Some(DebugTypeTree::GroupStruct { .. }))
+    }));
+    assert!(cu_spec.global_variables.iter().any(|g| {
+        g.name == "ROOT-ANCHOR" && matches!(g.type_tree, Some(DebugTypeTree::RedefinesUnion { .. }))
+    }));
+    Ok(cu_spec)
+}
+
+/// Exhaustively verifies hierarchical `DebugTypeTree` synthesis (`GroupStruct`, `RedefinesUnion`,
+/// `66 RENAMES`, `OccursArray` + ODO + dynamic capacity, `ScaledDecimal`, `DW_ATE_decimal_float`,
+/// and Level-88 attachments) across `DwarfV4`, `DwarfV5`, `CodeViewPdb`, and `None` (`Phase G3`).
+#[test]
+fn hierarchical_dwarf_v4_v5_and_codeview_type_trees() -> Result<()> {
+    use coblang_codegen::debug_info::{
+        DebugInfoEmissionConfig, emit_debug_info_for_format, new_synthetic_dwarf_test_module,
+    };
+    use coblang_common::DebugInfoFormat;
+
+    let cu_spec = build_g3_hierarchical_cu_spec()?;
+    let (sm_clean, int_clean, clean_hir) = lower_cobol_hir(HIERARCHICAL_PHASE_G3_COBOL)?;
+    let mlir_ctx = CobolMlirContext::new();
+    let verified = lower_hir_to_cobol_mlir(&mlir_ctx, &clean_hir, &sm_clean, &int_clean)?;
+
+    for (fmt, triple, expected_marker) in [
+        (DebugInfoFormat::None, "x86_64-unknown-linux-gnu", "@main"),
+        (
+            DebugInfoFormat::DwarfV4,
+            "x86_64-unknown-linux-gnu",
+            "!\"Dwarf Version\", i32 4",
+        ),
+        (
+            DebugInfoFormat::DwarfV5,
+            "x86_64-unknown-linux-gnu",
+            "!\"Dwarf Version\", i32 5",
+        ),
+        (
+            DebugInfoFormat::CodeViewPdb,
+            "x86_64-pc-windows-msvc",
+            "!\"CodeView\", i32 1",
+        ),
+    ] {
+        let lowered = lower_cobol_to_llvm_mlir(
+            &mlir_ctx,
+            &verified,
+            OptimizationLevel::O1,
+            MainEntryMode::EmitMain,
+        )?;
+        let llvm_mod = translate_to_llvm_module(&lowered)?;
+        emit_debug_info_for_format(
+            &llvm_mod,
+            &cu_spec,
+            &DebugInfoEmissionConfig {
+                format: fmt,
+                target_triple: String::from(triple),
+            },
+        )?;
+        let ir = emit_llvm_ir_text(&llvm_mod);
+        assert!(ir.contains(expected_marker));
+        if matches!(fmt, DebugInfoFormat::DwarfV4 | DebugInfoFormat::DwarfV5) {
+            assert!(ir.contains("DW_TAG_structure_type"));
+            assert!(ir.contains("DW_TAG_union_type"));
+            assert!(ir.contains("DW_ATE_decimal_float"));
+            assert!(ir.contains("__cobol_comp3_s11v2"));
+            assert!(ir.contains("__cobol_comp6_u5v0"));
+            assert!(ir.contains("__cobol_comp3_s4p2"));
+            assert!(ir.contains("__cobol_odo_WS-CNT"));
+            assert!(ir.contains("__cobol_88_"));
+            assert!(ir.contains("CUST-HEADER"));
+        } else if fmt == DebugInfoFormat::CodeViewPdb {
+            assert!(ir.contains("DW_TAG_structure_type"));
+            assert!(!ir.contains("DW_ATE_decimal_float"));
+        }
+    }
+
+    // Verify `CoblangError::DebugInfoEmission` propagation on broken synthetic module for `DwarfV5`.
+    let bad_mod = new_synthetic_dwarf_test_module(true);
+    assert!(matches!(
+        emit_debug_info_for_format(
+            &bad_mod,
+            &cu_spec,
+            &DebugInfoEmissionConfig {
+                format: DebugInfoFormat::DwarfV5,
+                target_triple: String::from("x86_64-unknown-linux-gnu"),
+            },
+        ),
+        Err(CoblangError::DebugInfoEmission {
+            format: "DWARF-v5",
+            ..
+        })
+    ));
+    Ok(())
+}
+
+/// Verifies `select_baseline_cpu_for_triple` aliases (`systemz-`, `ppc64le-`, `ppc64-`, `i586-`),
+/// alternate `ENTRY` forwarding linkage internalization, and COFF `wizer.initialize` linkage preservation.
+#[test]
+fn llvm_bridge_alt_entry_wizer_coff_and_cpu_alias_coverage() -> Result<()> {
+    use coblang_codegen::{apply_coff_module_attributes, select_baseline_cpu_for_triple};
+    use coblang_common::RuntimeLinkStrategy;
+    use coblang_mlir::lower_cobol_to_llvm_mlir_for_target;
+
+    assert_eq!(select_baseline_cpu_for_triple("systemz-ibm-zos"), c"z13");
+    assert_eq!(
+        select_baseline_cpu_for_triple("ppc64le-unknown-linux-gnu"),
+        c"ppc64le"
+    );
+    assert_eq!(
+        select_baseline_cpu_for_triple("ppc64-unknown-linux-gnu"),
+        c"ppc64"
+    );
+    assert_eq!(
+        select_baseline_cpu_for_triple("i586-unknown-linux-gnu"),
+        c"i686"
+    );
+
+    let alt_cobol = concat!(
+        "       IDENTIFICATION DIVISION.\n",
+        "       PROGRAM-ID. ALTHOST.\n",
+        "       PROCEDURE DIVISION.\n",
+        "           ENTRY \"ALTENT\".\n",
+        "           GOBACK.\n",
+        "       END PROGRAM ALTHOST.\n",
+        "       IDENTIFICATION DIVISION.\n",
+        "       PROGRAM-ID. \"__coblang_alt_malformed\".\n",
+        "       PROCEDURE DIVISION.\n",
+        "           GOBACK.\n",
+        "       END PROGRAM \"__coblang_alt_malformed\".\n",
+    );
+    let (sm, interner, resolved) = lower_cobol_hir(alt_cobol)?;
+    let mlir_ctx = CobolMlirContext::new();
+    let verified = lower_hir_to_cobol_mlir(&mlir_ctx, &resolved, &sm, &interner)?;
+    let wasi_lowered = lower_cobol_to_llvm_mlir_for_target(
+        &mlir_ctx,
+        &verified,
+        OptimizationLevel::O1,
+        MainEntryMode::EmitMain,
+        Some("wasm32-wasip1"),
+    )?;
+    let llvm_mod = translate_to_llvm_module(&wasi_lowered)?;
+    let ir_before = emit_llvm_ir_text(&llvm_mod);
+    assert!(ir_before.contains("__coblang_alt_"));
+    assert!(ir_before.contains("wizer.initialize"));
+
+    apply_coff_module_attributes(&llvm_mod, RuntimeLinkStrategy::DynamicRuntime);
+    let ir_after = emit_llvm_ir_text(&llvm_mod);
+    assert!(ir_after.contains("wizer.initialize"));
     Ok(())
 }

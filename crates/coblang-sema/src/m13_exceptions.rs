@@ -319,6 +319,7 @@ pub(crate) fn collect_unit_turn_directives(
         let mut saw_all = false;
         let mut allows_file_names = false;
         let mut codes = Vec::new();
+        let mut file_names = Vec::new();
 
         for raw_name in &rec.exception_names {
             let up = raw_name.trim().to_ascii_uppercase();
@@ -335,42 +336,20 @@ pub(crate) fn collect_unit_turn_directives(
             if is_inherited_prefix {
                 continue;
             }
-            if allows_file_names {
-                let file_exists = ctx.interner.intern(&up).ok().and_then(|fsym| {
-                    ctx.symtab
-                        .resolve_symbol_silent(ctx.scope, fsym, &[])
-                        .filter(|r| matches!(r, ResolvedSymbol::File(_)))
-                });
-                if file_exists.is_none() {
-                    ctx.sink.emit(Diagnostic::error(
-                        DiagnosticCode::E0004UndefinedSymbol,
-                        Some(rec.span),
-                        format!("file '{raw_name}' does not exist"),
-                    ));
-                }
-            } else if !matches!(
-                up.as_str(),
-                "REF-MOD-ZERO-LENGTH" | "ODOSLIDE" | "COB-TRACE" | "TRACE" | "NOTRACE"
-            ) {
-                if up.starts_with("EC-") {
-                    ctx.sink.emit(Diagnostic::warning(
-                        DiagnosticCode::W0006GeneralWarning,
-                        WarningGroup::DialectExtension,
-                        Some(rec.span),
-                        format!("unrecognized exception condition '{raw_name}' ignored"),
-                    ));
-                } else {
-                    ctx.sink.emit(Diagnostic::error(
-                        DiagnosticCode::E0004UndefinedSymbol,
-                        Some(rec.span),
-                        format!("invalid exception-name: {raw_name}"),
-                    ));
-                }
-            }
+            classify_non_ec_turn_token(
+                raw_name,
+                &up,
+                allows_file_names,
+                rec.span,
+                &mut file_names,
+                ctx,
+            );
         }
 
         let target = if saw_all {
             HirTurnTarget::All
+        } else if !codes.is_empty() && !file_names.is_empty() {
+            HirTurnTarget::FileScoped { codes, file_names }
         } else if !codes.is_empty() {
             HirTurnTarget::Codes(codes)
         } else {
@@ -388,6 +367,64 @@ pub(crate) fn collect_unit_turn_directives(
     }
 
     out
+}
+
+/// Validates a non-standard token inside a `>>TURN` directive (either a file-scope name after
+/// `EC-I-O*` or an unrecognized exception identifier).
+///
+/// # Arguments
+///
+/// * `raw_name` - Original token spelling for diagnostics.
+/// * `up` - Uppercased trimmed token name.
+/// * `allows_file_names` - Whether a preceding `EC-I-O*` category permits trailing file names.
+/// * `span` - Directive [`SourceSpan`].
+/// * `file_names` - Accumulator of resolved file names for `HirTurnTarget::FileScoped`.
+/// * `ctx` - Active [`UnitLowerCtx`].
+fn classify_non_ec_turn_token(
+    raw_name: &str,
+    up: &str,
+    allows_file_names: bool,
+    span: SourceSpan,
+    file_names: &mut Vec<String>,
+    ctx: &mut UnitLowerCtx<'_>,
+) {
+    if allows_file_names {
+        let file_exists = ctx.interner.intern(up).ok().and_then(|fsym| {
+            ctx.symtab
+                .resolve_symbol_silent(ctx.scope, fsym, &[])
+                .filter(|r| matches!(r, ResolvedSymbol::File(_)))
+        });
+        if file_exists.is_some() {
+            let owned = String::from(up);
+            if !file_names.contains(&owned) {
+                file_names.push(owned);
+            }
+        } else {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0004UndefinedSymbol,
+                Some(span),
+                format!("file '{raw_name}' does not exist"),
+            ));
+        }
+    } else if !matches!(
+        up,
+        "REF-MOD-ZERO-LENGTH" | "ODOSLIDE" | "COB-TRACE" | "TRACE" | "NOTRACE"
+    ) {
+        if up.starts_with("EC-") {
+            ctx.sink.emit(Diagnostic::warning(
+                DiagnosticCode::W0006GeneralWarning,
+                WarningGroup::DialectExtension,
+                Some(span),
+                format!("unrecognized exception condition '{raw_name}' ignored"),
+            ));
+        } else {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0004UndefinedSymbol,
+                Some(span),
+                format!("invalid exception-name: {raw_name}"),
+            ));
+        }
+    }
 }
 
 /// Builds Milestone M13 `EC-*` exception declarative rules and NIST `DB` debug instrumentation plan for a unit.
@@ -6142,8 +6179,12 @@ fn maybe_push_io_sync(
 /// # Arguments
 ///
 /// * `ty` - Resolved item [`HirType`].
+/// * `target_endianness` - Active [`coblang_common::TargetEndianness`] for `BinaryEndianness::Native`.
 #[must_use]
-fn hir_type_to_dump_spec(ty: &HirType) -> DumpValueSpec {
+fn hir_type_to_dump_spec(
+    ty: &HirType,
+    target_endianness: coblang_common::TargetEndianness,
+) -> DumpValueSpec {
     match ty {
         HirType::Group { .. } => DumpValueSpec::Group,
         HirType::ZonedDecimal {
@@ -6195,7 +6236,7 @@ fn hir_type_to_dump_spec(ty: &HirType) -> DumpValueSpec {
             let disp_digits = digits.get().max(min_d);
             let big_endian = match endian {
                 BinaryEndianness::BigEndian => true,
-                BinaryEndianness::Native => cfg!(target_endian = "big"),
+                BinaryEndianness::Native => target_endianness.is_big_endian(),
             };
             DumpValueSpec::BinaryInt {
                 digits: disp_digits,
@@ -6330,7 +6371,7 @@ fn collect_dump_item_recursive(
         return;
     }
     let level_u8 = item.level.as_u8();
-    let val_spec = hir_type_to_dump_spec(&item.ty);
+    let val_spec = hir_type_to_dump_spec(&item.ty, wctx.ctx.dialect.target_arch.endianness());
     let level_flags = val_spec.to_packed_bits(level_u8);
     let own_dims = item.dimensions.get(inherited_subs.len()..).unwrap_or(&[]);
     expand_own_dump_dims(

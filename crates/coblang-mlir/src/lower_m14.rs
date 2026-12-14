@@ -10,10 +10,10 @@ use coblang_hir::{
     DataCategory, ExceptionCheckMask, HirAdvancingSide, HirAssignSpec, HirCloseDisposition,
     HirConnectorSharing, HirDeclRef, HirExpr, HirFileCloseStmt, HirFileConnector, HirFileDeclSet,
     HirFileDeletePhysicalStmt, HirFileDeleteStmt, HirFileOpenStmt, HirFileReadStmt,
-    HirFileRewriteStmt, HirFileStartStmt, HirFileUnlockStmt, HirFileWriteStmt,
+    HirFileRetrySpec, HirFileRewriteStmt, HirFileStartStmt, HirFileUnlockStmt, HirFileWriteStmt,
     HirInlineClausePresence, HirLinageParam, HirOpenMode, HirOpenOption, HirPlace,
-    HirReadLockPolicy, HirReadMode, HirSeqReadDir, HirSignConvention, HirStartMode,
-    HirStartRelation, HirStmt, HirType, HirWriteAdvancing, HirWriteHandlerKind,
+    HirReadLockPolicy, HirReadMode, HirRewriteLockPolicy, HirSeqReadDir, HirSignConvention,
+    HirStartMode, HirStartRelation, HirStmt, HirType, HirWriteAdvancing, HirWriteHandlerKind,
 };
 use coblang_rt_core::fileio_wire::{
     DECL_MASK_EXTEND, DECL_MASK_FILE, DECL_MASK_INPUT, DECL_MASK_IO, DECL_MASK_OUTPUT,
@@ -22,7 +22,7 @@ use coblang_rt_core::fileio_wire::{
     POST_IO_FIRE_INVALID_KEY, POST_IO_FIRE_NOT_AT_END, POST_IO_FIRE_NOT_AT_EOP,
     POST_IO_FIRE_NOT_INVALID_KEY, POST_IO_INVOKE_DECL_EXTEND, POST_IO_INVOKE_DECL_FILE,
     POST_IO_INVOKE_DECL_INPUT, POST_IO_INVOKE_DECL_IO, POST_IO_INVOKE_DECL_OUTPUT, WireAltKey,
-    WireAssignKind, WireConnectorIdentity, WireKeyCollationOverride,
+    WireAssignKind, WireConnectorIdentity, WireKeyCollationOverride, append_wire_lock_batch_hint,
     encode_file_connector_spec_with_key_col,
 };
 use melior::dialect::arith::CmpiPredicate;
@@ -84,10 +84,10 @@ pub(crate) fn lower_file_open<'ctx, 'b, 'e: 'b>(
 ) -> Result<()> {
     let loc = state.loc(stmt.span)?;
     for entry in &stmt.entries {
-        let _ = emit_single_file_open(
+        let _ = emit_single_file_open_with_retry(
             entry.file,
             entry.mode,
-            entry.option,
+            (entry.option, entry.retry),
             &entry.decls,
             stmt.span,
             block,
@@ -131,6 +131,52 @@ pub(crate) fn emit_single_file_open<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<Value<'ctx, 'b>> {
+    emit_single_file_open_with_retry(
+        fc_id,
+        mode,
+        (option, HirFileRetrySpec::None),
+        decls,
+        span,
+        block,
+        prog_ctx,
+        state,
+        loc,
+    )
+}
+
+/// Emits one `OPEN` operation carrying an explicit [`HirFileRetrySpec`], returning the ABI `rc` (`i32`).
+///
+/// # Arguments
+///
+/// * `fc_id` - Target [`FileConnectorId`].
+/// * `mode` - Requested [`HirOpenMode`].
+/// * `opt_and_retry` - `(HirOpenOption, HirFileRetrySpec)` pair.
+/// * `decls` - Candidate `DECLARATIVES`.
+/// * `span` - Source span.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - MLIR source location.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] on MLIR build failure.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Shared primitive invoked by `OPEN` and `emit_single_file_open`."
+)]
+fn emit_single_file_open_with_retry<'ctx, 'b, 'e: 'b>(
+    fc_id: FileConnectorId,
+    mode: HirOpenMode,
+    opt_and_retry: (HirOpenOption, HirFileRetrySpec),
+    decls: &HirFileDeclSet,
+    span: SourceSpan,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<Value<'ctx, 'b>> {
+    let (option, retry) = opt_and_retry;
     let Some(fc) = prog_ctx.prog.files.get(fc_id.as_u32() as usize) else {
         return Ok(emit_i32(POST_IO_CONTINUE, block, prog_ctx, state, loc));
     };
@@ -140,7 +186,13 @@ pub(crate) fn emit_single_file_open<'ctx, 'b, 'e: 'b>(
         eval_linage_operands(fc, span, block, prog_ctx, state, loc)?;
 
     let mode_v = emit_i32(encode_open_mode(mode), block, prog_ctx, state, loc);
-    let opt_v = emit_i32(encode_open_option(option), block, prog_ctx, state, loc);
+    let opt_v = emit_i32(
+        encode_open_option(option) | retry.encode_abi_bits(),
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
     let dmask_v = emit_i32(encode_decl_mask(decls), block, prog_ctx, state, loc);
 
     let rc = emit_rt_call(
@@ -320,7 +372,7 @@ pub(crate) fn lower_file_read<'ctx, 'b, 'e: 'b>(
     let rk_v = emit_i32(read_kind, block, prog_ctx, state, loc);
     let ki_v = emit_i32(key_idx, block, prog_ctx, state, loc);
     let lk_v = emit_i32(
-        encode_read_lock(stmt.lock_policy),
+        encode_read_lock(stmt.lock_policy) | stmt.retry.encode_abi_bits(),
         block,
         prog_ctx,
         state,
@@ -518,8 +570,15 @@ pub(crate) fn lower_file_rewrite<'ctx, 'b, 'e: 'b>(
     let rec_pv = lower_place_view(&stmt.record_place, block, prog_ctx, state)?;
     let write_len = eval_active_write_len(fc, rec_pv.len_i64, stmt.span, block, prog_ctx, state)?;
     let rel_key_in = eval_rel_key_i64(fc, stmt.span, block, prog_ctx, state, loc)?;
+    let rw_lock_bits = match stmt.lock_policy {
+        HirRewriteLockPolicy::Default => 0,
+        HirRewriteLockPolicy::WithNoLock => 4,
+        HirRewriteLockPolicy::WithKeptLock => 8,
+    };
     let inl_v = emit_i32(
-        encode_inline_flags(stmt.inline_presence, !stmt.not_on_invalid_key.is_empty()),
+        encode_inline_flags(stmt.inline_presence, !stmt.not_on_invalid_key.is_empty())
+            | rw_lock_bits
+            | stmt.retry.encode_abi_bits(),
         block,
         prog_ctx,
         state,
@@ -943,7 +1002,8 @@ fn emit_connector_handles_for_verb<'ctx, 'b, 'e: 'b>(
         .iter()
         .map(|ak| lower_key_collation_override(ak.collating_override, &ak.key_items, prog_ctx))
         .collect();
-    let wire_bytes = encode_file_connector_spec_with_key_col(&wire, &ext, &pk_ovr, &alt_ovrs);
+    let mut wire_bytes = encode_file_connector_spec_with_key_col(&wire, &ext, &pk_ovr, &alt_ovrs);
+    append_wire_lock_batch_hint(&mut wire_bytes, fc.lock_batch_hint);
     let (spec_ptr, spec_len) = emit_const_slice(&wire_bytes, block, prog_ctx, state, loc)?;
 
     let null_ptr = emit_null_ptr(block, prog_ctx, state, loc);
@@ -1002,7 +1062,9 @@ fn lower_key_collation_override(
             {
                 let is_le = match endian {
                     coblang_hir::BinaryEndianness::BigEndian => false,
-                    coblang_hir::BinaryEndianness::Native => cfg!(target_endian = "little"),
+                    coblang_hir::BinaryEndianness::Native => {
+                        !prog_ctx.target_endianness.is_big_endian()
+                    }
                 };
                 return match (sign, is_le) {
                     (coblang_hir::Signedness::Unsigned, true) => {
@@ -2046,7 +2108,7 @@ const fn encode_close_disp(disp: HirCloseDisposition) -> i32 {
     }
 }
 
-/// Maps [`HirReadLockPolicy`] to `0..=4`.
+/// Maps [`HirReadLockPolicy`] to `0..=5`.
 ///
 /// # Arguments
 ///
@@ -2058,6 +2120,7 @@ const fn encode_read_lock(pol: HirReadLockPolicy) -> i32 {
         HirReadLockPolicy::WithKeptLock => 2,
         HirReadLockPolicy::WithNoLock => 3,
         HirReadLockPolicy::IgnoreLock => 4,
+        HirReadLockPolicy::AdvancingOnLock => 5,
     }
 }
 

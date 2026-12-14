@@ -1979,3 +1979,143 @@ fn iso2023_gcobol_f128_formatting_coverage() -> Result<()> {
     assert_ne!(math_format_decimal_f128(&l3_val), "");
     Ok(())
 }
+
+/// Exercises `meta_display_of_codepage` and `meta_national_of_codepage` across BE/LE byte orders and error paths.
+#[test]
+fn meta_display_and_national_codepage_variants_and_errors() -> Result<()> {
+    use coblang_common::CodepageId;
+    use coblang_diag::UnmappedCodepagePolicy;
+    use coblang_intrinsics::meta_unicode::{
+        NationalByteOrder, meta_display_of_codepage, meta_national_of_codepage,
+    };
+
+    let nat_big = meta_national_of_codepage(
+        &[0xC1, 0xC2],
+        CodepageId::Ibm037,
+        NationalByteOrder::BigEndian,
+        UnmappedCodepagePolicy::StrictError,
+    )?;
+    assert_eq!(nat_big, vec![0x00, b'A', 0x00, b'B']);
+
+    let disp_big = meta_display_of_codepage(
+        &nat_big,
+        NationalByteOrder::BigEndian,
+        CodepageId::Ibm037,
+        UnmappedCodepagePolicy::StrictError,
+    )?;
+    assert_eq!(disp_big, vec![0xC1, 0xC2]);
+
+    let nat_little = meta_national_of_codepage(
+        &[0x80],
+        CodepageId::Windows1252,
+        NationalByteOrder::LittleEndian,
+        UnmappedCodepagePolicy::StrictError,
+    )?;
+    assert_eq!(nat_little, vec![0xAC, 0x20]);
+
+    let disp_little = meta_display_of_codepage(
+        &nat_little,
+        NationalByteOrder::LittleEndian,
+        CodepageId::Windows1252,
+        UnmappedCodepagePolicy::StrictError,
+    )?;
+    assert_eq!(disp_little, vec![0x80]);
+
+    assert!(
+        meta_display_of_codepage(
+            &[0x00],
+            NationalByteOrder::BigEndian,
+            CodepageId::Utf8,
+            UnmappedCodepagePolicy::StrictError,
+        )
+        .is_err()
+    );
+    assert!(
+        meta_national_of_codepage(
+            &[0x81],
+            CodepageId::Windows1252,
+            NationalByteOrder::LittleEndian,
+            UnmappedCodepagePolicy::StrictError,
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+/// Covers ASCII fast paths in `str_upper_case` / `str_lower_case`, `FindStringMode::LastOccurrence`,
+/// and `CaseSensitivity::InsensitiveEbcdic` folding across all three EBCDIC letter bands.
+#[test]
+fn strings_ascii_case_last_occurrence_and_ebcdic_insensitive_branches() -> Result<()> {
+    use coblang_intrinsics::strings::{
+        CaseSensitivity, FindStringMode, FindStringSpec, str_find_string, str_lower_case,
+        str_upper_case,
+    };
+
+    assert_eq!(str_upper_case(b"hello-123"), b"HELLO-123");
+    assert_eq!(str_lower_case(b"HELLO-123"), b"hello-123");
+
+    assert_eq!(
+        str_find_string(
+            b"AB--AB",
+            b"AB",
+            FindStringSpec {
+                mode: FindStringMode::LastOccurrence(2),
+                case_mode: CaseSensitivity::Sensitive,
+                after_pos: 0,
+            }
+        )?,
+        1
+    );
+    assert_eq!(
+        str_find_string(
+            b"ABAB",
+            b"AB",
+            FindStringSpec {
+                mode: FindStringMode::LastOccurrence(3),
+                case_mode: CaseSensitivity::Sensitive,
+                after_pos: 0,
+            }
+        )?,
+        0
+    );
+    assert_eq!(
+        str_find_string(
+            b"XXABAB",
+            b"AB",
+            FindStringSpec {
+                mode: FindStringMode::LastOccurrence(3),
+                case_mode: CaseSensitivity::Sensitive,
+                after_pos: 2,
+            }
+        )?,
+        0
+    );
+
+    let ebcdic_subj = [0x40_u8, 0x8A, 0x9A, 0x81, 0x91, 0xA2];
+    let ebcdic_pat = [0xC1_u8, 0xD1, 0xE2];
+    assert_eq!(
+        str_find_string(
+            &ebcdic_subj,
+            &ebcdic_pat,
+            FindStringSpec {
+                mode: FindStringMode::First,
+                case_mode: CaseSensitivity::InsensitiveEbcdic,
+                after_pos: 0,
+            }
+        )?,
+        4
+    );
+    assert_eq!(
+        str_find_string(
+            &ebcdic_subj,
+            &[0xE2],
+            FindStringSpec {
+                mode: FindStringMode::AnyChar,
+                case_mode: CaseSensitivity::InsensitiveEbcdic,
+                after_pos: 0,
+            }
+        )?,
+        6
+    );
+    Ok(())
+}

@@ -809,6 +809,64 @@ impl PromptSpec {
     }
 }
 
+/// Unpacks an ACUCOBOL / Micro Focus / `GnuCOBOL` combined `COLOR` integer bitmask into
+/// `(foreground_color, background_color, extra_attr_flags)`.
+///
+/// Bit layout (`COB_SCREEN_COLOR` / ACUCOBOL convention):
+/// - `bits 0..4` (`1..=16`): 1-based foreground color (`1..=8` standard `0..=7`, `9..=16` high-intensity `0..=7` + `HIGHLIGHT`).
+/// - `bits 5..9` (`1..=16`, i.e. `32 * n`): 1-based background color (`1..=8` -> `0..=7`).
+/// - `1024`: `REVERSE-VIDEO`, `2048`: `LOWLIGHT`, `4096`: `HIGHLIGHT`, `8192`: `UNDERLINE`, `16384`: `BLINK`, `32768`: `BLANK SCREEN`.
+///
+/// # Arguments
+///
+/// * `raw` - Combined `COLOR` integer value.
+#[must_use]
+pub fn unpack_combined_color_bitmask(
+    raw: u32,
+) -> (Option<ScreenColor>, Option<ScreenColor>, ScreenAttrFlags) {
+    let mut bits = 0_u32;
+    let fg_1based = (raw & 0x1F) as u8;
+    let fg = if fg_1based >= 1 {
+        ScreenColor::from_extended_code(fg_1based - 1)
+            .ok()
+            .map(|(col, intensity)| {
+                if intensity == ColorIntensity::High {
+                    bits |= ScreenAttrFlags::HIGHLIGHT.bits();
+                }
+                col
+            })
+    } else {
+        None
+    };
+    let bg_1based = ((raw >> 5) & 0x1F) as u8;
+    let bg = if bg_1based >= 1 {
+        ScreenColor::from_extended_code(bg_1based - 1)
+            .ok()
+            .map(|(col, _)| col)
+    } else {
+        None
+    };
+    if (raw & 1024) != 0 {
+        bits |= ScreenAttrFlags::REVERSE_VIDEO.bits();
+    }
+    if (raw & 2048) != 0 {
+        bits |= ScreenAttrFlags::LOWLIGHT.bits();
+    }
+    if (raw & 4096) != 0 {
+        bits |= ScreenAttrFlags::HIGHLIGHT.bits();
+    }
+    if (raw & 8192) != 0 {
+        bits |= ScreenAttrFlags::UNDERLINE.bits();
+    }
+    if (raw & 16384) != 0 {
+        bits |= ScreenAttrFlags::BLINK.bits();
+    }
+    if (raw & 32768) != 0 {
+        bits |= ScreenAttrFlags::BLANK_SCREEN.bits();
+    }
+    (fg, bg, ScreenAttrFlags::from_bits_retain(bits))
+}
+
 /// Resolved visual styling for a single terminal character cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct CellStyle {
@@ -1106,6 +1164,13 @@ pub enum KeyEvent {
     PageDown,
     /// Numbered function key `F1`..=`F64`.
     Function(u8),
+    /// Mouse click, release, motion, or wheel event (`COB_MOUSE_FLAGS` / SGR-1006 / X10).
+    Mouse {
+        /// 1-based `(row, col)` pointer coordinate (`SPECIAL-NAMES. CURSOR IS ...`).
+        position: CursorPosition,
+        /// `GnuCOBOL`-compatible mouse `CRT STATUS` code (`2040`..`2081`).
+        status: CrtStatusCode,
+    },
     /// Input timeout expiration (`ACCEPT ... TIME-OUT`).
     Timeout,
     /// End-of-file on input stream.
@@ -1135,6 +1200,7 @@ impl KeyEvent {
             Self::Function(n) => {
                 CrtStatusCode::function_key(n).unwrap_or(CrtStatusCode::SCREEN_ERROR)
             }
+            Self::Mouse { status, .. } => status,
             Self::Timeout => CrtStatusCode::TIMEOUT,
             Self::Eof => CrtStatusCode::INPUT_EOF,
         }

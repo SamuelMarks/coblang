@@ -36,6 +36,12 @@ const PROC_HELPER_PREFIX: &str = "__cobol_proc_";
 /// Prefix shared by `ALTER` slot globals (`__cobol_alter_<prog>_<pid>`).
 const ALTER_GLOBAL_PREFIX: &str = "__cobol_alter_";
 
+/// Prefix shared by `OS/VS` continuation-slot globals (`__cobol_pfm_slots_<prog>`).
+const OSVS_SLOTS_GLOBAL_PREFIX: &str = "__cobol_pfm_slots_";
+
+/// Maximum paragraph count in a promoted `PERFORM start THRU end` range (`Phase G8`).
+const MAX_PROMOTED_THRU_PARAS: i64 = 16;
+
 /// Summary of static single-exit paragraphs verified safe for direct `func.call` promotion.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PromotablePerformPlan {
@@ -43,6 +49,8 @@ pub struct PromotablePerformPlan {
     promotable: BTreeSet<(String, u32)>,
     /// Subset of `promotable` paragraphs verified to be loop-free inline-SSA leaf functions (`willreturn`).
     leaf_willreturn: BTreeSet<(String, u32)>,
+    /// Set of program symbols configured with `-fperform-osvs` (`PerformContinuationSlot`).
+    osvs_slot_programs: BTreeSet<String>,
 }
 
 impl PromotablePerformPlan {
@@ -69,6 +77,16 @@ impl PromotablePerformPlan {
             .contains(&(String::from(prog_sym), pid))
     }
 
+    /// Returns `true` if `prog_sym` uses OS/VS per-paragraph continuation slots (`-fperform-osvs`).
+    ///
+    /// # Arguments
+    ///
+    /// * `prog_sym` - Canonical mangled owning program symbol.
+    #[must_use]
+    pub fn uses_osvs_slots(&self, prog_sym: &str) -> bool {
+        self.osvs_slot_programs.contains(prog_sym)
+    }
+
     /// Returns the number of static single-exit paragraphs discovered in the module.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -85,11 +103,13 @@ impl PromotablePerformPlan {
 /// Local structural summary of a single `@__cobol_proc_<prog>_<pid>` body before transitive closure.
 #[derive(Debug, Default)]
 struct LocalParaSummary {
-    /// `true` when the paragraph contains `GO TO`, `ALTER`, `EXIT SECTION`, or non-single `PERFORM`.
+    /// `true` when the paragraph contains `GO TO`, `ALTER`, `EXIT SECTION`, or unbounded `PERFORM`.
     locally_disqualified: bool,
+    /// `true` when the paragraph contains a multi-paragraph `PERFORM start THRU end` (`start < end`).
+    has_multi_para_perform: bool,
     /// `true` when the paragraph contains loops, external/runtime calls, or `STOP RUN` preventing leaf `willreturn`.
     has_non_leaf_op: bool,
-    /// Intra-program single-paragraph `PERFORM` callees referenced inside this paragraph.
+    /// Intra-program paragraph `PERFORM` callees referenced inside this paragraph.
     callees: BTreeSet<u32>,
 }
 
@@ -101,6 +121,7 @@ struct LocalParaSummary {
 #[must_use]
 pub fn analyze_promotable_performs(module: &Module<'_>) -> PromotablePerformPlan {
     let mut altered_slots: BTreeSet<(String, u32)> = BTreeSet::new();
+    let mut osvs_slot_programs: BTreeSet<String> = BTreeSet::new();
     let mut local_paras: BTreeMap<(String, u32), LocalParaSummary> = BTreeMap::new();
 
     let mut cur = module.body().first_operation();
@@ -110,6 +131,8 @@ pub fn analyze_promotable_performs(module: &Module<'_>) -> PromotablePerformPlan
         if name_id.as_string_ref().as_str().unwrap_or("") == CobolOpKind::Storage.op_name() {
             if let Some(pair) = parse_prog_and_pid(&sym, ALTER_GLOBAL_PREFIX) {
                 let _ = altered_slots.insert(pair);
+            } else if let Some(prog) = sym.strip_prefix(OSVS_SLOTS_GLOBAL_PREFIX) {
+                let _ = osvs_slot_programs.insert(String::from(prog));
             }
         } else if let Some((prog_sym, pid)) = parse_prog_and_pid(&sym, PROC_HELPER_PREFIX) {
             let mut summary = LocalParaSummary::default();
@@ -123,7 +146,15 @@ pub fn analyze_promotable_performs(module: &Module<'_>) -> PromotablePerformPlan
     let mut leaf_willreturn = BTreeSet::new();
     for (prog_sym, pid) in local_paras.keys() {
         let mut visiting = BTreeSet::new();
-        if is_para_transitively_safe(prog_sym, *pid, &local_paras, &altered_slots, &mut visiting) {
+        let is_osvs = osvs_slot_programs.contains(prog_sym);
+        if is_para_transitively_safe(
+            prog_sym,
+            *pid,
+            is_osvs,
+            &local_paras,
+            &altered_slots,
+            &mut visiting,
+        ) {
             let key = (prog_sym.clone(), *pid);
             if local_paras
                 .get(&key)
@@ -138,6 +169,7 @@ pub fn analyze_promotable_performs(module: &Module<'_>) -> PromotablePerformPlan
     PromotablePerformPlan {
         promotable,
         leaf_willreturn,
+        osvs_slot_programs,
     }
 }
 
@@ -199,18 +231,41 @@ pub(crate) fn is_tail_perform_attr(op: OperationRef<'_, '_>) -> bool {
     read_op_str_attr(op, "tail_perform") == "true"
 }
 
-/// Emits a structured `func.call @__cobol_proc_<prog>_<pid>() : () -> i32` + `GOBACK` propagation
-/// (or direct `func.return %ret : i32` when `is_tail` inside a `__cobol_proc_*` helper so LLVM's
-/// WebAssembly `+tail-call` backend emits `return_call`) for a promoted `cobol.perform_range`.
+/// Emits one or more structured `func.call @__cobol_proc_<prog>_<pid>() : () -> i32` calls + `GOBACK`
+/// propagation (or direct `func.return %ret : i32` on the final callee when `is_tail`) for a promoted
+/// single-paragraph or bounded `PERFORM ... THRU` range (`Phase G8`).
 ///
 /// # Arguments
 ///
-/// * `callee_sym` - Promoted paragraph helper symbol (`"__cobol_proc_<prog>_<pid>"`).
+/// * `callee_csv` - Comma-separated promoted paragraph helper symbols (`"__cobol_proc_<prog>_<pid>,..."`).
+/// * `is_tail` - Whether the final call is in tail position of an enclosing `__cobol_proc_*` helper.
+/// * `cursor` - Active [`FnCursor`].
+/// * `rw` - Module [`LlvmRewriteState`].
+/// * `loc` - Source [`Location`].
+pub(crate) fn emit_promoted_perform_func_call<'ctx>(
+    callee_csv: &str,
+    is_tail: bool,
+    cursor: &mut FnCursor<'_, 'ctx>,
+    rw: &LlvmRewriteState<'ctx>,
+    loc: Location<'ctx>,
+) {
+    let callees: Vec<&str> = callee_csv.split(',').filter(|s| !s.is_empty()).collect();
+    for (idx, &callee_sym) in callees.iter().enumerate() {
+        let step_is_tail = is_tail && idx + 1 == callees.len();
+        emit_single_promoted_callee_call(callee_sym, step_is_tail, cursor, rw, loc);
+    }
+}
+
+/// Emits one `func.call @<callee_sym>() : () -> i32` and branches to `exit_block` on `GOBACK` (`ret != 0`).
+///
+/// # Arguments
+///
+/// * `callee_sym` - Single promoted paragraph helper symbol.
 /// * `is_tail` - Whether this call is in tail position of an enclosing `__cobol_proc_*` helper.
 /// * `cursor` - Active [`FnCursor`].
 /// * `rw` - Module [`LlvmRewriteState`].
 /// * `loc` - Source [`Location`].
-pub(crate) fn emit_promoted_perform_func_call<'a, 'ctx>(
+fn emit_single_promoted_callee_call<'a, 'ctx>(
     callee_sym: &str,
     is_tail: bool,
     cursor: &mut FnCursor<'a, 'ctx>,
@@ -413,7 +468,8 @@ fn rewrite_block_performs<'a, 'ctx>(
     }
 }
 
-/// Returns `Some("__cobol_proc_<prog>_<pid>")` if `op` is a promotable single-paragraph `PERFORM`.
+/// Returns comma-joined `"__cobol_proc_<prog>_<pid>"` symbol(s) if `op` is a promotable single-paragraph
+/// or bounded static single-exit `PERFORM ... THRU` range (`Phase G8`).
 ///
 /// # Arguments
 ///
@@ -430,14 +486,22 @@ fn promotable_callee_for_op(
     }
     let start = read_op_int_attr(op, "start_proc")?;
     let end = read_op_int_attr(op, "end_proc")?;
-    if start < 0 || start != end {
+    if start < 0 || end < start || (end - start) >= MAX_PROMOTED_THRU_PARAS {
         return None;
     }
-    let pid = u32::try_from(start).ok()?;
-    if !plan.is_promotable(owning_prog, pid) {
+    if start < end && plan.uses_osvs_slots(owning_prog) {
         return None;
     }
-    Some(format!("{PROC_HELPER_PREFIX}{owning_prog}_{pid}"))
+    let start_pid = u32::try_from(start).ok()?;
+    let end_pid = u32::try_from(end).ok()?;
+    let mut syms = Vec::with_capacity(usize::try_from(end_pid - start_pid + 1).unwrap_or(1));
+    for pid in start_pid..=end_pid {
+        if !plan.is_promotable(owning_prog, pid) {
+            return None;
+        }
+        syms.push(format!("{PROC_HELPER_PREFIX}{owning_prog}_{pid}"));
+    }
+    Some(syms.join(","))
 }
 
 /// Extracts `(prog_sym, pid)` from `<prefix><prog_sym>_<pid>` (rejecting `_entry` and `m11_` stubs).
@@ -525,10 +589,17 @@ fn record_nested_perform(op: OperationRef<'_, '_>, summary: &mut LocalParaSummar
     }
     let s = read_op_int_attr(op, "start_proc").unwrap_or(-1);
     let e = read_op_int_attr(op, "end_proc").unwrap_or(-1);
-    if let Ok(pid) =
-        u32::try_from(s).and_then(|p| if s == e { Ok(p) } else { u32::try_from(-1_i32) })
+    if s >= 0
+        && e >= s
+        && (e - s) < MAX_PROMOTED_THRU_PARAS
+        && let (Ok(sp), Ok(ep)) = (u32::try_from(s), u32::try_from(e))
     {
-        let _ = summary.callees.insert(pid);
+        if sp < ep {
+            summary.has_multi_para_perform = true;
+        }
+        for pid in sp..=ep {
+            let _ = summary.callees.insert(pid);
+        }
     } else {
         summary.locally_disqualified = true;
     }
@@ -540,12 +611,14 @@ fn record_nested_perform(op: OperationRef<'_, '_>, summary: &mut LocalParaSummar
 ///
 /// * `prog_sym` - Owning program symbol.
 /// * `pid` - Candidate paragraph ID.
+/// * `is_osvs` - Whether `prog_sym` uses OS/VS per-paragraph continuation slots.
 /// * `local_paras` - Local paragraph summaries across the module.
 /// * `altered_slots` - Set of `(prog_sym, pid)` pairs bearing `@__cobol_alter_*` globals.
 /// * `visiting` - Active DFS stack used to reject direct or mutual paragraph recursion.
 fn is_para_transitively_safe(
     prog_sym: &str,
     pid: u32,
+    is_osvs: bool,
     local_paras: &BTreeMap<(String, u32), LocalParaSummary>,
     altered_slots: &BTreeSet<(String, u32)>,
     visiting: &mut BTreeSet<u32>,
@@ -555,11 +628,12 @@ fn is_para_transitively_safe(
         return false;
     }
     let safe = local_paras.get(&key).is_some_and(|summary| {
-        !summary.locally_disqualified
+        !(summary.locally_disqualified || (is_osvs && summary.has_multi_para_perform))
             && summary.callees.iter().all(|&callee_pid| {
                 is_para_transitively_safe(
                     prog_sym,
                     callee_pid,
+                    is_osvs,
                     local_paras,
                     altered_slots,
                     visiting,

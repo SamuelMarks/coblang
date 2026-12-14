@@ -10,17 +10,17 @@ use crate::ast::proc_div::{
     AllocateInitClause, AllocateTargetUnit, BoundSide, CloseDispositionSpec, CorrespondingMode,
     DeclarativeSection, DeleteKind, DivideOrientation, DuplicateMatchMode, EvaluateObject,
     EvaluateSubject, EvaluateWhenBranch, EventHandlers, ExhibitChangedMode, ExhibitNamedMode,
-    ExitKind, Expr, InitializeFillerMode, InitializeValueMode, InspectBound, InspectOperation,
-    InspectQualifier, JsonBoolClause, JsonDetailPresence, LocaleDefaultKind, LocaleSourceAst,
-    MarkupNameClause, MarkupNameTarget, MarkupSuppressClause, MarkupSuppressCond,
+    ExitKind, Expr, FileRetryPhrase, InitializeFillerMode, InitializeValueMode, InspectBound,
+    InspectOperation, InspectQualifier, JsonBoolClause, JsonDetailPresence, LocaleDefaultKind,
+    LocaleSourceAst, MarkupNameClause, MarkupNameTarget, MarkupSuppressClause, MarkupSuppressCond,
     MarkupSuppressGenericKind, MarkupSuppressNodeKind, MarkupSuppressSubject, NegationMode,
     OpenMode, OpenOptionSpec, Paragraph, ParamOptionality, PassingMode, PerformControl,
     PerformTestPosition, PerformVaryingClause, ProcedureDivision, ProcedureHeader,
-    ProcedureSection, QualifiedName, ReadDirection, ReadLockSpec, RoundedTarget, RoundingSpec,
-    SearchMode, Sentence, SetAction, SizeErrorHandlers, StartPositionSpec, StepDirection, Stmt,
-    StopKind, StringSourceGroup, TruthValue, UnstringDelimiter, UnstringTarget, UseClause,
-    UsingParam, WriteHandlerKind, WriteTargetMode, XmlAttrPresence, XmlDeclPresence,
-    XmlNationalReturn, XmlNodeTypeClause, XmlTypeClause,
+    ProcedureSection, QualifiedName, ReadDirection, ReadLockSpec, RewriteLockSpec, RoundedTarget,
+    RoundingSpec, SearchMode, Sentence, SetAction, SizeErrorHandlers, StartPositionSpec,
+    StepDirection, Stmt, StopKind, StringSourceGroup, TruthValue, UnstringDelimiter,
+    UnstringTarget, UseClause, UsingParam, WriteHandlerKind, WriteTargetMode, XmlAttrPresence,
+    XmlDeclPresence, XmlNationalReturn, XmlNodeTypeClause, XmlTypeClause, XmlValidatingTargetKind,
 };
 use crate::ast::proc_div::{DataRef, DataRefModifier};
 use crate::parser::Parser;
@@ -675,7 +675,7 @@ impl Parser<'_> {
             "MOVE" => self.parse_move_stmt(start)?,
             "MULTIPLY" => self.parse_multiply_stmt(start)?,
             "NOTE" if self.is_note_verb_enabled() => self.parse_note_stmt(start),
-            "OPEN" => self.parse_open_stmt(start),
+            "OPEN" => self.parse_open_stmt(start)?,
             "PERFORM" => self.parse_perform_stmt(start)?,
             "PURGE" => self.parse_comm_purge_stmt(start)?,
             "RAISE" => self.parse_raise_stmt(start)?,
@@ -807,10 +807,12 @@ impl Parser<'_> {
     ) -> Option<Stmt> {
         match self.kw_str(verb_sym) {
             "COMMIT" => {
+                self.check_era_feature("transaction-statement", "COMMIT", start);
                 self.advance();
                 Some(Stmt::Commit { span: start })
             }
             "ROLLBACK" => {
+                self.check_era_feature("transaction-statement", "ROLLBACK", start);
                 self.advance();
                 Some(Stmt::Rollback { span: start })
             }
@@ -980,7 +982,7 @@ impl Parser<'_> {
             Vec::new()
         };
         let size_error = self.parse_size_error_handlers("END-ADD")?;
-        let _ = self.consume_word("END-ADD");
+        let _ = self.consume_scope_terminator("END-ADD");
         if let Some((h_sym, h_sp)) = self
             .first_handle_in_exprs(&operands)
             .or_else(|| self.first_handle_in_rounded_targets(&to_targets))
@@ -1018,6 +1020,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_allocate_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.check_era_feature("allocate-statement", "ALLOCATE", start);
         self.advance();
         let target = self.parse_expr()?;
         let unit = if self.consume_word("CHARACTERS") {
@@ -1091,6 +1094,7 @@ impl Parser<'_> {
     fn parse_call_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         use crate::parser::stmt_diag::ConvSite;
 
+        self.check_era_feature("call-statement", "CALL", start);
         self.advance();
         if self.at_word_pair("IN", "THREAD")
             || (self.is_acu_thread_enabled() && self.at_word("THREAD"))
@@ -1156,33 +1160,9 @@ impl Parser<'_> {
         self.skip_separators();
         let handlers = self.parse_call_handlers()?;
         if !handlers.on_event.is_empty() {
-            if leading == crate::parser::stmt_diag::LeadingConvPresence::Static {
-                self.sink.emit(coblang_diag::Diagnostic::warning(
-                    coblang_diag::DiagnosticCode::W0006GeneralWarning,
-                    coblang_diag::WarningGroup::Others,
-                    Some(start),
-                    String::from("ON EXCEPTION ignored because of STATIC CALL"),
-                ));
-            } else if leading == crate::parser::stmt_diag::LeadingConvPresence::Absent
-                && self
-                    .word_directives
-                    .call_conv_directives
-                    .iter()
-                    .rev()
-                    .find(|(off, _)| *off <= start.start.as_u32())
-                    .is_some_and(|(_, k)| {
-                        *k == crate::parser::word_directives::CallConvDirectiveKind::Static
-                    })
-            {
-                self.sink.emit(coblang_diag::Diagnostic::warning(
-                    coblang_diag::DiagnosticCode::W0006GeneralWarning,
-                    coblang_diag::WarningGroup::Others,
-                    Some(start),
-                    String::from("STATIC CALL convention ignored because of ON EXCEPTION"),
-                ));
-            }
+            self.emit_call_static_on_exception_warning(leading, start);
         }
-        let _ = self.consume_word("END-CALL");
+        let _ = self.consume_scope_terminator("END-CALL");
         Ok(Stmt::Call {
             callee,
             args,
@@ -1190,6 +1170,44 @@ impl Parser<'_> {
             handlers,
             span: start.merge(self.current_span()),
         })
+    }
+
+    /// Emits `STATIC CALL` vs `ON EXCEPTION` conflict warnings on `CALL` statements.
+    ///
+    /// # Arguments
+    ///
+    /// * `leading` - Parsed leading `STATIC`/`DYNAMIC` call convention on `CALL`.
+    /// * `start` - Opening span of the `CALL` statement.
+    fn emit_call_static_on_exception_warning(
+        &mut self,
+        leading: crate::parser::stmt_diag::LeadingConvPresence,
+        start: SourceSpan,
+    ) {
+        if leading == crate::parser::stmt_diag::LeadingConvPresence::Static {
+            self.sink.emit(coblang_diag::Diagnostic::warning(
+                coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                coblang_diag::WarningGroup::Others,
+                Some(start),
+                String::from("ON EXCEPTION ignored because of STATIC CALL"),
+            ));
+        } else if leading == crate::parser::stmt_diag::LeadingConvPresence::Absent
+            && self
+                .word_directives
+                .call_conv_directives
+                .iter()
+                .rev()
+                .find(|(off, _)| *off <= start.start.as_u32())
+                .is_some_and(|(_, k)| {
+                    *k == crate::parser::word_directives::CallConvDirectiveKind::Static
+                })
+        {
+            self.sink.emit(coblang_diag::Diagnostic::warning(
+                coblang_diag::DiagnosticCode::W0006GeneralWarning,
+                coblang_diag::WarningGroup::Others,
+                Some(start),
+                String::from("STATIC CALL convention ignored because of ON EXCEPTION"),
+            ));
+        }
     }
 
     /// Parses `CANCEL target ...`.
@@ -1306,7 +1324,7 @@ impl Parser<'_> {
         }
         let expr = self.parse_expr()?;
         let size_error = self.parse_size_error_handlers("END-COMPUTE")?;
-        let _ = self.consume_word("END-COMPUTE");
+        let _ = self.consume_scope_terminator("END-COMPUTE");
         if let Some((h_sym, h_sp)) = self
             .first_handle_in_rounded_targets(&targets)
             .or_else(|| self.first_handle_in_expr(&expr))
@@ -1340,15 +1358,15 @@ impl Parser<'_> {
         let after_seconds = if self.consume_word("AFTER") {
             let e = self.parse_expr()?;
             let _ = self.consume_any_word(&["SECONDS", "SECOND"]);
-            if self.dialect.base_dialect == coblang_common::Dialect::Cobol2014
-                && !self.is_explicitly_relaxed()
-            {
+            let non_conform = self.dialect.base_dialect == coblang_common::Dialect::Cobol2014
+                || self.dialect.feature_rules.get("continue-after").copied()
+                    == Some(coblang_diag::FeatureDisposition::Unconformable);
+            if non_conform && !self.is_explicitly_relaxed() {
+                let lbl = self.dialect.base_dialect.display_label();
                 self.sink.emit(coblang_diag::Diagnostic::error(
                     coblang_diag::DiagnosticCode::E0009DialectUnconformable,
                     Some(after_sp),
-                    String::from(
-                        "AFTER phrase in CONTINUE statement does not conform to COBOL 2014",
-                    ),
+                    format!("AFTER phrase in CONTINUE statement does not conform to {lbl}"),
                 ));
                 None
             } else {
@@ -1428,9 +1446,27 @@ impl Parser<'_> {
         } else if let Some((f, _, _)) = self.eat_word() {
             files.push(f);
             let _ = self.consume_word("RECORD");
+            while !self.at_clause_boundary(&["INVALID", "ON", "EXCEPTION", "NOT", "END-DELETE"]) {
+                if self.consume_word("RETRY") {
+                    let _ = self.parse_retry_phrase(&[
+                        "WITH",
+                        "NO",
+                        "LOCK",
+                        "INVALID",
+                        "ON",
+                        "EXCEPTION",
+                        "NOT",
+                        "END-DELETE",
+                    ])?;
+                } else if self.consume_any_word(&["WITH", "NO", "LOCK"]) {
+                    // Consume optional DELETE lock modifiers.
+                } else {
+                    break;
+                }
+            }
         }
         let handlers = self.parse_invalid_key_or_exception_handlers("END-DELETE")?;
-        let _ = self.consume_word("END-DELETE");
+        let _ = self.consume_scope_terminator("END-DELETE");
         Ok(Stmt::Delete {
             files,
             kind,
@@ -1490,7 +1526,7 @@ impl Parser<'_> {
             None
         };
         let size_error = self.parse_size_error_handlers("END-DIVIDE")?;
-        let _ = self.consume_word("END-DIVIDE");
+        let _ = self.consume_scope_terminator("END-DIVIDE");
         Ok(Stmt::Divide {
             orientation,
             lhs,
@@ -1706,7 +1742,7 @@ impl Parser<'_> {
             branches.push(EvaluateWhenBranch { alternatives, body });
         }
 
-        let _ = self.consume_word("END-EVALUATE");
+        let _ = self.consume_scope_terminator("END-EVALUATE");
         Ok(Stmt::Evaluate {
             subjects,
             branches,
@@ -2039,6 +2075,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_free_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.check_era_feature("allocate-statement", "FREE", start);
         self.advance();
         let mut targets = Vec::new();
         while !self.at_clause_boundary(&[]) {
@@ -2192,7 +2229,7 @@ impl Parser<'_> {
         } else {
             Vec::new()
         };
-        let _ = self.consume_word("END-IF");
+        let _ = self.consume_scope_terminator("END-IF");
         Ok(Stmt::If {
             condition,
             then_body,
@@ -2676,6 +2713,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_json_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.check_era_feature("json-statement", "JSON", start);
         self.advance();
         if self.consume_word("GENERATE") {
             let destination = self.parse_data_ref()?;
@@ -2944,7 +2982,7 @@ impl Parser<'_> {
             Vec::new()
         };
         let size_error = self.parse_size_error_handlers("END-MULTIPLY")?;
-        let _ = self.consume_word("END-MULTIPLY");
+        let _ = self.consume_scope_terminator("END-MULTIPLY");
         Ok(Stmt::Multiply {
             lhs,
             rhs,
@@ -2960,53 +2998,71 @@ impl Parser<'_> {
     /// # Arguments
     ///
     /// * `start` - Opening span of the `OPEN` verb.
-    fn parse_open_stmt(&mut self, start: SourceSpan) -> Stmt {
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
+    fn parse_open_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
         self.advance();
         let mut entries = Vec::new();
         let mut options = Vec::new();
+        let mut retries = Vec::new();
         let mut mode = OpenMode::Input;
         let mut sticky_opt = OpenOptionSpec::Standard;
+        let mut sticky_retry = FileRetryPhrase::None;
         while !self.at_clause_boundary(&[]) {
             if self.consume_word("EXCLUSIVE") {
                 sticky_opt = OpenOptionSpec::SharingNoOther;
             } else if self.consume_word("SHARING") {
                 sticky_opt = self.parse_sharing_phrase_option();
+            } else if self.consume_word("RETRY") {
+                sticky_retry =
+                    self.parse_retry_phrase(&["INPUT", "OUTPUT", "I-O", "EXTEND", "SHARING"])?;
             } else if self.consume_word("INPUT") {
                 if !entries.is_empty() {
                     sticky_opt = OpenOptionSpec::Standard;
+                    sticky_retry = FileRetryPhrase::None;
                 }
                 mode = OpenMode::Input;
             } else if self.consume_word("OUTPUT") {
                 if !entries.is_empty() {
                     sticky_opt = OpenOptionSpec::Standard;
+                    sticky_retry = FileRetryPhrase::None;
                 }
                 mode = OpenMode::Output;
             } else if self.consume_word("I-O") {
                 if !entries.is_empty() {
                     sticky_opt = OpenOptionSpec::Standard;
+                    sticky_retry = FileRetryPhrase::None;
                 }
                 mode = OpenMode::Io;
             } else if self.consume_word("EXTEND") {
                 if !entries.is_empty() {
                     sticky_opt = OpenOptionSpec::Standard;
+                    sticky_retry = FileRetryPhrase::None;
                 }
                 mode = OpenMode::Extend;
             } else if let Some((f, _, _)) = self.eat_word() {
-                let mut opt = self.parse_open_entry_option();
+                let (mut opt, mut entry_retry) = self.parse_open_entry_option()?;
                 if sticky_opt != OpenOptionSpec::Standard && opt == OpenOptionSpec::Standard {
                     opt = sticky_opt;
                 }
+                if entry_retry == FileRetryPhrase::None && sticky_retry != FileRetryPhrase::None {
+                    entry_retry = sticky_retry.clone();
+                }
                 entries.push((mode, f));
                 options.push(opt);
+                retries.push(entry_retry);
             } else {
                 break;
             }
         }
-        Stmt::Open {
+        Ok(Stmt::Open {
             entries,
             options,
+            retries,
             span: start.merge(self.current_span()),
-        }
+        })
     }
 
     /// Parses `[WITH] {NO OTHER | READ ONLY | ALL OTHER}` immediately following `SHARING`.
@@ -3025,9 +3081,14 @@ impl Parser<'_> {
         }
     }
 
-    /// Parses optional trailing `WITH NO REWIND` / `REVERSED` / `WITH LOCK` / `SHARING ...` / `EXCLUSIVE` on one `OPEN` entry.
-    fn parse_open_entry_option(&mut self) -> OpenOptionSpec {
+    /// Parses optional trailing `WITH NO REWIND` / `REVERSED` / `WITH LOCK` / `SHARING ...` / `RETRY ...` on one `OPEN` entry.
+    ///
+    /// # Errors
+    ///
+    /// Propagates parser step/recursion budget and symbol interning errors.
+    fn parse_open_entry_option(&mut self) -> Result<(OpenOptionSpec, FileRetryPhrase)> {
         let mut opt = OpenOptionSpec::Standard;
+        let mut retry = FileRetryPhrase::None;
         loop {
             let opt_sp = self.current_span();
             if self.consume_word("REVERSED") {
@@ -3036,6 +3097,9 @@ impl Parser<'_> {
                 opt = OpenOptionSpec::SharingNoOther;
             } else if self.consume_word("SHARING") {
                 opt = self.parse_sharing_phrase_option();
+            } else if self.consume_word("RETRY") {
+                retry = self
+                    .parse_retry_phrase(&["INPUT", "OUTPUT", "I-O", "EXTEND", "WITH", "SHARING"])?;
             } else if self.consume_word("ALLOWING") {
                 if self.consume_word("NO") {
                     let _ = self.consume_any_word(&["OTHER", "OTHERS"]);
@@ -3099,7 +3163,33 @@ impl Parser<'_> {
                 break;
             }
         }
-        opt
+        Ok((opt, retry))
+    }
+
+    /// Parses `[FOREVER | [FOR] <expr> [SECOND | SECONDS | TIMES]]` immediately following `RETRY`.
+    ///
+    /// # Arguments
+    ///
+    /// * `stop_words` - Uppercase keywords terminating the `RETRY` clause when no count expression is present.
+    ///
+    /// # Errors
+    ///
+    /// Propagates expression parsing errors.
+    fn parse_retry_phrase(&mut self, stop_words: &[&str]) -> Result<FileRetryPhrase> {
+        if self.consume_word("FOREVER") {
+            return Ok(FileRetryPhrase::Forever);
+        }
+        let _ = self.consume_word("FOR");
+        if self.at_clause_boundary(stop_words) {
+            return Ok(FileRetryPhrase::Forever);
+        }
+        let count = self.parse_expr()?;
+        if self.consume_any_word(&["SECOND", "SECONDS"]) {
+            Ok(FileRetryPhrase::Seconds(count))
+        } else {
+            let _ = self.consume_word("TIMES");
+            Ok(FileRetryPhrase::Times(count))
+        }
     }
 
     /// Parses inline (`PERFORM [control] body END-PERFORM`) and out-of-line (`PERFORM p1 [THRU p2] [control]`) `PERFORM`.
@@ -3123,7 +3213,7 @@ impl Parser<'_> {
             self.inline_perform_depth = self.inline_perform_depth.saturating_sub(1);
             let body = body_res?;
             let end_sp = self.current_span();
-            if self.consume_word("END-PERFORM") {
+            if self.consume_scope_terminator("END-PERFORM") {
                 if body.is_empty() {
                     self.emit_configured_missing_statement(end_sp, "inline PERFORM");
                 }
@@ -3141,7 +3231,7 @@ impl Parser<'_> {
             let (proc_start, thru) = self.parse_proc_range()?;
             let control = self.parse_perform_control()?;
             if self.inline_perform_depth == 0 {
-                let _ = self.consume_word("END-PERFORM");
+                let _ = self.consume_scope_terminator("END-PERFORM");
             }
             Ok(Stmt::PerformOutofLine {
                 start: proc_start,
@@ -3376,6 +3466,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_raise_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.check_era_feature("ec-exception", "RAISE", start);
         self.advance();
         let _ = self.consume_word("EXCEPTION");
         let target = if self.at_clause_boundary(&[]) {
@@ -3416,6 +3507,7 @@ impl Parser<'_> {
         let mut into = None;
         let mut key = None;
         let mut lock_mode = ReadLockSpec::Default;
+        let mut retry = FileRetryPhrase::None;
 
         while !self.at_clause_boundary(&["AT", "END", "INVALID", "NOT", "END-READ"]) {
             if self.consume_word("INTO") {
@@ -3446,18 +3538,12 @@ impl Parser<'_> {
             } else if self.consume_word("ADVANCING") {
                 let _ = self.consume_word("ON");
                 if self.consume_word("LOCK") {
-                    lock_mode = ReadLockSpec::WithLock;
+                    lock_mode = ReadLockSpec::AdvancingOnLock;
                 }
             } else if self.consume_word("RETRY") {
-                if !self.consume_word("FOREVER") {
-                    let _ = self.consume_word("FOR");
-                    if !self.at_clause_boundary(&[
-                        "WITH", "NO", "LOCK", "WAIT", "AT", "END", "INVALID", "NOT", "END-READ",
-                    ]) {
-                        let _ = self.parse_expr()?;
-                        let _ = self.consume_any_word(&["SECOND", "SECONDS", "TIMES"]);
-                    }
-                }
+                retry = self.parse_retry_phrase(&[
+                    "WITH", "NO", "LOCK", "WAIT", "AT", "END", "INVALID", "NOT", "END-READ",
+                ])?;
             } else if self.consume_word("WAIT") {
                 // Consume optional WAIT modifier.
             } else {
@@ -3465,13 +3551,14 @@ impl Parser<'_> {
             }
         }
         let handlers = self.parse_read_or_return_handlers("END-READ")?;
-        let _ = self.consume_word("END-READ");
+        let _ = self.consume_scope_terminator("END-READ");
         Ok(Stmt::Read {
             file,
             direction,
             into,
             key,
             lock_mode,
+            retry,
             handlers,
             span: start.merge(self.current_span()),
         })
@@ -3511,6 +3598,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_resume_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.check_era_feature("ec-exception", "RESUME", start);
         self.advance();
         let _ = self.consume_word("AT");
         let target = if self.consume_word("NEXT") {
@@ -3552,7 +3640,7 @@ impl Parser<'_> {
         self.skip_separators();
         let header_end_span = self.current_span();
         let handlers = self.parse_read_or_return_handlers("END-RETURN")?;
-        let _ = self.consume_word("END-RETURN");
+        let _ = self.consume_scope_terminator("END-RETURN");
         Ok(Stmt::Return {
             sd_file,
             into,
@@ -3584,13 +3672,46 @@ impl Parser<'_> {
         } else {
             None
         };
-        while self.consume_any_word(&["WITH", "NO", "LOCK"]) {}
+        let mut lock_mode = RewriteLockSpec::Default;
+        let mut retry = FileRetryPhrase::None;
+        while !self.at_clause_boundary(&["INVALID", "ON", "EXCEPTION", "NOT", "END-REWRITE"]) {
+            if self.consume_word("RETRY") {
+                retry = self.parse_retry_phrase(&[
+                    "WITH",
+                    "NO",
+                    "LOCK",
+                    "KEPT",
+                    "INVALID",
+                    "ON",
+                    "EXCEPTION",
+                    "NOT",
+                    "END-REWRITE",
+                ])?;
+            } else if self.consume_word("WITH") {
+                if self.consume_word("NO") {
+                    let _ = self.consume_word("LOCK");
+                    lock_mode = RewriteLockSpec::WithNoLock;
+                } else {
+                    let _ = self.consume_word("KEPT");
+                    let _ = self.consume_word("LOCK");
+                    lock_mode = RewriteLockSpec::WithKeptLock;
+                }
+            } else if self.consume_word_pair("NO", "LOCK") {
+                lock_mode = RewriteLockSpec::WithNoLock;
+            } else if self.consume_word("LOCK") {
+                lock_mode = RewriteLockSpec::WithKeptLock;
+            } else {
+                break;
+            }
+        }
         let handlers = self.parse_invalid_key_or_exception_handlers("END-REWRITE")?;
-        let _ = self.consume_word("END-REWRITE");
+        let _ = self.consume_scope_terminator("END-REWRITE");
         Ok(Stmt::Rewrite {
             record,
             target_mode,
             from,
+            lock_mode,
+            retry,
             handlers,
             span: start.merge(self.current_span()),
         })
@@ -4012,7 +4133,7 @@ impl Parser<'_> {
             key_length = Some(self.parse_expr()?);
         }
         let handlers = self.parse_invalid_key_or_exception_handlers("END-START")?;
-        let _ = self.consume_word("END-START");
+        let _ = self.consume_scope_terminator("END-START");
         Ok(Stmt::Start {
             file,
             key_rel,
@@ -4227,7 +4348,7 @@ impl Parser<'_> {
             None
         };
         let handlers = self.parse_event_handlers("OVERFLOW", "END-STRING")?;
-        let _ = self.consume_word("END-STRING");
+        let _ = self.consume_scope_terminator("END-STRING");
         for grp in &groups {
             if let Some((h_sym, h_sp)) = self.first_handle_in_exprs(&grp.sources) {
                 self.emit_handle_not_allowed(h_sym, h_sp);
@@ -4339,7 +4460,7 @@ impl Parser<'_> {
             Vec::new()
         };
         let size_error = self.parse_size_error_handlers("END-SUBTRACT")?;
-        let _ = self.consume_word("END-SUBTRACT");
+        let _ = self.consume_scope_terminator("END-SUBTRACT");
         Ok(Stmt::Subtract {
             mode,
             subtrahends,
@@ -4481,7 +4602,7 @@ impl Parser<'_> {
                 &format!("syntax error, unexpected {kw_owned}"),
             );
             self.skip_malformed_unstring_tail();
-            let _ = self.consume_word("END-UNSTRING");
+            let _ = self.consume_scope_terminator("END-UNSTRING");
             let miss = self.interner.intern("__MISSING_UNSTRING_SRC")?;
             return Ok(Stmt::Unstring {
                 source: DataRef {
@@ -4539,7 +4660,7 @@ impl Parser<'_> {
             }
         }
         let handlers = self.parse_event_handlers("OVERFLOW", "END-UNSTRING")?;
-        let _ = self.consume_word("END-UNSTRING");
+        let _ = self.consume_scope_terminator("END-UNSTRING");
         let end_span = start.merge(self.current_span());
         let unstr = Stmt::Unstring {
             source: source.clone(),
@@ -4750,6 +4871,7 @@ impl Parser<'_> {
     ///
     /// Propagates parser step/recursion budget and symbol interning errors.
     fn parse_validate_stmt(&mut self, start: SourceSpan) -> Result<Stmt> {
+        self.check_era_feature("validate-statement", "VALIDATE", start);
         self.advance();
         let mut targets = Vec::new();
         while !self.at_clause_boundary(&[]) {
@@ -4797,6 +4919,20 @@ impl Parser<'_> {
                 let amt = self.parse_expr()?;
                 let _ = self.consume_any_word(&["LINE", "LINES"]);
                 advancing = Some((side, amt));
+            } else if self.consume_word("RETRY") {
+                let _ = self.parse_retry_phrase(&[
+                    "BEFORE",
+                    "AFTER",
+                    "WITH",
+                    "NO",
+                    "LOCK",
+                    "AT",
+                    "END-OF-PAGE",
+                    "EOP",
+                    "INVALID",
+                    "NOT",
+                    "END-WRITE",
+                ])?;
             } else if self.consume_any_word(&["WITH", "NO", "LOCK"]) {
                 // Consume WRITE locking options.
             } else {
@@ -4804,7 +4940,7 @@ impl Parser<'_> {
             }
         }
         let (handler_kind, handlers) = self.parse_write_handlers()?;
-        let _ = self.consume_word("END-WRITE");
+        let _ = self.consume_scope_terminator("END-WRITE");
         Ok(Stmt::Write {
             record,
             target_mode,
@@ -4939,6 +5075,7 @@ impl Parser<'_> {
         let mut encoding = None;
         let mut returning_national = XmlNationalReturn::Alphanumeric;
         let mut validating = None;
+        let mut validating_kind = XmlValidatingTargetKind::BufferOrMnemonic;
         while !self.at_clause_boundary(&["ON", "EXCEPTION", "NOT", "END-XML"]) {
             if self.consume_word("PROCESSING") {
                 let _ = self.consume_word("PROCEDURE");
@@ -4956,7 +5093,11 @@ impl Parser<'_> {
                 }
             } else if self.consume_word("VALIDATING") {
                 let _ = self.consume_word("WITH");
-                let _ = self.consume_word("FILE");
+                validating_kind = if self.consume_word("FILE") {
+                    XmlValidatingTargetKind::ExplicitFile
+                } else {
+                    XmlValidatingTargetKind::BufferOrMnemonic
+                };
                 validating = Some(self.parse_expr()?);
             } else {
                 self.advance();
@@ -4971,6 +5112,7 @@ impl Parser<'_> {
             encoding,
             returning_national,
             validating,
+            validating_kind,
             processing_proc,
             handlers,
             span: start.merge(self.current_span()),
@@ -6148,7 +6290,7 @@ impl Parser<'_> {
         let body_res = self.parse_stmt_block(&["END-PERFORM"]);
         self.inline_perform_depth = self.inline_perform_depth.saturating_sub(1);
         let body = body_res?;
-        let _ = self.consume_word("END-PERFORM");
+        let _ = self.consume_scope_terminator("END-PERFORM");
         Ok(Stmt::PerformInline {
             control,
             body,
@@ -6276,7 +6418,7 @@ impl Parser<'_> {
             crate::ast::proc_div::CallReturning::Implicit
         };
         let handlers = self.parse_call_handlers()?;
-        let _ = self.consume_word("END-CALL");
+        let _ = self.consume_scope_terminator("END-CALL");
         Ok(Stmt::Call {
             callee,
             args,

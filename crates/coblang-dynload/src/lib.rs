@@ -26,6 +26,7 @@ pub use registry::{
     register_containment_rule_global, register_entry_owner_global, register_in_binary_module,
     resolve_dynamic_module, resolve_dynamic_module_external_only,
     resolve_dynamic_module_for_caller, set_extra_module_search_dirs, with_module_registry,
+    with_module_registry_read,
 };
 
 /// Dynamic linker symbol visibility scope (`RTLD_LOCAL` vs `RTLD_GLOBAL`).
@@ -494,6 +495,13 @@ pub struct LoadedModuleHandle {
 // SAFETY: POSIX guarantees `dlopen` / `dlclose` operate on the process-wide dynamic loader table with internal synchronization.
 unsafe impl Send for LoadedModuleHandle {}
 
+#[expect(
+    unsafe_code,
+    reason = "Shared `&LoadedModuleHandle` references only perform read-only `dlsym` / `GetProcAddress` queries while `Drop` requires `&mut self`."
+)]
+// SAFETY: POSIX `dlsym` and Win32 `GetProcAddress` on a live handle are thread-safe read operations, and unloading requires exclusive ownership (`Drop`).
+unsafe impl Sync for LoadedModuleHandle {}
+
 impl Drop for LoadedModuleHandle {
     /// Releases the underlying dynamic library handle (`dlclose` on Unix, `FreeLibrary` on Windows).
     fn drop(&mut self) {
@@ -643,6 +651,17 @@ impl ResolvedEntrySymbol {
         self
     }
 
+    /// Overrides the [`ResolvedTargetKind`] (`CobolProgram` vs `CompanionC`) on `self`.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - Target classification.
+    #[must_use]
+    pub const fn with_target_kind(mut self, kind: ResolvedTargetKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
     /// Returns `true` when this target is a non-recursive `IS INITIAL` COBOL program.
     #[must_use]
     pub const fn is_nonrec_initial(self) -> bool {
@@ -699,7 +718,7 @@ impl ResolvedEntrySymbol {
     }
 
     /// Invokes a COBOL program (whose parameters are already on `ActiveModuleFrame`) or a companion
-    /// C function passing `args` directly.
+    /// C function passing `args` (`usize` pointer/scalar words) directly.
     ///
     /// # Arguments
     ///
@@ -714,14 +733,38 @@ impl ResolvedEntrySymbol {
     /// When `self` wraps a companion C function, `args` must match its C-ABI signature.
     #[expect(
         unsafe_code,
-        reason = "Forwards companion C dispatch to audited `call_with_args`."
+        reason = "Forwards companion C dispatch to audited `call_cobol_or_c_u64`."
     )]
     pub unsafe fn call_cobol_or_c(self, args: &[usize]) -> Result<i64> {
+        let widened: Vec<u64> = args.iter().map(|&w| w as u64).collect();
+        // SAFETY: Forwarded from caller preconditions.
+        unsafe { self.call_cobol_or_c_u64(&widened) }
+    }
+
+    /// Invokes a COBOL program or companion C function preserving full 64-bit `u64` argument words
+    /// on both 32-bit (`wasm32`) and 64-bit targets.
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - Slice of 64-bit pointer or `BY VALUE` scalar argument words.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::DynamicModuleLoad`] if `self` has no thunk and `args.len() > 6`.
+    ///
+    /// # Safety
+    ///
+    /// When `self` wraps a companion C function, `args` must match its C-ABI signature.
+    #[expect(
+        unsafe_code,
+        reason = "Forwards companion C dispatch to audited `call_with_u64_args`."
+    )]
+    pub unsafe fn call_cobol_or_c_u64(self, args: &[u64]) -> Result<i64> {
         if self.kind == ResolvedTargetKind::CobolProgram && self.thunk.is_none() {
             return Ok(i64::from((self.func)()));
         }
         // SAFETY: Forwarded from caller preconditions for companion C targets.
-        unsafe { self.call_with_args(args) }
+        unsafe { self.call_with_u64_args(args) }
     }
 
     /// Invokes the resolved entrypoint passing `args` (`usize` pointer or `BY VALUE` scalar words).
@@ -743,47 +786,76 @@ impl ResolvedEntrySymbol {
     /// ABI parameter count and word/pointer parameter types must be compatible with `args`.
     #[expect(
         unsafe_code,
-        reason = "Audited C-ABI companion arity dispatch across `0..=6` word/pointer arguments."
+        reason = "Delegates `usize` arguments to audited `call_with_u64_args`."
     )]
     pub unsafe fn call_with_args(self, args: &[usize]) -> Result<i64> {
+        let widened: Vec<u64> = args.iter().map(|&w| w as u64).collect();
+        // SAFETY: Forwarded from caller preconditions.
+        unsafe { self.call_with_u64_args(&widened) }
+    }
+
+    /// Invokes the resolved entrypoint preserving full 64-bit `u64` argument words (`BY VALUE SIZE 8`
+    /// safe on 32-bit `wasm32`).
+    ///
+    /// # Arguments
+    ///
+    /// * `args` - Slice of 64-bit pointer or `BY VALUE` scalar argument words.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::DynamicModuleLoad`] if `self` has no COBOL thunk and `args.len() > 6`.
+    ///
+    /// # Safety
+    ///
+    /// When `self` wraps a raw C companion function without a COBOL thunk, the target C function's
+    /// ABI parameter count and word/pointer parameter types must be compatible with `args`.
+    #[expect(
+        unsafe_code,
+        reason = "Audited C-ABI companion arity dispatch across `0..=6` word/pointer arguments."
+    )]
+    pub unsafe fn call_with_u64_args(self, args: &[u64]) -> Result<i64> {
         if let Some(thunk_fn) = self.thunk {
-            let widened: Vec<u64> = args.iter().map(|&w| w as u64).collect();
-            let word_count = i32::try_from(widened.len()).unwrap_or(i32::MAX);
-            return Ok(thunk_fn(word_count, widened.as_ptr()));
+            let word_count = i32::try_from(args.len()).unwrap_or(i32::MAX);
+            return Ok(thunk_fn(word_count, args.as_ptr()));
         }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Direct unthunked native C register dispatch uses machine word `usize`."
+        )]
+        let narrow: Vec<usize> = args.iter().map(|&w| w as usize).collect();
         let code = self.func as *const ();
-        let ret: isize = match *args {
+        let ret: isize = match narrow.as_slice() {
             [] => {
                 // SAFETY: Caller guarantees 0-arg C-ABI compatibility.
                 let f: RawCFn0 = unsafe { core::mem::transmute(code) };
                 f()
             }
-            [a0] => {
+            &[a0] => {
                 // SAFETY: Caller guarantees 1-arg C-ABI compatibility.
                 let f: RawCFn1 = unsafe { core::mem::transmute(code) };
                 f(a0)
             }
-            [a0, a1] => {
+            &[a0, a1] => {
                 // SAFETY: Caller guarantees 2-arg C-ABI compatibility.
                 let f: RawCFn2 = unsafe { core::mem::transmute(code) };
                 f(a0, a1)
             }
-            [a0, a1, a2] => {
+            &[a0, a1, a2] => {
                 // SAFETY: Caller guarantees 3-arg C-ABI compatibility.
                 let f: RawCFn3 = unsafe { core::mem::transmute(code) };
                 f(a0, a1, a2)
             }
-            [a0, a1, a2, a3] => {
+            &[a0, a1, a2, a3] => {
                 // SAFETY: Caller guarantees 4-arg C-ABI compatibility.
                 let f: RawCFn4 = unsafe { core::mem::transmute(code) };
                 f(a0, a1, a2, a3)
             }
-            [a0, a1, a2, a3, a4] => {
+            &[a0, a1, a2, a3, a4] => {
                 // SAFETY: Caller guarantees 5-arg C-ABI compatibility.
                 let f: RawCFn5 = unsafe { core::mem::transmute(code) };
                 f(a0, a1, a2, a3, a4)
             }
-            [a0, a1, a2, a3, a4, a5] => {
+            &[a0, a1, a2, a3, a4, a5] => {
                 // SAFETY: Caller guarantees 6-arg C-ABI compatibility.
                 let f: RawCFn6 = unsafe { core::mem::transmute(code) };
                 f(a0, a1, a2, a3, a4, a5)
@@ -1304,7 +1376,9 @@ pub fn split_cobol_search_path_list(raw: &str) -> Vec<PathBuf> {
 pub fn candidate_library_filenames(module_name: &str) -> Vec<String> {
     #[cfg(windows)]
     let os = TargetOsFamily::Windows;
-    #[cfg(not(windows))]
+    #[cfg(target_family = "wasm")]
+    let os = TargetOsFamily::Wasi;
+    #[cfg(not(any(windows, target_family = "wasm")))]
     let os = TargetOsFamily::Linux;
     candidate_library_filenames_for_os(module_name, os)
 }
@@ -1410,6 +1484,7 @@ fn is_macho_or_elf_file(path: &Path) -> bool {
         magic,
         [0x7F, b'E', b'L', b'F']
             | [b'M', b'Z', ..]
+            | [0x00, b'a', b's', b'm']
             | [0xCF | 0xCE, 0xFA, 0xED, 0xFE]
             | [0xFE, 0xED, 0xFA, 0xCF | 0xCE]
             | [0xCA, 0xFE, 0xBA, 0xBE]
@@ -1731,10 +1806,15 @@ fn open_shared_object_named(
     #[cfg(target_family = "wasm")]
     {
         let _ = scope;
+        let message = if lib_path.is_file() {
+            format!("entry symbol for `{diag_module_name}` not found in shared object")
+        } else {
+            last_dlerror_message()
+        };
         Err(CoblangError::DynamicModuleLoad {
             module_name: String::from(diag_module_name),
             searched_paths: path_str,
-            message: last_dlerror_message(),
+            message,
         })
     }
 }

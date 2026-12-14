@@ -701,15 +701,36 @@ fn locate_wasi_libc_dir(
     let subdirs = [triple, "wasm32-wasip1", "wasm32-wasi"];
     let mut bases: Vec<PathBuf> = vec![rt_dir.to_path_buf(), rt_dir.join("sysroot")];
     if let Some(exp) = explicit_sysroot {
+        bases.push(exp.join("lib").join("coblang").join(triple).join("sysroot"));
+        bases.push(exp.join("sysroot"));
         bases.push(exp.to_path_buf());
         bases.push(exp.join("share").join("wasi-sysroot"));
     }
-    for var in ["COBLANG_WASM_SYSROOT", "WASI_SDK_PATH"] {
-        if let Some(val) = env_lookup(var).filter(|v| !v.trim().is_empty()) {
+    let coblang_sys_env = env_lookup("COBLANG_WASM_SYSROOT");
+    for val in [&coblang_sys_env, &env_lookup("WASI_SDK_PATH")]
+        .into_iter()
+        .flatten()
+    {
+        if !val.trim().is_empty() {
             let p = PathBuf::from(val.trim());
+            bases.push(p.join("lib").join("coblang").join(triple).join("sysroot"));
+            bases.push(p.join("sysroot"));
             bases.push(p.clone());
             bases.push(p.join("share").join("wasi-sysroot"));
         }
+    }
+    if coblang_sys_env.is_none() {
+        let ws_sys = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/wasm-sysroot"
+        ));
+        bases.push(
+            ws_sys
+                .join("lib")
+                .join("coblang")
+                .join(triple)
+                .join("sysroot"),
+        );
     }
 
     for base in bases {

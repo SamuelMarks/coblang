@@ -9,8 +9,9 @@ pub use m18_m19_hir::*;
 pub use m20_hir::*;
 
 use coblang_common::{
-    ByteOffset, DataItemId, DigitCount, FileConnectorId, LevelNumber, PointerByteWidth,
-    ProcedureId, ProgramUnitId, ReportId, ScaleFactor, ScopeId, SourceSpan, SymbolId,
+    ByteOffset, DataItemId, DigitCount, FileConnectorId, FileLockBatchHint, LevelNumber,
+    PointerByteWidth, ProcedureId, ProgramUnitId, ReportId, ScaleFactor, ScopeId, SourceSpan,
+    SymbolId, TargetEndianness,
 };
 
 /// Elementary bytecode instruction for `PICTURE` formatting and de-editing.
@@ -800,6 +801,8 @@ pub struct HirFileConnector {
     pub alternate_keys: Vec<HirAltKeySpec>,
     /// Connector-level `LOCK MODE`.
     pub lock_mode: HirFileLockMode,
+    /// Batched `LOCK MODE ... WITH MASS-UPDATE` / `WITH BULK-ADDITION` hint.
+    pub lock_batch_hint: FileLockBatchHint,
     /// Optional connector-level `SHARING WITH` mode.
     pub sharing_mode: Option<HirFileSharingMode>,
     /// `PADDING CHARACTER` byte (`b' '` by default).
@@ -1509,6 +1512,13 @@ pub enum HirTurnTarget {
     All,
     /// Expanded leaf/category `ExceptionCode::to_abi_id()` codes.
     Codes(Vec<u16>),
+    /// File-scoped `>>TURN EC-I-O file-name... CHECKING ...` (`ISO/IEC 1989:2023` §14.11).
+    FileScoped {
+        /// Expanded `EC-I-O*` `ExceptionCode::to_abi_id()` codes.
+        codes: Vec<u16>,
+        /// Canonical uppercase COBOL file names targeted by the directive.
+        file_names: Vec<String>,
+    },
 }
 
 /// Payload of [`HirStmt::SetTurn`] (`Milestone M13`).
@@ -1661,6 +1671,53 @@ pub enum HirOpenOption {
     SortUsing,
 }
 
+/// Cross-process lock retry specification on `OPEN`, `READ`, and `REWRITE` (`RETRY` phrase).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HirFileRetrySpec {
+    /// No `RETRY` phrase specified (single non-blocking lock attempt).
+    #[default]
+    None,
+    /// `RETRY FOREVER` (poll until lock contention clears).
+    Forever,
+    /// `RETRY [FOR] n SECONDS` (`0` = single attempt).
+    Seconds(u16),
+    /// `RETRY n TIMES` (`0` = single attempt).
+    Times(u16),
+}
+
+impl HirFileRetrySpec {
+    /// Encodes this retry specification into bits `8..26` of an ABI `i32` flag word,
+    /// leaving bits `0..8` untouched for `option`, `lock_mode`, or `inl_flags`.
+    #[must_use]
+    pub const fn encode_abi_bits(self) -> i32 {
+        match self {
+            Self::None => 0,
+            Self::Forever => 1 << 8,
+            Self::Seconds(secs) => (2 << 8) | ((secs as i32) << 10),
+            Self::Times(cnt) => (3 << 8) | ((cnt as i32) << 10),
+        }
+    }
+
+    /// Decodes a [`HirFileRetrySpec`] from bits `8..26` of a packed ABI `i32` flag word.
+    ///
+    /// # Arguments
+    ///
+    /// * `packed` - Packed ABI `i32` option, lock-mode, or inline-flags word.
+    #[must_use]
+    pub const fn decode_abi_bits(packed: i32) -> Self {
+        let bits = u32::from_ne_bytes(packed.to_ne_bytes());
+        let kind = (bits >> 8) & 0x3;
+        let [b0, b1, _, _] = (bits >> 10).to_le_bytes();
+        let arg = u16::from_le_bytes([b0, b1]);
+        match kind {
+            1 => Self::Forever,
+            2 => Self::Seconds(arg),
+            3 => Self::Times(arg),
+            _ => Self::None,
+        }
+    }
+}
+
 /// Single file entry inside [`HirFileOpenStmt`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HirFileOpenEntry {
@@ -1670,6 +1727,8 @@ pub struct HirFileOpenEntry {
     pub mode: HirOpenMode,
     /// Entry option modifier.
     pub option: HirOpenOption,
+    /// Optional lock-contention retry specification.
+    pub retry: HirFileRetrySpec,
     /// Candidate `DECLARATIVES` bindings.
     pub decls: HirFileDeclSet,
 }
@@ -1757,6 +1816,8 @@ pub enum HirReadLockPolicy {
     WithNoLock,
     /// `READ ... IGNORING LOCK`.
     IgnoreLock,
+    /// `READ NEXT ... ADVANCING ON LOCK` (skip locked records without acquiring a lock).
+    AdvancingOnLock,
 }
 
 /// Presence of an inline conditional handler clause (`AT END`, `INVALID KEY`, `AT EOP`, `ON EXCEPTION`).
@@ -1777,6 +1838,8 @@ pub struct HirFileReadStmt {
     pub mode: HirReadMode,
     /// Record lock modifier.
     pub lock_policy: HirReadLockPolicy,
+    /// Optional lock-contention retry specification.
+    pub retry: HirFileRetrySpec,
     /// Pre-lowered `MOVE fd_rec TO dst` statements executed on `0x` success (`READ ... INTO`).
     pub into_moves: Vec<HirStmt>,
     /// Whether an inline `AT END` or `INVALID KEY` handler clause was written.
@@ -1853,6 +1916,18 @@ pub struct HirFileWriteStmt {
     pub span: SourceSpan,
 }
 
+/// Per-statement record lock modifier on [`HirFileRewriteStmt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum HirRewriteLockPolicy {
+    /// Governed by connector `LOCK MODE` (retains manual record lock unless `AUTOMATIC`).
+    #[default]
+    Default,
+    /// `REWRITE ... WITH NO LOCK` (releases any held lock on the rewritten record).
+    WithNoLock,
+    /// `REWRITE ... WITH [KEPT] LOCK` (retains record lock after rewrite).
+    WithKeptLock,
+}
+
 /// Payload of [`HirStmt::FileRewrite`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HirFileRewriteStmt {
@@ -1862,6 +1937,10 @@ pub struct HirFileRewriteStmt {
     pub record_place: HirPlace,
     /// Pre-lowered `MOVE src TO record` statements executed before rewriting (`REWRITE ... FROM`).
     pub pre_from_moves: Vec<HirStmt>,
+    /// Record lock retention/release modifier (`WITH NO LOCK` / `WITH LOCK`).
+    pub lock_policy: HirRewriteLockPolicy,
+    /// Optional lock-contention retry specification.
+    pub retry: HirFileRetrySpec,
     /// Whether an inline `INVALID KEY` handler was written.
     pub inline_presence: HirInlineClausePresence,
     /// `INVALID KEY` handler statements.
@@ -2259,6 +2338,8 @@ pub enum HirAcceptSourceKind {
     EnvironmentName,
     /// `ENVIRONMENT-VALUE` (`13`).
     EnvironmentValue,
+    /// `STOP <literal>` interactive operator continuation/kill prompt (`14`, raises exception on `"KILL"`).
+    OperatorStopPrompt,
 }
 
 /// Boxed payload of [`HirStmt::Accept`].
@@ -2990,6 +3071,8 @@ pub struct HirClass {
 pub struct HirModule {
     /// Target pointer, `INDEX`, and `OBJECT REFERENCE` byte width (`Bytes4` on `wasm32-*`, `Bytes8` on 64-bit targets).
     pub pointer_width: PointerByteWidth,
+    /// Target CPU native memory byte order (`Little` vs `Big` on `s390x`/`powerpc64`).
+    pub target_endianness: TargetEndianness,
     /// Top-level `PROGRAM-ID` units.
     pub programs: Vec<HirProgram>,
     /// Top-level `FUNCTION-ID` units.

@@ -1308,3 +1308,163 @@ fn bounds_and_no_fast_compare_loop_hoist_guards() -> Result<()> {
     let _ = lower_hir_to_cobol_mlir(&ctx, &hir5, &sm5, &int5)?;
     Ok(())
 }
+
+/// Appends an `i32_to_be` [`CobolMoveOp`] into `blk` targeting `@__coblang_ws_OSVS`.
+///
+/// # Arguments
+///
+/// * `ctx` - Owning [`CobolMlirContext`].
+/// * `blk` - Destination block inside the synthetic program body.
+/// * `loc` - Synthetic MLIR location.
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if MLIR operation construction fails.
+fn append_osvs_be_move_ops<'c>(
+    ctx: &'c CobolMlirContext,
+    blk: melior::ir::BlockRef<'c, '_>,
+    loc: melior::ir::Location<'c>,
+) -> Result<()> {
+    let i32_ty: Type<'_> = IntegerType::new(ctx.raw(), 32).into();
+    let fv = blk.append_operation(
+        CobolFieldViewOp {
+            storage_sym: "__coblang_ws_OSVS",
+            byte_offset: 0,
+            byte_len: 4,
+            attr: FieldAttrDesc {
+                kind_tag: 3,
+                digits: 9,
+                scale: 0,
+            },
+        }
+        .build(ctx, loc)?,
+    );
+    let c42 = blk.append_operation(arith::constant(
+        ctx.raw(),
+        IntegerAttribute::new(i32_ty, 42).into(),
+        loc,
+    ));
+    let dst_v: Value<'_, '_> = fv
+        .result(0)
+        .map_err(|_| CoblangError::InvalidCli {
+            message: String::from("fv result"),
+        })?
+        .into();
+    let src_v: Value<'_, '_> = c42
+        .result(0)
+        .map_err(|_| CoblangError::InvalidCli {
+            message: String::from("c42 result"),
+        })?
+        .into();
+    let _ = blk.append_operation(
+        CobolMoveOp {
+            src: src_v,
+            dst_view: dst_v,
+            encoding: MoveEncodingKind::Int32ToBigEndian,
+            src_byte_len: 0,
+            dst_byte_len: 4,
+        }
+        .build(ctx, loc)?,
+    );
+    Ok(())
+}
+
+/// Covers OS/VS continuation-slot `promote_perform` guards, nested range bound rejections,
+/// `__coblang_alt_` raw alias registration, top-level non-func skips, and big-endian `i32_to_be` lowering.
+#[test]
+fn promote_perform_osvs_and_llvm_lowering_synthetic_edge_coverage() -> Result<()> {
+    let ctx = CobolMlirContext::new();
+    let loc = ctx.unknown_location();
+    let synth_mod = Module::new(loc);
+    for (sym, bytes) in [
+        ("__cobol_pfm_slots_OSVS", 8_u32),
+        ("__coblang_ws_OSVS", 8_u32),
+        ("__cobol_rc_OSVS", 4_u32),
+    ] {
+        let g = CobolStorageOp {
+            sym_name: sym,
+            storage_kind: StorageKind::Working,
+            byte_size: bytes,
+            alignment: 4,
+            init_bytes: &[0, 0, 0, 0],
+        }
+        .build(&ctx, loc)?;
+        let _ = synth_mod.body().append_operation(g);
+    }
+    let i64_ty: Type<'_> = IntegerType::new(ctx.raw(), 64).into();
+    for (sym, alias, range_opt, emit_be_move) in [
+        ("OSVS", "__coblang_alt_OSVS", Some((0_i64, 1_i64)), true),
+        ("__cobol_proc_OSVS_0", "", None, false),
+        ("__cobol_proc_OSVS_1", "", Some((0_i64, 1_i64)), false),
+        ("__cobol_proc_OSVS_2", "", Some((3_i64, 1_i64)), false),
+        ("__cobol_proc_OSVS_3", "", Some((0_i64, 99_i64)), false),
+        (
+            "__cobol_proc_OSVS_4",
+            "",
+            Some((5_000_000_000_i64, 5_000_000_000_i64)),
+            false,
+        ),
+    ] {
+        let reg = Region::new();
+        let blk = reg.append_block(Block::new(&[]));
+        if emit_be_move {
+            append_osvs_be_move_ops(&ctx, blk, loc)?;
+        }
+        if let Some((s, e)) = range_opt {
+            let pfm = OperationBuilder::new(CobolOpKind::PerformRange.op_name(), loc)
+                .add_attributes(&[
+                    (
+                        Identifier::new(ctx.raw(), "start_proc"),
+                        IntegerAttribute::new(i64_ty, s).into(),
+                    ),
+                    (
+                        Identifier::new(ctx.raw(), "end_proc"),
+                        IntegerAttribute::new(i64_ty, e).into(),
+                    ),
+                ])
+                .build()
+                .map_err(|_| CoblangError::InvalidCli {
+                    message: String::from("perform_range"),
+                })?;
+            let _ = blk.append_operation(pfm);
+        }
+        let _ = blk.append_operation(
+            CobolGobackOp {
+                mode: GobackMode::Goback,
+            }
+            .build(&ctx, loc)?,
+        );
+        let prog = CobolProgramOp {
+            sym_name: String::from(sym),
+            raw_c_alias: String::from(alias),
+            rc_slot_sym: String::from("__cobol_rc_OSVS"),
+            initial_state: InitialStateMode::Retained,
+            recursivity: RecursivityMode::NonRecursive,
+            entry_convention: EntryConventionMode::Cobol,
+            body: reg,
+        }
+        .build(&ctx, loc)?;
+        let _ = synth_mod.body().append_operation(prog);
+    }
+    let top_yield = OperationBuilder::new(CobolOpKind::Yield.op_name(), loc)
+        .build()
+        .map_err(|_| CoblangError::InvalidCli {
+            message: String::from("yield"),
+        })?;
+    let _ = synth_mod.body().append_operation(top_yield);
+    let verified = verify_cobol_module(synth_mod)?;
+    let plan = analyze_promotable_performs(verified.as_module());
+    assert!(plan.uses_osvs_slots("OSVS"));
+    assert!(plan.is_promotable("OSVS", 0));
+    assert!(!plan.is_promotable("OSVS", 1));
+    let promoted = run_promote_perform_pass(&ctx, verified)?;
+    let lowered_be = coblang_mlir::lower_cobol_to_llvm_mlir_for_target(
+        &ctx,
+        &promoted,
+        OptimizationLevel::O2,
+        MainEntryMode::EmitMain,
+        Some("s390x-unknown-linux-gnu"),
+    )?;
+    assert!(lowered_be.to_mlir_text().contains("__coblang_alt_OSVS"));
+    Ok(())
+}

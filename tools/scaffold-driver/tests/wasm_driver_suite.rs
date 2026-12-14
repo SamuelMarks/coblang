@@ -441,8 +441,11 @@ fn wasm_companion_clang_and_sysroot_header_resolution() -> Result<()> {
         DriverFlavor::Coblang,
         &svec(&["-c", "--target=wasm32-wasip1", "a.cob"]),
     )?;
+    let _ = resolve_wasi_c_sysroot_with_headers(&parsed_no_sys, &tmp, &|_| None);
     assert_eq!(
-        resolve_wasi_c_sysroot_with_headers(&parsed_no_sys, &tmp, &|_| None),
+        resolve_wasi_c_sysroot_with_headers(&parsed_no_sys, &tmp, &|k| {
+            (k == "COBLANG_WASM_SYSROOT").then(|| String::from("/nonexistent_coblang_sysroot"))
+        }),
         None
     );
     let wasi_sdk_parent = tmp.join("wasi_sdk").display().to_string();

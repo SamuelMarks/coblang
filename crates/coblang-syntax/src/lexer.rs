@@ -383,7 +383,7 @@ impl Lexer<'_> {
         out: &mut Vec<Token>,
     ) -> Result<()> {
         if raw_text.starts_with('%') && raw_text.len() > 1 {
-            out.push(self.lex_octal_literal(raw_text, base_span)?);
+            out.push(self.lex_octal_literal(raw_text, base_span));
             return Ok(());
         }
 
@@ -1128,11 +1128,7 @@ impl Lexer<'_> {
     ///
     /// * `raw` - Raw `%...` token text.
     /// * `span` - Source span.
-    ///
-    /// # Errors
-    ///
-    /// Propagates symbol interning capacity errors when interning the decoded integer value.
-    fn lex_octal_literal(&mut self, raw: &str, span: SourceSpan) -> Result<Token> {
+    fn lex_octal_literal(&mut self, raw: &str, span: SourceSpan) -> Token {
         self.prev_word = None;
         let oct = raw.get(1..).unwrap_or("");
         let disp = self
@@ -1167,11 +1163,17 @@ impl Lexer<'_> {
                 format!("invalid octal literal `{raw}`"),
             ));
         }
-        let sym = self.interner.intern(&value.to_string())?;
-        Ok(Token {
-            kind: TokenKind::IntegerLit(sym),
+        let [.., b8, b9, b10, b11, b12, b13, b14, b15] = value.to_be_bytes();
+        let be = [b8, b9, b10, b11, b12, b13, b14, b15];
+        let first_nz = be.iter().position(|&b| b != 0).unwrap_or(be.len() - 1);
+        let bytes = be.get(first_nz..).unwrap_or(&[0]).to_vec();
+        Token {
+            kind: TokenKind::StringLit {
+                bytes,
+                prefix: StringPrefix::HpOctal,
+            },
             span,
-        })
+        }
     }
 
     /// Lexes an ACUCOBOL radix numeric literal (`B#...`, `O#...`, `X#...`, `H#...`).
@@ -1382,7 +1384,7 @@ impl Lexer<'_> {
         span: SourceSpan,
     ) -> Result<Token> {
         let bytes = match prefix {
-            StringPrefix::Plain => {
+            StringPrefix::Plain | StringPrefix::HpOctal => {
                 let unescaped = unescape_quotes(body, quote_ch);
                 self.check_alnum_literal_length(unescaped.len(), span);
                 unescaped.into_bytes()
@@ -1596,7 +1598,7 @@ impl Lexer<'_> {
             return rejected;
         }
         let (rule_key, label) = match prefix {
-            StringPrefix::Plain | StringPrefix::HexX => return false,
+            StringPrefix::Plain | StringPrefix::HexX | StringPrefix::HpOctal => return false,
             StringPrefix::HexH => ("hexadecimal-h-literals", "`H'...'` hexadecimal literal"),
             StringPrefix::NullTermZ => ("Null-terminated-literals", "`Z'...'` literal"),
             StringPrefix::BitB => ("binary-literals", "`B'...'` binary literal"),

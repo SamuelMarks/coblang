@@ -896,7 +896,16 @@ fn apply_misc_screen_clause(
         ScreenClauseAst::Size { expr, .. } => u.size_expr = Some(lower_expr_with_cat(expr, ctx).0),
         ScreenClauseAst::ForegroundColor { expr, .. } => u.fg_color = lower_color_spec(expr, ctx),
         ScreenClauseAst::BackgroundColor { expr, .. } => u.bg_color = lower_color_spec(expr, ctx),
-        ScreenClauseAst::Control { expr, .. } | ScreenClauseAst::Color { expr, .. } => {
+        ScreenClauseAst::Color { expr, .. } => {
+            let comb = lower_expr_with_cat(expr, ctx).0;
+            if u.fg_color == HirScreenColorSpec::Default {
+                u.fg_color = HirScreenColorSpec::CombinedBitmask(comb.clone());
+            }
+            if u.bg_color == HirScreenColorSpec::Default {
+                u.bg_color = HirScreenColorSpec::CombinedBitmask(comb);
+            }
+        }
+        ScreenClauseAst::Control { expr, .. } => {
             let _ = lower_expr_with_cat(expr, ctx);
         }
         ScreenClauseAst::Conversion(s) if !in_screen_section => {

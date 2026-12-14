@@ -322,6 +322,7 @@ fn estimate_entry_hir_type(
         return compile_elementary_type(&clauses, dialect, &mut scratch);
     }
     let mut group_len = 0_u32;
+    let mut has_odo = false;
     let mut inside = false;
     for item in linkage {
         if std::ptr::eq(item, entry) {
@@ -337,6 +338,13 @@ fn estimate_entry_hir_type(
             }
             if item.level == LevelNumber::Condition88 || item.redefines.is_some() {
                 continue;
+            }
+            if item
+                .occurs
+                .as_ref()
+                .is_some_and(|o| o.depending_on.is_some())
+            {
+                has_odo = true;
             }
             let sub_pic = item
                 .picture
@@ -366,7 +374,11 @@ fn estimate_entry_hir_type(
     }
     HirType::Group {
         static_byte_len: group_len.max(1),
-        odo_presence: DynamicOdoPresence::StaticSize,
+        odo_presence: if has_odo {
+            DynamicOdoPresence::HasDynamicOdo
+        } else {
+            DynamicOdoPresence::StaticSize
+        },
     }
 }
 
@@ -1058,6 +1070,18 @@ fn append_intrinsic_dialect_markers(
             .unwrap_or(ctx.unit_name);
         hir_args.push(HirM12Arg::Keyword(eb_sym));
     }
+    if ctx.dialect.internal_charset == coblang_diag::InternalCharsetMode::Ebcdic
+        && matches!(
+            intr_kind,
+            ResolvedIntrinsicKind::Core(IntrinsicId::FindString | IntrinsicId::Substitute)
+        )
+    {
+        let eb_exec = ctx
+            .interner
+            .intern("__EBCDIC_EXEC__")
+            .unwrap_or(ctx.unit_name);
+        hir_args.push(HirM12Arg::Keyword(eb_exec));
+    }
     if ctx.dialect.base_dialect == coblang_common::Dialect::Cobol2023
         && matches!(
             intr_kind,
@@ -1112,6 +1136,7 @@ fn effective_intrinsic_arity(intr_kind: ResolvedIntrinsicKind) -> (usize, usize)
             | IntrinsicId::Ord,
         ) => (1, 2),
         ResolvedIntrinsicKind::Core(IntrinsicId::FormattedDatetime) => (3, 5),
+        ResolvedIntrinsicKind::Core(IntrinsicId::FindString) => (2, 6),
         ResolvedIntrinsicKind::Core(id) => id.arity_bounds(),
         ResolvedIntrinsicKind::Ext(HirExtIntrinsic::ContentLength) => (1, 1),
         ResolvedIntrinsicKind::Ext(
@@ -1361,7 +1386,7 @@ fn try_extract_intrinsic_keyword(
             matches!(word, "PHYSICAL" | "LOCALE")
         }
         (ResolvedIntrinsicKind::Core(IntrinsicId::FindString), i) if i >= 2 => {
-            matches!(word, "ANYCASE" | "LAST")
+            matches!(word, "ANYCASE" | "LAST" | "AFTER")
         }
         (ResolvedIntrinsicKind::Core(IntrinsicId::NumvalC | IntrinsicId::TestNumvalC), 1..) => {
             matches!(word, "ANYCASE" | "OMITTED")

@@ -5,6 +5,7 @@ use std::io::{Cursor, Read, Write};
 
 use coblang_common::{CoblangError, Result};
 
+use crate::terminfo::{MouseButtonMask, TerminfoProfile, decode_mouse_escape_packet};
 use crate::types::{
     CellStyle, CursorPosition, CursorVisibility, KeyEvent, ScreenAttrFlags, ScreenCol,
     ScreenDimensions, ScreenRow,
@@ -652,6 +653,10 @@ pub struct AnsiVt100Backend {
     writer: Box<dyn Write>,
     /// Single-byte/escape lookahead buffer for CRLF and escape-sequence disambiguation.
     lookahead: VecDeque<u8>,
+    /// Active compiled `terminfo` capability profile (`xterm-256color` fallback by default).
+    terminfo: TerminfoProfile,
+    /// Active `COB_MOUSE_FLAGS` mouse reporting bitmask (`DISABLED` by default).
+    mouse_mask: MouseButtonMask,
 }
 
 impl AnsiVt100Backend {
@@ -671,7 +676,43 @@ impl AnsiVt100Backend {
             reader,
             writer,
             lookahead: VecDeque::new(),
+            terminfo: TerminfoProfile::xterm_256color_fallback(),
+            mouse_mask: MouseButtonMask::DISABLED,
         }
+    }
+
+    /// Configures a custom [`TerminfoProfile`] on `self`.
+    ///
+    /// # Arguments
+    ///
+    /// * `terminfo` - Compiled [`TerminfoProfile`] used for cursor addressing.
+    #[must_use]
+    pub fn with_terminfo(mut self, terminfo: TerminfoProfile) -> Self {
+        self.terminfo = terminfo;
+        self
+    }
+
+    /// Configures the [`MouseButtonMask`] (`COB_MOUSE_FLAGS`) used when decoding input packets.
+    ///
+    /// # Arguments
+    ///
+    /// * `mask` - Active [`MouseButtonMask`].
+    #[must_use]
+    pub const fn with_mouse_mask(mut self, mask: MouseButtonMask) -> Self {
+        self.mouse_mask = mask;
+        self
+    }
+
+    /// Returns a reference to the active [`TerminfoProfile`].
+    #[must_use]
+    pub const fn terminfo(&self) -> &TerminfoProfile {
+        &self.terminfo
+    }
+
+    /// Returns the active [`MouseButtonMask`].
+    #[must_use]
+    pub const fn mouse_mask(&self) -> MouseButtonMask {
+        self.mouse_mask
     }
 
     /// Constructs an [`AnsiVt100Backend`] bound to standard input (`std::io::stdin()`) and standard output (`std::io::stdout()`).
@@ -727,7 +768,7 @@ impl TerminalBackend for AnsiVt100Backend {
     /// * `pos` - Target 1-based [`CursorPosition`].
     fn set_cursor(&mut self, pos: CursorPosition) -> Result<()> {
         let clamped = pos.clamp_to(self.dims);
-        let seq = format!("\x1b[{};{}H", clamped.row.get(), clamped.col.get());
+        let seq = self.terminfo.format_cursor_address(clamped);
         self.write_raw(seq.as_bytes())?;
         self.cursor = clamped;
         Ok(())
@@ -859,7 +900,7 @@ impl TerminalBackend for AnsiVt100Backend {
 
     /// Decodes the next [`KeyEvent`] from the underlying input stream.
     fn read_key(&mut self) -> Result<KeyEvent> {
-        decode_next_key_event(&mut *self.reader, &mut self.lookahead)
+        decode_next_key_event_with_mouse(&mut *self.reader, &mut self.lookahead, self.mouse_mask)
     }
 }
 
@@ -896,6 +937,25 @@ pub fn decode_next_key_event(
     reader: &mut dyn Read,
     lookahead: &mut VecDeque<u8>,
 ) -> Result<KeyEvent> {
+    decode_next_key_event_with_mouse(reader, lookahead, MouseButtonMask::DISABLED)
+}
+
+/// Decodes one VT100 / xterm / SS3 / UTF-8 / SGR-1006 / X10 [`KeyEvent`] honoring `mouse_mask`.
+///
+/// # Arguments
+///
+/// * `reader` - Underlying input byte stream.
+/// * `lookahead` - Buffered lookahead bytes.
+/// * `mouse_mask` - Active [`MouseButtonMask`] (`COB_MOUSE_FLAGS`).
+///
+/// # Errors
+///
+/// Returns [`CoblangError::Io`] if reading from `reader` fails.
+pub fn decode_next_key_event_with_mouse(
+    reader: &mut dyn Read,
+    lookahead: &mut VecDeque<u8>,
+    mouse_mask: MouseButtonMask,
+) -> Result<KeyEvent> {
     let Some(first) = read_next_byte(reader, lookahead)? else {
         return Ok(KeyEvent::Eof);
     };
@@ -912,7 +972,7 @@ pub fn decode_next_key_event(
         0x09 => Ok(KeyEvent::Tab),
         0x08 | 0x7F => Ok(KeyEvent::Backspace),
         0x04 => Ok(KeyEvent::Eof),
-        0x1B => decode_escape_key(reader, lookahead),
+        0x1B => decode_escape_key(reader, lookahead, mouse_mask),
         b if b < 0x20 => Ok(KeyEvent::Char(' ')),
         b if b < 0x80 => Ok(KeyEvent::Char(char::from(b))),
         lead => decode_utf8_char_key(lead, reader, lookahead),
@@ -925,12 +985,17 @@ pub fn decode_next_key_event(
 ///
 /// * `reader` - Input byte stream.
 /// * `lookahead` - Lookahead queue.
-fn decode_escape_key(reader: &mut dyn Read, lookahead: &mut VecDeque<u8>) -> Result<KeyEvent> {
+/// * `mouse_mask` - Active [`MouseButtonMask`].
+fn decode_escape_key(
+    reader: &mut dyn Read,
+    lookahead: &mut VecDeque<u8>,
+    mouse_mask: MouseButtonMask,
+) -> Result<KeyEvent> {
     let Some(second) = read_next_byte(reader, lookahead)? else {
         return Ok(KeyEvent::Escape);
     };
     match second {
-        b'[' => decode_csi_key(reader, lookahead),
+        b'[' => decode_csi_key(reader, lookahead, mouse_mask),
         b'O' => decode_ss3_key(reader, lookahead),
         b'b' | b'B' => Ok(KeyEvent::AltLeft),
         b'f' | b'F' => Ok(KeyEvent::AltRight),
@@ -939,13 +1004,18 @@ fn decode_escape_key(reader: &mut dyn Read, lookahead: &mut VecDeque<u8>) -> Res
     }
 }
 
-/// Decodes a CSI (`ESC [`) keystroke sequence.
+/// Decodes a CSI (`ESC [`) keystroke or mouse sequence.
 ///
 /// # Arguments
 ///
 /// * `reader` - Input byte stream.
 /// * `lookahead` - Lookahead queue.
-fn decode_csi_key(reader: &mut dyn Read, lookahead: &mut VecDeque<u8>) -> Result<KeyEvent> {
+/// * `mouse_mask` - Active [`MouseButtonMask`].
+fn decode_csi_key(
+    reader: &mut dyn Read,
+    lookahead: &mut VecDeque<u8>,
+    mouse_mask: MouseButtonMask,
+) -> Result<KeyEvent> {
     let Some(head) = read_next_byte(reader, lookahead)? else {
         return Ok(KeyEvent::Escape);
     };
@@ -957,6 +1027,42 @@ fn decode_csi_key(reader: &mut dyn Read, lookahead: &mut VecDeque<u8>) -> Result
         b'H' => Ok(KeyEvent::Home),
         b'F' => Ok(KeyEvent::End),
         b'Z' => Ok(KeyEvent::BackTab),
+        b'<' if mouse_mask.is_enabled() => {
+            let mut pkt = vec![0x1B, b'[', b'<'];
+            for _ in 0..32 {
+                let Some(b) = read_next_byte(reader, lookahead)? else {
+                    break;
+                };
+                pkt.push(b);
+                if b == b'M' || b == b'm' {
+                    break;
+                }
+            }
+            Ok(
+                decode_mouse_escape_packet(&pkt, mouse_mask).map_or(KeyEvent::Escape, |ev| {
+                    KeyEvent::Mouse {
+                        position: ev.position,
+                        status: ev.action.crt_status_code(),
+                    }
+                }),
+            )
+        }
+        b'M' if mouse_mask.is_enabled() => {
+            let mut pkt = vec![0x1B, b'[', b'M'];
+            for _ in 0..3 {
+                if let Some(b) = read_next_byte(reader, lookahead)? {
+                    pkt.push(b);
+                }
+            }
+            Ok(
+                decode_mouse_escape_packet(&pkt, mouse_mask).map_or(KeyEvent::Escape, |ev| {
+                    KeyEvent::Mouse {
+                        position: ev.position,
+                        status: ev.action.crt_status_code(),
+                    }
+                }),
+            )
+        }
         b'[' => {
             let Some(linux_fn) = read_next_byte(reader, lookahead)? else {
                 return Ok(KeyEvent::Escape);

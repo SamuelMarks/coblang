@@ -120,7 +120,8 @@ impl EbcdicTranslationTables {
                 }
                 Some(Self::from_ebcdic_to_ascii(e2a))
             }
-            _ => None,
+            _ => coblang_common::CodepageId::from_alias(normalized)
+                .and_then(crate::codepage::ebcdic_translation_tables_for_codepage),
         }
     }
 

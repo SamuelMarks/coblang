@@ -6,7 +6,8 @@ use std::{ptr, slice};
 
 use coblang_common::{
     CoblangError, LlvmPassPipelinePreset, LtoMode, OptimizationLevel, Result, RuntimeLinkStrategy,
-    TargetCpuSpec, TargetObjectFormat, WasmFeatureProfile, WasmFeatureSet, WasmTargetTripleKind,
+    SanitizerKind, SanitizerSet, TargetCpuSpec, TargetObjectFormat, WasmFeatureProfile,
+    WasmFeatureSet, WasmTargetTripleKind,
 };
 use coblang_mlir::LoweredLlvmMlirModule;
 use coblang_mlir_ffi::llvm_c::bit_writer::LLVMWriteBitcodeToMemoryBuffer;
@@ -46,7 +47,7 @@ use coblang_mlir_ffi::llvm_c::transforms::{
 use coblang_mlir_ffi::llvm_c::{self, LLVMDLLStorageClass, LLVMLinkage, LLVMUnnamedAddr};
 use coblang_mlir_ffi::mlir_c::{self, mlirTranslateModuleToLLVMIR};
 
-/// Target CPU, runtime DLL linkage, LTO bitcode emission, and WebAssembly ISA feature options for `llvm_bridge`.
+/// Target CPU, runtime DLL linkage, LTO bitcode emission, sanitizer, and WebAssembly ISA feature options for `llvm_bridge`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodegenEmissionOptions {
     /// Target CPU selection policy (`BaselineForTriple`, `NativeHost`, or `ExplicitCpu`).
@@ -57,16 +58,19 @@ pub struct CodegenEmissionOptions {
     pub lto_mode: LtoMode,
     /// Optional explicit WebAssembly ISA subtarget feature set (`None` selects the curated target/opt-level profile).
     pub wasm_features: Option<WasmFeatureSet>,
+    /// Active LLVM middle-end sanitizer instrumentation set (`-fsanitize=address,undefined`).
+    pub sanitizers: SanitizerSet,
 }
 
 impl Default for CodegenEmissionOptions {
-    /// Returns baseline CPU, dynamic runtime linkage, native non-LTO object emission, and auto WebAssembly features.
+    /// Returns baseline CPU, dynamic runtime linkage, native non-LTO object emission, auto WebAssembly features, and no sanitizers.
     fn default() -> Self {
         Self {
             cpu_spec: TargetCpuSpec::BaselineForTriple,
             runtime_link: RuntimeLinkStrategy::DynamicRuntime,
             lto_mode: LtoMode::Disabled,
             wasm_features: None,
+            sanitizers: SanitizerSet::NONE,
         }
     }
 }
@@ -405,6 +409,9 @@ pub fn apply_coff_module_attributes(module: &OwnedLlvmModule, rt_strategy: Runti
                 coblang_llvm_set_dso_local(f, i32::from(binding.dso_local));
             }
             if !is_decl {
+                if sym_bytes != b"wizer.initialize" && !is_module_private_helper_symbol(sym_bytes) {
+                    LLVMSetLinkage(f, LLVMLinkage::LLVMExternalLinkage);
+                }
                 LLVMAddAttributeAtIndex(f, LLVMAttributeFunctionIndex, uwtable_attr);
             }
             f = LLVMGetNextFunction(f);
@@ -570,15 +577,40 @@ unsafe fn internalize_module_private_symbols(llvm_ctx: LLVMContextRef, llvm_mod:
         }
         let nounwind_id = LLVMGetEnumAttributeKindForName(c"nounwind".as_ptr(), 8);
         let nounwind_attr = LLVMCreateEnumAttribute(llvm_ctx, nounwind_id, 0);
+        let mut alt_entry_suffixes: std::collections::BTreeSet<Vec<u8>> =
+            std::collections::BTreeSet::new();
+        let mut scan_f = LLVMGetFirstFunction(llvm_mod);
+        while !scan_f.is_null() {
+            if LLVMIsDeclaration(scan_f) == 0 {
+                let (_np, sb) = borrow_llvm_value_name(scan_f);
+                if let Some(rest) = sb.strip_prefix(b"__coblang_alt_")
+                    && let Some(pos) = rest.windows(2).position(|w| w == b"__")
+                {
+                    let alt_enc: Vec<u8> = rest.iter().copied().skip(pos + 2).collect();
+                    let _ = alt_entry_suffixes.insert(alt_enc);
+                }
+            }
+            scan_f = LLVMGetNextFunction(scan_f);
+        }
         let mut f = LLVMGetFirstFunction(llvm_mod);
         while !f.is_null() {
             maybe_internalize_value(f);
             let (_name_ptr, sym_bytes) = borrow_llvm_value_name(f);
-            if sym_bytes.starts_with(b"__cobol_proc_") || is_runtime_abi_symbol(sym_bytes) {
+            if sym_bytes.starts_with(b"__cobol_proc_")
+                || sym_bytes.starts_with(b"__cobol_dec_")
+                || is_runtime_abi_symbol(sym_bytes)
+            {
                 LLVMAddAttributeAtIndex(f, LLVMAttributeFunctionIndex, nounwind_attr);
             }
             if LLVMIsDeclaration(f) == 0 {
-                if sym_bytes == b"wizer.initialize" {
+                let is_alt_fwd = sym_bytes
+                    .strip_prefix(b"__coblang_prog_")
+                    .or_else(|| sym_bytes.strip_prefix(b"__coblang_cancel_"))
+                    .is_some_and(|enc| alt_entry_suffixes.contains(enc));
+                if sym_bytes == b"wizer.initialize"
+                    || is_auto_exportable_wasm_c_function(sym_bytes)
+                    || is_alt_fwd
+                {
                     LLVMSetLinkage(f, LLVMLinkage::LLVMWeakAnyLinkage);
                 }
                 mark_zero_arg_tail_calls_in_function(f);
@@ -923,6 +955,7 @@ pub fn emit_target_object_with_options(
     if TargetObjectFormat::from_target_triple(triple) == TargetObjectFormat::Coff {
         apply_coff_module_attributes(module, options.runtime_link);
     }
+    apply_sanitizer_passes_to_module(module, triple, opt, options.sanitizers)?;
     match options.lto_mode {
         LtoMode::Disabled => {
             let bytes = emit_machine_buffer_with_options(
@@ -940,6 +973,67 @@ pub fn emit_target_object_with_options(
         }
         LtoMode::Thin | LtoMode::Fat => emit_lto_bitcode_object(module, triple, opt, options),
     }
+}
+
+/// Selects the LLVM 20/23 New Pass Manager sanitizer pipeline string for `sanitizers` (`Phase G7`).
+///
+/// # Arguments
+///
+/// * `sanitizers` - Active [`SanitizerSet`] (`Address`, `Undefined`, or both).
+#[must_use]
+pub const fn select_sanitizer_pass_pipeline(sanitizers: SanitizerSet) -> Option<&'static str> {
+    let has_asan = sanitizers.contains(SanitizerKind::Address);
+    let has_ubsan = sanitizers.contains(SanitizerKind::Undefined);
+    match (has_asan, has_ubsan) {
+        (true, true) => Some("function(bounds-checking),asan"),
+        (true, false) => Some("asan"),
+        (false, true) => Some("function(bounds-checking)"),
+        (false, false) => None,
+    }
+}
+
+/// Attaches `sanitize_address` function attributes (when `Address` is active) and executes
+/// the LLVM 20/23 `asan` / `function(bounds-checking)` pass pipeline on `module` (`Phase G7`).
+///
+/// # Arguments
+///
+/// * `module` - Target [`OwnedLlvmModule`] mutated in place.
+/// * `triple` - Target triple string.
+/// * `opt` - Active [`OptimizationLevel`].
+/// * `sanitizers` - Requested [`SanitizerSet`].
+///
+/// # Errors
+///
+/// Returns [`CoblangError`] if `triple` is invalid or `LLVMRunPasses` reports a sanitizer pass error.
+pub fn apply_sanitizer_passes_to_module(
+    module: &OwnedLlvmModule,
+    triple: &str,
+    opt: OptimizationLevel,
+    sanitizers: SanitizerSet,
+) -> Result<()> {
+    let Some(pipeline) = select_sanitizer_pass_pipeline(sanitizers) else {
+        return Ok(());
+    };
+    if sanitizers.contains(SanitizerKind::Address) {
+        #[expect(
+            unsafe_code,
+            reason = "Audited `sanitize_address` enum attribute attachment on defined LLVM functions."
+        )]
+        // SAFETY: `module.llvm_mod` is valid; `"sanitize_address"` is a built-in LLVM 20/23 enum attribute.
+        unsafe {
+            let ctx = LLVMGetModuleContext(module.llvm_mod);
+            let asan_id = LLVMGetEnumAttributeKindForName(c"sanitize_address".as_ptr(), 16);
+            let asan_attr = LLVMCreateEnumAttribute(ctx, asan_id, 0);
+            let mut cur_fn = LLVMGetFirstFunction(module.llvm_mod);
+            while !cur_fn.is_null() {
+                if LLVMIsDeclaration(cur_fn) == 0 {
+                    LLVMAddAttributeAtIndex(cur_fn, LLVMAttributeFunctionIndex, asan_attr);
+                }
+                cur_fn = LLVMGetNextFunction(cur_fn);
+            }
+        }
+    }
+    run_llvm_pass_pipeline(module, triple, pipeline, opt)
 }
 
 /// Selects the LLVM New Pass Manager pre-link LTO pipeline string for `(lto_mode, opt)`.
@@ -1172,7 +1266,8 @@ pub fn optimize_llvm_module(
     run_llvm_pass_pipeline(module, triple, passes, opt)
 }
 
-/// Selects the baseline target CPU model for `triple` (`"apple-m1"` on Apple Silicon, `"x86-64-v2"` on Windows x64, `"generic"` otherwise).
+/// Selects the baseline target CPU model for `triple` across `x86`/`x86_64`, `ARM`/`AArch64`, `SystemZ` `s390x`,
+/// `PowerPC64` (`ppc64`/`ppc64le`), RISC-V (`generic-rv64`), and WebAssembly (`generic`).
 ///
 /// # Arguments
 ///
@@ -1183,6 +1278,16 @@ pub fn select_baseline_cpu_for_triple(triple: &str) -> &'static CStr {
         c"apple-m1"
     } else if triple.starts_with("x86_64-pc-windows-") || triple.starts_with("x86_64-w64-") {
         c"x86-64-v2"
+    } else if triple.starts_with("s390x-") || triple.starts_with("systemz-") {
+        c"z13"
+    } else if triple.starts_with("powerpc64le-") || triple.starts_with("ppc64le-") {
+        c"ppc64le"
+    } else if triple.starts_with("powerpc64-") || triple.starts_with("ppc64-") {
+        c"ppc64"
+    } else if triple.starts_with("riscv64") {
+        c"generic-rv64"
+    } else if triple.starts_with("i686-") || triple.starts_with("i586-") {
+        c"i686"
     } else {
         c"generic"
     }
@@ -1203,7 +1308,8 @@ pub fn normalize_llvm_target_triple(triple: &str) -> &str {
 }
 
 /// Selects baseline target subtarget features for `triple` (`"+neon,+crc,+lse"` on Windows ARM64,
-/// modern post-MVP WebAssembly features on `wasm32-*`/`wasm64-*`, and `""` otherwise).
+/// `"+m,+a,+f,+d,+c"` on `riscv64gc-*`, modern post-MVP WebAssembly features on `wasm32-*`/`wasm64-*`,
+/// and `""` otherwise).
 ///
 /// # Arguments
 ///
@@ -1212,6 +1318,10 @@ pub fn normalize_llvm_target_triple(triple: &str) -> &str {
 pub fn select_baseline_features_for_triple(triple: &str) -> &'static CStr {
     if triple.starts_with("aarch64-pc-windows-") || triple.starts_with("arm64-pc-windows-") {
         c"+neon,+crc,+lse"
+    } else if triple.starts_with("riscv64gc-") {
+        c"+m,+a,+f,+d,+c"
+    } else if triple.starts_with("riscv64-") {
+        c"+m,+a"
     } else if triple.starts_with("wasm64") {
         c"+bulk-memory,+sign-ext,+mutable-globals,+nontrapping-fptoint,+multivalue,+extended-const,+reference-types,+memory64"
     } else if triple.starts_with("wasm32") {

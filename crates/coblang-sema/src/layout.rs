@@ -3067,6 +3067,9 @@ fn build_entry_hir_type(
             blank_zero: entry.blank_when_zero,
         };
         let mut ty = compile_elementary_type(&clauses, ctx.dialect, ctx.sink);
+        if entry.usage.is_none() {
+            check_implicit_pic_era_conformance(&ty, entry.span, ctx);
+        }
         if entry.sign.is_none()
             && let Some(sc) = inherited_sign
             && let HirType::ZonedDecimal {
@@ -3077,6 +3080,49 @@ fn build_entry_hir_type(
             *sign_slot = crate::picture::map_sign_clause(sc);
         }
         ty
+    }
+}
+
+/// Validates standard-era conformance for implicit `PIC N` (`national-usage`) and `PIC U` (`utf8-usage`) items.
+///
+/// # Arguments
+///
+/// * `ty` - Compiled elementary [`HirType`].
+/// * `span` - Entry source span.
+/// * `ctx` - Active layout context.
+fn check_implicit_pic_era_conformance(
+    ty: &HirType,
+    span: SourceSpan,
+    ctx: &mut SectionLayoutCtx<'_>,
+) {
+    match ty {
+        HirType::National { .. }
+            if ctx.dialect.feature_rules.get("national-usage").copied()
+                == Some(coblang_diag::FeatureDisposition::Unconformable) =>
+        {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(span),
+                format!(
+                    "PIC N national item does not conform to {}",
+                    ctx.dialect.base_dialect.display_label()
+                ),
+            ));
+        }
+        HirType::Utf8 { .. }
+            if ctx.dialect.feature_rules.get("utf8-usage").copied()
+                == Some(coblang_diag::FeatureDisposition::Unconformable) =>
+        {
+            ctx.sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(span),
+                format!(
+                    "PIC U UTF-8 item does not conform to {}",
+                    ctx.dialect.base_dialect.display_label()
+                ),
+            ));
+        }
+        _ => {}
     }
 }
 
@@ -3278,9 +3324,7 @@ fn record_data_item(
         .value
         .as_ref()
         .and_then(|vc| vc.values.first())
-        .and_then(|vr| {
-            crate::m17_charset::atom_to_hir_const_m17(&vr.low, ctx.scope, ctx.symtab, ctx.dialect)
-        });
+        .and_then(|vr| encode_item_initial_value(&vr.low, ty, ctx));
     record_table_init_values(entry, item_id, out, ctx);
     let parent_sec = parent_id
         .and_then(|pid| out.items.get(pid.as_u32() as usize))
@@ -3329,6 +3373,52 @@ fn record_data_item(
         span: entry.span,
     });
     item_id
+}
+
+/// Encodes a Data Division `VALUE` [`ValueAtom`] into a [`HirConstValue`] tailored to `ty`
+/// (handling HP3000 `%octal` numeric vs `NUL`-padded character semantics).
+///
+/// # Arguments
+///
+/// * `atom` - Parsed [`ValueAtom`].
+/// * `ty` - Resolved target [`HirType`].
+/// * `ctx` - Active [`SectionLayoutCtx`].
+fn encode_item_initial_value(
+    atom: &ValueAtom,
+    ty: &HirType,
+    ctx: &mut SectionLayoutCtx<'_>,
+) -> Option<HirConstValue> {
+    if let ValueAtom::String {
+        bytes,
+        prefix: coblang_syntax::StringPrefix::HpOctal,
+    } = atom
+    {
+        if matches!(
+            ty,
+            HirType::BinaryInt { .. }
+                | HirType::PackedDecimal { .. }
+                | HirType::FloatBinary { .. }
+                | HirType::FloatDecimal { .. }
+        ) {
+            let num = crate::m17_charset::hp_octal_bytes_to_u128(bytes);
+            let sym = ctx.interner.intern(&num.to_string()).ok()?;
+            return Some(HirConstValue::Decimal {
+                text: sym,
+                scale: ScaleFactor::ZERO,
+                sign: HirDecimalSign::UnsignedOrEmbedded,
+            });
+        }
+        if matches!(ty, HirType::Alphanumeric { .. } | HirType::Group { .. }) {
+            let cap = ty.static_byte_size_for_target(ctx.dialect.pointer_width) as usize;
+            let mut padded = bytes.clone();
+            if padded.len() < cap {
+                padded.resize(cap, 0x00);
+            }
+            return Some(HirConstValue::Bytes(padded));
+        }
+        return Some(HirConstValue::Bytes(bytes.clone()));
+    }
+    crate::m17_charset::atom_to_hir_const_m17(atom, ctx.scope, ctx.symtab, ctx.dialect)
 }
 
 /// Infers an implicit elementary `PICTURE` from `entry.value` on relaxed/vendor dialects (`syn_value/0013`).
@@ -6112,7 +6202,10 @@ fn check_numeric_atom_domain(
     ctx: &mut SectionLayoutCtx<'_>,
 ) {
     match atom {
-        ValueAtom::String { .. } => {
+        ValueAtom::String { prefix, .. } => {
+            if *prefix == coblang_syntax::StringPrefix::HpOctal {
+                return;
+            }
             if ctx.dialect.relaxed_syntax == RelaxedSyntaxMode::Relaxed
                 && matches!(ctx.dialect.base_dialect, Dialect::Gnu | Dialect::Default)
             {

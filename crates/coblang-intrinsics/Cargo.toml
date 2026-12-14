@@ -12,4 +12,5 @@ workspace = true
 [dependencies]
 coblang-common.workspace = true
 coblang-decimal.workspace = true
+coblang-diag.workspace = true
 coblang-pic.workspace = true

@@ -405,7 +405,7 @@ fn emit_arm_continuation<'a, 'ctx>(
     let _ = entry_blk.append_operation(cf::br(&loop_blk, &[start_arg], loc));
 }
 
-/// Emits the `%cur` bounds check and cascade calling `@__cobol_proc_<sym>_<pid>()`.
+/// Emits an `O(1)` `cf.switch` (`br_table` on WebAssembly) over `0..plan.proc_count` calling `@__cobol_proc_<sym>_<pid>()`.
 ///
 /// # Arguments
 ///
@@ -428,35 +428,13 @@ fn emit_dispatch_switch<'a, 'ctx>(
     let (loop_blk, after_call_blk, ret_end_blk) = blks;
     let cur_pid: Value<'ctx, 'a> = loop_blk.argument(0).map_or(zero_i32, Into::into);
 
-    let mut check_blk = loop_blk;
+    let mut case_values: Vec<i64> =
+        Vec::with_capacity(usize::try_from(plan.proc_count).unwrap_or(0));
+    let mut case_blocks: Vec<BlockRef<'ctx, 'a>> =
+        Vec::with_capacity(usize::try_from(plan.proc_count).unwrap_or(0));
     for pid in 0..plan.proc_count {
-        let pid_val = emit_const_i32(
-            raw,
-            check_blk,
-            i32::try_from(pid).unwrap_or(0),
-            zero_i32,
-            loc,
-        );
-        let is_match = append_res0(
-            check_blk,
-            arith::cmpi(raw, CmpiPredicate::Eq, cur_pid, pid_val, loc),
-            zero_i32,
-        );
+        case_values.push(i64::from(pid));
         let call_blk = region.append_block(Block::new(&[]));
-        let next_check = if pid + 1 < plan.proc_count {
-            region.append_block(Block::new(&[]))
-        } else {
-            ret_end_blk
-        };
-        let _ = check_blk.append_operation(cf::cond_br(
-            raw,
-            is_match,
-            &call_blk,
-            &next_check,
-            &[],
-            &[],
-            loc,
-        ));
         let helper_sym = format!("__cobol_proc_{}_{pid}", plan.prog_sym);
         let act_val = append_res0(
             call_blk,
@@ -470,8 +448,23 @@ fn emit_dispatch_switch<'a, 'ctx>(
             zero_i32,
         );
         let _ = call_blk.append_operation(cf::br(&after_call_blk, &[cur_pid, act_val], loc));
-        check_blk = next_check;
+        case_blocks.push(call_blk);
     }
+
+    let empty_args: &[Value<'ctx, 'a>] = &[];
+    let case_dests: Vec<(&Block<'ctx>, &[Value<'ctx, 'a>])> =
+        case_blocks.iter().map(|blk| (&**blk, empty_args)).collect();
+    let sw_op = cf::switch(
+        raw,
+        &case_values,
+        cur_pid,
+        i32_ty,
+        (&ret_end_blk, empty_args),
+        &case_dests,
+        loc,
+    )
+    .unwrap_or(cf::br(&ret_end_blk, empty_args, loc));
+    let _ = loop_blk.append_operation(sw_op);
 }
 
 /// Routes paragraph return code `%act` (`0` normal, `-1` goback, `>= 1` goto, `<= -2` exit section).

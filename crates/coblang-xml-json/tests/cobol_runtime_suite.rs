@@ -700,4 +700,16 @@ fn xml_stream_parser_malformed_inputs_and_split_boundaries() {
             .iter()
             .any(|e| e.event_name == "END-OF-DOCUMENT")
     );
+
+    let (evs_dt_quotes, exc_dt_quotes, _) = run_stream(
+        CobolXmlStreamMode::Xmlss,
+        &[b"<!DOCTYPE a PUBLIC 'pub>id' \"sys>id.dtd\"><a>ok</a>"],
+        false,
+    );
+    assert!(!exc_dt_quotes);
+    assert!(
+        evs_dt_quotes
+            .iter()
+            .any(|e| e.event_name == "END-OF-DOCUMENT")
+    );
 }

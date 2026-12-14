@@ -439,16 +439,18 @@ pub enum HirScreenCoordSpec {
     DynamicMinus(HirExpr),
 }
 
-/// Screen foreground/background color specification (`0..=7`) in HIR.
+/// Screen foreground/background color specification (`0..=15` or combined `COLOR` bitmask) in HIR.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum HirScreenColorSpec {
     /// Inherited / terminal default color.
     #[default]
     Default,
-    /// Static color code (`0..=7`).
+    /// Static color code (`0..=15`).
     Static(u8),
     /// Dynamic runtime color expression (`FOREGROUND-COLOR fg-var`).
     Dynamic(HirExpr),
+    /// Combined ACUCOBOL / Micro Focus / `GnuCOBOL` `COLOR expr` bitmask (`fg + 32*bg + attr_bits`).
+    CombinedBitmask(HirExpr),
 }
 
 /// Data binding on an elementary `SCREEN SECTION` item in HIR.

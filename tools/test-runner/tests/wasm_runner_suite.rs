@@ -130,13 +130,59 @@ fn make_compile_spec(mode: CompilationMode, sources: &[&str], output: &str) -> C
     }
 }
 
-/// Locates `(wasm_sysroot_root, wasmtime_bin)` if provisioned on the host.
+/// Locates `(wasm_sysroot_root, wasmtime_bin)` if provisioned on the host (searching
+/// `../../target/wasm-sysroot`, `CARGO_TARGET_DIR`, and `current_exe()` ancestors, and staging
+/// minimal WASI C headers under `tmp` when only `libcoblang_rt.a` is present).
+///
+/// # Arguments
+///
+/// * `tmp` - Per-test scratch directory for staging minimal WASI C headers when needed.
 #[must_use]
-fn find_host_wasm_env() -> Option<(PathBuf, PathBuf)> {
+fn find_host_wasm_env(tmp: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
     let wt_bin = coblang_scaffold_driver::wasm_runtime::resolve_wasmtime_binary(&[])?;
     let cand = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/wasm-sysroot");
-    let rt_a = cand.join("lib/coblang/wasm32-wasip1/libcoblang_rt.a");
-    rt_a.is_file().then_some((cand, wt_bin))
+    if cand
+        .join("lib/coblang/wasm32-wasip1/libcoblang_rt.a")
+        .is_file()
+    {
+        return Some((cand, wt_bin));
+    }
+    let mut has_rt = false;
+    if let Ok(tdir) = std::env::var("CARGO_TARGET_DIR") {
+        let p = PathBuf::from(tdir);
+        has_rt |= p.join("wasm32-wasip1/release/libcoblang_rt.a").is_file()
+            || p.join("wasm-sysroot/lib/coblang/wasm32-wasip1/libcoblang_rt.a")
+                .is_file();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(7) {
+            if anc.join("wasm32-wasip1/release/libcoblang_rt.a").is_file()
+                || anc
+                    .join("wasm-sysroot/lib/coblang/wasm32-wasip1/libcoblang_rt.a")
+                    .is_file()
+            {
+                has_rt = true;
+                break;
+            }
+        }
+    }
+    if !has_rt {
+        return None;
+    }
+    let mini = tmp.join("mini_wasi_headers");
+    let inc = mini.join("include");
+    fs::create_dir_all(&inc).ok()?;
+    fs::write(
+        inc.join("signal.h"),
+        "/* clean-room WASI signal.h stub */\n",
+    )
+    .ok()?;
+    fs::write(
+        inc.join("stdio.h"),
+        "#ifndef _MINI_WASI_STDIO_H\n#define _MINI_WASI_STDIO_H\ntypedef struct _IO_FILE FILE;\nint vsnprintf(char *restrict, __SIZE_TYPE__, const char *restrict, __builtin_va_list);\n#endif\n",
+    )
+    .ok()?;
+    Some((mini, wt_bin))
 }
 
 /// Verifies [`HostCapabilities::detect_for_target`] across native, WASI, and freestanding WebAssembly triples.
@@ -556,10 +602,11 @@ fn build_cross_target_driver_args_and_subprogram_objects_coverage() -> Result<()
 /// plus `run_cli` `summary --write-baseline`, `run-one`, and conflict error handling.
 #[test]
 fn end_to_end_wasm_cross_target_execution_and_cli_summary_coverage() -> Result<()> {
-    let Some((_ws_root, _wt_bin)) = find_host_wasm_env() else {
+    let tmp = make_temp_dir()?;
+    let Some((_ws_root, _wt_bin)) = find_host_wasm_env(&tmp) else {
+        let _ = fs::remove_dir_all(&tmp);
         return Ok(());
     };
-    let tmp = make_temp_dir()?;
     let multi_manifest = make_manifest(
         "gcobol/wasm_multi_link",
         SuiteId::Gcobol,
@@ -699,10 +746,11 @@ fn assert_cli_error_exits(bundle_str: &str, sbx: &std::path::Path) {
 /// stripping), missing module fallback, and missing `wasmtime` error.
 #[test]
 fn engine_wasm_cobcrun_reactor_and_missing_runtime_branches() -> Result<()> {
-    let Some((_ws_root, _wt_bin)) = find_host_wasm_env() else {
+    let tmp = make_temp_dir()?;
+    let Some((_ws_root, _wt_bin)) = find_host_wasm_env(&tmp) else {
+        let _ = fs::remove_dir_all(&tmp);
         return Ok(());
     };
-    let tmp = make_temp_dir()?;
     fs::write(
         tmp.join("rmod.cob"),
         "IDENTIFICATION DIVISION.\nPROGRAM-ID. RMOD.\nPROCEDURE DIVISION.\nDISPLAY 'RMOD-HI'.\nMOVE 4 TO RETURN-CODE.\nGOBACK.\n",
@@ -824,10 +872,11 @@ const WASM_C_COMPANION_HELPER_SRC: &str = concat!(
 /// `.wasm_objs` staging with explicit `wasm_sysroot`, and C compile error reporting).
 #[test]
 fn engine_wasm_cross_target_c_companion_step_coverage() -> Result<()> {
-    let Some((ws_root, _wt_bin)) = find_host_wasm_env() else {
+    let tmp = make_temp_dir()?;
+    let Some((ws_root, _wt_bin)) = find_host_wasm_env(&tmp) else {
+        let _ = fs::remove_dir_all(&tmp);
         return Ok(());
     };
-    let tmp = make_temp_dir()?;
     let wasm_cfg = RunnerConfig {
         backend: CompilerBackend::InProcessCrossTarget {
             target_triple: String::from("wasm32-wasip1"),

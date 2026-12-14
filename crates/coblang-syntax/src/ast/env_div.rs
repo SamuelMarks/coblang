@@ -1,6 +1,6 @@
 //! Typed AST nodes for the COBOL `ENVIRONMENT DIVISION` (`CONFIGURATION` and `INPUT-OUTPUT` sections).
 
-use coblang_common::{SourceSpan, SymbolId};
+use coblang_common::{FileLockBatchHint, SourceSpan, SymbolId};
 
 /// Compile-time `WITH DEBUGGING MODE` setting on `SOURCE-COMPUTER`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -36,8 +36,10 @@ pub struct CurrencySignSpec {
 /// Strongly-typed atom inside `SPECIAL-NAMES` `ALPHABET` and `CLASS` specifications.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SpecialNamesAtom {
-    /// Quoted string or hex literal bytes (`'0'`, `"ABC"`, `X"00"`).
+    /// Quoted character string literal bytes (`'0'`, `"ABC"`).
     StringBytes(Vec<u8>),
+    /// Raw hexadecimal character literal bytes (`X"00"`, `X"C1"`) bypassing source-to-exec translation.
+    RawHexBytes(Vec<u8>),
     /// 1-based ordinal integer token (`1`..`256`, e.g. `66` -> `'A'`).
     OrdinalOneBased(SymbolId),
     /// Figurative constant or syntax keyword (`SPACE`, `ZERO`, `THRU`, `ALSO`, ...).
@@ -167,6 +169,17 @@ pub struct LocaleDecl {
     pub span: SourceSpan,
 }
 
+/// `XML-SCHEMA mnemonic-name [IS] external-file-or-ddname` declaration in `SPECIAL-NAMES` (`Phase G5`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XmlSchemaDecl {
+    /// Declared `XML-SCHEMA` mnemonic name referenced by `XML PARSE ... VALIDATING WITH`.
+    pub mnemonic: SymbolId,
+    /// Underlying external schema filename or `DDname` symbol.
+    pub target: SymbolId,
+    /// Source span.
+    pub span: SourceSpan,
+}
+
 /// Console display mode in `SPECIAL-NAMES`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConsoleMode {
@@ -208,6 +221,8 @@ pub struct SpecialNamesParagraph {
     pub devices: Vec<DeviceMnemonicDecl>,
     /// Declared `LOCALE` mnemonics.
     pub locales: Vec<LocaleDecl>,
+    /// Declared `XML-SCHEMA` mnemonics (`Phase G5`).
+    pub xml_schemas: Vec<XmlSchemaDecl>,
     /// Optional `CRT STATUS IS data-name` target.
     pub crt_status: Option<SymbolId>,
     /// Optional source span of the `CRT STATUS` target identifier.
@@ -233,6 +248,7 @@ impl Default for SpecialNamesParagraph {
             switches: Vec::new(),
             devices: Vec::new(),
             locales: Vec::new(),
+            xml_schemas: Vec::new(),
             crt_status: None,
             crt_status_span: None,
             cursor: None,
@@ -449,6 +465,16 @@ pub enum LockModeSpec {
     Exclusive,
 }
 
+/// Record-lock multiplicity specified on `LOCK MODE ... WITH LOCK ON [MULTIPLE] RECORD[S]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum LockRecordCardinality {
+    /// Default single-record lock (`WITH LOCK ON RECORD`; new lock releases prior lock).
+    #[default]
+    SingleRecord,
+    /// Multi-record lock (`WITH LOCK ON MULTIPLE RECORDS`; locks accumulate until `UNLOCK`/`CLOSE`).
+    MultipleRecords,
+}
+
 /// Syntax-form classification of an `ASSIGN` target clause for `-fassign-*` diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AssignClauseFlavor {
@@ -498,6 +524,8 @@ pub struct SelectSyntaxMeta {
     pub unimplemented_clauses: Vec<(&'static str, SourceSpan)>,
     /// Obsolete OS/VS `SELECT` sub-clauses `(clause_label, span)` such as `"FILE-LIMIT"`.
     pub obsolete_clauses: Vec<(&'static str, SourceSpan)>,
+    /// Whether `WITH LOCK ON MULTIPLE RECORDS` was declared on `LOCK MODE`.
+    pub lock_cardinality: LockRecordCardinality,
 }
 
 /// Single `SELECT [OPTIONAL] file-name ASSIGN TO ...` entry in `FILE-CONTROL`.
@@ -525,6 +553,8 @@ pub struct FileControlEntry {
     pub secondary_status: Option<Vec<SymbolId>>,
     /// Optional `LOCK MODE` setting.
     pub lock_mode: Option<LockModeSpec>,
+    /// Batched `LOCK MODE ... WITH MASS-UPDATE` / `WITH BULK-ADDITION` hint.
+    pub lock_batch_hint: FileLockBatchHint,
     /// Optional `SHARING WITH` setting.
     pub sharing_mode: Option<SharingModeSpec>,
     /// Optional `PADDING CHARACTER` symbol.

@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use coblang_common::{CoblangError, Result};
 
 use crate::domain::{
-    BenchmarkHostPlatform, BenchmarkTimeoutMs, ByteSize, CompilerAvailabilityMode,
-    MeasuredRunCount, MergeReportsCliArgs, O3SlowdownTolerancePct, ReleaseTagName,
-    RequiredPlatformSet, TableUpdateMode, WarmupCount, parse_ratio_ceiling_str,
+    BenchmarkHostPlatform, BenchmarkSuiteTier, BenchmarkTimeoutMs, ByteSize,
+    CompilerAvailabilityMode, MeasuredRunCount, MergeReportsCliArgs, O3SlowdownTolerancePct,
+    ReleaseTagName, RequiredPlatformSet, TableUpdateMode, WarmupCount, parse_ratio_ceiling_str,
 };
 use crate::ports::{BenchmarkFsPort, BenchmarkProcessPort, ToolSearchEnv};
 use crate::report_io::execute_merge_reports;
@@ -37,6 +37,7 @@ pub const fn bench_usage_text() -> &'static str {
      \n\
      Suite Options:\n\
        --suite-dir <dir>         Directory of .cob/.cbl workloads (default: benchmarks/suite)\n\
+       --tier <tier>             Suite tier: standard|enterprise (default: standard; also --tier=<tier>)\n\
        --markdown-out <file>     BENCHMARKS.md path to update/check (default: BENCHMARKS.md)\n\
        --json-out <file>         Optional JSON summary output path\n\
        --work-dir <dir>          Scratch sandbox directory (default: target/benchmarks-work)\n\
@@ -124,6 +125,8 @@ fn require_flag_value<'a>(args: &'a [String], val_idx: usize, flag: &str) -> Res
 enum ValuedBenchFlag {
     /// `--suite-dir <dir>`
     SuiteDir,
+    /// `--tier <standard|enterprise>`
+    Tier,
     /// `--markdown-out <file>`
     MarkdownOut,
     /// `--json-out <file>`
@@ -183,6 +186,7 @@ impl ValuedBenchFlag {
     fn parse(raw: &str) -> Option<Self> {
         match raw {
             "--suite-dir" => Some(Self::SuiteDir),
+            "--tier" => Some(Self::Tier),
             "--markdown-out" => Some(Self::MarkdownOut),
             "--json-out" => Some(Self::JsonOut),
             "--work-dir" => Some(Self::WorkDir),
@@ -236,6 +240,7 @@ fn apply_valued_flag(
 ) -> Result<()> {
     match flag {
         ValuedBenchFlag::SuiteDir => cfg.suite_dir = resolve_cli_path(cwd, val, raw_flag)?,
+        ValuedBenchFlag::Tier => cfg.tier = BenchmarkSuiteTier::parse_token(val)?,
         ValuedBenchFlag::MarkdownOut => cfg.markdown_out = resolve_cli_path(cwd, val, raw_flag)?,
         ValuedBenchFlag::JsonOut => cfg.json_out = Some(resolve_cli_path(cwd, val, raw_flag)?),
         ValuedBenchFlag::WorkDir => cfg.work_dir = resolve_cli_path(cwd, val, raw_flag)?,
@@ -411,6 +416,7 @@ pub fn parse_benchmark_cli(args: &[String], cwd: &Path) -> Result<BenchmarkCliCo
 
     let mut cfg = BenchmarkCliArgs {
         suite_dir: cwd.join("benchmarks/suite"),
+        tier: BenchmarkSuiteTier::Standard,
         markdown_out: cwd.join("BENCHMARKS.md"),
         json_out: None,
         work_dir: cwd.join("target/benchmarks-work"),
@@ -441,6 +447,11 @@ pub fn parse_benchmark_cli(args: &[String], cwd: &Path) -> Result<BenchmarkCliCo
     while let Some(arg) = args.get(idx).map(String::as_str) {
         if matches!(arg, "-h" | "--help" | "help") {
             return Ok(BenchmarkCliCommand::Help);
+        }
+        if let Some(attached_tier) = arg.strip_prefix("--tier=") {
+            cfg.tier = BenchmarkSuiteTier::parse_token(attached_tier)?;
+            idx = idx.saturating_add(1);
+            continue;
         }
         let Some(flag) = ValuedBenchFlag::parse(arg) else {
             return Err(CoblangError::InvalidCli {

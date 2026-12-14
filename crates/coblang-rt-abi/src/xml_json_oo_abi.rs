@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write as _};
 use std::sync::{Mutex, OnceLock};
 
+use coblang_common::{CoblangError, CodepageId, Result};
 use coblang_decimal::{FixedDecimal, HighOrderPolicy, RoundingMode};
+use coblang_diag::codepage::{UnmappedCodepagePolicy, decode_codepage_to_utf8};
+use coblang_fileio::{VirtualFsBackend as _, global_memory_vfs};
 use coblang_hir::HirType;
 use coblang_intrinsics::strings::{CurrencyCasePolicy, str_numval, str_numval_c};
 use coblang_pic::{
@@ -23,7 +26,8 @@ use coblang_xml_json::cobol_runtime::{
 use coblang_xml_json::{
     CobolFieldName, FieldAssignState, JsonBooleanMapping, JsonDetailMode, JsonParseOptions,
     JsonStatus, NameMapping, NameOverride, ParseTargetKind, ParseTargetNode,
-    SuppressCategoryFilter, ValueCategory, XmlAttributeMode, XmlNodePlacement, json_parse,
+    SuppressCategoryFilter, ValueCategory, XMLSS_ERR_UNEXPECTED_ELEMENT, XmlAttributeMode,
+    XmlNodePlacement, json_parse,
 };
 
 use crate::{ActiveModuleFrame, with_c_abi_state};
@@ -149,6 +153,14 @@ struct OoHeapInstance {
     storage: Box<[u8]>,
 }
 
+/// Active streaming `XML PARSE` session bundling parser state and optional `WITH ENCODING` CCSID.
+struct XmlParseSessionEntry {
+    /// Underlying streaming XML parser & schema validator.
+    parser: CobolXmlStreamParser,
+    /// Optional `WITH ENCODING <ccsid>` numeric CCSID applied to incoming byte segments.
+    encoding_ccsid: Option<u32>,
+}
+
 /// Complete run-unit M20 state guarded by a process-wide mutex.
 #[derive(Default)]
 struct M20RuntimeState {
@@ -175,7 +187,7 @@ struct M20RuntimeState {
     /// Staged dynamic ODO counts keyed by `DataItemId`.
     staged_odo: BTreeMap<u32, usize>,
     /// Active streaming `XML PARSE` sessions keyed by `session_id`.
-    xml_sessions: BTreeMap<i32, CobolXmlStreamParser>,
+    xml_sessions: BTreeMap<i32, XmlParseSessionEntry>,
     /// Next `XML PARSE` session ID (`>= 1`).
     next_session_id: i32,
     /// Registered OO classes keyed by uppercase external class name.
@@ -1307,9 +1319,104 @@ pub unsafe extern "C" fn coblang_rt_m20_xml_parse_begin(
     with_m20_state(|st| {
         st.next_session_id = st.next_session_id.wrapping_add(1).max(1);
         let sid = st.next_session_id;
-        st.xml_sessions
-            .insert(sid, CobolXmlStreamParser::new(fname, line_u32, smode));
+        st.xml_sessions.insert(
+            sid,
+            XmlParseSessionEntry {
+                parser: CobolXmlStreamParser::new(fname, line_u32, smode),
+                encoding_ccsid: None,
+            },
+        );
         sid
+    })
+}
+
+/// Configures `WITH ENCODING` CCSID transcoding and `VALIDATING WITH` DTD/XSD schema validation on `session_id`.
+///
+/// # Arguments
+/// * `session_id` - Session handle returned by [`coblang_rt_m20_xml_parse_begin`].
+/// * `ccsid` - Numeric CCSID (`<= 0` when `WITH ENCODING` is omitted).
+/// * `schema_kind` - `0` = none, `1` = in-memory schema text, `2` = external schema file or `DDname`.
+/// * `schema_ptr` - Schema buffer or path byte pointer.
+/// * `schema_len` - Schema buffer or path byte length.
+///
+/// # Safety
+/// `schema_ptr` must reference `schema_len` readable bytes when `schema_len > 0`.
+#[expect(
+    unsafe_code,
+    reason = "Exported `coblang_rt_xml_parse_validated` C-ABI entrypoint."
+)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn coblang_rt_xml_parse_validated(
+    session_id: i32,
+    ccsid: i32,
+    schema_kind: i32,
+    schema_ptr: *const u8,
+    schema_len: i64,
+) {
+    // SAFETY: Caller guarantees valid schema slice when `schema_len > 0`.
+    let raw_bytes = unsafe { slice_in(schema_ptr, schema_len) };
+    let loaded_external = if schema_kind == 2 {
+        let raw_ref = String::from_utf8_lossy(raw_bytes).trim().to_owned();
+        Some((raw_ref.clone(), load_external_xml_schema(&raw_ref)))
+    } else {
+        None
+    };
+    with_m20_state(|st| {
+        let Some(entry) = st.xml_sessions.get_mut(&session_id) else {
+            return;
+        };
+        if let Ok(code) = u32::try_from(ccsid)
+            && code > 0
+        {
+            entry.encoding_ccsid = Some(code);
+        }
+        if let Some((label, res)) = loaded_external {
+            match res {
+                Ok(text) => entry.parser.attach_schema_text(&text, &label),
+                Err(err) => entry.parser.push_validation_exception(
+                    XMLSS_ERR_UNEXPECTED_ELEMENT.raw(),
+                    &err.to_string(),
+                ),
+            }
+        } else if schema_kind == 1 {
+            let text = String::from_utf8_lossy(raw_bytes);
+            entry.parser.attach_schema_text(&text, "<in-memory-schema>");
+        }
+    });
+}
+
+/// Loads an external XSD or DTD schema file by path, `MemoryVfs` entry, or environment `DDname`.
+///
+/// # Arguments
+/// * `raw_ref` - Trimmed external file path or `SPECIAL-NAMES. XML-SCHEMA` target name.
+///
+/// # Errors
+/// Returns [`CoblangError::XmlSchemaValidation`] if `raw_ref` is empty or cannot be read.
+fn load_external_xml_schema(raw_ref: &str) -> Result<String> {
+    if raw_ref.is_empty() {
+        return Err(CoblangError::XmlSchemaValidation {
+            schema_label: String::from("<empty>"),
+            line: 1,
+            reason: String::from("empty VALIDATING WITH FILE schema path"),
+        });
+    }
+    if crate::is_memory_vfs_mode_active() {
+        return global_memory_vfs()
+            .read_file(std::path::Path::new(raw_ref))
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .ok_or_else(|| CoblangError::XmlSchemaValidation {
+                schema_label: raw_ref.to_owned(),
+                line: 1,
+                reason: format!("missing VFS XML schema `{raw_ref}`"),
+            });
+    }
+    let resolved = std::env::var(raw_ref)
+        .or_else(|_| std::env::var(format!("DD_{raw_ref}")))
+        .unwrap_or_else(|_| raw_ref.to_owned());
+    std::fs::read_to_string(&resolved).map_err(|e| CoblangError::XmlSchemaValidation {
+        schema_label: resolved.clone(),
+        line: 1,
+        reason: format!("failed to read XML schema file `{resolved}`: {e}"),
     })
 }
 
@@ -1335,8 +1442,26 @@ pub unsafe extern "C" fn coblang_rt_m20_xml_parse_feed(
     // SAFETY: Caller guarantees valid input segment slice.
     let chunk = unsafe { slice_in(src_ptr, src_len) };
     with_m20_state(|st| {
-        if let Some(sess) = st.xml_sessions.get_mut(&session_id) {
-            sess.feed_segment(chunk);
+        if let Some(entry) = st.xml_sessions.get_mut(&session_id) {
+            if let Some(ccsid) = entry.encoding_ccsid
+                && ccsid != 1208
+            {
+                let Some(cp) = CodepageId::from_ccsid(ccsid) else {
+                    entry.parser.push_validation_exception(
+                        0x0018_6006,
+                        &format!("unsupported XML PARSE WITH ENCODING CCSID {ccsid}"),
+                    );
+                    return;
+                };
+                match decode_codepage_to_utf8(cp, chunk, UnmappedCodepagePolicy::StrictError) {
+                    Ok(utf8) => entry.parser.feed_segment(utf8.as_bytes()),
+                    Err(err) => entry
+                        .parser
+                        .push_validation_exception(0x0018_6006, &err.to_string()),
+                }
+            } else {
+                entry.parser.feed_segment(chunk);
+            }
         }
     });
 }
@@ -1358,7 +1483,7 @@ pub extern "C" fn coblang_rt_m20_xml_parse_next(session_id: i32) -> i32 {
         let ev = st
             .xml_sessions
             .get_mut(&session_id)
-            .and_then(CobolXmlStreamParser::next_event);
+            .and_then(|e| e.parser.next_event());
         let Some(ev) = ev else {
             return 0;
         };
@@ -1393,10 +1518,10 @@ pub extern "C" fn coblang_rt_m20_xml_parse_next(session_id: i32) -> i32 {
 pub extern "C" fn coblang_rt_m20_xml_parse_after(session_id: i32) -> i32 {
     with_m20_state(|st| {
         let cur_code = M20RuntimeState::get_i32_reg(*st.fixed.xml_code);
-        let Some(sess) = st.xml_sessions.get_mut(&session_id) else {
+        let Some(entry) = st.xml_sessions.get_mut(&session_id) else {
             return 0;
         };
-        match sess.after_handler(cur_code) {
+        match entry.parser.after_handler(cur_code) {
             CobolXmlPostAction::Finished => 0,
             CobolXmlPostAction::Continue => 1,
             CobolXmlPostAction::NeedMoreInput => {
@@ -1418,17 +1543,17 @@ pub extern "C" fn coblang_rt_m20_xml_parse_after(session_id: i32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_m20_xml_parse_end(session_id: i32) -> i32 {
     with_m20_state(|st| {
-        let Some(sess) = st.xml_sessions.remove(&session_id) else {
+        let Some(entry) = st.xml_sessions.remove(&session_id) else {
             return 0;
         };
-        if sess.clear_event_on_exit() {
+        if entry.parser.clear_event_on_exit() {
             st.set_xml_event("");
         }
         M20RuntimeState::set_i32_reg(&mut st.fixed.xml_info, 0);
         M20RuntimeState::set_text_pair(&mut st.xml_text, &mut st.xml_ntext, "");
         M20RuntimeState::set_text_pair(&mut st.xml_ns, &mut st.xml_nns, "");
         M20RuntimeState::set_text_pair(&mut st.xml_pfx, &mut st.xml_npfx, "");
-        i32::from(sess.had_exception())
+        i32::from(entry.parser.had_exception())
     })
 }
 
@@ -1871,7 +1996,7 @@ pub mod test_support {
         coblang_rt_m20_json_parse, coblang_rt_m20_oo_invoke, coblang_rt_m20_oo_reg_class,
         coblang_rt_m20_oo_reg_method, coblang_rt_m20_set_count_dst, coblang_rt_m20_set_ns,
         coblang_rt_m20_xml_gen, coblang_rt_m20_xml_parse_begin, coblang_rt_m20_xml_parse_feed,
-        slice_in, slice_out, with_m20_state,
+        coblang_rt_xml_parse_validated, slice_in, slice_out, with_m20_state,
     };
 
     /// Resets the singleton `M20RuntimeState` between integration tests.
@@ -2041,6 +2166,32 @@ pub mod test_support {
         let file_len = i64::try_from(file.len()).unwrap_or(0);
         // SAFETY: `file` is a valid slice.
         unsafe { coblang_rt_m20_xml_parse_begin(file.as_ptr(), file_len, line_no, mode) }
+    }
+
+    /// Safe wrapper around [`coblang_rt_xml_parse_validated`].
+    ///
+    /// # Arguments
+    ///
+    /// * `session_id` - Active `XML PARSE` session handle.
+    /// * `ccsid` - Numeric CCSID (`0` when unset).
+    /// * `schema_kind` - `0` = none, `1` = in-memory schema text, `2` = external file/`DDname`.
+    /// * `schema` - Schema text or path bytes.
+    #[expect(
+        unsafe_code,
+        reason = "Forwards valid schema slice to `coblang_rt_xml_parse_validated`."
+    )]
+    pub fn xml_parse_validated_slice(session_id: i32, ccsid: i32, schema_kind: i32, schema: &[u8]) {
+        let schema_len = i64::try_from(schema.len()).unwrap_or(0);
+        // SAFETY: `schema` is a valid slice.
+        unsafe {
+            coblang_rt_xml_parse_validated(
+                session_id,
+                ccsid,
+                schema_kind,
+                schema.as_ptr(),
+                schema_len,
+            );
+        }
     }
 
     /// Safe wrapper around [`coblang_rt_m20_xml_parse_feed`].

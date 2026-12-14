@@ -2,7 +2,7 @@
 
 use coblang_common::{
     CoblangError, LlvmToolchainVersion, OptimizationLevel, PointerByteWidth, Result,
-    StorageLinkageScope, TargetOsFamily,
+    StorageLinkageScope, TargetArch, TargetEndianness, TargetOsFamily,
 };
 use melior::dialect::arith::CmpiPredicate;
 use melior::dialect::llvm::attributes::{Linkage, linkage};
@@ -70,8 +70,12 @@ pub struct LlvmRewriteState<'ctx> {
     pub(crate) target_ptr_width: PointerByteWidth,
     /// Target OS family (`Wasi`, `WasmFreestanding`, `Linux`, `MacOs`, `Windows`, or `OtherUnix`).
     pub(crate) target_os: TargetOsFamily,
+    /// Target memory byte order (`Little` vs `Big`).
+    pub(crate) target_endianness: TargetEndianness,
     /// Declared external runtime function input parameter types keyed by symbol name.
     pub(crate) rt_fn_sigs: std::collections::BTreeMap<String, Vec<Type<'ctx>>>,
+    /// Pending `(symbol_name, param_types, result_types)` external runtime declarations materialized on demand.
+    pub(crate) rt_fn_decls: Vec<(String, Vec<Type<'ctx>>, Vec<Type<'ctx>>)>,
     /// Counter for dynamic-call module-name constant globals.
     dyn_name_counter: u32,
     /// Set of `cobol.storage` symbol names present in the verified input module.
@@ -84,6 +88,8 @@ pub struct LlvmRewriteState<'ctx> {
     pub(crate) nonrec_init_syms: std::collections::BTreeSet<String>,
     /// Canonical program symbols marked `PROCEDURE DIVISION CHAINING` (`__coblang_chaining_*`).
     pub(crate) chaining_syms: std::collections::BTreeSet<String>,
+    /// Set of public `__coblang_prog_<ENC>` / `__coblang_cancel_<ENC>` symbols already defined in `out_module`.
+    pub(crate) defined_prog_wrappers: std::collections::BTreeSet<String>,
 }
 
 impl<'ctx> LlvmRewriteState<'ctx> {
@@ -318,9 +324,11 @@ fn scan_cobol_module_symbols(module: &Module<'_>) -> ScannedModuleSymbols {
                 nonrec_init_syms.insert(c.to_owned());
             } else if let Some(c) = raw_alias.strip_prefix("__coblang_chaining_") {
                 chaining_syms.insert(c.to_owned());
-            } else if sym_n.starts_with("__coblang_prog_") {
+            } else if sym_n.starts_with("__coblang_prog_") || sym_n.starts_with("__coblang_alt_") {
                 registered_tu_progs.push((sym_n, raw_alias, true));
-            } else if raw_alias.starts_with("__coblang_prog_") {
+            } else if raw_alias.starts_with("__coblang_prog_")
+                || raw_alias.starts_with("__coblang_alt_")
+            {
                 registered_tu_progs.push((raw_alias, String::new(), false));
             }
         }
@@ -355,49 +363,47 @@ pub fn lower_cobol_to_llvm_mlir_for_target<'ctx>(
     main_mode: MainEntryMode,
     target_triple: Option<&str>,
 ) -> Result<LoweredLlvmMlirModule<'ctx>> {
-    let (target_ptr_width, target_os) = target_triple.map_or(
-        (PointerByteWidth::default(), HOST_TARGET_OS_FAMILY),
+    let (target_ptr_width, target_os, target_endianness) = target_triple.map_or(
+        (
+            PointerByteWidth::default(),
+            HOST_TARGET_OS_FAMILY,
+            TargetEndianness::default(),
+        ),
         |triple| {
             (
                 PointerByteWidth::from_target_triple(triple),
                 TargetOsFamily::from_target_triple(triple),
+                TargetArch::from_target_triple(triple).endianness(),
             )
         },
     );
-    let opt_storage = if opt_level == OptimizationLevel::O0 {
-        None
-    } else {
-        let cloned_mod = Module::new(ctx.unknown_location());
-        let mut top_remap = crate::passes::SsaRemap::new();
-        let mut cur_op = verified.as_module().body().first_operation();
-        while let Some(op) = cur_op {
-            crate::passes::clone_op_into_block(op, cloned_mod.body(), &mut top_remap, &[]);
-            cur_op = op.next_in_block();
-        }
-        let re_verified = crate::verifier::verify_cobol_module(cloned_mod)?;
-        Some(crate::passes::run_cobol_opt_passes(
-            ctx,
-            re_verified,
-            opt_level,
-        )?)
-    };
+    let opt_storage = maybe_optimize_cobol_module(ctx, verified, opt_level)?;
     let active_verified = opt_storage.as_ref().unwrap_or(verified);
 
     let scanned = scan_cobol_module_symbols(active_verified.as_module());
     let perform_plans = collect_program_perform_plans(active_verified.as_module());
 
+    let defined_prog_wrappers = scanned
+        .registered_tu_progs
+        .iter()
+        .filter(|(s, _, _)| s.starts_with("__coblang_prog_"))
+        .map(|(s, _, _)| s.clone())
+        .collect();
     let mut rw = LlvmRewriteState {
         ctx,
         out_module: Module::new(ctx.unknown_location()),
         target_ptr_width,
         target_os,
+        target_endianness,
         rt_fn_sigs: std::collections::BTreeMap::new(),
+        rt_fn_decls: Vec::new(),
         dyn_name_counter: 0,
         defined_globals: scanned.defined_globals,
         perform_plans,
         registered_tu_progs: scanned.registered_tu_progs,
         nonrec_init_syms: scanned.nonrec_init_syms,
         chaining_syms: scanned.chaining_syms,
+        defined_prog_wrappers,
     };
 
     emit_runtime_declarations(&mut rw);
@@ -419,6 +425,9 @@ pub fn lower_cobol_to_llvm_mlir_for_target<'ctx>(
             {
                 primary_prog_sym = Some(sym);
             }
+        } else if name == "func.func" {
+            let mut fn_remap = crate::passes::SsaRemap::new();
+            crate::passes::clone_op_into_block(op, rw.out_module.body(), &mut fn_remap, &[]);
         }
         cursor = op.next_in_block();
     }
@@ -437,6 +446,7 @@ pub fn lower_cobol_to_llvm_mlir_for_target<'ctx>(
         emit_wizer_initialize_func(&mut rw);
     }
 
+    materialize_referenced_runtime_declarations(&rw, opt_level);
     run_llvm_lowering_pipeline(ctx, &mut rw.out_module, opt_level)?;
 
     if emitted_tu_ctor {
@@ -451,6 +461,40 @@ pub fn lower_cobol_to_llvm_mlir_for_target<'ctx>(
     Ok(LoweredLlvmMlirModule {
         module: rw.out_module,
     })
+}
+
+/// Clones and runs high-level `cobol.*` optimization passes when `opt_level != O0`.
+///
+/// # Arguments
+///
+/// * `ctx` - Owning [`CobolMlirContext`].
+/// * `verified` - Input verified `cobol.*` module.
+/// * `opt_level` - Requested optimization level.
+///
+/// # Errors
+///
+/// Propagates verification or `cobol.*` optimization pass failures.
+fn maybe_optimize_cobol_module<'ctx>(
+    ctx: &'ctx CobolMlirContext,
+    verified: &VerifiedCobolMlirModule<'ctx>,
+    opt_level: OptimizationLevel,
+) -> Result<Option<VerifiedCobolMlirModule<'ctx>>> {
+    if opt_level == OptimizationLevel::O0 {
+        return Ok(None);
+    }
+    let cloned_mod = Module::new(ctx.unknown_location());
+    let mut top_remap = crate::passes::SsaRemap::new();
+    let mut cur_op = verified.as_module().body().first_operation();
+    while let Some(op) = cur_op {
+        crate::passes::clone_op_into_block(op, cloned_mod.body(), &mut top_remap, &[]);
+        cur_op = op.next_in_block();
+    }
+    let re_verified = crate::verifier::verify_cobol_module(cloned_mod)?;
+    Ok(Some(crate::passes::run_cobol_opt_passes(
+        ctx,
+        re_verified,
+        opt_level,
+    )?))
 }
 
 /// Runs canonicalization/CSE/SCCP (when `opt_level != O0`) and converts `scf`/`arith`/`cf`/`func` to `llvm`.
@@ -851,6 +895,11 @@ fn emit_m20_runtime_declarations<'c>(
             "coblang_rt_m20_xml_parse_begin",
             &[ptr_ty, i64_ty, i32_ty, i32_ty],
             &[i32_ty],
+        ),
+        (
+            "coblang_rt_xml_parse_validated",
+            &[i32_ty, i32_ty, i32_ty, ptr_ty, i64_ty],
+            &[],
         ),
         (
             "coblang_rt_m20_xml_parse_feed",
@@ -1306,31 +1355,99 @@ fn emit_part5_runtime_declarations<'c>(
     emit_decl_list(rw, decls);
 }
 
-/// Appends a slice of `func.func private` external declarations into `rw.out_module` and records signatures in `rw.rt_fn_sigs`.
+/// Records runtime ABI signatures in `rw.rt_fn_sigs` and `rw.rt_fn_decls` for on-demand declaration emission.
 ///
 /// # Arguments
 ///
 /// * `rw` - Mutable rewrite state.
 /// * `decls` - `(symbol_name, param_types, result_types)` slice.
 fn emit_decl_list<'c>(rw: &mut LlvmRewriteState<'c>, decls: &[(&str, &[Type<'c>], &[Type<'c>])]) {
+    for &(name, inputs, results) in decls {
+        let _ = rw.rt_fn_sigs.insert(name.to_owned(), inputs.to_vec());
+        rw.rt_fn_decls
+            .push((name.to_owned(), inputs.to_vec(), results.to_vec()));
+    }
+}
+
+/// Recursively collects every `@<sym>` callee referenced by `func.call` or `func.constant` inside `block`.
+///
+/// # Arguments
+///
+/// * `block` - MLIR block to scan.
+/// * `used` - Output set of referenced external/internal function symbol names.
+fn collect_referenced_func_symbols(
+    block: BlockRef<'_, '_>,
+    used: &mut std::collections::BTreeSet<String>,
+) {
+    let mut cur = block.first_operation();
+    while let Some(op) = cur {
+        let name_id = op.name();
+        let op_name = name_id.as_string_ref().as_str().unwrap_or("");
+        let attr_key = if op_name == "func.call" {
+            Some("callee")
+        } else if op_name == "func.constant" {
+            Some("value")
+        } else {
+            None
+        };
+        if let Some(sym) = attr_key
+            .and_then(|k| op.attribute(k).ok())
+            .map(|attr| {
+                attr.to_string()
+                    .trim()
+                    .trim_start_matches('@')
+                    .trim_matches('"')
+                    .to_owned()
+            })
+            .filter(|s| !s.is_empty())
+        {
+            let _ = used.insert(sym);
+        }
+        for reg in (0..op.region_count()).filter_map(|i| op.region(i).ok()) {
+            let mut b_cur = reg.first_block();
+            while let Some(child_blk) = b_cur {
+                collect_referenced_func_symbols(child_blk, used);
+                b_cur = child_blk.next_in_region();
+            }
+        }
+        cur = op.next_in_block();
+    }
+}
+
+/// Emits `func.func private` external declarations into `rw.out_module` (emitting all registered
+/// declarations at `-O0` for full ABI verification and pruning unreferenced declarations at `-O1`..`-Oz`).
+///
+/// # Arguments
+///
+/// * `rw` - Rewrite state holding `out_module` and `rt_fn_decls`.
+/// * `opt_level` - Active optimization level (`O0` keeps full table; `O1`..`Oz` prunes to referenced symbols).
+fn materialize_referenced_runtime_declarations(
+    rw: &LlvmRewriteState<'_>,
+    opt_level: OptimizationLevel,
+) {
+    let mut used = std::collections::BTreeSet::new();
+    if opt_level != OptimizationLevel::O0 {
+        collect_referenced_func_symbols(rw.out_module.body(), &mut used);
+    }
     let raw = rw.ctx.raw();
     let loc = rw.ctx.unknown_location();
     let priv_attr = [(
         Identifier::new(raw, "sym_visibility"),
         StringAttribute::new(raw, "private").into(),
     )];
-    for &(name, inputs, results) in decls {
-        let _ = rw.rt_fn_sigs.insert(name.to_owned(), inputs.to_vec());
-        let fn_ty = FunctionType::new(raw, inputs, results);
-        let op = func::func(
-            raw,
-            StringAttribute::new(raw, name),
-            TypeAttribute::new(fn_ty.into()),
-            Region::new(),
-            &priv_attr,
-            loc,
-        );
-        let _ = rw.out_module.body().append_operation(op);
+    for (name, inputs, results) in &rw.rt_fn_decls {
+        if opt_level == OptimizationLevel::O0 || used.contains(name) {
+            let fn_ty = FunctionType::new(raw, inputs, results);
+            let op = func::func(
+                raw,
+                StringAttribute::new(raw, name),
+                TypeAttribute::new(fn_ty.into()),
+                Region::new(),
+                &priv_attr,
+                loc,
+            );
+            let _ = rw.out_module.body().append_operation(op);
+        }
     }
 }
 
@@ -1598,6 +1715,12 @@ fn lower_program_func<'ctx>(
         let null_ptr = append_res0(entry_block, llvm::zero(ptr_ty, loc), zero_i32);
         let prog_base_sym = if let Some(rest) = sym_name.strip_prefix("__cobol_proc_") {
             String::from(rest.rsplit_once('_').map_or(rest, |(b, _)| b))
+        } else if let Some((prog_part, _)) = sym_name
+            .strip_prefix("__coblang_alt_")
+            .and_then(|s| s.split_once("__"))
+        {
+            let owner_enc = prog_part.split_once("_e").map_or(prog_part, |(p, _)| p);
+            format!("__coblang_prog_{owner_enc}")
         } else {
             sym_name.clone()
         };
@@ -1658,20 +1781,64 @@ fn lower_program_func<'ctx>(
     );
     let _ = rw.out_module.body().append_operation(fn_op);
 
+    emit_program_aliases_and_cancel_hooks(
+        rw,
+        (&sym_name, &raw_c_alias, &c_abi_params),
+        fn_ty,
+        i32_ty,
+        loc,
+    );
+
+    sym_name
+}
+
+/// Emits C-ABI alias wrappers, `CANCEL` reset hooks, and deduplicated `ENTRY` public wrappers.
+///
+/// # Arguments
+///
+/// * `rw` - Mutable LLVM rewrite state.
+/// * `names` - Tuple `(sym_name, raw_c_alias, c_abi_params)`.
+/// * `fn_ty` - Zero-argument `() -> i32` program function type.
+/// * `i32_ty` - MLIR `i32` integer type.
+/// * `loc` - Source location for synthesized wrapper ops.
+fn emit_program_aliases_and_cancel_hooks<'ctx>(
+    rw: &mut LlvmRewriteState<'ctx>,
+    names: (&str, &str, &str),
+    fn_ty: FunctionType<'ctx>,
+    i32_ty: Type<'ctx>,
+    loc: Location<'ctx>,
+) {
+    let (sym_name, raw_c_alias, c_abi_params) = names;
     if !raw_c_alias.is_empty() {
         emit_c_alias_wrapper(
             rw,
-            (&sym_name, &raw_c_alias, &c_abi_params),
+            (sym_name, raw_c_alias, c_abi_params),
             fn_ty,
             i32_ty,
             loc,
         );
     }
     if let Some(encoded) = sym_name.strip_prefix("__coblang_prog_") {
-        emit_cancel_reset_hook(rw, &sym_name, encoded, loc);
+        emit_cancel_reset_hook(rw, sym_name, encoded, loc);
+    } else if let Some((prog_part, alt_enc)) = sym_name
+        .strip_prefix("__coblang_alt_")
+        .and_then(|s| s.split_once("__"))
+    {
+        let owner_enc = prog_part.split_once("_e").map_or(prog_part, |(p, _)| p);
+        let owner_prog_sym = format!("__coblang_prog_{owner_enc}");
+        let alt_cancel_suffix = format!("alt_{prog_part}__{alt_enc}");
+        emit_cancel_reset_hook(rw, &owner_prog_sym, &alt_cancel_suffix, loc);
+        let pub_prog_sym = format!("__coblang_prog_{alt_enc}");
+        if rw.defined_prog_wrappers.insert(pub_prog_sym.clone()) {
+            emit_zero_arg_c_alias(rw, sym_name, &pub_prog_sym, fn_ty, i32_ty, loc);
+            emit_void_cancel_forward_alias(
+                rw,
+                &format!("__coblang_cancel_{alt_cancel_suffix}"),
+                &format!("__coblang_cancel_{alt_enc}"),
+                loc,
+            );
+        }
     }
-
-    sym_name
 }
 
 /// Builds `func.func` visibility and LLVM passthrough attributes for a lowered `cobol.program`.
@@ -1910,6 +2077,43 @@ fn emit_zero_arg_c_alias<'ctx>(
         StringAttribute::new(raw, raw_c_alias),
         TypeAttribute::new(fn_ty.into()),
         alias_region,
+        &[],
+        loc,
+    );
+    let _ = rw.out_module.body().append_operation(alias_fn);
+}
+
+/// Emits a zero-parameter `() -> ()` cancel-hook alias forwarding directly to `target_cancel_sym`.
+///
+/// # Arguments
+///
+/// * `rw` - Rewrite state.
+/// * `target_cancel_sym` - Owning cancel reset function symbol.
+/// * `alias_cancel_sym` - Public `__coblang_cancel_<ENC>` forwarding symbol.
+/// * `loc` - Source location.
+fn emit_void_cancel_forward_alias<'ctx>(
+    rw: &LlvmRewriteState<'ctx>,
+    target_cancel_sym: &str,
+    alias_cancel_sym: &str,
+    loc: Location<'ctx>,
+) {
+    let raw = rw.ctx.raw();
+    let region = Region::new();
+    let blk = region.append_block(Block::new(&[]));
+    let _ = blk.append_operation(func::call(
+        raw,
+        FlatSymbolRefAttribute::new(raw, target_cancel_sym),
+        &[],
+        &[],
+        loc,
+    ));
+    let _ = blk.append_operation(func::r#return(&[], loc));
+    let void_fn_ty = FunctionType::new(raw, &[], &[]);
+    let alias_fn = func::func(
+        raw,
+        StringAttribute::new(raw, alias_cancel_sym),
+        TypeAttribute::new(void_fn_ty.into()),
+        region,
         &[],
         loc,
     );
@@ -2438,7 +2642,7 @@ fn rewrite_scf_for<'a, 'ctx>(
     cursor.termination = BlockTermination::Open;
 }
 
-/// Clones a single-result standard `arith.*` or `llvm.*` operation with remapped operands.
+/// Clones a standard `arith.*`, `llvm.*`, or `func.call` operation with remapped operands and results.
 ///
 /// # Arguments
 ///
@@ -2461,6 +2665,22 @@ fn clone_standard_op<'a, 'ctx>(
     let res_tys: Vec<_> = (0..op.result_count())
         .filter_map(|r_idx| op.result(r_idx).ok().map(|r| r.r#type()))
         .collect();
+    if op_name == "cobol_dec.call" {
+        let callee = read_str_attr(op, "callee");
+        let call_op = func::call(
+            rw.ctx.raw(),
+            FlatSymbolRefAttribute::new(rw.ctx.raw(), &callee),
+            &mapped_ops,
+            &res_tys,
+            loc,
+        );
+        let appended = cursor.current_block.append_operation(call_op);
+        let new_vals: Vec<_> = (0..res_tys.len())
+            .map(|r_idx| appended.result(r_idx).map_or(cursor.zero_i32, Value::from))
+            .collect();
+        record_ssa_results(op, &new_vals, cursor);
+        return;
+    }
     let mut attrs = Vec::new();
     for key in [
         "value",
@@ -2472,6 +2692,7 @@ fn clone_standard_op<'a, 'ctx>(
         "rawConstantIndices",
         "isVolatile",
         "mask",
+        "callee",
     ] {
         if let Ok(a) = op.attribute(key) {
             attrs.push((Identifier::new(rw.ctx.raw(), key), a));
@@ -2503,8 +2724,11 @@ fn clone_standard_op<'a, 'ctx>(
         }
         record_ssa_results(op, &[new_val], cursor);
     } else {
-        let new_val = append_res0(cursor.current_block, cloned, cursor.zero_i32);
-        record_ssa_results(op, &[new_val], cursor);
+        let appended = cursor.current_block.append_operation(cloned);
+        let new_vals: Vec<_> = (0..res_tys.len())
+            .map(|r_idx| appended.result(r_idx).map_or(cursor.zero_i32, Value::from))
+            .collect();
+        record_ssa_results(op, &new_vals, cursor);
     }
 }
 
@@ -2834,18 +3058,16 @@ fn lower_move_op<'a, 'ctx>(
         src_i32
     };
 
-    #[cfg(target_endian = "little")]
-    let stored_val = if encoding == "i32_to_be" && dst_len > 1 {
-        append_res0(
-            cursor.current_block,
-            llvm::intr_bswap(narrowed, target_int_ty, loc),
-            narrowed,
-        )
-    } else {
-        narrowed
-    };
-    #[cfg(not(target_endian = "little"))]
-    let stored_val = narrowed;
+    let stored_val =
+        if !rw.target_endianness.is_big_endian() && encoding == "i32_to_be" && dst_len > 1 {
+            append_res0(
+                cursor.current_block,
+                llvm::intr_bswap(narrowed, target_int_ty, loc),
+                narrowed,
+            )
+        } else {
+            narrowed
+        };
 
     let _ = cursor.current_block.append_operation(llvm::store(
         raw,
@@ -4137,31 +4359,7 @@ fn emit_func_symbol_ptr<'ctx, 'a>(
 ///
 /// * `rw` - Module rewrite state.
 fn emit_tu_registration_ctor_func(rw: &LlvmRewriteState<'_>) -> bool {
-    let mut specs: Vec<(String, String, Option<String>)> = Vec::new();
-    for (prog_sym, raw_c_alias, has_cancel) in &rw.registered_tu_progs {
-        let encoded = prog_sym.strip_prefix("__coblang_prog_").unwrap_or(prog_sym);
-        let Some(logical_name) = decode_mangled_cobol_prog_suffix(encoded) else {
-            continue;
-        };
-        if logical_name.starts_with("__OO_M_") || logical_name.starts_with("__UDF_") {
-            continue;
-        }
-        let flags_bits = u8::from(rw.nonrec_init_syms.contains(prog_sym))
-            | (u8::from(rw.chaining_syms.contains(prog_sym)) << 1);
-        let cancel_opt = has_cancel.then(|| format!("__coblang_cancel_{encoded}"));
-        specs.push((
-            format!("{logical_name}\t{flags_bits}"),
-            prog_sym.clone(),
-            cancel_opt.clone(),
-        ));
-        if !raw_c_alias.is_empty() && !raw_c_alias.eq_ignore_ascii_case(&logical_name) {
-            specs.push((
-                format!("{raw_c_alias}\t{flags_bits}"),
-                prog_sym.clone(),
-                cancel_opt,
-            ));
-        }
-    }
+    let specs = collect_tu_registration_specs(rw);
     if specs.is_empty() {
         return false;
     }
@@ -4233,6 +4431,55 @@ fn emit_tu_registration_ctor_func(rw: &LlvmRewriteState<'_>) -> bool {
     );
     let _ = rw.out_module.body().append_operation(ctor_fn);
     true
+}
+
+/// Collects `(wire_name_with_flags, prog_sym, optional_cancel_sym)` tuples for `@__coblang_register_tu`.
+///
+/// # Arguments
+///
+/// * `rw` - Module rewrite state.
+#[must_use]
+fn collect_tu_registration_specs(
+    rw: &LlvmRewriteState<'_>,
+) -> Vec<(String, String, Option<String>)> {
+    let mut specs: Vec<(String, String, Option<String>)> = Vec::new();
+    for (prog_sym, raw_c_alias, has_cancel) in &rw.registered_tu_progs {
+        let (encoded, is_alt_entry, cancel_suffix) = if let Some((prog_part, alt_enc)) = prog_sym
+            .strip_prefix("__coblang_alt_")
+            .and_then(|s| s.split_once("__"))
+        {
+            (alt_enc, true, format!("alt_{prog_part}__{alt_enc}"))
+        } else {
+            let enc = prog_sym.strip_prefix("__coblang_prog_").unwrap_or(prog_sym);
+            (enc, false, String::from(enc))
+        };
+        let Some(logical_name) = decode_mangled_cobol_prog_suffix(encoded) else {
+            continue;
+        };
+        if logical_name.starts_with("__OO_M_") || logical_name.starts_with("__UDF_") {
+            continue;
+        }
+        let mut flags_bits = u8::from(rw.nonrec_init_syms.contains(prog_sym))
+            | (u8::from(rw.chaining_syms.contains(prog_sym)) << 1);
+        if is_alt_entry {
+            flags_bits |= 8;
+        }
+        let cancel_opt = has_cancel.then(|| format!("__coblang_cancel_{cancel_suffix}"));
+        specs.push((
+            format!("{logical_name}\t{flags_bits}"),
+            prog_sym.clone(),
+            cancel_opt.clone(),
+        ));
+        if !raw_c_alias.is_empty() && !raw_c_alias.eq_ignore_ascii_case(&logical_name) {
+            let alias_flags = flags_bits | 8;
+            specs.push((
+                format!("{raw_c_alias}\t{alias_flags}"),
+                prog_sym.clone(),
+                cancel_opt,
+            ));
+        }
+    }
+    specs
 }
 
 /// Emits `@"wizer.initialize"()` calling `@__wasm_call_ctors()` + `@coblang_rt_wasm_preinit()` on

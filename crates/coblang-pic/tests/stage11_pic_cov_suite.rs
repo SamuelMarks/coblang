@@ -867,3 +867,38 @@ fn phase6_fast_inspect_window_and_backward_fallbacks() {
     );
     assert_eq!(&buf, b"WYYYYY");
 }
+
+/// Covers 64-bit `rescale_and_fit_i128` positive and negative `scale_diff` branches in `format_i128_fast_wire`.
+#[test]
+fn phase6_fast_wire_rescale_positive_and_negative_scale_diff() -> Result<()> {
+    use coblang_pic::{FastNumericEditTemplate, format_i128_fast_wire};
+
+    let cfg = NumericEditConfig::standard(
+        DigitCount::try_new(5)?,
+        ScaleFactor::ZERO,
+        Signedness::Unsigned,
+        BlankZeroSpec::RetainZero,
+    );
+    let ops = [PicEditOp::DigitSlot; 5];
+    let Some(tmpl) = FastNumericEditTemplate::try_compile(&ops, cfg) else {
+        return Err(coblang_common::CoblangError::PictureCodec {
+            picture: String::from("9(5)"),
+            message: String::from("expected FastNumericEditTemplate compilation"),
+        });
+    };
+    let wire = tmpl.encode_wire();
+    let mut dst = [0_u8; 5];
+
+    format_i128_fast_wire(123, 2, &wire, &mut dst)?;
+    assert_eq!(&dst, b"12300");
+
+    format_i128_fast_wire(123, 6, &wire, &mut dst)?;
+    assert_eq!(&dst, b"00000");
+
+    format_i128_fast_wire(12345, -2, &wire, &mut dst)?;
+    assert_eq!(&dst, b"00123");
+
+    format_i128_fast_wire(12345, -25, &wire, &mut dst)?;
+    assert_eq!(&dst, b"00000");
+    Ok(())
+}

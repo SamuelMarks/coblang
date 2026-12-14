@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use coblang_common::{
-    CoblangError, Dialect, PointerByteWidth, Result, SourceFormat, TargetArch, TargetDataModel,
-    TargetOsFamily,
+    CoblangError, CodepageId, Dialect, PointerByteWidth, Result, SourceFormat, StandardEra,
+    TargetArch, TargetDataModel, TargetOsFamily,
 };
 
 /// Returns the host compile-time default [`TargetDataModel`] (`Llp64` on Windows, `Lp64` on Unix).
@@ -576,6 +576,12 @@ pub struct DialectConfig {
     pub internal_charset: crate::ebcdic_table::InternalCharsetMode,
     /// Active paired 256-byte EBCDIC<->ASCII translation tables (`-febcdic-table=`).
     pub ebcdic_tables: crate::ebcdic_table::EbcdicTranslationTables,
+    /// Source-file input character encoding (`-finput-charset=`, default `Utf8`).
+    pub input_codepage: CodepageId,
+    /// Runtime execution alphanumeric character encoding (`-fexec-charset=`, default `Utf8`).
+    pub exec_codepage: CodepageId,
+    /// Runtime execution `USAGE NATIONAL` character encoding (`-fexec-national-charset=`, default `Utf16Be`).
+    pub exec_national_codepage: CodepageId,
     /// Initial `EC-BOUND-*` runtime checking toggles (`-debug` / `-fec=` / `-fno-ec=`).
     pub bounds_checks: InitialBoundsChecks,
     /// Chained `REDEFINES` policy.
@@ -695,6 +701,9 @@ impl DialectConfig {
             default_file_colseq: DefaultColSeqMode::AsciiNative,
             internal_charset: crate::ebcdic_table::InternalCharsetMode::Ascii,
             ebcdic_tables: crate::ebcdic_table::EbcdicTranslationTables::default(),
+            input_codepage: CodepageId::Utf8,
+            exec_codepage: CodepageId::Utf8,
+            exec_national_codepage: CodepageId::Utf16Be,
             bounds_checks: InitialBoundsChecks::default(),
             indirect_redefines: RedefinesChainPolicy::DirectOnly,
             larger_redefines: FeatureDisposition::Error,
@@ -721,6 +730,15 @@ impl DialectConfig {
         };
         apply_dialect_overrides(&mut cfg, dialect);
         cfg
+    }
+
+    /// Returns `true` when `-fref-mod-group-bounds` enables group-extent reference-modification bounds on subordinate items.
+    #[must_use]
+    pub fn ref_mod_group_bounds(&self) -> bool {
+        matches!(
+            self.feature_rules.get("ref-mod-group-bounds"),
+            Some(FeatureDisposition::Ok | FeatureDisposition::Warning)
+        )
     }
 
     /// Updates `target_arch`, `target_os`, `data_model`, and `pointer_width` to match `triple`
@@ -1213,34 +1231,9 @@ impl DialectConfig {
         line: usize,
     ) -> Result<()> {
         match key {
-            "relax-syntax-checks" | "relax-syntax" => match lower_val {
-                "yes" | "true" => {
-                    self.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
-                    self.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
-                    self.screen_conflict_policy = ScreenConflictPolicy::RelaxedWarning;
-                    if self.area_check == AreaCheckMode::Error {
-                        self.area_check = AreaCheckMode::Warn;
-                    }
-                    self.feature_rules
-                        .insert(String::from("redefines-with-value"), FeatureDisposition::Ok);
-                }
-                "no" | "false" => {
-                    self.relaxed_syntax = RelaxedSyntaxMode::Strict;
-                    self.explicit_relax_syntax = ExplicitSyntaxRelaxation::DefaultStandard;
-                    self.screen_conflict_policy = ScreenConflictPolicy::StrictError;
-                    self.area_check = match self.area_check {
-                        AreaCheckMode::Disabled => AreaCheckMode::Warn,
-                        AreaCheckMode::Warn | AreaCheckMode::Error => AreaCheckMode::Error,
-                    };
-                    if matches!(self.base_dialect, Dialect::Gnu | Dialect::MicroFocus) {
-                        self.feature_rules
-                            .entry(String::from("control-division"))
-                            .or_insert(FeatureDisposition::Ok);
-                    }
-                    let _ = self.feature_rules.remove("redefines-with-value");
-                }
-                _ => return Err(conf_err(source_path, line, key, raw_val)),
-            },
+            "relax-syntax-checks" | "relax-syntax" => {
+                self.apply_relax_syntax_key(lower_val, raw_val, source_path, line, key)?;
+            }
             "defaultbyte" => {
                 self.default_byte =
                     parse_default_byte_value(raw_val, lower_val, source_path, line, key)?;
@@ -1305,9 +1298,74 @@ impl DialectConfig {
                 }
                 _ => return Err(conf_err(source_path, line, key, raw_val)),
             },
+            "ref-mod-group-bounds" => match lower_val {
+                "yes" | "true" | "ok" | "warning" => {
+                    let _ = self
+                        .feature_rules
+                        .insert(String::from("ref-mod-group-bounds"), FeatureDisposition::Ok);
+                }
+                "no" | "false" | "off" | "error" | "unconformable" => {
+                    let _ = self.feature_rules.remove("ref-mod-group-bounds");
+                }
+                _ => return Err(conf_err(source_path, line, key, raw_val)),
+            },
             _ => {
                 self.apply_copy_or_feature_rule_key(key, lower_val, raw_val, source_path, line)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Applies `relax-syntax-checks` / `relax-syntax` boolean `.conf` directives.
+    ///
+    /// # Arguments
+    ///
+    /// * `lower_val` - Lowercased unquoted value.
+    /// * `raw_val` - Original value text for diagnostics.
+    /// * `source_path` - Origin path for diagnostics.
+    /// * `line` - 1-based line number.
+    /// * `key` - Configuration key name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::ConfigLoad`] if `lower_val` is not a boolean token.
+    fn apply_relax_syntax_key(
+        &mut self,
+        lower_val: &str,
+        raw_val: &str,
+        source_path: &str,
+        line: usize,
+        key: &str,
+    ) -> Result<()> {
+        match lower_val {
+            "yes" | "true" => {
+                self.relaxed_syntax = RelaxedSyntaxMode::Relaxed;
+                self.explicit_relax_syntax = ExplicitSyntaxRelaxation::ExplicitlyRelaxed;
+                self.screen_conflict_policy = ScreenConflictPolicy::RelaxedWarning;
+                if self.area_check == AreaCheckMode::Error {
+                    self.area_check = AreaCheckMode::Warn;
+                }
+                let _ = self
+                    .feature_rules
+                    .insert(String::from("redefines-with-value"), FeatureDisposition::Ok);
+            }
+            "no" | "false" => {
+                self.relaxed_syntax = RelaxedSyntaxMode::Strict;
+                self.explicit_relax_syntax = ExplicitSyntaxRelaxation::DefaultStandard;
+                self.screen_conflict_policy = ScreenConflictPolicy::StrictError;
+                self.area_check = match self.area_check {
+                    AreaCheckMode::Disabled => AreaCheckMode::Warn,
+                    AreaCheckMode::Warn | AreaCheckMode::Error => AreaCheckMode::Error,
+                };
+                if matches!(self.base_dialect, Dialect::Gnu | Dialect::MicroFocus) {
+                    let _ = self
+                        .feature_rules
+                        .entry(String::from("control-division"))
+                        .or_insert(FeatureDisposition::Ok);
+                }
+                let _ = self.feature_rules.remove("redefines-with-value");
+            }
+            _ => return Err(conf_err(source_path, line, key, raw_val)),
         }
         Ok(())
     }
@@ -1475,8 +1533,26 @@ impl DialectConfig {
                         .apply_ec_cli_flag(BoundCheckToggle::EnabledFatal, raw_val);
                 }
             }
-            "exec-national-charset" | "exec-charset" => {
-                if !Self::is_supported_exec_charset_name(lower_val) {
+            "input-charset" => {
+                let cp = CodepageId::from_alias(lower_val)
+                    .ok_or_else(|| conf_err(source_path, line, key, raw_val))?;
+                self.input_codepage = cp;
+            }
+            "exec-charset" => {
+                if let Some(cp) = CodepageId::from_alias(lower_val) {
+                    self.exec_codepage = cp;
+                } else if Self::is_supported_exec_charset_name(lower_val) {
+                    self.exec_codepage = CodepageId::Ibm037;
+                } else {
+                    return Err(conf_err(source_path, line, key, raw_val));
+                }
+            }
+            "exec-national-charset" => {
+                if let Some(cp) = CodepageId::from_alias(lower_val) {
+                    self.exec_national_codepage = cp;
+                } else if Self::is_supported_exec_charset_name(lower_val) {
+                    self.exec_national_codepage = CodepageId::Ibm037;
+                } else {
                     return Err(conf_err(source_path, line, key, raw_val));
                 }
             }
@@ -1514,25 +1590,14 @@ impl DialectConfig {
         Ok(())
     }
 
-    /// Returns `true` when `lower_val` names a recognized Unicode, ASCII, or EBCDIC charset.
+    /// Returns `true` when `lower_val` names a recognized built-in EBCDIC translation table.
     ///
     /// # Arguments
     ///
     /// * `lower_val` - Lowercased unquoted charset name.
     #[must_use]
     fn is_supported_exec_charset_name(lower_val: &str) -> bool {
-        matches!(
-            lower_val,
-            "utf-8"
-                | "utf8"
-                | "utf-16"
-                | "utf16"
-                | "utf-16be"
-                | "utf16be"
-                | "utf-16le"
-                | "utf16le"
-                | "ascii"
-        ) || crate::ebcdic_table::EbcdicTranslationTables::from_builtin_name(lower_val).is_some()
+        crate::ebcdic_table::EbcdicTranslationTables::from_builtin_name(lower_val).is_some()
     }
 
     /// Applies `-fregister=name1,name2` (e.g. `LIN,COL`) onto `self`.
@@ -1783,6 +1848,7 @@ const KNOWN_CONF_FEATURE_KEYS: &[&str] = &[
     "acucomment",
     "align-opt",
     "align-record",
+    "allocate-statement",
     "alter-statement",
     "arithmetic-osvs",
     "assign-disk-from",
@@ -1795,6 +1861,7 @@ const KNOWN_CONF_FEATURE_KEYS: &[&str] = &[
     "call-convention-linkage",
     "call-convention-mnemonic",
     "call-overflow",
+    "call-statement",
     "comment-paragraphs",
     "console-is-crt",
     "constant-01",
@@ -1802,6 +1869,7 @@ const KNOWN_CONF_FEATURE_KEYS: &[&str] = &[
     "constant-section",
     "continue-after",
     "control-division",
+    "copy-statement",
     "data-records-clause",
     "debugging-line",
     "debugging-mode",
@@ -1810,23 +1878,31 @@ const KNOWN_CONF_FEATURE_KEYS: &[&str] = &[
     "device-mnemonics",
     "display-special-fig-consts",
     "ebcdic-symbolic-characters",
+    "ec-exception",
     "eject-statement",
     "entry-statement",
     "evaluate-statement",
     "examine-statement",
     "filename-mapping",
+    "float-decimal-usage",
+    "free-format",
     "free-redefines-position",
+    "function-id",
     "goto-entry",
     "goto-statement-without-name",
     "hexadecimal-boolean",
     "hexadecimal-national-literals",
+    "hexadecimal-utf8-literals",
     "hostsign",
     "hp-octal-literals",
     "implicit-assign-dynamic-var",
     "incorrect-conf-sec-order",
+    "indexed-by-clause",
+    "indexed-organization",
     "init-justify",
     "initialize-statement",
     "inspect-statement",
+    "json-statement",
     "keycompress",
     "label-records-clause",
     "length-in-data-division",
@@ -1847,6 +1923,7 @@ const KNOWN_CONF_FEATURE_KEYS: &[&str] = &[
     "multiple-file-tape-clause",
     "national-character-literals",
     "national-literals",
+    "national-usage",
     "next-sentence-phrase",
     "no-echo-means-secure",
     "nonnumeric-with-numeric-group-usage",
@@ -1871,12 +1948,16 @@ const KNOWN_CONF_FEATURE_KEYS: &[&str] = &[
     "records-mismatch-record-clause",
     "redefines-with-value",
     "reference-bounds-check",
+    "reference-modification",
     "reference-out-of-declaratives",
     "relax-level-hierarchy",
+    "renames-clause",
     "renames-uncommon-levels",
+    "replace-statement",
     "report-column-plus",
     "report-writer",
     "same-as-clause",
+    "scope-terminators",
     "search-statement",
     "section-segments",
     "self-call-recursive",
@@ -1894,10 +1975,14 @@ const KNOWN_CONF_FEATURE_KEYS: &[&str] = &[
     "synchronized-clause",
     "title-statement",
     "top-level-occurs-clause",
+    "transaction-statement",
     "type-to-clause",
     "unstring-statement",
     "usage-type",
     "use-for-debugging",
+    "utf8-literals",
+    "utf8-usage",
+    "validate-statement",
     "value-of-clause",
     "vsam-status",
     "word-continuation",
@@ -1950,57 +2035,264 @@ fn apply_preprocessor_feature_defaults(cfg: &mut DialectConfig, dialect: Dialect
         .insert(String::from("define-constant-directive"), def_const);
 }
 
-/// Populates era-specific CODASYL/ANSI feature dispositions for pre-COBOL-85 dialects (`COBOL-60` through `COBOL-74`).
-///
-/// # Arguments
-///
-/// * `cfg` - Mutable [`DialectConfig`] updated in place.
-/// * `dialect` - Pre-COBOL-85 [`Dialect`] (`Cobol60`..=`Cobol74`).
-fn apply_pre_cobol85_era_rules(cfg: &mut DialectConfig, dialect: Dialect) {
-    let has_sort_report = !matches!(dialect, Dialect::Cobol60 | Dialect::Cobol61);
-    let has_search = matches!(
-        dialect,
-        Dialect::Cobol65 | Dialect::Cobol68 | Dialect::Cobol74
-    );
-    let is_cobol74 = dialect == Dialect::Cobol74;
-    let has_const_sec = matches!(
-        dialect,
-        Dialect::Cobol60 | Dialect::Cobol61 | Dialect::Cobol61Extended | Dialect::Cobol65
-    );
-    let gate = |ok: bool| {
-        if ok {
-            FeatureDisposition::Ok
-        } else {
-            FeatureDisposition::Unconformable
-        }
-    };
-    for (key, disp) in [
-        ("comment-paragraphs", FeatureDisposition::Ok),
-        ("alter-statement", FeatureDisposition::Ok),
-        ("goto-statement-without-name", FeatureDisposition::Ok),
-        ("stop-literal-statement", FeatureDisposition::Ok),
-        ("memory-size-clause", FeatureDisposition::Ok),
-        ("constant-section", gate(has_const_sec)),
-        ("note-statement", gate(!is_cobol74)),
-        (
-            "examine-statement",
-            if is_cobol74 {
+/// Declarative chronological standard capability profile across all 10 formal COBOL standards (`1960`–`2023`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StandardEraProfile {
+    /// Active chronological [`StandardEra`].
+    pub era: StandardEra,
+    /// Default fixed-format Area A / Area B placement diagnostic mode.
+    pub area_check: AreaCheckMode,
+    /// Maximum user-defined word length (`30` in `1960`–`1985`, `63` in `2002`–`2023`).
+    pub max_word_length: u16,
+    /// Maximum alphanumeric literal byte length (`120` in `1960`–`1974`, `160` in `1985`, `8191` in `2002`–`2023`).
+    pub max_literal_length: u32,
+    /// Maximum numeric `PICTURE` digit count (`18` in `1960`–`1985`, `38` in `2002`–`2023`).
+    pub max_pic_digits: u8,
+    /// Policy for `REDEFINES` items larger than the redefined storage.
+    pub larger_redefines: FeatureDisposition,
+    /// Default `SCREEN SECTION` rule profile.
+    pub screen_section_rules: ScreenSectionRules,
+    /// `CONSTANT SECTION` disposition (`Ok` in `1960`–`1965`, `Unconformable` from `1968` onward).
+    pub constant_section: FeatureDisposition,
+    /// `NOTE` comment verb/paragraph disposition (`Ok` in `1960`–`1968`, `Unconformable` from `1974` onward).
+    pub note_statement: FeatureDisposition,
+    /// `EXAMINE` verb disposition (`Ok` in `1960`–`1968`, `Obsolete` in `1974`, `Unconformable` from `1985` onward).
+    pub examine_statement: FeatureDisposition,
+    /// Level-`66` `RENAMES` clause disposition (`Ok` from `COBOL-61` onward).
+    pub renames_clause: FeatureDisposition,
+    /// `SORT` verb and `SD` disposition (`Ok` from `COBOL-61 Extended` onward).
+    pub sort_statement: FeatureDisposition,
+    /// Declarative `REPORT SECTION` / `RD` disposition (`Ok` from `COBOL-61 Extended` onward).
+    pub report_writer: FeatureDisposition,
+    /// `OCCURS ... INDEXED BY` disposition (`Ok` from `COBOL-65` onward).
+    pub indexed_by_clause: FeatureDisposition,
+    /// Linear `SEARCH` and binary `SEARCH ALL` disposition (`Ok` from `COBOL-65` onward).
+    pub search_statement: FeatureDisposition,
+    /// `COPY` library inclusion disposition (`Ok` from `COBOL-68` onward).
+    pub copy_statement: FeatureDisposition,
+    /// Inter-program `CALL` disposition (`Ok` from `COBOL-68` onward).
+    pub call_statement: FeatureDisposition,
+    /// `INSPECT` verb disposition (`Ok` from `COBOL-74` onward).
+    pub inspect_statement: FeatureDisposition,
+    /// `STRING` verb disposition (`Ok` from `COBOL-74` onward).
+    pub string_statement: FeatureDisposition,
+    /// `UNSTRING` verb disposition (`Ok` from `COBOL-74` onward).
+    pub unstring_statement: FeatureDisposition,
+    /// `MERGE` verb disposition (`Ok` from `COBOL-74` onward).
+    pub merge_statement: FeatureDisposition,
+    /// `ORGANIZATION IS INDEXED` (`ISAM`) disposition (`Ok` from `COBOL-74` onward).
+    pub indexed_organization: FeatureDisposition,
+    /// Explicit `END-IF`..`END-WRITE` scope-terminator disposition (`Ok` from `COBOL-85` onward).
+    pub scope_terminators: FeatureDisposition,
+    /// `EVALUATE` verb disposition (`Ok` from `COBOL-85` onward).
+    pub evaluate_statement: FeatureDisposition,
+    /// `INITIALIZE` verb disposition (`Ok` from `COBOL-85` onward).
+    pub initialize_statement: FeatureDisposition,
+    /// `(offset:length)` reference-modification disposition (`Ok` from `COBOL-85` onward).
+    pub reference_modification: FeatureDisposition,
+    /// Phase-2 `REPLACE` pseudo-text statement disposition (`Ok` from `COBOL-85` onward).
+    pub replace_statement: FeatureDisposition,
+    /// Free Reference Format (`>>SOURCE FORMAT IS FREE`) disposition (`Ok` from `COBOL-2002` onward).
+    pub free_format: FeatureDisposition,
+    /// Object-Oriented COBOL (`CLASS-ID`, `INTERFACE-ID`, `INVOKE`) disposition (`Ok` from `COBOL-2002` onward).
+    pub oo_cobol: FeatureDisposition,
+    /// `USAGE NATIONAL` (`UTF-16`) disposition (`Ok` from `COBOL-2002` onward).
+    pub national_usage: FeatureDisposition,
+    /// `ALLOCATE` and `FREE` dynamic memory verb disposition (`Ok` from `COBOL-2002` onward).
+    pub allocate_statement: FeatureDisposition,
+    /// `EC-*` `RAISE` / `RESUME` structured exception disposition (`Ok` from `COBOL-2002` onward).
+    pub ec_exception: FeatureDisposition,
+    /// `FUNCTION-ID` user-defined function disposition (`Ok` from `COBOL-2002` onward).
+    pub function_id: FeatureDisposition,
+    /// `IS TYPEDEF` / `USAGE type-name` strong type disposition (`Ok` from `COBOL-2002` onward).
+    pub usage_type: FeatureDisposition,
+    /// IEEE 754-2008 `FLOAT-DECIMAL-16` / `FLOAT-DECIMAL-34` disposition (`Ok` from `COBOL-2014` onward).
+    pub float_decimal_usage: FeatureDisposition,
+    /// `VALIDATE` verb disposition (`Ok` from `COBOL-2014` onward).
+    pub validate_statement: FeatureDisposition,
+    /// Native `PIC U` / `USAGE UTF-8` disposition (`Ok` in `COBOL-2023`).
+    pub utf8_usage: FeatureDisposition,
+    /// `U"..."` / `UX"..."` UTF-8 literal disposition (`Ok` in `COBOL-2023`).
+    pub utf8_literals: FeatureDisposition,
+    /// `JSON PARSE` / `JSON GENERATE` disposition (`Ok` in `COBOL-2023`).
+    pub json_statement: FeatureDisposition,
+    /// `CONTINUE AFTER <seconds> SECONDS` disposition (`Ok` in `COBOL-2023`).
+    pub continue_after: FeatureDisposition,
+    /// Transactional `COMMIT` and `ROLLBACK` statement disposition (`Ok` in `COBOL-2023`).
+    pub transaction_statement: FeatureDisposition,
+}
+
+impl StandardEraProfile {
+    /// Computes the exhaustive [`StandardEraProfile`] for `era` using chronological ordering on [`StandardEra`].
+    ///
+    /// # Arguments
+    ///
+    /// * `era` - Target formal standard era (`Cobol60`..=`Cobol2023`).
+    #[must_use]
+    pub fn for_era(era: StandardEra) -> Self {
+        let gate = |ok: bool| {
+            if ok {
+                FeatureDisposition::Ok
+            } else {
+                FeatureDisposition::Unconformable
+            }
+        };
+        let is_modern_2002 = era >= StandardEra::Cobol2002;
+        Self {
+            era,
+            area_check: if is_modern_2002 {
+                AreaCheckMode::Disabled
+            } else {
+                AreaCheckMode::Error
+            },
+            max_word_length: if is_modern_2002 { 63 } else { 30 },
+            max_literal_length: if is_modern_2002 {
+                8191
+            } else if era == StandardEra::Cobol85 {
+                160
+            } else {
+                120
+            },
+            max_pic_digits: if is_modern_2002 { 38 } else { 18 },
+            larger_redefines: if is_modern_2002 {
+                FeatureDisposition::Error
+            } else {
+                FeatureDisposition::Unconformable
+            },
+            screen_section_rules: if is_modern_2002 {
+                ScreenSectionRules::Std
+            } else {
+                ScreenSectionRules::Gc
+            },
+            constant_section: gate(era <= StandardEra::Cobol65),
+            note_statement: gate(era <= StandardEra::Cobol68),
+            examine_statement: if era <= StandardEra::Cobol68 {
+                FeatureDisposition::Ok
+            } else if era == StandardEra::Cobol74 {
                 FeatureDisposition::Obsolete
             } else {
-                FeatureDisposition::Ok
+                FeatureDisposition::Unconformable
             },
-        ),
-        ("sort-statement", gate(has_sort_report)),
-        ("report-writer", gate(has_sort_report)),
-        ("search-statement", gate(has_search)),
-        ("inspect-statement", gate(is_cobol74)),
-        ("string-statement", gate(is_cobol74)),
-        ("unstring-statement", gate(is_cobol74)),
-        ("merge-statement", gate(is_cobol74)),
-        ("evaluate-statement", FeatureDisposition::Unconformable),
-        ("initialize-statement", FeatureDisposition::Unconformable),
-    ] {
-        let _ = cfg.feature_rules.insert(String::from(key), disp);
+            renames_clause: gate(era >= StandardEra::Cobol61),
+            sort_statement: gate(era >= StandardEra::Cobol61Extended),
+            report_writer: gate(era >= StandardEra::Cobol61Extended),
+            indexed_by_clause: gate(era >= StandardEra::Cobol65),
+            search_statement: gate(era >= StandardEra::Cobol65),
+            copy_statement: gate(era >= StandardEra::Cobol68),
+            call_statement: gate(era >= StandardEra::Cobol68),
+            inspect_statement: gate(era >= StandardEra::Cobol74),
+            string_statement: gate(era >= StandardEra::Cobol74),
+            unstring_statement: gate(era >= StandardEra::Cobol74),
+            merge_statement: gate(era >= StandardEra::Cobol74),
+            indexed_organization: gate(era >= StandardEra::Cobol74),
+            scope_terminators: gate(era >= StandardEra::Cobol85),
+            evaluate_statement: gate(era >= StandardEra::Cobol85),
+            initialize_statement: gate(era >= StandardEra::Cobol85),
+            reference_modification: gate(era >= StandardEra::Cobol85),
+            replace_statement: gate(era >= StandardEra::Cobol85),
+            free_format: gate(is_modern_2002),
+            oo_cobol: gate(is_modern_2002),
+            national_usage: gate(is_modern_2002),
+            allocate_statement: gate(is_modern_2002),
+            ec_exception: gate(is_modern_2002),
+            function_id: gate(is_modern_2002),
+            usage_type: gate(is_modern_2002),
+            float_decimal_usage: gate(era >= StandardEra::Cobol2014),
+            validate_statement: gate(era >= StandardEra::Cobol2014),
+            utf8_usage: gate(era >= StandardEra::Cobol2023),
+            utf8_literals: gate(era >= StandardEra::Cobol2023),
+            json_statement: gate(era >= StandardEra::Cobol2023),
+            continue_after: gate(era >= StandardEra::Cobol2023),
+            transaction_statement: gate(era >= StandardEra::Cobol2023),
+        }
+    }
+
+    /// Applies this [`StandardEraProfile`] onto `cfg`, populating limits, format rules, and `feature_rules`.
+    ///
+    /// # Arguments
+    ///
+    /// * `cfg` - Mutable [`DialectConfig`] updated in place.
+    pub fn apply_to_config(&self, cfg: &mut DialectConfig) {
+        cfg.area_check = self.area_check;
+        cfg.max_word_length = self.max_word_length;
+        cfg.max_literal_length = self.max_literal_length;
+        cfg.max_pic_digits = self.max_pic_digits;
+        cfg.pretty_display = DisplayFormatMode::IsoStandard;
+        cfg.larger_redefines = self.larger_redefines;
+        cfg.screen_section_rules = self.screen_section_rules;
+        let _ = cfg
+            .feature_rules
+            .insert(String::from("constant-section"), self.constant_section);
+        if self.era >= StandardEra::Cobol2002 {
+            let _ = cfg.disabled_registers.insert(String::from("WHEN-COMPILED"));
+            if self.era == StandardEra::Cobol2002 {
+                let _ = cfg.explicit_reserved_words.insert(String::from("TERMINAL"));
+                let _ = cfg.explicit_reserved_words.insert(String::from("SEND"));
+            }
+            if self.era < StandardEra::Cobol2023 {
+                let _ = cfg
+                    .feature_rules
+                    .insert(String::from("utf8-literals"), self.utf8_literals);
+                let _ = cfg.feature_rules.insert(
+                    String::from("hexadecimal-utf8-literals"),
+                    self.utf8_literals,
+                );
+            }
+        }
+        if self.era <= StandardEra::Cobol74 {
+            for (key, disp) in [
+                ("comment-paragraphs", FeatureDisposition::Ok),
+                ("alter-statement", FeatureDisposition::Ok),
+                ("goto-statement-without-name", FeatureDisposition::Ok),
+                ("stop-literal-statement", FeatureDisposition::Ok),
+                ("memory-size-clause", FeatureDisposition::Ok),
+                ("note-statement", self.note_statement),
+                ("examine-statement", self.examine_statement),
+                ("sort-statement", self.sort_statement),
+                ("report-writer", self.report_writer),
+                ("search-statement", self.search_statement),
+                ("inspect-statement", self.inspect_statement),
+                ("string-statement", self.string_statement),
+                ("unstring-statement", self.unstring_statement),
+                ("merge-statement", self.merge_statement),
+                ("evaluate-statement", self.evaluate_statement),
+                ("initialize-statement", self.initialize_statement),
+                ("oo-cobol", self.oo_cobol),
+                ("usage-type", self.usage_type),
+            ] {
+                let _ = cfg.feature_rules.insert(String::from(key), disp);
+            }
+        } else if self.era == StandardEra::Cobol85 {
+            let _ = cfg
+                .feature_rules
+                .insert(String::from("note-statement"), self.note_statement);
+            let _ = cfg
+                .feature_rules
+                .insert(String::from("examine-statement"), self.examine_statement);
+        }
+        for (key, disp) in [
+            ("renames-clause", self.renames_clause),
+            ("indexed-by-clause", self.indexed_by_clause),
+            ("copy-statement", self.copy_statement),
+            ("call-statement", self.call_statement),
+            ("indexed-organization", self.indexed_organization),
+            ("scope-terminators", self.scope_terminators),
+            ("reference-modification", self.reference_modification),
+            ("replace-statement", self.replace_statement),
+            ("free-format", self.free_format),
+            ("national-usage", self.national_usage),
+            ("allocate-statement", self.allocate_statement),
+            ("ec-exception", self.ec_exception),
+            ("function-id", self.function_id),
+            ("float-decimal-usage", self.float_decimal_usage),
+            ("validate-statement", self.validate_statement),
+            ("utf8-usage", self.utf8_usage),
+            ("json-statement", self.json_statement),
+            ("continue-after", self.continue_after),
+            ("transaction-statement", self.transaction_statement),
+        ] {
+            let _ = cfg.feature_rules.insert(String::from(key), disp);
+        }
     }
 }
 
@@ -2055,49 +2347,11 @@ fn apply_mf_dialect_overrides(cfg: &mut DialectConfig) {
 /// * `dialect` - Requested [`Dialect`].
 fn apply_dialect_overrides(cfg: &mut DialectConfig, dialect: Dialect) {
     apply_preprocessor_feature_defaults(cfg, dialect);
+    if let Some(era) = dialect.standard_era() {
+        StandardEraProfile::for_era(era).apply_to_config(cfg);
+        return;
+    }
     match dialect {
-        Dialect::Cobol60
-        | Dialect::Cobol61
-        | Dialect::Cobol61Extended
-        | Dialect::Cobol65
-        | Dialect::Cobol68
-        | Dialect::Cobol74 => {
-            cfg.area_check = AreaCheckMode::Error;
-            cfg.max_word_length = 30;
-            cfg.max_literal_length = 120;
-            cfg.max_pic_digits = 18;
-            cfg.pretty_display = DisplayFormatMode::IsoStandard;
-            cfg.larger_redefines = FeatureDisposition::Unconformable;
-            apply_pre_cobol85_era_rules(cfg, dialect);
-        }
-        Dialect::Cobol85 => {
-            cfg.area_check = AreaCheckMode::Error;
-            cfg.max_word_length = 30;
-            cfg.max_literal_length = 160;
-            cfg.max_pic_digits = 18;
-            cfg.pretty_display = DisplayFormatMode::IsoStandard;
-            cfg.larger_redefines = FeatureDisposition::Unconformable;
-            let _ = cfg.feature_rules.insert(
-                String::from("constant-section"),
-                FeatureDisposition::Unconformable,
-            );
-        }
-        Dialect::Cobol2002 | Dialect::Cobol2014 | Dialect::Cobol2023 => {
-            cfg.max_word_length = 63;
-            cfg.max_pic_digits = 38;
-            cfg.pretty_display = DisplayFormatMode::IsoStandard;
-            cfg.larger_redefines = FeatureDisposition::Error;
-            cfg.screen_section_rules = ScreenSectionRules::Std;
-            let _ = cfg.disabled_registers.insert(String::from("WHEN-COMPILED"));
-            let _ = cfg.feature_rules.insert(
-                String::from("constant-section"),
-                FeatureDisposition::Unconformable,
-            );
-            if dialect == Dialect::Cobol2002 {
-                let _ = cfg.explicit_reserved_words.insert(String::from("TERMINAL"));
-                let _ = cfg.explicit_reserved_words.insert(String::from("SEND"));
-            }
-        }
         Dialect::Gnu | Dialect::Default => {
             cfg.complex_odo = if dialect == Dialect::Gnu {
                 OdoComplexity::SimpleIsoOnly
@@ -2125,7 +2379,17 @@ fn apply_dialect_overrides(cfg: &mut DialectConfig, dialect: Dialect) {
             cfg.screen_section_rules = ScreenSectionRules::Acu;
             cfg.default_byte = Some(b' ');
         }
-        Dialect::XOpen => {
+        Dialect::XOpen
+        | Dialect::Cobol60
+        | Dialect::Cobol61
+        | Dialect::Cobol61Extended
+        | Dialect::Cobol65
+        | Dialect::Cobol68
+        | Dialect::Cobol74
+        | Dialect::Cobol85
+        | Dialect::Cobol2002
+        | Dialect::Cobol2014
+        | Dialect::Cobol2023 => {
             cfg.complex_odo = OdoComplexity::ComplexAllowed;
             cfg.larger_redefines = FeatureDisposition::Warning;
             cfg.relaxed_syntax = RelaxedSyntaxMode::Relaxed;

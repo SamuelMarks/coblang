@@ -5,7 +5,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use coblang_common::{DataItemId, DigitCount, LevelNumber, PackedByteLen, Result, SourceSpan};
+use coblang_common::{
+    DataItemId, DecimalOutlineDigitThreshold, DigitCount, LevelNumber, OptimizationLevel,
+    PackedByteLen, Result, SourceSpan,
+};
 use coblang_decimal::{OverpunchDialect, Uint256};
 use coblang_diag::SymbolInterner;
 use coblang_hir::{
@@ -16,13 +19,20 @@ use coblang_hir::{
     TruncationPolicy,
 };
 use coblang_intrinsics::IntrinsicId;
+use coblang_pic::{
+    FastEditSlotOp, FastFloatSymbol, FastNumericEditTemplate, HardDigitPresence, SuppressFillKind,
+};
 use melior::dialect::arith::CmpiPredicate;
-use melior::dialect::{arith, llvm, scf};
-use melior::ir::attribute::{DenseI32ArrayAttribute, IntegerAttribute};
+use melior::dialect::{arith, func, llvm, scf};
+use melior::ir::attribute::{
+    DenseI32ArrayAttribute, IntegerAttribute, StringAttribute, TypeAttribute,
+};
 use melior::ir::block::BlockLike;
 use melior::ir::operation::OperationBuilder;
-use melior::ir::r#type::IntegerType;
-use melior::ir::{Attribute, Block, Identifier, Location, Region, RegionLike, Type, Value};
+use melior::ir::r#type::{FunctionType, IntegerType};
+use melior::ir::{
+    Attribute, Block, Identifier, Location, Region, RegionLike, Type, Value, ValueLike,
+};
 
 use crate::lower_from_hir::{
     ModuleLowerState, ProgramLowerCtx, append_val, emit_fast_int_mod_rem, emit_i64,
@@ -30,6 +40,88 @@ use crate::lower_from_hir::{
 };
 use crate::ops::llvm_ptr_type;
 use crate::opt_fastpath::{FastIntWidth, ModuloSemantics, hardware_bounds, pow10_i128};
+
+/// Policy controlling inline vs. module-outlined MLIR emission for wide `19..=37`-digit fixed-point operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FastDecimalLoweringPolicy {
+    /// Active compiler [`OptimizationLevel`].
+    pub opt_level: OptimizationLevel,
+    /// Digit threshold (`1..=38`) at or above which codecs and wide `div_rem_pow10_rounded` helpers are outlined.
+    pub outline_threshold: DecimalOutlineDigitThreshold,
+}
+
+impl FastDecimalLoweringPolicy {
+    /// Constructs the default [`FastDecimalLoweringPolicy`] for `opt_level`
+    /// (`38` = fully inline at `-O3`; `19` = outline `19..=37`-digit helpers at `-O0..=-O2`/`-Os`/`-Oz`).
+    ///
+    /// # Arguments
+    ///
+    /// * `opt_level` - Active [`OptimizationLevel`].
+    #[must_use]
+    pub const fn for_opt_level(opt_level: OptimizationLevel) -> Self {
+        Self {
+            opt_level,
+            outline_threshold: DecimalOutlineDigitThreshold::default_for_opt_level(opt_level),
+        }
+    }
+
+    /// Constructs an explicit [`FastDecimalLoweringPolicy`] with a custom `outline_threshold`.
+    ///
+    /// # Arguments
+    ///
+    /// * `opt_level` - Active [`OptimizationLevel`].
+    /// * `outline_threshold` - Validated [`DecimalOutlineDigitThreshold`].
+    #[must_use]
+    pub const fn with_threshold(
+        opt_level: OptimizationLevel,
+        outline_threshold: DecimalOutlineDigitThreshold,
+    ) -> Self {
+        Self {
+            opt_level,
+            outline_threshold,
+        }
+    }
+
+    /// Returns `true` when an arithmetic/division operation of `digits` decimal digits should be outlined.
+    ///
+    /// # Arguments
+    ///
+    /// * `digits` - Declared or evaluated decimal digit count (`1..=75`).
+    #[must_use]
+    pub const fn should_outline_digits(self, digits: u8) -> bool {
+        !matches!(self.opt_level, OptimizationLevel::O3) && digits >= self.outline_threshold.get()
+    }
+
+    /// Returns `true` when a multi-byte `PackedBcd` / `ZonedDisplay` unpack or pack codec of `digits`
+    /// decimal digits should be outlined into a shared module-private helper (`>= 8` digits at `-O0..=-O2`/`-Os`/`-Oz`).
+    ///
+    /// # Arguments
+    ///
+    /// * `digits` - Declared storage `PICTURE` digit count (`1..=37`).
+    #[must_use]
+    pub const fn should_outline_codec_digits(self, digits: u8) -> bool {
+        let thresh = if self.outline_threshold.get() < 8 {
+            self.outline_threshold.get()
+        } else {
+            8
+        };
+        !matches!(self.opt_level, OptimizationLevel::O3) && digits >= thresh
+    }
+
+    /// Returns `true` when synthesized outlined helpers carry the LLVM `noinline` attribute
+    /// (active across `-O0..=-O2`/`-Os`/`-Oz` to prevent `LastCallToStaticBonus` re-inlining bloat; disabled at `-O3`).
+    #[must_use]
+    pub const fn mark_helpers_noinline(self) -> bool {
+        !matches!(self.opt_level, OptimizationLevel::O3)
+    }
+}
+
+impl Default for FastDecimalLoweringPolicy {
+    /// Returns the default `-O2` outlining policy (`threshold = 19`).
+    fn default() -> Self {
+        Self::for_opt_level(OptimizationLevel::O2)
+    }
+}
 
 /// SSA integer width selected statically from worst-case decimal digit count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1564,7 +1656,8 @@ fn emit_load_packed_byte<'ctx, 'b, 'e: 'b>(
     )
 }
 
-/// Emits unrolled inline BCD (`COMP-3` / `PACKED-DECIMAL` / `COMP-6`) unpacking into a signed `i64` or `i128` SSA integer.
+/// Emits BCD (`COMP-3` / `PACKED-DECIMAL` / `COMP-6`) unpacking into a signed `i64` or `i128` SSA integer,
+/// outlining `19..=37`-digit unpacks into a deduplicated module-private helper under [`FastDecimalLoweringPolicy`].
 ///
 /// # Arguments
 ///
@@ -1581,6 +1674,55 @@ fn emit_load_packed_byte<'ctx, 'b, 'e: 'b>(
     reason = "Passes base pointer, BCD layout descriptors, and MLIR emission context."
 )]
 pub(crate) fn emit_unpack_comp3_to_int<'ctx, 'b, 'e: 'b>(
+    ptr: Value<'ctx, 'b>,
+    byte_len: PackedByteLen,
+    digits: DigitCount,
+    sign_rule: PackedSignRule,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> (Value<'ctx, 'b>, FastNumericWidth) {
+    let d_cnt = digits.get();
+    let out_w = if d_cnt <= 18 {
+        FastNumericWidth::Bits64
+    } else {
+        FastNumericWidth::Bits128
+    };
+    if state.decimal_policy.should_outline_codec_digits(d_cnt) {
+        let key = OutlinedDecimalHelperKey::UnpackPackedBcd {
+            byte_len,
+            digits,
+            sign_rule,
+        };
+        let out_ty: Type<'ctx> = IntegerType::new(state.ctx.raw(), out_w.bit_width()).into();
+        let res =
+            emit_call_outlined_decimal_helper(key, &[ptr], &[out_ty], block, prog_ctx, state, loc);
+        let val = res.first().copied().unwrap_or(prog_ctx.fallback_val);
+        return (val, out_w);
+    }
+    emit_unpack_comp3_to_int_inline(
+        ptr, byte_len, digits, sign_rule, block, prog_ctx, state, loc,
+    )
+}
+
+/// Emits unrolled inline BCD (`COMP-3` / `PACKED-DECIMAL` / `COMP-6`) unpacking into a signed `i64` or `i128` SSA integer.
+///
+/// # Arguments
+///
+/// * `ptr` - Source storage pointer (`!llvm.ptr`).
+/// * `byte_len` - Packed storage byte length (`1..=19`).
+/// * `digits` - Declared decimal digit count (`1..=37`).
+/// * `sign_rule` - `SignedStandard`, `UnsignedStandardF`, or `UnsignedComp6NoSignNibble`.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes base pointer, BCD layout descriptors, and MLIR emission context."
+)]
+fn emit_unpack_comp3_to_int_inline<'ctx, 'b, 'e: 'b>(
     ptr: Value<'ctx, 'b>,
     byte_len: PackedByteLen,
     digits: DigitCount,
@@ -2147,6 +2289,40 @@ fn append_plain_zoned_limbs_simd<'ctx, 'b, 'e: 'b>(
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
 pub(crate) fn emit_unpack_unsigned_zoned_ascii<'ctx, 'b, 'e: 'b>(
+    ptr: Value<'ctx, 'b>,
+    byte_len: u8,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> (Value<'ctx, 'b>, FastNumericWidth) {
+    let out_w = if byte_len <= 18 {
+        FastNumericWidth::Bits64
+    } else {
+        FastNumericWidth::Bits128
+    };
+    if state.decimal_policy.should_outline_codec_digits(byte_len) {
+        let key = OutlinedDecimalHelperKey::UnpackUnsignedAsciiZoned { byte_len };
+        let out_ty: Type<'ctx> = IntegerType::new(state.ctx.raw(), out_w.bit_width()).into();
+        let res =
+            emit_call_outlined_decimal_helper(key, &[ptr], &[out_ty], block, prog_ctx, state, loc);
+        let val = res.first().copied().unwrap_or(prog_ctx.fallback_val);
+        return (val, out_w);
+    }
+    emit_unpack_unsigned_zoned_ascii_inline(ptr, byte_len, block, prog_ctx, state, loc)
+}
+
+/// Emits inline `simd128`-vectorized unsigned ASCII `ZonedDecimal` (`PIC 9(1..37)`) unpacking (`(b & 0x0F) % 10`).
+///
+/// # Arguments
+///
+/// * `ptr` - Source storage pointer (`!llvm.ptr`).
+/// * `byte_len` - Number of ASCII digit bytes (`1..=37`).
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_unpack_unsigned_zoned_ascii_inline<'ctx, 'b, 'e: 'b>(
     ptr: Value<'ctx, 'b>,
     byte_len: u8,
     block: &'b Block<'ctx>,
@@ -3090,6 +3266,65 @@ pub(crate) fn emit_unpack_zoned_display<'ctx, 'b, 'e: 'b>(
     dialect: OverpunchDialect,
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> (Value<'ctx, 'b>, Value<'ctx, 'b>, FastNumericWidth) {
+    let out_w = if digits.get() <= 18 {
+        FastNumericWidth::Bits64
+    } else {
+        FastNumericWidth::Bits128
+    };
+    if state
+        .decimal_policy
+        .should_outline_codec_digits(digits.get())
+    {
+        let raw = state.ctx.raw();
+        let out_ty: Type<'ctx> = IntegerType::new(raw, out_w.bit_width()).into();
+        let i1_ty: Type<'ctx> = IntegerType::new(raw, 1).into();
+        let key = OutlinedDecimalHelperKey::UnpackZonedDisplay {
+            digits,
+            sign,
+            dialect,
+        };
+        let res = emit_call_outlined_decimal_helper(
+            key,
+            &[ptr],
+            &[out_ty, i1_ty],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+        let val = res.first().copied().unwrap_or(prog_ctx.fallback_val);
+        let neg = res.get(1).copied().unwrap_or(prog_ctx.fallback_val);
+        return (val, neg, out_w);
+    }
+    emit_unpack_zoned_display_inline(ptr, digits, sign, dialect, block, prog_ctx, state, loc)
+}
+
+/// Emits inline `USAGE DISPLAY` (`ZonedDisplay`) unpacking into `(signed_val, raw_is_neg, out_w)`.
+///
+/// # Arguments
+///
+/// * `ptr` - Source storage pointer (`!llvm.ptr`).
+/// * `digits` - Declared decimal digit count (`1..=37`).
+/// * `sign` - Sign placement and mode.
+/// * `dialect` - Active [`OverpunchDialect`].
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes base pointer, zoned layout triple, and MLIR emission context."
+)]
+fn emit_unpack_zoned_display_inline<'ctx, 'b, 'e: 'b>(
+    ptr: Value<'ctx, 'b>,
+    digits: DigitCount,
+    sign: NumericSignSpec,
+    dialect: OverpunchDialect,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
     state: &ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> (Value<'ctx, 'b>, Value<'ctx, 'b>, FastNumericWidth) {
@@ -3651,6 +3886,29 @@ fn emit_unsigned_div_rem<'ctx, 'b, 'e: 'b>(
     state: &ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> (Value<'ctx, 'b>, Value<'ctx, 'b>) {
+    emit_unsigned_div_rem_inline(num_mag, safe_den, width, block, prog_ctx, state, loc)
+}
+
+/// Emits inline unsigned `(q_mag, r_mag)` for `num_mag / safe_den` at `width`.
+///
+/// # Arguments
+///
+/// * `num_mag` - Unsigned numerator at `width`.
+/// * `safe_den` - Strictly positive unsigned denominator (`>= 1`) at `width`.
+/// * `width` - Evaluation width.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_unsigned_div_rem_inline<'ctx, 'b, 'e: 'b>(
+    num_mag: Value<'ctx, 'b>,
+    safe_den: Value<'ctx, 'b>,
+    width: FastNumericWidth,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> (Value<'ctx, 'b>, Value<'ctx, 'b>) {
     let raw = state.ctx.raw();
     let q_mag = if width == FastNumericWidth::Bits256 {
         let i256_ty: Type<'ctx> = IntegerType::new(raw, 256).into();
@@ -3979,6 +4237,29 @@ fn eval_and_round_plan_rhs<'ctx, 'b, 'e: 'b>(
                 }
                 core::cmp::Ordering::Less => {
                     let drop = u8::try_from(-diff).unwrap_or(0);
+                    if w != FastNumericWidth::Bits64
+                        && state
+                            .decimal_policy
+                            .should_outline_digits(w.max_safe_digits())
+                    {
+                        let w_ty: Type<'ctx> = IntegerType::new(raw, w.bit_width()).into();
+                        let res = emit_call_outlined_decimal_helper(
+                            OutlinedDecimalHelperKey::UdivRemPow10Rounded {
+                                width: w,
+                                exp: drop,
+                                rounding: plan.rounding,
+                            },
+                            &[mag, is_neg],
+                            &[w_ty, i1_ty],
+                            block,
+                            prog_ctx,
+                            state,
+                            loc,
+                        );
+                        let rounded = res.first().copied().unwrap_or(prog_ctx.fallback_val);
+                        let proh = res.get(1).copied().unwrap_or(false_i1);
+                        return Ok((rounded, is_neg, false_i1, proh, w));
+                    }
                     let den = emit_pow10_const(drop, w, block, prog_ctx, state, loc);
                     let (q_mag, r_mag) = if w == FastNumericWidth::Bits128 {
                         emit_udiv_rem_u128_by_pow10(mag, drop, block, prog_ctx, state, loc)
@@ -4070,6 +4351,28 @@ fn eval_and_round_plan_rhs<'ctx, 'b, 'e: 'b>(
                 arith::xori(num_neg, den_neg, loc),
                 prog_ctx.fallback_val,
             );
+            if w != FastNumericWidth::Bits64
+                && state
+                    .decimal_policy
+                    .should_outline_digits(w.max_safe_digits())
+            {
+                let w_ty: Type<'ctx> = IntegerType::new(raw, w.bit_width()).into();
+                let res = emit_call_outlined_decimal_helper(
+                    OutlinedDecimalHelperKey::TopDivRemRounded {
+                        width: w,
+                        rounding: plan.rounding,
+                    },
+                    &[num_mag, safe_den, true_neg],
+                    &[w_ty, i1_ty],
+                    block,
+                    prog_ctx,
+                    state,
+                    loc,
+                );
+                let rounded = res.first().copied().unwrap_or(prog_ctx.fallback_val);
+                let proh = res.get(1).copied().unwrap_or(false_i1);
+                return Ok((rounded, true_neg, div_zero, proh, w));
+            }
             let (q_mag, r_mag) =
                 emit_unsigned_div_rem(num_mag, safe_den, w, block, prog_ctx, state, loc);
             let (rounded, proh) = emit_apply_iso_rounding(
@@ -4219,7 +4522,7 @@ fn check_and_wrap_store_value<'ctx, 'b, 'e: 'b>(
     dst_kind: FastDecimalStoreKind,
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
-    state: &ModuleLowerState<'_, 'ctx>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> (
     Value<'ctx, 'b>,
@@ -4274,7 +4577,21 @@ fn check_and_wrap_store_value<'ctx, 'b, 'e: 'b>(
         prog_ctx.fallback_val,
     );
     let wrapped_eval = if eval_w == FastNumericWidth::Bits128 {
-        emit_udiv_rem_u128_by_pow10(rounded_mag, dst_digits, block, prog_ctx, state, loc).1
+        if state.decimal_policy.should_outline_digits(dst_digits) {
+            let i128_ty: Type<'ctx> = IntegerType::new(raw, 128).into();
+            let res = emit_call_outlined_decimal_helper(
+                OutlinedDecimalHelperKey::UremPow10U128 { exp: dst_digits },
+                &[rounded_mag],
+                &[i128_ty],
+                block,
+                prog_ctx,
+                state,
+                loc,
+            );
+            res.first().copied().unwrap_or(prog_ctx.fallback_val)
+        } else {
+            emit_udiv_rem_u128_by_pow10(rounded_mag, dst_digits, block, prog_ctx, state, loc).1
+        }
     } else {
         append_val(
             block,
@@ -4333,7 +4650,7 @@ fn emit_load_fast_decimal_from_ptr<'ctx, 'b, 'e: 'b>(
     target_width: FastNumericWidth,
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
-    state: &ModuleLowerState<'_, 'ctx>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> (Value<'ctx, 'b>, Value<'ctx, 'b>) {
     let raw = state.ctx.raw();
@@ -4454,7 +4771,7 @@ fn emit_load_zoned_dst_was_neg_zero<'ctx, 'b, 'e: 'b>(
     dst_ptr: Value<'ctx, 'b>,
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
-    state: &ModuleLowerState<'_, 'ctx>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Value<'ctx, 'b> {
     let raw = state.ctx.raw();
@@ -4541,7 +4858,7 @@ fn emit_resolve_store_pack_neg<'ctx, 'b, 'e: 'b>(
     dst_ptr: Value<'ctx, 'b>,
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
-    state: &ModuleLowerState<'_, 'ctx>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Value<'ctx, 'b> {
     let FastDecimalStoreKind::ZonedDisplay {
@@ -4610,13 +4927,17 @@ fn emit_resolve_store_pack_neg<'ctx, 'b, 'e: 'b>(
 /// * `prog_ctx` - Program lowering context.
 /// * `state` - Module lowering state.
 /// * `loc` - Source location.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Dispatches inline vs. module-outlined stores across all 4 FastDecimalStoreKind codecs."
+)]
 fn emit_store_fast_decimal_value<'ctx, 'b, 'e: 'b>(
     vals: (Value<'ctx, 'b>, Value<'ctx, 'b>, Value<'ctx, 'b>),
     dst_kind: FastDecimalStoreKind,
     dst_ptr: Value<'ctx, 'b>,
     block: &'b Block<'ctx>,
     prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
-    state: &ModuleLowerState<'_, 'ctx>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) {
     let (mag_store, pack_neg, signed_store) = vals;
@@ -4646,6 +4967,21 @@ fn emit_store_fast_decimal_value<'ctx, 'b, 'e: 'b>(
         FastDecimalStoreKind::PackedBcd {
             digits, sign_rule, ..
         } => {
+            if state
+                .decimal_policy
+                .should_outline_codec_digits(digits.get())
+            {
+                let _ = emit_call_outlined_decimal_helper(
+                    OutlinedDecimalHelperKey::PackPackedBcd { digits, sign_rule },
+                    &[mag_store, pack_neg, dst_ptr],
+                    &[],
+                    block,
+                    prog_ctx,
+                    state,
+                    loc,
+                );
+                return;
+            }
             let nibs = emit_extract_decimal_digits_i8(
                 mag_store,
                 store_w,
@@ -4660,6 +4996,21 @@ fn emit_store_fast_decimal_value<'ctx, 'b, 'e: 'b>(
             );
         }
         FastDecimalStoreKind::UnsignedAsciiZoned { digits, .. } => {
+            if state
+                .decimal_policy
+                .should_outline_codec_digits(digits.get())
+            {
+                let _ = emit_call_outlined_decimal_helper(
+                    OutlinedDecimalHelperKey::PackUnsignedAsciiZoned { digits },
+                    &[mag_store, dst_ptr],
+                    &[],
+                    block,
+                    prog_ctx,
+                    state,
+                    loc,
+                );
+                return;
+            }
             let nibs = emit_extract_decimal_digits_i8(
                 mag_store,
                 store_w,
@@ -4676,6 +5027,25 @@ fn emit_store_fast_decimal_value<'ctx, 'b, 'e: 'b>(
             sign,
             dialect,
         } => {
+            if state
+                .decimal_policy
+                .should_outline_codec_digits(digits.get())
+            {
+                let _ = emit_call_outlined_decimal_helper(
+                    OutlinedDecimalHelperKey::PackZonedDisplay {
+                        digits,
+                        sign,
+                        dialect,
+                    },
+                    &[mag_store, pack_neg, dst_ptr],
+                    &[],
+                    block,
+                    prog_ctx,
+                    state,
+                    loc,
+                );
+                return;
+            }
             let nibs = emit_extract_decimal_digits_i8(
                 mag_store,
                 store_w,
@@ -5151,4 +5521,832 @@ pub(crate) fn emit_fast_decimal_cmp<'ctx, 'b, 'e: 'b>(
         arith::cmpi(state.ctx.raw(), pred, lv, rv, loc),
         prog_ctx.fallback_val,
     ))
+}
+
+/// Canonical deduplication key for module-private outlined wide-decimal (`19..=37`-digit) helper functions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum OutlinedDecimalHelperKey {
+    /// Outlined `COMP-3` / `PACKED-DECIMAL` / `COMP-6` unpack helper `(!llvm.ptr) -> i{64|128}`.
+    UnpackPackedBcd {
+        /// Packed storage byte length (`1..=19`).
+        byte_len: PackedByteLen,
+        /// Declared decimal digit count (`1..=37`).
+        digits: DigitCount,
+        /// Sign nibble rule.
+        sign_rule: PackedSignRule,
+    },
+    /// Outlined `COMP-3` / `PACKED-DECIMAL` / `COMP-6` pack helper `(i{64|128}, i1, !llvm.ptr) -> ()`.
+    PackPackedBcd {
+        /// Declared decimal digit count (`1..=37`).
+        digits: DigitCount,
+        /// Sign nibble rule.
+        sign_rule: PackedSignRule,
+    },
+    /// Outlined unsigned ASCII zoned unpack helper `(!llvm.ptr) -> i{64|128}`.
+    UnpackUnsignedAsciiZoned {
+        /// Storage byte length (`1..=37`).
+        byte_len: u8,
+    },
+    /// Outlined unsigned ASCII zoned pack helper `(i{64|128}, !llvm.ptr) -> ()`.
+    PackUnsignedAsciiZoned {
+        /// Declared decimal digit count (`1..=37`).
+        digits: DigitCount,
+    },
+    /// Outlined signed or EBCDIC `ZonedDisplay` unpack helper `(!llvm.ptr) -> (i{64|128}, i1)`.
+    UnpackZonedDisplay {
+        /// Declared decimal digit count (`1..=37`).
+        digits: DigitCount,
+        /// Sign placement and representation.
+        sign: NumericSignSpec,
+        /// Active overpunch dialect.
+        dialect: OverpunchDialect,
+    },
+    /// Outlined signed or EBCDIC `ZonedDisplay` pack helper `(i{64|128}, i1, !llvm.ptr) -> ()`.
+    PackZonedDisplay {
+        /// Declared decimal digit count (`1..=37`).
+        digits: DigitCount,
+        /// Sign placement and representation.
+        sign: NumericSignSpec,
+        /// Active overpunch dialect.
+        dialect: OverpunchDialect,
+    },
+    /// Outlined `10^exp` scaled division and ISO `ROUNDED` helper `(i{128|256}, i1) -> (i{128|256}, i1)`.
+    UdivRemPow10Rounded {
+        /// Evaluation integer width (`Bits128` or `Bits256`).
+        width: FastNumericWidth,
+        /// Power-of-10 divisor exponent (`1..=74`).
+        exp: u8,
+        /// ISO rounding mode.
+        rounding: HirRounding,
+    },
+    /// Outlined `u128 % 10^exp` high-order modulo-wrapping helper `(i128) -> i128`.
+    UremPow10U128 {
+        /// Power-of-10 modulus exponent (`1..=37`).
+        exp: u8,
+    },
+    /// Outlined top-level unsigned division + ISO `ROUNDED` helper `(i{128|256}, i{128|256}, i1) -> (i{128|256}, i1)`.
+    TopDivRemRounded {
+        /// Evaluation integer width (`Bits128` or `Bits256`).
+        width: FastNumericWidth,
+        /// ISO rounding mode.
+        rounding: HirRounding,
+    },
+}
+
+impl OutlinedDecimalHelperKey {
+    /// Returns a deterministic, collision-free private symbol name for `self`.
+    #[must_use]
+    fn symbol_name(self) -> String {
+        match self {
+            Self::UnpackPackedBcd {
+                byte_len,
+                digits,
+                sign_rule,
+            } => format!(
+                "__cobol_dec_unpack_bcd_{}b_{}d_{}",
+                byte_len.get(),
+                digits.get(),
+                packed_sign_tag(sign_rule),
+            ),
+            Self::PackPackedBcd { digits, sign_rule } => format!(
+                "__cobol_dec_pack_bcd_{}d_{}",
+                digits.get(),
+                packed_sign_tag(sign_rule),
+            ),
+            Self::UnpackUnsignedAsciiZoned { byte_len } => {
+                format!("__cobol_dec_unpack_uzoned_{byte_len}d")
+            }
+            Self::PackUnsignedAsciiZoned { digits } => {
+                format!("__cobol_dec_pack_uzoned_{}d", digits.get())
+            }
+            Self::UnpackZonedDisplay {
+                digits,
+                sign,
+                dialect,
+            } => format!(
+                "__cobol_dec_unpack_zoned_{}d_{}_{}",
+                digits.get(),
+                numeric_sign_tag(sign),
+                overpunch_dialect_tag(dialect),
+            ),
+            Self::PackZonedDisplay {
+                digits,
+                sign,
+                dialect,
+            } => format!(
+                "__cobol_dec_pack_zoned_{}d_{}_{}",
+                digits.get(),
+                numeric_sign_tag(sign),
+                overpunch_dialect_tag(dialect),
+            ),
+            Self::UdivRemPow10Rounded {
+                width,
+                exp,
+                rounding,
+            } => format!(
+                "__cobol_dec_udiv_pow10_i{}_e{exp}_{}",
+                width.bit_width(),
+                rounding_tag(rounding),
+            ),
+            Self::UremPow10U128 { exp } => format!("__cobol_dec_urem_pow10_i128_e{exp}"),
+            Self::TopDivRemRounded { width, rounding } => format!(
+                "__cobol_dec_topdiv_i{}_{}",
+                width.bit_width(),
+                rounding_tag(rounding),
+            ),
+        }
+    }
+}
+
+/// Returns a short symbol suffix for [`PackedSignRule`].
+///
+/// # Arguments
+///
+/// * `rule` - BCD sign nibble convention.
+const fn packed_sign_tag(rule: PackedSignRule) -> &'static str {
+    match rule {
+        PackedSignRule::SignedStandard => "s",
+        PackedSignRule::UnsignedStandardF => "uf",
+        PackedSignRule::UnsignedComp6NoSignNibble => "c6",
+    }
+}
+
+/// Returns a short symbol suffix for [`NumericSignSpec`].
+///
+/// # Arguments
+///
+/// * `sign` - Zoned sign placement and mode.
+const fn numeric_sign_tag(sign: NumericSignSpec) -> &'static str {
+    match sign {
+        NumericSignSpec::Unsigned => "u",
+        NumericSignSpec::EmbeddedLeading => "el",
+        NumericSignSpec::EmbeddedTrailing => "et",
+        NumericSignSpec::SeparateLeading => "sl",
+        NumericSignSpec::SeparateTrailing => "st",
+    }
+}
+
+/// Returns a short symbol suffix for [`OverpunchDialect`].
+///
+/// # Arguments
+///
+/// * `dialect` - Overpunch byte dialect.
+const fn overpunch_dialect_tag(dialect: OverpunchDialect) -> &'static str {
+    match dialect {
+        OverpunchDialect::AsciiGnu => "gnu",
+        OverpunchDialect::Cobol85Standard => "c85",
+        OverpunchDialect::MicroFocus => "mf",
+        OverpunchDialect::EbcdicIbm => "ebc",
+    }
+}
+
+/// Returns a short symbol suffix for [`HirRounding`].
+///
+/// # Arguments
+///
+/// * `rounding` - ISO rounding mode.
+const fn rounding_tag(rounding: HirRounding) -> &'static str {
+    match rounding {
+        HirRounding::Truncate => "trunc",
+        HirRounding::NearestAwayFromZero => "nafz",
+        HirRounding::NearestEven => "neven",
+        HirRounding::NearestTowardZero => "ntz",
+        HirRounding::AwayFromZero => "afz",
+        HirRounding::TowardGreater => "tgr",
+        HirRounding::TowardLesser => "tls",
+        HirRounding::Prohibited => "proh",
+    }
+}
+
+/// Synthesizes (once per module) and invokes a module-private `@__cobol_dec_*` helper function.
+///
+/// # Arguments
+///
+/// * `key` - Canonical helper descriptor.
+/// * `args` - Caller SSA arguments.
+/// * `res_tys` - Result SSA types of the helper function.
+/// * `block` - Caller insertion block.
+/// * `prog_ctx` - Active program lowering context.
+/// * `state` - Mutable module lowering state owning `outlined_decimal_helpers`.
+/// * `loc` - Caller source location.
+fn emit_call_outlined_decimal_helper<'ctx, 'b, 'e: 'b>(
+    key: OutlinedDecimalHelperKey,
+    args: &[Value<'ctx, 'b>],
+    res_tys: &[Type<'ctx>],
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Vec<Value<'ctx, 'b>> {
+    let sym = key.symbol_name();
+    if state.outlined_decimal_helpers.insert(sym.clone()) {
+        let arg_tys: Vec<Type<'ctx>> = args.iter().map(ValueLike::r#type).collect();
+        synthesize_outlined_decimal_helper_func(key, &sym, &arg_tys, res_tys, prog_ctx, state);
+    }
+    let raw = state.ctx.raw();
+    let call_op = OperationBuilder::new("cobol_dec.call", loc)
+        .add_attributes(&[(
+            Identifier::new(raw, "callee"),
+            StringAttribute::new(raw, &sym).into(),
+        )])
+        .add_operands(args)
+        .add_results(res_tys)
+        .build()
+        .unwrap_or(llvm::unreachable(loc));
+    let appended = block.append_operation(call_op);
+    (0..res_tys.len())
+        .map(|idx| {
+            appended
+                .result(idx)
+                .map_or(prog_ctx.fallback_val, Value::from)
+        })
+        .collect()
+}
+
+/// Synthesizes a `func.func private @<sym>` definition for `key` and appends it to `state.module`.
+///
+/// # Arguments
+///
+/// * `key` - Canonical helper descriptor.
+/// * `sym` - Mangled private function symbol name.
+/// * `arg_tys` - Helper parameter types.
+/// * `res_tys` - Helper return types.
+/// * `prog_ctx` - Enclosing program lowering context supplying formatting/target metadata.
+/// * `state` - Module lowering state receiving the `func.func` operation.
+fn synthesize_outlined_decimal_helper_func<'ctx>(
+    key: OutlinedDecimalHelperKey,
+    sym: &str,
+    arg_tys: &[Type<'ctx>],
+    res_tys: &[Type<'ctx>],
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, '_>,
+    state: &ModuleLowerState<'_, 'ctx>,
+) {
+    let raw = state.ctx.raw();
+    let uloc = state.ctx.unknown_location();
+    let i32_ty: Type<'ctx> = IntegerType::new(raw, 32).into();
+    let arg_sig: Vec<(Type<'ctx>, Location<'ctx>)> = arg_tys.iter().map(|&t| (t, uloc)).collect();
+    let region = Region::new();
+    {
+        let entry_blk = region.append_block(Block::new(&arg_sig));
+        let seed_op = arith::constant(raw, IntegerAttribute::new(i32_ty, 0).into(), uloc);
+        let appended_seed = entry_blk.append_operation(seed_op);
+        for seed_val in (0..1).filter_map(|i| appended_seed.result(i).ok().map(Value::from)) {
+            let helper_ctx = prog_ctx.for_outlined_helper(&entry_blk, appended_seed, seed_val);
+            let a0 = entry_blk.argument(0).map_or(seed_val, Value::from);
+            let a1 = entry_blk.argument(1).map_or(seed_val, Value::from);
+            let a2 = entry_blk.argument(2).map_or(seed_val, Value::from);
+            let ret_vals = emit_outlined_decimal_helper_body(
+                key,
+                (a0, a1, a2),
+                &entry_blk,
+                &helper_ctx,
+                state,
+                uloc,
+            );
+            let _ = entry_blk.append_operation(func::r#return(&ret_vals, uloc));
+        }
+    }
+    let fn_ty = FunctionType::new(raw, arg_tys, res_tys);
+    let fallback_attr: Attribute<'ctx> = StringAttribute::new(raw, "noinline").into();
+    let passthrough_arr = Attribute::parse(raw, "[\"noinline\"]").unwrap_or(fallback_attr);
+    let passthrough_key = melior::active_llvm_toolchain_version().func_passthrough_attr_key();
+    let fn_attrs = [
+        (
+            Identifier::new(raw, "sym_visibility"),
+            StringAttribute::new(raw, "private").into(),
+        ),
+        (Identifier::new(raw, passthrough_key), passthrough_arr),
+    ];
+    let fn_op = func::func(
+        raw,
+        StringAttribute::new(raw, sym),
+        TypeAttribute::new(fn_ty.into()),
+        region,
+        &fn_attrs,
+        uloc,
+    );
+    let _ = state.module.body().append_operation(fn_op);
+}
+
+/// Emits the body operations of a synthesized `@__cobol_dec_*` helper and returns its `func.return` operands.
+///
+/// # Arguments
+///
+/// * `key` - Canonical helper descriptor.
+/// * `args` - `(arg0, arg1, arg2)` entry-block parameter SSA values.
+/// * `block` - Helper function entry block.
+/// * `helper_ctx` - Standalone [`ProgramLowerCtx`] bound to `block`.
+/// * `state` - Module lowering state.
+/// * `loc` - Unknown synthetic location.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Exhaustively synthesizes all 9 OutlinedDecimalHelperKey function bodies."
+)]
+fn emit_outlined_decimal_helper_body<'ctx, 'b>(
+    key: OutlinedDecimalHelperKey,
+    args: (Value<'ctx, 'b>, Value<'ctx, 'b>, Value<'ctx, 'b>),
+    block: &'b Block<'ctx>,
+    helper_ctx: &ProgramLowerCtx<'_, 'ctx, 'b>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Vec<Value<'ctx, 'b>> {
+    let (a0, a1, a2) = args;
+    let width_for = |d: u8| {
+        if d <= 18 {
+            FastNumericWidth::Bits64
+        } else {
+            FastNumericWidth::Bits128
+        }
+    };
+    match key {
+        OutlinedDecimalHelperKey::UnpackPackedBcd {
+            byte_len,
+            digits,
+            sign_rule,
+        } => {
+            let (res, _) = emit_unpack_comp3_to_int_inline(
+                a0, byte_len, digits, sign_rule, block, helper_ctx, state, loc,
+            );
+            vec![res]
+        }
+        OutlinedDecimalHelperKey::PackPackedBcd { digits, sign_rule } => {
+            let w = width_for(digits.get());
+            let nibs =
+                emit_extract_decimal_digits_i8(a0, w, digits.get(), block, helper_ctx, state, loc);
+            emit_pack_nibbles_to_comp3(&nibs, a1, sign_rule, a2, block, helper_ctx, state, loc);
+            Vec::new()
+        }
+        OutlinedDecimalHelperKey::UnpackUnsignedAsciiZoned { byte_len } => {
+            let (res, _) = emit_unpack_unsigned_zoned_ascii_inline(
+                a0, byte_len, block, helper_ctx, state, loc,
+            );
+            vec![res]
+        }
+        OutlinedDecimalHelperKey::PackUnsignedAsciiZoned { digits } => {
+            let w = width_for(digits.get());
+            let nibs =
+                emit_extract_decimal_digits_i8(a0, w, digits.get(), block, helper_ctx, state, loc);
+            emit_pack_nibbles_to_unsigned_zoned_ascii(&nibs, a1, block, helper_ctx, state, loc);
+            Vec::new()
+        }
+        OutlinedDecimalHelperKey::UnpackZonedDisplay {
+            digits,
+            sign,
+            dialect,
+        } => {
+            let (v, neg, _) = emit_unpack_zoned_display_inline(
+                a0, digits, sign, dialect, block, helper_ctx, state, loc,
+            );
+            vec![v, neg]
+        }
+        OutlinedDecimalHelperKey::PackZonedDisplay {
+            digits,
+            sign,
+            dialect,
+        } => {
+            let w = width_for(digits.get());
+            let nibs =
+                emit_extract_decimal_digits_i8(a0, w, digits.get(), block, helper_ctx, state, loc);
+            emit_pack_nibbles_to_zoned_display(
+                &nibs, a1, sign, dialect, a2, block, helper_ctx, state, loc,
+            );
+            Vec::new()
+        }
+        OutlinedDecimalHelperKey::UdivRemPow10Rounded {
+            width,
+            exp,
+            rounding,
+        } => {
+            let den = emit_pow10_const(exp, width, block, helper_ctx, state, loc);
+            let (q_mag, r_mag) = if width == FastNumericWidth::Bits128 {
+                emit_udiv_rem_u128_by_pow10(a0, exp, block, helper_ctx, state, loc)
+            } else {
+                emit_unsigned_div_rem_inline(a0, den, width, block, helper_ctx, state, loc)
+            };
+            let (rounded, proh) = emit_apply_iso_rounding(
+                (q_mag, r_mag, den),
+                a1,
+                rounding,
+                width,
+                block,
+                helper_ctx,
+                state,
+                loc,
+            );
+            vec![rounded, proh]
+        }
+        OutlinedDecimalHelperKey::UremPow10U128 { exp } => {
+            let (_, rem) = emit_udiv_rem_u128_by_pow10(a0, exp, block, helper_ctx, state, loc);
+            vec![rem]
+        }
+        OutlinedDecimalHelperKey::TopDivRemRounded { width, rounding } => {
+            let (q_mag, r_mag) =
+                emit_unsigned_div_rem_inline(a0, a1, width, block, helper_ctx, state, loc);
+            let (rounded, proh) = emit_apply_iso_rounding(
+                (q_mag, r_mag, a1),
+                a2,
+                rounding,
+                width,
+                block,
+                helper_ctx,
+                state,
+                loc,
+            );
+            vec![rounded, proh]
+        }
+    }
+}
+
+/// Returns `true` when `tpl` (`1..=18` digits, `RetainZero`, `HasHardDigit`) can be formatted inline
+/// via branchless 64-bit integer division and `simd128` vector byte stores without any runtime FFI call.
+///
+/// # Arguments
+///
+/// * `tpl` - Compiled [`FastNumericEditTemplate`].
+#[must_use]
+pub(crate) fn is_inline_simd_scatter_eligible(tpl: &FastNumericEditTemplate) -> bool {
+    if tpl.digits.get() > 18
+        || tpl.blank_zero != BlankZeroSpec::RetainZero
+        || tpl.hard_digit != HardDigitPresence::HasHardDigit
+    {
+        return false;
+    }
+    if tpl.float_sym == FastFloatSymbol::None {
+        return !tpl
+            .slots
+            .iter()
+            .any(|s| matches!(s, FastEditSlotOp::FloatAnchor | FastEditSlotOp::FloatDigit));
+    }
+    // Verify floating positions form a single contiguous prefix exited by a significance-forcing slot.
+    let mut phase = 0_u8;
+    for &slot in &tpl.slots {
+        match phase {
+            0 => match slot {
+                FastEditSlotOp::FloatAnchor => phase = 1,
+                FastEditSlotOp::FixedSignPlus
+                | FastEditSlotOp::FixedSignMinus
+                | FastEditSlotOp::FixedCurrencyByte(_) => {}
+                _ => return false,
+            },
+            1 => match slot {
+                FastEditSlotOp::FloatDigit
+                | FastEditSlotOp::GroupSep
+                | FastEditSlotOp::InsertBlank
+                | FastEditSlotOp::InsertZero
+                | FastEditSlotOp::InsertSlash => {}
+                FastEditSlotOp::DigitSlot
+                | FastEditSlotOp::DecimalPoint
+                | FastEditSlotOp::ImpliedDecimal => phase = 2,
+                _ => return false,
+            },
+            _ => {
+                if matches!(
+                    slot,
+                    FastEditSlotOp::FloatAnchor
+                        | FastEditSlotOp::FloatDigit
+                        | FastEditSlotOp::ZeroSuppress
+                ) {
+                    return false;
+                }
+            }
+        }
+    }
+    phase == 2
+}
+
+/// Rescales `mag64` (`|src_val|`) by `scale_diff` (`dst_scale - src_scale`) and wraps modulo `10^digits` in `i64`.
+///
+/// # Arguments
+///
+/// * `mag64` - Unsigned `i64` source magnitude (`0 <= mag64 < 10^18`).
+/// * `scale_diff` - `i32::from(dst_scale) - i32::from(src_scale)`.
+/// * `digits` - Destination `PICTURE` digit count (`1..=18`).
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+fn emit_rescale_and_fit_i64<'ctx, 'b, 'e: 'b>(
+    mag64: Value<'ctx, 'b>,
+    scale_diff: i32,
+    digits: u8,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Value<'ctx, 'b> {
+    let pow10_i64 = |exp: u8| -> Value<'ctx, 'b> {
+        let p = 10_u64.checked_pow(u32::from(exp)).unwrap_or(1);
+        emit_i64(i64::try_from(p).unwrap_or(1), block, prog_ctx, state, loc)
+    };
+    let cap64 = pow10_i64(digits);
+    match scale_diff.cmp(&0) {
+        core::cmp::Ordering::Equal => append_val(
+            block,
+            arith::remui(mag64, cap64, loc),
+            prog_ctx.fallback_val,
+        ),
+        core::cmp::Ordering::Greater => {
+            let up = u32::try_from(scale_diff).unwrap_or(0);
+            if up >= u32::from(digits) {
+                emit_i64(0, block, prog_ctx, state, loc)
+            } else {
+                let up_u8 = u8::try_from(up).unwrap_or(0);
+                let rem_cap = pow10_i64(digits - up_u8);
+                let mul = pow10_i64(up_u8);
+                let rem = append_val(
+                    block,
+                    arith::remui(mag64, rem_cap, loc),
+                    prog_ctx.fallback_val,
+                );
+                append_val(block, arith::muli(rem, mul, loc), prog_ctx.fallback_val)
+            }
+        }
+        core::cmp::Ordering::Less => {
+            let drop = u32::try_from(-scale_diff).unwrap_or(20);
+            if drop > 18 {
+                emit_i64(0, block, prog_ctx, state, loc)
+            } else {
+                let div64 = pow10_i64(u8::try_from(drop).unwrap_or(0));
+                let q = append_val(
+                    block,
+                    arith::divui(mag64, div64, loc),
+                    prog_ctx.fallback_val,
+                );
+                append_val(block, arith::remui(q, cap64, loc), prog_ctx.fallback_val)
+            }
+        }
+    }
+}
+
+/// Emits branchless inline `i64`/`simd128` formatting for an eligible `1..=18`-digit [`FastNumericEditTemplate`].
+///
+/// # Arguments
+///
+/// * `src_val` - Signed `i64` unpacked source value.
+/// * `scale_diff` - `i32::from(dst_scale) - i32::from(src_scale)`.
+/// * `tpl` - Eligible [`FastNumericEditTemplate`] (`is_inline_simd_scatter_eligible(tpl) == true`).
+/// * `dst_ptr` - Destination byte buffer pointer (`!llvm.ptr`).
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Passes unpacked i64 source, scale delta, compiled template, destination pointer, and MLIR context."
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Single-pass branchless SSA synthesis covering all FastEditSlotOp instructions and floating currency/sign placement."
+)]
+pub(crate) fn emit_inline_fast_numeric_edited_move<'ctx, 'b, 'e: 'b>(
+    src_val: Value<'ctx, 'b>,
+    scale_diff: i32,
+    tpl: &FastNumericEditTemplate,
+    dst_ptr: Value<'ctx, 'b>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) {
+    let raw = state.ctx.raw();
+    let i1_ty: Type<'ctx> = IntegerType::new(raw, 1).into();
+    let i8_ty: Type<'ctx> = IntegerType::new(raw, 8).into();
+    let false_i1 = append_val(
+        block,
+        arith::constant(raw, IntegerAttribute::new(i1_ty, 0).into(), loc),
+        prog_ctx.fallback_val,
+    );
+    let true_i1 = append_val(
+        block,
+        arith::constant(raw, IntegerAttribute::new(i1_ty, 1).into(), loc),
+        prog_ctx.fallback_val,
+    );
+    let i8_c = |b: u8| -> Value<'ctx, 'b> {
+        append_val(
+            block,
+            arith::constant(raw, IntegerAttribute::new(i8_ty, i64::from(b)).into(), loc),
+            prog_ctx.fallback_val,
+        )
+    };
+
+    let z64 = emit_i64(0, block, prog_ctx, state, loc);
+    let raw_neg = append_val(
+        block,
+        arith::cmpi(raw, CmpiPredicate::Slt, src_val, z64, loc),
+        prog_ctx.fallback_val,
+    );
+    let neg_src = append_val(block, arith::subi(z64, src_val, loc), prog_ctx.fallback_val);
+    let mag64 = append_val(
+        block,
+        arith::select(raw_neg, neg_src, src_val, loc),
+        prog_ctx.fallback_val,
+    );
+    let fitted_mag = emit_rescale_and_fit_i64(
+        mag64,
+        scale_diff,
+        tpl.digits.get(),
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
+    let is_neg = if tpl.sign_capability == Signedness::Signed {
+        let nz = append_val(
+            block,
+            arith::cmpi(raw, CmpiPredicate::Ne, fitted_mag, z64, loc),
+            prog_ctx.fallback_val,
+        );
+        append_val(block, arith::andi(raw_neg, nz, loc), prog_ctx.fallback_val)
+    } else {
+        false_i1
+    };
+
+    let nibs = emit_extract_decimal_digits_i8(
+        fitted_mag,
+        FastNumericWidth::Bits64,
+        tpl.digits.get(),
+        block,
+        prog_ctx,
+        state,
+        loc,
+    );
+    let z8 = i8_c(0);
+    let asc0 = i8_c(b'0');
+    let space_c = i8_c(b' ');
+    let plus_c = i8_c(b'+');
+    let minus_c = i8_c(b'-');
+    let fill_c = match tpl.suppress_fill {
+        SuppressFillKind::Space => space_c,
+        SuppressFillKind::Asterisk => i8_c(b'*'),
+    };
+
+    let mut out_bytes = Vec::with_capacity(usize::from(tpl.expected_byte_len));
+    let mut float_positions: Vec<(usize, Value<'ctx, 'b>)> = Vec::new();
+    let mut started = false_i1;
+    let mut seen_sup_or_float = false;
+    let mut in_float_prefix = false;
+    let mut dig_idx = 0_usize;
+
+    for &slot in &tpl.slots {
+        match slot {
+            FastEditSlotOp::ImpliedDecimal => {
+                in_float_prefix = false;
+                started = true_i1;
+            }
+            FastEditSlotOp::DigitSlot => {
+                in_float_prefix = false;
+                let nib = nibs.get(dig_idx).copied().unwrap_or(z8);
+                dig_idx += 1;
+                started = true_i1;
+                out_bytes.push(append_val(
+                    block,
+                    arith::addi(nib, asc0, loc),
+                    prog_ctx.fallback_val,
+                ));
+            }
+            FastEditSlotOp::ZeroSuppress => {
+                seen_sup_or_float = true;
+                let nib = nibs.get(dig_idx).copied().unwrap_or(z8);
+                dig_idx += 1;
+                let d_nz = append_val(
+                    block,
+                    arith::cmpi(raw, CmpiPredicate::Ne, nib, z8, loc),
+                    prog_ctx.fallback_val,
+                );
+                started = append_val(block, arith::ori(started, d_nz, loc), prog_ctx.fallback_val);
+                let d_asc = append_val(block, arith::addi(nib, asc0, loc), prog_ctx.fallback_val);
+                out_bytes.push(append_val(
+                    block,
+                    arith::select(started, d_asc, fill_c, loc),
+                    prog_ctx.fallback_val,
+                ));
+            }
+            FastEditSlotOp::FloatAnchor => {
+                seen_sup_or_float = true;
+                in_float_prefix = true;
+                float_positions.push((out_bytes.len(), false_i1));
+                out_bytes.push(space_c);
+            }
+            FastEditSlotOp::FloatDigit => {
+                seen_sup_or_float = true;
+                let nib = nibs.get(dig_idx).copied().unwrap_or(z8);
+                dig_idx += 1;
+                let d_nz = append_val(
+                    block,
+                    arith::cmpi(raw, CmpiPredicate::Ne, nib, z8, loc),
+                    prog_ctx.fallback_val,
+                );
+                started = append_val(block, arith::ori(started, d_nz, loc), prog_ctx.fallback_val);
+                let d_asc = append_val(block, arith::addi(nib, asc0, loc), prog_ctx.fallback_val);
+                float_positions.push((out_bytes.len(), started));
+                out_bytes.push(append_val(
+                    block,
+                    arith::select(started, d_asc, space_c, loc),
+                    prog_ctx.fallback_val,
+                ));
+            }
+            FastEditSlotOp::DecimalPoint => {
+                in_float_prefix = false;
+                started = true_i1;
+                out_bytes.push(i8_c(tpl.decimal_char));
+            }
+            FastEditSlotOp::GroupSep
+            | FastEditSlotOp::InsertBlank
+            | FastEditSlotOp::InsertZero
+            | FastEditSlotOp::InsertSlash => {
+                let lit_b = match slot {
+                    FastEditSlotOp::GroupSep => tpl.group_sep_char,
+                    FastEditSlotOp::InsertBlank => b' ',
+                    FastEditSlotOp::InsertZero => b'0',
+                    _ => b'/',
+                };
+                let lit_c = i8_c(lit_b);
+                if seen_sup_or_float {
+                    if in_float_prefix {
+                        float_positions.push((out_bytes.len(), started));
+                    }
+                    out_bytes.push(append_val(
+                        block,
+                        arith::select(started, lit_c, fill_c, loc),
+                        prog_ctx.fallback_val,
+                    ));
+                } else {
+                    out_bytes.push(lit_c);
+                }
+            }
+            FastEditSlotOp::FixedSignPlus => {
+                out_bytes.push(append_val(
+                    block,
+                    arith::select(is_neg, minus_c, plus_c, loc),
+                    prog_ctx.fallback_val,
+                ));
+            }
+            FastEditSlotOp::FixedSignMinus => {
+                out_bytes.push(append_val(
+                    block,
+                    arith::select(is_neg, minus_c, space_c, loc),
+                    prog_ctx.fallback_val,
+                ));
+            }
+            FastEditSlotOp::FixedCreditCr | FastEditSlotOp::FixedDebitDb => {
+                let (c0, c1) = if slot == FastEditSlotOp::FixedCreditCr {
+                    (i8_c(b'C'), i8_c(b'R'))
+                } else {
+                    (i8_c(b'D'), i8_c(b'B'))
+                };
+                out_bytes.push(append_val(
+                    block,
+                    arith::select(is_neg, c0, space_c, loc),
+                    prog_ctx.fallback_val,
+                ));
+                out_bytes.push(append_val(
+                    block,
+                    arith::select(is_neg, c1, space_c, loc),
+                    prog_ctx.fallback_val,
+                ));
+            }
+            FastEditSlotOp::FixedCurrencyByte(b) => {
+                out_bytes.push(i8_c(b));
+            }
+        }
+    }
+
+    let float_byte_opt = match tpl.float_sym {
+        FastFloatSymbol::None => None,
+        FastFloatSymbol::SignPlusOrMinus => Some(append_val(
+            block,
+            arith::select(is_neg, minus_c, plus_c, loc),
+            prog_ctx.fallback_val,
+        )),
+        FastFloatSymbol::SignMinusOrSpace => Some(append_val(
+            block,
+            arith::select(is_neg, minus_c, space_c, loc),
+            prog_ctx.fallback_val,
+        )),
+        FastFloatSymbol::AsciiCurrency(b) => Some(i8_c(b)),
+    };
+    if let Some(float_b) = float_byte_opt {
+        for (idx, &(out_pos, cur_started)) in float_positions.iter().enumerate() {
+            let next_started = float_positions.get(idx + 1).map_or(true_i1, |&(_, ns)| ns);
+            let not_cur = append_val(
+                block,
+                arith::xori(cur_started, true_i1, loc),
+                prog_ctx.fallback_val,
+            );
+            let place_here = append_val(
+                block,
+                arith::andi(not_cur, next_started, loc),
+                prog_ctx.fallback_val,
+            );
+            for slot_ref in out_bytes.iter_mut().skip(out_pos).take(1) {
+                *slot_ref = append_val(
+                    block,
+                    arith::select(place_here, float_b, *slot_ref, loc),
+                    prog_ctx.fallback_val,
+                );
+            }
+        }
+    }
+
+    emit_store_bytes_simd(&out_bytes, dst_ptr, block, prog_ctx, state, loc);
 }

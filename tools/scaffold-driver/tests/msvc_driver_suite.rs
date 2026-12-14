@@ -113,6 +113,20 @@ fn parsed_driver_invocation_msvc_target_debug_cpu_and_lto_flags() -> Result<()> 
         p3.resolve_target_cpu_spec(),
         TargetCpuSpec::BaselineForTriple
     );
+
+    let p_d4 = parse_driver_args(
+        DriverFlavor::Coblang,
+        &svec(&["-c", "-gdwarf-5", "-gdwarf-4", "prog.cob"]),
+    )?;
+    assert_eq!(
+        p_d4.resolve_debug_info_format(TargetObjectFormat::Coff),
+        DebugInfoFormat::DwarfV4
+    );
+    let p_d5 = parse_driver_args(DriverFlavor::Cobc, &svec(&["-c", "-gdwarf-5", "prog.cob"]))?;
+    assert_eq!(
+        p_d5.resolve_debug_info_format(TargetObjectFormat::Elf),
+        DebugInfoFormat::DwarfV5
+    );
     assert_eq!(
         resolve_runtime_link_strategy(&p3),
         RuntimeLinkStrategy::DynamicRuntime

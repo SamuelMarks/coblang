@@ -675,6 +675,32 @@ fn parse_copy_header<'a>(
     })
 }
 
+/// Emits [`DiagnosticCode::E0009DialectUnconformable`] when `"copy-statement"` is `Unconformable` (`COBOL-60`..=`COBOL-65`).
+///
+/// # Arguments
+///
+/// * `copy_span` - Span of the `COPY` keyword.
+/// * `dialect_cfg` - Active [`coblang_diag::DialectConfig`].
+/// * `sink` - Mutable [`DiagnosticSink`].
+fn check_copy_era_conformance(
+    copy_span: SourceSpan,
+    dialect_cfg: &coblang_diag::DialectConfig,
+    sink: &mut DiagnosticSink,
+) {
+    if dialect_cfg.feature_rules.get("copy-statement").copied()
+        == Some(coblang_diag::FeatureDisposition::Unconformable)
+    {
+        sink.emit(Diagnostic::error(
+            DiagnosticCode::E0009DialectUnconformable,
+            Some(copy_span),
+            format!(
+                "COPY statement does not conform to {}",
+                dialect_cfg.base_dialect.display_label()
+            ),
+        ));
+    }
+}
+
 /// Parses and expands one `COPY name [OF/IN lib] [SUPPRESS [PRINTING]] [REPLACING ...].` statement.
 ///
 /// # Arguments
@@ -695,6 +721,7 @@ fn expand_single_copy_stmt(
     caller_dir: &Path,
     state: &mut CopyExpandState<'_, '_>,
 ) -> Result<(usize, Vec<PpToken>)> {
+    check_copy_era_conformance(copy_span, state.cfg.dialect_config, state.sink);
     let mut end_idx = copy_idx + 1;
     let mut in_pseudo = false;
     while let Some(t) = tokens.get(end_idx) {

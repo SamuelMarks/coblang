@@ -63,6 +63,8 @@ pub enum RuntimeAcceptSource {
     EnvironmentName,
     /// `ACCEPT dst FROM ENVIRONMENT-VALUE` (`13`).
     EnvironmentValue,
+    /// `STOP <literal>` operator prompt (`14`, returns `Exception` only when operator enters `"KILL"`).
+    OperatorStopPrompt,
 }
 
 impl RuntimeAcceptSource {
@@ -87,6 +89,7 @@ impl RuntimeAcceptSource {
             11 => Self::CommandLine,
             12 => Self::EnvironmentName,
             13 => Self::EnvironmentValue,
+            14 => Self::OperatorStopPrompt,
             _ => Self::ConsoleLine,
         }
     }
@@ -109,6 +112,7 @@ impl RuntimeAcceptSource {
             Self::CommandLine => 11,
             Self::EnvironmentName => 12,
             Self::EnvironmentValue => 13,
+            Self::OperatorStopPrompt => 14,
         }
     }
 }
@@ -311,7 +315,8 @@ impl CobolDateTime {
             | RuntimeAcceptSource::ArgumentValue
             | RuntimeAcceptSource::CommandLine
             | RuntimeAcceptSource::EnvironmentName
-            | RuntimeAcceptSource::EnvironmentValue => format!(
+            | RuntimeAcceptSource::EnvironmentValue
+            | RuntimeAcceptSource::OperatorStopPrompt => format!(
                 "{:02}{:02}{:02}{:06}",
                 self.hour, self.minute, self.second, self.microsecond
             ),
@@ -665,6 +670,7 @@ pub fn execute_runtime_accept(
 ) -> Result<AcceptFlowOutcome> {
     match source {
         RuntimeAcceptSource::ConsoleLine => accept_console_line(dest, stdin_in),
+        RuntimeAcceptSource::OperatorStopPrompt => Ok(accept_operator_stop_prompt(stdin_in)),
         RuntimeAcceptSource::ArgumentNumber => {
             let user_argc = i64::try_from(args.len().saturating_sub(1)).unwrap_or(0);
             store_accept_decimal(dest, FixedDecimal::from_i64(user_argc))?;
@@ -740,6 +746,22 @@ fn accept_console_line(
     let clean = line.trim_end_matches([char::from(0x0D), char::from(0x0A)]);
     store_accept_text(dest, clean.as_bytes())?;
     Ok(AcceptFlowOutcome::Succeeded)
+}
+
+/// Reads an operator response line for `STOP <literal>`, returning [`AcceptFlowOutcome::Exception`]
+/// when the operator enters `"KILL"` (halting the run unit) and `Succeeded` otherwise.
+///
+/// # Arguments
+///
+/// * `stdin_in` - Buffered operator input stream.
+fn accept_operator_stop_prompt(stdin_in: &mut dyn BufRead) -> AcceptFlowOutcome {
+    let mut line = String::new();
+    let _ = stdin_in.read_line(&mut line).unwrap_or(0);
+    if line.trim().eq_ignore_ascii_case("KILL") {
+        AcceptFlowOutcome::Exception
+    } else {
+        AcceptFlowOutcome::Succeeded
+    }
 }
 
 /// Stores an integer [`FixedDecimal`] into `dest` (`ARGUMENT-NUMBER`).

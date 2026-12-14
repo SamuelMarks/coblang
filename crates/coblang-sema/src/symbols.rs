@@ -1160,6 +1160,8 @@ pub fn validate_compilation_group_definitions(
 struct ProgramDefValidationPolicy {
     /// Whether data-item vs `PROGRAM-ID` collisions should be diagnosed.
     check_data_vs_prog: bool,
+    /// Optional strict-ISO standard display label when data-vs-label collisions are rejected (`COBOL 2002`..`COBOL 2023`).
+    strict_iso_label_clash: Option<&'static str>,
 }
 
 /// Validates compilation-group `PROGRAM-ID` identifiers, `COMMON` placement, and sibling/nested program redefinitions (`syn_definition/0002..0003, 0020..0021`).
@@ -1178,7 +1180,15 @@ pub fn validate_program_group_definitions(
 ) {
     let check_data_vs_prog = dialect.feature_rules.get("program-name-redefinition")
         != Some(&coblang_diag::FeatureDisposition::Ignore);
-    let policy = ProgramDefValidationPolicy { check_data_vs_prog };
+    let strict_iso_label_clash = matches!(
+        dialect.base_dialect,
+        Dialect::Cobol2002 | Dialect::Cobol2014 | Dialect::Cobol2023
+    )
+    .then(|| dialect.base_dialect.display_label());
+    let policy = ProgramDefValidationPolicy {
+        check_data_vs_prog,
+        strict_iso_label_clash,
+    };
     let mut seen_concrete_progs = BTreeSet::new();
     let mut seen_proto_progs = BTreeSet::new();
     for unit in &group.units {
@@ -1273,6 +1283,7 @@ fn validate_program_unit_defs_with_policy(
         prog,
         pid.name,
         policy.check_data_vs_prog && !is_synthetic,
+        policy.strict_iso_label_clash,
         interner,
         sink,
     );
@@ -1304,12 +1315,14 @@ fn validate_program_unit_defs_with_policy(
 /// * `prog` - AST [`ProgramUnit`].
 /// * `prog_sym` - Enclosing `PROGRAM-ID` symbol.
 /// * `warn_data_collision` - Whether to emit `W0003Redefinition` when a data item matches `prog_sym`.
+/// * `strict_iso_label_clash` - Optional ISO standard label when data-vs-label collisions are rejected (`syn_definition/0035`).
 /// * `interner` - Symbol interner.
 /// * `sink` - Diagnostic sink.
 fn collect_and_check_prog_name_collisions_policy(
     prog: &ProgramUnit,
     prog_sym: SymbolId,
     warn_data_collision: bool,
+    strict_iso_label_clash: Option<&'static str>,
     interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
 ) -> BTreeSet<SymbolId> {
@@ -1335,7 +1348,27 @@ fn collect_and_check_prog_name_collisions_policy(
             }
         }
     }
+    let emit_iso_clash = |sym: SymbolId, sp: SourceSpan, sink_out: &mut DiagnosticSink| {
+        if let Some(std_lbl) = strict_iso_label_clash
+            && data_syms.contains(&sym)
+        {
+            let lbl = interner.resolve_original(sym).unwrap_or("label");
+            sink_out.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(sp),
+                format!(
+                    "user-defined word re-used with different type does not conform to {std_lbl}"
+                ),
+            ));
+            sink_out.emit(Diagnostic::error(
+                DiagnosticCode::E0007InvalidLayout,
+                Some(sp),
+                format!("redefinition of '{lbl}' as label-name"),
+            ));
+        }
+    };
     for para in &prog.procedure.paragraphs {
+        emit_iso_clash(para.name, para.span, sink);
         if para.name == prog_sym {
             let lbl = interner.resolve_original(para.name).unwrap_or("program");
             sink.emit(Diagnostic::error(
@@ -1346,7 +1379,8 @@ fn collect_and_check_prog_name_collisions_policy(
         }
     }
     for sec in &prog.procedure.sections {
-        if sec.name == prog_sym {
+        emit_iso_clash(sec.name, sec.span, sink);
+        if sec.name == prog_sym && !data_syms.contains(&sec.name) {
             let lbl = interner.resolve_original(sec.name).unwrap_or("program");
             sink.emit(Diagnostic::error(
                 DiagnosticCode::E0007InvalidLayout,
@@ -1355,6 +1389,7 @@ fn collect_and_check_prog_name_collisions_policy(
             ));
         }
         for para in &sec.paragraphs {
+            emit_iso_clash(para.name, para.span, sink);
             if para.name == prog_sym {
                 let lbl = interner.resolve_original(para.name).unwrap_or("program");
                 sink.emit(Diagnostic::error(

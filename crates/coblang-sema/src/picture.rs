@@ -1419,6 +1419,10 @@ fn scan_single_pic_char(
     st: &mut PicScanState,
     sink: &mut DiagnosticSink,
 ) {
+    if env.ctx.lookup_currency(raw_c).is_some() {
+        scan_sign_or_currency_char(raw_c, idx, env, st, sink);
+        return;
+    }
     let c = raw_c.to_ascii_uppercase();
     match c {
         'S' => {
@@ -1480,7 +1484,7 @@ fn scan_single_pic_char(
                 _ => PicEditOp::InsertSlash,
             });
         }
-        'L' if env.ctx.lookup_currency(raw_c).is_none() => {
+        'L' => {
             if idx != 0 {
                 st.set(PIC_L_BAD_POS);
                 sink.emit(Diagnostic::error(

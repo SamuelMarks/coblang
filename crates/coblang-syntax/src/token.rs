@@ -26,6 +26,8 @@ pub enum StringPrefix {
     Utf8U,
     /// Hexadecimal UTF-8 character literal (`UX"41"` or `UX'41'`).
     Utf8HexUX,
+    /// HP 3000 COBOL II context-sensitive octal literal (`%40502`, `%47`).
+    HpOctal,
 }
 
 /// Explicit leading sign classification on numeric literals.

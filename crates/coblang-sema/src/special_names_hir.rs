@@ -120,7 +120,7 @@ pub fn build_special_names_tables_with_dialect(
     let custom_classes: Vec<HirCustomClass> = sn
         .classes
         .iter()
-        .map(|cls| compile_custom_class(cls, &alphabets, interner))
+        .map(|cls| compile_custom_class(cls, &alphabets, dialect, interner))
         .collect();
 
     let switches: Vec<HirSwitchSpec> = sn
@@ -165,7 +165,7 @@ fn compile_alphabet_with_dialect(
     interner: &SymbolInterner,
 ) -> HirAlphabetTable {
     let ranks = match &decl.kind {
-        AlphabetKind::Custom(specs) => compile_custom_alphabet_specs(specs, interner),
+        AlphabetKind::Custom(specs) => compile_custom_alphabet_specs(specs, dialect, interner),
         other => {
             crate::m17_charset::compile_builtin_alphabet_ranks(other, dialect).unwrap_or_default()
         }
@@ -181,9 +181,14 @@ fn compile_alphabet_with_dialect(
 /// # Arguments
 ///
 /// * `specs` - Ordered specification symbol tokens.
+/// * `dialect` - Active dialect configuration (governing `-finternal-ebcdic` literal translation).
 /// * `interner` - Symbol interner.
 #[must_use]
-fn compile_custom_alphabet_specs(specs: &[SpecialNamesAtom], interner: &SymbolInterner) -> Vec<u8> {
+fn compile_custom_alphabet_specs(
+    specs: &[SpecialNamesAtom],
+    dialect: &DialectConfig,
+    interner: &SymbolInterner,
+) -> Vec<u8> {
     let mut assigned = [false; 256];
     let mut ranks = [0_u8; 256];
     let mut next_rank: u8 = 0;
@@ -196,8 +201,8 @@ fn compile_custom_alphabet_specs(specs: &[SpecialNamesAtom], interner: &SymbolIn
         if matches!(next_kw, Some("THRU" | "THROUGH"))
             && let Some(hi_atom) = specs.get(idx + 2)
         {
-            let lo = resolve_spec_single_byte(atom, interner);
-            let hi = resolve_spec_single_byte(hi_atom, interner);
+            let lo = resolve_spec_single_byte(atom, dialect, interner);
+            let hi = resolve_spec_single_byte(hi_atom, dialect, interner);
             assign_byte_range(
                 lo,
                 hi,
@@ -210,7 +215,7 @@ fn compile_custom_alphabet_specs(specs: &[SpecialNamesAtom], interner: &SymbolIn
             continue;
         }
 
-        let bytes = resolve_spec_bytes(atom, interner);
+        let bytes = resolve_spec_bytes(atom, dialect, interner);
         for &b in &bytes {
             assign_one_byte(
                 b,
@@ -226,7 +231,7 @@ fn compile_custom_alphabet_specs(specs: &[SpecialNamesAtom], interner: &SymbolIn
         while specs.get(idx).and_then(|a| atom_keyword(a, interner)) == Some("ALSO")
             && let Some(also_atom) = specs.get(idx + 1)
         {
-            let tie_bytes = resolve_spec_bytes(also_atom, interner);
+            let tie_bytes = resolve_spec_bytes(also_atom, dialect, interner);
             for &tb in &tie_bytes {
                 let _ = mark_rank_if_unassigned(tb, last_rank, &mut assigned, &mut ranks);
             }
@@ -258,7 +263,9 @@ fn compile_custom_alphabet_specs(specs: &[SpecialNamesAtom], interner: &SymbolIn
 fn atom_keyword<'a>(atom: &SpecialNamesAtom, interner: &'a SymbolInterner) -> Option<&'a str> {
     match atom {
         SpecialNamesAtom::Word(sym) => interner.resolve_canonical(*sym).ok(),
-        SpecialNamesAtom::StringBytes(_) | SpecialNamesAtom::OrdinalOneBased(_) => None,
+        SpecialNamesAtom::StringBytes(_)
+        | SpecialNamesAtom::RawHexBytes(_)
+        | SpecialNamesAtom::OrdinalOneBased(_) => None,
     }
 }
 
@@ -346,16 +353,38 @@ fn assign_byte_range(
     }
 }
 
-/// Resolves a single `ALPHABET` or `CLASS` atom into one or more character bytes.
+/// Resolves a single `ALPHABET` or `CLASS` atom into one or more target execution bytes.
 ///
 /// # Arguments
 ///
 /// * `atom` - Strongly-typed `SPECIAL-NAMES` atom.
+/// * `dialect` - Active dialect configuration (`-finternal-ebcdic` translates character literals).
 /// * `interner` - Symbol interner.
 #[must_use]
-fn resolve_spec_bytes(atom: &SpecialNamesAtom, interner: &SymbolInterner) -> Vec<u8> {
+fn resolve_spec_bytes(
+    atom: &SpecialNamesAtom,
+    dialect: &DialectConfig,
+    interner: &SymbolInterner,
+) -> Vec<u8> {
+    let xlate = |src: &[u8]| -> Vec<u8> {
+        if dialect.internal_charset == InternalCharsetMode::Ebcdic {
+            src.iter()
+                .map(|&b| {
+                    dialect
+                        .ebcdic_tables
+                        .ascii_to_ebcdic
+                        .get(usize::from(b))
+                        .copied()
+                        .unwrap_or(b)
+                })
+                .collect()
+        } else {
+            src.to_vec()
+        }
+    };
     match atom {
-        SpecialNamesAtom::StringBytes(bytes) => bytes.clone(),
+        SpecialNamesAtom::StringBytes(bytes) => xlate(bytes),
+        SpecialNamesAtom::RawHexBytes(bytes) => bytes.clone(),
         SpecialNamesAtom::OrdinalOneBased(sym) => {
             let orig = interner.resolve_original(*sym).unwrap_or("");
             let ord = orig.parse::<u16>().unwrap_or(1).clamp(1, 256);
@@ -364,12 +393,12 @@ fn resolve_spec_bytes(atom: &SpecialNamesAtom, interner: &SymbolInterner) -> Vec
         SpecialNamesAtom::Word(sym) => {
             let orig = interner.resolve_original(*sym).unwrap_or("");
             match orig.to_ascii_uppercase().as_str() {
-                "SPACE" | "SPACES" => vec![b' '],
-                "ZERO" | "ZEROS" | "ZEROES" => vec![b'0'],
-                "QUOTE" | "QUOTES" => vec![b'"'],
+                "SPACE" | "SPACES" => xlate(b" "),
+                "ZERO" | "ZEROS" | "ZEROES" => xlate(b"0"),
+                "QUOTE" | "QUOTES" => xlate(b"\""),
                 "LOW-VALUE" | "LOW-VALUES" => vec![0x00],
                 "HIGH-VALUE" | "HIGH-VALUES" => vec![0xFF],
-                _ => orig.as_bytes().to_vec(),
+                _ => xlate(orig.as_bytes()),
             }
         }
     }
@@ -380,10 +409,15 @@ fn resolve_spec_bytes(atom: &SpecialNamesAtom, interner: &SymbolInterner) -> Vec
 /// # Arguments
 ///
 /// * `atom` - Endpoint atom.
+/// * `dialect` - Active dialect configuration.
 /// * `interner` - Symbol interner.
 #[must_use]
-fn resolve_spec_single_byte(atom: &SpecialNamesAtom, interner: &SymbolInterner) -> u8 {
-    resolve_spec_bytes(atom, interner)
+fn resolve_spec_single_byte(
+    atom: &SpecialNamesAtom,
+    dialect: &DialectConfig,
+    interner: &SymbolInterner,
+) -> u8 {
+    resolve_spec_bytes(atom, dialect, interner)
         .first()
         .copied()
         .unwrap_or(0)
@@ -395,11 +429,13 @@ fn resolve_spec_single_byte(atom: &SpecialNamesAtom, interner: &SymbolInterner) 
 ///
 /// * `cls` - AST `CLASS` declaration.
 /// * `alphabets` - Previously compiled `ALPHABET` tables in the same unit.
+/// * `dialect` - Active dialect configuration.
 /// * `interner` - Symbol interner.
 #[must_use]
 fn compile_custom_class(
     cls: &ClassDecl,
     alphabets: &[HirAlphabetTable],
+    dialect: &DialectConfig,
     interner: &SymbolInterner,
 ) -> HirCustomClass {
     let mut bitmap = [0_u8; 32];
@@ -410,8 +446,8 @@ fn compile_custom_class(
 
     for range in &cls.ranges {
         if let Some(hi_atom) = &range.high {
-            let lo = resolve_spec_single_byte(&range.low, interner);
-            let hi = resolve_spec_single_byte(hi_atom, interner);
+            let lo = resolve_spec_single_byte(&range.low, dialect, interner);
+            let hi = resolve_spec_single_byte(hi_atom, dialect, interner);
             if let Some(ranks) = alpha_ranks {
                 let r_lo = ranks.get(usize::from(lo)).copied().unwrap_or(lo);
                 let r_hi = ranks.get(usize::from(hi)).copied().unwrap_or(hi);
@@ -432,7 +468,7 @@ fn compile_custom_class(
                 }
             }
         } else {
-            for b in resolve_spec_bytes(&range.low, interner) {
+            for b in resolve_spec_bytes(&range.low, dialect, interner) {
                 set_bitmap_bit(&mut bitmap, b);
             }
         }
@@ -549,8 +585,8 @@ pub fn validate_special_names_division(
     sink: &mut DiagnosticSink,
 ) {
     let sn = &env.configuration.special_names;
-    validate_alphabet_decls(&sn.alphabets, interner, sink);
-    validate_class_decls(&sn.classes, interner, sink);
+    validate_alphabet_decls(&sn.alphabets, dialect, interner, sink);
+    validate_class_decls(&sn.classes, dialect, interner, sink);
     for cur in &sn.currency_signs {
         validate_currency_sign_clause(cur, dialect, interner, sink);
     }
@@ -669,10 +705,12 @@ fn validate_alphabet_reference(
 /// # Arguments
 ///
 /// * `alphabets` - AST `ALPHABET` declarations.
+/// * `dialect` - Active dialect configuration.
 /// * `interner` - Symbol interner.
 /// * `sink` - Diagnostic sink.
 fn validate_alphabet_decls(
     alphabets: &[AlphabetDecl],
+    dialect: &DialectConfig,
     interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
 ) {
@@ -721,7 +759,7 @@ fn validate_alphabet_decls(
         } else if decl.domain == coblang_syntax::ast::AlphabetDomain::Alphanumeric
             && let AlphabetKind::Custom(specs) = &decl.kind
         {
-            validate_custom_alphabet_duplicates(specs, orig, decl.span, interner, sink);
+            validate_custom_alphabet_duplicates(specs, orig, decl.span, dialect, interner, sink);
         }
     }
 }
@@ -733,12 +771,14 @@ fn validate_alphabet_decls(
 /// * `specs` - Custom `ALPHABET` token list.
 /// * `alpha_name` - Display name of the alphabet.
 /// * `span` - Declaration span.
+/// * `dialect` - Active dialect configuration.
 /// * `interner` - Symbol interner.
 /// * `sink` - Diagnostic sink.
 fn validate_custom_alphabet_duplicates(
     specs: &[SpecialNamesAtom],
     alpha_name: &str,
     span: SourceSpan,
+    dialect: &DialectConfig,
     interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
 ) {
@@ -752,8 +792,8 @@ fn validate_custom_alphabet_duplicates(
             && let Some(hi_atom) = specs.get(idx + 2)
         {
             check_ordinal_atom_bounds(hi_atom, span, interner, sink);
-            let lo = resolve_spec_single_byte(atom, interner);
-            let hi = resolve_spec_single_byte(hi_atom, interner);
+            let lo = resolve_spec_single_byte(atom, dialect, interner);
+            let hi = resolve_spec_single_byte(hi_atom, dialect, interner);
             let (min_b, max_b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
             for b in min_b..=max_b {
                 if mark_seen_byte(&mut seen, b) {
@@ -763,7 +803,7 @@ fn validate_custom_alphabet_duplicates(
             idx += 3;
             continue;
         }
-        for b in resolve_spec_bytes(atom, interner) {
+        for b in resolve_spec_bytes(atom, dialect, interner) {
             if mark_seen_byte(&mut seen, b) {
                 has_dup = true;
             }
@@ -773,7 +813,7 @@ fn validate_custom_alphabet_duplicates(
             && let Some(also_atom) = specs.get(idx + 1)
         {
             check_ordinal_atom_bounds(also_atom, span, interner, sink);
-            for tb in resolve_spec_bytes(also_atom, interner) {
+            for tb in resolve_spec_bytes(also_atom, dialect, interner) {
                 if mark_seen_byte(&mut seen, tb) {
                     has_dup = true;
                 }
@@ -836,10 +876,12 @@ fn mark_seen_byte(seen: &mut [bool; 256], byte_val: u8) -> bool {
 /// # Arguments
 ///
 /// * `classes` - AST `CLASS` declarations.
+/// * `dialect` - Active dialect configuration.
 /// * `interner` - Symbol interner.
 /// * `sink` - Diagnostic sink.
 fn validate_class_decls(
     classes: &[ClassDecl],
+    dialect: &DialectConfig,
     interner: &SymbolInterner,
     sink: &mut DiagnosticSink,
 ) {
@@ -859,8 +901,8 @@ fn validate_class_decls(
             check_ordinal_atom_bounds(&range.low, cls.span, interner, sink);
             if let Some(hi_atom) = &range.high {
                 check_ordinal_atom_bounds(hi_atom, cls.span, interner, sink);
-                let lo = resolve_spec_single_byte(&range.low, interner);
-                let hi = resolve_spec_single_byte(hi_atom, interner);
+                let lo = resolve_spec_single_byte(&range.low, dialect, interner);
+                let hi = resolve_spec_single_byte(hi_atom, dialect, interner);
                 let (min_b, max_b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
                 for b in min_b..=max_b {
                     if mark_seen_byte(&mut seen, b) {
@@ -868,7 +910,7 @@ fn validate_class_decls(
                     }
                 }
             } else {
-                for b in resolve_spec_bytes(&range.low, interner) {
+                for b in resolve_spec_bytes(&range.low, dialect, interner) {
                     if mark_seen_byte(&mut seen, b) {
                         has_dup = true;
                     }
@@ -905,11 +947,9 @@ const fn is_prohibited_currency_pic_char(ch: char) -> bool {
             | 'P'
             | 'R'
             | 'S'
-            | 'U'
             | 'V'
             | 'X'
             | 'Z'
-            | 'a'..='z'
             | '+'
             | '-'
             | ','
@@ -1476,6 +1516,7 @@ END CLASS T1-CLS.
                 SpecialNamesAtom::Word(s_word),
                 SpecialNamesAtom::Word(s_thru),
             ],
+            &gnu,
             &interner,
         );
         let _ = compile_custom_alphabet_specs(
@@ -1483,6 +1524,7 @@ END CLASS T1-CLS.
                 SpecialNamesAtom::Word(s_word),
                 SpecialNamesAtom::Word(s_also),
             ],
+            &gnu,
             &interner,
         );
         let cls_empty = ClassDecl {
@@ -1494,7 +1536,7 @@ END CLASS T1-CLS.
             alphabet: Some(sym(&mut interner, "NO-ALPHA")),
             span: sp(),
         };
-        let _ = compile_custom_class(&cls_empty, &[], &interner);
+        let _ = compile_custom_class(&cls_empty, &[], &gnu, &interner);
     }
 
     /// Parses the shared `SPECIAL-NAMES` fixture and returns `(EnvironmentDivision, DataDivision, SymbolInterner)`.
@@ -1738,6 +1780,7 @@ PROCEDURE DIVISION.
     fn custom_alphabet_trailing_keywords() {
         let mut interner = SymbolInterner::new();
         let mut sink = DiagnosticSink::new(WarningPolicy::new(), 50);
+        let gnu = DialectConfig::for_dialect(Dialect::Gnu);
         let s_thru = sym(&mut interner, "THRU");
         let s_also = sym(&mut interner, "ALSO");
         validate_custom_alphabet_duplicates(
@@ -1747,6 +1790,7 @@ PROCEDURE DIVISION.
             ],
             "T",
             sp(),
+            &gnu,
             &interner,
             &mut sink,
         );
@@ -1757,6 +1801,7 @@ PROCEDURE DIVISION.
             ],
             "T",
             sp(),
+            &gnu,
             &interner,
             &mut sink,
         );

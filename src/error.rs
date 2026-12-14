@@ -625,4 +625,86 @@ pub enum CoblangError {
         /// Captured runtime diagnostic output.
         stderr: String,
     },
+
+    /// Corrupt or incompatible transactional WAL journal encountered during `ISAM` recovery or rollback.
+    #[display("ISAM WAL journal error on `{path}` at frame {frame_index}: {reason}")]
+    #[from(ignore)]
+    IsamWalJournal {
+        /// Journal file path or virtual storage label.
+        path: String,
+        /// Zero-based WAL undo frame index (`0` for the journal header).
+        frame_index: u64,
+        /// Human-readable failure description.
+        reason: String,
+    },
+
+    /// Operating-system byte-range record lock acquisition or release failure (`fcntl` / `LockFileEx`).
+    #[display("OS byte-range record lock failure on `{path}` at slot {offset:#x}: {reason}")]
+    #[from(ignore)]
+    OsRecordLock {
+        /// Physical file path targeted by the record lock operation.
+        path: String,
+        /// Deterministic 64-bit byte-range slot offset.
+        offset: u64,
+        /// Underlying OS error explanation.
+        reason: String,
+    },
+
+    /// Byte-sequence decoding or encoding failure inside the clean-room SBCS/MBCS codepage engine.
+    #[display("codepage `{codepage}` conversion failed at byte {byte_offset}: {reason}")]
+    #[from(ignore)]
+    CodepageConversion {
+        /// Canonical codepage label (e.g. `"IBM1140"` or `"Shift_JIS"`).
+        codepage: String,
+        /// Zero-based byte offset in the input slice where conversion failed.
+        byte_offset: usize,
+        /// Human-readable conversion error description.
+        reason: String,
+    },
+
+    /// Unrecognized `-finput-charset`, `-fexec-charset`, or CCSID character encoding identifier.
+    #[display("unsupported character encoding `{requested}` ({supported_hint})")]
+    #[from(ignore)]
+    UnsupportedCodepage {
+        /// Raw encoding name or CCSID token supplied by the caller.
+        requested: String,
+        /// Guidance listing supported codepage families.
+        supported_hint: &'static str,
+    },
+
+    /// DTD or W3C XML Schema (`XSD`) parse or validation failure during `XML PARSE ... VALIDATING`.
+    #[display("XML schema validation error in `{schema_label}` (line {line}): {reason}")]
+    #[from(ignore)]
+    XmlSchemaValidation {
+        /// Schema buffer or external file identifier.
+        schema_label: String,
+        /// One-based XML/XSD line number (`0` when line tracking is unavailable).
+        line: u32,
+        /// Detailed schema syntax or structural violation message.
+        reason: String,
+    },
+
+    /// Compiled System V (`0x011A`) or ncurses extended (`0x021E`) binary `terminfo` parse error.
+    #[display("terminfo entry `{term_name}` invalid at `{path}`: {reason}")]
+    #[from(ignore)]
+    TerminfoDatabase {
+        /// `$TERM` terminal type identifier (e.g. `"xterm-256color"`).
+        term_name: String,
+        /// Probed binary terminfo file path.
+        path: String,
+        /// Detailed binary header or section validation failure reason.
+        reason: String,
+    },
+
+    /// Embedded `EXEC SQL` or `EXEC CICS` preprocessing failure.
+    #[display("embedded `{kind}` preprocessing failed at {location}: {reason}")]
+    #[from(ignore)]
+    ExecPreprocess {
+        /// Embedded statement family (`"EXEC SQL"` or `"EXEC CICS"`).
+        kind: &'static str,
+        /// Formatted `file:line:column` source locus.
+        location: String,
+        /// Detailed diagnostic or external precompiler failure message.
+        reason: String,
+    },
 }

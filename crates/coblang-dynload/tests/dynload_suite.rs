@@ -638,13 +638,8 @@ fn resolved_entry_thunk_and_companion_arity_dispatch() -> Result<()> {
 /// `CANCEL` state reset, and singleton poison recovery.
 #[test]
 fn registry_resolution_and_cancel_state_reset() -> Result<()> {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-
     use coblang_dynload::{
-        CancelOutcome, DynamicModuleRegistry, ResolvedEntrySymbol, cancel_dynamic_module,
-        clear_dynamic_module_registry, global_module_registry, open_shared_object_global,
-        register_in_binary_module, resolve_dynamic_module, set_extra_module_search_dirs,
-        with_module_registry,
+        CancelOutcome, DynamicModuleRegistry, ResolvedEntrySymbol, open_shared_object_global,
     };
 
     let plain_sym = ResolvedEntrySymbol::from_fn(inbin_zero_fn);
@@ -725,11 +720,27 @@ fn registry_resolution_and_cancel_state_reset() -> Result<()> {
     assert_eq!(reg.resolve_module("envonly", Some(&env_str))?.call(), 55);
     assert!(reg.resolve_module("missing_mod_xyz", None).is_err());
     reg.clear_loaded_dsos();
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
 
+/// Verifies global singleton [`DynamicModuleRegistry`] helpers and `RwLock` poison recovery.
+#[test]
+fn global_registry_singleton_and_poison_recovery() -> Result<()> {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use coblang_dynload::{
+        CancelOutcome, DynamicModuleRegistry, ResolvedEntrySymbol, cancel_dynamic_module,
+        clear_dynamic_module_registry, global_module_registry, register_in_binary_module,
+        resolve_dynamic_module, set_extra_module_search_dirs, with_module_registry,
+    };
+
+    let plain_sym = ResolvedEntrySymbol::from_fn(inbin_zero_fn);
+    let dir = make_scratch_dir()?;
     {
         let _serial = lock_global_reg();
         register_in_binary_module("INBIN_GLOBAL", plain_sym);
-        set_extra_module_search_dirs(vec![env_dir]);
+        set_extra_module_search_dirs(vec![dir.clone()]);
         assert_eq!(resolve_dynamic_module("inbin_global", None)?.call(), 41);
         assert_eq!(
             cancel_dynamic_module("inbin_global"),
@@ -738,9 +749,13 @@ fn registry_resolution_and_cancel_state_reset() -> Result<()> {
         clear_dynamic_module_registry();
 
         let _ = catch_unwind(AssertUnwindSafe(|| {
-            let _guard = global_module_registry().lock();
+            let _guard = global_module_registry().write();
             std::panic::resume_unwind(Box::new("simulated registry poison"));
         }));
+        assert_eq!(
+            coblang_dynload::canonical_owner_for_target("inbin_global"),
+            "INBIN_GLOBAL"
+        );
         with_module_registry(DynamicModuleRegistry::clear_all);
     }
     let _ = fs::remove_dir_all(&dir);
@@ -1330,4 +1345,69 @@ fn wasm_table_pointer_and_host_loader_hooks() {
     }
     register_wasm_host_module_loader(None);
     assert!(query_wasm_host_module_loader("WASM_HOST_MOD").is_none());
+}
+
+/// Uniform `CobolThunkFn` summing 64-bit argument words without 32-bit truncation (`Phase G7`).
+///
+/// # Arguments
+///
+/// * `param_count` - Number of `u64` words in `param_words`.
+/// * `param_words` - Pointer to `param_count` 64-bit argument words.
+extern "C" fn sum_u64_thunk(param_count: i32, param_words: *const u64) -> i64 {
+    let n = usize::try_from(param_count).unwrap_or(0);
+    if n == 0 || param_words.is_null() {
+        return 0;
+    }
+    #[expect(
+        unsafe_code,
+        reason = "Reads `n` validated `u64` words supplied by `call_with_u64_args`."
+    )]
+    // SAFETY: Caller supplies `n` readable `u64` elements at `param_words`.
+    let slice = unsafe { core::slice::from_raw_parts(param_words, n) };
+    let mut acc = 0_u64;
+    for &w in slice {
+        acc = acc.wrapping_add(w);
+    }
+    acc.cast_signed()
+}
+
+/// Verifies `RwLock` read probing, `entry_owners` hidden-entry diagnostics, and 64-bit `call_with_u64_args` (`Phase G7`).
+#[test]
+fn phase_g7_rwlock_entry_owners_and_u64_thunk_forwarding() -> Result<()> {
+    use coblang_dynload::{
+        ContainedVisibility, DynamicModuleRegistry, ResolvedEntrySymbol,
+        is_entry_point_missing_error, with_module_registry_read,
+    };
+
+    let mut reg = DynamicModuleRegistry::new();
+    reg.register_containment_rule("PRIVCHILD", Some("OUTERROOT"), ContainedVisibility::Private);
+    reg.register_entry_owner("PRIVALTENT", "PRIVCHILD");
+    if let Some(Err(err_alt)) = reg.try_resolve_cached_for_caller("PRIVALTENT", Some("OUTERROOT")) {
+        assert!(is_entry_point_missing_error(&err_alt));
+    } else {
+        return Err(CoblangError::DynamicModuleLoad {
+            module_name: String::from("PRIVALTENT"),
+            searched_paths: String::new(),
+            message: String::from("expected hidden alternate entry error"),
+        });
+    }
+    assert!(reg.try_resolve_cached_for_caller("   ", None).is_some());
+
+    let _ = with_module_registry_read(|r| r.try_resolve_cached_for_caller("NO_SUCH_G7", None));
+
+    let sym = ResolvedEntrySymbol::from_thunk(inbin_zero_fn, sum_u64_thunk, None);
+    let hi_word: u64 = 0x0123_4567_89AB_CDEF;
+    #[expect(
+        unsafe_code,
+        reason = "Exercises `call_with_u64_args` and `call_cobol_or_c_u64` with full 64-bit words."
+    )]
+    // SAFETY: `sym` wraps `sum_u64_thunk`, which safely reads `&[u64]`.
+    unsafe {
+        assert_eq!(
+            sym.call_with_u64_args(&[hi_word, 1])?,
+            (hi_word + 1).cast_signed()
+        );
+        assert_eq!(sym.call_cobol_or_c_u64(&[hi_word])?, hi_word.cast_signed());
+    }
+    Ok(())
 }

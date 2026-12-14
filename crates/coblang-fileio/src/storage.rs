@@ -7,8 +7,11 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
-use coblang_common::{CoblangError, FileConnectorId, FileStatusKind, IoSlabCapacity, Result};
+use coblang_common::{
+    CoblangError, FileConnectorId, FileStatusKind, IoSlabCapacity, RecordLockSlotOffset, Result,
+};
 
 use crate::types::{LockMode, OpenMode, ReelMediumKind, WriteSlabPolicy};
 pub use crate::vfs::{
@@ -637,27 +640,158 @@ impl StorageBackend for InMemoryFileSystem {
     }
 }
 
+/// Requested advisory byte-range record lock mode passed to [`OsRecordLockPort`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecordLockKind {
+    /// Non-exclusive shared reader probe (`F_RDLCK` / shared `LockFileEx`).
+    Shared,
+    /// Exclusive writer/updater record lock (`F_WRLCK` / `LOCKFILE_EXCLUSIVE_LOCK`).
+    Exclusive,
+}
+
+/// Non-blocking outcome returned by [`OsRecordLockPort::try_acquire_record_lock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RecordLockAttempt {
+    /// OS byte-range lock at the requested [`RecordLockSlotOffset`] was acquired.
+    Granted,
+    /// Another OS process currently holds a conflicting byte-range lock (`FILE STATUS "51"`).
+    Contended51,
+}
+
+/// `#![forbid(unsafe_code)]` port abstracting cross-process OS byte-range record locks (`Phase G2`).
+pub trait OsRecordLockPort: std::fmt::Debug + Send + Sync {
+    /// Attempts to acquire a non-blocking 1-byte lock at `slot` for `path`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Physical file path whose record slot is being locked.
+    /// * `slot` - Validated 62-bit high-offset [`RecordLockSlotOffset`].
+    /// * `kind` - Shared vs exclusive [`RecordLockKind`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::OsRecordLock`] on underlying OS lock-table or descriptor errors.
+    fn try_acquire_record_lock(
+        &self,
+        path: &Path,
+        slot: RecordLockSlotOffset,
+        kind: RecordLockKind,
+    ) -> Result<RecordLockAttempt>;
+
+    /// Releases a previously acquired 1-byte lock at `slot` for `path`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Physical file path whose record slot is being unlocked.
+    /// * `slot` - Validated [`RecordLockSlotOffset`] to unlock.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::OsRecordLock`] if the OS unlock syscall fails.
+    fn release_record_lock(&self, path: &Path, slot: RecordLockSlotOffset) -> Result<()>;
+
+    /// Releases every slot in `slots` held on `path` when closing or unlocking a connector.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Physical file path being unlocked or closed.
+    /// * `slots` - Slice of held [`RecordLockSlotOffset`]s to release.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`CoblangError::OsRecordLock`] encountered while releasing `slots`.
+    fn release_all_for_connector(&self, path: &Path, slots: &[RecordLockSlotOffset]) -> Result<()> {
+        let mut first_err = None;
+        for &slot in slots {
+            if let Err(err) = self.release_record_lock(path, slot)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Pure-Rust no-op [`OsRecordLockPort`] for freestanding `MemoryVfs` and intra-process unit tests.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InMemoryRecordLockPort;
+
+impl OsRecordLockPort for InMemoryRecordLockPort {
+    /// Always grants the OS-layer lock because intra-process contention is tracked by [`FileLockRegistry`].
+    ///
+    /// # Arguments
+    ///
+    /// * `_path` - Virtual or physical path (unused in memory mode).
+    /// * `_slot` - Validated record lock slot (unused in memory mode).
+    /// * `_kind` - Requested lock kind (unused in memory mode).
+    fn try_acquire_record_lock(
+        &self,
+        _path: &Path,
+        _slot: RecordLockSlotOffset,
+        _kind: RecordLockKind,
+    ) -> Result<RecordLockAttempt> {
+        Ok(RecordLockAttempt::Granted)
+    }
+
+    /// No-op OS unlock for in-memory record locking.
+    ///
+    /// # Arguments
+    ///
+    /// * `_path` - Virtual or physical path (unused in memory mode).
+    /// * `_slot` - Validated record lock slot (unused in memory mode).
+    fn release_record_lock(&self, _path: &Path, _slot: RecordLockSlotOffset) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// Active open-file and record-lock state for a single physical path inside [`FileLockRegistry`].
 #[derive(Debug, Default)]
 struct PathLockEntry {
     /// Active `(connector_id, lock_mode)` pairs currently holding this path open.
     open_connectors: BTreeMap<FileConnectorId, LockMode>,
-    /// Record locks mapped from 1-based record/slot key to owning `FileConnectorId`.
-    record_locks: BTreeMap<u64, FileConnectorId>,
+    /// Record locks mapped from [`RecordLockSlotOffset`] to owning `FileConnectorId`.
+    record_locks: BTreeMap<RecordLockSlotOffset, FileConnectorId>,
 }
 
-/// Shared multi-connector file-sharing (`"61"`) and record-locking (`"51"`) coordinator.
-#[derive(Debug, Clone, Default)]
+/// Thread-safe (`Send + Sync`) multi-connector file-sharing (`"61"`) and record-locking (`"51"`) coordinator.
+#[derive(Debug, Clone)]
 pub struct FileLockRegistry {
-    /// Interior lock table keyed by resolved physical [`PathBuf`].
-    entries: Rc<RefCell<BTreeMap<PathBuf, PathLockEntry>>>,
+    /// Process-shared lock table keyed by resolved physical [`PathBuf`].
+    entries: Arc<Mutex<BTreeMap<PathBuf, PathLockEntry>>>,
+    /// Cross-process OS byte-range record-lock adapter (`InMemoryRecordLockPort` by default).
+    os_port: Arc<dyn OsRecordLockPort>,
+}
+
+impl Default for FileLockRegistry {
+    /// Creates an empty [`FileLockRegistry`] backed by [`InMemoryRecordLockPort`].
+    fn default() -> Self {
+        Self::with_os_port(Arc::new(InMemoryRecordLockPort))
+    }
 }
 
 impl FileLockRegistry {
-    /// Creates a new empty [`FileLockRegistry`].
+    /// Creates a new empty [`FileLockRegistry`] backed by [`InMemoryRecordLockPort`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a new [`FileLockRegistry`] delegating cross-process byte-range record locks to `os_port`.
+    ///
+    /// # Arguments
+    ///
+    /// * `os_port` - Concrete [`OsRecordLockPort`] (`OsByteRangeLockAdapter`, `InMemoryRecordLockPort`, or mock).
+    #[must_use]
+    pub fn with_os_port(os_port: Arc<dyn OsRecordLockPort>) -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(BTreeMap::new())),
+            os_port,
+        }
     }
 
     /// Returns `true` when at least one connector in this process currently holds `path` open.
@@ -667,10 +801,11 @@ impl FileLockRegistry {
     /// * `path` - Physical file path to query.
     #[must_use]
     pub fn has_open_connectors(&self, path: &Path) -> bool {
-        self.entries
-            .borrow()
-            .get(path)
-            .is_some_and(|e| !e.open_connectors.is_empty())
+        let map = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(path).is_some_and(|e| !e.open_connectors.is_empty())
     }
 
     /// Acquires file-open registration for `(path, connector, mode)` or denies with `"61"`.
@@ -687,7 +822,10 @@ impl FileLockRegistry {
         connector: FileConnectorId,
         mode: LockMode,
     ) -> LockOutcome {
-        let mut map = self.entries.borrow_mut();
+        let mut map = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let entry = map.entry(PathBuf::from(path)).or_default();
         let has_conflict = entry
             .open_connectors
@@ -710,22 +848,83 @@ impl FileLockRegistry {
     /// * `path` - Physical file path being closed.
     /// * `connector` - Closing [`FileConnectorId`].
     pub fn unregister_close(&self, path: &Path, connector: FileConnectorId) {
-        let mut map = self.entries.borrow_mut();
-        let should_remove = if let Some(entry) = map.get_mut(path) {
-            entry.open_connectors.remove(&connector);
-            entry
-                .record_locks
-                .retain(|_, &mut owner| owner != connector);
-            entry.open_connectors.is_empty() && entry.record_locks.is_empty()
-        } else {
-            false
+        let released_slots = {
+            let mut map = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slots = Vec::new();
+            let should_remove = if let Some(entry) = map.get_mut(path) {
+                entry.open_connectors.remove(&connector);
+                entry.record_locks.retain(|&slot, &mut owner| {
+                    if owner == connector {
+                        slots.push(slot);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                entry.open_connectors.is_empty() && entry.record_locks.is_empty()
+            } else {
+                false
+            };
+            if should_remove {
+                map.remove(path);
+            }
+            slots
         };
-        if should_remove {
-            map.remove(path);
+        if !released_slots.is_empty() {
+            let _ = self
+                .os_port
+                .release_all_for_connector(path, &released_slots);
         }
     }
 
-    /// Checks whether `record_key` on `path` is currently locked by a DIFFERENT connector (`"51"`).
+    /// Checks whether `slot` on `path` is locked by another intra-process connector or OS process (`"51"`).
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Physical file path.
+    /// * `connector` - Requesting [`FileConnectorId`].
+    /// * `slot` - Validated [`RecordLockSlotOffset`].
+    #[must_use]
+    pub fn check_slot_not_locked_by_other(
+        &self,
+        path: &Path,
+        connector: FileConnectorId,
+        slot: RecordLockSlotOffset,
+    ) -> LockOutcome {
+        {
+            let map = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = map.get(path)
+                && let Some(&owner) = entry.record_locks.get(&slot)
+            {
+                return if owner == connector {
+                    LockOutcome::Granted
+                } else {
+                    LockOutcome::Denied(FileStatusKind::RecordLocked51)
+                };
+            }
+        }
+        match self
+            .os_port
+            .try_acquire_record_lock(path, slot, RecordLockKind::Exclusive)
+        {
+            Ok(RecordLockAttempt::Granted) => {
+                let _ = self.os_port.release_record_lock(path, slot);
+                LockOutcome::Granted
+            }
+            Ok(RecordLockAttempt::Contended51) => {
+                LockOutcome::Denied(FileStatusKind::RecordLocked51)
+            }
+            Err(_) => LockOutcome::Denied(FileStatusKind::PermanentError30),
+        }
+    }
+
+    /// Checks whether 1-based relative `record_key` on `path` is locked by another connector or OS process (`"51"`).
     ///
     /// # Arguments
     ///
@@ -739,17 +938,76 @@ impl FileLockRegistry {
         connector: FileConnectorId,
         record_key: u64,
     ) -> LockOutcome {
-        let map = self.entries.borrow();
-        if let Some(entry) = map.get(path)
-            && let Some(&owner) = entry.record_locks.get(&record_key)
-            && owner != connector
-        {
-            return LockOutcome::Denied(FileStatusKind::RecordLocked51);
-        }
-        LockOutcome::Granted
+        self.check_slot_not_locked_by_other(
+            path,
+            connector,
+            RecordLockSlotOffset::from_relative_slot(record_key),
+        )
     }
 
-    /// Acquires a record lock on `record_key` for `connector`, denying with `"51"` on contention.
+    /// Attempts to acquire an exclusive lock on `slot` for `connector`, propagating [`CoblangError::OsRecordLock`].
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Physical file path.
+    /// * `connector` - Requesting [`FileConnectorId`].
+    /// * `slot` - Validated [`RecordLockSlotOffset`].
+    /// * `kind` - Requested [`RecordLockKind`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates any [`CoblangError::OsRecordLock`] returned by [`OsRecordLockPort`].
+    pub fn try_acquire_record_lock_slot(
+        &self,
+        path: &Path,
+        connector: FileConnectorId,
+        slot: RecordLockSlotOffset,
+        kind: RecordLockKind,
+    ) -> Result<LockOutcome> {
+        let mut map = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = map.get(path)
+            && let Some(&owner) = entry.record_locks.get(&slot)
+        {
+            return Ok(if owner == connector {
+                LockOutcome::Granted
+            } else {
+                LockOutcome::Denied(FileStatusKind::RecordLocked51)
+            });
+        }
+        match self.os_port.try_acquire_record_lock(path, slot, kind)? {
+            RecordLockAttempt::Granted => {
+                let entry = map.entry(PathBuf::from(path)).or_default();
+                entry.record_locks.insert(slot, connector);
+                Ok(LockOutcome::Granted)
+            }
+            RecordLockAttempt::Contended51 => {
+                Ok(LockOutcome::Denied(FileStatusKind::RecordLocked51))
+            }
+        }
+    }
+
+    /// Acquires an exclusive record lock on `slot` for `connector`, mapping OS errors to `"30"`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Physical file path.
+    /// * `connector` - Requesting [`FileConnectorId`].
+    /// * `slot` - Validated [`RecordLockSlotOffset`].
+    #[must_use]
+    pub fn acquire_record_lock_slot(
+        &self,
+        path: &Path,
+        connector: FileConnectorId,
+        slot: RecordLockSlotOffset,
+    ) -> LockOutcome {
+        self.try_acquire_record_lock_slot(path, connector, slot, RecordLockKind::Exclusive)
+            .unwrap_or(LockOutcome::Denied(FileStatusKind::PermanentError30))
+    }
+
+    /// Acquires a record lock on 1-based relative `record_key` for `connector`, denying with `"51"` on contention.
     ///
     /// # Arguments
     ///
@@ -763,18 +1021,46 @@ impl FileLockRegistry {
         connector: FileConnectorId,
         record_key: u64,
     ) -> LockOutcome {
-        if let LockOutcome::Denied(kind) =
-            self.check_not_locked_by_other(path, connector, record_key)
-        {
-            return LockOutcome::Denied(kind);
-        }
-        let mut map = self.entries.borrow_mut();
-        let entry = map.entry(PathBuf::from(path)).or_default();
-        entry.record_locks.insert(record_key, connector);
-        LockOutcome::Granted
+        self.acquire_record_lock_slot(
+            path,
+            connector,
+            RecordLockSlotOffset::from_relative_slot(record_key),
+        )
     }
 
-    /// Releases a single record lock on `record_key` if currently owned by `connector`.
+    /// Releases a single record lock on `slot` if currently owned by `connector`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Physical file path.
+    /// * `connector` - Owning [`FileConnectorId`].
+    /// * `slot` - Validated [`RecordLockSlotOffset`] to unlock.
+    pub fn release_single_lock_slot(
+        &self,
+        path: &Path,
+        connector: FileConnectorId,
+        slot: RecordLockSlotOffset,
+    ) {
+        let removed = {
+            let mut map = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = map.get_mut(path)
+                && entry.record_locks.get(&slot) == Some(&connector)
+            {
+                entry.record_locks.remove(&slot);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            let _ = self.os_port.release_record_lock(path, slot);
+        }
+    }
+
+    /// Releases a single record lock on 1-based relative `record_key` if currently owned by `connector`.
     ///
     /// # Arguments
     ///
@@ -782,12 +1068,11 @@ impl FileLockRegistry {
     /// * `connector` - Owning [`FileConnectorId`].
     /// * `record_key` - One-based slot or record key to unlock.
     pub fn release_single_lock(&self, path: &Path, connector: FileConnectorId, record_key: u64) {
-        let mut map = self.entries.borrow_mut();
-        if let Some(entry) = map.get_mut(path)
-            && entry.record_locks.get(&record_key) == Some(&connector)
-        {
-            entry.record_locks.remove(&record_key);
-        }
+        self.release_single_lock_slot(
+            path,
+            connector,
+            RecordLockSlotOffset::from_relative_slot(record_key),
+        );
     }
 
     /// Releases all record locks currently held by `connector` on `path` (`UNLOCK file`).
@@ -797,11 +1082,28 @@ impl FileLockRegistry {
     /// * `path` - Physical file path.
     /// * `connector` - Owning [`FileConnectorId`].
     pub fn release_all_record_locks(&self, path: &Path, connector: FileConnectorId) {
-        let mut map = self.entries.borrow_mut();
-        if let Some(entry) = map.get_mut(path) {
-            entry
-                .record_locks
-                .retain(|_, &mut owner| owner != connector);
+        let released_slots = {
+            let mut map = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut slots = Vec::new();
+            if let Some(entry) = map.get_mut(path) {
+                entry.record_locks.retain(|&slot, &mut owner| {
+                    if owner == connector {
+                        slots.push(slot);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            slots
+        };
+        if !released_slots.is_empty() {
+            let _ = self
+                .os_port
+                .release_all_for_connector(path, &released_slots);
         }
     }
 
@@ -813,7 +1115,11 @@ impl FileLockRegistry {
     /// * `connector` - Queried [`FileConnectorId`].
     #[must_use]
     pub fn held_lock_count(&self, path: &Path, connector: FileConnectorId) -> usize {
-        self.entries.borrow().get(path).map_or(0, |entry| {
+        let map = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(path).map_or(0, |entry| {
             entry
                 .record_locks
                 .values()

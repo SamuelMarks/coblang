@@ -12,7 +12,7 @@ use crate::ast::{
     LocaleDecl, LockModeSpec, MethodIdClause, MethodPropertyRole, OptionsParagraph,
     ProgramAttributes, ProgramIdClause, PrototypeKind, RecordKeySpec, Recursivity,
     RepositoryParagraph, SameAreaClause, SameAreaKind, SelectOptionality, SelectSyntaxMeta,
-    SharingModeSpec, SpecialNamesParagraph, SwitchDecl, SymbolicCharDecl,
+    SharingModeSpec, SpecialNamesParagraph, SwitchDecl, SymbolicCharDecl, XmlSchemaDecl,
 };
 use crate::parser::{IdentHeaderPresence, Parser};
 use crate::token::TokenKind;
@@ -216,6 +216,7 @@ impl Parser<'_> {
     /// Propagates symbol interning capacity errors when synthesizing fallback function names.
     pub(crate) fn parse_function_id_clause(&mut self) -> Result<FunctionIdClause> {
         let start = self.current_span();
+        self.check_era_feature("function-id", "FUNCTION-ID", start);
         self.advance();
         let _ = self.consume_period();
         let (name, name_span) = if let Some(pair) = self.eat_any_word_or_string_sym() {
@@ -657,6 +658,11 @@ impl Parser<'_> {
                     } else if self.consume_word("SEGMENT-LIMIT") {
                         let _ = self.consume_word("IS");
                         cfg.segment_limit = self.eat_u32_lit().and_then(|v| u8::try_from(v).ok());
+                    } else if self.at_word("MEMORY") {
+                        let mem_sp = self.current_span();
+                        self.advance();
+                        let _ = self.consume_word("SIZE");
+                        self.check_era_feature("memory-size-clause", "MEMORY SIZE clause", mem_sp);
                     } else if self.consume_period() {
                         if !matches!(
                             self.current_word(),
@@ -903,6 +909,17 @@ impl Parser<'_> {
                         sn.locales.push(LocaleDecl {
                             mnemonic,
                             locale_name,
+                            span: clause_start,
+                        });
+                    }
+                }
+            } else if self.consume_word("XML-SCHEMA") {
+                if let Some((mnemonic, _, _)) = self.eat_word() {
+                    let _ = self.consume_word("IS");
+                    if let Some((target, _)) = self.eat_any_word_or_string_sym() {
+                        sn.xml_schemas.push(XmlSchemaDecl {
+                            mnemonic,
+                            target,
                             span: clause_start,
                         });
                     }
@@ -1523,6 +1540,7 @@ impl Parser<'_> {
             file_status: None,
             secondary_status: None,
             lock_mode: None,
+            lock_batch_hint: coblang_common::FileLockBatchHint::None,
             sharing_mode: None,
             padding_char: None,
             collating_sequence: None,
@@ -1647,7 +1665,11 @@ impl Parser<'_> {
                 }
             }
         } else if self.consume_word("LOCK") {
-            entry.lock_mode = Some(self.parse_lock_mode_clause(&mut entry.syntax_meta));
+            let (l_mode, l_hint) = self.parse_lock_mode_clause(&mut entry.syntax_meta);
+            entry.lock_mode = Some(l_mode);
+            if l_hint != coblang_common::FileLockBatchHint::None {
+                entry.lock_batch_hint = l_hint;
+            }
         } else if self.consume_word("SHARING") {
             let _ = self.consume_word("WITH");
             entry.sharing_mode = if self.consume_word("NO") {
@@ -1767,12 +1789,15 @@ impl Parser<'_> {
         }
     }
 
-    /// Parses `LOCK [MODE] [IS] {EXCLUSIVE|AUTOMATIC|MANUAL} [WITH LOCK ON ...] [MASS-UPDATE]`.
+    /// Parses `LOCK [MODE] [IS] {EXCLUSIVE|AUTOMATIC|MANUAL} [WITH LOCK ON ...] [MASS-UPDATE|BULK-ADDITION]`.
     ///
     /// # Arguments
     ///
-    /// * `meta` - Mutable [`SelectSyntaxMeta`] receiving unimplemented sub-clauses.
-    fn parse_lock_mode_clause(&mut self, meta: &mut SelectSyntaxMeta) -> LockModeSpec {
+    /// * `meta` - Mutable [`SelectSyntaxMeta`] receiving vendor compatibility warnings.
+    fn parse_lock_mode_clause(
+        &mut self,
+        meta: &mut SelectSyntaxMeta,
+    ) -> (LockModeSpec, coblang_common::FileLockBatchHint) {
         let _ = self.consume_word("MODE");
         let _ = self.consume_word("IS");
         let mode = if self.consume_word("EXCLUSIVE") {
@@ -1783,17 +1808,24 @@ impl Parser<'_> {
             let _ = self.consume_word("MANUAL");
             LockModeSpec::Manual
         };
+        let mut batch_hint = coblang_common::FileLockBatchHint::None;
         loop {
             let sp = self.current_span();
             if self.consume_word("MASS-UPDATE") {
+                batch_hint = coblang_common::FileLockBatchHint::MassUpdate;
                 meta.unimplemented_clauses.push(("WITH MASS-UPDATE", sp));
                 continue;
             }
             if self.consume_word("BULK-ADDITION") {
+                batch_hint = coblang_common::FileLockBatchHint::BulkAddition;
                 meta.unimplemented_clauses.push(("WITH BULK-ADDITION", sp));
                 continue;
             }
-            if self.consume_any_word(&["WITH", "LOCK", "ON", "RECORDS", "MULTIPLE", "ROLLBACK"]) {
+            if self.consume_word("MULTIPLE") {
+                meta.lock_cardinality = crate::ast::LockRecordCardinality::MultipleRecords;
+                continue;
+            }
+            if self.consume_any_word(&["WITH", "LOCK", "ON", "RECORDS", "ROLLBACK"]) {
                 continue;
             }
             if self.at_word("RECORD")
@@ -1806,7 +1838,7 @@ impl Parser<'_> {
             }
             break;
         }
-        mode
+        (mode, batch_hint)
     }
 
     /// Parses one or more targets in `ASSIGN TO ...`.
@@ -1994,7 +2026,10 @@ impl Parser<'_> {
             FileOrganization::LineSequential
         } else if self.consume_word("RELATIVE") {
             FileOrganization::Relative
-        } else if self.consume_word("INDEXED") {
+        } else if self.at_word("INDEXED") {
+            let idx_sp = self.current_span();
+            self.advance();
+            self.check_era_feature("indexed-organization", "ORGANIZATION IS INDEXED", idx_sp);
             FileOrganization::Indexed
         } else {
             let _ = self.consume_word("RECORD");

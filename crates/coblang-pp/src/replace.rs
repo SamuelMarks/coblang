@@ -61,6 +61,41 @@ pub fn apply_replace_statements_with_limit(
     )
 }
 
+/// Emits [`DiagnosticCode::E0009DialectUnconformable`] for every Phase-2 `REPLACE` statement when
+/// `"replace-statement"` is `Unconformable` in `dialect_cfg` (`COBOL-60` through `COBOL-74`).
+///
+/// # Arguments
+///
+/// * `tokens` - Post-`COPY` [`PpToken`] slice.
+/// * `dialect_cfg` - Active [`coblang_diag::DialectConfig`].
+/// * `sink` - Mutable [`DiagnosticSink`].
+pub fn check_replace_era_conformance(
+    tokens: &[PpToken],
+    dialect_cfg: &coblang_diag::DialectConfig,
+    sink: &mut DiagnosticSink,
+) {
+    if dialect_cfg.feature_rules.get("replace-statement").copied()
+        != Some(coblang_diag::FeatureDisposition::Unconformable)
+    {
+        return;
+    }
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.kind == PpTokenKind::Word
+            && tok.text.eq_ignore_ascii_case("REPLACE")
+            && !is_unit_name_replace(tokens, idx)
+        {
+            sink.emit(Diagnostic::error(
+                DiagnosticCode::E0009DialectUnconformable,
+                Some(tok.span),
+                format!(
+                    "REPLACE statement does not conform to {}",
+                    dialect_cfg.base_dialect.display_label()
+                ),
+            ));
+        }
+    }
+}
+
 /// Executes Phase-2 `REPLACE` statements with explicit `max_expanded_tokens` and `lit_mode`.
 ///
 /// # Arguments

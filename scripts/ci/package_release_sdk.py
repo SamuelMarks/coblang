@@ -52,6 +52,11 @@ SHARE_COPY_FILES: tuple[str, ...] = (
     "crates/coblang-fileio/copy/xfhfcd3.cpy",
 )
 
+SHARE_GDB_FILES: tuple[str, ...] = (
+    "scripts/coblang_gdb.py",
+    "scripts/coblang_lldb.py",
+)
+
 ROOT_DOC_FILES: tuple[str, ...] = (
     "LICENSE",
     "LICENSE-APACHE",
@@ -206,8 +211,10 @@ def copy_common_sdk_metadata(stage_dir: pathlib.Path, repo_root: pathlib.Path) -
     """
     inc_dir = stage_dir / "include"
     copy_dir = stage_dir / "share" / "coblang" / "copy"
+    gdb_dir = stage_dir / "share" / "coblang" / "gdb"
     inc_dir.mkdir(parents=True, exist_ok=True)
     copy_dir.mkdir(parents=True, exist_ok=True)
+    gdb_dir.mkdir(parents=True, exist_ok=True)
     for rel_inc in INCLUDE_FILES:
         src_inc = repo_root / rel_inc
         if src_inc.is_file():
@@ -216,6 +223,10 @@ def copy_common_sdk_metadata(stage_dir: pathlib.Path, repo_root: pathlib.Path) -
         src_cpy = repo_root / rel_cpy
         if src_cpy.is_file():
             shutil.copy2(src_cpy, copy_dir / src_cpy.name)
+    for rel_gdb in SHARE_GDB_FILES:
+        src_gdb = repo_root / rel_gdb
+        if src_gdb.is_file():
+            shutil.copy2(src_gdb, gdb_dir / src_gdb.name)
     for rel_doc in ROOT_DOC_FILES:
         src_doc = repo_root / rel_doc
         if src_doc.is_file():

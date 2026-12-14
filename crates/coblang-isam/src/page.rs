@@ -8,7 +8,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::rc::Rc;
 
-use coblang_common::{CoblangError, Result};
+use coblang_common::{CleanPagePoolCapacity, CoblangError, Result, WalGeneration};
+
+use crate::wal::{WalAttachMode, WalHeader, WalJournal, WalRollbackTarget, WalStoragePort};
 
 /// Fixed byte size of every physical and in-memory `COBLISAM` page (`4096` bytes).
 pub const PAGE_SIZE: usize = 4096;
@@ -1646,6 +1648,8 @@ pub struct FileHeaderState {
     pub alternate_roots: Vec<Option<PageId>>,
     /// Persisted [`IsamSchema`] metadata.
     pub schema: IsamSchema,
+    /// Monotonic committed transaction generation counter (`>= 1`) for cross-process cache invalidation.
+    pub tx_generation: WalGeneration,
 }
 
 impl FileHeaderState {
@@ -1665,6 +1669,7 @@ impl FileHeaderState {
             primary_root: None,
             alternate_roots: vec![None; alt_count],
             schema,
+            tx_generation: WalGeneration::INITIAL,
         }
     }
 
@@ -1698,6 +1703,7 @@ impl FileHeaderState {
         for alt_spec in self.schema.alternate_keys() {
             encode_key_extra(&mut out, alt_spec);
         }
+        out.extend_from_slice(&self.tx_generation.get().to_le_bytes());
         build_framed_page(PageKind::FileHeader, PageId::HEADER, &out)
     }
 
@@ -1778,6 +1784,8 @@ impl FileHeaderState {
                 page_id: 0,
                 message: format!("corrupted header schema: {err}"),
             })?;
+        let raw_tx_gen = rdr.read_u64()?;
+        let tx_generation = WalGeneration::try_new(raw_tx_gen).unwrap_or(WalGeneration::INITIAL);
         Ok(Self {
             total_pages,
             free_head,
@@ -1786,6 +1794,7 @@ impl FileHeaderState {
             primary_root,
             alternate_roots,
             schema,
+            tx_generation,
         })
     }
 
@@ -2091,6 +2100,29 @@ pub trait PageIo {
     ///
     /// Returns [`CoblangError`] if seeking or writing fails.
     fn write_raw_page(&mut self, page_id: PageId, buf: &[u8; PAGE_SIZE]) -> Result<()>;
+
+    /// Truncates the physical or virtual store to `page_count` 4096-byte pages (`ROLLBACK` support).
+    ///
+    /// # Arguments
+    ///
+    /// * `page_count` - Retained 4096-byte page count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] if truncation fails.
+    fn truncate_pages(&mut self, page_count: u64) -> Result<()> {
+        let _ = page_count;
+        Ok(())
+    }
+
+    /// Flushes committed pages to stable storage (`COMMIT` / `COB_SYNC`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] if syncing fails.
+    fn sync_data(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// OS filesystem [`PageIo`] implementation backed by [`std::fs::File`].
@@ -2238,6 +2270,24 @@ impl PageIo for DiskPageIo {
         let offset = self.byte_offset(page_id)?;
         self.file.seek(SeekFrom::Start(offset))?;
         self.file.write_all(buf)?;
+        Ok(())
+    }
+
+    /// Truncates `self.file` to `page_count * 4096` bytes and syncs.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_count` - Target 4096-byte page count.
+    fn truncate_pages(&mut self, page_count: u64) -> Result<()> {
+        let bytes = self.byte_offset(PageId::new(page_count))?;
+        self.file.set_len(bytes)?;
+        self.file.sync_data()?;
+        Ok(())
+    }
+
+    /// Calls `File::sync_data` on `self.file`.
+    fn sync_data(&mut self) -> Result<()> {
+        self.file.sync_data()?;
         Ok(())
     }
 }
@@ -2443,6 +2493,22 @@ impl PageIo for MemoryPageIo {
         }
         Ok(())
     }
+
+    /// Truncates the in-memory page vector to `page_count` pages.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_count` - Retained 4096-byte page count.
+    fn truncate_pages(&mut self, page_count: u64) -> Result<()> {
+        let mut guard = self.disk.image.borrow_mut();
+        let pages = guard.as_mut().ok_or_else(|| CoblangError::IsamStorage {
+            path: self.disk.label.clone(),
+            page_id: page_count,
+            message: String::from("truncate on uncreated in-memory ISAM file"),
+        })?;
+        pages.truncate(usize::try_from(page_count).unwrap_or(usize::MAX));
+        Ok(())
+    }
 }
 
 /// [`PageIo`] implementation backed by a virtual file path inside [`coblang_fileio::MemoryVfs`].
@@ -2597,6 +2663,18 @@ impl PageIo for VfsPageIo {
         let offset = self.byte_offset(page_id)?;
         self.vfs.write_at(&self.path, offset, buf)
     }
+
+    /// Truncates the virtual file in [`coblang_fileio::MemoryVfs`] to `page_count * 4096` bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_count` - Retained 4096-byte page count.
+    fn truncate_pages(&mut self, page_count: u64) -> Result<()> {
+        use coblang_fileio::VirtualFsBackend as _;
+
+        let bytes = self.byte_offset(PageId::new(page_count))?;
+        self.vfs.truncate_file(&self.path, bytes)
+    }
 }
 
 /// Bounded clean-page capacity (`0` disables caching; `256` = `1 MiB` default) for [`CleanPageLruCache`].
@@ -2611,8 +2689,21 @@ impl CleanPageCacheCapacity {
     /// Disables userspace clean-page caching (`0` retained pages).
     pub const DISABLED: Self = Self(0);
 
+    /// Compact adaptive pool capacity (`64` 4 KiB pages = `256 KiB`) trimming Peak RSS on normal opens.
+    pub const COMPACT: Self = Self(CleanPagePoolCapacity::DEFAULT_COMPACT.get());
+
     /// Default bounded buffer pool capacity (`256` 4 KiB pages = `1 MiB`).
     pub const DEFAULT: Self = Self(256);
+
+    /// Converts a validated [`CleanPagePoolCapacity`] into [`CleanPageCacheCapacity`].
+    ///
+    /// # Arguments
+    ///
+    /// * `pool` - Validated [`CleanPagePoolCapacity`].
+    #[must_use]
+    pub const fn from_pool_capacity(pool: CleanPagePoolCapacity) -> Self {
+        Self(pool.get())
+    }
 
     /// Constructs a [`CleanPageCacheCapacity`] retaining up to `max_pages` verified 4 KiB B+Tree pages.
     ///
@@ -2697,6 +2788,11 @@ impl CleanPageLruCache {
     /// * `capacity` - New [`CleanPageCacheCapacity`].
     pub fn reset_with_capacity(&mut self, capacity: CleanPageCacheCapacity) {
         self.capacity = capacity;
+        self.clear();
+    }
+
+    /// Evicts every cached clean page while preserving `self.capacity`.
+    pub fn clear(&mut self) {
         self.clock = 0;
         self.entries.clear();
         self.order.clear();
@@ -2773,6 +2869,24 @@ impl CleanPageLruCache {
     }
 }
 
+/// Cross-process `tx_generation` cache-invalidation policy for [`Pager`] and [`crate::IsamFile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SharedCacheCoherency {
+    /// Assume exclusive or single-connector ownership (`LOCK MODE EXCLUSIVE` / `WITH MASS-UPDATE`).
+    LocalConnectorOnly,
+    /// Re-probe `PageId::HEADER` `tx_generation` across concurrent OS processes (`LOCK MODE AUTOMATIC`/`MANUAL`).
+    CrossProcessGeneration,
+}
+
+/// Dirty-page flush policy for [`Pager`] and [`crate::IsamFile`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PageWritePolicy {
+    /// Flush dirty pages immediately on each operation (`commit_tx`).
+    WriteThrough,
+    /// Coalesce dirty pages in memory until `CLOSE`, `COMMIT`, or `SYNC` (`WITH BULK-ADDITION` / WASI batching).
+    CoalesceDirtyPages,
+}
+
 /// Transactional 4096-byte page manager handling CRC32 verification, clean-page LRU caching, freelist reuse, and overflow chains.
 pub struct Pager {
     /// Dynamic block device (`DiskPageIo`, `MemoryPageIo`, or test fault-injector).
@@ -2785,6 +2899,38 @@ pub struct Pager {
     staged_pages: BTreeMap<PageId, [u8; PAGE_SIZE]>,
     /// Bounded userspace LRU cache of verified clean `BTreeInternal` and `BTreeLeaf` pages.
     clean_cache: CleanPageLruCache,
+    /// Cross-process `tx_generation` header probing policy for shared opens.
+    shared_coherency: SharedCacheCoherency,
+    /// Immediate write-through vs deferred write-back coalescing policy.
+    write_policy: PageWritePolicy,
+    /// Coalesced dirty non-header pages awaiting `flush_coalesced`.
+    deferred_dirty: BTreeMap<PageId, [u8; PAGE_SIZE]>,
+    /// Whether `self.header` has un-flushed mutations under `write_coalescing`.
+    deferred_header_dirty: bool,
+    /// Optional page-level `COBLWAL1` undo journal for `O(dirty_pages)` `COMMIT` and `ROLLBACK`.
+    wal: Option<WalJournal<Box<dyn WalStoragePort>>>,
+}
+
+impl WalRollbackTarget for Pager {
+    /// Restores `before_image` onto `page_id` in `self.io` and invalidates `self.clean_cache`.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_id` - Zero-based [`PageId`] being restored.
+    /// * `before_image` - Exact 4096-byte page image from before the rolled-back transaction.
+    fn restore_page(&mut self, page_id: PageId, before_image: &[u8; PAGE_SIZE]) -> Result<()> {
+        self.clean_cache.invalidate(page_id);
+        self.io.write_raw_page(page_id, before_image)
+    }
+
+    /// Truncates `self.io` back to `page_count` 4096-byte pages.
+    ///
+    /// # Arguments
+    ///
+    /// * `page_count` - Committed page count prior to the rolled-back transaction.
+    fn truncate_to_pages(&mut self, page_count: u64) -> Result<()> {
+        self.io.truncate_pages(page_count)
+    }
 }
 
 impl Pager {
@@ -2808,6 +2954,11 @@ impl Pager {
             saved_header: None,
             staged_pages: BTreeMap::new(),
             clean_cache: CleanPageLruCache::new(CleanPageCacheCapacity::DEFAULT),
+            shared_coherency: SharedCacheCoherency::LocalConnectorOnly,
+            write_policy: PageWritePolicy::WriteThrough,
+            deferred_dirty: BTreeMap::new(),
+            deferred_header_dirty: false,
+            wal: None,
         })
     }
 
@@ -2848,7 +2999,241 @@ impl Pager {
             saved_header: None,
             staged_pages: BTreeMap::new(),
             clean_cache: CleanPageLruCache::new(CleanPageCacheCapacity::DEFAULT),
+            shared_coherency: SharedCacheCoherency::LocalConnectorOnly,
+            write_policy: PageWritePolicy::WriteThrough,
+            deferred_dirty: BTreeMap::new(),
+            deferred_header_dirty: false,
+            wal: None,
         })
+    }
+
+    /// Configures cross-process `tx_generation` header probing on shared opens.
+    ///
+    /// # Arguments
+    ///
+    /// * `policy` - [`SharedCacheCoherency`] mode for this pager.
+    pub const fn set_shared_coherency(&mut self, policy: SharedCacheCoherency) {
+        self.shared_coherency = policy;
+    }
+
+    /// Configures dirty-page write-back coalescing (`WITH BULK-ADDITION` & WASI batching).
+    ///
+    /// # Arguments
+    ///
+    /// * `policy` - [`PageWritePolicy`] mode for this pager.
+    pub const fn set_write_policy(&mut self, policy: PageWritePolicy) {
+        self.write_policy = policy;
+    }
+
+    /// Probes disk `PageId::HEADER` when `shared_coherency` is [`SharedCacheCoherency::CrossProcessGeneration`],
+    /// invalidating `clean_cache` and returning `Ok(true)` if another OS process committed a newer `tx_generation`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] if reading or decoding `PageId::HEADER` fails.
+    pub fn refresh_if_generation_changed(&mut self) -> Result<bool> {
+        if self.shared_coherency == SharedCacheCoherency::LocalConnectorOnly
+            || !self.staged_pages.is_empty()
+            || self.deferred_header_dirty
+        {
+            return Ok(false);
+        }
+        let mut raw_hdr = [0_u8; PAGE_SIZE];
+        self.io.read_raw_page(PageId::HEADER, &mut raw_hdr)?;
+        let disk_hdr = FileHeaderState::decode_page(&raw_hdr, self.io.path_label())?;
+        if disk_hdr.tx_generation != self.header.tx_generation {
+            self.header = disk_hdr;
+            self.clean_cache.clear();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Flushes any coalesced dirty pages (`WITH BULK-ADDITION` / WASI) and `PageId::HEADER` to `self.io`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] if writing any buffered page fails.
+    pub fn flush_coalesced(&mut self) -> Result<()> {
+        if !self.deferred_header_dirty {
+            return Ok(());
+        }
+        for (&pid, raw) in &self.deferred_dirty {
+            self.io.write_raw_page(pid, raw)?;
+        }
+        let raw_hdr = self.header.encode_page();
+        self.io.write_raw_page(PageId::HEADER, &raw_hdr)?;
+        self.deferred_dirty.clear();
+        self.deferred_header_dirty = false;
+        Ok(())
+    }
+
+    /// Flushes coalesced pages and calls `PageIo::sync_data`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] if flushing or syncing fails.
+    pub fn sync_storage(&mut self) -> Result<()> {
+        self.flush_coalesced()?;
+        self.io.sync_data()
+    }
+
+    /// Attaches a `COBLWAL1` undo journal `storage` to this pager, performing automatic crash recovery
+    /// if an uncheckpointed transaction was left on `storage`.
+    ///
+    /// # Arguments
+    ///
+    /// * `storage` - Boxed [`WalStoragePort`] (`OsWalStorage` or `InMemoryWalStorage`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] if crash recovery encounters a corrupted journal or page I/O failure.
+    pub fn attach_wal(&mut self, storage: Box<dyn WalStoragePort>) -> Result<Option<WalHeader>> {
+        self.attach_wal_with_mode(storage, WalAttachMode::RecoverOrphanedCrash)
+    }
+
+    /// Attaches or resumes a `COBLWAL1` undo journal `storage` on this pager under `mode`.
+    ///
+    /// # Arguments
+    ///
+    /// * `storage` - Boxed [`WalStoragePort`] (`OsWalStorage` or `InMemoryWalStorage`).
+    /// * `mode` - Whether to replay an orphaned crash journal or resume a live run-unit transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] if crash recovery or frame verification fails.
+    pub fn attach_wal_with_mode(
+        &mut self,
+        storage: Box<dyn WalStoragePort>,
+        mode: WalAttachMode,
+    ) -> Result<Option<WalHeader>> {
+        let mut journal = WalJournal::new(storage);
+        let recovered = match mode {
+            WalAttachMode::RecoverOrphanedCrash => {
+                let rec = journal.recover_on_open(self)?;
+                if rec.is_some() {
+                    self.reload_header_from_io()?;
+                }
+                rec
+            }
+            WalAttachMode::ResumeLiveTransaction => {
+                let _ = journal.resume_if_active()?;
+                None
+            }
+        };
+        self.wal = Some(journal);
+        Ok(recovered)
+    }
+
+    /// Returns `true` when an attached `WalJournal` currently holds uncommitted mutations.
+    #[must_use]
+    pub fn has_active_wal_transaction(&self) -> bool {
+        self.wal.as_ref().is_some_and(WalJournal::is_active)
+    }
+
+    /// Commits and checkpoints the active `COBLWAL1` undo journal (`O(dirty_pages)` `COMMIT`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] if flushing coalesced pages, syncing storage, or clearing the `.wal` fails.
+    pub fn commit_wal_transaction(&mut self) -> Result<()> {
+        self.flush_coalesced()?;
+        self.io.sync_data()?;
+        if let Some(wal) = self.wal.as_mut() {
+            wal.commit_checkpoint()?;
+        }
+        Ok(())
+    }
+
+    /// Replays undo frames from the attached `COBLWAL1` journal in reverse order, truncates newly allocated
+    /// pages, and reloads `PageId::HEADER` (`O(dirty_pages)` `ROLLBACK`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] if journal replay or header reload fails.
+    pub fn rollback_wal_transaction(&mut self) -> Result<bool> {
+        self.rollback_tx();
+        self.deferred_dirty.clear();
+        self.deferred_header_dirty = false;
+        let Some(mut wal) = self.wal.take() else {
+            return Ok(false);
+        };
+        let replay_res = wal.rollback(self);
+        self.wal = Some(wal);
+        if replay_res?.is_some() {
+            self.reload_header_from_io()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Reloads `PageId::HEADER` from `self.io` and clears `self.clean_cache` following WAL replay.
+    fn reload_header_from_io(&mut self) -> Result<()> {
+        let mut raw_hdr = [0_u8; PAGE_SIZE];
+        self.io.read_raw_page(PageId::HEADER, &mut raw_hdr)?;
+        self.header = FileHeaderState::decode_page(&raw_hdr, self.io.path_label())?;
+        self.clean_cache.clear();
+        Ok(())
+    }
+
+    /// Logs committed 4096-byte before-images into `self.wal` prior to applying `pending` mutations.
+    ///
+    /// # Arguments
+    ///
+    /// * `base_hdr` - Pre-mutation [`FileHeaderState`].
+    /// * `pending` - Staged `(PageId, raw_page)` pairs being committed.
+    fn record_wal_before_commit(
+        &mut self,
+        base_hdr: &FileHeaderState,
+        pending: &[(PageId, [u8; PAGE_SIZE])],
+    ) -> Result<()> {
+        let Some(mut wal) = self.wal.take() else {
+            return Ok(());
+        };
+        let res = self.record_wal_before_commit_with(&mut wal, base_hdr, pending);
+        self.wal = Some(wal);
+        res
+    }
+
+    /// Logs before-images for `pending` into `wal` while `self.wal` is temporarily detached.
+    ///
+    /// # Arguments
+    ///
+    /// * `wal` - Active [`WalJournal`] detached from `self.wal`.
+    /// * `base_hdr` - Pre-mutation [`FileHeaderState`].
+    /// * `pending` - Staged `(PageId, raw_page)` pairs being committed.
+    fn record_wal_before_commit_with(
+        &mut self,
+        wal: &mut WalJournal<Box<dyn WalStoragePort>>,
+        base_hdr: &FileHeaderState,
+        pending: &[(PageId, [u8; PAGE_SIZE])],
+    ) -> Result<()> {
+        if !wal.is_active() {
+            wal.begin_transaction(base_hdr.tx_generation, base_hdr.total_pages)?;
+            let _ = wal.record_before_image(PageId::HEADER, &base_hdr.encode_page())?;
+        }
+        let orig_pages = wal
+            .active_original_page_count()
+            .unwrap_or(base_hdr.total_pages);
+        let mut needed = Vec::new();
+        for &(pid, _) in pending {
+            if pid.as_u64() < orig_pages && !wal.has_logged_page(pid) {
+                needed.push(pid);
+            }
+        }
+        for pid in needed {
+            let mut before = [0_u8; PAGE_SIZE];
+            if let Some(&def) = self.deferred_dirty.get(&pid) {
+                before = def;
+            } else if let Some((_, cached)) = self.clean_cache.get(pid) {
+                before = *cached;
+            } else {
+                self.io.read_raw_page(pid, &mut before)?;
+            }
+            let _ = wal.record_before_image(pid, &before)?;
+        }
+        Ok(())
     }
 
     /// Reconfigures the bounded [`CleanPageLruCache`] capacity on this pager.
@@ -2906,21 +3291,41 @@ impl Pager {
     ///
     /// Returns [`CoblangError`] if writing any staged page or `PageId::HEADER` fails.
     pub fn commit_tx(&mut self) -> Result<()> {
+        let base_hdr = self
+            .saved_header
+            .clone()
+            .unwrap_or_else(|| self.header.clone());
+        self.header.tx_generation = self
+            .header
+            .tx_generation
+            .next_checked()
+            .unwrap_or(self.header.tx_generation);
         let pending: Vec<(PageId, [u8; PAGE_SIZE])> = self
             .staged_pages
             .iter()
             .map(|(&pid, &raw)| (pid, raw))
             .collect();
-        for (pid, raw) in &pending {
-            if let Err(err) = self.io.write_raw_page(*pid, raw) {
+        if let Err(err) = self.record_wal_before_commit(&base_hdr, &pending) {
+            self.rollback_tx();
+            return Err(err);
+        }
+        if self.write_policy == PageWritePolicy::CoalesceDirtyPages {
+            for &(pid, raw) in &pending {
+                self.deferred_dirty.insert(pid, raw);
+            }
+            self.deferred_header_dirty = true;
+        } else {
+            for (pid, raw) in &pending {
+                if let Err(err) = self.io.write_raw_page(*pid, raw) {
+                    self.rollback_tx();
+                    return Err(err);
+                }
+            }
+            let raw_hdr = self.header.encode_page();
+            if let Err(err) = self.io.write_raw_page(PageId::HEADER, &raw_hdr) {
                 self.rollback_tx();
                 return Err(err);
             }
-        }
-        let raw_hdr = self.header.encode_page();
-        if let Err(err) = self.io.write_raw_page(PageId::HEADER, &raw_hdr) {
-            self.rollback_tx();
-            return Err(err);
         }
         for (pid, raw) in &pending {
             let tag = raw.get(10).copied().unwrap_or(0);
@@ -2935,7 +3340,7 @@ impl Pager {
         Ok(())
     }
 
-    /// Reads and frame/CRC32-verifies `page_id` (consulting `staged_pages`, then `clean_cache`), returning its [`PageKind`] and raw 4096-byte buffer.
+    /// Reads and frame/CRC32-verifies `page_id` (consulting `staged_pages`, `deferred_dirty`, then `clean_cache`), returning its [`PageKind`] and raw 4096-byte buffer.
     ///
     /// # Arguments
     ///
@@ -2963,8 +3368,14 @@ impl Pager {
             let kind = verify_any_page_frame(&staged, page_id, self.io.path_label())?;
             return Ok((kind, staged));
         }
+        if let Some(&def) = self.deferred_dirty.get(&page_id) {
+            let kind = verify_any_page_frame(&def, page_id, self.io.path_label())?;
+            return Ok((kind, def));
+        }
         if let Some((kind, cached_raw)) = self.clean_cache.get(page_id) {
-            let _ = self.io.page_count()?;
+            if self.write_policy != PageWritePolicy::CoalesceDirtyPages {
+                let _ = self.io.page_count()?;
+            }
             return Ok((kind, *cached_raw));
         }
         let mut buf = [0_u8; PAGE_SIZE];

@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+Source: coblang
+Section: devel
+Priority: optional
+Maintainer: Samuel Marks <samuel@offscale.io>
+Build-Depends:
+ debhelper-compat (= 13),
+ cargo (>= 1.85),
+ rustc (>= 1.85),
+ llvm-20-dev,
+ libmlir-20-dev,
+ mlir-20-tools,
+ clang-20,
+ lld-20,
+ zlib1g-dev,
+ libzstd-dev
+Standards-Version: 4.7.0
+Homepage: https://github.com/SamuelMarks/coblang
+
+Package: coblang
+Architecture: amd64 arm64 s390x ppc64el riscv64
+Depends: ${shlibs:Depends}, ${misc:Depends}, clang-20 | gcc, zlib1g, libzstd1
+Description: Clean-room MLIR/LLVM native & WebAssembly COBOL compiler (COBOL-60..2023)
+ coblang compiles all ten formal COBOL standards (COBOL-60 through COBOL-2023)
+ and enterprise dialects directly to native machine code and WebAssembly via a
+ custom cobol.* MLIR dialect and pure-Rust libcob/libgcobol-compatible runtime.
+Version: 0.0.2

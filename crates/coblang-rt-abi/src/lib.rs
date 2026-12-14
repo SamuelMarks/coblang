@@ -54,8 +54,8 @@ pub use cob_field_decimal_abi::{
     cob_add_int, cob_cmp, cob_cmp_int, cob_cmp_uint, cob_decimal_add, cob_decimal_clear,
     cob_decimal_cmp, cob_decimal_div, cob_decimal_get_field, cob_decimal_init, cob_decimal_mul,
     cob_decimal_pow, cob_decimal_set_field, cob_decimal_set_llint, cob_decimal_set_ullint,
-    cob_decimal_sub, cob_get_int, cob_move, cob_numeric_cmp, cob_real_get_sign, cob_real_put_sign,
-    cob_set_int, cob_sub_int,
+    cob_decimal_sub, cob_get_int, cob_get_llint, cob_move, cob_numeric_cmp, cob_real_get_sign,
+    cob_real_put_sign, cob_set_int, cob_set_llint, cob_sub_int,
 };
 pub use cob_gcobol_posix_abi::{
     __gg__add, __gg__call, __gg__compare, __gg__display, __gg__divide, __gg__move, __gg__multiply,
@@ -78,13 +78,14 @@ pub use cob_io_string_abi::{
 #[cfg(windows)]
 pub use cob_lifecycle_abi::cob_call_with_exception_check_win32;
 pub use cob_lifecycle_abi::{
-    ActiveModuleFrame, CAbiRuntimeState, c_abi_runtime_state, cob_alloc_base, cob_call,
-    cob_call_error, cob_call_error_to_writer, cob_cancel, cob_func, cob_init_nomain,
-    cob_module_enter, cob_module_leave, cob_resolve, cob_set_location, cob_stop_run,
+    ActiveModuleFrame, CAbiRuntimeState, CAbiThreadState, c_abi_runtime_state, cob_alloc_base,
+    cob_call, cob_call_error, cob_call_error_to_writer, cob_call_field, cob_cancel,
+    cob_cancel_field, cob_func, cob_get_switch, cob_init_nomain, cob_module_enter,
+    cob_module_leave, cob_resolve, cob_set_location, cob_set_switch, cob_stop_run,
     coblang_rt_call_invoke, coblang_rt_cancel_by_slice, coblang_rt_copy_cli_arg,
     coblang_rt_current_narg, coblang_rt_get_call_param, coblang_rt_pop_call_frame,
     coblang_rt_push_call_frame, coblang_rt_raw_copy, coblang_rt_register_static_entry,
-    restore_static_tu_entries, with_c_abi_state,
+    restore_static_tu_entries, with_c_abi_state, with_c_abi_thread_state,
 };
 pub use cob_types::{
     COB_DECIMAL_NAN, COB_FLAG_BINARY_SWAP, COB_FLAG_BLANK_ZERO, COB_FLAG_HAVE_SIGN,
@@ -587,8 +588,8 @@ pub unsafe extern "C" fn coblang_rt_display(
             )
         }
     } else {
-        let mut out = io::stdout();
-        let mut err = io::stderr();
+        let mut out = cob_lifecycle_abi::HostStdoutWriter;
+        let mut err = cob_lifecycle_abi::HostStderrWriter;
         // SAFETY: Forwarded directly from caller's `coblang_rt_display` preconditions.
         unsafe {
             validate_and_write_display(

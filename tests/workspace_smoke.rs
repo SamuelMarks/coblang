@@ -6,17 +6,19 @@
 use std::error::Error as StdError;
 
 use coblang_common::{
-    ByteLength, ByteOffset, CCompilerFlavor, Capability, CoblangError, CobolExitCode, ColumnNumber,
-    CompilationMode, CompileCSpec, CompileCobolSpec, DataItemId, DebugInfoFormat,
-    DiagnosticSeverity, Dialect, DigitCount, ExpansionId, ExpectedDiagnostic, FeatureTag,
-    FileConnectorId, FileId, FileStatusCode, FileStatusKind, IoSlabCapacity, LevelNumber,
-    LineNumber, LinkerFlavor, LlvmPassPipelinePreset, LlvmToolchainVersion, LtoMode,
-    MsvcCrtLinkage, NistModule, OptimizationLevel, OutputMatcher, PackedByteLen, PointerByteWidth,
-    ProcedureId, ProgramUnitId, Provenance, ReportId, ResolvedLocation, ResourceLimitKind, Result,
-    RunBinarySpec, RuntimeLinkStrategy, ScaleFactor, ScopeId, SourceFormat, SourceSpan,
-    SpeedupRatioCeiling, StackReserveBytes, StorageLinkageScope, SuiteId, SymbolId, TargetArch,
-    TargetCpuSpec, TargetDataModel, TargetObjectFormat, TargetOsFamily, TestManifest, TestOutcome,
-    TestStep, TextEncoding, WasmExecutionModel, WasmFeatureProfile, WasmFeatureSet,
+    ByteLength, ByteOffset, CCompilerFlavor, Capability, CleanPagePoolCapacity, CoblangError,
+    CobolExitCode, CodepageId, ColumnNumber, CompilationMode, CompileCSpec, CompileCobolSpec,
+    DataItemId, DebugInfoFormat, DecimalOutlineDigitThreshold, DiagnosticSeverity, Dialect,
+    DigitCount, ExpansionId, ExpectedDiagnostic, FeatureTag, FileConnectorId, FileId,
+    FileLockBatchHint, FileStatusCode, FileStatusKind, IoSlabCapacity, LevelNumber, LineNumber,
+    LinkerFlavor, LlvmPassPipelinePreset, LlvmToolchainVersion, LtoMode, MsvcCrtLinkage,
+    NistModule, OptimizationLevel, OutputMatcher, PackedByteLen, PointerByteWidth, ProcedureId,
+    ProgramUnitId, Provenance, RecordLockSlotOffset, ReportId, ResolvedLocation, ResourceLimitKind,
+    Result, RunBinarySpec, RuntimeLinkStrategy, SanitizerKind, SanitizerSet, ScaleFactor, ScopeId,
+    SourceFormat, SourceSpan, SpeedupRatioCeiling, StackReserveBytes, StandardEra,
+    StorageLinkageScope, SuiteId, SymbolId, TargetArch, TargetCpuSpec, TargetDataModel,
+    TargetEndianness, TargetObjectFormat, TargetOsFamily, TestManifest, TestOutcome, TestStep,
+    TextEncoding, WalGeneration, WasmExecutionModel, WasmFeatureProfile, WasmFeatureSet,
     WasmMemoryPages, WasmOptMode, WasmSubtargetFeature, WasmTargetTripleKind, WorkspaceFile,
     decode_manifest_bundle, encode_manifest_bundle, hex_decode, hex_decode_utf8, hex_encode,
 };
@@ -1207,6 +1209,10 @@ fn msvc_target_and_lto_domain_types_roundtrip() {
     );
     assert_eq!(
         TargetArch::from_target_triple("riscv64gc-unknown-linux-gnu"),
+        TargetArch::Riscv64
+    );
+    assert_eq!(
+        TargetArch::from_target_triple("sparc64-unknown-linux-gnu"),
         TargetArch::Other
     );
     assert_eq!(TargetArch::X86_64.msvc_machine_flag(), "/MACHINE:X64");
@@ -1258,6 +1264,7 @@ fn msvc_crt_debug_cpu_lto_and_stack_roundtrip() -> Result<()> {
     );
     assert_eq!(DebugInfoFormat::None.label(), "None");
     assert_eq!(DebugInfoFormat::DwarfV4.label(), "DWARF-v4");
+    assert_eq!(DebugInfoFormat::DwarfV5.label(), "DWARF-v5");
     assert_eq!(DebugInfoFormat::CodeViewPdb.label(), "CodeView-PDB");
 
     assert_eq!(
@@ -1656,4 +1663,283 @@ fn host_clock_and_sandbox_pid_roundtrip() {
             .as_os_str()
             .is_empty()
     );
+}
+
+/// Exercises Phase G0 `CoblangError` variants and `StandardEra` chronological domain algebra.
+#[test]
+fn phase_g0_errors_and_standard_eras_roundtrip() {
+    let g0_errors = [
+        CoblangError::IsamWalJournal {
+            path: String::from("acct.isam.wal"),
+            frame_index: 2,
+            reason: String::from("bad crc32"),
+        },
+        CoblangError::OsRecordLock {
+            path: String::from("acct.isam"),
+            offset: 0x4000_0000_0000_0001,
+            reason: String::from("EDEADLK"),
+        },
+        CoblangError::CodepageConversion {
+            codepage: String::from("SHIFT_JIS"),
+            byte_offset: 3,
+            reason: String::from("truncated lead byte"),
+        },
+        CoblangError::UnsupportedCodepage {
+            requested: String::from("KOI8-U"),
+            supported_hint: "EBCDIC, ISO-8859, UTF, Shift_JIS, EUC-JP, GB18030, Big5",
+        },
+        CoblangError::XmlSchemaValidation {
+            schema_label: String::from("order.xsd"),
+            line: 14,
+            reason: String::from("unexpected element"),
+        },
+        CoblangError::TerminfoDatabase {
+            term_name: String::from("xterm"),
+            path: String::from("/usr/share/terminfo/78/xterm"),
+            reason: String::from("bad magic"),
+        },
+        CoblangError::ExecPreprocess {
+            kind: "EXEC SQL",
+            location: String::from("pay.sqb:22:9"),
+            reason: String::from("missing END-EXEC"),
+        },
+    ];
+    for err in &g0_errors {
+        assert_ne!(err.to_string(), "");
+        assert!(err.source().is_none());
+    }
+
+    assert_eq!(StandardEra::ALL.len(), 10);
+    let mut prev_year = 0_u16;
+    for &era in StandardEra::ALL {
+        assert!(era.publication_year() > prev_year);
+        prev_year = era.publication_year();
+        let dialect = era.to_dialect();
+        assert!(dialect.is_standard_cobol());
+        assert_eq!(dialect.standard_era(), Some(era));
+    }
+    for vendor in [
+        Dialect::Default,
+        Dialect::Ibm,
+        Dialect::MicroFocus,
+        Dialect::Gnu,
+        Dialect::Bs2000,
+        Dialect::Acu,
+        Dialect::XOpen,
+    ] {
+        assert!(!vendor.is_standard_cobol());
+        assert_eq!(vendor.standard_era(), None);
+    }
+}
+
+/// Exercises Phase G0 expanded `TargetArch` / `TargetEndianness` triples and `FileLockBatchHint`.
+#[test]
+fn phase_g0_target_architectures_and_lock_hints_roundtrip() {
+    for (triple, expected_arch, expected_endian, expected_ptr, expected_msvc, expected_dm) in [
+        (
+            "s390x-unknown-linux-gnu",
+            TargetArch::S390x,
+            TargetEndianness::Big,
+            PointerByteWidth::Bytes8,
+            "/MACHINE:X64",
+            TargetDataModel::Lp64,
+        ),
+        (
+            "systemz-ibm-zos",
+            TargetArch::S390x,
+            TargetEndianness::Big,
+            PointerByteWidth::Bytes8,
+            "/MACHINE:X64",
+            TargetDataModel::Lp64,
+        ),
+        (
+            "powerpc64le-unknown-linux-gnu",
+            TargetArch::PowerPc64Le,
+            TargetEndianness::Little,
+            PointerByteWidth::Bytes8,
+            "/MACHINE:X64",
+            TargetDataModel::Lp64,
+        ),
+        (
+            "ppc64le-unknown-linux-gnu",
+            TargetArch::PowerPc64Le,
+            TargetEndianness::Little,
+            PointerByteWidth::Bytes8,
+            "/MACHINE:X64",
+            TargetDataModel::Lp64,
+        ),
+        (
+            "powerpc64-ibm-aix",
+            TargetArch::PowerPc64,
+            TargetEndianness::Big,
+            PointerByteWidth::Bytes8,
+            "/MACHINE:X64",
+            TargetDataModel::Lp64,
+        ),
+        (
+            "ppc64-unknown-linux-gnu",
+            TargetArch::PowerPc64,
+            TargetEndianness::Big,
+            PointerByteWidth::Bytes8,
+            "/MACHINE:X64",
+            TargetDataModel::Lp64,
+        ),
+        (
+            "riscv64gc-unknown-linux-gnu",
+            TargetArch::Riscv64,
+            TargetEndianness::Little,
+            PointerByteWidth::Bytes8,
+            "/MACHINE:X64",
+            TargetDataModel::Lp64,
+        ),
+        (
+            "i686-pc-windows-msvc",
+            TargetArch::X86,
+            TargetEndianness::Little,
+            PointerByteWidth::Bytes4,
+            "/MACHINE:X86",
+            TargetDataModel::Ilp32,
+        ),
+        (
+            "armv7-unknown-linux-gnueabihf",
+            TargetArch::Arm32,
+            TargetEndianness::Little,
+            PointerByteWidth::Bytes4,
+            "/MACHINE:ARM",
+            TargetDataModel::Ilp32,
+        ),
+        (
+            "thumbv7neon-linux-androideabi",
+            TargetArch::Arm32,
+            TargetEndianness::Little,
+            PointerByteWidth::Bytes4,
+            "/MACHINE:ARM",
+            TargetDataModel::Ilp32,
+        ),
+    ] {
+        let arch = TargetArch::from_target_triple(triple);
+        assert_eq!(arch, expected_arch);
+        assert_eq!(arch.endianness(), expected_endian);
+        assert_eq!(
+            arch.endianness().is_big_endian(),
+            expected_endian == TargetEndianness::Big
+        );
+        assert_eq!(arch.pointer_byte_width(), expected_ptr);
+        assert_eq!(arch.msvc_machine_flag(), expected_msvc);
+        assert_eq!(TargetDataModel::from_target_triple(triple), expected_dm);
+    }
+
+    assert_eq!(FileLockBatchHint::default(), FileLockBatchHint::None);
+    assert_ne!(
+        FileLockBatchHint::MassUpdate,
+        FileLockBatchHint::BulkAddition
+    );
+}
+
+/// Exercises Phase G0 `CodepageId`, `SanitizerSet`, and WAL/lock/pool/decimal bounds.
+#[test]
+fn phase_g0_codepages_sanitizers_and_bounds_roundtrip() -> Result<()> {
+    assert_eq!(CodepageId::ALL.len(), 28);
+    for &cp in CodepageId::ALL {
+        assert_ne!(cp.canonical_name(), "");
+        assert_eq!(CodepageId::from_ccsid(cp.ccsid()), Some(cp));
+        assert_eq!(CodepageId::from_alias(cp.canonical_name()), Some(cp));
+        assert_eq!(CodepageId::from_alias(&cp.ccsid().to_string()), Some(cp));
+        let _ = cp.is_ebcdic();
+        let _ = cp.is_multibyte();
+    }
+    assert!(CodepageId::Ibm1140.is_ebcdic());
+    assert!(!CodepageId::Utf8.is_ebcdic());
+    assert!(CodepageId::ShiftJisCp932.is_multibyte());
+    assert!(!CodepageId::Windows1252.is_multibyte());
+    assert_eq!(
+        CodepageId::from_alias("IBM-1140//TRANSLIT"),
+        Some(CodepageId::Ibm1140)
+    );
+    assert_eq!(CodepageId::from_alias("ebcdic"), Some(CodepageId::Ibm037));
+    assert_eq!(
+        CodepageId::from_alias("latin9"),
+        Some(CodepageId::Iso8859_15)
+    );
+    assert_eq!(
+        CodepageId::from_alias("cp932"),
+        Some(CodepageId::ShiftJisCp932)
+    );
+    assert_eq!(CodepageId::from_alias("gbk"), Some(CodepageId::Gb18030));
+    assert_eq!(
+        CodepageId::from_alias("ANSI_X3.4-1968"),
+        Some(CodepageId::Ascii)
+    );
+    assert_eq!(CodepageId::from_ccsid(999_999), None);
+    assert_eq!(CodepageId::from_alias("unknown-charset"), None);
+
+    let mut sans = SanitizerSet::default();
+    assert!(sans.is_empty());
+    assert!(!sans.apply_cli_flag("-O2")?);
+    assert!(sans.apply_cli_flag("-fsanitize=address,undefined")?);
+    assert!(!sans.is_empty());
+    assert!(sans.contains(SanitizerKind::Address));
+    assert!(sans.contains(SanitizerKind::Undefined));
+    assert!(sans.apply_cli_flag("-fno-sanitize=address")?);
+    assert!(!sans.contains(SanitizerKind::Address));
+    assert!(sans.contains(SanitizerKind::Undefined));
+    assert!(sans.apply_cli_flag("-fno-sanitize=all")?);
+    assert!(sans.is_empty());
+    assert!(sans.apply_cli_flag("-fsanitize=").is_err());
+    assert!(sans.apply_cli_flag("-fsanitize=all").is_err());
+    assert!(sans.apply_cli_flag("-fsanitize=thread").is_err());
+
+    assert_eq!(WalGeneration::INITIAL.get(), 1);
+    assert_eq!(WalGeneration::try_new(42)?.get(), 42);
+    assert_eq!(WalGeneration::INITIAL.next_checked()?.get(), 2);
+    assert!(WalGeneration::try_new(0).is_err());
+    assert!(WalGeneration::try_new(u64::MAX)?.next_checked().is_err());
+
+    let slot_a = RecordLockSlotOffset::from_key_bytes(b"CUST-0001");
+    let slot_b = RecordLockSlotOffset::from_relative_slot(17);
+    assert_eq!(RecordLockSlotOffset::try_new(slot_a.get())?, slot_a);
+    assert!(slot_a.as_posix_off_t() >= 0x4000_0000_0000_0000);
+    assert_ne!(slot_a, slot_b);
+    assert!(RecordLockSlotOffset::try_new(0).is_err());
+    assert!(RecordLockSlotOffset::try_new(u64::MAX).is_err());
+
+    assert_eq!(CleanPagePoolCapacity::DEFAULT_COMPACT.get(), 64);
+    assert_eq!(
+        CleanPagePoolCapacity::DEFAULT_MASS_UPDATE.max_bytes(),
+        256 * 4096
+    );
+    assert_eq!(CleanPagePoolCapacity::try_new(128)?.get(), 128);
+    assert!(CleanPagePoolCapacity::try_new(8).is_err());
+    assert!(CleanPagePoolCapacity::try_new(20_000).is_err());
+
+    assert_eq!(DecimalOutlineDigitThreshold::DEFAULT_OUTLINED_O2.get(), 19);
+    assert_eq!(DecimalOutlineDigitThreshold::DEFAULT_INLINED_O3.get(), 38);
+    assert_eq!(
+        DecimalOutlineDigitThreshold::default_for_opt_level(OptimizationLevel::O0),
+        DecimalOutlineDigitThreshold::DEFAULT_OUTLINED_O2
+    );
+    assert_eq!(
+        DecimalOutlineDigitThreshold::default_for_opt_level(OptimizationLevel::O1),
+        DecimalOutlineDigitThreshold::DEFAULT_OUTLINED_O2
+    );
+    assert_eq!(
+        DecimalOutlineDigitThreshold::default_for_opt_level(OptimizationLevel::O2),
+        DecimalOutlineDigitThreshold::DEFAULT_OUTLINED_O2
+    );
+    assert_eq!(
+        DecimalOutlineDigitThreshold::default_for_opt_level(OptimizationLevel::Os),
+        DecimalOutlineDigitThreshold::DEFAULT_OUTLINED_O2
+    );
+    assert_eq!(
+        DecimalOutlineDigitThreshold::default_for_opt_level(OptimizationLevel::Oz),
+        DecimalOutlineDigitThreshold::DEFAULT_OUTLINED_O2
+    );
+    assert_eq!(
+        DecimalOutlineDigitThreshold::default_for_opt_level(OptimizationLevel::O3),
+        DecimalOutlineDigitThreshold::DEFAULT_INLINED_O3
+    );
+    assert_eq!(DecimalOutlineDigitThreshold::try_new(25)?.get(), 25);
+    assert!(DecimalOutlineDigitThreshold::try_new(0).is_err());
+    assert!(DecimalOutlineDigitThreshold::try_new(39).is_err());
+    Ok(())
 }

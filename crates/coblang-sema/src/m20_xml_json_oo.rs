@@ -14,7 +14,7 @@ use coblang_hir::{
     HirM20Stmt, HirMarkupNameOverride, HirModule, HirOoClassSpec, HirOoCompartment,
     HirOoInlineInvokeExpr, HirOoInvokeStmt, HirOoMethodSpec, HirOoReceiver, HirProgram, HirStmt,
     HirStorageSection, HirType, HirXmlAttrMode, HirXmlDeclMode, HirXmlGenerateStmt, HirXmlNodeType,
-    HirXmlParseStmt, HirXmlStreamMode, JustifiedSpec,
+    HirXmlParseStmt, HirXmlStreamMode, HirXmlValidationSource, JustifiedSpec,
 };
 use coblang_syntax::ast::{
     BlankWhenZeroMode, CallArg, ClassIdClause, ClassModifierKind, ClassUnit, CommonVisibility,
@@ -1881,6 +1881,8 @@ pub(crate) struct XmlParseParts<'a> {
     pub encoding: Option<&'a Expr>,
     /// Optional `VALIDATING` expression.
     pub validating: Option<&'a Expr>,
+    /// Target mode (`BufferOrMnemonic` vs `ExplicitFile`) of `VALIDATING`.
+    pub validating_kind: coblang_syntax::ast::XmlValidatingTargetKind,
     /// `PROCESSING PROCEDURE (start, thru)`.
     pub processing_proc: &'a (QualifiedName, Option<QualifiedName>),
     /// Exception handlers.
@@ -1902,12 +1904,41 @@ pub(crate) fn lower_xml_parse_stmt(
     ctx: &mut UnitLowerCtx<'_>,
 ) {
     let (src_hir, _) = lower_expr_with_cat(parts.source, ctx);
-    if let Some(enc) = parts.encoding {
-        let _ = lower_expr_with_cat(enc, ctx);
-    }
-    if let Some(val) = parts.validating {
-        let _ = lower_expr_with_cat(val, ctx);
-    }
+    let encoding_ccsid = parts
+        .encoding
+        .map(|enc| Box::new(lower_expr_with_cat(enc, ctx).0));
+    let validating_schema = parts.validating.map(|val| {
+        if let Expr::Data(dref) = val
+            && dref.modifier == DataRefModifier::Plain
+            && dref.name.qualifiers.is_empty()
+            && dref.subscripts.is_empty()
+            && dref.refmod.is_none()
+        {
+            if let Some(decl) = ctx
+                .xml_schemas
+                .iter()
+                .find(|d| d.mnemonic == dref.name.base)
+            {
+                return HirXmlValidationSource::ExternalFile(decl.target);
+            }
+            if ctx
+                .symtab
+                .resolve_symbol_silent(ctx.scope, dref.name.base, &[])
+                .is_none()
+            {
+                return HirXmlValidationSource::ExternalFile(dref.name.base);
+            }
+        }
+        let lowered_val = Box::new(lower_expr_with_cat(val, ctx).0);
+        match parts.validating_kind {
+            coblang_syntax::ast::XmlValidatingTargetKind::ExplicitFile => {
+                HirXmlValidationSource::ExternalFilePath(lowered_val)
+            }
+            coblang_syntax::ast::XmlValidatingTargetKind::BufferOrMnemonic => {
+                HirXmlValidationSource::InMemoryBuffer(lowered_val)
+            }
+        }
+    });
     let bounds = resolve_perform_proc_bounds(
         &parts.processing_proc.0,
         parts.processing_proc.1.as_ref(),
@@ -1924,6 +1955,8 @@ pub(crate) fn lower_xml_parse_stmt(
     out.push(HirStmt::M20(Box::new(HirM20Stmt::XmlParse(Box::new(
         HirXmlParseStmt {
             source: src_hir,
+            encoding_ccsid,
+            validating_schema,
             stream_mode,
             proc_start,
             proc_end,

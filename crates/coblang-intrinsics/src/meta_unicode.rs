@@ -2,6 +2,7 @@
 
 use coblang_common::Result;
 use coblang_decimal::charset::{Codepage, UnmappedCharPolicy, transcode_bytes};
+pub use coblang_diag::UnmappedCodepagePolicy;
 
 use crate::ec_argument_function;
 
@@ -269,6 +270,74 @@ pub fn meta_national_of(
             err.to_string(),
         )
     })
+}
+
+/// Evaluates `FUNCTION DISPLAY-OF(national_bytes, endian, target_codepage, policy)` across all
+/// universal [`coblang_common::CodepageId`] SBCS/MBCS encodings (`Phase G4`).
+///
+/// # Arguments
+///
+/// * `national_bytes` - Source `UTF-16` national character bytes.
+/// * `endian` - Source [`NationalByteOrder`].
+/// * `target_codepage` - Destination [`coblang_common::CodepageId`] (e.g. `Ibm1140`, `ShiftJisCp932`, `Gb18030`, `Windows1252`).
+/// * `policy` - [`coblang_diag::UnmappedCodepagePolicy`].
+///
+/// # Errors
+///
+/// Returns `EC-ARGUMENT-FUNCTION` on malformed `UTF-16` or unrepresentable scalars under `StrictError`.
+pub fn meta_display_of_codepage(
+    national_bytes: &[u8],
+    endian: NationalByteOrder,
+    target_codepage: coblang_common::CodepageId,
+    policy: UnmappedCodepagePolicy,
+) -> Result<Vec<u8>> {
+    let src_cp = match endian {
+        NationalByteOrder::BigEndian => coblang_common::CodepageId::Utf16Be,
+        NationalByteOrder::LittleEndian => coblang_common::CodepageId::Utf16Le,
+    };
+    coblang_diag::transcode_codepage_bytes(national_bytes, src_cp, target_codepage, policy).map_err(
+        |err| {
+            ec_argument_function(
+                "DISPLAY-OF",
+                format!("len={}", national_bytes.len()),
+                err.to_string(),
+            )
+        },
+    )
+}
+
+/// Evaluates `FUNCTION NATIONAL-OF(display_bytes, source_codepage, endian, policy)` across all
+/// universal [`coblang_common::CodepageId`] SBCS/MBCS encodings (`Phase G4`).
+///
+/// # Arguments
+///
+/// * `display_bytes` - Source SBCS/MBCS alphanumeric bytes.
+/// * `source_codepage` - Source [`coblang_common::CodepageId`] (e.g. `Ibm1140`, `ShiftJisCp932`, `Gb18030`, `Windows1252`).
+/// * `endian` - Target [`NationalByteOrder`].
+/// * `policy` - [`coblang_diag::UnmappedCodepagePolicy`].
+///
+/// # Errors
+///
+/// Returns `EC-ARGUMENT-FUNCTION` on malformed source sequences under `StrictError`.
+pub fn meta_national_of_codepage(
+    display_bytes: &[u8],
+    source_codepage: coblang_common::CodepageId,
+    endian: NationalByteOrder,
+    policy: UnmappedCodepagePolicy,
+) -> Result<Vec<u8>> {
+    let dst_cp = match endian {
+        NationalByteOrder::BigEndian => coblang_common::CodepageId::Utf16Be,
+        NationalByteOrder::LittleEndian => coblang_common::CodepageId::Utf16Le,
+    };
+    coblang_diag::transcode_codepage_bytes(display_bytes, source_codepage, dst_cp, policy).map_err(
+        |err| {
+            ec_argument_function(
+                "NATIONAL-OF",
+                format!("len={}", display_bytes.len()),
+                err.to_string(),
+            )
+        },
+    )
 }
 
 /// Evaluates ISO 2023 `FUNCTION ULENGTH(input)` (number of Unicode scalar values).

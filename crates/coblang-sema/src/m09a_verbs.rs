@@ -99,8 +99,12 @@ pub(crate) fn lower_stop_stmt_m09a(
             });
             out.push(HirStmt::Accept(Box::new(HirAcceptSpec {
                 target: HirAcceptTarget::Omitted,
-                source: HirAcceptSourceKind::ConsoleLine,
-                on_exception: Vec::new(),
+                source: HirAcceptSourceKind::OperatorStopPrompt,
+                on_exception: vec![HirStmt::Return {
+                    mode: HirReturnMode::StopRun,
+                    code: None,
+                    span,
+                }],
                 not_on_exception: Vec::new(),
                 span,
             })));

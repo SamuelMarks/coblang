@@ -118,10 +118,13 @@ impl HostCapabilities {
         if self.enabled.contains(cap) {
             return true;
         }
-        if let Capability::IconvCodepage(codepage) = cap
-            && self.iconv_policy == IconvProbePolicy::ProbeSystemIconv
-        {
-            return probe_system_iconv_candidates(codepage);
+        if let Capability::IconvCodepage(codepage) = cap {
+            if coblang_common::CodepageId::from_alias(codepage).is_some() {
+                return true;
+            }
+            if self.iconv_policy == IconvProbePolicy::ProbeSystemIconv {
+                return probe_system_iconv_candidates(codepage);
+            }
         }
         false
     }

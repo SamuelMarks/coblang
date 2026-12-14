@@ -12,6 +12,8 @@ use coblang_diag::{DiagnosticSink, DialectConfig, SourceMap};
 pub mod cdf;
 /// `COPY ... IN/OF ... REPLACING` resolver and recursive expander.
 pub mod copy;
+/// Provenance-preserving `EXEC SQL ... END-EXEC` and `EXEC CICS ... END-EXEC` lowerer.
+pub mod exec_block;
 /// Fixed, Free, and Auto reference-format line normalizer and continuation joiner.
 pub mod format;
 /// `-E` preprocessed source emitter and `-t` / `-T` formatted compiler listing generator.
@@ -25,6 +27,11 @@ pub use cdf::{CdfEnv, CdfValue, DpcInDataRecord, TurnCheckingState, TurnDirectiv
 pub use copy::{
     CopybookResolver, FilesystemCopybookResolver, InMemoryCopybookResolver,
     split_cob_copy_dir_segments,
+};
+pub use exec_block::{
+    ExecCicsBackend, ExecPreprocessConfig, ExecSqlBackend, NoExternalSqlPreprocessor,
+    SqlHostBinding, SqlPreprocessorPort, extract_sql_query_and_host_bindings,
+    lower_exec_blocks_in_tokens,
 };
 pub use format::{
     DebugLinePolicy, LineIndicator, ListingControl, MarginZone, NormalizedLine, normalize_file,
@@ -40,7 +47,7 @@ pub use pseudo_text::{
 };
 pub use replace::{
     apply_replace_statements, apply_replace_statements_with_limit,
-    apply_replace_statements_with_mode,
+    apply_replace_statements_with_mode, check_replace_era_conformance,
 };
 
 /// Deterministic resource ceilings protecting the preprocessor against recursive or exponential bombs.
@@ -259,6 +266,7 @@ pub fn preprocess_source_file_with_env(
         sink,
         &mut active_copy_stack,
     )?;
+    check_replace_era_conformance(&copy_expanded, cfg.dialect_config, sink);
     let final_tokens = apply_replace_statements_with_mode(
         &copy_expanded,
         limits.max_expanded_tokens,

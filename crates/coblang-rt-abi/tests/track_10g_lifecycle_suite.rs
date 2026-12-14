@@ -4097,6 +4097,128 @@ fn verify_win32_fiber_exception_check_coverage() {
     }
 }
 
+/// Exercises Phase G7 multi-threaded `CAbiThreadState`, expanded `<libcob.h>` C-ABI symbols
+/// (`cob_get_llint`, `cob_set_llint`, `cob_call_field`, `cob_cancel_field`, `cob_get_switch`,
+/// `cob_set_switch`), `thunk_builtin_cob_getenv`, `HostStdoutWriter`/`HostStderrWriter`, and
+/// `parse_posix_tz_spec`.
+#[expect(
+    unsafe_code,
+    reason = "Exercises exported `<libcob.h>` C-ABI functions with stack `CobField` descriptors."
+)]
+fn verify_phase_g7_threads_libcob_surface_and_posix_tz() {
+    use coblang_rt::cob_builtins_abi::thunk_builtin_cob_getenv;
+    use coblang_rt::cob_gcobol_posix_abi::parse_posix_tz_spec;
+    use coblang_rt::cob_lifecycle_abi::{HostStderrWriter, HostStdoutWriter};
+    use coblang_rt::{
+        cob_call_field, cob_cancel_field, cob_get_llint, cob_get_switch, cob_set_llint,
+        cob_set_switch,
+    };
+    use std::io::Write as _;
+
+    assert_eq!(
+        parse_posix_tz_spec(""),
+        (String::from("UTC"), String::from("UTC"), 0, 0)
+    );
+    assert_eq!(
+        parse_posix_tz_spec(":+5"),
+        (String::from("UTC"), String::from("UTC"), 0, 0)
+    );
+    assert_eq!(
+        parse_posix_tz_spec("EST5EDT"),
+        (String::from("EST"), String::from("EDT"), 18_000, 1)
+    );
+    assert_eq!(
+        parse_posix_tz_spec("CET-1:30:15"),
+        (String::from("CET"), String::from("CET"), -5_415, 0)
+    );
+    assert_eq!(
+        parse_posix_tz_spec("<+05>+5<+06>"),
+        (String::from("+05"), String::from("+06"), 18_000, 1)
+    );
+    assert_eq!(
+        parse_posix_tz_spec("<UTC"),
+        (String::from("UTC"), String::from("UTC"), 0, 0)
+    );
+
+    let mut host_out = HostStdoutWriter;
+    let mut host_err = HostStderrWriter;
+    let _ = host_out.write(b"");
+    let _ = host_out.flush();
+    let _ = host_err.write(b"");
+    let _ = host_err.flush();
+
+    assert_eq!(thunk_builtin_cob_getenv(0, core::ptr::null()), 0);
+    let env_name_word = c"PATH".as_ptr() as usize as u64;
+    let _ = thunk_builtin_cob_getenv(1, &raw const env_name_word);
+
+    cob_set_switch(-1, 1);
+    assert_eq!(cob_get_switch(-1), 0);
+    cob_set_switch(3, 1);
+    assert_eq!(cob_get_switch(3), 1);
+    cob_set_switch(3, 0);
+    assert_eq!(cob_get_switch(3), 0);
+
+    let num_attr = CobFieldAttr {
+        field_type: COB_TYPE_NUMERIC_DISPLAY,
+        digits: 12,
+        scale: 0,
+        flags: COB_FLAG_HAVE_SIGN,
+        pic_ptr: core::ptr::null(),
+    };
+    let mut num_buf = [b'0'; 12];
+    let mut num_fld = CobField {
+        size: num_buf.len(),
+        data: num_buf.as_mut_ptr(),
+        attr: &raw const num_attr,
+    };
+    let alnum_attr = CobFieldAttr::default_alphanumeric();
+    let mut alpha_buf = [b' '; 16];
+    let mut alpha_fld = CobField {
+        size: alpha_buf.len(),
+        data: alpha_buf.as_mut_ptr(),
+        attr: &raw const alnum_attr,
+    };
+
+    // SAFETY: Stack `CobField`s and null guards exercised cleanly.
+    unsafe {
+        assert_eq!(cob_get_llint(core::ptr::null()), 0);
+        cob_set_llint(core::ptr::null_mut(), 42);
+        cob_set_llint(&raw mut num_fld, 987_654_321_012);
+        assert_eq!(cob_get_llint(&raw const num_fld), 987_654_321_012);
+        cob_set_llint(&raw mut alpha_fld, 12345);
+        assert!(alpha_buf.starts_with(b"12345"));
+
+        assert_eq!(
+            cob_call_field(core::ptr::null(), core::ptr::null(), 0, core::ptr::null()),
+            -1
+        );
+        cob_cancel_field(core::ptr::null());
+
+        let mut mod_bytes = *b"C$NARG  ";
+        let mod_fld = CobField {
+            size: mod_bytes.len(),
+            data: mod_bytes.as_mut_ptr(),
+            attr: &raw const alnum_attr,
+        };
+        let mut narg_out = 0_i32;
+        let mut arg_p = (&raw mut narg_out).cast::<c_void>();
+        assert_eq!(
+            cob_call_field(&raw const mod_fld, core::ptr::null(), 1, &raw mut arg_p),
+            0
+        );
+        cob_cancel_field(&raw const mod_fld);
+
+        cob_init_c_abi(0, core::ptr::null());
+    }
+
+    let worker = std::thread::spawn(|| {
+        // Foreign thread spawned outside `cob_init` exercises lazy `CAbiThreadState` auto-init.
+        assert!(!cob_current_module_ptr().is_null());
+        assert_eq!(cob_get_switch(3), 0);
+    });
+    assert!(worker.join().is_ok());
+}
+
 /// Runs all Track 10G `cob_lifecycle_abi` scenario groups sequentially on a single thread.
 #[test]
 fn track_10g_lifecycle_all_scenarios() {
@@ -4106,6 +4228,7 @@ fn track_10g_lifecycle_all_scenarios() {
     lifecycle_param_field_accessors_symbols_watch_and_gpi_coverage();
     lifecycle_remaining_edge_branches_coverage();
     verify_c_entry_init_cancel_policy_and_prof_tidy();
+    verify_phase_g7_threads_libcob_surface_and_posix_tz();
     #[cfg(windows)]
     verify_win32_fiber_exception_check_coverage();
 }

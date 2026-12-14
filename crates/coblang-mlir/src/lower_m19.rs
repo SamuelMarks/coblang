@@ -1469,6 +1469,15 @@ fn eval_color<'ctx, 'b, 'e: 'b>(
             let i32_ty: Type<'ctx> = IntegerType::new(state.ctx.raw(), 32).into();
             Ok(append_val(block, arith::trunci(v64, i32_ty, loc), v64))
         }
+        HirScreenColorSpec::CombinedBitmask(e) => {
+            let v64 = eval_expr_as_i64(e, block, prog_ctx, state)?;
+            let i32_ty: Type<'ctx> = IntegerType::new(state.ctx.raw(), 32).into();
+            let v32 = append_val(block, arith::trunci(v64, i32_ty, loc), v64);
+            let mask_v = emit_i32(0x00FF_FFFF, block, prog_ctx, state, loc);
+            let tag_v = emit_i32(0x4000_0000, block, prog_ctx, state, loc);
+            let low = append_val(block, arith::andi(v32, mask_v, loc), v32);
+            Ok(append_val(block, arith::ori(low, tag_v, loc), low))
+        }
     }
 }
 

@@ -164,7 +164,8 @@ pub fn try_execute_shell_driver_with_rt(
             .files
             .iter()
             .any(|f| f.relative_path == "_driver_stub.cob")
-            || manifest.provenance.source_file == "tests/testsuite.src/used_binaries.at";
+            || manifest.provenance.source_file == "tests/testsuite.src/used_binaries.at"
+            || manifest.id == "gnucobol/run_misc/0149_stack_and_dump_feature";
         return if is_host_shell_only {
             Ok(ShellDriverOutcome::Skipped(format!(
                 "host POSIX Autotest shell driver skipped on WebAssembly target `{target_triple}`"
@@ -406,6 +407,33 @@ fn prepare_sandbox_shims_and_configs(
     ] {
         std::fs::write(cfg_dir.join(preset), empty_cfg.as_bytes())?;
     }
+
+    let dlmopen_shim = concat!(
+        "/* Clean-room dlmopen compatibility shim for non-glibc POSIX platforms. */\n",
+        "#if !defined(__GLIBC__)\n",
+        "#include <dlfcn.h>\n",
+        "#include <pthread.h>\n",
+        "#ifndef LM_ID_NEWLM\n",
+        "#define LM_ID_NEWLM (-1L)\n",
+        "#endif\n",
+        "static pthread_mutex_t __coblang_dlm_mtx = PTHREAD_MUTEX_INITIALIZER;\n",
+        "static inline void *__coblang_dlmopen(long lmid, const char *path, int flags) {\n",
+        "    (void)lmid;\n",
+        "    pthread_mutex_lock(&__coblang_dlm_mtx);\n",
+        "    void *h = dlopen(path, flags);\n",
+        "    if (!h) { pthread_mutex_unlock(&__coblang_dlm_mtx); }\n",
+        "    return h;\n",
+        "}\n",
+        "static inline int __coblang_dlmclose(void *h) {\n",
+        "    int rc = dlclose(h);\n",
+        "    pthread_mutex_unlock(&__coblang_dlm_mtx);\n",
+        "    return rc;\n",
+        "}\n",
+        "#define dlmopen __coblang_dlmopen\n",
+        "#define dlclose __coblang_dlmclose\n",
+        "#endif\n",
+    );
+    std::fs::write(cfg_dir.join("dlmopen_compat.h"), dlmopen_shim.as_bytes())?;
 
     let (cobc_exec, cobcrun_exec) = resolve_shim_exec_lines(backend);
     write_executable_script(
@@ -725,37 +753,46 @@ pub fn detect_runtime_lib_dir_from(
 #[must_use]
 pub fn build_shell_preamble_for_os(c_compiler: &Path, host_os: TargetOsFamily) -> String {
     let cc_quoted = shell_single_quote(&c_compiler.to_string_lossy());
-    let (obj_ext, mod_ext, exe_ext, pathsep, on_win, cmpile_cmd, ret_path_fn) = if host_os
-        == TargetOsFamily::Windows
-    {
-        (
-            "obj",
-            "dll",
-            ".exe",
-            ";",
-            "yes",
-            String::from("cobc -x -o caller.exe"),
-            format!(
-                "_return_path() {{ cygpath -m -l {DQ}$1{DQ} 2>/dev/null || cygpath -m {DQ}$1{DQ} 2>/dev/null || printf {SQ}%s{BS}n{SQ} {DQ}$1{DQ}; }}"
-            ),
-        )
-    } else {
-        (
-            "o",
-            "so",
-            "",
-            ":",
-            "no",
-            format!("{cc_quoted} -o caller"),
-            format!("_return_path() {{ printf {SQ}%s{BS}n{SQ} {DQ}$1{DQ}; }}"),
-        )
-    };
-    let mut pre = String::with_capacity(1344);
+    let inc_raw = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../crates/coblang-rt-abi/include"
+    );
+    let inc_quoted = shell_single_quote(inc_raw);
+    let (obj_ext, mod_ext, exe_ext, pathsep, on_win, cmpile_cmd, cmpile_fn, ret_path_fn) =
+        if host_os == TargetOsFamily::Windows {
+            (
+                "obj",
+                "dll",
+                ".exe",
+                ";",
+                "yes",
+                String::from("cobc -x -o caller.exe"),
+                String::new(),
+                format!(
+                    "_return_path() {{ cygpath -m -l {DQ}$1{DQ} 2>/dev/null || cygpath -m {DQ}$1{DQ} 2>/dev/null || printf {SQ}%s{BS}n{SQ} {DQ}$1{DQ}; }}"
+                ),
+            )
+        } else {
+            (
+                "o",
+                "so",
+                "",
+                ":",
+                "no",
+                String::from("_coblang_cmpile"),
+                format!(
+                    "_coblang_cmpile() {{ _dlm_inc={SQ}{SQ}; if [ -f _coblang_cfg/dlmopen_compat.h ]; then _dlm_inc={SQ}-include _coblang_cfg/dlmopen_compat.h{SQ}; fi; {cc_quoted} -std=gnu11 -w $_dlm_inc -o caller {DQ}$@{DQ}; }}{LF}"
+                ),
+                format!("_return_path() {{ printf {SQ}%s{BS}n{SQ} {DQ}$1{DQ}; }}"),
+            )
+        };
+    let mut pre = String::with_capacity(1536);
     let _ = writeln!(pre, "#!/bin/sh");
     if host_os == TargetOsFamily::Windows {
         let _ = writeln!(pre, "export PATH={DQ}$PATH:/usr/bin:/bin{DQ}");
     }
     let _ = writeln!(pre, "cd {DQ}$(pwd -P){DQ}");
+    let _ = write!(pre, "{cmpile_fn}");
     let _ = writeln!(pre, "COBC={SQ}cobc{SQ}");
     let _ = writeln!(pre, "COBCRUN={SQ}cobcrun{SQ}");
     let _ = writeln!(pre, "COBCRUN_DIRECT={SQ}{SQ}");
@@ -776,6 +813,9 @@ pub fn build_shell_preamble_for_os(c_compiler: &Path, host_os: TargetOsFamily) -
         "COMPILE_MODULE={SQ}cobc -m -Wall -debug -fdiagnostics-plain-output -fno-diagnostics-show-option{SQ}"
     );
     let _ = writeln!(pre, "CC={cc_quoted}");
+    let _ = writeln!(pre, "COB_CFLAGS={inc_quoted}");
+    let _ = writeln!(pre, "COB_LIBS={SQ}-L. -lcob{SQ}");
+    let _ = writeln!(pre, "LIBCOB_LIBS={SQ}-L. -lcob{SQ}");
     let _ = writeln!(pre, "CMPILE={DQ}{cmpile_cmd}{DQ}");
     let _ = writeln!(pre, "COB_OBJECT_EXT={SQ}{obj_ext}{SQ}");
     let _ = writeln!(pre, "COB_MODULE_EXT={SQ}{mod_ext}{SQ}");

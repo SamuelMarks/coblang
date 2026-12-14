@@ -46,7 +46,8 @@ pub use line_sequential::{
     LineSequentialFileEngine,
 };
 pub use relative::{
-    RelativeFileConfig, RelativeFileEngine, RelativeReadOutcome, RelativeWriteOutcome,
+    RelativeFileConfig, RelativeFileEngine, RelativeReadOutcome, RelativeSlotJournal,
+    RelativeWriteOutcome,
 };
 pub use sequential::{
     FixedAlignmentPolicy, SequentialFileConfig, SequentialFileEngine, SequentialReadOutcome,
@@ -61,8 +62,9 @@ pub use status::{
     write_status_bytes,
 };
 pub use storage::{
-    BackendWriteBuffering, FileLockRegistry, FilePresence, InMemoryFileSystem, InMemoryStream,
-    LockOutcome, OsFileSystem, RandomAccessStream, SlabWriteBuffer, StorageBackend,
+    BackendWriteBuffering, FileLockRegistry, FilePresence, InMemoryFileSystem,
+    InMemoryRecordLockPort, InMemoryStream, LockOutcome, OsFileSystem, OsRecordLockPort,
+    RandomAccessStream, RecordLockAttempt, RecordLockKind, SlabWriteBuffer, StorageBackend,
     StorageOpenRequest, ntfs_cache_flags_for_request, win32_share_mode_for_sharing,
 };
 pub use types::{

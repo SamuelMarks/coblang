@@ -210,6 +210,119 @@ pub fn prevalidate_compiler_conf(
     true
 }
 
+/// Additional recognized `.conf` configuration tags beyond [`REQUIRED_COMPILER_CONF_KEYS`].
+const EXTRA_KNOWN_COMPILER_CONF_KEYS: &[&str] = &[
+    "accept-display-extensions",
+    "acu-literals",
+    "acucobol-literals",
+    "allocate-statement",
+    "alter-statement",
+    "assign-disk-from",
+    "assign-ext-dyn",
+    "assign-using-variable",
+    "assign-variable",
+    "author-paragraph",
+    "binary-sync-clause",
+    "call-overflow",
+    "call-statement",
+    "constant-01",
+    "constant-78",
+    "continue-after",
+    "copy-statement",
+    "debugging-mode",
+    "default-colseq",
+    "default-file-colseq",
+    "define-constant-directive",
+    "depending-on-not-fixed",
+    "display-sign",
+    "ebcdic-symbolic-characters",
+    "ebcdic-table",
+    "ec-exception",
+    "eject-statement",
+    "entry-statement",
+    "exec-cics",
+    "exec-national-charset",
+    "exec-sql",
+    "float-decimal-usage",
+    "fold-copy",
+    "ref-mod-group-bounds",
+    "free-format",
+    "free-redefines-position",
+    "function-id",
+    "goto-entry",
+    "hexadecimal-boolean",
+    "hexadecimal-national-literals",
+    "hp-octal-literals",
+    "incorrect-conf-sec-order",
+    "indexed-by-clause",
+    "indexed-organization",
+    "inline-perform",
+    "input-charset",
+    "intrinsic-function",
+    "json-statement",
+    "larger-redefines",
+    "larger-redefines-ok",
+    "length-in-data-division",
+    "listing-statements",
+    "memory-size-clause",
+    "missing-period",
+    "missing-statement",
+    "move-figurative-constant-to-numeric",
+    "move-figurative-quote-to-numeric",
+    "move-figurative-space-to-numeric",
+    "move-noninteger-to-alphanumeric",
+    "national-character-literals",
+    "national-literals",
+    "national-usage",
+    "next-sentence-phrase",
+    "nonnumeric-with-numeric-group-usage",
+    "not-exception-before-exception",
+    "numeric-boolean",
+    "numeric-value-for-edited-item",
+    "occurs-max-length-without-subscript",
+    "odo-last-varlen",
+    "odo-without-to",
+    "oo-cobol",
+    "padding-character-clause",
+    "perform-varying-without-by",
+    "picture-l",
+    "program-prototypes",
+    "record-contains-depending-clause",
+    "record-delim-with-fixed-recs",
+    "record-delimiter",
+    "record-sequential-advancing",
+    "records-mismatch-record-clause",
+    "redefines-with-value",
+    "reference-bounds-check",
+    "reference-modification",
+    "reference-out-of-declaratives",
+    "relax-syntax",
+    "renames-clause",
+    "renames-uncommon-levels",
+    "replace-statement",
+    "report-writer",
+    "scope-terminators",
+    "section-segments",
+    "self-call-recursive",
+    "sequential-delimiters",
+    "sort-merge",
+    "source-format",
+    "stop-error-statement",
+    "string-unstring",
+    "symbolic-constant",
+    "title-statement",
+    "transaction-statement",
+    "typedef-clause",
+    "use-for-debugging",
+    "utf8-usage",
+    "validate-statement",
+    "vsam-status",
+    "word-continuation",
+    "xml-generate-extra-phrases",
+    "xml-statement",
+    "zero-length-literals",
+];
+
 /// Checks whether `key` is a recognized compiler `.conf` configuration tag for `-f<key>` CLI validation.
 ///
 /// # Arguments
@@ -217,88 +330,7 @@ pub fn prevalidate_compiler_conf(
 /// * `key` - Lowercase compiler configuration key stripped of `-f` / `-fno-`.
 #[must_use]
 pub fn is_known_compiler_conf_key(key: &str) -> bool {
-    REQUIRED_COMPILER_CONF_KEYS.contains(&key)
-        || matches!(
-            key,
-            "accept-display-extensions"
-                | "acu-literals"
-                | "acucobol-literals"
-                | "alter-statement"
-                | "assign-disk-from"
-                | "assign-ext-dyn"
-                | "assign-using-variable"
-                | "assign-variable"
-                | "author-paragraph"
-                | "binary-sync-clause"
-                | "call-overflow"
-                | "constant-01"
-                | "constant-78"
-                | "continue-after"
-                | "debugging-mode"
-                | "default-colseq"
-                | "default-file-colseq"
-                | "define-constant-directive"
-                | "depending-on-not-fixed"
-                | "display-sign"
-                | "ebcdic-symbolic-characters"
-                | "ebcdic-table"
-                | "eject-statement"
-                | "entry-statement"
-                | "fold-copy"
-                | "free-redefines-position"
-                | "goto-entry"
-                | "hexadecimal-boolean"
-                | "hexadecimal-national-literals"
-                | "hp-octal-literals"
-                | "incorrect-conf-sec-order"
-                | "larger-redefines"
-                | "larger-redefines-ok"
-                | "length-in-data-division"
-                | "listing-statements"
-                | "missing-period"
-                | "missing-statement"
-                | "move-figurative-constant-to-numeric"
-                | "move-figurative-quote-to-numeric"
-                | "move-figurative-space-to-numeric"
-                | "move-noninteger-to-alphanumeric"
-                | "national-character-literals"
-                | "national-literals"
-                | "next-sentence-phrase"
-                | "nonnumeric-with-numeric-group-usage"
-                | "not-exception-before-exception"
-                | "numeric-boolean"
-                | "numeric-value-for-edited-item"
-                | "occurs-max-length-without-subscript"
-                | "odo-last-varlen"
-                | "odo-without-to"
-                | "oo-cobol"
-                | "padding-character-clause"
-                | "perform-varying-without-by"
-                | "picture-l"
-                | "program-prototypes"
-                | "record-contains-depending-clause"
-                | "record-delim-with-fixed-recs"
-                | "record-delimiter"
-                | "record-sequential-advancing"
-                | "records-mismatch-record-clause"
-                | "redefines-with-value"
-                | "reference-bounds-check"
-                | "reference-out-of-declaratives"
-                | "relax-syntax"
-                | "renames-uncommon-levels"
-                | "section-segments"
-                | "self-call-recursive"
-                | "sequential-delimiters"
-                | "source-format"
-                | "stop-error-statement"
-                | "symbolic-constant"
-                | "title-statement"
-                | "use-for-debugging"
-                | "vsam-status"
-                | "word-continuation"
-                | "xml-generate-extra-phrases"
-                | "zero-length-literals"
-        )
+    REQUIRED_COMPILER_CONF_KEYS.contains(&key) || EXTRA_KNOWN_COMPILER_CONF_KEYS.contains(&key)
 }
 
 /// Mutable state threaded through recursive `.conf` prevalidation.

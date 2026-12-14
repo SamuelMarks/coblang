@@ -19,15 +19,17 @@ pub mod manifest;
 pub mod span;
 
 pub use bounds::{
-    CobolExitCode, DigitCount, FileStatusCode, FileStatusKind, IoSlabCapacity, LevelNumber,
-    PackedByteLen, ResourceLimitKind, ScaleFactor, SpeedupRatioCeiling, StackReserveBytes,
+    CleanPagePoolCapacity, CobolExitCode, DecimalOutlineDigitThreshold, DigitCount, FileStatusCode,
+    FileStatusKind, IoSlabCapacity, LevelNumber, PackedByteLen, RecordLockSlotOffset,
+    ResourceLimitKind, ScaleFactor, SpeedupRatioCeiling, StackReserveBytes, WalGeneration,
     WasmMemoryPages,
 };
 pub use domain::{
-    CCompilerFlavor, Capability, CompilationMode, DebugInfoFormat, DiagnosticSeverity, Dialect,
-    DriverFlavor, FeatureTag, LinkerFlavor, LlvmPassPipelinePreset, LlvmToolchainVersion, LtoMode,
-    MsvcCrtLinkage, NistModule, OptimizationLevel, PointerByteWidth, RuntimeLinkStrategy,
-    SourceFormat, StorageLinkageScope, SuiteId, TargetArch, TargetCpuSpec, TargetDataModel,
+    CCompilerFlavor, Capability, CodepageId, CompilationMode, DebugInfoFormat, DiagnosticSeverity,
+    Dialect, DriverFlavor, FeatureTag, FileLockBatchHint, LinkerFlavor, LlvmPassPipelinePreset,
+    LlvmToolchainVersion, LtoMode, MsvcCrtLinkage, NistModule, OptimizationLevel, PointerByteWidth,
+    RuntimeLinkStrategy, SanitizerKind, SanitizerSet, SourceFormat, StandardEra,
+    StorageLinkageScope, SuiteId, TargetArch, TargetCpuSpec, TargetDataModel, TargetEndianness,
     TargetObjectFormat, TargetOsFamily, TestOutcome, TextEncoding, WasmExecutionModel,
     WasmFeatureProfile, WasmFeatureSet, WasmOptMode, WasmSubtargetFeature, WasmTargetTripleKind,
 };

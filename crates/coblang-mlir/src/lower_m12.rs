@@ -339,6 +339,30 @@ pub(crate) fn pre_eval_m12_for_display<'ctx, 'b, 'e: 'b>(
     }
     let (ptr, len_i64) =
         eval_intrinsic_bytes_with_refmod(call, false, block, prog_ctx, state, loc)?;
+    let is_ebcdic_internal_str = prog_ctx.prog.formatting.internal_charset
+        == HirInternalCharset::Ebcdic
+        && matches!(
+            call.callee,
+            HirM12Callee::Intrinsic { abi_code }
+                if IntrinsicId::from_abi_code(abi_code).is_ok_and(|id| {
+                    matches!(
+                        id,
+                        IntrinsicId::Char
+                            | IntrinsicId::Concatenate
+                            | IntrinsicId::Reverse
+                            | IntrinsicId::Trim
+                            | IntrinsicId::Substitute
+                            | IntrinsicId::SubstituteCase
+                            | IntrinsicId::UpperCase
+                            | IntrinsicId::LowerCase
+                    )
+                })
+        );
+    if is_ebcdic_internal_str {
+        let spec = make_runtime_field_spec(call.return_ty.clone(), prog_ctx.prog.formatting);
+        let spec_pair = emit_spec_slice(&spec, block, prog_ctx, state, loc)?;
+        return Ok((ptr, len_i64, Some(spec_pair)));
+    }
     Ok((ptr, len_i64, None))
 }
 
@@ -1257,7 +1281,7 @@ fn eval_udf_call_raw<'ctx, 'b, 'e: 'b>(
     for (idx, m12_arg) in call.args.iter().enumerate() {
         let formal_ty_opt = formal_info
             .as_ref()
-            .and_then(|(tys, fmt)| tys.get(idx).cloned().map(|t| (t, *fmt)));
+            .and_then(|(tys, fmt)| tys.get(idx).and_then(Clone::clone).map(|t| (t, *fmt)));
         let (pw, mw) = if let (HirM12Arg::Expr(e), Some((formal_ty, formal_fmt))) =
             (m12_arg, formal_ty_opt)
             && !matches!(e, HirExpr::Place(_))
@@ -1462,9 +1486,62 @@ fn eval_udf_call_raw<'ctx, 'b, 'e: 'b>(
         state,
         loc,
     )?;
+    let final_ret_len_v = if matches!(
+        call.return_ty,
+        HirType::Group {
+            odo_presence: coblang_hir::DynamicOdoPresence::HasDynamicOdo,
+            ..
+        }
+    ) || call
+        .return_ty
+        .static_byte_size_for_target(state.pointer_width)
+        == 0
+    {
+        let one_64 = emit_i64(1, block, prog_ctx, state, loc);
+        let dyn_len_slot = append_val(
+            prog_ctx.entry_block,
+            llvm::alloca(
+                raw,
+                one_64,
+                ptr_ty,
+                loc,
+                llvm::AllocaOptions::new().elem_type(Some(TypeAttribute::new(i64_ty))),
+            ),
+            prog_ctx.fallback_val,
+        );
+        let _ = block.append_operation(llvm::store(
+            raw,
+            ret_len_v,
+            dyn_len_slot,
+            loc,
+            llvm::LoadStoreOptions::new(),
+        ));
+        let sel_take_len = emit_i64(-10, block, prog_ctx, state, loc);
+        let _ = emit_rt_call(
+            RtDispatchTarget::GetCallParam,
+            &[sel_take_len, dyn_len_slot],
+            block,
+            prog_ctx,
+            state,
+            loc,
+        )?;
+        append_val(
+            block,
+            llvm::load(
+                raw,
+                dyn_len_slot,
+                i64_ty,
+                loc,
+                llvm::LoadStoreOptions::new(),
+            ),
+            ret_len_v,
+        )
+    } else {
+        ret_len_v
+    };
     let _ = CmpiPredicate::Eq;
 
-    Ok((ret_buf, ret_len_v))
+    Ok((ret_buf, final_ret_len_v))
 }
 
 /// Pushes a native `i64` SSA integer onto `rt.decimal_stack_mut()` using an 8-byte native binary descriptor.

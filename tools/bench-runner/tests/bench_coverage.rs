@@ -24,12 +24,20 @@ use coblang_bench_runner::cli::{
     BenchmarkCliCommand, bench_usage_text, parse_benchmark_cli, run_bench_cli,
 };
 use coblang_bench_runner::domain::{
-    BenchmarkHostPlatform, BenchmarkSuiteReport, BenchmarkTimeoutMs, BenchmarkWorkloadRow,
-    ByteSize, CoblangOptSlot, CompilerAvailabilityMode, CompilerModeMetrics, GeometricMeanStats,
-    GnuOracleKind, MAX_MEASURED_RUNS, MAX_TIMEOUT_MS, MAX_WARMUP_RUNS, MIN_TIMEOUT_MS,
-    MeasuredRunCount, MergeReportsCliArgs, Microseconds, O3SlowdownTolerancePct, OracleSlotState,
-    ReleaseTagName, RequiredPlatformSet, RunnerHardwareMetadata, SampleStats, TableUpdateMode,
-    WarmupCount, WasmWorkloadMetrics, WorkloadStem, parse_ratio_ceiling_str,
+    BenchmarkHostPlatform, BenchmarkSuiteReport, BenchmarkSuiteTier, BenchmarkTimeoutMs,
+    BenchmarkWorkloadRow, ByteSize, CoblangOptSlot, CompilerAvailabilityMode, CompilerModeMetrics,
+    GeometricMeanStats, GnuOracleKind, MAX_MEASURED_RUNS, MAX_TIMEOUT_MS, MAX_WARMUP_RUNS,
+    MIN_TIMEOUT_MS, MeasuredRunCount, MergeReportsCliArgs, Microseconds, O3SlowdownTolerancePct,
+    OracleSlotState, ReleaseTagName, RequiredPlatformSet, RunnerHardwareMetadata, SampleStats,
+    TableUpdateMode, WarmupCount, WasmWorkloadMetrics, WorkloadStem, parse_ratio_ceiling_str,
+};
+use coblang_bench_runner::enterprise::{
+    ENTERPRISE_SORT_MEMORY_BYTES, EnterpriseLocTarget, MAX_ENTERPRISE_LOC_TARGET,
+    MIN_ENTERPRISE_LOC_TARGET, STRESS_01_STEM, STRESS_02_STEM, STRESS_03_STEM,
+    compute_loc_per_second, format_peak_rss_cell, format_self_exe_env_value,
+    generate_stress_01_copybook_batch, generate_stress_02_multiprocess_isam_wal,
+    generate_stress_03_external_sort_spill, materialize_enterprise_suite,
+    render_enterprise_telemetry_markdown,
 };
 use coblang_bench_runner::gzip_size::{
     compute_gzip_crc32, gzip_compress_bytes, measure_gzip_compressed_size,
@@ -975,6 +983,7 @@ fn seed_four_way_vfs(vfs: &InMemoryBenchmarkFs) {
 fn sample_bench_args() -> Result<BenchmarkCliArgs> {
     Ok(BenchmarkCliArgs {
         suite_dir: PathBuf::from("/repo/suite"),
+        tier: BenchmarkSuiteTier::Standard,
         markdown_out: PathBuf::from("/repo/BENCHMARKS.md"),
         json_out: Some(PathBuf::from("/repo/bench.json")),
         work_dir: PathBuf::from("/work"),
@@ -2040,6 +2049,7 @@ printf '{\"results\":[{\"summary\":{\"time_wall_clock\":{\"median\":0.010,\"stdd
     // 1. Both `--cobc-mode required` and `--gcobol-mode required` -> all 4 columns populated + ratchets pass!
     let mut args = BenchmarkCliArgs {
         suite_dir,
+        tier: BenchmarkSuiteTier::Standard,
         markdown_out: md_path,
         json_out: None,
         work_dir,
@@ -3704,5 +3714,248 @@ fn wasm_benchmark_companion_host_suite_execution_covers_all_branches() -> Result
     check(
         rep_comp.rows.first().is_some_and(|r| r.wasm.is_some()),
         "companion wasm suite succeeded",
+    )
+}
+
+/// Verifies `--tier=enterprise` CLI parsing, generator invariants (`250k`-LOC, `ISAM` WAL, `SORT` spill),
+/// companion copybook staging, `COB_SORT_MEMORY=4194304` propagation, and telemetry Markdown rendering.
+#[test]
+fn enterprise_tier_stress_suite_and_telemetry_coverage() -> Result<()> {
+    assert_value_traits(
+        &BenchmarkSuiteTier::default(),
+        &BenchmarkSuiteTier::Enterprise,
+    )?;
+    check(
+        BenchmarkSuiteTier::Standard.as_str() == "standard"
+            && BenchmarkSuiteTier::Enterprise.as_str() == "enterprise",
+        "tier canonical tokens",
+    )?;
+    check(
+        BenchmarkSuiteTier::parse_token(" STANDARD ")? == BenchmarkSuiteTier::Standard
+            && BenchmarkSuiteTier::parse_token("Enterprise")? == BenchmarkSuiteTier::Enterprise
+            && BenchmarkSuiteTier::parse_token("unknown").is_err(),
+        "tier parse_token branches",
+    )?;
+
+    check(
+        EnterpriseLocTarget::try_new(MIN_ENTERPRISE_LOC_TARGET - 1).is_err()
+            && EnterpriseLocTarget::try_new(MAX_ENTERPRISE_LOC_TARGET + 1).is_err(),
+        "EnterpriseLocTarget out-of-range rejection",
+    )?;
+    let small_loc = EnterpriseLocTarget::try_new(MIN_ENTERPRISE_LOC_TARGET)?;
+    assert_value_traits(&small_loc, &EnterpriseLocTarget::DEFAULT_250K)?;
+    check(
+        EnterpriseLocTarget::DEFAULT_250K.get() == 250_000,
+        "default 250k LOC target",
+    )?;
+
+    let (s01_cob, comps, exp_loc) =
+        generate_stress_01_copybook_batch(EnterpriseLocTarget::DEFAULT_250K);
+    check(
+        exp_loc >= 250_000 && comps.len() == 2 && s01_cob.contains("COPY ent_mid REPLACING"),
+        "250k LOC copybook generator",
+    )?;
+    if let (Some(c0), Some(c1)) = (comps.first(), comps.get(1)) {
+        assert_value_traits(c0, c1)?;
+    }
+
+    let s02_cob = generate_stress_02_multiprocess_isam_wal();
+    let s03_cob = generate_stress_03_external_sort_spill();
+    check(
+        s02_cob.contains("LOCK MODE IS AUTOMATIC")
+            && s03_cob.contains("SORT WORK-SORT")
+            && ENTERPRISE_SORT_MEMORY_BYTES == "4194304",
+        "stress_02 and stress_03 generators",
+    )?;
+
+    check(
+        compute_loc_per_second(250_000, Microseconds::from_raw(500_000)) == 500_000
+            && compute_loc_per_second(1_000, Microseconds::ZERO) == 1_000_000_000,
+        "compute_loc_per_second normal and zero-duration clamp",
+    )?;
+    check(
+        format_self_exe_env_value("workload_o2.exe", TargetOsFamily::Windows)
+            == ".\\workload_o2.exe"
+            && format_self_exe_env_value("workload_o2", TargetOsFamily::Linux) == "./workload_o2"
+            && format_self_exe_env_value("workload_o2", TargetOsFamily::MacOs) == "./workload_o2"
+            && format_self_exe_env_value("workload_o2", TargetOsFamily::Wasi) == "./workload_o2"
+            && format_self_exe_env_value("workload_o2", TargetOsFamily::WasmFreestanding)
+                == "./workload_o2"
+            && format_self_exe_env_value("workload_o2", TargetOsFamily::OtherUnix)
+                == "./workload_o2",
+        "format_self_exe_env_value OS branches",
+    )?;
+    check(
+        format_peak_rss_cell(ByteSize::ZERO) == "N/A"
+            && format_peak_rss_cell(ByteSize::from_raw(4 * 1024 * 1024)) == "4.0 MiB",
+        "format_peak_rss_cell zero and non-zero branches",
+    )?;
+
+    let BenchmarkCliCommand::Execute(parsed_eq) = parse_benchmark_cli(
+        &cli_vec(&["--tier=enterprise", "--update-mode", "print-only"]),
+        Path::new("/repo"),
+    )?
+    else {
+        return check(false, "expected Execute for --tier=enterprise");
+    };
+    let BenchmarkCliCommand::Execute(parsed_sp) = parse_benchmark_cli(
+        &cli_vec(&["--tier", "standard", "--update-mode", "print-only"]),
+        Path::new("/repo"),
+    )?
+    else {
+        return check(false, "expected Execute for --tier standard");
+    };
+    check(
+        parsed_eq.tier == BenchmarkSuiteTier::Enterprise
+            && parsed_sp.tier == BenchmarkSuiteTier::Standard
+            && parse_benchmark_cli(&cli_vec(&["--tier=invalid"]), Path::new("/repo")).is_err(),
+        "CLI --tier flag parsing",
+    )?;
+
+    exercise_enterprise_materialize_faults(small_loc)?;
+    exercise_enterprise_suite_runner_and_markdown()
+}
+
+/// Verifies `materialize_enterprise_suite` happy paths and per-file I/O error propagation.
+///
+/// # Arguments
+///
+/// * `small_loc` - Compact validated [`EnterpriseLocTarget`] used for fast virtual materialization.
+fn exercise_enterprise_materialize_faults(small_loc: EnterpriseLocTarget) -> Result<()> {
+    let vfs = InMemoryBenchmarkFs::default();
+    let mat_a = materialize_enterprise_suite(Path::new("/work/ent_a"), small_loc, &vfs)?;
+    let mat_b = materialize_enterprise_suite(
+        Path::new("/work/ent_b"),
+        EnterpriseLocTarget::DEFAULT_250K,
+        &vfs,
+    )?;
+    assert_value_traits(&mat_a, &mat_b)?;
+
+    vfs.inject_fault(Path::new("/fail_ent"));
+    check(
+        materialize_enterprise_suite(Path::new("/fail_ent"), small_loc, &vfs).is_err(),
+        "materialize_enterprise_suite create_dir_all error",
+    )?;
+    for fail_file in [
+        "/work/fail_f/ent_leaf.cpy",
+        "/work/fail_f/stress_01_250k_loc_copybook_batch.cob",
+        "/work/fail_f/stress_02_multiprocess_isam_wal.cob",
+        "/work/fail_f/stress_03_external_sort_spill.cob",
+    ] {
+        let f_vfs = InMemoryBenchmarkFs::default();
+        f_vfs.inject_write_fault(Path::new(fail_file));
+        check(
+            materialize_enterprise_suite(Path::new("/work/fail_f"), small_loc, &f_vfs).is_err(),
+            "materialize_enterprise_suite write_bytes error",
+        )?;
+    }
+    Ok(())
+}
+
+/// Executes `run_benchmark_suite` under `--tier=enterprise` across all 3 stress workloads (measured + unavailable oracles) and companion write faults.
+fn exercise_enterprise_suite_runner_and_markdown() -> Result<()> {
+    let vfs = InMemoryBenchmarkFs::default();
+    for bin_name in ["coblang", "cobc", "gcobol", "hyperfine"] {
+        vfs.add_executable(&format!("/bin/{bin_name}"));
+    }
+    for stem in [STRESS_01_STEM, STRESS_02_STEM, STRESS_03_STEM] {
+        for (sub, exe, c_json, r_json) in [
+            (
+                CoblangOptSlot::O2.sandbox_subdir_name(),
+                CoblangOptSlot::O2.exe_name(),
+                CoblangOptSlot::O2.compile_json_name(),
+                CoblangOptSlot::O2.run_json_name(),
+            ),
+            (
+                CoblangOptSlot::O3.sandbox_subdir_name(),
+                CoblangOptSlot::O3.exe_name(),
+                CoblangOptSlot::O3.compile_json_name(),
+                CoblangOptSlot::O3.run_json_name(),
+            ),
+            (
+                GnuOracleKind::Cobc.sandbox_subdir_name(),
+                GnuOracleKind::Cobc.exe_name(),
+                GnuOracleKind::Cobc.compile_json_name(),
+                GnuOracleKind::Cobc.run_json_name(),
+            ),
+            (
+                GnuOracleKind::Gcobol.sandbox_subdir_name(),
+                GnuOracleKind::Gcobol.exe_name(),
+                GnuOracleKind::Gcobol.compile_json_name(),
+                GnuOracleKind::Gcobol.run_json_name(),
+            ),
+        ] {
+            let slot_dir = PathBuf::from(format!("/work/{stem}/{sub}"));
+            vfs.put_file(&slot_dir.join(exe), b"ELF");
+            vfs.put_file(&slot_dir.join(c_json), SAMPLE_HF_V2_JSON);
+            vfs.put_file(&slot_dir.join(r_json), SAMPLE_HF_V2_JSON);
+        }
+    }
+
+    let mut args = sample_bench_args()?;
+    args.tier = BenchmarkSuiteTier::Enterprise;
+    args.suite_filter = None;
+    args.json_out = None;
+    args.update_mode = TableUpdateMode::PrintOnly;
+    args.cobc_mode = CompilerAvailabilityMode::Required;
+    args.gcobol_mode = CompilerAvailabilityMode::Disabled;
+
+    let env = ToolSearchEnv::from_raw_parts(None, Some(OsStr::new("/bin")), Vec::new());
+    let runner = RecordedProcessRunner::new();
+    runner.push_ok(b"coblang 0.0.2 [MLIR/LLVM 20]\n");
+    runner.push_ok(b"hyperfine 1.19.0\n");
+    runner.push_ok(b"cobc (GnuCOBOL) 3.2.0\n");
+    for _ in 0..3 {
+        for _ in 0..3 {
+            runner.push_ok(b"");
+            runner.push_ok(b"STRESS_OK\n");
+        }
+        for _ in 0..6 {
+            runner.push_ok(b"");
+        }
+    }
+    let report = run_benchmark_suite(&args, &env, &vfs, &runner)?;
+    check(
+        report.rows.len() == 3
+            && report
+                .rendered_table
+                .contains("Enterprise Stress Telemetry (`--tier=enterprise`)")
+            && report.rendered_table.contains("LOC/s"),
+        "enterprise suite report contains all 3 stress rows and LOC/s",
+    )?;
+
+    // Also cover `gcobol` Measured + `cobc` Unavailable branch in `render_enterprise_telemetry_markdown`.
+    let mut swapped_rows = report.rows.clone();
+    for r in &mut swapped_rows {
+        core::mem::swap(&mut r.cobc, &mut r.gcobol);
+    }
+    let alt_md = render_enterprise_telemetry_markdown(
+        &swapped_rows,
+        250_000,
+        "cobc disabled",
+        "gcobol 15.1.0",
+    );
+    check(
+        alt_md.contains("N/A (disabled)"),
+        "enterprise markdown covers cobc unavailable + gcobol measured",
+    )?;
+
+    // Cover companion file write error inside `stage_slot_sandbox`.
+    let fail_comp_vfs = InMemoryBenchmarkFs::default();
+    for bin_name in ["coblang", "hyperfine"] {
+        fail_comp_vfs.add_executable(&format!("/bin/{bin_name}"));
+    }
+    fail_comp_vfs.inject_write_fault(Path::new(
+        "/work/stress_01_250k_loc_copybook_batch/slot_coblang_o2/ent_leaf.cpy",
+    ));
+    let mut fail_args = args;
+    fail_args.cobc_mode = CompilerAvailabilityMode::Disabled;
+    fail_args.suite_filter = Some(String::from("stress_01"));
+    let fail_runner = RecordedProcessRunner::new();
+    fail_runner.push_ok(b"coblang 0.0.2 [MLIR/LLVM 20]\n");
+    fail_runner.push_ok(b"hyperfine 1.19.0\n");
+    check(
+        run_benchmark_suite(&fail_args, &env, &fail_comp_vfs, &fail_runner).is_err(),
+        "companion copybook staging write error propagated",
     )
 }

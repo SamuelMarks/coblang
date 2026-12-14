@@ -231,3 +231,63 @@ END PROGRAM OO-DRIVER.
     assert!(w_llvm.to_mlir_text().contains("coblang_rt_m20_oo_invoke"));
     Ok(())
 }
+
+/// Verifies `SPECIAL-NAMES. XML-SCHEMA` and `XML PARSE ... WITH ENCODING ... VALIDATING WITH [FILE]`
+/// lower all validation source modes into `@coblang_rt_xml_parse_validated`.
+#[test]
+fn m20_xml_parse_validating_and_encoding_lower_to_llvm_mlir() -> Result<()> {
+    let src = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. XML-VAL-DEMO.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+SPECIAL-NAMES.
+    XML-SCHEMA ORDER-XSD IS "schemas/order.xsd".
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 XML-DOC    PIC X(64) VALUE "<order/>".
+01 XSD-BUF    PIC X(128) VALUE "<xs:schema/>".
+01 XSD-PATH   PIC X(64) VALUE "schemas/dynamic.xsd".
+PROCEDURE DIVISION.
+MAIN-PARA.
+    XML PARSE XML-DOC WITH ENCODING 1140 VALIDATING WITH XSD-BUF
+        PROCESSING PROCEDURE HANDLE-EV
+    END-XML.
+    XML PARSE XML-DOC VALIDATING WITH ORDER-XSD
+        PROCESSING PROCEDURE HANDLE-EV
+    END-XML.
+    XML PARSE XML-DOC VALIDATING WITH FILE XSD-PATH
+        PROCESSING PROCEDURE HANDLE-EV
+    END-XML.
+    XML PARSE XML-DOC WITH ENCODING 1208
+        PROCESSING PROCEDURE HANDLE-EV
+    END-XML.
+    STOP RUN.
+HANDLE-EV.
+    CONTINUE.
+"#;
+    let (sm, interner, mut hir) = compile_free_to_hir(src, Dialect::Cobol2023)?;
+    if let Some(p0) = hir.0.programs.first_mut() {
+        for proc_def in &mut p0.procedures {
+            for st in &mut proc_def.statements {
+                if let coblang_hir::HirStmt::M20(m20) = st
+                    && let coblang_hir::HirM20Stmt::XmlParse(xp) = m20.as_mut()
+                    && xp.validating_schema.is_none()
+                {
+                    xp.stream_mode = coblang_hir::HirXmlStreamMode::Compat;
+                }
+            }
+        }
+    }
+    let ctx = CobolMlirContext::new();
+    let cobol_mod = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
+    let llvm_mod = lower_cobol_to_llvm_mlir(
+        &ctx,
+        &cobol_mod,
+        OptimizationLevel::O1,
+        MainEntryMode::EmitMain,
+    )?;
+    let ir = llvm_mod.to_mlir_text();
+    assert!(ir.contains("coblang_rt_xml_parse_validated"));
+    Ok(())
+}

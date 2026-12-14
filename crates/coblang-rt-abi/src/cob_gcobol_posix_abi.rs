@@ -1240,16 +1240,32 @@ unsafe extern "C" {
     fn waitpid(pid: c_int, stat_loc: *mut c_int, options: c_int) -> c_int;
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(target_os = "wasi")]
+#[expect(
+    unsafe_code,
+    reason = "Audited `wasi-libc` C-runtime `errno` and `stdio` declarations."
+)]
+unsafe extern "C" {
+    /// Returns the `wasi-libc` thread-local `errno` pointer.
+    fn __errno_location() -> *mut i32;
+    /// `wasi-libc` standard input `FILE *` pointer.
+    static mut stdin: *mut c_void;
+    /// `wasi-libc` standard output `FILE *` pointer.
+    static mut stdout: *mut c_void;
+    /// `wasi-libc` standard error `FILE *` pointer.
+    static mut stderr: *mut c_void;
+}
+
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
 thread_local! {
-    /// Thread-local virtual `errno` slot used on WebAssembly targets.
+    /// Thread-local virtual `errno` slot used on freestanding WebAssembly targets.
     static WASM_THREAD_ERRNO: core::cell::UnsafeCell<i32> = const { core::cell::UnsafeCell::new(0) };
 }
 
 /// Returns the current thread's C runtime `errno` pointer (`int *`).
 #[must_use]
 pub fn hosted_errno_ptr() -> *mut i32 {
-    #[cfg(any(unix, windows))]
+    #[cfg(any(unix, windows, target_os = "wasi"))]
     #[expect(
         unsafe_code,
         reason = "Queries thread-local `errno` slot from system `libc`."
@@ -1260,7 +1276,7 @@ pub fn hosted_errno_ptr() -> *mut i32 {
         {
             __error()
         }
-        #[cfg(all(unix, not(target_os = "macos")))]
+        #[cfg(any(all(unix, not(target_os = "macos")), target_os = "wasi"))]
         {
             __errno_location()
         }
@@ -1269,7 +1285,7 @@ pub fn hosted_errno_ptr() -> *mut i32 {
             _errno()
         }
     }
-    #[cfg(target_family = "wasm")]
+    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
     {
         WASM_THREAD_ERRNO.with(core::cell::UnsafeCell::get)
     }
@@ -1293,7 +1309,7 @@ pub enum HostedStdioKind {
 /// * `kind` - Which standard stream to query.
 #[must_use]
 pub fn hosted_stdio_ptr(kind: HostedStdioKind) -> *mut c_void {
-    #[cfg(any(unix, windows))]
+    #[cfg(any(unix, windows, target_os = "wasi"))]
     #[expect(
         unsafe_code,
         reason = "Reads standard C runtime `FILE *` stream globals."
@@ -1308,7 +1324,7 @@ pub fn hosted_stdio_ptr(kind: HostedStdioKind) -> *mut c_void {
                 HostedStdioKind::Stderr => __stderrp,
             }
         }
-        #[cfg(all(unix, not(target_os = "macos")))]
+        #[cfg(any(all(unix, not(target_os = "macos")), target_os = "wasi"))]
         {
             match kind {
                 HostedStdioKind::Stdin => stdin,
@@ -1326,9 +1342,9 @@ pub fn hosted_stdio_ptr(kind: HostedStdioKind) -> *mut c_void {
             __acrt_iob_func(ix)
         }
     }
-    #[cfg(target_family = "wasm")]
+    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
     {
-        /// Static sentinel tokens representing `stdin`, `stdout`, and `stderr` handles on WASM.
+        /// Static sentinel tokens representing `stdin`, `stdout`, and `stderr` handles on freestanding WASM.
         static WASM_STDIO_TOKENS: [u8; 3] = [0, 1, 2];
         let idx: usize = match kind {
             HostedStdioKind::Stdin => 0,
@@ -1340,6 +1356,83 @@ pub fn hosted_stdio_ptr(kind: HostedStdioKind) -> *mut c_void {
             .map_or(core::ptr::null_mut(), |p| {
                 core::ptr::from_ref(p).cast_mut().cast::<c_void>()
             })
+    }
+}
+
+/// Parses a POSIX `TZ` specification (`std[+/-]hh[:mm[:ss]][dst]`) into `(std_name, dst_name, timezone_secs, daylight)`.
+///
+/// # Arguments
+///
+/// * `raw_tz` - Raw `TZ` environment variable string (leading `:` stripped if present).
+#[must_use]
+pub fn parse_posix_tz_spec(raw_tz: &str) -> (String, String, isize, i32) {
+    let s = raw_tz.trim().strip_prefix(':').unwrap_or(raw_tz.trim());
+    if s.is_empty() {
+        return (String::from("UTC"), String::from("UTC"), 0, 0);
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0_usize;
+    let std_name = if bytes.first() == Some(&b'<') {
+        i = 1;
+        while bytes.get(i).is_some_and(|&c| c != b'>') {
+            i += 1;
+        }
+        let name = s.get(1..i).unwrap_or("UTC");
+        if bytes.get(i) == Some(&b'>') {
+            i += 1;
+        }
+        name
+    } else {
+        while bytes
+            .get(i)
+            .is_some_and(|&c| !c.is_ascii_digit() && c != b'+' && c != b'-' && c != b',')
+        {
+            i += 1;
+        }
+        s.get(..i).unwrap_or("UTC")
+    };
+    if std_name.is_empty() {
+        return (String::from("UTC"), String::from("UTC"), 0, 0);
+    }
+    let mut sign: isize = 1;
+    if bytes.get(i) == Some(&b'-') {
+        sign = -1;
+        i += 1;
+    } else if bytes.get(i) == Some(&b'+') {
+        i += 1;
+    }
+    let mut parts = [0_isize; 3];
+    for (p_idx, slot) in parts.iter_mut().enumerate() {
+        if p_idx > 0 {
+            if bytes.get(i) == Some(&b':') {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        let start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i > start {
+            *slot = s.get(start..i).and_then(|d| d.parse().ok()).unwrap_or(0);
+        }
+    }
+    let [hh, mm, ss] = parts;
+    let tz_secs = sign.saturating_mul(hh * 3600 + mm * 60 + ss);
+    let rem = s.get(i..).unwrap_or("");
+    let dst_raw = if let Some(rest) = rem.strip_prefix('<') {
+        rest.split('>').next().unwrap_or("")
+    } else {
+        let end = rem
+            .find(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | ','))
+            .unwrap_or(rem.len());
+        rem.get(..end).unwrap_or("")
+    };
+    if dst_raw.is_empty() {
+        (String::from(std_name), String::from(std_name), tz_secs, 0)
+    } else {
+        (String::from(std_name), String::from(dst_raw), tz_secs, 1)
     }
 }
 
@@ -1370,15 +1463,43 @@ pub fn hosted_tz_globals() -> (*mut *mut c_char, isize, i32) {
     }
     #[cfg(target_family = "wasm")]
     {
+        use std::cell::{RefCell, UnsafeCell};
+        use std::ffi::CString;
         thread_local! {
-            /// Thread-local 2-element `tzname` pointer pair (`["UTC", "UTC"]`) on WebAssembly.
-            static WASM_TZNAME: core::cell::UnsafeCell<[*mut c_char; 2]> = const {
+            /// Thread-local pinned `CString` storage for `[std_name, dst_name]` on WebAssembly.
+            static WASM_TZ_STRS: RefCell<(CString, CString)> = RefCell::new((
+                CString::from(c"UTC"),
+                CString::from(c"UTC"),
+            ));
+            /// Thread-local 2-element `tzname` pointer pair on WebAssembly.
+            static WASM_TZNAME: UnsafeCell<[*mut c_char; 2]> = const {
                 let utc = c"UTC".as_ptr().cast_mut();
-                core::cell::UnsafeCell::new([utc, utc])
+                UnsafeCell::new([utc, utc])
             };
         }
-        let ptr = WASM_TZNAME.with(|slot| slot.get().cast::<*mut c_char>());
-        (ptr, 0, 0)
+        let raw_tz = crate::with_global_runtime(|rt| rt.lookup_env("TZ"))
+            .or_else(|| std::env::var("TZ").ok())
+            .unwrap_or_default();
+        let (std_s, dst_s, tz_sec, dst_flag) = parse_posix_tz_spec(&raw_tz);
+        let ptr = WASM_TZ_STRS.with(|strs| {
+            let mut guard = strs.borrow_mut();
+            guard.0 = CString::new(std_s).unwrap_or_else(|_| CString::from(c"UTC"));
+            guard.1 = CString::new(dst_s).unwrap_or_else(|_| CString::from(c"UTC"));
+            let p0 = guard.0.as_ptr().cast_mut();
+            let p1 = guard.1.as_ptr().cast_mut();
+            WASM_TZNAME.with(|slot| {
+                #[expect(
+                    unsafe_code,
+                    reason = "Updates thread-local `tzname` 2-pointer array from pinned thread-local `CString`s."
+                )]
+                // SAFETY: Single-threaded access to thread-local `WASM_TZNAME`.
+                unsafe {
+                    *slot.get() = [p0, p1];
+                }
+                slot.get().cast::<*mut c_char>()
+            })
+        });
+        (ptr, tz_sec, dst_flag)
     }
 }
 

@@ -29,6 +29,8 @@ use std::process::ExitCode;
 pub mod cli;
 /// Strongly-typed benchmark domain newtypes, compiler slot enums, and telemetry records.
 pub mod domain;
+/// Enterprise-scale (`250k`-LOC copybook, 4-process `ISAM` WAL, external `SORT` spill) stress suite (`--tier=enterprise`).
+pub mod enterprise;
 /// Pure-Rust RFC 1952 `gzip` (`DEFLATE` fixed-Huffman LZ77) `.wasm.gz` size measurement engine.
 pub mod gzip_size;
 /// Exact-integer `hyperfine --export-json` v1/v2 parser built atop `coblang-xml-json`.

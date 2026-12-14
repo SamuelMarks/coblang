@@ -197,6 +197,7 @@ fn mk_file_connector(
         primary_key_segments: Vec::new(),
         alternate_keys: Vec::new(),
         lock_mode: HirFileLockMode::Default,
+        lock_batch_hint: coblang_common::FileLockBatchHint::None,
         sharing_mode: None,
         padding_byte: b' ',
         print_mode: HirPrintAdvancingMode::RawBinary,
@@ -1313,4 +1314,537 @@ fn gap11_lower_m12_and_m13_remaining_paths() -> Result<()> {
         let _ = lower_hir_to_cobol_mlir(&ctx, &hir_mod, &sm, &interner)?;
     }
     Ok(())
+}
+
+/// Verifies 32-bit `ILP32` (`PointerByteWidth::Bytes4`) lowering of `CALL ... USING file-name` (`CobField` + `CobFile` + `CobX91FileBridge`).
+#[test]
+fn phase_g7_ilp32_fd_bridge_and_cob_field_lowering() -> Result<()> {
+    let src = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. FD32TEST.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT MY-FILE ASSIGN TO "fd32.dat"
+        ORGANIZATION IS LINE SEQUENTIAL.
+DATA DIVISION.
+FILE SECTION.
+FD MY-FILE.
+01 MY-REC PIC X(16).
+PROCEDURE DIVISION.
+    CALL "c_inspect_file" USING MY-FILE.
+    GOBACK.
+"#;
+    let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+    let resolver = InMemoryCopybookResolver::new();
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &dcfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let mut sm = SourceMap::new();
+    let mut interner = SymbolInterner::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 100);
+    let unit =
+        preprocess_source_file("fd32.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
+    let grp = parse_preprocessed_unit(&unit, &dcfg, &mut interner, &mut sink)?;
+    let mut hir = lower_compilation_group(&grp, &dcfg, &mut interner, &mut sink)?;
+    assert_eq!(sink.error_count(), 0);
+    hir.0.pointer_width = coblang_common::PointerByteWidth::Bytes4;
+
+    let ctx = CobolMlirContext::new();
+    let cob = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
+    let llvm = coblang_mlir::lower_cobol_to_llvm_mlir_for_target(
+        &ctx,
+        &cob,
+        OptimizationLevel::O0,
+        MainEntryMode::EmitMain,
+        Some("wasm32-wasip1"),
+    )?;
+    let cob_txt = cob.to_mlir_text();
+    let ir_txt = llvm.to_mlir_text();
+    assert!(ir_txt.contains("coblang_rt_call_invoke"));
+    assert!(
+        cob_txt.contains("arith.trunci") && ir_txt.contains("llvm.trunc"),
+        "expected ILP32 CobFile+CobX91FileBridge alloca and i32 truncations"
+    );
+    Ok(())
+}
+
+/// Verifies Phase G8 `FastDecimalLoweringPolicy` threshold predicates across `-O2`, `-O3`, and `-Oz`.
+#[test]
+fn phase_g8_fast_decimal_lowering_policy_thresholds() -> Result<()> {
+    use coblang_common::DecimalOutlineDigitThreshold;
+    use coblang_mlir::FastDecimalLoweringPolicy;
+
+    let pol_o2 = FastDecimalLoweringPolicy::default();
+    assert_eq!(pol_o2.opt_level, OptimizationLevel::O2);
+    assert!(pol_o2.should_outline_digits(19));
+    assert!(!pol_o2.should_outline_digits(18));
+    assert!(pol_o2.should_outline_codec_digits(8));
+    assert!(!pol_o2.should_outline_codec_digits(7));
+    assert!(pol_o2.mark_helpers_noinline());
+
+    let pol_o3 = FastDecimalLoweringPolicy::for_opt_level(OptimizationLevel::O3);
+    assert!(!pol_o3.should_outline_digits(37));
+    assert!(!pol_o3.should_outline_codec_digits(37));
+    assert!(!pol_o3.mark_helpers_noinline());
+
+    let pol_custom = FastDecimalLoweringPolicy::with_threshold(
+        OptimizationLevel::Oz,
+        DecimalOutlineDigitThreshold::try_new(5)?,
+    );
+    assert!(pol_custom.should_outline_codec_digits(5));
+    assert!(!pol_custom.should_outline_codec_digits(4));
+    Ok(())
+}
+
+/// Shared COBOL fixture exercising Phase G8 wide decimal outlining, `PERFORM ... THRU`, and SIMD `PIC` editing.
+const PHASE_G8_COBOL_SRC: &str = r"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. G8TEST.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-BCD-S   PIC S9(23)V9(8) COMP-3 VALUE -123456789012345.12500000.
+01 WS-BCD-U   PIC 9(23)V9(8) COMP-3 VALUE 3.00000000.
+01 WS-BCD-C6  PIC 9(24) COMP-6 VALUE 42.
+01 WS-UZ      PIC 9(22) VALUE 100.
+01 WS-ZL      PIC S9(20)V99 SIGN LEADING VALUE +50.25.
+01 WS-ZT      PIC S9(20)V99 SIGN TRAILING VALUE -10.50.
+01 WS-ZSL     PIC S9(20)V99 SIGN LEADING SEPARATE VALUE +12.75.
+01 WS-ZST     PIC S9(20)V99 SIGN TRAILING SEPARATE VALUE -4.25.
+01 WS-AMT     PIC S9(7)V99 COMP-3 VALUE -12345.67.
+01 WS-AMT-U   PIC 9(5) COMP-3 VALUE 123.
+01 WS-ED-CUR  PIC $$$,$$$,$$9.99CR.
+01 WS-ED-Z    PIC ZZZ,ZZZ,ZZ9.99-.
+01 WS-ED-AST  PIC ***,**9.99DB.
+01 WS-ED-FP   PIC +++,++9.99.
+01 WS-ED-FM   PIC ---,--9.99.
+01 WS-ED-INS  PIC $99B99/990.99+.
+01 WS-ED-IMP  PIC $$$$V99.
+PROCEDURE DIVISION.
+MAIN-ENTRY.
+    PERFORM STEP-A THRU STEP-B.
+    DIVIDE WS-BCD-S BY WS-BCD-U GIVING WS-BCD-S ROUNDED MODE IS NEAREST-EVEN.
+    COMPUTE WS-BCD-U ROUNDED MODE IS TOWARD-GREATER = WS-BCD-U * 0.125.
+    COMPUTE WS-ZL ROUNDED MODE IS TOWARD-LESSER = WS-ZT * 0.25.
+    COMPUTE WS-ZSL ROUNDED MODE IS NEAREST-TOWARD-ZERO = WS-ZST * 0.5.
+    COMPUTE WS-ZST ROUNDED MODE IS AWAY-FROM-ZERO = WS-ZL * 0.5.
+    COMPUTE WS-ZT ROUNDED MODE IS PROHIBITED = WS-ZSL * 0.5.
+    MOVE WS-BCD-C6 TO WS-UZ.
+    MOVE WS-UZ TO WS-BCD-C6.
+    MOVE WS-AMT TO WS-ED-CUR.
+    MOVE WS-AMT TO WS-ED-Z.
+    MOVE WS-AMT TO WS-ED-AST.
+    MOVE WS-AMT TO WS-ED-FP.
+    MOVE WS-AMT TO WS-ED-FM.
+    MOVE WS-AMT-U TO WS-ED-INS.
+    MOVE 12345.6789 TO WS-ED-IMP.
+    MOVE 12 TO WS-ED-CUR.
+    GOBACK.
+STEP-A.
+    ADD 1 TO WS-AMT-U.
+STEP-B.
+    ADD 2 TO WS-AMT-U.
+";
+
+/// Verifies Phase G8 `-O2` module-outlined wide-decimal helpers vs `-O3` inline WASM `simd128` lowering.
+#[test]
+fn phase_g8_decimal_outlining_promoted_perform_thru_and_simd_edit() -> Result<()> {
+    use coblang_common::PointerByteWidth;
+    use coblang_mlir::{FastDecimalLoweringPolicy, lower_hir_to_cobol_mlir_with_policy};
+    use coblang_pp::{
+        DebugLinePolicy, InMemoryCopybookResolver, PreprocessConfig, preprocess_source_file,
+    };
+    use coblang_sema::lower_compilation_group;
+    use coblang_syntax::parse_preprocessed_unit;
+
+    let pol_o2 = FastDecimalLoweringPolicy::default();
+    let pol_o3 = FastDecimalLoweringPolicy::for_opt_level(OptimizationLevel::O3);
+    let src = PHASE_G8_COBOL_SRC;
+
+    let dcfg = DialectConfig::for_dialect(Dialect::Gnu);
+    let resolver = InMemoryCopybookResolver::new();
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &dcfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let mut sm = SourceMap::new();
+    let mut interner = SymbolInterner::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 100);
+    let unit = preprocess_source_file("g8.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
+    let grp = parse_preprocessed_unit(&unit, &dcfg, &mut interner, &mut sink)?;
+    let mut hir = lower_compilation_group(&grp, &dcfg, &mut interner, &mut sink)?;
+    assert_eq!(sink.error_count(), 0);
+
+    for sign_conv in [
+        HirSignConvention::AsciiGnu,
+        HirSignConvention::EbcdicOverpunch,
+        HirSignConvention::MicroFocus,
+        HirSignConvention::EbcdicNative,
+    ] {
+        if let Some(p0) = hir.0.programs.first_mut() {
+            p0.formatting.sign_convention = sign_conv;
+        }
+        hir.0.pointer_width = PointerByteWidth::Bytes8;
+        let ctx = CobolMlirContext::new();
+        let cob_o2 = lower_hir_to_cobol_mlir_with_policy(&ctx, &hir, &sm, &interner, pol_o2)?;
+        let cob_o2_txt = cob_o2.to_mlir_text();
+        assert!(cob_o2_txt.contains("__cobol_dec_unpack_bcd_"));
+        assert!(cob_o2_txt.contains("__cobol_dec_pack_bcd_"));
+        assert!(cob_o2_txt.contains("__cobol_dec_unpack_zoned_"));
+        assert!(cob_o2_txt.contains("__cobol_dec_pack_zoned_"));
+        assert!(cob_o2_txt.contains("__cobol_dec_topdiv_i256_"));
+        let llvm_o2 = coblang_mlir::lower_cobol_to_llvm_mlir_for_target(
+            &ctx,
+            &cob_o2,
+            OptimizationLevel::O2,
+            MainEntryMode::EmitMain,
+            None,
+        )?;
+        assert!(llvm_o2.to_mlir_text().contains("__cobol_dec_"));
+    }
+
+    if let Some(p0) = hir.0.programs.first_mut() {
+        p0.formatting.sign_convention = HirSignConvention::AsciiGnu;
+    }
+    hir.0.pointer_width = PointerByteWidth::Bytes4;
+    let ctx = CobolMlirContext::new();
+    let cob_o3 = lower_hir_to_cobol_mlir_with_policy(&ctx, &hir, &sm, &interner, pol_o3)?;
+    assert!(!cob_o3.to_mlir_text().contains("__cobol_dec_"));
+    let llvm_wasi = coblang_mlir::lower_cobol_to_llvm_mlir_for_target(
+        &ctx,
+        &cob_o3,
+        OptimizationLevel::O3,
+        MainEntryMode::EmitMain,
+        Some("wasm32-wasip1"),
+    )?;
+    assert!(llvm_wasi.to_mlir_text().contains("vector<16xi8>"));
+    Ok(())
+}
+
+/// Compiles free-format COBOL `src` under `dialect` into `(SourceMap, SymbolInterner, ResolvedHirModule)`.
+///
+/// # Arguments
+///
+/// * `src` - Free-format COBOL source text.
+/// * `dialect` - Target [`Dialect`].
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if preprocessing, parsing, or semantic lowering fails.
+fn compile_free_hir(
+    src: &str,
+    dialect: Dialect,
+) -> Result<(SourceMap, SymbolInterner, ResolvedHirModule)> {
+    let mut dcfg = DialectConfig::for_dialect(dialect);
+    dcfg.max_pic_digits = 38;
+    let resolver = InMemoryCopybookResolver::new();
+    let pp_cfg = PreprocessConfig {
+        initial_format: SourceFormat::Free,
+        dialect_config: &dcfg,
+        debug_policy: DebugLinePolicy::StripDebugLines,
+        initial_defines: &[],
+        copybook_resolver: &resolver,
+    };
+    let mut sm = SourceMap::new();
+    let mut interner = SymbolInterner::new();
+    let mut sink = DiagnosticSink::new(WarningPolicy::new(), 100);
+    let unit = preprocess_source_file("gap.cob", Path::new("."), src, &pp_cfg, &mut sm, &mut sink)?;
+    let grp = parse_preprocessed_unit(&unit, &dcfg, &mut interner, &mut sink)?;
+    let hir = lower_compilation_group(&grp, &dcfg, &mut interner, &mut sink)?;
+    assert_eq!(
+        sink.error_count(),
+        0,
+        "diagnostics: {:?}",
+        sink.diagnostics()
+    );
+    Ok((sm, interner, hir))
+}
+
+/// Verifies 64-bit `LP64` `CALL ... USING file-name` across `Sequential`, `Relative` (`Random`),
+/// `Indexed` (`Dynamic`), and out-of-range synthetic `__COBLANG_FD_ARG__` descriptors.
+#[test]
+fn phase_g7_lp64_fd_bridge_orgs_and_missing_fc_coverage() -> Result<()> {
+    let src = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. FD64TEST.
+ENVIRONMENT DIVISION.
+INPUT-OUTPUT SECTION.
+FILE-CONTROL.
+    SELECT F-SEQ ASSIGN TO "seq.dat"
+        ORGANIZATION IS SEQUENTIAL.
+    SELECT F-REL ASSIGN TO "rel.dat"
+        ORGANIZATION IS RELATIVE
+        ACCESS MODE IS RANDOM
+        RELATIVE KEY IS WS-RK.
+    SELECT F-IDX ASSIGN TO "idx.dat"
+        ORGANIZATION IS INDEXED
+        ACCESS MODE IS DYNAMIC
+        RECORD KEY IS IR-K.
+DATA DIVISION.
+FILE SECTION.
+FD F-SEQ.
+01 SEQ-REC PIC X(8).
+FD F-REL.
+01 REL-REC PIC X(8).
+FD F-IDX.
+01 IDX-REC.
+   05 IR-K PIC X(4).
+   05 IR-V PIC X(4).
+WORKING-STORAGE SECTION.
+01 WS-RK PIC 9(4) VALUE 1.
+PROCEDURE DIVISION.
+    CALL "c_inspect_files" USING F-SEQ F-REL F-IDX
+        BY CONTENT X"5F5F434F424C414E475F46445F4152475F5F00FF030000".
+    GOBACK.
+"#;
+    let (sm, interner, mut hir) = compile_free_hir(src, Dialect::Gnu)?;
+    hir.0.pointer_width = coblang_common::PointerByteWidth::Bytes8;
+    let ctx = CobolMlirContext::new();
+    let cob = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
+    let llvm =
+        lower_cobol_to_llvm_mlir(&ctx, &cob, OptimizationLevel::O0, MainEntryMode::EmitMain)?;
+    assert!(llvm.to_mlir_text().contains("coblang_rt_call_invoke"));
+    Ok(())
+}
+
+/// Free-format COBOL fixture exercising variable-length UDF `RETURNING`, `ANY LENGTH`, and group `ref-mod`.
+const UDF_ODO_AND_REFMOD_COBOL: &str = r#"
+IDENTIFICATION DIVISION.
+FUNCTION-ID. ODO-UDF.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-CNT PIC 99 VALUE 3.
+LINKAGE SECTION.
+01 LNK-ANY PIC X ANY LENGTH.
+01 LNK-RET.
+   05 R-HDR PIC XX.
+   05 R-CHR PIC X OCCURS 1 TO 6 DEPENDING ON WS-CNT.
+PROCEDURE DIVISION USING LNK-ANY RETURNING LNK-RET.
+    MOVE "OK" TO R-HDR.
+    GOBACK.
+END FUNCTION ODO-UDF.
+
+IDENTIFICATION DIVISION.
+FUNCTION-ID. ZERO-UDF.
+DATA DIVISION.
+LINKAGE SECTION.
+01 Z-IN  PIC X.
+01 Z-RET PIC X.
+PROCEDURE DIVISION USING Z-IN RETURNING Z-RET.
+    MOVE Z-IN TO Z-RET.
+    GOBACK.
+END FUNCTION ZERO-UDF.
+
+IDENTIFICATION DIVISION.
+PROGRAM-ID. UDF-HOST.
+ENVIRONMENT DIVISION.
+CONFIGURATION SECTION.
+REPOSITORY.
+    FUNCTION ODO-UDF
+    FUNCTION ZERO-UDF
+    FUNCTION ALL INTRINSIC.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-IDX PIC 9 VALUE 2.
+01 WS-OUTER.
+   05 WS-MID.
+      10 WS-SUB PIC X(4) VALUE "ABCD".
+   05 WS-TAIL PIC X(8) VALUE "EFGHIJKL".
+PROCEDURE DIVISION.
+    DISPLAY FUNCTION UPPER-CASE("abc").
+    DISPLAY FUNCTION CURRENT-DATE.
+    DISPLAY ODO-UDF("hello").
+    DISPLAY ZERO-UDF("x").
+    DISPLAY WS-SUB(WS-IDX:WS-IDX).
+    GOBACK.
+END PROGRAM UDF-HOST.
+"#;
+
+/// Covers variable-length UDF `RETURNING` (`HasDynamicOdo` and `0`-byte), `ANY LENGTH` UDF parameters,
+/// EBCDIC `DISPLAY FUNCTION`, and `__COBLANG_REFMOD_GROUP_BOUNDS` root-group extent calculation.
+#[test]
+fn gap11_udf_dynamic_odo_any_length_and_ebcdic_display_coverage() -> Result<()> {
+    let (sm, mut interner, mut hir) = compile_free_hir(UDF_ODO_AND_REFMOD_COBOL, Dialect::Gnu)?;
+    let marker_sym = interner.intern("__COBLANG_REFMOD_GROUP_BOUNDS")?;
+    let zero_ty = HirType::Alphanumeric {
+        byte_len: 0,
+        justified: JustifiedSpec::Left,
+    };
+    if let Some(z_udf) = hir.0.functions.get_mut(1)
+        && let Some(ret_id) = z_udf.body.returning_item
+        && let Some(di) = z_udf.body.data_items.get_mut(ret_id.as_u32() as usize)
+    {
+        di.ty = zero_ty.clone();
+    }
+    if let Some(host) = hir.0.programs.first_mut() {
+        if let Some(mut marker_it) = host.data_items.first().cloned() {
+            marker_it.id = DataItemId::new(77_777);
+            marker_it.name = Some(marker_sym);
+            marker_it.parent = None;
+            host.data_items.push(marker_it);
+        }
+        for st in &mut host.entry_statements {
+            if let HirStmt::Display { operands, .. } = st {
+                for op in operands {
+                    if let HirExpr::M12Call(fc) = op
+                        && let HirM12Callee::UserDefined { external_name } = fc.callee
+                        && interner
+                            .resolve_original(external_name)
+                            .is_ok_and(|s| s.eq_ignore_ascii_case("ZERO-UDF"))
+                    {
+                        fc.return_ty = zero_ty.clone();
+                    }
+                }
+            }
+        }
+    }
+    for charset in [HirInternalCharset::Ascii, HirInternalCharset::Ebcdic] {
+        for p in &mut hir.0.programs {
+            p.formatting.internal_charset = charset;
+        }
+        let ctx = CobolMlirContext::new();
+        let cob = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
+        let _ =
+            lower_cobol_to_llvm_mlir(&ctx, &cob, OptimizationLevel::O0, MainEntryMode::EmitMain)?;
+    }
+    if let Some(z_udf) = hir.0.functions.get_mut(1) {
+        z_udf.body.returning_item = Some(DataItemId::new(99_999));
+    }
+    let ctx = CobolMlirContext::new();
+    let _ = lower_hir_to_cobol_mlir(&ctx, &hir, &sm, &interner)?;
+    Ok(())
+}
+
+/// Covers big-endian `ALTER` globals & 15-byte fast alpha comparison (`8/4/2/1`-byte chunks),
+/// EBCDIC unsigned zoned `-O2` outlining, and `-O3` SIMD `PIC` edit eligibility & rescale edge branches.
+#[test]
+fn gap11_big_endian_alter_alpha_cmp_and_simd_edit_edge_coverage() -> Result<()> {
+    use coblang_common::TargetEndianness;
+    use coblang_mlir::{FastDecimalLoweringPolicy, lower_hir_to_cobol_mlir_with_policy};
+
+    let src = r#"
+IDENTIFICATION DIVISION.
+PROGRAM-ID. BESIMD.
+DATA DIVISION.
+WORKING-STORAGE SECTION.
+01 WS-X15     PIC X(15) VALUE "ABCDEFGHIJKLMNO".
+01 U-EBC      PIC 9(10) VALUE 123.
+01 SRC-S      PIC S9(5) COMP-3 VALUE -12.
+01 SRC-P      PIC VPPP9(16) COMP-3 VALUE 0.
+01 ED-Z       PIC Z9.
+01 ED-GT18    PIC Z(19)9.99.
+01 ED-BWZ     PIC ZZZ9.99 BLANK WHEN ZERO.
+01 ED-NOHARD  PIC ZZZZ.ZZ.
+01 ED-PRESIGN PIC +$$$9.99.
+01 ED-PREBAD  PIC B$$$9.99.
+01 ED-PH1     PIC $$$99.
+01 ED-PH2     PIC $$$.99.
+01 ED-BUF     PIC X(7).
+01 ED-ALIAS REDEFINES ED-BUF PIC $$$9.99.
+01 ED-FRAC    PIC .999.
+01 ED-INT     PIC ZZZ9.
+PROCEDURE DIVISION.
+P-1.
+    GO TO P-2.
+P-2.
+    ADD 1 TO U-EBC.
+    MOVE SRC-S TO ED-Z ED-GT18 ED-BWZ ED-NOHARD ED-PRESIGN ED-PREBAD.
+    MOVE SRC-S TO ED-PH1 ED-PH2 ED-ALIAS ED-FRAC.
+    MOVE SRC-P TO ED-INT.
+P-3.
+    IF WS-X15 = "ABCDEFGHIJKLMNO"
+        ALTER P-1 TO PROCEED TO P-3
+    END-IF.
+    GOBACK.
+"#;
+    let (sm, interner, mut hir) = compile_free_hir(src, Dialect::Gnu)?;
+    inject_phase1_and_phase2_float_suppress_ops(&mut hir, &interner);
+
+    hir.0.target_endianness = TargetEndianness::Big;
+    let ctx = CobolMlirContext::new();
+    let _ = lower_hir_to_cobol_mlir_with_policy(
+        &ctx,
+        &hir,
+        &sm,
+        &interner,
+        FastDecimalLoweringPolicy::for_opt_level(OptimizationLevel::O3),
+    )?;
+
+    hir.0.target_endianness = TargetEndianness::Little;
+    if let Some(p0) = hir.0.programs.first_mut() {
+        p0.formatting.internal_charset = HirInternalCharset::Ebcdic;
+        p0.formatting.sign_convention = HirSignConvention::EbcdicNative;
+    }
+    let cob_ebc = lower_hir_to_cobol_mlir_with_policy(
+        &ctx,
+        &hir,
+        &sm,
+        &interner,
+        FastDecimalLoweringPolicy::default(),
+    )?;
+    assert!(
+        cob_ebc
+            .to_mlir_text()
+            .contains("__cobol_dec_unpack_zoned_10d_u_ebc")
+    );
+    Ok(())
+}
+
+/// Replaces one post-float `DigitSlot` in `ED-PH1` and `ED-PH2` with `ZeroSuppress` cloned from `ED-Z`
+/// so `is_inline_simd_scatter_eligible` exercises both phase-1 and phase-2 rejection branches.
+///
+/// # Arguments
+///
+/// * `hir` - Mutable [`ResolvedHirModule`] containing `BESIMD`.
+/// * `interner` - [`SymbolInterner`] resolving item names.
+fn inject_phase1_and_phase2_float_suppress_ops(
+    hir: &mut ResolvedHirModule,
+    interner: &SymbolInterner,
+) {
+    let Some(p0) = hir.0.programs.first_mut() else {
+        return;
+    };
+    let z_op_opt = p0.data_items.iter().find_map(|it| {
+        let nm = it.name.and_then(|s| interner.resolve_original(s).ok())?;
+        if nm == "ED-Z"
+            && let HirType::NumericEdited { edit_ops, .. } = &it.ty
+        {
+            return edit_ops.first().copied();
+        }
+        None
+    });
+    let Some(z_op) = z_op_opt else {
+        return;
+    };
+    let mut patched_tys = BTreeMap::new();
+    for it in &mut p0.data_items {
+        let Some(nm) = it.name.and_then(|s| interner.resolve_original(s).ok()) else {
+            continue;
+        };
+        if (nm == "ED-PH1" || nm == "ED-PH2")
+            && let HirType::NumericEdited { edit_ops, .. } = &mut it.ty
+        {
+            let target_idx = if nm == "ED-PH1" { 3 } else { 4 };
+            if let Some(slot) = edit_ops.get_mut(target_idx) {
+                *slot = z_op;
+            }
+            let _ = patched_tys.insert(it.id, it.ty.clone());
+        }
+    }
+    for proc_def in &mut p0.procedures {
+        for st in &mut proc_def.statements {
+            if let HirStmt::Move { dst, .. } = st
+                && let Some(new_ty) = patched_tys.get(&dst.item)
+            {
+                dst.effective_ty = new_ty.clone();
+            }
+        }
+    }
 }

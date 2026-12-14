@@ -2099,6 +2099,8 @@ pub enum RtDispatchTarget {
     M20JsonParse,
     /// `coblang_rt_m20_xml_parse_begin`.
     M20XmlParseBegin,
+    /// `coblang_rt_xml_parse_validated` (`WITH ENCODING` & `VALIDATING WITH` session configuration).
+    M20XmlParseValidated,
     /// `coblang_rt_m20_xml_parse_feed`.
     M20XmlParseFeed,
     /// `coblang_rt_m20_xml_parse_next`.
@@ -2374,6 +2376,7 @@ impl RtDispatchTarget {
             Self::M20JsonGen => "coblang_rt_m20_json_gen",
             Self::M20JsonParse => "coblang_rt_m20_json_parse",
             Self::M20XmlParseBegin => "coblang_rt_m20_xml_parse_begin",
+            Self::M20XmlParseValidated => "coblang_rt_xml_parse_validated",
             Self::M20XmlParseFeed => "coblang_rt_m20_xml_parse_feed",
             Self::M20XmlParseNext => "coblang_rt_m20_xml_parse_next",
             Self::M20XmlParseAfter => "coblang_rt_m20_xml_parse_after",
@@ -2463,6 +2466,7 @@ impl RtDispatchTarget {
             | Self::M20SetNs
             | Self::M20SetCountDst
             | Self::M20PushOdo
+            | Self::M20XmlParseValidated
             | Self::M20XmlParseFeed
             | Self::M20OoRegClass
             | Self::M20OoRegMethod

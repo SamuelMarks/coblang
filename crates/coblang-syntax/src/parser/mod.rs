@@ -1636,9 +1636,13 @@ impl Parser<'_> {
                 self.advance();
                 Some(crate::ast::SpecialNamesAtom::OrdinalOneBased(sym))
             }
-            TokenKind::StringLit { bytes, .. } => {
+            TokenKind::StringLit { bytes, prefix } => {
                 self.advance();
-                Some(crate::ast::SpecialNamesAtom::StringBytes(bytes))
+                if prefix == crate::StringPrefix::HexX {
+                    Some(crate::ast::SpecialNamesAtom::RawHexBytes(bytes))
+                } else {
+                    Some(crate::ast::SpecialNamesAtom::StringBytes(bytes))
+                }
             }
             _ => None,
         }

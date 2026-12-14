@@ -1383,6 +1383,132 @@ pub mod debuginfo {
             Count: i64,
         ) -> LLVMMetadataRef;
 
+        /// Creates a `DICompositeType` structure (`DW_TAG_structure_type`, `LLVMDIBuilderCreateStructType`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Builder` - Active `LLVMDIBuilderRef`.
+        /// * `Scope` - Enclosing lexical or file scope.
+        /// * `Name` - Structure tag name bytes.
+        /// * `NameLen` - Structure tag name length.
+        /// * `File` - Declaring `DIFile`.
+        /// * `LineNumber` - One-based declaration line.
+        /// * `SizeInBits` - Total structure size in bits.
+        /// * `AlignInBits` - Structure alignment in bits.
+        /// * `Flags` - `LLVMDIFlags` bitmask.
+        /// * `DerivedFrom` - Optional base type (or null).
+        /// * `Elements` - Pointer to member `DIDerivedType` array.
+        /// * `NumElements` - Number of member elements.
+        /// * `RunTimeLang` - Optional runtime language code (`0` default).
+        /// * `VTableHolder` - Optional vtable holder (or null).
+        /// * `UniqueId` - Optional ODR unique identifier bytes (or null).
+        /// * `UniqueIdLen` - Length of `UniqueId` (`0` when null).
+        pub fn LLVMDIBuilderCreateStructType(
+            Builder: LLVMDIBuilderRef,
+            Scope: LLVMMetadataRef,
+            Name: *const c_char,
+            NameLen: usize,
+            File: LLVMMetadataRef,
+            LineNumber: c_uint,
+            SizeInBits: u64,
+            AlignInBits: u32,
+            Flags: LLVMDIFlags,
+            DerivedFrom: LLVMMetadataRef,
+            Elements: *mut LLVMMetadataRef,
+            NumElements: c_uint,
+            RunTimeLang: c_uint,
+            VTableHolder: LLVMMetadataRef,
+            UniqueId: *const c_char,
+            UniqueIdLen: usize,
+        ) -> LLVMMetadataRef;
+
+        /// Creates a `DICompositeType` union (`DW_TAG_union_type`, `LLVMDIBuilderCreateUnionType`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Builder` - Active `LLVMDIBuilderRef`.
+        /// * `Scope` - Enclosing lexical or file scope.
+        /// * `Name` - Union tag name bytes.
+        /// * `NameLen` - Union tag name length.
+        /// * `File` - Declaring `DIFile`.
+        /// * `LineNumber` - One-based declaration line.
+        /// * `SizeInBits` - Total union size in bits.
+        /// * `AlignInBits` - Union alignment in bits.
+        /// * `Flags` - `LLVMDIFlags` bitmask.
+        /// * `Elements` - Pointer to union member `DIDerivedType` array.
+        /// * `NumElements` - Number of union member elements.
+        /// * `RunTimeLang` - Optional runtime language code (`0` default).
+        /// * `UniqueId` - Optional ODR unique identifier bytes (or null).
+        /// * `UniqueIdLen` - Length of `UniqueId` (`0` when null).
+        pub fn LLVMDIBuilderCreateUnionType(
+            Builder: LLVMDIBuilderRef,
+            Scope: LLVMMetadataRef,
+            Name: *const c_char,
+            NameLen: usize,
+            File: LLVMMetadataRef,
+            LineNumber: c_uint,
+            SizeInBits: u64,
+            AlignInBits: u32,
+            Flags: LLVMDIFlags,
+            Elements: *mut LLVMMetadataRef,
+            NumElements: c_uint,
+            RunTimeLang: c_uint,
+            UniqueId: *const c_char,
+            UniqueIdLen: usize,
+        ) -> LLVMMetadataRef;
+
+        /// Creates a `DIDerivedType` struct/union field (`DW_TAG_member`, `LLVMDIBuilderCreateMemberType`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Builder` - Active `LLVMDIBuilderRef`.
+        /// * `Scope` - Enclosing struct/union scope.
+        /// * `Name` - Member field name bytes.
+        /// * `NameLen` - Member field name length.
+        /// * `File` - Declaring `DIFile`.
+        /// * `LineNo` - One-based declaration line.
+        /// * `SizeInBits` - Member bit width.
+        /// * `AlignInBits` - Member bit alignment.
+        /// * `OffsetInBits` - Member bit offset from parent start (`0` for union members).
+        /// * `Flags` - `LLVMDIFlags` bitmask.
+        /// * `Ty` - Member `DIType`.
+        pub fn LLVMDIBuilderCreateMemberType(
+            Builder: LLVMDIBuilderRef,
+            Scope: LLVMMetadataRef,
+            Name: *const c_char,
+            NameLen: usize,
+            File: LLVMMetadataRef,
+            LineNo: c_uint,
+            SizeInBits: u64,
+            AlignInBits: u32,
+            OffsetInBits: u64,
+            Flags: LLVMDIFlags,
+            Ty: LLVMMetadataRef,
+        ) -> LLVMMetadataRef;
+
+        /// Creates a `DIDerivedType` typedef (`DW_TAG_typedef`, `LLVMDIBuilderCreateTypedef`).
+        ///
+        /// # Arguments
+        ///
+        /// * `Builder` - Active `LLVMDIBuilderRef`.
+        /// * `Type` - Underlying aliased `DIType`.
+        /// * `Name` - Typedef name bytes (e.g. `"__cobol_comp3_s13v2"`).
+        /// * `NameLen` - Typedef name length.
+        /// * `File` - Declaring `DIFile`.
+        /// * `LineNo` - One-based declaration line.
+        /// * `Scope` - Enclosing scope.
+        /// * `AlignInBits` - Alignment in bits (`0` inherits underlying alignment).
+        pub fn LLVMDIBuilderCreateTypedef(
+            Builder: LLVMDIBuilderRef,
+            Type: LLVMMetadataRef,
+            Name: *const c_char,
+            NameLen: usize,
+            File: LLVMMetadataRef,
+            LineNo: c_uint,
+            Scope: LLVMMetadataRef,
+            AlignInBits: u32,
+        ) -> LLVMMetadataRef;
+
         /// Creates a `DIExpression` from DWARF opcodes (`LLVMDIBuilderCreateExpression`).
         ///
         /// # Arguments

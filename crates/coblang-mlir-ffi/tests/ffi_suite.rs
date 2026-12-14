@@ -1321,6 +1321,13 @@ fn llvm_tail_call_inspection_and_mutation_c_api_coverage() -> Result<()> {
         LLVMDisposeModule(ll_mod);
         LLVMContextDispose(ll_ctx);
     }
+    Ok(())
+}
+
+/// Covers vector `arith::cmpi` result-type inference and `cf::switch` multi-case/error builders.
+#[test]
+fn mlir_vector_cmpi_and_cf_switch_builder_coverage() -> Result<()> {
+    let m_ctx = make_loaded_context();
     let v_loc = Location::unknown(&m_ctx);
     let v_blk = Block::new(&[]);
     if let (Some(v4i8), Some(c_attr)) = (
@@ -1335,5 +1342,28 @@ fn llvm_tail_call_inspection_and_mutation_c_api_coverage() -> Result<()> {
         assert_eq!(vcmp.result(0)?.r#type().to_string(), "vector<4xi1>");
         let _ = v4i8;
     }
+
+    let i32_t: Type<'_> = IntegerType::new(&m_ctx, 32).into();
+    let sw_entry = Block::new(&[(i32_t, v_loc)]);
+    let sw_def = Block::new(&[]);
+    let sw_c0 = Block::new(&[]);
+    let sw_c1 = Block::new(&[(i32_t, v_loc)]);
+    let sw_flag: Value<'_, '_> = sw_entry.argument(0)?.into();
+    assert!(
+        cf::switch(&m_ctx, &[1], sw_flag, i32_t, (&sw_def, &[]), &[], v_loc).is_err(),
+        "mismatched case_values vs destinations must fail"
+    );
+    let empty_sw = cf::switch(&m_ctx, &[], sw_flag, i32_t, (&sw_def, &[]), &[], v_loc)?;
+    assert_eq!(empty_sw.name().as_string_ref().as_str(), Ok("cf.switch"));
+    let two_case_sw = cf::switch(
+        &m_ctx,
+        &[0, 1],
+        sw_flag,
+        i32_t,
+        (&sw_def, &[]),
+        &[(&sw_c0, &[]), (&sw_c1, &[sw_flag])],
+        v_loc,
+    )?;
+    assert_eq!(two_case_sw.name().as_string_ref().as_str(), Ok("cf.switch"));
     Ok(())
 }

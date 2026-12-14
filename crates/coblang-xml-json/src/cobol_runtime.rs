@@ -9,6 +9,7 @@ use crate::types::{
 };
 use crate::xml_gen::{XmlAttributeMode, is_valid_xml_ncname};
 use crate::xml_parse::{is_valid_xml_char, is_xml_name_char, is_xml_name_start};
+use crate::xml_validate::{CompiledXmlSchema, XMLSS_ERR_UNEXPECTED_ELEMENT, XmlSchemaValidator};
 
 /// ASCII horizontal tab (`0x09`).
 const CH_TAB: char = 0x09_u8 as char;
@@ -1252,6 +1253,8 @@ pub struct CobolXmlStreamParser {
     await_kind: AwaitKind,
     /// Lifecycle flags.
     flags: StreamFlags,
+    /// Optional streaming W3C XSD or XML DTD validator (`VALIDATING WITH`).
+    validator: Option<XmlSchemaValidator>,
 }
 
 /// List of `(name, value)` XML attribute pairs.
@@ -1280,7 +1283,47 @@ impl CobolXmlStreamParser {
             text_accum: String::new(),
             await_kind: AwaitKind::Normal,
             flags: StreamFlags::default(),
+            validator: None,
         }
+    }
+
+    /// Compiles and attaches a W3C XSD or XML DTD schema text for `VALIDATING WITH`.
+    ///
+    /// When `schema_text` fails to compile, queues a terminal `EXCEPTION` event so the
+    /// COBOL `PROCESSING PROCEDURE` and `ON EXCEPTION` handler receive a deterministic failure.
+    ///
+    /// # Arguments
+    /// * `schema_text` - Raw `UTF-8` W3C XML Schema (`xs:schema`) or XML DTD (`<!ELEMENT>`) text.
+    /// * `schema_label` - Display label or filename for diagnostics.
+    pub fn attach_schema_text(&mut self, schema_text: &str, schema_label: &str) {
+        match CompiledXmlSchema::compile(schema_text, schema_label) {
+            Ok(schema) => {
+                self.validator = Some(XmlSchemaValidator::new(schema));
+            }
+            Err(err) => {
+                self.push_validation_exception(
+                    XMLSS_ERR_UNEXPECTED_ELEMENT.raw(),
+                    &err.to_string(),
+                );
+            }
+        }
+    }
+
+    /// Queues a non-recoverable `EXCEPTION` event with an explicit `XMLPARSE(XMLSS)` `XML-CODE`.
+    ///
+    /// # Arguments
+    /// * `xml_code` - Non-zero `XML-CODE` exception value.
+    /// * `detail` - Diagnostic detail text placed in `XML-TEXT`.
+    pub fn push_validation_exception(&mut self, xml_code: i32, detail: &str) {
+        self.queue.push_back(CobolXmlStreamEvent {
+            event_name: "EXCEPTION",
+            xml_code,
+            xml_information: 0,
+            xml_text: detail.to_owned(),
+            xml_namespace: String::new(),
+            xml_namespace_prefix: String::new(),
+            stderr_warning: None,
+        });
     }
 
     /// Appends an input segment to the streaming buffer.
@@ -1299,7 +1342,22 @@ impl CobolXmlStreamParser {
         if self.queue.is_empty() {
             self.pump_scanner(EofState::SegmentBoundary);
         }
-        let ev = self.queue.pop_front()?;
+        let mut ev = self.queue.pop_front()?;
+        if ev.event_name != "EXCEPTION"
+            && let Some(validator) = self.validator.as_mut()
+            && let Err(val_code) = validator.observe_event_name(ev.event_name, &ev.xml_text)
+        {
+            self.queue.clear();
+            ev = CobolXmlStreamEvent {
+                event_name: "EXCEPTION",
+                xml_code: val_code.raw(),
+                xml_information: 0,
+                xml_text: ev.xml_text,
+                xml_namespace: ev.xml_namespace,
+                xml_namespace_prefix: ev.xml_namespace_prefix,
+                stderr_warning: None,
+            };
+        }
         if ev.event_name == "END-OF-INPUT" {
             self.await_kind = AwaitKind::EndOfInput;
         } else if ev.event_name == "EXCEPTION"
@@ -1586,7 +1644,7 @@ impl CobolXmlStreamParser {
             self.push_simple_event("PROCESSING-INSTRUCTION-DATA", data);
             return true;
         }
-        let Some(end) = find_tag_close(&self.buf) else {
+        let Some(end) = find_doctype_close(&self.buf) else {
             self.on_incomplete(eof_confirmed, "DOCTYPE improperly terminated");
             return false;
         };
@@ -2003,6 +2061,26 @@ fn is_incomplete_lt_prefix(buf: &str) -> bool {
     ["<!--", "<![CDATA[", "<!DOCTYPE", "<?", "</"]
         .iter()
         .any(|pat| pat.len() > buf.len() && pat.starts_with(buf))
+}
+
+/// Finds the closing `>` of a `<!DOCTYPE ...>` construct, respecting quotes and `[...]` internal subsets.
+///
+/// # Arguments
+/// * `buf` - Input slice starting at `<!DOCTYPE`.
+fn find_doctype_close(buf: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    let mut bracket_depth: usize = 0;
+    for (idx, b) in buf.bytes().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            None if b == 0x22 || b == 0x27 => quote = Some(b),
+            None if b == b'[' => bracket_depth += 1,
+            None if b == b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            None if b == b'>' && bracket_depth == 0 => return Some(idx),
+            Some(_) | None => {}
+        }
+    }
+    None
 }
 
 /// Finds the closing `>` outside single/double quotes.

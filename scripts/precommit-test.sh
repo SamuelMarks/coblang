@@ -28,6 +28,10 @@ lock_path = os.path.join(cov_dir, ".check-quality.lock")
 with open(lock_path, "w", encoding="utf-8") as lock_file:
     fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
     subprocess.run(
+        ["cargo", "+nightly", "llvm-cov", "clean", "--workspace"],
+        check=True,
+    )
+    subprocess.run(
         [
             "cargo",
             "+nightly",

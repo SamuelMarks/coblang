@@ -192,8 +192,32 @@ impl Dialect {
     /// Returns `true` when `self` is one of the 10 formal CODASYL/ANSI/ISO standards (`COBOL-60` through `COBOL-2023`).
     #[must_use]
     pub const fn is_standard_cobol(self) -> bool {
-        self.is_cobol85_or_earlier()
-            || matches!(self, Self::Cobol2002 | Self::Cobol2014 | Self::Cobol2023)
+        self.standard_era().is_some()
+    }
+
+    /// Maps one of the 10 formal CODASYL/ANSI/ISO COBOL dialects to its ordered [`StandardEra`],
+    /// returning `None` for vendor or permissive profiles (`Default`, `Gnu`, `Ibm`, `MicroFocus`, `Bs2000`, `Acu`, `XOpen`).
+    #[must_use]
+    pub const fn standard_era(self) -> Option<StandardEra> {
+        match self {
+            Self::Cobol60 => Some(StandardEra::Cobol60),
+            Self::Cobol61 => Some(StandardEra::Cobol61),
+            Self::Cobol61Extended => Some(StandardEra::Cobol61Extended),
+            Self::Cobol65 => Some(StandardEra::Cobol65),
+            Self::Cobol68 => Some(StandardEra::Cobol68),
+            Self::Cobol74 => Some(StandardEra::Cobol74),
+            Self::Cobol85 => Some(StandardEra::Cobol85),
+            Self::Cobol2002 => Some(StandardEra::Cobol2002),
+            Self::Cobol2014 => Some(StandardEra::Cobol2014),
+            Self::Cobol2023 => Some(StandardEra::Cobol2023),
+            Self::Default
+            | Self::Ibm
+            | Self::MicroFocus
+            | Self::Gnu
+            | Self::Bs2000
+            | Self::Acu
+            | Self::XOpen => None,
+        }
     }
 
     /// Returns the canonical manifest token for this dialect.
@@ -1379,6 +1403,24 @@ impl TargetObjectFormat {
     }
 }
 
+/// Byte endianness of a target CPU or virtual architecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TargetEndianness {
+    /// Least-significant byte at lowest memory address (`x86_64`, `aarch64`, `riscv64`, `powerpc64le`, `i686`, `armv7`, `wasm32`, `wasm64`).
+    #[default]
+    Little,
+    /// Most-significant byte at lowest memory address (`s390x` IBM Z, `powerpc64` Linux/AIX).
+    Big,
+}
+
+impl TargetEndianness {
+    /// Returns `true` when this target stores multi-byte native integers most-significant-byte first (`Big`).
+    #[must_use]
+    pub const fn is_big_endian(self) -> bool {
+        matches!(self, Self::Big)
+    }
+}
+
 /// CPU or virtual-ISA instruction-set architecture of a target triple.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetArch {
@@ -1386,6 +1428,18 @@ pub enum TargetArch {
     X86_64,
     /// 64-bit ARM (`aarch64` / `arm64`).
     Aarch64,
+    /// 64-bit IBM Z / z/Architecture big-endian (`s390x`).
+    S390x,
+    /// 64-bit little-endian Power ISA (`powerpc64le` / `ppc64le`).
+    PowerPc64Le,
+    /// 64-bit big-endian Power ISA (`powerpc64` / `ppc64`, including Linux & IBM AIX).
+    PowerPc64,
+    /// 64-bit RISC-V (`riscv64` / `riscv64gc`).
+    Riscv64,
+    /// 32-bit x86 (`i686` / `i586` / `i386`).
+    X86,
+    /// 32-bit ARM (`armv7` / `arm` / `thumbv7`).
+    Arm32,
     /// 32-bit WebAssembly (`wasm32`).
     Wasm32,
     /// 64-bit `Memory64` WebAssembly (`wasm64`).
@@ -1403,13 +1457,26 @@ impl TargetArch {
     #[must_use]
     pub fn from_target_triple(triple: &str) -> Self {
         let lower = triple.to_ascii_lowercase();
-        if lower.starts_with("x86_64") || lower.starts_with("amd64") {
+        let arch_tok = lower.split('-').next().unwrap_or(lower.as_str());
+        if arch_tok == "x86_64" || arch_tok == "amd64" {
             Self::X86_64
-        } else if lower.starts_with("aarch64") || lower.starts_with("arm64") {
+        } else if arch_tok.starts_with("aarch64") || arch_tok.starts_with("arm64") {
             Self::Aarch64
-        } else if lower.starts_with("wasm32") {
+        } else if arch_tok == "s390x" || arch_tok == "systemz" {
+            Self::S390x
+        } else if arch_tok == "powerpc64le" || arch_tok == "ppc64le" {
+            Self::PowerPc64Le
+        } else if arch_tok == "powerpc64" || arch_tok == "ppc64" {
+            Self::PowerPc64
+        } else if arch_tok.starts_with("riscv64") {
+            Self::Riscv64
+        } else if matches!(arch_tok, "i686" | "i586" | "i486" | "i386" | "x86") {
+            Self::X86
+        } else if arch_tok.starts_with("arm") || arch_tok.starts_with("thumbv7") {
+            Self::Arm32
+        } else if arch_tok.starts_with("wasm32") {
             Self::Wasm32
-        } else if lower.starts_with("wasm64") {
+        } else if arch_tok.starts_with("wasm64") {
             Self::Wasm64
         } else {
             Self::Other
@@ -1422,12 +1489,36 @@ impl TargetArch {
         matches!(self, Self::Wasm32 | Self::Wasm64)
     }
 
+    /// Returns the native byte order ([`TargetEndianness`]) of this target architecture.
+    #[must_use]
+    pub const fn endianness(self) -> TargetEndianness {
+        match self {
+            Self::S390x | Self::PowerPc64 => TargetEndianness::Big,
+            Self::X86_64
+            | Self::Aarch64
+            | Self::PowerPc64Le
+            | Self::Riscv64
+            | Self::X86
+            | Self::Arm32
+            | Self::Wasm32
+            | Self::Wasm64
+            | Self::Other => TargetEndianness::Little,
+        }
+    }
+
     /// Returns the native pointer and `usize` storage byte width for this architecture.
     #[must_use]
     pub const fn pointer_byte_width(self) -> PointerByteWidth {
         match self {
-            Self::Wasm32 => PointerByteWidth::Bytes4,
-            Self::X86_64 | Self::Aarch64 | Self::Wasm64 | Self::Other => PointerByteWidth::Bytes8,
+            Self::X86 | Self::Arm32 | Self::Wasm32 => PointerByteWidth::Bytes4,
+            Self::X86_64
+            | Self::Aarch64
+            | Self::S390x
+            | Self::PowerPc64Le
+            | Self::PowerPc64
+            | Self::Riscv64
+            | Self::Wasm64
+            | Self::Other => PointerByteWidth::Bytes8,
         }
     }
 
@@ -1435,8 +1526,17 @@ impl TargetArch {
     #[must_use]
     pub const fn msvc_machine_flag(self) -> &'static str {
         match self {
-            Self::X86_64 | Self::Wasm32 | Self::Wasm64 | Self::Other => "/MACHINE:X64",
             Self::Aarch64 => "/MACHINE:ARM64",
+            Self::X86 => "/MACHINE:X86",
+            Self::Arm32 => "/MACHINE:ARM",
+            Self::X86_64
+            | Self::S390x
+            | Self::PowerPc64Le
+            | Self::PowerPc64
+            | Self::Riscv64
+            | Self::Wasm32
+            | Self::Wasm64
+            | Self::Other => "/MACHINE:X64",
         }
     }
 }
@@ -1444,7 +1544,7 @@ impl TargetArch {
 /// C integer/pointer data model (`ILP32`, `LP64`, or Windows `LLP64`) governing `SIGNED-LONG` and pointer widths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetDataModel {
-    /// 32-bit `int`, 32-bit `long`, and 32-bit pointers/`size_t` (`4` bytes each, standard on `wasm32-*`).
+    /// 32-bit `int`, 32-bit `long`, and 32-bit pointers/`size_t` (`4` bytes each, standard on `wasm32-*`, `i686-*`, and `armv7-*`).
     Ilp32,
     /// 64-bit `long` and 64-bit pointers (`8` bytes for `SIGNED-LONG` and pointers, standard on 64-bit Unix and `wasm64-*`).
     Lp64,
@@ -1460,7 +1560,7 @@ impl TargetDataModel {
     /// * `triple` - LLVM/Rust target triple string.
     #[must_use]
     pub fn from_target_triple(triple: &str) -> Self {
-        if TargetArch::from_target_triple(triple) == TargetArch::Wasm32 {
+        if TargetArch::from_target_triple(triple).pointer_byte_width() == PointerByteWidth::Bytes4 {
             return Self::Ilp32;
         }
         match TargetOsFamily::from_target_triple(triple) {
@@ -1580,8 +1680,10 @@ impl MsvcCrtLinkage {
 pub enum DebugInfoFormat {
     /// Debug metadata emission disabled.
     None,
-    /// Standard DWARF v4 debug info (`.debug_info`, default on ELF and Mach-O).
+    /// Standard DWARF v4 debug info (`.debug_info`, default on ELF, Mach-O, and WASM).
     DwarfV4,
+    /// Standard DWARF v5 debug info (`-gdwarf-5`).
+    DwarfV5,
     /// Microsoft `CodeView` debug info (`.debug$S` / `.debug$T` + `.pdb`, default on Windows PE/COFF).
     CodeViewPdb,
 }
@@ -1608,6 +1710,7 @@ impl DebugInfoFormat {
         match self {
             Self::None => "None",
             Self::DwarfV4 => "DWARF-v4",
+            Self::DwarfV5 => "DWARF-v5",
             Self::CodeViewPdb => "CodeView-PDB",
         }
     }
@@ -2145,4 +2248,484 @@ pub enum WasmOptMode {
     Required,
     /// Skip post-link `wasm-opt` passes (`-fno-wasm-opt` or `-O0`).
     Disabled,
+}
+
+/// Chronologically ordered formal COBOL standard era (`1960` through `2023`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StandardEra {
+    /// CODASYL April 1960 initial COBOL specification (`1960`).
+    Cobol60 = 1960,
+    /// CODASYL 1961 revised COBOL specification (`1961`).
+    Cobol61 = 1961,
+    /// CODASYL 1962 COBOL-61 Extended (`SORT` & `REPORT WRITER`, `1962`).
+    Cobol61Extended = 1962,
+    /// CODASYL 1965 edition (`OCCURS ... INDEXED BY`, `SEARCH`, mass storage, `1965`).
+    Cobol65 = 1965,
+    /// ANS X3.23-1968 USA Standard COBOL (`COPY`, inter-program `CALL`, `1968`).
+    Cobol68 = 1968,
+    /// ANS X3.23-1974 / ISO 1989:1978 (`INSPECT`, `STRING`, `UNSTRING`, `MERGE`, `ISAM`, `1974`).
+    Cobol74 = 1974,
+    /// ANS X3.23-1985 / ISO 1989:1985 + 1989 Intrinsic Functions (`END-*`, `EVALUATE`, `INITIALIZE`, `1985`).
+    Cobol85 = 1985,
+    /// ISO/IEC 1989:2002 (`FREE` format, OO, `NATIONAL`, `ALLOCATE`, `EC-*`, CDF, UDFs, `2002`).
+    Cobol2002 = 2002,
+    /// ISO/IEC 1989:2014 (`FLOAT-DECIMAL-16`/`34`, `VALIDATE`, `TYPEDEF`, `2014`).
+    Cobol2014 = 2014,
+    /// ISO/IEC 1989:2023 (`PIC U` UTF-8, `XML`/`JSON`, 8 rounding modes, `CONTINUE AFTER`, `COMMIT`/`ROLLBACK`, `2023`).
+    Cobol2023 = 2023,
+}
+
+impl StandardEra {
+    /// Complete ordered slice of all ten formal [`StandardEra`] milestones (`1960`..=`2023`).
+    pub const ALL: &'static [Self] = &[
+        Self::Cobol60,
+        Self::Cobol61,
+        Self::Cobol61Extended,
+        Self::Cobol65,
+        Self::Cobol68,
+        Self::Cobol74,
+        Self::Cobol85,
+        Self::Cobol2002,
+        Self::Cobol2014,
+        Self::Cobol2023,
+    ];
+
+    /// Returns the 4-digit specification publication year (`1960`..=`2023`).
+    #[must_use]
+    pub const fn publication_year(self) -> u16 {
+        self as u16
+    }
+
+    /// Converts this [`StandardEra`] back into its corresponding [`Dialect`] variant.
+    #[must_use]
+    pub const fn to_dialect(self) -> Dialect {
+        match self {
+            Self::Cobol60 => Dialect::Cobol60,
+            Self::Cobol61 => Dialect::Cobol61,
+            Self::Cobol61Extended => Dialect::Cobol61Extended,
+            Self::Cobol65 => Dialect::Cobol65,
+            Self::Cobol68 => Dialect::Cobol68,
+            Self::Cobol74 => Dialect::Cobol74,
+            Self::Cobol85 => Dialect::Cobol85,
+            Self::Cobol2002 => Dialect::Cobol2002,
+            Self::Cobol2014 => Dialect::Cobol2014,
+            Self::Cobol2023 => Dialect::Cobol2023,
+        }
+    }
+}
+
+/// Batch I/O optimization hint specified on `FILE-CONTROL` `LOCK MODE` (`WITH MASS-UPDATE` / `WITH BULK-ADDITION`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FileLockBatchHint {
+    /// Standard per-operation lock and write-through semantics.
+    #[default]
+    None,
+    /// `WITH MASS-UPDATE`: exclusive file write gate with retained clean-page cache coherence.
+    MassUpdate,
+    /// `WITH BULK-ADDITION`: deferred leaf-split flush for high-throughput indexed bulk loading.
+    BulkAddition,
+}
+
+/// Strongly-typed character encoding / CCSID identifier supported by the clean-room transcoding engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CodepageId {
+    /// 7-bit US-ASCII (`CCSID 367`).
+    Ascii,
+    /// Unicode UTF-8 (`CCSID 1208`).
+    Utf8,
+    /// Unicode UTF-16 little-endian (`CCSID 1202`).
+    Utf16Le,
+    /// Unicode UTF-16 big-endian (`CCSID 1200`).
+    Utf16Be,
+    /// Unicode UTF-32 little-endian (`CCSID 1234`).
+    Utf32Le,
+    /// Unicode UTF-32 big-endian (`CCSID 1232`).
+    Utf32Be,
+    /// ISO/IEC 8859-1 Western European Latin-1 (`CCSID 819`).
+    Iso8859_1,
+    /// ISO/IEC 8859-2 Central/Eastern European Latin-2 (`CCSID 912`).
+    Iso8859_2,
+    /// ISO/IEC 8859-15 Western European Latin-9 with Euro sign (`CCSID 923`).
+    Iso8859_15,
+    /// Microsoft Windows-1252 Western European (`CCSID 1252`).
+    Windows1252,
+    /// IBM PC OEM US (`CP437`, `CCSID 437`).
+    Cp437,
+    /// IBM PC OEM Multilingual Latin-1 (`CP850`, `CCSID 850`).
+    Cp850,
+    /// IBM PC OEM Multilingual Latin-1 + Euro (`CP858`, `CCSID 858`).
+    Cp858,
+    /// IBM EBCDIC US/Canada (`CP037`, `CCSID 37`).
+    Ibm037,
+    /// IBM EBCDIC Germany/Austria (`CP273`, `CCSID 273`).
+    Ibm273,
+    /// IBM EBCDIC Denmark/Norway (`CP277`, `CCSID 277`).
+    Ibm277,
+    /// IBM EBCDIC Finland/Sweden (`CP278`, `CCSID 278`).
+    Ibm278,
+    /// IBM EBCDIC Italy (`CP280`, `CCSID 280`).
+    Ibm280,
+    /// IBM EBCDIC Spain/Latin America (`CP284`, `CCSID 284`).
+    Ibm284,
+    /// IBM EBCDIC United Kingdom (`CP285`, `CCSID 285`).
+    Ibm285,
+    /// IBM EBCDIC France (`CP297`, `CCSID 297`).
+    Ibm297,
+    /// IBM EBCDIC International (`CP500`, `CCSID 500`).
+    Ibm500,
+    /// IBM EBCDIC Open Systems / z/OS USS Latin-1 (`CP1047`, `CCSID 1047`).
+    Ibm1047,
+    /// IBM EBCDIC US/Canada with Euro (`CP1140`, `CCSID 1140`).
+    Ibm1140,
+    /// Japanese `Shift_JIS` / Microsoft CP932 (`CCSID 932`).
+    ShiftJisCp932,
+    /// Japanese Extended Unix Code (`EUC-JP`, `CCSID 954`).
+    EucJp,
+    /// Chinese National Standard `GB18030` (`CCSID 54936` / `1392`).
+    Gb18030,
+    /// Traditional Chinese `Big5` (`CCSID 950`).
+    Big5,
+}
+
+impl CodepageId {
+    /// Complete ordered slice of all built-in [`CodepageId`] variants (`28` codepages).
+    pub const ALL: &'static [Self] = &[
+        Self::Ascii,
+        Self::Utf8,
+        Self::Utf16Le,
+        Self::Utf16Be,
+        Self::Utf32Le,
+        Self::Utf32Be,
+        Self::Iso8859_1,
+        Self::Iso8859_2,
+        Self::Iso8859_15,
+        Self::Windows1252,
+        Self::Cp437,
+        Self::Cp850,
+        Self::Cp858,
+        Self::Ibm037,
+        Self::Ibm273,
+        Self::Ibm277,
+        Self::Ibm278,
+        Self::Ibm280,
+        Self::Ibm284,
+        Self::Ibm285,
+        Self::Ibm297,
+        Self::Ibm500,
+        Self::Ibm1047,
+        Self::Ibm1140,
+        Self::ShiftJisCp932,
+        Self::EucJp,
+        Self::Gb18030,
+        Self::Big5,
+    ];
+
+    /// Returns the canonical IANA / IBM display name for this codepage.
+    #[must_use]
+    pub const fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Ascii => "US-ASCII",
+            Self::Utf8 => "UTF-8",
+            Self::Utf16Le => "UTF-16LE",
+            Self::Utf16Be => "UTF-16BE",
+            Self::Utf32Le => "UTF-32LE",
+            Self::Utf32Be => "UTF-32BE",
+            Self::Iso8859_1 => "ISO-8859-1",
+            Self::Iso8859_2 => "ISO-8859-2",
+            Self::Iso8859_15 => "ISO-8859-15",
+            Self::Windows1252 => "WINDOWS-1252",
+            Self::Cp437 => "CP437",
+            Self::Cp850 => "CP850",
+            Self::Cp858 => "CP858",
+            Self::Ibm037 => "IBM037",
+            Self::Ibm273 => "IBM273",
+            Self::Ibm277 => "IBM277",
+            Self::Ibm278 => "IBM278",
+            Self::Ibm280 => "IBM280",
+            Self::Ibm284 => "IBM284",
+            Self::Ibm285 => "IBM285",
+            Self::Ibm297 => "IBM297",
+            Self::Ibm500 => "IBM500",
+            Self::Ibm1047 => "IBM1047",
+            Self::Ibm1140 => "IBM1140",
+            Self::ShiftJisCp932 => "SHIFT_JIS",
+            Self::EucJp => "EUC-JP",
+            Self::Gb18030 => "GB18030",
+            Self::Big5 => "BIG5",
+        }
+    }
+
+    /// Returns the primary IBM Coded Character Set Identifier (`CCSID`) number for this codepage.
+    #[must_use]
+    pub const fn ccsid(self) -> u32 {
+        match self {
+            Self::Ascii => 367,
+            Self::Utf8 => 1208,
+            Self::Utf16Le => 1202,
+            Self::Utf16Be => 1200,
+            Self::Utf32Le => 1234,
+            Self::Utf32Be => 1232,
+            Self::Iso8859_1 => 819,
+            Self::Iso8859_2 => 912,
+            Self::Iso8859_15 => 923,
+            Self::Windows1252 => 1252,
+            Self::Cp437 => 437,
+            Self::Cp850 => 850,
+            Self::Cp858 => 858,
+            Self::Ibm037 => 37,
+            Self::Ibm273 => 273,
+            Self::Ibm277 => 277,
+            Self::Ibm278 => 278,
+            Self::Ibm280 => 280,
+            Self::Ibm284 => 284,
+            Self::Ibm285 => 285,
+            Self::Ibm297 => 297,
+            Self::Ibm500 => 500,
+            Self::Ibm1047 => 1047,
+            Self::Ibm1140 => 1140,
+            Self::ShiftJisCp932 => 932,
+            Self::EucJp => 954,
+            Self::Gb18030 => 54936,
+            Self::Big5 => 950,
+        }
+    }
+
+    /// Resolves a [`CodepageId`] from an IBM numeric `CCSID` code (e.g. `1208`, `1140`, `37`, `932`, `1392`).
+    ///
+    /// # Arguments
+    ///
+    /// * `ccsid` - Numeric IBM/ISO CCSID identifier.
+    #[must_use]
+    pub const fn from_ccsid(ccsid: u32) -> Option<Self> {
+        match ccsid {
+            367 | 20127 => Some(Self::Ascii),
+            1208 | 65001 => Some(Self::Utf8),
+            1202 | 1201 => Some(Self::Utf16Le),
+            1200 => Some(Self::Utf16Be),
+            1234 => Some(Self::Utf32Le),
+            1232 => Some(Self::Utf32Be),
+            819 | 28591 => Some(Self::Iso8859_1),
+            912 | 28592 => Some(Self::Iso8859_2),
+            923 | 28605 => Some(Self::Iso8859_15),
+            1252 | 5348 => Some(Self::Windows1252),
+            437 => Some(Self::Cp437),
+            850 => Some(Self::Cp850),
+            858 => Some(Self::Cp858),
+            37 => Some(Self::Ibm037),
+            273 => Some(Self::Ibm273),
+            277 => Some(Self::Ibm277),
+            278 => Some(Self::Ibm278),
+            280 => Some(Self::Ibm280),
+            284 => Some(Self::Ibm284),
+            285 => Some(Self::Ibm285),
+            297 => Some(Self::Ibm297),
+            500 => Some(Self::Ibm500),
+            1047 => Some(Self::Ibm1047),
+            1140 => Some(Self::Ibm1140),
+            932 | 943 => Some(Self::ShiftJisCp932),
+            954 | 51932 => Some(Self::EucJp),
+            1392 | 54936 | 936 => Some(Self::Gb18030),
+            950 => Some(Self::Big5),
+            _ => None,
+        }
+    }
+
+    /// Resolves a [`CodepageId`] from a case-insensitive `iconv`, CLI `-fexec-charset`, or numeric CCSID string.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Encoding alias (e.g. `"IBM1140"`, `"CP1140"`, `"Shift_JIS"`, `"UTF-8"`, `"1208"`).
+    #[must_use]
+    pub fn from_alias(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        let base = trimmed.split("//").next().unwrap_or(trimmed).trim();
+        if let Ok(num) = base.parse::<u32>() {
+            return Self::from_ccsid(num);
+        }
+        let norm: String = base
+            .chars()
+            .filter(|c| !matches!(c, '-' | '_' | ' ' | ':' | '.'))
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match norm.as_str() {
+            "ascii" | "usascii" | "ansix341968" | "iso646us" => Some(Self::Ascii),
+            "utf8" => Some(Self::Utf8),
+            "utf16le" | "ucs2le" => Some(Self::Utf16Le),
+            "utf16" | "utf16be" | "ucs2" | "ucs2be" => Some(Self::Utf16Be),
+            "utf32le" | "ucs4le" => Some(Self::Utf32Le),
+            "utf32" | "utf32be" | "ucs4" | "ucs4be" => Some(Self::Utf32Be),
+            "iso88591" | "latin1" | "cp819" | "ibm819" => Some(Self::Iso8859_1),
+            "iso88592" | "latin2" | "cp912" | "ibm912" => Some(Self::Iso8859_2),
+            "iso885915" | "latin9" | "cp923" | "ibm923" => Some(Self::Iso8859_15),
+            "windows1252" | "cp1252" | "msansi" => Some(Self::Windows1252),
+            "cp437" | "ibm437" => Some(Self::Cp437),
+            "cp850" | "ibm850" => Some(Self::Cp850),
+            "cp858" | "ibm858" => Some(Self::Cp858),
+            "ebcdic" | "cp037" | "ibm037" | "cp37" | "ibm37" | "ebcdicus" => Some(Self::Ibm037),
+            "cp273" | "ibm273" => Some(Self::Ibm273),
+            "cp277" | "ibm277" => Some(Self::Ibm277),
+            "cp278" | "ibm278" => Some(Self::Ibm278),
+            "cp280" | "ibm280" => Some(Self::Ibm280),
+            "cp284" | "ibm284" => Some(Self::Ibm284),
+            "cp285" | "ibm285" => Some(Self::Ibm285),
+            "cp297" | "ibm297" => Some(Self::Ibm297),
+            "cp500" | "ibm500" => Some(Self::Ibm500),
+            "cp1047" | "ibm1047" => Some(Self::Ibm1047),
+            "cp1140" | "ibm1140" => Some(Self::Ibm1140),
+            "shiftjis" | "sjis" | "cp932" | "ms932" | "windows31j" => Some(Self::ShiftJisCp932),
+            "eucjp" | "cp954" => Some(Self::EucJp),
+            "gb18030" | "gbk" | "gb2312" | "cp936" | "cp54936" => Some(Self::Gb18030),
+            "big5" | "cp950" => Some(Self::Big5),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when this codepage belongs to the IBM EBCDIC single-byte family.
+    #[must_use]
+    pub const fn is_ebcdic(self) -> bool {
+        matches!(
+            self,
+            Self::Ibm037
+                | Self::Ibm273
+                | Self::Ibm277
+                | Self::Ibm278
+                | Self::Ibm280
+                | Self::Ibm284
+                | Self::Ibm285
+                | Self::Ibm297
+                | Self::Ibm500
+                | Self::Ibm1047
+                | Self::Ibm1140
+        )
+    }
+
+    /// Returns `true` when characters in this encoding may span more than 1 byte (`UTF-*`, `Shift_JIS`, `EUC-JP`, `GB18030`, `Big5`).
+    #[must_use]
+    pub const fn is_multibyte(self) -> bool {
+        matches!(
+            self,
+            Self::Utf8
+                | Self::Utf16Le
+                | Self::Utf16Be
+                | Self::Utf32Le
+                | Self::Utf32Be
+                | Self::ShiftJisCp932
+                | Self::EucJp
+                | Self::Gb18030
+                | Self::Big5
+        )
+    }
+}
+
+/// LLVM runtime sanitizer instrumentation kind (`-fsanitize=address` / `-fsanitize=undefined`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SanitizerKind {
+    /// `AddressSanitizer` (`-fsanitize=address`, memory out-of-bounds & use-after-free checks).
+    Address = 0,
+    /// `UndefinedBehaviorSanitizer` (`-fsanitize=undefined`, trap/bounds checks).
+    Undefined = 1,
+}
+
+/// Compact bitset tracking active [`SanitizerKind`] instrumentations requested on the compiler CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct SanitizerSet {
+    /// Bitmask indexed by `SanitizerKind as u8`.
+    bits: u8,
+}
+
+impl SanitizerSet {
+    /// Empty sanitizer set (`No sanitizers active`).
+    pub const NONE: Self = Self { bits: 0 };
+
+    /// Computes the single-bit mask for `kind`.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - [`SanitizerKind`] variant.
+    #[must_use]
+    const fn mask(kind: SanitizerKind) -> u8 {
+        1_u8 << (kind as u8)
+    }
+
+    /// Returns `true` if no sanitizers are enabled.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.bits == 0
+    }
+
+    /// Returns `true` if `kind` is active in this set.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - [`SanitizerKind`] to test.
+    #[must_use]
+    pub const fn contains(self, kind: SanitizerKind) -> bool {
+        (self.bits & Self::mask(kind)) != 0
+    }
+
+    /// Enables `kind` in this set.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - [`SanitizerKind`] to enable.
+    pub const fn enable(&mut self, kind: SanitizerKind) {
+        self.bits |= Self::mask(kind);
+    }
+
+    /// Disables `kind` in this set.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - [`SanitizerKind`] to disable.
+    pub const fn disable(&mut self, kind: SanitizerKind) {
+        self.bits &= !Self::mask(kind);
+    }
+
+    /// Parses and applies `-fsanitize=<csv>` or `-fno-sanitize=<csv>`, returning `Ok(true)` when `flag` is a sanitizer flag.
+    ///
+    /// # Arguments
+    ///
+    /// * `flag` - Candidate CLI flag string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidCli`] if `<csv>` is empty or names an unsupported sanitizer.
+    pub fn apply_cli_flag(&mut self, flag: &str) -> Result<bool> {
+        let (enable, csv) = if let Some(rest) = flag.strip_prefix("-fsanitize=") {
+            (true, rest)
+        } else if let Some(rest) = flag.strip_prefix("-fno-sanitize=") {
+            (false, rest)
+        } else {
+            return Ok(false);
+        };
+        if csv.trim().is_empty() {
+            return Err(CoblangError::InvalidCli {
+                message: format!("empty sanitizer list in `{flag}`"),
+            });
+        }
+        for tok in csv.split(',') {
+            let trimmed = tok.trim();
+            if trimmed == "all" && !enable {
+                self.bits = 0;
+                continue;
+            }
+            let kind = match trimmed {
+                "address" => SanitizerKind::Address,
+                "undefined" => SanitizerKind::Undefined,
+                _ => {
+                    return Err(CoblangError::InvalidCli {
+                        message: format!(
+                            "unsupported sanitizer `{trimmed}` in `{flag}` (expected `address` or `undefined`)"
+                        ),
+                    });
+                }
+            };
+            if enable {
+                self.enable(kind);
+            } else {
+                self.disable(kind);
+            }
+        }
+        Ok(true)
+    }
 }

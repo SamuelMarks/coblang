@@ -135,6 +135,9 @@ fn vfs_page_io_error_and_permission_guards() -> Result<()> {
     vfs.append_bytes(path, b"not-aligned")?;
     assert!(readonly_handle.page_count().is_err());
 
+    writable_handle.truncate_pages(0)?;
+    assert_eq!(writable_handle.page_count()?, 0);
+
     vfs.unlink_file(path)?;
     assert!(readonly_handle.page_count().is_err());
     Ok(())

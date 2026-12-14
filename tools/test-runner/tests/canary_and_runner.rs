@@ -417,7 +417,10 @@ fn capabilities_and_subprocess_coverage() -> Result<()> {
     let explicit =
         HostCapabilities::from_explicit(&[Capability::Xml], IconvProbePolicy::ExplicitOnly);
     assert!(explicit.supports(&Capability::Xml));
-    assert!(!explicit.supports(&Capability::IconvCodepage(String::from("UTF-8"))));
+    assert!(explicit.supports(&Capability::IconvCodepage(String::from("UTF-8"))));
+    assert!(!explicit.supports(&Capability::IconvCodepage(String::from(
+        "NO_SUCH_CHARSET_999"
+    ))));
     assert_eq!(
         explicit.first_missing(&[Capability::Xml, Capability::Isam]),
         Some(&Capability::Isam)
@@ -1673,11 +1676,11 @@ fn exercise_cli_dispatch_and_binary() -> Result<()> {
 
     let mut out = Vec::new();
     let mut err = Vec::new();
-    for (args, code) in [
-        (s(&["help"]), 0_u8),
-        (s(&[]), 2),
+    let cases: &[(&[&str], u8)] = &[
+        (&["help"], 0),
+        (&[], 2),
         (
-            s(&[
+            &[
                 "run",
                 "--bundle-dir",
                 &tmp_str,
@@ -1685,26 +1688,26 @@ fn exercise_cli_dispatch_and_binary() -> Result<()> {
                 &base_str,
                 "-j",
                 "2",
-            ]),
+            ],
             0,
         ),
         (
-            s(&[
+            &[
                 "run",
                 "--bundle",
                 &b_str,
                 "--baseline",
                 &base_str,
                 "--ratchet",
-            ]),
+            ],
             0,
         ),
-        (s(&["run", "--bundle", &b_str, "--ratchet"]), 0),
-        (s(&["run", "--bundle", &b_str, "--oracle", "bad"]), 1),
-        (s(&["run-one", "--bundle", &b_str, "--id", "sub/t1"]), 0),
-        (s(&["run-one", "--bundle", &b_str, "--id", "missing"]), 1),
+        (&["run", "--bundle", &b_str, "--ratchet"], 0),
+        (&["run", "--bundle", &b_str, "--oracle", "bad"], 1),
+        (&["run-one", "--bundle", &b_str, "--id", "sub/t1"], 0),
+        (&["run-one", "--bundle", &b_str, "--id", "missing"], 1),
         (
-            s(&[
+            &[
                 "summary",
                 "--bundle-dir",
                 &tmp_str,
@@ -1712,13 +1715,15 @@ fn exercise_cli_dispatch_and_binary() -> Result<()> {
                 &sum_str,
                 "--json",
                 &json_str,
+                "--write-baseline",
+                &base_str,
                 "-j",
                 "2",
-            ]),
+            ],
             0,
         ),
         (
-            s(&[
+            &[
                 "summary",
                 "--bundle",
                 &b_str,
@@ -1726,11 +1731,11 @@ fn exercise_cli_dispatch_and_binary() -> Result<()> {
                 "sub/",
                 "--tag",
                 "stage:parse-sema",
-            ]),
+            ],
             0,
         ),
         (
-            s(&[
+            &[
                 "run",
                 "--bundle",
                 &b_str,
@@ -1738,15 +1743,13 @@ fn exercise_cli_dispatch_and_binary() -> Result<()> {
                 "sub/",
                 "--tag",
                 "stage:parse-sema",
-            ]),
+            ],
             0,
         ),
-        (
-            s(&["emit-lit", "--bundle", &b_str, "--out-dir", &lit_str]),
-            0,
-        ),
-    ] {
-        assert_eq!(run_cli(&args, &tmp, &mut out, &mut err), code);
+        (&["emit-lit", "--bundle", &b_str, "--out-dir", &lit_str], 0),
+    ];
+    for (raw, code) in cases {
+        assert_eq!(run_cli(&s(raw), &tmp, &mut out, &mut err), *code);
     }
     assert_eq!(emit_lit_wrappers(&manifests, &bundle, &lit_dir)?, 3);
 

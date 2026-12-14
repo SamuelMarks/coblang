@@ -12,6 +12,8 @@ pub mod types;
 pub mod xml_gen;
 /// Pure-Rust streaming `XML PARSE` engine (`XML-EVENT`, `XML-CODE`, `XML-TEXT`, `XML-NTEXT`, `XML-NAMESPACE`).
 pub mod xml_parse;
+/// Pure-Rust clean-room W3C XML Schema (`XSD`) and XML `DTD` validator for `XML PARSE ... VALIDATING` (`Phase G5`).
+pub mod xml_validate;
 
 pub use json_gen::{
     JsonGenerateOptions, JsonGenerateOutcome, escape_json_string_into, json_generate,
@@ -36,4 +38,10 @@ pub use xml_gen::{
 pub use xml_parse::{
     XmlNamespaceMode, XmlParseCompletion, XmlParseOptions, XmlParseOutcome, XmlParseSession,
     XmlRegisters, is_valid_xml_char, is_xml_name_char, is_xml_name_start, xml_parse,
+};
+pub use xml_validate::{
+    CompiledXmlSchema, XMLSS_ERR_CARDINALITY_VIOLATION, XMLSS_ERR_DATATYPE_FACET,
+    XMLSS_ERR_MISSING_REQUIRED_ATTR, XMLSS_ERR_PROHIBITED_ATTR, XMLSS_ERR_UNEXPECTED_ELEMENT,
+    XmlAttributeRule, XmlAttributeUse, XmlChildParticle, XmlCompositorKind, XmlElementRule,
+    XmlPrimitiveType, XmlSchemaKind, XmlSchemaValidator, XmlSimpleTypeRule, xml_parse_validating,
 };

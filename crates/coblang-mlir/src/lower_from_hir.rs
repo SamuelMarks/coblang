@@ -40,8 +40,8 @@ use crate::cfg_perform::PERFORM_STACK_STORAGE_BYTES;
 use crate::context::CobolMlirContext;
 use crate::fast_decimal::{
     CachedFastDecimal, FastDecimalBlockCache, FastDecimalExpr, FastDecimalLoadKind,
-    FastDecimalStoreKind, FastNumericWidth, HoistedLoopDecimalSlot, ZonedZeroSignPolicy,
-    classify_fast_decimal_expr, collect_fast_decimal_expr_loads,
+    FastDecimalLoweringPolicy, FastDecimalStoreKind, FastNumericWidth, HoistedLoopDecimalSlot,
+    ZonedZeroSignPolicy, classify_fast_decimal_expr, collect_fast_decimal_expr_loads,
     collect_fast_decimal_plan_accesses, compute_non_aliased_fast_items, emit_fast_decimal_arith,
     emit_fast_decimal_cmp, emit_pack_signed_fast_decimal_value, eval_fast_decimal_expr,
     eval_fast_decimal_load_with_sign, try_classify_fast_decimal_arith,
@@ -105,6 +105,8 @@ pub(crate) struct ModuleLowerState<'a, 'ctx> {
     pub(crate) ctx: &'ctx CobolMlirContext,
     /// Target pointer, `INDEX`, and `OBJECT REFERENCE` byte width (`Bytes4` on `wasm32-*`, `Bytes8` on 64-bit).
     pub(crate) pointer_width: PointerByteWidth,
+    /// Target memory byte order (`Little` on x86/ARM/RISC-V/WASM, `Big` on `s390x`/`powerpc64`).
+    pub(crate) target_endianness: coblang_common::TargetEndianness,
     /// Source map for exact file/line/column locations.
     pub(crate) source_map: &'a SourceMap,
     /// Symbol interner.
@@ -130,11 +132,16 @@ pub(crate) struct ModuleLowerState<'a, 'ctx> {
     /// Set of `ProgramUnitId`s representing `FUNCTION-ID` User-Defined Functions.
     pub(crate) udf_unit_ids: BTreeSet<ProgramUnitId>,
     /// Formal parameter types + formatting profile for in-module `__UDF_<EXT>` units.
-    pub(crate) udf_param_types: BTreeMap<String, (Vec<HirType>, coblang_hir::HirProgramFormatting)>,
+    pub(crate) udf_param_types:
+        BTreeMap<String, (Vec<Option<HirType>>, coblang_hir::HirProgramFormatting)>,
     /// Last emitted sequential `-ftraceall` `(FileId, line, verb)` tuple inside the active basic block.
     pub(crate) last_emitted_stmt_trace: Option<(coblang_common::FileId, i32, String)>,
     /// Per-module Milestone M11 containment, `AS` alias, marker, and SSA post-lowering fixup state.
     pub(crate) m11_rules: RefCell<crate::lower_m11::ModuleM11UnitRules>,
+    /// Active inline-vs-outlined lowering policy for wide `19..=37`-digit decimal operations.
+    pub(crate) decimal_policy: FastDecimalLoweringPolicy,
+    /// Set of synthesized module-private `@__cobol_dec_*` helper function symbols already emitted in `module`.
+    pub(crate) outlined_decimal_helpers: BTreeSet<String>,
 }
 
 /// Dominated entry-block SSA constant and `CobolFieldViewOp` deduplication pool.
@@ -172,6 +179,8 @@ pub(crate) struct ProgramLowerCtx<'p, 'ctx, 'b> {
     pub(crate) prog: &'p HirProgram,
     /// Target pointer, `INDEX`, and `OBJECT REFERENCE` byte width.
     pub(crate) pointer_width: PointerByteWidth,
+    /// Target memory byte order (`Little` vs `Big`).
+    pub(crate) target_endianness: coblang_common::TargetEndianness,
     /// Owning `RETURN-CODE` storage symbol (`__coblang_rc_<root_idx>`).
     rc_slot_sym: String,
     /// Shared 8-byte native `i64` subscript scratch slot (`__coblang_idx_scratch`).
@@ -211,6 +220,49 @@ pub(crate) struct ProgramLowerCtx<'p, 'ctx, 'b> {
     /// Active entry-block `alloca` slots hoisting scalar `COMP-3` / `ZonedDecimal` items across a pure `PERFORM` loop.
     pub(crate) hoisted_loop_decimals:
         RefCell<BTreeMap<DataItemId, HoistedLoopDecimalSlot<'ctx, 'b>>>,
+}
+
+impl<'p, 'ctx> ProgramLowerCtx<'p, 'ctx, '_> {
+    /// Clones a standalone [`ProgramLowerCtx`] bound to `helper_entry_block` for synthesizing an outlined helper `func.func`.
+    ///
+    /// # Arguments
+    ///
+    /// * `helper_entry_block` - Entry block of the synthesized helper function.
+    /// * `seed_anchor` - Anchor `arith.constant 0 : i32` operation at index 0 of `helper_entry_block`.
+    /// * `fallback_val` - Dominated `0 : i32` SSA value produced by `seed_anchor`.
+    pub(crate) fn for_outlined_helper<'h>(
+        &self,
+        helper_entry_block: &'h Block<'ctx>,
+        seed_anchor: OperationRef<'ctx, 'h>,
+        fallback_val: Value<'ctx, 'h>,
+    ) -> ProgramLowerCtx<'p, 'ctx, 'h> {
+        let mut init_pool = EntryValuePool::default();
+        init_pool.i32_consts.insert(0, fallback_val);
+        ProgramLowerCtx {
+            prog: self.prog,
+            pointer_width: self.pointer_width,
+            target_endianness: self.target_endianness,
+            rc_slot_sym: self.rc_slot_sym.clone(),
+            idx_scratch_sym: self.idx_scratch_sym.clone(),
+            return_code_item_id: self.return_code_item_id,
+            storage: self.storage,
+            local_children: self.local_children,
+            canon_sym: self.canon_sym.clone(),
+            body_ctx: self.body_ctx,
+            is_udf_unit: false,
+            has_ec_tracking: false,
+            has_ec_declaratives: false,
+            active_proc_label: None,
+            alterable_procs: self.alterable_procs,
+            entry_block: helper_entry_block,
+            seed_anchor,
+            fallback_val,
+            entry_pool: RefCell::new(init_pool),
+            cond_stmt_span: std::cell::Cell::new(None),
+            non_aliased_fast_items: BTreeSet::new(),
+            hoisted_loop_decimals: RefCell::new(BTreeMap::new()),
+        }
+    }
 }
 
 /// Lowered SSA view `(ptr, byte_len, spec, root_id)` for an addressable [`HirPlace`].
@@ -319,6 +371,37 @@ pub fn lower_hir_to_cobol_mlir<'ctx>(
     source_map: &SourceMap,
     interner: &SymbolInterner,
 ) -> Result<VerifiedCobolMlirModule<'ctx>> {
+    lower_hir_to_cobol_mlir_with_policy(
+        ctx,
+        hir,
+        source_map,
+        interner,
+        FastDecimalLoweringPolicy::default(),
+    )
+}
+
+/// Lowers a resolved HIR compilation group into a verified `cobol` MLIR module using an explicit [`FastDecimalLoweringPolicy`].
+///
+/// # Arguments
+///
+/// * `ctx` - Owning [`CobolMlirContext`].
+/// * `hir` - Resolved HIR module produced by `coblang-sema`.
+/// * `source_map` - Source file map for diagnostic and MLIR debug locations.
+/// * `interner` - Symbol interner resolving identifiers and decimal literals.
+/// * `decimal_policy` - Policy controlling inline vs. module-outlined wide decimal helpers.
+///
+/// # Errors
+///
+/// Returns [`CoblangError::UnimplementedFeature`] for unsupported constructs,
+/// [`CoblangError::HirLowering`] if the module has zero programs, or [`CoblangError::MlirVerification`]
+/// if dialect verification fails.
+pub fn lower_hir_to_cobol_mlir_with_policy<'ctx>(
+    ctx: &'ctx CobolMlirContext,
+    hir: &ResolvedHirModule,
+    source_map: &SourceMap,
+    interner: &SymbolInterner,
+    decimal_policy: FastDecimalLoweringPolicy,
+) -> Result<VerifiedCobolMlirModule<'ctx>> {
     if hir.0.programs.is_empty() && hir.0.classes.is_empty() && hir.0.functions.is_empty() {
         return Err(CoblangError::HirLowering {
             construct: "HirModule",
@@ -381,6 +464,7 @@ pub fn lower_hir_to_cobol_mlir<'ctx>(
     let mut state = ModuleLowerState {
         ctx,
         pointer_width: hir.0.pointer_width,
+        target_endianness: hir.0.target_endianness,
         source_map,
         interner,
         module: Module::new(ctx.unknown_location()),
@@ -396,6 +480,8 @@ pub fn lower_hir_to_cobol_mlir<'ctx>(
         udf_param_types,
         last_emitted_stmt_trace: None,
         m11_rules: RefCell::new(crate::lower_m11::ModuleM11UnitRules::default()),
+        decimal_policy,
+        outlined_decimal_helpers: BTreeSet::new(),
     };
     emit_module_shared_globals(has_oo, emitted_rc_roots, &mut state)?;
 
@@ -521,6 +607,10 @@ fn collect_program_tree<'a>(
             String::new()
         };
 
+    let prog_enc = canon
+        .strip_prefix("__coblang_prog_")
+        .unwrap_or(&canon)
+        .to_owned();
     tables
         .in_module_programs
         .entry(orig.trim().to_ascii_uppercase())
@@ -530,11 +620,20 @@ fn collect_program_tree<'a>(
     for para in &prog.procedures {
         if let Some(alt) = find_para_alt_entry(para) {
             let alt_orig = interner.resolve_original(alt.entry_name).unwrap_or("ENTRY");
-            let alt_base = mangle_program_symbol(alt_orig, SymbolMangleStyle::CobolCanonical);
+            let alt_prog_mangled =
+                mangle_program_symbol(alt_orig, SymbolMangleStyle::CobolCanonical);
+            let alt_enc = alt_prog_mangled
+                .strip_prefix("__coblang_prog_")
+                .unwrap_or(&alt_prog_mangled);
+            let alt_base = format!("__coblang_alt_{prog_enc}__{alt_enc}");
             let alt_canon = if tables.used_syms.insert(alt_base.clone()) {
                 alt_base
             } else {
-                let unique = format!("{alt_base}_e{}_{}", prog.id.as_u32(), para.id.as_u32());
+                let unique = format!(
+                    "__coblang_alt_{prog_enc}_e{}_{}__{alt_enc}",
+                    prog.id.as_u32(),
+                    para.id.as_u32()
+                );
                 let _ = tables.used_syms.insert(unique.clone());
                 unique
             };
@@ -1236,7 +1335,11 @@ fn emit_perform_and_alter_globals(
 
     for (&pid, &init_target) in alterable_procs {
         let asym = format!("__cobol_alter_{canon_sym}_{pid}");
-        let init_bytes = init_target.to_ne_bytes();
+        let init_bytes = if state.target_endianness.is_big_endian() {
+            init_target.to_be_bytes()
+        } else {
+            init_target.to_le_bytes()
+        };
         let a_op = CobolStorageOp {
             sym_name: &asym,
             storage_kind: StorageKind::Working,
@@ -1324,6 +1427,7 @@ fn emit_program_or_para_body(
         let prog_ctx = ProgramLowerCtx {
             prog: env.prog,
             pointer_width: state.pointer_width,
+            target_endianness: state.target_endianness,
             rc_slot_sym: String::from(rc_slot_sym),
             idx_scratch_sym: String::from("__coblang_idx_scratch"),
             return_code_item_id: env.return_code_item_id,
@@ -1356,15 +1460,19 @@ fn emit_program_or_para_body(
             .build_with_target_prog(target_prog_opt, state.ctx, loc)?;
             let _ = entry_block.append_operation(pr_op);
         }
-        if spec.body_ctx == BodyExecContext::ProgramEntry && !prog_ctx.is_udf_unit {
-            crate::lower_m13::emit_implicit_fallthrough_debug_epilogue(
-                spec.span,
-                &entry_block,
-                &prog_ctx,
-                state,
-                loc,
-            )?;
-            crate::lower_m11::emit_returning_item_sync(&entry_block, &prog_ctx, state, loc)?;
+        if spec.body_ctx == BodyExecContext::ProgramEntry {
+            if prog_ctx.is_udf_unit {
+                crate::lower_m11::emit_udf_returning_len_sync(&entry_block, &prog_ctx, state, loc)?;
+            } else {
+                crate::lower_m13::emit_implicit_fallthrough_debug_epilogue(
+                    spec.span,
+                    &entry_block,
+                    &prog_ctx,
+                    state,
+                    loc,
+                )?;
+                crate::lower_m11::emit_returning_item_sync(&entry_block, &prog_ctx, state, loc)?;
+            }
         }
     }
 
@@ -9166,6 +9274,33 @@ fn try_lower_fast_numeric_edited_move<'ctx, 'b, 'e: 'b>(
             },
         );
     }
+    if eval_w == FastNumericWidth::Bits64
+        && (state.pointer_width == PointerByteWidth::Bytes4
+            || matches!(
+                state.decimal_policy.opt_level,
+                coblang_common::OptimizationLevel::O3
+            ))
+        && crate::fast_decimal::is_inline_simd_scatter_eligible(&tpl)
+    {
+        let dst_view = lower_place_view(dst, block, prog_ctx, state)?;
+        let scale_diff = i32::from(scale.get()) - i32::from(src_scale);
+        crate::fast_decimal::emit_inline_fast_numeric_edited_move(
+            src_val,
+            scale_diff,
+            &tpl,
+            dst_view.ptr,
+            block,
+            prog_ctx,
+            state,
+            loc,
+        );
+        if prog_ctx.non_aliased_fast_items.contains(&dst.item) {
+            bb_cache.remove(dst.item);
+        } else {
+            bb_cache.clear();
+        }
+        return Ok(FastMoveOutcome::Emitted);
+    }
     let (val_lo, val_hi) = if eval_w == FastNumericWidth::Bits64 {
         let z64 = emit_i64(0, block, prog_ctx, state, loc);
         let neg1_64 = emit_i64(-1, block, prog_ctx, state, loc);
@@ -9484,11 +9619,20 @@ fn emit_alpha_eq_chunk_val<'ctx, 'b, 'e: 'b>(
         }
     }
     let [b0, b1, b2, b3, _, _, _, _] = word_bytes;
-    let packed_word = match chunk_sz {
-        1 => u64::from(b0),
-        2 => u64::from(u16::from_ne_bytes([b0, b1])),
-        4 => u64::from(u32::from_ne_bytes([b0, b1, b2, b3])),
-        _ => u64::from_ne_bytes(word_bytes),
+    let packed_word = if state.target_endianness.is_big_endian() {
+        match chunk_sz {
+            1 => u64::from(b0),
+            2 => u64::from(u16::from_be_bytes([b0, b1])),
+            4 => u64::from(u32::from_be_bytes([b0, b1, b2, b3])),
+            _ => u64::from_be_bytes(word_bytes),
+        }
+    } else {
+        match chunk_sz {
+            1 => u64::from(b0),
+            2 => u64::from(u16::from_le_bytes([b0, b1])),
+            4 => u64::from(u32::from_le_bytes([b0, b1, b2, b3])),
+            _ => u64::from_le_bytes(word_bytes),
+        }
     };
     let signed_word = i64::from_ne_bytes(packed_word.to_ne_bytes());
     if chunk_sz == 8 {
@@ -9560,7 +9704,7 @@ fn emit_alpha_be_chunk_val<'ctx, 'b, 'e: 'b>(
         && offset < *static_len
     {
         let loaded = emit_alpha_eq_chunk_val(opnd, offset, chunk_sz, block, prog_ctx, state, loc);
-        if chunk_sz == 1 || cfg!(target_endian = "big") {
+        if chunk_sz == 1 || state.target_endianness.is_big_endian() {
             return loaded;
         }
         return append_val(
@@ -9948,7 +10092,9 @@ fn lower_return<'ctx, 'b, 'e: 'b>(
                 );
                 let set_op = CobolSetReturnCodeOp { code: cval }.build(state.ctx, loc)?;
                 let _ = block.append_operation(set_op);
-            } else if !prog_ctx.is_udf_unit {
+            } else if prog_ctx.is_udf_unit {
+                crate::lower_m11::emit_udf_returning_len_sync(block, prog_ctx, state, loc)?;
+            } else {
                 crate::lower_m11::emit_returning_item_sync(block, prog_ctx, state, loc)?;
             }
             let gb_mode = match mode {
@@ -9979,7 +10125,10 @@ fn register_udf_units_m12<'a>(
     sym_tables: &mut ProgramSymbolTables,
     emitted_rc_roots: &mut Vec<(String, SourceSpan)>,
     udf_unit_ids: &mut BTreeSet<ProgramUnitId>,
-    udf_param_types: &mut BTreeMap<String, (Vec<HirType>, coblang_hir::HirProgramFormatting)>,
+    udf_param_types: &mut BTreeMap<
+        String,
+        (Vec<Option<HirType>>, coblang_hir::HirProgramFormatting),
+    >,
     flattened: &mut Vec<(&'a HirProgram, String)>,
 ) {
     for (udf_idx, udf) in functions.iter().enumerate() {
@@ -9990,12 +10139,21 @@ fn register_udf_units_m12<'a>(
             .unwrap_or("UDF");
         let ext_upper = ext_orig.trim().to_ascii_uppercase();
         let udf_key = format!("__UDF_{ext_upper}");
-        let param_tys: Vec<HirType> = udf
+        let param_tys: Vec<Option<HirType>> = udf
             .body
             .using_params
             .iter()
-            .filter_map(|up| udf.body.data_items.get(up.item.as_u32() as usize))
-            .map(|di| di.ty.clone())
+            .filter(|up| up.source == coblang_hir::HirParamSource::Using)
+            .map(|up| {
+                if up.length_mode == coblang_hir::HirParamLengthMode::AnyLength {
+                    None
+                } else {
+                    udf.body
+                        .data_items
+                        .get(up.item.as_u32() as usize)
+                        .map(|di| di.ty.clone())
+                }
+            })
             .collect();
         let _ = udf_param_types.insert(udf_key.clone(), (param_tys, udf.body.formatting));
         let base_canon = mangle_program_symbol(ext_orig, SymbolMangleStyle::CobolCanonical);
@@ -10084,17 +10242,7 @@ fn compute_place_item_lengths<'ctx, 'b, 'e: 'b>(
     state: &mut ModuleLowerState<'_, 'ctx>,
     loc: Location<'ctx>,
 ) -> Result<(Value<'ctx, 'b>, Value<'ctx, 'b>)> {
-    let any_len_slot = prog_ctx
-        .prog
-        .using_params
-        .iter()
-        .filter(|p| p.source == coblang_hir::HirParamSource::Using)
-        .enumerate()
-        .find(|(_, p)| {
-            p.item == place.item && p.length_mode == coblang_hir::HirParamLengthMode::AnyLength
-        })
-        .map(|(ord, _)| ord + usize::from(prog_ctx.is_udf_unit));
-
+    let any_len_slot = find_any_length_using_slot(place.item, prog_ctx);
     let pic_l_dep = (!place
         .check_mask
         .contains(ExceptionCheckMask::STATIC_PIC_L_LEN))
@@ -10140,6 +10288,16 @@ fn compute_place_item_lengths<'ctx, 'b, 'e: 'b>(
         )
     }) {
         compute_dynamic_elem_len(it, place.check_mask, place.span, block, prog_ctx, state)?
+    } else if place.refmod.is_some()
+        && let Some(it) = hir_item.filter(|it| it.parent.is_some())
+        && prog_has_marker_item(
+            prog_ctx.prog,
+            state.interner,
+            "__COBLANG_REFMOD_GROUP_BOUNDS",
+        )
+    {
+        let group_rem = compute_root_group_remaining_extent(it, prog_ctx.prog, static_elem_len);
+        emit_i64(i64::from(group_rem.max(1)), block, prog_ctx, state, loc)
     } else {
         emit_i64(
             i64::from(static_elem_len.max(1)),
@@ -10175,6 +10333,57 @@ fn compute_place_item_lengths<'ctx, 'b, 'e: 'b>(
         )
     };
     Ok((base_item_len_val, len_i64))
+}
+
+/// Resolves the runtime `USING` parameter slot index for a `PIC X ANY LENGTH` formal item.
+///
+/// # Arguments
+///
+/// * `item_id` - Target [`DataItemId`] referenced by a place expression.
+/// * `prog_ctx` - Active program lowering context.
+#[must_use]
+fn find_any_length_using_slot(
+    item_id: DataItemId,
+    prog_ctx: &ProgramLowerCtx<'_, '_, '_>,
+) -> Option<usize> {
+    prog_ctx
+        .prog
+        .using_params
+        .iter()
+        .filter(|p| p.source == coblang_hir::HirParamSource::Using)
+        .enumerate()
+        .find(|(_, p)| {
+            p.item == item_id && p.length_mode == coblang_hir::HirParamLengthMode::AnyLength
+        })
+        .map(|(ord, _)| ord + usize::from(prog_ctx.is_udf_unit))
+}
+
+/// Computes the remaining byte extent from `item`'s offset to the end of its enclosing root `01` group.
+///
+/// # Arguments
+///
+/// * `item` - Subordinate [`HirDataItem`] being reference-modified.
+/// * `prog` - Enclosing [`HirProgram`].
+/// * `static_elem_len` - Fallback static element byte size.
+#[must_use]
+fn compute_root_group_remaining_extent(
+    item: &HirDataItem,
+    prog: &HirProgram,
+    static_elem_len: u32,
+) -> u32 {
+    let mut root = item;
+    for _ in 0..prog.data_items.len() {
+        let Some(p) = root
+            .parent
+            .and_then(|pid| prog.data_items.get(pid.as_u32() as usize))
+        else {
+            break;
+        };
+        root = p;
+    }
+    root.total_byte_size
+        .saturating_sub(item.byte_offset.as_u32())
+        .max(static_elem_len)
 }
 
 /// Emits program-entry startup prologues (M11, M12, M13, M20, deferred `.bss`) or paragraph debug reset.

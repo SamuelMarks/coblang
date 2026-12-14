@@ -273,3 +273,24 @@ fn exception_check_mask_operations() {
     assert!(!cleared.contains(ExceptionCheckMask::BOUND_FATAL));
     assert!(!empty.contains(ExceptionCheckMask::SIZE_ERROR));
 }
+
+/// Verifies [`coblang_hir::HirFileRetrySpec`] ABI bitfield encoding and decoding round-trips.
+#[test]
+fn hir_file_retry_spec_abi_bits_roundtrip() {
+    use coblang_hir::HirFileRetrySpec;
+
+    for spec in [
+        HirFileRetrySpec::None,
+        HirFileRetrySpec::Forever,
+        HirFileRetrySpec::Seconds(45),
+        HirFileRetrySpec::Times(12),
+    ] {
+        let encoded = spec.encode_abi_bits();
+        assert_eq!(HirFileRetrySpec::decode_abi_bits(encoded), spec);
+        assert_eq!(HirFileRetrySpec::decode_abi_bits(encoded | 0x5A), spec);
+    }
+    assert_eq!(
+        HirFileRetrySpec::decode_abi_bits(0x3F),
+        HirFileRetrySpec::None
+    );
+}

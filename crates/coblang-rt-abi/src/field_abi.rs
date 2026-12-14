@@ -416,8 +416,8 @@ pub fn flush_staged_display_to(
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_disp_flush(device: i32, advancing: i32) -> i32 {
-    let mut out = io::stdout();
-    let mut err = io::stderr();
+    let mut out = crate::cob_lifecycle_abi::HostStdoutWriter;
+    let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
     flush_staged_display_to(device, advancing, &mut out, &mut err)
 }
 

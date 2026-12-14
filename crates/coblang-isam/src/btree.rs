@@ -4,13 +4,16 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
-use coblang_common::{CoblangError, FileStatusKind, Result};
+use coblang_common::{CoblangError, FileConnectorId, FileStatusKind, RecordLockSlotOffset, Result};
+use coblang_fileio::{FileLockRegistry, LockMode, LockOutcome, ReadLockPolicy};
 
 use crate::page::{
     CleanPageCacheCapacity, DiskAccessPerm, DiskPageIo, DuplicateKeyPolicy, IsamSchema, KeyIndexId,
     MAX_ALTERNATE_KEYS, MAX_KEY_BYTES, MemoryDisk, MemoryPageIo, PAGE_PAYLOAD_BYTES, PAGE_SIZE,
-    PageId, PageIo, PageKind, Pager, PayloadReader, SlotIndex, build_framed_page,
+    PageId, PageIo, PageKind, PageWritePolicy, Pager, PayloadReader, SharedCacheCoherency,
+    SlotIndex, build_framed_page,
 };
+use crate::wal::{WalAttachMode, WalHeader, WalStoragePort};
 
 /// Maximum payload byte length stored inline inside a [`BTreeLeafNode`] entry (`768` bytes).
 ///
@@ -1534,6 +1537,134 @@ pub enum DuplicateStatusPolicy {
     GnuBdb,
 }
 
+/// Record-lock coordination state bound to an [`IsamFile`] connector.
+#[derive(Debug, Clone)]
+struct IsamLockBinding {
+    /// Shared intra-process & OS byte-range lock coordinator.
+    locks: FileLockRegistry,
+    /// Physical or virtual path registered in `locks`.
+    path: PathBuf,
+    /// Connector identifier owning locks in `locks`.
+    connector: FileConnectorId,
+    /// Active connector [`LockMode`] (`Automatic`, `Manual`, or `Exclusive`).
+    lock_mode: LockMode,
+    /// Most recent automatically acquired single-record lock slot (`None` under `WITH KEPT LOCK`).
+    auto_locked_slot: Option<RecordLockSlotOffset>,
+}
+
+/// Bumps every tree epoch when `sess.pager.refresh_if_generation_changed()` detects cross-process commits.
+///
+/// # Arguments
+///
+/// * `sess` - Active open ISAM session.
+fn refresh_active_session_generation(sess: &mut ActiveSession) -> Result<()> {
+    if sess.pager.refresh_if_generation_changed()? {
+        for ep in &mut sess.epochs {
+            *ep = ep.wrapping_add(1);
+        }
+    }
+    Ok(())
+}
+
+/// Applies record-lock contention checks (`"51"`) and updates automatic/kept locks for `slot`.
+///
+/// # Arguments
+///
+/// * `binding` - Mutable [`IsamLockBinding`].
+/// * `is_io_mode` - `true` when the connector is opened in `IsamOpenMode::Io`.
+/// * `policy` - Per-statement [`ReadLockPolicy`].
+/// * `slot` - Primary-key [`RecordLockSlotOffset`] of the candidate record.
+fn apply_isam_read_lock(
+    binding: &mut IsamLockBinding,
+    is_io_mode: bool,
+    policy: ReadLockPolicy,
+    slot: RecordLockSlotOffset,
+) -> LockOutcome {
+    if policy == ReadLockPolicy::WithNoLock {
+        if let Some(prev) = binding.auto_locked_slot.take() {
+            binding
+                .locks
+                .release_single_lock_slot(&binding.path, binding.connector, prev);
+        }
+        return LockOutcome::Granted;
+    }
+    if let LockOutcome::Denied(kind) =
+        binding
+            .locks
+            .check_slot_not_locked_by_other(&binding.path, binding.connector, slot)
+    {
+        return LockOutcome::Denied(kind);
+    }
+    if policy != ReadLockPolicy::WithKeptLock
+        && let Some(prev) = binding.auto_locked_slot.take()
+        && prev != slot
+    {
+        binding
+            .locks
+            .release_single_lock_slot(&binding.path, binding.connector, prev);
+    }
+    let explicit_lock = matches!(
+        policy,
+        ReadLockPolicy::WithLock | ReadLockPolicy::WithKeptLock
+    );
+    let should_acquire = is_io_mode && (explicit_lock || binding.lock_mode == LockMode::Automatic);
+    if should_acquire {
+        let out = binding
+            .locks
+            .acquire_record_lock_slot(&binding.path, binding.connector, slot);
+        if let LockOutcome::Denied(kind) = out {
+            return LockOutcome::Denied(kind);
+        }
+        if policy != ReadLockPolicy::WithKeptLock {
+            binding.auto_locked_slot = Some(slot);
+        }
+    }
+    LockOutcome::Granted
+}
+
+/// Verifies that `slot` is not locked by another connector or OS process before `REWRITE` / `DELETE`.
+///
+/// # Arguments
+///
+/// * `binding` - Optional [`IsamLockBinding`].
+/// * `slot` - Primary-key [`RecordLockSlotOffset`].
+fn check_isam_mutation_lock(
+    binding: Option<&IsamLockBinding>,
+    slot: RecordLockSlotOffset,
+) -> Option<FileStatusKind> {
+    let b = binding?;
+    match b
+        .locks
+        .check_slot_not_locked_by_other(&b.path, b.connector, slot)
+    {
+        LockOutcome::Granted => None,
+        LockOutcome::Denied(kind) => Some(kind),
+    }
+}
+
+/// Releases a single-record lock on `slot` following a successful `REWRITE` or `DELETE` in `Automatic` mode.
+///
+/// # Arguments
+///
+/// * `binding` - Optional mutable [`IsamLockBinding`].
+/// * `slot` - Primary-key [`RecordLockSlotOffset`].
+/// * `always_release` - `true` for `DELETE` (deleted records never retain a lock).
+fn release_isam_mutation_lock(
+    binding: Option<&mut IsamLockBinding>,
+    slot: RecordLockSlotOffset,
+    always_release: bool,
+) {
+    let Some(b) = binding else {
+        return;
+    };
+    if always_release || b.lock_mode == LockMode::Automatic {
+        if b.auto_locked_slot == Some(slot) {
+            b.auto_locked_slot = None;
+        }
+        b.locks.release_single_lock_slot(&b.path, b.connector, slot);
+    }
+}
+
 /// Stateful pure-Rust COBOL `ORGANIZATION IS INDEXED` (`ISAM`) file connector (`Milestone M15`).
 pub struct IsamFile {
     /// Storage factory creating/reopening `PageIo` handles.
@@ -1554,6 +1685,12 @@ pub struct IsamFile {
     duplicate_status_policy: DuplicateStatusPolicy,
     /// Configured clean-page LRU buffer pool capacity applied on `OPEN`.
     clean_page_cache_capacity: CleanPageCacheCapacity,
+    /// Cross-process `tx_generation` cache-coherency policy applied on `OPEN`.
+    shared_coherency: SharedCacheCoherency,
+    /// Dirty-page flush policy (`WriteThrough` vs `CoalesceDirtyPages`) applied on `OPEN`.
+    write_policy: PageWritePolicy,
+    /// Optional record-lock registry binding for `"51"` record locking across connectors and OS processes.
+    lock_binding: Option<IsamLockBinding>,
     /// Set to `true` after `CLOSE WITH LOCK`, causing subsequent `OPEN` to return `"38"`.
     closed_with_lock: bool,
     /// Active open session (`None` when closed).
@@ -1658,9 +1795,171 @@ impl IsamFile {
             strict_keycheck: true,
             duplicate_status_policy: DuplicateStatusPolicy::Iso85,
             clean_page_cache_capacity: CleanPageCacheCapacity::DEFAULT,
+            shared_coherency: SharedCacheCoherency::LocalConnectorOnly,
+            write_policy: PageWritePolicy::WriteThrough,
+            lock_binding: None,
             closed_with_lock: false,
             session: None,
         }
+    }
+
+    /// Configures cross-process `tx_generation` cache coherency on `self` and any active session.
+    ///
+    /// # Arguments
+    ///
+    /// * `policy` - [`SharedCacheCoherency`] mode for shared vs exclusive opens.
+    pub fn set_shared_coherency(&mut self, policy: SharedCacheCoherency) {
+        self.shared_coherency = policy;
+        if let Some(SessionState::Active(sess)) = self.session.as_mut() {
+            sess.pager.set_shared_coherency(policy);
+        }
+    }
+
+    /// Configures dirty-page write-back coalescing (`WITH BULK-ADDITION` / WASI batching) on `self`.
+    ///
+    /// # Arguments
+    ///
+    /// * `policy` - [`PageWritePolicy`] mode for write-through vs coalesced flushing.
+    pub fn set_write_policy(&mut self, policy: PageWritePolicy) {
+        self.write_policy = policy;
+        if let Some(SessionState::Active(sess)) = self.session.as_mut() {
+            sess.pager.set_write_policy(policy);
+        }
+    }
+
+    /// Binds a [`FileLockRegistry`] for cross-connector and cross-process record locking (`"51"`).
+    ///
+    /// # Arguments
+    ///
+    /// * `locks` - Shared [`FileLockRegistry`].
+    /// * `path` - Physical or virtual file path.
+    /// * `connector` - Owning [`FileConnectorId`].
+    /// * `lock_mode` - Connector [`LockMode`].
+    pub fn bind_record_locks(
+        &mut self,
+        locks: FileLockRegistry,
+        path: impl Into<PathBuf>,
+        connector: FileConnectorId,
+        lock_mode: LockMode,
+    ) {
+        self.lock_binding = Some(IsamLockBinding {
+            locks,
+            path: path.into(),
+            connector,
+            lock_mode,
+            auto_locked_slot: None,
+        });
+    }
+
+    /// Releases all record locks currently held by this connector (`UNLOCK file`).
+    pub fn unlock_records(&mut self) {
+        if let Some(binding) = self.lock_binding.as_mut() {
+            binding.auto_locked_slot = None;
+            binding
+                .locks
+                .release_all_record_locks(&binding.path, binding.connector);
+        }
+    }
+
+    /// Flushes any coalesced dirty pages (`WITH BULK-ADDITION` / WASI) and syncs underlying storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] if flushing or syncing fails.
+    pub fn sync_flush(&mut self) -> Result<()> {
+        if let Some(SessionState::Active(sess)) = self.session.as_mut() {
+            sess.pager.sync_storage()?;
+        }
+        Ok(())
+    }
+
+    /// Attaches a `COBLWAL1` undo journal to the active session, replaying any uncheckpointed crash journal.
+    ///
+    /// # Arguments
+    ///
+    /// * `storage` - Boxed [`WalStoragePort`] (`OsWalStorage` or `InMemoryWalStorage`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] if crash recovery fails.
+    pub fn attach_wal_to_active_session(
+        &mut self,
+        storage: Box<dyn WalStoragePort>,
+    ) -> Result<Option<WalHeader>> {
+        self.attach_wal_with_mode(storage, WalAttachMode::RecoverOrphanedCrash)
+    }
+
+    /// Attaches or resumes a `COBLWAL1` undo journal on the active session under `mode`.
+    ///
+    /// # Arguments
+    ///
+    /// * `storage` - Boxed [`WalStoragePort`] (`OsWalStorage` or `InMemoryWalStorage`).
+    /// * `mode` - Crash-recovery vs live-transaction resume disposition.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] if crash recovery or journal frame verification fails.
+    pub fn attach_wal_with_mode(
+        &mut self,
+        storage: Box<dyn WalStoragePort>,
+        mode: WalAttachMode,
+    ) -> Result<Option<WalHeader>> {
+        if let Some(SessionState::Active(sess)) = self.session.as_mut() {
+            let recovered = sess.pager.attach_wal_with_mode(storage, mode)?;
+            if recovered.is_some() {
+                for ep in &mut sess.epochs {
+                    *ep = ep.wrapping_add(1);
+                }
+            }
+            Ok(recovered)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Returns `true` when the active session has an uncommitted `COBLWAL1` transaction.
+    #[must_use]
+    pub fn has_active_wal_transaction(&self) -> bool {
+        match self.session.as_ref() {
+            Some(SessionState::Active(sess)) => sess.pager.has_active_wal_transaction(),
+            _ => false,
+        }
+    }
+
+    /// Flushes dirty pages, checkpoints the `COBLWAL1` journal, and releases held record locks (`COMMIT`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] if flushing, syncing, or clearing the `.wal` journal fails.
+    pub fn commit_wal_transaction(&mut self) -> Result<()> {
+        if let Some(SessionState::Active(sess)) = self.session.as_mut() {
+            sess.pager.commit_wal_transaction()?;
+        }
+        self.unlock_records();
+        Ok(())
+    }
+
+    /// Replays `COBLWAL1` undo frames in reverse order, restores `PageId::HEADER`, invalidates FPI hints,
+    /// and releases held record locks (`O(dirty_pages)` `ROLLBACK`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] if journal replay or header restoration fails.
+    pub fn rollback_wal_transaction(&mut self) -> Result<bool> {
+        let rolled_back = if let Some(SessionState::Active(sess)) = self.session.as_mut() {
+            let changed = sess.pager.rollback_wal_transaction()?;
+            if changed {
+                for ep in &mut sess.epochs {
+                    *ep = ep.wrapping_add(1);
+                }
+                sess.last_read_primary_key = None;
+            }
+            changed
+        } else {
+            false
+        };
+        self.unlock_records();
+        Ok(rolled_back)
     }
 
     /// Configures the bounded [`CleanPageCacheCapacity`] applied to sessions opened on `self`.
@@ -1799,6 +2098,8 @@ impl IsamFile {
                 let io = self.factory.create_truncated()?;
                 let mut pager = Pager::create_new(io, self.schema.clone())?;
                 pager.set_clean_page_cache_capacity(self.clean_page_cache_capacity);
+                pager.set_shared_coherency(self.shared_coherency);
+                pager.set_write_policy(self.write_policy);
                 self.session = Some(SessionState::Active(Box::new(ActiveSession {
                     mode,
                     pager,
@@ -1833,6 +2134,7 @@ impl IsamFile {
         let io = self.factory.open_existing(DiskAccessPerm::ReadOnly)?;
         let mut pager = Pager::open_existing(io)?;
         pager.set_clean_page_cache_capacity(self.clean_page_cache_capacity);
+        pager.set_shared_coherency(self.shared_coherency);
         if !self.apply_opened_schema_validation(&pager.header().schema) {
             return Ok(FileStatusKind::AttributeConflict39);
         }
@@ -1875,6 +2177,8 @@ impl IsamFile {
             return Ok(FileStatusKind::FileNotFound35);
         };
         pager.set_clean_page_cache_capacity(self.clean_page_cache_capacity);
+        pager.set_shared_coherency(self.shared_coherency);
+        pager.set_write_policy(self.write_policy);
 
         let last_seq_written_primary_key = if mode == IsamOpenMode::Extend {
             let max_bound = vec![0xFF_u8; MAX_KEY_BYTES];
@@ -1924,6 +2228,8 @@ impl IsamFile {
         let io = self.factory.open_existing(DiskAccessPerm::ReadWrite)?;
         let mut pager = Pager::open_existing(io)?;
         pager.set_clean_page_cache_capacity(self.clean_page_cache_capacity);
+        pager.set_shared_coherency(self.shared_coherency);
+        pager.set_write_policy(self.write_policy);
         if !self.apply_opened_schema_validation(&pager.header().schema) {
             return Ok(FileStatusKind::AttributeConflict39);
         }
@@ -1965,13 +2271,24 @@ impl IsamFile {
     ///
     /// * `disposition` - [`CloseDisposition::Normal`] or [`CloseDisposition::WithLock`].
     pub fn close(&mut self, disposition: CloseDisposition) -> FileStatusKind {
-        if self.session.take().is_none() {
+        let Some(taken) = self.session.take() else {
             return FileStatusKind::NotOpenOnClose42;
+        };
+        let mut flush_err = false;
+        if let SessionState::Active(mut sess) = taken
+            && sess.pager.flush_coalesced().is_err()
+        {
+            flush_err = true;
         }
+        self.unlock_records();
         if disposition == CloseDisposition::WithLock {
             self.closed_with_lock = true;
         }
-        FileStatusKind::Success00
+        if flush_err {
+            FileStatusKind::PermanentError30
+        } else {
+            FileStatusKind::Success00
+        }
     }
 
     /// Executes generic/partial-key or full-key COBOL `START` (`=`, `>`, `>=`, `<`, `<=`).
@@ -2018,6 +2335,7 @@ impl IsamFile {
         if !matches!(sess.mode, IsamOpenMode::Input | IsamOpenMode::Io) {
             return Ok(FileStatusKind::ReadWrongOpenMode47);
         }
+        refresh_active_session_generation(sess)?;
         sess.last_read_primary_key = None;
         if relation == StartRelation::Equal
             && partial_raw_key.len() == full_len
@@ -2100,7 +2418,23 @@ impl IsamFile {
     ///
     /// Returns [`CoblangError`] on underlying storage I/O or page-checksum corruption.
     pub fn read_next(&mut self) -> Result<(FileStatusKind, Option<Vec<u8>>)> {
-        self.read_sequential_impl(SeqReadDir::Next)
+        self.read_sequential_impl(SeqReadDir::Next, ReadLockPolicy::DefaultLock)
+    }
+
+    /// Executes sequential forward `READ NEXT` honoring per-statement `lock_policy` (`"51"`).
+    ///
+    /// # Arguments
+    ///
+    /// * `lock_policy` - Per-statement [`ReadLockPolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] on underlying storage I/O or page-checksum corruption.
+    pub fn read_next_with_lock(
+        &mut self,
+        lock_policy: ReadLockPolicy,
+    ) -> Result<(FileStatusKind, Option<Vec<u8>>)> {
+        self.read_sequential_impl(SeqReadDir::Next, lock_policy)
     }
 
     /// Executes sequential backward `READ PREVIOUS` along the active Key of Reference.
@@ -2109,7 +2443,23 @@ impl IsamFile {
     ///
     /// Returns [`CoblangError`] on underlying storage I/O or page-checksum corruption.
     pub fn read_previous(&mut self) -> Result<(FileStatusKind, Option<Vec<u8>>)> {
-        self.read_sequential_impl(SeqReadDir::Previous)
+        self.read_sequential_impl(SeqReadDir::Previous, ReadLockPolicy::DefaultLock)
+    }
+
+    /// Executes sequential backward `READ PREVIOUS` honoring per-statement `lock_policy` (`"51"`).
+    ///
+    /// # Arguments
+    ///
+    /// * `lock_policy` - Per-statement [`ReadLockPolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError`] on underlying storage I/O or page-checksum corruption.
+    pub fn read_previous_with_lock(
+        &mut self,
+        lock_policy: ReadLockPolicy,
+    ) -> Result<(FileStatusKind, Option<Vec<u8>>)> {
+        self.read_sequential_impl(SeqReadDir::Previous, lock_policy)
     }
 
     /// Internal shared sequential `READ NEXT` / `READ PREVIOUS` implementation.
@@ -2117,9 +2467,11 @@ impl IsamFile {
     /// # Arguments
     ///
     /// * `dir` - Forward (`Next`) vs backward (`Previous`) traversal direction.
+    /// * `lock_policy` - Per-statement [`ReadLockPolicy`].
     fn read_sequential_impl(
         &mut self,
         dir: SeqReadDir,
+        lock_policy: ReadLockPolicy,
     ) -> Result<(FileStatusKind, Option<Vec<u8>>)> {
         if self.access_mode == IsamAccessMode::Random {
             return Ok((FileStatusKind::ReadWrongOpenMode47, None));
@@ -2138,6 +2490,7 @@ impl IsamFile {
         if !matches!(sess.mode, IsamOpenMode::Input | IsamOpenMode::Io) {
             return Ok((FileStatusKind::ReadWrongOpenMode47, None));
         }
+        refresh_active_session_generation(sess)?;
         sess.last_read_primary_key = None;
 
         let key_id = sess.key_of_ref;
@@ -2160,6 +2513,18 @@ impl IsamFile {
 
         let (primary_sort_key, record_bytes) =
             resolve_located_record(&mut sess.pager, &self.schema, key_id, &loc.entry)?;
+        if let Some(binding) = self.lock_binding.as_mut() {
+            let pk_raw = self
+                .schema
+                .primary_key()
+                .extract_within_validated_record(&record_bytes);
+            let slot = RecordLockSlotOffset::from_key_bytes(&pk_raw);
+            if let LockOutcome::Denied(kind) =
+                apply_isam_read_lock(binding, sess.mode == IsamOpenMode::Io, lock_policy, slot)
+            {
+                return Ok((kind, None));
+            }
+        }
         let key_spec = self.schema.key_spec(key_id)?;
         let has_more_dups = if key_spec.duplicates() == DuplicateKeyPolicy::AllowedFifo {
             let neighbor = match dir {
@@ -2208,6 +2573,27 @@ impl IsamFile {
         key_id: KeyIndexId,
         raw_key: &[u8],
     ) -> Result<(FileStatusKind, Option<Vec<u8>>)> {
+        self.read_by_key_with_lock(key_id, raw_key, ReadLockPolicy::DefaultLock)
+    }
+
+    /// Executes keyed random/dynamic `READ file [KEY IS key_id]` honoring per-statement `lock_policy` (`"51"`).
+    ///
+    /// # Arguments
+    ///
+    /// * `key_id` - Primary or alternate key index selector.
+    /// * `raw_key` - Exact full-width raw key bytes (`raw_key.len() == key_spec.total_byte_len()`).
+    /// * `lock_policy` - Per-statement [`ReadLockPolicy`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `key_id` or `raw_key.len()` is invalid, or
+    /// [`CoblangError`] on underlying storage failure.
+    pub fn read_by_key_with_lock(
+        &mut self,
+        key_id: KeyIndexId,
+        raw_key: &[u8],
+        lock_policy: ReadLockPolicy,
+    ) -> Result<(FileStatusKind, Option<Vec<u8>>)> {
         let key_id = self.remap_declared_key_id(key_id)?;
         let key_spec = self.schema.key_spec(key_id)?;
         if raw_key.len() != key_spec.total_byte_len() {
@@ -2236,6 +2622,7 @@ impl IsamFile {
         if !matches!(sess.mode, IsamOpenMode::Input | IsamOpenMode::Io) {
             return Ok((FileStatusKind::ReadWrongOpenMode47, None));
         }
+        refresh_active_session_generation(sess)?;
         sess.last_read_primary_key = None;
         sess.key_of_ref = key_id;
         if key_spec.is_suppressed(raw_key) {
@@ -2259,6 +2646,18 @@ impl IsamFile {
 
         let (primary_sort_key, record_bytes) =
             resolve_located_record(&mut sess.pager, &self.schema, key_id, &loc.entry)?;
+        if let Some(binding) = self.lock_binding.as_mut() {
+            let pk_raw = self
+                .schema
+                .primary_key()
+                .extract_within_validated_record(&record_bytes);
+            let slot = RecordLockSlotOffset::from_key_bytes(&pk_raw);
+            if let LockOutcome::Denied(kind) =
+                apply_isam_read_lock(binding, sess.mode == IsamOpenMode::Io, lock_policy, slot)
+            {
+                return Ok((kind, None));
+            }
+        }
         let has_more_dups = if self.duplicate_status_policy == DuplicateStatusPolicy::Iso85
             && key_spec.duplicates() == DuplicateKeyPolicy::AllowedFifo
         {
@@ -2322,6 +2721,7 @@ impl IsamFile {
         if !self.schema.record_bounds().contains_len(record.len()) {
             return Ok(FileStatusKind::RewriteLengthMismatch44);
         }
+        refresh_active_session_generation(sess)?;
 
         let primary_raw = self
             .schema
@@ -2407,6 +2807,7 @@ impl IsamFile {
         if sess.mode != IsamOpenMode::Io {
             return Ok(FileStatusKind::RewriteDeleteWrongOpenMode49);
         }
+        refresh_active_session_generation(sess)?;
         let prior_read_pk = sess.last_read_primary_key.take();
         if self.access_mode == IsamAccessMode::Sequential && prior_read_pk.is_none() {
             return Ok(FileStatusKind::NoPriorRead43);
@@ -2419,6 +2820,10 @@ impl IsamFile {
             .schema
             .primary_key()
             .extract_within_validated_record(record);
+        let primary_slot = RecordLockSlotOffset::from_key_bytes(&primary_raw);
+        if let Some(denied) = check_isam_mutation_lock(self.lock_binding.as_ref(), primary_slot) {
+            return Ok(denied);
+        }
         let primary_sort_key = self
             .schema
             .encode_key_for_spec(self.schema.primary_key(), &primary_raw);
@@ -2459,6 +2864,7 @@ impl IsamFile {
         };
 
         commit_rewrite_trees(sess, &primary_sort_key, &plans, record, &path_label)?;
+        release_isam_mutation_lock(self.lock_binding.as_mut(), primary_slot, false);
         Ok(if had_allowed_duplicate {
             FileStatusKind::SuccessDuplicateKey02
         } else {
@@ -2478,9 +2884,17 @@ impl IsamFile {
         if sess.mode != IsamOpenMode::Io || self.access_mode != IsamAccessMode::Sequential {
             return Ok(FileStatusKind::RewriteDeleteWrongOpenMode49);
         }
+        refresh_active_session_generation(sess)?;
         let Some(target_pk) = sess.last_read_primary_key.take() else {
             return Ok(FileStatusKind::NoPriorRead43);
         };
+        if let Some(binding) = self.lock_binding.as_mut()
+            && let Some(prev) = binding.auto_locked_slot.take()
+        {
+            binding
+                .locks
+                .release_single_lock_slot(&binding.path, binding.connector, prev);
+        }
         delete_by_encoded_primary_key(sess.as_mut(), &self.schema, &target_pk)
     }
 
@@ -2513,8 +2927,17 @@ impl IsamFile {
         if sess.mode != IsamOpenMode::Io || self.access_mode == IsamAccessMode::Sequential {
             return Ok(FileStatusKind::RewriteDeleteWrongOpenMode49);
         }
+        refresh_active_session_generation(sess)?;
+        let primary_slot = RecordLockSlotOffset::from_key_bytes(raw_primary_key);
+        if let Some(denied) = check_isam_mutation_lock(self.lock_binding.as_ref(), primary_slot) {
+            return Ok(denied);
+        }
         sess.last_read_primary_key = None;
-        delete_by_encoded_primary_key(sess.as_mut(), &self.schema, &target_pk)
+        let status = delete_by_encoded_primary_key(sess.as_mut(), &self.schema, &target_pk)?;
+        if status.code().is_success() {
+            release_isam_mutation_lock(self.lock_binding.as_mut(), primary_slot, true);
+        }
+        Ok(status)
     }
 }
 

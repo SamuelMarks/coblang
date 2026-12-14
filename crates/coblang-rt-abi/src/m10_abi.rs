@@ -72,9 +72,27 @@ pub unsafe extern "C" fn coblang_rt_accept(
             )
         };
     }
+    #[cfg(target_os = "wasi")]
+    if source == RuntimeAcceptSource::ConsoleLine
+        && let Some(line_bytes) = crate::cob_lifecycle_abi::try_read_wasi_redirected_stdin_line()
+    {
+        let mut cursor = io::Cursor::new(line_bytes);
+        let mut stderr = crate::cob_lifecycle_abi::HostStderrWriter;
+        // SAFETY: Forwarded directly from `coblang_rt_accept` caller preconditions.
+        return unsafe {
+            execute_accept_with_streams(
+                source,
+                is_omitted,
+                (dst_ptr, dst_len),
+                (spec_ptr, spec_len),
+                &mut cursor,
+                &mut stderr,
+            )
+        };
+    }
     let stdin = io::stdin();
     let mut stdin_lock = stdin.lock();
-    let mut stderr = io::stderr();
+    let mut stderr = crate::cob_lifecycle_abi::HostStderrWriter;
     // SAFETY: Forwarded directly from `coblang_rt_accept` caller preconditions.
     unsafe {
         execute_accept_with_streams(

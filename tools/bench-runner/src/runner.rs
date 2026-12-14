@@ -5,10 +5,15 @@ use std::path::{Path, PathBuf};
 use coblang_common::{CoblangError, Result, SpeedupRatioCeiling, TargetOsFamily};
 
 use crate::domain::{
-    BenchmarkHostPlatform, BenchmarkSuiteReport, BenchmarkTimeoutMs, BenchmarkWorkloadRow,
-    ByteSize, CoblangOptSlot, CompilerAvailabilityMode, CompilerModeMetrics, GeometricMeanStats,
-    GnuOracleKind, MeasuredRunCount, Microseconds, O3SlowdownTolerancePct, OracleSlotState,
-    RunnerHardwareMetadata, SampleStats, TableUpdateMode, WarmupCount, WorkloadStem,
+    BenchmarkHostPlatform, BenchmarkSuiteReport, BenchmarkSuiteTier, BenchmarkTimeoutMs,
+    BenchmarkWorkloadRow, ByteSize, CoblangOptSlot, CompilerAvailabilityMode, CompilerModeMetrics,
+    GeometricMeanStats, GnuOracleKind, MeasuredRunCount, Microseconds, O3SlowdownTolerancePct,
+    OracleSlotState, RunnerHardwareMetadata, SampleStats, TableUpdateMode, WarmupCount,
+    WorkloadStem,
+};
+use crate::enterprise::{
+    ENTERPRISE_SORT_MEMORY_BYTES, EnterpriseCompanionFile, EnterpriseLocTarget, STRESS_03_STEM,
+    format_self_exe_env_value, materialize_enterprise_suite, render_enterprise_telemetry_markdown,
 };
 use crate::hyperfine_json::parse_hyperfine_json;
 use crate::markdown::{
@@ -27,6 +32,8 @@ use crate::wasm_bench::{
 pub struct BenchmarkCliArgs {
     /// Directory containing clean-room `.cob` / `.cbl` benchmark workloads.
     pub suite_dir: PathBuf,
+    /// Selected benchmark suite scale tier (`standard` or `enterprise`).
+    pub tier: BenchmarkSuiteTier,
     /// Path to `BENCHMARKS.md` read or updated according to `update_mode`.
     pub markdown_out: PathBuf,
     /// Optional output file path for RFC 8259 JSON telemetry export.
@@ -148,6 +155,8 @@ struct SuiteExecContext<'a> {
     cobc_env: Vec<(String, String)>,
     /// Isolated subprocess environment variables for `GCC COBOL` (`gcobol`).
     gcobol_env: Vec<(String, String)>,
+    /// Companion copybook files staged into every compiler slot sandbox (`--tier=enterprise`).
+    companion_files: Vec<EnterpriseCompanionFile>,
     /// Filesystem boundary port.
     fs: &'a dyn BenchmarkFsPort,
     /// Process execution boundary port.
@@ -662,11 +671,16 @@ fn compile_and_probe_once(
     let raw_bytes = ctx.fs.read_bytes(&exe_path)?;
     let bin_size = ByteSize::from_raw(u64::try_from(raw_bytes.len()).unwrap_or(u64::MAX));
 
+    let mut run_env = slot_env.to_vec();
+    run_env.push((
+        String::from("COBLANG_BENCH_SELF_EXE"),
+        format_self_exe_env_value(exe_name, crate::HOST_OS_FAMILY),
+    ));
     let run_spec = BenchCommandSpec {
         program: exe_path,
         args: Vec::new(),
         cwd: sandbox.to_path_buf(),
-        env: slot_env.to_vec(),
+        env: run_env,
         timeout: ctx.args.timeout,
     };
     let stdout = run_checked_stdout(&run_spec, exe_name, ctx.runner)?;
@@ -758,8 +772,12 @@ fn measure_compiler_slot(
         ctx,
     )?;
     let run_cmd = format_sandbox_run_command(spec.exe_name, crate::HOST_OS_FAMILY);
-    let run_stats =
-        measure_with_hyperfine(spec.run_json, &run_cmd, spec.sandbox, spec.slot_env, ctx)?;
+    let mut run_env = spec.slot_env.to_vec();
+    run_env.push((
+        String::from("COBLANG_BENCH_SELF_EXE"),
+        format_self_exe_env_value(spec.exe_name, crate::HOST_OS_FAMILY),
+    ));
+    let run_stats = measure_with_hyperfine(spec.run_json, &run_cmd, spec.sandbox, &run_env, ctx)?;
     Ok(CompilerModeMetrics {
         compile: compile_stats,
         execution: run_stats,
@@ -779,6 +797,7 @@ fn measure_compiler_slot(
 /// * `subdir_name` - Slot subdirectory name (`"slot_coblang_o2"`, `"slot_cobc"`, etc.).
 /// * `staged_cob` - Staged COBOL source filename (`"workload.cob"`).
 /// * `src_bytes` - Raw workload source bytes.
+/// * `companions` - Optional companion copybook files staged into the slot directory.
 /// * `fs` - [`BenchmarkFsPort`] implementation.
 ///
 /// # Errors
@@ -789,10 +808,14 @@ fn stage_slot_sandbox(
     subdir_name: &str,
     staged_cob: &str,
     src_bytes: &[u8],
+    companions: &[EnterpriseCompanionFile],
     fs: &dyn BenchmarkFsPort,
 ) -> Result<PathBuf> {
     let slot_dir = sandbox.join(subdir_name);
     fs.create_dir_all(&slot_dir)?;
+    for comp in companions {
+        fs.write_bytes(&slot_dir.join(&comp.file_name), &comp.contents)?;
+    }
     fs.write_bytes(&slot_dir.join(staged_cob), src_bytes)?;
     Ok(slot_dir)
 }
@@ -809,6 +832,26 @@ struct OracleProbeInput<'a> {
     stem: &'a WorkloadStem,
     /// Per-workload root scratch directory.
     sandbox: &'a Path,
+}
+
+/// Extends `base_env` with workload-specific runtime bounds (`COB_SORT_MEMORY=4194304` on `stress_03`).
+///
+/// # Arguments
+///
+/// * `base_env` - Base per-compiler environment slice.
+/// * `stem` - Active [`WorkloadStem`].
+fn build_workload_slot_env(
+    base_env: &[(String, String)],
+    stem: &WorkloadStem,
+) -> Vec<(String, String)> {
+    let mut slot_env = base_env.to_vec();
+    if stem.as_str() == STRESS_03_STEM {
+        slot_env.push((
+            String::from("COB_SORT_MEMORY"),
+            String::from(ENTERPRISE_SORT_MEMORY_BYTES),
+        ));
+    }
+    slot_env
 }
 
 /// Runs a single-shot compile + stdout parity probe for one GNU COBOL oracle slot.
@@ -836,15 +879,17 @@ fn probe_gnu_oracle_slot<'a>(
                 kind.sandbox_subdir_name(),
                 input.staged_cob,
                 input.src_bytes,
+                &ctx.companion_files,
                 ctx.fs,
             )?;
             let compile_args = kind.compile_args(input.staged_cob);
+            let oracle_slot_env = build_workload_slot_env(ctx.oracle_env(kind), input.stem);
             let (out, binary_size) = compile_and_probe_once(
                 bin_path,
                 compile_args.clone(),
                 kind.exe_name(),
                 &slot_dir,
-                ctx.oracle_env(kind),
+                &oracle_slot_env,
                 ctx,
             )?;
             if out != input.expected_stdout {
@@ -875,6 +920,7 @@ fn probe_gnu_oracle_slot<'a>(
 ///
 /// * `kind` - Which GNU COBOL compiler is being measured.
 /// * `probed` - Previously parity-verified [`ProbedOracleSlot`].
+/// * `stem` - Validated [`WorkloadStem`] of the active workload.
 /// * `ctx` - Suite execution context.
 ///
 /// # Errors
@@ -883,6 +929,7 @@ fn probe_gnu_oracle_slot<'a>(
 fn finish_gnu_oracle_slot(
     kind: GnuOracleKind,
     probed: &ProbedOracleSlot<'_>,
+    stem: &WorkloadStem,
     ctx: &SuiteExecContext<'_>,
 ) -> Result<OracleSlotState> {
     match probed {
@@ -891,19 +938,22 @@ fn finish_gnu_oracle_slot(
             slot_dir,
             compile_args,
             binary_size,
-        } => Ok(OracleSlotState::Measured(measure_compiler_slot(
-            &SlotMeasureSpec {
-                compiler_bin: bin_path,
-                compile_args,
-                exe_name: kind.exe_name(),
-                compile_json: kind.compile_json_name(),
-                run_json: kind.run_json_name(),
-                binary_size: *binary_size,
-                sandbox: slot_dir,
-                slot_env: ctx.oracle_env(kind),
-            },
-            ctx,
-        )?)),
+        } => {
+            let oracle_slot_env = build_workload_slot_env(ctx.oracle_env(kind), stem);
+            Ok(OracleSlotState::Measured(measure_compiler_slot(
+                &SlotMeasureSpec {
+                    compiler_bin: bin_path,
+                    compile_args,
+                    exe_name: kind.exe_name(),
+                    compile_json: kind.compile_json_name(),
+                    run_json: kind.run_json_name(),
+                    binary_size: *binary_size,
+                    sandbox: slot_dir,
+                    slot_env: &oracle_slot_env,
+                },
+                ctx,
+            )?))
+        }
         ProbedOracleSlot::Inactive { reason } => Ok(OracleSlotState::Unavailable {
             reason: (*reason).to_owned(),
         }),
@@ -936,11 +986,14 @@ fn benchmark_single_workload(
         return benchmark_wasm_primary_workload(stem, &staged_cob, &src_bytes, &sandbox, ctx);
     }
 
+    let coblang_slot_env = build_workload_slot_env(&ctx.subproc_env, stem);
+
     let o2_dir = stage_slot_sandbox(
         &sandbox,
         CoblangOptSlot::O2.sandbox_subdir_name(),
         &staged_cob,
         &src_bytes,
+        &ctx.companion_files,
         ctx.fs,
     )?;
     let o2_args = CoblangOptSlot::O2.compile_args(&staged_cob);
@@ -949,7 +1002,7 @@ fn benchmark_single_workload(
         o2_args.clone(),
         CoblangOptSlot::O2.exe_name(),
         &o2_dir,
-        &ctx.subproc_env,
+        &coblang_slot_env,
         ctx,
     )?;
 
@@ -958,6 +1011,7 @@ fn benchmark_single_workload(
         CoblangOptSlot::O3.sandbox_subdir_name(),
         &staged_cob,
         &src_bytes,
+        &ctx.companion_files,
         ctx.fs,
     )?;
     let o3_args = CoblangOptSlot::O3.compile_args(&staged_cob);
@@ -966,7 +1020,7 @@ fn benchmark_single_workload(
         o3_args.clone(),
         CoblangOptSlot::O3.exe_name(),
         &o3_dir,
-        &ctx.subproc_env,
+        &coblang_slot_env,
         ctx,
     )?;
 
@@ -991,8 +1045,8 @@ fn benchmark_single_workload(
     let cobc_probe = probe_gnu_oracle_slot(GnuOracleKind::Cobc, &ctx.cobc, &probe_input, ctx)?;
     let gcob_probe = probe_gnu_oracle_slot(GnuOracleKind::Gcobol, &ctx.gcobol, &probe_input, ctx)?;
 
-    let cobc_state = finish_gnu_oracle_slot(GnuOracleKind::Cobc, &cobc_probe, ctx)?;
-    let gcobol_state = finish_gnu_oracle_slot(GnuOracleKind::Gcobol, &gcob_probe, ctx)?;
+    let cobc_state = finish_gnu_oracle_slot(GnuOracleKind::Cobc, &cobc_probe, stem, ctx)?;
+    let gcobol_state = finish_gnu_oracle_slot(GnuOracleKind::Gcobol, &gcob_probe, stem, ctx)?;
 
     let coblang_o2 = measure_compiler_slot(
         &SlotMeasureSpec {
@@ -1003,7 +1057,7 @@ fn benchmark_single_workload(
             run_json: CoblangOptSlot::O2.run_json_name(),
             binary_size: o2_size,
             sandbox: &o2_dir,
-            slot_env: &ctx.subproc_env,
+            slot_env: &coblang_slot_env,
         },
         ctx,
     )?;
@@ -1016,7 +1070,7 @@ fn benchmark_single_workload(
             run_json: CoblangOptSlot::O3.run_json_name(),
             binary_size: o3_size,
             sandbox: &o3_dir,
-            slot_env: &ctx.subproc_env,
+            slot_env: &coblang_slot_env,
         },
         ctx,
     )?;
@@ -1137,8 +1191,8 @@ fn benchmark_wasm_primary_workload(
     };
     let cobc_probe = probe_gnu_oracle_slot(GnuOracleKind::Cobc, &ctx.cobc, &probe_input, ctx)?;
     let gcob_probe = probe_gnu_oracle_slot(GnuOracleKind::Gcobol, &ctx.gcobol, &probe_input, ctx)?;
-    let cobc_state = finish_gnu_oracle_slot(GnuOracleKind::Cobc, &cobc_probe, ctx)?;
-    let gcobol_state = finish_gnu_oracle_slot(GnuOracleKind::Gcobol, &gcob_probe, ctx)?;
+    let cobc_state = finish_gnu_oracle_slot(GnuOracleKind::Cobc, &cobc_probe, stem, ctx)?;
+    let gcobol_state = finish_gnu_oracle_slot(GnuOracleKind::Gcobol, &gcob_probe, stem, ctx)?;
 
     let coblang_o3 = CompilerModeMetrics {
         compile: wmetrics.o3_jit.compile,
@@ -1593,6 +1647,7 @@ fn prepare_suite_exec_context<'a>(
             subproc_env,
             cobc_env,
             gcobol_env,
+            companion_files: Vec::new(),
             fs,
             runner,
         },
@@ -1673,8 +1728,21 @@ pub fn run_benchmark_suite(
 
     fs.create_dir_all(&args.work_dir)?;
 
-    let (ctx, coblang_version) = prepare_suite_exec_context(args, env, fs, runner)?;
-    let workloads = collect_suite_workloads(&args.suite_dir, args.suite_filter.as_deref(), fs)?;
+    let (mut ctx, coblang_version) = prepare_suite_exec_context(args, env, fs, runner)?;
+    let (effective_suite_dir, enterprise_loc_opt) = match args.tier {
+        BenchmarkSuiteTier::Standard => (args.suite_dir.clone(), None),
+        BenchmarkSuiteTier::Enterprise => {
+            let mat = materialize_enterprise_suite(
+                &args.work_dir.join("enterprise-suite"),
+                EnterpriseLocTarget::DEFAULT_250K,
+                fs,
+            )?;
+            ctx.companion_files = mat.companion_files;
+            (mat.suite_dir, Some(mat.expanded_stress_01_loc))
+        }
+    };
+    let workloads =
+        collect_suite_workloads(&effective_suite_dir, args.suite_filter.as_deref(), fs)?;
     let cobc_header = oracle_header_label(&ctx.cobc).to_owned();
     let gcobol_header = oracle_header_label(&ctx.gcobol).to_owned();
 
@@ -1693,7 +1761,15 @@ pub fn run_benchmark_suite(
         cobc_header: &cobc_header,
         gcobol_header: &gcobol_header,
     };
-    let rendered_table = render_benchmark_table_with_meta(&rows, &table_meta);
+    let mut rendered_table = render_benchmark_table_with_meta(&rows, &table_meta);
+    if let Some(exp_loc) = enterprise_loc_opt {
+        rendered_table.push_str(&render_enterprise_telemetry_markdown(
+            &rows,
+            exp_loc,
+            &cobc_header,
+            &gcobol_header,
+        ));
+    }
     let report = BenchmarkSuiteReport {
         platform,
         hardware,

@@ -457,6 +457,8 @@ def verify_python_self_tests(repo_root: pathlib.Path) -> list[str]:
         repo_root / "benchmarks" / "run_benchmarks.py",
         repo_root / "scripts" / "build_pgo.py",
         repo_root / "scripts" / "build_wasm_sysroot.py",
+        repo_root / "scripts" / "coblang_gdb.py",
+        repo_root / "scripts" / "coblang_lldb.py",
         repo_root / "scripts" / "fetch_upstream_tests.py",
         repo_root / "scripts" / "ci" / "provision_gcobol_linux.py",
         repo_root / "scripts" / "ci" / "provision_gnucobol_windows.py",
@@ -465,6 +467,7 @@ def verify_python_self_tests(repo_root: pathlib.Path) -> list[str]:
         repo_root / "scripts" / "ci" / "provision_wasm_toolchain.py",
         repo_root / "scripts" / "ci" / "render_github_release_body.py",
         repo_root / "scripts" / "ci" / "package_release_sdk.py",
+        repo_root / "scripts" / "ci" / "validate_distro_manifests.py",
     )
     for script_path in scripts_with_self_tests:
         if not script_path.is_file():

@@ -47,8 +47,10 @@ pub enum TrimDirection {
 pub enum CaseSensitivity {
     /// Exact byte/character match.
     Sensitive,
-    /// Case-insensitive match (`INSENSITIVE`).
+    /// ASCII case-insensitive match (`ANYCASE` under ASCII/UTF-8 execution charset).
     Insensitive,
+    /// IBM EBCDIC case-insensitive match (`ANYCASE` under `-finternal-ebcdic` / `-fexec-charset=ibm1140`).
+    InsensitiveEbcdic,
 }
 
 /// Match-selection mode for ISO 2023 `FUNCTION FIND-STRING`.
@@ -58,6 +60,8 @@ pub enum FindStringMode {
     First,
     /// Last substring occurrence (`LAST`).
     Last,
+    /// Specific `1`-based reverse occurrence count from the end (`LAST [START] AFTER k` -> `k + 1`).
+    LastOccurrence(usize),
     /// Specific `1`-based non-overlapping occurrence count (`>= 1`).
     Occurrence(usize),
     /// First position matching any single character in pattern (`ANY`).
@@ -597,7 +601,10 @@ pub fn str_find_string(subject: &[u8], pattern: &[u8], spec: FindStringSpec) -> 
             "AFTER position exceeds subject length",
         ));
     }
-    if spec.mode == FindStringMode::Occurrence(0) {
+    if matches!(
+        spec.mode,
+        FindStringMode::Occurrence(0) | FindStringMode::LastOccurrence(0)
+    ) {
         return Err(ec_argument_function(
             "FIND-STRING",
             "0",
@@ -1216,15 +1223,35 @@ fn find_string_checked(subject: &[u8], pattern: &[u8], spec: FindStringSpec) -> 
             }
             0
         }
-        FindStringMode::Last => {
+        FindStringMode::Last | FindStringMode::LastOccurrence(_) => {
             if pattern.len() > subject.len().saturating_sub(start) {
                 return 0;
             }
-            let max_i = subject.len() - pattern.len();
-            for idx in (start..=max_i).rev() {
-                let win = subject.get(idx..idx + pattern.len()).unwrap_or(&[]);
+            let target_rev = match spec.mode {
+                FindStringMode::LastOccurrence(n) => n,
+                _ => 1_usize,
+            };
+            let mut found = 0_usize;
+            let mut cursor = subject.len() - pattern.len();
+            loop {
+                let win = subject.get(cursor..cursor + pattern.len()).unwrap_or(&[]);
                 if slice_eq_with_case(win, pattern, spec.case_mode) {
-                    return idx + 1;
+                    found += 1;
+                    if found == target_rev {
+                        return cursor + 1;
+                    }
+                    let Some(next) = cursor.checked_sub(pattern.len()) else {
+                        break;
+                    };
+                    if next < start {
+                        break;
+                    }
+                    cursor = next;
+                } else {
+                    if cursor == start {
+                        break;
+                    }
+                    cursor -= 1;
                 }
             }
             0
@@ -1258,6 +1285,20 @@ fn find_string_checked(subject: &[u8], pattern: &[u8], spec: FindStringSpec) -> 
     }
 }
 
+/// Folds a single EBCDIC lowercase Latin letter (`'a'..'z'`) to EBCDIC uppercase (`'A'..'Z'`).
+///
+/// # Arguments
+///
+/// * `b` - Raw EBCDIC byte.
+#[must_use]
+const fn ebcdic_to_upper(b: u8) -> u8 {
+    if (b >= 0x81 && b <= 0x89) || (b >= 0x91 && b <= 0x99) || (b >= 0xA2 && b <= 0xA9) {
+        b + 0x40
+    } else {
+        b
+    }
+}
+
 /// Compares two equal-length byte slices under `case_mode`.
 ///
 /// # Arguments
@@ -1270,6 +1311,11 @@ fn slice_eq_with_case(a: &[u8], b: &[u8], case_mode: CaseSensitivity) -> bool {
     match case_mode {
         CaseSensitivity::Sensitive => a == b,
         CaseSensitivity::Insensitive => a.eq_ignore_ascii_case(b),
+        CaseSensitivity::InsensitiveEbcdic => a
+            .iter()
+            .copied()
+            .map(ebcdic_to_upper)
+            .eq(b.iter().copied().map(ebcdic_to_upper)),
     }
 }
 
@@ -1285,6 +1331,7 @@ const fn byte_eq_with_case(a: u8, b: u8, case_mode: CaseSensitivity) -> bool {
     match case_mode {
         CaseSensitivity::Sensitive => a == b,
         CaseSensitivity::Insensitive => a.eq_ignore_ascii_case(&b),
+        CaseSensitivity::InsensitiveEbcdic => ebcdic_to_upper(a) == ebcdic_to_upper(b),
     }
 }
 

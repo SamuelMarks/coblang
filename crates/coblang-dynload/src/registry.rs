@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use coblang_common::{CoblangError, Result};
 
@@ -305,6 +305,51 @@ impl DynamicModuleRegistry {
         failed
     }
 
+    /// Probes `in_binary` and `dso_cache` under a shared read lock without performing `dlopen` / `LoadLibraryExW`.
+    ///
+    /// # Arguments
+    ///
+    /// * `target` - Unquoted COBOL `CALL` target name.
+    /// * `caller` - Optional caller `PROGRAM-ID` / `ENTRY` name for visibility enforcement.
+    #[must_use]
+    pub fn try_resolve_cached_for_caller(
+        &self,
+        target: &str,
+        caller: Option<&str>,
+    ) -> Option<Result<ResolvedEntrySymbol>> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Some(Err(CoblangError::DynamicModuleLoad {
+                module_name: String::new(),
+                searched_paths: String::new(),
+                message: String::from("empty dynamic CALL module name"),
+            }));
+        }
+        if !self.is_callable_from(trimmed, caller) {
+            let message = if self
+                .entry_owners
+                .contains_key(&trimmed.to_ascii_uppercase())
+            {
+                format!("entry symbol for `{trimmed}` is not visible to caller")
+            } else {
+                String::from("contained program is not visible to caller")
+            };
+            return Some(Err(CoblangError::DynamicModuleLoad {
+                module_name: String::from(trimmed),
+                searched_paths: String::new(),
+                message,
+            }));
+        }
+        let key = trimmed.to_ascii_uppercase();
+        if let Some(&entry) = self.in_binary.get(&key) {
+            return Some(Ok(entry));
+        }
+        if let Some(&(_, entry)) = self.dso_cache.get(&key) {
+            return Some(Ok(entry));
+        }
+        None
+    }
+
     /// Resolves `target` on behalf of optional `caller`, enforcing contained `COMMON` visibility
     /// and searching in-binary modules, `COB_PRE_LOAD` handles, active `dso_cache` handles
     /// (including alternate `ENTRY` points), current-process symbols, and filesystem DSOs.
@@ -325,34 +370,17 @@ impl DynamicModuleRegistry {
         caller: Option<&str>,
         env_lib_path: Option<&str>,
     ) -> Result<ResolvedEntrySymbol> {
+        if let Some(hit) = self.try_resolve_cached_for_caller(target, caller) {
+            return hit;
+        }
         let trimmed = target.trim();
-        if trimmed.is_empty() {
-            return Err(CoblangError::DynamicModuleLoad {
-                module_name: String::new(),
-                searched_paths: String::new(),
-                message: String::from("empty dynamic CALL module name"),
-            });
-        }
-        if !self.is_callable_from(trimmed, caller) {
-            return Err(CoblangError::DynamicModuleLoad {
-                module_name: String::from(trimmed),
-                searched_paths: String::new(),
-                message: String::from("contained program is not visible to caller"),
-            });
-        }
         let key = trimmed.to_ascii_uppercase();
-        if let Some(&entry) = self.in_binary.get(&key) {
-            return Ok(entry);
-        }
         let preloaded_hit = self
             .preloaded_dsos
             .iter()
             .find_map(|(_, h)| h.lookup_entry(trimmed));
         if let Some(entry) = preloaded_hit {
             self.index_code_ptrs(&key, entry);
-            return Ok(entry);
-        }
-        if let Some(&(_, entry)) = self.dso_cache.get(&key) {
             return Ok(entry);
         }
         let cached_entry_hit = self.dso_order.iter().find_map(|loaded_key| {
@@ -580,23 +608,42 @@ pub fn is_entry_point_missing_error(err: &CoblangError) -> bool {
     )
 }
 
-/// Returns a reference to the process-wide [`DynamicModuleRegistry`] mutex.
+/// Returns a reference to the process-wide [`DynamicModuleRegistry`] reader-writer lock (`Phase G7`).
 #[must_use]
-pub fn global_module_registry() -> &'static Mutex<DynamicModuleRegistry> {
-    /// Process-wide lazy module registry singleton.
-    static REGISTRY: OnceLock<Mutex<DynamicModuleRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(DynamicModuleRegistry::new()))
+pub fn global_module_registry() -> &'static RwLock<DynamicModuleRegistry> {
+    /// Process-wide lazy module registry singleton (`RwLock` for concurrent `pthread`/Win32 lookups).
+    static REGISTRY: OnceLock<RwLock<DynamicModuleRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| RwLock::new(DynamicModuleRegistry::new()))
 }
 
-/// Acquires [`global_module_registry`], recovering cleanly if poisoned.
-fn lock_module_registry() -> MutexGuard<'static, DynamicModuleRegistry> {
-    match global_module_registry().lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    }
+/// Acquires a shared read guard on [`global_module_registry`], recovering cleanly if poisoned.
+fn read_module_registry() -> RwLockReadGuard<'static, DynamicModuleRegistry> {
+    global_module_registry()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Executes `op` against [`global_module_registry`], recovering cleanly if poisoned.
+/// Acquires an exclusive write guard on [`global_module_registry`], recovering cleanly if poisoned.
+fn lock_module_registry() -> RwLockWriteGuard<'static, DynamicModuleRegistry> {
+    global_module_registry()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Executes read-only `op` against [`global_module_registry`], recovering cleanly if poisoned.
+///
+/// # Arguments
+///
+/// * `op` - Closure receiving `&DynamicModuleRegistry`.
+pub fn with_module_registry_read<R, F>(op: F) -> R
+where
+    F: FnOnce(&DynamicModuleRegistry) -> R,
+{
+    let guard = read_module_registry();
+    op(&guard)
+}
+
+/// Executes mutating `op` against [`global_module_registry`], recovering cleanly if poisoned.
 ///
 /// # Arguments
 ///
@@ -653,7 +700,7 @@ pub fn register_entry_owner_global(entry_name: &str, owner_program: &str) {
 /// * `name` - Program or alternate `ENTRY` name.
 #[must_use]
 pub fn canonical_owner_for_target(name: &str) -> String {
-    with_module_registry(|reg| reg.canonical_owner(name))
+    with_module_registry_read(|reg| reg.canonical_owner(name))
 }
 
 /// Looks up a registered [`ResolvedEntrySymbol`] and uppercase name by code address in [`global_module_registry`].
@@ -663,7 +710,7 @@ pub fn canonical_owner_for_target(name: &str) -> String {
 /// * `code_addr` - Candidate function or C-alias pointer address.
 #[must_use]
 pub fn lookup_registered_code_ptr(code_addr: usize) -> Option<(ResolvedEntrySymbol, String)> {
-    with_module_registry(|reg| reg.lookup_by_code_ptr(code_addr))
+    with_module_registry_read(|reg| reg.lookup_by_code_ptr(code_addr))
 }
 
 /// Applies `COB_PRE_LOAD` specifications in [`global_module_registry`].
@@ -705,7 +752,7 @@ pub fn resolve_dynamic_module(
     target: &str,
     env_lib_path: Option<&str>,
 ) -> Result<ResolvedEntrySymbol> {
-    with_module_registry(|reg| reg.resolve_module(target, env_lib_path))
+    resolve_dynamic_module_for_caller(target, None, env_lib_path)
 }
 
 /// Resolves a dynamic `CALL` target strictly from external shared objects (`COB_PRE_LOAD` or DSOs)
@@ -742,6 +789,11 @@ pub fn resolve_dynamic_module_for_caller(
     caller: Option<&str>,
     env_lib_path: Option<&str>,
 ) -> Result<ResolvedEntrySymbol> {
+    if let Some(hit) =
+        with_module_registry_read(|reg| reg.try_resolve_cached_for_caller(target, caller))
+    {
+        return hit;
+    }
     with_module_registry(|reg| reg.resolve_module_for_caller(target, caller, env_lib_path))
 }
 

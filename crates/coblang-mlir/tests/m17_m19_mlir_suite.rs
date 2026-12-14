@@ -802,7 +802,15 @@ PROCEDURE DIVISION.
                             value: HirConstValue::Figurative(HirFigurative::All(Vec::new())),
                             span: ok_span,
                         }),
-                        overrides: HirScreenOverrides::default(),
+                        overrides: HirScreenOverrides {
+                            fg_color: coblang_hir::HirScreenColorSpec::CombinedBitmask(
+                                coblang_hir::HirExpr::Const {
+                                    value: HirConstValue::Figurative(HirFigurative::Zero),
+                                    span: ok_span,
+                                },
+                            ),
+                            ..HirScreenOverrides::default()
+                        },
                     },
                 ],
                 on_exception: Vec::new(),

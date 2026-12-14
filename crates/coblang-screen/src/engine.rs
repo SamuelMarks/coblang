@@ -345,6 +345,9 @@ impl ScreenEngine {
         if editors.is_empty() {
             backend.flush()?;
             let key = backend.read_key()?;
+            if let KeyEvent::Mouse { position, .. } = key {
+                backend.set_cursor(position)?;
+            }
             let status = key.to_crt_status();
             self.crt_status = status;
             self.cursor = backend.cursor();
@@ -377,7 +380,10 @@ impl ScreenEngine {
             }
         };
 
-        let final_pos = editor_cursor_pos(&editors, focus.field_idx, focus.char_offset);
+        let final_pos = match exit.key {
+            KeyEvent::Mouse { position, .. } => position,
+            _ => editor_cursor_pos(&editors, focus.field_idx, focus.char_offset),
+        };
         backend.set_cursor(final_pos)?;
         backend.set_cursor_visibility(CursorVisibility::Normal)?;
         backend.flush()?;
@@ -553,7 +559,7 @@ fn dispatch_accept_key(
             backend,
             exceptions,
         ),
-        KeyEvent::PageUp | KeyEvent::PageDown | KeyEvent::Function(_) => {
+        KeyEvent::PageUp | KeyEvent::PageDown | KeyEvent::Function(_) | KeyEvent::Mouse { .. } => {
             commit_all_editors(editors, storage, exceptions)?;
             Ok(Some(AcceptLoopExit {
                 status: key.to_crt_status(),

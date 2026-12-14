@@ -15,7 +15,7 @@ use coblang_hir::{
     HirMarkupNameOverride, HirOoClassSpec, HirOoCompartment, HirOoInlineInvokeExpr,
     HirOoInvokeStmt, HirOoReceiver, HirPlace, HirProgram, HirRelOp, HirStmt, HirStorageSection,
     HirType, HirXmlAttrMode, HirXmlDeclMode, HirXmlGenerateStmt, HirXmlNodeType, HirXmlParseStmt,
-    HirXmlStreamMode, JustifiedSpec, Signedness, TruncationPolicy,
+    HirXmlStreamMode, HirXmlValidationSource, JustifiedSpec, Signedness, TruncationPolicy,
 };
 use coblang_intrinsics::IntrinsicId;
 use coblang_rt_core::{
@@ -680,6 +680,9 @@ fn lower_xml_parse_stmt<'ctx, 'b, 'e: 'b>(
         state,
         loc,
     )?;
+    if spec.encoding_ccsid.is_some() || spec.validating_schema.is_some() {
+        emit_xml_parse_validated_config(spec, sid, block, prog_ctx, state, loc)?;
+    }
     let (init_ptr, init_len) = eval_byte_slice_expr(&spec.source, block, prog_ctx, state, loc)?;
     let _ = emit_rt_call(
         RtDispatchTarget::M20XmlParseFeed,
@@ -807,6 +810,70 @@ fn build_xml_parse_body_region<'ctx, 'b, 'e: 'b>(
     let _ = body_blk.append_operation(scf::r#if(need_more, &[], feed_then, feed_else, loc));
     let _ = body_blk.append_operation(CobolYieldOp { value: None }.build(state.ctx, loc)?);
     Ok(body_region)
+}
+
+/// Emits `@coblang_rt_xml_parse_validated` configuring `WITH ENCODING` and `VALIDATING WITH` on `sid`.
+///
+/// # Arguments
+///
+/// * `spec` - Lowered [`HirXmlParseStmt`].
+/// * `sid` - Active XML parser session handle SSA value.
+/// * `block` - Target insertion block.
+/// * `prog_ctx` - Program lowering context.
+/// * `state` - Module lowering state.
+/// * `loc` - Source location.
+///
+/// # Errors
+///
+/// Returns [`coblang_common::CoblangError`] if operand evaluation or dispatch emission fails.
+fn emit_xml_parse_validated_config<'ctx, 'b, 'e: 'b>(
+    spec: &HirXmlParseStmt,
+    sid: Value<'ctx, 'b>,
+    block: &'b Block<'ctx>,
+    prog_ctx: &ProgramLowerCtx<'_, 'ctx, 'e>,
+    state: &mut ModuleLowerState<'_, 'ctx>,
+    loc: Location<'ctx>,
+) -> Result<()> {
+    let ccsid_i32 = if let Some(enc) = &spec.encoding_ccsid {
+        let v64 = eval_expr_as_i64(enc, block, prog_ctx, state)?;
+        let i32_ty: Type<'ctx> = IntegerType::new(state.ctx.raw(), 32).into();
+        append_val(
+            block,
+            arith::trunci(v64, i32_ty, loc),
+            prog_ctx.fallback_val,
+        )
+    } else {
+        emit_i32(0, block, prog_ctx, state, loc)
+    };
+    let (kind_i32, sch_ptr, sch_len) = match &spec.validating_schema {
+        None => (
+            emit_i32(0, block, prog_ctx, state, loc),
+            emit_null_ptr(block, prog_ctx, state, loc),
+            emit_i64(0, block, prog_ctx, state, loc),
+        ),
+        Some(HirXmlValidationSource::InMemoryBuffer(expr)) => {
+            let (p, l) = eval_byte_slice_expr(expr, block, prog_ctx, state, loc)?;
+            (emit_i32(1, block, prog_ctx, state, loc), p, l)
+        }
+        Some(HirXmlValidationSource::ExternalFile(sym)) => {
+            let raw = state.interner.resolve_original(*sym).unwrap_or("");
+            let (p, l) = emit_const_slice(raw.as_bytes(), block, prog_ctx, state, loc)?;
+            (emit_i32(2, block, prog_ctx, state, loc), p, l)
+        }
+        Some(HirXmlValidationSource::ExternalFilePath(expr)) => {
+            let (p, l) = eval_byte_slice_expr(expr, block, prog_ctx, state, loc)?;
+            (emit_i32(2, block, prog_ctx, state, loc), p, l)
+        }
+    };
+    let _ = emit_rt_call(
+        RtDispatchTarget::M20XmlParseValidated,
+        &[sid, ccsid_i32, kind_i32, sch_ptr, sch_len],
+        block,
+        prog_ctx,
+        state,
+        loc,
+    )?;
+    Ok(())
 }
 
 /// Resolves `(display_filename, 1-based_line)` from `span` for runtime XML warnings.

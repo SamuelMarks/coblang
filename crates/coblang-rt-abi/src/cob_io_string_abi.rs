@@ -100,8 +100,8 @@ pub unsafe extern "C" fn cob_display(
     } else {
         &[]
     };
-    let mut out = io::stdout();
-    let mut err = io::stderr();
+    let mut out = crate::cob_lifecycle_abi::HostStdoutWriter;
+    let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
     // SAFETY: Caller upholds per-element `CobField` validity.
     unsafe {
         cob_display_to_writers(to_stderr, newline, slice, &mut out, &mut err);
@@ -162,9 +162,19 @@ pub unsafe fn cob_accept_from_with_io(
 #[unsafe(no_mangle)]
 #[expect(unsafe_code, reason = "Exported clean-room `cob_accept` C-ABI symbol.")]
 pub unsafe extern "C" fn cob_accept(f: *mut CobField) {
+    #[cfg(target_os = "wasi")]
+    if let Some(line_bytes) = crate::cob_lifecycle_abi::try_read_wasi_redirected_stdin_line() {
+        let mut cursor = io::Cursor::new(line_bytes);
+        let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
+        // SAFETY: Forwarded to null-guarded `cob_accept_from_with_io`.
+        unsafe {
+            cob_accept_from_with_io(RuntimeAcceptSource::ConsoleLine, f, &mut cursor, &mut err);
+        }
+        return;
+    }
     let stdin = io::stdin();
     let mut reader = stdin.lock();
-    let mut err = io::stderr();
+    let mut err = crate::cob_lifecycle_abi::HostStderrWriter;
     // SAFETY: Forwarded to null-guarded `cob_accept_from_with_io`.
     unsafe {
         cob_accept_from_with_io(RuntimeAcceptSource::ConsoleLine, f, &mut reader, &mut err);

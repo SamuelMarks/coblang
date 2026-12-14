@@ -106,10 +106,26 @@ pub fn encode_string_literal_m17(
                 HirConstValue::Bytes(bytes.to_vec())
             }
         }
-        StringPrefix::HexX | StringPrefix::HexH | StringPrefix::BitB | StringPrefix::BitHexBX => {
-            HirConstValue::Bytes(bytes.to_vec())
-        }
+        StringPrefix::HexX
+        | StringPrefix::HexH
+        | StringPrefix::BitB
+        | StringPrefix::BitHexBX
+        | StringPrefix::HpOctal => HirConstValue::Bytes(bytes.to_vec()),
     }
+}
+
+/// Decodes big-endian HP3000 `%octal` literal bytes into an unsigned 128-bit integer.
+///
+/// # Arguments
+///
+/// * `bytes` - Big-endian HP octal byte slice (up to 16 trailing bytes).
+#[must_use]
+pub fn hp_octal_bytes_to_u128(bytes: &[u8]) -> u128 {
+    let mut acc = 0_u128;
+    for &b in bytes {
+        acc = (acc << 8) | u128::from(b);
+    }
+    acc
 }
 
 /// Converts a [`ValueAtom`] into a [`HirConstValue`] under `dialect` (applying M17 `NATIONAL`,

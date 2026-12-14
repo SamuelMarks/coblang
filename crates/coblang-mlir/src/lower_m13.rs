@@ -249,6 +249,40 @@ pub(crate) fn lower_set_turn_stmt<'ctx, 'b, 'e: 'b>(
                 )?;
             }
         }
+        HirTurnTarget::FileScoped { codes, file_names } => {
+            let mut joined = file_names.join("\t").into_bytes();
+            joined.push(0);
+            let (fn_ptr, _) = emit_const_slice(&joined, block, prog_ctx, state, loc)?;
+            let sel_stage = emit_i64(-11, block, prog_ctx, state, loc);
+            let _ = emit_rt_call(
+                RtDispatchTarget::GetCallParam,
+                &[sel_stage, fn_ptr],
+                block,
+                prog_ctx,
+                state,
+                loc,
+            )?;
+            for &c in codes {
+                let cv = emit_i32(i32::from(c), block, prog_ctx, state, loc);
+                let _ = emit_rt_call(
+                    RtDispatchTarget::M13SetTurn,
+                    &[cv, mode_v],
+                    block,
+                    prog_ctx,
+                    state,
+                    loc,
+                )?;
+            }
+            let null_ptr = crate::lower_m14::emit_null_ptr(block, prog_ctx, state, loc);
+            let _ = emit_rt_call(
+                RtDispatchTarget::GetCallParam,
+                &[sel_stage, null_ptr],
+                block,
+                prog_ctx,
+                state,
+                loc,
+            )?;
+        }
     }
     Ok(())
 }

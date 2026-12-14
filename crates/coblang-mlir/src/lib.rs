@@ -44,8 +44,8 @@ pub mod storage_init;
 pub mod verifier;
 
 pub use context::CobolMlirContext;
-pub use fast_decimal::udiv_rem_u128_by_pow10_split64;
-pub use lower_from_hir::lower_hir_to_cobol_mlir;
+pub use fast_decimal::{FastDecimalLoweringPolicy, udiv_rem_u128_by_pow10_split64};
+pub use lower_from_hir::{lower_hir_to_cobol_mlir, lower_hir_to_cobol_mlir_with_policy};
 pub use lower_to_llvm::{
     LoweredLlvmMlirModule, MainEntryMode, lower_cobol_to_llvm_mlir,
     lower_cobol_to_llvm_mlir_for_target,

@@ -181,12 +181,19 @@ struct ActiveModuleEntry {
     source_file: String,
 }
 
-/// Thread-local Milestone M12 evaluation frames and pinned byte-slice arena ring.
+/// Monotonic epoch incremented on `reset_m12_state` so foreign threads lazily clear stale `M12ThreadState`.
+static M12_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Thread-local Milestone M12 evaluation frames, `MODULE-*` call stack, and pinned byte-slice arena ring.
 struct M12ThreadState {
+    /// Observed [`M12_EPOCH`] generation.
+    epoch: u64,
     /// Nested intrinsic evaluation frames.
     frames: Vec<M12EvalFrame>,
     /// Pooled frame allocations recycled across sequential intrinsic evaluations.
     spare_frames: Vec<M12EvalFrame>,
+    /// Active per-thread call stack of `(module_id, root_module_id, source_file)` frames.
+    module_stack: Vec<ActiveModuleEntry>,
     /// Pinned byte-slice ring keeping returned `*const u8` pointers valid across multi-operand statements.
     arena_ring: Vec<Vec<u8>>,
     /// Next overwrite cursor in `arena_ring` (`0..ARENA_RING_SLOTS`).
@@ -197,8 +204,10 @@ impl Default for M12ThreadState {
     /// Initializes an empty [`M12ThreadState`] with pre-allocated frame and arena capacity.
     fn default() -> Self {
         Self {
+            epoch: M12_EPOCH.load(std::sync::atomic::Ordering::Acquire),
             frames: Vec::with_capacity(4),
             spare_frames: Vec::with_capacity(4),
+            module_stack: Vec::with_capacity(4),
             arena_ring: Vec::with_capacity(ARENA_RING_SLOTS),
             arena_cursor: 0,
         }
@@ -218,17 +227,24 @@ thread_local! {
 /// * `f` - Closure mutating [`M12ThreadState`].
 #[inline]
 fn with_m12_tls<R>(f: impl FnOnce(&mut M12ThreadState) -> R) -> R {
-    M12_TLS.with_borrow_mut(|opt| f(opt.get_or_insert_with(M12ThreadState::default)))
+    M12_TLS.with_borrow_mut(|opt| {
+        let cur_epoch = M12_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let tls = opt.get_or_insert_with(M12ThreadState::default);
+        if tls.epoch != cur_epoch {
+            tls.epoch = cur_epoch;
+            tls.frames.clear();
+            tls.module_stack.clear();
+        }
+        f(tls)
+    })
 }
 
-/// Process-wide Milestone M12 PRNG/UUID4 state, module stack, and UDF registry.
+/// Process-wide Milestone M12 PRNG/UUID4 state and UDF registry.
 struct M12ProcessState {
     /// Deterministic `FUNCTION RANDOM` state.
     rng: RandomGenerator,
     /// `FUNCTION UUID4` entropy state.
     uuid_gen: Uuid4Generator,
-    /// Active call stack of `(module_id, root_module_id, source_file)` frames.
-    module_stack: Vec<ActiveModuleEntry>,
     /// Mapping from nested `PROGRAM-ID` to outermost enclosing compilation-unit `PROGRAM-ID`.
     nested_root_map: BTreeMap<String, String>,
     /// Static/in-process UDF symbol table mapping uppercase external name to `CobUdfEntryFn`.
@@ -243,7 +259,6 @@ impl Default for M12ProcessState {
         Self {
             rng: RandomGenerator::new(),
             uuid_gen: Uuid4Generator::from_system_clock(),
-            module_stack: Vec::new(),
             nested_root_map: BTreeMap::new(),
             udf_registry: BTreeMap::new(),
             compile_clock: ClockSnapshot::now_system_utc(),
@@ -267,12 +282,16 @@ fn lock_m12() -> MutexGuard<'static, M12ProcessState> {
 
 /// Resets transient M12 evaluation frames, PRNG seed, and module stack on `cob_tidy` (preserving static `udf_registry`).
 pub fn reset_m12_state() {
+    let next_epoch = M12_EPOCH
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        .wrapping_add(1);
     with_m12_tls(|tls| {
+        tls.epoch = next_epoch;
         tls.frames.clear();
+        tls.module_stack.clear();
     });
     let mut st = lock_m12();
     st.rng = RandomGenerator::new();
-    st.module_stack.clear();
 }
 
 /// Pins `bytes` in the ring arena and returns a stable `(ptr, len)` pair valid for at least [`ARENA_RING_SLOTS`] evaluations.
@@ -370,24 +389,29 @@ pub unsafe extern "C" fn coblang_rt_m12_enter_module(
     let src_s = unsafe { decode_c_utf8_or(src_ptr, src_len, "") };
     let mut parts = mod_spec.split('\t');
     let own_name = parts.next().unwrap_or("").to_owned();
-    let mut st = lock_m12();
-    let root_name = st
-        .nested_root_map
-        .get(&own_name)
-        .cloned()
-        .unwrap_or_else(|| own_name.clone());
-    for child in parts {
-        if !child.is_empty() {
-            let _ = st
-                .nested_root_map
-                .entry(child.to_owned())
-                .or_insert_with(|| root_name.clone());
+    let root_name = {
+        let mut st = lock_m12();
+        let r = st
+            .nested_root_map
+            .get(&own_name)
+            .cloned()
+            .unwrap_or_else(|| own_name.clone());
+        for child in parts {
+            if !child.is_empty() {
+                let _ = st
+                    .nested_root_map
+                    .entry(child.to_owned())
+                    .or_insert_with(|| r.clone());
+            }
         }
-    }
-    st.module_stack.push(ActiveModuleEntry {
-        module_id: own_name,
-        root_module_id: root_name,
-        source_file: src_s,
+        r
+    };
+    with_m12_tls(|tls| {
+        tls.module_stack.push(ActiveModuleEntry {
+            module_id: own_name,
+            root_module_id: root_name,
+            source_file: src_s,
+        });
     });
     0
 }
@@ -399,18 +423,21 @@ pub unsafe extern "C" fn coblang_rt_m12_enter_module(
 )]
 #[unsafe(no_mangle)]
 pub extern "C" fn coblang_rt_m12_leave_module() -> i32 {
-    let _ = lock_m12().module_stack.pop();
+    with_m12_tls(|tls| {
+        let _ = tls.module_stack.pop();
+    });
     0
 }
 
-/// Returns the active `(source_file, module_id)` from the top of `M12ProcessState::module_stack`.
+/// Returns the active `(source_file, module_id)` from the top of `M12ThreadState::module_stack`.
 #[must_use]
 pub fn current_module_source_and_id() -> (String, String) {
-    let st = lock_m12();
-    st.module_stack.last().map_or_else(
-        || (String::new(), String::new()),
-        |m| (m.source_file.clone(), m.module_id.clone()),
-    )
+    with_m12_tls(|tls| {
+        tls.module_stack.last().map_or_else(
+            || (String::new(), String::new()),
+            |m| (m.source_file.clone(), m.module_id.clone()),
+        )
+    })
 }
 
 /// Registers a compiled `FUNCTION-ID` User-Defined Function in the process-wide UDF registry.
@@ -1447,23 +1474,49 @@ fn eval_core_numeric_intrinsic(id: IntrinsicId, frame: &M12EvalFrame) -> Result<
         }
         IntrinsicId::FindString => {
             let mut spec = FindStringSpec::first_sensitive();
+            let mut is_last = false;
+            let mut saw_anycase = false;
+            let mut is_ebcdic = false;
+            let mut saw_after_kw = false;
+            let mut skip_count = None;
             let mut idx = 2_usize;
             while let Some(arg) = frame.args.get(idx) {
                 match arg {
-                    StagedM12Arg::Keyword(k) if k == "LAST" => spec.mode = FindStringMode::Last,
-                    StagedM12Arg::Keyword(k) if k == "ANYCASE" => {
-                        spec.case_mode = CaseSensitivity::Insensitive;
-                    }
+                    StagedM12Arg::Keyword(k) if k == "LAST" => is_last = true,
+                    StagedM12Arg::Keyword(k) if k == "ANYCASE" => saw_anycase = true,
+                    StagedM12Arg::Keyword(k) if k == "__EBCDIC_EXEC__" => is_ebcdic = true,
+                    StagedM12Arg::Keyword(k) if k == "AFTER" => saw_after_kw = true,
                     StagedM12Arg::Decimal(d) => {
                         let pos = decimal_to_i64(d)
                             .ok()
                             .and_then(|v| usize::try_from(v).ok())
                             .unwrap_or(0);
-                        spec.after_pos = pos;
+                        if saw_after_kw {
+                            skip_count = Some(pos);
+                            saw_after_kw = false;
+                        } else {
+                            spec.after_pos = pos;
+                        }
                     }
                     _ => {}
                 }
                 idx += 1;
+            }
+            if saw_anycase {
+                spec.case_mode = if is_ebcdic {
+                    CaseSensitivity::InsensitiveEbcdic
+                } else {
+                    CaseSensitivity::Insensitive
+                };
+            }
+            if let Some(k) = skip_count {
+                spec.mode = if is_last {
+                    FindStringMode::LastOccurrence(k.saturating_add(1))
+                } else {
+                    FindStringMode::Occurrence(k.saturating_add(1))
+                };
+            } else if is_last {
+                spec.mode = FindStringMode::Last;
             }
             str_find_string(bytes_at(0), bytes_at(1), spec)
                 .map(|u| FixedDecimal::from_i64(i64::try_from(u).unwrap_or(0)))
@@ -1693,51 +1746,73 @@ fn evaluate_bytes_frame(frame: &M12EvalFrame) -> M12BytesEvalResult<Vec<u8>> {
             &[0, b' '],
         ),
         IntrinsicId::DisplayOf => {
-            let pad_pol =
-                frame
-                    .args
-                    .get(1)
-                    .map_or(UnmappedCharPolicy::Substitute('?'), |a| match a {
-                        StagedM12Arg::Bytes(b, _) if !b.is_empty() => {
-                            UnmappedCharPolicy::Substitute(char::from(
-                                b.first().copied().unwrap_or(b'?'),
-                            ))
-                        }
-                        _ => UnmappedCharPolicy::Substitute('?'),
-                    });
+            let (target_cp, pad_ch) = match frame.args.get(1) {
+                Some(StagedM12Arg::Decimal(d)) => {
+                    let ccsid = decimal_to_i64(d)
+                        .ok()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .and_then(coblang_common::CodepageId::from_ccsid)
+                        .unwrap_or(coblang_common::CodepageId::Iso8859_1);
+                    (ccsid, '?')
+                }
+                Some(StagedM12Arg::Bytes(b, _)) if b.len() >= 2 => {
+                    let cp = std::str::from_utf8(b)
+                        .ok()
+                        .and_then(coblang_common::CodepageId::from_alias)
+                        .unwrap_or(coblang_common::CodepageId::Iso8859_1);
+                    (cp, '?')
+                }
+                Some(StagedM12Arg::Bytes(b, _)) if !b.is_empty() => (
+                    coblang_common::CodepageId::Iso8859_1,
+                    char::from(b.first().copied().unwrap_or(b'?')),
+                ),
+                _ => (coblang_common::CodepageId::Iso8859_1, '?'),
+            };
             bytes_ok_or(
-                meta_display_of(
+                coblang_intrinsics::meta_unicode::meta_display_of_codepage(
                     bytes_at(0),
                     NationalByteOrder::BigEndian,
-                    Codepage::Iso8859_1,
-                    pad_pol,
+                    target_cp,
+                    coblang_intrinsics::meta_unicode::UnmappedCodepagePolicy::Substitute(pad_ch),
                 ),
                 b" ",
             )
         }
         IntrinsicId::NationalOf => {
-            let pad_pol =
-                frame
-                    .args
-                    .get(1)
-                    .map_or(UnmappedCharPolicy::Substitute('?'), |a| match a {
-                        StagedM12Arg::Bytes(b, _) if b.len() >= 2 => {
-                            let cp = u16::from_be_bytes([
-                                b.first().copied().unwrap_or(0),
-                                b.get(1).copied().unwrap_or(b'?'),
-                            ]);
-                            UnmappedCharPolicy::Substitute(
-                                char::from_u32(u32::from(cp)).unwrap_or('?'),
-                            )
-                        }
-                        _ => UnmappedCharPolicy::Substitute('?'),
-                    });
+            let (src_cp, pad_ch) = match frame.args.get(1) {
+                Some(StagedM12Arg::Decimal(d)) => {
+                    let ccsid = decimal_to_i64(d)
+                        .ok()
+                        .and_then(|v| u32::try_from(v).ok())
+                        .and_then(coblang_common::CodepageId::from_ccsid)
+                        .unwrap_or(coblang_common::CodepageId::Iso8859_1);
+                    (ccsid, '?')
+                }
+                Some(StagedM12Arg::Bytes(b, BytesArgTag::NationalUtf16)) if b.len() >= 2 => {
+                    let cp = u16::from_be_bytes([
+                        b.first().copied().unwrap_or(0),
+                        b.get(1).copied().unwrap_or(b'?'),
+                    ]);
+                    (
+                        coblang_common::CodepageId::Iso8859_1,
+                        char::from_u32(u32::from(cp)).unwrap_or('?'),
+                    )
+                }
+                Some(StagedM12Arg::Bytes(b, _)) if b.len() >= 2 => {
+                    let cp = std::str::from_utf8(b)
+                        .ok()
+                        .and_then(coblang_common::CodepageId::from_alias)
+                        .unwrap_or(coblang_common::CodepageId::Iso8859_1);
+                    (cp, '?')
+                }
+                _ => (coblang_common::CodepageId::Iso8859_1, '?'),
+            };
             bytes_ok_or(
-                meta_national_of(
+                coblang_intrinsics::meta_unicode::meta_national_of_codepage(
                     bytes_at(0),
-                    Codepage::Iso8859_1,
+                    src_cp,
                     NationalByteOrder::BigEndian,
-                    pad_pol,
+                    coblang_intrinsics::meta_unicode::UnmappedCodepagePolicy::Substitute(pad_ch),
                 ),
                 &[0, b' '],
             )
@@ -2481,7 +2556,7 @@ fn effective_runtime_clock() -> Result<ClockSnapshot> {
     })
 }
 
-/// Evaluates `MODULE-*` reflection intrinsics from [`M12ProcessState::module_stack`] and `compile_clock`.
+/// Evaluates `MODULE-*` reflection intrinsics from per-thread `module_stack` and `compile_clock`.
 ///
 /// # Arguments
 ///
@@ -2499,32 +2574,33 @@ fn eval_module_reflection(id: IntrinsicId, frame: &M12EvalFrame) -> Vec<u8> {
             "STACK" => ModuleNameSelector::Stack,
             _ => ModuleNameSelector::Current,
         };
-        let st = lock_m12();
-        let pairs: Vec<(&str, &str)> = st
-            .module_stack
-            .iter()
-            .map(|e| (e.module_id.as_str(), e.root_module_id.as_str()))
-            .collect();
-        return meta_module_name_selected(selector, &pairs).into_bytes();
+        return with_m12_tls(|tls| {
+            let pairs: Vec<(&str, &str)> = tls
+                .module_stack
+                .iter()
+                .map(|e| (e.module_id.as_str(), e.root_module_id.as_str()))
+                .collect();
+            meta_module_name_selected(selector, &pairs).into_bytes()
+        });
     }
 
-    let (cur_id, caller_id, src_file, clk) = {
-        let st = lock_m12();
-        let len = st.module_stack.len();
-        let cur = st
+    let clk = lock_m12().compile_clock;
+    let (cur_id, caller_id, src_file) = with_m12_tls(|tls| {
+        let len = tls.module_stack.len();
+        let cur = tls
             .module_stack
             .last()
             .map_or_else(String::new, |m| m.module_id.clone());
         let caller = len
             .checked_sub(2)
-            .and_then(|i| st.module_stack.get(i))
+            .and_then(|i| tls.module_stack.get(i))
             .map_or_else(String::new, |m| m.module_id.clone());
-        let src = st
+        let src = tls
             .module_stack
             .last()
             .map_or_else(String::new, |m| m.source_file.clone());
-        (cur, caller, src, st.compile_clock)
-    };
+        (cur, caller, src)
+    });
     let ts21 = dt_when_compiled(clk).unwrap_or(*b"2026010100000000+0000");
     let [d0, d1, d2, d3, d4, d5, d6, d7, t0, t1, t2, t3, t4, t5, ..] = ts21;
     let date8 = [d0, d1, d2, d3, d4, d5, d6, d7];

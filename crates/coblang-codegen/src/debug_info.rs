@@ -11,12 +11,15 @@ use std::path::Path;
 use std::ptr;
 
 use coblang_common::{
-    CoblangError, DebugInfoFormat, OptimizationLevel, ProgramUnitId, Result, SourceSpan,
-    TargetObjectFormat,
+    CoblangError, DataItemId, DebugInfoFormat, LevelNumber, OptimizationLevel, ProgramUnitId,
+    Result, SourceSpan, TargetObjectFormat,
 };
 use coblang_diag::{SourceMap, SymbolInterner};
 use coblang_dynload::{SymbolMangleStyle, mangle_program_symbol};
-use coblang_hir::{HirDataItem, HirModule, HirProgram, HirStorageSection, HirType, Signedness};
+use coblang_hir::{
+    Comp6Mode, HirConstValue, HirDataItem, HirModule, HirProgram, HirStorageSection, HirType,
+    NumericSignSpec, Signedness,
+};
 use coblang_mlir::storage_init::build_program_storage_plan_with_owners;
 use coblang_mlir_ffi::active_llvm_toolchain_version;
 use coblang_mlir_ffi::llvm_c::LLVMModuleFlagBehavior;
@@ -33,12 +36,13 @@ use coblang_mlir_ffi::llvm_c::debuginfo::{
     LLVMCreateDIBuilder, LLVMDIBuilderCreateArrayType, LLVMDIBuilderCreateAutoVariable,
     LLVMDIBuilderCreateBasicType, LLVMDIBuilderCreateCompileUnit, LLVMDIBuilderCreateDebugLocation,
     LLVMDIBuilderCreateExpression, LLVMDIBuilderCreateFile, LLVMDIBuilderCreateFunction,
-    LLVMDIBuilderCreateGlobalVariableExpression, LLVMDIBuilderCreateSubroutineType,
-    LLVMDIBuilderFinalize, LLVMDIBuilderFinalizeSubprogram, LLVMDIBuilderGetOrCreateSubrange,
-    LLVMDIBuilderInsertDbgValueRecordBefore, LLVMDIFlagPrototyped, LLVMDIFlagZero,
-    LLVMDWARFEmissionKind, LLVMDWARFSourceLanguage, LLVMDebugMetadataVersion, LLVMDisposeDIBuilder,
-    LLVMGetModuleDebugMetadataVersion, LLVMGetSubprogram, LLVMInstructionGetDebugLoc,
-    LLVMInstructionSetDebugLoc, LLVMSetSubprogram,
+    LLVMDIBuilderCreateGlobalVariableExpression, LLVMDIBuilderCreateMemberType,
+    LLVMDIBuilderCreateStructType, LLVMDIBuilderCreateSubroutineType, LLVMDIBuilderCreateTypedef,
+    LLVMDIBuilderCreateUnionType, LLVMDIBuilderFinalize, LLVMDIBuilderFinalizeSubprogram,
+    LLVMDIBuilderGetOrCreateSubrange, LLVMDIBuilderInsertDbgValueRecordBefore,
+    LLVMDIFlagPrototyped, LLVMDIFlagZero, LLVMDWARFEmissionKind, LLVMDWARFSourceLanguage,
+    LLVMDebugMetadataVersion, LLVMDisposeDIBuilder, LLVMGetModuleDebugMetadataVersion,
+    LLVMGetSubprogram, LLVMInstructionGetDebugLoc, LLVMInstructionSetDebugLoc, LLVMSetSubprogram,
 };
 use coblang_mlir_ffi::llvm_c::prelude::{
     LLVMContextRef, LLVMDIBuilderRef, LLVMMetadataRef, LLVMModuleRef, LLVMValueRef,
@@ -56,6 +60,8 @@ const DW_ATE_SIGNED: u32 = 0x05;
 const DW_ATE_UNSIGNED: u32 = 0x07;
 /// DWARF `DW_ATE_unsigned_char` base type encoding (`0x08`).
 const DW_ATE_UNSIGNED_CHAR: u32 = 0x08;
+/// DWARF `DW_ATE_decimal_float` IEEE 754-2008 decimal floating-point encoding (`0x0F`).
+const DW_ATE_DECIMAL_FLOAT: u32 = 0x0F;
 /// DWARF expression opcode `DW_OP_deref` (`0x06`).
 const DW_OP_DEREF: u64 = 0x06;
 /// DWARF expression opcode `DW_OP_plus_uconst` (`0x23`).
@@ -80,6 +86,173 @@ pub enum DwarfDataTypeKind {
     Group,
 }
 
+/// Exact COBOL decimal storage flavor encoded in [`DebugTypeTree::ScaledDecimal`] (`Phase G3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DwarfDecimalEncoding {
+    /// Standard `PACKED-DECIMAL` / `COMP-3` (`__cobol_comp3_<s|u><d>v<s>`).
+    Comp3,
+    /// Unsigned packed BCD `COMP-6` (`__cobol_comp6_u<d>v<s>`).
+    Comp6,
+    /// Trailing embedded overpunch zoned decimal (`__cobol_zoned_trail_<s|u><d>v<s>`).
+    ZonedTrailing,
+    /// Leading embedded overpunch zoned decimal (`__cobol_zoned_lead_<s|u><d>v<s>`).
+    ZonedLeading,
+    /// Trailing separate-sign zoned decimal (`__cobol_zoned_sep_trail_s<d>v<s>`).
+    ZonedSeparateTrailing,
+    /// Leading separate-sign zoned decimal (`__cobol_zoned_sep_lead_s<d>v<s>`).
+    ZonedSeparateLeading,
+    /// Numeric-edited display buffer (`__cobol_pic_edited_<bytes>`).
+    PicEdited,
+}
+
+impl DwarfDecimalEncoding {
+    /// Formats the deterministic `__cobol_*` DWARF typedef name consumed by `coblang_gdb.py` & `coblang_lldb.py`.
+    ///
+    /// # Arguments
+    ///
+    /// * `digits` - Declared decimal digit precision (`1..=38`).
+    /// * `signed` - Whether the COBOL `PICTURE` carries an operational sign (`S`).
+    /// * `scale` - Power-of-ten scale factor (`-38..=38`).
+    /// * `byte_size` - Backing storage byte width (`>= 1`).
+    #[must_use]
+    pub fn typedef_tag(self, digits: u8, signed: bool, scale: i16, byte_size: u64) -> String {
+        if self == Self::PicEdited {
+            return format!("__cobol_pic_edited_{}", byte_size.max(1));
+        }
+        let prefix = match self {
+            Self::Comp3 => "comp3",
+            Self::Comp6 => "comp6",
+            Self::ZonedTrailing => "zoned_trail",
+            Self::ZonedLeading => "zoned_lead",
+            Self::ZonedSeparateTrailing => "zoned_sep_trail",
+            Self::ZonedSeparateLeading | Self::PicEdited => "zoned_sep_lead",
+        };
+        let sign_ch = if signed && self != Self::Comp6 {
+            's'
+        } else {
+            'u'
+        };
+        let (dir_ch, mag) = if scale >= 0 {
+            ('v', scale)
+        } else {
+            ('p', scale.saturating_neg())
+        };
+        format!("__cobol_{prefix}_{sign_ch}{digits}{dir_ch}{mag}")
+    }
+}
+
+/// Level-88 condition-name value/range attachment on a [`DebugTypeTree`] node (`Phase G3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugLevel88Spec {
+    /// Hyphenated COBOL condition-name (e.g. `"ACCT-ACTIVE"`).
+    pub name: String,
+    /// Compact literal or range summary string (e.g. `"A"` or `"10..99"`).
+    pub summary: String,
+}
+
+/// Struct or union member descriptor inside [`DebugTypeTree::GroupStruct`] or [`DebugTypeTree::RedefinesUnion`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugMemberSpec {
+    /// Hyphenated COBOL field name (e.g. `"CUST-ID"` or `"ACCT-BALANCE"`).
+    pub name: String,
+    /// 1-based source declaration line.
+    pub line: u32,
+    /// Bit offset from parent struct start (`0` inside unions).
+    pub bit_offset: u64,
+    /// Bit width of this member (`>= 8`).
+    pub bit_size: u64,
+    /// Recursive member [`DebugTypeTree`].
+    pub member_type: DebugTypeTree,
+}
+
+/// Hierarchical COBOL DWARF v4/v5 & `CodeView` type tree (`Phase G3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DebugTypeTree {
+    /// Scalar base or character buffer type with optional `__cobol_*` typedef and Level-88 metadata.
+    Primitive {
+        /// Base DWARF scalar class.
+        kind: DwarfDataTypeKind,
+        /// Storage byte size (`>= 1`).
+        byte_size: u64,
+        /// Optional typedef wrapper name (`__cobol_alpha_*`, `__cobol_utf8_*`, `__cobol_national_*`, `__cobol_float_dec_*`).
+        typedef_tag: Option<String>,
+        /// `true` for IEEE 754-2008 `FLOAT-DECIMAL-16`/`34` (`DW_ATE_decimal_float` on DWARF).
+        is_decimal_float: bool,
+        /// Attached Level-88 condition-names.
+        conditions_88: Vec<DebugLevel88Spec>,
+    },
+    /// Exact scaled decimal (`COMP-3`, `COMP-6`, `Zoned`, `NumericEdited`) typedef wrapper.
+    ScaledDecimal {
+        /// Decimal encoding flavor.
+        encoding: DwarfDecimalEncoding,
+        /// Declared decimal digit count (`1..=38`).
+        digits: u8,
+        /// Operational signedness.
+        signed: bool,
+        /// Power-of-ten scale factor (`-38..=38`).
+        scale: i16,
+        /// Backing storage byte width (`>= 1`).
+        byte_size: u64,
+        /// Attached Level-88 condition-names.
+        conditions_88: Vec<DebugLevel88Spec>,
+    },
+    /// 1-based COBOL `OCCURS` array (`lower_bound = 1`, `count = max_occurs`, optional ODO upper-bound reference).
+    OccursArray {
+        /// Single-occurrence element type.
+        element: Box<DebugTypeTree>,
+        /// Maximum static occurrence count (`>= 1`).
+        max_occurs: u64,
+        /// Single-element byte stride (`>= 1`).
+        element_byte_size: u64,
+        /// Optional `OCCURS DEPENDING ON` object variable name.
+        depending_on_name: Option<String>,
+    },
+    /// Hierarchical `01`..`49` `DW_TAG_structure_type` group record with exact bit-offset members.
+    GroupStruct {
+        /// Hyphenated COBOL group identifier (e.g. `"CUST-RECORD"`).
+        name: String,
+        /// 1-based source declaration line.
+        line: u32,
+        /// Total group byte size (`>= 1`).
+        byte_size: u64,
+        /// Subordinate member fields.
+        members: Vec<DebugMemberSpec>,
+        /// Attached Level-88 condition-names.
+        conditions_88: Vec<DebugLevel88Spec>,
+    },
+    /// Overlapping `REDEFINES` or `66 RENAMES` `DW_TAG_union_type` displaying all active views simultaneously.
+    RedefinesUnion {
+        /// Union tag name (e.g. `"__cobol_redefines_CUST-RAW"`).
+        name: String,
+        /// 1-based source declaration line.
+        line: u32,
+        /// Maximum byte span across union variants (`>= 1`).
+        byte_size: u64,
+        /// Overlapping alternative member views (`bit_offset = 0`).
+        variants: Vec<DebugMemberSpec>,
+    },
+}
+
+impl DebugTypeTree {
+    /// Returns the total storage byte width (`>= 1`) represented by this [`DebugTypeTree`].
+    #[must_use]
+    pub fn byte_size(&self) -> u64 {
+        match self {
+            Self::Primitive { byte_size, .. }
+            | Self::ScaledDecimal { byte_size, .. }
+            | Self::GroupStruct { byte_size, .. }
+            | Self::RedefinesUnion { byte_size, .. } => (*byte_size).max(1),
+            Self::OccursArray {
+                max_occurs,
+                element_byte_size,
+                ..
+            } => max_occurs
+                .saturating_mul((*element_byte_size).max(1))
+                .max(1),
+        }
+    }
+}
+
 /// Specification for a `DIGlobalVariableExpression` attached to a Working/File-Storage buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DwarfGlobalVarSpec {
@@ -95,6 +268,8 @@ pub struct DwarfGlobalVarSpec {
     pub byte_size: u64,
     /// DWARF representation flavor.
     pub type_kind: DwarfDataTypeKind,
+    /// Optional hierarchical [`DebugTypeTree`] (`GroupStruct`, `RedefinesUnion`, `OccursArray`, `ScaledDecimal`).
+    pub type_tree: Option<DebugTypeTree>,
 }
 
 /// Specification for a `DILocalVariable` scoped to a [`DwarfSubprogramSpec`].
@@ -112,6 +287,8 @@ pub struct DwarfLocalVarSpec {
     pub byte_size: u64,
     /// DWARF representation flavor.
     pub type_kind: DwarfDataTypeKind,
+    /// Optional hierarchical [`DebugTypeTree`] (`GroupStruct`, `RedefinesUnion`, `OccursArray`, `ScaledDecimal`).
+    pub type_tree: Option<DebugTypeTree>,
 }
 
 /// Specification for a `DISubprogram` attached to a defined LLVM function.
@@ -361,13 +538,8 @@ pub fn emit_debug_info_for_format(
     unsafe {
         populate_di_builder_metadata(ctx, raw_mod, spec, config.format);
         if let Some(detail) = verify_llvm_module_raw(raw_mod) {
-            let label = if config.format == DebugInfoFormat::CodeViewPdb {
-                "CodeView-PDB"
-            } else {
-                "DWARF-v4"
-            };
             return Err(CoblangError::DebugInfoEmission {
-                format: label,
+                format: config.format.label(),
                 target_triple: config.target_triple.clone(),
                 message: detail,
             });
@@ -402,10 +574,12 @@ unsafe fn populate_di_builder_metadata(
     let norm_dir = normalize_debug_path_for_format(&spec.source_directory, format);
     // SAFETY: `ctx` and `raw_mod` are valid handles; `OwnedDiBuilder` disposes `dib` after `LLVMDIBuilderFinalize`.
     unsafe {
-        if format == DebugInfoFormat::CodeViewPdb {
-            ensure_codeview_module_flags(ctx, raw_mod);
-        } else {
-            ensure_dwarf_module_flags(ctx, raw_mod);
+        match format {
+            DebugInfoFormat::CodeViewPdb => ensure_codeview_module_flags(ctx, raw_mod),
+            DebugInfoFormat::DwarfV5 => ensure_dwarf_module_flags(ctx, raw_mod, 5),
+            DebugInfoFormat::DwarfV4 | DebugInfoFormat::None => {
+                ensure_dwarf_module_flags(ctx, raw_mod, 4);
+            }
         }
         let dib = OwnedDiBuilder {
             raw: LLVMCreateDIBuilder(raw_mod),
@@ -440,30 +614,23 @@ unsafe fn populate_di_builder_metadata(
         );
 
         let dbg_kind_id = LLVMGetMDKindIDInContext(ctx, c"dbg".as_ptr(), 3);
+        let env = DiEmitEnv {
+            ctx,
+            dib: dib.raw,
+            raw_mod,
+            cu_md,
+            di_file,
+            dbg_kind_id,
+            format,
+        };
         let mut attached_globals = BTreeSet::new();
         for gvar in &spec.global_variables {
-            emit_global_variable_expr(
-                dib.raw,
-                raw_mod,
-                cu_md,
-                di_file,
-                dbg_kind_id,
-                gvar,
-                &mut attached_globals,
-            );
+            emit_global_variable_expr(&env, gvar, &mut attached_globals);
         }
 
         let sub_ty = build_cobol_subroutine_type(dib.raw, di_file);
         for sub in &spec.subprograms {
-            emit_subprogram_and_locals(
-                ctx,
-                dib.raw,
-                raw_mod,
-                di_file,
-                sub_ty,
-                spec.is_optimized,
-                sub,
-            );
+            emit_subprogram_and_locals(&env, sub_ty, spec.is_optimized, sub);
         }
 
         LLVMDIBuilderFinalize(dib.raw);
@@ -503,33 +670,38 @@ unsafe fn ensure_codeview_module_flags(ctx: LLVMContextRef, raw_mod: LLVMModuleR
     }
 }
 
-/// Ensures `"Dwarf Version"` (`4`) and `"Debug Info Version"` (`3`) module flags exist on `raw_mod`.
+/// Ensures `"Dwarf Version"` (`4` or `5`) and `"Debug Info Version"` (`3`) module flags exist on `raw_mod`.
 ///
 /// # Arguments
 ///
 /// * `ctx` - Owning `LLVMContextRef`.
 /// * `raw_mod` - Target `LLVMModuleRef`.
+/// * `dwarf_version` - DWARF specification version (`4` or `5`).
 ///
 /// # Safety
 ///
 /// `ctx` and `raw_mod` must be valid, non-null handles belonging to the same live LLVM context.
 #[expect(
     unsafe_code,
-    reason = "Audited `LLVMAddModuleFlag` setup for DWARF v4 metadata."
+    reason = "Audited `LLVMAddModuleFlag` setup for DWARF v4/v5 metadata."
 )]
-unsafe fn ensure_dwarf_module_flags(ctx: LLVMContextRef, raw_mod: LLVMModuleRef) {
+unsafe fn ensure_dwarf_module_flags(
+    ctx: LLVMContextRef,
+    raw_mod: LLVMModuleRef,
+    dwarf_version: u64,
+) {
     // SAFETY: Caller guarantees `ctx` and `raw_mod` are valid and belong to the same LLVM context.
     unsafe {
         let i32_ty = LLVMInt32TypeInContext(ctx);
         let dwarf_key = "Dwarf Version";
         if LLVMGetModuleFlag(raw_mod, dwarf_key.as_ptr().cast(), dwarf_key.len()).is_null() {
-            let dwarf_v4 = LLVMValueAsMetadata(LLVMConstInt(i32_ty, 4, 0));
+            let dwarf_ver = LLVMValueAsMetadata(LLVMConstInt(i32_ty, dwarf_version, 0));
             LLVMAddModuleFlag(
                 raw_mod,
                 LLVMModuleFlagBehavior::LLVMModuleFlagBehaviorWarning,
                 dwarf_key.as_ptr().cast(),
                 dwarf_key.len(),
-                dwarf_v4,
+                dwarf_ver,
             );
         }
 
@@ -570,52 +742,66 @@ unsafe fn ensure_debug_info_version_flag(ctx: LLVMContextRef, raw_mod: LLVMModul
     }
 }
 
+/// Shared LLVM `DIBuilder` handles passed across global, subprogram, and local variable emitters.
+#[derive(Clone, Copy)]
+struct DiEmitEnv {
+    /// Owning `LLVMContextRef`.
+    ctx: LLVMContextRef,
+    /// Active `LLVMDIBuilderRef`.
+    dib: LLVMDIBuilderRef,
+    /// Target `LLVMModuleRef`.
+    raw_mod: LLVMModuleRef,
+    /// Enclosing `DICompileUnit` metadata handle.
+    cu_md: LLVMMetadataRef,
+    /// Primary `DIFile` metadata handle.
+    di_file: LLVMMetadataRef,
+    /// Context `"dbg"` metadata kind ID.
+    dbg_kind_id: u32,
+    /// Active [`DebugInfoFormat`].
+    format: DebugInfoFormat,
+}
+
 /// Emits a `DIGlobalVariableExpression` and binds `!dbg` on its backing `LLVMGlobalValue` (once per global).
 ///
 /// # Arguments
 ///
-/// * `dib` - Active `LLVMDIBuilderRef`.
-/// * `raw_mod` - Target `LLVMModuleRef`.
-/// * `cu_md` - Enclosing `DICompileUnit` metadata handle.
-/// * `di_file` - `DIFile` metadata handle.
-/// * `dbg_kind_id` - Context `"dbg"` metadata kind ID.
+/// * `env` - Shared [`DiEmitEnv`] builder context.
 /// * `gvar` - [`DwarfGlobalVarSpec`] descriptor.
 /// * `attached_globals` - Set tracking globals that already own a primary `!dbg` attachment.
 ///
 /// # Safety
 ///
-/// `dib`, `raw_mod`, `cu_md`, and `di_file` must be valid, non-null handles owned by the same LLVM module/context.
+/// All pointers inside `env` must be valid, non-null handles owned by the same LLVM module/context.
 #[expect(
     unsafe_code,
     reason = "Audited `LLVMDIBuilderCreateGlobalVariableExpression` + `LLVMGlobalSetMetadata` FFI call."
 )]
 unsafe fn emit_global_variable_expr(
-    dib: LLVMDIBuilderRef,
-    raw_mod: LLVMModuleRef,
-    cu_md: LLVMMetadataRef,
-    di_file: LLVMMetadataRef,
-    dbg_kind_id: u32,
+    env: &DiEmitEnv,
     gvar: &DwarfGlobalVarSpec,
     attached_globals: &mut BTreeSet<String>,
 ) {
     // SAFETY: All metadata and module pointers are live and owned by the caller's `OwnedLlvmModule`.
     unsafe {
-        let ty_md = build_dwarf_type(dib, gvar.type_kind, gvar.byte_size);
+        let ty_md = match &gvar.type_tree {
+            Some(tree) => build_dwarf_type_tree(env.dib, env.di_file, env.format, tree),
+            None => build_dwarf_type(env.dib, gvar.type_kind, gvar.byte_size),
+        };
         let mut expr_ops = [DW_OP_PLUS_UCONST, gvar.byte_offset];
         let expr_md = if gvar.byte_offset == 0 {
-            LLVMDIBuilderCreateExpression(dib, ptr::null_mut(), 0)
+            LLVMDIBuilderCreateExpression(env.dib, ptr::null_mut(), 0)
         } else {
-            LLVMDIBuilderCreateExpression(dib, expr_ops.as_mut_ptr(), expr_ops.len())
+            LLVMDIBuilderCreateExpression(env.dib, expr_ops.as_mut_ptr(), expr_ops.len())
         };
         let line = gvar.line.max(1);
         let gve = LLVMDIBuilderCreateGlobalVariableExpression(
-            dib,
-            cu_md,
+            env.dib,
+            env.cu_md,
             gvar.name.as_ptr().cast(),
             gvar.name.len(),
             gvar.global_symbol.as_ptr().cast(),
             gvar.global_symbol.len(),
-            di_file,
+            env.di_file,
             line,
             ty_md,
             1,
@@ -624,7 +810,7 @@ unsafe fn emit_global_variable_expr(
             8,
         );
         let global_val = LLVMGetNamedGlobalWithLength(
-            raw_mod,
+            env.raw_mod,
             gvar.global_symbol.as_ptr().cast(),
             gvar.global_symbol.len(),
         );
@@ -633,7 +819,7 @@ unsafe fn emit_global_variable_expr(
             && gvar.byte_offset == 0
             && attached_globals.insert(gvar.global_symbol.clone())
         {
-            LLVMGlobalSetMetadata(global_val, dbg_kind_id, gve);
+            LLVMGlobalSetMetadata(global_val, env.dbg_kind_id, gve);
         }
     }
 }
@@ -642,34 +828,28 @@ unsafe fn emit_global_variable_expr(
 ///
 /// # Arguments
 ///
-/// * `ctx` - Owning `LLVMContextRef`.
-/// * `dib` - Active `LLVMDIBuilderRef`.
-/// * `raw_mod` - Target `LLVMModuleRef`.
-/// * `di_file` - `DIFile` metadata handle.
+/// * `env` - Shared [`DiEmitEnv`] builder context.
 /// * `sub_ty` - Shared `DISubroutineType` (`() -> i32`).
 /// * `is_optimized` - Whether optimization passes are active.
 /// * `sub` - [`DwarfSubprogramSpec`] descriptor.
 ///
 /// # Safety
 ///
-/// `ctx`, `dib`, `raw_mod`, `di_file`, and `sub_ty` must be valid, non-null handles in the same LLVM context.
+/// All pointers inside `env` and `sub_ty` must be valid, non-null handles in the same LLVM context.
 #[expect(
     unsafe_code,
     reason = "Audited `DISubprogram`, `DILocalVariable`, and `DILocation` emission."
 )]
 unsafe fn emit_subprogram_and_locals(
-    ctx: LLVMContextRef,
-    dib: LLVMDIBuilderRef,
-    raw_mod: LLVMModuleRef,
-    di_file: LLVMMetadataRef,
+    env: &DiEmitEnv,
     sub_ty: LLVMMetadataRef,
     is_optimized: bool,
     sub: &DwarfSubprogramSpec,
 ) {
-    // SAFETY: `ctx`, `dib`, `raw_mod`, `di_file`, and `sub_ty` are live non-null handles in the same LLVM context.
+    // SAFETY: `env` and `sub_ty` are live non-null handles in the same LLVM context.
     unsafe {
         let fn_val = LLVMGetNamedFunctionWithLength(
-            raw_mod,
+            env.raw_mod,
             sub.linkage_name.as_ptr().cast(),
             sub.linkage_name.len(),
         );
@@ -680,13 +860,13 @@ unsafe fn emit_subprogram_and_locals(
         let existing_sp = LLVMGetSubprogram(fn_val);
         let sp_md = if existing_sp.is_null() {
             let created = LLVMDIBuilderCreateFunction(
-                dib,
-                di_file,
+                env.dib,
+                env.di_file,
                 sub.name.as_ptr().cast(),
                 sub.name.len(),
                 sub.linkage_name.as_ptr().cast(),
                 sub.linkage_name.len(),
-                di_file,
+                env.di_file,
                 line,
                 sub_ty,
                 i32::from(sub.is_local_to_unit),
@@ -701,17 +881,18 @@ unsafe fn emit_subprogram_and_locals(
             existing_sp
         };
 
-        let default_loc = LLVMDIBuilderCreateDebugLocation(ctx, line, 1, sp_md, ptr::null_mut());
+        let default_loc =
+            LLVMDIBuilderCreateDebugLocation(env.ctx, line, 1, sp_md, ptr::null_mut());
         annotate_function_instructions(fn_val, default_loc);
 
         let entry_bb = LLVMGetFirstBasicBlock(fn_val);
         let first_inst = LLVMGetFirstInstruction(entry_bb);
         for lvar in &sub.local_variables {
-            emit_local_variable(ctx, dib, raw_mod, di_file, sp_md, first_inst, lvar);
+            emit_local_variable(env, sp_md, first_inst, lvar);
         }
 
         if existing_sp.is_null() {
-            LLVMDIBuilderFinalizeSubprogram(dib, sp_md);
+            LLVMDIBuilderFinalizeSubprogram(env.dib, sp_md);
         }
     }
 }
@@ -720,10 +901,7 @@ unsafe fn emit_subprogram_and_locals(
 ///
 /// # Arguments
 ///
-/// * `ctx` - Owning `LLVMContextRef`.
-/// * `dib` - Active `LLVMDIBuilderRef`.
-/// * `raw_mod` - Target `LLVMModuleRef`.
-/// * `di_file` - `DIFile` metadata handle.
+/// * `env` - Shared [`DiEmitEnv`] builder context.
 /// * `sp_md` - Enclosing `DISubprogram` metadata handle.
 /// * `first_inst` - First instruction in the function entry basic block (`LLVMValueRef`).
 /// * `lvar` - [`DwarfLocalVarSpec`] descriptor.
@@ -736,24 +914,24 @@ unsafe fn emit_subprogram_and_locals(
     reason = "Audited `LLVMDIBuilderCreateAutoVariable` + `LLVMDIBuilderInsertDbgValueRecordBefore` FFI call."
 )]
 unsafe fn emit_local_variable(
-    ctx: LLVMContextRef,
-    dib: LLVMDIBuilderRef,
-    raw_mod: LLVMModuleRef,
-    di_file: LLVMMetadataRef,
+    env: &DiEmitEnv,
     sp_md: LLVMMetadataRef,
     first_inst: LLVMValueRef,
     lvar: &DwarfLocalVarSpec,
 ) {
     // SAFETY: All LLVM context, builder, module, scope, and instruction handles are valid and owned by `llvm_mod`.
     unsafe {
-        let ty_md = build_dwarf_type(dib, lvar.type_kind, lvar.byte_size);
+        let ty_md = match &lvar.type_tree {
+            Some(tree) => build_dwarf_type_tree(env.dib, env.di_file, env.format, tree),
+            None => build_dwarf_type(env.dib, lvar.type_kind, lvar.byte_size),
+        };
         let line = lvar.line.max(1);
         let var_md = LLVMDIBuilderCreateAutoVariable(
-            dib,
+            env.dib,
             sp_md,
             lvar.name.as_ptr().cast(),
             lvar.name.len(),
-            di_file,
+            env.di_file,
             line,
             ty_md,
             1,
@@ -761,7 +939,7 @@ unsafe fn emit_local_variable(
             8,
         );
         let backing = LLVMGetNamedGlobalWithLength(
-            raw_mod,
+            env.raw_mod,
             lvar.storage_symbol.as_ptr().cast(),
             lvar.storage_symbol.len(),
         );
@@ -769,13 +947,13 @@ unsafe fn emit_local_variable(
             let mut ops_off = [DW_OP_PLUS_UCONST, lvar.byte_offset, DW_OP_DEREF];
             let mut ops_zero = [DW_OP_DEREF];
             let expr_md = if lvar.byte_offset == 0 {
-                LLVMDIBuilderCreateExpression(dib, ops_zero.as_mut_ptr(), ops_zero.len())
+                LLVMDIBuilderCreateExpression(env.dib, ops_zero.as_mut_ptr(), ops_zero.len())
             } else {
-                LLVMDIBuilderCreateExpression(dib, ops_off.as_mut_ptr(), ops_off.len())
+                LLVMDIBuilderCreateExpression(env.dib, ops_off.as_mut_ptr(), ops_off.len())
             };
-            let loc_md = LLVMDIBuilderCreateDebugLocation(ctx, line, 1, sp_md, ptr::null_mut());
+            let loc_md = LLVMDIBuilderCreateDebugLocation(env.ctx, line, 1, sp_md, ptr::null_mut());
             let _ = LLVMDIBuilderInsertDbgValueRecordBefore(
-                dib, backing, var_md, expr_md, loc_md, first_inst,
+                env.dib, backing, var_md, expr_md, loc_md, first_inst,
             );
         }
     }
@@ -848,6 +1026,413 @@ unsafe fn build_cobol_subroutine_type(
             param_tys.as_mut_ptr(),
             1,
             LLVMDIFlagPrototyped,
+        )
+    }
+}
+
+/// Recursively lowers a [`DebugTypeTree`] into LLVM `DIType` metadata (`DW_TAG_structure_type`,
+/// `DW_TAG_union_type`, `DW_TAG_array_type`, `DW_TAG_typedef`, and `DIBasicType`).
+///
+/// # Arguments
+///
+/// * `dib` - Active `LLVMDIBuilderRef`.
+/// * `di_file` - Declaring `DIFile` metadata handle.
+/// * `format` - Active [`DebugInfoFormat`].
+/// * `tree` - Hierarchical [`DebugTypeTree`] node.
+///
+/// # Safety
+///
+/// `dib` and `di_file` must be valid, non-null handles owned by the same LLVM context.
+#[expect(
+    unsafe_code,
+    reason = "Audited recursive `LLVMDIBuilderCreateStructType`/`UnionType`/`MemberType`/`Typedef` construction."
+)]
+unsafe fn build_dwarf_type_tree(
+    dib: LLVMDIBuilderRef,
+    di_file: LLVMMetadataRef,
+    format: DebugInfoFormat,
+    tree: &DebugTypeTree,
+) -> LLVMMetadataRef {
+    // SAFETY: `dib` and `di_file` are live non-null metadata handles in the same LLVM context.
+    unsafe {
+        match tree {
+            DebugTypeTree::Primitive {
+                kind,
+                byte_size,
+                typedef_tag,
+                is_decimal_float,
+                conditions_88,
+            } => build_primitive_tree_type(
+                dib,
+                di_file,
+                format,
+                (*kind, *byte_size, *is_decimal_float),
+                typedef_tag.as_deref(),
+                conditions_88,
+            ),
+            DebugTypeTree::ScaledDecimal {
+                encoding,
+                digits,
+                signed,
+                scale,
+                byte_size,
+                conditions_88,
+            } => {
+                let raw_arr = build_dwarf_type(dib, DwarfDataTypeKind::Decimal, *byte_size);
+                let inner = wrap_level_88_typedef(dib, di_file, raw_arr, conditions_88);
+                let tag = encoding.typedef_tag(*digits, *signed, *scale, *byte_size);
+                LLVMDIBuilderCreateTypedef(
+                    dib,
+                    inner,
+                    tag.as_ptr().cast(),
+                    tag.len(),
+                    di_file,
+                    1,
+                    di_file,
+                    8,
+                )
+            }
+            DebugTypeTree::OccursArray {
+                element,
+                max_occurs,
+                element_byte_size,
+                depending_on_name,
+            } => build_occurs_array_tree_type(
+                dib,
+                di_file,
+                format,
+                element,
+                (*max_occurs, *element_byte_size),
+                depending_on_name.as_deref(),
+            ),
+            DebugTypeTree::GroupStruct {
+                name,
+                line,
+                byte_size,
+                members,
+                conditions_88,
+            } => build_group_struct_di_type(
+                dib,
+                di_file,
+                format,
+                (name, *line, *byte_size),
+                members,
+                conditions_88,
+            ),
+            DebugTypeTree::RedefinesUnion {
+                name,
+                line,
+                byte_size,
+                variants,
+            } => build_redefines_union_di_type(
+                dib,
+                di_file,
+                format,
+                (name, *line, *byte_size),
+                variants,
+            ),
+        }
+    }
+}
+
+/// Emits a primitive scalar/buffer `DIType` with optional Level-88 and `__cobol_*` typedef wrappers.
+///
+/// # Arguments
+///
+/// * `dib` - Active `LLVMDIBuilderRef`.
+/// * `di_file` - Declaring `DIFile`.
+/// * `format` - Active [`DebugInfoFormat`].
+/// * `scalar` - `(kind, byte_size, is_decimal_float)` tuple.
+/// * `typedef_tag` - Optional outer typedef tag name.
+/// * `conditions_88` - Attached Level-88 specs.
+///
+/// # Safety
+///
+/// `dib` and `di_file` must be valid, non-null handles.
+#[expect(
+    unsafe_code,
+    reason = "Audited `LLVMDIBuilderCreateBasicType`/`CreateTypedef` calls."
+)]
+unsafe fn build_primitive_tree_type(
+    dib: LLVMDIBuilderRef,
+    di_file: LLVMMetadataRef,
+    format: DebugInfoFormat,
+    scalar: (DwarfDataTypeKind, u64, bool),
+    typedef_tag: Option<&str>,
+    conditions_88: &[DebugLevel88Spec],
+) -> LLVMMetadataRef {
+    let (kind, byte_size, is_decimal_float) = scalar;
+    // SAFETY: `dib` and `di_file` are valid handles.
+    unsafe {
+        let mut md = if is_decimal_float {
+            let bits = byte_size.max(1).saturating_mul(8);
+            let enc = if format == DebugInfoFormat::CodeViewPdb {
+                DW_ATE_FLOAT
+            } else {
+                DW_ATE_DECIMAL_FLOAT
+            };
+            let df_name = "COBOL-DECIMAL-FLOAT";
+            LLVMDIBuilderCreateBasicType(
+                dib,
+                df_name.as_ptr().cast(),
+                df_name.len(),
+                bits,
+                enc,
+                LLVMDIFlagZero,
+            )
+        } else {
+            build_dwarf_type(dib, kind, byte_size)
+        };
+        md = wrap_level_88_typedef(dib, di_file, md, conditions_88);
+        if let Some(tag) = typedef_tag {
+            md = LLVMDIBuilderCreateTypedef(
+                dib,
+                md,
+                tag.as_ptr().cast(),
+                tag.len(),
+                di_file,
+                1,
+                di_file,
+                8,
+            );
+        }
+        md
+    }
+}
+
+/// Emits a 1-based COBOL `OCCURS` `DICompositeType` array (`lower_bound = 1`) with optional ODO typedef.
+///
+/// # Arguments
+///
+/// * `dib` - Active `LLVMDIBuilderRef`.
+/// * `di_file` - Declaring `DIFile`.
+/// * `format` - Active [`DebugInfoFormat`].
+/// * `element` - Single-occurrence [`DebugTypeTree`].
+/// * `bounds` - `(max_occurs, element_byte_size)` pair.
+/// * `depending_on_name` - Optional `OCCURS DEPENDING ON` variable name.
+///
+/// # Safety
+///
+/// `dib` and `di_file` must be valid, non-null handles.
+#[expect(
+    unsafe_code,
+    reason = "Audited `LLVMDIBuilderCreateArrayType`/`CreateTypedef` calls."
+)]
+unsafe fn build_occurs_array_tree_type(
+    dib: LLVMDIBuilderRef,
+    di_file: LLVMMetadataRef,
+    format: DebugInfoFormat,
+    element: &DebugTypeTree,
+    bounds: (u64, u64),
+    depending_on_name: Option<&str>,
+) -> LLVMMetadataRef {
+    let (max_occurs, element_byte_size) = bounds;
+    // SAFETY: `dib` and `di_file` are valid handles.
+    unsafe {
+        let elem_md = build_dwarf_type_tree(dib, di_file, format, element);
+        let cnt = i64::try_from(max_occurs.max(1)).unwrap_or(i64::MAX);
+        let total_bits = max_occurs
+            .max(1)
+            .saturating_mul(element_byte_size.max(1))
+            .saturating_mul(8);
+        let subrange = LLVMDIBuilderGetOrCreateSubrange(dib, 1, cnt);
+        let mut subs = [subrange];
+        let arr_md =
+            LLVMDIBuilderCreateArrayType(dib, total_bits, 8, elem_md, subs.as_mut_ptr(), 1);
+        if let Some(odo_var) = depending_on_name {
+            let odo_tag = format!("__cobol_odo_{odo_var}");
+            LLVMDIBuilderCreateTypedef(
+                dib,
+                arr_md,
+                odo_tag.as_ptr().cast(),
+                odo_tag.len(),
+                di_file,
+                1,
+                di_file,
+                8,
+            )
+        } else {
+            arr_md
+        }
+    }
+}
+
+/// Emits a `DW_TAG_structure_type` (`LLVMDIBuilderCreateStructType`) for a `01`..`49` COBOL group.
+///
+/// # Arguments
+///
+/// * `dib` - Active `LLVMDIBuilderRef`.
+/// * `di_file` - Declaring `DIFile`.
+/// * `format` - Active [`DebugInfoFormat`].
+/// * `head` - `(name, line, byte_size)` group header.
+/// * `members` - Subordinate [`DebugMemberSpec`] slice.
+/// * `conditions_88` - Attached Level-88 specs.
+///
+/// # Safety
+///
+/// `dib` and `di_file` must be valid, non-null handles.
+#[expect(
+    unsafe_code,
+    reason = "Audited `LLVMDIBuilderCreateStructType`/`CreateMemberType` calls."
+)]
+unsafe fn build_group_struct_di_type(
+    dib: LLVMDIBuilderRef,
+    di_file: LLVMMetadataRef,
+    format: DebugInfoFormat,
+    head: (&str, u32, u64),
+    members: &[DebugMemberSpec],
+    conditions_88: &[DebugLevel88Spec],
+) -> LLVMMetadataRef {
+    let (name, line, byte_size) = head;
+    // SAFETY: `dib` and `di_file` are valid handles.
+    unsafe {
+        let mut elems: Vec<LLVMMetadataRef> = members
+            .iter()
+            .map(|m| {
+                let m_ty = build_dwarf_type_tree(dib, di_file, format, &m.member_type);
+                LLVMDIBuilderCreateMemberType(
+                    dib,
+                    di_file,
+                    m.name.as_ptr().cast(),
+                    m.name.len(),
+                    di_file,
+                    m.line.max(1),
+                    m.bit_size.max(8),
+                    8,
+                    m.bit_offset,
+                    LLVMDIFlagZero,
+                    m_ty,
+                )
+            })
+            .collect();
+        let struct_md = LLVMDIBuilderCreateStructType(
+            dib,
+            di_file,
+            name.as_ptr().cast(),
+            name.len(),
+            di_file,
+            line.max(1),
+            byte_size.max(1).saturating_mul(8),
+            8,
+            LLVMDIFlagZero,
+            ptr::null_mut(),
+            elems.as_mut_ptr(),
+            u32::try_from(elems.len()).unwrap_or(u32::MAX),
+            0,
+            ptr::null_mut(),
+            ptr::null(),
+            0,
+        );
+        wrap_level_88_typedef(dib, di_file, struct_md, conditions_88)
+    }
+}
+
+/// Emits a `DW_TAG_union_type` (`LLVMDIBuilderCreateUnionType`) for overlapping `REDEFINES` views.
+///
+/// # Arguments
+///
+/// * `dib` - Active `LLVMDIBuilderRef`.
+/// * `di_file` - Declaring `DIFile`.
+/// * `format` - Active [`DebugInfoFormat`].
+/// * `head` - `(name, line, byte_size)` union header.
+/// * `variants` - Overlapping [`DebugMemberSpec`] variants.
+///
+/// # Safety
+///
+/// `dib` and `di_file` must be valid, non-null handles.
+#[expect(
+    unsafe_code,
+    reason = "Audited `LLVMDIBuilderCreateUnionType`/`CreateMemberType` calls."
+)]
+unsafe fn build_redefines_union_di_type(
+    dib: LLVMDIBuilderRef,
+    di_file: LLVMMetadataRef,
+    format: DebugInfoFormat,
+    head: (&str, u32, u64),
+    variants: &[DebugMemberSpec],
+) -> LLVMMetadataRef {
+    let (name, line, byte_size) = head;
+    // SAFETY: `dib` and `di_file` are valid handles.
+    unsafe {
+        let mut elems: Vec<LLVMMetadataRef> = variants
+            .iter()
+            .map(|v| {
+                let v_ty = build_dwarf_type_tree(dib, di_file, format, &v.member_type);
+                LLVMDIBuilderCreateMemberType(
+                    dib,
+                    di_file,
+                    v.name.as_ptr().cast(),
+                    v.name.len(),
+                    di_file,
+                    v.line.max(1),
+                    v.bit_size.max(8),
+                    8,
+                    0,
+                    LLVMDIFlagZero,
+                    v_ty,
+                )
+            })
+            .collect();
+        LLVMDIBuilderCreateUnionType(
+            dib,
+            di_file,
+            name.as_ptr().cast(),
+            name.len(),
+            di_file,
+            line.max(1),
+            byte_size.max(1).saturating_mul(8),
+            8,
+            LLVMDIFlagZero,
+            elems.as_mut_ptr(),
+            u32::try_from(elems.len()).unwrap_or(u32::MAX),
+            0,
+            ptr::null(),
+            0,
+        )
+    }
+}
+
+/// Wraps `base_ty` in an inner `__cobol_88_<NAME>=<VAL>` `DIDerivedType` typedef when Level-88 conditions exist.
+///
+/// # Arguments
+///
+/// * `dib` - Active `LLVMDIBuilderRef`.
+/// * `di_file` - Declaring `DIFile`.
+/// * `base_ty` - Underlying `DIType` metadata handle.
+/// * `conditions_88` - Attached [`DebugLevel88Spec`] slice.
+///
+/// # Safety
+///
+/// `dib`, `di_file`, and `base_ty` must be valid, non-null metadata handles in the same LLVM context.
+#[expect(
+    unsafe_code,
+    reason = "Audited `LLVMDIBuilderCreateTypedef` wrapper for Level-88 condition metadata."
+)]
+unsafe fn wrap_level_88_typedef(
+    dib: LLVMDIBuilderRef,
+    di_file: LLVMMetadataRef,
+    base_ty: LLVMMetadataRef,
+    conditions_88: &[DebugLevel88Spec],
+) -> LLVMMetadataRef {
+    if conditions_88.is_empty() {
+        return base_ty;
+    }
+    let joined: Vec<String> = conditions_88
+        .iter()
+        .map(|c| format!("{}={}", c.name, c.summary))
+        .collect();
+    let tag = format!("__cobol_88_{}", joined.join(";"));
+    // SAFETY: `dib`, `di_file`, and `base_ty` are valid handles.
+    unsafe {
+        LLVMDIBuilderCreateTypedef(
+            dib,
+            base_ty,
+            tag.as_ptr().cast(),
+            tag.len(),
+            di_file,
+            1,
+            di_file,
+            8,
         )
     }
 }
@@ -1061,20 +1646,15 @@ fn append_program_debug_specs(
         byte_offset: 0,
         byte_size: 4,
         type_kind: DwarfDataTypeKind::SignedInteger,
+        type_tree: None,
     }];
 
     if let Ok(storage_plan) =
         build_program_storage_plan_with_owners(prog, canon_sym, prog_syms, source_map, interner)
     {
+        let tree_ctx = ProgramDebugTreeCtx::build(prog, &storage_plan, source_map, interner);
         for item in &prog.data_items {
-            append_data_item_debug_spec(
-                item,
-                &storage_plan,
-                source_map,
-                interner,
-                global_variables,
-                &mut local_variables,
-            );
+            append_data_item_debug_spec(item, &tree_ctx, global_variables, &mut local_variables);
         }
     }
 
@@ -1101,41 +1681,509 @@ fn append_program_debug_specs(
     }
 }
 
+/// Pre-indexed per-program lookup tables for constructing hierarchical [`DebugTypeTree`]s.
+struct ProgramDebugTreeCtx<'a> {
+    /// Owning [`HirProgram`].
+    prog: &'a HirProgram,
+    /// Solved storage layout plan.
+    storage_plan: &'a coblang_mlir::storage_init::ProgramStoragePlan,
+    /// Source map for line lookups.
+    source_map: &'a SourceMap,
+    /// Symbol interner for original hyphenated COBOL identifiers.
+    interner: &'a SymbolInterner,
+    /// Level-88 conditions indexed by `parent_item` [`DataItemId`].
+    conditions_by_parent: BTreeMap<DataItemId, Vec<DebugLevel88Spec>>,
+    /// Direct `REDEFINES` sibling IDs indexed by anchor [`DataItemId`].
+    redefines_by_anchor: BTreeMap<DataItemId, Vec<DataItemId>>,
+    /// Level-66 `RENAMES` item IDs declared in `prog`.
+    renames_66: Vec<DataItemId>,
+}
+
+impl<'a> ProgramDebugTreeCtx<'a> {
+    /// Indexes Level-88 conditions, `REDEFINES` overlays, and `66 RENAMES` spans across `prog`.
+    ///
+    /// # Arguments
+    ///
+    /// * `prog` - Source [`HirProgram`].
+    /// * `storage_plan` - Program storage layout plan.
+    /// * `source_map` - [`SourceMap`].
+    /// * `interner` - [`SymbolInterner`].
+    fn build(
+        prog: &'a HirProgram,
+        storage_plan: &'a coblang_mlir::storage_init::ProgramStoragePlan,
+        source_map: &'a SourceMap,
+        interner: &'a SymbolInterner,
+    ) -> Self {
+        let mut conditions_by_parent: BTreeMap<DataItemId, Vec<DebugLevel88Spec>> = BTreeMap::new();
+        for cond in &prog.conditions_88 {
+            let cname = interner
+                .resolve_original(cond.name)
+                .unwrap_or("COND-88")
+                .to_owned();
+            let parts: Vec<String> = cond
+                .ranges
+                .iter()
+                .map(|(lo, hi_opt)| {
+                    let lo_s = format_const_for_88(lo, interner);
+                    match hi_opt {
+                        Some(hi) => format!("{lo_s}..{}", format_const_for_88(hi, interner)),
+                        None => lo_s,
+                    }
+                })
+                .collect();
+            conditions_by_parent
+                .entry(cond.parent_item)
+                .or_default()
+                .push(DebugLevel88Spec {
+                    name: cname,
+                    summary: parts.join(","),
+                });
+        }
+        let mut redefines_by_anchor: BTreeMap<DataItemId, Vec<DataItemId>> = BTreeMap::new();
+        let mut renames_66 = Vec::new();
+        for item in &prog.data_items {
+            if item.level == LevelNumber::Renames66 {
+                renames_66.push(item.id);
+            } else if let Some(anchor) = item.redefines {
+                redefines_by_anchor.entry(anchor).or_default().push(item.id);
+            }
+        }
+        Self {
+            prog,
+            storage_plan,
+            source_map,
+            interner,
+            conditions_by_parent,
+            redefines_by_anchor,
+            renames_66,
+        }
+    }
+}
+
+/// Formats a [`HirConstValue`] into a compact summary token for Level-88 DWARF metadata.
+///
+/// # Arguments
+///
+/// * `val` - Constant value atom.
+/// * `interner` - [`SymbolInterner`].
+fn format_const_for_88(val: &HirConstValue, interner: &SymbolInterner) -> String {
+    match val {
+        HirConstValue::Decimal { text, .. } | HirConstValue::Float(text) => {
+            String::from(interner.resolve_original(*text).unwrap_or("0"))
+        }
+        HirConstValue::Bytes(bytes) | HirConstValue::Utf8Bytes(bytes) => {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+        HirConstValue::NationalBytes(bytes) => {
+            let units: Vec<u16> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_be_bytes)
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        HirConstValue::Figurative(fig) => format!("{fig:?}"),
+    }
+}
+
+/// Resolves the original COBOL display name of `item` (`"FILLER"` when unnamed).
+///
+/// # Arguments
+///
+/// * `item` - Target [`HirDataItem`].
+/// * `interner` - [`SymbolInterner`].
+fn resolve_item_display_name(item: &HirDataItem, interner: &SymbolInterner) -> String {
+    item.name
+        .and_then(|s| interner.resolve_original(s).ok())
+        .unwrap_or("FILLER")
+        .to_owned()
+}
+
+/// Synthesizes the recursive [`DebugTypeTree`] for `item` (including `GroupStruct`, `RedefinesUnion`,
+/// `OccursArray`, `ScaledDecimal`, and Level-88 attachments).
+///
+/// # Arguments
+///
+/// * `item` - Target [`HirDataItem`].
+/// * `parent_dims` - Number of `OCCURS` dimensions inherited from enclosing parent groups.
+/// * `include_root_redefines` - `true` to wrap a `01` anchor and its `01 REDEFINES` peers into a union.
+/// * `ctx` - Pre-indexed [`ProgramDebugTreeCtx`].
+fn build_item_debug_type_tree(
+    item: &HirDataItem,
+    parent_dims: usize,
+    include_root_redefines: bool,
+    ctx: &ProgramDebugTreeCtx<'_>,
+) -> DebugTypeTree {
+    let elem_bytes = ctx
+        .storage_plan
+        .items
+        .get(item.id.as_u32() as usize)
+        .and_then(Option::as_ref)
+        .map_or(u64::from(item.total_byte_size.max(1)), |r| {
+            u64::from(r.elem_byte_len.max(1))
+        });
+    let conds = ctx
+        .conditions_by_parent
+        .get(&item.id)
+        .cloned()
+        .unwrap_or_default();
+    let base_tree = build_unarrayed_debug_type(item, elem_bytes, conds, ctx);
+
+    let mut arrayed = base_tree;
+    for dim in item.dimensions.iter().skip(parent_dims).rev() {
+        let max_occ = u64::from(if dim.max == u32::MAX {
+            1
+        } else {
+            dim.max.max(1)
+        });
+        let stride = u64::from(dim.element_byte_stride.max(1));
+        let dep_name = dim
+            .depending_on
+            .and_then(|did| ctx.prog.data_items.get(did.as_u32() as usize))
+            .map(|di| resolve_item_display_name(di, ctx.interner));
+        arrayed = DebugTypeTree::OccursArray {
+            element: Box::new(arrayed),
+            max_occurs: max_occ,
+            element_byte_size: stride,
+            depending_on_name: dep_name,
+        };
+    }
+
+    if include_root_redefines
+        && item.parent.is_none()
+        && item.redefines.is_none()
+        && let Some(peers) = ctx.redefines_by_anchor.get(&item.id)
+    {
+        return wrap_anchor_with_redefines(item, arrayed, peers, parent_dims, ctx);
+    }
+    arrayed
+}
+
+/// Builds the single-occurrence (pre-`OCCURS`) [`DebugTypeTree`] for `item`.
+///
+/// # Arguments
+///
+/// * `item` - Target [`HirDataItem`].
+/// * `elem_bytes` - Single-occurrence byte size (`>= 1`).
+/// * `conditions_88` - Level-88 condition specs attached to `item`.
+/// * `ctx` - Pre-indexed [`ProgramDebugTreeCtx`].
+fn build_unarrayed_debug_type(
+    item: &HirDataItem,
+    elem_bytes: u64,
+    conditions_88: Vec<DebugLevel88Spec>,
+    ctx: &ProgramDebugTreeCtx<'_>,
+) -> DebugTypeTree {
+    match &item.ty {
+        HirType::PackedDecimal {
+            digits,
+            scale,
+            sign,
+            unsigned_comp6,
+        } => DebugTypeTree::ScaledDecimal {
+            encoding: if *unsigned_comp6 == Comp6Mode::UnsignedComp6 {
+                DwarfDecimalEncoding::Comp6
+            } else {
+                DwarfDecimalEncoding::Comp3
+            },
+            digits: digits.get(),
+            signed: *sign == Signedness::Signed,
+            scale: scale.get(),
+            byte_size: elem_bytes,
+            conditions_88,
+        },
+        HirType::ZonedDecimal {
+            digits,
+            scale,
+            sign,
+            ..
+        } => {
+            let encoding = match sign {
+                NumericSignSpec::Unsigned | NumericSignSpec::EmbeddedTrailing => {
+                    DwarfDecimalEncoding::ZonedTrailing
+                }
+                NumericSignSpec::EmbeddedLeading => DwarfDecimalEncoding::ZonedLeading,
+                NumericSignSpec::SeparateTrailing => DwarfDecimalEncoding::ZonedSeparateTrailing,
+                NumericSignSpec::SeparateLeading => DwarfDecimalEncoding::ZonedSeparateLeading,
+            };
+            DebugTypeTree::ScaledDecimal {
+                encoding,
+                digits: digits.get(),
+                signed: *sign != NumericSignSpec::Unsigned,
+                scale: scale.get(),
+                byte_size: elem_bytes,
+                conditions_88,
+            }
+        }
+        HirType::NumericEdited {
+            digits,
+            scale,
+            sign_capability,
+            ..
+        } => DebugTypeTree::ScaledDecimal {
+            encoding: DwarfDecimalEncoding::PicEdited,
+            digits: digits.get(),
+            signed: *sign_capability == Signedness::Signed,
+            scale: scale.get(),
+            byte_size: elem_bytes,
+            conditions_88,
+        },
+        HirType::FloatDecimal { .. } => DebugTypeTree::Primitive {
+            kind: DwarfDataTypeKind::Float,
+            byte_size: elem_bytes,
+            typedef_tag: Some(format!("__cobol_float_dec_{}", elem_bytes * 8)),
+            is_decimal_float: true,
+            conditions_88,
+        },
+        HirType::National { char_len, .. } | HirType::NationalEdited { char_len, .. } => {
+            DebugTypeTree::Primitive {
+                kind: DwarfDataTypeKind::Alphanumeric,
+                byte_size: elem_bytes,
+                typedef_tag: Some(format!("__cobol_national_{}", (*char_len).max(1))),
+                is_decimal_float: false,
+                conditions_88,
+            }
+        }
+        HirType::Utf8 { .. } => DebugTypeTree::Primitive {
+            kind: DwarfDataTypeKind::Alphanumeric,
+            byte_size: elem_bytes,
+            typedef_tag: Some(format!("__cobol_utf8_{elem_bytes}")),
+            is_decimal_float: false,
+            conditions_88,
+        },
+        HirType::Alphanumeric { .. }
+        | HirType::Alphabetic { .. }
+        | HirType::AlphanumericEdited { .. } => alpha_primitive_tree(elem_bytes, conditions_88),
+        HirType::Group { .. } if item.level == LevelNumber::Renames66 => {
+            alpha_primitive_tree(elem_bytes, conditions_88)
+        }
+        HirType::Group { .. } => build_group_struct_tree(item, elem_bytes, conditions_88, ctx),
+        _ => DebugTypeTree::Primitive {
+            kind: classify_hir_dwarf_type(&item.ty),
+            byte_size: elem_bytes,
+            typedef_tag: None,
+            is_decimal_float: false,
+            conditions_88,
+        },
+    }
+}
+
+/// Constructs an alphanumeric `__cobol_alpha_<N>` [`DebugTypeTree::Primitive`] node.
+///
+/// # Arguments
+///
+/// * `elem_bytes` - Storage byte size (`>= 1`).
+/// * `conditions_88` - Attached Level-88 specs.
+fn alpha_primitive_tree(elem_bytes: u64, conditions_88: Vec<DebugLevel88Spec>) -> DebugTypeTree {
+    DebugTypeTree::Primitive {
+        kind: DwarfDataTypeKind::Alphanumeric,
+        byte_size: elem_bytes,
+        typedef_tag: Some(format!("__cobol_alpha_{elem_bytes}")),
+        is_decimal_float: false,
+        conditions_88,
+    }
+}
+
+/// Builds a [`DebugTypeTree::GroupStruct`] containing subordinate `02`..`49` members,
+/// nested `RedefinesUnion`s, and overlapping `66 RENAMES` views.
+///
+/// # Arguments
+///
+/// * `group` - Group [`HirDataItem`].
+/// * `elem_bytes` - Group byte size (`>= 1`).
+/// * `conditions_88` - Attached Level-88 specs.
+/// * `ctx` - Pre-indexed [`ProgramDebugTreeCtx`].
+fn build_group_struct_tree(
+    group: &HirDataItem,
+    elem_bytes: u64,
+    conditions_88: Vec<DebugLevel88Spec>,
+    ctx: &ProgramDebugTreeCtx<'_>,
+) -> DebugTypeTree {
+    let group_name = resolve_item_display_name(group, ctx.interner);
+    let group_line = span_line_or_one(ctx.source_map, group.span);
+    let child_parent_dims = group.dimensions.len();
+    let mut members = Vec::new();
+
+    for ch in group
+        .children
+        .iter()
+        .filter_map(|cid| ctx.prog.data_items.get(cid.as_u32() as usize))
+    {
+        if ch.redefines.is_some() {
+            continue;
+        }
+        let rel_off = u64::from(
+            ch.byte_offset
+                .as_u32()
+                .saturating_sub(group.byte_offset.as_u32()),
+        );
+        let ch_tree = build_item_debug_type_tree(ch, child_parent_dims, false, ctx);
+        let ch_name = resolve_item_display_name(ch, ctx.interner);
+        let ch_line = span_line_or_one(ctx.source_map, ch.span);
+        if let Some(peers) = ctx.redefines_by_anchor.get(&ch.id) {
+            let union_tree = wrap_anchor_with_redefines(ch, ch_tree, peers, child_parent_dims, ctx);
+            let union_bits = union_tree.byte_size().saturating_mul(8);
+            members.push(DebugMemberSpec {
+                name: ch_name,
+                line: ch_line,
+                bit_offset: rel_off.saturating_mul(8),
+                bit_size: union_bits,
+                member_type: union_tree,
+            });
+        } else {
+            let ch_bits = ch_tree.byte_size().saturating_mul(8);
+            members.push(DebugMemberSpec {
+                name: ch_name,
+                line: ch_line,
+                bit_offset: rel_off.saturating_mul(8),
+                bit_size: ch_bits,
+                member_type: ch_tree,
+            });
+        }
+    }
+
+    append_renames_66_members(group, ctx, &mut members);
+
+    DebugTypeTree::GroupStruct {
+        name: group_name,
+        line: group_line,
+        byte_size: elem_bytes,
+        members,
+        conditions_88,
+    }
+}
+
+/// Appends overlapping `66 RENAMES` member slices that lie inside a root `01` `group`.
+///
+/// # Arguments
+///
+/// * `group` - Root `01` group [`HirDataItem`].
+/// * `ctx` - Pre-indexed [`ProgramDebugTreeCtx`].
+/// * `members` - Output member list.
+fn append_renames_66_members(
+    group: &HirDataItem,
+    ctx: &ProgramDebugTreeCtx<'_>,
+    members: &mut Vec<DebugMemberSpec>,
+) {
+    if group.parent.is_some() {
+        return;
+    }
+    let g_start = group.byte_offset.as_u32();
+    for r66 in ctx
+        .renames_66
+        .iter()
+        .filter_map(|r66_id| ctx.prog.data_items.get(r66_id.as_u32() as usize))
+    {
+        if r66.parent == Some(group.id) {
+            let r_name = resolve_item_display_name(r66, ctx.interner);
+            let r_line = span_line_or_one(ctx.source_map, r66.span);
+            let r_bytes = u64::from(r66.total_byte_size.max(1));
+            let rel_start = r66.byte_offset.as_u32().saturating_sub(g_start);
+            members.push(DebugMemberSpec {
+                name: r_name,
+                line: r_line,
+                bit_offset: u64::from(rel_start).saturating_mul(8),
+                bit_size: r_bytes.saturating_mul(8),
+                member_type: DebugTypeTree::Primitive {
+                    kind: DwarfDataTypeKind::Alphanumeric,
+                    byte_size: r_bytes,
+                    typedef_tag: Some(format!("__cobol_alpha_{r_bytes}")),
+                    is_decimal_float: false,
+                    conditions_88: Vec::new(),
+                },
+            });
+        }
+    }
+}
+
+/// Wraps an `anchor` item and its `REDEFINES` `peers` into a [`DebugTypeTree::RedefinesUnion`].
+///
+/// # Arguments
+///
+/// * `anchor` - Primary anchor [`HirDataItem`].
+/// * `anchor_tree` - Pre-built [`DebugTypeTree`] for `anchor`.
+/// * `peers` - Slice of redefining [`DataItemId`]s targeting `anchor`.
+/// * `parent_dims` - Inherited `OCCURS` dimension count.
+/// * `ctx` - Pre-indexed [`ProgramDebugTreeCtx`].
+fn wrap_anchor_with_redefines(
+    anchor: &HirDataItem,
+    anchor_tree: DebugTypeTree,
+    peers: &[DataItemId],
+    parent_dims: usize,
+    ctx: &ProgramDebugTreeCtx<'_>,
+) -> DebugTypeTree {
+    let anchor_name = resolve_item_display_name(anchor, ctx.interner);
+    let anchor_line = span_line_or_one(ctx.source_map, anchor.span);
+    let mut max_bytes = anchor_tree.byte_size();
+    let mut variants = vec![DebugMemberSpec {
+        name: anchor_name.clone(),
+        line: anchor_line,
+        bit_offset: 0,
+        bit_size: max_bytes.saturating_mul(8),
+        member_type: anchor_tree,
+    }];
+    for peer in peers
+        .iter()
+        .filter_map(|pid| ctx.prog.data_items.get(pid.as_u32() as usize))
+    {
+        let p_tree = build_item_debug_type_tree(peer, parent_dims, false, ctx);
+        let p_bytes = p_tree.byte_size();
+        max_bytes = max_bytes.max(p_bytes);
+        variants.push(DebugMemberSpec {
+            name: resolve_item_display_name(peer, ctx.interner),
+            line: span_line_or_one(ctx.source_map, peer.span),
+            bit_offset: 0,
+            bit_size: p_bytes.saturating_mul(8),
+            member_type: p_tree,
+        });
+    }
+    DebugTypeTree::RedefinesUnion {
+        name: format!("__cobol_redefines_{anchor_name}"),
+        line: anchor_line,
+        byte_size: max_bytes.max(1),
+        variants,
+    }
+}
+
 /// Classifies a single named [`HirDataItem`] into either `global_variables` or `local_variables`.
 ///
 /// # Arguments
 ///
 /// * `item` - Resolved [`HirDataItem`].
-/// * `storage_plan` - Program storage layout plan.
-/// * `source_map` - [`SourceMap`] for line lookup.
-/// * `interner` - [`SymbolInterner`] for item name lookup.
+/// * `ctx` - Pre-indexed [`ProgramDebugTreeCtx`].
 /// * `global_variables` - Output [`DwarfGlobalVarSpec`] list.
 /// * `local_variables` - Output [`DwarfLocalVarSpec`] list.
 fn append_data_item_debug_spec(
     item: &HirDataItem,
-    storage_plan: &coblang_mlir::storage_init::ProgramStoragePlan,
-    source_map: &SourceMap,
-    interner: &SymbolInterner,
+    ctx: &ProgramDebugTreeCtx<'_>,
     global_variables: &mut Vec<DwarfGlobalVarSpec>,
     local_variables: &mut Vec<DwarfLocalVarSpec>,
 ) {
     let Some(sym_id) = item.name else {
         return;
     };
-    let Ok(name_str) = interner.resolve_original(sym_id) else {
+    let Ok(name_str) = ctx.interner.resolve_original(sym_id) else {
         return;
     };
     if name_str.eq_ignore_ascii_case("FILLER") {
         return;
     }
-    let Some(Some(resolved)) = storage_plan.items.get(item.id.as_u32() as usize) else {
+    let Some(Some(resolved)) = ctx.storage_plan.items.get(item.id.as_u32() as usize) else {
         return;
     };
 
-    let line = span_line_or_one(source_map, item.span);
+    let line = span_line_or_one(ctx.source_map, item.span);
     let byte_offset = u64::from(resolved.base_byte_offset);
-    let byte_size = u64::from(resolved.elem_byte_len.max(1));
     let type_kind = classify_hir_dwarf_type(&item.ty);
+    let parent_dims = item
+        .parent
+        .and_then(|pid| ctx.prog.data_items.get(pid.as_u32() as usize))
+        .map_or(0, |p| p.dimensions.len());
+    let tree = build_item_debug_type_tree(item, parent_dims, true, ctx);
+    let byte_size = tree
+        .byte_size()
+        .max(u64::from(resolved.elem_byte_len.max(1)));
 
     match item.section {
         HirStorageSection::LocalStorage | HirStorageSection::Linkage => {
@@ -1146,6 +2194,7 @@ fn append_data_item_debug_spec(
                 byte_offset,
                 byte_size,
                 type_kind,
+                type_tree: Some(tree),
             });
         }
         _ => {
@@ -1156,6 +2205,7 @@ fn append_data_item_debug_spec(
                 byte_offset,
                 byte_size,
                 type_kind,
+                type_tree: Some(tree),
             });
         }
     }

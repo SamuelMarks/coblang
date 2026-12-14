@@ -122,6 +122,8 @@ fn m20_stmt_and_expr_span_and_formatting_default_coverage() {
         })),
         HirM20Stmt::XmlParse(Box::new(HirXmlParseStmt {
             source: ex.clone(),
+            encoding_ccsid: None,
+            validating_schema: None,
             stream_mode: HirXmlStreamMode::Xmlss,
             proc_start: ProcedureId::new(0),
             proc_end: ProcedureId::new(0),

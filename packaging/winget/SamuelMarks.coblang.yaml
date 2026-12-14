@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: SamuelMarks.coblang
+PackageVersion: 0.0.2
+PackageLocale: en-US
+Publisher: Samuel Marks
+PackageName: coblang
+PackageUrl: https://github.com/SamuelMarks/coblang
+License: Apache-2.0 WITH LLVM-exception
+ShortDescription: Memory-safe MLIR/LLVM native PE/COFF and WebAssembly COBOL-60..COBOL-2023 compiler
+Commands:
+  - coblang
+  - cobc-shim
+  - cobcrun-shim
+  - gcobol-shim
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: bin\coblang.exe
+        PortableCommandAlias: coblang
+    InstallerUrl: https://github.com/SamuelMarks/coblang/releases/download/v0.0.2/coblang-v0.0.2-x86_64-pc-windows-msvc.zip
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+  - Architecture: arm64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: bin\coblang.exe
+        PortableCommandAlias: coblang
+    InstallerUrl: https://github.com/SamuelMarks/coblang/releases/download/v0.0.2/coblang-v0.0.2-aarch64-pc-windows-msvc.zip
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: singleton
+ManifestVersion: 1.6.0

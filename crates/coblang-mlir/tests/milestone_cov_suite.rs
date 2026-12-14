@@ -480,6 +480,7 @@ fn build_synthetic_m14_file(name: SymbolId, sp: SourceSpan) -> HirFileConnector 
             ),
         ],
         lock_mode: HirFileLockMode::Default,
+        lock_batch_hint: coblang_common::FileLockBatchHint::None,
         sharing_mode: None,
         padding_byte: b' ',
         print_mode: HirPrintAdvancingMode::RawBinary,

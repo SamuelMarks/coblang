@@ -816,3 +816,270 @@ impl WasmMemoryPages {
         self.memory64
     }
 }
+
+/// Monotonic 64-bit transaction generation counter (`>= 1`) stored in `COBLISAM` file headers.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WalGeneration(
+    /// Non-zero committed transaction generation number.
+    u64,
+);
+
+impl WalGeneration {
+    /// Initial generation assigned when a `COBLISAM` database is formatted (`1`).
+    pub const INITIAL: Self = Self(1);
+
+    /// Validates that `raw >= 1` and constructs a [`WalGeneration`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Candidate 64-bit generation counter (`0` is reserved for legacy unversioned headers).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `raw == 0`.
+    pub fn try_new(raw: u64) -> Result<Self> {
+        if raw >= 1 {
+            Ok(Self(raw))
+        } else {
+            Err(CoblangError::InvalidDomainValue {
+                domain_type: "WalGeneration",
+                value: raw.to_string(),
+                reason: String::from("WAL transaction generation must be >= 1"),
+            })
+        }
+    }
+
+    /// Returns the underlying `u64` generation number.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Advances the generation counter by `1`, checking for `u64::MAX` overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `self` is already `u64::MAX`.
+    pub fn next_checked(self) -> Result<Self> {
+        self.0
+            .checked_add(1)
+            .map(Self)
+            .ok_or_else(|| CoblangError::InvalidDomainValue {
+                domain_type: "WalGeneration",
+                value: self.0.to_string(),
+                reason: String::from("WAL transaction generation overflowed u64::MAX"),
+            })
+    }
+}
+
+/// Validated non-negative POSIX `off_t`-compatible byte-range record lock slot (`0x4000_0000_0000_0000..=i64::MAX`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RecordLockSlotOffset(
+    /// High-offset 1-byte lock coordinate guaranteed not to overlap physical data pages (`< 4 EiB`) or overflow `i64`.
+    u64,
+);
+
+impl RecordLockSlotOffset {
+    /// Start of the dedicated advisory record-lock byte region (`4 EiB`, well above physical file data).
+    pub const LOCK_REGION_BASE: u64 = 0x4000_0000_0000_0000;
+
+    /// Inclusive upper bound fitting signed 64-bit POSIX `off_t` (`0x7FFF_FFFF_FFFF_FFFF`).
+    pub const MAX_OFFSET: u64 = i64::MAX as u64;
+
+    /// Bitmask extracting the 62-bit hash displacement added onto [`Self::LOCK_REGION_BASE`].
+    const HASH_DISPLACEMENT_MASK: u64 = 0x3FFF_FFFF_FFFF_FFFF;
+
+    /// FNV-1a 64-bit offset basis used for cross-process deterministic key hashing.
+    const FNV1A_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
+
+    /// FNV-1a 64-bit prime multiplier.
+    const FNV1A_PRIME: u64 = 0x0100_0000_01B3;
+
+    /// Validates that `raw` lies inside `LOCK_REGION_BASE..=MAX_OFFSET`.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Candidate byte offset for OS byte-range record locking.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `raw` falls below `LOCK_REGION_BASE` or exceeds `i64::MAX`.
+    pub fn try_new(raw: u64) -> Result<Self> {
+        if (Self::LOCK_REGION_BASE..=Self::MAX_OFFSET).contains(&raw) {
+            Ok(Self(raw))
+        } else {
+            Err(CoblangError::InvalidDomainValue {
+                domain_type: "RecordLockSlotOffset",
+                value: format!("{raw:#x}"),
+                reason: String::from(
+                    "record lock slot offset must lie in 0x4000_0000_0000_0000..=0x7FFF_FFFF_FFFF_FFFF",
+                ),
+            })
+        }
+    }
+
+    /// Derives a deterministic cross-process [`RecordLockSlotOffset`] from primary key or slot bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `key_bytes` - Canonical primary-key or big-endian relative-slot byte slice.
+    #[must_use]
+    pub fn from_key_bytes(key_bytes: &[u8]) -> Self {
+        let mut hash = Self::FNV1A_BASIS;
+        for &byte in key_bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(Self::FNV1A_PRIME);
+        }
+        let folded = (hash ^ (hash >> 62)) & Self::HASH_DISPLACEMENT_MASK;
+        Self(Self::LOCK_REGION_BASE | folded)
+    }
+
+    /// Derives a deterministic [`RecordLockSlotOffset`] for a 1-based relative record number.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot_number` - 1-based relative record number.
+    #[must_use]
+    pub fn from_relative_slot(slot_number: u64) -> Self {
+        Self::from_key_bytes(&slot_number.to_be_bytes())
+    }
+
+    /// Returns the raw `u64` byte offset.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    /// Returns the offset as a non-negative `i64` suitable for POSIX `flock.l_start` (`off_t`).
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_wrap,
+        reason = "Invariants guarantee `self.0 <= i64::MAX as u64`."
+    )]
+    pub const fn as_posix_off_t(self) -> i64 {
+        self.0 as i64
+    }
+}
+
+/// Validated page capacity (`16..=16_384` 4096-byte pages) for `coblang-isam` `CleanPageLruCache`.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CleanPagePoolCapacity(
+    /// Maximum cached clean 4096-byte B+Tree pages (`64 KiB..=64 MiB`).
+    usize,
+);
+
+impl CleanPagePoolCapacity {
+    /// Minimum clean-page cache ceiling (`16` pages = `64 KiB`).
+    pub const MIN_PAGES: usize = 16;
+
+    /// Maximum clean-page cache ceiling (`16_384` pages = `64 MiB`).
+    pub const MAX_PAGES: usize = 16_384;
+
+    /// Compact default ceiling (`64` pages = `256 KiB`) minimizing Peak RSS on small/medium ISAM datasets.
+    pub const DEFAULT_COMPACT: Self = Self(64);
+
+    /// Standard ceiling (`256` pages = `1 MiB`) used under `WITH MASS-UPDATE` / `WITH BULK-ADDITION`.
+    pub const DEFAULT_MASS_UPDATE: Self = Self(256);
+
+    /// Validates and constructs a [`CleanPagePoolCapacity`] in `16..=16_384`.
+    ///
+    /// # Arguments
+    ///
+    /// * `pages` - Maximum number of 4096-byte pages to retain in the clean-page LRU pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `pages` lies outside `16..=16_384`.
+    pub fn try_new(pages: usize) -> Result<Self> {
+        if (Self::MIN_PAGES..=Self::MAX_PAGES).contains(&pages) {
+            Ok(Self(pages))
+        } else {
+            Err(CoblangError::InvalidDomainValue {
+                domain_type: "CleanPagePoolCapacity",
+                value: pages.to_string(),
+                reason: String::from("ISAM clean-page pool capacity must be in 16..=16384 pages"),
+            })
+        }
+    }
+
+    /// Returns the validated maximum page count.
+    #[must_use]
+    pub const fn get(self) -> usize {
+        self.0
+    }
+
+    /// Returns the maximum cached payload footprint in bytes (`pages * 4096`).
+    #[must_use]
+    pub const fn max_bytes(self) -> usize {
+        self.0 * 4096
+    }
+}
+
+/// Validated digit threshold (`1..=38`) above or at which wide decimal division/codec helpers are outlined at `-O1`/`-O2`.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DecimalOutlineDigitThreshold(
+    /// Decimal digit count (`1..=38`) triggering module-local helper outlining.
+    u8,
+);
+
+impl DecimalOutlineDigitThreshold {
+    /// Minimum valid decimal digit threshold (`1`).
+    pub const MIN_DIGITS: u8 = 1;
+
+    /// Maximum ISO-2023 fixed-point decimal digit threshold (`38`).
+    pub const MAX_DIGITS: u8 = 38;
+
+    /// Default `-O1`/`-O2`/`-Os`/`-Oz` threshold (`19` digits: `<= 18` stays inline `i64`; `19..=37` outlines `i128`/`i256` helpers).
+    pub const DEFAULT_OUTLINED_O2: Self = Self(19);
+
+    /// Default `-O3`/`-Ofast` threshold (`38` digits: all `1..=37` `FastDecimal` operations inline into hot loops).
+    pub const DEFAULT_INLINED_O3: Self = Self(38);
+
+    /// Validates and constructs a [`DecimalOutlineDigitThreshold`] in `1..=38`.
+    ///
+    /// # Arguments
+    ///
+    /// * `digits` - Minimum decimal digit count (`1..=38`) to outline into a module-local helper.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoblangError::InvalidDomainValue`] if `digits == 0` or `digits > 38`.
+    pub fn try_new(digits: u8) -> Result<Self> {
+        if (Self::MIN_DIGITS..=Self::MAX_DIGITS).contains(&digits) {
+            Ok(Self(digits))
+        } else {
+            Err(CoblangError::InvalidDomainValue {
+                domain_type: "DecimalOutlineDigitThreshold",
+                value: digits.to_string(),
+                reason: String::from("decimal outline digit threshold must be in 1..=38"),
+            })
+        }
+    }
+
+    /// Selects the default [`DecimalOutlineDigitThreshold`] for `opt` (`38` at `-O3`, `19` at `-O0..=-O2`/`-Os`/`-Oz`).
+    ///
+    /// # Arguments
+    ///
+    /// * `opt` - Active [`crate::OptimizationLevel`].
+    #[must_use]
+    pub const fn default_for_opt_level(opt: crate::OptimizationLevel) -> Self {
+        match opt {
+            crate::OptimizationLevel::O3 => Self::DEFAULT_INLINED_O3,
+            crate::OptimizationLevel::O0
+            | crate::OptimizationLevel::O1
+            | crate::OptimizationLevel::O2
+            | crate::OptimizationLevel::Os
+            | crate::OptimizationLevel::Oz => Self::DEFAULT_OUTLINED_O2,
+        }
+    }
+
+    /// Returns the underlying `1..=38` digit threshold.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
